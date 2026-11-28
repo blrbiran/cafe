@@ -676,6 +676,26 @@ export function projectTaskStatus(parent: ThreadMeta, children: ThreadMeta[], pa
   return humanParent && agentCreatedWork ? "awaiting_report" : "done";
 }
 
+/**
+ * Thread-scoped task status (#219/#220). Open linked work from any turn keeps the Thread
+ * `working`; the latest turn decides `awaiting_report` versus `done`. A historical Order uses
+ * `projectTaskStatus` instead, so its result never inherits a later turn.
+ */
+export function projectThreadTaskStatus(parent: ThreadMeta, children: ThreadMeta[], partial = false): TaskStatus | undefined {
+  const linked = children.filter((child) => child.parentThreadId === parent.threadId && (!child.clarification || child.turns > 1));
+  const open = linked.some((child) => child.status === "routing" || child.status === "delivering" || child.status === "working");
+  if (open) return "working";
+  const latest = linked.filter((child) => child.parentOrderId === parent.orderId);
+  if (!latest.length) return undefined;
+  if (partial) return "unknown";
+  if (parent.status === "failed" || parent.status === "cancelled") return parent.status;
+  if (parent.status !== "done") return "working";
+  if (parent.reportedOrderId === parent.orderId) return "done";
+  const humanParent = parent.origin !== "agent" && parent.from.id.startsWith("cli:");
+  const agentCreatedWork = latest.some((child) => child.origin === "agent" || !child.from.id.startsWith("cli:"));
+  return humanParent && agentCreatedWork ? "awaiting_report" : "done";
+}
+
 /** A channel digest for an observer (v4-11): one summary, not an Order. */
 export const ChannelDigest = z.object({
   /** `<host>:<seq>` (v4-13); a number is accepted for an older publisher. */

@@ -568,18 +568,19 @@ async function followStream(threadId: string, opts: { quiet?: boolean; orderId?:
   const children = closed && selectedOrder
     ? await api<ThreadMeta[]>(`/api/threads?parent=${encodeURIComponent(threadId)}`).catch(() => [])
     : [];
-  const pending = children.filter((c) => c.parentThreadId === threadId && c.parentOrderId === selectedOrder &&
+  const pending = children.filter((c) => c.parentThreadId === threadId && (!opts.orderId || c.parentOrderId === opts.orderId) &&
     ((c.clarification && c.turns === 1) || ["routing", "delivering", "working"].includes(c.status)));
   const result = closed && selectedOrder
     ? await api<{ taskStatus?: ThreadMeta["taskStatus"]; reports: { agentId: string; text: string }[] }>(
       `/api/threads/${encodeURIComponent(threadId)}/result?orderId=${encodeURIComponent(selectedOrder)}`,
     ).catch(() => undefined)
     : undefined;
+  // Without --order, report the Thread-scoped latest projection; with --order, keep the exact result.
   // Older daemons only project the latest turn in the Thread detail.
-  const taskDetail = !result && selectedOrder
+  const taskDetail = closed && selectedOrder && (!opts.orderId || !result)
     ? await api<{ meta: ThreadMeta }>(`/api/threads/${encodeURIComponent(threadId)}`).catch(() => undefined)
     : undefined;
-  const taskStatus = result?.taskStatus ?? (taskDetail?.meta.orderId === selectedOrder ? taskDetail?.meta.taskStatus : undefined);
+  const taskStatus = (!opts.orderId && taskDetail?.meta.orderId === selectedOrder ? taskDetail?.meta.taskStatus : undefined) ?? result?.taskStatus;
   const reports = (result?.reports ?? []).map(({ agentId, text }) => ({ from: agents.get(agentId)?.address ?? agentId, text }));
   const replies = selectedOrder ? repliesByOrder.get(selectedOrder) ?? [] : [...repliesByOrder.values()].flat();
   const displayedStatus = taskStatus === "working" || taskStatus === "awaiting_report" || taskStatus === "unknown"

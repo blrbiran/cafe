@@ -38,6 +38,7 @@ import {
   parseAddress,
   orderReplyView,
   projectTaskStatus,
+  projectThreadTaskStatus,
   type AgentRecord,
   type AgentStatus,
   type Attachment,
@@ -5066,7 +5067,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private parentLinks = new Map<string, Order>();
-  private restoredTaskStatuses = new Map<string, { orderId: string; status: ThreadMeta["taskStatus"] }>();
 
   private linkedParent(meta: ThreadMeta): Order | undefined {
     if (!meta.parentOrderId || !meta.parentThreadId) return undefined;
@@ -6577,6 +6577,20 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     });
   }
 
+  /** Thread-scoped children for the latest turn (#219); `partial` marks a truncated store page. */
+  private localTaskThreadChildren(threadId: string, limit = 10_000): { children: ThreadMeta[]; partial: boolean } {
+    const rows = this.store.listThreadsByParent(threadId, limit);
+    return {
+      partial: rows.length >= limit,
+      children: rows.map((meta) => {
+        const live = this.metas.get(meta.threadId);
+        return this.summaryMeta(live
+          ? { ...meta, lastActivityAt: Math.max(meta.lastActivityAt ?? 0, live.lastActivityAt ?? 0) }
+          : meta);
+      }),
+    };
+  }
+
   async childView(threadId: string, limit: number): Promise<{ children: ThreadMeta[]; partial: boolean }> {
     const pageLimit = Math.max(1, Math.min(limit, 200));
     const localPage = this.localChildren(threadId, pageLimit + 1);
@@ -6628,7 +6642,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       await this.catchUpReports(meta, orderId);
       meta = this.taskOrderMeta(threadId, orderId) ?? meta;
     }
-    const projected = await this.projectTaskMeta(meta, false);
+    // `--order` / `/result?orderId=` describe that Order only; the Thread-scoped projection is for
+    // list/detail of the latest turn.
+    const projected = { taskStatus: projectTaskStatus(meta, this.localTaskChildren(threadId, orderId), false) };
     const reports = this.store.readOrderEvents(meta.file, orderId).flatMap(({ event }) =>
       event.type === "order.reported" ? [{ agentId: event.agentId, text: event.text }] : [],
     );
@@ -6640,12 +6656,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!includeRemote) return projected;
     const display = await this.childView(meta.threadId, 200);
     return display.partial ? { ...projected, childrenPartial: true } : projected;
-  }
-
-  private rememberTaskStatus(meta: ThreadMeta, status: NonNullable<ThreadMeta["taskStatus"]>): void {
-    if (meta.parentThreadId) return;
-    this.restoredTaskStatuses.set(meta.threadId, { orderId: meta.orderId, status });
-    if (this.restoredTaskStatuses.size > 2000) this.restoredTaskStatuses.delete(this.restoredTaskStatuses.keys().next().value!);
   }
 
   async projectTaskMetas(metas: ThreadMeta[]): Promise<ThreadMeta[]> {
@@ -6664,10 +6674,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
     }
     return Promise.all(metas.map(async (meta) => {
-      const localChildren = this.localTaskChildren(meta.threadId, meta.orderId);
-      const localStatus = projectTaskStatus(meta, localChildren, false);
+      const latest = this.metas.get(meta.threadId) ?? this.store.getThread(meta.threadId);
+      const threadScoped = latest?.orderId === meta.orderId;
+      const threadChildren = threadScoped ? this.localTaskThreadChildren(meta.threadId) : undefined;
+      const localStatus = threadScoped
+        ? projectThreadTaskStatus(meta, threadChildren!.children, threadChildren!.partial)
+        : projectTaskStatus(meta, this.localTaskChildren(meta.threadId, meta.orderId), false);
       const projected = remote.get(`${meta.threadId}:${meta.orderId}`);
-      const restored = this.restoredTaskStatuses.get(meta.threadId);
       if (projected) {
         // The Root sees every Host's children, so its answer wins when it has one. Local evidence only
         // fills a status Root omitted (work created here that has not synced yet) or a view Root
@@ -6678,8 +6691,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         return { ...this.summaryMeta(meta), ...projected, ...(taskStatus ? { taskStatus } : {}) };
       }
       if (localStatus && localStatus !== "unknown") return { ...this.summaryMeta(meta), taskStatus: localStatus };
-      const canUseRestored = restored?.orderId === meta.orderId && meta.reportedOrderId !== meta.orderId;
-      if (canUseRestored) return { ...this.summaryMeta(meta), taskStatus: restored!.status };
       if (localStatus) return { ...this.summaryMeta(meta), taskStatus: localStatus };
       return this.summaryMeta(meta);
     }));

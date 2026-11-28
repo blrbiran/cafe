@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ThreadMeta } from "@cafe/protocol";
-import { projectTaskStatus } from "@cafe/protocol";
+import { projectTaskStatus, projectThreadTaskStatus } from "@cafe/protocol";
 import { dictFor } from "../packages/web/src/i18n.ts";
 import { bucketOf, outcome } from "../packages/web/src/outcome.ts";
 import { mergeProjectedMeta } from "../packages/web/src/store.ts";
@@ -101,13 +101,26 @@ describe("projectTaskStatus", () => {
   it("preserves projected parent state when an event supplies raw metadata for the same Order", () => {
     const previous = parent({ taskStatus: "working", pendingChildren: 1, childrenPartial: false });
     const incoming = parent({ status: "done", taskStatus: undefined, pendingChildren: undefined, childrenPartial: undefined });
-    expect(mergeProjectedMeta(previous, incoming)).toMatchObject({ status: "done", taskStatus: "working", pendingChildren: 1, childrenPartial: false });
+    expect(mergeProjectedMeta(previous, incoming, "raw")).toMatchObject({ status: "done", taskStatus: "working", pendingChildren: 1, childrenPartial: false });
+  });
+
+  it("clears a stale projection when a complete projected response reports none", () => {
+    const previous = parent({ taskStatus: "awaiting_report", reportedOrderId: "parent-order" });
+    const incoming = parent({ status: "done", taskStatus: undefined, pendingChildren: 0, childrenPartial: false });
+    expect(mergeProjectedMeta(previous, incoming, "projected").taskStatus).toBeUndefined();
+  });
+
+  it("preserves or marks unknown when the projected view is partial", () => {
+    const previous = parent({ taskStatus: "working", pendingChildren: 1, childrenPartial: false });
+    const partial = parent({ status: "done", taskStatus: undefined, pendingChildren: undefined, childrenPartial: true });
+    expect(mergeProjectedMeta(previous, partial, "projected").taskStatus).toBe("working");
+    expect(mergeProjectedMeta(undefined, partial, "projected").taskStatus).toBe("unknown");
   });
 
   it("drops a prior task projection when a new parent Order turn starts", () => {
     const previous = parent({ taskStatus: "awaiting_report", reportedOrderId: "parent-order" });
     const next = parent({ orderId: "next-order", taskStatus: undefined, reportedOrderId: undefined });
-    expect(mergeProjectedMeta(previous, next).taskStatus).toBeUndefined();
+    expect(mergeProjectedMeta(previous, next, "projected").taskStatus).toBeUndefined();
   });
 
   it.each([
@@ -152,5 +165,52 @@ describe("notice outcome", () => {
 
   it("keeps an ordinary Order without replies unanswered", () => {
     expect(bucketOf(parent({ replies: [] }))).toBe("unanswered");
+  });
+});
+
+describe("projectThreadTaskStatus", () => {
+  const followUp = (overrides: Partial<ThreadMeta> = {}) => parent({ orderId: "turn-2", status: "done", ...overrides });
+
+  it("keeps working for an open child from an earlier turn", () => {
+    expect(projectThreadTaskStatus(followUp(), [
+      child({ parentOrderId: "turn-1", status: "working" }),
+    ])).toBe("working");
+  });
+
+  it("ignores a terminal child from an earlier turn when the latest turn has none", () => {
+    expect(projectThreadTaskStatus(followUp(), [
+      child({ parentOrderId: "turn-1", status: "done", closedAt: 9 }),
+    ])).toBeUndefined();
+  });
+
+  it("uses the latest turn's own child for awaiting_report", () => {
+    const p = followUp({ reportedOrderId: undefined });
+    expect(projectThreadTaskStatus(p, [
+      child({ parentOrderId: "turn-2", status: "done", closedAt: 9, origin: "agent" }),
+    ])).toBe("awaiting_report");
+  });
+
+  it("reports unknown for a partial view with visible closed children", () => {
+    expect(projectThreadTaskStatus(followUp(), [
+      child({ parentOrderId: "turn-2", status: "done", closedAt: 9 }),
+    ], true)).toBe("unknown");
+  });
+
+  it("reports working for a partial view with a visible open child", () => {
+    expect(projectThreadTaskStatus(followUp(), [
+      child({ parentOrderId: "turn-2", status: "working" }),
+    ], true)).toBe("working");
+  });
+
+  it("does not count an unanswered clarification as delegated work", () => {
+    expect(projectThreadTaskStatus(followUp(), [
+      child({ parentOrderId: "turn-1", status: "working", clarification: { orderId: "c", question: "?" }, turns: 1 }),
+    ])).toBeUndefined();
+  });
+
+  it("counts an answered clarification continuation", () => {
+    expect(projectThreadTaskStatus(followUp(), [
+      child({ parentOrderId: "turn-1", status: "working", clarification: { orderId: "c", question: "?" }, turns: 2 }),
+    ])).toBe("working");
   });
 });

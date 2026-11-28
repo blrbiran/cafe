@@ -116,7 +116,8 @@ function norm(m: ThreadMeta): ThreadMeta {
 }
 
 function applySnapshot(s: Snapshot, channelsOk: boolean): void {
-  const fresh = s.threads.map(norm);
+  const previousById = new Map(state.threads.map((thread) => [thread.threadId, thread]));
+  const fresh = s.threads.map((thread) => mergeProjectedMeta(previousById.get(thread.threadId), norm(thread), "projected"));
   // v4-12 D9: an absent feature list is not proof (a v4-11 build may have no list); the channel
   // endpoint is. Only when both say no does the Web fall back to the legacy view.
   const channelsSupported = s.features ? s.features.includes("channels") : channelsOk;
@@ -162,8 +163,9 @@ export async function loadOlder(): Promise<void> {
     if (gen !== channelGen) return; // the channel changed while this page was in flight
     set((s) => {
       const ids = new Set(s.threads.map((t) => t.threadId));
+      const previous = new Map(s.threads.map((t) => [t.threadId, t]));
       return {
-        threads: [...s.threads, ...page.filter((t) => !ids.has(t.threadId))],
+        threads: [...s.threads, ...page.filter((t) => !ids.has(t.threadId)).map((t) => mergeProjectedMeta(previous.get(t.threadId), t, "projected"))],
         older: { loading: false, loaded: true, done: page.length < OLDER_PAGE, cursor: page.at(-1) ?? before },
       };
     });
@@ -233,21 +235,31 @@ export function setSearch(q: string): void {
   }, 250);
 }
 
-export function mergeProjectedMeta(previous: ThreadMeta | undefined, raw: ThreadMeta): ThreadMeta {
+export type MetaSource = "raw" | "projected";
+
+/**
+ * Merge one Thread row. A raw event meta never carries the daemon projection, so it preserves the
+ * last value; a complete projected response is authoritative and clears it; an incomplete projected
+ * response preserves it, or reports `unknown` when there is nothing to preserve.
+ */
+export function mergeProjectedMeta(previous: ThreadMeta | undefined, raw: ThreadMeta, source: MetaSource): ThreadMeta {
   const sameOrder = previous?.orderId === raw.orderId;
+  const projectedPartial = source === "projected" && raw.childrenPartial === true;
+  const preserve = sameOrder && (source === "raw" || projectedPartial);
+  const taskStatus = raw.taskStatus ?? (preserve ? previous?.taskStatus : undefined) ?? (projectedPartial ? "unknown" : undefined);
   return norm({
     ...raw,
-    ...(sameOrder && raw.taskStatus === undefined && previous?.taskStatus !== undefined ? { taskStatus: previous.taskStatus } : {}),
-    ...(sameOrder && raw.pendingChildren === undefined && previous?.pendingChildren !== undefined ? { pendingChildren: previous.pendingChildren } : {}),
-    ...(sameOrder && raw.childrenPartial === undefined && previous?.childrenPartial !== undefined ? { childrenPartial: previous.childrenPartial } : {}),
+    ...(taskStatus !== undefined ? { taskStatus } : {}),
+    ...(preserve && raw.pendingChildren === undefined && previous?.pendingChildren !== undefined ? { pendingChildren: previous.pendingChildren } : {}),
+    ...(preserve && raw.childrenPartial === undefined && previous?.childrenPartial !== undefined ? { childrenPartial: previous.childrenPartial } : {}),
   });
 }
 
-function upsertThread(raw: ThreadMeta): void {
+function upsertThread(raw: ThreadMeta, source: MetaSource): void {
   set((s) => {
     // Live events from other channels must not leak into the visible Feed (v4-11).
     const previous = s.threads.find((t) => t.threadId === raw.threadId) ?? (s.detail?.meta.threadId === raw.threadId ? s.detail.meta : undefined);
-    const meta = mergeProjectedMeta(previous, raw);
+    const meta = mergeProjectedMeta(previous, raw, source);
     const detail = s.detail && s.detail.meta.threadId === meta.threadId ? { ...s.detail, meta } : s.detail;
     if ((meta.channel ?? "default") !== s.channel) return { detail };
     const i = s.threads.findIndex((t) => t.threadId === meta.threadId);
@@ -267,7 +279,7 @@ function scheduleTaskStatusRefresh(threadId: string): void {
     void Promise.all(ids.map(async (id) => {
       try {
         const detail = await api.thread(id, { limit: 1 });
-        upsertThread(detail.meta);
+        upsertThread(detail.meta, "projected");
       } catch {
         // The last projection remains visible; opening detail reports a partial view if Root is down.
       }
@@ -367,9 +379,15 @@ function onNotification(method: string, params: any): void {
   switch (method) {
     case "thread/event": {
       const { env, meta } = params as { env: ThreadEnvelope; meta?: ThreadMeta };
-      if (meta) upsertThread(meta);
+      if (meta) upsertThread(meta, "raw");
       if (meta?.parentThreadId && meta.parentThreadId === state.detail?.meta.threadId && env.event.type !== "order.heartbeat") {
         set({ linkedActivity: env.eventId });
+      }
+      // A follow-up changes the latest Order; re-project so delegated work that is still running
+      // comes back instead of waiting for a reconnect (#219/#220).
+      if ((env.event.type === "order.created" || env.event.type === "order.replaced") &&
+          (state.threads.some((thread) => thread.parentThreadId === env.threadId) || state.detail?.meta.threadId === env.threadId)) {
+        scheduleTaskStatusRefresh(env.threadId);
       }
       if (meta?.parentThreadId && env.event.type !== "order.heartbeat") scheduleTaskStatusRefresh(meta.parentThreadId); else if (env.event.type === "order.reported" || (env.event.type === "order.closed" && state.threads.some((thread) => thread.parentThreadId === env.threadId))) {
         scheduleTaskStatusRefresh(env.threadId);
@@ -484,6 +502,8 @@ export async function openThread(threadId: string): Promise<void> {
   }
   try {
     const d = await api.thread(threadId, { limit: 100 });
+    // The detail response is the authoritative projection; propagate it to the Feed row too.
+    upsertThread(d.meta, "projected");
     set((s) => {
       // Merge in any live events that arrived while fetching.
         const pending = s.detail?.meta.threadId === threadId ? s.detail.events : [];
@@ -492,7 +512,8 @@ export async function openThread(threadId: string): Promise<void> {
         d.events,
         pending.filter((e) => !known.has(e.eventId)),
       );
-      return { detail: { meta: norm(d.meta), events, hasMore: d.hasMore }, live: liveFromEvents(events, s.live) };
+      const meta = s.threads.find((t) => t.threadId === threadId) ?? s.detail?.meta ?? norm(d.meta);
+      return { detail: { meta, events, hasMore: d.hasMore }, live: liveFromEvents(events, s.live) };
     });
   } catch (err) {
     set({ error: (err as Error).message, detail: undefined });
