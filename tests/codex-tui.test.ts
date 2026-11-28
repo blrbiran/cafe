@@ -299,8 +299,14 @@ describe("barista start reports a Barista that cannot start (#82)", () => {
 
   it("reports a worker that exits at once, with its reason and log, and leaves nothing behind", async () => {
     const { tmp, dir } = workDir("crashes");
-    const bin = join(tmp, "fails.sh");
-    writeFileSync(bin, "#!/bin/sh\necho 'cafe: this worker cannot start here' >&2\nexit 1\n");
+    // A supported Pi name that passes the isolation probe, then fails at once: the worker's own
+    // reason must reach the person (#82) without the probe refusing an unverified binary first.
+    const bin = join(tmp, "pi");
+    writeFileSync(bin, `#!${process.execPath}\n` + `const fs = require("node:fs");
+const tools = ["read","grep","find","ls","cafe_ask","cafe_agents","cafe_reply","cafe_decline"];
+if (process.argv.slice(2).includes("--version")) { console.log("1.6.0"); process.exit(0); }
+if (process.env.CAFE_PROBE_OUT) { fs.writeFileSync(process.env.CAFE_PROBE_OUT, JSON.stringify({ protocol: 1, agent: "pi", tools, all: tools })); process.stdin.resume(); setInterval(() => {}, 1000); }
+else { console.error("cafe: this worker cannot start here"); process.exit(1); }`);
     const { chmodSync } = await import("node:fs");
     chmodSync(bin, 0o755);
     process.env.CAFE_PI_BIN = bin;
