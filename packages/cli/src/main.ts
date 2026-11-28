@@ -106,7 +106,13 @@ function isLocalDaemon(): boolean {
   return host === "localhost" || host === "::1" || /^127\.\d+\.\d+\.\d+$/.test(host);
 }
 
-async function cancelOrder(threadId: string, orderId: string | undefined, operator = false): Promise<{}> {
+interface CancelResult {
+  cascaded?: Array<{ threadId: string; orderId: string }>;
+  notInThisDaemon?: Array<{ threadId: string; orderId: string; host: string }>;
+  partial?: boolean;
+}
+
+async function cancelOrder(threadId: string, orderId: string | undefined, operator = false): Promise<CancelResult> {
   if (!isLocalDaemon()) throw new Error("run cafe cancel on the Host that owns this Order");
   const thread = encodeURIComponent(threadId);
   const target = orderId ?? (await api<{ meta: ThreadMeta }>(`/api/threads/${thread}`)).meta.orderId;
@@ -1175,7 +1181,11 @@ program
   .option("--operator", "cancel as the local operator (requires --order)")
   .action(async (id: string, flags: { order?: string; operator?: boolean }) => {
     if (flags.operator && !flags.order) throw new Error("--operator requires --order <orderId>");
-    out(`cancelled ${id}`, await cancelOrder(id, flags.order, flags.operator));
+    const result = await cancelOrder(id, flags.order, flags.operator);
+    out(`cancelled ${id}`, result);
+    for (const child of result.cascaded ?? []) console.log(`  cancelled linked task ${child.threadId} (${child.orderId})`);
+    for (const child of result.notInThisDaemon ?? []) console.log(`  linked task ${child.threadId} (${child.orderId}) runs on ${child.host}; cancel it there`);
+    if (result.partial) console.log("  note: this Host could not enumerate every linked task");
   });
 
 /** User-added aliases only (legacy names and the stable id are not display candidates). */

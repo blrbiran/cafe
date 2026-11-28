@@ -636,9 +636,13 @@ export class CafeClient {
 
   private readonly askedOrders = new Map<string, string>();
 
-  async cancel(threadId: string, orderId = this.askedOrders.get(threadId)): Promise<void> {
+  async cancel(threadId: string, orderId = this.askedOrders.get(threadId)): Promise<{
+    cascaded?: Array<{ threadId: string; orderId: string }>;
+    notInThisDaemon?: Array<{ threadId: string; orderId: string; host: string }>;
+    partial?: boolean;
+  }> {
     if (!orderId) throw new RpcError("bad_request", "give the exact Order ID to cancel");
-    await this.req("order/cancel-exact", { threadId, orderId });
+    return this.peer!.request("order/cancel-exact", { threadId, orderId });
   }
 
   close(): void {

@@ -2947,6 +2947,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (p.parentThreadId && parent!.threadId !== p.parentThreadId) {
       throw new RpcError("unknown_parent", `parent order ${p.parentOrderId} is not in thread ${p.parentThreadId}`);
     }
+    // A cancelled parent cannot adopt new delegated work; the cascade already ran. An
+    // escalation/clarification is created after its parent Order closes by design, so it is exempt.
+    if (parent && p.parentThreadId && !p.escalate) {
+      const closed = this.closingEvent(parent.threadId, parent.orderId);
+      if (closed?.event.type === "order.closed" && closed.event.status === "cancelled") {
+        throw new RpcError("conflict", "the parent task is cancelled; linked work cannot be created");
+      }
+    }
     if (p.escalate) {
       const agentId = peer?.meta.agentId as string | undefined;
       if (!agentId || this.agents.get(agentId) !== peer || !this.wasDelivered(parent!, agentId, this.host)) {
@@ -3220,6 +3228,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (parent?.from.host !== this.host || !digest || !key.success || ownershipDigest(key.data) !== digest ||
       !this.wasDelivered(parent, meta.from.id, meta.from.host, true)) {
       throw new RpcError("not_owner", "open this conversation on its original Host with the client that asked the question");
+    }
+    const parentClose = this.closingEvent(parent.threadId, parent.orderId);
+    if (parentClose?.event.type === "order.closed" && parentClose.event.status === "cancelled") {
+      throw new RpcError("conflict", "the parent task is cancelled; this clarification is no longer answerable");
     }
     const decision = this.clarificationAnswerRoute(meta.from);
     // JSONL is the acceptance record. The metadata write can lag a journal append at a crash.
@@ -4305,7 +4317,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.emitEvent(t.order, { type: "order.closed", status });
   }
 
-  cancel(threadId: string, orderId: string, auth: { peer?: Peer; ownerKey?: string; connectorKey?: string; operatorKey?: string; loopback?: boolean }): {} {
+  cancel(threadId: string, orderId: string, auth: { peer?: Peer; ownerKey?: string; connectorKey?: string; operatorKey?: string; loopback?: boolean }): {
+    cascaded?: Array<{ threadId: string; orderId: string }>;
+    notInThisDaemon?: Array<{ threadId: string; orderId: string; host: string }>;
+    partial?: boolean;
+  } {
     if (typeof threadId !== "string" || !threadId || typeof orderId !== "string" || !orderId) {
       throw new RpcError("bad_request", "threadId and orderId are required to cancel an Order");
     }
@@ -4338,7 +4354,60 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     this.emitEvent(t.order, { type: "order.cancelled", by: actor?.kind === "operator" ? "operator" : t.order.from.address }, { actor });
     this.close(t, "cancelled");
-    return {};
+    const cascade = this.cascadeCancel(t.order.threadId, t.order.orderId, actor);
+    return {
+      ...(cascade.cascaded.length ? { cascaded: cascade.cascaded } : {}),
+      ...(cascade.notInThisDaemon.length ? { notInThisDaemon: cascade.notInThisDaemon } : {}),
+      ...(cascade.partial ? { partial: true } : {}),
+    };
+  }
+
+  /**
+   * Cancel the current open Order of every linked child Thread (#139). Children owned by another
+   * Host are reported, never impersonated: the local journal has no proof that this owner may
+   * cancel them. Terminal child Threads are still walked so an open grandchild is not orphaned.
+   */
+  private cascadeCancel(parentThreadId: string, parentOrderId: string, actor: ThreadEnvelope["actor"]): {
+    cascaded: Array<{ threadId: string; orderId: string }>;
+    notInThisDaemon: Array<{ threadId: string; orderId: string; host: string }>;
+    partial: boolean;
+  } {
+    const cascaded: Array<{ threadId: string; orderId: string }> = [];
+    const notInThisDaemon: Array<{ threadId: string; orderId: string; host: string }> = [];
+    const seen = new Set<string>();
+    const queue: Array<{ threadId: string; orderId: string; depth: number }> = [];
+    const enqueue = (threadId: string, orderId: string, depth: number) => {
+      const key = `${threadId}:${orderId}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      queue.push({ threadId, orderId, depth });
+    };
+    enqueue(parentThreadId, parentOrderId, 0);
+    let partial = false;
+    while (queue.length) {
+      const item = queue.shift()!;
+      if (item.depth > 64) {
+        partial = true;
+        continue;
+      }
+      const children = this.store.listThreadsByParent(item.threadId, 10_000);
+      if (children.length >= 10_000) partial = true;
+      for (const child of children) {
+        if (child.parentOrderId !== item.orderId) continue;
+        const open = [...this.tracking.values()].find((candidate) => candidate.status === "open" && candidate.order.threadId === child.threadId);
+        if (open && open.status === "open") {
+          if (open.order.from.host === this.host) {
+            this.emitEvent(open.order, { type: "order.cancelled", by: open.order.from.address, reason: "parent_cancelled" }, { actor });
+            this.close(open, "cancelled");
+            cascaded.push({ threadId: child.threadId, orderId: open.order.orderId });
+          } else {
+            notInThisDaemon.push({ threadId: child.threadId, orderId: open.order.orderId, host: open.order.from.host });
+          }
+        }
+        enqueue(child.threadId, open?.order.orderId ?? child.orderId, item.depth + 1);
+      }
+    }
+    return { cascaded, notInThisDaemon, partial };
   }
 
   /**
