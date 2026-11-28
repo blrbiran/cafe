@@ -1220,6 +1220,23 @@ export class Store {
     return rows.map((r) => ({ channel: r.channel, threads: r.n, lastActivityAt: r.at }));
   }
 
+  /** Terminal outcome counts per channel, so a health view can show a failure rate (#190). */
+  channelOutcomes(): Map<string, { done: number; failed: number; cancelled: number; open: number }> {
+    const rows = this.db.prepare("SELECT COALESCE(channel, 'default') AS channel, status AS status, COUNT(*) AS n FROM threads GROUP BY COALESCE(channel, 'default'), status").all() as {
+      channel: string;
+      status: string;
+      n: number;
+    }[];
+    const out = new Map<string, { done: number; failed: number; cancelled: number; open: number }>();
+    for (const row of rows) {
+      const entry = out.get(row.channel) ?? { done: 0, failed: 0, cancelled: 0, open: 0 };
+      if (row.status === "done" || row.status === "failed" || row.status === "cancelled") entry[row.status] += row.n;
+      else entry.open += row.n;
+      out.set(row.channel, entry);
+    }
+    return out;
+  }
+
   /** Finished threads whose last activity is before `cutoff` (candidates for pruning). */
   /** Rows whose last activity is older than the cutoff and that already finished (#34: push both filters to SQL). */
   staleThreads(cutoff: number, statuses: ThreadMeta["status"][] = ["done", "failed", "cancelled"]): ThreadMeta[] {

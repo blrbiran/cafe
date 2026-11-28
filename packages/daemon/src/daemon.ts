@@ -461,7 +461,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.hostAliases = [...opts.config.aliases];
     this.hostLegacyAliases = [...(opts.config.legacyAliases ?? [])];
     this.store = new Store(opts.home);
-    this.operatorKeyDigest = loadOperatorDigest(opts.home, this.store, opts.log ?? ((m) => console.error(`[cafe ${opts.host ?? "daemon"}] ${m}`)));
+    this.operatorKeyDigest = loadOperatorDigest(opts.home, this.store, opts.log ?? ((m) => console.error(`[cafe] ${m}`)));
     this.testTeamRosterAckFeature = opts.testTeamRosterAckFeature === true;
     this.teamRosterCasStates = this.store.getKv<Record<string, TeamRosterCasState>>("teamRosterCas") ?? {};
     this.hostId = this.store.getHostIdentityByHost(this.host)?.hostId ?? this.host;
@@ -1538,6 +1538,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           };
         });
         const threads = [...this.metas.values()].filter((m) => (m.channel ?? DEFAULT_CHANNEL) === t.channel);
+        const outcome = this.store.channelOutcomes().get(t.channel);
         return {
           ...t,
           // A child sees the network registry (and therefore whether any member is online) but only
@@ -1551,6 +1552,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           authoritative: t.authoritative === true,
           revision: t.revision,
           openThreads: threads.filter((m) => m.status === "routing" || m.status === "delivering" || m.status === "working").length,
+          ...(outcome ? { failedThreads: outcome.failed, doneThreads: outcome.done + outcome.cancelled } : {}),
           ...(threads.length ? { lastActivityAt: Math.max(...threads.map((m) => m.lastActivityAt ?? m.createdAt)) } : {}),
           // Whether this roster reaches the Root; `partial` is about Thread metrics only (v4-12 D8).
           rosterShared: this.isRoot || this.rootSupports("teams"),
@@ -1562,6 +1564,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   channels() {
     const all = this.teams();
     const stats = new Map(this.store.channelStats().map((s) => [s.channel, s]));
+    const outcomes = this.store.channelOutcomes();
     for (const t of all) {
       const s = stats.get(t.channel) ?? { channel: t.channel, threads: 0, lastActivityAt: 0 };
       stats.set(t.channel, s);
@@ -1569,10 +1572,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return [...stats.values()]
       .map((s) => {
         const teams = all.filter((t) => t.channel === s.channel).map((t) => ({ team: t.team, host: t.host }));
+        const outcome = outcomes.get(s.channel);
         return {
           name: s.channel,
           threads: s.threads,
           lastActivityAt: s.lastActivityAt || undefined,
+          ...(outcome ? { failedThreads: outcome.failed, doneThreads: outcome.done + outcome.cancelled } : {}),
           teams,
           ...(teams.length > 1 ? { conflict: true } : {}),
         };

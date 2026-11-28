@@ -214,3 +214,22 @@ describe("projectThreadTaskStatus", () => {
     ])).toBe("working");
   });
 });
+
+describe("channel outcomes", () => {
+  it("counts terminal Threads by outcome for a health view (#190)", async () => {
+    const { mkdtempSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { Store } = await import("../packages/daemon/src/store.ts");
+    const store = new Store(mkdtempSync(join(tmpdir(), "cafe-outcomes-")));
+    const put = (id: string, status: string) => store.putThread({
+      threadId: id, orderId: `o-${id}`, kind: "order", channel: "ops",
+      from: { id: "cli:x", address: "cli@x", host: "x" }, targets: [], status: status as never,
+      summary: id, summaryTurn: 1, createdAt: 1, file: store.threadFile(id, 1), turns: 1, replies: [], declines: [],
+    });
+    put("a", "done");
+    put("b", "failed");
+    put("c", "working");
+    expect(store.channelOutcomes().get("ops")).toEqual({ done: 1, failed: 1, cancelled: 0, open: 1 });
+  });
+});

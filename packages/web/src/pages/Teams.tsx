@@ -80,6 +80,7 @@ export function TeamsPage() {
                 <span className="mono">#{x.channel}</span>
                 {channels.find((c) => c.name === x.channel)?.conflict && <span title={t.channelConflict}>⚠</span>}
                 <span>{x.openThreads} {t.openThreads}</span>
+                {!!x.failedThreads && <span className="text-danger">{x.failedThreads} {t.failedThreads}</span>}
                 {x.partial && <span>{t.partialTeam}</span>}
               </div>
               <div className="flex flex-wrap gap-1.5">
@@ -110,6 +111,7 @@ export function TeamsPage() {
                 <h2 className="m-0 text-xl text-fg-strong">{team.team}</h2>
                 <div className="text-sm text-muted">
                   <span className="mono">#{team.channel}</span> · {team.online}/{team.total} {t.onlineOf} · {team.openThreads} {t.openThreads}
+                  {!!team.failedThreads && <span className="text-danger"> · {team.failedThreads} {t.failedThreads}</span>}
                   {team.partial ? ` · ${t.partialTeam}` : ""}
                   {team.revision ? ` · ${t.teamRevision} ${team.revision}` : ""}
                   {team.authoritative ? ` · ${t.authoritativeRoster}` : ""}

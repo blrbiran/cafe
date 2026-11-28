@@ -31,6 +31,9 @@ export interface ChannelInfo {
   name: string;
   threads: number;
   lastActivityAt?: number;
+  /** Terminal Threads by outcome, so the channel list can show a failure rate (#190). */
+  failedThreads?: number;
+  doneThreads?: number;
   teams: { team: string; host: string }[];
   /** More than one team uses this channel; a message without a target is ambiguous (v4-13). */
   conflict?: boolean;
@@ -44,6 +47,9 @@ export interface TeamView {
   online: number;
   total: number;
   openThreads: number;
+  /** Terminal Threads by outcome for this team channel (#190). */
+  failedThreads?: number;
+  doneThreads?: number;
   lastActivityAt?: number;
   partial?: boolean;
   /** v4-13: the roster came from `.cafe`; its revision moves on every real change. */
