@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import type { CafeClient, OrderHandle } from "@cafe/protocol/client";
+import type { CafeClient } from "@cafe/protocol/client";
 import type { ThreadMeta } from "@cafe/protocol";
 import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
 
@@ -15,7 +15,7 @@ describe("cross-turn task status", () => {
     cleanup.push(d.stop);
     let releaseDev!: () => void;
     const barrier = new Promise<void>((resolve) => { releaseDev = resolve; });
-    let child: OrderHandle | undefined;
+    let child: { orderId: string; threadId: string } | undefined;
     let leadClient: CafeClient | undefined;
     let turn = 0;
 
