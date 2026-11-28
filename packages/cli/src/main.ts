@@ -1115,6 +1115,21 @@ program
     out(`operator override recorded for ${id}${attachments.length ? ` with ${attachments.length} attachment(s)` : ""}`, res);
   });
 
+const operator = program.command("operator").description("manage this Host's local operator credential");
+operator
+  .command("rotate")
+  .description("replace the local operator key; the previous key stops working immediately")
+  .option("--reset", "recover when the current key is lost; abandons the old operator authority")
+  .option("-y, --yes", "confirm the reset")
+  .action(async (o: { reset?: boolean; yes?: boolean }) => {
+    if (o.reset && !o.yes) throw new Error("--reset abandons the current operator authority; rerun with --yes");
+    await ensureDaemon();
+    const headers: Record<string, string> = { "x-cafe-operator-reset": o.reset ? "1" : "0" };
+    if (!o.reset) headers["x-cafe-operator-key"] = localOperatorKey();
+    await api("/api/operator/rotate", { method: "POST", headers, body: JSON.stringify({}) });
+    out(o.reset ? "operator key reset; the previous key no longer works" : "operator key rotated; the previous key no longer works", { rotated: true, reset: !!o.reset });
+  });
+
 program
   .command("tail")
   .description("follow routed / delivered / acked / replied / closed events across the network")

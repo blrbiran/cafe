@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 import { Agent as HttpsAgent } from "node:https";
 import { createHash, randomBytes, randomUUID, timingSafeEqual, X509Certificate } from "node:crypto";
-import { closeSync, createReadStream, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, createReadStream, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { networkInterfaces } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { ulid } from "ulid";
@@ -96,11 +96,11 @@ function assignmentHash(order: Order, targetAgentId: string, targetHostId: strin
   return createHash("sha256").update(canonicalJson(wire)).digest("hex");
 }
 
-function loadOperatorDigest(home: string, store: Store): string {
+function loadOperatorDigest(home: string, store: Store, log?: (message: string) => void): string {
   const file = join(home, "operator.key");
   const priorDigest = store.getKv<string>("operator-key-digest");
   if (!existsSync(file)) {
-    if (priorDigest) throw new Error(`operator key is missing from ${file}; restore it from backup before starting Cafe`);
+    if (priorDigest) throw new Error(`operator key is missing from ${file}; restore it from backup before starting Cafe, or run \`cafe operator reset --yes\` to abandon this Host's operator authority`);
     try {
       writeFileSync(file, randomBytes(32).toString("hex"), { flag: "wx", mode: 0o600 });
     } catch (error) {
@@ -108,12 +108,44 @@ function loadOperatorDigest(home: string, store: Store): string {
     }
   }
   const key = readFileSync(file, "utf8");
-  if (!/^[0-9a-f]{64}$/.test(key)) throw new Error(`invalid Cafe operator key at ${file}`);
-  if ((statSync(file).mode & 0o077) !== 0) throw new Error(`Cafe operator key must be mode 0600: ${file}`);
+  if (!/^[0-9a-f]{64}$/.test(key)) throw new Error(`invalid Cafe operator key at ${file}; restore it from backup or run \`cafe operator reset --yes\``);
+  // A loose permission bit is a recoverable fault: tighten it and keep running rather than
+  // refusing to start (#216).
+  if ((statSync(file).mode & 0o077) !== 0) {
+    chmodSync(file, 0o600);
+    log?.(`tightened ${file} permissions to 0600`);
+  }
   const digest = ownershipDigest(key);
-  if (priorDigest && priorDigest !== digest) throw new Error("Cafe operator key does not match its stored digest");
+  if (priorDigest && priorDigest !== digest) throw new Error(`Cafe operator key does not match its stored digest; restore it from backup or run \`cafe operator reset --yes\` to abandon this Host's operator authority`);
   if (!priorDigest) store.setKv("operator-key-digest", digest);
   return digest;
+}
+
+/** Generate a fresh operator key, verifying the caller against the current one unless reset is explicit. */
+function writeOperatorKey(home: string, store: Store, log: (message: string) => void, opts: { currentKey?: string; reset?: boolean }): string {
+  let digest = "";
+  try { digest = loadOperatorDigest(home, store, log); }
+  catch (error) {
+    if (!opts.reset) throw error;
+    log(`resetting the operator key: ${(error as Error).message}`);
+  }
+  if (!opts.reset && ownershipDigest(opts.currentKey ?? "") !== digest) {
+    throw new RpcError("unauthorized", "operator key rotation requires the current local operator credential");
+  }
+  const file = join(home, "operator.key");
+  const key = randomBytes(32).toString("hex");
+  const staged = `${file}.${Date.now()}.tmp`;
+  try {
+    writeFileSync(staged, key, { mode: 0o600, flag: "wx" });
+    renameSync(staged, file);
+  } catch (error) {
+    try { unlinkSync(staged); } catch { /* the staged copy may already be gone */ }
+    throw error;
+  }
+  const next = ownershipDigest(key);
+  store.setKv("operator-key-digest", next);
+  log(`rotated ${file}`);
+  return next;
 }
 
 export interface DaemonOptions {
@@ -429,7 +461,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.hostAliases = [...opts.config.aliases];
     this.hostLegacyAliases = [...(opts.config.legacyAliases ?? [])];
     this.store = new Store(opts.home);
-    this.operatorKeyDigest = loadOperatorDigest(opts.home, this.store);
+    this.operatorKeyDigest = loadOperatorDigest(opts.home, this.store, opts.log ?? ((m) => console.error(`[cafe ${opts.host ?? "daemon"}] ${m}`)));
     this.testTeamRosterAckFeature = opts.testTeamRosterAckFeature === true;
     this.teamRosterCasStates = this.store.getKv<Record<string, TeamRosterCasState>>("teamRosterCas") ?? {};
     this.hostId = this.store.getHostIdentityByHost(this.host)?.hostId ?? this.host;
@@ -544,6 +576,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   verifyOperatorCredential(candidate: string | undefined): boolean {
     if (!candidate || !/^[0-9a-f]{64}$/.test(candidate)) return false;
     return timingSafeEqual(Buffer.from(ownershipDigest(candidate), "hex"), Buffer.from(this.operatorKeyDigest, "hex"));
+  }
+
+  /** Rotate the local operator key in place; `reset` is the explicit recovery when the old key is lost. */
+  rotateOperatorKey(opts: { currentKey?: string; reset?: boolean }): { rotated: true } {
+    this.operatorKeyDigest = writeOperatorKey(this.store.home, this.store, (m) => this.log(m), opts);
+    return { rotated: true };
   }
 
   createHostInvite(input: { name?: string; replaceHost?: string }): { inviteCode: string; hostId: string; host: string; expiresAt: number } {

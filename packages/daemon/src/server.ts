@@ -916,6 +916,12 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     await daemon.catchUpClarification(match[1]!, match[2]!);
     return send(res, 200, daemon.answerClarification(match[1]!, match[2]!, input, typeof ownerKey === "string" ? ownerKey : undefined));
   }
+  if (m === "POST" && path === "/api/operator/rotate") {
+    if (!isLoopback(req)) throw new RpcError("unauthorized", "operator key rotation is local only");
+    const reset = req.headers["x-cafe-operator-reset"] === "1";
+    const current = req.headers["x-cafe-operator-key"];
+    return send(res, 200, daemon.rotateOperatorKey({ currentKey: typeof current === "string" ? current : undefined, reset }));
+  }
   if (m === "POST" && (match = /^\/api\/threads\/([^/]+)(?:\/orders\/([^/]+))?\/cancel$/.exec(path))) {
     const loopback = isLoopback(req);
     if (!loopback && !(req.socket instanceof TLSSocket)) throw new RpcError("tls_required", "remote cancellation requires HTTPS");
