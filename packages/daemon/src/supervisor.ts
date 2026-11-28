@@ -1,6 +1,6 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -57,6 +57,8 @@ export interface Worker {
   warning?: string;
   /** The worker's own explanation of its last failure (its last stderr lines). */
   lastError?: string;
+  /** Stable read-only preflight failure class, for the CLI and the API. */
+  probeCode?: ProbeCode;
   /** Recent output lines, to explain a failure. */
   tail: string[];
   logPath: string;
@@ -81,6 +83,8 @@ export interface WorkerInfo {
   warning?: string;
   /** Why the worker last exited, in its own words (e.g. "cafe: … / next: …"). */
   lastError?: string;
+  /** Read-only preflight failure class (`unsupported_runtime`, `tool_leak`, …). */
+  probeCode?: string;
   /** The per-worker log with the full output. */
   log: string;
 }
@@ -113,6 +117,11 @@ export interface SupervisorOptions {
   onTeamMemberStopping?: (rosterDir: string, member: string) => void;
   /** Override the isolated Pi/OMP no-model isolation probe (tests only). */
   probeScript?: string;
+  /**
+   * Tests only: launch a read-only worker whose binary is not a supported Pi/OMP runtime without
+   * the isolation probe. Production never sets this; an unknown read-only binary stays refused.
+   */
+  trustUnverifiedRuntime?: boolean;
   /** Give up after this many consecutive failed starts (default 3). */
   failAfter?: number;
   /** An exit this soon after launch counts as a failed start (default 30s). */
@@ -124,20 +133,54 @@ const GUARD = join(here, "proc", "guard.mjs");
 /** After a worker's leader exits, give the pipes this long, then SIGKILL the group (grandchildren). */
 const EXIT_DRAIN_MS = 1000;
 const EXIT_NOT_FOUND = 127;
-const PI_READONLY_TOOLS = "read,grep,find,ls,cafe_ask,cafe_agents,cafe_reply,cafe_decline";
-const OMP_READONLY_TOOLS = "read,grep,glob,cafe_ask,cafe_agents,cafe_reply,cafe_decline";
+export type ReadonlyAgent = "pi" | "omp";
+export type ProbeCode = "not_found" | "extension_not_found" | "unsupported_runtime" | "probe_protocol_error" | "probe_timeout" | "tool_leak" | "probe_unavailable";
 
-export function readonlyToolArgs(agent: "pi" | "omp", cafeExtension: string): string[] {
-  const tools = agent === "pi" ? PI_READONLY_TOOLS : OMP_READONLY_TOOLS;
-  return ["--tools", tools, ...(agent === "pi" ? ["--no-mcp"] : []), "--no-extensions", "-e", cafeExtension];
+/** One table drives the launch flags, the probe's expected set and the cache digest. */
+const READONLY_RUNTIMES: Record<ReadonlyAgent, { tools: string; version: RegExp; tested: string }> = {
+  pi: { tools: "read,grep,find,ls,cafe_ask,cafe_agents,cafe_reply,cafe_decline", version: /^(?:pi[ @])?(\d+)\.(\d+)\./i, tested: "1.6" },
+  omp: { tools: "read,grep,glob,cafe_ask,cafe_agents,cafe_reply,cafe_decline", version: /^(?:omp\/|omp v?)?(\d+)\.(\d+)\./i, tested: "19.0" },
+};
+
+export function readonlyToolArgs(agent: ReadonlyAgent, cafeExtension: string): string[] {
+  return ["--tools", READONLY_RUNTIMES[agent].tools, ...(agent === "pi" ? ["--no-mcp"] : []), "--no-extensions", "-e", cafeExtension];
 }
 
-export interface ProbeResult { supported: boolean; binaryHash: string; reason?: string; fromCache?: boolean; }
+export function expectedReadonlyTools(agent: ReadonlyAgent): string[] {
+  return READONLY_RUNTIMES[agent].tools.split(",");
+}
 
-function hashFile(path: string): string { return createHash("sha256").update(readFileSync(path)).digest("hex"); }
+export interface ProbeResult {
+  supported: boolean;
+  binaryHash: string;
+  reason?: string;
+  code?: ProbeCode;
+  protocol?: number;
+  tools?: string[];
+  fromCache?: boolean;
+}
 
-function isPiRuntime(value: string): boolean { return /^pi[ @]/i.test(value.trim()); }
-function isOmpRuntime(value: string): boolean { return /^omp\//i.test(value.trim()); }
+function hashFile(path: string): string {
+  try { return createHash("sha256").update(readFileSync(path)).digest("hex"); }
+  catch { return ""; }
+}
+
+/** A minimal environment for an unverified binary: no token, daemon, node injection or user profile. */
+function sanitizedEnv(home: string): NodeJS.ProcessEnv {
+  return {
+    PATH: process.env.PATH ?? "",
+    ...(process.env.LANG ? { LANG: process.env.LANG } : {}),
+    ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}),
+    ...(process.env.SYSTEMROOT ? { SYSTEMROOT: process.env.SYSTEMROOT } : {}),
+    HOME: home,
+    XDG_CONFIG_HOME: join(home, "xdg_config_home"),
+    XDG_CACHE_HOME: join(home, "xdg_cache_home"),
+    XDG_DATA_HOME: join(home, "xdg_data_home"),
+    XDG_STATE_HOME: join(home, "xdg_state_home"),
+    PI_OFFLINE: "1",
+  };
+}
+
 type WriteScope = { path: string; ancestors: string[] };
 type RosterWriteScope = { rosterDir: string; member: string; scope: WriteScope; tui?: { reservationId: string; stale: boolean } };
 interface TeamSyncIntent {
@@ -207,17 +250,34 @@ function agentKind(bin: string): "pi" | "omp" | undefined {
   const name = basename(bin).toLowerCase();
   return name === "pi" ? "pi" : name === "omp" ? "omp" : undefined;
 }
-function compatibleRuntime(binary: string, agent: "pi" | "omp"): boolean {
-  const version = spawnSync(binary, ["--version"], { encoding: "utf8", timeout: 5000 });
-  if (version.error || version.status !== 0) return false;
+function runtimeVersion(binary: string, agent: ReadonlyAgent, home: string): string | undefined {
+  const version = spawnSync(binary, ["--version"], { encoding: "utf8", timeout: 5000, env: sanitizedEnv(home) });
+  if (version.error || version.status !== 0) return undefined;
   const reported = `${version.stdout}${version.stderr}`.trim();
-  return agent === "pi" ? isPiRuntime(reported) || (!isOmpRuntime(reported) && /^\d+\.\d+\.\d+$/i.test(reported)) : isOmpRuntime(reported) || (!isPiRuntime(reported) && /^\d+\.\d+\.\d+$/i.test(reported));
+  const match = READONLY_RUNTIMES[agent].version.exec(reported);
+  return match ? `${match[1]}.${match[2]}` : undefined;
 }
+
+function compatibleRuntime(binary: string, agent: ReadonlyAgent, home: string): boolean {
+  return runtimeVersion(binary, agent, home) === READONLY_RUNTIMES[agent].tested;
+}
+
+export interface RuntimeProbeOptions {
+  home: string;
+  probeScript?: string;
+  path?: string;
+  /** The exact post-binary argv the worker will use. Defaults to the standard read-only argv. */
+  args?: string[];
+  /** Internal probe deadline; the supervisor allows a wider backstop. */
+  deadlineMs?: number;
+}
+
 /**
- * Hold a read-only launch until its exact executable and Cafe-extension hashes have passed an
- * isolated no-model probe. Tests inject probeScript; production uses the sibling helper.
+ * Hold a read-only launch until its exact executable, extension and argv have passed an isolated
+ * no-model probe. The extension reports the model-facing and registered tool sets; a fake write
+ * call is not required (and is not exposed by either runtime's RPC dispatcher).
  */
-export async function probeReadonlyRuntime(binary: string, agent: "pi" | "omp", cafeExtension: string, opts: { home: string; probeScript?: string; path?: string }): Promise<ProbeResult> {
+export async function probeReadonlyRuntime(binary: string, agent: ReadonlyAgent, cafeExtension: string, opts: RuntimeProbeOptions): Promise<ProbeResult> {
   const candidates = isAbsolute(binary) ? [binary] : /[\\/]/.test(binary) ? [] : (opts.path ?? process.env.PATH ?? "").split(delimiter)
     .filter(isAbsolute).map((dir) => join(dir, binary));
   let realBinary: string | undefined;
@@ -230,32 +290,84 @@ export async function probeReadonlyRuntime(binary: string, agent: "pi" | "omp", 
       break;
     } catch { /* keep looking on PATH */ }
   }
-  if (!realBinary) return { supported: false, binaryHash: "", reason: `executable '${binary}' not found. Install ${agent} and add it to the daemon's PATH, or configure an absolute executable path.` };
+  if (!realBinary) {
+    return { supported: false, code: "not_found", binaryHash: "", reason: `executable '${binary}' not found. Install ${agent} and add it to the daemon's PATH, or configure an absolute executable path.` };
+  }
   let realExtension: string;
-  try { realExtension = realpathSync(resolve(cafeExtension)); }
-  catch { return { supported: false, binaryHash: hashFile(realBinary), reason: `Cafe extension not found: ${cafeExtension}` }; }
-  if (!existsSync(realExtension)) return { supported: false, binaryHash: hashFile(realBinary), reason: `Cafe extension not found: ${cafeExtension}` };
+  try {
+    realExtension = realpathSync(resolve(cafeExtension));
+    if (!statSync(realExtension).isFile()) throw new Error("not a file");
+  } catch {
+    return { supported: false, code: "extension_not_found", binaryHash: hashFile(realBinary), reason: `Cafe extension not found: ${cafeExtension}` };
+  }
   const binaryHash = hashFile(realBinary);
-  if (!opts.probeScript) return { supported: false, binaryHash, reason: `Cafe found ${agent} at ${realBinary} but cannot verify read-only isolation for this runtime. Use a supported read-only runtime or review this worker's access settings.` };
+  if (!opts.probeScript || !hashFile(opts.probeScript)) {
+    return { supported: false, code: "probe_unavailable", binaryHash, reason: `Cafe found ${agent} at ${realBinary} but cannot verify read-only isolation for this runtime. Use a supported read-only runtime or review this worker's access settings.` };
+  }
   const extensionHash = hashFile(realExtension);
+  const probeHash = hashFile(opts.probeScript);
+  const args = opts.args ?? ["--mode", "rpc", "--no-session", ...readonlyToolArgs(agent, realExtension)];
+  const expected = expectedReadonlyTools(agent);
+  const expectedDigest = createHash("sha256").update(expected.join(",")).digest("hex");
+  const argvHash = createHash("sha256").update(JSON.stringify(args)).digest("hex");
+  const cacheable = realExtension.endsWith(".js");
   const cacheFile = join(opts.home, "runtime-probes.json");
   mkdirSync(opts.home, { recursive: true, mode: 0o700 });
-  const cache: Record<string, ProbeResult> = existsSync(cacheFile) ? JSON.parse(readFileSync(cacheFile, "utf8")) : {};
-  const key = `${realBinary}:${binaryHash}:${extensionHash}`;
-  if (cache[key]?.supported) return { ...cache[key], fromCache: true };
-  if (!compatibleRuntime(realBinary, agent)) return { supported: false, binaryHash, reason: "runtime version is not in Cafe's tested read-only table" };
-  const flags = readonlyToolArgs(agent, realExtension);
-  const result = spawnSync(process.execPath, [opts.probeScript, realBinary, agent, realExtension, ...flags], {
-    cwd: tmpdir(), env: { ...process.env, HOME: opts.home, XDG_CONFIG_HOME: join(opts.home, "xdg"), CAFE_DAEMON: "", CAFE_TOKEN: "", PI_OFFLINE: "1" },
-    encoding: "utf8", timeout: 5000,
+  let cache: Record<string, ProbeResult & { extensionHash?: string; probeHash?: string; argvHash?: string; expectedDigest?: string }> = {};
+  try { cache = JSON.parse(readFileSync(cacheFile, "utf8")); } catch { cache = {}; }
+  if (!cache || typeof cache !== "object" || Array.isArray(cache)) cache = {};
+  const key = `${realBinary}:${binaryHash}:${extensionHash}:${probeHash}:${argvHash}:${expectedDigest}`;
+  const hit = cache[key];
+  if (cacheable && hit?.supported && hit.protocol === 1 && hit.binaryHash === binaryHash &&
+      hit.extensionHash === extensionHash && hit.probeHash === probeHash &&
+      hit.argvHash === argvHash && hit.expectedDigest === expectedDigest) {
+    return { ...hit, fromCache: true };
+  }
+  if (!compatibleRuntime(realBinary, agent, opts.home)) {
+    return { supported: false, code: "unsupported_runtime", binaryHash, reason: `runtime version is not in Cafe's tested read-only table (${agent} ${READONLY_RUNTIMES[agent].tested}.x)` };
+  }
+  const out = join(opts.home, `runtime-probe-${process.pid}-${Date.now()}.json`);
+  const deadlineMs = Math.max(500, Math.min(30_000, opts.deadlineMs ?? 4000));
+  const result = spawnSync(process.execPath, [opts.probeScript, realBinary, agent, realExtension, out, ...args], {
+    cwd: tmpdir(),
+    env: { ...sanitizedEnv(opts.home), CAFE_PROBE: "", CAFE_PROBE_OUT: "", CAFE_PROBE_EXPECTED: expected.join(","), CAFE_PROBE_DEADLINE_MS: String(deadlineMs) },
+    encoding: "utf8", timeout: deadlineMs + 2000, killSignal: "SIGKILL",
   });
-  let outcome: { supported?: boolean; reason?: string };
+  try { rmSync(out, { force: true }); } catch { /* best effort */ }
+  let outcome: { supported?: boolean; code?: ProbeCode; reason?: string; protocol?: number; tools?: string[] };
   try { outcome = JSON.parse(result.stdout.trim().split(/\n/).pop()!); }
-  catch { outcome = { supported: false, reason: result.error?.message ?? `probe exited ${result.status}` }; }
-  const response = { supported: !!outcome.supported, binaryHash, ...(outcome.reason ? { reason: outcome.reason } : {}) };
-  if (response.supported) cache[key] = response; else delete cache[key];
-  writeAtomic(cacheFile, JSON.stringify(cache, null, 2));
+  catch {
+    outcome = {
+      supported: false,
+      code: result.error && (result.error as NodeJS.ErrnoException).code === "ETIMEDOUT" ? "probe_timeout" : "probe_protocol_error",
+      reason: result.error?.message ?? `probe exited ${result.status}`,
+    };
+  }
+  let response: ProbeResult = {
+    supported: !!outcome.supported,
+    binaryHash,
+    ...(outcome.code ? { code: outcome.code } : {}),
+    ...(outcome.reason ? { reason: outcome.reason } : {}),
+    ...(outcome.protocol ? { protocol: outcome.protocol } : {}),
+    ...(outcome.tools ? { tools: outcome.tools } : {}),
+  };
+  if (response.supported && hashFile(realBinary) !== binaryHash) {
+    response = { supported: false, code: "probe_protocol_error", binaryHash, reason: "runtime binary changed during the probe" };
+  }
+  if (cacheable) {
+    if (response.supported) cache[key] = { ...response, extensionHash, probeHash, argvHash, expectedDigest };
+    else delete cache[key];
+    writeAtomic(cacheFile, JSON.stringify(cache, null, 2));
+  }
   return response;
+}
+
+/** The packaged probe first, then the repository copy for source runs. */
+export function defaultProbeScript(): string | undefined {
+  const candidates = [join(here, "readonly-runtime-probe.mjs"), resolve(here, "../../../scripts/readonly-runtime-probe.mjs")];
+  return candidates.find((path) => {
+    try { return statSync(path).isFile(); } catch { return false; }
+  });
 }
 
 export function defaultExtensionPath(): string {
@@ -310,6 +422,7 @@ export class Supervisor {
   private readonly onTeamMemberStopping?: (rosterDir: string, member: string) => void;
   private readonly home: string;
   private readonly probeScript?: string;
+  private readonly trustUnverifiedRuntime: boolean;
 
   constructor(opts: SupervisorOptions) {
     this.file = join(opts.home, "baristas.json");
@@ -341,6 +454,7 @@ export class Supervisor {
     this.onTeamMemberStopping = opts.onTeamMemberStopping;
     this.home = opts.home;
     this.probeScript = opts.probeScript;
+    this.trustUnverifiedRuntime = opts.trustUnverifiedRuntime === true;
     this.env = {
       ...process.env,
       CAFE_DAEMON: opts.daemonAddr,
@@ -1127,6 +1241,7 @@ export class Supervisor {
       state: w.failed ? ("failed" as const) : w.child && w.child.exitCode === null && w.child.signalCode === null ? ("running" as const) : ("waiting" as const),
       ...(w.warning ? { warning: w.warning } : {}),
       ...(w.lastError ? { lastError: w.lastError } : {}),
+      ...(w.probeCode ? { probeCode: w.probeCode } : {}),
       log: w.logPath,
     }));
   }
@@ -1162,15 +1277,33 @@ export class Supervisor {
         return;
       }
     }
-    const agent = agentKind(w.spec.bin ?? this.piBin);
-    if (!w.spec.agent && w.spec.access !== "workspace-write" && agent) {
-      w.pendingProbe = probeReadonlyRuntime(w.spec.bin ?? this.piBin, agent, this.extension, { home: this.home, probeScript: this.probeScript, path: this.env.PATH }).catch((error: unknown): ProbeResult => ({
-        supported: false, binaryHash: "", reason: `isolation preflight failed: ${(error as Error).message}`,
+    const bin = this.workerBin(w);
+    const agent = w.spec.agent ? undefined : agentKind(bin);
+    if (!w.spec.agent && w.spec.access !== "workspace-write") {
+      // A test-only fixture binary is trusted as-is; production still refuses an unverified runtime.
+      if (!agent && this.trustUnverifiedRuntime) {
+        this.spawn(w);
+        return;
+      }
+      if (!agent) {
+        w.failed = true;
+        w.probeCode = "unsupported_runtime";
+        w.lastError = `read-only worker binary '${bin}' is not a supported Pi/OMP runtime. Use pi, omp, or a native Codex/Claude worker; a custom read-only binary is never launched with the default tool set.`;
+        this.log(`worker ${bin}: unsupported read-only runtime`);
+        this.save();
+        return;
+      }
+      w.pendingProbe = probeReadonlyRuntime(bin, agent, this.extension, {
+        home: this.home, probeScript: this.probeScript, path: this.env.PATH, args: this.runtimeArgs(w),
+      }).catch((error: unknown): ProbeResult => ({
+        supported: false, binaryHash: "", code: "probe_unavailable", reason: `isolation preflight failed: ${(error as Error).message}`,
       })).then((probe) => {
         if (w.stopping || w.child || w.failed) return;
         if (!probe.supported) {
           w.failed = true;
-          w.lastError = `read-only ${agent} runtime is unsupported: ${probe.reason ?? "isolation probe failed"}`;
+          w.probeCode = probe.code;
+          w.lastError = `read-only ${agent} runtime is unsupported${probe.code ? ` (${probe.code})` : ""}: ${probe.reason ?? "isolation probe failed"}`;
+          this.log(`worker ${bin}: ${w.lastError}`);
           this.save();
           return;
         }
@@ -1179,6 +1312,34 @@ export class Supervisor {
       return;
     }
     this.spawn(w);
+  }
+
+  private workerBin(w: Worker): string {
+    return w.spec.agent ? process.execPath : (w.spec.bin ?? this.piBin);
+  }
+
+  /** The runtime argv after the binary and GUARD; the probe receives exactly this list. */
+  private runtimeArgs(w: Worker): string[] {
+    const workDir = w.writeScope?.path ?? w.cwd ?? w.spec.dir;
+    if (w.spec.agent) {
+      return [
+        this.cliBin,
+        "barista",
+        "run",
+        "--agent",
+        w.spec.agent,
+        "--dir",
+        workDir,
+        ...(w.member ? ["--member", w.member, "--team-dir", w.rosterDir!] : []),
+        ...(w.spec.access === "workspace-write" ? ["--write"] : []),
+        ...(w.spec.model ? ["--model", w.spec.model] : []),
+        ...(w.spec.tui ? ["--tui"] : []),
+        ...(w.spec.thread ? ["--thread", w.spec.thread] : []),
+      ];
+    }
+    const kind = agentKind(this.workerBin(w));
+    const tools = w.spec.access === "workspace-write" || !kind ? ["-e", this.extension] : readonlyToolArgs(kind, this.extension);
+    return ["--mode", "rpc", "--no-session", ...tools, ...(w.spec.args ?? [])];
   }
 
   private spawn(w: Worker): void {
@@ -1198,35 +1359,17 @@ export class Supervisor {
       }
     };
     const workDir = w.writeScope?.path ?? w.cwd ?? w.spec.dir;
-    const bin = w.spec.agent ? process.execPath : (w.spec.bin ?? this.piBin);
-    const args = w.spec.agent
-      ? [
-          GUARD,
-          bin,
-          this.cliBin,
-          "barista",
-          "run",
-          "--agent",
-          w.spec.agent,
-          "--dir",
-          workDir,
-          ...(w.member ? ["--member", w.member, "--team-dir", w.rosterDir!] : []),
-          ...(w.spec.access === "workspace-write" ? ["--write"] : []),
-          ...(w.spec.model ? ["--model", w.spec.model] : []),
-          ...(w.spec.tui ? ["--tui"] : []),
-          ...(w.spec.thread ? ["--thread", w.spec.thread] : []),
-        ]
-      : [GUARD, bin, "--mode", "rpc", "--no-session", ...(
-          w.spec.access === "workspace-write" || !agentKind(bin)
-            ? ["-e", this.extension]
-            : readonlyToolArgs(agentKind(bin)!, this.extension)
-        ), ...(w.spec.args ?? [])];
+    const bin = this.workerBin(w);
+    const args = [GUARD, bin, ...this.runtimeArgs(w)];
     const scope = createHash("sha256").update(JSON.stringify([w.rosterDir ?? null, w.member ?? null, workDir, w.slot, w.spec.agent ?? w.spec.bin ?? this.piBin, w.spec.access ?? "read-only", Boolean(w.spec.tui)])).digest("hex");
-    const env = {
+    const env: NodeJS.ProcessEnv = {
       ...this.env,
       ...(w.member ? { CAFE_TEAM_MEMBER: w.member, CAFE_TEAM_DIR: w.rosterDir! } : {}),
       CAFE_AGENT_RESUME_FILE: join(this.home, "agent-identities", `${scope}.json`),
     };
+    // A daemon-level probe switch must never turn a production worker into a probe.
+    delete env.CAFE_PROBE;
+    delete env.CAFE_PROBE_OUT;
     // fd 3 is the guard's parent-death pipe: we keep our end open and never write to it.
     const child = spawn(process.execPath, args, { cwd: workDir, env, stdio: ["pipe", "pipe", "pipe", "pipe"], detached: true });
     w.child = child;

@@ -1,0 +1,149 @@
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, describe, expect, it } from "vitest";
+import cafe from "@cafe/pi-extension";
+import { expectedReadonlyTools, probeReadonlyRuntime, readonlyToolArgs } from "../packages/daemon/src/supervisor.ts";
+
+const root = mkdtempSync(join(tmpdir(), "cafe-runtime-probe-unit-"));
+afterAll(() => rmSync(root, { recursive: true, force: true }));
+const PROBE = new URL("../scripts/readonly-runtime-probe.mjs", import.meta.url).pathname;
+const SOURCE_EXTENSION = new URL("../packages/pi-extension/src/index.ts", import.meta.url).pathname;
+const BUNDLED_EXTENSION = new URL("../release/dist/pi-extension.js", import.meta.url).pathname;
+
+function fakeRuntime(name: string, script: string): string {
+  const bin = join(root, name);
+  writeFileSync(bin, `#!${process.execPath}\n${script}\n`, "utf8");
+  chmodSync(bin, 0o755);
+  return bin;
+}
+
+/** Writes the probe document for the last `--tools` value; the marker file adds a leaked tool. */
+function runtime(name: string, version: string, options: { silent?: boolean; broken?: boolean } = {}): string {
+  mkdirSync(join(root, name), { recursive: true });
+  return fakeRuntime(join(name, "pi"), `
+const fs = require("node:fs");
+const a = process.argv.slice(2);
+if (a.includes("--version")) { console.log(${JSON.stringify(version)}); process.exit(0); }
+if (!process.env.CAFE_PROBE_OUT) { setInterval(() => {}, 1000); }
+else if (${options.silent ? "true" : "false"}) { process.stdin.resume(); setInterval(() => {}, 1000); }
+else {
+  const at = a.lastIndexOf("--tools");
+  const tools = at >= 0 ? a[at + 1].split(",") : [];
+  if (fs.existsSync(${JSON.stringify(join(root, "leak-marker"))})) tools.push("mcp__fake__write");
+  fs.writeFileSync(process.env.CAFE_PROBE_OUT, ${options.broken ? '"not json"' : 'JSON.stringify({ protocol: 1, agent: "pi", tools, all: tools })'}, { mode: 0o600 });
+  process.stdin.on("data", () => console.log(JSON.stringify({ id: 1, type: "response", command: "get_state", success: true, data: {} })));
+  setInterval(() => {}, 1000);
+}
+`);
+}
+
+const extension = (() => {
+  const path = join(root, "cafe-ext.js");
+  writeFileSync(path, "export default () => {};");
+  return path;
+})();
+
+describe("read-only runtime probe", () => {
+  it("reports the model-facing and registered tool sets from probe mode", async () => {
+    const handlers = new Map<string, Function[]>();
+    const pi = {
+      on(event: string, handler: Function) { handlers.set(event, [...(handlers.get(event) ?? []), handler]); return () => {}; },
+      registerTool() {}, registerCommand() {}, registerMessageRenderer() {}, sendMessage() {},
+      getActiveTools: () => ["read", "cafe_ask"],
+      getAllTools: () => [{ name: "read" }, { name: "cafe_ask" }],
+    };
+    const out = join(root, "extension-probe.json");
+    process.env.CAFE_PROBE = "1";
+    process.env.CAFE_PROBE_OUT = out;
+    try {
+      cafe(pi as never);
+      for (const handler of handlers.get("session_start") ?? []) await handler({}, { cwd: "/definitely/not/a/cafe/dir" });
+      expect(JSON.parse(readFileSync(out, "utf8"))).toEqual({
+        protocol: 1, agent: "pi", tools: ["cafe_ask", "read"], all: ["cafe_ask", "read"],
+      });
+    } finally {
+      delete process.env.CAFE_PROBE;
+      delete process.env.CAFE_PROBE_OUT;
+    }
+  });
+
+  it("fails when the runtime does not expose tool introspection", async () => {
+    const handlers = new Map<string, Function[]>();
+    const pi = {
+      on(event: string, handler: Function) { handlers.set(event, [...(handlers.get(event) ?? []), handler]); return () => {}; },
+      registerTool() {}, registerCommand() {}, registerMessageRenderer() {}, sendMessage() {},
+    };
+    const out = join(root, "extension-no-introspection.json");
+    process.env.CAFE_PROBE = "1";
+    process.env.CAFE_PROBE_OUT = out;
+    try {
+      cafe(pi as never);
+      for (const handler of handlers.get("session_start") ?? []) await handler({}, { cwd: "/tmp" });
+      expect(existsSync(out)).toBe(false);
+      expect(readFileSync(`${out}.error`, "utf8")).toMatch(/introspection/);
+    } finally {
+      delete process.env.CAFE_PROBE;
+      delete process.env.CAFE_PROBE_OUT;
+    }
+  });
+
+  it("passes a compliant runtime and caches only an exact match", async () => {
+    const home = join(root, "cache-home");
+    const bin = runtime("cache-pi", "1.6.0");
+    const options = { home, probeScript: PROBE, deadlineMs: 1500 };
+    const result = await probeReadonlyRuntime(bin, "pi", extension, options);
+    expect(result).toMatchObject({ supported: true, protocol: 1 });
+    expect(await probeReadonlyRuntime(bin, "pi", extension, options)).toMatchObject({ supported: true, fromCache: true });
+    // A different argv is a different contract, even for the same binary.
+    const changedArgs = await probeReadonlyRuntime(bin, "pi", extension, {
+      ...options,
+      args: ["--mode", "rpc", "--no-session", "--tools", "bash,write", "--no-extensions", "-e", extension],
+    });
+    expect(changedArgs.supported).toBe(false);
+    expect(changedArgs.code).toBe("tool_leak");
+    expect(changedArgs.fromCache).toBeUndefined();
+  });
+
+  it("classifies a leaked tool, a wrong version, a silent runtime and a broken document", async () => {
+    const home = join(root, "failure-home");
+    writeFileSync(join(root, "leak-marker"), "1");
+    expect(await probeReadonlyRuntime(runtime("leak-pi", "1.6.0"), "pi", extension, { home, probeScript: PROBE, deadlineMs: 1500 }))
+      .toMatchObject({ supported: false, code: "tool_leak" });
+    rmSync(join(root, "leak-marker"));
+    expect(await probeReadonlyRuntime(runtime("future-pi", "1.7.0"), "pi", extension, { home, probeScript: PROBE, deadlineMs: 1500 }))
+      .toMatchObject({ supported: false, code: "unsupported_runtime" });
+    expect(await probeReadonlyRuntime(runtime("silent-pi", "1.6.0", { silent: true }), "pi", extension, { home, probeScript: PROBE, deadlineMs: 600 }))
+      .toMatchObject({ supported: false, code: "probe_timeout" });
+    expect(await probeReadonlyRuntime(runtime("broken-pi", "1.6.0", { broken: true }), "pi", extension, { home, probeScript: PROBE, deadlineMs: 1500 }))
+      .toMatchObject({ supported: false, code: "probe_protocol_error" });
+    expect(await probeReadonlyRuntime(runtime("missing-ext", "1.6.0"), "pi", join(root, "absent.js"), { home, probeScript: PROBE }))
+      .toMatchObject({ supported: false, code: "extension_not_found" });
+  });
+
+  it("keeps the expected set in one table", () => {
+    expect(readonlyToolArgs("pi", "/x")).toContain(expectedReadonlyTools("pi").join(","));
+    expect(readonlyToolArgs("omp", "/x")).toContain(expectedReadonlyTools("omp").join(","));
+  });
+
+  it("passes the real Pi runtime when it is installed", async () => {
+    const version = spawnSync("pi", ["--version"], { encoding: "utf8" });
+    if (version.status !== 0) return;
+    const result = await probeReadonlyRuntime("pi", "pi", SOURCE_EXTENSION, {
+      home: join(root, "real-pi-home"), probeScript: PROBE, deadlineMs: 8000,
+    });
+    expect(result).toMatchObject({ supported: true, protocol: 1 });
+    expect(result.tools?.sort()).toEqual(expectedReadonlyTools("pi").sort());
+  }, 20_000);
+
+  it("keeps a real OMP that still registers a write tool fail-closed", async () => {
+    if (!existsSync(BUNDLED_EXTENSION)) return;
+    const version = spawnSync("omp", ["--version"], { encoding: "utf8" });
+    if (version.status !== 0) return;
+    const result = await probeReadonlyRuntime("omp", "omp", BUNDLED_EXTENSION, {
+      home: join(root, "real-omp-home"), probeScript: PROBE, deadlineMs: 10_000,
+    });
+    expect(result.supported).toBe(false);
+  }, 25_000);
+});

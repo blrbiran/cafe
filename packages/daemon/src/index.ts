@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { Daemon, type DaemonOptions } from "./daemon.ts";
 import { cafeHome, loadConfig, saveConfig } from "./config.ts";
 import { startServer, type ServerHandle } from "./server.ts";
-import { Supervisor } from "./supervisor.ts";
+import { defaultProbeScript, Supervisor } from "./supervisor.ts";
 import { advertiseRoot, discoverRoots } from "./discovery.ts";
 import { advertisedAddress } from "./daemon.ts";
 import { daemonLog } from "./proc/daemonLog.ts";
@@ -25,7 +25,7 @@ export { Store } from "./store.ts";
 export { routingStats, formatRoutingStats, type RoutingStats } from "./routing-stats.ts";
 export { discoverRoots, type FoundRoot } from "./discovery.ts";
 export { daemonLog, daemonLogPath, type DaemonLogOptions } from "./proc/daemonLog.ts";
-export { Supervisor, defaultCliBin, defaultExtensionPath, type BaristaSpec, type SupervisorOptions, type WorkerInfo } from "./supervisor.ts";
+export { defaultProbeScript, Supervisor, defaultCliBin, defaultExtensionPath, type BaristaSpec, type SupervisorOptions, type WorkerInfo } from "./supervisor.ts";
 
 function alive(pid: number): boolean {
   try {
@@ -298,6 +298,7 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
         token: config.token,
         log: (m) => daemon.log(m),
         onTeamMemberStopping: (rosterDir, member) => daemon.quarantineTeamMember(rosterDir, member),
+        probeScript: defaultProbeScript(),
       });
       daemon.restoreLocalRosterWriteScopes(supervisor);
       const { reaped, skipped } = await supervisor.restore((rosterDir, team) => {

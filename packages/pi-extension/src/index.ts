@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { basename } from "node:path";
+import { mkdirSync, renameSync, writeFileSync, existsSync, readFileSync } from "node:fs";
+import { basename, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
@@ -462,6 +462,28 @@ export default function cafe(pi: ExtensionAPI) {
   // ---------------------------------------------------------------------------
 
   pi.on("session_start", async (_event, ctx) => {
+    // The isolated no-model preflight: report the model-facing and registered tool sets, then stop.
+    // This runs before identity loading so a scratch cwd without `.cafe` still produces a result.
+    if (process.env.CAFE_PROBE === "1" && process.env.CAFE_PROBE_OUT) {
+      const out = process.env.CAFE_PROBE_OUT;
+      try {
+        const tools = typeof pi.getActiveTools === "function" ? pi.getActiveTools() : undefined;
+        const all = typeof pi.getAllTools === "function" ? pi.getAllTools().map((tool) => tool.name) : undefined;
+        if (!tools || !all) throw new Error("the runtime does not expose tool introspection");
+        mkdirSync(dirname(out), { recursive: true, mode: 0o700 });
+        const tmp = `${out}.${process.pid}.tmp`;
+        writeFileSync(tmp, JSON.stringify({
+          protocol: 1,
+          agent: isOmp() ? "omp" : "pi",
+          tools: [...tools].sort(),
+          all: [...new Set(all)].sort(),
+        }), { mode: 0o600 });
+        renameSync(tmp, out);
+      } catch (err) {
+        try { writeFileSync(`${out}.error`, (err as Error).message, { mode: 0o600 }); } catch { /* reported as a missing probe */ }
+      }
+      return;
+    }
     ctxRef = ctx;
     startupError = undefined;
     if (client) return;

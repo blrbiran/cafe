@@ -10,6 +10,7 @@
 //   dist/cli.js            cli + daemon + protocol (npm deps inlined)
 //   dist/pi-extension.js   pi / oh-my-pi extension (host packages stay external)
 //   dist/proc/guard.mjs    worker guard, copied as is
+//   dist/readonly-runtime-probe.mjs  isolated read-only preflight
 //   web/                   built web UI
 //   skills/cafe/           the cafe skill
 //   claude-plugin/         the cafe Claude Code plugin (a mod), installed by `cafe claude install`
@@ -61,6 +62,7 @@ await build({
 });
 
 cpSync(join(root, "packages/daemon/src/proc/guard.mjs"), join(out, "dist/proc/guard.mjs"));
+cpSync(join(root, "scripts/readonly-runtime-probe.mjs"), join(out, "dist/readonly-runtime-probe.mjs"));
 // The connector SDK ships with the CLI so `cafe connector install` can resolve `@cafe/connector`
 // for a connector installed from a published cafe (#28). It lives at connector/ (npm refuses to pack
 // node_modules); `linkSdkPackages` finds it next to dist/. Type-only @cafe/protocol imports are

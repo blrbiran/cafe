@@ -19,7 +19,7 @@ async function startDaemon(host: string, home: string): Promise<Running & { home
   writeFileSync(join(home, "config.yml"), stringify({ host, token: "t0k", port: 0, advertise: "127.0.0.1", mode: "root", security: { mode: "plaintext" } }));
   const running = await runDaemon({ home, timing: FAST, log: () => {}, noLock: true, noSupervisor: true, webDist: join(home, "no-web") });
   const addr = `127.0.0.1:${running.server.port}`;
-  running.daemon.supervisor = new Supervisor({ home, daemonAddr: addr, token: "t0k" });
+  running.daemon.supervisor = new Supervisor({ home, daemonAddr: addr, token: "t0k", trustUnverifiedRuntime: true });
   return Object.assign(running, { home, addr });
 }
 

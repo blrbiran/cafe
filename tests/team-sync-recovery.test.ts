@@ -39,7 +39,7 @@ function fixture() {
   process.env.FAKE_PI_PIDFILE = pidfile;
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const makeSupervisor = () => {
-    const supervisor = new Supervisor({ home, daemonAddr: "127.0.0.1:1", token: "t", cliBin: FAKE_PI, graceMs: 250 });
+    const supervisor = new Supervisor({ home, daemonAddr: "127.0.0.1:1", token: "t", cliBin: FAKE_PI, graceMs: 250, trustUnverifiedRuntime: true });
     cleanup.push(() => supervisor.shutdown());
     return supervisor;
   };
@@ -257,7 +257,7 @@ describe("team sync recovery", () => {
     const observations: Array<{ intent: boolean; groupPresent: boolean }> = [];
     let supervisor!: Supervisor;
     supervisor = new Supervisor({
-      home, daemonAddr: "127.0.0.1:1", token: "t", cliBin: FAKE_PI, graceMs: 250,
+      home, daemonAddr: "127.0.0.1:1", token: "t", cliBin: FAKE_PI, graceMs: 250, trustUnverifiedRuntime: true,
       onTeamMemberStopping: (root: string, name: string) => {
         if (name !== "one") return;
         const state = JSON.parse(readFileSync(join(home, "team-sync.json"), "utf8"))[root];

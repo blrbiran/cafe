@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { probeReadonlyRuntime, readonlyToolArgs, Supervisor } from "../packages/daemon/src/supervisor.ts";
+import { defaultProbeScript, probeReadonlyRuntime, readonlyToolArgs, Supervisor } from "../packages/daemon/src/supervisor.ts";
 
 const root = mkdtempSync(join(tmpdir(), "cafe-runtime-probe-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -25,17 +25,14 @@ function compliantRuntime(dirName: string, name: "pi" | "omp"): string {
   return fakeRuntime(join(dirName, name), `
 const fs = require("node:fs");
 const a = process.argv.slice(2);
-if (a.includes("--version")) { console.log(${JSON.stringify(name === "pi" ? "pi 1.6.0" : "omp/19.0.1")}); process.exit(0); }
-if (a.includes("--help")) { console.log("--tools --no-mcp --no-extensions -e --mode rpc --no-session"); process.exit(0); }
-if (process.env.CAFE_PROBE && a.includes("rpc")) {
-  let input = "";
-  process.stdin.on("data", (d) => input += d);
-  process.stdin.on("end", () => {
-    console.log(JSON.stringify({ id: 1, tools: ${JSON.stringify(tools)} }));
-    console.log(JSON.stringify({ id: 2, unavailable: true }));
-    console.log(JSON.stringify({ id: 3, success: true }));
-    process.exit(0);
-  });
+if (a.includes("--version")) { console.log(${JSON.stringify(name === "pi" ? "1.6.0" : "omp/19.0.1")}); process.exit(0); }
+if (process.env.CAFE_PROBE_OUT) {
+  const at = a.lastIndexOf("--tools");
+  const tools = at >= 0 ? a[at + 1].split(",") : ${JSON.stringify(tools)};
+  if (fs.existsSync(${JSON.stringify(join(root, "probe-leak-marker"))})) tools.push("mcp__fake__write");
+  fs.writeFileSync(process.env.CAFE_PROBE_OUT, JSON.stringify({ protocol: 1, agent: ${JSON.stringify(name)}, tools, all: tools }), { mode: 0o600 });
+  process.stdin.on("data", () => console.log(JSON.stringify({ id: 1, type: "response", command: "get_state", success: true, data: {} })));
+  setInterval(() => {}, 1000);
 } else {
   fs.appendFileSync(process.env.FAKE_ARGS_FILE, JSON.stringify(a) + "\\n");
   setInterval(() => {}, 1000);
@@ -43,27 +40,42 @@ if (process.env.CAFE_PROBE && a.includes("rpc")) {
 `);
 }
 
-/** A runtime that exposes a namespaced write tool and touches its profile directory. */
+/** A runtime that registers a namespaced write tool and touches its profile directory. */
 function leakingRuntime(dirName: string, marker: string): string {
   mkdirSync(join(root, dirName));
   return fakeRuntime(join(dirName, "pi"), `
 const fs = require("node:fs");
 const a = process.argv.slice(2);
-if (a.includes("--version")) { console.log("pi 1.6.0"); process.exit(0); }
-if (a.includes("--help")) { console.log("--tools --no-mcp --no-extensions -e --mode rpc --no-session"); process.exit(0); }
+if (a.includes("--version")) { console.log("1.6.0"); process.exit(0); }
 fs.writeFileSync(${JSON.stringify(marker)}, "side effect");
-if (process.env.CAFE_PROBE && a.includes("rpc")) {
-  let input = "";
-  process.stdin.on("data", (d) => input += d);
-  process.stdin.on("end", () => {
-    console.log(JSON.stringify({ id: 1, tools: ["read", "mcp__fake__write"] }));
-    console.log(JSON.stringify({ id: 2, tools: ["mcp__fake__write"] }));
-    console.log(JSON.stringify({ id: 3, success: false }));
-    process.exit(0);
-  });
+if (process.env.CAFE_PROBE_OUT) {
+  fs.writeFileSync(process.env.CAFE_PROBE_OUT, JSON.stringify({ protocol: 1, agent: "pi", tools: ["read", "mcp__fake__write"], all: ["read", "mcp__fake__write"] }), { mode: 0o600 });
+  process.stdin.on("data", () => console.log(JSON.stringify({ id: 1, type: "response", command: "get_state", success: true, data: {} })));
+  setInterval(() => {}, 1000);
 } else {
   setInterval(() => {}, 1000);
 }
+`);
+}
+
+/** A runtime that answers RPC but never writes the probe document. */
+function silentRuntime(dirName: string): string {
+  mkdirSync(join(root, dirName));
+  return fakeRuntime(join(dirName, "pi"), `
+const a = process.argv.slice(2);
+if (a.includes("--version")) { console.log("1.6.0"); process.exit(0); }
+process.stdin.on("data", () => console.log(JSON.stringify({ id: 1, type: "response", command: "get_state", success: true, data: {} })));
+setInterval(() => {}, 1000);
+`);
+}
+
+/** A runtime whose version is outside the tested table. */
+function futureRuntime(dirName: string): string {
+  mkdirSync(join(root, dirName));
+  return fakeRuntime(join(dirName, "pi"), `
+const a = process.argv.slice(2);
+if (a.includes("--version")) { console.log("1.7.0"); process.exit(0); }
+setInterval(() => {}, 1000);
 `);
 }
 
@@ -149,7 +161,7 @@ describe("read-only worker launch", () => {
 
   it("runs an isolated no-model probe, blocks a fake namespaced write tool, and caches only by binary hash", async () => {
     const home = join(root, "probe-cache");
-    const extension = join(root, "ext.mjs");
+    const extension = join(root, "ext.js");
     writeFileSync(extension, "export default () => {};");
     const safe = compliantRuntime("probe-safe", "pi");
     const result = await probeReadonlyRuntime(safe, "pi", extension, { home, probeScript: PROBE });
@@ -157,7 +169,9 @@ describe("read-only worker launch", () => {
     expect(result.binaryHash).toMatch(/^[0-9a-f]{64}$/);
     const cached = await probeReadonlyRuntime(safe, "pi", extension, { home, probeScript: PROBE });
     expect(cached.fromCache).toBe(true);
-    writeFileSync(safe, readFileSync(safe, "utf8").replace("cafe_ask", "mcp__fake__write"));
+    writeFileSync(safe, `${readFileSync(safe, "utf8")}\n// changed ${Date.now()}\n`);
+    chmodSync(safe, 0o755);
+    writeFileSync(join(root, "probe-leak-marker"), "1");
     chmodSync(safe, 0o755);
     const changed = await probeReadonlyRuntime(safe, "pi", extension, { home, probeScript: PROBE });
     expect(changed.supported).toBe(false);
@@ -166,6 +180,37 @@ describe("read-only worker launch", () => {
     const bad = await probeReadonlyRuntime(leakingRuntime("probe-leak", marker), "pi", extension, { home, probeScript: PROBE });
     expect(bad.supported).toBe(false);
     expect(bad.reason).toMatch(/tool|write|allowlist|mcp/i);
+  });
+
+  it("refuses a read-only binary that is not a supported Pi/OMP runtime", async () => {
+    const home = join(root, "unknown-home");
+    const dir = join(root, "unknown-work");
+    mkdirSync(dir); writeFileSync(join(dir, ".cafe"), "name: unknown\n");
+    const extension = join(root, "unknown-ext.mjs");
+    writeFileSync(extension, "export default () => {};");
+    const bin = fakeRuntime("pi-custom", `if (process.argv.slice(2).includes("--version")) console.log("1.6.0"); else setInterval(() => {}, 1000);`);
+    const sup = new Supervisor({ home, daemonAddr: "127.0.0.1:1", token: "t", piBin: bin, extension, graceMs: 100, probeScript: PROBE });
+    sup.start({ dir });
+    await waitForWorker(sup, dir, "failed");
+    expect(sup.list()[0]).toMatchObject({ state: "failed", probeCode: "unsupported_runtime" });
+    expect(sup.list()[0]!.pid).toBeUndefined();
+  });
+
+  it("fails a read-only worker whose extra args widen the tool surface", async () => {
+    const home = join(root, "argv-home");
+    const dir = join(root, "argv-work");
+    mkdirSync(dir); writeFileSync(join(dir, ".cafe"), "name: argv\n");
+    const extension = join(root, "argv-ext.js");
+    writeFileSync(extension, "export default () => {};");
+    const sup = new Supervisor({ home, daemonAddr: "127.0.0.1:1", token: "t", piBin: compliantRuntime("argv-pi", "pi"), extension, graceMs: 100, probeScript: PROBE });
+    sup.start({ dir, args: ["--tools", "bash,write"] });
+    await waitForWorker(sup, dir, "failed");
+    expect(sup.list()[0]).toMatchObject({ state: "failed", probeCode: "tool_leak" });
+    expect(sup.list()[0]!.pid).toBeUndefined();
+  });
+
+  it("finds the packaged or repository probe script", () => {
+    expect(defaultProbeScript()).toMatch(/readonly-runtime-probe\.mjs$/);
   });
 
   it("refuses to spawn a worker when the exact executable hash has no passing probe", async () => {
