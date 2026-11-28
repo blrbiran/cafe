@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { closeSync, constants, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync, type Stats } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { CafeFile } from "@cafe/protocol";
+import { CAFE_FILE_NAME } from "@cafe/protocol/cafe-file";
 import { parseCafeFile, readCafeFile } from "@cafe/protocol/cafe-file";
 import { quoteShellArg } from "./shell.ts";
 
@@ -16,6 +18,8 @@ export interface InitOptions {
   concurrency?: string;
   yes?: boolean;
   force?: boolean;
+  /** Append `.cafe` to the directory's .gitignore (never silent: tracked rosters are a person's choice). */
+  gitignore?: boolean;
   /** Ask the person (default: only when stdin is a TTY and --yes is absent). */
   interactive?: boolean;
 }
@@ -25,6 +29,10 @@ export interface InitResult {
   identity: CafeFile;
   next: string[];
   backupFile?: string;
+  /** `.cafe` is tracked by git: merging branches can rewrite the roster (#191). */
+  gitTracked?: boolean;
+  /** `.cafe` was added to .gitignore by this run. */
+  gitignoreFile?: string;
 }
 
 function list(value: string | undefined): string[] {
@@ -37,6 +45,21 @@ function yamlString(value: string): string {
 
 function sameIdentityFile(current: Stats, original: Stats): boolean {
   return current.isFile() && current.dev === original.dev && current.ino === original.ino && current.ctimeMs === original.ctimeMs;
+}
+
+/** Whether `.cafe` is tracked by a Git worktree containing `dir` (merging branches can rewrite it). */
+export function cafeFileIsGitTracked(dir: string): boolean {
+  const probe = spawnSync("git", ["-C", dir, "ls-files", "--error-unmatch", "--", CAFE_FILE_NAME], { encoding: "utf8", timeout: 5000 });
+  return probe.status === 0;
+}
+
+/** Append `.cafe` to the directory's .gitignore unless it is already there. */
+function addToGitignore(dir: string): string | undefined {
+  const file = join(dir, ".gitignore");
+  const current = existsSync(file) ? readFileSync(file, "utf8") : "";
+  if (current.split(/\r?\n/).some((line) => line.trim() === CAFE_FILE_NAME)) return undefined;
+  writeFileSync(file, `${current}${current && !current.endsWith("\n") ? "\n" : ""}${CAFE_FILE_NAME}\n`, { mode: 0o644 });
+  return file;
 }
 
 export async function runInit(opts: InitOptions = {}): Promise<InitResult> {
@@ -151,9 +174,16 @@ concurrency: ${id.concurrency}
     } catch { /* a scratch cleanup failure must not mask the replacement outcome */ }
   }
 
+  const gitTracked = cafeFileIsGitTracked(dir);
+  const gitignoreFile = gitTracked && opts.gitignore ? addToGitignore(dir) : undefined;
   const next =
     id.role === "barista"
       ? [`cafe barista start --dir ${dir}`, `pi -e "$(cafe pi-extension-path)"`, `cafe daemon status`]
       : [`cafe mcp install`, `cafe ask "your first question"`, `cafe daemon status`];
-  return { file, identity: id, next, ...(backupFile ? { backupFile } : {}) };
+  if (gitTracked) {
+    next.push(gitignoreFile
+      ? `committed .cafe is still tracked; run \`git rm --cached ${CAFE_FILE_NAME}\` to stop branch merges rewriting this roster`
+      : `this .cafe is tracked by git; merging branches can rewrite it. Run \`cafe init --gitignore\` to add it to .gitignore`);
+  }
+  return { file, identity: id, next, ...(backupFile ? { backupFile } : {}), ...(gitTracked ? { gitTracked } : {}), ...(gitignoreFile ? { gitignoreFile } : {}) };
 }

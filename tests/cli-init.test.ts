@@ -163,3 +163,27 @@ describe("help", () => {
     expect(r.stderr).toContain("unknown command 'frobnicate'");
   });
 });
+
+describe("cafe init and git-tracked rosters (#191)", () => {
+  it("warns when .cafe is tracked and adds it to .gitignore only on request", () => {
+    const dir = temp();
+    const git = (...args: string[]) => spawnSync("git", ["-C", dir, ...args], { encoding: "utf8" });
+    git("init", "-q");
+    writeFileSync(join(dir, ".cafe"), "name: tracked\n");
+    git("add", ".cafe");
+
+    const warned = cafe(dir, "init", "--force", "--yes");
+    expect(warned.status).toBe(0);
+    expect(warned.stdout).toMatch(/tracked by git/);
+    expect(warned.stdout).toContain("cafe init --gitignore");
+
+    const added = cafe(dir, "init", "--force", "--yes", "--gitignore");
+    expect(added.status).toBe(0);
+    expect(readFileSync(join(dir, ".gitignore"), "utf8")).toContain(".cafe");
+    expect(added.stdout).toContain("git rm --cached .cafe");
+
+    // A second run does not duplicate the entry.
+    cafe(dir, "init", "--force", "--yes", "--gitignore");
+    expect(readFileSync(join(dir, ".gitignore"), "utf8").match(/^\.cafe$/gm)).toHaveLength(1);
+  });
+});
