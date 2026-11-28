@@ -326,6 +326,25 @@ describe("pi extension", () => {
     expect(results[0]!.message.content).toContain("beta finished");
   });
 
+  it("coalesces interim replies into one wake instead of one turn per reply", async () => {
+    const { pi, root } = await setup();
+    const interim: Array<() => Promise<void>> = [];
+    for (const name of ["alpha", "beta"]) {
+      const agent = await barista(root.addr, identity(name), async (h) => { interim.push(() => h.reply(`${name} working`, false)); });
+      cleanup.push(() => agent.client.close());
+    }
+    await pi.tools.get("cafe_ask").execute("b4", { body: "quick check", broadcast: true });
+    await waitFor(() => interim.length === 2);
+    await Promise.all(interim.map((reply) => reply()));
+    await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-reply" && s.options.triggerTurn));
+    // Let the coalescing window, the close, and any late reply settle.
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    const wakes = pi.sent.filter((s) => s.message.customType === "cafe-reply" && s.options.triggerTurn);
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0]?.message.content).toContain("alpha working");
+    expect(wakes[0]?.message.content).toContain("beta working");
+  });
+
   it("links an explicit delegation to the incoming Order's Thread", async () => {
     const { pi, c, root } = await setup();
     let delivered: Parameters<typeof orderPrompt>[0] | undefined;

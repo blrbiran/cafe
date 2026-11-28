@@ -137,3 +137,20 @@ describe("projectTaskStatus", () => {
     }
   });
 });
+
+describe("notice outcome", () => {
+  const notice = (overrides: Partial<ThreadMeta> = {}) => parent({ kind: "notice", replies: [], ...overrides });
+
+  it("does not bucket a delivered notice as unanswered", () => {
+    expect(bucketOf(notice())).toBe("notice");
+  });
+
+  it("shows a delivered notice without a danger tone", () => {
+    const labels = dictFor("en");
+    expect(outcome(labels, notice(), {}, undefined, 10)).toEqual({ tone: "ok", text: labels.noticeSent });
+  });
+
+  it("keeps an ordinary Order without replies unanswered", () => {
+    expect(bucketOf(parent({ replies: [] }))).toBe("unanswered");
+  });
+});

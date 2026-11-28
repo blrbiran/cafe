@@ -115,6 +115,8 @@ export class CafeClient {
   private teamRosterRevision?: number;
   /** The playbook/roster from `agent/register` (v4-13); absent on an older daemon. */
   private _teamContext?: TeamContext;
+  /** Identity of the last playbook card sent; a re-register with the same one is silent. */
+  private teamContextKey?: string;
   private teamContextListeners = new Set<Listener<TeamContext>>();
   private rosterListeners = new Set<Listener<TeamRosterUpdate>>();
   /** What the connected Daemon advertises (v4-12); undefined = it did not say. */
@@ -222,6 +224,14 @@ export class CafeClient {
   }
 
   private setTeamContext(ctx: TeamContext | undefined): void {
+    // Re-registering with the same playbook must not re-render the whole orientation card. A roster
+    // revision alone is a compact `onRoster` note; only a new playbook (or role) earns the full card.
+    const key = ctx && JSON.stringify([ctx.team, ctx.channel, ctx.self.name, ctx.self.duty ?? "", ctx.playbook]);
+    if (key === this.teamContextKey) {
+      this._teamContext = ctx;
+      return;
+    }
+    this.teamContextKey = key;
     this._teamContext = ctx;
     if (ctx) for (const fn of this.teamContextListeners) fn(ctx);
   }

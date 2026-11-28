@@ -228,7 +228,16 @@ export default function cafe(pi: ExtensionAPI) {
   let current: Working | undefined;
   let draining = false;
   /** Open Orders this session asked: threadId → the Order (and its waiter in wait mode). */
-  type Asked = { orderId: string; onEvent?: (env: ThreadEnvelope) => void; collected?: Map<string, string> };
+  type Asked = {
+    orderId: string;
+    onEvent?: (env: ThreadEnvelope) => void;
+    collected?: Map<string, string>;
+    /** Interim replies and declines waiting for the coalescing window; one wake for the batch. */
+    pending?: string[];
+    /** Event type of the last buffered reply, used only for the message details. */
+    lastEvent?: string;
+    timer?: ReturnType<typeof setTimeout>;
+  };
   const asked = new Map<string, Asked>();
   /** orderIds already queued or served, so a redelivery after a reconnect is not run twice. */
   const known = new Set<string>();
@@ -284,6 +293,17 @@ export default function cafe(pi: ExtensionAPI) {
     if (ctxRef?.hasUI) ctxRef.ui.setStatus(STATUS_KEY, text);
   };
 
+  /** Coalesce interim replies and declines so one batch wakes at most one turn (#152). */
+  const REPLY_COALESCE_MS = 250;
+
+  function sendReply(threadId: string, orderId: string, parts: string[], triggerTurn: boolean, event: string): void {
+    if (!parts.length) return;
+    pi.sendMessage(
+      { customType: "cafe-reply", content: parts.join("\n\n"), display: true, details: { threadId, orderId, event } },
+      { triggerTurn, deliverAs: "followUp" },
+    );
+  }
+
   function onThreadEvent(env: ThreadEnvelope): void {
     const entry = asked.get(env.threadId);
     if (!entry) {
@@ -295,7 +315,7 @@ export default function cafe(pi: ExtensionAPI) {
     }
     if (env.orderId !== entry.orderId) return;
     if (entry.onEvent) return entry.onEvent(env);
-    let text = describeEvent(env, addrOf);
+    const text = describeEvent(env, addrOf);
     const closed = env.event.type === "order.closed";
     if (entry.collected) {
       if (!closed) {
@@ -305,15 +325,39 @@ export default function cafe(pi: ExtensionAPI) {
         }
         return;
       }
-      text = [...entry.collected.values(), "", text, "See the Thread for the complete results."].join("\n\n");
+      const joined = [...entry.collected.values(), "", text, "See the Thread for the complete results."].join("\n\n");
+      sendReply(env.threadId, env.orderId, [joined], true, env.event.type);
+      asked.delete(env.threadId);
+      return;
     }
-    if (text) {
-      pi.sendMessage(
-        { customType: "cafe-reply", content: text, display: true, details: { threadId: env.threadId, orderId: env.orderId, event: env.event.type } },
-        { triggerTurn: !closed || entry.collected !== undefined, deliverAs: "followUp" },
-      );
+    // A terminal event flushes the buffer immediately; otherwise hold interim replies for one window.
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.timer = undefined;
+    const pending = entry.pending ?? [];
+    entry.pending = [];
+    if (env.event.type === "order.cancelled") {
+      asked.delete(env.threadId);
+      return;
     }
-    if (closed) asked.delete(env.threadId);
+    if (closed) {
+      sendReply(env.threadId, env.orderId, [...pending, ...(text ? [text] : [])], pending.length > 0, env.event.type);
+      asked.delete(env.threadId);
+      return;
+    }
+    if (!text) return;
+    const final = env.event.type === "order.replied" && orderReplyView(env.event)?.final === true;
+    if (final) {
+      sendReply(env.threadId, env.orderId, [...pending, text], true, env.event.type);
+      return;
+    }
+    entry.pending = [...pending, text];
+    entry.lastEvent = env.event.type;
+    entry.timer = setTimeout(() => {
+      entry.timer = undefined;
+      const parts = entry.pending ?? [];
+      entry.pending = [];
+      sendReply(env.threadId, entry.orderId, parts, true, entry.lastEvent ?? "order.replied");
+    }, REPLY_COALESCE_MS);
   }
 
   function track(threadId: string, entry: Asked): void {

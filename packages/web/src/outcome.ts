@@ -3,7 +3,7 @@ import type { Dict } from "./i18n.ts";
 import { isActive, nameOf, type LiveTurn } from "./store.ts";
 import type { Tone } from "./ui/tone.ts";
 
-export type Bucket = "active" | "answered" | "unanswered" | "cancelled";
+export type Bucket = "active" | "answered" | "unanswered" | "cancelled" | "notice";
 
 export function followupAnswer(meta: ThreadMeta): NonNullable<ThreadMeta["followupOutcome"]>["answer"] | undefined {
   const projection = meta.followupOutcome;
@@ -24,6 +24,8 @@ export function followupSearchPreview(meta: ThreadMeta, hits: readonly { orderId
 export function bucketOf(t: ThreadMeta): Bucket {
   if (t.taskStatus === "working" || t.taskStatus === "awaiting_report" || t.taskStatus === "unknown" || isActive(t.status) || (t.clarification && t.turns === 1)) return "active";
   if (t.status === "cancelled") return "cancelled";
+  // A notice is fire-and-forget: delivery is the outcome, so it is neither answered nor unanswered.
+  if (t.kind === "notice") return "notice";
   if (followupAnswer(t)) return "answered";
   if (t.replies.length > 0) return "answered";
   return "unanswered";
@@ -87,6 +89,8 @@ export function outcome(t: Dict, meta: ThreadMeta, agents: Record<string, AgentR
     }
     case "cancelled":
       return { tone: undefined, text: t.cancelled };
+    case "notice":
+      return { tone: "ok", text: t.noticeSent };
     case "unanswered":
       return meta.declines.length > 0 ? { tone: "warn", text: t.nobody(meta.declines.length) } : { tone: "danger", text: t.noAnswer };
   }
