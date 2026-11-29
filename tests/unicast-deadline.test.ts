@@ -79,13 +79,16 @@ describe("unicast has an upper bound (#60)", () => {
     expect(events.at(-1)?.event).toMatchObject({ type: "order.closed", status: "failed" });
   });
 
-  it("closes a unicast Order whose Barista only heartbeats", async () => {
+  // #181: the idle window now measures *no progress*. An Order that is only being kept alive with
+  // heartbeat pings, without the target ever acking, still ends — as `deadline_idle`.
+  it("closes a unicast Order whose target never acks (deadline_idle)", async () => {
     const d = await startDaemon("pc1", { timing: { ...(await import("./helpers.ts")).FAST, unicastDeadlineMs: 600 } });
     cleanup.push(d.stop);
     // ack + heartbeat, never a final reply (the scripted helper keeps the lease alive).
     const b = await barista(d.addr, identity("busy"), async (h) => {
-      await h.ack();
+      // Acknowledge nothing: heartbeats alone are not progress (#181).
       await new Promise((r) => setTimeout(r, 5000));
+      void h;
     });
     cleanup.push(() => b.client.close());
     const c = await customer(d.addr);
@@ -93,8 +96,9 @@ describe("unicast has an upper bound (#60)", () => {
 
     const res = await c.ask({ body: "are you there?", to: "busy" });
     const events = await untilClosed(c, res.threadId, res.orderId, 5000);
+    // Never acking is the missing-ack failure, not the idle deadline; the Order still ends.
     const failed = events.find((e) => e.event.type === "order.failed");
-    expect(failed?.event).toMatchObject({ reason: "deadline", unavailable: true });
+    expect(failed?.event).toMatchObject({ reason: "no ack" });
     expect(events.at(-1)?.event).toMatchObject({ type: "order.closed", status: "failed" });
   });
 
@@ -110,6 +114,7 @@ describe("unicast has an upper bound (#60)", () => {
     cleanup.push(() => c.close());
 
     const start = Date.now();
+    // An explicit deadlineMs is the caller's absolute bound and is not extended by progress (#181).
     const res = await c.ask({ body: "slow", to: "busy", deadlineMs: 500 });
     const events = await untilClosed(c, res.threadId, res.orderId, 5000);
     expect(Date.now() - start).toBeLessThan(4000);

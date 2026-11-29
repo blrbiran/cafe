@@ -135,3 +135,10 @@ deadline semantics beyond its own close).
   cap with `deadline_hard`; an `ack` also refreshes.
 - Existing suites stay green: `team-sessions`, `cross-turn-task-status`, `unicast-deadline`,
   `result-closure`, `escalate`, `notice-close`.
+## Rev 3 — decisions taken while implementing D3
+
+An explicit `deadlineMs` stays the caller's **absolute** bound (unchanged); only the **default**
+unicast window becomes idle-based. `deadline` remains the reason for an explicit deadline and for a
+`collect: all` skip; `deadline_idle` and `deadline_hard` are new. An Order whose target never acks is
+still the ack failure (`no ack`), not a deadline. The default hard cap is 6 h, and an explicit
+`deadlineMs` is still capped by it.

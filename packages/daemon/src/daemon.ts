@@ -198,6 +198,13 @@ export interface Timing {
    * the broadcast deadline because a single Barista may legitimately work for a while.
    */
   unicastDeadlineMs: number;
+  /**
+   * #181: how long an Order may go without an ack/heartbeat before it fails as `deadline_idle`.
+   * Defaults to `unicastDeadlineMs`, so existing configs keep their number as an *idle* window.
+   */
+  deadlineIdleMs?: number;
+  /** #181: the absolute cap from `createdAt`; progress never extends it (`deadline_hard`). */
+  deadlineHardMs?: number;
   /** After the first final answer in a multicast/broadcast, skip silent targets after this long (#39). */
   graceMs: number;
   /** Observer channel digest cadence (v4-11). */
@@ -250,6 +257,10 @@ interface Tracking {
   timers: Map<string, ReturnType<typeof setTimeout>>;
   deadlineAt?: number;
   deadline?: ReturnType<typeof setTimeout>;
+  /** #181: last ack/heartbeat/reply; the idle deadline is measured from here, not from creation. */
+  lastProgressAt?: number;
+  /** #181: the absolute upper bound, never extended by progress. */
+  hardDeadlineAt?: number;
   /** Multicast/broadcast: after the first final answer, when to skip silent targets. */
   grace?: ReturnType<typeof setTimeout>;
 }
@@ -487,6 +498,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       heartbeatIntervalMs: HEARTBEAT_INTERVAL_MS,
       broadcastDeadlineMs: BROADCAST_DEADLINE_MS,
       unicastDeadlineMs: 2 * 60 * 60_000,
+      deadlineHardMs: 6 * 60 * 60_000,
       graceMs: 2_000,
       reconnectMinMs: 500,
       reconnectMaxMs: 30_000,
@@ -3317,7 +3329,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     t.decision = decision;
     t.candidates = [...decision.candidates];
     const defaultMs = order.kind === "notice" || decision.mode !== "unicast" ? this.timing.broadcastDeadlineMs : this.timing.unicastDeadlineMs;
-    const deadlineAt = t.deadlineAt ?? order.createdAt + (order.deadlineMs ?? defaultMs);
+    // #181: only the *default* unicast window is idle-based; an explicit deadlineMs is the caller's
+    // absolute bound, and the hard cap still applies to both.
+    const idleMs = decision.mode === "unicast" ? (this.timing.deadlineIdleMs ?? defaultMs) : defaultMs;
+    const hardMs = this.timing.deadlineHardMs;
+    t.hardDeadlineAt ??= order.createdAt + (hardMs ?? Number.POSITIVE_INFINITY);
+    const deadlineAt = Math.min(order.createdAt + (order.deadlineMs ?? idleMs), t.hardDeadlineAt);
     t.deadlineAt = deadlineAt;
     if (!acceptedReplacement) {
       if (variants) this.store.putOwnerDeliveryData("variants", order.orderId, order.threadId, variants);
@@ -3337,8 +3354,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.finishOnDeadline(t);
       return result;
     }
-    // Route time consumes the same absolute hard lifetime as execution and recovery.
-    t.deadline = setTimeout(() => this.finishOnDeadline(t), deadlineAt - Date.now());
+    // Route time consumes the same idle/hard lifetime as execution and recovery (#181).
+    this.armDeadline(t);
     for (const id of decision.targets) t.targets.set(id, "pending");
     for (const id of decision.targets) this.dispatch(t, id);
     return result;
@@ -4353,6 +4370,27 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }, this.timing.ackTimeoutMs));
   }
 
+  /**
+   * #181: the Order-level deadline is the earlier of (a) idle since the last progress and (b) the
+   * absolute hard cap. Called on creation and on every ack/heartbeat, so a live Barista is never
+   * failed for being slow, while a leaked Order is still bounded.
+   */
+  private armDeadline(t: Tracking): void {
+    if (t.status !== "open" || t.order.kind === "notice") return;
+    if (t.deadline) clearTimeout(t.deadline);
+    const now = Date.now();
+    const hardMs = this.timing.deadlineHardMs;
+    t.hardDeadlineAt ??= t.order.createdAt + (hardMs ?? Number.POSITIVE_INFINITY);
+    // An explicit `deadlineMs` is the caller's absolute bound (unchanged); only the default window
+    // is measured from the last progress.
+    const at = t.order.deadlineMs !== undefined
+      ? Math.min(t.order.createdAt + t.order.deadlineMs, t.hardDeadlineAt)
+      : Math.min((t.lastProgressAt ?? now) + (this.timing.deadlineIdleMs ?? this.timing.unicastDeadlineMs), t.hardDeadlineAt);
+    t.deadlineAt = at;
+    t.deadline = setTimeout(() => this.finishOnDeadline(t), Math.max(0, at - now));
+    t.deadline.unref?.();
+  }
+
   private armHeartbeat(t: Tracking, agentId: string): void {
     this.clearTimer(t, agentId);
     t.timers.set(
@@ -4394,9 +4432,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         if (t.targets.get(ev.agentId) !== "pending") break;
         t.targets.set(ev.agentId, "acked");
         this.armHeartbeat(t, ev.agentId);
+        // #181: an ack is progress; do not fail the Order on the idle window while it works.
+        t.lastProgressAt = env.at;
+        this.armDeadline(t);
         break;
       case "order.heartbeat":
         if (t.targets.get(ev.agentId) === "acked") this.armHeartbeat(t, ev.agentId);
+        t.lastProgressAt = env.at;
+        this.armDeadline(t);
         break;
       case "order.replied":
       case "order.overridden":
@@ -4487,12 +4530,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // `collect: all` reports silent targets as skipped (auditable), not as declines (#101);
     // `any` keeps the old failure semantics, where nobody answered.
     const all = t.order.collect === "all";
+    // #181: say which bound fired — no progress (`deadline_idle`) or past the hard cap
+    // (`deadline_hard`) — rather than a bare `deadline`.
+    const reason = t.hardDeadlineAt !== undefined && Date.now() >= t.hardDeadlineAt
+      ? "deadline_hard"
+      : t.order.deadlineMs !== undefined
+        ? "deadline"
+        : "deadline_idle";
     for (const [id, s] of t.targets) {
       if (s !== "pending" && s !== "acked") continue;
       this.clearTimer(t, id);
       t.targets.set(id, all ? "done" : "failed");
-      if (all) this.emitEvent(t.order, { type: "order.declined", agentId: id, reason: "deadline", unavailable: true, skipped: true }, { skipTrack: true });
-      else this.emitEvent(t.order, { type: "order.failed", agentId: id, reason: "deadline", unavailable: true }, { skipTrack: true });
+      if (all) this.emitEvent(t.order, { type: "order.declined", agentId: id, reason, unavailable: true, skipped: true }, { skipTrack: true });
+      else this.emitEvent(t.order, { type: "order.failed", agentId: id, reason, unavailable: true }, { skipTrack: true });
     }
     this.maybeClose(t);
   }
@@ -5677,12 +5727,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         } else if (st === "pending") this.armAck(t, id);
         else if (st === "acked") this.armHeartbeat(t, id);
       }
-      // A recovered Order gets the same upper bound as a fresh one: a barista that acked before the
-// restart and keeps heartbeating must not hold a unicast `collect: all` open forever.
+      // A recovered Order gets the same idle/hard bounds as a fresh one (#181): last progress is
+      // reconstructed from the journal, so a Barista that keeps heartbeating after a restart is not
+      // failed on an absolute clock.
+      for (const { event: ev, at } of events) {
+        if (ev.type === "order.acked" || ev.type === "order.heartbeat" || (ev.type === "order.replied")) t.lastProgressAt = Math.max(t.lastProgressAt ?? 0, at);
+      }
       const defaultMs = routed.decision.mode !== "unicast" || order.kind === "notice" ? this.timing.broadcastDeadlineMs : this.timing.unicastDeadlineMs;
-      t.deadlineAt ??= order.createdAt + (order.deadlineMs ?? defaultMs);
-      const remaining = t.deadlineAt - Date.now();
-      t.deadline = setTimeout(() => this.finishOnDeadline(t), Math.max(0, remaining));
+      t.deadlineAt ??= Math.min((t.lastProgressAt ?? order.createdAt) + (order.deadlineMs ?? defaultMs), order.createdAt + (this.timing.deadlineHardMs ?? Number.POSITIVE_INFINITY));
+      this.armDeadline(t);
       for (const env of events) {
         if (env.event.type === "order.replied" && env.event.awaitingOwner) this.acceptAgentFinal(t, env);
         if (env.event.type === "order.final-accepted") this.recordOutcome(env, env.event.agentId, "answered");
