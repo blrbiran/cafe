@@ -8,6 +8,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { compactHistoryText, DEFAULT_PORT, orderReplyView, type AgentRecord, type Attachment, type ChannelDigest, type Order, type ThreadEnvelope } from "@cafe/protocol";
 import { loadAgentIdentity, loadTeamMember, managedAgentResumeStore, readCafeFile } from "@cafe/protocol/cafe-file";
+import { discoverRoster } from "./roster.ts";
 import { CafeClient, keepAlive, type OrderHandle } from "@cafe/protocol/client";
 
 const STATUS_KEY = "cafe";
@@ -798,8 +799,10 @@ export default function cafe(pi: ExtensionAPI) {
     pi.registerCommand("cafe-team", {
       description: "list the team roster or select the member this session registers as",
       handler: async (args, ctx) => {
-        const teamDir = process.env.CAFE_TEAM_DIR;
-        if (!teamDir) return ctx.ui.notify('This session has no team roster. If your cafe extension is current, restart it from the roster directory with CAFE_TEAM_DIR="/path/to/roster" CAFE_TEAM_MEMBER="<member>" before your usual pi or omp command.', "warning");
+        // #202: find the roster ourselves before asking the person to memorise env vars.
+        const teamDir = process.env.CAFE_TEAM_DIR ?? discoverRoster(process.cwd());
+        if (!teamDir) return ctx.ui.notify('This session has no team roster. Start it from the roster directory, or with CAFE_TEAM_DIR="/path/to/roster" CAFE_TEAM_MEMBER="<member>" before your usual pi or omp command.', "warning");
+        if (!process.env.CAFE_TEAM_DIR) process.env.CAFE_TEAM_DIR = teamDir;
         const name = args.trim();
         try {
           if (!name) {
