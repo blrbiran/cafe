@@ -7062,12 +7062,18 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** List views need the latest outcome, not the whole reply text. */
   summaryMeta(meta: ThreadMeta): ThreadMeta {
+    const all = meta.replies ?? [];
+    const kept = all.slice(-3);
+    const clipped = kept.some((r) => String(r.text ?? "").length > 160);
     return {
       ...meta,
-      replies: (meta.replies ?? []).slice(-3).map((r) => {
+      replies: kept.map((r) => {
         const text = String(r.text ?? "");
         return { ...r, text: text.length > 160 ? `${text.slice(0, 159)}…` : text };
       }),
+      // #212: say when the list view is not the whole story, so a clipped reply is not read as final.
+      ...(clipped ? { repliesTruncated: true } : {}),
+      ...(all.length > kept.length ? { repliesOmitted: all.length - kept.length } : {}),
       declines: (meta.declines ?? []).slice(-3).map((d) => {
         const reason = String(d.reason ?? "");
         return { ...d, reason: reason.length > 160 ? `${reason.slice(0, 159)}…` : reason };

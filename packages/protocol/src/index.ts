@@ -649,6 +649,10 @@ export const ThreadMeta = z.object({
   replies: z.array(z.object({ agentId: z.string(), address: z.string().optional(), text: z.string(), at: z.number(), source: z.enum(["agent", "operator"]).optional() })).default([]),
   /** Declines of the latest Order. */
   declines: z.array(z.object({ agentId: z.string(), address: z.string().optional(), reason: z.string(), at: z.number() })).default([]),
+  /** #212: this list view clipped at least one reply text (open the Thread for the full answer). */
+  repliesTruncated: z.boolean().optional(),
+  /** #212: replies beyond the few this list view keeps. */
+  repliesOmitted: z.number().int().nonnegative().optional(),
   /** Derived in Thread detail: visible child Orders of this turn that still need work. */
   pendingChildren: z.number().int().nonnegative().optional(),
   /** Latest parent Order with a persisted result report; used to project task state. */

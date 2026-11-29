@@ -310,6 +310,7 @@ function ThreadCardImpl({ meta, filter }: { meta: ThreadMeta; filter: Filter }) 
         <div className="truncate text-xs text-muted">
           <span className={`mono ${previewSource === "operator" ? "text-warn" : "text-ok"}`}>{previewSource === "operator" ? t.operatorOverride(previewAddress) : previewAddress}</span>：{preview}
           {first && meta.replies.length > 1 && <span> · {t.moreReplies(meta.replies.length - 1)}</span>}
+          {(meta.repliesTruncated || meta.repliesOmitted) && <span className="text-warn"> · {t.summaryNotFull}</span>}
         </div>
       )}
       {bucket === "unanswered" && preview && <div className="truncate text-xs text-muted">{preview}</div>}
