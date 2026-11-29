@@ -6,7 +6,11 @@ import { CafeClient, keepAlive, type OrderHandle } from "@cafe/protocol/client";
 import type { AgentIdentity, ThreadEnvelope } from "@cafe/protocol";
 import { runDaemon, type Running, type RunOptions } from "@cafe/daemon";
 
-export const FAST = { ackTimeoutMs: 300, heartbeatIntervalMs: 200, broadcastDeadlineMs: 800, reconnectMinMs: 50, reconnectMaxMs: 200 };
+// #235: sub-second FAST timers time out under load. A single scale lets a busy machine (or CI)
+// enlarge every timer at once instead of chasing individual flakes.
+const TIME_SCALE = Math.max(1, Number(process.env.CAFE_TEST_TIME_SCALE) || 1);
+const scaled = (ms: number) => Math.round(ms * TIME_SCALE);
+export const FAST = { ackTimeoutMs: scaled(300), heartbeatIntervalMs: scaled(200), broadcastDeadlineMs: scaled(800), reconnectMinMs: scaled(50), reconnectMaxMs: scaled(200) };
 
 export async function startDaemon(host: string, opts: Partial<RunOptions> & { config?: Record<string, unknown> } = {}): Promise<Running & { home: string; addr: string }> {
   // A caller may supply its own home (e.g. a TLS test that pre-seeds certs); otherwise a scratch

@@ -454,6 +454,22 @@ describe("explicit escalation (v4-11)", () => {
     await expect(c.ask({ body: "clarify", escalate: true, parentOrderId: "nope" })).rejects.toMatchObject({ code: "unknown_parent" });
   });
 
+  it("distinguishes a parent Thread it holds but cannot read from a missing one (#157)", async () => {
+    const d = await startDaemon("esc-read", { mode: "root", timing: FAST });
+    cleanup.push(d.stop);
+    const c = await customer(d.addr);
+    cleanup.push(() => c.close());
+    // A Thread that exists but has no such Order: the message points at reading it, not "not found".
+    d.daemon.store.putThread({
+      threadId: "pt", orderId: "real-order", kind: "order",
+      from: { id: "cli", address: "cli@esc-read", host: d.daemon.host },
+      targets: [], status: "done", summary: "x", summaryTurn: 1, createdAt: Date.now(),
+      file: "/nonexistent/pt.jsonl", turns: 1, replies: [], declines: [],
+    } as never);
+    await expect(c.ask({ body: "q", escalate: true, parentOrderId: "ghost", parentThreadId: "pt" }))
+      .rejects.toMatchObject({ code: "unknown_parent", message: expect.stringMatching(/exists but/) });
+  });
+
   it("lets an explicit address name a chain member", async () => {
     const d = await startDaemon("esc4", { mode: "root", timing: { ...FAST, graceMs: 60 } });
     cleanup.push(d.stop);

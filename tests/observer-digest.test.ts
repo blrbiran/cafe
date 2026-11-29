@@ -42,6 +42,34 @@ describe("observer digests and channel history (v4-11)", () => {
     expect(new Set(digests.map((x) => x.digestId)).size).toBe(digests.length);
   });
 
+  it("covers non-failure overflow on the next interval instead of dropping it (#132)", async () => {
+    const d = await startDaemon("ob-cursor", { mode: "root", timing: { ...FAST, graceMs: 60, digestIntervalMs: 60_000 } });
+    cleanup.push(d.stop);
+    const digests: ChannelDigest[] = [];
+    const watch = await barista(d.addr, identity("watch2", { observer: true, channels: ["team"] }));
+    watch.client.onDigest((x) => digests.push(x));
+    cleanup.push(() => watch.client.close());
+    const c = await customer(d.addr);
+    cleanup.push(() => c.close());
+    // 25 answered Threads (no failures): the first digest shows 20, the cursor advances only past
+    // those, and the remaining 5 appear in a later digest rather than being lost.
+    const base = Date.now();
+    const ids = Array.from({ length: 25 }, (_, i) => `OC${i}`);
+    ids.forEach((id, i) => d.daemon.store.putThread({
+      threadId: id, orderId: `OO-${id}`, kind: "order",
+      from: { id: "cli", address: "cli@root", host: d.daemon.host },
+      targets: [], status: "done", summary: `q${i}`, summaryTurn: 1, createdAt: base + i, lastActivityAt: base + i,
+      file: `/nonexistent/${id}.jsonl`, turns: 1, replies: [], declines: [], channel: "team",
+    } as any));
+    (d.daemon as any).emitDigests();
+    await waitFor(() => digests.length >= 1, 5000);
+    expect(digests[0]!.threads).toHaveLength(20);
+    (d.daemon as any).emitDigests();
+    await waitFor(() => digests.length >= 2, 5000);
+    const seen = new Set(digests.flatMap((digest) => digest.threads.map((entry) => entry.threadId)));
+    expect(ids.every((id) => seen.has(id))).toBe(true);
+  });
+
   it("includes failed Orders beyond the visible digest cap", async () => {
     const d = await startDaemon("ob-overflow", { mode: "root", timing: { ...FAST, graceMs: 60, digestIntervalMs: 60_000 } });
     cleanup.push(d.stop);

@@ -1708,11 +1708,18 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const since = this.digestSince.get(channel) ?? this.digestTakeoverAt ?? 0;
       const changed = this.store.listThreadsInByActivity(channel, { after: since, limit: 200 });
       if (!changed.length) continue;
+      // #132: with a forward `after` cursor and newest-first order, the overflow is the *oldest*
+      // Threads, which a forward-only cursor can never reach again. When there are more than 20
+      // changes, emit the oldest batch and advance the cursor past it; the newer overflow is carried
+      // as omittedFailures (failures only) and otherwise follows next interval.
+      const overflow = changed.length > 20;
+      const visible = overflow ? changed.slice(-20) : changed;
+      const omitted = overflow ? changed.slice(0, changed.length - visible.length) : [];
       const digest: ChannelDigest = {
         digestId: `${this.host}:${++this.digestSeq}`,
         channel,
         since,
-        threads: changed.slice(0, 20).map((m) => ({
+        threads: visible.map((m) => ({
           threadId: m.threadId,
           orderId: m.orderId,
           status: m.status,
@@ -1724,8 +1731,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           ...(m.closedAt ? { closedAt: m.closedAt } : {}),
           ...(m.parentThreadId ? { parentThreadId: m.parentThreadId } : {}),
         })),
-        omitted: Math.max(0, changed.length - 20),
-        omittedFailures: changed.slice(20).flatMap((m) =>
+        omitted: omitted.length,
+        omittedFailures: omitted.flatMap((m) =>
           m.status === "failed" && m.closedAt !== undefined && m.orderId
             ? [{ threadId: m.threadId, orderId: m.orderId, status: "failed" as const, summary: m.summary, closedAt: m.closedAt }]
             : [],
@@ -1735,7 +1742,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       for (const rec of observers) if (channelsOf(rec).includes(channel)) this.notifyAgent(rec.agentId, Methods.channelDigest, { digest });
       // A channel cursor is global (one digest per channel per interval); persisting it is what
       // stops a restart from replaying stored activity to a new observer (v4-11 review).
-      this.digestSince.set(channel, now);
+      // #132: after an overflow batch, advance only past its newest member (the max lastActivityAt of
+// the oldest-20 batch). The newer overflow follows next interval.
+      const batchAt = Math.max(...visible.map((m) => m.lastActivityAt ?? 0));
+      this.digestSince.set(channel, overflow ? batchAt : now);
       moved = true;
     }
     if (moved) this.store.setKv("digestSince", Object.fromEntries(this.digestSince));
@@ -2998,7 +3008,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const parent = p.parentOrderId ? this.findParentOrder(p.parentOrderId, p.parentThreadId) : undefined;
     // Provenance-only parentOrderId keeps its legacy meaning: it may be an ID this Host no longer
     // indexes. A linked child or an escalation must resolve to a real parent.
-    if ((p.escalate || p.parentThreadId) && p.parentOrderId && !parent) throw new RpcError("unknown_parent", `cannot find parent order ${p.parentOrderId}`);
+    if ((p.escalate || p.parentThreadId) && p.parentOrderId && !parent) {
+      const knownThread = p.parentThreadId && (this.metas.has(p.parentThreadId) || this.store.getThread(p.parentThreadId));
+      throw new RpcError("unknown_parent", knownThread
+        ? `parent Thread ${p.parentThreadId} exists but its Order ${p.parentOrderId} could not be read here; run cafe thread ${p.parentThreadId} --order ${p.parentOrderId} on the Host that created it`
+        : `cannot find parent order ${p.parentOrderId}${p.parentThreadId ? ` in thread ${p.parentThreadId}` : ""}`);
+    }
     if (p.parentThreadId && parent!.threadId !== p.parentThreadId) {
       throw new RpcError("unknown_parent", `parent order ${p.parentOrderId} is not in thread ${p.parentThreadId}`);
     }
@@ -3050,7 +3065,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       : undefined;
     const linkedFollowup = !!(prior?.parentOrderId && prior.parentThreadId);
     const needsResolvedParent = !!effectiveParentThreadId || !!p.escalate || linkedFollowup;
-    if (needsResolvedParent && effectiveParentOrderId && !linkedParent) throw new RpcError("unknown_parent", `cannot find parent order ${effectiveParentOrderId}`);
+    if (needsResolvedParent && effectiveParentOrderId && !linkedParent) {
+      const knownThread = effectiveParentThreadId && (this.metas.has(effectiveParentThreadId) || this.store.getThread(effectiveParentThreadId));
+      throw new RpcError("unknown_parent", knownThread
+        ? `parent Thread ${effectiveParentThreadId} exists but its Order ${effectiveParentOrderId} could not be read here; run cafe thread ${effectiveParentThreadId} --order ${effectiveParentOrderId} on the Host that created it`
+        : `cannot find parent order ${effectiveParentOrderId}${effectiveParentThreadId ? ` in thread ${effectiveParentThreadId}` : ""}`);
+    }
     if (effectiveParentThreadId && !effectiveParentOrderId) throw new RpcError("bad_request", "parentThreadId requires parentOrderId");
     if (effectiveParentThreadId && linkedParent?.threadId !== effectiveParentThreadId) {
       throw new RpcError("unknown_parent", `parent order ${effectiveParentOrderId} is not in thread ${effectiveParentThreadId}`);
