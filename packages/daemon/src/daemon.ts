@@ -3377,6 +3377,36 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
   }
 
+  /**
+   * #208: the member that asked a clarification, on its CURRENT instance. A restart keeps the
+   * roster identity (team/channel/member) but gets a new agentId; the person's answer must still
+   * reach it. Returns the roster name match if the original agent is gone.
+   */
+  private liveRequester(from: Party): Party | undefined {
+    const rec = this.registry.get(from.id);
+    const live = (r: AgentRecord | undefined): boolean => !!r && r.role === "barista" && r.host === from.host && r.status !== "offline" &&
+      (r.host === this.host ? this.agents.has(r.agentId) : this.rootOnline);
+    if (live(rec)) return from;
+    // #208: after a restart the old registry record is gone, so fall back to the roster identity
+    // recorded on the Thread. Only a roster member has an identity to resume; a plain same-named
+    // Agent is a different Agent (§4), so it must not inherit someone else's clarification.
+    if (rec?.team && rec.teamChannel && rec.member) return this.rosterSuccessor(rec.host, rec.team, rec.teamChannel, rec.member, live);
+    const name = from.address.replace(/#\d+@.*$/, "").replace(/@.*$/, "");
+    for (const team of this.liveRosters?.() ?? []) {
+      if (team.host !== from.host) continue;
+      const member = team.members.find((m) => m.name === name);
+      if (!member) continue;
+      const successor = this.rosterSuccessor(team.host, team.team, team.channel, name, live);
+      if (successor) return successor;
+    }
+    return undefined;
+  }
+
+  private rosterSuccessor(host: string, team: string, channel: string, member: string, live: (r: AgentRecord | undefined) => boolean): Party | undefined {
+    const successor = this.registry.all().find((r) => r.host === host && r.team === team && r.teamChannel === channel && (r.member ?? r.name) === member && live(r));
+    return successor ? { id: successor.agentId, address: successor.address, host: successor.host } : undefined;
+  }
+
   answerClarification(parentThreadId: string, threadId: string, input: { clarificationOrderId: string; text: string }, ownerKey?: string): CreatedOrder {
     const key = OwnershipKey.safeParse(ownerKey);
     const text = typeof input.text === "string" ? input.text.trim() : "";
@@ -3404,13 +3434,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       throw new RpcError("conflict", "this clarification already has an answer");
     }
     if (!this.closingEvent(threadId, meta.clarification.orderId)) throw new RpcError("conflict", "the clarification is still being published; retry shortly");
-    const rec = this.registry.get(meta.from.id);
-    if (!rec || rec.role !== "barista" || rec.host !== meta.from.host || rec.status === "offline" ||
-      (rec.host === this.host ? !this.agents.has(rec.agentId) : !this.rootOnline)) {
+    // #208: a member that restarted has a new agentId but the same roster identity. Resolve the
+    // requester by (team, channel, member) and answer its current instance rather than the stale one.
+    const requester = this.liveRequester(meta.from);
+    if (!requester) {
       throw new RpcError("requester_offline", "the member who asked is offline; your answer has not been accepted");
     }
     const orderId = ulid();
-    const parentAssignmentId = this.findDelivery(parent, meta.from.id, meta.from.host, true)?.assignmentId;
+    const requesterId = requester.id;
+    const parentAssignmentId = this.findDelivery(parent, meta.from.id, meta.from.host, true)?.assignmentId ??
+      this.findDelivery(parent, requesterId, meta.from.host, true)?.assignmentId;
     const recipientHostId = this.assignmentTargetHostId(meta.from.host);
     if (this.tlsContext?.network && (!parentAssignmentId || !recipientHostId)) {
       throw new RpcError("assignment_pending", "the original assignment must be available before answering this clarification");
@@ -3420,7 +3453,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       orderId, threadId, kind: "order", from: parent.from, channel: meta.channel, origin: "human", body: text,
       ...(parentAssignmentId && recipientHostId ? { parentOwnerAttestation: {
         attestationId: ulid(), parentOrderId: parent.orderId, parentThreadId, clarificationOrderId: input.clarificationOrderId,
-        recipientAgentId: meta.from.id, recipientHostId, parentAssignmentId, answerRequestId: orderId,
+        recipientAgentId: requesterId, recipientHostId, parentAssignmentId, answerRequestId: orderId,
         answerHash: createHash("sha256").update(text).digest("hex"),
       } } : {}),
       clarificationRecipient: meta.from, parentThreadId, parentOrderId: parent.orderId, parentContext: summarize(parent.body, 639),
@@ -3444,10 +3477,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.tracking.set(order.orderId, tracking);
     const remainingMs = Math.max(0, tracking.deadlineAt! - Date.now());
     tracking.deadline = setTimeout(() => this.finishOnDeadline(tracking), remainingMs);
-    tracking.targets.set(meta.from.id, "pending");
-    this.armAck(tracking, meta.from.id);
+    tracking.targets.set(requesterId, "pending");
+    this.armAck(tracking, requesterId);
     this.emitEvent(order, { type: "order.routed", decision, deadlineAt: tracking.deadlineAt });
-    this.dispatch(tracking, meta.from.id);
+    this.dispatch(tracking, requesterId);
     return { orderId: order.orderId, threadId, decision };
   }
 
