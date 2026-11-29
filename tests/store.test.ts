@@ -231,10 +231,10 @@ describe("readEventsPage heartbeat filter (#153)", () => {
     // The real question, then many heartbeats crowding it out.
     store.appendEvent(file, ev(1, "question"));
     for (let i = 2; i < 60; i++) store.appendEvent(file, ev(i, "hb"));
-    const page = store.readEventsPage(file, 5);
+    const page = store.readEventsPage(file, 5, undefined, { heartbeats: false });
     expect(page.events.map((e) => e.eventId)).toEqual(["E1"]);
     expect(page.hasMore).toBe(false);
-    const withHb = store.readEventsPage(file, 5, undefined, { heartbeats: true });
+    const withHb = store.readEventsPage(file, 5);
     expect(withHb.events.length).toBe(5);
     expect(withHb.hasMore).toBe(true);
   });
