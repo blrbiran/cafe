@@ -2,6 +2,7 @@ import { useSyncExternalStore } from "react";
 import type { AgentRecord, DaemonRecord, RegistryDelta, ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { authState } from "./auth.ts";
+import { channelOfRoute, parseRoute, withChannel } from "./route.ts";
 import { api, token, wsUrl, type ChannelInfo, type SearchHit, type Snapshot, type TeamView, type ThreadDetail } from "./api.ts";
 
 export interface State {
@@ -202,6 +203,25 @@ export function syncChannel(channel: string): void {
   if (state.legacy && channel !== "default") return;
   if (channel !== state.channel) setChannel(channel);
 }
+
+/**
+ * #119: switch the workspace channel from anywhere and carry it into the URL, so the choice survives
+ * a page change, a refresh and a shared link. Every page keeps the channel; only the Feed renders it.
+ */
+export function chooseChannel(channel: string): void {
+  const next = channel === "" ? "default" : channel;
+  setChannel(next);
+  if (typeof window === "undefined") return;
+  const r = parseRoute(window.location.hash);
+  window.location.hash = withChannel(r, next);
+}
+
+/** #119: the workspace channel encoded in the current URL (feed query, thread query, or prefix). */
+export function routeChannel(): string {
+  return typeof window === "undefined" ? "default" : channelOfRoute(window.location.hash);
+}
+
+
 
 let snapshotSeq = 0;
 

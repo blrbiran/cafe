@@ -24,6 +24,12 @@ export function parseRoute(hash: string): Route {
   const [path, query = ""] = hash.replace(/^#\/?/, "").split("?");
   const parts = (path ?? "").split("/").filter(Boolean);
   const q = new URLSearchParams(query);
+  // #119: `#/channel/<name>/<page>` carries the workspace channel into a page that has no channel
+  // of its own (agents, teams, network, live), so switching pages does not fall back to #default.
+  if (parts[0] === "channel" && parts[1] && parts[2]) {
+    const page = parts[2];
+    if (page === "agents" || page === "network" || page === "live" || page === "teams") return { page };
+  }
   switch (parts[0]) {
     case "agents":
       return { page: "agents" };
@@ -42,6 +48,22 @@ export function parseRoute(hash: string): Route {
       break;
   }
   return { page: "feed", filter: filterOf(q.get("filter")) ?? "all", channel: channelOf(q.get("channel")) };
+}
+
+/** The workspace channel of any route (#119): feed/thread carry it directly; other pages use a prefix. */
+export function channelOfRoute(hash: string): string {
+  const [path, query = ""] = hash.replace(/^#\/?/, "").split("?");
+  const parts = (path ?? "").split("/").filter(Boolean);
+  if (parts[0] === "channel" && parts[1]) return channelOf(decodeURIComponent(parts[1]));
+  if (parts[0] === "feed" && parts[1] === "channel" && parts[2]) return channelOf(decodeURIComponent(parts[2]));
+  return channelOf(new URLSearchParams(query).get("channel"));
+}
+
+/** Point a route at a channel: feed/thread in the query, other pages as a `#/channel/<name>/` prefix. */
+export function withChannel(r: Route, channel: string): string {
+  const base = hashFor(r);
+  if (r.page === "feed" || r.page === "thread") return base;
+  return channel === "default" ? base : `#/channel/${encodeURIComponent(channel)}/${r.page}`;
 }
 
 export function hashFor(r: Route): string {

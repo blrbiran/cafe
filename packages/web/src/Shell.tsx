@@ -1,10 +1,10 @@
 import { useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import type { AgentRecord, DaemonRecord } from "@cafe/protocol";
 import { api } from "./api.ts";
-import { isActive, refreshStore, useStore } from "./store.ts";
+import { chooseChannel, isActive, refreshStore, useStore } from "./store.ts";
 import { teamsIn } from "./teams.ts";
 import { agentAddress, agentLabel, hostLabel } from "./display.ts";
-import { hashFor, type Route } from "./route.ts";
+import { hashFor, channelOfRoute, type Route } from "./route.ts";
 import { setLang, useLang, useT } from "./i18n.ts";
 import { applyTheme, readTheme, type Theme } from "./theme.ts";
 import { Dot, KindTag, Pill } from "./ui/bits.tsx";
@@ -235,7 +235,9 @@ export function Shell({
   const baristas = Object.values(agents)
     .filter((a) => a.role === "barista")
     .sort((a, b) => a.host.localeCompare(b.host) || a.address.localeCompare(b.address));
-  const navChannel = route.page === "feed" ? route.channel : route.page === "thread" ? (route.channel ?? "default") : "default";
+  // #119: the channel is workspace-wide; a page without one reads it from the URL prefix.
+  const navChannel = channelOfRoute(window.location.hash);
+  const channels = useStore((s) => s.channels);
   const teamCount = teamsIn(Object.values(agents)).length;
   const nav: { page: Route["page"]; label: string; count: number; live?: boolean; route: Route }[] = [
     { page: "feed", label: t.navFeed, count: active, live: active > 0, route: { page: "feed", filter: "all", channel: navChannel } },
@@ -279,6 +281,16 @@ export function Shell({
           </div>
         </div>
 
+        {channels.length > 0 && (
+          <label className="well flex flex-col gap-1.5 max-md:hidden">
+            <span className="cap">{t.channelLabel}</span>
+            <select className="field" value={navChannel} onChange={(e) => chooseChannel(e.target.value)} aria-label={t.channelLabel}>
+              {["default", ...channels.map((c) => c.name).filter((n) => n !== "default")].map((name) => (
+                <option key={name} value={name}>#{name}</option>
+              ))}
+            </select>
+          </label>
+        )}
         <div className="flex flex-col gap-1 max-md:flex-row">
           {nav.slice(0, 1).map((n) => (
             <a

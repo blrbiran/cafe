@@ -3,7 +3,7 @@ import { authState } from "./auth.ts";
 import { TokenGate } from "./ui/TokenGate.tsx";
 import { PlainHttpBanner } from "./ui/Security.tsx";
 import { Shell } from "./Shell.tsx";
-import { navigate, useRoute } from "./route.ts";
+import { channelOfRoute, navigate, useRoute } from "./route.ts";
 import { closeThread, openThread, syncChannel, useStore } from "./store.ts";
 import { useT } from "./i18n.ts";
 import { FeedPage } from "./pages/Feed.tsx";
@@ -45,11 +45,12 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const threadId = route.page === "thread" ? route.threadId : undefined;
   const from = route.page === "thread" ? (route.from ?? "all") : "all";
-  const channel = route.page === "thread" ? (route.channel ?? "default") : route.page === "feed" ? route.channel : "default";
+  // #119: the channel is workspace-wide, so every page reads it from the URL (feed/thread query or
+  // the #/channel/<name>/<page> prefix) and keeps the store in step.
+  const channel = channelOfRoute(window.location.hash);
 
-  // A direct link or refresh carries the channel in the URL; keep the store in step.
   useEffect(() => {
-    if (route.page === "feed" || route.page === "thread") syncChannel(channel);
+    syncChannel(channel);
   }, [route.page, channel]);
   const detail = usePresence(!!threadId);
   const settings = usePresence(settingsOpen);
