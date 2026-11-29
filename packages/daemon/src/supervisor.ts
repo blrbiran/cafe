@@ -153,6 +153,10 @@ export function expectedReadonlyTools(agent: ReadonlyAgent): string[] {
 export interface ProbeResult {
   supported: boolean;
   binaryHash: string;
+  /** The exact executable the probe resolved and ran (#232: never guess which binary). */
+  binary?: string;
+  /** The runtime's reported MAJOR.MINOR, when it could be read. */
+  runtimeVersion?: string;
   reason?: string;
   code?: ProbeCode;
   protocol?: number;
@@ -323,10 +327,11 @@ export async function probeReadonlyRuntime(binary: string, agent: ReadonlyAgent,
       hit.argvHash === argvHash && hit.expectedDigest === expectedDigest) {
     return { ...hit, fromCache: true };
   }
-  if (!compatibleRuntime(realBinary, agent, opts.home)) {
-    return { supported: false, code: "unsupported_runtime", binaryHash, reason: `runtime version is not in Cafe's tested read-only table (${agent} ${READONLY_RUNTIMES[agent].tested}.x)` };
-  }
+  // #230: the version gate must not short-circuit the probe. Run the real isolation probe first so
+  // the caller gets the honest verdict (e.g. `tool_leak` naming the leaked tool). Only when the probe
+  // itself passes do we treat an untested version as `unsupported_runtime`, and we name both binaries.
   const out = join(opts.home, `runtime-probe-${process.pid}-${Date.now()}.json`);
+  const observedVersion = runtimeVersion(realBinary, agent, opts.home);
   const deadlineMs = Math.max(500, Math.min(30_000, opts.deadlineMs ?? 4000));
   const result = spawnSync(process.execPath, [opts.probeScript, realBinary, agent, realExtension, out, ...args], {
     cwd: tmpdir(),
@@ -346,11 +351,18 @@ export async function probeReadonlyRuntime(binary: string, agent: ReadonlyAgent,
   let response: ProbeResult = {
     supported: !!outcome.supported,
     binaryHash,
+    binary: realBinary,
+    ...(observedVersion ? { runtimeVersion: observedVersion } : {}),
     ...(outcome.code ? { code: outcome.code } : {}),
     ...(outcome.reason ? { reason: outcome.reason } : {}),
     ...(outcome.protocol ? { protocol: outcome.protocol } : {}),
     ...(outcome.tools ? { tools: outcome.tools } : {}),
   };
+  // A probed runtime that passes isolation but sits outside the tested MAJOR.MINOR is still
+  // fail-closed; the difference from before is that a real tool leak is reported as such first.
+  if (response.supported && !compatibleRuntime(realBinary, agent, opts.home)) {
+    response = { ...response, supported: false, code: "unsupported_runtime", reason: `isolation passed at ${realBinary}${observedVersion ? ` (${agent} ${observedVersion}.x)` : ""}, but this version is not in Cafe's tested read-only table (${agent} ${READONLY_RUNTIMES[agent].tested}.x)` };
+  }
   if (response.supported && hashFile(realBinary) !== binaryHash) {
     response = { supported: false, code: "probe_protocol_error", binaryHash, reason: "runtime binary changed during the probe" };
   }

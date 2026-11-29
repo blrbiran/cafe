@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join, sep } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import cafe from "@cafe/pi-extension";
 import { expectedReadonlyTools, probeReadonlyRuntime, readonlyToolArgs } from "../packages/daemon/src/supervisor.ts";
@@ -111,9 +111,15 @@ describe("read-only runtime probe", () => {
     writeFileSync(join(root, "leak-marker"), "1");
     expect(await probeReadonlyRuntime(runtime("leak-pi", "1.6.0"), "pi", extension, { home, probeScript: PROBE, deadlineMs: 1500 }))
       .toMatchObject({ supported: false, code: "tool_leak" });
+    // #230: a leaking runtime is a tool leak whether or not its version is tested; the probe runs first.
+    expect(await probeReadonlyRuntime(runtime("leak-future-pi", "1.7.0"), "pi", extension, { home, probeScript: PROBE, deadlineMs: 1500 }))
+      .toMatchObject({ supported: false, code: "tool_leak" });
     rmSync(join(root, "leak-marker"));
-    expect(await probeReadonlyRuntime(runtime("future-pi", "1.7.0"), "pi", extension, { home, probeScript: PROBE, deadlineMs: 1500 }))
-      .toMatchObject({ supported: false, code: "unsupported_runtime" });
+    // A clean isolation that is outside the tested MAJOR.MINOR is still fail-closed, and names the binary.
+    const future = await probeReadonlyRuntime(runtime("future-pi", "1.7.0"), "pi", extension, { home, probeScript: PROBE, deadlineMs: 1500 });
+    expect(future).toMatchObject({ supported: false, code: "unsupported_runtime" });
+    expect(future.binary).toContain("future-pi/pi");
+    expect(future.reason).toContain("future-pi/pi");
     expect(await probeReadonlyRuntime(runtime("silent-pi", "1.6.0", { silent: true }), "pi", extension, { home, probeScript: PROBE, deadlineMs: 600 }))
       .toMatchObject({ supported: false, code: "probe_timeout" });
     expect(await probeReadonlyRuntime(runtime("broken-pi", "1.6.0", { broken: true }), "pi", extension, { home, probeScript: PROBE, deadlineMs: 1500 }))
@@ -128,12 +134,21 @@ describe("read-only runtime probe", () => {
   });
 
   it("passes the real Pi runtime when it is installed", async () => {
-    const version = spawnSync("pi", ["--version"], { encoding: "utf8" });
-    if (version.status !== 0) return;
-    const result = await probeReadonlyRuntime("pi", "pi", SOURCE_EXTENSION, {
+    // #232: npx/vitest put node_modules/.bin first on PATH, where an older pi (1.5.2) shadows the
+    // installed one and made this a stable red. Pin the first real pi that is not a local dep.
+    const resolved = (process.env.PATH ?? "").split(delimiter)
+      .filter((dir) => dir && !dir.includes(`${sep}node_modules${sep}`))
+      .map((dir) => join(dir, "pi"))
+      .find((candidate) => { try { accessSync(candidate, constants.X_OK); return realpathSync(candidate); } catch { return false; } });
+    if (!resolved) return;
+    const realPi = realpathSync(resolved);
+    expect(realPi).not.toContain("node_modules");
+    const result = await probeReadonlyRuntime(realPi, "pi", SOURCE_EXTENSION, {
       home: join(root, "real-pi-home"), probeScript: PROBE, deadlineMs: 8000,
     });
     expect(result).toMatchObject({ supported: true, protocol: 1 });
+    // #232: the result names the exact executable the probe resolved and ran.
+    expect(result.binary).toBe(realPi);
     expect(result.tools?.sort()).toEqual(expectedReadonlyTools("pi").sort());
   }, 20_000);
 
