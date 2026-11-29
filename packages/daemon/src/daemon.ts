@@ -1561,7 +1561,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
             mode: m.mode,
             dir: m.dir,
             ...(m.observer ? { observer: true } : {}),
-            ...(a ? { address: a.address, status: a.status, ...(a.activeThreadId ? { currentThread: a.activeThreadId } : {}) } : {}),
+            ...(a ? { address: a.address, status: a.status, registeredAt: a.registeredAt, ...(a.activeThreadId ? { currentThread: a.activeThreadId } : {}) } : {}),
           };
         });
         const threads = [...this.metas.values()].filter((m) => (m.channel ?? DEFAULT_CHANNEL) === t.channel);
@@ -3578,8 +3578,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (!followUp.isFollowUp) return false;
       // The responder keeps its place even if it has drifted out of the routing filter (offline
       // status or another channel), as long as it is still a live Agent on this routable Host.
+      // Roster authority and observer exclusion still hold: a member removed from an authoritative
+      // `.cafe` is not eligible even while its process runs (v4-13), and an observer never takes an
+      // Order (review finding).
       const r = this.registry.get(id);
-      return !!r && r.role === "barista" && (this.rootOnline || r.host === this.host || this.peerUrls.has(r.host));
+      return !!r && r.role === "barista" && !r.observer && this.inTeamRoster(r) &&
+        (this.rootOnline || r.host === this.host || this.peerUrls.has(r.host));
     };
     if (followUp.isFollowUp && !order.to && !broadcast) {
       // v4-13: a follow-up goes to the previous turn's final responders, then to that turn's
@@ -4409,18 +4413,32 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * failed for being slow, while a leaked Order is still bounded.
    */
   private armDeadline(t: Tracking): void {
-    if (t.status !== "open" || t.order.kind === "notice") return;
+    if (t.status !== "open") return;
     if (t.deadline) clearTimeout(t.deadline);
     const now = Date.now();
-    const hardMs = this.timing.deadlineHardMs;
-    t.hardDeadlineAt ??= t.order.createdAt + (hardMs ?? Number.POSITIVE_INFINITY);
-    // An explicit `deadlineMs` is the caller's absolute bound (unchanged); only the default window
-    // is measured from the last progress.
+    // A notice is fire-and-forget: delivery is the outcome, but a target that keeps acking and
+    // heartbeating must still be bounded (review finding: the old code kept no timer for a notice).
+    if (t.order.kind === "notice") {
+      const at = t.order.createdAt + (t.order.deadlineMs ?? this.timing.broadcastDeadlineMs);
+      t.deadlineAt = at;
+      t.deadline = setTimeout(() => this.finishOnDeadline(t), Math.max(0, at - now));
+      t.deadline.unref?.();
+      return;
+    }
+    // The progress-based idle window applies to a UNICAST default only. A multicast/broadcast keeps
+    // its own `broadcastDeadlineMs` (review finding: it was being replaced with the unicast window,
+    // so a broadcast collected for hours). An explicit `deadlineMs` is the caller's absolute bound.
+    const unicast = t.decision?.mode === "unicast";
+    const idleMs = unicast ? (this.timing.deadlineIdleMs ?? this.timing.unicastDeadlineMs) : this.timing.broadcastDeadlineMs;
     const at = t.order.deadlineMs !== undefined
-      ? Math.min(t.order.createdAt + t.order.deadlineMs, t.hardDeadlineAt)
-      : Math.min((t.lastProgressAt ?? now) + (this.timing.deadlineIdleMs ?? this.timing.unicastDeadlineMs), t.hardDeadlineAt);
-    t.deadlineAt = at;
-    t.deadline = setTimeout(() => this.finishOnDeadline(t), Math.max(0, at - now));
+      ? t.order.createdAt + t.order.deadlineMs
+      : unicast
+        ? (t.lastProgressAt ?? t.order.createdAt) + idleMs
+        : t.order.createdAt + idleMs;
+    const bounded = Math.min(at, t.hardDeadlineAt ?? Number.POSITIVE_INFINITY);
+    t.hardDeadlineAt ??= t.order.createdAt + (this.timing.deadlineHardMs ?? Number.POSITIVE_INFINITY);
+    t.deadlineAt = bounded;
+    t.deadline = setTimeout(() => this.finishOnDeadline(t), Math.max(0, bounded - now));
     t.deadline.unref?.();
   }
 
@@ -4606,6 +4624,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private noteChildClosed(t: Tracking, status: "done" | "failed" | "cancelled"): void {
     const parentThreadId = t.order.parentThreadId;
     if (!parentThreadId) return;
+    // A clarification closes itself `done` the moment it is asked (it becomes a turn once the
+    // person answers). That is not a finished child; the answer turn carries the real outcome.
+    if (t.order.needsHuman) return;
     const parent = this.metas.get(parentThreadId) ?? this.store.getThread(parentThreadId);
     if (!parent || parent.from.host !== this.host) return;
     // Deduplicate: a replay or a recovery must not append the event twice.
@@ -5106,6 +5127,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       return this.missingAssignmentEvidence(source);
     }
     if (event.type === "order.declined" && event.skipped) return;
+    if (event.type === "subthread.closed") {
+      // System event, written only by the Daemon that owns the parent Thread (#194). It is never
+      // accepted from a peer: otherwise a linked Host could append arbitrary "finished" text to a
+      // Thread it does not own.
+      throw new RpcError("bad_identity", "subthread.closed is written by the parent Thread's own Host");
+    }
     if (event.type === "order.reported" && event.source === "operator") {
       // A human owner or the local operator wrote this on the Order-owning Host (#197). It is not an
       // Agent reply, so it carries no assignment; the host-ownership check above already ran.
@@ -5801,9 +5828,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // A recovered Order gets the same idle/hard bounds as a fresh one (#181): last progress is
       // reconstructed from the journal, so a Barista that keeps heartbeating after a restart is not
       // failed on an absolute clock.
+      // Heartbeats are not persisted, so the journal's last ack can be older than the idle window
+      // even though the Barista is alive. Treat the restart as progress: a still-acked target gets
+      // one fresh idle window, and its heartbeat lease (re-armed below) still catches a dead one.
       for (const { event: ev, at } of events) {
-        if (ev.type === "order.acked" || ev.type === "order.heartbeat" || (ev.type === "order.replied")) t.lastProgressAt = Math.max(t.lastProgressAt ?? 0, at);
+        if (ev.type === "order.acked" || ev.type === "order.heartbeat" || ev.type === "order.replied") t.lastProgressAt = Math.max(t.lastProgressAt ?? 0, at);
       }
+      if ([...t.targets.values()].some((st) => st === "acked")) t.lastProgressAt = Date.now();
       const defaultMs = routed.decision.mode !== "unicast" || order.kind === "notice" ? this.timing.broadcastDeadlineMs : this.timing.unicastDeadlineMs;
       t.deadlineAt ??= Math.min((t.lastProgressAt ?? order.createdAt) + (order.deadlineMs ?? defaultMs), order.createdAt + (this.timing.deadlineHardMs ?? Number.POSITIVE_INFINITY));
       this.armDeadline(t);

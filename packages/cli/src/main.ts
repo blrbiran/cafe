@@ -2185,8 +2185,12 @@ team
       address: m.address ?? "-",
       ...(m.observer ? { observer: true } : {}),
       ...(m.currentThread ? { currentThread: m.currentThread } : {}),
+      ...(m.registeredAt ? { registeredAt: m.registeredAt } : {}),
     }));
-    const lines = rows.map((r: any) => `${r.status.padEnd(8)} ${r.member.padEnd(16)} ${r.duty.padEnd(14)} ${r.mode.padEnd(8)} ${r.address}${r.mode === "tui" ? " (permissions managed by terminal)" : ""}${r.observer ? " (observer)" : ""}${r.currentThread ? `  thread ${r.currentThread}` : ""}`);
+    // #200: show when each member's process registered, so a terminal started before the last
+    // extension/CLI change is visible instead of guessed from behaviour.
+    const started = (at?: number) => (at ? ` since ${time(at)}` : "");
+    const lines = rows.map((r: any) => `${r.status.padEnd(8)} ${r.member.padEnd(16)} ${r.duty.padEnd(14)} ${r.mode.padEnd(8)} ${r.address}${r.mode === "tui" ? " (permissions managed by terminal)" : ""}${r.observer ? " (observer)" : ""}${r.currentThread ? `  thread ${r.currentThread}` : ""}${r.status !== "offline" ? started(r.registeredAt) : ""}`);
     out(
       [
         heading(t),

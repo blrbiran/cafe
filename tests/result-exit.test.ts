@@ -53,4 +53,15 @@ describe("a follow-up keeps the task view (#219)", () => {
   it("does not invent done for a thread that never delegated", () => {
     expect(projectThreadTaskStatus(parent({ finalReplyAt: 200 }), [])).toBeUndefined();
   });
+
+  // Review finding: `finalReplyAt` belongs to the LATEST turn, so an unrelated follow-up answered
+  // after an earlier turn's child closed must not read as a report on that earlier work.
+  it("does not treat a later unrelated answer as a report on an earlier child", () => {
+    // A distinct latest-turn Order with its own child, so the earlier child is genuinely a prior turn.
+    const p = { ...parent({ orderId: "turn-2", finalReplyAt: 200 }) };
+    const latestChild = child({ threadId: "c2", orderId: "c2", parentOrderId: "turn-2", closedAt: 150 });
+    expect(projectThreadTaskStatus(p, [child({ parentOrderId: "turn-1", closedAt: 100 }), latestChild])).toBe("done");
+    // Without the latest turn's own child, the earlier child must not inherit the later answer.
+    expect(projectThreadTaskStatus(p, [child({ parentOrderId: "turn-1", closedAt: 100 })])).toBe("awaiting_report");
+  });
 });

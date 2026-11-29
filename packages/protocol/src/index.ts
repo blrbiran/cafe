@@ -746,10 +746,12 @@ export function projectThreadTaskStatus(parent: ThreadMeta, children: ThreadMeta
   if (partial) return "unknown";
   if (parent.status === "failed" || parent.status === "cancelled") return parent.status;
   if (parent.status !== "done") return "working";
-  // #237/#219: the whole-thread view. A report (explicit, or a final reply after all children
-  // closed) means done; otherwise a human front door that delegated still owes a report. Keeping
-  // `awaiting_report` across a follow-up is the fix for #219 (it used to become undefined).
-  if (taskReported(parent, linked, partial)) return "done";
+  // #237/#219: `finalReplyAt` belongs to the LATEST turn, so its timestamp rule may only look at
+  // that turn's own children. An unrelated follow-up answered after an earlier turn's child closed
+  // must not read as a report on that earlier work (review finding). An explicit `order.reported`
+  // still counts thread-wide, and `linked` still decides that a report is owed at all.
+  const latestTurn = linked.filter((child) => child.parentOrderId === parent.orderId);
+  if (taskReported(parent, latestTurn, partial)) return "done";
   const humanParent = parent.origin !== "agent" && parent.from.id.startsWith("cli:");
   const agentCreatedWork = linked.some((child) => child.origin === "agent" || !child.from.id.startsWith("cli:"));
   return humanParent && agentCreatedWork ? "awaiting_report" : "done";

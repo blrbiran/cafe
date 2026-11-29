@@ -24,11 +24,16 @@ happened in the thread.
 
 ## Decisions (approved)
 
-- **D1 (#194).** When a linked child Thread reaches a terminal state, its Daemon appends one
+- **D1 (#194) — same-Host only in this round.** When a linked child Thread reaches a terminal state,
+  the Daemon that holds the parent appends one
   system event to the parent Thread: `subthread.closed { childThreadId, childOrderId, status,
   summary, lastReply? }`. It is a Thread event, **not** a reply and **not** a report: it does not
   enter `replies`, does not count as an answer, and cannot be mistaken for the Barista's words.
-  A child created on another Host is reported by the Host that closes it.
+  **A child that runs on a different Host than the parent is NOT written back in this round** — the
+  closing Daemon does not own the parent Thread and must not append to it. That case is covered by
+  the D2 projection (the parent still leaves `awaiting_report` on its own final reply), and a cross-
+  Host system event is deferred (see Rev 5). An escalation (`needsHuman`) is not a finished child
+  and writes nothing.
 - **D2 (#237/#120/#219).** A parent Order counts as *reported* when either
   (a) `order.reported` exists for it (unchanged), or
   (b) its **final reply is later than every linked child's `closedAt`**. Timestamp evidence, not
@@ -48,7 +53,7 @@ happened in the thread.
   - `order.failed.reason` distinguishes `deadline_idle` ("no progress") from `deadline_hard`
     ("progress, but past the hard cap"). `order.declined.reason` for `collect: all` keeps
     `deadline` and the `skipped` flag.
-  - The caller's `--timeout` stays a client-side wait and never cancels the Order by itself.
+  - `--wait-timeout` stays a client-side wait; `--timeout` **does** cancel the Order (unchanged).
 
 ## Non-goals
 
@@ -137,11 +142,37 @@ deadline semantics beyond its own close).
   `result-closure`, `escalate`, `notice-close`.
 ## Rev 3 — decisions taken while implementing D3
 
+Correction: an earlier draft said `--timeout` never cancels the Order. It does (`cli/src/main.ts`
+calls `cancelOrder`); `--wait-timeout` is the client-only one. The default idle window equals
+`unicastDeadlineMs` and the hard cap is **6 h** (not 2 h), so the hard cap is strictly later than the
+idle window and heartbeats genuinely extend the deadline up to it.
+
 An explicit `deadlineMs` stays the caller's **absolute** bound (unchanged); only the **default**
 unicast window becomes idle-based. `deadline` remains the reason for an explicit deadline and for a
 `collect: all` skip; `deadline_idle` and `deadline_hard` are new. An Order whose target never acks is
 still the ack failure (`no ack`), not a deadline. The default hard cap is 6 h, and an explicit
 `deadlineMs` is still capped by it.
+
+## Rev 5 — review findings and corrections
+
+Two independent reviewers rejected the first implementation. All blocking findings were fixed:
+
+1. **False `done` from an unrelated follow-up.** The timestamp rule compared the latest turn's
+   `finalReplyAt` against every child in the thread. `projectThreadTaskStatus` now passes **only the
+   latest turn's own children** to `taskReported`; the thread's earlier children still decide that a
+   report is owed.
+2. **D1 was same-Host only.** Documented honestly (above); a cross-Host child is covered by the
+   projection, not by a system event. A cross-Host `subthread.closed` remains deferred.
+3. **A clarification wrote a false "finished".** `noteChildClosed` returns early for `needsHuman`.
+4. **A broadcast's deadline was replaced by the unicast idle window.** `armDeadline` keeps
+   `broadcastDeadlineMs` for a non-unicast default, and a notice keeps a real timer.
+5. **Restart could compute an expired idle deadline.** Recovery treats a still-acked target as
+   having progressed at restart, and the heartbeat lease still catches a dead one.
+6. **`subthread.closed` had no authority check.** It is now rejected from any peer; only the
+   parent-Thread-owning Daemon writes it locally.
+7. **The #121 follow-up relaxation skipped roster and observer filters.** A member removed from an
+   authoritative roster and an observer are excluded again.
+8. **Spec/code default mismatch and the `--timeout` claim** are corrected in Rev 3.
 
 ## Rev 4 — how D1 landed, and the safety boundary
 

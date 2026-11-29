@@ -44,4 +44,21 @@ describe("a child close is visible on its parent Thread (#194)", () => {
     await new Promise((r) => setTimeout(r, 100));
     expect(d.daemon.thread(parent.threadId)!.events.filter((e) => e.event.type === "subthread.closed")).toHaveLength(1);
   });
+
+  // Review finding: a clarification (escalate) closes itself `done` the moment it is asked, so the
+  // parent got a false "child finished" while it still awaited the person's answer.
+  it("does not mark a clarification as a finished child when it is asked", async () => {
+    const d = await startDaemon("subthread-clar", { mode: "root" });
+    cleanup.push(d.stop);
+    let member: Awaited<ReturnType<typeof barista>>;
+    member = await barista(d.addr, identity("tester"), async (h) => {
+      await h.ack();
+      await member.client.ask({ body: "include old syntax?", escalate: true, parentOrderId: h.order.orderId, parentThreadId: h.order.threadId });
+    });
+    cleanup.push(() => member.client.close());
+    const owner = "f".repeat(64);
+    const parent = await d.daemon.createOrder({ body: "check parser", kind: "order", to: "tester" }, undefined, owner);
+    await new Promise((r) => setTimeout(r, 800));
+    expect(d.daemon.thread(parent.threadId)!.events.filter((e) => e.event.type === "subthread.closed")).toHaveLength(0);
+  });
 });
