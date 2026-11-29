@@ -6,9 +6,10 @@ import { agentAddress, agentLabel, hostLabel, removableAgentAliases } from "../d
 import { useT, type Dict } from "../i18n.ts";
 import { hashFor, navigate } from "../route.ts";
 import { openComposer, refreshStore, useStore } from "../store.ts";
-import { Dot, Empty, Facts, KindTag, PageHeader, Pill, type Tone } from "../ui/bits.tsx";
+import { Dot, Empty, Facts, KindTag, ObserverBadge, PageHeader, Pill, type Tone } from "../ui/bits.tsx";
 import { useDismiss } from "../ui/useDismiss.ts";
 import { ConnectorStatusPanel } from "../ui/ConnectorStatusPanel.tsx";
+import { groupAgents } from "../agents.ts";
 
 const WEEK = 7 * 24 * 3600 * 1000;
 
@@ -71,15 +72,49 @@ export function AgentsPage() {
               {note && <span className="hint">{note}</span>}
             </div>
             <div className="grid grid-cols-[repeat(auto-fill,minmax(280px,1fr))] gap-3">
-              {list.map((a) => (
-                <AgentCard key={a.agentId} a={a} daemons={daemons} threads={threads} recent={recent} stats={hints?.[`${a.name}@${a.host}`] ?? (hints ? { identity: "", answered: 0, declined: 0, failed: 0, declinedTopics: {} } : undefined)} t={t} />
-              ))}
+              {/* #126: a team's members are one card, not one card each. */}
+              {groupAgents(list).map((g) => g.kind === "team"
+                ? <TeamMemberCard key={g.key} group={g} t={t} daemons={daemons} />
+                : <AgentCard key={g.key} a={g.members[0]} daemons={daemons} threads={threads} recent={recent} stats={hints?.[`${g.members[0].name}@${g.members[0].host}`] ?? (hints ? { identity: "", answered: 0, declined: 0, failed: 0, declinedTopics: {} } : undefined)} t={t} />
+              )}
             </div>
           </section>
         );
       })}
       {customers > 0 && <div className="hint">{t.customersOnly(customers)}</div>}
     </>
+  );
+}
+
+/** #126: one card for a whole team; members stay one click away in the Teams page. */
+function TeamMemberCard({ group, t, daemons }: { group: Extract<ReturnType<typeof groupAgents>[number], { kind: "team" }>; t: Dict; daemons: import("@cafe/protocol").DaemonRecord[] }) {
+  const online = group.members.filter((m) => m.status !== "offline").length;
+  return (
+    <article className="card flex flex-col gap-2 px-4.5 py-3.5">
+      <div className="flex items-center justify-between gap-2">
+        <span className="flex flex-wrap items-center gap-2 text-lg font-semibold text-fg-strong">
+          {group.team}
+          <span className="kind-tag">#{group.channel}</span>
+        </span>
+        <span className="text-xs text-muted">{online}/{group.members.length}</span>
+      </div>
+      <span className="mono text-xs text-muted">{hostLabel(group.host, daemons)}</span>
+      <div className="flex flex-col gap-1">
+        {group.members.map((m) => (
+          <div key={m.agentId} className="flex flex-wrap items-baseline justify-between gap-2 text-sm">
+            <span className="flex items-center gap-1.5">
+              <Dot tone={m.status === "offline" ? undefined : "ok"} />
+              <span className="text-fg-strong">{m.member ?? m.name}</span>
+              {m.duty && <span className="text-xs text-muted">{m.duty}</span>}
+              {m.observer && <ObserverBadge />}
+              {m.inRoster === false && <Pill tone="warn" dot={false}>{t.notInRoster}</Pill>}
+            </span>
+            {m.currentThread && <a className="mono text-[11px] text-muted" href={hashFor({ page: "thread", threadId: m.currentThread })}>{t.currentThread}</a>}
+          </div>
+        ))}
+      </div>
+      <a className="linkbtn text-xs text-muted" href={hashFor({ page: "teams" })}>{t.teamsOpen}</a>
+    </article>
   );
 }
 
