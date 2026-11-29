@@ -587,6 +587,14 @@ export class CafeClient {
     await this.peer.request(method, params);
   }
 
+  /**
+   * #209: reply to any Order this Agent was delivered, by its own identifiers, not only the one a
+   * client currently considers "active". Used for interim progress on a second Order.
+   */
+  async replyToOrder(threadId: string, orderId: string, text: string, opts: { final?: boolean; attachments?: Attachment[] } = {}): Promise<void> {
+    await this.req(Methods.orderReply, { threadId, orderId, text, final: opts.final ?? false, ...(opts.attachments?.length ? { attachments: opts.attachments } : {}) });
+  }
+
   async setStatus(status: AgentStatus): Promise<void> {
     if (this.peer && this.record) await this.peer.request(Methods.agentStatus, { status });
   }

@@ -962,6 +962,9 @@ export default function cafe(pi: ExtensionAPI) {
       finalResult: Type.Optional(Type.Boolean({ description: "Submit the final result for the human Order this Agent is handling." })),
       reportThreadId: Type.Optional(Type.String({ description: "Original human Thread for a result report." })),
       reportOrderId: Type.Optional(Type.String({ description: "Original human Order for a result report." })),
+      // #209: interim progress on another Order this agent holds, not only the active one.
+      threadId: Type.Optional(Type.String({ description: "Reply to this Thread's open Order instead of the active one." })),
+      orderId: Type.Optional(Type.String({ description: "With threadId: the exact Order to reply to." })),
       attachments: Type.Optional(Type.Array(Type.String(), { description: "Local file paths to upload and attach to this interim reply." })),
     }),
     async execute(_id, params) {
@@ -1004,6 +1007,14 @@ export default function cafe(pi: ExtensionAPI) {
         if (!params.reportThreadId || !params.reportOrderId || params.attachments?.length) throw new Error("A result report requires both original identifiers and text only.");
         await requireClient().report({ threadId: params.reportThreadId, orderId: params.reportOrderId, text: params.text });
         return text("Report added to the original human conversation.");
+      }
+      // #209: an explicit (threadId, orderId) targets another Order this agent holds.
+      if (params.threadId || params.orderId) {
+        if (!params.threadId || !params.orderId) throw new Error("threadId and orderId must be given together");
+        const attachments: Attachment[] = [];
+        for (const path of params.attachments ?? []) attachments.push(await uploadAttachment(path));
+        await requireClient().replyToOrder(params.threadId, params.orderId, params.text, { final: false, attachments });
+        return text("Interim reply sent to the other Order.");
       }
       if (!current) throw new Error("no cafe Order in progress");
       const attachments: Attachment[] = [];
