@@ -440,7 +440,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private pruneTimer?: ReturnType<typeof setTimeout>;
   private pruneInterval?: ReturnType<typeof setInterval>;
   /** Reply/Order attachments whose origin was unreachable: retry until pulled (v4-1 phase 2). */
-  private pendingPulls = new Map<string, { a: Attachment; threadId: string }>();
+  private pendingPulls = new Map<string, { a: Attachment; threadId: string; attempts?: number }>();
   private pullTimer?: ReturnType<typeof setInterval>;
   private stagingTimer?: ReturnType<typeof setInterval>;
   private digestTimer?: ReturnType<typeof setInterval>;
@@ -6401,12 +6401,23 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   async sweepPulls(): Promise<void> {
+    // #186: a pull that never succeeds used to retry every 30 s forever, logging each time. Give up
+    // after a bounded number of attempts and log once, so an offline origin cannot spam the log or
+    // pin memory/serialized state forever.
+    const MAX_ATTEMPTS = 240; // 240 × 30 s = 2 h
     for (const [key, p] of [...this.pendingPulls]) {
       try {
         await this.pullAttachment(p.a, p.threadId);
         this.pendingPulls.delete(key);
       } catch (err) {
-        this.log(`attachment ${p.a.id} still waiting for ${p.a.host}: ${(err as Error).message}`);
+        const attempts = (p.attempts ?? 0) + 1;
+        if (attempts >= MAX_ATTEMPTS) {
+          this.pendingPulls.delete(key);
+          this.log(`giving up on attachment ${p.a.id} from ${p.a.host} after ${attempts} attempts: ${(err as Error).message}`);
+          continue;
+        }
+        p.attempts = attempts;
+        if (attempts === 1 || attempts % 20 === 0) this.log(`attachment ${p.a.id} still waiting for ${p.a.host} (attempt ${attempts}): ${(err as Error).message}`);
       }
     }
     this.store.setKv("pendingPulls", [...this.pendingPulls.values()]);

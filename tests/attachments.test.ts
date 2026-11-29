@@ -226,3 +226,20 @@ describe("attachments", () => {
     expect(readFileSync(join(outDir, "serial.log"), "utf8")).toBe("cli attachment");
   });
 });
+describe("pendingPulls give up (#186)", () => {
+  it("stops retrying a pull from an unreachable host after a bounded number of attempts", async () => {
+    const d = await startDaemon("pull-giveup", { mode: "root" });
+    try {
+      // A foreign-host attachment that can never be downloaded.
+      (d.daemon as any).enqueuePull({ id: "A1", name: "x", mime: "text/plain", size: 1, host: "ghost", sha256: "0" }, "T1");
+      expect((d.daemon as any).pendingPulls.size).toBe(1);
+      // Force a give-up without waiting 2 h: set attempts just under the cap, then sweep once.
+      const entry = [...(d.daemon as any).pendingPulls.values()][0];
+      entry.attempts = 239;
+      await d.daemon.sweepPulls();
+      expect((d.daemon as any).pendingPulls.size).toBe(0);
+    } finally {
+      await d.stop();
+    }
+  });
+});
