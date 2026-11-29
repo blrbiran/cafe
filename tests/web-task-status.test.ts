@@ -124,28 +124,34 @@ describe("projectTaskStatus", () => {
   });
 
   it.each([
-    ["working", "Delegated work is still running", "info"],
-    ["awaiting_report", "Delegated work finished; waiting for the front-door report", "warn"],
-    ["unknown", "Task status is incomplete in this view", "warn"],
-  ] as const)("shows parent taskStatus %s on a completed Order", (taskStatus, text, tone) => {
-    const meta = parent({ taskStatus });
+    ["working", "Delegated work is still running", "info", "active"],
+    // #237: "needs a report" is not "in progress", so it leaves the active bucket.
+    ["awaiting_report", "Work is done; the front door has not reported yet — ask it to report, or close this", "warn", "needs_report"],
+    ["unknown", "Task status is incomplete in this view", "warn", "active"],
+  ] as const)("shows parent taskStatus %s on a completed Order", (taskStatus, text, tone, bucket) => {
+    const meta = parent({ taskStatus, pendingChildren: 0 });
     const labels = dictFor("en");
-    expect(bucketOf(meta)).toBe("active");
+    expect(bucketOf(meta)).toBe(bucket);
     expect(outcome(labels, meta, {}, undefined, 10)).toMatchObject({ text, tone });
   });
 
   it.each(["zh", "en"] as const)("uses task labels from the %s dictionary", (lang) => {
     const labels = dictFor(lang);
     const working = outcome(labels, parent({ taskStatus: "working" }), {}, undefined, 10);
-    const waiting = outcome(labels, parent({ taskStatus: "awaiting_report" }), {}, undefined, 10);
+    // Children already done, no report yet (#237): the honest "done but unreported" wording.
+    const waiting = outcome(labels, parent({ taskStatus: "awaiting_report", pendingChildren: 0 }), {}, undefined, 10);
+    // Children still running: the older "waiting" wording is still correct.
+    const waitingRunning = outcome(labels, parent({ taskStatus: "awaiting_report", pendingChildren: 2 }), {}, undefined, 10);
     const unknown = outcome(labels, parent({ taskStatus: "unknown" }), {}, undefined, 10);
     if (lang === "zh") {
       expect(working.text).toBe("子任务仍在进行");
-      expect(waiting.text).toBe("子任务已完成，等待前门汇报");
+      expect(waiting.text).toBe("子任务已完成，但前门还没汇报；可让前门补报，或直接关闭");
+      expect(waitingRunning.text).toBe("子任务已完成，等待前门汇报");
       expect(unknown.text).toBe("此视图中的子任务状态不完整");
     } else {
       expect(working.text).toBe("Delegated work is still running");
-      expect(waiting.text).toBe("Delegated work finished; waiting for the front-door report");
+      expect(waiting.text).toBe("Work is done; the front door has not reported yet — ask it to report, or close this");
+      expect(waitingRunning.text).toBe("Delegated work finished; waiting for the front-door report");
       expect(unknown.text).toBe("Task status is incomplete in this view");
     }
   });
@@ -177,10 +183,12 @@ describe("projectThreadTaskStatus", () => {
     ])).toBe("working");
   });
 
-  it("ignores a terminal child from an earlier turn when the latest turn has none", () => {
+  // #219: a follow-up used to erase the task entirely. It now keeps the whole-thread view, so an
+  // earlier turn's finished child still owes its front-door report.
+  it("keeps the earlier turn's task visible across a follow-up (#219)", () => {
     expect(projectThreadTaskStatus(followUp(), [
       child({ parentOrderId: "turn-1", status: "done", closedAt: 9 }),
-    ])).toBeUndefined();
+    ])).toBe("awaiting_report");
   });
 
   it("uses the latest turn's own child for awaiting_report", () => {

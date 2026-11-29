@@ -5542,6 +5542,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         meta.declines = [];
         meta.targetStates = [];
         meta.closedAt = undefined;
+        meta.finalReplyAt = undefined;
         if (ev.type === "order.replaced") {
           meta.mode = ev.decision.mode;
           meta.reason = ev.decision.reason;
@@ -5582,6 +5583,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         const reply = orderReplyView(ev);
         if (!reply) break;
         meta.firstReplyAt ??= env.at;
+        // #237: remember when this Order last answered (an operator override included: a person
+        // closing the loop is also a result). A reply after all child work is a report.
+        if (reply.final) meta.finalReplyAt = env.at;
         if (reply.final) {
           pushBounded(meta.replies, { agentId: reply.agentId, address: addr(reply.agentId), text: reply.text.slice(0, 600), at: env.at, ...(reply.source ? { source: reply.source } : {}) }, MAX_META_REPLIES);
           if (meta.closedAt === undefined) setTargetState(reply.agentId, ev.type === "order.overridden" ? "overridden" : "replied");

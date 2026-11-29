@@ -673,6 +673,8 @@ export const ThreadMeta = z.object({
   pendingChildren: z.number().int().nonnegative().optional(),
   /** Latest parent Order with a persisted result report; used to project task state. */
   reportedOrderId: z.string().optional(),
+  /** #237: when the latest Order's last final reply was written; a reply after all child work counts as a report. */
+  finalReplyAt: z.number().optional(),
   /** Derived task lifecycle, kept separate from this Thread's Order status. */
   taskStatus: TaskStatus.optional(),
   /** True when the parent projection could not query all relevant Hosts. */
@@ -690,6 +692,17 @@ export const ThreadMeta = z.object({
 });
 export type ThreadMeta = z.infer<typeof ThreadMeta>;
 
+/**
+ * #237/#120: a front door can report by writing the whole result as its final reply *after* the child
+ * work finished. That is timestamp evidence, not guessed content: the work was visible before it
+ * answered. An explicit `order.reported` still counts too. A partial child view is never "reported".
+ */
+function taskReported(parent: ThreadMeta, linked: ThreadMeta[], partial: boolean): boolean {
+  if (parent.reportedOrderId === parent.orderId) return true;
+  if (partial || parent.finalReplyAt === undefined || linked.length === 0) return false;
+  return linked.every((c) => c.closedAt !== undefined && c.closedAt < parent.finalReplyAt!);
+}
+
 /** Derive whole-task status from one parent Order and its authenticated linked children. */
 export function projectTaskStatus(parent: ThreadMeta, children: ThreadMeta[], partial = false): TaskStatus | undefined {
   const linked = children.filter((child) => child.parentThreadId === parent.threadId && child.parentOrderId === parent.orderId && (!child.clarification || child.turns > 1));
@@ -701,7 +714,7 @@ export function projectTaskStatus(parent: ThreadMeta, children: ThreadMeta[], pa
   if (partial) return "unknown";
   if (parent.status === "failed" || parent.status === "cancelled") return parent.status;
   if (parent.status !== "done") return "working";
-  if (parent.reportedOrderId === parent.orderId) return "done";
+  if (taskReported(parent, linked, partial)) return "done";
   const humanParent = parent.origin !== "agent" && parent.from.id.startsWith("cli:");
   const agentCreatedWork = linked.some((child) => child.origin === "agent" || !child.from.id.startsWith("cli:"));
   return humanParent && agentCreatedWork ? "awaiting_report" : "done";
@@ -716,15 +729,14 @@ export function projectThreadTaskStatus(parent: ThreadMeta, children: ThreadMeta
   const linked = children.filter((child) => child.parentThreadId === parent.threadId && (!child.clarification || child.turns > 1));
   const open = linked.some((child) => child.status === "routing" || child.status === "delivering" || child.status === "working");
   if (open) return "working";
-  const latest = linked.filter((child) => child.parentOrderId === parent.orderId);
-  // #219: a follow-up after the child work finished used to drop taskStatus entirely, because the
-  // latest turn has no linked child. Fall back to the whole-thread view — but only when the parent
-  // Order has actually recorded a report, so a merely-latest-turn question never reads as `done`.
-  if (!latest.length && !(parent.reportedOrderId === parent.orderId)) return undefined;
+  if (!linked.length) return undefined;
   if (partial) return "unknown";
   if (parent.status === "failed" || parent.status === "cancelled") return parent.status;
   if (parent.status !== "done") return "working";
-  if (parent.reportedOrderId === parent.orderId) return "done";
+  // #237/#219: the whole-thread view. A report (explicit, or a final reply after all children
+  // closed) means done; otherwise a human front door that delegated still owes a report. Keeping
+  // `awaiting_report` across a follow-up is the fix for #219 (it used to become undefined).
+  if (taskReported(parent, linked, partial)) return "done";
   const humanParent = parent.origin !== "agent" && parent.from.id.startsWith("cli:");
   const agentCreatedWork = linked.some((child) => child.origin === "agent" || !child.from.id.startsWith("cli:"));
   return humanParent && agentCreatedWork ? "awaiting_report" : "done";

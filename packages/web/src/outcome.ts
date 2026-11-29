@@ -3,7 +3,7 @@ import type { Dict } from "./i18n.ts";
 import { isActive, nameOf, type LiveTurn } from "./store.ts";
 import type { Tone } from "./ui/tone.ts";
 
-export type Bucket = "active" | "answered" | "unanswered" | "cancelled" | "notice";
+export type Bucket = "active" | "answered" | "unanswered" | "cancelled" | "notice" | "needs_report";
 
 export function followupAnswer(meta: ThreadMeta): NonNullable<ThreadMeta["followupOutcome"]>["answer"] | undefined {
   const projection = meta.followupOutcome;
@@ -22,7 +22,10 @@ export function followupSearchPreview(meta: ThreadMeta, hits: readonly { orderId
 }
 
 export function bucketOf(t: ThreadMeta): Bucket {
-  if (t.taskStatus === "working" || t.taskStatus === "awaiting_report" || t.taskStatus === "unknown" || isActive(t.status) || (t.clarification && t.turns === 1)) return "active";
+  // #237: `awaiting_report` is "delegated work finished, the front door has not reported" — it is not
+  // still running, so it must not sit in the active bucket or in the "in progress" count.
+  if (t.taskStatus === "awaiting_report") return "needs_report";
+  if (t.taskStatus === "working" || t.taskStatus === "unknown" || isActive(t.status) || (t.clarification && t.turns === 1)) return "active";
   if (t.status === "cancelled") return "cancelled";
   // A notice is fire-and-forget: delivery is the outcome, so it is neither answered nor unanswered.
   if (t.kind === "notice") return "notice";
@@ -67,7 +70,11 @@ export function askerOf(
 export function outcome(t: Dict, meta: ThreadMeta, agents: Record<string, AgentRecord>, live: LiveTurn | undefined, now: number): { tone: Tone; text: string } {
   if (meta.clarification && meta.turns === 1) return { tone: "warn", text: t.needsHuman };
   if (meta.taskStatus === "working") return { tone: "info", text: t.taskWorking };
-  if (meta.taskStatus === "awaiting_report") return { tone: "warn", text: t.taskAwaitingReport };
+  if (meta.taskStatus === "awaiting_report") {
+    // #237: say what is (and is not) still going on, so "needs a report" does not read as "running".
+    const done = meta.pendingChildren === 0 || meta.pendingChildren === undefined;
+    return { tone: "warn", text: done ? t.taskAwaitingReportDone : t.taskAwaitingReport };
+  }
   if (meta.taskStatus === "unknown") return { tone: "warn", text: t.taskStatusUnknown };
   const startedAt = live?.startedAt ?? meta.turnStartedAt ?? (meta.turns <= 1 ? meta.createdAt : undefined);
   const names = (ids: string[]) => t.list([...new Set(ids.map((id) => whoName(id, agents, meta)))]);
@@ -91,6 +98,8 @@ export function outcome(t: Dict, meta: ThreadMeta, agents: Record<string, AgentR
       return { tone: undefined, text: t.cancelled };
     case "notice":
       return { tone: "ok", text: t.noticeSent };
+    case "needs_report":
+      return { tone: "warn", text: t.taskAwaitingReportDone };
     case "unanswered":
       return meta.declines.length > 0 ? { tone: "warn", text: t.nobody(meta.declines.length) } : { tone: "danger", text: t.noAnswer };
   }

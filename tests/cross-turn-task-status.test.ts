@@ -60,6 +60,8 @@ describe("cross-turn task status", () => {
     expect(await exact(parent.orderId)).toBe("working");
 
     releaseDev();
-    await waitFor(async () => (await detail()).taskStatus === undefined, 5000);
+    // #219: after the child finishes, the follow-up has answered a question but written no report,
+    // so the task stays visible as awaiting_report instead of disappearing.
+    await waitFor(async () => (await detail()).taskStatus === "awaiting_report", 5000);
   }, 20_000);
 });
