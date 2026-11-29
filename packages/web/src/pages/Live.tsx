@@ -48,6 +48,8 @@ function eventText(t: Dict, agents: Record<string, { address: string }>, env: Th
       return t.eventCreated(ev.order.from.address);
     case "order.overridden":
       return t.operatorOverride(name(ev.targetAgentId));
+    case "subthread.closed":
+      return t.subthreadClosed;
   }
 }
 

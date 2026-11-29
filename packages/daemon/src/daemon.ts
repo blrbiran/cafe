@@ -4561,6 +4561,38 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (t.status !== "open") return;
     this.finishTracking(t, status);
     this.emitEvent(t.order, { type: "order.closed", status });
+    this.noteChildClosed(t, status);
+  }
+
+  /**
+   * #194: when a linked child Thread closes and this Host also holds its parent Thread, append one
+   * `subthread.closed` to the parent so the person's Thread shows the child's conclusion. It is a
+   * system event, never a reply or a report, and it is only written where the parent is owned — a
+   * child on another Host is covered by the projection, not by writing to a Thread we do not own.
+   */
+  private noteChildClosed(t: Tracking, status: "done" | "failed" | "cancelled"): void {
+    const parentThreadId = t.order.parentThreadId;
+    if (!parentThreadId) return;
+    const parent = this.metas.get(parentThreadId) ?? this.store.getThread(parentThreadId);
+    if (!parent || parent.from.host !== this.host) return;
+    // Deduplicate: a replay or a recovery must not append the event twice.
+    const seen = this.store.findLastEvent(parent.file, (env) =>
+      env.event.type === "subthread.closed" && env.event.childThreadId === t.order.threadId);
+    if (seen) return;
+    const own = this.metas.get(t.order.threadId);
+    const lastReply = own?.replies.at(-1);
+    this.recordEvent({
+      eventId: ulid(), threadId: parentThreadId, orderId: parent.orderId, host: this.host, at: Date.now(),
+      ...(this.tlsContext?.network ? { eventHostId: this.hostId } : {}),
+      event: {
+        type: "subthread.closed",
+        childThreadId: t.order.threadId,
+        ...(t.order.orderId ? { childOrderId: t.order.orderId } : {}),
+        status,
+        summary: summarize(own?.summary ?? t.order.body),
+        ...(lastReply ? { lastReply: { agentId: lastReply.agentId, ...(lastReply.address ? { address: lastReply.address } : {}), text: lastReply.text.slice(0, 600) } } : {}),
+      },
+    });
   }
 
   cancel(threadId: string, orderId: string, auth: { peer?: Peer; ownerKey?: string; connectorKey?: string; operatorKey?: string; loopback?: boolean }): {
@@ -5147,7 +5179,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // A recipient can reconnect after the owner has already backfilled closure.
     // The validated delivery can supply proof for a historical receipt or result.
     const delayedDelivery = event.type === "order.delivered" && !!event.assignmentId && authenticatedReplay;
-    if (closed && !(event.type === "order.replied" && event.final) && event.type !== "order.reported" && !priorFinalDecision && !delayedDelivery) return;
+    // #194: a `subthread.closed` is a system event appended to an already-closed parent Thread on
+    // purpose; the "no events after close" guard must not drop it.
+    if (closed && event.type !== "subthread.closed" && !(event.type === "order.replied" && event.final) && event.type !== "order.reported" && !priorFinalDecision && !delayedDelivery) return;
     const tracking = this.tracking.get(env.orderId);
     if (!opts.skipTrack && tracking?.status === "open" && "agentId" in event && typeof event.agentId === "string" && tracking.targets.get(event.agentId) === "failed" &&
       (event.type === "order.acked" || event.type === "order.heartbeat" || event.type === "order.declined" || event.type === "order.failed")) return;
@@ -7034,6 +7068,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const closed = this.closingEvent(threadId, orderId)?.event;
     if (order?.threadId !== threadId || closed?.type !== "order.closed") return undefined;
     const reported = this.store.findLastEvent(meta.file, (env) => env.orderId === orderId && env.event.type === "order.reported");
+    // #237: `meta.finalReplyAt` describes the latest turn; this projection is about an exact
+    // (possibly earlier) Order, so read that Order's own last final reply from the journal.
+    const ownFinal = this.store.findLastEvent(meta.file, (env) =>
+      env.orderId === orderId && (env.event.type === "order.replied" || env.event.type === "order.final-accepted" || env.event.type === "order.overridden") &&
+      (env.event.type !== "order.replied" || (env.event.final && !env.event.auditOnly && !env.event.awaitingOwner)));
     return {
       ...meta,
       orderId,
@@ -7041,6 +7080,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       origin: order.origin,
       status: closed.status,
       reportedOrderId: reported ? orderId : undefined,
+      ...(ownFinal ? { finalReplyAt: ownFinal.at } : { finalReplyAt: undefined }),
     };
   }
 

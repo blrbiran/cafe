@@ -142,3 +142,16 @@ unicast window becomes idle-based. `deadline` remains the reason for an explicit
 `collect: all` skip; `deadline_idle` and `deadline_hard` are new. An Order whose target never acks is
 still the ack failure (`no ack`), not a deadline. The default hard cap is 6 h, and an explicit
 `deadlineMs` is still capped by it.
+
+## Rev 4 — how D1 landed, and the safety boundary
+
+`subthread.closed` is written only by a Daemon that **holds the parent Thread** (`parent.from.host ===
+this.host`) and only after the child's own `order.closed`. A child that ran on another Host is not
+written to a Thread this Host does not own; that case is covered by the D2 projection instead. The
+event has no `agentId` and is not a reply or a report, and `recordEvent`'s "no events after close"
+guard explicitly allows it (a parent Thread is normally already closed when a child finishes).
+Deduplicated by `(childThreadId)` via a backwards scan before writing.
+
+One correction found while implementing: `meta.finalReplyAt` is Thread-scoped (latest turn), so the
+exact-Order projection (`cafe wait --order`, `/result?orderId=`) reads that Order's own last final
+reply from the journal instead of borrowing the Thread's.

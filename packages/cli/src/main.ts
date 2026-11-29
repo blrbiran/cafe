@@ -456,6 +456,9 @@ function describe(env: ThreadEnvelope, agents: Map<string, AgentRecord>): string
     }
     case "order.reported":
       return `\n## ${who(e.agentId)} (result report)\n${e.text}\n`;
+    case "subthread.closed":
+      // #194: a child Thread's conclusion, shown on the parent Thread.
+      return `\n## Linked task ${e.childThreadId} finished (${e.status})\n${e.summary}${e.lastReply ? `\n${e.lastReply.address ?? who(e.lastReply.agentId)}: ${e.lastReply.text}` : ""}\n`;
     case "order.declined":
       if (!e.skipped) return `✗ ${who(e.agentId)} declined: ${e.reason}`;
       return e.reason === "deadline"

@@ -18,6 +18,8 @@ interface Turn {
   declines: { agentId: string; reason: string; at: number }[];
   /** `collect: all` deadline silences: recorded, but not a refusal (v4-11). */
   skips: { agentId: string; reason: string; at: number }[];
+  /** #194: linked child Threads that finished during this turn (shown as system notes, not replies). */
+  linked: { childThreadId: string; status: string; summary: string; lastReply?: { agentId: string; address?: string; text: string }; at: number }[];
   failures: { agentId?: string; reason: string; at: number }[];
   acked: Set<string>;
   closed?: { status: ThreadStatus; at: number };
@@ -30,7 +32,7 @@ function buildTurns(events: ThreadEnvelope[]): Turn[] {
   for (const env of events) {
     let turn = byId.get(env.orderId);
     if (!turn) {
-      turn = { orderId: env.orderId, startedAt: env.at, replies: [], declines: [], skips: [], failures: [], acked: new Set() };
+      turn = { orderId: env.orderId, startedAt: env.at, replies: [], declines: [], skips: [], failures: [], linked: [], acked: new Set() };
       byId.set(env.orderId, turn);
       turns.push(turn);
     }
@@ -56,6 +58,9 @@ function buildTurns(events: ThreadEnvelope[]): Turn[] {
         break;
       case "order.reported":
         turn.replies.push({ agentId: ev.agentId, text: ev.text, final: false, at: env.at, report: true });
+        break;
+      case "subthread.closed":
+        turn.linked.push({ childThreadId: ev.childThreadId, status: ev.status, summary: ev.summary, ...(ev.lastReply ? { lastReply: ev.lastReply } : {}), at: env.at });
         break;
       case "order.replied":
       case "order.final-accepted":
@@ -524,6 +529,8 @@ function Replies({ turn, active, meta }: { turn: Turn; active: boolean; meta: Th
   const agents = useStore((s) => s.agents);
   const items = [
     ...turn.replies.map((r) => ({ key: `r-${r.at}-${r.agentId}`, who: r.agentId, at: r.at, tone: (r.late ? "info" : r.source === "operator" ? "warn" : r.final ? "ok" : "info") as Tone, kind: r.report ? t.resultReport : r.late ? t.kLateAnswer : r.source === "operator" ? t.operatorOverrideLabel : r.final ? t.kAnswer : t.kPartial, text: r.text, md: true, attachments: r.attachments })),
+    // #194: a linked child's conclusion, marked as a system note rather than a reply.
+    ...turn.linked.map((l) => ({ key: `sub-${l.at}-${l.childThreadId}`, who: l.lastReply?.agentId ?? "", at: l.at, tone: (l.status === "failed" ? "warn" : "info") as Tone, kind: t.subthreadClosed, text: `${l.summary}${l.lastReply ? `\n\n${l.lastReply.address ?? l.lastReply.agentId}: ${l.lastReply.text}` : ""}`, md: false, attachments: undefined as Attachment[] | undefined })),
     ...turn.declines.map((d) => ({ key: `d-${d.at}-${d.agentId}`, who: d.agentId, at: d.at, tone: "warn" as Tone, kind: t.kDecline, text: d.reason, md: false, attachments: undefined as Attachment[] | undefined })),
     ...turn.skips.map((d) => ({ key: `s-${d.at}-${d.agentId}`, who: d.agentId, at: d.at, tone: "info" as Tone, kind: t.kSkipped, text: d.reason, md: false, attachments: undefined as Attachment[] | undefined })),
   ].sort((a, b) => a.at - b.at);

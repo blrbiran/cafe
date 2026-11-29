@@ -580,6 +580,19 @@ export const ThreadEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("order.overridden"), targetAgentId: z.string(), text: z.string(), final: z.boolean(), attachments: z.array(Attachment).optional() }),
   /** One Order finished. The Thread stays open for Follow-ups. */
   z.object({ type: z.literal("order.closed"), status: ThreadStatus }),
+  /**
+   * #194: a linked child Thread finished. Written to the PARENT Thread by the Host that holds it, as a
+   * system event (no agentId, not a reply and not a report), so the person's Thread shows the child's
+   * conclusion instead of only "delegated".
+   */
+  z.object({
+    type: z.literal("subthread.closed"),
+    childThreadId: z.string(),
+    childOrderId: z.string().optional(),
+    status: z.enum(["done", "failed", "cancelled"]),
+    summary: z.string(),
+    lastReply: z.object({ agentId: z.string(), address: z.string().optional(), text: z.string() }).optional(),
+  }),
 ]);
 export type ThreadEventBody = z.infer<typeof ThreadEvent>;
 
