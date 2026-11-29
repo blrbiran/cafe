@@ -143,6 +143,8 @@ export const TeamRosterEntry = z.object({
   duty: z.string().optional(),
   dutyAliases: DutyAliases.optional(),
   online: z.boolean().default(false),
+  /** #123: an observer receives digests and never takes an Order; its playbook says so. */
+  observer: z.boolean().optional(),
 });
 export type TeamRosterEntry = z.infer<typeof TeamRosterEntry>;
 
@@ -205,12 +207,26 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       "- Do not do the work yourself unless it is small; keep your context for the task and the reports.",
       "- Report to the person who asked you with a normal reply. Say what was done, where, and what is still open.",
     );
+  } else if (self.observer) {
+    // #123/#127: an observer is not a worker. Saying "do the work" made mon take Orders, run work
+    // itself and reply — the opposite of its role.
+    lines.push(
+      "Your job as an observer:",
+      "- You never take an Order and you are never a routing target. Do not ack or reply to an Order you were not sent.",
+      `- You learn what happens from one channel digest each interval; to read detail, use \`cafe channel threads ${channel}\` and \`cafe thread <id>\`.`,
+      "- Speak up only when something is wrong: a claim of completion that did not happen, a mis-route, repeated delivery, or context that is clearly bloated.",
+      `- Report an anomaly to the orchestrator with to: \"${orchestrator}\" in one short message; do not take over the fix.`,
+      "- Base a conclusion on what you actually ran or read; one sample is not a pattern.",
+    );
   } else {
     lines.push(
       "Your job as a member:",
       "- Do the work in this Order, then reply to it. Keep the reply short: what changed, where, what is blocked.",
       "- Need a decision or a clarification? Escalate to the asker with escalate: true; do not ask the whole team.",
       "- Status reports go to the orchestrator with to: \"<orchestrator>\", not to everyone.",
+      // #127: a boundary, so a member does not wander outside its Order.
+      "- Do only what this Order asks. If you notice something else, say so in the reply instead of fixing it.",
+      "- Do not change paths outside your roster directory; when scope is unclear, escalate rather than expanding it.",
     );
   }
   return lines.join("\n");

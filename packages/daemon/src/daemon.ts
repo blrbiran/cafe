@@ -1773,7 +1773,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const agents = this.registry.all().filter((r) => r.host === rec.host && r.team === rec.team && r.teamChannel === rec.channel);
     return rec.members.map((m) => {
       const a = agents.find((r) => (r.member ?? r.name) === m.name);
-      return { name: m.name, ...(m.duty ? { duty: m.duty } : {}), ...(m.dutyAliases?.length ? { dutyAliases: m.dutyAliases } : {}), online: !!a && a.status !== "offline" };
+      return { name: m.name, ...(m.duty ? { duty: m.duty } : {}), ...(m.dutyAliases?.length ? { dutyAliases: m.dutyAliases } : {}), online: !!a && a.status !== "offline", ...(m.observer ? { observer: true } : {}) };
     });
   }
 
@@ -2498,7 +2498,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const self = team.roster.find((m) => m.name === (rec.member ?? rec.name));
     if (!orch || !self) return undefined;
     const roster = this.rosterEntries(team);
-    const playbook = renderTeamPlaybook({ team: team.team, channel: team.channel, self: { name: self.name, ...(self.duty ? { duty: self.duty } : {}), online: true }, orchestrator: orch.name, roster });
+    const playbook = renderTeamPlaybook({ team: team.team, channel: team.channel, self: { name: self.name, ...(self.duty ? { duty: self.duty } : {}), online: true, ...(self.observer ? { observer: true } : {}) }, orchestrator: orch.name, roster });
     return {
       team: team.team,
       channel: team.channel,

@@ -2277,13 +2277,15 @@ team
       ...(m.duty ? { duty: m.duty } : {}),
       ...(m.dutyAliases?.length ? { dutyAliases: m.dutyAliases } : {}),
       online: m.status ? m.status !== "offline" : false,
+      ...(m.observer ? { observer: true } : {}),
     }));
     const orch = roster.find((m: any) => isOrchestratorDuty(m.duty));
     if (!orch) throw new Error(`team ${spec.name} has no orchestrator`);
+    const selfEntry = roster.find((m: any) => m.name === self.name);
     const text = renderTeamPlaybook({
       team: spec.name!,
       channel: spec.channel!,
-      self: { name: self.name, ...(self.duty ? { duty: self.duty } : {}), online: true },
+      self: { name: self.name, ...(self.duty ? { duty: self.duty } : {}), online: true, ...(selfEntry?.observer ? { observer: true } : {}) },
       orchestrator: orch.name,
       roster,
     });
