@@ -2037,9 +2037,18 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       cwd = realpathSync(identity.cwd);
       if (owner && member) allowed = validateMemberPath(this.store.home, owner, memberName, member.dir).realPath;
     } catch { /* fail closed on a stale or revoked path */ }
-    if (identity.mode !== "tui" || !launch || identity.memberLaunchHash !== launch.hash || cwd !== launch.cwd || allowed !== launch.cwd) {
-      throw new RpcError("team_launch_mismatch", "open this member's terminal in its committed roster directory and reload Cafe after team changes");
-    }
+    // #228: separate "this terminal is in the wrong directory" from "this terminal runs an older
+  // build". They need different next steps, and after an upgrade the second is the common one. When
+  // the cwd and the roster path agree and only the launch hash differs, the fix is a restart, not a
+  // directory change.
+  const cwdMatches = cwd !== undefined && cwd === launch?.cwd;
+  const pathMatches = allowed === launch?.cwd;
+  if (cwdMatches && pathMatches && identity.memberLaunchHash !== launch.hash) {
+    throw new RpcError("team_terminal_outdated", "this terminal's cafe extension predates the running daemon; exit this session and start a new one to load the current extension");
+  }
+  if (identity.mode !== "tui" || !launch || identity.memberLaunchHash !== launch.hash || cwd !== launch.cwd || allowed !== launch.cwd) {
+    throw new RpcError("team_launch_mismatch", "open this member's terminal in its committed roster directory and reload Cafe after team changes");
+  }
   }
 
   /** A registering member teaches this daemon its roster (from teamDir when readable) and publishes it. */
@@ -3444,13 +3453,24 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private async route(order: Order, followUp: { isFollowUp?: boolean; responders?: string[]; priorTargets?: string[] } = {}, broadcast = false): Promise<RoutingDecision> {
     if (order.escalate) return this.routeEscalation(order, broadcast);
     const candidates = this.eligible(order);
-    const eligibleIds = new Set(candidates.map((c) => c.agentId));
+    // #121: a follow-up may go back to the agent that answered it. `eligible()` excludes
+    // `order.from.id` so a new Order never routes to its own sender; for a follow-up that rule is
+    // exactly backwards — the sender is the responder the Thread belongs to.
+    const eligibleIds = new Set([...candidates.map((c) => c.agentId), ...(followUp.isFollowUp ? [order.from.id] : [])]);
+    const isEligibleNow = (id: string): boolean => {
+      if (eligibleIds.has(id)) return true;
+      if (!followUp.isFollowUp) return false;
+      // The responder keeps its place even if it has drifted out of the routing filter (offline
+      // status or another channel), as long as it is still a live Agent on this routable Host.
+      const r = this.registry.get(id);
+      return !!r && r.role === "barista" && (this.rootOnline || r.host === this.host || this.peerUrls.has(r.host));
+    };
     if (followUp.isFollowUp && !order.to && !broadcast) {
       // v4-13: a follow-up goes to the previous turn's final responders, then to that turn's
       // targets, then fails honestly. It never falls through to rules/LLM: a clarification
       // broadcast to an unrelated agent is worse than an error (#72).
-      const responders = (followUp.responders ?? []).filter((id) => eligibleIds.has(id));
-      const prior = (followUp.priorTargets ?? []).filter((id) => eligibleIds.has(id));
+      const responders = (followUp.responders ?? []).filter(isEligibleNow);
+      const prior = (followUp.priorTargets ?? []).filter(isEligibleNow);
       const next = responders.length ? responders : prior;
       const scope = this.teamScope(order);
       if (next.length > 1 && (scope.team || scope.ambiguous)) {
