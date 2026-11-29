@@ -877,7 +877,8 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     const rawLimit = url.searchParams.get("limit");
     const limit = rawLimit === null ? undefined : parseLimit(rawLimit, 200);
     const before = url.searchParams.get("before") ?? undefined;
-    const t = await daemon.linkedThreadDetail(match[1]!, { ...(limit !== undefined ? { limit } : {}), ...(before ? { before } : {}) });
+    const heartbeats = url.searchParams.get("heartbeat") === "1";
+    const t = await daemon.linkedThreadDetail(match[1]!, { ...(limit !== undefined ? { limit } : {}), ...(before ? { before } : {}), heartbeats });
     if (!t) return send(res, 404, { error: "not_found" });
     return send(res, 200, { ...t, meta: await daemon.projectTaskMeta(t.meta) });
   }

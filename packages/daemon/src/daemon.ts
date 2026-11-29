@@ -6997,7 +6997,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
   }
 
-  async linkedThreadDetail(threadId: string, opts: { limit?: number; before?: string }) {
+  async linkedThreadDetail(threadId: string, opts: { limit?: number; before?: string; heartbeats?: boolean }) {
     const local = this.thread(threadId, opts);
     if (this.isRoot || !this.rootOnline || !this.rootSupports("team-child-view")) return local;
     if (!local || (local.meta.parentThreadId && local.meta.from.host !== this.host)) {
@@ -7014,14 +7014,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return local;
   }
 
-  thread(threadId: string, opts: { limit?: number; before?: string } = {}) {
+  thread(threadId: string, opts: { limit?: number; before?: string; heartbeats?: boolean } = {}) {
     const meta = this.metas.get(threadId) ?? this.store.getThread(threadId);
     if (!meta) return undefined;
     // A default page rather than the whole JSONL: the Web UI, SSE replay and `cafe thread` all hit this
     // path, and parsing a long Thread whole blocked the event loop (#31). Callers that truly need
     // everything page backwards from the end.
     const limit = opts.limit === undefined ? DEFAULT_THREAD_PAGE : Math.max(1, opts.limit);
-    return { meta, ...this.store.readEventsPage(meta.file, limit, opts.before) };
+    return { meta, ...this.store.readEventsPage(meta.file, limit, opts.before, { heartbeats: opts.heartbeats }) };
   }
 
   /**

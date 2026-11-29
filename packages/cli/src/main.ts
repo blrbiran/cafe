@@ -1415,6 +1415,7 @@ program
   .option("--children", "include linked tasks and their latest results")
   .option("--out <dir>", "download directory", ".")
   .option("--rm", "delete this finished Thread (and its search index, sessions, artifacts)")
+  .option("--heartbeat", "include old persisted heartbeat events (hidden by default)")
   .action(async (id: string, o) => {
     if (o.rm) {
       const res = await api<{ threadId: string; bytes: number }>(`/api/threads/${encodeURIComponent(id)}`, { method: "DELETE" });
@@ -1443,6 +1444,7 @@ program
     const query = new URLSearchParams();
     if (o.before) query.set("before", o.before);
     if (o.limit !== undefined) query.set("limit", String(o.limit));
+    if (o.heartbeat) query.set("heartbeat", "1");
     const t = await api<{ meta: ThreadMeta; events: ThreadEnvelope[]; hasMore?: boolean }>(`/api/threads/${encodeURIComponent(id)}${query.size ? `?${query}` : ""}`);
     const agents = new Map((await api<AgentRecord[]>("/api/agents")).map((a) => [a.agentId, a]));
     const att = t.meta.attachments?.map((a) => `📎 ${a.name} (${a.size} bytes, id ${a.id})`) ?? [];

@@ -137,7 +137,8 @@ describe("default thread reads stay bounded (#31)", () => {
         orderId: "o1",
         host: "pc1",
         at: now + i,
-        event: { type: "order.heartbeat", agentId: "a" },
+        // Non-heartbeat events: #153 hides persisted heartbeats from the default page.
+        event: { type: "order.replied", agentId: "a", text: `reply ${i}`, final: true },
       } as ThreadEnvelope);
     }
     d.daemon.store.putThread({

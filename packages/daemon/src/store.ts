@@ -934,8 +934,11 @@ export class Store {
    * bytes scanned, not to the Thread length, and `hasMore` tells the client
    * whether older events remain (#31).
    */
-  readEventsPage(file: string, limit: number, before?: string): { events: ThreadEnvelope[]; hasMore: boolean } {
+  readEventsPage(file: string, limit: number, before?: string, opts: { heartbeats?: boolean } = {}): { events: ThreadEnvelope[]; hasMore: boolean } {
     if (limit <= 0) return { events: [], hasMore: false };
+    // #153: historical order.heartbeat rows (written before the write path stopped persisting them)
+    // crowd out the real question in the first page. Skip them unless the caller asks for them.
+    const keep = (env: ThreadEnvelope) => opts.heartbeats === true || env.event.type !== "order.heartbeat";
     let skipping = !!before;
     const newestFirst: ThreadEnvelope[] = [];
     let hasMore = false;
@@ -944,6 +947,7 @@ export class Store {
         if (env.eventId === before) skipping = false;
         return false;
       }
+      if (!keep(env)) return false;
       if (newestFirst.length === limit) {
         hasMore = true;
         return true;

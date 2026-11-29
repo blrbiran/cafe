@@ -219,3 +219,23 @@ describe("deleteThreads cascades derived rows (#166)", () => {
     expect(store.getThread("T")).toBeUndefined();
   });
 });
+
+describe("readEventsPage heartbeat filter (#153)", () => {
+  it("hides persisted heartbeats by default and returns them on request", () => {
+    const store = new Store(temp());
+    const file = store.threadFile("HT", 0);
+    const ev = (i: number, type: "question" | "hb"): ThreadEnvelope => ({
+      eventId: `E${i}`, threadId: "HT", orderId: "O", host: "h", at: i,
+      event: type === "hb" ? { type: "order.heartbeat", agentId: "A" } : { type: "order.created", order: { orderId: "O", threadId: "HT", from: { id: "c", address: "c@h", host: "h" }, to: "", body: "q", turn: 1, origin: "human" } as never } as never,
+    });
+    // The real question, then many heartbeats crowding it out.
+    store.appendEvent(file, ev(1, "question"));
+    for (let i = 2; i < 60; i++) store.appendEvent(file, ev(i, "hb"));
+    const page = store.readEventsPage(file, 5);
+    expect(page.events.map((e) => e.eventId)).toEqual(["E1"]);
+    expect(page.hasMore).toBe(false);
+    const withHb = store.readEventsPage(file, 5, undefined, { heartbeats: true });
+    expect(withHb.events.length).toBe(5);
+    expect(withHb.hasMore).toBe(true);
+  });
+});
