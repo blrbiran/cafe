@@ -1231,6 +1231,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const { resumeAgentId, resumeProof, ...identity } = AgentIdentity.extend({ resumeProof: OwnershipKey.optional() }).parse(raw);
       if (identity.team && identity.teamChannel) this.checkTuiLaunch(identity);
       this.refuseDuplicateMember(identity);
+      // #183: a headless member started outside its roster directory is visible, not refused.
+      const teamKey = identity.team && identity.teamChannel ? rosterKey({ host: this.host, team: identity.team, channel: identity.teamChannel }) : undefined;
+      const teamRec = teamKey ? this.teamRecords.get(teamKey) : undefined;
+      const dirMismatch = teamKey
+        ? this.headlessMemberDirMismatch(identity, teamRec, teamKey, teamRec?.members.find((m) => m.name === (identity.member ?? identity.name)), identity.member ?? identity.name)
+        : false;
       const proof = resumeProof ? ownershipDigest(resumeProof) : undefined;
       const priorProof = resumeAgentId ? this.store.getKv<string>(`agent-proof:${resumeAgentId}`) : undefined;
       if (priorProof && priorProof !== proof) throw new RpcError("bad_identity", "agent resume proof does not match");
@@ -1253,6 +1259,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         aliases: resumable?.aliases ?? [],
         legacyAliases: resumable?.legacyAliases ?? [],
         ...(resumable?.displayName ? { displayName: resumable.displayName } : {}),
+        ...(dirMismatch ? { memberDirMismatch: true } : {}),
       };
       if (proof) this.store.setKv(`agent-proof:${record.agentId}`, proof);
       peer.meta.agentId = record.agentId;
@@ -2055,17 +2062,41 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (owner && member) allowed = validateMemberPath(this.store.home, owner, memberName, member.dir).realPath;
     } catch { /* fail closed on a stale or revoked path */ }
     // #228: separate "this terminal is in the wrong directory" from "this terminal runs an older
-  // build". They need different next steps, and after an upgrade the second is the common one. When
-  // the cwd and the roster path agree and only the launch hash differs, the fix is a restart, not a
-  // directory change.
-  const cwdMatches = cwd !== undefined && cwd === launch?.cwd;
-  const pathMatches = allowed === launch?.cwd;
-  if (cwdMatches && pathMatches && identity.memberLaunchHash !== launch.hash) {
-    throw new RpcError("team_terminal_outdated", "this terminal's cafe extension predates the running daemon; exit this session and start a new one to load the current extension");
+    // build". They need different next steps, and after an upgrade the second is the common one.
+    // When the cwd and the roster path agree and only the launch hash differs, the fix is a restart.
+    const cwdMatches = cwd !== undefined && cwd === launch?.cwd;
+    const pathMatches = allowed === launch?.cwd;
+    if (cwdMatches && pathMatches && identity.memberLaunchHash !== launch.hash) {
+      throw new RpcError("team_terminal_outdated", "this terminal's cafe extension predates the running daemon; exit this session and start a new one to load the current extension");
+    }
+    if (!launch || identity.memberLaunchHash !== launch.hash || cwd !== launch.cwd || allowed !== launch.cwd) {
+      throw new RpcError("team_launch_mismatch", "open this member's terminal in its committed roster directory and reload Cafe after team changes");
+    }
   }
-  if (identity.mode !== "tui" || !launch || identity.memberLaunchHash !== launch.hash || cwd !== launch.cwd || allowed !== launch.cwd) {
-    throw new RpcError("team_launch_mismatch", "open this member's terminal in its committed roster directory and reload Cafe after team changes");
-  }
+
+  /**
+   * #183: whether a headless-declared roster member registered from a different directory than the
+   * roster names. This is a diagnostic, not a refusal: a supervised worker always starts in its
+   * member directory, but a person may run a member from a worktree or a copy, and refusing that
+   * would break legitimate manual starts. #165 already makes a second live copy of the same member
+   * impossible, so the remaining risk is a single misrouted claim — worth showing, not blocking.
+   */
+  private headlessMemberDirMismatch(
+    identity: AgentIdentity,
+    roster: TeamRecord | undefined,
+    key: string,
+    member: TeamRecord["members"][number] | undefined,
+    memberName: string,
+  ): boolean {
+    if (!member || member.mode === "tui" || !roster?.authoritative || roster.removed) return false;
+    const owner = this.store.getKv<Record<string, string>>("rosterOwners")?.[key];
+    if (!owner) return false;
+    try {
+      const expected = validateMemberPath(this.store.home, owner, memberName, member.dir).realPath;
+      return realpathSync(identity.cwd) !== expected;
+    } catch {
+      return false;
+    }
   }
 
   /** A registering member teaches this daemon its roster (from teamDir when readable) and publishes it. */

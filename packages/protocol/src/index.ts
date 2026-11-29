@@ -293,6 +293,8 @@ export const AgentRecord = AgentIdentity.extend({
   activeThreadId: z.string().optional(),
   /** Exact Order being handled; late events must not clear a newer Order in the same Thread. */
   activeOrderId: z.string().optional(),
+  /** #183: this roster member registered outside the directory its roster declares (diagnostic). */
+  memberDirMismatch: z.boolean().optional(),
 });
 export type AgentRecord = z.infer<typeof AgentRecord>;
 
