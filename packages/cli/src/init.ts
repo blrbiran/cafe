@@ -26,13 +26,15 @@ export interface InitOptions {
 
 export interface InitResult {
   file: string;
-  identity: CafeFile;
+  identity?: CafeFile;
   next: string[];
   backupFile?: string;
   /** `.cafe` is tracked by git: merging branches can rewrite the roster (#191). */
   gitTracked?: boolean;
   /** `.cafe` was added to .gitignore by this run. */
   gitignoreFile?: string;
+  /** Only `.gitignore` was touched; an existing `.cafe` was left as-is (#231). */
+  gitignoreOnly?: boolean;
 }
 
 function list(value: string | undefined): string[] {
@@ -67,6 +69,22 @@ export async function runInit(opts: InitOptions = {}): Promise<InitResult> {
   const file = join(dir, ".cafe");
   const existing = lstatSync(file, { throwIfNoEntry: false });
   if (existing?.isDirectory()) throw new Error(`${file} is a directory (cafe's data directory); refusing to replace it`);
+  // #231: `--gitignore` is its own action. When `.cafe` already exists and no --force is given,
+  // only add the ignore entry — that is exactly what the "tracked by git" warning tells a person
+  // to run, so it must not fail with "already exists".
+  if (existing && !opts.force && opts.gitignore) {
+    if (!existing.isFile()) throw new Error(`${file} is not a regular file; edit it in place`);
+    const gitignoreFile = addToGitignore(dir);
+    return {
+      file,
+      next: gitignoreFile
+        ? [`committed .cafe is still tracked; run \`git rm --cached ${CAFE_FILE_NAME}\` to stop branch merges rewriting this roster`]
+        : [`${file} is already ignored`],
+      ...(cafeFileIsGitTracked(dir) ? { gitTracked: true } : {}),
+      ...(gitignoreFile ? { gitignoreFile } : {}),
+      gitignoreOnly: true,
+    };
+  }
   if (existing && !opts.force) throw new Error(`${file} already exists; edit it in place, or pass --force to replace a standalone identity`);
   if (existing && !existing.isFile()) throw new Error(`${file} is not a regular file; edit it in place`);
 

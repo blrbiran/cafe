@@ -186,4 +186,21 @@ describe("cafe init and git-tracked rosters (#191)", () => {
     cafe(dir, "init", "--force", "--yes", "--gitignore");
     expect(readFileSync(join(dir, ".gitignore"), "utf8").match(/^\.cafe$/gm)).toHaveLength(1);
   });
+
+  it("only adds .gitignore when .cafe already exists, without --force (#231)", () => {
+    const dir = temp();
+    const git = (...args: string[]) => spawnSync("git", ["-C", dir, ...args], { encoding: "utf8" });
+    git("init", "-q");
+    const original = "name: tracked\n";
+    writeFileSync(join(dir, ".cafe"), original);
+    git("add", ".cafe");
+
+    // The "tracked by git" warning tells the person to run exactly this.
+    const r = cafe(dir, "init", "--gitignore");
+    expect(r.status).toBe(0);
+    expect(readFileSync(join(dir, ".gitignore"), "utf8")).toContain(".cafe");
+    // The identity is untouched: this was a .gitignore-only action.
+    expect(readFileSync(join(dir, ".cafe"), "utf8")).toBe(original);
+    expect(r.stdout).not.toMatch(/already exists/);
+  });
 });

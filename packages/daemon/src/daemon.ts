@@ -543,7 +543,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }, 1000);
     this.followupProjectionTimer.unref?.();
     if (this.isRoot) {
-      this.hintsTimer = setInterval(() => this.pushHints(), this.timing.hintsIntervalMs);
+      this.hintsTimer = setInterval(() => {
+        try {
+          this.pushHints();
+        } catch (err) {
+          this.log(`hints push failed: ${(err as Error).message}`);
+        }
+      }, this.timing.hintsIntervalMs);
       this.hintsTimer.unref?.();
     } else {
       for (const [h, u] of Object.entries(this.store.getKv<Record<string, string>>("peerUrls") ?? {})) this.peerUrls.set(h, u);
@@ -5117,6 +5123,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** Root: push hints to child Daemons when they changed. */
   private pushHints(force?: Peer): void {
     if (!this.isRoot) return;
+    if (this.stopped) return; // #227: a tick that races stop() must not touch the closed store
     const hints = this.ownHints();
     const json = JSON.stringify(hints);
     if (force) return force.notify(Methods.hintsUpdate, { hints });

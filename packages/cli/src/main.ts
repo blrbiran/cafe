@@ -15,7 +15,7 @@ import { normalizeFingerprint, readTlsConfig } from "../../daemon/src/tls/trust.
 import { discoverTls, enrollHostFromRoot, trustCaForClient, tlsAddressOf } from "../../daemon/src/tls/bootstrap.ts";
 import { daemonHttpUrl } from "@cafe/protocol/urls";
 import { isLoopbackDaemon, pinnedRootRequest, type DaemonRequest } from "./daemon-http.ts";
-import { readCafeFile, tuiAccessNotice } from "@cafe/protocol/cafe-file";
+import { readCafeFile, tuiAccessNotice, CAFE_FILE_NAME } from "@cafe/protocol/cafe-file";
 import { joinAddresses } from "@cafe/daemon";
 import { joinText } from "./join-text.ts";
 import { tlsLine } from "./tls-line.ts";
@@ -670,7 +670,9 @@ program
   .option("--gitignore", "add .cafe to this directory's .gitignore")
   .action(async (dir: string | undefined, o) => {
     const res = await runInit({ dir, name: o.name, description: o.description, tags: o.tags, scope: o.scope, role: o.role, concurrency: o.concurrency, yes: o.yes, force: o.force, gitignore: o.gitignore });
-    const result = res.backupFile ? `replaced ${res.file}\nbackup: ${res.backupFile}` : `created ${res.file}`;
+    const result = res.gitignoreOnly
+      ? res.gitignoreFile ? `added ${CAFE_FILE_NAME} to ${res.gitignoreFile}` : `${res.file} is already ignored`
+      : res.backupFile ? `replaced ${res.file}\nbackup: ${res.backupFile}` : `created ${res.file}`;
     out(`${result}\n\nnext:\n${res.next.map((s) => `  ${s}`).join("\n")}`, res);
   });
 
