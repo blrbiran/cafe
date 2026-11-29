@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { loadIdentity } from "@cafe/protocol/cafe-file";
 import { TeamLaunchSpec, type TeamMember, type TeamSpec } from "@cafe/protocol";
 import { canonicalPathOrMissing, effectiveMemberAccess, validateMemberPath } from "./team-paths.ts";
-import { openWorkerLog, type CappedLineFile } from "./proc/cappedLog.ts";
+import { openWorkerLog, type RotatingLog } from "./proc/cappedLog.ts";
 import { probeGroup, readProcessStart, signalGroup } from "./proc/processStart.ts";
 
 export interface BaristaSpec {
@@ -1356,7 +1356,7 @@ export class Supervisor {
 
   private spawn(w: Worker): void {
     mkdirSync(this.logDir, { recursive: true });
-    let log: CappedLineFile | undefined;
+    let log: RotatingLog | undefined;
     w.tail = [];
     try {
       log = openWorkerLog(w.logPath);

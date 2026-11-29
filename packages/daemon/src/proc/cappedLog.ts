@@ -76,11 +76,55 @@ export class CappedLineFile {
  * Open a worker log for a new launch. A log already past half the cap is rotated to `<path>.1` (one generation
  * kept), so restarts keep recent history without the file growing without bound.
  */
-export function openWorkerLog(path: string, cap = LOG_CAP_BYTES): CappedLineFile {
-  try {
-    if (existsSync(path) && statSync(path).size > cap / 2) renameSync(path, `${path}.1`);
-  } catch {
-    // rotation is best effort
+export function openWorkerLog(path: string, cap = LOG_CAP_BYTES): RotatingLog {
+  return new RotatingLog(path, cap, logTruncatedMarker);
+}
+
+/**
+ * The live sink while a worker runs (#125): unlike a hard-capped log it keeps taking output, rotating the
+ * previous generation to `<path>.1` when the cap is reached. A verbose worker therefore never goes permanently
+ * silent — the newest lines stay readable and the oldest are dropped.
+ */
+export class RotatingLog {
+  private current: CappedLineFile;
+  private size = 0;
+  truncatedAt: number | null = null;
+  private readonly path: string;
+  private readonly cap: number;
+  private readonly marker?: (atBytes: number) => string;
+
+  constructor(path: string, cap = LOG_CAP_BYTES, marker?: (atBytes: number) => string) {
+    this.path = path;
+    this.cap = cap;
+    this.marker = marker;
+    this.current = new CappedLineFile(path, cap, marker);
+    this.size = this.current.sizeBytes;
   }
-  return new CappedLineFile(path, cap, logTruncatedMarker);
+
+  write(chunk: Buffer): void {
+    if (this.size + chunk.length > this.cap) this.rotate();
+    this.current.write(chunk);
+    this.size = this.current.sizeBytes;
+    if (this.current.truncatedAt !== null) this.truncatedAt = this.current.truncatedAt;
+  }
+
+  close(): void {
+    this.current.close();
+  }
+
+  get sizeBytes(): number {
+    return this.size;
+  }
+
+  private rotate(): void {
+    try {
+      this.current.close();
+      renameSync(this.path, `${this.path}.1`);
+    } catch {
+      // rotation is best effort; keep appending if it fails
+    }
+    this.current = new CappedLineFile(this.path, this.cap, this.marker);
+    this.size = this.current.sizeBytes;
+    this.truncatedAt = 0;
+  }
 }

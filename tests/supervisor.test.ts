@@ -198,6 +198,22 @@ describe("capped worker log", () => {
     f.close();
     expect(readFileSync(path, "utf8")).toBe(`line one\nline two\n${logTruncatedMarker(18)}`);
   });
+
+  it("keeps taking output after the cap by rotating, instead of going silent (#125)", async () => {
+    const { openWorkerLog } = await import("../packages/daemon/src/proc/cappedLog.ts");
+    const root = mkdtempSync(join(tmpdir(), "cafe-rot-"));
+    cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+    const path = join(root, "w.log");
+    const log = openWorkerLog(path, 40);
+    log.write(Buffer.from("first line here\n"));
+    log.write(Buffer.from("second line here\n"));
+    // The very write that crosses the cap rotates the first generation aside and keeps going.
+    log.write(Buffer.from("third line here\n"));
+    log.close();
+    expect(log.truncatedAt).not.toBeNull();
+    expect(readFileSync(path, "utf8")).toContain("third line here");
+    expect(readFileSync(`${path}.1`, "utf8")).toContain("first line here");
+  });
 });
 
 // #82: a worker that fails at once (a Codex TUI Barista with no Codex session in its directory)
