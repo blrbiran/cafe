@@ -33,6 +33,18 @@ describe("routingStats", () => {
     expect(s.avgCloseMs).toBe(2500); // (2000 + 3000) / 2
   });
 
+  it("counts terminal Thread failures separately from undelivered Orders (#234)", () => {
+    const s = routingStats([
+      meta({ threadId: "a", status: "failed", closedAt: 2_000 }),
+      meta({ threadId: "b", status: "cancelled", closedAt: 2_000 }),
+      meta({ threadId: "c", status: "done", closedAt: 2_000 }),
+      meta({ threadId: "d", status: "working" }),
+    ]);
+    expect(s).toMatchObject({ failedThreads: 1, doneThreads: 2, open: 1 });
+    expect(formatRoutingStats(s)).toContain("1 failed, 2 done");
+    expect(formatRoutingStats(s)).toContain("1 open");
+  });
+
   it("returns zeroed averages for an empty list", () => {
     const s = routingStats([]);
     expect(s).toMatchObject({ threads: 0, avgFanout: 0, open: 0 });

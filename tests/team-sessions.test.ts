@@ -111,6 +111,51 @@ describe("team sessions (v4-13)", () => {
     }
   });
 
+  it("surfaces unknown_duty, reaches an observer by duty, and keeps unknown_team for a non-team name (#117/#192)", async () => {
+    const d = await startDaemon("ts-duty", { mode: "root", timing: { ...FAST, graceMs: 60 } });
+    cleanup.push(d.stop);
+    d.daemon.publishRoster(d.home, team("shop", [{ name: "orch", duty: "orchestrator" }, { name: "mon", duty: "monitor", observer: true }]));
+    await connect(d.addr, "orch", "orchestrator", "shop");
+    const mon = await barista(d.addr, identity("mon", { observer: true, team: "shop", teamChannel: "shop", member: "mon", duty: "monitor", channels: ["shop"] }));
+    cleanup.push(() => mon.client.close());
+    const c = await customer(d.addr);
+    cleanup.push(() => c.close());
+
+    // A roster exists but nobody holds this duty: unknown_duty must reach the caller.
+    const noDuty = await c.ask({ body: "x", to: "designer", channel: "shop" });
+    expect(noDuty.decision.failure).toBe("unknown_duty");
+    // A name that is not a member, team or duty is still unknown_team.
+    const noThing = await c.ask({ body: "x", to: "not-a-thing" });
+    expect(noThing.decision.failure).toBe("unknown_team");
+    // An online observer is reachable by its duty through explicit addressing.
+    const watch = await c.ask({ body: "scan", to: "monitor", channel: "shop" });
+    expect(watch.decision.targets).toEqual([mon.rec.agentId]);
+  });
+
+  it("treats an uppercase orchestration duty as the front door (#116)", async () => {
+    const d = await startDaemon("ts-case", { mode: "root", timing: { ...FAST, graceMs: 60 } });
+    cleanup.push(d.stop);
+    d.daemon.publishRoster(d.home, team("shop", [{ name: "lead", duty: "Orchestrator" }]));
+    const lead = await connect(d.addr, "lead", "Orchestrator", "shop");
+    const c = await customer(d.addr);
+    cleanup.push(() => c.close());
+    expect((await c.ask({ body: "plan", to: "shop" })).decision.targets).toEqual([lead.rec.agentId]);
+    expect(lead.client.teamContext?.orchestrator).toBe("lead");
+    expect(lead.client.teamContext?.playbook).toContain("Your job as orchestrator");
+  });
+
+  it("reports an offline roster member as offline even outside its team channel (#205)", async () => {
+    const d = await startDaemon("ts-offline", { mode: "root", timing: { ...FAST, graceMs: 60 } });
+    cleanup.push(d.stop);
+    d.daemon.publishRoster(d.home, team("shop", [{ name: "orch", duty: "orchestrator" }, { name: "dev", duty: "developer" }]));
+    await connect(d.addr, "orch", "orchestrator", "shop");
+    const c = await customer(d.addr);
+    cleanup.push(() => c.close());
+    // Default channel: no team scope, but `dev` is a real roster member, not an unknown address.
+    const offline = await c.ask({ body: "x", to: "dev" });
+    expect(offline.decision.failure).toBe("no_online_barista");
+  });
+
   it("never sends a follow-up to the rules router when the responders are offline", async () => {
     const d = await startDaemon("ts3", { mode: "root", timing: { ...FAST, graceMs: 60 } });
     cleanup.push(d.stop);

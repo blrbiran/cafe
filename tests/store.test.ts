@@ -198,3 +198,24 @@ describe("Store", () => {
     expect(store.openThreads().map((m) => m.threadId).sort()).toEqual(["open", "routing"]);
   });
 });
+
+describe("deleteThreads cascades derived rows (#166)", () => {
+  const meta = (id: string): ThreadMeta => ({
+    threadId: id, orderId: `O-${id}`, kind: "order",
+    from: { id: "customer", address: "customer@h", host: "h" },
+    targets: [], status: "done", summary: id, summaryTurn: 1, createdAt: 1,
+    file: `/nonexistent/${id}.jsonl`, turns: 1, replies: [], declines: [],
+  });
+  it("removes the search index and session mapping with the Thread", () => {
+    const store = new Store(temp());
+    store.putThread(meta("T"));
+    store.indexEvent({ eventId: "E1", threadId: "T", orderId: "O-T", host: "h", at: 1, event: { type: "order.replied", agentId: "a", text: "hello world", final: true } }, () => "a@h");
+    store.setAgentSession("codex", "/w", "T", "sess-1");
+    expect(store.countIndexed()).toBe(1);
+    expect(store.getAgentSession("codex", "/w", "T")).toBe("sess-1");
+    store.deleteThreads([meta("T")]);
+    expect(store.countIndexed()).toBe(0);
+    expect(store.getAgentSession("codex", "/w", "T")).toBeUndefined();
+    expect(store.getThread("T")).toBeUndefined();
+  });
+});

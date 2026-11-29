@@ -14,6 +14,10 @@ export interface RoutingStats {
   avgCloseMs?: number;
   /** Threads not finished yet. */
   open: number;
+  /** Threads whose terminal status is failed (distinct from an undelivered Order, #234). */
+  failedThreads: number;
+  /** Threads that finished as done or cancelled. */
+  doneThreads: number;
 }
 
 const CLOSED = new Set(["done", "failed", "cancelled"]);
@@ -25,6 +29,8 @@ export function routingStats(threads: ThreadMeta[]): RoutingStats {
   let broadcast = 0;
   let unknownMode = 0;
   let open = 0;
+  let failedThreads = 0;
+  let doneThreads = 0;
   let fanout = 0;
   let firstTotal = 0;
   let firstN = 0;
@@ -37,6 +43,8 @@ export function routingStats(threads: ThreadMeta[]): RoutingStats {
     else unknownMode++;
     fanout += m.targets.length;
     if (!CLOSED.has(m.status)) open++;
+    else if (m.status === "failed") failedThreads++;
+    else doneThreads++;
     if (m.firstReplyAt !== undefined && m.firstReplyAt >= m.createdAt) {
       firstTotal += m.firstReplyAt - m.createdAt;
       firstN++;
@@ -53,6 +61,8 @@ export function routingStats(threads: ThreadMeta[]): RoutingStats {
     broadcast,
     unknownMode,
     open,
+    failedThreads,
+    doneThreads,
     avgFanout: threads.length ? oneDecimal(fanout / threads.length) : 0,
     ...(firstN ? { avgFirstReplyMs: Math.round(firstTotal / firstN) } : {}),
     ...(closeN ? { avgCloseMs: Math.round(closeTotal / closeN) } : {}),
@@ -70,5 +80,6 @@ export function formatRoutingStats(s: RoutingStats): string {
   if (s.avgFirstReplyMs !== undefined) parts.push(`first reply ${seconds(s.avgFirstReplyMs)}`);
   if (s.avgCloseMs !== undefined) parts.push(`close ${seconds(s.avgCloseMs)}`);
   if (s.open) parts.push(`${s.open} open`);
+  if (s.failedThreads || s.doneThreads) parts.push(`${s.failedThreads} failed, ${s.doneThreads} done`);
   return `routing (recent ${s.threads} threads): ${parts.join(" · ")}`;
 }

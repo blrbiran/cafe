@@ -21,6 +21,7 @@ import { joinText } from "./join-text.ts";
 import { tlsLine } from "./tls-line.ts";
 import { webLine } from "./web-line.ts";
 import { formatApiError } from "./errors.ts";
+import { threadOutcome } from "./team-status.ts";
 import { uploadAttachment as uploadArtifact } from "./artifacts.ts";
 import { PRESETS, presetCommand, serve } from "./serve.ts";
 import { BRIDGED_AGENTS, runBridge, type AgentKind } from "./bridge/barista.ts";
@@ -1303,7 +1304,7 @@ program
     const rows = Object.values(hints).sort((a, b) => b.answered + b.declined - (a.answered + a.declined) || a.identity.localeCompare(b.identity));
     const lines = rows.map((h) => {
       const topics = Object.keys(h.declinedTopics).slice(0, 6).join(", ");
-      return `${h.identity.padEnd(28)} answered ${String(h.answered).padStart(3)}  declined ${String(h.declined).padStart(3)}  failed ${String(h.failed).padStart(3)}${topics ? `  declined topics: ${topics}` : ""}`;
+      return `${h.identity.padEnd(28)} answered ${String(h.answered).padStart(3)}  declined ${String(h.declined).padStart(3)}  undelivered ${String(h.failed).padStart(3)}${topics ? `  declined topics: ${topics}` : ""}`;
     });
     const footer = learn ? "" : "\n(router.learn is off: routing ignores this history)";
     out((lines.join("\n") || "(no answers or declines in the last 7 days)") + footer + `\n\n${formatRoutingStats(routing)}`, { learn, hints, routing });
@@ -1367,14 +1368,19 @@ program
 
 program
   .command("thread")
-  .description("show a page of a thread's event log, or download one of its attachments")
+  .description("show a page of a thread's event log, download an attachment, or delete a finished Thread")
   .argument("<threadId>")
   .option("--before <eventId>", "show events older than this event")
   .option("--limit <n>", "events per page", Number)
   .option("--download <attachmentId>", "download this attachment")
   .option("--children", "include linked tasks and their latest results")
   .option("--out <dir>", "download directory", ".")
+  .option("--rm", "delete this finished Thread (and its search index, sessions, artifacts)")
   .action(async (id: string, o) => {
+    if (o.rm) {
+      const res = await api<{ threadId: string; bytes: number }>(`/api/threads/${encodeURIComponent(id)}`, { method: "DELETE" });
+      return out(`deleted thread ${res.threadId} (${res.bytes} bytes)`, res);
+    }
     if (o.download) {
       const headers: Record<string, string> = {};
       if (process.env.CAFE_TOKEN) headers.authorization = `Bearer ${process.env.CAFE_TOKEN}`;
@@ -2105,7 +2111,7 @@ team
     const all = await api<any[]>("/api/teams");
     const published = all.filter((t) => t.authoritative);
     const heading = (t: typeof all[number]) =>
-      `team ${t.team} (#${t.channel}) on ${t.host}: ${t.online}/${t.total} online, ${t.openThreads} open${t.partial ? " (partial: this Host's view)" : ""}${t.authoritative ? " · authoritative .cafe roster" : ""}${t.revision ? ` · revision ${t.revision}` : ""}`;
+      `team ${t.team} (#${t.channel}) on ${t.host}: ${t.online}/${t.total} online, ${t.openThreads} open${threadOutcome(t)}${t.partial ? " (partial: this Host's view)" : ""}${t.authoritative ? " · authoritative .cafe roster" : ""}${t.revision ? ` · revision ${t.revision}` : ""}`;
     if (o.all) return out(published.map(heading).join("\n") || "(no published teams)", published);
 
     let t: typeof all[number];

@@ -4,6 +4,11 @@ export { CURRENT_FEATURES, DEFAULT_PORT, FEATURES, RESERVED_ASSIGNMENT_FEATURES,
 
 /** Delivery deadlines (ms). See GLOSSARY: Order lifecycle. */
 export const ACK_TIMEOUT_MS = 30_000;
+/** Duty matching is case/whitespace insensitive everywhere (v4-13 §7); `.cafe` normalizes on read,
+ * but ad-hoc teams and hand-built records must not have a second, exact-match rule (#116). */
+export function isOrchestratorDuty(duty: string | undefined): boolean {
+  return (duty ?? "").trim().toLowerCase() === "orchestrator";
+}
 export const HEARTBEAT_INTERVAL_MS = 30_000;
 export const HEARTBEAT_MISSES = 3;
 export const BROADCAST_DEADLINE_MS = 120_000;
@@ -190,7 +195,7 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
     "- Channels are scopes, not privacy boundaries.",
     "",
   ];
-  if (self.duty === "orchestrator" || self.name === orchestrator) {
+  if (isOrchestratorDuty(self.duty) || self.name === orchestrator) {
     lines.push(
       "Your job as orchestrator:",
       "- Split the task. Assign each part to one member at a time with to: \"<member>\".",

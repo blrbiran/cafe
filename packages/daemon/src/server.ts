@@ -881,6 +881,10 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     if (!t) return send(res, 404, { error: "not_found" });
     return send(res, 200, { ...t, meta: await daemon.projectTaskMeta(t.meta) });
   }
+  if (m === "DELETE" && (match = /^\/api\/threads\/([^/]+)$/.exec(path))) {
+    if (!isLoopback(req)) throw new RpcError("unauthorized", "deleting a Thread is local only");
+    return send(res, 200, daemon.deleteThread(match[1]!));
+  }
   if (m === "GET" && (match = /^\/api\/threads\/([^/]+)\/result$/.exec(path))) {
     const orderId = url.searchParams.get("orderId");
     if (!orderId) throw new RpcError("bad_request", "orderId is required");

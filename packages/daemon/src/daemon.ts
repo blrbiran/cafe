@@ -35,6 +35,7 @@ import {
   channelsOf,
   compactHistoryText,
   formatAddress,
+  isOrchestratorDuty,
   parseAddress,
   orderReplyView,
   projectTaskStatus,
@@ -1626,7 +1627,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private teamFrontDoor(team: TeamRecord, sender: Party): { ids: string[]; failure?: "no_orchestrator" | "team_offline" | "self_delivery" } {
-    const leads = team.members.filter((m) => m.duty === "orchestrator");
+    const leads = team.members.filter((m) => isOrchestratorDuty(m.duty));
     if (!team.authoritative || leads.length !== 1 || leads[0]!.observer) return { ids: [], failure: "no_orchestrator" };
     const online = this.registry.all().filter((r) => this.isTeamMember(r, team) && (r.member ?? r.name) === leads[0]!.name &&
       r.role === "barista" && !r.observer && r.status !== "offline" && (this.rootOnline || r.host === this.host || this.peerUrls.has(r.host)));
@@ -1635,9 +1636,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return { ids: [online[0]!.agentId] };
   }
 
-  private isTeamMember(rec: AgentRecord, team: TeamRecord): boolean {
+  private isTeamMember(rec: AgentRecord, team: TeamRecord, includeObserver = false): boolean {
     return rec.host === team.host && rec.team === team.team && rec.teamChannel === team.channel &&
-      team.members.some((m) => m.name === (rec.member ?? rec.name) && !m.observer);
+      team.members.some((m) => m.name === (rec.member ?? rec.name) && (includeObserver || !m.observer));
   }
 
   private teamScope(order: Order): { team?: TeamRecord; ambiguous?: true } {
@@ -1654,13 +1655,18 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /** A duty is a roster label in the current team scope. */
-  private resolveDuty(order: Order, duty: string, host?: string): { ids: string[]; failure: "ambiguous_channel" | "ambiguous_duty" | "unknown_duty" | "no_online_barista" } | { ids: string[]; failure?: undefined } {
+  private resolveDuty(order: Order, duty: string, host?: string): { ids: string[]; failure: "ambiguous_channel" | "ambiguous_duty" | "unknown_duty" | "unknown_team" | "no_online_barista" } | { ids: string[]; failure?: undefined } {
     const { team, ambiguous } = this.teamScope(order);
     if (ambiguous) return { ids: [], failure: "ambiguous_channel" };
-    if (!team || (host && host !== team.host)) return { ids: [], failure: "unknown_duty" };
+    // #117: no roster scope means this name is not a duty at all — keep the honest `unknown_team`.
+    // A roster scope that simply has no such duty is `unknown_duty`, which the caller must pass through.
+    if (!team || (host && host !== team.host)) return { ids: [], failure: "unknown_team" };
     const want = duty.trim().toLowerCase();
-    const names = new Set(team.members.filter((m) => !m.observer && m.duty?.trim().toLowerCase() === want).map((m) => m.name));
-    const candidates = this.eligible(order).filter((r) => this.isTeamMember(r, team) && names.has(r.member ?? r.name));
+    const names = new Set(team.members.filter((m) => m.duty?.trim().toLowerCase() === want).map((m) => m.name));
+    // Explicit `to: <duty>` is the escape hatch: it may reach an online observer too (#117/#192),
+    // unlike routing-eligible candidates.
+    const candidates = this.registry.all().filter((r) =>
+      this.isTeamMember(r, team, true) && names.has(r.member ?? r.name) && r.role === "barista" && r.status !== "offline");
     if (candidates.length > 1) return { ids: [], failure: "ambiguous_duty" };
     if (candidates.length === 1) return { ids: [candidates[0]!.agentId] };
     return { ids: [], failure: names.size ? "no_online_barista" : "unknown_duty" };
@@ -2408,7 +2414,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!rec.team || !rec.teamChannel) return undefined;
     const team = this.teams().find((t) => t.host === rec.host && t.team === rec.team && t.channel === rec.teamChannel);
     if (!team) return undefined;
-    const orch = team.roster.find((m) => m.duty === "orchestrator");
+    const orch = team.roster.find((m) => isOrchestratorDuty(m.duty));
     const self = team.roster.find((m) => m.name === (rec.member ?? rec.name));
     if (!orch || !self) return undefined;
     const roster = this.rosterEntries(team);
@@ -3562,11 +3568,21 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (scope && (!parsed.host || parsed.host === scope.host) && scope.members.some((member) => member.name === parsed.name)) {
         return { targets: [], mode: "unicast", reason: `team member ${parsed.name} is not online`, router: "explicit", candidates: [], failure: "no_online_barista" };
       }
+      // #205: an offline roster member is still a real member. In the default channel there is no
+      // team scope, so a name-only lookup used to fall through to `unknown_team`; look across the
+      // published rosters before calling the address unknown.
+      const rosterMember = this.liveRosters().find((t) =>
+        (!parsed.host || parsed.host === t.host) && t.members.some((m) => m.name === parsed.name && !m.observer));
+      if (rosterMember) {
+        return { targets: [], mode: "unicast", reason: `team member ${parsed.name} is not online`, router: "explicit", candidates: [], failure: "no_online_barista" };
+      }
       const duty = this.resolveDuty(order, parsed.name, parsed.host);
       if (duty.ids.length) {
         return { targets: duty.ids, mode: "unicast", reason: `duty ${parsed.name}`, router: "explicit", candidates: [] };
       }
-      if (duty.failure && duty.failure !== "unknown_duty") {
+      // #117: `unknown_duty` (a roster exists but nobody holds this duty) must reach the caller;
+      // only a name that is not a member, team or duty is `unknown_team`.
+      if (duty.failure) {
         const names =
           duty.failure === "ambiguous_duty"
             ? `: ${this.registry
@@ -4302,7 +4318,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private maybeClose(t: Tracking): void {
-    if (t.order.kind === "notice") return; // closed by deadline
+    if (t.order.kind === "notice") {
+      // #159: a notice used to idle until the (long) broadcast deadline even after every
+      // target had answered. Close as soon as nothing is pending; a notice with no targets
+      // keeps its fire-and-forget deadline semantics.
+      const states = [...t.targets.values()];
+      if (states.length && !states.some((s) => s === "pending" || s === "acked")) this.close(t, "done");
+      return;
+    }
     const states = [...t.targets.values()];
     if (states.some((s) => s === "pending" || s === "acked")) return;
     const anyReply = this.hasReply(t);
@@ -6170,6 +6193,23 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * Finished threads and outcome stats older than `days`. `dryRun` (the default
    * for callers) only reports what would go; nothing is deleted without it off.
    */
+  /** Delete exactly one finished Thread and everything derived from it (#166). Refuses an open
+   * Thread (cancel it first) and a Thread this Host did not create, so a stray id cannot remove
+   * another Host's history. */
+  deleteThread(threadId: string): { threadId: string; bytes: number } {
+    const meta = this.metas.get(threadId) ?? this.store.getThread(threadId);
+    if (!meta) throw new RpcError("not_found", `unknown thread ${threadId}`);
+    if (this.tracking.get(meta.orderId)?.status === "open" || meta.status === "routing" || meta.status === "delivering" || meta.status === "working") {
+      throw new RpcError("order_open", "cancel the open Order before deleting the Thread");
+    }
+    if (meta.from.host !== this.host && !this.isRoot) throw new RpcError("not_owner", "delete the Thread on the Host that created it");
+    const bytes = this.store.deleteThreads([meta]);
+    this.metas.delete(threadId);
+    rmSync(join(this.store.home, "artifacts", threadId), { recursive: true, force: true });
+    this.hintsDirty = true;
+    return { threadId, bytes };
+  }
+
   prune(days: number, dryRun: boolean): { dryRun: boolean; cutoff: number; threads: number; bytes: number; agentEvents: number; oldest?: number } {
     const cutoff = Date.now() - days * 24 * 3600_000;
     const open = new Set([...this.tracking.values()].filter((t) => t.status === "open").map((t) => t.order.threadId));

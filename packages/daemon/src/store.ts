@@ -1254,6 +1254,12 @@ export class Store {
     const del = this.db.prepare("DELETE FROM threads WHERE thread_id = ?");
     const delFollowupProgress = this.db.prepare("DELETE FROM followup_projection_progress WHERE thread_id = ?");
     const delOwnerDeliveryData = this.db.prepare("DELETE FROM owner_delivery_data WHERE thread_id = ?");
+    // Search index and external session mappings are derived per Thread; drop them here so every
+    // caller (prune, by-id delete) leaves no ghost search rows (#166).
+    const delIndex = this.db.prepare("DELETE FROM search_index WHERE thread_id = ?");
+    const delIndexed = this.db.prepare("DELETE FROM search_indexed WHERE thread_id = ?");
+    const delSessions = this.db.prepare("DELETE FROM agent_sessions WHERE thread_id = ?");
+    const delArtifacts = this.db.prepare("DELETE FROM artifacts WHERE thread_id = ?");
     // One transaction for the row deletes (#34); the files go afterwards, outside the transaction.
     this.db.exec("BEGIN");
     try {
@@ -1261,6 +1267,10 @@ export class Store {
         del.run(m.threadId);
         delFollowupProgress.run(m.threadId);
         delOwnerDeliveryData.run(m.threadId);
+        delIndex.run(m.threadId);
+        delIndexed.run(m.threadId);
+        delSessions.run(m.threadId);
+        delArtifacts.run(m.threadId);
         // Never touch files outside this home's sessions/ directory, whatever the metadata says.
         const sessions = resolve(this.home, "sessions") + sep;
         if (resolve(m.file).startsWith(sessions) && existsSync(m.file)) {
