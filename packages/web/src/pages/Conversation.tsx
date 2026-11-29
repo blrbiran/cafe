@@ -247,6 +247,9 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
         </div>
       )}
 
+      {!!detail.hiddenHeartbeats && (
+        <p className="hint" role="status">{t.heartbeatsHidden(detail.hiddenHeartbeats)}</p>
+      )}
       {detail.hasMore && (
         <div className="flex justify-center">
           <button type="button" className="btn-sm" aria-busy={detail.loadingOlder} disabled={detail.loadingOlder} onClick={() => void loadOlderEvents()}>
@@ -458,7 +461,8 @@ function LinkedTasks({ children, meta, agents }: { children: ThreadMeta[]; meta:
   if (!children.length) return null;
   return (
     <section className="card flex flex-col gap-2 px-5 py-4">
-      <h2 className="cap">{t.clarifications(children.length)}</h2>
+      <h2 className="cap">{t.linkedTasks(children.length)}</h2>
+      <p className="text-xs text-muted">{t.linkedTaskSummaryNote}</p>
       {children.map((child) => (
         <div key={child.threadId} className="flex flex-col gap-1">
           <a className="linkbtn flex flex-wrap items-baseline justify-between gap-2"

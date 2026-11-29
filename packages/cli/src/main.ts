@@ -17,6 +17,7 @@ import { daemonHttpUrl } from "@cafe/protocol/urls";
 import { isLoopbackDaemon, pinnedRootRequest, type DaemonRequest } from "./daemon-http.ts";
 import { readCafeFile, tuiAccessNotice, CAFE_FILE_NAME } from "@cafe/protocol/cafe-file";
 import { joinAddresses } from "@cafe/daemon";
+import { formatThreadRow } from "./thread-row.ts";
 import { joinText } from "./join-text.ts";
 import { tlsLine } from "./tls-line.ts";
 import { webLine } from "./web-line.ts";
@@ -28,7 +29,7 @@ import { BRIDGED_AGENTS, runBridge, type AgentKind } from "./bridge/barista.ts";
 import { runSessionHost, type HostMessage } from "./bridge/session-host.ts";
 import { CodexTuiEngine } from "./bridge/codex-tui.ts";
 import { runInit } from "./init.ts";
-import { extensionPackageDir, installPiExtension, ompExtensionCommand, ompExtensionState, piExtensionState, removePiExtension, summarizeProcessError } from "./extension.ts";
+import { extensionFreshness, extensionPackageDir, installPiExtension, ompExtensionCommand, ompExtensionState, piExtensionState, removePiExtension, summarizeProcessError } from "./extension.ts";
 import { runDoctor } from "./doctor.ts";
 import { claudeCommandPath, claudeCommandState, commandsStatus, installClaudeCommand, uninstallClaudeCommand } from "./commands.ts";
 import { claudePluginPlan, claudePluginState, MARKETPLACE as CLAUDE_MARKETPLACE, PLUGIN as CLAUDE_PLUGIN, pluginSource, writeClaudePlugin } from "./claude-plugin.ts";
@@ -1282,14 +1283,7 @@ function runsAs(a: Pick<AgentRecord, "mode" | "agent" | "access" | "background">
 }
 
 const printThreads = (list: ThreadMeta[], agents: Map<string, AgentRecord>) =>
-  list
-    .map((t) => {
-      const when = t.closedAt === undefined ? `created ${time(t.createdAt)}` : `closed ${time(t.closedAt)}`;
-      const channel = (t.channel ?? "default") === "default" ? "" : `#${t.channel} `;
-      const targets = t.targets.map((id) => agents.get(id)?.address ?? id).join(",") || "-";
-      return `${t.status.padEnd(9)} ${t.threadId}  ${when}  ${channel}${t.from.address} → ${targets}  ${t.summary.replace(/\s+/g, " ").slice(0, 60)}`;
-    })
-    .join("\n") || "(no threads)";
+  list.map((t) => formatThreadRow(t, agents, time)).join("\n") || "(no threads)";
 
 program
   .command("channel")
@@ -1445,7 +1439,7 @@ program
     if (o.before) query.set("before", o.before);
     if (o.limit !== undefined) query.set("limit", String(o.limit));
     if (o.heartbeat) query.set("heartbeat", "1");
-    const t = await api<{ meta: ThreadMeta; events: ThreadEnvelope[]; hasMore?: boolean }>(`/api/threads/${encodeURIComponent(id)}${query.size ? `?${query}` : ""}`);
+    const t = await api<{ meta: ThreadMeta; events: ThreadEnvelope[]; hasMore?: boolean; hiddenHeartbeats?: number }>(`/api/threads/${encodeURIComponent(id)}${query.size ? `?${query}` : ""}`);
     const agents = new Map((await api<AgentRecord[]>("/api/agents")).map((a) => [a.agentId, a]));
     const att = t.meta.attachments?.map((a) => `📎 ${a.name} (${a.size} bytes, id ${a.id})`) ?? [];
     // v4-13 (#111): `collect: all` is only useful when the silent member is visible.
@@ -1463,6 +1457,7 @@ program
       ...att,
       ...t.events.map((e) => describe(e, agents)).filter(Boolean),
       ...(t.hasMore && t.events.length ? [`Older events remain. Run:\n  cafe thread ${id} --before ${t.events[0]!.eventId}`] : []),
+      ...(t.hiddenHeartbeats ? [`${t.hiddenHeartbeats} older heartbeat events hidden (add --heartbeat to show them).`] : []),
       ...(children ? ["", "Linked tasks:", ...(childView?.isRoot === false ? ["  This Host's view may omit tasks on other Hosts. Check the Root for the network view."] : []), ...(children.length ? children.flatMap((child) => [
         child.clarification
           ? `  ${child.threadId} [${child.turns === 1 ? "needs your answer" : child.clarification.acknowledged ? "answer received" : child.status === "failed" ? "answer delivery failed" : "answer accepted"}] ${child.from.address}: ${child.clarification.question}`
@@ -2525,12 +2520,18 @@ extension
     const source = defaultExtensionPath();
     const pi = piExtensionState(homedir(), source);
     const omp = ompExtensionState(source);
+    const fresh = source ? extensionFreshness(source) : undefined;
+    // #222: a terminal running an extension older than this CLI behaves like the old build; show the
+    // extension's build time so that is visible rather than guessed from behaviour.
+    const built = fresh && !fresh.missing && fresh.mtime ? ` (built ${new Date(fresh.mtime).toLocaleString()})` : fresh?.missing ? " (file missing)" : "";
     const lines = [
       `pi:  ${pi.installed ? "installed" : "not installed"} (${pi.settingsPath})`,
       `omp: ${omp.available ? (omp.installed ? "installed" : "not installed") : `unavailable (${omp.detail})`}`,
       ...(omp.available ? [] : ["     next: run `omp --version`; reinstall @oh-my-pi/pi-coding-agent"]),
+      ...(source ? [`extension: ${source}${built}`] : []),
+      ...(fresh?.stale ? ["     a running terminal may still hold an older extension; restart that terminal to load this one"] : []),
     ];
-    out(lines.join("\n"), { source, pi, omp });
+    out(lines.join("\n"), { source, fresh, pi, omp });
   });
 extension
   .command("uninstall")

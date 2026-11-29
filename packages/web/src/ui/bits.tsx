@@ -19,6 +19,23 @@ export function Pill({ tone, children, dot = true }: { tone?: Tone; children: Re
   );
 }
 
+/**
+ * The observer marker (#122): an observer receives digests and never takes an Order. A single-colour
+ * line icon in the same language as the sidebar icons, with a readable name instead of a colour emoji.
+ */
+export function ObserverBadge({ title }: { title?: string }) {
+  const t = useT();
+  return (
+    <span className="observer-badge" title={title ?? t.observerHint} aria-label={t.observer}>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z" />
+        <circle cx="12" cy="12" r="3" />
+      </svg>
+      <span>{t.observer}</span>
+    </span>
+  );
+}
+
 export function PageHeader({ title, sub, actions }: { title: string; sub?: ReactNode; actions?: ReactNode }) {
   return (
     <div className="flex flex-wrap items-end justify-between gap-4">

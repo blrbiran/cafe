@@ -19,6 +19,8 @@ export function AgentsPage() {
   const isRoot = useStore((s) => s.isRoot);
   const daemons = useStore((s) => s.daemons);
   const threads = useStore((s) => s.threads);
+  const registryVersion = useStore((s) => s.registryVersion);
+  const connected = useStore((s) => s.connected);
 
   const all = Object.values(agents);
   const baristas = all.filter((a) => a.role === "barista");
@@ -29,19 +31,23 @@ export function AgentsPage() {
   }
   const hosts = [...byHost.keys()].sort((a, b) => (a === host ? -1 : b === host ? 1 : a.localeCompare(b)));
 
-  // 7-day counts per identity (`name@host`, so they survive restarts); refreshed when traffic changes.
+  // #141: 7-day counts depend on traffic, but refetching them on every event in every Thread was
+  // 25 requests for 10 unrelated Threads. Coarsen to a window (and refresh on registry changes).
   const [hints, setHints] = useState<Record<string, RoutingHint>>();
-  const activity = threads.reduce((n, m) => Math.max(n, m.lastActivityAt ?? m.createdAt), 0);
   useEffect(() => {
     let alive = true;
-    api
-      .routingHints()
-      .then((r) => alive && setHints(r.hints))
-      .catch(() => {});
+    const load = () =>
+      api
+        .routingHints()
+        .then((r) => alive && setHints(r.hints))
+        .catch(() => {});
+    void load();
+    const timer = setInterval(load, 30_000);
     return () => {
       alive = false;
+      clearInterval(timer);
     };
-  }, [activity]);
+  }, [registryVersion, connected]);
   // Fallback for older daemons without the hints endpoint: approximate from thread records.
   const since = Date.now() - WEEK;
   const recent = threads.filter((m) => (m.lastActivityAt ?? m.createdAt) >= since);

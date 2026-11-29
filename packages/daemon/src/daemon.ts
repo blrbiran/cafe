@@ -7021,7 +7021,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // path, and parsing a long Thread whole blocked the event loop (#31). Callers that truly need
     // everything page backwards from the end.
     const limit = opts.limit === undefined ? DEFAULT_THREAD_PAGE : Math.max(1, opts.limit);
-    return { meta, ...this.store.readEventsPage(meta.file, limit, opts.before, { heartbeats: opts.heartbeats === true }) };
+    const page = this.store.readEventsPage(meta.file, limit, opts.before, { heartbeats: opts.heartbeats === true });
+    // #153: tell a viewer how many legacy heartbeat rows the default page skipped, so a long
+    // Thread's hidden history is not silently invisible.
+    return { meta, ...page };
   }
 
   /**

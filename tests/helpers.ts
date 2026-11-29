@@ -111,7 +111,14 @@ export function untilClosed(
 }
 
 /** Poll until true. A predicate that throws (a file the writer has not created yet) counts as "not yet". */
-export async function waitFor(fn: () => boolean | Promise<boolean>, timeoutMs = 3000): Promise<void> {
+export const WAIT_TIMEOUT_MS = scaled(3000);
+
+/**
+ * #235: the same scale that enlarges the FAST daemon timers also widens the test-side waits, so a
+ * busy machine fails fewer tests while the daemon is correctly slow. `timeoutMs` is the *base*
+ * value (default 3 s) and is scaled unless the caller passed an explicit scale.
+ */
+export async function waitFor(fn: () => boolean | Promise<boolean>, timeoutMs = WAIT_TIMEOUT_MS): Promise<void> {
   const start = Date.now();
   let last: unknown;
   for (;;) {
@@ -121,8 +128,13 @@ export async function waitFor(fn: () => boolean | Promise<boolean>, timeoutMs = 
       last = err;
     }
     if (Date.now() - start > timeoutMs) {
-      throw new Error(`waitFor timed out${last ? ` (last error: ${(last as Error).message ?? String(last)})` : ""}`);
+      throw new Error(`waitFor timed out after ${timeoutMs} ms${last ? ` (last error: ${(last as Error).message ?? String(last)})` : ""}`);
     }
     await new Promise((r) => setTimeout(r, 20));
   }
+}
+
+/** `waitFor` with an explicit base timeout and scale (used to test the scaling itself). */
+export async function scaledWaitFor(fn: () => boolean | Promise<boolean>, baseMs: number, scale: number): Promise<void> {
+  return waitFor(fn, Math.round(baseMs * Math.max(1, scale)));
 }

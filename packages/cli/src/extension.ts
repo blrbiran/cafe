@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -7,6 +7,20 @@ export type HostAgent = "pi" | "omp";
 
 export function piSettingsPath(home = homedir()): string {
   return join(home, ".pi/agent/settings.json");
+}
+
+/**
+ * #222: how old the extension file on disk is. A terminal that loaded an older copy behaves like
+ * the old build, so `cafe extension status` and `cafe doctor` report this instead of only
+ * installed / not installed.
+ */
+export function extensionFreshness(source: string, opts: { newerThan?: number } = {}): { missing?: true; size?: number; mtime?: number; stale?: boolean; path: string } {
+  try {
+    const st = statSync(source);
+    return { path: source, size: st.size, mtime: st.mtimeMs, stale: opts.newerThan !== undefined && st.mtimeMs < opts.newerThan };
+  } catch {
+    return { path: source, missing: true };
+  }
 }
 
 function readJson(path: string): any {

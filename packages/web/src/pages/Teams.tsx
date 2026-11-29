@@ -3,7 +3,7 @@ import { api, type TeamView } from "../api.ts";
 import { useT } from "../i18n.ts";
 import { navigate } from "../route.ts";
 import { openComposer, setChannel, useStore } from "../store.ts";
-import { Dot, Empty, PageHeader, Pill } from "../ui/bits.tsx";
+import { Dot, Empty, ObserverBadge, PageHeader, Pill } from "../ui/bits.tsx";
 
 /** Teams page (v4-11): one card per team, a roster drawer, and channel-scoped actions. */
 export function TeamsPage() {
@@ -14,8 +14,9 @@ export function TeamsPage() {
   const channels = useStore((s) => s.channels);
   const [teams, setTeams] = useState<TeamView[]>();
   const [unavailable, setUnavailable] = useState(false);
+  // #141: a roster changes with the registry, not with an unrelated conversation. Depending on
+  // thread activity refetched /api/teams for every event in every other Thread.
   const [selected, setSelected] = useState<string>();
-  const activity = threads.reduce((n, m) => Math.max(n, m.lastActivityAt ?? m.createdAt), 0);
 
   useEffect(() => {
     let alive = true;
@@ -26,7 +27,7 @@ export function TeamsPage() {
     return () => {
       alive = false;
     };
-  }, [registryVersion, connected, activity]);
+  }, [registryVersion, connected]);
 
   const team = teams?.find((x) => `${x.host}/${x.team}` === selected);
 
@@ -87,7 +88,7 @@ export function TeamsPage() {
                 {x.roster.slice(0, 6).map((m) => (
                   <Pill key={m.name} tone={m.status && m.status !== "offline" ? "info" : "warn"} dot={false}>
                     {m.name}
-                    {m.observer ? " 👁" : ""}
+                    {m.observer && <ObserverBadge />}
                   </Pill>
                 ))}
                 {x.roster.length > 6 && <span className="text-xs text-muted">+{x.roster.length - 6}</span>}
@@ -144,7 +145,7 @@ export function TeamsPage() {
                     <tr key={m.name} className="border-t border-line">
                       <td className="mono py-1.5 pr-3">
                         {m.name}
-                        {m.observer ? " 👁" : ""}
+                        {m.observer && <ObserverBadge />}
                         {m.currentThread && <div className="text-[11px] text-muted">{t.currentThread}: {m.currentThread}</div>}
                       </td>
                       <td className="py-1.5 pr-3">{m.duty ?? "-"}</td>

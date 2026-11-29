@@ -25,6 +25,8 @@ export interface ThreadDetail {
   events: ThreadEnvelope[];
   /** There are older events before the returned page. */
   hasMore?: boolean;
+  /** Legacy `order.heartbeat` rows the default page skipped (#153). */
+  hiddenHeartbeats?: number;
 }
 
 export interface ChannelInfo {

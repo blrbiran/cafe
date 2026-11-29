@@ -934,20 +934,25 @@ export class Store {
    * bytes scanned, not to the Thread length, and `hasMore` tells the client
    * whether older events remain (#31).
    */
-  readEventsPage(file: string, limit: number, before?: string, opts: { heartbeats?: boolean } = {}): { events: ThreadEnvelope[]; hasMore: boolean } {
-    if (limit <= 0) return { events: [], hasMore: false };
+  readEventsPage(file: string, limit: number, before?: string, opts: { heartbeats?: boolean } = {}): { events: ThreadEnvelope[]; hasMore: boolean; hiddenHeartbeats: number } {
+    if (limit <= 0) return { events: [], hasMore: false, hiddenHeartbeats: 0 };
     // #153: historical order.heartbeat rows (written before the write path stopped persisting them)
-    // crowd out the real question. Opt out with heartbeats:false to skip them.
+    // crowd out the real question. Opt out with heartbeats:false to skip them, and report how many
+    // were skipped so the caller can say "N events, M heartbeats hidden".
     const keep = (env: ThreadEnvelope) => opts.heartbeats !== false || env.event.type !== "order.heartbeat";
     let skipping = !!before;
     const newestFirst: ThreadEnvelope[] = [];
     let hasMore = false;
+    let hiddenHeartbeats = 0;
     this.scanBackward(file, (env) => {
       if (skipping) {
         if (env.eventId === before) skipping = false;
         return false;
       }
-      if (!keep(env)) return false;
+      if (!keep(env)) {
+        hiddenHeartbeats++;
+        return false;
+      }
       if (newestFirst.length === limit) {
         hasMore = true;
         return true;
@@ -955,7 +960,7 @@ export class Store {
       newestFirst.push(env);
       return false;
     });
-    return { events: newestFirst.reverse(), hasMore };
+    return { events: newestFirst.reverse(), hasMore, hiddenHeartbeats };
   }
 
   /**
