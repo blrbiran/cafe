@@ -255,7 +255,7 @@ describe("team sessions (v4-13)", () => {
     const loose = await connect(d.addr, "loose-orch", "orchestrator", "shop", "loose");
     const c = await customer(d.addr);
     cleanup.push(() => c.close());
-    expect((await c.ask({ body: "hello", to: "loose" })).decision.failure).toBe("no_orchestrator");
+    expect((await c.ask({ body: "hello", to: "loose" })).decision.failure).toBe("loose_team");
     expect((await loose.client.ask({ body: "roll call", broadcast: true })).decision.targets).toEqual([]);
     expect((await loose.client.ask({ body: "check the parser", to: "developer" })).decision.targets).toEqual([]);
     expect((await c.ask({ body: "roll call", channel: "shop", broadcast: true })).decision.failure).toBe("ambiguous_channel");
@@ -270,7 +270,7 @@ describe("team sessions (v4-13)", () => {
     expect((await c.ask({ body: "roll call", channel: "shop", broadcast: true })).decision.targets).toEqual([loose.rec.agentId]);
   });
 
-  it("reports no_orchestrator for a loose team with no front door", async () => {
+  it("reports loose_team for a loose team with no front door (#196)", async () => {
     const d = await startDaemon("ts7", { mode: "root", timing: { ...FAST, graceMs: 60 } });
     cleanup.push(d.stop);
     // An ad-hoc registration (no authoritative .cafe roster) still appears, but has no front door.
@@ -280,7 +280,7 @@ describe("team sessions (v4-13)", () => {
     cleanup.push(() => c.close());
     await waitFor(() => d.daemon.teams().some((t) => t.team === "loose"), 5000);
     const res = await c.ask({ body: "anyone?", to: "loose" });
-    expect(res.decision).toMatchObject({ targets: [], failure: "no_orchestrator" });
+    expect(res.decision).toMatchObject({ targets: [], failure: "loose_team" });
   });
 
   it("keeps two same-name teams with different channels apart (#108)", async () => {

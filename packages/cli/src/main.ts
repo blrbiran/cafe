@@ -6,7 +6,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Command, CommanderError } from "commander";
-import { onlineVersions, orderReplyView, renderTeamPlaybook, type AgentRecord, type DaemonRecord, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { isOrchestratorDuty, onlineVersions, orderReplyView, renderTeamPlaybook, type AgentRecord, type DaemonRecord, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { assertDaemonAddress, cafeHome, CONFIG_KEYS, configApplyMode, configKeyPath, isConfigKey, configInitialized, homeId, defaultExtensionPath, diffConfig, discoverRoots, formatRoutingStats, listRouterModels, loadConfig, runDaemon, saveConfig, setConfigValue, type RoutingStats } from "@cafe/daemon";
 import { fingerprintOf, generateHostKeyPair, hostIdFromCertificate, issuedBy, issueLeaf, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, sanList } from "../../daemon/src/tls/certs.ts";
@@ -2277,7 +2277,7 @@ team
       ...(m.dutyAliases?.length ? { dutyAliases: m.dutyAliases } : {}),
       online: m.status ? m.status !== "offline" : false,
     }));
-    const orch = roster.find((m: any) => m.duty === "orchestrator");
+    const orch = roster.find((m: any) => isOrchestratorDuty(m.duty));
     if (!orch) throw new Error(`team ${spec.name} has no orchestrator`);
     const text = renderTeamPlaybook({
       team: spec.name!,

@@ -17,6 +17,7 @@ import {
   type TeamContext,
   type TeamRosterUpdate,
   type ThreadEnvelope,
+  isOrchestratorDuty,
   renderTeamPlaybook,
 } from "./index.ts";
 import { Peer, RpcError } from "./peer.ts";
@@ -223,6 +224,38 @@ export class CafeClient {
     return () => this.rosterListeners.delete(fn);
   }
 
+  /**
+   * Apply one roster push (#115/#116). The front door is re-derived from the new roster with the one
+   * duty rule, and `self` is re-read from it too: a demoted orchestrator must stop receiving the
+   * orchestrator playbook, and an ad-hoc "Orchestrator" (any case) must be recognised.
+   */
+  private onRosterUpdate(update: TeamRosterUpdate): void {
+    if (this.teamRosterRevision !== undefined && update.revision <= this.teamRosterRevision) return;
+    this.teamRosterRevision = update.revision;
+    if (update.removedTeam) this.setTeamContext(undefined);
+    else if (this._teamContext) {
+      const orchestrator = update.members.find((member) => isOrchestratorDuty(member.duty))?.name ?? this._teamContext.orchestrator;
+      // Take the current duty from the roster, not the revision that started the session.
+      const selfEntry = update.members.find((member) => member.name === this._teamContext!.self.name);
+      const selfDuty = selfEntry?.duty ?? this._teamContext.self.duty;
+      this.setTeamContext({
+        ...this._teamContext,
+        revision: update.revision,
+        roster: update.members,
+        orchestrator,
+        self: { ...this._teamContext.self, ...(selfDuty ? { duty: selfDuty } : {}) },
+        playbook: renderTeamPlaybook({
+          team: this._teamContext.team,
+          channel: this._teamContext.channel,
+          self: { name: this._teamContext.self.name, ...(selfDuty ? { duty: selfDuty } : {}), online: true },
+          orchestrator,
+          roster: update.members,
+        }),
+      });
+    }
+    for (const fn of this.rosterListeners) fn(update);
+  }
+
   private setTeamContext(ctx: TeamContext | undefined): void {
     // Re-registering with the same playbook must not re-render the whole orientation card. A roster
     // revision alone is a compact `onRoster` note; only a new playbook (or role) earns the full card.
@@ -335,29 +368,7 @@ export class CafeClient {
         }
         for (const fn of this.digestListeners) fn(digest);
       });
-      peer.on(Methods.teamRoster, ({ update }: { update: TeamRosterUpdate }) => {
-        if (this.teamRosterRevision !== undefined && update.revision <= this.teamRosterRevision) return;
-        this.teamRosterRevision = update.revision;
-        if (update.removedTeam) this.setTeamContext(undefined);
-        else if (this._teamContext) {
-          const orchestrator = update.members.find((member) => member.duty === "orchestrator")?.name ?? this._teamContext.orchestrator;
-          // Re-render the playbook so it names the new roster and front door; the static rules do not change.
-          this.setTeamContext({
-            ...this._teamContext,
-            revision: update.revision,
-            roster: update.members,
-            orchestrator,
-            playbook: renderTeamPlaybook({
-              team: this._teamContext.team,
-              channel: this._teamContext.channel,
-              self: { name: this._teamContext.self.name, ...(this._teamContext.self.duty ? { duty: this._teamContext.self.duty } : {}), online: true },
-              orchestrator,
-              roster: update.members,
-            }),
-          });
-        }
-        for (const fn of this.rosterListeners) fn(update);
-      });
+      peer.on(Methods.teamRoster, ({ update }: { update: TeamRosterUpdate }) => this.onRosterUpdate(update));
       ws.addEventListener("message", (e) => void peer.receive(String(e.data)));
       ws.addEventListener("open", async () => {
         try {

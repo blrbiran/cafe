@@ -457,6 +457,8 @@ export const SubOrderFailure = z.enum([
   "ambiguous_address",
   "no_online_barista",
   "no_channel_members",
+  /** v4-13: a team's roster is not authoritative yet, so it cannot be addressed as a team. */
+  "loose_team",
   /** v4-13: a roster has no (or more than one) orchestrator. */
   "no_orchestrator",
   /** v4-13: `to: <duty>` matched more than one online member. */

@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import type { ThreadMeta } from "@cafe/protocol";
+import { isOrchestratorDuty, type ThreadMeta } from "@cafe/protocol";
 import { api } from "../api.ts";
 import { ago, useT } from "../i18n.ts";
 import { cardTime, useNow } from "../format.ts";
@@ -327,7 +327,7 @@ function Composer({ initialTo, channel }: { initialTo?: string; channel: string 
   const [body, setBody] = useState("");
   // v4-13: in a team channel the default recipient is the team's front door (orchestrator).
   const team = teams.find((x) => x.channel === channel);
-  const orch = team?.roster.find((m) => m.duty === "orchestrator");
+  const orch = team?.roster.find((m) => isOrchestratorDuty(m.duty));
   const defaultTo = orch?.address ?? (team ? `${team.team}@${team.host}` : "");
   const [to, setTo] = useState(initialTo ?? "");
   const [broadcast, setBroadcast] = useState(false);

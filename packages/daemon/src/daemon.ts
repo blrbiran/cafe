@@ -1608,7 +1608,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * `to: <team>` has one meaning in v4-13: the team's front door, its orchestrator. Reaching every
    * member requires an explicit `broadcast`.
    */
-  private resolveTeamTarget(name: string, host: string | undefined, sender: Party): { ids: string[]; failure?: "unknown_team" | "team_offline" | "ambiguous_team" | "no_orchestrator" | "self_delivery" } {
+  private resolveTeamTarget(name: string, host: string | undefined, sender: Party): { ids: string[]; failure?: "unknown_team" | "team_offline" | "ambiguous_team" | "loose_team" | "no_orchestrator" | "self_delivery" } {
     let teams = this.liveRosters().filter((t) => t.team === name && (!host || t.host === host));
     if (!teams.length) return { ids: [], failure: "unknown_team" };
     if (teams.length > 1) {
@@ -1626,9 +1626,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return this.teamFrontDoor(teams[0]!, sender);
   }
 
-  private teamFrontDoor(team: TeamRecord, sender: Party): { ids: string[]; failure?: "no_orchestrator" | "team_offline" | "self_delivery" } {
+  private teamFrontDoor(team: TeamRecord, sender: Party): { ids: string[]; failure?: "loose_team" | "no_orchestrator" | "team_offline" | "self_delivery" } {
     const leads = team.members.filter((m) => isOrchestratorDuty(m.duty));
-    if (!team.authoritative || leads.length !== 1 || leads[0]!.observer) return { ids: [], failure: "no_orchestrator" };
+    // #196: a cohort known only from live registrations has no authoritative roster. That is a
+    // different state from "a published roster has no front door", and the caller needs the fix.
+    if (!team.authoritative) return { ids: [], failure: "loose_team" };
+    if (leads.length !== 1 || leads[0]!.observer) return { ids: [], failure: "no_orchestrator" };
     const online = this.registry.all().filter((r) => this.isTeamMember(r, team) && (r.member ?? r.name) === leads[0]!.name &&
       r.role === "barista" && !r.observer && r.status !== "offline" && (this.rootOnline || r.host === this.host || this.peerUrls.has(r.host)));
     if (online.length !== 1) return { ids: [], failure: "team_offline" };
@@ -2248,7 +2251,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!owner) return;
     let canonicalOwner: string | undefined;
     try { canonicalOwner = realpathSync(owner); } catch { /* a missing legacy owner cannot authorize a new path */ }
-    if (canonicalOwner !== canonical) throw new RpcError("bad_request", `team ${team.name} uses roster directory ${owner}; run cafe team sync there`);
+    if (canonicalOwner !== canonical) throw new RpcError("bad_request", `team ${team.name} uses roster directory ${owner}; run \`cafe team sync\` there, or \`cafe team relocate\` to move it`);
   }
 
   async relocateTeam(oldRosterDir: string, newRosterDir: string, targetSpec: TeamSpec, targetHash: string): Promise<{ relocated: boolean; pending: string[]; publishPending: boolean }> {
@@ -2360,7 +2363,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       let canonicalOwner: string | undefined;
       try { canonicalOwner = realpathSync(owner); } catch { /* a missing legacy owner cannot authorize a new path */ }
       if (canonicalOwner !== canonical) {
-        throw new RpcError("bad_request", `team ${team.name} uses roster directory ${owner}; run cafe team sync there`);
+        throw new RpcError("bad_request", `team ${team.name} uses roster directory ${owner}; run \`cafe team sync\` there, or \`cafe team relocate\` to move it`);
       }
       if (owner !== canonical) {
         owners.set(key, canonical);
@@ -2416,6 +2419,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         if (saved) this.uplink!.notify(Methods.teamUpsert, { team: saved });
       }
     }
+    // #195: remove the rosterOwner pins for this team's directories, so remove-then-rebuild in the
+    // same directory is possible instead of being refused forever by a stale pin.
+    const owners = { ...(this.store.getKv<Record<string, string>>("rosterOwners") ?? {}) };
+    let released = false;
+    for (const [key, dir] of Object.entries(owners)) {
+      if (!key.startsWith(`${host}/${teamName}/`)) continue;
+      delete owners[key];
+      released = true;
+    }
+    if (released) this.store.setKv("rosterOwners", owners);
     return removed;
   }
 
@@ -3504,7 +3517,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private frontDoorDecision(name: string, result: ReturnType<Daemon["resolveTeamTarget"]>): RoutingDecision {
     const reason = result.failure === "self_delivery"
       ? `you are the front door of ${name}; address a member explicitly`
-      : result.failure ? `team ${name}: ${result.failure}` : `team ${name} front door (orchestrator)`;
+      : result.failure === "loose_team"
+        ? `team ${name} is only known from live registrations (loose); run \`cafe team sync\` in its roster directory to publish the roster`
+        : result.failure ? `team ${name}: ${result.failure}` : `team ${name} front door (orchestrator)`;
     return { targets: result.ids, mode: "unicast", reason, router: "explicit", candidates: [], failure: result.failure };
   }
 
@@ -3588,11 +3603,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (scope && (!parsed.host || parsed.host === scope.host) && scope.members.some((member) => member.name === parsed.name)) {
         return { targets: [], mode: "unicast", reason: `team member ${parsed.name} is not online`, router: "explicit", candidates: [], failure: "no_online_barista" };
       }
-      // #205: an offline roster member is still a real member. In the default channel there is no
-      // team scope, so a name-only lookup used to fall through to `unknown_team`; look across the
-      // published rosters before calling the address unknown.
+      // #205/#192: an offline roster member is still a real member, observers included — explicit
+      // addressing already reaches an online observer, so an offline one is offline, not unknown.
       const rosterMember = this.liveRosters().find((t) =>
-        (!parsed.host || parsed.host === t.host) && t.members.some((m) => m.name === parsed.name && !m.observer));
+        (!parsed.host || parsed.host === t.host) && t.members.some((m) => m.name === parsed.name));
       if (rosterMember) {
         return { targets: [], mode: "unicast", reason: `team member ${parsed.name} is not online`, router: "explicit", candidates: [], failure: "no_online_barista" };
       }

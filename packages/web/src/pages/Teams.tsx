@@ -1,3 +1,4 @@
+import { isOrchestratorDuty } from "@cafe/protocol";
 import { useEffect, useState } from "react";
 import { api, type TeamView } from "../api.ts";
 import { useT } from "../i18n.ts";
@@ -43,7 +44,7 @@ export function TeamsPage() {
     navigate({ page: "feed", filter: "all", channel: x.channel });
   };
   const askOrchestrator = (x: TeamView) => {
-    const orch = x.roster.find((m) => m.duty === "orchestrator" && m.address);
+    const orch = x.roster.find((m) => isOrchestratorDuty(m.duty) && m.address);
     setChannel(x.channel);
     navigate({ page: "feed", filter: "all", channel: x.channel });
     openComposer(orch?.address ?? `${x.team}@${x.host}`);
@@ -67,7 +68,7 @@ export function TeamsPage() {
               <div className="flex items-center justify-between gap-2">
                 <span className="flex items-center gap-2 text-base font-semibold text-fg-strong">
                   {x.team}
-                  {x.roster.some((m) => m.duty === "orchestrator") && (
+                  {x.roster.some((m) => isOrchestratorDuty(m.duty)) && (
                     <Pill tone="info" dot={false}>
                       {t.orchestrator}
                     </Pill>

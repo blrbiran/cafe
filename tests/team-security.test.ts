@@ -257,7 +257,8 @@ describe("observer membership", () => {
     cleanup.push(() => c.close());
     const res = await c.ask({ body: "hello team", to: "t1" });
     // v4-13: a team with no orchestrator has no front door; the observer is never a fallback.
-    expect(res.decision.failure).toBe("no_orchestrator");
+    // #196: this cohort is also loose (no published roster), which is the more precise code.
+    expect(res.decision.failure).toBe("loose_team");
     expect(seen).toBe(0);
   });
 });
