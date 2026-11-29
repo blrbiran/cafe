@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { AgentRecord, ThreadMeta } from "@cafe/protocol";
 import type { RoutingHint } from "@cafe/protocol";
-import { api } from "../api.ts";
+import { api, type AgentView } from "../api.ts";
 import { agentAddress, agentLabel, hostLabel, removableAgentAliases } from "../display.ts";
 import { useT, type Dict } from "../i18n.ts";
 import { hashFor, navigate } from "../route.ts";
@@ -83,7 +83,7 @@ export function AgentsPage() {
   );
 }
 
-function AgentCard({ a, daemons, threads, recent, stats, t }: { a: AgentRecord; daemons: import("@cafe/protocol").DaemonRecord[]; threads: ThreadMeta[]; recent: ThreadMeta[]; stats?: RoutingHint; t: Dict }) {
+function AgentCard({ a, daemons, threads, recent, stats, t }: { a: AgentView; daemons: import("@cafe/protocol").DaemonRecord[]; threads: ThreadMeta[]; recent: ThreadMeta[]; stats?: RoutingHint; t: Dict }) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string>();
   const [menu, setMenu] = useState(false);
@@ -142,6 +142,7 @@ function AgentCard({ a, daemons, threads, recent, stats, t }: { a: AgentRecord; 
           <span className="flex flex-wrap items-center gap-2 text-lg font-semibold text-fg-strong">
             {agentLabel(a, daemons)}
             <KindTag a={a} />
+            {a.inRoster === false && <Pill tone="warn" dot={false}>{t.notInRoster}</Pill>}
           </span>
           <span className="mono truncate text-xs text-muted" title={a.address}>
             {agentAddress(a, daemons)}

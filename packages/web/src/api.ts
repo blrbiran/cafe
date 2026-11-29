@@ -3,6 +3,9 @@ import { callerCredentialTransport } from "@cafe/protocol/urls";
 import type { JoinHint } from "./join.ts";
 import { authHeaders, authState, bootToken, tokenStore } from "./auth.ts";
 
+/** AgentRecord as /api/agents returns it: roster members carry `inRoster` (#140). */
+export type AgentView = AgentRecord & { inRoster?: boolean };
+
 export interface Snapshot {
   host: string;
   displayName?: string;

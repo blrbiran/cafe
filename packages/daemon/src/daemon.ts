@@ -3423,6 +3423,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * routing target even while its process is still registered (v4-13). A loose team has no roster
    * to enforce, and a non-team agent always passes.
    */
+  /**
+   * The `/api/agents` view. Same records as the registry, plus a hint for a roster member that is
+   * still running but no longer in the authoritative roster (#140): it can be seen, but it is not a
+   * delivery target, and the Web should say so rather than show it as a normal agent.
+   */
+  agentsView(): Array<AgentRecord & { inRoster?: boolean }> {
+    return this.registry.all().map((r) => (r.team && r.teamChannel ? { ...r, inRoster: this.inTeamRoster(r) } : r));
+  }
+
   private inTeamRoster(r: AgentRecord): boolean {
     if (!r.team || !r.teamChannel) return true;
     const rec = this.teamRecords.get(rosterKey({ host: r.host, team: r.team, channel: r.teamChannel }));

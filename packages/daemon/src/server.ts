@@ -669,7 +669,7 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     // The joining Host already owns its private key; the Root returns only its signed certificate.
     return send(res, 200, { cert: result.cert, hostId: result.hostId, host: result.host, caFingerprint: result.caFingerprint, retry: result.retry });
   }
-  if (m === "GET" && path === "/api/agents") return send(res, 200, daemon.registry.all());
+  if (m === "GET" && path === "/api/agents") return send(res, 200, daemon.agentsView());
   if (m === "POST" && path === "/api/host") {
     const { displayName, aliases, removeAliases } = await readJson(req);
     if (displayName !== undefined && (typeof displayName !== "string" || !displayName.trim())) throw new RpcError("bad_request", "displayName must be a non-empty string");
