@@ -669,3 +669,20 @@ describe("pi extension /cafe command", () => {
     expect(text).toContain("/cafe status");
   });
 });
+
+describe("team TUI resume proof (#208)", () => {
+  it("returns a durable store for a team member and nothing for a plain session", async () => {
+    const { teamResumeStore } = await import("@cafe/pi-extension");
+    process.env.CAFE_HOME = join(tmpdir(), `cafe-208-${Date.now()}`);
+    try {
+      expect(teamResumeStore({ name: "solo" })).toBeUndefined();
+      const store = teamResumeStore({ team: "shop", member: "dev" });
+      expect(store).toBeDefined();
+      store!.save({ agentId: "a1", proof: "f".repeat(64), scope: "x" });
+      // A second lookup sees the same file (durable across a restart).
+      expect(teamResumeStore({ team: "shop", member: "dev" })!.load()).toMatchObject({ agentId: "a1" });
+    } finally {
+      delete process.env.CAFE_HOME;
+    }
+  });
+});

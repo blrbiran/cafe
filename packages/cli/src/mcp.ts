@@ -17,6 +17,8 @@ export interface McpOptions {
   token?: string;
   /** Stable human owner capability for this stdio MCP client. */
   ownerKey?: string;
+  /** The CLI's order-owner key, so a Thread a person started from the CLI can be reported from MCP (#197). */
+  orderOwnerKey?: string;
   /** Local operator credential; enables cafe_reply. */
   operatorKey?: string;
   /** Start the local Daemon if needed; called before the first tool runs. */
@@ -93,8 +95,10 @@ const TOOLS = [
         text: { type: "string" },
         attachments: { type: "array", items: { type: "string" }, description: "Local file paths to attach." },
         final: { type: "boolean", description: "Default true; false sends an interim reply and keeps the Order open." },
+        reportThreadId: { type: "string", description: "Write a result back to this Thread's Order (human owner report) instead of an operator override." },
+        reportOrderId: { type: "string", description: "The exact closed Order to report the result for (with reportThreadId)." },
       },
-      required: ["threadId", "agent", "text"],
+      required: ["text"],
       additionalProperties: false,
     },
   },
@@ -327,10 +331,27 @@ export function runMcp(opts: McpOptions): Promise<void> {
         return { text: `cancelled ${threadId}` };
       }
       case "cafe_reply": {
+        const text = str(args.text, "text", true)!;
+        // #197: reportThreadId + reportOrderId write a human-owner result back to a closed human Order,
+        // the MCP counterpart of the extension's cafe_reply(finalResult). It uses the CLI's order-owner
+        // key so a Thread a person started from the CLI can be reported from here.
+        const reportThreadId = str(args.reportThreadId, "reportThreadId");
+        const reportOrderId = str(args.reportOrderId, "reportOrderId");
+        if (reportThreadId || reportOrderId) {
+          if (!reportThreadId || !reportOrderId) throw new ToolError("reportThreadId and reportOrderId must be given together");
+          if (!opts.orderOwnerKey) throw new ToolError("reporting needs the local Order-owner key; run `cafe mcp` on the Order-owning Host");
+          if (callerCredentialTransport(opts.base) !== "loopback") throw new ToolError("reports must run on the Order-owning Host");
+          const res = await api<{ reported?: boolean }>(`/api/threads/${encodeURIComponent(reportThreadId)}/orders/${encodeURIComponent(reportOrderId)}/report`, {
+            method: "POST",
+            headers: { "x-cafe-order-owner": opts.orderOwnerKey },
+            redirect: "error",
+            body: JSON.stringify({ text }),
+          });
+          return { text: `result reported for Order ${reportOrderId}${res.reported === false ? " (already recorded)" : ""}` };
+        }
         if (!opts.operatorKey) throw new ToolError("cafe_reply is disabled; restart `cafe mcp --operator` on the Order-owning Host");
         const threadId = str(args.threadId, "threadId", true)!;
         const agent = str(args.agent, "agent", true)!;
-        const text = str(args.text, "text", true)!;
         if (callerCredentialTransport(opts.base) !== "loopback") throw new ToolError("operator replies must run on the Order-owning Host");
         const thread = encodeURIComponent(threadId);
         const orderId = str(args.orderId, "orderId") ?? (await api<{ meta: ThreadMeta }>(`/api/threads/${thread}`)).meta.orderId;

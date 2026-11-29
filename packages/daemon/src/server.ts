@@ -926,6 +926,18 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     const current = req.headers["x-cafe-operator-key"];
     return send(res, 200, daemon.rotateOperatorKey({ currentKey: typeof current === "string" ? current : undefined, reset }));
   }
+  if (m === "POST" && (match = /^\/api\/threads\/([^/]+)\/orders\/([^/]+)\/report$/.exec(path))) {
+    const loopback = isLoopback(req);
+    if (!loopback && !(req.socket instanceof TLSSocket)) throw new RpcError("tls_required", "remote reports require HTTPS");
+    const body = await readJson(req);
+    const ownerKey = req.headers["x-cafe-order-owner"];
+    const operatorKey = req.headers["x-cafe-operator-key"];
+    return send(res, 200, await daemon.reportAsOwner(match[1]!, match[2]!, String(body?.text ?? ""), {
+      ownerKey: typeof ownerKey === "string" ? ownerKey : undefined,
+      operator: typeof operatorKey === "string",
+      asMember: typeof body?.as === "string" ? body.as : undefined,
+    }));
+  }
   if (m === "POST" && (match = /^\/api\/threads\/([^/]+)(?:\/orders\/([^/]+))?\/cancel$/.exec(path))) {
     const loopback = isLoopback(req);
     if (!loopback && !(req.socket instanceof TLSSocket)) throw new RpcError("tls_required", "remote cancellation requires HTTPS");

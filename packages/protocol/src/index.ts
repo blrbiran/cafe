@@ -548,7 +548,7 @@ export const ThreadEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("order.replied"), agentId: z.string(), assignmentId: z.string().optional(), text: z.string(), final: z.boolean(), source: z.enum(["agent", "operator"]).optional(), auditOnly: z.literal(true).optional(), awaitingOwner: z.literal(true).optional(), attachments: z.array(Attachment).optional() }),
   z.object({ type: z.literal("order.final-accepted"), agentId: z.string(), assignmentId: z.string(), replyEventId: z.string(), text: z.string(), attachments: z.array(Attachment).optional() }),
   /** A result added by an original recipient after the human Order closed. */
-  z.object({ type: z.literal("order.reported"), agentId: z.string(), assignmentId: z.string().optional(), text: z.string() }),
+  z.object({ type: z.literal("order.reported"), agentId: z.string(), assignmentId: z.string().optional(), text: z.string(), source: z.enum(["agent", "operator"]).optional() }),
   /** `unavailable`: an operational decline (timeout, shutdown), not "this topic is not mine". */
   z.object({ type: z.literal("order.declined"), agentId: z.string(), assignmentId: z.string().optional(), reason: z.string(), unavailable: z.boolean().optional(), /** The thread closed first; this target was never asked to do anything wrong (#101). */ skipped: z.boolean().optional() }),
   z.object({ type: z.literal("order.dispatch-failed"), agentId: z.string(), assignmentId: z.string(), reason: z.string() }),
@@ -691,13 +691,16 @@ export function projectThreadTaskStatus(parent: ThreadMeta, children: ThreadMeta
   const open = linked.some((child) => child.status === "routing" || child.status === "delivering" || child.status === "working");
   if (open) return "working";
   const latest = linked.filter((child) => child.parentOrderId === parent.orderId);
-  if (!latest.length) return undefined;
+  // #219: a follow-up after the child work finished used to drop taskStatus entirely, because the
+  // latest turn has no linked child. Fall back to the whole-thread view — but only when the parent
+  // Order has actually recorded a report, so a merely-latest-turn question never reads as `done`.
+  if (!latest.length && !(parent.reportedOrderId === parent.orderId)) return undefined;
   if (partial) return "unknown";
   if (parent.status === "failed" || parent.status === "cancelled") return parent.status;
   if (parent.status !== "done") return "working";
   if (parent.reportedOrderId === parent.orderId) return "done";
   const humanParent = parent.origin !== "agent" && parent.from.id.startsWith("cli:");
-  const agentCreatedWork = latest.some((child) => child.origin === "agent" || !child.from.id.startsWith("cli:"));
+  const agentCreatedWork = linked.some((child) => child.origin === "agent" || !child.from.id.startsWith("cli:"));
   return humanParent && agentCreatedWork ? "awaiting_report" : "done";
 }
 

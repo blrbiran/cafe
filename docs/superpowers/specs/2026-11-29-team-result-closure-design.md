@@ -2,7 +2,7 @@
 
 Date: 2026-11-29
 Issues: #199, #198, #197, #206, #219, #236, #208 (partial)
-Status: approved in conversation; implementing
+Status: approved in conversation; implemented (revised after independent review, see §Review)
 
 ## Intent
 
@@ -75,6 +75,13 @@ model to copy IDs. Minimal, but reproduces the exact failure the tester logged
 (orch gave up and used bash). Rejected.
 
 ## Design
+
+> **Rev 2 (after independent review).** The review rejected the first §3: a human/operator
+> `order.reported` with no `agentId`/assignment was silently dropped by `missingAssignmentEvidence`
+> on any TLS/multi-Host network, and `--thread <parentThreadId>` would be a follow-up, not a child.
+> Rev 2 adds `source` to `order.reported` and an operator/human branch in the evidence check, uses
+> `--parent/--parent-thread` only, keeps `#219` from fabricating `done`, and makes a stale resume
+> proof start a fresh identity instead of throwing.
 
 ### 1. `cafe ask --delegate` (CLI)
 
@@ -160,3 +167,24 @@ on its earlier Order. A non-team TUI restart still gets a new identity (unchange
   a simulated restart and reports.
 - Existing `tests/team-sessions.test.ts`, `tests/pi-extension.test.ts`,
   `tests/team-security.test.ts` stay green.
+## Review outcome (rev 2)
+
+An independent reviewer, reading the code, rejected the original §3 with three blocking findings,
+all fixed:
+
+1. A human/operator `order.reported` would be dropped by `missingAssignmentEvidence`
+   (`daemon.ts` ~4916 requires an agent actor). Fixed by adding `source: "agent" | "operator"` to the
+   event and an early operator/human branch that needs no assignment. Agent reports are unchanged.
+2. `cafe ask --delegate` must not use `--thread` (that is a follow-up in the same Thread). Fixed: it
+   uses `--parent/--parent-thread`, deriving the order id from the parent Thread.
+3. The `#219` fallback must not fabricate `done`. Fixed: it returns a status only for the latest turn
+   or when `reportedOrderId` matches; a partial view never yields `done`.
+
+Also applied: `pendingChildren` is an integer only on a complete view and excludes unanswered
+clarifications; MCP reuses the CLI's `order-owner.key`; a stale TUI resume proof starts a fresh
+identity (via `client.connect`) instead of throwing.
+
+Deferred (documented, not done this round): `--as <member>` reports share the `order.reported`
+shape and so are not visually distinct from an agent report in every surface; the small window
+between an agent-created child closing on another Host and `reportedOrderId` syncing remains
+`awaiting_report`; the CLI/MCP `report` runs on the Order-owning Host only.

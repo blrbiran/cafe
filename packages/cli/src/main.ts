@@ -974,6 +974,7 @@ program
   .option("--parent <orderId>", "parent Order reference (links work you own when used with --parent-thread)")
   .option("--parent-thread <threadId>", "link to the Thread holding your original --parent Order")
   .option("--escalate", "clarification needs the registered Barista runtime's cafe_ask tool")
+  .option("--delegate", "assign linked work: auto-fill --parent/--parent-thread from --parent-thread's current Order (needs --to and --parent-thread)")
   .option("--channel <name>", "message scope (default: this agent's home channel, else default)")
   .option("--collect <mode>", "any (first answer wins) or all (wait for every target)", "any")
   .option("--replace", "with --thread: cancel the thread's still-open question and ask this one instead")
@@ -1017,6 +1018,22 @@ program
       await requireFeature("caller-auth-v1", !isLocalDaemon(), "remote replacement requires exact Order authorization");
       replaceOrderId = (await api<{ meta: ThreadMeta }>(`/api/threads/${encodeURIComponent(o.thread)}`)).meta.orderId;
     }
+    // #199: --delegate turns this Order into a linked child of the parent Thread's current Order,
+    // so the front door does not have to copy two ULIDs. Never --thread: that is a follow-up in the
+    // same Thread, not a new sub-Thread.
+    let parentOrderId = o.parent as string | undefined;
+    let parentThreadId = o.parentThread as string | undefined;
+    const warnings: string[] = [];
+    if (o.delegate) {
+      if (!o.to) throw new Error("--delegate requires --to <address>");
+      if (o.thread) throw new Error("--delegate creates a new sub-Thread; it cannot be combined with --thread");
+      if (o.broadcast || o.escalate) throw new Error("--delegate cannot be combined with --broadcast or --escalate");
+      if (!parentThreadId) throw new Error("--delegate requires --parent-thread <threadId>");
+      if (!parentOrderId) parentOrderId = (await api<{ meta: ThreadMeta }>(`/api/threads/${encodeURIComponent(parentThreadId)}`)).meta.orderId;
+    } else if (parentOrderId && !parentThreadId) {
+      // #198: a --parent without --parent-thread is provenance-only and links nothing; never silent.
+      warnings.push(`--parent without --parent-thread records provenance only: this Order will not appear as a linked task. Use --delegate, or pass --parent-thread.`);
+    }
     const attachments = [];
     for (const file of o.attach as string[]) attachments.push(await uploadAttachment(file));
     const res = await api("/api/orders", {
@@ -1027,8 +1044,8 @@ program
         to: o.to,
         broadcast: o.broadcast || undefined,
         threadId: o.thread,
-        ...(o.parent ? { parentOrderId: o.parent } : {}),
-        ...(o.parentThread ? { parentThreadId: o.parentThread } : {}),
+        ...(parentOrderId ? { parentOrderId } : {}),
+        ...(parentThreadId ? { parentThreadId } : {}),
         ...(o.escalate ? { escalate: true } : {}),
         ...(o.channel ? { channel: o.channel } : {}),
         ...(o.collect !== "any" ? { collect: o.collect } : {}),
@@ -1046,8 +1063,7 @@ program
       throw new Error(`not delivered${res.decision.failure ? ` (${res.decision.failure})` : ""}: ${res.decision.reason}`);
     }
     // The capability check above already refused a daemon that cannot honour these fields.
-    const warnings: string[] = [];
-    if (o.async || o.notice) return out(`thread ${res.threadId} (order ${res.orderId}) → ${res.decision?.mode ?? "?"}: ${res.decision?.reason ?? ""}`, warnings.length ? { ...res, warnings } : res);
+    if (o.async || o.notice) return out(`thread ${res.threadId} (order ${res.orderId}) → ${res.decision?.mode ?? "?"}: ${res.decision?.reason ?? ""}${warnings.map((w) => `\nwarning: ${w}`).join("")}`, warnings.length ? { ...res, warnings } : res);
     if (!JSON_OUT) console.log(`thread ${res.threadId}`);
     const status = await follow(res.threadId, {
       orderId: res.orderId,
@@ -1116,6 +1132,29 @@ program
       }),
     });
     out(`operator override recorded for ${id}${attachments.length ? ` with ${attachments.length} attachment(s)` : ""}`, res);
+  });
+
+program
+  .command("report")
+  .description("write the result of a closed human Order back to its Thread (the counterpart of the front door's final reply)")
+  .argument("<threadId>")
+  .argument("<text...>", "the result text")
+  .option("--order <orderId>", "a specific Order in the Thread (default: the Thread's latest Order)")
+  .option("--as <member>", "label the report with a registered Barista's name; still an operator report, run only on the Order's Host")
+  .action(async (id: string, words: string[], o) => {
+    await ensureDaemon();
+    const thread = encodeURIComponent(id);
+    const orderId = o.order ?? (await api<{ meta: ThreadMeta }>(`/api/threads/${thread}`)).meta.orderId;
+    if (!orderId) throw new Error("an exact Order ID is required");
+    // Owner key by default; --as needs the local operator credential and must run on the Order's Host.
+    const headers: Record<string, string> = o.as ? { "x-cafe-operator-key": localOperatorKey() } : { "x-cafe-order-owner": orderOwnerKey() };
+    const res = await api(`/api/threads/${thread}/orders/${encodeURIComponent(orderId)}/report`, {
+      method: "POST",
+      headers,
+      redirect: "error",
+      body: JSON.stringify({ text: words.join(" "), ...(o.as ? { as: o.as } : {}) }),
+    });
+    out(`result reported for Order ${orderId}${res.reported === false ? " (already recorded)" : ""}`, res);
   });
 
 const operator = program.command("operator").description("manage this Host's local operator credential");
@@ -2348,7 +2387,7 @@ const mcp = program
   .option("--as <name>", "customer name shown to others (default: the MCP client's name)")
   .option("--operator", "enable local cafe_reply operator overrides")
   .action(async (o) => {
-    await runMcp({ base: base(), request: daemonRequest, token: process.env.CAFE_TOKEN, ownerKey: mcpOwnerKey(), ...(o.operator ? { operatorKey: localOperatorKey() } : {}), ensure: ensureDaemon, as: o.as, version: cafeVersion() });
+    await runMcp({ base: base(), request: daemonRequest, token: process.env.CAFE_TOKEN, ownerKey: mcpOwnerKey(), orderOwnerKey: orderOwnerKey(), ...(o.operator ? { operatorKey: localOperatorKey() } : {}), ensure: ensureDaemon, as: o.as, version: cafeVersion() });
   });
 mcp
   .command("install")

@@ -253,9 +253,10 @@ export class CafeClient {
       this.resumeScope = JSON.stringify([this.opts.resumeStore.daemonScope ?? this.opts.daemon, identity.name, identity.team, identity.teamChannel, identity.member, identity.mode, identity.cwd]);
       const saved = this.opts.resumeStore.load();
       if (saved) {
-        if (saved.scope !== this.resumeScope || !/^[a-f0-9]{64}$/.test(saved.proof) || !saved.agentId) throw new Error("saved Agent identity does not match this worker");
-        this.resumeState = saved;
-        this.resumeProof = saved.proof;
+        // A stale proof (different daemon/dir/mode) must not brick startup: drop it and register as a
+        // new identity. This matters for a TUI team member whose working dir moved (#208).
+        if (saved.scope !== this.resumeScope || !/^[a-f0-9]{64}$/.test(saved.proof) || !saved.agentId) this.opts.resumeStore.save({ agentId: "", proof: "", scope: "" });
+        else { this.resumeState = saved; this.resumeProof = saved.proof; }
       }
     }
     this.closedByUser = false;

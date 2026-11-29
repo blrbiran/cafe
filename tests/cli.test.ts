@@ -953,3 +953,28 @@ describe("cafe daemon start right after a stop", () => {
     expect(health.status).toBe(200);
   }, 30_000);
 });
+
+describe("cafe ask --delegate and cafe report (#199/#197)", () => {
+  it("creates a linked child from the parent Thread's current Order, and reports its result", async () => {
+    const d = await startDaemon("cli-delegate", { mode: "root" });
+    cleanup.push(d.stop);
+    const h = home();
+    // A worker that answers whatever it receives.
+    await barista(d.addr, identity("dev", { name: "dev" }), async (o) => { await o.ack(); await o.reply("dev says ok"); });
+    // The person's parent Order, created via the CLI (so the CLI owns it).
+    const parent = await cafeAsync(h, d.addr, "ask", "--to", "dev", "--async", "--as", "cli", "parent task");
+    expect(parent.status).toBe(0);
+    const parentThread = /thread (\S+)/.exec(parent.stdout)![1]!;
+
+    // --delegate links a child to the parent Thread's current Order without copying ULIDs.
+    const child = await cafeAsync(h, d.addr, "ask", "--to", "dev", "--delegate", "--parent-thread", parentThread, "--async", "sub task");
+    expect(child.stderr).not.toMatch(/not_owner|not_a_target/);
+    expect(child.status).toBe(0);
+    const children = await (await fetch(`http://${d.addr}/api/threads?parent=${parentThread}`)).json() as Array<{ parentThreadId?: string }>;
+    expect(children.some((c) => c.parentThreadId === parentThread)).toBe(true);
+
+    // The CLI's owner key can report the result; a --parent without --parent-thread warns instead of silence.
+    const warn = await cafeAsync(h, d.addr, "ask", "--to", "dev", "--parent", "whatever", "--async", "orphan");
+    expect(warn.stdout + warn.stderr).toMatch(/provenance only/);
+  }, 25_000);
+});

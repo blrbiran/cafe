@@ -4887,6 +4887,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       return this.missingAssignmentEvidence(source);
     }
     if (event.type === "order.declined" && event.skipped) return;
+    if (event.type === "order.reported" && event.source === "operator") {
+      // A human owner or the local operator wrote this on the Order-owning Host (#197). It is not an
+      // Agent reply, so it carries no assignment; the host-ownership check above already ran.
+      if (env.actor?.kind !== "operator" && env.actor?.kind !== "human") {
+        throw new RpcError("bad_identity", "an operator report requires an operator or human actor");
+      }
+      return;
+    }
     if (event.type !== "order.acked" && event.type !== "order.heartbeat" && event.type !== "order.replied" &&
         event.type !== "order.declined" && event.type !== "order.reported" && event.type !== "order.delivered" &&
         event.type !== "order.dispatch-failed") return;
@@ -5692,8 +5700,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           threadId,
           orderId,
           ...(projected.taskStatus ? { taskStatus: projected.taskStatus } : {}),
-          pendingChildren: projected.pendingChildren ?? 0,
-          childrenPartial: projected.childrenPartial ?? false,
+          ...(projected.pendingChildren !== undefined ? { pendingChildren: projected.pendingChildren } : {}),
+          childrenPartial: projected.childrenPartial ?? projected.pendingChildren === undefined,
           ...(projected.reportedOrderId ? { reportedOrderId: projected.reportedOrderId } : {}),
         };
       }));
@@ -6213,6 +6221,49 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * Finished threads and outcome stats older than `days`. `dryRun` (the default
    * for callers) only reports what would go; nothing is deleted without it off.
    */
+  /**
+   * A human owner (or the local operator) writes the final result back to a closed human Order (#197).
+   * This is the CLI/MCP/HTTP counterpart of the extension's `cafe_reply(reportThreadId, reportOrderId)`.
+   * It records `order.reported { source: "operator" }`, attributed to the owner, never impersonating a
+   * Barista, and needs no agent assignment.
+   */
+  async reportAsOwner(threadId: string, orderId: string, text: string, auth: { ownerKey?: string; operator?: boolean; asMember?: string }): Promise<{ reported: boolean; threadId: string; orderId: string }> {
+    if (typeof threadId !== "string" || !threadId || typeof orderId !== "string" || !orderId) throw new RpcError("bad_request", "threadId and orderId are required");
+    if (typeof text !== "string" || !text.trim() || text.length > 12_000) throw new RpcError("bad_request", "report text (up to 12000 characters) is required");
+    const order = this.findParentOrder(orderId, threadId);
+    if (!order || order.threadId !== threadId) throw new RpcError("not_found", `no Order ${orderId} in thread ${threadId}`);
+    if (!order.from.id.startsWith("cli:")) throw new RpcError("not_owner", "only a human Order can receive a result report");
+    const humanOwner = auth.ownerKey !== undefined && this.ownsHumanOrder(order, auth.ownerKey);
+    if (!humanOwner && !auth.operator) throw new RpcError("not_owner", "report with the Order owner's key, or as the local operator");
+    if (!this.closingEvent(threadId, orderId)) throw new RpcError("order_open", "reply to the open Order instead");
+    // --as labels the operator report with a registered Barista's address; it stays an operator report.
+    let targetAgentId: string | undefined;
+    if (auth.asMember) {
+      const rec = this.registry.all().find((r) => r.address === auth.asMember || r.agentId === auth.asMember || r.name === auth.asMember);
+      if (!rec) throw new RpcError("unknown_target", `no registered Barista matches ${auth.asMember}`);
+      targetAgentId = rec.agentId;
+    }
+    const meta = this.metas.get(threadId) ?? this.store.getThread(threadId)!;
+    const actor: EventActor = humanOwner ? { kind: "human", principalId: "owner" } : { kind: "operator", principalId: "operator" };
+    const duplicate = this.store.findLastEvent(meta.file, (env) => env.orderId === orderId &&
+      env.event.type === "order.reported" && env.event.source === "operator" && env.event.text === text);
+    const report: ThreadEnvelope = duplicate ?? {
+      eventId: ulid(), threadId, orderId, host: this.host, at: Date.now(),
+      ...(this.tlsContext?.network ? { eventHostId: this.hostId } : {}),
+      actor,
+      event: { type: "order.reported", agentId: targetAgentId ?? "operator", source: "operator", text },
+    };
+    if (!duplicate) {
+      if (!this.isRoot) this.markBackfill(threadId, true);
+      this.recordEvent(report);
+    }
+    if (!this.isRoot) {
+      if (!this.rootOnline) throw new RpcError("report_pending", "report saved on this Host and will sync when Root reconnects");
+      await this.uplink!.request(Methods.threadBackfill, { events: [report] }, 5000);
+    }
+    return { reported: !duplicate, threadId, orderId };
+  }
+
   /** Delete exactly one finished Thread and everything derived from it (#166). Refuses an open
    * Thread (cancel it first) and a Thread this Host did not create, so a stray id cannot remove
    * another Host's history. */
@@ -6870,6 +6921,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const localStatus = threadScoped
         ? projectThreadTaskStatus(meta, threadChildren!.children, threadChildren!.partial)
         : projectTaskStatus(meta, this.localTaskChildren(meta.threadId, meta.orderId), false);
+      // #236: the count of linked children still running, from the same evidence as the status.
+      // Only a complete view writes an integer; a partial view leaves it to the Root's answer.
+      const localPending = threadScoped && !threadChildren!.partial
+        ? this.pendingChildCount(threadChildren!.children)
+        : undefined;
       const projected = remote.get(`${meta.threadId}:${meta.orderId}`);
       if (projected) {
         // The Root sees every Host's children, so its answer wins when it has one. Local evidence only
@@ -6878,12 +6934,18 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         let taskStatus = projected.taskStatus;
         if (taskStatus === undefined || (projected.childrenPartial === true && localStatus)) taskStatus = localStatus ?? taskStatus;
         if ((meta.reportedOrderId === meta.orderId || projected.reportedOrderId === meta.orderId) && taskStatus !== "working" && taskStatus !== "unknown") taskStatus = "done";
-        return { ...this.summaryMeta(meta), ...projected, ...(taskStatus ? { taskStatus } : {}) };
+        const pendingChildren = projected.childrenPartial === false && projected.pendingChildren !== undefined ? projected.pendingChildren : localPending ?? projected.pendingChildren;
+        return { ...this.summaryMeta(meta), ...projected, ...(taskStatus ? { taskStatus } : {}), ...(pendingChildren !== undefined ? { pendingChildren } : {}) };
       }
-      if (localStatus && localStatus !== "unknown") return { ...this.summaryMeta(meta), taskStatus: localStatus };
-      if (localStatus) return { ...this.summaryMeta(meta), taskStatus: localStatus };
+      if (localStatus) return { ...this.summaryMeta(meta), taskStatus: localStatus, ...(localPending !== undefined ? { pendingChildren: localPending } : {}) };
       return this.summaryMeta(meta);
     }));
+  }
+
+  /** Linked children still in an open state (routing/delivering/working), excluding unanswered clarifications. */
+  private pendingChildCount(children: ThreadMeta[]): number {
+    return children.filter((child) => (!child.clarification || child.turns > 1) &&
+      (child.status === "routing" || child.status === "delivering" || child.status === "working")).length;
   }
 
   /** List views need the latest outcome, not the whole reply text. */

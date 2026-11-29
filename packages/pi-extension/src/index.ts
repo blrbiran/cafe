@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { mkdirSync, renameSync, writeFileSync, existsSync, readFileSync } from "node:fs";
-import { basename, dirname } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
@@ -195,6 +196,29 @@ const DEFAULT_INJECT_TIMEOUT_MS = 120_000;
 function heartbeatMs(): number | undefined {
   const v = Number(process.env.CAFE_HEARTBEAT_MS);
   return Number.isFinite(v) && v > 0 ? v : undefined;
+}
+
+/**
+ * #208: a team TUI member keeps a durable resume proof so a restarted terminal re-registers with the
+ * same agentId and can still report on / answer for its earlier Order. Non-team sessions stay
+ * per-process random. A mismatched scope starts a fresh identity instead of failing to boot.
+ */
+export function teamResumeStore(identity: { team?: string; member?: string; name?: string }): ReturnType<typeof managedAgentResumeStore> | undefined {
+  if (!identity.team || !identity.member) return undefined;
+  const home = process.env.CAFE_HOME || join(homedir(), ".cafe");
+  const safe = (s: string) => s.replace(/[^a-zA-Z0-9_.-]/g, "_");
+  const file = join(home, "agent-identities", `team-${safe(identity.team)}-${safe(identity.member)}.json`);
+  try {
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    const store = managedAgentResumeStore(file);
+    if (!store) return undefined;
+    const saved = store.load();
+    // A stale proof from a different directory/daemon would throw at connect(); treat it as absent.
+    if (saved && !saved.proof) return undefined;
+    return store;
+  } catch {
+    return undefined;
+  }
 }
 
 /** How long an injected Order may wait unprocessed while pi is idle. Env: CAFE_INJECT_TIMEOUT_MS. */
@@ -504,7 +528,7 @@ export default function cafe(pi: ExtensionAPI) {
         setUiStatus("☕ cafe: daemon unreachable");
         return;
       }
-      const c = new CafeClient({ daemon: addr, token: process.env.CAFE_TOKEN, reconnect: true, resumeStore: managedAgentResumeStore() });
+      const c = new CafeClient({ daemon: addr, token: process.env.CAFE_TOKEN, reconnect: true, resumeStore: managedAgentResumeStore() ?? teamResumeStore(identity) });
       c.onOrder((h) => {
         if (known.has(h.order.orderId)) return;
         known.add(h.order.orderId);
