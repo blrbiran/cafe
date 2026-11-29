@@ -33,6 +33,10 @@ export function parseRoute(hash: string): Route {
       return { page: "live" };
     case "teams":
       return { page: "teams" };
+    case "feed":
+      // #167: `#/feed/channel/<name>` is a shareable deep link; the path segment is the channel.
+      if (parts[1] === "channel" && parts[2]) return { page: "feed", filter: filterOf(q.get("filter")) ?? "all", channel: channelOf(decodeURIComponent(parts[2])) };
+      break;
     case "threads":
       if (parts[1]) return { page: "thread", threadId: decodeURIComponent(parts[1]), from: filterOf(q.get("filter")), channel: channelOf(q.get("channel")) };
       break;
