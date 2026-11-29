@@ -1230,6 +1230,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (peer.meta.agentId) throw new RpcError("conflict", "connection is already registered");
       const { resumeAgentId, resumeProof, ...identity } = AgentIdentity.extend({ resumeProof: OwnershipKey.optional() }).parse(raw);
       if (identity.team && identity.teamChannel) this.checkTuiLaunch(identity);
+      this.refuseDuplicateMember(identity);
       const proof = resumeProof ? ownershipDigest(resumeProof) : undefined;
       const priorProof = resumeAgentId ? this.store.getKv<string>(`agent-proof:${resumeAgentId}`) : undefined;
       if (priorProof && priorProof !== proof) throw new RpcError("bad_identity", "agent resume proof does not match");
@@ -2013,6 +2014,22 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (grant.state !== "revoked-pending" || this.supervisor?.isStoppingTeamPath(grant.rosterRoot, grant.target)) return grant;
       return revokeMemberPath(this.store.home, grant.grantId);
     });
+  }
+
+  /**
+   * #165: a roster member is one member per Host. A second live registration under the same
+   * (team, channel, member) made `to: <duty>` permanently `ambiguous_duty`, with an error that
+   * wrongly blamed "different Hosts". Ordinary agents are untouched: §4 says two instances are two
+   * Agents, so the rule only applies to a member named in an authoritative roster.
+   */
+  private refuseDuplicateMember(identity: AgentIdentity): void {
+    if (!identity.team || !identity.teamChannel) return;
+    const name = identity.member ?? identity.name;
+    const roster = this.teamRecords.get(rosterKey({ host: this.host, team: identity.team, channel: identity.teamChannel }));
+    if (!roster?.authoritative) return;
+    if (!roster.members.some((m) => m.name === name)) return;
+    const live = [...this.local.values()].find((r) => r.host === this.host && r.team === identity.team && r.teamChannel === identity.teamChannel && (r.member ?? r.name) === name && this.agents.has(r.agentId));
+    if (live) throw new RpcError("member_already_online", `${name} is already online for team ${identity.team}; stop that session before starting another`);
   }
 
   private checkTuiLaunch(identity: AgentIdentity): void {
