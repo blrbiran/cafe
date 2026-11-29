@@ -54,3 +54,24 @@ describe("readCafeFile", () => {
     expect(() => readCafeFile(path)).toThrow(/name.*minimal file|minimal file[\s\S]*name/is);
   });
 });
+
+describe("shipped .cafe examples (#204)", () => {
+  it("parses the README / README_zh / SKILL examples without a YAML error", async () => {
+    const { parseCafeFile } = await import("@cafe/protocol/cafe-file");
+    const root = new URL("..", import.meta.url).pathname;
+    for (const file of ["README.md", "README_zh.md", "skills/cafe/SKILL.md"]) {
+      const text = (await import("node:fs")).readFileSync(join(root, file), "utf8");
+      // Take every ```yaml block that reads like an identity (has a top-level name:).
+      const blocks = [...text.matchAll(/```yaml\n([\s\S]*?)```/g)].map((m) => m[1]!).filter((b) => /^name:/m.test(b));
+      expect(blocks.length, `${file} should include a .cafe example`).toBeGreaterThan(0);
+      for (const block of blocks) {
+        expect(() => parseCafeFile(block, file)).not.toThrow();
+      }
+    }
+  });
+
+  it("names the quoting fix when a value has an unquoted colon", async () => {
+    const { parseCafeFile } = await import("@cafe/protocol/cafe-file");
+    expect(() => parseCafeFile("name: x\ndescription: owns billing: invoices\n", "t")).toThrow(/quoted/);
+  });
+});

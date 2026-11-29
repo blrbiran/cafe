@@ -128,8 +128,16 @@ export function orderPrompt(order: Order, self?: AgentRecord, attachments?: Arra
           "--- new message ---",
         ]
       : [`☕ cafe Order from ${order.from.address}${to}`, `orderId: ${order.orderId} · threadId: ${order.threadId}`, ""];
+  // #149: an unverified `via` is a display claim, not authenticated provenance. Say so plainly
+  // instead of passing it on as if a relaying Agent had been confirmed.
+  const relay = order.via
+    ? [order.provenanceVerified === false
+        ? `Note: ${order.via.address} claims to relay this; the relay is unverified (no authenticated actor).`
+        : `Relayed by ${order.via.address}.`, ""]
+    : [];
   return [
     ...head,
+    ...relay,
     ...(order.parentContext && order.parentThreadId ? [`Parent task (${order.parentThreadId}):\n${order.parentContext}`, ""] : []),
     ...(order.clarificationRecipient ? [`This is the person's answer to your clarification. Continue the original work. If its Order already closed, use cafe_reply with reportThreadId=${order.parentThreadId} and reportOrderId=${order.parentOrderId} to send the result.`, ""] : []),
     order.body,
@@ -769,7 +777,7 @@ export default function cafe(pi: ExtensionAPI) {
       description: "list the team roster or select the member this session registers as",
       handler: async (args, ctx) => {
         const teamDir = process.env.CAFE_TEAM_DIR;
-        if (!teamDir) return ctx.ui.notify('Restart this session from your shell with CAFE_TEAM_DIR="/path/to/roster" before your usual pi or omp command.', "warning");
+        if (!teamDir) return ctx.ui.notify('This session has no team roster. If your cafe extension is current, restart it from the roster directory with CAFE_TEAM_DIR="/path/to/roster" CAFE_TEAM_MEMBER="<member>" before your usual pi or omp command.', "warning");
         const name = args.trim();
         try {
           if (!name) {
@@ -779,7 +787,7 @@ export default function cafe(pi: ExtensionAPI) {
           }
           const loaded = loadTeamMember(teamDir, name);
           process.env.CAFE_TEAM_MEMBER = name;
-          ctx.ui.notify(`will register as ${name} (${loaded.member.duty ?? "member"}) on the next session start. A TUI cannot isolate context, so restart the session (or /reload-plugins) for the role to take effect.`);
+          ctx.ui.notify(`will register as ${name} (${loaded.member.duty ?? "member"}) on the next session start. A TUI cannot isolate context, so exit and restart the session for the role to take effect.`);
         } catch (err) {
           ctx.ui.notify((err as Error).message, "error");
         }

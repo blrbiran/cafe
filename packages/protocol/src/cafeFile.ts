@@ -115,7 +115,10 @@ export function parseCafeFile(source: string, path: string, options?: CafeFileRe
   try {
     raw = parse(source) ?? {};
   } catch (err) {
-    throw new Error(`invalid .cafe at ${path}: ${(err as Error).message}`);
+    // #204: the most common first-contact mistake is an unquoted colon in a value. Say so in plain
+    // words, because the YAML library's message ("Nested mappings are not allowed...") does not.
+    const hint = /description|: /.test(source) ? " A value that contains a colon must be quoted, e.g. description: \"Owns billing: invoices\"." : "";
+    throw new Error(`invalid .cafe at ${path}: ${(err as Error).message}.${hint}`);
   }
   const parsed = CafeDocument.safeParse(raw);
   if (!parsed.success) {

@@ -98,6 +98,7 @@ it("shows a shell startup hint when the team roster directory is missing", async
   cafe(pi.api as any);
   await pi.runCommand("cafe-team", "", dir);
   expect(pi.notices.at(-1)).toContain('CAFE_TEAM_DIR="/path/to/roster"');
+  expect(pi.notices.at(-1)).toContain("CAFE_TEAM_MEMBER");
   expect(pi.notices.at(-1)).not.toContain("--team-dir");
 });
 
@@ -497,6 +498,13 @@ describe("pi extension", () => {
     expect(orderPrompt(order)).toContain("--- new message ---\nnext?");
     expect(isOrderMessage({ role: "custom", customType: "cafe-order", details: { order } }, "o2")).toBe(true);
     expect(isOrderMessage({ role: "custom", customType: "cafe-order", details: { order } }, "o1")).toBe(false);
+  });
+
+  it("marks an unverified relay as a claim, not authenticated provenance (#149)", () => {
+    const base: any = { orderId: "o", threadId: "t", turn: 1, from: { address: "cli@h" }, body: "q" };
+    expect(orderPrompt({ ...base, via: { address: "orch@h" }, provenanceVerified: false })).toContain("the relay is unverified");
+    expect(orderPrompt({ ...base, via: { address: "orch@h" }, provenanceVerified: true })).toContain("Relayed by orch@h.");
+    expect(orderPrompt(base)).not.toContain("Relayed");
   });
   it("watchdog: an injected Order pi never processes is declined after the timeout and the next one proceeds", async () => {
     process.env.CAFE_INJECT_TIMEOUT_MS = "300";
