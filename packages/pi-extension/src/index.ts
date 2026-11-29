@@ -377,11 +377,9 @@ export default function cafe(pi: ExtensionAPI) {
       return;
     }
     if (!text) return;
-    const final = env.event.type === "order.replied" && orderReplyView(env.event)?.final === true;
-    if (final) {
-      sendReply(env.threadId, env.orderId, [...pending, text], true, env.event.type);
-      return;
-    }
+    // #152: a final reply joins the same window. If more finals arrive in the window, the whole
+    // batch wakes one turn instead of one per target; the first final still goes out after a single
+    // short window, so a lone answer is not delayed noticeably.
     entry.pending = [...pending, text];
     entry.lastEvent = env.event.type;
     entry.timer = setTimeout(() => {

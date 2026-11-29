@@ -346,6 +346,27 @@ describe("pi extension", () => {
     expect(wakes[0]?.message.content).toContain("beta working");
   });
 
+  // #152 (prototype section F): a burst of final replies must share the coalescing window too, so
+  // three targets answering at once is one wake, not one wake per final.
+  it("coalesces near-simultaneous final replies into one wake", async () => {
+    const { pi, root } = await setup();
+    const finishers: Array<() => Promise<void>> = [];
+    for (const name of ["alpha", "beta", "gamma"]) {
+      const agent = await barista(root.addr, identity(name), async (h) => { finishers.push(() => h.reply(`${name} done`)); });
+      cleanup.push(() => agent.client.close());
+    }
+    await pi.tools.get("cafe_ask").execute("bf", { body: "quick check", broadcast: true });
+    await waitFor(() => finishers.length === 3);
+    await Promise.all(finishers.map((reply) => reply()));
+    await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-reply" && s.options.triggerTurn));
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    const wakes = pi.sent.filter((s) => s.message.customType === "cafe-reply" && s.options.triggerTurn);
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0]?.message.content).toContain("alpha done");
+    expect(wakes[0]?.message.content).toContain("beta done");
+    expect(wakes[0]?.message.content).toContain("gamma done");
+  });
+
   it("links an explicit delegation to the incoming Order's Thread", async () => {
     const { pi, c, root } = await setup();
     let delivered: Parameters<typeof orderPrompt>[0] | undefined;
