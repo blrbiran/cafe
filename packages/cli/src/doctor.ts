@@ -9,6 +9,19 @@ import { ompExtensionState, piExtensionState } from "./extension.ts";
 import { claudeCommandState } from "./commands.ts";
 import { quoteShellArg } from "./shell.ts";
 
+/**
+ * #106: cafe dials the Root directly and ignores the system proxy (node fetch and ws do not read
+ * http_proxy). When the Root is unreachable and a proxy is configured, say so: otherwise the person
+ * concludes the address is fine (the browser works) and looks elsewhere.
+ */
+export function proxyHint(env: Record<string, string | undefined> = process.env, rootReachable = false): string | undefined {
+  if (rootReachable) return undefined;
+  const names = ["http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"];
+  const set = names.filter((k) => !!env[k]);
+  if (!set.length) return undefined;
+  return `cafe does not use a system proxy (${set.join(", ")} is set), so it dials the Root directly; if the Root is only reachable through the proxy, cafe cannot connect`;
+}
+
 export interface DoctorCheck {
   name: string;
   level: "ok" | "warn" | "fail";
@@ -151,6 +164,9 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
       const msg = (err as Error).message;
       const next = msg.startsWith("unauthorized") && cfg.token ? "cafe config get token" : msg.startsWith("unauthorized") ? `cafe connect ${cfg.root} --token <token>` : `cafe root set ${cfg.root}`;
       checks.push({ name: "root", level: "fail", detail: `${cfg.root}: ${msg}`, next });
+      // #106: a proxy-only path is a common reason a correct address still times out; say so.
+      const proxy = proxyHint(process.env, false);
+      if (proxy) checks.push({ name: "proxy", level: "warn", detail: proxy });
     }
   }
 

@@ -470,6 +470,40 @@ describe("explicit escalation (v4-11)", () => {
       .rejects.toMatchObject({ code: "unknown_parent", message: expect.stringMatching(/exists but/) });
   });
 
+  // #157: the parent chain is read from the JSONL backwards to the parent Order, not from a
+  // 500-event tail, so a parent Thread full of heartbeats can still be escalated to.
+  it("escalates into a parent Thread after 600 heartbeat events (#157)", async () => {
+    const d = await startDaemon("esc-beats", { mode: "root", timing: { ...FAST, graceMs: 60 } });
+    cleanup.push(d.stop);
+    const c = await customer(d.addr);
+    cleanup.push(() => c.close());
+    let childId = "";
+    const dev = await barista(d.addr, identity("dev"), async (h) => {
+      const stop = keepAlive(h, FAST.heartbeatIntervalMs);
+      try {
+        await h.ack();
+        const q = await dev.client.ask({ body: "which syntax?", escalate: true, parentOrderId: h.order.orderId, parentThreadId: h.order.threadId });
+        childId = q.threadId;
+      } finally {
+        stop();
+      }
+    });
+    cleanup.push(() => dev.client.close());
+    const parent = await c.ask({ body: "check the parser", to: "dev" });
+    // Pad the parent Thread with the same persisted heartbeat rows an older build wrote.
+    for (let i = 0; i < 600; i++) {
+      d.daemon.store.appendEvent(d.daemon.thread(parent.threadId)!.meta.file, {
+        eventId: `hb-${i}`, threadId: parent.threadId, orderId: parent.orderId, host: d.daemon.host, at: Date.now(),
+        event: { type: "order.heartbeat", agentId: dev.rec.agentId },
+      });
+    }
+    await waitFor(() => !!childId, 5000);
+    const child = d.daemon.thread(childId);
+    expect(child?.meta.parentThreadId).toBe(parent.threadId);
+    // Not `unknown_parent`: the parent Order was found even though it sits behind 600 heartbeats.
+    expect(child?.events.some((e) => e.event.type === "order.failed" && (e.event as { reason?: string }).reason === "unknown_parent")).toBe(false);
+  });
+
   it("lets an explicit address name a chain member", async () => {
     const d = await startDaemon("esc4", { mode: "root", timing: { ...FAST, graceMs: 60 } });
     cleanup.push(d.stop);

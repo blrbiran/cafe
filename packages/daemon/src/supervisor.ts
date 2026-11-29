@@ -62,6 +62,8 @@ export interface Worker {
   /** Recent output lines, to explain a failure. */
   tail: string[];
   logPath: string;
+  /** Set after the live log rotated at its cap (#125): the newest lines are in the current file. */
+  logRotated?: boolean;
 }
 
 export interface WorkerInfo {
@@ -87,6 +89,8 @@ export interface WorkerInfo {
   probeCode?: string;
   /** The per-worker log with the full output. */
   log: string;
+  /** The live log rotated at its cap at least once (#125); older lines are in `<log>.1`. */
+  logRotated?: boolean;
 }
 
 /** One live worker group as persisted in `baristas.runtime.json`. */
@@ -1255,6 +1259,7 @@ export class Supervisor {
       ...(w.lastError ? { lastError: w.lastError } : {}),
       ...(w.probeCode ? { probeCode: w.probeCode } : {}),
       log: w.logPath,
+      ...(w.logRotated ? { logRotated: true as const } : {}),
     }));
   }
 
@@ -1393,6 +1398,9 @@ export class Supervisor {
       if (w.tail.length > 20) w.tail.splice(0, w.tail.length - 20);
       try {
         log?.write(chunk);
+        // #125: RotatingLog sets truncatedAt when it rotates at the cap; surface it so a viewer can
+        // see the log continued rather than going silent.
+        if (log?.truncatedAt !== null && log?.truncatedAt !== undefined) w.logRotated = true;
       } catch {
         log = undefined;
       }
