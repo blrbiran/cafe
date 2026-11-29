@@ -1267,10 +1267,11 @@ program
   .description("list registered agents")
   .action(async () => {
     await ensureDaemon();
-    const [list, snap] = await Promise.all([api<AgentRecord[]>("/api/agents"), api<{ daemons: DaemonRecord[] }>("/api/snapshot")]);
+    const [list, snap] = await Promise.all([api<Array<AgentRecord & { currentThread?: string }>>("/api/agents"), api<{ daemons: DaemonRecord[] }>("/api/snapshot")]);
     const lines = list
       .sort((a, b) => a.address.localeCompare(b.address))
-      .map((a) => `${a.status.padEnd(7)} ${a.role.padEnd(8)} ${runsAs(a).padEnd(12)} ${displayAddress(a, snap.daemons).padEnd(28)} ${a.description}${a.scope.length ? ` [${a.scope.join(", ")}]` : ""}`);
+      // #207: show the Thread an agent is on, the same projection the Teams page uses.
+      .map((a) => `${a.status.padEnd(7)} ${a.role.padEnd(8)} ${runsAs(a).padEnd(12)} ${displayAddress(a, snap.daemons).padEnd(28)} ${a.description}${a.scope.length ? ` [${a.scope.join(", ")}]` : ""}${a.currentThread ? `  ▶ ${a.currentThread}` : ""}`);
     out(lines.join("\n") || "(no agents)", list);
   });
 

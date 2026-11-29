@@ -3459,8 +3459,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * still running but no longer in the authoritative roster (#140): it can be seen, but it is not a
    * delivery target, and the Web should say so rather than show it as a normal agent.
    */
-  agentsView(): Array<AgentRecord & { inRoster?: boolean }> {
-    return this.registry.all().map((r) => (r.team && r.teamChannel ? { ...r, inRoster: this.inTeamRoster(r) } : r));
+  agentsView(): Array<AgentRecord & { inRoster?: boolean; currentThread?: string }> {
+    // #207: the same current-thread projection the Teams page uses, so `cafe agents`, the Agents
+    // page and the Teams roster agree instead of only the Teams drawer knowing.
+    return this.registry.all().map((r) => ({
+      ...r,
+      ...(r.team && r.teamChannel ? { inRoster: this.inTeamRoster(r) } : {}),
+      ...(r.activeThreadId ? { currentThread: r.activeThreadId } : {}),
+    }));
   }
 
   private inTeamRoster(r: AgentRecord): boolean {

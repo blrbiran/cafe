@@ -143,7 +143,13 @@ function AgentCard({ a, daemons, threads, recent, stats, t }: { a: AgentView; da
             {agentLabel(a, daemons)}
             <KindTag a={a} />
             {a.inRoster === false && <Pill tone="warn" dot={false}>{t.notInRoster}</Pill>}
+            {a.memberDirMismatch && <Pill tone="warn" dot={false}>{t.memberDirMismatch}</Pill>}
           </span>
+          {a.currentThread && (
+            <a className="mono truncate text-xs text-muted" href={hashFor({ page: "thread", threadId: a.currentThread })}>
+              {t.currentThread}: {a.currentThread}
+            </a>
+          )}
           <span className="mono truncate text-xs text-muted" title={a.address}>
             {agentAddress(a, daemons)}
           </span>
