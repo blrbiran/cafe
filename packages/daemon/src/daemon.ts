@@ -6930,6 +6930,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
     if (webStale) checks.push({ name: "web", level: "warn", detail: "the build on disk is newer than the one served", next: "cafe daemon restart" });
 
+    // #186: a blob whose row is gone (restored backup / manual delete) is invisible otherwise.
+    try {
+      const orphans = this.store.reconcileArtifacts((a) => this.artifactPath(a, a.threadId)).missingBlob;
+      if (orphans.length) checks.push({ name: "artifacts", level: "warn", detail: `${orphans.length} attachment(s) have a record but no file; they will not download`, next: `cafe thread <id> --download for each, or remove the Thread` });
+    } catch (err) {
+      this.log(`artifact reconcile failed: ${(err as Error).message}`);
+    }
+
     checks.push(this.tlsCheck());
     if (this.tlsContext) {
       if (this.isRoot) {

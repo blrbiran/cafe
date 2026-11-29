@@ -1373,6 +1373,23 @@ export class Store {
     return rows;
   }
 
+  /**
+   * Every artifact row, for reconciliation (#186): a blob with no row (a deleted Thread or a
+   * restored backup) and a row with no blob are both reported. Never deletes.
+   */
+  allArtifacts(): StoredArtifact[] {
+    const rows = this.db.prepare("SELECT * FROM artifacts ORDER BY created_at").all() as {
+      id: string; thread_id: string | null; host: string; name: string; mime: string; size: number; sha256: string; created_at: number;
+    }[];
+    return rows.map((row) => ({ id: row.id, ...(row.thread_id ? { threadId: row.thread_id } : {}), host: row.host, name: row.name, mime: row.mime, size: row.size, sha256: row.sha256, createdAt: row.created_at }));
+  }
+
+  /** Report rows whose blob is missing. `present` lets a test substitute a fake filesystem. */
+  reconcileArtifacts(pathOf: (a: StoredArtifact) => string, present: (path: string) => boolean = existsSync): { missingBlob: StoredArtifact[] } {
+    const missingBlob = this.allArtifacts().filter((a) => !present(pathOf(a)));
+    return { missingBlob };
+  }
+
   countAgentEventsBefore(cutoff: number): number {
     return (this.db.prepare("SELECT COUNT(*) AS n FROM agent_events WHERE at < ?").get(cutoff) as { n: number }).n;
   }
