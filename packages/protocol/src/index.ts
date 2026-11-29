@@ -295,6 +295,8 @@ export const AgentRecord = AgentIdentity.extend({
   activeOrderId: z.string().optional(),
   /** #183: this roster member registered outside the directory its roster declares (diagnostic). */
   memberDirMismatch: z.boolean().optional(),
+  /** #130: the Orders this Agent is working on right now, newest last (an Agent may hold several). */
+  activeOrders: z.array(z.object({ threadId: z.string(), orderId: z.string() })).optional(),
 });
 export type AgentRecord = z.infer<typeof AgentRecord>;
 

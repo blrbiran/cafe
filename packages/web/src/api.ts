@@ -4,7 +4,7 @@ import type { JoinHint } from "./join.ts";
 import { authHeaders, authState, bootToken, tokenStore } from "./auth.ts";
 
 /** AgentRecord as /api/agents returns it: roster members carry `inRoster` (#140). */
-export type AgentView = AgentRecord & { inRoster?: boolean; currentThread?: string; memberDirMismatch?: boolean };
+export type AgentView = AgentRecord & { inRoster?: boolean; currentThread?: string; currentThreads?: string[]; memberDirMismatch?: boolean };
 
 export interface Snapshot {
   host: string;

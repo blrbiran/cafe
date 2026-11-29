@@ -3459,14 +3459,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * still running but no longer in the authoritative roster (#140): it can be seen, but it is not a
    * delivery target, and the Web should say so rather than show it as a normal agent.
    */
-  agentsView(): Array<AgentRecord & { inRoster?: boolean; currentThread?: string }> {
-    // #207: the same current-thread projection the Teams page uses, so `cafe agents`, the Agents
-    // page and the Teams roster agree instead of only the Teams drawer knowing.
-    return this.registry.all().map((r) => ({
-      ...r,
-      ...(r.team && r.teamChannel ? { inRoster: this.inTeamRoster(r) } : {}),
-      ...(r.activeThreadId ? { currentThread: r.activeThreadId } : {}),
-    }));
+  agentsView(): Array<AgentRecord & { inRoster?: boolean; currentThread?: string; currentThreads?: string[] }> {
+    // #207/#130: the same current-thread projection the Teams page uses, so `cafe agents`, the
+    // Agents page and the Teams roster agree instead of only the Teams drawer knowing.
+    return this.registry.all().map((r) => {
+      const threads = [...new Set([...(r.activeOrders ?? []).map((a) => a.threadId), ...(r.activeThreadId ? [r.activeThreadId] : [])])];
+      return {
+        ...r,
+        ...(r.team && r.teamChannel ? { inRoster: this.inTeamRoster(r) } : {}),
+        ...(threads.length ? { currentThreads: threads, currentThread: threads.at(-1)! } : {}),
+      };
+    });
   }
 
   private inTeamRoster(r: AgentRecord): boolean {
@@ -4224,10 +4227,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       return this.relayFailure(order, agentId, "agent not connected", assignment);
     }
     const rec = this.local.get(agentId);
-    if (rec && (rec.activeThreadId !== order.threadId || rec.activeOrderId !== order.orderId)) {
-      const next = { ...rec, activeThreadId: order.threadId, activeOrderId: order.orderId };
-      this.local.set(agentId, next);
-      this.publishAgents([next]);
+    if (rec) {
+      // #130: an Agent may hold several Orders; keep the whole set, not just the latest.
+      const active = rec.activeOrders ?? (rec.activeThreadId ? [{ threadId: rec.activeThreadId, orderId: rec.activeOrderId ?? "" }] : []);
+      if (!active.some((a) => a.orderId === order.orderId)) {
+        const next = { ...rec, activeOrders: [...active, { threadId: order.threadId, orderId: order.orderId }], activeThreadId: order.threadId, activeOrderId: order.orderId };
+        this.local.set(agentId, next);
+        this.publishAgents([next]);
+      }
     }
     const foreign = (order.attachments ?? []).some((a) => a.host && a.host !== this.host);
     if (!foreign) return this.notifyLocal(order, agentId, peer, assignment);
@@ -5282,10 +5289,18 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   private clearActiveOrder(agentId: string, threadId: string, orderId: string): void {
     const rec = this.local.get(agentId);
-    if (!rec || rec.activeThreadId !== threadId || rec.activeOrderId !== orderId) return;
-    const next = { ...rec };
-    delete next.activeThreadId;
-    delete next.activeOrderId;
+    if (!rec) return;
+    // #130: drop exactly this Order and fall back to another still-active one, so cancelling the
+    // "current" Order never leaves the Agent busy with no pointer.
+    const active = rec.activeOrders ?? (rec.activeThreadId ? [{ threadId: rec.activeThreadId, orderId: rec.activeOrderId ?? "" }] : []);
+    const remaining = active.filter((a) => a.orderId !== orderId);
+    if (remaining.length === active.length && !(rec.activeOrderId === orderId)) return;
+    const next = { ...rec, ...(remaining.length ? { activeOrders: remaining, activeThreadId: remaining.at(-1)!.threadId, activeOrderId: remaining.at(-1)!.orderId } : {}) };
+    if (!remaining.length) {
+      delete next.activeOrders;
+      delete next.activeThreadId;
+      delete next.activeOrderId;
+    }
     this.local.set(agentId, next);
     this.publishAgents([next]);
   }

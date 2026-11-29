@@ -145,11 +145,11 @@ function AgentCard({ a, daemons, threads, recent, stats, t }: { a: AgentView; da
             {a.inRoster === false && <Pill tone="warn" dot={false}>{t.notInRoster}</Pill>}
             {a.memberDirMismatch && <Pill tone="warn" dot={false}>{t.memberDirMismatch}</Pill>}
           </span>
-          {a.currentThread && (
-            <a className="mono truncate text-xs text-muted" href={hashFor({ page: "thread", threadId: a.currentThread })}>
-              {t.currentThread}: {a.currentThread}
+          {(a.currentThreads ?? (a.currentThread ? [a.currentThread] : [])).map((id) => (
+            <a key={id} className="mono truncate text-xs text-muted" href={hashFor({ page: "thread", threadId: id })}>
+              {t.currentThread}: {id}
             </a>
-          )}
+          ))}
           <span className="mono truncate text-xs text-muted" title={a.address}>
             {agentAddress(a, daemons)}
           </span>

@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { FAST, barista, customer, identity, keepAlive, startDaemon, waitFor } from "./helpers.ts";
+import { keepAlive } from "@cafe/protocol/client";
+import { FAST, barista, customer, identity, startDaemon, waitFor } from "./helpers.ts";
 
 // #207: `/api/agents` and the Teams roster must agree about what an agent is currently running.
 const cleanup: Array<() => Promise<void> | void> = [];
@@ -32,12 +33,15 @@ describe("current-thread projection is shared (#207)", () => {
     const c = await customer(d.addr);
     cleanup.push(() => c.close());
 
-    const res = await c.ask({ body: "work", to: "dev", channel: "lab", async: true });
+    const pending = c.ask({ body: "work", to: "dev", channel: "lab" });
+    await waitFor(async () => ((await (await fetch(`http://${d.addr}/api/agents`)).json()) as Array<{ agentId: string; currentThread?: string }>).some((a) => a.agentId === dev.rec.agentId && !!a.currentThread), 6000);
+    const res = { threadId: d.daemon.registry.get(dev.rec.agentId)!.activeThreadId! };
     await waitFor(() => d.daemon.registry.get(dev.rec.agentId)?.activeThreadId === res.threadId, 4000);
     const agents = await (await fetch(`http://${d.addr}/api/agents`)).json() as Array<{ agentId: string; currentThread?: string }>;
     const teams = await (await fetch(`http://${d.addr}/api/teams`)).json() as Array<{ roster: Array<{ name: string; currentThread?: string }> }>;
     expect(agents.find((a) => a.agentId === dev.rec.agentId)?.currentThread).toBe(res.threadId);
     expect(teams[0]?.roster.find((m) => m.name === "dev")?.currentThread).toBe(res.threadId);
     release();
+    await pending;
   });
 });
