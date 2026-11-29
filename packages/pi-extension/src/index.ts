@@ -800,7 +800,7 @@ export default function cafe(pi: ExtensionAPI) {
       description: "list the team roster or select the member this session registers as",
       handler: async (args, ctx) => {
         // #202: find the roster ourselves before asking the person to memorise env vars.
-        const teamDir = process.env.CAFE_TEAM_DIR ?? discoverRoster(process.cwd());
+        const teamDir = process.env.CAFE_TEAM_DIR ?? discoverRoster((ctx as { cwd?: string }).cwd ?? process.cwd());
         if (!teamDir) return ctx.ui.notify('This session has no team roster. Start it from the roster directory, or with CAFE_TEAM_DIR="/path/to/roster" CAFE_TEAM_MEMBER="<member>" before your usual pi or omp command.', "warning");
         if (!process.env.CAFE_TEAM_DIR) process.env.CAFE_TEAM_DIR = teamDir;
         const name = args.trim();
