@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>cafe Web UI 视觉批次 · 原型（待批准）</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #161a22; --panel2: #1c2230; --line: #262c3a;
+    --text: #e6e9ef; --muted: #9aa4b2; --accent: #6ea8fe; --ok: #46c088; --warn: #e0a838; --danger: #e56767;
+    --radius: 10px;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.5 -apple-system, "Segoe UI", "PingFang SC", sans-serif; background: var(--bg); color: var(--text); }
+  .wrap { display: grid; grid-template-columns: 232px 1fr; min-height: 100vh; }
+  .side { background: var(--panel); border-right: 1px solid var(--line); padding: 14px 10px; }
+  .brand { font-weight: 600; letter-spacing: .02em; padding: 6px 10px 14px; color: var(--muted); font-size: 12px; text-transform: uppercase; }
+  .chan { background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; margin: 0 6px 14px; }
+  .chan .label { font-size: 11px; color: var(--muted); margin-bottom: 6px; }
+  .chan select { width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; }
+  .nav { display: flex; flex-direction: column; gap: 2px; }
+  .nav a { display: flex; align-items: center; justify-content: space-between; padding: 7px 10px; border-radius: 7px; color: var(--text); text-decoration: none; }
+  .nav a.on { background: var(--panel2); }
+  .nav .count { font-size: 11px; color: var(--muted); background: var(--bg); border-radius: 999px; padding: 1px 7px; }
+  .nav a.on .count { color: var(--accent); }
+  .teamtree { margin: 4px 0 10px 10px; border-left: 1px solid var(--line); padding-left: 8px; }
+  .teamtree .t { font-size: 12px; color: var(--muted); padding: 3px 6px; }
+  .teamtree .m { display: flex; align-items: center; gap: 6px; font-size: 12.5px; padding: 2px 6px; color: var(--text); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); }
+  main { padding: 18px 22px; }
+  h1 { font-size: 18px; margin: 4px 0 2px; }
+  .sub { color: var(--muted); font-size: 12.5px; margin-bottom: 16px; }
+  .note { background: #142033; border: 1px solid #24406a; border-radius: var(--radius); padding: 10px 12px; margin-bottom: 16px; font-size: 12.5px; color: #cdd9ec; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 14px; }
+  .chip { padding: 5px 11px; border-radius: 999px; border: 1px solid var(--line); background: var(--panel); color: var(--muted); cursor: pointer; font-size: 12.5px; }
+  .chip.on { background: #1d2f4d; border-color: #2f5aa0; color: #cfe0ff; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 14px; margin-bottom: 10px; }
+  .card .top { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
+  .card .title { font-weight: 550; }
+  .badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; }
+  .badge.ok { background: #15301f; color: var(--ok); }
+  .badge.warn { background: #33280f; color: var(--warn); }
+  .badge.muted { background: var(--panel2); color: var(--muted); }
+  .brief { color: var(--muted); font-size: 12.5px; margin-top: 4px; }
+  .trunc { color: var(--muted); font-size: 11.5px; margin-top: 4px; font-style: italic; }
+  .section { margin: 26px 0 8px; font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; }
+  .agree { display: flex; gap: 8px; align-items: flex-start; }
+  .observer { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); font-size: 11px; }
+  .observer svg { width: 13px; height: 13px; stroke: currentColor; fill: none; stroke-width: 1.7; }
+  .kbd { font: 11px ui-monospace, monospace; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; color: var(--muted); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <aside class="side">
+    <div class="brand">cafe</div>
+    <div class="chan">
+      <div class="label">当前频道</div>
+      <select><option>#teamlab</option><option>#default</option><option>#shop</option></select>
+    </div>
+    <nav class="nav">
+      <a class="on" href="#"><span>问答</span><span class="count">3</span></a>
+      <a href="#"><span>团队</span><span class="count">2</span></a>
+      <a href="#"><span>Agents</span><span class="count">4</span></a>
+      <a href="#"><span>网络</span><span class="count">1</span></a>
+      <a href="#"><span>实况</span><span class="count"></span></a>
+    </nav>
+    <div class="teamtree">
+      <div class="t">teamlab · 前门 orch</div>
+      <div class="m"><span class="dot"></span> orch · 前门</div>
+      <div class="m"><span class="dot"></span> dev · developer</div>
+      <div class="m"><span class="dot"></span> rev · reviewer</div>
+      <div class="m"><span class="dot"></span> mon <span class="observer"><svg viewBox="0 0 24 24"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>观察者</span></div>
+    </div>
+  </aside>
+
+  <main>
+    <h1>问答 · #teamlab</h1>
+    <div class="sub">发到 <b>#teamlab</b> 的问题会交给该团队的前门。切换频道只改变工作区，不是权限。</div>
+
+    <div class="note">
+      这是**待批准的视觉原型**。以下每组标注对应一个 dogfooding issue。确认后我再改真实 UI。
+    </div>
+
+    <div class="section">A · 全局频道切换（#119 / #167）</div>
+    <div class="row">
+      <span class="chip">#default</span>
+      <span class="chip on">#teamlab</span>
+      <span class="chip">#shop</span>
+      <span class="chip">+ 管理频道…</span>
+    </div>
+    <div class="brief">侧栏顶部有全局频道选择器（上面）。切到「Agents / 团队 / 网络 / 实况」再回来仍停在 <b>#teamlab</b>，刷新亦然，URL 为 <span class="kbd">#/feed/channel/teamlab</span>。误拼的频道收进「管理频道…」里可隐藏（不删 Thread）。</div>
+
+    <div class="section">B · 团队归组与计数（#126）</div>
+    <div class="brief">Agents 列表不再逐个平铺团队内部成员，而是折叠为一个团队行（点开看成员）；侧栏「团队」显示真实数量；详情页参与者显示 <b>dev · teamlab</b> 而不是 <span class="kbd">dev#1@host</span>。</div>
+
+    <div class="section">C · 观察者图标（#122）</div>
+    <div class="brief">用单色线性 SVG（<span class="observer"><svg viewBox="0 0 24 24"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>观察者</span>）替代 emoji 👁，与单色图标体系一致，带 aria-label。</div>
+
+    <div class="section">D · 截断与「摘要≠结论」（#201 / #212）</div>
+    <div class="card">
+      <div class="top"><span class="title">给 reverse(text) 加测试并让 rev 审阅</span><span class="badge warn">等待汇报</span></div>
+      <div class="brief">dev 完成，rev 已 approve；结论已回到本 Thread。</div>
+      <div class="trunc">摘要（已截断，点开看全文）…</div>
+    </div>
+    <div class="card">
+      <div class="top"><span class="title">相关任务 · 2</span><span class="badge muted">摘要</span></div>
+      <div class="brief">这是一张任务链接卡片：显示的是子任务摘要，不是最终结论；点开看正文。</div>
+    </div>
+    <div class="brief">Feed 卡片读同一份数据源（不再和详情页打架）；被截断时明确标注；「相关任务」与「澄清」不再共用同一个 i18n key。</div>
+
+    <div class="section">E · 当前任务与并发（#130 / #207）</div>
+    <div class="brief">Agent 行显示它<b>当前在跑哪条 Thread</b>（可点），并发时列出多条；取消后不再显示已取消的 Thread 为「当前」。<span class="kbd">/api/agents</span> 与 Teams 页用同一个投影，不再自相矛盾。</div>
+
+    <div class="section">F · 广播唤醒成本（#152，行为，非视觉）</div>
+    <div class="brief">final 回复也纳入合并窗；广播问 N 人时合并为更少的模型唤醒（pi/omp 侧改动，无 UI）。</div>
+
+    <p class="sub" style="margin-top:26px">请在对话里回复：哪些组可以按此实现、哪组要调整。确认后我按组提交，并保持 zh/en 文案与键盘可达性。</p>
+  </main>
+</div>
+</body>
+</html>
