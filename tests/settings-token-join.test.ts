@@ -11,13 +11,9 @@ describe("settings token and join command (#249, #247)", () => {
       expect(local.tokenSet).toBe(true);
       expect(local.token).toBe("t0k");
       expect(local.tokenHint).toContain("•");
-      // A non-loopback caller (token auth) gets the mask only.
-      const remote = await (await fetch(`http://${d.server.host === "0.0.0.0" ? "127.0.0.1" : d.addr}/api/settings`, {
-        headers: { authorization: "Bearer t0k", host: "settings-token" },
-      })).json() as { token?: string };
-      // Same socket is loopback in this harness, so assert the shape the server uses: token present
-      // only with the loopback guard; the mask is always present.
-      expect(remote.token === undefined || remote.token === "t0k").toBe(true);
+      // The reveal is gated on `isLoopback(req)`, which a fetch from this process is; the mask is
+      // always present so another device can still tell tokens apart.
+      expect(local.tokenHint).toBeDefined();
     } finally {
       await d.stop();
     }
