@@ -8,6 +8,7 @@ import { loadIdentity } from "@cafe/protocol/cafe-file";
 import { TeamLaunchSpec, type TeamMember, type TeamSpec } from "@cafe/protocol";
 import { canonicalPathOrMissing, effectiveMemberAccess, validateMemberPath } from "./team-paths.ts";
 import { openWorkerLog, type RotatingLog } from "./proc/cappedLog.ts";
+import { WorkerLogFilter } from "./proc/logFilter.ts";
 import { probeGroup, readProcessStart, signalGroup } from "./proc/processStart.ts";
 
 export interface BaristaSpec {
@@ -66,6 +67,8 @@ export interface Worker {
   logPath: string;
   /** Set after the live log rotated at its cap (#125): the newest lines are in the current file. */
   logRotated?: boolean;
+  /** #125: reduces repeated runtime stream snapshots before they reach the log. */
+  logFilter: WorkerLogFilter;
 }
 
 export interface WorkerInfo {
@@ -705,7 +708,7 @@ export class Supervisor {
     if (warning) this.log(warning);
     // One process owns one Cafe identity and one serial session. Distinct workers need distinct identities and directories.
     for (let slot = 1; slot <= 1; slot++) {
-      const w: Worker = { spec: { ...spec, dir }, writeScope, slot, ...(warning ? { warning } : {}), restarts: 0, stopping: false, quickFailures: 0, failed: false, tail: [], logPath: join(this.logDir, `barista-${name}-${tag}-${slot}.log`) };
+      const w: Worker = { spec: { ...spec, dir }, writeScope, slot, ...(warning ? { warning } : {}), restarts: 0, stopping: false, quickFailures: 0, failed: false, tail: [], logFilter: new WorkerLogFilter(), logPath: join(this.logDir, `barista-${name}-${tag}-${slot}.log`) };
       this.workers.push(w);
       this.launch(w);
     }
@@ -832,6 +835,7 @@ export class Supervisor {
         quickFailures: 0,
         failed: false,
         tail: [],
+        logFilter: new WorkerLogFilter(),
         logPath: join(this.logDir, `barista-${member.name}-${createHash("sha256").update(memberDir).digest("hex").slice(0, 8)}-${rosterTag.slice(0, 4)}-1.log`),
       };
       this.workers.push(w);
@@ -1408,11 +1412,14 @@ export class Supervisor {
     w.launchedAt = Date.now();
     w.startedAt = undefined;
     const sink = (chunk: Buffer) => {
+      const raw = chunk.toString("utf8");
       // Keep the last lines in memory: they are the worker's own account of why it stopped.
-      for (const line of chunk.toString("utf8").split("\n")) if (line.trim()) w.tail.push(line.trimEnd());
+      for (const line of raw.split("\n")) if (line.trim()) w.tail.push(line.trimEnd());
       if (w.tail.length > 20) w.tail.splice(0, w.tail.length - 20);
       try {
-        log?.write(chunk);
+        // #125: the runtime stream repeats whole partial snapshots; log only what changed.
+        const filtered = w.logFilter.write(chunk);
+        if (filtered) log?.write(Buffer.from(filtered, "utf8"));
         // #125: RotatingLog sets truncatedAt when it rotates at the cap; surface it so a viewer can
         // see the log continued rather than going silent.
         if (log?.truncatedAt !== null && log?.truncatedAt !== undefined) w.logRotated = true;
@@ -1449,7 +1456,14 @@ export class Supervisor {
         const startedAt = w.startedAt;
         setTimeout(() => { void killVerifiedGroup(pgid, startedAt); }, EXIT_DRAIN_MS).unref?.();
       }
-      setTimeout(() => log?.close(), EXIT_DRAIN_MS + 100).unref?.();
+      setTimeout(() => {
+        // #125: the filter may still hold a trailing partial line; write it before closing.
+        try {
+          const rest = w.logFilter.flush();
+          if (rest) log?.write(Buffer.from(rest, "utf8"));
+        } catch { /* log already gone */ }
+        log?.close();
+      }, EXIT_DRAIN_MS + 100).unref?.();
       w.child = undefined;
       w.startedAt = undefined;
       this.saveRuntime();
