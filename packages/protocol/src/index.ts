@@ -523,6 +523,12 @@ export const SubOrderFailure = z.enum([
   "self_delivery",
   /** v4-13: a follow-up's responders and targets are all offline. */
   "responders_offline",
+  /**
+   * #189: a member (by duty or by name) is online but excluded from the authoritative roster, so an
+   * explicit `to:` cannot reach it. Distinct from `no_online_barista` ("nobody is online") so the
+   * caller learns the member exists but is out of scope, not that it is down.
+   */
+  "not_in_roster",
 ]);
 export type SubOrderFailure = z.infer<typeof SubOrderFailure>;
 

@@ -132,6 +132,23 @@ describe("team sessions (v4-13)", () => {
     expect(watch.decision.targets).toEqual([mon.rec.agentId]);
   });
 
+  it("names an online member outside the roster instead of saying nobody is online (#189)", async () => {
+    const d = await startDaemon("ts-notinroster", { mode: "root", timing: { ...FAST, graceMs: 60 } });
+    cleanup.push(d.stop);
+    // The roster's only developer (dev1) is NOT started; an Agent with duty developer is online but
+    // registered outside the roster (no team identity), so explicit addressing cannot reach it.
+    d.daemon.publishRoster(d.home, team("shop", [{ name: "orch", duty: "orchestrator" }, { name: "dev1", duty: "developer" }]));
+    await connect(d.addr, "orch", "orchestrator", "shop");
+    const stray = await barista(d.addr, identity("dev1", { duty: "developer" }));
+    cleanup.push(() => stray.client.close());
+    const c = await customer(d.addr);
+    cleanup.push(() => c.close());
+
+    const byDuty = await c.ask({ body: "x", to: "developer", channel: "shop" });
+    expect(byDuty.decision.failure).toBe("not_in_roster");
+    expect(byDuty.decision.reason).toMatch(/outside this roster/);
+  });
+
   it("resolves a duty on the default channel and distinguishes duty@host from unknown names (#117)", async () => {
     const d = await startDaemon("ts-duty-default", { mode: "root", timing: { ...FAST, graceMs: 60 } });
     cleanup.push(d.stop);
