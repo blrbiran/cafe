@@ -10,7 +10,7 @@ import { isOrchestratorDuty, onlineVersions, orderReplyView, renderTeamPlaybook,
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { assertDaemonAddress, cafeHome, CONFIG_KEYS, configApplyMode, configKeyPath, isConfigKey, configInitialized, homeId, defaultExtensionPath, diffConfig, discoverRoots, formatRoutingStats, listRouterModels, loadConfig, runDaemon, saveConfig, setConfigValue, type RoutingStats } from "@cafe/daemon";
 import { fingerprintOf, generateHostKeyPair, hostIdFromCertificate, issuedBy, issueLeaf, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, sanList } from "../../daemon/src/tls/certs.ts";
-import { readLeaf, tlsPaths, writeLeaf } from "../../daemon/src/tls/store.ts";
+import { ensureCaAsync, readLeaf, tlsPaths, writeLeaf } from "../../daemon/src/tls/store.ts";
 import { normalizeFingerprint, readTlsConfig } from "../../daemon/src/tls/trust.ts";
 import { discoverTls, enrollHostFromRoot, trustCaForClient, tlsAddressOf } from "../../daemon/src/tls/bootstrap.ts";
 import { daemonHttpUrl } from "@cafe/protocol/urls";
@@ -1543,6 +1543,14 @@ program
       const home = cafeHome();
       const config = loadConfig(home);
       const enrolledRoot = config.security.tls.rootHostId;
+      // #247 review: a supplied pin must agree with the CA this Host already trusts. Writing a
+      // mismatched pin would "succeed" here and then fail every daemon restart (bootstrapCa).
+      if (pin && enrolledRoot) {
+        const localCa = await ensureCaAsync(home, { create: false, ...(config.security.tls.ca ? { caPath: config.security.tls.ca } : {}) });
+        if (localCa && normalizeFingerprint(localCa.fingerprint256) !== normalizeFingerprint(pin)) {
+          throw new Error(`CA fingerprint mismatch: this Host already trusts CA ${localCa.fingerprint256}, but --ca-fingerprint names ${pin}`);
+        }
+      }
       if (enrolledRoot && config.mode === "daemon" && config.root === clean) {
         setConfigValue("mode", "daemon");
         setConfigValue("root", clean);

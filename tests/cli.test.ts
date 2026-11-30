@@ -971,6 +971,30 @@ describe("config get", () => {
     expect(saved).toMatchObject({ mode: "daemon", root: "10.0.0.5:4777", token: "new" });
   });
 
+  // #247 review: the already-enrolled fast path must not write a pin that the local CA does not
+  // match — it would persist successfully and then fail every daemon restart.
+  it("connect never stores a CA pin that contradicts the local CA", async () => {
+    const h = home();
+    const { ensureCaAsync } = await import("../packages/daemon/src/tls/store.ts");
+    expect(await ensureCaAsync(h, { create: true })).toBeTruthy();
+    const original = [
+      "port: 47821",
+      "mode: daemon",
+      "root: 10.0.0.5:4777",
+      "token: old",
+      "security:",
+      "  mode: tls",
+      "  tls:",
+      "    rootHostId: 01M8CXVTWBGJQ894H04RG79N6F",
+      "",
+    ].join("\n");
+    writeFileSync(join(h, "config.yml"), original);
+    const r = cafe(h, "connect", "10.0.0.5:4777", "--token", "new", "--invite", "a".repeat(64), "--ca-fingerprint", `sha256:${"AB:".repeat(31)}AB`);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("CA fingerprint");
+    expect(readFileSync(join(h, "config.yml"), "utf8")).toBe(original);
+  });
+
   it("config diff reports that there is no running daemon to compare with", () => {
     const h = home();
     writeFileSync(join(h, "config.yml"), "port: 47821\n");
