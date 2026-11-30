@@ -263,6 +263,12 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
           <div>
             <div className="cap">{t.ctxRouter}</div>
             <div className="text-fg-strong">{routerText}</div>
+            {/* #176: a front-door Order says whether the team actually delegated or finished alone. */}
+            {meta.delegationTarget && (
+              <div className="mt-1 text-muted">
+                {meta.delegationTarget === "delegated" ? t.delegatedTo(meta.delegatedChildren ?? 0) : t.delegatedAlone}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -418,7 +424,12 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
           </button>
           <div className="min-w-0">
             <div className="truncate text-sm font-semibold text-fg-strong">{first?.order?.body ?? meta.summary}</div>
-            <div className="mono truncate text-[11px] text-muted">{meta.threadId}</div>
+            <div className="mono truncate text-[11px] text-muted">
+              {/* #119: show the Thread's channel, so a search/deep-link shows where it belongs. */}
+              <a className="linkbtn" href={hashFor({ page: "feed", filter: "all", channel: meta.channel ?? "default" })}>#{meta.channel ?? "default"}</a>
+              {" · "}
+              {meta.threadId}
+            </div>
           </div>
           <div className="ml-auto flex shrink-0 items-center gap-2">
             {lastOutcome && <Pill tone={lastTone}>{lastOutcome}</Pill>}

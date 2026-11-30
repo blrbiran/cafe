@@ -1,6 +1,6 @@
 # v4-15 rev.2 — Delegation continuation built on the late-report path (#120, #197)
 
-Status: **rev.2 REJECTED by independent review** — do not implement. Rev.1 (§1–§9) is superseded. The review found rev.2's central continuation path cannot work; its findings are recorded in §7 below, which must be resolved before a rev.3.
+Status: **rev.2 REJECTED by independent review** — do not implement. Rev.1 (§1–§9) is superseded. The review found rev.2's central continuation path cannot work; its findings are recorded in §7 below, which must be resolved before a rev.3. **rev.3 was also rejected (it proposed holding the parent Order open, which drops the heartbeat and risks an idle-deadline failure, and could not finalize a child-only wake). The current draft is [`v4-15-delegation-lifecycle-rev4.md`](v4-15-delegation-lifecycle-rev4.md).**
 
 ## 1. What actually breaks (confirmed on the current build)
 

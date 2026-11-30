@@ -166,6 +166,8 @@ const zh = {
   ctxThread: "Thread",
   ctxStarted: "开始",
   ctxLog: "投递过程",
+  delegatedAlone: "本单未派活（自己完成）",
+  delegatedTo: (n: number) => `已派活给 ${n} 个子任务`,
 
   liveTitle: "实况",
   liveSub: "全网正在发生的事：路由、送达、确认、回答、关闭。默认隐藏心跳。",
@@ -665,6 +667,8 @@ const en: Dict = {
   ctxThread: "Thread",
   ctxStarted: "Started",
   ctxLog: "Delivery log",
+  delegatedAlone: "Finished alone (no delegation)",
+  delegatedTo: (n: number) => `Delegated to ${n} linked task(s)`,
 
   liveTitle: "Live",
   liveSub: "What is happening across the network: routed, delivered, acknowledged, answered, closed. Heartbeats are hidden by default.",

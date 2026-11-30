@@ -301,6 +301,9 @@ export function mergeProjectedMeta(previous: ThreadMeta | undefined, raw: Thread
     ...(preserve && raw.clarification && !raw.clarification.state && previous?.clarification?.state ? { clarification: { ...raw.clarification, state: previous.clarification.state } } : {}),
     ...(taskStatus !== undefined ? { taskStatus } : {}),
     ...(preserve && raw.pendingChildren === undefined && previous?.pendingChildren !== undefined ? { pendingChildren: previous.pendingChildren } : {}),
+    // #176: a raw push carries no derived delegation view; keep the projected counts across it.
+    ...(preserve && raw.delegatedChildren === undefined && previous?.delegatedChildren !== undefined ? { delegatedChildren: previous.delegatedChildren } : {}),
+    ...(preserve && raw.delegationTarget === undefined && previous?.delegationTarget !== undefined ? { delegationTarget: previous.delegationTarget } : {}),
     ...(preserve && raw.childrenPartial === undefined && previous?.childrenPartial !== undefined ? { childrenPartial: previous.childrenPartial } : {}),
   });
 }

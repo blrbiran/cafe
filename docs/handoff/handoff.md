@@ -143,10 +143,80 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **A deadline measures progress (round 37, #181/#156).** The default unicast window is idle-based (`deadline_idle`) with an absolute `deadlineHardMs` cap (`deadline_hard`). An **explicit** `deadlineMs` is still the caller's absolute bound (`deadline`), and a target that never acks is an ack failure, not a deadline. Do not let an ack or heartbeat extend the hard cap.
 - **One live roster member per Host (round 37, #165), but two ordinary Agents are still two Agents.** `member_already_online` applies only to a member named in an authoritative roster; §4's "every running instance is its own Agent" still holds for non-roster agents. A headless member started outside its roster directory is a `memberDirMismatch` **diagnostic**, not a refusal (manual worktree starts are legitimate).
 - **A clarification follows the member's roster identity across a restart (round 37, #208).** Resolution is by (team, channel, member); a plain same-named Agent is still refused, and the parent delivery/authorization check on the answer path is unchanged.
+- **A delegated multi-step job continues after the parent Order closes (round 41, #120/#197, v4-15 rev.4).** Do not "hold the parent Order open while a child runs" — rev.3 tried that and review rejected it (it drops the heartbeat and risks an idle-deadline failure, and a child-only wake has no `current` to finalize). The parent closes normally; the extension records the parent binding on `delegate:true`, is woken once on the child's `order.closed` with the exact parent IDs, and `cafe_ask({delegate:true, parentThreadId, parentOrderId})` dispatches the next step **against the closed parent**. The daemon authorizes it through the existing `parentAgentDelivery` branch (`wasDelivered`) — **do not add a hold/suspension state**. `cafe_reply({finalResult:true})` with no `current` reports via the idempotent explicit report path. Scope: team front-door path (report needs durable `agent-proof`); connected session only; no cross-Host `subthread.closed`; no process-restart replay.
 
 ## 5. Waiting on the user (start the next session here)
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
+
+### 2026-12-01 — Dogfooding round 41: delegation continuation, duty visibility, orphan blobs, and the roster-visible set
+
+- **Resume.** This round is on `fix/dogfooding-r41`, merged to `main` and pushed at the end of the
+  session (confirm with `git status --short --branch` and `git rev-list --left-right --count
+  main...origin/main`). Find the round by the commit subjects `(#117, #115, #176, #119, #186)`,
+  `(#200)`, `v4-15 rev.4`, and this handoff commit. The live Root was **restarted** onto this code
+  (backup `~/cafe-home-backup-*`; `cafe daemon start` → pid on the current build; `/api/health` ok).
+- **#120/#197 — delegation continuation (the P0 multi-step path).** `docs/specs/v4-15-delegation-lifecycle-rev4.md`
+  is the approved design (rev.3 was rejected by independent review — it proposed holding the parent
+  Order open, which drops the heartbeat and risks an idle-deadline failure, and a child-only wake has
+  no `current` to finalize). Implemented in `packages/pi-extension/src/index.ts`: a `delegate:true` ask
+  records the parent binding; the child's `order.closed` wakes the session once with the exact parent
+  IDs; `cafe_ask({delegate:true, parentThreadId, parentOrderId})` continues against the closed parent
+  (authorized by the existing `parentAgentDelivery` branch — **no daemon change**);
+  `cafe_reply({finalResult:true})` with no `current` reports via the idempotent explicit path. Test:
+  `tests/pi-extension.test.ts` "delegation continuation" — dev→rev→report against one parent, parent
+  ends `done`, exactly one wake, refusal without IDs. The live teamlab run (real models) is still an
+  acceptance item (paid run; see below).
+- **#117 — duty on the default channel.** `resolveDuty` now resolves a roster duty even when the Order
+  carries no channel, so `--to developer` (no `--channel`) routes instead of failing as `unknown_team`;
+  a `duty@host` miss on a real duty is `unknown_duty`; a name no roster holds and no scope can place
+  stays `unknown_team`. **Verified live** after the restart: `cafe ask --notice --to developer` →
+  `no_online_barista: nobody holding developer is online`. Test: `tests/team-sessions.test.ts`.
+- **#115 — front-door handover names the new door.** `TeamRosterEntry.frontDoor`; one shared
+  `describeRosterChange` (pi/omp, serve, bridge) appends "The front door is <name>." Test:
+  `tests/orchestrator-handover.test.ts`.
+- **#176 — delegation is observable.** `ThreadMeta.delegatedChildren` + `delegationTarget`; a
+  front-door Thread reads "delegated to N" vs "finished alone" from a complete child view; the Web
+  Thread summary shows it. Test: `tests/cross-turn-task-status.test.ts`.
+- **#119 — channel context.** The Thread detail header shows `#channel`; `cafe ask --channel <new>`
+  warns that the Order creates the channel, and caller warnings print in plain text (not only `--json`).
+  **Still open:** the channel *lifecycle* (rename / hide a typo) needs a Web prototype + owner
+  approval before UI work (§4).
+- **#186 — orphan attachment blobs.** `doctor` reports blobs no row points at; `cafe artifacts
+  report|gc --yes` lists/reclaims them; a staged row whose blob is already gone is dropped. Test:
+  `tests/attachments.test.ts`.
+- **#200 — stale tool surface.** `cafe team status` labels an online member started before the
+  extension mtime as "[stale extension: restart this terminal]". The capability-negotiation half
+  (`toolFeatures`/`extensionVersion` on registration + per-capability playbook rendering) is still a
+  design decision — not done.
+- **#73 / #124 / #128 — documentation, owner decision.** `docs/connector-vs-barista.md` (connector =
+  Customer-only; to receive Orders use `CafeClient`/`cafe serve` = A1, or add a barista-connector kind
+  = A2) and `docs/specs/v4-13-team-sessions.md` §20 (reviewer dir, who merges, independent
+  design/testing, observer-ledger policy). These are guidance; the actual choices are the owner's.
+- **Real-environment teamlab.** `/Users/biran/code/skills/orca/cafe_teamtest/teamlab` is a fresh git
+  repo with a 4-member roster (`orch/dev/rev/mon`), synced and published on the live Root
+  (`cafe team status teamlab` → 0/4 online until started). `RUNBOOK.md` there has the start / exercise
+  / stop commands. **Not run:** starting members spends model tokens → needs separate approval.
+- **Verification.** Core + Web typecheck, `npm run check --workspace @cafe/web`, `npm run build:web`,
+  `routing:eval` 67/67, `npm run test:release`, `npm run test:claude-plugin` (6/6), `cafe doctor` (all
+  pass) — all green. Full suite: **~1190 tests**; under full parallel load 1–5 multi-daemon timing
+  cases fail and **migrate between runs** (`observer-digest` #109, `runtime-probe`, `team-sessions`
+  "projects child work", `collect-all`, `mcp`, `tls-child`, `store-assignment-inbox`); each passes
+  repeatedly in isolation (ran the suspects 3×). This is the known parallel-load flake, not a
+  regression — use `CAFE_TEST_TIME_SCALE=2` under load or run the file alone.
+- **Spec-first + review used.** v4-15 rev.3 was written, independently reviewed, and **rejected**; the
+  review's verification (the daemon already authorizes a closed-parent child) became rev.4, which was
+  implemented. Record this in any future round that touches delegation.
+
+- **Ledger retest recommendations (plain text, read-only ledger):**
+  - #120 / #197 → retest the real teamlab multi-step run (dev→rev→summary); the parent must end `done`, rev must be dispatched, and the front door must see the child body. Remaining acceptance: a **real Pi/OMP model** run (paid).
+  - #117 → retest `--to <duty>` with and without `--channel`; a valid duty must not be `unknown_team`.
+  - #115 → retest an orchestrator handover; the roster note must say "The front door is <name>".
+  - #176 → retest a small team task; the Thread summary must say "delegated to N" or "finished alone".
+  - #119 → retest the Thread detail `#channel` badge; keep the channel *lifecycle* open (needs a prototype + approval).
+  - #186 → retest `cafe doctor` after deleting a Thread with attachments; `cafe artifacts gc --yes` reclaims.
+  - #200 → retest `cafe team status` with a member started before an extension rebuild; it reads stale. Keep the capability-negotiation half open.
+  - #73 / #124 / #128 → read the two guidance docs; these need an owner decision, not a code retest.
 
 ### 2026-11-30 — Dogfooding round 40: clarification answerability, paging, participant filter, Settings/join/token
 

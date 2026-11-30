@@ -788,3 +788,57 @@ describe("team TUI resume proof (#208)", () => {
     }
   });
 });
+
+describe("delegation continuation (#120/#197 rev.4)", () => {
+  it("wakes once with the parent IDs when the delegated child closes, and delegates the next step against the closed parent", async () => {
+    const { pi, c, root } = await setup();
+    // A worker that answers immediately.
+    const worker = await barista(root.addr, identity("worker", { description: "works" }), async (h) => {
+      await h.ack();
+      await h.reply(`done ${h.order.body.slice(0, 8)}`);
+    });
+    cleanup.push(() => worker.client.close());
+
+    // A human Order to widgets (this session) that it will delegate.
+    const parent = await c.ask({ body: "build the feature", to: "widgets", deadlineMs: 60_000 });
+    await waitFor(() => orders(pi).length === 1);
+    const first = await pi.tools.get("cafe_ask").execute("d1", { body: "step one", to: "worker", delegate: true });
+    const childA = /threadId ([A-Z0-9]+)/.exec(first.content[0].text)?.[1]!;
+    expect(root.daemon.thread(childA)?.meta.parentThreadId).toBe(parent.threadId);
+
+    // The parent closes (the closing turn auto-finals). The child then closes.
+    await runTurn(pi, "delegated, waiting");
+    await untilClosed(c, childA);
+
+    // Exactly one wake for the child's close, carrying the exact parent IDs.
+    await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-reply" && String(s.message.content).includes(`Delegated child ${childA}`)));
+    const wakes = pi.sent.filter((s) => s.message.customType === "cafe-reply" && String(s.message.content).includes(`Delegated child ${childA}`));
+    expect(wakes).toHaveLength(1);
+    expect(String(wakes[0]!.message.content)).toContain(`Parent Thread ${parent.threadId}`);
+    expect(String(wakes[0]!.message.content)).toContain(`parent Order ${parent.orderId}`);
+    expect(wakes[0]!.options?.triggerTurn).toBe(true);
+
+    // A second step against the now-closed parent, using the explicit IDs (no `current`).
+    const second = await pi.tools.get("cafe_ask").execute("d2", { body: "step two", to: "worker", delegate: true, parentThreadId: parent.threadId, parentOrderId: parent.orderId });
+    const childB = /threadId ([A-Z0-9]+)/.exec(second.content[0].text)?.[1]!;
+    expect(childB).not.toBe(childA);
+    expect(root.daemon.thread(childB)?.meta.parentThreadId).toBe(parent.threadId);
+    expect(root.daemon.thread(childB)?.meta.parentOrderId).toBe(parent.orderId);
+
+    // The final step reports through the explicit path (still no `current`).
+    await untilClosed(c, childB);
+    await waitFor(() => pi.sent.filter((s) => s.message.customType === "cafe-reply" && String(s.message.content).includes(`Delegated child ${childB}`)).length === 1);
+    const report = await pi.tools.get("cafe_reply").execute("r1", { finalResult: true, text: "feature complete: two steps done" });
+    expect(String(report.content[0].text)).toContain("Report added");
+    // The report projects `done` on the human parent Thread (no longer awaiting_report).
+    await waitFor(async () => {
+      const detail = await (await fetch(`http://${root.addr}/api/threads/${parent.threadId}`)).json() as { meta: { taskStatus?: string } };
+      return detail.meta.taskStatus === "done";
+    }, 5000);
+  }, 30_000);
+
+  it("still refuses delegate without a current Order and without explicit parent IDs", async () => {
+    const { pi } = await setup();
+    await expect(pi.tools.get("cafe_ask").execute("x", { body: "hi", to: "worker", delegate: true })).rejects.toThrow(/parent Thread and Order/);
+  });
+});
