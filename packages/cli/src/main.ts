@@ -28,6 +28,7 @@ import { PRESETS, presetCommand, serve } from "./serve.ts";
 import { BRIDGED_AGENTS, runBridge, type AgentKind } from "./bridge/barista.ts";
 import { runSessionHost, type HostMessage } from "./bridge/session-host.ts";
 import { CodexTuiEngine } from "./bridge/codex-tui.ts";
+import { discoverTeamRoster, skippedTeamRosterWarning, teamRosterNotFound } from "./team-roster.ts";
 import { cafeFileIsGitTracked, runInit } from "./init.ts";
 import { extensionFreshness, extensionPackageDir, installPiExtension, ompExtensionCommand, ompExtensionState, piExtensionState, removePiExtension, summarizeProcessError } from "./extension.ts";
 import { runDoctor } from "./doctor.ts";
@@ -2046,6 +2047,13 @@ const rosterAt = (dir: string, teamDir?: string) => {
   if (!doc.team) throw new Error(`${file} has no team block; add one (see README)`);
   return { rosterDir, team: doc.team, ignored };
 };
+const rosterAtFromCwd = (dir: string) => {
+  const found = discoverTeamRoster(dir);
+  if (!found.rosterDir || !found.team) throw teamRosterNotFound(dir, found.skipped);
+  const warning = skippedTeamRosterWarning(found.rosterDir, found.skipped);
+  if (warning) console.error(warning);
+  return { rosterDir: found.rosterDir, team: found.team, ignored: found.ignored };
+};
 const trackedRosterWarning = (rosterDir: string) => cafeFileIsGitTracked(rosterDir)
   ? "warning: .cafe is tracked by git; a branch merge can rewrite this roster. Use `cafe init --gitignore`, then `git rm --cached .cafe`."
   : undefined;
@@ -2105,14 +2113,15 @@ team
 team
   .command("start")
   .argument("[members...]", "only these roster members")
-  .option("--dir <dir>", "directory holding the roster .cafe", process.cwd())
+  .option("--dir <dir>", "directory holding the roster .cafe")
   .option("--team-dir <dir>", "same as --dir (explicit roster)")
   .option("--dry-run", "print the plan")
   .option("--force", "start a headless member even if an unowned same-name agent is online")
   .action(async (names: string[], o) => {
     await ensureDaemon();
     await requireTeamSessions();
-    const { rosterDir, team: spec, ignored } = rosterAt(o.dir, o.teamDir);
+    const rosterPath = o.teamDir ?? o.dir;
+    const { rosterDir, team: spec, ignored } = rosterPath ? rosterAt(rosterPath) : rosterAtFromCwd(process.cwd());
     const trackedWarning = trackedRosterWarning(rosterDir);
     if (trackedWarning) console.error(trackedWarning);
     if (ignored.length) console.error(tuiAccessNotice(ignored));
@@ -2203,10 +2212,8 @@ team
       }
       t = matches[0];
     } else {
-      const dir = o.teamDir ?? o.dir ?? process.cwd();
-      const file = join(resolve(dir), ".cafe");
-      const spec = o.dir || o.teamDir ? rosterAt(dir).team : existsSync(file) ? readCafeFile(file).team : undefined;
-      if (!spec) throw new Error("no team roster in this directory. Use cafe team status <team> or cafe team status --all.");
+      const rosterPath = o.teamDir ?? o.dir;
+      const spec = rosterPath ? rosterAt(rosterPath).team : rosterAtFromCwd(process.cwd()).team;
       const local = (await api<{ host: string }>("/api/health")).host;
       const matchingRoster = all.filter((entry) => entry.team === spec.name && entry.channel === spec.channel);
       t = matchingRoster.find((entry) => entry.host === local) ?? matchingRoster[0];
@@ -2258,14 +2265,17 @@ team
 team
   .command("sync")
   .description("publish the roster from .cafe (full membership) without starting any process")
-  .option("--dir <dir>", "directory holding the roster .cafe", process.cwd())
+  .option("--dir <dir>", "directory holding the roster .cafe")
   .option("--team-dir <dir>", "same as --dir (explicit roster)")
   .action(async (o) => {
     await ensureDaemon();
     await requireTeamSessions();
-    const rosterDir = resolve(o.teamDir ?? o.dir);
+    let rosterDir = resolve(o.teamDir ?? o.dir ?? process.cwd());
     try {
-      const { team: spec, ignored } = rosterAt(o.dir, o.teamDir);
+      const rosterPath = o.teamDir ?? o.dir;
+      const selected = rosterPath ? rosterAt(rosterPath) : rosterAtFromCwd(process.cwd());
+      rosterDir = selected.rosterDir;
+      const { team: spec, ignored } = selected;
       const trackedWarning = trackedRosterWarning(rosterDir);
       if (trackedWarning) console.error(trackedWarning);
       if (ignored.length) console.error(tuiAccessNotice(ignored));

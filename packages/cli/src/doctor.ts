@@ -8,6 +8,7 @@ import { defaultExtensionPath, loadConfig } from "@cafe/daemon";
 import { ompExtensionState, piExtensionState } from "./extension.ts";
 import { claudeCommandState } from "./commands.ts";
 import { quoteShellArg } from "./shell.ts";
+import { discoverTeamRoster } from "./team-roster.ts";
 
 /**
  * #106: cafe dials the Root directly and ignores the system proxy (node fetch and ws do not read
@@ -76,7 +77,23 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
     } else if (id.file) checks.push({ name: "identity", level: "ok", detail: `${id.file} (${id.cafe.name}, ${id.cafe.role})` });
     else checks.push({ name: "identity", level: "warn", detail: `${opts.cwd} has no .cafe; this session is an anonymous customer`, next: "cafe init" });
   } catch (err) {
-    checks.push({ name: "identity", level: "fail", detail: (err as Error).message, next: "back up the existing .cafe and fix the reported YAML or settings in place (a value with a colon must be quoted)" });
+    const roster = discoverTeamRoster(opts.cwd);
+    if (roster.rosterDir && roster.team) {
+      const file = join(roster.rosterDir, ".cafe");
+      const fallback = roster.skipped.length ? `; ignored unreadable local roster(s): ${roster.skipped.join(" | ")}` : "";
+      checks.push({
+        name: "identity",
+        level: "warn",
+        detail: `${file} (team ${roster.team.name}, ${roster.team.members.length} members)${fallback}`,
+        next: `cafe team status --dir ${quoteShellArg(roster.rosterDir)}`,
+      });
+    } else {
+      const detail = roster.skipped.length ? roster.skipped.join("\n") : (err as Error).message;
+      const next = roster.skipped.length
+        ? `${detail}\nrepair a listed .cafe file, then run cafe team status --dir ${quoteShellArg(opts.cwd)}`
+        : "back up the existing .cafe and fix the reported YAML or settings in place (a value with a colon must be quoted)";
+      checks.push({ name: "identity", level: "fail", detail, next });
+    }
   }
 
   const userHome = opts.userHome ?? homedir();

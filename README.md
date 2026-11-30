@@ -182,7 +182,11 @@ its original directory on this Host. In a Git repository, add `.cafe` to
 `.gitignore` so branch merges do not restore an older roster; `cafe init` gives
 the command, and team start/sync warn while it is tracked. A member may launch from a separate
 worktree. Its registration updates presence while the published roster keeps
-its membership. Use `agent: pi|omp|codex|claude` for the host program.
+its membership. If `cafe team status`, `start` or `sync` runs from a member
+worktree without `--dir`, it walks upward to the nearest readable team roster;
+invalid copies are reported with their parse locations. Explicit `--dir` or
+`--team-dir` remains strict and uses only that directory. `cafe doctor` warns
+when it uses a readable parent roster. Use `agent: pi|omp|codex|claude` for the host program.
 Existing `bin: pi` and `bin: omp` entries are supported.
 
 For a TUI member, follow the launch command printed by `cafe team start`.

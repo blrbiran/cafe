@@ -50,6 +50,20 @@ function cafeAsync(h: string, addr: string, ...args: string[]): Promise<{ status
   });
 }
 
+function cafeAsyncIn(cwd: string, h: string, addr: string, ...args: string[]): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    const p = spawn(process.execPath, [BIN, ...args], {
+      cwd,
+      env: { ...process.env, CAFE_HOME: h, CAFE_DAEMON: addr, CAFE_TOKEN: "t0k" },
+    });
+    let stdout = "";
+    let stderr = "";
+    p.stdout.on("data", (d) => (stdout += d));
+    p.stderr.on("data", (d) => (stderr += d));
+    p.on("close", (status) => resolve({ status, stdout, stderr }));
+  });
+}
+
 describe("team setup guidance", () => {
   it("looks up an offline published team by name and lists published teams without a local roster", async () => {
     const d = await startDaemon("status-host", { mode: "root", noSupervisor: false });
@@ -86,6 +100,71 @@ describe("team setup guidance", () => {
     expect(selected.status, selected.stderr).toBe(0);
     expect(selected.stdout).toContain("second");
   });
+  it("uses the nearest readable parent team roster when a member copy is malformed (#239)", async () => {
+    const d = await startDaemon("roster-fallback-cli", { mode: "root", noSupervisor: false });
+    cleanup.push(d.stop);
+    const roster = home();
+    const memberDir = join(roster, "worktrees", "dev");
+    mkdirSync(memberDir, { recursive: true });
+    mkdirSync(join(roster, "worktrees", "rev"), { recursive: true });
+    mkdirSync(join(roster, "worktrees", "mon"), { recursive: true });
+    const authoritative = [
+      "name: teamlab",
+      "team:",
+      "  members:",
+      "    - { name: orch, duty: orchestrator, mode: tui, dir: . }",
+      "    - { name: dev, duty: developer, mode: tui, dir: worktrees/dev }",
+      "    - { name: rev, duty: reviewer, mode: tui, dir: worktrees/rev }",
+      "    - { name: mon, duty: monitor, mode: tui, observer: true, dir: worktrees/mon }",
+      "",
+    ].join("\n");
+    const broken = "name: stale\ndescription: Read-only: reports findings, never edits.\n";
+    writeFileSync(join(roster, ".cafe"), authoritative);
+    writeFileSync(join(memberDir, ".cafe"), broken);
+    const published = await cafeAsync(d.home, d.addr, "team", "sync", "--dir", roster);
+    expect(published.status, published.stderr).toBe(0);
+
+    const status = await cafeAsyncIn(memberDir, d.home, d.addr, "team", "status");
+    expect(status.status, status.stderr).toBe(0);
+    expect(status.stdout).toMatch(/teamlab.*0\/4 online/);
+    for (const member of ["orch", "dev", "rev", "mon"]) expect(status.stdout).toContain(member);
+
+    const sync = await cafeAsyncIn(memberDir, d.home, d.addr, "team", "sync");
+    expect(sync.status, sync.stderr).toBe(0);
+    const start = await cafeAsyncIn(memberDir, d.home, d.addr, "team", "start", "--dry-run");
+    expect(start.status, start.stderr).toBe(0);
+    expect(start.stdout).toContain("teamlab");
+
+    const doctor = await cafeAsyncIn(memberDir, d.home, d.addr, "--json", "doctor");
+    expect(doctor.status, doctor.stderr).toBe(0);
+    expect(JSON.parse(doctor.stdout).checks).toContainEqual(expect.objectContaining({
+      name: "identity", level: "warn", detail: expect.stringContaining("worktrees/dev/.cafe"), next: expect.stringContaining("cafe team status --dir"),
+    }));
+    expect(readFileSync(join(memberDir, ".cafe"), "utf8")).toBe(broken);
+
+    const explicitBad = await cafeAsyncIn(memberDir, d.home, d.addr, "team", "status", "--dir", memberDir);
+    expect(explicitBad.status).toBe(1);
+    expect(explicitBad.stderr).toContain("worktrees/dev/.cafe");
+    expect(explicitBad.stderr).toMatch(/line 2, column \d+/);
+    const explicitGood = await cafeAsyncIn(memberDir, d.home, d.addr, "team", "status", "--dir", roster);
+    expect(explicitGood.status, explicitGood.stderr).toBe(0);
+
+    const badParent = "name: broken\nteam: [\n";
+    writeFileSync(join(roster, ".cafe"), badParent);
+    const bothBad = await cafeAsyncIn(memberDir, d.home, d.addr, "team", "status");
+    expect(bothBad.status).toBe(1);
+    expect(bothBad.stderr).toContain("worktrees/dev/.cafe");
+    expect(bothBad.stderr).toContain(`${roster.split("/").at(-1)}/.cafe`);
+    expect(bothBad.stderr.match(/line \d+, column \d+/g)?.length).toBeGreaterThanOrEqual(2);
+
+    const doctorBothBad = await cafeAsyncIn(memberDir, d.home, d.addr, "--json", "doctor");
+    const identity = JSON.parse(doctorBothBad.stdout).checks.find((check: { name: string }) => check.name === "identity");
+    expect(identity.level).toBe("fail");
+    expect(identity.next).toContain("--dir");
+    expect(identity.next).toMatch(/line \d+, column \d+/);
+    expect(readFileSync(join(memberDir, ".cafe"), "utf8")).toBe(broken);
+  });
+
   it("warns when team start/sync reads a Git-tracked .cafe but stays quiet for an untracked roster", async () => {
     const d = await startDaemon("tracked-team-cli", { mode: "root", noSupervisor: false });
     cleanup.push(d.stop);

@@ -176,6 +176,8 @@ cafe team remove <team>    # 删除名册（有成员在线时拒绝）
 
 Git 仓库中的 team `.cafe` 是运行时名册。把它加入 `.gitignore`，避免合并分支时恢复旧名册；`cafe init` 会提示命令，文件仍被跟踪时 `team start/sync` 也会警告。
 
+未显式传 `--dir/--team-dir` 时，`team status/start/sync` 会从当前目录向上找最近的可读 team 名册，并报告跳过的坏副本及行列号；显式目录仍严格使用指定路径。`cafe doctor` 会提示它回退到的父目录名册。
+
 TUI 成员用 `CAFE_TEAM_MEMBER=<名字> CAFE_TEAM_DIR=<名册目录>` 启动会话来注册；
 pi/omp 里 `/cafe-team <名字>` 会列出名册并把选择记到下个会话（TUI 无法隔离
 context，所以重启会话才真正生效）。Codex TUI 用 `cafe barista run --agent codex
