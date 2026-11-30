@@ -49,6 +49,23 @@ export function TeamsPage() {
     navigate({ page: "feed", filter: "all", channel: x.channel });
     openComposer(orch?.address ?? `${x.team}@${x.host}`);
   };
+  // #252: a stale roster (old team, nobody online) had no way out of the Web UI.
+  const [removing, setRemoving] = useState(false);
+  const [removeError, setRemoveError] = useState<string>();
+  const removeTeam = async (x: TeamView) => {
+    if (!window.confirm(t.teamRemoveConfirm.replace("{team}", x.team))) return;
+    setRemoving(true);
+    setRemoveError(undefined);
+    try {
+      await api.removeTeam(x.team, x.host);
+      setTeams((prev) => prev?.filter((entry) => !(entry.team === x.team && entry.host === x.host)));
+      setSelected(undefined);
+    } catch (err) {
+      setRemoveError((err as Error).message);
+    } finally {
+      setRemoving(false);
+    }
+  };
 
   return (
     <>
@@ -130,7 +147,15 @@ export function TeamsPage() {
               <button type="button" className="btn" onClick={() => askOrchestrator(team)}>
                 {t.askOrchestrator}
               </button>
+              {team.online === 0 && (
+                <button type="button" className="btn-danger" disabled={removing} onClick={() => void removeTeam(team)}>
+                  {t.teamRemove}
+                </button>
+              )}
             </div>
+            {team.online > 0 && <p className="m-0 text-xs text-muted">{t.teamRemoveOnline}</p>}
+            {team.online === 0 && <p className="m-0 text-xs text-muted">{t.teamRemoveDesc}</p>}
+            {removeError && <p role="alert" className="m-0 text-xs text-danger">{removeError}</p>}
             <div className="well overflow-x-auto">
               <table className="w-full text-left text-sm">
                 <thead className="cap">

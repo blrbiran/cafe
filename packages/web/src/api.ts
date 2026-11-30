@@ -206,6 +206,9 @@ export const api = {
   search: (q: string, limit: number, channel?: string) => call<{ meta: ThreadMeta; hits: SearchHit[] }[]>("GET", `/api/search?q=${encodeURIComponent(q)}&limit=${limit}${channel ? `&channel=${encodeURIComponent(channel)}` : ""}`),
   /** Teams replicated to this daemon (v4-11). */
   teams: () => call<TeamView[]>("GET", "/api/teams"),
+  /** #252: tombstone a published roster on this Host (refused while a member is online). */
+  removeTeam: (team: string, host: string) =>
+    call<{ ok: true; removed: number }>("DELETE", `/api/teams?team=${encodeURIComponent(team)}&host=${encodeURIComponent(host)}`),
   /** Channel index: counts plus the teams using each channel. */
   channels: () => call<ChannelInfo[]>("GET", "/api/channels"),
   /** One channel's Threads, newest activity first (observer/Web paging). */
