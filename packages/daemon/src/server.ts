@@ -1074,14 +1074,22 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
   if (m === "DELETE" && path === "/api/teams") {
     // v4-13 (#113): remove a roster, not just its workers. Refuse while a member is online so a
     // person cannot tombstone a team that is still working.
+    // #252 review: remove only a roster this Daemon itself published. A remote roster is owned by
+    // its Host; the tombstone cannot be validated here (and could bind to the wrong record upstream).
+    // A channel narrows same-named teams on one Host; ambiguous requests are refused.
     const team = url.searchParams.get("team") ?? "";
     if (!team) throw new RpcError("bad_request", "team is required");
     const host = url.searchParams.get("host") || daemon.host;
-    const found = daemon.teams().find((t) => t.team === team && t.host === host);
-    if (!found) throw new RpcError("not_found", `no team '${team}' on ${host}`);
-    const online = found.roster.filter((m) => m.status && m.status !== "offline").map((m) => m.name);
+    if (host !== daemon.host) throw new RpcError("bad_request", `team '${team}' is published by ${host}; remove it on that Host`);
+    const channel = url.searchParams.get("channel") || undefined;
+    const matches = daemon.teams().filter((t) => t.team === team && t.host === host && !t.removed && (!channel || t.channel === channel));
+    if (!matches.length) throw new RpcError("not_found", `no team '${team}' on ${host}${channel ? ` in #${channel}` : ""}`);
+    if (!channel && matches.length > 1) {
+      throw new RpcError("bad_request", `team '${team}' on ${host} exists in several channels (${matches.map((t) => `#${t.channel}`).join(", ")}); pass channel`);
+    }
+    const online = matches.flatMap((t) => t.roster.filter((m) => m.status && m.status !== "offline").map((m) => m.name));
     if (online.length) throw new RpcError("conflict", `team ${team} on ${host} still has online member(s): ${online.join(", ")}; run \`cafe team stop\` first`);
-    const removed = daemon.removeTeam(team, host);
+    const removed = daemon.removeTeam(team, host, undefined, channel);
     return send(res, 200, { ok: true, removed });
   }
   if (path === "/api/baristas") {

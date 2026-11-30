@@ -328,6 +328,30 @@ describe("team sessions (v4-13)", () => {
     expect(saved.some((t) => t.team === "shop" && !t.removed)).toBe(false);
   });
 
+  // #252 review: removing one same-named team must not tombstone the other channel's roster, and a
+  // roster published by another Host must be refused (its owner has to remove it).
+  it("removes only the named channel's roster and refuses a remote Host", async () => {
+    const d = await startDaemon("ts9b", { mode: "root", timing: { ...FAST, graceMs: 60 } });
+    cleanup.push(d.stop);
+    d.daemon.publishRoster(d.home, TeamSpec.parse({ name: "dup", channel: "alpha", members: [{ name: "ao", duty: "orchestrator", channels: ["alpha"] }] }));
+    d.daemon.publishRoster(d.home, TeamSpec.parse({ name: "dup", channel: "beta", members: [{ name: "bo", duty: "orchestrator", channels: ["beta"] }] }));
+    const host = d.daemon.host;
+    const del = (args: string) => fetch(`http://${d.addr}/api/teams?${args}`, { method: "DELETE" });
+
+    // Without a channel two rosters match: refuse and name them.
+    const ambiguous = await del(`team=dup&host=${encodeURIComponent(host)}`);
+    expect(ambiguous.status).toBe(400);
+    expect(await ambiguous.text()).toContain("channel");
+
+    const remote = await del(`team=dup&host=elsewhere&channel=alpha`);
+    expect(remote.status).toBe(400);
+    expect(d.daemon.teams().filter((t) => t.team === "dup")).toHaveLength(2);
+
+    const one = await del(`team=dup&host=${encodeURIComponent(host)}&channel=alpha`);
+    expect(one.status, await one.text()).toBe(200);
+    expect(d.daemon.teams().filter((t) => t.team === "dup").map((t) => t.channel)).toEqual(["beta"]);
+  });
+
   it("records a late front-door report on the original human Order exactly once", async () => {
     const d = await startDaemon("report", { mode: "root" });
     cleanup.push(d.stop);

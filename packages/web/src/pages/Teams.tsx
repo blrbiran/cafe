@@ -13,6 +13,7 @@ export function TeamsPage() {
   const connected = useStore((s) => s.connected);
   const threads = useStore((s) => s.threads);
   const channels = useStore((s) => s.channels);
+  const host = useStore((s) => s.host);
   const [teams, setTeams] = useState<TeamView[]>();
   const [unavailable, setUnavailable] = useState(false);
   // #141: a roster changes with the registry, not with an unrelated conversation. Depending on
@@ -30,7 +31,7 @@ export function TeamsPage() {
     };
   }, [registryVersion, connected]);
 
-  const team = teams?.find((x) => `${x.host}/${x.team}` === selected);
+  const team = teams?.find((x) => `${x.host}/${x.team}/${x.channel}` === selected);
 
   useEffect(() => {
     if (!team) return;
@@ -57,8 +58,8 @@ export function TeamsPage() {
     setRemoving(true);
     setRemoveError(undefined);
     try {
-      await api.removeTeam(x.team, x.host);
-      setTeams((prev) => prev?.filter((entry) => !(entry.team === x.team && entry.host === x.host)));
+      await api.removeTeam(x.team, x.host, x.channel);
+      setTeams((prev) => prev?.filter((entry) => !(entry.team === x.team && entry.host === x.host && entry.channel === x.channel)));
       setSelected(undefined);
     } catch (err) {
       setRemoveError((err as Error).message);
@@ -74,7 +75,7 @@ export function TeamsPage() {
       {!teams && <div className="hint">{t.loading}</div>}
       <div className="grid gap-3 [grid-template-columns:repeat(auto-fill,minmax(270px,1fr))]">
         {teams?.map((x) => {
-          const key = `${x.host}/${x.team}`;
+          const key = `${x.host}/${x.team}/${x.channel}`;
           return (
             <button
               key={key}
@@ -147,14 +148,15 @@ export function TeamsPage() {
               <button type="button" className="btn" onClick={() => askOrchestrator(team)}>
                 {t.askOrchestrator}
               </button>
-              {team.online === 0 && (
+              {team.online === 0 && team.host === host && (
                 <button type="button" className="btn-danger" disabled={removing} onClick={() => void removeTeam(team)}>
                   {t.teamRemove}
                 </button>
               )}
             </div>
-            {team.online > 0 && <p className="m-0 text-xs text-muted">{t.teamRemoveOnline}</p>}
-            {team.online === 0 && <p className="m-0 text-xs text-muted">{t.teamRemoveDesc}</p>}
+            {team.host !== host && <p className="m-0 text-xs text-muted">{t.teamRemoveRemote}</p>}
+            {team.host === host && team.online > 0 && <p className="m-0 text-xs text-muted">{t.teamRemoveOnline}</p>}
+            {team.host === host && team.online === 0 && <p className="m-0 text-xs text-muted">{t.teamRemoveDesc}</p>}
             {removeError && <p role="alert" className="m-0 text-xs text-danger">{removeError}</p>}
             <div className="well overflow-x-auto">
               <table className="w-full text-left text-sm">

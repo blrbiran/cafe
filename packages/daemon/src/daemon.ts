@@ -2502,10 +2502,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /** Remove a roster everywhere the network remembers it (v4-13, #113). Returns how many records were tombstoned. */
-  removeTeam(teamName: string, host: string = this.host, from?: Peer): number {
+  removeTeam(teamName: string, host: string = this.host, from?: Peer, channel?: string): number {
     let removed = 0;
     for (const [key, t] of [...this.teamRecords]) {
       if (t.host !== host || t.team !== teamName || t.removed) continue;
+      // #252 review: same-named teams on one Host may differ by channel. A caller that names one
+      // channel removes only that roster; without a channel every matching roster is removed.
+      if (channel !== undefined && t.channel !== channel) continue;
       this.storeTeam({ ...t, members: [], removed: true, revision: Math.max(Date.now(), (t.revision ?? 0) + 1) }, from);
       if (this.teamRecords.get(key)?.removed) removed++;
       // A child cannot broadcast to the network; the Root stores the tombstone and re-broadcasts it.
@@ -2520,6 +2523,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     let released = false;
     for (const [key, dir] of Object.entries(owners)) {
       if (!key.startsWith(`${host}/${teamName}/`)) continue;
+      if (channel !== undefined && key !== `${host}/${teamName}/${channel}`) continue;
       delete owners[key];
       released = true;
     }
