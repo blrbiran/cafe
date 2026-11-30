@@ -119,7 +119,7 @@ describe("read-only worker launch", () => {
 
   it("builds the OMP allowlist and disables extension discovery", () => {
     expect(readonlyToolArgs("omp", "/cafe/ext.ts")).toEqual([
-      "--tools", "read,grep,glob,cafe_ask,cafe_agents,cafe_reply,cafe_decline",
+      "--tools", "read,grep,glob,report_issue,cafe_ask,cafe_agents,cafe_reply,cafe_decline",
       "--no-extensions", "-e", "/cafe/ext.ts",
     ]);
   });
@@ -155,7 +155,7 @@ describe("read-only worker launch", () => {
     const argvs = readFileSync(argsFile, "utf8").trim().split("\n").map((line) => JSON.parse(line) as string[]);
     expect(argvs.filter((a) => a.includes("--tools")).every((a) => a.includes("-e") && a.includes(extension))).toBe(true);
     expect(argvs.some((a) => a[a.indexOf("--tools") + 1] === "read,grep,find,ls,cafe_ask,cafe_agents,cafe_reply,cafe_decline" && a.includes("--no-mcp") && a.includes("--no-extensions"))).toBe(true);
-    expect(argvs.some((a) => a[a.indexOf("--tools") + 1] === "read,grep,glob,cafe_ask,cafe_agents,cafe_reply,cafe_decline" && !a.includes("--no-mcp") && a.includes("--no-extensions"))).toBe(true);
+    expect(argvs.some((a) => a[a.indexOf("--tools") + 1] === "read,grep,glob,report_issue,cafe_ask,cafe_agents,cafe_reply,cafe_decline" && !a.includes("--no-mcp") && a.includes("--no-extensions"))).toBe(true);
     expect(argvs.filter((a) => !a.includes("--tools"))).toHaveLength(2);
   });
 

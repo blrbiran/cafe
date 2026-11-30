@@ -115,11 +115,18 @@ describe("read-only runtime probe", () => {
     expect(await probeReadonlyRuntime(runtime("leak-future-pi", "1.7.0"), "pi", extension, { home, probeScript: PROBE, deadlineMs: 1500 }))
       .toMatchObject({ supported: false, code: "tool_leak" });
     rmSync(join(root, "leak-marker"));
-    // A clean isolation that is outside the tested MAJOR.MINOR is still fail-closed, and names the binary.
-    const future = await probeReadonlyRuntime(runtime("future-pi", "1.7.0"), "pi", extension, { home, probeScript: PROBE, deadlineMs: 1500 });
+    // #230: a different MAJOR is fail-closed even when isolation passes (a new major may ship a
+    // write tool the probe cannot see), and the reason names the binary and the tested major.
+    const future = await probeReadonlyRuntime(runtime("future-pi", "2.0.0"), "pi", extension, { home, probeScript: PROBE, deadlineMs: 1500 });
     expect(future).toMatchObject({ supported: false, code: "unsupported_runtime" });
     expect(future.binary).toContain("future-pi/pi");
     expect(future.reason).toContain("future-pi/pi");
+    // #230: a bump within the tested major (pi 1.6 → 1.7, omp 19.0 → 19.1) passes — the isolation
+    // probe already proved the tool surface, so only a new major stays fail-closed.
+    expect(await probeReadonlyRuntime(runtime("minor-pi", "1.6.9"), "pi", extension, { home, probeScript: PROBE, deadlineMs: 1500 }))
+      .toMatchObject({ supported: true, protocol: 1 });
+    expect(await probeReadonlyRuntime(runtime("minor-pi", "1.7.0"), "pi", extension, { home, probeScript: PROBE, deadlineMs: 1500 }))
+      .toMatchObject({ supported: true, protocol: 1 });
     expect(await probeReadonlyRuntime(runtime("silent-pi", "1.6.0", { silent: true }), "pi", extension, { home, probeScript: PROBE, deadlineMs: 600 }))
       .toMatchObject({ supported: false, code: "probe_timeout" });
     expect(await probeReadonlyRuntime(runtime("broken-pi", "1.6.0", { broken: true }), "pi", extension, { home, probeScript: PROBE, deadlineMs: 1500 }))
