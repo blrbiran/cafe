@@ -210,8 +210,11 @@ describe("explicit escalation (v4-11)", () => {
     await expect(namesake.client.report({ threadId: parent.threadId, orderId: parent.orderId, text: "wrong reporter" })).rejects.toMatchObject({ code: "not_a_target" });
     await client.report({ threadId: parent.threadId, orderId: parent.orderId, text: "Parser checked with old syntax." });
     await client.report({ threadId: parent.threadId, orderId: parent.orderId, text: "Parser checked with old syntax." });
-    expect(await restored.daemon.orderResult(parent.threadId, parent.orderId)).toEqual({
-      taskStatus: "done", reports: [{ agentId: worker.agentId, text: "Parser checked with old syntax." }],
+    expect(await restored.daemon.orderResult(parent.threadId, parent.orderId)).toMatchObject({
+      taskStatus: "done",
+      finalReplyAt: expect.any(Number),
+      replies: [{ agentId: worker.agentId, text: "done", final: true }],
+      reports: [{ agentId: worker.agentId, text: "Parser checked with old syntax." }],
     });
   });
 

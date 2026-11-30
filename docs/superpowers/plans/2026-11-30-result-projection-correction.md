@@ -132,6 +132,7 @@ git commit -m "fix(daemon): backfill historical final replies"
 - Modify: `packages/cli/src/main.ts`
 - Test: `tests/cli.test.ts`
 - Test: `tests/result-closure.test.ts`
+- Test: `tests/escalate.test.ts`
 
 **Interfaces:**
 - Extends: `Daemon.orderResult(threadId, orderId)` and `GET /api/threads/:id/result?orderId=...` with that Order's final replies, while preserving `taskStatus` and `reports`.
@@ -156,12 +157,12 @@ Add the `--order <orderId>` option to the thread command. Reuse `/api/threads/:i
 
 - [x] **Step 5: Run focused CLI and result tests**
 
-Run: `npm test -- tests/cli.test.ts tests/result-closure.test.ts tests/result-exit.test.ts`
+Run: `npm test -- tests/cli.test.ts tests/result-closure.test.ts tests/result-exit.test.ts tests/escalate.test.ts`
 Expected: all tests pass and historical Order output is independent of the latest turn.
 
 - [x] **Step 6: Commit exact-Order CLI results**
 
 ```bash
-git add packages/daemon/src/daemon.ts packages/cli/src/main.ts tests/cli.test.ts tests/result-closure.test.ts
+git add packages/daemon/src/daemon.ts packages/cli/src/main.ts tests/cli.test.ts tests/result-closure.test.ts tests/escalate.test.ts docs/superpowers/plans/2026-11-30-result-projection-correction.md
 git commit -m "feat(cli): show exact thread order results"
 ```
