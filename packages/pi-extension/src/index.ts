@@ -363,24 +363,28 @@ export default function cafe(pi: ExtensionAPI) {
       asked.delete(env.threadId);
       return;
     }
-    // A terminal event flushes the buffer immediately; otherwise hold interim replies for one window.
-    if (entry.timer) clearTimeout(entry.timer);
-    entry.timer = undefined;
-    const pending = entry.pending ?? [];
-    entry.pending = [];
+    // A terminal event flushes (or cancels) the buffer; metadata-only events leave its timer untouched.
     if (env.event.type === "order.cancelled") {
+      if (entry.timer) clearTimeout(entry.timer);
+      entry.timer = undefined;
+      entry.pending = [];
       asked.delete(env.threadId);
       return;
     }
     if (closed) {
+      if (entry.timer) clearTimeout(entry.timer);
+      entry.timer = undefined;
+      const pending = entry.pending ?? [];
+      entry.pending = [];
       sendReply(env.threadId, env.orderId, [...pending, ...(text ? [text] : [])], pending.length > 0, env.event.type);
       asked.delete(env.threadId);
       return;
     }
     if (!text) return;
-    // #152: a final reply joins the same window. If more finals arrive in the window, the whole
-    // batch wakes one turn instead of one per target; the first final still goes out after a single
-    // short window, so a lone answer is not delayed noticeably.
+    // A text event replaces the timer with a fresh coalescing window, keeping any prior reply text.
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.timer = undefined;
+    const pending = entry.pending ?? [];
     entry.pending = [...pending, text];
     entry.lastEvent = env.event.type;
     entry.timer = setTimeout(() => {

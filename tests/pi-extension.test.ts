@@ -367,6 +367,30 @@ describe("pi extension", () => {
     expect(wakes[0]?.message.content).toContain("gamma done");
   });
 
+  it("keeps an earlier final reply when another target acks during the coalescing window (#238)", async () => {
+    const { pi, root } = await setup();
+    const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    const alpha = await barista(root.addr, identity("alpha"), async (h) => {
+      await h.ack();
+      await delay(50);
+      await h.reply("ALPHA-ANSWER");
+    });
+    cleanup.push(() => alpha.client.close());
+    const bravo = await barista(root.addr, identity("bravo"), async (h) => {
+      await delay(150);
+      await h.ack();
+      await delay(500);
+      await h.reply("BRAVO-ANSWER");
+    });
+    cleanup.push(() => bravo.client.close());
+
+    await pi.tools.get("cafe_ask").execute("b238", { body: "check both results", broadcast: true });
+    await waitFor(() => pi.sent.some((sent) => sent.message.customType === "cafe-reply" && sent.message.details?.event === "order.closed"));
+    const delivered = pi.sent.filter((sent) => sent.message.customType === "cafe-reply").map((sent) => String(sent.message.content)).join("\n");
+    expect(delivered).toContain("ALPHA-ANSWER");
+    expect(delivered).toContain("BRAVO-ANSWER");
+  });
+
   it("links an explicit delegation to the incoming Order's Thread", async () => {
     const { pi, c, root } = await setup();
     let delivered: Parameters<typeof orderPrompt>[0] | undefined;
