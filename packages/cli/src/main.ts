@@ -28,7 +28,7 @@ import { PRESETS, presetCommand, serve } from "./serve.ts";
 import { BRIDGED_AGENTS, runBridge, type AgentKind } from "./bridge/barista.ts";
 import { runSessionHost, type HostMessage } from "./bridge/session-host.ts";
 import { CodexTuiEngine } from "./bridge/codex-tui.ts";
-import { runInit } from "./init.ts";
+import { cafeFileIsGitTracked, runInit } from "./init.ts";
 import { extensionFreshness, extensionPackageDir, installPiExtension, ompExtensionCommand, ompExtensionState, piExtensionState, removePiExtension, summarizeProcessError } from "./extension.ts";
 import { runDoctor } from "./doctor.ts";
 import { claudeCommandPath, claudeCommandState, commandsStatus, installClaudeCommand, uninstallClaudeCommand } from "./commands.ts";
@@ -2046,6 +2046,9 @@ const rosterAt = (dir: string, teamDir?: string) => {
   if (!doc.team) throw new Error(`${file} has no team block; add one (see README)`);
   return { rosterDir, team: doc.team, ignored };
 };
+const trackedRosterWarning = (rosterDir: string) => cafeFileIsGitTracked(rosterDir)
+  ? "warning: .cafe is tracked by git; a branch merge can rewrite this roster. Use `cafe init --gitignore`, then `git rm --cached .cafe`."
+  : undefined;
 
 const team = program.command("team").description("agent teams declared in .cafe (v4-11)");
 team
@@ -2110,6 +2113,8 @@ team
     await ensureDaemon();
     await requireTeamSessions();
     const { rosterDir, team: spec, ignored } = rosterAt(o.dir, o.teamDir);
+    const trackedWarning = trackedRosterWarning(rosterDir);
+    if (trackedWarning) console.error(trackedWarning);
     if (ignored.length) console.error(tuiAccessNotice(ignored));
     const unknown = names.filter((n) => !spec.members.some((m) => m.name === n));
     if (unknown.length) throw new Error(`unknown member(s): ${unknown.join(", ")}; roster: ${spec.members.map((m) => m.name).join(", ")}`);
@@ -2261,6 +2266,8 @@ team
     const rosterDir = resolve(o.teamDir ?? o.dir);
     try {
       const { team: spec, ignored } = rosterAt(o.dir, o.teamDir);
+      const trackedWarning = trackedRosterWarning(rosterDir);
+      if (trackedWarning) console.error(trackedWarning);
       if (ignored.length) console.error(tuiAccessNotice(ignored));
       const result = await api("/api/baristas", { method: "POST", body: JSON.stringify({ dir: rosterDir, team: spec, sync: true }) }) as { publishPending?: boolean };
       out(`roster ${spec.name} (#${spec.channel}) synced locally${result.publishPending ? "; Root publication pending" : ""} from ${rosterDir}`, result);

@@ -54,6 +54,7 @@ concurrency: 1       # headless worker 进程数
 - 没有 `.cafe` 时：Customer（CLI、MCP、Claude Code / Codex）以目录名匿名工作；Barista（`serve`、`barista start`）需要显式身份，会提示 `cafe init`。
 - 目录名也叫 `.cafe` 的是 cafe 的数据目录（`~/.cafe`），不会被当成身份文件；`cafe init` 也不会覆盖它。
 - `.cafe` 解析失败时会指出文件路径、缺失字段和最小模板，而不是裸 `EISDIR` / ZodError。
+- Git 仓库里的 team `.cafe` 是运行时名册，内容会独立于分支合并变化。`cafe init` 会提示忽略它；运行 `cafe init --gitignore` 才会写入忽略规则。若名册仍被 Git 跟踪，`cafe team start` 和 `sync` 会警告。已有跟踪文件时，添加忽略规则后运行 `git rm --cached .cafe`，停止合并旧副本；工作区文件会保留。
 
 改名和别名（不影响路由键和历史；见 [ADR-0007](docs/adr/0007-display-names-and-aliases.md)）：
 
@@ -172,6 +173,8 @@ cafe team context <成员>   # 打印成员注册时收到的 playbook
 cafe team stop             # 停掉被托管的成员；你的 TUI 会话不受影响
 cafe team remove <team>    # 删除名册（有成员在线时拒绝）
 ```
+
+Git 仓库中的 team `.cafe` 是运行时名册。把它加入 `.gitignore`，避免合并分支时恢复旧名册；`cafe init` 会提示命令，文件仍被跟踪时 `team start/sync` 也会警告。
 
 TUI 成员用 `CAFE_TEAM_MEMBER=<名字> CAFE_TEAM_DIR=<名册目录>` 启动会话来注册；
 pi/omp 里 `/cafe-team <名字>` 会列出名册并把选择记到下个会话（TUI 无法隔离

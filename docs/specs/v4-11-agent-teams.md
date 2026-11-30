@@ -104,6 +104,8 @@ CafeFile.team?: TeamSpec
 
 Validation (at `.cafe` parse time; messages name the offending line/value):
 
+The team `.cafe` is the live roster, not a branch-owned source snapshot. In a Git worktree, `cafe init` advises ignoring it; `cafe init --gitignore` is the explicit action that adds the rule. `cafe team start` and `cafe team sync` warn while the roster is tracked. To stop merging an already tracked copy, add the ignore rule and use `git rm --cached .cafe`; this keeps the working file.
+
 - member `name` unique within the team, `[a-zA-Z0-9_.-]+`.
 - `duty` a non-empty string ≤64 chars; free-form.
 - `dir` resolves against the directory holding `.cafe`; default `.`. It need not

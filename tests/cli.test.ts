@@ -86,6 +86,29 @@ describe("team setup guidance", () => {
     expect(selected.status, selected.stderr).toBe(0);
     expect(selected.stdout).toContain("second");
   });
+  it("warns when team start/sync reads a Git-tracked .cafe but stays quiet for an untracked roster", async () => {
+    const d = await startDaemon("tracked-team-cli", { mode: "root", noSupervisor: false });
+    cleanup.push(d.stop);
+    const tracked = home();
+    writeFileSync(join(tracked, ".cafe"), "name: tracked\nteam:\n  members:\n    - { name: lead, duty: orchestrator, mode: tui, dir: . }\n");
+    expect(spawnSync("git", ["-C", tracked, "init", "-q"], { encoding: "utf8" }).status).toBe(0);
+    expect(spawnSync("git", ["-C", tracked, "add", ".cafe"], { encoding: "utf8" }).status).toBe(0);
+
+    const start = await cafeAsync(d.home, d.addr, "team", "start", "--dir", tracked);
+    expect(start.status, start.stderr).toBe(0);
+    expect(start.stderr).toMatch(/\.cafe is tracked by git/i);
+    const sync = await cafeAsync(d.home, d.addr, "team", "sync", "--dir", tracked);
+    expect(sync.status, sync.stderr).toBe(0);
+    expect(sync.stderr).toMatch(/\.cafe is tracked by git/i);
+
+    const untracked = home();
+    writeFileSync(join(untracked, ".cafe"), "name: untracked\nteam:\n  members:\n    - { name: lead, duty: orchestrator, mode: tui, dir: . }\n");
+    expect(spawnSync("git", ["-C", untracked, "init", "-q"], { encoding: "utf8" }).status).toBe(0);
+    const quiet = await cafeAsync(d.home, d.addr, "team", "sync", "--dir", untracked);
+    expect(quiet.status, quiet.stderr).toBe(0);
+    expect(quiet.stderr).not.toMatch(/\.cafe is tracked by git/i);
+  });
+
   it("prints a complete omp launch command for a TUI member", async () => {
     const d = await startDaemon("tui-guide", { mode: "root", noSupervisor: false });
     cleanup.push(d.stop);

@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -114,6 +114,28 @@ describe("cafe init", () => {
     const r = cafe(dir, "init", "--yes", "--force");
     expect(r.status).toBe(1);
     expect(r.stderr).toMatch(/directory/);
+  });
+
+  it("hints that a new Git roster should be ignored without changing .gitignore by default (#191)", () => {
+    const dir = temp();
+    const git = (...args: string[]) => spawnSync("git", ["-C", dir, ...args], { encoding: "utf8" });
+    expect(git("init", "-q").status).toBe(0);
+    const result = cafe(dir, "init", "--yes");
+    expect(result.status).toBe(0);
+    expect(result.stdout).toMatch(/runtime roster.*\.gitignore/i);
+    expect(result.stdout).toContain("cafe init --gitignore");
+    expect(existsSync(join(dir, ".gitignore"))).toBe(false);
+    expect(git("status", "--short", "--", ".cafe").stdout.trim()).toBe("?? .cafe");
+  });
+
+  it("honors --gitignore for a newly generated .cafe", () => {
+    const dir = temp();
+    const git = (...args: string[]) => spawnSync("git", ["-C", dir, ...args], { encoding: "utf8" });
+    expect(git("init", "-q").status).toBe(0);
+    const result = cafe(dir, "init", "--yes", "--gitignore");
+    expect(result.status).toBe(0);
+    expect(readFileSync(join(dir, ".gitignore"), "utf8")).toContain(".cafe");
+    expect(git("check-ignore", ".cafe").status).toBe(0);
   });
 
   it("rejects an invalid name before writing", () => {

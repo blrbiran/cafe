@@ -55,6 +55,14 @@ export function cafeFileIsGitTracked(dir: string): boolean {
   return probe.status === 0;
 }
 
+function isGitWorktree(dir: string): boolean {
+  return spawnSync("git", ["-C", dir, "rev-parse", "--is-inside-work-tree"], { encoding: "utf8", timeout: 5000 }).status === 0;
+}
+
+function cafeFileIsIgnored(dir: string): boolean {
+  return spawnSync("git", ["-C", dir, "check-ignore", "--quiet", "--", CAFE_FILE_NAME], { encoding: "utf8", timeout: 5000 }).status === 0;
+}
+
 /** Append `.cafe` to the directory's .gitignore unless it is already there. */
 function addToGitignore(dir: string): string | undefined {
   const file = join(dir, ".gitignore");
@@ -193,7 +201,8 @@ concurrency: ${id.concurrency}
   }
 
   const gitTracked = cafeFileIsGitTracked(dir);
-  const gitignoreFile = gitTracked && opts.gitignore ? addToGitignore(dir) : undefined;
+  const gitRepo = isGitWorktree(dir);
+  const gitignoreFile = gitRepo && opts.gitignore ? addToGitignore(dir) : undefined;
   const next =
     id.role === "barista"
       ? [`cafe barista start --dir ${dir}`, `pi -e "$(cafe pi-extension-path)"`, `cafe daemon status`]
@@ -202,6 +211,10 @@ concurrency: ${id.concurrency}
     next.push(gitignoreFile
       ? `committed .cafe is still tracked; run \`git rm --cached ${CAFE_FILE_NAME}\` to stop branch merges rewriting this roster`
       : `this .cafe is tracked by git; merging branches can rewrite it. Run \`cafe init --gitignore\` to add it to .gitignore`);
+  } else if (gitignoreFile) {
+    next.push(`added ${CAFE_FILE_NAME} to ${gitignoreFile} as requested`);
+  } else if (gitRepo && !cafeFileIsIgnored(dir)) {
+    next.push(`this .cafe can hold a runtime roster; add it to .gitignore to avoid branch merges rewriting the team. Run \`cafe init --gitignore\` to add it now`);
   }
   return { file, identity: id, next, ...(backupFile ? { backupFile } : {}), ...(gitTracked ? { gitTracked } : {}), ...(gitignoreFile ? { gitignoreFile } : {}) };
 }

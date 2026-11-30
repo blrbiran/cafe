@@ -56,6 +56,7 @@ concurrency: 1       # headless worker processes
 - Without a `.cafe`: Customers (CLI, MCP, Claude Code / Codex) work anonymously under the directory name; Baristas (`serve`, `barista start`) need an explicit identity and are pointed at `cafe init`.
 - A directory named `.cafe` is cafe's data directory (`~/.cafe`), not an identity file; `cafe init` will not overwrite it.
 - A broken `.cafe` reports the file path, the missing field and a minimal template instead of a raw `EISDIR` / ZodError.
+- In a Git repository, a team `.cafe` is a runtime roster that can change outside a branch merge. `cafe init` prompts you to ignore it; use `cafe init --gitignore` to write the ignore entry. `cafe team start` and `sync` warn if the roster is tracked. For an already tracked roster, add the ignore entry and run `git rm --cached .cafe` to stop merging stale copies; this keeps the working file.
 
 Renaming and aliases (routing keys and history are untouched; see [ADR-0007](docs/adr/0007-display-names-and-aliases.md)):
 
@@ -177,7 +178,9 @@ cafe team remove <team>    # remove the roster (refuses while a member is online
 ```
 
 `cafe team start` and `cafe team sync` publish the authoritative roster from
-its original directory on this Host. A member may launch from a separate
+its original directory on this Host. In a Git repository, add `.cafe` to
+`.gitignore` so branch merges do not restore an older roster; `cafe init` gives
+the command, and team start/sync warn while it is tracked. A member may launch from a separate
 worktree. Its registration updates presence while the published roster keeps
 its membership. Use `agent: pi|omp|codex|claude` for the host program.
 Existing `bin: pi` and `bin: omp` entries are supported.
