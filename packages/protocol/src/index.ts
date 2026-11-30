@@ -782,6 +782,12 @@ export const ChannelDigest = z.object({
       declined: z.number().int().default(0),
       closedAt: z.number().optional(),
       parentThreadId: z.string().optional(),
+      /** #123: the latest reply, so an observer can tell a real answer from a silent close. */
+      lastReplier: z.string().optional(),
+      lastReplyAt: z.number().optional(),
+      /** Clipped to 200 chars; null means the reply was longer. */
+      lastReplyText: z.string().optional(),
+      lastReplyTruncated: z.boolean().optional(),
     }),
   ),
   omitted: z.number().int().default(0),

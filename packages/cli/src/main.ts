@@ -1568,7 +1568,6 @@ program
         out(`already enrolled with Root ${discovered.rootHostId}; saved root ${clean} and the new token; restart required: cafe daemon restart`, { mode: "daemon", root: clean, restartRequired: true, rootHostId: discovered.rootHostId, ...(pin ? { caFingerprint: pin } : {}) });
         return;
       }
-      if (!enrolledRoot) throw new Error("this Host has not enrolled with this Root yet; run `cafe host invite` on the Root and pass the one-use code with --invite");
       const previousPin = pin ?? (config.mode === "daemon" && config.root ? config.security.tls.caFingerprint : undefined);
       if (previousPin && fingerprint !== normalizeFingerprint(previousPin)) throw new Error(`CA fingerprint mismatch: expected ${previousPin}, got ${fingerprint}`);
       if (config.mode === "daemon" && config.root && config.security.tls.rootHostId && config.security.tls.rootHostId !== discovered.rootHostId) {
