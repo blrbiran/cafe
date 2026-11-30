@@ -241,3 +241,30 @@ describe("channel outcomes", () => {
     expect(store.channelOutcomes().get("ops")).toEqual({ done: 1, failed: 1, cancelled: 0, open: 1 });
   });
 });
+
+describe("clarification answerability (#244)", () => {
+  const clarify = (overrides: Partial<ThreadMeta> = {}): ThreadMeta =>
+    parent({ status: "done", replies: [], targets: [], clarification: { orderId: "q", question: "1024 or 1000?" }, ...overrides });
+
+  it("keeps an answerable clarification in progress", () => {
+    expect(bucketOf(clarify({ clarification: { orderId: "q", question: "?", state: "awaiting" } }))).toBe("active");
+  });
+
+  it("treats a missing state as an older daemon and keeps today's behaviour", () => {
+    expect(bucketOf(clarify())).toBe("active");
+  });
+
+  it("moves an expired clarification out of In progress", () => {
+    const meta = clarify({ clarification: { orderId: "q", question: "?", state: "expired" } });
+    expect(bucketOf(meta)).toBe("expired");
+    expect(outcome(dictFor("en"), meta, {}, undefined, 10)).toEqual({
+      tone: "warn",
+      text: dictFor("en").clarificationExpired,
+    });
+  });
+
+  it("leaves an answered clarification (turns > 1) unaffected", () => {
+    const meta = clarify({ turns: 2, clarification: { orderId: "q", question: "?", state: "accepted" }, replies: [{ agentId: "lead", address: "lead@solo", text: "1024", at: 3 }] });
+    expect(bucketOf(meta)).toBe("answered");
+  });
+});

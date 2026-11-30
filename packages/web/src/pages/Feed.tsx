@@ -36,6 +36,7 @@ export function FeedPage({ filter, channel }: { filter: Filter; channel: string 
     ["answered", t.fAnswered],
     ["unanswered", t.fUnanswered],
     ["needs_report", t.fNeedsReport],
+    ["expired", t.fExpired],
   ];
 
   return (

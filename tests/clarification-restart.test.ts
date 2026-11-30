@@ -63,3 +63,89 @@ async function ownerHeader(home: string): Promise<Record<string, string>> {
   const file = join(home, "order-owner.key");
   return existsSync(file) ? { "x-cafe-order-owner": readFileSync(file, "utf8").trim() } : {};
 }
+describe("a clarification is answerable without protected assignment evidence (#244)", () => {
+  it("accepts the answer for a legacy journal whose delivery predates protected identity", async () => {
+    // The observed case (#244): the clarification was written on 2026-11-27, before
+    // `order.delivered { protectedIdentity: true }` existed (added 2026-11-28). Requiring ONLY
+    // protected evidence made that clarification permanently unanswerable. The plain delivery to
+    // the same asker still resolves, so the answer goes through.
+    const d = await startDaemon("clarify-noproof", { config: { mode: "root", security: { mode: "tls", tls: { port: 0 } } } });
+    cleanup.push(d.stop);
+    const spec = TeamSpec.parse({ name: "lab", channel: "lab", members: [{ name: "dev", duty: "developer", dir: ".", mode: "headless" }] });
+    d.daemon.publishRoster(d.home, spec);
+    let member!: Awaited<ReturnType<typeof barista>>;
+    member = await barista(d.addr, identity("dev", { team: "lab", teamChannel: "lab", member: "dev", duty: "developer", cwd: d.home, channels: ["lab"] }), async (h) => {
+      await h.ack();
+      await member.client.ask({ body: "which syntax?", escalate: true, parentOrderId: h.order.orderId, parentThreadId: h.order.threadId });
+    });
+    cleanup.push(() => member.client.close());
+
+    const ownerFile = join(d.home, "order-owner.key");
+    if (!existsSync(ownerFile)) writeFileSync(ownerFile, randomBytes(32).toString("hex"), { mode: 0o600 });
+    const owner = readFileSync(ownerFile, "utf8").trim();
+    const ask = await fetch(`http://${d.addr}/api/orders`, {
+      method: "POST", headers: { "content-type": "application/json", "x-cafe-order-owner": owner },
+      body: JSON.stringify({ body: "check the parser", to: "dev" }),
+    });
+    const parent = await ask.json() as { threadId: string; orderId: string };
+    type Child = { threadId: string; clarification?: { orderId: string; state?: string }; turns: number };
+    const children = async () => (await (await fetch(`http://${d.addr}/api/threads?parent=${parent.threadId}`)).json()) as Child[];
+    await waitFor(async () => (await children()).some((c) => c.clarification), 6000);
+    const clarification = (await children()).find((c) => c.clarification)!;
+    expect(clarification.clarification!.state).toBe("awaiting");
+    // The observed case: rewrite the parent Thread the way a 2026-11-27 journal looks — the
+    // delivery exists but predates `protectedIdentity`.
+    const detail = (await (await fetch(`http://${d.addr}/api/threads/${parent.threadId}`)).json()) as { meta: { file: string } };
+    const raw = readFileSync(detail.meta.file, "utf8");
+    const legacy = raw.replaceAll(',"protectedIdentity":true', "");
+    expect(legacy).not.toBe(readFileSync(detail.meta.file, "utf8"));
+    writeFileSync(detail.meta.file, legacy);
+    // The observed case: the parent Order is already closed by the time the person answers.
+    await waitFor(async () => {
+      const t = (await (await fetch(`http://${d.addr}/api/threads/${parent.threadId}`)).json()) as { meta: { status: string } };
+      return t.meta.status === "done" || t.meta.status === "failed";
+    }, 8000);
+
+    const answer = await fetch(`http://${d.addr}/api/threads/${parent.threadId}/clarifications/${clarification.threadId}/answer`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-cafe-order-owner": owner },
+      body: JSON.stringify({ clarificationOrderId: clarification.clarification!.orderId, text: "C syntax" }),
+    });
+    expect(answer.status, await answer.clone().text()).toBe(200);
+  });
+
+  it("reports an expired clarification and explains how to retry when the asker is gone", async () => {
+    const d = await startDaemon("clarify-expired", { config: { mode: "root", security: { mode: "tls", tls: { port: 0 } } } });
+    cleanup.push(d.stop);
+    const spec = TeamSpec.parse({ name: "lab", channel: "lab", members: [{ name: "dev", duty: "developer", dir: ".", mode: "headless" }] });
+    d.daemon.publishRoster(d.home, spec);
+    let member!: Awaited<ReturnType<typeof barista>>;
+    member = await barista(d.addr, identity("dev", { team: "lab", teamChannel: "lab", member: "dev", duty: "developer", cwd: d.home, channels: ["lab"] }), async (h) => {
+      await h.ack();
+      await member.client.ask({ body: "which syntax?", escalate: true, parentOrderId: h.order.orderId, parentThreadId: h.order.threadId });
+    });
+    const ownerFile = join(d.home, "order-owner.key");
+    if (!existsSync(ownerFile)) writeFileSync(ownerFile, randomBytes(32).toString("hex"), { mode: 0o600 });
+    const owner = readFileSync(ownerFile, "utf8").trim();
+    const ask = await fetch(`http://${d.addr}/api/orders`, {
+      method: "POST", headers: { "content-type": "application/json", "x-cafe-order-owner": owner },
+      body: JSON.stringify({ body: "check the parser", to: "dev" }),
+    });
+    const parent = await ask.json() as { threadId: string };
+    type Child = { threadId: string; clarification?: { orderId: string; state?: string } };
+    const children = async () => (await (await fetch(`http://${d.addr}/api/threads?parent=${parent.threadId}`)).json()) as Child[];
+    await waitFor(async () => (await children()).some((c) => c.clarification), 6000);
+    const clarification = (await children()).find((c) => c.clarification)!;
+
+    // The asker disappears; the clarification is no longer answerable, and says so.
+    member.client.close();
+    await waitFor(async () => (await children()).find((c) => c.clarification)?.clarification?.state === "expired", 6000);
+    const answer = await fetch(`http://${d.addr}/api/threads/${parent.threadId}/clarifications/${clarification.threadId}/answer`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-cafe-order-owner": owner },
+      body: JSON.stringify({ clarificationOrderId: clarification.clarification!.orderId, text: "C syntax" }),
+    });
+    expect(answer.status).toBeGreaterThanOrEqual(400);
+    expect(JSON.stringify(await answer.json())).toContain("offline");
+  });
+});

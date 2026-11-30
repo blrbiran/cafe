@@ -473,7 +473,7 @@ function LinkedTasks({ children, meta, agents }: { children: ThreadMeta[]; meta:
           <a className="linkbtn flex flex-wrap items-baseline justify-between gap-2"
             href={hashFor({ page: "thread", threadId: child.threadId, channel: child.channel ?? meta.channel ?? "default" })}>
             <span>{child.summary}</span>
-            <span className="text-xs text-muted">{t.linkedStatus[child.status]}</span>
+            <span className="text-xs text-muted">{child.clarification?.state === "expired" ? t.clarificationExpired : t.linkedStatus[child.status]}</span>
           </a>
           {child.replies.map((reply) => (
             <p key={`${reply.agentId}-${reply.at}`} className="text-sm text-muted">
@@ -494,7 +494,10 @@ function Clarification({ parent, child }: { parent: string; child: ThreadMeta })
   const [error, setError] = useState<string>();
   const question = child.clarification!;
   const submitted = accepted || child.turns > 1;
+  // #244: an expired clarification cannot be delivered; do not offer a form that will be refused.
+  const expired = !submitted && question.state === "expired";
   const status = question.acknowledged ? t.clarificationReceived
+    : expired ? t.clarificationExpired
     : submitted && child.status === "failed" ? t.clarificationFailed
     : submitted ? t.clarificationAccepted : t.needsHuman;
   const id = `clarification-${child.threadId}`;
@@ -502,7 +505,7 @@ function Clarification({ parent, child }: { parent: string; child: ThreadMeta })
     <article className="well flex flex-col gap-2 px-3.5 py-2.5">
       <div role="status" className="text-sm font-medium">{status} · {child.from.address}</div>
       <div className="prose-text">{question.question}</div>
-      {!submitted && (
+      {!submitted && !expired && (
         <form className="flex flex-col gap-2" onSubmit={(event) => {
           event.preventDefault();
           if (!text.trim() || sending) return;

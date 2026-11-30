@@ -3457,8 +3457,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     const parent = this.linkedParent(meta);
     const digest = parent && this.store.getKv<string>(`human-owner:${parent.orderId}`);
-    if (parent?.from.host !== this.host || !digest || !key.success || ownershipDigest(key.data) !== digest ||
-      !this.wasDelivered(parent, meta.from.id, meta.from.host, true)) {
+    // #244: the owner credential is the authorization; delivery is only the link back to the asker.
+    // A delivery written before `protectedIdentity` existed (2026-11-28) carries the same proof of
+    // reachability, so accept either form. Without this, every clarification from an older journal
+    // failed `not_owner` even on the Host that asked the question.
+    const askerDelivered = !!parent && (this.wasDelivered(parent, meta.from.id, meta.from.host, true) || this.wasDelivered(parent, meta.from.id, meta.from.host));
+    if (parent?.from.host !== this.host || !digest || !key.success || ownershipDigest(key.data) !== digest || !askerDelivered) {
       throw new RpcError("not_owner", "open this conversation on its original Host with the client that asked the question");
     }
     const parentClose = this.closingEvent(parent.threadId, parent.orderId);
@@ -3478,15 +3482,27 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // requester by (team, channel, member) and answer its current instance rather than the stale one.
     const requester = this.liveRequester(meta.from);
     if (!requester) {
-      throw new RpcError("requester_offline", "the member who asked is offline; your answer has not been accepted");
+      // #244: answerability is about reaching the asker, not about the parent Order. The parent is
+      // expected to be closed already (an escalation is created after it closes), so a member that
+      // is simply offline is the only reason an answer cannot be delivered right now.
+      throw new RpcError("requester_offline", "the member who asked is offline; your answer has not been accepted. It can be answered while that member is online.");
     }
     const orderId = ulid();
     const requesterId = requester.id;
+    // #244: prefer the delivery the asker actually received. A member that registered without a
+    // durable resume proof never gets a `protectedIdentity` delivery, yet it did receive the parent
+    // Order; requiring protected evidence would make every such clarification permanently
+    // unanswerable. The owner-key gate above is what authorizes the person, so the plain delivery
+    // is enough to name the assignment this answer belongs to.
     const parentAssignmentId = this.findDelivery(parent, meta.from.id, meta.from.host, true)?.assignmentId ??
-      this.findDelivery(parent, requesterId, meta.from.host, true)?.assignmentId;
+      this.findDelivery(parent, requesterId, meta.from.host, true)?.assignmentId ??
+      this.findDelivery(parent, meta.from.id, meta.from.host)?.assignmentId ??
+      this.findDelivery(parent, requesterId, meta.from.host)?.assignmentId;
     const recipientHostId = this.assignmentTargetHostId(meta.from.host);
     if (this.tlsContext?.network && (!parentAssignmentId || !recipientHostId)) {
-      throw new RpcError("assignment_pending", "the original assignment must be available before answering this clarification");
+      // Only a TLS network needs the attestation; without the evidence the answer cannot be proven
+      // on the asker's Host, so say what to do instead of naming an internal wait.
+      throw new RpcError("clarification_expired", "this clarification can no longer be delivered to the member that asked; ask the question again in the original conversation");
     }
     const actor = { kind: "human" as const, principalId: this.store.putCallerPrincipal({ kind: "human", credentialDigest: digest, principalId: ulid() }) };
     const order: Order = {
@@ -7319,6 +7335,27 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       (child.status === "routing" || child.status === "delivering" || child.status === "working")).length;
   }
 
+  /**
+   * #244: whether a clarification can still be answered right now. Derived on every read so a
+   * member that comes back makes an `expired` clarification `awaiting` again without a repair job.
+   * Only the Host that holds the Thread can judge this (it owns the registry for local members and
+   * the roster evidence for remote ones), and a read on another Host does not fabricate a verdict.
+   */
+  private clarificationState(meta: ThreadMeta): "awaiting" | "accepted" | "expired" {
+    if (!meta.clarification) return "awaiting";
+    if (meta.turns > 1) return "accepted";
+    if (this.answeredClarification(meta)) return "accepted";
+    // The verdict is only ours to make where the asker's registry/roster evidence lives. On a Host
+    // that merely holds a replica, leave it out rather than guess `expired` from a partial view.
+    if (meta.from.host !== this.host && !this.isRoot) return "awaiting";
+    return this.liveRequester(meta.from) ? "awaiting" : "expired";
+  }
+
+  /** An answer Order is journaled for this clarification (the durable acceptance record). */
+  private answeredClarification(meta: ThreadMeta): boolean {
+    return !!this.store.findLastEvent(meta.file, ({ event }) => event.type === "order.created" && !!event.order.clarificationRecipient);
+  }
+
   /** List views need the latest outcome, not the whole reply text. */
   summaryMeta(meta: ThreadMeta): ThreadMeta {
     const all = meta.replies ?? [];
@@ -7326,6 +7363,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const clipped = kept.some((r) => String(r.text ?? "").length > 160);
     return {
       ...meta,
+      ...(meta.clarification ? { clarification: { ...meta.clarification, state: this.clarificationState(meta) } } : {}),
       replies: kept.map((r) => {
         const text = String(r.text ?? "");
         return { ...r, text: text.length > 160 ? `${text.slice(0, 159)}…` : text };

@@ -653,7 +653,18 @@ export const ThreadMeta = z.object({
   parentOrderId: z.string().optional(),
   /** Set only after the parent Human Order owner credential was verified. */
   parentOwnerVerified: z.literal(true).optional(),
-  clarification: z.object({ orderId: z.string(), question: z.string(), acknowledged: z.boolean().optional() }).optional(),
+  /**
+   * #244: a clarification's answerability, derived at read time from whether the asker still
+   * resolves to a live instance (`awaiting`), an answer is journaled (`accepted`), or neither
+   * (`expired`). It is never stored: a member that comes back flips `expired` to `awaiting`.
+   * Absent on Threads from a daemon that predates v4-16, which the client reads as today.
+   */
+  clarification: z.object({
+    orderId: z.string(),
+    question: z.string(),
+    acknowledged: z.boolean().optional(),
+    state: z.enum(["awaiting", "accepted", "expired"]).optional(),
+  }).optional(),
   from: Party,
   /** Provenance of the first question; absent on older Threads. */
   origin: OrderOrigin.optional(),

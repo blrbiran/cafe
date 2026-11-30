@@ -3,7 +3,7 @@ import type { Dict } from "./i18n.ts";
 import { isActive, nameOf, type LiveTurn } from "./store.ts";
 import type { Tone } from "./ui/tone.ts";
 
-export type Bucket = "active" | "answered" | "unanswered" | "cancelled" | "notice" | "needs_report";
+export type Bucket = "active" | "answered" | "unanswered" | "cancelled" | "notice" | "needs_report" | "expired";
 
 export function followupAnswer(meta: ThreadMeta): NonNullable<ThreadMeta["followupOutcome"]>["answer"] | undefined {
   const projection = meta.followupOutcome;
@@ -25,6 +25,11 @@ export function bucketOf(t: ThreadMeta): Bucket {
   // #237: `awaiting_report` is "delegated work finished, the front door has not reported" — it is not
   // still running, so it must not sit in the active bucket or in the "in progress" count.
   if (t.taskStatus === "awaiting_report") return "needs_report";
+  // #244: a clarification is only "waiting for you" while it can still be answered. Once its asker
+  // is gone the daemon reports `state: "expired"`, and it must leave In progress — otherwise it
+  // stays there forever (an escalation's events end when it closes). A missing `state` is an older
+  // daemon, which keeps today's behaviour.
+  if (t.clarification && t.turns === 1 && t.clarification.state === "expired") return "expired";
   if (t.taskStatus === "working" || t.taskStatus === "unknown" || isActive(t.status) || (t.clarification && t.turns === 1)) return "active";
   if (t.status === "cancelled") return "cancelled";
   // A notice is fire-and-forget: delivery is the outcome, so it is neither answered nor unanswered.
@@ -68,6 +73,8 @@ export function askerOf(
  * `live` supplies the turn start (for follow-ups) and the current targets.
  */
 export function outcome(t: Dict, meta: ThreadMeta, agents: Record<string, AgentRecord>, live: LiveTurn | undefined, now: number): { tone: Tone; text: string } {
+  // #244: an expired clarification is not waiting for the person and not running; say so plainly.
+  if (meta.clarification && meta.turns === 1 && meta.clarification.state === "expired") return { tone: "warn", text: t.clarificationExpired };
   if (meta.clarification && meta.turns === 1) return { tone: "warn", text: t.needsHuman };
   if (meta.taskStatus === "working") return { tone: "info", text: t.taskWorking };
   if (meta.taskStatus === "awaiting_report") {
@@ -100,6 +107,8 @@ export function outcome(t: Dict, meta: ThreadMeta, agents: Record<string, AgentR
       return { tone: "ok", text: t.noticeSent };
     case "needs_report":
       return { tone: "warn", text: t.taskAwaitingReportDone };
+    case "expired":
+      return { tone: "warn", text: t.clarificationExpired };
     case "unanswered":
       return meta.declines.length > 0 ? { tone: "warn", text: t.nobody(meta.declines.length) } : { tone: "danger", text: t.noAnswer };
   }
