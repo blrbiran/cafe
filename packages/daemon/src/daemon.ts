@@ -4821,6 +4821,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   readonly startedAt = Date.now();
   /** Historical finalReplyAt metadata rows repaired during this daemon's startup recovery. */
   finalReplyAtBackfilled = 0;
+  /** #154: open Threads replicated from another Host that this Daemon cannot resume (owned remotely). */
+  recoverySkippedMirrors = 0;
+  /** #154: `recover()`'s return value, kept so /api/health can show it without re-running recovery. */
+  recoveredOpenOrders = 0;
   private stats = { events: 0, appendBytes: 0, metaWrites: 0, metaBytes: 0, snapshotMs: 0, searchMs: 0 };
   private loopLagMs = 0;
   /** Cost of the last routing-hint recompute, for /api/health (#68). */
@@ -5764,7 +5768,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const created = createdEnv?.event;
       if (!createdEnv || !created || (created.type !== "order.created" && created.type !== "order.replaced")) continue;
       const order = created.order;
-      if (order.from.host !== this.host) continue;
+      // #154: this Host does not own the source Order (a replicated mirror). It cannot resume or
+      // cancel it; count it so the number is visible instead of looking like "nothing to recover".
+      if (order.from.host !== this.host) {
+        this.recoverySkippedMirrors++;
+        continue;
+      }
       this.metas.set(meta.threadId, meta);
       this.knownOrders.set(order.orderId, order);
       for (const e of events) this.seen.add(e.eventId);
@@ -5872,6 +5881,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     this.backfillFinalReplyTimestamps();
     if (n) this.log(`recovered ${n} open order(s)`);
+    if (this.recoverySkippedMirrors) this.log(`skipped ${this.recoverySkippedMirrors} open order(s) owned by another Host (mirrors cannot be resumed or cancelled here)`);
+    this.recoveredOpenOrders = n;
     return n;
   }
 

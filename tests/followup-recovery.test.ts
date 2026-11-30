@@ -349,4 +349,35 @@ describe("restart & reconnect", () => {
     expect(result.meta.status).toBe("done");
     expect(result.events.find((env) => env.event.type === "order.overridden")?.orderId).toBe("order-0000");
   });
+
+  // #154: a replicated mirror of another Host's open Order cannot be resumed or cancelled here.
+  // That used to look like "nothing to recover"; it is now counted and visible on /api/health.
+  it("counts open mirrors owned by another Host instead of silently ignoring them", async () => {
+    const home = mkdtempSync(join(tmpdir(), "cafe-recover-mirror-"));
+    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    writeFileSync(join(home, "config.yml"), stringify({ host: "solo", token: "t", port: 0, mode: "root", advertise: "127.0.0.1", security: { mode: "plaintext" } }));
+    const d = await runDaemon({ home, timing: FAST, log: () => {}, noLock: true, noSupervisor: true, webDist: join(home, "none") });
+    cleanup.push(() => d.stop());
+    const store = d.daemon.store;
+    const threadId = "mirror-thread";
+    const orderId = "mirror-order";
+    const createdAt = Date.now() - 5000;
+    const file = store.threadFile(threadId, createdAt);
+    const from = { id: "cli:remote", address: "cli@remote", host: "other-host" };
+    const order: Order = {
+      orderId, threadId, kind: "order", channel: "default", from,
+      body: "remote work", chain: [], depth: 0, createdAt, turn: 1, history: [],
+    };
+    store.putThread({
+      threadId, orderId, kind: "order", channel: "default", from, targets: ["agent:remote"], mode: "unicast",
+      status: "working", summary: order.body, summaryTurn: 1, createdAt, file, turns: 1, replies: [], declines: [],
+    });
+    store.appendEvent(file, { eventId: "mirror-created", threadId, orderId, host: "other-host", at: createdAt, event: { type: "order.created", order } });
+
+    expect(d.daemon.recover()).toBe(0);
+    expect(d.daemon.recoverySkippedMirrors).toBe(1);
+    const health = await fetch(`http://127.0.0.1:${d.server.port}/api/health`).then((response) => response.json()) as { recoverySkippedMirrors?: number; recoveredOpenOrders?: number };
+    expect(health.recoverySkippedMirrors).toBe(1);
+    expect(health.recoveredOpenOrders).toBe(0);
+  });
 });
