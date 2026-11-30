@@ -1981,6 +1981,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return { status: "ack", rosterRootId: request.rosterRootId, revision: request.revision, contentHash: request.contentHash };
   }
 
+  /** Find the nearest recorded roster owner for implicit sync when the file cannot be read. */
+  savedRosterAncestor(start: string): string | undefined {
+    const owners = this.store.getKv<Record<string, string>>("rosterOwners") ?? {};
+    const paths = new Set(Object.values(owners).map(canonicalPathOrMissing));
+    let dir = canonicalPathOrMissing(start);
+    while (!paths.has(dir)) {
+      const parent = dirname(dir);
+      if (parent === dir) return undefined;
+      dir = parent;
+    }
+    return dir;
+  }
+
   quarantineTeamRoster(rosterDir: string): string[] {
     const canonical = canonicalPathOrMissing(rosterDir);
     const owners = this.store.getKv<Record<string, string>>("rosterOwners") ?? {};
@@ -5869,15 +5882,21 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const page = this.store.terminalThreadsPage(1000, cursor);
       if (!page.length) break;
       for (const listed of page) {
-        const current = this.metas.get(listed.threadId) ?? this.store.getThread(listed.threadId) ?? listed;
-        if (current.finalReplyAt !== undefined) continue;
-        const final = this.store.readOrderEvents(current.file, current.orderId).findLast((env) => orderReplyView(env.event)?.final);
+        const cached = this.metas.get(listed.threadId);
+        const current = cached ?? listed;
+        if (current.finalReplyAt !== undefined || current.orderId !== listed.orderId) continue;
+        let final: ThreadEnvelope | undefined;
+        try {
+          final = this.store.findLastEvent(current.file, (env) =>
+            env?.orderId === current.orderId && !!env.event && orderReplyView(env.event)?.final === true);
+        } catch (error) {
+          this.log(`could not backfill final reply for ${current.threadId}: ${(error as Error).message}`);
+          continue;
+        }
         if (!final) continue;
-        const latest = this.metas.get(current.threadId) ?? this.store.getThread(current.threadId) ?? current;
-        if (latest.finalReplyAt !== undefined) continue;
-        const updated = { ...latest, finalReplyAt: final.at };
-        this.metas.set(updated.threadId, updated);
+        const updated = { ...current, finalReplyAt: final.at };
         this.writeMeta(updated);
+        if (cached) this.metas.set(updated.threadId, updated);
         this.finalReplyAtBackfilled++;
       }
       const last = page.at(-1)!;
@@ -7169,8 +7188,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // #237: `meta.finalReplyAt` describes the latest turn; this projection is about an exact
     // (possibly earlier) Order, so read that Order's own last final reply from the journal.
     const ownFinal = this.store.findLastEvent(meta.file, (env) =>
-      env.orderId === orderId && (env.event.type === "order.replied" || env.event.type === "order.final-accepted" || env.event.type === "order.overridden") &&
-      (env.event.type !== "order.replied" || (env.event.final && !env.event.auditOnly && !env.event.awaitingOwner)));
+      env.orderId === orderId && orderReplyView(env.event)?.final === true);
     return {
       ...meta,
       orderId,
@@ -7192,7 +7210,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     // `--order` / `/result?orderId=` describe that Order only; the Thread-scoped projection is for
     // list/detail of the latest turn.
-    const projected = { taskStatus: projectTaskStatus(meta, this.localTaskChildren(threadId, orderId), false) };
     const events = this.store.readOrderEvents(meta.file, orderId);
     const replies = events.flatMap(({ event, at }) => {
       const reply = orderReplyView(event);
@@ -7203,7 +7220,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const reports = events.flatMap(({ event }) =>
       event.type === "order.reported" ? [{ agentId: event.agentId, text: event.text }] : [],
     );
-    return { taskStatus: projected.taskStatus, finalReplyAt: meta.finalReplyAt ?? replies.at(-1)?.at, replies, reports };
+    const finalReplyAt = replies.at(-1)?.at ?? meta.finalReplyAt;
+    const taskStatus = projectTaskStatus({ ...meta, finalReplyAt }, this.localTaskChildren(threadId, orderId), false);
+    return { taskStatus, finalReplyAt, replies, reports };
   }
 
   async projectTaskMeta(meta: ThreadMeta, includeRemote = true): Promise<ThreadMeta> {

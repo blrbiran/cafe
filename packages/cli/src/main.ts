@@ -2270,11 +2270,13 @@ team
   .action(async (o) => {
     await ensureDaemon();
     await requireTeamSessions();
-    let rosterDir = resolve(o.teamDir ?? o.dir ?? process.cwd());
+    const rosterPath = o.teamDir ?? o.dir;
+    let rosterDir = resolve(rosterPath ?? process.cwd());
+    let safetyOnly = rosterPath === undefined;
     try {
-      const rosterPath = o.teamDir ?? o.dir;
       const selected = rosterPath ? rosterAt(rosterPath) : rosterAtFromCwd(process.cwd());
       rosterDir = selected.rosterDir;
+      safetyOnly = false;
       const { team: spec, ignored } = selected;
       const trackedWarning = trackedRosterWarning(rosterDir);
       if (trackedWarning) console.error(trackedWarning);
@@ -2283,7 +2285,7 @@ team
       out(`roster ${spec.name} (#${spec.channel}) synced locally${result.publishPending ? "; Root publication pending" : ""} from ${rosterDir}`, result);
     } catch (error) {
       // Let the Daemon safety-stop workers/TUIs even when a local roster cannot be parsed.
-      await api("/api/team-sync", { method: "POST", body: JSON.stringify({ rosterDir }) }).catch(() => undefined);
+      await api("/api/team-sync", { method: "POST", body: JSON.stringify({ rosterDir, ...(safetyOnly ? { discoverInvalidOwner: true } : {}) }) }).catch(() => undefined);
       throw error;
     }
   });

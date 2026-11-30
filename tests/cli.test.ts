@@ -1,9 +1,9 @@
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { parse, stringify } from "yaml";
 import { formatApiError } from "../packages/cli/src/errors.ts";
 import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
@@ -156,6 +156,15 @@ describe("team setup guidance", () => {
     expect(bothBad.stderr).toContain("worktrees/dev/.cafe");
     expect(bothBad.stderr).toContain(`${roster.split("/").at(-1)}/.cafe`);
     expect(bothBad.stderr.match(/line \d+, column \d+/g)?.length).toBeGreaterThanOrEqual(2);
+
+    const stopUnsafe = vi.spyOn(d.daemon.supervisor!, "stopUnsafeTeamWorkers");
+    try {
+      const badSync = await cafeAsyncIn(memberDir, d.home, d.addr, "team", "sync");
+      expect(badSync.status).toBe(1);
+      expect(stopUnsafe).toHaveBeenCalledWith(realpathSync(roster));
+    } finally {
+      stopUnsafe.mockRestore();
+    }
 
     const doctorBothBad = await cafeAsyncIn(memberDir, d.home, d.addr, "--json", "doctor");
     const identity = JSON.parse(doctorBothBad.stdout).checks.find((check: { name: string }) => check.name === "identity");

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -45,6 +45,10 @@ describe("historical final reply backfill (#240)", () => {
     addTerminal(after, 400);
     addTerminal(before, 1150);
     addTerminal(none);
+    const broken = parent("broken", "order-broken", 50);
+    // An inaccessible historical journal must not prevent later rows from being repaired.
+    mkdirSync(broken.file);
+    store.putThread(broken);
     store.putThread(child("child-after", after.threadId, after.orderId, 250, 300));
     store.putThread(child("child-before", before.threadId, before.orderId, 1250, 1300));
     const eventCounts = new Map([after, before, none].map((meta) => [meta.threadId, store.readOrderEvents(meta.file, meta.orderId).length]));
@@ -62,6 +66,13 @@ describe("historical final reply backfill (#240)", () => {
     for (const meta of [after, before, none]) {
       expect(first.daemon.store.readOrderEvents(meta.file, meta.orderId)).toHaveLength(eventCounts.get(meta.threadId)!);
     }
+
+    const repaired = first.daemon.store.getThread(after.threadId)!;
+    first.daemon.store.putThread({ ...repaired, finalReplyAt: undefined });
+    await expect(first.daemon.orderResult(after.threadId, after.orderId)).resolves.toMatchObject({
+      taskStatus: "done", finalReplyAt: 400, replies: [{ text: "answer after", final: true }],
+    });
+    first.daemon.store.putThread(repaired);
 
     await first.stop();
     const second = await startDaemon(host, { mode: "root", home });

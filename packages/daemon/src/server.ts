@@ -1043,7 +1043,9 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     if (typeof input?.rosterDir !== "string" || !input.rosterDir) throw new RpcError("bad_request", "rosterDir is required");
     const sup = daemon.supervisor;
     if (!sup) throw new RpcError("unavailable", "barista supervisor disabled");
-    const rosterDir = resolve(input.rosterDir);
+    const safetyOnly = input.discoverInvalidOwner === true;
+    const rosterDir = safetyOnly ? daemon.savedRosterAncestor(input.rosterDir) : resolve(input.rosterDir);
+    if (!rosterDir) throw new RpcError("not_found", "no saved roster owner at or above this directory");
     const file = join(rosterDir, ".cafe");
     let doc;
     const ignored: string[] = [];
@@ -1056,6 +1058,7 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
       if (safety.pending.length) throw new RpcError("revocation_pending", `waiting for these workers to stop: ${safety.pending.join(", ")}`);
       throw new RpcError("bad_request", (error as Error).message);
     }
+    if (safetyOnly) return send(res, 200, { checked: true });
     const team = doc.team!;
     daemon.assertRosterOwner(rosterDir, team);
     const result = await sup.syncTeam(rosterDir, team, () => {

@@ -1,9 +1,9 @@
 # Result projection correction — historical final replies and follow-up turns
 
-Date: 2026-11-30  
-Issues: #240, #241  
-Status: reviewed and amended for implementation  
-Related: [`2026-11-29-team-result-exit-design.md`](2026-11-29-team-result-exit-design.md), especially Rev 5. This design amends Rev 5 finding 1 only for the Thread-scoped projection when the latest Order has no qualifying child work; exact-Order projection and the timestamp comparison remain unchanged.
+- Date: 2026-11-30
+- Issues: #240, #241
+- Status: implemented after independent review
+- Related: [`2026-11-29-team-result-exit-design.md`](2026-11-29-team-result-exit-design.md), especially Rev 5. This design amends Rev 5 finding 1 only for the Thread-scoped projection when the latest Order has no qualifying child work; exact-Order projection and the timestamp comparison remain unchanged.
 
 ## Intent
 
