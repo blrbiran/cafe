@@ -181,7 +181,7 @@ export type TeamRosterUpdate = z.infer<typeof TeamRosterUpdate>;
  * It is deliberately short: it is injected once per process, and the roster is repeated only as
  * a compact list.
  */
-export function renderTeamPlaybook(input: { team: string; channel: string; self: TeamRosterEntry; orchestrator: string; roster: TeamRosterEntry[] }): string {
+export function renderTeamPlaybook(input: { team: string; channel: string; self: TeamRosterEntry; orchestrator: string; roster: TeamRosterEntry[]; fullTextAvailable?: boolean }): string {
   const { team, channel, self, orchestrator, roster } = input;
   const who = `You are ${self.name}${self.duty ? ` (${self.duty})` : ""} in team "${team}", channel #${channel}. The team's orchestrator (front door) is ${orchestrator}.`;
   const lines = [
@@ -215,6 +215,8 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       "Your job as an observer:",
       "- Normal routing excludes you. Acknowledge and reply to directly addressed Orders. Do not act on Orders you only saw in a digest.",
       `- You learn what happens from one channel digest each interval; to read detail, use \`cafe channel threads ${channel}\` and \`cafe thread <id>\`.`,
+      // #123: say how to get a full answer in one step; a digest clips long replies.
+      `- For a full answer without opening every Thread, run \`cafe channel threads ${channel} --full\`; the digest only carries a preview.`,
       "- Speak up only when something is wrong: a claim of completion that did not happen, a mis-route, repeated delivery, or context that is clearly bloated.",
       `- Report an anomaly to the orchestrator with to: \"${orchestrator}\" in one short message; do not take over the fix.`,
       "- Base a conclusion on what you actually ran or read; one sample is not a pattern.",
@@ -714,6 +716,11 @@ export const ThreadMeta = z.object({
   via: OrderVia.optional(),
   /** Whether origin/via are authenticated actor provenance rather than display claims. */
   provenanceVerified: z.boolean().optional(),
+  /**
+   * #123: set on a Thread returned by `channel threads --full`; its `replies` carry the latest
+   * reply's complete text instead of the list preview. Not persisted and not replicated.
+   */
+  repliesFull: z.boolean().optional(),
   targets: z.array(z.string()),
   mode: DeliveryMode.optional(),
   status: ThreadStatus,

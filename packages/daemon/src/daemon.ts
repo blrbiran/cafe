@@ -1613,12 +1613,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /** A page of one channel's Threads for an observer (v4-11), newest activity first. */
-  channelThreads(channel: string, opts: { after?: number; before?: number; cursor?: { at: number; threadId: string }; limit?: number } = {}) {
+  channelThreads(channel: string, opts: { after?: number; before?: number; cursor?: { at: number; threadId: string }; limit?: number; full?: boolean } = {}) {
     const limit = Number.isInteger(opts.limit) && opts.limit! > 0 ? Math.min(opts.limit!, 200) : 50;
     const all = this.store.listThreadsInByActivity(channel, { ...opts, limit: limit + 1 });
     const last = all.length > limit ? all[limit - 1] : undefined;
     return {
-      threads: all.slice(0, limit).map((m) => this.summaryMeta(m)),
+      // #123: an observer's digest carries a 200-char preview; `--full` is one call that returns the
+      // latest reply's whole body, so "what did the front door say" does not need a `cafe thread` per id.
+      threads: all.slice(0, limit).map((m) => {
+        const summary = this.summaryMeta(m);
+        if (!opts.full) return summary;
+        const latest = [...(m.replies ?? [])].sort((a, b) => b.at - a.at)[0];
+        return latest ? { ...summary, replies: [{ ...latest, text: latest.text }], repliesFull: true } : summary;
+      }),
       hasMore: !!last,
       ...(last ? { nextCursor: `${last.lastActivityAt ?? last.createdAt}:${last.threadId}` } : {}),
       exists: all.length > 0 || this.store.listThreadsIn(channel, 1).length > 0 || this.teams().some((t) => t.channel === channel),

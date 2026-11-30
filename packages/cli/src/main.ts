@@ -1293,8 +1293,14 @@ function runsAs(a: Pick<AgentRecord, "mode" | "agent" | "access" | "background">
   return [a.agent, a.mode === "tui" ? (a.background ? "bg" : "tui") : undefined, a.access === "read-only" ? "ro" : a.access === "write" ? "rw" : undefined].filter(Boolean).join("·");
 }
 
-const printThreads = (list: ThreadMeta[], agents: Map<string, AgentRecord>) =>
-  list.map((t) => formatThreadRow(t, agents, time)).join("\n") || "(no threads)";
+const printThreads = (list: ThreadMeta[], agents: Map<string, AgentRecord>, full = false) =>
+  list.map((t) => {
+    const row = formatThreadRow(t, agents, time);
+    if (!full || !t.repliesFull) return row;
+    // #123: the whole latest answer, indented under its row, so one Pull answers "what was said".
+    const reply = t.replies[0];
+    return reply ? `${row}\n    ↳ ${agents.get(reply.agentId)?.address ?? reply.agentId}: ${reply.text.replace(/\n/g, "\n      ")}` : row;
+  }).join("\n") || "(no threads)";
 
 program
   .command("channel")
@@ -1323,9 +1329,11 @@ program
       .option("--before <ms>", "only Threads with activity before this timestamp", Number)
       .option("--cursor <cursor>", "continue from the previous page's nextCursor")
       .option("--limit <n>", "Threads per page", Number, 30)
+      .option("--full", "include each Thread's latest full reply (an observer's digest only previews it)")
       .action(async (name: string, o) => {
         await ensureDaemon();
         const q = new URLSearchParams({ limit: String(o.limit) });
+        if (o.full) q.set("full", "1");
         if (o.after !== undefined) q.set("after", String(o.after));
         if (o.before !== undefined) q.set("before", String(o.before));
         if (o.cursor) q.set("cursor", o.cursor);
@@ -1334,7 +1342,7 @@ program
         const agents = new Map((await api<AgentRecord[]>("/api/agents")).map((a) => [a.agentId, a]));
         const more = res.nextCursor ? `\nOlder Threads remain. Keep your filters and add --cursor ${res.nextCursor}.`
           : res.hasMore ? "\nOlder Threads remain. Use --before to narrow the time range." : "";
-        out(printThreads(res.threads, agents) + more, res);
+        out(printThreads(res.threads, agents, !!o.full) + more, res);
       }),
   );
 

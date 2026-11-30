@@ -908,6 +908,7 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
       ...(Number.isFinite(afterRaw) && afterRaw > 0 ? { after: afterRaw } : {}),
       ...(Number.isFinite(beforeRaw) && beforeRaw > 0 ? { before: beforeRaw } : {}),
       limit: parseLimit(url.searchParams.get("limit"), 50),
+      ...(url.searchParams.get("full") === "1" ? { full: true } : {}),
     });
     page.threads = await daemon.projectTaskMetas(page.threads);
     return send(res, 200, page);
