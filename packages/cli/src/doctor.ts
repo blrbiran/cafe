@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { loadIdentity, tuiAccessNotice } from "@cafe/protocol/cafe-file";
 import { CURRENT_FEATURES, missingFeatures } from "@cafe/protocol";
 import { defaultExtensionPath, loadConfig } from "@cafe/daemon";
-import { ompExtensionState, piExtensionState } from "./extension.ts";
+import { extensionFreshness, freshnessAdvice, ompExtensionState, piExtensionState } from "./extension.ts";
 import { claudeCommandState } from "./commands.ts";
 import { quoteShellArg } from "./shell.ts";
 import { discoverTeamRoster } from "./team-roster.ts";
@@ -106,6 +106,18 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
   );
   const omp = ompExtensionState(source);
   if (omp.available && !omp.installed) checks.push({ name: "omp", level: "warn", detail: `omp: ${omp.detail}`, next: "cafe extension install --agent omp" });
+  // #222: a terminal started before the current extension file behaves like the old build. The
+  // status line already reports build time; the doctor must also flag a running member that is
+  // older than the file, so "my member runs an old playbook" has a visible cause and a next step.
+  if (daemonInfo) {
+    const fresh = extensionFreshness(source);
+    const agents = await get(`${opts.base}/api/agents`, { signal: AbortSignal.timeout(1500), headers })
+      .then((r) => (r.ok ? r.json() : []))
+      .catch(() => []);
+    const baristas = Array.isArray(agents) ? agents.filter((a: { role?: string }) => a.role === "barista") : [];
+    const advice = freshnessAdvice(fresh, baristas.map((a: { mode?: string; registeredAt?: number }) => ({ mode: a.mode, startedAt: a.registeredAt })));
+    if (advice) checks.push({ name: "freshness", level: "warn", detail: advice, next: "restart that terminal, or leave it to the daemon respawn" });
+  }
 
   // Native Barista runtimes (optional unless you use --agent codex / claude).
   for (const [bin, flag] of [

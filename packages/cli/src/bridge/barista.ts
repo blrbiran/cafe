@@ -61,6 +61,10 @@ export async function runBridge(opts: BridgeOptions): Promise<{ client: CafeClie
   let stopped = false;
 
   const handle = async (h: OrderHandle) => {
+    // #257: the Order is handed to the engine now; a Bridge has no message_end, so hand-off is the
+    // dispatch point. Without this the durable queue row stays acked-only and is redelivered on
+    // every restart, double-answering a done Order.
+    h.markDispatched?.();
     const abort = new AbortController();
     current = { orderId: h.order.orderId, abort };
     void client.setStatus("busy").catch(() => {});

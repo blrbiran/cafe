@@ -138,6 +138,8 @@ export async function runSessionHost(opts: SessionHostOptions): Promise<{ client
     if (!next) return;
     next.stopBeat(); // `current` takes over with its own heartbeat
     const h = next.h;
+    // #257: the Order is handed to the session (opts.send below); that is the dispatch point.
+    h.markDispatched?.();
     const self = { address: client.record?.address ?? baseIdentity.name, description: baseIdentity.description };
     const notes = [teamNote, ...rosterNotes.splice(0)].filter(Boolean) as string[];
     teamNote = undefined;

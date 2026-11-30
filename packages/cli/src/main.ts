@@ -1553,6 +1553,12 @@ program
       throw new Error("--token still contains the placeholder (TOKEN); run `cafe config get token` on the Root and pass the real value");
     }
     const clean = assertDaemonAddress(addr);
+    // #256: a Root must never be made into a child of itself (or of anyone). Checked before any
+    // write so the config cannot drift into "mode: daemon pointing at this machine".
+    const pre = loadConfig(cafeHome());
+    if (pre.mode === "root") {
+      throw new Error("this machine is a Root (config mode: root); cafe connect would demote it to a daemon pointed at another Root. To join another Root, change mode first (cafe config set mode daemon) on a machine that is not the Root.");
+    }
     // Validate the pin before writing anything: a bad pin must not leave a half-configured Host.
     let pin: string | undefined;
     if (o.caFingerprint !== undefined) {
@@ -1650,6 +1656,17 @@ program
       enrolledHostId = enrolled.hostId;
       enrolledRootId = saved.rootHostId;
     } else {
+      // #256: without an invitation we cannot enrol, so this branch is "an already-enrolled machine
+      // points at a new address/token". Writing mode/root/token for a machine that has no leaf or
+      // rootHostId would leave a config that looks configured but can never connect (no cert, no CA).
+      const home = cafeHome();
+      const config = loadConfig(home);
+      const enrolledRoot = config.security.tls.rootHostId;
+      // A leaf proves a prior enrolment even when an older config predates `rootHostId`.
+      const leaf = enrolledRoot ? readLeaf(home, config.host) : undefined;
+      if (!enrolledRoot || !leaf) {
+        throw new Error("this machine has not joined a Root yet: run `cafe host invite` on the Root, then re-run cafe connect with --invite <code>. Without an invitation there is no certificate to connect with, so nothing was written.");
+      }
       setConfigValue("mode", "daemon");
       setConfigValue("root", clean);
       setConfigValue("token", o.token);

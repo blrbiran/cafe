@@ -97,9 +97,16 @@ TeamMember = {
   channels?, observer? = false,
   agent? | bin? | access?,   // headless launch, same values as `cafe barista start`
 }
+
 TeamSpec = { name?, channel?, agent?, members: TeamMember[] }
 CafeFile.team?: TeamSpec
 ```
+
+`access` (#127): for a **headless** pi/omp member it is enforced by the read-only isolation
+probe (the worker is refused unless its runtime passes, #221/#230). For a **TUI** member it is
+**ignored**: the terminal works under the person's own permissions, and `cafeFile` prints
+"Ignored TUI access settings for …". It never applies to codex/claude Bridges that are launched
+outside the roster.
 
 Validation (at `.cafe` parse time; messages name the offending line/value):
 

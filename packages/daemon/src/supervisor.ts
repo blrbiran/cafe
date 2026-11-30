@@ -146,7 +146,10 @@ export type ProbeCode = "not_found" | "extension_not_found" | "unsupported_runti
 /** One table drives the launch flags, the probe's expected set and the cache digest. */
 const READONLY_RUNTIMES: Record<ReadonlyAgent, { tools: string; version: RegExp; tested: string }> = {
   pi: { tools: "read,grep,find,ls,cafe_ask,cafe_agents,cafe_reply,cafe_decline", version: /^(?:pi[ @])?(\d+)\.(\d+)\./i, tested: "1.6" },
-  omp: { tools: "read,grep,glob,cafe_ask,cafe_agents,cafe_reply,cafe_decline", version: /^(?:omp\/|omp v?)?(\d+)\.(\d+)\./i, tested: "19.0" },
+  // #230: omp registers `report_issue` by default. It is read-only (it files a bug report; it does
+  // not touch the workspace), so it is in the allowlist rather than a leak. Without it a real
+  // omp 19.1 can never pass the probe and every headless observer stays offline.
+  omp: { tools: "read,grep,glob,report_issue,cafe_ask,cafe_agents,cafe_reply,cafe_decline", version: /^(?:omp\/|omp v?)?(\d+)\.(\d+)\./i, tested: "19.0" },
 };
 
 export function readonlyToolArgs(agent: ReadonlyAgent, cafeExtension: string): string[] {
@@ -270,7 +273,12 @@ function runtimeVersion(binary: string, agent: ReadonlyAgent, home: string): str
 }
 
 function compatibleRuntime(binary: string, agent: ReadonlyAgent, home: string): boolean {
-  return runtimeVersion(binary, agent, home) === READONLY_RUNTIMES[agent].tested;
+  const reported = runtimeVersion(binary, agent, home);
+  // #230: a minor bump (19.0 → 19.1) used to fail-closed even though the isolation probe (which
+  // runs first and already passed) is the real test. Accept any version that shares the tested
+  // MAJOR; the probe is what proves the tool surface, the version only bounds the blast radius.
+  const testedMajor = READONLY_RUNTIMES[agent].tested.split(".")[0];
+  return reported !== undefined && reported.split(".")[0] === testedMajor;
 }
 
 export interface RuntimeProbeOptions {
@@ -365,10 +373,11 @@ export async function probeReadonlyRuntime(binary: string, agent: ReadonlyAgent,
     ...(outcome.protocol ? { protocol: outcome.protocol } : {}),
     ...(outcome.tools ? { tools: outcome.tools } : {}),
   };
-  // A probed runtime that passes isolation but sits outside the tested MAJOR.MINOR is still
-  // fail-closed; the difference from before is that a real tool leak is reported as such first.
+  // #230: an untested MAJOR is fail-closed (a different major may ship a write tool the probe
+  // cannot see); a compatible MAJOR that passed isolation is accepted. The probe result is the
+  // real test, so `tool_leak` is reported as such before any version verdict.
   if (response.supported && !compatibleRuntime(realBinary, agent, opts.home)) {
-    response = { ...response, supported: false, code: "unsupported_runtime", reason: `isolation passed at ${realBinary}${observedVersion ? ` (${agent} ${observedVersion}.x)` : ""}, but this version is not in Cafe's tested read-only table (${agent} ${READONLY_RUNTIMES[agent].tested}.x)` };
+    response = { ...response, supported: false, code: "unsupported_runtime", reason: `isolation passed at ${realBinary}${observedVersion ? ` (${agent} ${observedVersion}.x)` : ""}, but this major version is not in Cafe's tested read-only table (${agent} ${READONLY_RUNTIMES[agent].tested}.x)` };
   }
   if (response.supported && hashFile(realBinary) !== binaryHash) {
     response = { supported: false, code: "probe_protocol_error", binaryHash, reason: "runtime binary changed during the probe" };
