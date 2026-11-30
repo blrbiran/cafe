@@ -237,17 +237,17 @@ export class CafeClient {
       const orchestrator = update.members.find((member) => isOrchestratorDuty(member.duty))?.name ?? this._teamContext.orchestrator;
       // Take the current duty from the roster, not the revision that started the session.
       const selfEntry = update.members.find((member) => member.name === this._teamContext!.self.name);
-      const selfDuty = selfEntry?.duty ?? this._teamContext.self.duty;
+      const selfDuty = selfEntry ? selfEntry.duty : this._teamContext.self.duty;
       this.setTeamContext({
         ...this._teamContext,
         revision: update.revision,
         roster: update.members,
         orchestrator,
-        self: { ...this._teamContext.self, ...(selfDuty ? { duty: selfDuty } : {}) },
+        self: { name: this._teamContext.self.name, mode: this._teamContext.self.mode, ...(selfDuty ? { duty: selfDuty } : {}) },
         playbook: renderTeamPlaybook({
           team: this._teamContext.team,
           channel: this._teamContext.channel,
-          self: { name: this._teamContext.self.name, ...(selfDuty ? { duty: selfDuty } : {}), online: true },
+          self: selfEntry ?? { name: this._teamContext.self.name, ...(selfDuty ? { duty: selfDuty } : {}), online: true },
           orchestrator,
           roster: update.members,
         }),

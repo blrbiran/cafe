@@ -185,7 +185,7 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
   const who = `You are ${self.name}${self.duty ? ` (${self.duty})` : ""} in team "${team}", channel #${channel}. The team's orchestrator (front door) is ${orchestrator}.`;
   const lines = [
     who,
-    `Team roster: ${roster.map((m) => `${m.name}${m.duty ? `/${m.duty}` : ""}${m.online ? "" : " (offline)"}`).join(", ")}.`,
+    `Team roster: ${roster.map((m) => `${m.name}${m.duty ? `/${m.duty}` : ""}`).join(", ")}.`,
     "",
     "How the team talks:",
     `- Sending to "${team}" (or sending in #${channel} without a target) reaches the ORCHESTRATOR, not everyone.`,
@@ -212,7 +212,7 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
     // itself and reply — the opposite of its role.
     lines.push(
       "Your job as an observer:",
-      "- You never take an Order and you are never a routing target. Do not ack or reply to an Order you were not sent.",
+      "- Normal routing excludes you. Acknowledge and reply to directly addressed Orders. Do not act on Orders you only saw in a digest.",
       `- You learn what happens from one channel digest each interval; to read detail, use \`cafe channel threads ${channel}\` and \`cafe thread <id>\`.`,
       "- Speak up only when something is wrong: a claim of completion that did not happen, a mis-route, repeated delivery, or context that is clearly bloated.",
       `- Report an anomaly to the orchestrator with to: \"${orchestrator}\" in one short message; do not take over the fix.`,
