@@ -6765,6 +6765,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * Index Threads that predate search indexing and scan each existing Thread once for result reports.
    * Runs bounded batches at startup so upgrades converge without blocking the event loop.
    */
+  /**
+   * #255: fill the participant index for Threads written before it existed. Runs in the background
+   * like the search backfill, is resumable, and uses the journal so every turn's asker counts.
+   */
+  backfillThreadParticipants(): void {
+    try {
+      const { completed, scanned } = this.store.backfillParticipants((file) => this.store.readEvents(file));
+      if (scanned) this.log(`indexed participants for ${scanned} thread(s)${completed ? "" : " (continuing next start)"}`);
+    } catch (err) {
+      this.log(`participant backfill failed: ${(err as Error).message}`);
+    }
+  }
+
   backfillSearchIndex(): void {
     const batch = 200;
     let rounds = 0;

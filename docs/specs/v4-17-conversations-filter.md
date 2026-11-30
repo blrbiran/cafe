@@ -78,6 +78,33 @@ hand and is not journaled.
 - Multi-select agents (one id at a time; a repeated parameter is a later extension).
 - Full-history participant search when the daemon has no index (the UI states the window instead).
 
+## 5a. Review outcome (independent review, 2026-11-30)
+
+The review's central finding was right and changed the design:
+
+- **Participation is not readable from `ThreadMeta`.** `replies`/`declines` describe the latest
+  Order only (they reset on a follow-up) and are capped before the summary. A union over current
+  metadata would miss earlier turns. The index is therefore rebuilt from each Thread's journal
+  (every turn's asker plus who replied/reported/declined in that turn), and a one-time resumable
+  backfill indexes history that predates this release.
+- **A routed target is not a participant.** `targets` includes Agents that never answered; the
+  index counts only replies, reports and declines (the issue's "initiated or replied, including
+  decline"). This matches the chosen product rule.
+- **The round-trip invariant was over-stated.** `hashFor(parseRoute(h)) === h` never held for
+  legacy spellings (`#/feed/channel/x`, `#/channel/x/agents`, explicit defaults). The test asserts
+  exact round-tripping only for shapes `hashFor` emits, and semantic canonicalisation for legacy
+  input.
+- **`replaceState` does not fire `hashchange`.** The canonical landing redirect runs on mount; it
+  only rewrites an empty/bare hash and keeps `history.state`, pathname and search, so a deep link
+  is untouched. Because empty and `#/` both parse to the same Feed, no visible route change is
+  needed.
+- **Transaction safety.** `putThread` may be called inside `saveFollowupProjection`'s transaction,
+  so the participant write is plain statements (never a nested `BEGIN`), and the backfill opens its
+  own bounded transactions.
+- **Unfiltered contracts preserved.** `GET /api/threads` still returns a plain array; `agent` is an
+  additional optional parameter. An older daemon ignores it and returns the unfiltered window,
+  which the Feed still filters client-side (and labels as a window).
+
 ## 6. Open questions for the reviewer
 
 1. Is a new SQLite table the right cost, or should `agent` reuse the existing `search_index`?

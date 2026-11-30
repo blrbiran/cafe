@@ -43,7 +43,7 @@ describe("participant labels (#126)", () => {
   it("falls back to the Address for a non-roster agent and to the meta copy when unknown", () => {
     const plain = agent({ agentId: "a2", name: "billing", address: "billing@desk" });
     expect(whoAddress("a2", { a2: plain })).toBe("billing@desk");
-    const meta = agent({ threadId: "t", orderId: "o" }) as never;
-    expect(whoAddress("missing", {}, { ...meta, replies: [{ agentId: "missing", address: "x@solo", text: "hi", at: 5 }], declines: [] } as never)).toBe("x@solo");
+    const meta = { replies: [{ agentId: "missing", address: "x@solo", text: "hi", at: 5 }], declines: [] } as never;
+    expect(whoAddress("missing", {}, meta)).toBe("x@solo");
   });
 });

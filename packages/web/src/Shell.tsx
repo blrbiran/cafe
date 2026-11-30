@@ -101,7 +101,7 @@ function NavTeam({ group, daemons, t }: { group: Extract<ReturnType<typeof group
   );
 }
 
-function NavAgent({ a, daemons }: { a: AgentRecord; daemons: DaemonRecord[] }) {
+function NavAgent({ a, daemons, navChannel }: { a: AgentRecord; daemons: DaemonRecord[]; navChannel: string }) {
   const t = useT();
   const [open, setOpen] = useState(false);
   const [err, setErr] = useState<string>();
@@ -166,6 +166,11 @@ function NavAgent({ a, daemons }: { a: AgentRecord; daemons: DaemonRecord[] }) {
           <button type="button" className="btn-sm text-left" onClick={() => void navigator.clipboard?.writeText(a.address).catch(() => {})}>
             {t.copyAddress}
           </button>
+          {/* #255/#253: the row itself stays a menu trigger, but a person can now jump to this
+              Agent's conversations from it. */}
+          <a className="btn-sm text-left" href={hashFor({ page: "feed", filter: "all", channel: navChannel, agent: a.agentId })} onClick={() => setOpen(false)}>
+            {t.showConversations}
+          </a>
         </div>
       )}
       {err && <div className="absolute right-1 top-full z-20 mt-24 w-48 rounded bg-danger/10 p-1 text-[10px] text-danger">{err}</div>}
@@ -347,7 +352,7 @@ export function Shell({
               {rail.length === 0 && <div className="hint px-2 py-1">{t.agentsEmpty}</div>}
               {rail.map((g) => g.kind === "team"
                 ? <NavTeam key={g.key} group={g} daemons={daemons} t={t} />
-                : <NavAgent key={g.members[0].agentId} a={g.members[0]} daemons={daemons} />)}
+                : <NavAgent key={g.members[0].agentId} a={g.members[0]} daemons={daemons} navChannel={navChannel} />)}
               <a className="nav-sublink" href={withChannel({ page: "agents" }, navChannel)} aria-current={current === "agents" ? "page" : undefined}>
                 <span>{t.agentsAll}</span>
                 <span aria-hidden="true">→</span>

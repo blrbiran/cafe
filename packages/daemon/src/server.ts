@@ -836,8 +836,13 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
         ? { children, partial: view.partial, hasMore: view.partial, ...(view.nextCursor ? { nextCursor: view.nextCursor } : {}) }
         : children);
     }
-    const rows = channel ? daemon.store.listThreadsIn(channel, limit, status, before, beforeId) : daemon.store.listThreads(limit, status, before, beforeId);
-    return send(res, 200, await daemon.projectTaskMetas(rows));
+    // #255: "this Agent's conversations" is an indexed participant query, not a client-side window.
+    const agent = url.searchParams.get("agent");
+    if (agent !== null && !/^[a-zA-Z0-9_.:-]{1,128}$/.test(agent)) throw new RpcError("bad_request", "agent must be an Agent ID");
+    const rows = agent
+      ? daemon.store.listThreadsByParticipant(agent, limit, before, beforeId).filter((r) => !channel || (r.channel ?? "default") === channel)
+      : channel ? daemon.store.listThreadsIn(channel, limit, status, before, beforeId) : daemon.store.listThreads(limit, status, before, beforeId);
+    return send(res, 200, await daemon.projectTaskMetas(status ? rows.filter((r) => r.status === status) : rows));
   }
   if (m === "GET" && path === "/api/search") {
     const q = url.searchParams.get("q") ?? "";

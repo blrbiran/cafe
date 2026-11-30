@@ -316,6 +316,7 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
   }
   daemon.recover();
   daemon.backfillSearchIndex();
+  daemon.backfillThreadParticipants();
   daemon.connectRoot();
   void daemon.announceRoot();
   const discovery = config.discovery && process.env.CAFE_DISCOVERY !== "0";

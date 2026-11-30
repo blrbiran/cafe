@@ -646,6 +646,45 @@ export type TaskStatus = z.infer<typeof TaskStatus>;
 export const TargetState = z.enum(["pending", "acked", "replied", "declined", "failed", "skipped", "overridden"]);
 export type TargetState = z.infer<typeof TargetState>;
 
+/**
+ * #255: every Agent that took part in a Thread — who asked, who was targeted, who replied or
+ * declined. Pure and derived, so the store's participant index and the Web filter agree.
+ */
+export function threadParticipants(meta: Pick<ThreadMeta, "from" | "replies" | "declines">): string[] {
+  const ids = new Set<string>();
+  if (meta.from?.id) ids.add(meta.from.id);
+  // A target is only a routing candidate; it may never have answered. Participation means the
+  // Agent actually replied or declined (the issue's "initiated or replied, including decline").
+  for (const reply of meta.replies ?? []) if (reply.agentId) ids.add(reply.agentId);
+  for (const decline of meta.declines ?? []) if (decline.agentId) ids.add(decline.agentId);
+  return [...ids];
+}
+
+/**
+ * #255: participants of a whole Thread across every turn. `ThreadMeta.replies`/`declines` describe
+ * the latest Order only, so the index is rebuilt from the journal: each turn's asker plus who
+ * replied or declined in that turn. Bounded by `caps` so a pathological Thread cannot flood the set.
+ */
+export function threadParticipantsFromEvents(events: readonly { event: unknown }[], caps = { replies: 500, declines: 500 }): string[] {
+  const ids = new Set<string>();
+  let replies = 0;
+  let declines = 0;
+  for (const { event } of events) {
+    const ev = event as { type?: string; order?: { from?: { id?: string } }; agentId?: string };
+    if (ev.type === "order.created" || ev.type === "order.replaced") {
+      const from = ev.order?.from?.id;
+      if (from) ids.add(from);
+    } else if (ev.type === "order.replied" || ev.type === "order.reported" || ev.type === "order.final-accepted") {
+      if (replies++ >= caps.replies) continue;
+      if (ev.agentId) ids.add(ev.agentId);
+    } else if (ev.type === "order.declined") {
+      if (declines++ >= caps.declines) continue;
+      if (ev.agentId) ids.add(ev.agentId);
+    }
+  }
+  return [...ids];
+}
+
 export const ThreadMeta = z.object({
   threadId: z.string(),
   orderId: z.string(),

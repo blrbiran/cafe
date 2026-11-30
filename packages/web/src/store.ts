@@ -151,6 +151,33 @@ function applySnapshot(s: Snapshot, channelsOk: boolean): void {
 }
 
 /** Fetch the next page of threads older than everything loaded. */
+/**
+ * #255: page an Agent's conversations from the daemon's participant index. Kept separate from
+ * `loadOlder` because the base list is a channel snapshot, not a participant query.
+ */
+export async function loadOlderParticipant(agent: string): Promise<void> {
+  if (state.older.loading || state.older.done) return;
+  const channel = state.channel;
+  const gen = channelGen;
+  const before = state.older.cursor;
+  set((s) => ({ older: { ...s.older, loading: true } }));
+  try {
+    const page = (await api.threads(before, OLDER_PAGE, channel, agent)).map(norm);
+    if (gen !== channelGen) return;
+    set((s) => {
+      const ids = new Set(s.threads.map((t) => t.threadId));
+      const previous = new Map(s.threads.map((t) => [t.threadId, t]));
+      return {
+        threads: [...s.threads, ...page.filter((t) => !ids.has(t.threadId)).map((t) => mergeProjectedMeta(previous.get(t.threadId), t, "projected"))],
+        older: { loading: false, loaded: true, done: page.length < OLDER_PAGE, cursor: page.at(-1) ?? before },
+      };
+    });
+  } catch (err) {
+    if (gen !== channelGen) return;
+    set((s) => ({ error: (err as Error).message, older: { ...s.older, loading: false } }));
+  }
+}
+
 export async function loadOlder(): Promise<void> {
   if (state.older.loading || state.older.done) return;
   const channel = state.channel;

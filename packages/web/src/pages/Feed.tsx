@@ -1,15 +1,15 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { isOrchestratorDuty, type ThreadMeta } from "@cafe/protocol";
+import { isOrchestratorDuty, threadParticipants, type ThreadMeta } from "@cafe/protocol";
 import { api } from "../api.ts";
 import { ago, useT } from "../i18n.ts";
 import { cardTime, useNow } from "../format.ts";
 import { bucketOf, outcome, askerOf, followupAnswer, followupPreviewText, followupSearchPreview, whoAddress, whyText } from "../outcome.ts";
-import { agentAddress, agentLabel } from "../display.ts";
+import { agentAddress, agentLabel, memberLabel } from "../display.ts";
 import { navigate, type Filter } from "../route.ts";
-import { closeComposer, ensureLive, loadOlder, openComposer, SEARCH_LIMIT, setChannel, setSearch, useStore, type SearchResult } from "../store.ts";
+import { closeComposer, ensureLive, loadOlder, loadOlderParticipant, openComposer, SEARCH_LIMIT, setChannel, setSearch, useStore, type SearchResult } from "../store.ts";
 import { Empty, PageHeader, Pill, type Tone } from "../ui/bits.tsx";
 
-export function FeedPage({ filter, channel }: { filter: Filter; channel: string }) {
+export function FeedPage({ filter, channel, agent }: { filter: Filter; channel: string; agent?: string }) {
   const t = useT();
   const threads = useStore((s) => s.threads);
   const channels = useStore((s) => s.channels);
@@ -20,13 +20,19 @@ export function FeedPage({ filter, channel }: { filter: Filter; channel: string 
   const effectiveChannel = legacy ? "default" : channel;
   const searching = search.q.trim() !== "";
 
+  // #255: an Agent's conversations are filtered server-side by the participant index; the Web only
+  // sees the window it loaded, so it says so instead of implying the filter covers all history.
+  const agents = useStore((s) => s.agents);
+  const participant = agent ? agents[agent] : undefined;
+  const filterByAgent = (list: ThreadMeta[]) => (agent ? list.filter((x) => threadParticipants(x).includes(agent)) : list);
   const { active, done } = useMemo(() => {
-    const active = threads.filter((x) => bucketOf(x) === "active");
-    const rest = threads
+    const scope = filterByAgent(threads);
+    const active = scope.filter((x) => bucketOf(x) === "active");
+    const rest = scope
       .filter((x) => bucketOf(x) !== "active")
       .sort((a, b) => (b.lastActivityAt ?? b.createdAt) - (a.lastActivityAt ?? a.createdAt));
     return { active, done: rest.filter((x) => filter === "all" || bucketOf(x) === filter) };
-  }, [threads, filter]);
+  }, [threads, filter, agent]);
   const showActive = (filter === "all" || filter === "active") && active.length > 0;
   const showDone = filter !== "active";
 
@@ -75,10 +81,21 @@ export function FeedPage({ filter, channel }: { filter: Filter; channel: string 
         </div>
         <div role="group" aria-label="filter" className="flex flex-wrap gap-2">
           {filters.map(([k, label]) => (
-            <button key={k} type="button" className="chip" aria-pressed={filter === k} onClick={() => navigate({ page: "feed", filter: k, channel: effectiveChannel })}>
+            <button key={k} type="button" className="chip" aria-pressed={filter === k} onClick={() => navigate({ page: "feed", filter: k, channel: effectiveChannel, ...(agent ? { agent } : {}) })}>
               {label}
             </button>
           ))}
+          {agent && (
+            <button
+              type="button"
+              className="chip"
+              aria-pressed
+              title={t.removeParticipantFilter}
+              onClick={() => navigate({ page: "feed", filter, channel: effectiveChannel })}
+            >
+              {t.participantFilter(participant ? memberLabel(participant) ?? agentLabel(participant, []) : agent)} ✕
+            </button>
+          )}
         </div>
         <input
           id="cafe-search"
@@ -96,6 +113,7 @@ export function FeedPage({ filter, channel }: { filter: Filter; channel: string 
       </div>
       )}
       {searching ? <SearchResults filter={filter} /> : <>
+      {agent && <div className="hint">{t.participantWindow(threads.length)}</div>}
       {threads.length === 0 && <Empty>{t.emptyFeed}</Empty>}
       {showActive && (
         <section className="flex flex-col gap-2.5">
@@ -115,7 +133,7 @@ export function FeedPage({ filter, channel }: { filter: Filter; channel: string 
           </div>
           {!older.done ? (
             <div className="flex justify-center pt-1">
-              <button type="button" onClick={() => void loadOlder()} disabled={older.loading} aria-busy={older.loading}>
+              <button type="button" onClick={() => void (agent ? loadOlderParticipant(agent) : loadOlder())} disabled={older.loading} aria-busy={older.loading}>
                 {older.loading ? t.loadingOlder : t.loadOlder}
               </button>
             </div>

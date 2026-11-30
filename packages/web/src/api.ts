@@ -193,13 +193,15 @@ export const api = {
   snapshot: (channel?: string) => call<Snapshot>("GET", `/api/snapshot${channel ? `?channel=${encodeURIComponent(channel)}` : ""}`),
   connectors: (signal: AbortSignal) => call<ConnectorStatusRow[]>("GET", "/api/connectors", undefined, signal),
   /** Threads created before `before` (ms), newest first. */
-  threads: (before: { createdAt: number; threadId: string } | undefined, limit: number, channel?: string) => {
+  threads: (before: { createdAt: number; threadId: string } | undefined, limit: number, channel?: string, agent?: string) => {
     const query = new URLSearchParams({ limit: String(limit) });
     if (before) {
       query.set("before", String(before.createdAt));
       query.set("beforeId", before.threadId);
     }
     if (channel) query.set("channel", channel);
+    // #255: a participant page is answered by the daemon's index, not a client-side window.
+    if (agent) query.set("agent", agent);
     return call<ThreadMeta[]>("GET", `/api/threads?${query}`);
   },
   /** Full-text search over questions and answers (all threads, not only the loaded ones). */
