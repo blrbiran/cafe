@@ -465,3 +465,30 @@ C. Team session core: feature flag, `.cafe` validation, routing, follow-up, team
    team/roster, team/remove, digests.
 D. Surfaces: CLI, MCP/pi, Web.
 E. Verification, docs, handoff.
+## 20. Roster setup guidance (not enforced by cafe)
+
+Cafe provides `duty` (any string) and `dir`; it does **not** run git or own merges (§no
+workspace/branch model). Three setup questions belong to the person configuring the roster, not to
+cafe code. These are guidance only — nothing below is enforced.
+
+**Reviewer's `dir` (#124).** A reviewer in its own `git worktree` is *stale isolation*: the code under
+review is not in its directory, and if it reads its own tree it reviews nothing and may silently
+"approve". Point a reviewer at the tree under review (`dir: .` and `git diff <base>..<feat>`, or
+`dir: worktrees/dev`), or put "your directory is not the review target; use `git diff`" in its
+`description`. Cafe cannot detect this; it is a roster decision.
+
+**Who merges (#124).** A team task that ends "done + reviewed" still leaves the branch unmerged
+unless a role owns the merge. Put it in the merge owner's `description` (e.g. the developer's "merge
+the reviewed branch into main") — cafe never runs git.
+
+**Independent design/testing (#124).** Without an `architect`/`tester`, semantic decisions and test
+design get folded into the developer and first reviewed only at review time. Add those duties if the
+team needs them; the playbook stays a thin member/orchestrator/observer template.
+
+**Observer writing the ledger (#128).** An `observer` (monitor) can *find* problems and post to the
+orchestrator, but it has no ledger path and no write permission by default, and a single sample is not
+a root cause. If a team wants the monitor to maintain an issue ledger, that needs: a ledger path in
+its `description`, the evidence rule ("a new entry needs a reproducible command + raw output; an
+unverified suspicion is a note, not an issue"), a reviewer label (e.g. a `reported-by: mon` first
+line), and — explicitly — **no write access to product code**. Cafe does not provide any of this; it is
+a roster/policy decision.
