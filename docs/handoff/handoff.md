@@ -69,7 +69,7 @@ npm workspaces, TypeScript run directly by Node ≥ 22.18 (type stripping, no bu
 | `packages/pi-extension/src/index.ts` | pi extension; also runs under oh-my-pi (`isOmp()`), see below; registers the `/cafe agents|ask|status|thread|help` command (a user-owned `/cafe` wins; tools and skill still work) |
 | `packages/web/` | React 19 + Vite 6 + Tailwind v4; zh/en; single store with `useSyncExternalStore`; fixed Shell, compact feed with whole-card click and 2-column list at ≥1800 (drawer closed), right detail drawer / three-pane at ≥1600, info rail at ≥1920, nav Agents sublist (open by default on desktop, remembered; agent rows open the rename/alias menu on right-click or Shift+F10 — no per-row ⋯ button, which used to fall onto a second grid line; menus close on outside click/Esc); Agent cards show the working directory and a separate 负责范围/scope row; Settings drawer (machines + remote rename, start/stop Baristas, routing, connection root/token hint, **pending config + health checks**), Live page, drawer open/close animation and click-outside close; feed has "load older" and full-text search; cards show `你`/`代问` provenance and **📎 attachment count**; **displayName shown in Network/Agents/Live/Shell; Network cards can test/reconnect/rename/copy CLI**; a banner appears when the built Web UI on disk is newer than the daemon's in-memory copy; long Threads load older events; Live backfills events after a WebSocket reconnect; snapshot 200-thread payload is clipped; **composer uploads 0–N files, Thread shows/downloads attachments**; **token from another device: `auth.ts` + `ui/TokenGate.tsx` (#97); encrypted access: `security.ts` + `ui/Security.tsx` (banner, Settings section, v4-9)** |
 | `skills/cafe/SKILL.md` | Skill for Claude Code / Codex / pi; `cafe skill install` symlinks it |
-| `tests/` | vitest, **1146 tests** (2026-11-30) (+5 mod tests via `npm run test:claude-plugin`): **TLS transport (`tls-certs|trust|server|client|child|bootstrap|renew|cli|untrusted|lifecycle|renewal-predicate|runtime-renewal|san-coverage|peer-pin`, `security-token`)**, **per-target sub-questions (`per-target-questions`)**, **web tab icon (`web-icon`), resizable sidebar (`web-nav-width`)**, **scratch configs stay off 4778 (`scratch-configs`)**, identity/display names/aliases, legacy names and removal (`identity.test.ts`), provenance (`provenance.test.ts`), **attachments (`attachments.test.ts`: local, cross-host pull/proxy, limits, CLI upload/download)**, **daemon health endpoint (`doctor-api.test.ts`)**, **health metrics and search stats (`metrics.test.ts`)**, **heartbeat lease regression (`heartbeat.test.ts`)**, **routing observability and `/api/routing/stats` (`routing-observability.test.ts`), routing aggregates (`routing-stats.test.ts`)**, connector SDK/mock/CLI/idempotency/crash-restart (`connector.test.ts`, restart wait deflaked), Discord connector core + fake-platform end-to-end (`discord-connector.test.ts`), FTS search + prune index cleanup (`retention.test.ts`), bounded caches (`cache-bounds.test.ts`), claude install exit code + commands status (`commands.test.ts`), `knownDaemons` reachability (`known-daemons.test.ts`), router control/timeout/concurrency (`router-control.test.ts`), rules eval + hints (`routing-eval.test.ts` over `routing-fixtures.ts`, 53 strict + `EXTRA_CASES` overlap/morphology/multicast/top-k/variants/stability), rules decisions (`routing-rules.test.ts`), fan-out grace (`routing-grace.test.ts`), follow-up race (`until-closed.test.ts`), bounded metadata (`bounded.test.ts`), reply entry (`reply-entry.test.ts`), controlled update + drain (`update.test.ts`), global event filters, SSE resume and the WebSocket backfill endpoint (`events.test.ts`), config contract incl. pending and the write API (`config-contract.test.ts`), thread paging, limit validation, unknown-stream 404 and snapshot summaries (`thread-paging.test.ts`), client event buffer (`client-recent.test.ts`), CLI init/help/config/redaction/status/aliases (`cli-init.test.ts`, `cli.test.ts`), extension/doctor (`extension.test.ts`, `doctor.test.ts`), thread summaries (`thread-summary.test.ts`), `.cafe` discovery (`cafe-file.test.ts`), store tail/recovery (`store.test.ts`), service retarget (`service.test.ts`), plus session host, Codex TUI, e2e (incl. the slow-ack heartbeat regression), follow-up/recovery, pi extension (incl. `/cafe`), serve (incl. preset safety), supervisor, routing hints, direct links, discovery, retention/search, client reconnect, versions, Bridges, MCP |
+| `tests/` | vitest, **1183 tests** (2026-11-30, round 40) (+5 mod tests via `npm run test:claude-plugin`): **TLS transport (`tls-certs|trust|server|client|child|bootstrap|renew|cli|untrusted|lifecycle|renewal-predicate|runtime-renewal|san-coverage|peer-pin`, `security-token`)**, **per-target sub-questions (`per-target-questions`)**, **web tab icon (`web-icon`), resizable sidebar (`web-nav-width`)**, **scratch configs stay off 4778 (`scratch-configs`)**, identity/display names/aliases, legacy names and removal (`identity.test.ts`), provenance (`provenance.test.ts`), **attachments (`attachments.test.ts`: local, cross-host pull/proxy, limits, CLI upload/download)**, **daemon health endpoint (`doctor-api.test.ts`)**, **health metrics and search stats (`metrics.test.ts`)**, **heartbeat lease regression (`heartbeat.test.ts`)**, **routing observability and `/api/routing/stats` (`routing-observability.test.ts`), routing aggregates (`routing-stats.test.ts`)**, connector SDK/mock/CLI/idempotency/crash-restart (`connector.test.ts`, restart wait deflaked), Discord connector core + fake-platform end-to-end (`discord-connector.test.ts`), FTS search + prune index cleanup (`retention.test.ts`), bounded caches (`cache-bounds.test.ts`), claude install exit code + commands status (`commands.test.ts`), `knownDaemons` reachability (`known-daemons.test.ts`), router control/timeout/concurrency (`router-control.test.ts`), rules eval + hints (`routing-eval.test.ts` over `routing-fixtures.ts`, 53 strict + `EXTRA_CASES` overlap/morphology/multicast/top-k/variants/stability), rules decisions (`routing-rules.test.ts`), fan-out grace (`routing-grace.test.ts`), follow-up race (`until-closed.test.ts`), bounded metadata (`bounded.test.ts`), reply entry (`reply-entry.test.ts`), controlled update + drain (`update.test.ts`), global event filters, SSE resume and the WebSocket backfill endpoint (`events.test.ts`), config contract incl. pending and the write API (`config-contract.test.ts`), thread paging, limit validation, unknown-stream 404 and snapshot summaries (`thread-paging.test.ts`), client event buffer (`client-recent.test.ts`), CLI init/help/config/redaction/status/aliases (`cli-init.test.ts`, `cli.test.ts`), extension/doctor (`extension.test.ts`, `doctor.test.ts`), thread summaries (`thread-summary.test.ts`), `.cafe` discovery (`cafe-file.test.ts`), store tail/recovery (`store.test.ts`), service retarget (`service.test.ts`), plus session host, Codex TUI, e2e (incl. the slow-ack heartbeat regression), follow-up/recovery, pi extension (incl. `/cafe`), serve (incl. preset safety), supervisor, routing hints, direct links, discovery, retention/search, client reconnect, versions, Bridges, MCP |
 
 **pi extension behaviour**
 - Orders queue (FIFO), are acked and heartbeated on arrival, and are injected only when idle with `sendMessage({customType:"cafe-order"}, {triggerTurn, deliverAs:"followUp"})`.
@@ -84,7 +84,7 @@ npm workspaces, TypeScript run directly by Node ≥ 22.18 (type stripping, no bu
 ```bash
 npm install
 npm run typecheck          # use the npm script, NOT `npx tsc` (see traps)
-npm test                   # vitest; current baseline 1146 tests (count changes as tests are added)
+npm test                   # vitest; current baseline 1183 tests (count changes as tests are added)
 npm run routing:eval       # offline rules eval: 67 scored cases, 3 blocked team cases, no model cost
 npm run check --workspace @cafe/web && npm run build:web
 npm run test:claude-plugin # claude plugin validate + claude plugin test (needs Claude Code ≥ 2.1.3xx on PATH, see traps)
@@ -147,6 +147,95 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 ## 5. Waiting on the user (start the next session here)
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
+
+### 2026-11-30 — Dogfooding round 40: clarification answerability, paging, participant filter, Settings/join/token
+
+- **Resume.** This round is on `fix/dogfooding-r40`, merged to `main` and pushed at the end of the
+  session. Confirm with `git status --short --branch`, `git log --oneline -16`, and
+  `git rev-list --left-right --count main...origin/main`. The live Root was restarted onto this
+  round (see the last bullet of the round-39 note): `finalReplyAtBackfilled` ran on the real
+  history after a backup at `~/cafe-home-backup-20261130-2139.tgz`.
+- **Specs first, each independently reviewed.** `docs/specs/v4-16-clarification-answerability.md`
+  (#244) and `docs/specs/v4-17-conversations-filter.md` (#255/#119) were written, reviewed by a
+  separate agent, and corrected where the review found real defects (recorded in each spec's
+  "Review outcome" section). `docs/specs/v4-15-delegation-lifecycle.md` was rewritten (rev.2) around
+  the existing late-report path instead of holding the Order open; that rev.2 was **rejected** on
+  review — see the last bullet.
+- **Verification.** Full isolated suite **1183 tests** (201 files; `npm test`, run without a masking
+  pipe) — after the last fix, see the tail of this entry for the one known load-flake. Core and Web
+  typecheck, `npm run check --workspace @cafe/web`, `npm run build:web`, `routing:eval` 67/67, and
+  `npm run test:release` all passed. Known flake: `tests/runtime-probe.test.ts` can fail
+  `supported: true` under full parallel load and passes in isolation (the probe is timing-bound, see
+  #221/#232).
+- **#244.** A clarification could never be answered if its parent delivery predated
+  `protectedIdentity` (2026-11-28): both the owner gate (`not_owner`) and the attestation gate
+  (`assignment_pending`) demanded the protected form. Both now accept the plain delivery to the
+  same asker; the owner credential still authorizes the answer and the attestation is still checked
+  end to end. The answer Order is now addressed to the asker's **current** instance (a roster
+  successor after a restart) — before, it was journaled and then dropped by the delivery guard,
+  and the old test only checked HTTP 200. `clarification.state` (awaiting / accepted / expired) is
+  derived on every read, so a member that comes back flips expired→awaiting with no repair job. The
+  Web keeps an expired clarification out of In progress, gives it its own filter chip, and hides the
+  form. Live pushes carry the state and the Web merge preserves it. Tests:
+  `tests/clarification-restart.test.ts` (legacy journal, successor delivery actually received, expired
+  reason), `tests/web-task-status.test.ts`.
+- **#134.** `/api/threads?parent=` now pages by `(created_at, thread_id)` with `hasMore`/`nextCursor`;
+  the Web detail page and `cafe thread --children --children-cursor` can reach past the first 200.
+  Tests: `tests/thread-paging.test.ts`.
+- **#255 / #119.** `#/?agent=<id>` is a shareable participant view (removable `duty · team` chip,
+  states when only the loaded window is filtered). Empty hash canonicalises to `#/` on mount with
+  `replaceState`. `GET /api/threads?agent=` answers from a `thread_participants` index keyed by
+  journal-derived participation (**asked / replied / reported / declined**, not merely routed to);
+  history before this release is indexed by a resumable startup backfill. Sidebar page links carry
+  the workspace channel. Tests: `tests/web-route-agent.test.ts`, `tests/participant-index.test.ts`.
+- **#126.** The rail shows one row per roster (online/total, busy when a member is working) instead of
+  every member with its address; conversation participants render as `duty · team`. `cafe ask --to
+  <member>` still works — the product rule is "hide the address in the Web, keep direct CLI addressing".
+- **#246 / #247 / #249.** Settings is 560px with a section index; health and join are collapsed
+  (health auto-opens on a failure); one Close instead of Cancel+Done. On this machine the Root returns
+  a **runnable** join command (real token, fresh invite); elsewhere it returns the template plus the
+  step that produces a code, and says so. The same-machine Web shows and copies the real token;
+  another device still gets only the mask. Tests: `tests/settings-token-join.test.ts`.
+- **#152 / #172.** An interim-only batch of replies is shown without waking a model turn; a final
+  reply or decline still wakes exactly one turn. The v4-11 spec now states plainly that an ordinary
+  observer digest is displayed without a wake.
+- **#123 / #132.** `cafe channel threads <name> --full` returns each Thread's latest answer in full
+  (the digest preview is 200 chars; the list clipped at 160). A digest batch with overflow carries
+  `omittedThreadIds`. Tests: `tests/observer-digest.test.ts`.
+- **#136 / #222 / #253 / #192.** `/icon-<hash>.svg` is served immutably and the HTML link is rewritten
+  to it. `cafe extension status` separates "restart the terminal" (TUI members) from "the daemon will
+  respawn it" (headless). The sidebar agent row has a real ⋯ menu button instead of a fake click
+  target. A duty miss now says the holders are offline instead of a bare `duty developer`.
+- **#120 / #197 — spec rewritten and REJECTED; NOT implemented.** `docs/specs/v4-15-delegation-lifecycle.md`
+  rev.2 dropped rev.1's "hold the parent Order open" state machine (rev.1's review showed it needs
+  active/suspended ownership, wake tokens and journal reconciliation) in favour of subscribing a
+  child Order's creator to its child Thread plus the existing late-report path. **The independent
+  review of rev.2 rejected it** (recorded in the spec's §7): after `finish()` clears `current`, a
+  `cafe-reply` follow-up has no active Order, so `cafe_ask({delegate:true})` — which derives both
+  parent IDs from `current` — cannot dispatch the next step; that is the exact round-46 failure.
+  rev.2 also over-claimed restart replay (`recover()` skips remote mirrors and there is no
+  creator re-subscription today) and its `finalResult` fallback cannot detect a closed Order. A
+  rev.3 must hand the continuation the **exact original parent IDs** and a Pi/OMP path to delegate
+  against them. The review did verify: creators are already subscribed while connected, cross-Host
+  worker delivery reaches them, `acceptAgentFinal` is owner-Host-only and accepts remote finals,
+  and `projectTaskStatus` already has a `done` exit after a report. Do not implement before rev.3.
+- **Still waiting on a person or environment.** A second physical Host, mixed-version live traffic,
+  real Pi/OMP model runs, a real teamlab journey (dev→rev→summary), npm publication, and the v4-15
+  rev.2 review verdict. The participant backfill runs once at startup; on a large history confirm
+  the log line "indexed participants for N thread(s)" appears and `/api/health` stays healthy.
+
+- **Ledger retest recommendations (plain text, read-only ledger):**
+  - #244 → retest: answer an old clarification from 2026-11-27 (legacy journal) on its original Host; it must be accepted and reach the asker. Kill the asker: the card must leave In progress and say it expired.
+  - #134 → retest: a parent with >200 linked tasks; `cafe thread <id> --children` must offer the next page and the Web "load more".
+  - #255 → retest: `#/?agent=<id>` opens only that agent's conversations; removing the chip clears the URL; `/` becomes `#/`.
+  - #126 / #119 → retest: the rail shows one row per team; a Thread participant reads `developer · teamlab`; sidebar page links keep `#channel`.
+  - #246 → retest: open Settings at 1920×993; the section index is visible without scrolling; health/join start collapsed.
+  - #247 / #249 → retest on the Root: the join command runs as-is; the token is visible and copyable here but masked from another device.
+  - #152 / #172 → retest a broadcast: an interim-only reply shows without a new model turn.
+  - #123 / #132 → retest an observer: `cafe channel threads <ch> --full` shows the whole answer; a >20 batch names its omitted ids.
+  - #136 / #222 / #253 → retest tab icon after a rebuild; `cafe extension status` with a stale TUI; the sidebar ⋯ button.
+  - #120 / #197 → keep open; rev.2 is not approved for implementation.
+
 
 ### 2026-11-30 — Dogfooding round 39: join safety, delegation spec, probe/log/digest fixes
 
