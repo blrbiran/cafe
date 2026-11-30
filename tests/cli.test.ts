@@ -896,14 +896,52 @@ describe("config get", () => {
     expect(parse(readFileSync(join(h, "config.yml"), "utf8")).mode).toBe("root");
   });
 
-  it("connect saves mode, root and token together", () => {
+  it("connect saves mode, root and token together", async () => {
     const h = home();
-    writeFileSync(join(h, "config.yml"), "port: 47821\n");
+    const { writeLeaf } = await import("../packages/daemon/src/tls/store.ts");
+    // #256: only an already-enrolled machine may re-point without an invitation, so the config
+    // carries a rootHostId and a leaf (the proof of prior enrolment).
+    writeFileSync(join(h, "config.yml"), [
+      "port: 47821",
+      "host: localhost",
+      "mode: daemon",
+      "root: 10.0.0.4:4777",
+      "token: old",
+      "security:",
+      "  tls:",
+      "    rootHostId: 01M8CXVTWBGJQ894H04RG79N6F",
+      "",
+    ].join("\n"));
+    writeLeaf(h, "localhost", { cert: "cert", key: "key" });
     const r = cafe(h, "connect", "10.0.0.5:4777", "--token", "shared");
     expect(r.status).toBe(0);
     const saved = parse(readFileSync(join(h, "config.yml"), "utf8"));
     expect(saved).toMatchObject({ mode: "daemon", root: "10.0.0.5:4777", token: "shared" });
     expect(r.stdout).toContain("restart required");
+  });
+
+  // #256: on the Root itself, cafe connect used to demote mode:root → mode:daemon pointed at this
+  // very machine, with rc=0 and no warning.
+  it("connect refuses on a machine that is the Root", () => {
+    const h = home();
+    const original = "port: 47821\nmode: root\n";
+    writeFileSync(join(h, "config.yml"), original);
+    const r = cafe(h, "connect", "127.0.0.1:4778", "--token", "shared");
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("is a Root");
+    expect(readFileSync(join(h, "config.yml"), "utf8")).toBe(original);
+  });
+
+  // #256: without an invitation there is no certificate, so writing mode/root/token would leave a
+  // config that looks configured but can never connect. Fail before any write.
+  it("connect without an invitation refuses an unenrolled machine", () => {
+    const h = home();
+    const original = "port: 47821\n";
+    writeFileSync(join(h, "config.yml"), original);
+    const r = cafe(h, "connect", "10.0.0.5:4777", "--token", "shared");
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("has not joined a Root");
+    expect(readFileSync(join(h, "config.yml"), "utf8")).toBe(original);
   });
 
   // #76: a malformed address used to be written to config.yml first, and only the live API (when
