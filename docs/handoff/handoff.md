@@ -192,9 +192,10 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
   <member>` still works — the product rule is "hide the address in the Web, keep direct CLI addressing".
 - **#246 / #247 / #249.** Settings is 560px with a section index; health and join are collapsed
   (health auto-opens on a failure); one Close instead of Cancel+Done. On this machine the Root returns
-  a **runnable** join command (real token, fresh invite); elsewhere it returns the template plus the
-  step that produces a code, and says so. The same-machine Web shows and copies the real token;
-  another device still gets only the mask. Tests: `tests/settings-token-join.test.ts`.
+  a **runnable** join command (real token, fresh invite, minted because a loopback caller can already
+  read the token); a non-loopback caller gets the template only. The same-machine Web shows and copies
+  the real token; another device still gets only the mask. Tests: `tests/settings-token-join.test.ts`,
+  `tests/join-hint.test.ts`.
 - **#152 / #172.** An interim-only batch of replies is shown without waking a model turn; a final
   reply or decline still wakes exactly one turn. The v4-11 spec now states plainly that an ordinary
   observer digest is displayed without a wake.

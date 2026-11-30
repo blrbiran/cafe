@@ -33,9 +33,11 @@ describe("settings token and join command (#249, #247)", () => {
         expect(cmd).not.toContain("TOKEN");
         expect(cmd).not.toContain("CODE");
       }
-      // The Web cannot hold the operator credential, so it is told what to run first.
-      expect(body.needsInvite).toBe(true);
-      expect(body.commands[0]).toContain("cafe host invite");
+      // #247/#249: a loopback Web may mint the invite, so the command is runnable as-is.
+      expect(body.needsInvite).toBe(false);
+      expect(body.commands[0]).toContain("--invite ");
+      expect(body.commands[0]).not.toContain("cafe host invite");
+      expect((body as { inviteExpiresAt?: number }).inviteExpiresAt).toBeGreaterThan(Date.now());
     } finally {
       await d.stop();
     }

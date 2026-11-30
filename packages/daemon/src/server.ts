@@ -660,10 +660,12 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     // so hand back a command that works; another device gets the same template, never the token.
     if (!isLoopback(req)) throw new RpcError("forbidden", "join commands are generated on the Root itself");
     if (!daemon.isRoot) throw new RpcError("not_root", "only the Root issues join commands");
-    const loopbackOperator = typeof req.headers["x-cafe-operator-key"] === "string" && daemon.verifyOperatorCredential(req.headers["x-cafe-operator-key"] as string);
     const body = await readJson(req).catch(() => ({}));
     const join = daemon.joinHint();
-    const invite = loopbackOperator ? daemon.createHostInvite({ ...(typeof body?.name === "string" && body.name ? { name: body.name } : {}) }) : undefined;
+    // #249/#247: a loopback request may already read the token from /api/settings, and the token is
+    // what authorizes enrolment — so minting the invite here adds no authority the caller lacks.
+    // The command a person copies from the Web therefore runs as-is on the machine they are sitting at.
+    const invite = daemon.createHostInvite({ ...(typeof body?.name === "string" && body.name ? { name: body.name } : {}) });
     const addresses = join.addresses?.length ? join.addresses : [join.address];
     const token = daemon.config.token ?? "";
     const commands = addresses.map((a) => `cafe connect ${a} --token ${token}${invite ? ` --invite ${invite.inviteCode}` : " --invite <code from cafe host invite>"}${join.caFingerprint ? ` --ca-fingerprint ${join.caFingerprint}` : ""}`);
