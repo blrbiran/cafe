@@ -548,6 +548,7 @@ describe("pi extension", () => {
   it("marks an unverified relay as a claim, not authenticated provenance (#149)", () => {
     const base: any = { orderId: "o", threadId: "t", turn: 1, from: { address: "cli@h" }, body: "q" };
     expect(orderPrompt({ ...base, via: { address: "orch@h" }, provenanceVerified: false })).toContain("the relay is unverified");
+    expect(orderPrompt({ ...base, via: { address: "orch@h" } })).toContain("the relay is unverified");
     expect(orderPrompt({ ...base, via: { address: "orch@h" }, provenanceVerified: true })).toContain("Relayed by orch@h.");
     expect(orderPrompt(base)).not.toContain("Relayed");
   });

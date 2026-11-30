@@ -133,7 +133,7 @@ export function orderPrompt(order: Order, self?: AgentRecord, attachments?: Arra
   // #149: an unverified `via` is a display claim, not authenticated provenance. Say so plainly
   // instead of passing it on as if a relaying Agent had been confirmed.
   const relay = order.via
-    ? [order.provenanceVerified === false
+    ? [order.provenanceVerified !== true
         ? `Note: ${order.via.address} claims to relay this; the relay is unverified (no authenticated actor).`
         : `Relayed by ${order.via.address}.`, ""]
     : [];

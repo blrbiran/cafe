@@ -141,14 +141,16 @@ describe("read-only runtime probe", () => {
       .map((dir) => join(dir, "pi"))
       .find((candidate) => { try { accessSync(candidate, constants.X_OK); return realpathSync(candidate); } catch { return false; } });
     if (!resolved) return;
+    // A global npm bin symlink legitimately resolves into its global node_modules.
     const realPi = realpathSync(resolved);
-    expect(realPi).not.toContain("node_modules");
+    const version = spawnSync(realPi, ["--version"], { encoding: "utf8", timeout: 5000 });
+    expect(version.status).toBe(0);
+    const match = /\b(\d+\.\d+)\.\d+\b/.exec(`${version.stdout}${version.stderr}`);
+    expect(match?.[1]).toBeDefined();
     const result = await probeReadonlyRuntime(realPi, "pi", SOURCE_EXTENSION, {
       home: join(root, "real-pi-home"), probeScript: PROBE, deadlineMs: 8000,
     });
-    expect(result).toMatchObject({ supported: true, protocol: 1 });
-    // #232: the result names the exact executable the probe resolved and ran.
-    expect(result.binary).toBe(realPi);
+    expect(result).toMatchObject({ supported: true, protocol: 1, binary: realPi, runtimeVersion: match![1] });
     expect(result.tools?.sort()).toEqual(expectedReadonlyTools("pi").sort());
   }, 20_000);
 
