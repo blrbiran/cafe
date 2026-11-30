@@ -30,7 +30,7 @@ import { runSessionHost, type HostMessage } from "./bridge/session-host.ts";
 import { CodexTuiEngine } from "./bridge/codex-tui.ts";
 import { discoverTeamRoster, skippedTeamRosterWarning, teamRosterNotFound } from "./team-roster.ts";
 import { cafeFileIsGitTracked, runInit } from "./init.ts";
-import { extensionFreshness, extensionPackageDir, installPiExtension, ompExtensionCommand, ompExtensionState, piExtensionState, removePiExtension, summarizeProcessError } from "./extension.ts";
+import { extensionFreshness, freshnessAdvice, extensionPackageDir, installPiExtension, ompExtensionCommand, ompExtensionState, piExtensionState, removePiExtension, summarizeProcessError } from "./extension.ts";
 import { runDoctor } from "./doctor.ts";
 import { claudeCommandPath, claudeCommandState, commandsStatus, installClaudeCommand, uninstallClaudeCommand } from "./commands.ts";
 import { claudePluginPlan, claudePluginState, MARKETPLACE as CLAUDE_MARKETPLACE, PLUGIN as CLAUDE_PLUGIN, pluginSource, writeClaudePlugin } from "./claude-plugin.ts";
@@ -1293,8 +1293,14 @@ function runsAs(a: Pick<AgentRecord, "mode" | "agent" | "access" | "background">
   return [a.agent, a.mode === "tui" ? (a.background ? "bg" : "tui") : undefined, a.access === "read-only" ? "ro" : a.access === "write" ? "rw" : undefined].filter(Boolean).join("·");
 }
 
-const printThreads = (list: ThreadMeta[], agents: Map<string, AgentRecord>) =>
-  list.map((t) => formatThreadRow(t, agents, time)).join("\n") || "(no threads)";
+const printThreads = (list: ThreadMeta[], agents: Map<string, AgentRecord>, full = false) =>
+  list.map((t) => {
+    const row = formatThreadRow(t, agents, time);
+    if (!full || !t.repliesFull) return row;
+    // #123: the whole latest answer, indented under its row, so one Pull answers "what was said".
+    const reply = t.replies[0];
+    return reply ? `${row}\n    ↳ ${agents.get(reply.agentId)?.address ?? reply.agentId}: ${reply.text.replace(/\n/g, "\n      ")}` : row;
+  }).join("\n") || "(no threads)";
 
 program
   .command("channel")
@@ -1323,9 +1329,11 @@ program
       .option("--before <ms>", "only Threads with activity before this timestamp", Number)
       .option("--cursor <cursor>", "continue from the previous page's nextCursor")
       .option("--limit <n>", "Threads per page", Number, 30)
+      .option("--full", "include each Thread's latest full reply (an observer's digest only previews it)")
       .action(async (name: string, o) => {
         await ensureDaemon();
         const q = new URLSearchParams({ limit: String(o.limit) });
+        if (o.full) q.set("full", "1");
         if (o.after !== undefined) q.set("after", String(o.after));
         if (o.before !== undefined) q.set("before", String(o.before));
         if (o.cursor) q.set("cursor", o.cursor);
@@ -1334,7 +1342,7 @@ program
         const agents = new Map((await api<AgentRecord[]>("/api/agents")).map((a) => [a.agentId, a]));
         const more = res.nextCursor ? `\nOlder Threads remain. Keep your filters and add --cursor ${res.nextCursor}.`
           : res.hasMore ? "\nOlder Threads remain. Use --before to narrow the time range." : "";
-        out(printThreads(res.threads, agents) + more, res);
+        out(printThreads(res.threads, agents, !!o.full) + more, res);
       }),
   );
 
@@ -1418,6 +1426,7 @@ program
   .option("--limit <n>", "events per page", Number)
   .option("--download <attachmentId>", "download this attachment")
   .option("--children", "include linked tasks and their latest results")
+  .option("--children-cursor <threadId>", "with --children: fetch the next page of linked tasks")
   .option("--order <orderId>", "show this exact Order's replies and task result")
   .option("--out <dir>", "download directory", ".")
   .option("--rm", "delete this finished Thread (and its search index, sessions, artifacts)")
@@ -1488,8 +1497,16 @@ program
     const targets = t.meta.targetStates?.length
       ? `targets: ${t.meta.targetStates.map((s) => `${agents.get(s.agentId)?.address ?? s.agentId} ${s.state}`).join(", ")}`
       : undefined;
-    const children = o.children
-      ? (await api<ThreadMeta[]>(`/api/threads?parent=${encodeURIComponent(id)}`)).filter((child) => child.parentThreadId === id)
+    const childPage = o.children || o.childrenCursor
+      ? await api<ThreadMeta[] | { children: ThreadMeta[]; hasMore?: boolean; nextCursor?: string }>(
+        `/api/threads?parent=${encodeURIComponent(id)}&limit=200&view=1${o.childrenCursor ? `&beforeId=${encodeURIComponent(o.childrenCursor)}` : ""}`,
+      ).catch(() => [] as ThreadMeta[])
+      : undefined;
+    // #134: older daemons return a plain array; a cursor is only offered when the daemon reports one.
+    const childList = Array.isArray(childPage) ? childPage : childPage?.children ?? [];
+    const childCursor = Array.isArray(childPage) ? undefined : childPage?.hasMore ? childPage.nextCursor : undefined;
+    const children = childPage
+      ? childList.filter((child) => child.parentThreadId === id)
       : undefined;
     const childView = children ? await api<{ isRoot?: boolean }>("/api/health").catch(() => undefined) : undefined;
     const lines = [
@@ -1502,11 +1519,11 @@ program
       ...(t.hiddenHeartbeats ? [`${t.hiddenHeartbeats} older heartbeat events hidden (add --heartbeat to show them).`] : []),
       ...(children ? ["", "Linked tasks:", ...(childView?.isRoot === false ? ["  This Host's view may omit tasks on other Hosts. Check the Root for the network view."] : []), ...(children.length ? children.flatMap((child) => [
         child.clarification
-          ? `  ${child.threadId} [${child.turns === 1 ? "needs your answer" : child.clarification.acknowledged ? "answer received" : child.status === "failed" ? "answer delivery failed" : "answer accepted"}] ${child.from.address}: ${child.clarification.question}`
+          ? `  ${child.threadId} [${child.turns === 1 ? (child.clarification.state === "expired" ? "expired: the asker is offline" : "needs your answer") : child.clarification.acknowledged ? "answer received" : child.status === "failed" ? "answer delivery failed" : "answer accepted"}] ${child.from.address}: ${child.clarification.question}`
           : `  ${child.threadId} [${child.status}] ${child.summary}`,
-        ...(child.clarification && child.turns === 1 ? [`    cafe answer ${id} ${child.threadId} '<answer>'`] : []),
+        ...(child.clarification && child.turns === 1 && child.clarification.state !== "expired" ? [`    cafe answer ${id} ${child.threadId} '<answer>'`] : []),
         ...child.replies.map((reply) => `    ${agents.get(reply.agentId)?.address ?? reply.agentId}: ${reply.text}`),
-      ]) : ["  (none)"])] : []),
+      ]) : ["  (none)"]), ...(childCursor ? [`  More linked tasks exist. Run:\n    cafe thread ${id} --children --children-cursor ${childCursor}`] : [])] : []),
     ];
     out(lines.join("\n"), children ? { ...t, children } : t);
   });
@@ -2619,7 +2636,7 @@ extension
 extension
   .command("status")
   .description("show whether pi / omp load the cafe extension")
-  .action(() => {
+  .action(async () => {
     const source = defaultExtensionPath();
     const pi = piExtensionState(homedir(), source);
     const omp = ompExtensionState(source);
@@ -2627,12 +2644,19 @@ extension
     // #222: a terminal running an extension older than this CLI behaves like the old build; show the
     // extension's build time so that is visible rather than guessed from behaviour.
     const built = fresh && !fresh.missing && fresh.mtime ? ` (built ${new Date(fresh.mtime).toLocaleString()})` : fresh?.missing ? " (file missing)" : "";
+    // #222: whether a registered member is older than the file, and what to do about it, needs the
+    // members' start times — which the stale flag alone (never set here) could not tell.
+    let advice: string | undefined;
+    if (fresh?.mtime) {
+      const agents = await api<AgentRecord[]>("/api/agents").catch(() => [] as AgentRecord[]);
+      advice = freshnessAdvice(fresh, agents.filter((a) => a.role === "barista").map((a) => ({ mode: a.mode, startedAt: a.registeredAt })));
+    }
     const lines = [
       `pi:  ${pi.installed ? "installed" : "not installed"} (${pi.settingsPath})`,
       `omp: ${omp.available ? (omp.installed ? "installed" : "not installed") : `unavailable (${omp.detail})`}`,
       ...(omp.available ? [] : ["     next: run `omp --version`; reinstall @oh-my-pi/pi-coding-agent"]),
       ...(source ? [`extension: ${source}${built}`] : []),
-      ...(fresh?.stale ? ["     a running terminal may still hold an older extension; restart that terminal to load this one"] : []),
+      ...(advice ? [`     ${advice}`] : []),
     ];
     out(lines.join("\n"), { source, fresh, pi, omp });
   });

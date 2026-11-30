@@ -29,3 +29,26 @@ describe("favicon fallback (#136)", () => {
     expect(existsSync(join(repo, "packages/web/public/favicon.ico"))).toBe(true);
   });
 });
+describe("icon URL carries a content fingerprint (#136)", () => {
+  it("serves /icon-<hash>.svg immutably and rewrites the HTML link to it", async () => {
+    const { mkdtempSync, mkdirSync, copyFileSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { startDaemon } = await import("./helpers.ts");
+    const dist = mkdtempSync(join(tmpdir(), "cafe-webdist-"));
+    mkdirSync(join(dist, "assets"), { recursive: true });
+    // A minimal built UI: one stable-named icon plus an index that names it.
+    copyFileSync(join(repo, "packages/web/public/icon.svg"), join(dist, "icon.svg"));
+    writeFileSync(join(dist, "index.html"), '<!doctype html><html><head><link rel="icon" type="image/svg+xml" sizes="any" href="/icon.svg" /></head><body></body></html>');
+    const d = await startDaemon("favicon-hash", { mode: "root", webDist: dist });
+    try {
+      const html = await (await fetch(`http://${d.addr}/`)).text();
+      const href = /rel="icon"[^>]*href="([^"]+)"/.exec(html)?.[1];
+      expect(href).toMatch(/^\/icon-[0-9a-f]{10}\.svg$/);
+      const icon = await fetch(`http://${d.addr}${href}`);
+      expect(icon.status).toBe(200);
+      expect(icon.headers.get("cache-control")).toContain("immutable");
+    } finally {
+      await d.stop();
+    }
+  });
+});

@@ -35,3 +35,20 @@ export function removableAgentAliases(a: AgentRecord): string[] {
 export function removableHostAliases(d: DaemonRecord | undefined): string[] {
   return d ? explicitAliases(d.aliases, [d.host, d.displayName]) : [];
 }
+
+/**
+ * #126: a roster member is shown as `duty · team` instead of `dev#1@host`. A member's Address is a
+ * delivery detail, not something a person should read or copy from the Web; the CLI still takes an
+ * explicit `--to <member>` when a person really needs to reach one directly.
+ */
+export function memberLabel(a: Pick<AgentRecord, "duty" | "member" | "name" | "team" | "teamChannel">): string | undefined {
+  if (!a.member && !a.duty) return undefined;
+  const role = a.duty ?? a.member ?? a.name;
+  return a.team ? `${role} · ${a.team}` : role;
+}
+
+/** The label to show for an Agent in a conversation: `duty · team` for a roster member, else its name. */
+export function participantLabel(a: AgentRecord | undefined, daemons: DaemonRecord[], fallback: string): string {
+  if (!a) return fallback;
+  return memberLabel(a) ?? agentLabel(a, daemons);
+}

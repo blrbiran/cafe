@@ -3,8 +3,9 @@ import type { AgentRecord, DaemonRecord } from "@cafe/protocol";
 import { api } from "./api.ts";
 import { chooseChannel, isActive, refreshStore, useStore } from "./store.ts";
 import { teamsIn } from "./teams.ts";
-import { agentAddress, agentLabel, hostLabel } from "./display.ts";
-import { hashFor, channelOfRoute, type Route } from "./route.ts";
+import { groupAgents } from "./agents.ts";
+import { agentLabel, hostLabel, memberLabel } from "./display.ts";
+import { hashFor, withChannel, channelOfRoute, type Route } from "./route.ts";
 import { setLang, useLang, useT } from "./i18n.ts";
 import { applyTheme, readTheme, type Theme } from "./theme.ts";
 import { Dot, KindTag, Pill } from "./ui/bits.tsx";
@@ -78,7 +79,29 @@ function readAgentsOpen(): boolean {
  * The menu opens on right-click (or the keyboard context-menu keys); a visible ⋯ button
  * would land on a second grid row and clutter the compact list.
  */
-function NavAgent({ a, daemons }: { a: AgentRecord; daemons: DaemonRecord[] }) {
+/** #126: one rail row for a whole roster — the team name, its channel and how many members are up. */
+function NavTeam({ group, daemons, t }: { group: Extract<ReturnType<typeof groupAgents>[number], { kind: "team" }>; daemons: DaemonRecord[]; t: ReturnType<typeof useT> }) {
+  const online = group.members.filter((m) => m.status !== "offline").length;
+  const duties = group.members.filter((m) => m.duty).map((m) => m.duty!).join(" · ");
+  const running = group.members.find((m) => m.currentThread);
+  return (
+    <a className="nav-subagent" href={withChannel({ page: "teams" }, group.channel)} title={`${group.team} · ${hostLabel(group.host, daemons)}`}>
+      <Dot tone={online > 0 ? "ok" : undefined} />
+      <div className="min-w-0">
+        <div className="flex items-center gap-1.5">
+          <span className="truncate text-sm font-semibold text-fg-strong">{group.team}</span>
+          <span className="kind-tag">#{group.channel}</span>
+        </div>
+        <div className="truncate text-[10px] text-muted">{duties || `${group.members.length}`}</div>
+      </div>
+      <span className={`text-[10px] ${online > 0 ? "text-ok" : "text-muted"}`}>
+        {running ? t.busy : `${online}/${group.members.length}`}
+      </span>
+    </a>
+  );
+}
+
+function NavAgent({ a, daemons, navChannel }: { a: AgentRecord; daemons: DaemonRecord[]; navChannel: string }) {
   const t = useT();
   const [open, setOpen] = useState(false);
   const [err, setErr] = useState<string>();
@@ -125,13 +148,27 @@ function NavAgent({ a, daemons }: { a: AgentRecord; daemons: DaemonRecord[] }) {
           <span className="truncate text-sm font-semibold text-fg-strong">{agentLabel(a, daemons)}</span>
           <KindTag a={a} />
         </div>
-        <div className="mono truncate text-[10px] text-muted" title={a.address}>
-          {agentAddress(a, daemons)}
+        <div className="flex items-baseline gap-1.5 text-[10px] text-muted">
+          <span className="truncate" title={a.address}>{memberLabel(a) ?? a.name}</span>
+          <span className={`shrink-0 ${a.status === "offline" ? "text-muted" : a.status === "busy" ? "text-info" : "text-ok"}`}>
+            {a.status === "offline" ? t.offline : a.status === "busy" ? t.busy : t.idle}
+          </span>
         </div>
       </div>
-      <span className={`text-[10px] ${a.status === "offline" ? "text-muted" : a.status === "busy" ? "text-info" : "text-ok"}`}>
-        {a.status === "offline" ? t.offline : a.status === "busy" ? t.busy : t.idle}
-      </span>
+      {/* #253: the row itself is not clickable, so give the menu a real, visible affordance. */}
+      <button
+        type="button"
+        className="nav-agent-more"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-label={`${t.agentActions}: ${agentLabel(a, daemons)}`}
+        onClick={(e) => {
+          e.stopPropagation();
+          setOpen((v) => !v);
+        }}
+      >
+        ⋯
+      </button>
       {open && (
         <div ref={menuRef} className="well absolute right-1 top-full z-20 flex min-w-32 flex-col gap-1 p-1 text-xs shadow-lg">
           <button type="button" className="btn-sm text-left" onClick={rename}>
@@ -143,6 +180,11 @@ function NavAgent({ a, daemons }: { a: AgentRecord; daemons: DaemonRecord[] }) {
           <button type="button" className="btn-sm text-left" onClick={() => void navigator.clipboard?.writeText(a.address).catch(() => {})}>
             {t.copyAddress}
           </button>
+          {/* #255/#253: the row itself stays a menu trigger, but a person can now jump to this
+              Agent's conversations from it. */}
+          <a className="btn-sm text-left" href={hashFor({ page: "feed", filter: "all", channel: navChannel, agent: a.agentId })} onClick={() => setOpen(false)}>
+            {t.showConversations}
+          </a>
         </div>
       )}
       {err && <div className="absolute right-1 top-full z-20 mt-24 w-48 rounded bg-danger/10 p-1 text-[10px] text-danger">{err}</div>}
@@ -232,9 +274,13 @@ export function Shell({
     });
 
   const active = threads.filter((x) => isActive(x.status)).length;
-  const baristas = Object.values(agents)
+  const baristaList = Object.values(agents)
     .filter((a) => a.role === "barista")
     .sort((a, b) => a.host.localeCompare(b.host) || a.address.localeCompare(b.address));
+  // #126: a roster's members collapse into one row (`team online/total`). A member's Address is a
+  // delivery detail; the rail shows the team, and the Agents page keeps the per-member duties.
+  const rail = groupAgents(baristaList);
+  const baristas = baristaList;
   // #119: the channel is workspace-wide; a page without one reads it from the URL prefix.
   const navChannel = channelOfRoute(window.location.hash);
   const channels = useStore((s) => s.channels);
@@ -295,7 +341,7 @@ export function Shell({
           {nav.slice(0, 1).map((n) => (
             <a
               key={n.page}
-              href={hashFor(n.route)}
+              href={withChannel(n.route, navChannel)}
               aria-current={current === n.page ? "page" : undefined}
               className={`navitem ${current === n.page ? "is-current" : ""}`}
             >
@@ -317,11 +363,11 @@ export function Shell({
               </span>
             </button>
             <div id="agents-sub" className="nav-sublist" hidden={!agentsOpen}>
-              {baristas.length === 0 && <div className="hint px-2 py-1">{t.agentsEmpty}</div>}
-              {baristas.map((a) => (
-                <NavAgent key={a.agentId} a={a} daemons={daemons} />
-              ))}
-              <a className="nav-sublink" href={hashFor({ page: "agents" })} aria-current={current === "agents" ? "page" : undefined}>
+              {rail.length === 0 && <div className="hint px-2 py-1">{t.agentsEmpty}</div>}
+              {rail.map((g) => g.kind === "team"
+                ? <NavTeam key={g.key} group={g} daemons={daemons} t={t} />
+                : <NavAgent key={g.members[0].agentId} a={g.members[0]} daemons={daemons} navChannel={navChannel} />)}
+              <a className="nav-sublink" href={withChannel({ page: "agents" }, navChannel)} aria-current={current === "agents" ? "page" : undefined}>
                 <span>{t.agentsAll}</span>
                 <span aria-hidden="true">→</span>
               </a>
@@ -332,7 +378,7 @@ export function Shell({
           {nav.slice(1).map((n) => (
             <a
               key={n.page}
-              href={hashFor(n.route)}
+              href={withChannel(n.route, navChannel)}
               aria-current={current === n.page ? "page" : undefined}
               className={`navitem ${current === n.page ? "is-current" : ""}`}
             >

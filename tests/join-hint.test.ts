@@ -2,8 +2,10 @@ import { afterEach, describe, expect, it } from "vitest";
 import { startDaemon } from "./helpers.ts";
 
 // #18 (narrowed): the Web does not edit the token (rotating it drops every child at once). Instead the
-// Root's Settings shows how to add another machine: its address and CA fingerprint. The token itself
-// never leaves the API (safe-by-default); the hint says where to read it.
+// Root's Settings shows how to add another machine: its address and CA fingerprint.
+// #249: the same-machine Web may also read the token, because that person can already run
+// `cafe config get token` (their proof is being at the keyboard). A request from another machine —
+// or a rebound page, which fails the Host check first — still gets only the mask.
 //
 // Own file: a TLS Daemon adds its CA to the process-wide trust store.
 const cleanup: Array<() => Promise<void> | void> = [];
@@ -13,16 +15,19 @@ afterEach(async () => {
 
 const settings = async (addr: string) => {
   const res = await fetch(`http://${addr}/api/settings`);
-  return { text: await res.clone().text(), body: (await res.json()) as { join?: { address: string; caFingerprint?: string } } };
+  return { text: await res.clone().text(), body: (await res.json()) as { join?: { address: string; caFingerprint?: string }; tokenHint?: string } };
 };
 
 describe("Settings shows how to join this Root", () => {
-  it("gives the Root's main address and CA fingerprint, never the token", async () => {
+  it("gives the Root's main address and CA fingerprint, and the token only on this machine", async () => {
     const root = await startDaemon("jroot", { mode: "root", config: { security: { mode: "tls", tls: { port: 0 } } } });
     cleanup.push(root.stop);
     const { text, body } = await settings(root.addr);
     expect(body.join).toEqual({ address: `127.0.0.1:${root.server.tlsPort}`, addresses: [`127.0.0.1:${root.server.tlsPort}`], advertised: true, caFingerprint: `sha256:${root.daemon.tlsStatus().caFingerprint}`, rootHostId: root.daemon.hostId });
-    expect(text).not.toContain("t0k");
+    // #249: this request is from the machine itself, so the token is offered for one-click copy...
+    expect(text).toContain("t0k");
+    // ...while the mask stays in the payload for any other device.
+    expect(body.tokenHint).toContain("•");
   }, 30_000);
 
   it("has no CA fingerprint in plaintext mode and no join hint on a child", async () => {

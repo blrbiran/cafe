@@ -789,3 +789,16 @@ describe("team sessions (v4-13)", () => {
     expect(updates).toHaveLength(1);
   });
 });
+
+describe("a duty miss explains why (#192)", () => {
+  it("says the duty holders are offline instead of a bare 'duty developer'", async () => {
+    const d = await startDaemon("duty-reason", { mode: "root" });
+    cleanup.push(d.stop);
+    d.daemon.publishRoster(d.home, TeamSpec.parse({ name: "lab", channel: "lab", members: [{ name: "dev", duty: "developer", dir: ".", mode: "headless" }] }));
+    // The member is in the roster but never registers, so the duty has no online holder.
+    const order = { orderId: "o", threadId: "t", kind: "order", channel: "lab", from: { id: "cli:x", address: "cli@root", host: d.daemon.host }, body: "x", to: "developer", createdAt: 1, chain: [], depth: 0, history: [], turn: 1 } as never;
+    const decision = (d.daemon as unknown as { explicitDecision(o: unknown): { failure?: string; reason?: string } }).explicitDecision(order);
+    expect(decision.failure).toBe("no_online_barista");
+    expect(decision.reason).toContain("nobody holding developer is online");
+  });
+});

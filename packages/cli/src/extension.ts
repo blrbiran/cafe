@@ -23,6 +23,23 @@ export function extensionFreshness(source: string, opts: { newerThan?: number } 
   }
 }
 
+/**
+ * #222: the running-process surface, next to the file's age. A headless worker is respawned by the
+ * supervisor, so "restart it" is wrong advice; a TUI/omp member must be restarted by hand. Given
+ * the extension's own mtime and the newest start time among registered members, say which it is.
+ */
+export function freshnessAdvice(fresh: { mtime?: number; missing?: true }, members: Array<{ mode?: string; startedAt?: number }>): string | undefined {
+  if (!fresh.mtime || fresh.missing) return undefined;
+  const older = members.filter((m) => m.startedAt !== undefined && m.startedAt < fresh.mtime!);
+  if (!older.length) return undefined;
+  const headless = older.filter((m) => m.mode === "headless").length;
+  const manual = older.length - headless;
+  const parts: string[] = [];
+  if (manual) parts.push(`${manual} terminal member(s) started before this extension; restart them to load it`);
+  if (headless) parts.push(`${headless} headless member(s) will pick it up when the daemon respawns them`);
+  return parts.join("; ");
+}
+
 function readJson(path: string): any {
   try {
     return JSON.parse(readFileSync(path, "utf8")) ?? {};

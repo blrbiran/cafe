@@ -89,7 +89,24 @@ function loadStatic(dist: string): Map<string, StaticFile> {
     }
   };
   walk(dist, "");
+  // #136: `/icon.svg` is a stable name, so a browser that once cached it can keep a stale tab icon.
+  // Register a content-fingerprinted alias (`/icon-<hash>.svg`, immutable) and point the HTML at it.
+  const icon = files.get("icon.svg");
+  if (icon) {
+    const hash = icon.etag.replace(/"/g, "").slice(0, 10);
+    files.set(`icon-${hash}.svg`, icon);
+  }
   return files;
+}
+
+/**
+ * #136: rewrite the static icon link in an HTML page to its fingerprinted alias, so a release that
+ * changes the art changes the URL. Any other markup is left byte-identical.
+ */
+function fingerprintIcons(html: Buffer, statics: Map<string, StaticFile>): Buffer {
+  const alias = [...statics.keys()].find((k) => /^icon-[0-9a-f]+\.svg$/.test(k));
+  if (!alias) return html;
+  return Buffer.from(html.toString("utf8").replaceAll('href="/icon.svg"', `href="/${alias}"`));
 }
 
 function isLoopback(req: IncomingMessage): boolean {
@@ -407,6 +424,13 @@ export function startServer(daemon: Daemon, opts: { port: number; bind?: string;
         res.writeHead(304, headers);
         return res.end();
       }
+      if (html) {
+        // #136: an HTML body is small and must carry the fingerprinted icon URL, so it is never the
+        // pre-gzipped copy.
+        const body = fingerprintIcons(file.body, statics);
+        res.writeHead(200, headers);
+        return res.end(body);
+      }
       const accepts = (req.headers["accept-encoding"] ?? "").toString();
       const useGzip = file.gz !== undefined && /\bgzip\b/.test(accepts);
       if (useGzip) headers["content-encoding"] = "gzip";
@@ -630,6 +654,28 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
         })
       : send(res, 200, { ca: null, fingerprint256: null, note: "TLS is off (security.mode: plaintext)" });
   }
+  if (m === "POST" && path === "/api/host/join-command") {
+    // #247: the Settings drawer used to print a template whose `<token>` and `CODE` placeholders
+    // could not run. On the Root itself (loopback only) the person already holds both credentials,
+    // so hand back a command that works; another device gets the same template, never the token.
+    if (!isLoopback(req)) throw new RpcError("forbidden", "join commands are generated on the Root itself");
+    if (!daemon.isRoot) throw new RpcError("not_root", "only the Root issues join commands");
+    const loopbackOperator = typeof req.headers["x-cafe-operator-key"] === "string" && daemon.verifyOperatorCredential(req.headers["x-cafe-operator-key"] as string);
+    const body = await readJson(req).catch(() => ({}));
+    const join = daemon.joinHint();
+    const invite = loopbackOperator ? daemon.createHostInvite({ ...(typeof body?.name === "string" && body.name ? { name: body.name } : {}) }) : undefined;
+    const addresses = join.addresses?.length ? join.addresses : [join.address];
+    const token = daemon.config.token ?? "";
+    const commands = addresses.map((a) => `cafe connect ${a} --token ${token}${invite ? ` --invite ${invite.inviteCode}` : " --invite <code from cafe host invite>"}${join.caFingerprint ? ` --ca-fingerprint ${join.caFingerprint}` : ""}`);
+    return send(res, 200, {
+      commands,
+      ...(invite ? { inviteExpiresAt: invite.expiresAt, inviteHost: invite.host } : {}),
+      // A person without the operator credential still gets the exact shape; they only need to run
+      // `cafe host invite` first for the code.
+      needsInvite: !invite,
+      join,
+    });
+  }
   if (m === "POST" && path === "/api/host/invites") {
     const operatorKey = req.headers["x-cafe-operator-key"];
     if (!isLoopback(req) || typeof operatorKey !== "string" || !daemon.verifyOperatorCredential(operatorKey)) {
@@ -736,9 +782,14 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
   }
   if (m === "GET" && path === "/api/settings") {
     const token = daemon.config.token ?? "";
+    const loopback = isLoopback(req);
     return send(res, 200, {
       root: daemon.config.root,
       tokenSet: !!token,
+      // #249: on this machine the person can already read the token with `cafe config get token`,
+      // so showing it to the local Web adds convenience, not authority. A request from another
+      // device (or a rebound page) still gets only the mask.
+      ...(token && loopback ? { token } : {}),
       // The last 4 characters help tell tokens apart; a short token would be shown whole, so mask it all.
       ...(token ? { tokenHint: token.length >= 12 ? `${"•".repeat(token.length - 4)}${token.slice(-4)}` : "•".repeat(8) } : {}),
       // How another machine joins this Root (#18): the address and CA pin, never the token itself.
@@ -818,19 +869,31 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     const status = parseStatus(url.searchParams.get("status"));
     const before = parseBefore(url.searchParams.get("before"));
     const beforeId = url.searchParams.get("beforeId") ?? undefined;
-    if (beforeId !== undefined && (before === undefined || !/^[a-zA-Z0-9_.-]{1,128}$/.test(beforeId))) {
-      throw new RpcError("bad_request", "beforeId requires a timestamp and a valid Thread ID");
-    }
     const channel = url.searchParams.get("channel");
     const parent = url.searchParams.get("parent");
+    if (!parent && beforeId !== undefined && (before === undefined || !/^[a-zA-Z0-9_.-]{1,128}$/.test(beforeId))) {
+      // Feed paging pairs the timestamp with the id; a child page uses `beforeId` alone (#134).
+      throw new RpcError("bad_request", "beforeId requires a timestamp and a valid Thread ID");
+    }
     // v4-13 (#112): the clarification/assignment sub-Threads of one Thread.
     if (parent) {
-      const view = await daemon.childView(parent, limit);
+      // #134: a child page takes `beforeId` (the previous page's `nextCursor`) and reports
+      // `hasMore`/`nextCursor`, so more than one page of children is reachable.
+      const childBefore = url.searchParams.get("beforeId") ?? undefined;
+      if (childBefore !== undefined && !/^[a-zA-Z0-9_.-]{1,128}$/.test(childBefore)) throw new RpcError("bad_request", "beforeId must be a Thread ID");
+      const view = await daemon.childView(parent, limit, childBefore);
       const children = view.children.filter((r) => (!status || r.status === status) && (!channel || (r.channel ?? "default") === channel));
-      return send(res, 200, url.searchParams.get("view") === "1" ? { children, partial: view.partial } : children);
+      return send(res, 200, url.searchParams.get("view") === "1"
+        ? { children, partial: view.partial, hasMore: view.partial, ...(view.nextCursor ? { nextCursor: view.nextCursor } : {}) }
+        : children);
     }
-    const rows = channel ? daemon.store.listThreadsIn(channel, limit, status, before, beforeId) : daemon.store.listThreads(limit, status, before, beforeId);
-    return send(res, 200, await daemon.projectTaskMetas(rows));
+    // #255: "this Agent's conversations" is an indexed participant query, not a client-side window.
+    const agent = url.searchParams.get("agent");
+    if (agent !== null && !/^[a-zA-Z0-9_.:-]{1,128}$/.test(agent)) throw new RpcError("bad_request", "agent must be an Agent ID");
+    const rows = agent
+      ? daemon.store.listThreadsByParticipant(agent, limit, before, beforeId).filter((r) => !channel || (r.channel ?? "default") === channel)
+      : channel ? daemon.store.listThreadsIn(channel, limit, status, before, beforeId) : daemon.store.listThreads(limit, status, before, beforeId);
+    return send(res, 200, await daemon.projectTaskMetas(status ? rows.filter((r) => r.status === status) : rows));
   }
   if (m === "GET" && path === "/api/search") {
     const q = url.searchParams.get("q") ?? "";
@@ -869,6 +932,7 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
       ...(Number.isFinite(afterRaw) && afterRaw > 0 ? { after: afterRaw } : {}),
       ...(Number.isFinite(beforeRaw) && beforeRaw > 0 ? { before: beforeRaw } : {}),
       limit: parseLimit(url.searchParams.get("limit"), 50),
+      ...(url.searchParams.get("full") === "1" ? { full: true } : {}),
     });
     page.threads = await daemon.projectTaskMetas(page.threads);
     return send(res, 200, page);

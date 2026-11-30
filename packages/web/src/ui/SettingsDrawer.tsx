@@ -32,6 +32,7 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
   const [write, setWrite] = useState(false);
   const [conn, setConn] = useState<Awaited<ReturnType<typeof api.settings>>>();
   const [joinCopied, setJoinCopied] = useState<string | null>(null);
+  const [joinCmd, setJoinCmd] = useState<import("../join.ts").JoinCommand>();
   const [rt, setRt] = useState<RuntimeConfig>();
   const [advertise, setAdvertise] = useState("");
   const [retention, setRetention] = useState("");
@@ -69,7 +70,10 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
       .catch(() => setBaristas([]));
     api
       .settings()
-      .then(setConn)
+      .then((c) => {
+        setConn(c);
+        if (c.join && c.token) api.joinCommand().then(setJoinCmd).catch(() => setJoinCmd(undefined));
+      })
       .catch(() => setConn(undefined));
     api
       .config()
@@ -201,7 +205,7 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
   const routerText = router ? `${router.router}${router.model ? ` (${router.model})` : ""}` : "…";
 
   return (
-    <aside aria-label={t.settingsTitle} className={`settings-drawer fixed inset-y-0 right-0 z-40 flex w-[min(430px,100vw)] flex-col border-l border-line bg-page shadow-float ${closing ? "is-closing" : ""}`}>
+    <aside aria-label={t.settingsTitle} className={`settings-drawer fixed inset-y-0 right-0 z-40 flex w-[min(560px,100vw)] flex-col border-l border-line bg-page shadow-float ${closing ? "is-closing" : ""}`}>
       <div className="flex items-center gap-2 border-b border-line px-4 py-3">
         <button type="button" className="iconbtn" aria-label={t.settingsTitle} onClick={onClose}>
           ✕
@@ -211,6 +215,31 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
           <div className="mono text-[11px] text-muted">{t.settingsSub}</div>
         </div>
       </div>
+
+      {/* #246: a 12-section drawer needs a table of contents, not a 4.7-screen scroll. */}
+      <nav aria-label={t.settingsContents} className="flex flex-wrap gap-1 border-b border-line px-3 py-2">
+        {([
+          ["settings-this-machine", t.settingsThisMachine],
+          ["settings-machines", t.settingsMachines],
+          ["settings-barista-start", t.settingsStartBarista],
+          ["settings-routing", t.settingsRouting],
+          ["settings-agents", t.settingsAgents],
+          ["settings-baristas", t.settingsBaristas],
+          ["settings-network", t.settingsNetwork],
+          ["settings-connection", t.settingsConnection],
+          ["settings-health", t.settingsHealth],
+          ["settings-join", t.settingsJoinTitle],
+        ] as Array<[string, string]>).map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            className="chip px-2 py-1 text-[11px]"
+            onClick={() => document.getElementById(id)?.scrollIntoView({ block: "start" })}
+          >
+            {label}
+          </button>
+        ))}
+      </nav>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
         {notice && (
@@ -224,7 +253,7 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
           </div>
         )}
 
-        <section className="mb-5 border-b border-line pb-4">
+        <section id="settings-this-machine" className="mb-5 scroll-mt-3 border-b border-line pb-4">
           <h3 className="m-0 text-sm font-semibold text-fg-strong">{t.settingsThisMachine}</h3>
           <p className="mt-1 mb-2.5 text-xs text-muted">{t.settingsThisMachineDesc}</p>
           <div className="flex items-end gap-2">
@@ -264,7 +293,7 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
           </div>
         </section>
 
-        <section className="mb-5 border-b border-line pb-4">
+        <section id="settings-machines" className="mb-5 scroll-mt-3 border-b border-line pb-4">
           <h3 className="m-0 text-sm font-semibold text-fg-strong">{t.settingsMachines}</h3>
           <p className="mt-1 mb-2.5 text-xs text-muted">{t.settingsMachinesDesc}</p>
           {daemons.map((d) => (
@@ -332,7 +361,7 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
           ))}
         </section>
 
-        <section className="mb-5 border-b border-line pb-4">
+        <section id="settings-update" className="mb-5 scroll-mt-3 border-b border-line pb-4">
           <h3 className="m-0 text-sm font-semibold text-fg-strong">{t.settingsUpdate}</h3>
           <p className="mt-1 mb-2.5 text-xs text-muted">{t.settingsUpdateDesc}</p>
           <div className="well flex flex-col gap-1 p-2 text-xs">
@@ -349,7 +378,7 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
           </div>
         </section>
 
-        <section className="mb-5 border-b border-line pb-4">
+        <section id="settings-barista-start" className="mb-5 scroll-mt-3 border-b border-line pb-4">
           <h3 className="m-0 text-sm font-semibold text-fg-strong">{t.settingsStartBarista}</h3>
           <p className="mt-1 mb-2.5 text-xs text-muted">{t.settingsStartDesc}</p>
           <div className="flex items-end gap-2">
@@ -378,7 +407,7 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
           )}
         </section>
 
-        <section className="mb-5 border-b border-line pb-4">
+        <section id="settings-routing" className="mb-5 scroll-mt-3 border-b border-line pb-4">
           <h3 className="m-0 text-sm font-semibold text-fg-strong">{t.settingsRouting}</h3>
           <p className="mt-1 mb-2.5 text-xs text-muted">{t.settingsRoutingDesc}</p>
           <div className="flex items-end gap-2">
@@ -407,7 +436,7 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
         </section>
 
         {rt && rt.pending.length > 0 && (
-          <section className="mb-5 border-b border-line pb-4" data-testid="pending-config">
+          <section id="settings-pending" className="mb-5 scroll-mt-3 border-b border-line pb-4" data-testid="pending-config">
             <h3 className="m-0 text-sm font-semibold text-fg-strong">{t.settingsPending}</h3>
             <p className="mt-1 mb-2.5 text-xs text-muted">{t.settingsPendingDesc}</p>
             <div className="well flex flex-col gap-2 text-xs">
@@ -425,8 +454,11 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
         )}
 
         {checks && checks.length > 0 && (
-          <section className="mb-5 border-b border-line pb-4">
-            <h3 className="m-0 text-sm font-semibold text-fg-strong">{t.settingsHealth}</h3>
+          <section id="settings-health" className="mb-5 scroll-mt-3 border-b border-line pb-4">
+            <details open={checks.some((c) => c.level === "fail")}>
+              <summary className="cursor-pointer text-sm font-semibold text-fg-strong">
+                {t.settingsHealth}{checks.some((c) => c.level === "fail") ? ` · ${t.settingsHealthFail}` : ""}
+              </summary>
             <p className="mt-1 mb-2.5 text-xs text-muted">{t.settingsHealthDesc}</p>
             <div className="well flex flex-col gap-2 text-xs">
               {checks.map((c) => (
@@ -442,10 +474,11 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
                 </div>
               ))}
             </div>
+            </details>
           </section>
         )}
 
-        <section className="mb-5 border-b border-line pb-4">
+        <section id="settings-agents" className="mb-5 scroll-mt-3 border-b border-line pb-4">
           <h3 className="m-0 text-sm font-semibold text-fg-strong">{t.settingsAgents}</h3>
           <p className="mt-1 mb-2.5 text-xs text-muted">{t.settingsAgentsDesc}</p>
           {agentList.map((a) => (
@@ -495,7 +528,7 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
           ))}
         </section>
 
-        <section className="mb-5 border-b border-line pb-4">
+        <section id="settings-baristas" className="mb-5 scroll-mt-3 border-b border-line pb-4">
           <h3 className="m-0 text-sm font-semibold text-fg-strong">{t.settingsBaristas}</h3>
           <p className="mt-1 mb-2.5 text-xs text-muted">{t.settingsBaristasDesc}</p>
           {baristas === undefined ? (
@@ -519,7 +552,7 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
           )}
         </section>
 
-        <section className="mb-5 border-b border-line pb-4">
+        <section id="settings-network" className="mb-5 scroll-mt-3 border-b border-line pb-4">
           <h3 className="m-0 text-sm font-semibold text-fg-strong">{t.settingsNetwork}</h3>
           <p className="mt-1 mb-2.5 text-xs text-muted">{t.settingsNetworkDesc}</p>
           <div className="flex flex-col gap-2">
@@ -540,17 +573,26 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
         <EncryptedAccess />
 
         {conn?.join && (
-          <section className="mb-5 border-b border-line pb-4">
-            <h3 className="m-0 text-sm font-semibold text-fg-strong">{t.settingsJoinTitle}</h3>
+          <section id="settings-join" className="mb-5 scroll-mt-3 border-b border-line pb-4">
+            <details>
+              <summary className="cursor-pointer text-sm font-semibold text-fg-strong">{t.settingsJoinTitle}</summary>
             <p className="mt-1 mb-2 text-xs text-muted">{t.settingsJoinDesc}</p>
             {(() => {
-              const cmds = joinCommands(conn.join);
+              // #247: on this machine, prefer the command the Root actually minted (real token, real
+              // invite). Another device, or a Root without the operator credential, gets the template
+              // plus the exact step that produces a code — never a placeholder pretending to run.
+              const cmds = joinCmd && joinCmd.commands.length ? joinCmd.commands : joinCommands(conn.join);
               return (
                 <div className="flex flex-col gap-2 text-xs">
-                  <div className="flex flex-col gap-1">
-                    <span className="text-muted">{t.settingsJoinToken}</span>
-                    {conn.join?.rootHostId && <span className="text-muted">{t.settingsJoinInvite}</span>}
-                  </div>
+                  {joinCmd?.inviteExpiresAt ? (
+                    <span className="text-muted">{t.settingsJoinInviteReady(new Date(joinCmd.inviteExpiresAt).toLocaleTimeString())}</span>
+                  ) : (
+                    <div className="flex flex-col gap-1">
+                      <span className="text-muted">{t.settingsJoinToken}</span>
+                      {conn.join?.rootHostId && <span className="text-muted">{t.settingsJoinInvite}</span>}
+                    </div>
+                  )}
+                  {joinCmd?.needsInvite && !conn.token && <span className="text-warn">{t.settingsJoinNeedsLocal}</span>}
                   {cmds.length > 1 && <p className="m-0 text-muted">{t.settingsJoinMany(cmds.length)}</p>}
                   {cmds.map((cmd) => (
                     <div key={cmd} className="well flex flex-col gap-2">
@@ -574,10 +616,11 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
                 </div>
               );
             })()}
+            </details>
           </section>
         )}
 
-        <section>
+        <section id="settings-connection" className="scroll-mt-3">
           <h3 className="m-0 text-sm font-semibold text-fg-strong">{t.settingsConnection}</h3>
           <p className="mt-1 mb-2 text-xs text-muted">{t.settingsRestartDesc}</p>
           <div className="well flex flex-col gap-1.5 text-xs">
@@ -587,8 +630,14 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
             </div>
             <div className="flex items-center justify-between gap-3">
               <span className="text-muted">{t.settingsToken}</span>
-              <span className="mono truncate text-fg-strong">{conn ? (conn.tokenSet ? conn.tokenHint : t.settingsTokenNotSet) : t.settingsLoading}</span>
+              <span className="mono truncate text-fg-strong">{conn ? (conn.tokenSet ? (conn.token ?? conn.tokenHint) : t.settingsTokenNotSet) : t.settingsLoading}</span>
             </div>
+            {/* #249: the join command needs the real token; on this machine it is one click away. */}
+            {conn?.token && (
+              <button type="button" className="btn-sm self-start" onClick={() => { void navigator.clipboard?.writeText(conn.token!).then(() => setNotice(t.copied), () => {}); }}>
+                {t.settingsCopyToken}
+              </button>
+            )}
           </div>
           <div className="mono mt-2 text-xs text-warn">cafe daemon restart</div>
           {token && (
@@ -604,11 +653,9 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
       </div>
 
       <div className="flex justify-end gap-2 border-t border-line bg-card px-4 py-3">
-        <button type="button" onClick={onClose}>
-          {t.cancel}
-        </button>
+        {/* #246: every setting takes effect immediately, so there is no draft to cancel — one Close. */}
         <button type="button" className="btn-primary" onClick={onClose}>
-          {t.settingsDone}
+          {t.settingsClose}
         </button>
       </div>
     </aside>

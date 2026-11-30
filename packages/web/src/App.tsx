@@ -3,7 +3,7 @@ import { authState } from "./auth.ts";
 import { TokenGate } from "./ui/TokenGate.tsx";
 import { PlainHttpBanner } from "./ui/Security.tsx";
 import { Shell } from "./Shell.tsx";
-import { channelOfRoute, navigate, useRoute } from "./route.ts";
+import { channelOfRoute, navigate, useRoute, canonicalizeRoute } from "./route.ts";
 import { closeThread, openThread, syncChannel, useStore } from "./store.ts";
 import { useT } from "./i18n.ts";
 import { FeedPage } from "./pages/Feed.tsx";
@@ -52,6 +52,10 @@ export function App() {
   useEffect(() => {
     syncChannel(channel);
   }, [route.page, channel]);
+  // #255: the landing page gets a real URL (#/), so refresh, share and back describe the same view.
+  useEffect(() => {
+    canonicalizeRoute();
+  }, []);
   const detail = usePresence(!!threadId);
   const settings = usePresence(settingsOpen);
   // Remember the last Thread so the drawer still has content while it animates out.
@@ -154,7 +158,7 @@ export function App() {
       ) : route.page === "thread" ? (
         <FeedPage filter={from} channel={channel} />
       ) : (
-        <FeedPage filter={route.filter} channel={route.channel} />
+        <FeedPage filter={route.filter} channel={route.channel} {...(route.agent ? { agent: route.agent } : {})} />
       )}
     </Shell>
   );

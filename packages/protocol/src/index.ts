@@ -181,7 +181,7 @@ export type TeamRosterUpdate = z.infer<typeof TeamRosterUpdate>;
  * It is deliberately short: it is injected once per process, and the roster is repeated only as
  * a compact list.
  */
-export function renderTeamPlaybook(input: { team: string; channel: string; self: TeamRosterEntry; orchestrator: string; roster: TeamRosterEntry[] }): string {
+export function renderTeamPlaybook(input: { team: string; channel: string; self: TeamRosterEntry; orchestrator: string; roster: TeamRosterEntry[]; fullTextAvailable?: boolean }): string {
   const { team, channel, self, orchestrator, roster } = input;
   const who = `You are ${self.name}${self.duty ? ` (${self.duty})` : ""} in team "${team}", channel #${channel}. The team's orchestrator (front door) is ${orchestrator}.`;
   const lines = [
@@ -215,6 +215,8 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       "Your job as an observer:",
       "- Normal routing excludes you. Acknowledge and reply to directly addressed Orders. Do not act on Orders you only saw in a digest.",
       `- You learn what happens from one channel digest each interval; to read detail, use \`cafe channel threads ${channel}\` and \`cafe thread <id>\`.`,
+      // #123: say how to get a full answer in one step; a digest clips long replies.
+      `- For a full answer without opening every Thread, run \`cafe channel threads ${channel} --full\`; the digest only carries a preview.`,
       "- Speak up only when something is wrong: a claim of completion that did not happen, a mis-route, repeated delivery, or context that is clearly bloated.",
       `- Report an anomaly to the orchestrator with to: \"${orchestrator}\" in one short message; do not take over the fix.`,
       "- Base a conclusion on what you actually ran or read; one sample is not a pattern.",
@@ -457,7 +459,11 @@ export const Order = z.object({
   humanClarifications: z.literal(true).optional(),
   /** The first turn publishes a question for the owner of its human parent. */
   needsHuman: z.literal(true).optional(),
-  /** A validated human answer, pinned to the Agent that published the question. */
+  /**
+   * A validated human answer, pinned to the Agent instance the answer is delivered to. After a
+   * restart that is the asker's successor (same roster identity, new agentId), so this is not
+   * always the `from` of the clarification Thread (#208/#244).
+   */
   clarificationRecipient: Party.optional(),
   /** This Order was created with an explicit escalation (v4-11). */
   escalate: z.boolean().optional(),
@@ -642,6 +648,45 @@ export type TaskStatus = z.infer<typeof TaskStatus>;
 export const TargetState = z.enum(["pending", "acked", "replied", "declined", "failed", "skipped", "overridden"]);
 export type TargetState = z.infer<typeof TargetState>;
 
+/**
+ * #255: every Agent that took part in a Thread — who asked, who was targeted, who replied or
+ * declined. Pure and derived, so the store's participant index and the Web filter agree.
+ */
+export function threadParticipants(meta: Pick<ThreadMeta, "from" | "replies" | "declines">): string[] {
+  const ids = new Set<string>();
+  if (meta.from?.id) ids.add(meta.from.id);
+  // A target is only a routing candidate; it may never have answered. Participation means the
+  // Agent actually replied or declined (the issue's "initiated or replied, including decline").
+  for (const reply of meta.replies ?? []) if (reply.agentId) ids.add(reply.agentId);
+  for (const decline of meta.declines ?? []) if (decline.agentId) ids.add(decline.agentId);
+  return [...ids];
+}
+
+/**
+ * #255: participants of a whole Thread across every turn. `ThreadMeta.replies`/`declines` describe
+ * the latest Order only, so the index is rebuilt from the journal: each turn's asker plus who
+ * replied or declined in that turn. Bounded by `caps` so a pathological Thread cannot flood the set.
+ */
+export function threadParticipantsFromEvents(events: readonly { event: unknown }[], caps = { replies: 500, declines: 500 }): string[] {
+  const ids = new Set<string>();
+  let replies = 0;
+  let declines = 0;
+  for (const { event } of events) {
+    const ev = event as { type?: string; order?: { from?: { id?: string } }; agentId?: string };
+    if (ev.type === "order.created" || ev.type === "order.replaced") {
+      const from = ev.order?.from?.id;
+      if (from) ids.add(from);
+    } else if (ev.type === "order.replied" || ev.type === "order.reported" || ev.type === "order.final-accepted") {
+      if (replies++ >= caps.replies) continue;
+      if (ev.agentId) ids.add(ev.agentId);
+    } else if (ev.type === "order.declined") {
+      if (declines++ >= caps.declines) continue;
+      if (ev.agentId) ids.add(ev.agentId);
+    }
+  }
+  return [...ids];
+}
+
 export const ThreadMeta = z.object({
   threadId: z.string(),
   orderId: z.string(),
@@ -653,13 +698,29 @@ export const ThreadMeta = z.object({
   parentOrderId: z.string().optional(),
   /** Set only after the parent Human Order owner credential was verified. */
   parentOwnerVerified: z.literal(true).optional(),
-  clarification: z.object({ orderId: z.string(), question: z.string(), acknowledged: z.boolean().optional() }).optional(),
+  /**
+   * #244: a clarification's answerability, derived at read time from whether the asker still
+   * resolves to a live instance (`awaiting`), an answer is journaled (`accepted`), or neither
+   * (`expired`). It is never stored: a member that comes back flips `expired` to `awaiting`.
+   * Absent on Threads from a daemon that predates v4-16, which the client reads as today.
+   */
+  clarification: z.object({
+    orderId: z.string(),
+    question: z.string(),
+    acknowledged: z.boolean().optional(),
+    state: z.enum(["awaiting", "accepted", "expired"]).optional(),
+  }).optional(),
   from: Party,
   /** Provenance of the first question; absent on older Threads. */
   origin: OrderOrigin.optional(),
   via: OrderVia.optional(),
   /** Whether origin/via are authenticated actor provenance rather than display claims. */
   provenanceVerified: z.boolean().optional(),
+  /**
+   * #123: set on a Thread returned by `channel threads --full`; its `replies` carry the latest
+   * reply's complete text instead of the list preview. Not persisted and not replicated.
+   */
+  repliesFull: z.boolean().optional(),
   targets: z.array(z.string()),
   mode: DeliveryMode.optional(),
   status: ThreadStatus,
@@ -791,6 +852,11 @@ export const ChannelDigest = z.object({
     }),
   ),
   omitted: z.number().int().default(0),
+  /**
+   * #132: the Threads the visible 20-thread cap cut from this batch, so an observer can go straight
+   * to them (`cafe thread <id>`) instead of only knowing how many it missed.
+   */
+  omittedThreadIds: z.array(z.string()).optional(),
   /** Terminal failures past the visible 20-thread cap, within the bounded query window. */
   omittedFailures: z.array(z.object({
     threadId: z.string(),

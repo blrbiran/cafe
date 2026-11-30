@@ -193,13 +193,15 @@ export const api = {
   snapshot: (channel?: string) => call<Snapshot>("GET", `/api/snapshot${channel ? `?channel=${encodeURIComponent(channel)}` : ""}`),
   connectors: (signal: AbortSignal) => call<ConnectorStatusRow[]>("GET", "/api/connectors", undefined, signal),
   /** Threads created before `before` (ms), newest first. */
-  threads: (before: { createdAt: number; threadId: string } | undefined, limit: number, channel?: string) => {
+  threads: (before: { createdAt: number; threadId: string } | undefined, limit: number, channel?: string, agent?: string) => {
     const query = new URLSearchParams({ limit: String(limit) });
     if (before) {
       query.set("before", String(before.createdAt));
       query.set("beforeId", before.threadId);
     }
     if (channel) query.set("channel", channel);
+    // #255: a participant page is answered by the daemon's index, not a client-side window.
+    if (agent) query.set("agent", agent);
     return call<ThreadMeta[]>("GET", `/api/threads?${query}`);
   },
   /** Full-text search over questions and answers (all threads, not only the loaded ones). */
@@ -228,9 +230,10 @@ export const api = {
     const q = qs.toString();
     return call<ThreadDetail>("GET", `/api/threads/${encodeURIComponent(id)}${q ? `?${q}` : ""}`);
   },
-  /** Clarification/assignment sub-Threads of one Thread (v4-13, #112). */
-  children: async (parentThreadId: string) => {
-    const result = await call<ThreadMeta[] | { children: ThreadMeta[]; partial: boolean }>("GET", `/api/threads?parent=${encodeURIComponent(parentThreadId)}&limit=200&view=1`);
+  /** Clarification/assignment sub-Threads of one Thread (v4-13, #112); #134 pages by cursor. */
+  children: async (parentThreadId: string, beforeId?: string) => {
+    const cursor = beforeId ? `&beforeId=${encodeURIComponent(beforeId)}` : "";
+    const result = await call<ThreadMeta[] | { children: ThreadMeta[]; partial: boolean; hasMore?: boolean; nextCursor?: string }>("GET", `/api/threads?parent=${encodeURIComponent(parentThreadId)}&limit=200&view=1${cursor}`);
     return Array.isArray(result) ? { children: result, partial: false } : result;
   },
   /** New question, or a follow-up when `threadId` is set (rejects with `thread_busy` while a turn is open). */
@@ -274,7 +277,11 @@ export const api = {
     call<BaristaInfo[]>("POST", "/api/baristas", p),
   stopBarista: (dir: string) => call<{ stopped: boolean }>("DELETE", `/api/baristas?dir=${encodeURIComponent(dir)}`),
   /** Root and a masked token for the Settings panel; never the full secret. */
-  settings: () => call<{ root?: string; tokenHint?: string; tokenSet: boolean; join?: JoinHint; web?: { https: string[] } }>("GET", "/api/settings"),
+  // #249: `token` is present only when the same-machine (loopback) Web asks; another device gets the mask.
+  settings: () => call<{ root?: string; token?: string; tokenHint?: string; tokenSet: boolean; join?: JoinHint; web?: { https: string[] } }>("GET", "/api/settings"),
+  /** #247: a join command from the Root itself (loopback only). The Web cannot hold the operator
+   * credential, so when no invite can be minted the command names the one step that produces a code. */
+  joinCommand: () => call<import("./join.ts").JoinCommand>("POST", "/api/host/join-command", {}),
   /** Public (no token needed): the CA, its fingerprint and the TLS port, or nulls when TLS is off. */
   tls: () => call<{ ca: string | null; fingerprint256: string | null; tlsPort?: number }>("GET", "/api/tls"),
   /** What the daemon is running plus config.yml changes it has not applied yet. */

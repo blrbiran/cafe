@@ -1613,12 +1613,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /** A page of one channel's Threads for an observer (v4-11), newest activity first. */
-  channelThreads(channel: string, opts: { after?: number; before?: number; cursor?: { at: number; threadId: string }; limit?: number } = {}) {
+  channelThreads(channel: string, opts: { after?: number; before?: number; cursor?: { at: number; threadId: string }; limit?: number; full?: boolean } = {}) {
     const limit = Number.isInteger(opts.limit) && opts.limit! > 0 ? Math.min(opts.limit!, 200) : 50;
     const all = this.store.listThreadsInByActivity(channel, { ...opts, limit: limit + 1 });
     const last = all.length > limit ? all[limit - 1] : undefined;
     return {
-      threads: all.slice(0, limit).map((m) => this.summaryMeta(m)),
+      // #123: an observer's digest carries a 200-char preview; `--full` is one call that returns the
+      // latest reply's whole body, so "what did the front door say" does not need a `cafe thread` per id.
+      threads: all.slice(0, limit).map((m) => {
+        const summary = this.summaryMeta(m);
+        if (!opts.full) return summary;
+        const latest = [...(m.replies ?? [])].sort((a, b) => b.at - a.at)[0];
+        return latest ? { ...summary, replies: [{ ...latest, text: latest.text }], repliesFull: true } : summary;
+      }),
       hasMore: !!last,
       ...(last ? { nextCursor: `${last.lastActivityAt ?? last.createdAt}:${last.threadId}` } : {}),
       exists: all.length > 0 || this.store.listThreadsIn(channel, 1).length > 0 || this.teams().some((t) => t.channel === channel),
@@ -1768,6 +1775,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           })(),
         })),
         omitted: omitted.length,
+        ...(omitted.length ? { omittedThreadIds: omitted.map((m) => m.threadId) } : {}),
         omittedFailures: omitted.flatMap((m) =>
           m.status === "failed" && m.closedAt !== undefined && m.orderId
             ? [{ threadId: m.threadId, orderId: m.orderId, status: "failed" as const, summary: m.summary, closedAt: m.closedAt }]
@@ -3457,8 +3465,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     const parent = this.linkedParent(meta);
     const digest = parent && this.store.getKv<string>(`human-owner:${parent.orderId}`);
-    if (parent?.from.host !== this.host || !digest || !key.success || ownershipDigest(key.data) !== digest ||
-      !this.wasDelivered(parent, meta.from.id, meta.from.host, true)) {
+    // #244: the owner credential is the authorization; delivery is only the link back to the asker.
+    // A delivery written before `protectedIdentity` existed (2026-11-28) carries the same proof of
+    // reachability, so accept either form. Without this, every clarification from an older journal
+    // failed `not_owner` even on the Host that asked the question.
+    const askerDelivered = !!parent && (this.wasDelivered(parent, meta.from.id, meta.from.host, true) || this.wasDelivered(parent, meta.from.id, meta.from.host));
+    if (parent?.from.host !== this.host || !digest || !key.success || ownershipDigest(key.data) !== digest || !askerDelivered) {
       throw new RpcError("not_owner", "open this conversation on its original Host with the client that asked the question");
     }
     const parentClose = this.closingEvent(parent.threadId, parent.orderId);
@@ -3478,15 +3490,27 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // requester by (team, channel, member) and answer its current instance rather than the stale one.
     const requester = this.liveRequester(meta.from);
     if (!requester) {
-      throw new RpcError("requester_offline", "the member who asked is offline; your answer has not been accepted");
+      // #244: answerability is about reaching the asker, not about the parent Order. The parent is
+      // expected to be closed already (an escalation is created after it closes), so a member that
+      // is simply offline is the only reason an answer cannot be delivered right now.
+      throw new RpcError("requester_offline", "the member who asked is offline; your answer has not been accepted. It can be answered while that member is online.");
     }
     const orderId = ulid();
     const requesterId = requester.id;
+    // #244: prefer the delivery the asker actually received. A member that registered without a
+    // durable resume proof never gets a `protectedIdentity` delivery, yet it did receive the parent
+    // Order; requiring protected evidence would make every such clarification permanently
+    // unanswerable. The owner-key gate above is what authorizes the person, so the plain delivery
+    // is enough to name the assignment this answer belongs to.
     const parentAssignmentId = this.findDelivery(parent, meta.from.id, meta.from.host, true)?.assignmentId ??
-      this.findDelivery(parent, requesterId, meta.from.host, true)?.assignmentId;
+      this.findDelivery(parent, requesterId, meta.from.host, true)?.assignmentId ??
+      this.findDelivery(parent, meta.from.id, meta.from.host)?.assignmentId ??
+      this.findDelivery(parent, requesterId, meta.from.host)?.assignmentId;
     const recipientHostId = this.assignmentTargetHostId(meta.from.host);
     if (this.tlsContext?.network && (!parentAssignmentId || !recipientHostId)) {
-      throw new RpcError("assignment_pending", "the original assignment must be available before answering this clarification");
+      // Only a TLS network needs the attestation; without the evidence the answer cannot be proven
+      // on the asker's Host, so say what to do instead of naming an internal wait.
+      throw new RpcError("clarification_expired", "this clarification can no longer be delivered to the member that asked; ask the question again in the original conversation");
     }
     const actor = { kind: "human" as const, principalId: this.store.putCallerPrincipal({ kind: "human", credentialDigest: digest, principalId: ulid() }) };
     const order: Order = {
@@ -3496,7 +3520,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         recipientAgentId: requesterId, recipientHostId, parentAssignmentId, answerRequestId: orderId,
         answerHash: createHash("sha256").update(text).digest("hex"),
       } } : {}),
-      clarificationRecipient: meta.from, parentThreadId, parentOrderId: parent.orderId, parentContext: summarize(parent.body, 639),
+// #208/#244: the answer is delivered to the asker's CURRENT instance. Using the stale
+      // `meta.from` here made every successor answer fail the delivery guard below.
+      clarificationRecipient: requester, parentThreadId, parentOrderId: parent.orderId, parentContext: summarize(parent.body, 639),
       chain: [], depth: parent.depth + 1, createdAt: Date.now(), turn: 2, deadlineMs: this.timing.unicastDeadlineMs,
       history: [{ from: meta.from.address, agentId: meta.from.id, role: "barista", text: compactHistoryText(meta.clarification.question) }],
     };
@@ -3805,7 +3831,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
                 .map((r) => r.address)
                 .join(", ")}`
             : "";
-        return { targets: [], mode: "unicast", reason: `duty ${parsed.name}${names}`, router: "explicit", candidates: [], failure: duty.failure };
+        // #192: say why nobody answered, so "duty developer" alone is not mistaken for "unknown target".
+        const why = duty.failure === "no_online_barista" ? `: nobody holding ${parsed.name} is online` : "";
+        return { targets: [], mode: "unicast", reason: `duty ${parsed.name}${names}${why}`, router: "explicit", candidates: [], failure: duty.failure };
       }
       // Neither an agent, a team, nor a duty: keep the v4-11 diagnostic.
       return { targets: [], mode: "unicast", reason: `unknown target ${order.to}`, router: "explicit", candidates: [], failure: "unknown_team" };
@@ -5087,7 +5115,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         question.event.order.parentOrderId !== proof.parentOrderId || question.event.order.parentThreadId !== proof.parentThreadId) {
       throw new RpcError("bad_identity", "clarification requester and parent do not match the attestation");
     }
-    const delivered = this.findDelivery(parent.event.order, recipient.id, recipient.host, true);
+    // #244: accept either the protected delivery or the plain one when the journal predates
+    // `protectedIdentity`. The attestation above already proves the answer belongs to this parent
+    // and this requester, so the delivery only has to corroborate the exact assignment.
+    const delivered = this.findDelivery(parent.event.order, recipient.id, recipient.host, true) ??
+      this.findDelivery(parent.event.order, recipient.id, recipient.host);
     if (!delivered) return { kind: "delivery", id: proof.parentAssignmentId };
     if (delivered.assignmentId !== proof.parentAssignmentId) throw new RpcError("bad_assignment", "clarification parent assignment does not match");
   }
@@ -5363,7 +5395,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       for (const s of this.subscribers.get(parent.threadId) ?? []) subscribers.add(s);
     }
     for (const s of subscribers) if (s !== opts.from) s.notify(Methods.threadEvent, env);
-    for (const ui of this.uis) ui.notify(Methods.threadEvent, { env, meta });
+    // #244: a live push carries the same derived clarification state as a list view, or the card
+    // would flicker back to "in progress" until the next snapshot.
+    for (const ui of this.uis) ui.notify(Methods.threadEvent, { env, ...(meta ? { meta: this.withClarificationState(meta) } : {}) });
     if (this.isRoot) this.fanOutToChildren(env, opts.from, parent?.from.host);
     else if (this.rootOnline && opts.from !== this.uplink && (!this.uplink!.hostIdentity || env.eventHostId === this.hostId)) this.uplink!.notify(Methods.threadEvent, env);
     for (const l of this.threadLinks.get(env.threadId) ?? []) {
@@ -6029,9 +6063,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     });
     peer.on(Methods.threadEvent, (env: ThreadEnvelope) => this.recordEvent(env, { from: peer }));
     peer.on("agent/kick", (x: { agentId: string }) => this.kick(x.agentId));
-    peer.on("thread/children", (p: { threadId: string; limit: number }) => {
+    peer.on("thread/children", (p: { threadId: string; limit: number; beforeId?: string }) => {
       if (typeof p.threadId !== "string") throw new RpcError("bad_request", "threadId is required");
-      return this.localChildren(p.threadId, Math.max(1, Math.min(201, Number(p.limit) || 200)))
+      const beforeId = typeof p.beforeId === "string" && /^[a-zA-Z0-9_.-]{1,128}$/.test(p.beforeId) ? p.beforeId : undefined;
+      return this.localChildren(p.threadId, Math.max(1, Math.min(201, Number(p.limit) || 200)), beforeId)
         .filter((child) => this.linkedParent(child)?.from.host === host);
     });
     peer.on(Methods.threadTaskStatuses, async (p: { parents?: unknown }) => {
@@ -6740,6 +6775,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * Index Threads that predate search indexing and scan each existing Thread once for result reports.
    * Runs bounded batches at startup so upgrades converge without blocking the event loop.
    */
+  /**
+   * #255: fill the participant index for Threads written before it existed. Runs in the background
+   * like the search backfill, is resumable, and uses the journal so every turn's asker counts.
+   */
+  backfillThreadParticipants(): void {
+    try {
+      const { completed, scanned } = this.store.backfillParticipants((file) => this.store.readEvents(file));
+      if (scanned) this.log(`indexed participants for ${scanned} thread(s)${completed ? "" : " (continuing next start)"}`);
+    } catch (err) {
+      this.log(`participant backfill failed: ${(err as Error).message}`);
+    }
+  }
+
   backfillSearchIndex(): void {
     const batch = 200;
     let rounds = 0;
@@ -7161,8 +7209,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
   }
 
-  private localChildren(threadId: string, limit: number): ThreadMeta[] {
-    return this.store.listThreadsByParent(threadId, limit).map((meta) => this.summaryMeta(this.metas.get(meta.threadId) ?? meta));
+  private localChildren(threadId: string, limit: number, beforeId?: string): ThreadMeta[] {
+    return this.store.listThreadsByParent(threadId, limit, beforeId).map((meta) => this.summaryMeta(this.metas.get(meta.threadId) ?? meta));
   }
 
   private localTaskChildren(threadId: string, orderId: string, limit = 10_001): ThreadMeta[] {
@@ -7190,24 +7238,35 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     };
   }
 
-  async childView(threadId: string, limit: number): Promise<{ children: ThreadMeta[]; partial: boolean }> {
+  /**
+   * #134: children page with an explicit `(createdAt, threadId)` cursor so same-millisecond
+   * children are not skipped across a page boundary, and `nextCursor` lets a client reach past the
+   * first page instead of reading `partial: true` with no next step.
+   */
+  async childView(threadId: string, limit: number, beforeId?: string): Promise<{ children: ThreadMeta[]; partial: boolean; nextCursor?: string }> {
     const pageLimit = Math.max(1, Math.min(limit, 200));
-    const localPage = this.localChildren(threadId, pageLimit + 1);
+    const localPage = this.localChildren(threadId, pageLimit + 1, beforeId);
     const localPartial = localPage.length > pageLimit;
     const local = localPage.slice(0, pageLimit);
-    if (this.isRoot) return { children: local, partial: localPartial };
+    // `all` is the probe page (limit + 1) so `hasMore` is truthful; only `pageLimit` rows go out.
+    const pageOf = (all: ThreadMeta[], partial: boolean) => ({
+      children: all.slice(0, pageLimit),
+      partial: partial || all.length > pageLimit,
+      ...(all.length > pageLimit ? { nextCursor: all[pageLimit - 1]!.threadId } : {}),
+    });
+    if (this.isRoot) return pageOf(localPage, localPartial);
     const parent = this.metas.get(threadId) ?? this.store.getThread(threadId);
     if (parent?.from.host !== this.host || !this.rootOnline || !this.rootSupports("team-child-view")) {
-      return { children: local, partial: true };
+      return { children: local, partial: true, ...(local.length ? { nextCursor: local[local.length - 1]!.threadId } : {}) };
     }
     try {
-      const remote = await this.uplink!.request<ThreadMeta[]>("thread/children", { threadId, limit: pageLimit + 1 }, 2000);
+      const remote = await this.uplink!.request<ThreadMeta[]>("thread/children", { threadId, limit: pageLimit + 1, ...(beforeId ? { beforeId } : {}) }, 2000);
       const byId = new Map(localPage.map((child) => [child.threadId, child]));
       for (const child of remote) if (child.from.host !== this.host || !byId.has(child.threadId)) byId.set(child.threadId, child);
-      const all = [...byId.values()].sort((a, b) => b.createdAt - a.createdAt);
-      return { children: all.slice(0, pageLimit), partial: localPartial || all.length > pageLimit };
+      const all = [...byId.values()].sort((a, b) => b.createdAt - a.createdAt || (a.threadId < b.threadId ? 1 : -1));
+      return pageOf(all, localPartial || all.length > pageLimit);
     } catch {
-      return { children: local, partial: true };
+      return { children: local, partial: true, ...(local.length ? { nextCursor: local[local.length - 1]!.threadId } : {}) };
     }
   }
 
@@ -7319,13 +7378,41 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       (child.status === "routing" || child.status === "delivering" || child.status === "working")).length;
   }
 
+  /**
+   * #244: whether a clarification can still be answered right now. Derived on every read so a
+   * member that comes back makes an `expired` clarification `awaiting` again without a repair job.
+   * Only the Host that holds the Thread can judge this (it owns the registry for local members and
+   * the roster evidence for remote ones), and a read on another Host does not fabricate a verdict.
+   */
+  private clarificationState(meta: ThreadMeta): "awaiting" | "accepted" | "expired" {
+    if (!meta.clarification) return "awaiting";
+    if (meta.turns > 1) return "accepted";
+    if (this.answeredClarification(meta)) return "accepted";
+    // The verdict is only ours to make where the asker's registry/roster evidence lives. A Host
+    // that does not hold the parent Thread merely has a replica of the child and cannot judge it;
+    // the Host that holds the parent can (that is also the only Host where a person may answer).
+    const parent = this.linkedParent(meta);
+    if (parent?.from.host !== this.host && !this.isRoot) return "awaiting";
+    return this.liveRequester(meta.from) ? "awaiting" : "expired";
+  }
+
+  /** An answer Order is journaled for this clarification (the durable acceptance record). */
+  private answeredClarification(meta: ThreadMeta): boolean {
+    return !!this.store.findLastEvent(meta.file, ({ event }) => event.type === "order.created" && !!event.order.clarificationRecipient);
+  }
+
   /** List views need the latest outcome, not the whole reply text. */
+  /** #244: a copy of `meta` carrying the derived clarification state, if it has a clarification. */
+  private withClarificationState(meta: ThreadMeta): ThreadMeta {
+    return meta.clarification ? { ...meta, clarification: { ...meta.clarification, state: this.clarificationState(meta) } } : meta;
+  }
+
   summaryMeta(meta: ThreadMeta): ThreadMeta {
     const all = meta.replies ?? [];
     const kept = all.slice(-3);
     const clipped = kept.some((r) => String(r.text ?? "").length > 160);
     return {
-      ...meta,
+      ...this.withClarificationState(meta),
       replies: kept.map((r) => {
         const text = String(r.text ?? "");
         return { ...r, text: text.length > 160 ? `${text.slice(0, 159)}…` : text };

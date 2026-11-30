@@ -2,7 +2,7 @@ import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, 
 import { dirname, join, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
-import { DEFAULT_CHANNEL, orderReplyView, type AgentRecord, type HostIdentity, type OrderAssignment, type OrderAssignmentReference, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { DEFAULT_CHANNEL, orderReplyView, threadParticipants, threadParticipantsFromEvents, type AgentRecord, type HostIdentity, type OrderAssignment, type OrderAssignmentReference, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 
 /** Decode a Thread's metadata; a Thread written before channels existed is a default-channel Thread. */
 function threadMeta(raw: string): ThreadMeta {
@@ -134,6 +134,13 @@ export class Store {
         meta TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS threads_created ON threads(created_at DESC);
+      -- #255: which Agents took part in a Thread, so "this agent's conversations" is an indexed join.
+      CREATE TABLE IF NOT EXISTS thread_participants (
+        thread_id TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        PRIMARY KEY (thread_id, agent_id)
+      );
+      CREATE INDEX IF NOT EXISTS thread_participants_agent ON thread_participants(agent_id, thread_id);
       CREATE INDEX IF NOT EXISTS threads_status_created_id ON threads(status, created_at, thread_id);
       CREATE TABLE IF NOT EXISTS registry (
         agent_id TEXT PRIMARY KEY,
@@ -1131,7 +1138,70 @@ export class Store {
     this.db
       .prepare("INSERT INTO threads(thread_id, created_at, status, channel, last_activity, parent_thread_id, parent_order_id, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET status=excluded.status, channel=excluded.channel, last_activity=excluded.last_activity, parent_thread_id=excluded.parent_thread_id, parent_order_id=excluded.parent_order_id, meta=excluded.meta")
       .run(meta.threadId, meta.createdAt, meta.status, meta.channel ?? "default", meta.lastActivityAt ?? meta.createdAt, meta.parentThreadId ?? null, meta.parentOrderId ?? null, json);
+    // #255: refresh the participant index alongside the row. A caller may already hold a
+    // transaction (saveFollowupProjection), so this is one statement, never a nested BEGIN.
+    this.writeParticipants(meta.threadId, threadParticipants(meta));
     return Buffer.byteLength(json);
+  }
+
+  /** Replace one Thread's participant set in a single statement (safe inside an open transaction). */
+  private writeParticipants(threadId: string, ids: readonly string[]): void {
+    this.db.prepare("DELETE FROM thread_participants WHERE thread_id = ?").run(threadId);
+    const insert = this.db.prepare("INSERT OR IGNORE INTO thread_participants(thread_id, agent_id) VALUES (?, ?)");
+    for (const id of ids) insert.run(threadId, id);
+  }
+
+  /** Whether the participant index has been backfilled from the journal for every Thread (#255). */
+  participantsBackfilled(): boolean {
+    return this.getKv<string>("participantsBackfill") === "done";
+  }
+
+  /**
+   * #255: rebuild the participant index from each Thread's journal once, so history older than this
+   * release is findable. Chunked and idempotent: an interrupted run resumes where it stopped, and a
+   * Thread is only marked done after its rows are written. The journal is the source of truth for
+   * every turn, which `ThreadMeta.replies` no longer is after a follow-up.
+   */
+  backfillParticipants(readEvents: (file: string) => { event: unknown }[], pageSize = 200): { completed: boolean; scanned: number } {
+    if (this.participantsBackfilled()) return { completed: true, scanned: 0 };
+    let scanned = 0;
+    for (;;) {
+      const after = this.getKv<{ createdAt: number; threadId: string }>("participantsBackfillCursor");
+      const rows = this.db.prepare(
+        `SELECT thread_id, meta FROM threads ${after ? "WHERE (created_at, thread_id) > (?, ?)" : ""} ORDER BY created_at, thread_id LIMIT ?`,
+      ).all(...(after ? [after.createdAt, after.threadId] : []), pageSize) as { thread_id: string; meta: string }[];
+      if (!rows.length) break;
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        for (const row of rows) {
+          const meta = threadMeta(row.meta);
+          this.writeParticipants(row.thread_id, threadParticipantsFromEvents(readEvents(meta.file)));
+          scanned++;
+        }
+        const last = threadMeta(rows[rows.length - 1]!.meta);
+        this.setKv("participantsBackfillCursor", { createdAt: last.createdAt, threadId: last.threadId });
+        this.db.exec("COMMIT");
+      } catch (error) {
+        this.db.exec("ROLLBACK");
+        throw error;
+      }
+      if (rows.length < pageSize) break;
+    }
+    this.setKv("participantsBackfill", "done");
+    return { completed: true, scanned };
+  }
+
+  /** #255: Threads one Agent took part in (asked, answered or declined), newest first. */
+  listThreadsByParticipant(agentId: string, limit = 200, before = Number.MAX_SAFE_INTEGER, beforeId?: string): ThreadMeta[] {
+    const n = Number.isInteger(limit) && limit >= 0 ? Math.min(limit, 10_000) : 200;
+    const at = Number.isFinite(before) ? before : Number.MAX_SAFE_INTEGER;
+    const filters = ["thread_id IN (SELECT thread_id FROM thread_participants WHERE agent_id = ?)"];
+    const params: Array<string | number> = [agentId];
+    if (beforeId === undefined) { filters.push("created_at < ?"); params.push(at); }
+    else { filters.push("(created_at, thread_id) < (?, ?)"); params.push(at, beforeId); }
+    const rows = this.db.prepare(`SELECT meta FROM threads WHERE ${filters.join(" AND ")} ORDER BY created_at DESC, thread_id DESC LIMIT ?`)
+      .all(...params, n) as { meta: string }[];
+    return rows.map(({ meta }) => threadMeta(meta));
   }
 
   getThread(threadId: string): ThreadMeta | undefined {
@@ -1195,11 +1265,25 @@ export class Store {
     return rows.map(({ meta }) => threadMeta(meta));
   }
 
-  /** Clarification/assignment sub-Threads of one Thread, newest first (v4-13, #112). */
-  listThreadsByParent(parentThreadId: string, limit = 200): ThreadMeta[] {
+  /**
+   * Clarification/assignment sub-Threads of one Thread, newest first (v4-13, #112).
+   * #134: an explicit `(created_at, thread_id)` cursor, so same-millisecond children are not
+   * skipped at a page boundary; `limit + 1` lets the caller detect `hasMore`.
+   */
+  listThreadsByParent(parentThreadId: string, limit = 200, beforeId?: string): ThreadMeta[] {
     const n = Number.isInteger(limit) && limit >= 0 ? Math.min(limit, 10_000) : 200;
-    const rows = this.db.prepare("SELECT meta FROM threads WHERE parent_thread_id = ? ORDER BY created_at DESC LIMIT ?").all(parentThreadId, n) as { meta: string }[];
+    const rows = (beforeId === undefined
+      ? this.db.prepare("SELECT meta, created_at, thread_id FROM threads WHERE parent_thread_id = ? ORDER BY created_at DESC, thread_id DESC LIMIT ?")
+        .all(parentThreadId, n)
+      : this.db.prepare("SELECT meta, created_at, thread_id FROM threads WHERE parent_thread_id = ? AND (created_at, thread_id) < (?, ?) ORDER BY created_at DESC, thread_id DESC LIMIT ?")
+        .all(parentThreadId, this.threadCreatedAt(parentThreadId, beforeId), beforeId, n)) as { meta: string }[];
     return rows.map((r) => threadMeta(r.meta));
+  }
+
+  /** The created_at of a Thread, for a `(created_at, thread_id)` cursor. */
+  private threadCreatedAt(parentThreadId: string, threadId: string): number {
+    const row = this.db.prepare("SELECT created_at FROM threads WHERE parent_thread_id = ? AND thread_id = ?").get(parentThreadId, threadId) as { created_at: number } | undefined;
+    return row?.created_at ?? Number.MAX_SAFE_INTEGER;
   }
 
   /** Children of one exact parent Order, newest first; limit+1 lets callers detect truncation. */

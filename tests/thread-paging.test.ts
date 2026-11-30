@@ -1,5 +1,9 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import type { ThreadEnvelope } from "@cafe/protocol";
+import type { ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
+import { Store } from "../packages/daemon/src/store.ts";
 import { barista, customer, identity, startDaemon, untilClosed } from "./helpers.ts";
 
 const cleanup: Array<() => Promise<void> | void> = [];
@@ -156,5 +160,52 @@ describe("default thread reads stay bounded (#31)", () => {
     expect(body.events.length).toBeLessThanOrEqual(200);
     expect(body.hasMore).toBe(true);
     expect(body.events.at(-1)!.eventId).toBe(String(799).padStart(26, "0"));
+  });
+});
+
+describe("child Thread paging (#134)", () => {
+  const seedChild = (store: InstanceType<typeof Store>, parent: string, id: string, createdAt: number, status = "done") => {
+    store.putThread({
+      threadId: id, orderId: `${id}-order`, kind: "order", parentThreadId: parent, parentOrderId: `${parent}-order`,
+      from: { id: "lead", address: "lead@solo", host: "solo" }, targets: [], status, summary: id, createdAt,
+      file: `/sessions/${id}.jsonl`, turns: 1, replies: [], declines: [],
+    } as never);
+  };
+
+  it("pages same-millisecond children without skipping any", async () => {
+    const home = mkdtempSync(join(tmpdir(), "cafe-child-page-"));
+    try {
+      const store = new Store(home);
+      for (let i = 0; i < 10; i++) seedChild(store, "parent", `child-${i}`, 1000);
+      const seen: string[] = [];
+      let cursor: string | undefined;
+      for (let page = 0; page < 10; page++) {
+        const rows = store.listThreadsByParent("parent", 3, cursor);
+        if (!rows.length) break;
+        seen.push(...rows.map((r) => r.threadId));
+        cursor = rows[rows.length - 1]!.threadId;
+      }
+      expect(seen).toHaveLength(10);
+      expect(new Set(seen).size).toBe(10);
+      store.close();
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("reports hasMore and a nextCursor over HTTP, and the next page is reachable", async () => {
+    const d = await startDaemon("child-cursor", { mode: "root" });
+    try {
+      for (let i = 0; i < 5; i++) seedChild(d.daemon.store, "parent-x", `kid-${i}`, 2000);
+      const page1 = await (await fetch(`http://${d.addr}/api/threads?parent=parent-x&limit=2&view=1`)).json() as { children: ThreadMeta[]; hasMore: boolean; nextCursor?: string };
+      expect(page1.children).toHaveLength(2);
+      expect(page1.hasMore).toBe(true);
+      expect(page1.nextCursor).toBe(page1.children[1]!.threadId);
+      const page2 = await (await fetch(`http://${d.addr}/api/threads?parent=parent-x&limit=2&view=1&beforeId=${page1.nextCursor}`)).json() as { children: ThreadMeta[]; hasMore: boolean };
+      expect(page2.children).toHaveLength(2);
+      expect(page2.children.map((c) => c.threadId)).not.toEqual(page1.children.map((c) => c.threadId));
+    } finally {
+      await d.stop();
+    }
   });
 });

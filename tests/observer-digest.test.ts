@@ -64,6 +64,10 @@ describe("observer digests and channel history (v4-11)", () => {
     (d.daemon as any).emitDigests();
     await waitFor(() => digests.length >= 1, 5000);
     expect(digests[0]!.threads).toHaveLength(20);
+    // #132: the omitted ids come with the digest, so the observer can open them directly.
+    expect(digests[0]!.omittedThreadIds).toHaveLength(5);
+    const visibleIds = new Set(digests[0]!.threads.map((entry) => entry.threadId));
+    expect(digests[0]!.omittedThreadIds!.every((id) => !visibleIds.has(id))).toBe(true);
     (d.daemon as any).emitDigests();
     await waitFor(() => digests.length >= 2, 5000);
     const seen = new Set(digests.flatMap((digest) => digest.threads.map((entry) => entry.threadId)));
@@ -206,4 +210,23 @@ describe("observer digests and channel history (v4-11)", () => {
     expect(takeoverThreadIds).not.toContain(beforeTakeoverOrder.threadId);
     expect(takeoverThreadIds).not.toContain(rootOrder.threadId);
   }, 30_000);
+});
+describe("channel pull returns the full latest answer (#123)", () => {
+  it("lists the whole reply body with --full, not the 160-char preview", async () => {
+    const d = await startDaemon("ob-full", { mode: "root" });
+    cleanup.push(d.stop);
+    const long = `${"x".repeat(250)} END-OF-ANSWER`;
+    const b = await barista(d.addr, identity("writer", { channels: ["ops"] }), async (h) => { await h.ack(); await h.reply(long); });
+    cleanup.push(() => b.client.close());
+    const c = await customer(d.addr);
+    cleanup.push(() => c.close());
+    await c.ask({ body: "write it", to: "writer", channel: "ops" });
+    await waitFor(() => d.daemon.store.listThreadsIn("ops", 5).some((t) => t.replies.length > 0), 6000);
+
+    const preview = d.daemon.channelThreads("ops", { limit: 5 });
+    expect(preview.threads[0]?.replies[0]?.text).not.toContain("END-OF-ANSWER");
+    const full = d.daemon.channelThreads("ops", { limit: 5, full: true });
+    expect(full.threads[0]?.repliesFull).toBe(true);
+    expect(full.threads[0]?.replies[0]?.text).toBe(long);
+  });
 });
