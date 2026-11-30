@@ -60,4 +60,11 @@ describe("worker log filter (#125)", () => {
     filter.write(Buffer.from("tail without newline"));
     expect(String(filter.flush())).toBe("tail without newline");
   });
+
+  it("stops buffering an unterminated frame past the cap instead of growing without bound", () => {
+    const filter = new WorkerLogFilter();
+    const huge = "x".repeat(WorkerLogFilter.MAX_CARRY + 1);
+    expect(String(filter.write(Buffer.from(huge)))).toBe(huge);
+    expect(String(filter.flush())).toBe("");
+  });
 });

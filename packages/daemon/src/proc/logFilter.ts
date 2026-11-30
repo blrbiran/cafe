@@ -11,6 +11,8 @@
  */
 export class WorkerLogFilter {
   private carry = "";
+  /** A frame this long is not the runtime's own line framing; stop buffering and pass it through. */
+  static readonly MAX_CARRY = 1_048_576;
 
   write(chunk: Buffer | string): string {
     const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
@@ -18,6 +20,11 @@ export class WorkerLogFilter {
     const combined = this.carry + text;
     const lastNewline = combined.lastIndexOf("\n");
     if (lastNewline < 0) {
+      // An unterminated frame past the cap is not a JSON line we can filter; emit it and reset.
+      if (combined.length > WorkerLogFilter.MAX_CARRY) {
+        this.carry = "";
+        return combined;
+      }
       this.carry = combined;
       return "";
     }

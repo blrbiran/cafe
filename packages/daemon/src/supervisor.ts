@@ -67,8 +67,6 @@ export interface Worker {
   logPath: string;
   /** Set after the live log rotated at its cap (#125): the newest lines are in the current file. */
   logRotated?: boolean;
-  /** #125: reduces repeated runtime stream snapshots before they reach the log. */
-  logFilter: WorkerLogFilter;
 }
 
 export interface WorkerInfo {
@@ -708,7 +706,7 @@ export class Supervisor {
     if (warning) this.log(warning);
     // One process owns one Cafe identity and one serial session. Distinct workers need distinct identities and directories.
     for (let slot = 1; slot <= 1; slot++) {
-      const w: Worker = { spec: { ...spec, dir }, writeScope, slot, ...(warning ? { warning } : {}), restarts: 0, stopping: false, quickFailures: 0, failed: false, tail: [], logFilter: new WorkerLogFilter(), logPath: join(this.logDir, `barista-${name}-${tag}-${slot}.log`) };
+      const w: Worker = { spec: { ...spec, dir }, writeScope, slot, ...(warning ? { warning } : {}), restarts: 0, stopping: false, quickFailures: 0, failed: false, tail: [], logPath: join(this.logDir, `barista-${name}-${tag}-${slot}.log`) };
       this.workers.push(w);
       this.launch(w);
     }
@@ -835,7 +833,6 @@ export class Supervisor {
         quickFailures: 0,
         failed: false,
         tail: [],
-        logFilter: new WorkerLogFilter(),
         logPath: join(this.logDir, `barista-${member.name}-${createHash("sha256").update(memberDir).digest("hex").slice(0, 8)}-${rosterTag.slice(0, 4)}-1.log`),
       };
       this.workers.push(w);
@@ -1411,24 +1408,34 @@ export class Supervisor {
     w.child = child;
     w.launchedAt = Date.now();
     w.startedAt = undefined;
-    const sink = (chunk: Buffer) => {
-      const raw = chunk.toString("utf8");
-      // Keep the last lines in memory: they are the worker's own account of why it stopped.
-      for (const line of raw.split("\n")) if (line.trim()) w.tail.push(line.trimEnd());
-      if (w.tail.length > 20) w.tail.splice(0, w.tail.length - 20);
+    // #125: each stream gets its own line buffer. Sharing one filter let interleaved stderr corrupt
+    // a half-received stdout JSON frame, which then re-logged snapshots unfiltered. stderr is
+    // never JSON-framed work output, so it goes straight to the log.
+    const stdoutFilter = new WorkerLogFilter();
+    const writeLog = (text: string) => {
+      if (!text) return;
       try {
-        // #125: the runtime stream repeats whole partial snapshots; log only what changed.
-        const filtered = w.logFilter.write(chunk);
-        if (filtered) log?.write(Buffer.from(filtered, "utf8"));
-        // #125: RotatingLog sets truncatedAt when it rotates at the cap; surface it so a viewer can
-        // see the log continued rather than going silent.
+        log?.write(Buffer.from(text, "utf8"));
         if (log?.truncatedAt !== null && log?.truncatedAt !== undefined) w.logRotated = true;
       } catch {
         log = undefined;
       }
     };
+    const sink = (chunk: Buffer) => {
+      const raw = chunk.toString("utf8");
+      // Keep the last lines in memory: they are the worker's own account of why it stopped.
+      for (const line of raw.split("\n")) if (line.trim()) w.tail.push(line.trimEnd());
+      if (w.tail.length > 20) w.tail.splice(0, w.tail.length - 20);
+      writeLog(stdoutFilter.write(chunk));
+    };
+    const errSink = (chunk: Buffer) => {
+      const raw = chunk.toString("utf8");
+      for (const line of raw.split("\n")) if (line.trim()) w.tail.push(line.trimEnd());
+      if (w.tail.length > 20) w.tail.splice(0, w.tail.length - 20);
+      writeLog(raw);
+    };
     child.stdout?.on("data", sink);
-    child.stderr?.on("data", sink);
+    child.stderr?.on("data", errSink);
     child.stdout?.on("error", () => {});
     child.stderr?.on("error", () => {});
     child.stdin?.on("error", () => {});
@@ -1457,10 +1464,9 @@ export class Supervisor {
         setTimeout(() => { void killVerifiedGroup(pgid, startedAt); }, EXIT_DRAIN_MS).unref?.();
       }
       setTimeout(() => {
-        // #125: the filter may still hold a trailing partial line; write it before closing.
+        // #125: the stdout filter may still hold a trailing partial line; write it before closing.
         try {
-          const rest = w.logFilter.flush();
-          if (rest) log?.write(Buffer.from(rest, "utf8"));
+          writeLog(stdoutFilter.flush());
         } catch { /* log already gone */ }
         log?.close();
       }, EXIT_DRAIN_MS + 100).unref?.();
