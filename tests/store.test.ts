@@ -150,6 +150,25 @@ describe("Store", () => {
     expect(end).toEqual([]);
   });
 
+  it("pages terminal Threads in stable creation-time and id order", () => {
+    const store = new Store(temp());
+    const meta = (threadId: string, createdAt: number, status: ThreadMeta["status"]): ThreadMeta => ({
+      threadId, orderId: `O-${threadId}`, kind: "order",
+      from: { id: "customer", address: "customer@h", host: "h" },
+      targets: [], status, summary: threadId, summaryTurn: 1, createdAt,
+      file: `/nonexistent/${threadId}.jsonl`, turns: 1, replies: [], declines: [],
+    });
+    const alreadyBackfilled = { ...meta("e", 30, "done"), finalReplyAt: 5 };
+    for (const item of [meta("b", 10, "done"), meta("a", 10, "failed"), meta("d", 20, "cancelled"), meta("c", 20, "working"), alreadyBackfilled]) store.putThread(item);
+    const page = (store as unknown as { terminalThreadsPage?: (limit: number, after?: { createdAt: number; threadId: string }) => ThreadMeta[] }).terminalThreadsPage?.bind(store);
+
+    const first = page?.(2);
+    expect(first?.map((item) => item.threadId)).toEqual(["a", "b"]);
+    const second = first && page?.(2, { createdAt: first[1]!.createdAt, threadId: first[1]!.threadId });
+    expect(second?.map((item) => item.threadId)).toEqual(["d"]);
+    expect(second && page?.(2, { createdAt: second[0]!.createdAt, threadId: second[0]!.threadId })).toEqual([]);
+  });
+
   it("queries child Threads for one exact parent Order", () => {
     const store = new Store(temp());
     const child = (threadId: string, parentOrderId: string, createdAt: number): ThreadMeta => ({

@@ -85,38 +85,38 @@ git commit -m "fix(protocol): scope awaiting report to latest turn"
 - Produces: `Store.terminalThreadsPage(limit: number, after?: { createdAt: number; threadId: string }): ThreadMeta[]`, ordered by `(created_at, thread_id)` and containing terminal rows only.
 - Produces: a read-only health field `finalReplyAtBackfilled: number`, counting metadata rows repaired during this daemon start.
 
-- [ ] **Step 1: Add a Store pagination test**
+- [x] **Step 1: Add a Store pagination test**
 
 Test that terminal metadata pages use stable `(createdAt, threadId)` order, do not repeat a row across pages, and exclude nonterminal rows.
 
-- [ ] **Step 2: Run the focused Store test and confirm failure**
+- [x] **Step 2: Run the focused Store test and confirm failure**
 
 Run: `npm test -- tests/store.test.ts`
 Expected: the terminal-page method is absent and the new test fails.
 
-- [ ] **Step 3: Implement `terminalThreadsPage`**
+- [x] **Step 3: Implement `terminalThreadsPage`**
 
 Use a keyset predicate over `created_at` and `thread_id`; cap page size using the existing Store conventions. Return parsed ThreadMeta rows. Keep the page method synchronous.
 
-- [ ] **Step 4: Add recovery backfill tests**
+- [x] **Step 4: Add recovery backfill tests**
 
 Create terminal Thread fixtures in a scratch home before the daemon starts. Assert the first daemon startup sets the exact journal timestamp, increments the backfill count, does not append an event, and leaves status/reports/replies unchanged. Restart the daemon from the same home and assert the count is zero. Add a terminal Thread with no final reply and assert its metadata remains unchanged. Add an early-final/late-child example and assert it remains `awaiting_report` after backfill. Put these daemon integration cases in `tests/final-reply-backfill.test.ts`.
 
-- [ ] **Step 5: Run the focused recovery tests and confirm failure**
+- [x] **Step 5: Run the focused recovery tests and confirm failure**
 
 Run: `npm test -- tests/final-reply-backfill.test.ts`
 Expected: historical metadata remains missing `finalReplyAt` and the counter is absent.
 
-- [ ] **Step 6: Implement synchronous recovery backfill and health count**
+- [x] **Step 6: Implement synchronous recovery backfill and health count**
 
 After unfinished Order recovery, synchronously page terminal metadata, read each candidate's current Order journal with `readOrderEvents`, and use `orderReplyView` to find its latest final reply. Before writing, merge with the current `this.metas` row if present. Write only rows whose `finalReplyAt` is absent and whose journal contains a final reply. Initialize the count to zero per daemon process, increment it for each metadata row written during startup recovery, and expose it from `/api/health`.
 
-- [ ] **Step 7: Run Store, recovery, and health tests**
+- [x] **Step 7: Run Store, recovery, and health tests**
 
 Run: `npm test -- tests/store.test.ts tests/final-reply-backfill.test.ts`
 Expected: all tests pass; the first daemon startup repairs eligible rows, a restart reports zero, and no journal event is added.
 
-- [ ] **Step 8: Commit the historical backfill**
+- [x] **Step 8: Commit the historical backfill**
 
 ```bash
 git add packages/daemon/src/store.ts packages/daemon/src/daemon.ts packages/daemon/src/server.ts tests/store.test.ts tests/final-reply-backfill.test.ts

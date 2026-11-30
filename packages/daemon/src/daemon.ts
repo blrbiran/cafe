@@ -4806,6 +4806,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** Cheap counters for /api/health (dogfooding probes, #31/#34): since this Daemon started. */
   /** When this daemon process started (ms); the *SinceStart metrics count from here. */
   readonly startedAt = Date.now();
+  /** Historical finalReplyAt metadata rows repaired during this daemon's startup recovery. */
+  finalReplyAtBackfilled = 0;
   private stats = { events: 0, appendBytes: 0, metaWrites: 0, metaBytes: 0, snapshotMs: 0, searchMs: 0 };
   private loopLagMs = 0;
   /** Cost of the last routing-hint recompute, for /api/health (#68). */
@@ -5855,8 +5857,32 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         this.log(`pending assignment recovery failed for ${threadId}: ${(err as Error).message}`);
       }
     }
+    this.backfillFinalReplyTimestamps();
     if (n) this.log(`recovered ${n} open order(s)`);
     return n;
+  }
+
+  /** Fill missing latest-turn timestamps from terminal Orders' journals, without appending events. */
+  private backfillFinalReplyTimestamps(): void {
+    let cursor: { createdAt: number; threadId: string } | undefined;
+    while (true) {
+      const page = this.store.terminalThreadsPage(1000, cursor);
+      if (!page.length) break;
+      for (const listed of page) {
+        const current = this.metas.get(listed.threadId) ?? this.store.getThread(listed.threadId) ?? listed;
+        if (current.finalReplyAt !== undefined) continue;
+        const final = this.store.readOrderEvents(current.file, current.orderId).findLast((env) => orderReplyView(env.event)?.final);
+        if (!final) continue;
+        const latest = this.metas.get(current.threadId) ?? this.store.getThread(current.threadId) ?? current;
+        if (latest.finalReplyAt !== undefined) continue;
+        const updated = { ...latest, finalReplyAt: final.at };
+        this.metas.set(updated.threadId, updated);
+        this.writeMeta(updated);
+        this.finalReplyAtBackfilled++;
+      }
+      const last = page.at(-1)!;
+      cursor = { createdAt: last.createdAt, threadId: last.threadId };
+    }
   }
 
   // -------------------------------------------------------------------------

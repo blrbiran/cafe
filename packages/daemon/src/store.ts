@@ -1113,6 +1113,18 @@ export class Store {
     return rows.map((r) => threadMeta(r.meta));
   }
 
+  /** Terminal Threads missing finalReplyAt, in stable creation/id order for bounded repair pages. */
+  terminalThreadsPage(limit: number, after?: { createdAt: number; threadId: string }): ThreadMeta[] {
+    const n = Number.isInteger(limit) && limit >= 0 ? Math.min(limit, 10_000) : 1000;
+    if (n === 0) return [];
+    const terminalStatuses = ["done", "failed", "cancelled"];
+    const statusParams = terminalStatuses.map(() => "?").join(", ");
+    const rows = (after
+      ? this.db.prepare(`SELECT meta FROM threads WHERE status IN (${statusParams}) AND json_extract(meta, '$.finalReplyAt') IS NULL AND (created_at > ? OR (created_at = ? AND thread_id > ?)) ORDER BY created_at ASC, thread_id ASC LIMIT ?`).all(...terminalStatuses, after.createdAt, after.createdAt, after.threadId, n)
+      : this.db.prepare(`SELECT meta FROM threads WHERE status IN (${statusParams}) AND json_extract(meta, '$.finalReplyAt') IS NULL ORDER BY created_at ASC, thread_id ASC LIMIT ?`).all(...terminalStatuses, n)) as { meta: string }[];
+    return rows.map((row) => threadMeta(row.meta));
+  }
+
   /** Upsert one Thread's metadata; returns the serialized bytes (for /api/health counters). */
   putThread(meta: ThreadMeta): number {
     const json = JSON.stringify(meta);
