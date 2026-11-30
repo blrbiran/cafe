@@ -69,7 +69,7 @@ npm workspaces, TypeScript run directly by Node ≥ 22.18 (type stripping, no bu
 | `packages/pi-extension/src/index.ts` | pi extension; also runs under oh-my-pi (`isOmp()`), see below; registers the `/cafe agents|ask|status|thread|help` command (a user-owned `/cafe` wins; tools and skill still work) |
 | `packages/web/` | React 19 + Vite 6 + Tailwind v4; zh/en; single store with `useSyncExternalStore`; fixed Shell, compact feed with whole-card click and 2-column list at ≥1800 (drawer closed), right detail drawer / three-pane at ≥1600, info rail at ≥1920, nav Agents sublist (open by default on desktop, remembered; agent rows open the rename/alias menu on right-click or Shift+F10 — no per-row ⋯ button, which used to fall onto a second grid line; menus close on outside click/Esc); Agent cards show the working directory and a separate 负责范围/scope row; Settings drawer (machines + remote rename, start/stop Baristas, routing, connection root/token hint, **pending config + health checks**), Live page, drawer open/close animation and click-outside close; feed has "load older" and full-text search; cards show `你`/`代问` provenance and **📎 attachment count**; **displayName shown in Network/Agents/Live/Shell; Network cards can test/reconnect/rename/copy CLI**; a banner appears when the built Web UI on disk is newer than the daemon's in-memory copy; long Threads load older events; Live backfills events after a WebSocket reconnect; snapshot 200-thread payload is clipped; **composer uploads 0–N files, Thread shows/downloads attachments**; **token from another device: `auth.ts` + `ui/TokenGate.tsx` (#97); encrypted access: `security.ts` + `ui/Security.tsx` (banner, Settings section, v4-9)** |
 | `skills/cafe/SKILL.md` | Skill for Claude Code / Codex / pi; `cafe skill install` symlinks it |
-| `tests/` | vitest, **1183 tests** (2026-11-30, round 40) (+5 mod tests via `npm run test:claude-plugin`): **TLS transport (`tls-certs|trust|server|client|child|bootstrap|renew|cli|untrusted|lifecycle|renewal-predicate|runtime-renewal|san-coverage|peer-pin`, `security-token`)**, **per-target sub-questions (`per-target-questions`)**, **web tab icon (`web-icon`), resizable sidebar (`web-nav-width`)**, **scratch configs stay off 4778 (`scratch-configs`)**, identity/display names/aliases, legacy names and removal (`identity.test.ts`), provenance (`provenance.test.ts`), **attachments (`attachments.test.ts`: local, cross-host pull/proxy, limits, CLI upload/download)**, **daemon health endpoint (`doctor-api.test.ts`)**, **health metrics and search stats (`metrics.test.ts`)**, **heartbeat lease regression (`heartbeat.test.ts`)**, **routing observability and `/api/routing/stats` (`routing-observability.test.ts`), routing aggregates (`routing-stats.test.ts`)**, connector SDK/mock/CLI/idempotency/crash-restart (`connector.test.ts`, restart wait deflaked), Discord connector core + fake-platform end-to-end (`discord-connector.test.ts`), FTS search + prune index cleanup (`retention.test.ts`), bounded caches (`cache-bounds.test.ts`), claude install exit code + commands status (`commands.test.ts`), `knownDaemons` reachability (`known-daemons.test.ts`), router control/timeout/concurrency (`router-control.test.ts`), rules eval + hints (`routing-eval.test.ts` over `routing-fixtures.ts`, 53 strict + `EXTRA_CASES` overlap/morphology/multicast/top-k/variants/stability), rules decisions (`routing-rules.test.ts`), fan-out grace (`routing-grace.test.ts`), follow-up race (`until-closed.test.ts`), bounded metadata (`bounded.test.ts`), reply entry (`reply-entry.test.ts`), controlled update + drain (`update.test.ts`), global event filters, SSE resume and the WebSocket backfill endpoint (`events.test.ts`), config contract incl. pending and the write API (`config-contract.test.ts`), thread paging, limit validation, unknown-stream 404 and snapshot summaries (`thread-paging.test.ts`), client event buffer (`client-recent.test.ts`), CLI init/help/config/redaction/status/aliases (`cli-init.test.ts`, `cli.test.ts`), extension/doctor (`extension.test.ts`, `doctor.test.ts`), thread summaries (`thread-summary.test.ts`), `.cafe` discovery (`cafe-file.test.ts`), store tail/recovery (`store.test.ts`), service retarget (`service.test.ts`), plus session host, Codex TUI, e2e (incl. the slow-ack heartbeat regression), follow-up/recovery, pi extension (incl. `/cafe`), serve (incl. preset safety), supervisor, routing hints, direct links, discovery, retention/search, client reconnect, versions, Bridges, MCP |
+| `tests/` | vitest, **1198 tests** (2026-12-01, round 42) (+6 mod tests via `npm run test:claude-plugin`): **order intake recovery (`intake-recovery.test.ts`: acked-only redelivered after restart, dispatched not; #257), playbook/skill observer parity (`playbook-skill-consistency.test.ts`; #245)**, **TLS transport (`tls-certs|trust|server|client|child|bootstrap|renew|cli|untrusted|lifecycle|renewal-predicate|runtime-renewal|san-coverage|peer-pin`, `security-token`)**, **per-target sub-questions (`per-target-questions`)**, **web tab icon (`web-icon`), resizable sidebar (`web-nav-width`)**, **scratch configs stay off 4778 (`scratch-configs`)**, identity/display names/aliases, legacy names and removal (`identity.test.ts`), provenance (`provenance.test.ts`), **attachments (`attachments.test.ts`: local, cross-host pull/proxy, limits, CLI upload/download)**, **daemon health endpoint (`doctor-api.test.ts`)**, **health metrics and search stats (`metrics.test.ts`)**, **heartbeat lease regression (`heartbeat.test.ts`)**, **routing observability and `/api/routing/stats` (`routing-observability.test.ts`), routing aggregates (`routing-stats.test.ts`)**, connector SDK/mock/CLI/idempotency/crash-restart (`connector.test.ts`, restart wait deflaked), Discord connector core + fake-platform end-to-end (`discord-connector.test.ts`), FTS search + prune index cleanup (`retention.test.ts`), bounded caches (`cache-bounds.test.ts`), claude install exit code + commands status (`commands.test.ts`), `knownDaemons` reachability (`known-daemons.test.ts`), router control/timeout/concurrency (`router-control.test.ts`), rules eval + hints (`routing-eval.test.ts` over `routing-fixtures.ts`, 53 strict + `EXTRA_CASES` overlap/morphology/multicast/top-k/variants/stability), rules decisions (`routing-rules.test.ts`), fan-out grace (`routing-grace.test.ts`), follow-up race (`until-closed.test.ts`), bounded metadata (`bounded.test.ts`), reply entry (`reply-entry.test.ts`), controlled update + drain (`update.test.ts`), global event filters, SSE resume and the WebSocket backfill endpoint (`events.test.ts`), config contract incl. pending and the write API (`config-contract.test.ts`), thread paging, limit validation, unknown-stream 404 and snapshot summaries (`thread-paging.test.ts`), client event buffer (`client-recent.test.ts`), CLI init/help/config/redaction/status/aliases (`cli-init.test.ts`, `cli.test.ts`), extension/doctor (`extension.test.ts`, `doctor.test.ts`), thread summaries (`thread-summary.test.ts`), `.cafe` discovery (`cafe-file.test.ts`), store tail/recovery (`store.test.ts`), service retarget (`service.test.ts`), plus session host, Codex TUI, e2e (incl. the slow-ack heartbeat regression), follow-up/recovery, pi extension (incl. `/cafe`), serve (incl. preset safety), supervisor, routing hints, direct links, discovery, retention/search, client reconnect, versions, Bridges, MCP |
 
 **pi extension behaviour**
 - Orders queue (FIFO), are acked and heartbeated on arrival, and are injected only when idle with `sendMessage({customType:"cafe-order"}, {triggerTurn, deliverAs:"followUp"})`.
@@ -84,7 +84,7 @@ npm workspaces, TypeScript run directly by Node ≥ 22.18 (type stripping, no bu
 ```bash
 npm install
 npm run typecheck          # use the npm script, NOT `npx tsc` (see traps)
-npm test                   # vitest; current baseline 1183 tests (count changes as tests are added)
+npm test                   # vitest; current baseline 1198 tests (count changes as tests are added)
 npm run routing:eval       # offline rules eval: 67 scored cases, 3 blocked team cases, no model cost
 npm run check --workspace @cafe/web && npm run build:web
 npm run test:claude-plugin # claude plugin validate + claude plugin test (needs Claude Code ≥ 2.1.3xx on PATH, see traps)
@@ -144,10 +144,91 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **One live roster member per Host (round 37, #165), but two ordinary Agents are still two Agents.** `member_already_online` applies only to a member named in an authoritative roster; §4's "every running instance is its own Agent" still holds for non-roster agents. A headless member started outside its roster directory is a `memberDirMismatch` **diagnostic**, not a refusal (manual worktree starts are legitimate).
 - **A clarification follows the member's roster identity across a restart (round 37, #208).** Resolution is by (team, channel, member); a plain same-named Agent is still refused, and the parent delivery/authorization check on the answer path is unchanged.
 - **A delegated multi-step job continues after the parent Order closes (round 41, #120/#197, v4-15 rev.4).** Do not "hold the parent Order open while a child runs" — rev.3 tried that and review rejected it (it drops the heartbeat and risks an idle-deadline failure, and a child-only wake has no `current` to finalize). The parent closes normally; the extension records the parent binding on `delegate:true`, is woken once on the child's `order.closed` with the exact parent IDs, and `cafe_ask({delegate:true, parentThreadId, parentOrderId})` dispatches the next step **against the closed parent**. The daemon authorizes it through the existing `parentAgentDelivery` branch (`wasDelivered`) — **do not add a hold/suspension state**. `cafe_reply({finalResult:true})` with no `current` reports via the idempotent explicit report path. Scope: team front-door path (report needs durable `agent-proof`); connected session only; no cross-Host `subthread.closed`; no process-restart replay.
+- **Ack is a delivery receipt, not a claim (round 42, #257, v4-16).** A durable-queue row is claimed only when the Order is handed to the runtime (`OrderHandle.markDispatched()`), never inside `ack()`. An acked-but-not-dispatched row stays recoverable and is redelivered after a client restart; a dispatched row is not. pi/omp mark in `message_end` (proof the injection landed); Bridges mark at hand-off (they have no `message_end`). A durable target that ACKED is **not** failed on disconnect — the lease/deadline governs it — because failing it would strand the recoverable row. The inject watchdog declines at a 4× hard ceiling even while the session reports busy, and stops the heartbeat there. Do not reintroduce claim-on-ack: it made "acked" mean "gone forever", even when the ack failed or the Order was never injected.
 
 ## 5. Waiting on the user (start the next session here)
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
+
+### 2026-12-01 — Dogfooding round 42: order intake recovery (#257), connect guards (#256), probe/observer semantics
+
+- **Resume.** This round is on `fix/dogfooding-r42`, merged to `main` at the end of the session (find the
+  round by the commit subjects `(#257)`, `(#256)`, `(#230)`, `(#189, #245)`, `(#222, #127)`). Run
+  `git status --short --branch` and `git rev-list --left-right --count main...origin/main`. The live Root
+  was **restarted** onto this branch's code (`cafe daemon start` → `/api/health` ok).
+
+- **#257 — an Order is claimed only when dispatched (P0, TUI members lost Orders).** Root cause was
+  three defects meeting: `drain()` gated only by `isIdle()`; `queue.claim()` fired inside `ack()` (so
+  "acked" became "gone, even if the ack failed and even if never injected"); the watchdog only fired
+  when `isIdle()` turned true. Fix, spec `docs/specs/v4-16-order-intake-recovery.md` (rev.2 after an
+  independent review that corrected rev.1's "reconnect redelivers" claim and found the daemon does
+  not dedupe *replies*, only delivery receipts):
+  - `OrderHandle.markDispatched?()` (protocol); the client attaches `queue.claim()` to it, not to
+    `ack()`. An acked-only row stays recoverable. `open()` clears the in-process dedupe maps.
+  - pi/omp call it in `message_end` (proof the injection landed). The watchdog declines at a 4× hard
+    ceiling even while the session reports busy, and `release()` stops the heartbeat there.
+  - Bridges (`serve`, `barista`, `session-host`) mark at hand-off (no `message_end`).
+  - **Daemon change:** a durable target that ACKED is no longer failed on disconnect
+    (`daemon.ts` `unregister`), so the acked-only row can be redelivered after a restart; the lease
+    still governs it. This is the one place this round touched the daemon beyond `resolveDuty`.
+  - `drain()` reports a queued Order in the status line instead of returning silently.
+  Tests: `tests/pi-extension.test.ts` (stuck-busy decline, busy-wait status),
+  `tests/intake-recovery.test.ts` (acked-only redelivered after restart; dispatched-and-answered not).
+
+- **#256 — `cafe connect` guards.** Refuses on a machine whose `config.mode` is `root` (was silently
+  demoting a Root to a daemon pointed at itself), and refuses an un-enrolled machine without
+  `--invite` (was writing `mode/root/token` with no leaf, a config that can never connect). Tests in
+  `tests/cli.test.ts`; the TLS CA-pin test now uses an enrolled host.
+
+- **#230 — probe honesty for omp.** Added `report_issue` to the omp read-only allowlist (it is
+  read-only; without it a real omp 19.1 can never pass and every headless observer stays offline).
+  The version gate now compares MAJOR only (a 19.0→19.1 bump no longer fail-closes once the isolation
+  probe — which runs first — passed; a new major still does). Tests in `tests/runtime-probe.test.ts`.
+
+- **#189 / #245.** `resolveDuty` returns a distinct `not_in_roster` failure when a duty exists in the
+  roster but only an out-of-roster Agent holds it online (was `no_online_barista`, which reads as
+  "nobody is online"). A cross-test now pins the observer sentence shared by `renderTeamPlaybook()`
+  and `skills/cafe/SKILL.md` (`tests/playbook-skill-consistency.test.ts`).
+
+- **#222 / #127.** `cafe doctor` now flags a Barista registered before the current extension file as
+  stale (the status line already showed build time). v4-11 spells out which runs `access` applies to
+  (headless pi/omp via the probe; TUI ignored; Bridges unaffected).
+
+- **Verification.** typecheck, `npm test` **1198/1198** (one clean run; a first run showed one
+  parallel-load timing flake, the known kind), web check + build, `routing:eval` 67/67, `test:release`,
+  `test:claude-plugin` 6/6 — all green.
+
+- **Ledger: already done before this round (verify in code, do not re-do).** #244 (clarification
+  `expired` state + `clarification_expired` error + Web `expired` bucket — `clarification-restart.test.ts`,
+  `escalate.test.ts`), #249 (loopback token in `/api/settings` + copy button — `settings-token-join.test.ts`),
+  #255 (participant filter + `canonicalizeRoute` — `route.ts`), #132 (digest overflow: oldest-batch-first,
+  `omittedThreadIds`, forward cursor), #208 (`teamResumeStore`), #242 (transient probe retry),
+  #232 (probe echoes binary/version). The external ledger is behind the code on these; retest, don't reimplement.
+
+- **Still open, needs owner or real multi-process (not done this round):**
+  - **#119 channel lifecycle** (rename / hide a typo) — Web prototype + approval required (§4).
+  - **#200 capability negotiation** (`toolFeatures`/`extensionVersion` at registration) — design decision.
+  - **#176/197 the front door reading a child's result before reporting** — the projection and the
+    report path exist; what is unproven is a real teamlab run where the front door uses the child's body
+    (paid model run, needs approval).
+  - **#187 multi-hop escalate across a restart / cross-Host** — single-hop is fixed and journaled; the
+    second-hop non-creator summary relies on an in-process 2048-entry cache. A two-daemon harness is
+    needed to prove the restart case.
+  - **#154 mirror-Thread cancel** — a mirror open Order owned elsewhere still cannot be cancelled here;
+    needs an owner-reconciliation design.
+  - **#127 read-only for omp** now passes the probe *if* omp's real tool set is exactly the allowlist;
+    confirm on the live teamlab (the probe is the gate).
+  - **Real teamlab run** (`cafe_teamtest/teamlab`, 4 members) — still not started (paid).
+
+- **Ledger retest recommendations (plain text, read-only ledger):**
+  - #257 → retest TUI intake: ack a probe to orch/dev/rev and confirm it is processed (or, if the
+    session is stuck busy, declined within ~4× the inject timeout, never a permanent `working`).
+  - #256 → `cafe connect` on the Root must refuse; on a fresh machine without `--invite` must refuse.
+  - #230 → `cafe team status teamlab` should now bring `mon` online (omp 19.1 `report_issue` allowed).
+  - #189 → a duty held only by an out-of-roster online Agent reports `not_in_roster`, not "nobody online".
+  - #245 → the SKILL observer paragraph and the runtime playbook stay in sync (a test fails if not).
+  - #222 → `cafe doctor` warns when a running Barista predates the extension file.
+  - Already-fixed, retest only: #244, #249, #255, #132, #208, #242, #232.
 
 ### 2026-12-01 — Dogfooding round 41: delegation continuation, duty visibility, orphan blobs, and the roster-visible set
 
