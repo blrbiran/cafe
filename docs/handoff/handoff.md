@@ -161,12 +161,11 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
   "Review outcome" section). `docs/specs/v4-15-delegation-lifecycle.md` was rewritten (rev.2) around
   the existing late-report path instead of holding the Order open; that rev.2 was **rejected** on
   review — see the last bullet.
-- **Verification.** Full isolated suite **1183 tests** (201 files; `npm test`, run without a masking
-  pipe) — after the last fix, see the tail of this entry for the one known load-flake. Core and Web
-  typecheck, `npm run check --workspace @cafe/web`, `npm run build:web`, `routing:eval` 67/67, and
-  `npm run test:release` all passed. Known flake: `tests/runtime-probe.test.ts` can fail
-  `supported: true` under full parallel load and passes in isolation (the probe is timing-bound, see
-  #221/#232).
+- **Verification.** On merged `main`: full suite **201 files / 1183 tests, all passed** (`npm test`).
+  Core and Web typecheck, `npm run check --workspace @cafe/web`, `npm run build:web`,
+  `routing:eval` 67/67, and `npm run test:release` all passed. Known flake: `tests/runtime-probe.test.ts`
+  can fail `supported: true` under full parallel load and passes in isolation (the probe is
+  timing-bound, #221/#232).
 - **#244.** A clarification could never be answered if its parent delivery predated
   `protectedIdentity` (2026-11-28): both the owner gate (`not_owner`) and the attestation gate
   (`assignment_pending`) demanded the protected form. Both now accept the plain delivery to the
