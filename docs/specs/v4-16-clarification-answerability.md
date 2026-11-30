@@ -137,3 +137,26 @@ and nothing is written to the journal.
    replicated `expired` would go stale on the Root when a member restarts.
 3. Does `liveRequester` cover a TUI member that disconnected but whose AgentRecord is still
    `offline` in the registry — i.e. does the flip back to `awaiting` actually happen?
+## 5a. Review outcome (independent review, 2026-11-30)
+
+The review confirmed two defects in the first implementation and corrected one premise:
+
+- **Fixed — successor addressing.** `clarificationRecipient` was the Thread's original `from`, while
+  the attestation and dispatch targeted the live successor. The delivery guard then dropped every
+  successor answer after journaling it (a 200 from the answer endpoint hid this). The recipient is
+  now the resolved live instance; the restart test asserts the successor actually receives the body.
+- **Fixed — receiving validator.** `missingClarificationEvidence` still required the protected
+  delivery, so a legacy journal would have staged the answer forever. It now accepts the plain
+  delivery when no protected one exists; the attestation still proves parent, requester and
+  assignment.
+- **Fixed — live push.** The UI push carried raw meta without `state`, and the Web merge replaced
+  the projected clarification, so the card flickered back to In progress. The push now carries the
+  derived state and the Web merge preserves it.
+- **Rejected — "members register without a durable proof".** Every client sends a `resumeProof` on
+  register (`packages/protocol/src/client.ts`), so a member always has `agent-proof` and a
+  protected delivery. The observed failure was the legacy journal, not a non-durable client.
+- **Rejected — "a replica Host cannot judge".** A person may answer only where the Host holds the
+  parent Order (`parent.from.host === this.host`), so the parent-holding Host is the judge; the
+  guard now keys on that rather than on `meta.from.host`.
+- **Remaining, untested:** a cross-Host (TLS) answer and a genuine `requester_offline` flip on
+  disconnect. The suites run plaintext by default, so those paths are not exercised.

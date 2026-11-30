@@ -457,7 +457,11 @@ export const Order = z.object({
   humanClarifications: z.literal(true).optional(),
   /** The first turn publishes a question for the owner of its human parent. */
   needsHuman: z.literal(true).optional(),
-  /** A validated human answer, pinned to the Agent that published the question. */
+  /**
+   * A validated human answer, pinned to the Agent instance the answer is delivered to. After a
+   * restart that is the asker's successor (same roster identity, new agentId), so this is not
+   * always the `from` of the clarification Thread (#208/#244).
+   */
   clarificationRecipient: Party.optional(),
   /** This Order was created with an explicit escalation (v4-11). */
   escalate: z.boolean().optional(),

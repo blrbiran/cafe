@@ -3512,7 +3512,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         recipientAgentId: requesterId, recipientHostId, parentAssignmentId, answerRequestId: orderId,
         answerHash: createHash("sha256").update(text).digest("hex"),
       } } : {}),
-      clarificationRecipient: meta.from, parentThreadId, parentOrderId: parent.orderId, parentContext: summarize(parent.body, 639),
+// #208/#244: the answer is delivered to the asker's CURRENT instance. Using the stale
+      // `meta.from` here made every successor answer fail the delivery guard below.
+      clarificationRecipient: requester, parentThreadId, parentOrderId: parent.orderId, parentContext: summarize(parent.body, 639),
       chain: [], depth: parent.depth + 1, createdAt: Date.now(), turn: 2, deadlineMs: this.timing.unicastDeadlineMs,
       history: [{ from: meta.from.address, agentId: meta.from.id, role: "barista", text: compactHistoryText(meta.clarification.question) }],
     };
@@ -5103,7 +5105,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         question.event.order.parentOrderId !== proof.parentOrderId || question.event.order.parentThreadId !== proof.parentThreadId) {
       throw new RpcError("bad_identity", "clarification requester and parent do not match the attestation");
     }
-    const delivered = this.findDelivery(parent.event.order, recipient.id, recipient.host, true);
+    // #244: accept either the protected delivery or the plain one when the journal predates
+    // `protectedIdentity`. The attestation above already proves the answer belongs to this parent
+    // and this requester, so the delivery only has to corroborate the exact assignment.
+    const delivered = this.findDelivery(parent.event.order, recipient.id, recipient.host, true) ??
+      this.findDelivery(parent.event.order, recipient.id, recipient.host);
     if (!delivered) return { kind: "delivery", id: proof.parentAssignmentId };
     if (delivered.assignmentId !== proof.parentAssignmentId) throw new RpcError("bad_assignment", "clarification parent assignment does not match");
   }
@@ -5379,7 +5385,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       for (const s of this.subscribers.get(parent.threadId) ?? []) subscribers.add(s);
     }
     for (const s of subscribers) if (s !== opts.from) s.notify(Methods.threadEvent, env);
-    for (const ui of this.uis) ui.notify(Methods.threadEvent, { env, meta });
+    // #244: a live push carries the same derived clarification state as a list view, or the card
+    // would flicker back to "in progress" until the next snapshot.
+    for (const ui of this.uis) ui.notify(Methods.threadEvent, { env, ...(meta ? { meta: this.withClarificationState(meta) } : {}) });
     if (this.isRoot) this.fanOutToChildren(env, opts.from, parent?.from.host);
     else if (this.rootOnline && opts.from !== this.uplink && (!this.uplink!.hostIdentity || env.eventHostId === this.hostId)) this.uplink!.notify(Methods.threadEvent, env);
     for (const l of this.threadLinks.get(env.threadId) ?? []) {
@@ -7357,9 +7365,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!meta.clarification) return "awaiting";
     if (meta.turns > 1) return "accepted";
     if (this.answeredClarification(meta)) return "accepted";
-    // The verdict is only ours to make where the asker's registry/roster evidence lives. On a Host
-    // that merely holds a replica, leave it out rather than guess `expired` from a partial view.
-    if (meta.from.host !== this.host && !this.isRoot) return "awaiting";
+    // The verdict is only ours to make where the asker's registry/roster evidence lives. A Host
+    // that does not hold the parent Thread merely has a replica of the child and cannot judge it;
+    // the Host that holds the parent can (that is also the only Host where a person may answer).
+    const parent = this.linkedParent(meta);
+    if (parent?.from.host !== this.host && !this.isRoot) return "awaiting";
     return this.liveRequester(meta.from) ? "awaiting" : "expired";
   }
 
@@ -7369,13 +7379,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /** List views need the latest outcome, not the whole reply text. */
+  /** #244: a copy of `meta` carrying the derived clarification state, if it has a clarification. */
+  private withClarificationState(meta: ThreadMeta): ThreadMeta {
+    return meta.clarification ? { ...meta, clarification: { ...meta.clarification, state: this.clarificationState(meta) } } : meta;
+  }
+
   summaryMeta(meta: ThreadMeta): ThreadMeta {
     const all = meta.replies ?? [];
     const kept = all.slice(-3);
     const clipped = kept.some((r) => String(r.text ?? "").length > 160);
     return {
-      ...meta,
-      ...(meta.clarification ? { clarification: { ...meta.clarification, state: this.clarificationState(meta) } } : {}),
+      ...this.withClarificationState(meta),
       replies: kept.map((r) => {
         const text = String(r.text ?? "");
         return { ...r, text: text.length > 160 ? `${text.slice(0, 159)}…` : text };

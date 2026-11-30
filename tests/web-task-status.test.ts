@@ -268,3 +268,16 @@ describe("clarification answerability (#244)", () => {
     expect(bucketOf(meta)).toBe("answered");
   });
 });
+
+describe("clarification state survives a raw Thread push (#244)", () => {
+  it("keeps the projected expired state when a live event carries no derived state", () => {
+    const previous = parent({ clarification: { orderId: "q", question: "?", state: "expired" } });
+    const raw = parent({ clarification: { orderId: "q", question: "?" } });
+    expect(mergeProjectedMeta(previous, raw, "raw").clarification?.state).toBe("expired");
+  });
+
+  it("does not invent a state for a Thread that never had one", () => {
+    const raw = parent({ clarification: { orderId: "q", question: "?" } });
+    expect(mergeProjectedMeta(undefined, raw, "raw").clarification?.state).toBeUndefined();
+  });
+});

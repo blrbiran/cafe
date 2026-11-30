@@ -45,7 +45,10 @@ describe("a clarification stays answerable after the asker restarts (#208)", () 
     // The member restarts: same roster identity, a fresh agentId.
     first.client.close();
     await waitFor(() => !d.daemon.registry.all().some((r) => r.agentId === first.rec.agentId), 4000);
-    const second = await barista(d.addr, devId(true), async (h) => { await h.ack(); await h.reply("C syntax"); });
+    // The successor records what it actually receives, so a 200 from the answer endpoint cannot
+    // hide a delivery that was journaled and then dropped (#244 review finding).
+    const delivered: string[] = [];
+    const second = await barista(d.addr, devId(true), async (h) => { await h.ack(); delivered.push(h.order.body); await h.reply("C syntax"); });
     cleanup.push(() => second.client.close());
     expect(second.rec.agentId).not.toBe(first.rec.agentId);
 
@@ -55,6 +58,7 @@ describe("a clarification stays answerable after the asker restarts (#208)", () 
       body: JSON.stringify({ clarificationOrderId: clarification.clarification!.orderId, text: "C syntax" }),
     });
     expect(answer.status, await answer.text()).toBe(200);
+    await waitFor(() => delivered.includes("C syntax"), 6000);
   });
 });
 

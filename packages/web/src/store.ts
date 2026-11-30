@@ -269,6 +269,9 @@ export function mergeProjectedMeta(previous: ThreadMeta | undefined, raw: Thread
   const taskStatus = raw.taskStatus ?? (preserve ? previous?.taskStatus : undefined) ?? (projectedPartial ? "unknown" : undefined);
   return norm({
     ...raw,
+    // #244: a raw Thread push carries no derived clarification state; keep the projected one so a
+    // live event does not flip an expired clarification back into In progress until the next snapshot.
+    ...(preserve && raw.clarification && !raw.clarification.state && previous?.clarification?.state ? { clarification: { ...raw.clarification, state: previous.clarification.state } } : {}),
     ...(taskStatus !== undefined ? { taskStatus } : {}),
     ...(preserve && raw.pendingChildren === undefined && previous?.pendingChildren !== undefined ? { pendingChildren: previous.pendingChildren } : {}),
     ...(preserve && raw.childrenPartial === undefined && previous?.childrenPartial !== undefined ? { childrenPartial: previous.childrenPartial } : {}),
