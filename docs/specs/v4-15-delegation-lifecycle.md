@@ -1,6 +1,6 @@
 # v4-15 — Delegation lifecycle: a front door that delegates keeps its answer open
 
-**Status:** design for review, 2026-11-30.
+**Status:** NOT implementation-ready. Independent review found blocking state-machine and recovery gaps; §9 supersedes conflicting claims in §§1–8. Do not implement this draft without resolving and independently reviewing those gaps.
 **Depends on:** `v4-11-agent-teams.md`, `v4-13-team-sessions.md`, and the result projection in `packages/protocol` (`taskReported`, `projectTaskStatus`, `projectThreadTaskStatus`).
 **Source:** dogfooding ledger #120, #197, #250; round-46 real teamlab reproduction on `7f5dcb6`.
 
@@ -151,4 +151,19 @@ loses the hold and the Order ends by deadline (documented limitation, not silent
 |---|---|
 | Daemon auto-creates a follow-up Order to the front door on child close | Turns a system event into an Order from the human; risks loops and changes routing/authority. Heavier than the observed need. |
 | Projection-only: show `working` and never close the parent | Hides the symptom; the front door still never runs the next step. |
-| Let the front door block inside one turn (`wait: true`) | Holds the model turn open for minutes; burns context and makes cancellation ambiguous. |
+| Let the front door block inside one turn (`wait: true`) | Holds the tool call open; actual model cost and runtime behavior require measurement. |
+
+## 9. Independent review: blockers and corrections
+
+This draft is not an implementation plan. The following review findings supersede the statements above:
+
+1. Specify an explicit state machine for active and suspended Orders, wake tokens, turn correlation, queue fairness, human messages, and multiple simultaneous holds. `current` cannot simultaneously be freely released and implicitly used by the next delegation. Define terminal cleanup and generation checks for cancellation, shutdown, replacement, and stale wakeups.
+2. Register each child before replaying early events. Deduplicate child final and close by exact parent/child Order and event IDs. Define fast-child completion before parent turn end and `delegate` plus `wait:true`; neither may generate premature final or duplicate wake.
+3. `recentEvents()` does not recover events missed offline. Re-subscribe and reconcile every held child using durable journal-backed `resumeOrderResults`; handle concurrent live events, truncation, failed reconciliation, and parent terminal status explicitly. Process restart recovery is not provided by this draft.
+4. Parent `order.failed` can refer to one target, not the whole Order; terminal notification cannot be assumed for every delivery. Specify authoritative parent-state verification, cancellation, deadline, override and replacement, including disconnect. Cancellation cascade currently covers children owned by the same Host only; remote children can remain outstanding.
+5. The primary continuation source is the exact child Order's visible reply and close; `subthread.closed` is a parent event and is only emitted within the existing same-Host ownership boundary. Preserve `orderReplyView` semantics for legacy replies, accepted finals, operator overrides and hidden audit events. Make truncated or missing results explicit.
+6. Interim replies do not update the online idle deadline. Successful heartbeats extend the default unicast idle deadline only; explicit, broadcast and hard deadlines remain absolute, and failover or lost connectivity may terminate earlier.
+7. A final reply does not automatically prove projected `done`: strict timestamp ordering, partial child views and cross-Host clocks can yield `awaiting_report` or `unknown`. Specify exact-Order and Thread projections and use explicit authorized reporting or a separately designed causal proof where necessary.
+8. Apply the same pending-delegation policy to every final path, including `cafe_reply(finalResult:true)`. Define abort, decline, operator takeover, clarification and cancellation; never silently treat an earlier progress message as final.
+
+Before implementation, revise this design around a bounded continuation state machine, compare it against the existing late `order/report` approach, and independently review the revised spec. Include deterministic tests for each edge above and a real Pi/OMP event-order check. The original request stream closes with its Order, so late reporting alone has a different user-visible contract and must not be represented as equivalent.
