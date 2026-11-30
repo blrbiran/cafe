@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 import { Agent as HttpsAgent } from "node:https";
 import { createHash, randomBytes, randomUUID, timingSafeEqual, X509Certificate } from "node:crypto";
-import { chmodSync, closeSync, createReadStream, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, createReadStream, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { networkInterfaces } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { ulid } from "ulid";
@@ -1686,17 +1686,32 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** A duty is a roster label in the current team scope. */
   private resolveDuty(order: Order, duty: string, host?: string): { ids: string[]; failure: "ambiguous_channel" | "ambiguous_duty" | "unknown_duty" | "unknown_team" | "no_online_barista" } | { ids: string[]; failure?: undefined } {
+    const want = duty.trim().toLowerCase();
     const { team, ambiguous } = this.teamScope(order);
     if (ambiguous) return { ids: [], failure: "ambiguous_channel" };
-    // #117: no roster scope means this name is not a duty at all — keep the honest `unknown_team`.
-    // A roster scope that simply has no such duty is `unknown_duty`, which the caller must pass through.
-    if (!team || (host && host !== team.host)) return { ids: [], failure: "unknown_team" };
-    const want = duty.trim().toLowerCase();
-    const names = new Set(team.members.filter((m) => m.duty?.trim().toLowerCase() === want).map((m) => m.name));
+    // #117: a duty is resolvable even when the Order carries no channel (the default channel). Prefer
+    // the current scope; otherwise look across live rosters — a duty held by exactly one roster
+    // resolves there. A name held by no roster at all, with no scope to place it in, is not a duty:
+    // keep the honest `unknown_team` rather than claiming a duty name we cannot find.
+    let target = team;
+    if (!target) {
+      const holders = this.liveRosters().filter((t) => t.authoritative && t.members.some((m) => m.duty?.trim().toLowerCase() === want));
+      if (holders.length > 1 && new Set(holders.map((t) => t.channel)).size > 1) return { ids: [], failure: "ambiguous_channel" };
+      if (holders.length > 1) return { ids: [], failure: "ambiguous_duty" };
+      target = holders[0];
+    }
+    if (!target) return { ids: [], failure: "unknown_team" };
+    // #117: `duty@host` against a host that does not hold it is a duty miss, not an unknown team —
+    // but only when the duty is real somewhere; a name nobody holds stays `unknown_team`.
+    if (host && host !== target.host) {
+      const known = this.liveRosters().some((t) => t.members.some((m) => m.duty?.trim().toLowerCase() === want));
+      return { ids: [], failure: known ? "unknown_duty" : "unknown_team" };
+    }
+    const names = new Set(target.members.filter((m) => m.duty?.trim().toLowerCase() === want).map((m) => m.name));
     // Explicit `to: <duty>` is the escape hatch: it may reach an online observer too (#117/#192),
     // unlike routing-eligible candidates.
     const candidates = this.registry.all().filter((r) =>
-      this.isTeamMember(r, team, true) && names.has(r.member ?? r.name) && r.role === "barista" && r.status !== "offline");
+      this.isTeamMember(r, target!, true) && names.has(r.member ?? r.name) && r.role === "barista" && r.status !== "offline");
     if (candidates.length > 1) return { ids: [], failure: "ambiguous_duty" };
     if (candidates.length === 1) return { ids: [candidates[0]!.agentId] };
     return { ids: [], failure: names.size ? "no_online_barista" : "unknown_duty" };
@@ -1804,9 +1819,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** The compact roster in a `team/roster` update / `teamContext`. */
   private rosterEntries(rec: TeamRecord): TeamRosterEntry[] {
     const agents = this.registry.all().filter((r) => r.host === rec.host && r.team === rec.team && r.teamChannel === rec.channel);
+    // #115: mark the front door on the entry itself, so a handover note names the new one from data
+    // rather than each client re-deriving it (and the note is never sent bare).
+    const frontDoor = rec.members.find((m) => isOrchestratorDuty(m.duty))?.name;
     return rec.members.map((m) => {
       const a = agents.find((r) => (r.member ?? r.name) === m.name);
-      return { name: m.name, ...(m.duty ? { duty: m.duty } : {}), ...(m.dutyAliases?.length ? { dutyAliases: m.dutyAliases } : {}), online: !!a && a.status !== "offline", ...(m.observer ? { observer: true } : {}) };
+      return { name: m.name, ...(m.duty ? { duty: m.duty } : {}), ...(m.dutyAliases?.length ? { dutyAliases: m.dutyAliases } : {}), online: !!a && a.status !== "offline", ...(m.observer ? { observer: true } : {}), ...(m.name === frontDoor ? { frontDoor: true } : {}) };
     });
   }
 
@@ -6881,10 +6899,70 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (existsSync(path)) {
         bytes += statSync(path).size;
         rmSync(path, { force: true });
+      } else {
+        // #186: the blob is already gone; drop the dead staged row instead of leaving a phantom
+        // upload that `doctor` would report as "record but no file" forever.
+        this.store.deleteArtifact(a.id);
       }
     }
     this.store.deleteStagedArtifacts(cutoff);
     return bytes;
+  }
+
+  /**
+   * #186: artifact blobs no row points at (a deleted Thread, a restored backup, or a crash between
+   * the write and the row). Read-only — it only reports, so a caller cannot lose a valid download by
+   * accident. A blob whose name (`<id>-...`) still matches a live artifact row is never an orphan.
+   */
+  orphanArtifacts(): { dir: string; files: string[]; bytes: number } {
+    const live = new Set(this.store.allArtifacts().map((a) => a.id));
+    const files: string[] = [];
+    let bytes = 0;
+    const root = join(this.store.home, "artifacts");
+    let dirs: string[];
+    try {
+      dirs = readdirSync(root);
+    } catch {
+      return { dir: root, files, bytes };
+    }
+    for (const sub of dirs) {
+      const dir = join(root, sub);
+      let names: string[];
+      try {
+        names = readdirSync(dir);
+      } catch {
+        continue;
+      }
+      for (const name of names) {
+        const id = name.split("-")[0];
+        if (id && live.has(id)) continue;
+        const path = join(dir, name);
+        try {
+          if (statSync(path).isFile()) {
+            files.push(path);
+            bytes += statSync(path).size;
+          }
+        } catch {
+          // vanished between listing and stat
+        }
+      }
+    }
+    return { dir: root, files, bytes };
+  }
+
+  /** #186: delete the orphan blobs `orphanArtifacts()` reported. Explicit (a person/cron decides). */
+  collectOrphanArtifacts(): { removed: number; bytes: number } {
+    const { files, bytes } = this.orphanArtifacts();
+    let removed = 0;
+    for (const path of files) {
+      try {
+        rmSync(path, { force: true });
+        removed++;
+      } catch {
+        // keep going; a locked file is retried next run
+      }
+    }
+    return { removed, bytes };
   }
 
   // -------------------------------------------------------------------------
@@ -7098,6 +7176,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (orphans.length) checks.push({ name: "artifacts", level: "warn", detail: `${orphans.length} attachment(s) have a record but no file; they will not download`, next: `cafe thread <id> --download for each, or remove the Thread` });
     } catch (err) {
       this.log(`artifact reconcile failed: ${(err as Error).message}`);
+    }
+    // #186: a blob no row points at (deleted Thread / restored backup) still takes disk. Report it
+    // without removing anything; `cafe artifacts gc` is the explicit action.
+    try {
+      const orphaned = this.orphanArtifacts();
+      if (orphaned.files.length) checks.push({ name: "artifact-blobs", level: "warn", detail: `${orphaned.files.length} orphan attachment file(s), ${orphaned.bytes} bytes, no record points at them`, next: "cafe artifacts gc" });
+    } catch (err) {
+      this.log(`artifact orphan scan failed: ${(err as Error).message}`);
     }
 
     checks.push(this.tlsCheck());
@@ -7356,6 +7442,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const localPending = threadScoped && !threadChildren!.partial
         ? this.pendingChildCount(threadChildren!.children)
         : undefined;
+      // #176: how many linked children this Thread has, from the same complete evidence as the status.
+      // A front door that finished alone shows 0; a delegated Thread shows its children's count.
+      const localDelegated = threadScoped && !threadChildren!.partial
+        ? threadChildren!.children.filter((c) => !c.clarification || c.turns > 1).length
+        : undefined;
+      // #176: a team-channel Order routed to the front door — did the front door delegate, or finish
+      // alone? Only set from a complete view, and only for a front-door route.
+      const localDelegation = localDelegated === undefined ? undefined
+        : (meta.reason ?? "").includes("front door") ? (localDelegated > 0 ? "delegated" as const : "self" as const) : undefined;
       const projected = remote.get(`${meta.threadId}:${meta.orderId}`);
       if (projected) {
         // The Root sees every Host's children, so its answer wins when it has one. Local evidence only
@@ -7365,9 +7460,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         if (taskStatus === undefined || (projected.childrenPartial === true && localStatus)) taskStatus = localStatus ?? taskStatus;
         if ((meta.reportedOrderId === meta.orderId || projected.reportedOrderId === meta.orderId) && taskStatus !== "working" && taskStatus !== "unknown") taskStatus = "done";
         const pendingChildren = projected.childrenPartial === false && projected.pendingChildren !== undefined ? projected.pendingChildren : localPending ?? projected.pendingChildren;
-        return { ...this.summaryMeta(meta), ...projected, ...(taskStatus ? { taskStatus } : {}), ...(pendingChildren !== undefined ? { pendingChildren } : {}) };
+        return { ...this.summaryMeta(meta), ...projected, ...(taskStatus ? { taskStatus } : {}), ...(pendingChildren !== undefined ? { pendingChildren } : {}), ...(localDelegated !== undefined ? { delegatedChildren: localDelegated } : {}), ...(localDelegation ? { delegationTarget: localDelegation } : {}) };
       }
-      if (localStatus) return { ...this.summaryMeta(meta), taskStatus: localStatus, ...(localPending !== undefined ? { pendingChildren: localPending } : {}) };
+      if (localStatus) return { ...this.summaryMeta(meta), taskStatus: localStatus, ...(localPending !== undefined ? { pendingChildren: localPending } : {}), ...(localDelegated !== undefined ? { delegatedChildren: localDelegated } : {}), ...(localDelegation ? { delegationTarget: localDelegation } : {}) };
+      if (localDelegated !== undefined) return { ...this.summaryMeta(meta), delegatedChildren: localDelegated, ...(localDelegation ? { delegationTarget: localDelegation } : {}) };
       return this.summaryMeta(meta);
     }));
   }

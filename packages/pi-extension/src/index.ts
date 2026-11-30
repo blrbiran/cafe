@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { compactHistoryText, DEFAULT_PORT, orderReplyView, type AgentRecord, type Attachment, type ChannelDigest, type Order, type ThreadEnvelope } from "@cafe/protocol";
+import { compactHistoryText, DEFAULT_PORT, describeRosterChange, orderReplyView, type AgentRecord, type Attachment, type ChannelDigest, type Order, type ThreadEnvelope } from "@cafe/protocol";
 import { loadAgentIdentity, loadTeamMember, managedAgentResumeStore, readCafeFile } from "@cafe/protocol/cafe-file";
 import { discoverRoster } from "./roster.ts";
 import { CafeClient, keepAlive, type OrderHandle } from "@cafe/protocol/client";
@@ -592,10 +592,8 @@ export default function cafe(pi: ExtensionAPI) {
         );
       });
       c.onRoster((r) => {
-        const change = [...r.change.added.map((n) => `+${n}`), ...r.change.removed.map((n) => `-${n}`), ...r.change.updated.map((n) => `~${n}`)].join(", ");
-        const text = r.removedTeam
-          ? `☕ cafe team ${r.team} was removed; stop treating yourself as its member.`
-          : `☕ cafe team ${r.team} roster changed (revision ${r.revision}): ${change || "members updated"}. Now: ${r.members.map((m) => m.name).join(", ")}.`;
+        // #115: one renderer with serve/bridge, so a front-door handover names the new front door.
+        const text = describeRosterChange(r);
         pi.sendMessage({ customType: "cafe-team", content: text, display: true, details: { roster: r } }, { triggerTurn: false });
       });
       c.onCancel(onCancelled);

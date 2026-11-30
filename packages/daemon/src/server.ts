@@ -921,6 +921,9 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     return send(res, 200, daemon.prune(olderThanDays, dryRun !== false));
   }
   if (m === "GET" && path === "/api/channels") return send(res, 200, daemon.channels());
+  // #186: report orphan attachment blobs (read-only); DELETE removes them on explicit request.
+  if (m === "GET" && path === "/api/artifacts/orphans") return send(res, 200, daemon.orphanArtifacts());
+  if (m === "DELETE" && path === "/api/artifacts/orphans") return send(res, 200, daemon.collectOrphanArtifacts());
   if (m === "GET" && (match = /^\/api\/channels\/([^/]+)\/threads$/.exec(path))) {
     const afterRaw = Number(url.searchParams.get("after"));
     const beforeRaw = Number(url.searchParams.get("before"));

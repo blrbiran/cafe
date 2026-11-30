@@ -543,6 +543,8 @@ async function followStream(threadId: string, opts: { quiet?: boolean; orderId?:
   if (!JSON_OUT && !opts.quiet && detail?.meta.origin === "agent" && detail.meta.provenanceVerified !== true) {
     console.log(`claimed relay (unverified): ${detail.meta.via?.address ?? detail.meta.from.address}`);
   }
+  // #119: surface caller-side warnings (e.g. a typo channel being created) in plain text, not only in --json.
+  if (!JSON_OUT && !opts.quiet) for (const w of opts.warnings ?? []) console.log(`warning: ${w}`);
   const res = await daemonRequest(`/api/threads/${threadId}/stream${opts.orderId ? `?orderId=${opts.orderId}` : ""}`, {
     headers: process.env.CAFE_TOKEN ? { authorization: `Bearer ${process.env.CAFE_TOKEN}` } : {},
     signal,
@@ -1035,6 +1037,14 @@ program
     let parentOrderId = o.parent as string | undefined;
     let parentThreadId = o.parentThread as string | undefined;
     const warnings: string[] = [];
+    // #119: `--channel` names a scope; a brand-new one used to be created silently, so a typo left a
+    // junk channel behind. Say plainly that this creates it unless it already exists.
+    if (o.channel && !o.thread && !o.notice) {
+      const existing = await api<Array<{ name: string }>>("/api/channels").catch(() => []);
+      if (existing.length && !existing.some((ch) => ch.name === o.channel)) {
+        warnings.push(`channel #${o.channel} does not exist yet; this Order creates it.`);
+      }
+    }
     if (o.delegate) {
       if (!o.to) throw new Error("--delegate requires --to <address>");
       if (o.thread) throw new Error("--delegate creates a new sub-Thread; it cannot be combined with --thread");
@@ -2721,6 +2731,32 @@ commandsCmd
     }
     const r = uninstallClaudeCommand(homedir());
     out(r.removed ? `removed ${r.path}` : `${r.path} was not installed`, r);
+  });
+
+const artifacts = program
+  .command("artifacts")
+  .description("report and collect attachment blobs no Thread points at (#186)");
+artifacts
+  .command("report")
+  .description("list orphan attachment files (read-only)")
+  .action(async () => {
+    await ensureDaemon();
+    const r = await api<{ dir: string; files: string[]; bytes: number }>("/api/artifacts/orphans");
+    out(r.files.length ? `${r.files.length} orphan file(s), ${r.bytes} bytes under ${r.dir}\n${r.files.join("\n")}` : `no orphan attachment files under ${r.dir}`, r);
+  });
+artifacts
+  .command("gc")
+  .description("delete orphan attachment files an explicit person asked to reclaim")
+  .option("--yes", "actually delete (without it, only reports)")
+  .action(async (o) => {
+    await ensureDaemon();
+    if (!o.yes) {
+      const r = await api<{ dir: string; files: string[]; bytes: number }>("/api/artifacts/orphans");
+      out(r.files.length ? `${r.files.length} orphan file(s), ${r.bytes} bytes would be removed; re-run with --yes` : "no orphan attachment files to remove", r);
+      return;
+    }
+    const r = await api<{ removed: number; bytes: number }>("/api/artifacts/orphans", { method: "DELETE" });
+    out(`removed ${r.removed} orphan file(s), ${r.bytes} bytes`, r);
   });
 
 program

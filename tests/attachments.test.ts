@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
 
 const cleanup: Array<() => Promise<void> | void> = [];
@@ -109,6 +109,31 @@ describe("attachments", () => {
     expect(d.daemon.store.getArtifact(up.attachment.id)).toBeUndefined();
     const got = await fetch(`http://${d.addr}/api/artifacts/${up.attachment.id}`);
     expect(got.status).toBe(404);
+  });
+
+  it("reports and collects orphan blobs, and drops a dead staged row whose blob is gone (#186)", async () => {
+    const d = await startDaemon("pc1");
+    cleanup.push(d.stop);
+    // A blob with no row at all (a deleted Thread / restored backup) is an orphan.
+    const orphanPath = join(d.home, "artifacts", "_staging", "NO-ROW-orphan.bin");
+    mkdirSync(dirname(orphanPath), { recursive: true });
+    writeFileSync(orphanPath, "stray bytes");
+    const report = d.daemon.orphanArtifacts();
+    expect(report.files).toContain(orphanPath);
+    // Reporting never deletes.
+    expect(existsSync(orphanPath)).toBe(true);
+    const collected = d.daemon.collectOrphanArtifacts();
+    expect(collected.removed).toBeGreaterThanOrEqual(1);
+    expect(existsSync(orphanPath)).toBe(false);
+    expect(d.daemon.orphanArtifacts().files).not.toContain(orphanPath);
+
+    // A staged row whose blob was already removed must be dropped, not left as a phantom "record but no file".
+    const up = await upload(d.addr, "gone.txt", "x");
+    rmSync(d.daemon.artifactPath({ id: up.attachment.id, name: "gone.txt" }));
+    const stored = d.daemon.store.getArtifact(up.attachment.id)!;
+    d.daemon.store.putArtifact({ ...stored, createdAt: Date.now() - 48 * 3600_000 });
+    d.daemon.cleanStagedArtifacts();
+    expect(d.daemon.store.getArtifact(up.attachment.id)).toBeUndefined();
   });
 
   it("hands a locally uploaded file to the Barista and serves it back", async () => {

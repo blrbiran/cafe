@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { TeamContext, TeamRosterUpdate } from "@cafe/protocol";
+import { describeRosterChange } from "@cafe/protocol";
 import { CafeClient } from "@cafe/protocol/client";
 
 // #115/#116: when the orchestrator moves, the client rebuilt the playbook from the OLD self.duty and
@@ -53,5 +54,37 @@ describe("orchestrator handover (#115/#116)", () => {
     (client as unknown as { setTeamContext(ctx?: TeamContext): void }).setTeamContext(base("developer"));
     apply(client, update([{ name: "a", duty: "developer", online: true }, { name: "dev", duty: " Orchestrator ", online: true }]));
     expect(client.teamContext?.orchestrator).toBe("dev");
+  });
+
+  it("names the new front door in the roster note (#115)", () => {
+    // After a→dev handover, the compact note that reaches every member must say who the front door
+    // now is, not only "~a, ~dev" — otherwise a demoted member keeps reporting to the old one.
+    const note = describeRosterChange({
+      team: "shop",
+      channel: "shop",
+      revision: 2,
+      members: [
+        { name: "a", duty: "developer", online: true },
+        { name: "dev", duty: "orchestrator", online: true, frontDoor: true },
+      ],
+      change: { added: [], removed: [], updated: ["a", "dev"] },
+    });
+    expect(note).toContain("The front door is dev.");
+    expect(note).toContain("~a, ~dev");
+  });
+
+  it("keeps the short note when the front door is unchanged (#115)", () => {
+    const note = describeRosterChange({
+      team: "shop",
+      channel: "shop",
+      revision: 3,
+      members: [
+        { name: "a", duty: "orchestrator", online: true, frontDoor: true },
+        { name: "qa", duty: "tester", online: false },
+      ],
+      change: { added: ["qa"], removed: [], updated: [] },
+    });
+    expect(note).toContain("+qa");
+    expect(note).toContain("The front door is a.");
   });
 });

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { loadAgentIdentity } from "@cafe/protocol/cafe-file";
 import { CafeClient, keepAlive, type OrderHandle } from "@cafe/protocol/client";
-import { compactHistoryText, type Order } from "@cafe/protocol";
+import { compactHistoryText, describeRosterChange, type Order } from "@cafe/protocol";
 import { extractAttachments } from "./artifacts.ts";
 
 /**
@@ -125,11 +125,7 @@ export async function serve(opts: ServeOptions): Promise<{ client: CafeClient; s
     teamNote ??= tc.playbook;
   });
   client.onRoster((r) => {
-    rosterNotes.push(
-      r.removedTeam
-        ? `Team ${r.team} was removed; stop treating yourself as its member.`
-        : `Team ${r.team} roster changed (revision ${r.revision}): ${[...r.change.added.map((n) => `+${n}`), ...r.change.removed.map((n) => `-${n}`), ...r.change.updated.map((n) => `~${n}`)].join(", ") || "members updated"}. Now: ${r.members.map((m) => m.name).join(", ")}.`,
-    );
+    rosterNotes.push(describeRosterChange(r));
     if (rosterNotes.length > 5) rosterNotes.splice(0, rosterNotes.length - 5);
   });
 

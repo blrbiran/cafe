@@ -1486,6 +1486,11 @@ export class Store {
     return { missingBlob };
   }
 
+  /** Delete one artifact row by id (#186: a staged blob that is already gone leaves a dead row). */
+  deleteArtifact(id: string): void {
+    this.db.prepare("DELETE FROM artifacts WHERE id = ?").run(id);
+  }
+
   countAgentEventsBefore(cutoff: number): number {
     return (this.db.prepare("SELECT COUNT(*) AS n FROM agent_events WHERE at < ?").get(cutoff) as { n: number }).n;
   }

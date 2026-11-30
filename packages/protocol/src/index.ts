@@ -146,6 +146,8 @@ export const TeamRosterEntry = z.object({
   online: z.boolean().default(false),
   /** #123: an observer receives digests and never takes an Order; its playbook says so. */
   observer: z.boolean().optional(),
+  /** #115: this member is the team's front door (orchestrator). Derived, so a handover names the new one. */
+  frontDoor: z.boolean().optional(),
 });
 export type TeamRosterEntry = z.infer<typeof TeamRosterEntry>;
 
@@ -175,6 +177,24 @@ export const TeamRosterUpdate = z.object({
   removedTeam: z.boolean().optional(),
 });
 export type TeamRosterUpdate = z.infer<typeof TeamRosterUpdate>;
+
+/**
+ * #115: the one-line note an online member sees after a roster change. One renderer for every
+ * client (pi/omp, serve, bridge), so a front-door handover names the new front door instead of
+ * only `~a, ~dev`. When the front door is unchanged the note is the unchanged short form.
+ */
+export function describeRosterChange(update: TeamRosterUpdate): string {
+  if (update.removedTeam) return `Team ${update.team} was removed; stop treating yourself as its member.`;
+  const parts = [
+    ...update.change.added.map((n) => `+${n}`),
+    ...update.change.removed.map((n) => `-${n}`),
+    ...update.change.updated.map((n) => `~${n}`),
+  ].join(", ");
+  const now = `Now: ${update.members.map((m) => m.name).join(", ")}.`;
+  const front = update.members.find((m) => m.frontDoor);
+  const frontDoor = front ? ` The front door is ${front.name}.` : "";
+  return `Team ${update.team} roster changed (revision ${update.revision}): ${parts || "members updated"}. ${now}${frontDoor}`;
+}
 
 /**
  * The team playbook (v4-13). One template for every client, so pi/Claude/CLI see the same words.
@@ -751,6 +771,12 @@ export const ThreadMeta = z.object({
   repliesOmitted: z.number().int().nonnegative().optional(),
   /** Derived in Thread detail: visible child Orders of this turn that still need work. */
   pendingChildren: z.number().int().nonnegative().optional(),
+  /** #176: linked child Threads of this Thread (any turn), from a complete view. Lets a person see
+   * whether a front door delegated work or finished it alone. Undefined when the view is partial. */
+  delegatedChildren: z.number().int().nonnegative().optional(),
+  /** #176: when this Order went to a team front door, whether that front door delegated work
+   * ("delegated") or finished alone ("self"). Absent for non-front-door Threads or a partial view. */
+  delegationTarget: z.enum(["self", "delegated"]).optional(),
   /** Latest parent Order with a persisted result report; used to project task state. */
   reportedOrderId: z.string().optional(),
   /** #237: when the latest Order's last final reply was written; a reply after all child work counts as a report. */

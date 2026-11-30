@@ -132,6 +132,30 @@ describe("team sessions (v4-13)", () => {
     expect(watch.decision.targets).toEqual([mon.rec.agentId]);
   });
 
+  it("resolves a duty on the default channel and distinguishes duty@host from unknown names (#117)", async () => {
+    const d = await startDaemon("ts-duty-default", { mode: "root", timing: { ...FAST, graceMs: 60 } });
+    cleanup.push(d.stop);
+    d.daemon.publishRoster(d.home, team("shop", [{ name: "orch", duty: "orchestrator" }, { name: "dev", duty: "developer" }]));
+    await connect(d.addr, "orch", "orchestrator", "shop");
+    await connect(d.addr, "dev", "developer", "shop");
+    const c = await customer(d.addr);
+    cleanup.push(() => c.close());
+
+    // No channel: the roster still holds this duty, so it must route (not report unknown_team).
+    const noChannel = await c.ask({ body: "x", to: "developer" });
+    expect(noChannel.decision.failure).toBeUndefined();
+    expect(noChannel.decision.targets.length).toBe(1);
+    // A roster member on a host that does not exist is a duty miss, not an unknown team.
+    const badHost = await c.ask({ body: "x", to: "developer@nowhere" });
+    expect(badHost.decision.failure).toBe("unknown_duty");
+    // A name nobody holds anywhere, in a team channel, is unknown_duty (a name we know is not a team).
+    const junkInTeam = await c.ask({ body: "x", to: "not-a-thing", channel: "shop" });
+    expect(junkInTeam.decision.failure).toBe("unknown_duty");
+    // With no channel and no roster match, there is no scope to place the name in: unknown_team.
+    const junkNoChannel = await c.ask({ body: "x", to: "not-a-thing" });
+    expect(junkNoChannel.decision.failure).toBe("unknown_team");
+  });
+
   it("treats an uppercase orchestration duty as the front door (#116)", async () => {
     const d = await startDaemon("ts-case", { mode: "root", timing: { ...FAST, graceMs: 60 } });
     cleanup.push(d.stop);
