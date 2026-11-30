@@ -263,6 +263,28 @@ describe("pi extension", () => {
     expect(root.daemon.thread(failures[0]!.threadId)?.meta.status).toBe("failed");
   });
 
+  it("digest carries the latest reply, not just a count (#123)", async () => {
+    writeFileSync(join(dir, ".cafe"), "name: demo\nteam:\n  members:\n    - { name: orch, duty: orchestrator }\n    - { name: widgets, observer: true }\n");
+    process.env.CAFE_TEAM_DIR = dir;
+    process.env.CAFE_TEAM_MEMBER = "widgets";
+    const { pi, c, root } = await setup(30);
+    const worker = await barista(root.addr, identity("worker"), async (h) => {
+      await h.reply(`the answer ${"x".repeat(300)}`);
+    });
+    cleanup.push(() => worker.client.close());
+    await waitFor(() => root.daemon.registry.all().some((r) => r.name === "worker"));
+    await c.ask({ body: "please answer", to: "worker", channel: "demo" });
+    await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-digest" && s.message.details.digest.threads.some((t: any) => t.lastReplier)), 5000);
+    const entry = pi.sent.flatMap((s) => (s.message.customType === "cafe-digest" ? s.message.details.digest.threads : [])).find((t: any) => t.lastReplier);
+    expect(entry).toBeTruthy();
+    expect(entry.lastReplier).toBe(worker.rec.agentId);
+    expect(typeof entry.lastReplyAt).toBe("number");
+    // Clipped to 200 chars but flagged, so the observer knows to pull the full Thread.
+    expect(entry.lastReplyText.startsWith("the answer x")).toBe(true);
+    expect(entry.lastReplyText.length).toBe(200);
+    expect(entry.lastReplyTruncated).toBe(true);
+  });
+
   it("observes failures omitted from the visible digest while busy", async () => {
     writeFileSync(join(dir, ".cafe"), "name: demo\nteam:\n  members:\n    - { name: orch, duty: orchestrator }\n    - { name: widgets, observer: true }\n");
     process.env.CAFE_TEAM_DIR = dir;

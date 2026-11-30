@@ -552,7 +552,7 @@ export default function cafe(pi: ExtensionAPI) {
       c.onThreadEvent(onThreadEvent);
       c.onDigest((d: ChannelDigest) => {
         // An observation can be displayed without queuing an extra model turn.
-        const lines = d.threads.map((t) => `- ${t.status} ${t.summary.slice(0, 120)} (${t.replies} replies, ${t.declined} declined)${t.closedAt ? " closed" : ""}`);
+        const lines = d.threads.map((t) => `- ${t.status} ${t.summary.slice(0, 120)} (${t.replies} replies, ${t.declined} declined)${t.closedAt ? " closed" : ""}${t.lastReplier ? `\n    last from ${t.lastReplier}${t.lastReplyAt ? ` at ${new Date(t.lastReplyAt).toISOString()}` : ""}: ${t.lastReplyText ?? ""}${t.lastReplyTruncated ? "…" : ""}` : ""}`);
         pi.sendMessage(
           {
             customType: "cafe-digest",

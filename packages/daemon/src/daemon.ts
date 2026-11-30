@@ -1753,6 +1753,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           declined: (m.declines ?? []).length,
           ...(m.closedAt ? { closedAt: m.closedAt } : {}),
           ...(m.parentThreadId ? { parentThreadId: m.parentThreadId } : {}),
+          // #123: an observer needs to see who last spoke and roughly what, not only counts.
+          ...(() => {
+            const latest = (m.replies ?? []).reduce<(typeof m.replies)[number] | undefined>(
+              (best, r) => (!best || r.at > best.at ? r : best), undefined);
+            if (!latest) return {};
+            const clipped = latest.text.length > 200;
+            return {
+              lastReplier: latest.agentId,
+              lastReplyAt: latest.at,
+              lastReplyText: clipped ? latest.text.slice(0, 200) : latest.text,
+              ...(clipped ? { lastReplyTruncated: true } : {}),
+            };
+          })(),
         })),
         omitted: omitted.length,
         omittedFailures: omitted.flatMap((m) =>
