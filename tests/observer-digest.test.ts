@@ -64,6 +64,10 @@ describe("observer digests and channel history (v4-11)", () => {
     (d.daemon as any).emitDigests();
     await waitFor(() => digests.length >= 1, 5000);
     expect(digests[0]!.threads).toHaveLength(20);
+    // #132: the omitted ids come with the digest, so the observer can open them directly.
+    expect(digests[0]!.omittedThreadIds).toHaveLength(5);
+    const visibleIds = new Set(digests[0]!.threads.map((entry) => entry.threadId));
+    expect(digests[0]!.omittedThreadIds!.every((id) => !visibleIds.has(id))).toBe(true);
     (d.daemon as any).emitDigests();
     await waitFor(() => digests.length >= 2, 5000);
     const seen = new Set(digests.flatMap((digest) => digest.threads.map((entry) => entry.threadId)));

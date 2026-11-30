@@ -1775,6 +1775,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           })(),
         })),
         omitted: omitted.length,
+        ...(omitted.length ? { omittedThreadIds: omitted.map((m) => m.threadId) } : {}),
         omittedFailures: omitted.flatMap((m) =>
           m.status === "failed" && m.closedAt !== undefined && m.orderId
             ? [{ threadId: m.threadId, orderId: m.orderId, status: "failed" as const, summary: m.summary, closedAt: m.closedAt }]

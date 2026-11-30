@@ -852,6 +852,11 @@ export const ChannelDigest = z.object({
     }),
   ),
   omitted: z.number().int().default(0),
+  /**
+   * #132: the Threads the visible 20-thread cap cut from this batch, so an observer can go straight
+   * to them (`cafe thread <id>`) instead of only knowing how many it missed.
+   */
+  omittedThreadIds: z.array(z.string()).optional(),
   /** Terminal failures past the visible 20-thread cap, within the bounded query window. */
   omittedFailures: z.array(z.object({
     threadId: z.string(),
