@@ -630,6 +630,28 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
         })
       : send(res, 200, { ca: null, fingerprint256: null, note: "TLS is off (security.mode: plaintext)" });
   }
+  if (m === "POST" && path === "/api/host/join-command") {
+    // #247: the Settings drawer used to print a template whose `<token>` and `CODE` placeholders
+    // could not run. On the Root itself (loopback only) the person already holds both credentials,
+    // so hand back a command that works; another device gets the same template, never the token.
+    if (!isLoopback(req)) throw new RpcError("forbidden", "join commands are generated on the Root itself");
+    if (!daemon.isRoot) throw new RpcError("not_root", "only the Root issues join commands");
+    const loopbackOperator = typeof req.headers["x-cafe-operator-key"] === "string" && daemon.verifyOperatorCredential(req.headers["x-cafe-operator-key"] as string);
+    const body = await readJson(req).catch(() => ({}));
+    const join = daemon.joinHint();
+    const invite = loopbackOperator ? daemon.createHostInvite({ ...(typeof body?.name === "string" && body.name ? { name: body.name } : {}) }) : undefined;
+    const addresses = join.addresses?.length ? join.addresses : [join.address];
+    const token = daemon.config.token ?? "";
+    const commands = addresses.map((a) => `cafe connect ${a} --token ${token}${invite ? ` --invite ${invite.inviteCode}` : " --invite <code from cafe host invite>"}${join.caFingerprint ? ` --ca-fingerprint ${join.caFingerprint}` : ""}`);
+    return send(res, 200, {
+      commands,
+      ...(invite ? { inviteExpiresAt: invite.expiresAt, inviteHost: invite.host } : {}),
+      // A person without the operator credential still gets the exact shape; they only need to run
+      // `cafe host invite` first for the code.
+      needsInvite: !invite,
+      join,
+    });
+  }
   if (m === "POST" && path === "/api/host/invites") {
     const operatorKey = req.headers["x-cafe-operator-key"];
     if (!isLoopback(req) || typeof operatorKey !== "string" || !daemon.verifyOperatorCredential(operatorKey)) {
@@ -736,9 +758,14 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
   }
   if (m === "GET" && path === "/api/settings") {
     const token = daemon.config.token ?? "";
+    const loopback = isLoopback(req);
     return send(res, 200, {
       root: daemon.config.root,
       tokenSet: !!token,
+      // #249: on this machine the person can already read the token with `cafe config get token`,
+      // so showing it to the local Web adds convenience, not authority. A request from another
+      // device (or a rebound page) still gets only the mask.
+      ...(token && loopback ? { token } : {}),
       // The last 4 characters help tell tokens apart; a short token would be shown whole, so mask it all.
       ...(token ? { tokenHint: token.length >= 12 ? `${"•".repeat(token.length - 4)}${token.slice(-4)}` : "•".repeat(8) } : {}),
       // How another machine joins this Root (#18): the address and CA pin, never the token itself.

@@ -277,7 +277,11 @@ export const api = {
     call<BaristaInfo[]>("POST", "/api/baristas", p),
   stopBarista: (dir: string) => call<{ stopped: boolean }>("DELETE", `/api/baristas?dir=${encodeURIComponent(dir)}`),
   /** Root and a masked token for the Settings panel; never the full secret. */
-  settings: () => call<{ root?: string; tokenHint?: string; tokenSet: boolean; join?: JoinHint; web?: { https: string[] } }>("GET", "/api/settings"),
+  // #249: `token` is present only when the same-machine (loopback) Web asks; another device gets the mask.
+  settings: () => call<{ root?: string; token?: string; tokenHint?: string; tokenSet: boolean; join?: JoinHint; web?: { https: string[] } }>("GET", "/api/settings"),
+  /** #247: a join command from the Root itself (loopback only). The Web cannot hold the operator
+   * credential, so when no invite can be minted the command names the one step that produces a code. */
+  joinCommand: () => call<import("./join.ts").JoinCommand>("POST", "/api/host/join-command", {}),
   /** Public (no token needed): the CA, its fingerprint and the TLS port, or nulls when TLS is off. */
   tls: () => call<{ ca: string | null; fingerprint256: string | null; tlsPort?: number }>("GET", "/api/tls"),
   /** What the daemon is running plus config.yml changes it has not applied yet. */

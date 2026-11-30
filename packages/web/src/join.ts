@@ -13,3 +13,11 @@ export function joinCommands(j: JoinHint): string[] {
   const invite = j.rootHostId ? " --invite CODE" : "";
   return list.map((a) => `cafe connect ${a} --token TOKEN${invite}${j.caFingerprint ? ` --ca-fingerprint ${j.caFingerprint}` : ""}`);
 }
+
+/** #247: a command the Root itself returned for this machine (real token + a fresh invite). */
+export interface JoinCommand {
+  commands: string[];
+  inviteExpiresAt?: number;
+  inviteHost?: string;
+  needsInvite: boolean;
+}
