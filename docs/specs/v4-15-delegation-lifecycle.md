@@ -1,6 +1,6 @@
 # v4-15 rev.2 — Delegation continuation built on the late-report path (#120, #197)
 
-Status: draft for independent review. Supersedes rev.1 (§1–§9 of the previous draft). Not implemented.
+Status: **rev.2 REJECTED by independent review** — do not implement. Rev.1 (§1–§9) is superseded. The review found rev.2's central continuation path cannot work; its findings are recorded in §7 below, which must be resolved before a rev.3.
 
 ## 1. What actually breaks (confirmed on the current build)
 
@@ -95,6 +95,36 @@ No task DAG or retry policy; no second open Order per Thread; no cross-Host `sub
   `done`); an explicit `order.reported` still projects `done`; a partial child view never projects
   `done`.
 - Dedup: the same child final delivered twice wakes at most once.
+
+## 7. Independent review of rev.2 (REJECTED)
+
+Verdict: reject as written. Two blocking gaps, one conditional:
+
+- **§2.2 cannot continue dev → rev.** `finish()` releases `current` before the auto-final, so when
+  the child result arrives as a `cafe-reply` follow-up there is no active Order. `cafe_ask({delegate:
+  true})` derives both parent IDs from `current` and is rejected without it; a bare `cafe_ask` creates
+  unlinked work. The daemon already authorizes a fresh linked child from a verified recipient of the
+  original parent (`daemon.ts` linked-child authorization), so a rev.3 must hand the continuation the
+  **exact original parent IDs** and a Pi/OMP path to delegate against them. This is precisely the
+  round-46 failure (rev was never dispatched), so it is the critical requirement, not an edge case.
+- **§2.1's restart claim is unmet by scanning open children.** `recover()` walks open Threads and skips
+  remote mirrors; a child that finished while its creator was offline is already outside that scan.
+  There is no creator re-subscription or accepted-result replay to an Agent today. `order/resume-results`
+  (which does re-check the requester against the creator) caps replay at 21 events and truncates finals
+  to 1,500 chars, and Pi calls it only for in-memory `collect: all` asks. A rev.3 must specify which
+  **closed** Orders stay replayable, how a reauthenticated creator recovers the child→parent context,
+  and how a live/replay overlap is deduplicated — a final plus a close are two event IDs, so
+  `(childOrderId, eventId)` dedup alone would wake twice.
+- **§2.2's implicit `finalResult` fallback is unsafe.** After `finish()` clears `current`, the tool
+  throws a plain `Error` before any RPC; if `current` still points at a closed Order, a final is
+  journaled with tracking skipped and can stay invisible, and `order_open` comes from reporting *too
+  early*, not from a closed Order. The fallback must not be inferred; keep the explicit
+  `reportThreadId`/`reportOrderId` contract or define an exact parent binding.
+
+Verified by the review (keep in any rev.3): the creator is already subscribed to its child Thread
+while connected, cross-Host worker delivery reaches it, `acceptAgentFinal` is owner-Host-only and
+accepts remote finals, and `projectTaskStatus` already has a `done` exit once the front door reports
+after every child closed.
 
 ## 6. Open questions for the reviewer
 
