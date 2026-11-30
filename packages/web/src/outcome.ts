@@ -1,4 +1,5 @@
 import type { AgentRecord, ThreadMeta } from "@cafe/protocol";
+import { memberLabel } from "./display.ts";
 import type { Dict } from "./i18n.ts";
 import { isActive, nameOf, type LiveTurn } from "./store.ts";
 import type { Tone } from "./ui/tone.ts";
@@ -48,7 +49,15 @@ export function whoName(id: string, agents: Record<string, AgentRecord>, meta?: 
 }
 
 export function whoAddress(id: string, agents: Record<string, AgentRecord>, meta?: ThreadMeta): string {
-  return agents[id]?.address ?? meta?.replies.find((r) => r.agentId === id)?.address ?? (meta?.followupOutcome?.answer.agentId === id ? meta.followupOutcome.answer.address : undefined) ?? meta?.declines.find((d) => d.agentId === id)?.address ?? id.slice(-6);
+  // #126: a roster member is a `duty · team`, never `dev#1@host`. Its Address stays available to the
+  // CLI, but the Web does not put a direct delivery target on screen for someone to copy.
+  const known = agents[id];
+  if (known) {
+    const member = memberLabel(known);
+    if (member) return member;
+    return known.address;
+  }
+  return meta?.replies.find((r) => r.agentId === id)?.address ?? (meta?.followupOutcome?.answer.agentId === id ? meta.followupOutcome.answer.address : undefined) ?? meta?.declines.find((d) => d.agentId === id)?.address ?? id.slice(-6);
 }
 
 /**

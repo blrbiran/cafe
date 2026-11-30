@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { AgentRecord } from "@cafe/protocol";
 import { groupAgents } from "../packages/web/src/agents.ts";
+import { memberLabel } from "../packages/web/src/display.ts";
+import { whoAddress } from "../packages/web/src/outcome.ts";
 
 // #126: Agents listed every team member flat, so a 4-person team looked like four unrelated agents.
 // A team's members are one row; the details stay one click away.
@@ -29,5 +31,19 @@ describe("team-aware Agents grouping (#126)", () => {
       agent({ agentId: "2", name: "a", address: "a#2@h" }),
     ]);
     expect(groups).toHaveLength(2);
+  });
+});
+describe("participant labels (#126)", () => {
+  it("shows a roster member as duty · team, never an address", () => {
+    const member = agent({ agentId: "a1", name: "dev", address: "dev#1@solo", duty: "developer", member: "dev", team: "teamlab", teamChannel: "lab" });
+    expect(memberLabel(member)).toBe("developer · teamlab");
+    expect(whoAddress("a1", { a1: member })).toBe("developer · teamlab");
+  });
+
+  it("falls back to the Address for a non-roster agent and to the meta copy when unknown", () => {
+    const plain = agent({ agentId: "a2", name: "billing", address: "billing@desk" });
+    expect(whoAddress("a2", { a2: plain })).toBe("billing@desk");
+    const meta = agent({ threadId: "t", orderId: "o" }) as never;
+    expect(whoAddress("missing", {}, { ...meta, replies: [{ agentId: "missing", address: "x@solo", text: "hi", at: 5 }], declines: [] } as never)).toBe("x@solo");
   });
 });
