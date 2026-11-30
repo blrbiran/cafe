@@ -527,6 +527,48 @@ describe("thread show skipped targets (#111)", () => {
   });
 });
 
+describe("thread show renders accepted agent finals (#250)", () => {
+  it("shows the accepted final text in the text view, exactly once", async () => {
+    const http = await import("node:http");
+    const server = http.createServer((req, res) => {
+      res.setHeader("content-type", "application/json");
+      if (req.url === "/api/threads/t1") {
+        // The real pair: the reply that needs the owner's acceptance is hidden by orderReplyView,
+        // and the accepted copy carries the full text.
+        return res.end(JSON.stringify({
+          meta: {
+            threadId: "t1", orderId: "o1", kind: "order", from: { address: "asker" }, targets: ["a1"],
+            targetStates: [{ agentId: "a1", state: "done" }], status: "done", summary: "task",
+            summaryTurn: 1, createdAt: 1, turns: 1, channel: "default",
+          },
+          events: [
+            {
+              eventId: "e1", threadId: "t1", orderId: "o1", host: "stub", at: 2,
+              event: { type: "order.replied", agentId: "a1", assignmentId: "as1", text: "Dev finished reverseText", final: true, awaitingOwner: true },
+            },
+            {
+              eventId: "e2", threadId: "t1", orderId: "o1", host: "stub", at: 3,
+              event: { type: "order.final-accepted", agentId: "a1", assignmentId: "as1", replyEventId: "e1", text: "Dev finished reverseText" },
+            },
+          ],
+        }));
+      }
+      if (req.url === "/api/agents") return res.end(JSON.stringify([{ agentId: "a1", address: "dev#1@stub", addressAliases: [], role: "barista", description: "", tags: [], channels: [], online: true }]));
+      res.statusCode = 404;
+      res.end(JSON.stringify({ error: "not_found", message: "missing" }));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    cleanup.push(() => new Promise<void>((r) => server.close(() => r())));
+    const addr = `127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    const r = await cafeAsync(home(), addr, "thread", "t1");
+
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain("Dev finished reverseText");
+    expect(r.stdout.split('Dev finished reverseText').length - 1).toBe(1);
+  });
+});
+
 describe("daemon API errors", () => {
   it("does not repeat an error code already present in the message", () => {
     expect(formatApiError({ error: "EISDIR", message: "EISDIR: illegal operation on a directory, read" }, 500)).toBe("EISDIR: illegal operation on a directory, read");
@@ -882,6 +924,75 @@ describe("config get", () => {
     const r = cafe(h, "connect", "http://10.0.0.5:4777/x", "--token", "shared");
     expect(r.status).toBe(1);
     expect(parse(readFileSync(join(h, "config.yml"), "utf8")).root).toBeUndefined();
+  });
+
+  // #247: the Web join template contains `<token>`; pasted literally it used to be written to
+  // config.yml as the Root token, leaving a Host that looks configured but can never connect.
+  it("connect refuses a placeholder token without touching config.yml", () => {
+    const h = home();
+    const original = "port: 47821\n";
+    writeFileSync(join(h, "config.yml"), original);
+    const r = cafe(h, "connect", "10.0.0.5:4777", "--token", "<token>");
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("placeholder");
+    expect(readFileSync(join(h, "config.yml"), "utf8")).toBe(original);
+  });
+
+  // #247: the shipped template now uses a plain word (a shell would turn `<token>` into a redirect).
+  it("connect refuses the TOKEN placeholder the Web template shows", () => {
+    const h = home();
+    const original = "port: 47821\n";
+    writeFileSync(join(h, "config.yml"), original);
+    const r = cafe(h, "connect", "10.0.0.5:4777", "--token", "TOKEN");
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("placeholder");
+    expect(readFileSync(join(h, "config.yml"), "utf8")).toBe(original);
+  });
+
+  // #247: an invitation is one-use. A machine already enrolled with this Root must accept a
+  // re-pasted template (expired CODE or none at all) by reusing its enrollment.
+  it("connect reuses an existing enrollment instead of demanding a fresh invitation", () => {
+    const h = home();
+    writeFileSync(join(h, "config.yml"), [
+      "port: 47821",
+      "mode: daemon",
+      "root: 10.0.0.5:4777",
+      "token: old",
+      "security:",
+      "  mode: tls",
+      "  tls:",
+      "    rootHostId: 01M8CXVTWBGJQ894H04RG79N6F",
+      "",
+    ].join("\n"));
+    const r = cafe(h, "connect", "10.0.0.5:4777", "--token", "new", "--invite", "CODE");
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain("already enrolled");
+    const saved = parse(readFileSync(join(h, "config.yml"), "utf8"));
+    expect(saved).toMatchObject({ mode: "daemon", root: "10.0.0.5:4777", token: "new" });
+  });
+
+  // #247 review: the already-enrolled fast path must not write a pin that the local CA does not
+  // match — it would persist successfully and then fail every daemon restart.
+  it("connect never stores a CA pin that contradicts the local CA", async () => {
+    const h = home();
+    const { ensureCaAsync } = await import("../packages/daemon/src/tls/store.ts");
+    expect(await ensureCaAsync(h, { create: true })).toBeTruthy();
+    const original = [
+      "port: 47821",
+      "mode: daemon",
+      "root: 10.0.0.5:4777",
+      "token: old",
+      "security:",
+      "  mode: tls",
+      "  tls:",
+      "    rootHostId: 01M8CXVTWBGJQ894H04RG79N6F",
+      "",
+    ].join("\n");
+    writeFileSync(join(h, "config.yml"), original);
+    const r = cafe(h, "connect", "10.0.0.5:4777", "--token", "new", "--invite", "a".repeat(64), "--ca-fingerprint", `sha256:${"AB:".repeat(31)}AB`);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("CA fingerprint");
+    expect(readFileSync(join(h, "config.yml"), "utf8")).toBe(original);
   });
 
   it("config diff reports that there is no running daemon to compare with", () => {

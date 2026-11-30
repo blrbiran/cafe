@@ -10,7 +10,7 @@
  */
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -25,9 +25,29 @@ const WRITE_TOOLS = new Set(["bash", "write", "edit", "apply_patch"]);
 
 const work = mkdtempSync(join(tmpdir(), "cafe-runtime-probe-"));
 const startHash = hashFile(binary);
-const home = join(work, "home");
+// #230: a fresh HOME makes OMP pay a ~11s cold initialization on every probe. Reuse a
+// Cafe-owned probe home when the supervisor supplies one; it never contains user credentials
+// (only PATH is passed through), so isolation is unchanged while later probes stay warm.
+const home = process.env.CAFE_PROBE_HOME || join(work, "home");
+// #230 review: a reused probe home must be a real directory this probe owns, not a symlink or a
+// redirected path planted in advance (a runtime started over an existing profile would not be
+// isolated). Refuse rather than launch in an unverified HOME.
+try {
+  if (existsSync(home) && lstatSync(home).isSymbolicLink()) {
+    process.stdout.write(`${JSON.stringify({ supported: false, code: "probe_protocol_error", binaryHash: "", reason: "the probe HOME is a symlink; refusing to launch in an unverified profile" })}\n`);
+    process.exit(1);
+  }
+} catch { /* stat failures fall through to mkdir */ }
 mkdirSync(home, { recursive: true, mode: 0o700 });
-for (const name of ["XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"]) mkdirSync(join(home, name.toLowerCase()), { recursive: true, mode: 0o700 });
+chmodSync(home, 0o700);
+for (const name of ["XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"]) {
+  const dir = join(home, name.toLowerCase());
+  if (existsSync(dir) && lstatSync(dir).isSymbolicLink()) {
+    process.stdout.write(`${JSON.stringify({ supported: false, code: "probe_protocol_error", binaryHash: "", reason: `the probe ${name} is a symlink; refusing to launch in an unverified profile` })}\n`);
+    process.exit(1);
+  }
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+}
 
 // A deliberately small environment: no token, no daemon address, no NODE_OPTIONS injection.
 const env = {
@@ -116,6 +136,8 @@ function finish(payload) {
   const result = { ...payload, binaryHash };
   process.stdout.write(`${JSON.stringify(result)}\n`);
   try { rmSync(work, { recursive: true, force: true }); } catch { /* best effort */ }
+  // A reusable CAFE_PROBE_HOME is intentionally kept: it is Cafe-owned and credential-free, and
+  // keeping it is what makes later OMP probes warm (#230).
   process.exit(result.supported ? 0 : 1);
 }
 

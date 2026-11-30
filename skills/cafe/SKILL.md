@@ -76,11 +76,16 @@ cafe channel threads <name> [--after <ms>]               # one channel's Threads
   to address the whole channel. The Web shows the parent/child links and the
   latest turn's target states.
 - `collect: all` reports deadline silences as skipped (auditable), not declines;
-  `ThreadMeta.targetStates` names who is still silent.
-- An `observer: true` member is never routed to. It receives one channel digest
+  `ThreadMeta.targetStates` names who is still silent. `collect` belongs to the
+  asker (`cafe ask --collect all`), never to a roster member; a `.cafe` member
+  that sets it is rejected so the setting cannot silently do nothing.
+- An `observer: true` member is excluded from normal routing, but an Order
+  addressed to it explicitly (a member name, or `to:` in its channel) is still
+  delivered: acknowledge and answer that Order. It receives one channel digest
   per interval (not one message per Order), can send fresh Orders, and should
-  run on the Root or the team's Host. The Root publishes the complete digest
-  while online; a child publishes `partial` only while the Root is offline.
+  not act on Orders it only saw in a digest. Run it on the Root or the team's
+  Host. The Root publishes the complete digest while online; a child publishes
+  `partial` only while the Root is offline.
 - Channels are **not permissions**. The Web shows channel chips and a Teams page;
   the composer always names its destination (`→ #channel`), defaulting to the
   team's orchestrator in a team channel.

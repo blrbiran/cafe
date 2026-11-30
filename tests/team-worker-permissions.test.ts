@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -194,6 +194,54 @@ describe("read-only worker launch", () => {
     await waitForWorker(sup, dir, "failed");
     expect(sup.list()[0]).toMatchObject({ state: "failed", probeCode: "unsupported_runtime" });
     expect(sup.list()[0]!.pid).toBeUndefined();
+  });
+
+  // #242: a probe that cannot answer (e.g. a cold OMP start) must not kill the member on the first
+  // attempt. A transient timeout retries; a confirmed tool leak still stops immediately (below).
+  it("retries a transient probe failure instead of failing the worker on the first attempt", async () => {
+    const home = join(root, "transient-home");
+    const dir = join(root, "transient-work");
+    mkdirSync(dir); writeFileSync(join(dir, ".cafe"), "name: transient\n");
+    const extension = join(root, "transient-ext.mjs");
+    writeFileSync(extension, "export default () => {};");
+    const marker = join(root, "transient-first-attempt");
+    const tools = ["read", "grep", "find", "ls", "cafe_agents", "cafe_ask", "cafe_reply", "cafe_decline"];
+    // The first probe stays silent (a timeout); later probes report a compliant tool set.
+    mkdirSync(join(root, "transient-runtime"));
+    const bin = fakeRuntime(join("transient-runtime", "pi"), `
+const fs = require("node:fs");
+const a = process.argv.slice(2);
+if (a.includes("--version")) { console.log("1.6.0"); process.exit(0); }
+if (process.env.CAFE_PROBE_OUT) {
+  if (!fs.existsSync(${JSON.stringify(marker)})) {
+    fs.writeFileSync(${JSON.stringify(marker)}, "1");
+    process.stdin.resume();
+    setInterval(() => {}, 1000);
+  } else {
+    fs.writeFileSync(process.env.CAFE_PROBE_OUT, JSON.stringify({ protocol: 1, agent: "pi", tools: ${JSON.stringify(tools)}, all: ${JSON.stringify(tools)} }), { mode: 0o600 });
+    process.stdin.on("data", () => console.log(JSON.stringify({ id: 1, type: "response", command: "get_state", success: true, data: {} })));
+    setInterval(() => {}, 1000);
+  }
+} else setInterval(() => {}, 1000);
+`);
+    const sup = new Supervisor({ home, daemonAddr: "127.0.0.1:1", token: "t", piBin: bin, extension, graceMs: 100, backoffBaseMs: 50, probeScript: PROBE });
+    sup.start({ dir });
+    await waitForWorker(sup, dir, "running");
+    expect(sup.list()[0]!.probeCode).toBeUndefined();
+    await sup.shutdown();
+  });
+
+  it("refuses a probe HOME planted as a symlink", async () => {
+    const home = join(root, "symlink-home");
+    const realProfile = join(root, "symlink-real-profile");
+    mkdirSync(realProfile, { recursive: true });
+    mkdirSync(home, { recursive: true });
+    symlinkSync(realProfile, join(home, "runtime-probe-home"));
+    const extension = join(root, "symlink-ext.mjs");
+    writeFileSync(extension, "export default () => {};");
+    const result = await probeReadonlyRuntime(compliantRuntime("symlink-pi", "pi"), "pi", extension, { home, probeScript: PROBE, deadlineMs: 4000 });
+    expect(result.supported).toBe(false);
+    expect(result.reason).toMatch(/symlink/i);
   });
 
   it("fails a read-only worker whose extra args widen the tool surface", async () => {

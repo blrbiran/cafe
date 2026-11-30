@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Methods } from "@cafe/protocol";
 import { Peer, RpcError } from "@cafe/protocol/peer";
-import cafe, { formatHistory, isOrderMessage, lastAssistantText, orderPrompt } from "@cafe/pi-extension";
+import type { ThreadEnvelope } from "@cafe/protocol";
+import cafe, { describeThreadEvent, formatHistory, isOrderMessage, lastAssistantText, orderPrompt } from "@cafe/pi-extension";
 import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
 
 type Handler = (event: any, ctx: any) => unknown;
@@ -262,6 +263,28 @@ describe("pi extension", () => {
     expect(root.daemon.thread(failures[0]!.threadId)?.meta.status).toBe("failed");
   });
 
+  it("digest carries the latest reply, not just a count (#123)", async () => {
+    writeFileSync(join(dir, ".cafe"), "name: demo\nteam:\n  members:\n    - { name: orch, duty: orchestrator }\n    - { name: widgets, observer: true }\n");
+    process.env.CAFE_TEAM_DIR = dir;
+    process.env.CAFE_TEAM_MEMBER = "widgets";
+    const { pi, c, root } = await setup(30);
+    const worker = await barista(root.addr, identity("worker"), async (h) => {
+      await h.reply(`the answer ${"x".repeat(300)}`);
+    });
+    cleanup.push(() => worker.client.close());
+    await waitFor(() => root.daemon.registry.all().some((r) => r.name === "worker"));
+    await c.ask({ body: "please answer", to: "worker", channel: "demo" });
+    await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-digest" && s.message.details.digest.threads.some((t: any) => t.lastReplier)), 5000);
+    const entry = pi.sent.flatMap((s) => (s.message.customType === "cafe-digest" ? s.message.details.digest.threads : [])).find((t: any) => t.lastReplier);
+    expect(entry).toBeTruthy();
+    expect(entry.lastReplier).toBe(worker.rec.agentId);
+    expect(typeof entry.lastReplyAt).toBe("number");
+    // Clipped to 200 chars but flagged, so the observer knows to pull the full Thread.
+    expect(entry.lastReplyText.startsWith("the answer x")).toBe(true);
+    expect(entry.lastReplyText.length).toBe(200);
+    expect(entry.lastReplyTruncated).toBe(true);
+  });
+
   it("observes failures omitted from the visible digest while busy", async () => {
     writeFileSync(join(dir, ".cafe"), "name: demo\nteam:\n  members:\n    - { name: orch, duty: orchestrator }\n    - { name: widgets, observer: true }\n");
     process.env.CAFE_TEAM_DIR = dir;
@@ -409,6 +432,22 @@ describe("pi extension", () => {
     expect(delivered?.parentContext).toHaveLength(640);
     expect(delivered?.parentContext).toMatch(/^check the release .*…$/);
     expect(orderPrompt(delivered!)).toContain(`Parent task (${parent.threadId}):\ncheck the release`);
+  });
+
+  it("renders the accepted final that a hidden awaitingOwner reply leaves behind (#250)", async () => {
+    // Shape taken from a TLS network: `order.replied` is hidden by orderReplyView while it waits
+    // for the owner, and the accepted copy under `order.final-accepted` is the only text left.
+    const envelope = (event: Record<string, unknown>, eventId: string): ThreadEnvelope => ({
+      eventId, threadId: "t1", orderId: "o1", host: "h", at: 1, event: event as never,
+    });
+    const raw = envelope({ type: "order.replied", agentId: "dev1", assignmentId: "a1", text: "reverseText implemented in src/index.js", final: true, awaitingOwner: true }, "e1");
+    const accepted = envelope({ type: "order.final-accepted", agentId: "dev1", assignmentId: "a1", replyEventId: "e1", text: "reverseText implemented in src/index.js" }, "e2");
+    const addr = (id: string) => (id === "dev1" ? "dev#1@root" : id);
+
+    expect(describeThreadEvent(raw, addr)).toBeUndefined();
+    const shown = describeThreadEvent(accepted, addr);
+    expect(shown).toContain("dev#1@root");
+    expect(shown).toContain("reverseText implemented in src/index.js");
   });
 
   it("cafe_ask: async replies are injected as cafe-reply; wait=true returns them", async () => {

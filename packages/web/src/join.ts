@@ -10,6 +10,6 @@ export interface JoinHint {
 /** One `cafe connect` command per candidate address (#95). Credentials stay placeholders. */
 export function joinCommands(j: JoinHint): string[] {
   const list = j.addresses?.length ? j.addresses : [j.address];
-  const invite = j.rootHostId ? " --invite <code>" : "";
-  return list.map((a) => `cafe connect ${a} --token <token>${invite}${j.caFingerprint ? ` --ca-fingerprint ${j.caFingerprint}` : ""}`);
+  const invite = j.rootHostId ? " --invite CODE" : "";
+  return list.map((a) => `cafe connect ${a} --token TOKEN${invite}${j.caFingerprint ? ` --ca-fingerprint ${j.caFingerprint}` : ""}`);
 }

@@ -75,3 +75,23 @@ describe("shipped .cafe examples (#204)", () => {
     expect(() => parseCafeFile("name: x\ndescription: owns billing: invoices\n", "t")).toThrow(/quoted/);
   });
 });
+
+// #170: `collect` is the asker's choice (`cafe ask --collect`). A roster member writing it looked
+// like a working setting but nothing ever read it, so the config silently did nothing.
+describe("member-level collect is rejected (#170)", () => {
+  it("fails a roster member that sets collect, naming the real setting", async () => {
+    const { parseCafeFile } = await import("@cafe/protocol/cafe-file");
+    const roster = [
+      "name: lab",
+      "team:",
+      "  members:",
+      "    - name: orch",
+      "      duty: orchestrator",
+      "    - name: tester",
+      "      duty: tester",
+      "      collect: all",
+      "",
+    ].join("\n");
+    expect(() => parseCafeFile(roster, "roster")).toThrow(/collect.*asker.*cafe ask --collect/i);
+  });
+});

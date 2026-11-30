@@ -61,6 +61,7 @@ export const TeamMember = z.object({
   dir: z.string().min(1, "member directory path must not be empty").refine((value) => !value.includes("\0"), "member directory path must not contain NUL").refine((value) => !value.startsWith("/") && !value.startsWith("\\") && !/^[a-zA-Z]:[\\\\/]/.test(value), "member directory path must be relative to the roster root").default("."),
   channels: z.array(ChannelName).optional(),
   observer: z.boolean().optional(),
+  /** Deprecated (#170): rejected by validateTeam; kept in the schema so the error can name it. */
   collect: z.enum(["any", "all"]).optional(),
   agent: z.string().optional(),
   bin: z.string().optional(),
@@ -433,6 +434,11 @@ export const Order = z.object({
   parentThreadId: z.string().optional(),
   /** Short excerpt of the parent task, derived by the sending daemon for a known participant. */
   parentContext: z.string().max(640).optional(),
+  /**
+   * #187: the task at the top of a multi-hop escalation chain, so the second receiver is not left
+   * with only the previous hop's question. Bounded and only carried along an authorized chain.
+   */
+  rootContext: z.string().max(640).optional(),
   /** The issuing daemon verified the original human parent's owner credential for this link. */
   parentOwnerVerified: z.literal(true).optional(),
   /** One-use owner-authored attestation for a human answer in a clarification Thread. */
@@ -776,6 +782,12 @@ export const ChannelDigest = z.object({
       declined: z.number().int().default(0),
       closedAt: z.number().optional(),
       parentThreadId: z.string().optional(),
+      /** #123: the latest reply, so an observer can tell a real answer from a silent close. */
+      lastReplier: z.string().optional(),
+      lastReplyAt: z.number().optional(),
+      /** Clipped to 200 chars; null means the reply was longer. */
+      lastReplyText: z.string().optional(),
+      lastReplyTruncated: z.boolean().optional(),
     }),
   ),
   omitted: z.number().int().default(0),

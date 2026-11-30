@@ -59,10 +59,10 @@ export function channelOfRoute(hash: string): string {
   return channelOf(new URLSearchParams(query).get("channel"));
 }
 
-/** Point a route at a channel: feed/thread in the query, other pages as a `#/channel/<name>/` prefix. */
+/** Point a route at a channel: feed/thread carry it in their own query, other pages use a prefix. */
 export function withChannel(r: Route, channel: string): string {
+  if (r.page === "feed" || r.page === "thread") return hashFor({ ...r, channel });
   const base = hashFor(r);
-  if (r.page === "feed" || r.page === "thread") return base;
   return channel === "default" ? base : `#/channel/${encodeURIComponent(channel)}/${r.page}`;
 }
 

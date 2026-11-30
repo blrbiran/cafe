@@ -69,6 +69,9 @@ export function buildPrompt(
   if (order.parentContext && order.parentThreadId) {
     lines.push("", `Parent task (Thread ${order.parentThreadId}, Order ${order.parentOrderId ?? "unknown"}):`, order.parentContext);
   }
+  if (order.rootContext && order.rootContext !== order.parentContext) {
+    lines.push("", "Original task this chain belongs to:", order.rootContext);
+  }
   if (order.turn > 1 && order.history.length) {
     lines.push("", `This is a follow-up (turn ${order.turn}). Earlier in this conversation:`);
     for (const h of order.history) lines.push(`[${h.role === "customer" ? "asked" : "answered"} by ${h.from}]`, compactHistoryText(h.text), "");

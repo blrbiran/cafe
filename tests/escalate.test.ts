@@ -12,6 +12,63 @@ afterEach(async () => {
 
 type Delegated = { orderId: string; threadId: string; decision: { mode: string; targets: string[]; reason: string; failure?: string } };
 
+describe("escalation context (#187)", () => {
+  it("carries the original task through a second hop", async () => {
+    const d = await startDaemon("esc187", { mode: "root", timing: { ...FAST, graceMs: 60 } });
+    cleanup.push(d.stop);
+
+    // person asks "Render the CSV report with timestamps" → lead → delegates "subtask" to dev →
+    // dev escalates "UTC or local time?" back to its sender (lead). That escalation is the second
+    // hop: it must still carry the original task, not only dev's sub-question.
+    let escalatedToLead: { parentContext?: string; rootContext?: string; body: string } | undefined;
+
+    let dev!: Awaited<ReturnType<typeof barista>>;
+    dev = await barista(d.addr, identity("dev"), async (h) => {
+      const stop = keepAlive(h, FAST.heartbeatIntervalMs);
+      try {
+        if (h.order.body === "subtask") {
+          await dev.client.ask({ body: "UTC or local time?", escalate: true, parentOrderId: h.order.orderId, parentThreadId: h.order.threadId });
+          await h.reply("implemented");
+        } else {
+          await h.reply("ok");
+        }
+      } finally {
+        stop();
+      }
+    });
+    cleanup.push(() => dev.client.close());
+
+    let lead!: Awaited<ReturnType<typeof barista>>;
+    lead = await barista(d.addr, identity("lead"), async (h) => {
+      const stop = keepAlive(h, FAST.heartbeatIntervalMs);
+      try {
+        if (h.order.body === "Render the CSV report with timestamps") {
+          await lead.client.ask({ body: "subtask", to: "dev", parentThreadId: h.order.threadId, parentOrderId: h.order.orderId });
+          await h.reply("delegated");
+        } else if (h.order.body === "UTC or local time?") {
+          escalatedToLead = h.order;
+          await h.reply("use UTC");
+        } else {
+          await h.reply("answer");
+        }
+      } finally {
+        stop();
+      }
+    });
+    cleanup.push(() => lead.client.close());
+
+    const c = await customer(d.addr);
+    cleanup.push(() => c.close());
+    await c.ask({ body: "Render the CSV report with timestamps", to: "lead" });
+
+    await waitFor(() => !!escalatedToLead, 8000);
+    if (!escalatedToLead) throw new Error("the escalation never reached the lead");
+    // The second hop still knows what the work is, not only the immediate question.
+    expect(escalatedToLead.rootContext).toContain("Render the CSV report");
+    expect(escalatedToLead.parentContext).toContain("subtask");
+  });
+});
+
 describe("explicit escalation (v4-11)", () => {
   it("creates a sub-thread and reaches the parent sender", async () => {
     const d = await startDaemon("esc1", { mode: "root", timing: { ...FAST, graceMs: 60 } });

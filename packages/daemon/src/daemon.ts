@@ -1753,6 +1753,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           declined: (m.declines ?? []).length,
           ...(m.closedAt ? { closedAt: m.closedAt } : {}),
           ...(m.parentThreadId ? { parentThreadId: m.parentThreadId } : {}),
+          // #123: an observer needs to see who last spoke and roughly what, not only counts.
+          ...(() => {
+            const latest = (m.replies ?? []).reduce<(typeof m.replies)[number] | undefined>(
+              (best, r) => (!best || r.at > best.at ? r : best), undefined);
+            if (!latest) return {};
+            const clipped = latest.text.length > 200;
+            return {
+              lastReplier: latest.agentId,
+              lastReplyAt: latest.at,
+              lastReplyText: clipped ? latest.text.slice(0, 200) : latest.text,
+              ...(clipped ? { lastReplyTruncated: true } : {}),
+            };
+          })(),
         })),
         omitted: omitted.length,
         omittedFailures: omitted.flatMap((m) =>
@@ -2489,10 +2502,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /** Remove a roster everywhere the network remembers it (v4-13, #113). Returns how many records were tombstoned. */
-  removeTeam(teamName: string, host: string = this.host, from?: Peer): number {
+  removeTeam(teamName: string, host: string = this.host, from?: Peer, channel?: string): number {
     let removed = 0;
     for (const [key, t] of [...this.teamRecords]) {
       if (t.host !== host || t.team !== teamName || t.removed) continue;
+      // #252 review: same-named teams on one Host may differ by channel. A caller that names one
+      // channel removes only that roster; without a channel every matching roster is removed.
+      if (channel !== undefined && t.channel !== channel) continue;
       this.storeTeam({ ...t, members: [], removed: true, revision: Math.max(Date.now(), (t.revision ?? 0) + 1) }, from);
       if (this.teamRecords.get(key)?.removed) removed++;
       // A child cannot broadcast to the network; the Root stores the tombstone and re-broadcasts it.
@@ -2507,6 +2523,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     let released = false;
     for (const [key, dir] of Object.entries(owners)) {
       if (!key.startsWith(`${host}/${teamName}/`)) continue;
+      if (channel !== undefined && key !== `${host}/${teamName}/${channel}`) continue;
       delete owners[key];
       released = true;
     }
@@ -3210,6 +3227,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         ? summarize(effectiveParent.body, 639)
         : this.deliveredParentBodies.get(`${effectiveParent.orderId}:${from.id}`)
       : undefined;
+    // #187: keep the top task of an authorized chain visible at the second hop. Only text the
+    // escalating Agent was itself shown travels forward: the parent's rootContext/parentContext, or
+    // the parent's own body when this caller *created* that parent Order. The base body is never
+    // used for a delegated (non-creator) escalator, because a per-target variant may have been the
+    // only text it actually received.
+    const rootContext = effectiveParent && p.escalate
+      ? effectiveParent.rootContext ?? effectiveParent.parentContext ??
+        (effectiveParent.from.id === from.id ? summarize(effectiveParent.body, 639) : undefined)
+      : undefined;
     if (depth > MAX_ORDER_DEPTH) throw new RpcError("too_deep", `order depth ${depth} exceeds ${MAX_ORDER_DEPTH}`);
 
     const threadId = p.escalate ? ulid() : prior?.threadId ?? ulid();
@@ -3252,6 +3278,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       ...(attachments?.length ? { attachments } : {}),
       parentOrderId: effectiveParentOrderId,
       ...(parentContext ? { parentContext } : {}),
+      ...(rootContext ? { rootContext } : {}),
       ...(parentOwnerVerified ? { parentOwnerVerified: true as const } : {}),
       ...(p.escalate ? { parentThreadId: effectiveParentThreadId ?? parent?.threadId, escalate: true } : effectiveParentThreadId ? { parentThreadId: effectiveParentThreadId } : {}),
       chain: [...(effectiveParent?.chain ?? []), ...(effectiveParent ? [effectiveParent.from.id] : [])],
@@ -4821,6 +4848,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   readonly startedAt = Date.now();
   /** Historical finalReplyAt metadata rows repaired during this daemon's startup recovery. */
   finalReplyAtBackfilled = 0;
+  /** #154: open Threads replicated from another Host that this Daemon cannot resume (owned remotely). */
+  recoverySkippedMirrors = 0;
+  /** #154: `recover()`'s return value, kept so /api/health can show it without re-running recovery. */
+  recoveredOpenOrders = 0;
   private stats = { events: 0, appendBytes: 0, metaWrites: 0, metaBytes: 0, snapshotMs: 0, searchMs: 0 };
   private loopLagMs = 0;
   /** Cost of the last routing-hint recompute, for /api/health (#68). */
@@ -5764,7 +5795,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const created = createdEnv?.event;
       if (!createdEnv || !created || (created.type !== "order.created" && created.type !== "order.replaced")) continue;
       const order = created.order;
-      if (order.from.host !== this.host) continue;
+      // #154: this Host does not own the source Order (a replicated mirror). It cannot resume or
+      // cancel it; count it so the number is visible instead of looking like "nothing to recover".
+      if (order.from.host !== this.host) {
+        this.recoverySkippedMirrors++;
+        continue;
+      }
       this.metas.set(meta.threadId, meta);
       this.knownOrders.set(order.orderId, order);
       for (const e of events) this.seen.add(e.eventId);
@@ -5872,6 +5908,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     this.backfillFinalReplyTimestamps();
     if (n) this.log(`recovered ${n} open order(s)`);
+    if (this.recoverySkippedMirrors) this.log(`skipped ${this.recoverySkippedMirrors} open order(s) owned by another Host (mirrors cannot be resumed or cancelled here)`);
+    this.recoveredOpenOrders = n;
     return n;
   }
 

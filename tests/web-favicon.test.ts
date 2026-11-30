@@ -18,9 +18,14 @@ describe("favicon fallback (#136)", () => {
     expect(bytes.readUInt16LE(4)).toBeGreaterThanOrEqual(1);
   });
 
-  it("declares both the SVG and the ICO so a cached icon is replaced", () => {
+  it("declares the scalable SVG and still ships /favicon.ico as a fallback", () => {
     const html = readFileSync(join(repo, "packages/web/index.html"), "utf8");
-    expect(html).toMatch(/rel="icon"[^>]*href="\/favicon\.ico"/);
+    // #251: the SVG is the declared icon (it scales crisply at 16 px). The single-size .ico used to
+    // be declared too, which let a browser choose the raster; it now only serves the implicit
+    // /favicon.ico request (#136).
     expect(html).toMatch(/rel="icon"[^>]*href="\/icon\.svg"/);
+    expect(html).toMatch(/sizes="any"/);
+    expect(html).not.toMatch(/rel="icon"[^>]*href="\/favicon\.ico"/);
+    expect(existsSync(join(repo, "packages/web/public/favicon.ico"))).toBe(true);
   });
 });

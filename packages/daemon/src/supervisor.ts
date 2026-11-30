@@ -8,6 +8,7 @@ import { loadIdentity } from "@cafe/protocol/cafe-file";
 import { TeamLaunchSpec, type TeamMember, type TeamSpec } from "@cafe/protocol";
 import { canonicalPathOrMissing, effectiveMemberAccess, validateMemberPath } from "./team-paths.ts";
 import { openWorkerLog, type RotatingLog } from "./proc/cappedLog.ts";
+import { WorkerLogFilter } from "./proc/logFilter.ts";
 import { probeGroup, readProcessStart, signalGroup } from "./proc/processStart.ts";
 
 export interface BaristaSpec {
@@ -59,6 +60,8 @@ export interface Worker {
   lastError?: string;
   /** Stable read-only preflight failure class, for the CLI and the API. */
   probeCode?: ProbeCode;
+  /** Probe attempts already spent on transient failures (#242). */
+  probeAttempts?: number;
   /** Recent output lines, to explain a failure. */
   tail: string[];
   logPath: string;
@@ -339,7 +342,7 @@ export async function probeReadonlyRuntime(binary: string, agent: ReadonlyAgent,
   const deadlineMs = Math.max(500, Math.min(30_000, opts.deadlineMs ?? 4000));
   const result = spawnSync(process.execPath, [opts.probeScript, realBinary, agent, realExtension, out, ...args], {
     cwd: tmpdir(),
-    env: { ...sanitizedEnv(opts.home), CAFE_PROBE: "", CAFE_PROBE_OUT: "", CAFE_PROBE_EXPECTED: expected.join(","), CAFE_PROBE_DEADLINE_MS: String(deadlineMs) },
+    env: { ...sanitizedEnv(opts.home), CAFE_PROBE: "", CAFE_PROBE_OUT: "", CAFE_PROBE_EXPECTED: expected.join(","), CAFE_PROBE_DEADLINE_MS: String(deadlineMs), CAFE_PROBE_HOME: join(opts.home, "runtime-probe-home") },
     encoding: "utf8", timeout: deadlineMs + 2000, killSignal: "SIGKILL",
   });
   try { rmSync(out, { force: true }); } catch { /* best effort */ }
@@ -1317,6 +1320,18 @@ export class Supervisor {
       })).then((probe) => {
         if (w.stopping || w.child || w.failed) return;
         if (!probe.supported) {
+          // #242: a probe that timed out or could not run may be a cold start or a transient
+          // hiccup, not a verdict. Retry those with backoff; a real leak or an unsupported runtime
+          // is still final on the first attempt.
+          const transient = probe.code === "probe_timeout" || probe.code === "probe_unavailable";
+          w.probeAttempts = (w.probeAttempts ?? 0) + 1;
+          if (transient && w.probeAttempts < this.failAfter) {
+            this.log(`worker ${bin}: transient probe failure (${probe.code}); retrying (${w.probeAttempts}/${this.failAfter - 1})`);
+            const delay = Math.min(60_000, this.backoffBaseMs * 2 ** (w.probeAttempts - 1));
+            w.timer = setTimeout(() => !w.stopping && this.launch(w), delay);
+            this.save();
+            return;
+          }
           w.failed = true;
           w.probeCode = probe.code;
           w.lastError = `read-only ${agent} runtime is unsupported${probe.code ? ` (${probe.code})` : ""}: ${probe.reason ?? "isolation probe failed"}`;
@@ -1324,6 +1339,7 @@ export class Supervisor {
           this.save();
           return;
         }
+        w.probeAttempts = undefined;
         this.spawn(w);
       }).finally(() => { if (w.pendingProbe) delete w.pendingProbe; });
       return;
@@ -1392,21 +1408,34 @@ export class Supervisor {
     w.child = child;
     w.launchedAt = Date.now();
     w.startedAt = undefined;
-    const sink = (chunk: Buffer) => {
-      // Keep the last lines in memory: they are the worker's own account of why it stopped.
-      for (const line of chunk.toString("utf8").split("\n")) if (line.trim()) w.tail.push(line.trimEnd());
-      if (w.tail.length > 20) w.tail.splice(0, w.tail.length - 20);
+    // #125: each stream gets its own line buffer. Sharing one filter let interleaved stderr corrupt
+    // a half-received stdout JSON frame, which then re-logged snapshots unfiltered. stderr is
+    // never JSON-framed work output, so it goes straight to the log.
+    const stdoutFilter = new WorkerLogFilter();
+    const writeLog = (text: string) => {
+      if (!text) return;
       try {
-        log?.write(chunk);
-        // #125: RotatingLog sets truncatedAt when it rotates at the cap; surface it so a viewer can
-        // see the log continued rather than going silent.
+        log?.write(Buffer.from(text, "utf8"));
         if (log?.truncatedAt !== null && log?.truncatedAt !== undefined) w.logRotated = true;
       } catch {
         log = undefined;
       }
     };
+    const sink = (chunk: Buffer) => {
+      const raw = chunk.toString("utf8");
+      // Keep the last lines in memory: they are the worker's own account of why it stopped.
+      for (const line of raw.split("\n")) if (line.trim()) w.tail.push(line.trimEnd());
+      if (w.tail.length > 20) w.tail.splice(0, w.tail.length - 20);
+      writeLog(stdoutFilter.write(chunk));
+    };
+    const errSink = (chunk: Buffer) => {
+      const raw = chunk.toString("utf8");
+      for (const line of raw.split("\n")) if (line.trim()) w.tail.push(line.trimEnd());
+      if (w.tail.length > 20) w.tail.splice(0, w.tail.length - 20);
+      writeLog(raw);
+    };
     child.stdout?.on("data", sink);
-    child.stderr?.on("data", sink);
+    child.stderr?.on("data", errSink);
     child.stdout?.on("error", () => {});
     child.stderr?.on("error", () => {});
     child.stdin?.on("error", () => {});
@@ -1434,7 +1463,13 @@ export class Supervisor {
         const startedAt = w.startedAt;
         setTimeout(() => { void killVerifiedGroup(pgid, startedAt); }, EXIT_DRAIN_MS).unref?.();
       }
-      setTimeout(() => log?.close(), EXIT_DRAIN_MS + 100).unref?.();
+      setTimeout(() => {
+        // #125: the stdout filter may still hold a trailing partial line; write it before closing.
+        try {
+          writeLog(stdoutFilter.flush());
+        } catch { /* log already gone */ }
+        log?.close();
+      }, EXIT_DRAIN_MS + 100).unref?.();
       w.child = undefined;
       w.startedAt = undefined;
       this.saveRuntime();

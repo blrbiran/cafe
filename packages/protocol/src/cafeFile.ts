@@ -166,6 +166,11 @@ function validateTeam(doc: CafeDocument, path: string): string[] {
       ignored.push(m.name);
       delete m.access;
     }
+    // #170: `collect` is the asker's choice (`cafe ask --collect all`), not a recipient preference.
+    // Accepting it here looked like a working setting while nothing consumed it.
+    if (m.collect !== undefined) {
+      fail(`team member '${m.name}' sets collect, but collect belongs to the asker; use \`cafe ask --collect all\` instead of a roster member field`);
+    }
     if (m.name === teamName) fail(`team member '${m.name}' may not have the same name as the team; \`to: ${m.name}\` would be ambiguous`);
     m.channels = m.channels?.length ? m.channels : [channel];
     if (!m.channels.includes(channel)) fail(`team member '${m.name}' must include the team channel '${channel}' in channels`);
@@ -208,7 +213,7 @@ export function memberLaunchHash(rosterDir: string, team: TeamSpec, member: Team
   return createHash("sha256").update(JSON.stringify([
     root, team.name, team.channel, member.name, member.mode, member.agent ?? team.agent ?? "pi",
     member.bin ?? null, path, member.mode === "tui" ? null : (member.access ?? null),
-    member.channels ?? [team.channel], Boolean(member.observer), member.collect ?? "any",
+    member.channels ?? [team.channel], Boolean(member.observer),
   ])).digest("hex");
 }
 
