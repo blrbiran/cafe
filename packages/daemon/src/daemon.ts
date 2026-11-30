@@ -3227,12 +3227,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         ? summarize(effectiveParent.body, 639)
         : this.deliveredParentBodies.get(`${effectiveParent.orderId}:${from.id}`)
       : undefined;
-    // #187: keep the top task of an authorized chain visible at the second hop. The value is what the
-    // escalating Agent was itself shown (its parent's rootContext/parentContext, or its own body when
-    // that parent was the top), so no Order text is forwarded to someone who never received it.
+    // #187: keep the top task of an authorized chain visible at the second hop. Only text the
+    // escalating Agent was itself shown travels forward: the parent's rootContext/parentContext, or
+    // the parent's own body when this caller *created* that parent Order. The base body is never
+    // used for a delegated (non-creator) escalator, because a per-target variant may have been the
+    // only text it actually received.
     const rootContext = effectiveParent && p.escalate
       ? effectiveParent.rootContext ?? effectiveParent.parentContext ??
-        (effectiveParent.from.id === from.id || this.deliveredParentBodies.has(`${effectiveParent.orderId}:${from.id}`) ? summarize(effectiveParent.body, 639) : undefined)
+        (effectiveParent.from.id === from.id ? summarize(effectiveParent.body, 639) : undefined)
       : undefined;
     if (depth > MAX_ORDER_DEPTH) throw new RpcError("too_deep", `order depth ${depth} exceeds ${MAX_ORDER_DEPTH}`);
 
