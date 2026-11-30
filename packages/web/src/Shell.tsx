@@ -148,13 +148,27 @@ function NavAgent({ a, daemons, navChannel }: { a: AgentRecord; daemons: DaemonR
           <span className="truncate text-sm font-semibold text-fg-strong">{agentLabel(a, daemons)}</span>
           <KindTag a={a} />
         </div>
-        <div className="truncate text-[10px] text-muted" title={a.address}>
-          {memberLabel(a) ?? a.name}
+        <div className="flex items-baseline gap-1.5 text-[10px] text-muted">
+          <span className="truncate" title={a.address}>{memberLabel(a) ?? a.name}</span>
+          <span className={`shrink-0 ${a.status === "offline" ? "text-muted" : a.status === "busy" ? "text-info" : "text-ok"}`}>
+            {a.status === "offline" ? t.offline : a.status === "busy" ? t.busy : t.idle}
+          </span>
         </div>
       </div>
-      <span className={`text-[10px] ${a.status === "offline" ? "text-muted" : a.status === "busy" ? "text-info" : "text-ok"}`}>
-        {a.status === "offline" ? t.offline : a.status === "busy" ? t.busy : t.idle}
-      </span>
+      {/* #253: the row itself is not clickable, so give the menu a real, visible affordance. */}
+      <button
+        type="button"
+        className="nav-agent-more"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-label={`${t.agentActions}: ${agentLabel(a, daemons)}`}
+        onClick={(e) => {
+          e.stopPropagation();
+          setOpen((v) => !v);
+        }}
+      >
+        ⋯
+      </button>
       {open && (
         <div ref={menuRef} className="well absolute right-1 top-full z-20 flex min-w-32 flex-col gap-1 p-1 text-xs shadow-lg">
           <button type="button" className="btn-sm text-left" onClick={rename}>

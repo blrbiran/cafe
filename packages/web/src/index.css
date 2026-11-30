@@ -173,9 +173,13 @@
    for menu discoverability, but a focus ring and pointer cursor that promise navigation are removed. */
 .nav-subagent:hover { background: var(--bg-hover); }
 .nav-subagent:focus-visible { outline: 1px dashed var(--border-strong); outline-offset: 1px; }
+/* #253: a real affordance for the menu instead of a row that pretends to be clickable. */
+.nav-agent-more { grid-column: 3; grid-row: 1; background: none; border: 0; color: var(--muted); cursor: pointer; line-height: 1; padding: 2px 4px; border-radius: 4px; font-size: var(--text-xs); }
+.nav-agent-more:hover, .nav-agent-more[aria-expanded="true"] { color: var(--text-strong); background: var(--bg-hover); }
+.nav-agent-more:focus-visible { outline: 1px dashed var(--border-strong); outline-offset: 1px; }
 .nav-subagent .dot { grid-column: 1; grid-row: 1; }
 .nav-subagent > .min-w-0 { grid-column: 2; grid-row: 1; }
-.nav-subagent > .text-\[10px\] { grid-column: 3; grid-row: 1; }
+
 /* #62: when the sidebar is dragged narrow, the agent's name matters more than its kind tag. The nav
    is the container, so this follows the person's chosen width, not the viewport. */
 nav.app-nav { container-type: inline-size; }
