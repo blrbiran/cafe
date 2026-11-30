@@ -115,11 +115,15 @@ describe("cafe connect --ca-fingerprint", () => {
   it("saves the pin when it matches the Root's advertised CA", async () => {
     // A fake Root advertises a CA; connect verifies against it.
     const h = home();
-    writeFileSync(join(h, "config.yml"), `host: desk\nport: 47821\ntoken: t0k\nsecurity:\n  mode: plaintext\n`);
+    // #256: only an already-enrolled machine may re-point without an invitation, so the config
+    // carries a rootHostId and a leaf.
+    writeFileSync(join(h, "config.yml"), `host: desk\nport: 47821\ntoken: t0k\nmode: daemon\nroot: 10.0.0.4:4778\nsecurity:\n  mode: plaintext\n  tls:\n    rootHostId: 01M8CXVTWBGJQ894H04RG79N6F\n`);
+    const { writeLeaf } = await import("../packages/daemon/src/tls/store.ts");
+    writeLeaf(h, "desk", { cert: "cert", key: "key" });
     const ca = await generateCa();
     // `connect` requires --token; a matching fingerprint is stored verbatim.
     const r = cafe(h, "connect", "10.0.0.5:4778", "--token", "shared", "--ca-fingerprint", ca.fingerprint256);
-    expect(r.status).toBe(0);
+    expect(r.status, r.stderr).toBe(0);
     const cfg = parse(readFileSync(join(h, "config.yml"), "utf8"));
     expect(readTlsConfig(cfg).caFingerprint).toBe(ca.fingerprint256);
   });
