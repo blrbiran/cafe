@@ -547,9 +547,14 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
               const cmds = joinCommands(conn.join);
               return (
                 <div className="flex flex-col gap-2 text-xs">
+                  <div className="flex flex-col gap-1">
+                    <span className="text-muted">{t.settingsJoinToken}</span>
+                    {conn.join?.rootHostId && <span className="text-muted">{t.settingsJoinInvite}</span>}
+                  </div>
                   {cmds.length > 1 && <p className="m-0 text-muted">{t.settingsJoinMany(cmds.length)}</p>}
                   {cmds.map((cmd) => (
                     <div key={cmd} className="well flex flex-col gap-2">
+                      <span className="text-muted">{t.settingsJoinRunOn}</span>
                       <code className="mono break-all text-fg-strong">{cmd}</code>
                       <div className="flex items-center justify-end">
                         <button
@@ -564,8 +569,7 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
                       </div>
                     </div>
                   ))}
-                  <span className="text-muted">{t.settingsJoinToken}</span>
-                  {conn.join?.rootHostId && <span className="text-muted">{t.settingsJoinInvite}</span>}
+                  <span className="text-muted">{t.settingsJoinTemplate}</span>
                   {cmds.length > 1 && <span className="text-muted">{t.settingsJoinAdvertise}</span>}
                 </div>
               );

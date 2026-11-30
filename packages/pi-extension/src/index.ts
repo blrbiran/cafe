@@ -153,7 +153,8 @@ export function orderPrompt(order: Order, self?: AgentRecord, attachments?: Arra
   ].join("\n");
 }
 
-function describeEvent(env: ThreadEnvelope, addr: (id: string) => string): string | undefined {
+/** Human-readable text for a Thread event, or undefined when it should not wake or show. */
+export function describeThreadEvent(env: ThreadEnvelope, addr: (id: string) => string): string | undefined {
   const ev = env.event;
   switch (ev.type) {
     case "order.replied":
@@ -162,6 +163,12 @@ function describeEvent(env: ThreadEnvelope, addr: (id: string) => string): strin
       if (!reply) return undefined;
       const speaker = reply.source === "operator" ? `an operator override for ${addr(reply.agentId)}` : addr(reply.agentId);
       return `☕ ${reply.final ? "Reply" : "Interim reply"} from ${speaker} (threadId ${env.threadId}):\n\n${reply.text}`;
+    }
+    case "order.final-accepted": {
+      // #250: the accepted copy carries the text of a reply that `order.replied` hides while it
+      // waits for the owner. Without it a delegating agent only hears "Order closed: done".
+      const reply = orderReplyView(ev);
+      return reply ? `☕ Reply from ${addr(reply.agentId)} (threadId ${env.threadId}):\n\n${reply.text}` : undefined;
     }
     case "order.declined":
       return `☕ ${addr(ev.agentId)} declined (threadId ${env.threadId}): ${ev.reason}`;
@@ -348,7 +355,7 @@ export default function cafe(pi: ExtensionAPI) {
     }
     if (env.orderId !== entry.orderId) return;
     if (entry.onEvent) return entry.onEvent(env);
-    const text = describeEvent(env, addrOf);
+    const text = describeThreadEvent(env, addrOf);
     const closed = env.event.type === "order.closed";
     if (entry.collected) {
       if (!closed) {
@@ -779,7 +786,7 @@ export default function cafe(pi: ExtensionAPI) {
               const body = (await res.json()) as { events?: ThreadEnvelope[] };
               const lines = (body.events ?? [])
                 .slice(-20)
-                .map((e) => describeEvent(e, addrOf))
+                .map((e) => describeThreadEvent(e, addrOf))
                 .filter((l): l is string => !!l);
               notify(lines.join("\n") || "(no events)");
               break;
@@ -936,7 +943,7 @@ export default function cafe(pi: ExtensionAPI) {
         };
         signal?.addEventListener("abort", onAbort, { once: true });
         const onEvent = (env: ThreadEnvelope) => {
-          const line = env.event.type === "order.closed" ? undefined : describeEvent(env, addrOf);
+          const line = env.event.type === "order.closed" ? undefined : describeThreadEvent(env, addrOf);
           if (line) replies.push(line);
           if (env.event.type === "order.closed") {
             signal?.removeEventListener("abort", onAbort);

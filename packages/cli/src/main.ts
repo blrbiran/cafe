@@ -455,6 +455,12 @@ function describe(env: ThreadEnvelope, agents: Map<string, AgentRecord>): string
       const speaker = reply.source === "operator" ? `operator override for ${who(reply.agentId)}` : who(reply.agentId);
       return `\n## ${speaker}${reply.final ? "" : " (interim)"}\n${reply.text}\n`;
     }
+    case "order.final-accepted": {
+      // #250: the accepted copy carries the text of a reply that `order.replied` hides while it
+      // waits for the owner. Without this branch both events render nothing and the answer vanishes.
+      const reply = orderReplyView(e);
+      return reply ? `\n## ${who(reply.agentId)}\n${reply.text}\n` : undefined;
+    }
     case "order.reported":
       return `\n## ${who(e.agentId)} (result report)\n${e.text}\n`;
     case "subthread.closed":
@@ -1514,6 +1520,11 @@ program
   .option("--invite <code>", "one-use invitation from `cafe host invite` on the Root")
   .action(async (addr: string, o: { token?: string; caFingerprint?: string; invite?: string }) => {
     if (!o.token) throw new Error("--token is required (cafe config get token on the Root)");
+    // #247: Web join commands spell credentials as placeholders. A literal paste must fail before
+    // any write, or the Host records a token that can never authenticate.
+    if (/^<[^>]*>$/.test(o.token.trim()) || /^(TOKEN|CODE)$/i.test(o.token.trim())) {
+      throw new Error("--token still contains the placeholder (TOKEN); run `cafe config get token` on the Root and pass the real value");
+    }
     const clean = assertDaemonAddress(addr);
     // Validate the pin before writing anything: a bad pin must not leave a half-configured Host.
     let pin: string | undefined;
@@ -1526,13 +1537,38 @@ program
     let enrolledHostId: string | undefined;
     let enrolledRootId: string | undefined;
     if (o.invite) {
-      if (!/^[0-9a-f]{64}$/.test(o.invite)) throw new Error("--invite must be the 64-hex code printed by `cafe host invite`");
+      // #247: an invitation is one-use. A machine already enrolled with this Root does not need a
+      // second one: re-pasting the Web template (with an expired or placeholder CODE) reuses its
+      // enrollment. This check is local, so it also works while the Root is briefly unreachable.
       const home = cafeHome();
       const config = loadConfig(home);
+      const enrolledRoot = config.security.tls.rootHostId;
+      if (enrolledRoot && config.mode === "daemon" && config.root === clean) {
+        setConfigValue("mode", "daemon");
+        setConfigValue("root", clean);
+        setConfigValue("token", o.token);
+        if (pin) setConfigValue("security.tls.caFingerprint", pin);
+        out(`already enrolled with Root ${enrolledRoot}; saved root ${clean} and the new token; restart required: cafe daemon restart`, { mode: "daemon", root: clean, restartRequired: true, rootHostId: enrolledRoot, ...(pin ? { caFingerprint: pin } : {}) });
+        return;
+      }
+      if (/^<[^>]*>$/.test(o.invite.trim()) || /^(TOKEN|CODE)$/i.test(o.invite.trim())) throw new Error("--invite still contains the placeholder (CODE); run `cafe host invite` on the Root and pass the real code");
+      if (!/^[0-9a-f]{64}$/.test(o.invite)) throw new Error("--invite must be the 64-hex code printed by `cafe host invite`");
       const discovered = await discoverTls(clean, { timeoutMs: 10_000 });
       if (!discovered.ca || !discovered.rootHostId) throw new Error(`the Root at ${clean} does not expose TLS Host identity; upgrade and restart the Root first`);
       const rootCa = discovered.ca;
       const fingerprint = fingerprintOf(rootCa);
+      if (enrolledRoot && enrolledRoot !== discovered.rootHostId) {
+        throw new Error("this Host is configured for a different Root Host identity");
+      }
+      if (enrolledRoot === discovered.rootHostId) {
+        setConfigValue("mode", "daemon");
+        setConfigValue("root", clean);
+        setConfigValue("token", o.token);
+        if (pin) setConfigValue("security.tls.caFingerprint", pin);
+        out(`already enrolled with Root ${discovered.rootHostId}; saved root ${clean} and the new token; restart required: cafe daemon restart`, { mode: "daemon", root: clean, restartRequired: true, rootHostId: discovered.rootHostId, ...(pin ? { caFingerprint: pin } : {}) });
+        return;
+      }
+      if (!enrolledRoot) throw new Error("this Host has not enrolled with this Root yet; run `cafe host invite` on the Root and pass the one-use code with --invite");
       const previousPin = pin ?? (config.mode === "daemon" && config.root ? config.security.tls.caFingerprint : undefined);
       if (previousPin && fingerprint !== normalizeFingerprint(previousPin)) throw new Error(`CA fingerprint mismatch: expected ${previousPin}, got ${fingerprint}`);
       if (config.mode === "daemon" && config.root && config.security.tls.rootHostId && config.security.tls.rootHostId !== discovered.rootHostId) {

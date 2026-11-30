@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Methods } from "@cafe/protocol";
 import { Peer, RpcError } from "@cafe/protocol/peer";
-import cafe, { formatHistory, isOrderMessage, lastAssistantText, orderPrompt } from "@cafe/pi-extension";
+import type { ThreadEnvelope } from "@cafe/protocol";
+import cafe, { describeThreadEvent, formatHistory, isOrderMessage, lastAssistantText, orderPrompt } from "@cafe/pi-extension";
 import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
 
 type Handler = (event: any, ctx: any) => unknown;
@@ -409,6 +410,22 @@ describe("pi extension", () => {
     expect(delivered?.parentContext).toHaveLength(640);
     expect(delivered?.parentContext).toMatch(/^check the release .*…$/);
     expect(orderPrompt(delivered!)).toContain(`Parent task (${parent.threadId}):\ncheck the release`);
+  });
+
+  it("renders the accepted final that a hidden awaitingOwner reply leaves behind (#250)", async () => {
+    // Shape taken from a TLS network: `order.replied` is hidden by orderReplyView while it waits
+    // for the owner, and the accepted copy under `order.final-accepted` is the only text left.
+    const envelope = (event: Record<string, unknown>, eventId: string): ThreadEnvelope => ({
+      eventId, threadId: "t1", orderId: "o1", host: "h", at: 1, event: event as never,
+    });
+    const raw = envelope({ type: "order.replied", agentId: "dev1", assignmentId: "a1", text: "reverseText implemented in src/index.js", final: true, awaitingOwner: true }, "e1");
+    const accepted = envelope({ type: "order.final-accepted", agentId: "dev1", assignmentId: "a1", replyEventId: "e1", text: "reverseText implemented in src/index.js" }, "e2");
+    const addr = (id: string) => (id === "dev1" ? "dev#1@root" : id);
+
+    expect(describeThreadEvent(raw, addr)).toBeUndefined();
+    const shown = describeThreadEvent(accepted, addr);
+    expect(shown).toContain("dev#1@root");
+    expect(shown).toContain("reverseText implemented in src/index.js");
   });
 
   it("cafe_ask: async replies are injected as cafe-reply; wait=true returns them", async () => {

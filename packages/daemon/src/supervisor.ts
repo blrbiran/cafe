@@ -59,6 +59,8 @@ export interface Worker {
   lastError?: string;
   /** Stable read-only preflight failure class, for the CLI and the API. */
   probeCode?: ProbeCode;
+  /** Probe attempts already spent on transient failures (#242). */
+  probeAttempts?: number;
   /** Recent output lines, to explain a failure. */
   tail: string[];
   logPath: string;
@@ -339,7 +341,7 @@ export async function probeReadonlyRuntime(binary: string, agent: ReadonlyAgent,
   const deadlineMs = Math.max(500, Math.min(30_000, opts.deadlineMs ?? 4000));
   const result = spawnSync(process.execPath, [opts.probeScript, realBinary, agent, realExtension, out, ...args], {
     cwd: tmpdir(),
-    env: { ...sanitizedEnv(opts.home), CAFE_PROBE: "", CAFE_PROBE_OUT: "", CAFE_PROBE_EXPECTED: expected.join(","), CAFE_PROBE_DEADLINE_MS: String(deadlineMs) },
+    env: { ...sanitizedEnv(opts.home), CAFE_PROBE: "", CAFE_PROBE_OUT: "", CAFE_PROBE_EXPECTED: expected.join(","), CAFE_PROBE_DEADLINE_MS: String(deadlineMs), CAFE_PROBE_HOME: join(opts.home, "runtime-probe-home") },
     encoding: "utf8", timeout: deadlineMs + 2000, killSignal: "SIGKILL",
   });
   try { rmSync(out, { force: true }); } catch { /* best effort */ }
@@ -1317,6 +1319,18 @@ export class Supervisor {
       })).then((probe) => {
         if (w.stopping || w.child || w.failed) return;
         if (!probe.supported) {
+          // #242: a probe that timed out or could not run may be a cold start or a transient
+          // hiccup, not a verdict. Retry those with backoff; a real leak or an unsupported runtime
+          // is still final on the first attempt.
+          const transient = probe.code === "probe_timeout" || probe.code === "probe_unavailable";
+          w.probeAttempts = (w.probeAttempts ?? 0) + 1;
+          if (transient && w.probeAttempts < this.failAfter) {
+            this.log(`worker ${bin}: transient probe failure (${probe.code}); retrying (${w.probeAttempts}/${this.failAfter - 1})`);
+            const delay = Math.min(60_000, this.backoffBaseMs * 2 ** (w.probeAttempts - 1));
+            w.timer = setTimeout(() => !w.stopping && this.launch(w), delay);
+            this.save();
+            return;
+          }
           w.failed = true;
           w.probeCode = probe.code;
           w.lastError = `read-only ${agent} runtime is unsupported${probe.code ? ` (${probe.code})` : ""}: ${probe.reason ?? "isolation probe failed"}`;
@@ -1324,6 +1338,7 @@ export class Supervisor {
           this.save();
           return;
         }
+        w.probeAttempts = undefined;
         this.spawn(w);
       }).finally(() => { if (w.pendingProbe) delete w.pendingProbe; });
       return;
