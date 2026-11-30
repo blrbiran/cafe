@@ -225,6 +225,7 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       ...roster.flatMap((m) => m.duty && m.dutyAliases?.length ? [`- Job phrases for ${m.duty}: ${m.dutyAliases.join(", ")}.`] : []),
       "- In Pi/OMP, use the registered cafe_ask tool with delegate: true to link the assignment to the active Order. Use the registered runtime for Agent delegation.",
       "- Send interim progress while delegated work is pending. In Pi/OMP, use cafe_reply with finalResult: true to submit the result of the active human Order. If you already answered the original Order, use cafe_reply with reportThreadId and reportOrderId.",
+      "- Multi-step work: delegate with cafe_ask({ delegate: true, to }) and remember one thing — your closing text ends the Order, so it is fine for the work to continue after it. When a delegated task finishes you are woken with the parentThreadId/parentOrderId; run the next step with cafe_ask({ delegate: true, parentThreadId, parentOrderId, to }) or finish with cafe_reply({ finalResult: true }).",
       "- Do not do the work yourself unless it is small; keep your context for the task and the reports.",
       "- Report to the person who asked you with a normal reply. Say what was done, where, and what is still open.",
     );

@@ -268,6 +268,16 @@ export default function cafe(pi: ExtensionAPI) {
   const queue: Array<{ handle: OrderHandle; stopHeartbeat: () => void }> = [];
   let current: Working | undefined;
   let draining = false;
+  /**
+   * #120/#197 rev.4: the parent binding of the last linked child this session delegated. It lets the
+   * session continue a multi-step job after the parent Order has closed: the child's `order.closed`
+   * wake carries the exact parent IDs, `cafe_ask({delegate:true, parentThreadId, parentOrderId})`
+   * dispatches the next step against the closed parent (the daemon authorizes it), and
+   * `cafe_reply({finalResult:true})` reports through the idempotent explicit report path.
+   */
+  let delegation: { parentThreadId: string; parentOrderId: string; childThreadId: string; wokeAt?: number } | undefined;
+  /** The child Thread whose close most recently woke this session, for the report-staleness guard. */
+  let lastDelegationWake: string | undefined;
   /** Open Orders this session asked: threadId → the Order (and its waiter in wait mode). */
   type Asked = {
     orderId: string;
@@ -352,6 +362,21 @@ export default function cafe(pi: ExtensionAPI) {
   }
 
   function onThreadEvent(env: ThreadEnvelope): void {
+    // #120/#197 rev.4: a delegated child's close wakes this session once, with the exact parent IDs,
+    // so the front door can run the next step (or report) against the now-closed parent Order. Only
+    // `order.closed` wakes — an accepted final can precede close and would double-fire.
+    if (delegation && env.threadId === delegation.childThreadId && env.event.type === "order.closed" && lastDelegationWake !== delegation.childThreadId) {
+      lastDelegationWake = delegation.childThreadId;
+      delegation.wokeAt = Date.now();
+      const body = describeThreadEvent(env, addrOf);
+      const lines = [
+        `☕ Delegated child ${delegation.childThreadId} finished (${env.event.status}).`,
+        ...(body ? [body] : []),
+        `Parent Thread ${delegation.parentThreadId} · parent Order ${delegation.parentOrderId}.`,
+        `When the work is complete, report it with cafe_reply({ finalResult: true, text }). To run another step first, call cafe_ask({ delegate: true, to, body, parentThreadId: "${delegation.parentThreadId}", parentOrderId: "${delegation.parentOrderId}" }).`,
+      ];
+      pi.sendMessage({ customType: "cafe-reply", content: lines.join("\n\n"), display: true, details: { threadId: delegation.childThreadId, orderId: env.orderId, event: "order.closed" } }, { triggerTurn: true, deliverAs: "followUp" });
+    }
     const entry = asked.get(env.threadId);
     if (!entry) {
       const buf = early.get(env.threadId) ?? [];
@@ -888,7 +913,9 @@ export default function cafe(pi: ExtensionAPI) {
       to: Type.Optional(Type.String({ description: "Explicit address; omit to let the router decide." })),
       threadId: Type.Optional(Type.String({ description: "Continue a previous conversation (thread) with whoever answered in it. Do not combine with escalate." })),
       escalate: Type.Optional(Type.Boolean({ description: "Ask the sender of the Order this session is currently handling a clarifying question (creates a sub-thread)." })),
-      delegate: Type.Optional(Type.Boolean({ description: "Assign work from the current Order to an explicit recipient in a new child Thread." })),
+      delegate: Type.Optional(Type.Boolean({ description: "Assign work from the current Order (or the explicit parent IDs) to one recipient in a new child Thread." })),
+      parentThreadId: Type.Optional(Type.String({ description: "With delegate: the original parent Thread, from a delegation wake. Lets a second step run after the parent Order closed." })),
+      parentOrderId: Type.Optional(Type.String({ description: "With delegate: the original parent Order, from a delegation wake." })),
       broadcast: Type.Optional(Type.Boolean({ description: "Explicitly ask all eligible members in the selected scope." })),
       channel: Type.Optional(Type.String({ description: "Post to this channel instead of the agent's home channel (channels are scopes, not secrets)." })),
       collect: Type.Optional(Type.Union([Type.Literal("any"), Type.Literal("all")], { description: "any: first answer wins; all: wait for every target or the deadline." })),
@@ -896,12 +923,18 @@ export default function cafe(pi: ExtensionAPI) {
     }),
     async execute(_id, params, signal) {
       const c = requireClient();
-      if (params.delegate && (!current || !params.to || params.threadId || params.escalate || params.broadcast)) {
-        throw new Error("Delegation requires a current Order and one explicit recipient, without threadId, escalate, or broadcast.");
+      // #120/#197 rev.4: delegation needs one explicit recipient and a parent binding — either the
+      // active Order, or explicit parent IDs carried by a delegation wake (so a second step runs
+      // after the parent Order closed).
+      if (params.delegate && (!params.to || params.threadId || params.escalate || params.broadcast)) {
+        throw new Error("Delegation requires one explicit recipient, without threadId, escalate, or broadcast.");
       }
       const parent = params.escalate || params.delegate ? current?.handle.order : undefined;
-      const parentOrderId = parent?.orderId;
-      const parentThreadId = parent?.threadId;
+      const parentOrderId = params.parentOrderId ?? parent?.orderId;
+      const parentThreadId = params.parentThreadId ?? parent?.threadId;
+      if (params.delegate && (!parentOrderId || !parentThreadId)) {
+        throw new Error("Delegation requires the parent Thread and Order: pass parentThreadId and parentOrderId from the wake, or delegate from inside an active Order.");
+      }
       const ask = async () => {
         try {
           const res = await c.ask({
@@ -934,6 +967,11 @@ export default function cafe(pi: ExtensionAPI) {
       const res = await ask();
       if (res.decision.needsHuman) {
         return text(`Clarification ${res.threadId} is waiting for the person in the original conversation. Their answer will arrive as a new Cafe Order. Do not wait on this publishing Order.`);
+      }
+      // #120/#197 rev.4: remember the parent binding of the child just delegated, so its close wake
+      // can hand back the exact IDs (a later step or the final report runs against the closed parent).
+      if (params.delegate && parentThreadId && parentOrderId) {
+        delegation = { parentThreadId, parentOrderId, childThreadId: res.threadId };
       }
       if (!params.wait) {
         const warnings = c.drainWarnings().map((w) => `warning: ${w}`);
@@ -996,7 +1034,17 @@ export default function cafe(pi: ExtensionAPI) {
     async execute(_id, params) {
       if (params.finalResult) {
         const w = current;
-        if (!w?.seen || w.frozen || w.declined) throw new Error("No active human Cafe Order to finalize.");
+        // #120/#197 rev.4: after a delegated child's close wake there is no active Order (the parent
+        // already closed and `current` is clear). Report through the idempotent explicit path instead
+        // of failing — but only when the binding matches the child that actually woke us (staleness
+        // guard), so a report never lands on the wrong Thread.
+        if (!w?.seen || w.frozen || w.declined) {
+          if (delegation && delegation.childThreadId === lastDelegationWake) {
+            await requireClient().report({ threadId: delegation.parentThreadId, orderId: delegation.parentOrderId, text: params.text });
+            return text("Report added to the original human conversation.");
+          }
+          throw new Error("No active human Cafe Order to finalize.");
+        }
         const { threadId, orderId, from, origin } = w.handle.order;
         if (!from.id.startsWith("cli:") || origin === "agent") throw new Error("Only a human Order can receive a final task result.");
         if (w.finalSubmission) throw new Error("The final reply was already submitted or is in progress.");
