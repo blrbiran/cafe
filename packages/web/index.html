@@ -4,8 +4,10 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>cafe</title>
-    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
-    <link rel="icon" type="image/x-icon" href="/favicon.ico" />
+    <!-- #251: declare ONLY the scalable icon. Listing a single-size 32x32 .ico beside it let a
+         browser pick the raster for a 16 px tab (soft), and the .ico entry was redundant. The
+         file still ships for the implicit /favicon.ico fallback (#136). -->
+    <link rel="icon" type="image/svg+xml" sizes="any" href="/icon.svg" />
     <link rel="apple-touch-icon" href="/icon.svg" />
   </head>
   <body>
