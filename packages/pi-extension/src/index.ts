@@ -191,6 +191,8 @@ interface Working {
   declined: boolean;
   /** pi has processed the injected cafe-order message (seen in message_end). */
   seen: boolean;
+  /** #257: the queue row was marked dispatched (the runtime accepted the injection). */
+  dispatched?: boolean;
   /** A human message arrived after ours: later assistant text answers the human, not the Order. */
   frozen: boolean;
   lastText?: string;
@@ -449,9 +451,16 @@ export default function cafe(pi: ExtensionAPI) {
   }
 
   async function drain(): Promise<void> {
-    if (draining || current || !client || !isIdle()) return;
+    if (draining || current || !client) return;
+    if (!isIdle()) {
+      // #257: never return silently while an Order waits. Say why it is waiting so a stuck session
+      // is visible in the status line, not only in a watchdog decline minutes later.
+      if (queue.length) setUiStatus(`☕ cafe: ${queue.length} Order(s) waiting (agent busy)`);
+      return;
+    }
     const next = queue.shift();
     if (!next) {
+      setUiStatus(undefined);
       void client.setStatus("idle").catch(() => {});
       observeFailures();
       return;
@@ -478,21 +487,31 @@ export default function cafe(pi: ExtensionAPI) {
   }
 
   /**
-   * Stuck-order watchdog: if pi never processes the injected message (it never reaches
-   * message_end) and pi sits idle past the timeout, decline and move on. While pi is busy
-   * the message may legitimately be queued behind other work, so re-check later. Once the
-   * message is seen the watchdog is off: long work is covered by heartbeats.
+   * Stuck-order watchdog. The Order was injected; if the runtime never processes it, the Order must
+   * not sit `working` forever while its own heartbeat keeps it alive (#257).
+   *
+   * The old rule only declined once `isIdle()` became true, so a session that reported busy forever
+   * kept the Order alive indefinitely. A genuinely busy session (a human's run queued ahead of our
+   * message) is tolerated up to a hard ceiling; past it, or as soon as the session is idle, the
+   * Order is declined as `unavailable` so the outcome is visible and recoverable.
    */
   function armWatchdog(w: Working, ms: number): void {
     const startedAt = Date.now();
+    const hardMs = ms * 4;
     const check = () => {
       if (current !== w || w.seen) return;
       const waited = Date.now() - startedAt;
-      if (waited >= ms && isIdle()) {
-        release(w);
-        void persist(() => w.handle.decline(`not picked up by the agent within ${Math.round(ms / 1000)}s`, { unavailable: true }), 3).catch(() => {});
-        void drain();
-        return;
+      if (waited >= ms) {
+        const idle = isIdle();
+        if (idle || waited >= hardMs) {
+          release(w); // also stops the heartbeat, so the daemon is not holding a lease we abandoned
+          const reason = idle
+            ? `not picked up by the agent within ${Math.round(ms / 1000)}s`
+            : `the session stayed busy without processing this Order for ${Math.round(hardMs / 1000)}s`;
+          void persist(() => w.handle.decline(reason, { unavailable: true }), 3).catch(() => {});
+          void drain();
+          return;
+        }
       }
       w.watchdog = setTimeout(check, waited >= ms ? Math.max(250, ms / 4) : ms - waited);
     };
@@ -696,6 +715,9 @@ export default function cafe(pi: ExtensionAPI) {
     const m = event.message as { role?: string };
     if (isOrderMessage(m, w.handle.order.orderId)) {
       w.seen = true;
+      // #257: the runtime proves the injection landed. Until now the queue row was acked-only and
+      // could be redelivered after a restart; mark it dispatched exactly once.
+      if (!w.dispatched) { w.dispatched = true; w.handle.markDispatched?.(); }
       clearTimeout(w.watchdog);
       w.frozen = false;
       w.lastText = undefined;

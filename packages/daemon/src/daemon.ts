@@ -1227,10 +1227,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.agents.delete(agentId);
       this.local.delete(agentId);
       this.unregister(agentId);
-      // Fail anything that agent was working on.
+      // Fail anything that agent was working on — except a durable assignment that was acknowledged but
+// not yet answered: that Order is recoverable (the client redelivers the acked-only queue row on
+// restart, #257) and its lease/deadline governs it, so it must not be failed on disconnect. An
+// acked assignment that is already answered never reaches here; an in-process reconnect re-attaches.
       for (const t of this.tracking.values()) {
         const s = t.targets.get(agentId);
-        if ((s === "pending" || s === "acked") && !(s === "pending" && (t.order.clarificationRecipient || durable))) {
+        const durableAcked = durable && s === "acked";
+        if ((s === "pending" || s === "acked") && !durableAcked && !(s === "pending" && (t.order.clarificationRecipient || durable))) {
           this.targetFailed(t, agentId, "agent disconnected");
         }
       }

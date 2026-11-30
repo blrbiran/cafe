@@ -208,6 +208,8 @@ describe("pi extension", () => {
     const res = await c.ask({ body: "widgets later", to: "widgets@root" });
     await new Promise((r) => setTimeout(r, 100));
     expect(pi.sent.filter((s) => s.message.customType === "cafe-order")).toHaveLength(0);
+    // #257: a queued Order behind a busy session is visible, not silent.
+    expect(pi.statuses.some((s) => s?.includes("waiting (agent busy)"))).toBe(true);
     pi.setIdle(true);
     // The human's own run settles: the queued Order is injected now.
     await pi.fire("agent_settled", { type: "agent_settled", aborted: false }, dir);
@@ -216,6 +218,23 @@ describe("pi extension", () => {
     await runTurn(pi, "done later");
     expect((await closed).find((e) => e.event.type === "order.replied")?.event).toMatchObject({ text: "done later" });
   });
+
+  // #257: a session that stays busy and never processes the injected Order must not hold it forever.
+  // Before this fix the watchdog only fired once isIdle() turned true, so a session stuck reporting
+  // busy (with its own heartbeat keeping the daemon lease alive) left the Order `working` forever.
+  it("declines an Order the session never processes before the hard ceiling (#257)", async () => {
+    process.env.CAFE_INJECT_TIMEOUT_MS = "100";
+    const { pi, c } = await setup();
+    const res = await c.ask({ body: "widgets #257", to: "widgets@root" });
+    await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-order"));
+    pi.setIdle(false);
+    const closed = untilClosed(c, res.threadId, res.orderId);
+    const events = await closed;
+    const declined = events.find((e) => e.event.type === "order.declined");
+    expect(declined?.event).toMatchObject({ unavailable: true });
+    expect((declined?.event as { reason?: string }).reason).toMatch(/busy without processing|not picked up/);
+    expect(events.some((e) => e.event.type === "order.replied")).toBe(false);
+  }, 10_000);
 
   it("cafe_decline replaces the final reply with a decline", async () => {
     const { pi, c } = await setup();

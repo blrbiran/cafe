@@ -79,6 +79,12 @@ export interface OrderHandle {
   /** Attachments downloaded to this Host, with the absolute path when available. */
   attachments?: Array<Attachment & { path?: string }>;
   ack(): Promise<void>;
+  /**
+   * #257: the Order was actually handed to the runtime (injected / run), so a reconnect must not
+   * redeliver it. `ack()` is a delivery receipt, not a claim: an Order that was acked but never
+   * dispatched stays recoverable. Optional so a client without a durable queue ignores it.
+   */
+  markDispatched?(): void;
   heartbeat(note?: string): Promise<void>;
   reply(text: string, final?: boolean, attachments?: Attachment[]): Promise<void>;
   /** `unavailable`: declined for an operational reason (timeout, shutdown, crash), not because the topic is not ours. */
@@ -316,6 +322,11 @@ export class CafeClient {
       this.teamRosterRevision = undefined;
       this.echoed.clear();
       this.daemonFeatures = undefined;
+      // #257: a reconnect re-runs acceptQueuedAssignment from the durable queue; the in-process
+      // dedupe for the previous connection must not make an already-dispatched assignment look new
+      // (or hide a recoverable one). Redelivery of a dispatched row is prevented by queue.isClaimed.
+      this.dispatchedAssignments.clear();
+      this.acceptingAssignments.clear();
       const ws = this.connectSocket();
       this.ws = ws;
       const peer = new Peer(ws);
@@ -519,11 +530,11 @@ export class CafeClient {
         if (peer.isClosed || this.peer !== peer || queue.isClaimed(assignmentId) || this.dispatchedAssignments.has(assignmentId)) return;
         this.dispatchedAssignments.set(assignmentId, order.orderId);
         const handle = this.handle(order, attachmentPaths, assignmentId);
-        const ack = handle.ack;
-        handle.ack = async () => {
-          queue.claim(assignmentId);
-          await ack();
-        };
+        // #257: claim (mark dispatched) only once the Order is handed to the runtime, never on ack.
+        // A claimed row blocks redelivery, so claiming before dispatch made "acked but never
+        // injected" a dead end. The consumer calls markDispatched at hand-off; until then the row
+        // stays acked-only and is recoverable after a restart.
+        if (queue) handle.markDispatched = () => { queue.claim(assignmentId); };
         for (const listener of this.orderListeners) listener(handle);
         return;
       }

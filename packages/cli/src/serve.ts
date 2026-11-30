@@ -130,6 +130,8 @@ export async function serve(opts: ServeOptions): Promise<{ client: CafeClient; s
   });
 
   const run = async (h: OrderHandle) => {
+    // #257: serve hands the prompt to the command now; that is the dispatch point (no message_end).
+    h.markDispatched?.();
     active++;
     void client.setStatus("busy").catch(() => {});
     const stopBeat = keepAlive(h);
