@@ -30,7 +30,7 @@ import { runSessionHost, type HostMessage } from "./bridge/session-host.ts";
 import { CodexTuiEngine } from "./bridge/codex-tui.ts";
 import { discoverTeamRoster, skippedTeamRosterWarning, teamRosterNotFound } from "./team-roster.ts";
 import { cafeFileIsGitTracked, runInit } from "./init.ts";
-import { extensionFreshness, extensionPackageDir, installPiExtension, ompExtensionCommand, ompExtensionState, piExtensionState, removePiExtension, summarizeProcessError } from "./extension.ts";
+import { extensionFreshness, freshnessAdvice, extensionPackageDir, installPiExtension, ompExtensionCommand, ompExtensionState, piExtensionState, removePiExtension, summarizeProcessError } from "./extension.ts";
 import { runDoctor } from "./doctor.ts";
 import { claudeCommandPath, claudeCommandState, commandsStatus, installClaudeCommand, uninstallClaudeCommand } from "./commands.ts";
 import { claudePluginPlan, claudePluginState, MARKETPLACE as CLAUDE_MARKETPLACE, PLUGIN as CLAUDE_PLUGIN, pluginSource, writeClaudePlugin } from "./claude-plugin.ts";
@@ -2636,7 +2636,7 @@ extension
 extension
   .command("status")
   .description("show whether pi / omp load the cafe extension")
-  .action(() => {
+  .action(async () => {
     const source = defaultExtensionPath();
     const pi = piExtensionState(homedir(), source);
     const omp = ompExtensionState(source);
@@ -2644,12 +2644,19 @@ extension
     // #222: a terminal running an extension older than this CLI behaves like the old build; show the
     // extension's build time so that is visible rather than guessed from behaviour.
     const built = fresh && !fresh.missing && fresh.mtime ? ` (built ${new Date(fresh.mtime).toLocaleString()})` : fresh?.missing ? " (file missing)" : "";
+    // #222: whether a registered member is older than the file, and what to do about it, needs the
+    // members' start times — which the stale flag alone (never set here) could not tell.
+    let advice: string | undefined;
+    if (fresh?.mtime) {
+      const agents = await api<AgentRecord[]>("/api/agents").catch(() => [] as AgentRecord[]);
+      advice = freshnessAdvice(fresh, agents.filter((a) => a.role === "barista").map((a) => ({ mode: a.mode, startedAt: a.registeredAt })));
+    }
     const lines = [
       `pi:  ${pi.installed ? "installed" : "not installed"} (${pi.settingsPath})`,
       `omp: ${omp.available ? (omp.installed ? "installed" : "not installed") : `unavailable (${omp.detail})`}`,
       ...(omp.available ? [] : ["     next: run `omp --version`; reinstall @oh-my-pi/pi-coding-agent"]),
       ...(source ? [`extension: ${source}${built}`] : []),
-      ...(fresh?.stale ? ["     a running terminal may still hold an older extension; restart that terminal to load this one"] : []),
+      ...(advice ? [`     ${advice}`] : []),
     ];
     out(lines.join("\n"), { source, fresh, pi, omp });
   });

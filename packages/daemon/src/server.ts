@@ -89,7 +89,24 @@ function loadStatic(dist: string): Map<string, StaticFile> {
     }
   };
   walk(dist, "");
+  // #136: `/icon.svg` is a stable name, so a browser that once cached it can keep a stale tab icon.
+  // Register a content-fingerprinted alias (`/icon-<hash>.svg`, immutable) and point the HTML at it.
+  const icon = files.get("icon.svg");
+  if (icon) {
+    const hash = icon.etag.replace(/"/g, "").slice(0, 10);
+    files.set(`icon-${hash}.svg`, icon);
+  }
   return files;
+}
+
+/**
+ * #136: rewrite the static icon link in an HTML page to its fingerprinted alias, so a release that
+ * changes the art changes the URL. Any other markup is left byte-identical.
+ */
+function fingerprintIcons(html: Buffer, statics: Map<string, StaticFile>): Buffer {
+  const alias = [...statics.keys()].find((k) => /^icon-[0-9a-f]+\.svg$/.test(k));
+  if (!alias) return html;
+  return Buffer.from(html.toString("utf8").replaceAll('href="/icon.svg"', `href="/${alias}"`));
 }
 
 function isLoopback(req: IncomingMessage): boolean {
@@ -406,6 +423,13 @@ export function startServer(daemon: Daemon, opts: { port: number; bind?: string;
       if (req.headers["if-none-match"] === file.etag) {
         res.writeHead(304, headers);
         return res.end();
+      }
+      if (html) {
+        // #136: an HTML body is small and must carry the fingerprinted icon URL, so it is never the
+        // pre-gzipped copy.
+        const body = fingerprintIcons(file.body, statics);
+        res.writeHead(200, headers);
+        return res.end(body);
       }
       const accepts = (req.headers["accept-encoding"] ?? "").toString();
       const useGzip = file.gz !== undefined && /\bgzip\b/.test(accepts);

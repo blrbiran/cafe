@@ -72,3 +72,20 @@ describe("omp extension", () => {
     expect(summarizeProcessError(stderr)).toBe("Error: Failed to load pi_natives native addon");
   });
 });
+
+describe("extension freshness advice (#222)", () => {
+  it("separates manual TUI restarts from supervisor respawns", async () => {
+    const { freshnessAdvice } = await import("../packages/cli/src/extension.ts");
+    expect(freshnessAdvice({ mtime: 1000 }, [
+      { mode: "tui", startedAt: 500 },
+      { mode: "tui", startedAt: 500 },
+      { mode: "headless", startedAt: 500 },
+      { mode: "tui", startedAt: 2000 },
+    ])).toBe("2 terminal member(s) started before this extension; restart them to load it; 1 headless member(s) will pick it up when the daemon respawns them");
+  });
+
+  it("says nothing when every member is newer than the file", async () => {
+    const { freshnessAdvice } = await import("../packages/cli/src/extension.ts");
+    expect(freshnessAdvice({ mtime: 1000 }, [{ mode: "tui", startedAt: 1500 }])).toBeUndefined();
+  });
+});
