@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - Timestamp evidence remains strict: a final reply must be later than every linked child close.
-- Partial child views never prove `done`; a partial view with no visible child returns `unknown`.
+- Partial child views never prove `done`; a partial view with no visible child returns `unknown` for a nonterminal parent, while a known failed/cancelled parent keeps its terminal status.
 - Backfill changes only derived metadata; it adds no journal events and changes no terminal status, report id, reply summary, or child record.
 - `projectTaskStatus` remains scoped to one Order; only `projectThreadTaskStatus` uses latest-turn report-owed semantics.
 - Same-Host-only `subthread.closed` authority and the round-37 deadline rules do not change.
@@ -23,7 +23,7 @@
 - An old journal's last final reply is beyond the bounded `ThreadMeta.replies` preview; test that backfill reads the journal.
 - A terminal Order with no final reply must not acquire `finalReplyAt`; test that it remains unchanged.
 - A current-turn child closes after the parent's final reply; test that status remains `awaiting_report`.
-- A partial child page contains zero visible children; test that status is `unknown`, never `undefined` or `done`.
+- A partial child page contains zero visible children; test that a nonterminal parent is `unknown`, a failed/cancelled parent remains terminal, and neither becomes `done`.
 - An earlier Order is queried after a follow-up; test that its replies and status do not borrow the latest Order's metadata.
 
 ---
@@ -37,7 +37,7 @@
 
 **Interfaces:**
 - Consumes: `projectThreadTaskStatus(parent: ThreadMeta, children: ThreadMeta[], partial?: boolean): TaskStatus | undefined`.
-- Produces: same signature; latest-turn child work controls `awaiting_report`, and `partial=true` with no visible children returns `unknown`.
+- Produces: same signature; latest-turn child work controls `awaiting_report`; a nonterminal `partial=true` view with no visible children returns `unknown`, and known failed/cancelled parents retain their terminal status.
 
 - [x] **Step 1: Write failing protocol projection cases**
 
@@ -45,7 +45,8 @@ Add cases to `tests/result-exit.test.ts`:
 
 - Earlier turn has a closed agent-created child; latest Order has `finalReplyAt` and no child: expect `done`.
 - Same setup without a latest final reply: expect `awaiting_report` (preserves current no-final behavior).
-- `children=[]` and `partial=true`: expect `unknown`.
+- `children=[]` and `partial=true` with a nonterminal parent: expect `unknown`.
+- A failed or cancelled parent with `children=[]` and `partial=true` retains its parent status.
 - Latest-turn child closes after final reply: expect `awaiting_report`.
 - Exact-Order `projectTaskStatus` still uses only its own Order's child evidence.
 

@@ -742,9 +742,9 @@ export function projectThreadTaskStatus(parent: ThreadMeta, children: ThreadMeta
   const linked = children.filter((child) => child.parentThreadId === parent.threadId && (!child.clarification || child.turns > 1));
   const open = linked.some((child) => child.status === "routing" || child.status === "delivering" || child.status === "working");
   if (open) return "working";
+  if (parent.status === "failed" || parent.status === "cancelled") return parent.status;
   if (partial) return "unknown";
   if (!linked.length) return undefined;
-  if (parent.status === "failed" || parent.status === "cancelled") return parent.status;
   if (parent.status !== "done") return "working";
   // `finalReplyAt` belongs to the LATEST turn, so the timestamp rule only considers that turn's
   // children. A completed follow-up with no child work of its own closes the Thread projection;

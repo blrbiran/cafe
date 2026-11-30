@@ -49,7 +49,7 @@ The user-facing failure has two independent causes:
 
 ### Follow-up projection (#241)
 
-- `projectThreadTaskStatus` still returns `working` while any linked child across the Thread is open, and preserves failed/cancelled parent behavior. When the child listing is partial, it returns `unknown` even if zero children are visible; an incomplete page cannot prove that no work exists.
+- `projectThreadTaskStatus` still returns `working` while any linked child across the Thread is open. A known failed/cancelled parent keeps that terminal status after the open-child check, even when the child listing is partial. For other parent states, a partial child view returns `unknown` even if zero children are visible; an incomplete page cannot prove that no work exists.
 - Once all linked work is terminal and the parent is done, determine whether the latest Order owes a report using only linked children whose `parentOrderId` is the latest `parent.orderId`.
 - If the latest Order has qualifying agent-created child work, keep `awaiting_report` when no explicit report exists and the latest final reply is absent or is not later than every latest-turn child close. A final reply after all latest-turn child closes yields `done`, subject to the existing partial-view rule.
 - If the latest Order has no qualifying agent-created child work, a final reply on that turn yields `done`; earlier-turn children do not keep that completed latest turn in `awaiting_report`. If no final reply exists, preserve the existing `awaiting_report` result when earlier linked agent-created work still lacks a report. This keeps a still-unanswered follow-up visible while allowing a completed follow-up answer to close the thread projection.
@@ -62,7 +62,7 @@ The user-facing failure has two independent causes:
 - A prior turn with completed linked children followed by a final-answer follow-up with no linked children projects `done` at Thread scope.
 - A prior turn with linked agent-created work followed by a completed latest Order with no final reply remains `awaiting_report` at Thread scope; it does not silently turn an unanswered follow-up into a completed report.
 - A latest turn with a child closing after the parent's final reply remains `awaiting_report`; when the final reply is later than every latest-turn child close it projects `done`.
-- A partial child view with no visible children returns `unknown`; no partial view projects `done` from timestamps.
+- A partial child view on a nonterminal parent with no visible children returns `unknown`; a failed/cancelled parent keeps its known terminal status; no partial view projects `done` from timestamps.
 - Exact-Order status and report evidence remain scoped to their own Order. `cafe thread <id> --order <orderId>` returns that Order's reply and task projection.
 
 ## Implementation notes

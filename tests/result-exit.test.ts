@@ -70,6 +70,11 @@ describe("a follow-up keeps the task view (#219)", () => {
     expect(projectThreadTaskStatus(parent({ finalReplyAt: 200 }), [], true)).toBe("unknown");
   });
 
+  it("preserves a failed or cancelled parent through an empty partial child page", () => {
+    expect(projectThreadTaskStatus(parent({ status: "failed" }), [], true)).toBe("failed");
+    expect(projectThreadTaskStatus(parent({ status: "cancelled" }), [], true)).toBe("cancelled");
+  });
+
   // Review finding: `finalReplyAt` belongs to the LATEST turn, so an unrelated follow-up answered
   // after an earlier turn's child closed must not read as a report on that earlier work when the
   // latest turn itself delegated work.
