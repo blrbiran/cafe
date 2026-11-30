@@ -7193,10 +7193,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // `--order` / `/result?orderId=` describe that Order only; the Thread-scoped projection is for
     // list/detail of the latest turn.
     const projected = { taskStatus: projectTaskStatus(meta, this.localTaskChildren(threadId, orderId), false) };
-    const reports = this.store.readOrderEvents(meta.file, orderId).flatMap(({ event }) =>
+    const events = this.store.readOrderEvents(meta.file, orderId);
+    const replies = events.flatMap(({ event, at }) => {
+      const reply = orderReplyView(event);
+      return reply?.final
+        ? [{ agentId: reply.agentId, ...(this.registry.get(reply.agentId)?.address ? { address: this.registry.get(reply.agentId)!.address } : {}), text: reply.text, at, final: true as const, ...(reply.source ? { source: reply.source } : {}) }]
+        : [];
+    });
+    const reports = events.flatMap(({ event }) =>
       event.type === "order.reported" ? [{ agentId: event.agentId, text: event.text }] : [],
     );
-    return { taskStatus: projected.taskStatus, reports };
+    return { taskStatus: projected.taskStatus, finalReplyAt: meta.finalReplyAt ?? replies.at(-1)?.at, replies, reports };
   }
 
   async projectTaskMeta(meta: ThreadMeta, includeRemote = true): Promise<ThreadMeta> {

@@ -58,6 +58,11 @@ describe("result closure for a human front door (#197/#236)", () => {
       body: JSON.stringify({ text: "final result: done and reviewed" }),
     });
     expect((await ok.json()) as { reported?: boolean }).toMatchObject({ reported: true });
-    await waitFor(async () => (await detail(d.addr, created.threadId)).taskStatus === "done", 5000);
+    expect((await detail(d.addr, created.threadId)).taskStatus).toBe("done");
+    await expect(d.daemon.orderResult(created.threadId, created.orderId)).resolves.toMatchObject({
+      taskStatus: "done",
+      replies: [{ agentId: lead.rec.agentId, address: lead.rec.address, text: "delegated; will report" }],
+      reports: [{ text: "final result: done and reviewed" }],
+    });
   }, 25_000);
 });

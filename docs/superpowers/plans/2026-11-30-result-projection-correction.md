@@ -137,29 +137,29 @@ git commit -m "fix(daemon): backfill historical final replies"
 - Extends: `Daemon.orderResult(threadId, orderId)` and `GET /api/threads/:id/result?orderId=...` with that Order's final replies, while preserving `taskStatus` and `reports`.
 - Adds: `cafe thread <threadId> --order <orderId>`; JSON output includes `threadId`, `orderId`, `taskStatus`, `replies`, and `reports`.
 
-- [ ] **Step 1: Write failing CLI and API cases**
+- [x] **Step 1: Write failing CLI and API cases**
 
 Create a two-turn Thread with distinct final replies and task results. Assert `cafe thread <id> --order <firstOrderId> --json` returns only the first Order's reply and its exact task status, while the ordinary Thread view still represents the latest turn. Assert plain output labels the selected Order and its status.
 
-- [ ] **Step 2: Run focused tests and confirm failure**
+- [x] **Step 2: Run focused tests and confirm failure**
 
 Run: `npm test -- tests/cli.test.ts tests/result-closure.test.ts`
 Expected: the CLI rejects `--order` and the API response has no reply list.
 
-- [ ] **Step 3: Extend the exact-Order result payload**
+- [x] **Step 3: Extend the exact-Order result payload**
 
 In `orderResult`, read that Order's journal and return its final replies (`agentId`, resolved address when available, text, timestamp, optional source) alongside the existing exact `taskStatus` and reports. Do not use `ThreadMeta.replies` for an earlier Order.
 
-- [ ] **Step 4: Add `cafe thread --order` output**
+- [x] **Step 4: Add `cafe thread --order` output**
 
 Add the `--order <orderId>` option to the thread command. Reuse `/api/threads/:id/result`; print the exact Order's replies, reports, `finalReplyAt` when present, and task status. In `--json` mode return the stable shape defined above. Keep existing `--children`, pagination, download, and delete paths unchanged; reject mutually exclusive option combinations clearly.
 
-- [ ] **Step 5: Run focused CLI and result tests**
+- [x] **Step 5: Run focused CLI and result tests**
 
 Run: `npm test -- tests/cli.test.ts tests/result-closure.test.ts tests/result-exit.test.ts`
 Expected: all tests pass and historical Order output is independent of the latest turn.
 
-- [ ] **Step 6: Commit exact-Order CLI results**
+- [x] **Step 6: Commit exact-Order CLI results**
 
 ```bash
 git add packages/daemon/src/daemon.ts packages/cli/src/main.ts tests/cli.test.ts tests/result-closure.test.ts

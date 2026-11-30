@@ -1411,10 +1411,14 @@ program
   .option("--limit <n>", "events per page", Number)
   .option("--download <attachmentId>", "download this attachment")
   .option("--children", "include linked tasks and their latest results")
+  .option("--order <orderId>", "show this exact Order's replies and task result")
   .option("--out <dir>", "download directory", ".")
   .option("--rm", "delete this finished Thread (and its search index, sessions, artifacts)")
   .option("--heartbeat", "include old persisted heartbeat events (hidden by default)")
   .action(async (id: string, o) => {
+    if (o.order && (o.rm || o.download || o.children || o.before || o.limit !== undefined || o.heartbeat)) {
+      throw new Error("--order cannot be combined with --rm, --download, --children, --before, --limit, or --heartbeat");
+    }
     if (o.rm) {
       const res = await api<{ threadId: string; bytes: number }>(`/api/threads/${encodeURIComponent(id)}`, { method: "DELETE" });
       return out(`deleted thread ${res.threadId} (${res.bytes} bytes)`, res);
@@ -1438,6 +1442,33 @@ program
       writeFileSync(path, bytes);
       out(`downloaded ${path} (${bytes.length} bytes${sha ? `, sha256 ${sha}` : ""})`, { path, size: bytes.length, sha256: sha });
       return;
+    }
+    if (o.order) {
+      const result = await api<{
+        taskStatus?: ThreadMeta["taskStatus"];
+        finalReplyAt?: number;
+        replies?: Array<{ agentId: string; address?: string; text: string; at: number; final: true; source?: string }>;
+        reports?: Array<{ agentId: string; text: string }>;
+      }>(`/api/threads/${encodeURIComponent(id)}/result?orderId=${encodeURIComponent(o.order)}`);
+      const replies = result.replies ?? [];
+      const reports = result.reports ?? [];
+      const agents = new Map((await api<AgentRecord[]>("/api/agents")).map((agent) => [agent.agentId, agent]));
+      const taskStatus = result.taskStatus ?? null;
+      const lines = [
+        `Order ${o.order}`,
+        `task status: ${taskStatus ?? "none"}`,
+        ...(result.finalReplyAt !== undefined ? [`final reply: ${new Date(result.finalReplyAt).toISOString()}`] : []),
+        ...replies.flatMap((reply) => ["", `## ${reply.address ?? reply.agentId}`, reply.text]),
+        ...reports.flatMap((report) => ["", `## ${agents.get(report.agentId)?.address ?? report.agentId} (result report)`, report.text]),
+      ];
+      return out(lines.join("\n"), {
+        threadId: id,
+        orderId: o.order,
+        taskStatus,
+        ...(result.finalReplyAt !== undefined ? { finalReplyAt: result.finalReplyAt } : {}),
+        replies,
+        reports,
+      });
     }
     const query = new URLSearchParams();
     if (o.before) query.set("before", o.before);

@@ -160,6 +160,49 @@ describe("thread child results", () => {
     expect(JSON.parse(result.stdout)).toMatchObject({ status: "awaiting_report", orderStatus: "done", taskStatus: "awaiting_report" });
   });
 
+  it("shows exact historical replies and task status with cafe thread --order", async () => {
+    const d = await startDaemon("cli-thread-order", { mode: "root" });
+    cleanup.push(d.stop);
+    const worker = await barista(d.addr, identity("worker"));
+    cleanup.push(() => worker.client.close());
+    let leadClient = worker.client;
+    let turn = 0;
+    const lead = await barista(d.addr, identity("lead"), async (h) => {
+      if (turn++ === 0) {
+        const child = await leadClient.ask({ body: "Run the first-turn checks", to: "worker", parentThreadId: h.order.threadId, parentOrderId: h.order.orderId });
+        await untilClosed(leadClient, child.threadId, child.orderId);
+      }
+      await h.reply(h.order.turn === 1 ? "first turn answer" : "second turn answer");
+    });
+    leadClient = lead.client;
+    cleanup.push(() => lead.client.close());
+
+    const first = await d.daemon.createOrder({ kind: "order", body: "First question", to: "lead" });
+    await waitFor(() => d.daemon.thread(first.threadId)?.meta.status === "done");
+    const second = await d.daemon.createOrder({ kind: "order", body: "Follow-up", threadId: first.threadId, to: "lead" });
+    await waitFor(() => d.daemon.thread(second.threadId)?.meta.orderId === second.orderId && d.daemon.thread(second.threadId)?.meta.status === "done");
+
+    const exact = await cafeAsync(d.home, d.addr, "--json", "thread", first.threadId, "--order", first.orderId);
+    expect(exact.status, exact.stderr).toBe(0);
+    expect(JSON.parse(exact.stdout)).toMatchObject({
+      threadId: first.threadId,
+      orderId: first.orderId,
+      taskStatus: "done",
+      replies: [{ address: lead.rec.address, text: "first turn answer" }],
+      reports: [],
+    });
+    expect(exact.stdout).not.toContain("second turn answer");
+
+    const plain = await cafeAsync(d.home, d.addr, "thread", first.threadId, "--order", first.orderId);
+    expect(plain.status, plain.stderr).toBe(0);
+    expect(plain.stdout).toContain(`Order ${first.orderId}`);
+    expect(plain.stdout).toContain("task status: done");
+
+    const conflict = await cafeAsync(d.home, d.addr, "thread", first.threadId, "--order", first.orderId, "--children");
+    expect(conflict.status).toBe(1);
+    expect(conflict.stderr).toContain("--order cannot be combined");
+  }, 25_000);
+
   it("accepts the documented thread show command and pages truncated history", async () => {
     const d = await startDaemon("cli-history", { mode: "root" });
     cleanup.push(d.stop);
