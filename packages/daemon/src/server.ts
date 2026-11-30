@@ -818,16 +818,23 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     const status = parseStatus(url.searchParams.get("status"));
     const before = parseBefore(url.searchParams.get("before"));
     const beforeId = url.searchParams.get("beforeId") ?? undefined;
-    if (beforeId !== undefined && (before === undefined || !/^[a-zA-Z0-9_.-]{1,128}$/.test(beforeId))) {
-      throw new RpcError("bad_request", "beforeId requires a timestamp and a valid Thread ID");
-    }
     const channel = url.searchParams.get("channel");
     const parent = url.searchParams.get("parent");
+    if (!parent && beforeId !== undefined && (before === undefined || !/^[a-zA-Z0-9_.-]{1,128}$/.test(beforeId))) {
+      // Feed paging pairs the timestamp with the id; a child page uses `beforeId` alone (#134).
+      throw new RpcError("bad_request", "beforeId requires a timestamp and a valid Thread ID");
+    }
     // v4-13 (#112): the clarification/assignment sub-Threads of one Thread.
     if (parent) {
-      const view = await daemon.childView(parent, limit);
+      // #134: a child page takes `beforeId` (the previous page's `nextCursor`) and reports
+      // `hasMore`/`nextCursor`, so more than one page of children is reachable.
+      const childBefore = url.searchParams.get("beforeId") ?? undefined;
+      if (childBefore !== undefined && !/^[a-zA-Z0-9_.-]{1,128}$/.test(childBefore)) throw new RpcError("bad_request", "beforeId must be a Thread ID");
+      const view = await daemon.childView(parent, limit, childBefore);
       const children = view.children.filter((r) => (!status || r.status === status) && (!channel || (r.channel ?? "default") === channel));
-      return send(res, 200, url.searchParams.get("view") === "1" ? { children, partial: view.partial } : children);
+      return send(res, 200, url.searchParams.get("view") === "1"
+        ? { children, partial: view.partial, hasMore: view.partial, ...(view.nextCursor ? { nextCursor: view.nextCursor } : {}) }
+        : children);
     }
     const rows = channel ? daemon.store.listThreadsIn(channel, limit, status, before, beforeId) : daemon.store.listThreads(limit, status, before, beforeId);
     return send(res, 200, await daemon.projectTaskMetas(rows));

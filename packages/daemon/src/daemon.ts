@@ -6045,9 +6045,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     });
     peer.on(Methods.threadEvent, (env: ThreadEnvelope) => this.recordEvent(env, { from: peer }));
     peer.on("agent/kick", (x: { agentId: string }) => this.kick(x.agentId));
-    peer.on("thread/children", (p: { threadId: string; limit: number }) => {
+    peer.on("thread/children", (p: { threadId: string; limit: number; beforeId?: string }) => {
       if (typeof p.threadId !== "string") throw new RpcError("bad_request", "threadId is required");
-      return this.localChildren(p.threadId, Math.max(1, Math.min(201, Number(p.limit) || 200)))
+      const beforeId = typeof p.beforeId === "string" && /^[a-zA-Z0-9_.-]{1,128}$/.test(p.beforeId) ? p.beforeId : undefined;
+      return this.localChildren(p.threadId, Math.max(1, Math.min(201, Number(p.limit) || 200)), beforeId)
         .filter((child) => this.linkedParent(child)?.from.host === host);
     });
     peer.on(Methods.threadTaskStatuses, async (p: { parents?: unknown }) => {
@@ -7177,8 +7178,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
   }
 
-  private localChildren(threadId: string, limit: number): ThreadMeta[] {
-    return this.store.listThreadsByParent(threadId, limit).map((meta) => this.summaryMeta(this.metas.get(meta.threadId) ?? meta));
+  private localChildren(threadId: string, limit: number, beforeId?: string): ThreadMeta[] {
+    return this.store.listThreadsByParent(threadId, limit, beforeId).map((meta) => this.summaryMeta(this.metas.get(meta.threadId) ?? meta));
   }
 
   private localTaskChildren(threadId: string, orderId: string, limit = 10_001): ThreadMeta[] {
@@ -7206,24 +7207,35 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     };
   }
 
-  async childView(threadId: string, limit: number): Promise<{ children: ThreadMeta[]; partial: boolean }> {
+  /**
+   * #134: children page with an explicit `(createdAt, threadId)` cursor so same-millisecond
+   * children are not skipped across a page boundary, and `nextCursor` lets a client reach past the
+   * first page instead of reading `partial: true` with no next step.
+   */
+  async childView(threadId: string, limit: number, beforeId?: string): Promise<{ children: ThreadMeta[]; partial: boolean; nextCursor?: string }> {
     const pageLimit = Math.max(1, Math.min(limit, 200));
-    const localPage = this.localChildren(threadId, pageLimit + 1);
+    const localPage = this.localChildren(threadId, pageLimit + 1, beforeId);
     const localPartial = localPage.length > pageLimit;
     const local = localPage.slice(0, pageLimit);
-    if (this.isRoot) return { children: local, partial: localPartial };
+    // `all` is the probe page (limit + 1) so `hasMore` is truthful; only `pageLimit` rows go out.
+    const pageOf = (all: ThreadMeta[], partial: boolean) => ({
+      children: all.slice(0, pageLimit),
+      partial: partial || all.length > pageLimit,
+      ...(all.length > pageLimit ? { nextCursor: all[pageLimit - 1]!.threadId } : {}),
+    });
+    if (this.isRoot) return pageOf(localPage, localPartial);
     const parent = this.metas.get(threadId) ?? this.store.getThread(threadId);
     if (parent?.from.host !== this.host || !this.rootOnline || !this.rootSupports("team-child-view")) {
-      return { children: local, partial: true };
+      return { children: local, partial: true, ...(local.length ? { nextCursor: local[local.length - 1]!.threadId } : {}) };
     }
     try {
-      const remote = await this.uplink!.request<ThreadMeta[]>("thread/children", { threadId, limit: pageLimit + 1 }, 2000);
+      const remote = await this.uplink!.request<ThreadMeta[]>("thread/children", { threadId, limit: pageLimit + 1, ...(beforeId ? { beforeId } : {}) }, 2000);
       const byId = new Map(localPage.map((child) => [child.threadId, child]));
       for (const child of remote) if (child.from.host !== this.host || !byId.has(child.threadId)) byId.set(child.threadId, child);
-      const all = [...byId.values()].sort((a, b) => b.createdAt - a.createdAt);
-      return { children: all.slice(0, pageLimit), partial: localPartial || all.length > pageLimit };
+      const all = [...byId.values()].sort((a, b) => b.createdAt - a.createdAt || (a.threadId < b.threadId ? 1 : -1));
+      return pageOf(all, localPartial || all.length > pageLimit);
     } catch {
-      return { children: local, partial: true };
+      return { children: local, partial: true, ...(local.length ? { nextCursor: local[local.length - 1]!.threadId } : {}) };
     }
   }
 

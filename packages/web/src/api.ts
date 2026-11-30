@@ -228,9 +228,10 @@ export const api = {
     const q = qs.toString();
     return call<ThreadDetail>("GET", `/api/threads/${encodeURIComponent(id)}${q ? `?${q}` : ""}`);
   },
-  /** Clarification/assignment sub-Threads of one Thread (v4-13, #112). */
-  children: async (parentThreadId: string) => {
-    const result = await call<ThreadMeta[] | { children: ThreadMeta[]; partial: boolean }>("GET", `/api/threads?parent=${encodeURIComponent(parentThreadId)}&limit=200&view=1`);
+  /** Clarification/assignment sub-Threads of one Thread (v4-13, #112); #134 pages by cursor. */
+  children: async (parentThreadId: string, beforeId?: string) => {
+    const cursor = beforeId ? `&beforeId=${encodeURIComponent(beforeId)}` : "";
+    const result = await call<ThreadMeta[] | { children: ThreadMeta[]; partial: boolean; hasMore?: boolean; nextCursor?: string }>("GET", `/api/threads?parent=${encodeURIComponent(parentThreadId)}&limit=200&view=1${cursor}`);
     return Array.isArray(result) ? { children: result, partial: false } : result;
   },
   /** New question, or a follow-up when `threadId` is set (rejects with `thread_busy` while a turn is open). */

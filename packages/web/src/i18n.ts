@@ -22,6 +22,7 @@ const zh = {
   navResize: "拖动调整侧栏宽度",
   navResizeReset: "双击恢复默认宽度（或用方向键调整）",
   loading: "加载中…",
+  loadMoreLinked: "加载更多相关任务",
 
   feedTitle: "问答",
   feedSub: "发到网络上的每个问题，谁在处理、谁回答了、答了什么。",
@@ -510,6 +511,7 @@ const en: Dict = {
   navResize: "Drag to resize the sidebar",
   navResizeReset: "Double-click to restore the default width (or use the arrow keys)",
   loading: "Loading…",
+  loadMoreLinked: "Load more linked tasks",
 
   feedTitle: "Conversations",
   feedSub: "Every question sent on the network: who is on it, who answered, and what they said.",

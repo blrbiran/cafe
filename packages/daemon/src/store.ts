@@ -1195,11 +1195,25 @@ export class Store {
     return rows.map(({ meta }) => threadMeta(meta));
   }
 
-  /** Clarification/assignment sub-Threads of one Thread, newest first (v4-13, #112). */
-  listThreadsByParent(parentThreadId: string, limit = 200): ThreadMeta[] {
+  /**
+   * Clarification/assignment sub-Threads of one Thread, newest first (v4-13, #112).
+   * #134: an explicit `(created_at, thread_id)` cursor, so same-millisecond children are not
+   * skipped at a page boundary; `limit + 1` lets the caller detect `hasMore`.
+   */
+  listThreadsByParent(parentThreadId: string, limit = 200, beforeId?: string): ThreadMeta[] {
     const n = Number.isInteger(limit) && limit >= 0 ? Math.min(limit, 10_000) : 200;
-    const rows = this.db.prepare("SELECT meta FROM threads WHERE parent_thread_id = ? ORDER BY created_at DESC LIMIT ?").all(parentThreadId, n) as { meta: string }[];
+    const rows = (beforeId === undefined
+      ? this.db.prepare("SELECT meta, created_at, thread_id FROM threads WHERE parent_thread_id = ? ORDER BY created_at DESC, thread_id DESC LIMIT ?")
+        .all(parentThreadId, n)
+      : this.db.prepare("SELECT meta, created_at, thread_id FROM threads WHERE parent_thread_id = ? AND (created_at, thread_id) < (?, ?) ORDER BY created_at DESC, thread_id DESC LIMIT ?")
+        .all(parentThreadId, this.threadCreatedAt(parentThreadId, beforeId), beforeId, n)) as { meta: string }[];
     return rows.map((r) => threadMeta(r.meta));
+  }
+
+  /** The created_at of a Thread, for a `(created_at, thread_id)` cursor. */
+  private threadCreatedAt(parentThreadId: string, threadId: string): number {
+    const row = this.db.prepare("SELECT created_at FROM threads WHERE parent_thread_id = ? AND thread_id = ?").get(parentThreadId, threadId) as { created_at: number } | undefined;
+    return row?.created_at ?? Number.MAX_SAFE_INTEGER;
   }
 
   /** Children of one exact parent Order, newest first; limit+1 lets callers detect truncation. */

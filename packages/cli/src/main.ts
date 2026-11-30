@@ -1418,6 +1418,7 @@ program
   .option("--limit <n>", "events per page", Number)
   .option("--download <attachmentId>", "download this attachment")
   .option("--children", "include linked tasks and their latest results")
+  .option("--children-cursor <threadId>", "with --children: fetch the next page of linked tasks")
   .option("--order <orderId>", "show this exact Order's replies and task result")
   .option("--out <dir>", "download directory", ".")
   .option("--rm", "delete this finished Thread (and its search index, sessions, artifacts)")
@@ -1488,8 +1489,16 @@ program
     const targets = t.meta.targetStates?.length
       ? `targets: ${t.meta.targetStates.map((s) => `${agents.get(s.agentId)?.address ?? s.agentId} ${s.state}`).join(", ")}`
       : undefined;
-    const children = o.children
-      ? (await api<ThreadMeta[]>(`/api/threads?parent=${encodeURIComponent(id)}`)).filter((child) => child.parentThreadId === id)
+    const childPage = o.children || o.childrenCursor
+      ? await api<ThreadMeta[] | { children: ThreadMeta[]; hasMore?: boolean; nextCursor?: string }>(
+        `/api/threads?parent=${encodeURIComponent(id)}&limit=200&view=1${o.childrenCursor ? `&beforeId=${encodeURIComponent(o.childrenCursor)}` : ""}`,
+      ).catch(() => [] as ThreadMeta[])
+      : undefined;
+    // #134: older daemons return a plain array; a cursor is only offered when the daemon reports one.
+    const childList = Array.isArray(childPage) ? childPage : childPage?.children ?? [];
+    const childCursor = Array.isArray(childPage) ? undefined : childPage?.hasMore ? childPage.nextCursor : undefined;
+    const children = childPage
+      ? childList.filter((child) => child.parentThreadId === id)
       : undefined;
     const childView = children ? await api<{ isRoot?: boolean }>("/api/health").catch(() => undefined) : undefined;
     const lines = [
@@ -1506,7 +1515,7 @@ program
           : `  ${child.threadId} [${child.status}] ${child.summary}`,
         ...(child.clarification && child.turns === 1 ? [`    cafe answer ${id} ${child.threadId} '<answer>'`] : []),
         ...child.replies.map((reply) => `    ${agents.get(reply.agentId)?.address ?? reply.agentId}: ${reply.text}`),
-      ]) : ["  (none)"])] : []),
+      ]) : ["  (none)"]), ...(childCursor ? [`  More linked tasks exist. Run:\n    cafe thread ${id} --children --children-cursor ${childCursor}`] : [])] : []),
     ];
     out(lines.join("\n"), children ? { ...t, children } : t);
   });

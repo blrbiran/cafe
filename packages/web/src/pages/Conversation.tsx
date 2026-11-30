@@ -141,7 +141,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
   const connected = useStore((s) => s.connected);
   const rootOnline = useStore((s) => s.rootOnline);
   const childActivity = useStore((s) => s.linkedActivity);
-  const [childView, setChildView] = useState<{ threadId: string; children: ThreadMeta[]; partial: boolean }>();
+  const [childView, setChildView] = useState<{ threadId: string; children: ThreadMeta[]; partial: boolean; hasMore?: boolean; nextCursor?: string; loadingMore?: boolean }>();
   useEffect(() => {
     let alive = true;
     const timer = setTimeout(() => {
@@ -154,7 +154,8 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
             const seen = known.get(child.threadId);
             if (!seen || (child.lastActivityAt ?? 0) >= (seen.lastActivityAt ?? 0)) known.set(child.threadId, child);
           }
-          return { threadId, partial: true, children: [...known.values()] };
+          // A newer page replaces the older cursor; keep paging available while either says `hasMore`.
+          return { threadId, partial: true, children: [...known.values()], hasMore: view.hasMore ?? view.partial, ...(view.nextCursor ? { nextCursor: view.nextCursor } : previous?.nextCursor ? { nextCursor: previous.nextCursor } : {}) };
         });
       }).catch(() => {
         if (alive) setChildView((previous) => previous?.threadId === threadId
@@ -168,6 +169,20 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
     };
   }, [threadId, connected, rootOnline, childActivity]);
   const children = useMemo(() => childView?.threadId === threadId ? childView.children.filter((t) => t.parentThreadId === threadId) : [], [childView, threadId]);
+  // #134: more than one page of linked tasks is now reachable instead of a silent truncation.
+  const loadMoreChildren = () => {
+    const cursor = childView?.nextCursor;
+    if (!cursor || childView.loadingMore) return;
+    setChildView((previous) => (previous ? { ...previous, loadingMore: true } : previous));
+    void api.children(threadId, cursor).then((view) => {
+      setChildView((previous) => {
+        if (previous?.threadId !== threadId) return previous;
+        const known = new Map(previous.children.map((child) => [child.threadId, child]));
+        for (const child of view.children) known.set(child.threadId, child);
+        return { ...previous, children: [...known.values()], partial: view.partial, hasMore: view.hasMore ?? view.partial, nextCursor: view.nextCursor, loadingMore: false };
+      });
+    }).catch(() => setChildView((previous) => (previous ? { ...previous, loadingMore: false } : previous)));
+  };
   const linkedTasks = children.filter((child) => !child.clarification);
   const clarificationThreads = children.filter((child) => child.clarification);
 
@@ -343,6 +358,11 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
         );
       })}
       <LinkedTasks children={linkedTasks.filter((child) => !turns.some((turn) => turn.orderId === child.parentOrderId))} meta={meta} agents={agents} />
+      {childView?.hasMore && linkedTasks.length > 0 && (
+        <button type="button" className="btn-sm self-start" disabled={childView.loadingMore} onClick={loadMoreChildren}>
+          {childView.loadingMore ? t.loading : t.loadMoreLinked}
+        </button>
+      )}
       {meta.targetStates?.length ? (
         <div className="card flex flex-col gap-2 px-5 py-4">
           <div className="cap">{t.latestTargets}</div>
