@@ -2301,9 +2301,13 @@ team
       ...(m.registeredAt ? { registeredAt: m.registeredAt } : {}),
     }));
     // #200: show when each member's process registered, so a terminal started before the last
-    // extension/CLI change is visible instead of guessed from behaviour.
+    // extension/CLI change is visible instead of guessed from behaviour. A member that started
+    // before the extension file's mtime is running an older tool surface — label it stale.
+    const extFresh = extensionFreshness(defaultExtensionPath());
+    const stale = (at?: number) => extFresh?.mtime && at !== undefined && at < extFresh.mtime;
     const started = (at?: number) => (at ? ` since ${time(at)}` : "");
-    const lines = rows.map((r: any) => `${r.status.padEnd(8)} ${r.member.padEnd(16)} ${r.duty.padEnd(14)} ${r.mode.padEnd(8)} ${r.address}${r.mode === "tui" ? " (permissions managed by terminal)" : ""}${r.observer ? " (observer)" : ""}${r.currentThread ? `  thread ${r.currentThread}` : ""}${r.status !== "offline" ? started(r.registeredAt) : ""}`);
+    const staleNote = (r: any) => (r.status !== "offline" && stale(r.registeredAt) ? " [stale extension: restart this terminal]" : "");
+    const lines = rows.map((r: any) => `${r.status.padEnd(8)} ${r.member.padEnd(16)} ${r.duty.padEnd(14)} ${r.mode.padEnd(8)} ${r.address}${r.mode === "tui" ? " (permissions managed by terminal)" : ""}${r.observer ? " (observer)" : ""}${r.currentThread ? `  thread ${r.currentThread}` : ""}${r.status !== "offline" ? started(r.registeredAt) : ""}${staleNote(r)}`);
     out(
       [
         heading(t),
