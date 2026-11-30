@@ -61,6 +61,7 @@ export const TeamMember = z.object({
   dir: z.string().min(1, "member directory path must not be empty").refine((value) => !value.includes("\0"), "member directory path must not contain NUL").refine((value) => !value.startsWith("/") && !value.startsWith("\\") && !/^[a-zA-Z]:[\\\\/]/.test(value), "member directory path must be relative to the roster root").default("."),
   channels: z.array(ChannelName).optional(),
   observer: z.boolean().optional(),
+  /** Deprecated (#170): rejected by validateTeam; kept in the schema so the error can name it. */
   collect: z.enum(["any", "all"]).optional(),
   agent: z.string().optional(),
   bin: z.string().optional(),

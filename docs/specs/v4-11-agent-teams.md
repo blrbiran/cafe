@@ -81,7 +81,6 @@ team:
       description: runs end-to-end tests and reports failures
       mode: headless
       dir: .
-      collect: all
     - name: watch
       duty: monitor
       observer: true
@@ -95,7 +94,7 @@ Protocol (`packages/protocol/src/index.ts`) gains:
 TeamMember = {
   name, duty?, description? = "", tags? = [], scope? = [],
   mode? = "headless" | "tui", dir? = ".",
-  channels?, observer? = false, collect? = "any" | "all",
+  channels?, observer? = false,
   agent? | bin? | access?,   // headless launch, same values as `cafe barista start`
 }
 TeamSpec = { name?, channel?, agent?, members: TeamMember[] }
