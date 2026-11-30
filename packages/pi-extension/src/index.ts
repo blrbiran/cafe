@@ -277,6 +277,12 @@ export default function cafe(pi: ExtensionAPI) {
     pending?: string[];
     /** Event type of the last buffered reply, used only for the message details. */
     lastEvent?: string;
+    /**
+     * #152: a batch of interim replies is progress, not a conclusion. It is still shown, but it must
+     * not wake a model turn — an interim is the cheapest thing to batch and the most expensive to
+     * wake for. A final reply or a decline in the batch clears this.
+     */
+    interimOnly?: boolean;
     timer?: ReturnType<typeof setTimeout>;
   };
   const asked = new Map<string, Asked>();
@@ -376,6 +382,7 @@ export default function cafe(pi: ExtensionAPI) {
       if (entry.timer) clearTimeout(entry.timer);
       entry.timer = undefined;
       entry.pending = [];
+      entry.interimOnly = undefined;
       asked.delete(env.threadId);
       return;
     }
@@ -384,6 +391,7 @@ export default function cafe(pi: ExtensionAPI) {
       entry.timer = undefined;
       const pending = entry.pending ?? [];
       entry.pending = [];
+      entry.interimOnly = undefined;
       sendReply(env.threadId, env.orderId, [...pending, ...(text ? [text] : [])], pending.length > 0, env.event.type);
       asked.delete(env.threadId);
       return;
@@ -395,11 +403,16 @@ export default function cafe(pi: ExtensionAPI) {
     const pending = entry.pending ?? [];
     entry.pending = [...pending, text];
     entry.lastEvent = env.event.type;
+    const conclusion = env.event.type === "order.declined" || orderReplyView(env.event)?.final === true;
+    // A batch stays "interim only" while every item in it is an interim; one conclusion clears it.
+    entry.interimOnly = entry.interimOnly === false ? false : !conclusion;
     entry.timer = setTimeout(() => {
       entry.timer = undefined;
       const parts = entry.pending ?? [];
+      const interimOnly = entry.interimOnly === true;
       entry.pending = [];
-      sendReply(env.threadId, entry.orderId, parts, true, entry.lastEvent ?? "order.replied");
+      entry.interimOnly = undefined;
+      sendReply(env.threadId, entry.orderId, parts, !interimOnly, entry.lastEvent ?? "order.replied");
     }, REPLY_COALESCE_MS);
   }
 

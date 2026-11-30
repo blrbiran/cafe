@@ -437,7 +437,12 @@ directory, and not a plain `cafe barista start` in the same dir.
   - If the Root is offline, a child assembles a local digest and sets
     `partial: true` (honest boundary: it sees only its own Threads).
   - The extension turns one digest into one summarized message; it does not
-    trigger a turn per Order or per reply.
+    trigger a turn per Order or per reply. Ordinary digests are displayed
+    **without** waking a model turn (#172): an observer stays passive until an
+    explicit Order or a grouped failure observation wakes it, so observation cost
+    is bounded by failures, not by channel activity. Interim replies on an asked
+    Order are buffered and shown without waking a turn too (#152); a final reply
+    or a decline wakes one turn for the batch.
 - **Pull for detail.** `GET /api/channels/:channel/threads?after=<ms>&before=<ms>&limit=`
   and the existing Thread endpoints; CLI `cafe channel threads <name> --after`.
   Threads are ordered by `lastActivityAt` descending; `after` is exclusive

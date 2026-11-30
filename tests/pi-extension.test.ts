@@ -360,13 +360,30 @@ describe("pi extension", () => {
     await pi.tools.get("cafe_ask").execute("b4", { body: "quick check", broadcast: true });
     await waitFor(() => interim.length === 2);
     await Promise.all(interim.map((reply) => reply()));
-    await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-reply" && s.options.triggerTurn));
+    await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-reply"));
     // Let the coalescing window, the close, and any late reply settle.
     await new Promise((resolve) => setTimeout(resolve, 1000));
+    // #152: an interim-only batch is progress, not a conclusion — every interim is shown without
+    // waking a turn, whether one window caught both or each got its own.
+    const wakes = pi.sent.filter((s) => s.message.customType === "cafe-reply" && s.options.triggerTurn);
+    expect(wakes).toHaveLength(0);
+    const shared = pi.sent.filter((s) => s.message.customType === "cafe-reply" && !s.options.triggerTurn);
+    expect(shared.length).toBeGreaterThanOrEqual(1);
+    expect(shared.map((s) => s.message.content).join("\n")).toContain("alpha working");
+    expect(shared.map((s) => s.message.content).join("\n")).toContain("beta working");
+  });
+
+  it("does not wake a model turn when a final reply is the only result (#152)", async () => {
+    const { pi, root } = await setup();
+    const agent = await barista(root.addr, identity("alpha"), async (h) => { await h.ack(); await h.reply("ALPHA-DONE"); });
+    cleanup.push(() => agent.client.close());
+    await pi.tools.get("cafe_ask").execute("bfin", { body: "quick check", to: "alpha" });
+    await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-reply"));
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    // A final reply is a conclusion: it wakes exactly one turn for the batch, not one per reply.
     const wakes = pi.sent.filter((s) => s.message.customType === "cafe-reply" && s.options.triggerTurn);
     expect(wakes).toHaveLength(1);
-    expect(wakes[0]?.message.content).toContain("alpha working");
-    expect(wakes[0]?.message.content).toContain("beta working");
+    expect(wakes[0]?.message.content).toContain("ALPHA-DONE");
   });
 
   // #152 (prototype section F): a burst of final replies must share the coalescing window too, so
