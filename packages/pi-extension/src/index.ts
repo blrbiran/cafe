@@ -141,6 +141,7 @@ export function orderPrompt(order: Order, self?: AgentRecord, attachments?: Arra
     ...head,
     ...relay,
     ...(order.parentContext && order.parentThreadId ? [`Parent task (${order.parentThreadId}):\n${order.parentContext}`, ""] : []),
+    ...(order.rootContext && order.rootContext !== order.parentContext ? [`Original task this chain belongs to:\n${order.rootContext}`, ""] : []),
     ...(order.clarificationRecipient ? [`This is the person's answer to your clarification. Continue the original work. If its Order already closed, use cafe_reply with reportThreadId=${order.parentThreadId} and reportOrderId=${order.parentOrderId} to send the result.`, ""] : []),
     order.body,
     ...(attachments?.length ? ["", "Attachments on this machine:", ...attachments.map((a) => `- ${a.name} (${a.mime}, ${a.size} bytes)${a.path ? `: ${a.path}` : ""}`)] : []),

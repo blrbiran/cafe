@@ -3210,6 +3210,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         ? summarize(effectiveParent.body, 639)
         : this.deliveredParentBodies.get(`${effectiveParent.orderId}:${from.id}`)
       : undefined;
+    // #187: keep the top task of an authorized chain visible at the second hop. The value is what the
+    // escalating Agent was itself shown (its parent's rootContext/parentContext, or its own body when
+    // that parent was the top), so no Order text is forwarded to someone who never received it.
+    const rootContext = effectiveParent && p.escalate
+      ? effectiveParent.rootContext ?? effectiveParent.parentContext ??
+        (effectiveParent.from.id === from.id || this.deliveredParentBodies.has(`${effectiveParent.orderId}:${from.id}`) ? summarize(effectiveParent.body, 639) : undefined)
+      : undefined;
     if (depth > MAX_ORDER_DEPTH) throw new RpcError("too_deep", `order depth ${depth} exceeds ${MAX_ORDER_DEPTH}`);
 
     const threadId = p.escalate ? ulid() : prior?.threadId ?? ulid();
@@ -3252,6 +3259,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       ...(attachments?.length ? { attachments } : {}),
       parentOrderId: effectiveParentOrderId,
       ...(parentContext ? { parentContext } : {}),
+      ...(rootContext ? { rootContext } : {}),
       ...(parentOwnerVerified ? { parentOwnerVerified: true as const } : {}),
       ...(p.escalate ? { parentThreadId: effectiveParentThreadId ?? parent?.threadId, escalate: true } : effectiveParentThreadId ? { parentThreadId: effectiveParentThreadId } : {}),
       chain: [...(effectiveParent?.chain ?? []), ...(effectiveParent ? [effectiveParent.from.id] : [])],

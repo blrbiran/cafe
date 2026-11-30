@@ -434,6 +434,11 @@ export const Order = z.object({
   parentThreadId: z.string().optional(),
   /** Short excerpt of the parent task, derived by the sending daemon for a known participant. */
   parentContext: z.string().max(640).optional(),
+  /**
+   * #187: the task at the top of a multi-hop escalation chain, so the second receiver is not left
+   * with only the previous hop's question. Bounded and only carried along an authorized chain.
+   */
+  rootContext: z.string().max(640).optional(),
   /** The issuing daemon verified the original human parent's owner credential for this link. */
   parentOwnerVerified: z.literal(true).optional(),
   /** One-use owner-authored attestation for a human answer in a clarification Thread. */
