@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -229,6 +229,19 @@ if (process.env.CAFE_PROBE_OUT) {
     await waitForWorker(sup, dir, "running");
     expect(sup.list()[0]!.probeCode).toBeUndefined();
     await sup.shutdown();
+  });
+
+  it("refuses a probe HOME planted as a symlink", async () => {
+    const home = join(root, "symlink-home");
+    const realProfile = join(root, "symlink-real-profile");
+    mkdirSync(realProfile, { recursive: true });
+    mkdirSync(home, { recursive: true });
+    symlinkSync(realProfile, join(home, "runtime-probe-home"));
+    const extension = join(root, "symlink-ext.mjs");
+    writeFileSync(extension, "export default () => {};");
+    const result = await probeReadonlyRuntime(compliantRuntime("symlink-pi", "pi"), "pi", extension, { home, probeScript: PROBE, deadlineMs: 4000 });
+    expect(result.supported).toBe(false);
+    expect(result.reason).toMatch(/symlink/i);
   });
 
   it("fails a read-only worker whose extra args widen the tool surface", async () => {
