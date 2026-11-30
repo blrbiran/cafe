@@ -742,19 +742,20 @@ export function projectThreadTaskStatus(parent: ThreadMeta, children: ThreadMeta
   const linked = children.filter((child) => child.parentThreadId === parent.threadId && (!child.clarification || child.turns > 1));
   const open = linked.some((child) => child.status === "routing" || child.status === "delivering" || child.status === "working");
   if (open) return "working";
-  if (!linked.length) return undefined;
   if (partial) return "unknown";
+  if (!linked.length) return undefined;
   if (parent.status === "failed" || parent.status === "cancelled") return parent.status;
   if (parent.status !== "done") return "working";
-  // #237/#219: `finalReplyAt` belongs to the LATEST turn, so its timestamp rule may only look at
-  // that turn's own children. An unrelated follow-up answered after an earlier turn's child closed
-  // must not read as a report on that earlier work (review finding). An explicit `order.reported`
-  // still counts thread-wide, and `linked` still decides that a report is owed at all.
+  // `finalReplyAt` belongs to the LATEST turn, so the timestamp rule only considers that turn's
+  // children. A completed follow-up with no child work of its own closes the Thread projection;
+  // an unanswered follow-up keeps the earlier unreported work visible.
   const latestTurn = linked.filter((child) => child.parentOrderId === parent.orderId);
   if (taskReported(parent, latestTurn, partial)) return "done";
   const humanParent = parent.origin !== "agent" && parent.from.id.startsWith("cli:");
-  const agentCreatedWork = linked.some((child) => child.origin === "agent" || !child.from.id.startsWith("cli:"));
-  return humanParent && agentCreatedWork ? "awaiting_report" : "done";
+  const isAgentCreatedWork = (child: ThreadMeta) => child.origin === "agent" || !child.from.id.startsWith("cli:");
+  const latestAgentCreatedWork = latestTurn.some(isAgentCreatedWork);
+  const earlierUnreportedWork = parent.finalReplyAt === undefined && linked.some((child) => child.parentOrderId !== parent.orderId && isAgentCreatedWork(child));
+  return humanParent && (latestAgentCreatedWork || earlierUnreportedWork) ? "awaiting_report" : "done";
 }
 
 /** A channel digest for an observer (v4-11): one summary, not an Order. */

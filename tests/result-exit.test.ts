@@ -54,14 +54,34 @@ describe("a follow-up keeps the task view (#219)", () => {
     expect(projectThreadTaskStatus(parent({ finalReplyAt: 200 }), [])).toBeUndefined();
   });
 
+  it("marks a final-answer follow-up done when its earlier work is already closed", () => {
+    const followUp = parent({ orderId: "turn-2", finalReplyAt: 200 });
+    const earlierChild = child({ parentOrderId: "turn-1", closedAt: 100 });
+    expect(projectThreadTaskStatus(followUp, [earlierChild])).toBe("done");
+  });
+
+  it("keeps an unanswered follow-up awaiting when earlier work still needs a report", () => {
+    const followUp = parent({ orderId: "turn-2" });
+    const earlierChild = child({ parentOrderId: "turn-1", closedAt: 100 });
+    expect(projectThreadTaskStatus(followUp, [earlierChild])).toBe("awaiting_report");
+  });
+
+  it("does not report a partial child page with no visible children as empty work", () => {
+    expect(projectThreadTaskStatus(parent({ finalReplyAt: 200 }), [], true)).toBe("unknown");
+  });
+
   // Review finding: `finalReplyAt` belongs to the LATEST turn, so an unrelated follow-up answered
-  // after an earlier turn's child closed must not read as a report on that earlier work.
-  it("does not treat a later unrelated answer as a report on an earlier child", () => {
-    // A distinct latest-turn Order with its own child, so the earlier child is genuinely a prior turn.
-    const p = { ...parent({ orderId: "turn-2", finalReplyAt: 200 }) };
+  // after an earlier turn's child closed must not read as a report on that earlier work when the
+  // latest turn itself delegated work.
+  it("keeps awaiting_report when the latest turn's own child closed after its answer", () => {
+    const p = { ...parent({ orderId: "turn-2", finalReplyAt: 120 }) };
     const latestChild = child({ threadId: "c2", orderId: "c2", parentOrderId: "turn-2", closedAt: 150 });
-    expect(projectThreadTaskStatus(p, [child({ parentOrderId: "turn-1", closedAt: 100 }), latestChild])).toBe("done");
-    // Without the latest turn's own child, the earlier child must not inherit the later answer.
-    expect(projectThreadTaskStatus(p, [child({ parentOrderId: "turn-1", closedAt: 100 })])).toBe("awaiting_report");
+    expect(projectThreadTaskStatus(p, [child({ parentOrderId: "turn-1", closedAt: 100 }), latestChild])).toBe("awaiting_report");
+  });
+
+  it("does not change exact-order projection behavior for an unrelated turn", () => {
+    const latest = parent({ orderId: "turn-2", finalReplyAt: 200 });
+    const earlierChild = child({ parentOrderId: "turn-1", closedAt: 100 });
+    expect(projectTaskStatus(latest, [earlierChild])).toBeUndefined();
   });
 });
