@@ -3831,7 +3831,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
                 .map((r) => r.address)
                 .join(", ")}`
             : "";
-        return { targets: [], mode: "unicast", reason: `duty ${parsed.name}${names}`, router: "explicit", candidates: [], failure: duty.failure };
+        // #192: say why nobody answered, so "duty developer" alone is not mistaken for "unknown target".
+        const why = duty.failure === "no_online_barista" ? `: nobody holding ${parsed.name} is online` : "";
+        return { targets: [], mode: "unicast", reason: `duty ${parsed.name}${names}${why}`, router: "explicit", candidates: [], failure: duty.failure };
       }
       // Neither an agent, a team, nor a duty: keep the v4-11 diagnostic.
       return { targets: [], mode: "unicast", reason: `unknown target ${order.to}`, router: "explicit", candidates: [], failure: "unknown_team" };
