@@ -221,6 +221,18 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
     run tests but also write); (c) a "run tests only" tool (new surface). Agent's recommendation: (a).
   - #128 criterion 1 (mon writes a reproducible anomaly into its ledger) did not get exercised: nothing
     went wrong in these runs. A deliberate anomaly scenario is a separate paid run.
+- **Next session — start here.** (1) Ask the owner for the push and for a decision on the read-only
+  reviewer (a/b/c above); (2) if (a), add the "paste raw test output" line to the developer/reviewer
+  playbook in `packages/protocol/src/index.ts` (`renderTeamPlaybook`) with a test; (3) a paid #128 run
+  needs a deliberately reproducible anomaly (ask first); (4) remaining open ledger items needing code are
+  none — the rest are owner decisions (#73) or deferrals. Scratch helpers this round lived in `output/`
+  (git-ignored: `r47-seed.ts` scratch daemon with Threads, `r47-stale-daemon.ts`); Python Playwright works
+  with `executable_path` = the installed `chromium_headless_shell-1234`.
+- **Suggested skills for the next agent:** `superpowers:using-superpowers` (session start),
+  `superpowers:brainstorming` before any new behaviour (e.g. the reviewer-tests option),
+  `superpowers:systematic-debugging` for any flake, `superpowers:verification-before-completion` before
+  claiming done, `issuemd` only to *read* the external ledger (it is read-only for us), `playwright` for Web
+  screenshots.
 - **Ledger retest recommendations (plain text, read-only ledger):**
   - #271 → close: criterion 5 verified live (thread 01M8S5MDTJGDTXAF907S594A6M: orch read the clipped child result with cafe_result and quoted line 75 verbatim).
   - #277 → close as fixed by v4-20 with a revised criterion 1: the copy is "set aside" (leaves the active list), not cancelled; see round 46.
