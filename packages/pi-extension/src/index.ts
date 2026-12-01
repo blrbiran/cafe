@@ -331,6 +331,10 @@ export default function cafe(pi: ExtensionAPI) {
   let lastDelegationWake: string | undefined;
   /** Look up a delegated child's binding (used by cafe_reply's report fallback and cafe_ask). */
   const delegationFor = (child: string) => delegations.get(child);
+  /** v4-22: once a parent has been reported, its children's wakes no longer make finalResult ambiguous. */
+  const settleWakes = (parentOrderId: string) => {
+    for (const del of delegations.values()) if (del.parentOrderId === parentOrderId) del.wokeAt = undefined;
+  };
   /** Open Orders this session asked: threadId → the Order (and its waiter in wait mode). */
   type Asked = {
     orderId: string;
@@ -1272,6 +1276,7 @@ export default function cafe(pi: ExtensionAPI) {
           const target = delegationFor(params.reportThreadId ?? lastDelegationWake ?? "");
           if (target) {
             await requireClient().report({ threadId: target.parentThreadId, orderId: target.parentOrderId, text: params.text });
+            settleWakes(target.parentOrderId);
             return text("Report added to the original conversation.");
           }
           throw new Error("No active Cafe Order to finalize, and no delegated task to report. To report to an earlier asker, pass reportThreadId and reportOrderId.");
@@ -1319,6 +1324,7 @@ export default function cafe(pi: ExtensionAPI) {
       if (params.reportThreadId || params.reportOrderId) {
         if (!params.reportThreadId || !params.reportOrderId || params.attachments?.length) throw new Error("A result report requires both original identifiers and text only.");
         await requireClient().report({ threadId: params.reportThreadId, orderId: params.reportOrderId, text: params.text });
+        settleWakes(params.reportOrderId);
         return text("Report added to the original conversation.");
       }
       // #209: an explicit (threadId, orderId) targets another Order this agent holds.

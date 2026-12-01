@@ -1135,5 +1135,9 @@ describe("finalResult on an Agent's Order (v4-22)", () => {
     await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-reply" && String(s.message.content).includes(`Delegated child ${child}`)));
     await expect(pi.tools.get("cafe_reply").execute("f2", { finalResult: true, text: "CHILD-RESULT summary" }))
       .rejects.toThrow(new RegExp(`reportThreadId: "${parent.threadId}".*reportOrderId: "${parent.orderId}"`));
+    // Following the advice clears the ambiguity: report the delegated task, then finish the active Order.
+    await pi.tools.get("cafe_reply").execute("r2", { reportThreadId: parent.threadId, reportOrderId: parent.orderId, text: "feature done" });
+    const out = await pi.tools.get("cafe_reply").execute("f3", { finalResult: true, text: "status: feature done" });
+    expect(String(out.content[0].text)).toMatch(/Final reply sent/);
   }, 30_000);
 });
