@@ -1586,7 +1586,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
             mode: m.mode,
             dir: m.dir,
             ...(m.observer ? { observer: true } : {}),
-            ...(a ? { address: a.address, status: a.status, registeredAt: a.registeredAt, ...(a.activeThreadId ? { currentThread: a.activeThreadId } : {}) } : {}),
+            ...(a ? { address: a.address, status: a.status, registeredAt: a.registeredAt, ...(a.activeThreadId ? { currentThread: a.activeThreadId } : {}), ...(a.processStartedAt ? { processStartedAt: a.processStartedAt } : {}), ...(a.toolFeatures?.length ? { toolFeatures: a.toolFeatures } : {}) } : {}),
           };
         });
         const threads = [...this.metas.values()].filter((m) => (m.channel ?? DEFAULT_CHANNEL) === t.channel);
@@ -1857,7 +1857,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const frontDoor = rec.members.find((m) => isOrchestratorDuty(m.duty))?.name;
     return rec.members.map((m) => {
       const a = agents.find((r) => (r.member ?? r.name) === m.name);
-      return { name: m.name, ...(m.duty ? { duty: m.duty } : {}), ...(m.dutyAliases?.length ? { dutyAliases: m.dutyAliases } : {}), online: !!a && a.status !== "offline", ...(m.observer ? { observer: true } : {}), ...(m.name === frontDoor ? { frontDoor: true } : {}) };
+      return { name: m.name, ...(m.duty ? { duty: m.duty } : {}), ...(m.dutyAliases?.length ? { dutyAliases: m.dutyAliases } : {}), online: !!a && a.status !== "offline", ...(m.observer ? { observer: true } : {}), ...(m.name === frontDoor ? { frontDoor: true } : {}), ...(a?.toolFeatures?.length ? { toolFeatures: a.toolFeatures } : {}) };
     });
   }
 
@@ -2645,7 +2645,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const self = team.roster.find((m) => m.name === (rec.member ?? rec.name));
     if (!orch || !self) return undefined;
     const roster = this.rosterEntries(team);
-    const playbook = renderTeamPlaybook({ team: team.team, channel: team.channel, self: { name: self.name, ...(self.duty ? { duty: self.duty } : {}), online: true, ...(self.observer ? { observer: true } : {}) }, orchestrator: orch.name, roster });
+    // #200: the playbook may only name tool parameters this member's process declared at registration.
+    const playbook = renderTeamPlaybook({ team: team.team, channel: team.channel, self: { name: self.name, ...(self.duty ? { duty: self.duty } : {}), online: true, ...(self.observer ? { observer: true } : {}), ...(self.toolFeatures?.length ? { toolFeatures: self.toolFeatures } : {}) }, orchestrator: orch.name, roster });
     return {
       team: team.team,
       channel: team.channel,

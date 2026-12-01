@@ -30,6 +30,8 @@ export function extensionFreshness(source: string, opts: { newerThan?: number } 
  */
 export function freshnessAdvice(fresh: { mtime?: number; missing?: true }, members: Array<{ mode?: string; startedAt?: number }>): string | undefined {
   if (!fresh.mtime || fresh.missing) return undefined;
+  // #222: `startedAt` MUST be the process start (`processStartedAt`), never `registeredAt` — a
+  // reconnect moves registeredAt forward and would hide a genuinely older process.
   const older = members.filter((m) => m.startedAt !== undefined && m.startedAt < fresh.mtime!);
   if (!older.length) return undefined;
   const headless = older.filter((m) => m.mode === "headless").length;

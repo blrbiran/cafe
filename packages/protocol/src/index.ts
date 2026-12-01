@@ -148,6 +148,12 @@ export const TeamRosterEntry = z.object({
   observer: z.boolean().optional(),
   /** #115: this member is the team's front door (orchestrator). Derived, so a handover names the new one. */
   frontDoor: z.boolean().optional(),
+  /**
+   * #200: tool capabilities this member's running process declared at registration (delegate,
+   * broadcast, ...). Absent = an older client that declared nothing; the playbook then keeps the
+   * generic wording plus a "confirm with --help" line instead of naming a parameter it may lack.
+   */
+  toolFeatures: z.array(z.string()).optional(),
 });
 export type TeamRosterEntry = z.infer<typeof TeamRosterEntry>;
 
@@ -223,9 +229,18 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       "Your job as orchestrator:",
       "- Split the task. Assign each part to one member at a time with to: \"<member>\".",
       ...roster.flatMap((m) => m.duty && m.dutyAliases?.length ? [`- Job phrases for ${m.duty}: ${m.dutyAliases.join(", ")}.`] : []),
-      "- In Pi/OMP, use the registered cafe_ask tool with delegate: true to link the assignment to the active Order. Use the registered runtime for Agent delegation.",
+      // #200: only name a parameter the member's tool schema actually has. A process started before
+      // the capability existed otherwise follows instructions it cannot execute (seen on live omp
+      // TUI members: "unknown flag --parent", then two wasted turns).
+      ...(self.toolFeatures
+        ? (self.toolFeatures.includes("delegate")
+          ? ["- In Pi/OMP, use the registered cafe_ask tool with delegate: true to link the assignment to the active Order. Use the registered runtime for Agent delegation."]
+          : ["- This process's cafe_ask has no delegate option (older build): assign work by telling the member directly, and restart the member to gain delegate."])
+        : ["- In Pi/OMP, use the registered cafe_ask tool with delegate: true to link the assignment to the active Order. If cafe_ask has no delegate option, this process runs an older build: confirm with `cafe_ask --help` and restart it before relying on multi-step delegation."]),
       "- Send interim progress while delegated work is pending. In Pi/OMP, use cafe_reply with finalResult: true to submit the result of the active human Order. If you already answered the original Order, use cafe_reply with reportThreadId and reportOrderId.",
-      "- Multi-step work: delegate with cafe_ask({ delegate: true, to }) and remember one thing — your closing text ends the Order, so it is fine for the work to continue after it. When a delegated task finishes you are woken with the parentThreadId/parentOrderId; run the next step with cafe_ask({ delegate: true, parentThreadId, parentOrderId, to }) or finish with cafe_reply({ finalResult: true }).",
+      ...(self.toolFeatures && !self.toolFeatures.includes("delegate")
+        ? ["- Multi-step work needs delegate, which this process lacks: restart the member to gain it. Until then, send each step as an explicit order with to: \"<member>\" and report what was done with cafe_reply({ finalResult: true })."]
+        : ["- Multi-step work: delegate with cafe_ask({ delegate: true, to }) and remember one thing — your closing text ends the Order, so it is fine for the work to continue after it. When a delegated task finishes you are woken with the parentThreadId/parentOrderId; run the next step with cafe_ask({ delegate: true, parentThreadId, parentOrderId, to }) or finish with cafe_reply({ finalResult: true })."]),
       "- Do not do the work yourself unless it is small; keep your context for the task and the reports.",
       "- Report to the person who asked you with a normal reply. Say what was done, where, and what is still open.",
     );
@@ -307,6 +322,20 @@ export const AgentIdentity = CafeFile.extend({
   channels: z.array(ChannelName).optional(),
   /** Observers are never routing targets; they receive channel digests instead. */
   observer: z.boolean().optional(),
+  // --- #222 / #200: what this process actually is, and what it can do. Optional: an old client
+  // registers unchanged, and a daemon that does not know these fields ignores them. ---
+  /**
+   * When this client process started (ms since epoch), NOT when it (re)registered. `registeredAt`
+   * moves on every reconnect, so it cannot answer "is this process older than the extension file?".
+   */
+  processStartedAt: z.number().optional(),
+  /** The client's build/version string (e.g. the extension's version or a build timestamp). */
+  clientVersion: z.string().max(200).optional(),
+  /**
+   * Tool capabilities this process's tool schema actually has (e.g. "delegate", "broadcast",
+   * "escalate", "report"). The playbook only names a capability that is declared here.
+   */
+  toolFeatures: z.array(z.string().max(64)).max(64).optional(),
 });
 export type AgentIdentity = z.infer<typeof AgentIdentity>;
 

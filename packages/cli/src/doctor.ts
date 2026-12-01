@@ -115,7 +115,8 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
       .then((r) => (r.ok ? r.json() : []))
       .catch(() => []);
     const baristas = Array.isArray(agents) ? agents.filter((a: { role?: string }) => a.role === "barista") : [];
-    const advice = freshnessAdvice(fresh, baristas.map((a: { mode?: string; registeredAt?: number }) => ({ mode: a.mode, startedAt: a.registeredAt })));
+    // #222: the process start, not registeredAt (which a reconnect moves).
+    const advice = freshnessAdvice(fresh, baristas.map((a: { mode?: string; processStartedAt?: number; registeredAt?: number }) => ({ mode: a.mode, startedAt: a.processStartedAt ?? a.registeredAt })));
     if (advice) checks.push({ name: "freshness", level: "warn", detail: advice, next: "restart that terminal, or leave it to the daemon respawn" });
   }
 

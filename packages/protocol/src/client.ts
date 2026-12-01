@@ -286,6 +286,9 @@ export class CafeClient {
   }
 
   /** Connect and (optionally) register. Resolves once registered. */
+  /** #222: when this client process started; stable across reconnects within one process. */
+  private readonly processStartedAt = Math.round(Date.now() - process.uptime() * 1000);
+
   async connect(identity?: AgentIdentity): Promise<AgentRecord | undefined> {
     this.identity = identity;
     if (identity && this.opts.resumeStore) {
@@ -417,6 +420,11 @@ export class CafeClient {
             }
             const registered = await peer.request<AgentRecord & { teamContext?: TeamContext }>(Methods.agentRegister, {
               ...identity, resumeProof: this.resumeProof,
+              // #222: `registeredAt` moves on every reconnect, so it cannot answer "is this process
+              // older than the extension file?". Report the process start once, from the client itself,
+              // so every client (pi, omp, serve, bridges, MCP) is covered without touching call sites.
+              // An explicit value from the caller wins (a bridge that knows its own start time).
+              processStartedAt: identity.processStartedAt ?? this.processStartedAt,
               ...(this.opts.resumeStore?.queue ? { durableAssignments: true } : {}),
             });
             if (this.resumeScope && this.opts.resumeStore) {

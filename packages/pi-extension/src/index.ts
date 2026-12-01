@@ -260,6 +260,13 @@ async function persist(fn: () => Promise<void>, tries = 30, delayMs = 1000): Pro
  * cafe pi extension: registers this session with the local Daemon as a Barista
  * (or Customer), serves incoming Orders when idle, and exposes cafe_* tools.
  */
+/**
+ * #200: the cafe_ask parameters this extension build registers. Declared at registration so the
+ * daemon's playbook only names capabilities this process really has. Update this list whenever a new
+ * cafe_ask option is added (a stale list is detected by the playbook-consistency test).
+ */
+export const PI_TOOL_FEATURES = ["ask", "delegate", "escalate", "broadcast", "collect", "report", "attach"];
+
 export default function cafe(pi: ExtensionAPI) {
   let client: CafeClient | undefined;
   let ctxRef: ExtensionContext | undefined;
@@ -689,7 +696,17 @@ export default function cafe(pi: ExtensionAPI) {
         }
       });
       try {
-        await c.connect({ ...identity, concurrency: 1, mode: ctx.hasUI && ctx.mode === "tui" ? "tui" : "headless", agent: isOmp() ? "omp" : "pi", cwd: ctx.cwd, pid: process.pid });
+        await c.connect({
+          ...identity,
+          concurrency: 1,
+          mode: ctx.hasUI && ctx.mode === "tui" ? "tui" : "headless",
+          agent: isOmp() ? "omp" : "pi",
+          cwd: ctx.cwd,
+          pid: process.pid,
+          // #200: declare what this process's cafe_ask actually supports. A member whose extension is
+          // older than the playbook then gets playbook text it can execute, not an "unknown flag" trap.
+          toolFeatures: PI_TOOL_FEATURES,
+        });
         client = c;
         // A capability downgrade at registration (team/channel/observer) must be visible, not logged.
         for (const w of c.drainWarnings()) {

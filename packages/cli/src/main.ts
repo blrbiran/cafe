@@ -2584,7 +2584,8 @@ extension
     let advice: string | undefined;
     if (fresh?.mtime) {
       const agents = await api<AgentRecord[]>("/api/agents").catch(() => [] as AgentRecord[]);
-      advice = freshnessAdvice(fresh, agents.filter((a) => a.role === "barista").map((a) => ({ mode: a.mode, startedAt: a.registeredAt })));
+      // #222: prefer processStartedAt; registeredAt is only a fallback for an older client.
+      advice = freshnessAdvice(fresh, agents.filter((a) => a.role === "barista").map((a) => ({ mode: a.mode, startedAt: a.processStartedAt ?? a.registeredAt })));
     }
     const lines = [
       `pi:  ${pi.installed ? "installed" : "not installed"} (${pi.settingsPath})`,
