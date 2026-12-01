@@ -68,6 +68,10 @@ export interface ClientOptions {
   tls?: { ca?: string; caFingerprint?: string; servername?: string };
 }
 
+function newProof(): string {
+  return Array.from(globalThis.crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 /** A local Daemon restarts in seconds (launchd, `cafe daemon start`); do not leave its Agents waiting 30 s. */
 export function defaultReconnectMaxMs(daemon: string): number {
   const host = daemon.replace(/:\d+$/, "").replace(/^\[|\]$/g, "");
@@ -102,7 +106,9 @@ export class CafeClient {
   private peer?: Peer;
   private ws?: WebSocket;
   private identity?: AgentIdentity;
-  private resumeProof = Array.from(globalThis.crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, "0")).join("");
+  private resumeProof = newProof();
+  /** A refused resume was dropped once in this connection episode (reset on a successful register). */
+  private droppedResume = false;
   private resumeState?: AgentResumeState;
   private resumeScope?: string;
   private closedByUser = false;
@@ -422,7 +428,6 @@ export class CafeClient {
           this.daemonVersion = hello.cafeVersion;
           this.daemonHost = hello.host;
           this.peer = peer;
-          this.retry = 0;
           // Keep the same agentId across reconnects so in-flight Orders stay attributable.
           const identity = this.identity ? { ...this.identity, resumeAgentId: this.record?.agentId ?? this.resumeState?.agentId ?? this.identity.resumeAgentId } : undefined;
           if (identity) {
@@ -491,11 +496,32 @@ export class CafeClient {
             }
             if (lost.length) this.warn(this.upgradeHint(`${this.who()} did not keep ${lost.join(", ")} on the registration; this session is an ordinary Barista`));
           }
+          // The backoff restarts only once the whole registration succeeded: a refused registration
+          // used to reset it at `initialize` and then retry every 500 ms forever.
+          this.retry = 0;
+          this.droppedResume = false;
           for (const fn of this.connectListeners) fn(this.record);
           settled = true;
           resolve(this.record);
         } catch (err) {
           settled = true;
+          const code = (err as RpcError)?.code;
+          if (code === "bad_identity" && this.identity && !this.droppedResume) {
+            // The daemon will refuse this resume every time (another proof owns the Agent ID, or it
+            // did not restore it). Retrying the same resume looped forever; register once as a new
+            // Agent instead — a new ID takes nothing from anyone, and the person is told.
+            this.droppedResume = true;
+            this.opts.log?.(`the saved Agent ID was refused (${(err as Error).message}); registering as a new Agent`);
+            this.record = undefined;
+            this.resumeState = undefined;
+            this.resumeProof = newProof();
+            this.identity = { ...this.identity, resumeAgentId: undefined };
+            this.opts.resumeStore?.save({ agentId: "", proof: "", scope: "" });
+          } else if (code === "member_already_online") {
+            // The old connection of this member is still registered (often half-open after a sleep);
+            // the liveness ping reaps it within a minute and the next attempt succeeds.
+            this.opts.log?.("waiting for this member's previous connection to close; retrying");
+          }
           reject(err);
           ws.close();
         }

@@ -638,7 +638,8 @@ export default function cafe(pi: ExtensionAPI) {
         setUiStatus("☕ cafe: daemon unreachable");
         return;
       }
-      const c = new CafeClient({ daemon: addr, token: process.env.CAFE_TOKEN, reconnect: true, resumeStore: managedAgentResumeStore() ?? teamResumeStore(identity) });
+      // A reconnect that keeps failing must be visible: the status line used to keep the old address.
+      const c = new CafeClient({ daemon: addr, token: process.env.CAFE_TOKEN, reconnect: true, resumeStore: managedAgentResumeStore() ?? teamResumeStore(identity), log: (m) => setUiStatus(`☕ cafe: ${m}`) });
       c.onOrder((h) => {
         if (known.has(h.order.orderId)) return;
         known.add(h.order.orderId);
@@ -717,8 +718,18 @@ export default function cafe(pi: ExtensionAPI) {
           }
         }
       } catch (err) {
-        startupError = `cannot connect to the cafe daemon at ${addr}: ${(err as Error).message}`;
-        setUiStatus(`☕ cafe: ${(err as Error).message}`);
+        const code = (err as { code?: string }).code;
+        if (!code || code === "member_already_online" || code === "bad_identity" || code === "timeout") {
+          // A transient refusal: the client keeps retrying and will register (once the old connection
+          // is reaped, as a new Agent, or when the daemon answers). Keep it as this session's client;
+          // dropping it left a hidden reconnect loop that a later session_start would duplicate.
+          client = c;
+          setUiStatus(`☕ cafe: ${(err as Error).message} — retrying`);
+        } else {
+          startupError = `cannot connect to the cafe daemon at ${addr}: ${(err as Error).message}`;
+          setUiStatus(`☕ cafe: ${(err as Error).message}`);
+          c.close();
+        }
       }
     } catch (err) {
       // A broken .cafe must be visible: pi itself only prints a generic "Extension error".

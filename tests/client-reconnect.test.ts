@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { TeamSpec } from "@cafe/protocol";
 import { CafeClient, defaultReconnectMaxMs } from "@cafe/protocol/client";
+import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
 import { identity, startDaemon, waitFor } from "./helpers.ts";
 
 describe("client reconnect", () => {
@@ -30,4 +35,57 @@ describe("client reconnect", () => {
     expect(defaultReconnectMaxMs("[::1]:4777")).toBe(5000);
     expect(defaultReconnectMaxMs("192.168.3.129:4777")).toBe(30000);
   });
+
+  // A refused registration reset the backoff at `initialize`, so it retried every 500 ms forever.
+  it("backs off while a member's previous connection is still registered, then joins", async () => {
+    const d = await startDaemon("rc-dup", { mode: "root" });
+    mkdirSync(join(d.home, "worktrees/dev"), { recursive: true });
+    d.daemon.publishRoster(d.home, TeamSpec.parse({
+      name: "lab", channel: "lab",
+      members: [{ name: "orch", duty: "orchestrator", dir: ".", mode: "headless" }, { name: "dev", duty: "developer", dir: "worktrees/dev", mode: "headless" }],
+    }));
+    const dev = identity("dev", { team: "lab", teamChannel: "lab", member: "dev", duty: "developer", channels: ["lab"] });
+    const old = new CafeClient({ daemon: d.addr });
+    await old.connect(dev);
+    const refusals: number[] = [];
+    const next = new CafeClient({ daemon: d.addr, reconnect: true, log: (m) => { if (/previous connection/.test(m)) refusals.push(Date.now()); } });
+    try {
+      await expect(next.connect(dev)).rejects.toMatchObject({ code: "member_already_online" });
+      await new Promise((r) => setTimeout(r, 2600));
+      // 0 s, +0.5 s, +1 s, +2 s … — at 500 ms flat this would be 6.
+      expect(refusals.length).toBeLessThanOrEqual(4);
+      expect(refusals.length).toBeGreaterThanOrEqual(2);
+      old.close();
+      await waitFor(() => next.record?.member === "dev", 8000);
+    } finally {
+      next.close();
+      old.close();
+      await d.stop();
+    }
+  }, 15000);
+
+  // A resume the daemon refuses (another proof owns the ID) can never succeed; it looped forever.
+  it("registers as a new Agent once when its saved Agent ID is refused", async () => {
+    const d = await startDaemon("rc-proof", { mode: "root" });
+    const dir = mkdtempSync(join(tmpdir(), "cafe-rc-proof-"));
+    const storeFile = join(dir, "agent.json");
+    const first = new CafeClient({ daemon: d.addr, resumeStore: managedAgentResumeStore(storeFile) });
+    const rec = await first.connect(identity("keeper"));
+    first.close();
+    // Same Agent ID, a proof that is not the owner's.
+    const saved = JSON.parse(readFileSync(storeFile, "utf8"));
+    writeFileSync(storeFile, JSON.stringify({ ...saved, proof: "f".repeat(64) }));
+    const logs: string[] = [];
+    const again = new CafeClient({ daemon: d.addr, reconnect: true, resumeStore: managedAgentResumeStore(storeFile), log: (m) => logs.push(m) });
+    try {
+      await expect(again.connect(identity("keeper"))).rejects.toMatchObject({ code: "bad_identity" });
+      await waitFor(() => again.record !== undefined, 8000);
+      expect(again.record!.agentId).not.toBe(rec!.agentId);
+      expect(logs.some((m) => /registering as a new Agent/.test(m))).toBe(true);
+      expect(JSON.parse(readFileSync(storeFile, "utf8")).agentId).toBe(again.record!.agentId);
+    } finally {
+      again.close();
+      await d.stop();
+    }
+  }, 15000);
 });
