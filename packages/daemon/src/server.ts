@@ -4,7 +4,7 @@ import { createSecureContext, TLSSocket, type SecureContext } from "node:tls";
 import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import { networkInterfaces } from "node:os";
-import { createReadStream, createWriteStream, existsSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs";
+import { createReadStream, createWriteStream, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs";
 import { Readable } from "node:stream";
 import { finished, pipeline } from "node:stream/promises";
 import { dirname, extname, join, relative, resolve } from "node:path";
@@ -341,25 +341,35 @@ export interface TlsServerOptions {
  * `index.html`. An installed release has no `src/` next to its dist, so this is always false there.
  */
 export function sourceNewerThanBuild(webDir: string): boolean {
-  const srcDir = join(webDir, "..", "src");
-  let built: number;
+  // Never throws: a dangling symlink or a file deleted mid-walk (an editor swap file) is skipped, so
+  // /api/doctor can always answer. Entries are lstat'ed; a symlink is judged by its own mtime.
   try {
+    const srcDir = join(webDir, "..", "src");
     if (!statSync(srcDir).isDirectory()) return false;
-    built = statSync(join(webDir, "index.html")).mtimeMs;
+    const built = statSync(join(webDir, "index.html")).mtimeMs;
+    const mtime = (p: string) => {
+      try {
+        return lstatSync(p).mtimeMs;
+      } catch {
+        return 0;
+      }
+    };
+    const newer = (dir: string): boolean => {
+      let entries;
+      try {
+        entries = readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return false;
+      }
+      for (const e of entries) {
+        const p = join(dir, e.name);
+        if (e.isDirectory() ? newer(p) : mtime(p) > built) return true;
+      }
+      return false;
+    };
+    return mtime(join(webDir, "..", "index.html")) > built || newer(srcDir);
   } catch {
     return false;
-  }
-  const newer = (dir: string): boolean => {
-    for (const e of readdirSync(dir, { withFileTypes: true })) {
-      const p = join(dir, e.name);
-      if (e.isDirectory() ? newer(p) : statSync(p).mtimeMs > built) return true;
-    }
-    return false;
-  };
-  try {
-    return statSync(join(webDir, "..", "index.html")).mtimeMs > built || newer(srcDir);
-  } catch {
-    return newer(srcDir);
   }
 }
 
@@ -389,7 +399,16 @@ export function startServer(daemon: Daemon, opts: { port: number; bind?: string;
     const current = digestOf();
     return current !== undefined && current !== loadedStamp;
   };
-  const buildBehind = () => sourceNewerThanBuild(webDir);
+  // Walks packages/web/src (a source checkout only); cached briefly so a polling doctor stays cheap.
+  let behindAt = 0;
+  let behind = false;
+  const buildBehind = () => {
+    if (Date.now() - behindAt > 5_000) {
+      behind = sourceNewerThanBuild(webDir);
+      behindAt = Date.now();
+    }
+    return behind;
+  };
   const wss = new WebSocketServer({ noServer: true });
   // A short ring of recent events, so an SSE client that reconnects with
   // Last-Event-ID resumes where it stopped instead of losing the gap.

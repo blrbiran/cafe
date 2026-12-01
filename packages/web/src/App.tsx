@@ -59,7 +59,11 @@ export function App() {
   const openChannel = useStore((s) => (threadId && s.detail?.meta.threadId === threadId ? s.detail.meta.channel ?? "default" : undefined));
   useEffect(() => {
     if (route.page !== "thread" || !openChannel || openChannel === channel) return;
-    location.replace(hashFor({ ...route, channel: openChannel }));
+    const next = hashFor({ ...route, channel: openChannel });
+    // A channel name the router cannot express reads back as another channel; replacing again
+    // would never settle, so only replace when it actually lands on the Thread's channel.
+    if (next === location.hash || channelOfRoute(next) !== openChannel) return;
+    location.replace(next);
   }, [route, openChannel, channel]);
   // #255: the landing page gets a real URL (#/), so refresh, share and back describe the same view.
   useEffect(() => {

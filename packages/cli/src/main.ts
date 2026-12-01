@@ -1661,9 +1661,12 @@ host
     // #247: the person is on the Root and holds the token, so print the command ready to run.
     const settings = await api<{ join?: { addresses?: string[]; address?: string; caFingerprint?: string } }>("/api/settings").catch(() => ({}) as { join?: undefined });
     const addresses = settings.join?.addresses?.length ? settings.join.addresses : settings.join?.address ? [settings.join.address] : ["<root-address>"];
-    const token = loadConfig().token ?? "<token>";
+    // The token this CLI just authenticated with is the Root's (CAFE_TOKEN wins over config, as in api()).
+    const token = process.env.CAFE_TOKEN || loadConfig().token || "<token>";
     const [command] = joinCommandsFor({ addresses: addresses.slice(0, 1), token, inviteCode: r.inviteCode, caFingerprint: settings.join?.caFingerprint ?? "<root-ca>" });
-    out(inviteText({ host: r.host, expiresAt: r.expiresAt, command: command!, otherAddresses: addresses.slice(1) }), { ...r, command, otherAddresses: addresses.slice(1) });
+    const incomplete = /<[^>]+>/.test(command!);
+    const text = inviteText({ host: r.host, expiresAt: r.expiresAt, command: command!, otherAddresses: addresses.slice(1) });
+    out(incomplete ? `${text}\nwarning: this Root's address, CA pin or token could not be read; replace the <...> parts (cafe root show).` : text, { ...r, command, otherAddresses: addresses.slice(1), ...(incomplete ? { incomplete: true } : {}) });
   });
 
 host
