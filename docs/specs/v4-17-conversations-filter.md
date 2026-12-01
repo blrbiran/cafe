@@ -18,6 +18,14 @@ Two gaps in the Conversations (Feed) page:
 #119 is the channel half of the same route work and is fixed for Feed/Thread, but the sidebar's
 page links still drop the workspace channel when the page has no channel of its own.
 
+**Which channel a page shows (#119 criterion 1, round 47).** The rail's channel is the workspace
+context for every list page (Feed, Agents, Teams, Network, Live) and lives in the URL
+(`?channel=` / `#/channel/<name>/…`), so a refresh keeps it. A Thread page is different by design:
+a Thread belongs to exactly one channel, so `#/threads/<id>` shows **that Thread's** channel (the
+`#<channel>` link in its summary, which leads back to that channel's Feed), whatever the rail had
+selected before. Opening a Thread from another channel (search, a link) therefore moves the rail to
+the Thread's channel; it is not a bug that the rail "changed".
+
 ## 2. Decision (user, 2026-11-30)
 
 - Do the participant filter, with the agent shown as `duty · team` — never `dev#1@host`.
