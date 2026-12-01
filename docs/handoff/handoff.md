@@ -169,6 +169,80 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### 2026-12-01 — Dogfooding round 45: report wait, person recipients, agent liveness, freshness, specs
+
+- **Resume.** Branch `fix/dogfooding-r45`, merged to `main` (commit subjects `fix: report wait, person
+  recipients…`, `feat(liveness): a frozen Agent goes offline…`, `fix: review findings…`). Live Root
+  restarted onto it. Not pushed unless the owner says so.
+- **Verification.** typecheck, web check + build, full suite **1274 tests** green three times (one run
+  hit a pre-existing port-reuse flake in `e2e.test.ts` "delivers locally while the root is down":
+  root2 restarts on the same port, which a parallel worker can take — 5/5 green alone; fix later by
+  not reusing the port), `routing:eval` 67/67, `test:claude-plugin` ok, `test:release` 18/18 with
+  the stricter real-runtime gate (real pi via pi's managed launcher and real omp both ran).
+  Two independent reviews: specs (v4-18/v4-19) and the branch diff; findings folded in.
+- **Owner decisions this round.** A group (all, below). #276: owner asked for the overall-best,
+  least-debt design → v4-18 (ping agent sockets, no "unresponsive" state) — approved. #272: approved
+  a lease design, but the spec review showed the premise does not hold (one worker per directory,
+  serial; sessions written before the turn) → **withdrawn, needs the owner** (recommend close).
+  #271: spec only. #154 step 2: spec. #119: Web prototype. teamlab `.cafe`: changed by the agent at
+  the owner's request (below).
+- **#120 (residual from round 60)** — `cafe ask`/`cafe wait` wait for delegated work and the result
+  report; `--report-wait` (120 s) once linked work is done; `--no-wait-report`; stopping never
+  cancels; MCP waits for running linked work. **#275** — `recipient_is_person`. **#268/#222/#200** —
+  process start only, unknown ≠ fresh, Bridges not judged. **#267** — doctor summary counts warnings.
+  **#274** — clipped child conclusion marked (journal source), CLI/Web pointer. **#270** — remove
+  releases leftover pins; prune skips pins to missing dirs. **#273** — real-runtime gate cannot pass
+  by not running. **#187 criterion 4** — already covered: `tests/escalate.test.ts` "carries the
+  original task through a second hop" (no change). **#276** — v4-18 (agent ping 15 s × 3, no-ack
+  probe 5 s unless busy, client `cafe/ping` keepalive after 45 s quiet).
+- **teamlab** (`cafe_teamtest/teamlab`, not this repo): `dev` → `access: write`, `dir: worktrees/dev`
+  (a git worktree on branch `dev`, excluded via `.git/info/exclude`); `mon` → `access: write`,
+  `dir: ledger`, description names `ledger/ISSUES.md` (an empty issuemd ledger, `check` 0 errors).
+  Two write members cannot share a directory (supervisor rule), hence the separate dirs. Synced with
+  `cafe team sync`; members not started; teamlab changes are uncommitted in that repo; its RUNBOOK
+  still says "read-only by default" and needs a line.
+- **Not done / needs the owner:**
+  - **#272**: close as not reproducible under the supervisor (v4-19 "Review"), or name a scenario.
+  - **#154 step 2** spec `docs/specs/v4-20-orphan-mirrors.md`: Q1 threshold 24 h vs "forgotten only",
+    Q2 Web entry later.
+  - **#271** spec `docs/specs/v4-21-message-tiers.md`: criteria 1–4 already hold (#152 test);
+    Q1 injection budget, Q2 fold notes automatically or via a tool.
+  - **#119 Web prototype** `docs/prototypes/web-channel-hide-2026-12-01.html`, screenshots
+    `output/playwright/r45-119-hide-proto-{1440,390}.png`: approve before implementing (the "looks
+    like a typo of #x" hint needs an edit-distance rule — optional).
+  - Retry loop on `member_already_online`/`bad_identity` after a reconnect (review note, pre-existing).
+  - `--full` per-Thread journal read (round 44 perf note) — still deferred, owner agreed.
+- **Ledger retest recommendations (plain text, read-only ledger):**
+  - #120 → `cafe ask --channel teamlab "<delegating task>"` with no flags: the command stays until
+    the front door's `order.reported`, prints "linked task done" lines and `## orch… (result report)`
+    with the summary, exit 0. `--no-wait-report` returns at the parent close (old behaviour). A
+    front door that never reports: returns after `--report-wait` (120 s) with "no result report yet
+    … cafe wait <id>". Ctrl-C during the wait cancels nothing.
+  - #275 → `to: cli`, `to: cli@<host>`, `to: <connected customer>`, `to: <the asker>` from a member:
+    `recipient_is_person` with the reportThreadId pointer; with a roster duty `cli`, `to: cli` is
+    refused as "both a duty and a person's name" (never delivered); `to: developer` unchanged;
+    `to: no-such-duty` still `unknown_duty`. Revise criterion 1 ("delivered or a person failure"):
+    a person cannot receive an Order, so it is always the failure.
+  - #268 → old extension + daemon restart: `cafe extension status`/`doctor` say "N member(s) run a
+    client too old to report when it started … unknown; restart"; `team status` shows
+    `[extension version unknown …]`; new extension: `started <process start>` and stale judged by it.
+  - #222 criterion 3, #200 criterion 6 → same evidence as #268 (team status names headless "the
+    daemon respawn loads it" vs TUI "restart this terminal").
+  - #267 → `cafe doctor` with a warn ends with "N warning(s), no failures"; all ok → "all checks
+    passed"; a fail → "N failure(s)…", exit 1.
+  - #274 → a child reply > 600 chars: `cafe thread <parent>` shows "… N more characters — full
+    result: cafe thread <child>"; the event has `lastReply.truncated: true, length`; Web shows the
+    "only the beginning is shown" note. Old events at exactly 600 chars say "may be truncated".
+  - #270 → `cafe team remove r33lab` (already removed) prints "released N directory pin(s)"; then
+    `cafe team prune` clears it; a pin to a deleted directory no longer blocks prune.
+  - #273 → `npm run test:release` fails if either real-runtime case did not run (unless
+    CAFE_RELEASE_SKIP_RUNTIMES=1, printed); a launcher-script pi first on PATH is used, not skipped.
+  - #276 → the SIGSTOP probe: member offline within ~45–60 s (production timing) and `team status`
+    online count drops; an Order failing `no ack` takes an idle frozen member offline within ~5 s;
+    after SIGCONT the member reconnects (team members keep their identity).
+  - #187 → criterion 4 is covered by tests/escalate.test.ts (second hop keeps the root task).
+  - #272 → suggest close (see v4-19 Review); #271 → criteria 1–4 met by #152, criterion 5 is v4-21.
+
 ### 2026-12-01 — Dogfooding round 44: reproducible suite, digest cursor, full answers, labels, channel hide
 
 - **Resume.** Work was done on `fix/dogfooding-r44` and merged to `main` (find it by the subjects
