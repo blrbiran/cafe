@@ -15,6 +15,7 @@ import { normalizeFingerprint, readTlsConfig } from "../../daemon/src/tls/trust.
 import { discoverTls, enrollHostFromRoot, trustCaForClient, tlsAddressOf } from "../../daemon/src/tls/bootstrap.ts";
 import { daemonHttpUrl } from "@cafe/protocol/urls";
 import { isLoopbackDaemon, pinnedRootRequest, type DaemonRequest } from "./daemon-http.ts";
+import { follow as followRun } from "./follow.ts";
 import { readCafeFile, tuiAccessNotice, CAFE_FILE_NAME } from "@cafe/protocol/cafe-file";
 import { joinAddresses } from "@cafe/daemon";
 import { formatThreadRow } from "./thread-row.ts";
@@ -486,140 +487,22 @@ function describe(env: ThreadEnvelope, agents: Map<string, AgentRecord>): string
   }
 }
 
-/** Follow a Thread over SSE until it closes. Returns the final status. */
-async function follow(threadId: string, opts: { quiet?: boolean; orderId?: string; timeoutMs?: number; waitTimeoutMs?: number; warnings?: string[] } = {}): Promise<string> {
-  const agents = new Map((await api<AgentRecord[]>("/api/agents")).map((a) => [a.agentId, a]));
-  // Abort the local stream on timeout or Ctrl-C. Cancelling the Order too is the caller's job: a
-  // follow-up should not kill an answer that is just slow, but leaving `thread_busy` behind is worse (#60).
-  const abort = new AbortController();
-  let reason: "timeout" | "wait_timeout" | "intr" | undefined;
-  const onInt = () => {
-    reason = "intr";
-    abort.abort();
-  };
-  process.once("SIGINT", onInt);
-  const timeoutMs = opts.timeoutMs ?? opts.waitTimeoutMs;
-  const timeoutReason = opts.timeoutMs !== undefined ? "timeout" : "wait_timeout";
-  const timer = timeoutMs
-    ? setTimeout(() => {
-        reason = timeoutReason;
-        abort.abort();
-      }, timeoutMs)
-    : undefined;
-  try {
-    return await followStream(threadId, opts, agents, abort.signal);
-  } catch (err) {
-    if (!reason) throw err;
-    if (reason === "wait_timeout") {
-      const waitedSeconds = ((opts.waitTimeoutMs ?? 0) / 1000).toFixed(1).replace(/\.0$/, "");
-      if (JSON_OUT) console.log(JSON.stringify({ threadId, status: "working", orderStatus: "open" }, null, 2));
-      else console.log(`stopped waiting after ${waitedSeconds}s; thread ${threadId} is still running — check \`cafe thread ${threadId}\``);
-      return "working";
-    }
-    // The daemon already closed the Order on its own deadline, so this is often just the local
-    // stream ending late; say what happened and never leave the person without the thread id. A
-    // cancel that fails must be reported as such: claiming "cancelled" hides a question still open.
-    const cancelled = await cancelOrder(threadId, opts.orderId).then(
-      () => true,
-      (e: Error) => e,
-    );
-    const state =
-      cancelled === true
-        ? "it is cancelled now"
-        : `could not cancel it (${(cancelled as Error).message}) — it may still be running`;
-    if (reason === "timeout") {
-      throw new Error(`gave up waiting on thread ${threadId} after ${Math.round((opts.timeoutMs ?? 0) / 1000)}s; ${state} — check \`cafe thread ${threadId}\``);
-    }
-    console.error(`\nthread ${threadId}: ${state} — it stays readable with \`cafe thread ${threadId}\``);
-    return cancelled === true ? "cancelled" : "unknown";
-  } finally {
-    if (timer) clearTimeout(timer);
-    process.off("SIGINT", onInt);
-  }
-}
-
-async function followStream(threadId: string, opts: { quiet?: boolean; orderId?: string; warnings?: string[] }, agents: Map<string, AgentRecord>, signal: AbortSignal): Promise<string> {
-  const detail = await api<{ meta: ThreadMeta }>(`/api/threads/${encodeURIComponent(threadId)}`).catch(() => undefined);
-  if (!JSON_OUT && !opts.quiet && detail?.meta.origin === "agent" && detail.meta.provenanceVerified !== true) {
-    console.log(`claimed relay (unverified): ${detail.meta.via?.address ?? detail.meta.from.address}`);
-  }
-  // #119: surface caller-side warnings (e.g. a typo channel being created) in plain text, not only in --json.
-  if (!JSON_OUT && !opts.quiet) for (const w of opts.warnings ?? []) console.log(`warning: ${w}`);
-  const res = await daemonRequest(`/api/threads/${threadId}/stream${opts.orderId ? `?orderId=${opts.orderId}` : ""}`, {
-    headers: process.env.CAFE_TOKEN ? { authorization: `Bearer ${process.env.CAFE_TOKEN}` } : {},
-    signal,
+/** Follow a Thread over SSE until it closes. Returns the final status (#258 moved to follow.ts). */
+function follow(threadId: string, opts: { quiet?: boolean; orderId?: string; timeoutMs?: number; waitTimeoutMs?: number; warnings?: string[] } = {}): Promise<string> {
+  return followRun(threadId, opts, {
+    api: (path, init) => api(path, init),
+    // #258: a streaming request must not carry `redirect: "error"`. On a reused keep-alive connection
+    // that option stopped `AbortController.abort()` from reaching the reader, so the timeout never
+    // cancelled anything and `cafe ask --timeout N` hung. Redirects on an SSE endpoint are a
+    // server-side error; the stream itself is proof enough that no redirect happened.
+    stream: (path, init) => daemonRequest(path, init),
+    describe,
+    jsonOut: JSON_OUT,
+    log: (line) => console.log(line),
+    logError: (line) => console.error(line),
+    sigint: (fn) => { process.once("SIGINT", fn); return () => { process.off("SIGINT", fn); }; },
+    cancel: (threadId, orderId) => cancelOrder(threadId, orderId),
   });
-  if (!res.ok || !res.body) throw new Error(`cannot stream thread ${threadId}: ${res.status}`);
-  const decoder = new TextDecoder();
-  let buf = "";
-  let status = "unknown";
-  let closedOrder: string | undefined;
-  const repliesByOrder = new Map<string, unknown[]>();
-  for await (const chunk of res.body as any as AsyncIterable<Uint8Array>) {
-    buf += decoder.decode(chunk, { stream: true });
-    let i: number;
-    while ((i = buf.indexOf("\n\n")) >= 0) {
-      const block = buf.slice(0, i);
-      buf = buf.slice(i + 2);
-      const data = block.split("\n").find((l) => l.startsWith("data: "));
-      if (!data) continue;
-      const env = JSON.parse(data.slice(6)) as ThreadEnvelope;
-      // Earlier turns are replayed; only report on the Order being followed.
-      if (opts.orderId && env.orderId !== opts.orderId) continue;
-      const result = orderReplyView(env.event);
-      if (result) {
-        const replies = repliesByOrder.get(env.orderId) ?? [];
-        const { agentId, text, final, source } = result;
-        replies.push({ from: agents.get(agentId)?.address ?? agentId, text, final, ...(source ? { source } : {}) });
-        repliesByOrder.set(env.orderId, replies);
-      }
-      if (env.event.type === "order.closed") {
-        status = env.event.status;
-        closedOrder = env.orderId;
-      }
-      if (!JSON_OUT && !opts.quiet && env.event.type !== "order.closed") {
-        const line = describe(env, agents);
-        if (line) console.log(line);
-      }
-    }
-  }
-  const selectedOrder = opts.orderId ?? closedOrder;
-  const closed = status === "done" || status === "failed" || status === "cancelled";
-  const children = closed && selectedOrder
-    ? await api<ThreadMeta[]>(`/api/threads?parent=${encodeURIComponent(threadId)}`).catch(() => [])
-    : [];
-  const pending = children.filter((c) => c.parentThreadId === threadId && (!opts.orderId || c.parentOrderId === opts.orderId) &&
-    ((c.clarification && c.turns === 1) || ["routing", "delivering", "working"].includes(c.status)));
-  const result = closed && selectedOrder
-    ? await api<{ taskStatus?: ThreadMeta["taskStatus"]; reports: { agentId: string; text: string }[] }>(
-      `/api/threads/${encodeURIComponent(threadId)}/result?orderId=${encodeURIComponent(selectedOrder)}`,
-    ).catch(() => undefined)
-    : undefined;
-  // Without --order, report the Thread-scoped latest projection; with --order, keep the exact result.
-  // Older daemons only project the latest turn in the Thread detail.
-  const taskDetail = closed && selectedOrder && (!opts.orderId || !result)
-    ? await api<{ meta: ThreadMeta }>(`/api/threads/${encodeURIComponent(threadId)}`).catch(() => undefined)
-    : undefined;
-  const taskStatus = (!opts.orderId && taskDetail?.meta.orderId === selectedOrder ? taskDetail?.meta.taskStatus : undefined) ?? result?.taskStatus;
-  const reports = (result?.reports ?? []).map(({ agentId, text }) => ({ from: agents.get(agentId)?.address ?? agentId, text }));
-  const replies = selectedOrder ? repliesByOrder.get(selectedOrder) ?? [] : [...repliesByOrder.values()].flat();
-  const displayedStatus = taskStatus === "working" || taskStatus === "awaiting_report" || taskStatus === "unknown"
-    ? taskStatus
-    : pending.length ? "working" : status;
-  if (JSON_OUT) console.log(JSON.stringify({ threadId, status: displayedStatus, ...(displayedStatus !== status ? { orderStatus: status } : {}), replies, ...(reports.length ? { reports } : {}), ...(pending.length ? { pending } : {}), ...(taskStatus ? { taskStatus } : {}), ...(opts.warnings?.length ? { warnings: opts.warnings } : {}) }, null, 2));
-  else if (!opts.quiet) {
-    for (const report of reports) console.log(`\n## ${report.from} (result report)\n${report.text}\n`);
-    if (taskStatus === "awaiting_report") console.log(`… delegated work finished; waiting for the front-door report`);
-    else if (taskStatus === "unknown") console.log(`? linked task status is unknown while a Host is unavailable`);
-    else if (!pending.length && status !== "unknown") console.log(`— ${status}`);
-    for (const child of pending) {
-      if (child.clarification && child.turns === 1) {
-        console.log(`? ${child.from.address} needs your answer: ${child.clarification.question}\n  cafe answer ${threadId} ${child.threadId} '<answer>'`);
-      } else console.log(`… linked task still running: ${child.summary} (${child.threadId})`);
-    }
-    if (pending.length) console.log(`See results with cafe thread ${threadId} --children.`);
-  }
-  return status;
 }
 
 // ---------------------------------------------------------------------------
