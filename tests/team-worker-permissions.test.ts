@@ -9,6 +9,8 @@ const root = mkdtempSync(join(tmpdir(), "cafe-runtime-probe-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 const PROBE = new URL("../scripts/readonly-runtime-probe.mjs", import.meta.url).pathname;
 
+// The real extension writes the probe document atomically (tmp + rename); the fakes do too,
+// or the probe can read a half-written file under load (r47 flake).
 function fakeRuntime(name: string, script: string): string {
   const bin = join(root, name);
   writeFileSync(bin, `#!${process.execPath}\n${script}\n`, "utf8");
@@ -30,7 +32,7 @@ if (process.env.CAFE_PROBE_OUT) {
   const at = a.lastIndexOf("--tools");
   const tools = at >= 0 ? a[at + 1].split(",") : ${JSON.stringify(tools)};
   if (fs.existsSync(${JSON.stringify(join(root, "probe-leak-marker"))})) tools.push("mcp__fake__write");
-  fs.writeFileSync(process.env.CAFE_PROBE_OUT, JSON.stringify({ protocol: 1, agent: ${JSON.stringify(name)}, tools, all: tools }), { mode: 0o600 });
+  fs.writeFileSync(process.env.CAFE_PROBE_OUT + ".tmp", JSON.stringify({ protocol: 1, agent: ${JSON.stringify(name)}, tools, all: tools }), { mode: 0o600 }); fs.renameSync(process.env.CAFE_PROBE_OUT + ".tmp", process.env.CAFE_PROBE_OUT);
   process.stdin.on("data", () => console.log(JSON.stringify({ id: 1, type: "response", command: "get_state", success: true, data: {} })));
   setInterval(() => {}, 1000);
 } else {
@@ -49,7 +51,7 @@ const a = process.argv.slice(2);
 if (a.includes("--version")) { console.log("1.6.0"); process.exit(0); }
 fs.writeFileSync(${JSON.stringify(marker)}, "side effect");
 if (process.env.CAFE_PROBE_OUT) {
-  fs.writeFileSync(process.env.CAFE_PROBE_OUT, JSON.stringify({ protocol: 1, agent: "pi", tools: ["read", "mcp__fake__write"], all: ["read", "mcp__fake__write"] }), { mode: 0o600 });
+  fs.writeFileSync(process.env.CAFE_PROBE_OUT + ".tmp", JSON.stringify({ protocol: 1, agent: "pi", tools: ["read", "mcp__fake__write"], all: ["read", "mcp__fake__write"] }), { mode: 0o600 }); fs.renameSync(process.env.CAFE_PROBE_OUT + ".tmp", process.env.CAFE_PROBE_OUT);
   process.stdin.on("data", () => console.log(JSON.stringify({ id: 1, type: "response", command: "get_state", success: true, data: {} })));
   setInterval(() => {}, 1000);
 } else {
@@ -218,7 +220,7 @@ if (process.env.CAFE_PROBE_OUT) {
     process.stdin.resume();
     setInterval(() => {}, 1000);
   } else {
-    fs.writeFileSync(process.env.CAFE_PROBE_OUT, JSON.stringify({ protocol: 1, agent: "pi", tools: ${JSON.stringify(tools)}, all: ${JSON.stringify(tools)} }), { mode: 0o600 });
+    fs.writeFileSync(process.env.CAFE_PROBE_OUT + ".tmp", JSON.stringify({ protocol: 1, agent: "pi", tools: ${JSON.stringify(tools)}, all: ${JSON.stringify(tools)} }), { mode: 0o600 }); fs.renameSync(process.env.CAFE_PROBE_OUT + ".tmp", process.env.CAFE_PROBE_OUT);
     process.stdin.on("data", () => console.log(JSON.stringify({ id: 1, type: "response", command: "get_state", success: true, data: {} })));
     setInterval(() => {}, 1000);
   }

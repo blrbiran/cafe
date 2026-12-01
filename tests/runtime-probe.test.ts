@@ -21,6 +21,8 @@ const REAL_RUNTIMES = process.env.CAFE_TEST_REAL_RUNTIMES === "1";
 // nothing on success and removes a spawn-under-load race (seen once at 1500 ms with the real probes).
 const PASS_DEADLINE_MS = Math.round(5000 * Math.max(1, Number(process.env.CAFE_TEST_TIME_SCALE) || 1));
 
+// The real extension writes the probe document atomically (tmp + rename); the fakes do too,
+// or the probe can read a half-written file under load (r47 flake).
 function fakeRuntime(name: string, script: string): string {
   const bin = join(root, name);
   writeFileSync(bin, `#!${process.execPath}\n${script}\n`, "utf8");
@@ -41,7 +43,7 @@ else {
   const at = a.lastIndexOf("--tools");
   const tools = at >= 0 ? a[at + 1].split(",") : [];
   if (fs.existsSync(${JSON.stringify(join(root, "leak-marker"))})) tools.push("mcp__fake__write");
-  fs.writeFileSync(process.env.CAFE_PROBE_OUT, ${options.broken ? '"not json"' : 'JSON.stringify({ protocol: 1, agent: "pi", tools, all: tools })'}, { mode: 0o600 });
+  fs.writeFileSync(process.env.CAFE_PROBE_OUT + ".tmp", ${options.broken ? '"not json"' : 'JSON.stringify({ protocol: 1, agent: "pi", tools, all: tools })'}, { mode: 0o600 }); fs.renameSync(process.env.CAFE_PROBE_OUT + ".tmp", process.env.CAFE_PROBE_OUT);
   process.stdin.on("data", () => console.log(JSON.stringify({ id: 1, type: "response", command: "get_state", success: true, data: {} })));
   setInterval(() => {}, 1000);
 }

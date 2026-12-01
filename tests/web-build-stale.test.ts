@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -59,6 +59,14 @@ describe("Web source newer than its build (#266)", () => {
     expect(sourceNewerThanBuild(join(root, "dist"))).toBe(false);
     rmSync(join(root, "src"), { recursive: true });
     expect(sourceNewerThanBuild(join(root, "dist"))).toBe(false);
+  });
+
+  it("never throws on a dangling symlink in src (doctor must still answer)", () => {
+    const root = checkout();
+    age(join(root, "src", "pages", "Feed.tsx"), 60);
+    symlinkSync(join(root, "src", "gone.tsx"), join(root, "src", "pages", ".#Feed.tsx"));
+    age(join(root, "dist", "index.html"), 0);
+    expect(() => sourceNewerThanBuild(join(root, "dist"))).not.toThrow();
   });
 
   it("tells doctor to build, then restart, when a source file changed after the build", async () => {
