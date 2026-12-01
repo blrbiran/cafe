@@ -125,13 +125,7 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
     ["codex", "--agent codex"],
     ["claude", "--agent claude"],
   ] as const) {
-    const r = spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 3000 });
-    if (r.error || r.status !== 0) {
-      checks.push({ name: bin, level: "warn", detail: `${bin} not on PATH (needed for ${flag})`, next: `install ${bin} and sign in` });
-    } else {
-      const line = (r.stdout || r.stderr || "").trim().split("\n")[0] ?? "";
-      checks.push({ name: bin, level: "ok", detail: line.slice(0, 120) });
-    }
+    checks.push(runtimeVersionCheck(bin, flag, spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 3000 })));
   }
 
   const skillLinks = [join(userHome, ".claude/skills/cafe"), join(userHome, ".agents/skills/cafe")].filter((p) => existsSync(p));
@@ -255,4 +249,17 @@ export function doctorSummary(checks: Array<{ level: string }>): string {
   const n = (k: number, word: string) => `${k} ${word}${k === 1 ? "" : "s"}`;
   if (fails) return warns ? `${n(fails, "failure")}, ${n(warns, "warning")}` : n(fails, "failure");
   return warns ? `${n(warns, "warning")}, no failures` : "all checks passed";
+}
+
+/**
+ * One native runtime's doctor line. r48: under heavy load `claude --version` took longer than 3 s and
+ * doctor said "claude not on PATH" — a wrong diagnosis. Only ENOENT means missing.
+ */
+export function runtimeVersionCheck(bin: string, flag: string, r: { error?: Error; status: number | null; stdout?: string | null; stderr?: string | null }): { name: string; level: "ok" | "warn"; detail: string; next?: string } {
+  const code = (r.error as NodeJS.ErrnoException | undefined)?.code;
+  if (code === "ENOENT") return { name: bin, level: "warn", detail: `${bin} not on PATH (needed for ${flag})`, next: `install ${bin} and sign in` };
+  if (code === "ETIMEDOUT") return { name: bin, level: "warn", detail: `${bin} --version did not answer within 3 s (the machine may be busy)`, next: "run cafe doctor again" };
+  if (r.error || r.status !== 0) return { name: bin, level: "warn", detail: `${bin} --version failed (${r.error?.message ?? `exit ${r.status}`})`, next: `run ${bin} --version to see why` };
+  const line = (r.stdout || r.stderr || "").trim().split("\n")[0] ?? "";
+  return { name: bin, level: "ok", detail: line.slice(0, 120) };
 }

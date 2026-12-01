@@ -1,6 +1,10 @@
 import type { AgentRecord } from "@cafe/protocol";
 
-/** Distinct team names among registered agents (#126): the Teams nav badge was hard-coded to 0. */
-export function teamsIn(agents: AgentRecord[]): string[] {
-  return [...new Set(agents.map((a) => a.team).filter((t): t is string => typeof t === "string" && t.length > 0))].sort();
+/**
+ * Distinct team names (#126): the Teams nav badge was hard-coded to 0. r48: a fully offline team has
+ * no registered agent, so the rosters from `/api/teams` count too.
+ */
+export function teamsIn(agents: AgentRecord[], rosters: { team: string }[] = []): string[] {
+  const names = [...agents.map((a) => a.team), ...rosters.map((r) => r.team)];
+  return [...new Set(names.filter((t): t is string => typeof t === "string" && t.length > 0))].sort();
 }

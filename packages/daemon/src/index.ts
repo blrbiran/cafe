@@ -6,6 +6,7 @@ import { Daemon, type DaemonOptions } from "./daemon.ts";
 import { cafeHome, loadConfig, saveConfig } from "./config.ts";
 import { startServer, type ServerHandle } from "./server.ts";
 import { defaultProbeScript, Supervisor } from "./supervisor.ts";
+import { rosterFileMatches } from "./team-paths.ts";
 import { advertiseRoot, discoverRoots } from "./discovery.ts";
 import { advertisedAddress } from "./daemon.ts";
 import { daemonLog } from "./proc/daemonLog.ts";
@@ -302,9 +303,8 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
       });
       daemon.restoreLocalRosterWriteScopes(supervisor);
       const { reaped, skipped } = await supervisor.restore((rosterDir, team) => {
-        const current = readCafeFile(join(rosterDir, ".cafe")).team;
-        if (!current || JSON.stringify(current) !== JSON.stringify(team)) throw new Error("roster changed since the last sync; run cafe team sync");
-        daemon.assertRosterOwner(rosterDir, current);
+        if (!rosterFileMatches(rosterDir, team)) throw new Error("roster changed since the last sync; run cafe team sync");
+        daemon.assertRosterOwner(rosterDir, readCafeFile(join(rosterDir, ".cafe")).team!);
       });
       daemon.supervisor = supervisor;
       await daemon.recoverTeamRelocation();

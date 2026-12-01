@@ -7,4 +7,10 @@ describe("teamsIn (#126)", () => {
     expect(teamsIn([agent("shop"), agent("shop"), agent("lab"), agent(undefined)])).toEqual(["lab", "shop"]);
     expect(teamsIn([])).toEqual([]);
   });
+
+  // r48: a team whose members are all offline has no registered agent; the roster still counts it.
+  it("counts a roster with no registered member", () => {
+    const agent = (team?: string) => ({ agentId: "x", address: "x@h", host: "h", team } as never);
+    expect(teamsIn([agent("shop")], [{ team: "lab" }, { team: "shop" }] as never)).toEqual(["lab", "shop"]);
+  });
 });

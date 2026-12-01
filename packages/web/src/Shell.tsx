@@ -84,7 +84,7 @@ function readAgentsOpen(): boolean {
 /** #126: one rail row for a whole roster — the team name, its channel and how many members are up. */
 function NavTeam({ group, daemons, t }: { group: Extract<ReturnType<typeof groupAgents>[number], { kind: "team" }>; daemons: DaemonRecord[]; t: ReturnType<typeof useT> }) {
   const online = group.members.filter((m) => m.status !== "offline").length;
-  const duties = group.members.filter((m) => m.duty).map((m) => m.duty!).join(" · ");
+  const duties = group.duties.join(" · ");
   const running = group.members.find((m) => m.currentThread);
   return (
     <a className="nav-subagent" href={withChannel({ page: "teams" }, group.channel)} title={`${group.team} · ${hostLabel(group.host, daemons)}`}>
@@ -94,10 +94,10 @@ function NavTeam({ group, daemons, t }: { group: Extract<ReturnType<typeof group
           <span className="truncate text-sm font-semibold text-fg-strong">{group.team}</span>
           <span className="kind-tag">#{group.channel}</span>
         </div>
-        <div className="truncate text-[10px] text-muted">{duties || `${group.members.length}`}</div>
+        <div className="truncate text-[10px] text-muted">{duties || `${group.total}`}</div>
       </div>
       <span className={`text-[10px] ${online > 0 ? "text-ok" : "text-muted"}`}>
-        {running ? t.busy : `${online}/${group.members.length}`}
+        {running ? t.busy : `${online}/${group.total}`}
       </span>
     </a>
   );
@@ -293,12 +293,14 @@ export function Shell({
     .sort((a, b) => a.host.localeCompare(b.host) || a.address.localeCompare(b.address));
   // #126: a roster's members collapse into one row (`team online/total`). A member's Address is a
   // delivery detail; the rail shows the team, and the Agents page keeps the per-member duties.
-  const rail = groupAgents(baristaList);
+  // r48: rosters keep a fully offline team in the rail (its members left the registry).
+  const rosters = useStore((s) => s.teams);
+  const rail = groupAgents(baristaList, rosters);
   const baristas = baristaList;
   // #119: the channel is workspace-wide; a page without one reads it from the URL prefix.
   const navChannel = channelOfRoute(window.location.hash);
   const channels = useStore((s) => s.channels);
-  const teamCount = teamsIn(Object.values(agents)).length;
+  const teamCount = teamsIn(Object.values(agents), rosters).length;
   const nav: { page: Route["page"]; label: string; count: number; live?: boolean; route: Route }[] = [
     { page: "feed", label: t.navFeed, count: active, live: active > 0, route: { page: "feed", filter: "all", channel: navChannel } },
     { page: "teams", label: t.navTeams, count: teamCount, route: { page: "teams" } },

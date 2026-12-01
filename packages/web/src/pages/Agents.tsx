@@ -96,7 +96,7 @@ function TeamMemberCard({ group, t, daemons }: { group: Extract<ReturnType<typeo
           {group.team}
           <span className="kind-tag">#{group.channel}</span>
         </span>
-        <span className="text-xs text-muted">{online}/{group.members.length}</span>
+        <span className="text-xs text-muted">{online}/{group.total}</span>
       </div>
       <span className="mono text-xs text-muted">{hostLabel(group.host, daemons)}</span>
       <div className="flex flex-col gap-1">

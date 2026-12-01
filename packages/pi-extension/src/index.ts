@@ -201,6 +201,9 @@ export function describeThreadEvent(env: ThreadEnvelope, addr: (id: string) => s
     }
     case "order.declined":
       return `☕ ${addr(ev.agentId)} declined (threadId ${env.threadId}): ${ev.reason}`;
+    case "order.reported":
+      // v4-22: a result that arrived after the Order this session asked had closed.
+      return `☕ Report from ${addr(ev.agentId)} on your earlier request (Order ${env.orderId}, threadId ${env.threadId}):\n\n${ev.text}`;
     case "order.closed":
       return `☕ Order ${env.orderId} closed: ${ev.status}. To follow up with whoever answered, call cafe_ask with threadId "${env.threadId}".`;
     default:
@@ -227,6 +230,8 @@ interface Working {
   finalSubmission?: Promise<void>;
   /** Inject watchdog (cleared once the message is seen). */
   watchdog?: ReturnType<typeof setTimeout>;
+  /** v4-22: when this Order became the active one (the ambiguity guard compares delegation wakes). */
+  startedAt?: number;
 }
 
 const DEFAULT_INJECT_TIMEOUT_MS = 120_000;
@@ -326,6 +331,10 @@ export default function cafe(pi: ExtensionAPI) {
   let lastDelegationWake: string | undefined;
   /** Look up a delegated child's binding (used by cafe_reply's report fallback and cafe_ask). */
   const delegationFor = (child: string) => delegations.get(child);
+  /** v4-22: once a parent has been reported, its children's wakes no longer make finalResult ambiguous. */
+  const settleWakes = (parentOrderId: string) => {
+    for (const del of delegations.values()) if (del.parentOrderId === parentOrderId) del.wokeAt = undefined;
+  };
   /** Open Orders this session asked: threadId → the Order (and its waiter in wait mode). */
   type Asked = {
     orderId: string;
@@ -344,6 +353,19 @@ export default function cafe(pi: ExtensionAPI) {
     timer?: ReturnType<typeof setTimeout>;
   };
   const asked = new Map<string, Asked>();
+  /**
+   * v4-22: Orders this session asked that closed `done`, keyed by orderId (a follow-up in the same
+   * Thread must not shadow an earlier Order). A front door that delegated reports later with
+   * `order.reported`; the first report per Order wakes, later ones are shown only.
+   */
+  const awaitingReports = new Map<string, { threadId: string; closedAt: number; woke: boolean; seen: Set<string> }>();
+  const AWAITING_REPORTS_MAX = 64;
+  const AWAITING_REPORT_TTL_MS = 24 * 60 * 60 * 1000;
+  const pruneAwaitingReports = () => {
+    const cutoff = Date.now() - AWAITING_REPORT_TTL_MS;
+    for (const [orderId, entry] of awaitingReports) if (entry.closedAt < cutoff) awaitingReports.delete(orderId);
+    while (awaitingReports.size > AWAITING_REPORTS_MAX) awaitingReports.delete(awaitingReports.keys().next().value!);
+  };
   /** orderIds already queued or served, so a redelivery after a reconnect is not run twice. */
   const known = new Set<string>();
   /** Events that arrive before order/create returns (the daemon fans out during creation). */
@@ -423,7 +445,35 @@ export default function cafe(pi: ExtensionAPI) {
     );
   }
 
+  /** v4-22: show a report on an Order this session asked; true when the event was handled. */
+  function onReport(env: ThreadEnvelope): boolean {
+    pruneAwaitingReports();
+    const entry = awaitingReports.get(env.orderId);
+    if (!entry || entry.threadId !== env.threadId) return false;
+    if (entry.seen.has(env.eventId)) return true;
+    entry.seen.add(env.eventId);
+    const full = describeThreadEvent(env, addrOf);
+    if (!full) return true;
+    const content = clipForContext(full, CONTEXT_BUDGET.answer, resultPointer(env.threadId, env.orderId));
+    pi.sendMessage(
+      { customType: "cafe-reply", content, display: true, details: { threadId: env.threadId, orderId: env.orderId, event: "order.reported", tier: "answer", ...(content !== full ? { fullText: full } : {}) } },
+      { triggerTurn: !entry.woke, deliverAs: "followUp" },
+    );
+    entry.woke = true;
+    return true;
+  }
+
   function onThreadEvent(env: ThreadEnvelope): void {
+    // v4-22: a report runs first — before the delegation branch, the `asked` lookup (a follow-up may
+    // hold the Thread's newer Order) and the `early` buffer (where it used to vanish).
+    if (env.event.type === "order.reported" && onReport(env)) return;
+    // v4-22: remember a `done` close of an Order this session asked, whichever path it is on (plain,
+    // wait mode, collect, or a delegated child), so a later report can reach this session.
+    if (env.event.type === "order.closed" && env.event.status === "done" &&
+      (asked.get(env.threadId)?.orderId === env.orderId || delegations.has(env.threadId)) && !awaitingReports.has(env.orderId)) {
+      awaitingReports.set(env.orderId, { threadId: env.threadId, closedAt: Date.now(), woke: false, seen: new Set() });
+      pruneAwaitingReports();
+    }
     // #120/#197 rev.4: a delegated child's close wakes this session once, with the exact parent IDs,
     // so the front door can run the next step (or report) against the now-closed parent Order. Only
     // `order.closed` wakes — an accepted final can precede close and would double-fire.
@@ -574,7 +624,7 @@ export default function cafe(pi: ExtensionAPI) {
     }
     draining = true;
     try {
-      current = { handle: next.handle, stopHeartbeat: next.stopHeartbeat, declined: false, seen: false, frozen: false };
+      current = { handle: next.handle, stopHeartbeat: next.stopHeartbeat, declined: false, seen: false, frozen: false, startedAt: Date.now() };
       armWatchdog(current, injectTimeoutMs());
       void client.setStatus("busy").catch(() => {});
       pi.sendMessage(
@@ -752,6 +802,12 @@ export default function cafe(pi: ExtensionAPI) {
       c.onConnect((rec) => {
         setUiStatus(rec ? `☕ ${rec.address}` : "☕ cafe");
         void refreshRegistry(c);
+        // v4-22: a new connection has no subscriptions; catch up (and re-subscribe) for reports.
+        for (const [orderId, entry] of awaitingReports) {
+          void c.resumeOrderResults(entry.threadId, orderId).then((events) => {
+            for (const event of events) if (event.event.type === "order.reported") onThreadEvent(event);
+          }).catch(() => {});
+        }
         for (const [threadId, entry] of asked) {
           if (!entry.collected) continue;
           void c.resumeOrderResults(threadId, entry.orderId).then((events) => {
@@ -1197,12 +1253,12 @@ export default function cafe(pi: ExtensionAPI) {
   pi.registerTool(strictTool({
     name: "cafe_reply",
     label: "cafe reply",
-    description: "Send interim progress for the active Cafe Order. Use finalResult to submit the active human Order's final result. Provide both reportThreadId and reportOrderId to report after a human Order closed.",
+    description: "Send interim progress for the active Cafe Order. Use finalResult to submit the active Order's final result (a person or an Agent asked it). Provide both reportThreadId and reportOrderId to report to whoever asked after their Order closed.",
     parameters: Type.Object({
       text: Type.String(),
-      finalResult: Type.Optional(Type.Boolean({ description: "Submit the final result for the human Order this Agent is handling." })),
-      reportThreadId: Type.Optional(Type.String({ description: "Original human Thread for a result report." })),
-      reportOrderId: Type.Optional(Type.String({ description: "Original human Order for a result report." })),
+      finalResult: Type.Optional(Type.Boolean({ description: "Submit the final result for the Order this Agent is handling (or, after a delegated task finished, report it to whoever asked)." })),
+      reportThreadId: Type.Optional(Type.String({ description: "Original Thread for a result report." })),
+      reportOrderId: Type.Optional(Type.String({ description: "Original Order for a result report." })),
       // #209: interim progress on another Order this agent holds, not only the active one.
       threadId: Type.Optional(Type.String({ description: "Reply to this Thread's open Order instead of the active one." })),
       orderId: Type.Optional(Type.String({ description: "With threadId: the exact Order to reply to." })),
@@ -1220,13 +1276,21 @@ export default function cafe(pi: ExtensionAPI) {
           const target = delegationFor(params.reportThreadId ?? lastDelegationWake ?? "");
           if (target) {
             await requireClient().report({ threadId: target.parentThreadId, orderId: target.parentOrderId, text: params.text });
-            return text("Report added to the original human conversation.");
+            settleWakes(target.parentOrderId);
+            return text("Report added to the original conversation.");
           }
-          throw new Error("No active human Cafe Order to finalize.");
+          throw new Error("No active Cafe Order to finalize, and no delegated task to report. To report to an earlier asker, pass reportThreadId and reportOrderId.");
         }
         const { threadId, orderId, from, origin } = w.handle.order;
-        if (!from.id.startsWith("cli:") || origin === "agent") throw new Error("Only a human Order can receive a final task result.");
+        // v4-22: a delegated task of ANOTHER (closed) Order woke this session after the active Order
+        // arrived. Which one does this result finish? Refuse rather than finalize the wrong Order.
+        const woke = lastDelegationWake ? delegationFor(lastDelegationWake) : undefined;
+        if (woke?.wokeAt !== undefined && woke.wokeAt > (w.startedAt ?? 0) && woke.parentOrderId !== orderId) {
+          throw new Error(`Two Orders could take this result. To report the delegated task (child ${woke.childThreadId}), use cafe_reply({ reportThreadId: "${woke.parentThreadId}", reportOrderId: "${woke.parentOrderId}", text }). To answer the active Order (${orderId}), call cafe_reply({ finalResult: true, text }) after reporting, or just end your turn with the answer.`);
+        }
         if (w.finalSubmission) throw new Error("The final reply was already submitted or is in progress.");
+        // v4-22: an Agent asked. Its final reply IS the answer; no report (one wake for the asker).
+        const agentAsked = !from.id.startsWith("cli:") || origin === "agent";
         if (params.reportThreadId !== undefined || params.reportOrderId !== undefined || params.attachments?.length || !params.text.trim() || params.text.length > 12_000) {
           throw new Error("A final result uses the active Order's identifiers and requires text only, up to 12000 characters.");
         }
@@ -1241,6 +1305,7 @@ export default function cafe(pi: ExtensionAPI) {
           }
           return text(`Cafe could not confirm the final reply. Check Thread ${threadId} for Order ${orderId} before retrying. If the reply landed, complete the report with cafe_reply using reportThreadId=${threadId}, reportOrderId=${orderId}, and the same text.`);
         }
+        if (agentAsked) return text("Final reply sent to the Agent that asked.");
         try {
           for (let attempt = 0; ; attempt++) {
             try {
@@ -1259,7 +1324,8 @@ export default function cafe(pi: ExtensionAPI) {
       if (params.reportThreadId || params.reportOrderId) {
         if (!params.reportThreadId || !params.reportOrderId || params.attachments?.length) throw new Error("A result report requires both original identifiers and text only.");
         await requireClient().report({ threadId: params.reportThreadId, orderId: params.reportOrderId, text: params.text });
-        return text("Report added to the original human conversation.");
+        settleWakes(params.reportOrderId);
+        return text("Report added to the original conversation.");
       }
       // #209: an explicit (threadId, orderId) targets another Order this agent holds.
       if (params.threadId || params.orderId) {

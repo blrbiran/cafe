@@ -1,4 +1,4 @@
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -128,6 +128,8 @@ export interface SupervisorOptions {
   onTeamMemberStopping?: (rosterDir: string, member: string) => void;
   /** Override the isolated Pi/OMP no-model isolation probe (tests only). */
   probeScript?: string;
+  /** First read-only probe deadline; each retry doubles it, up to 30 s (default 4 s). */
+  probeDeadlineMs?: number;
   /**
    * Tests only: launch a read-only worker whose binary is not a supported Pi/OMP runtime without
    * the isolation probe. Production never sets this; an unknown read-only binary stays refused.
@@ -268,16 +270,45 @@ function agentKind(bin: string): "pi" | "omp" | undefined {
   const name = basename(bin).toLowerCase();
   return name === "pi" ? "pi" : name === "omp" ? "omp" : undefined;
 }
-function runtimeVersion(binary: string, agent: ReadonlyAgent, home: string): string | undefined {
-  const version = spawnSync(binary, ["--version"], { encoding: "utf8", timeout: 5000, env: sanitizedEnv(home) });
+/**
+ * r48: a child process run without blocking the daemon. `spawnSync` inside the async probe froze
+ * the whole event loop (HTTP, WebSocket, pings) for every probe; on a busy machine `cafe` itself
+ * timed out reaching the daemon. `error.code` is "ETIMEDOUT" when the timeout killed it.
+ */
+function runAsync(command: string, args: string[], options: { cwd?: string; env: NodeJS.ProcessEnv; timeout: number }): Promise<{ status: number | null; stdout: string; stderr: string; error?: NodeJS.ErrnoException }> {
+  return new Promise((done) => {
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let child: ChildProcess;
+    try {
+      child = spawn(command, args, { cwd: options.cwd, env: options.env, stdio: ["ignore", "pipe", "pipe"] });
+    } catch (error) {
+      done({ status: null, stdout, stderr, error: error as NodeJS.ErrnoException });
+      return;
+    }
+    child.stdout!.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+    child.stderr!.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
+    const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, options.timeout);
+    let spawnError: NodeJS.ErrnoException | undefined;
+    child.on("error", (error) => { spawnError = error as NodeJS.ErrnoException; });
+    child.on("close", (status) => {
+      clearTimeout(timer);
+      const error = timedOut ? Object.assign(new Error(`spawn ${command} ETIMEDOUT`), { code: "ETIMEDOUT" }) as NodeJS.ErrnoException : spawnError;
+      done({ status, stdout, stderr, ...(error ? { error } : {}) });
+    });
+  });
+}
+
+async function runtimeVersion(binary: string, agent: ReadonlyAgent, home: string): Promise<string | undefined> {
+  const version = await runAsync(binary, ["--version"], { env: sanitizedEnv(home), timeout: 5000 });
   if (version.error || version.status !== 0) return undefined;
   const reported = `${version.stdout}${version.stderr}`.trim();
   const match = READONLY_RUNTIMES[agent].version.exec(reported);
   return match ? `${match[1]}.${match[2]}` : undefined;
 }
 
-function compatibleRuntime(binary: string, agent: ReadonlyAgent, home: string): boolean {
-  const reported = runtimeVersion(binary, agent, home);
+function compatibleVersion(reported: string | undefined, agent: ReadonlyAgent): boolean {
   // #230: a minor bump (19.0 → 19.1) used to fail-closed even though the isolation probe (which
   // runs first and already passed) is the real test. Accept any version that shares the tested
   // MAJOR; the probe is what proves the tool surface, the version only bounds the blast radius.
@@ -350,12 +381,12 @@ export async function probeReadonlyRuntime(binary: string, agent: ReadonlyAgent,
   // the caller gets the honest verdict (e.g. `tool_leak` naming the leaked tool). Only when the probe
   // itself passes do we treat an untested version as `unsupported_runtime`, and we name both binaries.
   const out = join(opts.home, `runtime-probe-${process.pid}-${Date.now()}.json`);
-  const observedVersion = runtimeVersion(realBinary, agent, opts.home);
+  const observedVersion = await runtimeVersion(realBinary, agent, opts.home);
   const deadlineMs = Math.max(500, Math.min(30_000, opts.deadlineMs ?? 4000));
-  const result = spawnSync(process.execPath, [opts.probeScript, realBinary, agent, realExtension, out, ...args], {
+  const result = await runAsync(process.execPath, [opts.probeScript, realBinary, agent, realExtension, out, ...args], {
     cwd: tmpdir(),
     env: { ...sanitizedEnv(opts.home), CAFE_PROBE: "", CAFE_PROBE_OUT: "", CAFE_PROBE_EXPECTED: expected.join(","), CAFE_PROBE_DEADLINE_MS: String(deadlineMs), CAFE_PROBE_HOME: join(opts.home, "runtime-probe-home") },
-    encoding: "utf8", timeout: deadlineMs + 2000, killSignal: "SIGKILL",
+    timeout: deadlineMs + 2000,
   });
   try { rmSync(out, { force: true }); } catch { /* best effort */ }
   let outcome: { supported?: boolean; code?: ProbeCode; reason?: string; protocol?: number; tools?: string[] };
@@ -380,7 +411,7 @@ export async function probeReadonlyRuntime(binary: string, agent: ReadonlyAgent,
   // #230: an untested MAJOR is fail-closed (a different major may ship a write tool the probe
   // cannot see); a compatible MAJOR that passed isolation is accepted. The probe result is the
   // real test, so `tool_leak` is reported as such before any version verdict.
-  if (response.supported && !compatibleRuntime(realBinary, agent, opts.home)) {
+  if (response.supported && !compatibleVersion(observedVersion, agent)) {
     response = { ...response, supported: false, code: "unsupported_runtime", reason: `isolation passed at ${realBinary}${observedVersion ? ` (${agent} ${observedVersion}.x)` : ""}, but this major version is not in Cafe's tested read-only table (${agent} ${READONLY_RUNTIMES[agent].tested}.x)` };
   }
   if (response.supported && hashFile(realBinary) !== binaryHash) {
@@ -454,6 +485,7 @@ export class Supervisor {
   private readonly onTeamMemberStopping?: (rosterDir: string, member: string) => void;
   private readonly home: string;
   private readonly probeScript?: string;
+  private readonly probeDeadlineMs: number;
   private readonly trustUnverifiedRuntime: boolean;
 
   constructor(opts: SupervisorOptions) {
@@ -486,6 +518,7 @@ export class Supervisor {
     this.onTeamMemberStopping = opts.onTeamMemberStopping;
     this.home = opts.home;
     this.probeScript = opts.probeScript;
+    this.probeDeadlineMs = opts.probeDeadlineMs ?? 4000;
     this.trustUnverifiedRuntime = opts.trustUnverifiedRuntime === true;
     this.env = {
       ...process.env,
@@ -1329,6 +1362,8 @@ export class Supervisor {
       }
       w.pendingProbe = probeReadonlyRuntime(bin, agent, this.extension, {
         home: this.home, probeScript: this.probeScript, path: this.env.PATH, args: this.runtimeArgs(w),
+        // r48: a retry after a timeout gets twice the time; the first attempt keeps the default.
+        deadlineMs: Math.min(30_000, this.probeDeadlineMs * 2 ** (w.probeAttempts ?? 0)),
       }).catch((error: unknown): ProbeResult => ({
         supported: false, binaryHash: "", code: "probe_unavailable", reason: `isolation preflight failed: ${(error as Error).message}`,
       })).then((probe) => {
@@ -1350,7 +1385,10 @@ export class Supervisor {
           }
           w.failed = true;
           w.probeCode = probe.code;
-          w.lastError = `read-only ${agent} runtime is unsupported${probe.code ? ` (${probe.code})` : ""}: ${probe.reason ?? "isolation probe failed"}`;
+          // r48: a timeout is "the check was slow" (seen at load 60+), not a verdict on the runtime.
+          w.lastError = probe.code === "probe_timeout"
+            ? `read-only ${agent} check did not finish in time after ${w.probeAttempts} tries (the machine may be busy); the worker was not started. Retry with \`cafe team start\` (team member) or \`cafe barista start\` once the load drops.`
+            : `read-only ${agent} runtime is unsupported${probe.code ? ` (${probe.code})` : ""}: ${probe.reason ?? "isolation probe failed"}`;
           this.log(`worker ${bin}: ${w.lastError}`);
           this.save();
           return;

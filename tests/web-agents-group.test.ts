@@ -69,3 +69,38 @@ describe("party labels in a Thread (#126)", () => {
     expect(asker.who).toBe("developer · teamlab");
   });
 });
+
+// #126 criterion 2 (r48): a member that disconnects is removed from the registry, so a team whose
+// members are all offline vanished from the rail and from the Teams count. The roster (`/api/teams`)
+// is authoritative: an offline team keeps its row as `0/total`.
+describe("offline teams stay in the rail (#126)", () => {
+  const view = (over: Record<string, unknown> = {}) => ({
+    team: "lab", host: "h", channel: "lab", online: 0, total: 4, openThreads: 0,
+    roster: [
+      { name: "orch", duty: "orchestrator", mode: "headless", dir: "." },
+      { name: "dev", duty: "developer", mode: "headless", dir: "d" },
+      { name: "rev", duty: "reviewer", mode: "headless", dir: "r" },
+      { name: "mon", duty: "monitor", mode: "headless", dir: "l", observer: true },
+    ],
+    ...over,
+  });
+
+  it("adds a team with no registered member as an empty group with the roster's total and duties", () => {
+    const groups = groupAgents([agent({ agentId: "3", name: "solo", address: "solo@h" })], [view()] as never);
+    const team = groups.find((g) => g.kind === "team");
+    expect(team).toMatchObject({ kind: "team", team: "lab", channel: "lab", host: "h", total: 4, members: [] });
+    expect(team && team.kind === "team" ? team.duties : []).toEqual(["orchestrator", "developer", "reviewer", "monitor"]);
+  });
+
+  it("takes the roster total when only some members are registered", () => {
+    const groups = groupAgents([agent({ agentId: "1", name: "orch", member: "orch", team: "lab", teamChannel: "lab", duty: "orchestrator" })], [view({ online: 1 })] as never);
+    expect(groups).toHaveLength(1);
+    expect(groups[0]).toMatchObject({ kind: "team", total: 4 });
+    expect(groups[0]!.members).toHaveLength(1);
+  });
+
+  it("keeps today's grouping when no roster is known", () => {
+    const groups = groupAgents([agent({ agentId: "1", name: "orch", member: "orch", team: "lab", teamChannel: "lab" })]);
+    expect(groups[0]).toMatchObject({ kind: "team", total: 1 });
+  });
+});

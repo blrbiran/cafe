@@ -69,7 +69,9 @@ import {
   type TeamRosterStateResult,
   renderTeamPlaybook,
   SUBTHREAD_REPLY_CHARS,
+  canonicalJson,
 } from "@cafe/protocol";
+import { didYouMean } from "./suggest.ts";
 import { Peer, RpcError } from "@cafe/protocol/peer";
 import { type CafeConfig, diffConfig, loadConfig, saveConfig } from "./config.ts";
 import { HINT_WINDOW_MS, computeHints, identityOf, orderKeywords } from "./hints.ts";
@@ -86,14 +88,6 @@ const PERSON_LABELS = new Set(["cli", "web"]);
 const rosterKey = (t: { host: string; team: string; channel: string }): string => `${t.host}/${t.team}/${t.channel}`;
 const OwnershipKey = AgentIdentity.shape.resumeAgentId.unwrap().regex(/^[0-9a-f]{64}$/);
 const ownershipDigest = (key: string): string => createHash("sha256").update(key).digest("hex");
-
-function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-  if (value && typeof value === "object") {
-    return `{${Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(",")}}`;
-  }
-  return JSON.stringify(value);
-}
 
 function assignmentHash(order: Order, targetAgentId: string, targetHostId: string): string {
   // Hash the JSON wire shape so omitted optional properties match on reload and at the recipient.
@@ -1400,8 +1394,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       const order = this.findParentOrder(p.orderId, p.threadId);
       const delivery = order?.threadId === p.threadId && this.findDelivery(order, agentId, this.host, true);
-      if (!order?.from.id.startsWith("cli:") || !delivery) {
-        throw new RpcError("not_a_target", "only a recipient of the original human Order can report its result");
+      // v4-22: a report goes to whoever asked — a person or an Agent. Authorization is about the
+      // reporter: a protected delivered recipient of this exact Order, after it closed.
+      if (!order || !delivery) {
+        throw new RpcError("not_a_target", "only a recipient of the original Order can report its result");
       }
       if (!this.closingEvent(p.threadId, p.orderId)) throw new RpcError("order_open", "reply to the open Order instead");
       const meta = this.metas.get(order.threadId) ?? this.store.getThread(order.threadId)!;
@@ -1459,7 +1455,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         if (env.event.type === "order.replaced" && env.event.previousOrderId === p.orderId) {
           return [{ ...env, orderId: p.orderId, event: { type: "order.closed", status: "cancelled" } } satisfies ThreadEnvelope];
         }
-        return env.event.type === "order.closed" || env.event.type === "order.declined" ? [env] : [];
+        // v4-22: a report on the Order after it closed, so a briefly disconnected asker catches up.
+        return env.event.type === "order.closed" || env.event.type === "order.declined" || env.event.type === "order.reported" ? [env] : [];
       }).slice(-21);
     });
     // v4-21: the whole result of an Order this Agent asked, for a member whose context received a
@@ -1810,6 +1807,18 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     if (owners.length === 1 && owners[0]!.authoritative) return { team: owners[0] };
     return owners.length ? { ambiguous: true } : {};
+  }
+
+  /**
+   * Names a caller could have meant (r48 "did you mean"): members and duties of the team in scope
+   * first; with no scope, every live roster's team, member and duty names and the registered Agents.
+   */
+  private recipientNames(order: Order): string[] {
+    const { team } = this.teamScope(order);
+    const rosters = team ? [team] : this.liveRosters();
+    const names = rosters.flatMap((t) => [t.team, ...t.members.flatMap((m) => [m.name, ...(m.duty ? [m.duty] : [])])]);
+    if (!team) names.push(...this.registry.all().filter((r) => r.role === "barista").map((r) => r.name));
+    return [...new Set(names)];
   }
 
   /** A duty is a roster label in the current team scope. */
@@ -4084,6 +4093,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (person) return personFailure(person);
       // #117: `unknown_duty` (a roster exists but nobody holds this duty) must reach the caller;
       // only a name that is not a member, team or duty is `unknown_team`.
+      // r48: a name that is no member, team or duty anywhere is not a "duty"; say "unknown target".
+      if (duty.failure === "unknown_team") {
+        return { targets: [], mode: "unicast", reason: `unknown target ${order.to}${didYouMean(parsed.name, this.recipientNames(order))}`, router: "explicit", candidates: [], failure: "unknown_team" };
+      }
       if (duty.failure) {
         const names =
           duty.failure === "ambiguous_duty"
@@ -4098,11 +4111,18 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           : duty.failure === "not_in_roster" ? `: ${parsed.name} is held by an Agent outside this roster (${this.registry.all()
               .filter((r) => r.role === "barista" && r.status !== "offline" && (r.duty ?? "").trim().toLowerCase() === parsed.name.trim().toLowerCase())
               .map((r) => r.address).join(", ")}); add it to the roster or address that Agent by name`
+          // r48: a misspelled duty names the likely one ("duty revewer (did you mean reviewer?)").
+          : duty.failure === "unknown_duty" ? didYouMean(parsed.name, this.recipientNames(order))
           : "";
+        // r48: a name no member or duty of the team carries is not "a duty"; say where it was looked for.
+        if (duty.failure === "unknown_duty") {
+          const scope = this.teamScope(order).team;
+          return { targets: [], mode: "unicast", reason: `no member or duty named ${parsed.name}${scope ? ` in team ${scope.team}` : ""}${why}`, router: "explicit", candidates: [], failure: duty.failure };
+        }
         return { targets: [], mode: "unicast", reason: `duty ${parsed.name}${names}${why}`, router: "explicit", candidates: [], failure: duty.failure };
       }
-      // Neither an agent, a team, nor a duty: keep the v4-11 diagnostic.
-      return { targets: [], mode: "unicast", reason: `unknown target ${order.to}`, router: "explicit", candidates: [], failure: "unknown_team" };
+      // Neither an agent, a team, nor a duty: keep the v4-11 diagnostic, plus a likely name (r48).
+      return { targets: [], mode: "unicast", reason: `unknown target ${order.to}${didYouMean(parsed.name, this.recipientNames(order))}`, router: "explicit", candidates: [], failure: "unknown_team" };
     }
     return { targets: [], mode: "unicast", reason: `no online barista at ${order.to}`, router: "explicit", candidates: [], failure: "no_online_barista" };
   }

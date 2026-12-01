@@ -189,6 +189,25 @@ export const TeamRosterUpdate = z.object({
 export type TeamRosterUpdate = z.infer<typeof TeamRosterUpdate>;
 
 /**
+ * JSON with sorted object keys, for comparing or hashing parsed documents. r48: comparing a roster
+ * with JSON.stringify depended on key order (a parsed `.cafe` appends `team.name`, a TeamSpec puts it
+ * first), so an unchanged roster read as changed.
+ */
+export function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    return `{${Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+/** Same JSON content regardless of key order; `undefined` properties count as absent. */
+export function sameJson(a: unknown, b: unknown): boolean {
+  const wire = (v: unknown) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
+  return canonicalJson(wire(a)) === canonicalJson(wire(b));
+}
+
+/**
  * #115: the one-line note an online member sees after a roster change. One renderer for every
  * client (pi/omp, serve, bridge), so a front-door handover names the new front door instead of
  * only `~a, ~dev`. When the front door is unchanged the note is the unchanged short form.
@@ -243,14 +262,20 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
           ? ["- In Pi/OMP, use the registered cafe_ask tool with delegate: true to link the assignment to the active Order. Use the registered runtime for Agent delegation."]
           : ["- This process's cafe_ask has no delegate option (older build): assign work by telling the member directly, and restart the member to gain delegate."])
         : ["- In Pi/OMP, use the registered cafe_ask tool with delegate: true to link the assignment to the active Order. If cafe_ask has no delegate option, this process runs an older build: confirm with `cafe_ask --help` and restart it before relying on multi-step delegation."]),
-      "- Send an interim only when the plan changes or something blocks; the person sees it without anyone being woken. In Pi/OMP, use cafe_reply with finalResult: true to submit the result of the active human Order. If you already answered the original Order, use cafe_reply with reportThreadId and reportOrderId.",
+      "- Send an interim only when the plan changes or something blocks; the person sees it without anyone being woken. In Pi/OMP, use cafe_reply with finalResult: true to submit the result of the active Order. If you already answered the original Order, use cafe_reply with reportThreadId and reportOrderId.",
       ...(self.toolFeatures && !self.toolFeatures.includes("delegate")
         ? ["- Multi-step work needs delegate, which this process lacks: restart the member to gain it. Until then, send each step as an explicit order with to: \"<member>\" and report what was done with cafe_reply({ finalResult: true })."]
         : ["- Multi-step work: delegate with cafe_ask({ delegate: true, to }) and remember one thing — your closing text ends the Order, so it is fine for the work to continue after it. When a delegated task finishes you are woken with the parentThreadId/parentOrderId; run the next step with cafe_ask({ delegate: true, parentThreadId, parentOrderId, to }) or finish with cafe_reply({ finalResult: true })."]),
       // #176: "unless it is small" was not decidable. The rule below is: a model can apply it and a
       // person can check it afterwards (`cafe thread` says "delegated N" or "finished it alone").
       "- Answer yourself only when it needs no file changes and no commands beyond reading. Anything else goes to the member whose duty fits; if no member fits, say so in your reply and why you did it yourself.",
-      "- Report to the person who asked you with a normal reply. Say what was done, where (branch and commit when code changed), and what is still open; merging stays with the person unless they asked for it.",
+      "- Report to whoever asked you (a person or an Agent) with a normal reply. Say what was done, where (branch and commit when code changed), and what is still open; merging stays with the person unless they asked for it.",
+      "- When you assign a review, name the branch and the commit to review.",
+      // v4-22 (r48): a wake turn has no active Order; its plain text was lost.
+      "- Text you write after a delegated task finishes reaches nobody unless you send it with cafe_reply (finalResult: true, or reportThreadId and reportOrderId).",
+      // r48: told by the monitor that a person's request had failed, the front door resent it on its
+      // own (twice): duplicate work nobody asked for, and with a writer it could duplicate a commit.
+      "- A failed request you did not receive is the asker's: do not resend or redo it. Reply with what failed and how the asker can retry; act only if the asker asks you to.",
     );
   } else if (self.observer) {
     // #123/#127: an observer is not a worker. Saying "do the work" made mon take Orders, run work
@@ -285,6 +310,11 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       "- When you report a cause, include the command you ran and its raw output; one sample is not a pattern.",
       // #124: cafe never runs git; say where the change is so the front door and the person can find it.
       "- If you changed files in a git repository, name the branch and the commit in your reply; do not merge unless the Order asks for it.",
+      // r48: "tests pass" must be checkable by the next reader, not taken on someone's word.
+      "- When you say tests pass, paste the command and the last lines of its raw output.",
+      // r48 (owner chose option b): a read-only reviewer had no shell and could only trust the
+      // developer. The reviewer runs the tests itself on the exact commit, in its own directory.
+      "- When you review a change, check out the exact commit in your own directory (git checkout --detach <commit>) and run its tests yourself. Do not commit in a review; report findings. If you cannot run them, say so plainly.",
     );
   }
   return lines.join("\n");

@@ -42,6 +42,38 @@ describe("playbook boundaries (#127, #128)", () => {
     expect(play(roster[0]!)).toMatch(/merging stays with the person/);
   });
 
+  // r48 (owner chose option b): a read-only reviewer had no shell, so "tests pass" rested on the
+  // developer's word. A reviewer now runs the tests itself on the exact commit, in its own directory.
+  it("asks a reviewer to run the tests itself on the exact commit, without committing", () => {
+    const text = play(roster[1]!);
+    expect(text).toMatch(/When you review a change, check out the exact commit in your own directory \(git checkout --detach <commit>\) and run its tests yourself/);
+    expect(text).toMatch(/Do not commit in a review/);
+    expect(text).toMatch(/If you cannot run them, say so plainly/);
+  });
+
+  it("asks for the test command and its raw output whenever tests are said to pass", () => {
+    expect(play(roster[1]!)).toMatch(/When you say tests pass, paste the command and the last lines of its raw output/);
+  });
+
+  it("asks the front door to name the branch and commit when it assigns a review", () => {
+    expect(play(roster[0]!)).toMatch(/When you assign a review, name the branch and the commit to review/);
+  });
+
+  // r48 live run: after the monitor reported two failed requests from a person, the front door resent
+  // both on its own — a second review and a second test run nobody asked for.
+  it("tells the front door not to redo another asker's failed request", () => {
+    expect(play(roster[0]!)).toMatch(/A failed request you did not receive is the asker's: do not resend or redo it/);
+  });
+
+  // v4-22 (r48 live run B): the front door wrote a delegated result as plain text in the wake turn,
+  // and an Agent that asked never got it; the playbook said "human Order" and "the person".
+  it("tells the front door how a result reaches whoever asked", () => {
+    const text = play(roster[0]!);
+    expect(text).toMatch(/Text you write after a delegated task finishes reaches nobody unless you send it with cafe_reply/);
+    expect(text).toMatch(/Report to whoever asked you \(a person or an Agent\)/);
+    expect(text).not.toMatch(/human Order/);
+  });
+
   // v4-21 (#271): interims are cheap to show and expensive to read; ask for fewer.
   it("asks for an interim only when the plan changes or something blocks", () => {
     expect(play(roster[0]!)).toMatch(/Send an interim only when the plan changes or something blocks/);
