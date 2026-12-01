@@ -2560,6 +2560,52 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.log(`roster ${team.name} published from ${rosterDir}`);
   }
 
+  /** Every stored roster record, including tombstones (#264: the remove path must see them). */
+  allTeamRecords(): TeamRecord[] {
+    return [...this.teamRecords.values()];
+  }
+
+  /**
+   * #264: tombstones (`removed: true`) exist so a delayed roster update cannot resurrect a team, but
+   * they had no lifecycle end: they were filtered out of every view and could not be removed again.
+   * A tombstone may be purged when nothing still refers to it — no open Thread in its channel and no
+   * rosterOwner pin for one of its directories. `dryRun` reports the same decision without writing.
+   */
+  pruneTeams(opts: { dryRun?: boolean; host?: string } = {}): { purged: string[]; wouldPurge: string[]; skipped: Array<{ team: string; channel: string; reason: string }> } {
+    const host = opts.host ?? this.host;
+    const owners = this.store.getKv<Record<string, string>>("rosterOwners") ?? {};
+    const purged: string[] = [];
+    const wouldPurge: string[] = [];
+    const skipped: Array<{ team: string; channel: string; reason: string }> = [];
+    const open = (channel: string) => this.store.listThreadsIn(channel, 200).some((m) => m.status === "routing" || m.status === "delivering" || m.status === "working");
+    for (const [key, t] of [...this.teamRecords]) {
+      if (!t.removed || t.host !== host) continue;
+      const pinned = Object.keys(owners).some((k) => k.startsWith(`${t.host}/${t.team}/`));
+      if (open(t.channel ?? DEFAULT_CHANNEL)) {
+        skipped.push({ team: t.team, channel: t.channel ?? DEFAULT_CHANNEL, reason: "an open Thread still uses this channel" });
+        continue;
+      }
+      if (pinned) {
+        skipped.push({ team: t.team, channel: t.channel ?? DEFAULT_CHANNEL, reason: "a rosterOwner still points at a directory for it" });
+        continue;
+      }
+      // Report the team name; the channel is carried separately in `skipped` for diagnosis.
+      const name = t.team;
+      if (opts.dryRun) wouldPurge.push(name);
+      else {
+        this.teamRecords.delete(key);
+        purged.push(name);
+      }
+    }
+    if (!opts.dryRun && purged.length) {
+      this.saveTeams();
+      // A child cannot broadcast; the Root stores the purge and re-broadcasts the absence is implied
+      // by the tombstone never returning. Only log here — peers drop a purged record on next sync.
+      this.log(`purged ${purged.length} team tombstone(s): ${purged.join(", ")}`);
+    }
+    return { purged, wouldPurge, skipped };
+  }
+
   /** Remove a roster everywhere the network remembers it (v4-13, #113). Returns how many records were tombstoned. */
   removeTeam(teamName: string, host: string = this.host, from?: Peer, channel?: string): number {
     let removed = 0;

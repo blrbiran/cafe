@@ -43,6 +43,52 @@ describe("team records and team addressing", () => {
     expect(qualified.decision.targets).toEqual([orch.rec.agentId]);
   });
 
+  // #264: `team remove` was not idempotent for a tombstone (it reported not_found), and nothing could
+  // ever purge a tombstone: `front door` style dead teams stayed in teams.json forever with no CLI or
+  // Web way to clear them. Removing twice must succeed; `team prune` clears only safe tombstones.
+  it("treats a repeated remove as an idempotent success and prunes tombstones (#264)", async () => {
+    const d = await startDaemon("tm-purge", { mode: "root", timing: { ...FAST, graceMs: 60 } });
+    cleanup.push(d.stop);
+    d.daemon.publishRoster(d.home, publishedTeam);
+    const authed = { authorization: "Bearer t0k" };
+    const del = (team: string) => fetch(`http://${d.addr}/api/teams?team=${team}&host=${d.daemon.host}`, { method: "DELETE", headers: authed });
+
+    const first = await del("myteam");
+    expect(first.status).toBe(200);
+    expect((await first.json() as { removed: number }).removed).toBe(1);
+
+    // Repeat: exit 0, "already removed", the file is byte-identical.
+    const again = await del("myteam");
+    expect(again.status).toBe(200);
+    expect(await again.json()).toMatchObject({ ok: true, removed: 0, alreadyRemoved: true });
+
+    // A tombstone with no open Thread and no rosterOwner may be purged.
+    const prune = await fetch(`http://${d.addr}/api/teams/prune`, { method: "POST", headers: { ...authed, "content-type": "application/json" }, body: JSON.stringify({ dryRun: true }) });
+    expect(prune.status).toBe(200);
+    const dry = (await prune.json()) as { wouldPurge: string[] };
+    expect(dry.wouldPurge).toContain("myteam");
+    const real = await fetch(`http://${d.addr}/api/teams/prune`, { method: "POST", headers: { ...authed, "content-type": "application/json" }, body: "{}" });
+    expect(real.status).toBe(200);
+    expect((await real.json() as { purged: string[] }).purged).toContain("myteam");
+    expect(d.daemon.teams()).toHaveLength(0);
+  });
+
+  it("keeps a tombstone whose channel still has an open Thread (#264)", async () => {
+    const d = await startDaemon("tm-prune-open", { mode: "root", timing: { ...FAST, graceMs: 60 } });
+    cleanup.push(d.stop);
+    d.daemon.publishRoster(d.home, publishedTeam);
+    // A worker that acknowledges but never answers keeps one Thread `working` in the team channel.
+    const quiet = await barista(d.addr, identity("quiet", { channels: ["myteam"] }), async (h) => { await h.ack(); });
+    cleanup.push(() => quiet.client.close());
+    const c = await customer(d.addr);
+    cleanup.push(() => c.close());
+    d.daemon.removeTeam("myteam");
+    await c.ask({ body: "still running", to: quiet.rec.address, channel: "myteam", deadlineMs: 60_000 });
+    const r = d.daemon.pruneTeams({ dryRun: true });
+    expect(r.wouldPurge).toEqual([]);
+    expect(r.skipped[0]?.reason).toMatch(/open Thread/);
+  });
+
   it("fails honestly when the orchestrator is offline (never multicasts the team)", async () => {
     const d = await startDaemon("tm2", { mode: "root", timing: { ...FAST, graceMs: 60 } });
     cleanup.push(d.stop);

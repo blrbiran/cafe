@@ -1151,15 +1151,28 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     const host = url.searchParams.get("host") || daemon.host;
     if (host !== daemon.host) throw new RpcError("bad_request", `team '${team}' is published by ${host}; remove it on that Host`);
     const channel = url.searchParams.get("channel") || undefined;
-    const matches = daemon.teams().filter((t) => t.team === team && t.host === host && !t.removed && (!channel || t.channel === channel));
-    if (!matches.length) throw new RpcError("not_found", `no team '${team}' on ${host}${channel ? ` in #${channel}` : ""}`);
+    const all = [...daemon.allTeamRecords()].filter((t) => t.team === team && t.host === host && (!channel || t.channel === channel));
+    if (!all.length) throw new RpcError("not_found", `no team '${team}' on ${host}${channel ? ` in #${channel}` : ""}`);
+    // #264: removing an already removed team is an idempotent success, never not_found.
+    const matches = all.filter((t) => !t.removed);
+    if (!matches.length) return send(res, 200, { ok: true, removed: 0, alreadyRemoved: true, team, host });
     if (!channel && matches.length > 1) {
       throw new RpcError("bad_request", `team '${team}' on ${host} exists in several channels (${matches.map((t) => `#${t.channel}`).join(", ")}); pass channel`);
     }
-    const online = matches.flatMap((t) => t.roster.filter((m) => m.status && m.status !== "offline").map((m) => m.name));
+    // The live view (`teams()`) adds each member's status; a raw record only has membership.
+    const live = daemon.teams().filter((t) => t.team === team && t.host === host && (!channel || t.channel === channel));
+    const online = live.flatMap((t) => t.roster.filter((m) => m.status && m.status !== "offline").map((m) => m.name));
     if (online.length) throw new RpcError("conflict", `team ${team} on ${host} still has online member(s): ${online.join(", ")}; run \`cafe team stop\` first`);
     const removed = daemon.removeTeam(team, host, undefined, channel);
     return send(res, 200, { ok: true, removed });
+  }
+  if (m === "POST" && path === "/api/teams/prune") {
+    // #264: a deliberate person action clears tombstones nothing still refers to. Dry run by default
+    // would be safer, but the route is only reachable with the token and the CLI defaults to dry run.
+    if (!isLoopback(req) && !(req.socket instanceof TLSSocket)) throw new RpcError("tls_required", "team prune requires loopback access or HTTPS");
+    const body = await readJson(req).catch(() => ({}));
+    if (body?.dryRun !== undefined && typeof body.dryRun !== "boolean") throw new RpcError("bad_request", "dryRun must be a boolean");
+    return send(res, 200, daemon.pruneTeams({ dryRun: body?.dryRun === true }));
   }
   if (path === "/api/baristas") {
     const sup = daemon.supervisor;

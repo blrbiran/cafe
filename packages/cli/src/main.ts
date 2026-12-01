@@ -2331,8 +2331,29 @@ team
     await ensureDaemon();
     await requireTeamSessions();
     const host = o.host ?? (await api<{ host: string }>("/api/health")).host;
-    const r = await api(`/api/teams?team=${encodeURIComponent(name)}&host=${encodeURIComponent(host)}`, { method: "DELETE" });
-    out(`removed team ${name} on ${host}`, r);
+    const r = await api<{ removed?: number; alreadyRemoved?: boolean }>(`/api/teams?team=${encodeURIComponent(name)}&host=${encodeURIComponent(host)}`, { method: "DELETE" });
+    // #264: deleting an already deleted team is a success, not an error.
+    out(r.alreadyRemoved ? `team ${name} on ${host} was already removed (nothing to do)` : `removed team ${name} on ${host}`, r);
+  });
+team
+  .command("prune")
+  .description("clear removed-team tombstones that nothing still uses (#264)")
+  .option("--dry-run", "list what would be cleared without changing anything")
+  .option("--json", "machine-readable output")
+  .action(async (o) => {
+    await ensureDaemon();
+    await requireTeamSessions();
+    const r = await api<{ purged: string[]; wouldPurge: string[]; skipped: Array<{ team: string; channel: string; reason: string }> }>("/api/teams/prune", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ dryRun: !!o.dryRun }),
+    });
+    if (o.json) return out("", r);
+    const list = o.dryRun ? r.wouldPurge : r.purged;
+    if (!list.length) console.log("no tombstones to clear");
+    else for (const name of list) console.log(`${o.dryRun ? "would clear" : "cleared"} ${name}`);
+    for (const skip of r.skipped) console.log(`kept ${skip.team} (#${skip.channel}): ${skip.reason}`);
+    if (o.dryRun && list.length) console.log("run `cafe team prune` without --dry-run to clear them");
   });
 barista
   .command("run")
