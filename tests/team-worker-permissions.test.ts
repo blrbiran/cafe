@@ -20,8 +20,8 @@ function fakeRuntime(name: string, script: string): string {
 function compliantRuntime(dirName: string, name: "pi" | "omp"): string {
   mkdirSync(join(root, dirName));
   const tools = name === "pi"
-    ? ["read", "grep", "find", "ls", "cafe_agents", "cafe_ask", "cafe_reply", "cafe_decline"]
-    : ["read", "grep", "glob", "cafe_agents", "cafe_ask", "cafe_reply", "cafe_decline"];
+    ? ["read", "grep", "find", "ls", "cafe_agents", "cafe_ask", "cafe_reply", "cafe_decline", "cafe_result"]
+    : ["read", "grep", "glob", "cafe_agents", "cafe_ask", "cafe_reply", "cafe_decline", "cafe_result"];
   return fakeRuntime(join(dirName, name), `
 const fs = require("node:fs");
 const a = process.argv.slice(2);
@@ -112,14 +112,14 @@ describe("read-only worker launch", () => {
 
   it("builds the Pi allowlist and disables MCP and extension discovery", () => {
     expect(readonlyToolArgs("pi", "/cafe/ext.ts")).toEqual([
-      "--tools", "read,grep,find,ls,cafe_ask,cafe_agents,cafe_reply,cafe_decline",
+      "--tools", "read,grep,find,ls,cafe_ask,cafe_agents,cafe_reply,cafe_decline,cafe_result",
       "--no-mcp", "--no-extensions", "-e", "/cafe/ext.ts",
     ]);
   });
 
   it("builds the OMP allowlist and disables extension discovery", () => {
     expect(readonlyToolArgs("omp", "/cafe/ext.ts")).toEqual([
-      "--tools", "read,grep,glob,report_issue,cafe_ask,cafe_agents,cafe_reply,cafe_decline",
+      "--tools", "read,grep,glob,report_issue,cafe_ask,cafe_agents,cafe_reply,cafe_decline,cafe_result",
       "--no-extensions", "-e", "/cafe/ext.ts",
     ]);
   });
@@ -154,8 +154,8 @@ describe("read-only worker launch", () => {
     await sup.shutdown();
     const argvs = readFileSync(argsFile, "utf8").trim().split("\n").map((line) => JSON.parse(line) as string[]);
     expect(argvs.filter((a) => a.includes("--tools")).every((a) => a.includes("-e") && a.includes(extension))).toBe(true);
-    expect(argvs.some((a) => a[a.indexOf("--tools") + 1] === "read,grep,find,ls,cafe_ask,cafe_agents,cafe_reply,cafe_decline" && a.includes("--no-mcp") && a.includes("--no-extensions"))).toBe(true);
-    expect(argvs.some((a) => a[a.indexOf("--tools") + 1] === "read,grep,glob,report_issue,cafe_ask,cafe_agents,cafe_reply,cafe_decline" && !a.includes("--no-mcp") && a.includes("--no-extensions"))).toBe(true);
+    expect(argvs.some((a) => a[a.indexOf("--tools") + 1] === "read,grep,find,ls,cafe_ask,cafe_agents,cafe_reply,cafe_decline,cafe_result" && a.includes("--no-mcp") && a.includes("--no-extensions"))).toBe(true);
+    expect(argvs.some((a) => a[a.indexOf("--tools") + 1] === "read,grep,glob,report_issue,cafe_ask,cafe_agents,cafe_reply,cafe_decline,cafe_result" && !a.includes("--no-mcp") && a.includes("--no-extensions"))).toBe(true);
     expect(argvs.filter((a) => !a.includes("--tools"))).toHaveLength(2);
   });
 
@@ -205,7 +205,7 @@ describe("read-only worker launch", () => {
     const extension = join(root, "transient-ext.mjs");
     writeFileSync(extension, "export default () => {};");
     const marker = join(root, "transient-first-attempt");
-    const tools = ["read", "grep", "find", "ls", "cafe_agents", "cafe_ask", "cafe_reply", "cafe_decline"];
+    const tools = ["read", "grep", "find", "ls", "cafe_agents", "cafe_ask", "cafe_reply", "cafe_decline", "cafe_result"];
     // The first probe stays silent (a timeout); later probes report a compliant tool set.
     mkdirSync(join(root, "transient-runtime"));
     const bin = fakeRuntime(join("transient-runtime", "pi"), `
