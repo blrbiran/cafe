@@ -547,7 +547,7 @@ describe("team sessions (v4-13)", () => {
     await untilClosed(c, parent.threadId, parent.orderId);
     const childUrl = `http://${origin.addr}/api/threads?parent=${parent.threadId}`;
     const children = async () => (await fetch(childUrl)).json() as Promise<import("@cafe/protocol").ThreadMeta[]>;
-    await waitFor(async () => (await children())[0]?.status === "working", 1500);
+    await waitFor(async () => (await children())[0]?.status === "working", 10_000);
     const [child] = await children();
     expect(child).toMatchObject({ parentOrderId: parent.orderId });
     expect(origin.daemon.thread(parent.threadId)?.meta.status).toBe("done");
@@ -744,7 +744,8 @@ describe("team sessions (v4-13)", () => {
     cleanup.push(() => c.close());
     const parent = await c.ask({ body: "verify the release", to: "lead@ctx-child" });
     await untilClosed(c, parent.threadId);
-    await waitFor(() => excerpt === "verify the release");
+    // Cross-Host delivery: give it the room a loaded machine needs (#265).
+    await waitFor(() => excerpt === "verify the release", 10_000);
   });
 
   it("delivers a team follow-up without other members' answers in its prompt history", async () => {

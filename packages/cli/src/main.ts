@@ -1997,7 +1997,9 @@ barista
     const ws = await api<any[]>("/api/baristas");
     if (ws.length) {
       const line = (w: any) => {
-        const head = `${w.state ?? (w.running ? "running" : "waiting")} ${String(w.agent ?? "pi").padEnd(6)} pid=${w.pid ?? "-"} restarts=${w.restarts} ${w.dir}#${w.slot}`;
+        // #242: a worker waiting on a transient probe failure says it is retrying, not just "waiting".
+        const state = `${w.state ?? (w.running ? "running" : "waiting")}${w.probeRetries ? ` (probe retry ${w.probeRetries}/${w.probeRetryLimit ?? "?"})` : ""}`;
+        const head = `${state} ${String(w.agent ?? "pi").padEnd(6)} pid=${w.pid ?? "-"} restarts=${w.restarts} ${w.dir}#${w.slot}`;
         // A failed or restarting worker says why, in its own words, and where the full log is (#82).
         const why = !w.running && w.lastError ? `\n    ${String(w.lastError).split("\n").join("\n    ")}\n    log: ${w.log}` : "";
         return head + why;

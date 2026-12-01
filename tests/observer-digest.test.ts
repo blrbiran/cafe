@@ -63,11 +63,19 @@ describe("observer digests and channel history (v4-11)", () => {
     cleanup.push(() => c.close());
 
     const a = await c.ask({ body: "slow work", to: "quiet", channel: "team", deadlineMs: 60_000 });
-    await waitFor(() => digests.some((x) => x.threads.some((t) => t.threadId === a.threadId)), 8000);
+    // created/delivered/acked are content and may straddle a digest boundary on a loaded machine
+    // (#265), so the baseline is taken once the ack is in AND a digest carried it; from then on only
+    // heartbeats happen, and they must not bring the Thread back.
+    const carrying = () => digests.filter((x) => x.threads.some((t) => t.threadId === a.threadId)).length;
+    await waitFor(() => d.daemon.thread(a.threadId)?.events.some((e) => e.event.type === "order.acked") ?? false, 8000);
+    // Give the digest that covers the ack three intervals to land, then freeze the baseline.
+    await waitFor(() => carrying() >= 1, 8000);
+    await new Promise((r) => setTimeout(r, 150 * 3));
+    const baseline = carrying();
+    expect(baseline).toBeGreaterThanOrEqual(1);
     // Cross several digest intervals while the worker keeps heartbeating and never answers.
     await new Promise((r) => setTimeout(r, 150 * 6));
-    const carrying = digests.filter((x) => x.threads.some((t) => t.threadId === a.threadId));
-    expect(carrying.length).toBe(1);
+    expect(carrying()).toBe(baseline);
 
     // A real change (a reply) must still be delivered on a later digest.
     const answered = await barista(d.addr, identity("answerer", { channels: ["team"] }));
@@ -228,9 +236,14 @@ describe("observer digests and channel history (v4-11)", () => {
     expect(full.some((x) => x.threads.some((t) => t.threadId === rootOrder.threadId))).toBe(true);
     expect(full.some((x) => x.threads.some((t) => t.threadId === beforeTakeoverOrder.threadId))).toBe(true);
     expect(digests.some((x) => x.partial === true)).toBe(false);
-    const fullCount = full.length;
+    // Later content (the worker's own replies) may legitimately produce another Root digest; what
+    // must not happen is a second publisher or a re-publication of the same digest (#265: the old
+    // "no new digest in 300 ms" count raced the worker's reply on a loaded machine).
     await new Promise((resolve) => setTimeout(resolve, 300));
-    expect(digests.filter((x) => x.partial !== true)).toHaveLength(fullCount);
+    const after = digests.filter((x) => x.partial !== true);
+    expect(after.every((x) => String(x.digestId).startsWith("obR:"))).toBe(true);
+    expect(new Set(after.map((x) => x.digestId)).size).toBe(after.length);
+    expect(digests.some((x) => x.partial === true)).toBe(false);
 
     await root.stop();
     await waitFor(() => !child.daemon.rootOnline, 8000);

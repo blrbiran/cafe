@@ -159,6 +159,8 @@ describe("a TLS child daemon reaches a TLS Root", () => {
     }
     await waitFor(() => !!root.daemon.closingEvent(parent.threadId, parent.orderId));
     await held.client.report({ threadId: parent.threadId, orderId: parent.orderId, text: "Syntax review complete." });
+    // #265: the report is recorded asynchronously; read the journal once it is there, not before.
+    await waitFor(() => child.daemon.thread(parent.threadId)?.events.some(({ event }) => event.type === "order.reported") ?? false);
     const parentEvents = child.daemon.thread(parent.threadId)?.events ?? [];
     const delivery = parentEvents.find(({ event }) => event.type === "order.delivered" && event.agentId === held.rec.agentId)?.event;
     expect(delivery?.type).toBe("order.delivered");

@@ -11,6 +11,13 @@ afterAll(() => rmSync(root, { recursive: true, force: true }));
 const PROBE = new URL("../scripts/readonly-runtime-probe.mjs", import.meta.url).pathname;
 const SOURCE_EXTENSION = new URL("../packages/pi-extension/src/index.ts", import.meta.url).pathname;
 const BUNDLED_EXTENSION = new URL("../release/dist/pi-extension.js", import.meta.url).pathname;
+// #232: the cases below that run the person's installed pi/omp depend on the host (PATH order,
+// terminal shims that re-resolve `pi`, whichever version is installed), so the default suite stays
+// hermetic and they run only on request: `CAFE_TEST_REAL_RUNTIMES=1` (npm run test:release sets it).
+const REAL_RUNTIMES = process.env.CAFE_TEST_REAL_RUNTIMES === "1";
+// #265: a probe that is expected to PASS gets a deadline that grows with CAFE_TEST_TIME_SCALE; the
+// silent-runtime case keeps its short deadline because it is expected to time out.
+const PASS_DEADLINE_MS = Math.round(1500 * Math.max(1, Number(process.env.CAFE_TEST_TIME_SCALE) || 1));
 
 function fakeRuntime(name: string, script: string): string {
   const bin = join(root, name);
@@ -92,7 +99,7 @@ describe("read-only runtime probe", () => {
   it("passes a compliant runtime and caches only an exact match", async () => {
     const home = join(root, "cache-home");
     const bin = runtime("cache-pi", "1.6.0");
-    const options = { home, probeScript: PROBE, deadlineMs: 1500 };
+    const options = { home, probeScript: PROBE, deadlineMs: PASS_DEADLINE_MS };
     const result = await probeReadonlyRuntime(bin, "pi", extension, options);
     expect(result).toMatchObject({ supported: true, protocol: 1 });
     expect(await probeReadonlyRuntime(bin, "pi", extension, options)).toMatchObject({ supported: true, fromCache: true });
@@ -109,27 +116,27 @@ describe("read-only runtime probe", () => {
   it("classifies a leaked tool, a wrong version, a silent runtime and a broken document", async () => {
     const home = join(root, "failure-home");
     writeFileSync(join(root, "leak-marker"), "1");
-    expect(await probeReadonlyRuntime(runtime("leak-pi", "1.6.0"), "pi", extension, { home, probeScript: PROBE, deadlineMs: 1500 }))
+    expect(await probeReadonlyRuntime(runtime("leak-pi", "1.6.0"), "pi", extension, { home, probeScript: PROBE, deadlineMs: PASS_DEADLINE_MS }))
       .toMatchObject({ supported: false, code: "tool_leak" });
     // #230: a leaking runtime is a tool leak whether or not its version is tested; the probe runs first.
-    expect(await probeReadonlyRuntime(runtime("leak-future-pi", "1.7.0"), "pi", extension, { home, probeScript: PROBE, deadlineMs: 1500 }))
+    expect(await probeReadonlyRuntime(runtime("leak-future-pi", "1.7.0"), "pi", extension, { home, probeScript: PROBE, deadlineMs: PASS_DEADLINE_MS }))
       .toMatchObject({ supported: false, code: "tool_leak" });
     rmSync(join(root, "leak-marker"));
     // #230: a different MAJOR is fail-closed even when isolation passes (a new major may ship a
     // write tool the probe cannot see), and the reason names the binary and the tested major.
-    const future = await probeReadonlyRuntime(runtime("future-pi", "2.0.0"), "pi", extension, { home, probeScript: PROBE, deadlineMs: 1500 });
+    const future = await probeReadonlyRuntime(runtime("future-pi", "2.0.0"), "pi", extension, { home, probeScript: PROBE, deadlineMs: PASS_DEADLINE_MS });
     expect(future).toMatchObject({ supported: false, code: "unsupported_runtime" });
     expect(future.binary).toContain("future-pi/pi");
     expect(future.reason).toContain("future-pi/pi");
     // #230: a bump within the tested major (pi 1.6 → 1.7, omp 19.0 → 19.1) passes — the isolation
     // probe already proved the tool surface, so only a new major stays fail-closed.
-    expect(await probeReadonlyRuntime(runtime("minor-pi", "1.6.9"), "pi", extension, { home, probeScript: PROBE, deadlineMs: 1500 }))
+    expect(await probeReadonlyRuntime(runtime("minor-pi", "1.6.9"), "pi", extension, { home, probeScript: PROBE, deadlineMs: PASS_DEADLINE_MS }))
       .toMatchObject({ supported: true, protocol: 1 });
-    expect(await probeReadonlyRuntime(runtime("minor-pi", "1.7.0"), "pi", extension, { home, probeScript: PROBE, deadlineMs: 1500 }))
+    expect(await probeReadonlyRuntime(runtime("minor-pi", "1.7.0"), "pi", extension, { home, probeScript: PROBE, deadlineMs: PASS_DEADLINE_MS }))
       .toMatchObject({ supported: true, protocol: 1 });
     expect(await probeReadonlyRuntime(runtime("silent-pi", "1.6.0", { silent: true }), "pi", extension, { home, probeScript: PROBE, deadlineMs: 600 }))
       .toMatchObject({ supported: false, code: "probe_timeout" });
-    expect(await probeReadonlyRuntime(runtime("broken-pi", "1.6.0", { broken: true }), "pi", extension, { home, probeScript: PROBE, deadlineMs: 1500 }))
+    expect(await probeReadonlyRuntime(runtime("broken-pi", "1.6.0", { broken: true }), "pi", extension, { home, probeScript: PROBE, deadlineMs: PASS_DEADLINE_MS }))
       .toMatchObject({ supported: false, code: "probe_protocol_error" });
     expect(await probeReadonlyRuntime(runtime("missing-ext", "1.6.0"), "pi", join(root, "absent.js"), { home, probeScript: PROBE }))
       .toMatchObject({ supported: false, code: "extension_not_found" });
@@ -140,16 +147,19 @@ describe("read-only runtime probe", () => {
     expect(readonlyToolArgs("omp", "/x")).toContain(expectedReadonlyTools("omp").join(","));
   });
 
-  it("passes the real Pi runtime when it is installed", async () => {
+  it.runIf(REAL_RUNTIMES)("passes the real Pi runtime when it is installed", async (ctx) => {
     // #232: npx/vitest put node_modules/.bin first on PATH, where an older pi (1.5.2) shadows the
     // installed one and made this a stable red. Pin the first real pi that is not a local dep.
     const resolved = (process.env.PATH ?? "").split(delimiter)
       .filter((dir) => dir && !dir.includes(`${sep}node_modules${sep}`))
       .map((dir) => join(dir, "pi"))
       .find((candidate) => { try { accessSync(candidate, constants.X_OK); return realpathSync(candidate); } catch { return false; } });
-    if (!resolved) return;
+    if (!resolved) return ctx.skip("no installed pi outside node_modules");
     // A global npm bin symlink legitimately resolves into its global node_modules.
     const realPi = realpathSync(resolved);
+    // A shell wrapper (e.g. a terminal's cli shim) re-resolves `pi` on PATH, so the binary under
+    // test would not be the one this case pinned.
+    if (readFileSync(realPi).subarray(0, 64).toString("utf8").match(/^#!.*\b(ba|z)?sh\b/)) return ctx.skip(`${realPi} is a shell wrapper`);
     const version = spawnSync(realPi, ["--version"], { encoding: "utf8", timeout: 5000 });
     expect(version.status).toBe(0);
     const match = /\b(\d+\.\d+)\.\d+\b/.exec(`${version.stdout}${version.stderr}`);
@@ -159,9 +169,9 @@ describe("read-only runtime probe", () => {
     });
     expect(result).toMatchObject({ supported: true, protocol: 1, binary: realPi, runtimeVersion: match![1] });
     expect(result.tools?.sort()).toEqual(expectedReadonlyTools("pi").sort());
-  }, 20_000);
+  }, 45_000);
 
-  it("keeps a real OMP that still registers a write tool fail-closed", async () => {
+  it.runIf(REAL_RUNTIMES)("keeps a real OMP that still registers a write tool fail-closed", async () => {
     if (!existsSync(BUNDLED_EXTENSION)) return;
     const version = spawnSync("omp", ["--version"], { encoding: "utf8" });
     if (version.status !== 0) return;

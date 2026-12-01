@@ -1,4 +1,6 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { stringify } from "yaml";
+import { runDaemon } from "@cafe/daemon";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
@@ -57,9 +59,11 @@ it("redelivers an acked-but-not-dispatched Order after a restart, not a dispatch
     const third: string[] = [];
     const e = new CafeClient({ daemon: d.addr, resumeStore: managedAgentResumeStore(storeFile) });
     clients.push(e);
+    // #265: record the Order only once it was dispatched AND answered; closing the client between
+    // the delivery and the hand-off would leave an acked-only row, which is correctly redelivered.
     e.onOrder((h) => {
-      third.push(h.order.orderId);
-      void h.ack().then(() => { h.markDispatched?.(); return h.reply("done", true); }).catch(() => {});
+      void h.ack().then(() => { h.markDispatched?.(); return h.reply("done", true); })
+        .then(() => { third.push(h.order.orderId); }).catch(() => {});
     });
     await e.connect(identity);
     await waitFor(() => (d.daemon.registry.all().find((r) => r.name === "worker")?.status ?? "offline") !== "offline", 5000);
@@ -80,3 +84,49 @@ it("redelivers an acked-but-not-dispatched Order after a restart, not a dispatch
     rmSync(home, { recursive: true, force: true });
   }
 }, 25_000);
+/**
+ * #257 criterion 4: the client dies after acking (before hand-off) AND the daemon restarts. The
+ * acked-only row survives both; the restarted client gets the Order again and can finish it, and
+ * the Thread is never failed in between (an acked durable target is governed by its lease).
+ */
+it("finishes an acked-only Order after the client dies and the daemon restarts", async () => {
+  const home = mkdtempSync(join(tmpdir(), "cafe-intake-restart-"));
+  const agentHome = mkdtempSync(join(tmpdir(), "cafe-intake-agent-"));
+  writeFileSync(join(home, "config.yml"), stringify({ host: "solo", token: "t", port: 0, mode: "root", advertise: "127.0.0.1", security: { mode: "plaintext" } }));
+  const opts = { home, timing: { ...FAST, ackTimeoutMs: 8000 }, log: () => {}, noLock: true, noSupervisor: true, webDist: join(home, "none") };
+  const storeFile = join(agentHome, "agent-identities", "worker.json");
+  const identity = { name: "worker", role: "barista" as const, mode: "headless" as const, cwd: process.cwd(), description: "", tags: [], scope: [], concurrency: 1 };
+  let d = await runDaemon(opts);
+  const addr = `127.0.0.1:${d.server.port}`;
+  const clients: CafeClient[] = [];
+  try {
+    const a = new CafeClient({ daemon: addr, resumeStore: managedAgentResumeStore(storeFile) });
+    clients.push(a);
+    const firstSeen: string[] = [];
+    a.onOrder((h) => { firstSeen.push(h.order.orderId); void h.ack().catch(() => {}); });
+    const rec = await a.connect(identity);
+    const res = await fetch(`http://${addr}/api/orders`, { method: "POST", headers: { "x-cafe-order-owner": "a".repeat(64) }, body: JSON.stringify({ body: "survive both", to: "worker" }) }).then((r) => r.json());
+    await waitFor(() => firstSeen.includes(res.orderId), 5000);
+    await waitFor(() => d.daemon.thread(res.threadId)?.meta.status === "working", 5000);
+    a.close();
+
+    await d.stop();
+    d = await runDaemon({ ...opts, port: Number(addr.split(":")[1]) });
+    expect(d.daemon.thread(res.threadId)?.meta.status).toBe("working");
+
+    const b = new CafeClient({ daemon: addr, resumeStore: managedAgentResumeStore(storeFile) });
+    clients.push(b);
+    b.onOrder((h) => {
+      void h.ack().then(() => { h.markDispatched?.(); return h.reply("finished after both restarts", true); }).catch(() => {});
+    });
+    const again = await b.connect(identity);
+    expect(again?.agentId).toBe(rec?.agentId);
+    await waitFor(() => d.daemon.thread(res.threadId)?.meta.status === "done", 8000);
+    expect(d.daemon.thread(res.threadId)!.meta.replies.at(-1)).toMatchObject({ text: "finished after both restarts" });
+  } finally {
+    for (const c of clients) c.close();
+    await d.stop();
+    rmSync(home, { recursive: true, force: true });
+    rmSync(agentHome, { recursive: true, force: true });
+  }
+}, 30_000);

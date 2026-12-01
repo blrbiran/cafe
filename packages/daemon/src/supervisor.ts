@@ -90,6 +90,10 @@ export interface WorkerInfo {
   lastError?: string;
   /** Read-only preflight failure class (`unsupported_runtime`, `tool_leak`, …). */
   probeCode?: string;
+  /** Transient probe failures retried so far while the worker waits (#242); absent once it runs. */
+  probeRetries?: number;
+  /** How many transient probe failures are retried before the worker fails (#242). */
+  probeRetryLimit?: number;
   /** The per-worker log with the full output. */
   log: string;
   /** The live log rotated at its cap at least once (#125); older lines are in `<log>.1`. */
@@ -1270,6 +1274,7 @@ export class Supervisor {
       ...(w.warning ? { warning: w.warning } : {}),
       ...(w.lastError ? { lastError: w.lastError } : {}),
       ...(w.probeCode ? { probeCode: w.probeCode } : {}),
+      ...(w.probeAttempts && !w.failed ? { probeRetries: w.probeAttempts, probeRetryLimit: this.failAfter - 1 } : {}),
       log: w.logPath,
       ...(w.logRotated ? { logRotated: true as const } : {}),
     }));
@@ -1335,6 +1340,8 @@ export class Supervisor {
           const transient = probe.code === "probe_timeout" || probe.code === "probe_unavailable";
           w.probeAttempts = (w.probeAttempts ?? 0) + 1;
           if (transient && w.probeAttempts < this.failAfter) {
+            // #242: say it in the worker's own state too, so `barista ls` / the API show a retry.
+            w.lastError = `read-only ${agent} isolation probe failed (${probe.code}); retrying (${w.probeAttempts}/${this.failAfter - 1})`;
             this.log(`worker ${bin}: transient probe failure (${probe.code}); retrying (${w.probeAttempts}/${this.failAfter - 1})`);
             const delay = Math.min(60_000, this.backoffBaseMs * 2 ** (w.probeAttempts - 1));
             w.timer = setTimeout(() => !w.stopping && this.launch(w), delay);
@@ -1348,6 +1355,7 @@ export class Supervisor {
           this.save();
           return;
         }
+        if (w.probeAttempts) w.lastError = undefined;
         w.probeAttempts = undefined;
         this.spawn(w);
       }).finally(() => { if (w.pendingProbe) delete w.pendingProbe; });

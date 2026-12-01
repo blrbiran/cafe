@@ -218,6 +218,13 @@ const env = { ...process.env, HOME: fakeHome, CAFE_HOME: home, CAFE_DISCOVERY: "
       assert(/router: (llm|rules)/.test(log) && !/Cannot find package '@earendil-works\/pi-coding-agent'/.test(log), "router could not load pi-coding-agent");
     });
   }
+  // #232: the read-only probe against the person's installed pi/omp is host-dependent, so the
+  // default `npm test` skips it and the release gate runs it (the bundled extension exists now).
+  check("read-only probe against the installed pi/omp", () => {
+    execFileSync(process.execPath, [join(root, "scripts/test.mjs"), "tests/runtime-probe.test.ts"], {
+      cwd: root, env: { ...process.env, CAFE_TEST_REAL_RUNTIMES: "1" }, stdio: "pipe",
+    });
+  });
   check("daemon stop", () => cafe("daemon", "stop"));
   // Let the daemon and its headless workers finish exiting before the temp dir goes away.
   for (let i = 0; i < 50; i++) {

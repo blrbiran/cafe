@@ -226,8 +226,20 @@ if (process.env.CAFE_PROBE_OUT) {
 `);
     const sup = new Supervisor({ home, daemonAddr: "127.0.0.1:1", token: "t", piBin: bin, extension, graceMs: 100, backoffBaseMs: 50, probeScript: PROBE });
     sup.start({ dir });
+    // #242: while it retries, the worker says so — `restarts` stays 0 (no process ever ran), so
+    // without this a person sees "waiting restarts=0" and cannot tell the daemon is retrying.
+    let retrying: ReturnType<Supervisor["list"]>[number] | undefined;
+    for (let i = 0; i < 400 && !retrying; i++) {
+      const w = sup.list()[0];
+      if (w?.probeRetries) retrying = w;
+      else await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    expect(retrying).toMatchObject({ state: "waiting", restarts: 0, probeRetries: 1, probeRetryLimit: 2 });
+    expect(retrying!.lastError).toMatch(/probe_timeout.*retrying/);
     await waitForWorker(sup, dir, "running");
     expect(sup.list()[0]!.probeCode).toBeUndefined();
+    expect(sup.list()[0]!.probeRetries).toBeUndefined();
+    expect(sup.list()[0]!.lastError).toBeUndefined();
     await sup.shutdown();
   });
 

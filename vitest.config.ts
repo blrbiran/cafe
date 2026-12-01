@@ -1,12 +1,38 @@
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { defineConfig } from "vitest/config";
 
 // #235: one knob enlarges every FAST daemon timer and the test-side waits together, so a busy
 // machine fails fewer tests while the daemon is correctly slow (scripts/test.mjs reads this too).
 const TIME_SCALE = Math.max(1, Number(process.env.CAFE_TEST_TIME_SCALE) || 1);
 
+// #265: `npx vitest run` must be the same environment as `npm test`. Test clients must never fall
+// through to the person's ~/.cafe, their running daemon or their local credentials, so the
+// isolation lives here (the config runs in the main process before any worker is forked, and
+// workers inherit process.env). scripts/test.mjs sets CAFE_TEST_ISOLATED after doing the same.
+if (process.env.CAFE_TEST_ISOLATED !== "1") {
+  process.env.CAFE_HOME = mkdtempSync(join(tmpdir(), "cafe-test-"));
+  process.env.CAFE_DAEMON = "127.0.0.1:1";
+  process.env.CAFE_TEST_ISOLATED = "1";
+}
+delete process.env.CAFE_TOKEN;
+
+// #265: files that spawn real child processes (the CLI, `pi`, TLS tooling, bridges) are the ones
+// whose budgets broke when they shared the machine with ~200 in-process daemon tests. They run as
+// their own group, after the in-process group and with fewer workers, so a full run is
+// reproducible at the default concurrency. A new test that spawns a process belongs here.
+const PROCESS_TESTS = [
+  "assignment-receipt-recovery", "attachments", "background-session", "cli-follow-timeout", "cli-init", "cli",
+  "codex-tui", "commands", "config-keys", "connector", "daemon-ownership", "doctor", "forget-host-cli",
+  "lan-https", "mcp", "runtime-probe", "supervisor", "team-path-cli", "team-worker-permissions", "tls-cli",
+  "tls-multi-address", "update",
+].map((name) => `tests/${name}.test.ts`);
+
 export default defineConfig({
   test: {
-    include: ["tests/**/*.test.ts", "packages/*/test/**/*.test.ts"],
+    // #265: the default output plus one line per failed test with its duration and budget.
+    reporters: ["default", "./scripts/vitest-budget-reporter.ts"],
     testTimeout: Math.round(20_000 * TIME_SCALE),
     // Test daemons must not answer or search mDNS on the real LAN; tests/discovery.test.ts opts back in.
     // The FAST lease is 200 ms × 3 = 600 ms; without this hook a Bridge's default
@@ -15,8 +41,31 @@ export default defineConfig({
     // and the heartbeat hook together so sub-second races do not flake under load (#235).
     env: {
       CAFE_DISCOVERY: "0",
-      CAFE_HEARTBEAT_INTERVAL_MS: String(Math.round(200 * Math.max(1, Number(process.env.CAFE_TEST_TIME_SCALE) || 1))),
-      CAFE_TEST_TIME_SCALE: process.env.CAFE_TEST_TIME_SCALE ?? "1",
+      CAFE_HEARTBEAT_INTERVAL_MS: String(Math.round(200 * TIME_SCALE)),
+      CAFE_TEST_TIME_SCALE: String(TIME_SCALE),
     },
+    projects: [
+      {
+        extends: true,
+        test: {
+          name: "in-process",
+          include: ["tests/**/*.test.ts", "packages/*/test/**/*.test.ts"],
+          exclude: PROCESS_TESTS,
+          sequence: { groupOrder: 0 },
+          // ~130 files run sub-second daemon timers; at one worker per core a busy machine (another
+          // session, an IDE build) turned their races into a different red set on every run.
+          maxWorkers: "50%",
+        },
+      },
+      {
+        extends: true,
+        test: {
+          name: "process",
+          include: PROCESS_TESTS,
+          sequence: { groupOrder: 1 },
+          maxWorkers: 4,
+        },
+      },
+    ],
   },
 });

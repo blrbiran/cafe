@@ -28,12 +28,16 @@ describe("agent process start (#222)", () => {
     (c as unknown as { ws: { close(): void } }).ws.close();
     // A reconnect momentarily empties the local registry (the old record is dropped before the new
     // registration lands), so wait for the agent to come back rather than sampling that window.
+    // #265: wait for the NEW registration (a later registeredAt) and assert on that same response;
+    // sampling twice could see the old record first and then the empty window in between.
+    const firstAt = first.find((a) => a.name === "dev")!.registeredAt;
+    let again: { processStartedAt?: number; registeredAt: number } | undefined;
     await waitFor(async () => {
-      const rows = await (await fetch(`http://${d.addr}/api/agents`)).json() as Array<{ name: string; processStartedAt?: number }>;
-      return rows.some((a) => a.name === "dev");
+      const rows = await (await fetch(`http://${d.addr}/api/agents`)).json() as Array<{ name: string; processStartedAt?: number; registeredAt: number }>;
+      again = rows.find((a) => a.name === "dev" && a.registeredAt > firstAt);
+      return !!again;
     }, 5000);
-    const after = await (await fetch(`http://${d.addr}/api/agents`)).json() as Array<{ name: string; processStartedAt?: number; registeredAt: number }>;
-    expect(after.find((a) => a.name === "dev")?.processStartedAt).toBe(before);
+    expect(again!.processStartedAt).toBe(before);
   }, 20_000);
 
   // The client fills the start time itself, so every client (pi, omp, serve, the bridges, MCP) is

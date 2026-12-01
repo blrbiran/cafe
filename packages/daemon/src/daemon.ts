@@ -1242,6 +1242,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         this.log(`daemon ${host} disconnected`);
       }
     }
+    // A shutdown is not a disconnect verdict (#265): sockets close after stop() closed the store, and
+    // failing their Orders from here walked into the closed store (noteChildClosed → getThread) as
+    // an uncaught exception. The open Orders are recovered on the next start.
+    if (this.stopped) return;
     const agentId = peer.meta.agentId as string | undefined;
     if (agentId && this.agents.get(agentId) === peer) {
       const durable = this.local.get(agentId)?.durableAssignments === true;

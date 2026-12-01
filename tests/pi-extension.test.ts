@@ -6,7 +6,7 @@ import { Methods } from "@cafe/protocol";
 import { Peer, RpcError } from "@cafe/protocol/peer";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import cafe, { describeThreadEvent, formatHistory, isOrderMessage, lastAssistantText, orderPrompt } from "@cafe/pi-extension";
-import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
 
 type Handler = (event: any, ctx: any) => unknown;
 
@@ -103,8 +103,9 @@ it("shows a shell startup hint when the team roster directory is missing", async
   expect(pi.notices.at(-1)).not.toContain("--team-dir");
 });
 
-async function setup(digestIntervalMs?: number) {
-  const root = await startDaemon("root", { mode: "root", ...(digestIntervalMs ? { timing: { digestIntervalMs } } : {}) });
+async function setup(digestIntervalMs?: number, timing: Record<string, number> = {}) {
+  const custom = Object.keys(timing).length ? { ...FAST, ...timing } : undefined;
+  const root = await startDaemon("root", { mode: "root", ...(digestIntervalMs ? { timing: { digestIntervalMs } } : custom ? { timing: custom } : {}) });
   cleanup.push(root.stop);
   process.env.CAFE_DAEMON = root.addr;
   const pi = fakePi();
@@ -427,7 +428,10 @@ describe("pi extension", () => {
   });
 
   it("keeps an earlier final reply when another target acks during the coalescing window (#238)", async () => {
-    const { pi, root } = await setup();
+    // #265: bravo deliberately acks late (150 ms); on a loaded machine that crossed the 300 ms FAST
+    // ack timeout and bravo was failed before it could answer. The scenario is about the
+    // extension's coalescing window, not the ack timeout, so give the ack room.
+    const { pi, root } = await setup(undefined, { ackTimeoutMs: 5000 });
     const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
     const alpha = await barista(root.addr, identity("alpha"), async (h) => {
       await h.ack();

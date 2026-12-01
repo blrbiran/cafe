@@ -12,10 +12,11 @@ describe("test timers scale with the machine (#235)", () => {
   });
 
   it("waits longer (not shorter) when the scale is above 1", async () => {
+    // #265: assert the lower bound only — a never-true predicate gives up no sooner than base ×
+    // scale. (The old "true on the third poll within 40 ms" was itself a race on a loaded machine.)
     const start = Date.now();
-    let calls = 0;
-    await scaledWaitFor(() => ++calls > 2, 40, 1);
-    expect(Date.now() - start).toBeGreaterThanOrEqual(40);
+    await expect(scaledWaitFor(() => false, 40, 2)).rejects.toThrow(/timed out after 80 ms/);
+    expect(Date.now() - start).toBeGreaterThanOrEqual(80);
   });
 
   it("raises the vitest per-test timeout with the scale instead of a fixed 20 s", () => {

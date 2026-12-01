@@ -374,6 +374,12 @@ The source is TypeScript run directly by Node's type stripping — no build step
 npm install
 npm run typecheck
 npm test                     # vitest: multi-daemon end-to-end tests (fake baristas, fake LLM)
+                             #   two groups: "in-process" (half the cores), then "process"
+                             #   (spawns the CLI/pi/TLS tools; 4 workers). `npx vitest run` is the
+                             #   same isolated run (scratch CAFE_HOME, no CAFE_TOKEN). A failed test
+                             #   prints its duration against its budget. CAFE_TEST_TIME_SCALE=2
+                             #   enlarges every test timer on a busy machine.
+CAFE_TEST_REAL_RUNTIMES=1 npm test -- tests/runtime-probe.test.ts   # also probe the installed pi/omp (test:release does)
 npm run build:web            # build the web UI → packages/web/dist
 npm run perf:tls             # TLS cost vs plaintext on one scratch daemon (report, not a gate)
 
