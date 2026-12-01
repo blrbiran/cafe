@@ -1,7 +1,9 @@
 import { useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import type { AgentRecord, DaemonRecord } from "@cafe/protocol";
 import { api } from "./api.ts";
-import { chooseChannel, isActive, refreshStore, useStore } from "./store.ts";
+import { chooseChannel, refreshStore, useStore } from "./store.ts";
+import { bucketOf } from "./outcome.ts";
+import { ChannelManager } from "./ui/ChannelManager.tsx";
 import { teamsIn } from "./teams.ts";
 import { groupAgents } from "./agents.ts";
 import { agentLabel, hostLabel, memberLabel } from "./display.ts";
@@ -271,6 +273,8 @@ export function Shell({
   // Open by default on desktop so the registered Baristas are visible at a glance;
   // on a narrow screen it would cover the page, so it starts collapsed there.
   const [agentsOpen, setAgentsOpen] = useState(readAgentsOpen);
+  const [manageOpen, setManageOpen] = useState(false);
+  const manageBtn = useRef<HTMLButtonElement>(null);
   const toggleAgents = () =>
     setAgentsOpen((v) => {
       const next = !v;
@@ -282,7 +286,8 @@ export function Shell({
       return next;
     });
 
-  const active = threads.filter((x) => isActive(x.status)).length;
+  // v4-20: a copy waiting on an offline machine is not in progress here.
+  const active = threads.filter((x) => bucketOf(x) === "active").length;
   const baristaList = Object.values(agents)
     .filter((a) => a.role === "barista")
     .sort((a, b) => a.host.localeCompare(b.host) || a.address.localeCompare(b.address));
@@ -337,14 +342,21 @@ export function Shell({
         </div>
 
         {channels.length > 0 && (
-          <label className="well flex flex-col gap-1.5 max-md:hidden">
-            <span className="cap">{t.channelLabel}</span>
-            <select className="field" value={navChannel} onChange={(e) => chooseChannel(e.target.value)} aria-label={t.channelLabel}>
+          <div className="well relative flex flex-col gap-1.5 max-md:hidden">
+            <div className="flex items-center justify-between">
+              <label className="cap" htmlFor="cafe-rail-channel">{t.channelLabel}</label>
+              {/* #119: hide a mistyped or finished channel (a marker; nothing is deleted). */}
+              <button ref={manageBtn} type="button" className="linkbtn text-xs" aria-haspopup="dialog" aria-expanded={manageOpen} onClick={() => setManageOpen((v) => !v)}>
+                {t.manageChannels}
+              </button>
+            </div>
+            <select id="cafe-rail-channel" className="field" value={navChannel} onChange={(e) => chooseChannel(e.target.value)} aria-label={t.channelLabel}>
               {["default", ...channels.map((c) => c.name).filter((n) => n !== "default")].map((name) => (
                 <option key={name} value={name}>#{name}</option>
               ))}
             </select>
-          </label>
+            {manageOpen && <ChannelManager mode="panel" current={navChannel} trigger={manageBtn} onClose={() => setManageOpen(false)} />}
+          </div>
         )}
         <div className="flex flex-col gap-1 max-md:flex-row">
           {nav.slice(0, 1).map((n) => (

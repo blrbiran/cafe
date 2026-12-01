@@ -1,3 +1,4 @@
+import type React from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type ChannelInfo } from "../api.ts";
 import { ago, useT } from "../i18n.ts";
@@ -36,7 +37,7 @@ export function typoOf(c: ChannelInfo, all: ChannelInfo[]): string | undefined {
  * `mode="sheet"` is the phone bottom sheet (also picks the channel); `mode="panel"` is the desktop
  * popover next to the sidebar channel selector.
  */
-export function ChannelManager({ mode, current, onClose }: { mode: "panel" | "sheet"; current: string; onClose: () => void }) {
+export function ChannelManager({ mode, current, onClose, trigger }: { mode: "panel" | "sheet"; current: string; onClose: () => void; trigger?: React.RefObject<HTMLElement | null> }) {
   const t = useT();
   const ref = useRef<HTMLDivElement>(null);
   const [list, setList] = useState<ChannelInfo[]>();
@@ -44,7 +45,7 @@ export function ChannelManager({ mode, current, onClose }: { mode: "panel" | "sh
   const [confirm, setConfirm] = useState<ChannelInfo>();
   const [busy, setBusy] = useState(false);
   const close = useCallback(() => onClose(), [onClose]);
-  useDismiss(ref, true, close);
+  useDismiss(ref, true, close, trigger);
   const load = useCallback(() => {
     api.allChannels().then(setList, (e: Error) => setErr(e.message));
   }, []);
@@ -101,9 +102,10 @@ export function ChannelManager({ mode, current, onClose }: { mode: "panel" | "sh
 
   const box = mode === "sheet"
     ? "fixed inset-x-0 bottom-0 z-40 max-h-[80dvh] overflow-y-auto rounded-t-2xl border-t border-line bg-card px-4 pb-5 pt-3 shadow-lg"
-    : "card absolute left-full top-0 z-40 ml-2 w-[420px] max-w-[calc(100vw-2rem)] px-4 py-3 shadow-lg";
+    // Fixed, not absolute: the rail scrolls (overflow) and would clip a popover anchored inside it.
+    : "card fixed top-40 z-40 max-h-[70dvh] w-[420px] max-w-[calc(100vw-2rem)] overflow-y-auto px-4 py-3 shadow-lg";
   return (
-    <div ref={ref} className={box} role="dialog" aria-label={mode === "sheet" ? t.chooseChannel : t.manageTitle}>
+    <div ref={ref} className={box} style={mode === "panel" ? { left: "calc(var(--nav-width, 280px) + 8px)" } : undefined} role="dialog" aria-label={mode === "sheet" ? t.chooseChannel : t.manageTitle}>
       {mode === "sheet" && <div className="mx-auto mb-2 h-1 w-10 rounded bg-line" aria-hidden="true" />}
       <div className="font-semibold text-fg-strong">{mode === "sheet" ? t.chooseChannel : t.manageTitle}</div>
       {mode === "panel" && <div className="hint mb-1">{t.manageHint}</div>}

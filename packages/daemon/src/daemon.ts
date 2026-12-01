@@ -7949,12 +7949,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       return undefined;
     }
     const state = this.ownerState(owner);
-    const since = this.lastSeenOf(owner);
+    // The judgement uses the daemon's start as a grace for a Host never recorded; the person is
+    // shown the best evidence of the owner's last news instead (the copy's own last activity).
+    const seen = this.hostSeenMap()[owner];
+    const since = seen ?? meta.lastActivityAt ?? meta.createdAt;
     if (mark && mark.orderId !== meta.orderId) this.dropMarks([meta.threadId]);
     else if (mark && state !== "online") return { owner, state: "set_aside", since, setAsideAt: mark.markedAt };
     if (state !== "offline") return undefined;
     const forgotten = this.forgotten.has(owner);
-    if (!forgotten && Date.now() - since < this.timing.mirrorStaleMs) return undefined;
+    if (!forgotten && Date.now() - this.lastSeenOf(owner) < this.timing.mirrorStaleMs) return undefined;
     return { owner, state: "waiting", since, ...(forgotten ? { forgotten: true } : {}) };
   }
 

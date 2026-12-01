@@ -3,16 +3,20 @@ import { isOrchestratorDuty, threadParticipants, type ThreadMeta } from "@cafe/p
 import { api } from "../api.ts";
 import { ago, useT } from "../i18n.ts";
 import { cardTime, useNow } from "../format.ts";
-import { bucketOf, outcome, askerOf, followupAnswer, followupPreviewText, followupSearchPreview, partyLabel, whoAddress, whyText } from "../outcome.ts";
+import { ATTENTION_BUCKETS, bucketOf, inFilter, outcome, askerOf, followupAnswer, followupPreviewText, followupSearchPreview, partyLabel, whoAddress, whyText } from "../outcome.ts";
 import { agentAddress, agentLabel, memberLabel } from "../display.ts";
 import { navigate, type Filter } from "../route.ts";
-import { closeComposer, ensureLive, loadOlder, loadOlderParticipant, openComposer, SEARCH_LIMIT, setChannel, setSearch, useStore, type SearchResult } from "../store.ts";
+import { closeComposer, ensureLive, loadOlder, loadOlderParticipant, openComposer, SEARCH_LIMIT, setSearch, useStore, type SearchResult } from "../store.ts";
 import { Empty, PageHeader, Pill, type Tone } from "../ui/bits.tsx";
+import { ChannelManager } from "../ui/ChannelManager.tsx";
+import { useDismiss } from "../ui/useDismiss.ts";
+
+const RADIO_ROW = { flexDirection: "row", alignItems: "center" } as const;
+const RADIO = { minHeight: 0, padding: 0, width: "auto" } as const;
 
 export function FeedPage({ filter, channel, agent }: { filter: Filter; channel: string; agent?: string }) {
   const t = useT();
   const threads = useStore((s) => s.threads);
-  const channels = useStore((s) => s.channels);
   const composer = useStore((s) => s.composer);
   const older = useStore((s) => s.older);
   const search = useStore((s) => s.search);
@@ -25,25 +29,46 @@ export function FeedPage({ filter, channel, agent }: { filter: Filter; channel: 
   const agents = useStore((s) => s.agents);
   const participant = agent ? agents[agent] : undefined;
   const filterByAgent = (list: ThreadMeta[]) => (agent ? list.filter((x) => threadParticipants(x).includes(agent)) : list);
-  const { active, done } = useMemo(() => {
+  const { active, waiting, done, attention } = useMemo(() => {
     const scope = filterByAgent(threads);
     const active = scope.filter((x) => bucketOf(x) === "active");
+    // v4-20: copies waiting on an offline machine are not in progress here; their own group.
+    const waiting = scope.filter((x) => bucketOf(x) === "waiting_host");
     const rest = scope
-      .filter((x) => bucketOf(x) !== "active")
+      .filter((x) => bucketOf(x) !== "active" && bucketOf(x) !== "waiting_host")
       .sort((a, b) => (b.lastActivityAt ?? b.createdAt) - (a.lastActivityAt ?? a.createdAt));
-    return { active, done: rest.filter((x) => filter === "all" || bucketOf(x) === filter) };
+    const attention = scope.filter((x) => ATTENTION_BUCKETS.includes(bucketOf(x))).length;
+    return { active, waiting, done: rest.filter((x) => inFilter(x, filter)), attention };
   }, [threads, filter, agent]);
   const showActive = (filter === "all" || filter === "active") && active.length > 0;
+  const showWaiting = (filter === "all" || filter === "active") && waiting.length > 0;
   const showDone = filter !== "active";
 
-  const filters: [Filter, string][] = [
+  // #119 (prototype docs/prototypes/web-feed-filter-mirror-2026-12-01.html): three segments a person
+  // uses every day; the finer statuses and the participant live behind "Filter".
+  const segments: [Filter, string][] = [
     ["all", t.fAll],
     ["active", t.fActive],
+    ["attention", t.fAttention],
+  ];
+  const statuses: [Filter, string][] = [
     ["answered", t.fAnswered],
     ["unanswered", t.fUnanswered],
     ["needs_report", t.fNeedsReport],
     ["expired", t.fExpired],
   ];
+  const advancedStatus = statuses.find(([k]) => k === filter);
+  const advancedCount = (advancedStatus ? 1 : 0) + (agent ? 1 : 0);
+  const go = (next: { filter?: Filter; agent?: string | null }) => {
+    const nextAgent = next.agent === null ? undefined : next.agent ?? agent;
+    navigate({ page: "feed", filter: next.filter ?? filter, channel: effectiveChannel, ...(nextAgent ? { agent: nextAgent } : {}) });
+  };
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [sheetOpen, setSheetOpen] = useState(false);
+  const filterRef = useRef<HTMLDivElement>(null);
+  const filterBtn = useRef<HTMLButtonElement>(null);
+  useDismiss(filterRef, filterOpen, () => setFilterOpen(false), filterBtn);
+  const participants = useMemo(() => Object.values(agents).filter((a) => a.role === "barista").sort((a, b) => (memberLabel(a) ?? a.address).localeCompare(memberLabel(b) ?? b.address)), [agents]);
 
   return (
     <>
@@ -62,56 +87,80 @@ export function FeedPage({ filter, channel, agent }: { filter: Filter; channel: 
           {t.legacyChannels}
         </div>
       ) : (
-      <div className="flex flex-wrap items-center gap-2">
-        <div role="group" aria-label="channel" className="flex flex-wrap gap-2">
-          {["default", ...channels.map((c) => c.name).filter((n) => n !== "default")].map((name) => (
-            <button
-              key={name}
-              type="button"
-              className="chip"
-              aria-pressed={channel === name}
-              onClick={() => {
-                setChannel(name);
-                navigate({ page: "feed", filter, channel: name });
-              }}
-            >
-              #{name}
-            </button>
-          ))}
-        </div>
-        <div role="group" aria-label="filter" className="flex flex-wrap gap-2">
-          {filters.map(([k, label]) => (
-            <button key={k} type="button" className="chip" aria-pressed={filter === k} onClick={() => navigate({ page: "feed", filter: k, channel: effectiveChannel, ...(agent ? { agent } : {}) })}>
-              {label}
-            </button>
-          ))}
-          {agent && (
-            <button
-              type="button"
-              className="chip"
-              aria-pressed
-              title={t.removeParticipantFilter}
-              onClick={() => navigate({ page: "feed", filter, channel: effectiveChannel })}
-            >
-              {t.participantFilter(participant ? memberLabel(participant) ?? agentLabel(participant, []) : agent)} ✕
-            </button>
+      <div className="flex flex-col gap-2">
+        <div className="relative flex flex-wrap items-center gap-2">
+          {/* The channel is chosen in the rail; a phone has no rail, so it gets the same picker here. */}
+          <button type="button" className="chip md:hidden" aria-haspopup="dialog" aria-expanded={sheetOpen} onClick={() => setSheetOpen(true)}>
+            #{effectiveChannel} ▾
+          </button>
+          <div role="group" aria-label="filter" className="flex flex-wrap gap-2">
+            {segments.map(([k, label]) => (
+              <button key={k} type="button" className="chip" aria-pressed={filter === k} onClick={() => go({ filter: k })}>
+                {label}
+                {k === "attention" && attention > 0 && <span className="ml-1 text-warn">{attention}</span>}
+              </button>
+            ))}
+          </div>
+          <input
+            id="cafe-search"
+            type="search"
+            className="field min-h-8 min-w-0 flex-[1_1_180px] py-1"
+            style={{ width: "auto" }}
+            aria-label={t.searchLabel}
+            placeholder={t.searchPlaceholder}
+            value={search.q}
+            onChange={(e) => setSearch(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") setSearch("");
+            }}
+          />
+          <button ref={filterBtn} type="button" className="chip" aria-haspopup="dialog" aria-expanded={filterOpen} onClick={() => setFilterOpen((v) => !v)}>
+            {t.filterBtn}
+            {advancedCount > 0 && <span className="nav-count ml-1.5" data-live="true">{advancedCount}</span>}
+          </button>
+          {filterOpen && (
+            <div ref={filterRef} role="dialog" aria-label={t.filterBtn} className="card absolute right-0 top-full z-30 mt-2 flex w-[340px] max-w-[calc(100vw-2rem)] flex-col gap-2 px-4 py-3 shadow-lg">
+              <div className="cap">{t.filterStatus}</div>
+              {/* The base `label` is a column (styles.css, unlayered); a radio row needs it inline. */}
+              <label className="gap-2 text-sm text-fg" style={RADIO_ROW}>
+                <input type="radio" name="cafe-status" style={RADIO} checked={!advancedStatus} onChange={() => go({ filter: "all" })} /> {t.filterAnyStatus}
+              </label>
+              {statuses.map(([k, label]) => (
+                <label key={k} className="gap-2 text-sm text-fg" style={RADIO_ROW}>
+                  <input type="radio" name="cafe-status" style={RADIO} checked={filter === k} onChange={() => go({ filter: k })} /> {label}
+                </label>
+              ))}
+              <label className="cap mt-1" htmlFor="cafe-participant">{t.filterParticipant}</label>
+              <select id="cafe-participant" className="field" value={agent ?? ""} onChange={(e) => go({ agent: e.target.value || null })}>
+                <option value="">{t.filterAnyone}</option>
+                {participants.map((a) => (
+                  <option key={a.agentId} value={a.agentId}>{memberLabel(a) ?? agentLabel(a, [])}</option>
+                ))}
+              </select>
+              <div className="mt-1 flex justify-end gap-2">
+                <button type="button" className="btn-sm" onClick={() => go({ filter: "all", agent: null })}>{t.filterClear}</button>
+                <button type="button" className="btn-sm btn-primary" onClick={() => setFilterOpen(false)}>{t.filterDone}</button>
+              </div>
+            </div>
           )}
         </div>
-        <input
-          id="cafe-search"
-          type="search"
-          className="field min-h-8 min-w-0 flex-[1_1_180px] py-1"
-          style={{ width: "auto" }}
-          aria-label={t.searchLabel}
-          placeholder={t.searchPlaceholder}
-          value={search.q}
-          onChange={(e) => setSearch(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Escape") setSearch("");
-          }}
-        />
+        {(advancedStatus || agent) && (
+          <div className="flex flex-wrap gap-2">
+            {advancedStatus && (
+              <button type="button" className="chip" aria-pressed title={t.removeFilter} onClick={() => go({ filter: "all" })}>
+                {t.statusChip(advancedStatus[1])} ✕
+              </button>
+            )}
+            {agent && (
+              <button type="button" className="chip" aria-pressed title={t.removeParticipantFilter} onClick={() => go({ agent: null })}>
+                {t.participantFilter(participant ? memberLabel(participant) ?? agentLabel(participant, []) : agent)} ✕
+              </button>
+            )}
+          </div>
+        )}
       </div>
       )}
+      {sheetOpen && <ChannelManager mode="sheet" current={effectiveChannel} onClose={() => setSheetOpen(false)} />}
       {searching ? <SearchResults filter={filter} /> : <>
       {agent && <div className="hint">{t.participantWindow(threads.length)}</div>}
       {threads.length === 0 && <Empty>{t.emptyFeed}</Empty>}
@@ -120,6 +169,17 @@ export function FeedPage({ filter, channel, agent }: { filter: Filter; channel: 
           <h2 className="section-cap">{t.inProgress}</h2>
           <div className="feed-grid flex flex-col gap-2.5">
             {active.map((m) => (
+              <ThreadCard key={m.threadId} meta={m} filter={filter} />
+            ))}
+          </div>
+        </section>
+      )}
+      {showWaiting && (
+        <section className="flex flex-col gap-2.5">
+          <h2 className="section-cap">{t.waitingHost} · {waiting.length}</h2>
+          <div className="hint -mt-1">{t.waitingHostHint}</div>
+          <div className="feed-grid flex flex-col gap-2.5">
+            {waiting.map((m) => (
               <ThreadCard key={m.threadId} meta={m} filter={filter} />
             ))}
           </div>
@@ -158,7 +218,7 @@ function SearchResults({ filter }: { filter: Filter }) {
   const q = search.q.trim();
   if (search.error) return <div role="alert" className="well text-sm" data-tone="danger">{search.error}</div>;
   if (!search.results) return <div className="hint">{t.searching}</div>;
-  const rows = search.results.filter((r: SearchResult) => filter === "all" || bucketOf(r.meta) === filter);
+  const rows = search.results.filter((r: SearchResult) => inFilter(r.meta, filter));
   if (rows.length === 0) return <Empty>{t.searchNone(q)}</Empty>;
   return (
     <section className="flex flex-col gap-2.5" aria-busy={search.loading}>
@@ -268,7 +328,9 @@ function ThreadCardImpl({ meta, filter }: { meta: ThreadMeta; filter: Filter }) 
         ? t.dur(end - started)
         : undefined;
   const status =
-    meta.taskStatus === "working"
+    bucket === "waiting_host"
+      ? { tone: "warn" as Tone, text: outcome(t, meta, agents, undefined, now).text }
+      : meta.taskStatus === "working"
       ? { tone: "info" as Tone, text: t.taskWorking }
       : meta.taskStatus === "awaiting_report"
         // #237: "needs a report" is not "in progress"; when nothing is running, say so.
@@ -311,7 +373,7 @@ function ThreadCardImpl({ meta, filter }: { meta: ThreadMeta; filter: Filter }) 
           open();
         }
       }}
-      className={`card flex cursor-pointer flex-col gap-1.5 px-3.5 py-2.5 transition-colors hover:border-line-strong ${bucket === "active" ? "card-live" : ""}`}
+      className={`card flex cursor-pointer flex-col gap-1.5 px-3.5 py-2.5 transition-colors hover:border-line-strong ${bucket === "active" ? "card-live" : ""} ${bucket === "waiting_host" ? "border-dashed" : ""}`}
     >
       <div className="flex items-center justify-between gap-3 text-xs">
         <div className="flex min-w-0 items-center gap-1.5 text-muted">
@@ -335,6 +397,7 @@ function ThreadCardImpl({ meta, filter }: { meta: ThreadMeta; filter: Filter }) 
         </div>
       )}
       {bucket === "unanswered" && preview && <div className="truncate text-xs text-muted">{preview}</div>}
+      {meta.mirror && <div className="truncate text-xs text-muted">{t.mirrorLastNews(ago(t, meta.mirror.since, now))} · {t.mirrorCopy}</div>}
     </article>
   );
 }
@@ -371,8 +434,20 @@ function Composer({ initialTo, channel }: { initialTo?: string; channel: string 
   const choices = Object.values(agents)
     .filter((a) => a.role === "barista" && a.status !== "offline")
     .sort((a, b) => a.address.localeCompare(b.address));
+  // #126: a team is one recipient (its front door); its members are a deliberate bypass, listed
+  // only on request. Teams with an online front door come first, this channel's team on top.
+  const frontDoors = teams
+    .map((x) => ({ team: x, orch: x.roster.find((m) => isOrchestratorDuty(m.duty) && m.address && m.status !== "offline") }))
+    .filter((x): x is { team: typeof teams[number]; orch: NonNullable<typeof x.orch> } => !!x.orch)
+    .sort((a, b) => Number(b.team.channel === channel) - Number(a.team.channel === channel) || a.team.team.localeCompare(b.team.team));
+  const doorAddresses = new Set(frontDoors.map((x) => x.orch.address));
+  const members = choices.filter((a) => a.team && a.member && !doorAddresses.has(a.address));
+  const others = choices.filter((a) => !(a.team && a.member));
+  const [showMembers, setShowMembers] = useState(false);
+  const memberPicked = members.some((a) => a.address === to);
+  const membersShown = showMembers || memberPicked;
   // Keep a prefilled address selectable even if that agent just went offline.
-  const known = !to || choices.some((a) => a.address === to);
+  const known = !to || choices.some((a) => a.address === to) || doorAddresses.has(to);
 
   const submit = async () => {
     if (!body.trim() || busy) return;
@@ -465,14 +540,37 @@ function Composer({ initialTo, channel }: { initialTo?: string; channel: string 
             {t.sendTo}
           </label>
           <select id="cafe-to" className="field" value={broadcast ? "" : to} disabled={broadcast} onChange={(e) => setTo(e.target.value)}>
-            <option value="">{t.autoPick}</option>
-            {!known && <option value={to}>{to}</option>}
-            {choices.map((a) => (
-              <option key={a.agentId} value={a.address}>
-                {agentLabel(a, daemons)} · {agentAddress(a, daemons)}
+            {frontDoors.map(({ team: x, orch: door }) => (
+              <option key={`${x.host}/${x.team}`} value={door.address}>
+                {t.toTeam(x.team, door.duty ?? door.name)}
               </option>
             ))}
+            <option value="">{t.autoPick}</option>
+            {!known && <option value={to}>{to}</option>}
+            {others.length > 0 && (
+              <optgroup label={t.toOthers}>
+                {others.map((a) => (
+                  <option key={a.agentId} value={a.address}>
+                    {agentLabel(a, daemons)} · {agentAddress(a, daemons)}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+            {membersShown && [...new Set(members.map((a) => a.team!))].map((team) => (
+              <optgroup key={team} label={t.toMembersGroup(team)}>
+                {members.filter((a) => a.team === team).map((a) => (
+                  <option key={a.agentId} value={a.address}>
+                    {memberLabel(a) ?? agentLabel(a, daemons)}
+                  </option>
+                ))}
+              </optgroup>
+            ))}
           </select>
+          {members.length > 0 && !memberPicked && (
+            <button type="button" className="linkbtn self-start text-xs" aria-expanded={showMembers} onClick={() => setShowMembers((v) => !v)}>
+              {showMembers ? t.hideMembers : t.showMembers}
+            </button>
+          )}
           <label className="flex items-center gap-1.5 text-xs text-muted">
             <input
               type="checkbox"

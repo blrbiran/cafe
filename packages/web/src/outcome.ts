@@ -130,7 +130,7 @@ export function outcome(t: Dict, meta: ThreadMeta, agents: Record<string, AgentR
     case "waiting_host": {
       const m = meta.mirror!;
       return m.state === "set_aside"
-        ? { tone: "warn", text: t.mirrorSetAside(new Date(m.setAsideAt ?? m.since).toLocaleDateString()) }
+        ? { tone: "warn", text: t.mirrorSetAside }
         : { tone: "warn", text: t.mirrorWaiting(m.owner) };
     }
     case "active": {

@@ -5,7 +5,7 @@ import { ago, useT, type Dict } from "../i18n.ts";
 import { useNow } from "../format.ts";
 import { askerOf, partyLabel, whoAddress, whoName, whyText } from "../outcome.ts";
 import { hashFor } from "../route.ts";
-import { isActive, loadOlderEvents, useStore } from "../store.ts";
+import { isActive, loadOlderEvents, openThread, refreshStore, useStore } from "../store.ts";
 import { Disclosure, KindTag, Pill, type Tone } from "../ui/bits.tsx";
 import { Markdown } from "../ui/Markdown.tsx";
 
@@ -274,6 +274,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
         </div>
       )}
 
+      {meta.mirror && <MirrorBanner meta={meta} />}
       {!!detail.hiddenHeartbeats && (
         <p className="hint" role="status">{t.heartbeatsHidden(detail.hiddenHeartbeats)}</p>
       )}
@@ -322,7 +323,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
                 <Pill tone={o.tone}>
                   <OutcomeText turn={turn} active={active} agents={agents} meta={meta} />
                 </Pill>
-                {active && turn.orderId === meta.orderId && (
+                {active && turn.orderId === meta.orderId && !meta.mirror && (
                   <button type="button" className="btn-sm btn-danger" aria-busy={busy} onClick={() => void stop(turn.orderId)}>
                     {t.stopWaiting}
                   </button>
@@ -735,6 +736,58 @@ function DeliveryLog({ events, meta }: { events: ThreadEnvelope[]; meta: ThreadM
           <span>{s.text}</span>
         </div>
       ))}
+    </div>
+  );
+}
+
+/**
+ * v4-20 (#154): this Thread's Order belongs to another machine that has been away for a long time.
+ * This is a copy: it cannot be cancelled here. A person may set it aside on this machine only; the
+ * owner coming back shows its real state again (prototype web-feed-filter-mirror-2026-12-01.html).
+ */
+function MirrorBanner({ meta }: { meta: ThreadMeta }) {
+  const t = useT();
+  const now = useNow(60_000);
+  const [confirm, setConfirm] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string>();
+  const m = meta.mirror!;
+  const text = m.state === "set_aside"
+    ? t.mirrorBannerSetAside(m.owner, new Date(m.setAsideAt ?? m.since).toLocaleDateString())
+    : m.forgotten ? t.mirrorBannerForgotten(m.owner) : t.mirrorBanner(m.owner, ago(t, m.since, now));
+  const setAside = async () => {
+    setBusy(true);
+    setErr(undefined);
+    try {
+      await api.abandonCopy(meta.threadId);
+      setConfirm(false);
+      await openThread(meta.threadId);
+      void refreshStore();
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="well flex flex-col gap-2 text-sm" data-tone="warn" role="status">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <span>{text}</span>
+        {m.state === "waiting" && !confirm && (
+          <button type="button" className="btn-sm flex-none" onClick={() => setConfirm(true)}>{t.mirrorAbandon}</button>
+        )}
+      </div>
+      {confirm && (
+        <div className="card flex flex-col gap-2 px-3 py-2.5" role="alertdialog" aria-label={t.mirrorConfirmTitle}>
+          <strong className="text-fg-strong">{t.mirrorConfirmTitle}</strong>
+          <div className="hint">{t.mirrorConfirmBody(m.owner)}</div>
+          <div className="flex justify-end gap-2">
+            <button type="button" className="btn-sm" onClick={() => setConfirm(false)}>{t.cancel}</button>
+            <button type="button" className="btn-sm btn-primary" disabled={busy} aria-busy={busy} onClick={() => void setAside()}>{t.mirrorConfirmOk}</button>
+          </div>
+        </div>
+      )}
+      {err && <div role="alert" className="hint text-danger">{err}</div>}
     </div>
   );
 }
