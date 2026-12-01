@@ -171,9 +171,16 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 ### 2026-12-01 — Dogfooding round 45: report wait, person recipients, agent liveness, freshness, specs
 
-- **Resume.** Branch `fix/dogfooding-r45`, merged to `main` (commit subjects `fix: report wait, person
-  recipients…`, `feat(liveness): a frozen Agent goes offline…`, `fix: review findings…`). Live Root
-  restarted onto it. Not pushed unless the owner says so.
+- **Resume / state at hand-off.** Work was done on `fix/dogfooding-r45` and fast-forwarded into
+  `main` (find it by the subjects `fix: report wait, person recipients…`, `feat(liveness): a frozen
+  Agent goes offline…`, `fix: review findings…`, `docs: hand off dogfooding round 45…`); `main` was
+  pushed and matched `origin/main` at hand-off — check with `git status --short --branch` and
+  `git rev-list --left-right --count main...origin/main` (this handoff's own commit moves HEAD, so
+  no hash is written here). The live Root daemon was restarted onto this code with a rebuilt Web
+  bundle; `cafe doctor` ended with "all checks passed". The global `cafe` links to this checkout.
+  Outside this repo: `cafe_teamtest/teamlab` has uncommitted `.cafe` + `ledger/` changes and a
+  `worktrees/dev` git worktree (see "teamlab" below); its members are stopped. Paid runs (starting
+  teamlab members) need the owner's approval each time.
 - **Verification.** typecheck, web check + build, full suite **1274 tests** green three times (one run
   hit a pre-existing port-reuse flake in `e2e.test.ts` "delivers locally while the root is down":
   root2 restarts on the same port, which a parallel worker can take — 5/5 green alone; fix later by
