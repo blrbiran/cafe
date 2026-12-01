@@ -98,7 +98,11 @@ describe("cafe connect --invite", () => {
       const invite = await run(root.home, root.addr, "host", "invite", "--name", "invite-cli-child");
       const ca = readFileSync(join(root.home, "tls", "ca.crt"), "utf8");
       const { fingerprintOf } = await import("../packages/daemon/src/tls/certs.ts");
-      const result = await run(childHome, "127.0.0.1:1", "connect", root.addr, "--token", "t0k", "--invite", invite.inviteCode, "--ca-fingerprint", fingerprintOf(ca));
+      // #247: the printed command runs as-is (real address, token, code and CA pin; no placeholders).
+      expect(invite.command).not.toMatch(/<[^>]+>/);
+      expect(invite.command).toContain(`--invite ${invite.inviteCode}`);
+      expect(invite.command).toContain(`--ca-fingerprint sha256:${fingerprintOf(ca)}`);
+      const result = await run(childHome, "127.0.0.1:1", ...invite.command.split(" ").slice(1));
       expect(result).toMatchObject({ hostId: invite.hostId, rootHostId: root.daemon.hostId, restartRequired: true });
       const config = parse(readFileSync(join(childHome, "config.yml"), "utf8"));
       child = await startDaemon("invite-cli-child", { home: childHome, config: { ...config, port: 0, security: { ...config.security, tls: { ...config.security.tls, port: 0 } } } });
