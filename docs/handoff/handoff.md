@@ -168,10 +168,77 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **A refused re-registration backs off; only a definite refusal costs an Agent its ID (round 46).** `retry` resets only after `agent/register` succeeds (resetting it at `initialize` looped at 500 ms forever). A reconnect whose resume proof matches a proof **this Host stored** while its previous socket is still registered **takes over** that ID (the stale socket is closed; its close path skips cleanup because `agents` no longer points at it) — never a new ID. The client drops its saved ID only on "proof does not match" or "did not restore" persisting ≥ 3 times over ≥ 60 s. Two live processes sharing one resume-store file would keep taking over from each other — that is a misconfiguration, not a case to support.
 - **A team is one recipient in the Web composer (round 46, #126).** Members are listed only behind "ask a team member directly"; the API still exposes them (owner decision: no API hiding).
 - **Front door is a roster fact (round 44, #176).** `isFrontDoorOrder` checks whether a target is the roster's orchestrator; the routing reason string is only a fallback for an unknown target.
+- **Cafe tools refuse unknown parameters (round 47, #200).** Every pi/omp cafe tool goes through `strictTool()` (`packages/pi-extension/src/params.ts`): the schema has `additionalProperties: false` and `execute` re-checks with a "did you mean" hint. A misspelled `parent_order_id` silently dropped the parent link; do not loosen this to a warning. MCP tool schemas were already strict.
+- **A Thread page shows the Thread's channel (round 47, #119).** Once the Thread loads, `App.tsx` replaces the URL's channel with the Thread's (`location.replace`, so Back is unchanged) and only when the result reads back as that channel. The Feed's advanced filters are an inline row under the bar (owner, r47), never a popover over the cards.
+- **The runtime probe document is written atomically (round 47).** The extension writes `CAFE_PROBE_OUT` with tmp + rename; test fakes must do the same (a plain write raced the reader under load). `sourceNewerThanBuild()` never throws (doctor must always answer) and is cached 5 s.
+- **`cafe host invite` prints one runnable command (round 47, #247).** Real address, token (`CAFE_TOKEN` first, as `api()` uses), code and CA pin; other addresses are named, not repeated as commands (the one-invite rule above still holds). `cafe root show` stays a template and points at it.
 
 ## 5. Waiting on the user (start the next session here)
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
+
+### 2026-12-02 — Dogfooding round 47: ledger triage, Feed filter row, strict tool params, live team runs
+
+- **Resume / state at hand-off.** Work on `fix/dogfooding-r47`, merged into `main` twice (batch 1 + review
+  fixes). Check with `git status --short --branch` and `git rev-list --left-right --count main...origin/main`
+  (no hash written here). **Not pushed** — push needs the owner's word for this round. The live Root was
+  restarted on this code with a rebuilt Web; `cafe doctor` "all checks passed". teamlab members are
+  stopped; dev's branch `dev` in `cafe_teamtest/teamlab/worktrees/dev` has commit `5ffc6c3` (reverseText),
+  not merged (merging stays with the person).
+- **Owner decisions this round (2026-12-01).** All r46 Web screenshots approved except the Feed filter:
+  no popover, an inline row of filters (done). Three paid runs approved and run. Accepted edges from r46
+  stand. Ledger triage plan approved as proposed; #200 criterion 4 = refuse (not warn).
+- **What changed.**
+  - Web: Feed "筛选" opens a row under the bar (status chips + participant + clear; applies at once);
+    chips when closed; the filter count shows on a phone. A Thread page moves the rail to the Thread's
+    channel (#119 criterion 1; spec v4-17 says which channel each page shows).
+  - #200 criterion 4: cafe tools refuse unknown parameters with a did-you-mean.
+  - #266: browser e2e done (old tab shows "界面已更新…" ~4 s after the daemon returns on a new build;
+    Reload clears it); doctor `web` warns when Web source files are newer than the build (source checkout
+    only; a branch switch can trigger it — rebuild clears it).
+  - #247: `cafe host invite` prints a command that runs as-is.
+  - #127 criterion 4: spec v4-11 says where `access` is enforced (headless only; pi/omp via the probe).
+  - Test hygiene: probe fixtures write atomically (flake "probe document is not JSON").
+- **Live runs (paid, approved).**
+  - teamlab dev→rev: thread `01M8S5GFVPK16QGJNHFJE83GAZ` — orch delegated to dev, then dispatched rev as a
+    second step after the parent closed; parent `done`/`taskStatus done`, `reportedOrderId` = its Order,
+    "front door: delegated 2 sub-tasks"; dev committed on `dev`, `node --test` 7/7; report names branch +
+    commit and leaves the merge to the person; orch/rev started read-only (preflight passed live).
+  - Clipped result: thread `01M8S5MDTJGDTXAF907S594A6M` — rev's 150-line reply was clipped in orch's
+    context; orch called `cafe_result` and quoted line 75 exactly as the journal has it.
+  - #276 SIGSTOP: idle mon offline after 49 s, back in 2 s as `mon#1` after SIGCONT; frozen rev + an
+    Order → `no ack` at 30.1 s, offline ~6 s later, back in 2 s as `rev#1`.
+- **Verification.** typecheck, web check + build, full suite **1302 passed / 2 skipped (1304)**,
+  `routing:eval` 67/67, `test:release` all ok, `test:claude-plugin` ok. Independent review of the branch:
+  one real defect (doctor 500 on a dangling symlink) + three minor, all fixed.
+- **Needs the owner:**
+  - Push (not done).
+  - Screenshots `output/playwright/r47-feed-filter-*` (1440/390) and `r47-thread-channel-1440.png`.
+  - **New finding — a read-only reviewer cannot run tests.** In the live run rev said "could not run
+    them (no shell)": pi/omp read-only has no bash, so verification fell back to dev's word and the
+    person. Options: (a) keep it and have the playbook ask dev to paste the raw test output for rev
+    (cheapest, no new power); (b) give rev `access: write` in its own worktree of the dev branch (it can
+    run tests but also write); (c) a "run tests only" tool (new surface). Agent's recommendation: (a).
+  - #128 criterion 1 (mon writes a reproducible anomaly into its ledger) did not get exercised: nothing
+    went wrong in these runs. A deliberate anomaly scenario is a separate paid run.
+- **Ledger retest recommendations (plain text, read-only ledger):**
+  - #271 → close: criterion 5 verified live (thread 01M8S5MDTJGDTXAF907S594A6M: orch read the clipped child result with cafe_result and quoted line 75 verbatim).
+  - #277 → close as fixed by v4-20 with a revised criterion 1: the copy is "set aside" (leaves the active list), not cancelled; see round 46.
+  - #186 → close: pendingPulls give up after bounded attempts; staged cleanup runs every 24 h; gc removes emptied directories. Revise criterion 2: orphans are reported by orphanArtifacts()/doctor, not an orphanDirs field.
+  - #189 → close: criteria 4/5 met in round 46 (roster note by {host, dir}; POST /api/baristas {members}).
+  - #119 → close: criterion 3 (hide) in round 46; criterion 1 now: opening #/threads/<id> without ?channel moves the rail to the Thread's channel and Back returns to the previous page.
+  - #126 → close after one check: a fully offline team still counts in the rail.
+  - #176 → close: criterion 1 met; criterion 3 met by the decidable rule; criterion 2 withdrawn by the owner (no switch). Live run shows "front door: delegated 2 sub-tasks".
+  - #197 → close: criterion 5 met live (thread 01M8S5GFVPK16QGJNHFJE83GAZ: taskStatus done after a delegate-then-report run).
+  - #124 → close: criteria 1/2 met live (rev reviewed git diff main...dev from "."; report names branch dev + commit 5ffc6c3, merge left to the person). Note the new read-only-reviewer finding above.
+  - #127 → criteria 1 and 4 met (orch/rev start read-only after a live preflight; spec v4-11 states the rule). Criterion 3 still needs an observation sample.
+  - #128 → criterion 4 met; criteria 1–3 need a run with a reproducible anomaly.
+  - #200 → criterion 4 met: cafe_ask({ parent_order_id }) fails with "unknown parameter parent_order_id (did you mean parentOrderId?). Nothing was sent." Suggest close.
+  - #247 → the CLI half: cafe host invite prints one runnable command (no placeholders). Suggest close.
+  - #266 → criteria 1–4 met in a real browser; also doctor warns when Web source is newer than the build. Suggest close.
+  - #276 → met live: idle freeze offline in 49 s; no-ack freeze offline ~6 s after the 30 s ack timeout; both back as #1 after SIGCONT.
+  - #18 → close as 延后 (read-only token needs per-machine/per-person credentials). #27 → 延后. #33 → 决定不改 (no virtual list). #39 → keep 观察. #73 → waits for the owner's choice of orca integration.
+  - #999 → a probe entry left in the ledger body (not in the index); suggest the tester remove it.
 
 ### 2026-12-01 — Dogfooding round 46: offline-owner copies, message budgets, Web filter/hide, reconnect backoff
 
