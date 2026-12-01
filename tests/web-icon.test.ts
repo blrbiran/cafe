@@ -39,9 +39,12 @@ describe("web tab icon (#74)", () => {
     expect(attrs).toMatch(/\bheight="24"/);
     expect(attrs).toMatch(/fill="(#fff|#ffffff|white)"/i);
     expect(attrs).not.toMatch(/opacity/);
-    // Rounded corners leave the four corners transparent at 16 px (the tester measured alpha 0), so
-    // the plate is square: no rx/ry, or 0 (#84, owner decision Q123).
-    expect(attrs).not.toMatch(/\br[xy]="(?!0")[^"]*"/);
+    // #251: the old criterion was "alpha 255 at the four corners at 16 px", which is mathematically
+    // incompatible with a rounded plate — so the rounded corners were removed to satisfy it, and the
+    // icon became a square. The real requirement (#84) is "dark strokes stay legible on a dark tab
+    // bar", which the white plate already provides. A small radius (≈20% of the side) is the
+    // platform-consistent look, so a non-zero rx is now expected.
+    expect(attrs).toMatch(/\brx="[2-6]"/);
     expect(attrs).toMatch(/\bx="0"/);
     expect(attrs).toMatch(/\by="0"/);
   });

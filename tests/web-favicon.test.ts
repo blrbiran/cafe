@@ -29,6 +29,18 @@ describe("favicon fallback (#136)", () => {
     expect(existsSync(join(repo, "packages/web/public/favicon.ico"))).toBe(true);
   });
 });
+describe("apple-touch-icon is a real raster (#251)", () => {
+  it("points at a PNG of at least 180x180, not the SVG or the blurry ICO", () => {
+    const html = readFileSync(join(repo, "packages/web/index.html"), "utf8");
+    expect(html).toMatch(/rel="apple-touch-icon"[^>]*href="\/apple-touch-icon\.png"/);
+    const png = readFileSync(join(repo, "packages/web/public/apple-touch-icon.png"));
+    // PNG signature, then the IHDR width/height at bytes 16..24.
+    expect(png.subarray(1, 4).toString()).toBe("PNG");
+    expect(png.readUInt32BE(16)).toBeGreaterThanOrEqual(180);
+    expect(png.readUInt32BE(20)).toBeGreaterThanOrEqual(180);
+  });
+});
+
 describe("icon URL carries a content fingerprint (#136)", () => {
   it("serves /icon-<hash>.svg immutably and rewrites the HTML link to it", async () => {
     const { mkdtempSync, mkdirSync, copyFileSync, writeFileSync } = await import("node:fs");
