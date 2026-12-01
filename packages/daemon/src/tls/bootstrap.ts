@@ -41,7 +41,14 @@ export interface CaBootstrapResult {
   ca: CertPair;
   /** True when this run fetched the CA from the Root (so the leaf must be requested too). */
   fetchedFromRoot: boolean;
-  /** The fingerprint to persist when it was newly enrolled or newly created. */
+  /**
+   * The fingerprint to persist in `security.tls.caFingerprint`.
+   *
+   * #263: this is returned whenever the CA in force was NOT pinned by the file — newly created,
+   * newly fetched from the Root, **or already on disk while the file has no fingerprint** (an
+   * upgraded home). Previously the existing-CA branch returned nothing, so an upgraded Root never
+   * backfilled the file and reported a permanent "hot change not applied" that no action could clear.
+   */
   enroll?: string;
   /**
    * Set when a Root is configured but could not be reached at startup. The Daemon runs on a local
@@ -60,7 +67,9 @@ export async function bootstrapCa(opts: CaBootstrapOptions): Promise<CaBootstrap
   if (existing) {
     const check = enrollFingerprint(existing.fingerprint256, opts.security.caFingerprint);
     if (!check.ok) throw new Error(check.reason);
-    return { ca: existing, fetchedFromRoot: false };
+    // #263: hand back the fingerprint when the file does not record it yet, so the caller backfills
+    // config.yml instead of reporting a pending change forever.
+    return { ca: existing, fetchedFromRoot: false, ...(opts.security.caFingerprint ? {} : { enroll: existing.fingerprint256 }) };
   }
 
   if (opts.isRoot) {

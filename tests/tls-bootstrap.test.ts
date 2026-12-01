@@ -69,6 +69,32 @@ describe("CA bootstrap", () => {
     expect(d.server.tlsPort).toBeGreaterThan(0);
   }, 30_000);
 
+  // #263: an upgraded Root already has tls/ca.crt on disk but no security.tls.caFingerprint in
+  // config.yml. bootstrapCa() returned no `enroll` for an existing CA, so the write-back never ran
+  // and runtimeConfig() (running = actual fingerprint) reported a permanent "hot change not applied"
+  // that `cafe config apply` could never clear.
+  it("backfills the CA fingerprint into config.yml for a Root upgraded with an existing CA (#263)", async () => {
+    const home = mkdtempSync(join(tmpdir(), "cafe-ca-backfill-"));
+    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    // Start once with TLS so a CA is created and the fingerprint is written.
+    const first = await startDaemon("upgraded", { home, mode: "root", config: { security: { mode: "tls", tls: { port: 0 } } } });
+    const actual = readFileSync(join(home, "tls", "ca.crt"), "utf8");
+    const fingerprint = fingerprintOf(actual);
+    await first.stop();
+    // Simulate the old home: the CA must not be created again, and config.yml has no fingerprint.
+    const cfgPath = join(home, "config.yml");
+    const cfg = readFileSync(cfgPath, "utf8").replace(/\s*caFingerprint:.*\n/, "\n");
+    expect(cfg).not.toMatch(/caFingerprint/);
+    writeFileSync(cfgPath, cfg);
+
+    const second = await startDaemon("upgraded", { home, mode: "root", config: { security: { mode: "tls", tls: { port: 0 } } } });
+    cleanup.push(second.stop);
+    await waitFor(() => second.daemon.runtimeConfig().pending.length === 0, 5_000);
+    expect(readFileSync(cfgPath, "utf8")).toContain(fingerprint);
+    const pending = second.daemon.runtimeConfig().pending;
+    expect(pending.map((p) => p.key)).not.toContain("security.tls.caFingerprint");
+  }, 30_000);
+
   it("an invited child trusts the Root, connects over TLS, and keeps its Host ID", async () => {
     const rootHome = mkdtempSync(join(tmpdir(), "cafe-ca-root-"));
     const childHome = mkdtempSync(join(tmpdir(), "cafe-ca-child-"));
