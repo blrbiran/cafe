@@ -350,6 +350,11 @@ export function startServer(daemon: Daemon, opts: { port: number; bind?: string;
     }
   };
   const loadedStamp = statics.get("index.html")?.etag ?? digestOf();
+  // #266: the entry script of the build this daemon serves, so an open tab can tell it runs an older one.
+  const servedEntry = (() => {
+    const html = statics.get("index.html")?.body.toString("utf8");
+    return html ? /<script\b[^>]*\btype="module"[^>]*\bsrc="([^"]+)"/.exec(html)?.[1] : undefined;
+  })();
   const webStale = () => {
     if (!loadedStamp) return false;
     const current = digestOf();
@@ -387,7 +392,7 @@ export function startServer(daemon: Daemon, opts: { port: number; bind?: string;
         if (!publicTls && !isLoopback(req) && tokenOf(req) !== daemon.config.token) {
           return send(res, 401, { error: "unauthorized", message: "token mismatch or wrong Root address; compare `cafe config get token` on both hosts" });
         }
-        return await api(daemon, req, res, url, webStale, recent);
+        return await api(daemon, req, res, url, webStale, recent, servedEntry);
       }
       // The CA as a file a phone or laptop can install to trust the TLS port's Web UI (v4-9). Public
       // like GET /api/tls: a CA certificate is not a secret; the key never leaves tls/ca.key.
@@ -578,7 +583,7 @@ function createTlsServer(
   return server;
 }
 
-async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, url: URL, webStale: () => boolean, recent: ThreadEnvelope[]): Promise<void> {
+async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, url: URL, webStale: () => boolean, recent: ThreadEnvelope[], webEntry?: string): Promise<void> {
   const path = url.pathname;
   const m = req.method ?? "GET";
   let match: RegExpExecArray | null;
@@ -607,7 +612,7 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
   if (m === "GET" && path === "/api/snapshot") {
     const snap = daemon.snapshot(url.searchParams.get("channel") ?? undefined);
     snap.threads = await daemon.projectTaskMetas(snap.threads);
-    return send(res, 200, webStale() ? { ...snap, webStale: true } : snap);
+    return send(res, 200, { ...snap, ...(webEntry ? { webEntry } : {}), ...(webStale() ? { webStale: true } : {}) });
   }
   if (m === "POST" && path === "/api/tls/renew") {
     // Reissue this Host's leaf and swap it for new connections. The Root signs locally; a child asks
@@ -945,7 +950,15 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
       limit: parseLimit(url.searchParams.get("limit"), 50),
       ...(url.searchParams.get("full") === "1" ? { full: true } : {}),
     });
-    page.threads = await daemon.projectTaskMetas(page.threads);
+    const projected = await daemon.projectTaskMetas(page.threads);
+    // #123: the projection adds task status but rebuilds the list summary (160-char replies); a
+    // `full=1` page keeps the whole latest answer channelThreads() read from the journal.
+    page.threads = projected.map((meta, i) => {
+      const source = page.threads[i]!;
+      if (!source.repliesFull) return meta;
+      const { repliesTruncated: _clipped, repliesOmitted: _omitted, ...rest } = meta;
+      return { ...rest, replies: source.replies, repliesFull: true };
+    });
     return send(res, 200, page);
   }
   if (m === "GET" && (match = /^\/api\/threads\/([^/]+)$/.exec(path))) {

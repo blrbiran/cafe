@@ -228,6 +228,7 @@ export function Shell({
   const host = useStore((s) => s.host);
   const displayName = useStore((s) => s.displayName);
   const webStale = useStore((s) => s.webStale);
+  const pageStale = useStore((s) => s.pageStale);
   const isRoot = useStore((s) => s.isRoot);
   const rootOnline = useStore((s) => s.rootOnline);
   const connected = useStore((s) => s.connected);
@@ -478,6 +479,14 @@ export function Shell({
           {webStale && (
             <div role="status" className="well text-sm" data-tone="warn">
               {t.webStaleHint}
+            </div>
+          )}
+          {pageStale && (
+            // #266: this tab runs an older bundle than the daemon serves (distinct from webStale,
+            // where the daemon itself is behind the disk). The build names stay in the tooltip.
+            <div role="status" className="well flex items-center justify-between gap-3 text-sm" data-tone="warn" title={`${pageStale.loaded} → ${pageStale.served}`}>
+              <span>{t.pageStaleHint}</span>
+              <button type="button" className="btn-sm shrink-0" onClick={() => location.reload()}>{t.pageStaleReload}</button>
             </div>
           )}
           {children}

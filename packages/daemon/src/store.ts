@@ -1325,6 +1325,19 @@ export class Store {
     return rows.map((r) => threadMeta(r.meta));
   }
 
+  /**
+   * #132: the observer digest's forward page — content activity strictly after the composite cursor
+   * `(at, threadId)`, OLDEST first. A bare timestamp with `>` skipped Threads tied at the cursor's
+   * millisecond, and a newest-first page dropped a backlog older than the page.
+   */
+  listThreadsInByContentAfter(channel: string, cursor: { at: number; threadId: string }, limit = 200): ThreadMeta[] {
+    const n = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 10_000) : 200;
+    const rows = this.db
+      .prepare("SELECT meta FROM threads WHERE channel = ? AND (content_activity, thread_id) > (?, ?) ORDER BY content_activity ASC, thread_id ASC LIMIT ?")
+      .all(channel, cursor.at, cursor.threadId, n) as { meta: string }[];
+    return rows.map((r) => threadMeta(r.meta));
+  }
+
   /** Per-channel counts for /api/channels (v4-11). */
   channelStats(): { channel: string; threads: number; lastActivityAt: number }[] {
     const rows = this.db.prepare("SELECT COALESCE(channel, 'default') AS channel, COUNT(*) AS n, MAX(COALESCE(last_activity, created_at)) AS at FROM threads GROUP BY COALESCE(channel, 'default')").all() as {

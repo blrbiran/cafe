@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TeamSpec } from "@cafe/protocol";
-import { CafeClient } from "@cafe/protocol/client";
+import { CafeClient, keepAlive } from "@cafe/protocol/client";
 import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
 import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
 
@@ -529,7 +529,11 @@ describe("team sessions (v4-13)", () => {
     cleanup.push(finish);
     const dev = await barista(root.addr, identity("dev"), async (h) => {
       await h.ack();
+      // #265: the child must stay `working` while the test inspects it; without a heartbeat its
+      // FAST lease (600 ms) expired on a loaded machine and the child failed before the check.
+      const stop = keepAlive(h, FAST.heartbeatIntervalMs);
       await barrier;
+      stop();
       await h.reply("parser regression covered");
     });
     cleanup.push(() => dev.client.close());

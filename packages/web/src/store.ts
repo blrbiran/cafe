@@ -3,7 +3,11 @@ import type { AgentRecord, DaemonRecord, RegistryDelta, ThreadEnvelope, ThreadMe
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { authState } from "./auth.ts";
 import { channelOfRoute, parseRoute, withChannel } from "./route.ts";
+import { loadedEntryScript, pageIsStale } from "./webBuild.ts";
 import { api, token, wsUrl, type ChannelInfo, type SearchHit, type Snapshot, type TeamView, type ThreadDetail } from "./api.ts";
+
+/** #266: the build this page started from; the DOM keeps the original script tag. */
+const LOADED_ENTRY = loadedEntryScript();
 
 export interface State {
   loaded: boolean;
@@ -26,6 +30,8 @@ export interface State {
   teams: TeamView[];
   /** The running daemon still serves an older web build than the one on disk. */
   webStale?: boolean;
+  /** #266: this open page runs an older web build than the daemon now serves; a reload fixes it. */
+  pageStale?: { loaded: string; served: string };
   /** Features the serving Daemon advertises (v4-12). */
   features?: string[];
   /** The Daemon has no channel API: run the legacy view (force `default`, no chips) (v4-12 D9). */
@@ -147,6 +153,8 @@ function applySnapshot(s: Snapshot, channelsOk: boolean): void {
     threads: [...fresh, ...kept],
     older: { ...state.older, cursor, done },
     webStale: s.webStale,
+    // #266: checked on every snapshot — a daemon restart always reconnects, and a reconnect refetches.
+    pageStale: LOADED_ENTRY && s.webEntry && pageIsStale(LOADED_ENTRY, s.webEntry) ? { loaded: LOADED_ENTRY, served: s.webEntry } : undefined,
   });
 }
 

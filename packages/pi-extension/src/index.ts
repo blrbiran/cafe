@@ -655,7 +655,7 @@ export default function cafe(pi: ExtensionAPI) {
         pi.sendMessage(
           {
             customType: "cafe-digest",
-            content: `☕ cafe channel #${d.channel} digest${d.partial ? " (partial: root offline)" : ""}: ${d.threads.length} changed Thread(s)${d.omitted ? `, ${d.omitted} omitted` : ""}\n${lines.join("\n")}\nThis is an observation, not an Order. To act, call cafe_ask with a fresh question.`,
+            content: `☕ cafe channel #${d.channel} digest${d.partial ? " (partial: root offline)" : ""}: ${d.threads.length} changed Thread(s)${d.omitted ? `, ${d.omitted} more follow in the next digest` : ""}\n${lines.join("\n")}\nThis is an observation, not an Order. To act, call cafe_ask with a fresh question.`,
             display: true,
             details: { digest: d },
           },

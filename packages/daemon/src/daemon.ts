@@ -479,6 +479,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private digestSeq = 0;
   /** channel → last digest timestamp. Persisted: a restarted daemon must not re-emit stored activity. */
   private digestSince = new Map<string, number>();
+  /** #132: the last Thread a channel's digest covered at `digestSince` (the cursor's tie-breaker). */
+  private digestSinceThread = new Map<string, string>();
   private followupProjectionTimer?: ReturnType<typeof setInterval>;
   private followupProjectionCursor?: { createdAt: number; threadId: string };
 
@@ -509,6 +511,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // Digest cursors survive a restart; otherwise stored activity would be re-emitted (v4-11 review).
     const savedDigests = this.store.getKv<Record<string, number>>("digestSince");
     if (savedDigests) for (const [channel, ts] of Object.entries(savedDigests)) if (typeof ts === "number") this.digestSince.set(channel, ts);
+    const savedTies = this.store.getKv<Record<string, string>>("digestSinceThread");
+    if (savedTies) for (const [channel, id] of Object.entries(savedTies)) if (typeof id === "string" && this.digestSince.has(channel)) this.digestSinceThread.set(channel, id);
     // Every SSE stream and Web UI attaches a "thread" listener; the default limit of 10 is far below
     // normal use (one tab per Thread, `cafe tail`, MCP) and the warning was hidden by --no-warnings (#70).
     this.setMaxListeners(0);
@@ -1652,14 +1656,36 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       threads: all.slice(0, limit).map((m) => {
         const summary = this.summaryMeta(m);
         if (!opts.full) return summary;
-        const latest = [...(m.replies ?? [])].sort((a, b) => b.at - a.at)[0];
-        return latest ? { ...summary, replies: [{ ...latest, text: latest.text }], repliesFull: true } : summary;
+        const latest = this.fullLatestReply(m);
+        if (!latest) return summary;
+        const { repliesTruncated: _clipped, repliesOmitted: _omitted, ...rest } = summary;
+        return { ...rest, replies: [latest], repliesFull: true };
       }),
       hasMore: !!last,
       ...(last ? { nextCursor: `${last.lastActivityAt ?? last.createdAt}:${last.threadId}` } : {}),
       exists: all.length > 0 || this.store.listThreadsIn(channel, 1).length > 0 || this.teams().some((t) => t.channel === channel),
     };
   }
+  /**
+   * #123: the latest reply's WHOLE body. `meta.replies` keeps only 600 chars per reply, so the text
+   * comes from the journal (the latest final reply of the Thread's current Order); the meta copy is
+   * the fallback for a Thread whose journal is not on this Host.
+   */
+  private fullLatestReply(meta: ThreadMeta): ThreadMeta["replies"][number] | undefined {
+    const latest = [...(meta.replies ?? [])].sort((a, b) => b.at - a.at)[0];
+    if (!latest) return undefined;
+    try {
+      const events = meta.orderId ? this.store.readOrderEvents(meta.file, meta.orderId) : [];
+      for (let i = events.length - 1; i >= 0; i--) {
+        const reply = orderReplyView(events[i]!.event);
+        if (reply?.final && reply.agentId === latest.agentId) return { ...latest, text: reply.text };
+      }
+    } catch {
+      // A replica without the journal falls back to the meta's copy.
+    }
+    return latest;
+  }
+
   /**
    * `to: <team>` has one meaning in v4-13: the team's front door, its orchestrator. Reaching every
    * member requires an explicit `broadcast`.
@@ -1772,7 +1798,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * Threads this daemon can see; a child marks it partial because it sees only its own Host.
    */
   private emitDigests(): void {
-    const now = Date.now();
     // v4-13: the Root publishes the complete network view while it is online; a child only takes
     // over when the Root is offline (its digest is then `partial`). This is one publisher per
     // observer, with the complete view whenever one exists (#109).
@@ -1788,15 +1813,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // Root already covered. Its existing cursors are moved forward in setRootOnline(false).
       const since = this.digestSince.get(channel) ?? this.digestTakeoverAt ?? 0;
       // #261: content activity, not raw activity — a heartbeat must not re-open a Thread.
-      const changed = this.store.listThreadsInByActivity(channel, { after: since, limit: 200, content: true });
+      // #132: oldest first after the composite cursor (at, threadId): the 20 oldest changes are
+      // shown, the cursor advances exactly past them, and everything newer (ties at the same
+      // millisecond and a backlog beyond this 200-row page included) follows on the next interval.
+      const changed = this.store.listThreadsInByContentAfter(channel, { at: since, threadId: this.digestSinceThread.get(channel) ?? "" }, 200);
       if (!changed.length) continue;
-      // #132: with a forward `after` cursor and newest-first order, the overflow is the *oldest*
-      // Threads, which a forward-only cursor can never reach again. When there are more than 20
-      // changes, emit the oldest batch and advance the cursor past it; the newer overflow is carried
-      // as omittedFailures (failures only) and otherwise follows next interval.
-      const overflow = changed.length > 20;
-      const visible = overflow ? changed.slice(-20) : changed;
-      const omitted = overflow ? changed.slice(0, changed.length - visible.length) : [];
+      const visible = changed.slice(0, 20);
+      const omitted = changed.slice(20);
+      const overflow = omitted.length > 0;
       const digest: ChannelDigest = {
         digestId: `${this.host}:${++this.digestSeq}`,
         channel,
@@ -1838,13 +1862,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       for (const rec of observers) if (channelsOf(rec).includes(channel)) this.notifyAgent(rec.agentId, Methods.channelDigest, { digest });
       // A channel cursor is global (one digest per channel per interval); persisting it is what
       // stops a restart from replaying stored activity to a new observer (v4-11 review).
-      // #132: after an overflow batch, advance only past its newest member (the max lastActivityAt of
-// the oldest-20 batch). The newer overflow follows next interval.
-      const batchAt = Math.max(...visible.map((m) => m.contentActivityAt ?? m.lastActivityAt ?? 0));
-      this.digestSince.set(channel, overflow ? batchAt : now);
+      // #132: advance exactly past the newest Thread shown (time AND id), never to "now": a Thread
+      // tied at that millisecond, or written between the read and now, is still ahead of the cursor.
+      const lastShown = visible.at(-1)!;
+      this.digestSince.set(channel, lastShown.contentActivityAt ?? lastShown.lastActivityAt ?? since);
+      this.digestSinceThread.set(channel, lastShown.threadId);
       moved = true;
     }
-    if (moved) this.store.setKv("digestSince", Object.fromEntries(this.digestSince));
+    if (moved) {
+      this.store.setKv("digestSince", Object.fromEntries(this.digestSince));
+      this.store.setKv("digestSinceThread", Object.fromEntries(this.digestSinceThread));
+    }
   }
 
   /** Content identity of a roster; an identical re-publish changes nothing (v4-13). */
@@ -3224,7 +3252,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   private async createOrderInner(p: CreateOrderParams, peer?: Peer, ownerKey?: string, principal?: CallerPrincipal): Promise<CreatedOrder> {
     if (this.draining) throw new RpcError("daemon_draining", "the daemon is draining for an update; retry after it restarts");
-    const from: Party = peer?.meta.party ?? { id: `cli:${ulid()}`, address: `${p.as ?? "cli"}@${this.host}`, host: this.host };
+    // #149: `as` is a label, not an identity: `#` and `@` are what make an Agent address
+    // (`name#n@host`), so a label can never be shaped like one (`orch#1` → `orch_1`).
+    const label = (p.as ?? "cli").replace(/[#@]/g, "_") || "cli";
+    const from: Party = peer?.meta.party ?? { id: `cli:${ulid()}`, address: `${label}@${this.host}`, host: this.host };
     if (p.escalate && !p.parentOrderId) throw new RpcError("unknown_parent", "escalate: true requires parentOrderId");
     if (p.parentThreadId && !p.parentOrderId) throw new RpcError("bad_request", "parentThreadId requires parentOrderId");
     const parent = p.parentOrderId ? this.findParentOrder(p.parentOrderId, p.parentThreadId) : undefined;
@@ -3332,10 +3363,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const effectiveParent = linkedParent ?? parent;
     const contextParentThreadId = effectiveParentThreadId ?? (p.escalate ? parent?.threadId : undefined);
     const depth = effectiveParent ? effectiveParent.depth + 1 : 0;
+    // #187: the delivery cache is in-process (lost on restart, bounded at 2048). A delivery the
+    // journal proves is the same evidence; the fallback text is what that target was shown (its
+    // per-target variant when the router split the question, v4-7), never another target's half.
     const parentContext = effectiveParent && effectiveParent.threadId === contextParentThreadId
       ? effectiveParent.from.id === from.id
         ? summarize(effectiveParent.body, 639)
-        : this.deliveredParentBodies.get(`${effectiveParent.orderId}:${from.id}`)
+        : this.deliveredParentBodies.get(`${effectiveParent.orderId}:${from.id}`) ??
+          (agentId === from.id && this.wasDelivered(effectiveParent, from.id, this.host) ? summarize(this.textShownTo(effectiveParent, from.id), 639) : undefined)
       : undefined;
     // #187: keep the top task of an authorized chain visible at the second hop. Only text the
     // escalating Agent was itself shown travels forward: the parent's rootContext/parentContext, or
@@ -3344,7 +3379,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // only text it actually received.
     const rootContext = effectiveParent && p.escalate
       ? effectiveParent.rootContext ?? effectiveParent.parentContext ??
-        (effectiveParent.from.id === from.id ? summarize(effectiveParent.body, 639) : undefined)
+        (effectiveParent.from.id === from.id ? summarize(effectiveParent.body, 639) : parentContext)
       : undefined;
     if (depth > MAX_ORDER_DEPTH) throw new RpcError("too_deep", `order depth ${depth} exceeds ${MAX_ORDER_DEPTH}`);
 
@@ -3977,6 +4012,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   private assignmentRelayMode(_host: string): "compat" | "strict" {
     return this.assignmentRelayFixture && this.tlsContext?.network ? "strict" : "compat";
+  }
+
+  /** #187: the body this target was delivered — its per-target variant if one was recorded. */
+  private textShownTo(order: Order, agentId: string): string {
+    const variants = order.variants ?? this.store.getOwnerDeliveryData<Record<string, string>>("variants", order.orderId, order.threadId);
+    return variants?.[agentId] ?? order.body;
   }
 
   private prepareAssignment(order: Order, agentId: string, variants: Record<string, string> | undefined, deadlineAt: number): OrderAssignmentReference {
@@ -6682,7 +6723,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     else if (!this.isRoot && !this.stopped) {
       this.digestTakeoverAt = Date.now();
       for (const ch of this.digestSince.keys()) this.digestSince.set(ch, this.digestTakeoverAt);
+      this.digestSinceThread.clear();
       this.store.setKv("digestSince", Object.fromEntries(this.digestSince));
+      this.store.setKv("digestSinceThread", {});
     }
     this.daemonRecords.set("__root__", rec);
     if (!online) {

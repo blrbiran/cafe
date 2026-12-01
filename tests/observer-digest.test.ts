@@ -116,6 +116,40 @@ describe("observer digests and channel history (v4-11)", () => {
     expect(ids.every((id) => seen.has(id))).toBe(true);
   });
 
+  // #132 (remaining): the cursor was a bare timestamp with a strict `>`, so Threads tied with the last
+  // visible one at the same millisecond were never sent; and a backlog over the 200-row page dropped
+  // everything older than that page. Every Thread must reach the observer exactly once.
+  for (const [label, count, sameMs] of [["ties at the same millisecond", 30, true], ["a backlog of more than 200 Threads", 230, false]] as const) {
+    it(`delivers every Thread once across ${label} (#132)`, async () => {
+      const d = await startDaemon(`ob-tie-${count}`, { mode: "root", timing: { ...FAST, graceMs: 60, digestIntervalMs: 60_000 } });
+      cleanup.push(d.stop);
+      const digests: ChannelDigest[] = [];
+      const watch = await barista(d.addr, identity(`watch-tie-${count}`, { observer: true, channels: ["team"] }));
+      watch.client.onDigest((x) => digests.push(x));
+      cleanup.push(() => watch.client.close());
+      const base = Date.now();
+      const ids = Array.from({ length: count }, (_, i) => `TIE${String(i).padStart(3, "0")}`);
+      ids.forEach((id, i) => d.daemon.store.putThread({
+        threadId: id, orderId: `TO-${id}`, kind: "order",
+        from: { id: "cli", address: "cli@root", host: d.daemon.host },
+        targets: [], status: "done", summary: `q${i}`, summaryTurn: 1,
+        createdAt: base, lastActivityAt: sameMs ? base : base + i, contentActivityAt: sameMs ? base : base + i,
+        file: `/nonexistent/${id}.jsonl`, turns: 1, replies: [], declines: [], channel: "team",
+      } as any));
+      const rounds = Math.ceil(count / 20) + 2;
+      for (let i = 0; i < rounds; i++) {
+        const before = digests.length;
+        (d.daemon as any).emitDigests();
+        await new Promise((r) => setTimeout(r, 30));
+        if (digests.length === before) break;
+      }
+      await waitFor(() => digests.length >= Math.ceil(count / 20), 5000);
+      const delivered = digests.flatMap((digest) => digest.threads.map((entry) => entry.threadId));
+      expect(new Set(delivered).size).toBe(count);
+      expect(delivered).toHaveLength(count);
+    });
+  }
+
   it("includes failed Orders beyond the visible digest cap", async () => {
     const d = await startDaemon("ob-overflow", { mode: "root", timing: { ...FAST, graceMs: 60, digestIntervalMs: 60_000 } });
     cleanup.push(d.stop);
@@ -275,5 +309,29 @@ describe("channel pull returns the full latest answer (#123)", () => {
     const full = d.daemon.channelThreads("ops", { limit: 5, full: true });
     expect(full.threads[0]?.repliesFull).toBe(true);
     expect(full.threads[0]?.replies[0]?.text).toBe(long);
+  });
+
+  // #123: `cafe channel threads --full` goes over HTTP, where the task projection re-ran the list
+  // summary on the full page (160 chars, with repliesFull:true still set), and the meta itself only
+  // keeps 600 chars. The full body comes from the journal.
+  it("returns the whole latest answer over HTTP, longer than the meta's 600-char copy", async () => {
+    const d = await startDaemon("ob-full-http", { mode: "root" });
+    cleanup.push(d.stop);
+    const long = `${"y".repeat(900)} END-OF-LONG-ANSWER`;
+    const b = await barista(d.addr, identity("writer2", { channels: ["ops2"] }), async (h) => { await h.ack(); await h.reply(long); });
+    cleanup.push(() => b.client.close());
+    const c = await customer(d.addr);
+    cleanup.push(() => c.close());
+    await c.ask({ body: "write a long one", to: "writer2", channel: "ops2" });
+    await waitFor(() => d.daemon.store.listThreadsIn("ops2", 5).some((t) => t.replies.length > 0), 6000);
+
+    const page = await (await fetch(`http://${d.addr}/api/channels/ops2/threads?full=1&limit=5`)).json() as { threads: Array<{ repliesFull?: boolean; repliesTruncated?: boolean; replies: Array<{ text: string }> }> };
+    expect(page.threads[0]?.repliesFull).toBe(true);
+    expect(page.threads[0]?.repliesTruncated).toBeUndefined();
+    expect(page.threads[0]?.replies).toHaveLength(1);
+    expect(page.threads[0]?.replies[0]?.text).toBe(long);
+    const preview = await (await fetch(`http://${d.addr}/api/channels/ops2/threads?limit=5`)).json() as { threads: Array<{ repliesFull?: boolean; replies: Array<{ text: string }> }> };
+    expect(preview.threads[0]?.repliesFull).toBeUndefined();
+    expect(preview.threads[0]?.replies[0]?.text.length).toBeLessThanOrEqual(160);
   });
 });
