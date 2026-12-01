@@ -334,6 +334,35 @@ export interface TlsServerOptions {
  * and loopback calls; the TLS port (4778) serves the same API and `/ws` for agents, the CLI,
  * connectors and other Daemons. There is no protocol sniffing and no plaintext fallback.
  */
+/**
+ * #266 (round 57 note): in a source checkout the Web is served from `packages/web/dist`, and a person
+ * (or tester) who pulled new code but did not run `build:web` sees an old UI while every other check
+ * is green. True when any file under the sibling `src/` (or `index.html`) is newer than the built
+ * `index.html`. An installed release has no `src/` next to its dist, so this is always false there.
+ */
+export function sourceNewerThanBuild(webDir: string): boolean {
+  const srcDir = join(webDir, "..", "src");
+  let built: number;
+  try {
+    if (!statSync(srcDir).isDirectory()) return false;
+    built = statSync(join(webDir, "index.html")).mtimeMs;
+  } catch {
+    return false;
+  }
+  const newer = (dir: string): boolean => {
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const p = join(dir, e.name);
+      if (e.isDirectory() ? newer(p) : statSync(p).mtimeMs > built) return true;
+    }
+    return false;
+  };
+  try {
+    return statSync(join(webDir, "..", "index.html")).mtimeMs > built || newer(srcDir);
+  } catch {
+    return newer(srcDir);
+  }
+}
+
 export function startServer(daemon: Daemon, opts: { port: number; bind?: string; webDist?: string; tlsPort?: number; tls?: TlsServerOptions }): Promise<ServerHandle> {
   const webDir = opts.webDist ?? defaultWebDist();
   const statics = loadStatic(webDir);
@@ -360,6 +389,7 @@ export function startServer(daemon: Daemon, opts: { port: number; bind?: string;
     const current = digestOf();
     return current !== undefined && current !== loadedStamp;
   };
+  const buildBehind = () => sourceNewerThanBuild(webDir);
   const wss = new WebSocketServer({ noServer: true });
   // A short ring of recent events, so an SSE client that reconnects with
   // Last-Event-ID resumes where it stopped instead of losing the gap.
@@ -392,7 +422,7 @@ export function startServer(daemon: Daemon, opts: { port: number; bind?: string;
         if (!publicTls && !isLoopback(req) && tokenOf(req) !== daemon.config.token) {
           return send(res, 401, { error: "unauthorized", message: "token mismatch or wrong Root address; compare `cafe config get token` on both hosts" });
         }
-        return await api(daemon, req, res, url, webStale, recent, servedEntry);
+        return await api(daemon, req, res, url, webStale, recent, servedEntry, buildBehind);
       }
       // The CA as a file a phone or laptop can install to trust the TLS port's Web UI (v4-9). Public
       // like GET /api/tls: a CA certificate is not a secret; the key never leaves tls/ca.key.
@@ -583,7 +613,7 @@ function createTlsServer(
   return server;
 }
 
-async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, url: URL, webStale: () => boolean, recent: ThreadEnvelope[], webEntry?: string): Promise<void> {
+async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, url: URL, webStale: () => boolean, recent: ThreadEnvelope[], webEntry?: string, buildBehind: () => boolean = () => false): Promise<void> {
   const path = url.pathname;
   const m = req.method ?? "GET";
   let match: RegExpExecArray | null;
@@ -835,7 +865,7 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     saveConfig(cfg, daemon.store.home);
     return send(res, 200, { ok: true, restartRequired: true, pending: daemon.runtimeConfig().pending });
   }
-  if (m === "GET" && path === "/api/doctor") return send(res, 200, daemon.doctor(webStale()));
+  if (m === "GET" && path === "/api/doctor") return send(res, 200, daemon.doctor(webStale(), buildBehind()));
   if (m === "POST" && path === "/api/artifacts") {
     const name = (url.searchParams.get("name") ?? "file").slice(0, 200);
     const mime = url.searchParams.get("mime") ?? "application/octet-stream";
