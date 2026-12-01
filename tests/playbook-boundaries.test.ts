@@ -65,6 +65,15 @@ describe("playbook boundaries (#127, #128)", () => {
     expect(play(roster[0]!)).toMatch(/A failed request you did not receive is the asker's: do not resend or redo it/);
   });
 
+  // v4-22 (r48 live run B): the front door wrote a delegated result as plain text in the wake turn,
+  // and an Agent that asked never got it; the playbook said "human Order" and "the person".
+  it("tells the front door how a result reaches whoever asked", () => {
+    const text = play(roster[0]!);
+    expect(text).toMatch(/Text you write after a delegated task finishes reaches nobody unless you send it with cafe_reply/);
+    expect(text).toMatch(/Report to whoever asked you \(a person or an Agent\)/);
+    expect(text).not.toMatch(/human Order/);
+  });
+
   // v4-21 (#271): interims are cheap to show and expensive to read; ask for fewer.
   it("asks for an interim only when the plan changes or something blocks", () => {
     expect(play(roster[0]!)).toMatch(/Send an interim only when the plan changes or something blocks/);

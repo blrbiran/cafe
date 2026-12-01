@@ -59,7 +59,8 @@ agent-origin task never enters `awaiting_report` (round 37/45, unchanged); Web/C
   reply (setting `finalSubmission`, so `finish()` does not auto-final again) and **skips the report
   loop** — the final reply is the answer; one wake for the asker, not two.
 - **Ambiguity guard.** If a delegated child's close woke this session *after* the active Order
-  arrived (`lastDelegationWake`'s `wokeAt` > the active Order's `startedAt`), `finalResult` refuses
+  arrived (`lastDelegationWake`'s `wokeAt` > the active Order's `startedAt`) **and that task belongs to
+  another Order** (its `parentOrderId` is not the active Order's), `finalResult` refuses
   and names both choices: report the delegated task with
   `cafe_reply({ reportThreadId, reportOrderId, text })`, or answer the active Order. Before v4-22 this
   case threw; it must not silently finalize the unrelated active Order with a child's result.
