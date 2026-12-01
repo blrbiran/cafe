@@ -27,4 +27,18 @@ describe("playbook boundaries (#127, #128)", () => {
     expect(reader).not.toMatch(/issue ledger/);
     expect(reader).toMatch(/Report an anomaly to the orchestrator/);
   });
+
+  // #176: "unless it is small" could not be decided by the model nor checked by a person.
+  it("gives the front door a decidable rule for doing work itself", () => {
+    const text = play(roster[0]!);
+    expect(text).not.toMatch(/unless it is small/);
+    expect(text).toMatch(/Answer yourself only when it needs no file changes and no commands beyond reading/);
+    expect(text).toMatch(/if no member fits, say so in your reply/);
+  });
+
+  // #124: cafe never runs git, so the place of a change has to be said.
+  it("asks for the branch and commit, and leaves merging to the person", () => {
+    expect(play(roster[1]!)).toMatch(/name the branch and the commit/);
+    expect(play(roster[0]!)).toMatch(/merging stays with the person/);
+  });
 });

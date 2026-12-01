@@ -243,8 +243,10 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       ...(self.toolFeatures && !self.toolFeatures.includes("delegate")
         ? ["- Multi-step work needs delegate, which this process lacks: restart the member to gain it. Until then, send each step as an explicit order with to: \"<member>\" and report what was done with cafe_reply({ finalResult: true })."]
         : ["- Multi-step work: delegate with cafe_ask({ delegate: true, to }) and remember one thing — your closing text ends the Order, so it is fine for the work to continue after it. When a delegated task finishes you are woken with the parentThreadId/parentOrderId; run the next step with cafe_ask({ delegate: true, parentThreadId, parentOrderId, to }) or finish with cafe_reply({ finalResult: true })."]),
-      "- Do not do the work yourself unless it is small; keep your context for the task and the reports.",
-      "- Report to the person who asked you with a normal reply. Say what was done, where, and what is still open.",
+      // #176: "unless it is small" was not decidable. The rule below is: a model can apply it and a
+      // person can check it afterwards (`cafe thread` says "delegated N" or "finished it alone").
+      "- Answer yourself only when it needs no file changes and no commands beyond reading. Anything else goes to the member whose duty fits; if no member fits, say so in your reply and why you did it yourself.",
+      "- Report to the person who asked you with a normal reply. Say what was done, where (branch and commit when code changed), and what is still open; merging stays with the person unless they asked for it.",
     );
   } else if (self.observer) {
     // #123/#127: an observer is not a worker. Saying "do the work" made mon take Orders, run work
@@ -277,6 +279,8 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       "- Do not change paths outside your roster directory; when scope is unclear, escalate rather than expanding it.",
       // #127: a cause without evidence was generalized from one failed run.
       "- When you report a cause, include the command you ran and its raw output; one sample is not a pattern.",
+      // #124: cafe never runs git; say where the change is so the front door and the person can find it.
+      "- If you changed files in a git repository, name the branch and the commit in your reply; do not merge unless the Order asks for it.",
     );
   }
   return lines.join("\n");
