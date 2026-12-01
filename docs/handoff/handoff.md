@@ -84,7 +84,7 @@ npm workspaces, TypeScript run directly by Node ≥ 22.18 (type stripping, no bu
 ```bash
 npm install
 npm run typecheck          # use the npm script, NOT `npx tsc` (see traps)
-npm test                   # vitest; current baseline 1231 tests (count changes as tests are added)
+npm test                   # vitest; baseline ~1253 tests in two projects (in-process, then process); `npx vitest run` is the same isolated run
 npm run routing:eval       # offline rules eval: 67 scored cases, 3 blocked team cases, no model cost
 npm run check --workspace @cafe/web && npm run build:web
 npm run test:claude-plugin # claude plugin validate + claude plugin test (needs Claude Code ≥ 2.1.3xx on PATH, see traps)
@@ -151,10 +151,123 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **One one-use host invite = one command (round 43, #247).** `joinCommandsFor()` puts the invite on the first address only. Never repeat it across addresses, and never render "placeholders" copy next to a runnable minted command.
 - **A clarification's list state and its answer must use the same predicate (round 43, #244).** Reachability is proven by any plain delivery to the asker or its roster successor; an `assignmentId` is not required. Do not reintroduce a stricter test on the answer path.
 - **Ack is a delivery receipt, not a claim (round 42, #257, v4-16).** A durable-queue row is claimed only when the Order is handed to the runtime (`OrderHandle.markDispatched()`), never inside `ack()`. An acked-but-not-dispatched row stays recoverable and is redelivered after a client restart; a dispatched row is not. pi/omp mark in `message_end` (proof the injection landed); Bridges mark at hand-off (they have no `message_end`). A durable target that ACKED is **not** failed on disconnect — the lease/deadline governs it — because failing it would strand the recoverable row. The inject watchdog declines at a 4× hard ceiling even while the session reports busy, and stops the heartbeat there. Do not reintroduce claim-on-ack: it made "acked" mean "gone forever", even when the ack failed or the Order was never injected.
+- **The test suite isolates itself and runs in two groups (round 44, #265).** `vitest.config.ts` (not only `scripts/test.mjs`) sets a scratch `CAFE_HOME`, `CAFE_DAEMON=127.0.0.1:1` and drops `CAFE_TOKEN`; the "in-process" project runs at 50% of cores, then the "process" project (files that spawn the CLI/pi/TLS tools, listed in `PROCESS_TESTS`) at 4 workers. A new test that spawns a process goes in that list. Real pi/omp probe cases run only with `CAFE_TEST_REAL_RUNTIMES=1` (test:release). Fix a flaky test by removing its race, never by shortening a production default.
+- **A stopped Daemon does not judge disconnects (round 44).** `onPeerClosed` returns early once `stopped`: a shutdown is not "agent disconnected", and the open Orders are recovered on the next start.
+- **The observer digest cursor is `(contentActivityAt, threadId)`, oldest first (round 44, #132).** Advance exactly past the last Thread shown, never to "now"; do not go back to a bare timestamp with `>` or a newest-first page.
+- **A full channel page reads the answer from the journal (round 44, #123).** `meta.replies` keeps 600 chars; `?full=1` must return the journal's whole final reply and the HTTP route must not let the task projection re-summarize it.
+- **An `as` label is never shaped like an Agent address (round 44, #149).** `#`/`@` become `_`; provenance of a non-Agent caller stays a label.
+- **A hidden channel is only a marker (round 44, #119).** `hiddenChannels` (name → time) hides a channel from lists; nothing is renamed, merged or deleted; content activity after the mark (not a heartbeat) or a team using it lists it again; `default` cannot be hidden.
+- **Front door is a roster fact (round 44, #176).** `isFrontDoorOrder` checks whether a target is the roster's orchestrator; the routing reason string is only a fallback for an unknown target.
 
 ## 5. Waiting on the user (start the next session here)
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
+
+### 2026-12-01 — Dogfooding round 44: reproducible suite, digest cursor, full answers, labels, channel hide
+
+- **Resume.** Work was done on `fix/dogfooding-r44` and merged to `main` (find it by the subjects
+  `test: reproducible full suite…`, `fix: full channel answers…`, `fix(web): one party label…`,
+  `fix: front-door visibility…`, `fix(channels): a heartbeat does not unhide…`). Run
+  `git status --short --branch` and `git rev-list --left-right --count main...origin/main`. The live
+  Root was restarted onto this code; `cafe doctor` is green except a `freshness` warn: 3 terminal
+  members started before the new pi extension (the digest copy changed) — they load it on restart.
+- **Verification.** typecheck, web check + build, full suite **1253 tests** at the default
+  concurrency, three consecutive green runs under machine load 55–77 plus two more per batch;
+  `routing:eval` 67/67; `test:claude-plugin` 6/6; Web checked in a real browser (1440/390 px) on a scratch daemon (port 47901).
+  `test:release` 18/18 (incl. the new real pi/omp probe check) on a rerun with `--skip-build`; the
+  first attempt's `npm i <tarball>` hung 13 min at 0% CPU (the known TUN/proxy npm hang on this
+  machine) and was killed. An independent review agent
+  found no critical/high defects; its one real finding (heartbeat unhid a hidden channel) is fixed.
+- **Owner decisions taken this round (2026-12-01).** #265: split the suite into groups, fall back to
+  fewer workers (both were needed: in-process at 50%). #232: real pi/omp probe tests are opt-in.
+  #128: an observer may write the issue ledger directly (no separate role). #119: hide only, no
+  rename. #154 step 2: needs a spec (below). The "keep/reject" verdicts in the dogfooding review
+  (#120 hold-open, #126 API hiding, #149 token = verified, #27 chat-triggered upgrade, #186 auto
+  delete, #124 merge owner in `team status`, #128 ledger path in the shared playbook) were confirmed.
+- **#265** — `vitest.config.ts` owns the isolation; two projects ("in-process" at 50% of cores, then
+  "process" at 4 workers); a budget reporter prints duration vs timeout for each failure. Races fixed:
+  intake-recovery, tls-child, #261 digest baseline, reconnect sampling, #238 (ack timeout AND the
+  800 ms broadcast deadline), a 40 ms waitFor, a FAST lease without heartbeat in team-sessions.
+  Product bug found by it: a stopped Daemon's late socket close failed Orders and threw "database is
+  not open" (`onPeerClosed` now returns once stopped; `tests/stop-peer-close.test.ts`).
+- **#232** — `CAFE_TEST_REAL_RUNTIMES=1` runs the real pi/omp probe cases (test:release sets it); a
+  shell-wrapper `pi` is skipped with a reason. **#242** — `probeRetries`/`probeRetryLimit` and a
+  "retrying" lastError; `barista ls` shows `waiting (probe retry n/m)`. **#257** — test: acked-only
+  Order survives a client kill plus a daemon restart.
+- **#123** — `?full=1` returns the journal's whole final reply over HTTP (was 160 chars with
+  `repliesFull: true`). **#132** — composite oldest-first digest cursor; ties and >200 backlogs are
+  delivered; "N more follow in the next digest". **#187** — escalation after a daemon restart keeps
+  parentContext/rootContext via a journal-proven delivery (the target's own per-target variant).
+  **#266** — `webEntry` in the snapshot; an old tab shows "界面已更新 … 重新加载" (checked: banner on a
+  rebuilt+restarted daemon, gone after Reload; first upgrade still needs one manual refresh).
+  **#149** — `as` labels cannot be Agent-shaped (`orch#1` → `orch_1`); residual: a local process can
+  still label itself `web` and read as "you" (loopback = the person, #65).
+- **#126** — `partyLabel()` everywhere in the Thread detail/Feed; unknown Agents drop `#n`.
+  **#176** — front door from the roster; `cafe thread` prints the delegation line.
+  **#125** — daemon.log rotates while running. **#186** — gc removes emptied dirs; doctor names the
+  Threads and suggests restore or `cafe thread <id> --rm`. **#154 step 1** — `owned_elsewhere`.
+  **#189** — plain error for a missing roster dir; not_in_roster names the Agent. **#127** — member
+  playbook asks for command + raw output. **#128** — `access: write` observer records anomalies in
+  the ledger named in its description, then tells the front door (TeamRosterEntry carries `access`).
+  **#208** — e2e test through `teamResumeStore`. **#119** — `cafe channel hide|unhide`, `list --all`.
+- **Real teamlab run (paid, approved).** `cafe team start` (4 headless pi), runbook task. Result:
+  orch delegated to dev (child Thread), parent Order closed, dev reported it could not write (headless
+  members are read-only by default) and drafted the code; orch was woken by the child close, did not
+  dispatch rev (nothing to review) and filed a result report; parent `taskStatus` went
+  awaiting_report → **done**, `delegatedChildren 1`, `delegationTarget delegated`. Team stopped.
+  To exercise dev → rev end to end, give `dev` `access: write` in teamlab's `.cafe` (owner config;
+  not changed by the agent), and for #128 give `mon` `access: write` plus the ledger path in its
+  description.
+- **Not done / needs the owner:**
+  - **#154 step 2** (a mirror whose owning Host is gone for good): write a spec — a display-only
+    "owner gone" state or an explicit person action "abandon this copy"; never a fabricated terminal
+    event. Open a new ledger item for it.
+  - **#119 Web entry for hide**: needs a prototype first (CLI only this round).
+  - **Review perf note**: `?full=1` reads one journal per Thread (limit ≤ 200); cap or tail-read if
+    it shows up.
+  - **#18, #27, #33, #39, #73**: unchanged (deferred / owner decisions stand).
+  - **#156**: suggest closing; the same-cwd session key for two plain Agents is a new item (design).
+  - **#71**: suggest closing; "message tiers" is a new item for brainstorming.
+- **Ledger retest recommendations (plain text, read-only ledger):**
+  - #265 → run `npx vitest run` (no flags) 3 times on the same HEAD: same result each time; a failure
+    prints "failed tests against their budget" with ms vs budget; `npm test` output shows the
+    `in-process` and `process` groups. Under very high load use CAFE_TEST_TIME_SCALE=2.
+  - #232 → default run skips the real pi/omp cases; `CAFE_TEST_REAL_RUNTIMES=1 npm test --
+    tests/runtime-probe.test.ts` runs them (a shell-wrapper pi is skipped with a reason). Revise the
+    criterion "3 green runs" to the default (hermetic) suite.
+  - #242 → a transient probe failure shows `waiting (probe retry 1/2)` in `cafe barista ls` and
+    `retrying` in lastError; it is not counted in `restarts`.
+  - #257 → criterion 4 has an automated test now; live retest of criteria 2/3/4 still welcome.
+  - #123 → `cafe channel threads <ch> --full` on a reply longer than 600 chars prints it whole.
+  - #132 → 25+ Threads changed at once (or tied at one millisecond): every Thread appears in exactly
+    one digest; the overflow line says they follow next digest.
+  - #187 → escalate from a delegated member after `cafe daemon restart`: the new Order carries the
+    parent task text (parentContext/rootContext).
+  - #266 → open the Web, rebuild + restart the daemon, refresh ONCE (to load this build), then repeat
+    rebuild + restart: the banner appears without refreshing; Reload removes it. Old tabs from before
+    this build need one manual refresh.
+  - #149 → POST /api/orders with `as: "orch#1"` records `orch_1@<host>`; revise criteria 1/2 per the
+    review (unverified relays are already marked; a shared token is not an identity).
+  - #126 → Thread detail, Feed preview and participants show `duty · team`, never `name#n@host`;
+    criterion 4 (API hiding) withdrawn per owner decision.
+  - #176 → `cafe thread <id>` shows "front door: delegated N sub-tasks" or "finished it alone"; an
+    Order addressed to orch by name is labelled too.
+  - #125 → daemon.log rotates (`daemon.log.1` appears) instead of going silent; worker-log criterion
+    3 covered by an 800-delta test.
+  - #186 → `cafe artifacts gc` leaves no empty `artifacts/<thread>/` dirs; doctor's artifacts warn
+    names the Thread and suggests restore or `--rm`.
+  - #154 → `cafe cancel` on a mirror says owned_elsewhere and names the owner Host; step 2 is a new item.
+  - #189 → `cafe team start` in a missing dir gives a plain error; `to: <duty>` with only an
+    out-of-roster holder names it.
+  - #127/#128 → member playbook has the evidence line; an observer with `access: write` gets the
+    ledger branch (needs teamlab `.cafe` changes to retest live).
+  - #208 → retest through the extension (pi/omp team member restart), not a bare CafeClient script —
+    a bare client without a resume store is a new identity by design.
+  - #119 → `cafe channel hide nope` hides it; `cafe channel list --all` shows "(hidden)"; a new Order
+    in #nope lists it again.
+  - #120/#197 → real teamlab run reached `done` via the result report (above); dev→rev needs write
+    access for dev.
+  - Suggest close: #34, #134, #152, #71, #156, #208 (after retest). Keep deferred: #18, #27, #33, #39, #73.
 
 ### 2026-12-01 — Dogfooding round 43: intake, digest, doctor, TLS, team tombstones, join, capability, agents
 
