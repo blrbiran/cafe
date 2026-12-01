@@ -40,6 +40,7 @@ cafe ask --notice "deploy finished"          # one-way notice, no reply expected
 - A Barista may **decline** if the Order is not theirs. When every target declines or fails, the thread closes as `failed` and the command exits with code 1. Rephrase the Order, or pick a Barista from `cafe agents` and use `--to`.
 - Long tasks are fine, but not unbounded: heartbeats prove the Barista is alive, not that it will answer. A unicast Order closes after 10 minutes without a final reply, and `cafe ask --timeout <seconds>` (or Ctrl-C) cancels it earlier, so a stuck follow-up never leaves `thread_busy` behind. `cafe cancel <threadId>` stops waiting; `cafe ask --thread <id> --replace "..."` asks again immediately.
 - `cafe thread <id>` now returns the newest 200 events; older pages come with `?before=`.
+- Long answers reach an agent's context clipped (start + end, with a pointer). In pi/omp read the whole text with `cafe_result({ threadId, orderId })`; in a shell, `cafe thread <id> --order <orderId>`.
 
 ## Teams and channels (v4-11; one front door since v4-13)
 
@@ -103,6 +104,9 @@ cafe channel threads <name> [--after <ms>]               # one channel's Threads
 cafe daemon status        # host, root online?, router (llm|rules), agent and thread counts
 cafe threads [--status failed]
 cafe thread <threadId>    # full event log: routed → delivered → acked → replied/declined → closed
+cafe thread <threadId> --order <orderId>   # one Order's whole replies and result reports
+cafe thread <threadId> --abandon-copy      # a copy of an offline Host's open Order: set it aside here (never cancels it there)
+cafe threads --owned-by <host> --abandon-copies [--yes]   # the same for every copy that Host owns (dry run without --yes)
 cafe tail                 # every event across the network (add --json, --host, --type, --thread; heartbeats hidden)
 cafe inbox                # threads started from the CLI
 cafe barista list         # headless Baristas supervised by this daemon
