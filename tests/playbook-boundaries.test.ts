@@ -59,6 +59,12 @@ describe("playbook boundaries (#127, #128)", () => {
     expect(play(roster[0]!)).toMatch(/When you assign a review, name the branch and the commit to review/);
   });
 
+  // r48 live run: after the monitor reported two failed requests from a person, the front door resent
+  // both on its own — a second review and a second test run nobody asked for.
+  it("tells the front door not to redo another asker's failed request", () => {
+    expect(play(roster[0]!)).toMatch(/A failed request you did not receive is the asker's: do not resend or redo it/);
+  });
+
   // v4-21 (#271): interims are cheap to show and expensive to read; ask for fewer.
   it("asks for an interim only when the plan changes or something blocks", () => {
     expect(play(roster[0]!)).toMatch(/Send an interim only when the plan changes or something blocks/);

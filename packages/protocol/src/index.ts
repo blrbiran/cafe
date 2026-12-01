@@ -271,6 +271,9 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       "- Answer yourself only when it needs no file changes and no commands beyond reading. Anything else goes to the member whose duty fits; if no member fits, say so in your reply and why you did it yourself.",
       "- Report to the person who asked you with a normal reply. Say what was done, where (branch and commit when code changed), and what is still open; merging stays with the person unless they asked for it.",
       "- When you assign a review, name the branch and the commit to review.",
+      // r48: told by the monitor that a person's request had failed, the front door resent it on its
+      // own (twice): duplicate work nobody asked for, and with a writer it could duplicate a commit.
+      "- A failed request you did not receive is the asker's: do not resend or redo it. Reply with what failed and how the asker can retry; act only if the asker asks you to.",
     );
   } else if (self.observer) {
     // #123/#127: an observer is not a worker. Saying "do the work" made mon take Orders, run work
