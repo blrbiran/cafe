@@ -1394,8 +1394,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       const order = this.findParentOrder(p.orderId, p.threadId);
       const delivery = order?.threadId === p.threadId && this.findDelivery(order, agentId, this.host, true);
-      if (!order?.from.id.startsWith("cli:") || !delivery) {
-        throw new RpcError("not_a_target", "only a recipient of the original human Order can report its result");
+      // v4-22: a report goes to whoever asked — a person or an Agent. Authorization is about the
+      // reporter: a protected delivered recipient of this exact Order, after it closed.
+      if (!order || !delivery) {
+        throw new RpcError("not_a_target", "only a recipient of the original Order can report its result");
       }
       if (!this.closingEvent(p.threadId, p.orderId)) throw new RpcError("order_open", "reply to the open Order instead");
       const meta = this.metas.get(order.threadId) ?? this.store.getThread(order.threadId)!;
@@ -1453,7 +1455,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         if (env.event.type === "order.replaced" && env.event.previousOrderId === p.orderId) {
           return [{ ...env, orderId: p.orderId, event: { type: "order.closed", status: "cancelled" } } satisfies ThreadEnvelope];
         }
-        return env.event.type === "order.closed" || env.event.type === "order.declined" ? [env] : [];
+        // v4-22: a report on the Order after it closed, so a briefly disconnected asker catches up.
+        return env.event.type === "order.closed" || env.event.type === "order.declined" || env.event.type === "order.reported" ? [env] : [];
       }).slice(-21);
     });
     // v4-21: the whole result of an Order this Agent asked, for a member whose context received a
