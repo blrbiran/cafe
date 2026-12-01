@@ -42,4 +42,22 @@ describe("hide a channel (#119)", () => {
     await fetch(`http://${d.addr}/api/channels/teamch/hidden`, { method: "POST", body: JSON.stringify({ hidden: true }) });
     expect((await names()).map((x) => x.name)).toContain("teamch");
   });
+
+  // Review finding: a heartbeat moves last_activity (#261), so a hidden channel with a working Thread
+  // popped back on every lease tick. Only content activity counts as "used again".
+  it("stays hidden while a working Thread only heartbeats", async () => {
+    const d = await startDaemon("ch-hide-hb", { mode: "root" });
+    cleanup.push(d.stop);
+    const base = Date.now() - 10_000;
+    const meta = {
+      threadId: "HB1", orderId: "HBO1", kind: "order", from: { id: "cli", address: "cli@root", host: d.daemon.host },
+      targets: [], status: "working", summary: "long job", summaryTurn: 1, createdAt: base, lastActivityAt: base, contentActivityAt: base,
+      file: "/nonexistent/HB1.jsonl", turns: 1, replies: [], declines: [], channel: "quiet",
+    };
+    d.daemon.store.putThread(meta as never);
+    await fetch(`http://${d.addr}/api/channels/quiet/hidden`, { method: "POST", body: JSON.stringify({ hidden: true }) });
+    d.daemon.store.putThread({ ...meta, lastActivityAt: Date.now() + 1000 } as never);
+    const list = await (await fetch(`http://${d.addr}/api/channels`)).json() as Array<{ name: string }>;
+    expect(list.map((x) => x.name)).not.toContain("quiet");
+  });
 });

@@ -1339,13 +1339,15 @@ export class Store {
   }
 
   /** Per-channel counts for /api/channels (v4-11). */
-  channelStats(): { channel: string; threads: number; lastActivityAt: number }[] {
-    const rows = this.db.prepare("SELECT COALESCE(channel, 'default') AS channel, COUNT(*) AS n, MAX(COALESCE(last_activity, created_at)) AS at FROM threads GROUP BY COALESCE(channel, 'default')").all() as {
+  channelStats(): { channel: string; threads: number; lastActivityAt: number; contentActivityAt: number }[] {
+    const rows = this.db.prepare("SELECT COALESCE(channel, 'default') AS channel, COUNT(*) AS n, MAX(COALESCE(last_activity, created_at)) AS at, MAX(COALESCE(content_activity, last_activity, created_at)) AS content FROM threads GROUP BY COALESCE(channel, 'default')").all() as {
       channel: string;
       n: number;
       at: number;
+      content: number;
     }[];
-    return rows.map((r) => ({ channel: r.channel, threads: r.n, lastActivityAt: r.at }));
+    // #119/#261: `contentActivityAt` ignores lease events, so a heartbeat is not "the channel was used".
+    return rows.map((r) => ({ channel: r.channel, threads: r.n, lastActivityAt: r.at, contentActivityAt: r.content }));
   }
 
   /** Terminal outcome counts per channel, so a health view can show a failure rate (#190). */

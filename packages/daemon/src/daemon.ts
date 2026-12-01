@@ -1643,7 +1643,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const stats = new Map(this.store.channelStats().map((s) => [s.channel, s]));
     const outcomes = this.store.channelOutcomes();
     for (const t of all) {
-      const s = stats.get(t.channel) ?? { channel: t.channel, threads: 0, lastActivityAt: 0 };
+      const s = stats.get(t.channel) ?? { channel: t.channel, threads: 0, lastActivityAt: 0, contentActivityAt: 0 };
       stats.set(t.channel, s);
     }
     return [...stats.values()]
@@ -1657,7 +1657,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           ...(outcome ? { failedThreads: outcome.failed, doneThreads: outcome.done + outcome.cancelled } : {}),
           teams,
           ...(teams.length > 1 ? { conflict: true } : {}),
-          ...(hiddenMarks[s.channel] !== undefined && !teams.length && (s.lastActivityAt || 0) <= hiddenMarks[s.channel]! ? { hidden: true } : {}),
+          // A heartbeat moves lastActivityAt (#261); only content activity counts as "used again".
+          ...(hiddenMarks[s.channel] !== undefined && !teams.length && (s.contentActivityAt || 0) <= hiddenMarks[s.channel]! ? { hidden: true } : {}),
         };
       })
       .filter((c) => opts.all || !c.hidden)
