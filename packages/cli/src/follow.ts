@@ -44,6 +44,8 @@ export interface FollowOptions {
 /** Shared between follow() and the stream reader: which phase a stop interrupts. */
 interface FollowState {
   awaitingReport?: boolean;
+  /** The stream already delivered this Order's close: a stop must never cancel it. */
+  closedStatus?: string;
 }
 
 /**
@@ -96,10 +98,16 @@ export async function follow(threadId: string, opts: FollowOptions, deps: Follow
     if (outcome.kind === "error" && !reason) throw outcome.err;
     // #120: the question itself was answered and closed; only the wait for the delegated work's
     // report stops. Nothing is cancelled — the work and its report continue.
-    if (state.awaitingReport) {
-      if (deps.jsonOut) deps.log(JSON.stringify({ threadId, status: "working", orderStatus: "done", taskStatus: "awaiting_report" }, null, 2));
-      else deps.logError(`\nstopped waiting for the result report; the delegated work continues. Get the report later with \`cafe wait ${threadId}\``);
-      return "working";
+    // The same holds whenever the stream already saw the Order close (a stop that lands while the
+    // final result is being read): a closed Order is never cancelled.
+    if (state.awaitingReport || state.closedStatus) {
+      const what = state.awaitingReport ? "the result report" : "the final result";
+      if (reason === "timeout") {
+        throw new Error(`gave up waiting for ${what} of thread ${threadId} after ${Math.round((opts.timeoutMs ?? 0) / 1000)}s; nothing was cancelled${state.awaitingReport ? " — the delegated work continues" : ""}: cafe wait ${threadId}`);
+      }
+      if (deps.jsonOut) deps.log(JSON.stringify({ threadId, status: "working", orderStatus: state.closedStatus ?? "done", ...(state.awaitingReport ? { taskStatus: "awaiting_report" } : {}) }, null, 2));
+      else deps.logError(`\nstopped waiting for ${what}; nothing was cancelled${state.awaitingReport ? " and the delegated work continues" : ""}. Get it later with \`cafe wait ${threadId}\``);
+      return state.closedStatus && !state.awaitingReport ? state.closedStatus : "working";
     }
     return await reportStopped(threadId, opts, deps, reason!, timeoutReason);
   } finally {
@@ -198,6 +206,7 @@ async function followStream(
   }
   const selectedOrder = opts.orderId ?? closedOrder;
   const closed = status === "done" || status === "failed" || status === "cancelled";
+  if (closed) state.closedStatus = status;
   const snapshot = async () => {
     const children = closed && selectedOrder
       ? await deps.api<ThreadMeta[]>(`/api/threads?parent=${encodeURIComponent(threadId)}`).catch(() => [] as ThreadMeta[])
@@ -242,7 +251,7 @@ async function followStream(
       } else quietSince = undefined;
       let timer: ReturnType<typeof setTimeout> | undefined;
       const tick = await Promise.race([
-        new Promise<"tick">((res) => { timer = setTimeout(() => res("tick"), opts.reportPollMs ?? 1500); }),
+        new Promise<"tick">((res) => { timer = setTimeout(() => res("tick"), opts.reportPollMs ?? 3000); }),
         stopWait,
       ]);
       clearTimeout(timer);

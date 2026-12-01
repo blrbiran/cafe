@@ -168,11 +168,42 @@ describe("follow() waits for a delegated task's result report (#120)", () => {
     expect(d.lines.join("\n")).not.toMatch(/result report\)/);
   });
 
-  it("a timeout or Ctrl-C during the report wait stops waiting but cancels nothing", async () => {
+  it("a timeout during the report wait fails the command but cancels nothing", async () => {
     const d = deps({ stream: closedStream(), api: progressing([{ taskStatus: "working", child: "working" }]) });
-    expect(await follow("T6", { orderId: "O6", reportPollMs: 10, timeoutMs: 200 }, d)).toBe("working");
+    await expect(follow("T6", { orderId: "O6", reportPollMs: 10, timeoutMs: 200 }, d)).rejects.toThrow(/gave up waiting for the result report of thread T6 after 0s; nothing was cancelled — the delegated work continues: cafe wait T6/);
     expect(d.cancelled).toEqual([]);
-    expect(d.errors.join("\n")).toMatch(/stopped waiting for the result report; the delegated work continues.*cafe wait T6/);
+  });
+
+  it("Ctrl-C or --wait-timeout during the report wait stops waiting and cancels nothing", async () => {
+    let fire!: () => void;
+    const d = deps({ stream: closedStream(), api: progressing([{ taskStatus: "working", child: "working" }]), sigint: (fn) => ((fire = fn), () => {}) });
+    const run = follow("T6", { orderId: "O6", reportPollMs: 10 }, d);
+    setTimeout(() => fire(), 150);
+    expect(await run).toBe("working");
+    expect(d.cancelled).toEqual([]);
+    expect(d.errors.join("\n")).toMatch(/stopped waiting for the result report; nothing was cancelled and the delegated work continues.*cafe wait T6/);
+    const w = deps({ stream: closedStream(), api: progressing([{ taskStatus: "working", child: "working" }]) });
+    expect(await follow("T6", { orderId: "O6", reportPollMs: 10, waitTimeoutMs: 150 }, w)).toBe("working");
+    expect(w.cancelled).toEqual([]);
+  });
+
+  // Review: a stop that lands after the stream saw the close but while the result is still being
+  // read must not cancel the (already closed) Order.
+  it("never cancels an Order the stream already saw close", async () => {
+    let release!: () => void;
+    const slow = new Promise<void>((r) => { release = r; });
+    const d = deps({
+      stream: closedStream(),
+      api: async <T>(path: string): Promise<T> => {
+        if (path === "/api/agents") return [] as T;
+        if (!path.includes("?parent=") && !path.includes("/result")) return { meta: { orderId: "O6" } } as T;
+        await slow; // the result read hangs past the timeout
+        return (path.includes("?parent=") ? [] : path.includes("/result") ? { taskStatus: "done", reports: [] } : { meta: { orderId: "O6" } }) as T;
+      },
+    });
+    await expect(follow("T6", { orderId: "O6", timeoutMs: 150 }, d)).rejects.toThrow(/gave up waiting for the final result of thread T6.*nothing was cancelled/);
+    release();
+    expect(d.cancelled).toEqual([]);
   });
 
   it("does not wait while a linked task needs the person's own answer", async () => {

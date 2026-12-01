@@ -177,7 +177,7 @@ export function runMcp(opts: McpOptions): Promise<void> {
   };
 
   /** Follow one Order over SSE until it closes or `seconds` pass. */
-  const REPORT_POLL_MS = Number(process.env.CAFE_TEST_REPORT_POLL_MS) || 1500;
+  const REPORT_POLL_MS = Number(process.env.CAFE_TEST_REPORT_POLL_MS) || 3000;
   const waitOrder = async (threadId: string, orderId: string, seconds: number) => {
     const agents = new Map((await api<AgentRecord[]>("/api/agents")).map((a) => [a.agentId, a.address]));
     const who = (id?: string) => (id ? (agents.get(id) ?? id) : "?");

@@ -4012,15 +4012,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (parsed) {
       const team = this.resolveTeamTarget(parsed.name, parsed.host, order.from);
       if (team.failure !== "unknown_team") return this.frontDoorDecision(order.to!, team);
-      // #275: a person is never a duty. Checked before roster members and duties, so a report meant
-      // for the asker can neither fail as "unknown duty" nor land silently on a same-named Agent.
+      // #275: a person is never a duty. The asker up the parent chain is the strongest evidence and
+      // wins over anything; a name that merely looks like a person (`cli`, a Customer record) is
+      // checked after roster members and duties, and a name that is both is refused as ambiguous.
+      const backToPerson = order.parentThreadId
+        ? ` Report back in the original Thread instead: cafe_reply with reportThreadId ${order.parentThreadId}${order.parentOrderId ? ` and reportOrderId ${order.parentOrderId}` : ""} (or \`cafe report ${order.parentThreadId} '<result>'${order.parentOrderId ? ` --order ${order.parentOrderId}` : ""}\`).`
+        : " Answer in the Thread the person asked in: cafe_reply with reportThreadId/reportOrderId (or `cafe report <threadId> '<result>' --order <orderId>`).";
+      const personFailure = (why: string): RoutingDecision => ({ targets: [], mode: "unicast", reason: `${order.to} is a person (${why}), not an Agent; a person cannot receive an Order.${backToPerson}`, router: "explicit", candidates: [], failure: "recipient_is_person" });
+      if (this.parentAsker(order, parsed)) return personFailure("the asker of the parent task");
       const person = this.personRecipient(order, parsed);
-      if (person) {
-        const back = order.parentThreadId
-          ? ` Report back in the original Thread instead: cafe_reply with reportThreadId ${order.parentThreadId}${order.parentOrderId ? ` and reportOrderId ${order.parentOrderId}` : ""} (or \`cafe report ${order.parentThreadId} '<result>'${order.parentOrderId ? ` --order ${order.parentOrderId}` : ""}\`).`
-          : " Answer in the Thread the person asked in: cafe_reply with reportThreadId/reportOrderId (or `cafe report <threadId> '<result>' --order <orderId>`).";
-        return { targets: [], mode: "unicast", reason: `${order.to} is a person (${person}), not an Agent; a person cannot receive an Order.${back}`, router: "explicit", candidates: [], failure: "recipient_is_person" };
-      }
       const scope = this.teamScope(order).team;
       if (scope && (!parsed.host || parsed.host === scope.host) && scope.members.some((member) => member.name === parsed.name)) {
         return { targets: [], mode: "unicast", reason: `team member ${parsed.name} is not online`, router: "explicit", candidates: [], failure: "no_online_barista" };
@@ -4034,8 +4034,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       const duty = this.resolveDuty(order, parsed.name, parsed.host);
       if (duty.ids.length) {
+        // #275: never deliver silently to a duty that shares a person's name.
+        if (person) {
+          return { targets: [], mode: "unicast", reason: `${order.to} is both a duty (${duty.ids.map((id) => this.registry.get(id)?.address ?? id).join(", ")}) and a person's name (${person}); address the member by name, or to answer the person:${backToPerson}`, router: "explicit", candidates: [], failure: "recipient_is_person" };
+        }
         return { targets: duty.ids, mode: "unicast", reason: `duty ${parsed.name}`, router: "explicit", candidates: [] };
       }
+      if (person) return personFailure(person);
       // #117: `unknown_duty` (a roster exists but nobody holds this duty) must reach the caller;
       // only a name that is not a member, team or duty is `unknown_team`.
       if (duty.failure) {
@@ -4062,25 +4067,31 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /**
-   * #275: is `to:` a person rather than an Agent? Returns why (for the message), or undefined.
-   * A person is: a Customer record (online or not); a built-in person label (`cli`, the default
-   * `cafe ask --as`, and `web`); or the asker of the parent task this Order is linked to.
+   * #275: does `to:` name a person rather than an Agent? Returns why (for the message), or undefined.
+   * A Customer record (online or not), or a built-in person label (`cli` — the default
+   * `cafe ask --as` — and `web`). Weaker than `parentAsker`; checked after roster and duty lookups.
    */
   private personRecipient(order: Order, parsed: { name: string; host?: string }): string | undefined {
     const ids = this.registry.resolve(this.normalizeAddress(order.to!));
-    if (ids.some((id) => this.registry.get(id)?.role === "customer")) return "a connected Customer";
-    if (PERSON_LABELS.has(parsed.name.toLowerCase())) return `the default name of a person using ${parsed.name === "web" ? "the Web" : "the CLI"}`;
-    // Walk up the linked chain (bounded): the person who started the task is usually at its top.
+    if (ids.some((id) => this.registry.get(id)?.role === "customer")) return "a Customer";
+    if (PERSON_LABELS.has(parsed.name.toLowerCase())) return `the default name of a person using ${parsed.name.toLowerCase() === "web" ? "the Web" : "the CLI"}`;
+    return undefined;
+  }
+
+  /** #275: `to:` names the person who asked somewhere up this Order's parent chain. */
+  private parentAsker(order: Order, parsed: { name: string; host?: string }): boolean {
     let threadId = order.parentThreadId;
     for (let hops = 0; threadId && hops <= MAX_ORDER_DEPTH; hops++) {
       const meta = this.metas.get(threadId) ?? this.store.getThread(threadId);
       if (!meta) break;
       const asker = parseAddress(meta.from.address);
-      const askerIsPerson = this.registry.get(meta.from.id)?.role !== "barista";
-      if (askerIsPerson && asker && asker.name === parsed.name && (!parsed.host || parsed.host === asker.host)) return "the asker of the parent task";
+      // The same test as the task projection: a Customer record, or (no record) a person's id.
+      const rec = this.registry.get(meta.from.id);
+      const isPerson = rec ? rec.role === "customer" : meta.from.id.startsWith("cli:");
+      if (isPerson && asker && asker.name === parsed.name && (!parsed.host || parsed.host === asker.host)) return true;
       threadId = meta.parentThreadId;
     }
-    return undefined;
+    return false;
   }
 
   private explicitTargets(order: Order): string[] {
@@ -4709,7 +4720,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (!t.order.clarificationRecipient) {
         // #276: a target that never acknowledged may be frozen. Prove it now rather than leaving
         // it "online · idle" (and routable) until the next ping round.
-        (this.agents.get(agentId)?.meta.liveness as LivenessWatch | undefined)?.probe(this.timing.agentProbeMs);
+        // A target busy with another Order may just be blocked in a long step; the periodic ping
+        // (misses × agentPingMs) still catches it if it is really gone.
+        if (this.registry.get(agentId)?.status !== "busy") (this.agents.get(agentId)?.meta.liveness as LivenessWatch | undefined)?.probe(this.timing.agentProbeMs);
         return this.targetFailed(t, agentId, "no ack");
       }
       if (t.status !== "open" || t.targets.get(agentId) !== "pending") return;

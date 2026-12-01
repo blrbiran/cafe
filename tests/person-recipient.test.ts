@@ -49,16 +49,36 @@ describe("a person is never resolved as a duty (#275)", () => {
     await waitFor(() => replies.length === 7, 8000);
     const by = Object.fromEntries(replies.map((r) => [r.to, r]));
 
-    for (const to of ["cli", `cli@${d.daemon.host}`, "web", "alice", "bob"]) {
+    for (const to of ["web", "alice", "bob"]) {
       expect(by[to], to).toMatchObject({ failure: "recipient_is_person", targets: [] });
       expect(by[to]!.reason, to).toMatch(/is a person/);
       expect(by[to]!.reason, to).toMatch(/reportThreadId/);
       expect(by[to]!.reason, to).not.toMatch(/duty/);
     }
-    // The Agent holding duty `cli` received nothing.
-    expect(by.cli!.targets).not.toContain(tool.rec.agentId);
+    // `cli` is both a duty here and a person's name: refused as ambiguous, never delivered silently.
+    for (const to of ["cli", `cli@${d.daemon.host}`]) {
+      expect(by[to], to).toMatchObject({ failure: "recipient_is_person", targets: [] });
+      expect(by[to]!.reason, to).toMatch(/both a duty .*tool#1.* and a person's name/);
+      expect(by[to]!.reason, to).toMatch(/reportThreadId/);
+    }
     // Real duties and real unknowns are unchanged.
     expect(by.developer).toMatchObject({ targets: [dev.rec.agentId] });
     expect(by["no-such-duty"]?.failure).toBe("unknown_duty");
+  });
+
+  // Review: a duty that merely looks like a person label is still reachable when no person asked
+  // up the chain — `to: web` with a `web` duty is ambiguous (refused with the fix), but an offline
+  // roster member named like a label is "not online", not a person.
+  it("keeps roster members and real duties ahead of a person-looking name", async () => {
+    const d = await startDaemon("r275b", { mode: "root", timing: { ...FAST, graceMs: 60 } });
+    cleanup.push(d.stop);
+    d.daemon.publishRoster(d.home, TeamSpec.parse({
+      name: "t275b", channel: "t275b",
+      members: [{ name: "orch", duty: "orchestrator" }, { name: "web", duty: "frontend" }],
+    }));
+    const orch = await barista(d.addr, identity("orch", { team: "t275b", teamChannel: "t275b", member: "orch", duty: "orchestrator", channels: ["t275b"] }));
+    cleanup.push(() => orch.client.close());
+    const r = await orch.client.ask({ body: "build the page", to: "web" });
+    expect(r.decision.failure).toBe("no_online_barista");
   });
 });
