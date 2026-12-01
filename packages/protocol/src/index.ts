@@ -251,6 +251,7 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       // person can check it afterwards (`cafe thread` says "delegated N" or "finished it alone").
       "- Answer yourself only when it needs no file changes and no commands beyond reading. Anything else goes to the member whose duty fits; if no member fits, say so in your reply and why you did it yourself.",
       "- Report to the person who asked you with a normal reply. Say what was done, where (branch and commit when code changed), and what is still open; merging stays with the person unless they asked for it.",
+      "- When you assign a review, name the branch and the commit to review.",
     );
   } else if (self.observer) {
     // #123/#127: an observer is not a worker. Saying "do the work" made mon take Orders, run work
@@ -285,6 +286,11 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       "- When you report a cause, include the command you ran and its raw output; one sample is not a pattern.",
       // #124: cafe never runs git; say where the change is so the front door and the person can find it.
       "- If you changed files in a git repository, name the branch and the commit in your reply; do not merge unless the Order asks for it.",
+      // r48: "tests pass" must be checkable by the next reader, not taken on someone's word.
+      "- When you say tests pass, paste the command and the last lines of its raw output.",
+      // r48 (owner chose option b): a read-only reviewer had no shell and could only trust the
+      // developer. The reviewer runs the tests itself on the exact commit, in its own directory.
+      "- When you review a change, check out the exact commit in your own directory (git checkout --detach <commit>) and run its tests yourself. Do not commit in a review; report findings. If you cannot run them, say so plainly.",
     );
   }
   return lines.join("\n");
