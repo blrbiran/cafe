@@ -102,6 +102,57 @@ describe("cafe doctor", () => {
     expect(r.stdout).toContain("does not advertise features");
   });
 
+  // #262: the CLI used to forward only tls/tls-links/barista/root from /api/doctor and drop every
+  // other check, so a stale Web build or a pending config printed "all checks passed". Every daemon
+  // check must appear (de-duplicated by name, the more severe one winning).
+  it("forwards every daemon check instead of whitelisting a few (#262)", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "cafe-doc-"));
+    cleanup.push(() => rmSync(tmp, { recursive: true, force: true }));
+    const home = join(tmp, "cafe-home");
+    mkdirSync(home, { recursive: true });
+    // A daemon that reports what the CLI cannot compute locally: a pending config change and a stale
+    // Web build. Neither name is in the old whitelist, so both used to vanish.
+    const fake = createServer((req, res) => {
+      res.setHeader("content-type", "application/json");
+      if ((req.url ?? "").startsWith("/api/health")) {
+        return res.end(JSON.stringify({ ok: true, host: "hub", version: "0.2.0", isRoot: true, features: [] }));
+      }
+      if ((req.url ?? "").startsWith("/api/doctor")) {
+        return res.end(JSON.stringify({
+          ok: true,
+          checks: [
+            { name: "daemon", level: "ok", detail: "hub" },
+            { name: "config", level: "warn", detail: "hot changes not applied: router.timeoutMs", next: "cafe config apply" },
+            { name: "web", level: "warn", detail: "the build on disk is newer than the one served", next: "cafe daemon restart" },
+            { name: "host-auth", level: "warn", detail: "these machines need Host enrollment: ssh1" },
+            { name: "tls", level: "ok", detail: "on :4778" },
+          ],
+        }));
+      }
+      res.statusCode = 404;
+      res.end("{}");
+    });
+    await new Promise<void>((ok) => fake.listen(0, "127.0.0.1", () => ok()));
+    cleanup.push(() => new Promise<void>((ok) => fake.close(() => ok())));
+    const addr = `127.0.0.1:${(fake.address() as { port: number }).port}`;
+    const cwd = join(tmp, "work");
+    const userHome = join(tmp, "user-home");
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(userHome, { recursive: true });
+    writeFileSync(join(cwd, ".cafe"), "name: widgets\ndescription: answers widget questions\n");
+
+    const r = await doctor(cwd, home, addr, userHome, "--json");
+    expect(r.status, `${r.stdout}\n${r.stderr}`).toBe(0);
+    const checks = (JSON.parse(r.stdout) as { checks: Array<{ name: string; level: string }> }).checks;
+    const byName = (name: string) => checks.filter((c) => c.name === name);
+    for (const name of ["config", "web", "host-auth", "tls"]) {
+      expect(byName(name), name).toHaveLength(1);
+    }
+    expect(byName("config")[0]!.level).toBe("warn");
+    expect(byName("web")[0]!.level).toBe("warn");
+    expect(byName("host-auth")[0]!.level).toBe("warn");
+  });
+
   it("fails when the daemon cannot be reached", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "cafe-doc-"));
     cleanup.push(() => rmSync(tmp, { recursive: true, force: true }));

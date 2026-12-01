@@ -205,12 +205,34 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
       const res = await get(`${opts.base}/api/doctor`, { signal: AbortSignal.timeout(1500), headers });
       if (res.ok) {
         const remote = ((await res.json()) as { checks?: DoctorCheck[] }).checks ?? [];
+        // #262: forward EVERY daemon check, not a whitelist. Dropping `web`/`config`/`host-auth` made
+        // doctor print "all checks passed" while a stale Web build or pending config was reported on
+        // the same machine. When a name exists on both sides, keep the more severe one: the daemon
+        // sees live state (pending config, a stale Web build) that the CLI cannot.
+        // A local `fail` is a fact only this machine can establish (the hub did not answer from here),
+        // so the daemon's `warn` must not soften it. Otherwise the daemon's view wins whenever it is
+        // more severe: it sees pending config and a stale Web build that the CLI cannot.
+        const severity = { ok: 0, warn: 1, fail: 2 } as const;
+        const at = new Map(checks.map((c, i) => [c.name, i]));
         for (const c of remote) {
-          if (c.name === "tls" || c.name === "tls-links" || c.name === "barista") checks.push(c);
-          else if (c.name === "root" && rootFromDaemon) {
-            checks.push(c);
-            rootFromDaemon = false;
+          // `root` is only the daemon's business when this CLI could not check the hub itself (TLS:
+          // the daemon holds the encrypted link). Otherwise the local answer is the one that matters.
+          if (c.name === "root") {
+            if (rootFromDaemon) {
+              checks.push(c);
+              at.set(c.name, checks.length - 1);
+              rootFromDaemon = false;
+            }
+            continue;
           }
+          const i = at.get(c.name);
+          if (i === undefined) {
+            checks.push(c);
+            at.set(c.name, checks.length - 1);
+            continue;
+          }
+          const local = checks[i]!;
+          if (local.level !== "fail" && severity[c.level] > severity[local.level]) checks[i] = c;
         }
       }
     } catch {
