@@ -245,6 +245,45 @@ if (process.env.CAFE_PROBE_OUT) {
     await sup.shutdown();
   });
 
+  // r48: on a busy machine (load 60+) every attempt of a 4 s probe timed out and the member was
+  // reported as "read-only pi runtime is unsupported" — a wrong verdict for "the check was slow".
+  // Each retry gets twice the time, and a final timeout says what happened and how to retry.
+  it("gives each probe retry more time and words a final timeout as a slow check, not a verdict", async () => {
+    const home = join(root, "slow-home");
+    const dir = join(root, "slow-work");
+    mkdirSync(dir); writeFileSync(join(dir, ".cafe"), "name: slow\n");
+    const extension = join(root, "slow-ext.mjs");
+    writeFileSync(extension, "export default () => {};");
+    const seen = join(root, "slow-deadlines");
+    mkdirSync(join(root, "slow-runtime"));
+    // Always silent, so every attempt times out.
+    const bin = fakeRuntime(join("slow-runtime", "pi"), `
+const a = process.argv.slice(2);
+if (a.includes("--version")) { console.log("1.6.0"); process.exit(0); }
+process.stdin.resume();
+setInterval(() => {}, 1000);
+`);
+    // A probe script that records the deadline it was handed, then runs the real probe.
+    const probe = join(root, "slow-probe.mjs");
+    writeFileSync(probe, `import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(seen)}, process.env.CAFE_PROBE_DEADLINE_MS + "\\n");
+await import(${JSON.stringify(new URL(`file://${PROBE}`).href)});
+`);
+    const sup = new Supervisor({ home, daemonAddr: "127.0.0.1:1", token: "t", piBin: bin, extension, graceMs: 100, backoffBaseMs: 50, probeScript: probe, probeDeadlineMs: 500 });
+    sup.start({ dir });
+    let failed: ReturnType<Supervisor["list"]>[number] | undefined;
+    for (let i = 0; i < 1000 && !failed; i++) {
+      const w = sup.list()[0];
+      if (w?.state === "failed") failed = w;
+      else await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    expect(readFileSync(seen, "utf8").trim().split("\n").map(Number)).toEqual([500, 1000, 2000]);
+    expect(failed!.lastError).not.toMatch(/unsupported/);
+    expect(failed!.lastError).toMatch(/did not finish in time after 3 tries/);
+    expect(failed!.lastError).toMatch(/cafe team start|cafe barista start/);
+    await sup.shutdown();
+  });
+
   it("refuses a probe HOME planted as a symlink", async () => {
     const home = join(root, "symlink-home");
     const realProfile = join(root, "symlink-real-profile");

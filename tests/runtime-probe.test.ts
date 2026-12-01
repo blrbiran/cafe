@@ -146,6 +146,23 @@ describe("read-only runtime probe", () => {
       .toMatchObject({ supported: false, code: "extension_not_found" });
   });
 
+  // r48: the probe ran under spawnSync inside an async function, so a slow runtime blocked the whole
+  // daemon (HTTP, WebSocket, pings) for up to deadline+2 s per probe, plus the version checks. On a
+  // busy machine `cafe` itself timed out reaching the daemon while a read-only member was probed.
+  it("does not block the event loop while a runtime is probed", async () => {
+    const home = join(root, "nonblocking-home");
+    let ticks = 0;
+    const timer = setInterval(() => { ticks++; }, 25);
+    try {
+      const result = await probeReadonlyRuntime(runtime("nonblocking-pi", "1.6.0", { silent: true }), "pi", extension, { home, probeScript: PROBE, deadlineMs: 600 });
+      expect(result).toMatchObject({ supported: false, code: "probe_timeout" });
+    } finally {
+      clearInterval(timer);
+    }
+    // The silent probe lasts at least its 600 ms deadline; a blocking probe lets at most one tick through.
+    expect(ticks).toBeGreaterThanOrEqual(5);
+  });
+
   it("keeps the expected set in one table", () => {
     expect(readonlyToolArgs("pi", "/x")).toContain(expectedReadonlyTools("pi").join(","));
     expect(readonlyToolArgs("omp", "/x")).toContain(expectedReadonlyTools("omp").join(","));
