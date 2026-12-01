@@ -3606,9 +3606,18 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.findDelivery(parent, requesterId, meta.from.host)?.assignmentId;
     const recipientHostId = this.assignmentTargetHostId(meta.from.host);
     if (this.tlsContext?.network && (!parentAssignmentId || !recipientHostId)) {
-      // Only a TLS network needs the attestation; without the evidence the answer cannot be proven
-      // on the asker's Host, so say what to do instead of naming an internal wait.
-      throw new RpcError("clarification_expired", "this clarification can no longer be delivered to the member that asked; ask the question again in the original conversation");
+      // #244: the list view and this answer path must apply ONE predicate. A journal written before
+      // `order.delivered` carried an `assignmentId` (before 2026-11-28) still proves reachability by
+      // the plain delivery itself — the same evidence `clarificationState()` uses. Requiring an
+      // assignmentId here made such clarifications permanently unanswerable while the Web kept
+      // showing them as answerable; the owner key above is what authorizes the person.
+      const reachable = this.wasDelivered(parent, meta.from.id, meta.from.host, true) ||
+        this.wasDelivered(parent, requesterId, meta.from.host, true) ||
+        this.wasDelivered(parent, meta.from.id, meta.from.host) ||
+        this.wasDelivered(parent, requesterId, meta.from.host);
+      if (!reachable || !recipientHostId) {
+        throw new RpcError("clarification_expired", "this clarification can no longer be delivered to the member that asked; ask the question again in the original conversation");
+      }
     }
     const actor = { kind: "human" as const, principalId: this.store.putCallerPrincipal({ kind: "human", credentialDigest: digest, principalId: ulid() }) };
     const order: Order = {

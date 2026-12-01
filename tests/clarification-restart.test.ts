@@ -152,4 +152,59 @@ describe("a clarification is answerable without protected assignment evidence (#
     expect(answer.status).toBeGreaterThanOrEqual(400);
     expect(JSON.stringify(await answer.json())).toContain("offline");
   });
+
+  // #244: the list view and `cafe answer` used two different tests. A clarification from a journal
+  // written before `order.delivered` carried an assignmentId is answerable to the first (the asker
+  // is online) but was rejected by the second (`clarification_expired`), and the Web kept counting
+  // it as "in progress" forever. Both must use one predicate: when the asker is online, the answer
+  // is accepted and actually delivered.
+  it("agrees with the list: an online asker's legacy clarification is answerable, not expired (#244)", async () => {
+    const d = await startDaemon("clarify-agree", { config: { mode: "root", security: { mode: "tls", tls: { port: 0 } } } });
+    cleanup.push(d.stop);
+    const spec = TeamSpec.parse({ name: "lab", channel: "lab", members: [{ name: "dev", duty: "developer", dir: ".", mode: "headless" }] });
+    d.daemon.publishRoster(d.home, spec);
+    const delivered: string[] = [];
+    let member!: Awaited<ReturnType<typeof barista>>;
+    member = await barista(d.addr, identity("dev", { team: "lab", teamChannel: "lab", member: "dev", duty: "developer", cwd: d.home, channels: ["lab"] }), async (h) => {
+      if (h.order.clarificationRecipient) { delivered.push(h.order.body); await h.ack(); await h.reply("answer accepted"); return; }
+      await h.ack();
+      await member.client.ask({ body: "which syntax?", escalate: true, parentOrderId: h.order.orderId, parentThreadId: h.order.threadId });
+    });
+    cleanup.push(() => member.client.close());
+    const ownerFile = join(d.home, "order-owner.key");
+    if (!existsSync(ownerFile)) writeFileSync(ownerFile, randomBytes(32).toString("hex"), { mode: 0o600 });
+    const owner = readFileSync(ownerFile, "utf8").trim();
+    const ask = await fetch(`http://${d.addr}/api/orders`, {
+      method: "POST", headers: { "content-type": "application/json", "x-cafe-order-owner": owner },
+      body: JSON.stringify({ body: "check the parser", to: "dev" }),
+    });
+    const parent = await ask.json() as { threadId: string; orderId: string };
+    type Child = { threadId: string; clarification?: { orderId: string; state?: string }; turns: number };
+    const children = async () => (await (await fetch(`http://${d.addr}/api/threads?parent=${parent.threadId}`)).json()) as Child[];
+    await waitFor(async () => (await children()).some((c) => c.clarification), 6000);
+    const clarification = (await children()).find((c) => c.clarification)!;
+    // Rewrite the parent journal the way a pre-2026-11-28 journal looks: no assignmentId, no
+    // protectedIdentity on the delivery to the asker.
+    const detail = (await (await fetch(`http://${d.addr}/api/threads/${parent.threadId}`)).json()) as { meta: { file: string } };
+    const raw = readFileSync(detail.meta.file, "utf8");
+    // Strip the fields line by line (a plain string replace can leave a trailing comma and break JSON).
+    const legacy = raw.split("\n").map((line) => {
+      if (!line.trim()) return line;
+      try {
+        const row = JSON.parse(line) as { event?: { assignmentId?: string; protectedIdentity?: boolean } };
+        if (row.event) { delete row.event.assignmentId; delete row.event.protectedIdentity; }
+        return JSON.stringify(row);
+      } catch { return line; }
+    }).join("\n");
+    writeFileSync(detail.meta.file, legacy);
+    await waitFor(async () => (await children()).find((c) => c.clarification)?.clarification?.state === "awaiting", 4000);
+
+    const answer = await fetch(`http://${d.addr}/api/threads/${parent.threadId}/clarifications/${clarification.threadId}/answer`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-cafe-order-owner": owner },
+      body: JSON.stringify({ clarificationOrderId: clarification.clarification!.orderId, text: "C syntax" }),
+    });
+    expect(answer.status, await answer.clone().text()).toBe(200);
+    await waitFor(() => delivered.includes("C syntax"), 6000);
+  }, 30_000);
 });
