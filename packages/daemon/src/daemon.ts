@@ -4111,6 +4111,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           // r48: a misspelled duty names the likely one ("duty revewer (did you mean reviewer?)").
           : duty.failure === "unknown_duty" ? didYouMean(parsed.name, this.recipientNames(order))
           : "";
+        // r48: a name no member or duty of the team carries is not "a duty"; say where it was looked for.
+        if (duty.failure === "unknown_duty") {
+          const scope = this.teamScope(order).team;
+          return { targets: [], mode: "unicast", reason: `no member or duty named ${parsed.name}${scope ? ` in team ${scope.team}` : ""}${why}`, router: "explicit", candidates: [], failure: duty.failure };
+        }
         return { targets: [], mode: "unicast", reason: `duty ${parsed.name}${names}${why}`, router: "explicit", candidates: [], failure: duty.failure };
       }
       // Neither an agent, a team, nor a duty: keep the v4-11 diagnostic, plus a likely name (r48).

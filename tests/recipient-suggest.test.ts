@@ -41,7 +41,7 @@ describe("a misspelled recipient names the likely one (r48)", () => {
 
     const typoDuty = await c.ask({ body: "x", to: "revewer", channel: "shop" });
     expect(typoDuty.decision.failure).toBe("unknown_duty");
-    expect(typoDuty.decision.reason).toMatch(/did you mean reviewer\?/);
+    expect(typoDuty.decision.reason).toBe("no member or duty named revewer in team shop (did you mean reviewer?)");
 
     const typoAgent = await c.ask({ body: "x", to: "biling" });
     expect(typoAgent.decision.failure).toBe("unknown_team");
@@ -49,6 +49,6 @@ describe("a misspelled recipient names the likely one (r48)", () => {
 
     const unrelated = await c.ask({ body: "x", to: "designer", channel: "shop" });
     expect(unrelated.decision.failure).toBe("unknown_duty");
-    expect(unrelated.decision.reason).not.toMatch(/did you mean/);
+    expect(unrelated.decision.reason).toBe("no member or duty named designer in team shop");
   });
 });
