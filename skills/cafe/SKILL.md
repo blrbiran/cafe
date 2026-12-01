@@ -30,7 +30,7 @@ cafe ask --attach ./serial.log "..."         # attach local files; the Barista g
 cafe reply <threadId> --agent <address> "..."  # reply as a target Barista from a script; --attach to send files
 cafe ask --thread <threadId> "and what about X?"   # follow-up: goes to whoever answered, with the earlier turns attached
 cafe ask --async "..."                       # prints the thread id and returns immediately
-cafe wait <threadId>                         # follow a thread until it closes
+cafe wait <threadId>                         # follow a thread until it closes (and a delegated task until its result report)
 cafe ask --notice "deploy finished"          # one-way notice, no reply expected
 ```
 

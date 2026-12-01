@@ -177,6 +177,7 @@ export function runMcp(opts: McpOptions): Promise<void> {
   };
 
   /** Follow one Order over SSE until it closes or `seconds` pass. */
+  const REPORT_POLL_MS = Number(process.env.CAFE_TEST_REPORT_POLL_MS) || 1500;
   const waitOrder = async (threadId: string, orderId: string, seconds: number) => {
     const agents = new Map((await api<AgentRecord[]>("/api/agents")).map((a) => [a.agentId, a.address]));
     const who = (id?: string) => (id ? (agents.get(id) ?? id) : "?");
@@ -185,6 +186,7 @@ export function runMcp(opts: McpOptions): Promise<void> {
     let status: string | undefined;
     let received = false;
     const ctrl = new AbortController();
+    const deadline = Date.now() + Math.max(0, seconds) * 1000;
     const timer = setTimeout(() => ctrl.abort(), Math.max(0, seconds) * 1000);
     try {
       const res = await request(`/api/threads/${encodeURIComponent(threadId)}/stream?orderId=${encodeURIComponent(orderId)}`, { headers: headers(), signal: ctrl.signal });
@@ -217,12 +219,21 @@ export function runMcp(opts: McpOptions): Promise<void> {
       clearTimeout(timer);
       ctrl.abort();
     }
-    const [result, thread] = await Promise.all([
-      status ? api<{ taskStatus?: ThreadMeta["taskStatus"]; reports: { agentId: string; text: string }[] }>(
-        `/api/threads/${encodeURIComponent(threadId)}/result?orderId=${encodeURIComponent(orderId)}`,
-      ).catch(() => undefined) : Promise.resolve(undefined),
+    const readResult = () => api<{ taskStatus?: ThreadMeta["taskStatus"]; reports: { agentId: string; text: string }[] }>(
+      `/api/threads/${encodeURIComponent(threadId)}/result?orderId=${encodeURIComponent(orderId)}`,
+    ).catch(() => undefined);
+    const [first, thread] = await Promise.all([
+      status ? readResult() : Promise.resolve(undefined),
       api<{ meta: ThreadMeta }>(`/api/threads/${encodeURIComponent(threadId)}`).catch(() => undefined),
     ]);
+    // #120: a front door closes its Order once it has delegated; the answer the caller wants is the
+    // result report that follows. Wait for it within the same wait budget.
+    let result = first;
+    const awaitingReport = () => status === "done" && !result?.reports.length && (result?.taskStatus === "working" || result?.taskStatus === "awaiting_report");
+    while (awaitingReport() && Date.now() + REPORT_POLL_MS <= deadline) {
+      await new Promise((r) => setTimeout(r, REPORT_POLL_MS));
+      result = (await readResult()) ?? result;
+    }
     const lines = [`threadId: ${threadId}`, `orderId: ${orderId}`, `status: ${status ?? (received ? "received" : "still working")}`];
     if (thread?.meta.origin === "agent" && thread.meta.provenanceVerified !== true) {
       lines.push(`claimed relay (unverified): ${thread.meta.via?.address ?? thread.meta.from.address}`);
@@ -231,6 +242,7 @@ export function runMcp(opts: McpOptions): Promise<void> {
     for (const r of result?.reports ?? []) lines.push("", `## ${who(r.agentId)} (result report)`, r.text);
     if (notes.length) lines.push("", ...notes);
     if (!status) lines.push("", `Not answered yet. Call cafe_wait with threadId "${threadId}" to keep waiting, or cafe_cancel to give up.`);
+    else if (awaitingReport()) lines.push("", `The work was delegated and is still running (task status: ${result!.taskStatus}); its result report is not in yet. Call cafe_wait with threadId "${threadId}" to get it.`);
     else if (status === "done") lines.push("", `Ask a follow-up with cafe_ask and threadId "${threadId}".`);
     return { text: lines.join("\n"), isError: !!status && status !== "done" };
   };

@@ -220,10 +220,26 @@ const env = { ...process.env, HOME: fakeHome, CAFE_HOME: home, CAFE_DISCOVERY: "
   }
   // #232: the read-only probe against the person's installed pi/omp is host-dependent, so the
   // default `npm test` skips it and the release gate runs it (the bundled extension exists now).
+  // #273: a skipped real-runtime case is not a pass. Each must actually run (or the person opts
+  // out explicitly with CAFE_RELEASE_SKIP_RUNTIMES=1, which is printed).
   check("read-only probe against the installed pi/omp", () => {
-    execFileSync(process.execPath, [join(root, "scripts/test.mjs"), "tests/runtime-probe.test.ts"], {
-      cwd: root, env: { ...process.env, CAFE_TEST_REAL_RUNTIMES: "1" }, stdio: "pipe",
-    });
+    const report = join(home, "runtime-probe.json");
+    try {
+      execFileSync(process.execPath, [join(root, "scripts/test.mjs"), "tests/runtime-probe.test.ts", "--reporter=json", `--outputFile=${report}`], {
+        cwd: root, env: { ...process.env, CAFE_TEST_REAL_RUNTIMES: "1" }, stdio: "pipe",
+      });
+    } catch (err) {
+      throw new Error(`runtime probe tests failed: ${String(err.stdout ?? "").slice(-2000)}${String(err.stderr ?? "").slice(-2000)}`);
+    }
+    const cases = JSON.parse(readFileSync(report, "utf8")).testResults.flatMap((f) => f.assertionResults);
+    const real = cases.filter((c) => /real (Pi|OMP)/.test(c.title));
+    assert(real.length === 2, `expected the 2 real-runtime cases, found ${real.length}`);
+    const notRun = real.filter((c) => c.status !== "passed");
+    if (notRun.length && process.env.CAFE_RELEASE_SKIP_RUNTIMES === "1") {
+      console.log(`  warning: CAFE_RELEASE_SKIP_RUNTIMES=1 — not run: ${notRun.map((c) => `${c.title} (${c.status})`).join("; ")}`);
+      return;
+    }
+    assert(!notRun.length, `real-runtime cases did not run: ${notRun.map((c) => `${c.title} (${c.status}${c.failureMessages?.length ? `: ${c.failureMessages.join(" ").slice(0, 300)}` : ""})`).join("; ")}; install pi/omp or set CAFE_RELEASE_SKIP_RUNTIMES=1`);
   });
   check("daemon stop", () => cafe("daemon", "stop"));
   // Let the daemon and its headless workers finish exiting before the temp dir goes away.

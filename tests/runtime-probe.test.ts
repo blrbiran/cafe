@@ -17,7 +17,9 @@ const BUNDLED_EXTENSION = new URL("../release/dist/pi-extension.js", import.meta
 const REAL_RUNTIMES = process.env.CAFE_TEST_REAL_RUNTIMES === "1";
 // #265: a probe that is expected to PASS gets a deadline that grows with CAFE_TEST_TIME_SCALE; the
 // silent-runtime case keeps its short deadline because it is expected to time out.
-const PASS_DEADLINE_MS = Math.round(1500 * Math.max(1, Number(process.env.CAFE_TEST_TIME_SCALE) || 1));
+// Only bounds runtimes that DO answer (the silent case has its own 600 ms), so a generous value costs
+// nothing on success and removes a spawn-under-load race (seen once at 1500 ms with the real probes).
+const PASS_DEADLINE_MS = Math.round(5000 * Math.max(1, Number(process.env.CAFE_TEST_TIME_SCALE) || 1));
 
 function fakeRuntime(name: string, script: string): string {
   const bin = join(root, name);
@@ -149,32 +151,38 @@ describe("read-only runtime probe", () => {
 
   it.runIf(REAL_RUNTIMES)("passes the real Pi runtime when it is installed", async (ctx) => {
     // #232: npx/vitest put node_modules/.bin first on PATH, where an older pi (1.5.2) shadows the
-    // installed one and made this a stable red. Pin the first real pi that is not a local dep.
-    const resolved = (process.env.PATH ?? "").split(delimiter)
-      .filter((dir) => dir && !dir.includes(`${sep}node_modules${sep}`))
-      .map((dir) => join(dir, "pi"))
-      .find((candidate) => { try { accessSync(candidate, constants.X_OK); return realpathSync(candidate); } catch { return false; } });
-    if (!resolved) return ctx.skip("no installed pi outside node_modules");
-    // A global npm bin symlink legitimately resolves into its global node_modules.
-    const realPi = realpathSync(resolved);
-    // A shell wrapper (e.g. a terminal's cli shim) re-resolves `pi` on PATH, so the binary under
-    // test would not be the one this case pinned.
-    if (readFileSync(realPi).subarray(0, 64).toString("utf8").match(/^#!.*\b(ba|z)?sh\b/)) return ctx.skip(`${realPi} is a shell wrapper`);
-    const version = spawnSync(realPi, ["--version"], { encoding: "utf8", timeout: 5000 });
-    expect(version.status).toBe(0);
-    const match = /\b(\d+\.\d+)\.\d+\b/.exec(`${version.stdout}${version.stderr}`);
-    expect(match?.[1]).toBeDefined();
-    const result = await probeReadonlyRuntime(realPi, "pi", SOURCE_EXTENSION, {
-      home: join(root, "real-pi-home"), probeScript: PROBE, deadlineMs: 8000,
-    });
-    expect(result).toMatchObject({ supported: true, protocol: 1, binary: realPi, runtimeVersion: match![1] });
-    expect(result.tools?.sort()).toEqual(expectedReadonlyTools("pi").sort());
+    // installed one and made this a stable red. #273: the fix is to take node_modules out of the
+    // PATH the runtime sees — then a launcher script (pi's own managed launcher, a terminal shim
+    // that re-resolves `pi`) can only reach an installed pi, so it no longer has to be skipped, and
+    // the first candidate on PATH is never the end of the search.
+    const cleanPath = (process.env.PATH ?? "").split(delimiter).filter((dir) => dir && !dir.includes(`${sep}node_modules${sep}`)).join(delimiter);
+    let realPi: string | undefined;
+    for (const dir of cleanPath.split(delimiter)) {
+      try { accessSync(join(dir, "pi"), constants.X_OK); realPi = realpathSync(join(dir, "pi")); break; } catch { /* next */ }
+    }
+    if (!realPi) return ctx.skip(`no installed pi on PATH outside node_modules (${cleanPath})`);
+    const savedPath = process.env.PATH;
+    process.env.PATH = cleanPath;
+    try {
+      const version = spawnSync(realPi, ["--version"], { encoding: "utf8", timeout: 5000 });
+      expect(version.status, `${realPi} --version: ${version.stderr}`).toBe(0);
+      const match = /\b(\d+\.\d+)\.\d+\b/.exec(`${version.stdout}${version.stderr}`);
+      expect(match?.[1]).toBeDefined();
+      const result = await probeReadonlyRuntime(realPi, "pi", SOURCE_EXTENSION, {
+        home: join(root, "real-pi-home"), probeScript: PROBE, deadlineMs: 8000, path: cleanPath,
+      });
+      expect(result).toMatchObject({ supported: true, protocol: 1, binary: realPi, runtimeVersion: match![1] });
+      expect(result.tools?.sort()).toEqual(expectedReadonlyTools("pi").sort());
+    } finally {
+      process.env.PATH = savedPath;
+    }
   }, 45_000);
 
-  it.runIf(REAL_RUNTIMES)("keeps a real OMP that still registers a write tool fail-closed", async () => {
-    if (!existsSync(BUNDLED_EXTENSION)) return;
+  it.runIf(REAL_RUNTIMES)("keeps a real OMP that still registers a write tool fail-closed", async (ctx) => {
+    // #273: a missing precondition is a SKIP, never an early return (vitest books that as passed).
+    if (!existsSync(BUNDLED_EXTENSION)) return ctx.skip(`${BUNDLED_EXTENSION} is missing; run npm run build:release first`);
     const version = spawnSync("omp", ["--version"], { encoding: "utf8" });
-    if (version.status !== 0) return;
+    if (version.status !== 0) return ctx.skip(`omp is not runnable (${version.error?.message ?? `exit ${version.status}`})`);
     const result = await probeReadonlyRuntime("omp", "omp", BUNDLED_EXTENSION, {
       home: join(root, "real-omp-home"), probeScript: PROBE, deadlineMs: 10_000,
     });

@@ -73,6 +73,37 @@ describe("team records and team addressing", () => {
     expect(d.daemon.teams()).toHaveLength(0);
   });
 
+  // #270: a rosterOwner pin left behind by an older build kept a tombstone forever: `remove` said
+  // "already removed" without releasing it, and `prune` refused because of it.
+  it("releases a leftover pin on a repeated remove, and prunes past a pin to a missing directory (#270)", async () => {
+    const d = await startDaemon("tm-pin", { mode: "root", timing: { ...FAST, graceMs: 60 } });
+    cleanup.push(d.stop);
+    d.daemon.publishRoster(d.home, publishedTeam);
+    const store = (d.daemon as any).store;
+    const authed = { authorization: "Bearer t0k" };
+    const del = () => fetch(`http://${d.addr}/api/teams?team=myteam&host=${d.daemon.host}`, { method: "DELETE", headers: authed });
+    expect((await (await del()).json() as { removed: number }).removed).toBe(1);
+    // An older build left the pin behind (to a directory that still exists).
+    const pinKey = `${d.daemon.host}/myteam/myteam`;
+    store.setKv("rosterOwners", { ...(store.getKv("rosterOwners") ?? {}), [pinKey]: d.home });
+    const kept = d.daemon.pruneTeams({ dryRun: true });
+    expect(kept.wouldPurge).toEqual([]);
+    expect(kept.skipped[0]?.reason).toMatch(/cafe team remove myteam/);
+    // The same person action releases it, idempotently, and then prune clears the tombstone.
+    const again = await (await del()).json() as { alreadyRemoved?: boolean; releasedPins?: number };
+    expect(again).toMatchObject({ alreadyRemoved: true, releasedPins: 1 });
+    expect(await (await del()).json()).toMatchObject({ alreadyRemoved: true, removed: 0 });
+    expect(store.getKv("rosterOwners")?.[pinKey]).toBeUndefined();
+    expect(d.daemon.pruneTeams({ dryRun: true }).wouldPurge).toContain("myteam");
+
+    // A pin whose directory is gone is stale: prune releases it and clears the tombstone itself.
+    store.setKv("rosterOwners", { ...(store.getKv("rosterOwners") ?? {}), [pinKey]: `${d.home}/gone-${Date.now()}` });
+    const real = d.daemon.pruneTeams();
+    expect(real.purged).toContain("myteam");
+    expect(store.getKv("rosterOwners")?.[pinKey]).toBeUndefined();
+    expect(d.daemon.teams()).toHaveLength(0);
+  });
+
   it("keeps a tombstone whose channel still has an open Thread (#264)", async () => {
     const d = await startDaemon("tm-prune-open", { mode: "root", timing: { ...FAST, graceMs: 60 } });
     cleanup.push(d.stop);

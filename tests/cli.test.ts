@@ -229,9 +229,55 @@ describe("thread child results", () => {
       await h.reply("assigned");
     });
     cleanup.push(() => lead.client.close());
-    const result = await cafeAsync(d.home, d.addr, "--json", "ask", "--to", "lead", "verify release");
+    // --no-wait-report keeps the early return: the front door's answer plus the work still running.
+    const result = await cafeAsync(d.home, d.addr, "--json", "ask", "--no-wait-report", "--to", "lead", "verify release");
     expect(result.status, result.stderr).toBe(0);
     expect(JSON.parse(result.stdout)).toMatchObject({ status: "working", orderStatus: "done", pending: [{ summary: "test parser" }] });
+  });
+
+  // #120 (round 60): by default `cafe ask` keeps waiting after the front door closes its Order, while
+  // the delegated work runs, and returns the result report when it comes.
+  it("waits for delegated work and the front door's result report by default (#120)", async () => {
+    const d = await startDaemon("ask-report", { mode: "root" });
+    cleanup.push(d.stop);
+    const worker = await barista(d.addr, identity("worker"), async (h) => {
+      await h.ack();
+      await new Promise((r) => setTimeout(r, 1500));
+      await h.reply("checks passed");
+    });
+    cleanup.push(() => worker.client.close());
+    const lead = await barista(d.addr, identity("lead"), async (h) => {
+      const task = await lead.client.ask({ body: "test parser", to: "worker", parentThreadId: h.order.threadId, parentOrderId: h.order.orderId, deadlineMs: 30_000 });
+      await h.reply("assigned");
+      await untilClosed(lead.client, task.threadId, task.orderId);
+      await lead.client.report({ threadId: h.order.threadId, orderId: h.order.orderId, text: "RELEASE OK: parser checks passed" });
+    });
+    cleanup.push(() => lead.client.close());
+    const result = await cafeAsync(d.home, d.addr, "ask", "--to", "lead", "verify release");
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toMatch(/waiting for its result report/);
+    expect(result.stdout).toMatch(/linked task done: test parser/);
+    expect(result.stdout).toMatch(/\(result report\)\nRELEASE OK: parser checks passed/);
+  });
+
+  it("stops waiting for a report that does not come after the delegated work finished (#120)", async () => {
+    const d = await startDaemon("ask-noreport", { mode: "root" });
+    cleanup.push(d.stop);
+    const worker = await barista(d.addr, identity("worker"), async (h) => {
+      await h.ack();
+      await new Promise((r) => setTimeout(r, 800));
+      await h.reply("checks passed");
+    });
+    cleanup.push(() => worker.client.close());
+    // The front door answers before the work finishes and never reports afterwards.
+    const lead = await barista(d.addr, identity("lead"), async (h) => {
+      await lead.client.ask({ body: "test parser", to: "worker", parentThreadId: h.order.threadId, parentOrderId: h.order.orderId, deadlineMs: 30_000 });
+      await h.reply("assigned");
+    });
+    cleanup.push(() => lead.client.close());
+    const result = await cafeAsync(d.home, d.addr, "ask", "--report-wait", "1", "--to", "lead", "verify release");
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout, result.stdout).toMatch(/no result report yet — the front door may still send one: cafe wait /);
   });
   it("returns an existing result report separately from direct replies in JSON wait", async () => {
     const d = await startDaemon("report-json", { mode: "root" });
@@ -266,7 +312,7 @@ describe("thread child results", () => {
     const first = await d.daemon.createOrder({ kind: "order", body: "Review the release", to: "lead" });
     await waitFor(() => d.daemon.thread(first.threadId)?.meta.status === "done");
     await d.daemon.createOrder({ kind: "order", body: "Unrelated follow-up", threadId: first.threadId, to: "lead" });
-    const result = await cafeAsync(d.home, d.addr, "--json", "wait", first.threadId, "--order", first.orderId);
+    const result = await cafeAsync(d.home, d.addr, "--json", "wait", "--no-wait-report", first.threadId, "--order", first.orderId);
     expect(result.status, result.stderr).toBe(0);
     expect(JSON.parse(result.stdout)).toMatchObject({ status: "awaiting_report", orderStatus: "done", taskStatus: "awaiting_report" });
   });
@@ -648,10 +694,10 @@ describe("cafe wait cancellation is honest (#60)", () => {
     cleanup.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
     const addr = `127.0.0.1:${(server.address() as { port: number }).port}`;
 
-    const result = await cafeAsync(home(), addr, "--json", "wait", "t1");
+    const result = await cafeAsync(home(), addr, "--json", "wait", "--no-wait-report", "t1");
     expect(result.status, result.stderr).toBe(0);
     expect(JSON.parse(result.stdout)).toMatchObject({ status: "awaiting_report", orderStatus: "done", taskStatus: "awaiting_report" });
-    const text = await cafeAsync(home(), addr, "wait", "t1");
+    const text = await cafeAsync(home(), addr, "wait", "--no-wait-report", "t1");
     expect(text.status, text.stderr).toBe(0);
     expect(text.stdout).toContain("received the request");
   });

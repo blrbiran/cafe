@@ -119,3 +119,71 @@ describe("follow() enforces its timeout without the reader's cooperation (#258)"
     expect(d.cancelled).toEqual([]);
   });
 });
+// #120 (round 60): the front door closed its Order after delegating, so `cafe ask` exited 0 at once
+// and the result report written 68 s later never reached the person who asked. The wait now lasts
+// until the report; stopping it never cancels anything.
+describe("follow() waits for a delegated task's result report (#120)", () => {
+  const child = (status: string) => ({ threadId: "C1", parentThreadId: "T6", parentOrderId: "O6", status, summary: "implement pluralize", turns: 1 });
+  const closedStream = () => scriptedStream([
+    { threadId: "T6", orderId: "O6", event: { type: "order.replied", agentId: "A1", text: "delegated to dev", final: true } },
+    { threadId: "T6", orderId: "O6", event: { type: "order.closed", status: "done" } },
+  ]);
+  /** A daemon whose task result moves working → awaiting_report → reported as it is polled. */
+  const progressing = (stages: Array<{ taskStatus: string; reports?: Array<{ agentId: string; text: string }>; child: string }>) => {
+    let polls = 0;
+    const stage = () => stages[Math.min(polls, stages.length - 1)]!;
+    return async <T>(path: string): Promise<T> => {
+      if (path === "/api/agents") return [{ agentId: "A1", address: "orch#1@host", role: "barista" }] as unknown as T;
+      if (path.includes("?parent=")) return [child(stage().child)] as unknown as T;
+      if (path.includes("/result")) {
+        const s = stage();
+        polls++;
+        return { taskStatus: s.taskStatus, reports: s.reports ?? [] } as T;
+      }
+      return { meta: { orderId: "O6" } } as T;
+    };
+  };
+
+  it("keeps following until the report and prints it", async () => {
+    const d = deps({
+      stream: closedStream(),
+      api: progressing([
+        { taskStatus: "working", child: "working" },
+        { taskStatus: "awaiting_report", child: "done" },
+        { taskStatus: "done", child: "done", reports: [{ agentId: "A1", text: "SUMMARY: dev implemented it, rev approved" }] },
+      ]),
+    });
+    expect(await follow("T6", { orderId: "O6", reportPollMs: 10 }, d)).toBe("done");
+    const out = d.lines.join("\n");
+    expect(out).toMatch(/waiting for its result report/);
+    expect(out).toMatch(/linked task done: implement pluralize/);
+    expect(out).toMatch(/## orch#1@host \(result report\)\nSUMMARY: dev implemented it, rev approved/);
+    expect(d.cancelled).toEqual([]);
+  });
+
+  it("--no-wait-report keeps the old early return", async () => {
+    const d = deps({ stream: closedStream(), api: progressing([{ taskStatus: "working", child: "working" }]) });
+    expect(await follow("T6", { orderId: "O6", reportPollMs: 10, waitReport: false }, d)).toBe("done");
+    expect(d.lines.join("\n")).toMatch(/linked task still running/);
+    expect(d.lines.join("\n")).not.toMatch(/result report\)/);
+  });
+
+  it("a timeout or Ctrl-C during the report wait stops waiting but cancels nothing", async () => {
+    const d = deps({ stream: closedStream(), api: progressing([{ taskStatus: "working", child: "working" }]) });
+    expect(await follow("T6", { orderId: "O6", reportPollMs: 10, timeoutMs: 200 }, d)).toBe("working");
+    expect(d.cancelled).toEqual([]);
+    expect(d.errors.join("\n")).toMatch(/stopped waiting for the result report; the delegated work continues.*cafe wait T6/);
+  });
+
+  it("does not wait while a linked task needs the person's own answer", async () => {
+    const asking = async <T>(path: string): Promise<T> => {
+      if (path === "/api/agents") return [] as T;
+      if (path.includes("?parent=")) return [{ ...child("done"), from: { address: "dev#1@host" }, clarification: { question: "UTC or local?", state: "open" } }] as unknown as T;
+      if (path.includes("/result")) return { taskStatus: "working", reports: [] } as T;
+      return { meta: { orderId: "O6" } } as T;
+    };
+    const d = deps({ stream: closedStream(), api: asking });
+    expect(await follow("T6", { orderId: "O6", reportPollMs: 10, timeoutMs: 2_000 }, d)).toBe("done");
+    expect(d.lines.join("\n")).toMatch(/needs your answer: UTC or local\?/);
+  });
+});

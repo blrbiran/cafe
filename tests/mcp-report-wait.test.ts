@@ -1,0 +1,89 @@
+import { PassThrough } from "node:stream";
+import { createInterface } from "node:readline";
+import { afterEach, describe, expect, it } from "vitest";
+import { keepAlive } from "@cafe/protocol/client";
+import { runMcp } from "../packages/cli/src/mcp.ts";
+import { barista, identity, startDaemon } from "./helpers.ts";
+
+// #120 (round 60): cafe_ask returned "Ask a follow-up" the moment the front door closed its Order
+// after delegating; the result report that followed never reached the caller. It now waits for the
+// report within the same wait budget, and says the work is still running when the budget ends.
+const cleanup: Array<() => Promise<void> | void> = [];
+afterEach(async () => {
+  while (cleanup.length) await cleanup.pop()!();
+});
+
+function mcpClient(base: string, maxWaitS: number) {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const done = runMcp({ base, token: "t0k", version: "test", input, output, maxWaitS });
+  cleanup.push(async () => { input.end(); await done; });
+  const pending = new Map<number, (m: any) => void>();
+  createInterface({ input: output }).on("line", (l) => { const m = JSON.parse(l); pending.get(m.id)?.(m); });
+  let id = 0;
+  return async (name: string, args: Record<string, unknown>) => {
+    const i = ++id;
+    const r = await new Promise<any>((resolve) => {
+      pending.set(i, resolve);
+      input.write(`${JSON.stringify({ jsonrpc: "2.0", id: i, method: "tools/call", params: { name, arguments: args } })}\n`);
+    });
+    return { text: r.result.content[0].text as string, isError: !!r.result.isError };
+  };
+}
+
+describe("cafe_ask waits for a delegated task's report (#120)", () => {
+  // An MCP caller is agent-origin, so by the round-37 projection its task is "done" once the linked
+  // work closes (only a person's task enters awaiting_report). The wait therefore covers the linked
+  // work itself: cafe_ask does not return "ask a follow-up" while the delegated task still runs.
+  it("keeps waiting while the delegated work runs, then returns", async () => {
+    process.env.CAFE_TEST_REPORT_POLL_MS = "50";
+    cleanup.push(() => { delete process.env.CAFE_TEST_REPORT_POLL_MS; });
+    const d = await startDaemon("mcp120", { mode: "root" });
+    cleanup.push(d.stop);
+    const dev = await barista(d.addr, identity("dev"), async (h) => {
+      await h.ack();
+      const stop = keepAlive(h, 100);
+      await new Promise((r) => setTimeout(r, 600));
+      stop();
+      await h.reply("implemented it");
+    });
+    cleanup.push(() => dev.client.close());
+    let lead!: Awaited<ReturnType<typeof barista>>;
+    lead = await barista(d.addr, identity("lead"), async (h) => {
+      await h.ack();
+      await lead.client.ask({ body: "implement it", to: "dev", parentThreadId: h.order.threadId, parentOrderId: h.order.orderId });
+      await h.reply("delegated to dev", true);
+    });
+    cleanup.push(() => lead.client.close());
+
+    const call = mcpClient(`http://${d.addr}`, 15);
+    const started = Date.now();
+    const r = await call("cafe_ask", { question: "build the feature", to: "lead", wait_seconds: 15 });
+    expect(Date.now() - started).toBeGreaterThanOrEqual(550);
+    expect(r.text).toMatch(/delegated to dev/);
+    expect(r.text).not.toMatch(/still running/);
+    expect(r.isError).toBe(false);
+  });
+
+  it("says the delegated work is still running when the wait budget ends", async () => {
+    process.env.CAFE_TEST_REPORT_POLL_MS = "50";
+    cleanup.push(() => { delete process.env.CAFE_TEST_REPORT_POLL_MS; });
+    const d = await startDaemon("mcp120b", { mode: "root" });
+    cleanup.push(d.stop);
+    // Still working: it heartbeats and never answers inside the 2 s budget.
+    const dev = await barista(d.addr, identity("dev"), async (h) => { await h.ack(); keepAlive(h, 100); });
+    cleanup.push(() => dev.client.close());
+    let lead!: Awaited<ReturnType<typeof barista>>;
+    lead = await barista(d.addr, identity("lead"), async (h) => {
+      await h.ack();
+      await lead.client.ask({ body: "slow work", to: "dev", parentThreadId: h.order.threadId, parentOrderId: h.order.orderId, deadlineMs: 60_000 });
+      await h.reply("delegated to dev", true);
+    });
+    cleanup.push(() => lead.client.close());
+    const call = mcpClient(`http://${d.addr}`, 2);
+    const r = await call("cafe_ask", { question: "build the feature", to: "lead", wait_seconds: 2 });
+    expect(r.text, r.text).toMatch(/delegated and is still running/);
+    expect(r.text).toMatch(/cafe_wait/);
+    expect(r.text).not.toMatch(/Ask a follow-up/);
+  });
+});

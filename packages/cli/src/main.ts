@@ -7,7 +7,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Command, CommanderError } from "commander";
-import { isOrchestratorDuty, onlineVersions, orderReplyView, renderTeamPlaybook, type AgentRecord, type DaemonRecord, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { isOrchestratorDuty, onlineVersions, orderReplyView, renderTeamPlaybook, SUBTHREAD_REPLY_CHARS, subthreadReplyNote, type AgentRecord, type DaemonRecord, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { assertDaemonAddress, cafeHome, CONFIG_KEYS, configApplyMode, configKeyPath, isConfigKey, configInitialized, homeId, defaultExtensionPath, diffConfig, discoverRoots, formatRoutingStats, listRouterModels, loadConfig, runDaemon, saveConfig, setConfigValue, type RoutingStats } from "@cafe/daemon";
 import { fingerprintOf, generateHostKeyPair, hostIdFromCertificate, issuedBy, issueLeaf, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, sanList } from "../../daemon/src/tls/certs.ts";
@@ -32,8 +32,8 @@ import { runSessionHost, type HostMessage } from "./bridge/session-host.ts";
 import { CodexTuiEngine } from "./bridge/codex-tui.ts";
 import { discoverTeamRoster, skippedTeamRosterWarning, teamRosterNotFound } from "./team-roster.ts";
 import { cafeFileIsGitTracked, runInit } from "./init.ts";
-import { extensionFreshness, freshnessAdvice, extensionPackageDir, installPiExtension, ompExtensionCommand, ompExtensionState, piExtensionState, removePiExtension, summarizeProcessError } from "./extension.ts";
-import { runDoctor } from "./doctor.ts";
+import { extensionFreshness, freshnessAdvice, loadsExtension, memberFreshnessNote, extensionPackageDir, installPiExtension, ompExtensionCommand, ompExtensionState, piExtensionState, removePiExtension, summarizeProcessError } from "./extension.ts";
+import { doctorSummary, runDoctor } from "./doctor.ts";
 import { claudeCommandPath, claudeCommandState, commandsStatus, installClaudeCommand, uninstallClaudeCommand } from "./commands.ts";
 import { claudePluginPlan, claudePluginState, MARKETPLACE as CLAUDE_MARKETPLACE, PLUGIN as CLAUDE_PLUGIN, pluginSource, writeClaudePlugin } from "./claude-plugin.ts";
 import { mcpInstallCommands, runMcp } from "./mcp.ts";
@@ -467,7 +467,9 @@ function describe(env: ThreadEnvelope, agents: Map<string, AgentRecord>): string
       return `\n## ${who(e.agentId)} (result report)\n${e.text}\n`;
     case "subthread.closed":
       // #194: a child Thread's conclusion, shown on the parent Thread.
-      return `\n## Linked task ${e.childThreadId} finished (${e.status})\n${e.summary}${e.lastReply ? `\n${e.lastReply.address ?? who(e.lastReply.agentId)}: ${e.lastReply.text}` : ""}\n`;
+      // #274: a clipped child conclusion is marked and points at the full text.
+      const note = e.lastReply ? subthreadReplyNote(e.lastReply, e.childThreadId) : undefined;
+      return `\n## Linked task ${e.childThreadId} finished (${e.status})\n${e.summary}${e.lastReply ? `\n${e.lastReply.address ?? who(e.lastReply.agentId)}: ${e.lastReply.text}${note ? `\n${note}` : ""}` : ""}\n`;
     case "order.declined":
       if (!e.skipped) return `✗ ${who(e.agentId)} declined: ${e.reason}`;
       return e.reason === "deadline"
@@ -489,7 +491,7 @@ function describe(env: ThreadEnvelope, agents: Map<string, AgentRecord>): string
 }
 
 /** Follow a Thread over SSE until it closes. Returns the final status (#258 moved to follow.ts). */
-function follow(threadId: string, opts: { quiet?: boolean; orderId?: string; timeoutMs?: number; waitTimeoutMs?: number; warnings?: string[] } = {}): Promise<string> {
+function follow(threadId: string, opts: { quiet?: boolean; orderId?: string; timeoutMs?: number; waitTimeoutMs?: number; warnings?: string[]; waitReport?: boolean; reportGraceMs?: number } = {}): Promise<string> {
   return followRun(threadId, opts, {
     api: (path, init) => api(path, init),
     // #258: a streaming request must not carry `redirect: "error"`. On a reused keep-alive connection
@@ -880,6 +882,8 @@ program
   .option("--deadline <ms>", "broadcast collection deadline", Number)
   .option("--timeout <s>", "stop waiting after this many seconds and cancel the question (0 = no limit)", Number, 0)
   .option("--wait-timeout <s>", "stop waiting after this many seconds but leave the question running", Number)
+  .option("--no-wait-report", "return when the answering Agent closes the question, without waiting for delegated work and its result report")
+  .option("--report-wait <s>", "after delegated work has finished, how long to wait for the result report", Number, 120)
   .option("--as <name>", "customer name shown to others", "cli")
   .option("--origin <kind>", "human (default) or agent: who actually asked", "human")
   .option("--via <address>", "with --origin agent: the Agent relaying the request")
@@ -975,6 +979,8 @@ program
       ...(o.timeout > 0 ? { timeoutMs: o.timeout * 1000 } : {}),
       ...(o.waitTimeout !== undefined ? { waitTimeoutMs: o.waitTimeout * 1000 } : {}),
       ...(warnings.length ? { warnings } : {}),
+      waitReport: o.waitReport !== false,
+      reportGraceMs: o.reportWait * 1000,
     });
     process.exitCode = status === "done" || status === "working" ? 0 : 1;
   });
@@ -999,11 +1005,13 @@ program
 
 program
   .command("wait")
-  .description("follow an Order until it closes")
+  .description("follow an Order until it closes, and a delegated task until its result report")
   .argument("<threadId>")
   .option("--order <orderId>", "a specific Order in the Thread (default: the latest one)")
+  .option("--no-wait-report", "return when the Order closes, without waiting for delegated work and its result report")
+  .option("--report-wait <s>", "after delegated work has finished, how long to wait for the result report", Number, 120)
   .action(async (id: string, o) => {
-    const status = await follow(id, { orderId: o.order });
+    const status = await follow(id, { orderId: o.order, waitReport: o.waitReport !== false, reportGraceMs: o.reportWait * 1000 });
     process.exitCode = status === "done" ? 0 : 1;
   });
 
@@ -1342,7 +1350,7 @@ program
   .option("--before <eventId>", "show events older than this event")
   .option("--limit <n>", "events per page", Number)
   .option("--download <attachmentId>", "download this attachment")
-  .option("--children", "include linked tasks and their latest results")
+  .option("--children", "include linked tasks and a preview of their latest results (open a task for its full text)")
   .option("--children-cursor <threadId>", "with --children: fetch the next page of linked tasks")
   .option("--order <orderId>", "show this exact Order's replies and task result")
   .option("--out <dir>", "download directory", ".")
@@ -1441,6 +1449,8 @@ program
           : `  ${child.threadId} [${child.status}] ${child.summary}`,
         ...(child.clarification && child.turns === 1 && child.clarification.state !== "expired" ? [`    cafe answer ${id} ${child.threadId} '<answer>'`] : []),
         ...child.replies.map((reply) => `    ${agents.get(reply.agentId)?.address ?? reply.agentId}: ${reply.text}`),
+        // #274: replies in a Thread summary are previews; say where the whole text is.
+        ...(child.replies.some((reply) => reply.text.length >= SUBTHREAD_REPLY_CHARS) ? [`    … preview only — full result: cafe thread ${child.threadId}`] : []),
       ]) : ["  (none)"]), ...(childCursor ? [`  More linked tasks exist. Run:\n    cafe thread ${id} --children --children-cursor ${childCursor}`] : [])] : []),
     ];
     out(lines.join("\n"), children ? { ...t, children } : t);
@@ -2226,15 +2236,19 @@ team
       ...(m.observer ? { observer: true } : {}),
       ...(m.currentThread ? { currentThread: m.currentThread } : {}),
       ...(m.registeredAt ? { registeredAt: m.registeredAt } : {}),
+      ...(m.processStartedAt ? { processStartedAt: m.processStartedAt } : {}),
+      ...(m.agent ? { agent: m.agent } : {}),
     }));
     // #200: show when each member's process registered, so a terminal started before the last
     // extension/CLI change is visible instead of guessed from behaviour. A member that started
     // before the extension file's mtime is running an older tool surface — label it stale.
+    // #268: stale is judged by the PROCESS start only. `registeredAt` moves on every reconnect, so it
+    // is shown as "connected", never compared with the extension; a client that does not report its
+    // start is "unknown", never fresh.
     const extFresh = extensionFreshness(defaultExtensionPath());
-    const stale = (at?: number) => extFresh?.mtime && at !== undefined && at < extFresh.mtime;
-    const started = (at?: number) => (at ? ` since ${time(at)}` : "");
-    const staleNote = (r: any) => (r.status !== "offline" && stale(r.registeredAt) ? " [stale extension: restart this terminal]" : "");
-    const lines = rows.map((r: any) => `${r.status.padEnd(8)} ${r.member.padEnd(16)} ${r.duty.padEnd(14)} ${r.mode.padEnd(8)} ${r.address}${r.mode === "tui" ? " (permissions managed by terminal)" : ""}${r.observer ? " (observer)" : ""}${r.currentThread ? `  thread ${r.currentThread}` : ""}${r.status !== "offline" ? started(r.registeredAt) : ""}${staleNote(r)}`);
+    const started = (r: any) => (r.processStartedAt ? ` started ${time(r.processStartedAt)}` : r.registeredAt ? ` connected ${time(r.registeredAt)}` : "");
+    const staleNote = (r: any) => memberFreshnessNote(r, extFresh?.missing ? undefined : extFresh?.mtime);
+    const lines = rows.map((r: any) => `${r.status.padEnd(8)} ${r.member.padEnd(16)} ${r.duty.padEnd(14)} ${r.mode.padEnd(8)} ${r.address}${r.mode === "tui" ? " (permissions managed by terminal)" : ""}${r.observer ? " (observer)" : ""}${r.currentThread ? `  thread ${r.currentThread}` : ""}${r.status !== "offline" ? started(r) : ""}${staleNote(r)}`);
     out(
       [
         heading(t),
@@ -2358,9 +2372,11 @@ team
     await ensureDaemon();
     await requireTeamSessions();
     const host = o.host ?? (await api<{ host: string }>("/api/health")).host;
-    const r = await api<{ removed?: number; alreadyRemoved?: boolean }>(`/api/teams?team=${encodeURIComponent(name)}&host=${encodeURIComponent(host)}`, { method: "DELETE" });
+    const r = await api<{ removed?: number; alreadyRemoved?: boolean; releasedPins?: number }>(`/api/teams?team=${encodeURIComponent(name)}&host=${encodeURIComponent(host)}`, { method: "DELETE" });
     // #264: deleting an already deleted team is a success, not an error.
-    out(r.alreadyRemoved ? `team ${name} on ${host} was already removed (nothing to do)` : `removed team ${name} on ${host}`, r);
+    out(r.alreadyRemoved
+      ? `team ${name} on ${host} was already removed${r.releasedPins ? `; released ${r.releasedPins} directory pin(s), so \`cafe team prune\` can clear it` : " (nothing to do)"}`
+      : `removed team ${name} on ${host}`, r);
   });
 team
   .command("prune")
@@ -2611,8 +2627,8 @@ extension
     let advice: string | undefined;
     if (fresh?.mtime) {
       const agents = await api<AgentRecord[]>("/api/agents").catch(() => [] as AgentRecord[]);
-      // #222: prefer processStartedAt; registeredAt is only a fallback for an older client.
-      advice = freshnessAdvice(fresh, agents.filter((a) => a.role === "barista").map((a) => ({ mode: a.mode, startedAt: a.processStartedAt ?? a.registeredAt })));
+      // #222/#268: the process start only; an older client without it is reported as unknown.
+      advice = freshnessAdvice(fresh, agents.filter(loadsExtension).map((a) => ({ mode: a.mode, startedAt: a.processStartedAt ?? undefined })));
     }
     const lines = [
       `pi:  ${pi.installed ? "installed" : "not installed"} (${pi.settingsPath})`,
@@ -2718,7 +2734,7 @@ program
   .action(async () => {
     const res = await runDoctor({ base: base(), home: cafeHome(), cwd: process.cwd(), token: process.env.CAFE_TOKEN ?? loadConfig().token });
     const lines = res.checks.map((c) => `${c.level.padEnd(4)} ${c.name.padEnd(9)} ${c.detail}${c.next ? `\n     next: ${c.next}` : ""}`);
-    if (res.ok) lines.push("all checks passed");
+    lines.push(doctorSummary(res.checks));
     out(lines.join("\n"), { ok: res.ok, checks: res.checks });
     if (!res.ok) process.exitCode = 1;
   });

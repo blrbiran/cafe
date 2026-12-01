@@ -30,16 +30,39 @@ export function extensionFreshness(source: string, opts: { newerThan?: number } 
  */
 export function freshnessAdvice(fresh: { mtime?: number; missing?: true }, members: Array<{ mode?: string; startedAt?: number }>): string | undefined {
   if (!fresh.mtime || fresh.missing) return undefined;
-  // #222: `startedAt` MUST be the process start (`processStartedAt`), never `registeredAt` — a
-  // reconnect moves registeredAt forward and would hide a genuinely older process.
+  // #222/#268: `startedAt` MUST be the process start (`processStartedAt`), never `registeredAt` — a
+  // reconnect moves registeredAt forward and would hide a genuinely older process. An older client
+  // that does not report its start is UNKNOWN, never "fresh": it is exactly the member most likely
+  // to run an old extension.
   const older = members.filter((m) => m.startedAt !== undefined && m.startedAt < fresh.mtime!);
-  if (!older.length) return undefined;
+  const unknown = members.filter((m) => m.startedAt === undefined);
+  if (!older.length && !unknown.length) return undefined;
   const headless = older.filter((m) => m.mode === "headless").length;
   const manual = older.length - headless;
   const parts: string[] = [];
   if (manual) parts.push(`${manual} terminal member(s) started before this extension; restart them to load it`);
   if (headless) parts.push(`${headless} headless member(s) will pick it up when the daemon respawns them`);
+  if (unknown.length) parts.push(`${unknown.length} member(s) run a client too old to report when it started, so whether they loaded this extension is unknown; restart them to be sure`);
   return parts.join("; ");
+}
+
+/**
+ * #268: which registered Agents load the pi/omp extension at all. A Codex/Claude Bridge does not,
+ * so its age says nothing about the extension. An old record without `agent` is kept (unknown).
+ */
+export function loadsExtension(a: { role?: string; agent?: string; status?: string }): boolean {
+  return a.role === "barista" && a.status !== "offline" && (a.agent === undefined || a.agent === "pi" || a.agent === "omp");
+}
+
+/**
+ * #268: the `cafe team status` note for one member. Judged by the process start only; registeredAt
+ * (moved by every reconnect) is never compared with the extension. No process start = unknown.
+ */
+export function memberFreshnessNote(m: { status?: string; mode?: string; agent?: string; processStartedAt?: number; registeredAt?: number }, extensionMtime: number | undefined): string {
+  if (m.status === "offline" || !extensionMtime || (m.agent && m.agent !== "pi" && m.agent !== "omp")) return "";
+  const hint = m.mode === "headless" ? "the daemon respawn loads it" : "restart this terminal";
+  if (m.processStartedAt === undefined) return ` [extension version unknown (older client): ${hint} to be sure]`;
+  return m.processStartedAt < extensionMtime ? ` [stale extension: ${hint}]` : "";
 }
 
 function readJson(path: string): any {

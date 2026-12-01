@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { orderReplyView, type AgentRecord, type Attachment, type Order, type RoutingDecision, type ThreadEnvelope, type ThreadMeta, type ThreadStatus } from "@cafe/protocol";
+import { orderReplyView, SUBTHREAD_REPLY_CHARS, type AgentRecord, type Attachment, type Order, type RoutingDecision, type ThreadEnvelope, type ThreadMeta, type ThreadStatus } from "@cafe/protocol";
 import { api, ApiError, token } from "../api.ts";
 import { ago, useT, type Dict } from "../i18n.ts";
 import { useNow } from "../format.ts";
@@ -19,7 +19,7 @@ interface Turn {
   /** `collect: all` deadline silences: recorded, but not a refusal (v4-11). */
   skips: { agentId: string; reason: string; at: number }[];
   /** #194: linked child Threads that finished during this turn (shown as system notes, not replies). */
-  linked: { childThreadId: string; status: string; summary: string; lastReply?: { agentId: string; address?: string; text: string }; at: number }[];
+  linked: { childThreadId: string; status: string; summary: string; lastReply?: { agentId: string; address?: string; text: string; truncated?: true; length?: number }; at: number }[];
   failures: { agentId?: string; reason: string; at: number }[];
   acked: Set<string>;
   closed?: { status: ThreadStatus; at: number };
@@ -566,7 +566,7 @@ function Replies({ turn, active, meta }: { turn: Turn; active: boolean; meta: Th
   const items = [
     ...turn.replies.map((r) => ({ key: `r-${r.at}-${r.agentId}`, who: r.agentId, at: r.at, tone: (r.late ? "info" : r.source === "operator" ? "warn" : r.final ? "ok" : "info") as Tone, kind: r.report ? t.resultReport : r.late ? t.kLateAnswer : r.source === "operator" ? t.operatorOverrideLabel : r.final ? t.kAnswer : t.kPartial, text: r.text, md: true, attachments: r.attachments })),
     // #194: a linked child's conclusion, marked as a system note rather than a reply.
-    ...turn.linked.map((l) => ({ key: `sub-${l.at}-${l.childThreadId}`, who: l.lastReply?.agentId ?? "", at: l.at, tone: (l.status === "failed" ? "warn" : "info") as Tone, kind: t.subthreadClosed, text: `${l.summary}${l.lastReply ? `\n\n${partyLabel({ id: l.lastReply.agentId, address: l.lastReply.address ?? l.lastReply.agentId }, agents, meta)}: ${l.lastReply.text}` : ""}`, md: false, attachments: undefined as Attachment[] | undefined })),
+    ...turn.linked.map((l) => ({ key: `sub-${l.at}-${l.childThreadId}`, who: l.lastReply?.agentId ?? "", at: l.at, tone: (l.status === "failed" ? "warn" : "info") as Tone, kind: t.subthreadClosed, text: `${l.summary}${l.lastReply ? `\n\n${partyLabel({ id: l.lastReply.agentId, address: l.lastReply.address ?? l.lastReply.agentId }, agents, meta)}: ${l.lastReply.text}${l.lastReply.truncated || l.lastReply.text.length === SUBTHREAD_REPLY_CHARS ? `…\n\n${t.subthreadReplyClipped(l.lastReply.truncated && l.lastReply.length !== undefined ? l.lastReply.length : undefined)}` : ""}` : ""}`, md: false, attachments: undefined as Attachment[] | undefined })),
     ...turn.declines.map((d) => ({ key: `d-${d.at}-${d.agentId}`, who: d.agentId, at: d.at, tone: "warn" as Tone, kind: t.kDecline, text: d.reason, md: false, attachments: undefined as Attachment[] | undefined })),
     ...turn.skips.map((d) => ({ key: `s-${d.at}-${d.agentId}`, who: d.agentId, at: d.at, tone: "info" as Tone, kind: t.kSkipped, text: d.reason, md: false, attachments: undefined as Attachment[] | undefined })),
   ].sort((a, b) => a.at - b.at);

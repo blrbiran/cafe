@@ -569,6 +569,12 @@ export const SubOrderFailure = z.enum([
    * caller learns the member exists but is out of scope, not that it is down.
    */
   "not_in_roster",
+  /**
+   * #275: `to:` names a person (a Customer: `cli`, `web`, an `as` label, the asker of the parent
+   * task). A person is not an Agent and cannot receive an Order; the answer goes back through the
+   * original Thread (report / reply). Never resolved as a duty of the same name.
+   */
+  "recipient_is_person",
 ]);
 export type SubOrderFailure = z.infer<typeof SubOrderFailure>;
 
@@ -670,9 +676,26 @@ export const ThreadEvent = z.discriminatedUnion("type", [
     childOrderId: z.string().optional(),
     status: z.enum(["done", "failed", "cancelled"]),
     summary: z.string(),
-    lastReply: z.object({ agentId: z.string(), address: z.string().optional(), text: z.string() }).optional(),
+    /**
+     * The child's last reply, clipped to SUBTHREAD_REPLY_CHARS. #274: a clipped reply says so
+     * (`truncated` + the full `length`); the full text stays in the child Thread.
+     */
+    lastReply: z.object({ agentId: z.string(), address: z.string().optional(), text: z.string(), truncated: z.literal(true).optional(), length: z.number().int().optional() }).optional(),
   }),
 ]);
+
+/** #274: how much of a child's conclusion a `subthread.closed` event carries. */
+export const SUBTHREAD_REPLY_CHARS = 600;
+
+/**
+ * #274: a note for a clipped child conclusion, pointing at the full text. Events written before the
+ * marker existed carry exactly SUBTHREAD_REPLY_CHARS characters and no flag: they "may" be clipped.
+ */
+export function subthreadReplyNote(reply: { text: string; truncated?: true; length?: number }, childThreadId: string): string | undefined {
+  if (reply.truncated) return `… ${reply.length !== undefined ? `${reply.length - reply.text.length} more characters` : "truncated"} — full result: cafe thread ${childThreadId}`;
+  if (reply.text.length === SUBTHREAD_REPLY_CHARS) return `… may be truncated — full result: cafe thread ${childThreadId}`;
+  return undefined;
+}
 export type ThreadEventBody = z.infer<typeof ThreadEvent>;
 
 /** The result presented to callers. Audit-only replies stay in the journal. */

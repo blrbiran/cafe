@@ -68,6 +68,7 @@ import {
   TeamRosterStateRequest,
   type TeamRosterStateResult,
   renderTeamPlaybook,
+  SUBTHREAD_REPLY_CHARS,
 } from "@cafe/protocol";
 import { Peer, RpcError } from "@cafe/protocol/peer";
 import { type CafeConfig, diffConfig, loadConfig, saveConfig } from "./config.ts";
@@ -80,6 +81,8 @@ import { summarize } from "./summary.ts";
 import { describeFetchError } from "./net-errors.ts";
 
 /** A roster is unique per (host, team, channel): two same-named teams on one Host may differ by channel (v4-13, #108). */
+/** #275: names a person uses by default (`cafe ask --as` defaults to `cli`; the Web posts as `web`). */
+const PERSON_LABELS = new Set(["cli", "web"]);
 const rosterKey = (t: { host: string; team: string; channel: string }): string => `${t.host}/${t.team}/${t.channel}`;
 const OwnershipKey = AgentIdentity.shape.resumeAgentId.unwrap().regex(/^[0-9a-f]{64}$/);
 const ownershipDigest = (key: string): string => createHash("sha256").update(key).digest("hex");
@@ -1595,7 +1598,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
             mode: m.mode,
             dir: m.dir,
             ...(m.observer ? { observer: true } : {}),
-            ...(a ? { address: a.address, status: a.status, registeredAt: a.registeredAt, ...(a.activeThreadId ? { currentThread: a.activeThreadId } : {}), ...(a.processStartedAt ? { processStartedAt: a.processStartedAt } : {}), ...(a.toolFeatures?.length ? { toolFeatures: a.toolFeatures } : {}) } : {}),
+            ...(a ? { address: a.address, status: a.status, registeredAt: a.registeredAt, ...(a.activeThreadId ? { currentThread: a.activeThreadId } : {}), ...(a.processStartedAt ? { processStartedAt: a.processStartedAt } : {}), ...(a.agent ? { agent: a.agent } : {}), ...(a.toolFeatures?.length ? { toolFeatures: a.toolFeatures } : {}) } : {}),
           };
         });
         const threads = [...this.metas.values()].filter((m) => (m.channel ?? DEFAULT_CHANNEL) === t.channel);
@@ -2642,15 +2645,20 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const open = (channel: string) => this.store.listThreadsIn(channel, 200).some((m) => m.status === "routing" || m.status === "delivering" || m.status === "working");
     for (const [key, t] of [...this.teamRecords]) {
       if (!t.removed || t.host !== host) continue;
-      const pinned = Object.keys(owners).some((k) => k.startsWith(`${t.host}/${t.team}/`));
+      // #270: a pin whose directory no longer exists is stale — nobody can `team sync` from it — so
+      // it does not keep the tombstone. A pin to a live directory still does; the person releases it
+      // with `cafe team remove <team>` (idempotent on a removed team).
+      const pins = Object.entries(owners).filter(([k]) => k.startsWith(`${t.host}/${t.team}/`));
+      const livePins = pins.filter(([, dir]) => existsSync(dir));
       if (open(t.channel ?? DEFAULT_CHANNEL)) {
         skipped.push({ team: t.team, channel: t.channel ?? DEFAULT_CHANNEL, reason: "an open Thread still uses this channel" });
         continue;
       }
-      if (pinned) {
-        skipped.push({ team: t.team, channel: t.channel ?? DEFAULT_CHANNEL, reason: "a rosterOwner still points at a directory for it" });
+      if (livePins.length) {
+        skipped.push({ team: t.team, channel: t.channel ?? DEFAULT_CHANNEL, reason: `a rosterOwner still points at ${livePins.map(([, dir]) => dir).join(", ")}; run \`cafe team remove ${t.team}\` to release it` });
         continue;
       }
+      if (pins.length && !opts.dryRun) this.releaseTeamPins(t.team, t.host, undefined, (dir) => !existsSync(dir));
       // Report the team name; the channel is carried separately in `skipped` for diagnosis.
       const name = t.team;
       if (opts.dryRun) wouldPurge.push(name);
@@ -2686,16 +2694,27 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     // #195: remove the rosterOwner pins for this team's directories, so remove-then-rebuild in the
     // same directory is possible instead of being refused forever by a stale pin.
+    this.releaseTeamPins(teamName, host, channel);
+    return removed;
+  }
+
+  /**
+   * #195/#270: drop the rosterOwner pins of a team that is (being) removed. Idempotent; called by
+   * `removeTeam` and by a remove of an already-removed team, so a pin left behind by an older build
+   * can be released by the same person action instead of blocking `team prune` forever.
+   */
+  releaseTeamPins(teamName: string, host: string = this.host, channel?: string, only?: (dir: string) => boolean): number {
     const owners = { ...(this.store.getKv<Record<string, string>>("rosterOwners") ?? {}) };
-    let released = false;
+    let released = 0;
     for (const [key, dir] of Object.entries(owners)) {
       if (!key.startsWith(`${host}/${teamName}/`)) continue;
       if (channel !== undefined && key !== `${host}/${teamName}/${channel}`) continue;
+      if (only && !only(dir)) continue;
       delete owners[key];
-      released = true;
+      released++;
     }
     if (released) this.store.setKv("rosterOwners", owners);
-    return removed;
+    return released;
   }
 
   /** The playbook + roster a registering member receives (v4-13). */
@@ -3981,6 +4000,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (parsed) {
       const team = this.resolveTeamTarget(parsed.name, parsed.host, order.from);
       if (team.failure !== "unknown_team") return this.frontDoorDecision(order.to!, team);
+      // #275: a person is never a duty. Checked before roster members and duties, so a report meant
+      // for the asker can neither fail as "unknown duty" nor land silently on a same-named Agent.
+      const person = this.personRecipient(order, parsed);
+      if (person) {
+        const back = order.parentThreadId
+          ? ` Report back in the original Thread instead: cafe_reply with reportThreadId ${order.parentThreadId}${order.parentOrderId ? ` and reportOrderId ${order.parentOrderId}` : ""} (or \`cafe report ${order.parentThreadId} '<result>'${order.parentOrderId ? ` --order ${order.parentOrderId}` : ""}\`).`
+          : " Answer in the Thread the person asked in: cafe_reply with reportThreadId/reportOrderId (or `cafe report <threadId> '<result>' --order <orderId>`).";
+        return { targets: [], mode: "unicast", reason: `${order.to} is a person (${person}), not an Agent; a person cannot receive an Order.${back}`, router: "explicit", candidates: [], failure: "recipient_is_person" };
+      }
       const scope = this.teamScope(order).team;
       if (scope && (!parsed.host || parsed.host === scope.host) && scope.members.some((member) => member.name === parsed.name)) {
         return { targets: [], mode: "unicast", reason: `team member ${parsed.name} is not online`, router: "explicit", candidates: [], failure: "no_online_barista" };
@@ -4019,6 +4047,28 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       return { targets: [], mode: "unicast", reason: `unknown target ${order.to}`, router: "explicit", candidates: [], failure: "unknown_team" };
     }
     return { targets: [], mode: "unicast", reason: `no online barista at ${order.to}`, router: "explicit", candidates: [], failure: "no_online_barista" };
+  }
+
+  /**
+   * #275: is `to:` a person rather than an Agent? Returns why (for the message), or undefined.
+   * A person is: a Customer record (online or not); a built-in person label (`cli`, the default
+   * `cafe ask --as`, and `web`); or the asker of the parent task this Order is linked to.
+   */
+  private personRecipient(order: Order, parsed: { name: string; host?: string }): string | undefined {
+    const ids = this.registry.resolve(this.normalizeAddress(order.to!));
+    if (ids.some((id) => this.registry.get(id)?.role === "customer")) return "a connected Customer";
+    if (PERSON_LABELS.has(parsed.name.toLowerCase())) return `the default name of a person using ${parsed.name === "web" ? "the Web" : "the CLI"}`;
+    // Walk up the linked chain (bounded): the person who started the task is usually at its top.
+    let threadId = order.parentThreadId;
+    for (let hops = 0; threadId && hops <= MAX_ORDER_DEPTH; hops++) {
+      const meta = this.metas.get(threadId) ?? this.store.getThread(threadId);
+      if (!meta) break;
+      const asker = parseAddress(meta.from.address);
+      const askerIsPerson = this.registry.get(meta.from.id)?.role !== "barista";
+      if (askerIsPerson && asker && asker.name === parsed.name && (!parsed.host || parsed.host === asker.host)) return "the asker of the parent task";
+      threadId = meta.parentThreadId;
+    }
+    return undefined;
   }
 
   private explicitTargets(order: Order): string[] {
@@ -4888,7 +4938,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       env.event.type === "subthread.closed" && env.event.childThreadId === t.order.threadId);
     if (seen) return;
     const own = this.metas.get(t.order.threadId);
-    const lastReply = own?.replies.at(-1);
+    // #274: the meta copy is already clipped to 600, so "was it truncated" can only be told from the
+    // journal's whole reply (the same source as #123's full answers).
+    const lastReply = own ? this.fullLatestReply(own) : undefined;
     this.recordEvent({
       eventId: ulid(), threadId: parentThreadId, orderId: parent.orderId, host: this.host, at: Date.now(),
       ...(this.tlsContext?.network ? { eventHostId: this.hostId } : {}),
@@ -4898,7 +4950,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         ...(t.order.orderId ? { childOrderId: t.order.orderId } : {}),
         status,
         summary: summarize(own?.summary ?? t.order.body),
-        ...(lastReply ? { lastReply: { agentId: lastReply.agentId, ...(lastReply.address ? { address: lastReply.address } : {}), text: lastReply.text.slice(0, 600) } } : {}),
+        ...(lastReply ? { lastReply: { agentId: lastReply.agentId, ...(lastReply.address ? { address: lastReply.address } : {}), text: lastReply.text.slice(0, SUBTHREAD_REPLY_CHARS), ...(lastReply.text.length > SUBTHREAD_REPLY_CHARS ? { truncated: true as const, length: lastReply.text.length } : {}) } } : {}),
       },
     });
   }

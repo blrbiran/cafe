@@ -26,6 +26,24 @@ export interface FollowOptions {
   timeoutMs?: number;
   waitTimeoutMs?: number;
   warnings?: string[];
+  /**
+   * #120: after the front door closes its Order, keep waiting while its delegated work runs and
+   * until the result report arrives (default true). Stopping this wait never cancels anything.
+   */
+  waitReport?: boolean;
+  /** How often the report wait re-reads the task result (tests shorten it). */
+  reportPollMs?: number;
+  /**
+   * #120: once every linked task has finished, how long to keep waiting for the report (default
+   * 120 s). Linked work that is still running is waited for without this bound (only --timeout).
+   * The projection never downgrades awaiting_report; this only bounds how long this command waits.
+   */
+  reportGraceMs?: number;
+}
+
+/** Shared between follow() and the stream reader: which phase a stop interrupts. */
+interface FollowState {
+  awaitingReport?: boolean;
 }
 
 /**
@@ -58,6 +76,7 @@ export async function follow(threadId: string, opts: FollowOptions, deps: Follow
     }
     settle();
   };
+  const state: FollowState = {};
   const onInt = () => stop("intr");
   const removeInt = deps.sigint(onInt);
   const timeoutMs = opts.timeoutMs ?? opts.waitTimeoutMs;
@@ -66,7 +85,7 @@ export async function follow(threadId: string, opts: FollowOptions, deps: Follow
     ? setTimeout(() => stop(timeoutReason), timeoutMs)
     : undefined;
   try {
-    const streamed = followStream(threadId, opts, agents, abort.signal, deps, aborters).then(
+    const streamed = followStream(threadId, opts, agents, abort.signal, deps, aborters, state).then(
       (status) => ({ kind: "stream" as const, status }),
       (err: unknown) => ({ kind: "error" as const, err }),
     );
@@ -75,6 +94,13 @@ export async function follow(threadId: string, opts: FollowOptions, deps: Follow
     // Stopped: whether the reader noticed or not, the person gets the same report and the Order is
     // cancelled on a real timeout (never on --wait-timeout, which is only about this wait).
     if (outcome.kind === "error" && !reason) throw outcome.err;
+    // #120: the question itself was answered and closed; only the wait for the delegated work's
+    // report stops. Nothing is cancelled — the work and its report continue.
+    if (state.awaitingReport) {
+      if (deps.jsonOut) deps.log(JSON.stringify({ threadId, status: "working", orderStatus: "done", taskStatus: "awaiting_report" }, null, 2));
+      else deps.logError(`\nstopped waiting for the result report; the delegated work continues. Get the report later with \`cafe wait ${threadId}\``);
+      return "working";
+    }
     return await reportStopped(threadId, opts, deps, reason!, timeoutReason);
   } finally {
     if (timer) clearTimeout(timer);
@@ -114,6 +140,7 @@ async function followStream(
   signal: AbortSignal,
   deps: FollowDeps,
   aborters: Array<() => void>,
+  state: FollowState = {},
 ): Promise<string> {
   const detail = await deps.api<{ meta: ThreadMeta }>(`/api/threads/${encodeURIComponent(threadId)}`).catch(() => undefined);
   if (!deps.jsonOut && !opts.quiet && detail?.meta.origin === "agent" && detail.meta.provenanceVerified !== true) {
@@ -171,22 +198,67 @@ async function followStream(
   }
   const selectedOrder = opts.orderId ?? closedOrder;
   const closed = status === "done" || status === "failed" || status === "cancelled";
-  const children = closed && selectedOrder
-    ? await deps.api<ThreadMeta[]>(`/api/threads?parent=${encodeURIComponent(threadId)}`).catch(() => [])
-    : [];
-  const pending = children.filter((c) => c.parentThreadId === threadId && (!opts.orderId || c.parentOrderId === opts.orderId) &&
-    ((c.clarification && c.turns === 1) || ["routing", "delivering", "working"].includes(c.status)));
-  const result = closed && selectedOrder
-    ? await deps.api<{ taskStatus?: ThreadMeta["taskStatus"]; reports: { agentId: string; text: string }[] }>(
-      `/api/threads/${encodeURIComponent(threadId)}/result?orderId=${encodeURIComponent(selectedOrder)}`,
-    ).catch(() => undefined)
-    : undefined;
-  // Without --order, report the Thread-scoped latest projection; with --order, keep the exact result.
-  // Older daemons only project the latest turn in the Thread detail.
-  const taskDetail = closed && selectedOrder && (!opts.orderId || !result)
-    ? await deps.api<{ meta: ThreadMeta }>(`/api/threads/${encodeURIComponent(threadId)}`).catch(() => undefined)
-    : undefined;
-  const taskStatus = (!opts.orderId && taskDetail?.meta.orderId === selectedOrder ? taskDetail?.meta.taskStatus : undefined) ?? result?.taskStatus;
+  const snapshot = async () => {
+    const children = closed && selectedOrder
+      ? await deps.api<ThreadMeta[]>(`/api/threads?parent=${encodeURIComponent(threadId)}`).catch(() => [] as ThreadMeta[])
+      : [];
+    const linked = children.filter((c) => c.parentThreadId === threadId && (!opts.orderId || c.parentOrderId === opts.orderId));
+    const pending = linked.filter((c) => (c.clarification && c.turns === 1) || ["routing", "delivering", "working"].includes(c.status));
+    const result = closed && selectedOrder
+      ? await deps.api<{ taskStatus?: ThreadMeta["taskStatus"]; reports: { agentId: string; text: string }[] }>(
+        `/api/threads/${encodeURIComponent(threadId)}/result?orderId=${encodeURIComponent(selectedOrder)}`,
+      ).catch(() => undefined)
+      : undefined;
+    // Without --order, report the Thread-scoped latest projection; with --order, keep the exact result.
+    // Older daemons only project the latest turn in the Thread detail.
+    const taskDetail = closed && selectedOrder && (!opts.orderId || !result)
+      ? await deps.api<{ meta: ThreadMeta }>(`/api/threads/${encodeURIComponent(threadId)}`).catch(() => undefined)
+      : undefined;
+    const taskStatus = (!opts.orderId && taskDetail?.meta.orderId === selectedOrder ? taskDetail?.meta.taskStatus : undefined) ?? result?.taskStatus;
+    return { linked, pending, result, taskStatus };
+  };
+  let snap = await snapshot();
+  // #120: the front door closes its Order once it has delegated; the person's answer is the result
+  // report that follows. Keep waiting for it (unless the caller opted out), but never while a
+  // linked task needs the person's own answer — that needs them, not a longer wait.
+  const awaitingReport = (s: typeof snap) =>
+    opts.waitReport !== false && status === "done" && !(s.result?.reports.length) &&
+    !s.pending.some((c) => c.clarification && c.turns === 1) &&
+    (s.taskStatus === "working" || s.taskStatus === "awaiting_report" || (s.taskStatus === undefined && s.pending.length > 0));
+  if (awaitingReport(snap)) {
+    state.awaitingReport = true;
+    if (!deps.jsonOut && !opts.quiet) {
+      deps.log(`… the front door delegated this work; waiting for its result report (Ctrl-C stops waiting, the work continues)`);
+      for (const child of snap.pending) deps.log(`  … linked task running: ${child.summary} (${child.threadId})`);
+    }
+    const reported = new Set(snap.linked.filter((c) => !snap.pending.includes(c)).map((c) => c.threadId));
+    const stopWait = new Promise<"stop">((res) => aborters.push(() => res("stop")));
+    let quietSince: number | undefined;
+    while (awaitingReport(snap)) {
+      // All linked work done and still no report: wait a bounded grace, then say so plainly.
+      if (snap.pending.length === 0 && snap.taskStatus !== "working") {
+        quietSince ??= Date.now();
+        if (Date.now() - quietSince >= (opts.reportGraceMs ?? 120_000)) break;
+      } else quietSince = undefined;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const tick = await Promise.race([
+        new Promise<"tick">((res) => { timer = setTimeout(() => res("tick"), opts.reportPollMs ?? 1500); }),
+        stopWait,
+      ]);
+      clearTimeout(timer);
+      if (tick === "stop" || signal.aborted) return "working";
+      snap = await snapshot();
+      if (!deps.jsonOut && !opts.quiet) {
+        for (const child of snap.linked) {
+          if (reported.has(child.threadId) || snap.pending.includes(child)) continue;
+          reported.add(child.threadId);
+          deps.log(`  ✓ linked task ${child.status}: ${child.summary} (${child.threadId})`);
+        }
+      }
+    }
+    state.awaitingReport = false;
+  }
+  const { pending, result, taskStatus } = snap;
   const reports = (result?.reports ?? []).map(({ agentId, text }) => ({ from: agents.get(agentId)?.address ?? agentId, text }));
   const replies = selectedOrder ? repliesByOrder.get(selectedOrder) ?? [] : [...repliesByOrder.values()].flat();
   const displayedStatus = taskStatus === "working" || taskStatus === "awaiting_report" || taskStatus === "unknown"
@@ -195,7 +267,7 @@ async function followStream(
   if (deps.jsonOut) deps.log(JSON.stringify({ threadId, status: displayedStatus, ...(displayedStatus !== status ? { orderStatus: status } : {}), replies, ...(reports.length ? { reports } : {}), ...(pending.length ? { pending } : {}), ...(taskStatus ? { taskStatus } : {}), ...(opts.warnings?.length ? { warnings: opts.warnings } : {}) }, null, 2));
   else if (!opts.quiet) {
     for (const report of reports) deps.log(`\n## ${report.from} (result report)\n${report.text}\n`);
-    if (taskStatus === "awaiting_report") deps.log(`… delegated work finished; waiting for the front-door report`);
+    if (taskStatus === "awaiting_report") deps.log(`… delegated work finished; no result report yet — the front door may still send one: cafe wait ${threadId}`);
     else if (taskStatus === "unknown") deps.log(`? linked task status is unknown while a Host is unavailable`);
     else if (!pending.length && status !== "unknown") deps.log(`— ${status}`);
     for (const child of pending) {

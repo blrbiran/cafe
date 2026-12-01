@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { SUBTHREAD_REPLY_CHARS, subthreadReplyNote } from "@cafe/protocol";
 import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
 
 // #194: the person's Thread only ever showed "delegated"; the child's real conclusion lived behind
@@ -43,6 +44,40 @@ describe("a child close is visible on its parent Thread (#194)", () => {
     // A second read/backfill must not duplicate it.
     await new Promise((r) => setTimeout(r, 100));
     expect(d.daemon.thread(parent.threadId)!.events.filter((e) => e.event.type === "subthread.closed")).toHaveLength(1);
+  });
+
+  // #274: a 2000+ char child conclusion was clipped to 600 on the parent with no marker, so it read
+  // as the whole conclusion. The event now says it is clipped and how long the whole result is.
+  it("marks a clipped child conclusion and keeps the full length (#274)", async () => {
+    const d = await startDaemon("subthread-clip", { mode: "root" });
+    cleanup.push(d.stop);
+    const long = `HEAD ${"x".repeat(2300)} TAIL`;
+    let lead: Awaited<ReturnType<typeof barista>>;
+    lead = await barista(d.addr, identity("lead"), async (h) => {
+      await h.ack();
+      await lead.client.ask({ body: "write it up", to: "dev", parentThreadId: h.order.threadId, parentOrderId: h.order.orderId });
+      await h.reply("delegated");
+    });
+    cleanup.push(() => lead.client.close());
+    const dev = await barista(d.addr, identity("dev"), async (h) => {
+      await h.ack();
+      await h.reply(long);
+    });
+    cleanup.push(() => dev.client.close());
+    const c = await customer(d.addr);
+    cleanup.push(() => c.close());
+
+    const parent = await c.ask({ body: "document the release", to: "lead" });
+    await waitFor(() => d.daemon.thread(parent.threadId)!.events.some((e) => e.event.type === "subthread.closed"), 6000);
+    const ev = d.daemon.thread(parent.threadId)!.events.find((e) => e.event.type === "subthread.closed")!.event as { childThreadId: string; lastReply?: { text: string; truncated?: true; length?: number } };
+    expect(ev.lastReply).toMatchObject({ truncated: true, length: long.length });
+    expect(ev.lastReply!.text).toHaveLength(SUBTHREAD_REPLY_CHARS);
+    expect(subthreadReplyNote(ev.lastReply!, ev.childThreadId)).toBe(`… ${long.length - SUBTHREAD_REPLY_CHARS} more characters — full result: cafe thread ${ev.childThreadId}`);
+    // The whole text is still in the child Thread.
+    expect(d.daemon.thread(ev.childThreadId)!.events.some((e) => e.event.type === "order.replied" && (e.event as { text: string }).text === long)).toBe(true);
+    // A short conclusion carries no marker, and an old 600-char event without one "may" be clipped.
+    expect(subthreadReplyNote({ text: "brief" }, "C")).toBeUndefined();
+    expect(subthreadReplyNote({ text: "y".repeat(SUBTHREAD_REPLY_CHARS) }, "C")).toMatch(/may be truncated/);
   });
 
   // Review finding: a clarification (escalate) closes itself `done` the moment it is asked, so the

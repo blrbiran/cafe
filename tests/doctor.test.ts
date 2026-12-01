@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { startDaemon } from "./helpers.ts";
+import { doctorSummary } from "../packages/cli/src/doctor.ts";
 
 const BIN = resolve(import.meta.dirname, "../packages/cli/bin/cafe.js");
 const cleanup: Array<() => Promise<void> | void> = [];
@@ -44,7 +45,21 @@ describe("cafe doctor", () => {
     expect(r.stdout).toContain("daemon");
     expect(r.stdout).toContain("identity");
     expect(r.stdout).toContain("cafe extension install");
-    expect(r.stdout).toContain("all checks passed");
+    // #267: the closing line agrees with the details — a warn is never summarized as "all passed".
+    const warns = r.stdout.split("\n").filter((l) => l.startsWith("warn ")).length;
+    const last = r.stdout.trim().split("\n").at(-1)!;
+    if (warns) {
+      expect(last).toBe(`${warns} warning${warns === 1 ? "" : "s"}, no failures`);
+      expect(r.stdout).not.toContain("all checks passed");
+    } else expect(last).toBe("all checks passed");
+  });
+
+  it("summarizes warnings and failures instead of claiming every check passed (#267)", () => {
+    expect(doctorSummary([{ level: "ok" }, { level: "ok" }])).toBe("all checks passed");
+    expect(doctorSummary([{ level: "ok" }, { level: "warn" }, { level: "warn" }])).toBe("2 warnings, no failures");
+    expect(doctorSummary([{ level: "warn" }])).toBe("1 warning, no failures");
+    expect(doctorSummary([{ level: "fail" }, { level: "warn" }])).toBe("1 failure, 1 warning");
+    expect(doctorSummary([{ level: "fail" }, { level: "fail" }])).toBe("2 failures");
   });
 
   it("identifies a valid team roster and points to its status command", async () => {

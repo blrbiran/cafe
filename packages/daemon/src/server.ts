@@ -1181,7 +1181,12 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     if (!all.length) throw new RpcError("not_found", `no team '${team}' on ${host}${channel ? ` in #${channel}` : ""}`);
     // #264: removing an already removed team is an idempotent success, never not_found.
     const matches = all.filter((t) => !t.removed);
-    if (!matches.length) return send(res, 200, { ok: true, removed: 0, alreadyRemoved: true, team, host });
+    // #270: it still releases this team's rosterOwner pins (idempotent), or a pin left by an older
+    // build would keep the tombstone from `team prune` forever.
+    if (!matches.length) {
+      const releasedPins = daemon.releaseTeamPins(team, host, channel);
+      return send(res, 200, { ok: true, removed: 0, alreadyRemoved: true, team, host, ...(releasedPins ? { releasedPins } : {}) });
+    }
     if (!channel && matches.length > 1) {
       throw new RpcError("bad_request", `team '${team}' on ${host} exists in several channels (${matches.map((t) => `#${t.channel}`).join(", ")}); pass channel`);
     }

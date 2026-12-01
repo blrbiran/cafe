@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { loadIdentity, tuiAccessNotice } from "@cafe/protocol/cafe-file";
 import { CURRENT_FEATURES, missingFeatures } from "@cafe/protocol";
 import { defaultExtensionPath, loadConfig } from "@cafe/daemon";
-import { extensionFreshness, freshnessAdvice, ompExtensionState, piExtensionState } from "./extension.ts";
+import { extensionFreshness, freshnessAdvice, loadsExtension, ompExtensionState, piExtensionState } from "./extension.ts";
 import { claudeCommandState } from "./commands.ts";
 import { quoteShellArg } from "./shell.ts";
 import { discoverTeamRoster } from "./team-roster.ts";
@@ -114,9 +114,9 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
     const agents = await get(`${opts.base}/api/agents`, { signal: AbortSignal.timeout(1500), headers })
       .then((r) => (r.ok ? r.json() : []))
       .catch(() => []);
-    const baristas = Array.isArray(agents) ? agents.filter((a: { role?: string }) => a.role === "barista") : [];
-    // #222: the process start, not registeredAt (which a reconnect moves).
-    const advice = freshnessAdvice(fresh, baristas.map((a: { mode?: string; processStartedAt?: number; registeredAt?: number }) => ({ mode: a.mode, startedAt: a.processStartedAt ?? a.registeredAt })));
+    const baristas = Array.isArray(agents) ? agents.filter(loadsExtension) : [];
+    // #222/#268: the process start only; a missing one is "unknown", never registeredAt (a reconnect moves it).
+    const advice = freshnessAdvice(fresh, baristas.map((a: { mode?: string; processStartedAt?: number }) => ({ mode: a.mode, startedAt: a.processStartedAt ?? undefined })));
     if (advice) checks.push({ name: "freshness", level: "warn", detail: advice, next: "restart that terminal, or leave it to the daemon respawn" });
   }
 
@@ -243,4 +243,16 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
   if (rootFromDaemon) checks.push({ name: "root", level: "warn", detail: `${cfg.root}: this daemon does not report the hub's state (older cafe)`, next: "cafe daemon status" });
 
   return { ok: checks.every((c) => c.level !== "fail"), checks };
+}
+
+/**
+ * #267: the closing line must agree with the details. `ok` only means "no failures"; a warn is
+ * still something to look at, so "all checks passed" is printed only when every check is ok.
+ */
+export function doctorSummary(checks: Array<{ level: string }>): string {
+  const fails = checks.filter((c) => c.level === "fail").length;
+  const warns = checks.filter((c) => c.level === "warn").length;
+  const n = (k: number, word: string) => `${k} ${word}${k === 1 ? "" : "s"}`;
+  if (fails) return warns ? `${n(fails, "failure")}, ${n(warns, "warning")}` : n(fails, "failure");
+  return warns ? `${n(warns, "warning")}, no failures` : "all checks passed";
 }
