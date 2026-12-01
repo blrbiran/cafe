@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import type { AgentRecord } from "@cafe/protocol";
 import { groupAgents } from "../packages/web/src/agents.ts";
 import { memberLabel } from "../packages/web/src/display.ts";
-import { whoAddress } from "../packages/web/src/outcome.ts";
+import { askerOf, partyLabel, whoAddress } from "../packages/web/src/outcome.ts";
+import { dictFor } from "../packages/web/src/i18n.ts";
 
 // #126: Agents listed every team member flat, so a 4-person team looked like four unrelated agents.
 // A team's members are one row; the details stay one click away.
@@ -45,5 +46,26 @@ describe("participant labels (#126)", () => {
     expect(whoAddress("a2", { a2: plain })).toBe("billing@desk");
     const meta = { replies: [{ agentId: "missing", address: "x@solo", text: "hi", at: 5 }], declines: [] } as never;
     expect(whoAddress("missing", {}, meta)).toBe("x@solo");
+  });
+});
+
+// #126 (remaining): the Thread detail printed raw `from.address` / `reply.address` in several
+// places (participants, sub-Thread replies, clarifications, linked results, "received from"), so a
+// roster member still showed as `dev#1@host`. Every party goes through one label.
+describe("party labels in a Thread (#126)", () => {
+  const member = agent({ agentId: "m1", name: "dev", address: "dev#1@U-V6DYPJ6V-0002", duty: "developer", member: "dev", team: "teamlab", teamChannel: "lab" });
+  it("labels a member by id or by its address, never with #n@host", () => {
+    expect(partyLabel({ id: "m1", address: "dev#1@U-V6DYPJ6V-0002" }, { m1: member })).toBe("developer · teamlab");
+    expect(partyLabel({ address: "dev#1@U-V6DYPJ6V-0002" }, { m1: member })).toBe("developer · teamlab");
+  });
+  it("keeps an unknown party's address, without the instance number", () => {
+    expect(partyLabel({ address: "discord:bob@root" }, {})).toBe("discord:bob@root");
+    expect(partyLabel({ address: "dev#1@U-V6DYPJ6V-0002" }, {})).toBe("dev@U-V6DYPJ6V-0002");
+    const meta = { replies: [{ agentId: "gone", address: "dev#2@solo", text: "hi", at: 5 }], declines: [] } as never;
+    expect(whoAddress("gone", {}, meta)).toBe("dev@solo");
+  });
+  it("names a relaying member by its label", () => {
+    const asker = askerOf(dictFor("en"), { from: { address: "x@h" }, origin: "agent", via: { address: "dev#1@U-V6DYPJ6V-0002" } }, false, { m1: member });
+    expect(asker.who).toBe("developer · teamlab");
   });
 });

@@ -3,7 +3,7 @@ import { orderReplyView, type AgentRecord, type Attachment, type Order, type Rou
 import { api, ApiError, token } from "../api.ts";
 import { ago, useT, type Dict } from "../i18n.ts";
 import { useNow } from "../format.ts";
-import { askerOf, whoAddress, whoName, whyText } from "../outcome.ts";
+import { askerOf, partyLabel, whoAddress, whoName, whyText } from "../outcome.ts";
 import { hashFor } from "../route.ts";
 import { isActive, loadOlderEvents, useStore } from "../store.ts";
 import { Disclosure, KindTag, Pill, type Tone } from "../ui/bits.tsx";
@@ -228,7 +228,8 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
   // The tone does not depend on the clock; the text ticks on its own in <OutcomeText>.
   const lastTone = last ? turnOutcome(t, last, threadActive, agents, meta, now).tone : undefined;
   const lastOutcome = last ? <OutcomeText turn={last} active={threadActive} agents={agents} meta={meta} /> : undefined;
-  const participants = [...new Set([meta.from.address, ...turns.flatMap((turn) => turn.replies.map((r) => whoAddress(r.agentId, agents, meta)))])];
+  // #126: one label per party (a roster member reads `duty · team`); the raw address is never shown.
+  const participants = [...new Set([askerOf(t, meta, false, agents).who, ...turns.flatMap((turn) => turn.replies.map((r) => whoAddress(r.agentId, agents, meta)))])];
   const routerText = last?.decision ? (t.router[last.decision.router] ?? last.decision.router) : "—";
 
   const stop = async (orderId: string) => {
@@ -254,7 +255,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
           </div>
           <div>
             <div className="cap">{t.ctxPeople}</div>
-            <div className="truncate text-fg-strong">{participants.map((p) => p.replace(/@.*$/, "")).join(" · ")}</div>
+            <div className="truncate text-fg-strong">{participants.join(" · ")}</div>
           </div>
           <div>
             <div className="cap">{t.ctxTurns}</div>
@@ -291,7 +292,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
         const active = threadActive && turn === last;
         const o = turnOutcome(t, turn, active, agents, meta, now);
         const isFirst = i === 0;
-        const asker = askerOf(t, turn.order ?? meta, !isFirst);
+        const asker = askerOf(t, turn.order ?? meta, !isFirst, agents);
         const why = whyText(t, turn.decision, agents, meta);
         const targets = turn.decision?.targets ?? [];
         return (
@@ -508,7 +509,7 @@ function LinkedTasks({ children, meta, agents }: { children: ThreadMeta[]; meta:
           </a>
           {child.replies.map((reply) => (
             <p key={`${reply.agentId}-${reply.at}`} className="text-sm text-muted">
-              {reply.source === "operator" ? t.operatorOverride(reply.address ?? whoAddress(reply.agentId, agents, child)) : reply.address ?? whoAddress(reply.agentId, agents, child)} · {reply.text}
+              {reply.source === "operator" ? t.operatorOverride(partyLabel({ id: reply.agentId, address: reply.address ?? whoAddress(reply.agentId, agents, child) }, agents, child)) : partyLabel({ id: reply.agentId, address: reply.address ?? whoAddress(reply.agentId, agents, child) }, agents, child)} · {reply.text}
             </p>
           ))}
         </div>
@@ -519,6 +520,7 @@ function LinkedTasks({ children, meta, agents }: { children: ThreadMeta[]; meta:
 
 function Clarification({ parent, child }: { parent: string; child: ThreadMeta }) {
   const t = useT();
+  const agents = useStore((s) => s.agents);
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const [accepted, setAccepted] = useState(false);
@@ -534,7 +536,7 @@ function Clarification({ parent, child }: { parent: string; child: ThreadMeta })
   const id = `clarification-${child.threadId}`;
   return (
     <article className="well flex flex-col gap-2 px-3.5 py-2.5">
-      <div role="status" className="text-sm font-medium">{status} · {child.from.address}</div>
+      <div role="status" className="text-sm font-medium">{status} · {partyLabel(child.from, agents, child)}</div>
       <div className="prose-text">{question.question}</div>
       {!submitted && !expired && (
         <form className="flex flex-col gap-2" onSubmit={(event) => {
@@ -564,7 +566,7 @@ function Replies({ turn, active, meta }: { turn: Turn; active: boolean; meta: Th
   const items = [
     ...turn.replies.map((r) => ({ key: `r-${r.at}-${r.agentId}`, who: r.agentId, at: r.at, tone: (r.late ? "info" : r.source === "operator" ? "warn" : r.final ? "ok" : "info") as Tone, kind: r.report ? t.resultReport : r.late ? t.kLateAnswer : r.source === "operator" ? t.operatorOverrideLabel : r.final ? t.kAnswer : t.kPartial, text: r.text, md: true, attachments: r.attachments })),
     // #194: a linked child's conclusion, marked as a system note rather than a reply.
-    ...turn.linked.map((l) => ({ key: `sub-${l.at}-${l.childThreadId}`, who: l.lastReply?.agentId ?? "", at: l.at, tone: (l.status === "failed" ? "warn" : "info") as Tone, kind: t.subthreadClosed, text: `${l.summary}${l.lastReply ? `\n\n${l.lastReply.address ?? l.lastReply.agentId}: ${l.lastReply.text}` : ""}`, md: false, attachments: undefined as Attachment[] | undefined })),
+    ...turn.linked.map((l) => ({ key: `sub-${l.at}-${l.childThreadId}`, who: l.lastReply?.agentId ?? "", at: l.at, tone: (l.status === "failed" ? "warn" : "info") as Tone, kind: t.subthreadClosed, text: `${l.summary}${l.lastReply ? `\n\n${partyLabel({ id: l.lastReply.agentId, address: l.lastReply.address ?? l.lastReply.agentId }, agents, meta)}: ${l.lastReply.text}` : ""}`, md: false, attachments: undefined as Attachment[] | undefined })),
     ...turn.declines.map((d) => ({ key: `d-${d.at}-${d.agentId}`, who: d.agentId, at: d.at, tone: "warn" as Tone, kind: t.kDecline, text: d.reason, md: false, attachments: undefined as Attachment[] | undefined })),
     ...turn.skips.map((d) => ({ key: `s-${d.at}-${d.agentId}`, who: d.agentId, at: d.at, tone: "info" as Tone, kind: t.kSkipped, text: d.reason, md: false, attachments: undefined as Attachment[] | undefined })),
   ].sort((a, b) => a.at - b.at);
@@ -684,7 +686,7 @@ function DeliveryLog({ events, meta }: { events: ThreadEnvelope[]; meta: ThreadM
           ev.order.turn > 1
             ? t.stepFollowUp(ev.order.turn)
             : agents[ev.order.from.id] || ev.order.depth > 0
-              ? t.stepReceivedFrom(ev.order.from.address)
+              ? t.stepReceivedFrom(partyLabel(ev.order.from, agents))
               : t.stepReceived;
         break;
       case "order.routed": {

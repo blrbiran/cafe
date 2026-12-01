@@ -57,24 +57,42 @@ export function whoAddress(id: string, agents: Record<string, AgentRecord>, meta
     if (member) return member;
     return known.address;
   }
-  return meta?.replies.find((r) => r.agentId === id)?.address ?? (meta?.followupOutcome?.answer.agentId === id ? meta.followupOutcome.answer.address : undefined) ?? meta?.declines.find((d) => d.agentId === id)?.address ?? id.slice(-6);
+  const recorded = meta?.replies.find((r) => r.agentId === id)?.address ?? (meta?.followupOutcome?.answer.agentId === id ? meta.followupOutcome.answer.address : undefined) ?? meta?.declines.find((d) => d.agentId === id)?.address;
+  return recorded ? withoutOrdinal(recorded) : id.slice(-6);
+}
+
+/** #126: an Agent no longer in the registry keeps its name and Host, without the `#n` instance. */
+function withoutOrdinal(address: string): string {
+  return address.replace(/#\d+@/, "@");
+}
+
+/**
+ * #126: the one label for any party in a Thread (asker, relay, replier, clarification asker): the
+ * Agent's label when the id or the address is a known Agent (a roster member reads `duty · team`),
+ * else the address as recorded. Raw addresses belong in a tooltip, not in the text.
+ */
+export function partyLabel(party: { id?: string; address: string }, agents: Record<string, AgentRecord>, meta?: ThreadMeta): string {
+  if (party.id && agents[party.id]) return whoAddress(party.id, agents, meta);
+  const byAddress = Object.values(agents).find((a) => a.address === party.address);
+  return byAddress ? whoAddress(byAddress.agentId, agents, meta) : withoutOrdinal(party.address);
 }
 
 /**
  * Who asked, in plain words: "you" for this web UI, or the relaying Agent's
- * address when an Agent asked on the person's behalf.
+ * label when an Agent asked on the person's behalf.
  */
 export function askerOf(
   t: Dict,
-  source: { from: { address: string }; origin?: "human" | "agent"; via?: { address: string }; provenanceVerified?: boolean },
+  source: { from: { address: string; id?: string }; origin?: "human" | "agent"; via?: { address: string; id?: string }; provenanceVerified?: boolean },
   followUp = false,
+  agents: Record<string, AgentRecord> = {},
 ): { who: string; verb: string } {
   if (source.origin === "agent") return {
-    who: source.via?.address ?? source.from.address,
+    who: partyLabel(source.via ?? source.from, agents),
     verb: source.provenanceVerified === true ? t.relayedVerb : t.unverifiedRelayedVerb,
   };
   if (source.from.address.startsWith("web@")) return { who: t.you, verb: followUp ? t.followUpLabel : t.askedVerb };
-  return { who: source.from.address, verb: followUp ? t.followUpLabel : t.askedVerb };
+  return { who: partyLabel(source.from, agents), verb: followUp ? t.followUpLabel : t.askedVerb };
 }
 
 /**

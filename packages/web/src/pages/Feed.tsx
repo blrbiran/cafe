@@ -3,7 +3,7 @@ import { isOrchestratorDuty, threadParticipants, type ThreadMeta } from "@cafe/p
 import { api } from "../api.ts";
 import { ago, useT } from "../i18n.ts";
 import { cardTime, useNow } from "../format.ts";
-import { bucketOf, outcome, askerOf, followupAnswer, followupPreviewText, followupSearchPreview, whoAddress, whyText } from "../outcome.ts";
+import { bucketOf, outcome, askerOf, followupAnswer, followupPreviewText, followupSearchPreview, partyLabel, whoAddress, whyText } from "../outcome.ts";
 import { agentAddress, agentLabel, memberLabel } from "../display.ts";
 import { navigate, type Filter } from "../route.ts";
 import { closeComposer, ensureLive, loadOlder, loadOlderParticipant, openComposer, SEARCH_LIMIT, setChannel, setSearch, useStore, type SearchResult } from "../store.ts";
@@ -167,7 +167,7 @@ function SearchResults({ filter }: { filter: Filter }) {
         const o = outcome(t, meta, agents, undefined, now);
         const historical = followupAnswer(meta);
         const showHistorical = followupSearchPreview(meta, hits);
-        const ask = askerOf(t, meta);
+        const ask = askerOf(t, meta, false, agents);
         const open = () => navigate({ page: "thread", threadId: meta.threadId, from: filter, channel });
         return (
           <article key={meta.threadId} className="card flex flex-col gap-2.5 px-4.5 py-4">
@@ -256,7 +256,7 @@ function ThreadCardImpl({ meta, filter }: { meta: ThreadMeta; filter: Filter }) 
   }, [bucket, meta.threadId]);
   const why = bucket === "active" ? whyText(t, live, agents, meta) : undefined;
   const first = meta.replies[0];
-  const ask = askerOf(t, meta);
+  const ask = askerOf(t, meta, false, agents);
   const started = live?.startedAt ?? meta.turnStartedAt ?? (meta.turns <= 1 ? meta.createdAt : undefined);
   const end = bucket === "answered" && !historical ? (first?.at ?? meta.closedAt) : undefined;
   const timing =
@@ -294,7 +294,7 @@ function ThreadCardImpl({ meta, filter }: { meta: ThreadMeta; filter: Filter }) 
         ? meta.declines.map((d) => `${whoAddress(d.agentId, agents, meta)}：${d.reason}`).join(" · ")
         : undefined;
   const previewAgentId = historical?.agentId ?? first?.agentId;
-  const previewAddress = historical?.address ?? (previewAgentId ? whoAddress(previewAgentId, agents, meta) : "");
+  const previewAddress = historical?.address ? partyLabel({ id: historical.agentId, address: historical.address }, agents, meta) : (previewAgentId ? whoAddress(previewAgentId, agents, meta) : "");
   const previewSource = historical?.source ?? first?.source;
 
   return (
