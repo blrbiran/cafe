@@ -1008,3 +1008,83 @@ describe("delegation continuation (#120/#197 rev.4)", () => {
     }
   }, 40_000);
 });
+
+// v4-22 (r48 live run B): an Agent asked a front door, which delegated, closed, and reported later.
+// The asking session had stopped listening when its Order closed, so the report never reached it.
+describe("a report reaches the Agent that asked (v4-22)", () => {
+  async function reporter(root: Awaited<ReturnType<typeof setup>>["root"], opts: { holdFollowups?: boolean } = {}) {
+    const { CafeClient } = await import("@cafe/protocol/client");
+    const { teamResumeStore } = await import("@cafe/pi-extension");
+    const { TeamSpec } = await import("@cafe/protocol");
+    root.daemon.publishRoster(root.home, TeamSpec.parse({ name: "lab", channel: "lab", members: [{ name: "orch", duty: "orchestrator", channels: ["lab"] }] }));
+    const me = identity("orch", { team: "lab", teamChannel: "lab", member: "orch", duty: "orchestrator", channels: ["lab"], mode: "headless" });
+    const held: Array<{ reply: (t: string, f?: boolean) => Promise<void> }> = [];
+    const client = new CafeClient({ daemon: root.addr, resumeStore: teamResumeStore(me) });
+    cleanup.push(() => client.close());
+    client.onOrder((h) => void h.ack().then(() => {
+      h.markDispatched?.();
+      if (opts.holdFollowups && held.length === 0 && h.order.turn && h.order.turn > 1) { held.push(h); return; }
+      return h.reply("delegated; I will report when it is done", true);
+    }).catch(() => {}));
+    await client.connect(me);
+    return { client, held };
+  }
+  /** cafe_ask names the Thread in its text; the asked Order is that Thread's current Order. */
+  const idsOf = async (root: Awaited<ReturnType<typeof setup>>["root"], out: any) => {
+    const threadId = /threadId "?([0-9A-Z]{26})/.exec(JSON.stringify(out.content))?.[1];
+    if (!threadId) throw new Error(`no threadId in ${JSON.stringify(out.content)}`);
+    await waitFor(() => root.daemon.thread(threadId) !== undefined);
+    return { threadId, orderId: root.daemon.thread(threadId)!.meta.orderId };
+  };
+  const reportWakes = (pi: ReturnType<typeof fakePi>) => pi.sent.filter((s) => s.message.customType === "cafe-reply" && s.message.details?.event === "order.reported");
+
+  it("wakes once for the first report after the asked Order closed; a later one is shown without a wake", async () => {
+    const { pi, root } = await setup();
+    const orch = await reporter(root);
+    const asked = await idsOf(root, await pi.tools.get("cafe_ask").execute("a1", { body: "check the failed run", to: "orch", channel: "lab" }));
+    await waitFor(() => root.daemon.thread(asked.threadId)?.meta.status === "done");
+    await orch.client.report({ threadId: asked.threadId, orderId: asked.orderId, text: "rev says OK to merge" });
+    await waitFor(() => reportWakes(pi).length === 1);
+    expect(reportWakes(pi)[0]!.options.triggerTurn).toBe(true);
+    expect(String(reportWakes(pi)[0]!.message.content)).toContain("rev says OK to merge");
+    expect(String(reportWakes(pi)[0]!.message.content)).toMatch(/Report from orch#1@root on your earlier request/);
+    await orch.client.report({ threadId: asked.threadId, orderId: asked.orderId, text: "correction: one nit left" });
+    await waitFor(() => reportWakes(pi).length === 2);
+    expect(reportWakes(pi)[1]!.options.triggerTurn).toBe(false);
+  });
+
+  it("keeps a report for an earlier Order when a follow-up is open in the same Thread", async () => {
+    const { pi, root } = await setup();
+    const orch = await reporter(root, { holdFollowups: true });
+    const asked = await idsOf(root, await pi.tools.get("cafe_ask").execute("a2", { body: "check the failed run", to: "orch", channel: "lab" }));
+    await waitFor(() => root.daemon.thread(asked.threadId)?.meta.status === "done");
+    await pi.tools.get("cafe_ask").execute("a3", { body: "and the other one?", threadId: asked.threadId });
+    await waitFor(() => orch.held.length === 1);
+    await orch.client.report({ threadId: asked.threadId, orderId: asked.orderId, text: "first result" });
+    await waitFor(() => reportWakes(pi).length === 1);
+    expect(String(reportWakes(pi)[0]!.message.content)).toContain("first result");
+    await orch.held[0]!.reply("second answer", true);
+  });
+
+  it("remembers an Order asked in wait mode", async () => {
+    const { pi, root } = await setup();
+    const orch = await reporter(root);
+    const out = await pi.tools.get("cafe_ask").execute("a4", { body: "check the failed run", to: "orch", channel: "lab", wait: true });
+    const { threadId, orderId } = await idsOf(root, out);
+    await orch.client.report({ threadId, orderId, text: "waited result" });
+    await waitFor(() => reportWakes(pi).length === 1);
+  });
+
+  it("catches up on a report sent while the asker was disconnected", async () => {
+    const { pi, root } = await setup();
+    const orch = await reporter(root);
+    const asked = await idsOf(root, await pi.tools.get("cafe_ask").execute("a5", { body: "check the failed run", to: "orch", channel: "lab" }));
+    await waitFor(() => root.daemon.thread(asked.threadId)?.meta.status === "done");
+    const sender = root.daemon.registry.all().find((r) => r.name === "widgets")!;
+    root.daemon.kick(sender.agentId);
+    await waitFor(() => !root.daemon.registry.get(sender.agentId));
+    await orch.client.report({ threadId: asked.threadId, orderId: asked.orderId, text: "sent while you were away" });
+    await waitFor(() => reportWakes(pi).length === 1, 15_000);
+    expect(String(reportWakes(pi)[0]!.message.content)).toContain("sent while you were away");
+  }, 30_000);
+});

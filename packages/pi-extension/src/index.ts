@@ -201,6 +201,9 @@ export function describeThreadEvent(env: ThreadEnvelope, addr: (id: string) => s
     }
     case "order.declined":
       return `☕ ${addr(ev.agentId)} declined (threadId ${env.threadId}): ${ev.reason}`;
+    case "order.reported":
+      // v4-22: a result that arrived after the Order this session asked had closed.
+      return `☕ Report from ${addr(ev.agentId)} on your earlier request (Order ${env.orderId}, threadId ${env.threadId}):\n\n${ev.text}`;
     case "order.closed":
       return `☕ Order ${env.orderId} closed: ${ev.status}. To follow up with whoever answered, call cafe_ask with threadId "${env.threadId}".`;
     default:
@@ -344,6 +347,19 @@ export default function cafe(pi: ExtensionAPI) {
     timer?: ReturnType<typeof setTimeout>;
   };
   const asked = new Map<string, Asked>();
+  /**
+   * v4-22: Orders this session asked that closed `done`, keyed by orderId (a follow-up in the same
+   * Thread must not shadow an earlier Order). A front door that delegated reports later with
+   * `order.reported`; the first report per Order wakes, later ones are shown only.
+   */
+  const awaitingReports = new Map<string, { threadId: string; closedAt: number; woke: boolean; seen: Set<string> }>();
+  const AWAITING_REPORTS_MAX = 64;
+  const AWAITING_REPORT_TTL_MS = 24 * 60 * 60 * 1000;
+  const pruneAwaitingReports = () => {
+    const cutoff = Date.now() - AWAITING_REPORT_TTL_MS;
+    for (const [orderId, entry] of awaitingReports) if (entry.closedAt < cutoff) awaitingReports.delete(orderId);
+    while (awaitingReports.size > AWAITING_REPORTS_MAX) awaitingReports.delete(awaitingReports.keys().next().value!);
+  };
   /** orderIds already queued or served, so a redelivery after a reconnect is not run twice. */
   const known = new Set<string>();
   /** Events that arrive before order/create returns (the daemon fans out during creation). */
@@ -423,7 +439,35 @@ export default function cafe(pi: ExtensionAPI) {
     );
   }
 
+  /** v4-22: show a report on an Order this session asked; true when the event was handled. */
+  function onReport(env: ThreadEnvelope): boolean {
+    pruneAwaitingReports();
+    const entry = awaitingReports.get(env.orderId);
+    if (!entry || entry.threadId !== env.threadId) return false;
+    if (entry.seen.has(env.eventId)) return true;
+    entry.seen.add(env.eventId);
+    const full = describeThreadEvent(env, addrOf);
+    if (!full) return true;
+    const content = clipForContext(full, CONTEXT_BUDGET.answer, resultPointer(env.threadId, env.orderId));
+    pi.sendMessage(
+      { customType: "cafe-reply", content, display: true, details: { threadId: env.threadId, orderId: env.orderId, event: "order.reported", tier: "answer", ...(content !== full ? { fullText: full } : {}) } },
+      { triggerTurn: !entry.woke, deliverAs: "followUp" },
+    );
+    entry.woke = true;
+    return true;
+  }
+
   function onThreadEvent(env: ThreadEnvelope): void {
+    // v4-22: a report runs first — before the delegation branch, the `asked` lookup (a follow-up may
+    // hold the Thread's newer Order) and the `early` buffer (where it used to vanish).
+    if (env.event.type === "order.reported" && onReport(env)) return;
+    // v4-22: remember a `done` close of an Order this session asked, whichever path it is on (plain,
+    // wait mode, collect, or a delegated child), so a later report can reach this session.
+    if (env.event.type === "order.closed" && env.event.status === "done" &&
+      (asked.get(env.threadId)?.orderId === env.orderId || delegations.has(env.threadId)) && !awaitingReports.has(env.orderId)) {
+      awaitingReports.set(env.orderId, { threadId: env.threadId, closedAt: Date.now(), woke: false, seen: new Set() });
+      pruneAwaitingReports();
+    }
     // #120/#197 rev.4: a delegated child's close wakes this session once, with the exact parent IDs,
     // so the front door can run the next step (or report) against the now-closed parent Order. Only
     // `order.closed` wakes — an accepted final can precede close and would double-fire.
@@ -752,6 +796,12 @@ export default function cafe(pi: ExtensionAPI) {
       c.onConnect((rec) => {
         setUiStatus(rec ? `☕ ${rec.address}` : "☕ cafe");
         void refreshRegistry(c);
+        // v4-22: a new connection has no subscriptions; catch up (and re-subscribe) for reports.
+        for (const [orderId, entry] of awaitingReports) {
+          void c.resumeOrderResults(entry.threadId, orderId).then((events) => {
+            for (const event of events) if (event.event.type === "order.reported") onThreadEvent(event);
+          }).catch(() => {});
+        }
         for (const [threadId, entry] of asked) {
           if (!entry.collected) continue;
           void c.resumeOrderResults(threadId, entry.orderId).then((events) => {
