@@ -1,6 +1,25 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
 import type { Router } from "@cafe/daemon";
+import { createConnection, createServer, type AddressInfo, type Socket } from "node:net";
+
+/** A stable local address in front of a Root that may restart on another port. */
+function tcpFront() {
+  const sockets = new Set<Socket>();
+  const front = {
+    target: undefined as number | undefined,
+    port: undefined as unknown as Promise<number>,
+    close: () => new Promise<void>((r) => { for (const s of sockets) s.destroy(); server.close(() => r()); }),
+  };
+  const server = createServer((inbound) => {
+    if (front.target === undefined) return void inbound.destroy();
+    const outbound = createConnection({ host: "127.0.0.1", port: front.target });
+    for (const s of [inbound, outbound]) { sockets.add(s); s.on("close", () => sockets.delete(s)); s.on("error", () => { inbound.destroy(); outbound.destroy(); }); }
+    inbound.pipe(outbound).pipe(inbound);
+  });
+  front.port = new Promise((r) => server.listen(0, "127.0.0.1", () => r((server.address() as AddressInfo).port)));
+  return front;
+}
 
 const cleanup: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -186,13 +205,21 @@ describe("root + child daemon", () => {
   });
 
   it("delivers locally while the root is down and reconnects afterwards", async () => {
+    // The child knows the Root by one address that survives the restart. Re-binding the Root's own
+    // port raced with parallel workers (another test could take the freed port), so the test owns a
+    // TCP front that forwards to whichever Root is up.
+    const front = tcpFront();
+    cleanup.push(front.close);
     const root = await startDaemon("root", { mode: "root" });
-    const port = root.server.port;
-    const child = await startDaemon("pc1", { config: { root: root.addr } });
+    front.target = root.server.port;
+    const child = await startDaemon("pc1", { config: { root: `127.0.0.1:${await front.port}` } });
     cleanup.push(child.stop);
     await waitFor(() => child.daemon.rootOnline);
     const b = await barista(child.addr, identity("solo", { tags: ["offline"] }));
     cleanup.push(() => b.client.close());
+    // The child learns its own Barista through the Root's replication; wait for it before the Root goes.
+    await waitFor(() => child.daemon.registry.get(b.rec.agentId) !== undefined);
+    front.target = undefined;
     await root.stop();
     await waitFor(() => !child.daemon.rootOnline);
 
@@ -202,9 +229,10 @@ describe("root + child daemon", () => {
     const events = await untilClosed(c, res.threadId, res.orderId);
     expect(events.find((e) => e.event.type === "order.replied")).toBeTruthy();
 
-    // Root comes back on the same port: the child reconnects and re-syncs its agents.
-    const root2 = await startDaemon("root", { mode: "root", port });
+    // Root comes back at the same address: the child reconnects and re-syncs its agents.
+    const root2 = await startDaemon("root", { mode: "root" });
     cleanup.push(root2.stop);
+    front.target = root2.server.port;
     await waitFor(() => child.daemon.rootOnline, 5000);
     await waitFor(() => root2.daemon.registry.get(b.rec.agentId) !== undefined);
   });
