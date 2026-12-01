@@ -1080,6 +1080,8 @@ export const Methods = {
   agentStatus: "agent/status",
   agentsList: "agents/list",
   /** A→D: the external session (Codex thread, Claude session) a bridged Barista uses for a cafe Thread. */
+  /** #276: a client's liveness check after a quiet spell; any answer proves the link. */
+  ping: "cafe/ping",
   agentSessionGet: "agent/session/get",
   agentSessionSet: "agent/session/set",
   /** Root → owning Daemon: change an Agent's display name (Address stays stable). */

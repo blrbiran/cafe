@@ -383,7 +383,32 @@ export class CafeClient {
         for (const fn of this.digestListeners) fn(digest);
       });
       peer.on(Methods.teamRoster, ({ update }: { update: TeamRosterUpdate }) => this.onRosterUpdate(update));
-      ws.addEventListener("message", (e) => void peer.receive(String(e.data)));
+      // #276 (v4-18): the Daemon closes a socket that stops answering pings, but a client whose own
+      // side is half-open (a laptop that slept through the close) never hears it: the global
+      // WebSocket cannot see pings, and an idle client never writes. After a quiet spell it asks the
+      // Daemon anything — every Daemon answers, even an older one (`unknown_method`) — and treats
+      // silence as a dead link, which runs the ordinary reconnect.
+      let lastInbound = Date.now();
+      ws.addEventListener("message", (e) => {
+        lastInbound = Date.now();
+        void peer.receive(String(e.data));
+      });
+      const quietMs = (typeof process !== "undefined" && Number(process.env?.CAFE_CLIENT_KEEPALIVE_MS)) || 45_000;
+      let probing = false;
+      const keepalive = this.opts.reconnect ? setInterval(() => {
+        if (probing || this.ws !== ws || ws.readyState !== 1 || Date.now() - lastInbound < quietMs) return;
+        probing = true;
+        peer.request(Methods.ping, {}, Math.max(1000, Math.min(10_000, quietMs))).then(
+          () => { lastInbound = Date.now(); },
+          (err: RpcError) => {
+            if (err?.code !== "timeout") { lastInbound = Date.now(); return; }
+            this.opts.log?.("cafe daemon stopped answering; reconnecting");
+            try { ws.close(); } catch { /* already closing */ }
+            onGone();
+          },
+        ).finally(() => { probing = false; });
+      }, Math.max(250, Math.min(quietMs, 15_000))) : undefined;
+      (keepalive as { unref?: () => void } | undefined)?.unref?.();
       ws.addEventListener("open", async () => {
         try {
           const hello = await peer.request<{ host?: string; cafeVersion?: string; features?: string[] }>(Methods.initialize, {
@@ -481,6 +506,7 @@ export class CafeClient {
       const onGone = () => {
         if (gone) return;
         gone = true;
+        if (keepalive) clearInterval(keepalive);
         peer.closed();
         if (this.ws !== ws) return;
         this.peer = undefined;

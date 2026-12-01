@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>cafe Web · 隐藏频道 原型（#119，待批准）</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #161a22; --panel2: #1c2230; --line: #262c3a;
+    --text: #e6e9ef; --muted: #9aa4b2; --accent: #6ea8fe; --ok: #46c088; --warn: #e0a838; --danger: #e56767;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.5 -apple-system, "Segoe UI", "PingFang SC", sans-serif; background: var(--bg); color: var(--text); }
+  .note { max-width: 1100px; margin: 0 auto; padding: 16px 22px 4px; color: var(--muted); font-size: 13px; }
+  .note b { color: var(--text); }
+  .wrap { display: grid; grid-template-columns: 232px 1fr; min-height: 640px; max-width: 1100px; margin: 12px auto; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; position: relative; }
+  .side { background: var(--panel); border-right: 1px solid var(--line); padding: 14px 10px; }
+  .brand { font-weight: 600; padding: 6px 10px 14px; color: var(--muted); font-size: 12px; text-transform: uppercase; }
+  .chan { background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; margin: 0 6px 14px; }
+  .chan .label { font-size: 11px; color: var(--muted); margin-bottom: 6px; display: flex; justify-content: space-between; }
+  .chan .label a { color: var(--accent); text-decoration: none; }
+  .chan select { width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; }
+  .nav a { display: flex; justify-content: space-between; padding: 7px 10px; border-radius: 7px; color: var(--text); text-decoration: none; }
+  .nav a.on { background: var(--panel2); }
+  .count { font-size: 11px; color: var(--muted); background: var(--bg); border-radius: 999px; padding: 1px 7px; }
+  main { padding: 18px 22px; }
+  h2 { font-size: 16px; margin: 0 0 12px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; margin-bottom: 8px; }
+  .muted { color: var(--muted); font-size: 12.5px; }
+  /* channel manager panel */
+  .panel { position: absolute; left: 240px; top: 64px; width: 440px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 12px 40px rgba(0,0,0,.45); padding: 14px 16px; }
+  .panel h3 { margin: 0 0 4px; font-size: 15px; }
+  .row { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: center; padding: 9px 0; border-top: 1px solid var(--line); }
+  .row .name { font-weight: 600; }
+  .tag { font-size: 11px; color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 0 7px; margin-left: 6px; font-weight: 400; }
+  .tag.hint { color: var(--warn); border-color: #5a4a22; }
+  .btn { background: var(--panel2); color: var(--text); border: 1px solid var(--line); border-radius: 7px; padding: 4px 10px; font-size: 12.5px; cursor: pointer; }
+  .btn[disabled] { opacity: .45; cursor: not-allowed; }
+  .btn.primary { background: var(--accent); color: #0b1220; border-color: var(--accent); }
+  .sec { margin-top: 12px; font-size: 12px; color: var(--muted); }
+  details summary { cursor: pointer; color: var(--muted); font-size: 12.5px; padding: 8px 0; }
+  /* confirm */
+  .confirm { position: absolute; left: 700px; top: 180px; width: 330px; background: var(--panel2); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; box-shadow: 0 12px 40px rgba(0,0,0,.5); }
+  .confirm p { margin: 6px 0 12px; font-size: 13px; color: var(--muted); }
+  .actions { display: flex; gap: 8px; justify-content: flex-end; }
+  /* phone */
+  .phone { width: 390px; margin: 18px auto 30px; border: 1px solid var(--line); border-radius: 22px; overflow: hidden; background: var(--bg); position: relative; min-height: 700px; }
+  .ptop { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  .chip { background: var(--panel2); border: 1px solid var(--line); border-radius: 999px; padding: 3px 10px; font-size: 13px; }
+  .sheet { position: absolute; left: 0; right: 0; bottom: 0; background: var(--panel); border-top: 1px solid var(--line); border-radius: 16px 16px 0 0; padding: 12px 16px 18px; }
+  .grab { width: 40px; height: 4px; background: var(--line); border-radius: 4px; margin: 0 auto 10px; }
+  .label-h { font-size: 12px; color: var(--muted); text-align: center; margin: 22px 0 6px; }
+  @media (max-width: 1100px) { .panel, .confirm { position: static; width: auto; margin: 12px; } .wrap { grid-template-columns: 1fr; } .side { display: none; } }
+</style>
+</head>
+<body>
+<div class="note">
+  <b>#119 · 在 Web 里隐藏频道（原型，待批准）。</b>
+  与 CLI <code>cafe channel hide|unhide</code> 同一语义：隐藏只是一个标记——不改名、不合并、不删除会话；该频道有新内容、或有团队在用时会自动重新出现；<code>#default</code> 不能隐藏。
+  入口放在侧栏频道选择器旁的「管理」；手机上频道选择器在顶部，点开是底部弹层。
+</div>
+
+<div class="label-h">桌面 · 1440 宽（打开「管理频道」，正在确认隐藏 #teamlba）</div>
+<div class="wrap">
+  <aside class="side">
+    <div class="brand">cafe</div>
+    <div class="chan">
+      <div class="label"><span>频道</span><a href="#">管理</a></div>
+      <select><option>#teamlab</option></select>
+    </div>
+    <nav class="nav">
+      <a class="on" href="#"><span>会话</span><span class="count">3</span></a>
+      <a href="#"><span>团队</span><span class="count">1</span></a>
+      <a href="#"><span>成员</span><span class="count">4</span></a>
+      <a href="#"><span>网络</span><span class="count">2</span></a>
+    </nav>
+  </aside>
+  <main>
+    <h2>#teamlab 的会话</h2>
+    <div class="card">实现 pluralize 并让 rev 审查 <div class="muted">orch · 团队 teamlab · 3 分钟前 · 已完成</div></div>
+    <div class="card">检查 release 脚本 <div class="muted">dev · 团队 teamlab · 1 小时前 · 已完成</div></div>
+  </main>
+
+  <div class="panel">
+    <h3>管理频道</h3>
+    <div class="muted">隐藏只是把频道从这里和各处的频道列表里拿掉。会话都还在；频道里有新消息时会自动重新显示。</div>
+    <div class="row"><div><span class="name">#default</span><span class="tag">默认</span><div class="muted">48 条会话 · 刚刚有活动</div></div><button class="btn" disabled title="默认频道不能隐藏">隐藏</button></div>
+    <div class="row"><div><span class="name">#teamlab</span><span class="tag">团队 teamlab 在用</span><div class="muted">12 条会话 · 3 分钟前</div></div><button class="btn" disabled title="有团队在用的频道不能隐藏；先移除团队">隐藏</button></div>
+    <div class="row"><div><span class="name">#teamlba</span><span class="tag hint">可能是拼写错误：像 #teamlab</span><div class="muted">1 条会话 · 3 天前</div></div><button class="btn">隐藏</button></div>
+    <div class="row"><div><span class="name">#release</span><div class="muted">5 条会话 · 2 天前</div></div><button class="btn">隐藏</button></div>
+    <details open>
+      <summary>已隐藏（1）</summary>
+      <div class="row"><div><span class="name">#nope</span><div class="muted">2 条会话 · 11 月 28 日隐藏</div></div><button class="btn">重新显示</button></div>
+    </details>
+  </div>
+
+  <div class="confirm">
+    <strong>隐藏 #teamlba？</strong>
+    <p>它会从频道列表里消失。里面的 1 条会话不会被删除，可以在「已隐藏」里重新显示；有人再往 #teamlba 发消息时它也会自动回来。</p>
+    <div class="actions"><button class="btn">取消</button><button class="btn primary">隐藏</button></div>
+  </div>
+</div>
+
+<div class="label-h">手机 · 390 宽（顶部频道 → 底部弹层）</div>
+<div class="phone">
+  <div class="ptop"><strong>会话</strong><span class="chip">#teamlab ▾</span></div>
+  <div style="padding: 12px 14px;">
+    <div class="card">实现 pluralize 并让 rev 审查 <div class="muted">orch · 3 分钟前 · 已完成</div></div>
+  </div>
+  <div class="sheet">
+    <div class="grab"></div>
+    <strong>选择频道</strong>
+    <div class="row"><div><span class="name">#default</span><div class="muted">48 条会话</div></div><span class="muted">—</span></div>
+    <div class="row"><div><span class="name">#teamlab</span> ✓<div class="muted">团队 teamlab 在用</div></div><span class="muted">—</span></div>
+    <div class="row"><div><span class="name">#teamlba</span><span class="tag hint">像 #teamlab</span><div class="muted">1 条会话 · 3 天前</div></div><button class="btn">隐藏</button></div>
+    <div class="row"><div><span class="name">#release</span><div class="muted">5 条会话</div></div><button class="btn">隐藏</button></div>
+    <details><summary>已隐藏（1）</summary></details>
+  </div>
+</div>
+</body>
+</html>

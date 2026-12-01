@@ -7,7 +7,7 @@ import { dirname, join, resolve } from "node:path";
 import { ulid } from "ulid";
 import WebSocket from "ws";
 import { pushBounded } from "./bounded.ts";
-import { watchLiveness } from "./liveness.ts";
+import { watchLiveness, type LivenessWatch } from "./liveness.ts";
 import { discoverRoots } from "./discovery.ts";
 import { checkServerIdentity, type PeerCertificate } from "node:tls";
 import { tlsAddressOf } from "./tls/bootstrap.ts";
@@ -223,6 +223,10 @@ export interface Timing {
   linkIdleMs: number;
   /** Daemon↔Daemon sockets: ping this often; two missed pongs close the link (#99, v4-10). */
   linkPingMs: number;
+  /** Agent sockets: ping this often; three missed pongs close the socket (#276, v4-18). */
+  agentPingMs: number;
+  /** After an Order fails `no ack`, the target's socket must answer a ping within this (#276). */
+  agentProbeMs: number;
   /** How often to check the TLS leaf while running: expiry (v4-6 §5 B) and addresses it must name (#91). */
   leafCheckIntervalMs: number;
   /** A refused plaintext link counts as "still trying" (a doctor failure) for this long after its last attempt (#93). */
@@ -535,6 +539,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       linkConnectTimeoutMs: 3000,
       linkIdleMs: 5 * 60_000,
       linkPingMs: Number(process.env.CAFE_LINK_PING_MS) || 30_000,
+      agentPingMs: Number(process.env.CAFE_AGENT_PING_MS) || 15_000,
+      agentProbeMs: Number(process.env.CAFE_AGENT_PROBE_MS) || 5_000,
       leafCheckIntervalMs: 5 * 60_000,
       digestIntervalMs: Number(process.env.CAFE_DIGEST_INTERVAL_MS) || 60_000,
       refusedRecentMs: 10 * 60_000,
@@ -1209,6 +1215,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.bindAgentMethods(peer);
       // Both directions check: an idle accepted link whose peer died looks exactly like a healthy one.
       if (p.kind === "daemon" || p.kind === "peer") this.watchLink(ws);
+      // #276 (v4-18): a frozen or half-open Agent never sends FIN, so without a probe it stays
+      // "online · idle" forever. A dead socket is closed and the ordinary close path runs; there is
+      // no separate "unresponsive" state. Browser (`ui`) sockets are not pinged.
+      if (p.kind === "agent") peer.meta.liveness = this.watchSocket(ws, this.timing.agentPingMs, 3);
       if (p.kind === "daemon") return this.onChildDaemon(peer, p);
       if (p.kind === "peer") {
         peer.meta.host = p.host;
@@ -1275,6 +1285,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private bindAgentMethods(peer: Peer): void {
+    // #276: a quiet client checks the link; answering is the whole job (no events, no state).
+    peer.on(Methods.ping, () => ({}));
     peer.on(Methods.agentRegister, (raw) => {
       if (peer.meta.agentId) throw new RpcError("conflict", "connection is already registered");
       const { resumeAgentId, resumeProof, ...identity } = AgentIdentity.extend({ resumeProof: OwnershipKey.optional() }).parse(raw);
@@ -4694,7 +4706,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private armAck(t: Tracking, agentId: string): void {
     this.clearTimer(t, agentId);
     t.timers.set(agentId, setTimeout(() => {
-      if (!t.order.clarificationRecipient) return this.targetFailed(t, agentId, "no ack");
+      if (!t.order.clarificationRecipient) {
+        // #276: a target that never acknowledged may be frozen. Prove it now rather than leaving
+        // it "online · idle" (and routable) until the next ping round.
+        (this.agents.get(agentId)?.meta.liveness as LivenessWatch | undefined)?.probe(this.timing.agentProbeMs);
+        return this.targetFailed(t, agentId, "no ack");
+      }
       if (t.status !== "open" || t.targets.get(agentId) !== "pending") return;
       const rec = this.registry.get(agentId);
       if (!rec || rec.status === "offline" || !(rec.host === this.host ? this.agents.has(agentId) : this.rootOnline)) {
@@ -6530,10 +6547,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** Ping a Daemon link; two missed pongs kill the socket locally so the close path runs (#99). */
   private linkWatchers = new Set<() => void>();
   private watchLink(ws: WebSocket, onAlive?: () => void): void {
-    const stop = watchLiveness(ws, { intervalMs: this.timing.linkPingMs, onDead: () => ws.terminate(), ...(onAlive ? { onAlive } : {}) });
-    this.linkWatchers.add(stop);
-    ws.once("close", () => this.linkWatchers.delete(stop));
+    this.watchSocket(ws, this.timing.linkPingMs, 2, onAlive);
   }
+
+  private watchSocket(ws: WebSocket, intervalMs: number, misses: number, onAlive?: () => void): LivenessWatch {
+    const watch = watchLiveness(ws, { intervalMs, misses, onDead: () => ws.terminate(), ...(onAlive ? { onAlive } : {}) });
+    this.linkWatchers.add(watch.stop);
+    ws.once("close", () => this.linkWatchers.delete(watch.stop));
+    return watch;
+  }
+
 
   /** Root: the addresses it tells its children about (the same set `cafe root show` prints). */
   private rootAddressesForPeers(): string[] {

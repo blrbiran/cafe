@@ -12,15 +12,31 @@ import type { WebSocket } from "ws";
  * again), a second miss at t=2I calls `onDead`. Any inbound frame counts as proof of life, so a busy
  * socket whose pongs queue behind data is not killed by mistake.
  */
-export function watchLiveness(ws: WebSocket, opts: { intervalMs: number; misses?: number; onDead: () => void; onAlive?: () => void }): () => void {
+export interface LivenessWatch {
+  (): void;
+  /** Stop watching (same as calling the function). */
+  stop(): void;
+  /**
+   * #276: prove the peer is alive now: ping at once and call `onDead` if no frame arrives within
+   * `withinMs`. Used when there is already evidence of trouble (an Order failed `no ack`).
+   */
+  probe(withinMs: number): void;
+  /** The last time any frame or pong arrived (or the watch started). */
+  lastSeenAt(): number;
+}
+
+export function watchLiveness(ws: WebSocket, opts: { intervalMs: number; misses?: number; onDead: () => void; onAlive?: () => void }): LivenessWatch {
   const misses = Math.max(1, opts.misses ?? 2);
   let missed = 0;
   let answered = true;
+  let seenAt = Date.now();
+  let probeTimer: ReturnType<typeof setTimeout> | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
   let stopped = false;
   const markAlive = () => {
     answered = true;
     missed = 0;
+    seenAt = Date.now();
     opts.onAlive?.();
   };
   const tick = () => {
@@ -56,6 +72,8 @@ export function watchLiveness(ws: WebSocket, opts: { intervalMs: number; misses?
     stopped = true;
     if (timer) clearInterval(timer);
     timer = undefined;
+    if (probeTimer) clearTimeout(probeTimer);
+    probeTimer = undefined;
     ws.off?.("pong", onPong);
     ws.off?.("message", onMessage);
     ws.off?.("open", start);
@@ -67,5 +85,23 @@ export function watchLiveness(ws: WebSocket, opts: { intervalMs: number; misses?
   ws.on("close", stop);
   // A socket handed over already open (tests, server-side accepts) starts now.
   if (ws.readyState === ws.OPEN) start();
-  return stop;
+  const probe = (withinMs: number) => {
+    if (stopped || probeTimer || ws.readyState !== ws.OPEN) return;
+    const asked = Date.now();
+    try {
+      ws.ping();
+    } catch {
+      stop();
+      opts.onDead();
+      return;
+    }
+    probeTimer = setTimeout(() => {
+      probeTimer = undefined;
+      if (stopped || seenAt >= asked) return;
+      stop();
+      opts.onDead();
+    }, withinMs);
+    probeTimer.unref?.();
+  };
+  return Object.assign(() => stop(), { stop, probe, lastSeenAt: () => seenAt });
 }
