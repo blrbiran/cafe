@@ -272,6 +272,27 @@ const MAX_META_DECLINES = 50;
 const MAX_META_ATTACHMENTS = 50;
 /** Backfill reads a little before the outage began, for clock skew between Hosts (#31). */
 const BACKFILL_SKEW_MS = 10 * 60_000;
+
+/**
+ * #261: events that change what an observer can see. `order.heartbeat` (and any other lease-only
+ * event) is deliberately absent: it renews liveness, not content, so it must not re-enter a digest.
+ */
+const CONTENT_ACTIVITY_EVENTS = new Set<string>([
+  "order.created",
+  "order.replaced",
+  "order.delivered",
+  "order.acked",
+  "order.replied",
+  "order.overridden",
+  "order.final-accepted",
+  "order.declined",
+  "order.failed",
+  "order.reported",
+  "order.cancelled",
+  "order.closed",
+  "subthread.closed",
+  "order.routed",
+]);
 /** Events per threadBackfill request, so a long outage is not one huge frame. */
 const BACKFILL_BATCH = 500;
 /** In-memory caches are bounded so a long-running Daemon does not grow with history (#31). */
@@ -1762,7 +1783,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // A child that just took over starts from the takeover moment instead of replaying what the
       // Root already covered. Its existing cursors are moved forward in setRootOnline(false).
       const since = this.digestSince.get(channel) ?? this.digestTakeoverAt ?? 0;
-      const changed = this.store.listThreadsInByActivity(channel, { after: since, limit: 200 });
+      // #261: content activity, not raw activity — a heartbeat must not re-open a Thread.
+      const changed = this.store.listThreadsInByActivity(channel, { after: since, limit: 200, content: true });
       if (!changed.length) continue;
       // #132: with a forward `after` cursor and newest-first order, the overflow is the *oldest*
       // Threads, which a forward-only cursor can never reach again. When there are more than 20
@@ -1814,7 +1836,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // stops a restart from replaying stored activity to a new observer (v4-11 review).
       // #132: after an overflow batch, advance only past its newest member (the max lastActivityAt of
 // the oldest-20 batch). The newer overflow follows next interval.
-      const batchAt = Math.max(...visible.map((m) => m.lastActivityAt ?? 0));
+      const batchAt = Math.max(...visible.map((m) => m.contentActivityAt ?? m.lastActivityAt ?? 0));
       this.digestSince.set(channel, overflow ? batchAt : now);
       moved = true;
     }
@@ -5710,6 +5732,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     this.metas.set(env.threadId, meta);
     meta.lastActivityAt = env.at;
+    // #261: a heartbeat (and anything else that only renews a lease) keeps `lastActivityAt` moving so
+    // list ordering and card time stay truthful, but it must not count as a content change. The
+    // observer digest pages on `contentActivityAt`, so an unchanged working Thread appears once.
+    if (CONTENT_ACTIVITY_EVENTS.has(ev.type)) meta.contentActivityAt = env.at;
     this.evictCaches();
     const addr = (id: string) => this.registry.get(id)?.address;
     type TargetState = "pending" | "acked" | "replied" | "declined" | "failed" | "skipped" | "overridden";

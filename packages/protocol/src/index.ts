@@ -768,6 +768,13 @@ export const ThreadMeta = z.object({
   reason: z.string().optional(),
   router: z.enum(["explicit", "followup", "llm", "rules"]).optional(),
   lastActivityAt: z.number().optional(),
+  /**
+   * #261: when the Thread's *content* last changed (created, delivered, acked, replied, declined,
+   * closed, reported). `lastActivityAt` moves on any event including a heartbeat; the observer
+   * digest uses this one, so a working Order that only renews its lease does not re-enter every
+   * digest. Absent on Threads written before this field existed (it falls back to lastActivityAt).
+   */
+  contentActivityAt: z.number().optional(),
   /** Final replies of the latest Order (text truncated), for list views. */
   replies: z.array(z.object({ agentId: z.string(), address: z.string().optional(), text: z.string(), at: z.number(), source: z.enum(["agent", "operator"]).optional() })).default([]),
   /** Declines of the latest Order. */

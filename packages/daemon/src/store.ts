@@ -284,6 +284,14 @@ export class Store {
       this.db.exec("ALTER TABLE threads ADD COLUMN parent_order_id TEXT");
       this.db.exec("UPDATE threads SET parent_order_id = json_extract(meta, '$.parentOrderId')");
     }
+    // #261: the observer digest must not treat a heartbeat as a change. `content_activity` moves only
+    // on events that change what an observer can see; `last_activity` keeps its "any event" meaning
+    // for list ordering and card time. Old rows seed from last_activity (no content column existed).
+    if (!threadCols.has("content_activity")) {
+      this.db.exec("ALTER TABLE threads ADD COLUMN content_activity INTEGER");
+      this.db.exec("UPDATE threads SET content_activity = COALESCE(last_activity, created_at)");
+    }
+    this.db.exec("CREATE INDEX IF NOT EXISTS threads_channel_content_activity ON threads(channel, content_activity DESC)");
     this.db.exec("CREATE INDEX IF NOT EXISTS threads_created_id ON threads(created_at DESC, thread_id DESC)");
     this.db.exec("CREATE INDEX IF NOT EXISTS threads_channel_created_id ON threads(channel, created_at DESC, thread_id DESC)");
     this.db.exec("CREATE INDEX IF NOT EXISTS threads_channel_created ON threads(channel, created_at DESC)");
@@ -1136,8 +1144,8 @@ export class Store {
   putThread(meta: ThreadMeta): number {
     const json = JSON.stringify(meta);
     this.db
-      .prepare("INSERT INTO threads(thread_id, created_at, status, channel, last_activity, parent_thread_id, parent_order_id, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET status=excluded.status, channel=excluded.channel, last_activity=excluded.last_activity, parent_thread_id=excluded.parent_thread_id, parent_order_id=excluded.parent_order_id, meta=excluded.meta")
-      .run(meta.threadId, meta.createdAt, meta.status, meta.channel ?? "default", meta.lastActivityAt ?? meta.createdAt, meta.parentThreadId ?? null, meta.parentOrderId ?? null, json);
+      .prepare("INSERT INTO threads(thread_id, created_at, status, channel, last_activity, content_activity, parent_thread_id, parent_order_id, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET status=excluded.status, channel=excluded.channel, last_activity=excluded.last_activity, content_activity=excluded.content_activity, parent_thread_id=excluded.parent_thread_id, parent_order_id=excluded.parent_order_id, meta=excluded.meta")
+      .run(meta.threadId, meta.createdAt, meta.status, meta.channel ?? "default", meta.lastActivityAt ?? meta.createdAt, meta.contentActivityAt ?? meta.lastActivityAt ?? meta.createdAt, meta.parentThreadId ?? null, meta.parentOrderId ?? null, json);
     // #255: refresh the participant index alongside the row. A caller may already hold a
     // transaction (saveFollowupProjection), so this is one statement, never a nested BEGIN.
     this.writeParticipants(meta.threadId, threadParticipants(meta));
@@ -1303,14 +1311,16 @@ export class Store {
    * cursors (exclusive). This is the observer/digest view: a reply on an old Thread belongs here
    * even when the Thread is far outside the newest-created window.
    */
-  listThreadsInByActivity(channel: string, opts: { after?: number; before?: number; cursor?: { at: number; threadId: string }; limit?: number } = {}): ThreadMeta[] {
+  listThreadsInByActivity(channel: string, opts: { after?: number; before?: number; cursor?: { at: number; threadId: string }; limit?: number; content?: boolean } = {}): ThreadMeta[] {
     const n = Number.isInteger(opts.limit) && (opts.limit ?? 0) > 0 ? Math.min(opts.limit!, 10_000) : 200;
     const after = Number.isFinite(opts.after) && (opts.after ?? 0) > 0 ? opts.after! : 0;
     const before = Number.isFinite(opts.before) ? opts.before! : Number.MAX_SAFE_INTEGER;
     const args = opts.cursor ? [opts.cursor.at, opts.cursor.threadId] : [];
-    const cursorFilter = opts.cursor ? " AND (last_activity, thread_id) < (?, ?)" : "";
+    // #261: the observer digest asks for `content` so a heartbeat cannot re-open a Thread.
+    const col = opts.content ? "content_activity" : "last_activity";
+    const cursorFilter = opts.cursor ? ` AND (${col}, thread_id) < (?, ?)` : "";
     const rows = this.db
-      .prepare(`SELECT meta FROM threads WHERE channel = ? AND last_activity > ? AND last_activity < ?${cursorFilter} ORDER BY last_activity DESC, thread_id DESC LIMIT ?`)
+      .prepare(`SELECT meta FROM threads WHERE channel = ? AND ${col} > ? AND ${col} < ?${cursorFilter} ORDER BY ${col} DESC, thread_id DESC LIMIT ?`)
       .all(channel, after, before, ...args, n) as { meta: string }[];
     return rows.map((r) => threadMeta(r.meta));
   }

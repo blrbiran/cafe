@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stringify } from "yaml";
 import type { ChannelDigest } from "@cafe/protocol";
-import { CafeClient } from "@cafe/protocol/client";
+import { CafeClient, keepAlive } from "@cafe/protocol/client";
 import { runDaemon } from "@cafe/daemon";
 import { FAST, barista, customer, identity, startDaemon, waitFor } from "./helpers.ts";
 
@@ -41,6 +41,40 @@ describe("observer digests and channel history (v4-11)", () => {
     expect(ids).toContain(b.threadId);
     expect(new Set(digests.map((x) => x.digestId)).size).toBe(digests.length);
   });
+
+  // #261: `last_activity` used to advance on every event, and `order.heartbeat` is an event. A
+  // working Order that keeps its lease alive therefore looked "changed" on every interval, so the
+  // same Thread entered every digest — the observer got the same card every minute (log grew at
+  // 0.35 MB/h on the live monitor) and real changes were buried. Lease events must not move the
+  // digest cursor; real content events still must.
+  it("does not re-deliver an unchanged working Thread on every digest (#261)", async () => {
+    const d = await startDaemon("ob-heartbeat", { mode: "root", timing: { ...FAST, graceMs: 60, digestIntervalMs: 150 } });
+    cleanup.push(d.stop);
+    const digests: ChannelDigest[] = [];
+    const watch = await barista(d.addr, identity("watch3", { observer: true, channels: ["team"] }));
+    watch.client.onDigest((x) => digests.push(x));
+    cleanup.push(() => watch.client.close());
+    // A worker that acks and heartbeats forever but never replies: the Order stays `working`.
+    const quiet = new CafeClient({ daemon: d.addr });
+    quiet.onOrder((h) => { void h.ack(); keepAlive(h, FAST.heartbeatIntervalMs); });
+    await quiet.connect(identity("quiet", { channels: ["team"] }));
+    cleanup.push(() => quiet.close());
+    const c = await customer(d.addr);
+    cleanup.push(() => c.close());
+
+    const a = await c.ask({ body: "slow work", to: "quiet", channel: "team", deadlineMs: 60_000 });
+    await waitFor(() => digests.some((x) => x.threads.some((t) => t.threadId === a.threadId)), 8000);
+    // Cross several digest intervals while the worker keeps heartbeating and never answers.
+    await new Promise((r) => setTimeout(r, 150 * 6));
+    const carrying = digests.filter((x) => x.threads.some((t) => t.threadId === a.threadId));
+    expect(carrying.length).toBe(1);
+
+    // A real change (a reply) must still be delivered on a later digest.
+    const answered = await barista(d.addr, identity("answerer", { channels: ["team"] }));
+    cleanup.push(() => answered.client.close());
+    const res = await c.ask({ body: "real", to: "answerer", channel: "team" });
+    await waitFor(() => digests.some((x) => x.threads.some((t) => t.threadId === res.threadId)), 8000);
+  }, 30_000);
 
   it("covers non-failure overflow on the next interval instead of dropping it (#132)", async () => {
     const d = await startDaemon("ob-cursor", { mode: "root", timing: { ...FAST, graceMs: 60, digestIntervalMs: 60_000 } });
