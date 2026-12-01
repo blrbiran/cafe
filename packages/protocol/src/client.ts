@@ -109,6 +109,8 @@ export class CafeClient {
   private resumeProof = newProof();
   /** A refused resume was dropped once in this connection episode (reset on a successful register). */
   private droppedResume = false;
+  /** Consecutive registrations in which the daemon did not restore the saved ID. */
+  private restoreMisses = 0;
   private resumeState?: AgentResumeState;
   private resumeScope?: string;
   private closedByUser = false;
@@ -500,13 +502,19 @@ export class CafeClient {
           // used to reset it at `initialize` and then retry every 500 ms forever.
           this.retry = 0;
           this.droppedResume = false;
+          this.restoreMisses = 0;
           for (const fn of this.connectListeners) fn(this.record);
           settled = true;
           resolve(this.record);
         } catch (err) {
           settled = true;
           const code = (err as RpcError)?.code;
-          if (code === "bad_identity" && this.identity && !this.droppedResume) {
+          // Only the daemon's definite refusal of the proof drops the saved ID. "Did not restore" can
+          // be a live previous connection on an older daemon; keep retrying (with backoff) for that.
+          // A daemon that keeps not restoring the ID (it was renamed, or another Host) is definite too.
+          if (code === "bad_identity" && /did not restore/.test((err as Error).message)) this.restoreMisses++;
+          const definite = code === "bad_identity" && (/proof does not match/.test((err as Error).message) || this.restoreMisses >= 3);
+          if (definite && this.identity && !this.droppedResume) {
             // The daemon will refuse this resume every time (another proof owns the Agent ID, or it
             // did not restore it). Retrying the same resume looped forever; register once as a new
             // Agent instead — a new ID takes nothing from anyone, and the person is told.
@@ -517,7 +525,7 @@ export class CafeClient {
             this.resumeProof = newProof();
             this.identity = { ...this.identity, resumeAgentId: undefined };
             this.opts.resumeStore?.save({ agentId: "", proof: "", scope: "" });
-          } else if (code === "member_already_online") {
+          } else if (code === "member_already_online" || code === "agent_online") {
             // The old connection of this member is still registered (often half-open after a sleep);
             // the liveness ping reaps it within a minute and the next attempt succeeds.
             this.opts.log?.("waiting for this member's previous connection to close; retrying");

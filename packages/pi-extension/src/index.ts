@@ -783,7 +783,7 @@ export default function cafe(pi: ExtensionAPI) {
         }
       } catch (err) {
         const code = (err as { code?: string }).code;
-        if (!code || code === "member_already_online" || code === "bad_identity" || code === "timeout") {
+        if (!code || code === "member_already_online" || code === "agent_online" || code === "bad_identity" || code === "timeout") {
           // A transient refusal: the client keeps retrying and will register (once the old connection
           // is reaped, as a new Agent, or when the daemon answers). Keep it as this session's client;
           // dropping it left a hidden reconnect loop that a later session_start would duplicate.

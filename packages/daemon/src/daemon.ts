@@ -1309,6 +1309,24 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // recorded one (legacy or freshly restarted store) — with a proof the client presents. A bare
       // claim of an unprotected ID is not enough to inherit its delivery authority.
       const resumableProof = !!priorProof === true ? priorProof === proof : !!proof;
+      // The rightful owner (it holds the proof) is reconnecting while its previous socket is still
+      // registered — a ping timeout, a busy daemon, a client that reopened. Handing it a new ID cost
+      // the Agent its identity (in-flight Orders, results, queued rows). The proof is the owner's
+      // secret, so the new connection takes over and the stale one is closed; its close path skips
+      // cleanup because `agents` no longer points at it.
+      if (resumeAgentId && resumableProof && this.agents.has(resumeAgentId)) {
+        const held = this.local.get(resumeAgentId);
+        const stale = this.agents.get(resumeAgentId);
+        if (held && held.name === identity.name && stale && stale !== peer) {
+          this.agents.delete(resumeAgentId);
+          this.log(`agent ${held.address} reconnected; closing its previous connection`);
+          try {
+            stale.close();
+          } catch {
+            // already closing
+          }
+        }
+      }
       const availableId = resumeAgentId && resumableProof && !this.agents.has(resumeAgentId) ? resumeAgentId : undefined;
       const prev = availableId ? (this.local.get(availableId) ?? this.registry.get(availableId)) : undefined;
       const resumable = prev && prev.host === this.host && prev.name === identity.name ? prev : undefined;
@@ -5597,8 +5615,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
     }
     if (this.stopped || this.seen.has(env.eventId)) return;
-    // v4-20: any event a Host emitted is news from it (local clock, throttled).
-    this.noteHostSeen(env.host);
+    // v4-20: any event a Host emitted is news from it — but a replayed old event is not fresh news,
+    // so the time is the earlier of now and the event's own time (throttled, never moves back).
+    this.noteHostSeen(env.host, false, Math.min(Date.now(), env.at));
     let event = env.event;
     if (event.type === "order.replied" && event.final && event.assignmentId && env.eventHostId && env.actor?.kind === "agent" && !event.awaitingOwner) {
       event = { ...event, awaitingOwner: true };
@@ -6978,7 +6997,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!meta) throw new RpcError("not_found", `unknown thread ${threadId}`);
     // v4-20: a copy a person set aside may be deleted here, on a Root or a child.
     const setAside = this.mirrorOf(meta)?.state === "set_aside";
-    if (!setAside && (this.tracking.get(meta.orderId)?.status === "open" || meta.status === "routing" || meta.status === "delivering" || meta.status === "working")) {
+    // A set-aside copy skips only the status check; an Order this Host still tracks is never deleted.
+    if (this.tracking.get(meta.orderId)?.status === "open" || (!setAside && (meta.status === "routing" || meta.status === "delivering" || meta.status === "working"))) {
       throw new RpcError("order_open", "cancel the open Order before deleting the Thread");
     }
     if (!setAside && meta.from.host !== this.host && !this.isRoot) throw new RpcError("not_owner", "delete the Thread on the Host that created it");
@@ -7890,13 +7910,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /** Local clock only; at most one write a minute per Host unless `force` (a disconnect). */
-  private noteHostSeen(host: string | undefined, force = false): void {
+  private noteHostSeen(host: string | undefined, force = false, at = Date.now()): void {
     if (!host || host === this.host || this.stopped) return;
     const now = Date.now();
     if (!force && now - (this.hostSeenWritten.get(host) ?? 0) < 60_000) return;
-    this.hostSeenWritten.set(host, now);
     const map = this.hostSeenMap();
-    map[host] = now;
+    if ((map[host] ?? 0) >= at) return;
+    this.hostSeenWritten.set(host, now);
+    map[host] = at;
     try {
       this.store.setKv("hostSeen", map);
     } catch {
@@ -7938,9 +7959,28 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /** The derived `ThreadMeta.mirror`, or undefined for a Thread this Host owns / that is not open. */
+  /** Rows from before `orderHost` existed: read the current Order's owner from the journal once. */
+  private legacyOwners = new Map<string, string | undefined>();
+  private ownerOf(meta: ThreadMeta): string | undefined {
+    if (meta.orderHost) return meta.orderHost;
+    if (!meta.from?.host || meta.from.host === this.host) return meta.from?.host;
+    const key = `${meta.threadId}:${meta.orderId}`;
+    if (!this.legacyOwners.has(key)) {
+      let host: string | undefined;
+      try {
+        host = this.findParentOrder(meta.orderId, meta.threadId)?.from.host;
+      } catch {
+        host = undefined;
+      }
+      this.legacyOwners.set(key, host ?? meta.from.host);
+      if (this.legacyOwners.size > 2_000) this.legacyOwners.delete(this.legacyOwners.keys().next().value!);
+    }
+    return this.legacyOwners.get(key);
+  }
+
   mirrorOf(meta: ThreadMeta): ThreadMeta["mirror"] {
     // Old rows may lack fields (#212's tolerance applies here too).
-    const owner = meta.orderHost ?? meta.from?.host;
+    const owner = this.ownerOf(meta);
     if (!owner || owner === this.host) return undefined;
     const mark = this.marks()[meta.threadId];
     const open = meta.status === "routing" || meta.status === "delivering" || meta.status === "working";
@@ -7971,7 +8011,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (!page.length) break;
       for (const stored of page) {
         const meta = this.metas.get(stored.threadId) ?? stored;
-        const owner = meta.orderHost ?? meta.from?.host;
+        const owner = this.ownerOf(meta);
         if (!owner || owner === this.host) continue;
         out.push({ meta, owner, mirror: this.mirrorOf(meta) });
       }
@@ -7988,8 +8028,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   abandonCopy(threadId: string, by = "local"): { threadId: string; owner: string; at: number } {
     const meta = this.metas.get(threadId) ?? this.store.getThread(threadId);
     if (!meta) throw new RpcError("not_found", `unknown thread ${threadId}`);
-    const owner = meta.orderHost ?? meta.from.host;
-    if (owner === this.host) throw new RpcError("owned_here", "this Host owns that Order; cancel it instead (cafe cancel)");
+    const owner = this.ownerOf(meta);
+    if (!owner || owner === this.host) throw new RpcError("owned_here", "this Host owns that Order; cancel it instead (cafe cancel)");
     const mirror = this.mirrorOf(meta);
     if (mirror?.state === "set_aside") return { threadId, owner, at: mirror.setAsideAt! };
     if (!(meta.status === "routing" || meta.status === "delivering" || meta.status === "working")) throw new RpcError("not_open", "that copy is not open");

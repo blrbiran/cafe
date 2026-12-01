@@ -752,6 +752,7 @@ function MirrorBanner({ meta }: { meta: ThreadMeta }) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string>();
   const m = meta.mirror!;
+  const local = typeof location !== "undefined" && ["127.0.0.1", "localhost", "::1", "[::1]"].includes(location.hostname);
   const text = m.state === "set_aside"
     ? t.mirrorBannerSetAside(m.owner, new Date(m.setAsideAt ?? m.since).toLocaleDateString())
     : m.forgotten ? t.mirrorBannerForgotten(m.owner) : t.mirrorBanner(m.owner, ago(t, m.since, now));
@@ -773,10 +774,12 @@ function MirrorBanner({ meta }: { meta: ThreadMeta }) {
     <div className="well flex flex-col gap-2 text-sm" data-tone="warn" role="status">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <span>{text}</span>
-        {m.state === "waiting" && !confirm && (
+        {m.state === "waiting" && !confirm && local && (
           <button type="button" className="btn-sm flex-none" onClick={() => setConfirm(true)}>{t.mirrorAbandon}</button>
         )}
       </div>
+      {/* The route is loopback-only: a page opened from another device cannot use it, so say where. */}
+      {m.state === "waiting" && !local && <div className="hint">{t.mirrorLocalOnly}</div>}
       {confirm && (
         <div className="card flex flex-col gap-2 px-3 py-2.5" role="alertdialog" aria-label={t.mirrorConfirmTitle}>
           <strong className="text-fg-strong">{t.mirrorConfirmTitle}</strong>

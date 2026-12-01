@@ -1254,8 +1254,8 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
           }
           throw new RpcError("bad_request", (err as Error).message);
         }
-        if (body.members !== undefined && (!Array.isArray(body.members) || !body.members.every((n: unknown) => typeof n === "string" && n))) {
-          throw new RpcError("bad_request", "members must be a list of roster names");
+        if (body.members !== undefined && (!Array.isArray(body.members) || body.members.length === 0 || !body.members.every((n: unknown) => typeof n === "string" && n))) {
+          throw new RpcError("bad_request", "members must be a non-empty list of roster names");
         }
         const names: string[] = body.members !== undefined ? body.members : TeamSpec.parse(team).members.map((m) => m.name);
         const known = doc.team.members.map((m) => m.name);

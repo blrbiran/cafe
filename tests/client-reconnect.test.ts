@@ -88,4 +88,27 @@ describe("client reconnect", () => {
       await d.stop();
     }
   }, 15000);
+
+  // Review of round 46: a reconnect that races its own previous socket must not cost the Agent its
+  // identity (in-flight Orders, results and queued rows are bound to it).
+  it("takes over its previous connection instead of taking a new Agent ID", async () => {
+    const d = await startDaemon("rc-held", { mode: "root" });
+    const dir = mkdtempSync(join(tmpdir(), "cafe-rc-held-"));
+    const storeFile = join(dir, "agent.json");
+    const first = new CafeClient({ daemon: d.addr, resumeStore: managedAgentResumeStore(storeFile) });
+    const rec = await first.connect(identity("keeper"));
+    const again = new CafeClient({ daemon: d.addr, reconnect: true, resumeStore: managedAgentResumeStore(storeFile) });
+    try {
+      const rec2 = await again.connect(identity("keeper"));
+      expect(rec2!.agentId).toBe(rec!.agentId);
+      expect(rec2!.address).toBe(rec!.address);
+      // The stale connection's close must not unregister the Agent that took over.
+      await new Promise((r) => setTimeout(r, 300));
+      expect(d.daemon.registry.get(rec!.agentId)?.status).not.toBe("offline");
+    } finally {
+      again.close();
+      first.close();
+      await d.stop();
+    }
+  }, 15000);
 });
