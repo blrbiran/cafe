@@ -70,8 +70,12 @@ other Hosts' events (a target's heartbeats fan out to the Root and the target's 
 other Hosts' clocks, and can move backwards with a backfill. The design below uses only local
 facts: whether the owner Host is online, and when this Host last saw it.
 
-**Owner.** The current Order's `from.host` (`knownOrders.get(meta.orderId)?.from.host`, falling back
-to `meta.from.host`), never the Thread's first asker.
+**Owner.** The current Order's `from.host`, never the Thread's first asker. `knownOrders` is in
+memory, trimmed, and not filled for copies by `recover()`, so `updateMeta` persists it on the meta
+as `orderHost` on every new turn (`order.created`/`order.replaced`); readers use
+`meta.orderHost ?? meta.from.host` (older rows have no follow-up from another Host to tell apart).
+`forgotten` is in memory: after a Root restart a forgotten Host's copies wait only once the
+`hostSeen` threshold passes again (accepted; the copies stay honest meanwhile).
 
 **Is the owner online? (`ownerState(host)` → `online | offline | unknown`)**
 - Root: `daemonRecords.get(host)?.online`.

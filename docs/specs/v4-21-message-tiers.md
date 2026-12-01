@@ -67,23 +67,22 @@ a read-only headless member (no bash); and several injection paths were missed. 
 pi 1.x source: a `triggerTurn:false` custom message is appended to the session and reaches the model
 as a user message, so today every interim costs context.
 
-**Mechanism: rewrite the model's view, not the session.** pi and omp both fire a `context` event
-before every model call with the messages to send (pi `ContextEvent`, omp
-`extensibility/extensions/types.ts` `ContextEvent`, result `{ messages }`). The extension keeps every
-`cafe-reply` message exactly as today (the person sees the full text, the session keeps it) and
-registers one `context` handler that maps each `cafe-reply` message it tagged to a shorter view.
-The mapping is **per message and deterministic** (it depends only on that message), so a message
-looks the same to the model on every call and prompt caching is not disturbed; nothing is merged
-or dropped across messages.
+**Mechanism: clip at send time; the person still sees everything.** (Second review: a `context`
+handler is not cache-neutral on omp — it marks every rewritten message per-call, which disables
+Anthropic thread continuation and moves the cache anchor for the whole session.) Each `cafe-reply`
+message's `content` is the model's view, built once when it is sent, part by part (each reply in a
+batch is clipped on its own before the parts are joined). The whole text goes to
+`details.fullText`, and the extension's `cafe-reply` renderer shows `details.fullText` when present,
+so the person's transcript is unchanged. The content never changes after sending, so it caches
+cleanly on pi and omp and needs no hook.
 
-**Tiers, stored on the message at send time (`details.tier`).**
+**Tiers, decided at send time (recorded as `details.tier`).**
 - `note` — a batch made only of interim replies (still sent with `triggerTurn: false`). Model view:
   one line, `Progress from <who> (thread <id>): <first 200 chars>`.
 - `answer` — text this session asked for: a final reply in the regular `asked` path, the delegated
   child's conclusion in the delegation wake, the collected (wait-mode) summary. Budget 4 000 chars
   per reply, 8 000 per message.
 - `other` — declines, mixed batches' interim parts, anything else carrying reply text. Budget 1 200.
-- Messages without `details.tier` (older sessions) are left unchanged.
 Over budget the view keeps the first ~75 % and last ~15 % of the budget with
 `… [N more characters] …` and ends with
 `Full text: cafe_result({ threadId: "…", orderId: "…" })` (and `cafe thread <id> --order <orderId>`
@@ -111,11 +110,10 @@ rule.
 
 **Tests (`tests/pi-extension.test.ts`, `tests/runtime-probe.test.ts`).**
 1. #152/#261 tests unchanged: interim messages are still sent, without a wake; digests never wake.
-2. The `context` handler maps a `note` message to one line ≤ 200 chars of reply text; it leaves
-   an untagged message unchanged; mapping the same message twice gives the same result.
-3. A 5 000-char final reply to the session's own question: the session message is whole, the
-   model view is clipped at 4 000 with the `cafe_result` pointer; a 3 000-char one is whole.
-4. A 2 000-char decline is clipped at 1 200 in the model view.
+2. A `note` message's `content` is one line ≤ 200 chars of reply text; `details.fullText` is whole.
+3. A 5 000-char final reply to the session's own question: `content` is clipped at 4 000 with the
+   `cafe_result` pointer and `details.fullText` is whole; a 3 000-char one is whole in both.
+4. A 2 000-char decline is clipped at 1 200; in a mixed batch each part is clipped on its own.
 5. `cafe_ask wait:true` result is clipped per reply and in total.
 6. A child's final followed by its close 400 ms later injects the reply once.
 7. `cafe_result` returns the whole reply; the read-only allowlist includes it for pi and omp.
