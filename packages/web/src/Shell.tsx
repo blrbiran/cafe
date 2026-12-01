@@ -127,10 +127,17 @@ function NavAgent({ a, daemons, navChannel }: { a: AgentRecord; daemons: DaemonR
     const v = prompt(t.settingsAliasPh);
     if (v?.trim()) void act(() => api.aliasAgent(a.address, v.trim()));
   };
+  // #259: the row navigates to this Agent's conversations (the #255 route/filter already exist),
+  // keeping the current channel. The ⋯ trigger inside stops propagation so the menu is not a link
+  // click. Right-click / Shift+F10 still opens the same menu.
+  const href = hashFor({ page: "feed", filter: "all", channel: navChannel, agent: a.agentId });
+  const label = agentLabel(a, daemons);
   return (
-    <div
+    <a
       className="nav-subagent relative"
-      tabIndex={0}
+      href={href}
+      aria-label={t.navAgentConversations(label)}
+      title={a.address}
       onContextMenu={(e) => {
         e.preventDefault();
         setOpen(true);
@@ -141,6 +148,7 @@ function NavAgent({ a, daemons, navChannel }: { a: AgentRecord; daemons: DaemonR
           setOpen(true);
         }
       }}
+      onClick={() => setOpen(false)}
     >
       <Dot tone={a.status === "offline" ? undefined : a.status === "busy" ? "info" : "ok"} />
       <div className="min-w-0">
@@ -188,7 +196,7 @@ function NavAgent({ a, daemons, navChannel }: { a: AgentRecord; daemons: DaemonR
         </div>
       )}
       {err && <div className="absolute right-1 top-full z-20 mt-24 w-48 rounded bg-danger/10 p-1 text-[10px] text-danger">{err}</div>}
-    </div>
+    </a>
   );
 }
 
