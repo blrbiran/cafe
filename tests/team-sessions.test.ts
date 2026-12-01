@@ -147,6 +147,23 @@ describe("team sessions (v4-13)", () => {
     const byDuty = await c.ask({ body: "x", to: "developer", channel: "shop" });
     expect(byDuty.decision.failure).toBe("not_in_roster");
     expect(byDuty.decision.reason).toMatch(/outside this roster/);
+    // #189: name the Agent, so the caller can address it or add it to the roster.
+    expect(byDuty.decision.reason).toContain(stray.rec.address);
+  });
+
+  it("refuses a roster directory that does not exist with a plain error, not a raw ENOENT (#189)", () => {
+    return startDaemon("ts-nodir", { mode: "root" }).then(async (d) => {
+      cleanup.push(d.stop);
+      let error: { code?: string; message?: string } | undefined;
+      try {
+        d.daemon.publishRoster(join(d.home, "no-such-team-dir"), team("shop", [{ name: "orch", duty: "orchestrator" }]));
+      } catch (err) {
+        error = err as { code?: string; message?: string };
+      }
+      expect(error?.code).toBe("bad_request");
+      expect(error?.message).toContain("no-such-team-dir");
+      expect(error?.message).not.toMatch(/ENOENT/);
+    });
   });
 
   it("resolves a duty on the default channel and distinguishes duty@host from unknown names (#117)", async () => {

@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 import { Agent as HttpsAgent } from "node:https";
 import { createHash, randomBytes, randomUUID, timingSafeEqual, X509Certificate } from "node:crypto";
-import { chmodSync, closeSync, createReadStream, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, createReadStream, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { networkInterfaces } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { ulid } from "ulid";
@@ -36,6 +36,7 @@ import {
   compactHistoryText,
   formatAddress,
   isOrchestratorDuty,
+  ChannelName,
   parseAddress,
   orderReplyView,
   projectTaskStatus,
@@ -1621,7 +1622,23 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /** Channel index for the Web (v4-11): DB counts plus the teams that use each channel. */
-  channels() {
+  /**
+   * #119: hide a channel from the lists. Only a marker (name → when) is stored; nothing is renamed,
+   * merged or deleted. A channel with activity after it was hidden, or one a team uses, is listed
+   * again without anyone un-hiding it. `default` cannot be hidden.
+   */
+  setChannelHidden(name: string, hidden: boolean): { name: string; hidden: boolean } {
+    const channel = ChannelName.safeParse(name);
+    if (!channel.success || channel.data === DEFAULT_CHANNEL) throw new RpcError("bad_request", `${name} cannot be hidden`);
+    const marks = { ...(this.store.getKv<Record<string, number>>("hiddenChannels") ?? {}) };
+    if (hidden) marks[channel.data] = Date.now();
+    else delete marks[channel.data];
+    this.store.setKv("hiddenChannels", marks);
+    return { name: channel.data, hidden };
+  }
+
+  channels(opts: { all?: boolean } = {}) {
+    const hiddenMarks = this.store.getKv<Record<string, number>>("hiddenChannels") ?? {};
     const all = this.teams();
     const stats = new Map(this.store.channelStats().map((s) => [s.channel, s]));
     const outcomes = this.store.channelOutcomes();
@@ -1640,8 +1657,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           ...(outcome ? { failedThreads: outcome.failed, doneThreads: outcome.done + outcome.cancelled } : {}),
           teams,
           ...(teams.length > 1 ? { conflict: true } : {}),
+          ...(hiddenMarks[s.channel] !== undefined && !teams.length && (s.lastActivityAt || 0) <= hiddenMarks[s.channel]! ? { hidden: true } : {}),
         };
       })
+      .filter((c) => opts.all || !c.hidden)
       .sort((a, b) => a.name.localeCompare(b.name));
   }
 
@@ -1889,7 +1908,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const frontDoor = rec.members.find((m) => isOrchestratorDuty(m.duty))?.name;
     return rec.members.map((m) => {
       const a = agents.find((r) => (r.member ?? r.name) === m.name);
-      return { name: m.name, ...(m.duty ? { duty: m.duty } : {}), ...(m.dutyAliases?.length ? { dutyAliases: m.dutyAliases } : {}), online: !!a && a.status !== "offline", ...(m.observer ? { observer: true } : {}), ...(m.name === frontDoor ? { frontDoor: true } : {}), ...(a?.toolFeatures?.length ? { toolFeatures: a.toolFeatures } : {}) };
+      return { name: m.name, ...(m.duty ? { duty: m.duty } : {}), ...(m.dutyAliases?.length ? { dutyAliases: m.dutyAliases } : {}), online: !!a && a.status !== "offline", ...(m.observer ? { observer: true } : {}), ...(m.name === frontDoor ? { frontDoor: true } : {}), ...(a?.toolFeatures?.length ? { toolFeatures: a.toolFeatures } : {}), ...(m.access ? { access: m.access } : {}) };
     });
   }
 
@@ -2429,10 +2448,20 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     for (const rosterRootId of Object.keys(this.teamRosterCasStates)) void this.syncTeamRosterCas(peer, rosterRootId);
   }
 
+  /** #189: a roster directory that is not there is the caller's mistake, said plainly (not a raw ENOENT). */
+  private canonicalRosterDir(rosterDir: string): string {
+    try {
+      return realpathSync(rosterDir);
+    } catch (err) {
+      const missing = (err as NodeJS.ErrnoException).code === "ENOENT";
+      throw new RpcError("bad_request", `team directory ${rosterDir} ${missing ? "does not exist" : "cannot be read"}; run cafe team start in the directory that holds the team's .cafe`);
+    }
+  }
+
   assertRosterOwner(rosterDir: string, team: TeamSpec): void {
     if (!team.name || !team.channel) return;
     const key = rosterKey({ host: this.host, team: team.name, channel: team.channel });
-    const canonical = realpathSync(rosterDir);
+    const canonical = this.canonicalRosterDir(rosterDir);
     const owner = this.store.getKv<Record<string, string>>("rosterOwners")?.[key];
     if (!owner) return;
     let canonicalOwner: string | undefined;
@@ -2529,7 +2558,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!team.name || !team.channel) return;
     const key = rosterKey({ host: this.host, team: team.name, channel: team.channel });
     const previous = this.teamRecords.get(key);
-    const canonical = realpathSync(rosterDir);
+    const canonical = this.canonicalRosterDir(rosterDir);
     const relocation = this.supervisor?.pendingTeamRelocation();
     if ((relocation?.fromPath === canonical || relocation?.toPath === canonical) && relocation.id !== relocationId) {
       throw new RpcError("conflict", `team directory ${canonical} is fenced by a roster relocation`);
@@ -3979,7 +4008,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
             : "";
         // #192: say why nobody answered, so "duty developer" alone is not mistaken for "unknown target".
         const why = duty.failure === "no_online_barista" ? `: nobody holding ${parsed.name} is online`
-          : duty.failure === "not_in_roster" ? `: ${parsed.name} is held by an Agent outside this roster; add it to the roster or address that Agent by name`
+          : duty.failure === "not_in_roster" ? `: ${parsed.name} is held by an Agent outside this roster (${this.registry.all()
+              .filter((r) => r.role === "barista" && r.status !== "offline" && (r.duty ?? "").trim().toLowerCase() === parsed.name.trim().toLowerCase())
+              .map((r) => r.address).join(", ")}); add it to the roster or address that Agent by name`
           : "";
         return { targets: [], mode: "unicast", reason: `duty ${parsed.name}${names}${why}`, router: "explicit", candidates: [], failure: duty.failure };
       }
@@ -4881,6 +4912,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     const t = this.tracking.get(orderId);
     const current = this.metas.get(threadId) ?? this.store.getThread(threadId);
+    // #154: a mirror of an Order another Host owns is still open — say where, not "no longer open".
+    const owner = current?.orderId === orderId && current.from.host !== this.host ? current.from.host : t && t.order.from.host !== this.host ? t.order.from.host : undefined;
+    if (owner && current && (current.status === "routing" || current.status === "delivering" || current.status === "working")) {
+      throw new RpcError("owned_elsewhere", `that Order belongs to Host ${owner}; cancel it there (\`cafe cancel ${threadId}\` on ${owner}). If ${owner} is gone for good, this copy stays open until that Host reports back.`);
+    }
     if (!t || current?.orderId !== orderId || t.status !== "open" || t.order.threadId !== threadId || t.order.from.host !== this.host) {
       throw new RpcError("stale_order", "that Order is no longer open on this Host");
     }
@@ -7096,12 +7132,23 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   collectOrphanArtifacts(): { removed: number; bytes: number } {
     const { files, bytes } = this.orphanArtifacts();
     let removed = 0;
+    const touched = new Set<string>();
     for (const path of files) {
       try {
         rmSync(path, { force: true });
         removed++;
+        touched.add(dirname(path));
       } catch {
         // keep going; a locked file is retried next run
+      }
+    }
+    // An emptied `artifacts/<threadId>/` directory is left over too (#186); `_staging` is recreated
+    // on demand, so an empty one may go as well. Only directories this run emptied are touched.
+    for (const dir of touched) {
+      try {
+        if (!readdirSync(dir).length) rmdirSync(dir);
+      } catch {
+        // not empty any more, or already gone
       }
     }
     return { removed, bytes };
@@ -7315,7 +7362,18 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // #186: a blob whose row is gone (restored backup / manual delete) is invisible otherwise.
     try {
       const orphans = this.store.reconcileArtifacts((a) => this.artifactPath(a, a.threadId)).missingBlob;
-      if (orphans.length) checks.push({ name: "artifacts", level: "warn", detail: `${orphans.length} attachment(s) have a record but no file; they will not download`, next: `cafe thread <id> --download for each, or remove the Thread` });
+      if (orphans.length) {
+        // #186: the file is gone, so "download it" cannot help. Name the Threads, and offer what does:
+        // restore the files from a backup, or remove the Thread (a person decides; nothing is automatic).
+        const threads = [...new Set(orphans.map((a) => a.threadId ?? "(staged upload)"))];
+        const shown = threads.slice(0, 3);
+        const firstThread = threads.find((id) => id !== "(staged upload)");
+        checks.push({
+          name: "artifacts", level: "warn",
+          detail: `${orphans.length} attachment(s) have a record but no file, so they cannot be downloaded (in ${shown.join(", ")}${threads.length > shown.length ? `, +${threads.length - shown.length} more` : ""})`,
+          next: firstThread ? `restore the files from a backup, or remove the Thread: cafe thread ${firstThread} --rm` : "restore the files from a backup; a staged upload is dropped automatically after a day",
+        });
+      }
     } catch (err) {
       this.log(`artifact reconcile failed: ${(err as Error).message}`);
     }
@@ -7592,7 +7650,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // #176: a team-channel Order routed to the front door — did the front door delegate, or finish
       // alone? Only set from a complete view, and only for a front-door route.
       const localDelegation = localDelegated === undefined ? undefined
-        : (meta.reason ?? "").includes("front door") ? (localDelegated > 0 ? "delegated" as const : "self" as const) : undefined;
+        : this.isFrontDoorOrder(meta) ? (localDelegated > 0 ? "delegated" as const : "self" as const) : undefined;
       const projected = remote.get(`${meta.threadId}:${meta.orderId}`);
       if (projected) {
         // The Root sees every Host's children, so its answer wins when it has one. Local evidence only
@@ -7608,6 +7666,22 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (localDelegated !== undefined) return { ...this.summaryMeta(meta), delegatedChildren: localDelegated, ...(localDelegation ? { delegationTarget: localDelegation } : {}) };
       return this.summaryMeta(meta);
     }));
+  }
+
+  /**
+   * #176: an Order whose target is a team's front door (the roster's orchestrator), whether it got
+   * there through the team route or by the orchestrator's name. Roster evidence first; the routing
+   * reason is only the fallback for a target the registry no longer knows.
+   */
+  private isFrontDoorOrder(meta: ThreadMeta): boolean {
+    for (const id of meta.targets ?? []) {
+      const rec = this.registry.get(id);
+      if (!rec?.team || !rec.teamChannel) continue;
+      const roster = this.teamRecords.get(rosterKey({ host: rec.host, team: rec.team, channel: rec.teamChannel }));
+      const member = roster?.members.find((m) => m.name === (rec.member ?? rec.name));
+      if (member ? isOrchestratorDuty(member.duty) : isOrchestratorDuty(rec.duty)) return true;
+    }
+    return (meta.reason ?? "").includes("front door");
   }
 
   /** Linked children still in an open state (routing/delivering/working), excluding unanswered clarifications. */

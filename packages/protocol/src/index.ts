@@ -154,6 +154,8 @@ export const TeamRosterEntry = z.object({
    * generic wording plus a "confirm with --help" line instead of naming a parameter it may lack.
    */
   toolFeatures: z.array(z.string()).optional(),
+  /** #128: the member's roster `access`; a `write` observer may record findings in the issue ledger. */
+  access: z.enum(["read-only", "write"]).optional(),
 });
 export type TeamRosterEntry = z.infer<typeof TeamRosterEntry>;
 
@@ -254,7 +256,14 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       // #123: say how to get a full answer in one step; a digest clips long replies.
       `- For a full answer without opening every Thread, run \`cafe channel threads ${channel} --full\`; the digest only carries a preview.`,
       "- Speak up only when something is wrong: a claim of completion that did not happen, a mis-route, repeated delivery, or context that is clearly bloated.",
-      `- Report an anomaly to the orchestrator with to: \"${orchestrator}\" in one short message; do not take over the fix.`,
+      // #128 (owner decision 2026-12-01): a write-access observer records what it found itself; the
+      // ledger path lives in its own description (per team), never in this shared template.
+      ...(self.access === "write"
+        ? [
+          "- Record each confirmed anomaly in the issue ledger named in your description: add or update one entry with the evidence (command, raw output, ids). Do not edit code or anything else, and never rewrite another person's entry.",
+          `- Then tell the orchestrator in one line with to: \"${orchestrator}\" which entry you wrote; do not take over the fix.`,
+        ]
+        : [`- Report an anomaly to the orchestrator with to: \"${orchestrator}\" in one short message; do not take over the fix.`]),
       "- Base a conclusion on what you actually ran or read; one sample is not a pattern.",
     );
   } else {
@@ -266,6 +275,8 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       // #127: a boundary, so a member does not wander outside its Order.
       "- Do only what this Order asks. If you notice something else, say so in the reply instead of fixing it.",
       "- Do not change paths outside your roster directory; when scope is unclear, escalate rather than expanding it.",
+      // #127: a cause without evidence was generalized from one failed run.
+      "- When you report a cause, include the command you ran and its raw output; one sample is not a pattern.",
     );
   }
   return lines.join("\n");

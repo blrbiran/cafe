@@ -136,6 +136,26 @@ describe("attachments", () => {
     expect(d.daemon.store.getArtifact(up.attachment.id)).toBeUndefined();
   });
 
+  // #186 (remaining): gc left the emptied `artifacts/<threadId>/` directories behind, and doctor's
+  // advice for "a record but no file" was to download it — which cannot work, the file is gone.
+  it("removes emptied Thread directories on gc and gives runnable advice for a missing file (#186)", async () => {
+    const d = await startDaemon("pc1");
+    cleanup.push(d.stop);
+    const strayDir = join(d.home, "artifacts", "01DEADTHREAD");
+    mkdirSync(strayDir, { recursive: true });
+    writeFileSync(join(strayDir, "NO-ROW-stray.bin"), "bytes");
+    d.daemon.collectOrphanArtifacts();
+    expect(existsSync(strayDir)).toBe(false);
+
+    const up = await upload(d.addr, "kept.txt", "x");
+    const stored = d.daemon.store.getArtifact(up.attachment.id)!;
+    d.daemon.store.putArtifact({ ...stored, threadId: "01LOSTFILETHREAD" });
+    const check = d.daemon.doctor().checks.find((c) => c.name === "artifacts");
+    expect(check?.detail).toContain("01LOSTFILETHREAD");
+    expect(check?.next).not.toContain("--download");
+    expect(check?.next).toContain("cafe thread 01LOSTFILETHREAD --rm");
+  });
+
   it("hands a locally uploaded file to the Barista and serves it back", async () => {
     const d = await startDaemon("pc1");
     cleanup.push(d.stop);

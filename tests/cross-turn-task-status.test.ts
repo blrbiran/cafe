@@ -102,5 +102,12 @@ describe("cross-turn task status", () => {
     const direct = await c.ask({ body: "just do it", to: "dev", channel: "shop" });
     await untilClosed(c, direct.threadId, direct.orderId);
     expect((await detail(direct.threadId)).delegationTarget).toBeUndefined();
+
+    // #176: "is this the front door" is a roster fact, not a phrase in the routing reason. An Order
+    // addressed to the orchestrator by name (reason "explicit") is still a front-door Order.
+    const byName = await c.ask({ body: "split this one too", to: "orch", channel: "shop" });
+    await untilClosed(c, byName.threadId, byName.orderId);
+    expect((await detail(byName.threadId)).reason ?? "").not.toContain("front door");
+    await waitFor(async () => (await detail(byName.threadId)).delegationTarget === "delegated", 5000);
   }, 20_000);
 });

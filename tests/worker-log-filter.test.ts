@@ -15,7 +15,8 @@ describe("worker log filter (#125)", () => {
     const filter = new WorkerLogFilter();
     const out: string[] = [];
     let text = "";
-    for (let i = 0; i < 200; i++) {
+    // #125 criterion 3: at least 800 deltas, the size of a long real answer.
+    for (let i = 0; i < 800; i++) {
       text += `word${i} `;
       out.push(String(filter.write(Buffer.from(frame({
         type: "message_update",
@@ -29,14 +30,15 @@ describe("worker log filter (#125)", () => {
     out.push(String(filter.flush()));
     const log = out.join("");
     const lines = log.trim().split("\n");
-    expect(lines).toHaveLength(201);
+    expect(lines).toHaveLength(801);
     const first = JSON.parse(lines[0]!);
     expect(first).toMatchObject({ type: "message_update", messageId: "m1", delta: "word0 " });
     expect(lines[0]!.length).toBeLessThan(200);
     // The last frame is untouched.
     expect(JSON.parse(lines.at(-1)!)).toMatchObject({ type: "message_end", messageId: "m1" });
-    // And the whole 200-delta stream stays small (was hundreds of KiB for real partials).
-    expect(Buffer.byteLength(log)).toBeLessThan(200 * 200);
+    // And the whole 800-delta stream stays linear and small (the unfiltered snapshots grow O(n²):
+    // ~2.5 MiB of text for these 800 deltas).
+    expect(Buffer.byteLength(log)).toBeLessThan(800 * 200);
   });
 
   it("drops repeated tool_execution_update snapshots but keeps the tool identity", () => {

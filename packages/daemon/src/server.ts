@@ -931,7 +931,14 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     if (typeof olderThanDays !== "number" || olderThanDays < 1) throw new RpcError("bad_request", "olderThanDays (>= 1) required");
     return send(res, 200, daemon.prune(olderThanDays, dryRun !== false));
   }
-  if (m === "GET" && path === "/api/channels") return send(res, 200, daemon.channels());
+  if (m === "GET" && path === "/api/channels") return send(res, 200, daemon.channels({ all: url.searchParams.get("all") === "1" }));
+  // #119: hide a channel from the lists (never renames or deletes); new activity or a team brings it back.
+  if (m === "POST" && (match = /^\/api\/channels\/([^/]+)\/hidden$/.exec(path))) {
+    if (!isLoopback(req) && !(req.socket instanceof TLSSocket)) throw new RpcError("tls_required", "hiding a channel requires loopback access or HTTPS");
+    const body = await readJson(req).catch(() => ({})) as { hidden?: unknown };
+    if (typeof body.hidden !== "boolean") throw new RpcError("bad_request", "hidden (true or false) required");
+    return send(res, 200, daemon.setChannelHidden(decodeURIComponent(match[1]!), body.hidden));
+  }
   // #186: report orphan attachment blobs (read-only); DELETE removes them on explicit request.
   if (m === "GET" && path === "/api/artifacts/orphans") return send(res, 200, daemon.orphanArtifacts());
   if (m === "DELETE" && path === "/api/artifacts/orphans") return send(res, 200, daemon.collectOrphanArtifacts());

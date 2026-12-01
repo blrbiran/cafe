@@ -36,14 +36,16 @@ describe("daemon log (#66)", () => {
     expect(first).toContain("root");
   });
 
-  it("caps the file and leaves a marker instead of growing forever", () => {
+  // #125 (ledger supplement 6): the file used to be capped once and then stay silent for the rest of a long-running
+  // daemon's life. It now rotates while running: bounded on disk, and the newest line is always there.
+  it("rotates while running, so the newest line is always written and disk use stays bounded", () => {
     const h = home();
     const log = daemonLog("pc1", h, { capBytes: 2048 });
     for (let i = 0; i < 500; i++) log(`line ${i} ${"x".repeat(40)}`);
-    const size = statSync(daemonLogPath(h)).size;
-    // The cap plus the one truncation marker line; never unbounded growth.
-    expect(size).toBeLessThanOrEqual(2048 + 128);
-    expect(readFileSync(daemonLogPath(h), "utf8")).toContain("log truncated");
+    expect(statSync(daemonLogPath(h)).size).toBeLessThanOrEqual(2048);
+    expect(statSync(`${daemonLogPath(h)}.1`).size).toBeLessThanOrEqual(2048);
+    expect(readFileSync(daemonLogPath(h), "utf8")).toContain("line 499 ");
+    expect(readFileSync(`${daemonLogPath(h)}.1`, "utf8")).toMatch(/line \d+ /);
   });
 
   it("starts appending when an older log already exists", () => {

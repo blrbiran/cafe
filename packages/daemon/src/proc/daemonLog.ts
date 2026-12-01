@@ -1,6 +1,6 @@
 import { existsSync, statSync, renameSync } from "node:fs";
 import { join } from "node:path";
-import { CappedLineFile, LOG_CAP_BYTES, logTruncatedMarker } from "./cappedLog.ts";
+import { LOG_CAP_BYTES, RotatingLog, logTruncatedMarker } from "./cappedLog.ts";
 
 export interface DaemonLogOptions {
   version?: string;
@@ -16,7 +16,7 @@ export function daemonLogPath(home: string): string {
 
 /**
  * The daemon's own log writer (#66). Every line gets an ISO timestamp and the host, a start line
- * separates one cafe version from the next, and the file is capped (one `.1` generation kept) so a
+ * separates one cafe version from the next, and the file rotates at its cap (one `.1` generation kept) so a
  * long-running daemon cannot fill the disk. The daemon owns the file instead of handing stdout to
  * launchd/systemd, which is why service files point their own output at `daemon.stdout.log`.
  */
@@ -28,7 +28,9 @@ export function daemonLog(host: string, home: string, opts: DaemonLogOptions = {
   } catch {
     // rotation is best effort
   }
-  const file = new CappedLineFile(path, cap, logTruncatedMarker);
+  // #125: rotate while running (one `.1` generation), never cap-and-go-silent for the rest of a
+  // long-running daemon's life.
+  const file = new RotatingLog(path, cap, logTruncatedMarker);
   const stamp = () => new Date().toISOString();
   const write = (line: string) => {
     try {

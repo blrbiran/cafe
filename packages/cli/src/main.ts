@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { delegationLine } from "./delegation.ts";
 import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -1201,18 +1202,41 @@ program
   .addCommand(
     new Command("list")
       .description("list channels with Thread counts and teams")
-      .action(async () => {
+      .option("--all", "include channels hidden with `cafe channel hide`")
+      .action(async (o: { all?: boolean }) => {
         await ensureDaemon();
-        const list = await api<{ name: string; threads: number; teams: { team: string; host: string }[]; conflict?: boolean }[]>("/api/channels");
+        const list = await api<{ name: string; threads: number; teams: { team: string; host: string }[]; conflict?: boolean; hidden?: boolean }[]>(`/api/channels${o.all ? "?all=1" : ""}`);
         out(
           list
             .map(
               (c) =>
-                `#${c.name.padEnd(24)} ${String(c.threads).padStart(4)} thread(s)${c.teams.length ? `  teams: ${c.teams.map((t) => `${t.team}@${t.host}`).join(", ")}` : ""}${c.conflict ? "  ⚠ more than one team uses this channel; a message without to: is ambiguous" : ""}`,
+                `#${c.name.padEnd(24)} ${String(c.threads).padStart(4)} thread(s)${c.teams.length ? `  teams: ${c.teams.map((t) => `${t.team}@${t.host}`).join(", ")}` : ""}${c.conflict ? "  ⚠ more than one team uses this channel; a message without to: is ambiguous" : ""}${c.hidden ? "  (hidden)" : ""}`,
             )
             .join("\n") || "(no channels)",
           list,
         );
+      }),
+  )
+  // #119: a mistyped channel can be hidden from the lists; nothing is renamed or deleted, and the
+  // channel comes back by itself when it is used again or a team uses it.
+  .addCommand(
+    new Command("hide")
+      .argument("<name>")
+      .description("hide a channel from channel lists (its Threads stay; using it again brings it back)")
+      .action(async (name: string) => {
+        await ensureDaemon();
+        const res = await api<{ name: string; hidden: boolean }>(`/api/channels/${encodeURIComponent(name.replace(/^#/, ""))}/hidden`, { method: "POST", body: JSON.stringify({ hidden: true }) });
+        out(`#${res.name} is hidden from channel lists. Its Threads are kept; new activity or a team using it shows it again. Undo: cafe channel unhide ${res.name}`, res);
+      }),
+  )
+  .addCommand(
+    new Command("unhide")
+      .argument("<name>")
+      .description("show a hidden channel in channel lists again")
+      .action(async (name: string) => {
+        await ensureDaemon();
+        const res = await api<{ name: string; hidden: boolean }>(`/api/channels/${encodeURIComponent(name.replace(/^#/, ""))}/hidden`, { method: "POST", body: JSON.stringify({ hidden: false }) });
+        out(`#${res.name} is listed again.`, res);
       }),
   )
   .addCommand(
@@ -1406,6 +1430,7 @@ program
       `${t.meta.from.address}: ${t.meta.summary}`,
       ...((t.meta.channel ?? "default") !== "default" ? [`channel: #${t.meta.channel}`] : []),
       ...(targets ? [targets] : []),
+      ...(() => { const line = delegationLine(t.meta); return line ? [line.replace("<id>", id)] : []; })(),
       ...att,
       ...t.events.map((e) => describe(e, agents)).filter(Boolean),
       ...(t.hasMore && t.events.length ? [`Older events remain. Run:\n  cafe thread ${id} --before ${t.events[0]!.eventId}`] : []),
