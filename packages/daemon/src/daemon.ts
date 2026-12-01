@@ -1442,6 +1442,20 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         return env.event.type === "order.closed" || env.event.type === "order.declined" ? [env] : [];
       }).slice(-21);
     });
+    // v4-21: the whole result of an Order this Agent asked, for a member whose context received a
+    // clipped copy (read-only members have no shell to run `cafe thread`). Same authorization as
+    // resume-results: only the asker.
+    peer.on("order/result", async (p: { threadId: string; orderId: string }) => {
+      const meta = this.metas.get(p.threadId) ?? this.store.getThread(p.threadId);
+      const order = meta && typeof p.orderId === "string" ? this.findParentOrder(p.orderId, p.threadId) : undefined;
+      if (!meta || !order || order.threadId !== p.threadId || order.from.id !== peer.meta.agentId) {
+        throw new RpcError("not_found", "no matching Order this agent asked");
+      }
+      const result = await this.orderResult(p.threadId, p.orderId);
+      const declines = this.store.readOrderEvents(meta.file, p.orderId).flatMap(({ event }) =>
+        event.type === "order.declined" ? [{ agentId: event.agentId, ...(this.registry.get(event.agentId)?.address ? { address: this.registry.get(event.agentId)!.address } : {}), reason: event.reason }] : []);
+      return { threadId: p.threadId, orderId: p.orderId, status: meta.orderId === p.orderId ? meta.status : "done", replies: result?.replies ?? [], reports: result?.reports ?? [], declines };
+    });
     peer.on("thread/subscribe", (p: { threadId: string }) => {
       this.subscribe(p.threadId, peer);
       return {};

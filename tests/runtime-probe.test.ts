@@ -147,6 +147,9 @@ describe("read-only runtime probe", () => {
   it("keeps the expected set in one table", () => {
     expect(readonlyToolArgs("pi", "/x")).toContain(expectedReadonlyTools("pi").join(","));
     expect(readonlyToolArgs("omp", "/x")).toContain(expectedReadonlyTools("omp").join(","));
+    // v4-21: a read-only member reads a clipped answer in full through cafe_result (no shell).
+    expect(expectedReadonlyTools("pi")).toContain("cafe_result");
+    expect(expectedReadonlyTools("omp")).toContain("cafe_result");
   });
 
   it.runIf(REAL_RUNTIMES)("passes the real Pi runtime when it is installed", async (ctx) => {

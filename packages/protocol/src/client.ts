@@ -725,6 +725,17 @@ export class CafeClient {
     return this.peer.request("order/resume-results", { threadId, orderId });
   }
 
+  /** v4-21: the whole result of an Order this Agent asked (replies, result reports, declines). */
+  async orderResult(threadId: string, orderId: string): Promise<{
+    threadId: string; orderId: string; status: string;
+    replies: Array<{ agentId: string; address?: string; text: string; at: number }>;
+    reports: Array<{ agentId: string; text: string }>;
+    declines: Array<{ agentId: string; address?: string; reason: string }>;
+  }> {
+    if (!this.peer) throw new Error("not connected to cafe daemon");
+    return this.peer.request("order/result", { threadId, orderId });
+  }
+
   private readonly askedOrders = new Map<string, string>();
 
   async cancel(threadId: string, orderId = this.askedOrders.get(threadId)): Promise<{

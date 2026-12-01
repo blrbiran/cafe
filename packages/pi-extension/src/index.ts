@@ -14,6 +14,33 @@ import { CafeClient, keepAlive, type OrderHandle } from "@cafe/protocol/client";
 const STATUS_KEY = "cafe";
 const COLLECTED_RESULT_CHARS = 1500;
 
+/**
+ * v4-21 (#271): how much reply text reaches a member's context. The person's transcript keeps the
+ * whole text (`details.fullText`); the message content — what the model reads, on every later turn —
+ * is clipped once, at send time, so it never changes and caches cleanly on pi and omp.
+ */
+export const CONTEXT_BUDGET = { note: 200, answer: 4_000, other: 1_200, message: 8_000, waitReply: 4_000, waitTotal: 12_000, collectedTotal: 8_000 } as const;
+export type ContextTier = "note" | "answer" | "other";
+
+/** Where the whole text is: the tool for every member, the CLI for a shell. */
+export function resultPointer(threadId: string, orderId: string): string {
+  return `cafe_result({ threadId: "${threadId}", orderId: "${orderId}" }) — or \`cafe thread ${threadId} --order ${orderId}\` in a shell`;
+}
+
+/** Keep the start and the end of a long text, say how much was left out, and where the rest is. */
+export function clipForContext(text: string, budget: number, pointer?: string): string {
+  if (text.length <= budget) return text;
+  const head = Math.floor(budget * 0.75);
+  const tail = Math.floor(budget * 0.15);
+  return `${text.slice(0, head)}\n… [${text.length - head - tail} more characters] …\n${text.slice(text.length - tail)}${pointer ? `\nFull text: ${pointer}` : ""}`;
+}
+
+/** A progress note: one line, the start of the text. */
+export function noteLine(text: string): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > CONTEXT_BUDGET.note ? `${flat.slice(0, CONTEXT_BUDGET.note)}… (progress note)` : flat;
+}
+
 export function daemonAddr(): string {
   return process.env.CAFE_DAEMON ?? `127.0.0.1:${DEFAULT_PORT}`;
 }
@@ -148,7 +175,7 @@ export function orderPrompt(order: Order, self?: AgentRecord, attachments?: Arra
     "",
     "Answer this Order directly; your final reply in this turn is sent back to the asker.",
     "If it is outside your responsibility or scope, call cafe_decline with a short reason instead of answering.",
-    "For long work, you may send interim progress with cafe_reply.",
+    "Send an interim with cafe_reply only when the plan changes or something blocks; the asker sees it without being woken.",
     "An unrelated new question → cafe_ask without escalate. To ask the sender of THIS Order a clarifying question, call cafe_ask with escalate=true (it creates a sub-thread; do not pass threadId). To assign linked work, call cafe_ask with delegate=true and an explicit to.",
     "A new Order defaults to this agent's home channel; pass channel to post elsewhere (channels are scopes, not secrets).",
   ].join("\n");
@@ -265,7 +292,7 @@ async function persist(fn: () => Promise<void>, tries = 30, delayMs = 1000): Pro
  * daemon's playbook only names capabilities this process really has. Update this list whenever a new
  * cafe_ask option is added (a stale list is detected by the playbook-consistency test).
  */
-export const PI_TOOL_FEATURES = ["ask", "delegate", "escalate", "broadcast", "collect", "report", "attach"];
+export const PI_TOOL_FEATURES = ["ask", "delegate", "escalate", "broadcast", "collect", "report", "attach", "result"];
 
 export default function cafe(pi: ExtensionAPI) {
   let client: CafeClient | undefined;
@@ -288,7 +315,7 @@ export default function cafe(pi: ExtensionAPI) {
    * alpha's binding, so alpha's close came back without parent IDs. A close removes its entry, and
    * the map is bounded so a long session cannot grow it without limit.
    */
-  let delegations = new Map<string, { parentThreadId: string; parentOrderId: string; childThreadId: string; wokeAt?: number; lastReply?: string }>();
+  let delegations = new Map<string, { parentThreadId: string; parentOrderId: string; childThreadId: string; wokeAt?: number; lastReply?: string; lastDecline?: string; replyShown?: boolean }>();
   const DELEGATIONS_MAX = 32;
   /** #260: bound the per-child map; the oldest finished child is the least useful to keep. */
   const trimDelegations = () => {
@@ -304,7 +331,7 @@ export default function cafe(pi: ExtensionAPI) {
     onEvent?: (env: ThreadEnvelope) => void;
     collected?: Map<string, string>;
     /** Interim replies and declines waiting for the coalescing window; one wake for the batch. */
-    pending?: string[];
+    pending?: Array<{ text: string; kind: "final" | "interim" | "other" }>;
     /** Event type of the last buffered reply, used only for the message details. */
     lastEvent?: string;
     /**
@@ -373,10 +400,24 @@ export default function cafe(pi: ExtensionAPI) {
   /** Coalesce interim replies and declines so one batch wakes at most one turn (#152). */
   const REPLY_COALESCE_MS = 250;
 
-  function sendReply(threadId: string, orderId: string, parts: string[], triggerTurn: boolean, event: string): void {
+  /**
+   * v4-21: each part is clipped on its own for the model (an interim-only batch becomes one-line
+   * progress notes; the answer this session asked for keeps up to 4 000 chars; anything else 1 200),
+   * and the whole text stays in `details.fullText` for the person's transcript.
+   */
+  function sendReply(threadId: string, orderId: string, parts: Array<{ text: string; kind: "final" | "interim" | "other" }>, triggerTurn: boolean, event: string): void {
     if (!parts.length) return;
+    const interimOnly = parts.every((p) => p.kind === "interim");
+    const pointer = resultPointer(threadId, orderId);
+    const view = parts.map((p) => (interimOnly ? noteLine(p.text) : clipForContext(p.text, p.kind === "final" ? CONTEXT_BUDGET.answer : CONTEXT_BUDGET.other, pointer)));
+    const full = parts.map((p) => p.text).join("\n\n");
+    const content = clipForContext(view.join("\n\n"), CONTEXT_BUDGET.message, pointer);
+    const tier: ContextTier = interimOnly ? "note" : parts.some((p) => p.kind === "final") ? "answer" : "other";
+    // A delegated child's answer reached this session here; its close wake must not inject it again.
+    const del = delegations.get(threadId);
+    if (del && parts.some((p) => p.kind === "final")) del.replyShown = true;
     pi.sendMessage(
-      { customType: "cafe-reply", content: parts.join("\n\n"), display: true, details: { threadId, orderId, event } },
+      { customType: "cafe-reply", content, display: true, details: { threadId, orderId, event, tier, ...(content !== full ? { fullText: full } : {}) } },
       { triggerTurn, deliverAs: "followUp" },
     );
   }
@@ -391,7 +432,9 @@ export default function cafe(pi: ExtensionAPI) {
     if (del) {
       // Remember the child's answer as it arrives, so the close wake can carry it.
       const reply = orderReplyView(env.event);
-      if (reply?.text) del.lastReply = reply.text;
+      // v4-21: only a conclusion is the child's answer; an interim is a progress note.
+      if (reply?.text && reply.final) del.lastReply = reply.text;
+      if (env.event.type === "order.declined") del.lastDecline = env.event.reason;
       if (env.event.type === "order.closed") {
         delegations.delete(env.threadId);
         if (lastDelegationWake !== env.threadId) {
@@ -400,14 +443,24 @@ export default function cafe(pi: ExtensionAPI) {
           // Hold the record for the report fallback after the wake (bounded by DELEGATIONS_MAX).
           delegations.set(env.threadId, del);
           trimDelegations();
-          const body = del.lastReply ? `☕ Reply from the child (threadId ${env.threadId}):\n\n${del.lastReply}` : describeThreadEvent(env, addrOf);
+          const pointer = resultPointer(env.threadId, env.orderId);
+          const body = del.replyShown
+            ? `☕ Its reply is above (threadId ${env.threadId}); the whole text: ${pointer}.`
+            : del.lastReply
+              ? `☕ Reply from the child (threadId ${env.threadId}):\n\n${clipForContext(del.lastReply, CONTEXT_BUDGET.answer, pointer)}`
+              : del.lastDecline
+                ? `☕ The child declined (threadId ${env.threadId}): ${clipForContext(del.lastDecline, CONTEXT_BUDGET.other)}`
+                : describeThreadEvent(env, addrOf);
           const lines = [
             `☕ Delegated child ${env.threadId} finished (${env.event.status}).`,
             ...(body ? [body] : []),
             `Parent Thread ${del.parentThreadId} · parent Order ${del.parentOrderId}.`,
             `When the work is complete, report it with cafe_reply({ finalResult: true, text }). To run another step first, call cafe_ask({ delegate: true, to, body, parentThreadId: "${del.parentThreadId}", parentOrderId: "${del.parentOrderId}" }).`,
           ];
-          pi.sendMessage({ customType: "cafe-reply", content: lines.join("\n\n"), display: true, details: { threadId: env.threadId, orderId: env.orderId, event: "order.closed" } }, { triggerTurn: true, deliverAs: "followUp" });
+          const fullBody = !del.replyShown && del.lastReply ? `☕ Reply from the child (threadId ${env.threadId}):\n\n${del.lastReply}` : undefined;
+          const content = lines.join("\n\n");
+          const fullText = fullBody && fullBody !== body ? lines.map((l) => (l === body ? fullBody : l)).join("\n\n") : undefined;
+          pi.sendMessage({ customType: "cafe-reply", content, display: true, details: { threadId: env.threadId, orderId: env.orderId, event: "order.closed", tier: "answer", ...(fullText ? { fullText } : {}) } }, { triggerTurn: true, deliverAs: "followUp" });
         }
         // #260: the regular path below must not wake a second time for this same close.
         const suppressed = asked.get(env.threadId);
@@ -442,7 +495,13 @@ export default function cafe(pi: ExtensionAPI) {
         return;
       }
       const joined = [...entry.collected.values(), "", text, "See the Thread for the complete results."].join("\n\n");
-      sendReply(env.threadId, env.orderId, [joined], true, env.event.type);
+      // v4-21: one wake for every collected answer, capped as a whole (items keep their own clip).
+      const pointer = resultPointer(env.threadId, env.orderId);
+      const content = clipForContext(joined, CONTEXT_BUDGET.collectedTotal, pointer);
+      pi.sendMessage(
+        { customType: "cafe-reply", content, display: true, details: { threadId: env.threadId, orderId: env.orderId, event: env.event.type, tier: "answer", ...(content !== joined ? { fullText: joined } : {}) } },
+        { triggerTurn: true, deliverAs: "followUp" },
+      );
       asked.delete(env.threadId);
       return;
     }
@@ -461,7 +520,7 @@ export default function cafe(pi: ExtensionAPI) {
       const pending = entry.pending ?? [];
       entry.pending = [];
       entry.interimOnly = undefined;
-      sendReply(env.threadId, env.orderId, [...pending, ...(text ? [text] : [])], pending.length > 0, env.event.type);
+      sendReply(env.threadId, env.orderId, [...pending, ...(text ? [{ text, kind: "other" as const }] : [])], pending.length > 0, env.event.type);
       asked.delete(env.threadId);
       return;
     }
@@ -470,9 +529,10 @@ export default function cafe(pi: ExtensionAPI) {
     if (entry.timer) clearTimeout(entry.timer);
     entry.timer = undefined;
     const pending = entry.pending ?? [];
-    entry.pending = [...pending, text];
+    const isFinal = orderReplyView(env.event)?.final === true;
+    const conclusion = env.event.type === "order.declined" || isFinal;
+    entry.pending = [...pending, { text, kind: isFinal ? "final" : conclusion ? "other" : "interim" }];
     entry.lastEvent = env.event.type;
-    const conclusion = env.event.type === "order.declined" || orderReplyView(env.event)?.final === true;
     // A batch stays "interim only" while every item in it is an interim; one conclusion clears it.
     entry.interimOnly = entry.interimOnly === false ? false : !conclusion;
     entry.timer = setTimeout(() => {
@@ -485,7 +545,11 @@ export default function cafe(pi: ExtensionAPI) {
     }, REPLY_COALESCE_MS);
   }
 
+  /** v4-21: the latest Order this session asked per Thread, kept after it closes (for cafe_result). */
+  const lastAskedOrder = new Map<string, string>();
   function track(threadId: string, entry: Asked): void {
+    lastAskedOrder.set(threadId, entry.orderId);
+    while (lastAskedOrder.size > 256) lastAskedOrder.delete(lastAskedOrder.keys().next().value!);
     asked.set(threadId, entry);
     const buf = early.get(threadId);
     early.delete(threadId);
@@ -846,7 +910,9 @@ export default function cafe(pi: ExtensionAPI) {
     return new Text(`${head}\n${options.expanded ? body : body.split("\n").slice(0, 6).join("\n")}`, 1, 0);
   });
   pi.registerMessageRenderer("cafe-reply", (message, _options, theme) => {
-    const content = typeof message.content === "string" ? message.content : "";
+    // v4-21: the person reads the whole text; the model's copy (`content`) may be clipped.
+    const fullText = (message as { details?: { fullText?: unknown } }).details?.fullText;
+    const content = typeof fullText === "string" ? fullText : typeof message.content === "string" ? message.content : "";
     const [first = "", ...rest] = content.split("\n");
     return new Text(`${theme.fg("accent", first)}${rest.length ? `\n${rest.join("\n")}` : ""}`, 1, 0);
   });
@@ -1080,7 +1146,8 @@ export default function cafe(pi: ExtensionAPI) {
         signal?.addEventListener("abort", onAbort, { once: true });
         const onEvent = (env: ThreadEnvelope) => {
           const line = env.event.type === "order.closed" ? undefined : describeThreadEvent(env, addrOf);
-          if (line) replies.push(line);
+          // v4-21: a tool result stays in context too; each reply and the whole result are bounded.
+          if (line) replies.push(clipForContext(line, CONTEXT_BUDGET.waitReply, resultPointer(env.threadId, env.orderId)));
           if (env.event.type === "order.closed") {
             signal?.removeEventListener("abort", onAbort);
             asked.delete(env.threadId);
@@ -1097,9 +1164,32 @@ export default function cafe(pi: ExtensionAPI) {
       return text(
         [
           ...warnings,
-          `Order ${orderId} (threadId ${threadId}) ${status}.\n\n${replies.join("\n\n") || "(no replies)"}\n\nTo follow up with whoever answered, call cafe_ask with threadId "${threadId}".`,
+          `Order ${orderId} (threadId ${threadId}) ${status}.\n\n${clipForContext(replies.join("\n\n"), CONTEXT_BUDGET.waitTotal, resultPointer(threadId, orderId)) || "(no replies)"}\n\nTo follow up with whoever answered, call cafe_ask with threadId "${threadId}".`,
         ].join("\n\n"),
       );
+    },
+  });
+
+  pi.registerTool({
+    name: "cafe_result",
+    label: "cafe result",
+    description: "Read the whole result of an Order you asked (every final reply, result report and decline). Cafe messages in your context keep only the start and end of long answers and name this tool when text was left out.",
+    parameters: Type.Object({
+      threadId: Type.String(),
+      orderId: Type.Optional(Type.String({ description: "The exact Order; defaults to the latest Order you asked in this Thread." })),
+    }),
+    async execute(_id, params) {
+      const c = requireClient();
+      const orderId = params.orderId ?? asked.get(params.threadId)?.orderId ?? lastAskedOrder.get(params.threadId);
+      if (!orderId) throw new Error(`pass orderId: this session has no Order on record for thread ${params.threadId}`);
+      const r = await c.orderResult(params.threadId, orderId);
+      const lines = [
+        `Order ${r.orderId} (threadId ${r.threadId}): ${r.status}`,
+        ...r.replies.flatMap((x) => ["", `## ${x.address ?? x.agentId}`, x.text]),
+        ...r.reports.flatMap((x) => ["", `## ${addrOf(x.agentId)} (result report)`, x.text]),
+        ...r.declines.flatMap((x) => ["", `## ${x.address ?? x.agentId} declined`, x.reason]),
+      ];
+      return text(lines.join("\n") || "(no result yet)");
     },
   });
 

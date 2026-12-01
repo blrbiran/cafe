@@ -406,6 +406,72 @@ describe("pi extension", () => {
     expect(wakes[0]?.message.content).toContain("ALPHA-DONE");
   });
 
+  // v4-21 (#271): the model's copy is clipped once at send time; the person's transcript keeps it all.
+  it("clips a long answer for the model, keeps the whole text for the person, and cafe_result returns it", async () => {
+    const { pi, root } = await setup();
+    const long = `START-${"x".repeat(5_000)}-END`;
+    const agent = await barista(root.addr, identity("alpha"), async (h) => { await h.ack(); await h.reply(long); });
+    cleanup.push(() => agent.client.close());
+    const sent = await pi.tools.get("cafe_ask").execute("v421a", { body: "long answer please", to: "alpha" });
+    const threadId = /threadId ([A-Z0-9]+)/.exec(sent.content[0].text)![1]!;
+    await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-reply" && s.options.triggerTurn));
+    const wake = pi.sent.find((s) => s.message.customType === "cafe-reply" && s.options.triggerTurn)!;
+    const content = String(wake.message.content);
+    expect(content.length).toBeLessThan(4_600);
+    expect(content).toContain("START-");
+    expect(content).toContain("-END");
+    expect(content).toMatch(/more characters/);
+    expect(content).toContain(`cafe_result({ threadId: "${threadId}"`);
+    expect(String((wake.message.details as { fullText?: string }).fullText)).toContain(long);
+    expect((wake.message.details as { tier?: string }).tier).toBe("answer");
+    const full = await pi.tools.get("cafe_result").execute("v421r", { threadId });
+    expect(full.content[0].text).toContain(long);
+  });
+
+  it("keeps a short answer whole, and turns an interim-only batch into one-line notes", async () => {
+    const { pi, root } = await setup();
+    const answer = `A${"y".repeat(3_000)}Z`;
+    const progress = `P${"p ".repeat(800)}Q`;
+    const agent = await barista(root.addr, identity("alpha"), async (h) => {
+      await h.ack();
+      await h.reply(progress, false);
+      await new Promise((r) => setTimeout(r, 500));
+      await h.reply(answer);
+    });
+    cleanup.push(() => agent.client.close());
+    await pi.tools.get("cafe_ask").execute("v421b", { body: "work", to: "alpha" });
+    await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-reply" && s.options.triggerTurn));
+    const note = pi.sent.find((s) => s.message.customType === "cafe-reply" && !s.options.triggerTurn)!;
+    expect((note.message.details as { tier?: string }).tier).toBe("note");
+    expect(String(note.message.content)).not.toContain("\n");
+    expect(String(note.message.content).length).toBeLessThan(260);
+    expect(String((note.message.details as { fullText?: string }).fullText)).toContain("Q");
+    const wake = pi.sent.find((s) => s.message.customType === "cafe-reply" && s.options.triggerTurn)!;
+    expect(String(wake.message.content)).toContain(answer);
+    expect((wake.message.details as { fullText?: string }).fullText).toBeUndefined();
+  });
+
+  it("clips a long decline at the smaller budget", async () => {
+    const { pi, root } = await setup();
+    const agent = await barista(root.addr, identity("alpha"), async (h) => { await h.decline(`R${"r".repeat(2_000)}S`); });
+    cleanup.push(() => agent.client.close());
+    await pi.tools.get("cafe_ask").execute("v421c", { body: "not yours", to: "alpha" });
+    await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-reply" && String(s.message.content).includes("declined")));
+    const msg = pi.sent.find((s) => s.message.customType === "cafe-reply" && String(s.message.content).includes("declined"))!;
+    expect(String(msg.message.content).length).toBeLessThan(1_700);
+    expect(String((msg.message.details as { fullText?: string }).fullText)).toContain("S");
+  });
+
+  it("bounds a wait:true tool result", async () => {
+    const { pi, root } = await setup();
+    const agent = await barista(root.addr, identity("alpha"), async (h) => { await h.ack(); await h.reply(`W${"w".repeat(9_000)}V`); });
+    cleanup.push(() => agent.client.close());
+    const r = await pi.tools.get("cafe_ask").execute("v421d", { body: "wait for it", to: "alpha", wait: true });
+    const text = String(r.content[0].text);
+    expect(text.length).toBeLessThan(5_500);
+    expect(text).toContain("cafe_result(");
+  });
+
   // #152 (prototype section F): a burst of final replies must share the coalescing window too, so
   // three targets answering at once is one wake, not one wake per final.
   it("coalesces near-simultaneous final replies into one wake", async () => {
@@ -890,6 +956,28 @@ describe("delegation continuation (#120/#197 rev.4)", () => {
     expect(text).toContain("CHILD-RESULT");
     expect(text).toContain(`Parent Thread ${parent.threadId}`);
     expect(text).toContain(`parent Order ${parent.orderId}`);
+  }, 30_000);
+
+  it("injects a long delegated child's conclusion once, clipped for the model and whole for the person (v4-21)", async () => {
+    const { pi, c, root } = await setup();
+    const rootAddr = root.addr;
+    const long = `CHILD-${"c".repeat(6_000)}-TAIL`;
+    const worker = await barista(rootAddr, identity("worker", { description: "works" }), async (h) => { await h.ack(); await h.reply(long); });
+    cleanup.push(() => worker.client.close());
+    await c.ask({ body: "build the feature", to: "widgets", deadlineMs: 60_000 });
+    await waitFor(() => orders(pi).length === 1);
+    const first = await pi.tools.get("cafe_ask").execute("d421", { body: "step one", to: "worker", delegate: true });
+    const child = /threadId ([A-Z0-9]+)/.exec(first.content[0].text)![1]!;
+    await runTurn(pi, "delegated, waiting");
+    await untilClosed(c, child);
+    await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-reply" && s.options?.triggerTurn === true), 5000);
+    await new Promise((r) => setTimeout(r, 600));
+    const carrying = pi.sent.filter((s) => s.message.customType === "cafe-reply" && String(s.message.content).includes("CHILD-"));
+    expect(carrying).toHaveLength(1);
+    const content = String(carrying[0]!.message.content);
+    expect(content.length).toBeLessThan(5_500);
+    expect(content).toContain("cafe_result(");
+    expect(String((carrying[0]!.message.details as { fullText?: string }).fullText)).toContain(long);
   }, 30_000);
 
   // #260 (second defect): `delegation` was a single variable, so delegating a second child dropped

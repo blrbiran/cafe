@@ -41,4 +41,9 @@ describe("playbook boundaries (#127, #128)", () => {
     expect(play(roster[1]!)).toMatch(/name the branch and the commit/);
     expect(play(roster[0]!)).toMatch(/merging stays with the person/);
   });
+
+  // v4-21 (#271): interims are cheap to show and expensive to read; ask for fewer.
+  it("asks for an interim only when the plan changes or something blocks", () => {
+    expect(play(roster[0]!)).toMatch(/Send an interim only when the plan changes or something blocks/);
+  });
 });
