@@ -85,20 +85,24 @@ describe("collect all (v4-11)", () => {
       await h.reply("fast");
     });
     cleanup.push(() => fast.client.close());
+    let slowReplied = false;
     const slow = await barista(d.addr, identity("slow"), async (h) => {
       await h.ack();
       const stop = keepAlive(h, FAST.heartbeatIntervalMs);
-      await new Promise((r) => setTimeout(r, 300));
+      await new Promise((r) => setTimeout(r, 1500));
       stop();
-      await h.reply("slow");
+      slowReplied = true;
+      await h.reply("slow").catch(() => {});
     });
     cleanup.push(() => slow.client.close());
     const c = await customer(d.addr);
     cleanup.push(() => c.close());
 
-    const started = Date.now();
+    // Causality, not a wall clock (it flaked at 298 ms vs 250 under load): the first answer plus the
+    // grace closes the Thread while the slow member is still working.
     const res = await c.ask({ body: "everyone", broadcast: true });
-    await untilClosed(c, res.threadId, res.orderId);
-    expect(Date.now() - started).toBeLessThan(250);
+    const events = await untilClosed(c, res.threadId, res.orderId);
+    expect(slowReplied).toBe(false);
+    expect(events.some((e) => e.event.type === "order.replied")).toBe(true);
   });
 });
