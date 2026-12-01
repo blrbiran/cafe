@@ -172,10 +172,102 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **A Thread page shows the Thread's channel (round 47, #119).** Once the Thread loads, `App.tsx` replaces the URL's channel with the Thread's (`location.replace`, so Back is unchanged) and only when the result reads back as that channel. The Feed's advanced filters are an inline row under the bar (owner, r47), never a popover over the cards.
 - **The runtime probe document is written atomically (round 47).** The extension writes `CAFE_PROBE_OUT` with tmp + rename; test fakes must do the same (a plain write raced the reader under load). `sourceNewerThanBuild()` never throws (doctor must always answer) and is cached 5 s.
 - **`cafe host invite` prints one runnable command (round 47, #247).** Real address, token (`CAFE_TOKEN` first, as `api()` uses), code and CA pin; other addresses are named, not repeated as commands (the one-invite rule above still holds). `cafe root show` stays a template and points at it.
+- **The daemon never blocks on a child process (round 48).** The read-only probe and its `--version` check use async `spawn` with a timeout (`runAsync` in `supervisor.ts`); `spawnSync` there froze HTTP/WebSocket/pings for up to ~16 s per probe and made `cafe` time out on a busy machine. Each probe retry doubles the deadline (4 s → 8 s → 16 s, cap 30 s); a final `probe_timeout` is worded "did not finish in time … retry", never "runtime is unsupported". The same rule for doctor: only ENOENT is "not on PATH".
+- **Roster comparisons ignore key order (round 48).** `sameJson`/`canonicalJson` (`packages/protocol`) for the restore check (`rosterFileMatches`) and both `team/sync` re-reads. A byte compare kept every daemon restart from respawning a team whose `.cafe` names the team at the top level.
+- **A report goes to whoever asked (round 48, v4-22).** `order/report` authorizes only the reporter (protected delivered recipient of that exact Order, Order closed) — the asker may be a person or an Agent. The asking pi/omp session remembers its `done` Orders (by orderId, 64 / 24 h), wakes once per Order on the first `order.reported` (later ones shown only), and catches up through `order/resume-results` on reconnect. `cafe_reply({finalResult})` finishes an Agent's Order with one final reply (no report) and refuses while a delegated task of *another* Order woke after the active one; reporting that task clears the guard. Do not reintroduce a human-only report.
+- **The front door does not redo another asker's failed request (round 48).** Playbook: reply with what failed and how to retry; act only if the asker asks. Observed live twice (orch resent a person's failed review and test run after mon reported them).
+- **A reviewer runs the tests itself (round 48, owner chose option b).** Playbook (members): on review, `git checkout --detach <commit>` in your own directory, run the tests, paste the command and raw output, do not commit. teamlab: rev is `dir: worktrees/rev` (a detached worktree) with `access: write`.
+- **A misspelled recipient says "did you mean" (round 48).** `suggest.ts` (edit distance ≤ 1 for ≤ 4 chars, else ≤ 2); failure codes unchanged; an unknown name is "unknown target X" or, in a team channel, "no member or duty named X in team T" — never "duty X".
+- **The rail counts rosters, not only registered Agents (round 48, #126).** A member that disconnects leaves the registry, so `groupAgents`/`teamsIn` take `/api/teams` rosters too; a fully offline team shows `0/total`.
 
 ## 5. Waiting on the user (start the next session here)
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
+
+### 2026-12-02 — Dogfooding round 48: reviewer runs tests, reports reach Agent askers, probe no longer blocks the daemon
+
+- **Resume / state at hand-off.** Work on `fix/dogfooding-r48`, merged into `main` and pushed (owner
+  authorized the push for this round). Check with `git status --short --branch` and
+  `git rev-list --left-right --count main...origin/main` (no hash written here). The live Root runs this
+  code; `cafe doctor` green. teamlab members are **stopped** (`cafe team start` in
+  `cafe_teamtest/teamlab` brings them back). teamlab repo: commit "rev gets its own detached worktree"
+  on its `main`; dev's branch `dev` has `3ee4648` (countWords) on top of `5ffc6c3`, not merged (the
+  person merges). teamlab's own ledger `ledger/ISSUES.md` has mon's entry #1 (D1 below).
+- **Owner decisions this round (2026-12-02).** Push of r47 done. Read-only reviewer: **option (b)** —
+  rev writes, in its own worktree, detached at the commit under review. Ledger analysis plan approved;
+  #126 rail: change, then screenshots (no prototype). Two paid runs, separate (A: dev→rev; B: #128).
+- **What changed (code).**
+  - Playbook: members paste the test command + raw output; a reviewer checks out the exact commit
+    detached in its own dir and runs the tests itself; front door names branch+commit when assigning a
+    review, does not redo another asker's failed request, reports "to whoever asked (a person or an
+    Agent)", and knows that wake-turn text reaches nobody without `cafe_reply`.
+  - #126: offline team keeps its rail row (`0/4`) and the Teams count (screenshots
+    `output/playwright/r48-offline-team-{1440,390}.png`).
+  - Supervisor: async read-only probe (no daemon freeze), doubling retry deadline, honest timeout text.
+  - Daemon restart respawns team members again (key-order-independent roster compare).
+  - Recipients: "did you mean"; "no member or duty named X in team T"; "unknown target X".
+  - **v4-22** (spec `docs/specs/v4-22-agent-asker-report.md` rev.2, plan `docs/plans/v4-22-…`;
+    independent spec review "approve with changes", all 8 points folded in; code review found one
+    medium defect, fixed): reports reach an Agent that asked.
+  - Doctor: a slow `--version` is "did not answer within 3 s", not "not on PATH".
+- **Live runs (paid, approved).**
+  - **A — dev→rev with rev running tests: pass.** Thread `01M8S78PGCNN5WRC1XRYEFQMGV`: dev committed
+    `3ee4648` on `dev`; rev checked it out detached in `worktrees/rev`, ran `node --test 'test/*.test.js'`
+    itself (15/15, raw output pasted), did not commit; orch's 5-line report; `taskStatus done`,
+    `reportedOrderId` = its Order.
+  - **B — #128 monitor.** Two mistyped Orders (`--to revewer`, `01M8S7VZXC…`, `01M8S7W10S…`): mon
+    judged them the asker's typo (not a defect), told orch, and orch **resent the review on its own**
+    (D2). A single-sample failure (dev killed mid-Order, `01M8S7WDTA8BXHD83G9VA1DVNP`, "lost (missed
+    heartbeats)"): mon and orch both said it happened once and could not be confirmed (#128 c2 / #127
+    c3 met); orch again resent it to dev (D2, second time). Asked to assess the two pairs, mon found a
+    real defect from the Thread records and wrote `teamlab/ledger/ISSUES.md` #1 (`issuemd check` 0
+    errors): "orch closes delegated Orders as done but never relays the results" — root cause D1
+    (report path was human-only; the asker stopped listening). Its entry cites ids/times/command but
+    no raw command output, and its suggested fix ("keep the parent open") is the rejected v4-15 rev.3.
+  - **C — live check of v4-22 (mon asks orch, orch delegates, report reaches mon): NOT run.** The
+    auto-mode classifier refused a third paid run in the owner's absence. Needs the owner's OK.
+- **Findings recorded (not product bugs).** Machine load was 30–170 from other processes (ffmpeg,
+  python) during this round: four cross-Host tests in `team-sessions`/`escalate` fail at that load on
+  `main` too and pass at normal load — not caused by this round, not "fixed" by loosening limits.
+  `/opt/homebrew/bin/claude` is 2.0.19 and fails `test:claude-plugin` ("Unrecognized key 'network'");
+  with the nvm Claude 2.1.332 it passes 6/6 — put a current `claude` first on PATH.
+- **Verification.** typecheck; web check + build; full suite run twice — **1325 / 2 skipped**, then
+  after the last two commits **1328 passed / 2 skipped (1330)**; `routing:eval` 67/67;
+  `test:claude-plugin` 6/6 (Claude 2.1.332); `test:release` all ok (incl. the real pi/omp read-only
+  probe). Independent review: spec v4-22 (8 points, folded in) and code (1 medium, fixed).
+- **Needs the owner:**
+  - Approve paid run C (verifies v4-22 live: mon → orch → delegate → report reaches mon).
+  - Screenshots `output/playwright/r48-offline-team-*`.
+  - Optional: should an Agent-asked delegated task show `awaiting_report` like a person's? (today
+    never — §4 round 37/45; v4-22 keeps it).
+  - Optional: when someone writes `to: <a person's label>` (orch tried `to: "r48"`), should cafe say
+    "that is a person; reply on their Thread" instead of "no member or duty named r48"? (#275 only
+    covers the parent-chain asker.)
+- **Next session — start here.** (1) Ask for run C and run it (`cafe team start`, then ask mon to
+  `cafe_ask` orch for a delegated re-test; check `order.reported` on the parent and a `cafe-reply`
+  with `event: order.reported` in mon's log `~/.cafe/logs/barista-mon-*.log`). (2) Ledger: pass the
+  recommendations below to the tester. (3) Scratch: `output/r48-seed.ts` (offline-team seed),
+  `output/r48-rostercmp.ts`, run logs `output/r48-run*.txt`.
+- **Suggested skills for the next agent:** `superpowers:using-superpowers`, `superpowers:brainstorming`
+  before new behaviour, `superpowers:systematic-debugging` for flakes (check `uptime` first),
+  `superpowers:verification-before-completion`, `issuemd` to read ledgers, `playwright` for Web shots.
+- **Ledger retest recommendations (plain text, read-only ledger; ledger last reviewed at round 44):**
+  - #200 → close: all criteria met (criterion 4 in round 47: unknown cafe tool parameters are refused with "did you mean").
+  - #197 → close: criterion 5 met live in round 47 and again in round 48 run A (thread 01M8S78PGCNN5WRC1XRYEFQMGV: taskStatus done, reportedOrderId set).
+  - #124 → close: criteria 1/2 met live (round 48 run A: rev checked out 3ee4648 detached in its own worktree, ran the tests itself, report names branch dev + commit, merge left to the person). Owner chose option (b) for the reviewer.
+  - #127 → close: c1 (headless read-only is enforced by the probe; TUI access is the terminal's, stated), c2 playbook, c3 met live round 48 (single sample "can't confirm, only happened once"), c4 spec v4-11.
+  - #128 → c2/c4 met; c1 met with a caveat: mon wrote teamlab/ledger/ISSUES.md #1 itself (issuemd check 0 errors, ids/times/command) after being pointed at two Thread pairs — the entry has no raw command output; c3 (Web/status shows mon's entries) only via its message to orch. Suggest close or narrow c3.
+  - #126 → close: c2 now also for a fully offline team (round 48 fix: the rail and the Teams count use the roster; screenshot r48-offline-team-1440.png shows teamlab 0/4).
+  - #176 → close: c1 met; c3 decidable rule in the playbook ("answer yourself only when it needs no file changes and no commands beyond reading"); c2 withdrawn by the owner.
+  - #189 → close: c4 roster note names the publisher (`by`), c5 POST /api/baristas {members}.
+  - #119 → close: c1 thread page moves the rail to the Thread's channel (round 47), c3 hide, c4 warning on a new channel.
+  - #186 → close with revised c2: orphans reported by orphanArtifacts()/doctor; pendingPulls give up after bounded attempts; staged cleanup every 24 h.
+  - #247 → close: cafe host invite prints one runnable command (round 47).
+  - #266 → close: stale-tab banner verified in a real browser (round 47); doctor warns when Web source is newer than the build.
+  - #271 → close with revised c5: long text is clipped once at send time with a cafe_result pointer (v4-21), verified live in round 47.
+  - #277 → close as fixed by v4-20 with revised c1: the copy is "set aside" (leaves the active list), not cancelled.
+  - #18 → 延后 (read-only token needs per-machine/per-person credentials). #27 → 延后 (fleet upgrade). #33 → 决定不改 (no virtual list). #39 → keep 观察. #73 → waits for the owner's choice of orca integration.
+  - New for the tester to verify (round 48): (a) `cafe ask --to revewer --channel teamlab x` → "no member or duty named revewer in team teamlab (did you mean reviewer?)"; (b) `cafe daemon stop && cafe daemon start` with teamlab running → its headless members come back without `cafe team start`; (c) on a busy machine a read-only member start says "did not finish in time … retry", never "unsupported", and `cafe` stays responsive meanwhile.
 
 ### 2026-12-02 — Dogfooding round 47: ledger triage, Feed filter row, strict tool params, live team runs
 
