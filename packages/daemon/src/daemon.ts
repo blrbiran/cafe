@@ -1961,6 +1961,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       members: this.rosterEntries(next),
       change: { added, removed, updated },
       ...(next.removed ? { removedTeam: true } : {}),
+      by: { host: next.host, ...(this.store.getKv<Record<string, string>>("rosterOwners")?.[rosterKey(next)] ? { dir: this.store.getKv<Record<string, string>>("rosterOwners")![rosterKey(next)] } : {}) },
     };
     for (const r of this.registry.all()) {
       if (r.host !== this.host || r.team !== next.team || r.teamChannel !== next.channel || r.agentId === opts.skipAgentId) continue;

@@ -1318,6 +1318,20 @@ program
     out(r.dryRun ? `would delete ${what}\nrun again with --yes to delete` : `deleted ${what}`, r);
   });
 
+/**
+ * #189: ask the daemon to start (or sync) roster members by NAME; the roster is read from disk.
+ * A daemon from before this change refuses the `members` field, so retry once with the older
+ * roster-shaped `team` body (same selection).
+ */
+async function startTeamMembers(dir: string, body: { members: string[]; sync?: boolean }, legacy: Record<string, unknown>): Promise<unknown> {
+  try {
+    return await api("/api/baristas", { method: "POST", body: JSON.stringify({ dir, ...body }) });
+  } catch (err) {
+    if (!/unknown field\(s\): members/.test((err as Error).message)) throw err;
+    return api("/api/baristas", { method: "POST", body: JSON.stringify({ dir, ...legacy }) });
+  }
+}
+
 program
   .command("threads")
   .description("list recent threads")
@@ -2180,7 +2194,7 @@ team
     // has not registered yet still shows up (and `to: <team>` resolves) (v4-11 review).
     const publish = missingHeadless.length ? missingHeadless : selected;
     if (publish.length) {
-      await api("/api/baristas", { method: "POST", body: JSON.stringify({ dir: rosterDir, team: { ...spec, members: publish } }) });
+      await startTeamMembers(rosterDir, { members: publish.map((m) => m.name) }, { team: { ...spec, members: publish } });
     }
     const requested = new Set(missingHeadless.map((m) => m.name));
     const launched = requested.size
@@ -2317,7 +2331,7 @@ team
       const trackedWarning = trackedRosterWarning(rosterDir);
       if (trackedWarning) console.error(trackedWarning);
       if (ignored.length) console.error(tuiAccessNotice(ignored));
-      const result = await api("/api/baristas", { method: "POST", body: JSON.stringify({ dir: rosterDir, team: spec, sync: true }) }) as { publishPending?: boolean };
+      const result = await startTeamMembers(rosterDir, { members: spec.members.map((m) => m.name), sync: true }, { team: spec, sync: true }) as { publishPending?: boolean };
       out(`roster ${spec.name} (#${spec.channel}) synced locally${result.publishPending ? "; Root publication pending" : ""} from ${rosterDir}`, result);
     } catch (error) {
       // Let the Daemon safety-stop workers/TUIs even when a local roster cannot be parsed.

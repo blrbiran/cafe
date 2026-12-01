@@ -183,6 +183,8 @@ export const TeamRosterUpdate = z.object({
   change: z.object({ added: z.array(z.string()).default([]), removed: z.array(z.string()).default([]), updated: z.array(z.string()).default([]) }),
   /** The team was removed; drop the playbook and stop addressing it. */
   removedTeam: z.boolean().optional(),
+  /** #189: who published this roster (the Host and its roster directory), so a member sees the source. */
+  by: z.object({ host: z.string(), dir: z.string().optional() }).optional(),
 });
 export type TeamRosterUpdate = z.infer<typeof TeamRosterUpdate>;
 
@@ -201,7 +203,9 @@ export function describeRosterChange(update: TeamRosterUpdate): string {
   const now = `Now: ${update.members.map((m) => m.name).join(", ")}.`;
   const front = update.members.find((m) => m.frontDoor);
   const frontDoor = front ? ` The front door is ${front.name}.` : "";
-  return `Team ${update.team} roster changed (revision ${update.revision}): ${parts || "members updated"}. ${now}${frontDoor}`;
+  // #189: name the source, so a member removed by an unexpected roster can see where it came from.
+  const by = update.by?.dir ? ` Published from ${update.by.dir} on ${update.by.host}.` : "";
+  return `Team ${update.team} roster changed (revision ${update.revision}): ${parts || "members updated"}. ${now}${frontDoor}${by}`;
 }
 
 /**

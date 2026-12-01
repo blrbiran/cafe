@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ThreadMeta } from "@cafe/protocol";
 import { bucketOf, inFilter } from "../packages/web/src/outcome.ts";
-import { typoOf } from "../packages/web/src/ui/ChannelManager.tsx";
+import { typoOf } from "../packages/web/src/channels.ts";
 import type { ChannelInfo } from "../packages/web/src/api.ts";
 
 const meta = (patch: Partial<ThreadMeta>): ThreadMeta => ({

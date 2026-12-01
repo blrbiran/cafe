@@ -1227,11 +1227,13 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
       const body = await readJson(req);
       // Unknown fields are refused, not ignored: `bin`/`args` used to start any local executable,
       // and silently ignoring them would start the default pi instead (#65).
-      const allowed = new Set(["dir", "agent", "access", "model", "tui", "thread", "member", "teamDir", "team", "sync"]);
+      const allowed = new Set(["dir", "agent", "access", "model", "tui", "thread", "member", "teamDir", "team", "members", "sync"]);
       const extra = Object.keys(body).filter((k) => !allowed.has(k));
       if (extra.length) throw new RpcError("bad_request", `unknown field(s): ${extra.join(", ")}; cafe only starts its own agents (pi, omp, codex, claude)`);
       const { dir, agent, access, model, tui, thread, member, teamDir, team } = body;
-      if (body.team !== undefined) {
+      // #189: `members` (names) says who to start; the roster itself is always read from disk. `team`
+      // is the older, roster-shaped form of the same selection, kept for an older CLI.
+      if (body.members !== undefined || body.team !== undefined) {
         // A full roster from `cafe team start`. The body only selects member NAMES: the roster on
         // disk is authoritative for the channel, agent and bin, so a network caller cannot choose
         // which executable this Host runs (#65; v4-11 review).
@@ -1252,8 +1254,10 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
           }
           throw new RpcError("bad_request", (err as Error).message);
         }
-        const selection = TeamSpec.parse(team);
-        const names = selection.members.map((m) => m.name);
+        if (body.members !== undefined && (!Array.isArray(body.members) || !body.members.every((n: unknown) => typeof n === "string" && n))) {
+          throw new RpcError("bad_request", "members must be a list of roster names");
+        }
+        const names: string[] = body.members !== undefined ? body.members : TeamSpec.parse(team).members.map((m) => m.name);
         const known = doc.team.members.map((m) => m.name);
         const unknown = names.filter((n) => !known.includes(n));
         if (unknown.length) throw new RpcError("bad_request", `unknown member(s): ${unknown.join(", ")}; roster: ${known.join(", ")}`);
