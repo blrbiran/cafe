@@ -7512,7 +7512,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     else checks.push({ name: "config", level: "ok", detail: "config.yml matches the running daemon" });
 
     // The source check first: its next step (build, then restart) also covers a stale served build.
-    if (webBuildBehind) checks.push({ name: "web", level: "warn", detail: "the Web source changed after the last build; pages show the older UI", next: "npm run build:web, then cafe daemon restart" });
+    if (webBuildBehind) checks.push({ name: "web", level: "warn", detail: "Web source files are newer than the last build; pages may show an older UI", next: "npm run build:web, then cafe daemon restart" });
     else if (webStale) checks.push({ name: "web", level: "warn", detail: "the build on disk is newer than the one served", next: "cafe daemon restart" });
 
     // v4-20 (#154): copies of another Host's open Orders whose owner has been away for long.
