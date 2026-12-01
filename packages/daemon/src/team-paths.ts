@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { sameJson } from "@cafe/protocol";
 import { readCafeFile } from "@cafe/protocol/cafe-file";
 
 export type PathGrantState = "active" | "stale" | "revoked" | "revoked-pending";
@@ -158,4 +159,14 @@ export function effectiveMemberAccess(member: { mode?: "headless" | "tui"; acces
     return "host-managed";
   }
   return member.access ?? "read-only";
+}
+
+/**
+ * Whether the roster file still says what was saved (r48). Key order does not count: a parsed `.cafe`
+ * and a TeamSpec order `name` differently, and a byte-for-byte compare kept every daemon restart from
+ * respawning the team's headless members ("roster changed since the last sync").
+ */
+export function rosterFileMatches(rosterDir: string, saved: unknown): boolean {
+  const current = readCafeFile(join(rosterDir, ".cafe")).team;
+  return current !== undefined && sameJson(current, saved);
 }

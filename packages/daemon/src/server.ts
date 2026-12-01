@@ -11,7 +11,7 @@ import { dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ulid } from "ulid";
 import { WebSocketServer } from "ws";
-import { CreateOrderParams, Methods, TeamSpec, type ThreadEnvelope } from "@cafe/protocol";
+import { CreateOrderParams, Methods, sameJson, TeamSpec, type ThreadEnvelope } from "@cafe/protocol";
 import { loadTeamMember, readCafeFile } from "@cafe/protocol/cafe-file";
 import { RpcError } from "@cafe/protocol/peer";
 import { joinCommandsFor, type Daemon } from "./daemon.ts";
@@ -1220,7 +1220,7 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     const team = doc.team!;
     daemon.assertRosterOwner(rosterDir, team);
     const result = await sup.syncTeam(rosterDir, team, () => {
-      if (JSON.stringify(readCafeFile(file).team) !== JSON.stringify(team)) throw new RpcError("conflict", "the roster changed during sync; retry with the current file");
+      if (!sameJson(readCafeFile(file).team, team)) throw new RpcError("conflict", "the roster changed during sync; retry with the current file");
       daemon.assertRosterOwner(rosterDir, team);
     });
     if (result.pending.length) throw new RpcError("revocation_pending", `waiting for these workers to stop: ${result.pending.join(", ")}`);
@@ -1314,7 +1314,7 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
         if (body.sync === true) {
           daemon.assertRosterOwner(rosterDir, doc.team);
           reconciliation = await sup.syncTeam(rosterDir, doc.team, () => {
-            if (JSON.stringify(readCafeFile(file).team) !== JSON.stringify(doc.team)) throw new RpcError("conflict", "the roster changed during sync; retry with the current file");
+            if (!sameJson(readCafeFile(file).team, doc.team)) throw new RpcError("conflict", "the roster changed during sync; retry with the current file");
             daemon.assertRosterOwner(rosterDir, doc.team!);
           });
           if (reconciliation.pending.length) throw new RpcError("revocation_pending", `waiting for these workers to stop: ${reconciliation.pending.join(", ")}`);

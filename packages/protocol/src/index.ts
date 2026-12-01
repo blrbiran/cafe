@@ -189,6 +189,25 @@ export const TeamRosterUpdate = z.object({
 export type TeamRosterUpdate = z.infer<typeof TeamRosterUpdate>;
 
 /**
+ * JSON with sorted object keys, for comparing or hashing parsed documents. r48: comparing a roster
+ * with JSON.stringify depended on key order (a parsed `.cafe` appends `team.name`, a TeamSpec puts it
+ * first), so an unchanged roster read as changed.
+ */
+export function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    return `{${Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+/** Same JSON content regardless of key order; `undefined` properties count as absent. */
+export function sameJson(a: unknown, b: unknown): boolean {
+  const wire = (v: unknown) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
+  return canonicalJson(wire(a)) === canonicalJson(wire(b));
+}
+
+/**
  * #115: the one-line note an online member sees after a roster change. One renderer for every
  * client (pi/omp, serve, bridge), so a front-door handover names the new front door instead of
  * only `~a, ~dev`. When the front door is unchanged the note is the unchanged short form.

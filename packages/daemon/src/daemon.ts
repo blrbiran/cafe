@@ -69,6 +69,7 @@ import {
   type TeamRosterStateResult,
   renderTeamPlaybook,
   SUBTHREAD_REPLY_CHARS,
+  canonicalJson,
 } from "@cafe/protocol";
 import { Peer, RpcError } from "@cafe/protocol/peer";
 import { type CafeConfig, diffConfig, loadConfig, saveConfig } from "./config.ts";
@@ -86,14 +87,6 @@ const PERSON_LABELS = new Set(["cli", "web"]);
 const rosterKey = (t: { host: string; team: string; channel: string }): string => `${t.host}/${t.team}/${t.channel}`;
 const OwnershipKey = AgentIdentity.shape.resumeAgentId.unwrap().regex(/^[0-9a-f]{64}$/);
 const ownershipDigest = (key: string): string => createHash("sha256").update(key).digest("hex");
-
-function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-  if (value && typeof value === "object") {
-    return `{${Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(",")}}`;
-  }
-  return JSON.stringify(value);
-}
 
 function assignmentHash(order: Order, targetAgentId: string, targetHostId: string): string {
   // Hash the JSON wire shape so omitted optional properties match on reload and at the recipient.
