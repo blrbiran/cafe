@@ -71,6 +71,7 @@ import {
   SUBTHREAD_REPLY_CHARS,
   canonicalJson,
 } from "@cafe/protocol";
+import { didYouMean } from "./suggest.ts";
 import { Peer, RpcError } from "@cafe/protocol/peer";
 import { type CafeConfig, diffConfig, loadConfig, saveConfig } from "./config.ts";
 import { HINT_WINDOW_MS, computeHints, identityOf, orderKeywords } from "./hints.ts";
@@ -1803,6 +1804,18 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     if (owners.length === 1 && owners[0]!.authoritative) return { team: owners[0] };
     return owners.length ? { ambiguous: true } : {};
+  }
+
+  /**
+   * Names a caller could have meant (r48 "did you mean"): members and duties of the team in scope
+   * first; with no scope, every live roster's team, member and duty names and the registered Agents.
+   */
+  private recipientNames(order: Order): string[] {
+    const { team } = this.teamScope(order);
+    const rosters = team ? [team] : this.liveRosters();
+    const names = rosters.flatMap((t) => [t.team, ...t.members.flatMap((m) => [m.name, ...(m.duty ? [m.duty] : [])])]);
+    if (!team) names.push(...this.registry.all().filter((r) => r.role === "barista").map((r) => r.name));
+    return [...new Set(names)];
   }
 
   /** A duty is a roster label in the current team scope. */
@@ -4077,6 +4090,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (person) return personFailure(person);
       // #117: `unknown_duty` (a roster exists but nobody holds this duty) must reach the caller;
       // only a name that is not a member, team or duty is `unknown_team`.
+      // r48: a name that is no member, team or duty anywhere is not a "duty"; say "unknown target".
+      if (duty.failure === "unknown_team") {
+        return { targets: [], mode: "unicast", reason: `unknown target ${order.to}${didYouMean(parsed.name, this.recipientNames(order))}`, router: "explicit", candidates: [], failure: "unknown_team" };
+      }
       if (duty.failure) {
         const names =
           duty.failure === "ambiguous_duty"
@@ -4091,11 +4108,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           : duty.failure === "not_in_roster" ? `: ${parsed.name} is held by an Agent outside this roster (${this.registry.all()
               .filter((r) => r.role === "barista" && r.status !== "offline" && (r.duty ?? "").trim().toLowerCase() === parsed.name.trim().toLowerCase())
               .map((r) => r.address).join(", ")}); add it to the roster or address that Agent by name`
+          // r48: a misspelled duty names the likely one ("duty revewer (did you mean reviewer?)").
+          : duty.failure === "unknown_duty" ? didYouMean(parsed.name, this.recipientNames(order))
           : "";
         return { targets: [], mode: "unicast", reason: `duty ${parsed.name}${names}${why}`, router: "explicit", candidates: [], failure: duty.failure };
       }
-      // Neither an agent, a team, nor a duty: keep the v4-11 diagnostic.
-      return { targets: [], mode: "unicast", reason: `unknown target ${order.to}`, router: "explicit", candidates: [], failure: "unknown_team" };
+      // Neither an agent, a team, nor a duty: keep the v4-11 diagnostic, plus a likely name (r48).
+      return { targets: [], mode: "unicast", reason: `unknown target ${order.to}${didYouMean(parsed.name, this.recipientNames(order))}`, router: "explicit", candidates: [], failure: "unknown_team" };
     }
     return { targets: [], mode: "unicast", reason: `no online barista at ${order.to}`, router: "explicit", candidates: [], failure: "no_online_barista" };
   }
