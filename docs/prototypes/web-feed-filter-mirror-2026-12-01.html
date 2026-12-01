@@ -51,12 +51,17 @@
   .grab { width:40px; height:4px; background:var(--line); border-radius:4px; margin:0 auto 10px; }
   .form { background:var(--panel); border:1px solid #3a5a8a; border-radius:10px; padding:12px 14px; max-width:520px; }
   .lnk { color:var(--accent); font-size:12px; }
+  .filterrow { display:flex; flex-wrap:wrap; gap:6px 8px; align-items:center; margin:10px 0 4px; padding:8px 12px; background:var(--panel); border:1px solid var(--line); border-radius:10px; }
+  .filterrow .sec { margin:0 2px 0 0; }
+  .filterrow .sep { width:1px; height:18px; background:var(--line); margin:0 6px; }
+  .pill { border:1px solid var(--line); border-radius:999px; padding:2px 10px; font-size:12.5px; color:var(--muted); cursor:pointer; }
+  .pill.on { background:var(--panel2); color:var(--text); border-color:var(--accent); }
 </style>
 </head>
 <body>
 <div class="note">
   <b>会话页三处改动（原型）。</b>
-  ① 筛选默认只有「进行中 · 需要关注 · 全部」和搜索；细分状态、参与者在「筛选」里，选中的条件以可移除的标签显示在下面，状态写进 URL。频道只在侧栏选（手机在顶部）。
+  ① 筛选默认只有「进行中 · 需要关注 · 全部」和搜索；细分状态、参与者在「筛选」里——点「筛选」在下面展开一行（不弹框，不挡卡片，选了立即生效），收起后选中的条件以可移除的标签显示，状态写进 URL。频道只在侧栏选（手机在顶部）。
   ② #154：别的机器发起、那台机器长时间没消息的会话，不再算「进行中」，单独放在「等待离线机器」；会话页可以「搁置这份副本」。
   ③ #126：提问的收件人里，团队是一项（发给前门）；团队成员要点「直接找团队成员」才列出来。
 </div>
@@ -72,27 +77,35 @@
     <div class="bar">
       <div class="seg"><button class="on">进行中</button><button>需要关注<span class="n">3</span></button><button>全部</button></div>
       <input type="search" placeholder="搜索会话" style="flex:1; min-width:160px" />
-      <button class="btn">筛选<span class="badge">1</span></button>
+      <button class="btn" style="border-color:var(--accent)">筛选<span class="badge">1</span> ▴</button>
     </div>
-    <div class="chips"><span class="chip">参与者：developer · teamlab ✕</span></div>
+    <!-- r47 (owner 2026-12-01): no popover; "筛选" opens a row under the bar. Choices apply at once. -->
+    <div class="filterrow">
+      <span class="sec">状态</span>
+      <span class="pill on">全部状态</span><span class="pill">已回答</span><span class="pill">没人能答</span><span class="pill">待汇报</span><span class="pill">已过期澄清</span>
+      <span class="sep"></span>
+      <span class="sec">参与者</span>
+      <select style="width:200px"><option>developer · teamlab</option></select>
+      <a class="lnk" href="#" style="margin-left:auto">清除</a>
+    </div>
     <div class="group">进行中 · 2</div>
     <div class="card">给 release 脚本加 --dry-run <div class="muted">你 → developer · teamlab · 2 分钟前 · 处理中</div></div>
     <div class="card">查一下 4778 端口为什么拒绝连接 <div class="muted">你 → ops · 刚刚 · 处理中</div></div>
     <div class="group">等待离线机器 · 1 <span class="muted">发起这些会话的机器很久没有消息，这里只是副本</span></div>
     <div class="card wait">整理 11 月的测试日志 <div class="muted"><span class="warn">等 laptop-old</span> · 3 天没有消息 · 副本</div></div>
   </main>
-  <div class="panel">
-    <h3>筛选</h3>
-    <div class="sec">状态</div>
-    <div class="opt"><input type="radio" name="s" checked /> 全部状态</div>
-    <div class="opt"><input type="radio" name="s" /> 已回答</div>
-    <div class="opt"><input type="radio" name="s" /> 没人能答</div>
-    <div class="opt"><input type="radio" name="s" /> 待汇报</div>
-    <div class="opt"><input type="radio" name="s" /> 已过期</div>
-    <div class="sec">参与者</div>
-    <select><option>developer · teamlab</option></select>
-    <div class="actions" style="margin-top:12px"><button class="btn">清除</button><button class="btn primary">完成</button></div>
-  </div>
+</div>
+
+<div class="label-h">桌面 · 收起「筛选」后：选中的条件留在可移除的标签里</div>
+<div class="wrap" style="grid-template-columns:1fr; min-height:120px">
+  <main>
+    <div class="bar">
+      <div class="seg"><button class="on">进行中</button><button>需要关注<span class="n">3</span></button><button>全部</button></div>
+      <input type="search" placeholder="搜索会话" style="flex:1; min-width:160px" />
+      <button class="btn">筛选<span class="badge">1</span> ▾</button>
+    </div>
+    <div class="chips"><span class="chip">参与者：developer · teamlab ✕</span></div>
+  </main>
 </div>
 
 <div class="label-h">桌面 · 会话页 · 一份等待离线机器的副本（正在确认搁置）</div>
