@@ -111,6 +111,7 @@ export class CafeClient {
   private droppedResume = false;
   /** Consecutive registrations in which the daemon did not restore the saved ID. */
   private restoreMisses = 0;
+  private firstMissAt?: number;
   private resumeState?: AgentResumeState;
   private resumeScope?: string;
   private closedByUser = false;
@@ -503,6 +504,7 @@ export class CafeClient {
           this.retry = 0;
           this.droppedResume = false;
           this.restoreMisses = 0;
+          this.firstMissAt = undefined;
           for (const fn of this.connectListeners) fn(this.record);
           settled = true;
           resolve(this.record);
@@ -512,8 +514,13 @@ export class CafeClient {
           // Only the daemon's definite refusal of the proof drops the saved ID. "Did not restore" can
           // be a live previous connection on an older daemon; keep retrying (with backoff) for that.
           // A daemon that keeps not restoring the ID (it was renamed, or another Host) is definite too.
-          if (code === "bad_identity" && /did not restore/.test((err as Error).message)) this.restoreMisses++;
-          const definite = code === "bad_identity" && (/proof does not match/.test((err as Error).message) || this.restoreMisses >= 3);
+          // Counted over time, not attempts: an older daemon keeps a stale socket for up to a minute.
+          if (code === "bad_identity" && /did not restore/.test((err as Error).message)) {
+            this.restoreMisses++;
+            this.firstMissAt ??= Date.now();
+          }
+          const persistent = this.restoreMisses >= 3 && Date.now() - (this.firstMissAt ?? Date.now()) >= 60_000;
+          const definite = code === "bad_identity" && (/proof does not match/.test((err as Error).message) || persistent);
           if (definite && this.identity && !this.droppedResume) {
             // The daemon will refuse this resume every time (another proof owns the Agent ID, or it
             // did not restore it). Retrying the same resume looped forever; register once as a new

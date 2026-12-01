@@ -1314,7 +1314,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // the Agent its identity (in-flight Orders, results, queued rows). The proof is the owner's
       // secret, so the new connection takes over and the stale one is closed; its close path skips
       // cleanup because `agents` no longer points at it.
-      if (resumeAgentId && resumableProof && this.agents.has(resumeAgentId)) {
+      // Only against a proof this Host stored: an Agent that never stored one cannot be taken over by
+      // anyone who merely knows its (public) ID.
+      if (resumeAgentId && priorProof && resumableProof && this.agents.has(resumeAgentId)) {
         const held = this.local.get(resumeAgentId);
         const stale = this.agents.get(resumeAgentId);
         if (held && held.name === identity.name && stale && stale !== peer) {

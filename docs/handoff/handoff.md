@@ -163,11 +163,83 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **A clipped child conclusion says so (round 45, #274).** `subthread.closed.lastReply` is cut from the journal's whole reply (not the 600-char meta copy) and carries `truncated` + `length`; readers point at `cafe thread <child>`.
 - **A pin to a directory that no longer exists does not keep a tombstone (round 45, #270);** a pin to a live directory does, and `cafe team remove` on an already removed team releases it.
 - **A real-runtime release check never passes by not running (round 45, #273).** Missing preconditions are `ctx.skip`, and `test:release` fails unless both real cases ran (opt-out `CAFE_RELEASE_SKIP_RUNTIMES=1`, printed). The real-pi case takes node_modules out of PATH instead of skipping launcher scripts.
+- **A copy of another Host's open Order is judged from local facts only (round 46, v4-20 #154).** `ThreadMeta.mirror` is derived on every read (`withClarificationState` → lists, snapshot, detail, live push), never stored: owner = `meta.orderHost ?? meta.from.host`; owner state from the Root's `daemonRecords` (Root) or the Root's daemon list (child; `unknown` while the Root is offline → never waits); `hostSeen` (kv, local clock, ≤1 write/min/Host) with the daemon start as grace. Never use the copy's `lastActivityAt` to judge (other Hosts' heartbeats and clocks move it). A set-aside mark is a kv entry (`abandonedMirrors`), never an event, applies only while the owner is not online, never unlocks a follow-up, and the endpoints are loopback only.
+- **What reaches a member's context is clipped once, at send time (round 46, v4-21 #271).** `cafe-reply` `content` is the model's view (note 200 / answer 4 000 per reply, 8 000 per message / other 1 200); `details.fullText` keeps the whole text for the renderer. Do not move this into a `context` hook: on omp a per-call rewrite disables thread continuation and moves the cache anchor for the whole session. `cafe_result` is on the read-only allowlist; the extension and the allowlist must change together.
+- **A refused re-registration backs off; only a definite refusal costs an Agent its ID (round 46).** `retry` resets only after `agent/register` succeeds (resetting it at `initialize` looped at 500 ms forever). A reconnect whose resume proof matches a proof **this Host stored** while its previous socket is still registered **takes over** that ID (the stale socket is closed; its close path skips cleanup because `agents` no longer points at it) — never a new ID. The client drops its saved ID only on "proof does not match" or "did not restore" persisting ≥ 3 times over ≥ 60 s. Two live processes sharing one resume-store file would keep taking over from each other — that is a misconfiguration, not a case to support.
+- **A team is one recipient in the Web composer (round 46, #126).** Members are listed only behind "ask a team member directly"; the API still exposes them (owner decision: no API hiding).
 - **Front door is a roster fact (round 44, #176).** `isFrontDoorOrder` checks whether a target is the roster's orchestrator; the routing reason string is only a fallback for an unknown target.
 
 ## 5. Waiting on the user (start the next session here)
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
+
+### 2026-12-01 — Dogfooding round 46: offline-owner copies, message budgets, Web filter/hide, reconnect backoff
+
+- **Resume / state at hand-off.** Work was done on `fix/dogfooding-r46` and merged into `main`
+  (subjects start with `fix(playbook)`, `test(e2e)`, `fix(client)`, `docs(spec)` ×3,
+  `docs(prototype)`, `feat(mirrors)`, `feat(extension)`, `feat(web)`, `feat(teams)`,
+  `docs(skill)`, plus review fixes and this hand-off). Check with `git status --short --branch` and
+  `git rev-list --left-right --count main...origin/main` (this file's commit moves HEAD; no hash is
+  written here). __STATE__
+- **Owner decisions this round (2026-12-01).** #272 closed (v4-19 withdrawn). v4-20 Q1 = 24 h,
+  Q2 = Web entry built from a prototype. v4-21 Q1 = two budgets (1 200 general, 4 000 for the
+  answer the session asked for), Q2 = fold automatically. #119 hide prototype approved; the Feed
+  filter is "simple + Filter popover" (owner asked; built per the agent's proposal). #126 composer:
+  team = one recipient. #176: no roster switch — a decidable playbook rule instead (owner asked for
+  the default users want, least debt). teamlab: committed (`464f77b` in that repo) with the RUNBOOK.
+- **Process.** Both specs got an independent review twice (v4-20: liveness signal, auth and child
+  view reworked; v4-21: a `context` hook was replaced by send-time clipping because it breaks omp
+  caching). Plan: `docs/plans/r46-mirrors-tiers-web.md`. Web prototype
+  `docs/prototypes/web-feed-filter-mirror-2026-12-01.html`; real-browser screenshots
+  `output/playwright/r46-*.png` (1440/390) — **owner review requested** (built without waiting).
+- **What changed.**
+  - **#154 step 2 (v4-20)** — a copy of an offline Host's open Order waits ("等待离线机器") instead of
+    reading in progress; `cafe thread <id> --abandon-copy`, `cafe threads --owned-by <host>
+    --abandon-copies [--yes]`, Web "搁置这份副本"; doctor `mirrors` warn; `host forget` names open
+    copies; `--rm` deletes a set-aside copy; `?status=working` excludes copies.
+  - **#271 (v4-21)** — send-time clipping with `details.fullText`; `cafe_result` tool (+ read-only
+    allowlist); wait/collect caps; one injection per delegated child; interim rule in playbook/prompt.
+  - **#119** — Web channel manager (rail "管理", phone sheet): hide/unhide, typo hint; Feed segments
+    全部/进行中/需要关注 + 筛选 popover + removable chips; channel chips left the Feed.
+  - **#126** — composer recipient: team (front door) first, members behind a link.
+  - **#176/#124** — playbook: decidable "answer yourself only without file changes or commands";
+    members name branch + commit; merging stays with the person.
+  - **Reconnect** — refused re-registration backs off (was 500 ms forever); `bad_identity` registers
+    once as a new Agent; pi status line shows why; a transient startup failure keeps the client.
+  - **#189 criteria 4/5** — roster notes carry `by {host, dir}`; `POST /api/baristas {members}`.
+  - **Test hygiene** — e2e "root down" uses a stable TCP front instead of re-binding a freed port.
+- **Verification.** __VERIFY__
+- **Not done / needs the owner:**
+  - Review the Web screenshots `output/playwright/r46-*` (filter popover, channel manager, mirror
+    banner/confirm, composer, phone sheet) — implemented on the agent's recommendation.
+  - Paid live runs (each needs approval): teamlab dev→rev with write access (#120/#124/#128), the
+    #276 SIGSTOP probe, a front door reading a clipped child result through `cafe_result`.
+  - `forgotten` is in memory: after a Root restart a forgotten Host's copies wait only once 24 h
+    pass again (accepted in v4-20).
+  - `--full` per-Thread journal read (round 44 perf note) — still deferred.
+- **Ledger retest recommendations (plain text, read-only ledger):**
+  - #154 → on a Root, a child that started an Order and then stays offline > 24 h: the Thread shows
+    under "等待离线机器" (not 进行中), `cafe thread <id>` says "copy: waiting on <host>",
+    `cafe doctor` warns `mirrors`; `cafe thread <id> --abandon-copy` → "set aside", nothing closed;
+    the child coming back → the copy shows its real state; `cafe thread <id> --rm` deletes a set-aside
+    copy. Revise criterion 2: a copy is set aside, never cancelled here (v4-20).
+  - #271 → a child conclusion > 4 000 chars: the front door's context has the start + end and
+    `cafe_result({ threadId, orderId })`; the TUI transcript shows the whole text; five interims
+    show as one-line progress notes and wake nobody. Criteria 1–4 held already; criterion 5 is now met.
+  - #119 → Web rail "管理": hide a typo channel (confirm), it disappears from the selector and
+    `cafe channel list`, shows under "已隐藏" with "重新显示"; a new message there brings it back;
+    `#default` and a team's channel cannot be hidden. Criterion 3 met.
+  - #126 → Web 提问: the team appears once as "团队 X（由前门 … 分派）"; members only after
+    "直接找团队成员". Criterion 4 met in the Web (API hiding withdrawn by the owner).
+  - #176 → `cafe team context orch` no longer says "unless it is small"; it says to answer alone
+    only without file changes or commands (criterion 3 met).
+  - #124 → a member's playbook asks for branch + commit and leaves merging to the person.
+  - #189 → criteria 4/5: roster note "Published from <dir> on <host>"; `cafe team start` sends
+    `members: [...]`.
+  - #186 → the "pendingPulls never give up" symptom is fixed (bounded attempts, logged once).
+  - #272 → close (owner agreed, v4-19 review).
+  - Round-45 items (#120, #275, #268/#222/#200, #267, #274, #270, #273, #276) still await the
+    tester's retest; see the round-45 entry below.
 
 ### 2026-12-01 — Dogfooding round 45: report wait, person recipients, agent liveness, freshness, specs
 
