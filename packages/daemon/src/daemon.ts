@@ -7489,7 +7489,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /** Machine-level checks for the Web Settings page; the CLI doctor adds extension/skill checks. */
-  doctor(webStale = false): { ok: boolean; checks: { name: string; level: "ok" | "warn" | "fail"; detail: string; next?: string }[] } {
+  doctor(webStale = false, webBuildBehind = false): { ok: boolean; checks: { name: string; level: "ok" | "warn" | "fail"; detail: string; next?: string }[] } {
     const checks: { name: string; level: "ok" | "warn" | "fail"; detail: string; next?: string }[] = [];
     checks.push({ name: "daemon", level: "ok", detail: `${this.host}${this.isRoot ? " (hub)" : ""}, ${this.daemons().length} machine(s) known` });
 
@@ -7511,7 +7511,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     else if (hot.length) checks.push({ name: "config", level: "warn", detail: `hot changes not applied: ${hot.map((p) => p.key).join(", ")}`, next: "cafe config apply" });
     else checks.push({ name: "config", level: "ok", detail: "config.yml matches the running daemon" });
 
-    if (webStale) checks.push({ name: "web", level: "warn", detail: "the build on disk is newer than the one served", next: "cafe daemon restart" });
+    // The source check first: its next step (build, then restart) also covers a stale served build.
+    if (webBuildBehind) checks.push({ name: "web", level: "warn", detail: "the Web source changed after the last build; pages show the older UI", next: "npm run build:web, then cafe daemon restart" });
+    else if (webStale) checks.push({ name: "web", level: "warn", detail: "the build on disk is newer than the one served", next: "cafe daemon restart" });
 
     // v4-20 (#154): copies of another Host's open Orders whose owner has been away for long.
     try {

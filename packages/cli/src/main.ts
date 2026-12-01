@@ -18,9 +18,9 @@ import { daemonHttpUrl } from "@cafe/protocol/urls";
 import { isLoopbackDaemon, pinnedRootRequest, type DaemonRequest } from "./daemon-http.ts";
 import { follow as followRun } from "./follow.ts";
 import { readCafeFile, tuiAccessNotice, CAFE_FILE_NAME } from "@cafe/protocol/cafe-file";
-import { joinAddresses } from "@cafe/daemon";
+import { joinAddresses, joinCommandsFor } from "@cafe/daemon";
 import { formatThreadRow, mirrorText } from "./thread-row.ts";
-import { joinText } from "./join-text.ts";
+import { inviteText, joinText } from "./join-text.ts";
 import { tlsLine } from "./tls-line.ts";
 import { webLine } from "./web-line.ts";
 import { formatApiError } from "./errors.ts";
@@ -1658,12 +1658,12 @@ host
       headers: { "x-cafe-operator-key": localOperatorKey() },
       body: JSON.stringify({ ...(o.name ? { name: o.name } : {}), ...(o.replace ? { replaceHost: o.replace } : {}) }),
     });
-    out(
-      `Host invitation for ${r.host} (expires ${new Date(r.expiresAt).toLocaleTimeString()})\n` +
-        `run on that machine:\n  cafe connect <root-address> --token <token> --invite ${r.inviteCode} --ca-fingerprint <root-ca>\n` +
-        "the code is shown once and is stored only as a digest on this Root",
-      r,
-    );
+    // #247: the person is on the Root and holds the token, so print the command ready to run.
+    const settings = await api<{ join?: { addresses?: string[]; address?: string; caFingerprint?: string } }>("/api/settings").catch(() => ({}) as { join?: undefined });
+    const addresses = settings.join?.addresses?.length ? settings.join.addresses : settings.join?.address ? [settings.join.address] : ["<root-address>"];
+    const token = loadConfig().token ?? "<token>";
+    const [command] = joinCommandsFor({ addresses: addresses.slice(0, 1), token, inviteCode: r.inviteCode, caFingerprint: settings.join?.caFingerprint ?? "<root-ca>" });
+    out(inviteText({ host: r.host, expiresAt: r.expiresAt, command: command!, otherAddresses: addresses.slice(1) }), { ...r, command, otherAddresses: addresses.slice(1) });
   });
 
 host

@@ -3,7 +3,7 @@ import { authState } from "./auth.ts";
 import { TokenGate } from "./ui/TokenGate.tsx";
 import { PlainHttpBanner } from "./ui/Security.tsx";
 import { Shell } from "./Shell.tsx";
-import { channelOfRoute, navigate, useRoute, canonicalizeRoute } from "./route.ts";
+import { channelOfRoute, hashFor, navigate, useRoute, canonicalizeRoute } from "./route.ts";
 import { closeThread, openThread, syncChannel, useStore } from "./store.ts";
 import { useT } from "./i18n.ts";
 import { FeedPage } from "./pages/Feed.tsx";
@@ -52,6 +52,15 @@ export function App() {
   useEffect(() => {
     syncChannel(channel);
   }, [route.page, channel]);
+  // #119 criterion 1 (round 47): a Thread belongs to one channel. A bare link or a search hit from
+  // another channel used to leave the rail (and the Feed behind the drawer) on the old channel, so
+  // the page said "#default" over a #teamlab Thread. Once the Thread is loaded, its channel becomes
+  // the URL's — replacing the entry, so Back still goes where the person came from.
+  const openChannel = useStore((s) => (threadId && s.detail?.meta.threadId === threadId ? s.detail.meta.channel ?? "default" : undefined));
+  useEffect(() => {
+    if (route.page !== "thread" || !openChannel || openChannel === channel) return;
+    location.replace(hashFor({ ...route, channel: openChannel }));
+  }, [route, openChannel, channel]);
   // #255: the landing page gets a real URL (#/), so refresh, share and back describe the same view.
   useEffect(() => {
     canonicalizeRoute();

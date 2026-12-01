@@ -245,7 +245,7 @@ nav.app-nav { container-type: inline-size; }
 @media (max-width: 760px) {
   .navitem { min-height: 34px; padding: 0 10px; font-size: var(--text-sm); white-space: nowrap; }
   .navitem.is-current { box-shadow: inset 0 -3px 0 var(--accent); }
-  .nav-count { display: none; }
+  .navitem .nav-count { display: none; }
   .nav-sublist {
     position: absolute; top: calc(100% + 8px); left: 0; width: min(300px, 90vw); margin: 0; padding: 8px;
     background: var(--card); border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow-pop); z-index: 30;

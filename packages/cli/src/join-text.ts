@@ -6,8 +6,10 @@
 export function joinText(j: { addresses: string[]; advertised: boolean; fingerprint?: string; invitationRequired?: boolean }): { commands: string[]; text: string } {
   const invite = j.invitationRequired ? " --invite <code>" : "";
   const commands = j.addresses.map((a) => `cafe connect ${a} --token <token>${invite}${j.fingerprint ? ` --ca-fingerprint sha256:${j.fingerprint}` : ""}`);
+  // #247: the ready-to-run form (real token, fresh invite, the first address carrying it) comes from
+  // `cafe host invite`; this text is the shape, so it says where the runnable one is.
   const token = "  (<token>: run `cafe config get token` on this Root)" +
-    (j.invitationRequired ? "\n  (<code>: run `cafe host invite` on this Root for a fresh one-use invitation)\n  After connecting, run `cafe daemon restart` on the joining machine." : "");
+    (j.invitationRequired ? "\n  (<code>: run `cafe host invite` on this Root — it prints this command ready to run, with the token and a fresh one-use code)\n  After connecting, run `cafe daemon restart` on the joining machine." : "");
   if (commands.length <= 1) return { commands, text: `to add another machine, run there:\n  ${commands[0] ?? ""}\n${token}` };
   const text = [
     `to add another machine, run there (this Root has ${commands.length} addresses; use the one that machine can reach):`,
@@ -16,4 +18,21 @@ export function joinText(j: { addresses: string[]; advertised: boolean; fingerpr
     "  (to offer only one address: cafe config set advertise <address>, then cafe daemon restart)",
   ].join("\n");
   return { commands, text };
+}
+
+/**
+ * #247: what `cafe host invite` prints. The person is on the Root and holds the token already, so the
+ * command runs as-is. One one-use code exists, so there is one command (the first, recommended
+ * address); the other addresses are listed for a machine that cannot reach it.
+ */
+export function inviteText(i: { host: string; expiresAt: number; command: string; otherAddresses: string[] }): string {
+  const lines = [
+    `Host invitation for ${i.host} (one use; expires ${new Date(i.expiresAt).toLocaleTimeString()})`,
+    "run this on that machine:",
+    `  ${i.command}`,
+  ];
+  // §4 (round 43): one one-use invite = one command. Other addresses are named, not repeated as commands.
+  if (i.otherAddresses.length) lines.push(`if that machine cannot reach this address, change it in the command to one of: ${i.otherAddresses.join(", ")}`);
+  lines.push("then run `cafe daemon restart` on that machine. The code is shown once and stored only as a digest on this Root.");
+  return lines.join("\n");
 }

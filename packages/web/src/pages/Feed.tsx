@@ -9,10 +9,9 @@ import { navigate, type Filter } from "../route.ts";
 import { closeComposer, ensureLive, loadOlder, loadOlderParticipant, openComposer, SEARCH_LIMIT, setSearch, useStore, type SearchResult } from "../store.ts";
 import { Empty, PageHeader, Pill, type Tone } from "../ui/bits.tsx";
 import { ChannelManager } from "../ui/ChannelManager.tsx";
-import { useDismiss } from "../ui/useDismiss.ts";
 
-const RADIO_ROW = { flexDirection: "row", alignItems: "center" } as const;
-const RADIO = { minHeight: 0, padding: 0, width: "auto" } as const;
+// The base `label` is a column (styles.css, unlayered); the filter row needs it inline.
+const INLINE_LABEL = { flexDirection: "row", alignItems: "center" } as const;
 
 export function FeedPage({ filter, channel, agent }: { filter: Filter; channel: string; agent?: string }) {
   const t = useT();
@@ -65,9 +64,6 @@ export function FeedPage({ filter, channel, agent }: { filter: Filter; channel: 
   };
   const [filterOpen, setFilterOpen] = useState(false);
   const [sheetOpen, setSheetOpen] = useState(false);
-  const filterRef = useRef<HTMLDivElement>(null);
-  const filterBtn = useRef<HTMLButtonElement>(null);
-  useDismiss(filterRef, filterOpen, () => setFilterOpen(false), filterBtn);
   const participants = useMemo(() => Object.values(agents).filter((a) => a.role === "barista").sort((a, b) => (memberLabel(a) ?? a.address).localeCompare(memberLabel(b) ?? b.address)), [agents]);
 
   return (
@@ -114,37 +110,35 @@ export function FeedPage({ filter, channel, agent }: { filter: Filter; channel: 
               if (e.key === "Escape") setSearch("");
             }}
           />
-          <button ref={filterBtn} type="button" className="chip" aria-haspopup="dialog" aria-expanded={filterOpen} onClick={() => setFilterOpen((v) => !v)}>
+          <button type="button" className="chip" aria-controls="cafe-filter-row" aria-expanded={filterOpen} onClick={() => setFilterOpen((v) => !v)}>
             {t.filterBtn}
             {advancedCount > 0 && <span className="nav-count ml-1.5" data-live="true">{advancedCount}</span>}
+            <span aria-hidden="true" className="ml-1">{filterOpen ? "▴" : "▾"}</span>
           </button>
-          {filterOpen && (
-            <div ref={filterRef} role="dialog" aria-label={t.filterBtn} className="card absolute right-0 top-full z-30 mt-2 flex w-[340px] max-w-[calc(100vw-2rem)] flex-col gap-2 px-4 py-3 shadow-lg">
-              <div className="cap">{t.filterStatus}</div>
-              {/* The base `label` is a column (styles.css, unlayered); a radio row needs it inline. */}
-              <label className="gap-2 text-sm text-fg" style={RADIO_ROW}>
-                <input type="radio" name="cafe-status" style={RADIO} checked={!advancedStatus} onChange={() => go({ filter: "all" })} /> {t.filterAnyStatus}
-              </label>
-              {statuses.map(([k, label]) => (
-                <label key={k} className="gap-2 text-sm text-fg" style={RADIO_ROW}>
-                  <input type="radio" name="cafe-status" style={RADIO} checked={filter === k} onChange={() => go({ filter: k })} /> {label}
-                </label>
-              ))}
-              <label className="cap mt-1" htmlFor="cafe-participant">{t.filterParticipant}</label>
-              <select id="cafe-participant" className="field" value={agent ?? ""} onChange={(e) => go({ agent: e.target.value || null })}>
-                <option value="">{t.filterAnyone}</option>
-                {participants.map((a) => (
-                  <option key={a.agentId} value={a.agentId}>{memberLabel(a) ?? agentLabel(a, [])}</option>
-                ))}
-              </select>
-              <div className="mt-1 flex justify-end gap-2">
-                <button type="button" className="btn-sm" onClick={() => go({ filter: "all", agent: null })}>{t.filterClear}</button>
-                <button type="button" className="btn-sm btn-primary" onClick={() => setFilterOpen(false)}>{t.filterDone}</button>
-              </div>
-            </div>
-          )}
         </div>
-        {(advancedStatus || agent) && (
+        {/* r47 (owner): the finer filters open as a row under the bar, not a popover over the cards.
+            Every choice applies at once, so there is no "Done" button. */}
+        {filterOpen && (
+          <div id="cafe-filter-row" role="group" aria-label={t.filterBtn} className="card flex flex-wrap items-center gap-x-2 gap-y-1.5 px-3 py-2">
+            <span className="cap">{t.filterStatus}</span>
+            <button type="button" className="chip" aria-pressed={!advancedStatus} onClick={() => go({ filter: "all" })}>{t.filterAnyStatus}</button>
+            {statuses.map(([k, label]) => (
+              <button key={k} type="button" className="chip" aria-pressed={filter === k} onClick={() => go({ filter: k })}>{label}</button>
+            ))}
+            <span aria-hidden="true" className="mx-1 hidden h-4 w-px sm:inline-block" style={{ background: "var(--border)" }} />
+            <label className="cap" htmlFor="cafe-participant" style={INLINE_LABEL}>{t.filterParticipant}</label>
+            <select id="cafe-participant" className="field min-h-8 w-auto max-w-full py-1" value={agent ?? ""} onChange={(e) => go({ agent: e.target.value || null })}>
+              <option value="">{t.filterAnyone}</option>
+              {participants.map((a) => (
+                <option key={a.agentId} value={a.agentId}>{memberLabel(a) ?? agentLabel(a, [])}</option>
+              ))}
+            </select>
+            {advancedCount > 0 && (
+              <button type="button" className="btn-sm ml-auto" onClick={() => go({ filter: "all", agent: null })}>{t.filterClear}</button>
+            )}
+          </div>
+        )}
+        {!filterOpen && (advancedStatus || agent) && (
           <div className="flex flex-wrap gap-2">
             {advancedStatus && (
               <button type="button" className="chip" aria-pressed title={t.removeFilter} onClick={() => go({ filter: "all" })}>

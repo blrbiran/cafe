@@ -9,6 +9,7 @@ import { Type } from "typebox";
 import { compactHistoryText, DEFAULT_PORT, describeRosterChange, orderReplyView, type AgentRecord, type Attachment, type ChannelDigest, type Order, type ThreadEnvelope } from "@cafe/protocol";
 import { loadAgentIdentity, loadTeamMember, managedAgentResumeStore, readCafeFile } from "@cafe/protocol/cafe-file";
 import { discoverRoster } from "./roster.ts";
+import { strictTool } from "./params.ts";
 import { CafeClient, keepAlive, type OrderHandle } from "@cafe/protocol/client";
 
 const STATUS_KEY = "cafe";
@@ -1037,7 +1038,7 @@ export default function cafe(pi: ExtensionAPI) {
     return client;
   };
 
-  pi.registerTool({
+  pi.registerTool(strictTool({
     name: "cafe_agents",
     label: "cafe agents",
     description: "List agents registered on the cafe network (address, role, status, description, scope).",
@@ -1050,9 +1051,9 @@ export default function cafe(pi: ExtensionAPI) {
       );
       return text(lines.length ? lines.join("\n") : "No agents registered.");
     },
-  });
+  }));
 
-  pi.registerTool({
+  pi.registerTool(strictTool({
     name: "cafe_ask",
     label: "cafe ask",
     description:
@@ -1168,9 +1169,9 @@ export default function cafe(pi: ExtensionAPI) {
         ].join("\n\n"),
       );
     },
-  });
+  }));
 
-  pi.registerTool({
+  pi.registerTool(strictTool({
     name: "cafe_result",
     label: "cafe result",
     description: "Read the whole result of an Order you asked (every final reply, result report and decline). Cafe messages in your context keep only the start and end of long answers and name this tool when text was left out.",
@@ -1191,9 +1192,9 @@ export default function cafe(pi: ExtensionAPI) {
       ];
       return text(lines.join("\n") || "(no result yet)");
     },
-  });
+  }));
 
-  pi.registerTool({
+  pi.registerTool(strictTool({
     name: "cafe_reply",
     label: "cafe reply",
     description: "Send interim progress for the active Cafe Order. Use finalResult to submit the active human Order's final result. Provide both reportThreadId and reportOrderId to report after a human Order closed.",
@@ -1274,9 +1275,9 @@ export default function cafe(pi: ExtensionAPI) {
       await current.handle.reply(params.text, false, attachments);
       return text(attachments.length ? `Interim reply sent with ${attachments.length} attachment(s).` : "Interim reply sent.");
     },
-  });
+  }));
 
-  pi.registerTool({
+  pi.registerTool(strictTool({
     name: "cafe_decline",
     label: "cafe decline",
     description: "Decline the cafe Order you are currently working on because it is not your responsibility. The router may try another agent.",
@@ -1288,5 +1289,5 @@ export default function cafe(pi: ExtensionAPI) {
       await current.handle.decline(params.reason);
       return text("Declined. Stop working on this Order.");
     },
-  });
+  }));
 }

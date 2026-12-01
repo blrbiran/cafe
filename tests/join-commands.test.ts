@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { inviteText } from "../packages/cli/src/join-text.ts";
 import { joinCommandsFor } from "../packages/daemon/src/daemon.ts";
 
 // #247: the Root mints ONE one-use invite. Giving it to every address looked like four commands to
@@ -26,5 +27,15 @@ describe("join command assembly (#247)", () => {
 
   it("a single address still gets its invite", () => {
     expect(joinCommandsFor({ addresses: addresses.slice(0, 1), token: "t", inviteCode: "b".repeat(64) })[0]).toContain(`--invite ${"b".repeat(64)}`);
+  });
+});
+
+// #247: `cafe host invite` prints one runnable command; other addresses are named, not repeated.
+describe("cafe host invite text (#247)", () => {
+  it("prints one command and names the other addresses", () => {
+    const text = inviteText({ host: "laptop", expiresAt: Date.now() + 1_800_000, command: "cafe connect 10.0.0.2:4778 --token t --invite abc --ca-fingerprint sha256:AA", otherAddresses: ["100.64.0.2:4778"] });
+    expect(text.match(/cafe connect/g)).toHaveLength(1);
+    expect(text).toContain("change it in the command to one of: 100.64.0.2:4778");
+    expect(text).not.toMatch(/<[^>]+>/);
   });
 });

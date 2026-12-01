@@ -97,6 +97,19 @@ TeamMember = {
   channels?, observer? = false,
   agent? | bin? | access?,   // headless launch, same values as `cafe barista start`
 }
+```
+
+`access` (#127, round 47 clarification) is enforced only for **headless** members:
+
+- codex / claude: the Bridge's sandbox (`read-only` by default, `workspace-write` with `access: write`).
+- pi / omp: `access: read-only` (the default) starts the member only after a real preflight proves the
+  runtime's tool set is the read-only allowlist (`scripts/readonly-runtime-probe.mjs`); a runtime that
+  fails it is not started (`tool_leak` / `unsupported_runtime` in `cafe team status`), never started
+  writable. `access: write` starts it with its normal tools.
+- **TUI members ignore `access`**: the person's own terminal session and its approvals govern them,
+  and `cafe team start` prints `Ignored TUI access settings for …`.
+
+```
 
 TeamSpec = { name?, channel?, agent?, members: TeamMember[] }
 CafeFile.team?: TeamSpec
