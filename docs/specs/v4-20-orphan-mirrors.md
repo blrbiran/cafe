@@ -63,49 +63,70 @@ mirror of its open Orders stays `working` forever:
 4. When the owner returns and replicates a newer event, the copy shows the owner's state again.
 5. `cafe thread <id> --rm` deletes an abandoned copy; it still refuses a live open Thread.
 
-## Design (round 46, implementation contract)
+## Design (round 46, implementation contract — revised after the independent review)
 
-**Why no persisted "last seen" per Host.** `daemonRecords` lives in memory only (a Root restart
-forgets when a child was last connected), and a child does not track other Hosts at all. The
-copy's own `lastActivityAt` is better evidence: while the owner is alive and the Order is open, its
-heartbeats/acks/replies replicate and move that time. So:
+The first draft keyed everything on the copy's `lastActivityAt`. Review showed that time moves on
+other Hosts' events (a target's heartbeats fan out to the Root and the target's Host), comes from
+other Hosts' clocks, and can move backwards with a backfill. The design below uses only local
+facts: whether the owner Host is online, and when this Host last saw it.
 
-- `ownerOnline(host)` = the Root has a live record for it (`daemonRecords.get(host).online`) **or**
-  any Registry Agent on that Host is not offline (works on a child too).
-- A copy is **waiting** when: it is an open Order (`routing|delivering|working`), `from.host !==
-  this.host`, the owner is not online, and either the owner was forgotten on this Root
-  (`forgotten`, in memory) or `now - (lastActivityAt ?? createdAt) >= timing.mirrorStaleMs`
-  (24 h; tests inject a short value).
-- `ThreadMeta.mirror = { owner, state: "waiting" | "set_aside", since, forgotten?, setAsideAt? }`
-  is derived in `projectTaskMetas()` on every read and never stored.
+**Owner.** The current Order's `from.host` (`knownOrders.get(meta.orderId)?.from.host`, falling back
+to `meta.from.host`), never the Thread's first asker.
 
-**The set-aside mark is a local record, not a journal event.** A new `ThreadEvent` type would be
-replicated (the Root relays a Thread's events to subscribers and backfill peers) to daemons that
-cannot parse it, and it would have to be excluded from every projection. Instead the kv key
-`abandonedMirrors` maps `threadId → { orderId, owner, by, at }`; the daemon log records the action.
-It applies only while `orderId` matches and `lastActivityAt <= at`: any later event from the owner
-(a heartbeat, a reply, a close, or a new turn) makes the copy live again, with no cleanup needed.
+**Is the owner online? (`ownerState(host)` → `online | offline | unknown`)**
+- Root: `daemonRecords.get(host)?.online`.
+- Child: the Root's daemon list (`daemonsChanged` already carries `online`; the child now keeps
+  it in memory next to `peerUrls`). While the child's Root is offline the answer is `unknown`.
+- `unknown` never makes a copy wait and refuses a set-aside (`owner_unknown`).
 
-**Entry points.**
-- `POST /api/threads/:id/abandon-copy` (loopback or operator token, like `DELETE /api/threads/:id`)
-  → `{ threadId, owner, at }`. Errors: `not_found`; `owned_here` (this Host owns it: use cancel);
-  `not_open`; `host_online` (cancel on the owner).
-- `POST /api/mirrors/abandon { host, yes? }` → `{ host, threads: [id…], applied }`, dry run unless
-  `yes` (same rule as `cafe prune`). Only copies whose owner is not online.
+**When was the owner last seen? (`hostSeen`, kv, local clock only)** Updated (throttled to once a
+minute per Host) when a Host connects, disconnects, appears online in the Root's list, or emits
+any event this Host receives (`env.host`). A Host never seen since this feature shipped falls back
+to this daemon's start time, so a restart never makes copies wait at once (a grace period of
+`mirrorStaleMs` after start).
+
+**Waiting.** An open copy (`routing|delivering|working`, owner ≠ this Host) whose owner is
+`offline` and either was forgotten on this Root, or `now - hostSeen(owner) >= timing.mirrorStaleMs`
+(24 h).
+
+**Set aside.** kv `abandonedMirrors[threadId] = { orderId, owner, markedAt, by }`. It applies while
+the Thread's current `orderId` matches, the Thread is open, and the owner is not `online`. The
+owner coming back online is enough to make the copy live again (it can then cancel or finish it);
+no clock comparison. If the owner disappears again with the same Order, the person's mark applies
+again. A mark whose `orderId` no longer matches, or whose Thread closed or was deleted/pruned, is
+removed lazily on read and by `prune`/`--rm`.
+- Allowed only on a copy that is `waiting` (owner offline past the threshold, or forgotten), so a
+  laptop asleep for five minutes cannot be set aside.
+- It never unlocks a follow-up or `--replace` on that Thread (`thread_busy` stays): a new turn here
+  would give one Thread two open Orders when the owner returns (§4 v4-11).
+- It is read-only for the network: no event, no relay, no backfill.
+
+**Projection.** One helper `withMirror(meta)` adds `ThreadMeta.mirror` and is used by every read
+path: `projectTaskMetas()` (snapshot, lists, search, channel pages, thread detail) **and** the live
+UI push (`withClarificationState` path), so a card does not flicker back to "in progress".
+`GET /api/threads?status=working|routing|delivering` leaves out copies with `mirror`.
+
+**Entry points (loopback only, like `DELETE /api/threads/:id`; no token or operator path).**
+- `POST /api/threads/:id/abandon-copy` → `{ threadId, owner, at }`. Errors: `not_found`;
+  `owned_here`; `not_open`; `host_online`; `owner_unknown`; `not_waiting`.
+- `POST /api/mirrors/abandon { host, yes? }` → `{ host, threads, applied }`, dry run unless `yes`.
 - CLI: `cafe thread <id> --abandon-copy`; `cafe threads --owned-by <host> --abandon-copies [--yes]`.
-- `cafe host forget <host>` prints how many open copies that Host owned and the bulk command.
-- `recover()`: a set-aside copy is not counted in "skipped N open order(s) owned by another Host".
-- `doctor`: `mirrors` warn when any copy is waiting: count, oldest owner + age, next command.
-- `cafe thread <id> --rm` deletes a set-aside copy (still refuses a live open Thread) and drops
-  its kv mark.
-- CLI lists (`cafe threads`, `cafe thread`): a waiting copy reads "waiting on <host> (no news since
-  …)", a set-aside one "set aside on <date> (owner <host> unreachable)".
-- Web (prototype `docs/prototypes/web-mirror-copy-2026-12-01.html`): its own group "等待离线机器"
-  below "进行中"; the Thread page shows the owner line and a "搁置这份副本" button with a confirm
-  that says it only affects this machine and comes back when the owner reports.
+- `cafe host forget` prints the number of open copies the Host owned and the bulk command.
+- `recover()` does not count set-aside copies in "skipped N open order(s) owned by another Host".
+- doctor `mirrors` (warn): count of waiting copies, the oldest owner and how long, next command.
+- `cafe thread <id> --rm` deletes a set-aside copy on a Root or a child (the `not_owner` refusal
+  lets it through) with the same cleanup as `prune` (search index, artifacts rows/dir, sessions),
+  and drops the mark; it still refuses a live open Thread.
+- CLI lists and `cafe thread` show "waiting on <host> (last seen …)" / "set aside on <date>".
+- Web (prototype `docs/prototypes/web-feed-filter-mirror-2026-12-01.html`): group "等待离线机器"
+  below "进行中"; the Thread page shows the owner line and "搁置这份副本" with a confirm.
+  A copy crossing the 24 h line without any event shows up on the next snapshot (reload/reconnect).
 
-**Tests.** waiting after the threshold and not before; online owner (Registry Agent) never waits;
-set aside → listed as set_aside, excluded from recover's skipped count; owner event after the mark
-→ live again; refusals (owned here / online owner / closed); bulk dry run vs `yes`; `--rm` accepts a
-set-aside copy only; doctor warn text.
-
+**Tests.** waiting only after the threshold, and not right after a daemon start; a target Host's
+heartbeat does not keep a copy from waiting (owner offline); a Customer-only owner Host on a child
+(online via the Root's list) never waits; a child whose Root is offline → unknown (no wait,
+set-aside refused); set aside → listed as set_aside, excluded from recover's skipped count; owner
+back online → live; refusals (owned here, online, unknown, not waiting, closed); a follow-up on a
+set-aside copy is still `thread_busy`; bulk dry run vs `yes`; `--rm` on Root and child drops the
+mark, `prune` drops it too; a remote request is refused; the live UI push carries `mirror`;
+`?status=working` excludes copies; doctor text; forgotten Host → waiting at once, rejoining → live.
