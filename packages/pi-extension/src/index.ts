@@ -230,6 +230,8 @@ interface Working {
   finalSubmission?: Promise<void>;
   /** Inject watchdog (cleared once the message is seen). */
   watchdog?: ReturnType<typeof setTimeout>;
+  /** v4-22: when this Order became the active one (the ambiguity guard compares delegation wakes). */
+  startedAt?: number;
 }
 
 const DEFAULT_INJECT_TIMEOUT_MS = 120_000;
@@ -618,7 +620,7 @@ export default function cafe(pi: ExtensionAPI) {
     }
     draining = true;
     try {
-      current = { handle: next.handle, stopHeartbeat: next.stopHeartbeat, declined: false, seen: false, frozen: false };
+      current = { handle: next.handle, stopHeartbeat: next.stopHeartbeat, declined: false, seen: false, frozen: false, startedAt: Date.now() };
       armWatchdog(current, injectTimeoutMs());
       void client.setStatus("busy").catch(() => {});
       pi.sendMessage(
@@ -1247,12 +1249,12 @@ export default function cafe(pi: ExtensionAPI) {
   pi.registerTool(strictTool({
     name: "cafe_reply",
     label: "cafe reply",
-    description: "Send interim progress for the active Cafe Order. Use finalResult to submit the active human Order's final result. Provide both reportThreadId and reportOrderId to report after a human Order closed.",
+    description: "Send interim progress for the active Cafe Order. Use finalResult to submit the active Order's final result (a person or an Agent asked it). Provide both reportThreadId and reportOrderId to report to whoever asked after their Order closed.",
     parameters: Type.Object({
       text: Type.String(),
-      finalResult: Type.Optional(Type.Boolean({ description: "Submit the final result for the human Order this Agent is handling." })),
-      reportThreadId: Type.Optional(Type.String({ description: "Original human Thread for a result report." })),
-      reportOrderId: Type.Optional(Type.String({ description: "Original human Order for a result report." })),
+      finalResult: Type.Optional(Type.Boolean({ description: "Submit the final result for the Order this Agent is handling (or, after a delegated task finished, report it to whoever asked)." })),
+      reportThreadId: Type.Optional(Type.String({ description: "Original Thread for a result report." })),
+      reportOrderId: Type.Optional(Type.String({ description: "Original Order for a result report." })),
       // #209: interim progress on another Order this agent holds, not only the active one.
       threadId: Type.Optional(Type.String({ description: "Reply to this Thread's open Order instead of the active one." })),
       orderId: Type.Optional(Type.String({ description: "With threadId: the exact Order to reply to." })),
@@ -1270,13 +1272,20 @@ export default function cafe(pi: ExtensionAPI) {
           const target = delegationFor(params.reportThreadId ?? lastDelegationWake ?? "");
           if (target) {
             await requireClient().report({ threadId: target.parentThreadId, orderId: target.parentOrderId, text: params.text });
-            return text("Report added to the original human conversation.");
+            return text("Report added to the original conversation.");
           }
-          throw new Error("No active human Cafe Order to finalize.");
+          throw new Error("No active Cafe Order to finalize, and no delegated task to report. To report to an earlier asker, pass reportThreadId and reportOrderId.");
         }
         const { threadId, orderId, from, origin } = w.handle.order;
-        if (!from.id.startsWith("cli:") || origin === "agent") throw new Error("Only a human Order can receive a final task result.");
+        // v4-22: a delegated task of ANOTHER (closed) Order woke this session after the active Order
+        // arrived. Which one does this result finish? Refuse rather than finalize the wrong Order.
+        const woke = lastDelegationWake ? delegationFor(lastDelegationWake) : undefined;
+        if (woke?.wokeAt !== undefined && woke.wokeAt > (w.startedAt ?? 0) && woke.parentOrderId !== orderId) {
+          throw new Error(`Two Orders could take this result. To report the delegated task (child ${woke.childThreadId}), use cafe_reply({ reportThreadId: "${woke.parentThreadId}", reportOrderId: "${woke.parentOrderId}", text }). To answer the active Order (${orderId}), call cafe_reply({ finalResult: true, text }) after reporting, or just end your turn with the answer.`);
+        }
         if (w.finalSubmission) throw new Error("The final reply was already submitted or is in progress.");
+        // v4-22: an Agent asked. Its final reply IS the answer; no report (one wake for the asker).
+        const agentAsked = !from.id.startsWith("cli:") || origin === "agent";
         if (params.reportThreadId !== undefined || params.reportOrderId !== undefined || params.attachments?.length || !params.text.trim() || params.text.length > 12_000) {
           throw new Error("A final result uses the active Order's identifiers and requires text only, up to 12000 characters.");
         }
@@ -1291,6 +1300,7 @@ export default function cafe(pi: ExtensionAPI) {
           }
           return text(`Cafe could not confirm the final reply. Check Thread ${threadId} for Order ${orderId} before retrying. If the reply landed, complete the report with cafe_reply using reportThreadId=${threadId}, reportOrderId=${orderId}, and the same text.`);
         }
+        if (agentAsked) return text("Final reply sent to the Agent that asked.");
         try {
           for (let attempt = 0; ; attempt++) {
             try {
@@ -1309,7 +1319,7 @@ export default function cafe(pi: ExtensionAPI) {
       if (params.reportThreadId || params.reportOrderId) {
         if (!params.reportThreadId || !params.reportOrderId || params.attachments?.length) throw new Error("A result report requires both original identifiers and text only.");
         await requireClient().report({ threadId: params.reportThreadId, orderId: params.reportOrderId, text: params.text });
-        return text("Report added to the original human conversation.");
+        return text("Report added to the original conversation.");
       }
       // #209: an explicit (threadId, orderId) targets another Order this agent holds.
       if (params.threadId || params.orderId) {

@@ -1088,3 +1088,52 @@ describe("a report reaches the Agent that asked (v4-22)", () => {
     expect(String(reportWakes(pi)[0]!.message.content)).toContain("sent while you were away");
   }, 30_000);
 });
+
+// v4-22 §2.2: finishing an Order that another Agent asked.
+describe("finalResult on an Agent's Order (v4-22)", () => {
+  it("sends one final reply and no report", async () => {
+    const { pi, root } = await setup();
+    const asker = await barista(root.addr, identity("mon"));
+    cleanup.push(() => asker.client.close());
+    const res = await asker.client.ask({ body: "summarize the failures", to: "widgets" });
+    await waitFor(() => orders(pi).length === 1);
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    await pi.fire("message_end", { type: "message_end", message: asCustom(orders(pi).at(-1)!) }, dir);
+    const out = await pi.tools.get("cafe_reply").execute("f1", { finalResult: true, text: "two failures, both typos" });
+    expect(String(out.content[0].text)).toMatch(/Final reply sent/);
+    await pi.fire("message_end", { type: "message_end", message: assistant("Sent.") }, dir);
+    await pi.fire("agent_settled", { type: "agent_settled", aborted: false }, dir);
+    await untilClosed(asker.client, res.threadId, res.orderId);
+    const events = root.daemon.thread(res.threadId)!.events.map((e) => e.event);
+    expect(events.filter((e) => e.type === "order.replied")).toMatchObject([{ final: true, text: "two failures, both typos" }]);
+    expect(events.some((e) => e.type === "order.reported")).toBe(false);
+  });
+
+  it("refuses when a delegated task of another Order woke this session after the active Order arrived", async () => {
+    const { pi, c, root } = await setup();
+    let finishChild!: () => Promise<void>;
+    const worker = await barista(root.addr, identity("worker", { description: "works" }), async (h) => {
+      await h.ack();
+      finishChild = () => h.reply("CHILD-RESULT");
+    });
+    cleanup.push(() => worker.client.close());
+    const parent = await c.ask({ body: "build the feature", to: "widgets", deadlineMs: 60_000 });
+    await waitFor(() => orders(pi).length === 1);
+    const first = await pi.tools.get("cafe_ask").execute("d1", { body: "step one", to: "worker", delegate: true });
+    const child = /threadId ([A-Z0-9]+)/.exec(first.content[0].text)?.[1]!;
+    await runTurn(pi, "delegated, waiting");
+    await untilClosed(c, parent.threadId, parent.orderId);
+    await waitFor(() => typeof finishChild === "function");
+
+    const asker = await barista(root.addr, identity("mon"));
+    cleanup.push(() => asker.client.close());
+    await asker.client.ask({ body: "status?", to: "widgets" });
+    await waitFor(() => orders(pi).length === 2);
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    await pi.fire("message_end", { type: "message_end", message: asCustom(orders(pi).at(-1)!) }, dir);
+    await finishChild();
+    await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-reply" && String(s.message.content).includes(`Delegated child ${child}`)));
+    await expect(pi.tools.get("cafe_reply").execute("f2", { finalResult: true, text: "CHILD-RESULT summary" }))
+      .rejects.toThrow(new RegExp(`reportThreadId: "${parent.threadId}".*reportOrderId: "${parent.orderId}"`));
+  }, 30_000);
+});
