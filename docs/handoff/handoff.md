@@ -84,7 +84,7 @@ npm workspaces, TypeScript run directly by Node ≥ 22.18 (type stripping, no bu
 ```bash
 npm install
 npm run typecheck          # use the npm script, NOT `npx tsc` (see traps)
-npm test                   # vitest; baseline ~1253 tests in two projects (in-process, then process); `npx vitest run` is the same isolated run
+npm test                   # vitest; baseline ~1298 tests in two projects (in-process, then process); `npx vitest run` is the same isolated run
 npm run routing:eval       # offline rules eval: 67 scored cases, 3 blocked team cases, no model cost
 npm run check --workspace @cafe/web && npm run build:web
 npm run test:claude-plugin # claude plugin validate + claude plugin test (needs Claude Code ≥ 2.1.3xx on PATH, see traps)
@@ -180,7 +180,10 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
   `docs(prototype)`, `feat(mirrors)`, `feat(extension)`, `feat(web)`, `feat(teams)`,
   `docs(skill)`, plus review fixes and this hand-off). Check with `git status --short --branch` and
   `git rev-list --left-right --count main...origin/main` (this file's commit moves HEAD; no hash is
-  written here). __STATE__
+  written here). `main` was pushed to `origin/main` at the end of the round (owner authorized the push for
+  this round). The live Root daemon was restarted on this code with a rebuilt Web bundle; `cafe doctor`
+  ended "all checks passed". teamlab (`cafe_teamtest/teamlab`) changes are committed in that repo;
+  its members are stopped (paid runs need approval each time).
 - **Owner decisions this round (2026-12-01).** #272 closed (v4-19 withdrawn). v4-20 Q1 = 24 h,
   Q2 = Web entry built from a prototype. v4-21 Q1 = two budgets (1 200 general, 4 000 for the
   answer the session asked for), Q2 = fold automatically. #119 hide prototype approved; the Feed
@@ -208,7 +211,15 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
     once as a new Agent; pi status line shows why; a transient startup failure keeps the client.
   - **#189 criteria 4/5** — roster notes carry `by {host, dir}`; `POST /api/baristas {members}`.
   - **Test hygiene** — e2e "root down" uses a stable TCP front instead of re-binding a freed port.
-- **Verification.** __VERIFY__
+- **Verification.** typecheck, web check + build, full suite **1296 passed / 2 skipped (1298)** on the
+  final run (earlier runs surfaced a stale tool-list fixture and a 250 ms wall-clock assertion in
+  `collect-all`, both fixed by removing the race), `routing:eval` 67/67, `test:claude-plugin` 6/6,
+  `test:release` all ok (real read-only probe against installed pi/omp with `cafe_result` on the
+  allowlist). Web checked in a real browser at 1440/390 on a scratch daemon. Reviews: both specs
+  twice, the branch once plus a follow-up (findings folded in: a proof holder takes over its stale
+  connection instead of getting a new ID, takeover only against a stored proof, legacy copies find
+  their owner from the journal, set-aside delete keeps the tracking guard, replayed events are not
+  fresh news, `members: []` refused, the set-aside button only on this machine's own page).
 - **Not done / needs the owner:**
   - Review the Web screenshots `output/playwright/r46-*` (filter popover, channel manager, mirror
     banner/confirm, composer, phone sheet) — implemented on the agent's recommendation.
