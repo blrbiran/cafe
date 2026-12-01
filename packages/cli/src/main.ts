@@ -19,7 +19,7 @@ import { isLoopbackDaemon, pinnedRootRequest, type DaemonRequest } from "./daemo
 import { follow as followRun } from "./follow.ts";
 import { readCafeFile, tuiAccessNotice, CAFE_FILE_NAME } from "@cafe/protocol/cafe-file";
 import { joinAddresses } from "@cafe/daemon";
-import { formatThreadRow } from "./thread-row.ts";
+import { formatThreadRow, mirrorText } from "./thread-row.ts";
 import { joinText } from "./join-text.ts";
 import { tlsLine } from "./tls-line.ts";
 import { webLine } from "./web-line.ts";
@@ -1324,8 +1324,22 @@ program
   .option("--status <status>")
   .option("--channel <name>", "only this channel")
   .option("--limit <n>", "", Number, 30)
+  .option("--owned-by <host>", "with --abandon-copies: the Host that owns the open Orders")
+  .option("--abandon-copies", "set aside this Host's copies of <host>'s open Orders that wait on it (dry run unless --yes)")
+  .option("--yes", "with --abandon-copies: apply")
   .action(async (o) => {
     await ensureDaemon();
+    if (o.abandonCopies || o.ownedBy) {
+      // v4-20: a retired machine's open Orders stay open here forever; set the copies aside.
+      if (!o.abandonCopies || !o.ownedBy) throw new Error("use --owned-by <host> together with --abandon-copies");
+      const r = await api<{ host: string; threads: string[]; applied: boolean }>("/api/mirrors/abandon", { method: "POST", body: JSON.stringify({ host: o.ownedBy, yes: !!o.yes }) });
+      const head = r.threads.length === 0
+        ? `no copies here wait on ${r.host} (a copy qualifies once its owner has been away for a day, or was removed)`
+        : r.applied
+          ? `set aside ${r.threads.length} cop${r.threads.length === 1 ? "y" : "ies"} of ${r.host}'s open Orders on this Host (nothing was cancelled on ${r.host}; they come back if it reports again)`
+          : `would set aside ${r.threads.length} cop${r.threads.length === 1 ? "y" : "ies"} of ${r.host}'s open Orders (dry run; add --yes)`;
+      return out([head, ...r.threads.map((id) => `  ${id}`)].join("\n"), r);
+    }
     const q = new URLSearchParams({ limit: String(o.limit), ...(o.status ? { status: o.status } : {}), ...(o.channel ? { channel: o.channel } : {}) });
     const list = await api<ThreadMeta[]>(`/api/threads?${q}`);
     const agents = new Map((await api<AgentRecord[]>("/api/agents")).map((a) => [a.agentId, a]));
@@ -1354,11 +1368,16 @@ program
   .option("--children-cursor <threadId>", "with --children: fetch the next page of linked tasks")
   .option("--order <orderId>", "show this exact Order's replies and task result")
   .option("--out <dir>", "download directory", ".")
-  .option("--rm", "delete this finished Thread (and its search index, sessions, artifacts)")
+  .option("--rm", "delete this finished Thread, or a copy you set aside (and its search index, sessions, artifacts)")
+  .option("--abandon-copy", "set aside this Host's copy of another Host's open Order whose owner has been away (local only; never cancels it there)")
   .option("--heartbeat", "include old persisted heartbeat events (hidden by default)")
   .action(async (id: string, o) => {
     if (o.order && (o.rm || o.download || o.children || o.before || o.limit !== undefined || o.heartbeat)) {
       throw new Error("--order cannot be combined with --rm, --download, --children, --before, --limit, or --heartbeat");
+    }
+    if (o.abandonCopy) {
+      const r = await api<{ threadId: string; owner: string; at: number }>(`/api/threads/${encodeURIComponent(id)}/abandon-copy`, { method: "POST", body: "{}" });
+      return out(`set aside this copy of ${r.owner}'s Order (thread ${r.threadId}); it no longer counts as in progress here. Nothing was cancelled on ${r.owner}; if it reports again, the copy shows its real state. Delete it with: cafe thread ${r.threadId} --rm`, r);
     }
     if (o.rm) {
       const res = await api<{ threadId: string; bytes: number }>(`/api/threads/${encodeURIComponent(id)}`, { method: "DELETE" });
@@ -1437,6 +1456,7 @@ program
     const lines = [
       `${t.meta.from.address}: ${t.meta.summary}`,
       ...((t.meta.channel ?? "default") !== "default" ? [`channel: #${t.meta.channel}`] : []),
+      ...(t.meta.mirror ? [`copy: ${mirrorText(t.meta.mirror)}${t.meta.mirror.state === "waiting" ? ` — set it aside: cafe thread ${id} --abandon-copy` : ""}`] : []),
       ...(targets ? [targets] : []),
       ...(() => { const line = delegationLine(t.meta); return line ? [line.replace("<id>", id)] : []; })(),
       ...att,
@@ -1685,9 +1705,10 @@ host
   .description("Root only: remove an offline machine and its agents from the network (conversations are kept; it reappears if it connects again)")
   .action(async (hostName: string) => {
     if (!(await healthy())) throw new Error("cafe daemon is not running");
-    const r = await api<{ host: string; agents: number; config: string[] }>("/api/hosts/forget", { method: "POST", body: JSON.stringify({ host: hostName }) });
+    const r = await api<{ host: string; agents: number; config: string[]; openCopies?: number }>("/api/hosts/forget", { method: "POST", body: JSON.stringify({ host: hostName }) });
     out(
       `removed ${r.host} (${r.agents} agent${r.agents === 1 ? "" : "s"}); conversations are kept, and it reappears if it connects again.\n` +
+        (r.openCopies ? `${r.openCopies} open Order${r.openCopies === 1 ? "" : "s"} ${r.host} started still show as open here; set them aside with: cafe threads --owned-by ${r.host} --abandon-copies --yes\n` : "") +
         "to keep it out for good, change the network token (cafe config set token <new>); every machine then reconnects with it",
       r,
     );

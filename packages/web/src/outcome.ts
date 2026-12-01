@@ -4,7 +4,18 @@ import type { Dict } from "./i18n.ts";
 import { isActive, nameOf, type LiveTurn } from "./store.ts";
 import type { Tone } from "./ui/tone.ts";
 
-export type Bucket = "active" | "answered" | "unanswered" | "cancelled" | "notice" | "needs_report" | "expired";
+export type Bucket = "active" | "answered" | "unanswered" | "cancelled" | "notice" | "needs_report" | "expired" | "waiting_host";
+
+/** Buckets a person has to act on; the Feed's "needs attention" segment. */
+export const ATTENTION_BUCKETS: readonly Bucket[] = ["unanswered", "needs_report", "expired"];
+
+/** Does a Thread belong under this Feed filter (segments + advanced statuses)? */
+export function inFilter(t: ThreadMeta, filter: string): boolean {
+  if (filter === "all") return true;
+  const b = bucketOf(t);
+  if (filter === "attention") return ATTENTION_BUCKETS.includes(b);
+  return b === filter;
+}
 
 export function followupAnswer(meta: ThreadMeta): NonNullable<ThreadMeta["followupOutcome"]>["answer"] | undefined {
   const projection = meta.followupOutcome;
@@ -23,6 +34,9 @@ export function followupSearchPreview(meta: ThreadMeta, hits: readonly { orderId
 }
 
 export function bucketOf(t: ThreadMeta): Bucket {
+  // v4-20 (#154): a copy of another Host's Order whose owner has been silent for long (or that a
+  // person set aside here) is not "in progress" on this machine; it waits in its own group.
+  if (t.mirror) return "waiting_host";
   // #237: `awaiting_report` is "delegated work finished, the front door has not reported" — it is not
   // still running, so it must not sit in the active bucket or in the "in progress" count.
   if (t.taskStatus === "awaiting_report") return "needs_report";
@@ -113,6 +127,12 @@ export function outcome(t: Dict, meta: ThreadMeta, agents: Record<string, AgentR
   const startedAt = live?.startedAt ?? meta.turnStartedAt ?? (meta.turns <= 1 ? meta.createdAt : undefined);
   const names = (ids: string[]) => t.list([...new Set(ids.map((id) => whoName(id, agents, meta)))]);
   switch (bucketOf(meta)) {
+    case "waiting_host": {
+      const m = meta.mirror!;
+      return m.state === "set_aside"
+        ? { tone: "warn", text: t.mirrorSetAside(new Date(m.setAsideAt ?? m.since).toLocaleDateString()) }
+        : { tone: "warn", text: t.mirrorWaiting(m.owner) };
+    }
     case "active": {
       const targets = live?.targets ?? meta.targets;
       if (meta.status === "routing" || targets.length === 0) return { tone: "info", text: t.routing };

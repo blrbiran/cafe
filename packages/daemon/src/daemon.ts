@@ -233,6 +233,8 @@ export interface Timing {
   refusedRecentMs: number;
   /** …and is forgotten this long after its last attempt (#93). */
   refusedForgetMs: number;
+  /** v4-20: a copy of another Host's open Order waits on that Host once it has been offline this long. */
+  mirrorStaleMs: number;
   /** A child waiting to join a TLS network retries enrolment after this, doubling (v4-6 §10.3). */
   enrolRetryBaseMs: number;
   /** …up to this. */
@@ -545,6 +547,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       digestIntervalMs: Number(process.env.CAFE_DIGEST_INTERVAL_MS) || 60_000,
       refusedRecentMs: 10 * 60_000,
       refusedForgetMs: 24 * 3600_000,
+      mirrorStaleMs: 24 * 3600_000,
       enrolRetryBaseMs: 5_000,
       enrolRetryMaxMs: 5 * 60_000,
       ...opts.timing,
@@ -1253,6 +1256,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         this.children.delete(host);
         const rec = this.daemonRecords.get(host);
         if (rec) rec.online = false;
+        this.noteHostSeen(host, true);
         // Agents behind a disconnected Daemon go offline in the Registry.
         const offline = this.registry.all().filter((r) => r.host === host).map((r) => ({ ...r, status: "offline" as const }));
         if (offline.length) this.broadcastDelta(this.registry.upsert(offline));
@@ -1673,7 +1677,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           teams,
           ...(teams.length > 1 ? { conflict: true } : {}),
           // A heartbeat moves lastActivityAt (#261); only content activity counts as "used again".
-          ...(hiddenMarks[s.channel] !== undefined && !teams.length && (s.contentActivityAt || 0) <= hiddenMarks[s.channel]! ? { hidden: true } : {}),
+          ...(hiddenMarks[s.channel] !== undefined && !teams.length && (s.contentActivityAt || 0) <= hiddenMarks[s.channel]! ? { hidden: true, hiddenAt: hiddenMarks[s.channel] } : {}),
         };
       })
       .filter((c) => opts.all || !c.hidden)
@@ -2966,7 +2970,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * Root: forget an offline Host everywhere the network remembers it (v4-8). Not a ban: a machine that
    * still has the token reconnects and reappears. Threads are kept.
    */
-  async forgetHost(name: string): Promise<{ host: string; agents: number; config: string[] }> {
+  async forgetHost(name: string): Promise<{ host: string; agents: number; config: string[]; openCopies?: number }> {
     if (!this.isRoot) throw new RpcError("not_root", "only the hub can remove a machine; open the hub's Network page");
     const host = this.resolveHostId(name);
     if (!host) throw new RpcError("not_found", `no machine '${name}'`);
@@ -3008,7 +3012,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.emitDaemons();
     for (const child of this.children.values()) child.notify(Methods.hostForgotten, { host });
     this.log(`forgot host ${host} (${ids.length} agent(s)${config.length ? `; ${config.join(", ")}` : ""})`);
-    return { host, agents: ids.length, config };
+    // v4-20: its open Orders' copies here now wait on it; say how many and how to set them aside.
+    const openCopies = this.openCopies().filter((c) => c.owner === host).length;
+    return { host, agents: ids.length, config, ...(openCopies ? { openCopies } : {}) };
   }
 
   /**
@@ -4541,8 +4547,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
   }
 
-  private learnPeers(list: { host: string; url: string }[]): void {
+  private learnPeers(list: { host: string; url: string; online?: boolean }[]): void {
     let changed = false;
+    // v4-20: keep the Root's online view, so a child can tell an offline owner from a Customer-only
+    // Host (no Agents) that is online. A Host going offline in the list is the moment it was last seen.
+    for (const d of list) {
+      if (d.host === this.host || typeof d.online !== "boolean") continue;
+      const was = this.rootDaemonsOnline.get(d.host);
+      this.rootDaemonsOnline.set(d.host, d.online);
+      if (d.online || was) this.noteHostSeen(d.host, was === true && !d.online);
+    }
     for (const d of list) {
       if (d.host === this.host || !d.url || this.peerUrls.get(d.host) === d.url) continue;
       this.peerUrls.set(d.host, d.url);
@@ -5568,6 +5582,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
     }
     if (this.stopped || this.seen.has(env.eventId)) return;
+    // v4-20: any event a Host emitted is news from it (local clock, throttled).
+    this.noteHostSeen(env.host);
     let event = env.event;
     if (event.type === "order.replied" && event.final && event.assignmentId && env.eventHostId && env.actor?.kind === "agent" && !event.awaitingOwner) {
       event = { ...event, awaitingOwner: true };
@@ -5936,6 +5952,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         ...(ev.order.parentOwnerVerified ? { parentOwnerVerified: true as const } : {}),
         ...(ev.order.needsHuman ? { clarification: { orderId: ev.order.orderId, question: ev.order.body } } : {}),
         from: ev.order.from,
+        orderHost: ev.order.from.host,
         ...(ev.order.origin ? { origin: ev.order.origin } : {}),
         ...(ev.order.via ? { via: ev.order.via } : {}),
         ...(ev.order.provenanceVerified !== undefined ? { provenanceVerified: ev.order.provenanceVerified } : {}),
@@ -5973,6 +5990,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (ev.order.orderId !== meta.orderId || meta.turns === 0) {
         const firstTurn = meta.turns === 0;
         meta.orderId = ev.order.orderId;
+        // v4-20: the owner of this turn's Order, persisted (knownOrders is in memory and trimmed).
+        meta.orderHost = ev.order.from.host;
         meta.turns = Math.max(meta.turns + 1, ev.order.turn);
         if (firstTurn) {
           meta.summary = summarize(ev.order.body);
@@ -6109,7 +6128,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // #154: this Host does not own the source Order (a replicated mirror). It cannot resume or
       // cancel it; count it so the number is visible instead of looking like "nothing to recover".
       if (order.from.host !== this.host) {
-        this.recoverySkippedMirrors++;
+        // A copy a person set aside here is not "skipped work" (v4-20).
+        if (this.marks()[meta.threadId]?.orderId !== meta.orderId) this.recoverySkippedMirrors++;
         continue;
       }
       this.metas.set(meta.threadId, meta);
@@ -6271,6 +6291,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const aliases = [...new Set([...(p.aliases ?? []), ...(override?.aliases ?? [])])];
     const legacyAliases = [...new Set([...(p.legacyAliases ?? []), ...(override?.legacyAliases ?? [])])];
     this.daemonRecords.set(host, { host, hostId: peer.hostIdentity?.hostId ?? host, displayName, aliases, legacyAliases, url: p.url ?? "", isRoot: false, online: true, connectedAt: now, lastSeenAt: now, version: p.cafeVersion, features: p.features ?? [] });
+    this.noteHostSeen(host, true);
     if (p.cafeVersion && p.cafeVersion !== this.version) this.log(`daemon ${host} runs cafe ${p.cafeVersion}; this root runs ${this.version}`);
     if (p.url) this.reportedUrls.set(host, p.url);
     if (p.url) void this.rememberChildUrl(host, p.url);
@@ -6940,12 +6961,18 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   deleteThread(threadId: string): { threadId: string; bytes: number } {
     const meta = this.metas.get(threadId) ?? this.store.getThread(threadId);
     if (!meta) throw new RpcError("not_found", `unknown thread ${threadId}`);
-    if (this.tracking.get(meta.orderId)?.status === "open" || meta.status === "routing" || meta.status === "delivering" || meta.status === "working") {
+    // v4-20: a copy a person set aside may be deleted here, on a Root or a child.
+    const setAside = this.mirrorOf(meta)?.state === "set_aside";
+    if (!setAside && (this.tracking.get(meta.orderId)?.status === "open" || meta.status === "routing" || meta.status === "delivering" || meta.status === "working")) {
       throw new RpcError("order_open", "cancel the open Order before deleting the Thread");
     }
-    if (meta.from.host !== this.host && !this.isRoot) throw new RpcError("not_owner", "delete the Thread on the Host that created it");
+    if (!setAside && meta.from.host !== this.host && !this.isRoot) throw new RpcError("not_owner", "delete the Thread on the Host that created it");
     const bytes = this.store.deleteThreads([meta]);
+    this.store.deleteAgentSessions([threadId]);
+    this.store.deleteArtifactsForThread(threadId);
+    this.store.unindexThread(threadId);
     this.metas.delete(threadId);
+    this.dropMarks([threadId]);
     rmSync(join(this.store.home, "artifacts", threadId), { recursive: true, force: true });
     this.hintsDirty = true;
     return { threadId, bytes };
@@ -6975,6 +7002,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.store.unindexThread(m.threadId);
       rmSync(join(this.store.home, "artifacts", m.threadId), { recursive: true, force: true });
     }
+    this.dropMarks(stale.map((m) => m.threadId));
     const agentEvents = this.store.deleteAgentEventsBefore(cutoff);
     this.hintsDirty = true;
     this.log(`pruned ${stale.length} thread(s), ${agentEvents} stat row(s) older than ${days} day(s)`);
@@ -7448,6 +7476,23 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
     if (webStale) checks.push({ name: "web", level: "warn", detail: "the build on disk is newer than the one served", next: "cafe daemon restart" });
 
+    // v4-20 (#154): copies of another Host's open Orders whose owner has been away for long.
+    try {
+      const waiting = this.openCopies().filter((c) => c.mirror?.state === "waiting");
+      if (waiting.length) {
+        const oldest = waiting.reduce((a, b) => (a.mirror!.since <= b.mirror!.since ? a : b));
+        const hosts = [...new Set(waiting.map((c) => c.owner))];
+        const hours = Math.max(1, Math.round((Date.now() - oldest.mirror!.since) / 3_600_000));
+        checks.push({
+          name: "mirrors", level: "warn",
+          detail: `${waiting.length} open cop${waiting.length === 1 ? "y waits" : "ies wait"} on ${hosts.length === 1 ? `${hosts[0]}, which` : `${hosts.length} Hosts; ${oldest.owner}`} has been away for ${hours} h; they are not counted as in progress`,
+          next: `cafe threads --owned-by ${oldest.owner} --abandon-copies   (dry run; add --yes to set them aside here)`,
+        });
+      }
+    } catch (err) {
+      this.log(`mirror check failed: ${(err as Error).message}`);
+    }
+
     // #186: a blob whose row is gone (restored backup / manual delete) is invisible otherwise.
     try {
       const orphans = this.store.reconcileArtifacts((a) => this.artifactPath(a, a.threadId)).missingBlob;
@@ -7805,8 +7850,152 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** List views need the latest outcome, not the whole reply text. */
   /** #244: a copy of `meta` carrying the derived clarification state, if it has a clarification. */
   private withClarificationState(meta: ThreadMeta): ThreadMeta {
-    return meta.clarification ? { ...meta, clarification: { ...meta.clarification, state: this.clarificationState(meta) } } : meta;
+    const withState = meta.clarification ? { ...meta, clarification: { ...meta.clarification, state: this.clarificationState(meta) } } : meta;
+    // v4-20: every read path (lists, snapshot, detail, the live UI push) goes through here, so a
+    // copy waiting on an offline owner never flickers back to "in progress".
+    const mirror = this.mirrorOf(meta);
+    if (mirror) return { ...withState, mirror };
+    if (withState.mirror) {
+      const { mirror: _drop, ...rest } = withState;
+      return rest;
+    }
+    return withState;
   }
+
+  // ---- v4-20: copies of another Host's open Order (#154 step 2) --------------------------------
+
+  private hostSeenCache?: Record<string, number>;
+  private hostSeenWritten = new Map<string, number>();
+  /** Child: the Root's view of which Hosts are online (from `daemons/changed`). */
+  private rootDaemonsOnline = new Map<string, boolean>();
+  private mirrorMarks?: Record<string, { orderId: string; owner: string; markedAt: number; by: string }>;
+
+  private hostSeenMap(): Record<string, number> {
+    return (this.hostSeenCache ??= { ...(this.store.getKv<Record<string, number>>("hostSeen") ?? {}) });
+  }
+
+  /** Local clock only; at most one write a minute per Host unless `force` (a disconnect). */
+  private noteHostSeen(host: string | undefined, force = false): void {
+    if (!host || host === this.host || this.stopped) return;
+    const now = Date.now();
+    if (!force && now - (this.hostSeenWritten.get(host) ?? 0) < 60_000) return;
+    this.hostSeenWritten.set(host, now);
+    const map = this.hostSeenMap();
+    map[host] = now;
+    try {
+      this.store.setKv("hostSeen", map);
+    } catch {
+      // the store is closing; the in-memory value still answers until then
+    }
+  }
+
+  /** When this Host last saw `host`; never seen (or before this feature) → this daemon's start. */
+  private lastSeenOf(host: string): number {
+    return this.hostSeenMap()[host] ?? this.startedAt;
+  }
+
+  /** Is the owner online? A child without its Root cannot know (`unknown` never makes a copy wait). */
+  ownerState(host: string): "online" | "offline" | "unknown" {
+    if (host === this.host) return "online";
+    if (this.isRoot) return this.daemonRecords.get(host)?.online ? "online" : "offline";
+    if (!this.rootOnline) return "unknown";
+    if (host === this.rootHost) return "online";
+    return this.rootDaemonsOnline.get(host) ? "online" : "offline";
+  }
+
+  private marks(): Record<string, { orderId: string; owner: string; markedAt: number; by: string }> {
+    return (this.mirrorMarks ??= { ...(this.store.getKv<Record<string, { orderId: string; owner: string; markedAt: number; by: string }>>("abandonedMirrors") ?? {}) });
+  }
+
+  private saveMarks(): void {
+    try {
+      this.store.setKv("abandonedMirrors", this.marks());
+    } catch {
+      // closing store
+    }
+  }
+
+  private dropMarks(threadIds: string[]): void {
+    const marks = this.marks();
+    let changed = false;
+    for (const id of threadIds) if (marks[id]) { delete marks[id]; changed = true; }
+    if (changed) this.saveMarks();
+  }
+
+  /** The derived `ThreadMeta.mirror`, or undefined for a Thread this Host owns / that is not open. */
+  mirrorOf(meta: ThreadMeta): ThreadMeta["mirror"] {
+    // Old rows may lack fields (#212's tolerance applies here too).
+    const owner = meta.orderHost ?? meta.from?.host;
+    if (!owner || owner === this.host) return undefined;
+    const mark = this.marks()[meta.threadId];
+    const open = meta.status === "routing" || meta.status === "delivering" || meta.status === "working";
+    if (!open) {
+      // Lazy cleanup: a mark outlives nothing once its copy closed.
+      if (mark) this.dropMarks([meta.threadId]);
+      return undefined;
+    }
+    const state = this.ownerState(owner);
+    const since = this.lastSeenOf(owner);
+    if (mark && mark.orderId !== meta.orderId) this.dropMarks([meta.threadId]);
+    else if (mark && state !== "online") return { owner, state: "set_aside", since, setAsideAt: mark.markedAt };
+    if (state !== "offline") return undefined;
+    const forgotten = this.forgotten.has(owner);
+    if (!forgotten && Date.now() - since < this.timing.mirrorStaleMs) return undefined;
+    return { owner, state: "waiting", since, ...(forgotten ? { forgotten: true } : {}) };
+  }
+
+  /** Every open copy this Host holds, with its derived mirror state (doctor, bulk set-aside). */
+  private openCopies(): Array<{ meta: ThreadMeta; owner: string; mirror: ThreadMeta["mirror"] }> {
+    const out: Array<{ meta: ThreadMeta; owner: string; mirror: ThreadMeta["mirror"] }> = [];
+    let cursor: { createdAt: number; threadId: string } | undefined;
+    while (true) {
+      const page = this.store.openThreadsPage(1000, cursor);
+      if (!page.length) break;
+      for (const stored of page) {
+        const meta = this.metas.get(stored.threadId) ?? stored;
+        const owner = meta.orderHost ?? meta.from?.host;
+        if (!owner || owner === this.host) continue;
+        out.push({ meta, owner, mirror: this.mirrorOf(meta) });
+      }
+      const last = page.at(-1)!;
+      cursor = { createdAt: last.createdAt, threadId: last.threadId };
+    }
+    return out;
+  }
+
+  /**
+   * v4-20: set this Host's copy of another Host's open Order aside. Local, reversible, and never an
+   * event: the owner is not told, nothing is closed, and the owner coming back makes it live again.
+   */
+  abandonCopy(threadId: string, by = "local"): { threadId: string; owner: string; at: number } {
+    const meta = this.metas.get(threadId) ?? this.store.getThread(threadId);
+    if (!meta) throw new RpcError("not_found", `unknown thread ${threadId}`);
+    const owner = meta.orderHost ?? meta.from.host;
+    if (owner === this.host) throw new RpcError("owned_here", "this Host owns that Order; cancel it instead (cafe cancel)");
+    const mirror = this.mirrorOf(meta);
+    if (mirror?.state === "set_aside") return { threadId, owner, at: mirror.setAsideAt! };
+    if (!(meta.status === "routing" || meta.status === "delivering" || meta.status === "working")) throw new RpcError("not_open", "that copy is not open");
+    const state = this.ownerState(owner);
+    if (state === "online") throw new RpcError("host_online", `${owner} is online; cancel it there (\`cafe cancel ${threadId}\` on ${owner})`);
+    if (state === "unknown") throw new RpcError("owner_unknown", `this Host cannot tell whether ${owner} is online while its Root is offline; try again once the Root is back`);
+    if (mirror?.state !== "waiting") {
+      throw new RpcError("not_waiting", `${owner} was seen ${Math.round((Date.now() - this.lastSeenOf(owner)) / 60_000)} min ago; a copy can be set aside once its owner has been away for ${Math.round(this.timing.mirrorStaleMs / 3_600_000)} h (or the Host was removed)`);
+    }
+    const at = Date.now();
+    this.marks()[threadId] = { orderId: meta.orderId, owner, markedAt: at, by };
+    this.saveMarks();
+    this.log(`set aside copy ${threadId} (Order ${meta.orderId} owned by ${owner}, ${by})`);
+    // No event exists to push; the caller (CLI/Web) re-reads the Thread.
+    return { threadId, owner, at };
+  }
+
+  /** v4-20 bulk form: every waiting copy owned by `host`; a dry run unless `yes`. */
+  abandonCopies(host: string, yes: boolean): { host: string; threads: string[]; applied: boolean } {
+    const threads = this.openCopies().filter((c) => c.owner === host && c.mirror?.state === "waiting").map((c) => c.meta.threadId);
+    if (yes) for (const id of threads) this.abandonCopy(id, "bulk");
+    return { host, threads, applied: yes };
+  }
+
 
   summaryMeta(meta: ThreadMeta): ThreadMeta {
     const all = meta.replies ?? [];

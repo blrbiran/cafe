@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 
-export type Filter = "all" | "active" | "answered" | "unanswered" | "needs_report" | "expired";
+export type Filter = "all" | "active" | "attention" | "answered" | "unanswered" | "needs_report" | "expired";
 
 export type Route =
   | { page: "feed"; filter: Filter; channel: string; agent?: string }
@@ -10,7 +10,7 @@ export type Route =
   | { page: "live" }
   | { page: "teams" };
 
-const FILTERS: Filter[] = ["all", "active", "answered", "unanswered", "needs_report", "expired"];
+const FILTERS: Filter[] = ["all", "active", "attention", "answered", "unanswered", "needs_report", "expired"];
 
 function filterOf(value: string | null): Filter | undefined {
   return value && FILTERS.includes(value as Filter) ? (value as Filter) : undefined;

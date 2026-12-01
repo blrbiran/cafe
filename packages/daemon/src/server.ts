@@ -906,7 +906,9 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     const rows = agent
       ? daemon.store.listThreadsByParticipant(agent, limit, before, beforeId).filter((r) => !channel || (r.channel ?? "default") === channel)
       : channel ? daemon.store.listThreadsIn(channel, limit, status, before, beforeId) : daemon.store.listThreads(limit, status, before, beforeId);
-    return send(res, 200, await daemon.projectTaskMetas(status ? rows.filter((r) => r.status === status) : rows));
+    // v4-20: a copy waiting on an offline owner is not "working" here; filter after the projection.
+    const projected = await daemon.projectTaskMetas(rows);
+    return send(res, 200, status ? projected.filter((r) => r.status === status && !r.mirror) : projected);
   }
   if (m === "GET" && path === "/api/search") {
     const q = url.searchParams.get("q") ?? "";
@@ -976,6 +978,18 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     const t = await daemon.linkedThreadDetail(match[1]!, { ...(limit !== undefined ? { limit } : {}), ...(before ? { before } : {}), heartbeats });
     if (!t) return send(res, 404, { error: "not_found" });
     return send(res, 200, { ...t, meta: await daemon.projectTaskMeta(t.meta) });
+  }
+  // v4-20: set aside this Host's copy of another Host's open Order. Local only, like DELETE: the
+  // shared network token is held by every joined Host and is not a person on this machine.
+  if (m === "POST" && (match = /^\/api\/threads\/([^/]+)\/abandon-copy$/.exec(path))) {
+    if (!isLoopback(req)) throw new RpcError("unauthorized", "setting a copy aside is local only");
+    return send(res, 200, daemon.abandonCopy(decodeURIComponent(match[1]!)));
+  }
+  if (m === "POST" && path === "/api/mirrors/abandon") {
+    if (!isLoopback(req)) throw new RpcError("unauthorized", "setting copies aside is local only");
+    const body = await readJson(req).catch(() => ({})) as { host?: unknown; yes?: unknown };
+    if (typeof body.host !== "string" || !body.host) throw new RpcError("bad_request", "host required");
+    return send(res, 200, daemon.abandonCopies(body.host, body.yes === true));
   }
   if (m === "DELETE" && (match = /^\/api\/threads\/([^/]+)$/.exec(path))) {
     if (!isLoopback(req)) throw new RpcError("unauthorized", "deleting a Thread is local only");

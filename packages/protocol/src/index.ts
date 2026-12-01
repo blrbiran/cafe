@@ -872,6 +872,8 @@ export const ThreadMeta = z.object({
     forgotten: z.boolean().optional(),
     setAsideAt: z.number().optional(),
   }).optional(),
+  /** v4-20: the Host that owns the latest Order (a follow-up may come from another Host than `from`). */
+  orderHost: z.string().optional(),
   /** Latest parent Order with a persisted result report; used to project task state. */
   reportedOrderId: z.string().optional(),
   /** #237: when the latest Order's last final reply was written; a reply after all child work counts as a report. */

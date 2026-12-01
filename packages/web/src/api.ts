@@ -44,6 +44,9 @@ export interface ChannelInfo {
   teams: { team: string; host: string }[];
   /** More than one team uses this channel; a message without a target is ambiguous (v4-13). */
   conflict?: boolean;
+  /** #119: hidden from lists (only in `?all=1`); content activity or a team lists it again. */
+  hidden?: boolean;
+  hiddenAt?: number;
 }
 
 export interface TeamView {
@@ -216,6 +219,11 @@ export const api = {
     call<{ ok: true; removed: number }>("DELETE", `/api/teams?team=${encodeURIComponent(team)}&host=${encodeURIComponent(host)}&channel=${encodeURIComponent(channel)}`),
   /** Channel index: counts plus the teams using each channel. */
   channels: () => call<ChannelInfo[]>("GET", "/api/channels"),
+  /** #119: every channel, hidden ones included (the manage panel). */
+  allChannels: () => call<ChannelInfo[]>("GET", "/api/channels?all=1"),
+  setChannelHidden: (name: string, hidden: boolean) => call<{ name: string; hidden: boolean }>("POST", `/api/channels/${encodeURIComponent(name)}/hidden`, { hidden }),
+  /** v4-20: set a copy of another Host's Order aside on this Host (never cancels it there). */
+  abandonCopy: (threadId: string) => call<{ threadId: string; owner: string; at: number }>("POST", `/api/threads/${encodeURIComponent(threadId)}/abandon-copy`, {}),
   /** One channel's Threads, newest activity first (observer/Web paging). */
   channelThreads: (name: string, opts: { after?: number; before?: number; limit?: number } = {}) => {
     const qs = new URLSearchParams();
