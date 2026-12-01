@@ -860,4 +860,58 @@ describe("delegation continuation (#120/#197 rev.4)", () => {
     const { pi } = await setup();
     await expect(pi.tools.get("cafe_ask").execute("x", { body: "hi", to: "worker", delegate: true })).rejects.toThrow(/parent Thread and Order/);
   });
+
+  // #260: one child close used to produce two triggerTurn messages (the delegation wake with no body,
+  // plus the regular `asked` path with the body). One close must wake exactly once, carrying the body.
+  it("wakes the front door exactly once per delegated child close, with the child's reply text", async () => {
+    const { pi, c, root } = await setup();
+    const worker = await barista(root.addr, identity("worker", { description: "works" }), async (h) => {
+      await h.ack();
+      await h.reply(`CHILD-RESULT: did ${h.order.body.slice(0, 6)}`);
+    });
+    cleanup.push(() => worker.client.close());
+    const parent = await c.ask({ body: "build the feature", to: "widgets", deadlineMs: 60_000 });
+    await waitFor(() => orders(pi).length === 1);
+    const first = await pi.tools.get("cafe_ask").execute("d1", { body: "step one", to: "worker", delegate: true });
+    const childA = /threadId ([A-Z0-9]+)/.exec(first.content[0].text)?.[1]!;
+    await runTurn(pi, "delegated, waiting");
+    await untilClosed(c, childA);
+    await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-reply" && String(s.message.content).includes(childA)), 5000);
+    // Let any duplicate wake land before counting.
+    await new Promise((r) => setTimeout(r, 600));
+    const wakes = pi.sent.filter((s) => s.message.customType === "cafe-reply" && s.options?.triggerTurn === true);
+    expect(wakes).toHaveLength(1);
+    const text = String(wakes[0]!.message.content);
+    expect(text).toContain("CHILD-RESULT");
+    expect(text).toContain(`Parent Thread ${parent.threadId}`);
+    expect(text).toContain(`parent Order ${parent.orderId}`);
+  }, 30_000);
+
+  // #260 (second defect): `delegation` was a single variable, so delegating a second child dropped
+  // the first one's binding. Both children must come back with their own body and the same parent IDs.
+  it("keeps a binding per delegated child so two children each wake with their own parent IDs", async () => {
+    const { pi, c, root } = await setup();
+    const worker = await barista(root.addr, identity("worker", { description: "works" }), async (h) => {
+      await h.ack();
+      await h.reply(`RESULT-${h.order.body}`);
+    });
+    cleanup.push(() => worker.client.close());
+    const parent = await c.ask({ body: "fan out", to: "widgets", deadlineMs: 60_000 });
+    await waitFor(() => orders(pi).length === 1);
+    const a = await pi.tools.get("cafe_ask").execute("d1", { body: "alpha", to: "worker", delegate: true });
+    const alpha = /threadId ([A-Z0-9]+)/.exec(a.content[0].text)?.[1]!;
+    const b = await pi.tools.get("cafe_ask").execute("d2", { body: "bravo", to: "worker", delegate: true });
+    const bravo = /threadId ([A-Z0-9]+)/.exec(b.content[0].text)?.[1]!;
+    await runTurn(pi, "both delegated");
+    await untilClosed(c, alpha, undefined, 20_000);
+    await untilClosed(c, bravo, undefined, 20_000);
+    await waitFor(() => pi.sent.filter((s) => s.message.customType === "cafe-reply" && s.options?.triggerTurn === true).length >= 2, 8000);
+    for (const [child, body] of [[alpha, "RESULT-alpha"], [bravo, "RESULT-bravo"]] as const) {
+      const wake = pi.sent.find((s) => s.message.customType === "cafe-reply" && s.options?.triggerTurn === true && String(s.message.content).includes(`Delegated child ${child}`));
+      expect(wake, `no delegation wake for ${child}`).toBeTruthy();
+      expect(String(wake!.message.content)).toContain(body);
+      expect(String(wake!.message.content)).toContain(`Parent Thread ${parent.threadId}`);
+      expect(String(wake!.message.content)).toContain(`parent Order ${parent.orderId}`);
+    }
+  }, 40_000);
 });

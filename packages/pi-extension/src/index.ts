@@ -271,15 +271,26 @@ export default function cafe(pi: ExtensionAPI) {
   let current: Working | undefined;
   let draining = false;
   /**
-   * #120/#197 rev.4: the parent binding of the last linked child this session delegated. It lets the
+   * #120/#197 rev.4: the parent binding of every linked child this session delegated. It lets the
    * session continue a multi-step job after the parent Order has closed: the child's `order.closed`
    * wake carries the exact parent IDs, `cafe_ask({delegate:true, parentThreadId, parentOrderId})`
    * dispatches the next step against the closed parent (the daemon authorizes it), and
    * `cafe_reply({finalResult:true})` reports through the idempotent explicit report path.
+   *
+   * #260: keyed by `childThreadId`, not a single variable — delegating alpha then bravo used to drop
+   * alpha's binding, so alpha's close came back without parent IDs. A close removes its entry, and
+   * the map is bounded so a long session cannot grow it without limit.
    */
-  let delegation: { parentThreadId: string; parentOrderId: string; childThreadId: string; wokeAt?: number } | undefined;
+  let delegations = new Map<string, { parentThreadId: string; parentOrderId: string; childThreadId: string; wokeAt?: number; lastReply?: string }>();
+  const DELEGATIONS_MAX = 32;
+  /** #260: bound the per-child map; the oldest finished child is the least useful to keep. */
+  const trimDelegations = () => {
+    while (delegations.size > DELEGATIONS_MAX) delegations.delete(delegations.keys().next().value!);
+  };
   /** The child Thread whose close most recently woke this session, for the report-staleness guard. */
   let lastDelegationWake: string | undefined;
+  /** Look up a delegated child's binding (used by cafe_reply's report fallback and cafe_ask). */
+  const delegationFor = (child: string) => delegations.get(child);
   /** Open Orders this session asked: threadId → the Order (and its waiter in wait mode). */
   type Asked = {
     orderId: string;
@@ -367,17 +378,41 @@ export default function cafe(pi: ExtensionAPI) {
     // #120/#197 rev.4: a delegated child's close wakes this session once, with the exact parent IDs,
     // so the front door can run the next step (or report) against the now-closed parent Order. Only
     // `order.closed` wakes — an accepted final can precede close and would double-fire.
-    if (delegation && env.threadId === delegation.childThreadId && env.event.type === "order.closed" && lastDelegationWake !== delegation.childThreadId) {
-      lastDelegationWake = delegation.childThreadId;
-      delegation.wokeAt = Date.now();
-      const body = describeThreadEvent(env, addrOf);
-      const lines = [
-        `☕ Delegated child ${delegation.childThreadId} finished (${env.event.status}).`,
-        ...(body ? [body] : []),
-        `Parent Thread ${delegation.parentThreadId} · parent Order ${delegation.parentOrderId}.`,
-        `When the work is complete, report it with cafe_reply({ finalResult: true, text }). To run another step first, call cafe_ask({ delegate: true, to, body, parentThreadId: "${delegation.parentThreadId}", parentOrderId: "${delegation.parentOrderId}" }).`,
-      ];
-      pi.sendMessage({ customType: "cafe-reply", content: lines.join("\n\n"), display: true, details: { threadId: delegation.childThreadId, orderId: env.orderId, event: "order.closed" } }, { triggerTurn: true, deliverAs: "followUp" });
+    // #260: the same close also used to go through the regular `asked` path, waking twice — once with
+    // no body. The wake now carries the child's latest reply text and suppresses that second wake.
+    const del = delegations.get(env.threadId);
+    if (del) {
+      // Remember the child's answer as it arrives, so the close wake can carry it.
+      const reply = orderReplyView(env.event);
+      if (reply?.text) del.lastReply = reply.text;
+      if (env.event.type === "order.closed") {
+        delegations.delete(env.threadId);
+        if (lastDelegationWake !== env.threadId) {
+          lastDelegationWake = env.threadId;
+          del.wokeAt = Date.now();
+          // Hold the record for the report fallback after the wake (bounded by DELEGATIONS_MAX).
+          delegations.set(env.threadId, del);
+          trimDelegations();
+          const body = del.lastReply ? `☕ Reply from the child (threadId ${env.threadId}):\n\n${del.lastReply}` : describeThreadEvent(env, addrOf);
+          const lines = [
+            `☕ Delegated child ${env.threadId} finished (${env.event.status}).`,
+            ...(body ? [body] : []),
+            `Parent Thread ${del.parentThreadId} · parent Order ${del.parentOrderId}.`,
+            `When the work is complete, report it with cafe_reply({ finalResult: true, text }). To run another step first, call cafe_ask({ delegate: true, to, body, parentThreadId: "${del.parentThreadId}", parentOrderId: "${del.parentOrderId}" }).`,
+          ];
+          pi.sendMessage({ customType: "cafe-reply", content: lines.join("\n\n"), display: true, details: { threadId: env.threadId, orderId: env.orderId, event: "order.closed" } }, { triggerTurn: true, deliverAs: "followUp" });
+        }
+        // #260: the regular path below must not wake a second time for this same close.
+        const suppressed = asked.get(env.threadId);
+        if (suppressed) {
+          if (suppressed.timer) clearTimeout(suppressed.timer);
+          suppressed.timer = undefined;
+          suppressed.pending = [];
+          suppressed.interimOnly = undefined;
+          asked.delete(env.threadId);
+        }
+        return;
+      }
     }
     const entry = asked.get(env.threadId);
     if (!entry) {
@@ -993,7 +1028,8 @@ export default function cafe(pi: ExtensionAPI) {
       // #120/#197 rev.4: remember the parent binding of the child just delegated, so its close wake
       // can hand back the exact IDs (a later step or the final report runs against the closed parent).
       if (params.delegate && parentThreadId && parentOrderId) {
-        delegation = { parentThreadId, parentOrderId, childThreadId: res.threadId };
+        delegations.set(res.threadId, { parentThreadId, parentOrderId, childThreadId: res.threadId });
+        trimDelegations();
       }
       if (!params.wait) {
         const warnings = c.drainWarnings().map((w) => `warning: ${w}`);
@@ -1061,8 +1097,10 @@ export default function cafe(pi: ExtensionAPI) {
         // of failing — but only when the binding matches the child that actually woke us (staleness
         // guard), so a report never lands on the wrong Thread.
         if (!w?.seen || w.frozen || w.declined) {
-          if (delegation && delegation.childThreadId === lastDelegationWake) {
-            await requireClient().report({ threadId: delegation.parentThreadId, orderId: delegation.parentOrderId, text: params.text });
+          // #260: the report may name the child explicitly; otherwise use the child that just woke us.
+          const target = delegationFor(params.reportThreadId ?? lastDelegationWake ?? "");
+          if (target) {
+            await requireClient().report({ threadId: target.parentThreadId, orderId: target.parentOrderId, text: params.text });
             return text("Report added to the original human conversation.");
           }
           throw new Error("No active human Cafe Order to finalize.");
