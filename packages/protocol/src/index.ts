@@ -858,6 +858,20 @@ export const ThreadMeta = z.object({
   /** #176: when this Order went to a team front door, whether that front door delegated work
    * ("delegated") or finished alone ("self"). Absent for non-front-door Threads or a partial view. */
   delegationTarget: z.enum(["self", "delegated"]).optional(),
+  /**
+   * v4-20 (#154 step 2), derived on read, never stored: this Host holds a copy of an open Order another
+   * Host owns, and that Host has not been heard from for a long time (`waiting`) or a person set the
+   * copy aside here (`set_aside`). Readers do not count it as in progress. The owner's own events
+   * always win: a newer event makes the copy live again.
+   */
+  mirror: z.object({
+    owner: z.string(),
+    state: z.enum(["waiting", "set_aside"]),
+    /** Last news from the owner about this Order (the copy's last activity). */
+    since: z.number(),
+    forgotten: z.boolean().optional(),
+    setAsideAt: z.number().optional(),
+  }).optional(),
   /** Latest parent Order with a persisted result report; used to project task state. */
   reportedOrderId: z.string().optional(),
   /** #237: when the latest Order's last final reply was written; a reply after all child work counts as a report. */

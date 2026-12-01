@@ -1,6 +1,9 @@
 # v4-21 — Message tiers for team members (#271, brainstorm draft)
 
-Status: draft for discussion (2026-12-01, round 45). Not scheduled for implementation.
+Status: owner decisions taken (2026-12-01, round 46): Q1 = two budgets (1 200 chars in general,
+4 000 for the answer this session itself asked for — a delegated child's conclusion or a reply to
+its own cafe_ask); Q2 = progress notes are folded into the next wake automatically. The "Design"
+section below is the implementation contract.
 
 ## What already holds (checked against the code, round 45)
 
@@ -55,3 +58,42 @@ when the plan changes or something blocks".
 2. A 3 000-char child conclusion reaches the front door as a summary + pointer when over budget;
    the full text is one tool call away.
 3. Five interims from two children produce no wake and one folded line per child in the next turn.
+
+## Design (round 46, implementation contract)
+
+Everything is receiver-side in `packages/pi-extension/src/index.ts`; no protocol or daemon change.
+
+**Tiers (decided by the event).**
+- *act* (wakes now, unchanged): a final reply or decline to an Order this session asked, the
+  Order's close, a delegated child's close, clarifications, observer failure reviews.
+- *note*: a batch made only of interim replies (today sent as a non-waking `cafe-reply` with its
+  full text, which still lands in the session context). It is no longer sent as a message.
+  The extension keeps, per Thread, `{ who, count, latest (≤ 200 chars), at }` and shows the person
+  a one-line `ctx.ui.notify` (UI only, not model context). The next *act* message this session
+  sends (for any Thread) starts with one folded line per Thread with notes:
+  `Progress since your last turn: dev (thread 01…): 3 notes, latest: "…"`, then the notes are
+  cleared. Notes older than the Order's close are folded into that close's message.
+  Bounded: at most 20 Threads, oldest dropped.
+- *ambient*: digests and roster/team messages stay as they are (`triggerTurn: false`).
+
+**Budgets (Q1).** Injected reply text is clipped by `clipForContext(text, budget, pointer)`:
+over budget it keeps the first ~75 % and the last ~15 % of the budget, joined by
+`… [N more characters] …`, and ends with `Full text: cafe thread <threadId>`.
+- 4 000: the answer this session asked for — a final reply in the regular `asked` path and the
+  delegated child's conclusion in the delegation wake.
+- 1 200: everything else that carries reply text (interim text inside a folded note is already
+  200; a decline reason; the collected results summary keeps its existing per-item clip).
+- The Order body injected as `cafe-order` is the task itself and is never clipped.
+
+**Playbook.** The orchestrator line "Send interim progress while delegated work is pending" becomes
+"Send an interim only when the plan changes or something blocks; progress is shown to the person
+without waking anyone." (members get the same one-liner).
+
+**Tests (`tests/pi-extension.test.ts`).**
+1. #152/#261 tests unchanged in meaning (interim-only → no wake; digest → no wake).
+2. Interim-only batches send no `cafe-reply` message; the next final reply's message starts with
+   the folded progress line (count + latest) and the notes are then cleared.
+3. A 5 000-char final reply to the session's own question arrives clipped at 4 000 with the
+   pointer; a 3 000-char one arrives whole; a delegated child's 5 000-char conclusion likewise.
+4. A 2 000-char decline reason is clipped at 1 200.
+
