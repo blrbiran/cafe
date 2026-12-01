@@ -7738,6 +7738,27 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 }
 
+/**
+ * #247: build the `cafe connect` commands shown in the Web's "join another machine" block.
+ *
+ * One one-use invite exists, so at most ONE command may carry it: repeating it on every address
+ * looked like "four commands to try", and the first failed attempt could consume the redemption and
+ * strand the rest. The first address gets the ticket; later ones say how to mint a fresh one.
+ */
+export function joinCommandsFor(input: {
+  addresses: string[];
+  token: string;
+  inviteCode?: string;
+  caFingerprint?: string;
+}): string[] {
+  return input.addresses.map((address, i) => {
+    const invite = input.inviteCode
+      ? (i === 0 ? ` --invite ${input.inviteCode}` : "")
+      : " --invite <code from cafe host invite>";
+    return `cafe connect ${address} --token ${input.token}${invite}${input.caFingerprint ? ` --ca-fingerprint ${input.caFingerprint}` : ""}`;
+  });
+}
+
 /** The addresses another machine can try to join this Root at (#95); see `Daemon.joinHint()`. */
 export function joinAddresses(o: { advertise?: string; port: number; tlsPort?: number; lan: string[] }): { addresses: string[]; advertised: boolean } {
   const port = o.tlsPort || o.port;

@@ -42,4 +42,31 @@ describe("settings token and join command (#249, #247)", () => {
       await d.stop();
     }
   });
+
+  // #247 (second half): four addresses, one one-use invite. Trying the wrong address first would
+  // burn the single redemption, and the screen gave no hint. The response must say the invite is
+  // one-use and shared, and minting a fresh one must produce a different code.
+  it("says the one-use invite is shared across the addresses, and can mint a fresh one (#247)", async () => {
+    // Without an explicit advertise, every local address is offered (#95) — the case the tester hit:
+    // one invite minted for a list of addresses that only one of them can redeem.
+    const d = await startDaemon("settings-join-once", { mode: "root" });
+    try {
+      const post = () => fetch(`http://${d.addr}/api/host/join-command`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+      const first = await (await post()).json() as { commands: string[]; inviteOneUse?: boolean; inviteExpiresAt?: number; join?: { addresses?: string[] } };
+      if (first.commands.length < 2) return; // a single-address machine cannot show the shared case
+      expect(first.commands.length).toBeGreaterThan(1);
+      expect(first.inviteOneUse).toBe(true);
+      expect(first.inviteExpiresAt).toBeGreaterThan(Date.now());
+      const code = (cmd: string) => /--invite ([0-9a-f]{64})/.exec(cmd)?.[1];
+      expect(code(first.commands[0]!)).toBe(code(first.commands[1]!));
+      // A second visit mints a new invite rather than reusing the spent/unknown one.
+      const second = await (await post()).json() as { commands: string[] };
+      expect(code(second.commands[0]!)).toBeTruthy();
+      expect(code(second.commands[0]!)).not.toBe(code(first.commands[0]!));
+      // Only the first address carries the ticket; the rest would burn it if they were also given it.
+      expect(code(second.commands[1]!)).toBeUndefined();
+    } finally {
+      await d.stop();
+    }
+  });
 });

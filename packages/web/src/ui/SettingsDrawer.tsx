@@ -3,7 +3,7 @@ import { EncryptedAccess } from "./Security.tsx";
 import { api, forgetToken, token, type BaristaInfo, type DoctorCheck, type RuntimeConfig } from "../api.ts";
 import { agentAddress, agentLabel, removableAgentAliases, removableHostAliases } from "../display.ts";
 import { useT } from "../i18n.ts";
-import { joinCommands } from "../join.ts";
+import { joinCommands, joinCopyPlan } from "../join.ts";
 import { refreshStore, useStore } from "../store.ts";
 import { Pill } from "./bits.tsx";
 
@@ -576,16 +576,19 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
           <section id="settings-join" className="mb-5 scroll-mt-3 border-b border-line pb-4">
             <details>
               <summary className="cursor-pointer text-sm font-semibold text-fg-strong">{t.settingsJoinTitle}</summary>
-            <p className="mt-1 mb-2 text-xs text-muted">{t.settingsJoinDesc}</p>
             {(() => {
               // #247: on this machine, prefer the command the Root actually minted (real token, real
               // invite). Another device, or a Root without the operator credential, gets the template
               // plus the exact step that produces a code — never a placeholder pretending to run.
               const cmds = joinCmd && joinCmd.commands.length ? joinCmd.commands : joinCommands(conn.join);
+              // #247: the copy follows the state. One block is either a runnable command or a
+              // template, never both — that contradiction is what confused the tester.
+              const plan = joinCopyPlan({ commands: cmds, minted: !!(joinCmd && joinCmd.commands.length), needsInvite: joinCmd?.needsInvite, inviteOneUse: joinCmd?.inviteOneUse });
               return (
                 <div className="flex flex-col gap-2 text-xs">
-                  {joinCmd?.inviteExpiresAt ? (
-                    <span className="text-muted">{t.settingsJoinInviteReady(new Date(joinCmd.inviteExpiresAt).toLocaleTimeString())}</span>
+                  <p className="m-0 text-muted">{plan.runnable ? t.settingsJoinRunnableDesc : t.settingsJoinDesc}</p>
+                  {plan.runnable && joinCmd?.inviteExpiresAt ? (
+                    <span className="text-muted">{(plan.inviteOneUse ? t.settingsJoinInviteReadyFirst : t.settingsJoinInviteReady)(new Date(joinCmd.inviteExpiresAt).toLocaleTimeString())}</span>
                   ) : (
                     <div className="flex flex-col gap-1">
                       <span className="text-muted">{t.settingsJoinToken}</span>
@@ -598,6 +601,8 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
                     <div key={cmd} className="well flex flex-col gap-2">
                       <span className="text-muted">{t.settingsJoinRunOn}</span>
                       <code className="mono break-all text-fg-strong">{cmd}</code>
+                      {/* #247: a later address does not carry the one-use invite; say so per command. */}
+                      {plan.runnable && !cmd.includes("--invite") && <span className="text-warn">{t.settingsJoinCommandNeedsInvite}</span>}
                       <div className="flex items-center justify-end">
                         <button
                           type="button"
@@ -611,7 +616,9 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
                       </div>
                     </div>
                   ))}
-                  <span className="text-muted">{t.settingsJoinTemplate}</span>
+                  {plan.template && <span className="text-muted">{t.settingsJoinTemplate}</span>}
+                  {/* #247: several addresses share ONE one-use invite; say so where the list is. */}
+                  {plan.inviteOneUse && <span className="text-warn">{t.settingsJoinInviteOneUse(cmds.length)}</span>}
                   {cmds.length > 1 && <span className="text-muted">{t.settingsJoinAdvertise}</span>}
                 </div>
               );

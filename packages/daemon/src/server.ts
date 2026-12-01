@@ -14,7 +14,7 @@ import { WebSocketServer } from "ws";
 import { CreateOrderParams, Methods, TeamSpec, type ThreadEnvelope } from "@cafe/protocol";
 import { loadTeamMember, readCafeFile } from "@cafe/protocol/cafe-file";
 import { RpcError } from "@cafe/protocol/peer";
-import type { Daemon } from "./daemon.ts";
+import { joinCommandsFor, type Daemon } from "./daemon.ts";
 import { homeId, loadConfig, saveConfig } from "./config.ts";
 import { eventMatches, parseEventFilter, replayAfter } from "./events.ts";
 import { listRouterModels } from "./router.ts";
@@ -668,13 +668,19 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     const invite = daemon.createHostInvite({ ...(typeof body?.name === "string" && body.name ? { name: body.name } : {}) });
     const addresses = join.addresses?.length ? join.addresses : [join.address];
     const token = daemon.config.token ?? "";
-    const commands = addresses.map((a) => `cafe connect ${a} --token ${token}${invite ? ` --invite ${invite.inviteCode}` : " --invite <code from cafe host invite>"}${join.caFingerprint ? ` --ca-fingerprint ${join.caFingerprint}` : ""}`);
+    // #247: ONE one-use invite exists, so only ONE command may carry it. Repeating it on every
+    // address looked like "four commands to try", and a failed attempt with the wrong address can
+    // consume the redemption and strand the rest. The first address is the recommended one; the
+    // others are shown without a code and say how to mint a fresh one.
+    const commands = joinCommandsFor({ addresses, token, ...(invite ? { inviteCode: invite.inviteCode } : {}), ...(join.caFingerprint ? { caFingerprint: join.caFingerprint } : {}) });
     return send(res, 200, {
       commands,
       ...(invite ? { inviteExpiresAt: invite.expiresAt, inviteHost: invite.host } : {}),
       // A person without the operator credential still gets the exact shape; they only need to run
       // `cafe host invite` first for the code.
       needsInvite: !invite,
+      // Several addresses, one ticket: the UI must say so and offer to mint another.
+      inviteOneUse: !!invite && commands.length > 1,
       join,
     });
   }
