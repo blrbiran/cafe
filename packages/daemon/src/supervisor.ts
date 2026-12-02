@@ -277,8 +277,13 @@ function captureWriteScope(path: string): WriteScope {
 }
 
 /** v4-24: the one-line fix for a refused writer (a TUI member's access cannot be set). */
-function overlapFix(member: { name: string; mode?: string; dir?: string }): string {
+function overlapFix(member: { name: string; mode?: string; dir?: string; observer?: boolean }, team?: string): string {
   if (member.mode === "tui") return "";
+  // v4-26 (#290): an observer only needs somewhere to keep its notes, not a checkout.
+  if (member.observer) {
+    const notes = `../${team ?? "team"}-notes`;
+    return `; an observer that records needs a directory of its own: for example dir: ${notes}, then cafe team trust-path . ${member.name} ${notes} — or set access: read-only on ${member.name}`;
+  }
   // #288: a git worktree is a directory of its own even inside the team directory; say how to make one.
   const dir = member.dir && member.dir !== "." ? member.dir : `worktrees/${member.name}`;
   return `; give ${member.name} a directory of its own — a git worktree works, also inside the team directory (git worktree add ${dir}) — or set access: read-only on ${member.name}`;
@@ -737,7 +742,7 @@ export class Supervisor {
       const conflict = otherRosters.find((entry) => writeScopesOverlap(entry.scope, scope) &&
         !(prior && entry.rosterDir === root && entry.tui?.stale)) ??
         scopes.find((entry) => writeScopesOverlap(entry.scope, scope) && !allowedTuiNesting(entry, candidate));
-      if (conflict) throw new Error(`${member.name} would overlap a ${conflict.tui ? "terminal directory" : "write scope"} reserved by ${conflict.member} in ${conflict.scope.path}${overlapFix(member)}`);
+      if (conflict) throw new Error(`${member.name} would overlap a ${conflict.tui ? "terminal directory" : "write scope"} reserved by ${conflict.member} in ${conflict.scope.path}${overlapFix(member, team.name)}`);
       const retiring = this.reservedWriter(scope);
       if (retiring) throw new Error(`${member.name} would overlap a write-enabled worker still stopping in ${retiring.path}`);
       const active = this.workers.find((worker) => !(worker.rosterDir === root && worker.member === member.name) &&

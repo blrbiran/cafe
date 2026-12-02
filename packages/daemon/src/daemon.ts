@@ -343,6 +343,16 @@ function effectiveAccessEntry(member: AccessMember, roster: readonly AccessMembe
   return access === "host-managed" ? {} : { access };
 }
 
+/** v4-26: a digest reply preview: replies longer than this keep their head and tail. */
+const DIGEST_PREVIEW_CHARS = 400;
+/** v4-26 (#289): first 120 + last 280 chars, so a failure at the end of a long reply is visible. */
+export function digestPreview(text: string): string {
+  if (text.length <= DIGEST_PREVIEW_CHARS) return text;
+  const head = text.slice(0, 120).replace(/[\uD800-\uDBFF]$/, "");
+  const tail = text.slice(-280).replace(/^[\uDC00-\uDFFF]/, "");
+  return `${head} … ${tail}`;
+}
+
 /** #292: how much of a result report the Thread row keeps (the journal has all of it). */
 const REPORT_META_CHARS = 4000;
 
@@ -1971,15 +1981,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           ...(m.parentThreadId ? { parentThreadId: m.parentThreadId } : {}),
           // #123: an observer needs to see who last spoke and roughly what, not only counts.
           ...(() => {
-            const latest = (m.replies ?? []).reduce<(typeof m.replies)[number] | undefined>(
-              (best, r) => (!best || r.at > best.at ? r : best), undefined);
+            // v4-26 (#289): the meta keeps only 600 chars of a reply; read the whole one from the
+            // journal, and keep both ends — the tail is where errors and verdicts usually are.
+            const latest = this.fullLatestReply(m);
             if (!latest) return {};
-            const clipped = latest.text.length > 200;
+            const clipped = latest.text.length > DIGEST_PREVIEW_CHARS;
             return {
               lastReplier: latest.agentId,
               lastReplyAt: latest.at,
-              lastReplyText: clipped ? latest.text.slice(0, 200) : latest.text,
-              ...(clipped ? { lastReplyTruncated: true } : {}),
+              lastReplyText: clipped ? digestPreview(latest.text) : latest.text,
+              ...(clipped ? { lastReplyTruncated: true, lastReplyLength: latest.text.length } : {}),
             };
           })(),
         })),
@@ -2842,7 +2853,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // #200: the playbook may only name tool parameters this member's process declared at registration.
     // v4-24: `self` carries the effective access too (a write observer got the read-only text before).
     const selfAccess = roster.find((entry) => entry.name === self.name)?.access;
-    const playbook = renderTeamPlaybook({ team: team.team, channel: team.channel, self: { name: self.name, ...(self.duty ? { duty: self.duty } : {}), online: true, ...(self.observer ? { observer: true } : {}), ...(self.toolFeatures?.length ? { toolFeatures: self.toolFeatures } : {}), ...(selfAccess ? { access: selfAccess } : {}) }, orchestrator: orch.name, roster });
+    const playbook = renderTeamPlaybook({ team: team.team, channel: team.channel, self: { name: self.name, ...(self.duty ? { duty: self.duty } : {}), online: true, ...(self.observer ? { observer: true } : {}), ...(self.toolFeatures?.length ? { toolFeatures: self.toolFeatures } : {}), ...(selfAccess ? { access: selfAccess } : {}) }, orchestrator: orch.name, roster, ...(rec.agent ? { runtime: rec.agent } : {}) });
     return {
       team: team.team,
       channel: team.channel,

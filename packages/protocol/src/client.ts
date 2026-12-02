@@ -266,6 +266,7 @@ export class CafeClient {
           self: selfEntry ?? { name: this._teamContext.self.name, ...(selfDuty ? { duty: selfDuty } : {}), online: true },
           orchestrator,
           roster: update.members,
+          ...(this.record?.agent ? { runtime: this.record.agent } : {}),
         }),
       });
     }

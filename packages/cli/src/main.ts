@@ -2301,7 +2301,8 @@ team
     let ignoredAccess: string[] = [];
     // v4-24: what each member may do, judged from the roster on this Host's disk; a published roster
     // from another Host may be run differently (an older daemon), so it gets no access column.
-    let localMembers: Array<import("@cafe/protocol").AccessMember> | undefined;
+    let localMembers: Array<import("@cafe/protocol").AccessMember & { agent?: string; bin?: string }> | undefined;
+    let localTeamAgent: string | undefined;
     if (name) {
       const matches = published.filter((entry) => entry.team === name && (!o.host || entry.host === o.host) && (!o.channel || entry.channel === o.channel));
       if (!matches.length) {
@@ -2319,6 +2320,7 @@ team
       const spec = found.team;
       ignoredAccess = found.ignored;
       localMembers = spec.members;
+      localTeamAgent = spec.agent;
       const local = (await api<{ host: string }>("/api/health")).host;
       const matchingRoster = all.filter((entry) => entry.team === spec.name && entry.channel === spec.channel);
       t = matchingRoster.find((entry) => entry.host === local) ?? matchingRoster[0];
@@ -2328,7 +2330,7 @@ team
       const local = localMembers!.find((entry) => entry.name === memberName);
       if (!local) return {};
       const { access } = memberAccess(local, localMembers!);
-      return access === "host-managed" ? {} : { access, accessNote: memberAccessNote(local, localMembers!) };
+      return access === "host-managed" ? {} : { access, accessNote: memberAccessNote(local, localMembers!, local.bin ?? local.agent ?? localTeamAgent ?? "pi") };
     };
     const rows = t.roster.map((m: any) => ({
       member: m.name,
@@ -2481,6 +2483,7 @@ team
       self: { name: self.name, ...(self.duty ? { duty: self.duty } : {}), online: true, ...(selfEntry?.observer ? { observer: true } : {}), ...accessOf(self.name) },
       orchestrator: orch.name,
       roster,
+      runtime: (self as { bin?: string }).bin ?? self.agent ?? spec.agent ?? "pi",
     });
     out(text, { team: spec.name, channel: spec.channel, member: self.name, roster });
   });

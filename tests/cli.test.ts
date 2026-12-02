@@ -126,7 +126,7 @@ describe("team setup guidance", () => {
     expect(sync.stderr).toContain("Read-only by default because its directory is shared: a (with b), b (with a).");
     const status = await cafeAsync(d.home, d.addr, "team", "status", "--dir", roster);
     expect(status.status, status.stderr).toBe(0);
-    expect(status.stdout).toMatch(/dev .*\(can run commands and change files\)/);
+    expect(status.stdout).toMatch(/dev .*\(can run commands and change files; not confined to its directory\)/);
     expect(status.stdout).toMatch(/orch .*\(read-only: cannot run commands\)/);
     expect(status.stdout).toMatch(/ a .*directory shared with b/);
     const json = await cafeAsync(d.home, d.addr, "--json", "team", "status", "--dir", roster);

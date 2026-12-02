@@ -291,7 +291,8 @@ describe("pi extension", () => {
     process.env.CAFE_TEAM_MEMBER = "widgets";
     const { pi, c, root } = await setup(30);
     const worker = await barista(root.addr, identity("worker"), async (h) => {
-      await h.reply(`the answer ${"x".repeat(300)}`);
+      // r73 (#289): the only process failure sat near the end of a long reply.
+      await h.reply(`the answer ${"x".repeat(1985)}bash: NODE_TOO_OLD ${"y".repeat(180)}`);
     });
     cleanup.push(() => worker.client.close());
     await waitFor(() => root.daemon.registry.all().some((r) => r.name === "worker"));
@@ -301,10 +302,15 @@ describe("pi extension", () => {
     expect(entry).toBeTruthy();
     expect(entry.lastReplier).toBe(worker.rec.agentId);
     expect(typeof entry.lastReplyAt).toBe("number");
-    // Clipped to 200 chars but flagged, so the observer knows to pull the full Thread.
+    // v4-26: a preview keeps both ends (read from the journal, not the 600-char meta copy), flagged
+    // with the full length so the observer knows there is more.
     expect(entry.lastReplyText.startsWith("the answer x")).toBe(true);
-    expect(entry.lastReplyText.length).toBe(200);
+    expect(entry.lastReplyText).toContain("NODE_TOO_OLD");
+    expect(entry.lastReplyText.length).toBeLessThanOrEqual(403);
     expect(entry.lastReplyTruncated).toBe(true);
+    expect(entry.lastReplyLength).toBe(11 + 1985 + 19 + 180);
+    const shown = pi.sent.find((s) => s.message.customType === "cafe-digest" && s.message.content.includes("NODE_TOO_OLD"))!;
+    expect(shown.message.content).toContain("chars; start and end shown");
   });
 
   it("observes failures omitted from the visible digest while busy", async () => {

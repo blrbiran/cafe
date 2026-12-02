@@ -1,0 +1,73 @@
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { renderTeamPlaybook } from "@cafe/protocol";
+import { digestPreview } from "../packages/daemon/src/daemon.ts";
+import { defaultAccessNotice, memberAccessNote } from "../packages/cli/src/team-roster.ts";
+
+/** v4-26 (#289/#290): what an observer's watch means, and how it records. */
+const roster = [
+  { name: "orch", duty: "orchestrator", online: true, frontDoor: true },
+  { name: "dev", duty: "developer", online: true },
+  { name: "mon", duty: "monitor", online: true, observer: true },
+];
+const play = (self: any, extra: { runtime?: string; roster?: any[] } = {}) =>
+  renderTeamPlaybook({ team: "lab", channel: "lab", self, orchestrator: "orch", roster: extra.roster ?? roster, ...(extra.runtime ? { runtime: extra.runtime } : {}) });
+
+describe("playbooks (v4-26)", () => {
+  it("an observer says what a watch is and what span its answer covers", () => {
+    const text = play(roster[2]);
+    expect(text).toMatch(/When asked to watch: .*digests.*Do not promise continuous watching/);
+    expect(text).toMatch(/time span they cover/);
+  });
+
+  it("the orchestrator asks each observer at the end, only when there is one, and never claims a silent watch", () => {
+    const text = play(roster[0]);
+    expect(text).toMatch(/Observers \(mon\).*ask each observer with to:.*the observer did not answer/);
+    expect(play(roster[0], { roster: roster.slice(0, 2) })).not.toMatch(/Observers \(/);
+  });
+
+  it("a read-only observer forwards a record; a write observer is told whether its dir is a boundary", () => {
+    expect(play(roster[2])).toMatch(/you cannot write files: send the orchestrator the exact entry/);
+    expect(play({ ...roster[2], access: "write" }, { runtime: "pi" })).toMatch(/not confined to your directory/);
+    expect(play({ ...roster[2], access: "write" })).toMatch(/not confined to your directory/);
+    expect(play({ ...roster[2], access: "write" }, { runtime: "codex" })).toMatch(/confined to your directory; the ledger must be inside it/);
+  });
+});
+
+describe("digest preview (v4-26)", () => {
+  it("keeps head and tail of a long reply, and short replies unchanged", () => {
+    const long = `start ${"x".repeat(1990)}bash: NODE_TOO_OLD ${"y".repeat(180)}`;
+    const p = digestPreview(long);
+    expect(p.startsWith("start x")).toBe(true);
+    expect(p).toContain("NODE_TOO_OLD");
+    expect(p).toContain(" … ");
+    expect(p.length).toBe(120 + 3 + 280);
+    expect(digestPreview("short")).toBe("short");
+    expect(digestPreview("z".repeat(400))).toBe("z".repeat(400));
+  });
+});
+
+describe("team start/sync wording (v4-26)", () => {
+  const dirs: string[] = [];
+  afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
+  const orch = { name: "orch", duty: "orchestrator", mode: "tui" as const, dir: "." };
+
+  it("warns a read-only observer whose description promises a record, and nobody else", () => {
+    const mon: any = { name: "mon", observer: true, dir: ".", description: "Records confirmed anomalies in the ledger" };
+    expect(defaultAccessNotice([orch, mon])).toMatch(/warning: mon is read-only, so it cannot record anything itself.*trust-path.*reports to orch/);
+    expect(defaultAccessNotice([orch, { ...mon, description: "Watches the catalog to spot drift" }]) ?? "").not.toMatch(/cannot record/);
+    expect(defaultAccessNotice([orch, { ...mon, access: "write" as const, dir: "../notes" }]) ?? "").not.toMatch(/cannot record/);
+  });
+
+  it("team status says whether a writer's dir is a boundary", () => {
+    const root = mkdtempSync(join(tmpdir(), "cafe-v426-"));
+    dirs.push(root);
+    mkdirSync(join(root, "a"));
+    const dev = { name: "dev", duty: "developer", dir: "a" };
+    const front = { name: "orch", duty: "orchestrator", dir: "." };
+    expect(memberAccessNote(dev, [front, dev], "pi")).toBe(" (can run commands and change files; not confined to its directory)");
+    expect(memberAccessNote(dev, [front, dev], "codex")).toBe(" (can run commands and change files inside its directory)");
+  });
+});

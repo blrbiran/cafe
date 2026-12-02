@@ -109,6 +109,15 @@ describe("supervisor teams (v4-11)", () => {
     expect(() => sup.commitRosterWriteScopes(roster, { ...spec, members: [orch!, writer, { ...again, dir: "worktrees/dev/sub" }] })).toThrow(/overlap/);
   });
 
+  it("tells a write observer in the team directory where its notes can go instead (v4-26, #290)", () => {
+    const { home, roster } = setup();
+    const spec = nestedTerminals(roster);
+    const sup = supervisor(home);
+    const obs = { ...spec.members[1]!, name: "obs", mode: "headless" as const, observer: true, access: "write" as const, dir: "." };
+    expect(() => sup.commitRosterWriteScopes(roster, { ...spec, members: [spec.members[0]!, obs] }))
+      .toThrow(/an observer that records needs a directory of its own: for example dir: \.\.\/repo-notes, then cafe team trust-path \. obs \.\.\/repo-notes/);
+  });
+
   it("continues reserving nested terminal directories against other rosters", () => {
     const { home, roster } = setup();
     const spec = nestedTerminals(roster);

@@ -251,7 +251,14 @@ not a turn. `cafe team stop` only stops workers; the roster stays.
 - An **observer** (`observer: true`) is never routed to. It receives one
   channel digest per interval (not one message per Order) and can send fresh
   Orders. Run an observer on the Root or on the team's own Host; a child's
-  digest is marked `partial` while the Root is down.
+  digest is marked `partial` while the Root is down. Digests are only shown:
+  an observer is woken for a failed Order, for a member waiting at a dialog
+  in its terminal, and for an Order addressed to it. A "watch" is therefore
+  the digests plus the question the front door asks it at the end of a run.
+  To record findings an observer needs `access: write` and a directory of its
+  own (for example `dir: ../<team>-notes` plus `cafe team trust-path`). A
+  pi/omp observer with write access has the same tools as a developer and is
+  not confined to that directory; codex/claude are.
 
 **Mixed releases fail honestly.** Every Daemon advertises its feature set on
 `initialize`, `/api/health` and `/api/snapshot`. A newer client talking to an

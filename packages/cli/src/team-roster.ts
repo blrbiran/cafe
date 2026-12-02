@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { memberAccess, type AccessMember } from "@cafe/protocol";
+import { isOrchestratorDuty, memberAccess, type AccessMember } from "@cafe/protocol";
 import { CAFE_FILE_NAME, readCafeFile } from "@cafe/protocol/cafe-file";
 
 export type LocalTeamRoster = NonNullable<ReturnType<typeof readCafeFile>["team"]>;
@@ -70,7 +70,7 @@ export function defaultAccessNotice(members: readonly AccessMember[], rosterDir?
       else shared.push(`${member.name} (with ${resolved.with})`);
     }
   }
-  const warnings = rosterDir ? gitlinkWarnings(members, rosterDir) : [];
+  const warnings = [...(rosterDir ? gitlinkWarnings(members, rosterDir) : []), ...recordingObserverWarnings(members)];
   if (!writers.length && !shared.length && !ownTree.length && !warnings.length) return undefined;
   return [
     ...(writers.length ? [`Can run commands and change files (default for a working member): ${writers.join(", ")}.`] : []),
@@ -120,9 +120,29 @@ function gitlinkWarnings(members: readonly AccessMember[], rosterDir: string): s
 }
 
 /** v4-24: the `cafe team status` suffix for a headless member of a roster read from this Host's disk. */
-export function memberAccessNote(member: AccessMember, members: readonly AccessMember[]): string {
+export function memberAccessNote(member: AccessMember, members: readonly AccessMember[], runtime?: string): string {
   const resolved = memberAccess(member, members);
   if (resolved.access === "host-managed") return "";
-  if (resolved.access === "write") return " (can run commands and change files)";
+  // v4-26 (#290): say whether `dir` is a boundary. codex/claude run in a workspace-write sandbox;
+  // pi/omp tools act as the user anywhere.
+  if (resolved.access === "write") return runtime === "codex" || runtime === "claude"
+    ? " (can run commands and change files inside its directory)"
+    : " (can run commands and change files; not confined to its directory)";
   return resolved.why === "shared" ? ` (read-only: cannot run commands, directory shared with ${resolved.with})` : " (read-only: cannot run commands)";
+}
+
+/** v4-26 (#290): wording in a description that promises a record (a lint on text the person wrote). */
+const RECORDING = /\b(record|records|recording|ledger|write to|log to)\b|台账/i;
+
+/**
+ * v4-26 (#290): a read-only observer whose description says it records cannot write anything. Warn
+ * once at start/sync with the step that makes it possible; never refuse, never change behaviour.
+ */
+function recordingObserverWarnings(members: readonly AccessMember[]): string[] {
+  const orchestrator = members.find((m) => isOrchestratorDuty(m.duty))?.name ?? "the orchestrator";
+  return members.flatMap((m) => {
+    const description = (m as { description?: string }).description ?? "";
+    if (!m.observer || memberAccess(m, members).access !== "read-only" || !RECORDING.test(description)) return [];
+    return [`warning: ${m.name} is read-only, so it cannot record anything itself. To let it record, set access: write and give it a directory of its own (outside the team directory, or its own git worktree) with cafe team trust-path; otherwise it only reports to ${orchestrator}.`];
+  });
 }
