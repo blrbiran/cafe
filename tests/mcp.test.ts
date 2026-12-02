@@ -162,7 +162,7 @@ describe("cafe mcp", () => {
   });
 
   it("reports declines and unknown agents as tool errors, and caps wait_seconds", async () => {
-    const { base } = await network();
+    const { base, root } = await network();
     const m = mcpClient(base, 1);
     await m.request("initialize", { clientInfo: { name: "x" } });
     const none = await m.call("cafe_ask", { question: "hello", to: "nobody-here" });
@@ -171,9 +171,18 @@ describe("cafe mcp", () => {
     expect(none.text).toMatch(/Not delivered.*unknown_team/);
     const missing = await m.call("cafe_ask", {});
     expect(missing).toEqual({ text: "question is required", isError: true });
-    const started = Date.now();
-    const capped = await m.call("cafe_ask", { question: "think", to: "slow", wait_seconds: 50 });
-    expect(Date.now() - started).toBeLessThan(1150);
+    // #265: a target that does not answer until released. Only the 1 s cap can return the call
+    // (50 s would outlast the test), so the cap is shown by cause, not by a wall-clock bound.
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const held = await barista(root.addr, identity("held"), async (h) => {
+      await h.ack();
+      const stop = keepAlive(h, 50);
+      await gate;
+      stop();
+    });
+    cleanup.push(() => { release(); held.client.close(); });
+    const capped = await m.call("cafe_ask", { question: "think", to: "held", wait_seconds: 50 });
     expect(capped.text).toContain("status: received");
     const threadId = /threadId: (\S+)/.exec(capped.text)![1]!;
     expect((await m.call("cafe_cancel", { threadId })).text).toBe(`cancelled ${threadId}`);

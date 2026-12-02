@@ -1255,7 +1255,6 @@ describe("cafe daemon start reports why the daemon did not start", () => {
     await new Promise<void>((r) => free.close(() => r()));
     const h = home();
     writeFileSync(join(h, "config.yml"), stringify({ host: "busy", token: "t0k", port: main, mode: "root", security: { mode: "tls", tls: { port } } }));
-    const t0 = Date.now();
     const r = await new Promise<{ code: number | null; stderr: string }>((resolveP) => {
       const p = spawn(process.execPath, [BIN, "daemon", "start"], { env: { ...process.env, CAFE_HOME: h, CAFE_DAEMON: "", CAFE_TOKEN: "" } });
       let stderr = "";
@@ -1265,7 +1264,8 @@ describe("cafe daemon start reports why the daemon did not start", () => {
     expect(r.code).not.toBe(0);
     expect(r.stderr).toContain(`TLS port ${port} is already in use`);
     expect(r.stderr).toContain("cafe config set security.tls.port");
-    expect(Date.now() - t0).toBeLessThan(4_500);
+    // Not the full wait: that path says "still starting after N s" (#265: by cause, not wall clock).
+    expect(r.stderr).not.toContain("still starting");
   }, 20_000);
 });
 

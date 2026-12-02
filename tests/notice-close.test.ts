@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { barista, identity, startDaemon } from "./helpers.js";
+import { barista, identity, startDaemon, waitFor } from "./helpers.js";
 
 // #159: a notice with a fast answer used to idle until the (long) broadcast deadline.
 // Once every target is terminal it should close immediately.
@@ -13,17 +13,15 @@ describe("notice closes when its targets finish (#159)", () => {
       const post = (path: string, body: unknown) =>
         fetch(`http://${d.addr}${path}`, { method: "POST", headers: { "content-type": "application/json", "x-cafe-order-owner": owner }, body: JSON.stringify(body) }).then((r) => r.json());
       const created = await post("/api/orders", { body: "heads up", kind: "notice", to: "n#1@notice-close", as: "cli@notice-close" }) as { threadId: string; orderId: string };
-      const started = Date.now();
       let status = "working";
-      while (Date.now() - started < 3000) {
+      await waitFor(async () => {
         const meta = await fetch(`http://${d.addr}/api/threads/${created.threadId}`).then((r) => r.json()) as { meta: { status: string } };
         status = meta.meta.status;
-        if (status === "done" || status === "failed" || status === "cancelled") break;
-        await new Promise((r) => setTimeout(r, 20));
-      }
+        return status === "done" || status === "failed" || status === "cancelled";
+      });
+      // Closed by the reply, not by the 5 s deadline: a deadline would close it "failed" (#265: by
+      // cause, not by a wall-clock bound).
       expect(status).toBe("done");
-      // Closed by the reply, not by the 5 s deadline.
-      expect(Date.now() - started).toBeLessThan(3000);
     } finally {
       await d.stop();
     }

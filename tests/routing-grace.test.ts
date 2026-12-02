@@ -26,17 +26,17 @@ describe("fan-out wait policy (#39)", () => {
     const c = await customer(d.addr);
     cleanup.push(() => c.close());
 
-    const started = Date.now();
     const res = await c.ask({ body: "anything", broadcast: true });
     expect(res.decision).toMatchObject({ mode: "broadcast" });
     expect(res.decision.targets).toHaveLength(2);
     const events = await untilClosed(c, res.threadId, res.orderId);
-    // Old behavior waited for the 800 ms broadcast deadline; the grace window
-    // closes it right after the first answer.
-    expect(Date.now() - started).toBeLessThan(500);
+    // Old behavior waited for the 800 ms broadcast deadline; the grace window closes it right after
+    // the first answer. #265: asserted by cause (the skip says "answered first", not "deadline"),
+    // not by wall-clock time, which a busy machine stretches.
     expect(events.find((e) => e.event.type === "order.closed")?.event).toMatchObject({ status: "done" });
     const skipped = events.filter((e) => e.event.type === "order.declined" && e.event.unavailable);
     expect(skipped.map((e) => (e.event as { agentId: string }).agentId)).toContain(silent.rec.agentId);
+    expect(skipped.map((e) => (e.event as { reason?: string }).reason)).toEqual(["skipped: another Barista answered first"]);
   });
 
   // #101: the skip is audit-worthy, but booking it as a *decline* made `cafe stats` say the slow

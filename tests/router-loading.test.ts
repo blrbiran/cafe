@@ -13,18 +13,20 @@ afterEach(async () => {
 describe("a slow router load does not hold the daemon closed", () => {
   it("answers health while the router loads, then routes a waiting Order with that router", async () => {
     let loaded = false;
-    const t0 = Date.now();
+    // #265: the load finishes when the test says so, not after a fixed 1.5 s that a busy machine
+    // could spend inside startDaemon; health is asked strictly before the release.
+    let finishLoad!: () => void;
+    const loading = new Promise<void>((r) => { finishLoad = r; });
     const d = await startDaemon("slowrouter", {
       mode: "root",
       config: { router: { model: "slow/model" } },
       routerFactory: async () => {
-        await new Promise((r) => setTimeout(r, 1500));
+        await loading;
         loaded = true;
         return new LlmRouter(async () => JSON.stringify({ targets: [], mode: "broadcast", reason: "slow llm" }), new RulesRouter());
       },
     });
     cleanup.push(d.stop);
-    expect(Date.now() - t0).toBeLessThan(1200);
     expect(loaded).toBe(false);
     const health = (await (await fetch(`http://${d.addr}/api/health`)).json()) as { router: string; routerLoading?: boolean };
     expect(health.routerLoading).toBe(true);
@@ -33,7 +35,12 @@ describe("a slow router load does not hold the daemon closed", () => {
     cleanup.push(() => b.client.close());
     const c = await customer(d.addr);
     cleanup.push(() => c.close());
-    const res = await c.ask({ body: "who can help?" });
+    // The Order is sent while the router is still loading; it waits for the load.
+    const asking = c.ask({ body: "who can help?" });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(loaded).toBe(false);
+    finishLoad();
+    const res = await asking;
     expect(res.decision.router).toBe("llm");
     expect(loaded).toBe(true);
     await untilClosed(c, res.threadId, res.orderId);
