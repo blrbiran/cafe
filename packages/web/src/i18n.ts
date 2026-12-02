@@ -42,7 +42,8 @@ const zh = {
   teamRemoveRemote: "这个团队由另一台机器发布，请在那台机器上移除。",
   onlineOf: "在线",
   openThreads: "进行中",
-  failedThreads: "失败",
+  // r49 (#126 note): a channel-wide count next to a roster read as "these members failed N times".
+  failedThreads: (n: number, channel: string) => `#${channel} 里失败 ${n}`,
   member: "成员",
   duty: "职责",
   mode: "模式",
@@ -596,7 +597,7 @@ const en: Dict = {
   teamRemoveRemote: "This team is published by another machine; remove it on that machine.",
   onlineOf: "online",
   openThreads: "open",
-  failedThreads: "failed",
+  failedThreads: (n: number, channel: string) => `${n} failed in #${channel}`,
   member: "member",
   duty: "duty",
   mode: "mode",
