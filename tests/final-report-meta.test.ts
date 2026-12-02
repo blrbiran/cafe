@@ -1,0 +1,47 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, expect, it } from "vitest";
+import { TeamSpec } from "@cafe/protocol";
+import { CafeClient } from "@cafe/protocol/client";
+import { teamResumeStore } from "../packages/pi-extension/src/index.ts";
+import { customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+
+const cleanup: Array<() => Promise<void> | void> = [];
+afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
+
+// #292: the front door's real conclusion is its result report (`order.reported`), but the list and
+// `--json` meta only carried `replies` — the last interim progress. The report has its own field.
+it("carries the result report in the Thread meta, apart from interim replies (#292)", async () => {
+  const cafeHome = mkdtempSync(join(tmpdir(), "cafe-292-"));
+  const saved = process.env.CAFE_HOME;
+  process.env.CAFE_HOME = cafeHome;
+  cleanup.push(() => { process.env.CAFE_HOME = saved; rmSync(cafeHome, { recursive: true, force: true }); });
+  const d = await startDaemon("r292", { mode: "root" });
+  cleanup.push(d.stop);
+  d.daemon.publishRoster(d.home, TeamSpec.parse({ name: "lab", channel: "lab", members: [{ name: "orch", duty: "orchestrator", channels: ["lab"] }] }));
+  const me = identity("orch", { team: "lab", teamChannel: "lab", member: "orch", duty: "orchestrator", channels: ["lab"], mode: "headless" });
+  const orch = new CafeClient({ daemon: d.addr, resumeStore: teamResumeStore(me) });
+  cleanup.push(() => orch.close());
+  orch.onOrder((h) => void h.ack().then(() => { h.markDispatched?.(); return h.reply("dev's fix order is running", true); }).catch(() => {}));
+  await orch.connect(me);
+  const c = await customer(d.addr);
+  cleanup.push(() => c.close());
+  const order = await c.ask({ body: "fix the parser", channel: "lab" });
+  await untilClosed(c, order.threadId, order.orderId);
+  const long = `R done. ${"details ".repeat(150)}`;
+  await orch.report({ threadId: order.threadId, orderId: order.orderId, text: long });
+  type Meta = { orderId: string; replies: Array<{ text: string }>; finalReport?: { orderId: string; text: string; truncated?: boolean; length?: number } };
+  const detail = async () => (await (await fetch(`http://${d.addr}/api/threads/${order.threadId}`)).json()) as { meta: Meta };
+  await waitFor(async () => !!(await detail()).meta.finalReport, 5000);
+  const full = (await detail()).meta;
+  expect(full.finalReport).toMatchObject({ orderId: order.orderId, text: long });
+  expect(full.replies.map((r) => r.text)).toEqual(["dev's fix order is running"]);
+  // The list reads the stored row, which is flushed shortly after the event (activity writes batch).
+  const listed = async () => ((await (await fetch(`http://${d.addr}/api/threads?limit=8&channel=lab`)).json()) as Meta[]).find((t) => t.orderId === order.orderId);
+  await waitFor(async () => !!(await listed())?.finalReport, 5000);
+  const row = (await listed())!;
+  expect(row.finalReport).toMatchObject({ orderId: order.orderId, truncated: true, length: long.length });
+  expect(row.finalReport!.text.startsWith("R done.")).toBe(true);
+  expect(row.finalReport!.text.length).toBeLessThanOrEqual(600);
+});

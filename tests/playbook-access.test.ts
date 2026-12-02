@@ -14,7 +14,7 @@ const roster = [
 ];
 const play = (name: string, over: Record<string, unknown> = {}) =>
   renderTeamPlaybook({ team: "lab", channel: "lab", self: { ...roster.find((m) => m.name === name)!, ...over }, orchestrator: "orch", roster });
-const COMMANDS = /git checkout|run its tests yourself|cafe channel threads|`cafe team status`|paste the command/;
+const COMMANDS = /git checkout|git worktree|run its tests yourself|cafe channel threads|`cafe team status`|paste the command/;
 
 describe("playbook by access (v4-24)", () => {
   it("a read-only member is told what it cannot do, and never asked to run a command", () => {
@@ -29,6 +29,13 @@ describe("playbook by access (v4-24)", () => {
     expect(text).toMatch(/run its tests yourself/);
     expect(text).toMatch(/paste the command and the last lines of its raw output/);
     expect(text).toMatch(/command you ran and its raw output/);
+    // #285: the tested tree must be the committed tree, or the reply says it was not.
+    expect(text).toMatch(/run them on the tree you committed/);
+    expect(text).toMatch(/not verified on a clean tree/);
+  });
+
+  it("a read-only member is not told to make a clean checkout (#285)", () => {
+    expect(play("orch")).not.toMatch(/clean checkout/);
   });
 
   it("a read-only observer reads its digest instead of running cafe commands; a writer keeps them", () => {

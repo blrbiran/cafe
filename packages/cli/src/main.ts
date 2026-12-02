@@ -7,7 +7,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Command, CommanderError } from "commander";
-import { isOrchestratorDuty, memberAccess, onlineVersions, orderReplyView, renderTeamPlaybook, SUBTHREAD_REPLY_CHARS, subthreadReplyNote, type AgentRecord, type DaemonRecord, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { afterCancelEventIds, isOrchestratorDuty, waitingText, memberAccess, onlineVersions, orderReplyView, renderTeamPlaybook, SUBTHREAD_REPLY_CHARS, subthreadReplyNote, type AgentRecord, type DaemonRecord, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { assertDaemonAddress, cafeHome, CONFIG_KEYS, configApplyMode, configKeyPath, isConfigKey, configInitialized, homeId, defaultExtensionPath, diffConfig, discoverRoots, formatRoutingStats, listRouterModels, loadConfig, runDaemon, saveConfig, setConfigValue, type RoutingStats } from "@cafe/daemon";
 import { fingerprintOf, generateHostKeyPair, hostIdFromCertificate, issuedBy, issueLeaf, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, sanList } from "../../daemon/src/tls/certs.ts";
@@ -112,6 +112,8 @@ function isLocalDaemon(): boolean {
 }
 
 interface CancelResult {
+  /** v4-25: targets still waiting at a dialog in their terminal after the cancel. */
+  waiting?: Array<{ address: string; title?: string; since: number }>;
   cascaded?: Array<{ threadId: string; orderId: string }>;
   notInThisDaemon?: Array<{ threadId: string; orderId: string; host: string }>;
   partial?: boolean;
@@ -442,7 +444,11 @@ function out(human: string, data: unknown): void {
 
 const time = (ms?: number) => (ms ? new Date(ms).toLocaleTimeString() : "-");
 
-function describe(env: ThreadEnvelope, agents: Map<string, AgentRecord>): string | undefined {
+/** #294: the heading suffix for a reply that arrived after its task was cancelled. */
+const AFTER_CANCEL = " (arrived after the task was cancelled; not used)";
+
+function describe(env: ThreadEnvelope, agents: Map<string, AgentRecord>, afterCancel = false): string | undefined {
+  const late = afterCancel ? AFTER_CANCEL : "";
   const who = (id?: string) => (id ? (agents.get(id)?.address ?? id) : "?");
   const e = env.event;
   switch (e.type) {
@@ -455,16 +461,16 @@ function describe(env: ThreadEnvelope, agents: Map<string, AgentRecord>): string
       const reply = orderReplyView(e);
       if (!reply) return undefined;
       const speaker = reply.source === "operator" ? `operator override for ${who(reply.agentId)}` : who(reply.agentId);
-      return `\n## ${speaker}${reply.final ? "" : " (interim)"}\n${reply.text}\n`;
+      return `\n## ${speaker}${reply.final ? "" : " (interim)"}${late}\n${reply.text}\n`;
     }
     case "order.final-accepted": {
       // #250: the accepted copy carries the text of a reply that `order.replied` hides while it
       // waits for the owner. Without this branch both events render nothing and the answer vanishes.
       const reply = orderReplyView(e);
-      return reply ? `\n## ${who(reply.agentId)}\n${reply.text}\n` : undefined;
+      return reply ? `\n## ${who(reply.agentId)}${late}\n${reply.text}\n` : undefined;
     }
     case "order.reported":
-      return `\n## ${who(e.agentId)} (result report)\n${e.text}\n`;
+      return `\n## ${who(e.agentId)} (result report)${late}\n${e.text}\n`;
     case "subthread.closed":
       // #194: a child Thread's conclusion, shown on the parent Thread.
       // #274: a clipped child conclusion is marked and points at the full text.
@@ -505,6 +511,36 @@ function follow(threadId: string, opts: { quiet?: boolean; orderId?: string; tim
     logError: (line) => console.error(line),
     sigint: (fn) => { process.once("SIGINT", fn); return () => { process.off("SIGINT", fn); }; },
     cancel: (threadId, orderId) => cancelOrder(threadId, orderId),
+    // #294: on an interactive terminal the person can answer a member's question where they wait.
+    ...(!JSON_OUT && process.stdin.isTTY && process.stdout.isTTY ? { prompt: promptLine, answer: submitAnswer } : {}),
+  });
+}
+
+/** #294: one line from the person at this terminal; Ctrl-C keeps its meaning (stop waiting). */
+async function promptLine(question: string, signal: AbortSignal): Promise<string | undefined> {
+  const { createInterface } = await import("node:readline");
+  if (signal.aborted) return undefined;
+  const rl = createInterface({ input: process.stdin, output: process.stdout, terminal: true });
+  return await new Promise<string | undefined>((resolveLine) => {
+    const finish = (value: string | undefined) => {
+      signal.removeEventListener("abort", onAbort);
+      rl.close();
+      resolveLine(value);
+    };
+    const onAbort = () => finish(undefined);
+    signal.addEventListener("abort", onAbort, { once: true });
+    // readline swallows Ctrl-C in raw mode; hand it to the same handler a plain wait uses.
+    rl.on("SIGINT", () => { finish(undefined); process.emit("SIGINT"); });
+    rl.question(question, (line) => finish(line));
+  });
+}
+
+/** #294: the same request `cafe answer` makes. */
+async function submitAnswer(parent: string, child: ThreadMeta, text: string): Promise<void> {
+  await api(`/api/threads/${encodeURIComponent(parent)}/clarifications/${encodeURIComponent(child.threadId)}/answer`, {
+    method: "POST",
+    headers: { "x-cafe-order-owner": orderOwnerKey() },
+    body: JSON.stringify({ clarificationOrderId: child.clarification!.orderId, text }),
   });
 }
 
@@ -1160,6 +1196,9 @@ program
     for (const child of result.cascaded ?? []) console.log(`  cancelled linked task ${child.threadId} (${child.orderId})`);
     for (const child of result.notInThisDaemon ?? []) console.log(`  linked task ${child.threadId} (${child.orderId}) runs on ${child.host}; cancel it there`);
     if (result.partial) console.log("  note: this Host could not enumerate every linked task");
+    if (!JSON_OUT) for (const w of result.waiting ?? []) {
+      console.log(`  ${waitingText(w.address, w)}; someone must answer or close it there before it takes new work`);
+    }
   });
 
 /** User-added aliases only (legacy names and the stable id are not display candidates). */
@@ -1186,7 +1225,7 @@ program
     const lines = list
       .sort((a, b) => a.address.localeCompare(b.address))
       // #207: show the Thread an agent is on, the same projection the Teams page uses.
-      .map((a) => `${a.status.padEnd(7)} ${a.role.padEnd(8)} ${runsAs(a).padEnd(12)} ${displayAddress(a, snap.daemons).padEnd(28)} ${a.description}${a.scope.length ? ` [${a.scope.join(", ")}]` : ""}${a.currentThread ? `  ▶ ${a.currentThread}` : ""}`);
+      .map((a) => `${a.status.padEnd(7)} ${a.role.padEnd(8)} ${runsAs(a).padEnd(12)} ${displayAddress(a, snap.daemons).padEnd(28)} ${a.description}${a.scope.length ? ` [${a.scope.join(", ")}]` : ""}${a.currentThread ? `  ▶ ${a.currentThread}` : ""}${a.waitingFor ? `\n        ⏸ ${waitingText(a.address, a.waitingFor)}` : ""}`);
     out(lines.join("\n") || "(no agents)", list);
   });
 
@@ -1204,7 +1243,10 @@ const printThreads = (list: ThreadMeta[], agents: Map<string, AgentRecord>, full
     if (!full || !t.repliesFull) return row;
     // #123: the whole latest answer, indented under its row, so one Pull answers "what was said".
     const reply = t.replies[0];
-    return reply ? `${row}\n    ↳ ${agents.get(reply.agentId)?.address ?? reply.agentId}: ${reply.text.replace(/\n/g, "\n      ")}` : row;
+    const withReply = reply ? `${row}\n    ↳ ${agents.get(reply.agentId)?.address ?? reply.agentId}: ${reply.text.replace(/\n/g, "\n      ")}` : row;
+    // #292: the result report is the conclusion; show it apart from the last reply.
+    const report = t.finalReport && t.finalReport.orderId === t.orderId ? t.finalReport : undefined;
+    return report ? `${withReply}\n    ↳ ${report.address ?? agents.get(report.agentId)?.address ?? report.agentId} (result report)${report.afterCancel ? AFTER_CANCEL : ""}: ${report.text.replace(/\n/g, "\n      ")}${report.truncated ? `\n      … ${report.length} chars in all: cafe thread ${t.threadId}` : ""}` : withReply;
   }).join("\n") || "(no threads)";
 
 program
@@ -1451,7 +1493,7 @@ program
     if (o.before) query.set("before", o.before);
     if (o.limit !== undefined) query.set("limit", String(o.limit));
     if (o.heartbeat) query.set("heartbeat", "1");
-    const t = await api<{ meta: ThreadMeta; events: ThreadEnvelope[]; hasMore?: boolean; hiddenHeartbeats?: number }>(`/api/threads/${encodeURIComponent(id)}${query.size ? `?${query}` : ""}`);
+    const t = await api<{ meta: ThreadMeta; events: ThreadEnvelope[]; hasMore?: boolean; hiddenHeartbeats?: number; openingBody?: string }>(`/api/threads/${encodeURIComponent(id)}${query.size ? `?${query}` : ""}`);
     const agents = new Map((await api<AgentRecord[]>("/api/agents")).map((a) => [a.agentId, a]));
     const att = t.meta.attachments?.map((a) => `📎 ${a.name} (${a.size} bytes, id ${a.id})`) ?? [];
     // v4-13 (#111): `collect: all` is only useful when the silent member is visible.
@@ -1470,19 +1512,23 @@ program
       ? childList.filter((child) => child.parentThreadId === id)
       : undefined;
     const childView = children ? await api<{ isRoot?: boolean }>("/api/health").catch(() => undefined) : undefined;
+    // #291: the summary is a ~200-char title. When this page holds the first Order, print its whole
+    // body — the person reading a Thread needs the instructions the member actually received.
+    const opening = t.events.find((e) => e.event.type === "order.created" && e.event.order.turn === 1);
+    const openingBody = opening?.event.type === "order.created" ? opening.event.order.body : t.openingBody;
     const lines = [
-      `${t.meta.from.address}: ${t.meta.summary}`,
+      `${t.meta.from.address}: ${openingBody ?? t.meta.summary}`,
       ...((t.meta.channel ?? "default") !== "default" ? [`channel: #${t.meta.channel}`] : []),
       ...(t.meta.mirror ? [`copy: ${mirrorText(t.meta.mirror)}${t.meta.mirror.state === "waiting" ? ` — set it aside: cafe thread ${id} --abandon-copy` : ""}`] : []),
       ...(targets ? [targets] : []),
       ...(() => { const line = delegationLine(t.meta); return line ? [line.replace("<id>", id)] : []; })(),
       ...att,
-      ...t.events.map((e) => describe(e, agents)).filter(Boolean),
+      ...((lateIds) => t.events.map((e) => describe(e, agents, lateIds.has(e.eventId))).filter(Boolean))(afterCancelEventIds(t.events)),
       ...(t.hasMore && t.events.length ? [`Older events remain. Run:\n  cafe thread ${id} --before ${t.events[0]!.eventId}`] : []),
       ...(t.hiddenHeartbeats ? [`${t.hiddenHeartbeats} older heartbeat events hidden (add --heartbeat to show them).`] : []),
       ...(children ? ["", "Linked tasks:", ...(childView?.isRoot === false ? ["  This Host's view may omit tasks on other Hosts. Check the Root for the network view."] : []), ...(children.length ? children.flatMap((child) => [
         child.clarification
-          ? `  ${child.threadId} [${child.turns === 1 ? (child.clarification.state === "expired" ? "expired: the asker is offline" : "needs your answer") : child.clarification.acknowledged ? "answer received" : child.status === "failed" ? "answer delivery failed" : "answer accepted"}] ${child.from.address}: ${child.clarification.question}`
+          ? `  ${child.threadId} [${child.turns === 1 ? (child.clarification.state === "expired" ? (child.clarification.expiredReason === "parent_cancelled" ? "withdrawn: the task was cancelled" : "expired: the asker is offline") : "needs your answer") : child.clarification.acknowledged ? "answer received" : child.status === "failed" ? "answer delivery failed" : "answer accepted"}] ${child.from.address}: ${child.clarification.question}`
           : `  ${child.threadId} [${child.status}] ${child.summary}`,
         ...(child.clarification && child.turns === 1 && child.clarification.state !== "expired" ? [`    cafe answer ${id} ${child.threadId} '<answer>'`] : []),
         ...child.replies.map((reply) => `    ${agents.get(reply.agentId)?.address ?? reply.agentId}: ${reply.text}`),
@@ -2173,7 +2219,7 @@ team
     const trackedWarning = trackedRosterWarning(rosterDir);
     if (trackedWarning) console.error(trackedWarning);
     if (ignored.length) console.error(tuiAccessNotice(ignored));
-    const accessNotice = defaultAccessNotice(spec.members);
+    const accessNotice = defaultAccessNotice(spec.members, rosterDir);
     if (accessNotice) console.error(accessNotice);
     const unknown = names.filter((n) => !spec.members.some((m) => m.name === n));
     if (unknown.length) throw new Error(`unknown member(s): ${unknown.join(", ")}; roster: ${spec.members.map((m) => m.name).join(", ")}`);
@@ -2255,7 +2301,8 @@ team
     let ignoredAccess: string[] = [];
     // v4-24: what each member may do, judged from the roster on this Host's disk; a published roster
     // from another Host may be run differently (an older daemon), so it gets no access column.
-    let localMembers: Array<import("@cafe/protocol").AccessMember> | undefined;
+    let localMembers: Array<import("@cafe/protocol").AccessMember & { agent?: string; bin?: string }> | undefined;
+    let localTeamAgent: string | undefined;
     if (name) {
       const matches = published.filter((entry) => entry.team === name && (!o.host || entry.host === o.host) && (!o.channel || entry.channel === o.channel));
       if (!matches.length) {
@@ -2273,6 +2320,7 @@ team
       const spec = found.team;
       ignoredAccess = found.ignored;
       localMembers = spec.members;
+      localTeamAgent = spec.agent;
       const local = (await api<{ host: string }>("/api/health")).host;
       const matchingRoster = all.filter((entry) => entry.team === spec.name && entry.channel === spec.channel);
       t = matchingRoster.find((entry) => entry.host === local) ?? matchingRoster[0];
@@ -2282,7 +2330,7 @@ team
       const local = localMembers!.find((entry) => entry.name === memberName);
       if (!local) return {};
       const { access } = memberAccess(local, localMembers!);
-      return access === "host-managed" ? {} : { access, accessNote: memberAccessNote(local, localMembers!) };
+      return access === "host-managed" ? {} : { access, accessNote: memberAccessNote(local, localMembers!, local.bin ?? local.agent ?? localTeamAgent ?? "pi") };
     };
     const rows = t.roster.map((m: any) => ({
       member: m.name,
@@ -2297,6 +2345,7 @@ team
       ...(m.processStartedAt ? { processStartedAt: m.processStartedAt } : {}),
       ...(m.agent ? { agent: m.agent } : {}),
       ...(m.toolProblem ? { toolProblem: m.toolProblem } : {}),
+      ...(m.waitingFor ? { waitingFor: m.waitingFor } : {}),
       ...(m.mode === "tui" && ignoredAccess.includes(m.name) ? { accessIgnored: true } : {}),
       ...(localMembers && m.mode !== "tui" ? accessFields(m.name) : {}),
     }));
@@ -2309,7 +2358,7 @@ team
     const extFresh = extensionFreshness(defaultExtensionPath());
     const started = (r: any) => (r.processStartedAt ? ` started ${time(r.processStartedAt)}` : r.registeredAt ? ` connected ${time(r.registeredAt)}` : "");
     const staleNote = (r: any) => memberFreshnessNote(r, extFresh?.missing ? undefined : extFresh?.mtime);
-    const lines = rows.map((r: any) => `${r.status.padEnd(8)} ${r.member.padEnd(16)} ${r.duty.padEnd(14)} ${r.mode.padEnd(8)} ${r.address}${r.mode === "tui" ? (r.accessIgnored ? " (access in .cafe not enforced: this terminal's own permissions apply)" : " (permissions managed by terminal)") : ""}${r.accessNote ?? ""}${r.observer ? " (observer)" : ""}${r.currentThread ? `  thread ${r.currentThread}` : ""}${r.status !== "offline" ? started(r) : ""}${staleNote(r)}${r.status !== "offline" && r.toolProblem ? ` [${toolProblemNote(r.toolProblem)}]` : ""}`);
+    const lines = rows.map((r: any) => `${r.status.padEnd(8)} ${r.member.padEnd(16)} ${r.duty.padEnd(14)} ${r.mode.padEnd(8)} ${r.address}${r.mode === "tui" ? (r.accessIgnored ? " (access in .cafe not enforced: this terminal's own permissions apply)" : " (permissions managed by terminal)") : ""}${r.accessNote ?? ""}${r.observer ? " (observer)" : ""}${r.currentThread ? `  thread ${r.currentThread}` : ""}${r.status !== "offline" ? started(r) : ""}${staleNote(r)}${r.status !== "offline" && r.toolProblem ? ` [${toolProblemNote(r.toolProblem)}]` : ""}${r.waitingFor ? `\n         ⏸ ${waitingText(r.member, r.waitingFor)}` : ""}`);
     out(
       [
         heading(t),
@@ -2361,7 +2410,7 @@ team
       const trackedWarning = trackedRosterWarning(rosterDir);
       if (trackedWarning) console.error(trackedWarning);
       if (ignored.length) console.error(tuiAccessNotice(ignored));
-      const accessNotice = defaultAccessNotice(spec.members);
+      const accessNotice = defaultAccessNotice(spec.members, rosterDir);
       if (accessNotice) console.error(accessNotice);
       const result = await startTeamMembers(rosterDir, { members: spec.members.map((m) => m.name), sync: true }, { team: spec, sync: true }) as { publishPending?: boolean };
       out(`roster ${spec.name} (#${spec.channel}) synced locally${result.publishPending ? "; Root publication pending" : ""} from ${rosterDir}`, result);
@@ -2434,6 +2483,7 @@ team
       self: { name: self.name, ...(self.duty ? { duty: self.duty } : {}), online: true, ...(selfEntry?.observer ? { observer: true } : {}), ...accessOf(self.name) },
       orchestrator: orch.name,
       roster,
+      runtime: (self as { bin?: string }).bin ?? self.agent ?? spec.agent ?? "pi",
     });
     out(text, { team: spec.name, channel: spec.channel, member: self.name, roster });
   });

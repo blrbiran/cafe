@@ -208,3 +208,58 @@ describe("a clarification is answerable without protected assignment evidence (#
     await waitFor(() => delivered.includes("C syntax"), 6000);
   }, 30_000);
 });
+
+// #294: cancelling the parent made its clarification permanently unanswerable, yet every view kept
+// offering `cafe answer`. The list must say so (one predicate with the answer path), and a late
+// reply on the cancelled Order is recorded but marked as arriving after the cancel.
+describe("a cancelled parent withdraws its clarification (#294)", () => {
+  it("reports expired/parent_cancelled, refuses the answer, and marks a late reply", async () => {
+    const { afterCancelEventIds } = await import("@cafe/protocol");
+    const d = await startDaemon("clarify-cancel", { mode: "root" });
+    cleanup.push(d.stop);
+    const spec = TeamSpec.parse({ name: "lab", channel: "lab", members: [{ name: "dev", duty: "developer", dir: ".", mode: "headless" }] });
+    d.daemon.publishRoster(d.home, spec);
+    let member!: Awaited<ReturnType<typeof barista>>;
+    let held: { reply(text: string): Promise<void> } | undefined;
+    member = await barista(d.addr, identity("dev", { team: "lab", teamChannel: "lab", member: "dev", duty: "developer", mode: "headless", cwd: d.home, channels: ["lab"] }), async (h) => {
+      await h.ack();
+      held = h;
+      await member.client.ask({ body: "Cover the old syntax too?", escalate: true, parentOrderId: h.order.orderId, parentThreadId: h.order.threadId });
+    });
+    cleanup.push(() => member.client.close());
+    const ownerFile = join(d.home, "order-owner.key");
+    if (!existsSync(ownerFile)) writeFileSync(ownerFile, randomBytes(32).toString("hex"), { mode: 0o600 });
+    const owner = readFileSync(ownerFile, "utf8").trim();
+    const parent = await (await fetch(`http://${d.addr}/api/orders`, {
+      method: "POST", headers: { "content-type": "application/json", "x-cafe-order-owner": owner },
+      body: JSON.stringify({ body: "verify the parser", to: "dev" }),
+    })).json() as { threadId: string; orderId: string };
+    type Child = { threadId: string; clarification?: { orderId: string; state?: string; expiredReason?: string } };
+    const children = async () => (await (await fetch(`http://${d.addr}/api/threads?parent=${parent.threadId}`)).json()) as Child[];
+    await waitFor(async () => (await children()).some((c) => c.clarification?.state === "awaiting"), 6000);
+    const clarification = (await children()).find((c) => c.clarification)!;
+
+    const cancel = await fetch(`http://${d.addr}/api/threads/${parent.threadId}/orders/${parent.orderId}/cancel`, { method: "POST", headers: { "x-cafe-order-owner": owner } });
+    expect(cancel.status, await cancel.clone().text()).toBe(200);
+    // The asker is still online: only the cancelled parent makes it unanswerable.
+    await waitFor(async () => (await children()).find((c) => c.clarification)?.clarification?.state === "expired", 6000);
+    expect((await children()).find((c) => c.clarification)!.clarification!.expiredReason).toBe("parent_cancelled");
+    const answer = await fetch(`http://${d.addr}/api/threads/${parent.threadId}/clarifications/${clarification.threadId}/answer`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-cafe-order-owner": owner },
+      body: JSON.stringify({ clarificationOrderId: clarification.clarification!.orderId, text: "yes" }),
+    });
+    expect(answer.status).toBe(409);
+
+    // The member finishes anyway: its reply is kept, and every view can tell it came too late.
+    await held!.reply("parser verified");
+    type Detail = { meta: { status: string }; events: Array<{ eventId: string; orderId: string; event: { type: string; text?: string } }> };
+    const detail = async () => (await (await fetch(`http://${d.addr}/api/threads/${parent.threadId}`)).json()) as Detail;
+    await waitFor(async () => (await detail()).events.some((e) => e.event.type === "order.replied" && e.event.text === "parser verified"), 6000);
+    const t = await detail();
+    expect(t.meta.status).toBe("cancelled");
+    const late = afterCancelEventIds(t.events as never);
+    const reply = t.events.find((e) => e.event.type === "order.replied" && e.event.text === "parser verified")!;
+    expect(late.has(reply.eventId)).toBe(true);
+  });
+});

@@ -206,7 +206,8 @@ export async function runSessionHost(opts: SessionHostOptions): Promise<{ client
     pump();
   });
   client.onDigest((d) => {
-    const lines = d.threads.map((t) => `- ${t.status} ${t.summary.slice(0, 120)} (${t.replies} replies, ${t.declined} declined)${t.closedAt ? " closed" : ""}`);
+    // v4-26: the same preview a pi/omp observer sees (who spoke last, start and end of the reply).
+    const lines = d.threads.map((t) => `- ${t.status} ${t.summary.slice(0, 120)} (${t.replies} replies, ${t.declined} declined)${t.closedAt ? " closed" : ""}${t.lastReplier ? `\n    last from ${t.lastReplier}: ${t.lastReplyText ?? ""}${t.lastReplyTruncated ? (t.lastReplyLength ? ` (${t.lastReplyLength} chars; start and end shown)` : "…") : ""}` : ""}`);
     const text = `cafe channel #${d.channel} digest${d.partial ? " (partial: root offline)" : ""}: ${d.threads.length} changed Thread(s)${d.omitted ? `, ${d.omitted} more follow in the next digest` : ""}\n${lines.join("\n")}\nThis is an observation, not an Order. To act, call cafe_ask with a fresh question.`;
     if (!paused && !stopped) opts.send({ type: "digest", text });
   });

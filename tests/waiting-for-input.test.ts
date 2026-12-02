@@ -1,0 +1,112 @@
+import { afterEach, describe, expect, it } from "vitest";
+import type { ChannelDigest } from "@cafe/protocol";
+import { CafeClient, keepAlive } from "@cafe/protocol/client";
+import { FAST, barista, customer, identity, startDaemon, waitFor } from "./helpers.ts";
+
+/** v4-25 (#293 b/c): a member waiting at a dialog says so, in the Registry, digests and cancels. */
+const cleanup: Array<() => Promise<void> | void> = [];
+afterEach(async () => {
+  while (cleanup.length) await cleanup.pop()!();
+});
+
+describe("waitingFor (v4-25)", () => {
+  it("is published with status, survives plain status calls, and clears when the dialog ends", async () => {
+    const d = await startDaemon("wait1", { mode: "root" });
+    cleanup.push(d.stop);
+    const m = new CafeClient({ daemon: d.addr });
+    cleanup.push(() => m.close());
+    const rec = await m.connect(identity("dev"));
+    const agent = () => d.daemon.registry.all().find((r) => r.agentId === rec!.agentId);
+    await m.setStatus("busy");
+    await m.setWaitingFor({ kind: "select", title: "Pick A or B", since: 1000 });
+    await waitFor(() => agent()?.waitingFor?.title === "Pick A or B");
+    // A plain status call from elsewhere in the session never wipes the dialog.
+    await m.setStatus("busy");
+    expect(agent()?.waitingFor?.title).toBe("Pick A or B");
+    const api = await (await fetch(`http://${d.addr}/api/agents`)).json() as Array<{ agentId: string; waitingFor?: { title?: string } }>;
+    expect(api.find((a) => a.agentId === rec!.agentId)?.waitingFor?.title).toBe("Pick A or B");
+    await m.setWaitingFor(undefined);
+    await waitFor(() => agent()?.waitingFor === undefined);
+    expect(agent()?.status).toBe("busy");
+  });
+
+  it("strips control characters from a title before it reaches any terminal", async () => {
+    const d = await startDaemon("wait6", { mode: "root" });
+    cleanup.push(d.stop);
+    const m = new CafeClient({ daemon: d.addr });
+    cleanup.push(() => m.close());
+    const rec = await m.connect(identity("dev"));
+    await m.setWaitingFor({ kind: "select", title: "Pick\u001b]0;pwned\u0007 A", since: 3 });
+    await waitFor(() => d.daemon.registry.all().find((r) => r.agentId === rec!.agentId)?.waitingFor?.since === 3);
+    expect(d.daemon.registry.all().find((r) => r.agentId === rec!.agentId)!.waitingFor!.title).toBe("Pick ]0;pwned  A");
+  });
+
+  it("drops an invalid waitingFor (an over-long title is refused, not stored)", async () => {
+    const d = await startDaemon("wait2", { mode: "root" });
+    cleanup.push(d.stop);
+    const m = new CafeClient({ daemon: d.addr });
+    cleanup.push(() => m.close());
+    const rec = await m.connect(identity("dev"));
+    await m.setWaitingFor({ kind: "select", title: "x".repeat(500), since: 1 });
+    await m.setStatus("busy");
+    await waitFor(() => d.daemon.registry.all().find((r) => r.agentId === rec!.agentId)?.status === "busy");
+    expect(d.daemon.registry.all().find((r) => r.agentId === rec!.agentId)?.waitingFor).toBeUndefined();
+  });
+
+  it("puts the waiting member into a digest even when no Thread changed, once per dialog", async () => {
+    const d = await startDaemon("wait3", { mode: "root", timing: { ...FAST, digestIntervalMs: 120 } });
+    cleanup.push(d.stop);
+    const digests: ChannelDigest[] = [];
+    const watch = await barista(d.addr, identity("watch", { observer: true, channels: ["team"] }));
+    watch.client.onDigest((x) => digests.push(x));
+    cleanup.push(() => watch.client.close());
+    const m = new CafeClient({ daemon: d.addr });
+    cleanup.push(() => m.close());
+    await m.connect(identity("dev", { channels: ["team"] }));
+    await m.setWaitingFor({ kind: "confirm", title: "Overwrite?", since: 42 });
+    await waitFor(() => digests.some((x) => x.waiting?.some((w) => w.title === "Overwrite?")), 5000);
+    const first = digests.find((x) => x.waiting?.length)!;
+    expect(first.threads).toEqual([]);
+    expect(first.waiting![0]).toMatchObject({ kind: "confirm", since: 42, address: expect.stringContaining("dev") });
+    // A steady dialog is not re-sent every interval.
+    const count = digests.length;
+    await new Promise((r) => setTimeout(r, 500));
+    expect(digests.length).toBe(count);
+    // An answered dialog is news: the next digest says nobody is waiting any more.
+    await m.setWaitingFor(undefined);
+    await waitFor(() => digests.length > count && digests.at(-1)!.waiting?.length === 0, 5000);
+  });
+
+  it("a cancel names the target still waiting in its terminal", async () => {
+    const d = await startDaemon("wait4", { mode: "root" });
+    cleanup.push(d.stop);
+    const m = new CafeClient({ daemon: d.addr });
+    cleanup.push(() => m.close());
+    m.onOrder((h) => { void h.ack(); keepAlive(h, FAST.heartbeatIntervalMs); });
+    await m.connect(identity("dev"));
+    const c = await customer(d.addr);
+    cleanup.push(() => c.close());
+    const order = await c.ask({ body: "hold", to: "dev" });
+    await m.setWaitingFor({ kind: "select", title: "Pick A or B", since: 7, threadId: order.threadId, orderId: order.orderId });
+    await waitFor(() => d.daemon.registry.all().some((r) => r.waitingFor?.since === 7));
+    const result = await c.cancel(order.threadId, order.orderId) as { waiting?: Array<{ address: string; title?: string }> };
+    expect(result.waiting).toEqual([expect.objectContaining({ title: "Pick A or B" })]);
+  });
+
+  it("re-sends the dialog after a daemon restart re-registers the session", async () => {
+    const d = await startDaemon("wait5", { mode: "root" });
+    cleanup.push(d.stop);
+    const m = new CafeClient({ daemon: d.addr, reconnect: true });
+    cleanup.push(() => m.close());
+    await m.connect(identity("dev"));
+    await m.setWaitingFor({ kind: "input", since: 5 });
+    await waitFor(() => d.daemon.registry.all().some((r) => r.waitingFor?.since === 5));
+    const before = d.daemon.registry.all().find((r) => r.waitingFor?.since === 5)!.registeredAt;
+    // Drop the connection from the daemon side; the client reconnects and registers again.
+    const peers = [...(d.daemon as any).agents.values()];
+    expect(peers.length).toBeGreaterThan(0);
+    for (const peer of peers) peer.close();
+    await waitFor(() => d.daemon.registry.all().some((r) => r.registeredAt > before && r.status !== "offline"), 10_000);
+    await waitFor(() => d.daemon.registry.all().some((r) => r.registeredAt > before && r.waitingFor?.since === 5), 5_000);
+  });
+});

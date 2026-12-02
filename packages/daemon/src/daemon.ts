@@ -44,7 +44,8 @@ import {
   projectTaskStatus,
   projectThreadTaskStatus,
   type AgentRecord,
-  type AgentStatus,
+  AgentStatus,
+  WaitingFor,
   type Attachment,
   type EventActor,
   HostIdentity,
@@ -342,6 +343,19 @@ function effectiveAccessEntry(member: AccessMember, roster: readonly AccessMembe
   return access === "host-managed" ? {} : { access };
 }
 
+/** v4-26: a digest reply preview: replies longer than this keep their head and tail. */
+const DIGEST_PREVIEW_CHARS = 400;
+/** v4-26 (#289): first 120 + last 280 chars, so a failure at the end of a long reply is visible. */
+export function digestPreview(text: string): string {
+  if (text.length <= DIGEST_PREVIEW_CHARS) return text;
+  const head = text.slice(0, 120).replace(/[\uD800-\uDBFF]$/, "");
+  const tail = text.slice(-280).replace(/^[\uDC00-\uDFFF]/, "");
+  return `${head} … ${tail}`;
+}
+
+/** #292: how much of a result report the Thread row keeps (the journal has all of it). */
+const REPORT_META_CHARS = 4000;
+
 export class Daemon extends EventEmitter<DaemonEvents> {
   readonly config: CafeConfig;
   readonly store: Store;
@@ -493,6 +507,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private digestSince = new Map<string, number>();
   /** #132: the last Thread a channel's digest covered at `digestSince` (the cursor's tie-breaker). */
   private digestSinceThread = new Map<string, string>();
+  /** v4-25: the waiting set last sent per channel, so a steady dialog is not re-sent every interval. */
+  private digestWaitingSig = new Map<string, string>();
   private followupProjectionTimer?: ReturnType<typeof setInterval>;
   private followupProjectionCursor?: { createdAt: number; threadId: string };
 
@@ -1260,7 +1276,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         if (rec) rec.online = false;
         this.noteHostSeen(host, true);
         // Agents behind a disconnected Daemon go offline in the Registry.
-        const offline = this.registry.all().filter((r) => r.host === host).map((r) => ({ ...r, status: "offline" as const }));
+        const offline = this.registry.all().filter((r) => r.host === host).map(({ waitingFor: _w, ...r }) => ({ ...r, status: "offline" as const }));
         if (offline.length) this.broadcastDelta(this.registry.upsert(offline));
         this.emitDaemons();
         this.log(`daemon ${host} disconnected`);
@@ -1348,6 +1364,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         ...(resumable?.displayName ? { displayName: resumable.displayName } : {}),
         ...(dirMismatch ? { memberDirMismatch: true } : {}),
       };
+      // #293 (r76): after a daemon restart `recover()` re-tracks the open Orders but the Agent record
+      // starts empty, so the Thread said "acked" while the Agent looked free. An Order still open and
+      // acked by this same Agent ID is still its work: put it back on the record.
+      // Matched by Agent ID only, so a new process (a new ID) never inherits another's work.
+      const held = [...this.tracking.values()]
+        .filter((t) => t.status === "open" && t.targets.get(record.agentId) === "acked")
+        .map((t) => ({ threadId: t.order.threadId, orderId: t.order.orderId }));
+      if (held.length) Object.assign(record, { activeOrders: held, activeThreadId: held.at(-1)!.threadId, activeOrderId: held.at(-1)!.orderId });
       if (proof) this.store.setKv(`agent-proof:${record.agentId}`, proof);
       peer.meta.agentId = record.agentId;
       peer.meta.party = { id: record.agentId, address: record.address, host: this.host } satisfies Party;
@@ -1361,10 +1385,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const teamContext = this.teamContextFor(record);
       return teamContext ? { ...record, teamContext } : record;
     });
-    peer.on(Methods.agentStatus, (raw: { status: AgentStatus }) => {
+    peer.on(Methods.agentStatus, (raw: { status: AgentStatus; waitingFor?: unknown }) => {
       const rec = peer.meta.agentId ? this.local.get(peer.meta.agentId) : undefined;
-      if (rec && rec.status !== raw.status) {
-        const next = { ...rec, status: raw.status, lastSeenAt: Date.now() };
+      const status = AgentStatus.safeParse(raw?.status);
+      if (!rec || !status.success) return {};
+      // v4-25: a dialog the session reported travels with every status; an absent or invalid field
+      // means "not waiting". Validate it: the title is model text that reaches other Hosts.
+      const parsed = raw.waitingFor === undefined ? undefined : WaitingFor.safeParse(raw.waitingFor);
+      const waitingFor = parsed?.success && status.data !== "offline" ? parsed.data : undefined;
+      if (rec.status !== status.data || JSON.stringify(rec.waitingFor) !== JSON.stringify(waitingFor)) {
+        const { waitingFor: _old, ...rest } = rec;
+        const next = { ...rest, status: status.data, lastSeenAt: Date.now(), ...(waitingFor ? { waitingFor } : {}) };
         this.local.set(rec.agentId, next);
         this.publishAgents([next]);
       }
@@ -1653,7 +1684,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
             mode: m.mode,
             dir: m.dir,
             ...(m.observer ? { observer: true } : {}),
-            ...(a ? { address: a.address, status: a.status, registeredAt: a.registeredAt, ...(a.activeThreadId ? { currentThread: a.activeThreadId } : {}), ...(a.processStartedAt ? { processStartedAt: a.processStartedAt } : {}), ...(a.agent ? { agent: a.agent } : {}), ...(a.toolFeatures?.length ? { toolFeatures: a.toolFeatures } : {}), ...(a.toolProblem ? { toolProblem: a.toolProblem } : {}) } : {}),
+            ...(a ? { address: a.address, status: a.status, registeredAt: a.registeredAt, ...(a.activeThreadId ? { currentThread: a.activeThreadId } : {}), ...(a.processStartedAt ? { processStartedAt: a.processStartedAt } : {}), ...(a.agent ? { agent: a.agent } : {}), ...(a.toolFeatures?.length ? { toolFeatures: a.toolFeatures } : {}), ...(a.toolProblem ? { toolProblem: a.toolProblem } : {}), ...(a.waitingFor && a.status !== "offline" ? { waitingFor: a.waitingFor } : {}) } : {}),
           };
         });
         const threads = [...this.metas.values()].filter((m) => (m.channel ?? DEFAULT_CHANNEL) === t.channel);
@@ -1749,7 +1780,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         const latest = this.fullLatestReply(m);
         if (!latest) return summary;
         const { repliesTruncated: _clipped, repliesOmitted: _omitted, ...rest } = summary;
-        return { ...rest, replies: [latest], repliesFull: true };
+        // #292: with --full the conclusion is not clipped to a list preview either.
+        return { ...rest, replies: [latest], repliesFull: true, ...(m.finalReport ? { finalReport: m.finalReport } : {}) };
       }),
       hasMore: !!last,
       ...(last ? { nextCursor: `${last.lastActivityAt ?? last.createdAt}:${last.threadId}` } : {}),
@@ -1919,7 +1951,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // shown, the cursor advances exactly past them, and everything newer (ties at the same
       // millisecond and a backlog beyond this 200-row page included) follows on the next interval.
       const changed = this.store.listThreadsInByContentAfter(channel, { at: since, threadId: this.digestSinceThread.get(channel) ?? "" }, 200);
-      if (!changed.length) continue;
+      // v4-25: who is waiting at a dialog, read from the Registry now. It is not Thread content and
+      // never moves the cursor (#261); a change in it alone is worth one digest, a steady state is not.
+      const waiting = this.registry.all()
+        .filter((r) => r.waitingFor && r.status !== "offline" && channelsOf(r).includes(channel))
+        .map((r) => ({ agentId: r.agentId, address: r.address, ...r.waitingFor! }));
+      const waitingSig = JSON.stringify(waiting.map((w) => [w.agentId, w.since]));
+      const waitingChanged = waitingSig !== (this.digestWaitingSig.get(channel) ?? "[]");
+      this.digestWaitingSig.set(channel, waitingSig);
+      // A shrinking set is news too (a dialog was answered): it stops a pending observer wake.
+      if (!changed.length && !waitingChanged) continue;
       const visible = changed.slice(0, 20);
       const omitted = changed.slice(20);
       const overflow = omitted.length > 0;
@@ -1940,15 +1981,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           ...(m.parentThreadId ? { parentThreadId: m.parentThreadId } : {}),
           // #123: an observer needs to see who last spoke and roughly what, not only counts.
           ...(() => {
-            const latest = (m.replies ?? []).reduce<(typeof m.replies)[number] | undefined>(
-              (best, r) => (!best || r.at > best.at ? r : best), undefined);
+            // v4-26 (#289): the meta keeps only 600 chars of a reply; read the whole one from the
+            // journal, and keep both ends — the tail is where errors and verdicts usually are.
+            const latest = this.fullLatestReply(m);
             if (!latest) return {};
-            const clipped = latest.text.length > 200;
+            const clipped = latest.text.length > DIGEST_PREVIEW_CHARS;
             return {
               lastReplier: latest.agentId,
               lastReplyAt: latest.at,
-              lastReplyText: clipped ? latest.text.slice(0, 200) : latest.text,
-              ...(clipped ? { lastReplyTruncated: true } : {}),
+              lastReplyText: clipped ? digestPreview(latest.text) : latest.text,
+              ...(clipped ? { lastReplyTruncated: true, lastReplyLength: latest.text.length } : {}),
             };
           })(),
         })),
@@ -1960,8 +2002,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
             : [],
         ),
         ...(this.isRoot ? {} : { partial: true }),
+        ...(waiting.length || waitingChanged ? { waiting } : {}),
       };
       for (const rec of observers) if (channelsOf(rec).includes(channel)) this.notifyAgent(rec.agentId, Methods.channelDigest, { digest });
+      if (!visible.length) continue;
       // A channel cursor is global (one digest per channel per interval); persisting it is what
       // stops a restart from replaying stored activity to a new observer (v4-11 review).
       // #132: advance exactly past the newest Thread shown (time AND id), never to "now": a Thread
@@ -2809,7 +2853,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // #200: the playbook may only name tool parameters this member's process declared at registration.
     // v4-24: `self` carries the effective access too (a write observer got the read-only text before).
     const selfAccess = roster.find((entry) => entry.name === self.name)?.access;
-    const playbook = renderTeamPlaybook({ team: team.team, channel: team.channel, self: { name: self.name, ...(self.duty ? { duty: self.duty } : {}), online: true, ...(self.observer ? { observer: true } : {}), ...(self.toolFeatures?.length ? { toolFeatures: self.toolFeatures } : {}), ...(selfAccess ? { access: selfAccess } : {}) }, orchestrator: orch.name, roster });
+    const playbook = renderTeamPlaybook({ team: team.team, channel: team.channel, self: { name: self.name, ...(self.duty ? { duty: self.duty } : {}), online: true, ...(self.observer ? { observer: true } : {}), ...(self.toolFeatures?.length ? { toolFeatures: self.toolFeatures } : {}), ...(selfAccess ? { access: selfAccess } : {}) }, orchestrator: orch.name, roster, ...(rec.agent ? { runtime: rec.agent } : {}) });
     return {
       team: team.team,
       channel: team.channel,
@@ -3763,8 +3807,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (parent?.from.host !== this.host || !digest || !key.success || ownershipDigest(key.data) !== digest || !askerDelivered) {
       throw new RpcError("not_owner", "open this conversation on its original Host with the client that asked the question");
     }
-    const parentClose = this.closingEvent(parent.threadId, parent.orderId);
-    if (parentClose?.event.type === "order.closed" && parentClose.event.status === "cancelled") {
+    if (this.parentCancelled(parent)) {
       throw new RpcError("conflict", "the parent task is cancelled; this clarification is no longer answerable");
     }
     const decision = this.clarificationAnswerRoute(meta.from);
@@ -5148,6 +5191,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     cascaded?: Array<{ threadId: string; orderId: string }>;
     notInThisDaemon?: Array<{ threadId: string; orderId: string; host: string }>;
     partial?: boolean;
+    waiting?: Array<{ address: string; title?: string; since: number }>;
   } {
     if (typeof threadId !== "string" || !threadId || typeof orderId !== "string" || !orderId) {
       throw new RpcError("bad_request", "threadId and orderId are required to cancel an Order");
@@ -5184,10 +5228,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     } else {
       throw new RpcError("not_order_owner", "only the requester or a local operator can cancel this Order");
     }
+    // v4-25: a target still waiting at a dialog stays stuck after the cancel; say so instead of
+    // implying it is free. Read from the Registry copy, so a remote target is covered too.
+    const waiting = [...t.targets.keys()].flatMap((id) => {
+      const rec = this.registry.get(id);
+      return rec?.waitingFor && rec.status !== "offline" ? [{ address: rec.address, since: rec.waitingFor.since, ...(rec.waitingFor.title ? { title: rec.waitingFor.title } : {}) }] : [];
+    });
     this.emitEvent(t.order, { type: "order.cancelled", by: actor?.kind === "operator" ? "operator" : t.order.from.address }, { actor });
     this.close(t, "cancelled");
     const cascade = this.cascadeCancel(t.order.threadId, t.order.orderId, actor);
     return {
+      ...(waiting.length ? { waiting } : {}),
       ...(cascade.cascaded.length ? { cascaded: cascade.cascaded } : {}),
       ...(cascade.notInThisDaemon.length ? { notInThisDaemon: cascade.notInThisDaemon } : {}),
       ...(cascade.partial ? { partial: true } : {}),
@@ -6220,9 +6271,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         meta.status = ev.status;
         meta.closedAt = env.at;
         break;
-      case "order.reported":
+      case "order.reported": {
         meta.reportedOrderId = env.orderId;
+        // #292: the conclusion itself, not only the fact that one exists. Bounded in the row; the
+        // whole text stays in the journal (`cafe thread`, `--order`).
+        const text = ev.text.length > REPORT_META_CHARS ? ev.text.slice(0, REPORT_META_CHARS) : ev.text;
+        meta.finalReport = {
+          orderId: env.orderId, agentId: ev.agentId, at: env.at, text,
+          ...(this.registry.get(ev.agentId)?.address ? { address: this.registry.get(ev.agentId)!.address } : {}),
+          ...(text.length < ev.text.length ? { truncated: true, length: ev.text.length } : {}),
+          ...(meta.orderId === env.orderId && meta.status === "cancelled" ? { afterCancel: true } : {}),
+        };
         break;
+      }
     }
     return meta;
   }
@@ -7023,7 +7084,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!online) {
       // Remote agents become unreachable unless their Daemon can be reached directly (ADR-0004).
       const remote = this.registry.all().filter((r) => r.host !== this.host && r.status !== "offline" && !this.peerUrls.has(r.host));
-      if (remote.length) this.registry.upsert(remote.map((r) => ({ ...r, status: "offline" as const })));
+      if (remote.length) this.registry.upsert(remote.map(({ waitingFor: _w, ...r }) => ({ ...r, status: "offline" as const })));
     }
     this.emitDaemons();
   }
@@ -7979,16 +8040,25 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * Only the Host that holds the Thread can judge this (it owns the registry for local members and
    * the roster evidence for remote ones), and a read on another Host does not fabricate a verdict.
    */
-  private clarificationState(meta: ThreadMeta): "awaiting" | "accepted" | "expired" {
-    if (!meta.clarification) return "awaiting";
-    if (meta.turns > 1) return "accepted";
-    if (this.answeredClarification(meta)) return "accepted";
+  private clarificationState(meta: ThreadMeta): { state: "awaiting" | "accepted" | "expired"; expiredReason?: "asker_offline" | "parent_cancelled" } {
+    if (!meta.clarification) return { state: "awaiting" };
+    if (meta.turns > 1) return { state: "accepted" };
+    if (this.answeredClarification(meta)) return { state: "accepted" };
     // The verdict is only ours to make where the asker's registry/roster evidence lives. A Host
     // that does not hold the parent Thread merely has a replica of the child and cannot judge it;
     // the Host that holds the parent can (that is also the only Host where a person may answer).
     const parent = this.linkedParent(meta);
-    if (parent?.from.host !== this.host && !this.isRoot) return "awaiting";
-    return this.liveRequester(meta.from) ? "awaiting" : "expired";
+    if (parent?.from.host !== this.host && !this.isRoot) return { state: "awaiting" };
+    // #294: the same predicate `answerClarification()` refuses with: a cancelled parent makes the
+    // question permanently unanswerable, so no view may still offer `cafe answer` for it.
+    if (parent && this.parentCancelled(parent)) return { state: "expired", expiredReason: "parent_cancelled" };
+    return this.liveRequester(meta.from) ? { state: "awaiting" } : { state: "expired", expiredReason: "asker_offline" };
+  }
+
+  /** #294: the parent Order of a clarification was cancelled (its answer can no longer be used). */
+  private parentCancelled(parent: { threadId: string; orderId: string }): boolean {
+    const close = this.closingEvent(parent.threadId, parent.orderId);
+    return close?.event.type === "order.closed" && close.event.status === "cancelled";
   }
 
   /** An answer Order is journaled for this clarification (the durable acceptance record). */
@@ -7999,7 +8069,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** List views need the latest outcome, not the whole reply text. */
   /** #244: a copy of `meta` carrying the derived clarification state, if it has a clarification. */
   private withClarificationState(meta: ThreadMeta): ThreadMeta {
-    const withState = meta.clarification ? { ...meta, clarification: { ...meta.clarification, state: this.clarificationState(meta) } } : meta;
+    const withState = meta.clarification ? { ...meta, clarification: { ...meta.clarification, ...this.clarificationState(meta) } } : meta;
     // v4-20: every read path (lists, snapshot, detail, the live UI push) goes through here, so a
     // copy waiting on an offline owner never flickers back to "in progress".
     const mirror = this.mirrorOf(meta);
@@ -8186,6 +8256,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         const reason = String(d.reason ?? "");
         return { ...d, reason: reason.length > 160 ? `${reason.slice(0, 159)}…` : reason };
       }),
+      // #292: the list keeps the conclusion visible, clipped like a reply but with its full length.
+      ...(meta.finalReport ? { finalReport: meta.finalReport.text.length > 600
+        ? { ...meta.finalReport, text: `${meta.finalReport.text.slice(0, 599)}…`, truncated: true, length: meta.finalReport.length ?? meta.finalReport.text.length }
+        : meta.finalReport } : {}),
     };
   }
 
@@ -8250,7 +8324,18 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const page = this.store.readEventsPage(meta.file, limit, opts.before, { heartbeats: opts.heartbeats === true });
     // #153: tell a viewer how many legacy heartbeat rows the default page skipped, so a long
     // Thread's hidden history is not silently invisible.
-    return { meta, ...page };
+    // #291: the summary is a short title; a reader needs the first Order's whole body even when this
+    // page starts later. It is the journal's first event, read from the head of the file.
+    const onPage = page.events.some((e) => e.event.type === "order.created" && e.event.order.turn === 1);
+    let head: ThreadEnvelope | undefined;
+    if (!onPage) {
+      try {
+        head = this.store.readEventsFromOffset(meta.file, 0, 256 * 1024, 4).events
+          .find((e) => e.event.type === "order.created" && e.event.order.turn === 1);
+      } catch { /* no journal (legacy or deleted): the summary stands in */ }
+    }
+    const openingBody = head?.event.type === "order.created" ? head.event.order.body : undefined;
+    return { meta, ...page, ...(openingBody !== undefined ? { openingBody } : {}) };
   }
 
   /**

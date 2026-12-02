@@ -1,6 +1,7 @@
-import { statSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
-import { memberAccess, type AccessMember } from "@cafe/protocol";
+import { spawnSync } from "node:child_process";
+import { existsSync, statSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { isOrchestratorDuty, memberAccess, type AccessMember } from "@cafe/protocol";
 import { CAFE_FILE_NAME, readCafeFile } from "@cafe/protocol/cafe-file";
 
 export type LocalTeamRoster = NonNullable<ReturnType<typeof readCafeFile>["team"]>;
@@ -55,26 +56,93 @@ export function skippedTeamRosterWarning(rosterDir: string, skipped: string[]): 
  * v4-24 (#282): which members got their access from the default, said once at `team start`/`sync`,
  * so a roster written before v4-24 shows what changed. Undefined when every member set `access`.
  */
-export function defaultAccessNotice(members: readonly AccessMember[]): string | undefined {
+export function defaultAccessNotice(members: readonly AccessMember[], rosterDir?: string): string | undefined {
   const writers: string[] = [];
   const shared: string[] = [];
+  const ownTree: string[] = [];
   for (const member of members) {
     const resolved = memberAccess(member, members);
     if (resolved.why === "own-directory") writers.push(member.name);
-    else if (resolved.why === "shared") shared.push(`${member.name} (with ${resolved.with})`);
+    else if (resolved.why === "shared") {
+      const other = members.find((m) => m.name === resolved.with);
+      // #288: a nested git worktree is a directory of its own; only `access: write` is missing.
+      if (rosterDir && other && nestedGitTree(rosterDir, other.dir, member.dir)) ownTree.push(member.name);
+      else shared.push(`${member.name} (with ${resolved.with})`);
+    }
   }
-  if (!writers.length && !shared.length) return undefined;
+  const warnings = [...(rosterDir ? gitlinkWarnings(members, rosterDir) : []), ...recordingObserverWarnings(members)];
+  if (!writers.length && !shared.length && !ownTree.length && !warnings.length) return undefined;
   return [
     ...(writers.length ? [`Can run commands and change files (default for a working member): ${writers.join(", ")}.`] : []),
     ...(shared.length ? [`Read-only by default because its directory is shared: ${shared.join(", ")}. Give it a directory of its own (for example a git worktree) to let it run commands.`] : []),
-    "Set access: on a member to choose.",
+    ...(ownTree.length ? [`Read-only by default, but its directory is its own git worktree: ${ownTree.join(", ")}. Add access: write to let it run commands and change files.`] : []),
+    ...warnings,
+    ...(writers.length || shared.length || ownTree.length ? ["Set access: on a member to choose."] : []),
   ].join("\n");
 }
 
+/**
+ * #288: `inner`, nested inside `outer` (both roster-relative), is the top of another git working
+ * tree: a `.git` entry at `inner` or at a directory strictly between the two. The same rule the
+ * daemon applies to write scopes; a plain nested directory is not one.
+ */
+export function nestedGitTree(rosterDir: string, outer: string | undefined, inner: string | undefined): boolean {
+  const o = resolve(rosterDir, outer ?? ".");
+  const i = resolve(rosterDir, inner ?? ".");
+  const rel = relative(o, i);
+  if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return false;
+  for (let dir = i; dir !== o && dir !== dirname(dir); dir = dirname(dir)) {
+    if (existsSync(join(dir, ".git"))) return true;
+  }
+  return false;
+}
+
+/**
+ * #288: a writer's worktree nested inside another member's repository is invisible to that
+ * repository only if it is ignored; otherwise `git add -A` there records it as a gitlink. Warn, do
+ * not refuse: the CLI may run git, the daemon never does.
+ */
+function gitlinkWarnings(members: readonly AccessMember[], rosterDir: string): string[] {
+  const out: string[] = [];
+  for (const member of members) {
+    if (memberAccess(member, members).access !== "write") continue;
+    for (const other of members) {
+      if (other.name === member.name || !nestedGitTree(rosterDir, other.dir, member.dir)) continue;
+      const outer = resolve(rosterDir, other.dir ?? ".");
+      const inner = resolve(rosterDir, member.dir ?? ".");
+      const ignored = spawnSync("git", ["-C", outer, "check-ignore", "-q", inner], { stdio: "ignore", timeout: 5000 });
+      // 1 = not ignored inside a repository; anything else (not a repo, no git) says nothing.
+      if (ignored.status === 1) out.push(`warning: ${member.name}'s worktree ${member.dir} is inside ${other.name}'s repository and not ignored there; add it to .gitignore so \`git add -A\` in ${other.dir ?? "."} does not record it.`);
+      break;
+    }
+  }
+  return out;
+}
+
 /** v4-24: the `cafe team status` suffix for a headless member of a roster read from this Host's disk. */
-export function memberAccessNote(member: AccessMember, members: readonly AccessMember[]): string {
+export function memberAccessNote(member: AccessMember, members: readonly AccessMember[], runtime?: string): string {
   const resolved = memberAccess(member, members);
   if (resolved.access === "host-managed") return "";
-  if (resolved.access === "write") return " (can run commands and change files)";
+  // v4-26 (#290): say whether `dir` is a boundary. codex/claude run in a workspace-write sandbox;
+  // pi/omp tools act as the user anywhere.
+  if (resolved.access === "write") return runtime === "codex" || runtime === "claude"
+    ? " (can run commands and change files inside its directory)"
+    : " (can run commands and change files; not confined to its directory)";
   return resolved.why === "shared" ? ` (read-only: cannot run commands, directory shared with ${resolved.with})` : " (read-only: cannot run commands)";
+}
+
+/** v4-26 (#290): wording in a description that promises a record (a lint on text the person wrote). */
+const RECORDING = /\b(record|records|recording|ledger|write to|log to)\b|台账/i;
+
+/**
+ * v4-26 (#290): a read-only observer whose description says it records cannot write anything. Warn
+ * once at start/sync with the step that makes it possible; never refuse, never change behaviour.
+ */
+function recordingObserverWarnings(members: readonly AccessMember[]): string[] {
+  const orchestrator = members.find((m) => isOrchestratorDuty(m.duty))?.name ?? "the orchestrator";
+  return members.flatMap((m) => {
+    const description = (m as { description?: string }).description ?? "";
+    if (!m.observer || memberAccess(m, members).access !== "read-only" || !RECORDING.test(description)) return [];
+    return [`warning: ${m.name} is read-only, so it cannot record anything itself. To let it record, set access: write and give it a directory of its own (outside the team directory, or its own git worktree) with cafe team trust-path; otherwise it only reports to ${orchestrator}.`];
+  });
 }

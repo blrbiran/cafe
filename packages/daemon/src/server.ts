@@ -1026,7 +1026,8 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     const heartbeats = url.searchParams.get("heartbeat") === "1";
     const t = await daemon.linkedThreadDetail(match[1]!, { ...(limit !== undefined ? { limit } : {}), ...(before ? { before } : {}), heartbeats });
     if (!t) return send(res, 404, { error: "not_found" });
-    return send(res, 200, { ...t, meta: await daemon.projectTaskMeta(t.meta) });
+    // #292: the detail view keeps the whole stored result report; lists get the clipped preview.
+    return send(res, 200, { ...t, meta: { ...await daemon.projectTaskMeta(t.meta), ...(t.meta.finalReport ? { finalReport: t.meta.finalReport } : {}) } });
   }
   // v4-20: set aside this Host's copy of another Host's open Order. Local only, like DELETE: the
   // shared network token is held by every joined Host and is not a person on this machine.

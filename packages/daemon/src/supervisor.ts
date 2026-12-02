@@ -9,6 +9,7 @@ import { TeamLaunchSpec, type TeamMember, type TeamSpec } from "@cafe/protocol";
 import { canonicalPathOrMissing, declaredMemberAccess, effectiveMemberAccess, validateMemberPath } from "./team-paths.ts";
 import { openWorkerLog, type RotatingLog } from "./proc/cappedLog.ts";
 import { WorkerLogFilter } from "./proc/logFilter.ts";
+import { RpcDialogCanceller } from "./rpc-ui.ts";
 import { probeGroup, readProcessStart, signalGroup } from "./proc/processStart.ts";
 
 export interface BaristaSpec {
@@ -152,11 +153,11 @@ export type ProbeCode = "not_found" | "extension_not_found" | "unsupported_runti
 
 /** One table drives the launch flags, the probe's expected set and the cache digest. */
 const READONLY_RUNTIMES: Record<ReadonlyAgent, { tools: string; version: RegExp; tested: string }> = {
-  pi: { tools: "read,grep,find,ls,cafe_ask,cafe_agents,cafe_reply,cafe_decline,cafe_result", version: /^(?:pi[ @])?(\d+)\.(\d+)\./i, tested: "1.6" },
+  pi: { tools: "read,grep,find,ls,cafe_ask,cafe_agents,cafe_reply,cafe_decline,cafe_result", version: /^(?:pi[ @])?(\d+)\.(\d+)\./i, tested: "1.7" },
   // #230: omp registers `report_issue` by default. It is read-only (it files a bug report; it does
   // not touch the workspace), so it is in the allowlist rather than a leak. Without it a real
   // omp 19.1 can never pass the probe and every headless observer stays offline.
-  omp: { tools: "read,grep,glob,report_issue,cafe_ask,cafe_agents,cafe_reply,cafe_decline,cafe_result", version: /^(?:omp\/|omp v?)?(\d+)\.(\d+)\./i, tested: "19.0" },
+  omp: { tools: "read,grep,glob,report_issue,cafe_ask,cafe_agents,cafe_reply,cafe_decline,cafe_result", version: /^(?:omp\/|omp v?)?(\d+)\.(\d+)\./i, tested: "19.4" },
 };
 
 export function readonlyToolArgs(agent: ReadonlyAgent, cafeExtension: string): string[] {
@@ -276,14 +277,40 @@ function captureWriteScope(path: string): WriteScope {
 }
 
 /** v4-24: the one-line fix for a refused writer (a TUI member's access cannot be set). */
-function overlapFix(member: { name: string; mode?: string }): string {
-  return member.mode === "tui" ? "" : `; give ${member.name} a directory of its own (for example a git worktree), or set access: read-only on ${member.name}`;
+function overlapFix(member: { name: string; mode?: string; dir?: string; observer?: boolean }, team?: string): string {
+  if (member.mode === "tui") return "";
+  // v4-26 (#290): an observer only needs somewhere to keep its notes, not a checkout.
+  if (member.observer) {
+    const notes = `../${team ?? "team"}-notes`;
+    return `; an observer that records needs a directory of its own: for example dir: ${notes}, then cafe team trust-path . ${member.name} ${notes} — or set access: read-only on ${member.name}`;
+  }
+  // #288: a git worktree is a directory of its own even inside the team directory; say how to make one.
+  const dir = member.dir && member.dir !== "." ? member.dir : `worktrees/${member.name}`;
+  return `; give ${member.name} a directory of its own — a git worktree works, also inside the team directory (git worktree add ${dir}) — or set access: read-only on ${member.name}`;
+}
+
+/**
+ * #288: whether `child`, nested inside `parent`, is the top of another git working tree. Two writers
+ * collide on files, the index and HEAD; a separate worktree (or repository) has all three of its own,
+ * however its path is nested. A `.git` entry (file for a worktree, directory for a clone) at the
+ * child or at any directory strictly between it and the parent marks that boundary. A plain nested
+ * directory has none and still overlaps. Only `existsSync` checks: the daemon never runs git here.
+ */
+function separateGitTree(parent: WriteScope, child: WriteScope): boolean {
+  const depth = child.ancestors.indexOf(parent.ancestors[0]!);
+  if (depth <= 0) return false;
+  let dir = child.path;
+  for (let i = 0; i < depth; i++, dir = dirname(dir)) {
+    if (existsSync(join(dir, ".git"))) return true;
+  }
+  return false;
 }
 
 function writeScopesOverlap(a: WriteScope, b: WriteScope): boolean {
   const contains = (parent: WriteScope, child: WriteScope) => {
     const path = relative(parent.path, child.path);
-    return (path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path)) || child.ancestors.includes(parent.ancestors[0]!);
+    const nested = (path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path)) || child.ancestors.includes(parent.ancestors[0]!);
+    return nested && !separateGitTree(parent, child);
   };
   return contains(a, b) || contains(b, a);
 }
@@ -715,7 +742,7 @@ export class Supervisor {
       const conflict = otherRosters.find((entry) => writeScopesOverlap(entry.scope, scope) &&
         !(prior && entry.rosterDir === root && entry.tui?.stale)) ??
         scopes.find((entry) => writeScopesOverlap(entry.scope, scope) && !allowedTuiNesting(entry, candidate));
-      if (conflict) throw new Error(`${member.name} would overlap a ${conflict.tui ? "terminal directory" : "write scope"} reserved by ${conflict.member} in ${conflict.scope.path}${overlapFix(member)}`);
+      if (conflict) throw new Error(`${member.name} would overlap a ${conflict.tui ? "terminal directory" : "write scope"} reserved by ${conflict.member} in ${conflict.scope.path}${overlapFix(member, team.name)}`);
       const retiring = this.reservedWriter(scope);
       if (retiring) throw new Error(`${member.name} would overlap a write-enabled worker still stopping in ${retiring.path}`);
       const active = this.workers.find((worker) => !(worker.rosterDir === root && worker.member === member.name) &&
@@ -1561,6 +1588,14 @@ export class Supervisor {
       writeLog(raw);
     };
     child.stdout?.on("data", sink);
+    // #293: nobody answers a dialog in a headless RPC worker; answer it as cancelled at once.
+    if (args.includes("--mode") && args[args.indexOf("--mode") + 1] === "rpc") {
+      const dialogs = new RpcDialogCanceller(
+        (line) => { try { child.stdin?.write(line); } catch { /* the worker is exiting */ } },
+        (d) => note(`answered a ${d.method} dialog as cancelled (no person at a headless worker)${d.title ? `: ${d.title}` : ""}`),
+      );
+      child.stdout?.on("data", (chunk: Buffer) => dialogs.write(chunk));
+    }
     child.stderr?.on("data", errSink);
     child.stdout?.on("error", () => {});
     child.stderr?.on("error", () => {});

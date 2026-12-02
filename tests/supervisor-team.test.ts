@@ -88,6 +88,36 @@ describe("supervisor teams (v4-11)", () => {
     }
   });
 
+  // #288: `<roster>/worktrees/<member>` is the natural layout for a second writer. A git worktree has
+  // its own files, index and HEAD, so nesting its path inside the front door's `.` is not a conflict.
+  it("accepts a headless writer in a git worktree nested under the front door's terminal (#288)", () => {
+    const { home, roster } = setup();
+    const spec = nestedTerminals(roster);
+    const sup = supervisor(home);
+    const [orch, dev] = spec.members;
+    const writer = { ...dev!, mode: "headless" as const, access: "write" as const };
+    // A plain nested directory still overlaps, and the refusal names the command that fixes it.
+    expect(() => sup.commitRosterWriteScopes(roster, { ...spec, members: [orch!, writer] }))
+      .toThrow(/overlap a terminal directory reserved by orch.*git worktree add worktrees\/dev/);
+    // A worktree marks itself with a `.git` file; a clone with a `.git` directory.
+    writeFileSync(join(roster, "worktrees/dev/.git"), "gitdir: /elsewhere/.git/worktrees/dev\n");
+    sup.commitRosterWriteScopes(roster, { ...spec, members: [orch!, writer] });
+    // Real overlaps are still refused: a second writer in the same worktree, or nested inside it.
+    mkdirSync(join(roster, "worktrees/dev/sub"), { recursive: true });
+    const again = { ...writer, name: "dev2" };
+    expect(() => sup.commitRosterWriteScopes(roster, { ...spec, members: [orch!, writer, again] })).toThrow(/overlap/);
+    expect(() => sup.commitRosterWriteScopes(roster, { ...spec, members: [orch!, writer, { ...again, dir: "worktrees/dev/sub" }] })).toThrow(/overlap/);
+  });
+
+  it("tells a write observer in the team directory where its notes can go instead (v4-26, #290)", () => {
+    const { home, roster } = setup();
+    const spec = nestedTerminals(roster);
+    const sup = supervisor(home);
+    const obs = { ...spec.members[1]!, name: "obs", mode: "headless" as const, observer: true, access: "write" as const, dir: "." };
+    expect(() => sup.commitRosterWriteScopes(roster, { ...spec, members: [spec.members[0]!, obs] }))
+      .toThrow(/an observer that records needs a directory of its own: for example dir: \.\.\/repo-notes, then cafe team trust-path \. obs \.\.\/repo-notes/);
+  });
+
   it("continues reserving nested terminal directories against other rosters", () => {
     const { home, roster } = setup();
     const spec = nestedTerminals(roster);

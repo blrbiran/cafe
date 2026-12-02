@@ -280,8 +280,11 @@ export function describeRosterChange(update: TeamRosterUpdate): string {
  * It is deliberately short: it is injected once per process, and the roster is repeated only as
  * a compact list.
  */
-export function renderTeamPlaybook(input: { team: string; channel: string; self: TeamRosterEntry; orchestrator: string; roster: TeamRosterEntry[]; fullTextAvailable?: boolean }): string {
+export function renderTeamPlaybook(input: { team: string; channel: string; self: TeamRosterEntry; orchestrator: string; roster: TeamRosterEntry[]; fullTextAvailable?: boolean; runtime?: string }): string {
   const { team, channel, self, orchestrator, roster } = input;
+  // v4-26 (#290): codex/claude run in a sandbox confined to `dir`; pi/omp tools act as the user.
+  const confined = input.runtime === "codex" || input.runtime === "claude";
+  const observers = roster.filter((m) => m.observer && m.name !== self.name).map((m) => m.name);
   // v4-24 (#282): a read-only headless member has no shell; never ask it to run a command.
   const readOnly = self.access === "read-only";
   const who = `You are ${self.name}${self.duty ? ` (${self.duty})` : ""} in team "${team}", channel #${channel}. The team's orchestrator (front door) is ${orchestrator}.`;
@@ -330,6 +333,11 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       // r48: told by the monitor that a person's request had failed, the front door resent it on its
       // own (twice): duplicate work nobody asked for, and with a writer it could duplicate a commit.
       "- A failed request you did not receive is the asker's: do not resend or redo it. Reply with what failed and how the asker can retry; act only if the asker asks you to.",
+      // v4-26 (#289): an observer follows digests and is not woken by ordinary activity; a "watch" is
+      // only as good as the question asked at the end. Never claim a watch nobody answered for.
+      ...(observers.length
+        ? [`- Observers (${observers.join(", ")}) follow the channel through digests; they are not woken by ordinary work. In any run where you assigned work to a member, ask each observer with to: "<observer>" what anomalies it saw, after your members replied and before your final report, and quote the answer. If an observer does not answer, say "the observer did not answer"; never say it watched or found nothing unless it answered that question.`]
+        : []),
     );
   } else if (self.observer) {
     // #123/#127: an observer is not a worker. Saying "do the work" made mon take Orders, run work
@@ -337,6 +345,9 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
     lines.push(
       "Your job as an observer:",
       "- Normal routing excludes you. Acknowledge and reply to directly addressed Orders. Do not act on Orders you only saw in a digest.",
+      // v4-26 (#289): say what a watch really is; an ack is not continuous watching.
+      "- When asked to watch: reply that you follow the channel through digests, that you are woken only for failed Orders and members waiting for input, and that you will say what you saw when asked. Do not promise continuous watching.",
+      "- When asked what you saw: answer from the digests you received, say the time span they cover (you only have digests since you started), and name the Thread of each anomaly.",
       ...(readOnly
         ? ["- You learn what happens from one channel digest each interval. You cannot run commands: the digest is your view of the channel; ask the orchestrator when you need a Thread's detail."]
         : [
@@ -350,9 +361,16 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       ...(self.access === "write"
         ? [
           "- Record each confirmed anomaly in the issue ledger named in your description: add or update one entry with the evidence (command, raw output, ids). Do not edit code or anything else, and never rewrite another person's entry.",
+          confined
+            ? "- Your tools are confined to your directory; the ledger must be inside it."
+            : "- Your tools are not confined to your directory; only write the ledger named in your description.",
           `- Then tell the orchestrator in one line with to: \"${orchestrator}\" which entry you wrote; do not take over the fix.`,
         ]
-        : [`- Report an anomaly to the orchestrator with to: \"${orchestrator}\" in one short message; do not take over the fix.`]),
+        : [
+          `- Report an anomaly to the orchestrator with to: \"${orchestrator}\" in one short message; do not take over the fix.`,
+          // v4-26 (#290): a description may promise a record a read-only observer cannot write.
+          "- If your description asks you to record something, you cannot write files: send the orchestrator the exact entry to record.",
+        ]),
       readOnly ? "- Base a conclusion on what you actually read; one sample is not a pattern." : "- Base a conclusion on what you actually ran or read; one sample is not a pattern.",
     );
   } else {
@@ -362,6 +380,9 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
         ? "- Do the work in this Order, then reply to it. Keep the reply short: what you found, where, what is blocked."
         : "- Do the work in this Order, then reply to it. Keep the reply short: what changed, where, what is blocked.",
       "- Need a decision or a clarification? Escalate to the asker with escalate: true; do not ask the whole team.",
+      // #293: a dialog tool waits on this session's terminal, where nobody may be (headless: never);
+      // the Order then looks busy forever. The asker only sees what goes through cafe.
+      "- Never ask through an interactive dialog tool (such as ask_user_question): nobody may be at this terminal, and the asker cannot see it. Use escalate: true instead.",
       "- Status reports go to the orchestrator with to: \"<orchestrator>\", not to everyone.",
       // #127: a boundary, so a member does not wander outside its Order.
       "- Do only what this Order asks. If you notice something else, say so in the reply instead of fixing it.",
@@ -379,6 +400,9 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
           "- If you changed files in a git repository, name the branch and the commit in your reply; do not merge unless the Order asks for it.",
           // r48: "tests pass" must be checkable by the next reader, not taken on someone's word.
           "- When you say tests pass, paste the command and the last lines of its raw output.",
+          // #285: tests read the working tree, not the commit. A dirty tree made a commit look green
+          // that failed on a clean checkout (it imported a symbol only the uncommitted diff had).
+          "- When you commit and report tests, run them on the tree you committed: if git status shows other uncommitted changes, test the commit in a clean checkout (git worktree add --detach <tmp> <commit>) and say so. If you only tested a dirty tree, write \"not verified on a clean tree\" instead of \"tests pass\".",
           // r48 (owner chose option b): the reviewer runs the tests itself on the exact commit, in its
           // own directory. v4-24: only a member that can run commands is told so.
           "- When you review a change, check out the exact commit in your own directory (git checkout --detach <commit>) and run its tests yourself. Do not commit in a review; report findings. If you cannot run them, say so plainly.",
@@ -466,6 +490,27 @@ export function channelsOf(a: { channels?: string[] }): string[] {
   return a.channels?.length ? a.channels : [DEFAULT_CHANNEL];
 }
 
+/**
+ * v4-25 (#293): the session itself reported that it is waiting at a dialog for the person at its
+ * terminal. Recorded from the runtime's own event, never inferred from silence. `threadId`/`orderId`
+ * are set only when the dialog opened inside that Order's run. `title` is untrusted model text,
+ * clipped by the reporter; views quote it.
+ */
+export const WaitingFor = z.object({
+  kind: z.enum(["select", "confirm", "input", "editor", "custom"]),
+  // Untrusted model text shown in terminals and prompts: control characters (ESC/OSC, C1) removed.
+  title: z.string().max(120).transform((t) => t.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")).optional(),
+  since: z.number(),
+  threadId: z.string().optional(),
+  orderId: z.string().optional(),
+});
+export type WaitingFor = z.infer<typeof WaitingFor>;
+
+/** v4-25: one plain-language line for an Agent waiting at a dialog. */
+export function waitingText(name: string, w: Pick<WaitingFor, "title" | "since">): string {
+  return `${name} is waiting for an answer in its terminal${w.title ? `: "${w.title}"` : ""} (since ${new Date(w.since).toLocaleTimeString()})`;
+}
+
 /** A Registry entry. */
 export const AgentRecord = AgentIdentity.extend({
   agentId: z.string(),
@@ -488,6 +533,8 @@ export const AgentRecord = AgentIdentity.extend({
   memberDirMismatch: z.boolean().optional(),
   /** #130: the Orders this Agent is working on right now, newest last (an Agent may hold several). */
   activeOrders: z.array(z.object({ threadId: z.string(), orderId: z.string() })).optional(),
+  /** v4-25: the session reported a dialog waiting for the person at its terminal. */
+  waitingFor: WaitingFor.optional(),
 });
 export type AgentRecord = z.infer<typeof AgentRecord>;
 
@@ -819,6 +866,22 @@ export function subthreadReplyNote(reply: { text: string; truncated?: true; leng
 export type ThreadEventBody = z.infer<typeof ThreadEvent>;
 
 /** The result presented to callers. Audit-only replies stay in the journal. */
+/**
+ * #294: replies and result reports that arrived after their Order was cancelled. The daemon still
+ * records a late final reply (the member's work is not thrown away), but nobody is waiting for it
+ * any more; views mark these so a cancelled task does not read as answered. Derived, never stored.
+ */
+export function afterCancelEventIds(events: readonly ThreadEnvelope[]): Set<string> {
+  const cancelled = new Set<string>();
+  const late = new Set<string>();
+  for (const env of events) {
+    const ev = env.event;
+    if (ev.type === "order.closed" && ev.status === "cancelled") cancelled.add(env.orderId);
+    else if ((ev.type === "order.replied" || ev.type === "order.reported" || ev.type === "order.final-accepted") && cancelled.has(env.orderId)) late.add(env.eventId);
+  }
+  return late;
+}
+
 export function orderReplyView(event: ThreadEventBody): Extract<ThreadEventBody, { type: "order.replied" }> | undefined {
   if (event.type === "order.replied") return event.auditOnly || event.awaitingOwner ? undefined : event;
   if (event.type === "order.final-accepted") return { type: "order.replied", agentId: event.agentId, assignmentId: event.assignmentId, final: true, text: event.text, attachments: event.attachments };
@@ -919,6 +982,11 @@ export const ThreadMeta = z.object({
     question: z.string(),
     acknowledged: z.boolean().optional(),
     state: z.enum(["awaiting", "accepted", "expired"]).optional(),
+    /**
+     * #294: why an `expired` clarification cannot be answered. `parent_cancelled` is final (the
+     * task it belongs to was cancelled); `asker_offline` (or absent) clears when the asker returns.
+     */
+    expiredReason: z.enum(["asker_offline", "parent_cancelled"]).optional(),
   }).optional(),
   from: Party,
   /** Provenance of the first question; absent on older Threads. */
@@ -992,6 +1060,22 @@ export const ThreadMeta = z.object({
   orderHost: z.string().optional(),
   /** Latest parent Order with a persisted result report; used to project task state. */
   reportedOrderId: z.string().optional(),
+  /**
+   * #292: the latest result report (`order.reported`), kept apart from `replies` (progress and
+   * answers): a front door's real conclusion is the report, not its last interim reply. `orderId`
+   * names the Order it reports on; list views clip `text` and set `truncated` with the full `length`.
+   */
+  finalReport: z.object({
+    orderId: z.string(),
+    agentId: z.string(),
+    address: z.string().optional(),
+    text: z.string(),
+    at: z.number(),
+    truncated: z.boolean().optional(),
+    length: z.number().optional(),
+    /** #294: the report arrived after its Order was cancelled; it is kept but not the conclusion. */
+    afterCancel: z.boolean().optional(),
+  }).optional(),
   /** #237: when the latest Order's last final reply was written; a reply after all child work counts as a report. */
   finalReplyAt: z.number().optional(),
   /** Derived task lifecycle, kept separate from this Thread's Order status. */
@@ -1086,9 +1170,13 @@ export const ChannelDigest = z.object({
       /** #123: the latest reply, so an observer can tell a real answer from a silent close. */
       lastReplier: z.string().optional(),
       lastReplyAt: z.number().optional(),
-      /** Clipped to 200 chars; null means the reply was longer. */
+      /**
+       * A preview: a reply over 400 chars keeps its first 120 and last 280 chars joined by " … "
+       * (v4-26; before, the first 200). `lastReplyTruncated` marks a preview, `lastReplyLength` the whole.
+       */
       lastReplyText: z.string().optional(),
       lastReplyTruncated: z.boolean().optional(),
+      lastReplyLength: z.number().int().optional(),
     }),
   ),
   omitted: z.number().int().default(0),
@@ -1106,6 +1194,11 @@ export const ChannelDigest = z.object({
     closedAt: z.number(),
   })).optional(),
   partial: z.boolean().optional(),
+  /**
+   * v4-25: Agents in this channel waiting at a dialog right now, read from the Registry when the
+   * digest is built. Independent of the Thread cursor (#261): a dialog is not Thread content.
+   */
+  waiting: z.array(WaitingFor.extend({ agentId: z.string(), address: z.string() })).optional(),
 });
 export type ChannelDigest = z.infer<typeof ChannelDigest>;
 

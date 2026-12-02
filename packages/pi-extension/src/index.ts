@@ -4,12 +4,12 @@ import { basename, dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { compactHistoryText, DEFAULT_PORT, describeRosterChange, orderReplyView, type AgentRecord, type Attachment, type ChannelDigest, type Order, type ThreadEnvelope } from "@cafe/protocol";
+import { compactHistoryText, DEFAULT_PORT, describeRosterChange, orderReplyView, waitingText, type AgentRecord, type Attachment, type ChannelDigest, type Order, type ThreadEnvelope, type WaitingFor } from "@cafe/protocol";
 import { loadAgentIdentity, loadTeamMember, managedAgentResumeStore, readCafeFile } from "@cafe/protocol/cafe-file";
 import { discoverRoster } from "./roster.ts";
 import { objectParams, paramKeys, strictTool, strictToolProblem } from "./params.ts";
+import { textRows } from "./rows.ts";
 import { CafeClient, keepAlive, type OrderHandle } from "@cafe/protocol/client";
 
 const STATUS_KEY = "cafe";
@@ -322,8 +322,15 @@ export default function cafe(pi: ExtensionAPI) {
   };
   const toolProblem = () => strictToolProblem(cafeTools);
   /** Received Orders waiting their turn; acked and heartbeating from arrival. */
-  const queue: Array<{ handle: OrderHandle; stopHeartbeat: () => void }> = [];
+  const queue: Array<{ handle: OrderHandle; stopHeartbeat: () => void; arrivedAt: number }> = [];
   let current: Working | undefined;
+  /**
+   * v4-25 (#293): the session is waiting at a dialog for the person at this terminal, as pi itself
+   * reported it (`ui_prompt_start`/`ui_prompt_end`). Never inferred. While set the session is not
+   * idle, and an Order that cannot start is declined after `injectTimeoutMs` instead of waiting.
+   */
+  let dialog: WaitingFor | undefined;
+  let dialogTimer: ReturnType<typeof setTimeout> | undefined;
   let draining = false;
   /**
    * #120/#197 rev.4: the parent binding of every linked child this session delegated. It lets the
@@ -389,11 +396,15 @@ export default function cafe(pi: ExtensionAPI) {
   const observationInterval = 60_000;
   const failedOrders = new Map<string, Pick<ChannelDigest["threads"][number], "threadId" | "summary">>();
   const observedOrders = new Set<string>();
+  /** v4-25: members waiting at a dialog that the observer has not been woken for, by `agentId:since`. */
+  const waitingMembers = new Map<string, NonNullable<ChannelDigest["waiting"]>[number]>();
+  const observedWaits = new Set<string>();
+  const waitingChannel = new Map<string, string>();
   let lastObservation = -Infinity;
   let observationTimer: ReturnType<typeof setTimeout> | undefined;
 
   function observeFailures(): void {
-    if (!client?.record?.observer || !failedOrders.size || current || queue.length || !isIdle()) return;
+    if (!client?.record?.observer || (!failedOrders.size && !waitingMembers.size) || current || queue.length || !isIdle()) return;
     clearTimeout(observationTimer);
     observationTimer = undefined;
     const wait = lastObservation + observationInterval - Date.now();
@@ -402,17 +413,27 @@ export default function cafe(pi: ExtensionAPI) {
       return;
     }
     const failures = [...failedOrders.entries()];
+    const waits = [...waitingMembers.entries()];
     const lines = failures.map(([orderId, t]) => `- Order ${orderId} in Thread ${t.threadId}: ${t.summary.slice(0, 120)}`);
+    const waitLines = waits.map(([, w]) => `- ${waitingText(w.address, w)}${w.threadId ? ` (Thread ${w.threadId})` : ""}`);
     pi.sendMessage({
       customType: "cafe-observation",
-      content: `Review these failed Cafe Orders. Summarize what needs attention. Open a Thread for more context before drawing conclusions.\n${lines.join("\n")}`,
+      content: [
+        ...(failures.length ? [`Review these failed Cafe Orders. Summarize what needs attention. Open a Thread for more context before drawing conclusions.`, ...lines] : []),
+        // v4-25: a member stuck at a dialog only a person at its terminal can answer.
+        ...(waits.length ? [`These members are waiting for a person to answer a dialog in their terminal; report it to the orchestrator (they take no new work until someone answers there).`, ...waitLines] : []),
+      ].join("\n"),
       display: true,
-      details: { orders: failures.map(([orderId]) => orderId) },
+      details: { orders: failures.map(([orderId]) => orderId), waiting: waits.map(([key]) => key) },
     }, { triggerTurn: true, deliverAs: "followUp" });
     lastObservation = Date.now();
     failedOrders.clear();
+    waitingMembers.clear();
+    waitingChannel.clear();
     for (const [id] of failures) observedOrders.add(id);
+    for (const [key] of waits) observedWaits.add(key);
     while (observedOrders.size > 512) observedOrders.delete(observedOrders.values().next().value!);
+    while (observedWaits.size > 512) observedWaits.delete(observedWaits.values().next().value!);
   }
 
   const addrOf = (id: string) => registry.find((r) => r.agentId === id)?.address ?? id;
@@ -425,6 +446,8 @@ export default function cafe(pi: ExtensionAPI) {
     }
   };
   const isIdle = () => {
+    // v4-25: a dialog opened while pi had no run (a slash command) still holds the session.
+    if (dialog) return false;
     try {
       return ctxRef?.isIdle() ?? true;
     } catch {
@@ -502,6 +525,15 @@ export default function cafe(pi: ExtensionAPI) {
       if (reply?.text && reply.final) del.lastReply = reply.text;
       if (env.event.type === "order.declined") del.lastDecline = env.event.reason;
       if (env.event.type === "order.closed") {
+        // #286: a `delegate + wait` call is waiting on this close. Settle it here: the tool result
+        // carries the answer and the parent IDs, so this close needs no wake of its own (#260).
+        const waiter = asked.get(env.threadId);
+        if (waiter?.onEvent && waiter.orderId === env.orderId) {
+          lastDelegationWake = env.threadId;
+          del.wokeAt = Date.now();
+          waiter.onEvent(env);
+          return;
+        }
         delegations.delete(env.threadId);
         if (lastDelegationWake !== env.threadId) {
           lastDelegationWake = env.threadId;
@@ -627,7 +659,11 @@ export default function cafe(pi: ExtensionAPI) {
     if (!isIdle()) {
       // #257: never return silently while an Order waits. Say why it is waiting so a stuck session
       // is visible in the status line, not only in a watchdog decline minutes later.
-      if (queue.length) setUiStatus(`☕ cafe: ${queue.length} Order(s) waiting (agent busy)`);
+      if (queue.length) {
+        setUiStatus(`☕ cafe: ${queue.length} Order(s) waiting (agent busy)`);
+        // #293 (r76): an Order is held but the session cannot take it; never look idle meanwhile.
+        void client.setStatus("busy").catch(() => {});
+      }
       return;
     }
     const next = queue.shift();
@@ -688,6 +724,40 @@ export default function cafe(pi: ExtensionAPI) {
       w.watchdog = setTimeout(check, waited >= ms ? Math.max(250, ms / 4) : ms - waited);
     };
     w.watchdog = setTimeout(check, ms);
+  }
+
+  /**
+   * v4-25: while a dialog waits for the person at this terminal, an Order that has not started is
+   * declined as unavailable once it has waited `injectTimeoutMs` (counted from the later of its
+   * arrival and the dialog's start), so the asker hears back in minutes, not at a deadline. The
+   * Order whose own run opened the dialog has started; only its hard deadline bounds it.
+   */
+  function checkDialog(): void {
+    clearTimeout(dialogTimer);
+    dialogTimer = undefined;
+    const open = dialog;
+    if (!open) return;
+    const ms = injectTimeoutMs();
+    const now = Date.now();
+    const reason = waitingText(client?.record?.name ?? "this member", open).replace(/ \(since [^)]*\)$/, "");
+    let next = Infinity;
+    for (const q of [...queue]) {
+      const due = Math.max(q.arrivedAt, open.since) + ms;
+      if (due > now) { next = Math.min(next, due); continue; }
+      queue.splice(queue.indexOf(q), 1);
+      q.stopHeartbeat();
+      void persist(() => q.handle.decline(reason, { unavailable: true }), 3).catch(() => {});
+    }
+    const w = current;
+    if (w && !w.seen) {
+      const due = Math.max(w.startedAt ?? open.since, open.since) + ms;
+      if (due > now) next = Math.min(next, due);
+      else {
+        release(w);
+        void persist(() => w.handle.decline(reason, { unavailable: true }), 3).catch(() => {});
+      }
+    }
+    if (next < Infinity) dialogTimer = setTimeout(checkDialog, Math.max(50, next - now));
   }
 
   function onCancelled(x: { orderId: string; threadId: string; by: string }): void {
@@ -779,17 +849,18 @@ export default function cafe(pi: ExtensionAPI) {
         // Ack on receipt (delivery confirmation) and heartbeat while queued, so an Order
         // waiting behind long work is not failed by the daemon's ack/heartbeat timers.
         void persist(() => h.ack(), 3).catch(() => {});
-        queue.push({ handle: h, stopHeartbeat: keepAlive(h, heartbeatMs()) });
+        queue.push({ handle: h, stopHeartbeat: keepAlive(h, heartbeatMs()), arrivedAt: Date.now() });
+        if (dialog) checkDialog();
         void drain();
       });
       c.onThreadEvent(onThreadEvent);
       c.onDigest((d: ChannelDigest) => {
         // An observation can be displayed without queuing an extra model turn.
-        const lines = d.threads.map((t) => `- ${t.status} ${t.summary.slice(0, 120)} (${t.replies} replies, ${t.declined} declined)${t.closedAt ? " closed" : ""}${t.lastReplier ? `\n    last from ${t.lastReplier}${t.lastReplyAt ? ` at ${new Date(t.lastReplyAt).toISOString()}` : ""}: ${t.lastReplyText ?? ""}${t.lastReplyTruncated ? "…" : ""}` : ""}`);
+        const lines = d.threads.map((t) => `- ${t.status} ${t.summary.slice(0, 120)} (${t.replies} replies, ${t.declined} declined)${t.closedAt ? " closed" : ""}${t.lastReplier ? `\n    last from ${t.lastReplier}${t.lastReplyAt ? ` at ${new Date(t.lastReplyAt).toISOString()}` : ""}: ${t.lastReplyText ?? ""}${t.lastReplyTruncated ? (t.lastReplyLength ? ` (${t.lastReplyLength} chars; start and end shown)` : "…") : ""}` : ""}`);
         pi.sendMessage(
           {
             customType: "cafe-digest",
-            content: `☕ cafe channel #${d.channel} digest${d.partial ? " (partial: root offline)" : ""}: ${d.threads.length} changed Thread(s)${d.omitted ? `, ${d.omitted} more follow in the next digest` : ""}\n${lines.join("\n")}\nThis is an observation, not an Order. To act, call cafe_ask with a fresh question.`,
+            content: `☕ cafe channel #${d.channel} digest${d.partial ? " (partial: root offline)" : ""}: ${d.threads.length} changed Thread(s)${d.omitted ? `, ${d.omitted} more follow in the next digest` : ""}\n${lines.join("\n")}${(d.waiting ?? []).map((w) => `\n- waiting for input: ${waitingText(w.address, w)}`).join("")}\nThis is an observation, not an Order. To act, call cafe_ask with a fresh question.`,
             display: true,
             details: { digest: d },
           },
@@ -802,6 +873,18 @@ export default function cafe(pi: ExtensionAPI) {
           failedOrders.set(orderId, entry);
         }
         while (failedOrders.size > 64) failedOrders.delete(failedOrders.keys().next().value!);
+        // v4-25: one wake per dialog (agentId + since), however many digests still list it.
+        // A digest that carries the list is the current truth for its channel: a dialog answered
+        // before the observer was woken must not wake it.
+        if (d.waiting) {
+          const current = new Set(d.waiting.map((w) => `${w.agentId}:${w.since}`));
+          for (const key of [...waitingMembers.keys()]) if (waitingChannel.get(key) === d.channel && !current.has(key)) { waitingMembers.delete(key); waitingChannel.delete(key); }
+        }
+        for (const w of d.waiting ?? []) {
+          const key = `${w.agentId}:${w.since}`;
+          if (!observedWaits.has(key)) { waitingMembers.set(key, w); waitingChannel.set(key, d.channel); }
+        }
+        while (waitingMembers.size > 64) waitingMembers.delete(waitingMembers.keys().next().value!);
         observeFailures();
       });
       c.onTeamContext((tc) => {
@@ -892,6 +975,13 @@ export default function cafe(pi: ExtensionAPI) {
     clearTimeout(observationTimer);
     observationTimer = undefined;
     failedOrders.clear();
+    // v4-25: a lost ui_prompt_end must not leave the next session "not idle" forever.
+    dialog = undefined;
+    clearTimeout(dialogTimer);
+    dialogTimer = undefined;
+    waitingMembers.clear();
+    waitingChannel.clear();
+    observedWaits.clear();
     observedOrders.clear();
     lastObservation = -Infinity;
     if (current) {
@@ -940,11 +1030,37 @@ export default function cafe(pi: ExtensionAPI) {
     ctxRef = ctx;
     if (current?.seen) await finish(aborted);
     if (queue.length) await drain();
-    else if (client && !current) {
+    else if (client && !current && !dialog) {
       void client.setStatus("idle").catch(() => {});
       observeFailures();
     }
   }
+
+  // v4-25 (#293): pi reports its own dialogs. Only a terminal session has a person to answer them;
+  // headless dialogs are answered as cancelled at once by the supervisor and must cost no traffic.
+  // omp 19.4 has no such events (r52 probe); do not register names it does not know.
+  if (!isOmp()) pi.on("ui_prompt_start", async (event, ctx) => {
+    ctxRef = ctx;
+    if (!ctx.hasUI || ctx.mode !== "tui") return;
+    const w = current?.seen ? current : undefined;
+    const title = event.title?.replace(/\s+/g, " ").trim().slice(0, 120);
+    dialog = {
+      kind: event.kind, since: Date.now(), ...(title ? { title } : {}),
+      ...(w ? { threadId: w.handle.order.threadId, orderId: w.handle.order.orderId } : {}),
+    };
+    void client?.setWaitingFor(dialog).catch(() => {});
+    if (client && !current) void client.setStatus("busy").catch(() => {});
+    checkDialog();
+  });
+  if (!isOmp()) pi.on("ui_prompt_end", async (_event, ctx) => {
+    ctxRef = ctx;
+    if (!dialog) return;
+    dialog = undefined;
+    clearTimeout(dialogTimer);
+    dialogTimer = undefined;
+    await client?.setWaitingFor(undefined).catch(() => {});
+    await drain();
+  });
 
   if (isOmp()) {
     // oh-my-pi has no agent_settled: a run is over at the agent_end that will not continue.
@@ -985,14 +1101,14 @@ export default function cafe(pi: ExtensionAPI) {
     const kind = order && order.turn > 1 ? `Follow-up (turn ${order.turn})` : "Order";
     const head = theme.fg("accent", `☕ ${kind} from ${order?.from.address ?? "?"}`);
     const body = order?.body ?? (typeof message.content === "string" ? message.content : "");
-    return new Text(`${head}\n${options.expanded ? body : body.split("\n").slice(0, 6).join("\n")}`, 1, 0);
+    return textRows(`${head}\n${options.expanded ? body : body.split("\n").slice(0, 6).join("\n")}`, 1);
   });
   pi.registerMessageRenderer("cafe-reply", (message, _options, theme) => {
     // v4-21: the person reads the whole text; the model's copy (`content`) may be clipped.
     const fullText = (message as { details?: { fullText?: unknown } }).details?.fullText;
     const content = typeof fullText === "string" ? fullText : typeof message.content === "string" ? message.content : "";
     const [first = "", ...rest] = content.split("\n");
-    return new Text(`${theme.fg("accent", first)}${rest.length ? `\n${rest.join("\n")}` : ""}`, 1, 0);
+    return textRows(`${theme.fg("accent", first)}${rest.length ? `\n${rest.join("\n")}` : ""}`, 1);
   });
 
   // ---------------------------------------------------------------------------
@@ -1216,8 +1332,16 @@ export default function cafe(pi: ExtensionAPI) {
       const replies: string[] = [];
       let threadId = "";
       let orderId = "";
+      const delegated = params.delegate && parentThreadId && parentOrderId ? { parentThreadId, parentOrderId } : undefined;
       const closed = new Promise<string>((resolve, reject) => {
         const onAbort = () => {
+          // #286/#120: stopping a delegated wait only stops waiting. The child is work handed to
+          // someone else, not this question; its close still wakes this session once.
+          if (delegated) {
+            asked.delete(threadId);
+            reject(new Error(`Stopped waiting; the delegated work continues. Its result will arrive as a cafe-reply message when it finishes (cafe thread ${threadId}).`));
+            return;
+          }
           if (threadId) void c.cancel(threadId).catch(() => {});
           reject(new Error("aborted"));
         };
@@ -1242,7 +1366,9 @@ export default function cafe(pi: ExtensionAPI) {
       return text(
         [
           ...warnings,
-          `Order ${orderId} (threadId ${threadId}) ${status}.\n\n${clipForContext(replies.join("\n\n"), CONTEXT_BUDGET.waitTotal, resultPointer(threadId, orderId)) || "(no replies)"}\n\nTo follow up with whoever answered, call cafe_ask with threadId "${threadId}".`,
+          `Order ${orderId} (threadId ${threadId}) ${status}.\n\n${clipForContext(replies.join("\n\n"), CONTEXT_BUDGET.waitTotal, resultPointer(threadId, orderId)) || "(no replies)"}\n\n${delegated
+            ? `Parent Thread ${delegated.parentThreadId} · parent Order ${delegated.parentOrderId}. When the work is complete, report it with cafe_reply({ finalResult: true, text }). To run another step first, call cafe_ask({ delegate: true, to, body, parentThreadId: "${delegated.parentThreadId}", parentOrderId: "${delegated.parentOrderId}" }).`
+            : `To follow up with whoever answered, call cafe_ask with threadId "${threadId}".`}`,
         ].join("\n\n"),
       );
     },

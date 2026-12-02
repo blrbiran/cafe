@@ -33,13 +33,14 @@ function fakePi() {
     },
   };
   let idle = true;
+  let mode = "rpc";
   const statuses: Array<string | undefined> = [];
   const notices: string[] = [];
   let aborts = 0;
   const ctx = (cwd: string) => ({
     cwd,
     hasUI: true,
-    mode: "rpc",
+    mode,
     isIdle: () => idle,
     abort: () => void aborts++,
     ui: { setStatus: (_k: string, t: string | undefined) => statuses.push(t), confirm: async () => true, notify: (m: string) => void notices.push(m) },
@@ -53,6 +54,7 @@ function fakePi() {
     notices,
     aborts: () => aborts,
     setIdle: (v: boolean) => (idle = v),
+    setMode: (v: string) => (mode = v),
     async fire(event: string, payload: any, cwd: string) {
       let last: unknown;
       for (const h of handlers.get(event) ?? []) last = await h(payload, ctx(cwd));
@@ -289,7 +291,8 @@ describe("pi extension", () => {
     process.env.CAFE_TEAM_MEMBER = "widgets";
     const { pi, c, root } = await setup(30);
     const worker = await barista(root.addr, identity("worker"), async (h) => {
-      await h.reply(`the answer ${"x".repeat(300)}`);
+      // r73 (#289): the only process failure sat near the end of a long reply.
+      await h.reply(`the answer ${"x".repeat(1985)}bash: NODE_TOO_OLD ${"y".repeat(180)}`);
     });
     cleanup.push(() => worker.client.close());
     await waitFor(() => root.daemon.registry.all().some((r) => r.name === "worker"));
@@ -299,10 +302,15 @@ describe("pi extension", () => {
     expect(entry).toBeTruthy();
     expect(entry.lastReplier).toBe(worker.rec.agentId);
     expect(typeof entry.lastReplyAt).toBe("number");
-    // Clipped to 200 chars but flagged, so the observer knows to pull the full Thread.
+    // v4-26: a preview keeps both ends (read from the journal, not the 600-char meta copy), flagged
+    // with the full length so the observer knows there is more.
     expect(entry.lastReplyText.startsWith("the answer x")).toBe(true);
-    expect(entry.lastReplyText.length).toBe(200);
+    expect(entry.lastReplyText).toContain("NODE_TOO_OLD");
+    expect(entry.lastReplyText.length).toBeLessThanOrEqual(403);
     expect(entry.lastReplyTruncated).toBe(true);
+    expect(entry.lastReplyLength).toBe(11 + 1985 + 19 + 180);
+    const shown = pi.sent.find((s) => s.message.customType === "cafe-digest" && s.message.content.includes("NODE_TOO_OLD"))!;
+    expect(shown.message.content).toContain("chars; start and end shown");
   });
 
   it("observes failures omitted from the visible digest while busy", async () => {
@@ -969,6 +977,64 @@ describe("delegation continuation (#120/#197 rev.4)", () => {
     expect(text).toContain(`parent Order ${parent.orderId}`);
   }, 30_000);
 
+  // #286: the delegation branch used to consume the child's close before the waiter saw it, so
+  // `delegate + wait` never returned although the child was done.
+  it("returns a delegated wait with the child's answer and the parent IDs, without a second wake", async () => {
+    const { pi, c, root } = await setup();
+    const worker = await barista(root.addr, identity("worker", { description: "works" }), async (h) => {
+      await h.ack();
+      await h.reply("CHILD-ANSWER: branch dev at c727a30");
+    });
+    cleanup.push(() => worker.client.close());
+    const parent = await c.ask({ body: "find out the branch", to: "widgets", deadlineMs: 60_000 });
+    await waitFor(() => orders(pi).length === 1);
+    const started = Date.now();
+    const result = await pi.tools.get("cafe_ask").execute("dw", { body: "which branch?", to: "worker", delegate: true, wait: true });
+    expect(Date.now() - started).toBeLessThan(5_000);
+    const text = String(result.content[0].text);
+    expect(text).toContain("CHILD-ANSWER");
+    expect(text).toMatch(/ done\./);
+    expect(text).toContain(`parentThreadId: "${parent.threadId}"`);
+    expect(text).toContain(`parentOrderId: "${parent.orderId}"`);
+    await new Promise((r) => setTimeout(r, 600));
+    // The answer came back in the tool result; no extra model turn for the same close (#260).
+    expect(pi.sent.filter((s) => s.message.customType === "cafe-reply" && s.options?.triggerTurn === true)).toHaveLength(0);
+  }, 30_000);
+
+  it("stops a delegated wait on abort without cancelling the child, and still wakes once when it finishes", async () => {
+    const { pi, c, root } = await setup();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const worker = await barista(root.addr, identity("worker", { description: "works" }), async (h) => {
+      await h.ack();
+      await gate;
+      await h.reply("CHILD-LATE: finished after the wait stopped");
+    });
+    cleanup.push(() => worker.client.close());
+    const parent = await c.ask({ body: "build it", to: "widgets", deadlineMs: 60_000 });
+    await waitFor(() => orders(pi).length === 1);
+    const ac = new AbortController();
+    const pending = pi.tools.get("cafe_ask").execute("da", { body: "slow step", to: "worker", delegate: true, wait: true }, ac.signal);
+    let child = "";
+    await waitFor(async () => {
+      const page = await (await fetch(`http://${root.addr}/api/threads?parent=${parent.threadId}`)).json() as Array<{ threadId: string; status: string }>;
+      child = page.find((m) => m.status === "working")?.threadId ?? "";
+      return child !== "";
+    });
+    ac.abort();
+    await expect(pending).rejects.toThrow(/work continues/);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(root.daemon.thread(child)?.meta.status).not.toBe("cancelled");
+    release();
+    await untilClosed(c, child);
+    expect(root.daemon.thread(child)?.meta.status).toBe("done");
+    await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-reply" && String(s.message.content).includes(`Delegated child ${child}`)), 5000);
+    await new Promise((r) => setTimeout(r, 300));
+    const wakes = pi.sent.filter((s) => s.message.customType === "cafe-reply" && s.options?.triggerTurn === true);
+    expect(wakes).toHaveLength(1);
+    expect(String(wakes[0]!.message.content)).toContain("CHILD-LATE");
+  }, 30_000);
+
   it("injects a long delegated child's conclusion once, clipped for the model and whole for the person (v4-21)", async () => {
     const { pi, c, root } = await setup();
     const rootAddr = root.addr;
@@ -1151,4 +1217,56 @@ describe("finalResult on an Agent's Order (v4-22)", () => {
     const out = await pi.tools.get("cafe_reply").execute("f3", { finalResult: true, text: "status: feature done" });
     expect(String(out.content[0].text)).toMatch(/Final reply sent/);
   }, 30_000);
+});
+
+/** v4-25 (#293 b/c): pi's own dialog events make a TUI member say it is waiting for its person. */
+describe("a TUI member waiting at a dialog (v4-25)", () => {
+  it("reports the dialog, holds and then declines a new Order, and clears on answer", async () => {
+    process.env.CAFE_INJECT_TIMEOUT_MS = "300";
+    const { root, pi, c } = await setup();
+    pi.setMode("tui");
+    const me = () => root.daemon.registry.all().find((r) => r.address === "widgets#1@root");
+    // A slash command opened the dialog while pi had no run: the session is still not free.
+    await pi.fire("ui_prompt_start", { type: "ui_prompt_start", reason: "ui_prompt", kind: "select", title: "Pick A or B" }, dir);
+    await waitFor(() => me()?.waitingFor?.title === "Pick A or B");
+    expect(me()?.status).toBe("busy");
+    const a = await c.ask({ body: "do it", to: "widgets" });
+    const closed = await untilClosed(c, a.threadId);
+    expect(orders(pi)).toHaveLength(0);
+    const t = root.daemon.thread(a.threadId)!;
+    const declined = t.events.find((e) => e.event.type === "order.declined");
+    expect(declined?.event).toMatchObject({ reason: expect.stringContaining("waiting for an answer in its terminal: \"Pick A or B\"") });
+    expect(closed).toBeDefined();
+    await pi.fire("ui_prompt_end", { type: "ui_prompt_end", reason: "ui_prompt", kind: "select", title: "Pick A or B" }, dir);
+    await waitFor(() => me()?.waitingFor === undefined);
+    await waitFor(() => me()?.status === "idle");
+  });
+
+  it("wakes the observer once per dialog, however many digests list it", async () => {
+    writeFileSync(join(dir, ".cafe"), "name: demo\nteam:\n  members:\n    - { name: orch, duty: orchestrator }\n    - { name: widgets, observer: true }\n");
+    process.env.CAFE_TEAM_DIR = dir;
+    process.env.CAFE_TEAM_MEMBER = "widgets";
+    const { pi, root } = await setup(35);
+    const { CafeClient } = await import("@cafe/protocol/client");
+    const dev = new CafeClient({ daemon: root.addr });
+    cleanup.push(() => dev.close());
+    await dev.connect(identity("dev", { channels: ["demo"] }));
+    await dev.setWaitingFor({ kind: "select", title: "Pick A or B", since: 99 });
+    await waitFor(() => pi.sent.some((s) => s.options.triggerTurn && s.message.customType === "cafe-observation"), 5000);
+    const wake = pi.sent.find((s) => s.message.customType === "cafe-observation")!;
+    expect(wake.message.content).toContain('waiting for an answer in its terminal: "Pick A or B"');
+    // The same dialog listed again (e.g. alongside a Thread change) does not wake a second time.
+    await dev.setWaitingFor(undefined);
+    await dev.setWaitingFor({ kind: "select", title: "Pick A or B", since: 99 });
+    await new Promise((r) => setTimeout(r, 300));
+    await pi.fire("agent_settled", { type: "agent_settled", aborted: false }, dir);
+    expect(pi.sent.filter((s) => s.message.customType === "cafe-observation")).toHaveLength(1);
+  });
+
+  it("a dialog in a headless (rpc) session costs no status traffic", async () => {
+    const { root, pi } = await setup();
+    await pi.fire("ui_prompt_start", { type: "ui_prompt_start", reason: "ui_prompt", kind: "confirm", title: "x" }, dir);
+    await new Promise((r) => setTimeout(r, 200));
+    expect(root.daemon.registry.all().find((r) => r.address === "widgets#1@root")?.waitingFor).toBeUndefined();
+  });
 });
