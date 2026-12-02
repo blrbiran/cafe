@@ -969,6 +969,64 @@ describe("delegation continuation (#120/#197 rev.4)", () => {
     expect(text).toContain(`parent Order ${parent.orderId}`);
   }, 30_000);
 
+  // #286: the delegation branch used to consume the child's close before the waiter saw it, so
+  // `delegate + wait` never returned although the child was done.
+  it("returns a delegated wait with the child's answer and the parent IDs, without a second wake", async () => {
+    const { pi, c, root } = await setup();
+    const worker = await barista(root.addr, identity("worker", { description: "works" }), async (h) => {
+      await h.ack();
+      await h.reply("CHILD-ANSWER: branch dev at c727a30");
+    });
+    cleanup.push(() => worker.client.close());
+    const parent = await c.ask({ body: "find out the branch", to: "widgets", deadlineMs: 60_000 });
+    await waitFor(() => orders(pi).length === 1);
+    const started = Date.now();
+    const result = await pi.tools.get("cafe_ask").execute("dw", { body: "which branch?", to: "worker", delegate: true, wait: true });
+    expect(Date.now() - started).toBeLessThan(5_000);
+    const text = String(result.content[0].text);
+    expect(text).toContain("CHILD-ANSWER");
+    expect(text).toMatch(/ done\./);
+    expect(text).toContain(`parentThreadId: "${parent.threadId}"`);
+    expect(text).toContain(`parentOrderId: "${parent.orderId}"`);
+    await new Promise((r) => setTimeout(r, 600));
+    // The answer came back in the tool result; no extra model turn for the same close (#260).
+    expect(pi.sent.filter((s) => s.message.customType === "cafe-reply" && s.options?.triggerTurn === true)).toHaveLength(0);
+  }, 30_000);
+
+  it("stops a delegated wait on abort without cancelling the child, and still wakes once when it finishes", async () => {
+    const { pi, c, root } = await setup();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const worker = await barista(root.addr, identity("worker", { description: "works" }), async (h) => {
+      await h.ack();
+      await gate;
+      await h.reply("CHILD-LATE: finished after the wait stopped");
+    });
+    cleanup.push(() => worker.client.close());
+    const parent = await c.ask({ body: "build it", to: "widgets", deadlineMs: 60_000 });
+    await waitFor(() => orders(pi).length === 1);
+    const ac = new AbortController();
+    const pending = pi.tools.get("cafe_ask").execute("da", { body: "slow step", to: "worker", delegate: true, wait: true }, ac.signal);
+    let child = "";
+    await waitFor(async () => {
+      const page = await (await fetch(`http://${root.addr}/api/threads?parent=${parent.threadId}`)).json() as Array<{ threadId: string; status: string }>;
+      child = page.find((m) => m.status === "working")?.threadId ?? "";
+      return child !== "";
+    });
+    ac.abort();
+    await expect(pending).rejects.toThrow(/work continues/);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(root.daemon.thread(child)?.meta.status).not.toBe("cancelled");
+    release();
+    await untilClosed(c, child);
+    expect(root.daemon.thread(child)?.meta.status).toBe("done");
+    await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-reply" && String(s.message.content).includes(`Delegated child ${child}`)), 5000);
+    await new Promise((r) => setTimeout(r, 300));
+    const wakes = pi.sent.filter((s) => s.message.customType === "cafe-reply" && s.options?.triggerTurn === true);
+    expect(wakes).toHaveLength(1);
+    expect(String(wakes[0]!.message.content)).toContain("CHILD-LATE");
+  }, 30_000);
+
   it("injects a long delegated child's conclusion once, clipped for the model and whole for the person (v4-21)", async () => {
     const { pi, c, root } = await setup();
     const rootAddr = root.addr;

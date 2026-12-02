@@ -4,12 +4,12 @@ import { basename, dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { compactHistoryText, DEFAULT_PORT, describeRosterChange, orderReplyView, type AgentRecord, type Attachment, type ChannelDigest, type Order, type ThreadEnvelope } from "@cafe/protocol";
 import { loadAgentIdentity, loadTeamMember, managedAgentResumeStore, readCafeFile } from "@cafe/protocol/cafe-file";
 import { discoverRoster } from "./roster.ts";
 import { objectParams, paramKeys, strictTool, strictToolProblem } from "./params.ts";
+import { textRows } from "./rows.ts";
 import { CafeClient, keepAlive, type OrderHandle } from "@cafe/protocol/client";
 
 const STATUS_KEY = "cafe";
@@ -502,6 +502,15 @@ export default function cafe(pi: ExtensionAPI) {
       if (reply?.text && reply.final) del.lastReply = reply.text;
       if (env.event.type === "order.declined") del.lastDecline = env.event.reason;
       if (env.event.type === "order.closed") {
+        // #286: a `delegate + wait` call is waiting on this close. Settle it here: the tool result
+        // carries the answer and the parent IDs, so this close needs no wake of its own (#260).
+        const waiter = asked.get(env.threadId);
+        if (waiter?.onEvent && waiter.orderId === env.orderId) {
+          lastDelegationWake = env.threadId;
+          del.wokeAt = Date.now();
+          waiter.onEvent(env);
+          return;
+        }
         delegations.delete(env.threadId);
         if (lastDelegationWake !== env.threadId) {
           lastDelegationWake = env.threadId;
@@ -627,7 +636,11 @@ export default function cafe(pi: ExtensionAPI) {
     if (!isIdle()) {
       // #257: never return silently while an Order waits. Say why it is waiting so a stuck session
       // is visible in the status line, not only in a watchdog decline minutes later.
-      if (queue.length) setUiStatus(`☕ cafe: ${queue.length} Order(s) waiting (agent busy)`);
+      if (queue.length) {
+        setUiStatus(`☕ cafe: ${queue.length} Order(s) waiting (agent busy)`);
+        // #293 (r76): an Order is held but the session cannot take it; never look idle meanwhile.
+        void client.setStatus("busy").catch(() => {});
+      }
       return;
     }
     const next = queue.shift();
@@ -985,14 +998,14 @@ export default function cafe(pi: ExtensionAPI) {
     const kind = order && order.turn > 1 ? `Follow-up (turn ${order.turn})` : "Order";
     const head = theme.fg("accent", `☕ ${kind} from ${order?.from.address ?? "?"}`);
     const body = order?.body ?? (typeof message.content === "string" ? message.content : "");
-    return new Text(`${head}\n${options.expanded ? body : body.split("\n").slice(0, 6).join("\n")}`, 1, 0);
+    return textRows(`${head}\n${options.expanded ? body : body.split("\n").slice(0, 6).join("\n")}`, 1);
   });
   pi.registerMessageRenderer("cafe-reply", (message, _options, theme) => {
     // v4-21: the person reads the whole text; the model's copy (`content`) may be clipped.
     const fullText = (message as { details?: { fullText?: unknown } }).details?.fullText;
     const content = typeof fullText === "string" ? fullText : typeof message.content === "string" ? message.content : "";
     const [first = "", ...rest] = content.split("\n");
-    return new Text(`${theme.fg("accent", first)}${rest.length ? `\n${rest.join("\n")}` : ""}`, 1, 0);
+    return textRows(`${theme.fg("accent", first)}${rest.length ? `\n${rest.join("\n")}` : ""}`, 1);
   });
 
   // ---------------------------------------------------------------------------
@@ -1216,8 +1229,16 @@ export default function cafe(pi: ExtensionAPI) {
       const replies: string[] = [];
       let threadId = "";
       let orderId = "";
+      const delegated = params.delegate && parentThreadId && parentOrderId ? { parentThreadId, parentOrderId } : undefined;
       const closed = new Promise<string>((resolve, reject) => {
         const onAbort = () => {
+          // #286/#120: stopping a delegated wait only stops waiting. The child is work handed to
+          // someone else, not this question; its close still wakes this session once.
+          if (delegated) {
+            asked.delete(threadId);
+            reject(new Error(`Stopped waiting; the delegated work continues. Its result will arrive as a cafe-reply message when it finishes (cafe thread ${threadId}).`));
+            return;
+          }
           if (threadId) void c.cancel(threadId).catch(() => {});
           reject(new Error("aborted"));
         };
@@ -1242,7 +1263,9 @@ export default function cafe(pi: ExtensionAPI) {
       return text(
         [
           ...warnings,
-          `Order ${orderId} (threadId ${threadId}) ${status}.\n\n${clipForContext(replies.join("\n\n"), CONTEXT_BUDGET.waitTotal, resultPointer(threadId, orderId)) || "(no replies)"}\n\nTo follow up with whoever answered, call cafe_ask with threadId "${threadId}".`,
+          `Order ${orderId} (threadId ${threadId}) ${status}.\n\n${clipForContext(replies.join("\n\n"), CONTEXT_BUDGET.waitTotal, resultPointer(threadId, orderId)) || "(no replies)"}\n\n${delegated
+            ? `Parent Thread ${delegated.parentThreadId} · parent Order ${delegated.parentOrderId}. When the work is complete, report it with cafe_reply({ finalResult: true, text }). To run another step first, call cafe_ask({ delegate: true, to, body, parentThreadId: "${delegated.parentThreadId}", parentOrderId: "${delegated.parentOrderId}" }).`
+            : `To follow up with whoever answered, call cafe_ask with threadId "${threadId}".`}`,
         ].join("\n\n"),
       );
     },
