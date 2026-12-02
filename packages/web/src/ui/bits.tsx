@@ -90,3 +90,24 @@ export function KindTag({ a }: { a?: Pick<AgentRecord, "agent"> }) {
   if (!a?.agent) return null;
   return <span className="kind-tag">{t.agentKind[a.agent] ?? a.agent}</span>;
 }
+
+/** v4-25: "HH:MM" for when a dialog opened. */
+export function clockHM(at: number): string {
+  return new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+}
+
+/**
+ * v4-25: one member waiting at a dialog in its own terminal. `who` is set when the line names the
+ * member (conversation page); `hint` explains what it means for the person. The title is untrusted
+ * model text: React renders it as text, never as markup.
+ */
+export function WaitLine({ waitingFor, who, hint }: { waitingFor: NonNullable<AgentRecord["waitingFor"]>; who?: string; hint?: ReactNode }) {
+  const t = useT();
+  const since = clockHM(waitingFor.since);
+  return (
+    <div className="well flex flex-col gap-0.5 px-3 py-2 text-sm" data-tone="warn" role="status">
+      <span className="text-fg-strong">{who ? t.waitingWho(who, waitingFor.title, since) : t.waitingLine(waitingFor.title, since)}</span>
+      {hint && <span className="text-xs text-muted">{hint}</span>}
+    </div>
+  );
+}

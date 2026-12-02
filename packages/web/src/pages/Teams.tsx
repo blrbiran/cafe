@@ -4,7 +4,7 @@ import { api, type TeamView } from "../api.ts";
 import { useT } from "../i18n.ts";
 import { navigate } from "../route.ts";
 import { openComposer, setChannel, useStore } from "../store.ts";
-import { Dot, Empty, ObserverBadge, PageHeader, Pill } from "../ui/bits.tsx";
+import { Dot, Empty, ObserverBadge, PageHeader, Pill, WaitLine } from "../ui/bits.tsx";
 
 /** Teams page (v4-11): one card per team, a roster drawer, and channel-scoped actions. */
 export function TeamsPage() {
@@ -105,8 +105,9 @@ export function TeamsPage() {
               </div>
               <div className="flex flex-wrap gap-1.5">
                 {x.roster.slice(0, 6).map((m) => (
-                  <Pill key={m.name} tone={m.status && m.status !== "offline" ? "info" : "warn"} dot={false}>
+                  <Pill key={m.name} tone={m.status && m.status !== "offline" ? (m.waitingFor ? "warn" : "info") : "warn"} dot={false}>
                     {m.name}
+                    {m.waitingFor && m.status !== "offline" && ` · ${t.waiting}`}
                     {m.observer && <ObserverBadge />}
                   </Pill>
                 ))}
@@ -179,12 +180,17 @@ export function TeamsPage() {
                       <td className="py-1.5 pr-3">{m.duty ?? "-"}</td>
                       <td className="py-1.5 pr-3">{m.mode}</td>
                       <td className="py-1.5">
-                        <span className="mono text-xs">{m.status ?? "offline"}</span>
+                        <span className="mono text-xs">{m.waitingFor && m.status !== "offline" ? t.waiting : (m.status ?? "offline")}</span>
                         {m.address && <div className="mono text-[11px] text-muted">{m.address}</div>}
                         <div className="text-[11px] text-muted" title={m.dir}>{t.dir}: {m.dir}</div>
                       </td>
                     </tr>
-                  ))}
+                  )).flatMap((row, i) => {
+                    const m = team.roster[i]!;
+                    return m.waitingFor && m.status !== "offline"
+                      ? [row, <tr key={`${m.name}-waiting`}><td colSpan={4} className="pb-2"><WaitLine waitingFor={m.waitingFor} hint={t.waitingHint(m.name)} /></td></tr>]
+                      : [row];
+                  })}
                 </tbody>
               </table>
             </div>
