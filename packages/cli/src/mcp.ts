@@ -242,7 +242,12 @@ export function runMcp(opts: McpOptions): Promise<void> {
     for (const r of result?.reports ?? []) lines.push("", `## ${who(r.agentId)} (result report)`, r.text);
     if (notes.length) lines.push("", ...notes);
     if (!status) lines.push("", `Not answered yet. Call cafe_wait with threadId "${threadId}" to keep waiting, or cafe_cancel to give up.`);
-    else if (awaitingReport()) lines.push("", `The work was delegated and is still running (task status: ${result!.taskStatus}); its result report is not in yet. Call cafe_wait with threadId "${threadId}" to get it.`);
+    else if (awaitingReport()) {
+      lines.push("", result!.taskStatus === "awaiting_report"
+        // v4-22 rev.3: the delegated work is finished; only the front door's report is missing.
+        ? `The delegated work finished, but its result report is not in yet. Call cafe_wait with threadId "${threadId}" to get it.`
+        : `The work was delegated and is still running; its result report is not in yet. Call cafe_wait with threadId "${threadId}" to get it.`);
+    }
     else if (status === "done") lines.push("", `Ask a follow-up with cafe_ask and threadId "${threadId}".`);
     return { text: lines.join("\n"), isError: !!status && status !== "done" };
   };

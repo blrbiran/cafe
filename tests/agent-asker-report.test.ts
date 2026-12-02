@@ -60,4 +60,35 @@ describe("a report reaches an Agent that asked (v4-22)", () => {
     await expect(orch.report({ threadId: open.threadId, orderId: open.orderId, text: "early" })).rejects.toMatchObject({ code: "order_open" });
     await held[0]!.reply("done", true);
   });
+
+  // v4-22 rev.3 (r49 run C): the close says the delegated work goes on, and an Agent-asked task waits
+  // for the report like a person's.
+  it("marks the close with linkedOpen and projects awaiting_report for an Agent asker", async () => {
+    const d = await startDaemon("v422c", { mode: "root" });
+    cleanup.push(d.stop);
+    const devHeld: OrderHandle[] = [];
+    const dev = await barista(d.addr, identity("dev"), async (h) => { await h.ack(); devHeld.push(h); });
+    cleanup.push(() => dev.client.close());
+    let orch!: Awaited<ReturnType<typeof barista>>;
+    orch = await barista(d.addr, identity("orch"), async (h) => {
+      await h.ack();
+      await orch.client.ask({ body: "run the tests", to: "dev", parentThreadId: h.order.threadId, parentOrderId: h.order.orderId });
+      await h.reply("delegated to dev; I will report", true);
+    });
+    cleanup.push(() => orch.client.close());
+    const mon = await barista(d.addr, identity("mon"));
+    cleanup.push(() => mon.client.close());
+
+    const asked = await mon.client.ask({ body: "have dev run the tests", to: "orch" });
+    await untilClosed(mon.client, asked.threadId, asked.orderId);
+    const closed = d.daemon.thread(asked.threadId)!.events.find((e) => e.orderId === asked.orderId && e.event.type === "order.closed");
+    expect(closed?.event).toMatchObject({ type: "order.closed", status: "done", linkedOpen: 1 });
+    expect((await d.daemon.projectTaskMeta(d.daemon.thread(asked.threadId)!.meta)).taskStatus).toBe("working");
+
+    await waitFor(() => devHeld.length === 1, 5000);
+    await devHeld[0]!.reply("15/15 pass", true);
+    await waitFor(async () => (await d.daemon.projectTaskMeta(d.daemon.thread(asked.threadId)!.meta)).taskStatus === "awaiting_report", 5000);
+    await orch.client.report({ threadId: asked.threadId, orderId: asked.orderId, text: "dev: 15/15 pass" });
+    await waitFor(async () => (await d.daemon.projectTaskMeta(d.daemon.thread(asked.threadId)!.meta)).taskStatus === "done", 5000);
+  });
 });

@@ -702,7 +702,16 @@ export const ThreadEvent = z.discriminatedUnion("type", [
   OrderReplacement,
   z.object({ type: z.literal("order.overridden"), targetAgentId: z.string(), text: z.string(), final: z.boolean(), attachments: z.array(Attachment).optional() }),
   /** One Order finished. The Thread stays open for Follow-ups. */
-  z.object({ type: z.literal("order.closed"), status: ThreadStatus }),
+  z.object({
+    type: z.literal("order.closed"),
+    status: ThreadStatus,
+    /**
+     * v4-22 rev.3: linked children of this Order still open when it closed (the closing Host's
+     * complete local view; omitted when 0 or unknown). Lets the asker hear "the work goes on; the
+     * report will come" instead of being invited to follow up.
+     */
+    linkedOpen: z.number().int().positive().optional(),
+  }),
   /**
    * #194: a linked child Thread finished. Written to the PARENT Thread by the Host that holds it, as a
    * system event (no agentId, not a reply and not a report), so the person's Thread shows the child's
@@ -952,9 +961,10 @@ export function projectTaskStatus(parent: ThreadMeta, children: ThreadMeta[], pa
   if (parent.status === "failed" || parent.status === "cancelled") return parent.status;
   if (parent.status !== "done") return "working";
   if (taskReported(parent, linked, partial)) return "done";
-  const humanParent = parent.origin !== "agent" && parent.from.id.startsWith("cli:");
+  // v4-22 rev.3 (r49): any asker waits for the report, a person or an Agent. Human-only made sense
+  // while a report could only reach a person; since v4-22 it reaches an Agent too.
   const agentCreatedWork = linked.some((child) => child.origin === "agent" || !child.from.id.startsWith("cli:"));
-  return humanParent && agentCreatedWork ? "awaiting_report" : "done";
+  return agentCreatedWork ? "awaiting_report" : "done";
 }
 
 /**
@@ -975,11 +985,11 @@ export function projectThreadTaskStatus(parent: ThreadMeta, children: ThreadMeta
   // an unanswered follow-up keeps the earlier unreported work visible.
   const latestTurn = linked.filter((child) => child.parentOrderId === parent.orderId);
   if (taskReported(parent, latestTurn, partial)) return "done";
-  const humanParent = parent.origin !== "agent" && parent.from.id.startsWith("cli:");
+  // v4-22 rev.3: the same for any asker (see projectTaskStatus).
   const isAgentCreatedWork = (child: ThreadMeta) => child.origin === "agent" || !child.from.id.startsWith("cli:");
   const latestAgentCreatedWork = latestTurn.some(isAgentCreatedWork);
   const earlierUnreportedWork = parent.finalReplyAt === undefined && linked.some((child) => child.parentOrderId !== parent.orderId && isAgentCreatedWork(child));
-  return humanParent && (latestAgentCreatedWork || earlierUnreportedWork) ? "awaiting_report" : "done";
+  return latestAgentCreatedWork || earlierUnreportedWork ? "awaiting_report" : "done";
 }
 
 /** A channel digest for an observer (v4-11): one summary, not an Order. */

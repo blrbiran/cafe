@@ -131,3 +131,29 @@ final skips the report loop (one wake); (7) one wake per Order, later reports sh
 (8) cross-Host `cafe_result` limit documented. Confirmed by the review: 2.1 opens no new channel (the
 same recipient could already put any text in its final reply), subscriptions survive the close, no
 §4 decision is broken.
+
+## 8. rev.3 (round 49) — an Agent-asked task waits for its report too
+
+Owner decision 2026-12-02 (r48 open question 1, approved in r49). Live evidence, run C
+(`01M8T1S7MKXE8SSTSSS02AHQPC`): the report reached mon, but when orch closed mon's Order the wake said
+only "Order closed: done. To follow up … call cafe_ask", so mon sent a follow-up ("your reply closed my
+Order as done, but dev hasn't sent any results yet") — a second Order, extra turns on both sides.
+mon's own ledger entry (teamlab #1) names the same confusion: "the parent Orders say done before the
+delegated work had finished".
+
+The reason §3 kept the projection human-only — an Agent asker could never receive the report — is
+gone since rev.2. Changes:
+
+1. **Projection.** `projectTaskStatus` / `projectThreadTaskStatus` drop the `humanParent` condition:
+   any asker's task whose agent-created linked work finished without a report is `awaiting_report`.
+   Same exits as before (`order.reported`, or a final reply after every child closed); no timer.
+   MCP `cafe_wait` already waits on `awaiting_report` within `wait_seconds`.
+2. **The close says the work goes on.** `order.closed` gains an optional `linkedOpen` (count of the
+   Order's linked children still open, from the closing Host's complete local view; omitted when 0
+   or unknown). The pi/omp renderer says: "Order O closed: done, but N delegated task(s) it started
+   are still running. The report will reach you here when they finish; no need to follow up."
+   An older client ignores the field (the schema is not strict).
+
+§3 "Projection unchanged" and §6 "no projection change" are superseded by this section. Tests:
+projection (agent parent → `awaiting_report`, then `done` after `order.reported`); daemon close with
+an open child carries `linkedOpen`; renderer text.

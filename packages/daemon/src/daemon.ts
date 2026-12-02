@@ -5014,7 +5014,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private close(t: Tracking, status: "done" | "failed" | "cancelled"): void {
     if (t.status !== "open") return;
     this.finishTracking(t, status);
-    this.emitEvent(t.order, { type: "order.closed", status });
+    // v4-22 rev.3: a front door that delegated closes its Order while the work runs; say so on the
+    // close itself, so the asker is not invited to chase a result that will come as a report.
+    const linkedOpen = status === "done" ? this.pendingChildCount(this.localTaskChildren(t.order.threadId, t.order.orderId, 1_000)) : 0;
+    this.emitEvent(t.order, { type: "order.closed", status, ...(linkedOpen > 0 ? { linkedOpen } : {}) });
     this.noteChildClosed(t, status);
   }
 

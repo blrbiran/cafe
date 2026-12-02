@@ -56,12 +56,15 @@ describe("cafe_ask waits for a delegated task's report (#120)", () => {
     });
     cleanup.push(() => lead.client.close());
 
-    const call = mcpClient(`http://${d.addr}`, 15);
+    const call = mcpClient(`http://${d.addr}`, 3);
     const started = Date.now();
-    const r = await call("cafe_ask", { question: "build the feature", to: "lead", wait_seconds: 15 });
+    const r = await call("cafe_ask", { question: "build the feature", to: "lead", wait_seconds: 3 });
     expect(Date.now() - started).toBeGreaterThanOrEqual(550);
     expect(r.text).toMatch(/delegated to dev/);
+    // v4-22 rev.3: the child finished, the front door never reported — an MCP asker waits for the
+    // report like a person does, and is told only the report is missing (not "still running").
     expect(r.text).not.toMatch(/still running/);
+    expect(r.text).toMatch(/delegated work finished, but its result report is not in yet/);
     expect(r.isError).toBe(false);
   });
 
