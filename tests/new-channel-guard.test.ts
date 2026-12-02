@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { TeamSpec } from "@cafe/protocol";
 import { barista, identity, startDaemon, waitFor } from "./helpers.ts";
 
 // v4-23 (#278): `cafe ask --channel nosuchchan72 "…"` failed routing but still wrote a failed Thread
@@ -62,5 +63,18 @@ describe("an Order that reaches no one creates no channel (v4-23)", () => {
     const again = await post(d.addr, { channel: "fresh" });
     expect(again.status).toBe(200);
     expect(again.json.decision.targets).toEqual([]);
+  });
+
+  // Code review: reusing the pre-routed decision must not move a named new channel to the target's
+  // team channel (the CLI had just said "this Order creates it").
+  it("keeps a named new channel when the explicit target is a team member", async () => {
+    const d = await startDaemon("v423c", { mode: "root" });
+    cleanup.push(d.stop);
+    d.daemon.publishRoster(d.home, TeamSpec.parse({ name: "lab", channel: "lab", members: [{ name: "orch", duty: "orchestrator" }, { name: "rev", duty: "reviewer" }] }));
+    const rev = await barista(d.addr, identity("rev", { team: "lab", teamChannel: "lab", member: "rev", duty: "reviewer", channels: ["lab"] }), async (h) => { await h.ack(); await h.reply("ok"); });
+    cleanup.push(() => rev.client.close());
+    const r = await post(d.addr, { channel: "side", to: "rev" });
+    expect(r.status, JSON.stringify(r.json)).toBe(200);
+    expect(d.daemon.thread(r.json.threadId)?.meta.channel).toBe("side");
   });
 });

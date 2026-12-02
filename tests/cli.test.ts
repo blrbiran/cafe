@@ -400,6 +400,9 @@ describe("thread child results", () => {
   it("uses an older-page cursor for channel history, even when activity timestamps tie", async () => {
     const d = await startDaemon("cli-channel-page", { mode: "root" });
     cleanup.push(d.stop);
+    // v4-23: #history must exist (a registered Agent lists it) or an Order there is refused.
+    const keeper = await barista(d.addr, identity("keeper", { channels: ["history"], observer: true }));
+    cleanup.push(() => keeper.client.close());
     const [a, b] = await Promise.all(["First question", "Second question"].map((body) =>
       d.daemon.createOrder({ kind: "order", body, channel: "history" }),
     ));

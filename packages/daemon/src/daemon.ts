@@ -1721,7 +1721,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    */
   private channelExists(name: string): boolean {
     if (name === DEFAULT_CHANNEL || this.store.channelHasThreads(name)) return true;
-    if (this.teams().some((t) => t.channel === name)) return true;
+    if (this.liveRosters().some((t) => t.channel === name)) return true;
     const hidden = this.store.getKv<Record<string, number>>("hiddenChannels") ?? {};
     if (hidden[name] !== undefined) return true;
     return this.registry.all().some((r) => channelsOf(r).includes(name));
@@ -3578,7 +3578,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // Keep the selected recipient and the stored channel aligned for fresh explicit orders.
     const explicit = preRouted ?? (!p.escalate && !prior && !p.channel && order.to ? this.explicitDecision(order) : undefined);
     const target = explicit?.targets[0];
-    const targetChannel = target ? this.registry.get(target)?.teamChannel : undefined;
+    // Only when no channel was named: a person who named a new channel keeps it (v4-23 review).
+    const targetChannel = target && !p.channel ? this.registry.get(target)?.teamChannel : undefined;
     if (targetChannel) order.channel = targetChannel;
     if (owner?.success) this.store.setKv(`human-owner:${order.orderId}`, ownershipDigest(owner.data));
     const cancellationOwner = !peer ? OwnershipKey.safeParse(ownerKey) : undefined;

@@ -62,6 +62,12 @@ describe("channel routing (v4-11)", () => {
     cleanup.push(() => def.client.close());
     const c = await customer(d.addr);
     cleanup.push(() => c.close());
+    // v4-23: a channel that does not exist yet is refused before anything is written; the code still
+    // names the empty scope.
+    await expect(c.ask({ body: "anyone here?", channel: "empty" })).rejects.toMatchObject({ code: "no_channel_members" });
+    // An existing channel nobody is eligible in records the failed Order and names the scope.
+    const member = await barista(d.addr, identity("ghost", { channels: ["empty"], observer: true }));
+    cleanup.push(() => member.client.close());
     const res = await c.ask({ body: "anyone here?", channel: "empty" });
     expect(res.decision).toMatchObject({ targets: [], failure: "no_channel_members" });
   });
