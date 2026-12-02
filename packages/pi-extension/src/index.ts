@@ -283,6 +283,27 @@ export function isOrderMessage(m: unknown, orderId: string): boolean {
   return x?.role === "custom" && x.customType === "cafe-order" && x.details?.order?.orderId === orderId;
 }
 
+/**
+ * r53 (r52 review item 8): an Order injected with `deliverAs: "followUp"` cannot be taken back once
+ * pi has queued it. When it is declined or cancelled before the runtime reached it (watchdog, a
+ * dialog, a cancel), the message would still reach the model later and start work no one waits for.
+ * Before each model call, such a message is rewritten into a short note saying it was withdrawn.
+ */
+export function withdrawnContext<M>(messages: M[], withdrawn: ReadonlyMap<string, string>): M[] | undefined {
+  if (!withdrawn.size) return undefined;
+  let changed = false;
+  const out = messages.map((m) => {
+    const x = m as { role?: string; customType?: string; details?: { order?: { orderId?: string; from?: { address?: string } } } };
+    const id = x?.role === "custom" && x.customType === "cafe-order" ? x.details?.order?.orderId : undefined;
+    const why = id ? withdrawn.get(id) : undefined;
+    if (!why) return m;
+    changed = true;
+    const from = x.details?.order?.from?.address ?? "the asker";
+    return { ...m, content: `☕ A cafe Order from ${from} was withdrawn before you started it (${why}). Do not work on it and do not reply to it; the asker has already been told.` } as M;
+  });
+  return changed ? out : undefined;
+}
+
 /** Retry a daemon call across a reconnect (the client re-registers with the same agentId). */
 async function persist(fn: () => Promise<void>, tries = 30, delayMs = 1000): Promise<void> {
   for (let i = 0; ; i++) {
@@ -687,6 +708,14 @@ export default function cafe(pi: ExtensionAPI) {
     }
   }
 
+  /** r53: Orders injected but withdrawn before the runtime reached them, newest last (bounded). */
+  const withdrawn = new Map<string, string>();
+  function withdraw(w: Working, reason: string): void {
+    if (w.seen) return;
+    withdrawn.set(w.handle.order.orderId, reason);
+    while (withdrawn.size > 256) withdrawn.delete(withdrawn.keys().next().value!);
+  }
+
   /** Drop `w` as the current Order without replying (timeout, cancel, shutdown). */
   function release(w: Working): void {
     if (current === w) current = undefined;
@@ -716,6 +745,7 @@ export default function cafe(pi: ExtensionAPI) {
           const reason = idle
             ? `not picked up by the agent within ${Math.round(ms / 1000)}s`
             : `the session stayed busy without processing this Order for ${Math.round(hardMs / 1000)}s`;
+          withdraw(w, reason);
           void persist(() => w.handle.decline(reason, { unavailable: true }), 3).catch(() => {});
           void drain();
           return;
@@ -754,6 +784,7 @@ export default function cafe(pi: ExtensionAPI) {
       if (due > now) next = Math.min(next, due);
       else {
         release(w);
+        withdraw(w, reason);
         void persist(() => w.handle.decline(reason, { unavailable: true }), 3).catch(() => {});
       }
     }
@@ -771,7 +802,16 @@ export default function cafe(pi: ExtensionAPI) {
     if (!w || w.handle.order.orderId !== x.orderId) return;
     w.declined = true; // never reply
     release(w);
-    if (ctxRef?.hasUI) ctxRef.ui.notify(`☕ cafe Order from ${w.handle.order.from.address} was cancelled by ${x.by}`, "warning");
+    withdraw(w, `cancelled by ${x.by}`);
+    // r53 (#293): cafe cannot close a dialog another extension opened; tell the person at this
+    // terminal that the task behind it is gone and that this session takes nothing new until then.
+    const open = dialog?.orderId === x.orderId ? dialog : undefined;
+    if (ctxRef?.hasUI) ctxRef.ui.notify(
+      open
+        ? `☕ cafe Order from ${w.handle.order.from.address} was cancelled by ${x.by}. The dialog it opened${open.title ? ` ("${open.title}")` : ""} is still waiting: answer it or press Esc; no new cafe task starts until it closes.`
+        : `☕ cafe Order from ${w.handle.order.from.address} was cancelled by ${x.by}`,
+      "warning",
+    );
     // Abort only the run that is working on this Order; a not-yet-processed message
     // may still sit behind a human's run, which must not be interrupted.
     if (w.seen && !isIdle()) {
@@ -994,6 +1034,12 @@ export default function cafe(pi: ExtensionAPI) {
       await q.handle.decline("agent session shutting down", { unavailable: true }).catch(() => {});
     }
     c?.close();
+  });
+
+  // r53: rewrite an Order message that was withdrawn before the runtime reached it (see withdrawnContext).
+  pi.on("context", async (event) => {
+    const messages = withdrawnContext(event.messages, withdrawn);
+    return messages ? { messages } : undefined;
   });
 
   pi.on("agent_start", async (_event, ctx) => {

@@ -456,3 +456,29 @@ export function mcpInstallCommands(command: string[]): Record<"claude" | "codex"
     codex: ["codex", "mcp", "add", "cafe", "--", ...command],
   };
 }
+
+/**
+ * r53: re-running `cafe mcp install` (after a Node upgrade or a moved repo, as the README says) must
+ * replace the entry. Claude Code refuses `mcp add` for an existing name, so remove ours first.
+ */
+export function mcpRemoveCommand(client: "claude" | "codex"): string[] | undefined {
+  return client === "claude" ? ["claude", "mcp", "remove", "--scope", "user", "cafe"] : undefined;
+}
+
+/** Runs one client's registration; an "already exists" refusal is retried once after removing the old entry. */
+export function runMcpInstall(
+  client: "claude" | "codex",
+  cmd: string[],
+  run: (argv: string[]) => { error?: Error; status: number | null; stdout?: string; stderr?: string },
+): string {
+  const tail = (r: { stdout?: string; stderr?: string }) => (r.stderr || r.stdout || "").trim().split("\n").at(-1) ?? "";
+  const r = run(cmd);
+  if (r.error) return `skipped: ${cmd[0]} not found`;
+  if (r.status === 0) return "added";
+  const remove = mcpRemoveCommand(client);
+  if (!remove || !/already exists/i.test(`${r.stderr ?? ""}${r.stdout ?? ""}`)) return `failed: ${tail(r)}`;
+  const removed = run(remove);
+  if (removed.status !== 0) return `failed: ${tail(removed)}`;
+  const again = run(cmd);
+  return again.status === 0 ? "replaced" : `failed: ${tail(again)}`;
+}

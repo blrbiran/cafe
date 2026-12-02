@@ -1263,6 +1263,44 @@ describe("a TUI member waiting at a dialog (v4-25)", () => {
     expect(pi.sent.filter((s) => s.message.customType === "cafe-observation")).toHaveLength(1);
   });
 
+  it("a cancel while the Order's own dialog is open tells the person at the terminal (r53)", async () => {
+    const { root, pi, c } = await setup();
+    pi.setMode("tui");
+    const a = await c.ask({ body: "pick one", to: "widgets" });
+    await waitFor(() => orders(pi).length === 1);
+    pi.setIdle(false);
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    await pi.fire("message_end", { type: "message_end", message: asCustom(orders(pi)[0]!) }, dir);
+    await pi.fire("ui_prompt_start", { type: "ui_prompt_start", reason: "ui_prompt", kind: "select", title: "Pick A or B" }, dir);
+    await waitFor(() => root.daemon.registry.all().find((r) => r.address === "widgets#1@root")?.waitingFor?.orderId === a.orderId);
+    await c.cancel(a.threadId);
+    await waitFor(() => pi.notices.some((n) => n.includes("was cancelled")));
+    const note = pi.notices.find((n) => n.includes("was cancelled"))!;
+    expect(note).toContain('The dialog it opened ("Pick A or B") is still waiting: answer it or press Esc');
+  });
+
+  it("an Order withdrawn before the runtime reached it is rewritten before the model sees it (r53)", async () => {
+    process.env.CAFE_INJECT_TIMEOUT_MS = "300";
+    const { pi, c } = await setup();
+    // Injected (pi queued it as a follow-up) but the session never starts it: the watchdog declines.
+    const a = await c.ask({ body: "rename the widget", to: "widgets" });
+    await waitFor(() => orders(pi).length === 1);
+    await untilClosed(c, a.threadId);
+    // pi delivers its queued message later anyway: the context the model gets says it was withdrawn.
+    const message = asCustom(orders(pi)[0]!);
+    const result = await pi.fire("context", { type: "context", messages: [user("hi"), message] }, dir) as { messages?: any[] } | undefined;
+    expect(result?.messages?.[0]).toEqual(user("hi"));
+    expect(String(result?.messages?.[1].content)).toMatch(/was withdrawn before you started it \(not picked up by the agent within/);
+    expect(String(result?.messages?.[1].content)).not.toContain("rename the widget");
+    // An Order the runtime did reach is left alone.
+    const b = await c.ask({ body: "second", to: "widgets" });
+    await waitFor(() => orders(pi).length === 2);
+    await runTurn(pi, "done");
+    await untilClosed(c, b.threadId);
+    const again = await pi.fire("context", { type: "context", messages: [asCustom(orders(pi)[1]!)] }, dir) as { messages?: any[] } | undefined;
+    expect(again?.messages).toBeUndefined();
+  });
+
   it("a dialog in a headless (rpc) session costs no status traffic", async () => {
     const { root, pi } = await setup();
     await pi.fire("ui_prompt_start", { type: "ui_prompt_start", reason: "ui_prompt", kind: "confirm", title: "x" }, dir);

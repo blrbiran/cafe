@@ -871,13 +871,20 @@ export type ThreadEventBody = z.infer<typeof ThreadEvent>;
  * records a late final reply (the member's work is not thrown away), but nobody is waiting for it
  * any more; views mark these so a cancelled task does not read as answered. Derived, never stored.
  */
-export function afterCancelEventIds(events: readonly ThreadEnvelope[]): Set<string> {
+export function afterCancelEventIds(
+  events: readonly ThreadEnvelope[],
+  /** r53: the Thread's latest Order was cancelled at `at` (meta). A page that starts after the cancel
+   * does not hold the `order.closed`; a reply on it is still late when it was written after `at`. */
+  cancelledLatest?: { orderId: string; at: number },
+): Set<string> {
   const cancelled = new Set<string>();
   const late = new Set<string>();
   for (const env of events) {
     const ev = env.event;
     if (ev.type === "order.closed" && ev.status === "cancelled") cancelled.add(env.orderId);
-    else if ((ev.type === "order.replied" || ev.type === "order.reported" || ev.type === "order.final-accepted") && cancelled.has(env.orderId)) late.add(env.eventId);
+    else if (ev.type === "order.replied" || ev.type === "order.reported" || ev.type === "order.final-accepted") {
+      if (cancelled.has(env.orderId) || (cancelledLatest && env.orderId === cancelledLatest.orderId && env.at > cancelledLatest.at)) late.add(env.eventId);
+    }
   }
   return late;
 }

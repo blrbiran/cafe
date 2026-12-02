@@ -36,7 +36,7 @@ import { extensionFreshness, freshnessAdvice, loadsExtension, memberFreshnessNot
 import { doctorSummary, runDoctor } from "./doctor.ts";
 import { claudeCommandPath, claudeCommandState, commandsStatus, installClaudeCommand, uninstallClaudeCommand } from "./commands.ts";
 import { claudePluginPlan, claudePluginState, MARKETPLACE as CLAUDE_MARKETPLACE, PLUGIN as CLAUDE_PLUGIN, pluginSource, writeClaudePlugin } from "./claude-plugin.ts";
-import { mcpInstallCommands, runMcp } from "./mcp.ts";
+import { mcpInstallCommands, runMcp, runMcpInstall } from "./mcp.ts";
 import { installService, serviceFile, servicePath, startInstalledService, uninstallService } from "./service.ts";
 import { applyUpdate, checkUpdate, rollbackUpdate, updateStatus } from "./update.ts";
 import { addConnectorCommands } from "./connector.ts";
@@ -1523,7 +1523,7 @@ program
       ...(targets ? [targets] : []),
       ...(() => { const line = delegationLine(t.meta); return line ? [line.replace("<id>", id)] : []; })(),
       ...att,
-      ...((lateIds) => t.events.map((e) => describe(e, agents, lateIds.has(e.eventId))).filter(Boolean))(afterCancelEventIds(t.events)),
+      ...((lateIds) => t.events.map((e) => describe(e, agents, lateIds.has(e.eventId))).filter(Boolean))(afterCancelEventIds(t.events, t.meta.status === "cancelled" && t.meta.closedAt ? { orderId: t.meta.orderId, at: t.meta.closedAt } : undefined)),
       ...(t.hasMore && t.events.length ? [`Older events remain. Run:\n  cafe thread ${id} --before ${t.events[0]!.eventId}`] : []),
       ...(t.hiddenHeartbeats ? [`${t.hiddenHeartbeats} older heartbeat events hidden (add --heartbeat to show them).`] : []),
       ...(children ? ["", "Linked tasks:", ...(childView?.isRoot === false ? ["  This Host's view may omit tasks on other Hosts. Check the Root for the network view."] : []), ...(children.length ? children.flatMap((child) => [
@@ -2625,8 +2625,7 @@ mcp
         results.push({ client: c, command: shown, status: "dry-run" });
         continue;
       }
-      const r = spawnSync(cmd[0]!, cmd.slice(1), { encoding: "utf8" });
-      const status = r.error ? `skipped: ${cmd[0]} not found` : r.status === 0 ? "added" : `failed: ${(r.stderr || r.stdout).trim().split("\n").at(-1)}`;
+      const status = runMcpInstall(c, cmd, (argv) => spawnSync(argv[0]!, argv.slice(1), { encoding: "utf8" }));
       results.push({ client: c, command: shown, status });
     }
     out(results.map((r) => `${r.client}: ${r.status}\n  ${r.command}`).join("\n"), results);

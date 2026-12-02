@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { renderTeamPlaybook } from "@cafe/protocol";
-import { RpcDialogCanceller } from "../packages/daemon/src/rpc-ui.ts";
+import { DIALOG_STEER_TEXT, RpcDialogCanceller } from "../packages/daemon/src/rpc-ui.ts";
 
 // #293: a headless RPC worker's dialog used to wait forever (heartbeats kept the Order alive).
 describe("headless dialogs are answered as cancelled (#293)", () => {
@@ -17,8 +17,24 @@ describe("headless dialogs are answered as cancelled (#293)", () => {
     const confirm = JSON.stringify({ type: "extension_ui_request", id: "a2", method: "confirm", title: "Go?", message: "" });
     const { sent, notes } = run([`{"type":"message_update"}\n${select.slice(0, 20)}`, `${select.slice(20)}\n${confirm}\n`,
       `${JSON.stringify({ type: "extension_ui_request", id: "a3", method: "input", title: "Name" })}\n${JSON.stringify({ type: "extension_ui_request", id: "a4", method: "editor", title: "Edit" })}\n`]);
-    expect(sent).toEqual(["a1", "a2", "a3", "a4"].map((id) => ({ type: "extension_ui_response", id, cancelled: true })));
+    expect(sent.filter((f) => f.type === "extension_ui_response")).toEqual(["a1", "a2", "a3", "a4"].map((id) => ({ type: "extension_ui_response", id, cancelled: true })));
     expect(notes).toEqual(["select:[A or B] Pick", "confirm:Go?", "input:Name", "editor:Edit"]);
+  });
+
+  it("steers a model that keeps opening dialogs, then stops the run (r53)", () => {
+    const sent: Array<{ type: string; message?: string }> = [];
+    const limits: string[] = [];
+    let now = 0;
+    const c = new RpcDialogCanceller((l) => sent.push(JSON.parse(l)), () => {}, (action, n) => limits.push(`${action}:${n}`), () => now);
+    const dialog = (i: number) => `${JSON.stringify({ type: "extension_ui_request", id: `d${i}`, method: "select", title: "Pick" })}\n`;
+    for (let i = 1; i <= 10; i++) { now += 1000; c.write(dialog(i)); }
+    expect(limits).toEqual(["steer:3", "steer:6", "steer:9", "abort:10"]);
+    expect(sent.filter((f) => f.type === "steer")).toEqual([{ type: "steer", message: DIALOG_STEER_TEXT }, { type: "steer", message: DIALOG_STEER_TEXT }, { type: "steer", message: DIALOG_STEER_TEXT }]);
+    expect(sent.at(-1)).toEqual({ type: "abort" });
+    // Dialogs spread beyond the window never add up to an abort.
+    limits.length = 0;
+    for (let i = 11; i <= 30; i++) { now += 5 * 60_000; c.write(dialog(i)); }
+    expect(limits.filter((l) => l.startsWith("abort"))).toEqual([]);
   });
 
   it("leaves fire-and-forget requests and other frames alone", () => {
