@@ -362,6 +362,9 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
         ? "- Do the work in this Order, then reply to it. Keep the reply short: what you found, where, what is blocked."
         : "- Do the work in this Order, then reply to it. Keep the reply short: what changed, where, what is blocked.",
       "- Need a decision or a clarification? Escalate to the asker with escalate: true; do not ask the whole team.",
+      // #293: a dialog tool waits on this session's terminal, where nobody may be (headless: never);
+      // the Order then looks busy forever. The asker only sees what goes through cafe.
+      "- Never ask through an interactive dialog tool (such as ask_user_question): nobody may be at this terminal, and the asker cannot see it. Use escalate: true instead.",
       "- Status reports go to the orchestrator with to: \"<orchestrator>\", not to everyone.",
       // #127: a boundary, so a member does not wander outside its Order.
       "- Do only what this Order asks. If you notice something else, say so in the reply instead of fixing it.",
@@ -379,6 +382,9 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
           "- If you changed files in a git repository, name the branch and the commit in your reply; do not merge unless the Order asks for it.",
           // r48: "tests pass" must be checkable by the next reader, not taken on someone's word.
           "- When you say tests pass, paste the command and the last lines of its raw output.",
+          // #285: tests read the working tree, not the commit. A dirty tree made a commit look green
+          // that failed on a clean checkout (it imported a symbol only the uncommitted diff had).
+          "- When you commit and report tests, run them on the tree you committed: if git status shows other uncommitted changes, test the commit in a clean checkout (git worktree add --detach <tmp> <commit>) and say so. If you only tested a dirty tree, write \"not verified on a clean tree\" instead of \"tests pass\".",
           // r48 (owner chose option b): the reviewer runs the tests itself on the exact commit, in its
           // own directory. v4-24: only a member that can run commands is told so.
           "- When you review a change, check out the exact commit in your own directory (git checkout --detach <commit>) and run its tests yourself. Do not commit in a review; report findings. If you cannot run them, say so plainly.",
