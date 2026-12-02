@@ -190,8 +190,8 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 ### 2026-12-02 — Dogfooding round 49: run C passes, any asker waits for its report, typos create no channel
 
-- **Resume / state at hand-off.** Work on `fix/dogfooding-r49`, merged into `main` (push only with the
-  owner's OK for this round). Check with `git status --short --branch` and
+- **Resume / state at hand-off.** Work on `fix/dogfooding-r49`, merged into `main` and pushed (owner
+  pushed it; this handoff commit may follow on `main`). Check with `git status --short --branch` and
   `git rev-list --left-right --count main...origin/main`. The live Root runs this code; `cafe doctor`
   green. teamlab members are **stopped** (`cafe team start` in `cafe_teamtest/teamlab`). teamlab repo:
   mon's ledger entry #1 committed (`ledger: mon's entry #1 …`); it has no remote.
@@ -222,8 +222,15 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **Verification.** typecheck; web build; full suite 1336 passed / 2 skipped before the review fixes; `routing:eval` 67/67;
   `test:release` all ok (incl. real pi/omp probe); `test:claude-plugin` 6/6 (Claude 2.1.334).
   Independent reviews: spec (approve with changes, 11 points folded in) and code (nothing serious; 1 medium — a named new channel was moved to the target's team channel — and 2 low, all fixed, regression test added). Final suite **1337 passed / 2 skipped**.
-- **Needs the owner:** push authorization for r49; #73 orca integration choice when there is a use
-  case.
+- **Needs the owner:** #73 orca integration choice when there is a use case; forward the ledger
+  recommendations below to the tester; each new push and each paid live run needs its own OK.
+- **Next session — start here.** (1) Read this entry and the four round-49 rules at the end of §4.
+  (2) Nothing is blocked; wait for the tester's retest of the list below, or pick up new ledger items
+  (read them against current code first — several close on r48/r49 fixes). (3) Possible follow-ups
+  (not started, need owner OK): a live run of the r49 retest items (a)–(c) with teamlab; reading the
+  orca repo to check whether orca-managed Claude/pi sessions already join cafe without new code (#73).
+  (4) Machine load was 12–16 during this round's suite; check `uptime` before blaming a flaky test.
+  Scratch: run logs in the session scratchpad only (none kept in the repo).
 - **Ledger retest recommendations (plain text, read-only ledger; ledger last reviewed at round 47 code):**
   - #280 → close (fixed round 48: the rail and the Teams count use /api/teams rosters; a fully offline team shows 0/total; screenshots output/playwright/r48-offline-team-1440.png and -390.png). Same fix closes #126 c2.
   - #126 → close: c1/c3/c4 met earlier, c2 met in round 48 (see #280).
