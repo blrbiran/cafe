@@ -9,6 +9,54 @@ export const ACK_TIMEOUT_MS = 30_000;
 export function isOrchestratorDuty(duty: string | undefined): boolean {
   return (duty ?? "").trim().toLowerCase() === "orchestrator";
 }
+
+/** The roster fields that decide a member's access (v4-24). */
+export interface AccessMember { name: string; mode?: "headless" | "tui"; dir?: string; duty?: string; observer?: boolean; access?: "read-only" | "write" }
+export type MemberAccess =
+  | { access: "host-managed"; why: "terminal" }
+  | { access: "read-only" | "write"; why: "explicit" }
+  | { access: "read-only"; why: "observer" | "front-door" }
+  | { access: "read-only"; why: "shared"; with: string }
+  | { access: "write"; why: "own-directory" };
+
+/** A roster-relative directory as path segments, resolved lexically against a deep virtual root. */
+function rosterDirSegments(dir: string | undefined): string[] {
+  const out = ["\0r0", "\0r1", "\0r2", "\0r3", "\0r4", "\0r5", "\0r6", "\0r7"];
+  for (const part of (dir ?? ".").split(/[\\/]+/)) {
+    if (!part || part === ".") continue;
+    if (part === "..") out.pop();
+    else out.push(part);
+  }
+  return out;
+}
+function rosterDirsOverlap(a: string | undefined, b: string | undefined): boolean {
+  const [x, y] = [rosterDirSegments(a), rosterDirSegments(b)];
+  const n = Math.min(x.length, y.length);
+  for (let i = 0; i < n; i++) if (x[i] !== y[i]) return false;
+  return true;
+}
+/** A working member: headless, no explicit access, not the front door, not an observer. */
+function defaultWorker(m: AccessMember): boolean {
+  return (m.mode ?? "headless") !== "tui" && m.access === undefined && !m.observer && !isOrchestratorDuty(m.duty);
+}
+
+/**
+ * v4-24 (#282): what a team member may do. A working member whose directory is its own can run
+ * commands and change files by default; the front door and observers read; a terminal is the
+ * person's. A default never conflicts: a working member whose directory (lexically) is the same as
+ * or nested with a terminal's, an explicit writer's or another working member's stays read-only, so
+ * an upgrade never makes a roster fail its write-scope check. An explicit `access` always wins.
+ */
+export function memberAccess(member: AccessMember, roster: readonly AccessMember[]): MemberAccess {
+  if ((member.mode ?? "headless") === "tui") return { access: "host-managed", why: "terminal" };
+  if (member.access) return { access: member.access, why: "explicit" };
+  if (member.observer) return { access: "read-only", why: "observer" };
+  if (isOrchestratorDuty(member.duty)) return { access: "read-only", why: "front-door" };
+  const other = roster.find((o) => o.name !== member.name &&
+    ((o.mode ?? "headless") === "tui" || o.access === "write" || defaultWorker(o)) &&
+    rosterDirsOverlap(member.dir, o.dir));
+  return other ? { access: "read-only", why: "shared", with: other.name } : { access: "write", why: "own-directory" };
+}
 export const HEARTBEAT_INTERVAL_MS = 30_000;
 export const HEARTBEAT_MISSES = 3;
 export const BROADCAST_DEADLINE_MS = 120_000;
