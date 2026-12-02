@@ -896,7 +896,8 @@ export default function cafe(pi: ExtensionAPI) {
       c.onThreadEvent(onThreadEvent);
       c.onDigest((d: ChannelDigest) => {
         // An observation can be displayed without queuing an extra model turn.
-        const lines = d.threads.map((t) => `- ${t.status} ${t.summary.slice(0, 120)} (${t.replies} replies, ${t.declined} declined)${t.closedAt ? " closed" : ""}${t.lastReplier ? `\n    last from ${t.lastReplier}${t.lastReplyAt ? ` at ${new Date(t.lastReplyAt).toISOString()}` : ""}: ${t.lastReplyText ?? ""}${t.lastReplyTruncated ? (t.lastReplyLength ? ` (${t.lastReplyLength} chars; start and end shown)` : "…") : ""}` : ""}`);
+        // v4-26 rev.3: each line names its Thread, so an observer can cite it and read it in full.
+        const lines = d.threads.map((t) => `- ${t.status} ${t.summary.slice(0, 120)} (${t.replies} replies, ${t.declined} declined)${t.closedAt ? " closed" : ""} [thread ${t.threadId}]${t.lastReplier ? `\n    last from ${t.lastReplier}${t.lastReplyAt ? ` at ${new Date(t.lastReplyAt).toISOString()}` : ""}: ${t.lastReplyText ?? ""}${t.lastReplyTruncated ? (t.lastReplyLength ? ` (${t.lastReplyLength} chars; start and end shown; cafe_result({ threadId: "${t.threadId}" }) reads it all)` : "…") : ""}` : ""}`);
         pi.sendMessage(
           {
             customType: "cafe-digest",
@@ -1423,7 +1424,7 @@ export default function cafe(pi: ExtensionAPI) {
   pi.registerTool(strictCafeTool({
     name: "cafe_result",
     label: "cafe result",
-    description: "Read the whole result of an Order you asked (every final reply, result report and decline). Cafe messages in your context keep only the start and end of long answers and name this tool when text was left out.",
+    description: "Read the whole result of an Order you asked (every final reply, result report and decline). Cafe messages in your context keep only the start and end of long answers and name this tool when text was left out. An observer may also read any Thread in its channels with just the threadId from a digest.",
     parameters: objectParams({
       threadId: Type.String(),
       orderId: Type.Optional(Type.String({ description: "The exact Order; defaults to the latest Order you asked in this Thread." })),
@@ -1431,6 +1432,22 @@ export default function cafe(pi: ExtensionAPI) {
     async execute(_id, params) {
       const c = requireClient();
       const orderId = params.orderId ?? asked.get(params.threadId)?.orderId ?? lastAskedOrder.get(params.threadId);
+      // v4-26 rev.3: an observer reads its own channels' Threads; it never asked them.
+      if (c.record?.observer && !(orderId && lastAskedOrder.get(params.threadId) === orderId)) {
+        const r = await c.observerRead(params.threadId, params.orderId).catch((error: Error) => {
+          throw new Error(`${error.message}`);
+        });
+        const lines = [
+          `Thread ${r.threadId}, Order ${r.orderId}: ${r.status}${r.status === "working" || r.status === "routing" || r.status === "delivering" ? " (still running; replies below are not final)" : ""}`,
+          `## ${r.from} asked`,
+          r.body + (r.bodyLength ? `\n… ${r.bodyLength} characters in all` : ""),
+          ...(r.attachments.length ? [`attachments: ${r.attachments.map((a) => `${a.name} (${a.size} bytes)`).join(", ")}`] : []),
+          ...r.replies.flatMap((x) => ["", `## ${x.address ?? x.agentId}${x.source === "operator" ? " (operator override)" : ""}`, x.text]),
+          ...r.reports.flatMap((x) => ["", `## ${addrOf(x.agentId)} (result report)`, x.text]),
+          ...r.declines.flatMap((x) => ["", `## ${x.address ?? x.agentId} declined`, x.reason]),
+        ];
+        return text(lines.join("\n"));
+      }
       if (!orderId) throw new Error(`pass orderId: this session has no Order on record for thread ${params.threadId}`);
       const r = await c.orderResult(params.threadId, orderId);
       const lines = [

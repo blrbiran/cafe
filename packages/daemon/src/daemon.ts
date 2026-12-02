@@ -1233,7 +1233,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // Bind the agent RPC surface only after a successful handshake (token + protocol). Binding it
       // on accept let any network socket that could open /ws create Orders or register a Barista
       // before initialize (v4-11 review).
-      this.bindAgentMethods(peer);
+      this.bindAgentMethods(peer, local);
       // Both directions check: an idle accepted link whose peer died looks exactly like a healthy one.
       if (p.kind === "daemon" || p.kind === "peer") this.watchLink(ws);
       // #276 (v4-18): a frozen or half-open Agent never sends FIN, so without a probe it stays
@@ -1306,7 +1306,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
   }
 
-  private bindAgentMethods(peer: Peer): void {
+  private bindAgentMethods(peer: Peer, local = false): void {
     // #276: a quiet client checks the link; answering is the whole job (no events, no state).
     peer.on(Methods.ping, () => ({}));
     peer.on(Methods.agentRegister, (raw) => {
@@ -1511,6 +1511,37 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const declines = this.store.readOrderEvents(meta.file, p.orderId).flatMap(({ event }) =>
         event.type === "order.declined" ? [{ agentId: event.agentId, ...(this.registry.get(event.agentId)?.address ? { address: this.registry.get(event.agentId)!.address } : {}), reason: event.reason }] : []);
       return { threadId: p.threadId, orderId: p.orderId, status: meta.orderId === p.orderId ? meta.status : "done", replies: result?.replies ?? [], reports: result?.reports ?? [], declines };
+    });
+    // v4-26 rev.3: a roster observer reads a Thread of its own roster channels. Identity fields are
+    // client-supplied, so only a loopback connection plus this Host's authoritative roster authorize.
+    peer.on("observer/read", async (p: { threadId?: unknown; orderId?: unknown }) => {
+      const hidden = () => new RpcError("not_found", "no Thread you can read here; ask the orchestrator for its detail");
+      const rec = peer.meta.agentId ? this.registry.get(peer.meta.agentId) : undefined;
+      if (!local || !rec || rec.host !== this.host || !rec.team || !rec.teamChannel || !rec.member || typeof p?.threadId !== "string") throw hidden();
+      const roster = this.teamRecords.get(rosterKey({ host: this.host, team: rec.team, channel: rec.teamChannel }));
+      const entry = roster?.authoritative && !roster.removed ? roster.members.find((m) => m.name === rec.member) : undefined;
+      if (!entry?.observer) throw hidden();
+      const allowed = new Set(entry.channels?.length ? entry.channels : [roster!.channel]);
+      const meta = this.metas.get(p.threadId) ?? this.store.getThread(p.threadId);
+      if (!meta || meta.mirror) throw hidden();
+      const parent = !meta.channel && meta.parentThreadId ? this.metas.get(meta.parentThreadId) ?? this.store.getThread(meta.parentThreadId) : undefined;
+      if (!allowed.has(meta.channel ?? parent?.channel ?? DEFAULT_CHANNEL)) throw hidden();
+      const orderId = typeof p.orderId === "string" ? p.orderId : meta.orderId;
+      const order = this.findParentOrder(orderId, meta.threadId);
+      if (!order || order.threadId !== meta.threadId) throw hidden();
+      const result = await this.orderResult(meta.threadId, orderId);
+      const declines = this.store.readOrderEvents(meta.file, orderId).flatMap(({ event }) =>
+        event.type === "order.declined" ? [{ agentId: event.agentId, ...(this.registry.get(event.agentId)?.address ? { address: this.registry.get(event.agentId)!.address } : {}), reason: event.reason }] : []);
+      const BODY = 8000;
+      return {
+        threadId: meta.threadId, orderId, summary: meta.summary,
+        status: meta.orderId === orderId ? meta.status : "done",
+        from: order.from.address,
+        body: order.body.length > BODY ? order.body.slice(0, BODY) : order.body,
+        ...(order.body.length > BODY ? { bodyLength: order.body.length } : {}),
+        attachments: (order.attachments ?? []).map((a) => ({ name: a.name, size: a.size })),
+        replies: result?.replies ?? [], reports: result?.reports ?? [], declines,
+      };
     });
     peer.on("thread/subscribe", (p: { threadId: string }) => {
       this.subscribe(p.threadId, peer);

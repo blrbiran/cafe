@@ -349,7 +349,7 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       "- When asked to watch: reply that you follow the channel through digests, that you are woken only for failed Orders and members waiting for input, and that you will say what you saw when asked. Do not promise continuous watching.",
       "- When asked what you saw: answer from the digests you received, say the time span they cover (you only have digests since you started), and name the Thread of each anomaly.",
       ...(readOnly
-        ? ["- You learn what happens from one channel digest each interval. You cannot run commands: the digest is your view of the channel; ask the orchestrator when you need a Thread's detail."]
+        ? ["- You learn what happens from one channel digest each interval. You cannot run commands: the digest is your view of the channel. To read a Thread in full, call cafe_result({ threadId }) with the id from the digest; ask the orchestrator only if that fails."]
         : [
           `- You learn what happens from one channel digest each interval; to read detail, use \`cafe channel threads ${channel}\` and \`cafe thread <id>\`.`,
           // #123: say how to get a full answer in one step; a digest clips long replies.

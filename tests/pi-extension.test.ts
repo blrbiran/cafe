@@ -311,6 +311,9 @@ describe("pi extension", () => {
     expect(entry.lastReplyLength).toBe(11 + 1985 + 19 + 180);
     const shown = pi.sent.find((s) => s.message.customType === "cafe-digest" && s.message.content.includes("NODE_TOO_OLD"))!;
     expect(shown.message.content).toContain("chars; start and end shown");
+    // v4-26 rev.3: the line names its Thread and how to read all of it.
+    expect(shown.message.content).toMatch(/\[thread \w+\]/);
+    expect(shown.message.content).toMatch(/cafe_result\(\{ threadId: "\w+" \}\) reads it all/);
   });
 
   it("observes failures omitted from the visible digest while busy", async () => {
