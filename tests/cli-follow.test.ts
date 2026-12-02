@@ -66,21 +66,19 @@ function deps(overrides: Partial<FollowDeps> & { stream: FollowDeps["stream"] })
 describe("follow() enforces its timeout without the reader's cooperation (#258)", () => {
   it("resolves a timeout and cancels the Order even when the stream never ends", async () => {
     const d = deps({ stream: stuckStream() });
-    const started = Date.now();
+    // The whole point: the promise settles on the timer, not when the reader gives up — the stream
+    // never ends, so settling at all is the proof (#265: no wall-clock bound).
     await expect(follow("T1", { orderId: "O1", timeoutMs: 200 }, d)).rejects.toThrow(/gave up waiting on thread T1 after 0s/);
-    // The whole point: the promise settles on the timer, not when the reader gives up.
-    expect(Date.now() - started).toBeLessThan(2_000);
     expect(d.cancelled).toEqual([{ threadId: "T1", orderId: "O1" }]);
   });
 
   it("exits on SIGINT even when the stream never ends, and cancels the Order", async () => {
     let fire!: () => void;
     const d = deps({ stream: stuckStream(), sigint: (fn) => ((fire = fn), () => {}) });
-    const started = Date.now();
+    // The stream never ends and there is no timeout: only SIGINT can settle this (#265: by cause).
     const run = follow("T2", { orderId: "O2" }, d);
     setTimeout(() => fire(), 50);
     await run;
-    expect(Date.now() - started).toBeLessThan(2_000);
     expect(d.cancelled).toEqual([{ threadId: "T2", orderId: "O2" }]);
   });
 

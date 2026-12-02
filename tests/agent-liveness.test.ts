@@ -38,10 +38,9 @@ describe("agent liveness (#276)", () => {
     cleanup.push(d.stop);
     const frozen = await frozenAgent(d.addr, "frozen");
     expect(d.daemon.registry.get(frozen.agentId)?.status).toBe("idle");
-    const started = Date.now();
+    // misses (3) × interval, plus the first tick; the old behavior was "never". The no-ack probe is
+    // 60 s away and no Order was sent, so only the ping can take it offline (#265: by cause).
     await waitFor(() => !d.daemon.registry.get(frozen.agentId) || d.daemon.registry.get(frozen.agentId)!.status === "offline", 3000);
-    // misses (3) × interval, plus the first tick; far below the old "never".
-    expect(Date.now() - started).toBeLessThan(2000);
   });
 
   it("an Order that fails `no ack` probes the target at once and takes it offline", async () => {
@@ -53,9 +52,8 @@ describe("agent liveness (#276)", () => {
     cleanup.push(() => c.close());
     const order = await c.ask({ body: "are you there?", to: "frozen" });
     await waitFor(() => d.daemon.thread(order.threadId)?.events.some((e) => e.event.type === "order.failed") ?? false, 5000);
-    const failedAt = Date.now();
+    // The ping is 60 s away, so going offline inside this wait can only be the probe (#265: by cause).
     await waitFor(() => !d.daemon.registry.get(frozen.agentId) || d.daemon.registry.get(frozen.agentId)!.status === "offline", 3000);
-    expect(Date.now() - failedAt).toBeLessThan(1500);
   });
 
   it("never drops a healthy idle Agent", async () => {

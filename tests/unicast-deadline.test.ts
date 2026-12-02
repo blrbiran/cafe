@@ -113,11 +113,11 @@ describe("unicast has an upper bound (#60)", () => {
     const c = await customer(d.addr);
     cleanup.push(() => c.close());
 
-    const start = Date.now();
     // An explicit deadlineMs is the caller's absolute bound and is not extended by progress (#181).
+    // #265: the reason says which bound closed it ("deadline", not the default's "deadline_idle"),
+    // so no wall-clock bound is needed.
     const res = await c.ask({ body: "slow", to: "busy", deadlineMs: 500 });
     const events = await untilClosed(c, res.threadId, res.orderId, 5000);
-    expect(Date.now() - start).toBeLessThan(4000);
     expect(events.find((e) => e.event.type === "order.failed")?.event).toMatchObject({ reason: "deadline" });
   });
 

@@ -7,7 +7,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Command, CommanderError } from "commander";
-import { isOrchestratorDuty, onlineVersions, orderReplyView, renderTeamPlaybook, SUBTHREAD_REPLY_CHARS, subthreadReplyNote, type AgentRecord, type DaemonRecord, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { isOrchestratorDuty, memberAccess, onlineVersions, orderReplyView, renderTeamPlaybook, SUBTHREAD_REPLY_CHARS, subthreadReplyNote, type AgentRecord, type DaemonRecord, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { assertDaemonAddress, cafeHome, CONFIG_KEYS, configApplyMode, configKeyPath, isConfigKey, configInitialized, homeId, defaultExtensionPath, diffConfig, discoverRoots, formatRoutingStats, listRouterModels, loadConfig, runDaemon, saveConfig, setConfigValue, type RoutingStats } from "@cafe/daemon";
 import { fingerprintOf, generateHostKeyPair, hostIdFromCertificate, issuedBy, issueLeaf, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, sanList } from "../../daemon/src/tls/certs.ts";
@@ -30,7 +30,7 @@ import { PRESETS, presetCommand, serve } from "./serve.ts";
 import { BRIDGED_AGENTS, runBridge, type AgentKind } from "./bridge/barista.ts";
 import { runSessionHost, type HostMessage } from "./bridge/session-host.ts";
 import { CodexTuiEngine } from "./bridge/codex-tui.ts";
-import { discoverTeamRoster, skippedTeamRosterWarning, teamRosterNotFound } from "./team-roster.ts";
+import { defaultAccessNotice, discoverTeamRoster, memberAccessNote, skippedTeamRosterWarning, teamRosterNotFound } from "./team-roster.ts";
 import { cafeFileIsGitTracked, runInit } from "./init.ts";
 import { extensionFreshness, freshnessAdvice, loadsExtension, memberFreshnessNote, extensionPackageDir, installPiExtension, ompExtensionCommand, ompExtensionState, piExtensionState, removePiExtension, summarizeProcessError } from "./extension.ts";
 import { doctorSummary, runDoctor } from "./doctor.ts";
@@ -2173,6 +2173,8 @@ team
     const trackedWarning = trackedRosterWarning(rosterDir);
     if (trackedWarning) console.error(trackedWarning);
     if (ignored.length) console.error(tuiAccessNotice(ignored));
+    const accessNotice = defaultAccessNotice(spec.members);
+    if (accessNotice) console.error(accessNotice);
     const unknown = names.filter((n) => !spec.members.some((m) => m.name === n));
     if (unknown.length) throw new Error(`unknown member(s): ${unknown.join(", ")}; roster: ${spec.members.map((m) => m.name).join(", ")}`);
     const selected = names.length ? spec.members.filter((m) => names.includes(m.name)) : spec.members;
@@ -2251,6 +2253,9 @@ team
     // #127: members whose `.cafe` access was dropped because they run in a terminal (TUI). Known when
     // the roster file is read here (--dir or the current directory), so status can say it per member.
     let ignoredAccess: string[] = [];
+    // v4-24: what each member may do, judged from the roster on this Host's disk; a published roster
+    // from another Host may be run differently (an older daemon), so it gets no access column.
+    let localMembers: Array<import("@cafe/protocol").AccessMember> | undefined;
     if (name) {
       const matches = published.filter((entry) => entry.team === name && (!o.host || entry.host === o.host) && (!o.channel || entry.channel === o.channel));
       if (!matches.length) {
@@ -2267,11 +2272,18 @@ team
       const found = rosterPath ? rosterAt(rosterPath) : rosterAtFromCwd(process.cwd());
       const spec = found.team;
       ignoredAccess = found.ignored;
+      localMembers = spec.members;
       const local = (await api<{ host: string }>("/api/health")).host;
       const matchingRoster = all.filter((entry) => entry.team === spec.name && entry.channel === spec.channel);
       t = matchingRoster.find((entry) => entry.host === local) ?? matchingRoster[0];
       if (!t) return out(`team ${spec.name}: no roster published yet (run cafe team sync or cafe team start)`, null);
     }
+    const accessFields = (memberName: string) => {
+      const local = localMembers!.find((entry) => entry.name === memberName);
+      if (!local) return {};
+      const { access } = memberAccess(local, localMembers!);
+      return access === "host-managed" ? {} : { access, accessNote: memberAccessNote(local, localMembers!) };
+    };
     const rows = t.roster.map((m: any) => ({
       member: m.name,
       duty: m.duty ?? "-",
@@ -2285,6 +2297,7 @@ team
       ...(m.processStartedAt ? { processStartedAt: m.processStartedAt } : {}),
       ...(m.agent ? { agent: m.agent } : {}),
       ...(m.mode === "tui" && ignoredAccess.includes(m.name) ? { accessIgnored: true } : {}),
+      ...(localMembers && m.mode !== "tui" ? accessFields(m.name) : {}),
     }));
     // #200: show when each member's process registered, so a terminal started before the last
     // extension/CLI change is visible instead of guessed from behaviour. A member that started
@@ -2295,13 +2308,17 @@ team
     const extFresh = extensionFreshness(defaultExtensionPath());
     const started = (r: any) => (r.processStartedAt ? ` started ${time(r.processStartedAt)}` : r.registeredAt ? ` connected ${time(r.registeredAt)}` : "");
     const staleNote = (r: any) => memberFreshnessNote(r, extFresh?.missing ? undefined : extFresh?.mtime);
-    const lines = rows.map((r: any) => `${r.status.padEnd(8)} ${r.member.padEnd(16)} ${r.duty.padEnd(14)} ${r.mode.padEnd(8)} ${r.address}${r.mode === "tui" ? (r.accessIgnored ? " (access in .cafe not enforced: this terminal's own permissions apply)" : " (permissions managed by terminal)") : ""}${r.observer ? " (observer)" : ""}${r.currentThread ? `  thread ${r.currentThread}` : ""}${r.status !== "offline" ? started(r) : ""}${staleNote(r)}`);
+    const lines = rows.map((r: any) => `${r.status.padEnd(8)} ${r.member.padEnd(16)} ${r.duty.padEnd(14)} ${r.mode.padEnd(8)} ${r.address}${r.mode === "tui" ? (r.accessIgnored ? " (access in .cafe not enforced: this terminal's own permissions apply)" : " (permissions managed by terminal)") : ""}${r.accessNote ?? ""}${r.observer ? " (observer)" : ""}${r.currentThread ? `  thread ${r.currentThread}` : ""}${r.status !== "offline" ? started(r) : ""}${staleNote(r)}`);
     out(
       [
         heading(t),
         ...lines,
       ].join("\n"),
-      t,
+      // v4-24: a local roster's members carry their effective access in JSON too.
+      localMembers ? { ...t, roster: t.roster.map((m: any) => {
+        const { accessNote: _note, ...fields } = m.mode !== "tui" ? accessFields(m.name) as { access?: string; accessNote?: string } : {};
+        return { ...m, ...fields };
+      }) } : t,
     );
   });
 team
@@ -2343,6 +2360,8 @@ team
       const trackedWarning = trackedRosterWarning(rosterDir);
       if (trackedWarning) console.error(trackedWarning);
       if (ignored.length) console.error(tuiAccessNotice(ignored));
+      const accessNotice = defaultAccessNotice(spec.members);
+      if (accessNotice) console.error(accessNotice);
       const result = await startTeamMembers(rosterDir, { members: spec.members.map((m) => m.name), sync: true }, { team: spec, sync: true }) as { publishPending?: boolean };
       out(`roster ${spec.name} (#${spec.channel}) synced locally${result.publishPending ? "; Root publication pending" : ""} from ${rosterDir}`, result);
     } catch (error) {
@@ -2391,12 +2410,19 @@ team
     const all = await api<any[]>("/api/teams");
     const local = (await api<{ host: string }>("/api/health")).host;
     const t = all.find((x) => x.team === spec.name && x.host === local) ?? all.find((x) => x.team === spec.name);
+    // v4-24: access is judged from this roster on disk (the file the daemon launches from).
+    const accessOf = (name: string) => {
+      const local = spec.members.find((m) => m.name === name);
+      const access = local ? memberAccess(local, spec.members).access : undefined;
+      return access === "read-only" || access === "write" ? { access } : {};
+    };
     const roster = (t?.roster ?? spec.members).map((m: any) => ({
       name: m.name,
       ...(m.duty ? { duty: m.duty } : {}),
       ...(m.dutyAliases?.length ? { dutyAliases: m.dutyAliases } : {}),
       online: m.status ? m.status !== "offline" : false,
       ...(m.observer ? { observer: true } : {}),
+      ...accessOf(m.name),
     }));
     const orch = roster.find((m: any) => isOrchestratorDuty(m.duty));
     if (!orch) throw new Error(`team ${spec.name} has no orchestrator`);
@@ -2404,7 +2430,7 @@ team
     const text = renderTeamPlaybook({
       team: spec.name!,
       channel: spec.channel!,
-      self: { name: self.name, ...(self.duty ? { duty: self.duty } : {}), online: true, ...(selfEntry?.observer ? { observer: true } : {}) },
+      self: { name: self.name, ...(self.duty ? { duty: self.duty } : {}), online: true, ...(selfEntry?.observer ? { observer: true } : {}), ...accessOf(self.name) },
       orchestrator: orch.name,
       roster,
     });

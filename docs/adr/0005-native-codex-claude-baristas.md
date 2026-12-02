@@ -13,6 +13,8 @@ Codex 和 Claude Code 没有 pi 那样的扩展接口，cafe 用一个**桥接�
 4. 一个桥接进程同时只跑一个 turn，后来的 Order 排队；Order 一到就开始处理（不恢复 `accept: confirm`）。
 5. `cafe prune` 删 Thread 时一并删掉映射；Codex / Claude 自己的会话记录不动。
 
+**2026-12-02 修订（v4-24，#282）**：上面的"默认只读"适用于 `cafe barista start`。`.cafe` 名册里的 codex/claude 成员按名册角色取默认值：目录独占的干活成员默认 `workspace-write`（仍限于工作区，永不全权限），前台、observer 和共用目录的成员默认只读。见 `docs/specs/v4-24-member-default-access.md`。
+
 ## Consequences
 
 - ~~Barista 列表只显示"后台运行"~~：v3-2 起 Agent 上报种类和只读 / 可写，网页和 `cafe agents` 都标出来（`docs/specs/v3-2-agent-kind.md`）。

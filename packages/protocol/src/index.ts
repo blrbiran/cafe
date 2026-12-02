@@ -9,6 +9,54 @@ export const ACK_TIMEOUT_MS = 30_000;
 export function isOrchestratorDuty(duty: string | undefined): boolean {
   return (duty ?? "").trim().toLowerCase() === "orchestrator";
 }
+
+/** The roster fields that decide a member's access (v4-24). */
+export interface AccessMember { name: string; mode?: "headless" | "tui"; dir?: string; duty?: string; observer?: boolean; access?: "read-only" | "write" }
+export type MemberAccess =
+  | { access: "host-managed"; why: "terminal" }
+  | { access: "read-only" | "write"; why: "explicit" }
+  | { access: "read-only"; why: "observer" | "front-door" }
+  | { access: "read-only"; why: "shared"; with: string }
+  | { access: "write"; why: "own-directory" };
+
+/** A roster-relative directory as path segments, resolved lexically against a deep virtual root. */
+function rosterDirSegments(dir: string | undefined): string[] {
+  const out = ["\0r0", "\0r1", "\0r2", "\0r3", "\0r4", "\0r5", "\0r6", "\0r7"];
+  for (const part of (dir ?? ".").split(/[\\/]+/)) {
+    if (!part || part === ".") continue;
+    if (part === "..") out.pop();
+    else out.push(part);
+  }
+  return out;
+}
+function rosterDirsOverlap(a: string | undefined, b: string | undefined): boolean {
+  const [x, y] = [rosterDirSegments(a), rosterDirSegments(b)];
+  const n = Math.min(x.length, y.length);
+  for (let i = 0; i < n; i++) if (x[i] !== y[i]) return false;
+  return true;
+}
+/** A working member: headless, no explicit access, not the front door, not an observer. */
+function defaultWorker(m: AccessMember): boolean {
+  return (m.mode ?? "headless") !== "tui" && m.access === undefined && !m.observer && !isOrchestratorDuty(m.duty);
+}
+
+/**
+ * v4-24 (#282): what a team member may do. A working member whose directory is its own can run
+ * commands and change files by default; the front door and observers read; a terminal is the
+ * person's. A default never conflicts: a working member whose directory (lexically) is the same as
+ * or nested with a terminal's, an explicit writer's or another working member's stays read-only, so
+ * an upgrade never makes a roster fail its write-scope check. An explicit `access` always wins.
+ */
+export function memberAccess(member: AccessMember, roster: readonly AccessMember[]): MemberAccess {
+  if ((member.mode ?? "headless") === "tui") return { access: "host-managed", why: "terminal" };
+  if (member.access) return { access: member.access, why: "explicit" };
+  if (member.observer) return { access: "read-only", why: "observer" };
+  if (isOrchestratorDuty(member.duty)) return { access: "read-only", why: "front-door" };
+  const other = roster.find((o) => o.name !== member.name &&
+    ((o.mode ?? "headless") === "tui" || o.access === "write" || defaultWorker(o)) &&
+    rosterDirsOverlap(member.dir, o.dir));
+  return other ? { access: "read-only", why: "shared", with: other.name } : { access: "write", why: "own-directory" };
+}
 export const HEARTBEAT_INTERVAL_MS = 30_000;
 export const HEARTBEAT_MISSES = 3;
 export const BROADCAST_DEADLINE_MS = 120_000;
@@ -234,10 +282,12 @@ export function describeRosterChange(update: TeamRosterUpdate): string {
  */
 export function renderTeamPlaybook(input: { team: string; channel: string; self: TeamRosterEntry; orchestrator: string; roster: TeamRosterEntry[]; fullTextAvailable?: boolean }): string {
   const { team, channel, self, orchestrator, roster } = input;
+  // v4-24 (#282): a read-only headless member has no shell; never ask it to run a command.
+  const readOnly = self.access === "read-only";
   const who = `You are ${self.name}${self.duty ? ` (${self.duty})` : ""} in team "${team}", channel #${channel}. The team's orchestrator (front door) is ${orchestrator}.`;
   const lines = [
     who,
-    `Team roster: ${roster.map((m) => `${m.name}${m.duty ? `/${m.duty}` : ""}`).join(", ")}.`,
+    `Team roster: ${roster.map((m) => `${m.name}${m.duty ? `/${m.duty}` : ""}${m.access === "read-only" ? " (read-only)" : ""}`).join(", ")}.`,
     "",
     "How the team talks:",
     `- Sending to "${team}" (or sending in #${channel} without a target) reaches the ORCHESTRATOR, not everyone.`,
@@ -245,7 +295,9 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
     "- broadcast: true is the only way to reach every member. Use it only when the person explicitly asked everyone.",
     "- A question about an assignment goes back to the asker with escalate: true; never broadcast a clarification.",
     "- Use collect: \"all\" only when you need every target's answer; otherwise the first final answer closes the turn.",
-    "- The roster can change while you work. `cafe team status` (or the team roster note) is authoritative before a big assignment.",
+    readOnly
+      ? "- The roster can change while you work. The team roster note is authoritative before a big assignment."
+      : "- The roster can change while you work. `cafe team status` (or the team roster note) is authoritative before a big assignment.",
     "- Channels are scopes, not privacy boundaries.",
     "",
   ];
@@ -261,7 +313,7 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
         ? (self.toolFeatures.includes("delegate")
           ? ["- In Pi/OMP, use the registered cafe_ask tool with delegate: true to link the assignment to the active Order. Use the registered runtime for Agent delegation."]
           : ["- This process's cafe_ask has no delegate option (older build): assign work by telling the member directly, and restart the member to gain delegate."])
-        : ["- In Pi/OMP, use the registered cafe_ask tool with delegate: true to link the assignment to the active Order. If cafe_ask has no delegate option, this process runs an older build: confirm with `cafe_ask --help` and restart it before relying on multi-step delegation."]),
+        : ["- In Pi/OMP, use the registered cafe_ask tool with delegate: true to link the assignment to the active Order. If cafe_ask has no delegate option, this process runs an older build: check whether the cafe_ask tool lists a delegate parameter, and restart it before relying on multi-step delegation."]),
       "- Send an interim only when the plan changes or something blocks; the person sees it without anyone being woken. In Pi/OMP, use cafe_reply with finalResult: true to submit the result of the active Order. If you already answered the original Order, use cafe_reply with reportThreadId and reportOrderId.",
       ...(self.toolFeatures && !self.toolFeatures.includes("delegate")
         ? ["- Multi-step work needs delegate, which this process lacks: restart the member to gain it. Until then, send each step as an explicit order with to: \"<member>\" and report what was done with cafe_reply({ finalResult: true })."]
@@ -271,6 +323,8 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       "- Answer yourself only when it needs no file changes and no commands beyond reading. Anything else goes to the member whose duty fits; if no member fits, say so in your reply and why you did it yourself.",
       "- Report to whoever asked you (a person or an Agent) with a normal reply. Say what was done, where (branch and commit when code changed), and what is still open; merging stays with the person unless they asked for it.",
       "- When you assign a review, name the branch and the commit to review.",
+      // v4-24 (#282): a read-only member has no shell; the roster line marks it.
+      "- Assign anything that needs a command (tests, a build, a checkout, a commit) to a member that can run commands; members marked (read-only) cannot.",
       // v4-22 (r48): a wake turn has no active Order; its plain text was lost.
       "- Text you write after a delegated task finishes reaches nobody unless you send it with cafe_reply (finalResult: true, or reportThreadId and reportOrderId).",
       // r48: told by the monitor that a person's request had failed, the front door resent it on its
@@ -283,9 +337,13 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
     lines.push(
       "Your job as an observer:",
       "- Normal routing excludes you. Acknowledge and reply to directly addressed Orders. Do not act on Orders you only saw in a digest.",
-      `- You learn what happens from one channel digest each interval; to read detail, use \`cafe channel threads ${channel}\` and \`cafe thread <id>\`.`,
-      // #123: say how to get a full answer in one step; a digest clips long replies.
-      `- For a full answer without opening every Thread, run \`cafe channel threads ${channel} --full\`; the digest only carries a preview.`,
+      ...(readOnly
+        ? ["- You learn what happens from one channel digest each interval. You cannot run commands: the digest is your view of the channel; ask the orchestrator when you need a Thread's detail."]
+        : [
+          `- You learn what happens from one channel digest each interval; to read detail, use \`cafe channel threads ${channel}\` and \`cafe thread <id>\`.`,
+          // #123: say how to get a full answer in one step; a digest clips long replies.
+          `- For a full answer without opening every Thread, run \`cafe channel threads ${channel} --full\`; the digest only carries a preview.`,
+        ]),
       "- Speak up only when something is wrong: a claim of completion that did not happen, a mis-route, repeated delivery, or context that is clearly bloated.",
       // #128 (owner decision 2026-12-01): a write-access observer records what it found itself; the
       // ledger path lives in its own description (per team), never in this shared template.
@@ -295,26 +353,36 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
           `- Then tell the orchestrator in one line with to: \"${orchestrator}\" which entry you wrote; do not take over the fix.`,
         ]
         : [`- Report an anomaly to the orchestrator with to: \"${orchestrator}\" in one short message; do not take over the fix.`]),
-      "- Base a conclusion on what you actually ran or read; one sample is not a pattern.",
+      readOnly ? "- Base a conclusion on what you actually read; one sample is not a pattern." : "- Base a conclusion on what you actually ran or read; one sample is not a pattern.",
     );
   } else {
     lines.push(
       "Your job as a member:",
-      "- Do the work in this Order, then reply to it. Keep the reply short: what changed, where, what is blocked.",
+      readOnly
+        ? "- Do the work in this Order, then reply to it. Keep the reply short: what you found, where, what is blocked."
+        : "- Do the work in this Order, then reply to it. Keep the reply short: what changed, where, what is blocked.",
       "- Need a decision or a clarification? Escalate to the asker with escalate: true; do not ask the whole team.",
       "- Status reports go to the orchestrator with to: \"<orchestrator>\", not to everyone.",
       // #127: a boundary, so a member does not wander outside its Order.
       "- Do only what this Order asks. If you notice something else, say so in the reply instead of fixing it.",
       "- Do not change paths outside your roster directory; when scope is unclear, escalate rather than expanding it.",
-      // #127: a cause without evidence was generalized from one failed run.
-      "- When you report a cause, include the command you ran and its raw output; one sample is not a pattern.",
-      // #124: cafe never runs git; say where the change is so the front door and the person can find it.
-      "- If you changed files in a git repository, name the branch and the commit in your reply; do not merge unless the Order asks for it.",
-      // r48: "tests pass" must be checkable by the next reader, not taken on someone's word.
-      "- When you say tests pass, paste the command and the last lines of its raw output.",
-      // r48 (owner chose option b): a read-only reviewer had no shell and could only trust the
-      // developer. The reviewer runs the tests itself on the exact commit, in its own directory.
-      "- When you review a change, check out the exact commit in your own directory (git checkout --detach <commit>) and run its tests yourself. Do not commit in a review; report findings. If you cannot run them, say so plainly.",
+      ...(readOnly
+        ? [
+          // v4-24 (#282): read-only here means no shell; ask for what it can do, never for a command.
+          "- When you report a cause, quote what you read (file and line); one sample is not a pattern.",
+          "- You are read-only here: you can read files but cannot run commands or change files. If an Order needs a command run (tests, a build, a checkout), say so in your reply and name a member who can run it; never report a result you did not see.",
+        ]
+        : [
+          // #127: a cause without evidence was generalized from one failed run.
+          "- When you report a cause, include the command you ran and its raw output; one sample is not a pattern.",
+          // #124: cafe never runs git; say where the change is so the front door and the person can find it.
+          "- If you changed files in a git repository, name the branch and the commit in your reply; do not merge unless the Order asks for it.",
+          // r48: "tests pass" must be checkable by the next reader, not taken on someone's word.
+          "- When you say tests pass, paste the command and the last lines of its raw output.",
+          // r48 (owner chose option b): the reviewer runs the tests itself on the exact commit, in its
+          // own directory. v4-24: only a member that can run commands is told so.
+          "- When you review a change, check out the exact commit in your own directory (git checkout --detach <commit>) and run its tests yourself. Do not commit in a review; report findings. If you cannot run them, say so plainly.",
+        ]),
     );
   }
   return lines.join("\n");

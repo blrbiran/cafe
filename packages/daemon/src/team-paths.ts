@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { sameJson } from "@cafe/protocol";
+import { memberAccess, sameJson, type AccessMember } from "@cafe/protocol";
 import { readCafeFile } from "@cafe/protocol/cafe-file";
 
 export type PathGrantState = "active" | "stale" | "revoked" | "revoked-pending";
@@ -153,12 +153,25 @@ export function revokeMemberPath(home: string, grantId: string, state: "revoked"
   return { ...grant };
 }
 
-export function effectiveMemberAccess(member: { mode?: "headless" | "tui"; access?: "read-only" | "write" }, mode = member.mode ?? "headless"): "read-only" | "write" | "host-managed" {
-  if (mode === "tui") {
+/**
+ * v4-24: a member's effective access, judged against its FULL roster (a working member with a
+ * directory of its own defaults to write; see `memberAccess`). Pass the whole roster even when only
+ * a subset is being started, or a shared directory would go unnoticed.
+ */
+export function effectiveMemberAccess(member: AccessMember, roster: readonly AccessMember[]): "read-only" | "write" | "host-managed" {
+  if ((member.mode ?? "headless") === "tui") {
     if (member.access !== undefined) throw new Error("TUI member access cannot be set; Cafe cannot restrict tools inside a user-owned terminal");
     return "host-managed";
   }
-  return member.access ?? "read-only";
+  return memberAccess(member, roster.some((m) => m.name === member.name) ? roster : [...roster, member]).access;
+}
+
+/**
+ * v4-24: the access the roster DECLARES, normalized as before v4-24 (`access ?? read-only`). The launch
+ * hash uses it, so an upgrade that only changes the default is not mistaken for an edited roster.
+ */
+export function declaredMemberAccess(member: AccessMember): "read-only" | "write" | "host-managed" {
+  return (member.mode ?? "headless") === "tui" ? "host-managed" : member.access ?? "read-only";
 }
 
 /**

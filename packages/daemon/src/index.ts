@@ -309,7 +309,7 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
       daemon.supervisor = supervisor;
       await daemon.recoverTeamRelocation();
       if (reaped) daemon.log(`reaped ${reaped} barista worker group(s) left by a previous daemon`);
-      for (const why of skipped) daemon.log(`barista reap skipped: ${why}`);
+      for (const why of skipped) daemon.log(`barista restore/reap skipped: ${why}`);
     } catch (err) {
       daemon.log(`barista supervisor unavailable: ${(err as Error).message}`);
     }

@@ -104,6 +104,37 @@ describe("team setup guidance", () => {
     expect(selected.status, selected.stderr).toBe(0);
     expect(selected.stdout).toContain("second");
   });
+  // v4-24 (#282): the person is told who can run commands, at sync and per member in status.
+  it("says which members can run commands by default and which share a directory (v4-24)", async () => {
+    const d = await startDaemon("access-host", { mode: "root", noSupervisor: false });
+    cleanup.push(d.stop);
+    const roster = join(d.home, "access-roster");
+    for (const dir of ["", "dev", "shared"]) mkdirSync(join(roster, dir), { recursive: true });
+    writeFileSync(join(roster, ".cafe"), [
+      "name: access-team",
+      "team:",
+      "  members:",
+      "    - { name: orch, duty: orchestrator, dir: . }",
+      "    - { name: dev, duty: developer, dir: dev }",
+      "    - { name: a, duty: tester, dir: shared }",
+      "    - { name: b, duty: tester, dir: shared }",
+      "",
+    ].join("\n"));
+    const sync = await cafeAsync(d.home, d.addr, "team", "sync", "--dir", roster);
+    expect(sync.status, sync.stderr).toBe(0);
+    expect(sync.stderr).toContain("Can run commands and change files (default for a working member): dev.");
+    expect(sync.stderr).toContain("Read-only by default because its directory is shared: a (with b), b (with a).");
+    const status = await cafeAsync(d.home, d.addr, "team", "status", "--dir", roster);
+    expect(status.status, status.stderr).toBe(0);
+    expect(status.stdout).toMatch(/dev .*\(can run commands and change files\)/);
+    expect(status.stdout).toMatch(/orch .*\(read-only: cannot run commands\)/);
+    expect(status.stdout).toMatch(/ a .*directory shared with b/);
+    const json = await cafeAsync(d.home, d.addr, "--json", "team", "status", "--dir", roster);
+    expect(JSON.parse(json.stdout).roster.find((r: { name: string }) => r.name === "dev")).toMatchObject({ access: "write" });
+    // A published roster looked up by name may run on another Host: no access column.
+    const named = await cafeAsync(d.home, d.addr, "team", "status", "access-team");
+    expect(named.stdout).not.toContain("can run commands");
+  });
   it("uses the nearest readable parent team roster when a member copy is malformed (#239)", async () => {
     const d = await startDaemon("roster-fallback-cli", { mode: "root", noSupervisor: false });
     cleanup.push(d.stop);
@@ -1255,7 +1286,6 @@ describe("cafe daemon start reports why the daemon did not start", () => {
     await new Promise<void>((r) => free.close(() => r()));
     const h = home();
     writeFileSync(join(h, "config.yml"), stringify({ host: "busy", token: "t0k", port: main, mode: "root", security: { mode: "tls", tls: { port } } }));
-    const t0 = Date.now();
     const r = await new Promise<{ code: number | null; stderr: string }>((resolveP) => {
       const p = spawn(process.execPath, [BIN, "daemon", "start"], { env: { ...process.env, CAFE_HOME: h, CAFE_DAEMON: "", CAFE_TOKEN: "" } });
       let stderr = "";
@@ -1265,7 +1295,8 @@ describe("cafe daemon start reports why the daemon did not start", () => {
     expect(r.code).not.toBe(0);
     expect(r.stderr).toContain(`TLS port ${port} is already in use`);
     expect(r.stderr).toContain("cafe config set security.tls.port");
-    expect(Date.now() - t0).toBeLessThan(4_500);
+    // Not the full wait: that path says "still starting after N s" (#265: by cause, not wall clock).
+    expect(r.stderr).not.toContain("still starting");
   }, 20_000);
 });
 

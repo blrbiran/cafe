@@ -99,10 +99,14 @@ TeamMember = {
 }
 ```
 
+**Default (v4-24, #282):** without `access:`, a working headless member whose directory is its own
+resolves to `write`; the front door, observers and members sharing a directory resolve to
+`read-only`. See `docs/specs/v4-24-member-default-access.md`.
+
 `access` (#127, round 47 clarification) is enforced only for **headless** members:
 
 - codex / claude: the Bridge's sandbox (`read-only` by default, `workspace-write` with `access: write`).
-- pi / omp: `access: read-only` (the default) starts the member only after a real preflight proves the
+- pi / omp: `access: read-only` (explicit, or the default for the roles above) starts the member only after a real preflight proves the
   runtime's tool set is the read-only allowlist (`scripts/readonly-runtime-probe.mjs`); a runtime that
   fails it is not started (`tool_leak` / `unsupported_runtime` in `cafe team status`), never started
   writable. `access: write` starts it with its normal tools.

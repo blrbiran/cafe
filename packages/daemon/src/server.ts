@@ -1324,7 +1324,8 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
           const publishPending = daemon.teamPublishPending(rosterDir);
           return send(res, 200, { published: !publishPending, publishPending, team: doc.team.name, ...reconciliation });
         }
-        return send(res, 200, sup.startTeam(rosterDir, { ...doc.team, members: doc.team.members.filter((m) => names.includes(m.name)) }));
+        // v4-24: defaults are judged against the whole roster, not the selected names.
+        return send(res, 200, sup.startTeam(rosterDir, { ...doc.team, members: doc.team.members.filter((m) => names.includes(m.name)) }, true, doc.team.members));
       }
       if (member !== undefined) {
         if (typeof member !== "string" || !member) throw new RpcError("bad_request", "member must be a roster name");
@@ -1340,7 +1341,7 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
         if (!sup) throw new RpcError("unavailable", "barista supervisor disabled");
         daemon.publishRoster(rosterDir, loaded.team);
         const one = { ...loaded.team, members: loaded.team.members.filter((m) => m.name === member) };
-        return send(res, 200, sup.startTeam(rosterDir, one));
+        return send(res, 200, sup.startTeam(rosterDir, one, true, loaded.team.members));
       }
       // Only cafe's own agents (#65). A free-form `bin`/`args` meant any local executable could be
       // started with any argv by any page that reached this API; `cafe barista start --agent` is the
