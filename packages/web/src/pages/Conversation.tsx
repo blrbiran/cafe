@@ -15,7 +15,7 @@ interface Turn {
   startedAt: number;
   decision?: RoutingDecision;
   replies: { agentId: string; text: string; final: boolean; at: number; source?: "agent" | "operator"; attachments?: Attachment[]; report?: boolean; late?: boolean }[];
-  declines: { agentId: string; reason: string; at: number }[];
+  declines: { agentId: string; reason: string; at: number; unavailable?: boolean }[];
   /** `collect: all` deadline silences: recorded, but not a refusal (v4-11). */
   skips: { agentId: string; reason: string; at: number }[];
   /** #194: linked child Threads that finished during this turn (shown as system notes, not replies). */
@@ -23,6 +23,11 @@ interface Turn {
   failures: { agentId?: string; reason: string; at: number }[];
   acked: Set<string>;
   closed?: { status: ThreadStatus; at: number };
+}
+
+/** r55: this target already finished its part of the turn (answered, declined or skipped). */
+function turnAnswered(turn: Turn, agentId: string): boolean {
+  return turn.replies.some((r) => r.final && r.agentId === agentId) || turn.declines.some((d) => d.agentId === agentId) || turn.skips.some((d) => d.agentId === agentId);
 }
 
 /** Group a Thread's events into turns (one per Order), oldest first. */
@@ -73,7 +78,7 @@ function buildTurns(events: ThreadEnvelope[]): Turn[] {
       }
       case "order.declined":
         if (ev.skipped) turn.skips.push({ agentId: ev.agentId, reason: ev.reason, at: env.at });
-        else turn.declines.push({ agentId: ev.agentId, reason: ev.reason, at: env.at });
+        else turn.declines.push({ agentId: ev.agentId, reason: ev.reason, at: env.at, ...(ev.unavailable ? { unavailable: true } : {}) });
         break;
       case "order.failed":
         turn.failures.push({ agentId: ev.agentId, reason: ev.reason, at: env.at });
@@ -95,12 +100,16 @@ function turnOutcome(t: Dict, turn: Turn, active: boolean, agents: Record<string
     if (!turn.decision || targets.length === 0) return { tone: "info", text: t.routing };
     const pending = targets.filter((id) => !finals.some((r) => r.agentId === id) && !turn.declines.some((d) => d.agentId === id) && !turn.skips.some((s) => s.agentId === id));
     if (turn.acked.size === 0) return { tone: "info", text: t.delivering(names(pending.length ? pending : targets)) };
+    // r55 (v4-25): a member waiting at a dialog in its terminal is not "working" on this task.
+    const waiting = pending.filter((id) => agents[id]?.status !== "offline" && agents[id]?.waitingFor);
+    if (waiting.length) return { tone: "warn", text: t.waitingOutcome(names(waiting)) };
     return { tone: "info", text: t.working(names(pending.length ? pending : targets), t.dur(now - turn.startedAt)) };
   }
   if (turn.closed?.status === "cancelled") return { tone: undefined, text: t.cancelled };
   const operatorFinals = finals.filter((reply) => reply.source === "operator");
   if (operatorFinals.length) return { tone: "warn", text: t.operatorOverride(names(operatorFinals.map((reply) => reply.agentId))) };
   if (finals.length > 0) return { tone: "ok", text: t.answeredBy(names(finals.map((r) => r.agentId)), t.dur(finals[0]!.at - turn.startedAt)) };
+  if (turn.declines.length > 0 && turn.declines.every((d) => d.unavailable)) return { tone: "warn", text: t.nobodyUnavailable(names(turn.declines.map((d) => d.agentId))) };
   if (turn.declines.length > 0) return { tone: "warn", text: t.nobody(turn.declines.length) };
   if (finals.length === 0 && turn.skips.length > 0) return { tone: "info", text: t.skipped(turn.skips.length) };
   return { tone: "danger", text: t.noAnswer };
@@ -231,6 +240,10 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
   // #126: one label per party (a roster member reads `duty · team`); the raw address is never shown.
   const participants = [...new Set([askerOf(t, meta, false, agents).who, ...turns.flatMap((turn) => turn.replies.map((r) => whoAddress(r.agentId, agents, meta)))])];
   const waitingHere = Object.values(agents).filter((a) => a.status !== "offline" && a.waitingFor?.threadId === meta.threadId);
+  // r55 (v4-25): a target of this task waiting at a dialog for something else; this task is queued.
+  const queuedBehind = threadActive && last
+    ? (last.decision?.targets ?? []).map((id) => agents[id]).filter((a): a is AgentRecord => !!a && a.status !== "offline" && !!a.waitingFor && a.waitingFor.threadId !== meta.threadId && !turnAnswered(last, a.agentId))
+    : [];
   const routerText = last?.decision ? (t.router[last.decision.router] ?? last.decision.router) : "—";
 
   const stop = async (orderId: string) => {
@@ -283,6 +296,9 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
         : meta.status === "cancelled"
           ? <div key={a.agentId} className="well px-3 py-2 text-sm" data-tone="warn" role="status">{t.waitingAfterCancel(whoName(a.agentId, agents, meta), a.waitingFor!.title)}</div>
           : null)}
+      {queuedBehind.map((a) => (
+        <div key={`q-${a.agentId}`} className="well px-3 py-2 text-sm" data-tone="warn" role="status">{t.waitingQueued(whoName(a.agentId, agents, meta), a.waitingFor!.title)}</div>
+      ))}
       {!!detail.hiddenHeartbeats && (
         <p className="hint" role="status">{t.heartbeatsHidden(detail.hiddenHeartbeats)}</p>
       )}
@@ -576,7 +592,7 @@ function Replies({ turn, active, meta }: { turn: Turn; active: boolean; meta: Th
     ...turn.replies.map((r) => ({ key: `r-${r.at}-${r.agentId}`, who: r.agentId, at: r.at, tone: (r.late ? "info" : r.source === "operator" ? "warn" : r.final ? "ok" : "info") as Tone, kind: r.late && turn.closed?.status === "cancelled" ? t.kAfterCancel : r.report ? t.resultReport : r.late ? t.kLateAnswer : r.source === "operator" ? t.operatorOverrideLabel : r.final ? t.kAnswer : t.kPartial, text: r.text, md: true, attachments: r.attachments })),
     // #194: a linked child's conclusion, marked as a system note rather than a reply.
     ...turn.linked.map((l) => ({ key: `sub-${l.at}-${l.childThreadId}`, who: l.lastReply?.agentId ?? "", at: l.at, tone: (l.status === "failed" ? "warn" : "info") as Tone, kind: t.subthreadClosed, text: `${l.summary}${l.lastReply ? `\n\n${partyLabel({ id: l.lastReply.agentId, address: l.lastReply.address ?? l.lastReply.agentId }, agents, meta)}: ${l.lastReply.text}${l.lastReply.truncated || l.lastReply.text.length === SUBTHREAD_REPLY_CHARS ? `…\n\n${t.subthreadReplyClipped(l.lastReply.truncated && l.lastReply.length !== undefined ? l.lastReply.length : undefined)}` : ""}` : ""}`, md: false, attachments: undefined as Attachment[] | undefined })),
-    ...turn.declines.map((d) => ({ key: `d-${d.at}-${d.agentId}`, who: d.agentId, at: d.at, tone: "warn" as Tone, kind: t.kDecline, text: d.reason, md: false, attachments: undefined as Attachment[] | undefined })),
+    ...turn.declines.map((d) => ({ key: `d-${d.at}-${d.agentId}`, who: d.agentId, at: d.at, tone: "warn" as Tone, kind: d.unavailable ? t.kDeclineUnavailable : t.kDecline, text: d.reason, md: false, attachments: undefined as Attachment[] | undefined })),
     ...turn.skips.map((d) => ({ key: `s-${d.at}-${d.agentId}`, who: d.agentId, at: d.at, tone: "info" as Tone, kind: t.kSkipped, text: d.reason, md: false, attachments: undefined as Attachment[] | undefined })),
   ].sort((a, b) => a.at - b.at);
   return (
@@ -602,7 +618,7 @@ function Replies({ turn, active, meta }: { turn: Turn; active: boolean; meta: Th
           <AttachmentList items={r.attachments} />
         </div>
       ))}
-      {items.length === 0 && <div className="well hint px-4.5 py-3.5">{active ? t.noRepliesYet : t.noReplyFinal}</div>}
+      {items.length === 0 && <div className="well hint px-4.5 py-3.5">{active ? ((turn.decision?.targets ?? []).some((id) => agents[id]?.status !== "offline" && agents[id]?.waitingFor) ? t.noRepliesWaiting : t.noRepliesYet) : t.noReplyFinal}</div>}
     </section>
   );
 }
@@ -721,7 +737,7 @@ function DeliveryLog({ events, meta }: { events: ThreadEnvelope[]; meta: ThreadM
         text = t.stepReplaced;
         break;
       case "order.declined":
-        text = ev.skipped ? t.stepSkipped(name(ev.agentId)) : t.stepDeclined(name(ev.agentId));
+        text = ev.skipped ? t.stepSkipped(name(ev.agentId)) : ev.unavailable ? t.stepDeclinedUnavailable(name(ev.agentId)) : t.stepDeclined(name(ev.agentId));
         break;
       case "order.failed":
         text = t.stepFailed(name(ev.agentId), t.failReason[ev.reason] ?? ev.reason);

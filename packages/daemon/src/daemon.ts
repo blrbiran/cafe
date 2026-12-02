@@ -356,6 +356,11 @@ export function digestPreview(text: string): string {
 /** #292: how much of a result report the Thread row keeps (the journal has all of it). */
 const REPORT_META_CHARS = 4000;
 
+/** r55 (#292): the stored result report answers the Thread's current Order, not an earlier turn. */
+function currentFinalReport(meta: ThreadMeta): boolean {
+  return !!meta.finalReport && meta.finalReport.orderId === meta.orderId;
+}
+
 export class Daemon extends EventEmitter<DaemonEvents> {
   readonly config: CafeConfig;
   readonly store: Store;
@@ -1812,7 +1817,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         if (!latest) return summary;
         const { repliesTruncated: _clipped, repliesOmitted: _omitted, ...rest } = summary;
         // #292: with --full the conclusion is not clipped to a list preview either.
-        return { ...rest, replies: [latest], repliesFull: true, ...(m.finalReport ? { finalReport: m.finalReport } : {}) };
+        return { ...rest, replies: [latest], repliesFull: true, ...(currentFinalReport(m) ? { finalReport: m.finalReport } : {}) };
       }),
       hasMore: !!last,
       ...(last ? { nextCursor: `${last.lastActivityAt ?? last.createdAt}:${last.threadId}` } : {}),
@@ -6297,7 +6302,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       case "order.declined":
         // A grace skip is not a decline: with a late reply the same agent would sit in both lists (#101).
-        if (!ev.skipped) pushBounded(meta.declines, { agentId: ev.agentId, address: addr(ev.agentId), reason: ev.reason.slice(0, 300), at: env.at }, MAX_META_DECLINES);
+        // r55: `unavailable` (waiting at a dialog, timed out, shutting down) is not "this is not mine".
+        if (!ev.skipped) pushBounded(meta.declines, { agentId: ev.agentId, address: addr(ev.agentId), reason: ev.reason.slice(0, 300), at: env.at, ...(ev.unavailable ? { unavailable: true } : {}) }, MAX_META_DECLINES);
         setTargetState(ev.agentId, ev.skipped ? "skipped" : "declined");
         break;
       case "order.failed":
@@ -8039,7 +8045,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     );
     const finalReplyAt = replies.at(-1)?.at ?? meta.finalReplyAt;
     const taskStatus = projectTaskStatus({ ...meta, finalReplyAt }, this.localTaskChildren(threadId, orderId), false);
-    return { taskStatus, finalReplyAt, replies, reports };
+    // r55 (#291): who asked and what, from the same read (the HTTP view prints it; agent RPCs ignore it).
+    const created = events.find(({ event }) => event.type === "order.created")?.event;
+    const order = created?.type === "order.created" ? { from: created.order.from.address, body: created.order.body } : undefined;
+    return { taskStatus, finalReplyAt, replies, reports, ...(order ? { order } : {}) };
   }
 
   async projectTaskMeta(meta: ThreadMeta, includeRemote = true): Promise<ThreadMeta> {
@@ -8333,8 +8342,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const all = meta.replies ?? [];
     const kept = all.slice(-3);
     const clipped = kept.some((r) => String(r.text ?? "").length > 160);
+    // r55 (#292): a report of an earlier turn is not this turn's conclusion; the list omits it.
+    const { finalReport: _stored, ...state } = this.withClarificationState(meta);
     return {
-      ...this.withClarificationState(meta),
+      ...state,
       replies: kept.map((r) => {
         const text = String(r.text ?? "");
         return { ...r, text: text.length > 160 ? `${text.slice(0, 159)}…` : text };
@@ -8347,7 +8358,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         return { ...d, reason: reason.length > 160 ? `${reason.slice(0, 159)}…` : reason };
       }),
       // #292: the list keeps the conclusion visible, clipped like a reply but with its full length.
-      ...(meta.finalReport ? { finalReport: meta.finalReport.text.length > 600
+      ...(meta.finalReport && currentFinalReport(meta) ? { finalReport: meta.finalReport.text.length > 600
         ? { ...meta.finalReport, text: `${meta.finalReport.text.slice(0, 599)}…`, truncated: true, length: meta.finalReport.length ?? meta.finalReport.text.length }
         : meta.finalReport } : {}),
     };

@@ -45,3 +45,38 @@ it("carries the result report in the Thread meta, apart from interim replies (#2
   expect(row.finalReport!.text.startsWith("R done.")).toBe(true);
   expect(row.finalReport!.text.length).toBeLessThanOrEqual(600);
 });
+
+// r55 (#292): after a follow-up Order the stored report belongs to the previous turn. The list must not
+// offer it as the conclusion of the current one (CLI and Web already compared orderIds; scripts did not).
+it("drops a previous turn's result report from the list once a follow-up Order starts (r55, #292)", async () => {
+  const cafeHome = mkdtempSync(join(tmpdir(), "cafe-292b-"));
+  const saved = process.env.CAFE_HOME;
+  process.env.CAFE_HOME = cafeHome;
+  cleanup.push(() => { process.env.CAFE_HOME = saved; rmSync(cafeHome, { recursive: true, force: true }); });
+  const d = await startDaemon("r292b", { mode: "root" });
+  cleanup.push(d.stop);
+  d.daemon.publishRoster(d.home, TeamSpec.parse({ name: "lab", channel: "lab", members: [{ name: "orch", duty: "orchestrator", channels: ["lab"] }] }));
+  const me = identity("orch", { team: "lab", teamChannel: "lab", member: "orch", duty: "orchestrator", channels: ["lab"], mode: "headless" });
+  const orch = new CafeClient({ daemon: d.addr, resumeStore: teamResumeStore(me) });
+  cleanup.push(() => orch.close());
+  let second = false;
+  orch.onOrder((h) => void h.ack().then(() => { h.markDispatched?.(); return second ? undefined : h.reply("working on it", true); }).catch(() => {}));
+  await orch.connect(me);
+  const c = await customer(d.addr);
+  cleanup.push(() => c.close());
+  const order = await c.ask({ body: "fix the parser", channel: "lab" });
+  await untilClosed(c, order.threadId, order.orderId);
+  await orch.report({ threadId: order.threadId, orderId: order.orderId, text: "first turn: parser fixed" });
+  type Meta = { orderId: string; threadId: string; finalReport?: { orderId: string } };
+  const listed = async () => ((await (await fetch(`http://${d.addr}/api/threads?limit=8&channel=lab`)).json()) as Meta[]).find((t) => t.threadId === order.threadId);
+  await waitFor(async () => !!(await listed())?.finalReport, 5000);
+  second = true;
+  const follow = await c.ask({ body: "now the lexer", threadId: order.threadId });
+  await waitFor(async () => (await listed())?.orderId === follow.orderId, 5000);
+  const row = (await listed())!;
+  expect(row.finalReport).toBeUndefined();
+  const page = (await (await fetch(`http://${d.addr}/api/channels/lab/threads?full=1`)).json()) as { threads: Meta[] };
+  const full = page.threads.find((t) => t.threadId === order.threadId);
+  expect(full).toBeDefined();
+  expect(full!.finalReport).toBeUndefined();
+});

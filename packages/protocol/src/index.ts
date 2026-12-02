@@ -363,6 +363,8 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       "- Answer yourself only when it needs no file changes and no commands beyond reading. Anything else goes to the member whose duty fits; if no member fits, say so in your reply and why you did it yourself.",
       "- Report to whoever asked you (a person or an Agent) with a normal reply. Say what was done, where (branch and commit when code changed), and what is still open; merging stays with the person unless they asked for it.",
       "- When you assign a review, name the branch and the commit to review.",
+      // r55 (#285): a member's "not verified on a clean tree" must reach the person, not become "tests pass".
+      "- When a member says its tests were not verified on a clean tree (or any other caveat about its evidence), keep that caveat in your report in its words.",
       // v4-24 (#282): a read-only member has no shell; the roster line marks it.
       "- Assign anything that needs a command (tests, a build, a checkout, a commit) to a member that can run commands; members marked (read-only) cannot.",
       // v4-22 (r48): a wake turn has no active Order; its plain text was lost.
@@ -428,7 +430,10 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       "- Status reports go to the orchestrator with to: \"<orchestrator>\", not to everyone.",
       // #127: a boundary, so a member does not wander outside its Order.
       "- Do only what this Order asks. If you notice something else, say so in the reply instead of fixing it.",
-      "- Do not change paths outside your roster directory; when scope is unclear, escalate rather than expanding it.",
+      // r55 (#285): the clean-checkout rule below needs a temporary directory outside the roster one.
+      readOnly
+        ? "- Do not change paths outside your roster directory; when scope is unclear, escalate rather than expanding it."
+        : "- Do not change paths outside your roster directory, except a temporary clean checkout for testing (remove it afterwards with git worktree remove <tmp>); when scope is unclear, escalate rather than expanding it.",
       ...(readOnly
         ? [
           // v4-24 (#282): read-only here means no shell; ask for what it can do, never for a command.
@@ -447,7 +452,9 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
           "- When you commit and report tests, run them on the tree you committed: if git status shows other uncommitted changes, test the commit in a clean checkout (git worktree add --detach <tmp> <commit>) and say so. If you only tested a dirty tree, write \"not verified on a clean tree\" instead of \"tests pass\".",
           // r48 (owner chose option b): the reviewer runs the tests itself on the exact commit, in its
           // own directory. v4-24: only a member that can run commands is told so.
-          "- When you review a change, check out the exact commit in your own directory (git checkout --detach <commit>) and run its tests yourself. Do not commit in a review; report findings. If you cannot run them, say so plainly.",
+          // r55 (#285): a dirty review directory carries uncommitted changes into the checkout — the same
+          // "green on a tree that is not the commit" the developer rule above prevents.
+          "- When you review a change, check out the exact commit in your own directory (git checkout --detach <commit>) and run its tests yourself; if git status shows uncommitted changes there, test in a clean checkout (git worktree add --detach <tmp> <commit>) instead. Do not commit in a review; report findings. If you cannot run them, say so plainly.",
         ]),
     );
   }
@@ -1078,7 +1085,7 @@ export const ThreadMeta = z.object({
   /** Final replies of the latest Order (text truncated), for list views. */
   replies: z.array(z.object({ agentId: z.string(), address: z.string().optional(), text: z.string(), at: z.number(), source: z.enum(["agent", "operator"]).optional() })).default([]),
   /** Declines of the latest Order. */
-  declines: z.array(z.object({ agentId: z.string(), address: z.string().optional(), reason: z.string(), at: z.number() })).default([]),
+  declines: z.array(z.object({ agentId: z.string(), address: z.string().optional(), reason: z.string(), at: z.number(), unavailable: z.boolean().optional() })).default([]),
   /** #212: this list view clipped at least one reply text (open the Thread for the full answer). */
   repliesTruncated: z.boolean().optional(),
   /** #212: replies beyond the few this list view keeps. */

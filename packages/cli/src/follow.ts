@@ -59,6 +59,8 @@ interface FollowState {
    * look. A stop while one is open never cancels: cancelling would make the question unanswerable.
    */
   awaitingAnswer?: ThreadMeta[];
+  /** Review r55: questions answered at the inline prompt (the closing summary does not repeat them). */
+  answeredHere?: Set<string>;
   /** Clarifications already printed while the Order was running (not repeated at the end). */
   shownClarifications?: Set<string>;
   /** The Thread's latest Order when the follow started (scopes questions without --order). */
@@ -107,6 +109,7 @@ function watchClarifications(threadId: string, opts: FollowOptions, deps: Follow
         await deps.answer(threadId, child, text);
         deps.log(`  ✓ answer sent to ${child.from.address}`);
         state.awaitingAnswer = (state.awaitingAnswer ?? []).filter((c) => c.threadId !== child.threadId);
+        (state.answeredHere ??= new Set()).add(child.threadId);
       } catch (e) {
         deps.logError(`  could not send the answer: ${(e as Error).message}\n  ${`cafe answer ${threadId} ${child.threadId} '<answer>'`}`);
       }
@@ -120,7 +123,9 @@ function watchClarifications(threadId: string, opts: FollowOptions, deps: Follow
       for (const child of open) {
         if (shown.has(child.threadId)) continue;
         shown.add(child.threadId);
-        if (deps.jsonOut || opts.quiet) continue;
+        // r55: a script reading --json (or --quiet) output still needs to know a person must answer;
+        // stderr keeps stdout one JSON document.
+        if (deps.jsonOut || opts.quiet) { deps.logError(clarificationLines(threadId, child)); continue; }
         if (deps.prompt && deps.answer) ask(child);
         else deps.log(clarificationLines(threadId, child));
       }
@@ -394,9 +399,9 @@ async function followStream(
     else if (taskStatus === "unknown") deps.log(`? linked task status is unknown while a Host is unavailable`);
     else if (!pending.length && status !== "unknown") deps.log(`— ${status}`);
     for (const child of pending) {
-      if (child.clarification && child.turns === 1) {
-        if (!state.shownClarifications?.has(child.threadId)) deps.log(clarificationLines(threadId, child));
-      } else deps.log(`… linked task still running: ${child.summary} (${child.threadId})`);
+      // r55: repeat a question printed earlier too; the closing lines are what the person reads last.
+      if (child.clarification && child.turns === 1) { if (!state.answeredHere?.has(child.threadId)) deps.log(clarificationLines(threadId, child)); }
+      else deps.log(`… linked task still running: ${child.summary} (${child.threadId})`);
     }
     if (pending.length) deps.log(`See results with cafe thread ${threadId} --children.`);
   }

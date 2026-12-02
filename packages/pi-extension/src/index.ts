@@ -207,6 +207,21 @@ export function formatHistory(history: Order["history"]): string {
     .join("\n\n");
 }
 
+/** v4-29: an Order pi had already started when it was cancelled. */
+export interface CancelledOrder { orderId: string; threadId: string; from: string; by: string; frozen: boolean }
+
+/** v4-29: the note put at the top of the next Order's prompt, so the model stops owing the old one. */
+export function cancelledNote(cancelled: readonly CancelledOrder[]): string {
+  return cancelled.map((c) => c.frozen
+    ? `Before this Order: the Order from ${c.from} (thread ${c.threadId}) was cancelled by ${c.by}. It needs no cafe reply; continue its work only if the person at this terminal asks.`
+    : `Before this Order: the Order from ${c.from} (thread ${c.threadId}) was cancelled by ${c.by}. It needs no answer, report or decline from you. Answer only the Order below.`).join("\n");
+}
+
+/** v4-29: the cafe_reply error for a cancelled Order. */
+function cancelledError(c: CancelledOrder): Error {
+  return new Error(`The Order from ${c.from} in thread ${c.threadId} was cancelled by ${c.by}; it needs no answer, report or decline. Answer only the Order you are handling now: cafe_reply({ finalResult: true, text }) without threadId, or end your turn with the answer.`);
+}
+
 export function orderPrompt(order: Order, self?: AgentRecord, attachments?: Array<{ name: string; mime: string; size: number; path?: string }>): string {
   const to = self ? ` to you (${self.address})` : "";
   const head =
@@ -309,6 +324,8 @@ interface Working {
   watchdog?: ReturnType<typeof setTimeout>;
   /** v4-22: when this Order became the active one (the ambiguity guard compares delegation wakes). */
   startedAt?: number;
+  /** v4-29: cancelled Orders noted at the top of this Order's prompt (cleared once it is seen). */
+  told?: CancelledOrder[];
 }
 
 const DEFAULT_INJECT_TIMEOUT_MS = 120_000;
@@ -767,11 +784,13 @@ export default function cafe(pi: ExtensionAPI) {
     }
     draining = true;
     try {
-      current = { handle: next.handle, stopHeartbeat: next.stopHeartbeat, declined: false, seen: false, frozen: false, texts: [], interims: [], ownThreads: new Set(), foreign: false, startedAt: Date.now() };
+      current = { handle: next.handle, stopHeartbeat: next.stopHeartbeat, declined: false, seen: false, frozen: false, texts: [], interims: [], ownThreads: new Set(), foreign: false, startedAt: Date.now(), ...(untold.length ? { told: untold } : {}) };
       armWatchdog(current, injectTimeoutMs());
       void client.setStatus("busy").catch(() => {});
+      // v4-29: the note rides on the request itself, so it lands right before it on pi and omp alike.
+      const prompt = orderPrompt(next.handle.order, client.record, next.handle.attachments);
       pi.sendMessage(
-        { customType: "cafe-order", content: orderPrompt(next.handle.order, client.record, next.handle.attachments), display: true, details: { order: next.handle.order } },
+        { customType: "cafe-order", content: untold.length ? `${cancelledNote(untold)}\n\n${prompt}` : prompt, display: true, details: { order: next.handle.order } },
         { triggerTurn: true, deliverAs: "followUp" },
       );
     } finally {
@@ -781,6 +800,17 @@ export default function cafe(pi: ExtensionAPI) {
 
   /** r53: Orders injected but withdrawn before the runtime reached them, newest last (bounded). */
   const withdrawn = new Map<string, string>();
+  /** v4-29: Orders cancelled after pi started them (by orderId), and those the model was not told of yet. */
+  const cancelledSeen = new Map<string, CancelledOrder>();
+  let untold: CancelledOrder[] = [];
+  const cancelledFor = (orderId?: string, threadId?: string): CancelledOrder | undefined => {
+    if (orderId) return cancelledSeen.get(orderId);
+    if (!threadId) return undefined;
+    // By Thread only when that Thread's newest known Order is the cancelled one (a follow-up reuses it).
+    const hits = [...cancelledSeen.values()].filter((c) => c.threadId === threadId);
+    const last = hits.at(-1);
+    return last && !(current && current.handle.order.threadId === threadId && current.handle.order.orderId !== last.orderId) ? last : undefined;
+  };
   function withdraw(w: Working, reason: string): void {
     if (w.seen) return;
     withdrawn.set(w.handle.order.orderId, reason);
@@ -874,6 +904,15 @@ export default function cafe(pi: ExtensionAPI) {
     w.declined = true; // never reply
     release(w);
     withdraw(w, `cancelled by ${x.by}`);
+    // v4-29: pi already started it; the model must learn it owes nothing (unless its final is in flight).
+    // Review r55: always remember it (a final racing the cancel can be rejected, and the model must not
+    // then re-post it as a report); tell the model only when no final was in flight.
+    if (w.seen) {
+      const c: CancelledOrder = { orderId: x.orderId, threadId: x.threadId, from: w.handle.order.from.address, by: x.by, frozen: w.frozen };
+      cancelledSeen.set(c.orderId, c);
+      while (cancelledSeen.size > 256) cancelledSeen.delete(cancelledSeen.keys().next().value!);
+      if (!w.finalSubmission) untold = [...untold, c].slice(-8);
+    }
     // r53 (#293): cafe cannot close a dialog another extension opened; tell the person at this
     // terminal that the task behind it is gone and that this session takes nothing new until then.
     const open = dialog?.orderId === x.orderId ? dialog : undefined;
@@ -901,8 +940,12 @@ export default function cafe(pi: ExtensionAPI) {
     if (w.declined || await w.finalSubmission?.then(() => true, (error) => !finalReplyWasRejected(error))) return;
     const text = composeRunReply(w.texts, w.interims);
     if (!text) {
+      // r55 (#293): nobody sits at a headless session, and cafe's own cancel never reaches this line
+      // (it marks the Order declined). A headless run is aborted only by the supervisor's dialog cap.
       const reason = aborted
-        ? "aborted by the operator"
+        ? ctxRef?.hasUI && ctxRef.mode === "tui"
+          ? "stopped at the terminal before an answer was produced"
+          : "the run was stopped before an answer was produced (headless session: cafe stops a run that keeps opening dialogs nobody can answer; see the member's log)"
         : w.frozen
           ? "human took over the run before an answer was produced"
           : "no answer produced";
@@ -1128,6 +1171,8 @@ export default function cafe(pi: ExtensionAPI) {
     const m = event.message as { role?: string };
     if (isOrderMessage(m, w.handle.order.orderId)) {
       w.seen = true;
+      // v4-29: the notes on this prompt reached the model; a withdrawn Order would have kept them.
+      if (w.told) { const told = new Set(w.told); untold = untold.filter((c) => !told.has(c)); delete w.told; }
       // #257: the runtime proves the injection landed. Until now the queue row was acked-only and
       // could be redelivered after a restart; mark it dispatched exactly once.
       if (!w.dispatched) { w.dispatched = true; w.handle.markDispatched?.(); }
@@ -1549,7 +1594,7 @@ export default function cafe(pi: ExtensionAPI) {
     description: "Send interim progress for the active Cafe Order. Use finalResult to submit the active Order's final result (a person or an Agent asked it). Provide both reportThreadId and reportOrderId to report to whoever asked after their Order closed.",
     parameters: objectParams({
       text: Type.String(),
-      finalResult: Type.Optional(Type.Boolean({ description: "Submit the final result for the Order this Agent is handling (or, after a delegated task finished, report it to whoever asked)." })),
+      finalResult: Type.Optional(Type.Boolean({ description: "Submit the final result for the Order this Agent is handling now (always that Order; or, after a delegated task finished, report it to whoever asked)." })),
       reportThreadId: Type.Optional(Type.String({ description: "Original Thread for a result report." })),
       reportOrderId: Type.Optional(Type.String({ description: "Original Order for a result report." })),
       // #209: interim progress on another Order this agent holds, not only the active one.
@@ -1567,11 +1612,16 @@ export default function cafe(pi: ExtensionAPI) {
         if (!w?.seen || w.frozen || w.declined) {
           // #260: the report may name the child explicitly; otherwise use the child that just woke us.
           const target = delegationFor(params.reportThreadId ?? lastDelegationWake ?? "");
+          // v4-29: a delegation whose parent Order was cancelled after it started owes nothing.
+          const parentCancelled = target ? cancelledSeen.get(target.parentOrderId) : undefined;
+          if (parentCancelled) throw cancelledError(parentCancelled);
           if (target) {
             await requireClient().report({ threadId: target.parentThreadId, orderId: target.parentOrderId, text: params.text });
             settleWakes(target.parentOrderId);
             return text("Report added to the original conversation.");
           }
+          const named = cancelledFor(params.orderId, params.threadId);
+          if (named) throw cancelledError(named);
           throw new Error("No active Cafe Order to finalize, and no delegated task to report. To report to an earlier asker, pass reportThreadId and reportOrderId.");
         }
         const { threadId, orderId, from, origin } = w.handle.order;
@@ -1580,6 +1630,13 @@ export default function cafe(pi: ExtensionAPI) {
         const woke = lastDelegationWake ? delegationFor(lastDelegationWake) : undefined;
         if (woke?.wokeAt !== undefined && woke.wokeAt > (w.startedAt ?? 0) && woke.parentOrderId !== orderId) {
           throw new Error(`Two Orders could take this result. To report the delegated task (child ${woke.childThreadId}), use cafe_reply({ reportThreadId: "${woke.parentThreadId}", reportOrderId: "${woke.parentOrderId}", text }). To answer the active Order (${orderId}), call cafe_reply({ finalResult: true, text }) after reporting, or just end your turn with the answer.`);
+        }
+        // v4-29 (r55 live): a final result names only the active Order. Naming another Thread used to
+        // finalize the active Order with the other Order's answer.
+        if ((params.threadId && params.threadId !== threadId) || (params.orderId && params.orderId !== orderId)) {
+          const named = cancelledFor(params.orderId, params.threadId);
+          if (named) throw cancelledError(named);
+          throw new Error(`A final result always answers the Order you are handling now (thread ${threadId}, order ${orderId}); call cafe_reply({ finalResult: true, text }) without threadId, or end your turn with the answer. To report to an earlier Order that already closed, use reportThreadId and reportOrderId.`);
         }
         if (w.finalSubmission) throw new Error("The final reply was already submitted or is in progress.");
         // v4-22: an Agent asked. Its final reply IS the answer; no report (one wake for the asker).
@@ -1616,6 +1673,9 @@ export default function cafe(pi: ExtensionAPI) {
       }
       if (params.reportThreadId || params.reportOrderId) {
         if (!params.reportThreadId || !params.reportOrderId || params.attachments?.length) throw new Error("A result report requires both original identifiers and text only.");
+        // v4-29: the daemon accepts a report on a cancelled close; the person cancelled it, so refuse here.
+        const reportCancelled = cancelledSeen.get(params.reportOrderId);
+        if (reportCancelled) throw cancelledError(reportCancelled);
         await requireClient().report({ threadId: params.reportThreadId, orderId: params.reportOrderId, text: params.text });
         settleWakes(params.reportOrderId);
         return text("Report added to the original conversation.");

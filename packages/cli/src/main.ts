@@ -34,6 +34,7 @@ import { defaultAccessNotice, discoverTeamRoster, memberAccessNote, skippedTeamR
 import { cafeFileIsGitTracked, runInit } from "./init.ts";
 import { extensionFreshness, freshnessAdvice, loadsExtension, memberFreshnessNote, toolProblemNote, extensionPackageDir, installPiExtension, ompExtensionCommand, ompExtensionState, piExtensionState, removePiExtension, summarizeProcessError } from "./extension.ts";
 import { doctorSummary, runDoctor } from "./doctor.ts";
+import { quoteShellArg } from "./shell.ts";
 import { claudeCommandPath, claudeCommandState, commandsStatus, installClaudeCommand, uninstallClaudeCommand } from "./commands.ts";
 import { claudePluginPlan, claudePluginState, MARKETPLACE as CLAUDE_MARKETPLACE, PLUGIN as CLAUDE_PLUGIN, pluginSource, writeClaudePlugin } from "./claude-plugin.ts";
 import { mcpInstallCommands, runMcp, runMcpInstall } from "./mcp.ts";
@@ -920,7 +921,7 @@ program
   .option("--async", "return the thread id immediately")
   .option("--notice", "send a Notice (no reply expected)")
   .option("--deadline <ms>", "broadcast collection deadline", Number)
-  .option("--timeout <s>", "stop waiting after this many seconds and cancel the question (0 = no limit)", Number, 0)
+  .option("--timeout <s>", "stop waiting after this many seconds and cancel the question (0 = no limit); if a member is waiting for your answer, stop without cancelling", Number, 0)
   .option("--wait-timeout <s>", "stop waiting after this many seconds but leave the question running", Number)
   .option("--no-wait-report", "return when the answering Agent closes the question, without waiting for delegated work and its result report")
   .option("--report-wait <s>", "after delegated work has finished, how long to wait for the result report", Number, 120)
@@ -1472,6 +1473,7 @@ program
         finalReplyAt?: number;
         replies?: Array<{ agentId: string; address?: string; text: string; at: number; final: true; source?: string }>;
         reports?: Array<{ agentId: string; text: string }>;
+        order?: { from: string; body: string };
       }>(`/api/threads/${encodeURIComponent(id)}/result?orderId=${encodeURIComponent(o.order)}`);
       const replies = result.replies ?? [];
       const reports = result.reports ?? [];
@@ -1479,6 +1481,8 @@ program
       const taskStatus = result.taskStatus ?? null;
       const lines = [
         `Order ${o.order}`,
+        // r55 (#291): what was asked, whole, above its answers.
+        ...(result.order ? [`${result.order.from}: ${result.order.body}`] : []),
         `task status: ${taskStatus ?? "none"}`,
         ...(result.finalReplyAt !== undefined ? [`final reply: ${new Date(result.finalReplyAt).toISOString()}`] : []),
         ...replies.flatMap((reply) => ["", `## ${reply.address ?? reply.agentId}`, reply.text]),
@@ -1488,6 +1492,7 @@ program
         threadId: id,
         orderId: o.order,
         taskStatus,
+        ...(result.order ? { order: result.order } : {}),
         ...(result.finalReplyAt !== undefined ? { finalReplyAt: result.finalReplyAt } : {}),
         replies,
         reports,
@@ -2259,6 +2264,19 @@ team
       ? await api<Array<{ rosterDir?: string; member?: string; state: string; lastError?: string }>>("/api/baristas").catch(() => [])
       : [];
     const states = launched.filter((w) => w.rosterDir === canonicalRosterDir && w.member && requested.has(w.member));
+    const readiness = new Map<string, boolean>();
+    const extensionReady = (kind: string): boolean => {
+      if (kind !== "pi" && kind !== "omp") return false;
+      if (!readiness.has(kind)) {
+        let ok = false;
+        try {
+          const source = defaultExtensionPath();
+          ok = kind === "pi" ? piExtensionState(homedir(), source).installed : ompExtensionState(source).installed;
+        } catch { /* unknown: keep the hint */ }
+        readiness.set(kind, ok);
+      }
+      return readiness.get(kind)!;
+    };
     const lines = [
       `${spec.name} (#${spec.channel}) in ${rosterDir}`,
       ...(requested.size ? [`requested start for ${requested.size} headless member(s): ${[...requested].join(", ")}`] : []),
@@ -2273,7 +2291,10 @@ team
         const runner = agent === "claude" ? agent : m.bin ?? agent;
         const command = `cd ${quote(dir)} && CAFE_TEAM_MEMBER=${m.name} CAFE_TEAM_DIR=${quote(rosterDir)} ${runner}`;
         const prerequisite = runner === "claude" ? "cafe claude install" : "cafe extension install";
-        return `start ${m.name}: ${command}\n  First-time setup: ${prerequisite}`;
+        // r55: say "first-time setup" only when it is still needed (the same check as cafe doctor),
+        // once per runtime kind per command.
+        const ready = extensionReady(runner === "claude" ? "claude" : basename(runner));
+        return `start ${m.name}: ${command}${ready ? "" : `\n  First-time setup: ${prerequisite}`}`;
       }),
     ];
     out(lines.join("\n"), plan);
@@ -2352,8 +2373,8 @@ team
       ...(m.waitingFor ? { waitingFor: m.waitingFor } : {}),
       ...(m.mode === "tui" && ignoredAccess.includes(m.name) ? { accessIgnored: true } : {}),
       ...(localMembers && m.mode !== "tui" ? accessFields(m.name) : {}),
-      // #296: an observer's description names where it records; show the text its playbook quotes.
-      ...((d) => (m.observer && d ? { description: d } : {}))(localMembers?.find((entry) => entry.name === m.name)?.description?.trim().replace(/\s+/g, " ")),
+      // #296 (r55): every member's playbook quotes its own description; status shows the same text.
+      ...((d) => (d ? { description: d } : {}))(localMembers?.find((entry) => entry.name === m.name)?.description?.trim().replace(/\s+/g, " ")),
     }));
     // #200: show when each member's process registered, so a terminal started before the last
     // extension/CLI change is visible instead of guessed from behaviour. A member that started
@@ -2364,7 +2385,7 @@ team
     const extFresh = extensionFreshness(defaultExtensionPath());
     const started = (r: any) => (r.processStartedAt ? ` started ${time(r.processStartedAt)}` : r.registeredAt ? ` connected ${time(r.registeredAt)}` : "");
     const staleNote = (r: any) => memberFreshnessNote(r, extFresh?.missing ? undefined : extFresh?.mtime);
-    const lines = rows.map((r: any) => `${r.status.padEnd(8)} ${r.member.padEnd(16)} ${r.duty.padEnd(14)} ${r.mode.padEnd(8)} ${r.address}${r.mode === "tui" ? (r.accessIgnored ? " (access in .cafe not enforced: this terminal's own permissions apply)" : " (permissions managed by terminal)") : ""}${r.accessNote ?? ""}${r.observer ? " (observer)" : ""}${r.currentThread ? `  thread ${r.currentThread}` : ""}${r.status !== "offline" ? started(r) : ""}${staleNote(r)}${r.status !== "offline" && r.toolProblem ? ` [${toolProblemNote(r.toolProblem)}]` : ""}${r.waitingFor ? `\n         ⏸ ${waitingText(r.member, r.waitingFor)}` : ""}${r.description ? `\n         description: ${r.description.length > 200 ? `${r.description.slice(0, 199)}…` : r.description}` : ""}`);
+    const lines = rows.map((r: any) => `${r.status.padEnd(8)} ${r.member.padEnd(16)} ${r.duty.padEnd(14)} ${r.mode.padEnd(8)} ${r.address}${r.mode === "tui" ? (r.accessIgnored ? " (access in .cafe not enforced: this terminal's own permissions apply)" : " (permissions managed by terminal)") : ""}${r.accessNote ?? ""}${r.observer ? " (observer)" : ""}${r.currentThread ? `  thread ${r.currentThread}` : ""}${r.status !== "offline" ? started(r) : ""}${staleNote(r)}${r.status !== "offline" && r.toolProblem ? ` [${toolProblemNote(r.toolProblem)}]` : ""}${r.waitingFor ? `\n         ⏸ ${waitingText(r.member, r.waitingFor)}` : ""}${r.description ? `\n         description: ${r.description.length > 300 ? `${r.description.slice(0, 299)}… (whole text: cafe team context ${r.member}${explicitDir ? ` --dir ${quoteShellArg(resolve(explicitDir))}` : ""})` : r.description}` : ""}`);
     out(
       [
         heading(t),
