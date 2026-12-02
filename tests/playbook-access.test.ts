@@ -34,6 +34,17 @@ describe("playbook by access (v4-24)", () => {
     expect(text).toMatch(/not verified on a clean tree/);
   });
 
+  it("r55 (#285): a writer may make a temporary clean checkout and is told to remove it; a reviewer avoids a dirty directory", () => {
+    const text = play("dev");
+    expect(text).toMatch(/except a temporary clean checkout for testing \(remove it afterwards with git worktree remove <tmp>\)/);
+    expect(text).toMatch(/if git status shows uncommitted changes there, test in a clean checkout/);
+    expect(play("rev")).not.toMatch(/git worktree remove/);
+  });
+
+  it("r55 (#285): the front door keeps a member's evidence caveat in its report", () => {
+    expect(play("orch")).toMatch(/not verified on a clean tree \(or any other caveat about its evidence\), keep that caveat in your report in its words/);
+  });
+
   it("a read-only member is not told to make a clean checkout (#285)", () => {
     expect(play("orch")).not.toMatch(/clean checkout/);
   });

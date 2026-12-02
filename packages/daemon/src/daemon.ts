@@ -356,6 +356,11 @@ export function digestPreview(text: string): string {
 /** #292: how much of a result report the Thread row keeps (the journal has all of it). */
 const REPORT_META_CHARS = 4000;
 
+/** r55 (#292): the stored result report answers the Thread's current Order, not an earlier turn. */
+function currentFinalReport(meta: ThreadMeta): boolean {
+  return !!meta.finalReport && meta.finalReport.orderId === meta.orderId;
+}
+
 export class Daemon extends EventEmitter<DaemonEvents> {
   readonly config: CafeConfig;
   readonly store: Store;
@@ -1812,7 +1817,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         if (!latest) return summary;
         const { repliesTruncated: _clipped, repliesOmitted: _omitted, ...rest } = summary;
         // #292: with --full the conclusion is not clipped to a list preview either.
-        return { ...rest, replies: [latest], repliesFull: true, ...(m.finalReport ? { finalReport: m.finalReport } : {}) };
+        return { ...rest, replies: [latest], repliesFull: true, ...(currentFinalReport(m) ? { finalReport: m.finalReport } : {}) };
       }),
       hasMore: !!last,
       ...(last ? { nextCursor: `${last.lastActivityAt ?? last.createdAt}:${last.threadId}` } : {}),
@@ -8042,6 +8047,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return { taskStatus, finalReplyAt, replies, reports };
   }
 
+  /** r55 (#291): who sent this Order and its whole body, for `cafe thread --order`. */
+  orderOpening(threadId: string, orderId: string): { from: string; body: string } | undefined {
+    const meta = this.taskOrderMeta(threadId, orderId);
+    if (!meta) return undefined;
+    for (const { event } of this.store.readOrderEvents(meta.file, orderId)) {
+      if (event.type === "order.created") return { from: event.order.from.address, body: event.order.body };
+    }
+    return undefined;
+  }
+
   async projectTaskMeta(meta: ThreadMeta, includeRemote = true): Promise<ThreadMeta> {
     const [projected] = await this.projectTaskMetas([meta]);
     if (!includeRemote) return projected;
@@ -8333,8 +8348,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const all = meta.replies ?? [];
     const kept = all.slice(-3);
     const clipped = kept.some((r) => String(r.text ?? "").length > 160);
+    // r55 (#292): a report of an earlier turn is not this turn's conclusion; the list omits it.
+    const { finalReport: _stored, ...state } = this.withClarificationState(meta);
     return {
-      ...this.withClarificationState(meta),
+      ...state,
       replies: kept.map((r) => {
         const text = String(r.text ?? "");
         return { ...r, text: text.length > 160 ? `${text.slice(0, 159)}…` : text };
@@ -8347,7 +8364,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         return { ...d, reason: reason.length > 160 ? `${reason.slice(0, 159)}…` : reason };
       }),
       // #292: the list keeps the conclusion visible, clipped like a reply but with its full length.
-      ...(meta.finalReport ? { finalReport: meta.finalReport.text.length > 600
+      ...(meta.finalReport && currentFinalReport(meta) ? { finalReport: meta.finalReport.text.length > 600
         ? { ...meta.finalReport, text: `${meta.finalReport.text.slice(0, 599)}…`, truncated: true, length: meta.finalReport.length ?? meta.finalReport.text.length }
         : meta.finalReport } : {}),
     };

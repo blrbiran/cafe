@@ -146,7 +146,7 @@ describe("team setup guidance", () => {
       "name: desc-team",
       "team:",
       "  members:",
-      "    - { name: orch, duty: orchestrator, dir: . }",
+      "    - { name: orch, duty: orchestrator, dir: ., description: \"Front door for the desc team.\" }",
       "    - { name: mon, duty: monitor, dir: notes, observer: true, access: write, description: \"Records anomalies in notes/ledger.md\" }",
       "",
     ].join("\n"));
@@ -154,6 +154,8 @@ describe("team setup guidance", () => {
     expect(sync.status, sync.stderr).toBe(0);
     const status = await cafeAsync(d.home, d.addr, "team", "status", "--dir", roster);
     expect(status.stdout).toContain("description: Records anomalies in notes/ledger.md");
+    // r55: every member's playbook quotes its description, so status shows it for every member.
+    expect(status.stdout).toContain("description: Front door for the desc team.");
     const context = await cafeAsync(d.home, d.addr, "team", "context", "mon", "--dir", roster);
     expect(context.status, context.stderr).toBe(0);
     expect(context.stdout).toContain("Your roster description: Records anomalies in notes/ledger.md");
@@ -429,6 +431,10 @@ describe("thread child results", () => {
     expect(plain.status, plain.stderr).toBe(0);
     expect(plain.stdout).toContain(`Order ${first.orderId}`);
     expect(plain.stdout).toContain("task status: done");
+    // r55 (#291): the exact Order's body, whole, above its answers; not the follow-up's.
+    expect(plain.stdout).toMatch(/: First question\n/);
+    expect(plain.stdout).not.toContain("Follow-up");
+    expect(JSON.parse(exact.stdout).order).toMatchObject({ body: "First question" });
 
     const conflict = await cafeAsync(d.home, d.addr, "thread", first.threadId, "--order", first.orderId, "--children");
     expect(conflict.status).toBe(1);

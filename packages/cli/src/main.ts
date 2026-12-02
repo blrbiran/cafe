@@ -1472,6 +1472,7 @@ program
         finalReplyAt?: number;
         replies?: Array<{ agentId: string; address?: string; text: string; at: number; final: true; source?: string }>;
         reports?: Array<{ agentId: string; text: string }>;
+        order?: { from: string; body: string };
       }>(`/api/threads/${encodeURIComponent(id)}/result?orderId=${encodeURIComponent(o.order)}`);
       const replies = result.replies ?? [];
       const reports = result.reports ?? [];
@@ -1479,6 +1480,8 @@ program
       const taskStatus = result.taskStatus ?? null;
       const lines = [
         `Order ${o.order}`,
+        // r55 (#291): what was asked, whole, above its answers.
+        ...(result.order ? [`${result.order.from}: ${result.order.body}`] : []),
         `task status: ${taskStatus ?? "none"}`,
         ...(result.finalReplyAt !== undefined ? [`final reply: ${new Date(result.finalReplyAt).toISOString()}`] : []),
         ...replies.flatMap((reply) => ["", `## ${reply.address ?? reply.agentId}`, reply.text]),
@@ -1488,6 +1491,7 @@ program
         threadId: id,
         orderId: o.order,
         taskStatus,
+        ...(result.order ? { order: result.order } : {}),
         ...(result.finalReplyAt !== undefined ? { finalReplyAt: result.finalReplyAt } : {}),
         replies,
         reports,
@@ -2352,8 +2356,8 @@ team
       ...(m.waitingFor ? { waitingFor: m.waitingFor } : {}),
       ...(m.mode === "tui" && ignoredAccess.includes(m.name) ? { accessIgnored: true } : {}),
       ...(localMembers && m.mode !== "tui" ? accessFields(m.name) : {}),
-      // #296: an observer's description names where it records; show the text its playbook quotes.
-      ...((d) => (m.observer && d ? { description: d } : {}))(localMembers?.find((entry) => entry.name === m.name)?.description?.trim().replace(/\s+/g, " ")),
+      // #296 (r55): every member's playbook quotes its own description; status shows the same text.
+      ...((d) => (d ? { description: d } : {}))(localMembers?.find((entry) => entry.name === m.name)?.description?.trim().replace(/\s+/g, " ")),
     }));
     // #200: show when each member's process registered, so a terminal started before the last
     // extension/CLI change is visible instead of guessed from behaviour. A member that started
@@ -2364,7 +2368,7 @@ team
     const extFresh = extensionFreshness(defaultExtensionPath());
     const started = (r: any) => (r.processStartedAt ? ` started ${time(r.processStartedAt)}` : r.registeredAt ? ` connected ${time(r.registeredAt)}` : "");
     const staleNote = (r: any) => memberFreshnessNote(r, extFresh?.missing ? undefined : extFresh?.mtime);
-    const lines = rows.map((r: any) => `${r.status.padEnd(8)} ${r.member.padEnd(16)} ${r.duty.padEnd(14)} ${r.mode.padEnd(8)} ${r.address}${r.mode === "tui" ? (r.accessIgnored ? " (access in .cafe not enforced: this terminal's own permissions apply)" : " (permissions managed by terminal)") : ""}${r.accessNote ?? ""}${r.observer ? " (observer)" : ""}${r.currentThread ? `  thread ${r.currentThread}` : ""}${r.status !== "offline" ? started(r) : ""}${staleNote(r)}${r.status !== "offline" && r.toolProblem ? ` [${toolProblemNote(r.toolProblem)}]` : ""}${r.waitingFor ? `\n         ⏸ ${waitingText(r.member, r.waitingFor)}` : ""}${r.description ? `\n         description: ${r.description.length > 200 ? `${r.description.slice(0, 199)}…` : r.description}` : ""}`);
+    const lines = rows.map((r: any) => `${r.status.padEnd(8)} ${r.member.padEnd(16)} ${r.duty.padEnd(14)} ${r.mode.padEnd(8)} ${r.address}${r.mode === "tui" ? (r.accessIgnored ? " (access in .cafe not enforced: this terminal's own permissions apply)" : " (permissions managed by terminal)") : ""}${r.accessNote ?? ""}${r.observer ? " (observer)" : ""}${r.currentThread ? `  thread ${r.currentThread}` : ""}${r.status !== "offline" ? started(r) : ""}${staleNote(r)}${r.status !== "offline" && r.toolProblem ? ` [${toolProblemNote(r.toolProblem)}]` : ""}${r.waitingFor ? `\n         ⏸ ${waitingText(r.member, r.waitingFor)}` : ""}${r.description ? `\n         description: ${r.description.length > 300 ? `${r.description.slice(0, 299)}… (whole text: cafe team context ${r.member})` : r.description}` : ""}`);
     out(
       [
         heading(t),
