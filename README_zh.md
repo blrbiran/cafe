@@ -184,6 +184,9 @@ context，所以重启会话才真正生效）。Codex TUI 用 `cafe barista run
 --tui --dir <目录> --member <名字> --team-dir <目录>`。
 TUI 成员的权限由终端管理。Cafe 会忽略旧名册中的 TUI `access` 设置，
 并在 `cafe doctor` 和 `cafe team sync` 中指出哪些成员可以移除该字段。
+扩展加载时会自检 cafe 工具能否在当前运行时（pi/omp）接收自己的参数；不能时
+`cafe team status` 会在该成员后标出 "cafe tools unusable on this runtime"，`cafe doctor`
+给出 `tools` 警告和下一步，不会把它显示成正常空闲的成员。
 托管的 headless 成员仍按配置限制权限。Pi/OMP 的只读启动须先通过隔离验证。
 
 **headless 成员能做什么（v4-24）。** 没写 `access:` 时，目录独占的干活成员

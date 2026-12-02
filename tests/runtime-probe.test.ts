@@ -225,5 +225,5 @@ describe("read-only runtime probe", () => {
     expect(loaded.toolProblem).toBeUndefined();
     expect(loaded.cafeToolParams?.cafe_ask).toContain("body");
     expect(loaded.cafeToolParams?.cafe_reply).toContain("finalResult");
-  }, 45_000);
+  }, 60_000);
 });

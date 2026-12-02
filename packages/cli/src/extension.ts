@@ -59,11 +59,11 @@ export function loadsExtension(a: { role?: string; agent?: string; status?: stri
  * (moved by every reconnect) is never compared with the extension. No process start = unknown.
  */
 /**
- * #284: what a person reads when a member's cafe tools failed their load-time self-check. The tools
- * cannot take their own parameters on that runtime, so the member cannot ask, reply or report.
+ * #284: what a person reads when a member's cafe tools could not learn their parameter names on its
+ * runtime. The tools still work, but a misspelled argument (e.g. parent_order_id) is no longer caught.
  */
 export function toolProblemNote(problem: string): string {
-  return `cafe tools unusable on this runtime: ${problem}. Next: update cafe (cafe extension install) and restart this member`;
+  return `cafe tools cannot check their arguments here (${problem}); a misspelled argument may go unnoticed. Next: update cafe (cafe extension install) and restart this member`;
 }
 
 export function memberFreshnessNote(m: { status?: string; mode?: string; agent?: string; processStartedAt?: number; registeredAt?: number }, extensionMtime: number | undefined): string {

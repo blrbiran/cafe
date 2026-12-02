@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import cafe from "@cafe/pi-extension";
-import { objectParams, paramKeys, strictTool, strictToolProblem, unknownParamsError } from "../packages/pi-extension/src/params.ts";
+import { isStrictTool, objectParams, paramKeys, strictTool, strictToolProblem, unknownParamsError } from "../packages/pi-extension/src/params.ts";
 
 // #200 criterion 4: a misspelled argument fails loudly instead of silently dropping the parent link.
 function registeredTools() {
@@ -49,7 +49,7 @@ describe("cafe tool parameters on a runtime whose schema has no properties (#284
     // A compiled schema is not given a JSON-schema flag it would not understand.
     expect((tool.parameters as any).additionalProperties).toBeUndefined();
     // …and the load-time self-check says so, for doctor / team status.
-    expect(strictToolProblem([tool as any])).toMatch(/probe: parameter names unknown on this runtime/);
+    expect(strictToolProblem([tool as any])).toBe("parameter names unknown on this runtime for probe");
   });
 
   it("keeps the names cafe wrote even when the runtime's schema object loses them", async () => {
@@ -67,8 +67,10 @@ describe("cafe tool parameters on a runtime whose schema has no properties (#284
     expect(strictToolProblem([tool as any])).toBeUndefined();
   });
 
-  it("the real cafe tools pass their own self-check", () => {
+  it("the real cafe tools are all wrapped and pass their own self-check", () => {
     const tools = registeredTools();
+    // A cafe tool registered without strictTool would be invisible to the self-check and to #200.
+    for (const t of tools.values()) expect(isStrictTool(t), t.name).toBe(true);
     expect(strictToolProblem([...tools.values()])).toBeUndefined();
     expect(paramKeys(tools.get("cafe_ask").parameters)).toContain("body");
     expect(paramKeys(tools.get("cafe_agents").parameters)).toEqual([]);

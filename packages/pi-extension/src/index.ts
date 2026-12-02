@@ -750,7 +750,7 @@ export default function cafe(pi: ExtensionAPI) {
           tools: [...tools].sort(),
           all: [...new Set(all)].sort(),
           // #284: what the cafe tools know about their own parameters on this runtime.
-          ...(toolProblem() ? { toolProblem: toolProblem() } : {}),
+          ...((p) => (p ? { toolProblem: p } : {}))(toolProblem()),
           cafeToolParams: Object.fromEntries(cafeTools.map((t) => [t.name, paramKeys(t.parameters) ?? null])),
         }), { mode: 0o600 });
         renameSync(tmp, out);
@@ -846,9 +846,9 @@ export default function cafe(pi: ExtensionAPI) {
           // #200: declare what this process's cafe_ask actually supports. A member whose extension is
           // older than the playbook then gets playbook text it can execute, not an "unknown flag" trap.
           toolFeatures: PI_TOOL_FEATURES,
-          // #284: a runtime on which the cafe tools cannot take their own parameters says so here,
+          // #284: a runtime on which the cafe tools cannot learn their parameter names says so here,
           // so `cafe doctor` / `cafe team status` show it instead of an ordinary idle member.
-          ...(toolProblem() ? { toolProblem: toolProblem()!.slice(0, 500) } : {}),
+          ...((p) => (p ? { toolProblem: p.slice(0, 500) } : {}))(toolProblem()),
         });
         client = c;
         // A capability downgrade at registration (team/channel/observer) must be visible, not logged.

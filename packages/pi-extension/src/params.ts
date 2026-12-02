@@ -72,22 +72,19 @@ export function strictTool<TParams extends TSchema, TDetails = unknown, TState =
   return tool;
 }
 
+/** Whether a tool went through `strictTool` (every cafe tool must). */
+export function isStrictTool(tool: object): boolean {
+  return STRICT_KEYS in tool;
+}
+
 /**
- * #284 criterion 4: a self-check run once at load. Each wrapped tool must know its own parameter
- * names and accept a call that uses all of them; otherwise the member's cafe tools are (partly)
- * unusable and registration says so, for `cafe doctor` and `cafe team status`.
+ * #284 criterion 4: a self-check run once at load. A wrapped tool whose parameter names are unknown
+ * on this runtime still works (nothing is refused), but a misspelled argument can no longer be
+ * caught (#200). Registration reports that, for `cafe doctor` and `cafe team status`.
  */
-export function strictToolProblem(tools: readonly ToolDefinition<TSchema, unknown, unknown>[]): string | undefined {
-  const problems: string[] = [];
-  for (const t of tools) {
-    if (!(STRICT_KEYS in t)) continue;
-    const known = (t as unknown as Record<symbol, readonly string[] | undefined>)[STRICT_KEYS];
-    if (!known) {
-      problems.push(`${t.name}: parameter names unknown on this runtime`);
-      continue;
-    }
-    const err = unknownParamsError(t.name, known, Object.fromEntries(known.map((k) => [k, true])));
-    if (err) problems.push(err);
-  }
-  return problems.length ? problems.join("; ") : undefined;
+export function strictToolProblem(tools: readonly object[]): string | undefined {
+  const unknown = tools
+    .filter((t) => isStrictTool(t) && !(t as Record<symbol, unknown>)[STRICT_KEYS])
+    .map((t) => (t as { name?: string }).name ?? "?");
+  return unknown.length ? `parameter names unknown on this runtime for ${unknown.join(", ")}` : undefined;
 }
