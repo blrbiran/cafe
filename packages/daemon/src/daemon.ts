@@ -6475,6 +6475,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
     }
     this.backfillFinalReplyTimestamps();
+    this.backfillFinalReports();
     if (this.finalReportBackfilled) this.log(`filled in ${this.finalReportBackfilled} result report(s) for Threads closed before the field existed`);
     if (n) this.log(`recovered ${n} open order(s)`);
     if (this.recoverySkippedMirrors) this.log(`skipped ${this.recoverySkippedMirrors} open order(s) owned by another Host (mirrors cannot be resumed or cancelled here)`);
@@ -6516,6 +6517,30 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return report ? { ...current, finalReport: report } : undefined;
   }
 
+  /** #292 (r78): fill `finalReport` of Threads closed before the field existed, once per row. */
+  private backfillFinalReports(): void {
+    let cursor: { createdAt: number; threadId: string } | undefined;
+    while (true) {
+      const page = this.store.reportedWithoutFinalReportPage(1000, cursor);
+      if (!page.length) break;
+      for (const listed of page) {
+        const cached = this.metas.get(listed.threadId);
+        const current = cached ?? listed;
+        try {
+          const reported = this.backfillFinalReport(current);
+          if (!reported) continue;
+          this.writeMeta(reported);
+          if (cached) this.metas.set(reported.threadId, reported);
+          this.finalReportBackfilled++;
+        } catch (error) {
+          this.log(`could not backfill the result report for ${current.threadId}: ${(error as Error).message}`);
+        }
+      }
+      const last = page.at(-1)!;
+      cursor = { createdAt: last.createdAt, threadId: last.threadId };
+    }
+  }
+
   /** Fill missing latest-turn timestamps from terminal Orders' journals, without appending events. */
   private backfillFinalReplyTimestamps(): void {
     let cursor: { createdAt: number; threadId: string } | undefined;
@@ -6524,20 +6549,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (!page.length) break;
       for (const listed of page) {
         const cached = this.metas.get(listed.threadId);
-        let current = cached ?? listed;
-        if (current.orderId !== listed.orderId) continue;
-        try {
-          const reported = this.backfillFinalReport(current);
-          if (reported) {
-            this.writeMeta(reported);
-            if (cached) this.metas.set(reported.threadId, reported);
-            current = reported;
-            this.finalReportBackfilled++;
-          }
-        } catch (error) {
-          this.log(`could not backfill the result report for ${current.threadId}: ${(error as Error).message}`);
-        }
-        if (current.finalReplyAt !== undefined) continue;
+        const current = cached ?? listed;
+        if (current.finalReplyAt !== undefined || current.orderId !== listed.orderId) continue;
         let final: ThreadEnvelope | undefined;
         try {
           final = this.store.findLastEvent(current.file, (env) =>

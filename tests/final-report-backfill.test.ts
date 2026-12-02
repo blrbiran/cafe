@@ -36,7 +36,8 @@ it("fills in the result report of Threads closed before the field existed (#292 
     if (report !== undefined) store.appendEvent(m.file, { eventId: `${m.orderId}-reported`, threadId: m.threadId, orderId: m.orderId, host, at: at + 200, event: { type: "order.reported", agentId: "agent:orch", text: report } });
     if (!closedFirst) store.appendEvent(m.file, closed);
   };
-  const done = meta("done", "done", 100);
+  // r54 live check: a reported Thread usually already has finalReplyAt; it must still be filled in.
+  const done = meta("done", "done", 100, { finalReplyAt: 150 });
   const long = meta("long", "done", 200);
   const late = meta("late", "cancelled", 300);
   const kept = meta("kept", "done", 400, { finalReport: { orderId: "order-kept", agentId: "agent:orch", text: "already here", at: 450 } });
