@@ -30,6 +30,8 @@ describe("playbooks (v4-26)", () => {
 
   it("a read-only observer forwards a record; a write observer is told whether its dir is a boundary", () => {
     expect(play(roster[2])).toMatch(/you cannot write files: send the orchestrator the exact entry/);
+    // v4-26 rev.3: it reads a Thread itself with cafe_result before asking the orchestrator.
+    expect(play({ ...roster[2], access: "read-only" })).toMatch(/To read a Thread in full, call cafe_result\(\{ threadId \}\)/);
     expect(play({ ...roster[2], access: "write" }, { runtime: "pi" })).toMatch(/not confined to your directory/);
     expect(play({ ...roster[2], access: "write" })).toMatch(/not confined to your directory/);
     expect(play({ ...roster[2], access: "write" }, { runtime: "codex" })).toMatch(/confined to your directory; the ledger must be inside it/);

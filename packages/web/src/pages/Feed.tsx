@@ -3,7 +3,7 @@ import { isOrchestratorDuty, threadParticipants, type ThreadMeta } from "@cafe/p
 import { api } from "../api.ts";
 import { ago, useT } from "../i18n.ts";
 import { cardTime, useNow } from "../format.ts";
-import { ATTENTION_BUCKETS, bucketOf, inFilter, outcome, askerOf, followupAnswer, followupPreviewText, followupSearchPreview, partyLabel, whoAddress, whyText } from "../outcome.ts";
+import { ATTENTION_BUCKETS, bucketOf, currentReport, inFilter, outcome, askerOf, followupAnswer, followupPreviewText, followupSearchPreview, partyLabel, whoAddress, whyText } from "../outcome.ts";
 import { agentAddress, agentLabel, memberLabel } from "../display.ts";
 import { navigate, type Filter } from "../route.ts";
 import { closeComposer, ensureLive, loadOlder, loadOlderParticipant, openComposer, SEARCH_LIMIT, setSearch, useStore, type SearchResult } from "../store.ts";
@@ -310,9 +310,12 @@ function ThreadCardImpl({ meta, filter }: { meta: ThreadMeta; filter: Filter }) 
   }, [bucket, meta.threadId]);
   const why = bucket === "active" ? whyText(t, live, agents, meta) : undefined;
   const first = meta.replies[0];
+  // #292: the front door's result report is the conclusion; its interim replies are progress.
+  const report = historical ? undefined : currentReport(meta);
+  const latest = meta.replies.at(-1);
   const ask = askerOf(t, meta, false, agents);
   const started = live?.startedAt ?? meta.turnStartedAt ?? (meta.turns <= 1 ? meta.createdAt : undefined);
-  const end = bucket === "answered" && !historical ? (first?.at ?? meta.closedAt) : undefined;
+  const end = bucket === "answered" && !historical ? (report?.at ?? first?.at ?? meta.closedAt) : undefined;
   const timing =
     bucket === "active"
       ? started
@@ -321,8 +324,13 @@ function ThreadCardImpl({ meta, filter }: { meta: ThreadMeta; filter: Filter }) 
       : bucket === "answered" && started && end
         ? t.dur(end - started)
         : undefined;
+  // v4-25: a member of this running task is waiting at a dialog in its terminal: say so instead of
+  // "in progress", which reads as the member working.
+  const waitingMember = bucket === "active" ? Object.values(agents).find((a) => a.status !== "offline" && a.waitingFor?.threadId === meta.threadId) : undefined;
   const status =
-    bucket === "waiting_host"
+    waitingMember
+      ? { tone: "warn" as Tone, text: t.waiting }
+      : bucket === "waiting_host"
       ? { tone: "warn" as Tone, text: outcome(t, meta, agents, undefined, now).text }
       : meta.taskStatus === "working"
       ? { tone: "info" as Tone, text: t.taskWorking }
@@ -344,14 +352,16 @@ function ThreadCardImpl({ meta, filter }: { meta: ThreadMeta; filter: Filter }) 
                   : { tone: (meta.declines.length ? "warn" : "danger") as Tone, text: t.statusUnanswered };
   const preview = historical
     ? plain(followupPreviewText(historical))
-    : first
+    : report
+      ? plain(report.text)
+      : first
       ? plain(first.text)
       : bucket === "unanswered" && meta.declines.length
         ? meta.declines.map((d) => `${whoAddress(d.agentId, agents, meta)}：${d.reason}`).join(" · ")
         : undefined;
-  const previewAgentId = historical?.agentId ?? first?.agentId;
+  const previewAgentId = historical?.agentId ?? report?.agentId ?? first?.agentId;
   const previewAddress = historical?.address ? partyLabel({ id: historical.agentId, address: historical.address }, agents, meta) : (previewAgentId ? whoAddress(previewAgentId, agents, meta) : "");
-  const previewSource = historical?.source ?? first?.source;
+  const previewSource = historical?.source ?? (report ? undefined : first?.source);
 
   return (
     <article
@@ -383,11 +393,26 @@ function ThreadCardImpl({ meta, filter }: { meta: ThreadMeta; filter: Filter }) 
         </div>
       </div>
       <div className="clamp2 text-[15px] font-semibold leading-snug text-fg-strong">{meta.summary || "—"}</div>
-      {bucket === "answered" && (first || historical) && (
+      {bucket === "answered" && report && (
+        <div className="flex flex-col gap-0.5 text-xs text-muted">
+          <div className="truncate">
+            <span className="kind-tag text-ok">{t.resultReport}</span>{" "}
+            <span className="mono text-ok">{previewAddress}</span>：{preview}
+          </div>
+          {report.truncated && <div>{t.reportLength(report.length ?? report.text.length)}</div>}
+        </div>
+      )}
+      {bucket === "answered" && !report && (first || historical) && (
         <div className="truncate text-xs text-muted">
           <span className={`mono ${previewSource === "operator" ? "text-warn" : "text-ok"}`}>{previewSource === "operator" ? t.operatorOverride(previewAddress) : previewAddress}</span>：{preview}
           {first && meta.replies.length > 1 && <span> · {t.moreReplies(meta.replies.length - 1)}</span>}
           {(meta.repliesTruncated || meta.repliesOmitted) && <span className="text-warn"> · {t.summaryNotFull}</span>}
+        </div>
+      )}
+      {bucket === "active" && latest && (
+        <div className="truncate text-xs text-muted">
+          <span className="kind-tag">{t.progressTag}</span>{" "}
+          <span className="mono">{whoAddress(latest.agentId, agents, meta)}</span>：{plain(latest.text)}
         </div>
       )}
       {bucket === "unanswered" && preview && <div className="truncate text-xs text-muted">{preview}</div>}

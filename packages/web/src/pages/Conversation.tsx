@@ -6,7 +6,7 @@ import { useNow } from "../format.ts";
 import { askerOf, expiredText, partyLabel, whoAddress, whoName, whyText } from "../outcome.ts";
 import { hashFor } from "../route.ts";
 import { isActive, loadOlderEvents, openThread, refreshStore, useStore } from "../store.ts";
-import { Disclosure, KindTag, Pill, type Tone } from "../ui/bits.tsx";
+import { Disclosure, KindTag, Pill, WaitLine, type Tone } from "../ui/bits.tsx";
 import { Markdown } from "../ui/Markdown.tsx";
 
 interface Turn {
@@ -230,6 +230,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
   const lastOutcome = last ? <OutcomeText turn={last} active={threadActive} agents={agents} meta={meta} /> : undefined;
   // #126: one label per party (a roster member reads `duty · team`); the raw address is never shown.
   const participants = [...new Set([askerOf(t, meta, false, agents).who, ...turns.flatMap((turn) => turn.replies.map((r) => whoAddress(r.agentId, agents, meta)))])];
+  const waitingHere = Object.values(agents).filter((a) => a.status !== "offline" && a.waitingFor?.threadId === meta.threadId);
   const routerText = last?.decision ? (t.router[last.decision.router] ?? last.decision.router) : "—";
 
   const stop = async (orderId: string) => {
@@ -275,6 +276,13 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
       )}
 
       {meta.mirror && <MirrorBanner meta={meta} />}
+      {/* v4-25: a member of this task is waiting at a dialog in its own terminal. After a cancel the
+          dialog stays open (cafe cannot close it), so the page says who still has to be answered. */}
+      {waitingHere.map((a) => threadActive
+        ? <WaitLine key={a.agentId} waitingFor={a.waitingFor!} who={whoName(a.agentId, agents, meta)} hint={t.waitingThreadHint(whoName(a.agentId, agents, meta))} />
+        : meta.status === "cancelled"
+          ? <div key={a.agentId} className="well px-3 py-2 text-sm" data-tone="warn" role="status">{t.waitingAfterCancel(whoName(a.agentId, agents, meta), a.waitingFor!.title)}</div>
+          : null)}
       {!!detail.hiddenHeartbeats && (
         <p className="hint" role="status">{t.heartbeatsHidden(detail.hiddenHeartbeats)}</p>
       )}

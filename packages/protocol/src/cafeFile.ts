@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import type { AgentAssignment, AgentResumeState, AgentResumeStore } from "./client.ts";
 import { dirname, join, resolve } from "node:path";
 import { parse } from "yaml";
-import { CafeDocument, type AgentIdentity, type CafeFile, type TeamMember, type TeamSpec } from "./index.ts";
+import { CafeDocument, isRosterRoot, type AgentIdentity, type CafeFile, type TeamMember, type TeamSpec } from "./index.ts";
 
 export const CAFE_FILE_NAME = ".cafe";
 
@@ -172,6 +172,10 @@ function validateTeam(doc: CafeDocument, path: string): string[] {
       fail(`team member '${m.name}' sets collect, but collect belongs to the asker; use \`cafe ask --collect all\` instead of a roster member field`);
     }
     if (m.name === teamName) fail(`team member '${m.name}' may not have the same name as the team; \`to: ${m.name}\` would be ambiguous`);
+    // v4-27 (#288): a disk fact every reader of this file shares (CLI, daemon sync/start, extension):
+    // the member's own dir is a git worktree/repository. Never taken from the file itself.
+    delete m.gitTree;
+    if (!isRosterRoot(m.dir) && existsSync(resolve(dirname(path), m.dir, ".git"))) m.gitTree = true;
     m.channels = m.channels?.length ? m.channels : [channel];
     if (!m.channels.includes(channel)) fail(`team member '${m.name}' must include the team channel '${channel}' in channels`);
     if (m.observer && !m.channels.includes(channel)) fail(`observer '${m.name}' must include the team channel '${channel}'`);

@@ -1593,6 +1593,9 @@ export class Supervisor {
       const dialogs = new RpcDialogCanceller(
         (line) => { try { child.stdin?.write(line); } catch { /* the worker is exiting */ } },
         (d) => note(`answered a ${d.method} dialog as cancelled (no person at a headless worker)${d.title ? `: ${d.title}` : ""}`),
+        (action, n) => note(action === "abort"
+          ? `stopped the run: it opened ${n} dialogs in a row that nobody can answer here`
+          : `told the model to stop opening dialogs (${n} answered as cancelled)`),
       );
       child.stdout?.on("data", (chunk: Buffer) => dialogs.write(chunk));
     }

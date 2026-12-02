@@ -11,7 +11,7 @@ export function isOrchestratorDuty(duty: string | undefined): boolean {
 }
 
 /** The roster fields that decide a member's access (v4-24). */
-export interface AccessMember { name: string; mode?: "headless" | "tui"; dir?: string; duty?: string; observer?: boolean; access?: "read-only" | "write" }
+export interface AccessMember { name: string; mode?: "headless" | "tui"; dir?: string; duty?: string; observer?: boolean; access?: "read-only" | "write"; gitTree?: boolean }
 export type MemberAccess =
   | { access: "host-managed"; why: "terminal" }
   | { access: "read-only" | "write"; why: "explicit" }
@@ -20,7 +20,7 @@ export type MemberAccess =
   | { access: "write"; why: "own-directory" };
 
 /** A roster-relative directory as path segments, resolved lexically against a deep virtual root. */
-function rosterDirSegments(dir: string | undefined): string[] {
+export function rosterDirSegments(dir: string | undefined): string[] {
   const out = ["\0r0", "\0r1", "\0r2", "\0r3", "\0r4", "\0r5", "\0r6", "\0r7"];
   for (const part of (dir ?? ".").split(/[\\/]+/)) {
     if (!part || part === ".") continue;
@@ -34,6 +34,20 @@ function rosterDirsOverlap(a: string | undefined, b: string | undefined): boolea
   const n = Math.min(x.length, y.length);
   for (let i = 0; i < n; i++) if (x[i] !== y[i]) return false;
   return true;
+}
+/** The normalised roster root (`.`, `sub/..`). */
+export function isRosterRoot(dir: string | undefined): boolean {
+  const x = rosterDirSegments(dir);
+  return x.length === 8 && x[7] === "\0r7";
+}
+/**
+ * v4-27 (#288): two overlapping members are separate when their normalised dirs differ and the deeper
+ * one is its own git tree (`gitTree`, computed from the disk where the roster file is parsed).
+ */
+function separateTrees(a: AccessMember, b: AccessMember): boolean {
+  const [x, y] = [rosterDirSegments(a.dir), rosterDirSegments(b.dir)];
+  if (x.length === y.length) return false;
+  return !!(x.length > y.length ? a : b).gitTree;
 }
 /** A working member: headless, no explicit access, not the front door, not an observer. */
 function defaultWorker(m: AccessMember): boolean {
@@ -54,7 +68,7 @@ export function memberAccess(member: AccessMember, roster: readonly AccessMember
   if (isOrchestratorDuty(member.duty)) return { access: "read-only", why: "front-door" };
   const other = roster.find((o) => o.name !== member.name &&
     ((o.mode ?? "headless") === "tui" || o.access === "write" || defaultWorker(o)) &&
-    rosterDirsOverlap(member.dir, o.dir));
+    rosterDirsOverlap(member.dir, o.dir) && !separateTrees(member, o));
   return other ? { access: "read-only", why: "shared", with: other.name } : { access: "write", why: "own-directory" };
 }
 export const HEARTBEAT_INTERVAL_MS = 30_000;
@@ -114,6 +128,8 @@ export const TeamMember = z.object({
   agent: z.string().optional(),
   bin: z.string().optional(),
   access: z.enum(["read-only", "write"]).optional(),
+  /** v4-27: computed when the roster file is parsed (own dir has `.git`); a hand-written value is replaced. */
+  gitTree: z.literal(true).optional(),
 });
 export type TeamMember = z.infer<typeof TeamMember>;
 
@@ -349,7 +365,7 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       "- When asked to watch: reply that you follow the channel through digests, that you are woken only for failed Orders and members waiting for input, and that you will say what you saw when asked. Do not promise continuous watching.",
       "- When asked what you saw: answer from the digests you received, say the time span they cover (you only have digests since you started), and name the Thread of each anomaly.",
       ...(readOnly
-        ? ["- You learn what happens from one channel digest each interval. You cannot run commands: the digest is your view of the channel; ask the orchestrator when you need a Thread's detail."]
+        ? ["- You learn what happens from one channel digest each interval. You cannot run commands: the digest is your view of the channel. To read a Thread in full, call cafe_result({ threadId }) with the id from the digest; ask the orchestrator only if that fails."]
         : [
           `- You learn what happens from one channel digest each interval; to read detail, use \`cafe channel threads ${channel}\` and \`cafe thread <id>\`.`,
           // #123: say how to get a full answer in one step; a digest clips long replies.
@@ -871,13 +887,20 @@ export type ThreadEventBody = z.infer<typeof ThreadEvent>;
  * records a late final reply (the member's work is not thrown away), but nobody is waiting for it
  * any more; views mark these so a cancelled task does not read as answered. Derived, never stored.
  */
-export function afterCancelEventIds(events: readonly ThreadEnvelope[]): Set<string> {
+export function afterCancelEventIds(
+  events: readonly ThreadEnvelope[],
+  /** r53: the Thread's latest Order was cancelled at `at` (meta). A page that starts after the cancel
+   * does not hold the `order.closed`; a reply on it is still late when it was written after `at`. */
+  cancelledLatest?: { orderId: string; at: number },
+): Set<string> {
   const cancelled = new Set<string>();
   const late = new Set<string>();
   for (const env of events) {
     const ev = env.event;
     if (ev.type === "order.closed" && ev.status === "cancelled") cancelled.add(env.orderId);
-    else if ((ev.type === "order.replied" || ev.type === "order.reported" || ev.type === "order.final-accepted") && cancelled.has(env.orderId)) late.add(env.eventId);
+    else if (ev.type === "order.replied" || ev.type === "order.reported" || ev.type === "order.final-accepted") {
+      if (cancelled.has(env.orderId) || (cancelledLatest && env.orderId === cancelledLatest.orderId && env.at > cancelledLatest.at)) late.add(env.eventId);
+    }
   }
   return late;
 }

@@ -6,7 +6,7 @@ import { agentAddress, agentLabel, hostLabel, removableAgentAliases } from "../d
 import { useT, type Dict } from "../i18n.ts";
 import { hashFor, navigate } from "../route.ts";
 import { openComposer, refreshStore, useStore } from "../store.ts";
-import { Dot, Empty, Facts, KindTag, ObserverBadge, PageHeader, Pill, type Tone } from "../ui/bits.tsx";
+import { Dot, Empty, Facts, KindTag, ObserverBadge, PageHeader, Pill, WaitLine, type Tone } from "../ui/bits.tsx";
 import { useDismiss } from "../ui/useDismiss.ts";
 import { ConnectorStatusPanel } from "../ui/ConnectorStatusPanel.tsx";
 import { groupAgents } from "../agents.ts";
@@ -103,13 +103,14 @@ function TeamMemberCard({ group, t, daemons }: { group: Extract<ReturnType<typeo
         {group.members.map((m) => (
           <div key={m.agentId} className="flex flex-wrap items-baseline justify-between gap-2 text-sm">
             <span className="flex items-center gap-1.5">
-              <Dot tone={m.status === "offline" ? undefined : "ok"} />
+              <Dot tone={m.status === "offline" ? undefined : m.waitingFor ? "warn" : "ok"} />
               <span className="text-fg-strong">{m.member ?? m.name}</span>
               {m.duty && <span className="text-xs text-muted">{m.duty}</span>}
               {m.observer && <ObserverBadge />}
               {m.inRoster === false && <Pill tone="warn" dot={false}>{t.notInRoster}</Pill>}
             </span>
             {m.currentThread && <a className="mono text-[11px] text-muted" href={hashFor({ page: "thread", threadId: m.currentThread })}>{t.currentThread}</a>}
+            {m.waitingFor && m.status !== "offline" && <div className="basis-full"><WaitLine waitingFor={m.waitingFor} /></div>}
           </div>
         ))}
       </div>
@@ -149,8 +150,10 @@ function AgentCard({ a, daemons, threads, recent, stats, t }: { a: AgentView; da
     if (v?.trim()) void act(() => api.aliasAgent(a.address, v.trim()));
   };
   const current = threads.find((m) => (m.status === "working" || m.status === "delivering") && m.targets.includes(a.agentId));
-  const status: "idle" | "busy" | "offline" = a.status === "offline" ? "offline" : current || a.status === "busy" ? "busy" : "idle";
-  const tone: Tone = status === "busy" ? "info" : status === "idle" ? "ok" : undefined;
+  // v4-25: a dialog in the member's terminal is its own state: it takes no new task until answered.
+  const waiting = a.status !== "offline" ? a.waitingFor : undefined;
+  const status: "idle" | "busy" | "offline" | "waiting" = a.status === "offline" ? "offline" : waiting ? "waiting" : current || a.status === "busy" ? "busy" : "idle";
+  const tone: Tone = status === "waiting" ? "warn" : status === "busy" ? "info" : status === "idle" ? "ok" : undefined;
   const answered = stats?.answered ?? recent.reduce((n, m) => n + m.replies.filter((r) => r.agentId === a.agentId).length, 0);
   const declined = stats?.declined ?? recent.reduce((n, m) => n + m.declines.filter((d) => d.agentId === a.agentId).length, 0);
   const topics = Object.keys(stats?.declinedTopics ?? {}).slice(0, 3);
@@ -208,6 +211,7 @@ function AgentCard({ a, daemons, threads, recent, stats, t }: { a: AgentView; da
           </button>
         </div>
       </div>
+      {waiting && <WaitLine waitingFor={waiting} hint={t.waitingHint(a.displayName ?? a.name)} />}
       {menu && (
         <div ref={menuRef} className="well flex flex-wrap gap-1.5 p-2 text-xs">
           <button type="button" className="btn-sm" onClick={rename}>

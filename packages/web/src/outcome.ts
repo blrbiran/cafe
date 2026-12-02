@@ -33,6 +33,16 @@ export function followupSearchPreview(meta: ThreadMeta, hits: readonly { orderId
   return !!answer && !hits.some((hit) => hit.orderId === answer.orderId);
 }
 
+/**
+ * #292: the result report that concludes this Thread's current Order, if any. A report on an older
+ * turn, or one that arrived after its Order was cancelled (#294), is not the conclusion.
+ */
+export function currentReport(t: ThreadMeta): NonNullable<ThreadMeta["finalReport"]> | undefined {
+  const r = t.finalReport;
+  // A failed Order's report is not its conclusion either: the failure is.
+  return r && !r.afterCancel && r.orderId === t.orderId && t.status !== "failed" ? r : undefined;
+}
+
 export function bucketOf(t: ThreadMeta): Bucket {
   // v4-20 (#154): a copy of another Host's Order whose owner has been silent for long (or that a
   // person set aside here) is not "in progress" on this machine; it waits in its own group.
@@ -53,7 +63,7 @@ export function bucketOf(t: ThreadMeta): Bucket {
   // A notice is fire-and-forget: delivery is the outcome, so it is neither answered nor unanswered.
   if (t.kind === "notice") return "notice";
   if (followupAnswer(t)) return "answered";
-  if (t.replies.length > 0) return "answered";
+  if (t.replies.length > 0 || currentReport(t)) return "answered";
   return "unanswered";
 }
 
@@ -144,8 +154,9 @@ export function outcome(t: Dict, meta: ThreadMeta, agents: Record<string, AgentR
     }
     case "answered": {
       if (followupAnswer(meta)) return { tone: "warn", text: t.followupNotDelivered };
-      const who = names(meta.replies.map((r) => r.agentId));
-      const end = meta.replies[0]?.at ?? meta.closedAt;
+      const report = currentReport(meta);
+      const who = names(report ? [report.agentId] : meta.replies.map((r) => r.agentId));
+      const end = report?.at ?? meta.replies[0]?.at ?? meta.closedAt;
       const took = startedAt && end ? t.dur(end - startedAt) : undefined;
       const operatorReplyers = meta.replies.filter((reply) => reply.source === "operator").map((reply) => reply.agentId);
       if (operatorReplyers.length) return { tone: "warn", text: t.operatorOverride(names(operatorReplyers)) };

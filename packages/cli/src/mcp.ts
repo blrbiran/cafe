@@ -456,3 +456,43 @@ export function mcpInstallCommands(command: string[]): Record<"claude" | "codex"
     codex: ["codex", "mcp", "add", "cafe", "--", ...command],
   };
 }
+
+/**
+ * r53: re-running `cafe mcp install` (after a Node upgrade or a moved repo, as the README says) must
+ * replace the entry. Claude Code refuses `mcp add` for an existing name, so remove ours first.
+ */
+export function mcpRemoveCommand(client: "claude" | "codex"): string[] | undefined {
+  return client === "claude" ? ["claude", "mcp", "remove", "--scope", "user", "cafe"] : undefined;
+}
+/** How to read the existing entry before replacing it (only ours is replaced). */
+export function mcpGetCommand(client: "claude" | "codex"): string[] | undefined {
+  return client === "claude" ? ["claude", "mcp", "get", "cafe"] : undefined;
+}
+
+/** Runs one client's registration; an "already exists" refusal is retried once after removing the old entry. */
+export function runMcpInstall(
+  client: "claude" | "codex",
+  cmd: string[],
+  run: (argv: string[]) => { error?: Error; status: number | null; stdout?: string; stderr?: string },
+): string {
+  const tail = (r: { stdout?: string; stderr?: string }) => (r.stderr || r.stdout || "").trim().split("\n").at(-1) ?? "";
+  const r = run(cmd);
+  if (r.error) return `skipped: ${cmd[0]} not found`;
+  if (r.status === 0) return "added";
+  const remove = mcpRemoveCommand(client);
+  const get = mcpGetCommand(client);
+  if (!remove || !get || !/already exists/i.test(`${r.stderr ?? ""}${r.stdout ?? ""}`)) return `failed: ${tail(r)}`;
+  // Replace only an entry cafe wrote (it runs cafe.js … mcp); a different server named cafe is the user's.
+  const existing = run(get);
+  const old = `${existing.stdout ?? ""}`;
+  const command = old.match(/^\s*Command:\s*(.*)$/m)?.[1]?.trim();
+  const args = old.match(/^\s*Args:\s*(.*)$/m)?.[1]?.trim();
+  if (existing.status !== 0 || !/cafe(\.js)?\b.*\bmcp\b/.test(`${command ?? ""} ${args ?? ""}`)) {
+    return "failed: an MCP server named cafe that cafe did not write already exists; remove it with `claude mcp remove --scope user cafe` if you want cafe's";
+  }
+  const removed = run(remove);
+  if (removed.status !== 0) return `failed: ${tail(removed)}`;
+  const again = run(cmd);
+  if (again.status === 0) return "replaced";
+  return `failed: ${tail(again)}; the previous entry was removed — restore it with: claude mcp add --scope user cafe -- ${command} ${args ?? ""}`.trimEnd();
+}

@@ -776,6 +776,18 @@ export class CafeClient {
     return this.peer.request("order/result", { threadId, orderId });
   }
 
+  /** v4-26 rev.3: a roster observer reads a Thread of its own channels (latest Order by default). */
+  async observerRead(threadId: string, orderId?: string): Promise<{
+    threadId: string; orderId: string; summary: string; status: string; from: string;
+    body: string; bodyLength?: number; attachments: Array<{ name: string; size: number }>;
+    replies: Array<{ agentId: string; address?: string; text: string; at: number; source?: string }>;
+    reports: Array<{ agentId: string; text: string }>;
+    declines: Array<{ agentId: string; address?: string; reason: string }>;
+  }> {
+    if (!this.peer) throw new Error("not connected to cafe daemon");
+    return this.peer.request("observer/read", { threadId, ...(orderId ? { orderId } : {}) });
+  }
+
   private readonly askedOrders = new Map<string, string>();
 
   async cancel(threadId: string, orderId = this.askedOrders.get(threadId)): Promise<{

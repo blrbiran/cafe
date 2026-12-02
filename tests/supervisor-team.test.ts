@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { Supervisor } from "@cafe/daemon";
 import type { TeamSpec } from "@cafe/protocol";
-import { trustMemberPath } from "../packages/daemon/src/team-paths.ts";
+import { effectiveMemberAccess, trustMemberPath } from "../packages/daemon/src/team-paths.ts";
 import { waitFor } from "./helpers.ts";
 
 const FAKE_PI = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "fake-pi.mjs");
@@ -107,6 +107,19 @@ describe("supervisor teams (v4-11)", () => {
     const again = { ...writer, name: "dev2" };
     expect(() => sup.commitRosterWriteScopes(roster, { ...spec, members: [orch!, writer, again] })).toThrow(/overlap/);
     expect(() => sup.commitRosterWriteScopes(roster, { ...spec, members: [orch!, writer, { ...again, dir: "worktrees/dev/sub" }] })).toThrow(/overlap/);
+  });
+
+  // v4-27: the same layout without `access:` — the parsed roster marks the worktree (gitTree), the
+  // default is write, and the supervisor accepts exactly what the default grants.
+  it("gives a default member in its own nested worktree write access, and the start check agrees (v4-27)", () => {
+    const { home, roster } = setup();
+    const spec = nestedTerminals(roster);
+    const sup = supervisor(home);
+    const [orch, dev] = spec.members;
+    writeFileSync(join(roster, "worktrees/dev/.git"), "gitdir: /elsewhere/.git/worktrees/dev\n");
+    const member = { ...dev!, mode: "headless" as const, gitTree: true as const };
+    expect(effectiveMemberAccess(member, [orch!, member])).toBe("write");
+    sup.commitRosterWriteScopes(roster, { ...spec, members: [orch!, member] });
   });
 
   it("tells a write observer in the team directory where its notes can go instead (v4-26, #290)", () => {

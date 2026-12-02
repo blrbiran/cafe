@@ -1,9 +1,13 @@
 # v4-26: what an observer's "watch" means, and how it records (r52, #289 and #290)
 
-Status: **rev.2** (2026-12-02). An independent review approved it with changes; they are folded in below.
-- The blocker: a reply is clipped to 600 characters when it is written to the meta, so the preview must
-  come from the journal.
-- Owner decisions still open are listed in §4.
+Status: **rev.3** (2026-12-02, r53). rev.2 shipped in r52 after an independent review (the blocker: a
+reply is clipped to 600 characters when it is written to the meta, so the preview must come from the
+journal).
+- rev.3: the owner settled §4 (2026-12-02, "按你的建议"): (a) the end question stays; (b) **changed** —
+  an observer may read the Threads of its own channels itself (§3 point 7). An independent security
+  review (r53) approved it with changes: one blocker (identity fields are client-supplied, so the
+  roster and a loopback connection authorize, never the record) and mediums on channel scope and on
+  what is returned; all are folded into point 7.
 - No Web UI change, so the prototype rule does not apply.
 
 ## 1. What breaks
@@ -90,20 +94,53 @@ These are ledger r73/r74 findings.
    - A front door without `delegate` asks after its members have replied, before its final reply.
    - The trigger is "any run where you assigned work to a member". "Several members" was not checkable.
    - The question Thread appears in a later digest like any Thread. Digests never wake, so it costs nothing.
-7. **Handoff §4.** The stale line "A digest wakes one turn" becomes "digests are display-only; an observer is
+7. **rev.3: an observer reads its own channel's Threads (owner decision (b)).**
+   - Why: a read-only observer could not read a Thread's detail, so it asked the front door, which
+     spends the front door's turns and context to relay text the observer's digests already preview.
+     A write observer can already run `cafe thread` on any Thread, and any loopback process can read
+     every Thread over HTTP without a token (`/api/threads`, server.ts loopback rule). The read-only
+     observer is shut out only because its model has no shell — so a channel-scoped read for it adds
+     no exposure on its own Host.
+   - **A separate method, `observer/read`** (review finding 5). `order/result` stays "only the asker",
+     unchanged and strict.
+   - **Who (review blocker 1).** Identity fields (`observer`, `channels`, `team`, `member`) are
+     client-supplied, so none of them authorizes. The daemon answers only when **all** hold:
+     - the peer connected over **loopback** to this daemon (the same trust as loopback HTTP); a
+       cross-host peer is refused — its own Host answers it, or nobody does;
+     - this daemon holds the **authoritative, not removed** roster for the record's `team`/`teamChannel`
+       (`teamRecords`), and that roster's member named `member` has `observer: true`.
+   - **Which Threads (review 2).** The channels come from the **roster entry** (`channels`, else the
+     team channel), never from the record. A roster observer is not given `default` unless its roster
+     entry lists it. A Thread's channel is `meta.channel ?? "default"`; a child or clarification Thread
+     without its own channel takes its parent's. A mirror (a copy of another Host's Order) is refused.
+   - **What (review 3–4).** The resolved `orderId` (default: the Thread's latest Order), its `status`
+     (an open Order is marked as still running), the Thread `summary`, the Order `body` (clipped to
+     8 000 characters with the full length), final replies through `orderReplyView` (audit-only and
+     awaiting-owner replies stay hidden; an operator override is labelled as one), result reports and
+     declines. Attachments: name and size only. Text is clipped like `cafe_result`.
+   - Every refusal (no Thread, other channel, not an observer, not loopback, mirror) is the same
+     `not_found` "no Thread you can read here", so ids cannot be probed.
+   - **Tool.** `cafe_result` keeps its name; for an observer session (identity `observer: true`) without
+     a local record of asking, it calls `observer/read`; its description adds "an observer may read any
+     Thread in its channels". A refusal says: ask the orchestrator.
+   - **Playbook.** The read-only observer line "ask the orchestrator when you need a Thread's detail"
+     becomes "to read a Thread in full, call cafe_result({ threadId }) with the id from the digest; ask
+     the orchestrator only if that fails".
+   - Not changed: observers are still never routed to, digests still do not wake, and reading is
+     read-only (no reply, cancel or answer rights).
+   - Honest limit: on its own Host a process can still claim an observer's name — but such a process can
+     already read everything over loopback HTTP; this method adds nothing there. A launch proof for
+     headless members is out of scope.
+8. **Handoff §4.** The stale line "A digest wakes one turn" becomes "digests are display-only; an observer is
    woken for failed Orders and members waiting for input (v4-25), and answers explicit Orders".
 
 ## 4. Not covered
 
-- **Owner decision: "during the run" becomes "at the end".** #289 criterion 2 asks for anomalies to be
-  found during the run. Without waking observers on ordinary activity, which would reverse #152/#172 and
-  cost one turn per interval per observer, an anomaly is found only when the orchestrator asks at the end.
-  - Recommended: keep #152/#172 and accept the end question.
-- **Owner decision: a read-only observer cannot read a Thread's detail itself.** `order/result` answers
-  only the asker.
-  - The alternative is to let an observer read any Thread its channel's digest showed. That changes
-  authorization, so it is not done here.
-  - Read-only observers ask the orchestrator; write observers run `cafe thread`.
+- **Decided (owner, 2026-12-02): "during the run" becomes "at the end".** #289 criterion 2 asks for
+  anomalies to be found during the run. Waking observers on ordinary activity would reverse #152/#172
+  and cost one turn per interval per observer; hard anomalies (a failed Order, a member at a dialog)
+  already wake it. The orchestrator's end question covers the rest before its final report.
+- **Decided (owner, 2026-12-02): an observer reads its own channel's Threads** — §3 point 7 (rev.3).
 - #290 criterion 3 (a real observer writes the ledger) needs a model call: it is a dogfooding check, not
   part of this acceptance.
 - **A real filesystem sandbox** for pi/omp writers.
@@ -123,3 +160,10 @@ These are ledger r73/r74 findings.
 5. `team status`: a write pi/omp member shows "not confined to its directory", and a write codex member shows
    "inside its directory".
 6. Regression: the observer still never receives routed Orders, and digests do not trigger a turn.
+7. rev.3: a roster-backed observer on loopback reads a Thread of its roster channel through
+   `observer/read` without `orderId` (resolved orderId, status, body, final replies, report). The same
+   `not_found` for: a Thread in another channel; a default-channel Thread when the roster entry does
+   not list `default`; a self-declared observer (record says observer, roster does not); a removed or
+   non-authoritative roster; a non-loopback peer; a mirror. A child Thread without a channel follows its
+   parent. An audit-only reply stays hidden and an operator override is labelled. `order/result` is
+   unchanged for non-askers. The read-only observer playbook names `cafe_result` for detail.

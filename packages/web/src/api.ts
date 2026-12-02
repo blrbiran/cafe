@@ -74,6 +74,8 @@ export interface TeamView {
     address?: string;
     status?: string;
     currentThread?: string;
+    /** v4-25: the member is waiting at a dialog in its terminal. */
+    waitingFor?: import("@cafe/protocol").WaitingFor;
   }[];
 }
 

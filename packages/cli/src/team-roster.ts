@@ -75,7 +75,9 @@ export function defaultAccessNotice(members: readonly AccessMember[], rosterDir?
   return [
     ...(writers.length ? [`Can run commands and change files (default for a working member): ${writers.join(", ")}.`] : []),
     ...(shared.length ? [`Read-only by default because its directory is shared: ${shared.join(", ")}. Give it a directory of its own (for example a git worktree) to let it run commands.`] : []),
-    ...(ownTree.length ? [`Read-only by default, but its directory is its own git worktree: ${ownTree.join(", ")}. Add access: write to let it run commands and change files.`] : []),
+    // v4-27: a member whose own dir has `.git` already gets write by default; this is left only for a
+    // `.git` in a directory between the two (the supervisor accepts it, the default cannot see it).
+    ...(ownTree.length ? [`Read-only by default: ${ownTree.join(", ")} sits inside its own git repository one level up. Set access: write on it if that repository is its own.`] : []),
     ...warnings,
     ...(writers.length || shared.length || ownTree.length ? ["Set access: on a member to choose."] : []),
   ].join("\n");
