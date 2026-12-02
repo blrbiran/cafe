@@ -189,14 +189,62 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **Tests assert by cause, not by wall-clock upper bounds (round 50, #265).** Prove "closed by the reply/grace/cap" with a reason, a state or a gated target; a lower bound (`>=`) is fine. A test file that spawns a process goes in `PROCESS_TESTS`. No load-based worker cap (owner, r50).
 - **Tool parameter names come from the shape cafe wrote (round 51, #284).** Build every cafe tool's schema with `objectParams(shape)` and wrap it with `strictTool` (a test asserts every registered tool is wrapped). Never read names back from the runtime's schema: omp maps `typebox` to its own implementation, whose `Type.Object()` is a function object with no `properties`. Names unknown → refuse nothing (the runtime validates); never print "Known parameters: none" and refuse. `additionalProperties: false` only on a plain `type: "object"` schema. A load-time self-check sends `toolProblem` at registration ("names unknown" only — the tools still work); `cafe doctor` (`tools`) and `cafe team status` show it. The real-runtime release check asserts `cafeToolParams` on the installed pi and omp.
 - **A cancelled task withdraws its clarification (round 52, #294).** `clarificationState()` returns `expired` with `expiredReason: "parent_cancelled"` using the same predicate `answerClarification()` refuses with (`parentCancelled()`); CLI says "withdrawn", Web files it under Cancelled. A blocking `cafe ask`/`cafe wait` polls `?parent=` while the Order runs (no new event type: the Web already has children live, and polling is identical across Hosts) and prints each question with its `cafe answer` command (inline prompt on a TTY). Ctrl-C/`--timeout` with a waiting question stops waiting and never cancels. A reply/report after a cancel is kept and marked (`afterCancelEventIds`, `finalReport.afterCancel`), never refused.
-- **A nested git worktree is its own write scope (round 52, #288).** `writeScopesOverlap` treats a nested directory with a `.git` entry at or below it (strictly under the outer scope) as separate — `existsSync` only, the daemon never runs git. Default access (`memberAccess`) stays lexical so every view (playbook, replicated roster, CLI) agrees; a member in its own nested worktree needs explicit `access: write`, and `team start/sync` says so and warns when the outer repo does not ignore it.
+- **A nested git worktree is its own write scope (round 52, #288; default changed round 53, v4-27).** `writeScopesOverlap` treats a nested directory with a `.git` entry at or below it (strictly under the outer scope) as separate — `existsSync` only, the daemon never runs git. Default access: `validateTeam` (every disk reader of `.cafe`) sets `gitTree: true` on a member whose normalised own dir (not the root) has `.git`, replacing any hand-written value; `memberAccess` treats two overlapping members as separate when their normalised dirs differ and the deeper one has `gitTree`. That is narrower than the supervisor's rule, so a default never grants what the start check refuses. A `.git` only one level up keeps the lexical default and the "set access: write" notice; `team start/sync` still warns when the outer repo does not ignore the worktree. An older Host without the field errs toward read-only.
 - **Dialogs are recorded, never inferred (round 52, v4-25).** Only pi's own `ui_prompt_start/end` in a TUI session (`ctx.mode === "tui"`) sets `waitingFor`; it rides every `agent/status` (`setWaitingFor`), is validated (title ≤120, control chars stripped) and cleared on offline. `AgentStatus` is unchanged. Digests carry a registry-built `waiting` list sent on change only (the Thread cursor is untouched; the client dedupe key includes the set). An Order that cannot start behind a dialog is declined `unavailable` after `injectTimeoutMs`. omp has no such event: accepted gap. Headless dialogs are answered as cancelled by the supervisor (`RpcDialogCanceller`).
 - **The result report is its own field (round 52, #292).** `ThreadMeta.finalReport` (row keeps 4000 chars; lists clip to 600 with `length`; detail and `--full` keep the stored text). Never fold it into `replies`.
 - **An observer's preview keeps both ends (round 52, v4-26).** Digest previews read the journal (`fullLatestReply`; the meta copy is 600 chars): first 120 + last 280 + `lastReplyLength`. Playbooks: an observer says what a watch is; the front door asks each observer at the end and never claims a silent watch. pi/omp writers are "not confined to its directory" (status, playbook, README); codex/claude are.
 
+- **A withdrawn Order never reaches the model (round 53).** An Order declined or cancelled after it was injected but before pi processed it (`!w.seen`: watchdog, dialog timeout, cancel) is recorded in `withdrawn`; the pi/omp `context` event rewrites that `cafe-order` message into a "withdrawn, do not act" note (`withdrawnContext`). A cancel while the Order's own dialog is open tells the person at the terminal to answer it or press Esc (cafe cannot close another extension's dialog).
+- **A headless dialog loop is capped (round 53).** `RpcDialogCanceller`: every third cancelled dialog sends an RPC `steer` (escalate instead), the tenth within 10 minutes sends `abort`; an `agent_end` frame resets the count so an abort never lands on the next Order.
+- **An observer reads its own channels itself (round 53, v4-26 rev.3).** `observer/read` answers only a loopback peer (`bindAgentMethods(peer, local)`; the Root uplink binds non-local) whose `team`/`member` resolve to this Host's authoritative, not removed roster entry with `observer: true`; channels come from that roster entry (never the record; `default` only if listed); a channel-less child follows its parent; mirrors refused; one `not_found` for every refusal. `order/result` stays asker-only. Loopback HTTP already reads every Thread without a token, so this adds no exposure on the Host. Digest lines carry `[thread <id>]`.
+- **The Feed's conclusion is the current Order's result report (round 53, #292 Web).** `currentReport`: `finalReport` of `meta.orderId`, not `afterCancel`, Order not failed; a report-only Thread is answered. A member waiting at a dialog shows on Agents/Teams/Conversation/Feed (`WaitLine`).
+- **`cafe mcp install` re-runs replace cafe's own entry (round 53).** Claude Code refuses `mcp add` for an existing name; cafe reads `claude mcp get cafe`, removes only an entry that runs `cafe(.js) … mcp`, and prints the old command if the re-add fails.
+
 ## 5. Waiting on the user (start the next session here)
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
+
+### 2026-12-02 — Dogfooding round 53: Web for v4-25/#292, withdrawn Orders, v4-26 rev.3 observer read, v4-27 worktree default, Node 24
+
+- **Resume / state at hand-off.** Work on `fix/dogfooding-r53`, merged into `main` locally (no conflicts);
+  **not pushed** (push needs the owner's approval). Live Root restarted on this code (Web rebuilt), `cafe
+  doctor` all checks passed. cafe reinstalled under **Node 24** (nvm default v24.22.3): `npm link`, `cafe
+  daemon install` (launchd plist → node 24), `cafe mcp install` (Claude entry replaced; codex re-added),
+  `cafe claude install` (marketplace argv → node 24; the `~/.claude/plugins/cache/.../cafe.json` still says
+  node 22 but Claude Code reads the plugin from `~/.cafe/claude-marketplace`, "nothing to update"). The old
+  node-22 global `cafe` symlink is left in place (PATH prefers node 24). Do not commit the npm-11
+  `package-lock.json` rewrite (`npm install` under node 24 drops `peer` flags; reverted this round).
+  teamlab: 4 headless members restarted on the new extension; a pi TUI member **`tui`** was added
+  (`worktrees/tui`, detached worktree, duty helper; teamlab commit `7861df7`) for the v4-25 live check —
+  the owner opens it with the command `cafe team start tui` prints.
+- **Owner decisions (2026-12-02).** Web prototype approved. v4-26 §4: "按你的建议" — (a) keep the end
+  question; (b) **changed**: an observer reads its own channels' Threads. Plan agreed: Web → small fixes →
+  specs (v4-26 rev.3, v4-27) → paid run (approved) → merge. Push not yet authorized.
+- **Tester feedback review.** The ledger (`cafe_dogfooding/issue-20261119.md`, high-water 294) has no new
+  issues since r52; open #285–#294 are the r52 batch awaiting retest. Residual gaps found from the user's
+  side and fixed this round: TUI cancel left the person unaware of the dialog; declined Orders still
+  reached the model (r52 item 8); late-reply mark across pages (9); dialog loop cap (11); #288 default
+  needed a knob (v4-27); read-only observers had to relay through the front door (v4-26 rev.3); digest
+  lines had no thread id; `cafe mcp install` could not be re-run after a Node upgrade.
+- **What changed (commits on the branch).** `d755e8d` Web (waiting line, cancel note, Feed waiting pill,
+  result report as conclusion). `a042afd` withdrawn Orders, cancel notice, `afterCancelEventIds` meta
+  cut-off, dialog steer/abort, mcp install re-run. `6d5f43d` v4-26 rev.3 (`observer/read`). `57070cc`
+  v4-27. `147ff2c` code-review fixes. Specs: `docs/specs/v4-26-observer-watch-and-record.md` rev.3 and
+  `docs/specs/v4-27-nested-worktree-default-write.md` rev.2, each independently reviewed (one blocker
+  each, folded in). Branch code review: no high; mediums fixed (mcp remove only cafe's entry and print a
+  restore command; dialog cap resets on `agent_end`), lows fixed.
+- **Verification.** typecheck; web check + build; `routing:eval` 67/67; full suite **1419 passed / 2
+  skipped**; `test:release` all ok incl. the real pi/omp read-only probe. Web e2e on a scratch daemon
+  (`output/r53-seed.ts`, `output/r53-shots.py`): desktop 1440 and phone 390 screenshots
+  `output/playwright/r53-{agents,teams,feed,waiting,cancelled}-{1440,390}.png`.
+- **Needs the owner.** (1) Open the `tui` member for the paid run. (2) Push authorization.
+- **Ledger retest recommendations (plain text, read-only ledger):**
+  - #288 → retest with v4-27: dev2 at worktrees/dev2 as its own git worktree, **without** access:, now defaults to write ("default for a working member: dev2"), starts, and /api/teams shows access write; a plain nested dir stays read-only; a hand-written gitTree is ignored (tests/team-roster-worktree.test.ts, tests/supervisor-team.test.ts v4-27).
+  - #289 → retest: as r52, plus digest lines carry [thread <id>] and say how to read a clipped reply in full (tests/pi-extension.test.ts "latest reply"); criterion 2 "during the run" → owner decided the end question (v4-26 §4).
+  - #290 → retest: a read-only observer now reads Threads of its roster channels itself with cafe_result({ threadId }) (observer/read; tests/observer-read.test.ts), so it no longer needs the orchestrator to relay detail.
+  - #292 → retest the Web: the Feed card's conclusion is the result report ("结果汇报", with "报告共 N 字" when clipped); a report-only Thread reads answered (tests/web-final-report.test.ts).
+  - #293 → retest the Web: a member at a dialog shows "等人回答" with the dialog title on Agents/Teams, the task's conversation page, and the Feed card; after cancelling, the page says the member is still waiting in its terminal; the pi TUI shows "answer it or press Esc" on cancel; a declined/cancelled Order that pi had queued no longer starts work (tests/pi-extension.test.ts r53 cases).
+  - #286, #287, #291, #294, #285 → as the round 52 list below.
 
 ### 2026-12-02 — Dogfooding round 52: ledger #285–#294, v4-25 waiting for input, v4-26 observer watch
 
