@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>cafe Web · 等待回答 & 结果报告 原型（v4-25 / #292，待批准）</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #161a22; --panel2: #1c2230; --line: #262c3a;
+    --text: #e6e9ef; --muted: #9aa4b2; --accent: #6ea8fe; --ok: #46c088; --warn: #e0a838; --danger: #e56767;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.5 -apple-system, "Segoe UI", "PingFang SC", sans-serif; background: var(--bg); color: var(--text); }
+  .note { max-width: 1100px; margin: 0 auto; padding: 16px 22px 4px; color: var(--muted); font-size: 13px; }
+  .note b { color: var(--text); }
+  .note li { margin: 3px 0; }
+  .label-h { font-size: 12px; color: var(--muted); text-align: center; margin: 26px 0 6px; }
+  .wrap { display: grid; grid-template-columns: 232px 1fr; min-height: 520px; max-width: 1100px; margin: 12px auto; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+  .side { background: var(--panel); border-right: 1px solid var(--line); padding: 14px 10px; }
+  .brand { font-weight: 600; padding: 6px 10px 14px; color: var(--muted); font-size: 12px; text-transform: uppercase; }
+  .nav a { display: flex; justify-content: space-between; padding: 7px 10px; border-radius: 7px; color: var(--text); text-decoration: none; }
+  .nav a.on { background: var(--panel2); }
+  .count { font-size: 11px; color: var(--muted); background: var(--bg); border-radius: 999px; padding: 1px 7px; }
+  main { padding: 18px 22px; }
+  h2 { font-size: 16px; margin: 0 0 12px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; margin-bottom: 8px; }
+  .muted { color: var(--muted); font-size: 12.5px; }
+  .row { display: grid; grid-template-columns: 1fr auto; gap: 10px; align-items: start; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
+  .dot.ok { background: var(--ok); } .dot.busy { background: var(--accent); } .dot.wait { background: var(--warn); }
+  .waitline { margin-top: 6px; padding: 6px 10px; border-left: 3px solid var(--warn); background: #241f12; border-radius: 6px; font-size: 13px; }
+  .waitline .q { color: var(--text); }
+  .hint { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  .outcome { margin-top: 6px; font-size: 13px; }
+  .tag { font-size: 11px; border: 1px solid var(--line); border-radius: 999px; padding: 0 8px; margin-right: 6px; color: var(--muted); }
+  .tag.report { color: var(--ok); border-color: #1f4d38; }
+  .tag.interim { color: var(--muted); }
+  .bubble { background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin: 8px 0; }
+  .bubble .who { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  .toast { margin: 12px 0; padding: 10px 12px; border: 1px solid #5a4a22; background: #241f12; border-radius: 10px; font-size: 13px; }
+  .phone { width: 390px; margin: 12px auto 30px; border: 1px solid var(--line); border-radius: 22px; overflow: hidden; background: var(--bg); padding-bottom: 14px; }
+  .ptop { padding: 12px 16px; background: var(--panel); border-bottom: 1px solid var(--line); font-weight: 600; }
+  .phone .card { margin: 10px 12px; }
+  @media (max-width: 1100px) { .wrap { grid-template-columns: 1fr; } .side { display: none; } }
+</style>
+</head>
+<body>
+<div class="note">
+  <b>v4-25（成员在终端弹窗里等人回答）与 #292（结果报告）· Web 原型，待批准。</b> 只改显示，不加新页面、不加按钮：
+  <ul>
+    <li><b>成员 / 团队页</b>：成员在弹窗里等人回答时，状态点变黄，行下多一行「在终端里等人回答：「标题」（几点起）」。提示：需要有人去那个终端回答或关掉弹窗，否则它不接新任务。</li>
+    <li><b>会话页</b>：弹窗出现在这条会话的任务里时，会话顶部显示同一句话（只在对应任务的会话里显示，不归到排队中的其他会话）。</li>
+    <li><b>取消</b>：取消一条任务后，如果它的成员仍在等人回答，提示里明说「已取消，但 dev 仍在等人回答…」。</li>
+    <li><b>会话列表卡片（#292）</b>：前门发了结果报告时，卡片的一句话结论显示报告（标「结果报告」），中途进度不再冒充结论；长报告显示开头并注明全文长度。</li>
+  </ul>
+</div>
+
+<div class="label-h">桌面 · 成员页（dev 在等人回答）</div>
+<div class="wrap">
+  <aside class="side">
+    <div class="brand">cafe · #teamlab</div>
+    <nav class="nav">
+      <a href="#"><span>会话</span><span class="count">3</span></a>
+      <a href="#"><span>团队</span><span class="count">1</span></a>
+      <a class="on" href="#"><span>成员</span><span class="count">4</span></a>
+    </nav>
+  </aside>
+  <main>
+    <h2>成员</h2>
+    <div class="card"><div class="row"><div><span class="dot busy"></span><b>orch</b> <span class="muted">前门 · pi 终端</span></div><span class="muted">处理中</span></div></div>
+    <div class="card">
+      <div class="row"><div><span class="dot wait"></span><b>dev</b> <span class="muted">developer · pi 终端</span></div><span class="muted">等人回答</span></div>
+      <div class="waitline"><span class="q">在终端里等人回答：「Pick A or B」</span> <span class="muted">· 17:16 起</span>
+        <div class="hint">有人去 dev 的终端回答或关掉这个弹窗之前，dev 不接新任务；新任务 2 分钟后会退回给提问的人。</div></div>
+    </div>
+    <div class="card"><div class="row"><div><span class="dot ok"></span><b>rev</b> <span class="muted">reviewer · pi 后台</span></div><span class="muted">空闲</span></div></div>
+  </main>
+</div>
+
+<div class="label-h">桌面 · 会话页（这条任务的成员正在等人回答；随后取消它）</div>
+<div class="wrap">
+  <aside class="side">
+    <div class="brand">cafe · #teamlab</div>
+    <nav class="nav">
+      <a class="on" href="#"><span>会话</span><span class="count">3</span></a>
+      <a href="#"><span>团队</span><span class="count">1</span></a>
+      <a href="#"><span>成员</span><span class="count">4</span></a>
+    </nav>
+  </aside>
+  <main>
+    <h2>修 parser 的旧语法</h2>
+    <div class="waitline"><span class="q">dev 在终端里等人回答：「Pick A or B」</span> <span class="muted">· 17:16 起</span>
+      <div class="hint">这条任务在等 dev 终端前的人；cafe 里回答不了这个弹窗。</div></div>
+    <div class="bubble"><div class="who">你 · 17:10</div>修 parser 的旧语法，跑测试。</div>
+    <div class="bubble"><div class="who">dev · 17:12</div>开始了，先看现有测试。</div>
+    <div class="toast">已取消这条任务。dev 仍在它的终端里等人回答（「Pick A or B」）；需要有人去那里回答或关掉弹窗，dev 才会接新任务。</div>
+  </main>
+</div>
+
+<div class="label-h">桌面 · 会话列表（#292：结论是结果报告，不是中途进度）</div>
+<div class="wrap">
+  <aside class="side">
+    <div class="brand">cafe · #teamlab</div>
+    <nav class="nav">
+      <a class="on" href="#"><span>会话</span><span class="count">3</span></a>
+      <a href="#"><span>团队</span><span class="count">1</span></a>
+    </nav>
+  </aside>
+  <main>
+    <h2>#teamlab 的会话</h2>
+    <div class="card">
+      <div class="row"><b>r74：两个 dev 并行修复</b><span class="muted">已完成 · 3 分钟前</span></div>
+      <div class="outcome"><span class="tag report">结果报告</span>orch：R74 done. Both developers worked simultaneously; dev fixed the parser (abc123), dev2 added tests (def456)…
+        <div class="hint">报告共 1500 字，打开会话看全文。</div></div>
+    </div>
+    <div class="card">
+      <div class="row"><b>更新 README</b><span class="muted">处理中 · 刚刚</span></div>
+      <div class="outcome"><span class="tag interim">进度</span>orch：dev 的任务正在跑…</div>
+    </div>
+  </main>
+</div>
+
+<div class="label-h">手机 · 390 宽（成员页 + 会话列表）</div>
+<div class="phone">
+  <div class="ptop">#teamlab · 成员</div>
+  <div class="card">
+    <div class="row"><div><span class="dot wait"></span><b>dev</b></div><span class="muted">等人回答</span></div>
+    <div class="waitline"><span class="q">在终端里等人回答：「Pick A or B」</span> <span class="muted">· 17:16 起</span></div>
+  </div>
+  <div class="ptop">#teamlab · 会话</div>
+  <div class="card">
+    <b>r74：两个 dev 并行修复</b>
+    <div class="outcome"><span class="tag report">结果报告</span>orch：R74 done. Both developers worked simultaneously…</div>
+  </div>
+</div>
+</body>
+</html>
