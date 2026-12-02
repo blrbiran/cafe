@@ -5390,6 +5390,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   readonly startedAt = Date.now();
   /** Historical finalReplyAt metadata rows repaired during this daemon's startup recovery. */
   finalReplyAtBackfilled = 0;
+  finalReportBackfilled = 0;
   /** #154: open Threads replicated from another Host that this Daemon cannot resume (owned remotely). */
   recoverySkippedMirrors = 0;
   /** #154: `recover()`'s return value, kept so /api/health can show it without re-running recovery. */
@@ -6306,13 +6307,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         meta.reportedOrderId = env.orderId;
         // #292: the conclusion itself, not only the fact that one exists. Bounded in the row; the
         // whole text stays in the journal (`cafe thread`, `--order`).
-        const text = ev.text.length > REPORT_META_CHARS ? ev.text.slice(0, REPORT_META_CHARS) : ev.text;
-        meta.finalReport = {
-          orderId: env.orderId, agentId: ev.agentId, at: env.at, text,
-          ...(this.registry.get(ev.agentId)?.address ? { address: this.registry.get(ev.agentId)!.address } : {}),
-          ...(text.length < ev.text.length ? { truncated: true, length: ev.text.length } : {}),
-          ...(meta.orderId === env.orderId && meta.status === "cancelled" ? { afterCancel: true } : {}),
-        };
+        meta.finalReport = this.finalReportOf(env, ev, meta.orderId === env.orderId && meta.status === "cancelled");
         break;
       }
     }
@@ -6476,6 +6471,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
     }
     this.backfillFinalReplyTimestamps();
+    if (this.finalReportBackfilled) this.log(`filled in ${this.finalReportBackfilled} result report(s) for Threads closed before the field existed`);
     if (n) this.log(`recovered ${n} open order(s)`);
     if (this.recoverySkippedMirrors) this.log(`skipped ${this.recoverySkippedMirrors} open order(s) owned by another Host (mirrors cannot be resumed or cancelled here)`);
     this.recoveredOpenOrders = n;
@@ -6483,6 +6479,38 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /** Fill missing latest-turn timestamps from terminal Orders' journals, without appending events. */
+  /** #292: the row copy of a result report (bounded; the journal keeps the whole text). */
+  private finalReportOf(env: ThreadEnvelope, ev: { agentId: string; text: string }, afterCancel: boolean, address?: string): NonNullable<ThreadMeta["finalReport"]> {
+    const text = ev.text.length > REPORT_META_CHARS ? ev.text.slice(0, REPORT_META_CHARS) : ev.text;
+    const known = this.registry.get(ev.agentId)?.address ?? address;
+    return {
+      orderId: env.orderId, agentId: ev.agentId, at: env.at, text,
+      ...(known ? { address: known } : {}),
+      ...(text.length < ev.text.length ? { truncated: true, length: ev.text.length } : {}),
+      ...(afterCancel ? { afterCancel: true } : {}),
+    };
+  }
+
+  /**
+   * #292 (r78): a Thread closed before `finalReport` existed has `reportedOrderId` but no report in its
+   * row, and it never gets another event. Replay its journal once, the same way `recordEvent` would
+   * have, so the list, `--json` and the Feed show the conclusion. Appends no events.
+   */
+  private backfillFinalReport(current: ThreadMeta): ThreadMeta | undefined {
+    if (!current.reportedOrderId || current.finalReport) return undefined;
+    let status: string | undefined;
+    let report: ThreadMeta["finalReport"];
+    for (const env of this.store.readEvents(current.file)) {
+      const ev = env.event;
+      if (ev.type === "order.closed") status = ev.status;
+      else if (ev.type === "order.reported" && env.orderId === current.reportedOrderId) {
+        const address = current.replies?.find((r) => r.agentId === ev.agentId)?.address;
+        report = this.finalReportOf(env, ev, current.orderId === env.orderId && status === "cancelled", address);
+      }
+    }
+    return report ? { ...current, finalReport: report } : undefined;
+  }
+
   private backfillFinalReplyTimestamps(): void {
     let cursor: { createdAt: number; threadId: string } | undefined;
     while (true) {
@@ -6490,8 +6518,20 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (!page.length) break;
       for (const listed of page) {
         const cached = this.metas.get(listed.threadId);
-        const current = cached ?? listed;
-        if (current.finalReplyAt !== undefined || current.orderId !== listed.orderId) continue;
+        let current = cached ?? listed;
+        if (current.orderId !== listed.orderId) continue;
+        try {
+          const reported = this.backfillFinalReport(current);
+          if (reported) {
+            this.writeMeta(reported);
+            if (cached) this.metas.set(reported.threadId, reported);
+            current = reported;
+            this.finalReportBackfilled++;
+          }
+        } catch (error) {
+          this.log(`could not backfill the result report for ${current.threadId}: ${(error as Error).message}`);
+        }
+        if (current.finalReplyAt !== undefined) continue;
         let final: ThreadEnvelope | undefined;
         try {
           final = this.store.findLastEvent(current.file, (env) =>
