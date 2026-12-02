@@ -209,7 +209,10 @@ describe("read-only runtime probe", () => {
     }
   }, 45_000);
 
-  it.runIf(REAL_RUNTIMES)("keeps a real OMP that still registers a write tool fail-closed", async (ctx) => {
+  // #287: omp 19.4 loads the extension (no pi-tui import) and, with the allowlist, registers exactly
+  // the read-only tools, so it passes. An omp that still registers a write tool (19.0) stays
+  // fail-closed. Either way the verdict must follow the tool set the runtime reported.
+  it.runIf(REAL_RUNTIMES)("judges a real OMP by the tool set it registers (pass only on exactly the allowlist)", async (ctx) => {
     // #273: a missing precondition is a SKIP, never an early return (vitest books that as passed).
     if (!existsSync(BUNDLED_EXTENSION)) return ctx.skip(`${BUNDLED_EXTENSION} is missing; run npm run build:release first`);
     const version = spawnSync("omp", ["--version"], { encoding: "utf8" });
@@ -217,7 +220,9 @@ describe("read-only runtime probe", () => {
     const result = await probeReadonlyRuntime("omp", "omp", BUNDLED_EXTENSION, {
       home: join(root, "real-omp-home"), probeScript: PROBE, deadlineMs: 10_000,
     });
-    expect(result.supported).toBe(false);
+    if (result.supported) expect([...(result.tools ?? [])].sort()).toEqual([...expectedReadonlyTools("omp")].sort());
+    else expect(result, JSON.stringify(result)).toMatchObject({ code: "tool_leak" });
+    expect(result.code, JSON.stringify(result)).not.toBe("probe_protocol_error");
     // #284: omp maps `typebox` to its own Type, whose objects have no `properties`; the cafe tools
     // must still know their parameter names there (they come from the shape cafe wrote). The
     // read-only argv above may stop omp before the extension reports, so load it once without the
