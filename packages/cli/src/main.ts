@@ -208,11 +208,15 @@ async function requireFeature(feature: string, used: boolean, effect: string): P
   throw new Error(featureWarning(h, feature, effect));
 }
 
+const LOCAL_HEALTH_TIMEOUT_MS = 2000;
+
 async function healthy(): Promise<boolean> {
   try {
     const token = process.env.CAFE_TOKEN;
     const r = await daemonRequest("/api/health", {
-      signal: AbortSignal.timeout(isLocalDaemon() ? 800 : 8000),
+      // A busy local daemon (startup recovery, a long probe) can take over a second to answer; a
+      // stopped one refuses at once, so the wider budget costs nothing when nothing is listening.
+      signal: AbortSignal.timeout(isLocalDaemon() ? LOCAL_HEALTH_TIMEOUT_MS : 8000),
       ...(token ? { headers: { authorization: `Bearer ${token}` } } : {}),
     });
     lastHealthCode = r.ok ? undefined : `HTTP_${r.status}`;
@@ -246,7 +250,7 @@ async function ownDaemonRunning(): Promise<boolean> {
 async function assertNotForeign(home: string): Promise<boolean> {
   let h: { host?: string; homeId?: string; pid?: number };
   try {
-    const r = await fetch(`${base()}/api/health`, { signal: AbortSignal.timeout(800) });
+    const r = await fetch(`${base()}/api/health`, { signal: AbortSignal.timeout(LOCAL_HEALTH_TIMEOUT_MS) });
     if (!r.ok) return false;
     h = await r.json();
   } catch {
