@@ -353,12 +353,14 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
           `- Then tell the orchestrator in one line with to: \"${orchestrator}\" which entry you wrote; do not take over the fix.`,
         ]
         : [`- Report an anomaly to the orchestrator with to: \"${orchestrator}\" in one short message; do not take over the fix.`]),
-      "- Base a conclusion on what you actually ran or read; one sample is not a pattern.",
+      readOnly ? "- Base a conclusion on what you actually read; one sample is not a pattern." : "- Base a conclusion on what you actually ran or read; one sample is not a pattern.",
     );
   } else {
     lines.push(
       "Your job as a member:",
-      "- Do the work in this Order, then reply to it. Keep the reply short: what changed, where, what is blocked.",
+      readOnly
+        ? "- Do the work in this Order, then reply to it. Keep the reply short: what you found, where, what is blocked."
+        : "- Do the work in this Order, then reply to it. Keep the reply short: what changed, where, what is blocked.",
       "- Need a decision or a clarification? Escalate to the asker with escalate: true; do not ask the whole team.",
       "- Status reports go to the orchestrator with to: \"<orchestrator>\", not to everyone.",
       // #127: a boundary, so a member does not wander outside its Order.

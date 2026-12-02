@@ -6,7 +6,7 @@ import { barista, identity, startDaemon, waitFor } from "./helpers.js";
 // Once every target is terminal it should close immediately.
 describe("notice closes when its targets finish (#159)", () => {
   it("does not wait for the broadcast deadline after a reply", async () => {
-    const d = await startDaemon("notice-close", { mode: "root", timing: { ackTimeoutMs: 300, heartbeatIntervalMs: 200, broadcastDeadlineMs: 5000, reconnectMinMs: 50, reconnectMaxMs: 200 } });
+    const d = await startDaemon("notice-close", { mode: "root", timing: { ackTimeoutMs: 300, heartbeatIntervalMs: 200, broadcastDeadlineMs: 60_000, reconnectMinMs: 50, reconnectMaxMs: 200 } });
     try {
       await barista(d.addr, identity("n", { name: "n" }));
       const owner = randomBytes(32).toString("hex");
@@ -19,8 +19,8 @@ describe("notice closes when its targets finish (#159)", () => {
         status = meta.meta.status;
         return status === "done" || status === "failed" || status === "cancelled";
       });
-      // Closed by the reply, not by the 5 s deadline: a deadline would close it "failed" (#265: by
-      // cause, not by a wall-clock bound).
+      // Closed by the reply: the deadline is 60 s, far beyond the wait, so only the reply can close it
+      // (a notice's deadline also closes "done", so status alone would not prove it; #265 review).
       expect(status).toBe("done");
     } finally {
       await d.stop();

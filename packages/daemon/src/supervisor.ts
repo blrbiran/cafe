@@ -658,7 +658,12 @@ export class Supervisor {
   bootstrapRosterWriteScopes(rosters: Array<{ directory: string; team: TeamSpec }>): void {
     if (existsSync(this.rosterWriteFile)) return;
     let scopes: RosterWriteScope[] = [];
-    for (const { directory, team } of rosters) scopes = this.prepareRosterWriteScopes(directory, team, scopes);
+    for (const { directory, team } of rosters) {
+      // v4-24 (review r50): one roster that cannot be reserved (a default writer meeting another
+      // roster's scope) must not disable the supervisor for every roster.
+      try { scopes = this.prepareRosterWriteScopes(directory, team, scopes); }
+      catch (error) { this.log(`roster ${directory}: write scopes not reserved: ${(error as Error).message}`); }
+    }
     writeAtomic(this.rosterWriteFile, JSON.stringify(scopes, null, 2), true);
     this.rosterWriteScopes = scopes;
   }
@@ -828,8 +833,11 @@ export class Supervisor {
   startTeam(rosterDir: string, team: TeamSpec, persist = true, fullRoster?: TeamSpec["members"]): WorkerInfo[] {
     team = TeamLaunchSpec.parse(team);
     // v4-24: a subset start (one member, a restore) still judges defaults against the whole roster.
-    const roster = fullRoster ?? this.syncStates()[realpathSync(resolve(rosterDir))]?.spec.members ?? team.members;
-    const accessOf = (member: TeamSpec["members"][number]) => effectiveMemberAccess(member, roster);
+    // A person's start passes the roster it read (the API passes the whole file). A restore of a saved
+    // spec without its roster cannot see a shared directory: a default then stays read-only (fail
+    // closed, review r50); an explicit access is still honored.
+    const roster = fullRoster ?? this.syncStates()[realpathSync(resolve(rosterDir))]?.spec.members ?? (persist ? team.members : undefined);
+    const accessOf = (member: TeamSpec["members"][number]) => roster ? effectiveMemberAccess(member, roster) : declaredMemberAccess(member);
     const dir = realpathSync(resolve(rosterDir));
     if (this.isRelocatedRoot(dir) || this.relocationState.pending?.toPath === dir) {
       throw new Error(`team directory ${dir} is fenced by a roster relocation`);
@@ -875,7 +883,7 @@ export class Supervisor {
     for (const w of this.workers) {
       if (w.rosterDir !== dir) continue;
       const own = team.members.find((m) => m.name === w.member) ?? w.spec.team?.spec.members.find((m) => m.name === w.member);
-      w.spec = { ...w.spec, team: { rosterDir: dir, spec: { ...team, members: own ? [own] : [] }, roster } };
+      w.spec = { ...w.spec, team: { rosterDir: dir, spec: { ...team, members: own ? [own] : [] }, ...(roster ? { roster } : {}) } };
     }
     for (const member of team.members) {
       if (member.mode === "tui") continue;
@@ -888,7 +896,7 @@ export class Supervisor {
       const flavor = member.bin ?? runner;
       const base: BaristaSpec = {
         dir,
-        team: { rosterDir: dir, spec: { ...team, members: [member] }, roster },
+        team: { rosterDir: dir, spec: { ...team, members: [member] }, ...(roster ? { roster } : {}) },
         ...(native ? { agent: runner } : flavor === "omp" ? { bin: "omp" } : {}),
         access: accessOf(member) === "write" ? "workspace-write" : "read-only",
       };
@@ -926,6 +934,7 @@ export class Supervisor {
     const desired = new Map(team.members.map((member) => [member.name, member]));
     const revoked = new Set<string>();
     const blocked = new Set<string>();
+    const upgraded = new Set<string>();
     if (prior?.intent) {
       const pending: string[] = [];
       await Promise.all(prior.intent.affectedGroups.map(async (group) => {
@@ -940,8 +949,9 @@ export class Supervisor {
       if (!next) { revoked.add(name); blocked.add(name); }
       else if (worker.writeScope && effectiveMemberAccess(next, team.members) !== "write") revoked.add(name);
       // v4-24: a worker launched read-only whose access is now write (the default changed, or its
-      // directory stopped being shared) is restarted in this sync, the mirror of the line above.
-      else if (!worker.writeScope && next.mode !== "tui" && worker.spec.access !== "workspace-write" && effectiveMemberAccess(next, team.members) === "write") revoked.add(name);
+      // directory stopped being shared) is restarted in this sync. Not a safety stop: it keeps running
+      // until the preflight and scope checks below pass (review r50), then stops with the ordinary ones.
+      else if (!worker.writeScope && next.mode !== "tui" && worker.spec.access !== "workspace-write" && effectiveMemberAccess(next, team.members) === "write") upgraded.add(name);
       try {
         if (!oldMember) throw new Error("missing committed member");
         const oldPath = validateMemberPath(this.home, dir, name, oldMember.dir);
@@ -1042,6 +1052,18 @@ export class Supervisor {
     // v4-24 (review): an access-only revocation (either direction) leaves the launch hash unchanged,
     // so nothing below would restart it; a wanted, unblocked one is restarted in this sync.
     for (const name of revoked) if (!blocked.has(name) && priorWanted[name] && desired.has(name)) changedWanted.add(name);
+    // v4-24 (review r50): a member a previous sync stopped and left `restartWanted` (its preflight
+    // failed after the stop, then the person fixed the roster) is not running and its hash may be
+    // unchanged; restart it now instead of waiting for `team start`.
+    for (const member of team.members) {
+      const previous = oldStateMembers[member.name];
+      if (previous?.restartWanted && !blocked.has(member.name) && member.mode !== "tui" &&
+        !existingWorkers.some((worker) => worker.member === member.name)) changedWanted.add(member.name);
+    }
+    for (const name of upgraded) if (!blocked.has(name) && !revoked.has(name) && desired.has(name)) {
+      changedWanted.add(name);
+      stopped.add(name);
+    }
     for (const member of team.members) {
       const priorMember = oldMembers.get(member.name);
       if (priorMember && priorWanted[member.name] && !blocked.has(member.name)) {

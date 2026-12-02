@@ -70,6 +70,19 @@ describe("member default access (v4-24)", () => {
     expect(launched(sup, "dev")?.spec.access).toBe("read-only");
   });
 
+  // Review r50: an upward change is not a safety stop. A sync that fails its preflight leaves the
+  // read-only worker running instead of stopping it and forgetting to start it again.
+  it("a failed sync does not stop a read-only worker that would have become a writer", async () => {
+    const { roster, sup } = setup();
+    const shared = spec([m("dev", "worktrees/dev"), m("pair", "worktrees/dev")]);
+    sup.commitRosterWriteScopes(roster, shared);
+    sup.startTeam(roster, shared);
+    const before = sup.list().find((w) => w.member === "dev")!.pid;
+    await expect(sup.syncTeam(roster, spec([m("dev", "worktrees/dev"), m("ghost", "worktrees/missing")]))).rejects.toThrow();
+    expect(launched(sup, "dev")?.spec.access).toBe("read-only");
+    expect(sup.list().find((w) => w.member === "dev")?.pid).toBe(before);
+  });
+
   it("team sync restarts a member whose access changed, in both directions, in the same sync", async () => {
     const { roster, sup } = setup();
     // dev shares worktrees/dev with a second member: read-only by default.
