@@ -905,11 +905,13 @@ export default function cafe(pi: ExtensionAPI) {
     release(w);
     withdraw(w, `cancelled by ${x.by}`);
     // v4-29: pi already started it; the model must learn it owes nothing (unless its final is in flight).
-    if (w.seen && !w.finalSubmission) {
+    // Review r55: always remember it (a final racing the cancel can be rejected, and the model must not
+    // then re-post it as a report); tell the model only when no final was in flight.
+    if (w.seen) {
       const c: CancelledOrder = { orderId: x.orderId, threadId: x.threadId, from: w.handle.order.from.address, by: x.by, frozen: w.frozen };
       cancelledSeen.set(c.orderId, c);
       while (cancelledSeen.size > 256) cancelledSeen.delete(cancelledSeen.keys().next().value!);
-      untold = [...untold, c].slice(-8);
+      if (!w.finalSubmission) untold = [...untold, c].slice(-8);
     }
     // r53 (#293): cafe cannot close a dialog another extension opened; tell the person at this
     // terminal that the task behind it is gone and that this session takes nothing new until then.
@@ -943,7 +945,7 @@ export default function cafe(pi: ExtensionAPI) {
       const reason = aborted
         ? ctxRef?.hasUI && ctxRef.mode === "tui"
           ? "stopped at the terminal before an answer was produced"
-          : "stopped by cafe: the run kept opening dialogs that nobody can answer in a headless session (escalate with cafe_ask instead)"
+          : "the run was stopped before an answer was produced (headless session: cafe stops a run that keeps opening dialogs nobody can answer; see the member's log)"
         : w.frozen
           ? "human took over the run before an answer was produced"
           : "no answer produced";

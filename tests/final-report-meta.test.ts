@@ -75,6 +75,8 @@ it("drops a previous turn's result report from the list once a follow-up Order s
   await waitFor(async () => (await listed())?.orderId === follow.orderId, 5000);
   const row = (await listed())!;
   expect(row.finalReport).toBeUndefined();
-  const full = ((await (await fetch(`http://${d.addr}/api/channels/lab/threads?full=1`).catch(() => undefined))?.json().catch(() => undefined)) as { threads?: Meta[] } | undefined)?.threads?.find((t) => t.threadId === order.threadId);
-  if (full) expect(full.finalReport).toBeUndefined();
+  const page = (await (await fetch(`http://${d.addr}/api/channels/lab/threads?full=1`)).json()) as { threads: Meta[] };
+  const full = page.threads.find((t) => t.threadId === order.threadId);
+  expect(full).toBeDefined();
+  expect(full!.finalReport).toBeUndefined();
 });

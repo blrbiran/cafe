@@ -267,6 +267,21 @@ describe("team setup guidance", () => {
     const result = await cafeAsync(d.home, d.addr, "team", "start", "--dir", roster);
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).toContain(`cd '${roster}' && CAFE_TEAM_MEMBER=orch CAFE_TEAM_DIR='${roster}' omp`);
+    // r55 (review): the omp hint follows `omp plugin list`; stub omp on PATH so this holds on any machine.
+    const bin = home();
+    const savedPath = process.env.PATH;
+    try {
+      writeFileSync(join(bin, "omp"), "#!/bin/sh\necho '[]'\n", { mode: 0o755 });
+      process.env.PATH = `${bin}:${savedPath}`;
+      const missing = await cafeAsync(d.home, d.addr, "team", "start", "--dir", roster);
+      expect(missing.stdout).toContain("First-time setup: cafe extension install");
+      writeFileSync(join(bin, "omp"), "#!/bin/sh\necho '[{\"name\":\"@cafe/pi-extension\"}]'\n", { mode: 0o755 });
+      const ready = await cafeAsync(d.home, d.addr, "team", "start", "--dir", roster);
+      expect(ready.stdout).toContain("CAFE_TEAM_MEMBER=orch");
+      expect(ready.stdout).not.toContain("First-time setup");
+    } finally {
+      process.env.PATH = savedPath;
+    }
   });
 
   // r55: "First-time setup" only when the extension is not installed yet (the check cafe doctor uses).

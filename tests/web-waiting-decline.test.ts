@@ -22,6 +22,11 @@ describe("r55 waiting and unavailable in the Web outcome", () => {
       expect(o.text).toBe(t.waitingOutcome("tui"));
       expect(outcome(t, meta(), { tui: agent() }, undefined, 10).text).not.toBe(t.waitingOutcome("tui"));
     });
+    it(`${lang}: a target that already answered is not what the task waits on (review r55)`, () => {
+      const waiting = agent({ waitingFor: { kind: "select", since: 1 } } as Partial<AgentRecord>);
+      const m = meta({ targets: ["tui", "dev"], replies: [{ agentId: "tui", text: "done", at: 3 }] });
+      expect(outcome(t, m, { tui: waiting, dev: agent({ agentId: "dev", name: "dev" } as Partial<AgentRecord>) }, undefined, 10).text).not.toBe(t.waitingOutcome("tui"));
+    });
     it(`${lang}: an unavailable decline is not "not mine"`, () => {
       const declined = meta({ status: "failed", declines: [{ agentId: "tui", reason: "tui is waiting for an answer in its terminal", at: 5, unavailable: true }] });
       expect(outcome(t, declined, { tui: agent({ status: "idle" } as Partial<AgentRecord>) }, undefined, 10).text).toBe(t.nobodyUnavailable("tui"));

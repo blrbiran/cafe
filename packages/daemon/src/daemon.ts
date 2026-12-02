@@ -8045,17 +8045,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     );
     const finalReplyAt = replies.at(-1)?.at ?? meta.finalReplyAt;
     const taskStatus = projectTaskStatus({ ...meta, finalReplyAt }, this.localTaskChildren(threadId, orderId), false);
-    return { taskStatus, finalReplyAt, replies, reports };
-  }
-
-  /** r55 (#291): who sent this Order and its whole body, for `cafe thread --order`. */
-  orderOpening(threadId: string, orderId: string): { from: string; body: string } | undefined {
-    const meta = this.taskOrderMeta(threadId, orderId);
-    if (!meta) return undefined;
-    for (const { event } of this.store.readOrderEvents(meta.file, orderId)) {
-      if (event.type === "order.created") return { from: event.order.from.address, body: event.order.body };
-    }
-    return undefined;
+    // r55 (#291): who asked and what, from the same read (the HTTP view prints it; agent RPCs ignore it).
+    const created = events.find(({ event }) => event.type === "order.created")?.event;
+    const order = created?.type === "order.created" ? { from: created.order.from.address, body: created.order.body } : undefined;
+    return { taskStatus, finalReplyAt, replies, reports, ...(order ? { order } : {}) };
   }
 
   async projectTaskMeta(meta: ThreadMeta, includeRemote = true): Promise<ThreadMeta> {

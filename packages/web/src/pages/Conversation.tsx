@@ -101,7 +101,7 @@ function turnOutcome(t: Dict, turn: Turn, active: boolean, agents: Record<string
     const pending = targets.filter((id) => !finals.some((r) => r.agentId === id) && !turn.declines.some((d) => d.agentId === id) && !turn.skips.some((s) => s.agentId === id));
     if (turn.acked.size === 0) return { tone: "info", text: t.delivering(names(pending.length ? pending : targets)) };
     // r55 (v4-25): a member waiting at a dialog in its terminal is not "working" on this task.
-    const waiting = (pending.length ? pending : targets).filter((id) => agents[id]?.status !== "offline" && agents[id]?.waitingFor);
+    const waiting = pending.filter((id) => agents[id]?.status !== "offline" && agents[id]?.waitingFor);
     if (waiting.length) return { tone: "warn", text: t.waitingOutcome(names(waiting)) };
     return { tone: "info", text: t.working(names(pending.length ? pending : targets), t.dur(now - turn.startedAt)) };
   }

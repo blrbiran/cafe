@@ -34,6 +34,7 @@ import { defaultAccessNotice, discoverTeamRoster, memberAccessNote, skippedTeamR
 import { cafeFileIsGitTracked, runInit } from "./init.ts";
 import { extensionFreshness, freshnessAdvice, loadsExtension, memberFreshnessNote, toolProblemNote, extensionPackageDir, installPiExtension, ompExtensionCommand, ompExtensionState, piExtensionState, removePiExtension, summarizeProcessError } from "./extension.ts";
 import { doctorSummary, runDoctor } from "./doctor.ts";
+import { quoteShellArg } from "./shell.ts";
 import { claudeCommandPath, claudeCommandState, commandsStatus, installClaudeCommand, uninstallClaudeCommand } from "./commands.ts";
 import { claudePluginPlan, claudePluginState, MARKETPLACE as CLAUDE_MARKETPLACE, PLUGIN as CLAUDE_PLUGIN, pluginSource, writeClaudePlugin } from "./claude-plugin.ts";
 import { mcpInstallCommands, runMcp, runMcpInstall } from "./mcp.ts";
@@ -2263,6 +2264,19 @@ team
       ? await api<Array<{ rosterDir?: string; member?: string; state: string; lastError?: string }>>("/api/baristas").catch(() => [])
       : [];
     const states = launched.filter((w) => w.rosterDir === canonicalRosterDir && w.member && requested.has(w.member));
+    const readiness = new Map<string, boolean>();
+    const extensionReady = (kind: string): boolean => {
+      if (kind !== "pi" && kind !== "omp") return false;
+      if (!readiness.has(kind)) {
+        let ok = false;
+        try {
+          const source = defaultExtensionPath();
+          ok = kind === "pi" ? piExtensionState(homedir(), source).installed : ompExtensionState(source).installed;
+        } catch { /* unknown: keep the hint */ }
+        readiness.set(kind, ok);
+      }
+      return readiness.get(kind)!;
+    };
     const lines = [
       `${spec.name} (#${spec.channel}) in ${rosterDir}`,
       ...(requested.size ? [`requested start for ${requested.size} headless member(s): ${[...requested].join(", ")}`] : []),
@@ -2277,15 +2291,9 @@ team
         const runner = agent === "claude" ? agent : m.bin ?? agent;
         const command = `cd ${quote(dir)} && CAFE_TEAM_MEMBER=${m.name} CAFE_TEAM_DIR=${quote(rosterDir)} ${runner}`;
         const prerequisite = runner === "claude" ? "cafe claude install" : "cafe extension install";
-        // r55: say "first-time setup" only when it is still needed (the same check as cafe doctor).
-        const ready = (() => {
-          try {
-            const source = defaultExtensionPath();
-            if (runner === "pi") return piExtensionState(homedir(), source).installed;
-            if (runner === "omp") return ompExtensionState(source).installed;
-          } catch { /* unknown: keep the hint */ }
-          return false;
-        })();
+        // r55: say "first-time setup" only when it is still needed (the same check as cafe doctor),
+        // once per runtime kind per command.
+        const ready = extensionReady(runner === "claude" ? "claude" : basename(runner));
         return `start ${m.name}: ${command}${ready ? "" : `\n  First-time setup: ${prerequisite}`}`;
       }),
     ];
@@ -2377,7 +2385,7 @@ team
     const extFresh = extensionFreshness(defaultExtensionPath());
     const started = (r: any) => (r.processStartedAt ? ` started ${time(r.processStartedAt)}` : r.registeredAt ? ` connected ${time(r.registeredAt)}` : "");
     const staleNote = (r: any) => memberFreshnessNote(r, extFresh?.missing ? undefined : extFresh?.mtime);
-    const lines = rows.map((r: any) => `${r.status.padEnd(8)} ${r.member.padEnd(16)} ${r.duty.padEnd(14)} ${r.mode.padEnd(8)} ${r.address}${r.mode === "tui" ? (r.accessIgnored ? " (access in .cafe not enforced: this terminal's own permissions apply)" : " (permissions managed by terminal)") : ""}${r.accessNote ?? ""}${r.observer ? " (observer)" : ""}${r.currentThread ? `  thread ${r.currentThread}` : ""}${r.status !== "offline" ? started(r) : ""}${staleNote(r)}${r.status !== "offline" && r.toolProblem ? ` [${toolProblemNote(r.toolProblem)}]` : ""}${r.waitingFor ? `\n         ⏸ ${waitingText(r.member, r.waitingFor)}` : ""}${r.description ? `\n         description: ${r.description.length > 300 ? `${r.description.slice(0, 299)}… (whole text: cafe team context ${r.member})` : r.description}` : ""}`);
+    const lines = rows.map((r: any) => `${r.status.padEnd(8)} ${r.member.padEnd(16)} ${r.duty.padEnd(14)} ${r.mode.padEnd(8)} ${r.address}${r.mode === "tui" ? (r.accessIgnored ? " (access in .cafe not enforced: this terminal's own permissions apply)" : " (permissions managed by terminal)") : ""}${r.accessNote ?? ""}${r.observer ? " (observer)" : ""}${r.currentThread ? `  thread ${r.currentThread}` : ""}${r.status !== "offline" ? started(r) : ""}${staleNote(r)}${r.status !== "offline" && r.toolProblem ? ` [${toolProblemNote(r.toolProblem)}]` : ""}${r.waitingFor ? `\n         ⏸ ${waitingText(r.member, r.waitingFor)}` : ""}${r.description ? `\n         description: ${r.description.length > 300 ? `${r.description.slice(0, 299)}… (whole text: cafe team context ${r.member}${explicitDir ? ` --dir ${quoteShellArg(resolve(explicitDir))}` : ""})` : r.description}` : ""}`);
     out(
       [
         heading(t),

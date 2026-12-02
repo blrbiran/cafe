@@ -916,6 +916,45 @@ describe("v4-29 a cancelled Order stays cancelled", () => {
     expect(replies).toEqual(["PONG-B"]);
   });
 
+  it("an Order cancelled before pi reached it gets no note (the r53 withdrawn rewrite covers it)", async () => {
+    const { pi, c } = await setup();
+    pi.setIdle(false);
+    const b = await c.ask({ body: "queued", to: "widgets@root" });
+    await new Promise((r) => setTimeout(r, 100));
+    await c.cancel(b.threadId);
+    await new Promise((r) => setTimeout(r, 100));
+    pi.setIdle(true);
+    await pi.fire("agent_settled", { type: "agent_settled", aborted: false }, dir);
+    const next = await c.ask({ body: "next", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 1);
+    expect(String(orders(pi)[0]!.message.content)).not.toContain("Before this Order");
+    const closed = untilClosed(c, next.threadId, next.orderId);
+    await runTurn(pi, "ok");
+    await closed;
+  });
+
+  it("a run the person took over is told it needs no cafe reply, not to stop its work", async () => {
+    const { pi, c } = await setup();
+    const b = await c.ask({ body: "long task", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 1);
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    await pi.fire("message_end", { type: "message_end", message: asCustom(orders(pi)[0]!) }, dir);
+    await pi.fire("message_end", { type: "message_end", message: { role: "user", content: [{ type: "text", text: "let me drive" }] } }, dir);
+    pi.setIdle(false);
+    await c.cancel(b.threadId);
+    await waitFor(() => pi.aborts() === 1);
+    pi.setIdle(true);
+    await pi.fire("agent_settled", { type: "agent_settled", aborted: true }, dir);
+    const next = await c.ask({ body: "next", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 2);
+    const prompt = String(orders(pi)[1]!.message.content);
+    expect(prompt).toContain("It needs no cafe reply; continue its work only if the person at this terminal asks.");
+    expect(prompt).not.toContain("It needs no answer, report or decline");
+    const closed = untilClosed(c, next.threadId, next.orderId);
+    await runTurn(pi, "ok");
+    await closed;
+  });
+
   it("refuses a final result naming another Thread even when nothing was cancelled, and accepts the active one", async () => {
     const { pi, c } = await setup();
     const a = await c.ask({ body: "first", to: "widgets@root" });
@@ -989,7 +1028,7 @@ describe("pi extension under oh-my-pi", () => {
     await pi.fire("agent_end", { type: "agent_end", messages }, dir);
     const events = await closed;
     // r55 (#293): headless, nobody is at the session; only cafe's dialog cap aborts a run there.
-    expect(events.find((e) => e.event.type === "order.declined")?.event).toMatchObject({ reason: expect.stringMatching(/^stopped by cafe: the run kept opening dialogs/), unavailable: true });
+    expect(events.find((e) => e.event.type === "order.declined")?.event).toMatchObject({ reason: expect.stringMatching(/^the run was stopped before an answer was produced \(headless session/), unavailable: true });
   });
 
   it("names the terminal when a TUI run was aborted before any answer (r55)", async () => {

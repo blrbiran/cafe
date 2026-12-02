@@ -1049,9 +1049,7 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     const orderId = url.searchParams.get("orderId");
     if (!orderId) throw new RpcError("bad_request", "orderId is required");
     const result = await daemon.orderResult(match[1]!, orderId);
-    // r55 (#291): the HTTP view also says what was asked; the agent RPC (`order/result`) does not need it.
-    const opening = result ? daemon.orderOpening(match[1]!, orderId) : undefined;
-    return result ? send(res, 200, { ...result, ...(opening ? { order: opening } : {}) }) : send(res, 404, { error: "not_found" });
+    return result ? send(res, 200, result) : send(res, 404, { error: "not_found" });
   }
   if (m === "GET" && (match = /^\/api\/threads\/([^/]+)\/stream$/.exec(path))) return stream(daemon, match[1]!, url.searchParams.get("orderId") ?? undefined, req, res);
   if (m === "POST" && path === "/api/orders") {
