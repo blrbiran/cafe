@@ -200,9 +200,61 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **The Feed's conclusion is the current Order's result report (round 53, #292 Web).** `currentReport`: `finalReport` of `meta.orderId`, not `afterCancel`, Order not failed; a report-only Thread is answered. A member waiting at a dialog shows on Agents/Teams/Conversation/Feed (`WaitLine`).
 - **`cafe mcp install` re-runs replace cafe's own entry (round 53).** Claude Code refuses `mcp add` for an existing name; cafe reads `claude mcp get cafe`, removes only an entry that runs `cafe(.js) … mcp`, and prints the old command if the re-add fails.
 
+- **A pi/omp member's implicit reply is the whole run, not its last message (round 54, v4-28 #297).** `composeRunReply(w.texts, w.interims)`: the last text whole; earlier texts of the run before it, minus a one-line (<160, no newline, no backtick) lead-in beside a `toolCall`, texts written after a **foreign wake**, and repeats of the final or of an interim `cafe_reply`. Earlier part ≤ `min(3000, 3600 − final)` so the asker's 4 000-char clipped view keeps the whole final text, with a "[… N characters … not included]" marker. Only messages sent with `triggerTurn: true` carry `details.wake: true` and can mark text foreign; a digest/note without a wake never does (it lands at a turn boundary inside the run). Own Threads come only from `cafe_ask` for the active Order. Explicit `cafe_reply({ finalResult })` and `frozen` are unchanged. Member playbook line "End your run with the complete answer" is pi/omp only.
+- **A member sees its own roster description (round 54, #296).** `TeamContext.self.description` + `rosterDir` (absolute, only for a roster published on this Host); the playbook prints the description unquoted after "relative paths start at the roster directory …". Without one, a write observer is told to ask the orchestrator where to record. `cafe team context` prints the same; `cafe team status` shows an observer's description. A description edited later reaches a running member on its next registration.
+- **Result reports are backfilled at start (round 54, #292).** `backfillFinalReports` pages its own rows (`reportedWithoutFinalReportPage`, terminal + `reportedOrderId` + no `finalReport`) — **not** the `finalReplyAt` page, which skipped almost every reported Thread (caught on the live Root). Each row is replayed from the reported Order's own events (`readOrderEvents`; `afterCancel` by that Order's close). No events appended; `/api/health.finalReportBackfilled` counts it.
+- **Real runtime probes in tests get the probe's 30 s ceiling (round 54, #295).** The test home is always a cold profile (omp 19.4 ~12 s); never lower it below what a cold start takes. Local CLI health check budget is 2 s (`LOCAL_HEALTH_TIMEOUT_MS`).
+
 ## 5. Waiting on the user (start the next session here)
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
+
+### 2026-12-03 — Dogfooding round 54: ledger #295–#297 and #292 backfill (v4-28 run reply, description in playbook)
+
+- **Resume / state at hand-off.** Work on `fix/dogfooding-r54`, merged into `main` locally (no conflicts)
+  and pushed to origin main (owner pre-authorized this round's push). Check with `git status --short
+  --branch` and `git log --oneline -12`. Live Root restarted on this code (Web rebuilt), `cafe doctor`
+  all checks passed, `/api/health.finalReportBackfilled` was 7 on the first start of the fixed build (8/8
+  reported Threads now carry `finalReport`). teamlab (`/Users/biran/code/skills/orca/cafe_teamtest/teamlab`):
+  orch/dev/rev/mon restarted on the new extension; `tui` offline (owner's terminal). Do not commit the
+  Node 24 `package-lock.json` rewrite (unchanged rule).
+- **Owner decisions (2026-12-03).** All recommendations accepted ("都按你的建议"): #297 option (a) — keep
+  the last text whole plus earlier text, minus short tool lead-ins; #296 — give the member its own
+  description verbatim with the roster directory, no path parsing; scope #297, #292 backfill, #296,
+  #295, health timeout. Prior five r53 self-decisions: approved.
+- **Tester feedback review.** Ledger high-water 297. New: #295 (release gate omp cold start), #296
+  (observer cannot see its description), #297 (last assistant message wins). r78 notes: #285 blocked by
+  #297 (the honest receipt never reached the Thread); #292 old Threads lack `finalReport`; #293 r78
+  transport probe passes, real TUI still pending. The tester's "isolated `cafe team status` timed out
+  while curl worked" is most likely their probe hosting the daemon in the same Node process and calling
+  the CLI synchronously; the local health budget was raised to 2 s anyway.
+- **What changed.** `b31e986` #295 test deadline 30 s. `4d0f21b` + `b2bb8ec` #292 backfill (the second
+  commit fixes paging found on the live Root). `6819354` #296. `a6efa3e` CLI 2 s health. `98c7895` spec
+  `docs/specs/v4-28-run-reply-keeps-earlier-text.md` (rev.3; independent review "approve with changes":
+  rev.1's narration rule dropped the ledger's own 88-char probe evidence, foreign wakes, asker's
+  4 000-char view, interim repeats — folded in). `6efbb77` v4-28. `aa822d7` branch code-review fixes
+  (high: a digest without a wake marked the rest of the run foreign → only `details.wake` messages
+  count; medium: backfill `afterCancel` per reported Order; playbook line pi/omp only; lows fixed).
+- **Verification.** typecheck; web check + build; `routing:eval` 67/67; full suite **1434 passed / 2
+  skipped** (also re-run after the paging fix); `test:release` all ok incl. the real
+  pi/omp read-only probe (omp 6.8 s). Live Root: backfill 7, doctor ok. No paid runs this round.
+- **Needs the owner (next session).**
+  1. Paid live check (needs approval): re-run the tester's #297 probe on a real headless pi member
+     (evidence + tool call, then `PROBE-DONE`) and the #285 dirty-tree receipt — the Thread must show
+     the evidence.
+  2. v4-25 live (from r53, still open): a real dialog in the teamlab `tui` terminal while it holds an
+     Order; check `cafe team status`, Web member/Feed/conversation; cancel → "answer it or press Esc".
+  3. Decide whether to keep the teamlab `tui` member.
+  4. Review this round's self-decisions: narration = one line < 160 chars beside a tool call; earlier
+     part ≤ min(3000, 3600 − final); only `triggerTurn` wakes mark text foreign; description shown
+     unquoted; observer without a description is told to ask the orchestrator.
+- **Ledger retest recommendations (plain text, read-only ledger):**
+  - #297 → retest with the r78 probe: cafe thread <id> shows PROBE-EVIDENCE-START…END, a blank line, then PROBE-DONE; --json order.replied.text has both, final true. A one-line lead-in beside a tool call ("I'll check git status") is left out by design; a digest arriving mid-run does not drop anything; text written after another Order's wake stays out (tests/run-reply.test.ts, tests/pi-extension.test.ts v4-28 cases). Spec docs/specs/v4-28-run-reply-keeps-earlier-text.md.
+  - #285 → retest after #297: dev2's "not verified on a clean tree" receipt must appear in the Thread text, not only in the worker log.
+  - #292 → close after retest: on daemon start, Threads with reportedOrderId and no finalReport are filled from the journal (r74 parent 01M8TY5QPE7AJ8321459P93WPF should now show meta.finalReport); /api/health finalReportBackfilled counts them; afterCancel follows the reported Order's own close (tests/final-report-backfill.test.ts). Live Root here: 7 filled, 8/8.
+  - #296 → retest: cafe team context mon --dir <roster> prints "A relative path in your roster description starts at the roster directory <abs>." and "Your roster description: …"; the registration playbook has the same; cafe team status shows "description: …" under an observer; without a description a write observer is told to ask the orchestrator (tests/playbook-access.test.ts, tests/cli.test.ts #296). Criterion 3 is met as "team status shows the description", not a separate ledger-path field.
+  - #295 → close after retest: real pi/omp probes in tests use the probe's 30 s ceiling; test:release passed here with omp 19.4 (tool_leak still fails a leaking runtime).
+  - #286, #287, #291 → close after retest (as r52). #288, #289, #290, #293, #294 → as the round 53 list below.
 
 ### 2026-12-02 — Dogfooding round 53: Web for v4-25/#292, withdrawn Orders, v4-26 rev.3 observer read, v4-27 worktree default, Node 24
 
