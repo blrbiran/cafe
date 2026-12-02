@@ -214,6 +214,22 @@ describe("team setup guidance", () => {
   });
 });
 
+// v4-23 (#278): a typo channel used to fail routing silently and leave the channel behind.
+describe("cafe ask --channel <typo>", () => {
+  it("fails without creating the channel and suggests the real one", async () => {
+    const d = await startDaemon("r49cli");
+    cleanup.push(d.stop);
+    const helper = await barista(d.addr, identity("helper", { channels: ["teamlab"] }));
+    cleanup.push(() => helper.client.close());
+    const r = await cafeAsync(d.home, d.addr, "ask", "--channel", "teamlbb", "--async", "hello");
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("channel #teamlbb does not exist, so nothing was created");
+    expect(r.stderr).toContain("did you mean #teamlab?");
+    expect(r.stderr).not.toContain("this Order creates it");
+    expect(d.daemon.channels({ all: true }).some((c) => c.name === "teamlbb")).toBe(false);
+  });
+});
+
 describe("thread child results", () => {
   it("shows pending child work in ask output when the front door replies early", async () => {
     const d = await startDaemon("ask-pending", { mode: "root" });

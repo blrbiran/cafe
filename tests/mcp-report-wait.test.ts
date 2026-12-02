@@ -68,6 +68,29 @@ describe("cafe_ask waits for a delegated task's report (#120)", () => {
     expect(r.isError).toBe(false);
   });
 
+  // v4-22 rev.3: after the work finished, an MCP asker waits for the report only up to the grace.
+  it("stops waiting for a missing report at the grace, not at the end of wait_seconds", async () => {
+    process.env.CAFE_TEST_REPORT_POLL_MS = "50";
+    process.env.CAFE_TEST_REPORT_GRACE_MS = "300";
+    cleanup.push(() => { delete process.env.CAFE_TEST_REPORT_POLL_MS; delete process.env.CAFE_TEST_REPORT_GRACE_MS; });
+    const d = await startDaemon("mcp120g", { mode: "root" });
+    cleanup.push(d.stop);
+    const dev = await barista(d.addr, identity("dev"), async (h) => { await h.ack(); await h.reply("implemented it"); });
+    cleanup.push(() => dev.client.close());
+    let lead!: Awaited<ReturnType<typeof barista>>;
+    lead = await barista(d.addr, identity("lead"), async (h) => {
+      await h.ack();
+      await lead.client.ask({ body: "implement it", to: "dev", parentThreadId: h.order.threadId, parentOrderId: h.order.orderId });
+      await h.reply("delegated to dev", true);
+    });
+    cleanup.push(() => lead.client.close());
+    const call = mcpClient(`http://${d.addr}`, 20);
+    const started = Date.now();
+    const r = await call("cafe_ask", { question: "build the feature", to: "lead", wait_seconds: 20 });
+    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(r.text).toMatch(/delegated work finished, but its result report is not in yet/);
+  });
+
   it("says the delegated work is still running when the wait budget ends", async () => {
     process.env.CAFE_TEST_REPORT_POLL_MS = "50";
     cleanup.push(() => { delete process.env.CAFE_TEST_REPORT_POLL_MS; });

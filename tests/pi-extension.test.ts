@@ -562,7 +562,7 @@ describe("pi extension", () => {
   it("says a delegated task is still running when the close carries linkedOpen", () => {
     const env = (event: Record<string, unknown>): ThreadEnvelope => ({ eventId: "e", threadId: "t1", orderId: "o1", host: "h", at: 1, event: event as never });
     const running = describeThreadEvent(env({ type: "order.closed", status: "done", linkedOpen: 1 }), (id) => id);
-    expect(running).toContain("1 delegated task it started is still running");
+    expect(running).toContain("delegated work it started is still running");
     expect(running).toContain("no need to follow up");
     expect(running).not.toContain("To follow up");
     expect(describeThreadEvent(env({ type: "order.closed", status: "done" }), (id) => id)).toContain("To follow up with whoever answered");

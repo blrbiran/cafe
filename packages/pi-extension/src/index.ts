@@ -208,7 +208,8 @@ export function describeThreadEvent(env: ThreadEnvelope, addr: (id: string) => s
       // v4-22 rev.3: run C (r49) — told only "closed: done … follow up", the asker chased a result
       // that was still being produced. Linked work still running means a report is coming.
       if (ev.linkedOpen) {
-        return `☕ Order ${env.orderId} closed: ${ev.status}, but ${ev.linkedOpen} delegated task${ev.linkedOpen === 1 ? "" : "s"} it started ${ev.linkedOpen === 1 ? "is" : "are"} still running. The report will reach you here when ${ev.linkedOpen === 1 ? "it finishes" : "they finish"}; no need to follow up.`;
+        // The count is a lower bound on a child Host, so no number is shown.
+        return `☕ Order ${env.orderId} closed: ${ev.status}, but delegated work it started is still running. The report will reach you here when it finishes; no need to follow up.`;
       }
       return `☕ Order ${env.orderId} closed: ${ev.status}. To follow up with whoever answered, call cafe_ask with threadId "${env.threadId}".`;
     default:

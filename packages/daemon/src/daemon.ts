@@ -71,7 +71,7 @@ import {
   SUBTHREAD_REPLY_CHARS,
   canonicalJson,
 } from "@cafe/protocol";
-import { didYouMean } from "./suggest.ts";
+import { closeNames, didYouMean } from "./suggest.ts";
 import { Peer, RpcError } from "@cafe/protocol/peer";
 import { type CafeConfig, diffConfig, loadConfig, saveConfig } from "./config.ts";
 import { HINT_WINDOW_MS, computeHints, identityOf, orderKeywords } from "./hints.ts";
@@ -1713,6 +1713,18 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       })
       .filter((c) => opts.all || !c.hidden)
       .sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  /**
+   * v4-23: a channel exists once it is `default`, holds a Thread, belongs to a team, carries a hide
+   * mark, or a registered Agent (offline records included) lists it.
+   */
+  private channelExists(name: string): boolean {
+    if (name === DEFAULT_CHANNEL || this.store.channelHasThreads(name)) return true;
+    if (this.teams().some((t) => t.channel === name)) return true;
+    const hidden = this.store.getKv<Record<string, number>>("hiddenChannels") ?? {};
+    if (hidden[name] !== undefined) return true;
+    return this.registry.all().some((r) => channelsOf(r).includes(name));
   }
 
   /** A page of one channel's Threads for an observer (v4-11), newest activity first. */
@@ -3512,6 +3524,25 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const rec = peer?.meta.agentId ? (this.local.get(peer.meta.agentId) ?? this.registry.get(peer.meta.agentId)) : undefined;
       channel = rec ? channelsOf(rec)[0]! : DEFAULT_CHANNEL;
     }
+    // v4-23 (#278): an Order that can reach no one never creates a channel. Checked before the
+    // attachments move into the Thread and before anything is written, so a refused typo leaves no
+    // channel, Thread or blob behind and the corrected retry still has its upload. A new channel has
+    // no member by definition (no registered Agent lists it), so without `to:` nobody can receive it;
+    // with `to:` the explicit decision is computed once here and reused below (no second routing).
+    let preRouted: RoutingDecision | undefined;
+    if (!p.escalate && !prior && !effectiveParentThreadId && p.channel && !this.channelExists(p.channel)) {
+      const refuse = (decision: { failure?: string; reason: string }) => {
+        // The same sources as channelExists(): listed channels plus the ones registered Agents name.
+        const known = new Set([...this.channels({ all: true }).map((c) => c.name), ...this.registry.all().flatMap((r) => channelsOf(r))]);
+        const close = closeNames(p.channel!, known);
+        throw new RpcError(decision.failure ?? "no_channel_members",
+          `${decision.reason}; channel #${p.channel} does not exist, so nothing was created${close.length ? ` (did you mean ${close.map((n) => `#${n}`).join(" or ")}?)` : ""}`);
+      };
+      if (!p.to) refuse({ failure: "no_channel_members", reason: p.broadcast ? "no one to broadcast to" : "no one is in this channel to receive it; address someone with to:" });
+      const probe = { orderId: "probe", threadId, kind: p.kind, channel: p.channel, from, to: p.to, body: p.body, chain: [], depth, createdAt: Date.now(), turn: 1, history: [] } as unknown as Order;
+      preRouted = this.explicitDecision(probe);
+      if (!preRouted.targets.length) refuse(preRouted);
+    }
     // Blobs were uploaded to this daemon before the Order; move them into the Thread now.
     const attachments = p.attachments?.length ? this.commitAttachments(p.attachments, threadId) : undefined;
     const authenticatedAgent = !!(peer?.meta.agentId && principal?.kind === "agent");
@@ -3545,7 +3576,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       history: prior ? this.history(prior) : [],
     };
     // Keep the selected recipient and the stored channel aligned for fresh explicit orders.
-    const explicit = !p.escalate && !prior && !p.channel && order.to ? this.explicitDecision(order) : undefined;
+    const explicit = preRouted ?? (!p.escalate && !prior && !p.channel && order.to ? this.explicitDecision(order) : undefined);
     const target = explicit?.targets[0];
     const targetChannel = target ? this.registry.get(target)?.teamChannel : undefined;
     if (targetChannel) order.channel = targetChannel;
@@ -4091,10 +4122,24 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         return { targets: duty.ids, mode: "unicast", reason: `duty ${parsed.name}`, router: "explicit", candidates: [] };
       }
       if (person) return personFailure(person);
+      // v4-23 (r48 live: orch wrote `to: "r48"`): a free-text `as` label is weak evidence, so it only
+      // replaces an "unknown" answer (never a real member's or duty's state) and names where to answer.
+      const askerHint = (): RoutingDecision | undefined => {
+        const asker = this.personAskerThread(order, parsed);
+        if (!asker) return undefined;
+        const where = !asker.mine
+          ? "Answer in the Thread where they asked you."
+          : asker.open
+            ? `Their Order in Thread ${asker.threadId} is still open with you: your final reply there reaches them.`
+            : `Report back in Thread ${asker.threadId}: cafe_reply with reportThreadId ${asker.threadId} and reportOrderId ${asker.orderId} (or \`cafe report ${asker.threadId} '<result>' --order ${asker.orderId}\`).`;
+        return { targets: [], mode: "unicast", reason: `${order.to} is a person, not an Agent; a person cannot receive an Order. ${where}`, router: "explicit", candidates: [], failure: "recipient_is_person" };
+      };
       // #117: `unknown_duty` (a roster exists but nobody holds this duty) must reach the caller;
       // only a name that is not a member, team or duty is `unknown_team`.
       // r48: a name that is no member, team or duty anywhere is not a "duty"; say "unknown target".
       if (duty.failure === "unknown_team") {
+        const hint = askerHint();
+        if (hint) return hint;
         return { targets: [], mode: "unicast", reason: `unknown target ${order.to}${didYouMean(parsed.name, this.recipientNames(order))}`, router: "explicit", candidates: [], failure: "unknown_team" };
       }
       if (duty.failure) {
@@ -4116,12 +4161,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           : "";
         // r48: a name no member or duty of the team carries is not "a duty"; say where it was looked for.
         if (duty.failure === "unknown_duty") {
+          const hint = askerHint();
+          if (hint) return hint;
           const scope = this.teamScope(order).team;
           return { targets: [], mode: "unicast", reason: `no member or duty named ${parsed.name}${scope ? ` in team ${scope.team}` : ""}${why}`, router: "explicit", candidates: [], failure: duty.failure };
         }
         return { targets: [], mode: "unicast", reason: `duty ${parsed.name}${names}${why}`, router: "explicit", candidates: [], failure: duty.failure };
       }
       // Neither an agent, a team, nor a duty: keep the v4-11 diagnostic, plus a likely name (r48).
+      const hint = askerHint();
+      if (hint) return hint;
       return { targets: [], mode: "unicast", reason: `unknown target ${order.to}${didYouMean(parsed.name, this.recipientNames(order))}`, router: "explicit", candidates: [], failure: "unknown_team" };
     }
     return { targets: [], mode: "unicast", reason: `no online barista at ${order.to}`, router: "explicit", candidates: [], failure: "no_online_barista" };
@@ -4137,6 +4186,27 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (ids.some((id) => this.registry.get(id)?.role === "customer")) return "a Customer";
     if (PERSON_LABELS.has(parsed.name.toLowerCase())) return `the default name of a person using ${parsed.name.toLowerCase() === "web" ? "the Web" : "the CLI"}`;
     return undefined;
+  }
+
+  /**
+   * v4-23: the newest Thread a person labelled `parsed.name` asked — first among the Threads the
+   * sender took part in (where it can answer), then among recent Threads. Same person test as
+   * `parentAsker`. Only called on a path that already failed, so the store scan costs nothing on a
+   * delivery.
+   */
+  private personAskerThread(order: Order, parsed: { name: string; host?: string }): { threadId: string; orderId: string; mine: boolean; open: boolean } | undefined {
+    const askedBy = (meta: ThreadMeta): boolean => {
+      const asker = parseAddress(meta.from.address);
+      const rec = this.registry.get(meta.from.id);
+      const isPerson = rec ? rec.role === "customer" : meta.from.id.startsWith("cli:");
+      return !!asker && isPerson && asker.name === parsed.name && (!parsed.host || parsed.host === asker.host);
+    };
+    const mine = this.store.listThreadsByParticipant(order.from.id, 200).find(askedBy);
+    if (mine) return { threadId: mine.threadId, orderId: mine.orderId, mine: true, open: this.tracking.get(mine.orderId)?.status === "open" };
+    // Not one the sender took part in: say only that it is a person; never hand out another
+    // person's Thread (a report there would fail `not_a_target` anyway).
+    const any = this.store.listThreads(300).find(askedBy);
+    return any ? { threadId: any.threadId, orderId: any.orderId, mine: false, open: false } : undefined;
   }
 
   /** #275: `to:` names the person who asked somewhere up this Order's parent chain. */
@@ -5016,7 +5086,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.finishTracking(t, status);
     // v4-22 rev.3: a front door that delegated closes its Order while the work runs; say so on the
     // close itself, so the asker is not invited to chase a result that will come as a report.
-    const linkedOpen = status === "done" ? this.pendingChildCount(this.localTaskChildren(t.order.threadId, t.order.orderId, 1_000)) : 0;
+    // A clarification back to the asker is a question for them, not work going on, so it is not
+    // counted. On a child Host the count is a lower bound (children made elsewhere may be missing);
+    // the renderer says only "still running", never a number.
+    const linkedOpen = status === "done"
+      ? this.localTaskChildren(t.order.threadId, t.order.orderId, 1_000).filter((c) => !c.clarification &&
+        (c.status === "routing" || c.status === "delivering" || c.status === "working")).length
+      : 0;
     this.emitEvent(t.order, { type: "order.closed", status, ...(linkedOpen > 0 ? { linkedOpen } : {}) });
     this.noteChildClosed(t, status);
   }

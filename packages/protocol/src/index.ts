@@ -706,9 +706,9 @@ export const ThreadEvent = z.discriminatedUnion("type", [
     type: z.literal("order.closed"),
     status: ThreadStatus,
     /**
-     * v4-22 rev.3: linked children of this Order still open when it closed (the closing Host's
-     * complete local view; omitted when 0 or unknown). Lets the asker hear "the work goes on; the
-     * report will come" instead of being invited to follow up.
+     * v4-22 rev.3: linked children of this Order (clarifications excluded) still open when it
+     * closed, as the closing Host sees them — a lower bound on a child Host; omitted when none is
+     * seen. Lets the asker hear "the work goes on; the report will come" instead of "follow up".
      */
     linkedOpen: z.number().int().positive().optional(),
   }),

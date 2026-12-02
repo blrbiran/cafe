@@ -81,4 +81,35 @@ describe("a person is never resolved as a duty (#275)", () => {
     const r = await orch.client.ask({ body: "build the page", to: "web" });
     expect(r.decision.failure).toBe("no_online_barista");
   });
+
+  // v4-23 (r48 live: orch wrote `to: "r48"` with no parent link and got "no member or duty named r48").
+  it("names the Thread a person asked in when to: is their label, and keeps a real duty reachable", async () => {
+    const d = await startDaemon("r49p", { mode: "root", timing: { ...FAST, graceMs: 60 } });
+    cleanup.push(d.stop);
+    d.daemon.publishRoster(d.home, TeamSpec.parse({
+      name: "t49", channel: "t49",
+      members: [{ name: "orch", duty: "orchestrator" }, { name: "fe", duty: "frontend" }],
+    }));
+    const member = (name: string, duty: string) => identity(name, { team: "t49", teamChannel: "t49", member: name, duty, channels: ["t49"] });
+    const fe = await barista(d.addr, member("fe", "frontend"), async (h) => { await h.ack(); await h.reply("ok"); });
+    cleanup.push(() => fe.client.close());
+    const orch = await barista(d.addr, member("orch", "orchestrator"), async (h) => { await h.ack(); await h.reply("on it"); });
+    cleanup.push(() => orch.client.close());
+    await waitFor(() => d.daemon.teams()[0]?.online === 2, 5000);
+    const post = (as: string) => fetch(`http://${d.addr}/api/orders`, {
+      method: "POST", headers: { "content-type": "application/json", "x-cafe-order-owner": "b".repeat(64) },
+      body: JSON.stringify({ body: "please look", to: "orch", as }),
+    }).then((r) => r.json());
+    const carol = await post("carol");
+    // A label someone once used that is also a duty: the duty still wins.
+    await post("frontend");
+    await waitFor(() => d.daemon.thread(carol.threadId)?.meta.status === "done", 5000);
+
+    const r = await orch.client.ask({ body: "here are your results", to: "carol" });
+    expect(r.decision).toMatchObject({ failure: "recipient_is_person", targets: [] });
+    expect(r.decision.reason).toContain(`Report back in Thread ${carol.threadId}`);
+    expect(r.decision.reason).toContain(`reportOrderId ${carol.orderId}`);
+    const duty = await orch.client.ask({ body: "build the page", to: "frontend" });
+    expect(duty.decision.targets).toEqual([fe.rec.agentId]);
+  });
 });

@@ -928,7 +928,8 @@ program
     // #119: `--channel` names a scope; a brand-new one used to be created silently, so a typo left a
     // junk channel behind. Say plainly that this creates it unless it already exists.
     if (o.channel && !o.thread && !o.notice) {
-      const existing = await api<Array<{ name: string }>>("/api/channels").catch(() => []);
+      // v4-23: `all=1` so a hidden channel (which exists) is not reported as new.
+      const existing = await api<Array<{ name: string }>>("/api/channels?all=1").catch(() => []);
       if (existing.length && !existing.some((ch) => ch.name === o.channel)) {
         warnings.push(`channel #${o.channel} does not exist yet; this Order creates it.`);
       }
@@ -969,7 +970,9 @@ program
     });
     if (res.decision?.targets?.length === 0) {
       // An immediate routing failure is not "thread created"; say so and exit non-zero (#39 review).
-      throw new Error(`not delivered${res.decision.failure ? ` (${res.decision.failure})` : ""}: ${res.decision.reason}`);
+      // #278: say everything the person needs on the failure path too (the warnings used to be
+      // printed only on success).
+      throw new Error(`not delivered${res.decision.failure ? ` (${res.decision.failure})` : ""}: ${res.decision.reason}${warnings.map((w) => `\nwarning: ${w}`).join("")}`);
     }
     // The capability check above already refused a daemon that cannot honour these fields.
     if (o.async || o.notice) return out(`thread ${res.threadId} (order ${res.orderId}) → ${res.decision?.mode ?? "?"}: ${res.decision?.reason ?? ""}${warnings.map((w) => `\nwarning: ${w}`).join("")}`, warnings.length ? { ...res, warnings } : res);
