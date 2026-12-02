@@ -920,7 +920,23 @@ describe("pi extension under oh-my-pi", () => {
     for (const message of messages) await pi.fire("message_end", { type: "message_end", message }, dir);
     await pi.fire("agent_end", { type: "agent_end", messages }, dir);
     const events = await closed;
-    expect(events.find((e) => e.event.type === "order.declined")?.event).toMatchObject({ reason: "aborted by the operator", unavailable: true });
+    // r55 (#293): headless, nobody is at the session; only cafe's dialog cap aborts a run there.
+    expect(events.find((e) => e.event.type === "order.declined")?.event).toMatchObject({ reason: expect.stringMatching(/^stopped by cafe: the run kept opening dialogs/), unavailable: true });
+  });
+
+  it("names the terminal when a TUI run was aborted before any answer (r55)", async () => {
+    process.env.CAFE_HOST_AGENT = "omp";
+    const { pi, c } = await setup();
+    pi.setMode("tui");
+    const res = await c.ask({ body: "long job" });
+    await waitFor(() => orders(pi).length === 1);
+    const closed = untilClosed(c, res.threadId, res.orderId);
+    const messages = [asCustom(orders(pi)[0]!), { role: "assistant", content: [], stopReason: "aborted" }];
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    for (const message of messages) await pi.fire("message_end", { type: "message_end", message }, dir);
+    await pi.fire("agent_end", { type: "agent_end", messages }, dir);
+    const events = await closed;
+    expect(events.find((e) => e.event.type === "order.declined")?.event).toMatchObject({ reason: "stopped at the terminal before an answer was produced", unavailable: true });
   });
 });
 

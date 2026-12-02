@@ -901,8 +901,12 @@ export default function cafe(pi: ExtensionAPI) {
     if (w.declined || await w.finalSubmission?.then(() => true, (error) => !finalReplyWasRejected(error))) return;
     const text = composeRunReply(w.texts, w.interims);
     if (!text) {
+      // r55 (#293): nobody sits at a headless session, and cafe's own cancel never reaches this line
+      // (it marks the Order declined). A headless run is aborted only by the supervisor's dialog cap.
       const reason = aborted
-        ? "aborted by the operator"
+        ? ctxRef?.hasUI && ctxRef.mode === "tui"
+          ? "stopped at the terminal before an answer was produced"
+          : "stopped by cafe: the run kept opening dialogs that nobody can answer in a headless session (escalate with cafe_ask instead)"
         : w.frozen
           ? "human took over the run before an answer was produced"
           : "no answer produced";
