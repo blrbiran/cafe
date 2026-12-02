@@ -46,7 +46,8 @@ export function bucketOf(t: ThreadMeta): Bucket {
   // is gone the daemon reports `state: "expired"`, and it must leave In progress — otherwise it
   // stays there forever (an escalation's events end when it closes). A missing `state` is an older
   // daemon, which keeps today's behaviour.
-  if (t.clarification && t.turns === 1 && t.clarification.state === "expired") return "expired";
+  // #294: a clarification whose task was cancelled is not waiting for anyone; it is a cancellation.
+  if (t.clarification && t.turns === 1 && t.clarification.state === "expired") return t.clarification.expiredReason === "parent_cancelled" ? "cancelled" : "expired";
   if (t.taskStatus === "working" || t.taskStatus === "unknown" || isActive(t.status) || (t.clarification && t.turns === 1)) return "active";
   if (t.status === "cancelled") return "cancelled";
   // A notice is fire-and-forget: delivery is the outcome, so it is neither answered nor unanswered.
@@ -117,7 +118,7 @@ export function askerOf(
  */
 export function outcome(t: Dict, meta: ThreadMeta, agents: Record<string, AgentRecord>, live: LiveTurn | undefined, now: number): { tone: Tone; text: string } {
   // #244: an expired clarification is not waiting for the person and not running; say so plainly.
-  if (meta.clarification && meta.turns === 1 && meta.clarification.state === "expired") return { tone: "warn", text: t.clarificationExpired };
+  if (meta.clarification && meta.turns === 1 && meta.clarification.state === "expired") return { tone: "warn", text: expiredText(t, meta.clarification) };
   if (meta.clarification && meta.turns === 1) return { tone: "warn", text: t.needsHuman };
   if (meta.taskStatus === "working") return { tone: "info", text: t.taskWorking };
   if (meta.taskStatus === "awaiting_report") {
@@ -189,4 +190,9 @@ export function whyText(
     default:
       return d.reason;
   }
+}
+
+/** #294: why a clarification can no longer be answered, in plain words. */
+export function expiredText(t: Dict, clarification: NonNullable<ThreadMeta["clarification"]>): string {
+  return clarification.expiredReason === "parent_cancelled" ? t.clarificationWithdrawn : t.clarificationExpired;
 }

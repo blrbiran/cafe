@@ -825,6 +825,22 @@ export function subthreadReplyNote(reply: { text: string; truncated?: true; leng
 export type ThreadEventBody = z.infer<typeof ThreadEvent>;
 
 /** The result presented to callers. Audit-only replies stay in the journal. */
+/**
+ * #294: replies and result reports that arrived after their Order was cancelled. The daemon still
+ * records a late final reply (the member's work is not thrown away), but nobody is waiting for it
+ * any more; views mark these so a cancelled task does not read as answered. Derived, never stored.
+ */
+export function afterCancelEventIds(events: readonly ThreadEnvelope[]): Set<string> {
+  const cancelled = new Set<string>();
+  const late = new Set<string>();
+  for (const env of events) {
+    const ev = env.event;
+    if (ev.type === "order.closed" && ev.status === "cancelled") cancelled.add(env.orderId);
+    else if ((ev.type === "order.replied" || ev.type === "order.reported" || ev.type === "order.final-accepted") && cancelled.has(env.orderId)) late.add(env.eventId);
+  }
+  return late;
+}
+
 export function orderReplyView(event: ThreadEventBody): Extract<ThreadEventBody, { type: "order.replied" }> | undefined {
   if (event.type === "order.replied") return event.auditOnly || event.awaitingOwner ? undefined : event;
   if (event.type === "order.final-accepted") return { type: "order.replied", agentId: event.agentId, assignmentId: event.assignmentId, final: true, text: event.text, attachments: event.attachments };
@@ -925,6 +941,11 @@ export const ThreadMeta = z.object({
     question: z.string(),
     acknowledged: z.boolean().optional(),
     state: z.enum(["awaiting", "accepted", "expired"]).optional(),
+    /**
+     * #294: why an `expired` clarification cannot be answered. `parent_cancelled` is final (the
+     * task it belongs to was cancelled); `asker_offline` (or absent) clears when the asker returns.
+     */
+    expiredReason: z.enum(["asker_offline", "parent_cancelled"]).optional(),
   }).optional(),
   from: Party,
   /** Provenance of the first question; absent on older Threads. */

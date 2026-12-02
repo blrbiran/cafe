@@ -18,6 +18,14 @@ export interface FollowDeps {
   sigint(fn: () => void): () => void;
   /** Cancel the Order the Thread is waiting on (the caller's own action, #60). */
   cancel(threadId: string, orderId?: string): Promise<unknown>;
+  /**
+   * #294: ask the person at this terminal for an answer to a clarification, inline. Only given on
+   * an interactive terminal (never with --json or a pipe). Resolves undefined when skipped or when
+   * `signal` aborts (the wait ended). Ctrl-C while it is open must still reach `sigint`.
+   */
+  prompt?(question: string, signal: AbortSignal): Promise<string | undefined>;
+  /** #294: submit an answer the person typed inline (the same request as `cafe answer`). */
+  answer?(parentThreadId: string, child: ThreadMeta, text: string): Promise<void>;
 }
 
 export interface FollowOptions {
@@ -46,6 +54,75 @@ interface FollowState {
   awaitingReport?: boolean;
   /** The stream already delivered this Order's close: a stop must never cancel it. */
   closedStatus?: string;
+  /**
+   * #294: clarifications of the followed Order that were still waiting for the person at the last
+   * look. A stop while one is open never cancels: cancelling would make the question unanswerable.
+   */
+  awaitingAnswer?: ThreadMeta[];
+  /** Clarifications already printed while the Order was running (not repeated at the end). */
+  shownClarifications?: Set<string>;
+}
+
+/** #294: one clarification as the person sees it: who asks, what, and the command that answers it. */
+function clarificationLines(threadId: string, child: ThreadMeta): string {
+  return `? ${child.from.address} needs your answer: ${child.clarification!.question}\n  cafe answer ${threadId} ${child.threadId} '<answer>'`;
+}
+
+/** #294: a clarification of the followed Order that the person can still answer. */
+function answerable(threadId: string, opts: FollowOptions, child: ThreadMeta): boolean {
+  return child.parentThreadId === threadId && !!child.clarification && child.turns === 1 &&
+    child.clarification.state !== "expired" && (!opts.orderId || child.parentOrderId === opts.orderId);
+}
+
+/**
+ * #294: while the followed Order is still running, look for clarifications its members asked the
+ * person (they are separate child Threads, so the parent stream never carries them). The same
+ * `?parent=` read the report wait already uses: no extra protocol, and it works across Hosts.
+ * A question is printed the moment it is seen; on a terminal the person may answer it right there.
+ */
+function watchClarifications(threadId: string, opts: FollowOptions, deps: FollowDeps, state: FollowState, signal: AbortSignal): () => void {
+  const shown = (state.shownClarifications ??= new Set());
+  const done = new AbortController();
+  const onAbort = () => done.abort();
+  signal.addEventListener("abort", onAbort, { once: true });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let prompts = Promise.resolve();
+  const ask = (child: ThreadMeta) => {
+    prompts = prompts.then(async () => {
+      if (done.signal.aborted || !deps.prompt || !deps.answer) return;
+      const text = (await deps.prompt(`  answer now (Enter skips): `, done.signal).catch(() => undefined))?.trim();
+      if (!text || done.signal.aborted) return;
+      try {
+        await deps.answer(threadId, child, text);
+        deps.log(`  ✓ answer sent to ${child.from.address}`);
+        state.awaitingAnswer = (state.awaitingAnswer ?? []).filter((c) => c.threadId !== child.threadId);
+      } catch (e) {
+        deps.logError(`  could not send the answer: ${(e as Error).message}\n  ${`cafe answer ${threadId} ${child.threadId} '<answer>'`}`);
+      }
+    });
+  };
+  const poll = async () => {
+    const children = await deps.api<ThreadMeta[]>(`/api/threads?parent=${encodeURIComponent(threadId)}`).catch(() => undefined);
+    if (done.signal.aborted) return;
+    if (Array.isArray(children)) {
+      const open = children.filter((c) => answerable(threadId, opts, c));
+      state.awaitingAnswer = open;
+      for (const child of open) {
+        if (shown.has(child.threadId)) continue;
+        shown.add(child.threadId);
+        if (deps.jsonOut || opts.quiet) continue;
+        deps.log(clarificationLines(threadId, child));
+        ask(child);
+      }
+    }
+    timer = setTimeout(() => { void poll(); }, opts.reportPollMs ?? 3000);
+  };
+  void poll();
+  return () => {
+    done.abort();
+    signal.removeEventListener("abort", onAbort);
+    if (timer) clearTimeout(timer);
+  };
 }
 
 /**
@@ -109,11 +186,25 @@ export async function follow(threadId: string, opts: FollowOptions, deps: Follow
       else deps.logError(`\nstopped waiting for ${what}; nothing was cancelled${state.awaitingReport ? " and the delegated work continues" : ""}. Get it later with \`cafe wait ${threadId}\``);
       return state.closedStatus && !state.awaitingReport ? state.closedStatus : "working";
     }
+    // #294: a member is waiting for the person's answer. Cancelling now would throw that question
+    // away (a cancelled task's clarification can never be answered); stop waiting instead.
+    if (state.awaitingAnswer?.length) return stoppedWithQuestion(threadId, opts, deps, reason!, state.awaitingAnswer);
     return await reportStopped(threadId, opts, deps, reason!, timeoutReason);
   } finally {
     if (timer) clearTimeout(timer);
     removeInt();
   }
+}
+
+function stoppedWithQuestion(threadId: string, opts: FollowOptions, deps: FollowDeps, reason: "timeout" | "wait_timeout" | "intr", open: ThreadMeta[]): string {
+  const lines = open.map((child) => clarificationLines(threadId, child)).join("\n");
+  const tail = `Nothing was cancelled. Follow it again with \`cafe wait ${threadId}\`, or cancel it with \`cafe cancel ${threadId}\`.`;
+  if (reason === "timeout") {
+    throw new Error(`gave up waiting on thread ${threadId} after ${Math.round((opts.timeoutMs ?? 0) / 1000)}s, but it is waiting for your answer:\n${lines}\n${tail}`);
+  }
+  if (deps.jsonOut) deps.log(JSON.stringify({ threadId, status: "working", orderStatus: "open", pending: open }, null, 2));
+  else deps.logError(`\nstopped waiting; thread ${threadId} is waiting for your answer:\n${lines}\n${tail}`);
+  return "working";
 }
 
 async function reportStopped(threadId: string, opts: FollowOptions, deps: FollowDeps, reason: "timeout" | "wait_timeout" | "intr", timeoutReason: "timeout" | "wait_timeout"): Promise<string> {
@@ -167,6 +258,8 @@ async function followStream(
   // A stuck `next()` must not block the stop: this resolves the loop the moment the caller stops,
   // and closes the body so the socket is released even though undici may ignore the signal.
   const stopReading = new Promise<"stop">((res) => aborters.push(() => res("stop")));
+  const stopWatching = watchClarifications(threadId, opts, deps, state, signal);
+  try {
   for (;;) {
     const step = await Promise.race([
       reader.next().then((r) => ({ kind: "chunk" as const, r })),
@@ -204,6 +297,9 @@ async function followStream(
       }
     }
   }
+  } finally {
+    stopWatching();
+  }
   const selectedOrder = opts.orderId ?? closedOrder;
   const closed = status === "done" || status === "failed" || status === "cancelled";
   if (closed) state.closedStatus = status;
@@ -212,7 +308,8 @@ async function followStream(
       ? await deps.api<ThreadMeta[]>(`/api/threads?parent=${encodeURIComponent(threadId)}`).catch(() => [] as ThreadMeta[])
       : [];
     const linked = children.filter((c) => c.parentThreadId === threadId && (!opts.orderId || c.parentOrderId === opts.orderId));
-    const pending = linked.filter((c) => (c.clarification && c.turns === 1) || ["routing", "delivering", "working"].includes(c.status));
+    // #294: a withdrawn or expired clarification is not waiting for anyone; never offer its `cafe answer`.
+    const pending = linked.filter((c) => (c.clarification ? c.turns === 1 && c.clarification.state !== "expired" : ["routing", "delivering", "working"].includes(c.status)));
     const result = closed && selectedOrder
       ? await deps.api<{ taskStatus?: ThreadMeta["taskStatus"]; reports: { agentId: string; text: string }[] }>(
         `/api/threads/${encodeURIComponent(threadId)}/result?orderId=${encodeURIComponent(selectedOrder)}`,
@@ -281,7 +378,7 @@ async function followStream(
     else if (!pending.length && status !== "unknown") deps.log(`— ${status}`);
     for (const child of pending) {
       if (child.clarification && child.turns === 1) {
-        deps.log(`? ${child.from.address} needs your answer: ${child.clarification.question}\n  cafe answer ${threadId} ${child.threadId} '<answer>'`);
+        if (!state.shownClarifications?.has(child.threadId)) deps.log(clarificationLines(threadId, child));
       } else deps.log(`… linked task still running: ${child.summary} (${child.threadId})`);
     }
     if (pending.length) deps.log(`See results with cafe thread ${threadId} --children.`);

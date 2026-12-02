@@ -265,6 +265,12 @@ describe("clarification answerability (#244)", () => {
     });
   });
 
+  it("files a clarification withdrawn by a cancelled task under Cancelled, not Needs attention (#294)", () => {
+    const meta = clarify({ clarification: { orderId: "q", question: "?", state: "expired", expiredReason: "parent_cancelled" } });
+    expect(bucketOf(meta)).toBe("cancelled");
+    expect(outcome(dictFor("en"), meta, {}, undefined, 10)).toEqual({ tone: "warn", text: dictFor("en").clarificationWithdrawn });
+  });
+
   it("leaves an answered clarification (turns > 1) unaffected", () => {
     const meta = clarify({ turns: 2, clarification: { orderId: "q", question: "?", state: "accepted" }, replies: [{ agentId: "lead", address: "lead@solo", text: "1024", at: 3 }] });
     expect(bucketOf(meta)).toBe("answered");

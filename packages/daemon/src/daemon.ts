@@ -3771,8 +3771,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (parent?.from.host !== this.host || !digest || !key.success || ownershipDigest(key.data) !== digest || !askerDelivered) {
       throw new RpcError("not_owner", "open this conversation on its original Host with the client that asked the question");
     }
-    const parentClose = this.closingEvent(parent.threadId, parent.orderId);
-    if (parentClose?.event.type === "order.closed" && parentClose.event.status === "cancelled") {
+    if (this.parentCancelled(parent)) {
       throw new RpcError("conflict", "the parent task is cancelled; this clarification is no longer answerable");
     }
     const decision = this.clarificationAnswerRoute(meta.from);
@@ -7987,16 +7986,25 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * Only the Host that holds the Thread can judge this (it owns the registry for local members and
    * the roster evidence for remote ones), and a read on another Host does not fabricate a verdict.
    */
-  private clarificationState(meta: ThreadMeta): "awaiting" | "accepted" | "expired" {
-    if (!meta.clarification) return "awaiting";
-    if (meta.turns > 1) return "accepted";
-    if (this.answeredClarification(meta)) return "accepted";
+  private clarificationState(meta: ThreadMeta): { state: "awaiting" | "accepted" | "expired"; expiredReason?: "asker_offline" | "parent_cancelled" } {
+    if (!meta.clarification) return { state: "awaiting" };
+    if (meta.turns > 1) return { state: "accepted" };
+    if (this.answeredClarification(meta)) return { state: "accepted" };
     // The verdict is only ours to make where the asker's registry/roster evidence lives. A Host
     // that does not hold the parent Thread merely has a replica of the child and cannot judge it;
     // the Host that holds the parent can (that is also the only Host where a person may answer).
     const parent = this.linkedParent(meta);
-    if (parent?.from.host !== this.host && !this.isRoot) return "awaiting";
-    return this.liveRequester(meta.from) ? "awaiting" : "expired";
+    if (parent?.from.host !== this.host && !this.isRoot) return { state: "awaiting" };
+    // #294: the same predicate `answerClarification()` refuses with: a cancelled parent makes the
+    // question permanently unanswerable, so no view may still offer `cafe answer` for it.
+    if (parent && this.parentCancelled(parent)) return { state: "expired", expiredReason: "parent_cancelled" };
+    return this.liveRequester(meta.from) ? { state: "awaiting" } : { state: "expired", expiredReason: "asker_offline" };
+  }
+
+  /** #294: the parent Order of a clarification was cancelled (its answer can no longer be used). */
+  private parentCancelled(parent: { threadId: string; orderId: string }): boolean {
+    const close = this.closingEvent(parent.threadId, parent.orderId);
+    return close?.event.type === "order.closed" && close.event.status === "cancelled";
   }
 
   /** An answer Order is journaled for this clarification (the durable acceptance record). */
@@ -8007,7 +8015,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** List views need the latest outcome, not the whole reply text. */
   /** #244: a copy of `meta` carrying the derived clarification state, if it has a clarification. */
   private withClarificationState(meta: ThreadMeta): ThreadMeta {
-    const withState = meta.clarification ? { ...meta, clarification: { ...meta.clarification, state: this.clarificationState(meta) } } : meta;
+    const withState = meta.clarification ? { ...meta, clarification: { ...meta.clarification, ...this.clarificationState(meta) } } : meta;
     // v4-20: every read path (lists, snapshot, detail, the live UI push) goes through here, so a
     // copy waiting on an offline owner never flickers back to "in progress".
     const mirror = this.mirrorOf(meta);

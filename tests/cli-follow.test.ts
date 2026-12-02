@@ -216,3 +216,71 @@ describe("follow() waits for a delegated task's result report (#120)", () => {
     expect(d.lines.join("\n")).toMatch(/needs your answer: UTC or local\?/);
   });
 });
+
+/**
+ * #294: a member's clarification is a separate child Thread, so the parent stream never carries it.
+ * While the followed Order is still running, the blocking command must show the question itself,
+ * and stopping the wait must not cancel the parent (that would make the question unanswerable).
+ */
+describe("follow() shows a member's question while the Order is still running (#294)", () => {
+  const question = { threadId: "Q1", parentThreadId: "T9", parentOrderId: "O9", status: "done", summary: "q", turns: 1, from: { address: "worker#1@root" }, clarification: { orderId: "QO", question: "Cover the old syntax too?", state: "awaiting" } };
+  const asking = (children: unknown[]) => async <T>(path: string): Promise<T> => {
+    if (path === "/api/agents") return [] as T;
+    if (path.includes("?parent=")) return children as T;
+    return { meta: { orderId: "O9" } } as T;
+  };
+
+  it("prints the question and the answer command before the Order closes", async () => {
+    let fire!: () => void;
+    const d = deps({ stream: stuckStream(), api: asking([question]), sigint: (fn) => ((fire = fn), () => {}) });
+    const run = follow("T9", { orderId: "O9", reportPollMs: 10 }, d);
+    const until = Date.now() + 5_000;
+    while (!d.lines.some((l) => l.includes("Cover the old syntax")) && Date.now() < until) await new Promise((r) => setTimeout(r, 10));
+    expect(d.lines.join("\n")).toContain("? worker#1@root needs your answer: Cover the old syntax too?\n  cafe answer T9 Q1 '<answer>'");
+    fire();
+    expect(await run).toBe("working");
+    // Ctrl-C stops waiting but keeps the question answerable: the parent is not cancelled.
+    expect(d.cancelled).toEqual([]);
+    expect(d.errors.join("\n")).toMatch(/waiting for your answer[\s\S]*cafe answer T9 Q1[\s\S]*Nothing was cancelled[\s\S]*cafe wait T9/);
+  });
+
+  it("--timeout with a pending question stops without cancelling and says how to answer", async () => {
+    const d = deps({ stream: stuckStream(), api: asking([question]) });
+    const run = follow("T9", { orderId: "O9", reportPollMs: 10, timeoutMs: 400 }, d);
+    await expect(run).rejects.toThrow(/after 0s, but it is waiting for your answer:[\s\S]*cafe answer T9 Q1[\s\S]*Nothing was cancelled/);
+    expect(d.cancelled).toEqual([]);
+  });
+
+  it("still cancels on --timeout when no question is waiting", async () => {
+    const d = deps({ stream: stuckStream(), api: asking([]) });
+    await expect(follow("T9", { orderId: "O9", reportPollMs: 10, timeoutMs: 200 }, d)).rejects.toThrow(/it is cancelled now/);
+    expect(d.cancelled).toEqual([{ threadId: "T9", orderId: "O9" }]);
+  });
+
+  it("ignores another Order's and a withdrawn clarification", async () => {
+    const other = { ...question, threadId: "Q2", parentOrderId: "OTHER" };
+    const withdrawn = { ...question, threadId: "Q3", clarification: { ...question.clarification, state: "expired", expiredReason: "parent_cancelled" } };
+    const d = deps({ stream: stuckStream(), api: asking([other, withdrawn]) });
+    await expect(follow("T9", { orderId: "O9", reportPollMs: 10, timeoutMs: 200 }, d)).rejects.toThrow(/it is cancelled now/);
+    expect(d.lines.join("\n")).not.toContain("needs your answer");
+  });
+
+  it("on a terminal, an answer typed inline is sent with the clarification's ids", async () => {
+    const sent: Array<{ parent: string; child: string; text: string }> = [];
+    let fire!: () => void;
+    const d = deps({
+      stream: stuckStream(),
+      api: asking([question]),
+      sigint: (fn) => ((fire = fn), () => {}),
+      prompt: async () => "yes, both",
+      answer: async (parent, child, text) => { sent.push({ parent, child: child.threadId, text }); },
+    });
+    const run = follow("T9", { orderId: "O9", reportPollMs: 10 }, d);
+    const until = Date.now() + 5_000;
+    while (!sent.length && Date.now() < until) await new Promise((r) => setTimeout(r, 10));
+    expect(sent).toEqual([{ parent: "T9", child: "Q1", text: "yes, both" }]);
+    expect(d.lines.join("\n")).toContain("✓ answer sent to worker#1@root");
+    fire();
+    await run;
+  });
+});

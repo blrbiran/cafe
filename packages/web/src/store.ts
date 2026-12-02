@@ -444,6 +444,11 @@ function onNotification(method: string, params: any): void {
       if (meta?.parentThreadId && meta.parentThreadId === state.detail?.meta.threadId && env.event.type !== "order.heartbeat") {
         set({ linkedActivity: env.eventId });
       }
+      // #294: cancelling the open Conversation expires its pending clarifications (a derived state);
+      // re-read the linked list so the answer form does not stay up for a question that is gone.
+      if (env.threadId === state.detail?.meta.threadId && env.event.type === "order.closed" && env.event.status === "cancelled") {
+        set({ linkedActivity: env.eventId });
+      }
       // A follow-up changes the latest Order; re-project so delegated work that is still running
       // comes back instead of waiting for a reconnect (#219/#220).
       if ((env.event.type === "order.created" || env.event.type === "order.replaced") &&

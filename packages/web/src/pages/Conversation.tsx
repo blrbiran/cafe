@@ -3,7 +3,7 @@ import { orderReplyView, SUBTHREAD_REPLY_CHARS, type AgentRecord, type Attachmen
 import { api, ApiError, token } from "../api.ts";
 import { ago, useT, type Dict } from "../i18n.ts";
 import { useNow } from "../format.ts";
-import { askerOf, partyLabel, whoAddress, whoName, whyText } from "../outcome.ts";
+import { askerOf, expiredText, partyLabel, whoAddress, whoName, whyText } from "../outcome.ts";
 import { hashFor } from "../route.ts";
 import { isActive, loadOlderEvents, openThread, refreshStore, useStore } from "../store.ts";
 import { Disclosure, KindTag, Pill, type Tone } from "../ui/bits.tsx";
@@ -57,7 +57,7 @@ function buildTurns(events: ThreadEnvelope[]): Turn[] {
         turn.acked.add(ev.agentId);
         break;
       case "order.reported":
-        turn.replies.push({ agentId: ev.agentId, text: ev.text, final: false, at: env.at, report: true });
+        turn.replies.push({ agentId: ev.agentId, text: ev.text, final: false, at: env.at, report: true, ...(turn.closed?.status === "cancelled" ? { late: true } : {}) });
         break;
       case "subthread.closed":
         turn.linked.push({ childThreadId: ev.childThreadId, status: ev.status, summary: ev.summary, ...(ev.lastReply ? { lastReply: ev.lastReply } : {}), at: env.at });
@@ -506,7 +506,7 @@ function LinkedTasks({ children, meta, agents }: { children: ThreadMeta[]; meta:
           <a className="linkbtn flex flex-wrap items-baseline justify-between gap-2"
             href={hashFor({ page: "thread", threadId: child.threadId, channel: child.channel ?? meta.channel ?? "default" })}>
             <span>{child.summary}</span>
-            <span className="text-xs text-muted">{child.clarification?.state === "expired" ? t.clarificationExpired : t.linkedStatus[child.status]}</span>
+            <span className="text-xs text-muted">{child.clarification?.state === "expired" ? expiredText(t, child.clarification) : t.linkedStatus[child.status]}</span>
           </a>
           {child.replies.map((reply) => (
             <p key={`${reply.agentId}-${reply.at}`} className="text-sm text-muted">
@@ -531,7 +531,7 @@ function Clarification({ parent, child }: { parent: string; child: ThreadMeta })
   // #244: an expired clarification cannot be delivered; do not offer a form that will be refused.
   const expired = !submitted && question.state === "expired";
   const status = question.acknowledged ? t.clarificationReceived
-    : expired ? t.clarificationExpired
+    : expired ? expiredText(t, question)
     : submitted && child.status === "failed" ? t.clarificationFailed
     : submitted ? t.clarificationAccepted : t.needsHuman;
   const id = `clarification-${child.threadId}`;
@@ -565,7 +565,7 @@ function Replies({ turn, active, meta }: { turn: Turn; active: boolean; meta: Th
   const t = useT();
   const agents = useStore((s) => s.agents);
   const items = [
-    ...turn.replies.map((r) => ({ key: `r-${r.at}-${r.agentId}`, who: r.agentId, at: r.at, tone: (r.late ? "info" : r.source === "operator" ? "warn" : r.final ? "ok" : "info") as Tone, kind: r.report ? t.resultReport : r.late ? t.kLateAnswer : r.source === "operator" ? t.operatorOverrideLabel : r.final ? t.kAnswer : t.kPartial, text: r.text, md: true, attachments: r.attachments })),
+    ...turn.replies.map((r) => ({ key: `r-${r.at}-${r.agentId}`, who: r.agentId, at: r.at, tone: (r.late ? "info" : r.source === "operator" ? "warn" : r.final ? "ok" : "info") as Tone, kind: r.late && turn.closed?.status === "cancelled" ? t.kAfterCancel : r.report ? t.resultReport : r.late ? t.kLateAnswer : r.source === "operator" ? t.operatorOverrideLabel : r.final ? t.kAnswer : t.kPartial, text: r.text, md: true, attachments: r.attachments })),
     // #194: a linked child's conclusion, marked as a system note rather than a reply.
     ...turn.linked.map((l) => ({ key: `sub-${l.at}-${l.childThreadId}`, who: l.lastReply?.agentId ?? "", at: l.at, tone: (l.status === "failed" ? "warn" : "info") as Tone, kind: t.subthreadClosed, text: `${l.summary}${l.lastReply ? `\n\n${partyLabel({ id: l.lastReply.agentId, address: l.lastReply.address ?? l.lastReply.agentId }, agents, meta)}: ${l.lastReply.text}${l.lastReply.truncated || l.lastReply.text.length === SUBTHREAD_REPLY_CHARS ? `…\n\n${t.subthreadReplyClipped(l.lastReply.truncated && l.lastReply.length !== undefined ? l.lastReply.length : undefined)}` : ""}` : ""}`, md: false, attachments: undefined as Attachment[] | undefined })),
     ...turn.declines.map((d) => ({ key: `d-${d.at}-${d.agentId}`, who: d.agentId, at: d.at, tone: "warn" as Tone, kind: t.kDecline, text: d.reason, md: false, attachments: undefined as Attachment[] | undefined })),
