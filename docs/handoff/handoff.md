@@ -131,7 +131,7 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **A sub-order is a sub-Thread (v4-11).** `escalate: true` (with `parentOrderId`) creates a NEW Thread linked by `parentThreadId`; never a second open Order in the parent Thread (`ThreadMeta` is a one-Order aggregate). `parentOrderId` alone keeps its legacy provenance meaning and must not be re-read as escalation. Explicit `to:` bypasses the chain (bounded by `MAX_ORDER_DEPTH`); an escalation never falls back to the router or an implicit broadcast.
 - **Channels are scopes, not permissions (v4-11).** `eligible()` filters by `channels` and excludes observers; an explicit `to:` may cross channels. A registered agent's fresh Order defaults to its home channel (`channels[0]`). One `.cafe` = one team; rosters replicate to the Root with a revision and persist in `teams.json`.
 - **`collect: all` has no grace (v4-11).** Deadline silences are `order.declined {skipped: true, reason: "deadline"}`, never declines; `ThreadMeta.targetStates` is the display truth.
-- **Observers are never routed to (v4-11).** They receive one digest per interval per channel; a child digest is `partial` while the Root is offline. A digest wakes one turn, queued behind an in-flight Order.
+- **Observers are never routed to (v4-11).** They receive one digest per interval per channel; a child digest is `partial` while the Root is offline. Digests are display-only (r37 #152/#172); an observer is woken only for a failed Order, a member waiting at a dialog (v4-25), or an Order addressed to it. A "watch" is digests plus the front door's end-of-run question (v4-26).
 - **A team has exactly one orchestrator (v4-13).** A `.cafe` team with 0 or >1 orchestrators is a hard error; the orchestrator is the team's front door. `to: <team>` and a fresh message in the team channel with no `to:` reach **only** the orchestrator; reaching everyone requires an explicit `broadcast: true`. A team with no orchestrator cannot be addressed as a team (`no_orchestrator`).
 - **A follow-up never falls back to the router (v4-13).** Targets are the previous turn's final responders, then that turn's `targetStates` targets, then `responders_offline`. An explicit `to:` or `broadcast: true` overrides. Do not reintroduce a rules/LLM fallback for follow-ups.
 - **An authoritative `.cafe` roster owns membership (v4-13).** `publishRoster` publishes the full roster and sets `authoritative`; `teams()` never grows an authoritative roster from live registrations; a member removed from `.cafe` is not eligible even while its process runs. `contentHash` makes an identical re-publish a no-op.
@@ -188,10 +188,70 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **A directory named `.cafe` is never a roster (round 50, #283).** Roster discovery only reads regular files; `~/.cafe` is the data home.
 - **Tests assert by cause, not by wall-clock upper bounds (round 50, #265).** Prove "closed by the reply/grace/cap" with a reason, a state or a gated target; a lower bound (`>=`) is fine. A test file that spawns a process goes in `PROCESS_TESTS`. No load-based worker cap (owner, r50).
 - **Tool parameter names come from the shape cafe wrote (round 51, #284).** Build every cafe tool's schema with `objectParams(shape)` and wrap it with `strictTool` (a test asserts every registered tool is wrapped). Never read names back from the runtime's schema: omp maps `typebox` to its own implementation, whose `Type.Object()` is a function object with no `properties`. Names unknown → refuse nothing (the runtime validates); never print "Known parameters: none" and refuse. `additionalProperties: false` only on a plain `type: "object"` schema. A load-time self-check sends `toolProblem` at registration ("names unknown" only — the tools still work); `cafe doctor` (`tools`) and `cafe team status` show it. The real-runtime release check asserts `cafeToolParams` on the installed pi and omp.
+- **A cancelled task withdraws its clarification (round 52, #294).** `clarificationState()` returns `expired` with `expiredReason: "parent_cancelled"` using the same predicate `answerClarification()` refuses with (`parentCancelled()`); CLI says "withdrawn", Web files it under Cancelled. A blocking `cafe ask`/`cafe wait` polls `?parent=` while the Order runs (no new event type: the Web already has children live, and polling is identical across Hosts) and prints each question with its `cafe answer` command (inline prompt on a TTY). Ctrl-C/`--timeout` with a waiting question stops waiting and never cancels. A reply/report after a cancel is kept and marked (`afterCancelEventIds`, `finalReport.afterCancel`), never refused.
+- **A nested git worktree is its own write scope (round 52, #288).** `writeScopesOverlap` treats a nested directory with a `.git` entry at or below it (strictly under the outer scope) as separate — `existsSync` only, the daemon never runs git. Default access (`memberAccess`) stays lexical so every view (playbook, replicated roster, CLI) agrees; a member in its own nested worktree needs explicit `access: write`, and `team start/sync` says so and warns when the outer repo does not ignore it.
+- **Dialogs are recorded, never inferred (round 52, v4-25).** Only pi's own `ui_prompt_start/end` in a TUI session (`ctx.mode === "tui"`) sets `waitingFor`; it rides every `agent/status` (`setWaitingFor`), is validated (title ≤120, control chars stripped) and cleared on offline. `AgentStatus` is unchanged. Digests carry a registry-built `waiting` list sent on change only (the Thread cursor is untouched; the client dedupe key includes the set). An Order that cannot start behind a dialog is declined `unavailable` after `injectTimeoutMs`. omp has no such event: accepted gap. Headless dialogs are answered as cancelled by the supervisor (`RpcDialogCanceller`).
+- **The result report is its own field (round 52, #292).** `ThreadMeta.finalReport` (row keeps 4000 chars; lists clip to 600 with `length`; detail and `--full` keep the stored text). Never fold it into `replies`.
+- **An observer's preview keeps both ends (round 52, v4-26).** Digest previews read the journal (`fullLatestReply`; the meta copy is 600 chars): first 120 + last 280 + `lastReplyLength`. Playbooks: an observer says what a watch is; the front door asks each observer at the end and never claims a silent watch. pi/omp writers are "not confined to its directory" (status, playbook, README); codex/claude are.
 
 ## 5. Waiting on the user (start the next session here)
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
+
+### 2026-12-02 — Dogfooding round 52: ledger #285–#294, v4-25 waiting for input, v4-26 observer watch
+
+- **Resume / state at hand-off.** Work on `fix/dogfooding-r52`, merged into `main` (no conflicts) and pushed
+  (owner authorized this round's push in advance; this handoff commit follows on `main`). Check with
+  `git status --short --branch` and `git rev-list --left-right --count main...origin/main`. The live Root
+  runs this code (Web rebuilt, daemon restarted); `cafe doctor` "all checks passed". teamlab members are
+  **stopped** (unchanged since r51); a member started before this merge runs the old extension — restart
+  it (`cafe team status` marks stale processes).
+- **Owner decisions this round (2026-12-02).** Scope 1→2→3 agreed; no reinstall needed (pi 1.7.0 / omp
+  19.4.1 already current). #294: reuse polling instead of a new event, plus TTY inline answer ("按你的建议走").
+  #288: git-worktree rule ("按你的建议走"). v4-25 spec direction approved, incl. the 120 s decline behind a
+  dialog and accepting the omp gap. Push to origin main pre-authorized for this round.
+- **What changed (code), by commit theme.**
+  - #286 `delegate + wait` returns on the child's close; stopping the wait never cancels the child.
+  - #287 the extension no longer imports `@earendil-works/pi-tui` (`rows.ts` renders rows itself); omp
+    19.4.1 now also passes the read-only probe (the r51 "known external limit" is gone).
+  - #293 (a) headless dialogs answered as cancelled (`daemon/src/rpc-ui.ts`); (d) Agent state survives a
+    daemon restart (register rebuilds held Orders from tracking); playbook: escalate, never dialog tools.
+  - #291 `cafe thread` prints the whole first Order (`openingBody`). #285 playbook: test the committed tree.
+  - #294 see §4. #288 see §4. #292 `finalReport`. v4-25 (`docs/specs/v4-25-waiting-for-input.md` rev.2)
+    and v4-26 (`docs/specs/v4-26-observer-watch-and-record.md` rev.2) — both independently reviewed,
+    findings folded in before implementation.
+  - Independent code review of the branch: no high; mediums fixed (inline answer could land on the wrong
+    question; an answered dialog could still wake the observer), lows fixed (title control chars,
+    `cafe wait` without `--order` scoping, Ctrl-C before the first poll, session_shutdown reset,
+    report-after-cancel in `finalReport`, StringDecoder). Not fixed, recorded: (8) a declined-but-queued
+    injected Order message still reaches the model after the dialog closes (same as the old watchdog);
+    (9) `cafe thread` marks a late reply only when the cancel is on the same page; (11) no cap on a model
+    re-calling a cancelled headless dialog.
+- **Verification.** typecheck; web build; `routing:eval` 67/67; full suite **1407 passed / 2 skipped**
+  (load ~3–8); `test:release` all ok incl. the real pi/omp read-only probe. No paid runs this round.
+- **Needs the owner (next session).**
+  1. **Web prototype** `docs/prototypes/web-waiting-and-report-2026-12-02.html` (v4-25 waiting line on
+     member/team/Thread pages + cancel note; #292 result report as the Feed card's conclusion). Approve or
+     change, then implement — the server fields (`waitingFor`, `finalReport`, `waiting`) are already live.
+  2. **v4-26 §4 decisions:** (a) accept "anomalies found at the end of a run" (front door's question)
+     instead of waking observers on ordinary activity (recommended: accept; keeps #152/#172); (b) keep
+     "a read-only observer cannot read Thread detail itself" (recommended: keep; changing it is an
+     authorization change).
+  3. A paid live run to verify #294 inline answer, v4-25 on a pi TUI member, and v4-26 end question —
+     only with separate approval.
+- **Next session — start here.** (1) Read this entry and the round-52 rules at the end of §4. (2) Forward
+  the ledger list below. (3) Get the prototype + v4-26 decisions, then implement the Web part.
+- **Ledger retest recommendations (plain text, read-only ledger):**
+  - #285 → retest: member playbook tells writers to test the committed tree (git worktree add --detach …) or say "not verified on a clean tree" (tests/playbook-access.test.ts).
+  - #286 → close after retest: cafe_ask({delegate:true, wait:true}) returns on the child's close; aborting the wait leaves the child running and wakes once (tests/pi-extension.test.ts #286 cases).
+  - #287 → close after retest: omp 19.4.1 loads the extension (no pi-tui import); real pi 1.7.0 / omp 19.4.1 probe passes in test:release.
+  - #288 → retest: dev2 at worktrees/dev2 as its own git worktree with access: write passes team sync and starts; a plain nested dir is still refused, now with "git worktree add worktrees/dev2" in the message; team sync tells a default member in its own worktree to add access: write and warns if the outer repo does not ignore it (tests/supervisor-team.test.ts, tests/team-roster-worktree.test.ts).
+  - #289 → retest (criterion 2 changed by v4-26, owner to confirm): digest preview keeps first 120 + last 280 chars read from the journal (NODE_TOO_OLD near char 2000 now shows; tests/pi-extension.test.ts "latest reply"); observer playbook says what a watch is; front door asks each observer at the end and must not claim a silent watch (tests/observer-watch.test.ts). "During the run" detection is not implemented by design (§4 #152/#172).
+  - #290 → retest: read-only observer playbook forwards records; team sync warns when a read-only observer's description promises a record; a write observer at dir: . gets the notes-dir + trust-path instruction; team status says pi/omp writers are not confined to their directory (README, tests/observer-watch.test.ts, tests/supervisor-team.test.ts). Criterion 3 (a real recorded entry) is a paid dogfooding check.
+  - #291 → close after retest: cafe thread prints the whole first Order body (tests/cli.test.ts).
+  - #292 → retest: /api/threads and cafe thread --json meta carry finalReport {orderId, text, truncated, length}; cafe channel threads --full prints it as "(result report)" (tests/final-report-meta.test.ts). Web card change awaits prototype approval.
+  - #293 → retest: headless dialogs answered as cancelled (tests/rpc-dialog.test.ts); Agent busy with its Order after a daemon restart (tests/agent-state-restart.test.ts); pi TUI dialog shows "waiting for an answer in its terminal" in cafe agents/team status/digest, a queued Order is declined unavailable after 120 s, cancel names the waiting member (tests/waiting-for-input.test.ts, tests/pi-extension.test.ts v4-25). omp TUI: no signal (accepted gap). Web display awaits prototype.
+  - #294 → retest with the r77 probes: the blocking cafe ask prints the question and cafe answer within ~3 s while the parent is working; Ctrl-C/--timeout then stops without cancelling; after cafe cancel the clarification shows "withdrawn: the task was cancelled" and is not offered; a late reply is marked "arrived after the task was cancelled; not used" (tests/cli-follow.test.ts, tests/clarification-restart.test.ts).
 
 ### 2026-12-02 — Dogfooding round 51: cafe tools work on omp (#284), live run of default-write members, tls-child race
 
