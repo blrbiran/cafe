@@ -37,6 +37,7 @@ import {
   formatAddress,
   isOrchestratorDuty,
   memberAccess,
+  type AccessMember,
   ChannelName,
   parseAddress,
   orderReplyView,
@@ -335,6 +336,12 @@ type DaemonEvents = {
  * One Daemon per Host. With `config.mode === "root"` it is also the Root Daemon:
  * it owns the authoritative Registry and relays every Order (ADR-0001, ADR-0002).
  */
+/** v4-24: a headless member's effective access on its roster entry (none for a terminal). */
+function effectiveAccessEntry(member: AccessMember, roster: readonly AccessMember[]): { access?: "read-only" | "write" } {
+  const { access } = memberAccess(member, roster);
+  return access === "host-managed" ? {} : { access };
+}
+
 export class Daemon extends EventEmitter<DaemonEvents> {
   readonly config: CafeConfig;
   readonly store: Store;
@@ -1984,7 +1991,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const frontDoor = rec.members.find((m) => isOrchestratorDuty(m.duty))?.name;
     return rec.members.map((m) => {
       const a = agents.find((r) => (r.member ?? r.name) === m.name);
-      return { name: m.name, ...(m.duty ? { duty: m.duty } : {}), ...(m.dutyAliases?.length ? { dutyAliases: m.dutyAliases } : {}), online: !!a && a.status !== "offline", ...(m.observer ? { observer: true } : {}), ...(m.name === frontDoor ? { frontDoor: true } : {}), ...(a?.toolFeatures?.length ? { toolFeatures: a.toolFeatures } : {}), ...(m.access ? { access: m.access } : {}) };
+      return { name: m.name, ...(m.duty ? { duty: m.duty } : {}), ...(m.dutyAliases?.length ? { dutyAliases: m.dutyAliases } : {}), online: !!a && a.status !== "offline", ...(m.observer ? { observer: true } : {}), ...(m.name === frontDoor ? { frontDoor: true } : {}), ...(a?.toolFeatures?.length ? { toolFeatures: a.toolFeatures } : {}), ...effectiveAccessEntry(m, rec.members) };
     });
   }
 
@@ -2800,7 +2807,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!orch || !self) return undefined;
     const roster = this.rosterEntries(team);
     // #200: the playbook may only name tool parameters this member's process declared at registration.
-    const playbook = renderTeamPlaybook({ team: team.team, channel: team.channel, self: { name: self.name, ...(self.duty ? { duty: self.duty } : {}), online: true, ...(self.observer ? { observer: true } : {}), ...(self.toolFeatures?.length ? { toolFeatures: self.toolFeatures } : {}) }, orchestrator: orch.name, roster });
+    // v4-24: `self` carries the effective access too (a write observer got the read-only text before).
+    const selfAccess = roster.find((entry) => entry.name === self.name)?.access;
+    const playbook = renderTeamPlaybook({ team: team.team, channel: team.channel, self: { name: self.name, ...(self.duty ? { duty: self.duty } : {}), online: true, ...(self.observer ? { observer: true } : {}), ...(self.toolFeatures?.length ? { toolFeatures: self.toolFeatures } : {}), ...(selfAccess ? { access: selfAccess } : {}) }, orchestrator: orch.name, roster });
     return {
       team: team.team,
       channel: team.channel,

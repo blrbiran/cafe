@@ -30,6 +30,6 @@ describe("playbook renders only declared tool capabilities (#200)", () => {
   it("keeps today's wording plus a self-check when the member declared nothing (older client)", () => {
     const text = renderTeamPlaybook({ ...base, self: { name: "orch", duty: "orchestrator", online: true } });
     expect(text).toContain("delegate: true");
-    expect(text).toMatch(/cafe_ask --help/);
+    expect(text).toMatch(/lists a delegate parameter/);
   });
 });

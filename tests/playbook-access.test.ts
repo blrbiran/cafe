@@ -1,0 +1,83 @@
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { TeamSpec, renderTeamPlaybook } from "@cafe/protocol";
+import { barista, identity, startDaemon } from "./helpers.ts";
+
+// v4-24 (#282): the playbook only asks a member for what it can do. A read-only headless member has
+// no shell (read, grep, find, ls and the cafe tools), so it is never told to run a command.
+const roster = [
+  { name: "orch", duty: "orchestrator", online: true, frontDoor: true, access: "read-only" as const },
+  { name: "dev", duty: "developer", online: true, access: "write" as const },
+  { name: "rev", duty: "reviewer", online: true, access: "read-only" as const },
+  { name: "mon", duty: "monitor", online: true, observer: true, access: "read-only" as const },
+];
+const play = (name: string, over: Record<string, unknown> = {}) =>
+  renderTeamPlaybook({ team: "lab", channel: "lab", self: { ...roster.find((m) => m.name === name)!, ...over }, orchestrator: "orch", roster });
+const COMMANDS = /git checkout|run its tests yourself|cafe channel threads|`cafe team status`|paste the command/;
+
+describe("playbook by access (v4-24)", () => {
+  it("a read-only member is told what it cannot do, and never asked to run a command", () => {
+    const text = play("rev");
+    expect(text).not.toMatch(COMMANDS);
+    expect(text).toMatch(/You are read-only here: you can read files but cannot run commands/);
+    expect(text).toMatch(/quote what you read \(file and line\)/);
+  });
+
+  it("a writing member keeps the r48 test and review lines", () => {
+    const text = play("dev");
+    expect(text).toMatch(/run its tests yourself/);
+    expect(text).toMatch(/paste the command and the last lines of its raw output/);
+    expect(text).toMatch(/command you ran and its raw output/);
+  });
+
+  it("a read-only observer reads its digest instead of running cafe commands; a writer keeps them", () => {
+    expect(play("mon")).not.toMatch(COMMANDS);
+    expect(play("mon")).toMatch(/the digest is your view of the channel/);
+    expect(play("mon", { access: "write" })).toMatch(/cafe channel threads lab --full/);
+  });
+
+  it("the front door sees who cannot run commands and assigns command work elsewhere", () => {
+    const text = play("orch");
+    expect(text).toMatch(/rev\/reviewer \(read-only\)/);
+    expect(text).not.toMatch(/dev\/developer \(read-only\)/);
+    expect(text).toMatch(/Assign anything that needs a command .* members marked \(read-only\) cannot/);
+    expect(text).not.toMatch(/`cafe team status`/);
+  });
+
+  it("a member without access on its entry (a terminal) keeps today's text", () => {
+    const text = renderTeamPlaybook({ team: "lab", channel: "lab", self: { name: "t", duty: "developer", online: true }, orchestrator: "orch", roster });
+    expect(text).toMatch(/run its tests yourself/);
+    expect(text).toMatch(/`cafe team status`/);
+  });
+});
+
+describe("registration playbook carries the member's access (v4-24)", () => {
+  const cleanup: Array<() => Promise<void> | void> = [];
+  afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
+
+  it("a write observer gets the ledger line at registration; a working member with its own directory can run commands", async () => {
+    const d = await startDaemon("pb24", { mode: "root" });
+    cleanup.push(d.stop);
+    for (const dir of ["dev", "ledger"]) mkdirSync(join(d.home, dir), { recursive: true });
+    d.daemon.publishRoster(d.home, TeamSpec.parse({
+      name: "shop", channel: "shop",
+      members: [
+        { name: "orch", duty: "orchestrator", channels: ["shop"] },
+        { name: "dev", duty: "developer", dir: "dev", channels: ["shop"] },
+        { name: "mon", duty: "monitor", observer: true, dir: "ledger", access: "write", channels: ["shop"] },
+      ],
+    }));
+    const enter = async (name: string, duty: string) => {
+      const b = await barista(d.addr, identity(name, { team: "shop", teamChannel: "shop", member: name, duty, channels: ["shop"] }));
+      cleanup.push(() => b.client.close());
+      return b.client.teamContext!;
+    };
+    const mon = await enter("mon", "monitor");
+    expect(mon.playbook).toMatch(/issue ledger/);
+    const dev = await enter("dev", "developer");
+    expect(dev.playbook).toMatch(/run its tests yourself/);
+    expect(dev.roster.find((m) => m.name === "dev")?.access).toBe("write");
+    expect(dev.roster.find((m) => m.name === "orch")?.access).toBe("read-only");
+  });
+});

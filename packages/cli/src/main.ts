@@ -7,7 +7,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Command, CommanderError } from "commander";
-import { isOrchestratorDuty, onlineVersions, orderReplyView, renderTeamPlaybook, SUBTHREAD_REPLY_CHARS, subthreadReplyNote, type AgentRecord, type DaemonRecord, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { isOrchestratorDuty, memberAccess, onlineVersions, orderReplyView, renderTeamPlaybook, SUBTHREAD_REPLY_CHARS, subthreadReplyNote, type AgentRecord, type DaemonRecord, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { assertDaemonAddress, cafeHome, CONFIG_KEYS, configApplyMode, configKeyPath, isConfigKey, configInitialized, homeId, defaultExtensionPath, diffConfig, discoverRoots, formatRoutingStats, listRouterModels, loadConfig, runDaemon, saveConfig, setConfigValue, type RoutingStats } from "@cafe/daemon";
 import { fingerprintOf, generateHostKeyPair, hostIdFromCertificate, issuedBy, issueLeaf, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, sanList } from "../../daemon/src/tls/certs.ts";
@@ -2391,12 +2391,19 @@ team
     const all = await api<any[]>("/api/teams");
     const local = (await api<{ host: string }>("/api/health")).host;
     const t = all.find((x) => x.team === spec.name && x.host === local) ?? all.find((x) => x.team === spec.name);
+    // v4-24: access is judged from this roster on disk (the file the daemon launches from).
+    const accessOf = (name: string) => {
+      const local = spec.members.find((m) => m.name === name);
+      const access = local ? memberAccess(local, spec.members).access : undefined;
+      return access === "read-only" || access === "write" ? { access } : {};
+    };
     const roster = (t?.roster ?? spec.members).map((m: any) => ({
       name: m.name,
       ...(m.duty ? { duty: m.duty } : {}),
       ...(m.dutyAliases?.length ? { dutyAliases: m.dutyAliases } : {}),
       online: m.status ? m.status !== "offline" : false,
       ...(m.observer ? { observer: true } : {}),
+      ...accessOf(m.name),
     }));
     const orch = roster.find((m: any) => isOrchestratorDuty(m.duty));
     if (!orch) throw new Error(`team ${spec.name} has no orchestrator`);
@@ -2404,7 +2411,7 @@ team
     const text = renderTeamPlaybook({
       team: spec.name!,
       channel: spec.channel!,
-      self: { name: self.name, ...(self.duty ? { duty: self.duty } : {}), online: true, ...(selfEntry?.observer ? { observer: true } : {}) },
+      self: { name: self.name, ...(self.duty ? { duty: self.duty } : {}), online: true, ...(selfEntry?.observer ? { observer: true } : {}), ...accessOf(self.name) },
       orchestrator: orch.name,
       roster,
     });
