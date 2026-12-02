@@ -2245,6 +2245,9 @@ team
     if (o.all) return out(published.map(heading).join("\n") || "(no published teams)", published);
 
     let t: typeof all[number];
+    // #127: members whose `.cafe` access was dropped because they run in a terminal (TUI). Known when
+    // the roster file is read here (--dir or the current directory), so status can say it per member.
+    let ignoredAccess: string[] = [];
     if (name) {
       const matches = published.filter((entry) => entry.team === name && (!o.host || entry.host === o.host) && (!o.channel || entry.channel === o.channel));
       if (!matches.length) {
@@ -2258,7 +2261,9 @@ team
       t = matches[0];
     } else {
       const rosterPath = o.teamDir ?? o.dir;
-      const spec = rosterPath ? rosterAt(rosterPath).team : rosterAtFromCwd(process.cwd()).team;
+      const found = rosterPath ? rosterAt(rosterPath) : rosterAtFromCwd(process.cwd());
+      const spec = found.team;
+      ignoredAccess = found.ignored;
       const local = (await api<{ host: string }>("/api/health")).host;
       const matchingRoster = all.filter((entry) => entry.team === spec.name && entry.channel === spec.channel);
       t = matchingRoster.find((entry) => entry.host === local) ?? matchingRoster[0];
@@ -2276,6 +2281,7 @@ team
       ...(m.registeredAt ? { registeredAt: m.registeredAt } : {}),
       ...(m.processStartedAt ? { processStartedAt: m.processStartedAt } : {}),
       ...(m.agent ? { agent: m.agent } : {}),
+      ...(m.mode === "tui" && ignoredAccess.includes(m.name) ? { accessIgnored: true } : {}),
     }));
     // #200: show when each member's process registered, so a terminal started before the last
     // extension/CLI change is visible instead of guessed from behaviour. A member that started
@@ -2286,7 +2292,7 @@ team
     const extFresh = extensionFreshness(defaultExtensionPath());
     const started = (r: any) => (r.processStartedAt ? ` started ${time(r.processStartedAt)}` : r.registeredAt ? ` connected ${time(r.registeredAt)}` : "");
     const staleNote = (r: any) => memberFreshnessNote(r, extFresh?.missing ? undefined : extFresh?.mtime);
-    const lines = rows.map((r: any) => `${r.status.padEnd(8)} ${r.member.padEnd(16)} ${r.duty.padEnd(14)} ${r.mode.padEnd(8)} ${r.address}${r.mode === "tui" ? " (permissions managed by terminal)" : ""}${r.observer ? " (observer)" : ""}${r.currentThread ? `  thread ${r.currentThread}` : ""}${r.status !== "offline" ? started(r) : ""}${staleNote(r)}`);
+    const lines = rows.map((r: any) => `${r.status.padEnd(8)} ${r.member.padEnd(16)} ${r.duty.padEnd(14)} ${r.mode.padEnd(8)} ${r.address}${r.mode === "tui" ? (r.accessIgnored ? " (access in .cafe not enforced: this terminal's own permissions apply)" : " (permissions managed by terminal)") : ""}${r.observer ? " (observer)" : ""}${r.currentThread ? `  thread ${r.currentThread}` : ""}${r.status !== "offline" ? started(r) : ""}${staleNote(r)}`);
     out(
       [
         heading(t),

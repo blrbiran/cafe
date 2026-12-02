@@ -82,6 +82,10 @@ describe("team setup guidance", () => {
     expect(named.stdout).toMatch(/status-team.*0\/1 online/);
     expect(named.stdout).toContain("orch");
     expect(named.stdout).toContain("permissions managed by terminal");
+    // #127: read from the roster file, status says the declared access is not enforced for a TUI member.
+    const byDir = await cafeAsync(d.home, d.addr, "team", "status", "--dir", roster);
+    expect(byDir.status, byDir.stderr).toBe(0);
+    expect(byDir.stdout).toContain("access in .cafe not enforced");
     const all = await cafeAsync(d.home, d.addr, "team", "status", "--all");
     expect(all.status, all.stderr).toBe(0);
     expect(all.stdout).toMatch(/status-team.*0\/1 online/);
