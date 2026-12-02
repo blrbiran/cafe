@@ -11,7 +11,7 @@ export function isOrchestratorDuty(duty: string | undefined): boolean {
 }
 
 /** The roster fields that decide a member's access (v4-24). */
-export interface AccessMember { name: string; mode?: "headless" | "tui"; dir?: string; duty?: string; observer?: boolean; access?: "read-only" | "write" }
+export interface AccessMember { name: string; mode?: "headless" | "tui"; dir?: string; duty?: string; observer?: boolean; access?: "read-only" | "write"; gitTree?: boolean }
 export type MemberAccess =
   | { access: "host-managed"; why: "terminal" }
   | { access: "read-only" | "write"; why: "explicit" }
@@ -20,7 +20,7 @@ export type MemberAccess =
   | { access: "write"; why: "own-directory" };
 
 /** A roster-relative directory as path segments, resolved lexically against a deep virtual root. */
-function rosterDirSegments(dir: string | undefined): string[] {
+export function rosterDirSegments(dir: string | undefined): string[] {
   const out = ["\0r0", "\0r1", "\0r2", "\0r3", "\0r4", "\0r5", "\0r6", "\0r7"];
   for (const part of (dir ?? ".").split(/[\\/]+/)) {
     if (!part || part === ".") continue;
@@ -34,6 +34,20 @@ function rosterDirsOverlap(a: string | undefined, b: string | undefined): boolea
   const n = Math.min(x.length, y.length);
   for (let i = 0; i < n; i++) if (x[i] !== y[i]) return false;
   return true;
+}
+/** The normalised roster root (`.`, `sub/..`). */
+export function isRosterRoot(dir: string | undefined): boolean {
+  const x = rosterDirSegments(dir);
+  return x.length === 8 && x[7] === "\0r7";
+}
+/**
+ * v4-27 (#288): two overlapping members are separate when their normalised dirs differ and the deeper
+ * one is its own git tree (`gitTree`, computed from the disk where the roster file is parsed).
+ */
+function separateTrees(a: AccessMember, b: AccessMember): boolean {
+  const [x, y] = [rosterDirSegments(a.dir), rosterDirSegments(b.dir)];
+  if (x.length === y.length) return false;
+  return !!(x.length > y.length ? a : b).gitTree;
 }
 /** A working member: headless, no explicit access, not the front door, not an observer. */
 function defaultWorker(m: AccessMember): boolean {
@@ -54,7 +68,7 @@ export function memberAccess(member: AccessMember, roster: readonly AccessMember
   if (isOrchestratorDuty(member.duty)) return { access: "read-only", why: "front-door" };
   const other = roster.find((o) => o.name !== member.name &&
     ((o.mode ?? "headless") === "tui" || o.access === "write" || defaultWorker(o)) &&
-    rosterDirsOverlap(member.dir, o.dir));
+    rosterDirsOverlap(member.dir, o.dir) && !separateTrees(member, o));
   return other ? { access: "read-only", why: "shared", with: other.name } : { access: "write", why: "own-directory" };
 }
 export const HEARTBEAT_INTERVAL_MS = 30_000;
@@ -114,6 +128,8 @@ export const TeamMember = z.object({
   agent: z.string().optional(),
   bin: z.string().optional(),
   access: z.enum(["read-only", "write"]).optional(),
+  /** v4-27: computed when the roster file is parsed (own dir has `.git`); a hand-written value is replaced. */
+  gitTree: z.literal(true).optional(),
 });
 export type TeamMember = z.infer<typeof TeamMember>;
 
