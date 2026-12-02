@@ -71,9 +71,14 @@ describe("read-only runtime probe", () => {
     try {
       cafe(pi as never);
       for (const handler of handlers.get("session_start") ?? []) await handler({}, { cwd: "/definitely/not/a/cafe/dir" });
-      expect(JSON.parse(readFileSync(out, "utf8"))).toEqual({
+      const doc = JSON.parse(readFileSync(out, "utf8"));
+      const { cafeToolParams, ...rest } = doc;
+      expect(rest).toEqual({
         protocol: 1, agent: "pi", tools: ["cafe_ask", "read"], all: ["cafe_ask", "read"],
       });
+      // #284: each cafe tool's parameter names ride along; no toolProblem when they are known.
+      expect(cafeToolParams.cafe_ask).toContain("body");
+      expect(cafeToolParams.cafe_agents).toEqual([]);
     } finally {
       delete process.env.CAFE_PROBE;
       delete process.env.CAFE_PROBE_OUT;

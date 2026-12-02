@@ -78,7 +78,7 @@ describe("a member whose cafe tools failed their self-check is visible (#284)", 
     const check = toolProblemCheck(agents);
     expect(check).toMatchObject({ name: "tools", level: "warn" });
     expect(check!.detail).toContain("mon");
-    expect(check!.detail).toContain("cafe tools unusable on this runtime");
+    expect(check!.detail).toContain("cafe tools cannot check their arguments here");
     expect(check!.detail).not.toContain("orch");
     expect(toolProblemCheck(agents.filter((a) => !a.toolProblem))).toBeUndefined();
   }, 20_000);
