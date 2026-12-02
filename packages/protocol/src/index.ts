@@ -1041,6 +1041,20 @@ export const ThreadMeta = z.object({
   orderHost: z.string().optional(),
   /** Latest parent Order with a persisted result report; used to project task state. */
   reportedOrderId: z.string().optional(),
+  /**
+   * #292: the latest result report (`order.reported`), kept apart from `replies` (progress and
+   * answers): a front door's real conclusion is the report, not its last interim reply. `orderId`
+   * names the Order it reports on; list views clip `text` and set `truncated` with the full `length`.
+   */
+  finalReport: z.object({
+    orderId: z.string(),
+    agentId: z.string(),
+    address: z.string().optional(),
+    text: z.string(),
+    at: z.number(),
+    truncated: z.boolean().optional(),
+    length: z.number().optional(),
+  }).optional(),
   /** #237: when the latest Order's last final reply was written; a reply after all child work counts as a report. */
   finalReplyAt: z.number().optional(),
   /** Derived task lifecycle, kept separate from this Thread's Order status. */

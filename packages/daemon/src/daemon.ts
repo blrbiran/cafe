@@ -343,6 +343,9 @@ function effectiveAccessEntry(member: AccessMember, roster: readonly AccessMembe
   return access === "host-managed" ? {} : { access };
 }
 
+/** #292: how much of a result report the Thread row keeps (the journal has all of it). */
+const REPORT_META_CHARS = 4000;
+
 export class Daemon extends EventEmitter<DaemonEvents> {
   readonly config: CafeConfig;
   readonly store: Store;
@@ -1767,7 +1770,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         const latest = this.fullLatestReply(m);
         if (!latest) return summary;
         const { repliesTruncated: _clipped, repliesOmitted: _omitted, ...rest } = summary;
-        return { ...rest, replies: [latest], repliesFull: true };
+        // #292: with --full the conclusion is not clipped to a list preview either.
+        return { ...rest, replies: [latest], repliesFull: true, ...(m.finalReport ? { finalReport: m.finalReport } : {}) };
       }),
       hasMore: !!last,
       ...(last ? { nextCursor: `${last.lastActivityAt ?? last.createdAt}:${last.threadId}` } : {}),
@@ -6256,9 +6260,18 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         meta.status = ev.status;
         meta.closedAt = env.at;
         break;
-      case "order.reported":
+      case "order.reported": {
         meta.reportedOrderId = env.orderId;
+        // #292: the conclusion itself, not only the fact that one exists. Bounded in the row; the
+        // whole text stays in the journal (`cafe thread`, `--order`).
+        const text = ev.text.length > REPORT_META_CHARS ? ev.text.slice(0, REPORT_META_CHARS) : ev.text;
+        meta.finalReport = {
+          orderId: env.orderId, agentId: ev.agentId, at: env.at, text,
+          ...(this.registry.get(ev.agentId)?.address ? { address: this.registry.get(ev.agentId)!.address } : {}),
+          ...(text.length < ev.text.length ? { truncated: true, length: ev.text.length } : {}),
+        };
         break;
+      }
     }
     return meta;
   }
@@ -8231,6 +8244,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         const reason = String(d.reason ?? "");
         return { ...d, reason: reason.length > 160 ? `${reason.slice(0, 159)}…` : reason };
       }),
+      // #292: the list keeps the conclusion visible, clipped like a reply but with its full length.
+      ...(meta.finalReport ? { finalReport: meta.finalReport.text.length > 600
+        ? { ...meta.finalReport, text: `${meta.finalReport.text.slice(0, 599)}…`, truncated: true, length: meta.finalReport.length ?? meta.finalReport.text.length }
+        : meta.finalReport } : {}),
     };
   }
 
