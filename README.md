@@ -188,6 +188,10 @@ invalid copies are reported with their parse locations. Explicit `--dir` or
 `--team-dir` remains strict and uses only that directory. `cafe doctor` warns
 when it uses a readable parent roster. Use `agent: pi|omp|codex|claude` for the host program.
 Existing `bin: pi` and `bin: omp` entries are supported.
+If a member's cafe tools cannot take their own parameters on its runtime (the
+extension checks this when it loads), `cafe team status` marks the member
+"cafe tools unusable on this runtime" and `cafe doctor` warns (`tools`) with the
+next step, instead of showing an ordinary idle member.
 
 For a TUI member, follow the launch command printed by `cafe team start`.
 Install the integration first with `cafe extension install` for pi/omp or

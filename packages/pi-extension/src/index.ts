@@ -9,7 +9,7 @@ import { Type } from "typebox";
 import { compactHistoryText, DEFAULT_PORT, describeRosterChange, orderReplyView, type AgentRecord, type Attachment, type ChannelDigest, type Order, type ThreadEnvelope } from "@cafe/protocol";
 import { loadAgentIdentity, loadTeamMember, managedAgentResumeStore, readCafeFile } from "@cafe/protocol/cafe-file";
 import { discoverRoster } from "./roster.ts";
-import { strictTool } from "./params.ts";
+import { objectParams, paramKeys, strictTool, strictToolProblem } from "./params.ts";
 import { CafeClient, keepAlive, type OrderHandle } from "@cafe/protocol/client";
 
 const STATUS_KEY = "cafe";
@@ -312,6 +312,15 @@ export default function cafe(pi: ExtensionAPI) {
   let role: "barista" | "customer" = "customer";
   /** Why cafe is unavailable in this session (bad .cafe, unreachable daemon); cleared on startup. */
   let startupError: string | undefined;
+  /** #284: every cafe tool as registered, for the load-time self-check reported at registration. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- each tool has its own params type
+  const cafeTools: any[] = [];
+  const strictCafeTool: typeof strictTool = (def) => {
+    const tool = strictTool(def);
+    cafeTools.push(tool);
+    return tool;
+  };
+  const toolProblem = () => strictToolProblem(cafeTools);
   /** Received Orders waiting their turn; acked and heartbeating from arrival. */
   const queue: Array<{ handle: OrderHandle; stopHeartbeat: () => void }> = [];
   let current: Working | undefined;
@@ -740,6 +749,9 @@ export default function cafe(pi: ExtensionAPI) {
           agent: isOmp() ? "omp" : "pi",
           tools: [...tools].sort(),
           all: [...new Set(all)].sort(),
+          // #284: what the cafe tools know about their own parameters on this runtime.
+          ...((p) => (p ? { toolProblem: p } : {}))(toolProblem()),
+          cafeToolParams: Object.fromEntries(cafeTools.map((t) => [t.name, paramKeys(t.parameters) ?? null])),
         }), { mode: 0o600 });
         renameSync(tmp, out);
       } catch (err) {
@@ -834,6 +846,9 @@ export default function cafe(pi: ExtensionAPI) {
           // #200: declare what this process's cafe_ask actually supports. A member whose extension is
           // older than the playbook then gets playbook text it can execute, not an "unknown flag" trap.
           toolFeatures: PI_TOOL_FEATURES,
+          // #284: a runtime on which the cafe tools cannot learn their parameter names says so here,
+          // so `cafe doctor` / `cafe team status` show it instead of an ordinary idle member.
+          ...((p) => (p ? { toolProblem: p.slice(0, 500) } : {}))(toolProblem()),
         });
         client = c;
         // A capability downgrade at registration (team/channel/observer) must be visible, not logged.
@@ -1100,12 +1115,12 @@ export default function cafe(pi: ExtensionAPI) {
     return client;
   };
 
-  pi.registerTool(strictTool({
+  pi.registerTool(strictCafeTool({
     name: "cafe_agents",
     label: "cafe agents",
     description: "List agents registered on the cafe network (address, role, status, description, scope).",
     promptSnippet: "List agents on the cafe network",
-    parameters: Type.Object({}),
+    parameters: objectParams({}),
     async execute() {
       registry = await requireClient().agents();
       const lines = registry.map(
@@ -1115,14 +1130,14 @@ export default function cafe(pi: ExtensionAPI) {
     },
   }));
 
-  pi.registerTool(strictTool({
+  pi.registerTool(strictCafeTool({
     name: "cafe_ask",
     label: "cafe ask",
     description:
       "Send an Order (question or task) to other agents on the cafe network. The daemon routes it to the right agent(s) unless `to` names an address (name, name@host or name#n@host). Pass threadId to continue a previous conversation with whoever answered in that thread. Non-blocking by default: replies arrive later as cafe-reply messages. Set wait=true to block until the Order closes and get all replies.",
     promptSnippet: "Ask other agents on the cafe network",
     promptGuidelines: ["Use cafe_ask when another agent on the cafe network is likely to know the answer or own the code in question."],
-    parameters: Type.Object({
+    parameters: objectParams({
       body: Type.String({ description: "The question or task, self-contained." }),
       to: Type.Optional(Type.String({ description: "Explicit address; omit to let the router decide." })),
       threadId: Type.Optional(Type.String({ description: "Continue a previous conversation (thread) with whoever answered in it. Do not combine with escalate." })),
@@ -1233,11 +1248,11 @@ export default function cafe(pi: ExtensionAPI) {
     },
   }));
 
-  pi.registerTool(strictTool({
+  pi.registerTool(strictCafeTool({
     name: "cafe_result",
     label: "cafe result",
     description: "Read the whole result of an Order you asked (every final reply, result report and decline). Cafe messages in your context keep only the start and end of long answers and name this tool when text was left out.",
-    parameters: Type.Object({
+    parameters: objectParams({
       threadId: Type.String(),
       orderId: Type.Optional(Type.String({ description: "The exact Order; defaults to the latest Order you asked in this Thread." })),
     }),
@@ -1256,11 +1271,11 @@ export default function cafe(pi: ExtensionAPI) {
     },
   }));
 
-  pi.registerTool(strictTool({
+  pi.registerTool(strictCafeTool({
     name: "cafe_reply",
     label: "cafe reply",
     description: "Send interim progress for the active Cafe Order. Use finalResult to submit the active Order's final result (a person or an Agent asked it). Provide both reportThreadId and reportOrderId to report to whoever asked after their Order closed.",
-    parameters: Type.Object({
+    parameters: objectParams({
       text: Type.String(),
       finalResult: Type.Optional(Type.Boolean({ description: "Submit the final result for the Order this Agent is handling (or, after a delegated task finished, report it to whoever asked)." })),
       reportThreadId: Type.Optional(Type.String({ description: "Original Thread for a result report." })),
@@ -1349,12 +1364,12 @@ export default function cafe(pi: ExtensionAPI) {
     },
   }));
 
-  pi.registerTool(strictTool({
+  pi.registerTool(strictCafeTool({
     name: "cafe_decline",
     label: "cafe decline",
     description: "Decline the cafe Order you are currently working on because it is not your responsibility. The router may try another agent.",
     promptGuidelines: ["Use cafe_decline when a cafe-order message is outside your scope instead of guessing an answer."],
-    parameters: Type.Object({ reason: Type.String() }),
+    parameters: objectParams({ reason: Type.String() }),
     async execute(_id, params) {
       if (!current) throw new Error("no cafe Order in progress");
       current.declined = true;

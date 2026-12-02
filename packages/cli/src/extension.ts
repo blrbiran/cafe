@@ -58,6 +58,14 @@ export function loadsExtension(a: { role?: string; agent?: string; status?: stri
  * #268: the `cafe team status` note for one member. Judged by the process start only; registeredAt
  * (moved by every reconnect) is never compared with the extension. No process start = unknown.
  */
+/**
+ * #284: what a person reads when a member's cafe tools could not learn their parameter names on its
+ * runtime. The tools still work, but a misspelled argument (e.g. parent_order_id) is no longer caught.
+ */
+export function toolProblemNote(problem: string): string {
+  return `cafe tools cannot check their arguments here (${problem}); a misspelled argument may go unnoticed. Next: update cafe (cafe extension install) and restart this member`;
+}
+
 export function memberFreshnessNote(m: { status?: string; mode?: string; agent?: string; processStartedAt?: number; registeredAt?: number }, extensionMtime: number | undefined): string {
   if (m.status === "offline" || !extensionMtime || (m.agent && m.agent !== "pi" && m.agent !== "omp")) return "";
   const hint = m.mode === "headless" ? "the daemon respawn loads it" : "restart this terminal";

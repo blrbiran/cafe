@@ -167,6 +167,18 @@ export function expectedReadonlyTools(agent: ReadonlyAgent): string[] {
   return READONLY_RUNTIMES[agent].tools.split(",");
 }
 
+/** #284: the probe's per-tool parameter names, kept only in the expected shape and size. */
+function probeToolParams(raw: unknown): Record<string, string[] | null> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: Record<string, string[] | null> = {};
+  for (const [name, keys] of Object.entries(raw).slice(0, 32)) {
+    if (!/^[a-z_][a-z0-9_]{0,63}$/i.test(name)) continue;
+    if (keys === null) out[name] = null;
+    else if (Array.isArray(keys) && keys.every((k) => typeof k === "string" && k.length <= 64)) out[name] = keys.slice(0, 64);
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
 export interface ProbeResult {
   supported: boolean;
   binaryHash: string;
@@ -178,6 +190,10 @@ export interface ProbeResult {
   code?: ProbeCode;
   protocol?: number;
   tools?: string[];
+  /** #284: the extension's load-time self-check, when it found cafe tools that cannot take their parameters. */
+  toolProblem?: string;
+  /** #284: each cafe tool's parameter names as the extension knows them on this runtime (null = unknown). */
+  cafeToolParams?: Record<string, string[] | null>;
   fromCache?: boolean;
 }
 
@@ -395,7 +411,7 @@ export async function probeReadonlyRuntime(binary: string, agent: ReadonlyAgent,
     timeout: deadlineMs + 2000,
   });
   try { rmSync(out, { force: true }); } catch { /* best effort */ }
-  let outcome: { supported?: boolean; code?: ProbeCode; reason?: string; protocol?: number; tools?: string[] };
+  let outcome: { supported?: boolean; code?: ProbeCode; reason?: string; protocol?: number; tools?: string[]; toolProblem?: string; cafeToolParams?: Record<string, string[] | null> };
   try { outcome = JSON.parse(result.stdout.trim().split(/\n/).pop()!); }
   catch {
     outcome = {
@@ -413,6 +429,8 @@ export async function probeReadonlyRuntime(binary: string, agent: ReadonlyAgent,
     ...(outcome.reason ? { reason: outcome.reason } : {}),
     ...(outcome.protocol ? { protocol: outcome.protocol } : {}),
     ...(outcome.tools ? { tools: outcome.tools } : {}),
+    ...(typeof outcome.toolProblem === "string" ? { toolProblem: outcome.toolProblem.slice(0, 500) } : {}),
+    ...((p) => (p ? { cafeToolParams: p } : {}))(probeToolParams(outcome.cafeToolParams)),
   };
   // #230: an untested MAJOR is fail-closed (a different major may ship a write tool the probe
   // cannot see); a compatible MAJOR that passed isolation is accepted. The probe result is the

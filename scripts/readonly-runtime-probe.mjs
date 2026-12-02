@@ -76,6 +76,7 @@ try {
 let stdout = "";
 let stderr = "";
 let done = false;
+const extras = {};
 let timer;
 let poll;
 child.stdout.on("data", (chunk) => { stdout = (stdout + chunk).toString("utf8").slice(-65_536); });
@@ -104,6 +105,11 @@ poll = setInterval(() => {
   if (raw.length > 1_048_576) return finish({ supported: false, code: "probe_protocol_error", reason: "probe document is too large" });
   let payload;
   try { payload = JSON.parse(raw); } catch (error) { return finish({ supported: false, code: "probe_protocol_error", reason: `probe document is not JSON: ${error.message}` }); }
+  // #284: what the cafe tools know about their own parameters rides along on every result.
+  if (payload && typeof payload === "object") {
+    if (typeof payload.toolProblem === "string") extras.toolProblem = payload.toolProblem.slice(0, 500);
+    if (payload.cafeToolParams && typeof payload.cafeToolParams === "object") extras.cafeToolParams = payload.cafeToolParams;
+  }
   if (!payload || payload.protocol !== 1) return finish({ supported: false, code: "probe_protocol_error", reason: "probe protocol is not 1" });
   if (payload.agent !== agent) return finish({ supported: false, code: "probe_protocol_error", reason: `probe reported ${payload.agent}, expected ${agent}` });
   if (!Array.isArray(payload.tools) || !payload.tools.every((name) => typeof name === "string")) {
@@ -133,7 +139,7 @@ function finish(payload) {
   if (payload.supported && binaryHash !== startHash) {
     payload = { supported: false, code: "probe_protocol_error", reason: "runtime binary changed during the probe" };
   }
-  const result = { ...payload, binaryHash };
+  const result = { ...payload, ...extras, binaryHash };
   process.stdout.write(`${JSON.stringify(result)}\n`);
   try { rmSync(work, { recursive: true, force: true }); } catch { /* best effort */ }
   // A reusable CAFE_PROBE_HOME is intentionally kept: it is Cafe-owned and credential-free, and

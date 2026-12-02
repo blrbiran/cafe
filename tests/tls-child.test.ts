@@ -6,7 +6,7 @@ import type { ThreadEnvelope } from "@cafe/protocol";
 import { Peer, RpcError } from "@cafe/protocol/peer";
 import { CafeClient, type OrderHandle } from "@cafe/protocol/client";
 import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
-import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
 import { enrollTestChild } from "./tls-helpers.ts";
 
 /**
@@ -30,7 +30,12 @@ describe("a TLS child daemon reaches a TLS Root", () => {
     cleanup.push(root.stop);
     // Enrollment installs the Root's CA plus this child's identity certificate and pinned Root ID.
     const enrolled = await enrollTestChild(root, root.daemon.hostId, childHome, "tlschild");
+    // r51: the child owns these Orders, so its no-ack timer decides them. The durable receipt below is
+    // a three-hop check (worker → Root → child) with one simulated temporary failure and a retry; at
+    // load 70–80 that did not fit the 300 ms FAST ack window ("no ack", 3 of 36 parallel runs).
+    // Production waits 30 s; give the child a window the receipt can always meet.
     const child = await startDaemon("tlschild", {
+      timing: { ...FAST, ackTimeoutMs: 10_000 },
       home: childHome,
       config: { root: `127.0.0.1:${root.server.tlsPort}`, security: { mode: "tls", tls: { port: 0, caFingerprint: enrolled.caFingerprint, rootHostId: enrolled.rootHostId } } },
     });
@@ -128,7 +133,10 @@ describe("a TLS child daemon reaches a TLS Root", () => {
     try {
       const queued = await c.ask({ body: "check the receipt", to: "receipt-worker", deadlineMs: 3000 });
       const result = await untilClosed(c, queued.threadId, queued.orderId);
-      expect(result.filter(({ event }) => event.type === "order.delivered")).toHaveLength(1);
+      // r51: one full-suite run at load ~55 saw no delivery here (not reproduced in 18 parallel runs);
+      // if it recurs, the message says how the Order closed instead of a bare length mismatch.
+      const why = JSON.stringify({ types: result.map(({ event }) => event.type), closed: result.find(({ event }) => event.type === "order.closed")?.event, failed: result.find(({ event }) => event.type === "order.failed")?.event, statusChecks });
+      expect(result.filter(({ event }) => event.type === "order.delivered"), why).toHaveLength(1);
       expect(result.find(({ event }) => event.type === "order.final-accepted")?.event).toMatchObject({ text: "receipt checkpoint recovered" });
       expect(executions).toBe(1);
     } finally {

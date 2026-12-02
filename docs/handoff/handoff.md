@@ -187,10 +187,72 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **The playbook only asks a member for what it can do (round 50, v4-24).** Roster entries carry the effective access (none for TUI); a read-only member/observer is never told to run a shell command; the front door sees `(read-only)` markers and assigns command work elsewhere. The registration playbook and `cafe team context` pass `self.access`.
 - **A directory named `.cafe` is never a roster (round 50, #283).** Roster discovery only reads regular files; `~/.cafe` is the data home.
 - **Tests assert by cause, not by wall-clock upper bounds (round 50, #265).** Prove "closed by the reply/grace/cap" with a reason, a state or a gated target; a lower bound (`>=`) is fine. A test file that spawns a process goes in `PROCESS_TESTS`. No load-based worker cap (owner, r50).
+- **Tool parameter names come from the shape cafe wrote (round 51, #284).** Build every cafe tool's schema with `objectParams(shape)` and wrap it with `strictTool` (a test asserts every registered tool is wrapped). Never read names back from the runtime's schema: omp maps `typebox` to its own implementation, whose `Type.Object()` is a function object with no `properties`. Names unknown → refuse nothing (the runtime validates); never print "Known parameters: none" and refuse. `additionalProperties: false` only on a plain `type: "object"` schema. A load-time self-check sends `toolProblem` at registration ("names unknown" only — the tools still work); `cafe doctor` (`tools`) and `cafe team status` show it. The real-runtime release check asserts `cafeToolParams` on the installed pi and omp.
 
 ## 5. Waiting on the user (start the next session here)
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
+
+### 2026-12-02 — Dogfooding round 51: cafe tools work on omp (#284), live run of default-write members, tls-child race
+
+- **Resume / state at hand-off.** Work on `fix/dogfooding-r51`, merged into `main` and pushed (owner
+  authorized this round's push in advance; this handoff commit may follow on `main`). Check with
+  `git status --short --branch` and `git rev-list --left-right --count main...origin/main`. The live
+  Root runs this code (daemon restarted; Web unchanged this round); `cafe doctor` "all checks passed".
+  teamlab members are **stopped**. teamlab roster changed (committed in that repo): dev and rev have no
+  `access` (default write, v4-24), mon runs on omp (`bin: omp`, explicit `access: write`). Local branch
+  `fix/dogfooding-r50` deleted (merged; it had no remote copy).
+- **Owner decisions this round (2026-12-02).** r50 review items: all accepted (#282 narrowing of r48
+  option b; pi/omp writers run as the user; README states it). #284 criterion 4: the agent's proposal
+  (extension self-checks at load, reports `toolProblem` at registration, doctor/team status show it).
+  Paid live run: approved, with mon switched to omp to verify #284. #39/#73 unchanged (延后).
+- **Ledger analysis (tester's ledger, last reviewed at `307a267`, before the r50 merge).** Open: #265,
+  #282, #283 — all fixed in r50 (the tester had not seen r50). #284 (new, P1) — confirmed locally on
+  omp **19.0.1** too, without a model call: omp maps the module `typebox` to its own implementation;
+  `Type.Object()` returns a **function object** (`(y) => o(y)` with ir/run/$) with no `properties`, so
+  `strictTool` refused every real key. cafe_ask/cafe_reply/cafe_result/cafe_decline were unusable on omp.
+- **What changed (code).**
+  - #284: `objectParams(shape)` records the names cafe wrote (WeakMap by schema; accepts a function
+    schema); `paramKeys()`; an unknown name list refuses nothing; `additionalProperties` only on a plain
+    object schema; `strictToolProblem()` self-check → `toolProblem` on `AgentIdentity` → `/api/teams`,
+    `cafe team status` note, `cafe doctor` `tools` warning ("cafe tools cannot check their arguments
+    here … a misspelled argument may go unnoticed"). The probe document/script/`ProbeResult` carry
+    `toolProblem` and `cafeToolParams` (supervisor keeps them only in the expected shape/size; the
+    verdict is untouched). The real OMP release case now loads the bundled extension a second time
+    without the allowlist and asserts `cafe_ask` knows `body`. README/README_zh document the check.
+  - tls-child flake (cause captured, not guessed): `order.failed "no ack"` — a durable worker confirms
+    its receipt worker → Root → child before acking; with one simulated status failure and a retry it
+    missed the 300 ms FAST ack window at load 70–80 (3/36 parallel runs). The child (the Order owner)
+    gets a 10 s ack window in that test; 48/48 parallel runs green at load ~81; the assertion names how
+    the Order closed.
+- **Review.** Independent code review: no high. Mediums folded in — the note overstated the failure
+  (the tools still work when names are unknown; only #200's misspelling guard is lost), the self-check
+  now means only "names unknown", a test asserts every cafe tool is wrapped, a mocked-typebox test runs
+  the real `objectParams` path with a function-shaped `Type.Object`, probe extras validated. On "#200 on
+  omp": the tester's own r68 output shows omp passes unknown keys through to `execute` (`to`/`channel`
+  reached it on `cafe_reply`), so the guard still applies; the live check below confirms valid keys.
+- **Verification.** typecheck; web build; `routing:eval` 67/67; full suite **1366 passed / 2 skipped**
+  at load ~40–60 (earlier runs: one overlapped edits; one was the tls-child race, fixed above);
+  `test:release` all ok incl. the real pi/omp probe with the new parameter assertions.
+- **Live run (paid, approved) — pass.** teamlab with dev/rev on default write, mon on omp: `cafe team
+  status` showed orch "(read-only …)", dev/rev/mon "(can run commands …)", no tool-problem marker;
+  `/api/agents` mon `agent: omp`, `toolProblem` none. (1) `cafe ask --channel teamlab "Implement
+  capitalizeWords…"` → orch delegated to dev (commit `c727a30` on `dev`), then rev: `git checkout
+  --detach c727a30…`, `node --test` → `# tests 23 / # pass 23 / # fail 0`; orch's result report closed
+  the Thread `done` (parent `01M8T9J2NA4M4XQ51PHFJ785B3`, rev child `01M8T9KV09YWQ3SC33HQPBQD38`); rev's
+  worktree is physically at `c727a30`. (2) `cafe ask --to mon` → mon (omp) called `cafe_ask({body, to:
+  "orch", wait: true})` first try; the daemon holds its Order (Thread `01M8T9N6AFX1ZYCK0SKSRW55D1`,
+  from mon, answered by orch).
+- **Needs the owner:** nothing blocking. Known external limit unchanged: omp read-only members stay
+  fail-closed (omp registers write tools; 19.0 also rejects `report_issue` in `--tools`).
+- **Next session — start here.** (1) Read this entry and the round-51 rule at the end of §4. (2) Forward
+  the ledger list below; wait for the retest. (3) Check `uptime` before blaming a flake; capture the
+  failure's cause (the tls-child fix shows the pattern) before changing a test.
+- **Ledger retest recommendations (plain text, read-only ledger; ledger last reviewed at `307a267`):**
+  - #284 → close: omp 19.x loads the extension and cafe_ask/cafe_reply/cafe_result take their parameters (live: mon on omp sent cafe_ask({body, to, wait}) first try, Thread 01M8T9N6AFX1ZYCK0SKSRW55D1); a misspelling is still refused with "did you mean" (tests/pi-extension-params-omp.test.ts mocks omp's function-shaped Type.Object through the real path); pi unchanged (tests/pi-extension-params.test.ts, tests/pi-extension.test.ts); criterion 4: a member whose tools cannot learn their names shows "cafe tools cannot check their arguments here …" in cafe team status and a `tools` warning in cafe doctor (tests/team-tool-features.test.ts); test:release asserts the names on the installed pi and omp.
+  - #283, #282, #265 → close as in the round 50 list below (the ledger's latest review predates the r50 merge). #282 is also confirmed live this round: rev without `access` ran `node --test` itself (23/23) on the reviewed commit.
+  - #278, #281, #127, #128, #126, #279, #280 → as in the round 49 list (fixed in r48/r49).
+  - #39 → close as 延后 with the trigger kept. #73 → 延后 until a concrete orca use case.
 
 ### 2026-12-02 — Dogfooding round 50: members can run commands by default (v4-24), roster discovery, causal test asserts
 
