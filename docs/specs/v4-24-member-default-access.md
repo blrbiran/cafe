@@ -160,3 +160,11 @@ Review of rev.2: 1 (high) an access-only revocation was stopped but not restarte
 §2.3 restart set. 2 (medium) the default can still meet a real-path refusal outside its roster → §2.1
 claim narrowed + error hint. 3 (medium) restore ran a default writer unreserved → §2.3 commit scopes
 before start. 4 (low) notice names the fix; no `dir` = `.`.
+
+Code review (r50, "approve with changes", no high): (medium) an upward change was stopped as a safety
+revocation before the preflight, so a failed sync left it stopped and a later fixed sync never
+restarted it → an upward change stops with the ordinary stops after the preflight, and a member left
+`restartWanted` by an earlier failed sync restarts. (low) bootstrap reserves rosters one by one;
+restore without the whole roster keeps defaults read-only (fail closed); restore log says
+"restore/reap skipped". (low) read-only wording "what you found" / "what you actually read".
+(test) notice-close used a 5 s deadline that also closes "done"; now 60 s so only the reply can.
