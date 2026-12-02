@@ -399,6 +399,7 @@ export default function cafe(pi: ExtensionAPI) {
   /** v4-25: members waiting at a dialog that the observer has not been woken for, by `agentId:since`. */
   const waitingMembers = new Map<string, NonNullable<ChannelDigest["waiting"]>[number]>();
   const observedWaits = new Set<string>();
+  const waitingChannel = new Map<string, string>();
   let lastObservation = -Infinity;
   let observationTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -428,6 +429,7 @@ export default function cafe(pi: ExtensionAPI) {
     lastObservation = Date.now();
     failedOrders.clear();
     waitingMembers.clear();
+    waitingChannel.clear();
     for (const [id] of failures) observedOrders.add(id);
     for (const [key] of waits) observedWaits.add(key);
     while (observedOrders.size > 512) observedOrders.delete(observedOrders.values().next().value!);
@@ -872,9 +874,15 @@ export default function cafe(pi: ExtensionAPI) {
         }
         while (failedOrders.size > 64) failedOrders.delete(failedOrders.keys().next().value!);
         // v4-25: one wake per dialog (agentId + since), however many digests still list it.
+        // A digest that carries the list is the current truth for its channel: a dialog answered
+        // before the observer was woken must not wake it.
+        if (d.waiting) {
+          const current = new Set(d.waiting.map((w) => `${w.agentId}:${w.since}`));
+          for (const key of [...waitingMembers.keys()]) if (waitingChannel.get(key) === d.channel && !current.has(key)) { waitingMembers.delete(key); waitingChannel.delete(key); }
+        }
         for (const w of d.waiting ?? []) {
           const key = `${w.agentId}:${w.since}`;
-          if (!observedWaits.has(key)) waitingMembers.set(key, w);
+          if (!observedWaits.has(key)) { waitingMembers.set(key, w); waitingChannel.set(key, d.channel); }
         }
         while (waitingMembers.size > 64) waitingMembers.delete(waitingMembers.keys().next().value!);
         observeFailures();
@@ -967,6 +975,13 @@ export default function cafe(pi: ExtensionAPI) {
     clearTimeout(observationTimer);
     observationTimer = undefined;
     failedOrders.clear();
+    // v4-25: a lost ui_prompt_end must not leave the next session "not idle" forever.
+    dialog = undefined;
+    clearTimeout(dialogTimer);
+    dialogTimer = undefined;
+    waitingMembers.clear();
+    waitingChannel.clear();
+    observedWaits.clear();
     observedOrders.clear();
     lastObservation = -Infinity;
     if (current) {

@@ -1959,8 +1959,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const waitingSig = JSON.stringify(waiting.map((w) => [w.agentId, w.since]));
       const waitingChanged = waitingSig !== (this.digestWaitingSig.get(channel) ?? "[]");
       this.digestWaitingSig.set(channel, waitingSig);
+      // A shrinking set is news too (a dialog was answered): it stops a pending observer wake.
       if (!changed.length && !waitingChanged) continue;
-      if (!changed.length && !waiting.length) continue;
       const visible = changed.slice(0, 20);
       const omitted = changed.slice(20);
       const overflow = omitted.length > 0;
@@ -2002,7 +2002,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
             : [],
         ),
         ...(this.isRoot ? {} : { partial: true }),
-        ...(waiting.length ? { waiting } : {}),
+        ...(waiting.length || waitingChanged ? { waiting } : {}),
       };
       for (const rec of observers) if (channelsOf(rec).includes(channel)) this.notifyAgent(rec.agentId, Methods.channelDigest, { digest });
       if (!visible.length) continue;
@@ -6280,6 +6280,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           orderId: env.orderId, agentId: ev.agentId, at: env.at, text,
           ...(this.registry.get(ev.agentId)?.address ? { address: this.registry.get(ev.agentId)!.address } : {}),
           ...(text.length < ev.text.length ? { truncated: true, length: ev.text.length } : {}),
+          ...(meta.orderId === env.orderId && meta.status === "cancelled" ? { afterCancel: true } : {}),
         };
         break;
       }

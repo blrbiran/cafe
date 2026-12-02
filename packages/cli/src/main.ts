@@ -1246,7 +1246,7 @@ const printThreads = (list: ThreadMeta[], agents: Map<string, AgentRecord>, full
     const withReply = reply ? `${row}\n    ↳ ${agents.get(reply.agentId)?.address ?? reply.agentId}: ${reply.text.replace(/\n/g, "\n      ")}` : row;
     // #292: the result report is the conclusion; show it apart from the last reply.
     const report = t.finalReport && t.finalReport.orderId === t.orderId ? t.finalReport : undefined;
-    return report ? `${withReply}\n    ↳ ${report.address ?? agents.get(report.agentId)?.address ?? report.agentId} (result report): ${report.text.replace(/\n/g, "\n      ")}${report.truncated ? `\n      … ${report.length} chars in all: cafe thread ${t.threadId}` : ""}` : withReply;
+    return report ? `${withReply}\n    ↳ ${report.address ?? agents.get(report.agentId)?.address ?? report.agentId} (result report)${report.afterCancel ? AFTER_CANCEL : ""}: ${report.text.replace(/\n/g, "\n      ")}${report.truncated ? `\n      … ${report.length} chars in all: cafe thread ${t.threadId}` : ""}` : withReply;
   }).join("\n") || "(no threads)";
 
 program

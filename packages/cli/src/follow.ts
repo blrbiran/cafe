@@ -61,6 +61,8 @@ interface FollowState {
   awaitingAnswer?: ThreadMeta[];
   /** Clarifications already printed while the Order was running (not repeated at the end). */
   shownClarifications?: Set<string>;
+  /** The Thread's latest Order when the follow started (scopes questions without --order). */
+  currentOrderId?: string;
 }
 
 /** #294: one clarification as the person sees it: who asks, what, and the command that answers it. */
@@ -69,9 +71,16 @@ function clarificationLines(threadId: string, child: ThreadMeta): string {
 }
 
 /** #294: a clarification of the followed Order that the person can still answer. */
-function answerable(threadId: string, opts: FollowOptions, child: ThreadMeta): boolean {
+function answerable(threadId: string, opts: FollowOptions, child: ThreadMeta, currentOrderId?: string): boolean {
+  const orderId = opts.orderId ?? currentOrderId;
   return child.parentThreadId === threadId && !!child.clarification && child.turns === 1 &&
-    child.clarification.state !== "expired" && (!opts.orderId || child.parentOrderId === opts.orderId);
+    child.clarification.state !== "expired" && (!orderId || child.parentOrderId === orderId);
+}
+
+/** #294: the clarifications of the followed Order still waiting for the person, read now. */
+async function openQuestions(threadId: string, opts: FollowOptions, deps: FollowDeps, currentOrderId?: string): Promise<ThreadMeta[] | undefined> {
+  const children = await deps.api<ThreadMeta[]>(`/api/threads?parent=${encodeURIComponent(threadId)}`).catch(() => undefined);
+  return Array.isArray(children) ? children.filter((c) => answerable(threadId, opts, c, currentOrderId)) : undefined;
 }
 
 /**
@@ -80,7 +89,7 @@ function answerable(threadId: string, opts: FollowOptions, child: ThreadMeta): b
  * `?parent=` read the report wait already uses: no extra protocol, and it works across Hosts.
  * A question is printed the moment it is seen; on a terminal the person may answer it right there.
  */
-function watchClarifications(threadId: string, opts: FollowOptions, deps: FollowDeps, state: FollowState, signal: AbortSignal): () => void {
+function watchClarifications(threadId: string, opts: FollowOptions, deps: FollowDeps, state: FollowState, signal: AbortSignal, currentOrderId?: string): () => void {
   const shown = (state.shownClarifications ??= new Set());
   const done = new AbortController();
   const onAbort = () => done.abort();
@@ -90,7 +99,9 @@ function watchClarifications(threadId: string, opts: FollowOptions, deps: Follow
   const ask = (child: ThreadMeta) => {
     prompts = prompts.then(async () => {
       if (done.signal.aborted || !deps.prompt || !deps.answer) return;
-      const text = (await deps.prompt(`  answer now (Enter skips): `, done.signal).catch(() => undefined))?.trim();
+      // The question is printed right above its own prompt, so an answer never lands on another one.
+      deps.log(clarificationLines(threadId, child));
+      const text = (await deps.prompt(`  answer ${child.from.address} now (Enter skips): `, done.signal).catch(() => undefined))?.trim();
       if (!text || done.signal.aborted) return;
       try {
         await deps.answer(threadId, child, text);
@@ -102,17 +113,16 @@ function watchClarifications(threadId: string, opts: FollowOptions, deps: Follow
     });
   };
   const poll = async () => {
-    const children = await deps.api<ThreadMeta[]>(`/api/threads?parent=${encodeURIComponent(threadId)}`).catch(() => undefined);
+    const open = await openQuestions(threadId, opts, deps, currentOrderId);
     if (done.signal.aborted) return;
-    if (Array.isArray(children)) {
-      const open = children.filter((c) => answerable(threadId, opts, c));
+    if (open) {
       state.awaitingAnswer = open;
       for (const child of open) {
         if (shown.has(child.threadId)) continue;
         shown.add(child.threadId);
         if (deps.jsonOut || opts.quiet) continue;
-        deps.log(clarificationLines(threadId, child));
-        ask(child);
+        if (deps.prompt && deps.answer) ask(child);
+        else deps.log(clarificationLines(threadId, child));
       }
     }
     timer = setTimeout(() => { void poll(); }, opts.reportPollMs ?? 3000);
@@ -189,6 +199,12 @@ export async function follow(threadId: string, opts: FollowOptions, deps: Follow
     // #294: a member is waiting for the person's answer. Cancelling now would throw that question
     // away (a cancelled task's clarification can never be answered); stop waiting instead.
     if (state.awaitingAnswer?.length) return stoppedWithQuestion(threadId, opts, deps, reason!, state.awaitingAnswer);
+    // A stop before the first look must not cancel a question asked a moment ago: look once now
+    // (never for --wait-timeout, which cancels nothing anyway).
+    if (reason !== "wait_timeout") {
+      const open = await openQuestions(threadId, opts, deps, state.currentOrderId);
+      if (open?.length) return stoppedWithQuestion(threadId, opts, deps, reason!, open);
+    }
     return await reportStopped(threadId, opts, deps, reason!, timeoutReason);
   } finally {
     if (timer) clearTimeout(timer);
@@ -258,7 +274,8 @@ async function followStream(
   // A stuck `next()` must not block the stop: this resolves the loop the moment the caller stops,
   // and closes the body so the socket is released even though undici may ignore the signal.
   const stopReading = new Promise<"stop">((res) => aborters.push(() => res("stop")));
-  const stopWatching = watchClarifications(threadId, opts, deps, state, signal);
+  state.currentOrderId = detail?.meta.orderId;
+  const stopWatching = watchClarifications(threadId, opts, deps, state, signal, detail?.meta.orderId);
   try {
   for (;;) {
     const step = await Promise.race([

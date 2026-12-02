@@ -283,4 +283,39 @@ describe("follow() shows a member's question while the Order is still running (#
     fire();
     await run;
   });
+
+  it("a Ctrl-C before the first look still keeps a waiting question (no cancel)", async () => {
+    let fire!: () => void;
+    const d = deps({ stream: stuckStream(), api: asking([question]), sigint: (fn) => ((fire = fn), () => {}) });
+    const run = follow("T9", { orderId: "O9", reportPollMs: 60_000 }, d);
+    while (!fire) await new Promise((r) => setImmediate(r));
+    fire();
+    expect(await run).toBe("working");
+    expect(d.cancelled).toEqual([]);
+  });
+
+  it("prints each question right above its own inline prompt", async () => {
+    const second = { ...question, threadId: "Q2", from: { address: "dev2#1@root" }, clarification: { ...question.clarification, orderId: "QO2", question: "Which branch?" } };
+    const events: string[] = [];
+    let fire!: () => void;
+    const d = deps({
+      stream: stuckStream(),
+      api: asking([question, second]),
+      sigint: (fn) => ((fire = fn), () => {}),
+      log: (line: string) => { events.push(`log:${line.split("\n")[0]}`); },
+      prompt: async (q) => { events.push(`prompt:${q.trim()}`); return ""; },
+      answer: async () => {},
+    });
+    const run = follow("T9", { orderId: "O9", reportPollMs: 10 }, d);
+    const until = Date.now() + 5_000;
+    while (events.filter((e) => e.startsWith("prompt:")).length < 2 && Date.now() < until) await new Promise((r) => setTimeout(r, 10));
+    expect(events.slice(0, 4)).toEqual([
+      "log:? worker#1@root needs your answer: Cover the old syntax too?",
+      "prompt:answer worker#1@root now (Enter skips):",
+      "log:? dev2#1@root needs your answer: Which branch?",
+      "prompt:answer dev2#1@root now (Enter skips):",
+    ]);
+    fire();
+    await run;
+  });
 });

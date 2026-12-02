@@ -5,6 +5,8 @@
 // `cancelled: true`: the tool returns, the model goes on, and the playbook tells it to ask the person
 // through cafe (escalate) instead.
 
+import { StringDecoder } from "node:string_decoder";
+
 /** Dialog methods that block until answered. Fire-and-forget methods (notify, setStatus, …) are ignored. */
 const DIALOGS = new Set(["select", "confirm", "input", "editor"]);
 
@@ -13,6 +15,8 @@ export interface CancelledDialog { id: string; method: string; title?: string }
 /** Reads the worker's stdout as JSON lines and answers every blocking dialog as cancelled. */
 export class RpcDialogCanceller {
   private buffer = "";
+  // A multi-byte character can be split across chunks; decode the stream, not each chunk.
+  private readonly decoder = new StringDecoder("utf8");
   private readonly respond: (line: string) => void;
   private readonly onCancel: (d: CancelledDialog) => void;
   constructor(respond: (line: string) => void, onCancel: (d: CancelledDialog) => void) {
@@ -21,7 +25,7 @@ export class RpcDialogCanceller {
   }
 
   write(chunk: Buffer | string): void {
-    this.buffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    this.buffer += typeof chunk === "string" ? chunk : this.decoder.write(chunk);
     // A single frame can be large (tool output); keep at most 4 MiB of an unterminated line.
     if (this.buffer.length > 4 * 1024 * 1024 && !this.buffer.includes("\n")) this.buffer = "";
     let nl: number;

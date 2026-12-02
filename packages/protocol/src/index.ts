@@ -498,7 +498,8 @@ export function channelsOf(a: { channels?: string[] }): string[] {
  */
 export const WaitingFor = z.object({
   kind: z.enum(["select", "confirm", "input", "editor", "custom"]),
-  title: z.string().max(120).optional(),
+  // Untrusted model text shown in terminals and prompts: control characters (ESC/OSC, C1) removed.
+  title: z.string().max(120).transform((t) => t.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")).optional(),
   since: z.number(),
   threadId: z.string().optional(),
   orderId: z.string().optional(),
@@ -1072,6 +1073,8 @@ export const ThreadMeta = z.object({
     at: z.number(),
     truncated: z.boolean().optional(),
     length: z.number().optional(),
+    /** #294: the report arrived after its Order was cancelled; it is kept but not the conclusion. */
+    afterCancel: z.boolean().optional(),
   }).optional(),
   /** #237: when the latest Order's last final reply was written; a reply after all child work counts as a report. */
   finalReplyAt: z.number().optional(),

@@ -379,7 +379,9 @@ export class CafeClient {
         // v4-13), so the sets are cleared on every open. `(publisher, channel, since)` also
         // catches the same window re-sent under a new id.
         const publisher = String(digest.digestId).split(":")[0] ?? "";
-        const sinceKey = `${publisher}|${digest.channel}|${digest.since}`;
+        // v4-25: a waiting-only digest keeps the Thread cursor, so the waiting set is part of the key.
+        const waitingKey = digest.waiting ? `|${digest.waiting.map((w) => `${w.agentId}:${w.since}`).join(",")}` : "";
+        const sinceKey = `${publisher}|${digest.channel}|${digest.since}${waitingKey}`;
         if (this.seenDigests.has(digest.digestId) || this.seenSince.has(sinceKey)) return;
         this.seenDigests.add(digest.digestId);
         this.seenSince.add(sinceKey);

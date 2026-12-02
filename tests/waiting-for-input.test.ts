@@ -30,6 +30,17 @@ describe("waitingFor (v4-25)", () => {
     expect(agent()?.status).toBe("busy");
   });
 
+  it("strips control characters from a title before it reaches any terminal", async () => {
+    const d = await startDaemon("wait6", { mode: "root" });
+    cleanup.push(d.stop);
+    const m = new CafeClient({ daemon: d.addr });
+    cleanup.push(() => m.close());
+    const rec = await m.connect(identity("dev"));
+    await m.setWaitingFor({ kind: "select", title: "Pick\u001b]0;pwned\u0007 A", since: 3 });
+    await waitFor(() => d.daemon.registry.all().find((r) => r.agentId === rec!.agentId)?.waitingFor?.since === 3);
+    expect(d.daemon.registry.all().find((r) => r.agentId === rec!.agentId)!.waitingFor!.title).toBe("Pick ]0;pwned  A");
+  });
+
   it("drops an invalid waitingFor (an over-long title is refused, not stored)", async () => {
     const d = await startDaemon("wait2", { mode: "root" });
     cleanup.push(d.stop);
@@ -61,6 +72,9 @@ describe("waitingFor (v4-25)", () => {
     const count = digests.length;
     await new Promise((r) => setTimeout(r, 500));
     expect(digests.length).toBe(count);
+    // An answered dialog is news: the next digest says nobody is waiting any more.
+    await m.setWaitingFor(undefined);
+    await waitFor(() => digests.length > count && digests.at(-1)!.waiting?.length === 0, 5000);
   });
 
   it("a cancel names the target still waiting in its terminal", async () => {
