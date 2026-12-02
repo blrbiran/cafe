@@ -195,6 +195,10 @@ describe("read-only runtime probe", () => {
       });
       expect(result).toMatchObject({ supported: true, protocol: 1, binary: realPi, runtimeVersion: match![1] });
       expect(result.tools?.sort()).toEqual(expectedReadonlyTools("pi").sort());
+      // #284: the cafe tools know their own parameters on the installed pi.
+      expect(result.toolProblem).toBeUndefined();
+      expect(result.cafeToolParams?.cafe_ask).toContain("body");
+      expect(result.cafeToolParams?.cafe_reply).toContain("finalResult");
     } finally {
       process.env.PATH = savedPath;
     }
@@ -209,5 +213,17 @@ describe("read-only runtime probe", () => {
       home: join(root, "real-omp-home"), probeScript: PROBE, deadlineMs: 10_000,
     });
     expect(result.supported).toBe(false);
-  }, 25_000);
+    // #284: omp maps `typebox` to its own Type, whose objects have no `properties`; the cafe tools
+    // must still know their parameter names there (they come from the shape cafe wrote). The
+    // read-only argv above may stop omp before the extension reports, so load it once without the
+    // tool allowlist: that run is a tool leak by design, but the extension's report rides along.
+    const loaded = await probeReadonlyRuntime("omp", "omp", BUNDLED_EXTENSION, {
+      home: join(root, "real-omp-home"), probeScript: PROBE, deadlineMs: 10_000,
+      args: ["--mode", "rpc", "--no-session", "--no-extensions", "-e", BUNDLED_EXTENSION],
+    });
+    expect(loaded, JSON.stringify(loaded)).toMatchObject({ supported: false, code: "tool_leak" });
+    expect(loaded.toolProblem).toBeUndefined();
+    expect(loaded.cafeToolParams?.cafe_ask).toContain("body");
+    expect(loaded.cafeToolParams?.cafe_reply).toContain("finalResult");
+  }, 45_000);
 });

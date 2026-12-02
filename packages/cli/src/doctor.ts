@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { loadIdentity, tuiAccessNotice } from "@cafe/protocol/cafe-file";
 import { CURRENT_FEATURES, missingFeatures } from "@cafe/protocol";
 import { defaultExtensionPath, loadConfig } from "@cafe/daemon";
-import { extensionFreshness, freshnessAdvice, loadsExtension, ompExtensionState, piExtensionState } from "./extension.ts";
+import { extensionFreshness, freshnessAdvice, loadsExtension, ompExtensionState, piExtensionState, toolProblemNote } from "./extension.ts";
 import { claudeCommandState } from "./commands.ts";
 import { quoteShellArg } from "./shell.ts";
 import { discoverTeamRoster } from "./team-roster.ts";
@@ -118,6 +118,10 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
     // #222/#268: the process start only; a missing one is "unknown", never registeredAt (a reconnect moves it).
     const advice = freshnessAdvice(fresh, baristas.map((a: { mode?: string; processStartedAt?: number }) => ({ mode: a.mode, startedAt: a.processStartedAt ?? undefined })));
     if (advice) checks.push({ name: "freshness", level: "warn", detail: advice, next: "restart that terminal, or leave it to the daemon respawn" });
+    // #284: a member whose cafe tools failed the extension's load-time self-check cannot ask, reply
+    // or report; never let it pass as an ordinary idle member.
+    const tools = toolProblemCheck(Array.isArray(agents) ? agents : []);
+    if (tools) checks.push(tools);
   }
 
   // Native Barista runtimes (optional unless you use --agent codex / claude).
@@ -243,6 +247,18 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
  * #267: the closing line must agree with the details. `ok` only means "no failures"; a warn is
  * still something to look at, so "all checks passed" is printed only when every check is ok.
  */
+/** #284: one warning naming every online Agent whose cafe tools failed the load-time self-check. */
+export function toolProblemCheck(agents: Array<{ status?: string; toolProblem?: string; address?: string; name?: string }>): DoctorCheck | undefined {
+  const broken = agents.filter((a) => a.toolProblem && a.status !== "offline");
+  if (!broken.length) return undefined;
+  return {
+    name: "tools",
+    level: "warn",
+    detail: broken.map((a) => `${a.address ?? a.name}: ${toolProblemNote(a.toolProblem!)}`).join("; "),
+    next: "cafe extension install, then restart those members (cafe team sync for supervised ones)",
+  };
+}
+
 export function doctorSummary(checks: Array<{ level: string }>): string {
   const fails = checks.filter((c) => c.level === "fail").length;
   const warns = checks.filter((c) => c.level === "warn").length;

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { TeamSpec } from "@cafe/protocol";
 import { barista, identity, startDaemon, waitFor } from "./helpers.ts";
+import { toolProblemCheck } from "../packages/cli/src/doctor.ts";
 
 // #200: a member declares its tool capabilities at registration (process-frozen), and the daemon
 // exposes them on the roster so the playbook and `cafe team status` can say what the member can do.
@@ -52,5 +53,33 @@ describe("team roster exposes declared tool capabilities (#200)", () => {
     const playbook = orch.client.teamContext!.playbook;
     expect(playbook).not.toContain("delegate: true");
     expect(playbook).toMatch(/no delegate option/);
+  }, 20_000);
+});
+
+describe("a member whose cafe tools failed their self-check is visible (#284)", () => {
+  it("carries toolProblem from registration into /api/teams and /api/agents", async () => {
+    const d = await startDaemon("tf3", { mode: "root" });
+    cleanup.push(d.stop);
+    d.daemon.publishRoster(d.home, TeamSpec.parse({ name: "lab", channel: "lab", members: [{ name: "orch", duty: "orchestrator", channels: ["lab"] }, { name: "mon", duty: "monitor", channels: ["lab"] }] }));
+    const problem = "cafe_ask: parameter names unknown on this runtime";
+    const mon = await barista(d.addr, member("mon", "monitor", { toolProblem: problem }));
+    cleanup.push(() => mon.client.close());
+    const orch = await barista(d.addr, member("orch", "orchestrator"));
+    cleanup.push(() => orch.client.close());
+    await waitFor(async () => {
+      const teams = await (await fetch(`http://${d.addr}/api/teams`)).json() as Array<{ roster: Array<{ name: string; status?: string }> }>;
+      return teams[0]?.roster.filter((m) => m.status && m.status !== "offline").length === 2;
+    }, 5000);
+    const teams = await (await fetch(`http://${d.addr}/api/teams`)).json() as Array<{ roster: Array<{ name: string; toolProblem?: string }> }>;
+    const byName = Object.fromEntries(teams[0]!.roster.map((m) => [m.name, m]));
+    expect(byName.mon!.toolProblem).toBe(problem);
+    expect(byName.orch!.toolProblem).toBeUndefined();
+    const agents = await (await fetch(`http://${d.addr}/api/agents`)).json() as Array<{ name: string; toolProblem?: string; status?: string; address?: string }>;
+    const check = toolProblemCheck(agents);
+    expect(check).toMatchObject({ name: "tools", level: "warn" });
+    expect(check!.detail).toContain("mon");
+    expect(check!.detail).toContain("cafe tools unusable on this runtime");
+    expect(check!.detail).not.toContain("orch");
+    expect(toolProblemCheck(agents.filter((a) => !a.toolProblem))).toBeUndefined();
   }, 20_000);
 });

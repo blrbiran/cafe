@@ -453,6 +453,11 @@ export const AgentIdentity = CafeFile.extend({
    * "escalate", "report"). The playbook only names a capability that is declared here.
    */
   toolFeatures: z.array(z.string().max(64)).max(64).optional(),
+  /**
+   * #284: set when the extension's load-time self-check found cafe tools that cannot take their own
+   * parameters on this runtime (e.g. names unknown). Shown by `cafe doctor` and `cafe team status`.
+   */
+  toolProblem: z.string().max(500).optional(),
 });
 export type AgentIdentity = z.infer<typeof AgentIdentity>;
 

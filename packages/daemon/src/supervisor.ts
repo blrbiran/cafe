@@ -178,6 +178,10 @@ export interface ProbeResult {
   code?: ProbeCode;
   protocol?: number;
   tools?: string[];
+  /** #284: the extension's load-time self-check, when it found cafe tools that cannot take their parameters. */
+  toolProblem?: string;
+  /** #284: each cafe tool's parameter names as the extension knows them on this runtime (null = unknown). */
+  cafeToolParams?: Record<string, string[] | null>;
   fromCache?: boolean;
 }
 
@@ -395,7 +399,7 @@ export async function probeReadonlyRuntime(binary: string, agent: ReadonlyAgent,
     timeout: deadlineMs + 2000,
   });
   try { rmSync(out, { force: true }); } catch { /* best effort */ }
-  let outcome: { supported?: boolean; code?: ProbeCode; reason?: string; protocol?: number; tools?: string[] };
+  let outcome: { supported?: boolean; code?: ProbeCode; reason?: string; protocol?: number; tools?: string[]; toolProblem?: string; cafeToolParams?: Record<string, string[] | null> };
   try { outcome = JSON.parse(result.stdout.trim().split(/\n/).pop()!); }
   catch {
     outcome = {
@@ -413,6 +417,8 @@ export async function probeReadonlyRuntime(binary: string, agent: ReadonlyAgent,
     ...(outcome.reason ? { reason: outcome.reason } : {}),
     ...(outcome.protocol ? { protocol: outcome.protocol } : {}),
     ...(outcome.tools ? { tools: outcome.tools } : {}),
+    ...(typeof outcome.toolProblem === "string" ? { toolProblem: outcome.toolProblem } : {}),
+    ...(outcome.cafeToolParams && typeof outcome.cafeToolParams === "object" ? { cafeToolParams: outcome.cafeToolParams } : {}),
   };
   // #230: an untested MAJOR is fail-closed (a different major may ship a write tool the probe
   // cannot see); a compatible MAJOR that passed isolation is accepted. The probe result is the
