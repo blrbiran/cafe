@@ -31,6 +31,13 @@ describe("headless dialogs are answered as cancelled (#293)", () => {
     expect(limits).toEqual(["steer:3", "steer:6", "steer:9", "abort:10"]);
     expect(sent.filter((f) => f.type === "steer")).toEqual([{ type: "steer", message: DIALOG_STEER_TEXT }, { type: "steer", message: DIALOG_STEER_TEXT }, { type: "steer", message: DIALOG_STEER_TEXT }]);
     expect(sent.at(-1)).toEqual({ type: "abort" });
+    // A run that ends resets the count: two runs with 6 dialogs each never abort.
+    limits.length = 0;
+    for (let run = 0; run < 2; run++) {
+      for (let i = 0; i < 6; i++) { now += 1000; c.write(dialog(100 + run * 10 + i)); }
+      c.write(`${JSON.stringify({ type: "agent_end", messages: [] })}\n`);
+    }
+    expect(limits.filter((l) => l.startsWith("abort"))).toEqual([]);
     // Dialogs spread beyond the window never add up to an abort.
     limits.length = 0;
     for (let i = 11; i <= 30; i++) { now += 5 * 60_000; c.write(dialog(i)); }

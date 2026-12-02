@@ -1434,9 +1434,7 @@ export default function cafe(pi: ExtensionAPI) {
       const orderId = params.orderId ?? asked.get(params.threadId)?.orderId ?? lastAskedOrder.get(params.threadId);
       // v4-26 rev.3: an observer reads its own channels' Threads; it never asked them.
       if (c.record?.observer && !(orderId && lastAskedOrder.get(params.threadId) === orderId)) {
-        const r = await c.observerRead(params.threadId, params.orderId).catch((error: Error) => {
-          throw new Error(`${error.message}`);
-        });
+        const r = await c.observerRead(params.threadId, params.orderId);
         const lines = [
           `Thread ${r.threadId}, Order ${r.orderId}: ${r.status}${r.status === "working" || r.status === "routing" || r.status === "delivering" ? " (still running; replies below are not final)" : ""}`,
           `## ${r.from} asked`,

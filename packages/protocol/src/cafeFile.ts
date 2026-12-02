@@ -175,7 +175,7 @@ function validateTeam(doc: CafeDocument, path: string): string[] {
     // v4-27 (#288): a disk fact every reader of this file shares (CLI, daemon sync/start, extension):
     // the member's own dir is a git worktree/repository. Never taken from the file itself.
     delete m.gitTree;
-    if (!isRosterRoot(m.dir) && existsSync(join(dirname(path), m.dir, ".git"))) m.gitTree = true;
+    if (!isRosterRoot(m.dir) && existsSync(resolve(dirname(path), m.dir, ".git"))) m.gitTree = true;
     m.channels = m.channels?.length ? m.channels : [channel];
     if (!m.channels.includes(channel)) fail(`team member '${m.name}' must include the team channel '${channel}' in channels`);
     if (m.observer && !m.channels.includes(channel)) fail(`observer '${m.name}' must include the team channel '${channel}'`);

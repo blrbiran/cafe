@@ -64,6 +64,9 @@ export class RpcDialogCanceller {
     while ((nl = this.buffer.indexOf("\n")) >= 0) {
       const line = this.buffer.slice(0, nl).trim();
       this.buffer = this.buffer.slice(nl + 1);
+      // A run that ended resets the cap: a loop is within one run, and an abort must not land on the
+      // next Order because earlier runs each cancelled a few dialogs.
+      if (line.startsWith('{"type":"agent_end"')) { this.recent = []; continue; }
       // Cheap prefilter before JSON.parse: most frames are model output.
       if (!line.startsWith("{") || !line.includes("extension_ui_request")) continue;
       let frame: { type?: unknown; id?: unknown; method?: unknown; title?: unknown };

@@ -39,7 +39,8 @@ export function followupSearchPreview(meta: ThreadMeta, hits: readonly { orderId
  */
 export function currentReport(t: ThreadMeta): NonNullable<ThreadMeta["finalReport"]> | undefined {
   const r = t.finalReport;
-  return r && !r.afterCancel && r.orderId === t.orderId ? r : undefined;
+  // A failed Order's report is not its conclusion either: the failure is.
+  return r && !r.afterCancel && r.orderId === t.orderId && t.status !== "failed" ? r : undefined;
 }
 
 export function bucketOf(t: ThreadMeta): Bucket {
