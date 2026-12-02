@@ -6,6 +6,22 @@
 export function joinText(j: { addresses: string[]; advertised: boolean; fingerprint?: string; invitationRequired?: boolean }): { commands: string[]; text: string } {
   const invite = j.invitationRequired ? " --invite <code>" : "";
   const commands = j.addresses.map((a) => `cafe connect ${a} --token <token>${invite}${j.fingerprint ? ` --ca-fingerprint sha256:${j.fingerprint}` : ""}`);
+  // #281: with TLS a join needs a one-use code, and one code = one command (§4 round 43). Printing a
+  // template per address next to "<code>" read as N runnable commands for one code. The person is on
+  // the Root already, so point at the one step that prints the real command, and list the addresses.
+  // `commands` keeps its shape for `--json` (join / joinCommands).
+  if (j.invitationRequired) {
+    const lines = [
+      "to add another machine, run `cafe host invite` on this Root: it prints one command, ready to run there (the token and a one-use code filled in).",
+    ];
+    if (j.addresses.length > 1) {
+      lines.push(`  this Root has ${j.addresses.length} addresses: ${j.addresses.join(", ")}; the invite uses the first, and names the others for a machine that cannot reach it.`);
+      lines.push("  (to offer only one address: cafe config set advertise <address>, then cafe daemon restart)");
+    } else if (j.addresses[0]) {
+      lines.push(`  address: ${j.addresses[0]}`);
+    }
+    return { commands, text: lines.join("\n") };
+  }
   // #247: the ready-to-run form (real token, fresh invite, the first address carrying it) comes from
   // `cafe host invite`; this text is the shape, so it says where the runnable one is.
   const token = "  (<token>: run `cafe config get token` on this Root)" +

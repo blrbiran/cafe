@@ -24,4 +24,14 @@ describe("cafe root show join text (#95)", () => {
   it("omits the CA flag without a fingerprint", () => {
     expect(joinText({ addresses: ["h:1"], advertised: true }).commands).toEqual(["cafe connect h:1 --token <token>"]);
   });
+
+  // #281: with TLS there is one one-use code, so no "<code>" templates; name `cafe host invite`.
+  it("points at cafe host invite instead of one template per address when an invite is required", () => {
+    const t = joinText({ addresses: ["192.168.3.132:4778", "30.251.51.85:4778"], advertised: false, fingerprint: fp, invitationRequired: true });
+    expect(t.commands).toHaveLength(2);
+    expect(t.text).not.toContain("<code>");
+    expect(t.text).not.toContain("cafe connect");
+    expect(t.text).toContain("cafe host invite");
+    expect(t.text).toContain("192.168.3.132:4778, 30.251.51.85:4778");
+  });
 });
