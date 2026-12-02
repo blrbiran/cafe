@@ -1451,7 +1451,7 @@ program
     if (o.before) query.set("before", o.before);
     if (o.limit !== undefined) query.set("limit", String(o.limit));
     if (o.heartbeat) query.set("heartbeat", "1");
-    const t = await api<{ meta: ThreadMeta; events: ThreadEnvelope[]; hasMore?: boolean; hiddenHeartbeats?: number }>(`/api/threads/${encodeURIComponent(id)}${query.size ? `?${query}` : ""}`);
+    const t = await api<{ meta: ThreadMeta; events: ThreadEnvelope[]; hasMore?: boolean; hiddenHeartbeats?: number; openingBody?: string }>(`/api/threads/${encodeURIComponent(id)}${query.size ? `?${query}` : ""}`);
     const agents = new Map((await api<AgentRecord[]>("/api/agents")).map((a) => [a.agentId, a]));
     const att = t.meta.attachments?.map((a) => `📎 ${a.name} (${a.size} bytes, id ${a.id})`) ?? [];
     // v4-13 (#111): `collect: all` is only useful when the silent member is visible.
@@ -1470,8 +1470,12 @@ program
       ? childList.filter((child) => child.parentThreadId === id)
       : undefined;
     const childView = children ? await api<{ isRoot?: boolean }>("/api/health").catch(() => undefined) : undefined;
+    // #291: the summary is a ~200-char title. When this page holds the first Order, print its whole
+    // body — the person reading a Thread needs the instructions the member actually received.
+    const opening = t.events.find((e) => e.event.type === "order.created" && e.event.order.turn === 1);
+    const openingBody = opening?.event.type === "order.created" ? opening.event.order.body : t.openingBody;
     const lines = [
-      `${t.meta.from.address}: ${t.meta.summary}`,
+      `${t.meta.from.address}: ${openingBody ?? t.meta.summary}`,
       ...((t.meta.channel ?? "default") !== "default" ? [`channel: #${t.meta.channel}`] : []),
       ...(t.meta.mirror ? [`copy: ${mirrorText(t.meta.mirror)}${t.meta.mirror.state === "waiting" ? ` — set it aside: cafe thread ${id} --abandon-copy` : ""}`] : []),
       ...(targets ? [targets] : []),

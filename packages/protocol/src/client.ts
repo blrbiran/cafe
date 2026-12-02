@@ -475,6 +475,11 @@ export class CafeClient {
               }
             }
             this.setTeamContext(registered.teamContext);
+            // #293 (r76): a reconnect (or a daemon restart) registers this process as idle; a session
+            // still working must say so again, or the Agent looks free while it holds an Order.
+            if (this.lastStatus && this.lastStatus !== registered.status) {
+              void peer.request(Methods.agentStatus, { status: this.lastStatus }).catch(() => {});
+            }
             // With no advertisement, the echo still proves support: an old Daemon strips these.
             const lost: string[] = [];
             if (identity.observer && this.record.observer) this.echoed.add("digests");
@@ -682,8 +687,11 @@ export class CafeClient {
   }
 
   async setStatus(status: AgentStatus): Promise<void> {
+    this.lastStatus = status;
     if (this.peer && this.record) await this.peer.request(Methods.agentStatus, { status });
   }
+  /** #293 (r76): the status this process last reported; a re-registration starts at idle, so it is re-sent. */
+  private lastStatus: AgentStatus | undefined;
 
   /**
    * External session id stored by this Agent's Daemon for a cafe Thread (bridged Codex / Claude Baristas).

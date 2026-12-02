@@ -428,6 +428,25 @@ describe("thread child results", () => {
     expect(page.events.map((event: { eventId: string }) => event.eventId)).not.toContain(cursor);
   });
 
+  // #291: the summary is a ~200-char title; the reader needs the instructions the member received.
+  it("prints the first Order's whole body, also when the page starts after it", async () => {
+    const d = await startDaemon("cli-thread-body", { mode: "root" });
+    cleanup.push(d.stop);
+    const body = `TASK step 3 of 3 — ${"integrate both branches carefully. ".repeat(120)}END-OF-INSTRUCTIONS`;
+    const order = await d.daemon.createOrder({ kind: "order", body });
+    const full = await cafeAsync(d.home, d.addr, "thread", order.threadId);
+    expect(full.status, full.stderr).toBe(0);
+    expect(full.stdout).toContain("END-OF-INSTRUCTIONS");
+    const paged = await cafeAsync(d.home, d.addr, "thread", order.threadId, "--limit", "1");
+    expect(paged.status, paged.stderr).toBe(0);
+    expect(paged.stdout).toContain("END-OF-INSTRUCTIONS");
+    const json = JSON.parse((await cafeAsync(d.home, d.addr, "--json", "thread", order.threadId, "--limit", "1")).stdout);
+    expect(json.openingBody).toBe(body);
+    // A short body prints as before.
+    const short = await d.daemon.createOrder({ kind: "order", body: "Short question" });
+    expect((await cafeAsync(d.home, d.addr, "thread", short.threadId)).stdout.split("\n")[0]).toMatch(/: Short question$/);
+  }, 25_000);
+
   it("uses an older-page cursor for channel history, even when activity timestamps tie", async () => {
     const d = await startDaemon("cli-channel-page", { mode: "root" });
     cleanup.push(d.stop);

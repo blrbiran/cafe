@@ -1348,6 +1348,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         ...(resumable?.displayName ? { displayName: resumable.displayName } : {}),
         ...(dirMismatch ? { memberDirMismatch: true } : {}),
       };
+      // #293 (r76): after a daemon restart `recover()` re-tracks the open Orders but the Agent record
+      // starts empty, so the Thread said "acked" while the Agent looked free. An Order still open and
+      // acked by this same Agent ID is still its work: put it back on the record.
+      // Matched by Agent ID only, so a new process (a new ID) never inherits another's work.
+      const held = [...this.tracking.values()]
+        .filter((t) => t.status === "open" && t.targets.get(record.agentId) === "acked")
+        .map((t) => ({ threadId: t.order.threadId, orderId: t.order.orderId }));
+      if (held.length) Object.assign(record, { activeOrders: held, activeThreadId: held.at(-1)!.threadId, activeOrderId: held.at(-1)!.orderId });
       if (proof) this.store.setKv(`agent-proof:${record.agentId}`, proof);
       peer.meta.agentId = record.agentId;
       peer.meta.party = { id: record.agentId, address: record.address, host: this.host } satisfies Party;
@@ -8250,7 +8258,18 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const page = this.store.readEventsPage(meta.file, limit, opts.before, { heartbeats: opts.heartbeats === true });
     // #153: tell a viewer how many legacy heartbeat rows the default page skipped, so a long
     // Thread's hidden history is not silently invisible.
-    return { meta, ...page };
+    // #291: the summary is a short title; a reader needs the first Order's whole body even when this
+    // page starts later. It is the journal's first event, read from the head of the file.
+    const onPage = page.events.some((e) => e.event.type === "order.created" && e.event.order.turn === 1);
+    let head: ThreadEnvelope | undefined;
+    if (!onPage) {
+      try {
+        head = this.store.readEventsFromOffset(meta.file, 0, 256 * 1024, 4).events
+          .find((e) => e.event.type === "order.created" && e.event.order.turn === 1);
+      } catch { /* no journal (legacy or deleted): the summary stands in */ }
+    }
+    const openingBody = head?.event.type === "order.created" ? head.event.order.body : undefined;
+    return { meta, ...page, ...(openingBody !== undefined ? { openingBody } : {}) };
   }
 
   /**
