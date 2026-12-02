@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { CAFE_FILE_NAME, readCafeFile } from "@cafe/protocol/cafe-file";
 
@@ -17,7 +17,9 @@ export function discoverTeamRoster(start: string): TeamRosterDiscovery {
   const skipped: string[] = [];
   for (;;) {
     const file = join(dir, CAFE_FILE_NAME);
-    if (existsSync(file)) {
+    // #283: only a regular file can be a roster. A directory named .cafe is Cafe's own data home
+    // (~/.cafe) on every machine, not a broken roster the person should repair.
+    if (statSync(file, { throwIfNoEntry: false })?.isFile()) {
       const ignored: string[] = [];
       try {
         const doc = readCafeFile(file, { onIgnoredTuiAccess: (member) => ignored.push(member) });
