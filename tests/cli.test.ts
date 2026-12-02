@@ -135,6 +135,30 @@ describe("team setup guidance", () => {
     const named = await cafeAsync(d.home, d.addr, "team", "status", "access-team");
     expect(named.stdout).not.toContain("can run commands");
   });
+  // #296: the observer's description (where it records) is the text its playbook quotes; team
+  // status and team context show the same words, with the roster directory relative paths start at.
+  it("shows an observer's description in team status and team context (#296)", async () => {
+    const d = await startDaemon("desc-host", { mode: "root", noSupervisor: false });
+    cleanup.push(d.stop);
+    const roster = join(d.home, "desc-roster");
+    for (const dir of ["", "notes"]) mkdirSync(join(roster, dir), { recursive: true });
+    writeFileSync(join(roster, ".cafe"), [
+      "name: desc-team",
+      "team:",
+      "  members:",
+      "    - { name: orch, duty: orchestrator, dir: . }",
+      "    - { name: mon, duty: monitor, dir: notes, observer: true, access: write, description: \"Records anomalies in notes/ledger.md\" }",
+      "",
+    ].join("\n"));
+    const sync = await cafeAsync(d.home, d.addr, "team", "sync", "--dir", roster);
+    expect(sync.status, sync.stderr).toBe(0);
+    const status = await cafeAsync(d.home, d.addr, "team", "status", "--dir", roster);
+    expect(status.stdout).toContain("description: Records anomalies in notes/ledger.md");
+    const context = await cafeAsync(d.home, d.addr, "team", "context", "mon", "--dir", roster);
+    expect(context.status, context.stderr).toBe(0);
+    expect(context.stdout).toContain('Your roster description: "Records anomalies in notes/ledger.md"');
+    expect(context.stdout).toContain(`starts at the roster directory ${roster}`);
+  });
   it("uses the nearest readable parent team roster when a member copy is malformed (#239)", async () => {
     const d = await startDaemon("roster-fallback-cli", { mode: "root", noSupervisor: false });
     cleanup.push(d.stop);

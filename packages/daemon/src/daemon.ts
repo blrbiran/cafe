@@ -2884,12 +2884,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // #200: the playbook may only name tool parameters this member's process declared at registration.
     // v4-24: `self` carries the effective access too (a write observer got the read-only text before).
     const selfAccess = roster.find((entry) => entry.name === self.name)?.access;
-    const playbook = renderTeamPlaybook({ team: team.team, channel: team.channel, self: { name: self.name, ...(self.duty ? { duty: self.duty } : {}), online: true, ...(self.observer ? { observer: true } : {}), ...(self.toolFeatures?.length ? { toolFeatures: self.toolFeatures } : {}), ...(selfAccess ? { access: selfAccess } : {}) }, orchestrator: orch.name, roster, ...(rec.agent ? { runtime: rec.agent } : {}) });
+    // #296: the member's own description (a ledger path lives there) and the roster directory its
+    // relative paths start from; the directory is known only for a roster published on this Host.
+    const description = team.members.find((m) => m.name === self.name)?.description?.trim() || undefined;
+    const rosterDir = team.host === this.host ? this.store.getKv<Record<string, string>>("rosterOwners")?.[rosterKey(team)] : undefined;
+    const playbook = renderTeamPlaybook({ team: team.team, channel: team.channel, self: { name: self.name, ...(self.duty ? { duty: self.duty } : {}), online: true, ...(self.observer ? { observer: true } : {}), ...(self.toolFeatures?.length ? { toolFeatures: self.toolFeatures } : {}), ...(selfAccess ? { access: selfAccess } : {}) }, orchestrator: orch.name, roster, ...(rec.agent ? { runtime: rec.agent } : {}), ...(description ? { selfDescription: description } : {}), ...(rosterDir ? { rosterDir } : {}) });
     return {
       team: team.team,
       channel: team.channel,
       ...(team.revision !== undefined ? { revision: team.revision } : {}),
-      self: { name: self.name, ...(self.duty ? { duty: self.duty } : {}), mode: rec.mode },
+      self: { name: self.name, ...(self.duty ? { duty: self.duty } : {}), mode: rec.mode, ...(description ? { description } : {}), ...(rosterDir ? { rosterDir } : {}) },
       orchestrator: orch.name,
       roster,
       playbook,

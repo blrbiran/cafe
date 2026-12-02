@@ -87,4 +87,36 @@ describe("registration playbook carries the member's access (v4-24)", () => {
     expect(dev.roster.find((m) => m.name === "dev")?.access).toBe("write");
     expect(dev.roster.find((m) => m.name === "orch")?.access).toBe("read-only");
   });
+
+  // #296: the playbook said "the ledger named in your description" but the description never reached
+  // the member. Registration now quotes it with the roster directory its relative paths start at.
+  it("an observer sees its own roster description and the roster directory at registration (#296)", async () => {
+    const d = await startDaemon("pb296", { mode: "root" });
+    cleanup.push(d.stop);
+    mkdirSync(join(d.home, "notes"), { recursive: true });
+    d.daemon.publishRoster(d.home, TeamSpec.parse({
+      name: "lab", channel: "lab",
+      members: [
+        { name: "orch", duty: "orchestrator", channels: ["lab"] },
+        { name: "mon", duty: "monitor", observer: true, dir: "notes", access: "write", channels: ["lab"], description: "Records confirmed anomalies in notes/ledger.md" },
+        { name: "mon2", duty: "monitor", observer: true, dir: "notes", access: "write", channels: ["lab"] },
+      ],
+    }));
+    const enter = async (name: string) => {
+      const b = await barista(d.addr, identity(name, { team: "lab", teamChannel: "lab", member: name, duty: "monitor", channels: ["lab"] }));
+      cleanup.push(() => b.client.close());
+      return b.client.teamContext!;
+    };
+    const mon = await enter("mon");
+    expect(mon.self.description).toBe("Records confirmed anomalies in notes/ledger.md");
+    expect(mon.self.rosterDir).toBeTruthy();
+    expect(mon.playbook).toContain('Your roster description: "Records confirmed anomalies in notes/ledger.md"');
+    expect(mon.playbook).toContain(`starts at the roster directory ${mon.self.rosterDir}`);
+    expect(mon.playbook).toMatch(/ledger named in your roster description above/);
+    // Without a description the playbook says where to ask instead of pointing at nothing.
+    const mon2 = await enter("mon2");
+    expect(mon2.self.description).toBeUndefined();
+    expect(mon2.playbook).not.toMatch(/named in your (roster )?description/);
+    expect(mon2.playbook).toMatch(/no description naming an issue ledger: ask the orchestrator with to: "orch"/);
+  });
 });
