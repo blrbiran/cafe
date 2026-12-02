@@ -557,6 +557,17 @@ describe("pi extension", () => {
     expect(shown).toContain("reverseText implemented in src/index.js");
   });
 
+  // v4-22 rev.3 (r49 run C): a close with linked work still running tells the asker a report is
+  // coming instead of inviting a follow-up.
+  it("says a delegated task is still running when the close carries linkedOpen", () => {
+    const env = (event: Record<string, unknown>): ThreadEnvelope => ({ eventId: "e", threadId: "t1", orderId: "o1", host: "h", at: 1, event: event as never });
+    const running = describeThreadEvent(env({ type: "order.closed", status: "done", linkedOpen: 1 }), (id) => id);
+    expect(running).toContain("delegated work it started is still running");
+    expect(running).toContain("no need to follow up");
+    expect(running).not.toContain("To follow up");
+    expect(describeThreadEvent(env({ type: "order.closed", status: "done" }), (id) => id)).toContain("To follow up with whoever answered");
+  });
+
   it("cafe_ask: async replies are injected as cafe-reply; wait=true returns them", async () => {
     const { root, pi } = await setup();
     const other = await barista(root.addr, identity("gadgets", { tags: ["gadgets"] }));

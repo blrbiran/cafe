@@ -82,6 +82,10 @@ describe("team setup guidance", () => {
     expect(named.stdout).toMatch(/status-team.*0\/1 online/);
     expect(named.stdout).toContain("orch");
     expect(named.stdout).toContain("permissions managed by terminal");
+    // #127: read from the roster file, status says the declared access is not enforced for a TUI member.
+    const byDir = await cafeAsync(d.home, d.addr, "team", "status", "--dir", roster);
+    expect(byDir.status, byDir.stderr).toBe(0);
+    expect(byDir.stdout).toContain("access in .cafe not enforced");
     const all = await cafeAsync(d.home, d.addr, "team", "status", "--all");
     expect(all.status, all.stderr).toBe(0);
     expect(all.stdout).toMatch(/status-team.*0\/1 online/);
@@ -207,6 +211,22 @@ describe("team setup guidance", () => {
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).toContain(`cd '${roster}' && CAFE_TEAM_MEMBER=orch CAFE_TEAM_DIR='${roster}' omp`);
     expect(result.stdout).toContain("cafe extension install");
+  });
+});
+
+// v4-23 (#278): a typo channel used to fail routing silently and leave the channel behind.
+describe("cafe ask --channel <typo>", () => {
+  it("fails without creating the channel and suggests the real one", async () => {
+    const d = await startDaemon("r49cli");
+    cleanup.push(d.stop);
+    const helper = await barista(d.addr, identity("helper", { channels: ["teamlab"] }));
+    cleanup.push(() => helper.client.close());
+    const r = await cafeAsync(d.home, d.addr, "ask", "--channel", "teamlbb", "--async", "hello");
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("channel #teamlbb does not exist, so nothing was created");
+    expect(r.stderr).toContain("did you mean #teamlab?");
+    expect(r.stderr).not.toContain("this Order creates it");
+    expect(d.daemon.channels({ all: true }).some((c) => c.name === "teamlbb")).toBe(false);
   });
 });
 
@@ -380,6 +400,9 @@ describe("thread child results", () => {
   it("uses an older-page cursor for channel history, even when activity timestamps tie", async () => {
     const d = await startDaemon("cli-channel-page", { mode: "root" });
     cleanup.push(d.stop);
+    // v4-23: #history must exist (a registered Agent lists it) or an Order there is refused.
+    const keeper = await barista(d.addr, identity("keeper", { channels: ["history"], observer: true }));
+    cleanup.push(() => keeper.client.close());
     const [a, b] = await Promise.all(["First question", "Second question"].map((body) =>
       d.daemon.createOrder({ kind: "order", body, channel: "history" }),
     ));

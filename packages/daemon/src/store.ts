@@ -1338,6 +1338,11 @@ export class Store {
     return rows.map((r) => threadMeta(r.meta));
   }
 
+  /** v4-23: whether any Thread was ever written to this channel (indexed; one row at most). */
+  channelHasThreads(channel: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM threads WHERE channel = ? LIMIT 1").get(channel);
+  }
+
   /** Per-channel counts for /api/channels (v4-11). */
   channelStats(): { channel: string; threads: number; lastActivityAt: number; contentActivityAt: number }[] {
     const rows = this.db.prepare("SELECT COALESCE(channel, 'default') AS channel, COUNT(*) AS n, MAX(COALESCE(last_activity, created_at)) AS at, MAX(COALESCE(content_activity, last_activity, created_at)) AS content FROM threads GROUP BY COALESCE(channel, 'default')").all() as {

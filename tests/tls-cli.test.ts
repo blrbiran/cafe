@@ -61,10 +61,14 @@ describe("cafe root show", () => {
     writeFileSync(join(h, "tls", "ca.crt"), ca.cert);
     const r = cafe(h, "root", "show");
     expect(r.status).toBe(0);
-    expect(r.stdout).toContain(`cafe connect 10.1.2.3:47822 --token <token> --invite <code> --ca-fingerprint sha256:${ca.fingerprint256}`);
-    expect(r.stdout).toContain("cafe config get token");
+    // #281: with TLS one one-use code = one command, so the text points at `cafe host invite`
+    // instead of printing templates with <code>; --json keeps the template shape.
     expect(r.stdout).toContain("cafe host invite");
+    expect(r.stdout).toContain("10.1.2.3:47822");
+    expect(r.stdout).not.toContain("<code>");
     expect(r.stdout).not.toContain("s3cret-token-value");
+    const json = cafe(h, "--json", "root", "show");
+    expect(JSON.parse(json.stdout).join).toBe(`cafe connect 10.1.2.3:47822 --token <token> --invite <code> --ca-fingerprint sha256:${ca.fingerprint256}`);
   });
 
   it("says there is no CA when TLS is off", () => {

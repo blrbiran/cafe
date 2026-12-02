@@ -178,6 +178,9 @@ export function runMcp(opts: McpOptions): Promise<void> {
 
   /** Follow one Order over SSE until it closes or `seconds` pass. */
   const REPORT_POLL_MS = Number(process.env.CAFE_TEST_REPORT_POLL_MS) || 3000;
+  // v4-22 rev.3: once the delegated work has finished, wait at most this long for the report (the
+  // CLI's --report-wait default); a front door that never reports must not hold the whole budget.
+  const REPORT_GRACE_MS = Number(process.env.CAFE_TEST_REPORT_GRACE_MS) || 120_000;
   const waitOrder = async (threadId: string, orderId: string, seconds: number) => {
     const agents = new Map((await api<AgentRecord[]>("/api/agents")).map((a) => [a.agentId, a.address]));
     const who = (id?: string) => (id ? (agents.get(id) ?? id) : "?");
@@ -230,7 +233,12 @@ export function runMcp(opts: McpOptions): Promise<void> {
     // result report that follows. Wait for it within the same wait budget.
     let result = first;
     const awaitingReport = () => status === "done" && !result?.reports.length && (result?.taskStatus === "working" || result?.taskStatus === "awaiting_report");
+    let finishedAt: number | undefined;
     while (awaitingReport() && Date.now() + REPORT_POLL_MS <= deadline) {
+      if (result?.taskStatus === "awaiting_report") {
+        finishedAt ??= Date.now();
+        if (Date.now() - finishedAt >= REPORT_GRACE_MS) break;
+      } else finishedAt = undefined;
       await new Promise((r) => setTimeout(r, REPORT_POLL_MS));
       result = (await readResult()) ?? result;
     }
@@ -242,7 +250,12 @@ export function runMcp(opts: McpOptions): Promise<void> {
     for (const r of result?.reports ?? []) lines.push("", `## ${who(r.agentId)} (result report)`, r.text);
     if (notes.length) lines.push("", ...notes);
     if (!status) lines.push("", `Not answered yet. Call cafe_wait with threadId "${threadId}" to keep waiting, or cafe_cancel to give up.`);
-    else if (awaitingReport()) lines.push("", `The work was delegated and is still running (task status: ${result!.taskStatus}); its result report is not in yet. Call cafe_wait with threadId "${threadId}" to get it.`);
+    else if (awaitingReport()) {
+      lines.push("", result!.taskStatus === "awaiting_report"
+        // v4-22 rev.3: the delegated work is finished; only the front door's report is missing.
+        ? `The delegated work finished, but its result report is not in yet. Call cafe_wait with threadId "${threadId}" to get it.`
+        : `The work was delegated and is still running; its result report is not in yet. Call cafe_wait with threadId "${threadId}" to get it.`);
+    }
     else if (status === "done") lines.push("", `Ask a follow-up with cafe_ask and threadId "${threadId}".`);
     return { text: lines.join("\n"), isError: !!status && status !== "done" };
   };

@@ -205,6 +205,12 @@ export function describeThreadEvent(env: ThreadEnvelope, addr: (id: string) => s
       // v4-22: a result that arrived after the Order this session asked had closed.
       return `☕ Report from ${addr(ev.agentId)} on your earlier request (Order ${env.orderId}, threadId ${env.threadId}):\n\n${ev.text}`;
     case "order.closed":
+      // v4-22 rev.3: run C (r49) — told only "closed: done … follow up", the asker chased a result
+      // that was still being produced. Linked work still running means a report is coming.
+      if (ev.linkedOpen) {
+        // The count is a lower bound on a child Host, so no number is shown.
+        return `☕ Order ${env.orderId} closed: ${ev.status}, but delegated work it started is still running. The report will reach you here when it finishes; no need to follow up.`;
+      }
       return `☕ Order ${env.orderId} closed: ${ev.status}. To follow up with whoever answered, call cafe_ask with threadId "${env.threadId}".`;
     default:
       return undefined;

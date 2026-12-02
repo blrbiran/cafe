@@ -89,9 +89,11 @@ describe("projectTaskStatus", () => {
     expect(projectTaskStatus(parent({ reportedOrderId: "previous-order" }), [closedChild])).toBe("awaiting_report");
   });
 
-  it("uses the direct Order status after an agent-owned child closes", () => {
+  // v4-22 rev.3 (r49): an Agent asker waits for the report too; it reaches the Agent since v4-22.
+  it("waits for the report when an Agent asked and the delegated child closed", () => {
     const agentParent = parent({ from: { id: "front-door", address: "front-door@solo", host: "solo" }, origin: "agent" });
-    expect(projectTaskStatus(agentParent, [child({ status: "done", closedAt: 10 })])).toBe("done");
+    expect(projectTaskStatus(agentParent, [child({ status: "done", closedAt: 10 })])).toBe("awaiting_report");
+    expect(projectTaskStatus({ ...agentParent, reportedOrderId: agentParent.orderId }, [child({ status: "done", closedAt: 10 })])).toBe("done");
   });
 
   it("uses done after an owner-created child closes without requiring a front-door report", () => {

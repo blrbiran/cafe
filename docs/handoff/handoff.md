@@ -157,7 +157,7 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **A full channel page reads the answer from the journal (round 44, #123).** `meta.replies` keeps 600 chars; `?full=1` must return the journal's whole final reply and the HTTP route must not let the task projection re-summarize it.
 - **An `as` label is never shaped like an Agent address (round 44, #149).** `#`/`@` become `_`; provenance of a non-Agent caller stays a label.
 - **A hidden channel is only a marker (round 44, #119).** `hiddenChannels` (name → time) hides a channel from lists; nothing is renamed, merged or deleted; content activity after the mark (not a heartbeat) or a team using it lists it again; `default` cannot be hidden.
-- **`cafe ask`/`cafe wait` wait for the delegated task's report (round 45, #120).** After a front door closes its Order, the CLI keeps waiting while linked work runs (bounded only by `--timeout`) and, once it is done, up to `--report-wait` (120 s) for the report. Stopping that wait never cancels anything, and a stop after the stream saw the Order close never cancels it (`--timeout` still exits non-zero). Do not make a delegating front door's early close the end of the person's command again; `--no-wait-report` is the opt-out. MCP waits for running linked work within `wait_seconds` (an agent-origin task never enters `awaiting_report`, by the round-37 projection).
+- **`cafe ask`/`cafe wait` wait for the delegated task's report (round 45, #120).** After a front door closes its Order, the CLI keeps waiting while linked work runs (bounded only by `--timeout`) and, once it is done, up to `--report-wait` (120 s) for the report. Stopping that wait never cancels anything, and a stop after the stream saw the Order close never cancels it (`--timeout` still exits non-zero). Do not make a delegating front door's early close the end of the person's command again; `--no-wait-report` is the opt-out. MCP waits for running linked work within `wait_seconds`; since round 49 (v4-22 rev.3) an MCP/Agent asker also waits in `awaiting_report`, capped at 120 s after the work finished.
 - **A person is never a duty (round 45, #275).** `to:` naming a Customer, `cli`/`web`, or the person who asked up the parent chain fails `recipient_is_person` (with the report path) before roster/duty resolution; it must never resolve silently to a same-named duty. Order: the parent-chain asker first; then roster members and duties; a name that is both a duty and a person label/Customer is refused; a person-looking name alone last.
 - **Extension freshness reads only `processStartedAt` (round 45, #268).** A client that does not report it is "unknown", never fresh; `registeredAt` (moved by every reconnect) is shown as "connected", never compared with the extension; Codex/Claude Bridges are not judged.
 - **A clipped child conclusion says so (round 45, #274).** `subthread.closed.lastReply` is cut from the journal's whole reply (not the 600-char meta copy) and carries `truncated` + `length`; readers point at `cafe thread <child>`.
@@ -178,11 +178,63 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **The front door does not redo another asker's failed request (round 48).** Playbook: reply with what failed and how to retry; act only if the asker asks. Observed live twice (orch resent a person's failed review and test run after mon reported them).
 - **A reviewer runs the tests itself (round 48, owner chose option b).** Playbook (members): on review, `git checkout --detach <commit>` in your own directory, run the tests, paste the command and raw output, do not commit. teamlab: rev is `dir: worktrees/rev` (a detached worktree) with `access: write`.
 - **A misspelled recipient says "did you mean" (round 48).** `suggest.ts` (edit distance ≤ 1 for ≤ 4 chars, else ≤ 2); failure codes unchanged; an unknown name is "unknown target X" or, in a team channel, "no member or duty named X in team T" — never "duty X".
+- **An Order that reaches no one never creates a channel (round 49, v4-23 #278).** A fresh Order with an explicit channel that does not exist (exists = `default`, has a Thread, a team's, hidden, or listed by a registered Agent incl. offline) is refused before attachments are committed or anything is written: without `to:` always, with `to:` when the explicit decision has no target (that decision is then reused, never routed twice). An existing channel still records a failed Order. Do not move the guard after `commitAttachments`, and never treat `default` as new.
+- **Any asker waits for the report (round 49, v4-22 rev.3).** `awaiting_report` is not human-only any more (a report reaches an Agent since v4-22). `order.closed.linkedOpen` counts open linked children without clarifications and is shown without a number (a child Host sees a lower bound). An Agent-asked `awaiting_report` stays out of the Web "needs attention" list; MCP waits for a missing report at most 120 s after the work finished. Do not restore the human-only projection.
+- **A person's `as` label is weak evidence (round 49, v4-23).** It only replaces an "unknown" answer (`unknown_team`/`unknown_duty`), never a real member's or duty's state, and a duty with the same name always wins. It names the sender's own Thread with that person; it never hands out another person's Thread id.
+- **With TLS, `cafe root show` points at `cafe host invite` (round 49, #281).** No `--invite <code>` templates in the text; `--json` keeps `join`/`joinCommands`.
 - **The rail counts rosters, not only registered Agents (round 48, #126).** A member that disconnects leaves the registry, so `groupAgents`/`teamsIn` take `/api/teams` rosters too; a fully offline team shows `0/total`.
 
 ## 5. Waiting on the user (start the next session here)
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
+
+### 2026-12-02 — Dogfooding round 49: run C passes, any asker waits for its report, typos create no channel
+
+- **Resume / state at hand-off.** Work on `fix/dogfooding-r49`, merged into `main` (push only with the
+  owner's OK for this round). Check with `git status --short --branch` and
+  `git rev-list --left-right --count main...origin/main`. The live Root runs this code; `cafe doctor`
+  green. teamlab members are **stopped** (`cafe team start` in `cafe_teamtest/teamlab`). teamlab repo:
+  mon's ledger entry #1 committed (`ledger: mon's entry #1 …`); it has no remote.
+- **Owner decisions this round (2026-12-02).** Run C approved. Both r48 open questions: yes (an
+  Agent-asked task waits for its report; `to: <a person's label>` says it is a person and where to
+  answer). #278: refuse before creating (agent's recommendation). #128 c3: withdraw/narrow (no ledger
+  parsing in the product). Teams card wording changed without a prototype (owner OK). #39/#73: agent
+  recommendations given (close #39 as 延后 with a reopen trigger; #73 延后 until a concrete orca use
+  case — see the summary of this round).
+- **Live run C (paid, approved) — pass.** mon `cafe_ask`ed orch (`01M8T1S7MKXE8SSTSSS02AHQPC`), orch
+  delegated to dev (`01M8T1SB5KW0MAHY2V60T3BGZJ`, 15/15 raw output) and closed; orch then reported:
+  `order.reported` on mon's Order `01M8T1S7MKNF2ZE3F46HTEJ75V` (08:17:28), and mon's log has a
+  `cafe-reply` with `event: order.reported` ("Report from orch … on your earlier request"); Thread
+  `taskStatus done`, `reportedOrderId` set. Finding: the close told mon only "closed: done … follow up",
+  so mon sent a follow-up while dev was still working → fixed by v4-22 rev.3 (`linkedOpen`).
+- **What changed (code).**
+  - v4-22 rev.3: `awaiting_report` for any asker; `order.closed.linkedOpen` + "delegated work it
+    started is still running … no need to follow up"; Web keeps Agent-asked ones out of "needs
+    attention"; MCP waits ≤ 120 s for a missing report after the work finished.
+  - v4-23 (#278): a fresh Order to a non-existent channel that reaches no one is refused before
+    anything is written ("channel #x does not exist, so nothing was created (did you mean #y?)").
+    CLI failure path prints its warnings; existence check uses `?all=1`.
+  - v4-23: `to: <label of a person who asked>` → `recipient_is_person` naming the sender's own Thread
+    with that person (or "answer where they asked you").
+  - #281: `cafe root show` (TLS) points at `cafe host invite` + lists addresses; `--json` unchanged.
+  - #127: `cafe team status --dir` marks a TUI member whose `.cafe` access is not enforced.
+  - Teams card: "N failed in #channel" / "#channel 里失败 N".
+- **Verification.** typecheck; web build; full suite 1336 passed / 2 skipped before the review fixes; `routing:eval` 67/67;
+  `test:release` all ok (incl. real pi/omp probe); `test:claude-plugin` 6/6 (Claude 2.1.334).
+  Independent reviews: spec (approve with changes, 11 points folded in) and code (nothing serious; 1 medium — a named new channel was moved to the target's team channel — and 2 low, all fixed, regression test added). Final suite **1337 passed / 2 skipped**.
+- **Needs the owner:** push authorization for r49; #73 orca integration choice when there is a use
+  case.
+- **Ledger retest recommendations (plain text, read-only ledger; ledger last reviewed at round 47 code):**
+  - #280 → close (fixed round 48: the rail and the Teams count use /api/teams rosters; a fully offline team shows 0/total; screenshots output/playwright/r48-offline-team-1440.png and -390.png). Same fix closes #126 c2.
+  - #126 → close: c1/c3/c4 met earlier, c2 met in round 48 (see #280).
+  - #279 → close: owner chose option (b) in round 48; rev runs the tests itself in worktrees/rev (detached at the commit), verified live round 48 run A (15/15, raw output pasted).
+  - #278 → close: `cafe ask --channel teamlbb --async x` exits 1 with "no one is in this channel to receive it; address someone with to:; channel #teamlbb does not exist, so nothing was created (did you mean #teamlab?)" and /api/channels?all=1 does not list it; a reachable --to still creates the channel; tests/new-channel-guard.test.ts, tests/cli.test.ts.
+  - #281 → close: on a TLS Root `cafe root show` prints "run `cafe host invite` on this Root …" plus the addresses, no `<code>` template; `cafe --json root show` keeps join/joinCommands (tests/tls-cli.test.ts, tests/join-text.test.ts).
+  - #127 → close with revised c1: headless pi/omp read-only is enforced by the probe; a TUI member's access is ignored and now says so per member in `cafe team status --dir <roster>` ("access in .cafe not enforced: this terminal's own permissions apply"), and `team start/sync` print the notice.
+  - #128 → close with c3 withdrawn: the observer playbook already tells a write-access monitor to name the entry it wrote in its one-line message to the orchestrator (packages/protocol/src/index.ts, observer section); round 48 run B mon did that (teamlab ledger #1). The product does not parse ledgers.
+  - #39 → suggest close as 延后 with the trigger kept: reopen on the first reproducible misroute; routing:eval 67/67 guards regressions.
+  - #73 → suggest 延后 until there is a concrete orca use case (owner's choice of A1/A2 pending).
+  - New for the tester to verify (round 49): (a) mon asks orch for delegated work → mon is told "delegated work it started is still running … no need to follow up", then receives the report; (b) `to: <your as-label>` from an Agent → "is a person, not an Agent … Report back in Thread T"; (c) Web: an Agent-asked Thread waiting for its report is not in "needs attention".
 
 ### 2026-12-02 — Dogfooding round 48: reviewer runs tests, reports reach Agent askers, probe no longer blocks the daemon
 

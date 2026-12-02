@@ -39,7 +39,9 @@ export function bucketOf(t: ThreadMeta): Bucket {
   if (t.mirror) return "waiting_host";
   // #237: `awaiting_report` is "delegated work finished, the front door has not reported" — it is not
   // still running, so it must not sit in the active bucket or in the "in progress" count.
-  if (t.taskStatus === "awaiting_report") return "needs_report";
+  // v4-22 rev.3: an Agent-asked task now waits for its report too, but the Agent is the one waiting,
+  // not the person: it stays out of "needs attention" (it was "answered" before rev.3).
+  if (t.taskStatus === "awaiting_report" && t.origin !== "agent") return "needs_report";
   // #244: a clarification is only "waiting for you" while it can still be answered. Once its asker
   // is gone the daemon reports `state: "expired"`, and it must leave In progress — otherwise it
   // stays there forever (an escalation's events end when it closes). A missing `state` is an older

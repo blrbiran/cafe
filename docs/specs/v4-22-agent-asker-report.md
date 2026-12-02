@@ -131,3 +131,42 @@ final skips the report loop (one wake); (7) one wake per Order, later reports sh
 (8) cross-Host `cafe_result` limit documented. Confirmed by the review: 2.1 opens no new channel (the
 same recipient could already put any text in its final reply), subscriptions survive the close, no
 §4 decision is broken.
+
+## 8. rev.3 (round 49) — an Agent-asked task waits for its report too
+
+Owner decision 2026-12-02 (r48 open question 1, approved in r49). Live evidence, run C
+(`01M8T1S7MKXE8SSTSSS02AHQPC`): the report reached mon, but when orch closed mon's Order the wake said
+only "Order closed: done. To follow up … call cafe_ask", so mon sent a follow-up ("your reply closed my
+Order as done, but dev hasn't sent any results yet") — a second Order, extra turns on both sides.
+mon's own ledger entry (teamlab #1) names the same confusion: "the parent Orders say done before the
+delegated work had finished".
+
+The reason §3 kept the projection human-only — an Agent asker could never receive the report — is
+gone since rev.2. Changes:
+
+1. **Projection.** `projectTaskStatus` / `projectThreadTaskStatus` drop the `humanParent` condition:
+   any asker's task whose agent-created linked work finished without a report is `awaiting_report`.
+   Same exits as before (`order.reported`, or a final reply after every child closed); no timer.
+   MCP `cafe_wait` already waits on `awaiting_report` within `wait_seconds`.
+2. **The close says the work goes on.** `order.closed` gains an optional `linkedOpen`: the Order's
+   linked children still open when it closed, **clarifications excluded** (a question back to the
+   asker is not work going on), as the closing Host sees them — on a child Host a lower bound;
+   omitted when none is seen. The pi/omp renderer says, without a number: "Order O closed: done, but
+   delegated work it started is still running. The report will reach you here when it finishes; no
+   need to follow up." An older client ignores the field (`z.object` strips unknown keys; only
+   `order.created` is compared canonically).
+3. **Web.** An Agent-asked `awaiting_report` stays out of "needs attention" (bucket `answered`, as it
+   was before rev.3): the Agent is waiting, not the person. The card still says "delegated work
+   finished, no report yet". A person-asked one is unchanged (`needs_report`).
+4. **MCP.** MCP Orders are `cli:` + `origin: agent` and now enter `awaiting_report`. Once the work has
+   finished, `cafe_ask`/`cafe_wait` wait for the report at most 120 s (the CLI's `--report-wait`
+   default), then say "the delegated work finished, but its result report is not in yet".
+5. **Version skew.** On a child Host the Root's projection wins (`threadTaskStatuses`); an older Root
+   still answers `done` for an Agent-asked task until it is upgraded. Accepted.
+
+§3 "Projection unchanged" and §6 "no projection change" are superseded by this section, as is handoff
+§4 round 45's "an agent-origin task never enters `awaiting_report`". Independent review ("approve
+with changes") folded in: clarifications not counted and no number shown (2), Web bucket (3), MCP
+grace (4), version skew (5), §4 update. Tests: projection (agent parent → `awaiting_report`, then
+`done` after `order.reported`); daemon close with an open child carries `linkedOpen`; renderer text;
+Web bucket; MCP grace.

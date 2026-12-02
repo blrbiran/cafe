@@ -16,6 +16,10 @@ describe("Feed filter segments (#119)", () => {
     expect(inFilter(meta({ status: "done", replies: [{ agentId: "a", text: "x", at: 2 }] }), "attention")).toBe(false);
     expect(inFilter(meta({ status: "working" }), "attention")).toBe(false);
     expect(inFilter(meta({ status: "working" }), "all")).toBe(true);
+    // v4-22 rev.3: an Agent-asked task waiting for its report is the Agent's wait, not the person's.
+    const agentAsked = meta({ status: "done", taskStatus: "awaiting_report", origin: "agent", replies: [{ agentId: "a", text: "delegated", at: 2 }] } as Partial<ThreadMeta>);
+    expect(bucketOf(agentAsked)).toBe("answered");
+    expect(inFilter(agentAsked, "attention")).toBe(false);
   });
 
   // v4-20: a copy waiting on an offline machine is not in progress here.
