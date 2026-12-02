@@ -183,10 +183,67 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **A person's `as` label is weak evidence (round 49, v4-23).** It only replaces an "unknown" answer (`unknown_team`/`unknown_duty`), never a real member's or duty's state, and a duty with the same name always wins. It names the sender's own Thread with that person; it never hands out another person's Thread id.
 - **With TLS, `cafe root show` points at `cafe host invite` (round 49, #281).** No `--invite <code>` templates in the text; `--json` keeps `join`/`joinCommands`.
 - **The rail counts rosters, not only registered Agents (round 48, #126).** A member that disconnects leaves the registry, so `groupAgents`/`teamsIn` take `/api/teams` rosters too; a fully offline team shows `0/total`.
+- **A working member with a directory of its own can run commands by default (round 50, v4-24 #282).** `memberAccess(member, roster)` (`packages/protocol`) is the only rule: TUI → host-managed; explicit `access` wins; observer and front door → read-only; a working member whose roster `dir` is lexically the same as or nested with a TUI member's, an explicit writer's or another working member's → read-only (`shared`); otherwise write. Always judge against the **whole** roster (the API passes the file; a restore without it keeps defaults read-only). The launch hash keeps the **declared** access (`access ?? read-only`) so the upgrade is not seen as an edited roster; `team start` refuses a running worker whose launched access differs ("run cafe team sync"); `team sync` restarts it — an upward change only after the preflight, never as a safety stop. Do not add duty-name heuristics, do not silently downgrade an explicit writer, and do not let a default make a roster fail its own scope check. ADR-0005's read-only default still holds for `cafe barista start`.
+- **The playbook only asks a member for what it can do (round 50, v4-24).** Roster entries carry the effective access (none for TUI); a read-only member/observer is never told to run a shell command; the front door sees `(read-only)` markers and assigns command work elsewhere. The registration playbook and `cafe team context` pass `self.access`.
+- **A directory named `.cafe` is never a roster (round 50, #283).** Roster discovery only reads regular files; `~/.cafe` is the data home.
+- **Tests assert by cause, not by wall-clock upper bounds (round 50, #265).** Prove "closed by the reply/grace/cap" with a reason, a state or a gated target; a lower bound (`>=`) is fine. A test file that spawns a process goes in `PROCESS_TESTS`. No load-based worker cap (owner, r50).
 
 ## 5. Waiting on the user (start the next session here)
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
+
+### 2026-12-02 — Dogfooding round 50: members can run commands by default (v4-24), roster discovery, causal test asserts
+
+- **Resume / state at hand-off.** Work on `fix/dogfooding-r50`, merged into `main` and pushed (owner
+  authorized this round's push in advance; this handoff commit may follow on `main`). Check with
+  `git status --short --branch` and `git rev-list --left-right --count main...origin/main`. The live
+  Root runs this code (Web rebuilt, daemon restarted); `cafe doctor` "all checks passed". teamlab
+  members are **stopped** (`cafe team start` in `cafe_teamtest/teamlab`); its roster sets `access` on
+  every member except orch, so nothing changes for it (orch stays read-only as the front door).
+- **Owner decisions this round (2026-12-02).** Scope = #283, #265, #282. #282: a working headless
+  member should be able to run bash by default (owner: "otherwise what is the member for"); agent's
+  proposal accepted: default by structural role (front door/observer read-only). #265: no load-based
+  worker cap. #127 TUI access: keep (ignored + notice). Possible conflicts with earlier rulings: "do as
+  the agent suggests" (#282 narrows r48 option b to members that can run commands; ADR-0005 amended
+  for roster members only).
+- **What changed (code).**
+  - #283: `discoverTeamRoster` skips a directory named `.cafe`; with only `~/.cafe` above, the message
+    is "no team roster in this directory" (live: `cd ~ && cafe team status`).
+  - #265: 8 upper wall-clock asserts replaced by causal ones (routing-grace skip reason, unicast
+    `deadline` reason, mcp gated target, router-loading gated load, agent-liveness, notice-close with a
+    60 s deadline, cli-follow, daemon-start "still starting" absent); `bridge` joined `PROCESS_TESTS`.
+  - #282 / **v4-24** (spec `docs/specs/v4-24-member-default-access.md` rev.3, plan
+    `docs/plans/v4-24-…`): `memberAccess()`; supervisor start/sync/restore transition; overlap refusals
+    name the fix; playbook by access (and the pre-existing bug: a write observer got the read-only text
+    at registration); `cafe team start/sync` notice and `cafe team status` per-member access (local
+    roster only); README/README_zh (t1 gets its own dir), v4-11, ADR-0005.
+- **Reviews.** Spec: two independent rounds ("approve with changes": rev.1 3 high — false transition
+  claim, restore swallowing errors, TUI-root layouts failing — and rev.2 1 high — access-only revocation
+  not restarted; all folded in). Code: "approve with changes", no high; 1 medium (an upward change was a
+  safety stop before the preflight) + lows + a weakened notice-close test, all fixed with a regression
+  test.
+- **Verification.** typecheck; web build; full suite **1360 passed / 2 skipped** at load 137–155 (and
+  1359/2 at load 90–130 before the review fixes); `routing:eval` 67/67; `test:release` all ok (incl.
+  the real pi/omp read-only probe). One full run at load ~100 had a single failure in
+  `tests/bridge.test.ts > supervised native barista` (~1.6 s, not a timeout); not reproduced in 3 serial
+  + 6 parallel runs or the next full run; its message was not captured (the run's output was filtered)
+  — a single sample, not a confirmed defect. If it recurs, capture the full failure before changing it.
+  Live: `cafe team status --dir teamlab` shows "(read-only: cannot run commands)" for orch and "(can run
+  commands and change files)" for dev/rev/mon; `cafe team context orch` lists `orch/orchestrator
+  (read-only)` and the "Assign anything that needs a command" line.
+- **Needs the owner:** nothing blocking. Optional: a paid live run with a roster that omits `access`
+  (e.g. teamlab with `access` removed from dev) to see a default writer do a review end to end; #73
+  orca integration choice when there is a use case.
+- **Next session — start here.** (1) Read this entry and the four round-50 rules at the end of §4.
+  (2) Forward the ledger list below; wait for the retest. (3) Check `uptime` before blaming a flake
+  (load was 90–155 all round from ffmpeg and other sessions).
+- **Ledger retest recommendations (plain text, read-only ledger; ledger last reviewed at round 48 code):**
+  - #283 → close: from $HOME, `cafe team status` prints "no team roster in this directory. Use cafe team status <team> or cafe team status --all." with no "~/.cafe … is a directory" line; a real broken .cafe file is still listed (tests/team-roster-discovery.test.ts).
+  - #282 → close via v4-24: a headless member without access whose directory is its own now runs with its normal tools (can run tests); a read-only member's playbook says "You are read-only here: you can read files but cannot run commands …" and never "run its tests yourself"; the front door sees "(read-only)" markers (tests/playbook-access.test.ts, tests/member-default-access.test.ts). Check with `cafe team context <member> --dir <roster>` and `cafe team status --dir <roster>`.
+  - #265 → close: the named wall-clock asserts are gone (routing-grace, mcp, router-loading, agent-liveness, unicast-deadline, notice-close, cli-follow, cli daemon-start), bridge.test is in PROCESS_TESTS; full suite green twice at load 90–155 on a 10-core machine. Owner chose no load-based worker cap.
+  - #278, #281, #127, #128, #126, #279, #280 → as in the round 49 list below (fixed in r48/r49; the ledger's latest review was at r48 code).
+  - #39 → close as 延后 with the trigger kept. #73 → 延后 until a concrete orca use case.
+  - New for the tester to verify (round 50): (a) a roster where two working members share `dir: .` → both read-only, and `cafe team sync` says "Read-only by default because its directory is shared: a (with b) …"; (b) after upgrading, `cafe team sync` restarts a member whose default changed to write (team start alone says "run cafe team sync"); (c) an observer with `access: write` gets the ledger line right at registration (`cafe team context mon`).
 
 ### 2026-12-02 — Dogfooding round 49: run C passes, any asker waits for its report, typos create no channel
 
