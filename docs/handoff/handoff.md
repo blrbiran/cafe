@@ -205,9 +205,84 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **Result reports are backfilled at start (round 54, #292).** `backfillFinalReports` pages its own rows (`reportedWithoutFinalReportPage`, terminal + `reportedOrderId` + no `finalReport`) — **not** the `finalReplyAt` page, which skipped almost every reported Thread (caught on the live Root). Each row is replayed from the reported Order's own events (`readOrderEvents`; `afterCancel` by that Order's close). No events appended; `/api/health.finalReportBackfilled` counts it.
 - **Real runtime probes in tests get the probe's 30 s ceiling (round 54, #295).** The test home is always a cold profile (omp 19.4 ~12 s); never lower it below what a cold start takes. Local CLI health check budget is 2 s (`LOCAL_HEALTH_TIMEOUT_MS`).
 
+- **A cancelled Order stays cancelled (round 55, v4-29).** An Order pi already started (`w.seen`) and cancelled before its explicit final was accepted goes into `cancelledSeen` (by **orderId**, bounded 256). The model is told at the **top of the next Order's prompt** ("Before this Order: … was cancelled … needs no answer, report or decline"; a run the person took over gets "continue only if the person asks"), never by a separate runtime message (pi queues a `triggerTurn: false` message to the turn end, omp steers it). The pending notes clear only when that Order is seen. `cafe_reply({ finalResult })` naming another Thread/Order is refused (it used to finalize the active Order with the other Order's answer — live r55); a report or a delegation report to a cancelled Order is refused too (the daemon would accept it). In-memory: an extension restart forgets the list, the mismatch refusal still holds.
+- **The narration rule of v4-28 stays (round 55).** A one-line lead-in with a backtick is kept on purpose: re-scoring 44 real teamlab runs showed the backtick one-liners are decisions ("the Order says `tests/`, the repo uses `test/`"), not noise. Do not widen "narration" without new evidence.
+- **A decline carries `unavailable` into `meta.declines` (round 55).** The Web says "暂时接不了 / can't take it now" for it and "没能处理 · X 暂时接不了" when every decline is unavailable; "不归我管" is only for a topic decline. A target waiting at a dialog reads "X 在终端等人回答", and a task queued behind another dialog says it has not started and is handed back after ~2 min. A cancelled task reads "已取消 / Cancelled" everywhere.
+- **List views drop a result report of an earlier turn (round 55, #292).** `summaryMeta` and `--full` include `finalReport` only when `finalReport.orderId === meta.orderId`; the detail view keeps the stored field (with its orderId).
+- **A headless abort is cafe's dialog cap (round 55).** `finish(aborted)` declines with "stopped by cafe: the run kept opening dialogs …" on a non-TUI session and "stopped at the terminal …" on a TUI; never "the operator".
+
 ## 5. Waiting on the user (start the next session here)
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
+
+### 2026-12-03 — Dogfooding round 55: v4-25 live check, v4-29 cancelled Order stays cancelled, ledger residuals
+
+- **Resume / state at hand-off.** Work on `fix/dogfooding-r55`, merged into `main` locally (no conflicts)
+  and pushed to origin main (owner pre-authorized this round's push). Check with `git status --short
+  --branch` and `git log --oneline -12`. Live Root restarted on this code (Web rebuilt), `cafe doctor` all
+  checks passed; teamlab orch/dev/rev/mon restarted on the new extension (4/4). The owner committed the
+  Node 24 `package-lock.json` (`310d84c`): the old "do not commit the lockfile rewrite" rule is void.
+- **Owner decisions (2026-12-03).** r54 self-decisions approved. Scope: ledger residual batch 1 + 2. Paid
+  live runs (#297, #285) and the v4-25 live check (A and B) approved and done. Remove the teamlab `tui`
+  member (done: roster commit `d33317f` in teamlab). "Narration rule: drop backtick condition" was
+  approved, then **withdrawn by me on evidence** (see §4 round 55): re-scoring 44 real runs showed the
+  kept backtick one-liners are decisions, not noise. #289 "bounded wait for the observer question" not
+  done: `cafe_ask` has no timeout parameter (a schema change hits running members, #200) and an offline
+  observer is refused at routing; risk judged small.
+- **Tester feedback review.** Ledger high-water still 297, no new issues. An independent audit checked all
+  13 open items against the code (all fixed in code; several need live runs) and listed residual gaps;
+  the ones that held up are fixed below.
+- **Live runs (paid, approved).**
+  - #297 pass: headless pi dev, Thread `01M8VW64046E67QX1SVQAZFD5V` shows PROBE-EVIDENCE-START…END, a
+    blank line, PROBE-DONE.
+  - #285 pass: dirty tree with an uncommitted `pluralize`; dev committed only the test (`3dfb6ed`) and the
+    Thread `01M8VW6JYN5DG52RH4DG2HVPR6` carries "passes on the working tree … on a clean checkout the two
+    new tests fail"; it removed its temporary worktree. Probe reverted in teamlab (`git revert`), dev tree clean.
+  - v4-25 live (pi TUI `tui`, probe extension `/Users/biran/code/skills/orca/cafe_teamtest/dialog-probe.ts`
+    loaded with `pi -e`): A) `/dialog-probe` while idle → team status/API/Web show waiting; an Order queued
+    behind it was declined at 120 s with "waiting for an answer in its terminal"; mon woke and told orch;
+    answer → cleared. B) Order `01M8VVZYVE9ZBG2QPK66T15QZD` opened the dialog → task page waiting line;
+    `cafe cancel` → CLI, Web and the terminal said "answer it or press Esc"; Esc → next Order processed.
+  - **Found live:** the next Order (`01M8VW42B35QPHNDVFDN6J82M3`, "reply PONG-B") got the cancelled B's
+    answer, twice (reply + report): the model was never told B was cancelled, and `cafe_reply({ threadId:
+    B, finalResult: true })` ignored threadId and finalized the active Order → **v4-29**. Also Web: a task
+    queued behind a dialog read "working … will not time out"; an unavailable decline read "不归我管";
+    cancelled read "已停止等待".
+- **What changed.** `2c2c397` #285 playbook (writers may make a temporary clean checkout and remove it;
+  reviewer avoids a dirty directory; front door keeps the "not verified on a clean tree" caveat), #292
+  list views drop an earlier turn's report, #291 `cafe thread --order` prints that Order's body, #296
+  team status shows every member's description. `91a4dd0` #294 (question on stderr under --json/--quiet,
+  closing summary repeats open questions, --timeout help). `0924287` #293 abort reason. `4152efb` Web
+  waiting/unavailable/cancelled wording (`meta.declines[].unavailable`). `52348ac` spec
+  `docs/specs/v4-29-cancelled-order-stays-cancelled.md` rev.2 (independent review "approve with changes",
+  folded in). `1a4ea34` v4-29. `96f4fa3` team start "First-time setup" only when missing. `43a6a4f`
+  branch review fixes (no high; mediums: waiting check skipped answered targets, cancel racing a final,
+  team start runtime check once per kind; lows and test gaps fixed).
+- **Verification.** typecheck; web build; `routing:eval` 67/67; full suite **1450 passed / 2 skipped**
+  with 2 failures that pass on rerun alone (`tls-bootstrap`, `bridge`; earlier runs: `team-sessions`
+  "projects child work") — machine load average was 38–137 (XProtect etc.), the known load-sensitive
+  cross-Host tests; bisected: they fail with and without this round's daemon change. `test:release` all
+  ok incl. the real pi/omp probe. Live Root: doctor ok; Web screenshots `output/playwright/r55-*.png`.
+- **Needs the owner (next session).**
+  1. Close the `tui` pi terminal (removed from the roster), then `git -C <teamlab> worktree remove
+     worktrees/tui` and delete `cafe_teamtest/dialog-probe.ts` (kept for a v4-29 live recheck if wanted).
+  2. Optional paid live recheck of v4-29 on a pi TUI: Order B opens `dialog_probe`, `cafe cancel B`, Esc,
+     Order C "reply PONG" → C's prompt starts "Before this Order: … was cancelled", reply is PONG only.
+  3. Review this round's self-decisions: narration rule kept (evidence above); #289 observer wait not
+     bounded; unavailable decline label "没能处理 / Not handled" (covers not-started and stopped runs; no
+     `started` flag yet); headless abort reason neutral ("stopped before an answer … see the member's log").
+- **Known small items (not done).** A member removed from the roster shows as a raw id fragment on old
+  task pages (`70JAYV`, Web `whoName` fallback). Daemon-side refusal of reports to cancelled Orders
+  (claude/codex members) not done; v4-29 guards pi/omp in the extension only.
+- **Ledger retest recommendations (plain text, read-only ledger):**
+  - #297 → close: live r55 re-run of the r78 probe on headless pi passed (Thread 01M8VW64046E67QX1SVQAZFD5V shows PROBE-EVIDENCE-START…END then PROBE-DONE).
+  - #285 → close after retest: live r55 dirty-tree run; the Thread carries "working tree passes / clean checkout of 3dfb6ed fails 2"; playbook now allows the temporary clean checkout explicitly, asks to remove it, and tells a reviewer to use a clean checkout when its directory is dirty; the front door keeps the caveat (tests/playbook-access.test.ts r55).
+  - #293 → retest: live r55 on a pi TUI passed criteria 1–4 as designed (waiting shown in team status/API/Web; queued Order declined at 120 s; cancel says answer or press Esc; after Esc the next Order is processed). New: the cancelled run's answer no longer lands on the next Order (v4-29, tests/pi-extension.test.ts "v4-29"); a headless abort no longer blames "the operator". omp TUI still has no dialog signal (accepted gap).
+  - #294 → retest: with --json or --quiet the question now goes to stderr while the Order runs (stdout stays one JSON document); the closing summary repeats a still-open question (tests/cli-follow.test.ts r55).
+  - #292 → close after retest: /api/threads and channel --full drop a finalReport whose orderId is not the Thread's current Order (tests/final-report-meta.test.ts r55).
+  - #291 → close after retest: cafe thread <id> --order <orderId> prints that Order's whole body above its replies; --json has order.body (tests/cli.test.ts).
+  - #296 → close after retest: team status shows every member's description (300 chars, then a pointer to cafe team context <member> --dir …).
+  - #286, #287, #288, #289, #290, #295 → as the round 52–54 lists below.
 
 ### 2026-12-03 — Dogfooding round 54: ledger #295–#297 and #292 backfill (v4-28 run reply, description in playbook)
 
