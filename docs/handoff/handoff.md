@@ -207,7 +207,7 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 ### 2026-12-02 — Dogfooding round 53: Web for v4-25/#292, withdrawn Orders, v4-26 rev.3 observer read, v4-27 worktree default, Node 24
 
 - **Resume / state at hand-off.** Work on `fix/dogfooding-r53`, merged into `main` locally (no conflicts);
-  **not pushed** (push needs the owner's approval). Live Root restarted on this code (Web rebuilt), `cafe
+  pushed to origin main (owner authorized this round's push before leaving). Live Root restarted on this code (Web rebuilt), `cafe
   doctor` all checks passed. cafe reinstalled under **Node 24** (nvm default v24.22.3): `npm link`, `cafe
   daemon install` (launchd plist → node 24), `cafe mcp install` (Claude entry replaced; codex re-added),
   `cafe claude install` (marketplace argv → node 24; the `~/.claude/plugins/cache/.../cafe.json` still says
@@ -237,7 +237,26 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
   skipped**; `test:release` all ok incl. the real pi/omp read-only probe. Web e2e on a scratch daemon
   (`output/r53-seed.ts`, `output/r53-shots.py`): desktop 1440 and phone 390 screenshots
   `output/playwright/r53-{agents,teams,feed,waiting,cancelled}-{1440,390}.png`.
-- **Needs the owner.** (1) Open the `tui` member for the paid run. (2) Push authorization.
+- **Live run (paid, approved 2026-12-02) — mostly pass.**
+  - **v4-25 not exercised.** Asked the pi TUI member `tui` to call `ask_user_question`: it refused per
+    the playbook ("never ask through an interactive dialog tool") and escalated instead; the tool is not
+    installed in this pi (`~/.pi/agent/npm/node_modules/@juicesharp` absent). Thread
+    `01M8VPVMF0AQQJFDT1FJR1NQPC`; answered `B` with `cafe answer`, the member replied `B`. The Web/CLI
+    waiting display needs a real dialog with the owner at the terminal (next session; see below).
+  - **#294 pass.** `cafe ask --to dev` with an escalation: the blocking command printed "dev needs your
+    answer … cafe answer …" (Thread `01M8VQ2FPCMDTN2QHFWYXP76V3`, clarification
+    `01M8VQ2M4N4VFGM769HPZ8BNSB`). dev closed its Order 1.4 s after asking (it waits for the answer as a
+    new Order), so the print came on the close path, not the while-working poll (~3 s interval). Answer
+    `padLeft` → dev replied with it.
+  - **v4-26 end question pass.** Team task padLeft via the front door (Thread `01M8VQ3KE2AAMEBVYRX3BX7ZDS`):
+    orch → dev (commit `a377a3b` on `dev`) → rev (clean detached worktree, `node --test test/*.test.js`
+    28/28) → orch asked mon after both replied and quoted it ("No anomalies in either thread …"); report
+    closed `done`. mon is a write observer on omp and read detail with `cafe thread` (bash); the read-only
+    `observer/read` path is covered by tests only.
+- **Needs the owner (next session).** (1) v4-25 live: run any pi command that opens a dialog in the `tui`
+  terminal while it holds a cafe Order (or install a dialog tool), then check `cafe team status`, the Web
+  member/Feed/conversation pages, cancel the Order and see the "answer it or press Esc" notice. (2) Decide
+  whether to keep the teamlab `tui` member. (3) rev's follow-ups on padLeft are teamlab-only, not cafe.
 - **Ledger retest recommendations (plain text, read-only ledger):**
   - #288 → retest with v4-27: dev2 at worktrees/dev2 as its own git worktree, **without** access:, now defaults to write ("default for a working member: dev2"), starts, and /api/teams shows access write; a plain nested dir stays read-only; a hand-written gitTree is ignored (tests/team-roster-worktree.test.ts, tests/supervisor-team.test.ts v4-27).
   - #289 → retest: as r52, plus digest lines carry [thread <id>] and say how to read a clipped reply in full (tests/pi-extension.test.ts "latest reply"); criterion 2 "during the run" → owner decided the end question (v4-26 §4).
