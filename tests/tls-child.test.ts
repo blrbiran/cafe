@@ -128,7 +128,10 @@ describe("a TLS child daemon reaches a TLS Root", () => {
     try {
       const queued = await c.ask({ body: "check the receipt", to: "receipt-worker", deadlineMs: 3000 });
       const result = await untilClosed(c, queued.threadId, queued.orderId);
-      expect(result.filter(({ event }) => event.type === "order.delivered")).toHaveLength(1);
+      // r51: one full-suite run at load ~55 saw no delivery here (not reproduced in 18 parallel runs);
+      // if it recurs, the message says how the Order closed instead of a bare length mismatch.
+      const why = JSON.stringify({ types: result.map(({ event }) => event.type), closed: result.find(({ event }) => event.type === "order.closed")?.event, statusChecks });
+      expect(result.filter(({ event }) => event.type === "order.delivered"), why).toHaveLength(1);
       expect(result.find(({ event }) => event.type === "order.final-accepted")?.event).toMatchObject({ text: "receipt checkpoint recovered" });
       expect(executions).toBe(1);
     } finally {
