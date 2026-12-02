@@ -33,13 +33,14 @@ function fakePi() {
     },
   };
   let idle = true;
+  let mode = "rpc";
   const statuses: Array<string | undefined> = [];
   const notices: string[] = [];
   let aborts = 0;
   const ctx = (cwd: string) => ({
     cwd,
     hasUI: true,
-    mode: "rpc",
+    mode,
     isIdle: () => idle,
     abort: () => void aborts++,
     ui: { setStatus: (_k: string, t: string | undefined) => statuses.push(t), confirm: async () => true, notify: (m: string) => void notices.push(m) },
@@ -53,6 +54,7 @@ function fakePi() {
     notices,
     aborts: () => aborts,
     setIdle: (v: boolean) => (idle = v),
+    setMode: (v: string) => (mode = v),
     async fire(event: string, payload: any, cwd: string) {
       let last: unknown;
       for (const h of handlers.get(event) ?? []) last = await h(payload, ctx(cwd));
@@ -1209,4 +1211,56 @@ describe("finalResult on an Agent's Order (v4-22)", () => {
     const out = await pi.tools.get("cafe_reply").execute("f3", { finalResult: true, text: "status: feature done" });
     expect(String(out.content[0].text)).toMatch(/Final reply sent/);
   }, 30_000);
+});
+
+/** v4-25 (#293 b/c): pi's own dialog events make a TUI member say it is waiting for its person. */
+describe("a TUI member waiting at a dialog (v4-25)", () => {
+  it("reports the dialog, holds and then declines a new Order, and clears on answer", async () => {
+    process.env.CAFE_INJECT_TIMEOUT_MS = "300";
+    const { root, pi, c } = await setup();
+    pi.setMode("tui");
+    const me = () => root.daemon.registry.all().find((r) => r.address === "widgets#1@root");
+    // A slash command opened the dialog while pi had no run: the session is still not free.
+    await pi.fire("ui_prompt_start", { type: "ui_prompt_start", reason: "ui_prompt", kind: "select", title: "Pick A or B" }, dir);
+    await waitFor(() => me()?.waitingFor?.title === "Pick A or B");
+    expect(me()?.status).toBe("busy");
+    const a = await c.ask({ body: "do it", to: "widgets" });
+    const closed = await untilClosed(c, a.threadId);
+    expect(orders(pi)).toHaveLength(0);
+    const t = root.daemon.thread(a.threadId)!;
+    const declined = t.events.find((e) => e.event.type === "order.declined");
+    expect(declined?.event).toMatchObject({ reason: expect.stringContaining("waiting for an answer in its terminal: \"Pick A or B\"") });
+    expect(closed).toBeDefined();
+    await pi.fire("ui_prompt_end", { type: "ui_prompt_end", reason: "ui_prompt", kind: "select", title: "Pick A or B" }, dir);
+    await waitFor(() => me()?.waitingFor === undefined);
+    await waitFor(() => me()?.status === "idle");
+  });
+
+  it("wakes the observer once per dialog, however many digests list it", async () => {
+    writeFileSync(join(dir, ".cafe"), "name: demo\nteam:\n  members:\n    - { name: orch, duty: orchestrator }\n    - { name: widgets, observer: true }\n");
+    process.env.CAFE_TEAM_DIR = dir;
+    process.env.CAFE_TEAM_MEMBER = "widgets";
+    const { pi, root } = await setup(35);
+    const { CafeClient } = await import("@cafe/protocol/client");
+    const dev = new CafeClient({ daemon: root.addr });
+    cleanup.push(() => dev.close());
+    await dev.connect(identity("dev", { channels: ["demo"] }));
+    await dev.setWaitingFor({ kind: "select", title: "Pick A or B", since: 99 });
+    await waitFor(() => pi.sent.some((s) => s.options.triggerTurn && s.message.customType === "cafe-observation"), 5000);
+    const wake = pi.sent.find((s) => s.message.customType === "cafe-observation")!;
+    expect(wake.message.content).toContain('waiting for an answer in its terminal: "Pick A or B"');
+    // The same dialog listed again (e.g. alongside a Thread change) does not wake a second time.
+    await dev.setWaitingFor(undefined);
+    await dev.setWaitingFor({ kind: "select", title: "Pick A or B", since: 99 });
+    await new Promise((r) => setTimeout(r, 300));
+    await pi.fire("agent_settled", { type: "agent_settled", aborted: false }, dir);
+    expect(pi.sent.filter((s) => s.message.customType === "cafe-observation")).toHaveLength(1);
+  });
+
+  it("a dialog in a headless (rpc) session costs no status traffic", async () => {
+    const { root, pi } = await setup();
+    await pi.fire("ui_prompt_start", { type: "ui_prompt_start", reason: "ui_prompt", kind: "confirm", title: "x" }, dir);
+    await new Promise((r) => setTimeout(r, 200));
+    expect(root.daemon.registry.all().find((r) => r.address === "widgets#1@root")?.waitingFor).toBeUndefined();
+  });
 });

@@ -7,7 +7,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Command, CommanderError } from "commander";
-import { afterCancelEventIds, isOrchestratorDuty, memberAccess, onlineVersions, orderReplyView, renderTeamPlaybook, SUBTHREAD_REPLY_CHARS, subthreadReplyNote, type AgentRecord, type DaemonRecord, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { afterCancelEventIds, isOrchestratorDuty, waitingText, memberAccess, onlineVersions, orderReplyView, renderTeamPlaybook, SUBTHREAD_REPLY_CHARS, subthreadReplyNote, type AgentRecord, type DaemonRecord, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { assertDaemonAddress, cafeHome, CONFIG_KEYS, configApplyMode, configKeyPath, isConfigKey, configInitialized, homeId, defaultExtensionPath, diffConfig, discoverRoots, formatRoutingStats, listRouterModels, loadConfig, runDaemon, saveConfig, setConfigValue, type RoutingStats } from "@cafe/daemon";
 import { fingerprintOf, generateHostKeyPair, hostIdFromCertificate, issuedBy, issueLeaf, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, sanList } from "../../daemon/src/tls/certs.ts";
@@ -112,6 +112,8 @@ function isLocalDaemon(): boolean {
 }
 
 interface CancelResult {
+  /** v4-25: targets still waiting at a dialog in their terminal after the cancel. */
+  waiting?: Array<{ address: string; title?: string; since: number }>;
   cascaded?: Array<{ threadId: string; orderId: string }>;
   notInThisDaemon?: Array<{ threadId: string; orderId: string; host: string }>;
   partial?: boolean;
@@ -1194,6 +1196,9 @@ program
     for (const child of result.cascaded ?? []) console.log(`  cancelled linked task ${child.threadId} (${child.orderId})`);
     for (const child of result.notInThisDaemon ?? []) console.log(`  linked task ${child.threadId} (${child.orderId}) runs on ${child.host}; cancel it there`);
     if (result.partial) console.log("  note: this Host could not enumerate every linked task");
+    if (!JSON_OUT) for (const w of result.waiting ?? []) {
+      console.log(`  ${waitingText(w.address, w)}; someone must answer or close it there before it takes new work`);
+    }
   });
 
 /** User-added aliases only (legacy names and the stable id are not display candidates). */
@@ -1220,7 +1225,7 @@ program
     const lines = list
       .sort((a, b) => a.address.localeCompare(b.address))
       // #207: show the Thread an agent is on, the same projection the Teams page uses.
-      .map((a) => `${a.status.padEnd(7)} ${a.role.padEnd(8)} ${runsAs(a).padEnd(12)} ${displayAddress(a, snap.daemons).padEnd(28)} ${a.description}${a.scope.length ? ` [${a.scope.join(", ")}]` : ""}${a.currentThread ? `  ▶ ${a.currentThread}` : ""}`);
+      .map((a) => `${a.status.padEnd(7)} ${a.role.padEnd(8)} ${runsAs(a).padEnd(12)} ${displayAddress(a, snap.daemons).padEnd(28)} ${a.description}${a.scope.length ? ` [${a.scope.join(", ")}]` : ""}${a.currentThread ? `  ▶ ${a.currentThread}` : ""}${a.waitingFor ? `\n        ⏸ ${waitingText(a.address, a.waitingFor)}` : ""}`);
     out(lines.join("\n") || "(no agents)", list);
   });
 
@@ -2335,6 +2340,7 @@ team
       ...(m.processStartedAt ? { processStartedAt: m.processStartedAt } : {}),
       ...(m.agent ? { agent: m.agent } : {}),
       ...(m.toolProblem ? { toolProblem: m.toolProblem } : {}),
+      ...(m.waitingFor ? { waitingFor: m.waitingFor } : {}),
       ...(m.mode === "tui" && ignoredAccess.includes(m.name) ? { accessIgnored: true } : {}),
       ...(localMembers && m.mode !== "tui" ? accessFields(m.name) : {}),
     }));
@@ -2347,7 +2353,7 @@ team
     const extFresh = extensionFreshness(defaultExtensionPath());
     const started = (r: any) => (r.processStartedAt ? ` started ${time(r.processStartedAt)}` : r.registeredAt ? ` connected ${time(r.registeredAt)}` : "");
     const staleNote = (r: any) => memberFreshnessNote(r, extFresh?.missing ? undefined : extFresh?.mtime);
-    const lines = rows.map((r: any) => `${r.status.padEnd(8)} ${r.member.padEnd(16)} ${r.duty.padEnd(14)} ${r.mode.padEnd(8)} ${r.address}${r.mode === "tui" ? (r.accessIgnored ? " (access in .cafe not enforced: this terminal's own permissions apply)" : " (permissions managed by terminal)") : ""}${r.accessNote ?? ""}${r.observer ? " (observer)" : ""}${r.currentThread ? `  thread ${r.currentThread}` : ""}${r.status !== "offline" ? started(r) : ""}${staleNote(r)}${r.status !== "offline" && r.toolProblem ? ` [${toolProblemNote(r.toolProblem)}]` : ""}`);
+    const lines = rows.map((r: any) => `${r.status.padEnd(8)} ${r.member.padEnd(16)} ${r.duty.padEnd(14)} ${r.mode.padEnd(8)} ${r.address}${r.mode === "tui" ? (r.accessIgnored ? " (access in .cafe not enforced: this terminal's own permissions apply)" : " (permissions managed by terminal)") : ""}${r.accessNote ?? ""}${r.observer ? " (observer)" : ""}${r.currentThread ? `  thread ${r.currentThread}` : ""}${r.status !== "offline" ? started(r) : ""}${staleNote(r)}${r.status !== "offline" && r.toolProblem ? ` [${toolProblemNote(r.toolProblem)}]` : ""}${r.waitingFor ? `\n         ⏸ ${waitingText(r.member, r.waitingFor)}` : ""}`);
     out(
       [
         heading(t),

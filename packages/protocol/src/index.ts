@@ -472,6 +472,26 @@ export function channelsOf(a: { channels?: string[] }): string[] {
   return a.channels?.length ? a.channels : [DEFAULT_CHANNEL];
 }
 
+/**
+ * v4-25 (#293): the session itself reported that it is waiting at a dialog for the person at its
+ * terminal. Recorded from the runtime's own event, never inferred from silence. `threadId`/`orderId`
+ * are set only when the dialog opened inside that Order's run. `title` is untrusted model text,
+ * clipped by the reporter; views quote it.
+ */
+export const WaitingFor = z.object({
+  kind: z.enum(["select", "confirm", "input", "editor", "custom"]),
+  title: z.string().max(120).optional(),
+  since: z.number(),
+  threadId: z.string().optional(),
+  orderId: z.string().optional(),
+});
+export type WaitingFor = z.infer<typeof WaitingFor>;
+
+/** v4-25: one plain-language line for an Agent waiting at a dialog. */
+export function waitingText(name: string, w: Pick<WaitingFor, "title" | "since">): string {
+  return `${name} is waiting for an answer in its terminal${w.title ? `: "${w.title}"` : ""} (since ${new Date(w.since).toLocaleTimeString()})`;
+}
+
 /** A Registry entry. */
 export const AgentRecord = AgentIdentity.extend({
   agentId: z.string(),
@@ -494,6 +514,8 @@ export const AgentRecord = AgentIdentity.extend({
   memberDirMismatch: z.boolean().optional(),
   /** #130: the Orders this Agent is working on right now, newest last (an Agent may hold several). */
   activeOrders: z.array(z.object({ threadId: z.string(), orderId: z.string() })).optional(),
+  /** v4-25: the session reported a dialog waiting for the person at its terminal. */
+  waitingFor: WaitingFor.optional(),
 });
 export type AgentRecord = z.infer<typeof AgentRecord>;
 
@@ -1133,6 +1155,11 @@ export const ChannelDigest = z.object({
     closedAt: z.number(),
   })).optional(),
   partial: z.boolean().optional(),
+  /**
+   * v4-25: Agents in this channel waiting at a dialog right now, read from the Registry when the
+   * digest is built. Independent of the Thread cursor (#261): a dialog is not Thread content.
+   */
+  waiting: z.array(WaitingFor.extend({ agentId: z.string(), address: z.string() })).optional(),
 });
 export type ChannelDigest = z.infer<typeof ChannelDigest>;
 

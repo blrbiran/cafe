@@ -9,6 +9,7 @@ import {
   type AgentIdentity,
   type AgentRecord,
   type AgentStatus,
+  type WaitingFor,
   type Attachment,
   type ChannelDigest,
   type CreateOrderParams,
@@ -477,8 +478,8 @@ export class CafeClient {
             this.setTeamContext(registered.teamContext);
             // #293 (r76): a reconnect (or a daemon restart) registers this process as idle; a session
             // still working must say so again, or the Agent looks free while it holds an Order.
-            if (this.lastStatus && this.lastStatus !== registered.status) {
-              void peer.request(Methods.agentStatus, { status: this.lastStatus }).catch(() => {});
+            if ((this.lastStatus && this.lastStatus !== registered.status) || this.lastWaitingFor) {
+              void peer.request(Methods.agentStatus, this.statusParams(this.lastStatus ?? registered.status)).catch(() => {});
             }
             // With no advertisement, the echo still proves support: an old Daemon strips these.
             const lost: string[] = [];
@@ -688,10 +689,23 @@ export class CafeClient {
 
   async setStatus(status: AgentStatus): Promise<void> {
     this.lastStatus = status;
-    if (this.peer && this.record) await this.peer.request(Methods.agentStatus, { status });
+    if (this.peer && this.record) await this.peer.request(Methods.agentStatus, this.statusParams(status));
+  }
+  /**
+   * v4-25: the session is (or is no longer) waiting at a dialog. Every later `agent/status` carries
+   * it, so a plain `setStatus("busy")` never wipes it; a missing field means "not waiting".
+   */
+  async setWaitingFor(waitingFor: WaitingFor | undefined): Promise<void> {
+    this.lastWaitingFor = waitingFor;
+    const status = this.lastStatus ?? "busy";
+    if (this.peer && this.record) await this.peer.request(Methods.agentStatus, this.statusParams(status));
+  }
+  private statusParams(status: AgentStatus): { status: AgentStatus; waitingFor?: WaitingFor } {
+    return { status, ...(this.lastWaitingFor ? { waitingFor: this.lastWaitingFor } : {}) };
   }
   /** #293 (r76): the status this process last reported; a re-registration starts at idle, so it is re-sent. */
   private lastStatus: AgentStatus | undefined;
+  private lastWaitingFor: WaitingFor | undefined;
 
   /**
    * External session id stored by this Agent's Daemon for a cafe Thread (bridged Codex / Claude Baristas).

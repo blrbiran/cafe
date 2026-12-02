@@ -44,7 +44,8 @@ import {
   projectTaskStatus,
   projectThreadTaskStatus,
   type AgentRecord,
-  type AgentStatus,
+  AgentStatus,
+  WaitingFor,
   type Attachment,
   type EventActor,
   HostIdentity,
@@ -493,6 +494,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private digestSince = new Map<string, number>();
   /** #132: the last Thread a channel's digest covered at `digestSince` (the cursor's tie-breaker). */
   private digestSinceThread = new Map<string, string>();
+  /** v4-25: the waiting set last sent per channel, so a steady dialog is not re-sent every interval. */
+  private digestWaitingSig = new Map<string, string>();
   private followupProjectionTimer?: ReturnType<typeof setInterval>;
   private followupProjectionCursor?: { createdAt: number; threadId: string };
 
@@ -1260,7 +1263,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         if (rec) rec.online = false;
         this.noteHostSeen(host, true);
         // Agents behind a disconnected Daemon go offline in the Registry.
-        const offline = this.registry.all().filter((r) => r.host === host).map((r) => ({ ...r, status: "offline" as const }));
+        const offline = this.registry.all().filter((r) => r.host === host).map(({ waitingFor: _w, ...r }) => ({ ...r, status: "offline" as const }));
         if (offline.length) this.broadcastDelta(this.registry.upsert(offline));
         this.emitDaemons();
         this.log(`daemon ${host} disconnected`);
@@ -1369,10 +1372,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const teamContext = this.teamContextFor(record);
       return teamContext ? { ...record, teamContext } : record;
     });
-    peer.on(Methods.agentStatus, (raw: { status: AgentStatus }) => {
+    peer.on(Methods.agentStatus, (raw: { status: AgentStatus; waitingFor?: unknown }) => {
       const rec = peer.meta.agentId ? this.local.get(peer.meta.agentId) : undefined;
-      if (rec && rec.status !== raw.status) {
-        const next = { ...rec, status: raw.status, lastSeenAt: Date.now() };
+      const status = AgentStatus.safeParse(raw?.status);
+      if (!rec || !status.success) return {};
+      // v4-25: a dialog the session reported travels with every status; an absent or invalid field
+      // means "not waiting". Validate it: the title is model text that reaches other Hosts.
+      const parsed = raw.waitingFor === undefined ? undefined : WaitingFor.safeParse(raw.waitingFor);
+      const waitingFor = parsed?.success && status.data !== "offline" ? parsed.data : undefined;
+      if (rec.status !== status.data || JSON.stringify(rec.waitingFor) !== JSON.stringify(waitingFor)) {
+        const { waitingFor: _old, ...rest } = rec;
+        const next = { ...rest, status: status.data, lastSeenAt: Date.now(), ...(waitingFor ? { waitingFor } : {}) };
         this.local.set(rec.agentId, next);
         this.publishAgents([next]);
       }
@@ -1661,7 +1671,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
             mode: m.mode,
             dir: m.dir,
             ...(m.observer ? { observer: true } : {}),
-            ...(a ? { address: a.address, status: a.status, registeredAt: a.registeredAt, ...(a.activeThreadId ? { currentThread: a.activeThreadId } : {}), ...(a.processStartedAt ? { processStartedAt: a.processStartedAt } : {}), ...(a.agent ? { agent: a.agent } : {}), ...(a.toolFeatures?.length ? { toolFeatures: a.toolFeatures } : {}), ...(a.toolProblem ? { toolProblem: a.toolProblem } : {}) } : {}),
+            ...(a ? { address: a.address, status: a.status, registeredAt: a.registeredAt, ...(a.activeThreadId ? { currentThread: a.activeThreadId } : {}), ...(a.processStartedAt ? { processStartedAt: a.processStartedAt } : {}), ...(a.agent ? { agent: a.agent } : {}), ...(a.toolFeatures?.length ? { toolFeatures: a.toolFeatures } : {}), ...(a.toolProblem ? { toolProblem: a.toolProblem } : {}), ...(a.waitingFor && a.status !== "offline" ? { waitingFor: a.waitingFor } : {}) } : {}),
           };
         });
         const threads = [...this.metas.values()].filter((m) => (m.channel ?? DEFAULT_CHANNEL) === t.channel);
@@ -1927,7 +1937,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // shown, the cursor advances exactly past them, and everything newer (ties at the same
       // millisecond and a backlog beyond this 200-row page included) follows on the next interval.
       const changed = this.store.listThreadsInByContentAfter(channel, { at: since, threadId: this.digestSinceThread.get(channel) ?? "" }, 200);
-      if (!changed.length) continue;
+      // v4-25: who is waiting at a dialog, read from the Registry now. It is not Thread content and
+      // never moves the cursor (#261); a change in it alone is worth one digest, a steady state is not.
+      const waiting = this.registry.all()
+        .filter((r) => r.waitingFor && r.status !== "offline" && channelsOf(r).includes(channel))
+        .map((r) => ({ agentId: r.agentId, address: r.address, ...r.waitingFor! }));
+      const waitingSig = JSON.stringify(waiting.map((w) => [w.agentId, w.since]));
+      const waitingChanged = waitingSig !== (this.digestWaitingSig.get(channel) ?? "[]");
+      this.digestWaitingSig.set(channel, waitingSig);
+      if (!changed.length && !waitingChanged) continue;
+      if (!changed.length && !waiting.length) continue;
       const visible = changed.slice(0, 20);
       const omitted = changed.slice(20);
       const overflow = omitted.length > 0;
@@ -1968,8 +1987,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
             : [],
         ),
         ...(this.isRoot ? {} : { partial: true }),
+        ...(waiting.length ? { waiting } : {}),
       };
       for (const rec of observers) if (channelsOf(rec).includes(channel)) this.notifyAgent(rec.agentId, Methods.channelDigest, { digest });
+      if (!visible.length) continue;
       // A channel cursor is global (one digest per channel per interval); persisting it is what
       // stops a restart from replaying stored activity to a new observer (v4-11 review).
       // #132: advance exactly past the newest Thread shown (time AND id), never to "now": a Thread
@@ -5155,6 +5176,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     cascaded?: Array<{ threadId: string; orderId: string }>;
     notInThisDaemon?: Array<{ threadId: string; orderId: string; host: string }>;
     partial?: boolean;
+    waiting?: Array<{ address: string; title?: string; since: number }>;
   } {
     if (typeof threadId !== "string" || !threadId || typeof orderId !== "string" || !orderId) {
       throw new RpcError("bad_request", "threadId and orderId are required to cancel an Order");
@@ -5191,10 +5213,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     } else {
       throw new RpcError("not_order_owner", "only the requester or a local operator can cancel this Order");
     }
+    // v4-25: a target still waiting at a dialog stays stuck after the cancel; say so instead of
+    // implying it is free. Read from the Registry copy, so a remote target is covered too.
+    const waiting = [...t.targets.keys()].flatMap((id) => {
+      const rec = this.registry.get(id);
+      return rec?.waitingFor && rec.status !== "offline" ? [{ address: rec.address, since: rec.waitingFor.since, ...(rec.waitingFor.title ? { title: rec.waitingFor.title } : {}) }] : [];
+    });
     this.emitEvent(t.order, { type: "order.cancelled", by: actor?.kind === "operator" ? "operator" : t.order.from.address }, { actor });
     this.close(t, "cancelled");
     const cascade = this.cascadeCancel(t.order.threadId, t.order.orderId, actor);
     return {
+      ...(waiting.length ? { waiting } : {}),
       ...(cascade.cascaded.length ? { cascaded: cascade.cascaded } : {}),
       ...(cascade.notInThisDaemon.length ? { notInThisDaemon: cascade.notInThisDaemon } : {}),
       ...(cascade.partial ? { partial: true } : {}),
@@ -7030,7 +7059,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!online) {
       // Remote agents become unreachable unless their Daemon can be reached directly (ADR-0004).
       const remote = this.registry.all().filter((r) => r.host !== this.host && r.status !== "offline" && !this.peerUrls.has(r.host));
-      if (remote.length) this.registry.upsert(remote.map((r) => ({ ...r, status: "offline" as const })));
+      if (remote.length) this.registry.upsert(remote.map(({ waitingFor: _w, ...r }) => ({ ...r, status: "offline" as const })));
     }
     this.emitDaemons();
   }
