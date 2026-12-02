@@ -135,11 +135,13 @@ describe("team path authorization", () => {
     }
   });
 
-  it("defaults headless members to read-only and labels TUI host-managed", () => {
-    expect(effectiveMemberAccess({ mode: "headless" })).toBe("read-only");
-    expect(effectiveMemberAccess({ mode: "headless", access: "write" })).toBe("write");
-    expect(effectiveMemberAccess({ mode: "tui" })).toBe("host-managed");
-    expect(() => effectiveMemberAccess({ mode: "tui", access: "write" })).toThrow(/TUI.*access|access.*TUI/i);
+  // v4-24: a working member with a directory of its own defaults to write; the front door reads.
+  it("defaults a working headless member to write, the front door to read-only, and labels TUI host-managed", () => {
+    expect(effectiveMemberAccess({ name: "dev", mode: "headless" }, [])).toBe("write");
+    expect(effectiveMemberAccess({ name: "orch", mode: "headless", duty: "orchestrator" }, [])).toBe("read-only");
+    expect(effectiveMemberAccess({ name: "dev", mode: "headless", access: "read-only" }, [])).toBe("read-only");
+    expect(effectiveMemberAccess({ name: "t", mode: "tui" }, [])).toBe("host-managed");
+    expect(() => effectiveMemberAccess({ name: "t", mode: "tui", access: "write" }, [])).toThrow(/TUI.*access|access.*TUI/i);
   });
 });
 

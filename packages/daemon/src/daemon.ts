@@ -36,6 +36,7 @@ import {
   compactHistoryText,
   formatAddress,
   isOrchestratorDuty,
+  memberAccess,
   ChannelName,
   parseAddress,
   orderReplyView,
@@ -2366,7 +2367,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const rosters: Array<{ directory: string; team: TeamSpec }> = [];
     for (const [key, record] of this.teamRecords) {
       if (record.host !== this.host || !record.authoritative || record.removed || !owners[key]) continue;
-      if (!record.members.some((member) => member.mode === "tui" || member.access === "write")) continue;
+      if (!record.members.some((member) => member.mode === "tui" || memberAccess(member, record.members).access === "write")) continue;
       rosters.push({ directory: owners[key], team: { name: record.team, channel: record.channel, members: record.members } });
     }
     supervisor.bootstrapRosterWriteScopes(rosters);

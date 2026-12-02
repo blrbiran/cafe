@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { loadIdentity } from "@cafe/protocol/cafe-file";
 import { TeamLaunchSpec, type TeamMember, type TeamSpec } from "@cafe/protocol";
-import { canonicalPathOrMissing, effectiveMemberAccess, validateMemberPath } from "./team-paths.ts";
+import { canonicalPathOrMissing, declaredMemberAccess, effectiveMemberAccess, validateMemberPath } from "./team-paths.ts";
 import { openWorkerLog, type RotatingLog } from "./proc/cappedLog.ts";
 import { WorkerLogFilter } from "./proc/logFilter.ts";
 import { probeGroup, readProcessStart, signalGroup } from "./proc/processStart.ts";
@@ -29,7 +29,8 @@ export interface BaristaSpec {
   /** With `tui`: the Codex thread to use. */
   thread?: string;
   /** v4-11: this spec starts one worker per roster member; `dir` is the roster directory. */
-  team?: { rosterDir: string; spec: TeamSpec };
+  /** v4-24: `roster` is the full roster `spec` was taken from; access defaults are judged against it. */
+  team?: { rosterDir: string; spec: TeamSpec; roster?: TeamSpec["members"] };
 }
 
 export interface Worker {
@@ -256,6 +257,11 @@ function captureWriteScope(path: string): WriteScope {
     if (dirname(dir) === dir) break;
   }
   return { path, ancestors };
+}
+
+/** v4-24: the one-line fix for a refused writer (a TUI member's access cannot be set). */
+function overlapFix(member: { name: string; mode?: string }): string {
+  return member.mode === "tui" ? "" : `; give ${member.name} a directory of its own (for example a git worktree), or set access: read-only on ${member.name}`;
 }
 
 function writeScopesOverlap(a: WriteScope, b: WriteScope): boolean {
@@ -553,7 +559,7 @@ export class Supervisor {
           const latest = this.syncStates();
           const current = latest[dir]!;
           const wanted = target.members.filter((member) => current.members[member.name]?.wanted);
-          if (wanted.length) this.startTeam(dir, { ...target, members: wanted }, false);
+          if (wanted.length) this.startTeam(dir, { ...target, members: wanted }, false, target.members);
           this.save();
           current.intent = undefined;
           current.pendingSpec = undefined;
@@ -608,12 +614,23 @@ export class Supervisor {
             const wanted = state.spec.members.filter((member) => state.members[member.name]?.wanted);
             if (!wanted.length) continue;
             spec.team.spec = { ...state.spec, members: wanted };
+            spec.team.roster = state.spec.members;
+            // v4-24 (review): the scope file exists after the first migration, so nothing else would
+            // reserve a member that now writes by default; reserve before it starts.
+            if (!this.isRelocatedRoot(resolve(spec.team.rosterDir))) {
+              try { this.commitRosterWriteScopes(spec.team.rosterDir, state.spec); }
+              catch (error) {
+                result.skipped.push(`${spec.team.rosterDir}: ${String((error as Error).message)}`);
+                continue;
+              }
+            }
           }
           if (spec.team && this.isRelocatedRoot(resolve(spec.team.rosterDir))) continue;
           try {
             this.start(spec, false);
-          } catch {
-            // e.g. directory no longer exists
+          } catch (error) {
+            // e.g. directory no longer exists; v4-24: said in the daemon log instead of dropped.
+            result.skipped.push(`${spec.team?.rosterDir ?? spec.dir}: ${String((error as Error).message)}`);
           }
         }
       } catch {
@@ -666,7 +683,7 @@ export class Supervisor {
         child.scope.ancestors.slice(1).includes(front.scope.ancestors[0]!);
     };
     for (const member of team.members) {
-      if (member.mode !== "tui" && effectiveMemberAccess(member) !== "write") continue;
+      if (member.mode !== "tui" && effectiveMemberAccess(member, team.members) !== "write") continue;
       const scope = captureWriteScope(validateMemberPath(this.home, root, member.name, member.dir).realPath);
       const prior = member.mode === "tui" ? current.find((entry) => entry.rosterDir === root && entry.member === member.name &&
         entry.tui && !entry.tui.stale && entry.scope.path === scope.path && entry.scope.ancestors[0] === scope.ancestors[0])?.tui : undefined;
@@ -675,12 +692,12 @@ export class Supervisor {
       const conflict = otherRosters.find((entry) => writeScopesOverlap(entry.scope, scope) &&
         !(prior && entry.rosterDir === root && entry.tui?.stale)) ??
         scopes.find((entry) => writeScopesOverlap(entry.scope, scope) && !allowedTuiNesting(entry, candidate));
-      if (conflict) throw new Error(`${member.name} would overlap a ${conflict.tui ? "terminal directory" : "write scope"} reserved by ${conflict.member} in ${conflict.scope.path}`);
+      if (conflict) throw new Error(`${member.name} would overlap a ${conflict.tui ? "terminal directory" : "write scope"} reserved by ${conflict.member} in ${conflict.scope.path}${overlapFix(member)}`);
       const retiring = this.reservedWriter(scope);
       if (retiring) throw new Error(`${member.name} would overlap a write-enabled worker still stopping in ${retiring.path}`);
       const active = this.workers.find((worker) => !(worker.rosterDir === root && worker.member === member.name) &&
         worker.writeScope && writeScopesOverlap(worker.writeScope, scope));
-      if (active) throw new Error(`${member.name} would overlap an existing write-enabled worker in ${active.writeScope!.path}`);
+      if (active) throw new Error(`${member.name} would overlap an existing write-enabled worker in ${active.writeScope!.path}${overlapFix(member)}`);
       if (prior) retainedTerminals.add(prior.reservationId);
       scopes.push(candidate);
     }
@@ -729,7 +746,7 @@ export class Supervisor {
 
   start(spec: BaristaSpec, persist = true): WorkerInfo[] {
     const dir = resolve(spec.dir);
-    if (spec.team) return this.startTeam(dir, spec.team.spec, persist);
+    if (spec.team) return this.startTeam(dir, spec.team.spec, persist, spec.team.roster);
     const existing = this.workers.filter((w) => w.spec.dir === dir && !w.rosterDir);
     // A Barista that gave up (#82) is replaced by a new start; a live one is not.
     if (existing.length && !existing.every((w) => w.failed)) throw new Error(`barista already running in ${dir}`);
@@ -781,7 +798,8 @@ export class Supervisor {
       dir: canonicalDir,
       dev: String(identity.dev),
       ino: String(identity.ino),
-      access: effectiveMemberAccess(member),
+      // v4-24: the declared access, so a changed default alone is not an edited roster (see syncTeam).
+      access: declaredMemberAccess(member),
       environment: (member as TeamMember & { environment?: Record<string, string> }).environment,
     })).digest("hex");
   }
@@ -807,8 +825,11 @@ export class Supervisor {
    * live worker or a worker in restart backoff is left alone, so `team start` can fill gaps.
    * TUI members are never started here (the person owns that terminal).
    */
-  startTeam(rosterDir: string, team: TeamSpec, persist = true): WorkerInfo[] {
+  startTeam(rosterDir: string, team: TeamSpec, persist = true, fullRoster?: TeamSpec["members"]): WorkerInfo[] {
     team = TeamLaunchSpec.parse(team);
+    // v4-24: a subset start (one member, a restore) still judges defaults against the whole roster.
+    const roster = fullRoster ?? this.syncStates()[realpathSync(resolve(rosterDir))]?.spec.members ?? team.members;
+    const accessOf = (member: TeamSpec["members"][number]) => effectiveMemberAccess(member, roster);
     const dir = realpathSync(resolve(rosterDir));
     if (this.isRelocatedRoot(dir) || this.relocationState.pending?.toPath === dir) {
       throw new Error(`team directory ${dir} is fenced by a roster relocation`);
@@ -825,8 +846,12 @@ export class Supervisor {
       if (previousTeam && previousMember && this.launchHash(previousTeam, previousMember, running.cwd ?? dir) !== this.launchHash(team, member, validatedPaths.get(member.name)!)) {
         throw new Error(`${member.name}'s launch settings changed while its worker is running; run cafe team sync`);
       }
+      // v4-24: same hash, different access (a default changed): the worker must be restarted by sync.
+      if (member.mode !== "tui" && running.spec.access !== (accessOf(member) === "write" ? "workspace-write" : "read-only")) {
+        throw new Error(`${member.name}'s access changed while its worker is running (${accessOf(member) === "write" ? "it can now run commands and change files" : "it is now read-only"}); run cafe team sync`);
+      }
     }
-    const writes = team.members.filter((member) => effectiveMemberAccess(member) === "write");
+    const writes = team.members.filter((member) => accessOf(member) === "write");
     const writeScopes = new Map(writes.map((member) => [member.name, captureWriteScope(validatedPaths.get(member.name)!)]));
     for (const [index, member] of writes.entries()) {
       const target = writeScopes.get(member.name)!;
@@ -835,9 +860,9 @@ export class Supervisor {
         throw new Error(`${member.name}'s write directory changed since the roster was committed. Run cafe team sync.`);
       }
       const reserved = this.rosterWriteScopes.find((entry) => !(entry.rosterDir === dir && entry.member === member.name) && writeScopesOverlap(target, entry.scope));
-      if (reserved) throw new Error(`${member.name} would overlap a write scope reserved by ${reserved.member} in ${reserved.scope.path}`);
+      if (reserved) throw new Error(`${member.name} would overlap a write scope reserved by ${reserved.member} in ${reserved.scope.path}${overlapFix(member)}`);
       const conflict = writes.slice(0, index).find((other) => writeScopesOverlap(target, writeScopes.get(other.name)!));
-      if (conflict) throw new Error(`${member.name} and ${conflict.name} would write to overlapping directories`);
+      if (conflict) throw new Error(`${member.name} and ${conflict.name} would write to overlapping directories${overlapFix(member)}`);
       const retiring = this.reservedWriter(target);
       if (retiring) throw new Error(`${member.name} would overlap a write-enabled worker still stopping in ${retiring.path}`);
       const active = this.workers.find((other) => !(other.rosterDir === dir && other.member === member.name) &&
@@ -850,7 +875,7 @@ export class Supervisor {
     for (const w of this.workers) {
       if (w.rosterDir !== dir) continue;
       const own = team.members.find((m) => m.name === w.member) ?? w.spec.team?.spec.members.find((m) => m.name === w.member);
-      w.spec = { ...w.spec, team: { rosterDir: dir, spec: { ...team, members: own ? [own] : [] } } };
+      w.spec = { ...w.spec, team: { rosterDir: dir, spec: { ...team, members: own ? [own] : [] }, roster } };
     }
     for (const member of team.members) {
       if (member.mode === "tui") continue;
@@ -863,9 +888,9 @@ export class Supervisor {
       const flavor = member.bin ?? runner;
       const base: BaristaSpec = {
         dir,
-        team: { rosterDir: dir, spec: { ...team, members: [member] } },
+        team: { rosterDir: dir, spec: { ...team, members: [member] }, roster },
         ...(native ? { agent: runner } : flavor === "omp" ? { bin: "omp" } : {}),
-        access: member.access === "write" ? "workspace-write" : "read-only",
+        access: accessOf(member) === "write" ? "workspace-write" : "read-only",
       };
       const w: Worker = {
         spec: base,
@@ -913,7 +938,10 @@ export class Supervisor {
       const next = desired.get(name);
       const oldMember = oldMembers.get(name) ?? worker.spec.team?.spec.members.find((member) => member.name === name);
       if (!next) { revoked.add(name); blocked.add(name); }
-      else if (worker.writeScope && effectiveMemberAccess(next) !== "write") revoked.add(name);
+      else if (worker.writeScope && effectiveMemberAccess(next, team.members) !== "write") revoked.add(name);
+      // v4-24: a worker launched read-only whose access is now write (the default changed, or its
+      // directory stopped being shared) is restarted in this sync, the mirror of the line above.
+      else if (!worker.writeScope && next.mode !== "tui" && worker.spec.access !== "workspace-write" && effectiveMemberAccess(next, team.members) === "write") revoked.add(name);
       try {
         if (!oldMember) throw new Error("missing committed member");
         const oldPath = validateMemberPath(this.home, dir, name, oldMember.dir);
@@ -980,7 +1008,7 @@ export class Supervisor {
     let resolved: Map<string, string>;
     try {
       resolved = new Map(team.members.map((member) => [member.name, validateMemberPath(this.home, dir, member.name, member.dir).realPath]));
-      const writers = team.members.filter((member) => member.mode !== "tui" && effectiveMemberAccess(member) === "write");
+      const writers = team.members.filter((member) => member.mode !== "tui" && effectiveMemberAccess(member, team.members) === "write");
       for (const [index, member] of writers.entries()) {
         const scope = captureWriteScope(resolved.get(member.name)!);
         const conflict = writers.slice(0, index).find((other) => writeScopesOverlap(scope, captureWriteScope(resolved.get(other.name)!)));
@@ -1011,6 +1039,9 @@ export class Supervisor {
     const changedWanted = new Set<string>();
     const stopped = new Set(safetyStopped);
     const existingWorkers = this.workers.filter((worker) => worker.rosterDir === dir);
+    // v4-24 (review): an access-only revocation (either direction) leaves the launch hash unchanged,
+    // so nothing below would restart it; a wanted, unblocked one is restarted in this sync.
+    for (const name of revoked) if (!blocked.has(name) && priorWanted[name] && desired.has(name)) changedWanted.add(name);
     for (const member of team.members) {
       const priorMember = oldMembers.get(member.name);
       if (priorMember && priorWanted[member.name] && !blocked.has(member.name)) {
@@ -1084,7 +1115,7 @@ export class Supervisor {
     this.commitRosterWriteScopes(dir, team);
     const wantedNow = this.syncStates()[dir]?.members ?? members;
     const restart = team.members.filter((member) => changedWanted.has(member.name) && wantedNow[member.name]?.wanted && members[member.name]?.wanted);
-    if (restart.length) this.startTeam(dir, { ...team, members: restart }, false);
+    if (restart.length) this.startTeam(dir, { ...team, members: restart }, false, team.members);
     this.save();
     const committedStates = this.syncStates();
     const committedState = committedStates[dir]!;
@@ -1102,7 +1133,7 @@ export class Supervisor {
       if (worker.rosterDir !== canonical) return false;
       const member = team?.members.find((entry) => entry.name === worker.member);
       if (!member || member.mode !== "headless") return true;
-      if (worker.writeScope && effectiveMemberAccess(member) !== "write") return true;
+      if (worker.writeScope && effectiveMemberAccess(member, team!.members) !== "write") return true;
       try {
         const path = validateMemberPath(this.home, canonical, member.name, member.dir).realPath;
         if (path !== worker.cwd) return true;
