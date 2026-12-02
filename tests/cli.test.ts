@@ -156,7 +156,7 @@ describe("team setup guidance", () => {
     expect(status.stdout).toContain("description: Records anomalies in notes/ledger.md");
     const context = await cafeAsync(d.home, d.addr, "team", "context", "mon", "--dir", roster);
     expect(context.status, context.stderr).toBe(0);
-    expect(context.stdout).toContain('Your roster description: "Records anomalies in notes/ledger.md"');
+    expect(context.stdout).toContain("Your roster description: Records anomalies in notes/ledger.md");
     expect(context.stdout).toContain(`starts at the roster directory ${roster}`);
   });
   it("uses the nearest readable parent team roster when a member copy is malformed (#239)", async () => {

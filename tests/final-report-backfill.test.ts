@@ -45,13 +45,24 @@ it("fills in the result report of Threads closed before the field existed (#292 
   write(long, longText, false);
   write(late, "finished anyway", true);
   write(kept, "journal text", false);
+  // A report after its Order was cancelled, then a follow-up Order on the same Thread: live, the
+  // report was marked afterCancel by its own Order's close; a later close must not change that.
+  const follow = meta("follow", "done", 500, { reportedOrderId: "order-follow-a", orderId: "order-follow-b" });
+  store.putThread(follow);
+  const orderOf = (orderId: string, createdAt: number): Order => ({ orderId, threadId: "follow", kind: "order", channel: "default", from: follow.from, origin: "human", body: "x", chain: [], depth: 0, createdAt, turn: 1, history: [] });
+  store.appendEvent(follow.file, { eventId: "fa-created", threadId: "follow", orderId: "order-follow-a", host, at: 500, event: { type: "order.created", order: orderOf("order-follow-a", 500) } });
+  store.appendEvent(follow.file, { eventId: "fa-closed", threadId: "follow", orderId: "order-follow-a", host, at: 510, event: { type: "order.closed", status: "cancelled" } });
+  store.appendEvent(follow.file, { eventId: "fa-reported", threadId: "follow", orderId: "order-follow-a", host, at: 520, event: { type: "order.reported", agentId: "agent:orch", text: "late" } });
+  store.appendEvent(follow.file, { eventId: "fb-created", threadId: "follow", orderId: "order-follow-b", host, at: 530, event: { type: "order.created", order: orderOf("order-follow-b", 530) } });
+  store.appendEvent(follow.file, { eventId: "fb-closed", threadId: "follow", orderId: "order-follow-b", host, at: 540, event: { type: "order.closed", status: "done" } });
   const events = store.readEvents(done.file).length;
   store.close();
 
   const d = await startDaemon(host, { mode: "root", home });
   cleanup.push(d.stop);
   const health = await fetch(`http://${d.addr}/api/health`).then((r) => r.json()) as { finalReportBackfilled?: number };
-  expect(health.finalReportBackfilled).toBe(3);
+  expect(health.finalReportBackfilled).toBe(4);
+  expect(d.daemon.store.getThread("follow")?.finalReport).toMatchObject({ orderId: "order-follow-a", text: "late", afterCancel: true });
   expect(d.daemon.store.getThread("done")?.finalReport).toMatchObject({ orderId: "order-done", agentId: "agent:orch", address: `orch@${host}`, text: "all green on the committed tree", at: 300 });
   expect(d.daemon.store.getThread("done")?.finalReport?.afterCancel).toBeUndefined();
   expect(d.daemon.store.getThread("long")?.finalReport).toMatchObject({ truncated: true, length: longText.length });

@@ -110,8 +110,8 @@ describe("registration playbook carries the member's access (v4-24)", () => {
     const mon = await enter("mon");
     expect(mon.self.description).toBe("Records confirmed anomalies in notes/ledger.md");
     expect(mon.self.rosterDir).toBeTruthy();
-    expect(mon.playbook).toContain('Your roster description: "Records confirmed anomalies in notes/ledger.md"');
-    expect(mon.playbook).toContain(`starts at the roster directory ${mon.self.rosterDir}`);
+    expect(mon.playbook).toContain("Your roster description: Records confirmed anomalies in notes/ledger.md");
+    expect(mon.playbook).toContain(`starts at the roster directory ${mon.self.rosterDir}.`);
     expect(mon.playbook).toMatch(/ledger named in your roster description above/);
     // Without a description the playbook says where to ask instead of pointing at nothing.
     const mon2 = await enter("mon2");
@@ -125,5 +125,7 @@ describe("registration playbook carries the member's access (v4-24)", () => {
     expect(play("dev")).toContain("End your run with the complete answer, including the evidence");
     expect(play("rev")).toContain("End your run with the complete answer");
     expect(play("orch")).not.toContain("End your run with the complete answer");
+    // claude/codex reply with cafe_reply themselves; ending the turn is not their reply.
+    expect(renderTeamPlaybook({ team: "lab", channel: "lab", self: roster[1]!, orchestrator: "orch", roster, runtime: "claude" })).not.toContain("End your run with the complete answer");
   });
 });

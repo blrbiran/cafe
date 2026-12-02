@@ -6482,7 +6482,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return n;
   }
 
-  /** Fill missing latest-turn timestamps from terminal Orders' journals, without appending events. */
   /** #292: the row copy of a result report (bounded; the journal keeps the whole text). */
   private finalReportOf(env: ThreadEnvelope, ev: { agentId: string; text: string }, afterCancel: boolean, address?: string): NonNullable<ThreadMeta["finalReport"]> {
     const text = ev.text.length > REPORT_META_CHARS ? ev.text.slice(0, REPORT_META_CHARS) : ev.text;
@@ -6502,19 +6501,22 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    */
   private backfillFinalReport(current: ThreadMeta): ThreadMeta | undefined {
     if (!current.reportedOrderId || current.finalReport) return undefined;
-    let status: string | undefined;
+    // Only the reported Order's own events: live, `recordEvent` judged `afterCancel` while that Order
+    // was the current one, i.e. by its own close, never by a later follow-up's.
+    let cancelled = false;
     let report: ThreadMeta["finalReport"];
-    for (const env of this.store.readEvents(current.file)) {
+    for (const env of this.store.readOrderEvents(current.file, current.reportedOrderId)) {
       const ev = env.event;
-      if (ev.type === "order.closed") status = ev.status;
-      else if (ev.type === "order.reported" && env.orderId === current.reportedOrderId) {
+      if (ev.type === "order.closed") cancelled = ev.status === "cancelled";
+      else if (ev.type === "order.reported") {
         const address = current.replies?.find((r) => r.agentId === ev.agentId)?.address;
-        report = this.finalReportOf(env, ev, current.orderId === env.orderId && status === "cancelled", address);
+        report = this.finalReportOf(env, ev, cancelled, address);
       }
     }
     return report ? { ...current, finalReport: report } : undefined;
   }
 
+  /** Fill missing latest-turn timestamps from terminal Orders' journals, without appending events. */
   private backfillFinalReplyTimestamps(): void {
     let cursor: { createdAt: number; threadId: string } | undefined;
     while (true) {

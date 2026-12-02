@@ -1,6 +1,6 @@
 # v4-28: a pi/omp member's reply keeps what it wrote earlier in the run (r54, #297)
 
-Status: **rev.2** (2026-12-03), owner direction "按你的建议" (2026-12-03): keep the last message whole,
+Status: **rev.3** (2026-12-03; rev.3 folds in the branch code review), owner direction "按你的建议" (2026-12-03): keep the last message whole,
 keep earlier text, drop short narration that only introduces a tool call. No Web change.
 rev.1 was reviewed independently ("approve with changes"); folded in: the narration test is one short
 line, not a length alone (the ledger's own 88-char multi-line probe evidence was dropped by rev.1);
@@ -44,12 +44,16 @@ a `toolCall` block (pi and omp both use that type; `thinking`, `redactedThinking
 server-side tool blocks carry no reply text and are ignored, as today), and whether it was written for
 **another trigger** (below). A message with no text records nothing.
 
-**Another trigger.** pi can deliver, inside the same run, custom messages that are not about this
-Order: a `cafe-reply` wake for a Thread this run did not ask (a delegated child of another Order, a
-report, an answer to an ask from an earlier run), a `cafe-digest` or a `cafe-observation`. After such a
-message, recorded texts are marked foreign until a `cafe-reply` for a Thread this run asked (an
-`asked` entry created while this Order was active and seen) arrives. Other custom messages
-(`cafe-team`, roster notes) change nothing.
+**Another trigger.** pi can deliver, inside the same run, a wake that is not about this Order: a
+`cafe-reply` wake for a Thread this run did not ask (a delegated child of another Order, a report, an
+answer to an ask from an earlier run) or a `cafe-observation`. Only messages that **woke** the agent
+count: the extension marks them `details.wake: true` when it sends them with `triggerTurn: true`. A
+digest, an interim note or a roster note is sent without a wake; pi appends it at the next turn
+boundary of the same run, and it changes nothing (code review r54: treating a digest as a trigger
+dropped a receipt written after it — the r78 symptom again). After a foreign wake, recorded texts are
+marked foreign until a wake for a Thread this run asked arrives: a Thread `cafe_ask` created while
+this Order was active and seen, whose parent (if any) is this Order — not a person's `/cafe ask`, not
+a step of another Order.
 
 At `finish()`, when no explicit final was accepted (a rejected explicit final falls back here, as
 today) and the Order was not declined:
@@ -66,13 +70,17 @@ today) and the Order was not declined:
 3. **Bound**, so the asker still sees the whole answer: the asker's model receives a reply clipped to
    4 000 chars, keeping the first 75 % (`clipForContext`, `CONTEXT_BUDGET.answer`). The earlier part
    keeps at most `min(3 000, 3 600 − final length)` chars (never below 0), newest texts first, whole
-   texts only except the oldest kept one which may be cut at its start. When anything is left out, the
-   earlier part starts with `[… N characters written earlier in this run are not included]`; when the
-   budget is 0 and earlier text existed, the reply is that marker line and the final text. The final
+   texts only except the oldest kept one which may be cut at its start (when at least 200 chars fit).
+   When anything is left out, the earlier part starts with `[… N characters written earlier in this run
+   are not included]`; when nothing earlier fits, the reply is that marker line and the final text —
+   unless the marker itself would push the reply past the asker's 4 000-char view, then the final text
+   alone. The final
    text is not clipped here; the daemon has no length cap on an implicit reply (as today), so the
    implicit reply stays at most `max(final, ~3 600)` plus the marker.
 4. **The reply** is the kept earlier texts and the final text joined by a blank line. With no earlier
-   text kept and nothing left out, the reply is exactly the final text (byte-identical to today).
+   text kept and nothing left out, the reply is the final text: identical to today for a message with
+   one text block; a message with several text blocks now joins them with a blank line (before: no
+   separator), and a string content is trimmed.
 5. Unchanged: a human message (`frozen`) still stops recording — text after it answers the human;
    text recorded before it stays. No text at all still declines ("no answer produced" / aborted /
    human took over). An omp run with `willContinue` composes once, at the last `agent_end`/settle.
@@ -82,9 +90,10 @@ with evidence spans lines or carries code. A misjudged long lead-in costs one li
 
 ## 4. Playbook
 
-Add one line to the **member** playbook (a working member ends its Order with its closing text):
-"End your run with the complete answer — what you did, where, and the evidence; a short closing line
-alone loses it." The orchestrator's wording is unchanged: it usually ends with
+Add one line to the **member** playbook on pi/omp only (claude/codex members reply with `cafe_reply`
+themselves): "End your run with the complete answer, including the evidence; a short closing line
+alone loses it." The line above it now says "Keep the reply to the point" instead of "short", so the
+two do not pull against each other. The orchestrator's wording is unchanged: it usually ends with
 `cafe_reply({ finalResult: true })`, and the new line must not suggest that ending the turn replaces
 that call. The rule does not depend on the playbook.
 

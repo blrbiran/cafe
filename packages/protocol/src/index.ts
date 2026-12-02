@@ -321,7 +321,11 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
   const lines = [
     who,
     ...(described
-      ? [`Your roster description: "${described}"${input.rosterDir ? ` (a relative path in it starts at the roster directory ${input.rosterDir})` : ""}.`]
+      ? [
+        // Not quoted: a description may itself contain quotes. It is the last thing on its line.
+        ...(input.rosterDir ? [`A relative path in your roster description starts at the roster directory ${input.rosterDir}.`] : []),
+        `Your roster description: ${described}`,
+      ]
       : []),
     `Team roster: ${roster.map((m) => `${m.name}${m.duty ? `/${m.duty}` : ""}${m.access === "read-only" ? " (read-only)" : ""}`).join(", ")}.`,
     "",
@@ -412,10 +416,11 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
     lines.push(
       "Your job as a member:",
       readOnly
-        ? "- Do the work in this Order, then reply to it. Keep the reply short: what you found, where, what is blocked."
-        : "- Do the work in this Order, then reply to it. Keep the reply short: what changed, where, what is blocked.",
-      // v4-28 (#297): the run's closing text is the reply; a short "done" alone hid the evidence.
-      "- End your run with the complete answer, including the evidence; a short closing line alone loses it.",
+        ? "- Do the work in this Order, then reply to it. Keep the reply to the point: what you found, where, what is blocked."
+        : "- Do the work in this Order, then reply to it. Keep the reply to the point: what changed, where, what is blocked.",
+      // v4-28 (#297): on pi/omp the run's closing text is the reply; a short "done" alone hid the
+      // evidence. codex/claude members reply with cafe_reply themselves, so the line is not theirs.
+      ...(confined ? [] : ["- End your run with the complete answer, including the evidence; a short closing line alone loses it."]),
       "- Need a decision or a clarification? Escalate to the asker with escalate: true; do not ask the whole team.",
       // #293: a dialog tool waits on this session's terminal, where nobody may be (headless: never);
       // the Order then looks busy forever. The asker only sees what goes through cafe.

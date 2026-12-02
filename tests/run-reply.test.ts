@@ -49,6 +49,13 @@ describe("composeRunReply (v4-28)", () => {
   });
 });
 
+describe("composeRunReply marker (v4-28 review)", () => {
+  it("says nothing about left-out text when the marker would push the final text out of view", () => {
+    const final = "F".repeat(3_950);
+    expect(composeRunReply([t("evidence\nmore"), t(final)])).toBe(final);
+  });
+});
+
 describe("assistantRunText (v4-28)", () => {
   it("joins text blocks with a blank line and notes a tool call; ignores thinking", () => {
     expect(assistantRunText({ role: "assistant", content: [{ type: "thinking", thinking: "hmm" }, { type: "text", text: " a " }, { type: "toolCall", name: "bash" }, { type: "text", text: "b" }] }))

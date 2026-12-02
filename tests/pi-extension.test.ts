@@ -181,6 +181,24 @@ describe("pi extension", () => {
     expect(reply).toMatchObject({ final: true, text: `${evidence}\n\nPROBE-DONE` });
   });
 
+  // v4-28 review: a digest (or a note) sent without a wake lands at a turn boundary inside the run; it
+  // must not turn the rest of the run's text into "another trigger's" text.
+  it("keeps the run's evidence when a digest arrives mid-run without waking it (v4-28)", async () => {
+    const { pi, c } = await setup();
+    const res = await c.ask({ body: "probe" });
+    await waitFor(() => orders(pi).length === 1);
+    const closed = untilClosed(c, res.threadId, res.orderId);
+    await run(pi, [
+      asCustom(orders(pi).at(-1)!),
+      { role: "custom", customType: "cafe-digest", content: "☕ cafe channel #lab digest: 1 changed Thread(s)", details: {} },
+      { role: "custom", customType: "cafe-reply", content: "progress", details: { threadId: "01OTHER", orderId: "01O", tier: "note" } },
+      { role: "assistant", content: [{ type: "text", text: "Receipt:\ncommit 08efc35, clean tree: 1 fail" }, { type: "toolCall", id: "t3", name: "bash", arguments: {} }] },
+      assistant("Done."),
+    ]);
+    const events = await closed;
+    expect(events.find((e) => e.event.type === "order.replied")?.event).toMatchObject({ final: true, text: "Receipt:\ncommit 08efc35, clean tree: 1 fail\n\nDone." });
+  });
+
   it("keeps text written after another Order's wake out of this Order's reply (v4-28)", async () => {
     const { pi, c } = await setup();
     const res = await c.ask({ body: "summarize" });
@@ -188,7 +206,7 @@ describe("pi extension", () => {
     const closed = untilClosed(c, res.threadId, res.orderId);
     await run(pi, [
       asCustom(orders(pi).at(-1)!),
-      { role: "custom", customType: "cafe-reply", content: "☕ Delegated child 01OTHER finished (done).", details: { threadId: "01OTHER", orderId: "01OTHERORDER" } },
+      { role: "custom", customType: "cafe-reply", content: "☕ Delegated child 01OTHER finished (done).", details: { threadId: "01OTHER", orderId: "01OTHERORDER", wake: true } },
       { role: "assistant", content: [{ type: "text", text: "Reporting the other task to its parent:\nall green." }, { type: "toolCall", id: "t2", name: "cafe_reply", arguments: {} }] },
       assistant("Summary: two files changed."),
     ]);
