@@ -150,6 +150,9 @@ export function outcome(t: Dict, meta: ThreadMeta, agents: Record<string, AgentR
       const targets = live?.targets ?? meta.targets;
       if (meta.status === "routing" || targets.length === 0) return { tone: "info", text: t.routing };
       if (meta.status === "delivering") return { tone: "info", text: t.delivering(names(targets)) };
+      // r55 (v4-25): a target waiting at a dialog in its terminal is not working on this task.
+      const waiting = targets.filter((id) => agents[id]?.status !== "offline" && agents[id]?.waitingFor);
+      if (waiting.length) return { tone: "warn", text: t.waitingOutcome(names(waiting)) };
       return { tone: "info", text: t.working(names(targets), startedAt ? t.dur(now - startedAt) : "…") };
     }
     case "answered": {
@@ -171,6 +174,7 @@ export function outcome(t: Dict, meta: ThreadMeta, agents: Record<string, AgentR
     case "expired":
       return { tone: "warn", text: t.clarificationExpired };
     case "unanswered":
+      if (meta.declines.length > 0 && meta.declines.every((d) => d.unavailable)) return { tone: "warn", text: t.nobodyUnavailable(names(meta.declines.map((d) => d.agentId))) };
       return meta.declines.length > 0 ? { tone: "warn", text: t.nobody(meta.declines.length) } : { tone: "danger", text: t.noAnswer };
   }
 }

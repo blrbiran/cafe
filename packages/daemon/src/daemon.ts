@@ -6302,7 +6302,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       case "order.declined":
         // A grace skip is not a decline: with a late reply the same agent would sit in both lists (#101).
-        if (!ev.skipped) pushBounded(meta.declines, { agentId: ev.agentId, address: addr(ev.agentId), reason: ev.reason.slice(0, 300), at: env.at }, MAX_META_DECLINES);
+        // r55: `unavailable` (waiting at a dialog, timed out, shutting down) is not "this is not mine".
+        if (!ev.skipped) pushBounded(meta.declines, { agentId: ev.agentId, address: addr(ev.agentId), reason: ev.reason.slice(0, 300), at: env.at, ...(ev.unavailable ? { unavailable: true } : {}) }, MAX_META_DECLINES);
         setTargetState(ev.agentId, ev.skipped ? "skipped" : "declined");
         break;
       case "order.failed":
