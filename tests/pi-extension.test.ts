@@ -161,6 +161,41 @@ describe("pi extension", () => {
     expect(events.find((e) => e.event.type === "order.replied")?.event).toMatchObject({ text: "42 widgets", final: true });
   });
 
+  // v4-28 (#297): the r78 probe — evidence beside a tool call, then a short closing line. The reply
+  // used to be only "PROBE-DONE"; the evidence never left the member.
+  it("replies with the run's earlier evidence and its closing line, not the closing line alone (#297)", async () => {
+    const { pi, c } = await setup();
+    const res = await c.ask({ body: "probe" });
+    await waitFor(() => orders(pi).length === 1);
+    const closed = untilClosed(c, res.threadId, res.orderId);
+    const evidence = "PROBE-EVIDENCE-START\ncommand: node --test tests/r78-pluralize.test.js\nPROBE-EVIDENCE-END";
+    await run(pi, [
+      asCustom(orders(pi).at(-1)!),
+      { role: "assistant", content: [{ type: "text", text: "I'll check git status first." }, { type: "toolCall", id: "t0", name: "bash", arguments: {} }] },
+      { role: "assistant", content: [{ type: "text", text: evidence }, { type: "toolCall", id: "t1", name: "bash", arguments: { command: "git status" } }] },
+      { role: "toolResult", toolCallId: "t1", content: [{ type: "text", text: "clean" }] },
+      assistant("PROBE-DONE"),
+    ]);
+    const events = await closed;
+    const reply = events.find((e) => e.event.type === "order.replied")?.event as { text: string; final: boolean };
+    expect(reply).toMatchObject({ final: true, text: `${evidence}\n\nPROBE-DONE` });
+  });
+
+  it("keeps text written after another Order's wake out of this Order's reply (v4-28)", async () => {
+    const { pi, c } = await setup();
+    const res = await c.ask({ body: "summarize" });
+    await waitFor(() => orders(pi).length === 1);
+    const closed = untilClosed(c, res.threadId, res.orderId);
+    await run(pi, [
+      asCustom(orders(pi).at(-1)!),
+      { role: "custom", customType: "cafe-reply", content: "☕ Delegated child 01OTHER finished (done).", details: { threadId: "01OTHER", orderId: "01OTHERORDER" } },
+      { role: "assistant", content: [{ type: "text", text: "Reporting the other task to its parent:\nall green." }, { type: "toolCall", id: "t2", name: "cafe_reply", arguments: {} }] },
+      assistant("Summary: two files changed."),
+    ]);
+    const events = await closed;
+    expect(events.find((e) => e.event.type === "order.replied")?.event).toMatchObject({ final: true, text: "Summary: two files changed." });
+  });
+
   it("submits one final result for the exact active human Order", async () => {
     const { pi, root } = await setup();
     const res = await root.daemon.createOrder({ kind: "order", body: "report on billing", to: "widgets" }, undefined, "e".repeat(64));

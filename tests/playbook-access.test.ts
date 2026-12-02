@@ -119,4 +119,11 @@ describe("registration playbook carries the member's access (v4-24)", () => {
     expect(mon2.playbook).not.toMatch(/named in your (roster )?description/);
     expect(mon2.playbook).toMatch(/no description naming an issue ledger: ask the orchestrator with to: "orch"/);
   });
+
+  // v4-28 (#297): a member ends its run with the whole answer; the orchestrator's wording is unchanged.
+  it("tells a member to end its run with the complete answer (v4-28)", () => {
+    expect(play("dev")).toContain("End your run with the complete answer, including the evidence");
+    expect(play("rev")).toContain("End your run with the complete answer");
+    expect(play("orch")).not.toContain("End your run with the complete answer");
+  });
 });

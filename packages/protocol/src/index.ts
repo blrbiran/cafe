@@ -414,6 +414,8 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       readOnly
         ? "- Do the work in this Order, then reply to it. Keep the reply short: what you found, where, what is blocked."
         : "- Do the work in this Order, then reply to it. Keep the reply short: what changed, where, what is blocked.",
+      // v4-28 (#297): the run's closing text is the reply; a short "done" alone hid the evidence.
+      "- End your run with the complete answer, including the evidence; a short closing line alone loses it.",
       "- Need a decision or a clarification? Escalate to the asker with escalate: true; do not ask the whole team.",
       // #293: a dialog tool waits on this session's terminal, where nobody may be (headless: never);
       // the Order then looks busy forever. The asker only sees what goes through cafe.
