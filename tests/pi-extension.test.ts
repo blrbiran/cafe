@@ -862,6 +862,74 @@ describe("pi extension", () => {
   });
 });
 
+// v4-29 (r55 live, teamlab tui): B was cancelled while its run waited on a dialog; on the next Order C
+// the model, never told, called cafe_reply({ threadId: B, finalResult: true }) and B's answer became
+// C's final reply (and C's report). The model is now told on C's prompt, and that call is refused.
+describe("v4-29 a cancelled Order stays cancelled", () => {
+  async function cancelledThenNext() {
+    const { pi, c } = await setup();
+    const b = await c.ask({ body: "call the dialog tool", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 1);
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    await pi.fire("message_end", { type: "message_end", message: asCustom(orders(pi)[0]!) }, dir);
+    pi.setIdle(false);
+    await c.cancel(b.threadId);
+    await waitFor(() => pi.aborts() === 1);
+    pi.setIdle(true);
+    await pi.fire("agent_settled", { type: "agent_settled", aborted: true }, dir);
+    const cOrder = await c.ask({ body: "reply with exactly PONG-B", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 2);
+    return { pi, c, b, cOrder };
+  }
+
+  it("puts a note naming the cancelled Order at the top of the next Order's prompt, once", async () => {
+    const { pi, c, b, cOrder } = await cancelledThenNext();
+    const prompt = String(orders(pi)[1]!.message.content);
+    expect(prompt.startsWith("Before this Order: the Order from ")).toBe(true);
+    expect(prompt).toContain(`(thread ${b.threadId}) was cancelled by`);
+    expect(prompt).toContain("It needs no answer, report or decline from you.");
+    const closed = untilClosed(c, cOrder.threadId, cOrder.orderId);
+    await runTurn(pi, "PONG-B");
+    await closed;
+    const d = await c.ask({ body: "and again", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 3);
+    expect(String(orders(pi)[2]!.message.content)).not.toContain("Before this Order");
+    const dClosed = untilClosed(c, d.threadId, d.orderId);
+    await runTurn(pi, "ok");
+    await dClosed;
+  });
+
+  it("refuses a final result that names the cancelled Thread; the active Order keeps its own answer", async () => {
+    const { pi, c, b, cOrder } = await cancelledThenNext();
+    const closed = untilClosed(c, cOrder.threadId, cOrder.orderId);
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    await pi.fire("message_end", { type: "message_end", message: asCustom(orders(pi)[1]!) }, dir);
+    await expect(pi.tools.get("cafe_reply").execute("x", { text: "I called the dialog tool.", threadId: b.threadId, finalResult: true }))
+      .rejects.toThrow(/was cancelled by .*needs no answer/);
+    await expect(pi.tools.get("cafe_reply").execute("y", { text: "B result", reportThreadId: b.threadId, reportOrderId: b.orderId }))
+      .rejects.toThrow(/was cancelled by/);
+    await pi.fire("message_end", { type: "message_end", message: assistant("PONG-B") }, dir);
+    await pi.fire("agent_end", { type: "agent_end", messages: [] }, dir);
+    await pi.fire("agent_settled", { type: "agent_settled", aborted: false }, dir);
+    const events = await closed;
+    const replies = events.filter((e) => e.event.type === "order.replied").map((e) => (e.event as { text: string }).text);
+    expect(replies).toEqual(["PONG-B"]);
+  });
+
+  it("refuses a final result naming another Thread even when nothing was cancelled, and accepts the active one", async () => {
+    const { pi, c } = await setup();
+    const a = await c.ask({ body: "first", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 1);
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    await pi.fire("message_end", { type: "message_end", message: asCustom(orders(pi)[0]!) }, dir);
+    await expect(pi.tools.get("cafe_reply").execute("x", { text: "no", threadId: "01OTHERTHREAD", finalResult: true }))
+      .rejects.toThrow(/always answers the Order you are handling now/);
+    const closed = untilClosed(c, a.threadId, a.orderId);
+    await pi.tools.get("cafe_reply").execute("y", { text: "yes", threadId: a.threadId, finalResult: true });
+    expect((await closed).find((e) => e.event.type === "order.replied")?.event).toMatchObject({ text: "yes", final: true });
+  });
+});
+
 describe("pi extension startup failure", () => {
   it("reports a broken .cafe and does not claim the network is reachable", async () => {
     const bad = mkdtempSync(join(tmpdir(), "cafe-ext-bad-"));
