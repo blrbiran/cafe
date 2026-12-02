@@ -277,14 +277,35 @@ function captureWriteScope(path: string): WriteScope {
 }
 
 /** v4-24: the one-line fix for a refused writer (a TUI member's access cannot be set). */
-function overlapFix(member: { name: string; mode?: string }): string {
-  return member.mode === "tui" ? "" : `; give ${member.name} a directory of its own (for example a git worktree), or set access: read-only on ${member.name}`;
+function overlapFix(member: { name: string; mode?: string; dir?: string }): string {
+  if (member.mode === "tui") return "";
+  // #288: a git worktree is a directory of its own even inside the team directory; say how to make one.
+  const dir = member.dir && member.dir !== "." ? member.dir : `worktrees/${member.name}`;
+  return `; give ${member.name} a directory of its own — a git worktree works, also inside the team directory (git worktree add ${dir}) — or set access: read-only on ${member.name}`;
+}
+
+/**
+ * #288: whether `child`, nested inside `parent`, is the top of another git working tree. Two writers
+ * collide on files, the index and HEAD; a separate worktree (or repository) has all three of its own,
+ * however its path is nested. A `.git` entry (file for a worktree, directory for a clone) at the
+ * child or at any directory strictly between it and the parent marks that boundary. A plain nested
+ * directory has none and still overlaps. Only `existsSync` checks: the daemon never runs git here.
+ */
+function separateGitTree(parent: WriteScope, child: WriteScope): boolean {
+  const depth = child.ancestors.indexOf(parent.ancestors[0]!);
+  if (depth <= 0) return false;
+  let dir = child.path;
+  for (let i = 0; i < depth; i++, dir = dirname(dir)) {
+    if (existsSync(join(dir, ".git"))) return true;
+  }
+  return false;
 }
 
 function writeScopesOverlap(a: WriteScope, b: WriteScope): boolean {
   const contains = (parent: WriteScope, child: WriteScope) => {
     const path = relative(parent.path, child.path);
-    return (path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path)) || child.ancestors.includes(parent.ancestors[0]!);
+    const nested = (path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path)) || child.ancestors.includes(parent.ancestors[0]!);
+    return nested && !separateGitTree(parent, child);
   };
   return contains(a, b) || contains(b, a);
 }

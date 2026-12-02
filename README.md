@@ -209,7 +209,10 @@ and codex/claude with their `workspace-write` sandbox (confined to `dir`). The
 front door and observers are read-only by default, and so is a working member
 whose directory is the same as, or inside, another member's (a terminal's, a
 writer's, or another working member's) — give it a directory of its own, for
-example a git worktree. Read-only pi/omp has no shell at all (read, grep, find,
+example a git worktree. A git worktree counts as its own directory even inside
+the team directory (`git worktree add worktrees/dev2`, then `access: write` on
+that member): it has its own files, index and HEAD. Ignore it in the outer
+repository; `cafe team sync` warns when it is not. Read-only pi/omp has no shell at all (read, grep, find,
 ls and the cafe tools), and its playbook says so instead of asking it to run
 tests. `access: read-only` or `access: write` always wins. `cafe team start/sync`
 lists who got which default, and `cafe team status` shows it per member.

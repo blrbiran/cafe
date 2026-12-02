@@ -2211,7 +2211,7 @@ team
     const trackedWarning = trackedRosterWarning(rosterDir);
     if (trackedWarning) console.error(trackedWarning);
     if (ignored.length) console.error(tuiAccessNotice(ignored));
-    const accessNotice = defaultAccessNotice(spec.members);
+    const accessNotice = defaultAccessNotice(spec.members, rosterDir);
     if (accessNotice) console.error(accessNotice);
     const unknown = names.filter((n) => !spec.members.some((m) => m.name === n));
     if (unknown.length) throw new Error(`unknown member(s): ${unknown.join(", ")}; roster: ${spec.members.map((m) => m.name).join(", ")}`);
@@ -2399,7 +2399,7 @@ team
       const trackedWarning = trackedRosterWarning(rosterDir);
       if (trackedWarning) console.error(trackedWarning);
       if (ignored.length) console.error(tuiAccessNotice(ignored));
-      const accessNotice = defaultAccessNotice(spec.members);
+      const accessNotice = defaultAccessNotice(spec.members, rosterDir);
       if (accessNotice) console.error(accessNotice);
       const result = await startTeamMembers(rosterDir, { members: spec.members.map((m) => m.name), sync: true }, { team: spec, sync: true }) as { publishPending?: boolean };
       out(`roster ${spec.name} (#${spec.channel}) synced locally${result.publishPending ? "; Root publication pending" : ""} from ${rosterDir}`, result);
