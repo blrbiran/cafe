@@ -215,6 +215,23 @@ describe("follow() waits for a delegated task's result report (#120)", () => {
     expect(await follow("T6", { orderId: "O6", reportPollMs: 10, timeoutMs: 2_000 }, d)).toBe("done");
     expect(d.lines.join("\n")).toMatch(/needs your answer: UTC or local\?/);
   });
+
+  // r55: a question already printed while the Order ran is repeated in the closing summary, so the
+  // person does not have to scroll back for the answer command.
+  it("repeats a still-open question at the end even when it was printed earlier (r55)", async () => {
+    const asking = async <T>(path: string): Promise<T> => {
+      if (path === "/api/agents") return [] as T;
+      if (path.includes("?parent=")) return [{ ...child("done"), threadId: "Q7", parentThreadId: "T6", parentOrderId: "O6", turns: 1, from: { address: "dev#1@host" }, clarification: { question: "UTC or local?", state: "awaiting" } }] as unknown as T;
+      if (path.includes("/result")) return { taskStatus: "working", reports: [] } as T;
+      return { meta: { orderId: "O6" } } as T;
+    };
+    const d = deps({ stream: closedStream(), api: asking });
+    await follow("T6", { orderId: "O6", reportPollMs: 10, timeoutMs: 2_000 }, d);
+    const text = d.lines.join("\n");
+    const last = text.lastIndexOf("needs your answer: UTC or local?");
+    expect(last).toBeGreaterThan(-1);
+    expect(text.slice(last)).toContain("cafe answer T6 Q7");
+  });
 });
 
 /**
@@ -242,6 +259,22 @@ describe("follow() shows a member's question while the Order is still running (#
     // Ctrl-C stops waiting but keeps the question answerable: the parent is not cancelled.
     expect(d.cancelled).toEqual([]);
     expect(d.errors.join("\n")).toMatch(/waiting for your answer[\s\S]*cafe answer T9 Q1[\s\S]*Nothing was cancelled[\s\S]*cafe wait T9/);
+  });
+
+  // r55: a script or agent driving `cafe ask --json` (or --quiet) was silent until the Order closed.
+  // The question goes to stderr so stdout stays one JSON document.
+  it("with --json or --quiet the question goes to stderr while the Order runs (r55)", async () => {
+    for (const mode of [{ jsonOut: true }, { quiet: true }] as const) {
+      let fire!: () => void;
+      const d = deps({ stream: stuckStream(), api: asking([question]), sigint: (fn) => ((fire = fn), () => {}), ...("jsonOut" in mode ? { jsonOut: true } : {}) });
+      const run = follow("T9", { orderId: "O9", reportPollMs: 10, ...("quiet" in mode ? { quiet: true } : {}) }, d);
+      const until = Date.now() + 5_000;
+      while (!d.errors.some((l) => l.includes("Cover the old syntax")) && Date.now() < until) await new Promise((r) => setTimeout(r, 10));
+      expect(d.errors.join("\n")).toContain("? worker#1@root needs your answer: Cover the old syntax too?\n  cafe answer T9 Q1 '<answer>'");
+      expect(d.lines.join("\n")).not.toContain("needs your answer");
+      fire();
+      expect(await run).toBe("working");
+    }
   });
 
   it("--timeout with a pending question stops without cancelling and says how to answer", async () => {

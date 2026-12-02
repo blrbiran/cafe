@@ -920,7 +920,7 @@ program
   .option("--async", "return the thread id immediately")
   .option("--notice", "send a Notice (no reply expected)")
   .option("--deadline <ms>", "broadcast collection deadline", Number)
-  .option("--timeout <s>", "stop waiting after this many seconds and cancel the question (0 = no limit)", Number, 0)
+  .option("--timeout <s>", "stop waiting after this many seconds and cancel the question (0 = no limit); if a member is waiting for your answer, stop without cancelling", Number, 0)
   .option("--wait-timeout <s>", "stop waiting after this many seconds but leave the question running", Number)
   .option("--no-wait-report", "return when the answering Agent closes the question, without waiting for delegated work and its result report")
   .option("--report-wait <s>", "after delegated work has finished, how long to wait for the result report", Number, 120)
