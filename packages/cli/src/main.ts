@@ -2277,7 +2277,16 @@ team
         const runner = agent === "claude" ? agent : m.bin ?? agent;
         const command = `cd ${quote(dir)} && CAFE_TEAM_MEMBER=${m.name} CAFE_TEAM_DIR=${quote(rosterDir)} ${runner}`;
         const prerequisite = runner === "claude" ? "cafe claude install" : "cafe extension install";
-        return `start ${m.name}: ${command}\n  First-time setup: ${prerequisite}`;
+        // r55: say "first-time setup" only when it is still needed (the same check as cafe doctor).
+        const ready = (() => {
+          try {
+            const source = defaultExtensionPath();
+            if (runner === "pi") return piExtensionState(homedir(), source).installed;
+            if (runner === "omp") return ompExtensionState(source).installed;
+          } catch { /* unknown: keep the hint */ }
+          return false;
+        })();
+        return `start ${m.name}: ${command}${ready ? "" : `\n  First-time setup: ${prerequisite}`}`;
       }),
     ];
     out(lines.join("\n"), plan);

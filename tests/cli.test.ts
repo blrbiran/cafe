@@ -267,7 +267,30 @@ describe("team setup guidance", () => {
     const result = await cafeAsync(d.home, d.addr, "team", "start", "--dir", roster);
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).toContain(`cd '${roster}' && CAFE_TEAM_MEMBER=orch CAFE_TEAM_DIR='${roster}' omp`);
-    expect(result.stdout).toContain("cafe extension install");
+  });
+
+  // r55: "First-time setup" only when the extension is not installed yet (the check cafe doctor uses).
+  it("asks for first-time setup only when the pi extension is missing", async () => {
+    const d = await startDaemon("tui-setup", { mode: "root", noSupervisor: false });
+    cleanup.push(d.stop);
+    const roster = join(d.home, "setup-team");
+    mkdirSync(roster);
+    writeFileSync(join(roster, ".cafe"), "name: setup\nteam:\n  members:\n    - { name: orch, duty: orchestrator, mode: tui, agent: pi }\n");
+    const userHome = home();
+    const saved = process.env.HOME;
+    process.env.HOME = userHome;
+    try {
+      const missing = await cafeAsync(d.home, d.addr, "team", "start", "--dir", roster);
+      expect(missing.status, missing.stderr).toBe(0);
+      expect(missing.stdout).toContain("First-time setup: cafe extension install");
+      const install = await cafeAsync(d.home, d.addr, "extension", "install", "--agent", "pi");
+      expect(install.status, install.stderr).toBe(0);
+      const ready = await cafeAsync(d.home, d.addr, "team", "start", "--dir", roster);
+      expect(ready.stdout).toContain("CAFE_TEAM_MEMBER=orch");
+      expect(ready.stdout).not.toContain("First-time setup");
+    } finally {
+      process.env.HOME = saved;
+    }
   });
 });
 
