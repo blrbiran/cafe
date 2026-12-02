@@ -158,7 +158,7 @@ team:
     - { name: orch,  duty: orchestrator, mode: headless, dir: . }
     - { name: arch,  duty: architect,    mode: tui,      dir: ../myproj-arch }
     - { name: dev1,  duty: developer,    mode: headless, dir: ../myproj-dev1 }
-    - { name: t1,    duty: tester,       mode: headless, dir: . }
+    - { name: t1,    duty: tester,       mode: headless, dir: ../myproj-t1 }
     - { name: watch, duty: monitor, observer: true, channels: [myproj-dev, default], mode: tui }
 ```
 
@@ -185,6 +185,15 @@ context，所以重启会话才真正生效）。Codex TUI 用 `cafe barista run
 TUI 成员的权限由终端管理。Cafe 会忽略旧名册中的 TUI `access` 设置，
 并在 `cafe doctor` 和 `cafe team sync` 中指出哪些成员可以移除该字段。
 托管的 headless 成员仍按配置限制权限。Pi/OMP 的只读启动须先通过隔离验证。
+
+**headless 成员能做什么（v4-24）。** 没写 `access:` 时，目录独占的干活成员
+（上例的 dev1、t1）**可以运行命令、修改文件**：pi/omp 以你的身份带完整工具启动
+（不限于 `dir`），codex/claude 用 `workspace-write` 沙箱（限于 `dir`）。前台和
+observer 默认只读；目录与其他成员（终端、写权限成员或另一个干活成员）相同或嵌在
+其中的干活成员也默认只读——给它一个自己的目录即可，例如一个 git worktree。只读
+的 pi/omp 没有 shell（只有 read、grep、find、ls 和 cafe 工具），它的 playbook
+会如实说明，不会要求它跑测试。显式的 `access: read-only` / `access: write` 总是
+优先。`cafe team start/sync` 会列出谁拿到了哪种默认值，`cafe team status` 逐个成员显示。
 
 **channel 是消息范围，不是权限边界。** Feed 顶部有 channel 切换，composer 会
 显示 `→ #channel`；`cafe ask --channel <名字>` 可以发到别处。成员自己发起的新

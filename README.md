@@ -161,7 +161,7 @@ team:
     - { name: orch,  duty: orchestrator, mode: headless, dir: . }
     - { name: arch,  duty: architect,    mode: tui,      dir: ../myproj-arch }
     - { name: dev1,  duty: developer,    mode: headless, dir: ../myproj-dev1 }
-    - { name: t1,    duty: tester,       mode: headless, dir: . }
+    - { name: t1,    duty: tester,       mode: headless, dir: ../myproj-t1 }
     - { name: watch, duty: monitor, observer: true, channels: [myproj-dev, default], mode: tui }
 ```
 
@@ -197,6 +197,18 @@ Your terminal controls TUI member permissions. Cafe ignores legacy TUI `access`
 settings and identifies them in `cafe doctor` and `cafe team sync`. You can remove
 those settings from `.cafe`. Managed headless members still use their configured
 access. Cafe blocks read-only Pi/OMP launches until it can verify isolation.
+
+**What a headless member may do (v4-24).** Without `access:`, a working member
+whose directory is its own (dev1 and t1 above) **can run commands and change
+files**: pi/omp start with their normal tools as you — not confined to `dir` —
+and codex/claude with their `workspace-write` sandbox (confined to `dir`). The
+front door and observers are read-only by default, and so is a working member
+whose directory is the same as, or inside, another member's (a terminal's, a
+writer's, or another working member's) — give it a directory of its own, for
+example a git worktree. Read-only pi/omp has no shell at all (read, grep, find,
+ls and the cafe tools), and its playbook says so instead of asking it to run
+tests. `access: read-only` or `access: write` always wins. `cafe team start/sync`
+lists who got which default, and `cafe team status` shows it per member.
 
 **Channels are message scopes, not permissions.** The Feed has channel chips
 and the composer shows `→ #channel`; `cafe ask --channel <name>` posts
