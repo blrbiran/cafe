@@ -208,11 +208,15 @@ async function requireFeature(feature: string, used: boolean, effect: string): P
   throw new Error(featureWarning(h, feature, effect));
 }
 
+const LOCAL_HEALTH_TIMEOUT_MS = 2000;
+
 async function healthy(): Promise<boolean> {
   try {
     const token = process.env.CAFE_TOKEN;
     const r = await daemonRequest("/api/health", {
-      signal: AbortSignal.timeout(isLocalDaemon() ? 800 : 8000),
+      // A busy local daemon (startup recovery, a long probe) can take over a second to answer; a
+      // stopped one refuses at once, so the wider budget costs nothing when nothing is listening.
+      signal: AbortSignal.timeout(isLocalDaemon() ? LOCAL_HEALTH_TIMEOUT_MS : 8000),
       ...(token ? { headers: { authorization: `Bearer ${token}` } } : {}),
     });
     lastHealthCode = r.ok ? undefined : `HTTP_${r.status}`;
@@ -246,7 +250,7 @@ async function ownDaemonRunning(): Promise<boolean> {
 async function assertNotForeign(home: string): Promise<boolean> {
   let h: { host?: string; homeId?: string; pid?: number };
   try {
-    const r = await fetch(`${base()}/api/health`, { signal: AbortSignal.timeout(800) });
+    const r = await fetch(`${base()}/api/health`, { signal: AbortSignal.timeout(LOCAL_HEALTH_TIMEOUT_MS) });
     if (!r.ok) return false;
     h = await r.json();
   } catch {
@@ -2301,7 +2305,7 @@ team
     let ignoredAccess: string[] = [];
     // v4-24: what each member may do, judged from the roster on this Host's disk; a published roster
     // from another Host may be run differently (an older daemon), so it gets no access column.
-    let localMembers: Array<import("@cafe/protocol").AccessMember & { agent?: string; bin?: string }> | undefined;
+    let localMembers: Array<import("@cafe/protocol").AccessMember & { agent?: string; bin?: string; description?: string }> | undefined;
     let localTeamAgent: string | undefined;
     if (name) {
       const matches = published.filter((entry) => entry.team === name && (!o.host || entry.host === o.host) && (!o.channel || entry.channel === o.channel));
@@ -2348,6 +2352,8 @@ team
       ...(m.waitingFor ? { waitingFor: m.waitingFor } : {}),
       ...(m.mode === "tui" && ignoredAccess.includes(m.name) ? { accessIgnored: true } : {}),
       ...(localMembers && m.mode !== "tui" ? accessFields(m.name) : {}),
+      // #296: an observer's description names where it records; show the text its playbook quotes.
+      ...((d) => (m.observer && d ? { description: d } : {}))(localMembers?.find((entry) => entry.name === m.name)?.description?.trim().replace(/\s+/g, " ")),
     }));
     // #200: show when each member's process registered, so a terminal started before the last
     // extension/CLI change is visible instead of guessed from behaviour. A member that started
@@ -2358,7 +2364,7 @@ team
     const extFresh = extensionFreshness(defaultExtensionPath());
     const started = (r: any) => (r.processStartedAt ? ` started ${time(r.processStartedAt)}` : r.registeredAt ? ` connected ${time(r.registeredAt)}` : "");
     const staleNote = (r: any) => memberFreshnessNote(r, extFresh?.missing ? undefined : extFresh?.mtime);
-    const lines = rows.map((r: any) => `${r.status.padEnd(8)} ${r.member.padEnd(16)} ${r.duty.padEnd(14)} ${r.mode.padEnd(8)} ${r.address}${r.mode === "tui" ? (r.accessIgnored ? " (access in .cafe not enforced: this terminal's own permissions apply)" : " (permissions managed by terminal)") : ""}${r.accessNote ?? ""}${r.observer ? " (observer)" : ""}${r.currentThread ? `  thread ${r.currentThread}` : ""}${r.status !== "offline" ? started(r) : ""}${staleNote(r)}${r.status !== "offline" && r.toolProblem ? ` [${toolProblemNote(r.toolProblem)}]` : ""}${r.waitingFor ? `\n         ⏸ ${waitingText(r.member, r.waitingFor)}` : ""}`);
+    const lines = rows.map((r: any) => `${r.status.padEnd(8)} ${r.member.padEnd(16)} ${r.duty.padEnd(14)} ${r.mode.padEnd(8)} ${r.address}${r.mode === "tui" ? (r.accessIgnored ? " (access in .cafe not enforced: this terminal's own permissions apply)" : " (permissions managed by terminal)") : ""}${r.accessNote ?? ""}${r.observer ? " (observer)" : ""}${r.currentThread ? `  thread ${r.currentThread}` : ""}${r.status !== "offline" ? started(r) : ""}${staleNote(r)}${r.status !== "offline" && r.toolProblem ? ` [${toolProblemNote(r.toolProblem)}]` : ""}${r.waitingFor ? `\n         ⏸ ${waitingText(r.member, r.waitingFor)}` : ""}${r.description ? `\n         description: ${r.description.length > 200 ? `${r.description.slice(0, 199)}…` : r.description}` : ""}`);
     out(
       [
         heading(t),
@@ -2451,7 +2457,7 @@ team
   .action(async (memberArg: string | undefined, o) => {
     await ensureDaemon();
     await requireTeamSessions();
-    const { team: spec } = rosterAt(o.dir, o.teamDir);
+    const { team: spec, rosterDir } = rosterAt(o.dir, o.teamDir);
     const name = memberArg ?? process.env.CAFE_TEAM_MEMBER;
     const self = name ? spec.members.find((m) => m.name === name) : undefined;
     if (!self) {
@@ -2484,8 +2490,11 @@ team
       orchestrator: orch.name,
       roster,
       runtime: (self as { bin?: string }).bin ?? self.agent ?? spec.agent ?? "pi",
+      // #296: the same description and roster directory the member receives at registration.
+      ...(self.description?.trim() ? { selfDescription: self.description } : {}),
+      rosterDir,
     });
-    out(text, { team: spec.name, channel: spec.channel, member: self.name, roster });
+    out(text, { team: spec.name, channel: spec.channel, member: self.name, ...(self.description?.trim() ? { description: self.description.trim() } : {}), rosterDir, roster });
   });
 team
   .command("remove")

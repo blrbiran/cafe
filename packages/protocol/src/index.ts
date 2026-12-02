@@ -231,7 +231,12 @@ export const TeamContext = z.object({
   team: z.string(),
   channel: ChannelName,
   revision: z.number().int().optional(),
-  self: z.object({ name: z.string(), duty: z.string().optional(), mode: z.string() }),
+  /**
+   * #296: `description` is this member's own roster description and `rosterDir` the absolute roster
+   * directory its relative paths start from. Absent from an older daemon; the playbook then says
+   * where to ask instead of pointing at a description the member cannot see.
+   */
+  self: z.object({ name: z.string(), duty: z.string().optional(), mode: z.string(), description: z.string().optional(), rosterDir: z.string().optional() }),
   orchestrator: z.string(),
   roster: z.array(TeamRosterEntry),
   playbook: z.string(),
@@ -296,8 +301,17 @@ export function describeRosterChange(update: TeamRosterUpdate): string {
  * It is deliberately short: it is injected once per process, and the roster is repeated only as
  * a compact list.
  */
-export function renderTeamPlaybook(input: { team: string; channel: string; self: TeamRosterEntry; orchestrator: string; roster: TeamRosterEntry[]; fullTextAvailable?: boolean; runtime?: string }): string {
+/** #296: a description is free text written for people; keep the playbook bounded. */
+const SELF_DESCRIPTION_CHARS = 1000;
+
+export function renderTeamPlaybook(input: { team: string; channel: string; self: TeamRosterEntry; orchestrator: string; roster: TeamRosterEntry[]; fullTextAvailable?: boolean; runtime?: string; selfDescription?: string; rosterDir?: string }): string {
   const { team, channel, self, orchestrator, roster } = input;
+  // #296: the member's own roster description, so "the ledger named in your description" points at
+  // text the member can actually read. Paths in it are relative to the roster directory.
+  const description = input.selfDescription?.trim().replace(/\s+/g, " ");
+  const described = description
+    ? description.length > SELF_DESCRIPTION_CHARS ? `${description.slice(0, SELF_DESCRIPTION_CHARS - 1)}…` : description
+    : undefined;
   // v4-26 (#290): codex/claude run in a sandbox confined to `dir`; pi/omp tools act as the user.
   const confined = input.runtime === "codex" || input.runtime === "claude";
   const observers = roster.filter((m) => m.observer && m.name !== self.name).map((m) => m.name);
@@ -306,6 +320,13 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
   const who = `You are ${self.name}${self.duty ? ` (${self.duty})` : ""} in team "${team}", channel #${channel}. The team's orchestrator (front door) is ${orchestrator}.`;
   const lines = [
     who,
+    ...(described
+      ? [
+        // Not quoted: a description may itself contain quotes. It is the last thing on its line.
+        ...(input.rosterDir ? [`A relative path in your roster description starts at the roster directory ${input.rosterDir}.`] : []),
+        `Your roster description: ${described}`,
+      ]
+      : []),
     `Team roster: ${roster.map((m) => `${m.name}${m.duty ? `/${m.duty}` : ""}${m.access === "read-only" ? " (read-only)" : ""}`).join(", ")}.`,
     "",
     "How the team talks:",
@@ -376,16 +397,18 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       // ledger path lives in its own description (per team), never in this shared template.
       ...(self.access === "write"
         ? [
-          "- Record each confirmed anomaly in the issue ledger named in your description: add or update one entry with the evidence (command, raw output, ids). Do not edit code or anything else, and never rewrite another person's entry.",
+          described
+            ? "- Record each confirmed anomaly in the issue ledger named in your roster description above: add or update one entry with the evidence (command, raw output, ids). Do not edit code or anything else, and never rewrite another person's entry."
+            : `- Your roster entry has no description naming an issue ledger: ask the orchestrator with to: \"${orchestrator}\" where to record, and do not guess a file. Then add or update one entry with the evidence (command, raw output, ids). Do not edit code or anything else, and never rewrite another person's entry.`,
           confined
             ? "- Your tools are confined to your directory; the ledger must be inside it."
-            : "- Your tools are not confined to your directory; only write the ledger named in your description.",
+            : `- Your tools are not confined to your directory; only write ${described ? "the ledger named in your roster description" : "the ledger the orchestrator named"}.`,
           `- Then tell the orchestrator in one line with to: \"${orchestrator}\" which entry you wrote; do not take over the fix.`,
         ]
         : [
           `- Report an anomaly to the orchestrator with to: \"${orchestrator}\" in one short message; do not take over the fix.`,
           // v4-26 (#290): a description may promise a record a read-only observer cannot write.
-          "- If your description asks you to record something, you cannot write files: send the orchestrator the exact entry to record.",
+          "- If your roster description asks you to record something, you cannot write files: send the orchestrator the exact entry to record.",
         ]),
       readOnly ? "- Base a conclusion on what you actually read; one sample is not a pattern." : "- Base a conclusion on what you actually ran or read; one sample is not a pattern.",
     );
@@ -393,8 +416,11 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
     lines.push(
       "Your job as a member:",
       readOnly
-        ? "- Do the work in this Order, then reply to it. Keep the reply short: what you found, where, what is blocked."
-        : "- Do the work in this Order, then reply to it. Keep the reply short: what changed, where, what is blocked.",
+        ? "- Do the work in this Order, then reply to it. Keep the reply to the point: what you found, where, what is blocked."
+        : "- Do the work in this Order, then reply to it. Keep the reply to the point: what changed, where, what is blocked.",
+      // v4-28 (#297): on pi/omp the run's closing text is the reply; a short "done" alone hid the
+      // evidence. codex/claude members reply with cafe_reply themselves, so the line is not theirs.
+      ...(confined ? [] : ["- End your run with the complete answer, including the evidence; a short closing line alone loses it."]),
       "- Need a decision or a clarification? Escalate to the asker with escalate: true; do not ask the whole team.",
       // #293: a dialog tool waits on this session's terminal, where nobody may be (headless: never);
       // the Order then looks busy forever. The asker only sees what goes through cafe.

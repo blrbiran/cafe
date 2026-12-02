@@ -259,7 +259,7 @@ export class CafeClient {
         revision: update.revision,
         roster: update.members,
         orchestrator,
-        self: { name: this._teamContext.self.name, mode: this._teamContext.self.mode, ...(selfDuty ? { duty: selfDuty } : {}) },
+        self: (({ duty: _old, ...kept }) => ({ ...kept, ...(selfDuty ? { duty: selfDuty } : {}) }))(this._teamContext.self),
         playbook: renderTeamPlaybook({
           team: this._teamContext.team,
           channel: this._teamContext.channel,
@@ -267,6 +267,9 @@ export class CafeClient {
           orchestrator,
           roster: update.members,
           ...(this.record?.agent ? { runtime: this.record.agent } : {}),
+          // #296: a roster note carries no descriptions; keep the one registration gave.
+          ...(this._teamContext.self.description ? { selfDescription: this._teamContext.self.description } : {}),
+          ...(this._teamContext.self.rosterDir ? { rosterDir: this._teamContext.self.rosterDir } : {}),
         }),
       });
     }

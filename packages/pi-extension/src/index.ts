@@ -136,6 +136,70 @@ export function lastAssistantText(messages: readonly unknown[]): string | undefi
   return undefined;
 }
 
+/** v4-28 (#297): one assistant message's text in an Order run, as the extension recorded it. */
+export interface RunText {
+  text: string;
+  /** The same message also called a tool (a `toolCall` block). */
+  withTool: boolean;
+  /** Written after a wake for another Order (a digest, an observation, another Thread's reply). */
+  foreign?: boolean;
+}
+
+/** v4-28: the text blocks of one assistant message, each trimmed, joined by a blank line. */
+export function assistantRunText(message: unknown): RunText | undefined {
+  const m = message as { role?: string; content?: unknown };
+  if (m?.role !== "assistant") return undefined;
+  if (typeof m.content === "string") return m.content.trim() ? { text: m.content.trim(), withTool: false } : undefined;
+  if (!Array.isArray(m.content)) return undefined;
+  const blocks = m.content as Array<{ type?: string; text?: string }>;
+  const text = blocks.filter((c) => c?.type === "text").map((c) => (c.text ?? "").trim()).filter(Boolean).join("\n\n");
+  return text ? { text, withTool: blocks.some((c) => c?.type === "toolCall") } : undefined;
+}
+
+/** v4-28: a one-line lead-in to a tool call ("I'll run the tests now.") is not part of the answer. */
+export const NARRATION_CHARS = 160;
+/** v4-28: the asker's model sees a reply clipped to 4 000 chars (first 75 %); keep the final text in view. */
+const EARLIER_TEXT_MAX = 3_000;
+const EARLIER_TEXT_ROOM = 3_600;
+
+const isNarration = (t: RunText) => t.withTool && t.text.length < NARRATION_CHARS && !t.text.includes("\n") && !t.text.includes("`");
+
+/**
+ * v4-28 (#297): the reply an Order run ends with when the member did not submit one explicitly. The
+ * last text is the final text, kept whole (what `lastText` always was). Earlier texts of the run stay
+ * before it — a receipt written next to a tool call used to vanish behind a short closing line —
+ * except one-line lead-ins to a tool call, text written for another trigger, and repeats of the final
+ * text or of an interim reply. The earlier part is bounded so the asker's clipped view still holds the
+ * whole final text, and says when something was left out.
+ */
+export function composeRunReply(texts: readonly RunText[], interims: readonly string[] = []): string | undefined {
+  const last = texts.at(-1);
+  if (!last) return undefined;
+  const final = last.text;
+  const repeats = new Set([final, ...interims.map((t) => t.trim())]);
+  const earlier = texts.slice(0, -1).filter((t) => !t.foreign && !isNarration(t) && !repeats.has(t.text)).map((t) => t.text);
+  if (!earlier.length) return final;
+  const budget = Math.max(0, Math.min(EARLIER_TEXT_MAX, EARLIER_TEXT_ROOM - final.length));
+  const kept: string[] = [];
+  let used = 0;
+  for (let i = earlier.length - 1; i >= 0; i--) {
+    const text = earlier[i]!;
+    const cost = text.length + 2;
+    if (used + cost <= budget) { kept.unshift(text); used += cost; continue; }
+    const room = budget - used - 2;
+    if (room >= 200) { kept.unshift(text.slice(text.length - room)); used += room + 2; }
+    break;
+  }
+  const total = earlier.reduce((n, t) => n + t.length, 0);
+  const keptChars = kept.reduce((n, t) => n + t.length, 0);
+  const omitted = total - keptChars;
+  const note = `[… ${omitted} characters written earlier in this run are not included]`;
+  // The marker costs room too: when the final text alone nearly fills the asker's view, say nothing
+  // rather than push the end of the answer out of it.
+  const marker = omitted > 0 && (kept.length || final.length + note.length + 2 <= EARLIER_TEXT_ROOM + 400) ? [note] : [];
+  return [...marker, ...kept, final].join("\n\n");
+}
+
 /** Compact transcript of the earlier turns of a Thread, oldest first. */
 export function formatHistory(history: Order["history"]): string {
   return history
@@ -232,7 +296,14 @@ interface Working {
   dispatched?: boolean;
   /** A human message arrived after ours: later assistant text answers the human, not the Order. */
   frozen: boolean;
-  lastText?: string;
+  /** v4-28 (#297): every assistant text of this run, in order; the reply is composed from them. */
+  texts: RunText[];
+  /** v4-28: interim replies this run sent with cafe_reply (not repeated in the final reply). */
+  interims: string[];
+  /** v4-28: Threads this run asked; their reply wakes are about this Order. */
+  ownThreads: Set<string>;
+  /** v4-28: texts are being written after another trigger's wake. */
+  foreign: boolean;
   finalSubmission?: Promise<void>;
   /** Inject watchdog (cleared once the message is seen). */
   watchdog?: ReturnType<typeof setTimeout>;
@@ -445,7 +516,7 @@ export default function cafe(pi: ExtensionAPI) {
         ...(waits.length ? [`These members are waiting for a person to answer a dialog in their terminal; report it to the orchestrator (they take no new work until someone answers there).`, ...waitLines] : []),
       ].join("\n"),
       display: true,
-      details: { orders: failures.map(([orderId]) => orderId), waiting: waits.map(([key]) => key) },
+      details: { orders: failures.map(([orderId]) => orderId), waiting: waits.map(([key]) => key), wake: true },
     }, { triggerTurn: true, deliverAs: "followUp" });
     lastObservation = Date.now();
     failedOrders.clear();
@@ -499,7 +570,7 @@ export default function cafe(pi: ExtensionAPI) {
     const del = delegations.get(threadId);
     if (del && parts.some((p) => p.kind === "final")) del.replyShown = true;
     pi.sendMessage(
-      { customType: "cafe-reply", content, display: true, details: { threadId, orderId, event, tier, ...(content !== full ? { fullText: full } : {}) } },
+      { customType: "cafe-reply", content, display: true, details: { threadId, orderId, event, tier, ...(content !== full ? { fullText: full } : {}), ...(triggerTurn ? { wake: true } : {}) } },
       { triggerTurn, deliverAs: "followUp" },
     );
   }
@@ -515,7 +586,7 @@ export default function cafe(pi: ExtensionAPI) {
     if (!full) return true;
     const content = clipForContext(full, CONTEXT_BUDGET.answer, resultPointer(env.threadId, env.orderId));
     pi.sendMessage(
-      { customType: "cafe-reply", content, display: true, details: { threadId: env.threadId, orderId: env.orderId, event: "order.reported", tier: "answer", ...(content !== full ? { fullText: full } : {}) } },
+      { customType: "cafe-reply", content, display: true, details: { threadId: env.threadId, orderId: env.orderId, event: "order.reported", tier: "answer", ...(content !== full ? { fullText: full } : {}), ...(!entry.woke ? { wake: true } : {}) } },
       { triggerTurn: !entry.woke, deliverAs: "followUp" },
     );
     entry.woke = true;
@@ -579,7 +650,7 @@ export default function cafe(pi: ExtensionAPI) {
           const fullBody = !del.replyShown && del.lastReply ? `☕ Reply from the child (threadId ${env.threadId}):\n\n${del.lastReply}` : undefined;
           const content = lines.join("\n\n");
           const fullText = fullBody && fullBody !== body ? lines.map((l) => (l === body ? fullBody : l)).join("\n\n") : undefined;
-          pi.sendMessage({ customType: "cafe-reply", content, display: true, details: { threadId: env.threadId, orderId: env.orderId, event: "order.closed", tier: "answer", ...(fullText ? { fullText } : {}) } }, { triggerTurn: true, deliverAs: "followUp" });
+          pi.sendMessage({ customType: "cafe-reply", content, display: true, details: { threadId: env.threadId, orderId: env.orderId, event: "order.closed", tier: "answer", ...(fullText ? { fullText } : {}), wake: true } }, { triggerTurn: true, deliverAs: "followUp" });
         }
         // #260: the regular path below must not wake a second time for this same close.
         const suppressed = asked.get(env.threadId);
@@ -696,7 +767,7 @@ export default function cafe(pi: ExtensionAPI) {
     }
     draining = true;
     try {
-      current = { handle: next.handle, stopHeartbeat: next.stopHeartbeat, declined: false, seen: false, frozen: false, startedAt: Date.now() };
+      current = { handle: next.handle, stopHeartbeat: next.stopHeartbeat, declined: false, seen: false, frozen: false, texts: [], interims: [], ownThreads: new Set(), foreign: false, startedAt: Date.now() };
       armWatchdog(current, injectTimeoutMs());
       void client.setStatus("busy").catch(() => {});
       pi.sendMessage(
@@ -828,7 +899,7 @@ export default function cafe(pi: ExtensionAPI) {
     if (!w) return;
     release(w);
     if (w.declined || await w.finalSubmission?.then(() => true, (error) => !finalReplyWasRejected(error))) return;
-    const text = w.lastText;
+    const text = composeRunReply(w.texts, w.interims);
     if (!text) {
       const reason = aborted
         ? "aborted by the operator"
@@ -1062,14 +1133,24 @@ export default function cafe(pi: ExtensionAPI) {
       if (!w.dispatched) { w.dispatched = true; w.handle.markDispatched?.(); }
       clearTimeout(w.watchdog);
       w.frozen = false;
-      w.lastText = undefined;
+      w.texts = [];
+      w.interims = [];
+      w.foreign = false;
       return;
     }
     if (!w.seen || w.frozen) return;
     if (m.role === "user") w.frozen = true;
     else if (m.role === "assistant") {
-      const t = lastAssistantText([m]);
-      if (t) w.lastText = t;
+      const t = assistantRunText(m);
+      if (t) w.texts.push(w.foreign ? { ...t, foreign: true } : t);
+    } else {
+      // v4-28: a wake for another trigger inside this run; what follows answers it, not this Order.
+      // Only a message that woke the agent counts: a digest or a note sent without a wake is appended
+      // at the next turn boundary of this same run and changes nothing about who the text is for.
+      const custom = m as { customType?: string; details?: { threadId?: string; wake?: boolean } };
+      if (custom.details?.wake === true && (custom.customType === "cafe-reply" || custom.customType === "cafe-observation")) {
+        w.foreign = !(custom.customType === "cafe-reply" && custom.details.threadId && w.ownThreads.has(custom.details.threadId));
+      }
     }
   });
 
@@ -1357,6 +1438,10 @@ export default function cafe(pi: ExtensionAPI) {
       };
       await refreshRegistry(c);
       const res = await ask();
+      // v4-28: a reply to an ask this run made for its own Order is about that Order; its wake keeps
+      // the run's later text in the reply. Not a person's /cafe ask, not a step of another Order.
+      const active = current;
+      if (active?.seen && !active.frozen && (!parentOrderId || parentOrderId === active.handle.order.orderId)) active.ownThreads.add(res.threadId);
       if (res.decision.needsHuman) {
         return text(`Clarification ${res.threadId} is waiting for the person in the original conversation. Their answer will arrive as a new Cafe Order. Do not wait on this publishing Order.`);
       }
@@ -1543,10 +1628,12 @@ export default function cafe(pi: ExtensionAPI) {
         await requireClient().replyToOrder(params.threadId, params.orderId, params.text, { final: false, attachments });
         return text("Interim reply sent to the other Order.");
       }
-      if (!current) throw new Error("no cafe Order in progress");
+      const w = current;
+      if (!w) throw new Error("no cafe Order in progress");
       const attachments: Attachment[] = [];
       for (const path of params.attachments ?? []) attachments.push(await uploadAttachment(path));
-      await current.handle.reply(params.text, false, attachments);
+      await w.handle.reply(params.text, false, attachments);
+      w.interims.push(params.text);
       return text(attachments.length ? `Interim reply sent with ${attachments.length} attachment(s).` : "Interim reply sent.");
     },
   }));

@@ -6,6 +6,10 @@ import { afterAll, describe, expect, it } from "vitest";
 import cafe from "@cafe/pi-extension";
 import { expectedReadonlyTools, probeReadonlyRuntime, readonlyToolArgs } from "../packages/daemon/src/supervisor.ts";
 
+// #295: a real runtime on a cold profile (the test home is always new) takes ~12 s before the
+// extension loads (omp 19.4: model discovery). Give it the probe script's own ceiling, the same
+// one the supervisor's retries reach; a write tool still fails as `tool_leak`, never as a timeout.
+const REAL_RUNTIME_DEADLINE_MS = 30_000;
 const root = mkdtempSync(join(tmpdir(), "cafe-runtime-probe-unit-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 const PROBE = new URL("../scripts/readonly-runtime-probe.mjs", import.meta.url).pathname;
@@ -196,7 +200,7 @@ describe("read-only runtime probe", () => {
       const match = /\b(\d+\.\d+)\.\d+\b/.exec(`${version.stdout}${version.stderr}`);
       expect(match?.[1]).toBeDefined();
       const result = await probeReadonlyRuntime(realPi, "pi", SOURCE_EXTENSION, {
-        home: join(root, "real-pi-home"), probeScript: PROBE, deadlineMs: 8000, path: cleanPath,
+        home: join(root, "real-pi-home"), probeScript: PROBE, deadlineMs: REAL_RUNTIME_DEADLINE_MS, path: cleanPath,
       });
       expect(result).toMatchObject({ supported: true, protocol: 1, binary: realPi, runtimeVersion: match![1] });
       expect(result.tools?.sort()).toEqual(expectedReadonlyTools("pi").sort());
@@ -207,7 +211,7 @@ describe("read-only runtime probe", () => {
     } finally {
       process.env.PATH = savedPath;
     }
-  }, 45_000);
+  }, 75_000);
 
   // #287: omp 19.4 loads the extension (no pi-tui import) and, with the allowlist, registers exactly
   // the read-only tools, so it passes. An omp that still registers a write tool (19.0) stays
@@ -218,7 +222,7 @@ describe("read-only runtime probe", () => {
     const version = spawnSync("omp", ["--version"], { encoding: "utf8" });
     if (version.status !== 0) return ctx.skip(`omp is not runnable (${version.error?.message ?? `exit ${version.status}`})`);
     const result = await probeReadonlyRuntime("omp", "omp", BUNDLED_EXTENSION, {
-      home: join(root, "real-omp-home"), probeScript: PROBE, deadlineMs: 10_000,
+      home: join(root, "real-omp-home"), probeScript: PROBE, deadlineMs: REAL_RUNTIME_DEADLINE_MS,
     });
     if (result.supported) expect([...(result.tools ?? [])].sort()).toEqual([...expectedReadonlyTools("omp")].sort());
     else expect(result, JSON.stringify(result)).toMatchObject({ code: "tool_leak" });
@@ -228,12 +232,12 @@ describe("read-only runtime probe", () => {
     // read-only argv above may stop omp before the extension reports, so load it once without the
     // tool allowlist: that run is a tool leak by design, but the extension's report rides along.
     const loaded = await probeReadonlyRuntime("omp", "omp", BUNDLED_EXTENSION, {
-      home: join(root, "real-omp-home"), probeScript: PROBE, deadlineMs: 10_000,
+      home: join(root, "real-omp-home"), probeScript: PROBE, deadlineMs: REAL_RUNTIME_DEADLINE_MS,
       args: ["--mode", "rpc", "--no-session", "--no-extensions", "-e", BUNDLED_EXTENSION],
     });
     expect(loaded, JSON.stringify(loaded)).toMatchObject({ supported: false, code: "tool_leak" });
     expect(loaded.toolProblem).toBeUndefined();
     expect(loaded.cafeToolParams?.cafe_ask).toContain("body");
     expect(loaded.cafeToolParams?.cafe_reply).toContain("finalResult");
-  }, 60_000);
+  }, 100_000);
 });
