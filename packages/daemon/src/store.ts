@@ -1140,6 +1140,19 @@ export class Store {
     return rows.map((row) => threadMeta(row.meta));
   }
 
+  /**
+   * #292 (r78): terminal Threads that name a reported Order but carry no `finalReport` in their row,
+   * oldest first. Independent of `finalReplyAt` (a reported Thread usually has one).
+   */
+  reportedWithoutFinalReportPage(limit: number, after?: { createdAt: number; threadId: string }): ThreadMeta[] {
+    const n = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 10_000) : 1000;
+    const where = "status IN ('done', 'failed', 'cancelled') AND json_extract(meta, '$.reportedOrderId') IS NOT NULL AND json_extract(meta, '$.finalReport') IS NULL";
+    const rows = (after
+      ? this.db.prepare(`SELECT meta FROM threads WHERE ${where} AND (created_at > ? OR (created_at = ? AND thread_id > ?)) ORDER BY created_at ASC, thread_id ASC LIMIT ?`).all(after.createdAt, after.createdAt, after.threadId, n)
+      : this.db.prepare(`SELECT meta FROM threads WHERE ${where} ORDER BY created_at ASC, thread_id ASC LIMIT ?`).all(n)) as { meta: string }[];
+    return rows.map((row) => threadMeta(row.meta));
+  }
+
   /** Upsert one Thread's metadata; returns the serialized bytes (for /api/health counters). */
   putThread(meta: ThreadMeta): number {
     const json = JSON.stringify(meta);
