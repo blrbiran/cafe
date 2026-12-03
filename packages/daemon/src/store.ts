@@ -1314,6 +1314,11 @@ export class Store {
     return rows.map((r) => threadMeta(r.meta));
   }
 
+  /** #317: whether any Thread of the channel is still open — an existence check, never a page. */
+  hasOpenThreadIn(channel: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM threads WHERE channel = ? AND status IN ('routing', 'delivering', 'working') LIMIT 1").get(channel);
+  }
+
   /** Newest first, restricted to one channel (v4-11). */
   listThreadsIn(channel: string, limit = 200, status?: string, before = Number.MAX_SAFE_INTEGER, beforeId?: string): ThreadMeta[] {
     return this.listThreadsByCreation(limit, status, before, beforeId, channel);

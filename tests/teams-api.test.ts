@@ -120,6 +120,31 @@ describe("team records and team addressing", () => {
     expect(r.skipped[0]?.reason).toMatch(/open Thread/);
   });
 
+  it("keeps a tombstone whose open Thread is older than the newest 200 of its channel (#317)", async () => {
+    const d = await startDaemon("tm-prune-deep", { mode: "root", timing: { ...FAST, graceMs: 60 } });
+    cleanup.push(d.stop);
+    d.daemon.publishRoster(d.home, publishedTeam);
+    const quiet = await barista(d.addr, identity("quiet", { channels: ["myteam"] }), async (h) => { await h.ack(); });
+    cleanup.push(() => quiet.client.close());
+    const c = await customer(d.addr);
+    cleanup.push(() => c.close());
+    d.daemon.removeTeam("myteam");
+    const old = await c.ask({ body: "still running", to: quiet.rec.address, channel: "myteam", deadlineMs: 60_000 });
+    const start = Date.now() + 1;
+    for (let i = 0; i < 201; i++) {
+      d.daemon.store.putThread({
+        threadId: `NEWER${String(i).padStart(4, "0")}`, orderId: `NO${i}`, kind: "order", channel: "myteam",
+        from: { id: "cli:x", address: "cli@tm-prune-deep", host: "tm-prune-deep" },
+        targets: [], status: "done", summary: "done", summaryTurn: 1, createdAt: start + i, lastActivityAt: start + i,
+        file: `/nonexistent/NEWER${i}.jsonl`, turns: 1, replies: [], declines: [],
+      } as never);
+    }
+    expect(d.daemon.store.listThreadsIn("myteam", 200).some((m) => m.threadId === old.threadId)).toBe(false);
+    const r = d.daemon.pruneTeams({ dryRun: true });
+    expect(r.wouldPurge).toEqual([]);
+    expect(r.skipped[0]?.reason).toMatch(/open Thread/);
+  });
+
   it("fails honestly when the orchestrator is offline (never multicasts the team)", async () => {
     const d = await startDaemon("tm2", { mode: "root", timing: { ...FAST, graceMs: 60 } });
     cleanup.push(d.stop);

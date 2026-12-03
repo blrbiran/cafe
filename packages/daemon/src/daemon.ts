@@ -2805,7 +2805,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const purged: string[] = [];
     const wouldPurge: string[] = [];
     const skipped: Array<{ team: string; channel: string; reason: string }> = [];
-    const open = (channel: string) => this.store.listThreadsIn(channel, 200).some((m) => m.status === "routing" || m.status === "delivering" || m.status === "working");
+    // #317: every Thread of the channel counts, not the newest page (a follow-up reopens an old one).
+    const open = (channel: string) => this.store.hasOpenThreadIn(channel);
     for (const [key, t] of [...this.teamRecords]) {
       if (!t.removed || t.host !== host) continue;
       // #270: a pin whose directory no longer exists is stale — nobody can `team sync` from it — so
