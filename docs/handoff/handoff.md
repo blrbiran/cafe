@@ -266,12 +266,13 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
   full run overlapped edits and other activity and had eight failures. All seven affected files passed
   together on fixed `main` (81/81), including both known `team-sessions` load-sensitive cases. No
   thresholds were edited. The v4-32 tests also verify removal before a worker registers, handover with
-  an acknowledged Order, migration, restart and dry run without process changes.
+  an acknowledged Order, migration, restart and dry run without process changes. A final full suite
+  followed by the release gate was started on the merged, fixed source tree.
 - **Live check.** Rebuilt Web and restarted the Root from the source entry on `main`; `team start`,
-  `team status`, and `doctor` checked. Teamlab 4/4 online and the file matches. The one doctor warning
-  is the personal Pi settings file still pointing to the old extension entry. An isolated migration
-  fixture and the real settings dry run passed. Applying that change requires approval to overwrite
-  personal settings. An initial orch launch under load failed the Pi version probe, then a named start
+  `team status`, and `doctor` checked. Teamlab 4/4 online and the file matches. Doctor showed no
+  failures; the personal Pi settings still point to the old extension entry, and an older terminal
+  may need reopening. An isolated migration fixture and the real settings dry run passed. Applying
+  that change requires approval to overwrite personal settings. An initial orch launch under load failed the Pi version probe, then a named start
   recovered it. After the final restart it registered normally. The current HTML serves the new Web build.
 - **Pending hands-on checks.** Paid or model-backed live checks still need individual authorization.
   Probe #289 watch semantics and #300 middle-of-reply attribution together when practical, and check
