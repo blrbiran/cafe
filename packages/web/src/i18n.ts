@@ -89,6 +89,7 @@ const zh = {
   waitingHint: (who: string) => `有人去 ${who} 的终端回答或关掉这个弹窗之前，${who} 不接新任务；新任务 2 分钟后会退回给提问的人。`,
   waitingThreadHint: (who: string) => `这条任务在等 ${who} 终端前的人；cafe 里回答不了这个弹窗。`,
   waitingQueued: (who: string, title: string | undefined) => `${who} 正在它的终端里等人回答${title ? `「${title}」` : "一个弹窗"}，这条任务排在后面还没开始；一段时间内开始不了会被退回。`,
+  recoveredAfterCancel: (who: string) => `${who} 在取消后已恢复空闲。`,
   waitingAfterCancel: (who: string, title: string | undefined) => `已取消这条任务。${who} 仍在它的终端里等人回答${title ? `（「${title}」）` : ""}；需要有人去那里回答或关掉弹窗，${who} 才会接新任务。`,
   // #292: a card's conclusion is the result report; an interim reply is labelled as progress.
   progressTag: "进度",
@@ -717,6 +718,7 @@ const en: Dict = {
   waitingHint: (who: string) => `Until someone answers or closes this dialog in ${who}'s terminal, ${who} takes no new tasks; a new task is returned to its asker after 2 minutes.`,
   waitingThreadHint: (who: string) => `This task is waiting for the person at ${who}'s terminal; the dialog cannot be answered from cafe.`,
   waitingQueued: (who: string, title: string | undefined) => `${who} is waiting for an answer in its terminal${title ? ` ("${title}")` : ""}; this task is queued behind it and has not started. If it cannot start soon it is handed back.`,
+  recoveredAfterCancel: (who: string) => `${who} returned to idle after cancellation.`,
   waitingAfterCancel: (who: string, title: string | undefined) => `Task cancelled. ${who} is still waiting for an answer in its terminal${title ? ` ("${title}")` : ""}; someone has to answer or close the dialog there before ${who} takes new tasks.`,
   progressTag: "Progress",
   reportLength: (n: number) => `The report is ${n} characters; open the conversation for all of it.`,

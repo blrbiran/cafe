@@ -3,6 +3,7 @@ import { Agent as HttpsAgent } from "node:https";
 import { createHash, randomBytes, randomUUID, timingSafeEqual, X509Certificate } from "node:crypto";
 import { chmodSync, closeSync, createReadStream, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { networkInterfaces } from "node:os";
+import { setTimeout as delay } from "node:timers/promises";
 import { dirname, join, resolve } from "node:path";
 import { ulid } from "ulid";
 import WebSocket from "ws";
@@ -49,6 +50,7 @@ import {
   AgentStatus,
   WaitingFor,
   isAbortableOrderPrompt,
+  type CancelResult,
   type CancelWaiting,
   type Attachment,
   type EventActor,
@@ -1684,9 +1686,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const declines = this.store.readOrderEvents(meta.file, orderId).flatMap(({ event }) =>
         event.type === "order.declined" ? [{ agentId: event.agentId, ...this.declinerAddress(event.agentId, meta), reason: event.reason, ...(event.unavailable ? { unavailable: true, ...(typeof event.started === "boolean" ? { started: event.started } : {}) } : {}) }] : []);
       const BODY = 8000;
+      if (!result) throw hidden();
       return {
-        threadId: meta.threadId, orderId, summary: meta.summary,
-        status: meta.orderId === orderId ? meta.status : "done",
+        threadId: meta.threadId, orderId, summary: meta.orderId === orderId ? meta.summary : summarize(order.body),
+        status: result.status,
         from: order.from.address,
         body: order.body.length > BODY ? order.body.slice(0, BODY) : order.body,
         ...(order.body.length > BODY ? { bodyLength: order.body.length } : {}),
@@ -1960,10 +1963,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         const summary = this.summaryMeta(m);
         if (!opts.full) return summary;
         const latest = this.fullLatestReply(m);
-        if (!latest) return summary;
+        if (!latest?.eventId) return summary;
         const { repliesTruncated: _clipped, repliesOmitted: _omitted, ...rest } = summary;
         // #292: with --full the conclusion is not clipped to a list preview either.
-        return { ...rest, replies: [latest], repliesFull: true, ...(currentFinalReport(m) ? { finalReport: m.finalReport } : {}) };
+        return { ...rest, replies: [latest.reply], repliesFull: true, ...(currentFinalReport(m) ? { finalReport: m.finalReport } : {}) };
       }),
       hasMore: !!last,
       ...(last ? { nextCursor: `${last.lastActivityAt ?? last.createdAt}:${last.threadId}` } : {}),
@@ -1975,19 +1978,25 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * comes from the journal (the latest final reply of the Thread's current Order); the meta copy is
    * the fallback for a Thread whose journal is not on this Host.
    */
-  private fullLatestReply(meta: ThreadMeta): ThreadMeta["replies"][number] | undefined {
-    const latest = [...(meta.replies ?? [])].sort((a, b) => b.at - a.at)[0];
-    if (!latest) return undefined;
+  private fullLatestReply(meta: ThreadMeta): { reply: ThreadMeta["replies"][number]; eventId?: string } | undefined {
+    const cached = [...(meta.replies ?? [])].sort((a, b) => b.at - a.at)[0];
+    if (!cached) return undefined;
     try {
       const events = meta.orderId ? this.store.readOrderEvents(meta.file, meta.orderId) : [];
-      for (let i = events.length - 1; i >= 0; i--) {
-        const reply = orderReplyView(events[i]!.event);
-        if (reply?.final && reply.agentId === latest.agentId) return { ...latest, text: reply.text };
+      // Ties use journal order. Delayed backfill may append an event with an older timestamp.
+      const addresses = recordedAddresses(meta);
+      let latest: { reply: ThreadMeta["replies"][number]; eventId: string } | undefined;
+      for (const { at, event, eventId } of events) {
+        if (latest && at < latest.reply.at) continue;
+        const reply = orderReplyView(event);
+        if (!reply?.final) continue;
+        latest = { reply: { agentId: reply.agentId, address: addresses.get(reply.agentId), at, text: reply.text, source: reply.source }, eventId };
       }
+      if (latest) return latest;
     } catch {
       // A replica without the journal falls back to the meta's copy.
     }
-    return latest;
+    return { reply: cached };
   }
 
   /**
@@ -2167,13 +2176,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
             // journal, and keep both ends — the tail is where errors and verdicts usually are.
             const latest = this.fullLatestReply(m);
             if (!latest) return {};
-            const clipped = latest.text.length > DIGEST_PREVIEW_CHARS;
+            const { reply, eventId } = latest;
+            const clipped = reply.text.length > DIGEST_PREVIEW_CHARS;
             return {
-              lastReplier: latest.agentId,
-              lastReplierAddress: latest.address ?? this.registry.get(latest.agentId)?.address,
-              lastReplyAt: latest.at,
-              lastReplyText: clipped ? digestPreview(latest.text) : latest.text,
-              ...(clipped ? { lastReplyTruncated: true, lastReplyLength: latest.text.length } : {}),
+              lastReplier: reply.agentId,
+              lastReplierAddress: reply.address ?? this.registry.get(reply.agentId)?.address,
+              lastReplyAt: reply.at,
+              lastReplyText: clipped ? digestPreview(reply.text) : reply.text,
+              ...(eventId ? { lastReplyEventId: eventId } : {}),
+              ...(reply.source ? { lastReplySource: reply.source } : {}),
+              ...(clipped || !eventId ? { lastReplyTruncated: true } : {}),
+              ...(clipped && eventId ? { lastReplyLength: reply.text.length } : {}),
             };
           })(),
         })),
@@ -5497,7 +5510,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const own = this.metas.get(t.order.threadId);
     // #274: the meta copy is already clipped to 600, so "was it truncated" can only be told from the
     // journal's whole reply (the same source as #123's full answers).
-    const lastReply = own ? this.fullLatestReply(own) : undefined;
+    const lastReply = own ? this.fullLatestReply(own)?.reply : undefined;
     this.recordEvent({
       eventId: ulid(), threadId: parentThreadId, orderId: parent.orderId, host: this.host, at: Date.now(),
       ...(this.tlsContext?.network ? { eventHostId: this.hostId } : {}),
@@ -5512,12 +5525,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     });
   }
 
-  cancel(threadId: string, orderId: string, auth: { peer?: Peer; ownerKey?: string; connectorKey?: string; operatorKey?: string; loopback?: boolean }): {
-    cascaded?: Array<{ threadId: string; orderId: string }>;
-    notInThisDaemon?: Array<{ threadId: string; orderId: string; host: string }>;
-    partial?: boolean;
-    waiting?: CancelWaiting[];
-  } {
+  async cancel(threadId: string, orderId: string, auth: { peer?: Peer; ownerKey?: string; connectorKey?: string; operatorKey?: string; loopback?: boolean }): Promise<CancelResult> {
     if (typeof threadId !== "string" || !threadId || typeof orderId !== "string" || !orderId) {
       throw new RpcError("bad_request", "threadId and orderId are required to cancel an Order");
     }
@@ -5553,23 +5561,52 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     } else {
       throw new RpcError("not_order_owner", "only the requester or a local operator can cancel this Order");
     }
-    // This is a snapshot, not an acknowledgement that the host completed the abort.
+    // Capture the same local connection so a reconnect's initial idle status cannot confirm recovery.
+    const observed = new Map<string, Peer>();
     const waiting = [...t.targets.keys()].flatMap((id): CancelWaiting[] => {
-      const rec = this.registry.get(id);
+      const local = this.local.get(id);
+      const rec = local ?? this.registry.get(id);
       const prompt = rec?.waitingFor;
       if (!rec || rec.status === "offline" || !prompt) return [];
+      const abortable = isAbortableOrderPrompt(prompt, t.order.threadId, t.order.orderId);
+      const session = this.agents.get(id);
+      if (abortable && local?.status === "busy" && session && !session.isClosed) observed.set(id, session);
       return [{ address: rec.address, since: prompt.since, ...(prompt.title ? { title: prompt.title } : {}),
-        ...(isAbortableOrderPrompt(prompt, t.order.threadId, t.order.orderId) ? { omitTerminalActionHint: true } : {}) }];
+        ...(abortable ? { omitTerminalActionHint: true } : {}) }];
     });
     this.emitEvent(t.order, { type: "order.cancelled", by: actor?.kind === "operator" ? "operator" : t.order.from.address }, { actor });
     this.close(t, "cancelled");
     const cascade = this.cascadeCancel(t.order.threadId, t.order.orderId, actor);
+    const recovered = observed.size ? await this.observeCancelRecovery(observed) : [];
     return {
       ...(waiting.length ? { waiting } : {}),
+      ...(recovered.length ? { recovered } : {}),
       ...(cascade.cascaded.length ? { cascaded: cascade.cascaded } : {}),
       ...(cascade.notInThisDaemon.length ? { notInThisDaemon: cascade.notInThisDaemon } : {}),
       ...(cascade.partial ? { partial: true } : {}),
     };
+  }
+
+  private async observeCancelRecovery(sessions: Map<string, Peer>): Promise<string[]> {
+    const recovered: string[] = [];
+    const deadline = performance.now() + 1_500;
+    while (sessions.size && !this.stopped) {
+      for (const [id, peer] of sessions) {
+        if (peer.isClosed || this.agents.get(id) !== peer) {
+          sessions.delete(id);
+          continue;
+        }
+        const current = this.local.get(id);
+        if (current?.status === "idle" && !current.waitingFor) {
+          recovered.push(current.address);
+          sessions.delete(id);
+        }
+      }
+      const remaining = deadline - performance.now();
+      if (!sessions.size || remaining <= 0) break;
+      await delay(Math.min(50, remaining));
+    }
+    return recovered;
   }
 
   /**
@@ -8334,10 +8371,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // `--order` / `/result?orderId=` describe that Order only; the Thread-scoped projection is for
     // list/detail of the latest turn.
     const events = this.store.readOrderEvents(meta.file, orderId);
-    const replies = events.flatMap(({ event, at }) => {
+    const replies = events.flatMap(({ event, at, eventId }) => {
       const reply = orderReplyView(event);
       return reply?.final
-        ? [{ agentId: reply.agentId, ...(this.registry.get(reply.agentId)?.address ? { address: this.registry.get(reply.agentId)!.address } : {}), text: reply.text, at, final: true as const, ...(reply.source ? { source: reply.source } : {}) }]
+        ? [{ agentId: reply.agentId, ...(this.registry.get(reply.agentId)?.address ? { address: this.registry.get(reply.agentId)!.address } : {}), eventId, text: reply.text, at, final: true as const, ...(reply.source ? { source: reply.source } : {}) }]
         : [];
     });
     const reports = events.flatMap(({ event }) =>
@@ -8348,7 +8385,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // r55 (#291): who asked and what, from the same read (the HTTP view prints it; agent RPCs ignore it).
     const created = events.find(({ event }) => event.type === "order.created")?.event;
     const order = created?.type === "order.created" ? { from: created.order.from.address, body: created.order.body } : undefined;
-    return { taskStatus, finalReplyAt, replies, reports, ...(order ? { order } : {}) };
+    return { status: meta.status, taskStatus, finalReplyAt, replies, reports, ...(order ? { order } : {}) };
   }
 
   async projectTaskMeta(meta: ThreadMeta, includeRemote = true): Promise<ThreadMeta> {

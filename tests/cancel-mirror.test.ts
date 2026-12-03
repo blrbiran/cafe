@@ -18,7 +18,7 @@ describe("cancel on a mirror (#154)", () => {
     } as never);
     let error: { code?: string; message?: string } | undefined;
     try {
-      d.daemon.cancel("MIRROR1", "MO1", { loopback: true });
+      await d.daemon.cancel("MIRROR1", "MO1", { loopback: true });
     } catch (err) {
       error = err as { code?: string; message?: string };
     }

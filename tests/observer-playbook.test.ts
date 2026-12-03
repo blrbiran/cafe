@@ -20,7 +20,9 @@ describe("observer playbook (#123)", () => {
   it("tells an observer how it learns and when to report", () => {
     const text = renderTeamPlaybook({ team: "lab", channel: "lab", self: { name: "mon", duty: "monitor", observer: true, online: true }, orchestrator: "orch", roster });
     expect(text.toLowerCase()).toContain("digest");
-    expect(text).toContain("cafe thread <id>");
+    expect(text).toContain("cafe_result({ threadId, orderId })");
+    expect(renderTeamPlaybook({ team: "lab", channel: "lab", self: roster[2]!, orchestrator: "orch", roster, runtime: "claude" }))
+      .toContain("cafe thread <threadId> --order <orderId>");
     expect(text.toLowerCase()).toMatch(/do not take .*fix|not take over/);
   });
 

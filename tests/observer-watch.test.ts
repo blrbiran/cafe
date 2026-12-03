@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { renderTeamPlaybook } from "@cafe/protocol";
+import { digestThreadLine, renderTeamPlaybook, type ChannelDigest } from "@cafe/protocol";
 import { digestPreview } from "../packages/daemon/src/daemon.ts";
 import { defaultAccessNotice, memberAccessNote } from "../packages/cli/src/team-roster.ts";
 
@@ -21,7 +21,7 @@ describe("playbooks (v4-26)", () => {
   it("an observer reads the whole Thread before saying what a member did or did not do", () => {
     for (const access of ["read-only", "write"] as const) {
       const text = renderTeamPlaybook({ team: "lab", channel: "lab", self: { ...roster.find((m) => m.name === "mon")!, access }, orchestrator: "orch", roster });
-      expect(text).toMatch(/Before you say a member did or did not do something, read that Thread in full with cafe_result\(\{ threadId \}\)/);
+      expect(text).toMatch(/Before you say a member did or did not do something, read that exact Order in full with cafe_result\(\{ threadId, orderId \}\)/);
       expect(text).toMatch(/digest shows only the start and end of a long reply/);
     }
     const member = renderTeamPlaybook({ team: "lab", channel: "lab", self: roster.find((m) => m.name === "dev")!, orchestrator: "orch", roster });
@@ -43,10 +43,28 @@ describe("playbooks (v4-26)", () => {
   it("a read-only observer forwards a record; a write observer is told whether its dir is a boundary", () => {
     expect(play(roster[2])).toMatch(/you cannot write files: send the orchestrator the exact entry/);
     // v4-26 rev.3: it reads a Thread itself with cafe_result before asking the orchestrator.
-    expect(play({ ...roster[2], access: "read-only" })).toMatch(/To read a Thread in full, call cafe_result\(\{ threadId \}\)/);
+    expect(play({ ...roster[2], access: "read-only" })).toMatch(/To read an Order in full, call cafe_result\(\{ threadId, orderId \}\)/);
     expect(play({ ...roster[2], access: "write" }, { runtime: "pi" })).toMatch(/not confined to your directory/);
     expect(play({ ...roster[2], access: "write" })).toMatch(/not confined to your directory/);
     expect(play({ ...roster[2], access: "write" }, { runtime: "codex" })).toMatch(/confined to your directory; the ledger must be inside it/);
+  });
+});
+
+describe("observer evidence labels", () => {
+  const entry: ChannelDigest["threads"][number] = {
+    threadId: "thread-1", status: "done", from: { id: "customer", address: "cli@root", host: "root" },
+    summary: "Inspect the Parser", targets: ["worker"], replies: 1, declined: 0,
+    lastReplier: "worker", lastReplyText: "I saw a test failure", lastReplierAddress: "worker#1@root",
+  };
+
+  it("discloses that a short legacy digest can only point to the current Order", () => {
+    expect(digestThreadLine(entry, "cafe thread thread-1")).toContain("reads the current Order; a follow-up may have replaced the Order shown");
+  });
+
+  it("attributes an overridden result to the operator and cites its envelope", () => {
+    const line = digestThreadLine({ ...entry, orderId: "order-1", lastReplyEventId: "reply-1", lastReplySource: "operator" }, "cafe thread thread-1 --order order-1");
+    expect(line).toContain("operator override for worker#1@root");
+    expect(line).toContain("reply reply-1");
   });
 });
 
