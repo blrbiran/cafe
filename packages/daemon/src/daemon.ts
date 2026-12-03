@@ -1661,9 +1661,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         throw new RpcError("not_found", "no matching Order this agent asked");
       }
       const result = await this.orderResult(p.threadId, p.orderId);
+      if (!result?.order) throw new RpcError("not_found", "no matching Order this agent asked");
       const declines = this.store.readOrderEvents(meta.file, p.orderId).flatMap(({ event }) =>
         event.type === "order.declined" ? [{ agentId: event.agentId, ...this.declinerAddress(event.agentId, meta), reason: event.reason, ...(event.unavailable ? { unavailable: true, ...(typeof event.started === "boolean" ? { started: event.started } : {}) } : {}) }] : []);
-      return { threadId: p.threadId, orderId: p.orderId, status: meta.orderId === p.orderId ? meta.status : "done", replies: result?.replies ?? [], reports: result?.reports ?? [], declines };
+      return { threadId: p.threadId, orderId: p.orderId, status: result.status, replies: result.replies, reports: result.reports, declines };
     });
     // v4-26 rev.3: a roster observer reads a Thread of its own roster channels. Identity fields are
     // client-supplied, so only a loopback connection plus this Host's authoritative roster authorize.
@@ -5505,13 +5506,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * child on another Host is covered by the projection, not by writing to a Thread we do not own.
    */
   private noteChildClosed(t: Tracking, status: "done" | "failed" | "cancelled"): void {
-    const parentThreadId = t.order.parentThreadId;
-    if (!parentThreadId) return;
+    const { parentThreadId, parentOrderId } = t.order;
+    if (!parentThreadId || !parentOrderId) return;
     // A clarification closes itself `done` the moment it is asked (it becomes a turn once the
     // person answers). That is not a finished child; the answer turn carries the real outcome.
     if (t.order.needsHuman) return;
     const parent = this.metas.get(parentThreadId) ?? this.store.getThread(parentThreadId);
     if (!parent || parent.from.host !== this.host) return;
+    const parentOrder = this.findParentOrder(parentOrderId, parentThreadId);
+    if (parentOrder?.orderId !== parentOrderId || parentOrder.threadId !== parentThreadId || parentOrder.from.host !== this.host) return;
     // Deduplicate: a replay or a recovery must not append the event twice.
     const seen = this.store.findLastEvent(parent.file, (env) =>
       env.event.type === "subthread.closed" && env.event.childThreadId === t.order.threadId);
@@ -5521,7 +5524,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // journal's whole reply (the same source as #123's full answers).
     const lastReply = own ? this.fullLatestReply(own)?.reply : undefined;
     this.recordEvent({
-      eventId: ulid(), threadId: parentThreadId, orderId: parent.orderId, host: this.host, at: Date.now(),
+      eventId: ulid(), threadId: parentThreadId, orderId: parentOrderId, host: this.host, at: Date.now(),
       ...(this.tlsContext?.network ? { eventHostId: this.hostId } : {}),
       event: {
         type: "subthread.closed",
@@ -8392,8 +8395,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const finalReplyAt = replies.at(-1)?.at ?? meta.finalReplyAt;
     const taskStatus = projectTaskStatus({ ...meta, finalReplyAt }, this.localTaskChildren(threadId, orderId), false);
     // r55 (#291): who asked and what, from the same read (the HTTP view prints it; agent RPCs ignore it).
-    const created = events.find(({ event }) => event.type === "order.created")?.event;
-    const order = created?.type === "order.created" ? { from: created.order.from.address, body: created.order.body } : undefined;
+    const created = events.find(({ event }) => (event.type === "order.created" || event.type === "order.replaced") &&
+      event.order.threadId === threadId && event.order.orderId === orderId)?.event;
+    const order = created?.type === "order.created" || created?.type === "order.replaced"
+      ? { from: created.order.from.address, body: created.order.body } : undefined;
     return { status: meta.status, taskStatus, finalReplyAt, replies, reports, ...(order ? { order } : {}) };
   }
 
