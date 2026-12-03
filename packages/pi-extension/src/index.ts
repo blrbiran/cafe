@@ -329,6 +329,7 @@ interface Working {
 }
 
 const DEFAULT_INJECT_TIMEOUT_MS = 120_000;
+const DEFAULT_ASK_WAIT_MS = 10 * 60_000;
 
 /** Heartbeat interval for Orders held by this agent. Env: CAFE_HEARTBEAT_MS (tests). */
 function heartbeatMs(): number | undefined {
@@ -357,6 +358,16 @@ export function teamResumeStore(identity: { team?: string; member?: string; name
   } catch {
     return undefined;
   }
+}
+
+/**
+ * r56 (#289): how long `cafe_ask({ wait: true })` blocks. Past it the call returns what arrived so far
+ * and the rest comes as cafe-reply messages; the Order is never cancelled. A member that is busy or
+ * stuck (its heartbeat keeps the Order alive for hours) must not hold the asker. Env: CAFE_ASK_WAIT_MS.
+ */
+export function askWaitMs(): number {
+  const v = Number(process.env.CAFE_ASK_WAIT_MS);
+  return Number.isFinite(v) && v > 0 ? v : DEFAULT_ASK_WAIT_MS;
 }
 
 /** How long an injected Order may wait unprocessed while pi is idle. Env: CAFE_INJECT_TIMEOUT_MS. */
@@ -1437,7 +1448,7 @@ export default function cafe(pi: ExtensionAPI) {
       broadcast: Type.Optional(Type.Boolean({ description: "Explicitly ask all eligible members in the selected scope." })),
       channel: Type.Optional(Type.String({ description: "Post to this channel instead of the agent's home channel (channels are scopes, not secrets)." })),
       collect: Type.Optional(Type.Union([Type.Literal("any"), Type.Literal("all")], { description: "any: first answer wins; all: wait for every target or the deadline." })),
-      wait: Type.Optional(Type.Boolean({ description: "Block until all replies are in." })),
+      wait: Type.Optional(Type.Boolean({ description: "Block until all replies are in, at most 10 minutes; after that the call returns and the rest arrives as cafe-reply messages (the Order keeps running)." })),
     }),
     async execute(_id, params, signal) {
       const c = requireClient();
@@ -1510,8 +1521,11 @@ export default function cafe(pi: ExtensionAPI) {
       let threadId = "";
       let orderId = "";
       const delegated = params.delegate && parentThreadId && parentOrderId ? { parentThreadId, parentOrderId } : undefined;
-      const closed = new Promise<string>((resolve, reject) => {
+      // r56 (#289): `undefined` = the wait limit passed while the Order still runs.
+      let limit: ReturnType<typeof setTimeout> | undefined;
+      const closed = new Promise<string | undefined>((resolve, reject) => {
         const onAbort = () => {
+          clearTimeout(limit);
           // #286/#120: stopping a delegated wait only stops waiting. The child is work handed to
           // someone else, not this question; its close still wakes this session once.
           if (delegated) {
@@ -1528,6 +1542,7 @@ export default function cafe(pi: ExtensionAPI) {
           // v4-21: a tool result stays in context too; each reply and the whole result are bounded.
           if (line) replies.push(clipForContext(line, CONTEXT_BUDGET.waitReply, resultPointer(env.threadId, env.orderId)));
           if (env.event.type === "order.closed") {
+            clearTimeout(limit);
             signal?.removeEventListener("abort", onAbort);
             asked.delete(env.threadId);
             resolve(env.event.status);
@@ -1537,9 +1552,28 @@ export default function cafe(pi: ExtensionAPI) {
         orderId = res.orderId;
         // Keyed on this Order: track() drops events of other Orders in the thread.
         track(res.threadId, { orderId: res.orderId, onEvent });
+        limit = setTimeout(() => {
+          signal?.removeEventListener("abort", onAbort);
+          // Stop waiting, never cancel. A delegated child keeps its close wake (the delegation branch);
+          // a plain Order goes back on the ordinary path, so its later replies wake this session.
+          if (delegated) asked.delete(threadId);
+          else track(threadId, { orderId });
+          resolve(undefined);
+        }, askWaitMs());
+        limit.unref?.();
       });
       const status = await closed;
       const warnings = c.drainWarnings().map((w) => `warning: ${w}`);
+      if (status === undefined) {
+        const so = replies.length ? `Replies so far:\n\n${clipForContext(replies.join("\n\n"), CONTEXT_BUDGET.waitTotal, resultPointer(threadId, orderId))}` : "No reply yet.";
+        return text(
+          [
+            ...warnings,
+            `Order ${orderId} (threadId ${threadId}) is still running after ${askWaitMs() >= 60_000 ? `${Math.round(askWaitMs() / 60_000)} min` : `${Math.round(askWaitMs() / 1000)} s`}; stopped waiting (the Order is not cancelled). ${so}`,
+            `The rest will arrive as a cafe-reply message. Do not resend it. If you must give your own answer first, say plainly that this answer has not arrived yet.`,
+          ].join("\n\n"),
+        );
+      }
       return text(
         [
           ...warnings,

@@ -1214,6 +1214,79 @@ describe("delegation continuation (#120/#197 rev.4)", () => {
     expect(String(wakes[0]!.message.content)).toContain("CHILD-LATE");
   }, 30_000);
 
+  // r56 (#289): a busy or stuck target's heartbeat keeps its Order alive for hours; a blocking ask
+  // must not hold the asker that long. Past the limit it returns, never cancels, and the late
+  // answer still wakes this session once.
+  it("returns a plain wait at the limit without cancelling, and the late answer wakes once (r56 #289)", async () => {
+    const before = process.env.CAFE_ASK_WAIT_MS;
+    process.env.CAFE_ASK_WAIT_MS = "800";
+    try {
+      const { pi, root } = await setup();
+      let release!: () => void;
+      const gate = new Promise<void>((r) => { release = r; });
+      const worker = await barista(root.addr, identity("worker", { description: "works" }), async (h) => {
+        await h.ack();
+        await h.reply("PROGRESS: started", false);
+        await gate;
+        await h.reply("LATE-ANSWER: all clear");
+      });
+      cleanup.push(() => worker.client.close());
+      const started = Date.now();
+      const result = await pi.tools.get("cafe_ask").execute("wl", { body: "anything odd?", to: "worker", wait: true });
+      expect(Date.now() - started).toBeLessThan(5_000);
+      const text = String(result.content[0].text);
+      expect(text).toMatch(/still running after 1 s; stopped waiting \(the Order is not cancelled\)/);
+      expect(text).toContain("Do not resend");
+      expect(text).toContain("PROGRESS: started");
+      const threadId = /threadId ([A-Z0-9]+)/.exec(text)![1]!;
+      await new Promise((r) => setTimeout(r, 300));
+      expect(root.daemon.thread(threadId)?.meta.status).toBe("working");
+      release();
+      await waitFor(() => root.daemon.thread(threadId)?.meta.status === "done", 5000);
+      await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-reply" && String(s.message.content).includes("LATE-ANSWER")), 5000);
+      await new Promise((r) => setTimeout(r, 600));
+      const wakes = pi.sent.filter((s) => s.message.customType === "cafe-reply" && s.options?.triggerTurn === true);
+      expect(wakes).toHaveLength(1);
+      expect(String(wakes[0]!.message.content)).toContain("LATE-ANSWER");
+    } finally {
+      if (before === undefined) delete process.env.CAFE_ASK_WAIT_MS;
+      else process.env.CAFE_ASK_WAIT_MS = before;
+    }
+  }, 30_000);
+
+  it("returns a delegated wait at the limit; the child keeps working and its close wakes once (r56 #289)", async () => {
+    const before = process.env.CAFE_ASK_WAIT_MS;
+    process.env.CAFE_ASK_WAIT_MS = "800";
+    try {
+      const { pi, c, root } = await setup();
+      let release!: () => void;
+      const gate = new Promise<void>((r) => { release = r; });
+      const worker = await barista(root.addr, identity("worker", { description: "works" }), async (h) => {
+        await h.ack();
+        await gate;
+        await h.reply("CHILD-AFTER-LIMIT");
+      });
+      cleanup.push(() => worker.client.close());
+      await c.ask({ body: "build it", to: "widgets", deadlineMs: 60_000 });
+      await waitFor(() => orders(pi).length === 1);
+      const result = await pi.tools.get("cafe_ask").execute("dl", { body: "slow step", to: "worker", delegate: true, wait: true });
+      const text = String(result.content[0].text);
+      expect(text).toContain("stopped waiting");
+      const child = /threadId ([A-Z0-9]+)/.exec(text)![1]!;
+      expect(root.daemon.thread(child)?.meta.status).toBe("working");
+      release();
+      await untilClosed(c, child);
+      await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-reply" && String(s.message.content).includes(`Delegated child ${child}`)), 5000);
+      await new Promise((r) => setTimeout(r, 300));
+      const wakes = pi.sent.filter((s) => s.message.customType === "cafe-reply" && s.options?.triggerTurn === true);
+      expect(wakes).toHaveLength(1);
+      expect(String(wakes[0]!.message.content)).toContain("CHILD-AFTER-LIMIT");
+    } finally {
+      if (before === undefined) delete process.env.CAFE_ASK_WAIT_MS;
+      else process.env.CAFE_ASK_WAIT_MS = before;
+    }
+  }, 30_000);
+
   it("injects a long delegated child's conclusion once, clipped for the model and whole for the person (v4-21)", async () => {
     const { pi, c, root } = await setup();
     const rootAddr = root.addr;
