@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { loadIdentity, tuiAccessNotice } from "@cafe/protocol/cafe-file";
 import { CURRENT_FEATURES, missingFeatures, rosterDriftSummary, type RosterDrift } from "@cafe/protocol";
 import { defaultExtensionPath, loadConfig } from "@cafe/daemon";
-import { extensionFreshness, freshnessAdvice, loadsExtension, ompExtensionState, piExtensionState, toolProblemNote } from "./extension.ts";
+import { describePiInstall, extensionFreshness, freshnessAdvice, loadsExtension, ompExtensionState, piExtensionState, toolProblemNote, type PiExtensionState } from "./extension.ts";
 import { claudeCommandState } from "./commands.ts";
 import { quoteShellArg } from "./shell.ts";
 import { copyOfSyncedRoot, discoverTeamRoster, type SyncedRoster } from "./team-roster.ts";
@@ -117,12 +117,7 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
 
   const userHome = opts.userHome ?? homedir();
   const source = opts.source ?? defaultExtensionPath();
-  const pi = piExtensionState(userHome, source);
-  checks.push(
-    pi.installed
-      ? { name: "extension", level: "ok", detail: `pi: installed in ${pi.settingsPath}` }
-      : { name: "extension", level: "warn", detail: `pi: not installed (${source})`, next: "cafe extension install --agent pi" },
-  );
+  checks.push(piExtensionCheck(piExtensionState(userHome, source), source));
   const omp = ompExtensionState(source);
   if (omp.available && !omp.installed) checks.push({ name: "omp", level: "warn", detail: `omp: ${omp.detail}`, next: "cafe extension install --agent omp" });
   // #222: a terminal started before the current extension file behaves like the old build. The
@@ -281,6 +276,16 @@ export function teamRosterChecks(rosters: Array<{ rosterDir: string; team?: stri
       detail: `${r.team ?? r.rosterDir}: ${r.file!.state === "differs" ? "the .cafe file differs from the running team" : rosterDriftSummary(r.file!)}${r.file!.state === "differs" ? ` (${rosterDriftSummary(r.file!)})` : ""}; a daemon restart keeps the running team`,
       next: `cafe team sync --dir ${r.rosterDir} to apply the file (it stops members the file no longer names), or restore the file`,
     });
+}
+
+/**
+ * #314: pi loads cafe from `extensions[]` and/or `packages[]`; say which. #313: an install still
+ * naming the old entry file (src/index.ts) is a warning with the command that migrates it.
+ */
+export function piExtensionCheck(pi: PiExtensionState, source: string): DoctorCheck {
+  if (pi.installed && !pi.legacyEntry) return { name: "extension", level: "ok", detail: `pi: installed via ${pi.via.join(" and ")} in ${pi.settingsPath}` };
+  if (pi.installed || pi.legacyEntry) return { name: "extension", level: "warn", detail: `pi: ${describePiInstall(pi)} (${pi.settingsPath})`, next: "cafe extension install --agent pi" };
+  return { name: "extension", level: "warn", detail: `pi: not installed (${source})`, next: "cafe extension install --agent pi" };
 }
 
 /** #284: one warning naming every online Agent whose cafe tools failed the load-time self-check. */

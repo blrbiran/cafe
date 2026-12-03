@@ -32,7 +32,7 @@ import { runSessionHost, type HostMessage } from "./bridge/session-host.ts";
 import { CodexTuiEngine } from "./bridge/codex-tui.ts";
 import { copyOfSyncedRoot, defaultAccessNotice, discoverTeamRoster, memberAccessNote, rosterDriftBlock, skippedTeamRosterWarning, syncedRosterAt, teamRosterNotFound, type LocalTeamRoster, type SyncedRoster } from "./team-roster.ts";
 import { cafeFileIsGitTracked, runInit } from "./init.ts";
-import { extensionFreshness, freshnessAdvice, loadsExtension, memberFreshnessNote, toolProblemNote, extensionPackageDir, installPiExtension, ompExtensionCommand, ompExtensionState, piExtensionState, removePiExtension, summarizeProcessError } from "./extension.ts";
+import { describePiInstall, extensionFreshness, freshnessAdvice, loadsExtension, memberFreshnessNote, toolProblemNote, extensionPackageDir, installPiExtension, ompExtensionCommand, ompExtensionState, piExtensionState, removePiExtension, summarizeProcessError } from "./extension.ts";
 import { doctorSummary, runDoctor } from "./doctor.ts";
 import { quoteShellArg } from "./shell.ts";
 import { claudeCommandPath, claudeCommandState, commandsStatus, installClaudeCommand, uninstallClaudeCommand } from "./commands.ts";
@@ -2882,7 +2882,13 @@ extension
     for (const agent of chosen) {
       if (agent === "pi") {
         const r = installPiExtension(homedir(), source, { dryRun: o.dryRun });
-        results.push(`pi: ${r.alreadyInstalled ? "already installed" : o.dryRun ? `would add ${resolve(source)} to ${r.settingsPath}` : `added ${resolve(source)} to ${r.settingsPath}`}`);
+        // #313: an old src/index.ts entry is replaced (or dropped when the package form already loads cafe).
+        const migrate = r.migratedFrom
+          ? r.alreadyInstalled
+            ? `${o.dryRun ? "would remove" : "removed"} the old entry ${r.migratedFrom} from ${r.settingsPath} (already installed via ${r.via.join(" and ")})`
+            : `${o.dryRun ? "would replace" : "replaced"} the old entry ${r.migratedFrom} with ${resolve(source)} in ${r.settingsPath}`
+          : undefined;
+        results.push(`pi: ${migrate ?? (r.alreadyInstalled ? `already installed via ${r.via.join(" and ")}` : o.dryRun ? `would add ${resolve(source)} to ${r.settingsPath}` : `added ${resolve(source)} to ${r.settingsPath}`)}`);
       } else {
         const target = extensionPackageDir(source) ?? source;
         const cmd = ompExtensionCommand("install", target, { dryRun: o.dryRun, force: o.force });
@@ -2916,7 +2922,8 @@ extension
       advice = freshnessAdvice(fresh, agents.filter(loadsExtension).map((a) => ({ mode: a.mode, startedAt: a.processStartedAt ?? undefined })));
     }
     const lines = [
-      `pi:  ${pi.installed ? "installed" : "not installed"} (${pi.settingsPath})`,
+      // #314: pi loads cafe from extensions[] and/or packages[]; say which. #313: an old entry is named.
+      `pi:  ${describePiInstall(pi)} (${pi.settingsPath})`,
       `omp: ${omp.available ? (omp.installed ? "installed" : "not installed") : `unavailable (${omp.detail})`}`,
       ...(omp.available ? [] : ["     next: run `omp --version`; reinstall @oh-my-pi/pi-coding-agent"]),
       ...(source ? [`extension: ${source}${built}`] : []),
@@ -2936,7 +2943,9 @@ extension
     for (const agent of chosen) {
       if (agent === "pi") {
         const r = removePiExtension(homedir(), source);
-        results.push(`pi: ${r.changed ? `removed from ${r.settingsPath}` : "not installed"}`);
+        // #314: both lists pi loads from; naming them shows the uninstall was complete.
+        const from = [...(r.removed.extensions ? ["extensions"] : []), ...(r.removed.packages ? ["packages"] : [])].join(" and ");
+        results.push(`pi: ${r.changed ? `removed from ${from} in ${r.settingsPath}` : "not installed"}`);
       } else {
         const target = extensionPackageDir(source) ?? source;
         const cmd = ompExtensionCommand("uninstall", target, {});
