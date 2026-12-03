@@ -29,6 +29,12 @@ Start with a single verified adapter on the same Host as the Order origin; rejec
 5. The owner journals the declaration before acknowledging it. Once confirmed, the extension suppresses its ordinary run-end reply/decline, and ordinary disconnect/recovery does not redispatch the deferred assignment or rearm its heartbeat lease. At completion, check the absolute deadline even if the timer has not fired. Suppress post-close report/reply/override paths for this deferred assignment; reject follow-up while it is open, and reject or atomically supersede it on exact replacement. A conflicting completion after the first acceptance returns an error; a retry of the accepted completion returns the same acknowledgement. The adapter must avoid feeding completion text into another Order's auto-final reply even if it arrives during that Order's run.
 6. Cross-Host delivery is deferred to a later design requiring owner acknowledgement and relay capability checks. The playbook's existing wait-or-explain rule continues to apply where the feature is unavailable. Ordinary replies, exact-ID reports on already closed ordinary Orders, and delegated work retain their existing behavior.
 
+## Follow-on review gates
+
+1. Capture the real event sequence for two jobs in one runtime session, one completing while a different Cafe Order is active. Record the ID exposed when the job starts, the ID on completion, and which hook sees the completion before its contents enter the model context. Use an isolated runtime profile and no paid model calls without approval. The current Pi `LONG-DONE` ledger evidence proves the symptom, not the adapter contract.
+2. Write a separate state-transition spec and independently review it before changing the wire protocol. It must define what happens with a lost declaration acknowledgement, a cancel/replacement racing a completion, and a restart with an expired pending Order. Record the exact ACK and idempotency behavior. Keep the job persistence guarantees separate from the journal's pending-state recovery.
+3. Design the requester projection only after those two gates: one documented status across API, CLI and Web, without implying that the task is active or that normal transport reconnect resurrects the job.
+
 ## Acceptance
 
 - Register two deferred Orders for one member, then complete them in reverse sequence with an ordinary third Order in between. Both results appear exactly once under their original Orders. The third answer stays with the third Order.
