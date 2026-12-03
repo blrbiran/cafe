@@ -2533,11 +2533,12 @@ team
     await requireTeamSessions();
     const rosterPath = o.teamDir ?? o.dir;
     let rosterDir = resolve(rosterPath ?? process.cwd());
-    let safetyOnly = rosterPath === undefined;
+    const safetyOnly = rosterPath === undefined;
+    let located = false;
     try {
       const selected = await locateRoster(o, "change");
       rosterDir = selected.rosterDir;
-      safetyOnly = false;
+      located = true;
       const { team: spec, ignored } = selected;
       if (o.dryRun) {
         const plan = await api<{ stopped: string[]; restarted: string[]; started: string[]; staysStopped: string[] }>("/api/baristas", {
@@ -2571,7 +2572,7 @@ team
       out(lines.join("\n"), result);
     } catch (error) {
       // v4-31 (review): a refused copy is the person's choice to make, not a broken roster.
-      if (o.dryRun || /looks like a copy of the team roster/.test((error as Error).message)) throw error;
+      if (located || o.dryRun || /looks like a copy of the team roster/.test((error as Error).message)) throw error;
       // Let the Daemon safety-stop workers/TUIs even when a local roster cannot be parsed.
       await api("/api/team-sync", { method: "POST", body: JSON.stringify({ rosterDir, ...(safetyOnly ? { discoverInvalidOwner: true } : {}) }) }).catch(() => undefined);
       throw error;
