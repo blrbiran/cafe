@@ -21,4 +21,8 @@ describe("r56 a removed member keeps its name", () => {
     expect(whoName(id, {}, meta({ replies: [{ agentId: id, address: "tui#1@solo", text: "B", at: 2 }] }))).toBe("tui");
     expect(whoName(id, {}, meta())).toBe("70JAYV");
   });
+  it("r57: uses an address kept from an earlier turn", () => {
+    const m = meta({ earlierAddresses: [{ agentId: id, address: "tui#1@solo" }] });
+    expect(whoName(id, {}, m)).toBe("tui");
+  });
 });

@@ -59,6 +59,7 @@ import {
   ThreadEnvelope,
   type ThreadEventBody,
   recordedAddresses,
+  MAX_EARLIER_ADDRESSES,
   type ThreadMeta,
   type TeamRecord,
   type TeamSpec,
@@ -6258,6 +6259,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         meta.reason = undefined;
         meta.router = undefined;
         meta.status = "routing";
+        // r57: keep the names of this turn's parties before the per-turn lists reset.
+        if (!firstTurn) {
+          const earlier = new Map((meta.earlierAddresses ?? []).map((e) => [e.agentId, e.address]));
+          for (const [agentId, address] of recordedAddresses(meta)) if (!earlier.has(agentId)) earlier.set(agentId, address);
+          const kept = [...earlier].slice(-MAX_EARLIER_ADDRESSES).map(([agentId, address]) => ({ agentId, address }));
+          if (kept.length) meta.earlierAddresses = kept;
+        }
         meta.replies = [];
         meta.declines = [];
         meta.targetStates = [];

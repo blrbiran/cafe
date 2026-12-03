@@ -1144,6 +1144,9 @@ export const ThreadMeta = z.object({
   /** r56: `address` is recorded when the target is first set, so a member later removed from the
    *  roster (gone from the registry) still reads by name, not as an id fragment. */
   targetStates: z.array(z.object({ agentId: z.string(), state: TargetState, address: z.string().optional() })).optional(),
+  /** r57: addresses recorded in earlier turns of this Thread (targets, repliers, decliners), kept when
+   *  a new turn resets the per-turn lists, so a member removed later still reads by name. Bounded. */
+  earlierAddresses: z.array(z.object({ agentId: z.string(), address: z.string() })).optional(),
   /** Historical answer shown when this exact latest follow-up failed before delivery. */
   followupOutcome: z.object({
     orderId: z.string(),
@@ -1166,17 +1169,21 @@ export function declineStartedNote(d: { unavailable?: boolean; started?: boolean
   return "";
 }
 
+/** r57: at most this many earlier-turn addresses are kept on a Thread. */
+export const MAX_EARLIER_ADDRESSES = 32;
+
 /**
- * r56: every Agent address a Thread recorded (target states, replies, declines, a follow-up's answer),
- * by Agent ID. Display code falls back to it when the Agent is no longer in the registry.
+ * r56: every Agent address a Thread recorded (target states, replies, declines, a follow-up's answer,
+ * r57: and earlier turns), by Agent ID. Display code falls back to it when the Agent is no longer in the registry.
  */
-export function recordedAddresses(meta: Pick<ThreadMeta, "replies" | "declines"> & Partial<Pick<ThreadMeta, "targetStates" | "followupOutcome">>): Map<string, string> {
+export function recordedAddresses(meta: Pick<ThreadMeta, "replies" | "declines"> & Partial<Pick<ThreadMeta, "targetStates" | "followupOutcome" | "earlierAddresses">>): Map<string, string> {
   const out = new Map<string, string>();
   const put = (id: string | undefined, address: string | undefined) => { if (id && address && !out.has(id)) out.set(id, address); };
   for (const s of meta.targetStates ?? []) put(s.agentId, s.address);
   for (const r of meta.replies ?? []) put(r.agentId, r.address);
   for (const d of meta.declines ?? []) put(d.agentId, d.address);
   if (meta.followupOutcome) put(meta.followupOutcome.answer.agentId, meta.followupOutcome.answer.address);
+  for (const e of meta.earlierAddresses ?? []) put(e.agentId, e.address);
   return out;
 }
 
