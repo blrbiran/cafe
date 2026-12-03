@@ -141,6 +141,9 @@ export const TeamSpec = z.object({
 });
 export type TeamSpec = z.infer<typeof TeamSpec>;
 
+/** How this Host is running a headless roster member. */
+export type MemberRunState = "running" | "starting" | "stopped" | "held" | "terminal" | "failed";
+
 export const TeamAgent = z.enum(["pi", "omp", "codex", "claude"]);
 const TeamBin = z.enum(["pi", "omp"]);
 
@@ -507,6 +510,7 @@ export const AgentIdentity = CafeFile.extend({
   /** Local directory holding the roster `.cafe` (same Host only; lets the daemon read the full roster). */
   teamDir: z.string().optional(),
   memberLaunchHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  supervisedSession: z.literal(true).optional(),
   durableAssignments: z.literal(true).optional(),
   /** Free-form responsibility label used as a routing signal. */
   duty: z.string().min(1).max(64).optional(),

@@ -130,7 +130,7 @@ describe("v4-31 a running team whose .cafe file is gone", () => {
 });
 
 describe("v4-31 helpers", () => {
-  const synced = (rosterDir: string, team = "lab"): SyncedRoster => ({ rosterDir, team, channel: "lab", members: [], wanted: [], file: { state: "matches", onlyInFile: [], onlyRunning: [], changed: [] } });
+  const synced = (rosterDir: string, team = "lab"): SyncedRoster => ({ rosterDir, team, channel: "lab", members: [], desired: [], file: { state: "matches", onlyInFile: [], onlyRunning: [], changed: [] } });
   it("a nested team with another name, or a plain subdirectory without .git, is not a copy", () => {
     const root = realpathSync(join(dirname(fileURLToPath(import.meta.url)), ".."));
     expect(copyOfSyncedRoot({ rosterDir: join(root, "tests"), team: { name: "other", channel: "lab" } }, [synced(root)])).toBeUndefined();

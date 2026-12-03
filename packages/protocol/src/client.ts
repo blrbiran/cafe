@@ -319,7 +319,14 @@ export class CafeClient {
       }
     }
     this.closedByUser = false;
-    return this.open();
+    const deadline = Date.now() + 30_000;
+    for (;;) {
+      try { return await this.open(); }
+      catch (error) {
+        if (!(error instanceof RpcError) || error.code !== "team_starting" || this.closedByUser || Date.now() >= deadline) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
+    }
   }
 
   /**
@@ -351,6 +358,7 @@ export class CafeClient {
       this.ws = ws;
       const peer = new Peer(ws);
       let settled = false;
+      let retryOnConnect = false;
       peer.on(Methods.orderCancelled, (x: { orderId: string; threadId: string; by: string }) => {
         this.forgetQueuedOrder(x.orderId, x.threadId);
         for (const fn of this.cancelListeners) fn(x);
@@ -463,6 +471,7 @@ export class CafeClient {
             }
             const registered = await peer.request<AgentRecord & { teamContext?: TeamContext }>(Methods.agentRegister, {
               ...identity, resumeProof: this.resumeProof,
+              ...(process.env.CAFE_HEADLESS === "1" ? { supervisedSession: true } : {}),
               // #222: `registeredAt` moves on every reconnect, so it cannot answer "is this process
               // older than the extension file?". Report the process start once, from the client itself,
               // so every client (pi, omp, serve, bridges, MCP) is covered without touching call sites.
@@ -526,6 +535,7 @@ export class CafeClient {
         } catch (err) {
           settled = true;
           const code = (err as RpcError)?.code;
+          retryOnConnect = code === "team_starting" && !this.record;
           // Only the daemon's definite refusal of the proof drops the saved ID. "Did not restore" can
           // be a live previous connection on an older daemon; keep retrying (with backoff) for that.
           // A daemon that keeps not restoring the ID (it was renamed, or another Host) is definite too.
@@ -570,7 +580,7 @@ export class CafeClient {
           settled = true;
           reject(new Error(`cannot connect to cafe daemon at ${this.opts.daemon}`));
         }
-        if (this.opts.reconnect && !this.closedByUser) {
+        if (this.opts.reconnect && !this.closedByUser && !retryOnConnect) {
           const delay = Math.min(this.opts.reconnectMaxMs ?? defaultReconnectMaxMs(this.opts.daemon), 500 * 2 ** this.retry++);
           setTimeout(() => this.open().catch((e) => this.opts.log?.(`reconnect failed: ${(e as Error).message}`)), delay);
         }

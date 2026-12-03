@@ -270,9 +270,12 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
  * still something to look at, so "all checks passed" is printed only when every check is ok.
  */
 /** v4-31: one check per running team on this Host: ok when its .cafe file matches, warn otherwise. */
-export function teamRosterChecks(rosters: Array<{ rosterDir: string; team?: string; wanted?: string[]; file?: RosterDrift }>): DoctorCheck[] {
-  return rosters.filter((r) => r.file && (r.wanted?.length || r.file.state !== "matches")).map((r) => r.file!.state === "matches"
-    ? { name: "team roster", level: "ok" as const, detail: `${r.team ?? r.rosterDir}: the .cafe file matches the running team` }
+export function teamRosterChecks(rosters: Array<{ rosterDir: string; team?: string; wanted?: string[]; stopped?: string[]; desired?: string[]; held?: string[]; file?: RosterDrift }>): DoctorCheck[] {
+  return rosters.filter((r) => r.file && (r.wanted?.length || r.desired || r.file.state !== "matches")).map((r) => r.file!.state === "matches"
+    ? { name: "team roster", level: r.held?.length ? "warn" as const : "ok" as const,
+      detail: `${r.team ?? r.rosterDir}: the .cafe file matches the running team${r.stopped?.length ? `; stopped by you: ${r.stopped.join(", ")}` : ""}${r.held?.length ? `; held after a safety stop: ${r.held.join(", ")}` : ""}`,
+      ...(r.held?.length ? { next: `cafe team sync --dir ${quoteShellArg(r.rosterDir)}` } : r.stopped?.length ? { next: `cafe team start --dir ${quoteShellArg(r.rosterDir)} ${r.stopped.map(quoteShellArg).join(" ")}` } : {}),
+    }
     : {
       name: "team roster", level: "warn" as const,
       detail: `${r.team ?? r.rosterDir}: ${r.file!.state === "differs" ? "the .cafe file differs from the running team" : rosterDriftSummary(r.file!)}${r.file!.state === "differs" ? ` (${rosterDriftSummary(r.file!)})` : ""}; a daemon restart keeps the running team`,

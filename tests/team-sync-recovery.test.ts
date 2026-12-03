@@ -58,13 +58,13 @@ async function recordedPids(file: string, count: number): Promise<number[]> {
 }
 
 describe("team sync recovery", () => {
-  it("restarts changed running members but leaves new and intentionally stopped members stopped", async () => {
+  it("restarts changed running members and starts a new member; a person's stop survives", async () => {
     const { roster, pidfile, makeSupervisor } = fixture();
     const first = makeSupervisor();
     const original = rosterSpec([member("one", "one"), member("two", "two")]);
     first.startTeam(roster, original);
     const initial = await recordedPids(pidfile, 2);
-    first.stopTeam(roster, "two");
+    first.personStop(roster, "two");
 
     const updated = rosterSpec([
       { ...member("one", "one"), agent: "claude" },
@@ -73,16 +73,17 @@ describe("team sync recovery", () => {
     ]);
     const result = await first.syncTeam(roster, updated);
     expect(result.restarted).toEqual(["one"]);
-    expect(result.started).toEqual([]);
-    expect(first.list().map((worker) => worker.member)).toEqual(["one"]);
-    const after = await recordedPids(pidfile, 3);
+    // v4-32 (#311): a member added to the file starts on the sync that adds it; the person's stop stays.
+    expect(result.started).toEqual(["three"]);
+    expect(first.list().map((worker) => worker.member).sort()).toEqual(["one", "three"]);
+    const after = await recordedPids(pidfile, 4);
     expect(initial).toHaveLength(2);
-    expect(after).toHaveLength(3);
+    expect(after).toHaveLength(4);
 
     await first.shutdown();
     const restored = makeSupervisor();
     await restored.restore();
-    expect(restored.list().map((worker) => worker.member)).toEqual(["one"]);
+    expect(restored.list().map((worker) => worker.member).sort()).toEqual(["one", "three"]);
   });
 
   it("persists a revocation fence before stopping a worker and never restores its old write access", async () => {
@@ -101,8 +102,9 @@ describe("team sync recovery", () => {
     const restored = makeSupervisor();
     await restored.restore();
     expect(restored.list().map((worker) => worker.member)).toEqual(["one"]);
-    const durable = JSON.parse(readFileSync(join(home, "team-sync.json"), "utf8")) as Record<string, { committedHash: string; members: Record<string, { wanted: boolean }> }>;
-    expect(Object.values(durable)[0]!.members.one?.wanted).toBe(true);
+    const durable = JSON.parse(readFileSync(join(home, "team-sync.json"), "utf8")) as Record<string, { committedHash: string; stopped?: string[]; held?: string[] }>;
+    expect(Object.values(durable)[0]!.stopped ?? []).not.toContain("one");
+    expect(Object.values(durable)[0]!.held ?? []).not.toContain("one");
     const saved = JSON.parse(readFileSync(join(home, "baristas.json"), "utf8")) as Array<{ team: { spec: TeamSpec } }>;
     expect(saved[0]!.team.spec.members[0]!.access).toBe("read-only");
   });
@@ -125,8 +127,8 @@ describe("team sync recovery", () => {
     const restored = makeSupervisor();
     await restored.restore();
     expect(restored.list().map((worker) => worker.member)).toEqual(["two"]);
-    const states = JSON.parse(readFileSync(join(home, "team-sync.json"), "utf8")) as Record<string, { members: Record<string, { wanted: boolean }> }>;
-    expect(Object.values(states)[0]!.members.one?.wanted).toBe(false);
+    const states = JSON.parse(readFileSync(join(home, "team-sync.json"), "utf8")) as Record<string, { held?: string[] }>;
+    expect(Object.values(states)[0]!.held).toContain("one");
   });
 
   it("stops a worker whose old external grant is revoked even when the proposed path is valid", async () => {
@@ -167,8 +169,8 @@ describe("team sync recovery", () => {
     ]);
     await expect(supervisor.syncTeam(roster, invalid)).rejects.toThrow(/exact local grant/);
     expect(supervisor.list().map((worker) => worker.member).sort()).toEqual(["one", "two"]);
-    const state = JSON.parse(readFileSync(join(home, "team-sync.json"), "utf8")) as Record<string, { members: Record<string, { wanted: boolean }> }>;
-    expect(Object.values(state)[0]!.members.outside?.wanted).toBe(false);
+    const state = JSON.parse(readFileSync(join(home, "team-sync.json"), "utf8")) as Record<string, { held?: string[] }>;
+    expect(Object.values(state)[0]!.held).toContain("outside");
   });
 
   it("restores previously wanted workers after a crash during the local commit phase", async () => {
@@ -178,14 +180,14 @@ describe("team sync recovery", () => {
     initial.startTeam(roster, configured);
     await waitFor(() => initial.list().some((worker) => worker.running));
     const stoppedPid = initial.list()[0]!.pid!;
-    initial.stopTeam(roster, "one");
+    initial.personStop(roster, "one");
     await initial.shutdown();
     await waitFor(() => probeGroup(stoppedPid) === "gone");
 
     const syncPath = join(home, "team-sync.json");
     const states = JSON.parse(readFileSync(syncPath, "utf8")) as Record<string, any>;
     const state = Object.values(states)[0]!;
-    state.members.one.wanted = true;
+    state.stopped = [];
     state.intent = { rosterRootId: state.rosterRootId, fromPath: state.rosterDir, committedHash: state.committedHash, targetHash: state.committedHash, phase: "committing", affectedGroups: [], staleTuiReservationIds: [] };
     state.pendingSpec = configured;
     writeFileSync(syncPath, JSON.stringify(states));
@@ -207,11 +209,11 @@ describe("team sync recovery", () => {
 
     const syncing = supervisor.syncTeam(roster, changed);
     await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(supervisor.stopTeam(roster, "one")).toBe(0);
+    expect(supervisor.personStop(roster, "one")).toBe(0);
     await syncing;
     expect(supervisor.list()).toEqual([]);
-    const state = JSON.parse(readFileSync(join(home, "team-sync.json"), "utf8")) as Record<string, { members: Record<string, { wanted: boolean }> }>;
-    expect(Object.values(state)[0]!.members.one?.wanted).toBe(false);
+    const state = JSON.parse(readFileSync(join(home, "team-sync.json"), "utf8")) as Record<string, { stopped?: string[] }>;
+    expect(Object.values(state)[0]!.stopped).toContain("one");
   });
 
   it("safety-stops saved workers when the roster directory has been removed", async () => {
@@ -248,8 +250,8 @@ describe("team sync recovery", () => {
       () => { throw new Error("roster changed during sync"); },
     )).rejects.toThrow(/roster changed during sync/);
     expect(supervisor.list()).toEqual([]);
-    const states = JSON.parse(readFileSync(join(home, "team-sync.json"), "utf8")) as Record<string, { members: Record<string, { wanted: boolean }> }>;
-    expect(Object.values(states)[0]!.members.one?.wanted).toBe(false);
+    const states = JSON.parse(readFileSync(join(home, "team-sync.json"), "utf8")) as Record<string, { held?: string[] }>;
+    expect(Object.values(states)[0]!.held).toContain("one");
   });
 
   it("removes a worker from routing after durable revocation intent and before signaling", async () => {

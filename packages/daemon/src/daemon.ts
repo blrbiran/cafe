@@ -13,6 +13,7 @@ import { checkServerIdentity, type PeerCertificate } from "node:tls";
 import { tlsAddressOf } from "./tls/bootstrap.ts";
 import { hostIdFromCertificate, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, missingSans, sanCovers, sanList, verifyHostRenewal } from "./tls/certs.ts";
 import { routingStats as computeRoutingStats } from "./routing-stats.ts";
+import { readProcessGroup } from "./proc/processStart.ts";
 import { canonicalPathOrMissing, readPathGrants, revokeMemberPath, validateMemberPath, type PathGrant } from "./team-paths.ts";
 import { rosterDrift } from "./team-drift.ts";
 import { memberLaunchHash } from "@cafe/protocol/cafe-file";
@@ -227,6 +228,7 @@ export interface Timing {
   agentPingMs: number;
   /** After an Order fails `no ack`, the target's socket must answer a ping within this (#276). */
   agentProbeMs: number;
+  terminalReconnectMs?: number;
   /** How often to check the TLS leaf while running: expiry (v4-6 §5 B) and addresses it must name (#91). */
   leafCheckIntervalMs: number;
   /** A refused plaintext link counts as "still trying" (a doctor failure) for this long after its last attempt (#93). */
@@ -372,6 +374,57 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   readonly isRoot: boolean;
   /** Headless Barista process supervisor (set by runDaemon). */
   supervisor?: import("./supervisor.ts").Supervisor;
+  private readonly terminalClaims = new Map<string, {
+    dir: string; name: string; team: string; channel: string; proof?: string; agentId?: string; timer?: ReturnType<typeof setTimeout>;
+  }>();
+  private supervisorBooting = false;
+
+  prepareSupervisorRestore(supervisor: NonNullable<Daemon["supervisor"]>): void {
+    this.supervisor = supervisor;
+    const hints = this.store.getKv<Array<{ team: string; channel: string; name: string; dir: string }>>("team-terminal-holds") ?? [];
+    for (const hint of hints) {
+      const spec = supervisor.syncedSpec(hint.dir);
+      if (!spec?.members.some((member) => member.name === hint.name && member.mode !== "tui") ||
+        spec.name !== hint.team || spec.channel !== hint.channel || this.teamRemoved(hint.team, hint.channel)) continue;
+      const key = this.terminalClaimKey(hint.dir, hint.name);
+      this.terminalClaims.set(key, hint);
+      supervisor.holdByTerminal(hint.dir, hint.name);
+      this.scheduleTerminalRelease(key);
+    }
+  }
+
+  setSupervisorBooting(booting: boolean): void { this.supervisorBooting = booting; }
+
+  private terminalClaimKey(dir: string, name: string): string { return JSON.stringify([dir, name]); }
+
+  private saveTerminalHints(): void {
+    this.store.setKv("team-terminal-holds", [...this.terminalClaims.values()].map(({ dir, name, team, channel }) => ({ dir, name, team, channel })));
+  }
+
+  private scheduleTerminalRelease(key: string, delay = this.timing.terminalReconnectMs ?? 15_000): void {
+    const claim = this.terminalClaims.get(key);
+    const supervisor = this.supervisor;
+    if (!claim || !supervisor || this.stopped) return;
+    clearTimeout(claim.timer);
+    claim.timer = setTimeout(() => {
+      void supervisor.withRosterOperation(claim.dir, () => {
+        if (this.stopped || this.terminalClaims.get(key) !== claim || claim.agentId) return;
+        if (supervisor.hasRetiringTeamGroup(claim.dir, claim.name)) {
+          this.scheduleTerminalRelease(key, 1000);
+          return;
+        }
+        this.terminalClaims.delete(key);
+        supervisor.releaseTerminalHold(claim.dir, claim.name);
+        this.saveTerminalHints();
+        if (this.teamRemoved(claim.team, claim.channel)) return;
+        const spec = supervisor.syncedSpec(claim.dir);
+        if (!spec || spec.name !== claim.team || spec.channel !== claim.channel) return;
+        this.assertRosterOwner(claim.dir, spec);
+        supervisor.restoreTeamMember(claim.dir, claim.name);
+      }).catch((error: Error) => this.log(`could not return ${claim.name} to the background: ${error.message}`));
+    }, delay);
+    claim.timer.unref?.();
+  }
   /**
    * TLS state shared with the server and the CLI (v4-6): the CA PEM, its fingerprint and the
    * currently active leaf. Set by `runDaemon`; undefined when `security.mode: plaintext`.
@@ -1296,6 +1349,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (this.stopped) return;
     const agentId = peer.meta.agentId as string | undefined;
     if (agentId && this.agents.get(agentId) === peer) {
+      const terminalClaim = peer.meta.terminalClaim as string | undefined;
+      const claim = terminalClaim ? this.terminalClaims.get(terminalClaim) : undefined;
+      if (claim?.agentId === agentId) {
+        delete claim.agentId;
+        this.scheduleTerminalRelease(terminalClaim!);
+      }
       const durable = this.local.get(agentId)?.durableAssignments === true;
       this.agents.delete(agentId);
       this.local.delete(agentId);
@@ -1317,10 +1376,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private bindAgentMethods(peer: Peer, local = false): void {
     // #276: a quiet client checks the link; answering is the whole job (no events, no state).
     peer.on(Methods.ping, () => ({}));
-    peer.on(Methods.agentRegister, (raw) => {
+    peer.on(Methods.agentRegister, async (raw) => {
       if (peer.meta.agentId) throw new RpcError("conflict", "connection is already registered");
       const { resumeAgentId, resumeProof, ...identity } = AgentIdentity.extend({ resumeProof: OwnershipKey.optional() }).parse(raw);
-      if (identity.team && identity.teamChannel) this.checkTuiLaunch(identity);
+      if (identity.team && identity.teamChannel && this.supervisorBooting) throw new RpcError("team_starting", "Cafe is restoring this team's members; retrying shortly");
+      if (identity.supervisedSession && identity.team && identity.teamChannel && this.teamRemoved(identity.team, identity.teamChannel)) {
+        throw new RpcError("team_removed", `team ${identity.team} was removed`);
+      }
+      const takeover = identity.team && identity.teamChannel ? this.checkTuiLaunch(identity) : undefined;
+      const register = () => {
+      if (peer.isClosed || peer.meta.agentId || this.stopped) throw new RpcError("closed", "registration is no longer active");
       this.refuseDuplicateMember(identity);
       // #183: a headless member started outside its roster directory is visible, not refused.
       const teamKey = identity.team && identity.teamChannel ? rosterKey({ host: this.host, team: identity.team, channel: identity.teamChannel }) : undefined;
@@ -1385,6 +1450,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       peer.meta.party = { id: record.agentId, address: record.address, host: this.host } satisfies Party;
       this.agents.set(record.agentId, peer);
       this.local.set(record.agentId, record);
+      if (takeover) {
+        const key = this.terminalClaimKey(takeover, identity.member ?? identity.name);
+        const claim = this.terminalClaims.get(key)!;
+        clearTimeout(claim.timer);
+        delete claim.timer;
+        claim.agentId = record.agentId;
+        peer.meta.terminalClaim = key;
+      }
       this.publishAgents([record]);
       this.learnTeam(record);
       this.log(`registered ${record.address} (${identity.mode}, ${identity.role})`);
@@ -1392,6 +1465,49 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // are ignored by an old client, and the replicated AgentRecord never carries them.
       const teamContext = this.teamContextFor(record);
       return teamContext ? { ...record, teamContext } : record;
+      };
+      if (!takeover) {
+        if (identity.team && identity.teamChannel && identity.mode !== "tui") {
+          const owner = this.store.getKv<Record<string, string>>("rosterOwners")?.[rosterKey({ host: this.host, team: identity.team, channel: identity.teamChannel })];
+          if (owner && this.terminalClaims.has(this.terminalClaimKey(canonicalPathOrMissing(owner), identity.member ?? identity.name))) {
+            throw new RpcError("member_already_online", `${identity.member ?? identity.name} is in a terminal`);
+          }
+        }
+        return register();
+      }
+      const supervisor = this.supervisor!;
+      return supervisor.withRosterOperation(takeover, async () => {
+        if (peer.isClosed || this.stopped || peer.meta.agentId) throw new RpcError("closed", "registration is no longer active");
+        if (!local || identity.supervisedSession) throw new RpcError("operator_required", "open this member's terminal on its own Host");
+        if (this.checkTuiLaunch(identity) !== takeover) throw new RpcError("team_launch_mismatch", "the running roster changed; reopen this member's terminal");
+        const name = identity.member ?? identity.name;
+        const key = this.terminalClaimKey(takeover, name);
+        const proof = resumeProof ? ownershipDigest(resumeProof) : undefined;
+        const storedProof = resumeAgentId ? this.store.getKv<string>(`agent-proof:${resumeAgentId}`) : undefined;
+        if (storedProof && storedProof !== proof) throw new RpcError("bad_identity", "agent resume proof does not match");
+        const prior = this.terminalClaims.get(key);
+        const headless = [...this.local.values()].find((record) => record.team === identity.team && record.teamChannel === identity.teamChannel &&
+          (record.member ?? record.name) === name && this.agents.has(record.agentId));
+        const supervised = supervisor.list().find((worker) => worker.rosterDir === takeover && worker.member === name);
+        if (headless?.mode === "tui" || (prior?.proof && prior.proof !== proof) ||
+          (headless && (!headless.pid || !supervised?.pid || await readProcessGroup(headless.pid) !== supervised.pid))) {
+          throw new RpcError("member_already_online", `${name} already has a session; close it before opening another terminal`);
+        }
+        if (peer.isClosed || this.stopped) throw new RpcError("closed", "registration is no longer active");
+        const claim = { dir: takeover, name, team: identity.team!, channel: identity.teamChannel!, proof };
+        clearTimeout(prior?.timer);
+        this.terminalClaims.set(key, claim);
+        supervisor.holdByTerminal(takeover, name);
+        this.saveTerminalHints();
+        try {
+          if (headless) this.retireMemberOrders(headless, "the member was taken over at its terminal");
+          const retired = await supervisor.retireTeamWorkers(takeover, name);
+          if (retired.pending) throw new RpcError("member_already_online", `${name}'s background worker is still stopping`);
+          return register();
+        } finally {
+          if (!this.terminalClaims.get(key)?.agentId) this.scheduleTerminalRelease(key);
+        }
+      });
     });
     peer.on(Methods.agentStatus, (raw: { status: AgentStatus; waitingFor?: unknown }) => {
       const rec = peer.meta.agentId ? this.local.get(peer.meta.agentId) : undefined;
@@ -2327,7 +2443,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       try { cwd = realpathSync(record.cwd); } catch { /* a removed directory still lacks authority */ }
       if (cwd === undefined || cwd === grant.target) this.agents.get(record.agentId)?.close();
     }
-    this.supervisor?.stopTeam(grant.rosterRoot, grant.member, grant.target);
+    this.supervisor?.killTeam(grant.rosterRoot, grant.member, grant.target);
     return this.localTeamPathGrants().find((entry) => entry.grantId === grantId)!;
   }
 
@@ -2354,7 +2470,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (live) throw new RpcError("member_already_online", `${name} is already online for team ${identity.team}; stop that session before starting another`);
   }
 
-  private checkTuiLaunch(identity: AgentIdentity): void {
+  private checkTuiLaunch(identity: AgentIdentity): string | undefined {
     const key = rosterKey({ host: this.host, team: identity.team!, channel: identity.teamChannel! });
     const relocation = this.supervisor?.pendingTeamRelocation();
     if (relocation?.ownerKey === key || this.supervisor?.relocationFenceBlocks(canonicalPathOrMissing(identity.cwd))) {
@@ -2367,9 +2483,25 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!roster?.authoritative || roster.removed) {
       throw new RpcError("team_not_published", "publish this team with cafe team sync before opening its terminal session");
     }
+    const owner = this.store.getKv<Record<string, string>>("rosterOwners")?.[key];
+    if (identity.mode === "tui" && member?.mode !== "tui" && owner && this.supervisor) {
+      const dir = canonicalPathOrMissing(owner);
+      const synced = this.supervisor.syncedSpec(dir);
+      const entry = synced?.members.find((candidate) => candidate.name === memberName && candidate.mode !== "tui");
+      if (!synced || !entry || synced.name !== identity.team || synced.channel !== identity.teamChannel || this.supervisor.relocationFenceBlocks(dir)) {
+        throw new RpcError("team_launch_mismatch", "sync the team before opening this member's terminal");
+      }
+      if (this.supervisor.heldMembers(dir).includes(memberName)) throw new RpcError("team_launch_mismatch", "this member was held after a safety stop; run cafe team sync first");
+      const memberDir = validateMemberPath(this.store.home, dir, memberName, entry.dir).realPath;
+      if (canonicalPathOrMissing(identity.cwd) !== memberDir) throw new RpcError("team_launch_mismatch", `open this member's terminal in ${memberDir}`);
+      if (!identity.memberLaunchHash) throw new RpcError("team_terminal_outdated", "this terminal's cafe extension predates the daemon; install the current extension and reopen the terminal");
+      if (identity.memberLaunchHash !== memberLaunchHash(dir, synced, entry, memberDir)) {
+        throw new RpcError("team_launch_mismatch", "this terminal's launch settings differ from the running team; cafe team sync applies the file");
+      }
+      return dir;
+    }
     const launches = this.store.getKv<Array<{ name: string; cwd: string; hash: string }>>(`team-tui-launches:${key}`);
     const launch = launches?.find((entry) => entry.name === memberName);
-    const owner = this.store.getKv<Record<string, string>>("rosterOwners")?.[key];
     let cwd: string | undefined;
     let allowed: string | undefined;
     try {
@@ -2822,11 +2954,18 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         skipped.push({ team: t.team, channel: t.channel ?? DEFAULT_CHANNEL, reason: `a rosterOwner still points at ${livePins.map(([, dir]) => dir).join(", ")}; run \`cafe team remove ${t.team}\` to release it` });
         continue;
       }
+      const sup = this.supervisor;
+      const dirs = sup?.syncedRosters().filter(({ spec }) => spec.name === t.team && spec.channel === t.channel).map(({ rosterDir }) => rosterDir) ?? [];
+      if (dirs.some((dir) => sup?.hasRetiringTeamGroup(dir) || sup?.list().some((worker) => worker.rosterDir === dir))) {
+        skipped.push({ team: t.team, channel: t.channel ?? DEFAULT_CHANNEL, reason: "a team worker is still stopping" });
+        continue;
+      }
       if (pins.length && !opts.dryRun) this.releaseTeamPins(t.team, t.host, undefined, (dir) => !existsSync(dir));
       // Report the team name; the channel is carried separately in `skipped` for diagnosis.
       const name = t.team;
       if (opts.dryRun) wouldPurge.push(name);
       else {
+        this.supervisor?.dropTeamRecords(t.team, t.channel);
         this.teamRecords.delete(key);
         purged.push(name);
       }
@@ -2840,15 +2979,67 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return { purged, wouldPurge, skipped };
   }
 
+  private retireMemberOrders(record: AgentRecord, reason: string): void {
+    const peer = this.agents.get(record.agentId);
+    if (!peer) return;
+    let cursor: { createdAt: number; threadId: string } | undefined;
+    while (true) {
+      const page = this.store.openThreadsPage(200, cursor);
+      if (!page.length) break;
+      for (const meta of page) {
+        const order = this.findParentOrder(meta.orderId, meta.threadId);
+        if (!order) continue;
+        const delivery = this.findDelivery(order, record.agentId, this.host);
+        if (!delivery) continue;
+        const events = this.store.readOrderEvents(meta.file, order.orderId).map(({ event }) => event)
+          .filter((event) => "agentId" in event && event.agentId === record.agentId);
+        if (events.some((event) => event.type === "order.declined" || (event.type === "order.replied" && event.final))) continue;
+        this.agentEvent(peer, { orderId: order.orderId, threadId: meta.threadId, assignmentId: delivery.assignmentId }, {
+          type: "order.declined", agentId: record.agentId, reason, unavailable: true,
+          ...(events.some((event) => event.type === "order.acked") ? { started: true } : {}),
+        });
+      }
+      const last = page.at(-1)!;
+      cursor = { createdAt: last.createdAt, threadId: last.threadId };
+    }
+    peer.close();
+    this.onPeerClosed(peer);
+  }
+
+  async removeLocalTeam(teamName: string, channel: string): Promise<{ removed: number; stopped: number }> {
+    const key = rosterKey({ host: this.host, team: teamName, channel });
+    const sup = this.supervisor;
+    const owner = this.store.getKv<Record<string, string>>("rosterOwners")?.[key];
+    const dirs = new Set(sup?.syncedRosters().filter(({ spec }) => spec.name === teamName && spec.channel === channel).map(({ rosterDir }) => rosterDir));
+    if (owner) dirs.add(owner);
+    const remove = async (): Promise<{ removed: number; stopped: number }> => {
+      const live = [...this.local.values()].filter((record) => record.team === teamName && record.teamChannel === channel);
+      const terminals = live.filter((record) => record.mode === "tui").map((record) => record.member ?? record.name);
+      if (terminals.length) throw new RpcError("conflict", `team ${teamName} has terminal members open: ${terminals.join(", ")}; close those terminals first`);
+      const removed = this.removeTeam(teamName, this.host, undefined, channel, false);
+      for (const record of live) this.retireMemberOrders(record, "the team was removed");
+      const results = sup ? await Promise.all([...dirs].map((dir) => sup.retireTeamWorkers(dir))) : [];
+      if (results.some((result) => result.pending)) throw new RpcError("revocation_pending", `waiting for ${teamName}'s workers to stop; retry cafe team remove ${teamName}`);
+      sup?.dropTeamRecords(teamName, channel);
+      return { removed, stopped: results.reduce((count, result) => count + result.stopped, 0) };
+    };
+    let operation = remove;
+    if (sup) for (const dir of [...dirs].sort().reverse()) {
+      const next = operation;
+      operation = () => sup.withRosterOperation(dir, next);
+    }
+    return operation();
+  }
+
   /** Remove a roster everywhere the network remembers it (v4-13, #113). Returns how many records were tombstoned. */
-  removeTeam(teamName: string, host: string = this.host, from?: Peer, channel?: string): number {
+  removeTeam(teamName: string, host: string = this.host, from?: Peer, channel?: string, dropState = true): number {
     let removed = 0;
     for (const [key, t] of [...this.teamRecords]) {
       if (t.host !== host || t.team !== teamName || t.removed) continue;
       // #252 review: same-named teams on one Host may differ by channel. A caller that names one
       // channel removes only that roster; without a channel every matching roster is removed.
       if (channel !== undefined && t.channel !== channel) continue;
-      this.storeTeam({ ...t, members: [], removed: true, revision: Math.max(Date.now(), (t.revision ?? 0) + 1) }, from);
+      this.storeTeam({ ...t, members: [], removed: true, revision: Math.max(Date.now(), (t.revision ?? 0) + 1) }, from, { requireDurable: host === this.host });
       if (this.teamRecords.get(key)?.removed) removed++;
       // A child cannot broadcast to the network; the Root stores the tombstone and re-broadcasts it.
       if (!this.isRoot && this.rootOnline && this.rootSupports("teams")) {
@@ -2859,8 +3050,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // #195: remove the rosterOwner pins for this team's directories, so remove-then-rebuild in the
     // same directory is possible instead of being refused forever by a stale pin.
     this.releaseTeamPins(teamName, host, channel);
-    // v4-31: restarts restore the last sync; a removed team's members must not be wanted any more.
-    if (host === this.host) this.supervisor?.unwantTeam(teamName, channel);
+    // v4-32 (2.4): a removed team's sync records go away after its workers are stopped, so nothing
+    // restores it. V4-31 set every member unused instead, which #305's purge then forgot.
+    if (host === this.host && dropState) this.supervisor?.dropTeamRecords(teamName, channel);
     return removed;
   }
 
@@ -2876,7 +3068,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const local = synced.find((r) => r.spec.name === t.team && r.spec.channel === t.channel);
       if (!local) return t;
       const { error: _error, ...rosterFile } = rosterDrift(local.rosterDir, local.spec);
-      return { ...t, rosterFile };
+      return { ...t, rosterFile, roster: t.roster.map((member) => {
+        const run = local.run[member.name];
+        return run ? { ...member, run } : member;
+      }) };
     });
   }
 
@@ -2915,7 +3110,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const roster = this.rosterEntries(team);
     // #200: the playbook may only name tool parameters this member's process declared at registration.
     // v4-24: `self` carries the effective access too (a write observer got the read-only text before).
-    const selfAccess = roster.find((entry) => entry.name === self.name)?.access;
+    const selfAccess = rec.mode === "tui" && self.mode !== "tui" ? undefined : roster.find((entry) => entry.name === self.name)?.access;
     // #296: the member's own description (a ledger path lives there) and the roster directory its
     // relative paths start from; the directory is known only for a roster published on this Host.
     const description = team.members.find((m) => m.name === self.name)?.description?.trim() || undefined;
@@ -2928,7 +3123,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       self: { name: self.name, ...(self.duty ? { duty: self.duty } : {}), mode: rec.mode, ...(description ? { description } : {}), ...(rosterDir ? { rosterDir } : {}) },
       orchestrator: orch.name,
       roster,
-      playbook,
+      playbook: rec.mode === "tui" && self.mode !== "tui"
+        ? `${playbook}\nThis terminal uses its own permissions. It has a separate Cafe identity from the background worker and cannot report for that worker's closed Orders.`
+        : playbook,
     };
   }
 
@@ -8519,6 +8716,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   stop(): void {
     this.stopped = true;
+    for (const claim of this.terminalClaims.values()) clearTimeout(claim.timer);
     for (const stop of this.linkWatchers) stop();
     this.linkWatchers.clear();
     this.flushMetas();

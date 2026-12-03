@@ -1206,6 +1206,7 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     const safetyOnly = input.discoverInvalidOwner === true;
     const rosterDir = safetyOnly ? daemon.savedRosterAncestor(input.rosterDir) : resolve(input.rosterDir);
     if (!rosterDir) throw new RpcError("not_found", "no saved roster owner at or above this directory");
+    return sup.withRosterOperation(rosterDir, async () => {
     const file = join(rosterDir, ".cafe");
     let doc;
     const ignored: string[] = [];
@@ -1229,6 +1230,7 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     daemon.publishRoster(rosterDir, team);
     const publishPending = daemon.teamPublishPending(rosterDir);
     return send(res, 200, { published: !publishPending, publishPending, team: team.name, channel: team.channel, ignored, ...result });
+    });
   }
   if (m === "GET" && path === "/api/teams") return send(res, 200, daemon.teamsWithRosterFiles());
   // v4-31 (#301/#302): this Host's running teams (the last sync) and how each .cafe file differs.
@@ -1239,7 +1241,7 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     if (!sup) return send(res, 200, []);
     return send(res, 200, (sup.syncedRosters?.() ?? []).map((r) => ({
       rosterDir: r.rosterDir, team: r.spec.name, channel: r.spec.channel, members: r.spec.members, ...(r.spec.agent ? { agent: r.spec.agent } : {}),
-      wanted: r.wanted, file: rosterDrift(r.rosterDir, r.spec),
+      desired: r.desired, stopped: r.stopped, held: r.held, run: r.run, file: rosterDrift(r.rosterDir, r.spec),
     })));
   }
   if (m === "DELETE" && path === "/api/teams") {
@@ -1257,21 +1259,15 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     if (!all.length) throw new RpcError("not_found", `no team '${team}' on ${host}${channel ? ` in #${channel}` : ""}`);
     // #264: removing an already removed team is an idempotent success, never not_found.
     const matches = all.filter((t) => !t.removed);
-    // #270: it still releases this team's rosterOwner pins (idempotent), or a pin left by an older
-    // build would keep the tombstone from `team prune` forever.
-    if (!matches.length) {
-      const releasedPins = daemon.releaseTeamPins(team, host, channel);
-      return send(res, 200, { ok: true, removed: 0, alreadyRemoved: true, team, host, ...(releasedPins ? { releasedPins } : {}) });
-    }
     if (!channel && matches.length > 1) {
       throw new RpcError("bad_request", `team '${team}' on ${host} exists in several channels (${matches.map((t) => `#${t.channel}`).join(", ")}); pass channel`);
     }
-    // The live view (`teams()`) adds each member's status; a raw record only has membership.
-    const live = daemon.teams().filter((t) => t.team === team && t.host === host && (!channel || t.channel === channel));
-    const online = live.flatMap((t) => t.roster.filter((m) => m.status && m.status !== "offline").map((m) => m.name));
-    if (online.length) throw new RpcError("conflict", `team ${team} on ${host} still has online member(s): ${online.join(", ")}; run \`cafe team stop\` first`);
-    const removed = daemon.removeTeam(team, host, undefined, channel);
-    return send(res, 200, { ok: true, removed });
+    if (!matches.length) {
+      const releasedPins = daemon.releaseTeamPins(team, host, channel);
+      for (const record of all) await daemon.removeLocalTeam(team, record.channel);
+      return send(res, 200, { ok: true, removed: 0, alreadyRemoved: true, team, host, ...(releasedPins ? { releasedPins } : {}) });
+    }
+    return send(res, 200, { ok: true, ...await daemon.removeLocalTeam(team, matches[0]!.channel) });
   }
   if (m === "POST" && path === "/api/teams/prune") {
     // #264: a deliberate person action clears tombstones nothing still refers to. Dry run by default
@@ -1296,10 +1292,13 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
       const body = await readJson(req);
       // Unknown fields are refused, not ignored: `bin`/`args` used to start any local executable,
       // and silently ignoring them would start the default pi instead (#65).
-      const allowed = new Set(["dir", "agent", "access", "model", "tui", "thread", "member", "teamDir", "team", "members", "sync"]);
+      const allowed = new Set(["dir", "agent", "access", "model", "tui", "thread", "member", "teamDir", "team", "members", "sync", "dryRun"]);
       const extra = Object.keys(body).filter((k) => !allowed.has(k));
       if (extra.length) throw new RpcError("bad_request", `unknown field(s): ${extra.join(", ")}; cafe only starts its own agents (pi, omp, codex, claude)`);
       const { dir, agent, access, model, tui, thread, member, teamDir, team } = body;
+      if (body.dryRun !== undefined && (body.dryRun !== true || body.sync !== true || (body.members === undefined && body.team === undefined))) {
+        throw new RpcError("bad_request", "dryRun requires a team sync");
+      }
       // #189: `members` (names) says who to start; the roster itself is always read from disk. `team`
       // is the older, roster-shaped form of the same selection, kept for an older CLI.
       if (body.members !== undefined || body.team !== undefined) {
@@ -1310,13 +1309,14 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
         if (!sup) throw new RpcError("unavailable", "barista supervisor disabled");
         if (body.sync === true && !isLoopback(req)) throw new RpcError("operator_required", "sync a team from its own Host");
         const rosterDir = resolve(dir);
+        return sup.withRosterOperation(rosterDir, async () => {
         const file = join(rosterDir, ".cafe");
         let doc;
         try {
           doc = readCafeFile(file);
           if (!doc.team) throw new Error(`${file} has no team block`);
         } catch (err) {
-          if (body.sync === true) {
+          if (body.sync === true && body.dryRun !== true) {
             daemon.quarantineTeamRoster(rosterDir);
             const safety = await sup.stopUnsafeTeamWorkers(rosterDir);
             if (safety.pending.length) throw new RpcError("revocation_pending", `waiting for these workers to stop: ${safety.pending.join(", ")}`);
@@ -1333,6 +1333,7 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
         let reconciliation: Awaited<ReturnType<typeof sup.syncTeam>> | undefined;
         if (body.sync === true) {
           daemon.assertRosterOwner(rosterDir, doc.team);
+          if (body.dryRun === true) return send(res, 200, sup.planTeamSync(rosterDir, doc.team));
           reconciliation = await sup.syncTeam(rosterDir, doc.team, () => {
             if (!sameJson(readCafeFile(file).team, doc.team)) throw new RpcError("conflict", "the roster changed during sync; retry with the current file");
             daemon.assertRosterOwner(rosterDir, doc.team!);
@@ -1347,12 +1348,19 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
           return send(res, 200, { published: !publishPending, publishPending, team: doc.team.name, ...reconciliation });
         }
         // v4-24: defaults are judged against the whole roster, not the selected names.
+        // v4-32: a person's start forgets that they stopped these members; members held after a safety
+        // stop are refused (only `cafe team sync` releases them).
+        const held = sup.heldMembers(rosterDir).filter((name) => names.includes(name));
+        if (held.length) throw new RpcError("conflict", `${held.join(", ")} held after a safety stop; run \`cafe team sync --dir ${rosterDir}\` first`);
         return send(res, 200, sup.startTeam(rosterDir, { ...doc.team, members: doc.team.members.filter((m) => names.includes(m.name)) }, true, doc.team.members));
+        });
       }
       if (member !== undefined) {
         if (typeof member !== "string" || !member) throw new RpcError("bad_request", "member must be a roster name");
         if (typeof dir !== "string" || !dir) throw new RpcError("bad_request", "dir is required");
         const rosterDir = resolve(typeof teamDir === "string" && teamDir ? teamDir : dir);
+        if (!sup) throw new RpcError("unavailable", "barista supervisor disabled");
+        return sup.withRosterOperation(rosterDir, () => {
         const loaded = (() => {
           try {
             return loadTeamMember(rosterDir, member);
@@ -1362,9 +1370,11 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
         })();
         if (!sup) throw new RpcError("unavailable", "barista supervisor disabled");
         refuseStartInDrift(rosterDir);
+        if (sup.heldMembers(rosterDir).includes(member)) throw new RpcError("conflict", `${member} is held after a safety stop; run \`cafe team sync --dir ${rosterDir}\` first`);
         daemon.publishRoster(rosterDir, loaded.team);
         const one = { ...loaded.team, members: loaded.team.members.filter((m) => m.name === member) };
         return send(res, 200, sup.startTeam(rosterDir, one, true, loaded.team.members));
+        });
       }
       // Only cafe's own agents (#65). A free-form `bin`/`args` meant any local executable could be
       // started with any argv by any page that reached this API; `cafe barista start --agent` is the
@@ -1384,7 +1394,14 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     }
     if (m === "DELETE") {
       const dir = url.searchParams.get("dir") ?? "";
-      if (url.searchParams.get("team") === "1") return send(res, 200, { stopped: sup!.stopTeam(dir, url.searchParams.get("member") ?? undefined) });
+      if (url.searchParams.get("team") === "1") return sup!.withRosterOperation(dir, () => {
+        const member = url.searchParams.get("member") || undefined;
+        if (member && !(sup!.syncedSpec(dir)?.members.some((entry) => entry.name === member) ||
+          sup!.list().some((worker) => worker.rosterDir === canonicalPathOrMissing(dir) && worker.member === member))) {
+          throw new RpcError("not_found", `${member} is not a member of this team`);
+        }
+        return send(res, 200, { stopped: sup!.personStop(dir, member) });
+      });
       return send(res, 200, { stopped: sup!.stop(dir) });
     }
   }

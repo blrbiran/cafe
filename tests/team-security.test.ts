@@ -76,7 +76,9 @@ describe("team start never learns an executable from the request body", () => {
         calls.push({ dir, team });
         return [];
       },
-      stopTeam: () => 0,
+      personStop: () => 0,
+      withRosterOperation: (_dir: string, run: () => unknown) => run(),
+      heldMembers: () => [],
       start: () => [],
       shutdown: async () => {},
     } as unknown as typeof d.daemon.supervisor;
@@ -125,7 +127,9 @@ describe("team start never learns an executable from the request body", () => {
         started++;
         return [];
       },
-      stopTeam: () => 0,
+      personStop: () => 0,
+      withRosterOperation: (_dir: string, run: () => unknown) => run(),
+      heldMembers: () => [],
       start: () => [],
       shutdown: async () => {},
     } as unknown as typeof d.daemon.supervisor;
@@ -157,7 +161,9 @@ describe("team start never learns an executable from the request body", () => {
         calls.push({ team });
         return [];
       },
-      stopTeam: () => 0,
+      personStop: () => 0,
+      withRosterOperation: (_dir: string, run: () => unknown) => run(),
+      heldMembers: () => [],
       start: () => [],
       shutdown: async () => {},
     } as unknown as typeof d.daemon.supervisor;

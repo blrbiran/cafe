@@ -2299,7 +2299,7 @@ team
     if (o.dryRun) return out(JSON.stringify(plan, null, 2), plan);
     // The daemon publishes the roster from disk even when only TUI members remain, so a team that
     // has not registered yet still shows up (and `to: <team>` resolves) (v4-11 review).
-    const publish = missingHeadless.length ? missingHeadless : selected;
+    const publish = selected;
     if (publish.length) {
       await startTeamMembers(rosterDir, { members: publish.map((m) => m.name) }, { team: { ...spec, members: publish } });
     }
@@ -2417,7 +2417,8 @@ team
     const rows = t.roster.map((m: any) => ({
       member: m.name,
       duty: m.duty ?? "-",
-      mode: m.mode,
+      mode: m.run === "terminal" ? "tui" : m.mode,
+      run: m.run,
       dir: m.dir,
       status: m.status ?? "offline",
       address: m.address ?? "-",
@@ -2429,7 +2430,7 @@ team
       ...(m.toolProblem ? { toolProblem: m.toolProblem } : {}),
       ...(m.waitingFor ? { waitingFor: m.waitingFor } : {}),
       ...(m.mode === "tui" && ignoredAccess.includes(m.name) ? { accessIgnored: true } : {}),
-      ...(localMembers && m.mode !== "tui" ? accessFields(m.name) : {}),
+      ...(localMembers && m.mode !== "tui" && m.run !== "terminal" ? accessFields(m.name) : {}),
       // #296 (r55): every member's playbook quotes its own description; status shows the same text.
       ...((d) => (d ? { description: d } : {}))(localMembers?.find((entry) => entry.name === m.name)?.description?.trim().replace(/\s+/g, " ")),
     }));
@@ -2442,7 +2443,14 @@ team
     const extFresh = extensionFreshness(defaultExtensionPath());
     const started = (r: any) => (r.processStartedAt ? ` started ${time(r.processStartedAt)}` : r.registeredAt ? ` connected ${time(r.registeredAt)}` : "");
     const staleNote = (r: any) => memberFreshnessNote(r, extFresh?.missing ? undefined : extFresh?.mtime);
-    const lines = rows.map((r: any) => `${r.status.padEnd(8)} ${r.member.padEnd(16)} ${r.duty.padEnd(14)} ${r.mode.padEnd(8)} ${r.address}${r.mode === "tui" ? (r.accessIgnored ? " (access in .cafe not enforced: this terminal's own permissions apply)" : " (permissions managed by terminal)") : ""}${r.accessNote ?? ""}${r.observer ? " (observer)" : ""}${r.currentThread ? `  thread ${r.currentThread}` : ""}${r.status !== "offline" ? started(r) : ""}${staleNote(r)}${r.status !== "offline" && r.toolProblem ? ` [${toolProblemNote(r.toolProblem)}]` : ""}${r.waitingFor ? `\n         ⏸ ${waitingText(r.member, r.waitingFor)}` : ""}${r.description ? `\n         description: ${r.description.length > 300 ? `${r.description.slice(0, 299)}… (whole text: cafe team context ${r.member}${explicitDir ? ` --dir ${quoteShellArg(resolve(explicitDir))}` : ""})` : r.description}` : ""}`);
+    const memberRunNotes: Partial<Record<import("@cafe/protocol").MemberRunState, string>> = {
+      stopped: "stopped by you — cafe team start brings it back",
+      held: "held after a safety stop — run cafe team sync",
+      terminal: "returns to the background after the terminal closes if enabled",
+      starting: "background worker is starting or waiting to retry",
+      failed: "background worker could not start — retry with cafe team start",
+    };
+    const lines = rows.map((r: any) => `${r.status.padEnd(8)} ${r.member.padEnd(16)} ${r.duty.padEnd(14)} ${r.mode.padEnd(8)} ${r.address}${r.mode === "tui" ? (r.accessIgnored ? " (access in .cafe not enforced: this terminal's own permissions apply)" : " (permissions managed by terminal)") : ""}${r.accessNote ?? ""}${memberRunNotes[r.run as keyof typeof memberRunNotes] ? ` (${memberRunNotes[r.run as keyof typeof memberRunNotes]})` : ""}${r.observer ? " (observer)" : ""}${r.currentThread ? `  thread ${r.currentThread}` : ""}${r.status !== "offline" ? started(r) : ""}${staleNote(r)}${r.status !== "offline" && r.toolProblem ? ` [${toolProblemNote(r.toolProblem)}]` : ""}${r.waitingFor ? `\n         ⏸ ${waitingText(r.member, r.waitingFor)}` : ""}${r.description ? `\n         description: ${r.description.length > 300 ? `${r.description.slice(0, 299)}… (whole text: cafe team context ${r.member}${explicitDir ? ` --dir ${quoteShellArg(resolve(explicitDir))}` : ""})` : r.description}` : ""}`);
     const drift = running && running.file.state !== "matches" ? running.file : undefined;
     out(
       [
@@ -2452,7 +2460,7 @@ team
       ].join("\n"),
       // v4-24: a local roster's members carry their effective access in JSON too.
       localMembers ? { ...t, ...(running ? { rosterDrift: running.file } : {}), roster: t.roster.map((m: any) => {
-        const { accessNote: _note, ...fields } = m.mode !== "tui" ? accessFields(m.name) as { access?: string; accessNote?: string } : {};
+        const { accessNote: _note, ...fields } = m.mode !== "tui" && m.run !== "terminal" ? accessFields(m.name) as { access?: string; accessNote?: string } : {};
         return { ...m, ...fields };
       }) } : t,
     );
@@ -2465,14 +2473,41 @@ team
   .action(async (names: string[], o) => {
     await ensureDaemon();
     await requireTeamSessions();
-    // v4-31 (#302): find the roster like the other team commands; with none, stop by this directory.
     const explicit = o.teamDir ?? o.dir;
-    const rosterDir = explicit
-      ? resolve(explicit)
-      : await locateRoster(o, "change").then((r) => r.rosterDir, (error: Error) => {
+    const synced = await fetchSyncedRosters();
+    let rosterDir: string;
+    let known: string[];
+    if (explicit) {
+      const local = syncedRosterAt(explicit, synced);
+      rosterDir = resolve(explicit);
+      known = (local?.members ?? rosterAt(rosterDir).team.members).map((member) => member.name);
+    } else {
+      const found = await locateRoster(o, "change").catch((error: Error) => {
         if (/looks like a copy/.test(error.message)) throw error;
-        return resolve(process.cwd());
+        if (discoverTeamRoster(process.cwd()).rosterDir) throw error;
+        return undefined;
       });
+      if (found) {
+        rosterDir = found.rosterDir;
+        known = (found.running?.members ?? found.team.members).map((member) => member.name);
+      } else {
+        const matches = names.length === 1 ? synced.filter((roster) => roster.team === names[0]) : [];
+        if (matches.length !== 1) {
+          const choices = matches.map((roster) => `--dir ${quoteShellArg(roster.rosterDir)}`).join(", ");
+          throw new Error(choices ? `team ${names[0]} matches several rosters: ${choices}` : "no team roster found here; pass --dir or give a local team name");
+        }
+        rosterDir = matches[0]!.rosterDir;
+        known = [];
+        names = [];
+        console.error(`stopping team ${matches[0]!.team} (roster ${rosterDir})`);
+      }
+    }
+    const unknown = names.filter((name) => !known.includes(name));
+    if (unknown.length) {
+      const hints = synced.filter((roster) => roster.team && unknown.includes(roster.team))
+        .map((roster) => `cafe team stop --dir ${quoteShellArg(roster.rosterDir)}`);
+      throw new Error(`unknown team member(s): ${unknown.join(", ")}; roster: ${known.join(", ")}${hints.length ? `. To stop the whole team: ${hints.join(" or ")}` : ""}`);
+    }
     let stopped = 0;
     if (names.length) {
       for (const m of names) {
@@ -2486,7 +2521,8 @@ team
   });
 team
   .command("sync")
-  .description("publish the roster from .cafe (full membership) without starting any process")
+  .description("apply the .cafe roster and start, restart or stop its headless members")
+  .option("--dry-run", "show which members would start, restart or stop without applying the roster")
   .option("--dir <dir>", "directory holding the roster .cafe")
   .option("--team-dir <dir>", "same as --dir (explicit roster)")
   .action(async (o) => {
@@ -2500,29 +2536,39 @@ team
       rosterDir = selected.rosterDir;
       safetyOnly = false;
       const { team: spec, ignored } = selected;
+      if (o.dryRun) {
+        const plan = await api<{ stopped: string[]; restarted: string[]; started: string[]; staysStopped: string[] }>("/api/baristas", {
+          method: "POST", body: JSON.stringify({ dir: rosterDir, members: spec.members.map((member) => member.name), sync: true, dryRun: true }),
+        });
+        const lines = [
+          ["would stop", plan.stopped], ["would restart", plan.restarted], ["would start", plan.started], ["stays stopped", plan.staysStopped],
+        ].flatMap(([label, names]) => Array.isArray(names) && names.length ? [`${label}: ${names.join(", ")}`] : []);
+        return out(lines.join("\n") || "no member process changes", plan);
+      }
       const trackedWarning = trackedRosterWarning(rosterDir);
       if (trackedWarning) console.error(trackedWarning);
       if (ignored.length) console.error(tuiAccessNotice(ignored));
-      const accessNotice = defaultAccessNotice(spec.members, rosterDir);
-      if (accessNotice) console.error(accessNotice);
       // v4-31 (#301): say before applying which running members the file no longer names.
       const leaving = selected.running?.file.state === "differs" ? selected.running.file.onlyRunning : [];
       if (leaving.length) console.error(`this sync stops ${leaving.join(", ")}: not in the .cafe file`);
       const result = await startTeamMembers(rosterDir, { members: spec.members.map((m) => m.name), sync: true }, { team: spec, sync: true }) as {
-        publishPending?: boolean; stopped?: string[]; restarted?: string[]; started?: string[]; notStarted?: Array<{ member: string; reason: string }>;
+        publishPending?: boolean; desired?: string[]; stopped?: string[]; restarted?: string[]; started?: string[]; notStarted?: Array<{ member: string; reason: string }>;
       };
+      const desired = new Set(result.desired ?? []);
+      const accessNotice = defaultAccessNotice(spec.members, rosterDir, desired);
+      if (accessNotice) console.error(accessNotice);
       const restarted = new Set(result.restarted ?? []);
       const lines = [
         `roster ${spec.name} (#${spec.channel}) synced locally${result.publishPending ? "; Root publication pending" : ""} from ${rosterDir}`,
         ...((result.stopped ?? []).filter((n) => !restarted.has(n)).length ? [`stopped: ${(result.stopped ?? []).filter((n) => !restarted.has(n)).join(", ")}`] : []),
         ...(restarted.size ? [`restarted (settings changed): ${[...restarted].join(", ")}`] : []),
-        ...(result.started?.length ? [`started (wanted, not running): ${result.started.join(", ")}`] : []),
+        ...(result.started?.length ? [`started: ${result.started.join(", ")}`] : []),
         ...(result.notStarted ?? []).map((n) => `could not start ${n.member}: ${n.reason}`),
       ];
       out(lines.join("\n"), result);
     } catch (error) {
       // v4-31 (review): a refused copy is the person's choice to make, not a broken roster.
-      if (/looks like a copy of the team roster/.test((error as Error).message)) throw error;
+      if (o.dryRun || /looks like a copy of the team roster/.test((error as Error).message)) throw error;
       // Let the Daemon safety-stop workers/TUIs even when a local roster cannot be parsed.
       await api("/api/team-sync", { method: "POST", body: JSON.stringify({ rosterDir, ...(safetyOnly ? { discoverInvalidOwner: true } : {}) }) }).catch(() => undefined);
       throw error;
@@ -2612,11 +2658,11 @@ team
     await ensureDaemon();
     await requireTeamSessions();
     const host = o.host ?? (await api<{ host: string }>("/api/health")).host;
-    const r = await api<{ removed?: number; alreadyRemoved?: boolean; releasedPins?: number }>(`/api/teams?team=${encodeURIComponent(name)}&host=${encodeURIComponent(host)}`, { method: "DELETE" });
+    const r = await api<{ removed?: number; stopped?: number; alreadyRemoved?: boolean; releasedPins?: number }>(`/api/teams?team=${encodeURIComponent(name)}&host=${encodeURIComponent(host)}`, { method: "DELETE" });
     // #264: deleting an already deleted team is a success, not an error.
     out(r.alreadyRemoved
       ? `team ${name} on ${host} was already removed${r.releasedPins ? `; released ${r.releasedPins} directory pin(s), so \`cafe team prune\` can clear it` : " (nothing to do)"}`
-      : `removed team ${name} on ${host}`, r);
+      : `removed team ${name} on ${host}${r.stopped ? `; stopped ${r.stopped} supervised member worker(s)` : ""}`, r);
   });
 team
   .command("prune")
