@@ -2,8 +2,8 @@ import { isOrchestratorDuty } from "@cafe/protocol";
 import { useEffect, useState } from "react";
 import { api, type TeamView } from "../api.ts";
 import { useT } from "../i18n.ts";
-import { navigate } from "../route.ts";
-import { openComposer, setChannel, useStore } from "../store.ts";
+import { navigate, useRoute, withChannel, type TeamRef } from "../route.ts";
+import { openComposer, routeChannel, setChannel, useStore } from "../store.ts";
 import { Dot, Empty, ObserverBadge, PageHeader, Pill, WaitLine } from "../ui/bits.tsx";
 
 /** Teams page (v4-11): one card per team, a roster drawer, and channel-scoped actions. */
@@ -18,7 +18,13 @@ export function TeamsPage() {
   const [unavailable, setUnavailable] = useState(false);
   // #141: a roster changes with the registry, not with an unrelated conversation. Depending on
   // thread activity refetched /api/teams for every event in every other Thread.
-  const [selected, setSelected] = useState<string>();
+  // #309: the open drawer lives in the URL (#/teams?host=…&team=…&channel=…), so a link from the
+  // Agents page opens it and refresh/back/forward restore it. Closing goes back to plain #/teams.
+  const route = useRoute();
+  const selected = route.page === "teams" ? route.team : undefined;
+  const setSelected = (x: TeamRef | undefined) => {
+    location.hash = withChannel(x ? { page: "teams", team: { host: x.host, team: x.team, channel: x.channel } } : { page: "teams" }, routeChannel());
+  };
 
   useEffect(() => {
     let alive = true;
@@ -31,7 +37,7 @@ export function TeamsPage() {
     };
   }, [registryVersion, connected]);
 
-  const team = teams?.find((x) => `${x.host}/${x.team}/${x.channel}` === selected);
+  const team = selected && teams?.find((x) => x.host === selected.host && x.team === selected.team && x.channel === selected.channel);
 
   useEffect(() => {
     if (!team) return;
@@ -81,7 +87,7 @@ export function TeamsPage() {
               key={key}
               type="button"
               className="card flex flex-col gap-2.5 p-4 text-left hover:border-line-strong"
-              onClick={() => setSelected(key)}
+              onClick={() => setSelected(x)}
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="flex items-center gap-2 text-base font-semibold text-fg-strong">
