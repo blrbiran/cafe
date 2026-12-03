@@ -1,10 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { EncryptedAccess } from "./Security.tsx";
 import { api, forgetToken, token, type BaristaInfo, type DoctorCheck, type RuntimeConfig } from "../api.ts";
 import { agentAddress, agentLabel, removableAgentAliases, removableHostAliases } from "../display.ts";
 import { useT } from "../i18n.ts";
 import { joinCommands, joinCopyPlan } from "../join.ts";
 import { refreshStore, useStore } from "../store.ts";
+import { settingsLayout, type SettingsSectionId } from "../settingsSections.ts";
 import { Pill } from "./bits.tsx";
 
 const show = (v: unknown) => (v === undefined ? "(not set)" : typeof v === "string" ? v : JSON.stringify(v));
@@ -204,57 +205,12 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
   const agentList = Object.values(agents).sort((a, b) => a.address.localeCompare(b.address));
   const routerText = router ? `${router.router}${router.model ? ` (${router.model})` : ""}` : "…";
 
-  return (
-    <aside aria-label={t.settingsTitle} className={`settings-drawer fixed inset-y-0 right-0 z-40 flex w-[min(560px,100vw)] flex-col border-l border-line bg-page shadow-float ${closing ? "is-closing" : ""}`}>
-      <div className="flex items-center gap-2 border-b border-line px-4 py-3">
-        <button type="button" className="iconbtn" aria-label={t.settingsTitle} onClick={onClose}>
-          ✕
-        </button>
-        <div className="min-w-0">
-          <div className="text-sm font-semibold text-fg-strong">{t.settingsTitle}</div>
-          <div className="mono text-[11px] text-muted">{t.settingsSub}</div>
-        </div>
-      </div>
 
-      {/* #246: a 12-section drawer needs a table of contents, not a 4.7-screen scroll. */}
-      <nav aria-label={t.settingsContents} className="flex flex-wrap gap-1 border-b border-line px-3 py-2">
-        {([
-          ["settings-this-machine", t.settingsThisMachine],
-          ["settings-machines", t.settingsMachines],
-          ["settings-barista-start", t.settingsStartBarista],
-          ["settings-routing", t.settingsRouting],
-          ["settings-agents", t.settingsAgents],
-          ["settings-baristas", t.settingsBaristas],
-          ["settings-network", t.settingsNetwork],
-          ["settings-connection", t.settingsConnection],
-          ["settings-health", t.settingsHealth],
-          ["settings-join", t.settingsJoinTitle],
-        ] as Array<[string, string]>).map(([id, label]) => (
-          <button
-            key={id}
-            type="button"
-            className="chip px-2 py-1 text-[11px]"
-            onClick={() => document.getElementById(id)?.scrollIntoView({ block: "start" })}
-          >
-            {label}
-          </button>
-        ))}
-      </nav>
-
-      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
-        {notice && (
-          <div role="status" className="well mb-3 text-sm" data-tone="ok">
-            {notice}
-          </div>
-        )}
-        {error && (
-          <div role="alert" className="well mb-3 text-sm" data-tone="danger">
-            {error}
-          </div>
-        )}
-
-        <section id="settings-this-machine" className="mb-5 scroll-mt-3 border-b border-line pb-4">
-          <h3 className="m-0 text-sm font-semibold text-fg-strong">{t.settingsThisMachine}</h3>
+  // #310: every section body, keyed by the id in SETTINGS_SECTIONS. A section that is not shown right
+  // now (no pending config, no health report yet, no join info) is left out of the contents too.
+  const bodies: Partial<Record<SettingsSectionId, ReactNode>> = {
+    "settings-this-machine": (
+      <>
           <p className="mt-1 mb-2.5 text-xs text-muted">{t.settingsThisMachineDesc}</p>
           <div className="flex items-end gap-2">
             <label className="flex min-w-0 flex-1 flex-col gap-1 text-xs text-muted">
@@ -291,10 +247,160 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
             </button>
             <span className="hint w-full">{t.settingsAliasKept}</span>
           </div>
-        </section>
-
-        <section id="settings-machines" className="mb-5 scroll-mt-3 border-b border-line pb-4">
-          <h3 className="m-0 text-sm font-semibold text-fg-strong">{t.settingsMachines}</h3>
+      </>
+    ),
+    "settings-network": (
+      <>
+          <p className="mt-1 mb-2.5 text-xs text-muted">{t.settingsNetworkDesc}</p>
+          <div className="flex flex-col gap-2">
+            <label className="flex flex-col gap-1 text-xs text-muted">
+              {t.settingsAdvertise}
+              <input value={advertise} placeholder={t.settingsAdvertisePh} onChange={(e) => setAdvertise(e.target.value)} />
+            </label>
+            <label className="flex flex-col gap-1 text-xs text-muted">
+              {t.settingsRetention}
+              <input type="number" min={1} value={retention} placeholder={t.settingsRetentionPh} onChange={(e) => setRetention(e.target.value)} />
+            </label>
+            <button type="button" className="btn-sm self-start" aria-busy={busy === "config"} onClick={saveNetwork}>
+              {t.settingsSave}
+            </button>
+          </div>
+      </>
+    ),
+    "encrypted-access": <EncryptedAccess />,
+    "settings-agents": (
+      <>
+          <p className="mt-1 mb-2.5 text-xs text-muted">{t.settingsAgentsDesc}</p>
+          {agentList.map((a) => (
+            <div key={a.agentId} className="flex flex-col gap-1.5 border-t border-line py-2 first:border-t-0">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 flex-col">
+                  <b className="truncate text-sm text-fg-strong">{agentLabel(a, daemons)}</b>
+                  <span className="mono truncate text-[11px] text-muted" title={a.address}>
+                    {agentAddress(a, daemons)}
+                  </span>
+                  {removableAgentAliases(a).length > 0 && (
+                    <span className="mt-1 flex flex-wrap gap-1">
+                      {removableAgentAliases(a).map((x) => (
+                        <span key={x} className="kind-tag">
+                          {x}
+                          <button type="button" className="ml-1 text-muted" aria-label={`${t.removeAlias} ${x}`} disabled={busy === `agent:${a.address}`} onClick={() => removeAgentAlias(a.address, x)}>
+                            ×
+                          </button>
+                        </span>
+                      ))}
+                    </span>
+                  )}
+                </div>
+                {a.host !== host && !isRoot && <span className="hint">{t.settingsRootOnly}</span>}
+              </div>
+              <div className="flex items-center gap-1.5">
+                <input
+                  className="!min-h-0 min-w-0 flex-1 !py-1 !text-xs"
+                  placeholder={t.settingsNewName}
+                  value={edits[a.address] ?? ""}
+                  onChange={(e) => setEdits((x) => ({ ...x, [a.address]: e.target.value }))}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      renameAgent(a.address, false);
+                    }
+                  }}
+                />
+                <button type="button" className="btn-sm" aria-busy={busy === `agent:${a.address}`} disabled={!(edits[a.address] ?? "").trim()} onClick={() => renameAgent(a.address, false)}>
+                  {t.settingsRename}
+                </button>
+                <button type="button" className="btn-sm" disabled={!(edits[a.address] ?? "").trim()} onClick={() => renameAgent(a.address, true)}>
+                  {t.settingsAlias}
+                </button>
+              </div>
+            </div>
+          ))}
+      </>
+    ),
+    "settings-baristas": (
+      <>
+          <p className="mt-1 mb-2.5 text-xs text-muted">{t.settingsBaristasDesc}</p>
+          {baristas === undefined ? (
+            <div className="hint">{t.loading}</div>
+          ) : baristas.length === 0 ? (
+            <div className="hint">{t.settingsNoBaristas}</div>
+          ) : (
+            baristas.map((b) => (
+              <div key={b.dir} className="flex items-center gap-2 border-t border-line py-2 first:border-t-0">
+                <div className="flex min-w-0 flex-1 flex-col">
+                  <b className="truncate text-sm text-fg-strong">{b.dir}</b>
+                  <span className="text-[11px] text-muted">
+                    {b.agent} · {b.running ? t.online : t.mOffline}
+                  </span>
+                </div>
+                <button type="button" className="btn-sm btn-danger" aria-busy={busy === `barista:${b.dir}`} disabled={!b.running} onClick={() => stopBarista(b.dir)}>
+                  {t.settingsStop}
+                </button>
+              </div>
+            ))
+          )}
+      </>
+    ),
+    "settings-barista-start": (
+      <>
+          <p className="mt-1 mb-2.5 text-xs text-muted">{t.settingsStartDesc}</p>
+          <div className="flex items-end gap-2">
+            <label className="flex min-w-0 flex-1 flex-col gap-1 text-xs text-muted">
+              {t.settingsDir}
+              <input value={dir} placeholder={t.settingsDirPh} onChange={(e) => setDir(e.target.value)} />
+            </label>
+            <label className="flex w-24 flex-col gap-1 text-xs text-muted">
+              {t.settingsAgent}
+              <select value={agentKind} onChange={(e) => setAgentKind(e.target.value)}>
+                <option value="pi">pi</option>
+                <option value="omp">omp</option>
+                <option value="codex">codex</option>
+                <option value="claude">claude</option>
+              </select>
+            </label>
+            <button type="button" className="btn-sm" aria-busy={busy === "startBarista"} disabled={!dir.trim()} onClick={startBarista}>
+              {t.settingsStart}
+            </button>
+          </div>
+          {(agentKind === "codex" || agentKind === "claude") && (
+            <label className="mt-2 flex items-center gap-2 text-xs text-muted">
+              <input type="checkbox" className="!min-h-0" checked={write} onChange={(e) => setWrite(e.target.checked)} />
+              {t.settingsAllowWrite}
+            </label>
+          )}
+      </>
+    ),
+    "settings-routing": (
+      <>
+          <p className="mt-1 mb-2.5 text-xs text-muted">{t.settingsRoutingDesc}</p>
+          <div className="flex items-end gap-2">
+            <label className="flex min-w-0 flex-1 flex-col gap-1 text-xs text-muted">
+              {t.settingsModel}
+              <select value={model} onChange={(e) => setModel(e.target.value)}>
+                <option value="">rules</option>
+                {models === undefined && <option disabled>{t.loading}</option>}
+                {models?.length === 0 && <option disabled>{t.settingsNoModels}</option>}
+                {models?.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+                {model && !models?.includes(model) && <option value={model}>{model}</option>}
+              </select>
+            </label>
+            <button type="button" className="btn-sm" aria-busy={busy === "router"} onClick={applyModel}>
+              {t.settingsApply}
+            </button>
+          </div>
+          <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted">
+            <Pill tone={router?.error ? "warn" : "ok"}>{t.settingsRunning(routerText)}</Pill>
+            {router?.error && <span className="text-warn">{t.settingsRouterError(router.error)}</span>}
+          </div>
+      </>
+    ),
+    "settings-machines": (
+      <>
           <p className="mt-1 mb-2.5 text-xs text-muted">{t.settingsMachinesDesc}</p>
           {daemons.map((d) => (
             <div key={d.host} className="flex flex-col gap-1.5 border-t border-line py-2 first:border-t-0">
@@ -359,223 +465,11 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
               {d.host !== host && !isRoot && <span className="hint">{t.settingsRootOnly}</span>}
             </div>
           ))}
-        </section>
-
-        <section id="settings-update" className="mb-5 scroll-mt-3 border-b border-line pb-4">
-          <h3 className="m-0 text-sm font-semibold text-fg-strong">{t.settingsUpdate}</h3>
-          <p className="mt-1 mb-2.5 text-xs text-muted">{t.settingsUpdateDesc}</p>
-          <div className="well flex flex-col gap-1 p-2 text-xs">
-            <div>{t.updateCurrent}: {upd?.current ?? "—"}</div>
-            <div>{t.updateLastGood}: {upd?.lastGood ?? "—"}</div>
-            <div>{t.updatePending}: {upd?.pending ?? "—"}</div>
-            <div>running: {upd?.running?.version ?? "—"}</div>
-            {upd?.log?.length ? (
-              <div className={upd.log.at(-1)!.ok ? "text-ok" : "text-danger"}>
-                last: {upd.log.at(-1)!.action} {upd.log.at(-1)!.ok ? "ok" : (upd.log.at(-1)!.error ?? "failed")}
-              </div>
-            ) : null}
-            <div className="hint">cafe update status · cafe update apply --file &lt;tgz&gt; · cafe update rollback</div>
-          </div>
-        </section>
-
-        <section id="settings-barista-start" className="mb-5 scroll-mt-3 border-b border-line pb-4">
-          <h3 className="m-0 text-sm font-semibold text-fg-strong">{t.settingsStartBarista}</h3>
-          <p className="mt-1 mb-2.5 text-xs text-muted">{t.settingsStartDesc}</p>
-          <div className="flex items-end gap-2">
-            <label className="flex min-w-0 flex-1 flex-col gap-1 text-xs text-muted">
-              {t.settingsDir}
-              <input value={dir} placeholder={t.settingsDirPh} onChange={(e) => setDir(e.target.value)} />
-            </label>
-            <label className="flex w-24 flex-col gap-1 text-xs text-muted">
-              {t.settingsAgent}
-              <select value={agentKind} onChange={(e) => setAgentKind(e.target.value)}>
-                <option value="pi">pi</option>
-                <option value="omp">omp</option>
-                <option value="codex">codex</option>
-                <option value="claude">claude</option>
-              </select>
-            </label>
-            <button type="button" className="btn-sm" aria-busy={busy === "startBarista"} disabled={!dir.trim()} onClick={startBarista}>
-              {t.settingsStart}
-            </button>
-          </div>
-          {(agentKind === "codex" || agentKind === "claude") && (
-            <label className="mt-2 flex items-center gap-2 text-xs text-muted">
-              <input type="checkbox" className="!min-h-0" checked={write} onChange={(e) => setWrite(e.target.checked)} />
-              {t.settingsAllowWrite}
-            </label>
-          )}
-        </section>
-
-        <section id="settings-routing" className="mb-5 scroll-mt-3 border-b border-line pb-4">
-          <h3 className="m-0 text-sm font-semibold text-fg-strong">{t.settingsRouting}</h3>
-          <p className="mt-1 mb-2.5 text-xs text-muted">{t.settingsRoutingDesc}</p>
-          <div className="flex items-end gap-2">
-            <label className="flex min-w-0 flex-1 flex-col gap-1 text-xs text-muted">
-              {t.settingsModel}
-              <select value={model} onChange={(e) => setModel(e.target.value)}>
-                <option value="">rules</option>
-                {models === undefined && <option disabled>{t.loading}</option>}
-                {models?.length === 0 && <option disabled>{t.settingsNoModels}</option>}
-                {models?.map((m) => (
-                  <option key={m} value={m}>
-                    {m}
-                  </option>
-                ))}
-                {model && !models?.includes(model) && <option value={model}>{model}</option>}
-              </select>
-            </label>
-            <button type="button" className="btn-sm" aria-busy={busy === "router"} onClick={applyModel}>
-              {t.settingsApply}
-            </button>
-          </div>
-          <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted">
-            <Pill tone={router?.error ? "warn" : "ok"}>{t.settingsRunning(routerText)}</Pill>
-            {router?.error && <span className="text-warn">{t.settingsRouterError(router.error)}</span>}
-          </div>
-        </section>
-
-        {rt && rt.pending.length > 0 && (
-          <section id="settings-pending" className="mb-5 scroll-mt-3 border-b border-line pb-4" data-testid="pending-config">
-            <h3 className="m-0 text-sm font-semibold text-fg-strong">{t.settingsPending}</h3>
-            <p className="mt-1 mb-2.5 text-xs text-muted">{t.settingsPendingDesc}</p>
-            <div className="well flex flex-col gap-2 text-xs">
-              {rt.pending.map((p) => (
-                <div key={p.key} className="flex flex-col gap-1">
-                  <div className="flex flex-wrap items-baseline justify-between gap-2">
-                    <b className="mono text-fg-strong">{p.key}</b>
-                    <span className="mono text-muted">{t.settingsPendingValue(show(p.running), show(p.file))}</span>
-                  </div>
-                  <div className="mono text-warn">{p.mode === "hot" ? t.settingsPendingHot : t.settingsPendingRestart}</div>
-                </div>
-              ))}
-            </div>
-          </section>
-        )}
-
-        {checks && checks.length > 0 && (
-          <section id="settings-health" className="mb-5 scroll-mt-3 border-b border-line pb-4">
-            <details open={checks.some((c) => c.level === "fail")}>
-              <summary className="cursor-pointer text-sm font-semibold text-fg-strong">
-                {t.settingsHealth}{checks.some((c) => c.level === "fail") ? ` · ${t.settingsHealthFail}` : ""}
-              </summary>
-            <p className="mt-1 mb-2.5 text-xs text-muted">{t.settingsHealthDesc}</p>
-            <div className="well flex flex-col gap-2 text-xs">
-              {checks.map((c) => (
-                <div key={c.name} className="flex flex-col gap-0.5 border-t border-line py-1.5 first:border-t-0 first:pt-0">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <b className="mono text-fg-strong">{c.name}</b>
-                    <Pill tone={c.level === "ok" ? "ok" : c.level === "warn" ? "warn" : "danger"}>
-                      {c.level === "ok" ? t.settingsHealthOk : c.level === "warn" ? t.settingsHealthWarn : t.settingsHealthFail}
-                    </Pill>
-                  </div>
-                  <div className="text-muted">{c.detail}</div>
-                  {c.next && <div className="mono text-warn">{c.next}</div>}
-                </div>
-              ))}
-            </div>
-            </details>
-          </section>
-        )}
-
-        <section id="settings-agents" className="mb-5 scroll-mt-3 border-b border-line pb-4">
-          <h3 className="m-0 text-sm font-semibold text-fg-strong">{t.settingsAgents}</h3>
-          <p className="mt-1 mb-2.5 text-xs text-muted">{t.settingsAgentsDesc}</p>
-          {agentList.map((a) => (
-            <div key={a.agentId} className="flex flex-col gap-1.5 border-t border-line py-2 first:border-t-0">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex min-w-0 flex-col">
-                  <b className="truncate text-sm text-fg-strong">{agentLabel(a, daemons)}</b>
-                  <span className="mono truncate text-[11px] text-muted" title={a.address}>
-                    {agentAddress(a, daemons)}
-                  </span>
-                  {removableAgentAliases(a).length > 0 && (
-                    <span className="mt-1 flex flex-wrap gap-1">
-                      {removableAgentAliases(a).map((x) => (
-                        <span key={x} className="kind-tag">
-                          {x}
-                          <button type="button" className="ml-1 text-muted" aria-label={`${t.removeAlias} ${x}`} disabled={busy === `agent:${a.address}`} onClick={() => removeAgentAlias(a.address, x)}>
-                            ×
-                          </button>
-                        </span>
-                      ))}
-                    </span>
-                  )}
-                </div>
-                {a.host !== host && !isRoot && <span className="hint">{t.settingsRootOnly}</span>}
-              </div>
-              <div className="flex items-center gap-1.5">
-                <input
-                  className="!min-h-0 min-w-0 flex-1 !py-1 !text-xs"
-                  placeholder={t.settingsNewName}
-                  value={edits[a.address] ?? ""}
-                  onChange={(e) => setEdits((x) => ({ ...x, [a.address]: e.target.value }))}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      e.preventDefault();
-                      renameAgent(a.address, false);
-                    }
-                  }}
-                />
-                <button type="button" className="btn-sm" aria-busy={busy === `agent:${a.address}`} disabled={!(edits[a.address] ?? "").trim()} onClick={() => renameAgent(a.address, false)}>
-                  {t.settingsRename}
-                </button>
-                <button type="button" className="btn-sm" disabled={!(edits[a.address] ?? "").trim()} onClick={() => renameAgent(a.address, true)}>
-                  {t.settingsAlias}
-                </button>
-              </div>
-            </div>
-          ))}
-        </section>
-
-        <section id="settings-baristas" className="mb-5 scroll-mt-3 border-b border-line pb-4">
-          <h3 className="m-0 text-sm font-semibold text-fg-strong">{t.settingsBaristas}</h3>
-          <p className="mt-1 mb-2.5 text-xs text-muted">{t.settingsBaristasDesc}</p>
-          {baristas === undefined ? (
-            <div className="hint">{t.loading}</div>
-          ) : baristas.length === 0 ? (
-            <div className="hint">{t.settingsNoBaristas}</div>
-          ) : (
-            baristas.map((b) => (
-              <div key={b.dir} className="flex items-center gap-2 border-t border-line py-2 first:border-t-0">
-                <div className="flex min-w-0 flex-1 flex-col">
-                  <b className="truncate text-sm text-fg-strong">{b.dir}</b>
-                  <span className="text-[11px] text-muted">
-                    {b.agent} · {b.running ? t.online : t.mOffline}
-                  </span>
-                </div>
-                <button type="button" className="btn-sm btn-danger" aria-busy={busy === `barista:${b.dir}`} disabled={!b.running} onClick={() => stopBarista(b.dir)}>
-                  {t.settingsStop}
-                </button>
-              </div>
-            ))
-          )}
-        </section>
-
-        <section id="settings-network" className="mb-5 scroll-mt-3 border-b border-line pb-4">
-          <h3 className="m-0 text-sm font-semibold text-fg-strong">{t.settingsNetwork}</h3>
-          <p className="mt-1 mb-2.5 text-xs text-muted">{t.settingsNetworkDesc}</p>
-          <div className="flex flex-col gap-2">
-            <label className="flex flex-col gap-1 text-xs text-muted">
-              {t.settingsAdvertise}
-              <input value={advertise} placeholder={t.settingsAdvertisePh} onChange={(e) => setAdvertise(e.target.value)} />
-            </label>
-            <label className="flex flex-col gap-1 text-xs text-muted">
-              {t.settingsRetention}
-              <input type="number" min={1} value={retention} placeholder={t.settingsRetentionPh} onChange={(e) => setRetention(e.target.value)} />
-            </label>
-            <button type="button" className="btn-sm self-start" aria-busy={busy === "config"} onClick={saveNetwork}>
-              {t.settingsSave}
-            </button>
-          </div>
-        </section>
-
-        <EncryptedAccess />
-
-        {conn?.join && (
-          <section id="settings-join" className="mb-5 scroll-mt-3 border-b border-line pb-4">
-            <details>
-              <summary className="cursor-pointer text-sm font-semibold text-fg-strong">{t.settingsJoinTitle}</summary>
+      </>
+    ),
+    "settings-join": conn?.join ? (
+      <details>
+        <summary className="cursor-pointer text-xs text-muted">{t.settingsJoinShow}</summary>
             {(() => {
               // #247: on this machine, prefer the command the Root actually minted (real token, real
               // invite). Another device, or a Root without the operator credential, gets the template
@@ -623,12 +517,10 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
                 </div>
               );
             })()}
-            </details>
-          </section>
-        )}
-
-        <section id="settings-connection" className="scroll-mt-3">
-          <h3 className="m-0 text-sm font-semibold text-fg-strong">{t.settingsConnection}</h3>
+      </details>
+    ) : undefined,
+    "settings-connection": (
+      <>
           <p className="mt-1 mb-2 text-xs text-muted">{t.settingsRestartDesc}</p>
           <div className="well flex flex-col gap-1.5 text-xs">
             <div className="flex items-center justify-between gap-3">
@@ -646,7 +538,7 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
               </button>
             )}
           </div>
-          <div className="mono mt-2 text-xs text-warn">cafe daemon restart</div>
+          <div className="mt-2"><CommandLine cmd="cafe daemon restart" /></div>
           {token && (
             <div className="mt-3 flex flex-col gap-1.5">
               <p className="m-0 text-xs text-muted">{t.settingsForgetTokenDesc}</p>
@@ -655,8 +547,131 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
               </button>
             </div>
           )}
-        </section>
+      </>
+    ),
+    "settings-health": checks && checks.length > 0 ? (
+      <>
+        <p className="mt-1 mb-2.5 text-xs text-muted">{t.settingsHealthDesc}</p>
+        <details open={checks.some((c) => c.level === "fail")}>
+          <summary className={`cursor-pointer text-xs ${checks.some((c) => c.level === "fail") ? "text-danger" : "text-muted"}`}>
+            {t.settingsHealthSummary(checks.length, checks.filter((c) => c.level !== "ok").length)}
+          </summary>
+            <div className="well flex flex-col gap-2 text-xs">
+              {checks.map((c) => (
+                <div key={c.name} className="flex flex-col gap-0.5 border-t border-line py-1.5 first:border-t-0 first:pt-0">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <b className="mono text-fg-strong">{c.name}</b>
+                    <Pill tone={c.level === "ok" ? "ok" : c.level === "warn" ? "warn" : "danger"}>
+                      {c.level === "ok" ? t.settingsHealthOk : c.level === "warn" ? t.settingsHealthWarn : t.settingsHealthFail}
+                    </Pill>
+                  </div>
+                  <div className="text-muted">{c.detail}</div>
+                  {c.next && <div className="mono text-warn">{c.next}</div>}
+                </div>
+              ))}
+            </div>
+        </details>
+      </>
+    ) : undefined,
+    "settings-pending": rt && rt.pending.length > 0 ? (
+      <div data-testid="pending-config">
+            <p className="mt-1 mb-2.5 text-xs text-muted">{t.settingsPendingDesc}</p>
+            <div className="well flex flex-col gap-2 text-xs">
+              {rt.pending.map((p) => (
+                <div key={p.key} className="flex flex-col gap-1">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
+                    <b className="mono text-fg-strong">{p.key}</b>
+                    <span className="mono text-muted">{t.settingsPendingValue(show(p.running), show(p.file))}</span>
+                  </div>
+                  <div className="mono text-warn">{p.mode === "hot" ? t.settingsPendingHot : t.settingsPendingRestart}</div>
+                </div>
+              ))}
+            </div>
+      </div>
+    ) : undefined,
+    "settings-update": (
+      <>
+        <p className="mt-1 mb-2.5 text-xs text-muted">{t.settingsUpdateDesc}</p>
+        <div className="well flex flex-col gap-1 p-2 text-xs">
+          <div>{t.updateCurrent}: {upd?.current ?? "—"}</div>
+          <div>{t.updateLastGood}: {upd?.lastGood ?? "—"}</div>
+          <div>{t.updatePending}: {upd?.pending ?? "—"}</div>
+          <div>{t.updateRunning}: {upd?.running?.version ?? "—"}</div>
+          {upd?.log?.length ? (
+            <div className={upd.log.at(-1)!.ok ? "text-ok" : "text-danger"}>
+              {t.updateLast}: {upd.log.at(-1)!.action} · {upd.log.at(-1)!.ok ? t.updateLastOk : (upd.log.at(-1)!.error ?? t.updateLastFailed)}
+            </div>
+          ) : null}
+        </div>
+        {/* #310: commands are copyable and never wrap mid-token. */}
+        <div className="mt-2 flex flex-col gap-1.5">
+          {UPDATE_COMMANDS.map((cmd) => <CommandLine key={cmd} cmd={cmd} />)}
+        </div>
+      </>
+    ),
+  };
+  const layout = settingsLayout((id) => bodies[id] !== undefined);
 
+  return (
+    <aside aria-label={t.settingsTitle} className={`settings-drawer fixed inset-y-0 right-0 z-40 flex w-[min(560px,100vw)] min-[1280px]:w-[min(760px,100vw)] flex-col border-l border-line bg-page shadow-float ${closing ? "is-closing" : ""}`}>
+      <div className="flex items-center gap-2 border-b border-line px-4 py-3">
+        <button type="button" className="iconbtn" aria-label={t.settingsTitle} onClick={onClose}>
+          ✕
+        </button>
+        <div className="min-w-0">
+          <div className="text-sm font-semibold text-fg-strong">{t.settingsTitle}</div>
+          <div className="mono text-[11px] text-muted">{t.settingsSub}</div>
+        </div>
+      </div>
+
+      {/* #246/#310: the contents are built from the same list as the sections, grouped the same way. */}
+      <nav aria-label={t.settingsContents} className="flex flex-wrap gap-x-3 gap-y-1.5 border-b border-line px-3 py-2">
+        {layout.map((g) => (
+          <div key={g.id} className="flex flex-wrap items-center gap-1">
+            <span className="mr-0.5 text-[11px] font-semibold text-muted">{t[g.label]}</span>
+            {g.sections.map((s) => (
+              <button
+                key={s.id}
+                type="button"
+                className="chip px-2 py-1 text-[11px]"
+                onClick={() => document.getElementById(s.id)?.scrollIntoView({ block: "start" })}
+              >
+                {t[s.label]}
+              </button>
+            ))}
+          </div>
+        ))}
+      </nav>
+
+      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
+        {notice && (
+          <div role="status" className="well mb-3 text-sm" data-tone="ok">
+            {notice}
+          </div>
+        )}
+        {error && (
+          <div role="alert" className="well mb-3 text-sm" data-tone="danger">
+            {error}
+          </div>
+        )}
+
+        {layout.map((g) => (
+          <div key={g.id} role="group" aria-labelledby={`settings-group-${g.id}`} className="mb-6 last:mb-0">
+            <div className="mb-2 flex flex-wrap items-baseline gap-2">
+              <h2 id={`settings-group-${g.id}`} className="m-0 text-base font-semibold text-fg-strong">{t[g.label]}</h2>
+              {g.readOnly && <span className="kind-tag">{t.settingsReadOnly}</span>}
+              {g.readOnly && <span className="text-xs text-muted">{t.settingsReadOnlyHint}</span>}
+            </div>
+            <div className={`rounded-card border px-4 ${g.readOnly ? "border-dashed border-line bg-transparent" : "border-line bg-card"}`}>
+              {g.sections.map((s) => (
+                <section key={s.id} id={s.id} className="scroll-mt-3 border-t border-line py-4 first:border-t-0">
+                  <h3 className={`m-0 text-sm font-semibold ${g.readOnly ? "text-fg" : "text-fg-strong"}`}>{t[s.label]}</h3>
+                  {bodies[s.id]}
+                </section>
+              ))}
+            </div>
+          </div>
+        ))}
       </div>
 
       <div className="flex justify-end gap-2 border-t border-line bg-card px-4 py-3">
@@ -666,5 +681,21 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
         </button>
       </div>
     </aside>
+  );
+}
+
+const UPDATE_COMMANDS = ["cafe update status", "cafe update apply --file <tgz>", "cafe update rollback"];
+
+/** #310: one command on one line (scrolls sideways if it must), with a copy button. */
+function CommandLine({ cmd }: { cmd: string }) {
+  const t = useT();
+  const [copied, setCopied] = useState(false);
+  return (
+    <div className="flex items-center gap-2">
+      <code className="mono min-w-0 flex-1 overflow-x-auto whitespace-nowrap rounded-inset bg-well px-2 py-1 text-xs text-fg-strong">{cmd}</code>
+      <button type="button" className="btn-sm shrink-0 whitespace-nowrap" onClick={() => void navigator.clipboard?.writeText(cmd).then(() => setCopied(true), () => {})}>
+        {copied ? t.copied : t.copyCommand}
+      </button>
+    </div>
   );
 }
