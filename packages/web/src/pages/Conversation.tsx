@@ -3,7 +3,7 @@ import { orderReplyView, SUBTHREAD_REPLY_CHARS, type AgentRecord, type Attachmen
 import { api, ApiError, token } from "../api.ts";
 import { ago, useT, type Dict } from "../i18n.ts";
 import { useNow } from "../format.ts";
-import { askerOf, declineKind, declineStep, expiredText, partyLabel, unavailableText, whoAddress, whoName, whyText } from "../outcome.ts";
+import { askerOf, cancelledWaitingText, declineKind, declineStep, expiredText, partyLabel, unavailableText, whoAddress, whoName, whyText } from "../outcome.ts";
 import { hashFor } from "../route.ts";
 import { isActive, loadOlderEvents, openThread, refreshStore, useStore } from "../store.ts";
 import { Disclosure, KindTag, Pill, WaitLine, type Tone } from "../ui/bits.tsx";
@@ -289,13 +289,13 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
       )}
 
       {meta.mirror && <MirrorBanner meta={meta} />}
-      {/* v4-25: a member of this task is waiting at a dialog in its own terminal. After a cancel the
-          dialog stays open (cafe cannot close it), so the page says who still has to be answered. */}
-      {waitingHere.map((a) => threadActive
-        ? <WaitLine key={a.agentId} waitingFor={a.waitingFor!} who={whoName(a.agentId, agents, meta)} hint={t.waitingThreadHint(whoName(a.agentId, agents, meta))} />
-        : meta.status === "cancelled"
-          ? <div key={a.agentId} className="well px-3 py-2 text-sm" data-tone="warn" role="status">{t.waitingAfterCancel(whoName(a.agentId, agents, meta), a.waitingFor!.title)}</div>
-          : null)}
+      {/* While the host handles cancel, keep the waiting observation. Only a manual prompt needs instructions. */}
+      {waitingHere.map((a) => {
+        const who = whoName(a.agentId, agents, meta);
+        if (threadActive) return <WaitLine key={a.agentId} waitingFor={a.waitingFor!} who={who} hint={t.waitingThreadHint(who)} />;
+        const message = cancelledWaitingText(t, meta, last?.orderId, who, a.waitingFor!);
+        return message ? <div key={a.agentId} className="well px-3 py-2 text-sm" data-tone="warn" role="status">{message}</div> : null;
+      })}
       {queuedBehind.map((a) => (
         <div key={`q-${a.agentId}`} className="well px-3 py-2 text-sm" data-tone="warn" role="status">{t.waitingQueued(whoName(a.agentId, agents, meta), a.waitingFor!.title)}</div>
       ))}

@@ -7,7 +7,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Command, CommanderError } from "commander";
-import { afterCancelEventIds, isOrchestratorDuty, waitingText, memberAccess, onlineVersions, declineStartedNote, orderReplyView, recordedAddresses, renderTeamPlaybook, SUBTHREAD_REPLY_CHARS, subthreadReplyNote, type AgentRecord, type DaemonRecord, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { afterCancelEventIds, isOrchestratorDuty, waitingText, cancelWaitingText, memberAccess, onlineVersions, declineStartedNote, orderReplyView, recordedAddresses, renderTeamPlaybook, SUBTHREAD_REPLY_CHARS, subthreadReplyNote, type AgentRecord, type CancelWaiting, type DaemonRecord, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { assertDaemonAddress, cafeHome, CONFIG_KEYS, configApplyMode, configKeyPath, isConfigKey, configInitialized, homeId, defaultExtensionPath, diffConfig, discoverRoots, formatRoutingStats, listRouterModels, loadConfig, runDaemon, saveConfig, setConfigValue, type RoutingStats } from "@cafe/daemon";
 import { fingerprintOf, generateHostKeyPair, hostIdFromCertificate, issuedBy, issueLeaf, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, sanList } from "../../daemon/src/tls/certs.ts";
@@ -114,7 +114,7 @@ function isLocalDaemon(): boolean {
 
 interface CancelResult {
   /** v4-25: targets still waiting at a dialog in their terminal after the cancel. */
-  waiting?: Array<{ address: string; title?: string; since: number }>;
+  waiting?: CancelWaiting[];
   cascaded?: Array<{ threadId: string; orderId: string }>;
   notInThisDaemon?: Array<{ threadId: string; orderId: string; host: string }>;
   partial?: boolean;
@@ -1204,7 +1204,7 @@ program
     for (const child of result.notInThisDaemon ?? []) console.log(`  linked task ${child.threadId} (${child.orderId}) runs on ${child.host}; cancel it there`);
     if (result.partial) console.log("  note: this Host could not enumerate every linked task");
     if (!JSON_OUT) for (const w of result.waiting ?? []) {
-      console.log(`  ${waitingText(w.address, w)}; someone must answer or close it there before it takes new work`);
+      console.log(`  ${cancelWaitingText(w)}`);
     }
   });
 

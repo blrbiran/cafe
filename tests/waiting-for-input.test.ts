@@ -77,7 +77,12 @@ describe("waitingFor (v4-25)", () => {
     await waitFor(() => digests.length > count && digests.at(-1)!.waiting?.length === 0, 5000);
   });
 
-  it("a cancel names the target still waiting in its terminal", async () => {
+  it.each([
+    ["custom", "exact", false],
+    ["ask", "exact", true],
+    ["ask", "earlier", false],
+    ["ask", "unbound", false],
+  ] as const)("cancel preserves a %s prompt (%s) and only omits action for its own OMP ask", async (kind, binding, omit) => {
     const d = await startDaemon("wait4", { mode: "root" });
     cleanup.push(d.stop);
     const m = new CafeClient({ daemon: d.addr });
@@ -87,10 +92,12 @@ describe("waitingFor (v4-25)", () => {
     const c = await customer(d.addr);
     cleanup.push(() => c.close());
     const order = await c.ask({ body: "hold", to: "dev" });
-    await m.setWaitingFor({ kind: "select", title: "Pick A or B", since: 7, threadId: order.threadId, orderId: order.orderId });
+    await m.setWaitingFor({ kind, title: "Pick A or B", since: 7, ...(binding === "unbound" ? {} : {
+      threadId: order.threadId, orderId: binding === "exact" ? order.orderId : "earlier-order",
+    }) });
     await waitFor(() => d.daemon.registry.all().some((r) => r.waitingFor?.since === 7));
-    const result = await c.cancel(order.threadId, order.orderId) as { waiting?: Array<{ address: string; title?: string }> };
-    expect(result.waiting).toEqual([expect.objectContaining({ title: "Pick A or B" })]);
+    const result = await c.cancel(order.threadId, order.orderId) as { waiting?: Array<{ address: string; title?: string; omitTerminalActionHint?: boolean }> };
+    expect(result.waiting).toEqual([{ address: expect.stringContaining("dev"), title: "Pick A or B", since: 7, ...(omit ? { omitTerminalActionHint: true } : {}) }]);
   });
 
   it("re-sends the dialog after a daemon restart re-registers the session", async () => {

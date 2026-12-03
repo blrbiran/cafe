@@ -1,7 +1,20 @@
 import { describe, expect, it } from "vitest";
 import type { AgentRecord, ThreadMeta } from "@cafe/protocol";
 import { dictFor } from "../packages/web/src/i18n.ts";
-import { outcome } from "../packages/web/src/outcome.ts";
+import { cancelledWaitingText, outcome } from "../packages/web/src/outcome.ts";
+
+it.each(["zh", "en"] as const)("%s: the Web keeps waiting visible without sending someone to close the exact OMP ask", (lang) => {
+  const cancelled = { status: "cancelled", orderId: "o1", threadId: "t1" } as const;
+  const prompt = { kind: "ask", threadId: "t1", orderId: "o1", since: 1, title: "Pick" } as const;
+  const t = dictFor(lang);
+  const action = lang === "zh" ? "需要有人" : "someone has to";
+  const exact = cancelledWaitingText(t, cancelled, "o1", "dev", prompt);
+  expect(exact).toMatch(/dev.*Pick/);
+  expect(exact).not.toContain(action);
+  expect(cancelledWaitingText(t, cancelled, "o1", "dev", { ...prompt, orderId: "other" })).toContain(action);
+  expect(cancelledWaitingText(t, cancelled, "o1", "dev", { ...prompt, kind: "custom" })).toContain(action);
+  expect(cancelledWaitingText(t, cancelled, "newer", "dev", prompt)).toBeUndefined();
+});
 
 // r55 (v4-25 live run): an Order queued behind a member's dialog read "tui is working … will not time
 // out", and the decline it got after 120 s read "not mine". Both were untrue.

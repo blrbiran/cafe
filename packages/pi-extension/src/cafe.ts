@@ -1805,7 +1805,10 @@ export default function cafe(pi: ExtensionAPI) {
         // of failing — but only when the binding matches the child that actually woke us (staleness
         // guard), so a report never lands on the wrong Thread.
         if (!w?.seen || w.frozen || w.declined) {
-          // #260: the report may name the child explicitly; otherwise use the child that just woke us.
+          // #304: an exact pair always names the original delivery, never a delegation's parent.
+          if (params.reportThreadId && params.reportOrderId) return reportResult(params.reportThreadId, params.reportOrderId, params);
+          if (params.reportOrderId !== undefined) throw new Error("A result report requires both original identifiers and text only.");
+          // #260: with no exact pair, preserve the legacy child selector or the latest child wake.
           const target = delegationFor(params.reportThreadId ?? lastDelegationWake ?? "");
           // v4-29: a delegation whose parent Order was cancelled after it started owes nothing.
           const parentCancelled = target ? cancelledSeen.get(target.parentOrderId) : undefined;
@@ -1815,9 +1818,6 @@ export default function cafe(pi: ExtensionAPI) {
             settleWakes(target.parentOrderId);
             return text("Report added to the original conversation.");
           }
-          // #304: ids of an ordinary Order this Agent answered: the same explicit report path as
-          // without finalResult (below), which refuses a cancelled Order.
-          if (params.reportThreadId && params.reportOrderId) return reportResult(params.reportThreadId, params.reportOrderId, params);
           const named = cancelledFor(params.orderId, params.threadId);
           if (named) throw cancelledError(named);
           throw new Error("No active Cafe Order to finalize, and no delegated task to report. To report to an earlier asker, pass reportThreadId and reportOrderId.");
@@ -1870,7 +1870,7 @@ export default function cafe(pi: ExtensionAPI) {
           return text(`Final reply submitted. ${pending ? "The report is saved locally and waiting to sync." : `Could not confirm the report: ${(error as Error).message}`} To retry the report, use cafe_reply with reportThreadId=${threadId}, reportOrderId=${orderId}, and the same text.`);
         }
       }
-      if (params.reportThreadId || params.reportOrderId) {
+      if (params.reportThreadId !== undefined || params.reportOrderId !== undefined) {
         if (!params.reportThreadId || !params.reportOrderId) throw new Error("A result report requires both original identifiers and text only.");
         return reportResult(params.reportThreadId, params.reportOrderId, params);
       }

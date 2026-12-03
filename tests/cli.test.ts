@@ -826,7 +826,7 @@ describe("daemon API errors", () => {
 
 describe("cafe wait cancellation is honest (#60)", () => {
   /** A daemon stub: health answers, the stream hangs once, the cancel call fails its way. */
-  async function stubDaemon(cancelFails: boolean) {
+  async function stubDaemon(cancelFails: boolean, cancelResponse: object = {}) {
     const http = await import("node:http");
     const calls: string[] = [];
     const server = http.createServer((req, res) => {
@@ -837,7 +837,7 @@ describe("cafe wait cancellation is honest (#60)", () => {
       if (url === "/api/orders") return res.end(JSON.stringify({ threadId: "t1", orderId: "o1", decision: { mode: "unicast", reason: "stub" } }));
       if (url.endsWith("/cancel")) {
         res.writeHead(cancelFails ? 400 : 200, { "content-type": "application/json" });
-        return res.end(JSON.stringify(cancelFails ? { error: "not_found", message: "no open question on thread" } : {}));
+        return res.end(JSON.stringify(cancelFails ? { error: "not_found", message: "no open question on thread" } : cancelResponse));
       }
       if (url.includes("/stream")) {
         res.writeHead(200, { "content-type": "text/event-stream" });
@@ -852,6 +852,19 @@ describe("cafe wait cancellation is honest (#60)", () => {
     const addr = `127.0.0.1:${(server.address() as { port: number }).port}`;
     return { addr, calls };
   }
+
+  it("describes both waiting members but only asks someone to close the manual prompt", async () => {
+    const { addr } = await stubDaemon(false, { waiting: [
+      { address: "omp#1@stub", title: "Pick A or B", since: 10, omitTerminalActionHint: true },
+      { address: "pi#1@stub", since: 10 },
+    ] });
+    const result = await cafeAsync(home(), addr, "cancel", "t1", "--order", "o1");
+    expect(result.status, result.stderr).toBe(0);
+    const lines = result.stdout.split("\n");
+    expect(lines.find((line) => line.includes("omp#1@stub"))).toMatch(/waiting for an answer.*Pick A or B/);
+    expect(lines.find((line) => line.includes("omp#1@stub"))).not.toContain("someone must");
+    expect(lines.find((line) => line.includes("pi#1@stub"))).toMatch(/someone must answer or close/);
+  });
 
   it("does not claim the question was cancelled when the cancel request failed", async () => {
     const { addr } = await stubDaemon(true);

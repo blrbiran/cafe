@@ -2,7 +2,7 @@ import { createInterface } from "node:readline";
 import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
-import { declineStartedNote, orderReplyView, waitingText, type AgentRecord, type Attachment, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { cancelWaitingText, declineStartedNote, orderReplyView, type AgentRecord, type Attachment, type CancelWaiting, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { callerCredentialTransport } from "@cafe/protocol/urls";
 import type { DaemonRequest } from "./daemon-http.ts";
 
@@ -348,13 +348,12 @@ export function runMcp(opts: McpOptions): Promise<void> {
           if (!health.features?.includes("caller-auth-v1")) throw new ToolError("the Root does not yet support authenticated remote cancellation");
         }
         const orderId = str(args.orderId, "orderId") ?? (await api<{ meta: ThreadMeta }>(`/api/threads/${encodeURIComponent(threadId)}`)).meta.orderId;
-        const result = await api<{ waiting?: Array<{ address: string; title?: string; since: number }> }>(`/api/threads/${encodeURIComponent(threadId)}/orders/${encodeURIComponent(orderId)}/cancel`, {
+        const result = await api<{ waiting?: CancelWaiting[] }>(`/api/threads/${encodeURIComponent(threadId)}/orders/${encodeURIComponent(orderId)}/cancel`, {
           method: "POST",
           headers: { "x-cafe-order-owner": ownerKey },
           redirect: "error",
         });
-        // v4-25: a target stuck at a dialog in its terminal is not freed by the cancel; say so.
-        const waiting = (result?.waiting ?? []).map((w) => `\n${waitingText(w.address, w)}; someone must answer or close it there before it takes new work.`);
+        const waiting = (result?.waiting ?? []).map((w) => `\n${cancelWaitingText(w)}`);
         return { text: `cancelled ${threadId}${waiting.join("")}` };
       }
       case "cafe_reply": {
