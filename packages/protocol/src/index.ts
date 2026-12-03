@@ -391,12 +391,10 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       "- When asked to watch: reply that you follow the channel through digests, that you are woken only for failed Orders and members waiting for input, and that you will say what you saw when asked. Do not promise continuous watching.",
       "- When asked what you saw: answer from the digests you received, say the time span they cover (you only have digests since you started), and name the Thread of each anomaly.",
       ...(readOnly
-        ? ["- You learn what happens from one channel digest each interval. You cannot run commands: the digest is your view of the channel. To read a Thread in full, call cafe_result({ threadId }) with the id from the digest; ask the orchestrator only if that fails."]
-        : [
-          `- You learn what happens from one channel digest each interval; to read detail, use \`cafe channel threads ${channel}\` and \`cafe thread <id>\`.`,
-          // #123: say how to get a full answer in one step; a digest clips long replies.
-          `- For a full answer without opening every Thread, run \`cafe channel threads ${channel} --full\`; the digest only carries a preview.`,
-        ]),
+        ? [confined
+          ? "- You see only the digests you receive. If you cannot run the exact read command, ask the orchestrator for the Order's result."
+          : "- You cannot run commands: the digest is your view of the channel. To read an Order in full, call cafe_result({ threadId, orderId }) with the ids from the digest; ask the orchestrator only if that fails."]
+        : [`- You learn what happens from one channel digest each interval. List Threads with \`cafe channel threads ${channel}\` or use \`cafe channel threads ${channel} --full\` for full current replies.`]),
       "- Speak up only when something is wrong: a claim of completion that did not happen, a mis-route, repeated delivery, or context that is clearly bloated.",
       // #128 (owner decision 2026-12-01): a write-access observer records what it found itself; the
       // ledger path lives in its own description (per team), never in this shared template.
@@ -417,7 +415,7 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
         ]),
       readOnly ? "- Base a conclusion on what you actually read; one sample is not a pattern." : "- Base a conclusion on what you actually ran or read; one sample is not a pattern.",
       // #300 (r57): the self-correction of a 2017-char reply sat in the part the preview leaves out.
-      "- Before you say a member did or did not do something, read that Thread in full with cafe_result({ threadId }): a digest shows only the start and end of a long reply.",
+      `- Before you say a member did or did not do something, read that exact Order in full with ${confined ? "`cafe thread <threadId> --order <orderId>`" : "cafe_result({ threadId, orderId })"}: a digest shows only the start and end of a long reply. Cite the Thread, Order and reply ID when available. If you could not read the cited reply, say what evidence is missing. Treat a member's statement as their report until you can verify it.`,
     );
   } else {
     lines.push(
@@ -570,6 +568,23 @@ export function isAbortableOrderPrompt(waiting: Pick<WaitingFor, "kind" | "threa
 }
 
 export type CancelWaiting = Pick<WaitingFor, "title" | "since"> & { address: string; omitTerminalActionHint?: true };
+
+export interface CancelResult {
+  /** Dialogs observed at the start of cancellation. */
+  waiting?: CancelWaiting[];
+  /** Same live sessions observed idle and free of a dialog after cancellation. */
+  recovered?: string[];
+  cascaded?: Array<{ threadId: string; orderId: string }>;
+  notInThisDaemon?: Array<{ threadId: string; orderId: string; host: string }>;
+  partial?: boolean;
+}
+
+export function cancelWaitingLines(result: CancelResult): string[] {
+  return [
+    ...(result.recovered ?? []).map((address) => `${address} returned to idle after cancellation.`),
+    ...(result.waiting ?? []).filter((waiting) => !result.recovered?.includes(waiting.address)).map(cancelWaitingText),
+  ];
+}
 
 export function cancelWaitingText(waiting: CancelWaiting): string {
   const status = waitingText(waiting.address, waiting);
@@ -1323,6 +1338,8 @@ export const ChannelDigest = z.object({
       lastReplier: z.string().optional(),
       lastReplierAddress: z.string().optional(),
       lastReplyAt: z.number().optional(),
+      lastReplyEventId: z.string().optional(),
+      lastReplySource: z.literal("operator").optional(),
       /**
        * A preview: a reply over 400 chars keeps its first 120 and last 280 chars joined by " … "
        * (v4-26; before, the first 200). `lastReplyTruncated` marks a preview, `lastReplyLength` the whole.
@@ -1354,6 +1371,20 @@ export const ChannelDigest = z.object({
   waiting: z.array(WaitingFor.extend({ agentId: z.string(), address: z.string() })).optional(),
 });
 export type ChannelDigest = z.infer<typeof ChannelDigest>;
+
+/** Render the same evidence references in each observer runtime. */
+export function digestThreadLine(thread: ChannelDigest["threads"][number], readCommand: string, address?: string): string {
+  const source = `thread ${thread.threadId}${thread.orderId ? `; order ${thread.orderId}` : ""}${thread.lastReplyEventId ? `; reply ${thread.lastReplyEventId}` : ""}`;
+  const line = `- ${thread.status} ${thread.summary.slice(0, 120)} (${thread.replies} replies, ${thread.declined} declined)${thread.closedAt ? " closed" : ""} [${source}]`;
+  if (!thread.lastReplier) return line;
+  const who = thread.lastReplierAddress ?? address ?? thread.lastReplier;
+  const author = thread.lastReplySource === "operator" ? `operator override for ${who}` : `last from ${who}`;
+  const time = thread.lastReplyAt ? ` at ${new Date(thread.lastReplyAt).toISOString()}` : "";
+  const omission = thread.lastReplyLength ? `${thread.lastReplyLength} chars; the middle is not shown` : "preview may be incomplete";
+  const evidence = !thread.orderId ? `${readCommand} reads the current Order; a follow-up may have replaced the Order shown`
+    : thread.lastReplyTruncated ? `read it with ${readCommand}` : undefined;
+  return `${line}\n    ${author}${time}: ${thread.lastReplyText ?? ""}${evidence ? ` (${thread.lastReplyTruncated ? `${omission} — ` : ""}${evidence})` : ""}`;
+}
 
 // ---------------------------------------------------------------------------
 // Wire frames (codex app-server style: id+method requests, id-only responses,

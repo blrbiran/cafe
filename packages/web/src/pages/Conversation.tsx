@@ -138,8 +138,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
   // Relative times ("3 min ago") only; live durations tick in <OutcomeText>.
   const now = useNow(30_000);
   const [showLog, setShowLog] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState<string>();
+  const [cancelOperation, setCancelOperation] = useState<{ threadId: string; orderId: string; busy: boolean; recovered?: string[]; error?: string }>();
   const [copied, setCopied] = useState(false);
 
   const events = detail?.events ?? [];
@@ -246,15 +245,16 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
     : [];
   const routerText = last?.decision ? (t.router[last.decision.router] ?? last.decision.router) : "—";
 
+  const cancellation = cancelOperation?.threadId === meta.threadId && cancelOperation.orderId === meta.orderId ? cancelOperation : undefined;
+  const recovered = meta.status === "cancelled" && (!last || last.orderId === meta.orderId) ? cancellation?.recovered ?? [] : [];
   const stop = async (orderId: string) => {
-    setBusy(true);
-    setErr(undefined);
+    const request = { threadId: meta.threadId, orderId, busy: true };
+    setCancelOperation(request);
     try {
-      await api.cancel(meta.threadId, orderId);
+      const { recovered } = await api.cancel(request.threadId, request.orderId);
+      setCancelOperation((current) => current === request ? { ...request, busy: false, recovered } : current);
     } catch (e) {
-      setErr((e as Error).message);
-    } finally {
-      setBusy(false);
+      setCancelOperation((current) => current === request ? { ...request, busy: false, error: (e as Error).message } : current);
     }
   };
 
@@ -289,8 +289,12 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
       )}
 
       {meta.mirror && <MirrorBanner meta={meta} />}
+      {recovered.map((address) => {
+        const member = Object.values(agents).find((a) => a.address === address);
+        return <div key={address} className="well px-3 py-2 text-sm" data-tone="ok" role="status">{t.recoveredAfterCancel(member ? whoName(member.agentId, agents, meta) : address)}</div>;
+      })}
       {/* While the host handles cancel, keep the waiting observation. Only a manual prompt needs instructions. */}
-      {waitingHere.map((a) => {
+      {waitingHere.filter((a) => !recovered.includes(a.address)).map((a) => {
         const who = whoName(a.agentId, agents, meta);
         if (threadActive) return <WaitLine key={a.agentId} waitingFor={a.waitingFor!} who={who} hint={t.waitingThreadHint(who)} />;
         const message = cancelledWaitingText(t, meta, last?.orderId, who, a.waitingFor!);
@@ -348,7 +352,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
                   <OutcomeText turn={turn} active={active} agents={agents} meta={meta} />
                 </Pill>
                 {active && turn.orderId === meta.orderId && !meta.mirror && (
-                  <button type="button" className="btn-sm btn-danger" aria-busy={busy} onClick={() => void stop(turn.orderId)}>
+                  <button type="button" className="btn-sm btn-danger" aria-busy={cancellation?.busy} disabled={cancellation?.busy} onClick={() => void stop(turn.orderId)}>
                     {t.stopWaiting}
                   </button>
                 )}
@@ -378,9 +382,9 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
                   )}
                 </div>
               )}
-              {err && active && (
+              {cancellation?.error && active && turn.orderId === cancellation.orderId && (
                 <div role="alert" className="well text-sm" data-tone="danger">
-                  {err}
+                  {cancellation.error}
                 </div>
               )}
             </div>

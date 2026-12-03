@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { keepAlive } from "@cafe/protocol/client";
-import { DIALOG_STEER_TEXT, Methods } from "@cafe/protocol";
+import { DIALOG_STEER_TEXT, Methods, TeamSpec } from "@cafe/protocol";
 import { Peer, RpcError } from "@cafe/protocol/peer";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import cafe, { describeThreadEvent, formatHistory, isOrderMessage, lastAssistantText, orderPrompt } from "@cafe/pi-extension";
@@ -345,13 +345,18 @@ describe("pi extension", () => {
     process.env.CAFE_TEAM_DIR = dir;
     process.env.CAFE_TEAM_MEMBER = "widgets";
     const { pi, c, root } = await setup(30);
+    root.daemon.publishRoster(dir, TeamSpec.parse({ name: "demo", channel: "demo", members: [
+      { name: "orch", duty: "orchestrator" }, { name: "widgets", observer: true },
+    ] }));
+    const middle = "DISK-ARTIFACT-ALREADY-GONE";
+    const originalReply = `the answer ${"x".repeat(900)} ${middle} ${"x".repeat(1085)}bash: NODE_TOO_OLD ${"y".repeat(180)}`;
     const worker = await barista(root.addr, identity("worker"), async (h) => {
-      // r73 (#289): the only process failure sat near the end of a long reply.
-      await h.reply(`the answer ${"x".repeat(1985)}bash: NODE_TOO_OLD ${"y".repeat(180)}`);
+      await h.reply(h.order.body === "please answer" ? originalReply : "FOLLOWUP-CLAIMS-THE-OPPOSITE");
     });
     cleanup.push(() => worker.client.close());
     await waitFor(() => root.daemon.registry.all().some((r) => r.name === "worker"));
-    await c.ask({ body: "please answer", to: "worker", channel: "demo" });
+    const first = await c.ask({ body: "please answer", to: "worker", channel: "demo" });
+    await untilClosed(c, first.threadId, first.orderId);
     await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-digest" && s.message.details.digest.threads.some((t: any) => t.lastReplier)), 5000);
     const entry = pi.sent.flatMap((s) => (s.message.customType === "cafe-digest" ? s.message.details.digest.threads : [])).find((t: any) => t.lastReplier);
     expect(entry).toBeTruthy();
@@ -363,12 +368,22 @@ describe("pi extension", () => {
     expect(entry.lastReplyText).toContain("NODE_TOO_OLD");
     expect(entry.lastReplyText.length).toBeLessThanOrEqual(403);
     expect(entry.lastReplyTruncated).toBe(true);
-    expect(entry.lastReplyLength).toBe(11 + 1985 + 19 + 180);
+    expect(entry.lastReplyLength).toBe(originalReply.length);
+    expect(entry.lastReplyText).not.toContain(middle);
+    const final = root.daemon.thread(first.threadId)!.events.find(({ event }) => event.type === "order.replied")!;
     const shown = pi.sent.find((s) => s.message.customType === "cafe-digest" && s.message.content.includes("NODE_TOO_OLD"))!;
+    const second = await c.ask({ body: "contradict that", threadId: first.threadId, to: "worker" });
+    await untilClosed(c, second.threadId, second.orderId);
     expect(shown.message.content).toContain("chars; the middle is not shown");
-    // v4-26 rev.3: the line names its Thread and how to read all of it.
-    expect(shown.message.content).toMatch(/\[thread \w+\]/);
-    expect(shown.message.content).toMatch(/cafe_result\(\{ threadId: "\w+" \}\) before saying what worker#1@root did/);
+    expect(shown.message.content).toContain(`cafe_result({ threadId: "${first.threadId}", orderId: "${first.orderId}" })`);
+    expect(shown.message.content).toContain(final.eventId);
+    const read = pi.tools.get("cafe_result");
+    const exact = await read.execute("observer-exact", { threadId: first.threadId, orderId: first.orderId });
+    expect(JSON.stringify(exact)).toContain(middle);
+    expect(JSON.stringify(exact)).toContain(final.eventId);
+    const latest = await read.execute("observer-latest", { threadId: first.threadId });
+    expect(JSON.stringify(latest)).toContain("FOLLOWUP-CLAIMS-THE-OPPOSITE");
+    expect(JSON.stringify(latest)).not.toContain(middle);
   });
 
   it("observes failures omitted from the visible digest while busy", async () => {
@@ -1446,7 +1461,7 @@ describe("delegation continuation (#120/#197 rev.4)", () => {
       const o1 = /Order ([A-Z0-9]+) \(threadId/.exec(String(first.content[0].text))![1]!;
       // The person at this Host (Web/CLI) cancels it, not the asker.
       const operatorKey = readFileSync(join(root.home, "operator.key"), "utf8");
-      root.daemon.cancel(t1, o1, { loopback: true, operatorKey });
+      await root.daemon.cancel(t1, o1, { loopback: true, operatorKey });
       await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-reply" && String(s.message.content).includes("no answer will come")), 5000);
       const cancelWakes = pi.sent.filter((s) => s.message.customType === "cafe-reply" && s.options?.triggerTurn === true);
       expect(cancelWakes).toHaveLength(1);
@@ -1760,6 +1775,65 @@ describe("a TUI member waiting at a dialog (v4-25)", () => {
     expect(note).toContain('The dialog it opened ("Pick A or B") is still waiting: answer it or press Esc');
   });
 
+  it("releases queued and newly delivered Orders while a cancelled custom dialog stays open", async () => {
+    const { root, pi, c } = await setup();
+    pi.setMode("tui");
+    const first = await c.ask({ body: "open a manual dialog", to: "widgets" });
+    await waitFor(() => orders(pi).length === 1);
+    pi.setIdle(false);
+    await pi.fire("agent_start", {}, dir);
+    await pi.fire("message_end", { message: asCustom(orders(pi)[0]!) }, dir);
+    await pi.fire("ui_prompt_start", { kind: "custom", title: "Pick a value" }, dir);
+    await waitFor(() => root.daemon.agentsView().some((a) => a.waitingFor?.orderId === first.orderId));
+
+    const queued = await c.ask({ body: "queued before cancel", to: "widgets" });
+    await waitFor(() => root.daemon.thread(queued.threadId)?.events.some(({ event }) => event.type === "order.acked") === true);
+    await c.cancel(first.threadId, first.orderId);
+    const later = await c.ask({ body: "arrived after cancel", to: "widgets" });
+    for (const order of [queued, later]) {
+      await waitFor(() => root.daemon.thread(order.threadId)?.meta.status === "failed", 1_000);
+      const events = root.daemon.thread(order.threadId)!.events;
+      expect(events.find(({ event }) => event.type === "order.declined")?.event).toMatchObject({ unavailable: true, started: false });
+      if (order === later) expect(events.some(({ event }) => event.type === "order.acked")).toBe(false);
+    }
+    expect(orders(pi)).toHaveLength(1);
+
+    await pi.fire("ui_prompt_end", {}, dir);
+    pi.setIdle(true);
+    await pi.fire("agent_settled", { aborted: true }, dir);
+    const next = await c.ask({ body: "after dismissal", to: "widgets" });
+    await waitFor(() => orders(pi).length === 2);
+    await runTurn(pi, "AFTER-DISMISSAL");
+    expect(await untilClosed(c, next.threadId, next.orderId)).toContainEqual(expect.objectContaining({ event: expect.objectContaining({ type: "order.replied", text: "AFTER-DISMISSAL" }) }));
+  });
+
+  it("resends a rejected dialog decline when its durable Order is redelivered", async () => {
+    vi.stubEnv("CAFE_AGENT_RESUME_FILE", join(dir, "resume.json"));
+    cleanup.push(() => vi.unstubAllEnvs());
+    const { root, pi, c } = await setup(undefined, { ackTimeoutMs: 15_000 });
+    pi.setMode("tui");
+    const first = await c.ask({ body: "open a prompt", to: "widgets" });
+    await waitFor(() => orders(pi).length === 1);
+    pi.setIdle(false);
+    await pi.fire("agent_start", {}, dir);
+    await pi.fire("message_end", { message: asCustom(orders(pi)[0]!) }, dir);
+    await pi.fire("ui_prompt_start", { kind: "custom" }, dir);
+    await waitFor(() => root.daemon.agentsView().some((a) => a.waitingFor?.orderId === first.orderId));
+    await c.cancel(first.threadId, first.orderId);
+    const agent = root.daemon.agentsView().find((a) => a.name === "widgets")!;
+    let failed = 0;
+    // Refuse the three submissions on this connection. Re-registration restores the real handler.
+    const peer: Peer = (root.daemon as any).agents.get(agent.agentId);
+    peer.on(Methods.orderDecline, () => { failed++; throw new RpcError("closed", "simulated interrupted send"); });
+    const blocked = await c.ask({ body: "interrupted decline", to: "widgets" });
+    await waitFor(() => failed === 3, 5_000);
+    root.daemon.kick(agent.agentId);
+    await waitFor(() => root.daemon.thread(blocked.threadId)?.meta.status === "failed", 3_500);
+    expect(root.daemon.thread(blocked.threadId)!.events.filter(({ event }) => event.type === "order.declined"))
+      .toEqual([expect.objectContaining({ event: expect.objectContaining({ unavailable: true, started: false }) })]);
+    expect(orders(pi)).toHaveLength(1);
+  });
+
   it("an Order withdrawn before the runtime reached it is rewritten before the model sees it (r53)", async () => {
     process.env.CAFE_INJECT_TIMEOUT_MS = "300";
     const { pi, c } = await setup();
@@ -1826,16 +1900,22 @@ describe("a TUI member waiting at a dialog (v4-25)", () => {
     const ask = { toolName: "ask", toolCallId: "cancelled-ask", args: { question: "Pick A or B" } };
     await pi.fire("tool_execution_start", ask, dir);
     await waitFor(() => waiting()?.orderId === first.orderId);
-    expect(await c.cancel(first.threadId, first.orderId)).toMatchObject({ waiting: [{ omitTerminalActionHint: true }] });
+    let receiptArrived = false;
+    const receipt = c.cancel(first.threadId, first.orderId).then((result) => {
+      receiptArrived = true;
+      return result;
+    });
     await waitFor(() => pi.aborts() === 1);
     expect(pi.notices.at(-1)).toMatch(/was cancelled/);
     expect(pi.notices.at(-1)).not.toMatch(/press Esc/);
     expect(waiting()?.orderId).toBe(first.orderId);
     // Drive the OMP end events; the fake host does not close a real prompt.
     await pi.fire("tool_execution_end", ask, dir);
+    expect(waiting()).toBeUndefined();
+    expect(receiptArrived).toBe(false);
     pi.setIdle(true);
     await pi.fire("agent_end", { type: "agent_end", messages: [], willContinue: false }, dir);
-    expect(waiting()).toBeUndefined();
+    expect(await receipt).toMatchObject({ waiting: [{ omitTerminalActionHint: true }], recovered: ["widgets#1@root"] });
     const second = await c.ask({ body: "next task", to: "widgets" });
     await waitFor(() => orders(pi).length === 2);
     const reply = assistant("NEXT-ANSWER");

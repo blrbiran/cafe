@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ChannelDigest } from "@cafe/protocol";
 import { CafeClient, keepAlive } from "@cafe/protocol/client";
@@ -98,6 +100,33 @@ describe("waitingFor (v4-25)", () => {
     await waitFor(() => d.daemon.registry.all().some((r) => r.waitingFor?.since === 7));
     const result = await c.cancel(order.threadId, order.orderId) as { waiting?: Array<{ address: string; title?: string; omitTerminalActionHint?: boolean }> };
     expect(result.waiting).toEqual([{ address: expect.stringContaining("dev"), title: "Pick A or B", since: 7, ...(omit ? { omitTerminalActionHint: true } : {}) }]);
+  });
+
+  it.each(["idle", "disconnected"] as const)("HTTP cancel confirms only the same session going idle (%s)", async (outcome) => {
+    const d = await startDaemon("cancel-receipt", { mode: "root" });
+    cleanup.push(d.stop);
+    const m = new CafeClient({ daemon: d.addr });
+    cleanup.push(() => m.close());
+    const dev = await m.connect(identity("dev", { agent: "omp", mode: "tui" }));
+    const c = await customer(d.addr);
+    cleanup.push(() => c.close());
+    const order = await c.ask({ body: "hold", to: "dev" });
+    await m.setStatus("busy");
+    await m.setWaitingFor({ kind: "ask", since: 1, threadId: order.threadId, orderId: order.orderId });
+    const seen = new Promise<void>((resolve) => { m.onCancel(() => resolve()); });
+    const response = fetch(`http://${d.addr}/api/threads/${order.threadId}/orders/${order.orderId}/cancel`, {
+      method: "POST", headers: { "x-cafe-operator-key": readFileSync(join(d.home, "operator.key"), "utf8").trim() },
+    });
+    await seen;
+    expect(d.daemon.thread(order.threadId)?.meta.status).toBe("cancelled");
+    if (outcome === "idle") {
+      await m.setWaitingFor(undefined);
+      await m.setStatus("idle");
+    } else m.close();
+    const receipt = await response;
+    expect(receipt.status).toBe(200);
+    const result = await receipt.json() as { recovered?: string[] };
+    expect(result.recovered).toEqual(outcome === "idle" ? [dev!.address] : undefined);
   });
 
   it("re-sends the dialog after a daemon restart re-registers the session", async () => {

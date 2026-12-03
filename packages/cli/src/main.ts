@@ -7,7 +7,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Command, CommanderError } from "commander";
-import { afterCancelEventIds, isOrchestratorDuty, waitingText, cancelWaitingText, memberAccess, onlineVersions, declineStartedNote, orderReplyView, recordedAddresses, renderTeamPlaybook, SUBTHREAD_REPLY_CHARS, subthreadReplyNote, type AgentRecord, type CancelWaiting, type DaemonRecord, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { afterCancelEventIds, isOrchestratorDuty, waitingText, cancelWaitingLines, memberAccess, onlineVersions, declineStartedNote, orderReplyView, recordedAddresses, renderTeamPlaybook, SUBTHREAD_REPLY_CHARS, subthreadReplyNote, type AgentRecord, type CancelResult, type DaemonRecord, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { assertDaemonAddress, cafeHome, CONFIG_KEYS, configApplyMode, configKeyPath, isConfigKey, configInitialized, homeId, defaultExtensionPath, diffConfig, discoverRoots, formatRoutingStats, listRouterModels, loadConfig, runDaemon, saveConfig, setConfigValue, type RoutingStats } from "@cafe/daemon";
 import { fingerprintOf, generateHostKeyPair, hostIdFromCertificate, issuedBy, issueLeaf, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, sanList } from "../../daemon/src/tls/certs.ts";
@@ -110,14 +110,6 @@ function orderOwnerKey(): string {
 function isLocalDaemon(): boolean {
   const host = new URL(base()).hostname.replace(/^\[|\]$/g, "").toLowerCase();
   return host === "localhost" || host === "::1" || /^127\.\d+\.\d+\.\d+$/.test(host);
-}
-
-interface CancelResult {
-  /** v4-25: targets still waiting at a dialog in their terminal after the cancel. */
-  waiting?: CancelWaiting[];
-  cascaded?: Array<{ threadId: string; orderId: string }>;
-  notInThisDaemon?: Array<{ threadId: string; orderId: string; host: string }>;
-  partial?: boolean;
 }
 
 async function cancelOrder(threadId: string, orderId: string | undefined, operator = false): Promise<CancelResult> {
@@ -1203,9 +1195,7 @@ program
     for (const child of result.cascaded ?? []) console.log(`  cancelled linked task ${child.threadId} (${child.orderId})`);
     for (const child of result.notInThisDaemon ?? []) console.log(`  linked task ${child.threadId} (${child.orderId}) runs on ${child.host}; cancel it there`);
     if (result.partial) console.log("  note: this Host could not enumerate every linked task");
-    if (!JSON_OUT) for (const w of result.waiting ?? []) {
-      console.log(`  ${cancelWaitingText(w)}`);
-    }
+    if (!JSON_OUT) for (const line of cancelWaitingLines(result)) console.log(`  ${line}`);
   });
 
 /** User-added aliases only (legacy names and the stable id are not display candidates). */
@@ -1473,7 +1463,7 @@ program
       const result = await api<{
         taskStatus?: ThreadMeta["taskStatus"];
         finalReplyAt?: number;
-        replies?: Array<{ agentId: string; address?: string; text: string; at: number; final: true; source?: string }>;
+        replies?: Array<{ agentId: string; address?: string; eventId?: string; text: string; at: number; final: true; source?: string }>;
         reports?: Array<{ agentId: string; text: string }>;
         order?: { from: string; body: string };
       }>(`/api/threads/${encodeURIComponent(id)}/result?orderId=${encodeURIComponent(o.order)}`);
@@ -1487,7 +1477,7 @@ program
         ...(result.order ? [`${result.order.from}: ${result.order.body}`] : []),
         `task status: ${taskStatus ?? "none"}`,
         ...(result.finalReplyAt !== undefined ? [`final reply: ${new Date(result.finalReplyAt).toISOString()}`] : []),
-        ...replies.flatMap((reply) => ["", `## ${reply.address ?? reply.agentId}`, reply.text]),
+        ...replies.flatMap((reply) => ["", `## ${reply.address ?? reply.agentId}${reply.source === "operator" ? " (operator override)" : ""}${reply.eventId ? ` [reply ${reply.eventId}]` : ""}`, reply.text]),
         ...reports.flatMap((report) => ["", `## ${agents.get(report.agentId)?.address ?? report.agentId} (result report)`, report.text]),
       ];
       return out(lines.join("\n"), {

@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { compactHistoryText, declineStartedNote, DEFAULT_PORT, DIALOG_STEER_TEXT, describeRosterChange, orderReplyView, waitingText, type AgentRecord, type Attachment, type ChannelDigest, type Order, type ThreadEnvelope, type WaitingFor } from "@cafe/protocol";
+import { compactHistoryText, declineStartedNote, DEFAULT_PORT, DIALOG_STEER_TEXT, describeRosterChange, digestThreadLine, orderReplyView, waitingText, type AgentRecord, type Attachment, type ChannelDigest, type Order, type ThreadEnvelope, type WaitingFor } from "@cafe/protocol";
 import { loadAgentIdentity, loadTeamMember, managedAgentResumeStore, readCafeFile } from "@cafe/protocol/cafe-file";
 import { discoverRoster } from "./roster.ts";
 import { objectParams, paramKeys, strictTool, strictToolProblem } from "./params.ts";
@@ -467,6 +467,7 @@ export default function cafe(pi: ExtensionAPI) {
   const runningTools = new Map<string, string>();
   let ompAskCallId: string | undefined;
   let dialogTimer: ReturnType<typeof setTimeout> | undefined;
+  const pendingDialogDeclines = new Map<string, { reason: string; sending: boolean; replay?: OrderHandle }>();
   let draining = false;
   /**
    * #120/#197 rev.4: the parent binding of every linked child this session delegated. It lets the
@@ -947,6 +948,40 @@ export default function cafe(pi: ExtensionAPI) {
    * arrival and the dialog's start), so the asker hears back in minutes, not at a deadline. The
    * Order whose own run opened the dialog has started; only its hard deadline bounds it.
    */
+  function cancelledManualDialog(open: WaitingFor): boolean {
+    return !!open.orderId && open.kind !== "ask" && cancelledSeen.get(open.orderId)?.threadId === open.threadId;
+  }
+
+  async function sendDialogDecline(handle: OrderHandle): Promise<void> {
+    const id = handle.order.orderId;
+    const pending = pendingDialogDeclines.get(id);
+    if (!pending) return;
+    if (pending.sending) { pending.replay = handle; return; }
+    pending.sending = true;
+    try {
+      await persist(() => pendingDialogDeclines.get(id) === pending
+        ? handle.decline(pending.reason, { unavailable: true, started: false })
+        : Promise.resolve(), 3);
+      if (pendingDialogDeclines.get(id) === pending) pendingDialogDeclines.delete(id);
+    } catch {
+      // The durable delivery can replay after reconnect. Keep the rejection even if the dialog closed.
+    } finally {
+      pending.sending = false;
+      const replay = pending.replay;
+      if (replay && pendingDialogDeclines.get(id) === pending) {
+        pending.replay = undefined;
+        void sendDialogDecline(replay);
+      }
+    }
+  }
+
+  function declineBehindDialog(handle: OrderHandle, open: WaitingFor): string {
+    const reason = waitingText(client?.record?.name ?? "this member", open).replace(/ \(since [^)]*\)$/, "");
+    pendingDialogDeclines.set(handle.order.orderId, { reason, sending: false });
+    void sendDialogDecline(handle);
+    return reason;
+  }
+
   function checkDialog(): void {
     clearTimeout(dialogTimer);
     dialogTimer = undefined;
@@ -954,29 +989,29 @@ export default function cafe(pi: ExtensionAPI) {
     if (!open) return;
     const ms = injectTimeoutMs();
     const now = Date.now();
-    const reason = waitingText(client?.record?.name ?? "this member", open).replace(/ \(since [^)]*\)$/, "");
+    const declineNow = cancelledManualDialog(open);
     let next = Infinity;
     for (const q of [...queue]) {
       const due = Math.max(q.arrivedAt, open.since) + ms;
-      if (due > now) { next = Math.min(next, due); continue; }
+      if (!declineNow && due > now) { next = Math.min(next, due); continue; }
       queue.splice(queue.indexOf(q), 1);
       q.stopHeartbeat();
-      void persist(() => q.handle.decline(reason, { unavailable: true, started: false }), 3).catch(() => {});
+      declineBehindDialog(q.handle, open);
     }
     const w = current;
     if (w && !w.seen) {
       const due = Math.max(w.startedAt ?? open.since, open.since) + ms;
-      if (due > now) next = Math.min(next, due);
+      if (!declineNow && due > now) next = Math.min(next, due);
       else {
         release(w);
-        withdraw(w, reason);
-        void persist(() => w.handle.decline(reason, { unavailable: true, started: false }), 3).catch(() => {});
+        withdraw(w, declineBehindDialog(w.handle, open));
       }
     }
     if (next < Infinity) dialogTimer = setTimeout(checkDialog, Math.max(50, next - now));
   }
 
   function onCancelled(x: { orderId: string; threadId: string; by: string }): void {
+    pendingDialogDeclines.delete(x.orderId);
     const i = queue.findIndex((q) => q.handle.order.orderId === x.orderId);
     if (i >= 0) {
       // Still queued: the daemon already closed it; drop silently.
@@ -984,7 +1019,7 @@ export default function cafe(pi: ExtensionAPI) {
       return;
     }
     const w = current;
-    if (!w || w.handle.order.orderId !== x.orderId) return;
+    if (!w || w.handle.order.orderId !== x.orderId || w.handle.order.threadId !== x.threadId) return;
     w.declined = true; // never reply
     release(w);
     withdraw(w, `cancelled by ${x.by}`);
@@ -999,7 +1034,8 @@ export default function cafe(pi: ExtensionAPI) {
     }
     // r53 (#293): cafe cannot close a dialog another extension opened; tell the person at this
     // terminal that the task behind it is gone and that this session takes nothing new until then.
-    const open = dialog?.orderId === x.orderId && dialog.kind !== "ask" ? dialog : undefined;
+    const open = dialog && cancelledManualDialog(dialog) ? dialog : undefined;
+    if (open) checkDialog();
     if (ctxRef?.hasUI) ctxRef.ui.notify(
       open
         ? `☕ cafe Order from ${w.handle.order.from.address} was cancelled by ${x.by}. The dialog it opened${open.title ? ` ("${open.title}")` : ""} is still waiting: answer it or press Esc; no new cafe task starts until it closes.`
@@ -1084,8 +1120,16 @@ export default function cafe(pi: ExtensionAPI) {
       // A reconnect that keeps failing must be visible: the status line used to keep the old address.
       const c = new CafeClient({ daemon: addr, token: process.env.CAFE_TOKEN, reconnect: true, resumeStore: managedAgentResumeStore() ?? teamResumeStore(identity), log: (m) => setUiStatus(`☕ cafe: ${m}`) });
       c.onOrder((h) => {
+        if (pendingDialogDeclines.has(h.order.orderId)) {
+          void sendDialogDecline(h);
+          return;
+        }
         if (known.has(h.order.orderId)) return;
         known.add(h.order.orderId);
+        if (dialog && cancelledManualDialog(dialog)) {
+          declineBehindDialog(h, dialog);
+          return;
+        }
         // Ack on receipt (delivery confirmation) and heartbeat while queued, so an Order
         // waiting behind long work is not failed by the daemon's ack/heartbeat timers.
         void persist(() => h.ack(), 3).catch(() => {});
@@ -1093,11 +1137,17 @@ export default function cafe(pi: ExtensionAPI) {
         if (dialog) checkDialog();
         void drain();
       });
-      c.onThreadEvent(onThreadEvent);
+      c.onThreadEvent((env) => {
+        if (env.event.type === "order.closed") pendingDialogDeclines.delete(env.orderId);
+        onThreadEvent(env);
+      });
       c.onDigest((d: ChannelDigest) => {
         // An observation can be displayed without queuing an extra model turn.
         // v4-26 rev.3: each line names its Thread, so an observer can cite it and read it in full.
-        const lines = d.threads.map((t) => `- ${t.status} ${t.summary.slice(0, 120)} (${t.replies} replies, ${t.declined} declined)${t.closedAt ? " closed" : ""} [thread ${t.threadId}]${t.lastReplier ? `\n    last from ${t.lastReplierAddress ?? addrOf(t.lastReplier)}${t.lastReplyAt ? ` at ${new Date(t.lastReplyAt).toISOString()}` : ""}: ${t.lastReplyText ?? ""}${t.lastReplyTruncated ? (t.lastReplyLength ? ` (${t.lastReplyLength} chars; the middle is not shown — read it with cafe_result({ threadId: "${t.threadId}" }) before saying what ${t.lastReplierAddress ?? addrOf(t.lastReplier)} did)` : "…") : ""}` : ""}`);
+        const lines = d.threads.map((t) => digestThreadLine(t,
+          `cafe_result({ threadId: ${JSON.stringify(t.threadId)}${t.orderId ? `, orderId: ${JSON.stringify(t.orderId)}` : ""} })`,
+          t.lastReplier ? addrOf(t.lastReplier) : undefined,
+        ));
         pi.sendMessage(
           {
             customType: "cafe-digest",
@@ -1210,6 +1260,7 @@ export default function cafe(pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", async () => {
+    pendingDialogDeclines.clear();
     const c = client;
     client = undefined;
     startupError = undefined;
@@ -1754,7 +1805,7 @@ export default function cafe(pi: ExtensionAPI) {
           `## ${r.from} asked`,
           r.body + (r.bodyLength ? `\n… ${r.bodyLength} characters in all` : ""),
           ...(r.attachments.length ? [`attachments: ${r.attachments.map((a) => `${a.name} (${a.size} bytes)`).join(", ")}`] : []),
-          ...r.replies.flatMap((x) => ["", `## ${x.address ?? x.agentId}${x.source === "operator" ? " (operator override)" : ""}`, x.text]),
+          ...r.replies.flatMap((x) => ["", `## ${x.address ?? x.agentId}${x.source === "operator" ? " (operator override)" : ""}${x.eventId ? ` [reply ${x.eventId}]` : ""}`, x.text]),
           ...r.reports.flatMap((x) => ["", `## ${addrOf(x.agentId)} (result report)`, x.text]),
           ...r.declines.flatMap((x) => ["", `## ${x.address ?? x.agentId} declined`, `${x.reason}${declineStartedNote(x)}`]),
         ];
@@ -1764,7 +1815,7 @@ export default function cafe(pi: ExtensionAPI) {
       const r = await c.orderResult(params.threadId, orderId);
       const lines = [
         `Order ${r.orderId} (threadId ${r.threadId}): ${r.status}`,
-        ...r.replies.flatMap((x) => ["", `## ${x.address ?? x.agentId}`, x.text]),
+        ...r.replies.flatMap((x) => ["", `## ${x.address ?? x.agentId}${x.eventId ? ` [reply ${x.eventId}]` : ""}`, x.text]),
         ...r.reports.flatMap((x) => ["", `## ${addrOf(x.agentId)} (result report)`, x.text]),
         ...r.declines.flatMap((x) => ["", `## ${x.address ?? x.agentId} declined`, `${x.reason}${declineStartedNote(x)}`]),
       ];

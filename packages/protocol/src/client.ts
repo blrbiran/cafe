@@ -11,6 +11,7 @@ import {
   type AgentStatus,
   type WaitingFor,
   type Attachment,
+  type CancelResult,
   type ChannelDigest,
   type CreateOrderParams,
   type Order,
@@ -796,7 +797,7 @@ export class CafeClient {
   /** v4-21: the whole result of an Order this Agent asked (replies, result reports, declines). */
   async orderResult(threadId: string, orderId: string): Promise<{
     threadId: string; orderId: string; status: string;
-    replies: Array<{ agentId: string; address?: string; text: string; at: number }>;
+    replies: Array<{ agentId: string; address?: string; eventId?: string; text: string; at: number }>;
     reports: Array<{ agentId: string; text: string }>;
     declines: Array<{ agentId: string; address?: string; reason: string; unavailable?: boolean; started?: boolean }>;
   }> {
@@ -808,7 +809,7 @@ export class CafeClient {
   async observerRead(threadId: string, orderId?: string): Promise<{
     threadId: string; orderId: string; summary: string; status: string; from: string;
     body: string; bodyLength?: number; attachments: Array<{ name: string; size: number }>;
-    replies: Array<{ agentId: string; address?: string; text: string; at: number; source?: string }>;
+    replies: Array<{ agentId: string; address?: string; eventId?: string; text: string; at: number; source?: string }>;
     reports: Array<{ agentId: string; text: string }>;
     declines: Array<{ agentId: string; address?: string; reason: string; unavailable?: boolean; started?: boolean }>;
   }> {
@@ -818,11 +819,7 @@ export class CafeClient {
 
   private readonly askedOrders = new Map<string, string>();
 
-  async cancel(threadId: string, orderId = this.askedOrders.get(threadId)): Promise<{
-    cascaded?: Array<{ threadId: string; orderId: string }>;
-    notInThisDaemon?: Array<{ threadId: string; orderId: string; host: string }>;
-    partial?: boolean;
-  }> {
+  async cancel(threadId: string, orderId = this.askedOrders.get(threadId)): Promise<CancelResult> {
     if (!orderId) throw new RpcError("bad_request", "give the exact Order ID to cancel");
     return this.peer!.request("order/cancel-exact", { threadId, orderId });
   }

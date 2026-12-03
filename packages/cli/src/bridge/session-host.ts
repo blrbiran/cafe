@@ -4,9 +4,10 @@ import { createServer, type IncomingMessage, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { loadAgentIdentity } from "@cafe/protocol/cafe-file";
-import { describeRosterChange } from "@cafe/protocol";
+import { describeRosterChange, digestThreadLine } from "@cafe/protocol";
 import { CafeClient, keepAlive, type OrderHandle } from "@cafe/protocol/client";
 import { buildFollowup, buildPrompt, DECLINE_MARKER } from "../serve.ts";
+import { quoteShellArg } from "../shell.ts";
 
 /**
  * The cafe side of a running interactive session that answers Orders (v3-1 phase 2). Used by the Claude Code
@@ -217,7 +218,9 @@ export async function runSessionHost(opts: SessionHostOptions): Promise<{ client
   });
   client.onDigest((d) => {
     // v4-26: the same preview a pi/omp observer sees (who spoke last, start and end of the reply).
-    const lines = d.threads.map((t) => `- ${t.status} ${t.summary.slice(0, 120)} (${t.replies} replies, ${t.declined} declined)${t.closedAt ? " closed" : ""}${t.lastReplier ? `\n    last from ${t.lastReplier}: ${t.lastReplyText ?? ""}${t.lastReplyTruncated ? (t.lastReplyLength ? ` (${t.lastReplyLength} chars; start and end shown)` : "…") : ""}` : ""}`);
+    const lines = d.threads.map((t) => digestThreadLine(t,
+      `cafe thread ${quoteShellArg(t.threadId)}${t.orderId ? ` --order ${quoteShellArg(t.orderId)}` : ""}`,
+    ));
     const text = `cafe channel #${d.channel} digest${d.partial ? " (partial: root offline)" : ""}: ${d.threads.length} changed Thread(s)${d.omitted ? `, ${d.omitted} more follow in the next digest` : ""}\n${lines.join("\n")}\nThis is an observation, not an Order. To act, call cafe_ask with a fresh question.`;
     if (!paused && !stopped) opts.send({ type: "digest", text });
   });

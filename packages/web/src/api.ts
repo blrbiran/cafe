@@ -1,4 +1,4 @@
-import type { AgentRecord, Attachment, ConnectorStatusRow, DaemonRecord, RoutingDecision, RoutingHint, ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
+import type { AgentRecord, Attachment, CancelResult, ConnectorStatusRow, DaemonRecord, RoutingDecision, RoutingHint, ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
 import { callerCredentialTransport } from "@cafe/protocol/urls";
 import type { JoinHint } from "./join.ts";
 import { authHeaders, authState, bootToken, tokenStore } from "./auth.ts";
@@ -260,7 +260,7 @@ export const api = {
     if (location.protocol !== "https:" && !["localhost", "127.0.0.1", "[::1]"].includes(location.hostname)) {
       throw new Error("Open Cafe over HTTPS to cancel this Order.");
     }
-    return call<{}>("POST", `/api/threads/${encodeURIComponent(threadId)}/orders/${encodeURIComponent(orderId)}/cancel`, undefined, undefined, orderOwnerKey());
+    return call<CancelResult>("POST", `/api/threads/${encodeURIComponent(threadId)}/orders/${encodeURIComponent(orderId)}/cancel`, undefined, undefined, orderOwnerKey());
   },
   kick: (agentId: string) => call<{}>("DELETE", `/api/agents/${encodeURIComponent(agentId)}`),
   agentStats: (since: number) => call<Record<string, AgentStats>>("GET", `/api/agents/stats?since=${since}`),

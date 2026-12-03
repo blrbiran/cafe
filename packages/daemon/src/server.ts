@@ -1108,7 +1108,7 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     const operatorKey = req.headers["x-cafe-operator-key"];
     const connectorKey = req.headers["x-cafe-connector-key"];
     if ([ownerKey, operatorKey, connectorKey].filter((key) => typeof key === "string").length > 1) throw new RpcError("bad_request", "send only one caller capability");
-    return send(res, 200, daemon.cancel(match[1]!, orderId, {
+    return send(res, 200, await daemon.cancel(match[1]!, orderId, {
       loopback,
       ownerKey: typeof ownerKey === "string" ? ownerKey : undefined,
       connectorKey: typeof connectorKey === "string" ? connectorKey : undefined,
