@@ -11,8 +11,9 @@ const FIELDS = ["duty", "dutyAliases", "mode", "dir", "agent", "bin", "observer"
  * #307: what a person wrote, compared as such. `gitTree` is computed from the disk when the file is
  * parsed (a worktree turning into its own git tree), not written, and member order is not a setting.
  */
-function comparable(spec: TeamSpec): TeamSpec {
-  return { ...spec, members: [...spec.members].map(({ gitTree: _derived, ...m }) => m as Member).sort((a, b) => a.name.localeCompare(b.name)) };
+function comparable(spec: TeamSpec, ignoreGitTree = false): TeamSpec {
+  const members = ignoreGitTree ? spec.members.map(({ gitTree: _derived, ...member }) => member) : [...spec.members];
+  return { ...spec, members: members.sort((a, b) => a.name.localeCompare(b.name)) };
 }
 
 const show = (value: unknown): string | undefined => {
@@ -63,6 +64,10 @@ export function rosterDrift(rosterDir: string, synced: TeamSpec): RosterDrift {
     if ((synced[field] ?? null) !== (file[field] ?? null)) team.push({ field, ...(synced[field] ? { running: synced[field] } : {}), ...(file[field] ? { file: file[field] } : {}) });
   }
   // #307: a difference that none of the named fields shows is still said, never an empty list.
-  if (!onlyInFile.length && !onlyRunning.length && !changed.length && !team.length) team.push({ field: "other settings" });
+  if (!onlyInFile.length && !onlyRunning.length && !changed.length && !team.length) {
+    // Raw gitTree changes are not drift, but any effective access change was recorded above.
+    if (sameJson(comparable(file, true), comparable(synced, true))) return { state: "matches", onlyInFile, onlyRunning, changed };
+    team.push({ field: "other settings" });
+  }
   return { state: "differs", onlyInFile, onlyRunning, changed, ...(team.length ? { team } : {}) };
 }

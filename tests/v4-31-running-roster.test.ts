@@ -209,6 +209,24 @@ describe("v4-31 drift (#301)", () => {
     expect(rosterDriftLines(drift)).toEqual(["other settings changed in the file"]);
   });
 
+  it("reports a permission change when a nested directory becomes a worktree (#307)", () => {
+    const { roster, write, make } = fixture();
+    const synced = write([
+      { name: "orch", duty: "orchestrator", mode: "tui", dir: "." },
+      { name: "dev2", dir: "dev2" },
+    ]);
+    const sup = make();
+    sup.commitRosterWriteScopes(roster, synced);
+    sup.startTeam(roster, synced);
+
+    writeFileSync(join(roster, "dev2", ".git"), "gitdir: fixture\n");
+    const next = TeamLaunchSpec.parse(readCafeFile(join(roster, ".cafe")).team);
+    expect(sup.planTeamSync(roster, next).restarted).toEqual(["dev2"]);
+    const drift = rosterDrift(roster, synced);
+    expect(drift.state).toBe("differs");
+    expect(drift.changed).toEqual([{ member: "dev2", fields: [{ field: "access", running: "read-only", file: "write" }] }]);
+  });
+
   it("says when the file is missing or cannot be read", () => {
     const { roster, write } = fixture();
     const synced = write(five);

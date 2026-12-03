@@ -1155,7 +1155,9 @@ export default function cafe(pi: ExtensionAPI) {
             display: true,
             details: { digest: d },
           },
-          { triggerTurn: false },
+          // OMP defaults to steering when streaming, even with triggerTurn: false. Queue the
+          // digest for the next actual turn so normal activity cannot extend an observer Order.
+          isOmp() ? { triggerTurn: false, deliverAs: "nextTurn" } : { triggerTurn: false },
         );
         // The queue stays capped at 64; add overflow first so visible failures are retained.
         for (const entry of [...(d.omittedFailures ?? []).slice().reverse(), ...d.threads]) {
