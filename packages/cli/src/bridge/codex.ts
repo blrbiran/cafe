@@ -205,6 +205,8 @@ export class CodexEngine implements Engine {
       let finalAnswer: string | undefined;
       let lastMessage = "";
       let done = false;
+      // Review r56: any notification for this thread means the turn began, even before turn/start answers.
+      let sawTurn = false;
       let interruptWanted = req.signal.aborted;
       const finish = (r: TurnResult & { rejected?: boolean }) => {
         if (done) return;
@@ -225,6 +227,7 @@ export class CodexEngine implements Engine {
       req.signal.addEventListener("abort", onAbort);
       const off = server.on((method, p) => {
         if (p.threadId !== tid) return;
+        if (method.startsWith("turn/") || method.startsWith("item/")) sawTurn = true;
         if (method === "item/completed" && p.item?.type === "agentMessage" && (!turnId || p.turnId === turnId)) {
           const text = String(p.item.text ?? "");
           if (p.item.phase === "final_answer") finalAnswer = text;
@@ -238,7 +241,7 @@ export class CodexEngine implements Engine {
         }
       });
       // v4-30: a turn the server accepted (turnId) may have run; before that, nothing did.
-      const offExit = server.onExit((why) => finish({ status: "failed", text: "", error: why, started: !!turnId }));
+      const offExit = server.onExit((why) => finish({ status: "failed", text: "", error: why, started: !!turnId || sawTurn }));
       server
         .request<{ turn: { id: string } }>("turn/start", { threadId: tid, input: [{ type: "text", text: resumed ? req.followup : req.prompt, text_elements: [] }] })
         .then((r) => {

@@ -91,10 +91,11 @@ describe("cafe session-host (an interactive session as a Barista)", () => {
     const { orders, c, socket } = await setup();
     const cases: Array<[Record<string, unknown>, (d: { reason: string; unavailable?: boolean } | undefined) => void]> = [
       [{ text: "CAFE_DECLINE: billing is not mine" }, (d) => expect(d).toMatchObject({ reason: "billing is not mine" })],
-      // v4-30: no /started was posted, so these say "not started"; a submit failure (error) is one.
-      [{ text: "half", aborted: true }, (d) => expect(d).toMatchObject({ unavailable: true, started: false })],
-      [{ error: "the session was stopped" }, (d) => { expect(d?.reason).toContain("the session was stopped"); expect(d).toMatchObject({ started: false }); }],
-      [{ text: "" }, (d) => expect(d).toMatchObject({ unavailable: true })],
+      // v4-30: an abort with partial text proves the turn ran even when /started was lost (review r56);
+      // a refused submit is reported by the mod as not started.
+      [{ text: "half", aborted: true }, (d) => expect(d).toMatchObject({ unavailable: true, started: true })],
+      [{ error: "the session was stopped", started: false }, (d) => { expect(d?.reason).toContain("the session was stopped"); expect(d).toMatchObject({ started: false }); }],
+      [{ text: "", started: true }, (d) => expect(d).toMatchObject({ unavailable: true, started: true })],
     ];
     for (const [i, [body, check]] of cases.entries()) {
       const t = await c.ask({ body: `q${i}`, to: "falcon" });

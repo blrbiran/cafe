@@ -46,7 +46,7 @@ async function submit($: EngineInterface, order: Current, text: string) {
   const r = await $.prompt.submit({ text }).catch((err: Error) => ({ drop: err.message }))
   if ('drop' in r && r.drop !== undefined && current?.orderId === order.orderId) {
     current = undefined
-    await post($, '/done', { orderId: order.orderId, error: r.drop })
+    await post($, '/done', { orderId: order.orderId, error: r.drop, started: false })
   }
 }
 
@@ -181,7 +181,7 @@ export const register: Register = on => {
       const order = current
       current = undefined
       const error = e.reason === 'error' || e.reason === 'refusal' ? e.reason : undefined
-      void post($, '/done', { orderId: order.orderId, text: e.answer, aborted: e.isAborted, error })
+      void post($, '/done', { orderId: order.orderId, text: e.answer, aborted: e.isAborted, error, started: true })
     }
     return next(e)
   })

@@ -1329,6 +1329,32 @@ describe("delegation continuation (#120/#197 rev.4)", () => {
     }
   }, 40_000);
 
+  // Review r56: a closed wait's limit must never fire later and replace a follow-up's entry.
+  it("a wait that already closed leaves a later follow-up in the Thread alone (r56 #289)", async () => {
+    const before = process.env.CAFE_ASK_WAIT_MS;
+    process.env.CAFE_ASK_WAIT_MS = "600";
+    try {
+      const { pi, root } = await setup();
+      let n = 0;
+      const worker = await barista(root.addr, identity("worker", { description: "works" }), async (h) => {
+        await h.ack();
+        n += 1;
+        if (n === 1) return h.decline("not mine");
+        await new Promise((r) => setTimeout(r, 1_200));
+        await h.reply("FOLLOWUP-ANSWER");
+      });
+      cleanup.push(() => worker.client.close());
+      const first = await pi.tools.get("cafe_ask").execute("w1", { body: "quick", to: "worker", wait: true });
+      expect(String(first.content[0].text)).not.toContain("stopped waiting");
+      const threadId = /threadId ([A-Z0-9]+)/.exec(String(first.content[0].text))![1]!;
+      await pi.tools.get("cafe_ask").execute("w2", { body: "then this", threadId });
+      await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-reply" && String(s.message.content).includes("FOLLOWUP-ANSWER")), 8_000);
+    } finally {
+      if (before === undefined) delete process.env.CAFE_ASK_WAIT_MS;
+      else process.env.CAFE_ASK_WAIT_MS = before;
+    }
+  }, 30_000);
+
   it("keeps collect mode when a blocking ask is handed back (r56 #289)", async () => {
     const before = process.env.CAFE_ASK_WAIT_MS;
     process.env.CAFE_ASK_WAIT_MS = "800";

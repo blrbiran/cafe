@@ -32,6 +32,11 @@ export interface DoneBody {
   text?: string;
   /** The turn was interrupted (Esc in the terminal, or our own cancel). */
   aborted?: boolean;
+  /**
+   * v4-30: the mod says whether the turn ran (`turn.complete` → true, a refused submit → false). An older
+   * mod omits it; then a separate `/started` POST, an abort or partial text proves it ran.
+   */
+  started?: boolean;
   /** The turn could not run or ended on an error (a refused submit, an API error). */
   error?: string;
 }
@@ -162,7 +167,10 @@ export async function runSessionHost(opts: SessionHostOptions): Promise<{ client
 
   const onDone = async (b: DoneBody) => {
     if (!current || current.h.order.orderId !== b.orderId) return;
-    const { h, cancelled, started } = current;
+    // Review r56: the fire-and-forget /started POST can be lost or lose the race with /done, so a turn
+    // that ran must not read "not started". The mod's own flag wins; an abort or text also proves it.
+    const started = typeof b.started === "boolean" ? b.started : current.started || b.aborted === true || !!b.text?.trim();
+    const { h, cancelled } = current;
     try {
       if (cancelled) return; // the asker already knows
       const text = (b.text ?? "").trim();

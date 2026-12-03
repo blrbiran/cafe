@@ -86,7 +86,7 @@ test('an Order becomes a turn of its own; the turn\'s final text goes back as th
   await settle()
   expect(host.posts).toEqual([
     { path: '/started', body: { orderId: 'O1' } },
-    { path: '/done', body: { orderId: 'O1', text: '9123', aborted: false } },
+    { path: '/done', body: { orderId: 'O1', text: '9123', aborted: false, started: true } },
   ])
   host.close()
 })

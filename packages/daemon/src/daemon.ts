@@ -58,6 +58,7 @@ import {
   type RoutingHint,
   ThreadEnvelope,
   type ThreadEventBody,
+  recordedAddresses,
   type ThreadMeta,
   type TeamRecord,
   type TeamSpec,
@@ -1514,7 +1515,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       const result = await this.orderResult(p.threadId, p.orderId);
       const declines = this.store.readOrderEvents(meta.file, p.orderId).flatMap(({ event }) =>
-        event.type === "order.declined" ? [{ agentId: event.agentId, ...(this.registry.get(event.agentId)?.address ? { address: this.registry.get(event.agentId)!.address } : {}), reason: event.reason, ...(event.unavailable ? { unavailable: true, ...(typeof event.started === "boolean" ? { started: event.started } : {}) } : {}) }] : []);
+        event.type === "order.declined" ? [{ agentId: event.agentId, ...this.declinerAddress(event.agentId, meta), reason: event.reason, ...(event.unavailable ? { unavailable: true, ...(typeof event.started === "boolean" ? { started: event.started } : {}) } : {}) }] : []);
       return { threadId: p.threadId, orderId: p.orderId, status: meta.orderId === p.orderId ? meta.status : "done", replies: result?.replies ?? [], reports: result?.reports ?? [], declines };
     });
     // v4-26 rev.3: a roster observer reads a Thread of its own roster channels. Identity fields are
@@ -1536,7 +1537,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (!order || order.threadId !== meta.threadId) throw hidden();
       const result = await this.orderResult(meta.threadId, orderId);
       const declines = this.store.readOrderEvents(meta.file, orderId).flatMap(({ event }) =>
-        event.type === "order.declined" ? [{ agentId: event.agentId, ...(this.registry.get(event.agentId)?.address ? { address: this.registry.get(event.agentId)!.address } : {}), reason: event.reason, ...(event.unavailable ? { unavailable: true, ...(typeof event.started === "boolean" ? { started: event.started } : {}) } : {}) }] : []);
+        event.type === "order.declined" ? [{ agentId: event.agentId, ...this.declinerAddress(event.agentId, meta), reason: event.reason, ...(event.unavailable ? { unavailable: true, ...(typeof event.started === "boolean" ? { started: event.started } : {}) } : {}) }] : []);
       const BODY = 8000;
       return {
         threadId: meta.threadId, orderId, summary: meta.summary,
@@ -3353,6 +3354,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (r.name === n || r.displayName === n || r.aliases.includes(n) || r.legacyAliases.includes(n))
         throw new RpcError("conflict", `agent name '${n}' is already used by ${r.address}`);
     }
+  }
+
+  /** r56: a decliner's address from the registry, else as the Thread recorded it (a removed member). */
+  private declinerAddress(agentId: string, meta: ThreadMeta): { address?: string } {
+    const address = this.registry.get(agentId)?.address ?? recordedAddresses(meta).get(agentId);
+    return address ? { address } : {};
   }
 
   private unregister(agentId: string): void {

@@ -735,6 +735,8 @@ export default function cafe(pi: ExtensionAPI) {
     if (env.event.type === "order.cancelled") {
       if (entry.timer) clearTimeout(entry.timer);
       entry.timer = undefined;
+      // Review r56: a handed-back Order's answer still in the coalescing window was promised; show it.
+      if (entry.handedBack && entry.pending?.length) sendReply(env.threadId, entry.orderId, entry.pending, false, entry.lastEvent ?? "order.replied");
       entry.pending = [];
       entry.interimOnly = undefined;
       asked.delete(env.threadId);
@@ -1538,6 +1540,7 @@ export default function cafe(pi: ExtensionAPI) {
       }
       const replies: string[] = [];
       let sawFinal = false;
+      let settled = false;
       let threadId = "";
       let orderId = "";
       const delegated = params.delegate && parentThreadId && parentOrderId ? { parentThreadId, parentOrderId } : undefined;
@@ -1545,6 +1548,7 @@ export default function cafe(pi: ExtensionAPI) {
       let limit: ReturnType<typeof setTimeout> | undefined;
       const closed = new Promise<string | undefined>((resolve, reject) => {
         const onAbort = () => {
+          settled = true;
           clearTimeout(limit);
           // #286/#120: stopping a delegated wait only stops waiting. The child is work handed to
           // someone else, not this question; its close still wakes this session once.
@@ -1563,6 +1567,7 @@ export default function cafe(pi: ExtensionAPI) {
           if (line) replies.push(clipForContext(line, CONTEXT_BUDGET.waitReply, resultPointer(env.threadId, env.orderId)));
           if (orderReplyView(env.event)?.final === true) sawFinal = true;
           if (env.event.type === "order.closed") {
+            settled = true;
             clearTimeout(limit);
             signal?.removeEventListener("abort", onAbort);
             asked.delete(env.threadId);
@@ -1571,23 +1576,30 @@ export default function cafe(pi: ExtensionAPI) {
         };
         threadId = res.threadId;
         orderId = res.orderId;
-        // Keyed on this Order: track() drops events of other Orders in the thread.
-        track(res.threadId, { orderId: res.orderId, onEvent });
+        // Review r56: armed before track(), which replays early events synchronously; a close among
+        // them must clear the limit, and `settled` keeps a late timer from touching a newer entry.
         limit = setTimeout(() => {
+          if (settled) return;
+          settled = true;
           signal?.removeEventListener("abort", onAbort);
           // Stop waiting, never cancel. The Order goes back on the ordinary path, exactly as if it had
           // been asked without wait (collect mode kept): later replies wake this session. A delegated
           // child's close still wakes through the delegation branch (which also clears this entry).
           const collect = params.collect === "all" ? { collected: new Map<string, string>() } : {};
-          if (delegated) {
-            const del = delegations.get(threadId);
+          const del = delegated ? delegations.get(threadId) : undefined;
+          if (del) {
             // Its final was already shown in this tool result: the close wake must not repeat it.
-            if (del && sawFinal) del.replyShown = true;
+            if (sawFinal) del.replyShown = true;
             track(threadId, { orderId, ...collect });
-          } else track(threadId, { orderId, ...collect, handedBack: true, ...(sawFinal ? { concluded: true } : {}) });
+          } else {
+            // A plain Order, or a delegated child whose binding was trimmed: no close wake of its own.
+            track(threadId, { orderId, ...collect, handedBack: true, ...(sawFinal ? { concluded: true } : {}) });
+          }
           resolve(undefined);
         }, askWaitMs());
         limit.unref?.();
+        // Keyed on this Order: track() drops events of other Orders in the thread.
+        track(res.threadId, { orderId: res.orderId, onEvent });
       });
       const status = await closed;
       const warnings = c.drainWarnings().map((w) => `warning: ${w}`);
