@@ -16,4 +16,6 @@ In a separate control, A was a real Cafe Order and B arrived after A started a b
 
 **Pi:** Pi 1.7.0 ran in an isolated profile, but its installed distribution did not provide `builtin:background-tasks`, and the exact third-party extension and version from `LONG-DONE` were unavailable locally. Obtain that dependency and repeat the probe with its actual tool result, actual completion hook, and the next Order in flight. Keep Pi correlation and the `LONG-DONE` acceptance open.
 
+**Round 61 follow-up:** [The OMP defer protocol proposal](v4-36-omp-defer-protocol.md) records the real-Order release spike, terminal Bash card evidence and the mixed-batch isolation blocker. The spike used an interim reply as a stand-in for the owner ACK, not a durable defer operation.
+
 **Next specification:** Start with OMP native async Bash, qualify job IDs by the owning runtime session, and specify how to obtain an individual job's result and keep it out of unrelated Orders, including mixed-job notification batches. Design durable declaration, release, completion and cancellation using the acknowledgement rules in [v4-33](v4-33-deferred-results.md). An Order that cannot register a verified correlation remains under the current wait-or-explain rule.

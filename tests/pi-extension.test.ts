@@ -309,7 +309,8 @@ describe("pi extension", () => {
     expect(types).not.toContain("order.replied");
   });
 
-  it("shows an observer digest without waking a model turn", async () => {
+  it("shows a Pi observer digest without waking a model turn", async () => {
+    process.env.CAFE_HOST_AGENT = "pi";
     writeFileSync(join(dir, ".cafe"), "name: demo\nteam:\n  members:\n    - { name: orch, duty: orchestrator }\n    - { name: widgets, observer: true }\n");
     process.env.CAFE_TEAM_DIR = dir;
     process.env.CAFE_TEAM_MEMBER = "widgets";
@@ -318,7 +319,7 @@ describe("pi extension", () => {
     cleanup.push(() => worker.client.close());
     await c.ask({ body: "status check", to: "worker", channel: "demo" });
     await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-digest"));
-    expect(pi.sent.find((s) => s.message.customType === "cafe-digest")?.options.triggerTurn).toBe(false);
+    expect(pi.sent.find((s) => s.message.customType === "cafe-digest")?.options).toEqual({ triggerTurn: false });
   });
 
   it("coalesces failed Orders while the observer is busy", async () => {
@@ -1075,6 +1076,27 @@ describe("pi extension startup failure", () => {
 });
 
 describe("pi extension under oh-my-pi", () => {
+  it("makes an ordinary digest available next turn without steering an active observer Order (#289)", async () => {
+    process.env.CAFE_HOST_AGENT = "omp";
+    writeFileSync(join(dir, ".cafe"), "name: demo\nteam:\n  members:\n    - { name: orch, duty: orchestrator }\n    - { name: widgets, observer: true }\n");
+    process.env.CAFE_TEAM_DIR = dir;
+    process.env.CAFE_TEAM_MEMBER = "widgets";
+    const { pi, c, root } = await setup(60_000);
+    const worker = await barista(root.addr, identity("worker", { channels: ["demo"] }));
+    cleanup.push(() => worker.client.close());
+    const watch = await c.ask({ body: "Give a snapshot", to: "widgets@root", channel: "demo" });
+    await waitFor(() => orders(pi).length === 1);
+    pi.setIdle(false);
+    await pi.fire("message_end", { type: "message_end", message: asCustom(orders(pi)[0]!) }, dir);
+    const task = await c.ask({ body: "Check parser", to: "worker", channel: "demo" });
+    expect((await untilClosed(c, task.threadId, task.orderId)).map(({ event }) => event)).toContainEqual(expect.objectContaining({ type: "order.replied", final: true }));
+    (root.daemon as any).emitDigests();
+    await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-digest" && s.message.content.includes(task.orderId)));
+    const digest = pi.sent.find((s) => s.message.customType === "cafe-digest" && s.message.content.includes(task.orderId));
+    expect(digest?.options).toEqual({ triggerTurn: false, deliverAs: "nextTurn" });
+    expect(pi.sent.filter((s) => s.options.triggerTurn)).toEqual(orders(pi));
+    expect(root.daemon.thread(watch.threadId)?.meta.status).toBe("working");
+  });
   it("ends a run on the agent_end that will not continue, and extends a string[] system prompt", async () => {
     process.env.CAFE_HOST_AGENT = "omp";
     const { pi, c, root } = await setup();
