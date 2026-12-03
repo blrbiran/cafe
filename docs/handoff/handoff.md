@@ -209,7 +209,7 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **The narration rule of v4-28 stays (round 55).** A one-line lead-in with a backtick is kept on purpose: re-scoring 44 real teamlab runs showed the backtick one-liners are decisions ("the Order says `tests/`, the repo uses `test/`"), not noise. Do not widen "narration" without new evidence.
 - **A decline carries `unavailable` into `meta.declines` (round 55).** The Web says "暂时接不了 / can't take it now" for it and "没能处理 · X 暂时接不了" when every decline is unavailable; "不归我管" is only for a topic decline. A target waiting at a dialog reads "X 在终端等人回答", and a task queued behind another dialog says it has not started and is handed back after ~2 min. A cancelled task reads "已取消 / Cancelled" everywhere.
 - **List views drop a result report of an earlier turn (round 55, #292).** `summaryMeta` and `--full` include `finalReport` only when `finalReport.orderId === meta.orderId`; the detail view keeps the stored field (with its orderId).
-- **A headless abort is cafe's dialog cap (round 55).** `finish(aborted)` declines with "stopped by cafe: the run kept opening dialogs …" on a non-TUI session and "stopped at the terminal …" on a TUI; never "the operator".
+- **A headless abort reads neutral (round 55, wording corrected round 56).** `finish(aborted)` declines with "the run was stopped before an answer was produced (headless session: cafe stops a run that keeps opening dialogs nobody can answer; see the member's log)" on a non-TUI session and "stopped at the terminal before an answer was produced" on a TUI. It never says who stopped it and never says "the operator".
 
 ## 5. Waiting on the user (start the next session here)
 
