@@ -1181,10 +1181,10 @@ export function rosterDriftLines(drift: RosterDrift): string[] {
   if (drift.state === "missing") return ["the .cafe file is missing"];
   if (drift.state === "unreadable") return [`the .cafe file cannot be read: ${drift.error ?? "unknown error"}`];
   const field = (f: { field: string; running?: string; file?: string }) =>
-    f.field === "description" ? "description changed in the file" : `${f.field} ${f.running ?? "(none)"} → ${f.file ?? "(none)"} in the file`;
+    f.field === "description" || (f.running === undefined && f.file === undefined) ? `${f.field} changed in the file` : `${f.field} ${f.running ?? "(none)"} → ${f.file ?? "(none)"} in the file`;
   const narrowing = (c: RosterDrift["changed"][number]) => c.fields.some((f) => f.field === "access" && f.file === "read-only") ? 0 : 1;
   return [
-    ...(drift.team ?? []).map((f) => `team ${field(f)}`),
+    ...(drift.team ?? []).map((f) => f.field === "other settings" ? "other settings changed in the file" : `team ${field(f)}`),
     ...drift.onlyRunning.map((name) => `${name}: running, not in the file (sync would stop it)`),
     ...[...drift.changed].sort((a, b) => narrowing(a) - narrowing(b)).map((c) => `${c.member}: ${c.fields.map(field).join("; ")}`),
     ...drift.onlyInFile.map((name) => `${name}: only in the file (sync adds it)`),

@@ -5,7 +5,15 @@ import { readCafeFile } from "@cafe/protocol/cafe-file";
 type Member = TeamSpec["members"][number];
 
 /** v4-31: the member fields a person can tell apart at a glance; a description is named, not quoted. */
-const FIELDS = ["duty", "mode", "dir", "agent", "bin", "observer", "channels", "tags", "scope"] as const;
+const FIELDS = ["duty", "dutyAliases", "mode", "dir", "agent", "bin", "observer", "channels", "tags", "scope"] as const;
+
+/**
+ * #307: what a person wrote, compared as such. `gitTree` is computed from the disk when the file is
+ * parsed (a worktree turning into its own git tree), not written, and member order is not a setting.
+ */
+function comparable(spec: TeamSpec): TeamSpec {
+  return { ...spec, members: [...spec.members].map(({ gitTree: _derived, ...m }) => m as Member).sort((a, b) => a.name.localeCompare(b.name)) };
+}
 
 const show = (value: unknown): string | undefined => {
   if (value === undefined || value === null) return undefined;
@@ -28,7 +36,7 @@ export function rosterDrift(rosterDir: string, synced: TeamSpec): RosterDrift {
       : { state: "unreadable", error: String((error as Error).message).slice(0, 300), onlyInFile: [], onlyRunning: [], changed: [] };
   }
   if (!file) return { state: "unreadable", error: "the .cafe file has no team block", onlyInFile: [], onlyRunning: [], changed: [] };
-  if (sameJson(file, synced)) return { state: "matches", onlyInFile: [], onlyRunning: [], changed: [] };
+  if (sameJson(comparable(file), comparable(synced))) return { state: "matches", onlyInFile: [], onlyRunning: [], changed: [] };
   const running = new Map(synced.members.map((m) => [m.name, m]));
   const onDisk = new Map(file.members.map((m) => [m.name, m]));
   const onlyInFile = file.members.filter((m) => !running.has(m.name)).map((m) => m.name);
@@ -54,5 +62,7 @@ export function rosterDrift(rosterDir: string, synced: TeamSpec): RosterDrift {
   for (const field of ["name", "channel", "agent"] as const) {
     if ((synced[field] ?? null) !== (file[field] ?? null)) team.push({ field, ...(synced[field] ? { running: synced[field] } : {}), ...(file[field] ? { file: file[field] } : {}) });
   }
+  // #307: a difference that none of the named fields shows is still said, never an empty list.
+  if (!onlyInFile.length && !onlyRunning.length && !changed.length && !team.length) team.push({ field: "other settings" });
   return { state: "differs", onlyInFile, onlyRunning, changed, ...(team.length ? { team } : {}) };
 }

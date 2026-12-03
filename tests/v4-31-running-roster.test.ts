@@ -196,6 +196,18 @@ describe("v4-31 drift (#301)", () => {
     expect(lines.find((l) => l.startsWith("mon:"))).toMatch(/access write → read-only in the file; .*bin \(none\) → omp in the file; description changed in the file/);
   });
 
+  it("ignores fields computed from disk and member order; never reports an empty difference (#307)", () => {
+    const { roster, write } = fixture();
+    const synced = write(five);
+    const withGitTree = { ...synced, members: synced.members.map((m, i) => (i === 1 ? { ...m, gitTree: true as const } : m)) };
+    expect(rosterDrift(roster, withGitTree).state).toBe("matches");
+    expect(rosterDrift(roster, { ...synced, members: [...synced.members].reverse() }).state).toBe("matches");
+    const odd = { ...synced, members: synced.members.map((m, i) => (i === 0 ? { ...m, collect: "all" as const } : m)) };
+    const drift = rosterDrift(roster, odd);
+    expect(drift.state).toBe("differs");
+    expect(rosterDriftLines(drift)).toEqual(["other settings changed in the file"]);
+  });
+
   it("says when the file is missing or cannot be read", () => {
     const { roster, write } = fixture();
     const synced = write(five);
