@@ -228,6 +228,7 @@ const zh = {
   ctxStarted: "开始",
   ctxLog: "投递过程",
   delegatedAlone: "本单未派活（自己完成）",
+  delegatedNoneYet: "目前还没派活",
   delegatedTo: (n: number) => `已派活给 ${n} 个子任务`,
 
   liveTitle: "实况",
@@ -805,6 +806,7 @@ const en: Dict = {
   ctxStarted: "Started",
   ctxLog: "Delivery log",
   delegatedAlone: "Finished alone (no delegation)",
+  delegatedNoneYet: "No sub-tasks so far",
   delegatedTo: (n: number) => `Delegated to ${n} linked task(s)`,
 
   liveTitle: "Live",

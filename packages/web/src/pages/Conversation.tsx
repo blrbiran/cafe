@@ -281,7 +281,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
             {/* #176: a front-door Order says whether the team actually delegated or finished alone. */}
             {meta.delegationTarget && (
               <div className="mt-1 text-muted">
-                {meta.delegationTarget === "delegated" ? t.delegatedTo(meta.delegatedChildren ?? 0) : t.delegatedAlone}
+                {meta.delegationTarget === "delegated" ? t.delegatedTo(meta.delegatedChildren ?? 0) : (meta.status === "routing" || meta.status === "delivering" || meta.status === "working") ? t.delegatedNoneYet : t.delegatedAlone}
               </div>
             )}
           </div>
