@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { startDaemon } from "./helpers.ts";
@@ -28,6 +31,44 @@ const orch = "{ name: orch, duty: orchestrator, dir: ., description: \"Front doo
 const monWrite = "{ name: mon, duty: monitor, dir: notes, observer: true, access: write, description: \"Records in notes.md\" }";
 const monRead = "{ name: mon, duty: monitor, dir: notes, observer: true, access: read-only, bin: omp, description: \"Watches.\" }";
 const dev2 = "{ name: dev2, duty: developer, mode: tui, dir: dev2 }";
+
+it("explains that an older daemon cannot preview a sync and never retries the write (#318)", async () => {
+  const home = mkdtempSync(join(tmpdir(), "cafe-sync-preview-"));
+  cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+  writeFileSync(join(home, ".cafe"), roster([orch, monWrite]));
+  mkdirSync(join(home, "notes"));
+
+  const posted: Array<{ method: string; url: string; body?: unknown }> = [];
+  const server = createServer(async (req, res) => {
+    res.setHeader("content-type", "application/json");
+    if (req.method === "GET" && req.url === "/api/health") {
+      return res.end(JSON.stringify({ ok: true, host: "older-host", version: "0.2.0", features: ["teams", "team-sessions"] }));
+    }
+    if (req.method === "GET" && req.url === "/api/team-rosters") return res.end("[]");
+    if (req.method !== "GET") {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const raw = Buffer.concat(chunks).toString();
+      posted.push({ method: req.method ?? "", url: req.url ?? "", ...(raw ? { body: JSON.parse(raw) } : {}) });
+      if (req.method === "POST" && req.url === "/api/baristas") {
+        res.statusCode = 400;
+        return res.end(JSON.stringify({ error: "bad_request", message: "unknown field(s): dryRun; cafe only starts its own agents (pi, omp, codex, claude)" }));
+      }
+    }
+    res.statusCode = 404;
+    res.end(JSON.stringify({ error: "not_found" }));
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  cleanup.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("expected a TCP address");
+
+  const result = await run(home, home, `127.0.0.1:${address.port}`, "team", "sync", "--dir", home, "--dry-run");
+  expect(result.status, result.stderr).toBe(1);
+  expect(result.stderr).toMatch(/older-host.*does not support.*sync preview/i);
+  expect(result.stderr).toMatch(/upgrade.*restart/i);
+  expect(posted).toEqual([{ method: "POST", url: "/api/baristas", body: expect.objectContaining({ sync: true, dryRun: true }) }]);
+}, 20_000);
 
 describe("v4-31 team status shows the running team (#301)", () => {
   it("lists the file's differences instead of merging them, and sync says what it stops", async () => {

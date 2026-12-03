@@ -2530,7 +2530,7 @@ team
   .option("--team-dir <dir>", "same as --dir (explicit roster)")
   .action(async (o) => {
     if (!o.dryRun) await ensureDaemon();
-    await requireTeamSessions();
+    const health = await requireTeamSessions();
     const rosterPath = o.teamDir ?? o.dir;
     let rosterDir = resolve(rosterPath ?? process.cwd());
     const safetyOnly = rosterPath === undefined;
@@ -2543,6 +2543,12 @@ team
       if (o.dryRun) {
         const plan = await api<{ stopped: string[]; restarted: string[]; started: string[]; staysStopped: string[] }>("/api/baristas", {
           method: "POST", body: JSON.stringify({ dir: rosterDir, members: spec.members.map((member) => member.name), sync: true, dryRun: true }),
+        }).catch((error: unknown) => {
+          // Older daemons reject unknown fields before applying the roster. Never retry without dryRun.
+          if (error instanceof Error && /^bad_request: unknown field\(s\): dryRun;/.test(error.message)) {
+            throw new Error(`${health.host} does not support team sync previews yet. Upgrade cafe on that Host and restart its daemon (cafe daemon restart).`);
+          }
+          throw error;
         });
         const lines = [
           ["would stop", plan.stopped], ["would restart", plan.restarted], ["would start", plan.started], ["stays stopped", plan.staysStopped],
