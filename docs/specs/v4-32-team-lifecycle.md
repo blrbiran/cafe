@@ -2,7 +2,9 @@
 
 Ledger: #311, #305, #306, #315, #318, #317, #307, #302 (doctor). Owner decisions 2026-12-03 (round 58).
 
-Status: **rev.2** (2026-12-03). rev.1 was reviewed independently ("request changes"); folded in: migration
+Status: **rev.3** (2026-12-03). The implementation review added startup gating, preservation of
+legacy pending intent, a removal fence across directories, a retryable handover response, and
+reconciliation of registration fields. rev.1 was reviewed independently ("request changes"); folded in: migration
 that starts nothing (#1), `held` written by every safety path (#2), a takeover claim that exists before
 the worker dies (#3), handover wait in the client for every runtime (#4), restore ordering and the
 attached-supervisor gate (#5), Orders ended by takeover specified (#6), TUI acceptance computed from the
@@ -101,8 +103,8 @@ doctor, `/api/team-rosters`.
 
 ### 2.3 Migration
 
-A state without `version: 2` is migrated on first read, before anything starts: every headless `spec`
-member with `restartWanted === true` goes to `held`; every other headless member whose record is missing
+A state without `version: 2` is migrated on first read, before anything starts: every headless member
+of `spec` or an interrupted `pendingSpec` with `restartWanted === true` goes to `held`; every other headless member whose record is missing
 or whose `wanted !== true` goes to `stopped`; `wanted`/`restartWanted` are dropped; the state is written
 back as version 2. Owner-approved: nothing that is stopped today starts after the upgrade. `doctor`'s
 `team roster` check names a matching roster's stopped members ("stopped: dev2 — `cafe team start dev2`
@@ -115,13 +117,15 @@ brings it back") so a member stuck by the old rule is visible.
   end the headless members' in-flight Orders (2.6), stop their workers (registered or still starting),
   wait for the process groups, and delete the sync records whose spec name+channel match (pins are
   released first, so match by spec, not by pin). If a group stays alive, keep the record and answer
-  `revocation_pending` (the CLI prints the waiting members); the reply otherwise says `stopped N worker(s)`.
+  `revocation_pending`; the reply otherwise says `stopped N worker(s)`. While removal drains, the same
+  team and channel cannot publish from a different directory.
 - **`team prune`** also deletes the sync records of a purged team.
-- **Daemon start** drops a sync record whose team has a tombstone, and whose directory no longer exists
-  or has no worker (only when `teams.json` loaded successfully). Before the legacy `baristas.json` loop:
-  the dropped directory's team entries are removed from it too (or the removed team comes back through
-  that path), and the dropped record is appended to `team-sync.dropped.json` (audit, one line logged).
-  A live team record with a missing directory is kept (it may be a mount that comes back).
+- **Daemon start** archives a sync record whose team has a tombstone. With an intact `teams.json`, it
+  also archives a record with neither a published team nor an owner pin, unless an interrupted sync
+  still needs recovery. A past prune could leave its record behind even while the old directory exists.
+  Before the legacy `baristas.json` restore loop, matching team entries are removed from that file as
+  well. The archived record is retained in `team-sync.dropped.json`. A published team with a missing
+  directory is kept (it may be a mount that comes back).
 - **`team prune`'s open-Thread check** is an indexed existence query (implemented, §5).
 
 ### 2.5 Stopping by name (#306)
@@ -144,18 +148,14 @@ brings it back") so a member stuck by the old rule is visible.
   separate: wrong directory → "open this member's terminal in <dir>"; older extension (no hash) → the
   existing "this terminal runs an older cafe extension" advice; file/synced mismatch → say that the
   running team differs from the file and `team sync` applies it.
-- **Claim first.** On an accepted takeover the daemon records an in-memory claim (rosterDir, member,
-  claimant, since) **before** stopping anything; a claim counts as terminal-held in `desiredMembers`, so a
-  sync, `team start` or backfill in the gap starts nothing. The daemon ends M's in-flight Orders (below),
-  stops M's worker (including one still in `waiting`/backoff or probing), waits for the **process group**
-  (not just the registry row) to be gone, then answers the registration with the retryable
-  `member_already_online` carrying a dedicated `handover: true` flag.
-- **The handover wait lives in `CafeClient.connect`**, not in pi: on `handover: true` the client waits
-  (bounded by grace plus a margin, e.g. 30 s) and retries once the group is gone; this covers pi, omp,
-  codex and claude terminals, which otherwise fail after their worker was killed. The pi status line
-  keeps "taking over <member> from its background process…" until it registers.
-- **Held while the terminal is registered**: sync/restore/start start nothing for M; a claim whose
-  claimant does not register within the window (30 s) expires and the member is backfilled.
+- **Claim first.** The daemon records a claim keyed by roster directory and member before stopping
+  anything. The claim prevents sync, start and handback from spawning a worker during takeover. The
+  daemon ends the worker's in-flight Orders, stops it (including one still starting or backing off),
+  and waits for the process group to exit before admitting the terminal. A failed stop attempt returns
+  `team_handover`; all runtimes using `CafeClient.connect` retry that transition for up to 30 seconds.
+- **Held while the terminal is registered.** A disconnected or abandoned claim starts its reconnect
+  window. A saved, non-authoritative hint gives an open terminal the same window after a daemon restart.
+  Failed initial handover cleanup checks again if the background group is still stopping.
 - **Hand back** when the terminal disconnects and stays gone for one reconnect window (15 s, above the
   client's 5 s loopback backoff), cancelled if it re-registers; nothing when the daemon is stopping. M
   returns headless with its roster access, through the restore path of 2.2.
@@ -164,7 +164,8 @@ brings it back") so a member stuck by the old rule is visible.
   them through the same path as an agent decline (assignment id, `clearActiveOrder`), so a later event
   from the worker is ignored and its durable queue row reads inactive. `unavailable: true`,
   `started: true` for acked Orders (owner decision, errs safe), omitted for unacked ones, reason "the
-  member was taken over at its terminal; ask again" / "the team was removed".
+  member was taken over at its terminal" / "the team was removed". The ack is a conservative marker:
+  callers should check for changes before retrying.
 - **The terminal is a different Agent**: it cannot report for the worker's closed delegated Orders; the
   playbook says so. `teamContextFor` and the playbook treat a held member as host-managed by a terminal,
   not headless. The member's committed write scope stays reserved while the terminal holds it; a
@@ -176,8 +177,9 @@ brings it back") so a member stuck by the old rule is visible.
 - **`team status`** / `/api/team-rosters` report `{ desired: string[], stopped: string[], held: string[],
   run: { <name>: "running" | "starting" | "stopped" | "held" | "terminal" | "failed" } }` plus the
   existing fields (`wanted` is replaced by `desired`; every reader moves with it). `team status --json`
-  keeps its `roster[]` shape and adds `run` per member. A start error is kept in memory (no worker
-  exists), shown as "should be running, not running — <error>", and never in `/api/teams` (it holds paths).
+  keeps its `roster[]` shape and adds `run` per member. Reconciliation reports launch errors in
+  `notStarted`, and the worker supervisor reports probe and process errors. The Web receives a run
+  state without error text or absolute paths.
   Plain words: "stopped by you — `cafe team start <m>` brings it back"; "in a terminal now — returns to
   the background when that terminal closes"; "held after a safety stop — `cafe team sync` brings it back";
   "should be running, not running — <reason>". TUI members: "offline — open its terminal" unchanged.
@@ -185,7 +187,8 @@ brings it back") so a member stuck by the old rule is visible.
 - **`team sync`**: help "apply the .cafe roster: start, restart and stop member processes so the running
   team matches the file (members you stopped stay stopped)". `--dry-run` asks the daemon for the plan
   (`POST /api/baristas` sync with `dryRun: true`): would stop / would restart (settings changed) / would
-  start / stays stopped (you stopped it) / cannot start: <reason>; **no side effect on either side**
+  start / stays stopped (you stopped it). Invalid paths and write-scope conflicts are errors in the
+  preview. **No side effect on either side**
   (no quarantine, no safety stop, no publish, no legacy retry; an old daemon's refusal is printed).
   The access notice lists only members that will run.
 - **Drift (#307, implemented)**: fields computed from disk are compared on neither side; if the specs
