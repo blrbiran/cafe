@@ -4,11 +4,11 @@
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/cafe.ts"
   },
   "pi": {
     "extensions": [
-      "./src/index.ts"
+      "./src/cafe.ts"
     ]
   },
   "dependencies": {

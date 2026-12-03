@@ -20,7 +20,7 @@ describe("pi extension settings", () => {
     const home = temp();
     mkdirSync(join(home, ".pi/agent"), { recursive: true });
     writeFileSync(join(home, ".pi/agent/settings.json"), JSON.stringify({ defaultModel: "x", extensions: ["/other/one.ts"] }));
-    const source = "/repo/packages/pi-extension/src/index.ts";
+    const source = "/repo/packages/pi-extension/src/cafe.ts";
 
     const first = installPiExtension(home, source);
     expect(first).toMatchObject({ changed: true, alreadyInstalled: false });

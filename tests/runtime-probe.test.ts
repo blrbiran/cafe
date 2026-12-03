@@ -13,7 +13,7 @@ const REAL_RUNTIME_DEADLINE_MS = 30_000;
 const root = mkdtempSync(join(tmpdir(), "cafe-runtime-probe-unit-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 const PROBE = new URL("../scripts/readonly-runtime-probe.mjs", import.meta.url).pathname;
-const SOURCE_EXTENSION = new URL("../packages/pi-extension/src/index.ts", import.meta.url).pathname;
+const SOURCE_EXTENSION = new URL("../packages/pi-extension/src/cafe.ts", import.meta.url).pathname;
 const BUNDLED_EXTENSION = new URL("../release/dist/pi-extension.js", import.meta.url).pathname;
 // #232: the cases below that run the person's installed pi/omp depend on the host (PATH order,
 // terminal shims that re-resolve `pi`, whichever version is installed), so the default suite stays

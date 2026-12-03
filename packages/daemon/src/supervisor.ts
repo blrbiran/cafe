@@ -501,7 +501,7 @@ export function defaultExtensionPath(): string {
   try {
     return fileURLToPath(import.meta.resolve("@cafe/pi-extension"));
   } catch {
-    return resolve(here, "../../pi-extension/src/index.ts");
+    return resolve(here, "../../pi-extension/src/cafe.ts");
   }
 }
 

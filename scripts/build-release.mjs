@@ -55,7 +55,7 @@ await build({
 
 await build({
   ...common,
-  entryPoints: [join(root, "packages/pi-extension/src/index.ts")],
+  entryPoints: [join(root, "packages/pi-extension/src/cafe.ts")],
   outfile: join(out, "dist/pi-extension.js"),
   // Provided by pi / oh-my-pi when they load the extension.
   external: [...optionalNative, "@earendil-works/*", "typebox"],
