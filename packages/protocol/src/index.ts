@@ -1187,7 +1187,7 @@ export function rosterDriftLines(drift: RosterDrift): string[] {
     ...(drift.team ?? []).map((f) => `team ${field(f)}`),
     ...drift.onlyRunning.map((name) => `${name}: running, not in the file (sync would stop it)`),
     ...[...drift.changed].sort((a, b) => narrowing(a) - narrowing(b)).map((c) => `${c.member}: ${c.fields.map(field).join("; ")}`),
-    ...drift.onlyInFile.map((name) => `${name}: only in the file (sync adds it; team start starts it)`),
+    ...drift.onlyInFile.map((name) => `${name}: only in the file (sync adds it)`),
   ];
 }
 

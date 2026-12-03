@@ -135,6 +135,26 @@ describe("v4-31 restore and sync keep the running team (#298)", () => {
     expect(result.notStarted).toBeUndefined();
   });
 
+  // Review r57: a finished stop intent (no pending spec) is cleared by restore; the other wanted
+  // members of that roster must still come back.
+  it("restores the other wanted members after an interrupted safety stop", async () => {
+    const { home, roster, write, make } = fixture();
+    const team = write(five);
+    const first = make();
+    first.commitRosterWriteScopes(roster, team);
+    first.startTeam(roster, team);
+    await first.shutdown();
+    const file = join(home, "team-sync.json");
+    const states = JSON.parse(readFileSync(file, "utf8"));
+    const state = states[roster];
+    state.members.dev2.wanted = false;
+    state.intent = { rosterRootId: state.rosterRootId, fromPath: roster, committedHash: state.committedHash, targetHash: "x", phase: "stopping", affectedGroups: [], staleTuiReservationIds: [] };
+    writeFileSync(file, JSON.stringify(states));
+    const second = make();
+    await second.restore(undefined, () => undefined);
+    expect(running(second)).toEqual(["mon"]);
+  });
+
   it("a removed team is not wanted any more", async () => {
     const { roster, write, make } = fixture();
     const team = write(five);
@@ -241,6 +261,24 @@ describe("v4-31 daemon API and team start", () => {
     }
     expect(ok.status, await ok.clone().text()).toBe(200);
     await waitFor(() => running(sup).includes("dev2"));
+  });
+
+  // Review r57: the first one-member start recorded only that member, so the next start read as drift.
+  it("starts members one at a time on a roster that was never synced", async () => {
+    const fx = fixture();
+    const d = await startDaemon("v431-single", { mode: "root" });
+    cleanup.push(d.stop);
+    fx.write(five);
+    const sup = fx.make();
+    d.daemon.supervisor = sup;
+    const start = (member: string) => fetch(`http://${d.addr}/api/baristas`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ dir: fx.roster, members: [member] }) });
+    const one = await start("mon");
+    expect(one.status, await one.clone().text()).toBe(200);
+    const two = await start("dev2");
+    expect(two.status, await two.clone().text()).toBe(200);
+    await waitFor(() => running(sup).length === 2);
+    expect(sup.syncedRosters()[0]).toMatchObject({ wanted: expect.arrayContaining(["mon", "dev2"]) });
+    expect(rosterDrift(fx.roster, sup.syncedRosters()[0]!.spec).state).toBe("matches");
   });
 
   it("removing the team clears what a restart would bring back", async () => {

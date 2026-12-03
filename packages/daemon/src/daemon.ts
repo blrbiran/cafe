@@ -1711,16 +1711,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** The live team view used by /api/teams and the Web. */
   teams() {
-    // v4-31 (#301): a local running team says how its .cafe file differs (no paths, no error text: the
-    // Web may be on another device; the local CLI reads /api/team-rosters for the details).
-    const synced = (() => { try { return this.supervisor?.syncedRosters?.() ?? []; } catch { return []; } })();
-    const rosterFile = (t: { host: string; team: string; channel: string }) => {
-      if (t.host !== this.host) return undefined;
-      const local = synced.find((r) => r.spec.name === t.team && r.spec.channel === t.channel);
-      if (!local) return undefined;
-      const { error: _error, ...drift } = rosterDrift(local.rosterDir, local.spec);
-      return drift;
-    };
     return this.liveRosters()
       .map((t) => {
         const agents = this.registry.all().filter((r) => r.host === t.host && r.team === t.team && r.teamChannel === t.channel);
@@ -1755,7 +1745,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           ...(threads.length ? { lastActivityAt: Math.max(...threads.map((m) => m.lastActivityAt ?? m.createdAt)) } : {}),
           // Whether this roster reaches the Root; `partial` is about Thread metrics only (v4-12 D8).
           rosterShared: this.isRoot || this.rootSupports("teams"),
-          ...((f) => (f ? { rosterFile: f } : {}))(rosterFile(t)),
         };
       });
   }
@@ -2872,6 +2861,22 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // v4-31: restarts restore the last sync; a removed team's members must not be wanted any more.
     if (host === this.host) this.supervisor?.unwantTeam(teamName, channel);
     return removed;
+  }
+
+  /**
+   * v4-31 (#301): `/api/teams` for the Web, with how each local running team's .cafe file differs.
+   * Computed per request (it reads files), not in teams(), which registrations and channel lists call.
+   * No error text (it names absolute paths); member dirs are roster-relative and already in the roster.
+   */
+  teamsWithRosterFiles() {
+    const synced = (() => { try { return this.supervisor?.syncedRosters?.() ?? []; } catch { return []; } })();
+    return this.teams().map((t) => {
+      if (t.host !== this.host) return t;
+      const local = synced.find((r) => r.spec.name === t.team && r.spec.channel === t.channel);
+      if (!local) return t;
+      const { error: _error, ...rosterFile } = rosterDrift(local.rosterDir, local.spec);
+      return { ...t, rosterFile };
+    });
   }
 
   /** v4-31: whether this Host's roster of that team and channel was removed (tombstoned). */
@@ -6281,7 +6286,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         // r57: keep the names of this turn's parties before the per-turn lists reset.
         if (!firstTurn) {
           const earlier = new Map((meta.earlierAddresses ?? []).map((e) => [e.agentId, e.address]));
-          for (const [agentId, address] of recordedAddresses(meta)) if (!earlier.has(agentId)) earlier.set(agentId, address);
+          // Refresh the position of a party seen again, so the bound evicts the least recent first.
+          for (const [agentId, address] of recordedAddresses({ ...meta, earlierAddresses: undefined })) { earlier.delete(agentId); earlier.set(agentId, address); }
           const kept = [...earlier].slice(-MAX_EARLIER_ADDRESSES).map(([agentId, address]) => ({ agentId, address }));
           if (kept.length) meta.earlierAddresses = kept;
         }

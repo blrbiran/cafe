@@ -4,7 +4,7 @@ import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, extname, join, resolve } from "node:path";
+import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Command, CommanderError } from "commander";
 import { afterCancelEventIds, isOrchestratorDuty, waitingText, memberAccess, onlineVersions, declineStartedNote, orderReplyView, recordedAddresses, renderTeamPlaybook, SUBTHREAD_REPLY_CHARS, subthreadReplyNote, type AgentRecord, type DaemonRecord, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
@@ -2182,6 +2182,16 @@ async function locateRoster(o: { dir?: string; teamDir?: string }, purpose: "rea
   };
   if (explicit) return fromFile(explicit);
   const found = discoverTeamRoster(process.cwd());
+  // v4-31 (review): a running team's root at or above here wins over a file further up, even when
+  // its own .cafe is missing or unreadable (that is exactly when the person needs to see it).
+  const here = (() => { try { return realpathSync(process.cwd()); } catch { return resolve(process.cwd()); } })();
+  const nearestRunning = synced
+    .map((r) => ({ r, root: (() => { try { return realpathSync(r.rosterDir); } catch { return resolve(r.rosterDir); } })() }))
+    .filter(({ root }) => here === root || here.startsWith(`${root}${sep}`))
+    .sort((a, b) => b.root.length - a.root.length)[0];
+  if (nearestRunning && (!found.rosterDir || nearestRunning.root.length > (() => { try { return realpathSync(found.rosterDir!); } catch { return resolve(found.rosterDir!); } })().length)) {
+    if (nearestRunning.r.file.state === "missing" || nearestRunning.r.file.state === "unreadable") return fromFile(nearestRunning.r.rosterDir);
+  }
   const root = found.rosterDir ? copyOfSyncedRoot({ rosterDir: found.rosterDir, team: found.team }, synced) : undefined;
   if (root) {
     const copy = join(found.rosterDir!, ".cafe");
@@ -2505,6 +2515,8 @@ team
       ];
       out(lines.join("\n"), result);
     } catch (error) {
+      // v4-31 (review): a refused copy is the person's choice to make, not a broken roster.
+      if (/looks like a copy of the team roster/.test((error as Error).message)) throw error;
       // Let the Daemon safety-stop workers/TUIs even when a local roster cannot be parsed.
       await api("/api/team-sync", { method: "POST", body: JSON.stringify({ rosterDir, ...(safetyOnly ? { discoverInvalidOwner: true } : {}) }) }).catch(() => undefined);
       throw error;
@@ -2545,7 +2557,7 @@ team
     const located = await locateRoster(o, "read");
     const { rosterDir } = located;
     const spec = located.running
-      ? { ...located.team, name: located.running.team, channel: located.running.channel, agent: located.running.agent, members: located.running.members } as typeof located.team
+      ? { name: located.running.team, channel: located.running.channel, ...(located.running.agent ? { agent: located.running.agent } : {}), members: located.running.members } as typeof located.team
       : located.team;
     const name = memberArg ?? process.env.CAFE_TEAM_MEMBER;
     const self = name ? spec.members.find((m) => m.name === name) : undefined;

@@ -595,10 +595,8 @@ export class Supervisor {
   ): Promise<{ reaped: number; skipped: string[]; notes: string[] }> {
     const result = { ...(await this.reapStale()), notes: [] as string[] };
     const states = this.syncStates();
-    const handled = new Set<string>();
     for (const [dir, state] of Object.entries(states)) {
       if (!state.intent || this.isRelocatedRoot(dir)) continue;
-      handled.add(dir);
       const remaining = state.intent.affectedGroups.filter((group) => probeGroup(group.pid) !== "gone");
       if (remaining.length) continue;
       const pendingSpec = state.pendingSpec;
@@ -679,7 +677,9 @@ export class Supervisor {
     // from team-sync.json; a file that differs is logged, not a reason to drop the team.
     const synced = this.syncStates();
     for (const [dir, state] of Object.entries(synced)) {
-      if (handled.has(dir) || state.intent || this.isRelocatedRoot(dir)) continue;
+      // An intent still set here did not finish (live groups, failed check): leave the roster fenced.
+      // A finished one was cleared above; starting its members again is a no-op for running ones.
+      if (state.intent || this.isRelocatedRoot(dir)) continue;
       const wanted = state.spec.members.filter((member) => member.mode !== "tui" && state.members[member.name]?.wanted);
       if (!wanted.length) continue;
       if (!existsSync(dir)) {
@@ -695,9 +695,14 @@ export class Supervisor {
       }
       try {
         this.commitRosterWriteScopes(dir, state.spec);
-        this.startTeam(dir, { ...state.spec, members: wanted }, false, state.spec.members);
       } catch (error) {
         result.skipped.push(`${dir}: ${String((error as Error).message)}`);
+        continue;
+      }
+      // One by one (review r57): a member that cannot start does not keep the others down.
+      for (const member of wanted) {
+        try { this.startTeam(dir, { ...state.spec, members: [member] }, false, state.spec.members); }
+        catch (error) { result.skipped.push(`${dir}#${member.name}: ${String((error as Error).message)}`); }
       }
     }
     return result;
@@ -902,10 +907,17 @@ export class Supervisor {
     })).digest("hex");
   }
 
-  private persistExplicitStarts(rosterDir: string, team: TeamSpec): void {
+  private persistExplicitStarts(rosterDir: string, team: TeamSpec, fullRoster?: TeamSpec["members"]): void {
     const states = this.syncStates();
     const prior = states[rosterDir];
     const merged = new Map((prior?.spec.members ?? []).map((member) => [member.name, member]));
+    // v4-31 (review): a person's start passes the whole roster it read; record all of it, so a start
+    // of one member does not leave a running team that looks different from the file. Only the
+    // started members become wanted.
+    if (fullRoster) {
+      merged.clear();
+      for (const member of fullRoster) merged.set(member.name, member);
+    }
     for (const member of team.members) merged.set(member.name, member);
     const members = { ...(prior?.members ?? {}) };
     for (const member of team.members) {
@@ -970,7 +982,7 @@ export class Supervisor {
         other.writeScope && writeScopesOverlap(target, other.writeScope));
       if (active) throw new Error(`${member.name} would overlap an existing write-enabled worker in ${active.writeScope!.path}`);
     }
-    if (persist) this.persistExplicitStarts(dir, team);
+    if (persist) this.persistExplicitStarts(dir, team, fullRoster);
     // Each worker keeps only its own member definition; save() unions them per roster. A partial
     // `team start` must never overwrite the set that a later restart restores (v4-11 review).
     for (const w of this.workers) {
@@ -1230,12 +1242,21 @@ export class Supervisor {
     this.commitRosterWriteScopes(dir, team);
     const wantedNow = this.syncStates()[dir]?.members ?? members;
     const restart = team.members.filter((member) => changedWanted.has(member.name) && wantedNow[member.name]?.wanted && members[member.name]?.wanted);
-    if (restart.length) this.startTeam(dir, { ...team, members: restart }, false, team.members);
+    // v4-31 (review): never throw past the commit; a member that cannot restart is reported.
+    const started: string[] = [];
+    const notStarted: Array<{ member: string; reason: string }> = [];
+    const restarted: string[] = [];
+    for (const member of restart) {
+      try {
+        this.startTeam(dir, { ...team, members: [member] }, false, team.members);
+        restarted.push(member.name);
+      } catch (error) {
+        notStarted.push({ member: member.name, reason: (error as Error).message });
+      }
+    }
     // v4-31 (#298): a wanted headless member with no worker (a restart that skipped it, a crash) is
     // started too, one by one, so one that cannot start never fails a committed sync. New members
     // and members a person stopped are not wanted and stay stopped.
-    const started: string[] = [];
-    const notStarted: Array<{ member: string; reason: string }> = [];
     for (const member of team.members) {
       if (member.mode === "tui" || blocked.has(member.name) || restart.some((r) => r.name === member.name)) continue;
       if (!wantedNow[member.name]?.wanted || !members[member.name]?.wanted) continue;
@@ -1254,7 +1275,6 @@ export class Supervisor {
     committedState.pendingSpec = undefined;
     committedStates[dir] = committedState;
     this.writeSyncStates(committedStates);
-    const restarted = restart.map((member) => member.name);
     return { committedHash, restarted, stopped: [...stopped], started, pending: [], ...(notStarted.length ? { notStarted } : {}) };
   }
 

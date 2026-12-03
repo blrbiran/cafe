@@ -1230,7 +1230,7 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     const publishPending = daemon.teamPublishPending(rosterDir);
     return send(res, 200, { published: !publishPending, publishPending, team: team.name, channel: team.channel, ignored, ...result });
   }
-  if (m === "GET" && path === "/api/teams") return send(res, 200, daemon.teams());
+  if (m === "GET" && path === "/api/teams") return send(res, 200, daemon.teamsWithRosterFiles());
   // v4-31 (#301/#302): this Host's running teams (the last sync) and how each .cafe file differs.
   // Loopback only: it names absolute directories and executables, and only the local CLI needs it.
   if (m === "GET" && path === "/api/team-rosters") {

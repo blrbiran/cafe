@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { startDaemon } from "./helpers.ts";
@@ -98,6 +98,25 @@ describe("v4-31 a worktree's copy of the roster (#302)", () => {
     // An explicit --dir is used as given.
     const explicit = await run(team, d.home, d.addr, "team", "status", "--dir", inside);
     expect(explicit.stderr).not.toContain("is a copy");
+  }, 60_000);
+});
+
+describe("v4-31 a running team whose .cafe file is gone", () => {
+  it("team status from its directory says the file is missing instead of finding another roster", async () => {
+    const d = await startDaemon("v431-missing", { mode: "root", noSupervisor: false });
+    cleanup.push(d.stop);
+    const outer = join(realpathSync(d.home), "outer");
+    const team = join(outer, "lab");
+    for (const sub of ["", "notes"]) mkdirSync(join(team, sub), { recursive: true });
+    writeFileSync(join(outer, ".cafe"), ["name: outer", "team:", "  channel: outer", "  members:", "    - { name: boss, duty: orchestrator, dir: . }", ""].join("\n"));
+    writeFileSync(join(team, ".cafe"), roster([orch, monWrite]));
+    expect((await run(team, d.home, d.addr, "team", "sync", "--dir", team)).status).toBe(0);
+    rmSync(join(team, ".cafe"));
+    const status = await run(team, d.home, d.addr, "team", "status");
+    expect(status.status, status.stderr).toBe(0);
+    expect(status.stdout).toContain("team lab");
+    expect(status.stdout).toContain("the running team's .cafe file is missing");
+    expect(status.stdout).not.toContain("team outer");
   }, 60_000);
 });
 

@@ -1197,6 +1197,31 @@ describe("delegation continuation (#120/#197 rev.4)", () => {
     expect(pi.sent.some((s) => s.message.customType === "cafe-reply" && String(s.message.content).includes("SLOW-CLOSE-RESULT"))).toBe(true);
   }, 30_000);
 
+  // r57 (review): after a delegated child closed, a plain follow-up on its Thread must wake as an
+  // ordinary ask (its reply), not be treated as the old child finishing again.
+  it("a follow-up on a closed delegated child's Thread wakes with its reply", async () => {
+    const { pi, c, root } = await setup();
+    const worker = await barista(root.addr, identity("worker", { description: "works" }), async (h) => {
+      await h.ack();
+      await h.reply(h.order.body.includes("again") ? "FOLLOW-UP-ANSWER" : "FIRST-ANSWER");
+    });
+    cleanup.push(() => worker.client.close());
+    await c.ask({ body: "build the feature", to: "widgets", deadlineMs: 60_000 });
+    await waitFor(() => orders(pi).length === 1);
+    const first = await pi.tools.get("cafe_ask").execute("d1", { body: "step one", to: "worker", delegate: true });
+    const child = /threadId ([A-Z0-9]+)/.exec(first.content[0].text)?.[1]!;
+    await runTurn(pi, "delegated, waiting");
+    await untilClosed(c, child);
+    await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-reply" && s.options?.triggerTurn === true), 5000);
+    const before = pi.sent.length;
+    await pi.tools.get("cafe_ask").execute("f1", { body: "ask again", threadId: child });
+    await waitFor(() => pi.sent.slice(before).some((s) => s.message.customType === "cafe-reply" && String(s.message.content).includes("FOLLOW-UP-ANSWER")), 5000);
+    await new Promise((r) => setTimeout(r, 600));
+    const later = pi.sent.slice(before).filter((s) => s.message.customType === "cafe-reply");
+    expect(later.filter((s) => s.options?.triggerTurn === true)).toHaveLength(1);
+    expect(later.some((s) => String(s.message.content).includes("Delegated child"))).toBe(false);
+  }, 30_000);
+
   // #286: the delegation branch used to consume the child's close before the waiter saw it, so
   // `delegate + wait` never returned although the child was done.
   it("returns a delegated wait with the child's answer and the parent IDs, without a second wake", async () => {
