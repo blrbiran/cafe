@@ -48,6 +48,8 @@ import {
   type AgentRecord,
   AgentStatus,
   WaitingFor,
+  isAbortableOrderPrompt,
+  type CancelWaiting,
   type Attachment,
   type EventActor,
   HostIdentity,
@@ -5514,7 +5516,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     cascaded?: Array<{ threadId: string; orderId: string }>;
     notInThisDaemon?: Array<{ threadId: string; orderId: string; host: string }>;
     partial?: boolean;
-    waiting?: Array<{ address: string; title?: string; since: number }>;
+    waiting?: CancelWaiting[];
   } {
     if (typeof threadId !== "string" || !threadId || typeof orderId !== "string" || !orderId) {
       throw new RpcError("bad_request", "threadId and orderId are required to cancel an Order");
@@ -5551,11 +5553,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     } else {
       throw new RpcError("not_order_owner", "only the requester or a local operator can cancel this Order");
     }
-    // v4-25: a target still waiting at a dialog stays stuck after the cancel; say so instead of
-    // implying it is free. Read from the Registry copy, so a remote target is covered too.
-    const waiting = [...t.targets.keys()].flatMap((id) => {
+    // This is a snapshot, not an acknowledgement that the host completed the abort.
+    const waiting = [...t.targets.keys()].flatMap((id): CancelWaiting[] => {
       const rec = this.registry.get(id);
-      return rec?.waitingFor && rec.status !== "offline" ? [{ address: rec.address, since: rec.waitingFor.since, ...(rec.waitingFor.title ? { title: rec.waitingFor.title } : {}) }] : [];
+      const prompt = rec?.waitingFor;
+      if (!rec || rec.status === "offline" || !prompt) return [];
+      return [{ address: rec.address, since: prompt.since, ...(prompt.title ? { title: prompt.title } : {}),
+        ...(isAbortableOrderPrompt(prompt, t.order.threadId, t.order.orderId) ? { omitTerminalActionHint: true } : {}) }];
     });
     this.emitEvent(t.order, { type: "order.cancelled", by: actor?.kind === "operator" ? "operator" : t.order.from.address }, { actor });
     this.close(t, "cancelled");

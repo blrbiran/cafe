@@ -1,5 +1,10 @@
 import { useSyncExternalStore } from "react";
 
+/** v4-25: "HH:MM" for when a dialog opened. */
+export function clockHM(at: number): string {
+  return new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+}
+
 let now = Date.now();
 const listeners = new Map<number, Set<() => void>>();
 const timers = new Map<number, ReturnType<typeof setInterval>>();

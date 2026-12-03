@@ -165,14 +165,17 @@ team:
 ```bash
 cafe team start            # 补齐缺的 headless 成员（默认是 headless pi）
 cafe team start dev1       # 只补一个（仍然发布完整名册）
-cafe team sync             # 只发布 .cafe 名册，不启动任何进程
+cafe team sync --dry-run   # 预览哪些托管成员会启动、重启或停止
+cafe team sync             # 应用 .cafe，按名册启动、重启或停止托管成员
 cafe team status           # 查看本地名册、在线成员、当前 Thread 和版本
 cafe team status <team>    # 在任意目录按名称查已发布的团队
 cafe team status --all     # 列出已发布的团队，包括没有成员在线的团队
 cafe team context <成员>   # 打印成员注册时收到的 playbook
 cafe team stop             # 停掉被托管的成员；你的 TUI 会话不受影响
-cafe team remove <team>    # 删除名册（有成员在线时拒绝）
+cafe team remove <team>    # 停掉托管成员并删除名册；请先关闭仍打开的团队终端
 ```
+
+`cafe team sync` 会在本机应用名册：符合条件的新成员或重新加入的 headless 成员会启动，之前由人用 `team stop` 停掉的成员保持停止。应用前用 `--dry-run` 查看变化；预览不改运行中的名册或进程。重启 Daemon 会恢复上次已应用的名册。
 
 Git 仓库中的 team `.cafe` 是运行时名册。把它加入 `.gitignore`，避免合并分支时恢复旧名册；`cafe init` 会提示命令，文件仍被跟踪时 `team start/sync` 也会警告。
 

@@ -50,11 +50,12 @@ missing headless members and never touches a session you started yourself.
 
 ```bash
 cafe team start [member…] --dir <roster dir> --dry-run   # plan; --force starts an unowned same-name member
-cafe team sync                                           # publish .cafe membership; start nothing
+cafe team sync --dry-run                                 # preview starts, restarts and stops without applying
+cafe team sync                                           # apply .cafe; keep members stopped by a person stopped
 cafe team status                                         # roster, online, current Thread, revision, warnings
 cafe team context <member>                               # the playbook that member receives
 cafe team stop [member…]                                 # only supervised members; TUI sessions stay
-cafe team remove <team>                                  # remove the roster (refuses while a member is online)
+cafe team remove <team>                                  # stop managed workers and remove the roster; close open TUIs first
 cafe ask --channel <name> "..."                          # post to a channel instead of your home channel
 cafe ask --collect all "..."                             # multicast: wait for every target or the deadline
 cafe ask --escalate --parent <orderId> --parent-thread <threadId> "..."  # ask the sender of the Order you are handling

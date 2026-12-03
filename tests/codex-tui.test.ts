@@ -305,7 +305,13 @@ describe("barista start reports a Barista that cannot start (#82)", () => {
     writeFileSync(bin, `#!${process.execPath}\n` + `const fs = require("node:fs");
 const tools = ["read","grep","find","ls","cafe_ask","cafe_agents","cafe_reply","cafe_decline","cafe_result"];
 if (process.argv.slice(2).includes("--version")) { console.log("1.6.0"); process.exit(0); }
-if (process.env.CAFE_PROBE_OUT) { fs.writeFileSync(process.env.CAFE_PROBE_OUT, JSON.stringify({ protocol: 1, agent: "pi", tools, all: tools })); process.stdin.resume(); setInterval(() => {}, 1000); }
+if (process.env.CAFE_PROBE_OUT) {
+  const out = process.env.CAFE_PROBE_OUT;
+  // The probe polls for the file. Publish it atomically, like the real extension.
+  fs.writeFileSync(out + ".tmp", JSON.stringify({ protocol: 1, agent: "pi", tools, all: tools }), { mode: 0o600 });
+  fs.renameSync(out + ".tmp", out);
+  process.stdin.resume(); setInterval(() => {}, 1000);
+}
 else { console.error("cafe: this worker cannot start here"); process.exit(1); }`);
     const { chmodSync } = await import("node:fs");
     chmodSync(bin, 0o755);

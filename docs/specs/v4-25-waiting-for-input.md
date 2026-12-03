@@ -118,7 +118,15 @@ approval before UI changes"). Everything else may ship first.
    - old clients without `waitingFor` are unchanged;
    - r52 (a) and (d) are unchanged.
 
-## 6. Cost
+## 6. Current acceptance for Pi and OMP (#293)
+
+Round 58 added waiting-state reporting for OMP's built-in `ask` in a TUI via tool start and end events. This is the known tool exception to the host-event rule in §4. In Pi, prompt events still establish waiting. For an untitled custom prompt, the extension can label it with the name of the single running tool when one is known.
+
+- **Headless Pi and OMP.** Trigger a blocking RPC dialog in an isolated member. The supervisor answers it as cancelled. Check that the same member processes a subsequent Order and that ordinary long Orders keep their existing deadline behavior.
+- **Abortable terminal interaction: OMP's built-in `ask` for the exact Order.** Wait for the prompt to appear in `cafe team status` and the digest. Cancel the Order and leave the keyboard alone. The Order closes as cancelled, the waiting state clears, and the member replies to a new Order within 60 seconds. In the snapshot before the host abort takes effect, keep the waiting observation but omit the manual-action instruction when the wait's kind is `ask` and its Thread and Order IDs both match. CLI and MCP read the daemon's optional `omitTerminalActionHint` flag; Web applies the same predicate to its live projection. This does not acknowledge that the runtime closed the prompt. An unbound ask or one belonging to another Order must not receive that exception, including when both Orders share a Thread. Check the hands-off recovery in the OMP retest.
+- **Pi third-party prompt that requires terminal input.** Cancel the Order while the prompt is open. The requester sees that the Order is cancelled, which member is still waiting and that someone must answer or close the prompt at that terminal. A new Order remains visibly queued while the prompt is open, or is declined as unavailable at the existing queue deadline. Close the prompt manually and confirm that the same member actually replies to a subsequent Order. An `idle` status alone is insufficient evidence of recovery.
+
+## 7. Cost
 
 - **Protocol:** one optional field each on `agent/status`, `AgentRecord`, `ChannelDigest` (`waiting`) and the
   cancel result.

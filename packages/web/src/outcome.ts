@@ -1,8 +1,17 @@
-import { recordedAddresses, type AgentRecord, type ThreadMeta } from "@cafe/protocol";
+import { isAbortableOrderPrompt, recordedAddresses, type AgentRecord, type ThreadMeta, type WaitingFor } from "@cafe/protocol";
+import { clockHM } from "./format.ts";
 import { memberLabel } from "./display.ts";
 import type { Dict } from "./i18n.ts";
 import { isActive, nameOf, type LiveTurn } from "./store.ts";
 import type { Tone } from "./ui/tone.ts";
+
+/** A detail response may lag a newer Order already visible in the conversation. */
+export function cancelledWaitingText(t: Dict, meta: Pick<ThreadMeta, "threadId" | "orderId" | "status">, latestOrderId: string | undefined, who: string, prompt: WaitingFor): string | undefined {
+  if (meta.status !== "cancelled" || (latestOrderId && latestOrderId !== meta.orderId)) return undefined;
+  return isAbortableOrderPrompt(prompt, meta.threadId, meta.orderId)
+    ? t.waitingWho(who, prompt.title, clockHM(prompt.since))
+    : t.waitingAfterCancel(who, prompt.title);
+}
 
 export type Bucket = "active" | "answered" | "unanswered" | "cancelled" | "notice" | "needs_report" | "expired" | "waiting_host";
 

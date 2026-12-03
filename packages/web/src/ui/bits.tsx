@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import type { AgentRecord } from "@cafe/protocol";
 import { useT } from "../i18n.ts";
+import { clockHM } from "../format.ts";
 import type { Tone } from "./tone.ts";
 export type { Tone } from "./tone.ts";
 
@@ -89,11 +90,6 @@ export function KindTag({ a }: { a?: Pick<AgentRecord, "agent"> }) {
   const t = useT();
   if (!a?.agent) return null;
   return <span className="kind-tag">{t.agentKind[a.agent] ?? a.agent}</span>;
-}
-
-/** v4-25: "HH:MM" for when a dialog opened. */
-export function clockHM(at: number): string {
-  return new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
 }
 
 /**

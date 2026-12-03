@@ -564,6 +564,18 @@ export const WaitingFor = z.object({
 });
 export type WaitingFor = z.infer<typeof WaitingFor>;
 
+/** OMP handles cancellation of its own built-in ask, not a prompt belonging to other work. */
+export function isAbortableOrderPrompt(waiting: Pick<WaitingFor, "kind" | "threadId" | "orderId">, threadId: string, orderId: string | undefined): boolean {
+  return !!orderId && waiting.kind === "ask" && waiting.threadId === threadId && waiting.orderId === orderId;
+}
+
+export type CancelWaiting = Pick<WaitingFor, "title" | "since"> & { address: string; omitTerminalActionHint?: true };
+
+export function cancelWaitingText(waiting: CancelWaiting): string {
+  const status = waitingText(waiting.address, waiting);
+  return waiting.omitTerminalActionHint ? status : `${status}; someone must answer or close it there before it takes new work`;
+}
+
 /** v4-25: one plain-language line for an Agent waiting at a dialog. */
 export function waitingText(name: string, w: Pick<WaitingFor, "title" | "since">): string {
   return `${name} is waiting for an answer in its terminal${w.title ? `: "${w.title}"` : ""} (since ${new Date(w.since).toLocaleTimeString()})`;

@@ -1184,7 +1184,14 @@ describe("delegation continuation (#120/#197 rev.4)", () => {
     // The final step reports through the explicit path (still no `current`).
     await untilClosed(c, childB);
     await waitFor(() => pi.sent.filter((s) => s.message.customType === "cafe-reply" && String(s.message.content).includes(`Delegated child ${childB}`)).length === 1);
-    const report = await pi.tools.get("cafe_reply").execute("r1", { finalResult: true, text: "feature complete: two steps done" });
+    const childOrderId = root.daemon.thread(childB)!.meta.orderId;
+    const replyTool = pi.tools.get("cafe_reply");
+    await expect(replyTool.execute("wrong-child", { finalResult: true, reportThreadId: childB, reportOrderId: childOrderId, text: "not a recipient" }))
+      .rejects.toThrow(/only a recipient of the original Order/);
+    await expect(replyTool.execute("missing-thread", { finalResult: true, reportOrderId: childOrderId, text: "missing the Thread ID" }))
+      .rejects.toThrow(/both original identifiers/);
+    expect(root.daemon.thread(parent.threadId)!.meta.finalReport).toBeUndefined();
+    const report = await replyTool.execute("r1", { finalResult: true, text: "feature complete: two steps done" });
     expect(String(report.content[0].text)).toContain("Report added");
     // The report projects `done` on the human parent Thread (no longer awaiting_report).
     await waitFor(async () => {
@@ -1806,6 +1813,40 @@ describe("a TUI member waiting at a dialog (v4-25)", () => {
     expect(waiting()).toBeUndefined();
   });
 
+  it("asks OMP to abort the exact cancelled prompt and then answers another Order", async () => {
+    process.env.CAFE_HOST_AGENT = "omp";
+    const { root, pi, c } = await setup();
+    pi.setMode("tui");
+    const waiting = () => root.daemon.registry.all().find((r) => r.name === "widgets")?.waitingFor;
+    const first = await c.ask({ body: "pick one", to: "widgets" });
+    await waitFor(() => orders(pi).length === 1);
+    pi.setIdle(false);
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    await pi.fire("message_end", { type: "message_end", message: asCustom(orders(pi)[0]!) }, dir);
+    const ask = { toolName: "ask", toolCallId: "cancelled-ask", args: { question: "Pick A or B" } };
+    await pi.fire("tool_execution_start", ask, dir);
+    await waitFor(() => waiting()?.orderId === first.orderId);
+    expect(await c.cancel(first.threadId, first.orderId)).toMatchObject({ waiting: [{ omitTerminalActionHint: true }] });
+    await waitFor(() => pi.aborts() === 1);
+    expect(pi.notices.at(-1)).toMatch(/was cancelled/);
+    expect(pi.notices.at(-1)).not.toMatch(/press Esc/);
+    expect(waiting()?.orderId).toBe(first.orderId);
+    // Drive the OMP end events; the fake host does not close a real prompt.
+    await pi.fire("tool_execution_end", ask, dir);
+    pi.setIdle(true);
+    await pi.fire("agent_end", { type: "agent_end", messages: [], willContinue: false }, dir);
+    expect(waiting()).toBeUndefined();
+    const second = await c.ask({ body: "next task", to: "widgets" });
+    await waitFor(() => orders(pi).length === 2);
+    const reply = assistant("NEXT-ANSWER");
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    await pi.fire("message_end", { type: "message_end", message: asCustom(orders(pi)[1]!) }, dir);
+    await pi.fire("message_end", { type: "message_end", message: reply }, dir);
+    await pi.fire("agent_end", { type: "agent_end", messages: [reply], willContinue: false }, dir);
+    expect((await untilClosed(c, second.threadId, second.orderId)).find((e) => e.event.type === "order.replied")?.event)
+      .toMatchObject({ text: "NEXT-ANSWER", final: true });
+  });
+
   it("a dialog in a headless (rpc) session costs no status traffic", async () => {
     const { root, pi } = await setup();
     await pi.fire("ui_prompt_start", { type: "ui_prompt_start", reason: "ui_prompt", kind: "confirm", title: "x" }, dir);
@@ -1835,6 +1876,38 @@ describe("a result that arrives after the Order closed (#304)", () => {
     const out = await pi.tools.get("cafe_reply").execute("l1", { finalResult: true, reportThreadId: res.threadId, reportOrderId: res.orderId, text: "LONG-DONE" });
     expect(String(out.content[0].text)).toMatch(/Report added/);
     expect(root.daemon.thread(res.threadId)!.meta.finalReport).toMatchObject({ orderId: res.orderId, text: "LONG-DONE" });
+  });
+
+  it("reports two earlier results in reverse order while another Order is active", async () => {
+    const { root, pi, c } = await setup();
+    const a = await answered(pi, c);
+    const b = await answered(pi, c, 2);
+    const next = await c.ask({ body: "job C", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 3);
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    await pi.fire("message_end", { type: "message_end", message: asCustom(orders(pi).at(-1)!) }, dir);
+    const report = (source: typeof a, text: string) => pi.tools.get("cafe_reply").execute("late-result", {
+      reportThreadId: source.threadId, reportOrderId: source.orderId, text,
+    });
+    for (const ids of [{ reportThreadId: "", reportOrderId: "" }, { reportOrderId: "" }, { reportThreadId: "" }]) {
+      await expect(pi.tools.get("cafe_reply").execute("empty-selector", { ...ids, text: "not an interim" }))
+        .rejects.toThrow(/both original identifiers/);
+    }
+    await report(b, "RESULT-B");
+    await report(a, "RESULT-A");
+    await report(a, "RESULT-A");
+    await pi.fire("message_end", { type: "message_end", message: assistant("RESULT-C") }, dir);
+    await pi.fire("agent_settled", { type: "agent_settled", aborted: false }, dir);
+    await untilClosed(c, next.threadId, next.orderId);
+    for (const [source, text] of [[a, "RESULT-A"], [b, "RESULT-B"]] as const) {
+      const reports = root.daemon.thread(source.threadId)!.events.filter((e) => e.event.type === "order.reported");
+      expect(reports).toEqual([expect.objectContaining({ orderId: source.orderId, event: expect.objectContaining({ text }) })]);
+    }
+    const cEvents = root.daemon.thread(next.threadId)!.events;
+    expect(cEvents.filter((e) => e.event.type === "order.reported")).toEqual([]);
+    expect(cEvents.filter((e) => e.event.type === "order.replied").map((e) => e.event)).toEqual([
+      expect.objectContaining({ final: true, text: "RESULT-C" }),
+    ]);
   });
 
   it("the same call is still refused for a cancelled Order (v4-29)", async () => {
