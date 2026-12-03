@@ -8,7 +8,7 @@ import { refreshStore, useStore } from "../store.ts";
 import { settingsLayout, type SettingsSectionId } from "../settingsSections.ts";
 import { Pill } from "./bits.tsx";
 
-const show = (v: unknown) => (v === undefined ? "(not set)" : typeof v === "string" ? v : JSON.stringify(v));
+const show = (v: unknown, notSet: string) => (v === undefined ? notSet : typeof v === "string" ? v : JSON.stringify(v));
 
 export function SettingsDrawer({ onClose, closing = false }: { onClose: () => void; closing?: boolean }) {
   const t = useT();
@@ -580,8 +580,8 @@ export function SettingsDrawer({ onClose, closing = false }: { onClose: () => vo
               {rt.pending.map((p) => (
                 <div key={p.key} className="flex flex-col gap-1">
                   <div className="flex flex-wrap items-baseline justify-between gap-2">
-                    <b className="mono text-fg-strong">{p.key}</b>
-                    <span className="mono text-muted">{t.settingsPendingValue(show(p.running), show(p.file))}</span>
+                    <b className="text-fg-strong">{t.settingsPendingFields[p.key] ?? p.key}</b>
+                    <span className="mono text-muted">{t.settingsPendingValue(show(p.running, t.settingsNotSet), show(p.file, t.settingsNotSet))}</span>
                   </div>
                   <div className="mono text-warn">{p.mode === "hot" ? t.settingsPendingHot : t.settingsPendingRestart}</div>
                 </div>
