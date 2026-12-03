@@ -21,6 +21,20 @@ describe("headless dialogs are answered as cancelled (#293)", () => {
     expect(notes).toEqual(["select:[A or B] Pick", "confirm:Go?", "input:Name", "editor:Edit"]);
   });
 
+  // #316: omp's `form` (ctx.ui.formDialog) blocks until answered too; so would any future dialog.
+  it("cancels omp's form and any unknown blocking request, and counts them toward the steer", () => {
+    const sent: Array<{ type: string; id?: string; cancelled?: boolean }> = [];
+    const notes: string[] = [];
+    const limits: string[] = [];
+    const c = new RpcDialogCanceller((l) => sent.push(JSON.parse(l)), (d) => notes.push(d.method), (action, n) => limits.push(`${action}:${n}`));
+    c.write(`${JSON.stringify({ type: "extension_ui_request", id: "f1", method: "form", html: "<form><input name='x' value='1'></form>" })}\n`);
+    c.write(`${JSON.stringify({ type: "extension_ui_request", id: "k1", method: "ask", questions: [] })}\n`);
+    c.write(`${JSON.stringify({ type: "extension_ui_request", id: "z1", method: "someFutureDialog" })}\n`);
+    expect(sent.filter((f) => f.type === "extension_ui_response")).toEqual(["f1", "k1", "z1"].map((id) => ({ type: "extension_ui_response", id, cancelled: true })));
+    expect(notes).toEqual(["form", "ask", "someFutureDialog"]);
+    expect(limits).toEqual(["steer:3"]);
+  });
+
   it("steers a model that keeps opening dialogs, then stops the run (r53)", () => {
     const sent: Array<{ type: string; message?: string }> = [];
     const limits: string[] = [];
@@ -48,6 +62,10 @@ describe("headless dialogs are answered as cancelled (#293)", () => {
     const { sent } = run([
       `${JSON.stringify({ type: "extension_ui_request", id: "n", method: "notify", message: "hi" })}\n`,
       `${JSON.stringify({ type: "extension_ui_request", id: "w", method: "setWidget", widgetKey: "x" })}\n`,
+      // #316: every fire-and-forget method of pi and omp, and omp's cancel of an earlier request.
+      ...["setStatus", "setTitle", "set_editor_text", "open_url", "cancel"].map((method) => `${JSON.stringify({ type: "extension_ui_request", id: `ff-${method}`, method, targetId: "f1" })}\n`),
+      // A request without an id cannot be answered.
+      `${JSON.stringify({ type: "extension_ui_request", method: "form", html: "<form></form>" })}\n`,
       `${JSON.stringify({ type: "tool_execution_end", text: "extension_ui_request select" })}\nnot json extension_ui_request\n`,
     ]);
     expect(sent).toEqual([]);
