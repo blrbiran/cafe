@@ -266,8 +266,13 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
   full run overlapped edits and other activity and had eight failures. All seven affected files passed
   together on fixed `main` (81/81), including both known `team-sessions` load-sensitive cases. No
   thresholds were edited. The v4-32 tests also verify removal before a worker registers, handover with
-  an acknowledged Order, migration, restart and dry run without process changes. A final full suite
-  followed by the release gate was started on the merged, fixed source tree.
+  an acknowledged Order, migration, restart and dry run without process changes. The final full suite
+  on fixed `main` (`npm test -- --maxWorkers=2`) returned **1533 passed, 2 skipped, 3 failed**:
+  `agent-state-restart` (busy Agent lacked `activeOrderId`), `e2e` (slow acked Order lost its reply),
+  and `team-sessions` (child work projected after disconnect; the known load-sensitive case).
+  Serial retest of those three files passed **48/48**. The first two failures were not reproduced on
+  the pre-round baseline; do not assume they are pre-existing. The separate `test:release` on `main`
+  passed. **Push held** because full-suite verification is not green; no external ledger edits.
 - **Live check.** Rebuilt Web and restarted the Root from the source entry on `main`; `team start`,
   `team status`, and `doctor` checked. Teamlab 4/4 online and the file matches. Doctor showed no
   failures; the personal Pi settings still point to the old extension entry, and an older terminal
