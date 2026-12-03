@@ -525,6 +525,33 @@ export default function cafe(pi: ExtensionAPI) {
   const awaitingReports = new Map<string, { threadId: string; closedAt: number; woke: boolean; seen: Set<string> }>();
   const AWAITING_REPORTS_MAX = 64;
   const AWAITING_REPORT_TTL_MS = 24 * 60 * 60 * 1000;
+  /**
+   * #304: the most recent Order this session answered, so a run that something else starts (a
+   * background task finishing) is told where a late result goes. Told once; cleared when a newer
+   * Order reaches the model.
+   */
+  let lastFinished: { threadId: string; orderId: string; from: string; at: number } | undefined;
+  const LATE_RESULT_TTL_MS = 6 * 60 * 60 * 1000;
+  const finishedOrder = (order: Order) => ({ threadId: order.threadId, orderId: order.orderId, from: order.from.address, at: Date.now() });
+  const rememberFinished = (done: NonNullable<typeof lastFinished>) => {
+    // A newer Order already reached the model while this reply was being sent: it is the latest.
+    if (!current?.seen || current.handle.order.orderId === done.orderId) lastFinished = done;
+  };
+  /** #304: the note for a run that no cafe message started, or undefined. */
+  function lateResultNote(event: unknown, ctx: ExtensionContext | undefined) {
+    const done = lastFinished;
+    if (!done || current || !client || Date.now() - done.at > LATE_RESULT_TTL_MS || cancelledSeen.has(done.orderId)) return undefined;
+    const e = event as { messageType?: string; message?: { customType?: string } };
+    // cafe's own wakes say what to do themselves; a prompt at a terminal is the person's own work.
+    if (e.message?.customType?.startsWith("cafe-") || (isTui(ctx) && e.messageType !== "custom")) return undefined;
+    lastFinished = undefined;
+    return {
+      customType: "cafe-late-result",
+      content: `☕ No cafe Order started this run. The last cafe Order you finished: thread ${done.threadId}, order ${done.orderId} (from ${done.from}). If this run brings a result that Order was still waiting for, send it to whoever asked with cafe_reply({ reportThreadId: "${done.threadId}", reportOrderId: "${done.orderId}", text }). Otherwise ignore this note.`,
+      display: true,
+      details: { threadId: done.threadId, orderId: done.orderId },
+    };
+  }
   const pruneAwaitingReports = () => {
     const cutoff = Date.now() - AWAITING_REPORT_TTL_MS;
     for (const [orderId, entry] of awaitingReports) if (entry.closedAt < cutoff) awaitingReports.delete(orderId);
@@ -992,6 +1019,7 @@ export default function cafe(pi: ExtensionAPI) {
     release(w);
     if (w.declined || await w.finalSubmission?.then(() => true, (error) => !finalReplyWasRejected(error))) return;
     const text = composeRunReply(w.texts, w.interims);
+    const done = finishedOrder(w.handle.order);
     if (!text) {
       // r55 (#293): nobody sits at a headless session, and cafe's own cancel never reaches this line
       // (it marks the Order declined). A headless run is aborted only by the supervisor's dialog cap.
@@ -1004,7 +1032,7 @@ export default function cafe(pi: ExtensionAPI) {
           : "no answer produced";
       // v4-30: finish() runs at the end of a run that processed this Order: it started.
       await persist(() => w.handle.decline(reason, { unavailable: true, started: true })).catch(() => {});
-    } else await persist(() => w.handle.reply(text, true)).catch(() => {});
+    } else await persist(() => w.handle.reply(text, true)).then(() => rememberFinished(done), () => {});
   }
 
   // ---------------------------------------------------------------------------
@@ -1186,6 +1214,7 @@ export default function cafe(pi: ExtensionAPI) {
     failedOrders.clear();
     // v4-25: a lost ui_prompt_end must not leave the next session "not idle" forever.
     dialog = undefined;
+    lastFinished = undefined;
     clearTimeout(dialogTimer);
     dialogTimer = undefined;
     waitingMembers.clear();
@@ -1225,6 +1254,7 @@ export default function cafe(pi: ExtensionAPI) {
     const m = event.message as { role?: string };
     if (isOrderMessage(m, w.handle.order.orderId)) {
       w.seen = true;
+      lastFinished = undefined; // #304: this Order is now the latest one
       // v4-29: the notes on this prompt reached the model; a withdrawn Order would have kept them.
       if (w.told) { const told = new Set(w.told); untold = untold.filter((c) => !told.has(c)); delete w.told; }
       // #257: the runtime proves the injection landed. Until now the queue row was acked-only and
@@ -1304,7 +1334,8 @@ export default function cafe(pi: ExtensionAPI) {
     pi.on("agent_settled", async (event, ctx) => onRunEnd(event.aborted, ctx));
   }
 
-  pi.on("before_agent_start", async (event) => {
+  pi.on("before_agent_start", async (event, ctx) => {
+    const message = lateResultNote(event, ctx ?? ctxRef);
     const rec = client?.record;
     const connectedLine = rec
       ? `You are connected to the cafe agent network as ${rec.address} (role: ${role}).`
@@ -1321,7 +1352,8 @@ export default function cafe(pi: ExtensionAPI) {
     // pi exposes named sections; oh-my-pi passes the prompt as a string[] to extend.
     const ev = event as unknown as { systemPromptOptions?: { sections: Record<string, string> }; systemPrompt?: string[] };
     if (ev.systemPromptOptions?.sections) ev.systemPromptOptions.sections.cafe = lines.join("\n");
-    else if (Array.isArray(ev.systemPrompt)) return { systemPrompt: [...ev.systemPrompt, lines.join("\n")] } as never;
+    else if (Array.isArray(ev.systemPrompt)) return { systemPrompt: [...ev.systemPrompt, lines.join("\n")], ...(message ? { message } : {}) } as never;
+    return message ? { message } : undefined;
   });
 
   // ---------------------------------------------------------------------------
@@ -1691,6 +1723,17 @@ export default function cafe(pi: ExtensionAPI) {
     },
   }));
 
+  /** An explicit result report to whoever asked a closed Order. */
+  async function reportResult(threadId: string, orderId: string, params: { text: string; attachments?: string[] }) {
+    if (params.attachments?.length) throw new Error("A result report requires both original identifiers and text only.");
+    // v4-29: the daemon accepts a report on a cancelled close; the person cancelled it, so refuse here.
+    const reportCancelled = cancelledSeen.get(orderId);
+    if (reportCancelled) throw cancelledError(reportCancelled);
+    await requireClient().report({ threadId, orderId, text: params.text });
+    settleWakes(orderId);
+    return text("Report added to the original conversation.");
+  }
+
   pi.registerTool(strictCafeTool({
     name: "cafe_reply",
     label: "cafe reply",
@@ -1723,6 +1766,9 @@ export default function cafe(pi: ExtensionAPI) {
             settleWakes(target.parentOrderId);
             return text("Report added to the original conversation.");
           }
+          // #304: ids of an ordinary Order this Agent answered: the same explicit report path as
+          // without finalResult (below), which refuses a cancelled Order.
+          if (params.reportThreadId && params.reportOrderId) return reportResult(params.reportThreadId, params.reportOrderId, params);
           const named = cancelledFor(params.orderId, params.threadId);
           if (named) throw cancelledError(named);
           throw new Error("No active Cafe Order to finalize, and no delegated task to report. To report to an earlier asker, pass reportThreadId and reportOrderId.");
@@ -1751,6 +1797,7 @@ export default function cafe(pi: ExtensionAPI) {
         w.finalSubmission = w.handle.reply(params.text, true);
         try {
           await w.finalSubmission;
+          rememberFinished(finishedOrder(w.handle.order));
         } catch (error) {
           if (finalReplyWasRejected(error)) {
             delete w.finalSubmission;
@@ -1775,13 +1822,8 @@ export default function cafe(pi: ExtensionAPI) {
         }
       }
       if (params.reportThreadId || params.reportOrderId) {
-        if (!params.reportThreadId || !params.reportOrderId || params.attachments?.length) throw new Error("A result report requires both original identifiers and text only.");
-        // v4-29: the daemon accepts a report on a cancelled close; the person cancelled it, so refuse here.
-        const reportCancelled = cancelledSeen.get(params.reportOrderId);
-        if (reportCancelled) throw cancelledError(reportCancelled);
-        await requireClient().report({ threadId: params.reportThreadId, orderId: params.reportOrderId, text: params.text });
-        settleWakes(params.reportOrderId);
-        return text("Report added to the original conversation.");
+        if (!params.reportThreadId || !params.reportOrderId) throw new Error("A result report requires both original identifiers and text only.");
+        return reportResult(params.reportThreadId, params.reportOrderId, params);
       }
       // #209: an explicit (threadId, orderId) targets another Order this agent holds.
       if (params.threadId || params.orderId) {

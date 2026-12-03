@@ -428,6 +428,9 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       // v4-28 (#297): on pi/omp the run's closing text is the reply; a short "done" alone hid the
       // evidence. codex/claude members reply with cafe_reply themselves, so the line is not theirs.
       ...(confined ? [] : ["- End your run with the complete answer, including the evidence; a short closing line alone loses it."]),
+      // #304: "I'll reply later" closed the Order as done and the result never arrived. Only pi/omp
+      // have the report tool for a result that comes after the close.
+      `- Never end your turn with a promise to reply later: when your answer depends on something that has not happened yet (a background task, CI, another agent), wait for it within this run, or say plainly that this run has no result yet.${confined ? "" : " If the result arrives after the Order closed, send it with cafe_reply({ reportThreadId, reportOrderId, text })."}`,
       "- Need a decision or a clarification? Escalate to the asker with escalate: true; do not ask the whole team.",
       // #293: a dialog tool waits on this session's terminal, where nobody may be (headless: never);
       // the Order then looks busy forever. The asker only sees what goes through cafe.
