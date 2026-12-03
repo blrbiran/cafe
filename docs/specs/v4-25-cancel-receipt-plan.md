@@ -24,8 +24,8 @@ Same Thread, different Order; an unbound prompt; exact Pi custom prompt; exact O
 
 **Interface:** `isAbortableOrderPrompt(waiting: Pick<WaitingFor, "kind" | "threadId" | "orderId">, threadId: string, orderId: string | undefined): boolean`; optional `omitTerminalActionHint?: true` in `CancelWaiting`. Shared `cancelWaitingText(entry: CancelWaiting): string` preserves existing manual text without the flag.
 
-- [ ] Add tests: daemon receipt retains all waits; only exact `ask` produces the flag. The Web selector rejects other or missing Order IDs for suppressing the action. CLI compatibility shows manual text for legacy receipts and omits it for flagged ones.
-- [ ] Run targeted tests and observe the missing flag/incorrect message.
-- [ ] Implement exact matching and consume it in the receipt and Web without changing queue semantics. Use the existing neutral `WaitLine` in Web for the exact `ask` while it is still visible.
-- [ ] Run affected tests, root and Web typecheck; verify the English and Chinese cancellation branches. A hands-off OMP terminal run and a Pi manual-close run remain distinct runtime acceptance checks.
-- [ ] Review diff and commit if verified.
+- [x] Add daemon tests for exact OMP ask, different Order, unbound ask and manual Pi prompt. Add CLI tests for flagged and legacy receipts, and both-language Web tests for exact match, manual prompts and a detail response that lags the latest rendered turn.
+- [x] Observe the missing flag in the daemon regression before implementation.
+- [x] Implement exact matching and consume it in the receipt and Web without changing queue semantics. The Web outcome helper uses the existing neutral translated waiting text for the exact `ask` and hides an old cancellation line if a newer turn is rendered.
+- [x] Run targeted tests and root and Web typechecks. The fake OMP host requests an abort, processes tool end, and replies to the next Order.
+- [ ] A hands-off OMP terminal run and a Pi manual-close run remain distinct runtime acceptance checks.

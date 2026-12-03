@@ -168,17 +168,21 @@ team:
 ```bash
 cafe team start            # start missing headless members (headless pi by default)
 cafe team start dev1       # only one member (the full roster is still published)
-cafe team sync             # publish .cafe membership without starting anything
+cafe team sync --dry-run   # preview which workers would start, restart or stop
+cafe team sync             # apply .cafe and start, restart or stop managed members
 cafe team status           # local roster, online members, current Thread, revision
 cafe team status <team>    # look up a published team from any directory
 cafe team status --all     # list published teams, including offline teams
 cafe team context <member> # print the playbook that member receives at registration
 cafe team stop             # stop supervised members; TUI sessions are untouched
-cafe team remove <team>    # remove the roster (refuses while a member is online)
+cafe team remove <team>    # stop managed workers and remove the roster; close open TUIs first
 ```
 
-`cafe team start` and `cafe team sync` publish the authoritative roster from
-its original directory on this Host. In a Git repository, add `.cafe` to
+`cafe team sync` applies the roster from its original directory on this Host. It
+starts eligible new or reintroduced headless members and preserves a person's
+`team stop`. Use `--dry-run` before applying a change; it does not change the
+running roster or its workers. A daemon restart restores the last applied roster.
+In a Git repository, add `.cafe` to
 `.gitignore` so branch merges do not restore an older roster; `cafe init` gives
 the command, and team start/sync warn while it is tracked. A member may launch from a separate
 worktree. Its registration updates presence while the published roster keeps

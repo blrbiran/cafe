@@ -18,8 +18,8 @@ Preserve ordinary final replies, legacy delegation reports and existing open/can
 
 **Files:** `packages/pi-extension/src/cafe.ts`, `tests/pi-extension.test.ts`.
 
-- [ ] Extend the delegation continuation fixture with a complete pair naming the worker's child Order, not the caller's parent. The reporter was not a recipient: expect refusal and no parent report. With only `reportOrderId`, expect both-ID validation and no report. The existing bare-final call still reports to the parent.
+- [x] Extend the delegation continuation fixture with a complete pair naming the worker's child Order, not the caller's parent. The reporter was not a recipient: expect refusal and no parent report. With only `reportOrderId`, expect both-ID validation and no report. The existing bare-final call still reports to the parent.
 - [x] Add a separate late-report fixture: while C is active submit B's and A's results using their explicit pairs without `finalResult`, repeat A's identical payload, and then finish C. Try empty report fields and assert refusal with no interim reply. Assert one report for each original Order and precisely C's normal answer in C.
 - [x] Run the fixtures before adjusting `cafe_reply`. The child report wrongly reaches the parent and the empty selector produces an interim reply on C.
 - [x] Resolve a complete pair directly and reject a lone order ID before consulting the delegation, in the branch that already handles closed Orders. Preserve the active `finalResult` branch; detect normal report mode by presence, including an empty field.
-- [ ] Verify both fixtures, typecheck and review the diff. Commit after verification.
+- [x] Verify both fixtures, typecheck, review and commit the change.
