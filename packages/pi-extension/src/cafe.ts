@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { compactHistoryText, declineStartedNote, DEFAULT_PORT, DIALOG_STEER_TEXT, describeRosterChange, digestThreadLine, orderReplyView, waitingText, type AgentRecord, type Attachment, type ChannelDigest, type Order, type ThreadEnvelope, type WaitingFor } from "@cafe/protocol";
+import { compactHistoryText, declineStartedNote, DEFAULT_PORT, DIALOG_STEER_TEXT, describeRosterChange, digestThreadLine, headlessDialogCancellationText, orderReplyView, waitingText, type AgentRecord, type Attachment, type ChannelDigest, type Order, type ThreadEnvelope, type WaitingFor } from "@cafe/protocol";
 import { loadAgentIdentity, loadTeamMember, managedAgentResumeStore, readCafeFile } from "@cafe/protocol/cafe-file";
 import { discoverRoster } from "./roster.ts";
 import { objectParams, paramKeys, strictTool, strictToolProblem } from "./params.ts";
@@ -1148,6 +1148,7 @@ export default function cafe(pi: ExtensionAPI) {
           `cafe_result({ threadId: ${JSON.stringify(t.threadId)}${t.orderId ? `, orderId: ${JSON.stringify(t.orderId)}` : ""} })`,
           t.lastReplier ? addrOf(t.lastReplier) : undefined,
         ));
+        lines.push(...(d.headlessDialogCancellations ?? []).map((w) => `- ${headlessDialogCancellationText(`${w.team}/${w.member}`, w.count)}`));
         pi.sendMessage(
           {
             customType: "cafe-digest",
@@ -1159,6 +1160,8 @@ export default function cafe(pi: ExtensionAPI) {
           // digest for the next actual turn so normal activity cannot extend an observer Order.
           isOmp() ? { triggerTurn: false, deliverAs: "nextTurn" } : { triggerTurn: false },
         );
+        // A notice-only digest has no actionable input, even if the wake queue has older entries.
+        if (d.headlessDialogCancellations?.length && !d.threads.length && !d.omittedFailures?.length && !d.waiting) return;
         // The queue stays capped at 64; add overflow first so visible failures are retained.
         for (const entry of [...(d.omittedFailures ?? []).slice().reverse(), ...d.threads]) {
           const { orderId } = entry;

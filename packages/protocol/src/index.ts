@@ -1316,6 +1316,16 @@ export function projectThreadTaskStatus(parent: ThreadMeta, children: ThreadMeta
   return latestAgentCreatedWork || earlierUnreportedWork ? "awaiting_report" : "done";
 }
 
+const HeadlessDialogCancellation = z.object({
+  team: z.string(), member: z.string(), at: z.number(), count: z.number().int().positive(), launchId: z.string(),
+});
+export type HeadlessDialogCancellation = z.infer<typeof HeadlessDialogCancellation>;
+
+/** This describes the supervisor's response, not the outcome of an Order. */
+export function headlessDialogCancellationText(who: string, count: number): string {
+  return `${who}: answered ${count} ${count === 1 ? "dialog" : "dialogs"} as cancelled; nobody can answer here`;
+}
+
 /** A channel digest for an observer (v4-11): one summary, not an Order. */
 export const ChannelDigest = z.object({
   /** `<host>:<seq>` (v4-13); a number is accepted for an older publisher. */
@@ -1369,6 +1379,7 @@ export const ChannelDigest = z.object({
    * digest is built. Independent of the Thread cursor (#261): a dialog is not Thread content.
    */
   waiting: z.array(WaitingFor.extend({ agentId: z.string(), address: z.string() })).optional(),
+  headlessDialogCancellations: z.array(HeadlessDialogCancellation).max(20).optional(),
 });
 export type ChannelDigest = z.infer<typeof ChannelDigest>;
 

@@ -5,7 +5,7 @@ import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep 
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { loadIdentity } from "@cafe/protocol/cafe-file";
-import { sameJson, TeamLaunchSpec, type MemberRunState, type TeamMember, type TeamSpec } from "@cafe/protocol";
+import { sameJson, TeamLaunchSpec, type HeadlessDialogCancellation, type MemberRunState, type TeamMember, type TeamSpec } from "@cafe/protocol";
 import { canonicalPathOrMissing, declaredMemberAccess, effectiveMemberAccess, validateMemberPath } from "./team-paths.ts";
 import { openWorkerLog, type RotatingLog } from "./proc/cappedLog.ts";
 import { WorkerLogFilter } from "./proc/logFilter.ts";
@@ -45,6 +45,7 @@ export interface Worker {
   writeScope?: WriteScope;
   rosterDir?: string;
   child?: ChildProcess;
+  dialogCancellations?: { at: number; count: number; launchId: string; pending?: number; team?: string; channel?: string };
   /** `ps lstart` of the guard (process-group leader), recorded for reaping after a crash. */
   startedAt?: string;
   restarts: number;
@@ -100,6 +101,8 @@ export interface WorkerInfo {
   log: string;
   /** The live log rotated at its cap at least once (#125); older lines are in `<log>.1`. */
   logRotated?: boolean;
+  /** Last observed response, and count for this process launch; not an Order outcome. */
+  dialogCancellations?: { at: number; count: number };
 }
 
 /** One live worker group as persisted in `baristas.runtime.json`. */
@@ -1682,7 +1685,25 @@ export class Supervisor {
       ...(w.probeAttempts && !w.failed ? { probeRetries: w.probeAttempts, probeRetryLimit: this.failAfter - 1 } : {}),
       log: w.logPath,
       ...(w.logRotated ? { logRotated: true as const } : {}),
+      ...(w.dialogCancellations ? { dialogCancellations: { at: w.dialogCancellations.at, count: w.dialogCancellations.count } } : {}),
     }));
+  }
+
+  private dialogNoticeSeq = 0;
+
+  /** Keep the latest new observation per live local worker; leave older unsent work at the front. */
+  takeDialogCancellations(channel: string): HeadlessDialogCancellation[] {
+    const pending = this.workers.flatMap((w) => {
+      const observation = w.dialogCancellations;
+      if (!observation?.team || observation.channel !== channel || observation.pending === undefined || !w.member ||
+        w.stopping || !w.child || w.child.exitCode !== null || w.child.signalCode !== null) return [];
+      const { team, at, count, launchId, pending: position } = observation;
+      return [{ notice: { team, member: w.member, at, count, launchId }, position, observation }];
+    });
+    return pending.sort((a, b) => a.position - b.position).slice(0, 20).map(({ notice, observation }) => {
+      delete observation.pending;
+      return notice;
+    });
   }
 
   /** Signal every worker group (SIGTERM, SIGKILL after the grace) and resolve once they are gone or the grace passed. */
@@ -1866,9 +1887,19 @@ export class Supervisor {
     child.stdout?.on("data", sink);
     // #293: nobody answers a dialog in a headless RPC worker; answer it as cancelled at once.
     if (args.includes("--mode") && args[args.indexOf("--mode") + 1] === "rpc") {
+      // Partial team starts can update w.spec without changing this child's registration.
+      const launchedTeam = w.spec.team?.spec;
       const dialogs = new RpcDialogCanceller(
         (line) => { try { child.stdin?.write(line); } catch { /* the worker is exiting */ } },
-        (d) => note(`answered a ${d.method} dialog as cancelled (no person at a headless worker)${d.title ? `: ${d.title}` : ""}`),
+        (d) => {
+          note(`answered a ${d.method} dialog as cancelled (no person at a headless worker)${d.title ? `: ${d.title}` : ""}`);
+          if (w.stopping || w.child !== child) return;
+          const previous = w.dialogCancellations;
+          w.dialogCancellations = {
+            at: Date.now(), count: (previous?.count ?? 0) + 1, launchId: previous?.launchId ?? randomUUID(),
+            pending: previous?.pending ?? ++this.dialogNoticeSeq, team: launchedTeam?.name, channel: launchedTeam?.channel,
+          };
+        },
         (action, n) => note(action === "abort"
           ? `stopped the run: it opened ${n} dialogs in a row that nobody can answer here`
           : `told the model to stop opening dialogs (${n} answered as cancelled)`),
@@ -1911,6 +1942,7 @@ export class Supervisor {
         log?.close();
       }, EXIT_DRAIN_MS + 100).unref?.();
       w.child = undefined;
+      delete w.dialogCancellations;
       w.startedAt = undefined;
       this.saveRuntime();
       if (w.stopping) return;

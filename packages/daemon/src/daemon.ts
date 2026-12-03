@@ -2151,7 +2151,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const waitingChanged = waitingSig !== (this.digestWaitingSig.get(channel) ?? "[]");
       this.digestWaitingSig.set(channel, waitingSig);
       // A shrinking set is news too (a dialog was answered): it stops a pending observer wake.
-      if (!changed.length && !waitingChanged) continue;
+      // Do not consume a local notice just because an offline observer is still in the registry.
+      const channelObservers = observers.filter((r) => channelsOf(r).includes(channel));
+      const reachable = channelObservers.filter((r) => {
+        const peer = r.host === this.host ? this.agents.get(r.agentId) : this.children.get(r.host);
+        return r.status !== "offline" && peer && !peer.isClosed;
+      });
+      const headlessDialogCancellations = reachable.length ? this.supervisor?.takeDialogCancellations?.(channel) ?? [] : [];
+      if (!changed.length && !waitingChanged && !headlessDialogCancellations.length) continue;
       const visible = changed.slice(0, 20);
       const omitted = changed.slice(20);
       const overflow = omitted.length > 0;
@@ -2198,9 +2205,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
             : [],
         ),
         ...(this.isRoot ? {} : { partial: true }),
-        ...(waiting.length || waitingChanged ? { waiting } : {}),
+        // A cancellation-only digest must not turn an unchanged wait into a new actionable alert.
+        ...((waitingChanged || (changed.length && waiting.length)) ? { waiting } : {}),
+        ...(headlessDialogCancellations.length ? { headlessDialogCancellations } : {}),
       };
-      for (const rec of observers) if (channelsOf(rec).includes(channel)) this.notifyAgent(rec.agentId, Methods.channelDigest, { digest });
+      for (const rec of channelObservers) this.notifyAgent(rec.agentId, Methods.channelDigest, { digest });
       if (!visible.length) continue;
       // A channel cursor is global (one digest per channel per interval); persisting it is what
       // stops a restart from replaying stored activity to a new observer (v4-11 review).
