@@ -164,7 +164,7 @@ describe("v4-31 restore and sync keep the running team (#298)", () => {
     first.startTeam(roster, team);
     await first.shutdown();
     const second = make();
-    await second.restore(undefined, undefined, (spec) => spec.name === "lab");
+    await second.restore(undefined, undefined, (_dir, spec) => spec.name === "lab");
     expect(running(second)).toEqual([]);
     expect(second.syncedRosters()).toEqual([]);
   });

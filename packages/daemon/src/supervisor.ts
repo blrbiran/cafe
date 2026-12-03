@@ -5,7 +5,7 @@ import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep 
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { loadIdentity } from "@cafe/protocol/cafe-file";
-import { TeamLaunchSpec, type MemberRunState, type TeamMember, type TeamSpec } from "@cafe/protocol";
+import { sameJson, TeamLaunchSpec, type MemberRunState, type TeamMember, type TeamSpec } from "@cafe/protocol";
 import { canonicalPathOrMissing, declaredMemberAccess, effectiveMemberAccess, validateMemberPath } from "./team-paths.ts";
 import { openWorkerLog, type RotatingLog } from "./proc/cappedLog.ts";
 import { WorkerLogFilter } from "./proc/logFilter.ts";
@@ -599,12 +599,12 @@ export class Supervisor {
   async restore(
     validateRoster?: (rosterDir: string, team: TeamSpec) => void,
     validateRestore?: (rosterDir: string, team: TeamSpec) => string | undefined,
-    skipRemoved?: (team: TeamSpec) => boolean,
+    skipRemoved?: (dir: string, team: TeamSpec) => boolean,
   ): Promise<{ reaped: number; skipped: string[]; notes: string[] }> {
     const result = { ...(await this.reapStale()), notes: [] as string[] };
-    for (const { spec } of this.syncedRosters()) {
-      if (!spec.name || !skipRemoved?.(spec)) continue;
-      for (const dir of this.dropTeamRecords(spec.name, spec.channel)) result.notes.push(`${dir}: archived the removed team ${spec.name}`);
+    for (const { rosterDir, spec } of this.syncedRosters()) {
+      if (!spec.name || !skipRemoved?.(rosterDir, spec)) continue;
+      for (const dir of this.dropTeamRecords(spec.name, spec.channel, rosterDir)) result.notes.push(`${dir}: archived the inactive team ${spec.name}`);
     }
     const states = this.syncStates();
     for (const [dir, state] of Object.entries(states)) {
@@ -633,25 +633,23 @@ export class Supervisor {
           current.pendingSpec = undefined;
           latest[dir] = current;
           this.writeSyncStates(latest);
-          states[dir] = current;
         } catch (error) {
           result.skipped.push(`${dir}: commit recovery failed: ${(error as Error).message}`);
-          states[dir] = this.syncStates()[dir] ?? state;
         }
       } else if (pendingSpec) {
         const outcome = await this.syncTeam(dir, pendingSpec, () => validateRoster?.(dir, pendingSpec)).catch(() => undefined);
         if (!outcome || outcome.pending.length) result.skipped.push(`${dir}: team reconciliation still stopping`);
-        states[dir] = this.syncStates()[dir] ?? state;
       } else {
         // v4-32: a recovered safety stop stays held until a committed sync (it was never a person's stop).
         state.held = [...new Set([...(state.held ?? []), ...state.intent.affectedGroups.map((group) => group.member)])];
         state.intent = undefined;
         state.pendingSpec = undefined;
-        states[dir] = state;
-        this.writeSyncStates(states);
+        const latest = this.syncStates();
+        latest[dir] = state;
+        this.writeSyncStates(latest);
       }
     }
-    this.writeSyncStates(states);
+    if (Object.keys(states).length) this.writeSyncStates(this.syncStates());
     if (this.relocationState.pending) {
       const pending = this.relocationState.pending;
       const live = pending.affectedGroups.filter((group) => probeGroup(group.pid) !== "gone");
@@ -672,7 +670,7 @@ export class Supervisor {
         const savedStates = this.syncStates();
         const fenced = new Set(Object.values(savedStates).filter((state) => state.intent).map((state) => state.rosterDir));
         for (const spec of JSON.parse(readFileSync(this.file, "utf8")) as BaristaSpec[]) {
-          if (spec.team && (skipRemoved?.(spec.team.spec) || fenced.has(spec.team.rosterDir))) continue;
+          if (spec.team && (skipRemoved?.(spec.team.rosterDir, spec.team.spec) || fenced.has(spec.team.rosterDir))) continue;
           // v4-31: a synced roster is restored from team-sync.json below, whatever this file says (#298).
           if (spec.team && savedStates[spec.team.rosterDir]) continue;
           if (spec.team && this.isRelocatedRoot(resolve(spec.team.rosterDir))) continue;
@@ -693,7 +691,7 @@ export class Supervisor {
     for (const [dir, state] of Object.entries(synced)) {
       // An intent still set here did not finish (live groups, failed check): leave the roster fenced.
       // A finished one was cleared above; starting its members again is a no-op for running ones.
-      if (state.intent || this.isRelocatedRoot(dir) || skipRemoved?.(state.spec)) continue;
+      if (state.intent || this.isRelocatedRoot(dir) || skipRemoved?.(dir, state.spec)) continue;
       const desired = new Set(this.desiredMembers(state, dir));
       const wanted = state.spec.members.filter((member) => desired.has(member.name));
       if (!wanted.length) continue;
@@ -753,9 +751,9 @@ export class Supervisor {
   }
 
   /** Retire confirmed removed records while preserving their old state for diagnosis. */
-  dropTeamRecords(team: string, channel?: string): string[] {
+  dropTeamRecords(team: string, channel?: string, onlyDir?: string): string[] {
     const states = this.syncStates();
-    const dropped = Object.entries(states).filter(([dir, state]) => state.spec.name === team &&
+    const dropped = Object.entries(states).filter(([dir, state]) => (!onlyDir || dir === onlyDir) && state.spec.name === team &&
       (channel === undefined || state.spec.channel === channel) && !this.workers.some((worker) => worker.rosterDir === dir) && !this.hasRetiringTeamGroup(dir));
     if (!dropped.length) return [];
     const archive = join(this.home, "team-sync.dropped.json");
@@ -960,7 +958,9 @@ export class Supervisor {
     if (state.version === 2) return state;
     const stopped = new Set(state.stopped ?? []);
     const held = new Set(state.held ?? []);
-    for (const member of state.spec?.members ?? []) {
+    // An interrupted legacy sync did not opt new members into automatic starts.
+    const membersToMigrate = [...(state.spec?.members ?? []), ...(state.pendingSpec?.members ?? [])];
+    for (const member of membersToMigrate) {
       if (member.mode === "tui") continue;
       const rec = state.members?.[member.name] as { launchHash: string; wanted?: boolean; restartWanted?: boolean } | undefined;
       if (rec?.restartWanted) held.add(member.name);
@@ -1005,6 +1005,14 @@ export class Supervisor {
 
   private writeSyncStates(states: Record<string, TeamSyncState>): void {
     writeAtomic(this.teamSyncFile, JSON.stringify(states, null, 2), true);
+  }
+
+  private registrationChanged(before: TeamSpec, old: TeamMember, after: TeamSpec, next: TeamMember): boolean {
+    const fields = (team: TeamSpec, member: TeamMember) => ({
+      team: team.name, channel: team.channel, description: member.description, duty: member.duty,
+      tags: member.tags, scope: member.scope, observer: !!member.observer, channels: member.channels ?? [team.channel],
+    });
+    return !sameJson(fields(before, old), fields(after, next));
   }
 
   private launchHash(team: TeamSpec, member: TeamMember, canonicalDir: string): string {
@@ -1081,13 +1089,16 @@ export class Supervisor {
     const terminal = this.terminalHolds.get(dir);
     if (terminal) team = { ...team, members: team.members.filter((member) => !terminal.has(member.name)) };
     const rosterTag = createHash("sha256").update(dir).digest("hex").slice(0, 8);
+    for (const member of team.members) {
+      if (member.mode !== "tui" && this.hasRetiringTeamGroup(dir, member.name)) throw new Error(`${member.name} has a worker still stopping`);
+    }
     const validatedPaths = new Map(team.members.map((member) => [member.name, validateMemberPath(this.home, dir, member.name, member.dir).realPath]));
     for (const member of team.members) {
       const running = this.workers.find((worker) => worker.rosterDir === dir && worker.member === member.name && !worker.failed);
       if (!running) continue;
       const previousTeam = running.spec.team?.spec;
       const previousMember = previousTeam?.members.find((entry) => entry.name === member.name);
-      if (previousTeam && previousMember && this.launchHash(previousTeam, previousMember, running.cwd ?? dir) !== this.launchHash(team, member, validatedPaths.get(member.name)!)) {
+      if (previousTeam && previousMember && (this.launchHash(previousTeam, previousMember, running.cwd ?? dir) !== this.launchHash(team, member, validatedPaths.get(member.name)!) || this.registrationChanged(previousTeam, previousMember, team, member))) {
         throw new Error(`${member.name}'s launch settings changed while its worker is running; run cafe team sync`);
       }
       // v4-24: same hash, different access (a default changed): the worker must be restarted by sync.
@@ -1124,7 +1135,6 @@ export class Supervisor {
     }
     for (const member of team.members) {
       if (member.mode === "tui") continue;
-      if (this.hasRetiringTeamGroup(dir, member.name)) throw new Error(`${member.name} has a worker still stopping`);
       const already = this.workers.find((w) => w.rosterDir === dir && w.member === member.name && !w.failed);
       if (already) continue;
       this.workers = this.workers.filter((w) => !(w.rosterDir === dir && w.member === member.name));
@@ -1176,30 +1186,40 @@ export class Supervisor {
     }
   }
 
-  planTeamSync(rosterDir: string, requested: TeamSpec) {
-    const spec = TeamLaunchSpec.parse(requested);
-    const dir = realpathSync(rosterDir);
-    if (this.relocationFenceBlocks(dir)) throw new Error(`team directory ${dir} is fenced by a roster relocation`);
-    const prior = this.syncStates()[dir];
+  private teamSyncChanges(dir: string, spec: TeamSpec, prior: TeamSyncState | undefined, paths: ReadonlyMap<string, string>) {
     const desired = this.desiredMembers({ spec, stopped: prior?.stopped }, dir);
     const desiredSet = new Set(desired);
     const workers = this.workers.filter((worker) => worker.rosterDir === dir);
-    const paths = new Map(spec.members.map((member) => [member.name, validateMemberPath(this.home, dir, member.name, member.dir).realPath]));
-    const stopped = workers.filter((worker) => !desiredSet.has(worker.member!)).map((worker) => worker.member!);
-    const restarted = workers.filter((worker) => {
+    const stopped: string[] = [];
+    const restarted: string[] = [];
+    for (const worker of workers) {
       const name = worker.member!;
-      if (!desiredSet.has(name)) return false;
-      const next = spec.members.find((member) => member.name === name)!;
+      const next = spec.members.find((entry) => entry.name === name);
+      if (!next || !desiredSet.has(name)) {
+        stopped.push(name);
+        continue;
+      }
       const old = worker.spec.team?.spec;
-      const oldMember = old?.members.find((member) => member.name === name);
-      return !old || !oldMember || (prior?.members[name]?.launchHash ?? this.launchHash(old, oldMember, worker.cwd ?? dir)) !== this.launchHash(spec, next, paths.get(name)!) ||
-        worker.spec.access !== (effectiveMemberAccess(next, spec.members) === "write" ? "workspace-write" : "read-only");
-    }).map((worker) => worker.member!);
-    this.prepareRosterWriteScopes(dir, spec, this.rosterWriteScopes, new Set([...stopped, ...restarted]));
+      const oldMember = old?.members.find((entry) => entry.name === name);
+      const previousHash = prior?.members[name]?.launchHash ?? (old && oldMember ? this.launchHash(old, oldMember, worker.cwd ?? dir) : undefined);
+      if (previousHash !== this.launchHash(spec, next, paths.get(name)!) ||
+        (old && oldMember && this.registrationChanged(old, oldMember, spec, next)) ||
+        worker.spec.access !== (effectiveMemberAccess(next, spec.members) === "write" ? "workspace-write" : "read-only")) restarted.push(name);
+    }
     return {
       stopped, restarted, started: desired.filter((name) => !workers.some((worker) => worker.member === name)),
       desired, staysStopped: spec.members.filter((member) => member.mode !== "tui" && prior?.stopped?.includes(member.name)).map((member) => member.name),
     };
+  }
+
+  planTeamSync(rosterDir: string, requested: TeamSpec) {
+    const spec = TeamLaunchSpec.parse(requested);
+    const dir = realpathSync(rosterDir);
+    if (this.relocationFenceBlocks(dir)) throw new Error(`team directory ${dir} is fenced by a roster relocation`);
+    const paths = new Map(spec.members.map((member) => [member.name, validateMemberPath(this.home, dir, member.name, member.dir).realPath]));
+    const plan = this.teamSyncChanges(dir, spec, this.syncStates()[dir], paths);
+    this.prepareRosterWriteScopes(dir, spec, this.rosterWriteScopes, new Set([...plan.stopped, ...plan.restarted]));
+    return plan;
   }
 
   async syncTeam(rosterDir: string, requested: TeamSpec, validateCommit?: () => void): Promise<TeamSyncResult> {
@@ -1213,8 +1233,6 @@ export class Supervisor {
     const oldMembers = new Map((prior?.spec.members ?? []).map((member) => [member.name, member]));
     const desired = new Map(team.members.map((member) => [member.name, member]));
     const revoked = new Set<string>();
-    const blocked = new Set<string>();
-    const upgraded = new Set<string>();
     if (prior?.intent) {
       const pending: string[] = [];
       await Promise.all(prior.intent.affectedGroups.map(async (group) => {
@@ -1226,23 +1244,18 @@ export class Supervisor {
       const name = worker.member!;
       const next = desired.get(name);
       const oldMember = oldMembers.get(name) ?? worker.spec.team?.spec.members.find((member) => member.name === name);
-      if (!next) { revoked.add(name); blocked.add(name); }
+      if (!next) revoked.add(name);
       else if (worker.writeScope && effectiveMemberAccess(next, team.members) !== "write") revoked.add(name);
-      // v4-24: a worker launched read-only whose access is now write (the default changed, or its
-      // directory stopped being shared) is restarted in this sync. Not a safety stop: it keeps running
-      // until the preflight and scope checks below pass (review r50), then stops with the ordinary ones.
-      else if (!worker.writeScope && next.mode !== "tui" && worker.spec.access !== "workspace-write" && effectiveMemberAccess(next, team.members) === "write") upgraded.add(name);
       try {
         if (!oldMember) throw new Error("missing committed member");
         const oldPath = validateMemberPath(this.home, dir, name, oldMember.dir);
         if (oldPath.realPath !== worker.cwd || (prior?.members[name]?.launchHash && prior.members[name]!.launchHash !== this.launchHash(prior.spec, oldMember, oldPath.realPath))) {
           revoked.add(name);
-          blocked.add(name);
         }
-      } catch { revoked.add(name); blocked.add(name); }
+      } catch { revoked.add(name); }
       if (next) {
         try { validateMemberPath(this.home, dir, next.name, next.dir); }
-        catch { revoked.add(name); blocked.add(name); }
+        catch { revoked.add(name); }
       }
     }
 
@@ -1323,39 +1336,12 @@ export class Supervisor {
       else this.retiringWriters.delete(pid);
     }));
     if (stoppingPaths.length) return { committedHash: prior?.committedHash ?? "", restarted: [], stopped: safetyStopped, started: [], pending: stoppingPaths };
-    this.prepareRosterWriteScopes(dir, team, this.rosterWriteScopes);
-    let currentState = this.syncStates()[dir] ?? prior;
-    let oldStateMembers = currentState?.members ?? {};
-    // v4-32: "changed" means the worker must be stopped and started again — a settings change, an
-    // access change, a member that was held after a safety stop, or a member whose work started again.
-    const restartNames = new Set<string>();
-    const stopped = new Set(safetyStopped);
-    const existingWorkers = this.workers.filter((worker) => worker.rosterDir === dir);
-    // v4-24 (review): an access-only revocation (either direction) leaves the launch hash unchanged,
-    // so nothing below would restart it; a wanted, unblocked one is restarted in this sync.
-    for (const name of revoked) if (!blocked.has(name) && !(prior?.stopped ?? []).includes(name) && !(prior?.held ?? []).includes(name) && desired.has(name)) restartNames.add(name);
-    for (const name of upgraded) if (!blocked.has(name) && !revoked.has(name) && desired.has(name)) {
-      restartNames.add(name);
-      stopped.add(name);
-    }
-    for (const member of team.members) {
-      const priorMember = oldMembers.get(member.name);
-      if (priorMember && !blocked.has(member.name) && !(prior?.stopped ?? []).includes(member.name)) {
-        const previousHash = oldStateMembers[member.name]?.launchHash ?? this.launchHash(prior?.spec ?? team, priorMember, resolved.get(member.name)!);
-        if (previousHash !== this.launchHash(team, member, resolved.get(member.name)!)) restartNames.add(member.name);
-      }
-    }
-    for (const worker of existingWorkers) {
-      const member = desired.get(worker.member!);
-      const priorMember = oldMembers.get(worker.member!);
-      const previousHash = oldStateMembers[worker.member!]?.launchHash ?? (priorMember ? this.launchHash(prior?.spec ?? team, priorMember, worker.cwd ?? dir) : "");
-      const nextHash = member ? this.launchHash(team, member, resolved.get(member.name)!) : "";
-      if (!member || (member && previousHash !== nextHash)) {
-        if (member) restartNames.add(worker.member!);
-        stopped.add(worker.member!);
-      }
-    }
-    const ordinaryStopNames = new Set([...stopped].filter((name) => !safetyStopped.includes(name)));
+    const current = this.syncStates()[dir] ?? prior;
+    const changes = this.teamSyncChanges(dir, team, current, resolved);
+    const ordinaryStopNames = new Set([...changes.stopped, ...changes.restarted]);
+    this.prepareRosterWriteScopes(dir, team, this.rosterWriteScopes, ordinaryStopNames);
+    const stopped = new Set([...safetyStopped, ...ordinaryStopNames]);
+    const restartNames = new Set([...changes.restarted, ...safetyStopped]);
     let pending: string[] = [];
     if (ordinaryStopNames.size) pending = await stopMembers(ordinaryStopNames, team, "stopping");
     if (pending.length) {
@@ -1383,8 +1369,7 @@ export class Supervisor {
       throw error;
     }
 
-    currentState = this.syncStates()[dir] ?? currentState;
-    oldStateMembers = currentState?.members ?? {};
+    const currentState = this.syncStates()[dir] ?? current;
     const members: Record<string, { launchHash: string }> = {};
     for (const member of team.members) members[member.name] = { launchHash: this.launchHash(team, member, resolved.get(member.name)!) };
     const committedHash = createHash("sha256").update(JSON.stringify(team)).digest("hex");
@@ -1458,12 +1443,14 @@ export class Supervisor {
     const states = this.syncStates();
     const prior = states[canonical];
     const terminal = this.terminalHeld(canonical);
-    if (unsafe.length || terminal.length) {
+    const invalidRosterMembers = team ? [] : prior?.spec.members.filter((member) => member.mode !== "tui").map((member) => member.name) ?? [];
+    const held = new Set([...invalidRosterMembers, ...terminal, ...unsafe.map((worker) => worker.member!)]);
+    if (held.size) {
       const targetHash = team ? createHash("sha256").update(JSON.stringify(team)).digest("hex") : "invalid-roster";
       const nextState = prior ?? { version: 2 as const, rosterRootId: createHash("sha256").update(canonical).digest("hex"), rosterDir: canonical, committedHash: "", spec: { members: [] }, members: {} };
       // v4-32 (2.4): a safety stop holds these members (and any terminal-held member of the roster) until
       // a committed sync; nothing here is a person's stop.
-      const heldNow = new Set([...(nextState.held ?? []), ...unsafe.map((worker) => worker.member!).filter(Boolean), ...terminal]);
+      const heldNow = new Set([...(nextState.held ?? []), ...held]);
       nextState.held = [...heldNow];
       states[canonical] = {
         ...nextState,
@@ -1487,7 +1474,7 @@ export class Supervisor {
     for (const [pid, entry] of this.retiringWriters) {
       if (entry.dir === canonical && probeGroup(pid) !== "gone" && !groups.some((group) => group.pid === pid)) pending.push(entry.writeScope.path);
     }
-    if (unsafe.length || terminal.length) {
+    if (held.size) {
       const updated = this.syncStates();
       const state = updated[canonical]!;
       if (pending.length) state.intent!.phase = "stop-pending";
@@ -1615,6 +1602,15 @@ export class Supervisor {
       this.writeSyncStates(states);
     }
     return this.killTeamWorkers(dir, member);
+  }
+
+  holdAfterSafetyStop(rosterDir: string, member: string): void {
+    const dir = canonicalPathOrMissing(rosterDir);
+    const states = this.syncStates();
+    const state = states[dir];
+    if (!state || state.held?.includes(member)) return;
+    state.held = [...(state.held ?? []), member];
+    this.writeSyncStates(states);
   }
 
   /** Whether a member is held after a safety stop (v4-32). */

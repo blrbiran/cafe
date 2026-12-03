@@ -105,6 +105,10 @@ type Listener<T> = (x: T) => void;
  * Agent-side connection to a Daemon. Registers an identity, receives Orders,
  * and can create Orders as a Customer. Uses the global WebSocket (Node ≥ 22, browsers).
  */
+function isRegistrationTransition(code?: string): boolean {
+  return code === "team_starting" || code === "team_handover";
+}
+
 export class CafeClient {
   private opts: Required<Pick<ClientOptions, "daemon" | "reconnect">> & ClientOptions;
   private peer?: Peer;
@@ -120,6 +124,7 @@ export class CafeClient {
   private resumeScope?: string;
   private closedByUser = false;
   private retry = 0;
+  private connecting = false;
   private readonly clarificationDeliveries = new Map<string, boolean>();
   private readonly dispatchedAssignments = new Map<string, string>();
   private readonly acceptingAssignments = new Map<string, Peer>();
@@ -320,12 +325,17 @@ export class CafeClient {
     }
     this.closedByUser = false;
     const deadline = Date.now() + 30_000;
-    for (;;) {
-      try { return await this.open(); }
-      catch (error) {
-        if (!(error instanceof RpcError) || error.code !== "team_starting" || this.closedByUser || Date.now() >= deadline) throw error;
-        await new Promise((resolve) => setTimeout(resolve, 500));
+    this.connecting = true;
+    try {
+      for (;;) {
+        try { return await this.open(); }
+        catch (error) {
+          if (!(error instanceof RpcError) || !isRegistrationTransition(error.code) || this.closedByUser || Date.now() >= deadline) throw error;
+          await new Promise((resolve) => setTimeout(resolve, 500));
+        }
       }
+    } finally {
+      this.connecting = false;
     }
   }
 
@@ -535,7 +545,7 @@ export class CafeClient {
         } catch (err) {
           settled = true;
           const code = (err as RpcError)?.code;
-          retryOnConnect = code === "team_starting" && !this.record;
+          retryOnConnect = isRegistrationTransition(code) && this.connecting;
           // Only the daemon's definite refusal of the proof drops the saved ID. "Did not restore" can
           // be a live previous connection on an older daemon; keep retrying (with backoff) for that.
           // A daemon that keeps not restoring the ID (it was renamed, or another Host) is definite too.
@@ -557,6 +567,8 @@ export class CafeClient {
             this.resumeProof = newProof();
             this.identity = { ...this.identity, resumeAgentId: undefined };
             this.opts.resumeStore?.save({ agentId: "", proof: "", scope: "" });
+          } else if (code === "team_handover") {
+            this.opts.log?.((err as Error).message);
           } else if (code === "member_already_online" || code === "agent_online") {
             // The old connection of this member is still registered (often half-open after a sleep);
             // the liveness ping reaps it within a minute and the next attempt succeeds.

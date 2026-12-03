@@ -63,7 +63,7 @@ import {
   recordedAddresses,
   MAX_EARLIER_ADDRESSES,
   type ThreadMeta,
-  type TeamRecord,
+  TeamRecord,
   type TeamSpec,
   type ChannelDigest,
   type TeamContext,
@@ -378,6 +378,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     dir: string; name: string; team: string; channel: string; proof?: string; agentId?: string; timer?: ReturnType<typeof setTimeout>;
   }>();
   private supervisorBooting = false;
+  private readonly removingTeams = new Set<string>();
 
   prepareSupervisorRestore(supervisor: NonNullable<Daemon["supervisor"]>): void {
     this.supervisor = supervisor;
@@ -394,6 +395,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   setSupervisorBooting(booting: boolean): void { this.supervisorBooting = booting; }
+
+  assertSupervisorReady(): void {
+    if (this.supervisorBooting) throw new RpcError("unavailable", "Cafe is still restoring its background workers; retry shortly");
+  }
+
+  private assertTeamNotRemoving(key: string): void {
+    if (this.removingTeams.has(key)) throw new RpcError("conflict", "the team is being removed; wait for its workers to stop");
+  }
 
   private terminalClaimKey(dir: string, name: string): string { return JSON.stringify([dir, name]); }
 
@@ -413,14 +422,23 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           this.scheduleTerminalRelease(key, 1000);
           return;
         }
-        this.terminalClaims.delete(key);
         supervisor.releaseTerminalHold(claim.dir, claim.name);
-        this.saveTerminalHints();
-        if (this.teamRemoved(claim.team, claim.channel)) return;
         const spec = supervisor.syncedSpec(claim.dir);
-        if (!spec || spec.name !== claim.team || spec.channel !== claim.channel) return;
-        this.assertRosterOwner(claim.dir, spec);
-        supervisor.restoreTeamMember(claim.dir, claim.name);
+        try {
+          if (spec?.name === claim.team && spec.channel === claim.channel && !this.teamRemoved(claim.team, claim.channel)) {
+            this.assertRosterOwner(claim.dir, spec);
+            supervisor.restoreTeamMember(claim.dir, claim.name);
+          }
+        } catch (error) {
+          if (/still stopping/.test((error as Error).message)) {
+            supervisor.holdByTerminal(claim.dir, claim.name);
+            this.scheduleTerminalRelease(key, 1000);
+            return;
+          }
+          this.log(`could not return ${claim.name} to the background: ${(error as Error).message}`);
+        }
+        this.terminalClaims.delete(key);
+        this.saveTerminalHints();
       }).catch((error: Error) => this.log(`could not return ${claim.name} to the background: ${error.message}`));
     }, delay);
     claim.timer.unref?.();
@@ -507,6 +525,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private digestTakeoverAt?: number;
   /** Rosters survive a daemon restart; the Root replays them on reconnect. */
   private teamsFile: string;
+  private loadedTeamRecords = false;
   /** Child-side durable CAS cursor and exact in-flight request, keyed by stable rosterRootId. */
   private teamRosterCasStates: Record<string, TeamRosterCasState> = {};
   private rosterCasSending = new Set<string>();
@@ -593,7 +612,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.rootBindings = new Map((this.store.getKv<HostIdentity[]>("rootHostBindings") ?? []).map((binding) => [binding.hostId, binding]));
     this.teamsFile = join(opts.home, "teams.json");
     try {
-      for (const t of JSON.parse(readFileSync(this.teamsFile, "utf8")) as TeamRecord[]) this.teamRecords.set(rosterKey(t), t);
+      const records: unknown = JSON.parse(readFileSync(this.teamsFile, "utf8"));
+      if (!Array.isArray(records)) throw new Error("expected saved team records");
+      for (const record of records) {
+        const t = TeamRecord.parse(record);
+        this.teamRecords.set(rosterKey(t), t);
+      }
+      this.loadedTeamRecords = true;
     } catch {
       // no saved rosters yet
     }
@@ -1385,86 +1410,86 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       const takeover = identity.team && identity.teamChannel ? this.checkTuiLaunch(identity) : undefined;
       const register = () => {
-      if (peer.isClosed || peer.meta.agentId || this.stopped) throw new RpcError("closed", "registration is no longer active");
-      this.refuseDuplicateMember(identity);
-      // #183: a headless member started outside its roster directory is visible, not refused.
-      const teamKey = identity.team && identity.teamChannel ? rosterKey({ host: this.host, team: identity.team, channel: identity.teamChannel }) : undefined;
-      const teamRec = teamKey ? this.teamRecords.get(teamKey) : undefined;
-      const dirMismatch = teamKey
-        ? this.headlessMemberDirMismatch(identity, teamRec, teamKey, teamRec?.members.find((m) => m.name === (identity.member ?? identity.name)), identity.member ?? identity.name)
-        : false;
-      const proof = resumeProof ? ownershipDigest(resumeProof) : undefined;
-      const priorProof = resumeAgentId ? this.store.getKv<string>(`agent-proof:${resumeAgentId}`) : undefined;
-      if (priorProof && priorProof !== proof) throw new RpcError("bad_identity", "agent resume proof does not match");
-      // An agentId is resumable only with a matching stored proof, or — when this Host has never
-      // recorded one (legacy or freshly restarted store) — with a proof the client presents. A bare
-      // claim of an unprotected ID is not enough to inherit its delivery authority.
-      const resumableProof = !!priorProof === true ? priorProof === proof : !!proof;
-      // The rightful owner (it holds the proof) is reconnecting while its previous socket is still
-      // registered — a ping timeout, a busy daemon, a client that reopened. Handing it a new ID cost
-      // the Agent its identity (in-flight Orders, results, queued rows). The proof is the owner's
-      // secret, so the new connection takes over and the stale one is closed; its close path skips
-      // cleanup because `agents` no longer points at it.
-      // Only against a proof this Host stored: an Agent that never stored one cannot be taken over by
-      // anyone who merely knows its (public) ID.
-      if (resumeAgentId && priorProof && resumableProof && this.agents.has(resumeAgentId)) {
-        const held = this.local.get(resumeAgentId);
-        const stale = this.agents.get(resumeAgentId);
-        if (held && held.name === identity.name && stale && stale !== peer) {
-          this.agents.delete(resumeAgentId);
-          this.log(`agent ${held.address} reconnected; closing its previous connection`);
-          try {
-            stale.close();
-          } catch {
-            // already closing
+        if (peer.isClosed || peer.meta.agentId || this.stopped) throw new RpcError("closed", "registration is no longer active");
+        this.refuseDuplicateMember(identity);
+        // #183: a headless member started outside its roster directory is visible, not refused.
+        const teamKey = identity.team && identity.teamChannel ? rosterKey({ host: this.host, team: identity.team, channel: identity.teamChannel }) : undefined;
+        const teamRec = teamKey ? this.teamRecords.get(teamKey) : undefined;
+        const dirMismatch = teamKey
+          ? this.headlessMemberDirMismatch(identity, teamRec, teamKey, teamRec?.members.find((m) => m.name === (identity.member ?? identity.name)), identity.member ?? identity.name)
+          : false;
+        const proof = resumeProof ? ownershipDigest(resumeProof) : undefined;
+        const priorProof = resumeAgentId ? this.store.getKv<string>(`agent-proof:${resumeAgentId}`) : undefined;
+        if (priorProof && priorProof !== proof) throw new RpcError("bad_identity", "agent resume proof does not match");
+        // An agentId is resumable only with a matching stored proof, or — when this Host has never
+        // recorded one (legacy or freshly restarted store) — with a proof the client presents. A bare
+        // claim of an unprotected ID is not enough to inherit its delivery authority.
+        const resumableProof = !!priorProof === true ? priorProof === proof : !!proof;
+        // The rightful owner (it holds the proof) is reconnecting while its previous socket is still
+        // registered — a ping timeout, a busy daemon, a client that reopened. Handing it a new ID cost
+        // the Agent its identity (in-flight Orders, results, queued rows). The proof is the owner's
+        // secret, so the new connection takes over and the stale one is closed; its close path skips
+        // cleanup because `agents` no longer points at it.
+        // Only against a proof this Host stored: an Agent that never stored one cannot be taken over by
+        // anyone who merely knows its (public) ID.
+        if (resumeAgentId && priorProof && resumableProof && this.agents.has(resumeAgentId)) {
+          const held = this.local.get(resumeAgentId);
+          const stale = this.agents.get(resumeAgentId);
+          if (held && held.name === identity.name && stale && stale !== peer) {
+            this.agents.delete(resumeAgentId);
+            this.log(`agent ${held.address} reconnected; closing its previous connection`);
+            try {
+              stale.close();
+            } catch {
+              // already closing
+            }
           }
         }
-      }
-      const availableId = resumeAgentId && resumableProof && !this.agents.has(resumeAgentId) ? resumeAgentId : undefined;
-      const prev = availableId ? (this.local.get(availableId) ?? this.registry.get(availableId)) : undefined;
-      const resumable = prev && prev.host === this.host && prev.name === identity.name ? prev : undefined;
-      const now = Date.now();
-      const record: AgentRecord = {
-        ...identity,
-        agentId: resumable?.agentId ?? (prev ? undefined : availableId) ?? ulid(),
-        address: resumable?.address ?? formatAddress(identity.name, this.registry.nextInstance(identity.name, this.host), this.host),
-        host: this.host,
-        status: "idle",
-        registeredAt: now,
-        lastSeenAt: now,
-        aliases: resumable?.aliases ?? [],
-        legacyAliases: resumable?.legacyAliases ?? [],
-        ...(resumable?.displayName ? { displayName: resumable.displayName } : {}),
-        ...(dirMismatch ? { memberDirMismatch: true } : {}),
-      };
-      // #293 (r76): after a daemon restart `recover()` re-tracks the open Orders but the Agent record
-      // starts empty, so the Thread said "acked" while the Agent looked free. An Order still open and
-      // acked by this same Agent ID is still its work: put it back on the record.
-      // Matched by Agent ID only, so a new process (a new ID) never inherits another's work.
-      const held = [...this.tracking.values()]
-        .filter((t) => t.status === "open" && t.targets.get(record.agentId) === "acked")
-        .map((t) => ({ threadId: t.order.threadId, orderId: t.order.orderId }));
-      if (held.length) Object.assign(record, { activeOrders: held, activeThreadId: held.at(-1)!.threadId, activeOrderId: held.at(-1)!.orderId });
-      if (proof) this.store.setKv(`agent-proof:${record.agentId}`, proof);
-      peer.meta.agentId = record.agentId;
-      peer.meta.party = { id: record.agentId, address: record.address, host: this.host } satisfies Party;
-      this.agents.set(record.agentId, peer);
-      this.local.set(record.agentId, record);
-      if (takeover) {
-        const key = this.terminalClaimKey(takeover, identity.member ?? identity.name);
-        const claim = this.terminalClaims.get(key)!;
-        clearTimeout(claim.timer);
-        delete claim.timer;
-        claim.agentId = record.agentId;
-        peer.meta.terminalClaim = key;
-      }
-      this.publishAgents([record]);
-      this.learnTeam(record);
-      this.log(`registered ${record.address} (${identity.mode}, ${identity.role})`);
-      // v4-13: a team member gets its playbook and roster in the registration result. Extra fields
-      // are ignored by an old client, and the replicated AgentRecord never carries them.
-      const teamContext = this.teamContextFor(record);
-      return teamContext ? { ...record, teamContext } : record;
+        const availableId = resumeAgentId && resumableProof && !this.agents.has(resumeAgentId) ? resumeAgentId : undefined;
+        const prev = availableId ? (this.local.get(availableId) ?? this.registry.get(availableId)) : undefined;
+        const resumable = prev && prev.host === this.host && prev.name === identity.name ? prev : undefined;
+        const now = Date.now();
+        const record: AgentRecord = {
+          ...identity,
+          agentId: resumable?.agentId ?? (prev ? undefined : availableId) ?? ulid(),
+          address: resumable?.address ?? formatAddress(identity.name, this.registry.nextInstance(identity.name, this.host), this.host),
+          host: this.host,
+          status: "idle",
+          registeredAt: now,
+          lastSeenAt: now,
+          aliases: resumable?.aliases ?? [],
+          legacyAliases: resumable?.legacyAliases ?? [],
+          ...(resumable?.displayName ? { displayName: resumable.displayName } : {}),
+          ...(dirMismatch ? { memberDirMismatch: true } : {}),
+        };
+        // #293 (r76): after a daemon restart `recover()` re-tracks the open Orders but the Agent record
+        // starts empty, so the Thread said "acked" while the Agent looked free. An Order still open and
+        // acked by this same Agent ID is still its work: put it back on the record.
+        // Matched by Agent ID only, so a new process (a new ID) never inherits another's work.
+        const held = [...this.tracking.values()]
+          .filter((t) => t.status === "open" && t.targets.get(record.agentId) === "acked")
+          .map((t) => ({ threadId: t.order.threadId, orderId: t.order.orderId }));
+        if (held.length) Object.assign(record, { activeOrders: held, activeThreadId: held.at(-1)!.threadId, activeOrderId: held.at(-1)!.orderId });
+        if (proof) this.store.setKv(`agent-proof:${record.agentId}`, proof);
+        peer.meta.agentId = record.agentId;
+        peer.meta.party = { id: record.agentId, address: record.address, host: this.host } satisfies Party;
+        this.agents.set(record.agentId, peer);
+        this.local.set(record.agentId, record);
+        if (takeover) {
+          const key = this.terminalClaimKey(takeover, identity.member ?? identity.name);
+          const claim = this.terminalClaims.get(key)!;
+          clearTimeout(claim.timer);
+          delete claim.timer;
+          claim.agentId = record.agentId;
+          peer.meta.terminalClaim = key;
+        }
+        this.publishAgents([record]);
+        this.learnTeam(record);
+        this.log(`registered ${record.address} (${identity.mode}, ${identity.role})`);
+        // v4-13: a team member gets its playbook and roster in the registration result. Extra fields
+        // are ignored by an old client, and the replicated AgentRecord never carries them.
+        const teamContext = this.teamContextFor(record);
+        return teamContext ? { ...record, teamContext } : record;
       };
       if (!takeover) {
         if (identity.team && identity.teamChannel && identity.mode !== "tui") {
@@ -1502,7 +1527,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         try {
           if (headless) this.retireMemberOrders(headless, "the member was taken over at its terminal");
           const retired = await supervisor.retireTeamWorkers(takeover, name);
-          if (retired.pending) throw new RpcError("member_already_online", `${name}'s background worker is still stopping`);
+          if (retired.pending) throw new RpcError("team_handover", `${name}'s background worker is still stopping`);
           return register();
         } finally {
           if (!this.terminalClaims.get(key)?.agentId) this.scheduleTerminalRelease(key);
@@ -2444,6 +2469,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       try { cwd = realpathSync(record.cwd); } catch { /* a removed directory still lacks authority */ }
       if (cwd === undefined || cwd === grant.target) this.agents.get(record.agentId)?.close();
     }
+    this.supervisor?.holdAfterSafetyStop(grant.rosterRoot, grant.member);
     this.supervisor?.killTeam(grant.rosterRoot, grant.member, grant.target);
     return this.localTeamPathGrants().find((entry) => entry.grantId === grantId)!;
   }
@@ -2761,6 +2787,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   assertRosterOwner(rosterDir: string, team: TeamSpec): void {
     if (!team.name || !team.channel) return;
     const key = rosterKey({ host: this.host, team: team.name, channel: team.channel });
+    this.assertTeamNotRemoving(key);
     const canonical = this.canonicalRosterDir(rosterDir);
     const owner = this.store.getKv<Record<string, string>>("rosterOwners")?.[key];
     if (!owner) return;
@@ -2857,6 +2884,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     team = parsed.data;
     if (!team.name || !team.channel) return;
     const key = rosterKey({ host: this.host, team: team.name, channel: team.channel });
+    this.assertTeamNotRemoving(key);
     const previous = this.teamRecords.get(key);
     const canonical = this.canonicalRosterDir(rosterDir);
     const relocation = this.supervisor?.pendingTeamRelocation();
@@ -2942,6 +2970,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const open = (channel: string) => this.store.hasOpenThreadIn(channel);
     for (const [key, t] of [...this.teamRecords]) {
       if (!t.removed || t.host !== host) continue;
+      if (this.removingTeams.has(key)) {
+        skipped.push({ team: t.team, channel: t.channel ?? DEFAULT_CHANNEL, reason: "team removal is still in progress" });
+        continue;
+      }
       // #270: a pin whose directory no longer exists is stale — nobody can `team sync` from it — so
       // it does not keep the tombstone. A pin to a live directory still does; the person releases it
       // with `cafe team remove <team>` (idempotent on a removed team).
@@ -3017,11 +3049,20 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const live = [...this.local.values()].filter((record) => record.team === teamName && record.teamChannel === channel);
       const terminals = live.filter((record) => record.mode === "tui").map((record) => record.member ?? record.name);
       if (terminals.length) throw new RpcError("conflict", `team ${teamName} has terminal members open: ${terminals.join(", ")}; close those terminals first`);
+      this.removingTeams.add(key);
       const removed = this.removeTeam(teamName, this.host, undefined, channel, false);
+      for (const [claimKey, claim] of this.terminalClaims) {
+        if (claim.team !== teamName || claim.channel !== channel) continue;
+        clearTimeout(claim.timer);
+        sup?.releaseTerminalHold(claim.dir, claim.name);
+        this.terminalClaims.delete(claimKey);
+      }
+      this.saveTerminalHints();
       for (const record of live) this.retireMemberOrders(record, "the team was removed");
       const results = sup ? await Promise.all([...dirs].map((dir) => sup.retireTeamWorkers(dir))) : [];
       if (results.some((result) => result.pending)) throw new RpcError("revocation_pending", `waiting for ${teamName}'s workers to stop; retry cafe team remove ${teamName}`);
       sup?.dropTeamRecords(teamName, channel);
+      this.removingTeams.delete(key);
       return { removed, stopped: results.reduce((count, result) => count + result.stopped, 0) };
     };
     let operation = remove;
@@ -3074,6 +3115,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         return run ? { ...member, run } : member;
       }) };
     });
+  }
+
+  /** A legacy sync with no record or owner has no evidence it was ever published on this Host. */
+  skipSavedTeam(rosterDir: string, spec: TeamSpec): boolean {
+    if (!spec.name || !spec.channel) return false;
+    const key = rosterKey({ host: this.host, team: spec.name, channel: spec.channel });
+    const record = this.teamRecords.get(key);
+    if (record?.removed) return true;
+    if (record || !this.loadedTeamRecords) return false;
+    const owner = this.store.getKv<Record<string, string>>("rosterOwners")?.[key];
+    return !owner && !existsSync(rosterDir);
   }
 
   /** v4-31: whether this Host's roster of that team and channel was removed (tombstoned). */

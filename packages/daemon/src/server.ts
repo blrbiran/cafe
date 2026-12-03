@@ -1129,6 +1129,9 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     daemon.kick(match[1]!);
     return send(res, 200, { ok: true });
   }
+  if (m !== "GET" && ["/api/baristas", "/api/teams", "/api/teams/prune", "/api/team-sync", "/api/team-relocate"].includes(path)) {
+    daemon.assertSupervisorReady();
+  }
   if (m === "POST" && path === "/api/team-relocate") {
     const operatorKey = req.headers["x-cafe-operator-key"];
     if (!isLoopback(req) || typeof operatorKey !== "string" || !daemon.verifyOperatorCredential(operatorKey)) {
@@ -1161,6 +1164,7 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
   }
   const revokeGrant = m === "DELETE" ? /^\/api\/team-paths\/([a-zA-Z0-9-]+)$/.exec(path) : null;
   const releaseTui = m === "DELETE" ? /^\/api\/team-tui-reservations\/([a-zA-Z0-9-]+)$/.exec(path) : null;
+  if (revokeGrant || releaseTui) daemon.assertSupervisorReady();
   if (revokeGrant || releaseTui || (m === "GET" && path === "/api/team-tui-reservations") ||
       ((m === "GET" || m === "POST") && path === "/api/team-paths")) {
     const operatorKey = req.headers["x-cafe-operator-key"];
@@ -1207,29 +1211,29 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     const rosterDir = safetyOnly ? daemon.savedRosterAncestor(input.rosterDir) : resolve(input.rosterDir);
     if (!rosterDir) throw new RpcError("not_found", "no saved roster owner at or above this directory");
     return sup.withRosterOperation(rosterDir, async () => {
-    const file = join(rosterDir, ".cafe");
-    let doc;
-    const ignored: string[] = [];
-    try {
-      doc = readCafeFile(file, { onIgnoredTuiAccess: (member) => ignored.push(member) });
-      if (!doc.team) throw new Error(`${file} has no team block`);
-    } catch (error) {
-      daemon.quarantineTeamRoster(rosterDir);
-      const safety = await sup.stopUnsafeTeamWorkers(rosterDir);
-      if (safety.pending.length) throw new RpcError("revocation_pending", `waiting for these workers to stop: ${safety.pending.join(", ")}`);
-      throw new RpcError("bad_request", (error as Error).message);
-    }
-    if (safetyOnly) return send(res, 200, { checked: true });
-    const team = doc.team!;
-    daemon.assertRosterOwner(rosterDir, team);
-    const result = await sup.syncTeam(rosterDir, team, () => {
-      if (!sameJson(readCafeFile(file).team, team)) throw new RpcError("conflict", "the roster changed during sync; retry with the current file");
+      const file = join(rosterDir, ".cafe");
+      let doc;
+      const ignored: string[] = [];
+      try {
+        doc = readCafeFile(file, { onIgnoredTuiAccess: (member) => ignored.push(member) });
+        if (!doc.team) throw new Error(`${file} has no team block`);
+      } catch (error) {
+        daemon.quarantineTeamRoster(rosterDir);
+        const safety = await sup.stopUnsafeTeamWorkers(rosterDir);
+        if (safety.pending.length) throw new RpcError("revocation_pending", `waiting for these workers to stop: ${safety.pending.join(", ")}`);
+        throw new RpcError("bad_request", (error as Error).message);
+      }
+      if (safetyOnly) return send(res, 200, { checked: true });
+      const team = doc.team!;
       daemon.assertRosterOwner(rosterDir, team);
-    });
-    if (result.pending.length) throw new RpcError("revocation_pending", `waiting for these workers to stop: ${result.pending.join(", ")}`);
-    daemon.publishRoster(rosterDir, team);
-    const publishPending = daemon.teamPublishPending(rosterDir);
-    return send(res, 200, { published: !publishPending, publishPending, team: team.name, channel: team.channel, ignored, ...result });
+      const result = await sup.syncTeam(rosterDir, team, () => {
+        if (!sameJson(readCafeFile(file).team, team)) throw new RpcError("conflict", "the roster changed during sync; retry with the current file");
+        daemon.assertRosterOwner(rosterDir, team);
+      });
+      if (result.pending.length) throw new RpcError("revocation_pending", `waiting for these workers to stop: ${result.pending.join(", ")}`);
+      daemon.publishRoster(rosterDir, team);
+      const publishPending = daemon.teamPublishPending(rosterDir);
+      return send(res, 200, { published: !publishPending, publishPending, team: team.name, channel: team.channel, ignored, ...result });
     });
   }
   if (m === "GET" && path === "/api/teams") return send(res, 200, daemon.teamsWithRosterFiles());
@@ -1245,8 +1249,7 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     })));
   }
   if (m === "DELETE" && path === "/api/teams") {
-    // v4-13 (#113): remove a roster, not just its workers. Refuse while a member is online so a
-    // person cannot tombstone a team that is still working.
+    // Removing a roster stops its managed workers. A person closes their own terminals.
     // #252 review: remove only a roster this Daemon itself published. A remote roster is owned by
     // its Host; the tombstone cannot be validated here (and could bind to the wrong record upstream).
     // A channel narrows same-named teams on one Host; ambiguous requests are refused.
@@ -1310,49 +1313,49 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
         if (body.sync === true && !isLoopback(req)) throw new RpcError("operator_required", "sync a team from its own Host");
         const rosterDir = resolve(dir);
         return sup.withRosterOperation(rosterDir, async () => {
-        const file = join(rosterDir, ".cafe");
-        let doc;
-        try {
-          doc = readCafeFile(file);
-          if (!doc.team) throw new Error(`${file} has no team block`);
-        } catch (err) {
-          if (body.sync === true && body.dryRun !== true) {
-            daemon.quarantineTeamRoster(rosterDir);
-            const safety = await sup.stopUnsafeTeamWorkers(rosterDir);
-            if (safety.pending.length) throw new RpcError("revocation_pending", `waiting for these workers to stop: ${safety.pending.join(", ")}`);
+          const file = join(rosterDir, ".cafe");
+          let doc;
+          try {
+            doc = readCafeFile(file);
+            if (!doc.team) throw new Error(`${file} has no team block`);
+          } catch (err) {
+            if (body.sync === true && body.dryRun !== true) {
+              daemon.quarantineTeamRoster(rosterDir);
+              const safety = await sup.stopUnsafeTeamWorkers(rosterDir);
+              if (safety.pending.length) throw new RpcError("revocation_pending", `waiting for these workers to stop: ${safety.pending.join(", ")}`);
+            }
+            throw new RpcError("bad_request", (err as Error).message);
           }
-          throw new RpcError("bad_request", (err as Error).message);
-        }
-        if (body.members !== undefined && (!Array.isArray(body.members) || body.members.length === 0 || !body.members.every((n: unknown) => typeof n === "string" && n))) {
-          throw new RpcError("bad_request", "members must be a non-empty list of roster names");
-        }
-        const names: string[] = body.members !== undefined ? body.members : TeamSpec.parse(team).members.map((m) => m.name);
-        const known = doc.team.members.map((m) => m.name);
-        const unknown = names.filter((n) => !known.includes(n));
-        if (unknown.length) throw new RpcError("bad_request", `unknown member(s): ${unknown.join(", ")}; roster: ${known.join(", ")}`);
-        let reconciliation: Awaited<ReturnType<typeof sup.syncTeam>> | undefined;
-        if (body.sync === true) {
-          daemon.assertRosterOwner(rosterDir, doc.team);
-          if (body.dryRun === true) return send(res, 200, sup.planTeamSync(rosterDir, doc.team));
-          reconciliation = await sup.syncTeam(rosterDir, doc.team, () => {
-            if (!sameJson(readCafeFile(file).team, doc.team)) throw new RpcError("conflict", "the roster changed during sync; retry with the current file");
-            daemon.assertRosterOwner(rosterDir, doc.team!);
-          });
-          if (reconciliation.pending.length) throw new RpcError("revocation_pending", `waiting for these workers to stop: ${reconciliation.pending.join(", ")}`);
-        }
-        // v4-31: only `cafe team sync` applies a changed file; a start must not publish or merge it.
-        if (!reconciliation) refuseStartInDrift(rosterDir);
-        daemon.publishRoster(rosterDir, doc.team);
-        if (reconciliation) {
-          const publishPending = daemon.teamPublishPending(rosterDir);
-          return send(res, 200, { published: !publishPending, publishPending, team: doc.team.name, ...reconciliation });
-        }
-        // v4-24: defaults are judged against the whole roster, not the selected names.
-        // v4-32: a person's start forgets that they stopped these members; members held after a safety
-        // stop are refused (only `cafe team sync` releases them).
-        const held = sup.heldMembers(rosterDir).filter((name) => names.includes(name));
-        if (held.length) throw new RpcError("conflict", `${held.join(", ")} held after a safety stop; run \`cafe team sync --dir ${rosterDir}\` first`);
-        return send(res, 200, sup.startTeam(rosterDir, { ...doc.team, members: doc.team.members.filter((m) => names.includes(m.name)) }, true, doc.team.members));
+          if (body.members !== undefined && (!Array.isArray(body.members) || body.members.length === 0 || !body.members.every((n: unknown) => typeof n === "string" && n))) {
+            throw new RpcError("bad_request", "members must be a non-empty list of roster names");
+          }
+          const names: string[] = body.members !== undefined ? body.members : TeamSpec.parse(team).members.map((m) => m.name);
+          const known = doc.team.members.map((m) => m.name);
+          const unknown = names.filter((n) => !known.includes(n));
+          if (unknown.length) throw new RpcError("bad_request", `unknown member(s): ${unknown.join(", ")}; roster: ${known.join(", ")}`);
+          let reconciliation: Awaited<ReturnType<typeof sup.syncTeam>> | undefined;
+          if (body.sync === true) {
+            daemon.assertRosterOwner(rosterDir, doc.team);
+            if (body.dryRun === true) return send(res, 200, sup.planTeamSync(rosterDir, doc.team));
+            reconciliation = await sup.syncTeam(rosterDir, doc.team, () => {
+              if (!sameJson(readCafeFile(file).team, doc.team)) throw new RpcError("conflict", "the roster changed during sync; retry with the current file");
+              daemon.assertRosterOwner(rosterDir, doc.team!);
+            });
+            if (reconciliation.pending.length) throw new RpcError("revocation_pending", `waiting for these workers to stop: ${reconciliation.pending.join(", ")}`);
+          }
+          // v4-31: only sync applies a changed file; a start also respects safety holds.
+          if (!reconciliation) {
+            refuseStartInDrift(rosterDir);
+            const held = sup.heldMembers(rosterDir).filter((name) => names.includes(name));
+            if (held.length) throw new RpcError("conflict", `${held.join(", ")} held after a safety stop; run cafe team sync --dir ${rosterDir} first`);
+          }
+          daemon.publishRoster(rosterDir, doc.team);
+          if (reconciliation) {
+            const publishPending = daemon.teamPublishPending(rosterDir);
+            return send(res, 200, { published: !publishPending, publishPending, team: doc.team.name, ...reconciliation });
+          }
+          // v4-24: defaults are judged against the whole roster, not the selected names.
+          return send(res, 200, sup.startTeam(rosterDir, { ...doc.team, members: doc.team.members.filter((m) => names.includes(m.name)) }, true, doc.team.members));
         });
       }
       if (member !== undefined) {
@@ -1361,19 +1364,19 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
         const rosterDir = resolve(typeof teamDir === "string" && teamDir ? teamDir : dir);
         if (!sup) throw new RpcError("unavailable", "barista supervisor disabled");
         return sup.withRosterOperation(rosterDir, () => {
-        const loaded = (() => {
-          try {
-            return loadTeamMember(rosterDir, member);
-          } catch (err) {
-            throw new RpcError("bad_request", (err as Error).message);
-          }
-        })();
-        if (!sup) throw new RpcError("unavailable", "barista supervisor disabled");
-        refuseStartInDrift(rosterDir);
-        if (sup.heldMembers(rosterDir).includes(member)) throw new RpcError("conflict", `${member} is held after a safety stop; run \`cafe team sync --dir ${rosterDir}\` first`);
-        daemon.publishRoster(rosterDir, loaded.team);
-        const one = { ...loaded.team, members: loaded.team.members.filter((m) => m.name === member) };
-        return send(res, 200, sup.startTeam(rosterDir, one, true, loaded.team.members));
+          const loaded = (() => {
+            try {
+              return loadTeamMember(rosterDir, member);
+            } catch (err) {
+              throw new RpcError("bad_request", (err as Error).message);
+            }
+          })();
+          if (!sup) throw new RpcError("unavailable", "barista supervisor disabled");
+          refuseStartInDrift(rosterDir);
+          if (sup.heldMembers(rosterDir).includes(member)) throw new RpcError("conflict", `${member} is held after a safety stop; run \`cafe team sync --dir ${rosterDir}\` first`);
+          daemon.publishRoster(rosterDir, loaded.team);
+          const one = { ...loaded.team, members: loaded.team.members.filter((m) => m.name === member) };
+          return send(res, 200, sup.startTeam(rosterDir, one, true, loaded.team.members));
         });
       }
       // Only cafe's own agents (#65). A free-form `bin`/`args` meant any local executable could be

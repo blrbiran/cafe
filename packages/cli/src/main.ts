@@ -2480,7 +2480,10 @@ team
     if (explicit) {
       const local = syncedRosterAt(explicit, synced);
       rosterDir = resolve(explicit);
-      known = (local?.members ?? rosterAt(rosterDir).team.members).map((member) => member.name);
+      const members = local?.members ?? (names.length && existsSync(join(rosterDir, ".cafe")) ? rosterAt(rosterDir).team.members : undefined);
+      // Explicit single-member stops also work against older daemons after the roster file is gone.
+      if (!members && names.length > 1) throw new Error("cannot validate member names without a saved roster; stop one member at a time or stop the whole team");
+      known = members?.map((member) => member.name) ?? names;
     } else {
       const found = await locateRoster(o, "change").catch((error: Error) => {
         if (/looks like a copy/.test(error.message)) throw error;
@@ -2526,7 +2529,7 @@ team
   .option("--dir <dir>", "directory holding the roster .cafe")
   .option("--team-dir <dir>", "same as --dir (explicit roster)")
   .action(async (o) => {
-    await ensureDaemon();
+    if (!o.dryRun) await ensureDaemon();
     await requireTeamSessions();
     const rosterPath = o.teamDir ?? o.dir;
     let rosterDir = resolve(rosterPath ?? process.cwd());
@@ -2554,7 +2557,7 @@ team
       const result = await startTeamMembers(rosterDir, { members: spec.members.map((m) => m.name), sync: true }, { team: spec, sync: true }) as {
         publishPending?: boolean; desired?: string[]; stopped?: string[]; restarted?: string[]; started?: string[]; notStarted?: Array<{ member: string; reason: string }>;
       };
-      const desired = new Set(result.desired ?? []);
+      const desired = result.desired ? new Set(result.desired) : undefined;
       const accessNotice = defaultAccessNotice(spec.members, rosterDir, desired);
       if (accessNotice) console.error(accessNotice);
       const restarted = new Set(result.restarted ?? []);

@@ -38,6 +38,7 @@ export function TeamsPage() {
   }, [registryVersion, connected]);
 
   const team = selected && teams?.find((x) => x.host === selected.host && x.team === selected.team && x.channel === selected.channel);
+  const terminalOnline = team && team.roster.some((member) => (member.mode === "tui" || member.run === "terminal") && member.status && member.status !== "offline");
 
   useEffect(() => {
     if (!team) return;
@@ -155,15 +156,15 @@ export function TeamsPage() {
               <button type="button" className="btn" onClick={() => askOrchestrator(team)}>
                 {t.askOrchestrator}
               </button>
-              {team.online === 0 && team.host === host && (
+              {!terminalOnline && team.host === host && (
                 <button type="button" className="btn-danger" disabled={removing} onClick={() => void removeTeam(team)}>
                   {t.teamRemove}
                 </button>
               )}
             </div>
             {team.host !== host && <p className="m-0 text-xs text-muted">{t.teamRemoveRemote}</p>}
-            {team.host === host && team.online > 0 && <p className="m-0 text-xs text-muted">{t.teamRemoveOnline}</p>}
-            {team.host === host && team.online === 0 && <p className="m-0 text-xs text-muted">{t.teamRemoveDesc}</p>}
+            {team.host === host && terminalOnline && <p className="m-0 text-xs text-muted">{t.teamRemoveOnline}</p>}
+            {team.host === host && !terminalOnline && <p className="m-0 text-xs text-muted">{t.teamRemoveDesc}</p>}
             {removeError && <p role="alert" className="m-0 text-xs text-danger">{removeError}</p>}
             {team.rosterFile && team.rosterFile.state !== "matches" && <RosterFileNotice file={team.rosterFile} />}
             <div className="well overflow-x-auto">
@@ -185,9 +186,10 @@ export function TeamsPage() {
                         {m.currentThread && <div className="text-[11px] text-muted">{t.currentThread}: {m.currentThread}</div>}
                       </td>
                       <td className="py-1.5 pr-3">{m.duty ?? "-"}</td>
-                      <td className="py-1.5 pr-3">{m.mode}</td>
+                      <td className="py-1.5 pr-3">{m.mode === "tui" || m.run === "terminal" ? t.teamTerminal : t.teamBackground}</td>
                       <td className="py-1.5">
                         <span className="mono text-xs">{m.waitingFor && m.status !== "offline" ? t.waiting : (m.status ?? "offline")}</span>
+                        {m.run && m.run !== "running" && <div className="text-[11px] text-muted">{t.teamRun[m.run]}</div>}
                         {m.address && <div className="mono text-[11px] text-muted">{m.address}</div>}
                         <div className="text-[11px] text-muted" title={m.dir}>{t.dir}: {m.dir}</div>
                       </td>
@@ -211,6 +213,7 @@ export function TeamsPage() {
 function RosterFileNotice({ file }: { file: NonNullable<TeamView["rosterFile"]> }) {
   const t = useT();
   const lines = [
+    ...(file.team ?? []).map((field) => field.field === "other settings" ? t.rosterOtherSettings : t.rosterFieldChanged(t.teamsTitle, field.field, field.running, field.file)),
     ...file.onlyRunning.map((name) => t.rosterOnlyRunning(name)),
     ...file.changed.flatMap((c) => c.fields.map((f) => t.rosterFieldChanged(c.member, f.field, f.running, f.file))),
     ...file.onlyInFile.map((name) => t.rosterOnlyInFile(name)),
