@@ -406,7 +406,9 @@ export class CafeClient {
         const publisher = String(digest.digestId).split(":")[0] ?? "";
         // v4-25: a waiting-only digest keeps the Thread cursor, so the waiting set is part of the key.
         const waitingKey = digest.waiting ? `|${digest.waiting.map((w) => `${w.agentId}:${w.since}`).join(",")}` : "";
-        const sinceKey = `${publisher}|${digest.channel}|${digest.since}${waitingKey}`;
+        const dialogKey = digest.headlessDialogCancellations?.length
+          ? `|headless:${JSON.stringify(digest.headlessDialogCancellations.map((w) => [w.launchId, w.count]))}` : "";
+        const sinceKey = `${publisher}|${digest.channel}|${digest.since}${waitingKey}${dialogKey}`;
         if (this.seenDigests.has(digest.digestId) || this.seenSince.has(sinceKey)) return;
         this.seenDigests.add(digest.digestId);
         this.seenSince.add(sinceKey);
