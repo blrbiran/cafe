@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { keepAlive } from "@cafe/protocol/client";
-import { Methods } from "@cafe/protocol";
+import { DIALOG_STEER_TEXT, Methods } from "@cafe/protocol";
 import { Peer, RpcError } from "@cafe/protocol/peer";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import cafe, { describeThreadEvent, formatHistory, isOrderMessage, lastAssistantText, orderPrompt } from "@cafe/pi-extension";
@@ -683,6 +683,8 @@ describe("pi extension", () => {
 
   it("does not replace a run interrupted by a human with a placeholder reply", async () => {
     const { pi, c } = await setup();
+    // #303: only a person at a terminal can take a run over.
+    pi.setMode("tui");
     const res = await c.ask({ body: "widgets?", to: "widgets@root" });
     await waitFor(() => orders(pi).length === 1);
     const closed = untilClosed(c, res.threadId, res.orderId);
@@ -694,11 +696,74 @@ describe("pi extension", () => {
 
   it("a human message after the Order inside the same run does not become the Reply", async () => {
     const { pi, c } = await setup();
+    pi.setMode("tui");
     const res = await c.ask({ body: "widgets?", to: "widgets@root" });
     await waitFor(() => orders(pi).length === 1);
     const closed = untilClosed(c, res.threadId, res.orderId);
     await run(pi, [asCustom(orders(pi)[0]!), assistant("order answer"), user("now do my thing"), assistant("human answer")]);
     expect((await closed).find((e) => e.event.type === "order.replied")?.event).toMatchObject({ text: "order answer" });
+  });
+
+  // #303: the supervisor's dialog steer reaches a headless run as a role:"user" message. It is cafe
+  // talking, not a person taking over: the model's text after it is still the Order's answer.
+  it("a headless run that gets the dialog steer still answers its Order (#303)", async () => {
+    const { pi, c } = await setup();
+    const res = await c.ask({ body: "widgets?", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 1);
+    const closed = untilClosed(c, res.threadId, res.orderId);
+    await run(pi, [asCustom(orders(pi)[0]!), assistant("opening a dialog"), user(DIALOG_STEER_TEXT), assistant("Stopped the dialog loop. 4 of 12 calls made.")]);
+    const events = await closed;
+    expect(events.find((e) => e.event.type === "order.replied")?.event).toMatchObject({ text: expect.stringContaining("Stopped the dialog loop. 4 of 12 calls made.") });
+    expect(events.some((e) => e.event.type === "order.declined")).toBe(false);
+  });
+
+  it("a headless run never freezes on a user message, even one that is not the steer (#303)", async () => {
+    const { pi, c } = await setup();
+    const res = await c.ask({ body: "widgets?", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 1);
+    const closed = untilClosed(c, res.threadId, res.orderId);
+    await run(pi, [asCustom(orders(pi)[0]!), user("some supervisor text"), assistant("7 widgets")]);
+    expect((await closed).find((e) => e.event.type === "order.replied")?.event).toMatchObject({ text: "7 widgets" });
+  });
+
+  it("cafe_reply({ finalResult }) still finishes the Order after the dialog steer (#303)", async () => {
+    const { pi, c } = await setup();
+    const res = await c.ask({ body: "widgets?", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 1);
+    const closed = untilClosed(c, res.threadId, res.orderId);
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    await pi.fire("message_end", { type: "message_end", message: asCustom(orders(pi)[0]!) }, dir);
+    await pi.fire("message_end", { type: "message_end", message: user(DIALOG_STEER_TEXT) }, dir);
+    const out = await pi.tools.get("cafe_reply").execute("f1", { finalResult: true, text: "explicit answer after steer" });
+    expect(String(out.content[0].text)).toMatch(/Final reply sent/);
+    await pi.fire("agent_end", { type: "agent_end", messages: [] }, dir);
+    await pi.fire("agent_settled", { type: "agent_settled", aborted: false }, dir);
+    expect((await closed).find((e) => e.event.type === "order.replied")?.event).toMatchObject({ text: "explicit answer after steer" });
+  });
+
+  it("a TUI does not treat cafe's own steer as a takeover (#303)", async () => {
+    const { pi, c } = await setup();
+    pi.setMode("tui");
+    const res = await c.ask({ body: "widgets?", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 1);
+    const closed = untilClosed(c, res.threadId, res.orderId);
+    await run(pi, [asCustom(orders(pi)[0]!), user(DIALOG_STEER_TEXT), assistant("answer after steer")]);
+    expect((await closed).find((e) => e.event.type === "order.replied")?.event).toMatchObject({ text: "answer after steer" });
+  });
+
+  it("a headless run stopped after repeated dialogs declines with the headless wording, never a takeover (#303)", async () => {
+    const { pi, c } = await setup();
+    const res = await c.ask({ body: "widgets?", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 1);
+    const closed = untilClosed(c, res.threadId, res.orderId);
+    const messages = [asCustom(orders(pi)[0]!), user(DIALOG_STEER_TEXT), { role: "assistant", content: [{ type: "toolCall", name: "ask_user_question" }] }];
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    for (const message of messages) await pi.fire("message_end", { type: "message_end", message }, dir);
+    await pi.fire("agent_end", { type: "agent_end", messages }, dir);
+    await pi.fire("agent_settled", { type: "agent_settled", aborted: true }, dir);
+    const declined = (await closed).find((e) => e.event.type === "order.declined")?.event as { reason?: string } | undefined;
+    expect(declined?.reason).toMatch(/^the run was stopped before an answer was produced \(headless session/);
+    expect(declined?.reason).not.toMatch(/human took over/);
   });
 
   it("an Order queued as a follow-up inside a human run is answered by the text after it", async () => {
@@ -937,6 +1002,7 @@ describe("v4-29 a cancelled Order stays cancelled", () => {
 
   it("a run the person took over is told it needs no cafe reply, not to stop its work", async () => {
     const { pi, c } = await setup();
+    pi.setMode("tui"); // #303: only a person at a terminal takes a run over
     const b = await c.ask({ body: "long task", to: "widgets@root" });
     await waitFor(() => orders(pi).length === 1);
     await pi.fire("agent_start", { type: "agent_start" }, dir);

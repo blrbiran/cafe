@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { compactHistoryText, declineStartedNote, DEFAULT_PORT, describeRosterChange, orderReplyView, waitingText, type AgentRecord, type Attachment, type ChannelDigest, type Order, type ThreadEnvelope, type WaitingFor } from "@cafe/protocol";
+import { compactHistoryText, declineStartedNote, DEFAULT_PORT, DIALOG_STEER_TEXT, describeRosterChange, orderReplyView, waitingText, type AgentRecord, type Attachment, type ChannelDigest, type Order, type ThreadEnvelope, type WaitingFor } from "@cafe/protocol";
 import { loadAgentIdentity, loadTeamMember, managedAgentResumeStore, readCafeFile } from "@cafe/protocol/cafe-file";
 import { discoverRoster } from "./roster.ts";
 import { objectParams, paramKeys, strictTool, strictToolProblem } from "./params.ts";
@@ -374,6 +374,20 @@ export function askWaitMs(): number {
 export function injectTimeoutMs(): number {
   const v = Number(process.env.CAFE_INJECT_TIMEOUT_MS);
   return Number.isFinite(v) && v > 0 ? v : DEFAULT_INJECT_TIMEOUT_MS;
+}
+
+/** A session with a person at its terminal (the same test registration uses for `mode`). */
+function isTui(ctx: Pick<ExtensionContext, "hasUI" | "mode"> | undefined): boolean {
+  return !!ctx?.hasUI && ctx.mode === "tui";
+}
+
+/** #303: the supervisor's steer after repeated cancelled dialogs (a role "user" message). */
+export function isDialogSteer(m: unknown): boolean {
+  const content = (m as { content?: unknown })?.content;
+  const text = typeof content === "string"
+    ? content
+    : Array.isArray(content) ? content.map((c) => (c as { type?: string; text?: string })?.type === "text" ? (c as { text?: string }).text ?? "" : "").join("") : "";
+  return text.trim() === DIALOG_STEER_TEXT;
 }
 
 /** True if `m` is the injected cafe-order custom message for `orderId` (pi CustomMessage shape). */
@@ -982,7 +996,7 @@ export default function cafe(pi: ExtensionAPI) {
       // r55 (#293): nobody sits at a headless session, and cafe's own cancel never reaches this line
       // (it marks the Order declined). A headless run is aborted only by the supervisor's dialog cap.
       const reason = aborted
-        ? ctxRef?.hasUI && ctxRef.mode === "tui"
+        ? isTui(ctxRef)
           ? "stopped at the terminal before an answer was produced"
           : "the run was stopped before an answer was produced (headless session: cafe stops a run that keeps opening dialogs nobody can answer; see the member's log)"
         : w.frozen
@@ -1117,7 +1131,7 @@ export default function cafe(pi: ExtensionAPI) {
         await c.connect({
           ...identity,
           concurrency: 1,
-          mode: ctx.hasUI && ctx.mode === "tui" ? "tui" : "headless",
+          mode: isTui(ctx) ? "tui" : "headless",
           agent: isOmp() ? "omp" : "pi",
           cwd: ctx.cwd,
           pid: process.pid,
@@ -1205,7 +1219,7 @@ export default function cafe(pi: ExtensionAPI) {
   // Correlate by content, not timing: the Order's run is the one whose messages contain
   // our cafe-order custom message. The Reply is the last assistant text after it and
   // before any later human (role "user") message. A run without it never replies.
-  pi.on("message_end", async (event) => {
+  pi.on("message_end", async (event, ctx) => {
     const w = current;
     if (!w) return;
     const m = event.message as { role?: string };
@@ -1224,7 +1238,12 @@ export default function cafe(pi: ExtensionAPI) {
       return;
     }
     if (!w.seen || w.frozen) return;
-    if (m.role === "user") w.frozen = true;
+    if (m.role === "user") {
+      // #303: a person takes a run over only at a terminal. A headless session has nobody there: its
+      // user messages come from cafe's supervisor (the dialog steer, which asks the model to finish
+      // its answer), so they never freeze the Order. cafe's own steer never does, even in a TUI.
+      if (isTui(ctx ?? ctxRef) && !isDialogSteer(m)) w.frozen = true;
+    }
     else if (m.role === "assistant") {
       const t = assistantRunText(m);
       if (t) w.texts.push(w.foreign ? { ...t, foreign: true } : t);
@@ -1254,7 +1273,7 @@ export default function cafe(pi: ExtensionAPI) {
   // omp 19.4 has no such events (r52 probe); do not register names it does not know.
   if (!isOmp()) pi.on("ui_prompt_start", async (event, ctx) => {
     ctxRef = ctx;
-    if (!ctx.hasUI || ctx.mode !== "tui") return;
+    if (!isTui(ctx)) return;
     const w = current?.seen ? current : undefined;
     const title = event.title?.replace(/\s+/g, " ").trim().slice(0, 120);
     dialog = {

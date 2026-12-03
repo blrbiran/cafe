@@ -6,6 +6,7 @@
 // through cafe (escalate) instead.
 
 import { StringDecoder } from "node:string_decoder";
+import { DIALOG_STEER_TEXT } from "@cafe/protocol";
 
 /**
  * #316: requests that never wait for an answer (pi and omp). Every other `extension_ui_request` with an
@@ -21,7 +22,8 @@ export interface CancelledDialog { id: string; method: string; title?: string }
 export const DIALOG_STEER_EVERY = 3;
 export const DIALOG_ABORT_AT = 10;
 export const DIALOG_WINDOW_MS = 10 * 60_000;
-export const DIALOG_STEER_TEXT = "Nobody can answer a dialog in this headless session: every dialog you open is answered as cancelled. Stop opening dialogs. If you need a decision from a person, call cafe_ask with escalate: true; otherwise finish with what you know and say what is undecided.";
+// #303: shared with the pi/omp extension, which must recognise it.
+export { DIALOG_STEER_TEXT };
 
 /** Reads the worker's stdout as JSON lines and answers every blocking dialog as cancelled. */
 export class RpcDialogCanceller {

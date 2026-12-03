@@ -566,6 +566,13 @@ export function waitingText(name: string, w: Pick<WaitingFor, "title" | "since">
   return `${name} is waiting for an answer in its terminal${w.title ? `: "${w.title}"` : ""} (since ${new Date(w.since).toLocaleTimeString()})`;
 }
 
+/**
+ * r53 (#293): what the supervisor steers a headless run with after repeated cancelled dialogs. It
+ * reaches the run as a role "user" message; #303: the pi/omp extension recognises it, so cafe's own
+ * steer is never read as a person taking the run over.
+ */
+export const DIALOG_STEER_TEXT = "Nobody can answer a dialog in this headless session: every dialog you open is answered as cancelled. Stop opening dialogs. If you need a decision from a person, call cafe_ask with escalate: true; otherwise finish with what you know and say what is undecided.";
+
 /** A Registry entry. */
 export const AgentRecord = AgentIdentity.extend({
   agentId: z.string(),
