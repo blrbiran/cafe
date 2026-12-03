@@ -1158,6 +1158,45 @@ describe("delegation continuation (#120/#197 rev.4)", () => {
     expect(text).toContain(`parent Order ${parent.orderId}`);
   }, 30_000);
 
+  // r57: a child whose close reached this session more than 250 ms after its final reply woke twice:
+  // the reply batch, then the close wake. The close wake alone carries the parent IDs, so the reply
+  // of a delegated child is shown without waking and the close wakes once.
+  it("wakes once when a delegated child's close arrives well after its final reply", async () => {
+    const { pi, c, root } = await setup();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const worker = await barista(root.addr, identity("worker", { description: "works" }), async (h) => {
+      await h.ack();
+      await gate;
+      await h.reply("SLOW-CLOSE-RESULT");
+    });
+    cleanup.push(() => worker.client.close());
+    const parent = await c.ask({ body: "build the feature", to: "widgets", deadlineMs: 60_000 });
+    await waitFor(() => orders(pi).length === 1);
+    const first = await pi.tools.get("cafe_ask").execute("d1", { body: "step one", to: "worker", delegate: true });
+    const childA = /threadId ([A-Z0-9]+)/.exec(first.content[0].text)?.[1]!;
+    await runTurn(pi, "delegated, waiting");
+    // Hold every subscriber's copy of this child's close for 600 ms (a loaded machine or a slow link).
+    const subs = (root.daemon as unknown as { subscribers: Map<string, Set<{ notify: (m: string, p: any) => void }>> }).subscribers;
+    await waitFor(() => (subs.get(childA)?.size ?? 0) > 0);
+    for (const peer of subs.get(childA)!) {
+      const notify = peer.notify.bind(peer);
+      peer.notify = (method: string, env: any) => {
+        if (env?.event?.type === "order.closed") setTimeout(() => notify(method, env), 600);
+        else notify(method, env);
+      };
+    }
+    release();
+    await untilClosed(c, childA);
+    await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-reply" && String(s.message.content).includes(`Parent Thread ${parent.threadId}`)), 5000);
+    await new Promise((r) => setTimeout(r, 400));
+    const wakes = pi.sent.filter((s) => s.message.customType === "cafe-reply" && s.options?.triggerTurn === true);
+    expect(wakes).toHaveLength(1);
+    expect(String(wakes[0]!.message.content)).toContain(`parent Order ${parent.orderId}`);
+    // The answer itself still reached the session (shown without a wake, or carried by the wake).
+    expect(pi.sent.some((s) => s.message.customType === "cafe-reply" && String(s.message.content).includes("SLOW-CLOSE-RESULT"))).toBe(true);
+  }, 30_000);
+
   // #286: the delegation branch used to consume the child's close before the waiter saw it, so
   // `delegate + wait` never returned although the child was done.
   it("returns a delegated wait with the child's answer and the parent IDs, without a second wake", async () => {

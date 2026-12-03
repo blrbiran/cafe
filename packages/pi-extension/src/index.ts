@@ -778,7 +778,9 @@ export default function cafe(pi: ExtensionAPI) {
       const interimOnly = entry.interimOnly === true;
       entry.pending = [];
       entry.interimOnly = undefined;
-      sendReply(env.threadId, entry.orderId, parts, !interimOnly, entry.lastEvent ?? "order.replied");
+      // r57: a delegated child's close wakes this session with the parent IDs (and says the reply is
+      // above); waking for the reply too made two turns when the close came > 250 ms later.
+      sendReply(env.threadId, entry.orderId, parts, !interimOnly && !delegations.has(env.threadId), entry.lastEvent ?? "order.replied");
     }, REPLY_COALESCE_MS);
   }
 
