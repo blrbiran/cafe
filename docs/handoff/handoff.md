@@ -270,8 +270,8 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
   on fixed `main` (`npm test -- --maxWorkers=2`) returned **1533 passed, 2 skipped, 3 failed**:
   `agent-state-restart` (busy Agent lacked `activeOrderId`), `e2e` (slow acked Order lost its reply),
   and `team-sessions` (child work projected after disconnect; the known load-sensitive case).
-  Serial retest of those three files passed **48/48**. The first two failures were not reproduced on
-  the pre-round baseline; do not assume they are pre-existing. The separate `test:release` on `main`
+  Serial retest of those three files passed **48/48**. The first two failures have not been checked
+  against the pre-round baseline; do not assume they are pre-existing. The separate `test:release` on `main`
   passed. **Push held** because full-suite verification is not green; no external ledger edits.
 - **Live check.** Rebuilt Web and restarted the Root from the source entry on `main`; `team start`,
   `team status`, and `doctor` checked. Teamlab 4/4 online and the file matches. Doctor showed no
