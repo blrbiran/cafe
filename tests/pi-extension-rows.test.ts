@@ -8,7 +8,7 @@ import { textRows, visibleWidth } from "../packages/pi-extension/src/rows.ts";
 // wrapping must hold for ANSI colour, CJK and emoji.
 describe("message rows (#287)", () => {
   it("never imports pi-tui", () => {
-    for (const file of ["index.ts", "rows.ts", "params.ts", "roster.ts"]) {
+    for (const file of ["cafe.ts", "rows.ts", "params.ts", "roster.ts"]) {
       const src = readFileSync(resolve(import.meta.dirname, "../packages/pi-extension/src", file), "utf8");
       expect(src, file).not.toMatch(/from\s+["']@earendil-works\/pi-tui["']|import\(\s*["']@earendil-works\/pi-tui/);
     }

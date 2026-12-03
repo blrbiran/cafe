@@ -1,14 +1,20 @@
 // #293: a headless pi/omp worker runs in `--mode rpc`, where a dialog (`ctx.ui.select/confirm/input/
 // editor`, e.g. an "ask the user" tool) becomes an `extension_ui_request` on stdout and waits for an
-// `extension_ui_response` on stdin. Nobody sits at a headless worker, so the request used to wait
+// `extension_ui_response` on stdin (omp also sends `form`, #316). Nobody sits at a headless worker, so the request used to wait
 // forever while heartbeats kept the Order alive. The supervisor answers each dialog at once with
 // `cancelled: true`: the tool returns, the model goes on, and the playbook tells it to ask the person
 // through cafe (escalate) instead.
 
 import { StringDecoder } from "node:string_decoder";
+import { DIALOG_STEER_TEXT } from "@cafe/protocol";
 
-/** Dialog methods that block until answered. Fire-and-forget methods (notify, setStatus, …) are ignored. */
-const DIALOGS = new Set(["select", "confirm", "input", "editor"]);
+/**
+ * #316: requests that never wait for an answer (pi and omp). Every other `extension_ui_request` with an
+ * id blocks until answered: pi's select/confirm/input/editor, omp's `form` (ctx.ui.formDialog, no
+ * opt-in) and `ask`, and whatever dialog a later runtime adds. Listing the blocking ones instead let
+ * omp's `form` hang a worker with no log line. omp's `cancel` withdraws an earlier request: no answer.
+ */
+const FIRE_AND_FORGET = new Set(["notify", "setStatus", "setWidget", "setTitle", "set_editor_text", "open_url", "cancel"]);
 
 export interface CancelledDialog { id: string; method: string; title?: string }
 
@@ -16,7 +22,8 @@ export interface CancelledDialog { id: string; method: string; title?: string }
 export const DIALOG_STEER_EVERY = 3;
 export const DIALOG_ABORT_AT = 10;
 export const DIALOG_WINDOW_MS = 10 * 60_000;
-export const DIALOG_STEER_TEXT = "Nobody can answer a dialog in this headless session: every dialog you open is answered as cancelled. Stop opening dialogs. If you need a decision from a person, call cafe_ask with escalate: true; otherwise finish with what you know and say what is undecided.";
+// #303: shared with the pi/omp extension, which must recognise it.
+export { DIALOG_STEER_TEXT };
 
 /** Reads the worker's stdout as JSON lines and answers every blocking dialog as cancelled. */
 export class RpcDialogCanceller {
@@ -71,7 +78,7 @@ export class RpcDialogCanceller {
       if (!line.startsWith("{") || !line.includes("extension_ui_request")) continue;
       let frame: { type?: unknown; id?: unknown; method?: unknown; title?: unknown };
       try { frame = JSON.parse(line); } catch { continue; }
-      if (frame.type !== "extension_ui_request" || typeof frame.id !== "string" || typeof frame.method !== "string" || !DIALOGS.has(frame.method)) continue;
+      if (frame.type !== "extension_ui_request" || typeof frame.id !== "string" || typeof frame.method !== "string" || FIRE_AND_FORGET.has(frame.method)) continue;
       this.respond(`${JSON.stringify({ type: "extension_ui_response", id: frame.id, cancelled: true })}\n`);
       this.onCancel({ id: frame.id, method: frame.method, ...(typeof frame.title === "string" ? { title: frame.title.slice(0, 200) } : {}) });
       this.limit();

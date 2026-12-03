@@ -71,6 +71,7 @@ export interface TeamView {
     name: string;
     duty?: string;
     mode: string;
+    run?: import("@cafe/protocol").MemberRunState;
     dir: string;
     observer?: boolean;
     address?: string;

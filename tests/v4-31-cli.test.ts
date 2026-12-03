@@ -97,6 +97,13 @@ describe("v4-31 a worktree's copy of the roster (#302)", () => {
     expect(sync.status).not.toBe(0);
     expect(sync.stderr).toContain("looks like a copy of the team roster at");
     expect(sync.stderr).toContain(`--dir '${team}'`);
+    // r58 (#302): doctor's identity check finds the same root and never recommends the copy.
+    const doctor = await run(inside, d.home, d.addr, "doctor");
+    const identity = doctor.stdout.split("\n").filter((l) => /identity/.test(l) || /^\s+next: cafe team status/.test(l)).join("\n");
+    expect(identity).toContain(`${join(team, ".cafe")} (team lab, 3 members)`);
+    expect(identity).toContain(`is a copy (for example a git worktree)`);
+    expect(identity).toContain(`cafe team status --dir '${team}'`);
+    expect(identity).not.toContain(`--dir '${inside}'`);
     // An explicit --dir is used as given.
     const explicit = await run(team, d.home, d.addr, "team", "status", "--dir", inside);
     expect(explicit.stderr).not.toContain("is a copy");
@@ -123,7 +130,7 @@ describe("v4-31 a running team whose .cafe file is gone", () => {
 });
 
 describe("v4-31 helpers", () => {
-  const synced = (rosterDir: string, team = "lab"): SyncedRoster => ({ rosterDir, team, channel: "lab", members: [], wanted: [], file: { state: "matches", onlyInFile: [], onlyRunning: [], changed: [] } });
+  const synced = (rosterDir: string, team = "lab"): SyncedRoster => ({ rosterDir, team, channel: "lab", members: [], desired: [], file: { state: "matches", onlyInFile: [], onlyRunning: [], changed: [] } });
   it("a nested team with another name, or a plain subdirectory without .git, is not a copy", () => {
     const root = realpathSync(join(dirname(fileURLToPath(import.meta.url)), ".."));
     expect(copyOfSyncedRoot({ rosterDir: join(root, "tests"), team: { name: "other", channel: "lab" } }, [synced(root)])).toBeUndefined();

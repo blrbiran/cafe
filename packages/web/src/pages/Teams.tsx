@@ -2,8 +2,8 @@ import { isOrchestratorDuty } from "@cafe/protocol";
 import { useEffect, useState } from "react";
 import { api, type TeamView } from "../api.ts";
 import { useT } from "../i18n.ts";
-import { navigate } from "../route.ts";
-import { openComposer, setChannel, useStore } from "../store.ts";
+import { navigate, useRoute, withChannel, type TeamRef } from "../route.ts";
+import { openComposer, routeChannel, setChannel, useStore } from "../store.ts";
 import { Dot, Empty, ObserverBadge, PageHeader, Pill, WaitLine } from "../ui/bits.tsx";
 
 /** Teams page (v4-11): one card per team, a roster drawer, and channel-scoped actions. */
@@ -18,7 +18,13 @@ export function TeamsPage() {
   const [unavailable, setUnavailable] = useState(false);
   // #141: a roster changes with the registry, not with an unrelated conversation. Depending on
   // thread activity refetched /api/teams for every event in every other Thread.
-  const [selected, setSelected] = useState<string>();
+  // #309: the open drawer lives in the URL (#/teams?host=…&team=…&channel=…), so a link from the
+  // Agents page opens it and refresh/back/forward restore it. Closing goes back to plain #/teams.
+  const route = useRoute();
+  const selected = route.page === "teams" ? route.team : undefined;
+  const setSelected = (x: TeamRef | undefined) => {
+    location.hash = withChannel(x ? { page: "teams", team: { host: x.host, team: x.team, channel: x.channel } } : { page: "teams" }, routeChannel());
+  };
 
   useEffect(() => {
     let alive = true;
@@ -31,7 +37,8 @@ export function TeamsPage() {
     };
   }, [registryVersion, connected]);
 
-  const team = teams?.find((x) => `${x.host}/${x.team}/${x.channel}` === selected);
+  const team = selected && teams?.find((x) => x.host === selected.host && x.team === selected.team && x.channel === selected.channel);
+  const terminalOnline = team && team.roster.some((member) => (member.mode === "tui" || member.run === "terminal") && member.status && member.status !== "offline");
 
   useEffect(() => {
     if (!team) return;
@@ -81,7 +88,7 @@ export function TeamsPage() {
               key={key}
               type="button"
               className="card flex flex-col gap-2.5 p-4 text-left hover:border-line-strong"
-              onClick={() => setSelected(key)}
+              onClick={() => setSelected(x)}
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="flex items-center gap-2 text-base font-semibold text-fg-strong">
@@ -149,15 +156,15 @@ export function TeamsPage() {
               <button type="button" className="btn" onClick={() => askOrchestrator(team)}>
                 {t.askOrchestrator}
               </button>
-              {team.online === 0 && team.host === host && (
+              {!terminalOnline && team.host === host && (
                 <button type="button" className="btn-danger" disabled={removing} onClick={() => void removeTeam(team)}>
                   {t.teamRemove}
                 </button>
               )}
             </div>
             {team.host !== host && <p className="m-0 text-xs text-muted">{t.teamRemoveRemote}</p>}
-            {team.host === host && team.online > 0 && <p className="m-0 text-xs text-muted">{t.teamRemoveOnline}</p>}
-            {team.host === host && team.online === 0 && <p className="m-0 text-xs text-muted">{t.teamRemoveDesc}</p>}
+            {team.host === host && terminalOnline && <p className="m-0 text-xs text-muted">{t.teamRemoveOnline}</p>}
+            {team.host === host && !terminalOnline && <p className="m-0 text-xs text-muted">{t.teamRemoveDesc}</p>}
             {removeError && <p role="alert" className="m-0 text-xs text-danger">{removeError}</p>}
             {team.rosterFile && team.rosterFile.state !== "matches" && <RosterFileNotice file={team.rosterFile} />}
             <div className="well overflow-x-auto">
@@ -179,9 +186,10 @@ export function TeamsPage() {
                         {m.currentThread && <div className="text-[11px] text-muted">{t.currentThread}: {m.currentThread}</div>}
                       </td>
                       <td className="py-1.5 pr-3">{m.duty ?? "-"}</td>
-                      <td className="py-1.5 pr-3">{m.mode}</td>
+                      <td className="py-1.5 pr-3">{m.mode === "tui" || m.run === "terminal" ? t.teamTerminal : t.teamBackground}</td>
                       <td className="py-1.5">
                         <span className="mono text-xs">{m.waitingFor && m.status !== "offline" ? t.waiting : (m.status ?? "offline")}</span>
+                        {m.run && m.run !== "running" && <div className="text-[11px] text-muted">{t.teamRun[m.run]}</div>}
                         {m.address && <div className="mono text-[11px] text-muted">{m.address}</div>}
                         <div className="text-[11px] text-muted" title={m.dir}>{t.dir}: {m.dir}</div>
                       </td>
@@ -205,6 +213,7 @@ export function TeamsPage() {
 function RosterFileNotice({ file }: { file: NonNullable<TeamView["rosterFile"]> }) {
   const t = useT();
   const lines = [
+    ...(file.team ?? []).map((field) => field.field === "other settings" ? t.rosterOtherSettings : t.rosterFieldChanged(t.teamsTitle, field.field, field.running, field.file)),
     ...file.onlyRunning.map((name) => t.rosterOnlyRunning(name)),
     ...file.changed.flatMap((c) => c.fields.map((f) => t.rosterFieldChanged(c.member, f.field, f.running, f.file))),
     ...file.onlyInFile.map((name) => t.rosterOnlyInFile(name)),

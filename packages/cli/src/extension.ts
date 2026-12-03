@@ -1,6 +1,7 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 
 export type HostAgent = "pi" | "omp";
@@ -88,44 +89,171 @@ function saveJson(path: string, value: unknown): void {
   renameSync(tmp, path);
 }
 
+export type PiInstallWay = "extensions" | "packages";
+
 export interface PiExtensionState {
+  /** pi loads the current cafe extension (from `extensions[]`, `packages[]` or both). */
   installed: boolean;
   settingsPath: string;
   entries: string[];
   entry?: string;
+  /** #314: which settings list makes pi load it; empty when not installed. */
+  via: PiInstallWay[];
+  /** #314: the `packages[]` source that loads cafe's package, as written in settings. */
+  packageSource?: string;
+  /** #313: an `extensions[]` entry still naming cafe's old entry file (`src/index.ts`). */
+  legacyEntry?: string;
+}
+
+/**
+ * #314: resolve a settings path the way pi does — `~` and `file://` expanded, relative paths taken
+ * from the settings directory (~/.pi/agent), not from the cwd.
+ */
+function resolvePiPath(input: string, baseDir: string, home: string): string {
+  let p = input.trim();
+  if (p === "~") p = home;
+  else if (p.startsWith("~/")) p = join(home, p.slice(2));
+  else if (/^file:\/\//.test(p)) p = fileURLToPath(p);
+  return isAbsolute(p) ? resolve(p) : resolve(baseDir, p);
+}
+
+/** pi's non-local package sources; everything else is a local path. */
+function isLocalPackageSource(source: string): boolean {
+  return !/^(npm|git|github|http|https|ssh|builtin):/.test(source.trim());
+}
+
+/** Symlinks resolved as far as the path exists, so a removed file (#313's old entry) still compares. */
+function canonicalPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    const parent = dirname(path);
+    return parent === path ? path : join(canonicalPath(parent), basename(path));
+  }
+}
+
+function samePath(a: string, b: string): boolean {
+  return a === b || canonicalPath(a) === canonicalPath(b);
+}
+
+/** The published layout: the package around the bundled file, whose `pi.extensions` is only that file. */
+function manifestPackageDir(entry: string): string | undefined {
+  let dir = dirname(entry);
+  for (let i = 0; i < 3; i++) {
+    const listed: unknown = readJson(join(dir, "package.json")).pi?.extensions;
+    if (Array.isArray(listed) && listed.length && listed.every((e) => typeof e === "string" && resolve(dir, e) === entry)) return dir;
+    dir = dirname(dir);
+  }
+  return undefined;
+}
+
+/** What counts as cafe's own in pi's settings: the current entry, its package dir, and the old entry (#313). */
+function cafeTargets(source: string): { entry: string; packageDir?: string; legacy?: string } {
+  const entry = resolve(source);
+  const repoDir = extensionPackageDir(source);
+  const packageDir = repoDir ?? manifestPackageDir(entry);
+  const legacy = repoDir ? join(repoDir, "src/index.ts") : undefined;
+  return { entry, ...(packageDir ? { packageDir } : {}), ...(legacy && legacy !== entry ? { legacy } : {}) };
+}
+
+function packageSourceOf(p: unknown): string | undefined {
+  if (typeof p === "string") return p;
+  if (p && typeof p === "object" && typeof (p as { source?: unknown }).source === "string") return (p as { source: string }).source;
+  return undefined;
+}
+
+/** pi's settings, with predicates for which entries are cafe's own. */
+function piSettings(home: string, source: string) {
+  const settingsPath = piSettingsPath(home);
+  const settings = readJson(settingsPath);
+  const entries: string[] = Array.isArray(settings.extensions) ? settings.extensions.filter((e: unknown): e is string => typeof e === "string") : [];
+  const packages: unknown[] = Array.isArray(settings.packages) ? settings.packages : [];
+  const baseDir = dirname(settingsPath);
+  const t = cafeTargets(source);
+  const isCurrent = (e: string) => {
+    const r = resolvePiPath(e, baseDir, home);
+    return samePath(r, t.entry) || (t.packageDir !== undefined && samePath(r, t.packageDir));
+  };
+  const isLegacy = (e: string) => t.legacy !== undefined && samePath(resolvePiPath(e, baseDir, home), t.legacy);
+  const isCafePackage = (p: unknown) => {
+    const src = packageSourceOf(p);
+    return src !== undefined && isLocalPackageSource(src) && isCurrent(src);
+  };
+  return { settingsPath, settings, entries, packages, isCurrent, isLegacy, isCafePackage };
 }
 
 export function piExtensionState(home: string, source: string): PiExtensionState {
-  const settingsPath = piSettingsPath(home);
-  const settings = readJson(settingsPath);
-  const entries: string[] = Array.isArray(settings.extensions) ? settings.extensions.filter((e: unknown): e is string => typeof e === "string") : [];
-  const target = resolve(source);
-  const entry = entries.find((e) => resolve(e) === target);
-  return { installed: entry !== undefined, settingsPath, entries, ...(entry ? { entry } : {}) };
+  const c = piSettings(home, source);
+  const entry = c.entries.find(c.isCurrent);
+  const pkg = c.packages.find(c.isCafePackage);
+  const legacyEntry = c.entries.find(c.isLegacy);
+  const via: PiInstallWay[] = [...(entry !== undefined ? ["extensions" as const] : []), ...(pkg !== undefined ? ["packages" as const] : [])];
+  return {
+    installed: via.length > 0,
+    settingsPath: c.settingsPath,
+    entries: c.entries,
+    via,
+    ...(entry !== undefined ? { entry } : {}),
+    ...(pkg !== undefined ? { packageSource: packageSourceOf(pkg) } : {}),
+    ...(legacyEntry !== undefined ? { legacyEntry } : {}),
+  };
 }
 
-export function installPiExtension(home: string, source: string, opts: { dryRun?: boolean } = {}): { changed: boolean; alreadyInstalled: boolean; settingsPath: string; dryRun?: boolean } {
+/** #314/#313: how pi loads cafe, in one phrase for `cafe extension status` and `cafe doctor`. */
+export function describePiInstall(state: PiExtensionState): string {
+  const old = state.legacyEntry ? `; also the old entry ${state.legacyEntry} (cafe extension install removes it)` : "";
+  if (state.installed) return `installed via ${state.via.join(" and ")}${old}`;
+  if (state.legacyEntry) return `installed with the old entry ${state.legacyEntry}; run cafe extension install to switch to the new one`;
+  return "not installed";
+}
+
+export function installPiExtension(
+  home: string,
+  source: string,
+  opts: { dryRun?: boolean } = {},
+): { changed: boolean; alreadyInstalled: boolean; settingsPath: string; via: PiInstallWay[]; migratedFrom?: string; dryRun?: boolean } {
   const state = piExtensionState(home, source);
-  if (state.installed) return { changed: false, alreadyInstalled: true, settingsPath: state.settingsPath };
-  if (opts.dryRun) return { changed: true, alreadyInstalled: false, settingsPath: state.settingsPath, dryRun: true };
-  const settings = readJson(state.settingsPath);
-  settings.extensions = [...state.entries, resolve(source)];
-  saveJson(state.settingsPath, settings);
-  return { changed: true, alreadyInstalled: false, settingsPath: state.settingsPath };
+  const migratedFrom = state.legacyEntry;
+  const base = { settingsPath: state.settingsPath, ...(migratedFrom ? { migratedFrom } : {}) };
+  // #314: the package form already loads cafe; never add a second copy next to it.
+  if (state.installed && !migratedFrom) return { changed: false, alreadyInstalled: true, via: state.via, ...base };
+  if (opts.dryRun) return { changed: true, alreadyInstalled: state.installed, via: state.installed ? state.via : ["extensions"], dryRun: true, ...base };
+  const c = piSettings(home, source);
+  const target = resolve(source);
+  let entries: string[];
+  if (state.installed) {
+    // #313: already loaded the new way; the old src/index.ts entry would only fail to load.
+    entries = c.entries.filter((e) => !c.isLegacy(e));
+  } else if (migratedFrom) {
+    // #313: replace the old entry in place, so the order of the person's extensions is kept.
+    let placed = false;
+    entries = c.entries.flatMap((e) => {
+      if (!c.isLegacy(e)) return [e];
+      if (placed) return [];
+      placed = true;
+      return [target];
+    });
+  } else {
+    entries = [...c.entries, target];
+  }
+  c.settings.extensions = entries;
+  saveJson(c.settingsPath, c.settings);
+  return { changed: true, alreadyInstalled: state.installed, via: piExtensionState(home, source).via, ...base };
 }
 
-export function removePiExtension(home: string, source: string): { changed: boolean; settingsPath: string } {
-  const settingsPath = piSettingsPath(home);
-  const settings = readJson(settingsPath);
-  const entries: string[] = Array.isArray(settings.extensions) ? settings.extensions.filter((e: unknown): e is string => typeof e === "string") : [];
-  const target = resolve(source);
-  const kept = entries.filter((e) => resolve(e) !== target);
-  const changed = kept.length !== entries.length;
+export function removePiExtension(home: string, source: string): { changed: boolean; settingsPath: string; removed: { extensions: number; packages: number } } {
+  const c = piSettings(home, source);
+  // #314/#313: cafe's own entries only — the current file, its package dir, or the old src/index.ts.
+  const keptEntries = c.entries.filter((e) => !c.isCurrent(e) && !c.isLegacy(e));
+  const keptPackages = c.packages.filter((p) => !c.isCafePackage(p));
+  const removed = { extensions: c.entries.length - keptEntries.length, packages: c.packages.length - keptPackages.length };
+  const changed = removed.extensions + removed.packages > 0;
   if (changed) {
-    settings.extensions = kept;
-    saveJson(settingsPath, settings);
+    if (removed.extensions) c.settings.extensions = keptEntries;
+    if (removed.packages) c.settings.packages = keptPackages;
+    saveJson(c.settingsPath, c.settings);
   }
-  return { changed, settingsPath };
+  return { changed, settingsPath: c.settingsPath, removed };
 }
 
 /** The host's own install command: omp links packages and single files the same way. */

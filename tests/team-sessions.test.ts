@@ -365,20 +365,15 @@ describe("team sessions (v4-13)", () => {
     expect(fromAlpha.decision.targets).not.toContain(bo.rec.agentId);
   });
 
-  it("removes a roster through the API only after its members stop (#113)", async () => {
+  it("removes a roster through the API while a headless member is online", async () => {
     const d = await startDaemon("ts9", { mode: "root", timing: { ...FAST, graceMs: 60 } });
     cleanup.push(d.stop);
     d.daemon.publishRoster(d.home, team("shop", [{ name: "orch", duty: "orchestrator" }]));
     const orch = await connect(d.addr, "orch", "orchestrator", "shop");
+    cleanup.push(() => orch.client.close());
     const host = d.daemon.host;
     const del = (h = host) => fetch(`http://${d.addr}/api/teams?team=shop&host=${encodeURIComponent(h)}`, { method: "DELETE" });
 
-    const refused = await del();
-    expect(refused.status).toBe(409);
-    expect(d.daemon.teams()).toHaveLength(1);
-
-    orch.client.close();
-    await waitFor(() => d.daemon.registry.get(orch.rec.agentId) === undefined, 5000);
     const ok = await del();
     expect(ok.status, await ok.text()).toBe(200);
     expect(d.daemon.teams()).toHaveLength(0);

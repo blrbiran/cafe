@@ -113,6 +113,7 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
     assignmentRelayFixture: opts.assignmentRelayFixture, rosterAckFixture: opts.rosterAckFixture,
     testTeamRosterAckFeature: opts.testTeamRosterAckFeature,
   });
+  daemon.setSupervisorBooting(!opts.noSupervisor);
   // Load the router in the background: loading pi's model runtime has taken tens of seconds, and the
   // Web, the Agents and the CLI must not wait for it. An Order that arrives meanwhile waits for it.
   daemon.startRouter();
@@ -304,6 +305,7 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
         probeScript: defaultProbeScript(),
       });
       daemon.restoreLocalRosterWriteScopes(supervisor);
+      daemon.prepareSupervisorRestore(supervisor);
       const { reaped, skipped, notes } = await supervisor.restore((rosterDir, team) => {
         // An interrupted sync finishes only if the file still says what it was applying.
         if (!rosterFileMatches(rosterDir, team)) throw new Error("roster changed since the last sync; run cafe team sync");
@@ -316,14 +318,15 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
         const drift = rosterDrift(rosterDir, team);
         return drift.state === "matches" ? undefined
           : `${rosterDir}: the .cafe file differs from the running team (${rosterDriftSummary(drift)}); restored the members from the last sync; run cafe team sync --dir ${rosterDir} to apply the file`;
-      });
-      daemon.supervisor = supervisor;
+      }, (team, interrupted) => daemon.skipSavedTeam(team, interrupted));
       await daemon.recoverTeamRelocation();
       if (reaped) daemon.log(`reaped ${reaped} barista worker group(s) left by a previous daemon`);
       for (const why of skipped) daemon.log(`barista restore/reap skipped: ${why}`);
       for (const note of notes) daemon.log(`barista restore: ${note}`);
     } catch (err) {
       daemon.log(`barista supervisor unavailable: ${(err as Error).message}`);
+    } finally {
+      daemon.setSupervisorBooting(false);
     }
   }
   daemon.recover();

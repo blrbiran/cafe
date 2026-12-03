@@ -32,6 +32,16 @@ export async function readProcessStart(pid: number): Promise<string | null> {
   }
 }
 
+/** The OS process group of a live PID. */
+export async function readProcessGroup(pid: number): Promise<number | undefined> {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
+  try {
+    const { stdout } = await execFileAsync("/bin/ps", ["-o", "pgid=", "-p", String(pid)], { encoding: "utf8", timeout: 1000 });
+    const value = Number(stdout.trim());
+    return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+  } catch { return undefined; }
+}
+
 /** "present" while any member of process group `pgid` exists. Copied from ccloop reapRunProcesses defaultProbe. */
 export function probeGroup(pgid: number): "gone" | "present" | { error: string } {
   try {

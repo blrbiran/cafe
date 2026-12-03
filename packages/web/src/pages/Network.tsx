@@ -163,9 +163,12 @@ export function NetworkPage() {
                   </div>
                 )}
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <button type="button" className="btn-sm" aria-busy={busy === `test:${d.host}`} onClick={() => test(d.host)}>
-                    {busy === `test:${d.host}` ? t.hostTesting : t.hostTest}
-                  </button>
+                  {/* #312: the daemon answers its own Host with online/0ms; the page itself proves it. */}
+                  {!isThis && (
+                    <button type="button" className="btn-sm" aria-busy={busy === `test:${d.host}`} onClick={() => test(d.host)}>
+                      {busy === `test:${d.host}` ? t.hostTesting : t.hostTest}
+                    </button>
+                  )}
                   {!isThis && isRoot && !d.online && !d.refused && (
                     <button type="button" className="btn-sm" aria-busy={busy === `reconnect:${d.host}`} onClick={() => reconnect(d.host)}>
                       {t.hostReconnect}

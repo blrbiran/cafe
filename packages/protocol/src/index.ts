@@ -141,6 +141,9 @@ export const TeamSpec = z.object({
 });
 export type TeamSpec = z.infer<typeof TeamSpec>;
 
+/** How this Host is running a headless roster member. */
+export type MemberRunState = "running" | "starting" | "stopped" | "held" | "terminal" | "failed";
+
 export const TeamAgent = z.enum(["pi", "omp", "codex", "claude"]);
 const TeamBin = z.enum(["pi", "omp"]);
 
@@ -425,6 +428,9 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       // v4-28 (#297): on pi/omp the run's closing text is the reply; a short "done" alone hid the
       // evidence. codex/claude members reply with cafe_reply themselves, so the line is not theirs.
       ...(confined ? [] : ["- End your run with the complete answer, including the evidence; a short closing line alone loses it."]),
+      // #304: "I'll reply later" closed the Order as done and the result never arrived. Only pi/omp
+      // have the report tool for a result that comes after the close.
+      `- Never end your turn with a promise to reply later: when your answer depends on something that has not happened yet (a background task, CI, another agent), wait for it within this run, or say plainly that this run has no result yet.${confined ? "" : " If the result arrives after the Order closed, send it with cafe_reply({ reportThreadId, reportOrderId, text })."}`,
       "- Need a decision or a clarification? Escalate to the asker with escalate: true; do not ask the whole team.",
       // #293: a dialog tool waits on this session's terminal, where nobody may be (headless: never);
       // the Order then looks busy forever. The asker only sees what goes through cafe.
@@ -507,6 +513,7 @@ export const AgentIdentity = CafeFile.extend({
   /** Local directory holding the roster `.cafe` (same Host only; lets the daemon read the full roster). */
   teamDir: z.string().optional(),
   memberLaunchHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  supervisedSession: z.literal(true).optional(),
   durableAssignments: z.literal(true).optional(),
   /** Free-form responsibility label used as a routing signal. */
   duty: z.string().min(1).max(64).optional(),
@@ -548,7 +555,7 @@ export function channelsOf(a: { channels?: string[] }): string[] {
  * clipped by the reporter; views quote it.
  */
 export const WaitingFor = z.object({
-  kind: z.enum(["select", "confirm", "input", "editor", "custom"]),
+  kind: z.enum(["select", "confirm", "input", "editor", "custom", "ask"]),
   // Untrusted model text shown in terminals and prompts: control characters (ESC/OSC, C1) removed.
   title: z.string().max(120).transform((t) => t.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")).optional(),
   since: z.number(),
@@ -561,6 +568,13 @@ export type WaitingFor = z.infer<typeof WaitingFor>;
 export function waitingText(name: string, w: Pick<WaitingFor, "title" | "since">): string {
   return `${name} is waiting for an answer in its terminal${w.title ? `: "${w.title}"` : ""} (since ${new Date(w.since).toLocaleTimeString()})`;
 }
+
+/**
+ * r53 (#293): what the supervisor steers a headless run with after repeated cancelled dialogs. It
+ * reaches the run as a role "user" message; #303: the pi/omp extension recognises it, so cafe's own
+ * steer is never read as a person taking the run over.
+ */
+export const DIALOG_STEER_TEXT = "Nobody can answer a dialog in this headless session: every dialog you open is answered as cancelled. Stop opening dialogs. If you need a decision from a person, call cafe_ask with escalate: true; otherwise finish with what you know and say what is undecided.";
 
 /** A Registry entry. */
 export const AgentRecord = AgentIdentity.extend({
@@ -1181,10 +1195,10 @@ export function rosterDriftLines(drift: RosterDrift): string[] {
   if (drift.state === "missing") return ["the .cafe file is missing"];
   if (drift.state === "unreadable") return [`the .cafe file cannot be read: ${drift.error ?? "unknown error"}`];
   const field = (f: { field: string; running?: string; file?: string }) =>
-    f.field === "description" ? "description changed in the file" : `${f.field} ${f.running ?? "(none)"} → ${f.file ?? "(none)"} in the file`;
+    f.field === "description" || (f.running === undefined && f.file === undefined) ? `${f.field} changed in the file` : `${f.field} ${f.running ?? "(none)"} → ${f.file ?? "(none)"} in the file`;
   const narrowing = (c: RosterDrift["changed"][number]) => c.fields.some((f) => f.field === "access" && f.file === "read-only") ? 0 : 1;
   return [
-    ...(drift.team ?? []).map((f) => `team ${field(f)}`),
+    ...(drift.team ?? []).map((f) => f.field === "other settings" ? "other settings changed in the file" : `team ${field(f)}`),
     ...drift.onlyRunning.map((name) => `${name}: running, not in the file (sync would stop it)`),
     ...[...drift.changed].sort((a, b) => narrowing(a) - narrowing(b)).map((c) => `${c.member}: ${c.fields.map(field).join("; ")}`),
     ...drift.onlyInFile.map((name) => `${name}: only in the file (sync adds it)`),
@@ -1295,6 +1309,7 @@ export const ChannelDigest = z.object({
       parentThreadId: z.string().optional(),
       /** #123: the latest reply, so an observer can tell a real answer from a silent close. */
       lastReplier: z.string().optional(),
+      lastReplierAddress: z.string().optional(),
       lastReplyAt: z.number().optional(),
       /**
        * A preview: a reply over 400 chars keeps its first 120 and last 280 chars joined by " … "

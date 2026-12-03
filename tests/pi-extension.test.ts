@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { keepAlive } from "@cafe/protocol/client";
-import { Methods } from "@cafe/protocol";
+import { DIALOG_STEER_TEXT, Methods } from "@cafe/protocol";
 import { Peer, RpcError } from "@cafe/protocol/peer";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import cafe, { describeThreadEvent, formatHistory, isOrderMessage, lastAssistantText, orderPrompt } from "@cafe/pi-extension";
@@ -365,10 +365,10 @@ describe("pi extension", () => {
     expect(entry.lastReplyTruncated).toBe(true);
     expect(entry.lastReplyLength).toBe(11 + 1985 + 19 + 180);
     const shown = pi.sent.find((s) => s.message.customType === "cafe-digest" && s.message.content.includes("NODE_TOO_OLD"))!;
-    expect(shown.message.content).toContain("chars; start and end shown");
+    expect(shown.message.content).toContain("chars; the middle is not shown");
     // v4-26 rev.3: the line names its Thread and how to read all of it.
     expect(shown.message.content).toMatch(/\[thread \w+\]/);
-    expect(shown.message.content).toMatch(/cafe_result\(\{ threadId: "\w+" \}\) reads it all/);
+    expect(shown.message.content).toMatch(/cafe_result\(\{ threadId: "\w+" \}\) before saying what worker#1@root did/);
   });
 
   it("observes failures omitted from the visible digest while busy", async () => {
@@ -683,6 +683,8 @@ describe("pi extension", () => {
 
   it("does not replace a run interrupted by a human with a placeholder reply", async () => {
     const { pi, c } = await setup();
+    // #303: only a person at a terminal can take a run over.
+    pi.setMode("tui");
     const res = await c.ask({ body: "widgets?", to: "widgets@root" });
     await waitFor(() => orders(pi).length === 1);
     const closed = untilClosed(c, res.threadId, res.orderId);
@@ -694,11 +696,74 @@ describe("pi extension", () => {
 
   it("a human message after the Order inside the same run does not become the Reply", async () => {
     const { pi, c } = await setup();
+    pi.setMode("tui");
     const res = await c.ask({ body: "widgets?", to: "widgets@root" });
     await waitFor(() => orders(pi).length === 1);
     const closed = untilClosed(c, res.threadId, res.orderId);
     await run(pi, [asCustom(orders(pi)[0]!), assistant("order answer"), user("now do my thing"), assistant("human answer")]);
     expect((await closed).find((e) => e.event.type === "order.replied")?.event).toMatchObject({ text: "order answer" });
+  });
+
+  // #303: the supervisor's dialog steer reaches a headless run as a role:"user" message. It is cafe
+  // talking, not a person taking over: the model's text after it is still the Order's answer.
+  it("a headless run that gets the dialog steer still answers its Order (#303)", async () => {
+    const { pi, c } = await setup();
+    const res = await c.ask({ body: "widgets?", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 1);
+    const closed = untilClosed(c, res.threadId, res.orderId);
+    await run(pi, [asCustom(orders(pi)[0]!), assistant("opening a dialog"), user(DIALOG_STEER_TEXT), assistant("Stopped the dialog loop. 4 of 12 calls made.")]);
+    const events = await closed;
+    expect(events.find((e) => e.event.type === "order.replied")?.event).toMatchObject({ text: expect.stringContaining("Stopped the dialog loop. 4 of 12 calls made.") });
+    expect(events.some((e) => e.event.type === "order.declined")).toBe(false);
+  });
+
+  it("a headless run never freezes on a user message, even one that is not the steer (#303)", async () => {
+    const { pi, c } = await setup();
+    const res = await c.ask({ body: "widgets?", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 1);
+    const closed = untilClosed(c, res.threadId, res.orderId);
+    await run(pi, [asCustom(orders(pi)[0]!), user("some supervisor text"), assistant("7 widgets")]);
+    expect((await closed).find((e) => e.event.type === "order.replied")?.event).toMatchObject({ text: "7 widgets" });
+  });
+
+  it("cafe_reply({ finalResult }) still finishes the Order after the dialog steer (#303)", async () => {
+    const { pi, c } = await setup();
+    const res = await c.ask({ body: "widgets?", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 1);
+    const closed = untilClosed(c, res.threadId, res.orderId);
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    await pi.fire("message_end", { type: "message_end", message: asCustom(orders(pi)[0]!) }, dir);
+    await pi.fire("message_end", { type: "message_end", message: user(DIALOG_STEER_TEXT) }, dir);
+    const out = await pi.tools.get("cafe_reply").execute("f1", { finalResult: true, text: "explicit answer after steer" });
+    expect(String(out.content[0].text)).toMatch(/Final reply sent/);
+    await pi.fire("agent_end", { type: "agent_end", messages: [] }, dir);
+    await pi.fire("agent_settled", { type: "agent_settled", aborted: false }, dir);
+    expect((await closed).find((e) => e.event.type === "order.replied")?.event).toMatchObject({ text: "explicit answer after steer" });
+  });
+
+  it("a TUI does not treat cafe's own steer as a takeover (#303)", async () => {
+    const { pi, c } = await setup();
+    pi.setMode("tui");
+    const res = await c.ask({ body: "widgets?", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 1);
+    const closed = untilClosed(c, res.threadId, res.orderId);
+    await run(pi, [asCustom(orders(pi)[0]!), user(DIALOG_STEER_TEXT), assistant("answer after steer")]);
+    expect((await closed).find((e) => e.event.type === "order.replied")?.event).toMatchObject({ text: "answer after steer" });
+  });
+
+  it("a headless run stopped after repeated dialogs declines with the headless wording, never a takeover (#303)", async () => {
+    const { pi, c } = await setup();
+    const res = await c.ask({ body: "widgets?", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 1);
+    const closed = untilClosed(c, res.threadId, res.orderId);
+    const messages = [asCustom(orders(pi)[0]!), user(DIALOG_STEER_TEXT), { role: "assistant", content: [{ type: "toolCall", name: "ask_user_question" }] }];
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    for (const message of messages) await pi.fire("message_end", { type: "message_end", message }, dir);
+    await pi.fire("agent_end", { type: "agent_end", messages }, dir);
+    await pi.fire("agent_settled", { type: "agent_settled", aborted: true }, dir);
+    const declined = (await closed).find((e) => e.event.type === "order.declined")?.event as { reason?: string } | undefined;
+    expect(declined?.reason).toMatch(/^the run was stopped before an answer was produced \(headless session/);
+    expect(declined?.reason).not.toMatch(/human took over/);
   });
 
   it("an Order queued as a follow-up inside a human run is answered by the text after it", async () => {
@@ -937,6 +1002,7 @@ describe("v4-29 a cancelled Order stays cancelled", () => {
 
   it("a run the person took over is told it needs no cafe reply, not to stop its work", async () => {
     const { pi, c } = await setup();
+    pi.setMode("tui"); // #303: only a person at a terminal takes a run over
     const b = await c.ask({ body: "long task", to: "widgets@root" });
     await waitFor(() => orders(pi).length === 1);
     await pi.fire("agent_start", { type: "agent_start" }, dir);
@@ -1709,10 +1775,146 @@ describe("a TUI member waiting at a dialog (v4-25)", () => {
     expect(again?.messages).toBeUndefined();
   });
 
+  it("uses the running tool as the title of a pi custom dialog and forgets it when the tool ends", async () => {
+    const { root, pi } = await setup();
+    pi.setMode("tui");
+    const waiting = () => root.daemon.registry.all().find((r) => r.name === "widgets")?.waitingFor;
+    const tool = { toolName: "ask_user_question", toolCallId: "a" };
+    await pi.fire("tool_execution_start", tool, dir);
+    await pi.fire("ui_prompt_start", { kind: "custom" }, dir);
+    await waitFor(() => waiting()?.title === tool.toolName);
+    await pi.fire("ui_prompt_end", {}, dir);
+    await pi.fire("tool_execution_end", tool, dir);
+    await pi.fire("ui_prompt_start", { kind: "custom" }, dir);
+    await waitFor(() => waiting()?.kind === "custom" && !waiting()?.title);
+  });
+
+  it("reports only omp's built-in ask in a TUI and clears it on tool end", async () => {
+    process.env.CAFE_HOST_AGENT = "omp";
+    const { root, pi } = await setup();
+    pi.setMode("tui");
+    const waiting = () => root.daemon.registry.all().find((r) => r.name === "widgets")?.waitingFor;
+    const other = { toolName: "ask_user_question", toolCallId: "other" };
+    const ask = { toolName: "ask", toolCallId: "a", args: { html: "<form><fieldset><legend>Which branch?</legend><input name='branch'></fieldset></form>" } };
+    await pi.fire("tool_execution_start", other, dir);
+    await pi.fire("tool_execution_start", ask, dir);
+    await waitFor(() => waiting()?.kind === "ask");
+    expect(waiting()?.title).toBe("Which branch?");
+    await pi.fire("tool_execution_end", other, dir);
+    expect(waiting()?.kind).toBe("ask");
+    await pi.fire("tool_execution_end", ask, dir);
+    expect(waiting()).toBeUndefined();
+  });
+
   it("a dialog in a headless (rpc) session costs no status traffic", async () => {
     const { root, pi } = await setup();
     await pi.fire("ui_prompt_start", { type: "ui_prompt_start", reason: "ui_prompt", kind: "confirm", title: "x" }, dir);
     await new Promise((r) => setTimeout(r, 200));
     expect(root.daemon.registry.all().find((r) => r.address === "widgets#1@root")?.waitingFor).toBeUndefined();
+  });
+});
+
+// #304: a member ended its run with "I'll reply later"; the Order closed `done` and the later result
+// had no way back. The result can be reported, and a run woken by something else is told how.
+describe("a result that arrives after the Order closed (#304)", () => {
+  async function answered(pi: ReturnType<typeof fakePi>, c: Awaited<ReturnType<typeof setup>>["c"], n = 1) {
+    const res = await c.ask({ body: `job ${n}`, to: "widgets@root" });
+    await waitFor(() => orders(pi).length === n);
+    const closed = untilClosed(c, res.threadId, res.orderId);
+    await runTurn(pi, "the task runs in the background; no result yet");
+    await closed;
+    return res;
+  }
+  const start = async (pi: ReturnType<typeof fakePi>, extra: Record<string, unknown> = {}) =>
+    (await pi.fire("before_agent_start", { type: "before_agent_start", prompt: "", systemPromptOptions: { sections: {} }, ...extra }, dir)) as { message?: any } | undefined;
+  const background = { messageType: "custom", message: { role: "custom", customType: "background-task", content: "done" } };
+
+  it("cafe_reply({ finalResult, reportThreadId, reportOrderId }) with no active Order reports the late result", async () => {
+    const { root, pi, c } = await setup();
+    const res = await answered(pi, c);
+    const out = await pi.tools.get("cafe_reply").execute("l1", { finalResult: true, reportThreadId: res.threadId, reportOrderId: res.orderId, text: "LONG-DONE" });
+    expect(String(out.content[0].text)).toMatch(/Report added/);
+    expect(root.daemon.thread(res.threadId)!.meta.finalReport).toMatchObject({ orderId: res.orderId, text: "LONG-DONE" });
+  });
+
+  it("the same call is still refused for a cancelled Order (v4-29)", async () => {
+    const { pi, c } = await setup();
+    const b = await c.ask({ body: "long task", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 1);
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    await pi.fire("message_end", { type: "message_end", message: asCustom(orders(pi)[0]!) }, dir);
+    await c.cancel(b.threadId);
+    await waitFor(() => pi.notices.some((n) => n.includes("was cancelled")));
+    await expect(pi.tools.get("cafe_reply").execute("l2", { finalResult: true, reportThreadId: b.threadId, reportOrderId: b.orderId, text: "x" }))
+      .rejects.toThrow(/cancelled/);
+  });
+
+  it("tells a run woken by something else which Order it last finished, once, without waking anything", async () => {
+    const { pi, c } = await setup();
+    const res = await answered(pi, c);
+    // cafe's own wakes carry their own instructions and do not use up the note.
+    expect((await start(pi, { messageType: "custom", message: { role: "custom", customType: "cafe-reply" } }))?.message).toBeUndefined();
+    const sent = pi.sent.length;
+    const note = (await start(pi, background))?.message;
+    expect(note).toMatchObject({ customType: "cafe-late-result", display: true });
+    expect(String(note.content)).toContain(`cafe_reply({ reportThreadId: "${res.threadId}", reportOrderId: "${res.orderId}", text })`);
+    expect(pi.sent).toHaveLength(sent);
+    expect((await start(pi, background))?.message).toBeUndefined();
+  });
+
+  it("says nothing to a person's own prompt in a TUI, after 6 hours, or while a newer Order is active", async () => {
+    const { pi, c } = await setup();
+    await answered(pi, c);
+    pi.setMode("tui");
+    expect((await start(pi, { messageType: "user", prompt: "hello" }))?.message).toBeUndefined();
+    pi.setMode("rpc");
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 6 * 60 * 60_000 + 1000);
+    try {
+      expect((await start(pi, background))?.message).toBeUndefined();
+    } finally {
+      clock.mockRestore();
+    }
+    await c.ask({ body: "next", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 2);
+    expect((await start(pi, { messageType: "custom", message: asCustom(orders(pi)[1]!) }))?.message).toBeUndefined();
+    expect((await start(pi, background))?.message).toBeUndefined();
+  });
+
+  it("points only at the most recent Order: a newer one that did not finish drops the older note", async () => {
+    const { pi, c } = await setup();
+    await answered(pi, c);
+    const next = await c.ask({ body: "next", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 2);
+    const closed = untilClosed(c, next.threadId, next.orderId);
+    await run(pi, [asCustom(orders(pi)[1]!)]);
+    await closed;
+    expect((await start(pi, background))?.message).toBeUndefined();
+  });
+
+  it("adds the note to omp's first model context when a background wake skips before_agent_start", async () => {
+    process.env.CAFE_HOST_AGENT = "omp";
+    const { pi, c } = await setup();
+    const res = await c.ask({ body: "job", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 1);
+    const closed = untilClosed(c, res.threadId, res.orderId);
+    await runTurn(pi, "no result yet");
+    await closed;
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    const messages = [background.message];
+    const context = { type: "context", messages };
+    const result = await pi.fire("context", context, dir) as { messages: typeof messages } | undefined;
+    expect(result?.messages.at(-1)?.content).toContain(res.orderId);
+    expect(await pi.fire("context", context, dir)).toBeUndefined();
+  });
+
+  it("an explicit cafe_reply({ finalResult }) finishes the Order for the note too", async () => {
+    const { pi, c } = await setup();
+    const res = await c.ask({ body: "job", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 1);
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    await pi.fire("message_end", { type: "message_end", message: asCustom(orders(pi)[0]!) }, dir);
+    await pi.tools.get("cafe_reply").execute("l3", { finalResult: true, text: "started it" });
+    await pi.fire("agent_settled", { type: "agent_settled", aborted: false }, dir);
+    expect(String((await start(pi, background))?.message?.content)).toContain(res.orderId);
   });
 });

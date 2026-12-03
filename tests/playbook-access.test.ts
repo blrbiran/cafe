@@ -140,3 +140,19 @@ describe("registration playbook carries the member's access (v4-24)", () => {
     expect(renderTeamPlaybook({ team: "lab", channel: "lab", self: roster[1]!, orchestrator: "orch", roster, runtime: "claude" })).not.toContain("End your run with the complete answer");
   });
 });
+
+// #304: "I'll reply later" closed an Order as done and the result never arrived.
+describe("a member never answers with a promise (#304)", () => {
+  it("waits within the run or says there is no result, and reports a late one (pi/omp)", () => {
+    for (const name of ["dev", "rev"]) {
+      const text = play(name);
+      expect(text).toMatch(/Never end your turn with a promise to reply later.*wait for it within this run, or say plainly that this run has no result yet/);
+      expect(text).toContain("cafe_reply({ reportThreadId, reportOrderId, text })");
+    }
+    // claude/codex members have no report tool, so only the first half is theirs.
+    const claude = renderTeamPlaybook({ team: "lab", channel: "lab", self: roster[1]!, orchestrator: "orch", roster, runtime: "claude" });
+    expect(claude).toMatch(/Never end your turn with a promise to reply later/);
+    expect(claude).not.toContain("reportThreadId");
+    expect(play("orch")).not.toContain("promise to reply later");
+  });
+});

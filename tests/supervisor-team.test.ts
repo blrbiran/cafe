@@ -176,9 +176,9 @@ describe("supervisor teams (v4-11)", () => {
     expect(saved).toHaveLength(1);
     expect(saved[0]!.team!.spec.members.map((m) => m.name).sort()).toEqual(["arch", "dev1", "dev2"]);
 
-    expect(sup.stopTeam(roster, "dev1")).toBe(1);
+    expect(sup.personStop(roster, "dev1")).toBe(1);
     expect(sup.list().map((w) => w.member).sort()).toEqual(["arch", "dev2"]);
-    expect(sup.stopTeam(roster)).toBe(2);
+    expect(sup.personStop(roster)).toBe(2);
     expect(sup.list()).toHaveLength(0);
   });
 
@@ -189,7 +189,7 @@ describe("supervisor teams (v4-11)", () => {
     symlinkSync(roster, alias, "junction");
     sup.startTeam(roster, { ...team, members: [team.members[0]!] });
 
-    expect(sup.stopTeam(alias, "dev1")).toBe(1);
+    expect(sup.personStop(alias, "dev1")).toBe(1);
     expect(sup.list()).toHaveLength(0);
   });
 
@@ -216,7 +216,7 @@ describe("supervisor teams (v4-11)", () => {
     expect(saved[0]!.team!.spec.members.map((m) => m.name).sort()).toEqual(["dev1", "dev2"]);
 
     // Stopping dev1 must leave only dev2 in the saved spec.
-    expect(sup.stopTeam(roster, "dev1")).toBe(1);
+    expect(sup.personStop(roster, "dev1")).toBe(1);
     saved = JSON.parse(readFileSync(join(home, "baristas.json"), "utf8")) as { team?: { spec: TeamSpec } }[];
     expect(saved[0]!.team!.spec.members.map((m) => m.name)).toEqual(["dev2"]);
 
@@ -332,7 +332,7 @@ describe("supervisor teams (v4-11)", () => {
     const teamWriter = { ...team, members: [{ ...team.members[0]!, access: "write" as const }] };
     sup.startTeam(roster, teamWriter);
     await waitFor(() => existsSync(pidfile));
-    expect(sup.stopTeam(roster, "dev1")).toBe(1);
+    expect(sup.personStop(roster, "dev1")).toBe(1);
     expect(() => sup.startTeam(roster, teamWriter)).toThrow(/still stopping/);
   });
 

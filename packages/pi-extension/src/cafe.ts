@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { compactHistoryText, declineStartedNote, DEFAULT_PORT, describeRosterChange, orderReplyView, waitingText, type AgentRecord, type Attachment, type ChannelDigest, type Order, type ThreadEnvelope, type WaitingFor } from "@cafe/protocol";
+import { compactHistoryText, declineStartedNote, DEFAULT_PORT, DIALOG_STEER_TEXT, describeRosterChange, orderReplyView, waitingText, type AgentRecord, type Attachment, type ChannelDigest, type Order, type ThreadEnvelope, type WaitingFor } from "@cafe/protocol";
 import { loadAgentIdentity, loadTeamMember, managedAgentResumeStore, readCafeFile } from "@cafe/protocol/cafe-file";
 import { discoverRoster } from "./roster.ts";
 import { objectParams, paramKeys, strictTool, strictToolProblem } from "./params.ts";
@@ -376,6 +376,20 @@ export function injectTimeoutMs(): number {
   return Number.isFinite(v) && v > 0 ? v : DEFAULT_INJECT_TIMEOUT_MS;
 }
 
+/** A session with a person at its terminal (the same test registration uses for `mode`). */
+function isTui(ctx: Pick<ExtensionContext, "hasUI" | "mode"> | undefined): boolean {
+  return !!ctx?.hasUI && ctx.mode === "tui";
+}
+
+/** #303: the supervisor's steer after repeated cancelled dialogs (a role "user" message). */
+export function isDialogSteer(m: unknown): boolean {
+  const content = (m as { content?: unknown })?.content;
+  const text = typeof content === "string"
+    ? content
+    : Array.isArray(content) ? content.map((c) => (c as { type?: string; text?: string })?.type === "text" ? (c as { text?: string }).text ?? "" : "").join("") : "";
+  return text.trim() === DIALOG_STEER_TEXT;
+}
+
 /** True if `m` is the injected cafe-order custom message for `orderId` (pi CustomMessage shape). */
 export function isOrderMessage(m: unknown, orderId: string): boolean {
   const x = m as { role?: string; customType?: string; details?: { order?: { orderId?: string } } };
@@ -446,10 +460,12 @@ export default function cafe(pi: ExtensionAPI) {
   let current: Working | undefined;
   /**
    * v4-25 (#293): the session is waiting at a dialog for the person at this terminal, as pi itself
-   * reported it (`ui_prompt_start`/`ui_prompt_end`). Never inferred. While set the session is not
+   * reported it (`ui_prompt_start`/`ui_prompt_end`), or omp is executing its built-in ask tool. While set the session is not
    * idle, and an Order that cannot start is declined after `injectTimeoutMs` instead of waiting.
    */
   let dialog: WaitingFor | undefined;
+  const runningTools = new Map<string, string>();
+  let ompAskCallId: string | undefined;
   let dialogTimer: ReturnType<typeof setTimeout> | undefined;
   let draining = false;
   /**
@@ -511,6 +527,35 @@ export default function cafe(pi: ExtensionAPI) {
   const awaitingReports = new Map<string, { threadId: string; closedAt: number; woke: boolean; seen: Set<string> }>();
   const AWAITING_REPORTS_MAX = 64;
   const AWAITING_REPORT_TTL_MS = 24 * 60 * 60 * 1000;
+  /**
+   * #304: the most recent Order this session answered, so a run that something else starts (a
+   * background task finishing) is told where a late result goes. Told once; cleared when a newer
+   * Order reaches the model.
+   */
+  let lastFinished: { threadId: string; orderId: string; from: string; at: number } | undefined;
+  let latestStartedOrderId: string | undefined;
+  let firstOmpContext = false;
+  const LATE_RESULT_TTL_MS = 6 * 60 * 60 * 1000;
+  const finishedOrder = (order: Order) => ({ threadId: order.threadId, orderId: order.orderId, from: order.from.address, at: Date.now() });
+  const rememberFinished = (done: NonNullable<typeof lastFinished>) => {
+    // A newer Order already reached the model while this reply was being sent: it is the latest.
+    if (client && latestStartedOrderId === done.orderId) lastFinished = done;
+  };
+  /** #304: the note for a run that no cafe message started, or undefined. */
+  function lateResultNote(event: unknown, ctx: ExtensionContext | undefined) {
+    const done = lastFinished;
+    if (!done || current || !client || Date.now() - done.at > LATE_RESULT_TTL_MS || cancelledSeen.has(done.orderId)) return undefined;
+    const e = event as { messageType?: string; message?: { customType?: string } };
+    // cafe's own wakes say what to do themselves; a prompt at a terminal is the person's own work.
+    if (e.message?.customType?.startsWith("cafe-") || (isTui(ctx) && e.messageType !== "custom")) return undefined;
+    lastFinished = undefined;
+    return {
+      customType: "cafe-late-result",
+      content: `☕ No cafe Order started this run. The last cafe Order you finished: thread ${done.threadId}, order ${done.orderId} (from ${done.from}). If this run brings a result that Order was still waiting for, send it to whoever asked with cafe_reply({ reportThreadId: "${done.threadId}", reportOrderId: "${done.orderId}", text }). Otherwise ignore this note.`,
+      display: true,
+      details: { threadId: done.threadId, orderId: done.orderId },
+    };
+  }
   const pruneAwaitingReports = () => {
     const cutoff = Date.now() - AWAITING_REPORT_TTL_MS;
     for (const [orderId, entry] of awaitingReports) if (entry.closedAt < cutoff) awaitingReports.delete(orderId);
@@ -954,7 +999,7 @@ export default function cafe(pi: ExtensionAPI) {
     }
     // r53 (#293): cafe cannot close a dialog another extension opened; tell the person at this
     // terminal that the task behind it is gone and that this session takes nothing new until then.
-    const open = dialog?.orderId === x.orderId ? dialog : undefined;
+    const open = dialog?.orderId === x.orderId && dialog.kind !== "ask" ? dialog : undefined;
     if (ctxRef?.hasUI) ctxRef.ui.notify(
       open
         ? `☕ cafe Order from ${w.handle.order.from.address} was cancelled by ${x.by}. The dialog it opened${open.title ? ` ("${open.title}")` : ""} is still waiting: answer it or press Esc; no new cafe task starts until it closes.`
@@ -978,11 +1023,12 @@ export default function cafe(pi: ExtensionAPI) {
     release(w);
     if (w.declined || await w.finalSubmission?.then(() => true, (error) => !finalReplyWasRejected(error))) return;
     const text = composeRunReply(w.texts, w.interims);
+    const done = finishedOrder(w.handle.order);
     if (!text) {
       // r55 (#293): nobody sits at a headless session, and cafe's own cancel never reaches this line
       // (it marks the Order declined). A headless run is aborted only by the supervisor's dialog cap.
       const reason = aborted
-        ? ctxRef?.hasUI && ctxRef.mode === "tui"
+        ? isTui(ctxRef)
           ? "stopped at the terminal before an answer was produced"
           : "the run was stopped before an answer was produced (headless session: cafe stops a run that keeps opening dialogs nobody can answer; see the member's log)"
         : w.frozen
@@ -990,7 +1036,7 @@ export default function cafe(pi: ExtensionAPI) {
           : "no answer produced";
       // v4-30: finish() runs at the end of a run that processed this Order: it started.
       await persist(() => w.handle.decline(reason, { unavailable: true, started: true })).catch(() => {});
-    } else await persist(() => w.handle.reply(text, true)).catch(() => {});
+    } else await persist(() => w.handle.reply(text, true)).then(() => rememberFinished(done), () => {});
   }
 
   // ---------------------------------------------------------------------------
@@ -1051,7 +1097,7 @@ export default function cafe(pi: ExtensionAPI) {
       c.onDigest((d: ChannelDigest) => {
         // An observation can be displayed without queuing an extra model turn.
         // v4-26 rev.3: each line names its Thread, so an observer can cite it and read it in full.
-        const lines = d.threads.map((t) => `- ${t.status} ${t.summary.slice(0, 120)} (${t.replies} replies, ${t.declined} declined)${t.closedAt ? " closed" : ""} [thread ${t.threadId}]${t.lastReplier ? `\n    last from ${t.lastReplier}${t.lastReplyAt ? ` at ${new Date(t.lastReplyAt).toISOString()}` : ""}: ${t.lastReplyText ?? ""}${t.lastReplyTruncated ? (t.lastReplyLength ? ` (${t.lastReplyLength} chars; start and end shown; cafe_result({ threadId: "${t.threadId}" }) reads it all)` : "…") : ""}` : ""}`);
+        const lines = d.threads.map((t) => `- ${t.status} ${t.summary.slice(0, 120)} (${t.replies} replies, ${t.declined} declined)${t.closedAt ? " closed" : ""} [thread ${t.threadId}]${t.lastReplier ? `\n    last from ${t.lastReplierAddress ?? addrOf(t.lastReplier)}${t.lastReplyAt ? ` at ${new Date(t.lastReplyAt).toISOString()}` : ""}: ${t.lastReplyText ?? ""}${t.lastReplyTruncated ? (t.lastReplyLength ? ` (${t.lastReplyLength} chars; the middle is not shown — read it with cafe_result({ threadId: "${t.threadId}" }) before saying what ${t.lastReplierAddress ?? addrOf(t.lastReplier)} did)` : "…") : ""}` : ""}`);
         pi.sendMessage(
           {
             customType: "cafe-digest",
@@ -1117,7 +1163,7 @@ export default function cafe(pi: ExtensionAPI) {
         await c.connect({
           ...identity,
           concurrency: 1,
-          mode: ctx.hasUI && ctx.mode === "tui" ? "tui" : "headless",
+          mode: isTui(ctx) ? "tui" : "headless",
           agent: isOmp() ? "omp" : "pi",
           cwd: ctx.cwd,
           pid: process.pid,
@@ -1139,7 +1185,7 @@ export default function cafe(pi: ExtensionAPI) {
         }
       } catch (err) {
         const code = (err as { code?: string }).code;
-        if (!code || code === "member_already_online" || code === "agent_online" || code === "bad_identity" || code === "timeout") {
+        if (!code || code === "member_already_online" || code === "team_handover" || code === "team_starting" || code === "agent_online" || code === "bad_identity" || code === "timeout") {
           // A transient refusal: the client keeps retrying and will register (once the old connection
           // is reaped, as a new Agent, or when the daemon answers). Keep it as this session's client;
           // dropping it left a hidden reconnect loop that a later session_start would duplicate.
@@ -1172,6 +1218,11 @@ export default function cafe(pi: ExtensionAPI) {
     failedOrders.clear();
     // v4-25: a lost ui_prompt_end must not leave the next session "not idle" forever.
     dialog = undefined;
+    runningTools.clear();
+    ompAskCallId = undefined;
+    lastFinished = undefined;
+    latestStartedOrderId = undefined;
+    firstOmpContext = false;
     clearTimeout(dialogTimer);
     dialogTimer = undefined;
     waitingMembers.clear();
@@ -1192,25 +1243,36 @@ export default function cafe(pi: ExtensionAPI) {
   });
 
   // r53: rewrite an Order message that was withdrawn before the runtime reached it (see withdrawnContext).
-  pi.on("context", async (event) => {
+  pi.on("context", async (event, ctx) => {
     const messages = withdrawnContext(event.messages, withdrawn);
+    if (firstOmpContext) {
+      firstOmpContext = false;
+      // An omp agent-initiated wake can skip before_agent_start. Amend only the first context of
+      // that run, leaving the transcript and subsequent provider calls untouched.
+      const trigger = event.messages.findLast((m) => m.role === "user" || m.role === "custom");
+      const note = lateResultNote({ messageType: trigger?.role, message: trigger }, ctx);
+      if (note) return { messages: [...(messages ?? event.messages), { role: "custom" as const, ...note, timestamp: Date.now() }] };
+    }
     return messages ? { messages } : undefined;
   });
 
   pi.on("agent_start", async (_event, ctx) => {
     ctxRef = ctx;
+    firstOmpContext = isOmp();
     if (client) void client.setStatus("busy").catch(() => {});
   });
 
   // Correlate by content, not timing: the Order's run is the one whose messages contain
   // our cafe-order custom message. The Reply is the last assistant text after it and
   // before any later human (role "user") message. A run without it never replies.
-  pi.on("message_end", async (event) => {
+  pi.on("message_end", async (event, ctx) => {
     const w = current;
     if (!w) return;
     const m = event.message as { role?: string };
     if (isOrderMessage(m, w.handle.order.orderId)) {
       w.seen = true;
+      latestStartedOrderId = w.handle.order.orderId;
+      lastFinished = undefined;
       // v4-29: the notes on this prompt reached the model; a withdrawn Order would have kept them.
       if (w.told) { const told = new Set(w.told); untold = untold.filter((c) => !told.has(c)); delete w.told; }
       // #257: the runtime proves the injection landed. Until now the queue row was acked-only and
@@ -1224,7 +1286,12 @@ export default function cafe(pi: ExtensionAPI) {
       return;
     }
     if (!w.seen || w.frozen) return;
-    if (m.role === "user") w.frozen = true;
+    if (m.role === "user") {
+      // #303: a person takes a run over only at a terminal. A headless session has nobody there: its
+      // user messages come from cafe's supervisor (the dialog steer, which asks the model to finish
+      // its answer), so they never freeze the Order. cafe's own steer never does, even in a TUI.
+      if (isTui(ctx ?? ctxRef) && !isDialogSteer(m)) w.frozen = true;
+    }
     else if (m.role === "assistant") {
       const t = assistantRunText(m);
       if (t) w.texts.push(w.foreign ? { ...t, foreign: true } : t);
@@ -1241,6 +1308,7 @@ export default function cafe(pi: ExtensionAPI) {
 
   async function onRunEnd(aborted: boolean, ctx: ExtensionContext): Promise<void> {
     ctxRef = ctx;
+    firstOmpContext = false;
     if (current?.seen) await finish(aborted);
     if (queue.length) await drain();
     else if (client && !current && !dialog) {
@@ -1249,31 +1317,60 @@ export default function cafe(pi: ExtensionAPI) {
     }
   }
 
-  // v4-25 (#293): pi reports its own dialogs. Only a terminal session has a person to answer them;
-  // headless dialogs are answered as cancelled at once by the supervisor and must cost no traffic.
-  // omp 19.4 has no such events (r52 probe); do not register names it does not know.
-  if (!isOmp()) pi.on("ui_prompt_start", async (event, ctx) => {
-    ctxRef = ctx;
-    if (!ctx.hasUI || ctx.mode !== "tui") return;
+  function openDialog(kind: WaitingFor["kind"], rawTitle?: string): void {
     const w = current?.seen ? current : undefined;
-    const title = event.title?.replace(/\s+/g, " ").trim().slice(0, 120);
+    const title = rawTitle?.replace(/\s+/g, " ").trim().slice(0, 120);
     dialog = {
-      kind: event.kind, since: Date.now(), ...(title ? { title } : {}),
+      kind, since: Date.now(), ...(title ? { title } : {}),
       ...(w ? { threadId: w.handle.order.threadId, orderId: w.handle.order.orderId } : {}),
     };
     void client?.setWaitingFor(dialog).catch(() => {});
     if (client && !current) void client.setStatus("busy").catch(() => {});
     checkDialog();
-  });
-  if (!isOmp()) pi.on("ui_prompt_end", async (_event, ctx) => {
-    ctxRef = ctx;
+  }
+
+  async function closeDialog(): Promise<void> {
     if (!dialog) return;
     dialog = undefined;
     clearTimeout(dialogTimer);
     dialogTimer = undefined;
     await client?.setWaitingFor(undefined).catch(() => {});
     await drain();
-  });
+  }
+
+  if (!isOmp()) {
+    pi.on("tool_execution_start", async (event) => { runningTools.set(event.toolCallId, event.toolName); });
+    pi.on("tool_execution_end", async (event) => { runningTools.delete(event.toolCallId); });
+    pi.on("ui_prompt_start", async (event, ctx) => {
+      ctxRef = ctx;
+      if (!isTui(ctx)) return;
+      // Only pi's prompt events establish waiting. A tool supplies a label for an untitled custom prompt.
+      const fallback = event.kind === "custom" && runningTools.size === 1 ? runningTools.values().next().value : undefined;
+      openDialog(event.kind, event.title?.trim() || fallback);
+    });
+    pi.on("ui_prompt_end", async (_event, ctx) => {
+      ctxRef = ctx;
+      await closeDialog();
+    });
+  } else {
+    // omp has no prompt events. Its built-in ask is the sole tool that establishes waiting here.
+    pi.on("tool_execution_start", async (event, ctx) => {
+      if (!isTui(ctx) || event.toolName !== "ask") return;
+      ctxRef = ctx;
+      ompAskCallId = event.toolCallId;
+      const args = event.args;
+      const question = args?.question ?? args?.questions?.[0]?.question;
+      const html = typeof args === "string" ? args : args?.html;
+      const label = typeof html === "string" ? /<(legend|label)\b[^>]*>([\s\S]*?)<\/\1\s*>/i.exec(html)?.[2]?.replace(/<[^>]*>/g, "") : undefined;
+      openDialog("ask", typeof question === "string" ? question : label);
+    });
+    pi.on("tool_execution_end", async (event, ctx) => {
+      if (event.toolName !== "ask" || event.toolCallId !== ompAskCallId) return;
+      ctxRef = ctx;
+      ompAskCallId = undefined;
+      await closeDialog();
+    });
+  }
 
   if (isOmp()) {
     // oh-my-pi has no agent_settled: a run is over at the agent_end that will not continue.
@@ -1285,7 +1382,9 @@ export default function cafe(pi: ExtensionAPI) {
     pi.on("agent_settled", async (event, ctx) => onRunEnd(event.aborted, ctx));
   }
 
-  pi.on("before_agent_start", async (event) => {
+  pi.on("before_agent_start", async (event, ctx) => {
+    // omp may re-run policy preparation or skip it for an autonomous wake. Use its first context.
+    const message = isOmp() ? undefined : lateResultNote(event, ctx);
     const rec = client?.record;
     const connectedLine = rec
       ? `You are connected to the cafe agent network as ${rec.address} (role: ${role}).`
@@ -1302,7 +1401,8 @@ export default function cafe(pi: ExtensionAPI) {
     // pi exposes named sections; oh-my-pi passes the prompt as a string[] to extend.
     const ev = event as unknown as { systemPromptOptions?: { sections: Record<string, string> }; systemPrompt?: string[] };
     if (ev.systemPromptOptions?.sections) ev.systemPromptOptions.sections.cafe = lines.join("\n");
-    else if (Array.isArray(ev.systemPrompt)) return { systemPrompt: [...ev.systemPrompt, lines.join("\n")] } as never;
+    else if (Array.isArray(ev.systemPrompt)) return { systemPrompt: [...ev.systemPrompt, lines.join("\n")], ...(message ? { message } : {}) } as never;
+    return message ? { message } : undefined;
   });
 
   // ---------------------------------------------------------------------------
@@ -1672,6 +1772,17 @@ export default function cafe(pi: ExtensionAPI) {
     },
   }));
 
+  /** An explicit result report to whoever asked a closed Order. */
+  async function reportResult(threadId: string, orderId: string, params: { text: string; attachments?: string[] }) {
+    if (params.attachments?.length) throw new Error("A result report requires both original identifiers and text only.");
+    // v4-29: the daemon accepts a report on a cancelled close; the person cancelled it, so refuse here.
+    const reportCancelled = cancelledSeen.get(orderId);
+    if (reportCancelled) throw cancelledError(reportCancelled);
+    await requireClient().report({ threadId, orderId, text: params.text });
+    settleWakes(orderId);
+    return text("Report added to the original conversation.");
+  }
+
   pi.registerTool(strictCafeTool({
     name: "cafe_reply",
     label: "cafe reply",
@@ -1704,6 +1815,9 @@ export default function cafe(pi: ExtensionAPI) {
             settleWakes(target.parentOrderId);
             return text("Report added to the original conversation.");
           }
+          // #304: ids of an ordinary Order this Agent answered: the same explicit report path as
+          // without finalResult (below), which refuses a cancelled Order.
+          if (params.reportThreadId && params.reportOrderId) return reportResult(params.reportThreadId, params.reportOrderId, params);
           const named = cancelledFor(params.orderId, params.threadId);
           if (named) throw cancelledError(named);
           throw new Error("No active Cafe Order to finalize, and no delegated task to report. To report to an earlier asker, pass reportThreadId and reportOrderId.");
@@ -1732,6 +1846,7 @@ export default function cafe(pi: ExtensionAPI) {
         w.finalSubmission = w.handle.reply(params.text, true);
         try {
           await w.finalSubmission;
+          rememberFinished(finishedOrder(w.handle.order));
         } catch (error) {
           if (finalReplyWasRejected(error)) {
             delete w.finalSubmission;
@@ -1756,13 +1871,8 @@ export default function cafe(pi: ExtensionAPI) {
         }
       }
       if (params.reportThreadId || params.reportOrderId) {
-        if (!params.reportThreadId || !params.reportOrderId || params.attachments?.length) throw new Error("A result report requires both original identifiers and text only.");
-        // v4-29: the daemon accepts a report on a cancelled close; the person cancelled it, so refuse here.
-        const reportCancelled = cancelledSeen.get(params.reportOrderId);
-        if (reportCancelled) throw cancelledError(reportCancelled);
-        await requireClient().report({ threadId: params.reportThreadId, orderId: params.reportOrderId, text: params.text });
-        settleWakes(params.reportOrderId);
-        return text("Report added to the original conversation.");
+        if (!params.reportThreadId || !params.reportOrderId) throw new Error("A result report requires both original identifiers and text only.");
+        return reportResult(params.reportThreadId, params.reportOrderId, params);
       }
       // #209: an explicit (threadId, orderId) targets another Order this agent holds.
       if (params.threadId || params.orderId) {

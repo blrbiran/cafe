@@ -4,8 +4,8 @@ import type { RoutingHint } from "@cafe/protocol";
 import { api, type AgentView } from "../api.ts";
 import { agentAddress, agentLabel, hostLabel, removableAgentAliases } from "../display.ts";
 import { useT, type Dict } from "../i18n.ts";
-import { hashFor, navigate } from "../route.ts";
-import { openComposer, refreshStore, useStore } from "../store.ts";
+import { hashFor, navigate, withChannel } from "../route.ts";
+import { openComposer, refreshStore, routeChannel, useStore } from "../store.ts";
 import { Dot, Empty, Facts, KindTag, ObserverBadge, PageHeader, Pill, WaitLine, type Tone } from "../ui/bits.tsx";
 import { useDismiss } from "../ui/useDismiss.ts";
 import { ConnectorStatusPanel } from "../ui/ConnectorStatusPanel.tsx";
@@ -114,7 +114,7 @@ function TeamMemberCard({ group, t, daemons }: { group: Extract<ReturnType<typeo
           </div>
         ))}
       </div>
-      <a className="linkbtn text-xs text-muted" href={hashFor({ page: "teams" })}>{t.teamsOpen}</a>
+      <a className="linkbtn text-xs text-muted" href={withChannel({ page: "teams", team: { host: group.host, team: group.team, channel: group.channel } }, routeChannel())}>{t.teamsOpen}</a>
     </article>
   );
 }

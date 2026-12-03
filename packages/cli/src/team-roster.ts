@@ -56,11 +56,12 @@ export function skippedTeamRosterWarning(rosterDir: string, skipped: string[]): 
  * v4-24 (#282): which members got their access from the default, said once at `team start`/`sync`,
  * so a roster written before v4-24 shows what changed. Undefined when every member set `access`.
  */
-export function defaultAccessNotice(members: readonly AccessMember[], rosterDir?: string): string | undefined {
+export function defaultAccessNotice(members: readonly AccessMember[], rosterDir?: string, desired?: ReadonlySet<string>): string | undefined {
   const writers: string[] = [];
   const shared: string[] = [];
   const ownTree: string[] = [];
   for (const member of members) {
+    if (desired && !desired.has(member.name)) continue;
     const resolved = memberAccess(member, members);
     if (resolved.why === "own-directory") writers.push(member.name);
     else if (resolved.why === "shared") {
@@ -156,7 +157,9 @@ export interface SyncedRoster {
   channel?: string;
   agent?: string;
   members: TeamSpec["members"];
-  wanted: string[];
+  desired?: string[];
+  stopped?: string[];
+  held?: string[];
   file: RosterDrift;
 }
 

@@ -18,7 +18,9 @@ export function ChannelManager({ mode, current, onClose, trigger }: { mode: "pan
   const ref = useRef<HTMLDivElement>(null);
   const [list, setList] = useState<ChannelInfo[]>();
   const [err, setErr] = useState<string>();
+  // #308: one confirmation at a time, rendered under the row that asked for it (not after the list).
   const [confirm, setConfirm] = useState<ChannelInfo>();
+  const confirmRef = useRef<HTMLDivElement>(null);
   const [busy, setBusy] = useState(false);
   const close = useCallback(() => onClose(), [onClose]);
   useDismiss(ref, true, close, trigger);
@@ -26,6 +28,9 @@ export function ChannelManager({ mode, current, onClose, trigger }: { mode: "pan
     api.allChannels().then(setList, (e: Error) => setErr(e.message));
   }, []);
   useEffect(load, [load]);
+  useEffect(() => {
+    if (confirm) confirmRef.current?.scrollIntoView({ block: "nearest" });
+  }, [confirm]);
 
   const setHidden = async (c: ChannelInfo, hidden: boolean) => {
     setBusy(true);
@@ -51,27 +56,40 @@ export function ChannelManager({ mode, current, onClose, trigger }: { mode: "pan
     const typo = typoOf(c, list ?? []);
     const blocked = c.name === "default" ? t.channelCannotHideDefault : c.teams.length ? t.channelCannotHideTeam : undefined;
     const pick = mode === "sheet" ? () => { chooseChannel(c.name); onClose(); } : undefined;
+    const confirming = confirm?.name === c.name;
     return (
-      <div key={c.name} className="flex items-center justify-between gap-2 border-t border-line py-2">
-        <div className="flex min-w-0 flex-col">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {pick ? (
-              <button type="button" className="linkbtn font-semibold text-fg-strong" onClick={pick}>#{c.name}{c.name === current ? " ✓" : ""}</button>
-            ) : (
-              <span className="font-semibold text-fg-strong">#{c.name}</span>
-            )}
-            {c.name === "default" && <span className="kind-tag">{t.channelDefaultTag}</span>}
-            {c.teams.map((x) => <span key={`${x.host}/${x.team}`} className="kind-tag">{t.channelTeamTag(x.team)}</span>)}
-            {typo && <span className="kind-tag text-warn">{t.channelTypo(typo)}</span>}
+      <div key={c.name} className="border-t border-line">
+        <div className={`-mx-2 flex items-center justify-between gap-2 rounded-control px-2 py-2 ${confirming ? "bg-accent-subtle" : ""}`} aria-current={confirming || undefined}>
+          <div className="flex min-w-0 flex-col">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {pick ? (
+                <button type="button" className="linkbtn font-semibold text-fg-strong" onClick={pick}>#{c.name}{c.name === current ? " ✓" : ""}</button>
+              ) : (
+                <span className="font-semibold text-fg-strong">#{c.name}</span>
+              )}
+              {c.name === "default" && <span className="kind-tag">{t.channelDefaultTag}</span>}
+              {c.teams.map((x) => <span key={`${x.host}/${x.team}`} className="kind-tag">{t.channelTeamTag(x.team)}</span>)}
+              {typo && <span className="kind-tag text-warn">{t.channelTypo(typo)}</span>}
+            </div>
+            <div className="hint">
+              {t.channelThreadsCount(c.threads)}
+              {c.lastActivityAt ? ` · ${ago(t, c.lastActivityAt, now)}` : ""}
+            </div>
           </div>
-          <div className="hint">
-            {t.channelThreadsCount(c.threads)}
-            {c.lastActivityAt ? ` · ${ago(t, c.lastActivityAt, now)}` : ""}
-          </div>
+          <button type="button" className="btn-sm flex-none" disabled={!!blocked || busy || confirming} title={blocked} aria-expanded={confirming} onClick={() => setConfirm(c)}>
+            {t.channelHide}
+          </button>
         </div>
-        <button type="button" className="btn-sm flex-none" disabled={!!blocked || busy} title={blocked} onClick={() => setConfirm(c)}>
-          {t.channelHide}
-        </button>
+        {confirming && (
+          <div ref={confirmRef} className="well mb-2 flex flex-col gap-2" role="alertdialog" aria-label={t.channelHideTitle(c.name)}>
+            <strong className="text-fg-strong">{t.channelHideTitle(c.name)}</strong>
+            <div className="hint">{t.channelHideBody(c.name, c.threads)}</div>
+            <div className="flex justify-end gap-2">
+              <button type="button" className="btn-sm" onClick={() => setConfirm(undefined)}>{t.cancel}</button>
+              <button type="button" className="btn-sm btn-primary" disabled={busy} onClick={() => void setHidden(c, true)}>{t.channelHide}</button>
+            </div>
+          </div>
+        )}
       </div>
     );
   };
@@ -101,16 +119,6 @@ export function ChannelManager({ mode, current, onClose, trigger }: { mode: "pan
             </div>
           ))}
         </details>
-      )}
-      {confirm && (
-        <div className="well mt-2 flex flex-col gap-2" role="alertdialog" aria-label={t.channelHideTitle(confirm.name)}>
-          <strong className="text-fg-strong">{t.channelHideTitle(confirm.name)}</strong>
-          <div className="hint">{t.channelHideBody(confirm.name, confirm.threads)}</div>
-          <div className="flex justify-end gap-2">
-            <button type="button" className="btn-sm" onClick={() => setConfirm(undefined)}>{t.cancel}</button>
-            <button type="button" className="btn-sm btn-primary" disabled={busy} onClick={() => void setHidden(confirm, true)}>{t.channelHide}</button>
-          </div>
-        </div>
       )}
     </div>
   );

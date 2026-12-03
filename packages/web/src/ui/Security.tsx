@@ -97,7 +97,10 @@ export function TrustSteps({ fingerprint, open }: { fingerprint?: string | null;
   );
 }
 
-/** Settings section: is this page encrypted, the encrypted addresses, and how to trust the CA. */
+/**
+ * Settings section body: is this page encrypted, the encrypted addresses, and how to trust the CA.
+ * The Settings drawer renders the `<section id="encrypted-access">` and its heading (#310).
+ */
 export function EncryptedAccess({ trustOpen }: { trustOpen?: boolean }) {
   const t = useT();
   const { sec, tls } = usePageSecurity();
@@ -105,8 +108,7 @@ export function EncryptedAccess({ trustOpen }: { trustOpen?: boolean }) {
   const [copied, setCopied] = useState<string>();
   const page = sec.encrypted ? t.secPageEncrypted : sec.loopback ? t.secPageLoopback : t.secPagePlain;
   return (
-    <section id="encrypted-access" className="mb-5 border-b border-line pb-4">
-      <h3 className="m-0 text-sm font-semibold text-fg-strong">{t.secTitle}</h3>
+    <>
       <p className="mt-1 mb-2 text-xs text-muted">{t.secDesc}</p>
       <div className="well flex flex-col gap-2 text-xs">
         <div className="flex items-center justify-between gap-3">
@@ -137,6 +139,6 @@ export function EncryptedAccess({ trustOpen }: { trustOpen?: boolean }) {
           </>
         )}
       </div>
-    </section>
+    </>
   );
 }

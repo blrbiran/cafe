@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { TeamSpec } from "@cafe/protocol";
 import { CafeClient, type OrderHandle } from "@cafe/protocol/client";
-import { teamResumeStore } from "../packages/pi-extension/src/index.ts";
+import { teamResumeStore } from "../packages/pi-extension/src/cafe.ts";
 import { barista, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
 
 const cleanup: Array<() => Promise<void> | void> = [];

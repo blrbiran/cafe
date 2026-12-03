@@ -3,7 +3,7 @@ import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readF
 import type { AgentAssignment, AgentResumeState, AgentResumeStore } from "./client.ts";
 import { dirname, join, resolve } from "node:path";
 import { parse } from "yaml";
-import { CafeDocument, isRosterRoot, type AgentIdentity, type CafeFile, type TeamMember, type TeamSpec } from "./index.ts";
+import { CafeDocument, TeamLaunchSpec, isRosterRoot, type AgentIdentity, type CafeFile, type TeamMember, type TeamSpec } from "./index.ts";
 
 export const CAFE_FILE_NAME = ".cafe";
 
@@ -197,6 +197,10 @@ function validateTeam(doc: CafeDocument, path: string): string[] {
 export function loadTeamMember(teamDir: string, memberName: string): { file: string; cafe: CafeDocument; team: TeamSpec; member: TeamMember } {
   const file = join(resolve(teamDir), CAFE_FILE_NAME);
   const cafe = readCafeFile(file);
+  return memberFromDocument(file, cafe, memberName);
+}
+
+function memberFromDocument(file: string, cafe: CafeDocument, memberName: string): ReturnType<typeof loadTeamMember> {
   if (!cafe.team) throw new Error(`${file} has no team block`);
   const member = cafe.team.members.find((m) => m.name === memberName);
   if (!member) {
@@ -226,7 +230,12 @@ export function loadAgentIdentity(cwd: string): { file?: string; cafe: CafeDocum
   const teamDir = process.env.CAFE_TEAM_DIR;
   if (memberName) {
     const rosterDir = teamDir ?? cwd;
-    const loaded = loadTeamMember(rosterDir, memberName);
+    const managed = process.env.CAFE_HEADLESS === "1" ? process.env.CAFE_TEAM_LAUNCH_SPEC : undefined;
+    const loaded = managed
+      ? memberFromDocument(join(resolve(rosterDir), CAFE_FILE_NAME), CafeDocument.parse({
+        name: memberName, role: "barista", team: TeamLaunchSpec.parse(JSON.parse(managed)),
+      }), memberName)
+      : loadTeamMember(rosterDir, memberName);
     const { team, member, file } = loaded;
     return {
       file,
@@ -244,7 +253,7 @@ export function loadAgentIdentity(cwd: string): { file?: string; cafe: CafeDocum
         teamChannel: team.channel,
         teamDir: resolve(rosterDir),
         member: member.name,
-        ...(member.mode === "tui" ? { memberLaunchHash: memberLaunchHash(rosterDir, team, member) } : {}),
+        memberLaunchHash: memberLaunchHash(rosterDir, team, member),
         ...(member.duty ? { duty: member.duty } : {}),
         channels: member.channels ?? [team.channel!],
         ...(member.observer ? { observer: true } : {}),
