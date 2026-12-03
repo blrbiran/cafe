@@ -31,6 +31,14 @@ places, and each one turns that ordinary event into lost members or wrong inform
   `rosterDir` points at the worktree. (`team status`, `sync` and `start` search upward; `team context`
   and `team stop` default `--dir` to the current directory and read the copy there.)
 
+**Implementation notes (branch review, r57).** A person's `team start` records the whole file roster as
+the running team (only the started members become wanted), so starting members one at a time on a roster
+never synced is not drift. Restore and sync start members one by one; nothing throws past a committed
+sync. Without `--dir`, a running team's root at or above the current directory wins over a file further
+up when its own `.cafe` is missing or unreadable (status then shows the running team and why the file
+cannot be used). A refused copy in `team sync` never triggers the invalid-roster safety stop.
+`/api/teams[].rosterFile` is computed per request, not in `teams()`.
+
 ## 2. Rule
 
 1. **The running team is the last sync.** `team-sync.json` (`spec` + `members[].wanted`) is the record of
