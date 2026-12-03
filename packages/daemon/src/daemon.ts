@@ -14,6 +14,7 @@ import { tlsAddressOf } from "./tls/bootstrap.ts";
 import { hostIdFromCertificate, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, missingSans, sanCovers, sanList, verifyHostRenewal } from "./tls/certs.ts";
 import { routingStats as computeRoutingStats } from "./routing-stats.ts";
 import { canonicalPathOrMissing, readPathGrants, revokeMemberPath, validateMemberPath, type PathGrant } from "./team-paths.ts";
+import { rosterDrift } from "./team-drift.ts";
 import { memberLaunchHash } from "@cafe/protocol/cafe-file";
 import { hintsFromSummary } from "./hints.ts";
 import {
@@ -59,6 +60,7 @@ import {
   ThreadEnvelope,
   type ThreadEventBody,
   recordedAddresses,
+  MAX_EARLIER_ADDRESSES,
   type ThreadMeta,
   type TeamRecord,
   type TeamSpec,
@@ -2856,7 +2858,30 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // #195: remove the rosterOwner pins for this team's directories, so remove-then-rebuild in the
     // same directory is possible instead of being refused forever by a stale pin.
     this.releaseTeamPins(teamName, host, channel);
+    // v4-31: restarts restore the last sync; a removed team's members must not be wanted any more.
+    if (host === this.host) this.supervisor?.unwantTeam(teamName, channel);
     return removed;
+  }
+
+  /**
+   * v4-31 (#301): `/api/teams` for the Web, with how each local running team's .cafe file differs.
+   * Computed per request (it reads files), not in teams(), which registrations and channel lists call.
+   * No error text (it names absolute paths); member dirs are roster-relative and already in the roster.
+   */
+  teamsWithRosterFiles() {
+    const synced = (() => { try { return this.supervisor?.syncedRosters?.() ?? []; } catch { return []; } })();
+    return this.teams().map((t) => {
+      if (t.host !== this.host) return t;
+      const local = synced.find((r) => r.spec.name === t.team && r.spec.channel === t.channel);
+      if (!local) return t;
+      const { error: _error, ...rosterFile } = rosterDrift(local.rosterDir, local.spec);
+      return { ...t, rosterFile };
+    });
+  }
+
+  /** v4-31: whether this Host's roster of that team and channel was removed (tombstoned). */
+  teamRemoved(team: string, channel: string): boolean {
+    return this.teamRecords.get(rosterKey({ host: this.host, team, channel }))?.removed === true;
   }
 
   /**
@@ -6258,6 +6283,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         meta.reason = undefined;
         meta.router = undefined;
         meta.status = "routing";
+        // r57: keep the names of this turn's parties before the per-turn lists reset.
+        if (!firstTurn) {
+          const earlier = new Map((meta.earlierAddresses ?? []).map((e) => [e.agentId, e.address]));
+          // Refresh the position of a party seen again, so the bound evicts the least recent first.
+          for (const [agentId, address] of recordedAddresses({ ...meta, earlierAddresses: undefined })) { earlier.delete(agentId); earlier.set(agentId, address); }
+          const kept = [...earlier].slice(-MAX_EARLIER_ADDRESSES).map(([agentId, address]) => ({ agentId, address }));
+          if (kept.length) meta.earlierAddresses = kept;
+        }
         meta.replies = [];
         meta.declines = [];
         meta.targetStates = [];

@@ -463,7 +463,7 @@ export default function cafe(pi: ExtensionAPI) {
    * alpha's binding, so alpha's close came back without parent IDs. A close removes its entry, and
    * the map is bounded so a long session cannot grow it without limit.
    */
-  let delegations = new Map<string, { parentThreadId: string; parentOrderId: string; childThreadId: string; wokeAt?: number; lastReply?: string; lastDecline?: string; replyShown?: boolean }>();
+  let delegations = new Map<string, { parentThreadId: string; parentOrderId: string; childThreadId: string; wokeAt?: number; lastReply?: string; lastDecline?: string; replyShown?: boolean; closed?: boolean }>();
   const DELEGATIONS_MAX = 32;
   /** #260: bound the per-child map; the oldest finished child is the least useful to keep. */
   const trimDelegations = () => {
@@ -653,6 +653,8 @@ export default function cafe(pi: ExtensionAPI) {
       if (reply?.text && reply.final) del.lastReply = reply.text;
       if (env.event.type === "order.declined") del.lastDecline = `${env.event.reason}${declineStartedNote(env.event)}`;
       if (env.event.type === "order.closed") {
+        // r57: a later Order asked on this Thread is not this delegation any more (see track()).
+        del.closed = true;
         // #286: a `delegate + wait` call is waiting on this close. Settle it here: the tool result
         // carries the answer and the parent IDs, so this close needs no wake of its own (#260).
         const waiter = asked.get(env.threadId);
@@ -778,13 +780,19 @@ export default function cafe(pi: ExtensionAPI) {
       const interimOnly = entry.interimOnly === true;
       entry.pending = [];
       entry.interimOnly = undefined;
-      sendReply(env.threadId, entry.orderId, parts, !interimOnly, entry.lastEvent ?? "order.replied");
+      // r57: a delegated child's close wakes this session with the parent IDs (and says the reply is
+      // above); waking for the reply too made two turns when the close came > 250 ms later.
+      sendReply(env.threadId, entry.orderId, parts, !interimOnly && !delegations.has(env.threadId), entry.lastEvent ?? "order.replied");
     }, REPLY_COALESCE_MS);
   }
 
   /** v4-21: the latest Order this session asked per Thread, kept after it closes (for cafe_result). */
   const lastAskedOrder = new Map<string, string>();
   function track(threadId: string, entry: Asked): void {
+    // r57 (review): a follow-up on a closed delegated child's Thread is an ordinary ask: its reply
+    // must wake as usual, and its close must not read as that old child finishing again. A new
+    // delegation on the Thread binds itself again after this.
+    if (delegations.get(threadId)?.closed) delegations.delete(threadId);
     lastAskedOrder.set(threadId, entry.orderId);
     while (lastAskedOrder.size > 256) lastAskedOrder.delete(lastAskedOrder.keys().next().value!);
     asked.set(threadId, entry);

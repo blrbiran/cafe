@@ -213,10 +213,92 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **A blocking ask has a limit (round 56, #289, v4-26 rev.4).** `cafe_ask({ wait: true })` blocks at most 10 minutes (`askWaitMs`, `CAFE_ASK_WAIT_MS` for tests), then returns what arrived and hands the Order back to the ordinary reply path. It never cancels. No new parameter (a schema change would hit running members, #200). A plain hand-back is `handedBack`: its close wakes even with no text when no conclusion arrived, and a cancel by someone else wakes with "no answer will come". `collect: "all"` survives. A delegated hand-back keeps an ordinary entry and wakes through the delegation branch; it is told not to report the parent yet.
 - **An operational decline says whether the work started (round 56, v4-30).** `order.declined.started` is recorded by the decliner only: `false` only when nothing ran, `true` when the work began, omitted otherwise (a wrong `false` invites a double run). Bridges take it from the engine's `TurnResult.started`. Text for people and models comes from `declineStartedNote`; the Web uses `unavailableText`/`declineKind`/`declineStep` ("没开始" / "做到一半停了" / "没能处理" when unknown). Never infer it in the daemon.
 - **A Thread keeps the names of its targets (round 56).** `targetStates[].address` is recorded when the target is first set; `recordedAddresses(meta)` (target states, replies, declines, follow-up answer) is the fallback for any Agent no longer in the registry, in the CLI and the Web. Do not fall back to a raw id when an address was recorded.
+- **The running team changes only on `cafe team sync` (round 57, v4-31, #298/#301/#302).** `team-sync.json` (`spec` + `members[].wanted`) is the running team. A daemon restart restores every synced roster's wanted headless members from it (never from `baristas.json`, which keeps plain Baristas and pre-sync team entries), checks the owner against the **synced** name/channel, and only logs a `.cafe` that differs, is missing or unreadable (`barista restore: … the .cafe file differs …`). This replaces round 48's "roster changed → skip the team" (owner-accepted trade-off: an unsynced narrowing no longer stops a team on restart). The interrupted-sync `intent` paths keep the strict file match. `team sync` also starts wanted members with no worker (one by one; failures in `notStarted`, never thrown past the commit); new and person-stopped members stay stopped. `team remove` sets every member of that team's sync states `wanted: false`; restore also refuses a tombstoned team. A non-sync `team start` refuses (409) while the file differs. Drift comes from `rosterDrift()` (`team-drift.ts`): `GET /api/team-rosters` (loopback only, with paths) for the CLI/doctor, `/api/teams[].rosterFile` (local teams, no paths, no error text) for the Web. `team status`/`context` describe the synced spec, never the file, and list the differences; "authoritative .cafe roster" is gone from CLI and Web.
+- **A worktree's copy of `.cafe` is not the roster (round 57, #302).** Without `--dir`, every team command finds the nearest `.cafe` upward; it is a copy when its directory is not a synced root, lies strictly inside one (realpath), names the same team and channel (or is unreadable), and a `.git` entry sits between it and that root. `status`/`context` then use the root with a stderr note; `sync`/`start`/`stop` refuse and print both `--dir` choices. An explicit `--dir` is used as given (`team context`/`stop` no longer default it to cwd).
+- **Earlier turns keep their parties' names (round 57).** On a new turn the daemon folds `recordedAddresses(meta)` into `meta.earlierAddresses` (≤ `MAX_EARLIER_ADDRESSES` = 32, newest kept) before resetting the per-turn lists; `recordedAddresses` reads it last.
+- **A delegated child wakes the front door once, at its close (round 57).** In the pi/omp extension the coalesced reply batch of a Thread in `delegations` is shown with `triggerTurn: false`; the close wake carries the parent IDs ("its reply is above"). Do not make the reply batch wake again.
+- **An open front-door Order says "no sub-tasks so far" (round 57).** `delegationTarget: "self"` is only "finished it alone" once the Thread is done/failed/cancelled (CLI `delegationLine`, Web `delegatedNoneYet`).
+- **omp still has no dialog signal (round 57, re-checked).** omp 19.4 tracks dialogs internally (`AgentSession.waitForUser`) but exposes no extension event; wrapping its UI context from an extension only sees our own calls. Keep the gap until omp exposes an event; do not infer dialogs from tool names.
 
 ## 5. Waiting on the user (start the next session here)
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
+
+### 2026-12-03 — Dogfooding round 57: the running team changes only on `cafe team sync` (v4-31: #298/#301/#302), #300, live v4-29 TUI + #289 checks
+
+- **Resume / state at hand-off.** Work on `fix/dogfooding-r57`, merged into `main` locally with `--no-ff`
+  and pushed to origin main (owner pre-authorized this round's push). Check with `git status --short
+  --branch` and `git log --oneline -15`. Live Root restarted on this code (Web rebuilt), teamlab
+  restarted, doctor all ok (new `team roster` check ok).
+- **Owner decisions (2026-12-03).** r56's three self-decisions approved (10-minute fixed wait limit,
+  unknown `started` omitted, a cancel by someone else wakes). New rule approved: "only `cafe team sync`
+  applies a `.cafe` change; a daemon restart restores what ran after the last sync and never changes the
+  team" (D1–D4 below). Also approved: Web drift notice, the raw-peer guard test, teamlab live recheck.
+- **Paid live checks (owner-approved).**
+  - v4-29 on a pi TUI (`cafe_teamtest/v429`): B `01M8WS46BVS3VX7C5FGCC6ARYH` cancelled while its dialog
+    was open → events end `cancelled/closed`, nothing after; the cancel aborted the run and **closed the
+    dialog itself** (tool result "dialog closed without a pick"; no Esc needed). C `01M8WS6KSC42332BD14QA56PX6`
+    replied only `PONG`; its prompt began "Before this Order: … was cancelled …". This is also #293
+    criterion 4's real TUI sample (after cancel the member took the next Order at once).
+  - #289 on teamlab: mon kept busy (`01M8WS8434FKDXV71J90CYAWJM`, 3× sleep 240); orch's
+    `cafe_ask({ to: "mon", wait: true })` (`01M8WS8SP153PH5Y2WTTP9W6ZV`) returned at 10 min with "still
+    running after 10 min; stopped waiting (the Order is not cancelled). No reply yet."; mon answered
+    `MON-ANSWER` at ~12 min (`01M8WS8YJB4Y7HEA0K49GEFQ29`) and orch, woken by the late reply, added a
+    result report quoting it.
+- **What changed (commits on the branch, oldest first).**
+  - #300: observer playbook "Before you say a member did or did not do something, read that Thread in
+    full with cafe_result({ threadId }) …" (read-only and write observers).
+  - An open front-door Order reads "front door: no sub-tasks so far" / Web "目前还没派活" (it said
+    "finished it alone" while still working; seen in the #289 run).
+  - `meta.earlierAddresses`: a removed member named only in an earlier turn keeps its name.
+  - pi/omp extension: a delegated child's reply batch no longer wakes; its close wakes once (fixes the
+    "child closes > 250 ms after its final → two wakes" item). Review fix: a follow-up asked on a closed
+    child's Thread drops the old delegation record, so it wakes as an ordinary ask.
+  - v4-31 (spec `docs/specs/v4-31-running-roster.md` rev.2 + implementation notes; independent spec review
+    "approve with changes", folded in): restore from `team-sync.json`, sync starts wanted members, remove
+    clears wanted, start refuses in drift, `rosterDrift()`, `/api/team-rosters`, `/api/teams[].rosterFile`,
+    CLI status/context/sync/start/stop discovery and drift block, doctor `team roster`, Web Teams notice.
+  - Branch review ("request changes", all fixed): an explicit `team start` records the whole file roster
+    (one-at-a-time starts on a never-synced roster were refused as drift); restore no longer skips the
+    other members of a roster whose stop intent was cleared; restore/sync start members one by one; a
+    refused worktree copy never triggers the invalid-roster safety stop; a running root whose `.cafe` is
+    missing/unreadable wins discovery; `earlierAddresses` keeps the most recent; `rosterFile` per request.
+  - Test for the daemon's `started` guard on a raw-peer topic decline.
+- **Not done / decided.** omp TUI dialog signal: re-checked omp 19.4.1 — it tracks dialogs internally
+  (`AgentSession.waitForUser`) but exposes no extension event; kept as an accepted gap (§4 round 57).
+- **Verification.** typecheck (root + web); web build; `routing:eval` 67/67; full suite **1487 passed / 2
+  skipped, 0 failed** before the review fixes (load ~200); after them 1489 passed / 2 skipped / 2 failed,
+  both `team-sessions` "projects child work to the customer Host" — pre-existing load flake: on
+  **main** the same test failed 4 of 6 runs alone (load ~85), on the branch 2 of 5; not touched (§4: do
+  not fix load flakes by thresholds). `test:release` all ok (real pi/omp probe) after the review fixes; the two last commits (Web zh field names, `team status <name>` drift) ran typecheck, web build and their targeted tests.
+  New tests: `tests/v4-31-running-roster.test.ts` (13), `tests/v4-31-cli.test.ts` (5), plus cases in
+  `pi-extension`, `cli`, `observer-watch`, `cli-delegation-line`, `web-removed-member-name`, `v4-30-started`.
+  The #239 CLI test now expects the v4-31 behaviour (an unreadable running roster is shown with its parse
+  error instead of exiting 1).
+- **Live recheck on teamlab (this machine).** Edited `teamlab/.cafe` (mon `access: read-only`):
+  `team status` listed "mon: access write → read-only in the file" with the running mon still "can run
+  commands"; doctor warned; `cafe daemon stop/start` brought all four members back and logged "barista
+  restore: … the .cafe file differs from the running team (…); restored the members from the last sync"
+  (the old log line from 12-02 for the same case was "restore/reap skipped: … roster changed since the
+  last sync"). From `teamlab/worktrees/dev` (a git worktree with its own stale tracked `.cafe`):
+  `team status` printed the copy note and used the root; `team context mon` said "starts at the roster
+  directory …/teamlab"; `team sync` refused with both `--dir` choices. Web Teams page (desktop 1280 and
+  mobile 390) showed the card warning and the drawer notice. The file was restored; doctor ok.
+- **Needs the owner (next session).**
+  1. Review this round's self-decisions: (a) `team start` refuses (409) while the file differs instead of
+     publishing it; (b) an unreadable running roster is shown (exit 0) with its parse error instead of
+     the old exit 1; (c) without `--dir`, `team sync/start/stop` inside a worktree copy refuse rather
+     than redirect; (d) Web zh field names (权限/运行程序/…).
+  2. Optional: forward the ledger list below to the tester.
+- **Known small items (not done).** A `team stop` by name of a member with no roster found from cwd still
+  stops by cwd as before. The two `team-sessions` cross-Host cases flake under load (pre-existing).
+- **Ledger retest recommendations (plain text, read-only ledger):**
+  - #298 → close after retest: edit .cafe → cafe daemon stop/start → headless members come back (log "barista restore: … differs …; restored the members from the last sync"); team sync also starts wanted members that have no process and prints "started (wanted, not running)"; tests/v4-31-running-roster.test.ts.
+  - #301 → close after retest: team status --dir and team status <team> list "the .cafe file differs from the running team" per member and keep the running access; no "authoritative .cafe roster"; --json rosterDrift; cafe doctor "team roster" warn; team sync prints "this sync stops X: not in the .cafe file" first; Web Teams notice; tests/v4-31-cli.test.ts.
+  - #302 → close after retest: from a git worktree with a stale tracked .cafe, team status/context use the roster root with a note and rosterDir is the root; team sync/start/stop refuse with both --dir choices; --dir used as given; tests/v4-31-cli.test.ts "worktree".
+  - #300 → close after retest: observer playbook requires cafe_result({ threadId }) before saying what a member did (tests/observer-watch.test.ts).
+  - #289 → close: live r57 run — 10-minute "stopped waiting (the Order is not cancelled)", late MON-ANSWER delivered and quoted by orch; #300 fixed.
+  - #293 → close after retest: criterion 4 real pi TUI sample r57 (cancel closed the dialog, next Order PONG processed at once); omp has no dialog signal (accepted gap).
 
 ### 2026-12-03 — Dogfooding round 56: bounded blocking ask (#289), "not handled" says whether it started (v4-30), removed members keep their names
 

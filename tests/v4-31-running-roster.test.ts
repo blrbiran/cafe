@@ -1,0 +1,291 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { rosterDriftLines, TeamLaunchSpec, type TeamSpec } from "@cafe/protocol";
+import { readCafeFile } from "@cafe/protocol/cafe-file";
+import { Supervisor } from "../packages/daemon/src/supervisor.ts";
+import { rosterDrift } from "../packages/daemon/src/team-drift.ts";
+import { startDaemon } from "./helpers.ts";
+
+/**
+ * v4-31 (#298/#301): the running team changes only on `cafe team sync`. A daemon restart brings back
+ * the members that ran after the last sync; a `.cafe` that differs (a git checkout rolled it back) is
+ * reported, never silently obeyed or merged.
+ */
+const FAKE_PI = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "fake-pi.mjs");
+const cleanup: Array<() => unknown> = [];
+const pidfiles: string[] = [];
+afterEach(async () => {
+  const pids = pidfiles.splice(0).flatMap((file) => existsSync(file) ? readFileSync(file, "utf8").split("\n").filter(Boolean).map(Number) : []);
+  while (cleanup.length) await cleanup.pop()!();
+  for (const pid of pids) for (const target of [-pid, pid]) try { process.kill(target, "SIGKILL"); } catch {}
+  delete process.env.FAKE_PI_PIDFILE;
+});
+
+async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error("condition was not met before timeout");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+type M = { name: string; duty?: string; mode?: "headless" | "tui"; dir: string; access?: "read-only" | "write"; bin?: string; observer?: boolean; description?: string };
+const yaml = (members: M[]) => [
+  "name: lab",
+  "team:",
+  "  channel: lab",
+  "  members:",
+  ...members.map((m) => `    - ${JSON.stringify({ duty: "developer", mode: "headless", ...m })}`),
+  "",
+].join("\n");
+
+function fixture() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "cafe-v431-")));
+  const home = join(root, "home");
+  const roster = join(root, "repo");
+  mkdirSync(home);
+  for (const d of ["", "dev", "dev2", "obs", "tui"]) mkdirSync(join(roster, d), { recursive: true });
+  const pidfile = join(root, "pids.txt");
+  pidfiles.push(pidfile);
+  process.env.FAKE_PI_PIDFILE = pidfile;
+  cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+  const write = (members: M[]): TeamSpec => {
+    writeFileSync(join(roster, ".cafe"), yaml(members));
+    return TeamLaunchSpec.parse(readCafeFile(join(roster, ".cafe")).team) as TeamSpec;
+  };
+  const make = () => {
+    const sup = new Supervisor({ home, daemonAddr: "127.0.0.1:1", token: "t", piBin: FAKE_PI, extension: "/dev/null", graceMs: 250, trustUnverifiedRuntime: true });
+    cleanup.push(() => sup.shutdown());
+    return sup;
+  };
+  return { root, home, roster, write, make };
+}
+
+const five: M[] = [
+  { name: "orch", duty: "orchestrator", mode: "tui", dir: "tui" },
+  { name: "mon", duty: "monitor", dir: "obs", access: "write", observer: true, description: "records in notes.md" },
+  { name: "dev2", dir: "dev2", access: "write" },
+];
+const four: M[] = [
+  { name: "orch", duty: "orchestrator", mode: "tui", dir: "tui" },
+  { name: "mon", duty: "monitor", dir: "obs", access: "read-only", observer: true, bin: "omp", description: "watches" },
+];
+const running = (sup: Supervisor) => sup.list().map((w) => w.member).sort();
+
+describe("v4-31 restore and sync keep the running team (#298)", () => {
+  it("the documented recovery (file rolled back → restart → sync → restart) never loses a wanted member", async () => {
+    const { home, roster, write, make } = fixture();
+    const team = write(five);
+    const first = make();
+    first.commitRosterWriteScopes(roster, team);
+    first.startTeam(roster, team);
+    expect(running(first)).toEqual(["dev2", "mon"]);
+    await first.shutdown();
+
+    // A git checkout rolls the file back to an older roster; the daemon restarts.
+    write(four);
+    const notes: string[] = [];
+    const second = make();
+    const restored = await second.restore(undefined, (dir, synced) => {
+      const drift = rosterDrift(dir, synced);
+      return drift.state === "matches" ? undefined : `${dir}: ${rosterDriftLines(drift).join("; ")}`;
+    });
+    expect(restored.skipped).toEqual([]);
+    expect(running(second)).toEqual(["dev2", "mon"]);
+    expect(notes.concat(restored.notes).join("\n")).toMatch(/dev2: running, not in the file/);
+    expect(restored.notes.join("\n")).toMatch(/mon: access write → read-only in the file/);
+    // baristas.json may say anything, even [] (the #298 state): team-sync.json is the record.
+    writeFileSync(join(home, "baristas.json"), "[]");
+    await second.shutdown();
+    const third = make();
+    await third.restore(undefined, () => undefined);
+    expect(running(third)).toEqual(["dev2", "mon"]);
+  });
+
+  it("sync starts a wanted member that has no process, but not a new member or one a person stopped", async () => {
+    const { roster, write, make } = fixture();
+    const team = write(five);
+    const first = make();
+    first.commitRosterWriteScopes(roster, team);
+    first.startTeam(roster, team);
+    first.stopTeam(roster, "dev2");
+    await first.shutdown();
+
+    const second = make(); // a restart that did not restore (no restore call): mon is wanted, not running
+    const next = write([...five, { name: "dev3", dir: "dev", access: "write" }]);
+    const result = await second.syncTeam(roster, next);
+    expect(result.started).toEqual(["mon"]);
+    expect(running(second)).toEqual(["mon"]);
+  });
+
+  it("a sync that drops a member from the file starts the other wanted members only", async () => {
+    const { roster, write, make } = fixture();
+    const team = write(five);
+    const first = make();
+    first.commitRosterWriteScopes(roster, team);
+    first.startTeam(roster, team);
+    await first.shutdown();
+    rmSync(join(roster, "dev2"), { recursive: true, force: true });
+    const second = make();
+    const result = await second.syncTeam(roster, write([five[0]!, five[1]!]));
+    expect(result.started).toEqual(["mon"]);
+    expect(result.notStarted).toBeUndefined();
+  });
+
+  // Review r57: a finished stop intent (no pending spec) is cleared by restore; the other wanted
+  // members of that roster must still come back.
+  it("restores the other wanted members after an interrupted safety stop", async () => {
+    const { home, roster, write, make } = fixture();
+    const team = write(five);
+    const first = make();
+    first.commitRosterWriteScopes(roster, team);
+    first.startTeam(roster, team);
+    await first.shutdown();
+    const file = join(home, "team-sync.json");
+    const states = JSON.parse(readFileSync(file, "utf8"));
+    const state = states[roster];
+    state.members.dev2.wanted = false;
+    state.intent = { rosterRootId: state.rosterRootId, fromPath: roster, committedHash: state.committedHash, targetHash: "x", phase: "stopping", affectedGroups: [], staleTuiReservationIds: [] };
+    writeFileSync(file, JSON.stringify(states));
+    const second = make();
+    await second.restore(undefined, () => undefined);
+    expect(running(second)).toEqual(["mon"]);
+  });
+
+  it("a removed team is not wanted any more", async () => {
+    const { roster, write, make } = fixture();
+    const team = write(five);
+    const first = make();
+    first.commitRosterWriteScopes(roster, team);
+    first.startTeam(roster, team);
+    await first.shutdown();
+    const second = make();
+    expect(second.unwantTeam("lab", "lab")).toBeGreaterThan(0);
+    await second.restore(undefined, () => undefined);
+    expect(running(second)).toEqual([]);
+  });
+
+  it("restore refuses a roster the check rejects (owner, removed) and says why", async () => {
+    const { roster, write, make } = fixture();
+    const team = write(five);
+    const first = make();
+    first.commitRosterWriteScopes(roster, team);
+    first.startTeam(roster, team);
+    await first.shutdown();
+    const second = make();
+    const result = await second.restore(undefined, () => { throw new Error("team lab was removed"); });
+    expect(running(second)).toEqual([]);
+    expect(result.skipped.join("\n")).toMatch(/team lab was removed/);
+  });
+});
+
+describe("v4-31 drift (#301)", () => {
+  it("names what the file would change, narrowings first; matches when equal", () => {
+    const { roster, write } = fixture();
+    const synced = write(five);
+    expect(rosterDrift(roster, synced).state).toBe("matches");
+    write(four);
+    const drift = rosterDrift(roster, synced);
+    expect(drift.state).toBe("differs");
+    expect(drift.onlyRunning).toEqual(["dev2"]);
+    const lines = rosterDriftLines(drift);
+    expect(lines).toContain("dev2: running, not in the file (sync would stop it)");
+    expect(lines.find((l) => l.startsWith("mon:"))).toMatch(/access write → read-only in the file; .*bin \(none\) → omp in the file; description changed in the file/);
+  });
+
+  it("says when the file is missing or cannot be read", () => {
+    const { roster, write } = fixture();
+    const synced = write(five);
+    writeFileSync(join(roster, ".cafe"), "team: [not, a, roster");
+    expect(rosterDrift(roster, synced).state).toBe("unreadable");
+    rmSync(join(roster, ".cafe"));
+    expect(rosterDriftLines(rosterDrift(roster, synced))).toEqual(["the .cafe file is missing"]);
+  });
+});
+
+describe("v4-31 daemon API and team start", () => {
+  async function daemonWithTeam() {
+    const fx = fixture();
+    const d = await startDaemon("v431", { mode: "root" });
+    cleanup.push(d.stop);
+    const team = fx.write(five);
+    const sup = fx.make();
+    d.daemon.supervisor = sup;
+    sup.commitRosterWriteScopes(fx.roster, team);
+    sup.startTeam(fx.roster, team);
+    d.daemon.publishRoster(fx.roster, team);
+    return { ...fx, d, sup };
+  }
+
+  it("/api/team-rosters reports the running team and how the file differs", async () => {
+    const { d, roster, write } = await daemonWithTeam();
+    const get = async () => (await (await fetch(`http://${d.addr}/api/team-rosters`)).json()) as any[];
+    let [entry] = await get();
+    expect(entry).toMatchObject({ rosterDir: roster, team: "lab", channel: "lab", file: { state: "matches" } });
+    expect(entry.wanted.sort()).toEqual(["dev2", "mon"]);
+    write(four);
+    [entry] = await get();
+    expect(entry.file).toMatchObject({ state: "differs", onlyRunning: ["dev2"] });
+    expect(entry.members.map((m: { name: string }) => m.name)).toEqual(["orch", "mon", "dev2"]);
+  });
+
+  it("/api/teams tells the Web how a local team's file differs, without paths or error text", async () => {
+    const { d, root, write } = await daemonWithTeam();
+    const team = async () => ((await (await fetch(`http://${d.addr}/api/teams`)).json()) as any[]).find((t) => t.team === "lab");
+    expect((await team()).rosterFile).toMatchObject({ state: "matches" });
+    write(four);
+    expect((await team()).rosterFile).toMatchObject({ state: "differs", onlyRunning: ["dev2"] });
+    writeFileSync(join(root, "repo", ".cafe"), "team: [broken");
+    const broken = (await team()).rosterFile;
+    expect(broken.state).toBe("unreadable");
+    expect(JSON.stringify(broken)).not.toContain(root);
+  });
+
+  it("team start refuses while the file differs, and works again once it matches", async () => {
+    const { d, roster, write, sup } = await daemonWithTeam();
+    sup.stopTeam(roster, "dev2");
+    write(four.concat([{ name: "dev2", dir: "dev2", access: "write" }]));
+    const start = () => fetch(`http://${d.addr}/api/baristas`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ dir: roster, members: ["dev2"] }) });
+    const refused = await start();
+    expect(refused.status).toBe(409);
+    expect(await refused.text()).toMatch(/the \.cafe file differs from the running team .*run cafe team sync --dir/);
+    write(five);
+    // The refused start changed nothing; dev2's old process may still be stopping, so retry briefly.
+    let ok = await start();
+    for (let i = 0; ok.status !== 200 && /still stopping/.test(await ok.clone().text()) && i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      ok = await start();
+    }
+    expect(ok.status, await ok.clone().text()).toBe(200);
+    await waitFor(() => running(sup).includes("dev2"));
+  });
+
+  // Review r57: the first one-member start recorded only that member, so the next start read as drift.
+  it("starts members one at a time on a roster that was never synced", async () => {
+    const fx = fixture();
+    const d = await startDaemon("v431-single", { mode: "root" });
+    cleanup.push(d.stop);
+    fx.write(five);
+    const sup = fx.make();
+    d.daemon.supervisor = sup;
+    const start = (member: string) => fetch(`http://${d.addr}/api/baristas`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ dir: fx.roster, members: [member] }) });
+    const one = await start("mon");
+    expect(one.status, await one.clone().text()).toBe(200);
+    const two = await start("dev2");
+    expect(two.status, await two.clone().text()).toBe(200);
+    await waitFor(() => running(sup).length === 2);
+    expect(sup.syncedRosters()[0]).toMatchObject({ wanted: expect.arrayContaining(["mon", "dev2"]) });
+    expect(rosterDrift(fx.roster, sup.syncedRosters()[0]!.spec).state).toBe("matches");
+  });
+
+  it("removing the team clears what a restart would bring back", async () => {
+    const { d, sup, roster } = await daemonWithTeam();
+    sup.stopTeam(roster);
+    d.daemon.removeTeam("lab");
+    expect(sup.syncedRosters()[0]?.wanted).toEqual([]);
+    expect(d.daemon.teamRemoved("lab", "lab")).toBe(true);
+  });
+});

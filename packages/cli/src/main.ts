@@ -4,7 +4,7 @@ import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, extname, join, resolve } from "node:path";
+import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Command, CommanderError } from "commander";
 import { afterCancelEventIds, isOrchestratorDuty, waitingText, memberAccess, onlineVersions, declineStartedNote, orderReplyView, recordedAddresses, renderTeamPlaybook, SUBTHREAD_REPLY_CHARS, subthreadReplyNote, type AgentRecord, type DaemonRecord, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
@@ -30,7 +30,7 @@ import { PRESETS, presetCommand, serve } from "./serve.ts";
 import { BRIDGED_AGENTS, runBridge, type AgentKind } from "./bridge/barista.ts";
 import { runSessionHost, type HostMessage } from "./bridge/session-host.ts";
 import { CodexTuiEngine } from "./bridge/codex-tui.ts";
-import { defaultAccessNotice, discoverTeamRoster, memberAccessNote, skippedTeamRosterWarning, teamRosterNotFound } from "./team-roster.ts";
+import { copyOfSyncedRoot, defaultAccessNotice, discoverTeamRoster, memberAccessNote, rosterDriftBlock, skippedTeamRosterWarning, syncedRosterAt, teamRosterNotFound, type LocalTeamRoster, type SyncedRoster } from "./team-roster.ts";
 import { cafeFileIsGitTracked, runInit } from "./init.ts";
 import { extensionFreshness, freshnessAdvice, loadsExtension, memberFreshnessNote, toolProblemNote, extensionPackageDir, installPiExtension, ompExtensionCommand, ompExtensionState, piExtensionState, removePiExtension, summarizeProcessError } from "./extension.ts";
 import { doctorSummary, runDoctor } from "./doctor.ts";
@@ -2160,6 +2160,48 @@ const rosterAtFromCwd = (dir: string) => {
   if (warning) console.error(warning);
   return { rosterDir: found.rosterDir, team: found.team, ignored: found.ignored };
 };
+/** v4-31: this Host's running teams, best effort (an older or stopped daemon gives none). */
+const fetchSyncedRosters = () => api<SyncedRoster[]>("/api/team-rosters").then((r) => (Array.isArray(r) ? r : [])).catch(() => [] as SyncedRoster[]);
+/**
+ * v4-31 (#302): find the roster for a team command. An explicit --dir is used as given. Otherwise the
+ * nearest .cafe upward, unless it is a copy of a running team's roster (a git worktree inside it): then
+ * `read` uses the running roster with a note and `change` refuses with both --dir choices. The synced
+ * (running) team is returned too; a roster whose file is missing or unreadable still has it.
+ */
+async function locateRoster(o: { dir?: string; teamDir?: string }, purpose: "read" | "change") {
+  const synced = await fetchSyncedRosters();
+  const explicit = o.teamDir ?? o.dir;
+  const fromFile = (dir: string) => {
+    const running = syncedRosterAt(dir, synced);
+    try {
+      return { ...rosterAt(dir), running };
+    } catch (error) {
+      if (!running || purpose === "change") throw error;
+      return { rosterDir: resolve(dir), team: { name: running.team, channel: running.channel, agent: running.agent, members: running.members } as LocalTeamRoster, ignored: [] as string[], running };
+    }
+  };
+  if (explicit) return fromFile(explicit);
+  const found = discoverTeamRoster(process.cwd());
+  // v4-31 (review): a running team's root at or above here wins over a file further up, even when
+  // its own .cafe is missing or unreadable (that is exactly when the person needs to see it).
+  const here = (() => { try { return realpathSync(process.cwd()); } catch { return resolve(process.cwd()); } })();
+  const nearestRunning = synced
+    .map((r) => ({ r, root: (() => { try { return realpathSync(r.rosterDir); } catch { return resolve(r.rosterDir); } })() }))
+    .filter(({ root }) => here === root || here.startsWith(`${root}${sep}`))
+    .sort((a, b) => b.root.length - a.root.length)[0];
+  if (nearestRunning && (!found.rosterDir || nearestRunning.root.length > (() => { try { return realpathSync(found.rosterDir!); } catch { return resolve(found.rosterDir!); } })().length)) {
+    if (nearestRunning.r.file.state === "missing" || nearestRunning.r.file.state === "unreadable") return fromFile(nearestRunning.r.rosterDir);
+  }
+  const root = found.rosterDir ? copyOfSyncedRoot({ rosterDir: found.rosterDir, team: found.team }, synced) : undefined;
+  if (root) {
+    const copy = join(found.rosterDir!, ".cafe");
+    if (purpose === "change") throw new Error(`${copy} looks like a copy of the team roster at ${root.rosterDir} (for example a git worktree); pass --dir ${quoteShellArg(root.rosterDir)}, or --dir ${quoteShellArg(found.rosterDir!)} if this really is a separate roster`);
+    console.error(`note: ${copy} is a copy (for example a git worktree); using the team roster at ${root.rosterDir}`);
+    return fromFile(root.rosterDir);
+  }
+  const located = rosterAtFromCwd(process.cwd());
+  return { ...located, running: syncedRosterAt(located.rosterDir, synced) };
+}
 const trackedRosterWarning = (rosterDir: string) => cafeFileIsGitTracked(rosterDir)
   ? "warning: .cafe is tracked by git; a branch merge can rewrite this roster. Use `cafe init --gitignore`, then `git rm --cached .cafe`."
   : undefined;
@@ -2226,8 +2268,7 @@ team
   .action(async (names: string[], o) => {
     await ensureDaemon();
     await requireTeamSessions();
-    const rosterPath = o.teamDir ?? o.dir;
-    const { rosterDir, team: spec, ignored } = rosterPath ? rosterAt(rosterPath) : rosterAtFromCwd(process.cwd());
+    const { rosterDir, team: spec, ignored } = await locateRoster(o, "change");
     const trackedWarning = trackedRosterWarning(rosterDir);
     if (trackedWarning) console.error(trackedWarning);
     if (ignored.length) console.error(tuiAccessNotice(ignored));
@@ -2320,7 +2361,7 @@ team
     const all = await api<any[]>("/api/teams");
     const published = all.filter((t) => t.authoritative);
     const heading = (t: typeof all[number]) =>
-      `team ${t.team} (#${t.channel}) on ${t.host}: ${t.online}/${t.total} online, ${t.openThreads} open${threadOutcome(t)}${t.partial ? " (partial: this Host's view)" : ""}${t.authoritative ? " · authoritative .cafe roster" : ""}${t.revision ? ` · revision ${t.revision}` : ""}`;
+      `team ${t.team} (#${t.channel}) on ${t.host}: ${t.online}/${t.total} online, ${t.openThreads} open${threadOutcome(t)}${t.partial ? " (partial: this Host's view)" : ""}${t.revision ? ` · revision ${t.revision}` : ""}`;
     if (o.all) return out(published.map(heading).join("\n") || "(no published teams)", published);
 
     let t: typeof all[number];
@@ -2331,6 +2372,8 @@ team
     // from another Host may be run differently (an older daemon), so it gets no access column.
     let localMembers: Array<import("@cafe/protocol").AccessMember & { agent?: string; bin?: string; description?: string }> | undefined;
     let localTeamAgent: string | undefined;
+    let running: SyncedRoster | undefined;
+    let statusRosterDir: string | undefined;
     if (name) {
       const matches = published.filter((entry) => entry.team === name && (!o.host || entry.host === o.host) && (!o.channel || entry.channel === o.channel));
       if (!matches.length) {
@@ -2342,17 +2385,28 @@ team
         throw new Error(`team '${name}' matches ${choices}. Narrow the lookup with --host or --channel, or use --dir for a local roster.`);
       }
       t = matches[0];
+      // v4-31 (#301): a team that runs on this Host says how its file differs here too.
+      const localHost = (await api<{ host: string }>("/api/health").catch(() => ({ host: "" }))).host;
+      if (t.host === localHost) {
+        running = (await fetchSyncedRosters()).find((r) => r.team === t.team && r.channel === t.channel);
+        statusRosterDir = running?.rosterDir;
+      }
     } else {
-      const rosterPath = o.teamDir ?? o.dir;
-      const found = rosterPath ? rosterAt(rosterPath) : rosterAtFromCwd(process.cwd());
+      const found = await locateRoster(o, "read");
       const spec = found.team;
       ignoredAccess = found.ignored;
-      localMembers = spec.members;
-      localTeamAgent = spec.agent;
+      // v4-31 (#301): a running team is described by its last sync, never by the file on disk; the
+      // file's differences are listed instead of merged in.
+      running = found.running;
+      statusRosterDir = found.rosterDir;
+      localMembers = running?.members ?? spec.members;
+      localTeamAgent = running ? running.agent : spec.agent;
+      const name = running?.team ?? spec.name;
+      const channel = running?.channel ?? spec.channel;
       const local = (await api<{ host: string }>("/api/health")).host;
-      const matchingRoster = all.filter((entry) => entry.team === spec.name && entry.channel === spec.channel);
+      const matchingRoster = all.filter((entry) => entry.team === name && entry.channel === channel);
       t = matchingRoster.find((entry) => entry.host === local) ?? matchingRoster[0];
-      if (!t) return out(`team ${spec.name}: no roster published yet (run cafe team sync or cafe team start)`, null);
+      if (!t) return out(`team ${name}: no roster published yet (run cafe team sync or cafe team start)`, null);
     }
     const accessFields = (memberName: string) => {
       const local = localMembers!.find((entry) => entry.name === memberName);
@@ -2389,13 +2443,15 @@ team
     const started = (r: any) => (r.processStartedAt ? ` started ${time(r.processStartedAt)}` : r.registeredAt ? ` connected ${time(r.registeredAt)}` : "");
     const staleNote = (r: any) => memberFreshnessNote(r, extFresh?.missing ? undefined : extFresh?.mtime);
     const lines = rows.map((r: any) => `${r.status.padEnd(8)} ${r.member.padEnd(16)} ${r.duty.padEnd(14)} ${r.mode.padEnd(8)} ${r.address}${r.mode === "tui" ? (r.accessIgnored ? " (access in .cafe not enforced: this terminal's own permissions apply)" : " (permissions managed by terminal)") : ""}${r.accessNote ?? ""}${r.observer ? " (observer)" : ""}${r.currentThread ? `  thread ${r.currentThread}` : ""}${r.status !== "offline" ? started(r) : ""}${staleNote(r)}${r.status !== "offline" && r.toolProblem ? ` [${toolProblemNote(r.toolProblem)}]` : ""}${r.waitingFor ? `\n         ⏸ ${waitingText(r.member, r.waitingFor)}` : ""}${r.description ? `\n         description: ${r.description.length > 300 ? `${r.description.slice(0, 299)}… (whole text: cafe team context ${r.member}${explicitDir ? ` --dir ${quoteShellArg(resolve(explicitDir))}` : ""})` : r.description}` : ""}`);
+    const drift = running && running.file.state !== "matches" ? running.file : undefined;
     out(
       [
         heading(t),
+        ...(drift ? rosterDriftBlock(statusRosterDir!, drift) : []),
         ...lines,
       ].join("\n"),
       // v4-24: a local roster's members carry their effective access in JSON too.
-      localMembers ? { ...t, roster: t.roster.map((m: any) => {
+      localMembers ? { ...t, ...(running ? { rosterDrift: running.file } : {}), roster: t.roster.map((m: any) => {
         const { accessNote: _note, ...fields } = m.mode !== "tui" ? accessFields(m.name) as { access?: string; accessNote?: string } : {};
         return { ...m, ...fields };
       }) } : t,
@@ -2404,12 +2460,19 @@ team
 team
   .command("stop")
   .argument("[members...]")
-  .option("--dir <dir>", "directory holding the roster .cafe", process.cwd())
+  .option("--dir <dir>", "directory holding the roster .cafe (default: found from the current directory)")
   .option("--team-dir <dir>", "same as --dir (explicit roster)")
   .action(async (names: string[], o) => {
     await ensureDaemon();
     await requireTeamSessions();
-    const rosterDir = resolve(o.teamDir ?? o.dir);
+    // v4-31 (#302): find the roster like the other team commands; with none, stop by this directory.
+    const explicit = o.teamDir ?? o.dir;
+    const rosterDir = explicit
+      ? resolve(explicit)
+      : await locateRoster(o, "change").then((r) => r.rosterDir, (error: Error) => {
+        if (/looks like a copy/.test(error.message)) throw error;
+        return resolve(process.cwd());
+      });
     let stopped = 0;
     if (names.length) {
       for (const m of names) {
@@ -2433,7 +2496,7 @@ team
     let rosterDir = resolve(rosterPath ?? process.cwd());
     let safetyOnly = rosterPath === undefined;
     try {
-      const selected = rosterPath ? rosterAt(rosterPath) : rosterAtFromCwd(process.cwd());
+      const selected = await locateRoster(o, "change");
       rosterDir = selected.rosterDir;
       safetyOnly = false;
       const { team: spec, ignored } = selected;
@@ -2442,9 +2505,24 @@ team
       if (ignored.length) console.error(tuiAccessNotice(ignored));
       const accessNotice = defaultAccessNotice(spec.members, rosterDir);
       if (accessNotice) console.error(accessNotice);
-      const result = await startTeamMembers(rosterDir, { members: spec.members.map((m) => m.name), sync: true }, { team: spec, sync: true }) as { publishPending?: boolean };
-      out(`roster ${spec.name} (#${spec.channel}) synced locally${result.publishPending ? "; Root publication pending" : ""} from ${rosterDir}`, result);
+      // v4-31 (#301): say before applying which running members the file no longer names.
+      const leaving = selected.running?.file.state === "differs" ? selected.running.file.onlyRunning : [];
+      if (leaving.length) console.error(`this sync stops ${leaving.join(", ")}: not in the .cafe file`);
+      const result = await startTeamMembers(rosterDir, { members: spec.members.map((m) => m.name), sync: true }, { team: spec, sync: true }) as {
+        publishPending?: boolean; stopped?: string[]; restarted?: string[]; started?: string[]; notStarted?: Array<{ member: string; reason: string }>;
+      };
+      const restarted = new Set(result.restarted ?? []);
+      const lines = [
+        `roster ${spec.name} (#${spec.channel}) synced locally${result.publishPending ? "; Root publication pending" : ""} from ${rosterDir}`,
+        ...((result.stopped ?? []).filter((n) => !restarted.has(n)).length ? [`stopped: ${(result.stopped ?? []).filter((n) => !restarted.has(n)).join(", ")}`] : []),
+        ...(restarted.size ? [`restarted (settings changed): ${[...restarted].join(", ")}`] : []),
+        ...(result.started?.length ? [`started (wanted, not running): ${result.started.join(", ")}`] : []),
+        ...(result.notStarted ?? []).map((n) => `could not start ${n.member}: ${n.reason}`),
+      ];
+      out(lines.join("\n"), result);
     } catch (error) {
+      // v4-31 (review): a refused copy is the person's choice to make, not a broken roster.
+      if (/looks like a copy of the team roster/.test((error as Error).message)) throw error;
       // Let the Daemon safety-stop workers/TUIs even when a local roster cannot be parsed.
       await api("/api/team-sync", { method: "POST", body: JSON.stringify({ rosterDir, ...(safetyOnly ? { discoverInvalidOwner: true } : {}) }) }).catch(() => undefined);
       throw error;
@@ -2476,12 +2554,17 @@ team
   .command("context")
   .argument("[member]", "roster member (default: CAFE_TEAM_MEMBER)")
   .description("print the playbook a team member receives at registration")
-  .option("--dir <dir>", "directory holding the roster .cafe", process.cwd())
+  .option("--dir <dir>", "directory holding the roster .cafe (default: found from the current directory)")
   .option("--team-dir <dir>", "same as --dir (explicit roster)")
   .action(async (memberArg: string | undefined, o) => {
     await ensureDaemon();
     await requireTeamSessions();
-    const { team: spec, rosterDir } = rosterAt(o.dir, o.teamDir);
+    // v4-31: the running team (last sync) is what the member was given; the file only when never synced.
+    const located = await locateRoster(o, "read");
+    const { rosterDir } = located;
+    const spec = located.running
+      ? { name: located.running.team, channel: located.running.channel, ...(located.running.agent ? { agent: located.running.agent } : {}), members: located.running.members } as typeof located.team
+      : located.team;
     const name = memberArg ?? process.env.CAFE_TEAM_MEMBER;
     const self = name ? spec.members.find((m) => m.name === name) : undefined;
     if (!self) {

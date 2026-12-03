@@ -212,11 +212,12 @@ describe("team setup guidance", () => {
 
     const badParent = "name: broken\nteam: [\n";
     writeFileSync(join(roster, ".cafe"), badParent);
+    // v4-31: the running team (last sync) is still shown, with why its file cannot be read.
     const bothBad = await cafeAsyncIn(memberDir, d.home, d.addr, "team", "status");
-    expect(bothBad.status).toBe(1);
-    expect(bothBad.stderr).toContain("worktrees/dev/.cafe");
-    expect(bothBad.stderr).toContain(`${roster.split("/").at(-1)}/.cafe`);
-    expect(bothBad.stderr.match(/line \d+, column \d+/g)?.length).toBeGreaterThanOrEqual(2);
+    expect(bothBad.status, bothBad.stderr).toBe(0);
+    expect(bothBad.stdout).toContain("the running team's .cafe file cannot be read");
+    expect(bothBad.stdout).toMatch(/line \d+, column \d+/);
+    expect(bothBad.stdout).toMatch(/teamlab.*0\/4 online/);
 
     const stopUnsafe = vi.spyOn(d.daemon.supervisor!, "stopUnsafeTeamWorkers");
     try {
@@ -536,6 +537,39 @@ describe("thread child results", () => {
     expect(out.stdout).toContain(`targets: ${gone.rec.address} replied`);
     expect(out.stdout).toContain(`## ${gone.rec.address}`);
     expect(out.stdout).not.toContain(id);
+  }, 25_000);
+
+  // r57: a member that took part only in an earlier turn of a multi-turn Thread kept an id fragment
+  // (the per-turn lists reset on each turn).
+  it("names a removed member that only took part in an earlier turn", async () => {
+    const d = await startDaemon("cli-removed-earlier", { mode: "root" });
+    cleanup.push(d.stop);
+    const gone = await barista(d.addr, identity("goner", { description: "answers once" }), async (h) => {
+      await h.ack();
+      await h.reply("GONE-ANSWER");
+    });
+    const stays = await barista(d.addr, identity("stays", { description: "answers later" }), async (h) => {
+      await h.ack();
+      await h.reply("STAYS-ANSWER");
+    });
+    cleanup.push(() => stays.client.close());
+    const c = await customer(d.addr);
+    cleanup.push(() => c.close());
+    const first = await c.ask({ body: "turn one", to: "goner" });
+    await untilClosed(c, first.threadId, first.orderId);
+    const second = await c.ask({ body: "turn two", to: "stays", threadId: first.threadId });
+    await untilClosed(c, first.threadId, second.orderId);
+    const id = gone.rec.agentId;
+    await gone.client.close();
+    (d.daemon as unknown as { unregister(id: string): void }).unregister(id);
+    await waitFor(async () => !(await (await fetch(`http://${d.addr}/api/agents`)).json() as Array<{ agentId: string }>).some((a) => a.agentId === id), 5000);
+    const out = await cafeAsync(d.home, d.addr, "thread", first.threadId);
+    expect(out.status, out.stderr).toBe(0);
+    expect(out.stdout).toContain("GONE-ANSWER");
+    expect(out.stdout).toContain("STAYS-ANSWER");
+    expect(out.stdout).not.toContain(id);
+    const json = JSON.parse((await cafeAsync(d.home, d.addr, "--json", "thread", first.threadId)).stdout);
+    expect(json.meta.earlierAddresses).toEqual([{ agentId: id, address: gone.rec.address }]);
   }, 25_000);
 
   it("uses an older-page cursor for channel history, even when activity timestamps tie", async () => {

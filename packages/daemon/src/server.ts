@@ -11,7 +11,8 @@ import { dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ulid } from "ulid";
 import { WebSocketServer } from "ws";
-import { CreateOrderParams, Methods, sameJson, TeamSpec, type ThreadEnvelope } from "@cafe/protocol";
+import { CreateOrderParams, Methods, rosterDriftSummary, sameJson, TeamSpec, type ThreadEnvelope } from "@cafe/protocol";
+import { rosterDrift } from "./team-drift.ts";
 import { loadTeamMember, readCafeFile } from "@cafe/protocol/cafe-file";
 import { RpcError } from "@cafe/protocol/peer";
 import { joinCommandsFor, type Daemon } from "./daemon.ts";
@@ -19,7 +20,7 @@ import { homeId, loadConfig, saveConfig } from "./config.ts";
 import { eventMatches, parseEventFilter, replayAfter } from "./events.ts";
 import { listRouterModels } from "./router.ts";
 import { connectorStatuses } from "./connector-status.ts";
-import { trustMemberPath } from "./team-paths.ts";
+import { canonicalPathOrMissing, trustMemberPath } from "./team-paths.ts";
 
 /** pi's model catalogue is expensive to build; settings can ask for it repeatedly. */
 let modelCache: { at: number; models: string[] } | undefined;
@@ -1229,7 +1230,18 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     const publishPending = daemon.teamPublishPending(rosterDir);
     return send(res, 200, { published: !publishPending, publishPending, team: team.name, channel: team.channel, ignored, ...result });
   }
-  if (m === "GET" && path === "/api/teams") return send(res, 200, daemon.teams());
+  if (m === "GET" && path === "/api/teams") return send(res, 200, daemon.teamsWithRosterFiles());
+  // v4-31 (#301/#302): this Host's running teams (the last sync) and how each .cafe file differs.
+  // Loopback only: it names absolute directories and executables, and only the local CLI needs it.
+  if (m === "GET" && path === "/api/team-rosters") {
+    if (!isLoopback(req)) throw new RpcError("operator_required", "team rosters are read on their own Host");
+    const sup = daemon.supervisor;
+    if (!sup) return send(res, 200, []);
+    return send(res, 200, (sup.syncedRosters?.() ?? []).map((r) => ({
+      rosterDir: r.rosterDir, team: r.spec.name, channel: r.spec.channel, members: r.spec.members, ...(r.spec.agent ? { agent: r.spec.agent } : {}),
+      wanted: r.wanted, file: rosterDrift(r.rosterDir, r.spec),
+    })));
+  }
   if (m === "DELETE" && path === "/api/teams") {
     // v4-13 (#113): remove a roster, not just its workers. Refuse while a member is online so a
     // person cannot tombstone a team that is still working.
@@ -1271,6 +1283,13 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
   }
   if (path === "/api/baristas") {
     const sup = daemon.supervisor;
+    const refuseStartInDrift = (rosterDir: string) => {
+      const synced = sup?.syncedSpec?.(rosterDir);
+      if (!synced) return;
+      const drift = rosterDrift(canonicalPathOrMissing(resolve(rosterDir)), synced);
+      if (drift.state === "matches") return;
+      throw new RpcError("conflict", `the .cafe file differs from the running team (${rosterDriftSummary(drift)}); run cafe team sync --dir ${rosterDir} to apply it, then start`);
+    };
     if (m !== "POST" && !sup) throw new RpcError("unavailable", "barista supervisor disabled");
     if (m === "GET") return send(res, 200, sup!.list());
     if (m === "POST") {
@@ -1320,6 +1339,8 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
           });
           if (reconciliation.pending.length) throw new RpcError("revocation_pending", `waiting for these workers to stop: ${reconciliation.pending.join(", ")}`);
         }
+        // v4-31: only `cafe team sync` applies a changed file; a start must not publish or merge it.
+        if (!reconciliation) refuseStartInDrift(rosterDir);
         daemon.publishRoster(rosterDir, doc.team);
         if (reconciliation) {
           const publishPending = daemon.teamPublishPending(rosterDir);
@@ -1340,6 +1361,7 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
           }
         })();
         if (!sup) throw new RpcError("unavailable", "barista supervisor disabled");
+        refuseStartInDrift(rosterDir);
         daemon.publishRoster(rosterDir, loaded.team);
         const one = { ...loaded.team, members: loaded.team.members.filter((m) => m.name === member) };
         return send(res, 200, sup.startTeam(rosterDir, one, true, loaded.team.members));

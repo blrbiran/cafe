@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { isOrchestratorDuty, memberAccess, type AccessMember } from "@cafe/protocol";
+import { isOrchestratorDuty, memberAccess, rosterDriftLines, type AccessMember, type RosterDrift, type TeamSpec } from "@cafe/protocol";
 import { CAFE_FILE_NAME, readCafeFile } from "@cafe/protocol/cafe-file";
 
 export type LocalTeamRoster = NonNullable<ReturnType<typeof readCafeFile>["team"]>;
@@ -147,4 +147,57 @@ function recordingObserverWarnings(members: readonly AccessMember[]): string[] {
     if (!m.observer || memberAccess(m, members).access !== "read-only" || !RECORDING.test(description)) return [];
     return [`warning: ${m.name} is read-only, so it cannot record anything itself. To let it record, set access: write and give it a directory of its own (outside the team directory, or its own git worktree) with cafe team trust-path; otherwise it only reports to ${orchestrator}.`];
   });
+}
+
+/** v4-31: one of this Host's running teams (the last `cafe team sync`), from `/api/team-rosters`. */
+export interface SyncedRoster {
+  rosterDir: string;
+  team?: string;
+  channel?: string;
+  agent?: string;
+  members: TeamSpec["members"];
+  wanted: string[];
+  file: RosterDrift;
+}
+
+const real = (path: string) => { try { return realpathSync(path); } catch { return resolve(path); } };
+
+/** v4-31: the running team kept for this roster directory, compared by realpath. */
+export function syncedRosterAt(dir: string, synced: readonly SyncedRoster[]): SyncedRoster | undefined {
+  const target = real(dir);
+  return synced.find((r) => real(r.rosterDir) === target);
+}
+
+/**
+ * v4-31 (#302): the synced roster whose copy the nearest `.cafe` is, if it is one: not itself a synced
+ * root, strictly inside one, naming the same team and channel (or unreadable), with a `.git` entry from
+ * it up to (not including) that root, as a git worktree or clone has. A nested real team is not a copy.
+ */
+export function copyOfSyncedRoot(found: { rosterDir: string; team?: { name?: string; channel?: string } }, synced: readonly SyncedRoster[]): SyncedRoster | undefined {
+  const dir = real(found.rosterDir);
+  if (syncedRosterAt(dir, synced)) return undefined;
+  const inside = synced
+    .map((r) => ({ r, root: real(r.rosterDir) }))
+    .filter(({ root }) => { const rel = relative(root, dir); return !!rel && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel); })
+    .sort((a, b) => b.root.length - a.root.length);
+  for (const { r, root } of inside) {
+    if (found.team && (found.team.name !== r.team || found.team.channel !== r.channel)) continue;
+    for (let d = dir; d !== root && d !== dirname(d); d = dirname(d)) {
+      if (existsSync(join(d, ".git"))) return r;
+    }
+  }
+  return undefined;
+}
+
+/** v4-31 (#301): the block `team status` prints when the file and the running team differ. */
+export function rosterDriftBlock(rosterDir: string, drift: RosterDrift): string[] {
+  const lines = rosterDriftLines(drift);
+  if (!lines.length) return [];
+  const head = drift.state === "differs"
+    ? "the .cafe file differs from the running team"
+    : drift.state === "missing" ? "the running team's .cafe file is missing" : "the running team's .cafe file cannot be read";
+  return [
+    `${head} (a daemon restart keeps the running team; \`cafe team sync --dir ${rosterDir}\` applies the file):`,
+    ...(drift.state === "differs" ? lines.map((line) => `  ${line}`) : drift.state === "unreadable" ? [`  ${drift.error ?? ""}`] : []),
+  ];
 }

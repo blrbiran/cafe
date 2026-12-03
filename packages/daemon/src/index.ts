@@ -7,6 +7,8 @@ import { cafeHome, loadConfig, saveConfig } from "./config.ts";
 import { startServer, type ServerHandle } from "./server.ts";
 import { defaultProbeScript, Supervisor } from "./supervisor.ts";
 import { rosterFileMatches } from "./team-paths.ts";
+import { rosterDrift } from "./team-drift.ts";
+import { rosterDriftSummary } from "@cafe/protocol";
 import { advertiseRoot, discoverRoots } from "./discovery.ts";
 import { advertisedAddress } from "./daemon.ts";
 import { daemonLog } from "./proc/daemonLog.ts";
@@ -302,14 +304,24 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
         probeScript: defaultProbeScript(),
       });
       daemon.restoreLocalRosterWriteScopes(supervisor);
-      const { reaped, skipped } = await supervisor.restore((rosterDir, team) => {
+      const { reaped, skipped, notes } = await supervisor.restore((rosterDir, team) => {
+        // An interrupted sync finishes only if the file still says what it was applying.
         if (!rosterFileMatches(rosterDir, team)) throw new Error("roster changed since the last sync; run cafe team sync");
         daemon.assertRosterOwner(rosterDir, readCafeFile(join(rosterDir, ".cafe")).team!);
+      }, (rosterDir, team) => {
+        // v4-31 (#298/#301): an ordinary restart restores the running team (the last sync), checked
+        // against its own name and channel; a file that differs is said, not obeyed.
+        if (team.name && team.channel && daemon.teamRemoved(team.name, team.channel)) throw new Error(`team ${team.name} was removed`);
+        daemon.assertRosterOwner(rosterDir, team);
+        const drift = rosterDrift(rosterDir, team);
+        return drift.state === "matches" ? undefined
+          : `${rosterDir}: the .cafe file differs from the running team (${rosterDriftSummary(drift)}); restored the members from the last sync; run cafe team sync --dir ${rosterDir} to apply the file`;
       });
       daemon.supervisor = supervisor;
       await daemon.recoverTeamRelocation();
       if (reaped) daemon.log(`reaped ${reaped} barista worker group(s) left by a previous daemon`);
       for (const why of skipped) daemon.log(`barista restore/reap skipped: ${why}`);
+      for (const note of notes) daemon.log(`barista restore: ${note}`);
     } catch (err) {
       daemon.log(`barista supervisor unavailable: ${(err as Error).message}`);
     }

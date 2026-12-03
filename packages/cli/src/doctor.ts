@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { loadIdentity, tuiAccessNotice } from "@cafe/protocol/cafe-file";
-import { CURRENT_FEATURES, missingFeatures } from "@cafe/protocol";
+import { CURRENT_FEATURES, missingFeatures, rosterDriftSummary, type RosterDrift } from "@cafe/protocol";
 import { defaultExtensionPath, loadConfig } from "@cafe/daemon";
 import { extensionFreshness, freshnessAdvice, loadsExtension, ompExtensionState, piExtensionState, toolProblemNote } from "./extension.ts";
 import { claudeCommandState } from "./commands.ts";
@@ -122,6 +122,12 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
     // or report; never let it pass as an ordinary idle member.
     const tools = toolProblemCheck(Array.isArray(agents) ? agents : []);
     if (tools) checks.push(tools);
+    // v4-31 (#301): a running team whose .cafe file differs (often a git checkout) is said here, not
+    // discovered at the next restart.
+    const rosters = await get(`${opts.base}/api/team-rosters`, { signal: AbortSignal.timeout(1500), headers })
+      .then((r) => (r.ok ? r.json() : []))
+      .catch(() => []);
+    checks.push(...teamRosterChecks(Array.isArray(rosters) ? rosters : []));
   }
 
   // Native Barista runtimes (optional unless you use --agent codex / claude).
@@ -247,6 +253,17 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
  * #267: the closing line must agree with the details. `ok` only means "no failures"; a warn is
  * still something to look at, so "all checks passed" is printed only when every check is ok.
  */
+/** v4-31: one check per running team on this Host: ok when its .cafe file matches, warn otherwise. */
+export function teamRosterChecks(rosters: Array<{ rosterDir: string; team?: string; wanted?: string[]; file?: RosterDrift }>): DoctorCheck[] {
+  return rosters.filter((r) => r.file && (r.wanted?.length || r.file.state !== "matches")).map((r) => r.file!.state === "matches"
+    ? { name: "team roster", level: "ok" as const, detail: `${r.team ?? r.rosterDir}: the .cafe file matches the running team` }
+    : {
+      name: "team roster", level: "warn" as const,
+      detail: `${r.team ?? r.rosterDir}: ${r.file!.state === "differs" ? "the .cafe file differs from the running team" : rosterDriftSummary(r.file!)}${r.file!.state === "differs" ? ` (${rosterDriftSummary(r.file!)})` : ""}; a daemon restart keeps the running team`,
+      next: `cafe team sync --dir ${r.rosterDir} to apply the file (it stops members the file no longer names), or restore the file`,
+    });
+}
+
 /** #284: one warning naming every online Agent whose cafe tools failed the load-time self-check. */
 export function toolProblemCheck(agents: Array<{ status?: string; toolProblem?: string; address?: string; name?: string }>): DoctorCheck | undefined {
   const broken = agents.filter((a) => a.toolProblem && a.status !== "offline");
