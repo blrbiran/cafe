@@ -52,6 +52,8 @@ describe("v4-31 team status shows the running team (#301)", () => {
     // The running mon's own access and description, not the file's.
     expect(status.stdout).toMatch(/mon .*\(can run commands and change files/);
     expect(status.stdout).toContain("description: Records in notes.md");
+    const byName = await run(dir, d.home, d.addr, "team", "status", "lab");
+    expect(byName.stdout).toContain("dev2: running, not in the file (sync would stop it)");
     const json = JSON.parse((await run(team, d.home, d.addr, "--json", "team", "status", "--dir", team)).stdout);
     expect(json.rosterDrift).toMatchObject({ state: "differs", onlyRunning: ["dev2"] });
 

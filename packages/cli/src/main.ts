@@ -2385,6 +2385,12 @@ team
         throw new Error(`team '${name}' matches ${choices}. Narrow the lookup with --host or --channel, or use --dir for a local roster.`);
       }
       t = matches[0];
+      // v4-31 (#301): a team that runs on this Host says how its file differs here too.
+      const localHost = (await api<{ host: string }>("/api/health").catch(() => ({ host: "" }))).host;
+      if (t.host === localHost) {
+        running = (await fetchSyncedRosters()).find((r) => r.team === t.team && r.channel === t.channel);
+        statusRosterDir = running?.rosterDir;
+      }
     } else {
       const found = await locateRoster(o, "read");
       const spec = found.team;
