@@ -270,7 +270,7 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
   skipped, 0 failed** before the review fixes (load ~200); after them 1489 passed / 2 skipped / 2 failed,
   both `team-sessions` "projects child work to the customer Host" — pre-existing load flake: on
   **main** the same test failed 4 of 6 runs alone (load ~85), on the branch 2 of 5; not touched (§4: do
-  not fix load flakes by thresholds). `test:release` all ok (real pi/omp probe) on the final code.
+  not fix load flakes by thresholds). `test:release` all ok (real pi/omp probe) after the review fixes; the two last commits (Web zh field names, `team status <name>` drift) ran typecheck, web build and their targeted tests.
   New tests: `tests/v4-31-running-roster.test.ts` (13), `tests/v4-31-cli.test.ts` (5), plus cases in
   `pi-extension`, `cli`, `observer-watch`, `cli-delegation-line`, `web-removed-member-name`, `v4-30-started`.
   The #239 CLI test now expects the v4-31 behaviour (an unreadable running roster is shown with its parse
