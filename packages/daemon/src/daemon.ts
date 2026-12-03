@@ -14,6 +14,7 @@ import { tlsAddressOf } from "./tls/bootstrap.ts";
 import { hostIdFromCertificate, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, missingSans, sanCovers, sanList, verifyHostRenewal } from "./tls/certs.ts";
 import { routingStats as computeRoutingStats } from "./routing-stats.ts";
 import { canonicalPathOrMissing, readPathGrants, revokeMemberPath, validateMemberPath, type PathGrant } from "./team-paths.ts";
+import { rosterDrift } from "./team-drift.ts";
 import { memberLaunchHash } from "@cafe/protocol/cafe-file";
 import { hintsFromSummary } from "./hints.ts";
 import {
@@ -1710,6 +1711,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** The live team view used by /api/teams and the Web. */
   teams() {
+    // v4-31 (#301): a local running team says how its .cafe file differs (no paths, no error text: the
+    // Web may be on another device; the local CLI reads /api/team-rosters for the details).
+    const synced = (() => { try { return this.supervisor?.syncedRosters?.() ?? []; } catch { return []; } })();
+    const rosterFile = (t: { host: string; team: string; channel: string }) => {
+      if (t.host !== this.host) return undefined;
+      const local = synced.find((r) => r.spec.name === t.team && r.spec.channel === t.channel);
+      if (!local) return undefined;
+      const { error: _error, ...drift } = rosterDrift(local.rosterDir, local.spec);
+      return drift;
+    };
     return this.liveRosters()
       .map((t) => {
         const agents = this.registry.all().filter((r) => r.host === t.host && r.team === t.team && r.teamChannel === t.channel);
@@ -1744,6 +1755,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           ...(threads.length ? { lastActivityAt: Math.max(...threads.map((m) => m.lastActivityAt ?? m.createdAt)) } : {}),
           // Whether this roster reaches the Root; `partial` is about Thread metrics only (v4-12 D8).
           rosterShared: this.isRoot || this.rootSupports("teams"),
+          ...((f) => (f ? { rosterFile: f } : {}))(rosterFile(t)),
         };
       });
   }

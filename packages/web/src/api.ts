@@ -65,6 +65,8 @@ export interface TeamView {
   /** v4-13: the roster came from `.cafe`; its revision moves on every real change. */
   authoritative?: boolean;
   revision?: number;
+  /** v4-31: on the team's own Host, how its .cafe file differs from the running team. */
+  rosterFile?: Omit<import("@cafe/protocol").RosterDrift, "error">;
   roster: {
     name: string;
     duty?: string;

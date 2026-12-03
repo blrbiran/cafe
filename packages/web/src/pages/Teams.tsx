@@ -102,6 +102,7 @@ export function TeamsPage() {
                 <span>{x.openThreads} {t.openThreads}</span>
                 {!!x.failedThreads && <span className="text-danger">{t.failedThreads(x.failedThreads, x.channel)}</span>}
                 {x.partial && <span>{t.partialTeam}</span>}
+                {x.rosterFile && x.rosterFile.state !== "matches" && <span className="text-warn">⚠ {x.rosterFile.state === "differs" ? t.rosterFileDiffers : x.rosterFile.state === "missing" ? t.rosterFileMissing : t.rosterFileUnreadable}</span>}
               </div>
               <div className="flex flex-wrap gap-1.5">
                 {x.roster.slice(0, 6).map((m) => (
@@ -135,7 +136,6 @@ export function TeamsPage() {
                   {!!team.failedThreads && <span className="text-danger"> · {t.failedThreads(team.failedThreads, team.channel)}</span>}
                   {team.partial ? ` · ${t.partialTeam}` : ""}
                   {team.revision ? ` · ${t.teamRevision} ${team.revision}` : ""}
-                  {team.authoritative ? ` · ${t.authoritativeRoster}` : ""}
                 </div>
               </div>
               <button type="button" className="linkbtn" onClick={() => setSelected(undefined)} aria-label={t.cancel}>
@@ -159,6 +159,7 @@ export function TeamsPage() {
             {team.host === host && team.online > 0 && <p className="m-0 text-xs text-muted">{t.teamRemoveOnline}</p>}
             {team.host === host && team.online === 0 && <p className="m-0 text-xs text-muted">{t.teamRemoveDesc}</p>}
             {removeError && <p role="alert" className="m-0 text-xs text-danger">{removeError}</p>}
+            {team.rosterFile && team.rosterFile.state !== "matches" && <RosterFileNotice file={team.rosterFile} />}
             <div className="well overflow-x-auto">
               <table className="w-full text-left text-sm">
                 <thead className="cap">
@@ -198,5 +199,25 @@ export function TeamsPage() {
         </div>
       )}
     </>
+  );
+}
+/** v4-31 (#301): what the .cafe file would change, said per member; the running team stays as shown. */
+function RosterFileNotice({ file }: { file: NonNullable<TeamView["rosterFile"]> }) {
+  const t = useT();
+  const lines = [
+    ...file.onlyRunning.map((name) => t.rosterOnlyRunning(name)),
+    ...file.changed.flatMap((c) => c.fields.map((f) => t.rosterFieldChanged(c.member, f.field, f.running, f.file))),
+    ...file.onlyInFile.map((name) => t.rosterOnlyInFile(name)),
+  ];
+  return (
+    <div role="status" className="well border-warn text-sm">
+      <div className="font-medium text-warn">⚠ {file.state === "differs" ? t.rosterFileDiffers : file.state === "missing" ? t.rosterFileMissing : t.rosterFileUnreadable}</div>
+      {file.state === "differs" && lines.length > 0 && (
+        <ul className="m-0 mt-1 list-disc pl-5">
+          {lines.map((line) => <li key={line}>{line}</li>)}
+        </ul>
+      )}
+      <p className="m-0 mt-1 text-xs text-muted">{t.rosterFileHint}</p>
+    </div>
   );
 }

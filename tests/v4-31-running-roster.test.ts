@@ -212,6 +212,18 @@ describe("v4-31 daemon API and team start", () => {
     expect(entry.members.map((m: { name: string }) => m.name)).toEqual(["orch", "mon", "dev2"]);
   });
 
+  it("/api/teams tells the Web how a local team's file differs, without paths or error text", async () => {
+    const { d, root, write } = await daemonWithTeam();
+    const team = async () => ((await (await fetch(`http://${d.addr}/api/teams`)).json()) as any[]).find((t) => t.team === "lab");
+    expect((await team()).rosterFile).toMatchObject({ state: "matches" });
+    write(four);
+    expect((await team()).rosterFile).toMatchObject({ state: "differs", onlyRunning: ["dev2"] });
+    writeFileSync(join(root, "repo", ".cafe"), "team: [broken");
+    const broken = (await team()).rosterFile;
+    expect(broken.state).toBe("unreadable");
+    expect(JSON.stringify(broken)).not.toContain(root);
+  });
+
   it("team start refuses while the file differs, and works again once it matches", async () => {
     const { d, roster, write, sup } = await daemonWithTeam();
     sup.stopTeam(roster, "dev2");
