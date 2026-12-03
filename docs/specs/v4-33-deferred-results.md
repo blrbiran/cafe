@@ -31,7 +31,7 @@ Start with a single verified adapter on the same Host as the Order origin; rejec
 
 ## Follow-on review gates
 
-1. Capture the real event sequence for two jobs in one runtime session, one completing while a different Cafe Order is active. Record the ID exposed when the job starts, the ID on completion, and which hook sees the completion before its contents enter the model context. Use an isolated runtime profile and no paid model calls without approval. The current Pi `LONG-DONE` ledger evidence proves the symptom, not the adapter contract.
+1. Capture the real event sequence for two jobs in one runtime session, one completing while a different Cafe Order is active. Record the ID exposed when the job starts, the ID on completion, and which hook sees the completion before its contents enter the model context. OMP source batches multiple jobs in one message and allows ID reuse across session epochs: correlate individual entries in the owning session, not the most recent message or a bare global ID. Use an isolated runtime profile and no paid model calls without approval. The current Pi `LONG-DONE` ledger evidence proves the symptom, not the adapter contract.
 2. Write a separate state-transition spec and independently review it before changing the wire protocol. It must define what happens with a lost declaration acknowledgement, a cancel/replacement racing a completion, and a restart with an expired pending Order. Record the exact ACK and idempotency behavior. Keep the job persistence guarantees separate from the journal's pending-state recovery.
 3. Design the requester projection only after those two gates: one documented status across API, CLI and Web, without implying that the task is active or that normal transport reconnect resurrects the job.
 
