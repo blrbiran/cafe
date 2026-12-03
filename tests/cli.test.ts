@@ -212,11 +212,12 @@ describe("team setup guidance", () => {
 
     const badParent = "name: broken\nteam: [\n";
     writeFileSync(join(roster, ".cafe"), badParent);
+    // v4-31: the running team (last sync) is still shown, with why its file cannot be read.
     const bothBad = await cafeAsyncIn(memberDir, d.home, d.addr, "team", "status");
-    expect(bothBad.status).toBe(1);
-    expect(bothBad.stderr).toContain("worktrees/dev/.cafe");
-    expect(bothBad.stderr).toContain(`${roster.split("/").at(-1)}/.cafe`);
-    expect(bothBad.stderr.match(/line \d+, column \d+/g)?.length).toBeGreaterThanOrEqual(2);
+    expect(bothBad.status, bothBad.stderr).toBe(0);
+    expect(bothBad.stdout).toContain("the running team's .cafe file cannot be read");
+    expect(bothBad.stdout).toMatch(/line \d+, column \d+/);
+    expect(bothBad.stdout).toMatch(/teamlab.*0\/4 online/);
 
     const stopUnsafe = vi.spyOn(d.daemon.supervisor!, "stopUnsafeTeamWorkers");
     try {
