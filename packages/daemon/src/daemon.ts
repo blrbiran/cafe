@@ -3118,14 +3118,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /** A legacy sync with no record or owner has no evidence it was ever published on this Host. */
-  skipSavedTeam(rosterDir: string, spec: TeamSpec): boolean {
+  skipSavedTeam(spec: TeamSpec, interrupted = false): boolean {
     if (!spec.name || !spec.channel) return false;
     const key = rosterKey({ host: this.host, team: spec.name, channel: spec.channel });
     const record = this.teamRecords.get(key);
     if (record?.removed) return true;
-    if (record || !this.loadedTeamRecords) return false;
+    if (record || !this.loadedTeamRecords || interrupted) return false;
     const owner = this.store.getKv<Record<string, string>>("rosterOwners")?.[key];
-    return !owner && !existsSync(rosterDir);
+    return !owner;
   }
 
   /** v4-31: whether this Host's roster of that team and channel was removed (tombstoned). */

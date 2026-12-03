@@ -318,7 +318,7 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
         const drift = rosterDrift(rosterDir, team);
         return drift.state === "matches" ? undefined
           : `${rosterDir}: the .cafe file differs from the running team (${rosterDriftSummary(drift)}); restored the members from the last sync; run cafe team sync --dir ${rosterDir} to apply the file`;
-      }, (dir, team) => daemon.skipSavedTeam(dir, team));
+      }, (team, interrupted) => daemon.skipSavedTeam(team, interrupted));
       await daemon.recoverTeamRelocation();
       if (reaped) daemon.log(`reaped ${reaped} barista worker group(s) left by a previous daemon`);
       for (const why of skipped) daemon.log(`barista restore/reap skipped: ${why}`);

@@ -599,11 +599,12 @@ export class Supervisor {
   async restore(
     validateRoster?: (rosterDir: string, team: TeamSpec) => void,
     validateRestore?: (rosterDir: string, team: TeamSpec) => string | undefined,
-    skipRemoved?: (dir: string, team: TeamSpec) => boolean,
+    skipRemoved?: (team: TeamSpec, interrupted?: boolean) => boolean,
   ): Promise<{ reaped: number; skipped: string[]; notes: string[] }> {
     const result = { ...(await this.reapStale()), notes: [] as string[] };
-    for (const { rosterDir, spec } of this.syncedRosters()) {
-      if (!spec.name || !skipRemoved?.(rosterDir, spec)) continue;
+    for (const [rosterDir, state] of Object.entries(this.syncStates())) {
+      const { spec } = state;
+      if (!spec.name || !skipRemoved?.(spec, !!state.intent)) continue;
       for (const dir of this.dropTeamRecords(spec.name, spec.channel, rosterDir)) result.notes.push(`${dir}: archived the inactive team ${spec.name}`);
     }
     const states = this.syncStates();
@@ -670,7 +671,7 @@ export class Supervisor {
         const savedStates = this.syncStates();
         const fenced = new Set(Object.values(savedStates).filter((state) => state.intent).map((state) => state.rosterDir));
         for (const spec of JSON.parse(readFileSync(this.file, "utf8")) as BaristaSpec[]) {
-          if (spec.team && (skipRemoved?.(spec.team.rosterDir, spec.team.spec) || fenced.has(spec.team.rosterDir))) continue;
+          if (spec.team && (skipRemoved?.(spec.team.spec) || fenced.has(spec.team.rosterDir))) continue;
           // v4-31: a synced roster is restored from team-sync.json below, whatever this file says (#298).
           if (spec.team && savedStates[spec.team.rosterDir]) continue;
           if (spec.team && this.isRelocatedRoot(resolve(spec.team.rosterDir))) continue;
@@ -691,7 +692,7 @@ export class Supervisor {
     for (const [dir, state] of Object.entries(synced)) {
       // An intent still set here did not finish (live groups, failed check): leave the roster fenced.
       // A finished one was cleared above; starting its members again is a no-op for running ones.
-      if (state.intent || this.isRelocatedRoot(dir) || skipRemoved?.(dir, state.spec)) continue;
+      if (state.intent || this.isRelocatedRoot(dir) || skipRemoved?.(state.spec)) continue;
       const desired = new Set(this.desiredMembers(state, dir));
       const wanted = state.spec.members.filter((member) => desired.has(member.name));
       if (!wanted.length) continue;

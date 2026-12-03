@@ -117,7 +117,7 @@ const zh = {
   rosterOnlyRunning: (name: string) => `${name}：正在运行，文件里没有（sync 会停掉它）`,
   rosterOnlyInFile: (name: string) => `${name}：只在文件里（sync 会加入它）`,
   rosterFieldChanged: (member: string, field: string, running?: string, file?: string) =>
-    field === "description" ? `${member}：文件里的描述改了` : `${member}：${({ access: "权限", bin: "运行程序", agent: "运行时", dir: "目录", mode: "模式", duty: "职责", observer: "观察者", channels: "频道", tags: "标签", scope: "范围", name: "团队名", channel: "频道" } as Record<string, string>)[field] ?? field}现在是 ${running ?? "（无）"}，文件里是 ${file ?? "（无）"}`,
+    field === "description" ? `${member}：文件里的描述改了` : `${member}：${({ access: "权限", bin: "运行程序", agent: "运行时", dir: "目录", mode: "模式", duty: "职责", dutyAliases: "职责别名", observer: "观察者", channels: "频道", tags: "标签", scope: "范围", name: "团队名", channel: "频道" } as Record<string, string>)[field] ?? field}现在是 ${running ?? "（无）"}，文件里是 ${file ?? "（无）"}`,
   channelConflict: "这个 channel 被多个团队使用；不带目标的发送会有歧义。",
   broadcastToggle: "问所有人（广播，跳过路由）",
   cancel: "取消",

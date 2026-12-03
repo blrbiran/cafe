@@ -164,7 +164,7 @@ describe("v4-31 restore and sync keep the running team (#298)", () => {
     first.startTeam(roster, team);
     await first.shutdown();
     const second = make();
-    await second.restore(undefined, undefined, (_dir, spec) => spec.name === "lab");
+    await second.restore(undefined, undefined, (spec) => spec.name === "lab");
     expect(running(second)).toEqual([]);
     expect(second.syncedRosters()).toEqual([]);
   });
@@ -329,6 +329,24 @@ describe("v4-32 lifecycle", () => {
     await sup.restore();
     expect(sup.list()).toEqual([]);
     expect(sup.syncedRosters()[0]).toMatchObject({ desired: [], stopped: ["dev2"], held: ["mon"] });
+  });
+
+  it("archives an old purged team's saved roster even while its directory still exists", async () => {
+    const { home, roster, write, make } = fixture();
+    writeFileSync(join(home, "teams.json"), "[]");
+    const d = await startDaemon("v432-purged", { home, mode: "root" });
+    cleanup.push(d.stop);
+    const spec = write([five[0]!, five[2]!]);
+    writeFileSync(join(home, "team-sync.json"), JSON.stringify({ [roster]: {
+      spec, rosterDir: roster, rosterRootId: "old", committedHash: "old", members: { dev2: { launchHash: "old", wanted: true } },
+    } }));
+    writeFileSync(join(home, "baristas.json"), JSON.stringify([{ dir: roster, team: { rosterDir: roster, spec } }]));
+    const sup = make();
+    await sup.restore(undefined, undefined, (team, interrupted) => d.daemon.skipSavedTeam(team, interrupted));
+    expect(sup.list()).toEqual([]);
+    expect(sup.syncedRosters()).toEqual([]);
+    expect(JSON.parse(readFileSync(join(home, "baristas.json"), "utf8"))).toEqual([]);
+    expect(JSON.parse(readFileSync(join(home, "team-sync.dropped.json"), "utf8"))).toEqual([expect.objectContaining({ state: expect.objectContaining({ rosterDir: roster }) })]);
   });
 
   it("previews process changes and refuses an invalid dry run without stopping the worker", async () => {
