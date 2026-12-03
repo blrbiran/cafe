@@ -47,6 +47,28 @@ describe("v4-30 started on an operational decline", () => {
     expect(results["topic"]!.meta).not.toHaveProperty("started");
   }, 30_000);
 
+  // r57: the client strips `started` from a topic decline; the daemon must drop it too when a raw
+  // peer (an older or foreign client) sends it, or "not started" would read on a "not mine" decline.
+  it("the daemon drops started from a topic decline sent by a raw peer", async () => {
+    const d = await startDaemon("v430-raw", { mode: "root" });
+    cleanup.push(d.stop);
+    const w = await barista(d.addr, identity("rawpeer", { description: "works" }), async (h) => {
+      await h.ack();
+      const req = (w.client as unknown as { req(method: string, params: unknown): Promise<unknown> }).req.bind(w.client);
+      await req("order/decline", { orderId: h.order.orderId, threadId: h.order.threadId, reason: "not mine", started: false });
+    });
+    cleanup.push(() => w.client.close());
+    const c = await customer(d.addr);
+    cleanup.push(() => c.close());
+    const t = await c.ask({ body: "q", to: "rawpeer" });
+    const events = await untilClosed(c, t.threadId, t.orderId);
+    const ev = events.find((e) => e.event.type === "order.declined")!.event as unknown as Record<string, unknown>;
+    expect(ev).toMatchObject({ reason: "not mine" });
+    expect(ev).not.toHaveProperty("started");
+    expect(ev).not.toHaveProperty("unavailable");
+    expect(d.daemon.thread(t.threadId)!.meta.declines[0]).not.toHaveProperty("started");
+  }, 30_000);
+
   it("cafe thread adds the next step to a decline that says whether it started", async () => {
     const d = await startDaemon("v430-cli", { mode: "root" });
     cleanup.push(d.stop);
