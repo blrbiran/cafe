@@ -8,7 +8,7 @@ import { defaultExtensionPath, loadConfig } from "@cafe/daemon";
 import { extensionFreshness, freshnessAdvice, loadsExtension, ompExtensionState, piExtensionState, toolProblemNote } from "./extension.ts";
 import { claudeCommandState } from "./commands.ts";
 import { quoteShellArg } from "./shell.ts";
-import { discoverTeamRoster } from "./team-roster.ts";
+import { copyOfSyncedRoot, discoverTeamRoster, type SyncedRoster } from "./team-roster.ts";
 
 /**
  * #106: cafe dials the Root directly and ignores the system proxy (node fetch and ws do not read
@@ -65,19 +65,38 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
     checks.push({ name: "daemon", level: "fail", detail: `not reachable at ${opts.base}: ${(err as Error).message}`, next: "cafe daemon start" });
   }
 
+  // v4-31 (#301) / r58 (#302): this Host's running teams, for the identity check (a worktree's copy of
+  // a roster is read at its root) and the team roster checks below.
+  const rosters: Array<SyncedRoster & { team: string }> = daemonInfo
+    ? await get(`${opts.base}/api/team-rosters`, { signal: AbortSignal.timeout(1500), headers })
+      .then((r) => (r.ok ? r.json() : []))
+      .then((x: unknown) => (Array.isArray(x) ? x : []))
+      .catch(() => [])
+    : [];
   try {
     const ignored: string[] = [];
-    const id = loadIdentity(opts.cwd, { onIgnoredTuiAccess: (member) => ignored.push(member) });
+    let id = loadIdentity(opts.cwd, { onIgnoredTuiAccess: (member) => ignored.push(member) });
+    let copyNote = "";
+    if (id.file && id.document.team) {
+      const root = copyOfSyncedRoot({ rosterDir: dirname(id.file), team: { name: id.document.team.name, channel: id.document.team.channel } }, rosters);
+      if (root) {
+        copyNote = `; ${id.file} is a copy (for example a git worktree), so the team roster at ${root.rosterDir} is checked`;
+        ignored.length = 0;
+        id = loadIdentity(root.rosterDir, { onIgnoredTuiAccess: (member) => ignored.push(member) });
+      }
+    }
     if (id.file && id.document.team) {
       const team = id.document.team;
       const count = team.members.length;
-      const detail = `${id.file} (team ${team.name}, ${count} ${count === 1 ? "member" : "members"})`;
+      const detail = `${id.file} (team ${team.name}, ${count} ${count === 1 ? "member" : "members"})${copyNote}`;
       checks.push({ name: "identity", level: ignored.length ? "warn" : "ok", detail: ignored.length ? `${detail}: ${tuiAccessNotice(ignored)}` : detail,
         next: `cafe team status --dir ${quoteShellArg(dirname(id.file))}` });
     } else if (id.file) checks.push({ name: "identity", level: "ok", detail: `${id.file} (${id.cafe.name}, ${id.cafe.role})` });
     else checks.push({ name: "identity", level: "warn", detail: `${opts.cwd} has no .cafe; this session is an anonymous customer`, next: "cafe init" });
   } catch (err) {
-    const roster = discoverTeamRoster(opts.cwd);
+    let roster = discoverTeamRoster(opts.cwd);
+    const root = roster.rosterDir ? copyOfSyncedRoot({ rosterDir: roster.rosterDir, team: roster.team }, rosters) : undefined;
+    if (root) roster = discoverTeamRoster(root.rosterDir);
     if (roster.rosterDir && roster.team) {
       const file = join(roster.rosterDir, ".cafe");
       const fallback = roster.skipped.length ? `; ignored unreadable local roster(s): ${roster.skipped.join(" | ")}` : "";
@@ -124,10 +143,7 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
     if (tools) checks.push(tools);
     // v4-31 (#301): a running team whose .cafe file differs (often a git checkout) is said here, not
     // discovered at the next restart.
-    const rosters = await get(`${opts.base}/api/team-rosters`, { signal: AbortSignal.timeout(1500), headers })
-      .then((r) => (r.ok ? r.json() : []))
-      .catch(() => []);
-    checks.push(...teamRosterChecks(Array.isArray(rosters) ? rosters : []));
+    checks.push(...teamRosterChecks(rosters));
   }
 
   // Native Barista runtimes (optional unless you use --agent codex / claude).
