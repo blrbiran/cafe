@@ -515,6 +515,29 @@ describe("thread child results", () => {
     expect((await cafeAsync(d.home, d.addr, "thread", short.threadId)).stdout.split("\n")[0]).toMatch(/: Short question$/);
   }, 25_000);
 
+  // r56: a member removed from the roster used to show as its raw Agent ID (targets line, heading).
+  it("names a target that is no longer registered by its recorded address", async () => {
+    const d = await startDaemon("cli-removed-name", { mode: "root" });
+    cleanup.push(d.stop);
+    const gone = await barista(d.addr, identity("goner", { description: "answers once" }), async (h) => {
+      await h.ack();
+      await h.reply("GONE-ANSWER");
+    });
+    const c = await customer(d.addr);
+    cleanup.push(() => c.close());
+    const res = await c.ask({ body: "one question", to: "goner" });
+    await untilClosed(c, res.threadId, res.orderId);
+    const id = gone.rec.agentId;
+    await gone.client.close();
+    (d.daemon as unknown as { unregister(id: string): void }).unregister(id);
+    await waitFor(async () => !(await (await fetch(`http://${d.addr}/api/agents`)).json() as Array<{ agentId: string }>).some((a) => a.agentId === id), 5000);
+    const out = await cafeAsync(d.home, d.addr, "thread", res.threadId);
+    expect(out.status, out.stderr).toBe(0);
+    expect(out.stdout).toContain(`targets: ${gone.rec.address} replied`);
+    expect(out.stdout).toContain(`## ${gone.rec.address}`);
+    expect(out.stdout).not.toContain(id);
+  }, 25_000);
+
   it("uses an older-page cursor for channel history, even when activity timestamps tie", async () => {
     const d = await startDaemon("cli-channel-page", { mode: "root" });
     cleanup.push(d.stop);

@@ -6217,8 +6217,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const setTargetState = (agentId: string, state: TargetState, onlyUpgrade = false) => {
       const list = (meta.targetStates ??= []);
       const entry = list.find((x) => x.agentId === agentId);
-      if (!entry) list.push({ agentId, state });
-      else if (!onlyUpgrade || entry.state === "pending") entry.state = state;
+      // r56: record the address while the target is known, so it still reads by name once removed.
+      const address = entry?.address ?? addr(agentId);
+      if (!entry) list.push({ agentId, state, ...(address ? { address } : {}) });
+      else {
+        if (!onlyUpgrade || entry.state === "pending") entry.state = state;
+        if (address && !entry.address) entry.address = address;
+      }
     };
     if (ev.type === "order.created" || ev.type === "order.replaced") {
       this.knownOrders.set(ev.order.orderId, ev.order);

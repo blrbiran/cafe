@@ -1,4 +1,4 @@
-import type { AgentRecord, ThreadMeta } from "@cafe/protocol";
+import { recordedAddresses, type AgentRecord, type ThreadMeta } from "@cafe/protocol";
 import { memberLabel } from "./display.ts";
 import type { Dict } from "./i18n.ts";
 import { isActive, nameOf, type LiveTurn } from "./store.ts";
@@ -71,7 +71,8 @@ export function bucketOf(t: ThreadMeta): Bucket {
 export function whoName(id: string, agents: Record<string, AgentRecord>, meta?: ThreadMeta): string {
   const a = agents[id];
   if (a) return a.displayName ?? a.name;
-  const fromMeta = meta?.replies.find((r) => r.agentId === id)?.address ?? (meta?.followupOutcome?.answer.agentId === id ? meta.followupOutcome.answer.address : undefined) ?? meta?.declines.find((d) => d.agentId === id)?.address;
+  // r56: target states record the address too, so a member removed from the roster keeps its name.
+  const fromMeta = meta ? recordedAddresses(meta).get(id) : undefined;
   return fromMeta ? nameOf(fromMeta) : id.slice(-6);
 }
 
@@ -84,7 +85,7 @@ export function whoAddress(id: string, agents: Record<string, AgentRecord>, meta
     if (member) return member;
     return known.address;
   }
-  const recorded = meta?.replies.find((r) => r.agentId === id)?.address ?? (meta?.followupOutcome?.answer.agentId === id ? meta.followupOutcome.answer.address : undefined) ?? meta?.declines.find((d) => d.agentId === id)?.address;
+  const recorded = meta ? recordedAddresses(meta).get(id) : undefined;
   return recorded ? withoutOrdinal(recorded) : id.slice(-6);
 }
 

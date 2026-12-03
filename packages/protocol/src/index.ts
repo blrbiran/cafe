@@ -1139,7 +1139,9 @@ export const ThreadMeta = z.object({
   /** True when the parent projection could not query all relevant Hosts. */
   childrenPartial: z.boolean().optional(),
   /** Per-target state of the latest Order (v4-11); absent on old rows. */
-  targetStates: z.array(z.object({ agentId: z.string(), state: TargetState })).optional(),
+  /** r56: `address` is recorded when the target is first set, so a member later removed from the
+   *  roster (gone from the registry) still reads by name, not as an id fragment. */
+  targetStates: z.array(z.object({ agentId: z.string(), state: TargetState, address: z.string().optional() })).optional(),
   /** Historical answer shown when this exact latest follow-up failed before delivery. */
   followupOutcome: z.object({
     orderId: z.string(),
@@ -1150,6 +1152,20 @@ export const ThreadMeta = z.object({
   }).optional(),
 });
 export type ThreadMeta = z.infer<typeof ThreadMeta>;
+
+/**
+ * r56: every Agent address a Thread recorded (target states, replies, declines, a follow-up's answer),
+ * by Agent ID. Display code falls back to it when the Agent is no longer in the registry.
+ */
+export function recordedAddresses(meta: Pick<ThreadMeta, "replies" | "declines"> & Partial<Pick<ThreadMeta, "targetStates" | "followupOutcome">>): Map<string, string> {
+  const out = new Map<string, string>();
+  const put = (id: string | undefined, address: string | undefined) => { if (id && address && !out.has(id)) out.set(id, address); };
+  for (const s of meta.targetStates ?? []) put(s.agentId, s.address);
+  for (const r of meta.replies ?? []) put(r.agentId, r.address);
+  for (const d of meta.declines ?? []) put(d.agentId, d.address);
+  if (meta.followupOutcome) put(meta.followupOutcome.answer.agentId, meta.followupOutcome.answer.address);
+  return out;
+}
 
 /**
  * #237/#120: a front door can report by writing the whole result as its final reply *after* the child

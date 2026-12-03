@@ -7,7 +7,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Command, CommanderError } from "commander";
-import { afterCancelEventIds, isOrchestratorDuty, waitingText, memberAccess, onlineVersions, orderReplyView, renderTeamPlaybook, SUBTHREAD_REPLY_CHARS, subthreadReplyNote, type AgentRecord, type DaemonRecord, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { afterCancelEventIds, isOrchestratorDuty, waitingText, memberAccess, onlineVersions, orderReplyView, recordedAddresses, renderTeamPlaybook, SUBTHREAD_REPLY_CHARS, subthreadReplyNote, type AgentRecord, type DaemonRecord, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { assertDaemonAddress, cafeHome, CONFIG_KEYS, configApplyMode, configKeyPath, isConfigKey, configInitialized, homeId, defaultExtensionPath, diffConfig, discoverRoots, formatRoutingStats, listRouterModels, loadConfig, runDaemon, saveConfig, setConfigValue, type RoutingStats } from "@cafe/daemon";
 import { fingerprintOf, generateHostKeyPair, hostIdFromCertificate, issuedBy, issueLeaf, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, sanList } from "../../daemon/src/tls/certs.ts";
@@ -452,9 +452,10 @@ const time = (ms?: number) => (ms ? new Date(ms).toLocaleTimeString() : "-");
 /** #294: the heading suffix for a reply that arrived after its task was cancelled. */
 const AFTER_CANCEL = " (arrived after the task was cancelled; not used)";
 
-function describe(env: ThreadEnvelope, agents: Map<string, AgentRecord>, afterCancel = false): string | undefined {
+function describe(env: ThreadEnvelope, agents: Map<string, AgentRecord>, afterCancel = false, recorded?: Map<string, string>): string | undefined {
   const late = afterCancel ? AFTER_CANCEL : "";
-  const who = (id?: string) => (id ? (agents.get(id)?.address ?? id) : "?");
+  // r56: an Agent gone from the registry (e.g. removed from a roster) reads by its recorded address.
+  const who = (id?: string) => (id ? (agents.get(id)?.address ?? recorded?.get(id) ?? id) : "?");
   const e = env.event;
   switch (e.type) {
     case "order.routed":
@@ -1504,10 +1505,11 @@ program
     if (o.heartbeat) query.set("heartbeat", "1");
     const t = await api<{ meta: ThreadMeta; events: ThreadEnvelope[]; hasMore?: boolean; hiddenHeartbeats?: number; openingBody?: string }>(`/api/threads/${encodeURIComponent(id)}${query.size ? `?${query}` : ""}`);
     const agents = new Map((await api<AgentRecord[]>("/api/agents")).map((a) => [a.agentId, a]));
+    const recorded = recordedAddresses(t.meta);
     const att = t.meta.attachments?.map((a) => `📎 ${a.name} (${a.size} bytes, id ${a.id})`) ?? [];
     // v4-13 (#111): `collect: all` is only useful when the silent member is visible.
     const targets = t.meta.targetStates?.length
-      ? `targets: ${t.meta.targetStates.map((s) => `${agents.get(s.agentId)?.address ?? s.agentId} ${s.state}`).join(", ")}`
+      ? `targets: ${t.meta.targetStates.map((s) => `${agents.get(s.agentId)?.address ?? recorded.get(s.agentId) ?? s.agentId} ${s.state}`).join(", ")}`
       : undefined;
     const childPage = o.children || o.childrenCursor
       ? await api<ThreadMeta[] | { children: ThreadMeta[]; hasMore?: boolean; nextCursor?: string }>(
@@ -1532,7 +1534,7 @@ program
       ...(targets ? [targets] : []),
       ...(() => { const line = delegationLine(t.meta); return line ? [line.replace("<id>", id)] : []; })(),
       ...att,
-      ...((lateIds) => t.events.map((e) => describe(e, agents, lateIds.has(e.eventId))).filter(Boolean))(afterCancelEventIds(t.events, t.meta.status === "cancelled" && t.meta.closedAt ? { orderId: t.meta.orderId, at: t.meta.closedAt } : undefined)),
+      ...((lateIds) => t.events.map((e) => describe(e, agents, lateIds.has(e.eventId), recorded)).filter(Boolean))(afterCancelEventIds(t.events, t.meta.status === "cancelled" && t.meta.closedAt ? { orderId: t.meta.orderId, at: t.meta.closedAt } : undefined)),
       ...(t.hasMore && t.events.length ? [`Older events remain. Run:\n  cafe thread ${id} --before ${t.events[0]!.eventId}`] : []),
       ...(t.hiddenHeartbeats ? [`${t.hiddenHeartbeats} older heartbeat events hidden (add --heartbeat to show them).`] : []),
       ...(children ? ["", "Linked tasks:", ...(childView?.isRoot === false ? ["  This Host's view may omit tasks on other Hosts. Check the Root for the network view."] : []), ...(children.length ? children.flatMap((child) => [
