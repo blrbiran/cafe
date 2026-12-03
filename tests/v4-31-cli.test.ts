@@ -1,0 +1,123 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { spawn, spawnSync } from "node:child_process";
+import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { startDaemon } from "./helpers.ts";
+import { copyOfSyncedRoot, type SyncedRoster } from "../packages/cli/src/team-roster.ts";
+import { teamRosterChecks } from "../packages/cli/src/doctor.ts";
+
+/** v4-31 (#301/#302): the CLI shows the running team, lists how the file differs, and finds the root. */
+const BIN = join(dirname(fileURLToPath(import.meta.url)), "..", "packages", "cli", "bin", "cafe.js");
+const cleanup: Array<() => unknown> = [];
+afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
+
+function run(cwd: string, h: string, addr: string, ...args: string[]): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    const p = spawn(process.execPath, [BIN, ...args], { cwd, env: { ...process.env, CAFE_HOME: h, CAFE_DAEMON: addr, CAFE_TOKEN: "t0k" } });
+    let stdout = "";
+    let stderr = "";
+    p.stdout.on("data", (d) => (stdout += d));
+    p.stderr.on("data", (d) => (stderr += d));
+    p.on("close", (status) => resolve({ status, stdout, stderr }));
+  });
+}
+
+const roster = (members: string[]) => ["name: lab", "team:", "  channel: lab", "  members:", ...members.map((m) => `    - ${m}`), ""].join("\n");
+const orch = "{ name: orch, duty: orchestrator, dir: ., description: \"Front door.\" }";
+const monWrite = "{ name: mon, duty: monitor, dir: notes, observer: true, access: write, description: \"Records in notes.md\" }";
+const monRead = "{ name: mon, duty: monitor, dir: notes, observer: true, access: read-only, bin: omp, description: \"Watches.\" }";
+const dev2 = "{ name: dev2, duty: developer, mode: tui, dir: dev2 }";
+
+describe("v4-31 team status shows the running team (#301)", () => {
+  it("lists the file's differences instead of merging them, and sync says what it stops", async () => {
+    const d = await startDaemon("v431-status", { mode: "root", noSupervisor: false });
+    cleanup.push(d.stop);
+    const dir = realpathSync(d.home);
+    const team = join(dir, "lab");
+    for (const sub of ["", "notes", "dev2"]) mkdirSync(join(team, sub), { recursive: true });
+    writeFileSync(join(team, ".cafe"), roster([orch, monWrite, dev2]));
+    const sync = await run(team, d.home, d.addr, "team", "sync", "--dir", team);
+    expect(sync.status, sync.stderr).toBe(0);
+    const clean = await run(team, d.home, d.addr, "team", "status", "--dir", team);
+    expect(clean.stdout).not.toMatch(/authoritative|differs/);
+
+    // A git checkout rolls the file back: dev2 is gone, mon read-only on omp.
+    writeFileSync(join(team, ".cafe"), roster([orch, monRead]));
+    const status = await run(team, d.home, d.addr, "team", "status", "--dir", team);
+    expect(status.status, status.stderr).toBe(0);
+    expect(status.stdout).toContain("the .cafe file differs from the running team");
+    expect(status.stdout).toContain("dev2: running, not in the file (sync would stop it)");
+    expect(status.stdout).toMatch(/mon: access write → read-only in the file; .*bin \(none\) → omp in the file/);
+    // The running mon's own access and description, not the file's.
+    expect(status.stdout).toMatch(/mon .*\(can run commands and change files/);
+    expect(status.stdout).toContain("description: Records in notes.md");
+    const json = JSON.parse((await run(team, d.home, d.addr, "--json", "team", "status", "--dir", team)).stdout);
+    expect(json.rosterDrift).toMatchObject({ state: "differs", onlyRunning: ["dev2"] });
+
+    const resync = await run(team, d.home, d.addr, "team", "sync", "--dir", team);
+    expect(resync.status, resync.stderr).toBe(0);
+    expect(resync.stderr).toContain("this sync stops dev2: not in the .cafe file");
+    const after = await run(team, d.home, d.addr, "team", "status", "--dir", team);
+    expect(after.stdout).not.toContain("differs");
+    expect(after.stdout).toMatch(/mon .*read-only/);
+  }, 60_000);
+});
+
+describe("v4-31 a worktree's copy of the roster (#302)", () => {
+  it("status and context use the running roster; sync refuses with both choices", async () => {
+    const d = await startDaemon("v431-worktree", { mode: "root", noSupervisor: false });
+    cleanup.push(d.stop);
+    const team = join(realpathSync(d.home), "lab");
+    mkdirSync(join(team, "notes"), { recursive: true });
+    const git = (...args: string[]) => spawnSync("git", ["-C", team, ...args], { encoding: "utf8" });
+    git("init", "-q");
+    git("config", "user.email", "t@example.com");
+    git("config", "user.name", "t");
+    writeFileSync(join(team, ".cafe"), roster([orch, monRead]));
+    git("add", ".cafe");
+    git("commit", "-qm", "old roster");
+    expect(git("worktree", "add", "-q", "worktrees/dev", "-b", "dev").status).toBe(0);
+    mkdirSync(join(team, "dev2"));
+    writeFileSync(join(team, ".cafe"), roster([orch, monWrite, dev2]));
+    expect((await run(team, d.home, d.addr, "team", "sync", "--dir", team)).status).toBe(0);
+
+    const inside = join(team, "worktrees", "dev");
+    const status = await run(inside, d.home, d.addr, "team", "status");
+    expect(status.status, status.stderr).toBe(0);
+    expect(status.stderr).toContain(`note: ${join(inside, ".cafe")} is a copy (for example a git worktree); using the team roster at ${team}`);
+    expect(status.stdout).toContain("dev2");
+    expect(status.stdout).toMatch(/mon .*\(can run commands and change files/);
+    const context = await run(inside, d.home, d.addr, "team", "context", "mon");
+    expect(context.status, context.stderr).toBe(0);
+    expect(context.stdout).toContain(`starts at the roster directory ${team}`);
+    const sync = await run(inside, d.home, d.addr, "team", "sync");
+    expect(sync.status).not.toBe(0);
+    expect(sync.stderr).toContain("looks like a copy of the team roster at");
+    expect(sync.stderr).toContain(`--dir '${team}'`);
+    // An explicit --dir is used as given.
+    const explicit = await run(team, d.home, d.addr, "team", "status", "--dir", inside);
+    expect(explicit.stderr).not.toContain("is a copy");
+  }, 60_000);
+});
+
+describe("v4-31 helpers", () => {
+  const synced = (rosterDir: string, team = "lab"): SyncedRoster => ({ rosterDir, team, channel: "lab", members: [], wanted: [], file: { state: "matches", onlyInFile: [], onlyRunning: [], changed: [] } });
+  it("a nested team with another name, or a plain subdirectory without .git, is not a copy", () => {
+    const root = realpathSync(join(dirname(fileURLToPath(import.meta.url)), ".."));
+    expect(copyOfSyncedRoot({ rosterDir: join(root, "tests"), team: { name: "other", channel: "lab" } }, [synced(root)])).toBeUndefined();
+    expect(copyOfSyncedRoot({ rosterDir: join(root, "tests"), team: { name: "lab", channel: "lab" } }, [synced(root)])).toBeUndefined();
+    expect(copyOfSyncedRoot({ rosterDir: root, team: { name: "lab", channel: "lab" } }, [synced(root)])).toBeUndefined();
+  });
+  it("doctor warns per running team whose file differs or is missing", () => {
+    const checks = teamRosterChecks([
+      { rosterDir: "/r/a", team: "a", wanted: ["dev"], file: { state: "matches", onlyInFile: [], onlyRunning: [], changed: [] } },
+      { rosterDir: "/r/b", team: "b", wanted: ["dev"], file: { state: "differs", onlyInFile: [], onlyRunning: ["dev2"], changed: [] } },
+      { rosterDir: "/r/c", team: "c", wanted: ["dev"], file: { state: "missing", onlyInFile: [], onlyRunning: ["dev"], changed: [] } },
+    ]);
+    expect(checks.map((c) => c.level)).toEqual(["ok", "warn", "warn"]);
+    expect(checks[1]!.detail).toContain("dev2: running, not in the file");
+    expect(checks[1]!.next).toContain("cafe team sync --dir /r/b");
+    expect(checks[2]!.detail).toContain("the .cafe file is missing");
+  });
+});
