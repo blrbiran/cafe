@@ -176,7 +176,7 @@ export function outcome(t: Dict, meta: ThreadMeta, agents: Record<string, AgentR
     case "expired":
       return { tone: "warn", text: t.clarificationExpired };
     case "unanswered":
-      if (meta.declines.length > 0 && meta.declines.every((d) => d.unavailable)) return { tone: "warn", text: t.nobodyUnavailable(names(meta.declines.map((d) => d.agentId))) };
+      if (meta.declines.length > 0 && meta.declines.every((d) => d.unavailable)) return { tone: "warn", text: unavailableText(t, meta.declines, names) };
       return meta.declines.length > 0 ? { tone: "warn", text: t.nobody(meta.declines.length) } : { tone: "danger", text: t.noAnswer };
   }
 }
@@ -212,4 +212,30 @@ export function whyText(
 /** #294: why a clarification can no longer be answered, in plain words. */
 export function expiredText(t: Dict, clarification: NonNullable<ThreadMeta["clarification"]>): string {
   return clarification.expiredReason === "parent_cancelled" ? t.clarificationWithdrawn : t.clarificationExpired;
+}
+
+type UnavailableDecline = { agentId: string; unavailable?: boolean; started?: boolean };
+
+/**
+ * v4-30: every decline is operational. "Not started" only when every one says so (safe to resend);
+ * "stopped partway" when any began (it may have changed files); otherwise unknown (older members).
+ */
+export function unavailableText(t: Dict, declines: UnavailableDecline[], names: (ids: string[]) => string): string {
+  const who = names(declines.map((d) => d.agentId));
+  if (declines.some((d) => d.started === true)) return t.nobodyStopped(names(declines.filter((d) => d.started === true).map((d) => d.agentId)));
+  if (declines.every((d) => d.started === false)) return t.nobodyNotStarted(who);
+  return t.nobodyUnavailable(who);
+}
+
+/** v4-30: the label of one decline in the reply area. */
+export function declineKind(t: Dict, d: UnavailableDecline): string {
+  if (!d.unavailable) return t.kDecline;
+  return d.started === true ? t.kDeclineStopped : d.started === false ? t.kDeclineNotStarted : t.kDeclineUnavailable;
+}
+
+/** v4-30: the step line of one decline event. */
+export function declineStep(t: Dict, d: UnavailableDecline & { skipped?: boolean }, name: string): string {
+  if (d.skipped) return t.stepSkipped(name);
+  if (!d.unavailable) return t.stepDeclined(name);
+  return d.started === true ? t.stepDeclinedStopped(name) : d.started === false ? t.stepDeclinedNotStarted(name) : t.stepDeclinedUnavailable(name);
 }

@@ -20,6 +20,11 @@ export interface TurnResult {
   text: string;
   sessionId?: string;
   error?: string;
+  /**
+   * v4-30: whether the agent began the turn (so it may have changed files). `false` only when the
+   * engine knows nothing ran; omitted when it cannot tell. Carried onto an operational decline.
+   */
+  started?: boolean;
 }
 
 /** One coding agent driven by a bridge: runs one turn at a time. */

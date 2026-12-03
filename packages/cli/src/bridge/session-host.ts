@@ -149,8 +149,10 @@ export async function runSessionHost(opts: SessionHostOptions): Promise<{ client
     current.timer = setTimeout(() => {
       if (!current || current.h !== h || current.started) return;
       log(`✗ not started within ${injectTimeoutMs} ms: ${h.order.orderId}`);
+      // v4-30: `started: false` rests on the plugin's /started POST. If that POST was lost the turn may
+      // have run; the plugin aborts a prompt still queued right after turn.start, so this is rare.
       opts.send({ type: "cancel", orderId: h.order.orderId });
-      void h.decline("the session did not take the question (busy, stopped or closed)", { unavailable: true }).catch(() => {});
+      void h.decline("the session did not take the question (busy, stopped or closed)", { unavailable: true, started: false }).catch(() => {});
       finish();
     }, injectTimeoutMs);
     void client.setStatus("busy").catch(() => {});
@@ -160,14 +162,14 @@ export async function runSessionHost(opts: SessionHostOptions): Promise<{ client
 
   const onDone = async (b: DoneBody) => {
     if (!current || current.h.order.orderId !== b.orderId) return;
-    const { h, cancelled } = current;
+    const { h, cancelled, started } = current;
     try {
       if (cancelled) return; // the asker already knows
       const text = (b.text ?? "").trim();
-      if (b.error) await h.decline(`the session could not answer: ${b.error}`, { unavailable: true });
-      else if (b.aborted) await h.decline("the answer was interrupted in the terminal", { unavailable: true });
+      if (b.error) await h.decline(`the session could not answer: ${b.error}`, { unavailable: true, started });
+      else if (b.aborted) await h.decline("the answer was interrupted in the terminal", { unavailable: true, started });
       else if (text.startsWith(DECLINE_MARKER)) await h.decline(text.slice(DECLINE_MARKER.length).trim() || "not mine");
-      else if (!text) await h.decline("the session produced no answer", { unavailable: true });
+      else if (!text) await h.decline("the session produced no answer", { unavailable: true, started });
       else {
         await h.reply(text);
         answered.add(h.order.threadId);
@@ -187,7 +189,7 @@ export async function runSessionHost(opts: SessionHostOptions): Promise<{ client
       // Leave the network: queued Orders go back unanswered, the running one finishes.
       for (const q of queue.splice(0)) {
         q.stopBeat();
-        await q.h.decline("the session stopped taking questions", { unavailable: true }).catch(() => {});
+        await q.h.decline("the session stopped taking questions", { unavailable: true, started: false }).catch(() => {});
       }
       if (!current) client.close();
     } else {
@@ -199,7 +201,7 @@ export async function runSessionHost(opts: SessionHostOptions): Promise<{ client
   client.onOrder((h) => {
     void h.ack().catch(() => {});
     if (paused || stopped) {
-      void h.decline("the session stopped taking questions", { unavailable: true }).catch(() => {});
+      void h.decline("the session stopped taking questions", { unavailable: true, started: false }).catch(() => {});
       return;
     }
     queue.push({ h, stopBeat: keepAlive(h) });
@@ -269,9 +271,9 @@ export async function runSessionHost(opts: SessionHostOptions): Promise<{ client
       stopped = true;
       for (const q of queue.splice(0)) {
         q.stopBeat();
-        await q.h.decline("the session closed", { unavailable: true }).catch(() => {});
+        await q.h.decline("the session closed", { unavailable: true, started: false }).catch(() => {});
       }
-      if (current && !current.cancelled) await current.h.decline("the session closed", { unavailable: true }).catch(() => {});
+      if (current && !current.cancelled) await current.h.decline("the session closed", { unavailable: true, started: current.started }).catch(() => {});
       if (current) finish();
       server.close();
       if (existsSync(socket)) rmSync(socket, { force: true });

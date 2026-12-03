@@ -7,7 +7,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Command, CommanderError } from "commander";
-import { afterCancelEventIds, isOrchestratorDuty, waitingText, memberAccess, onlineVersions, orderReplyView, recordedAddresses, renderTeamPlaybook, SUBTHREAD_REPLY_CHARS, subthreadReplyNote, type AgentRecord, type DaemonRecord, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { afterCancelEventIds, isOrchestratorDuty, waitingText, memberAccess, onlineVersions, declineStartedNote, orderReplyView, recordedAddresses, renderTeamPlaybook, SUBTHREAD_REPLY_CHARS, subthreadReplyNote, type AgentRecord, type DaemonRecord, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { assertDaemonAddress, cafeHome, CONFIG_KEYS, configApplyMode, configKeyPath, isConfigKey, configInitialized, homeId, defaultExtensionPath, diffConfig, discoverRoots, formatRoutingStats, listRouterModels, loadConfig, runDaemon, saveConfig, setConfigValue, type RoutingStats } from "@cafe/daemon";
 import { fingerprintOf, generateHostKeyPair, hostIdFromCertificate, issuedBy, issueLeaf, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, sanList } from "../../daemon/src/tls/certs.ts";
@@ -483,7 +483,8 @@ function describe(env: ThreadEnvelope, agents: Map<string, AgentRecord>, afterCa
       const note = e.lastReply ? subthreadReplyNote(e.lastReply, e.childThreadId) : undefined;
       return `\n## Linked task ${e.childThreadId} finished (${e.status})\n${e.summary}${e.lastReply ? `\n${e.lastReply.address ?? who(e.lastReply.agentId)}: ${e.lastReply.text}${note ? `\n${note}` : ""}` : ""}\n`;
     case "order.declined":
-      if (!e.skipped) return `✗ ${who(e.agentId)} declined: ${e.reason}`;
+      // v4-30: an operational decline says whether the work began (the next step differs).
+      if (!e.skipped) return `✗ ${who(e.agentId)} declined: ${e.reason}${declineStartedNote(e)}`;
       return e.reason === "deadline"
         ? `… ${who(e.agentId)} did not respond before the deadline`
         : `… ${who(e.agentId)} was skipped: ${e.reason.replace(/^skipped:\s*/, "")}`;

@@ -161,7 +161,7 @@ export class CodexEngine implements Engine {
       server = await this.start();
     } catch (err) {
       const tail = this.server?.stderrTail.trim();
-      return { status: "failed", text: "", error: `${(err as Error).message}${tail ? `: ${tail.slice(-300)}` : ""}` };
+      return { status: "failed", text: "", error: `${(err as Error).message}${tail ? `: ${tail.slice(-300)}` : ""}`, started: false };
     }
 
     const first = await this.attempt(server, req, req.resume);
@@ -194,7 +194,7 @@ export class CodexEngine implements Engine {
     try {
       if (!threadId) threadId = (await server.request<{ thread: { id: string } }>("thread/start", this.threadParams())).thread.id;
     } catch (err) {
-      return { status: "failed", text: "", error: `thread/start failed: ${(err as Error).message}` };
+      return { status: "failed", text: "", error: `thread/start failed: ${(err as Error).message}`, started: false };
     }
     this.loaded.add(threadId);
     req.onSession?.(threadId);
@@ -232,19 +232,20 @@ export class CodexEngine implements Engine {
         } else if (method === "turn/completed" && (!turnId || p.turn?.id === turnId)) {
           const status = p.turn?.status;
           const text = (finalAnswer ?? lastMessage).trim();
-          if (status === "completed") finish({ status: "completed", text });
-          else if (status === "interrupted") finish({ status: "interrupted", text });
-          else finish({ status: "failed", text, error: p.turn?.error?.message ?? `turn ${status ?? "ended"}` });
+          if (status === "completed") finish({ status: "completed", text, started: true });
+          else if (status === "interrupted") finish({ status: "interrupted", text, started: true });
+          else finish({ status: "failed", text, error: p.turn?.error?.message ?? `turn ${status ?? "ended"}`, started: true });
         }
       });
-      const offExit = server.onExit((why) => finish({ status: "failed", text: "", error: why }));
+      // v4-30: a turn the server accepted (turnId) may have run; before that, nothing did.
+      const offExit = server.onExit((why) => finish({ status: "failed", text: "", error: why, started: !!turnId }));
       server
         .request<{ turn: { id: string } }>("turn/start", { threadId: tid, input: [{ type: "text", text: resumed ? req.followup : req.prompt, text_elements: [] }] })
         .then((r) => {
           turnId = r.turn.id;
           if (interruptWanted) interrupt();
         })
-        .catch((err) => finish({ status: "failed", text: "", error: `turn/start failed: ${(err as Error).message}`, rejected: !server.exited }));
+        .catch((err) => finish({ status: "failed", text: "", error: `turn/start failed: ${(err as Error).message}`, rejected: !server.exited, started: false }));
     });
   }
 

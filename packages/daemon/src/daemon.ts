@@ -1427,8 +1427,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     peer.on(Methods.orderReply, (p: { orderId: string; threadId: string; text: string; final?: boolean; attachments?: Attachment[] }) =>
       this.agentEvent(peer, p, { type: "order.replied", agentId: peer.meta.agentId, text: p.text, final: p.final ?? true, ...(p.attachments?.length ? { attachments: p.attachments } : {}) }),
     );
-    peer.on(Methods.orderDecline, (p: { orderId: string; threadId: string; reason: string; unavailable?: boolean }) =>
-      this.agentEvent(peer, p, { type: "order.declined", agentId: peer.meta.agentId, reason: p.reason, ...(p.unavailable ? { unavailable: true } : {}) }),
+    peer.on(Methods.orderDecline, (p: { orderId: string; threadId: string; reason: string; unavailable?: boolean; started?: unknown }) =>
+      this.agentEvent(peer, p, { type: "order.declined", agentId: peer.meta.agentId, reason: p.reason, ...(p.unavailable ? { unavailable: true, ...(typeof p.started === "boolean" ? { started: p.started } : {}) } : {}) }),
     );
     peer.on("order/report", async (p: { threadId: string; orderId: string; text: string }) => {
       const agentId = peer.meta.agentId as string | undefined;
@@ -1514,7 +1514,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       const result = await this.orderResult(p.threadId, p.orderId);
       const declines = this.store.readOrderEvents(meta.file, p.orderId).flatMap(({ event }) =>
-        event.type === "order.declined" ? [{ agentId: event.agentId, ...(this.registry.get(event.agentId)?.address ? { address: this.registry.get(event.agentId)!.address } : {}), reason: event.reason }] : []);
+        event.type === "order.declined" ? [{ agentId: event.agentId, ...(this.registry.get(event.agentId)?.address ? { address: this.registry.get(event.agentId)!.address } : {}), reason: event.reason, ...(event.unavailable ? { unavailable: true, ...(typeof event.started === "boolean" ? { started: event.started } : {}) } : {}) }] : []);
       return { threadId: p.threadId, orderId: p.orderId, status: meta.orderId === p.orderId ? meta.status : "done", replies: result?.replies ?? [], reports: result?.reports ?? [], declines };
     });
     // v4-26 rev.3: a roster observer reads a Thread of its own roster channels. Identity fields are
@@ -1536,7 +1536,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (!order || order.threadId !== meta.threadId) throw hidden();
       const result = await this.orderResult(meta.threadId, orderId);
       const declines = this.store.readOrderEvents(meta.file, orderId).flatMap(({ event }) =>
-        event.type === "order.declined" ? [{ agentId: event.agentId, ...(this.registry.get(event.agentId)?.address ? { address: this.registry.get(event.agentId)!.address } : {}), reason: event.reason }] : []);
+        event.type === "order.declined" ? [{ agentId: event.agentId, ...(this.registry.get(event.agentId)?.address ? { address: this.registry.get(event.agentId)!.address } : {}), reason: event.reason, ...(event.unavailable ? { unavailable: true, ...(typeof event.started === "boolean" ? { started: event.started } : {}) } : {}) }] : []);
       const BODY = 8000;
       return {
         threadId: meta.threadId, orderId, summary: meta.summary,
@@ -6308,7 +6308,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       case "order.declined":
         // A grace skip is not a decline: with a late reply the same agent would sit in both lists (#101).
         // r55: `unavailable` (waiting at a dialog, timed out, shutting down) is not "this is not mine".
-        if (!ev.skipped) pushBounded(meta.declines, { agentId: ev.agentId, address: addr(ev.agentId), reason: ev.reason.slice(0, 300), at: env.at, ...(ev.unavailable ? { unavailable: true } : {}) }, MAX_META_DECLINES);
+        if (!ev.skipped) pushBounded(meta.declines, { agentId: ev.agentId, address: addr(ev.agentId), reason: ev.reason.slice(0, 300), at: env.at, ...(ev.unavailable ? { unavailable: true, ...(typeof ev.started === "boolean" ? { started: ev.started } : {}) } : {}) }, MAX_META_DECLINES);
         setTargetState(ev.agentId, ev.skipped ? "skipped" : "declined");
         break;
       case "order.failed":

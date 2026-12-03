@@ -3,7 +3,7 @@ import { orderReplyView, SUBTHREAD_REPLY_CHARS, type AgentRecord, type Attachmen
 import { api, ApiError, token } from "../api.ts";
 import { ago, useT, type Dict } from "../i18n.ts";
 import { useNow } from "../format.ts";
-import { askerOf, expiredText, partyLabel, whoAddress, whoName, whyText } from "../outcome.ts";
+import { askerOf, declineKind, declineStep, expiredText, partyLabel, unavailableText, whoAddress, whoName, whyText } from "../outcome.ts";
 import { hashFor } from "../route.ts";
 import { isActive, loadOlderEvents, openThread, refreshStore, useStore } from "../store.ts";
 import { Disclosure, KindTag, Pill, WaitLine, type Tone } from "../ui/bits.tsx";
@@ -15,7 +15,7 @@ interface Turn {
   startedAt: number;
   decision?: RoutingDecision;
   replies: { agentId: string; text: string; final: boolean; at: number; source?: "agent" | "operator"; attachments?: Attachment[]; report?: boolean; late?: boolean }[];
-  declines: { agentId: string; reason: string; at: number; unavailable?: boolean }[];
+  declines: { agentId: string; reason: string; at: number; unavailable?: boolean; started?: boolean }[];
   /** `collect: all` deadline silences: recorded, but not a refusal (v4-11). */
   skips: { agentId: string; reason: string; at: number }[];
   /** #194: linked child Threads that finished during this turn (shown as system notes, not replies). */
@@ -78,7 +78,7 @@ function buildTurns(events: ThreadEnvelope[]): Turn[] {
       }
       case "order.declined":
         if (ev.skipped) turn.skips.push({ agentId: ev.agentId, reason: ev.reason, at: env.at });
-        else turn.declines.push({ agentId: ev.agentId, reason: ev.reason, at: env.at, ...(ev.unavailable ? { unavailable: true } : {}) });
+        else turn.declines.push({ agentId: ev.agentId, reason: ev.reason, at: env.at, ...(ev.unavailable ? { unavailable: true, ...(typeof ev.started === "boolean" ? { started: ev.started } : {}) } : {}) });
         break;
       case "order.failed":
         turn.failures.push({ agentId: ev.agentId, reason: ev.reason, at: env.at });
@@ -109,7 +109,7 @@ function turnOutcome(t: Dict, turn: Turn, active: boolean, agents: Record<string
   const operatorFinals = finals.filter((reply) => reply.source === "operator");
   if (operatorFinals.length) return { tone: "warn", text: t.operatorOverride(names(operatorFinals.map((reply) => reply.agentId))) };
   if (finals.length > 0) return { tone: "ok", text: t.answeredBy(names(finals.map((r) => r.agentId)), t.dur(finals[0]!.at - turn.startedAt)) };
-  if (turn.declines.length > 0 && turn.declines.every((d) => d.unavailable)) return { tone: "warn", text: t.nobodyUnavailable(names(turn.declines.map((d) => d.agentId))) };
+  if (turn.declines.length > 0 && turn.declines.every((d) => d.unavailable)) return { tone: "warn", text: unavailableText(t, turn.declines, names) };
   if (turn.declines.length > 0) return { tone: "warn", text: t.nobody(turn.declines.length) };
   if (finals.length === 0 && turn.skips.length > 0) return { tone: "info", text: t.skipped(turn.skips.length) };
   return { tone: "danger", text: t.noAnswer };
@@ -592,7 +592,7 @@ function Replies({ turn, active, meta }: { turn: Turn; active: boolean; meta: Th
     ...turn.replies.map((r) => ({ key: `r-${r.at}-${r.agentId}`, who: r.agentId, at: r.at, tone: (r.late ? "info" : r.source === "operator" ? "warn" : r.final ? "ok" : "info") as Tone, kind: r.late && turn.closed?.status === "cancelled" ? t.kAfterCancel : r.report ? t.resultReport : r.late ? t.kLateAnswer : r.source === "operator" ? t.operatorOverrideLabel : r.final ? t.kAnswer : t.kPartial, text: r.text, md: true, attachments: r.attachments })),
     // #194: a linked child's conclusion, marked as a system note rather than a reply.
     ...turn.linked.map((l) => ({ key: `sub-${l.at}-${l.childThreadId}`, who: l.lastReply?.agentId ?? "", at: l.at, tone: (l.status === "failed" ? "warn" : "info") as Tone, kind: t.subthreadClosed, text: `${l.summary}${l.lastReply ? `\n\n${partyLabel({ id: l.lastReply.agentId, address: l.lastReply.address ?? l.lastReply.agentId }, agents, meta)}: ${l.lastReply.text}${l.lastReply.truncated || l.lastReply.text.length === SUBTHREAD_REPLY_CHARS ? `…\n\n${t.subthreadReplyClipped(l.lastReply.truncated && l.lastReply.length !== undefined ? l.lastReply.length : undefined)}` : ""}` : ""}`, md: false, attachments: undefined as Attachment[] | undefined })),
-    ...turn.declines.map((d) => ({ key: `d-${d.at}-${d.agentId}`, who: d.agentId, at: d.at, tone: "warn" as Tone, kind: d.unavailable ? t.kDeclineUnavailable : t.kDecline, text: d.reason, md: false, attachments: undefined as Attachment[] | undefined })),
+    ...turn.declines.map((d) => ({ key: `d-${d.at}-${d.agentId}`, who: d.agentId, at: d.at, tone: "warn" as Tone, kind: declineKind(t, d), text: d.reason, md: false, attachments: undefined as Attachment[] | undefined })),
     ...turn.skips.map((d) => ({ key: `s-${d.at}-${d.agentId}`, who: d.agentId, at: d.at, tone: "info" as Tone, kind: t.kSkipped, text: d.reason, md: false, attachments: undefined as Attachment[] | undefined })),
   ].sort((a, b) => a.at - b.at);
   return (
@@ -737,7 +737,7 @@ function DeliveryLog({ events, meta }: { events: ThreadEnvelope[]; meta: ThreadM
         text = t.stepReplaced;
         break;
       case "order.declined":
-        text = ev.skipped ? t.stepSkipped(name(ev.agentId)) : ev.unavailable ? t.stepDeclinedUnavailable(name(ev.agentId)) : t.stepDeclined(name(ev.agentId));
+        text = declineStep(t, ev, name(ev.agentId));
         break;
       case "order.failed":
         text = t.stepFailed(name(ev.agentId), t.failReason[ev.reason] ?? ev.reason);

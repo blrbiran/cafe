@@ -91,8 +91,9 @@ describe("cafe session-host (an interactive session as a Barista)", () => {
     const { orders, c, socket } = await setup();
     const cases: Array<[Record<string, unknown>, (d: { reason: string; unavailable?: boolean } | undefined) => void]> = [
       [{ text: "CAFE_DECLINE: billing is not mine" }, (d) => expect(d).toMatchObject({ reason: "billing is not mine" })],
-      [{ text: "half", aborted: true }, (d) => expect(d).toMatchObject({ unavailable: true })],
-      [{ error: "the session was stopped" }, (d) => expect(d?.reason).toContain("the session was stopped")],
+      // v4-30: no /started was posted, so these say "not started"; a submit failure (error) is one.
+      [{ text: "half", aborted: true }, (d) => expect(d).toMatchObject({ unavailable: true, started: false })],
+      [{ error: "the session was stopped" }, (d) => { expect(d?.reason).toContain("the session was stopped"); expect(d).toMatchObject({ started: false }); }],
       [{ text: "" }, (d) => expect(d).toMatchObject({ unavailable: true })],
     ];
     for (const [i, [body, check]] of cases.entries()) {
@@ -104,6 +105,17 @@ describe("cafe session-host (an interactive session as a Barista)", () => {
       expect(replyOf(events)).toBeUndefined();
       check(declineOf(events));
     }
+  });
+
+  // v4-30: a turn the session reported as started says so when it ends without an answer.
+  it("an interrupted turn after /started declines with started: true", async () => {
+    const { orders, c, socket } = await setup();
+    const t = await c.ask({ body: "long", to: "falcon" });
+    await waitFor(() => orders().length === 1);
+    await post(socket, "/started", { orderId: orders()[0]!.orderId });
+    const done = untilClosed(c, t.threadId, t.orderId);
+    await post(socket, "/done", { orderId: orders()[0]!.orderId, text: "half", aborted: true });
+    expect(declineOf(await done)).toMatchObject({ unavailable: true, started: true });
   });
 
   it("a cancel is passed to the session; the next Order follows", async () => {
@@ -126,7 +138,7 @@ describe("cafe session-host (an interactive session as a Barista)", () => {
     const { msgs, orders, c } = await setup({ injectTimeoutMs: 150 });
     const a = await c.ask({ body: "anyone there?", to: "falcon" });
     const events = await untilClosed(c, a.threadId, a.orderId);
-    expect(declineOf(events)).toMatchObject({ unavailable: true });
+    expect(declineOf(events)).toMatchObject({ unavailable: true, started: false });
     expect(msgs).toContainEqual({ type: "cancel", orderId: orders()[0]!.orderId });
   });
 

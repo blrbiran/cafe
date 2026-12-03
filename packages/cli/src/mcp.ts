@@ -2,7 +2,7 @@ import { createInterface } from "node:readline";
 import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
-import { orderReplyView, waitingText, type AgentRecord, type Attachment, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { declineStartedNote, orderReplyView, waitingText, type AgentRecord, type Attachment, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { callerCredentialTransport } from "@cafe/protocol/urls";
 import type { DaemonRequest } from "./daemon-http.ts";
 
@@ -209,7 +209,7 @@ export function runMcp(opts: McpOptions): Promise<void> {
           const reply = orderReplyView(e);
           if (e.type === "order.acked") received = true;
           else if (reply) replies.push({ from: who(reply.agentId), text: reply.text, final: reply.final, ...(reply.source ? { source: reply.source } : {}) });
-          else if (e.type === "order.declined") notes.push(e.skipped ? `${who(e.agentId)} did not answer before the deadline` : `${who(e.agentId)} declined: ${e.reason}`);
+          else if (e.type === "order.declined") notes.push(e.skipped ? `${who(e.agentId)} did not answer before the deadline` : `${who(e.agentId)} declined: ${e.reason}${declineStartedNote(e)}`);
           else if (e.type === "order.failed") notes.push(`${e.agentId ? who(e.agentId) : "the question"} failed: ${e.reason}`);
           else if (e.type === "order.cancelled") notes.push(`cancelled by ${e.by}`);
           else if (e.type === "order.closed") status = e.status;

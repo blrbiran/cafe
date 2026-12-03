@@ -180,5 +180,12 @@ window or the 6 h hard limit. Offline observers are already refused at routing.
   cancelled; "do not resend". The Order is never cancelled.
 - The rest arrives as an ordinary `cafe-reply` wake (plain Order) or as the delegated child's close wake
   (`delegate: true`), once.
+- Independent review (approve with changes), folded in: a handed-back plain Order is marked
+  `handedBack`; its close wakes even with no new text when no conclusion arrived (failed, deadline), and
+  a cancel by someone else wakes once with "no answer will come". The hand-back keeps `collect: "all"`.
+  A delegated hand-back keeps an ordinary (non-waking) entry like a non-wait delegate, is told "do not
+  report the parent yet" with the parent IDs, and a final already shown in the tool result is not
+  repeated by the close wake. "A final answer is above; the Order has not closed yet" when one arrived.
 - Acceptance: `tests/pi-extension.test.ts` "r56 #289" (plain and delegated: returns at the limit, the
-  Thread is still working, the late answer wakes exactly once).
+  Thread is still working, the late answer wakes exactly once; a handed-back Order that is cancelled or
+  fails without an answer wakes once; collect mode is kept).

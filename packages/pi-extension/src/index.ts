@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { compactHistoryText, DEFAULT_PORT, describeRosterChange, orderReplyView, waitingText, type AgentRecord, type Attachment, type ChannelDigest, type Order, type ThreadEnvelope, type WaitingFor } from "@cafe/protocol";
+import { compactHistoryText, declineStartedNote, DEFAULT_PORT, describeRosterChange, orderReplyView, waitingText, type AgentRecord, type Attachment, type ChannelDigest, type Order, type ThreadEnvelope, type WaitingFor } from "@cafe/protocol";
 import { loadAgentIdentity, loadTeamMember, managedAgentResumeStore, readCafeFile } from "@cafe/protocol/cafe-file";
 import { discoverRoster } from "./roster.ts";
 import { objectParams, paramKeys, strictTool, strictToolProblem } from "./params.ts";
@@ -279,7 +279,7 @@ export function describeThreadEvent(env: ThreadEnvelope, addr: (id: string) => s
       return reply ? `☕ Reply from ${addr(reply.agentId)} (threadId ${env.threadId}):\n\n${reply.text}` : undefined;
     }
     case "order.declined":
-      return `☕ ${addr(ev.agentId)} declined (threadId ${env.threadId}): ${ev.reason}`;
+      return `☕ ${addr(ev.agentId)} declined (threadId ${env.threadId}): ${ev.reason}${declineStartedNote(ev)}`;
     case "order.reported":
       // v4-22: a result that arrived after the Order this session asked had closed.
       return `☕ Report from ${addr(ev.agentId)} on your earlier request (Order ${env.orderId}, threadId ${env.threadId}):\n\n${ev.text}`;
@@ -493,6 +493,14 @@ export default function cafe(pi: ExtensionAPI) {
      */
     interimOnly?: boolean;
     timer?: ReturnType<typeof setTimeout>;
+    /**
+     * r56 (#289): a blocking ask returned at its limit and handed this Order back with "anything
+     * further arrives as a cafe-reply". Its close must wake even without new text (a failed or timed
+     * out Order has none), and a cancel must say no answer will come.
+     */
+    handedBack?: boolean;
+    /** r56: a conclusion (final reply or decline) already reached this session for a handed-back Order. */
+    concluded?: boolean;
   };
   const asked = new Map<string, Asked>();
   /**
@@ -643,7 +651,7 @@ export default function cafe(pi: ExtensionAPI) {
       const reply = orderReplyView(env.event);
       // v4-21: only a conclusion is the child's answer; an interim is a progress note.
       if (reply?.text && reply.final) del.lastReply = reply.text;
-      if (env.event.type === "order.declined") del.lastDecline = env.event.reason;
+      if (env.event.type === "order.declined") del.lastDecline = `${env.event.reason}${declineStartedNote(env.event)}`;
       if (env.event.type === "order.closed") {
         // #286: a `delegate + wait` call is waiting on this close. Settle it here: the tool result
         // carries the answer and the parent IDs, so this close needs no wake of its own (#260).
@@ -730,6 +738,13 @@ export default function cafe(pi: ExtensionAPI) {
       entry.pending = [];
       entry.interimOnly = undefined;
       asked.delete(env.threadId);
+      // r56: a handed-back ask was promised more; say plainly that nothing more is coming.
+      if (entry.handedBack && !entry.concluded) {
+        pi.sendMessage(
+          { customType: "cafe-reply", content: `☕ Order ${env.orderId} (threadId ${env.threadId}) was cancelled by ${env.event.by}; no answer will come.`, display: true, details: { threadId: env.threadId, orderId: env.orderId, event: "order.cancelled", tier: "other", wake: true } },
+          { triggerTurn: true, deliverAs: "followUp" },
+        );
+      }
       return;
     }
     if (closed) {
@@ -738,7 +753,8 @@ export default function cafe(pi: ExtensionAPI) {
       const pending = entry.pending ?? [];
       entry.pending = [];
       entry.interimOnly = undefined;
-      sendReply(env.threadId, env.orderId, [...pending, ...(text ? [{ text, kind: "other" as const }] : [])], pending.length > 0, env.event.type);
+      // r56: a handed-back Order that ends with no conclusion (failed, deadline) still wakes once.
+      sendReply(env.threadId, env.orderId, [...pending, ...(text ? [{ text, kind: "other" as const }] : [])], pending.length > 0 || (entry.handedBack === true && !entry.concluded), env.event.type);
       asked.delete(env.threadId);
       return;
     }
@@ -750,6 +766,7 @@ export default function cafe(pi: ExtensionAPI) {
     const isFinal = orderReplyView(env.event)?.final === true;
     const conclusion = env.event.type === "order.declined" || isFinal;
     entry.pending = [...pending, { text, kind: isFinal ? "final" : conclusion ? "other" : "interim" }];
+    if (conclusion) entry.concluded = true;
     entry.lastEvent = env.event.type;
     // A batch stays "interim only" while every item in it is an interim; one conclusion clears it.
     entry.interimOnly = entry.interimOnly === false ? false : !conclusion;
@@ -858,7 +875,8 @@ export default function cafe(pi: ExtensionAPI) {
             ? `not picked up by the agent within ${Math.round(ms / 1000)}s`
             : `the session stayed busy without processing this Order for ${Math.round(hardMs / 1000)}s`;
           withdraw(w, reason);
-          void persist(() => w.handle.decline(reason, { unavailable: true }), 3).catch(() => {});
+          // v4-30: pi never processed it (`!w.seen`), so the member did not start.
+          void persist(() => w.handle.decline(reason, { unavailable: true, started: false }), 3).catch(() => {});
           void drain();
           return;
         }
@@ -888,7 +906,7 @@ export default function cafe(pi: ExtensionAPI) {
       if (due > now) { next = Math.min(next, due); continue; }
       queue.splice(queue.indexOf(q), 1);
       q.stopHeartbeat();
-      void persist(() => q.handle.decline(reason, { unavailable: true }), 3).catch(() => {});
+      void persist(() => q.handle.decline(reason, { unavailable: true, started: false }), 3).catch(() => {});
     }
     const w = current;
     if (w && !w.seen) {
@@ -897,7 +915,7 @@ export default function cafe(pi: ExtensionAPI) {
       else {
         release(w);
         withdraw(w, reason);
-        void persist(() => w.handle.decline(reason, { unavailable: true }), 3).catch(() => {});
+        void persist(() => w.handle.decline(reason, { unavailable: true, started: false }), 3).catch(() => {});
       }
     }
     if (next < Infinity) dialogTimer = setTimeout(checkDialog, Math.max(50, next - now));
@@ -960,7 +978,8 @@ export default function cafe(pi: ExtensionAPI) {
         : w.frozen
           ? "human took over the run before an answer was produced"
           : "no answer produced";
-      await persist(() => w.handle.decline(reason, { unavailable: true })).catch(() => {});
+      // v4-30: finish() runs at the end of a run that processed this Order: it started.
+      await persist(() => w.handle.decline(reason, { unavailable: true, started: true })).catch(() => {});
     } else await persist(() => w.handle.reply(text, true)).catch(() => {});
   }
 
@@ -1153,11 +1172,11 @@ export default function cafe(pi: ExtensionAPI) {
     if (current) {
       const w = current;
       release(w);
-      await w.handle.decline("agent session shutting down", { unavailable: true }).catch(() => {});
+      await w.handle.decline("agent session shutting down", { unavailable: true, started: w.seen }).catch(() => {});
     }
     for (const q of queue.splice(0)) {
       q.stopHeartbeat();
-      await q.handle.decline("agent session shutting down", { unavailable: true }).catch(() => {});
+      await q.handle.decline("agent session shutting down", { unavailable: true, started: false }).catch(() => {});
     }
     c?.close();
   });
@@ -1518,6 +1537,7 @@ export default function cafe(pi: ExtensionAPI) {
         );
       }
       const replies: string[] = [];
+      let sawFinal = false;
       let threadId = "";
       let orderId = "";
       const delegated = params.delegate && parentThreadId && parentOrderId ? { parentThreadId, parentOrderId } : undefined;
@@ -1541,6 +1561,7 @@ export default function cafe(pi: ExtensionAPI) {
           const line = env.event.type === "order.closed" ? undefined : describeThreadEvent(env, addrOf);
           // v4-21: a tool result stays in context too; each reply and the whole result are bounded.
           if (line) replies.push(clipForContext(line, CONTEXT_BUDGET.waitReply, resultPointer(env.threadId, env.orderId)));
+          if (orderReplyView(env.event)?.final === true) sawFinal = true;
           if (env.event.type === "order.closed") {
             clearTimeout(limit);
             signal?.removeEventListener("abort", onAbort);
@@ -1554,10 +1575,16 @@ export default function cafe(pi: ExtensionAPI) {
         track(res.threadId, { orderId: res.orderId, onEvent });
         limit = setTimeout(() => {
           signal?.removeEventListener("abort", onAbort);
-          // Stop waiting, never cancel. A delegated child keeps its close wake (the delegation branch);
-          // a plain Order goes back on the ordinary path, so its later replies wake this session.
-          if (delegated) asked.delete(threadId);
-          else track(threadId, { orderId });
+          // Stop waiting, never cancel. The Order goes back on the ordinary path, exactly as if it had
+          // been asked without wait (collect mode kept): later replies wake this session. A delegated
+          // child's close still wakes through the delegation branch (which also clears this entry).
+          const collect = params.collect === "all" ? { collected: new Map<string, string>() } : {};
+          if (delegated) {
+            const del = delegations.get(threadId);
+            // Its final was already shown in this tool result: the close wake must not repeat it.
+            if (del && sawFinal) del.replyShown = true;
+            track(threadId, { orderId, ...collect });
+          } else track(threadId, { orderId, ...collect, handedBack: true, ...(sawFinal ? { concluded: true } : {}) });
           resolve(undefined);
         }, askWaitMs());
         limit.unref?.();
@@ -1570,7 +1597,10 @@ export default function cafe(pi: ExtensionAPI) {
           [
             ...warnings,
             `Order ${orderId} (threadId ${threadId}) is still running after ${askWaitMs() >= 60_000 ? `${Math.round(askWaitMs() / 60_000)} min` : `${Math.round(askWaitMs() / 1000)} s`}; stopped waiting (the Order is not cancelled). ${so}`,
-            `The rest will arrive as a cafe-reply message. Do not resend it. If you must give your own answer first, say plainly that this answer has not arrived yet.`,
+            ...(sawFinal ? ["A final answer is above; the Order has not closed yet."] : []),
+            delegated
+              ? `Do not report the parent yet: when the child finishes, its close wakes you with parent Thread ${delegated.parentThreadId} · parent Order ${delegated.parentOrderId}. Do not resend the step.`
+              : `Anything further will arrive as a cafe-reply message. Do not resend it. If you must give your own answer first, say plainly that this answer has not arrived yet.`,
           ].join("\n\n"),
         );
       }
@@ -1606,7 +1636,7 @@ export default function cafe(pi: ExtensionAPI) {
           ...(r.attachments.length ? [`attachments: ${r.attachments.map((a) => `${a.name} (${a.size} bytes)`).join(", ")}`] : []),
           ...r.replies.flatMap((x) => ["", `## ${x.address ?? x.agentId}${x.source === "operator" ? " (operator override)" : ""}`, x.text]),
           ...r.reports.flatMap((x) => ["", `## ${addrOf(x.agentId)} (result report)`, x.text]),
-          ...r.declines.flatMap((x) => ["", `## ${x.address ?? x.agentId} declined`, x.reason]),
+          ...r.declines.flatMap((x) => ["", `## ${x.address ?? x.agentId} declined`, `${x.reason}${declineStartedNote(x)}`]),
         ];
         return text(lines.join("\n"));
       }
@@ -1616,7 +1646,7 @@ export default function cafe(pi: ExtensionAPI) {
         `Order ${r.orderId} (threadId ${r.threadId}): ${r.status}`,
         ...r.replies.flatMap((x) => ["", `## ${x.address ?? x.agentId}`, x.text]),
         ...r.reports.flatMap((x) => ["", `## ${addrOf(x.agentId)} (result report)`, x.text]),
-        ...r.declines.flatMap((x) => ["", `## ${x.address ?? x.agentId} declined`, x.reason]),
+        ...r.declines.flatMap((x) => ["", `## ${x.address ?? x.agentId} declined`, `${x.reason}${declineStartedNote(x)}`]),
       ];
       return text(lines.join("\n") || "(no result yet)");
     },
