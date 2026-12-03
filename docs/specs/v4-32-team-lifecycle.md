@@ -2,7 +2,14 @@
 
 Ledger: #311, #305, #306, #315, #318, #317, #307, #302 (doctor). Owner decisions 2026-12-03 (round 58).
 
-Status: **rev.1** (draft for independent review).
+Status: **rev.2** (2026-12-03). rev.1 was reviewed independently ("request changes"); folded in: migration
+that starts nothing (#1), `held` written by every safety path (#2), a takeover claim that exists before
+the worker dies (#3), handover wait in the client for every runtime (#4), restore ordering and the
+attached-supervisor gate (#5), Orders ended by takeover specified (#6), TUI acceptance computed from the
+synced spec and loopback-only (#7), relocation keeps `stopped` (#8), a person stop split from a revoke
+(#9), per-roster serialization (#10), safe record dropping (#11), a dry run with no side effects (#12),
+`team start` sends every selected name (#13), the API shape and its readers (#14), stop-by-name details
+(#15). #317, #307 and #302 (doctor) are implemented on the branch already; §5 records what they do.
 
 ## 1. Problem
 
@@ -10,12 +17,11 @@ v4-31 made `team-sync.json` the running team, with one boolean per member, `want
 write `wanted: false`, each for a different reason: a person's `team stop`, a sync that found the member
 missing from the file, an interrupted sync, a safety stop of an invalid roster (two paths), `team
 remove`, a member blocked by a path problem, and the default for a member never started. Once written,
-the reason is gone, and `syncTeam()` reconstructs it with a guess
-(`previous?.wanted === false && !previous.restartWanted ? false : changedWanted || runningBefore || …`).
-The ledger shows the guess failing and the state outliving the team:
+the reason is gone, and `syncTeam()` reconstructs it with a guess (`previous?.wanted === false &&
+!previous.restartWanted ? false : …`). The state then outlives the team:
 
-- **#311** A member removed from `.cafe` by a sync loses its record; written back, it is treated as a new
-  member, and new members are not started (v4-31 D2). Only `team start` brings it back, and nothing says so.
+- **#311** A member removed from `.cafe` by a sync loses its record; written back, it is a "new member",
+  and new members are not started (v4-31 D2). Only `team start` brings it back, and nothing says so.
 - **#305** `team prune` deletes the tombstone but not the sync record. A record left `wanted: true` by an
   older build restarts a purged team on the next daemon start; every record, live or not, is listed by
   `/api/team-rosters` and warned about by `doctor` forever (`sy`, `sy2`, `t69b`, …).
@@ -42,150 +48,191 @@ opened for a headless member is refused with a misleading `team_launch_mismatch`
 `team-sync.json`, per roster directory (realpath):
 
 ```
-{ rosterRootId, rosterDir, committedHash, spec,              // unchanged
-  members: { <name>: { launchHash } },                       // `wanted`/`restartWanted` removed
-  stopped?: string[],                                         // names a person stopped (team stop)
-  held?: string[],                                            // names a safety stop holds until the next good sync
-  pendingSpec?, intent? }                                     // unchanged (interrupted-sync machinery)
+{ version: 2, rosterRootId, rosterDir, committedHash, spec,
+  members: { <name>: { launchHash } },        // `wanted`/`restartWanted` removed
+  stopped?: string[],                          // names a person stopped (team stop)
+  held?: string[],                             // names a safety stop holds until a committed sync
+  pendingSpec?, intent? }                      // unchanged (interrupted-sync machinery)
 ```
 
 - **`stopped`** changes only by a person: `cafe team stop [members]` adds (all headless members of the
-  synced spec when no names are given); `cafe team start [members]` removes the started names (all when
-  none are given). A name stays in `stopped` while it is absent from the file, so "stop w2, drop w2 from
-  the file, add it back" keeps w2 stopped (#311 criterion 2, ledger r87 probe).
-- **`held`** is written only by the safety-stop paths (`stopUnsafeTeamWorkers`, an interrupted stop
-  recovered with no pending spec). It means "the file could not be trusted; do not bring these back until
-  a sync succeeds". The next committed sync clears it. A restart does not.
-- Nothing else persists a stop. A sync that removes a member, restarts it, or finds it blocked leaves no
-  trace; the next sync/restore recomputes.
+  synced spec when no names are given); `cafe team start` removes every name it selects. A name stays in
+  `stopped` while absent from the file, so "stop w2, drop w2, add it back" keeps w2 stopped (#311
+  criterion 2, ledger r87 probe). `team remove` deletes the record.
+- **`held`** means "the file could not be trusted; do not bring these back until a committed sync". It
+  is written by every safety path, in the same write that records their intent: the `revoked` set of a
+  sync (path/access/removal revocations), the `validateCommit` failure path, `stopUnsafeTeamWorkers`, and
+  an interrupted stop recovered with no pending spec. `stopUnsafeTeamWorkers` also holds a member a
+  terminal currently holds when it quarantines the roster. Only a committed sync clears `held`;
+  `team start` of a held member is refused ("held after a safety stop; run `cafe team sync --dir X`
+  first"). A restart does not clear it.
+- **Nothing else persists a stop.** A sync that removes a member, restarts it, or finds it `blocked`
+  leaves no trace: after the commit a `blocked` member whose new spec passes preflight is started, or it
+  lands in `notStarted` with the reason. The next sync/restore recomputes.
 
 ### 2.2 One function decides who runs
 
-`desiredMembers(state, heldByTerminal)` = headless members of `state.spec` − `stopped` − `held` − members
-a terminal currently holds (2.6). Every reader uses it: sync, restore, `team start` (all), status, the
-`--dry-run` plan, doctor, `/api/team-rosters`.
+`desiredMembers(state, holds)` = headless members of `state.spec` − `stopped` − `held` − members a
+terminal holds (2.6). Every reader uses it: sync, restore, `team start`, status, the `--dry-run` plan,
+doctor, `/api/team-rosters`.
 
 - **Sync** commits the file as `spec`, recomputes `launchHash`, clears `held`, keeps `stopped`, then
   stops workers not desired (not in the file, safety revocations as today), restarts desired workers whose
   launch settings changed, and **starts every desired member without a worker**, one by one. A member
   that cannot start lands in `notStarted` with the reason; nothing throws past the commit (v4-31 kept).
   This replaces D2: **a member added to the file starts on the sync that adds it.** A roster synced for
-  the first time starts all its headless members.
+  the first time starts all its headless members (minus `stopped`).
 - **Restore** (daemon start) starts the desired members of every synced roster from its spec (v4-31 D1
-  kept: never from the file; owner check against the synced spec; drift only logged). A member a terminal
-  holds is skipped (it is not registered yet at restore; a terminal that reconnects later takes it over
-  again, 2.6).
-- **`team start`** (no sync): refuses in drift as today (409). Otherwise it removes the named members (all
-  when none) from `stopped` and starts the desired ones not running. On a roster with no sync state, a
-  start of named members records the whole file (v4-31) and puts the **unnamed** headless members in
-  `stopped`, so a person who started one member is not given the others.
+  kept: never from the file; owner check against the synced spec; drift only logged). The daemon starts
+  listening before `restore()` runs, so registrations are gated (2.6): a team registration is refused
+  retryably until the supervisor is attached, and restore asks the daemon for live holds immediately
+  before each start. Backfill after a terminal closes uses the restore path (synced spec, drift allowed,
+  respects `intent`, relocation, tombstone, `held`, `stopped`), retried when a retiring writer still
+  blocks the start.
+- **`team start`** (no sync): refuses in drift as today (409). Otherwise the CLI sends **every selected
+  name** (all headless members when none are given); the daemon removes them from `stopped` and starts the
+  selected ones that are desired and have no worker (`--force` never overrides a terminal hold). On a
+  roster with no sync state, a start of named members records the whole file (v4-31) and puts the
+  **unselected** headless members in `stopped`.
 - **Crash restarts** inside the supervisor are unchanged (backoff, give-up as `failed`). A `failed`
   worker counts as present for sync, as today; `team start` retries it.
+- **Sync, start, stop, remove, takeover and backfill are serialized per roster directory** (one async
+  queue keyed by realpath), so a sync's await points cannot be interleaved with a remove or a takeover.
 
 ### 2.3 Migration
 
-On first read of a state with the old shape: `stopped` = headless members of `spec` whose `wanted` is
-`false` and `restartWanted` is not true; `wanted`/`restartWanted` are dropped; written back on the next
-write. Owner-approved: nothing that is stopped today starts after the upgrade. `doctor`'s `team roster`
-check names stopped members of a matching roster as info ("stopped: dev2 — `cafe team start dev2` brings
-it back") so a member stuck by the old rule is visible.
+A state without `version: 2` is migrated on first read, before anything starts: every headless `spec`
+member with `restartWanted === true` goes to `held`; every other headless member whose record is missing
+or whose `wanted !== true` goes to `stopped`; `wanted`/`restartWanted` are dropped; the state is written
+back as version 2. Owner-approved: nothing that is stopped today starts after the upgrade. `doctor`'s
+`team roster` check names a matching roster's stopped members ("stopped: dev2 — `cafe team start dev2`
+brings it back") so a member stuck by the old rule is visible.
 
 ### 2.4 Lifecycle of a record (#305, #315, #317)
 
-- **`team remove`** (local Host): stops the team's supervised headless workers itself (registered or
-  still starting), ends their in-flight Orders like a takeover (2.6, reason "the team was removed"),
-  writes the tombstone, then **deletes** the sync records of the team's roster directories. It refuses
-  (409) only while a **TUI** member is online: "team T has terminal member(s) open: orch, dev; close those
-  terminals first". The removal reply says `stopped N member worker(s)`. A removed team's sync never
-  revives it (unchanged).
-- **`team prune`** also deletes any sync record of a purged team (safety for records written by older
-  builds).
-- **Daemon start** drops sync records whose team has a tombstone or no team record at all on this Host
-  (a team that was removed and purged by an older build), and records whose directory no longer exists
-  and have no worker; each drop is one log line ("dropped the sync record of <dir> (team T was
-  removed)"). This clears `t69b`, `sy`, `sy2`, … on the live Root. A missing directory with a live team
-  record is kept (it may be a mount that comes back) and keeps warning.
-- **`team prune`'s open-Thread check** asks the store whether the channel has any Thread in
-  `routing`/`delivering`/`working`, by an indexed existence query, not a page.
+- **`team remove`** (local Host) runs under the roster lock: refuse (409) while a **TUI** member is
+  online ("team T has terminal member(s) open: orch, dev; close those terminals first"), then tombstone,
+  end the headless members' in-flight Orders (2.6), stop their workers (registered or still starting),
+  wait for the process groups, and delete the sync records whose spec name+channel match (pins are
+  released first, so match by spec, not by pin). If a group stays alive, keep the record and answer
+  `revocation_pending` (the CLI prints the waiting members); the reply otherwise says `stopped N worker(s)`.
+- **`team prune`** also deletes the sync records of a purged team.
+- **Daemon start** drops a sync record whose team has a tombstone, and whose directory no longer exists
+  or has no worker (only when `teams.json` loaded successfully). Before the legacy `baristas.json` loop:
+  the dropped directory's team entries are removed from it too (or the removed team comes back through
+  that path), and the dropped record is appended to `team-sync.dropped.json` (audit, one line logged).
+  A live team record with a missing directory is kept (it may be a mount that comes back).
+- **`team prune`'s open-Thread check** is an indexed existence query (implemented, §5).
 
 ### 2.5 Stopping by name (#306)
 
-- The positional names of `cafe team stop` are members of the roster found as today. A name that is not a
-  member of that roster is refused (exit 1): "dev9 is not a member of team T (members: …)". With no roster
-  found from cwd and no `--dir`, a single name equal to a team on this Host stops that whole team (its
-  synced roster directory from `/api/team-rosters`), printing "stopping team T (roster <dir>)".
-- The daemon refuses `DELETE /api/baristas?team=1&member=X` with 404 when X is not in the synced spec and
-  has no worker, so other clients get the same answer.
-- With 2.4, `team remove` no longer sends people to `team stop` for headless members; its only conflict
-  names terminals.
+- `cafe team stop` validates **all** positional names before stopping any: a name that is not a member
+  of the roster found from cwd is refused (exit 1): "dev9 is not a member of team T (members: …)". With
+  no roster found and no `--dir`, a single name equal to a team on this Host stops that whole team (its
+  synced roster directory; several channels → refuse and name them), printing "stopping team T (roster
+  <dir>)". With another roster in cwd, the refusal adds the team-name hint with `--dir`. No roster, no
+  `--dir` and no names is an error, never "stopped 0" with exit 0.
+- The daemon refuses `DELETE /api/baristas?team=1&member=X` (404) when X is neither in the synced spec nor
+  an existing worker. Other clients get the same answer.
 
 ### 2.6 A terminal takes a headless member over
 
-- A TUI that registers as member M of a published team, where M is declared headless, is accepted when its
-  directory is M's validated member directory (realpath, as for TUI members) and its roster settings
-  match the running team (`memberLaunchHash` of the synced spec, computed for headless members too). A
-  directory or settings mismatch keeps today's refusals with their own words ("open this member's
-  terminal in …/dev2", "this terminal runs an older cafe extension …").
-- If M's headless worker is running: the daemon ends M's in-flight Orders as declined with
-  `unavailable: true`, `started: true` (when the Order was acked) and reason "the member was taken over
-  at its terminal; ask again", stops the worker, and answers the TUI's registration with the retryable
-  `member_already_online` ("dev2 is handing over to this terminal"). The extension already retries; it
-  registers once the worker is gone (bounded by the grace period). The extension shows "cafe: taking over
-  dev2 from its background process…" then the normal status.
-- While the terminal is registered, M is held: sync/restore/start do not start M's worker, and the
-  supervisor never relaunches it. The hold is live state (the registry), not stored.
-- When the terminal disconnects (and stays gone past the ordinary reconnect window, so a reconnect is
-  not a handover), the daemon asks the supervisor to start M if it is desired. The member returns as
-  headless with its roster access.
-- The terminal runs with its own runtime settings, like TUI members (the TUI access notice applies).
+- **Accepted** when the TUI registers as member M of a published team, M is declared headless, its
+  directory is M's validated member directory (realpath), its roster settings match (`memberLaunchHash`
+  of the **synced spec**, computed for headless members too, at check time — not from a launch entry
+  written at publish), and the peer is loopback and did not inherit `CAFE_HEADLESS=1`. Messages stay
+  separate: wrong directory → "open this member's terminal in <dir>"; older extension (no hash) → the
+  existing "this terminal runs an older cafe extension" advice; file/synced mismatch → say that the
+  running team differs from the file and `team sync` applies it.
+- **Claim first.** On an accepted takeover the daemon records an in-memory claim (rosterDir, member,
+  claimant, since) **before** stopping anything; a claim counts as terminal-held in `desiredMembers`, so a
+  sync, `team start` or backfill in the gap starts nothing. The daemon ends M's in-flight Orders (below),
+  stops M's worker (including one still in `waiting`/backoff or probing), waits for the **process group**
+  (not just the registry row) to be gone, then answers the registration with the retryable
+  `member_already_online` carrying a dedicated `handover: true` flag.
+- **The handover wait lives in `CafeClient.connect`**, not in pi: on `handover: true` the client waits
+  (bounded by grace plus a margin, e.g. 30 s) and retries once the group is gone; this covers pi, omp,
+  codex and claude terminals, which otherwise fail after their worker was killed. The pi status line
+  keeps "taking over <member> from its background process…" until it registers.
+- **Held while the terminal is registered**: sync/restore/start start nothing for M; a claim whose
+  claimant does not register within the window (30 s) expires and the member is backfilled.
+- **Hand back** when the terminal disconnects and stays gone for one reconnect window (15 s, above the
+  client's 5 s loopback backoff), cancelled if it re-registers; nothing when the daemon is stopping. M
+  returns headless with its roster access, through the restore path of 2.2.
+- **Orders ended by a takeover or a remove**: before signalling the worker the daemon enumerates M's
+  delivered/assigned, unclosed Orders **from the store** (including other Hosts' Orders), and declines
+  them through the same path as an agent decline (assignment id, `clearActiveOrder`), so a later event
+  from the worker is ignored and its durable queue row reads inactive. `unavailable: true`,
+  `started: true` for acked Orders (owner decision, errs safe), omitted for unacked ones, reason "the
+  member was taken over at its terminal; ask again" / "the team was removed".
+- **The terminal is a different Agent**: it cannot report for the worker's closed delegated Orders; the
+  playbook says so. `teamContextFor` and the playbook treat a held member as host-managed by a terminal,
+  not headless. The member's committed write scope stays reserved while the terminal holds it; a
+  read-only member's terminal gets no overlap check (shown in the TUI access notice, unchanged).
 - A member declared `mode: tui` is never started headless (owner: no backfill).
 
 ### 2.7 What people see
 
-- **`team status`** (and `--json` `members[].run`): each headless member reads one of
-  - running (as today);
-  - "stopped by you — `cafe team start <m>` brings it back" (`stopped`);
-  - "in a terminal now — returns to the background when that terminal closes" (held by a terminal);
-  - "held after a safety stop — `cafe team sync` brings it back once the file is valid" (`held`);
-  - "should be running, not running — <last start error or 'starting'>" (desired, no live worker).
-  TUI members: "offline — open its terminal to bring it online" unchanged.
-- **Web Teams drawer**: the same five states in plain words (zh/en), from `/api/teams[].roster[].run`
-  for local teams (no paths).
+- **`team status`** / `/api/team-rosters` report `{ desired: string[], stopped: string[], held: string[],
+  run: { <name>: "running" | "starting" | "stopped" | "held" | "terminal" | "failed" } }` plus the
+  existing fields (`wanted` is replaced by `desired`; every reader moves with it). `team status --json`
+  keeps its `roster[]` shape and adds `run` per member. A start error is kept in memory (no worker
+  exists), shown as "should be running, not running — <error>", and never in `/api/teams` (it holds paths).
+  Plain words: "stopped by you — `cafe team start <m>` brings it back"; "in a terminal now — returns to
+  the background when that terminal closes"; "held after a safety stop — `cafe team sync` brings it back";
+  "should be running, not running — <reason>". TUI members: "offline — open its terminal" unchanged.
+- **Web Teams drawer**: the same states from `/api/teams[].roster[].run` (local teams, no paths).
 - **`team sync`**: help "apply the .cafe roster: start, restart and stop member processes so the running
   team matches the file (members you stopped stay stopped)". `--dry-run` asks the daemon for the plan
-  (`POST /api/baristas` sync with `dryRun: true`): `would stop`, `would restart (settings changed)`,
-  `would start`, `stays stopped (you stopped it)`, `cannot start: <reason>` (path/overlap preflight);
-  nothing is written or started, no publish. The access notice lists only members that will run.
-- **Drift (#307)**: `gitTree` (and any other field computed from disk at parse time) is removed from both
-  sides before comparing. If the specs still differ but no field is named, the drift lists "other
-  settings" rather than nothing; `rosterDriftSummary` never yields "()".
-- **`cafe doctor` identity (#302)**: uses the same discovery as `team status` (nearest `.cafe`, copy →
-  synced root with the note, `next:` naming the root).
+  (`POST /api/baristas` sync with `dryRun: true`): would stop / would restart (settings changed) / would
+  start / stays stopped (you stopped it) / cannot start: <reason>; **no side effect on either side**
+  (no quarantine, no safety stop, no publish, no legacy retry; an old daemon's refusal is printed).
+  The access notice lists only members that will run.
+- **Drift (#307, implemented)**: fields computed from disk are compared on neither side; if the specs
+  still differ with no named field, the drift says "other settings changed in the file".
+- **`cafe doctor` identity (#302, implemented)**: the same discovery as `team status` (copy → root with
+  a note, `next:` naming the root). `team roster` checks use `ok` for a matching roster with stopped
+  members (never a warn).
 
 ## 3. Not changed
 
 - v4-31 D1/D3/D4 and the r57 owner decisions (start refuses in drift; unreadable running roster shown;
   worktree copies refuse for sync/start/stop; zh field names).
-- Interrupted-sync `intent`/`pendingSpec` recovery and relocation.
+- Interrupted-sync `intent`/`pendingSpec` recovery and relocation machinery, except that
+  `completeTeamRelocation` moves the whole state (`stopped`, `held`, `spec`, `members`) to `toPath`.
 - Safety revocations in sync (path, access narrowing) and write-scope reservations.
 - Plain Baristas in `baristas.json`.
 
 ## 4. Tests
 
-- Supervisor: #311 sequence (sync without w2 → sync with w2 → w2 started); person stop → omit → re-add →
-  still stopped; new member started by sync; first sync starts all; start of named members on a fresh
-  roster stops nothing and leaves the others `stopped`; `team start` clears `stopped`; safety stop holds
-  across restore until a good sync; migration of an old state (wanted false → stopped; restartWanted
-  true → not stopped).
-- Restore: desired only; held-by-terminal skipped; record of a removed/purged team dropped with a log.
-- Remove: stops a worker that has not registered yet (ledger r83 probe shape); refuses only for online
-  TUI members; deletes the sync records; prune deletes leftover records.
-- Prune open-Thread check beyond 200 Threads (natural follow-up flow, no SQLite edits).
-- Stop by name: unknown member → exit 1; team name with no roster in cwd → stops the team; daemon 404.
-- Takeover: TUI for a headless member stops the worker, ends its acked Order unavailable/started, then
-  registers; worker comes back after the TUI disconnects; TUI in the wrong dir is refused as today; a
-  `mode: tui` member never gets a worker.
-- Sync `--dry-run` lists stop/restart/start/stays-stopped and changes nothing.
-- Drift: gitTree-only difference → matches; unnamed difference → "other settings".
-- Doctor in a worktree copy uses the root.
+- Migration: an unstarted member and a `restartWanted` member start nothing.
+- Sync: a member added to the file starts on the sync that adds it; person stop → omit → re-add → still
+  stopped; first sync starts all; sync after a safety revocation (preflight failed) restarts nothing
+  until a good sync; `notStarted` for a blocked member.
+- Restore: desired only; a record of a removed/purged team dropped, with its `baristas.json` entries and
+  a `team-sync.dropped.json` line; `held` survives a restart; a terminal-held member is not started.
+- Remove: stops a worker that has not registered yet; refuses only for online TUI members; deletes the
+  records; prune deletes leftovers; concurrent with a sync (serialized, no revival).
+- Prune open-Thread check beyond the newest 200 (implemented test).
+- Stop by name: unknown member → exit 1 (nothing stopped); team name with no roster in cwd → stops the
+  team; several channels → refused; no roster/names → error; daemon 404.
+- Takeover: TUI for a headless member claims, ends its acked Order unavailable/started, waits for the
+  group, then registers; a sync during the handover starts nothing; the worker returns after the
+  disconnect window; a reconnect inside the window starts no worker and keeps the terminal; takeover of
+  an Order from another Host; acked-but-queued Order is not replayed after backfill; takeover right after
+  the upgrade without a re-sync; codex and claude terminals wait in `CafeClient.connect`; a TUI in the
+  wrong dir is refused as today; a `mode: tui` member never gets a worker; a worker with
+  `CAFE_HEADLESS=1` cannot take over.
+- `team start` with every selected name clears `stopped` for online members too.
+- Sync `--dry-run` on a valid and on an invalid file: lists the plan, changes nothing.
+- Relocate keeps `stopped`; a path revoke is not "stopped by you".
+- Doctor: matching roster with a stopped member is `ok` and names it; worktree copy uses the root.
 - Regressions: v4-31 suites, team-sync-recovery, team-relocate, #184, #288, #282, plain Barista restore.
+
+## 5. Implemented on this branch already (verify against this spec)
+
+- #317: `Store.hasOpenThreadIn(channel)` (indexed existence query) is what `pruneTeams` asks.
+- #307: `team-drift.ts` compares `comparable()` specs (no `gitTree`, members by name) and adds an
+  "other settings" line instead of an empty difference; `tests/v4-31-running-roster.test.ts`.
+- #302 (doctor): the identity check redirects a worktree copy to the synced root and names the root in
+  `next:`; `tests/v4-31-cli.test.ts` "worktree".
