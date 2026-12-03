@@ -220,9 +220,87 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **An open front-door Order says "no sub-tasks so far" (round 57).** `delegationTarget: "self"` is only "finished it alone" once the Thread is done/failed/cancelled (CLI `delegationLine`, Web `delegatedNoneYet`).
 - **omp still has no dialog signal (round 57, re-checked).** omp 19.4 tracks dialogs internally (`AgentSession.waitForUser`) but exposes no extension event; wrapping its UI context from an extension only sees our own calls. Keep the gap until omp exposes an event; do not infer dialogs from tool names.
 
+- **Round 58, v4-32.** The daemon restores headless members from the applied roster in `team-sync.json`.
+  A good `team sync` starts additions and removes safety holds. Only a person's explicit `team stop`
+  persists a voluntary stop, even through a temporary omission. A stop after a safety check remains
+  held until a good sync. Migration preserves old false, never-started and interrupted-sync intent.
+  `/api/team-rosters` reports `desired`, `stopped`, `held` and `run` for local consumers. `team sync
+  --dry-run` uses the daemon's change planner and skips mutation, publication, safety-stop and any
+  legacy retry. Daemon-managed launch identities use the applied spec, including after a disk change.
+- **A terminal takes precedence over its managed background member (round 58).** The validated local
+  terminal claims the member, and Cafe ends outstanding delivered Orders and waits for the old process
+  group to exit. For takeover and removal, `started: true` on an acknowledged Order is a conservative
+  signal to check for changes before retrying. Both live and reconnecting terminals suppress background
+  starts. After the terminal's 15-second reconnect window, enabled members return in the background.
+  A member declared `mode: tui` never gets a background replacement. An online terminal blocks team
+  removal; Cafe stops its own background workers and retires local saved state. Prune checks every open
+  Thread in the channel, and retirement archives prior sync state before it can be forgotten.
+- **Runtime dialogs (round 58).** A headless supervisor steer never counts as human takeover. The
+  headless RPC handler responds to blocking UI requests, including omp `form`. The owner approved
+  omp's built-in `ask` as the sole tool-based waiting signal in a terminal. Pi custom dialog events
+  may use the currently executing tool for an absent title. Other tool names are not dialog signals.
+- **Round 58 late reports and extensions.** Members should deliver an actual result or state that the
+  run has no result yet. Explicit late reports use both original IDs. Cafe does not infer pending work
+  from reply text. The Pi/OMP entry is `packages/pi-extension/src/cafe.ts`. Pi install status and
+  uninstall account for both settings arrays; `cafe extension install --agent pi --dry-run` previews
+  migration of the legacy `src/index.ts` entry.
+
 ## 5. Waiting on the user (start the next session here)
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
+
+### 2026-12-03 — Dogfooding round 58: team lifecycle, Order correctness, Web and extension setup
+
+- **Resume here.** The round was integrated into local `main` without conflicts. Use `git status -sb`
+  and `git log --oneline origin/main..main` to see whether any local commits still need pushing.
+  [v4-32 lifecycle spec](../specs/v4-32-team-lifecycle.md) rev.3 incorporates independent spec and code
+  review. [Implementation plan](../specs/v4-32-plan.md) has the main stages. The external ledger is read-only.
+- **Owner decisions implemented.** Sync starts eligible new and reintroduced headless members; preserve
+  voluntary stops and migrate existing stopped members conservatively. A terminal immediately takes over
+  its managed background member and hands it back after disconnect; a TUI-only roster member never gets
+  a background substitute. Remove stops background members and requires people to close open terminals.
+  omp's built-in `ask` is the only tool-name exception. Late reports use exact IDs and a playbook rule.
+- **Verification.** Typecheck (root and Web), Web build, rules routing 67/67, isolated release gate with
+  real Pi and OMP probes that submit no model requests. Initial full suite had one old-daemon CLI stop
+  compatibility regression (fixed and rerun) and three timeouts (all passed separately). A later
+  full run overlapped edits and other activity and had eight failures. All seven affected files passed
+  together on fixed `main` (81/81), including both known `team-sessions` load-sensitive cases. No
+  thresholds were edited. The v4-32 tests also verify removal before a worker registers, handover with
+  an acknowledged Order, migration, restart and dry run without process changes.
+- **Live check.** Rebuilt Web and restarted the Root from the source entry on `main`; `team start`,
+  `team status`, and `doctor` checked. Teamlab 4/4 online and the file matches. The one doctor warning
+  is the personal Pi settings file still pointing to the old extension entry. An isolated migration
+  fixture and the real settings dry run passed. Applying that change requires approval to overwrite
+  personal settings. An initial orch launch under load failed the Pi version probe, then a named start
+  recovered it. After the final restart it registered normally. The current HTML serves the new Web build.
+- **Pending hands-on checks.** Paid or model-backed live checks still need individual authorization.
+  Probe #289 watch semantics and #300 middle-of-reply attribution together when practical, and check
+  #293/#303/#304 on real runtime turns. Confirm #313 host panel names and the OMP disable key in an
+  isolated profile. Test takeover and reconnect with real terminals and remote-origin work; the
+  deterministic test covers a local acknowledged Order and the automatic handback.
+- **Ledger retest recommendations (copyable, read-only ledger):**
+  - #289 → keep open for a live watch run. Check that a snapshot does not claim continued observation and the final report cites the observed failure.
+  - #293 → retest Pi and OMP separately. Pi custom events can now name a single active tool; omp built-in ask displays waiting and clears it on exit. Recheck cancel and next Order in each host.
+  - #298 → suggest closing after confirming restart from the applied roster; replace the old `baristas.json` assertion with `team-sync.json` desired state plus online members. #305 tracks old removed records separately.
+  - #300 → require the middle omitted notice and a full Thread read; finish the controlled observer run with the fact in the middle of the reply.
+  - #301 → user retest passed in r57; suggest closing. Compare disk changes to the running roster and confirm restart keeps the applied roster.
+  - #302 → retest `doctor` from a worktree with its own copy. It should name the root and give a runnable command for it.
+  - #303 → retest a headless dialog steer followed by an answer, including an explicit final reply. A real TUI takeover still freezes the old turn.
+  - #304 → retest an explicit report back to its original closed Order, then a cancelled Order refusal. Replace the prose-classification criterion with the playbook rule and exact-ID late report.
+  - #305 → retest a legacy purged team with its old directory still present; restart must neither launch it nor diagnose it as running. The old state is archived.
+  - #306 → retest whole-team stop by name from outside the roster and an unknown member from inside it. Remove now stops managed workers and asks people to close open terminals.
+  - #307 → retest a disk-derived `gitTree` change alone; actionable differences still display.
+  - #308 → browser checked 23 channels on desktop/mobile. Suggest closing after tester confirms the clicked row owns the visible confirmation.
+  - #309 → browser checked direct drawer open, refresh/back/forward/close and channel-prefixed URLs. Suggest closing after tester retest.
+  - #310 → browser checked 13 Settings entries and ordering, desktop/wide/mobile widths, and copyable commands. Retest Settings writes with an approved fixture as needed.
+  - #311 → retest both re-addition paths: automatically start a member removed by sync, preserve the stop of a member previously stopped by the person.
+  - #312 → browser verified Test connection only appears for other machines. Suggest closing after tester retest.
+  - #313 → confirm the visible Pi and OMP extension name and OMP disable-key isolation. Old Pi source paths have an explicit install migration; verify the real panel after approval.
+  - #314 → retest extension-only, package-only and mixed Pi settings in a disposable home; uninstall should remove only Cafe's entries. Isolation checks passed.
+  - #315 → retest remove during worker startup and with an open TUI; pending process groups keep the removal fence. Isolation checks passed.
+  - #316 → retest omp `form` cancellation in a live isolated runtime extension session. Deterministic RPC cancellation check passed.
+  - #317 → retest a 201st old, open Thread. The store's existence check protects it; tests passed.
+  - #318 → retest valid and invalid previews, then compare stop/restart/start with execution. Preview leaves workers and saved state alone; tests passed.
 
 ### 2026-12-03 — Dogfooding round 57: the running team changes only on `cafe team sync` (v4-31: #298/#301/#302), #300, live v4-29 TUI + #289 checks
 
