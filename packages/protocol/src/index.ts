@@ -413,6 +413,8 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
           "- If your roster description asks you to record something, you cannot write files: send the orchestrator the exact entry to record.",
         ]),
       readOnly ? "- Base a conclusion on what you actually read; one sample is not a pattern." : "- Base a conclusion on what you actually ran or read; one sample is not a pattern.",
+      // #300 (r57): the self-correction of a 2017-char reply sat in the part the preview leaves out.
+      "- Before you say a member did or did not do something, read that Thread in full with cafe_result({ threadId }): a digest shows only the start and end of a long reply.",
     );
   } else {
     lines.push(

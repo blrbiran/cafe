@@ -16,6 +16,18 @@ const play = (self: any, extra: { runtime?: string; roster?: any[] } = {}) =>
   renderTeamPlaybook({ team: "lab", channel: "lab", self, orchestrator: "orch", roster: extra.roster ?? roster, ...(extra.runtime ? { runtime: extra.runtime } : {}) });
 
 describe("playbooks (v4-26)", () => {
+  // #300 (r57): a digest shows a long reply's start and end only; a claim about what a member did
+  // must come from that Thread's whole text, not the preview.
+  it("an observer reads the whole Thread before saying what a member did or did not do", () => {
+    for (const access of ["read-only", "write"] as const) {
+      const text = renderTeamPlaybook({ team: "lab", channel: "lab", self: { ...roster.find((m) => m.name === "mon")!, access }, orchestrator: "orch", roster });
+      expect(text).toMatch(/Before you say a member did or did not do something, read that Thread in full with cafe_result\(\{ threadId \}\)/);
+      expect(text).toMatch(/digest shows only the start and end of a long reply/);
+    }
+    const member = renderTeamPlaybook({ team: "lab", channel: "lab", self: roster.find((m) => m.name === "dev")!, orchestrator: "orch", roster });
+    expect(member).not.toMatch(/read that Thread in full/);
+  });
+
   it("an observer says what a watch is and what span its answer covers", () => {
     const text = play(roster[2]);
     expect(text).toMatch(/When asked to watch: .*digests.*Do not promise continuous watching/);
