@@ -1,0 +1,21 @@
+# Recover an interrupted Order cancellation
+
+Round 63, standalone prerequisite investigation for #304. Cancellation of an ordinary Order is recorded in two append operations: `order.cancelled`, then `order.closed` with status `cancelled`. In an isolated Root, interrupting immediately after the first append left the same Order `working` after restart. Interrupting immediately after the second append showed `cancelled` after a graceful test shutdown, which can flush the index; the regression must restart with a stale persisted index instead. This is the owner daemon's recovery, not the #293 terminal-recovery receipt.
+
+## Approaches
+
+- Treat a recorded cancellation as intent only and resume the Order. This can keep a cancelled task working or allow a fresh delivery even though the record already says it was cancelled.
+- Add a transaction or event type for cancellation. A new write protocol is unnecessary for the two existing records and would not repair earlier interrupted writes.
+- **Use the existing journal at recovery.** The successfully appended cancellation is the owner's committed decision. Finish or repair its ordinary closure before recovering any timers or assignment for that Order. The guarantee covers daemon-process interruption with complete journal records; it does not add a machine/power-loss durability guarantee.
+
+## Recovery contract
+
+- Repair interrupted owner cancellations before opening the daemon's listeners, after establishing its Host identity. For an indexed nonterminal Thread, require the exact indexed Order's matching local creation (including replacement creation), an owner-authored `order.cancelled`, and no later replacement of that Order. If an exact owner close is already recorded, use its original status and time to repair the stale index; do not emit another close. Otherwise append one normal `order.closed {status: "cancelled"}` through the event writer. Do not construct open tracking, rearm any timer or dispatch that assignment. Leave normal assignment recovery in its existing startup phase.
+- The repair must persist and remain idempotent on repeated restart. If the repair throws, startup fails before serving traffic instead of leaving the exact Order eligible. Preserve the close/status contract used by the requester and the durable queue's already-closed handling. Recovery does not assert that a remote worker stopped, that a dialog was dismissed, or that a child-cancellation cascade or local child note completed. Keep cross-Host replay, cascade recovery and repairs to unrelated terminal journal windows out of this slice.
+- No new wire shape, timer, paid call, backend, or UI. Normal cancellation, follow-up/replacement, and ordinary open Orders remain unchanged.
+
+## Checks
+
+Inject interruption immediately after the actual cancellation append and after the cancelled close append, before its projection. Restart against the same isolated home. A requester must see `cancelled` with one cancellation and one terminal event, the exact IDs, no recovered open tracking, and no redispatch on registration. Verify the existing close event ID/time is preserved and another restart leaves the journal unchanged. Include a normal recovery or newer-Order control, and exercise the existing cancellation/follow-up/assignment regressions.
+
+The two committed interruption cases preserve the real append and restore the pre-cancel index in the scratch database to exclude the effect of graceful shutdown. They assert the resumed worker removes the old durable intake entry without handing it to the runtime. A third input has an inconsistent close from another Host in the scratch journal: the event writer's general close guard must not silently leave it available for work; if the repair cannot persist the authoritative close, startup reports the failure before listening. In a separate installed-Node control, the child daemon process was killed with `SIGKILL` immediately after each successful append. Both images had a `working` SQLite row before restart; both reopened as `cancelled` with one close and zero open Orders recovered. The second retained its original close envelope. The control is local at `output/cafe-r63-cancel-crash.PM5Jvc/check.mjs`; this verifies process death, not power-loss durability.

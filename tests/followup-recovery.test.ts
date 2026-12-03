@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { stringify } from "yaml";
 import { CafeClient, keepAlive } from "@cafe/protocol/client";
+import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
 import type { Order, ThreadMeta } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
 import { runDaemon } from "@cafe/daemon";
@@ -304,6 +305,99 @@ describe("restart & reconnect", () => {
     cleanup.push(restored.stop);
     await waitFor(() => restored.daemon.thread(previous.threadId)?.meta.status === "done");
     expect(received).toBe(committed?.orderId);
+  });
+
+  it.each([
+    { boundary: "order.cancelled", wrongHostClose: false },
+    { boundary: "order.closed", wrongHostClose: false },
+    { boundary: "order.cancelled", wrongHostClose: true },
+  ] as const)("recovers interrupted cancellation after $boundary (conflicting journal close: $wrongHostClose)", async ({ boundary, wrongHostClose }) => {
+    const home = mkdtempSync(join(tmpdir(), "cafe-cancel-recovery-"));
+    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const opts = { home, mode: "root" as const, timing: { ...FAST, ackTimeoutMs: 15_000, heartbeatIntervalMs: 10_000 } };
+    const first = await startDaemon("cancel-recovery", opts);
+    cleanup.push(first.stop);
+    const owner = "a".repeat(64);
+    const resumeFile = join(home, "worker-identity.json");
+    const resume = managedAgentResumeStore(resumeFile)!;
+    const worker = new CafeClient({ daemon: first.addr, resumeStore: resume });
+    cleanup.push(() => worker.close());
+    worker.onOrder((h) => { void h.ack().catch(() => {}); }); // Leave an ack-only row in the durable intake.
+    const record = await worker.connect(identity("worker"));
+    const cancelled = await first.daemon.createOrder({ kind: "order", body: "do not rerun", to: "worker" }, undefined, owner);
+    await waitFor(() => first.daemon.thread(cancelled.threadId)?.meta.status === "working");
+    const open = structuredClone(first.daemon.thread(cancelled.threadId)!.meta);
+    const append = first.daemon.store.appendEvent.bind(first.daemon.store);
+    let recorded: ThreadEnvelope | undefined;
+    const fault = vi.spyOn(first.daemon.store, "appendEvent").mockImplementation((file, env) => {
+      const bytes = append(file, env);
+      if (env.event.type === boundary) {
+        recorded = env;
+        throw new Error(`interrupted after ${boundary}`);
+      }
+      return bytes;
+    });
+    try {
+      await expect(first.daemon.cancel(cancelled.threadId, cancelled.orderId, { ownerKey: owner }))
+        .rejects.toThrow(`interrupted after ${boundary}`);
+    } finally {
+      fault.mockRestore();
+    }
+    expect(recorded).toBeDefined();
+    await first.stop();
+
+    // Model process death before the SQLite update: normal teardown flushes dirty in-memory rows.
+    // Keep the real bytes appended by cancel(), but replace the test DB row with its pre-cancel snapshot.
+    const crashed = new Store(home);
+    try {
+      crashed.putThread(open);
+      if (wrongHostClose) {
+        crashed.appendEvent(open.file, { ...recorded!, eventId: "foreign-close-fixture", host: "foreign-host", event: { type: "order.closed", status: "done" } });
+      }
+    } finally {
+      crashed.close();
+    }
+    expect(resume.queue!.list().map(({ order }) => order.orderId)).toEqual([cancelled.orderId]);
+
+    if (wrongHostClose) {
+      const startup = startDaemon("cancel-recovery", opts).then(async (unexpected) => {
+        await unexpected.stop();
+        throw new Error("the daemon started with an unrepairable cancellation");
+      });
+      await expect(startup).rejects.toThrow(/could not repair interrupted cancellation/);
+      return;
+    }
+    const restored = await startDaemon("cancel-recovery", opts);
+    cleanup.push(restored.stop);
+    const view = restored.daemon.thread(cancelled.threadId)!;
+    expect(view.meta.status).toBe("cancelled");
+    expect(restored.daemon.recoveredOpenOrders).toBe(0);
+    expect(view.events.filter(({ event }) => event.type === "order.cancelled")).toHaveLength(1);
+    const closes = view.events.filter(({ event }) => event.type === "order.closed");
+    expect(closes).toMatchObject([{ threadId: cancelled.threadId, orderId: cancelled.orderId, event: { status: "cancelled" } }]);
+    if (boundary === "order.closed") expect(closes[0]).toEqual(recorded);
+    expect(restored.daemon.store.getThread(cancelled.threadId)?.closedAt).toBe(closes[0]!.at);
+
+    const resumed = new CafeClient({ daemon: restored.addr, resumeStore: resume });
+    cleanup.push(() => resumed.close());
+    const delivered: string[] = [];
+    resumed.onOrder((h) => {
+      delivered.push(h.order.orderId);
+      if (h.order.orderId !== cancelled.orderId) {
+        void h.ack().then(() => { h.markDispatched?.(); return h.reply("next succeeded"); }).catch(() => {});
+      }
+    });
+    expect((await resumed.connect(identity("worker")))?.agentId).toBe(record?.agentId);
+    await waitFor(() => resume.queue!.list().length === 0);
+    const next = await restored.daemon.createOrder({ kind: "order", body: "next", to: "worker" }, undefined, owner);
+    await waitFor(() => restored.daemon.thread(next.threadId)?.meta.status === "done");
+    expect(delivered).toEqual([next.orderId]);
+    await restored.stop();
+    const again = await startDaemon("cancel-recovery", opts);
+    cleanup.push(again.stop);
+    const reread = again.daemon.thread(cancelled.threadId)!;
+    expect(reread.meta.closedAt).toBe(closes[0]!.at);
+    expect(reread.events).toEqual(view.events);
   });
 
   it("recovers an open Order older than the first 1,000 Threads", async () => {

@@ -6677,6 +6677,43 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   // Recovery after a restart
   // -------------------------------------------------------------------------
 
+  /** Repair committed local cancellations before any client can reconnect or create a new turn. */
+  repairInterruptedCancellations(): void {
+    let cursor: { createdAt: number; threadId: string } | undefined;
+    while (true) {
+      const page = this.store.openThreadsPage(1000, cursor);
+      if (!page.length) return;
+      for (const meta of page) {
+        const { threadId, orderId } = meta;
+        const events = this.store.readOrderEvents(meta.file, orderId).filter((env) =>
+          env.threadId === threadId && env.host === this.host && (env.eventHostId === undefined || env.eventHostId === this.hostId));
+        // The normal recovery path owns a committed replacement of this indexed Order.
+        if (events.some(({ event }) => event.type === "order.replaced" && event.previousOrderId === orderId)) continue;
+        if (!events.some((env) => env.orderId === orderId && env.event.type === "order.cancelled")) continue;
+        const created = events.find((env) => env.orderId === orderId &&
+          (env.event.type === "order.created" || env.event.type === "order.replaced"))?.event;
+        if (created?.type !== "order.created" && created?.type !== "order.replaced") continue;
+        const order = created.order;
+        if (order.threadId !== threadId || order.orderId !== orderId || order.from.host !== this.host) continue;
+        const close = events.findLast((env) => env.orderId === orderId && env.event.type === "order.closed");
+        if (close) {
+          const repaired = this.updateMeta(close);
+          if (repaired) this.writeMeta(repaired);
+        } else {
+          this.emitEvent(order, { type: "order.closed", status: "cancelled" });
+          // The general writer can skip a close when the journal already has one. A conflicting
+          // record is not owner evidence and must not let this Order re-enter delivery tracking.
+          const persisted = this.store.getThread(threadId);
+          if (persisted?.orderId !== orderId || persisted.status !== "cancelled") {
+            throw new Error(`could not repair interrupted cancellation for Order ${orderId}: the exact cancelled close was not persisted`);
+          }
+        }
+      }
+      const last = page.at(-1)!;
+      cursor = { createdAt: last.createdAt, threadId: last.threadId };
+    }
+  }
+
   /**
    * Re-arm delivery tracking for Orders that originated here and were still open
    * when the Daemon stopped. Baristas resume their agentId on reconnect, so acks,
