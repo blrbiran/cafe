@@ -2857,7 +2857,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // #195: remove the rosterOwner pins for this team's directories, so remove-then-rebuild in the
     // same directory is possible instead of being refused forever by a stale pin.
     this.releaseTeamPins(teamName, host, channel);
+    // v4-31: restarts restore the last sync; a removed team's members must not be wanted any more.
+    if (host === this.host) this.supervisor?.unwantTeam(teamName, channel);
     return removed;
+  }
+
+  /** v4-31: whether this Host's roster of that team and channel was removed (tombstoned). */
+  teamRemoved(team: string, channel: string): boolean {
+    return this.teamRecords.get(rosterKey({ host: this.host, team, channel }))?.removed === true;
   }
 
   /**

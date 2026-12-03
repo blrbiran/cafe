@@ -246,6 +246,8 @@ interface TeamSyncResult {
   stopped: string[];
   started: string[];
   pending: string[];
+  /** v4-31: wanted members this sync tried to start and could not. */
+  notStarted?: Array<{ member: string; reason: string }>;
 }
 
 export interface TeamRelocation {
@@ -582,11 +584,21 @@ export class Supervisor {
   }
 
   /** Reap worker groups left by a previous daemon, then start the persisted Baristas. */
-  async restore(validateRoster?: (rosterDir: string, team: TeamSpec) => void): Promise<{ reaped: number; skipped: string[] }> {
-    const result = await this.reapStale();
+  /**
+   * `validateRoster` is the strict check for an interrupted sync (the file must still say what was being
+   * applied). v4-31: `validateRestore` checks an ordinary synced roster against its synced spec and
+   * returns a note to log (the file differs); it throws only to refuse the restore (owner, removed).
+   */
+  async restore(
+    validateRoster?: (rosterDir: string, team: TeamSpec) => void,
+    validateRestore?: (rosterDir: string, team: TeamSpec) => string | undefined,
+  ): Promise<{ reaped: number; skipped: string[]; notes: string[] }> {
+    const result = { ...(await this.reapStale()), notes: [] as string[] };
     const states = this.syncStates();
+    const handled = new Set<string>();
     for (const [dir, state] of Object.entries(states)) {
       if (!state.intent || this.isRelocatedRoot(dir)) continue;
+      handled.add(dir);
       const remaining = state.intent.affectedGroups.filter((group) => probeGroup(group.pid) !== "gone");
       if (remaining.length) continue;
       const pendingSpec = state.pendingSpec;
@@ -649,27 +661,8 @@ export class Supervisor {
         const fenced = new Set(Object.values(savedStates).filter((state) => state.intent).map((state) => state.rosterDir));
         for (const spec of JSON.parse(readFileSync(this.file, "utf8")) as BaristaSpec[]) {
           if (spec.team && fenced.has(spec.team.rosterDir)) continue;
-          if (spec.team && savedStates[spec.team.rosterDir]) {
-            const state = savedStates[spec.team.rosterDir]!;
-            try { validateRoster?.(spec.team.rosterDir, state.spec); }
-            catch (error) {
-              result.skipped.push(`${spec.team.rosterDir}: ${String((error as Error).message)}`);
-              continue;
-            }
-            const wanted = state.spec.members.filter((member) => state.members[member.name]?.wanted);
-            if (!wanted.length) continue;
-            spec.team.spec = { ...state.spec, members: wanted };
-            spec.team.roster = state.spec.members;
-            // v4-24 (review): the scope file exists after the first migration, so nothing else would
-            // reserve a member that now writes by default; reserve before it starts.
-            if (!this.isRelocatedRoot(resolve(spec.team.rosterDir))) {
-              try { this.commitRosterWriteScopes(spec.team.rosterDir, state.spec); }
-              catch (error) {
-                result.skipped.push(`${spec.team.rosterDir}: ${String((error as Error).message)}`);
-                continue;
-              }
-            }
-          }
+          // v4-31: a synced roster is restored from team-sync.json below, whatever this file says (#298).
+          if (spec.team && savedStates[spec.team.rosterDir]) continue;
           if (spec.team && this.isRelocatedRoot(resolve(spec.team.rosterDir))) continue;
           try {
             this.start(spec, false);
@@ -682,7 +675,62 @@ export class Supervisor {
         // corrupt file: ignore
       }
     }
+    // v4-31 (#298): the running team is the last sync. Restore every synced roster's wanted members
+    // from team-sync.json; a file that differs is logged, not a reason to drop the team.
+    const synced = this.syncStates();
+    for (const [dir, state] of Object.entries(synced)) {
+      if (handled.has(dir) || state.intent || this.isRelocatedRoot(dir)) continue;
+      const wanted = state.spec.members.filter((member) => member.mode !== "tui" && state.members[member.name]?.wanted);
+      if (!wanted.length) continue;
+      if (!existsSync(dir)) {
+        result.skipped.push(`${dir}: team directory no longer exists`);
+        continue;
+      }
+      try {
+        const note = validateRestore?.(dir, state.spec);
+        if (note) result.notes.push(note);
+      } catch (error) {
+        result.skipped.push(`${dir}: ${String((error as Error).message)}`);
+        continue;
+      }
+      try {
+        this.commitRosterWriteScopes(dir, state.spec);
+        this.startTeam(dir, { ...state.spec, members: wanted }, false, state.spec.members);
+      } catch (error) {
+        result.skipped.push(`${dir}: ${String((error as Error).message)}`);
+      }
+    }
     return result;
+  }
+
+  /** v4-31: this Host's synced rosters (the running team), for drift reports and discovery. */
+  syncedRosters(): Array<{ rosterDir: string; spec: TeamSpec; wanted: string[] }> {
+    let states: Record<string, TeamSyncState>;
+    try { states = this.syncStates(); } catch { return []; }
+    return Object.entries(states)
+      .filter(([dir]) => !this.isRelocatedRoot(dir))
+      .map(([dir, state]) => ({ rosterDir: dir, spec: state.spec, wanted: Object.entries(state.members).filter(([, m]) => m.wanted).map(([name]) => name) }));
+  }
+
+  /** v4-31: the synced spec of one roster directory (realpath), if any. */
+  syncedSpec(rosterDir: string): TeamSpec | undefined {
+    try { return this.syncStates()[canonicalPathOrMissing(resolve(rosterDir))]?.spec; } catch { return undefined; }
+  }
+
+  /** v4-31: a removed team must not come back on restart: no member of its synced rosters is wanted. */
+  unwantTeam(team: string, channel?: string): number {
+    const states = this.syncStates();
+    let changed = 0;
+    for (const state of Object.values(states)) {
+      if (state.spec.name !== team || (channel !== undefined && state.spec.channel !== channel)) continue;
+      for (const member of Object.values(state.members)) {
+        if (member.wanted || member.restartWanted) changed++;
+        member.wanted = false;
+        member.restartWanted = false;
+      }
+    }
+    if (changed) this.writeSyncStates(states);
+    return changed;
   }
 
   private readonly retiringWriters = new Map<number, RuntimeEntry & { writeScope: WriteScope }>();
@@ -1183,6 +1231,22 @@ export class Supervisor {
     const wantedNow = this.syncStates()[dir]?.members ?? members;
     const restart = team.members.filter((member) => changedWanted.has(member.name) && wantedNow[member.name]?.wanted && members[member.name]?.wanted);
     if (restart.length) this.startTeam(dir, { ...team, members: restart }, false, team.members);
+    // v4-31 (#298): a wanted headless member with no worker (a restart that skipped it, a crash) is
+    // started too, one by one, so one that cannot start never fails a committed sync. New members
+    // and members a person stopped are not wanted and stay stopped.
+    const started: string[] = [];
+    const notStarted: Array<{ member: string; reason: string }> = [];
+    for (const member of team.members) {
+      if (member.mode === "tui" || blocked.has(member.name) || restart.some((r) => r.name === member.name)) continue;
+      if (!wantedNow[member.name]?.wanted || !members[member.name]?.wanted) continue;
+      if (this.workers.some((worker) => worker.rosterDir === dir && worker.member === member.name)) continue;
+      try {
+        this.startTeam(dir, { ...team, members: [member] }, false, team.members);
+        started.push(member.name);
+      } catch (error) {
+        notStarted.push({ member: member.name, reason: (error as Error).message });
+      }
+    }
     this.save();
     const committedStates = this.syncStates();
     const committedState = committedStates[dir]!;
@@ -1190,8 +1254,8 @@ export class Supervisor {
     committedState.pendingSpec = undefined;
     committedStates[dir] = committedState;
     this.writeSyncStates(committedStates);
-    const started = restart.map((member) => member.name);
-    return { committedHash, restarted: started, stopped: [...stopped], started: [], pending: [] };
+    const restarted = restart.map((member) => member.name);
+    return { committedHash, restarted, stopped: [...stopped], started, pending: [], ...(notStarted.length ? { notStarted } : {}) };
   }
 
   async stopUnsafeTeamWorkers(rosterDir: string, team?: TeamSpec): Promise<{ stopped: string[]; pending: string[] }> {
