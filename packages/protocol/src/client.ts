@@ -92,8 +92,11 @@ export interface OrderHandle {
   markDispatched?(): void;
   heartbeat(note?: string): Promise<void>;
   reply(text: string, final?: boolean, attachments?: Attachment[]): Promise<void>;
-  /** `unavailable`: declined for an operational reason (timeout, shutdown, crash), not because the topic is not ours. */
-  decline(reason: string, opts?: { unavailable?: boolean }): Promise<void>;
+  /**
+   * `unavailable`: declined for an operational reason (timeout, shutdown, crash), not because the topic is not ours.
+   * `started` (v4-30, with `unavailable` only): whether the work began. Set it only when the decliner knows.
+   */
+  decline(reason: string, opts?: { unavailable?: boolean; started?: boolean }): Promise<void>;
 }
 
 type Listener<T> = (x: T) => void;
@@ -644,7 +647,7 @@ export class CafeClient {
       },
       heartbeat: (note) => this.req(Methods.orderHeartbeat, { ...base, note }),
       reply: (text, final = true, attachments) => this.req(Methods.orderReply, { ...base, text, final, ...(attachments?.length ? { attachments } : {}) }),
-      decline: (reason, opts) => this.req(Methods.orderDecline, { ...base, reason, ...(opts?.unavailable ? { unavailable: true } : {}) }),
+      decline: (reason, opts) => this.req(Methods.orderDecline, { ...base, reason, ...(opts?.unavailable ? { unavailable: true, ...(typeof opts.started === "boolean" ? { started: opts.started } : {}) } : {}) }),
     };
   }
 
@@ -773,7 +776,7 @@ export class CafeClient {
     threadId: string; orderId: string; status: string;
     replies: Array<{ agentId: string; address?: string; text: string; at: number }>;
     reports: Array<{ agentId: string; text: string }>;
-    declines: Array<{ agentId: string; address?: string; reason: string }>;
+    declines: Array<{ agentId: string; address?: string; reason: string; unavailable?: boolean; started?: boolean }>;
   }> {
     if (!this.peer) throw new Error("not connected to cafe daemon");
     return this.peer.request("order/result", { threadId, orderId });
@@ -785,7 +788,7 @@ export class CafeClient {
     body: string; bodyLength?: number; attachments: Array<{ name: string; size: number }>;
     replies: Array<{ agentId: string; address?: string; text: string; at: number; source?: string }>;
     reports: Array<{ agentId: string; text: string }>;
-    declines: Array<{ agentId: string; address?: string; reason: string }>;
+    declines: Array<{ agentId: string; address?: string; reason: string; unavailable?: boolean; started?: boolean }>;
   }> {
     if (!this.peer) throw new Error("not connected to cafe daemon");
     return this.peer.request("observer/read", { threadId, ...(orderId ? { orderId } : {}) });

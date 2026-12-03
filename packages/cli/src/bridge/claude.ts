@@ -34,6 +34,8 @@ export function claudeArgs(o: { access: Access; model?: string; resume?: string;
 }
 
 interface RunOutcome {
+  /** v4-30: the claude process was spawned (an `error` before `spawn` means nothing ran). */
+  spawned: boolean;
   code: number | null;
   stdout: string;
   stderr: string;
@@ -77,7 +79,7 @@ export class ClaudeEngine implements Engine {
   }
 
   private result(out: RunOutcome, sessionId: string): TurnResult {
-    if (out.aborted) return { status: "interrupted", text: "", sessionId };
+    if (out.aborted) return { status: "interrupted", text: "", sessionId, started: out.spawned };
     let parsed: { result?: string; is_error?: boolean; session_id?: string; subtype?: string } | undefined;
     const last = out.stdout.trim().split("\n").filter(Boolean).at(-1);
     try {
@@ -88,9 +90,9 @@ export class ClaudeEngine implements Engine {
     const sid = parsed?.session_id ?? sessionId;
     if (out.code !== 0 || !parsed || parsed.is_error) {
       const why = parsed?.result ?? (out.stderr.trim() || out.stdout.trim() || `exit ${out.code}`);
-      return { status: "failed", text: "", sessionId: sid, error: `claude ${parsed?.subtype ?? `exit ${out.code}`}: ${why.slice(-500)}` };
+      return { status: "failed", text: "", sessionId: sid, error: `claude ${parsed?.subtype ?? `exit ${out.code}`}: ${why.slice(-500)}`, started: out.spawned };
     }
-    return { status: "completed", text: String(parsed.result ?? "").trim(), sessionId: sid };
+    return { status: "completed", text: String(parsed.result ?? "").trim(), sessionId: sid, started: true };
   }
 
   private exec(args: string[], stdin: string, signal: AbortSignal): Promise<RunOutcome> {
@@ -103,13 +105,15 @@ export class ClaudeEngine implements Engine {
       let stderr = "";
       let aborted = false;
       let settled = false;
+      let spawned = false;
+      child.once("spawn", () => { spawned = true; });
       const timers: ReturnType<typeof setTimeout>[] = [];
       const done = (code: number | null) => {
         if (settled) return;
         settled = true;
         for (const t of timers) clearTimeout(t);
         signal.removeEventListener("abort", onAbort);
-        resolve({ code, stdout, stderr, aborted });
+        resolve({ spawned, code, stdout, stderr, aborted });
       };
       // SIGINT ends the turn (headless docs); escalate if it lingers.
       const onAbort = () => {

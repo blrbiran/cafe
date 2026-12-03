@@ -864,7 +864,7 @@ export const ThreadEvent = z.discriminatedUnion("type", [
   /** A result added by an original recipient after the human Order closed. */
   z.object({ type: z.literal("order.reported"), agentId: z.string(), assignmentId: z.string().optional(), text: z.string(), source: z.enum(["agent", "operator"]).optional() }),
   /** `unavailable`: an operational decline (timeout, shutdown), not "this topic is not mine". */
-  z.object({ type: z.literal("order.declined"), agentId: z.string(), assignmentId: z.string().optional(), reason: z.string(), unavailable: z.boolean().optional(), /** The thread closed first; this target was never asked to do anything wrong (#101). */ skipped: z.boolean().optional() }),
+  z.object({ type: z.literal("order.declined"), agentId: z.string(), assignmentId: z.string().optional(), reason: z.string(), unavailable: z.boolean().optional(), /** v4-30: with `unavailable`, whether the work began (recorded by the decliner; absent = unknown). */ started: z.boolean().optional(), /** The thread closed first; this target was never asked to do anything wrong (#101). */ skipped: z.boolean().optional() }),
   z.object({ type: z.literal("order.dispatch-failed"), agentId: z.string(), assignmentId: z.string(), reason: z.string() }),
   z.object({ type: z.literal("order.failed"), agentId: z.string().optional(), assignmentId: z.string().optional(), reason: z.string(), /** Operational failure (timeout), not "this topic is not mine". */ unavailable: z.boolean().optional() }),
   z.object({ type: z.literal("order.cancelled"), by: z.string(), /** Derived from an explicit parent cancel. */ reason: z.literal("parent_cancelled").optional() }),
@@ -1085,7 +1085,7 @@ export const ThreadMeta = z.object({
   /** Final replies of the latest Order (text truncated), for list views. */
   replies: z.array(z.object({ agentId: z.string(), address: z.string().optional(), text: z.string(), at: z.number(), source: z.enum(["agent", "operator"]).optional() })).default([]),
   /** Declines of the latest Order. */
-  declines: z.array(z.object({ agentId: z.string(), address: z.string().optional(), reason: z.string(), at: z.number(), unavailable: z.boolean().optional() })).default([]),
+  declines: z.array(z.object({ agentId: z.string(), address: z.string().optional(), reason: z.string(), at: z.number(), unavailable: z.boolean().optional(), started: z.boolean().optional() })).default([]),
   /** #212: this list view clipped at least one reply text (open the Thread for the full answer). */
   repliesTruncated: z.boolean().optional(),
   /** #212: replies beyond the few this list view keeps. */
@@ -1139,7 +1139,9 @@ export const ThreadMeta = z.object({
   /** True when the parent projection could not query all relevant Hosts. */
   childrenPartial: z.boolean().optional(),
   /** Per-target state of the latest Order (v4-11); absent on old rows. */
-  targetStates: z.array(z.object({ agentId: z.string(), state: TargetState })).optional(),
+  /** r56: `address` is recorded when the target is first set, so a member later removed from the
+   *  roster (gone from the registry) still reads by name, not as an id fragment. */
+  targetStates: z.array(z.object({ agentId: z.string(), state: TargetState, address: z.string().optional() })).optional(),
   /** Historical answer shown when this exact latest follow-up failed before delivery. */
   followupOutcome: z.object({
     orderId: z.string(),
@@ -1150,6 +1152,31 @@ export const ThreadMeta = z.object({
   }).optional(),
 });
 export type ThreadMeta = z.infer<typeof ThreadMeta>;
+
+/**
+ * v4-30: what an operational decline means for the next step, for text read by people and models.
+ * Empty for a topic decline or when the decliner did not say whether the work began.
+ */
+export function declineStartedNote(d: { unavailable?: boolean; started?: boolean }): string {
+  if (!d.unavailable) return "";
+  if (d.started === false) return " (not started: nothing was changed; send it again or to someone else)";
+  if (d.started === true) return " (stopped after it started: check what it changed before sending again)";
+  return "";
+}
+
+/**
+ * r56: every Agent address a Thread recorded (target states, replies, declines, a follow-up's answer),
+ * by Agent ID. Display code falls back to it when the Agent is no longer in the registry.
+ */
+export function recordedAddresses(meta: Pick<ThreadMeta, "replies" | "declines"> & Partial<Pick<ThreadMeta, "targetStates" | "followupOutcome">>): Map<string, string> {
+  const out = new Map<string, string>();
+  const put = (id: string | undefined, address: string | undefined) => { if (id && address && !out.has(id)) out.set(id, address); };
+  for (const s of meta.targetStates ?? []) put(s.agentId, s.address);
+  for (const r of meta.replies ?? []) put(r.agentId, r.address);
+  for (const d of meta.declines ?? []) put(d.agentId, d.address);
+  if (meta.followupOutcome) put(meta.followupOutcome.answer.agentId, meta.followupOutcome.answer.address);
+  return out;
+}
 
 /**
  * #237/#120: a front door can report by writing the whole result as its final reply *after* the child

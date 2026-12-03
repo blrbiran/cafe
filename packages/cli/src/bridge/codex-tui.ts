@@ -156,13 +156,13 @@ export class CodexTuiEngine implements Engine {
       threadId = this.opts.thread ?? this.picked;
       if (!threadId) {
         const choice = await this.chooseThread(server);
-        if (!choice.ok) return { status: "failed", text: "", error: choice.error };
+        if (!choice.ok) return { status: "failed", text: "", error: choice.error, started: false };
         threadId = this.picked = choice.threadId;
       }
     } catch (err) {
-      return { status: "failed", text: "", error: (err as Error).message };
+      return { status: "failed", text: "", error: (err as Error).message, started: false };
     }
-    if (!threadId) return { status: "failed", text: "", error: `no Codex session in ${this.opts.dir}; start codex there first` };
+    if (!threadId) return { status: "failed", text: "", error: `no Codex session in ${this.opts.dir}; start codex there first`, started: false };
 
     // The daemon remembers which Codex thread answered this cafe Thread: the same session needs no repeated history.
     const text = req.resume === threadId ? req.followup : req.prompt;
@@ -172,7 +172,7 @@ export class CodexTuiEngine implements Engine {
       const r = await server.request<Json>("thread/queue/add", { threadId, input: [{ type: "text", text, text_elements: [] }], clientUserMessageId: clientId });
       queued = r.queuedSubmission?.id;
     } catch (err) {
-      return { status: "failed", text: "", sessionId: threadId, error: `cannot queue in Codex session ${threadId}: ${(err as Error).message}` };
+      return { status: "failed", text: "", sessionId: threadId, error: `cannot queue in Codex session ${threadId}: ${(err as Error).message}`, started: false };
     }
     req.onSession?.(threadId);
     this.log(`queued in ${threadId} (${clientId})`);
@@ -187,11 +187,12 @@ export class CodexTuiEngine implements Engine {
     let startedAt: number | undefined;
     while (true) {
       if (req.signal.aborted) {
-        if (!startedAt && (await withdraw())) return { status: "interrupted", text: "", sessionId: threadId };
+        if (!startedAt && (await withdraw())) return { status: "interrupted", text: "", sessionId: threadId, started: false };
         this.log(`cancel: the turn already runs in the Codex session; its answer will be dropped`);
-        return { status: "interrupted", text: "", sessionId: threadId };
+        return { status: "interrupted", text: "", sessionId: threadId, ...(startedAt ? { started: true } : {}) };
       }
-      if (server.exited) return { status: "failed", text: "", sessionId: threadId, error: server.exited };
+      // v4-30: a queued turn may or may not have begun before the server went away.
+      if (server.exited) return { status: "failed", text: "", sessionId: threadId, error: server.exited, ...(startedAt ? { started: true } : {}) };
       const turn = await this.turnOf(server, threadId, clientId).catch((err) => {
         this.log(`codex: turns/list failed: ${(err as Error).message}`);
         return undefined;
@@ -199,11 +200,11 @@ export class CodexTuiEngine implements Engine {
       if (turn) {
         startedAt ??= Date.now();
         const done = this.outcome(turn);
-        if (done) return { ...done, sessionId: threadId };
-        if (Date.now() - startedAt > maxTurnMs) return { status: "failed", text: "", sessionId: threadId, error: "the Codex session did not finish the turn in time" };
+        if (done) return { ...done, sessionId: threadId, started: true };
+        if (Date.now() - startedAt > maxTurnMs) return { status: "failed", text: "", sessionId: threadId, error: "the Codex session did not finish the turn in time", started: true };
       } else if (Date.now() - queuedAt > injectTimeoutMs) {
         // Not started: the session is busy, stopped or closed. Take it back so it never runs later.
-        if (await withdraw()) return { status: "failed", text: "", sessionId: threadId, error: "the Codex session did not take the question (busy, stopped or closed)" };
+        if (await withdraw()) return { status: "failed", text: "", sessionId: threadId, error: "the Codex session did not take the question (busy, stopped or closed)", started: false };
       }
       await sleep(pollMs);
     }

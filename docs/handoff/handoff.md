@@ -209,11 +209,65 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **The narration rule of v4-28 stays (round 55).** A one-line lead-in with a backtick is kept on purpose: re-scoring 44 real teamlab runs showed the backtick one-liners are decisions ("the Order says `tests/`, the repo uses `test/`"), not noise. Do not widen "narration" without new evidence.
 - **A decline carries `unavailable` into `meta.declines` (round 55).** The Web says "暂时接不了 / can't take it now" for it and "没能处理 · X 暂时接不了" when every decline is unavailable; "不归我管" is only for a topic decline. A target waiting at a dialog reads "X 在终端等人回答", and a task queued behind another dialog says it has not started and is handed back after ~2 min. A cancelled task reads "已取消 / Cancelled" everywhere.
 - **List views drop a result report of an earlier turn (round 55, #292).** `summaryMeta` and `--full` include `finalReport` only when `finalReport.orderId === meta.orderId`; the detail view keeps the stored field (with its orderId).
-- **A headless abort is cafe's dialog cap (round 55).** `finish(aborted)` declines with "stopped by cafe: the run kept opening dialogs …" on a non-TUI session and "stopped at the terminal …" on a TUI; never "the operator".
+- **A headless abort reads neutral (round 55, wording corrected round 56).** `finish(aborted)` declines with "the run was stopped before an answer was produced (headless session: cafe stops a run that keeps opening dialogs nobody can answer; see the member's log)" on a non-TUI session and "stopped at the terminal before an answer was produced" on a TUI. It never says who stopped it and never says "the operator".
+- **A blocking ask has a limit (round 56, #289, v4-26 rev.4).** `cafe_ask({ wait: true })` blocks at most 10 minutes (`askWaitMs`, `CAFE_ASK_WAIT_MS` for tests), then returns what arrived and hands the Order back to the ordinary reply path. It never cancels. No new parameter (a schema change would hit running members, #200). A plain hand-back is `handedBack`: its close wakes even with no text when no conclusion arrived, and a cancel by someone else wakes with "no answer will come". `collect: "all"` survives. A delegated hand-back keeps an ordinary entry and wakes through the delegation branch; it is told not to report the parent yet.
+- **An operational decline says whether the work started (round 56, v4-30).** `order.declined.started` is recorded by the decliner only: `false` only when nothing ran, `true` when the work began, omitted otherwise (a wrong `false` invites a double run). Bridges take it from the engine's `TurnResult.started`. Text for people and models comes from `declineStartedNote`; the Web uses `unavailableText`/`declineKind`/`declineStep` ("没开始" / "做到一半停了" / "没能处理" when unknown). Never infer it in the daemon.
+- **A Thread keeps the names of its targets (round 56).** `targetStates[].address` is recorded when the target is first set; `recordedAddresses(meta)` (target states, replies, declines, follow-up answer) is the fallback for any Agent no longer in the registry, in the CLI and the Web. Do not fall back to a raw id when an address was recorded.
 
 ## 5. Waiting on the user (start the next session here)
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
+
+### 2026-12-03 — Dogfooding round 56: bounded blocking ask (#289), "not handled" says whether it started (v4-30), removed members keep their names
+
+- **Resume / state at hand-off.** Work on `fix/dogfooding-r56`, merged into `main` locally with `--no-ff`
+  and pushed to origin main (owner pre-authorized this round's push). Check with `git status --short
+  --branch` and `git log --oneline -10`. Live Root restarted on this code (Web rebuilt) and teamlab
+  restarted; see "Verification" for doctor.
+- **Owner decisions (2026-12-03).** All four r55 self-decisions approved as recommended: narration rule kept;
+  #289 gets a bounded wait (as a default, no new parameter); "not handled" is split into not started /
+  stopped partway; neutral headless abort wording kept. The removed-member id fragment is fixed. Scope this
+  round: A (#289), B (v4-30), C (names), D (§4 wording). The owner removed the `tui` worktree and probe.
+- **What changed.**
+  - A `08e81f6` + review fixes: `cafe_ask({ wait: true })` blocks at most 10 minutes, then returns what
+    arrived, never cancels, and hands the Order back (spec `v4-26` rev.4; §4 round 56).
+  - D `479438c`: §4 "headless abort" now quotes the neutral wording that is in the code.
+  - C `a35e0e4`: `targetStates[].address` + `recordedAddresses()`; `cafe thread` and the Web name a
+    removed member instead of `01M8…`/`70JAYV`.
+  - B `42ed353`: spec `docs/specs/v4-30-not-handled-started.md` rev.2 (independent review "approve with
+    changes", folded in) and implementation; Web "没开始 / 做到一半停了 / 没能处理", CLI/MCP/model text
+    via `declineStartedNote`.
+  - `225e55a` branch review fixes (no high; mediums: the session host could say "not started" for a turn
+    that ran when the mod's `/started` POST was lost — the Claude Code mod now sends `started` in `/done`;
+    a closed wait's limit timer could fire later and replace a follow-up's entry).
+- **Verification.** typecheck (root + web); web build; `routing:eval` 67/67; full suite before the review
+  fixes 1464 passed / 2 skipped / 1 failed (`agent-state-restart`, passed 3/3 alone; load average 130);
+  `test:release` ok. Final code (after the review fixes): full suite **1466 passed / 2 skipped, 0 failed**
+  (load average ~138); `test:release` all ok incl. the real pi/omp probe; Claude Code plugin tests 6/6.
+- **Needs the owner (next session).**
+  1. Paid live recheck of v4-29 on a pi TUI (prepared). Run `/Users/biran/code/skills/orca/cafe_teamtest/v429/start.sh`
+     in its own terminal (a standalone Barista `v429` with `dialog-probe.ts`; not in teamlab). Then the
+     agent sends B: `cafe ask --to v429 --async "Call the dialog_probe tool once and wait for the pick, then reply with it."`;
+     when the dialog shows, `cafe cancel <B thread>`; the person presses Esc; then C:
+     `cafe ask --to v429 "Reply with exactly PONG."` → C's reply is only PONG and its prompt in the pi
+     session starts "Before this Order: … was cancelled". Afterwards close the terminal; the folder can stay.
+  2. Optional paid live check of #289: a front door whose observer is busy returns from the end question
+     after 10 minutes with "stopped waiting" and still gets the observer's answer later.
+  3. Review this round's self-decisions: wait limit 10 minutes, fixed (env only for tests); `started` is
+     omitted (shown as today's "没能处理") whenever the decliner cannot prove either way (bridge errors,
+     `serve`'s catch-all, codex TUI after a lost server); "a cancel wakes the model" also when the person
+     who cancelled is the same human behind the asker (review L3: the asker is the pi session, so a human's
+     cancel is always someone else's).
+- **Known small items (not done).** A removed member named only in an earlier turn of a multi-turn
+  Thread still shows as an id fragment (meta keeps the latest turn only). The daemon's own guard that drops
+  `started` from a topic decline has no raw-peer test (the client already strips it). A delegated wait
+  whose child closes more than 250 ms after its final wakes twice (final, then close), like a non-wait
+  delegate today. omp TUI still has no dialog signal (accepted gap); a queued Order behind an omp dialog
+  is not handed back at 120 s.
+- **Ledger retest recommendations (plain text, read-only ledger):**
+  - #289 → close after retest: cafe_ask({ wait: true }) returns after 10 minutes with "stopped waiting (the Order is not cancelled)" and the late answer arrives as a cafe-reply (tests/pi-extension.test.ts "r56 #289", plain, delegated, cancel/fail, collect). Criterion 2 "during the run" stays the v4-26 owner decision.
+  - #293 → retest: unavailable declines now say not started / stopped partway (v4-30, tests/v4-30-started.test.ts); the r55 list still applies.
+  - #285, #286, #287, #288, #290, #291, #292, #294, #295, #296, #297 → as the round 52–55 lists below (no change this round).
 
 ### 2026-12-03 — Dogfooding round 55: v4-25 live check, v4-29 cancelled Order stays cancelled, ledger residuals
 

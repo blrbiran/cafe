@@ -151,13 +151,13 @@ export async function serve(opts: ServeOptions): Promise<{ client: CafeClient; s
       if (result.cancelled) return log(`✗ cancelled ${h.order.orderId}`);
       const text = result.stdout.trim();
       if (result.code !== 0) {
-        await h.decline(`command failed (exit ${result.code}${result.timedOut ? ", timed out" : ""}): ${result.stderr.trim().slice(-300) || "no output"}`, { unavailable: true });
+        await h.decline(`command failed (exit ${result.code}${result.timedOut ? ", timed out" : ""}): ${result.stderr.trim().slice(-300) || "no output"}`, { unavailable: true, started: true });
       } else if (text.startsWith(DECLINE_MARKER)) {
         await h.decline(text.slice(DECLINE_MARKER.length).trim() || "not mine");
       } else {
         const parsed = await extractAttachments(`http://${opts.daemon}`, text, opts.token ?? process.env.CAFE_TOKEN);
         if (!parsed.text && !parsed.attachments.length) {
-          await h.decline("command produced no output", { unavailable: true });
+          await h.decline("command produced no output", { unavailable: true, started: true });
         } else {
           await h.reply(parsed.text, true, parsed.attachments);
         }
@@ -202,7 +202,7 @@ export async function serve(opts: ServeOptions): Promise<{ client: CafeClient; s
     stop: () => {
       for (const q of queue.splice(0)) {
         q.stopBeat();
-        void q.h.decline("barista is shutting down", { unavailable: true }).catch(() => {});
+        void q.h.decline("barista is shutting down", { unavailable: true, started: false }).catch(() => {});
       }
       for (const kill of running.values()) kill();
       client.close();

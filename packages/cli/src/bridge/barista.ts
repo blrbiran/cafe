@@ -6,7 +6,10 @@ import { extractAttachments } from "../artifacts.ts";
 import { ClaudeEngine } from "./claude.ts";
 import { CodexEngine } from "./codex.ts";
 import { CodexTuiEngine } from "./codex-tui.ts";
-import type { Access, AgentKind, Engine } from "./engine.ts";
+import type { Access, AgentKind, Engine, TurnResult } from "./engine.ts";
+
+/** v4-30: an operational decline carries whether the turn began, only when the engine knows. */
+const startedOf = (r: TurnResult): { started?: boolean } => (typeof r.started === "boolean" ? { started: r.started } : {});
 
 export type { Access, AgentKind } from "./engine.ts";
 export const BRIDGED_AGENTS: readonly AgentKind[] = ["codex", "claude"];
@@ -84,15 +87,15 @@ export async function runBridge(opts: BridgeOptions): Promise<{ client: CafeClie
       });
       if (abort.signal.aborted || r.status === "interrupted") {
         log(`✗ cancelled ${h.order.orderId}`);
-        if (stopped) await h.decline("barista is shutting down", { unavailable: true }).catch(() => {});
+        if (stopped) await h.decline("barista is shutting down", { unavailable: true, ...startedOf(r) }).catch(() => {});
         return;
       }
       if (r.status === "failed") {
-        await h.decline(`${opts.agent} failed: ${r.error ?? "unknown error"}`, { unavailable: true });
+        await h.decline(`${opts.agent} failed: ${r.error ?? "unknown error"}`, { unavailable: true, ...startedOf(r) });
       } else if (r.text.startsWith(DECLINE_MARKER)) {
         await h.decline(r.text.slice(DECLINE_MARKER.length).trim() || "not mine");
       } else if (!r.text) {
-        await h.decline(`${opts.agent} produced no answer`, { unavailable: true });
+        await h.decline(`${opts.agent} produced no answer`, { unavailable: true, ...startedOf(r) });
       } else {
         const parsed = await extractAttachments(`http://${opts.daemon}`, r.text, opts.token ?? process.env.CAFE_TOKEN);
         await h.reply(parsed.text, true, parsed.attachments);
@@ -162,7 +165,7 @@ export async function runBridge(opts: BridgeOptions): Promise<{ client: CafeClie
       stopped = true;
       for (const q of queue.splice(0)) {
         q.stopBeat();
-        await q.h.decline("barista is shutting down", { unavailable: true }).catch(() => {});
+        await q.h.decline("barista is shutting down", { unavailable: true, started: false }).catch(() => {});
       }
       current?.abort.abort();
       // Let the interrupted turn report back before the connection goes.

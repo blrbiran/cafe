@@ -122,7 +122,7 @@ describe("Codex TUI Barista (barista run --agent codex --tui)", () => {
     const { tui, c, ask } = await setup({ injectTimeoutMs: 200 });
     const a = await ask("anyone?");
     const events = await untilClosed(c, a.threadId, a.orderId);
-    expect(declineOf(events)).toMatchObject({ unavailable: true });
+    expect(declineOf(events)).toMatchObject({ unavailable: true, started: false });
     expect(declineOf(events)?.reason).toContain("did not take the question");
     expect(tui.queue()).toEqual([]);
   });
@@ -154,7 +154,7 @@ describe("Codex TUI Barista (barista run --agent codex --tui)", () => {
     const aItem = tui.take();
     const aDone = untilClosed(c, a.threadId, a.orderId);
     tui.turn(aItem, { status: "interrupted", completedAt: 5 });
-    expect(declineOf(await aDone)).toMatchObject({ unavailable: true });
+    expect(declineOf(await aDone)).toMatchObject({ unavailable: true, started: true });
 
     const b = await ask("billing?");
     await waitFor(() => tui.queue().length === 1);

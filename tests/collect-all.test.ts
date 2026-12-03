@@ -37,8 +37,8 @@ describe("collect all (v4-11)", () => {
     await waitFor(() => (d.daemon.thread(res.threadId)?.meta.targetStates ?? []).length === 2, 5000);
     expect(d.daemon.thread(res.threadId)!.meta.targetStates).toEqual(
       expect.arrayContaining([
-        { agentId: fast.rec.agentId, state: "replied" },
-        { agentId: slow.rec.agentId, state: "replied" },
+        { agentId: fast.rec.agentId, state: "replied", address: fast.rec.address },
+        { agentId: slow.rec.agentId, state: "replied", address: slow.rec.address },
       ]),
     );
   });
@@ -70,8 +70,8 @@ describe("collect all (v4-11)", () => {
     expect(meta.declines ?? []).toEqual([]);
     expect(meta.targetStates).toEqual(
       expect.arrayContaining([
-        { agentId: fast.rec.agentId, state: "replied" },
-        { agentId: silent.rec.agentId, state: "skipped" },
+        { agentId: fast.rec.agentId, state: "replied", address: fast.rec.address },
+        { agentId: silent.rec.agentId, state: "skipped", address: silent.rec.address },
       ]),
     );
     expect(meta.status).toBe("done");

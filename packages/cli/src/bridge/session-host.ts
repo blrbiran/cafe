@@ -32,6 +32,11 @@ export interface DoneBody {
   text?: string;
   /** The turn was interrupted (Esc in the terminal, or our own cancel). */
   aborted?: boolean;
+  /**
+   * v4-30: the mod says whether the turn ran (`turn.complete` → true, a refused submit → false). An older
+   * mod omits it; then a separate `/started` POST, an abort or partial text proves it ran.
+   */
+  started?: boolean;
   /** The turn could not run or ended on an error (a refused submit, an API error). */
   error?: string;
 }
@@ -149,8 +154,10 @@ export async function runSessionHost(opts: SessionHostOptions): Promise<{ client
     current.timer = setTimeout(() => {
       if (!current || current.h !== h || current.started) return;
       log(`✗ not started within ${injectTimeoutMs} ms: ${h.order.orderId}`);
+      // v4-30: `started: false` rests on the plugin's /started POST. If that POST was lost the turn may
+      // have run; the plugin aborts a prompt still queued right after turn.start, so this is rare.
       opts.send({ type: "cancel", orderId: h.order.orderId });
-      void h.decline("the session did not take the question (busy, stopped or closed)", { unavailable: true }).catch(() => {});
+      void h.decline("the session did not take the question (busy, stopped or closed)", { unavailable: true, started: false }).catch(() => {});
       finish();
     }, injectTimeoutMs);
     void client.setStatus("busy").catch(() => {});
@@ -160,14 +167,17 @@ export async function runSessionHost(opts: SessionHostOptions): Promise<{ client
 
   const onDone = async (b: DoneBody) => {
     if (!current || current.h.order.orderId !== b.orderId) return;
+    // Review r56: the fire-and-forget /started POST can be lost or lose the race with /done, so a turn
+    // that ran must not read "not started". The mod's own flag wins; an abort or text also proves it.
+    const started = typeof b.started === "boolean" ? b.started : current.started || b.aborted === true || !!b.text?.trim();
     const { h, cancelled } = current;
     try {
       if (cancelled) return; // the asker already knows
       const text = (b.text ?? "").trim();
-      if (b.error) await h.decline(`the session could not answer: ${b.error}`, { unavailable: true });
-      else if (b.aborted) await h.decline("the answer was interrupted in the terminal", { unavailable: true });
+      if (b.error) await h.decline(`the session could not answer: ${b.error}`, { unavailable: true, started });
+      else if (b.aborted) await h.decline("the answer was interrupted in the terminal", { unavailable: true, started });
       else if (text.startsWith(DECLINE_MARKER)) await h.decline(text.slice(DECLINE_MARKER.length).trim() || "not mine");
-      else if (!text) await h.decline("the session produced no answer", { unavailable: true });
+      else if (!text) await h.decline("the session produced no answer", { unavailable: true, started });
       else {
         await h.reply(text);
         answered.add(h.order.threadId);
@@ -187,7 +197,7 @@ export async function runSessionHost(opts: SessionHostOptions): Promise<{ client
       // Leave the network: queued Orders go back unanswered, the running one finishes.
       for (const q of queue.splice(0)) {
         q.stopBeat();
-        await q.h.decline("the session stopped taking questions", { unavailable: true }).catch(() => {});
+        await q.h.decline("the session stopped taking questions", { unavailable: true, started: false }).catch(() => {});
       }
       if (!current) client.close();
     } else {
@@ -199,7 +209,7 @@ export async function runSessionHost(opts: SessionHostOptions): Promise<{ client
   client.onOrder((h) => {
     void h.ack().catch(() => {});
     if (paused || stopped) {
-      void h.decline("the session stopped taking questions", { unavailable: true }).catch(() => {});
+      void h.decline("the session stopped taking questions", { unavailable: true, started: false }).catch(() => {});
       return;
     }
     queue.push({ h, stopBeat: keepAlive(h) });
@@ -269,9 +279,9 @@ export async function runSessionHost(opts: SessionHostOptions): Promise<{ client
       stopped = true;
       for (const q of queue.splice(0)) {
         q.stopBeat();
-        await q.h.decline("the session closed", { unavailable: true }).catch(() => {});
+        await q.h.decline("the session closed", { unavailable: true, started: false }).catch(() => {});
       }
-      if (current && !current.cancelled) await current.h.decline("the session closed", { unavailable: true }).catch(() => {});
+      if (current && !current.cancelled) await current.h.decline("the session closed", { unavailable: true, started: current.started }).catch(() => {});
       if (current) finish();
       server.close();
       if (existsSync(socket)) rmSync(socket, { force: true });

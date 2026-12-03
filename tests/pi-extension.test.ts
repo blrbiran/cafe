@@ -1,7 +1,8 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { keepAlive } from "@cafe/protocol/client";
 import { Methods } from "@cafe/protocol";
 import { Peer, RpcError } from "@cafe/protocol/peer";
 import type { ThreadEnvelope } from "@cafe/protocol";
@@ -289,6 +290,7 @@ describe("pi extension", () => {
     const declined = events.find((e) => e.event.type === "order.declined");
     expect(declined?.event).toMatchObject({ unavailable: true });
     expect((declined?.event as { reason?: string }).reason).toMatch(/busy without processing|not picked up/);
+    expect(declined?.event).toMatchObject({ unavailable: true, started: false }); // v4-30
     expect(events.some((e) => e.event.type === "order.replied")).toBe(false);
   }, 10_000);
 
@@ -676,7 +678,7 @@ describe("pi extension", () => {
     await run(pi, [asCustom(orders(pi)[0]!), { role: "assistant", content: [{ type: "toolCall", name: "test" }] }]);
     const events = await closed;
     expect(events.some((e) => e.event.type === "order.replied" && e.event.text === "(no answer produced)")).toBe(false);
-    expect(events.find((e) => e.event.type === "order.declined")?.event).toMatchObject({ reason: "no answer produced", unavailable: true });
+    expect(events.find((e) => e.event.type === "order.declined")?.event).toMatchObject({ reason: "no answer produced", unavailable: true, started: true });
   });
 
   it("does not replace a run interrupted by a human with a placeholder reply", async () => {
@@ -687,7 +689,7 @@ describe("pi extension", () => {
     await run(pi, [asCustom(orders(pi)[0]!), user("also check the logs"), assistant("4")]);
     const events = await closed;
     expect(events.some((e) => e.event.type === "order.replied" && e.event.text === "(no answer produced)")).toBe(false);
-    expect(events.find((e) => e.event.type === "order.declined")?.event).toMatchObject({ reason: "human took over the run before an answer was produced", unavailable: true });
+    expect(events.find((e) => e.event.type === "order.declined")?.event).toMatchObject({ reason: "human took over the run before an answer was produced", unavailable: true, started: true });
   });
 
   it("a human message after the Order inside the same run does not become the Reply", async () => {
@@ -781,7 +783,7 @@ describe("pi extension", () => {
     const aClosed = untilClosed(c, a.threadId, a.orderId);
     const b = await c.ask({ body: "second", to: "widgets@root" });
     const aEvents = await aClosed;
-    expect(aEvents.find((e) => e.event.type === "order.declined")?.event).toMatchObject({ reason: expect.stringMatching(/not picked up/) });
+    expect(aEvents.find((e) => e.event.type === "order.declined")?.event).toMatchObject({ reason: expect.stringMatching(/not picked up/), unavailable: true, started: false });
     await waitFor(() => orders(pi).length === 2);
     expect(orders(pi)[1]!.message.content).toContain("second");
     const bClosed = untilClosed(c, b.threadId, b.orderId);
@@ -1043,7 +1045,7 @@ describe("pi extension under oh-my-pi", () => {
     for (const message of messages) await pi.fire("message_end", { type: "message_end", message }, dir);
     await pi.fire("agent_end", { type: "agent_end", messages }, dir);
     const events = await closed;
-    expect(events.find((e) => e.event.type === "order.declined")?.event).toMatchObject({ reason: "stopped at the terminal before an answer was produced", unavailable: true });
+    expect(events.find((e) => e.event.type === "order.declined")?.event).toMatchObject({ reason: "stopped at the terminal before an answer was produced", unavailable: true, started: true });
   });
 });
 
@@ -1212,6 +1214,169 @@ describe("delegation continuation (#120/#197 rev.4)", () => {
     const wakes = pi.sent.filter((s) => s.message.customType === "cafe-reply" && s.options?.triggerTurn === true);
     expect(wakes).toHaveLength(1);
     expect(String(wakes[0]!.message.content)).toContain("CHILD-LATE");
+  }, 30_000);
+
+  // r56 (#289): a busy or stuck target's heartbeat keeps its Order alive for hours; a blocking ask
+  // must not hold the asker that long. Past the limit it returns, never cancels, and the late
+  // answer still wakes this session once.
+  it("returns a plain wait at the limit without cancelling, and the late answer wakes once (r56 #289)", async () => {
+    const before = process.env.CAFE_ASK_WAIT_MS;
+    process.env.CAFE_ASK_WAIT_MS = "800";
+    try {
+      const { pi, root } = await setup();
+      let release!: () => void;
+      const gate = new Promise<void>((r) => { release = r; });
+      const worker = await barista(root.addr, identity("worker", { description: "works" }), async (h) => {
+        await h.ack();
+        await h.reply("PROGRESS: started", false);
+        await gate;
+        await h.reply("LATE-ANSWER: all clear");
+      });
+      cleanup.push(() => worker.client.close());
+      const started = Date.now();
+      const result = await pi.tools.get("cafe_ask").execute("wl", { body: "anything odd?", to: "worker", wait: true });
+      expect(Date.now() - started).toBeLessThan(5_000);
+      const text = String(result.content[0].text);
+      expect(text).toMatch(/still running after 1 s; stopped waiting \(the Order is not cancelled\)/);
+      expect(text).toContain("Do not resend");
+      expect(text).toContain("PROGRESS: started");
+      const threadId = /threadId ([A-Z0-9]+)/.exec(text)![1]!;
+      await new Promise((r) => setTimeout(r, 300));
+      expect(root.daemon.thread(threadId)?.meta.status).toBe("working");
+      release();
+      await waitFor(() => root.daemon.thread(threadId)?.meta.status === "done", 5000);
+      await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-reply" && String(s.message.content).includes("LATE-ANSWER")), 5000);
+      await new Promise((r) => setTimeout(r, 600));
+      const wakes = pi.sent.filter((s) => s.message.customType === "cafe-reply" && s.options?.triggerTurn === true);
+      expect(wakes).toHaveLength(1);
+      expect(String(wakes[0]!.message.content)).toContain("LATE-ANSWER");
+    } finally {
+      if (before === undefined) delete process.env.CAFE_ASK_WAIT_MS;
+      else process.env.CAFE_ASK_WAIT_MS = before;
+    }
+  }, 30_000);
+
+  it("returns a delegated wait at the limit; the child keeps working and its close wakes once (r56 #289)", async () => {
+    const before = process.env.CAFE_ASK_WAIT_MS;
+    process.env.CAFE_ASK_WAIT_MS = "800";
+    try {
+      const { pi, c, root } = await setup();
+      let release!: () => void;
+      const gate = new Promise<void>((r) => { release = r; });
+      const worker = await barista(root.addr, identity("worker", { description: "works" }), async (h) => {
+        await h.ack();
+        await gate;
+        await h.reply("CHILD-AFTER-LIMIT");
+      });
+      cleanup.push(() => worker.client.close());
+      await c.ask({ body: "build it", to: "widgets", deadlineMs: 60_000 });
+      await waitFor(() => orders(pi).length === 1);
+      const result = await pi.tools.get("cafe_ask").execute("dl", { body: "slow step", to: "worker", delegate: true, wait: true });
+      const text = String(result.content[0].text);
+      expect(text).toContain("stopped waiting");
+      const child = /threadId ([A-Z0-9]+)/.exec(text)![1]!;
+      expect(root.daemon.thread(child)?.meta.status).toBe("working");
+      release();
+      await untilClosed(c, child);
+      await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-reply" && String(s.message.content).includes(`Delegated child ${child}`)), 5000);
+      await new Promise((r) => setTimeout(r, 300));
+      const wakes = pi.sent.filter((s) => s.message.customType === "cafe-reply" && s.options?.triggerTurn === true);
+      expect(wakes).toHaveLength(1);
+      expect(String(wakes[0]!.message.content)).toContain("CHILD-AFTER-LIMIT");
+    } finally {
+      if (before === undefined) delete process.env.CAFE_ASK_WAIT_MS;
+      else process.env.CAFE_ASK_WAIT_MS = before;
+    }
+  }, 30_000);
+
+  // Review r56: a handed-back Order that ends without an answer, or is cancelled, was promised more.
+  it("wakes once when a handed-back Order ends without an answer or is cancelled (r56 #289)", async () => {
+    const before = process.env.CAFE_ASK_WAIT_MS;
+    process.env.CAFE_ASK_WAIT_MS = "800";
+    try {
+      const { pi, root } = await setup();
+      // Each Order stays alive (heartbeats) well past the wait limit and never gets an answer.
+      const worker = await barista(root.addr, identity("worker", { description: "works" }), async (h) => {
+        await h.ack();
+        const stop = keepAlive(h, FAST.heartbeatIntervalMs);
+        await new Promise((r) => setTimeout(r, 5_000));
+        stop();
+      });
+      cleanup.push(() => worker.client.close());
+      const first = await pi.tools.get("cafe_ask").execute("wf", { body: "first", to: "worker", wait: true });
+      const t1 = /threadId ([A-Z0-9]+)/.exec(String(first.content[0].text))![1]!;
+      expect(String(first.content[0].text)).toContain("Anything further will arrive");
+      const o1 = /Order ([A-Z0-9]+) \(threadId/.exec(String(first.content[0].text))![1]!;
+      // The person at this Host (Web/CLI) cancels it, not the asker.
+      const operatorKey = readFileSync(join(root.home, "operator.key"), "utf8");
+      root.daemon.cancel(t1, o1, { loopback: true, operatorKey });
+      await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-reply" && String(s.message.content).includes("no answer will come")), 5000);
+      const cancelWakes = pi.sent.filter((s) => s.message.customType === "cafe-reply" && s.options?.triggerTurn === true);
+      expect(cancelWakes).toHaveLength(1);
+      expect(String(cancelWakes[0]!.message.content)).toContain(`Order`);
+      // A second Order whose worker goes away: the Order closes without any reply.
+      const second = await pi.tools.get("cafe_ask").execute("wg", { body: "second", to: "worker", wait: true });
+      const t2 = /threadId ([A-Z0-9]+)/.exec(String(second.content[0].text))![1]!;
+      expect(String(second.content[0].text)).toContain("stopped waiting");
+      await worker.client.close();
+      await waitFor(() => { const st = root.daemon.thread(t2)?.meta.status; return st !== undefined && st !== "working" && st !== "routing" && st !== "delivering"; }, 15_000);
+      await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-reply" && s.options?.triggerTurn === true && String(s.message.content).includes(`Order`) && (s.message.details as { threadId?: string })?.threadId === t2), 5000);
+      await new Promise((r) => setTimeout(r, 400));
+      expect(pi.sent.filter((s) => s.options?.triggerTurn === true && (s.message.details as { threadId?: string })?.threadId === t2)).toHaveLength(1);
+    } finally {
+      if (before === undefined) delete process.env.CAFE_ASK_WAIT_MS;
+      else process.env.CAFE_ASK_WAIT_MS = before;
+    }
+  }, 40_000);
+
+  // Review r56: a closed wait's limit must never fire later and replace a follow-up's entry.
+  it("a wait that already closed leaves a later follow-up in the Thread alone (r56 #289)", async () => {
+    const before = process.env.CAFE_ASK_WAIT_MS;
+    process.env.CAFE_ASK_WAIT_MS = "600";
+    try {
+      const { pi, root } = await setup();
+      let n = 0;
+      const worker = await barista(root.addr, identity("worker", { description: "works" }), async (h) => {
+        await h.ack();
+        n += 1;
+        if (n === 1) return h.decline("not mine");
+        await new Promise((r) => setTimeout(r, 1_200));
+        await h.reply("FOLLOWUP-ANSWER");
+      });
+      cleanup.push(() => worker.client.close());
+      const first = await pi.tools.get("cafe_ask").execute("w1", { body: "quick", to: "worker", wait: true });
+      expect(String(first.content[0].text)).not.toContain("stopped waiting");
+      const threadId = /threadId ([A-Z0-9]+)/.exec(String(first.content[0].text))![1]!;
+      await pi.tools.get("cafe_ask").execute("w2", { body: "then this", threadId });
+      await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-reply" && String(s.message.content).includes("FOLLOWUP-ANSWER")), 8_000);
+    } finally {
+      if (before === undefined) delete process.env.CAFE_ASK_WAIT_MS;
+      else process.env.CAFE_ASK_WAIT_MS = before;
+    }
+  }, 30_000);
+
+  it("keeps collect mode when a blocking ask is handed back (r56 #289)", async () => {
+    const before = process.env.CAFE_ASK_WAIT_MS;
+    process.env.CAFE_ASK_WAIT_MS = "800";
+    try {
+      const { pi, root } = await setup(undefined, { broadcastDeadlineMs: 20_000 });
+      let release!: () => void;
+      const gate = new Promise<void>((r) => { release = r; });
+      for (const name of ["one", "two"]) {
+        const w = await barista(root.addr, identity(name, { description: "answers" }), async (h) => { await h.ack(); await gate; await h.reply(`ANSWER-${name}`); });
+        cleanup.push(() => w.client.close());
+      }
+      const res = await pi.tools.get("cafe_ask").execute("wc", { body: "everyone", broadcast: true, collect: "all", wait: true });
+      expect(String(res.content[0].text)).toContain("stopped waiting");
+      release();
+      await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-reply" && String(s.message.content).includes("ANSWER-one") && String(s.message.content).includes("ANSWER-two")), 10_000);
+      await new Promise((r) => setTimeout(r, 400));
+      const wakes = pi.sent.filter((s) => s.message.customType === "cafe-reply" && s.options?.triggerTurn === true);
+      expect(wakes).toHaveLength(1);
+    } finally {
+      if (before === undefined) delete process.env.CAFE_ASK_WAIT_MS;
+      else process.env.CAFE_ASK_WAIT_MS = before;
+    }
   }, 30_000);
 
   it("injects a long delegated child's conclusion once, clipped for the model and whole for the person (v4-21)", async () => {
