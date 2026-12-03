@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -208,6 +208,28 @@ describe("pi extension entry rename migration (#313)", () => {
     const f = fixture();
     f.write({ extensions: [f.old] });
     expect(removePiExtension(f.home, f.source)).toMatchObject({ changed: true, removed: { extensions: 1, packages: 0 } });
+  });
+
+  it("recognizes the old entry written through a symlinked path, although the old file is gone", () => {
+    const f = fixture();
+    const link = join(f.home, "link");
+    symlinkSync(f.pkg, link);
+    f.write({ extensions: [join(link, "src/index.ts")] });
+    expect(installPiExtension(f.home, f.source)).toMatchObject({ changed: true, migratedFrom: join(link, "src/index.ts") });
+    expect(f.read().extensions).toEqual([f.source]);
+  });
+
+  it("recognizes the published package directory in packages[] (its pi.extensions is the bundled file)", () => {
+    const f = fixture();
+    const release = join(f.home, "release");
+    mkdirSync(join(release, "dist"), { recursive: true });
+    writeFileSync(join(release, "package.json"), JSON.stringify({ name: "published-cafe", pi: { extensions: ["./dist/pi-extension.js"] } }));
+    const bundled = join(release, "dist/pi-extension.js");
+    writeFileSync(bundled, "");
+    f.write({ packages: [release, f.home] });
+    expect(piExtensionState(f.home, bundled).via).toEqual(["packages"]);
+    removePiExtension(f.home, bundled);
+    expect(f.read().packages).toEqual([f.home]);
   });
 
   it("the package's own entry is src/cafe.ts, so omp and pi derive the name cafe", () => {

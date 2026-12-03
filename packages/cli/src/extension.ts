@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 
@@ -122,20 +122,37 @@ function isLocalPackageSource(source: string): boolean {
   return !/^(npm|git|github|http|https|ssh|builtin):/.test(source.trim());
 }
 
-function samePath(a: string, b: string): boolean {
-  if (a === b) return true;
+/** Symlinks resolved as far as the path exists, so a removed file (#313's old entry) still compares. */
+function canonicalPath(path: string): string {
   try {
-    return realpathSync(a) === realpathSync(b);
+    return realpathSync(path);
   } catch {
-    return false;
+    const parent = dirname(path);
+    return parent === path ? path : join(canonicalPath(parent), basename(path));
   }
+}
+
+function samePath(a: string, b: string): boolean {
+  return a === b || canonicalPath(a) === canonicalPath(b);
+}
+
+/** The published layout: the package around the bundled file, whose `pi.extensions` is only that file. */
+function manifestPackageDir(entry: string): string | undefined {
+  let dir = dirname(entry);
+  for (let i = 0; i < 3; i++) {
+    const listed: unknown = readJson(join(dir, "package.json")).pi?.extensions;
+    if (Array.isArray(listed) && listed.length && listed.every((e) => typeof e === "string" && resolve(dir, e) === entry)) return dir;
+    dir = dirname(dir);
+  }
+  return undefined;
 }
 
 /** What counts as cafe's own in pi's settings: the current entry, its package dir, and the old entry (#313). */
 function cafeTargets(source: string): { entry: string; packageDir?: string; legacy?: string } {
   const entry = resolve(source);
-  const packageDir = extensionPackageDir(source);
-  const legacy = packageDir ? join(packageDir, "src/index.ts") : undefined;
+  const repoDir = extensionPackageDir(source);
+  const packageDir = repoDir ?? manifestPackageDir(entry);
+  const legacy = repoDir ? join(repoDir, "src/index.ts") : undefined;
   return { entry, ...(packageDir ? { packageDir } : {}), ...(legacy && legacy !== entry ? { legacy } : {}) };
 }
 
