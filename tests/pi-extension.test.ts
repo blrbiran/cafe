@@ -365,10 +365,10 @@ describe("pi extension", () => {
     expect(entry.lastReplyTruncated).toBe(true);
     expect(entry.lastReplyLength).toBe(11 + 1985 + 19 + 180);
     const shown = pi.sent.find((s) => s.message.customType === "cafe-digest" && s.message.content.includes("NODE_TOO_OLD"))!;
-    expect(shown.message.content).toContain("chars; start and end shown");
+    expect(shown.message.content).toContain("chars; the middle is not shown");
     // v4-26 rev.3: the line names its Thread and how to read all of it.
     expect(shown.message.content).toMatch(/\[thread \w+\]/);
-    expect(shown.message.content).toMatch(/cafe_result\(\{ threadId: "\w+" \}\) reads it all/);
+    expect(shown.message.content).toMatch(/cafe_result\(\{ threadId: "\w+" \}\) before saying what worker#1@root did/);
   });
 
   it("observes failures omitted from the visible digest while busy", async () => {
@@ -1775,6 +1775,37 @@ describe("a TUI member waiting at a dialog (v4-25)", () => {
     expect(again?.messages).toBeUndefined();
   });
 
+  it("uses the running tool as the title of a pi custom dialog and forgets it when the tool ends", async () => {
+    const { root, pi } = await setup();
+    pi.setMode("tui");
+    const waiting = () => root.daemon.registry.all().find((r) => r.name === "widgets")?.waitingFor;
+    const tool = { toolName: "ask_user_question", toolCallId: "a" };
+    await pi.fire("tool_execution_start", tool, dir);
+    await pi.fire("ui_prompt_start", { kind: "custom" }, dir);
+    await waitFor(() => waiting()?.title === tool.toolName);
+    await pi.fire("ui_prompt_end", {}, dir);
+    await pi.fire("tool_execution_end", tool, dir);
+    await pi.fire("ui_prompt_start", { kind: "custom" }, dir);
+    await waitFor(() => waiting()?.kind === "custom" && !waiting()?.title);
+  });
+
+  it("reports only omp's built-in ask in a TUI and clears it on tool end", async () => {
+    process.env.CAFE_HOST_AGENT = "omp";
+    const { root, pi } = await setup();
+    pi.setMode("tui");
+    const waiting = () => root.daemon.registry.all().find((r) => r.name === "widgets")?.waitingFor;
+    const other = { toolName: "ask_user_question", toolCallId: "other" };
+    const ask = { toolName: "ask", toolCallId: "a", args: { html: "<form><fieldset><legend>Which branch?</legend><input name='branch'></fieldset></form>" } };
+    await pi.fire("tool_execution_start", other, dir);
+    await pi.fire("tool_execution_start", ask, dir);
+    await waitFor(() => waiting()?.kind === "ask");
+    expect(waiting()?.title).toBe("Which branch?");
+    await pi.fire("tool_execution_end", other, dir);
+    expect(waiting()?.kind).toBe("ask");
+    await pi.fire("tool_execution_end", ask, dir);
+    expect(waiting()).toBeUndefined();
+  });
+
   it("a dialog in a headless (rpc) session costs no status traffic", async () => {
     const { root, pi } = await setup();
     await pi.fire("ui_prompt_start", { type: "ui_prompt_start", reason: "ui_prompt", kind: "confirm", title: "x" }, dir);
@@ -1858,6 +1889,22 @@ describe("a result that arrives after the Order closed (#304)", () => {
     await run(pi, [asCustom(orders(pi)[1]!)]);
     await closed;
     expect((await start(pi, background))?.message).toBeUndefined();
+  });
+
+  it("adds the note to omp's first model context when a background wake skips before_agent_start", async () => {
+    process.env.CAFE_HOST_AGENT = "omp";
+    const { pi, c } = await setup();
+    const res = await c.ask({ body: "job", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 1);
+    const closed = untilClosed(c, res.threadId, res.orderId);
+    await runTurn(pi, "no result yet");
+    await closed;
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    const messages = [background.message];
+    const context = { type: "context", messages };
+    const result = await pi.fire("context", context, dir) as { messages: typeof messages } | undefined;
+    expect(result?.messages.at(-1)?.content).toContain(res.orderId);
+    expect(await pi.fire("context", context, dir)).toBeUndefined();
   });
 
   it("an explicit cafe_reply({ finalResult }) finishes the Order for the note too", async () => {

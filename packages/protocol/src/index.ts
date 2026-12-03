@@ -555,7 +555,7 @@ export function channelsOf(a: { channels?: string[] }): string[] {
  * clipped by the reporter; views quote it.
  */
 export const WaitingFor = z.object({
-  kind: z.enum(["select", "confirm", "input", "editor", "custom"]),
+  kind: z.enum(["select", "confirm", "input", "editor", "custom", "ask"]),
   // Untrusted model text shown in terminals and prompts: control characters (ESC/OSC, C1) removed.
   title: z.string().max(120).transform((t) => t.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")).optional(),
   since: z.number(),
@@ -1309,6 +1309,7 @@ export const ChannelDigest = z.object({
       parentThreadId: z.string().optional(),
       /** #123: the latest reply, so an observer can tell a real answer from a silent close. */
       lastReplier: z.string().optional(),
+      lastReplierAddress: z.string().optional(),
       lastReplyAt: z.number().optional(),
       /**
        * A preview: a reply over 400 chars keeps its first 120 and last 280 chars joined by " … "

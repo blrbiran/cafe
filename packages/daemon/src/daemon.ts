@@ -2143,6 +2143,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
             const clipped = latest.text.length > DIGEST_PREVIEW_CHARS;
             return {
               lastReplier: latest.agentId,
+              lastReplierAddress: latest.address ?? this.registry.get(latest.agentId)?.address,
               lastReplyAt: latest.at,
               lastReplyText: clipped ? digestPreview(latest.text) : latest.text,
               ...(clipped ? { lastReplyTruncated: true, lastReplyLength: latest.text.length } : {}),
