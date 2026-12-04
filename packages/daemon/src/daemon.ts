@@ -2034,7 +2034,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!team.authoritative) return { ids: [], failure: "loose_team" };
     if (leads.length !== 1 || leads[0]!.observer) return { ids: [], failure: "no_orchestrator" };
     const online = this.registry.all().filter((r) => this.isTeamMember(r, team) && (r.member ?? r.name) === leads[0]!.name &&
-      r.role === "barista" && !r.observer && r.status !== "offline" && (this.rootOnline || r.host === this.host || this.peerUrls.has(r.host)));
+      r.role === "barista" && !r.observer && r.status !== "offline" && (this.hasOrderRoute(r.host)));
     if (online.length !== 1) return { ids: [], failure: "team_offline" };
     if (online[0]!.agentId === sender.id) return { ids: [], failure: "self_delivery" };
     return { ids: [online[0]!.agentId] };
@@ -3817,9 +3817,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const needsHuman = Boolean(p.escalate && !p.to && !p.broadcast && parent?.humanClarifications &&
       parent.from.id.startsWith("cli:") && peer && this.agents.get(from.id) === peer &&
       this.wasDelivered(parent, from.id, this.host, true));
-    if (needsHuman && parent!.from.host !== this.host && (!this.rootOnline ||
-      (!this.isRoot && !this.rootSupports("human-clarifications")) ||
-      !this.daemons().some((d) => d.host === parent!.from.host && d.online && d.features?.includes("human-clarifications")))) {
+    if (needsHuman && parent!.from.host !== this.host && !this.canPublishClarificationTo(parent!.from.host)) {
       throw new RpcError("parent_unavailable", "the original requester’s Host is offline or does not support human clarifications");
     }
     // Follow-up: continue an existing Thread. An escalation is always a NEW sub-Thread: one open
@@ -4120,7 +4118,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private liveRequester(from: Party): Party | undefined {
     const rec = this.registry.get(from.id);
     const live = (r: AgentRecord | undefined): boolean => !!r && r.role === "barista" && r.host === from.host && r.status !== "offline" &&
-      (r.host === this.host ? this.agents.has(r.agentId) : this.rootOnline);
+      this.hasOrderRecipientRoute(r.agentId, r.host);
     if (live(rec)) return from;
     // #208: after a restart the old registry record is gone, so fall back to the roster identity
     // recorded on the Thread. Only a roster member has an identity to resume; a plain same-named
@@ -4249,6 +4247,27 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return { targets: [recipient.id], mode: "unicast", reason: "answer to the original clarification requester", router: "explicit", candidates: [] };
   }
 
+  /** Publisher capability is a fact from the live Root link, not from a dialable address. */
+  private readonly clarificationHosts = new WeakMap<Peer, Set<string>>();
+
+  private canPublishClarificationTo(host: string): boolean {
+    if (this.isRoot) {
+      const target = this.daemonRecords.get(host);
+      return !!target?.online && !!target.features?.includes("human-clarifications");
+    }
+    return this.rootOnline && this.rootSupports("human-clarifications") &&
+      (host === this.rootHost || this.clarificationHosts.get(this.uplink!)?.has(host) === true);
+  }
+
+  /** A candidate route, not proof that a particular Agent is running or accepted an Order. */
+  private hasOrderRoute(host: string): boolean {
+    return this.rootOnline || host === this.host || this.peerUrls.has(host);
+  }
+
+  private hasOrderRecipientRoute(agentId: string, host: string): boolean {
+    return host === this.host ? this.agents.has(agentId) : this.hasOrderRoute(host);
+  }
+
   private eligible(order: Order): AgentRecord[] {
     const excluded = new Set([order.from.id, ...order.chain]);
     const channel = order.channel ?? DEFAULT_CHANNEL;
@@ -4257,7 +4276,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       .filter((r) => r.role === "barista" && r.status !== "offline" && !excluded.has(r.agentId))
       .filter((r) => !r.observer && channelsOf(r).includes(channel))
       .filter((r) => this.inTeamRoster(r))
-      .filter((r) => this.rootOnline || r.host === this.host || this.peerUrls.has(r.host));
+      .filter((r) => this.hasOrderRoute(r.host));
   }
 
   /**
@@ -4344,7 +4363,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // Order (review finding).
       const r = this.registry.get(id);
       return !!r && r.role === "barista" && !r.observer && this.inTeamRoster(r) &&
-        (this.rootOnline || r.host === this.host || this.peerUrls.has(r.host));
+        (this.hasOrderRoute(r.host));
     };
     if (followUp.isFollowUp && !order.to && !broadcast) {
       // v4-13: a follow-up goes to the previous turn's final responders, then to that turn's
@@ -5243,7 +5262,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (t.status !== "open" || t.targets.get(agentId) !== "pending") return;
       const recipient = this.registry.get(agentId);
       const reachable = recipient && recipient.status !== "offline" &&
-        (recipient.host === this.host ? this.agents.has(agentId) : this.rootOnline || this.peerUrls.has(recipient.host));
+        this.hasOrderRecipientRoute(agentId, recipient.host);
       if (!reachable) {
         this.resumeReplacementDispatch(t, agentId);
         return;
@@ -5273,7 +5292,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       if (t.status !== "open" || t.targets.get(agentId) !== "pending") return;
       const rec = this.registry.get(agentId);
-      if (!rec || rec.status === "offline" || !(rec.host === this.host ? this.agents.has(agentId) : this.rootOnline)) {
+      if (!rec || rec.status === "offline" || !this.hasOrderRecipientRoute(agentId, rec.host)) {
         this.armAck(t, agentId);
         return;
       }
@@ -5356,8 +5375,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const t = this.tracking.get(env.orderId);
     if (!t || t.status !== "open") return;
     const ev = env.event;
-    if (t.order.clarificationRecipient && "agentId" in ev &&
-      (ev.agentId !== t.order.clarificationRecipient.id || env.host !== t.order.clarificationRecipient.host)) return;
+    if (t.order.clarificationRecipient && "agentId" in ev) {
+      const recipient = t.order.clarificationRecipient;
+      const ownerDecision = ev.type === "order.final-accepted" || ev.type === "order.failed" || ev.type === "order.dispatch-failed";
+      // Acknowledgements and replies name the actual recipient Host. A normalized final or
+      // a failure recorded by the dispatching owner is also valid for that exact recipient.
+      if (ev.agentId !== recipient.id || (env.host !== recipient.host && !(ownerDecision && env.host === t.order.from.host))) return;
+    }
     switch (ev.type) {
       case "order.acked":
         if (t.targets.get(ev.agentId) !== "pending") break;
@@ -6255,8 +6279,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         this.scheduleMeta(meta);
       }
     }
-    // Fan out first: tracking may synchronously emit follow-up events (e.g. order.closed).
+    this.publishRecordedEvent(env, meta, opts);
+    if (tracking && env.event.type === "order.replied") this.acceptAgentFinal(tracking, env);
+    if (!opts.replaying && (event.type === "order.created" || event.type === "order.replaced" || event.type === "order.assigned" || event.type === "order.delivered" || event.type === "order.replied")) {
+      const assignmentId = event.type === "order.assigned" ? event.assignment.assignmentId
+        : event.type === "order.delivered" ? event.assignmentId : undefined;
+      const threads = new Set([env.threadId, ...this.store.pendingDependentThreads(env.eventId, env.orderId, assignmentId)]);
+      for (const threadId of threads) this.replayAssignmentEvents(threadId, opts);
+    }
+  }
 
+  /** Publish after journal/projection handling (or immediately for a live-only heartbeat). */
+  private publishRecordedEvent(env: ThreadEnvelope, meta: ThreadMeta | undefined, opts: { skipTrack?: boolean; from?: Peer }): void {
+    // Fan out first: tracking may synchronously emit follow-up events (e.g. order.closed).
     const parent = meta && this.linkedParent(meta);
     const subscribers = new Set(this.subscribers.get(env.threadId));
     if (parent?.from.host === this.host) {
@@ -6291,13 +6326,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     else if (env.event.type === "order.declined" && !env.event.skipped) this.recordOutcome(env, env.event.agentId, "declined", env.event.unavailable);
     else if (env.event.type === "order.failed" && env.event.agentId) this.recordOutcome(env, env.event.agentId, "failed");
     if (!opts.skipTrack) this.track(env);
-    if (tracking && env.event.type === "order.replied") this.acceptAgentFinal(tracking, env);
-    if (!opts.replaying && (event.type === "order.created" || event.type === "order.replaced" || event.type === "order.assigned" || event.type === "order.delivered" || event.type === "order.replied")) {
-      const assignmentId = event.type === "order.assigned" ? event.assignment.assignmentId
-        : event.type === "order.delivered" ? event.assignmentId : undefined;
-      const threads = new Set([env.threadId, ...this.store.pendingDependentThreads(env.eventId, env.orderId, assignmentId)]);
-      for (const threadId of threads) this.replayAssignmentEvents(threadId, opts);
-    }
   }
 
   private acceptAgentFinal(t: Tracking, env: ThreadEnvelope): void {
@@ -7489,7 +7517,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (x.agentId) this.notifyAgent(x.agentId, Methods.teamRoster, { update: x.update });
       return {};
     });
-    peer.on(Methods.daemonsChanged, (list: DaemonRecord[]) => this.learnPeers(list));
+    peer.on(Methods.daemonsChanged, (list: DaemonRecord[]) => {
+      if (this.uplinkSocket !== ws) return;
+      // TLS sends this before replying to host/ready. Associate it with this Peer
+      // now, but only consult the snapshot through the active uplink.
+      this.clarificationHosts.set(peer, new Set(list.filter((d) => d.online && d.features?.includes("human-clarifications")).map((d) => d.host)));
+      this.learnPeers(list);
+    });
     peer.on(Methods.rootMoved, (x: { addresses?: string[] }) => this.rememberRootAddresses(x?.addresses ?? []));
     peer.on(Methods.hostForgotten, (x: { host: string }) => this.onHostForgotten(x));
     peer.on(Methods.hostIdentity, (x: { displayName?: string; aliases?: string[]; removeAliases?: string[]; legacyAliases?: string[] }) => {
