@@ -30,19 +30,19 @@
 
 **Files:** `scripts/perf-store.ts` only. Keep `npm run perf:store` and the JSON report; distinguish `scanned` from actual `indexEvents`.
 
-- [ ] Add assertions that the actual FTS row count and dedupe count are both 40,000. Run `npm run perf:store` and confirm the old 20-row fixture fails with no JSON report.
-- [ ] Write 20 unique events per Thread with matching `threadId`/`orderId` and event IDs disjoint across all files. Put a fixed needle at one known final reply. In raw scan and indexed query, require that exact event/Thread/Order hit, not just a nonempty result. Exclude assertions and row-count probes from timed phases and explicitly label the two operations as distinct.
-- [ ] Run the script again and verify counts/identity, including no added heartbeat index entries.
+- [x] Add assertions that the actual FTS row count and dedupe count are both 40,000. Run `npm run perf:store` and confirm the old 20-row fixture fails with no JSON report.
+- [x] Write 20 unique events per Thread with matching `threadId`/`orderId` and event IDs disjoint across all files. Put a fixed needle at one known final reply. In raw scan and indexed query, require that exact event/Thread/Order hit, not just a nonempty result. Exclude assertions and row-count probes from timed phases and explicitly label the two operations as distinct.
+- [x] Run the script again and verify counts/identity, including no added heartbeat index entries.
 
 ### Task 2: Aggregate outcomes once per read
 
 **Files:** `tests/teams-api.test.ts` (contract); `packages/daemon/src/daemon.ts` (`teams()` and `channels()`).
 
-- [ ] Add a scratch Root test with three published teams, two on one channel and one on an empty channel; seed done, cancelled, and failed rows in the first channel and terminal rows in an unrostered second historical channel. Assert exact relevant channel and team lists, `doneThreads = done + cancelled`, separate failed counts, conflict flag on the shared channel, absent counters on empty channel, and at most one `channelOutcomes` call per request. Insert one more result and assert a new read sees it.
-- [ ] Run the test before the patch and confirm the old per-team aggregate fails the call count.
-- [ ] In `teams()`, get rosters and skip aggregate on the empty list; get outcomes once outside mapping. In `channels()`, group minimal live roster descriptors by channel once instead of building the whole team view. Keep the public outputs/filters as-is and leave `Store` SQL unchanged.
-- [ ] Run `npm test -- --maxWorkers=1 tests/teams-api.test.ts tests/store-channel.test.ts tests/channel-hide.test.ts`. Commit reviewed changes after checks, with the required attribution.
+- [x] Add a scratch Root test with three published teams, two on one channel and one on an empty channel; seed done, cancelled, and failed rows in the first channel and terminal rows in an unrostered second historical channel. Assert exact relevant channel and team lists, `doneThreads = done + cancelled`, separate failed counts, conflict flag on the shared channel, absent counters on empty channel, and at most one `channelOutcomes` call per request. Insert one more result and assert a new read sees it.
+- [x] Run the test before the patch and confirm the old per-team aggregate fails the call count.
+- [x] In `teams()`, get rosters and skip aggregate on the empty list; get outcomes once outside mapping. In `channels()`, group minimal live roster descriptors by channel once instead of building the whole team view. Keep the public outputs/filters as-is and leave `Store` SQL unchanged.
+- [x] Run `npm test -- --maxWorkers=1 tests/teams-api.test.ts tests/store-channel.test.ts tests/channel-hide.test.ts`. Commit reviewed changes after checks, with the required attribution.
 
 ### Integration gate
 
-- [ ] Independently review the change set, rerun default `npm test`, root/Web typechecks, offline routing eval, and isolated Web build/install release smoke. Do not replace the local Web build. Update the handoff with the release evidence and next #321 gate before merging/pushing. No live storage migration.
+- [x] Independently review the change set, rerun default `npm test`, root/Web typechecks, offline routing eval, and isolated Web build/install release smoke. Do not replace the local Web build. Update the handoff with the release evidence and next #321 gate before merging/pushing. No live storage migration.
