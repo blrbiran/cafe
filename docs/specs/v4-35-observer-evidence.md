@@ -32,6 +32,8 @@ Round 63 fixed two evidence errors adjacent to this design: an asking Agent's ex
 
 ## Model-backed acceptance, not yet run
 
+Round 64 added the [offline two-OMP-role qualification replay](v4-40-observer-acceptance-replay.md). Its checked-in script has no paid mode. It proves the explicit review, exact read and parent reply can flow through both runtime extensions; a scripted positive result is not a semantic pass. The requester-visible coverage feature above was deliberately left out of this round.
+
 Use an isolated Root and scratch runtime profiles with a synthetic roster. Obtain approval for the specific paid replay, provider, request cap and stop condition. Keep the worker scripted and the observer and front door read-only; capture provider phases, tool calls, original and follow-up journal events, and the final parent reply. Keep real workspace paths, credentials, and tester records out of the inputs.
 
 1. Ask for an initial observer snapshot. Acknowledge what was visible at that point; neither this acknowledgement nor a passive digest constitutes a review of future work. Settle the snapshot; verify ordinary work and its digest start zero observer turns before the explicit end question. Count unrelated failure wakes separately.
