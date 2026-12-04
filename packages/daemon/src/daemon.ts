@@ -1858,7 +1858,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** The live team view used by /api/teams and the Web. */
   teams() {
-    return this.liveRosters()
+    const rosters = this.liveRosters();
+    if (!rosters.length) return [];
+    const outcomes = this.store.channelOutcomes();
+    return rosters
       .map((t) => {
         const agents = this.registry.all().filter((r) => r.host === t.host && r.team === t.team && r.teamChannel === t.channel);
         const roster = t.members.map((m) => {
@@ -1874,7 +1877,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           };
         });
         const threads = [...this.metas.values()].filter((m) => (m.channel ?? DEFAULT_CHANNEL) === t.channel);
-        const outcome = this.store.channelOutcomes().get(t.channel);
+        const outcome = outcomes.get(t.channel);
         return {
           ...t,
           // A child sees the network registry (and therefore whether any member is online) but only
@@ -1914,16 +1917,18 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   channels(opts: { all?: boolean } = {}) {
     const hiddenMarks = this.store.getKv<Record<string, number>>("hiddenChannels") ?? {};
-    const all = this.teams();
     const stats = new Map(this.store.channelStats().map((s) => [s.channel, s]));
     const outcomes = this.store.channelOutcomes();
-    for (const t of all) {
-      const s = stats.get(t.channel) ?? { channel: t.channel, threads: 0, lastActivityAt: 0, contentActivityAt: 0 };
-      stats.set(t.channel, s);
+    const teamsByChannel = new Map<string, { team: string; host: string }[]>();
+    for (const { team, host, channel } of this.liveRosters()) {
+      const teams = teamsByChannel.get(channel) ?? [];
+      teams.push({ team, host });
+      teamsByChannel.set(channel, teams);
+      if (!stats.has(channel)) stats.set(channel, { channel, threads: 0, lastActivityAt: 0, contentActivityAt: 0 });
     }
     return [...stats.values()]
       .map((s) => {
-        const teams = all.filter((t) => t.channel === s.channel).map((t) => ({ team: t.team, host: t.host }));
+        const teams = teamsByChannel.get(s.channel) ?? [];
         const outcome = outcomes.get(s.channel);
         return {
           name: s.channel,
