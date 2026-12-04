@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { TeamSpec } from "@cafe/protocol";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { TeamSpec, type ThreadMeta } from "@cafe/protocol";
 import { FAST, barista, customer, identity, startDaemon, waitFor } from "./helpers.ts";
 
 const cleanup: Array<() => Promise<void> | void> = [];
@@ -17,6 +17,49 @@ const publishedTeam = TeamSpec.parse({
 });
 
 describe("team records and team addressing", () => {
+  it("reads channel outcomes once per list while keeping each channel's own counts", async () => {
+    const d = await startDaemon("tm-outcomes", { mode: "root" });
+    cleanup.push(d.stop);
+    for (const [name, channel] of [["first", "shared"], ["second", "shared"], ["third", "empty"]] as const) {
+      d.daemon.publishRoster(d.home, TeamSpec.parse({ name, channel, members: [{ name: "orch", duty: "orchestrator" }] }));
+    }
+    const put = (id: string, channel: string, status: ThreadMeta["status"]) => {
+      d.daemon.store.putThread({
+        threadId: id, orderId: `order-${id}`, kind: "order", channel, status,
+        from: { id: "cli:test", address: `cli@${d.daemon.host}`, host: d.daemon.host },
+        targets: [], summary: id, summaryTurn: 1, createdAt: 1, file: `${d.home}/${id}.jsonl`, turns: 1, replies: [], declines: [],
+      });
+    };
+    put("a", "shared", "done");
+    put("b", "shared", "cancelled");
+    put("c", "shared", "failed");
+    put("d", "history", "failed");
+    put("e", "history", "failed");
+    const aggregate = vi.spyOn(d.daemon.store, "channelOutcomes");
+    const get = async (path: string) => {
+      aggregate.mockClear();
+      const response = await fetch(`http://${d.addr}/api/${path}`);
+      expect(response.status).toBe(200);
+      return await response.json() as Record<string, unknown>[];
+    };
+    const teams = await get("teams");
+    expect(teams.map(({ team, channel, doneThreads, failedThreads }) => [team, channel, doneThreads, failedThreads])).toEqual([
+      ["first", "shared", 2, 1], ["second", "shared", 2, 1], ["third", "empty", undefined, undefined],
+    ]);
+    const teamAggregates = aggregate.mock.calls.length;
+    const channels = await get("channels");
+    expect(channels).toEqual([
+      { name: "empty", threads: 0, teams: [{ team: "third", host: d.daemon.host }] },
+      { name: "history", threads: 2, lastActivityAt: 1, failedThreads: 2, doneThreads: 0, teams: [] },
+      { name: "shared", threads: 3, lastActivityAt: 1, failedThreads: 1, doneThreads: 2, conflict: true,
+        teams: [{ team: "first", host: d.daemon.host }, { team: "second", host: d.daemon.host }] },
+    ]);
+    const channelAggregates = aggregate.mock.calls.length;
+    put("f", "history", "done");
+    expect((await get("channels")).find(({ name }) => name === "history")).toMatchObject({ doneThreads: 1, failedThreads: 2 });
+    expect([teamAggregates, channelAggregates]).toEqual([1, 1]);
+  });
+
   it("lists the roster with online members and routes to the orchestrator", async () => {
     const d = await startDaemon("tm1", { mode: "root", timing: { ...FAST, graceMs: 60 } });
     cleanup.push(d.stop);
