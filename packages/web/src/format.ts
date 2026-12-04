@@ -47,16 +47,6 @@ export function cardTime(meta: { createdAt: number; lastActivityAt?: number }): 
   return meta.lastActivityAt ?? meta.createdAt;
 }
 
-export function relTime(at: number | undefined, nowMs: number): string {
-  if (!at) return "—";
-  const s = Math.round((nowMs - at) / 1000);
-  if (s < 5) return "just now";
-  if (s < 60) return `${s}s ago`;
-  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
-  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
-  return new Date(at).toLocaleDateString();
-}
-
 export function clock(at: number | undefined): string {
   if (!at) return "—";
   const d = new Date(at);

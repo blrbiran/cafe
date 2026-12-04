@@ -12,13 +12,6 @@ export function readLeaf(home: string, host: string): { cert: string; key: strin
   return { cert: readFileSync(p.leafCertPath, "utf8"), key: readFileSync(p.leafKeyPath, "utf8") };
 }
 
-/** The child key saved before enrollment, paired with its not-yet-issued certificate. */
-export function readPendingHostKey(home: string, host: string): { cert: ""; key: string } | undefined {
-  const p = tlsPaths(home, host);
-  if (!existsSync(p.leafKeyPath)) return undefined;
-  return { cert: "", key: readFileSync(p.leafKeyPath, "utf8") };
-}
-
 export function writeLeaf(home: string, host: string, leaf: { cert: string; key: string }): void {
   const p = tlsPaths(home, host);
   mkdirSync(join(p.leafCertPath, ".."), { recursive: true });
