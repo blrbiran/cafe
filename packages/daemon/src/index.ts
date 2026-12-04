@@ -273,6 +273,8 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
       : undefined;
   let server: ServerHandle;
   try {
+    // A partially committed cancellation must be terminal before the first actor can reconnect.
+    daemon.repairInterruptedCancellations();
     server = await startServer(daemon, { port: config.port, webDist: opts.webDist, tlsPort: security.port, tls: tlsOpts });
   } catch (e) {
     release();

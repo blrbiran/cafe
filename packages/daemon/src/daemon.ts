@@ -1661,9 +1661,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         throw new RpcError("not_found", "no matching Order this agent asked");
       }
       const result = await this.orderResult(p.threadId, p.orderId);
+      if (!result?.order) throw new RpcError("not_found", "no matching Order this agent asked");
       const declines = this.store.readOrderEvents(meta.file, p.orderId).flatMap(({ event }) =>
         event.type === "order.declined" ? [{ agentId: event.agentId, ...this.declinerAddress(event.agentId, meta), reason: event.reason, ...(event.unavailable ? { unavailable: true, ...(typeof event.started === "boolean" ? { started: event.started } : {}) } : {}) }] : []);
-      return { threadId: p.threadId, orderId: p.orderId, status: meta.orderId === p.orderId ? meta.status : "done", replies: result?.replies ?? [], reports: result?.reports ?? [], declines };
+      return { threadId: p.threadId, orderId: p.orderId, status: result.status, replies: result.replies, reports: result.reports, declines };
     });
     // v4-26 rev.3: a roster observer reads a Thread of its own roster channels. Identity fields are
     // client-supplied, so only a loopback connection plus this Host's authoritative roster authorize.
@@ -5505,13 +5506,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * child on another Host is covered by the projection, not by writing to a Thread we do not own.
    */
   private noteChildClosed(t: Tracking, status: "done" | "failed" | "cancelled"): void {
-    const parentThreadId = t.order.parentThreadId;
-    if (!parentThreadId) return;
+    const { parentThreadId, parentOrderId } = t.order;
+    if (!parentThreadId || !parentOrderId) return;
     // A clarification closes itself `done` the moment it is asked (it becomes a turn once the
     // person answers). That is not a finished child; the answer turn carries the real outcome.
     if (t.order.needsHuman) return;
     const parent = this.metas.get(parentThreadId) ?? this.store.getThread(parentThreadId);
     if (!parent || parent.from.host !== this.host) return;
+    const parentOrder = this.findParentOrder(parentOrderId, parentThreadId);
+    if (parentOrder?.orderId !== parentOrderId || parentOrder.threadId !== parentThreadId || parentOrder.from.host !== this.host) return;
     // Deduplicate: a replay or a recovery must not append the event twice.
     const seen = this.store.findLastEvent(parent.file, (env) =>
       env.event.type === "subthread.closed" && env.event.childThreadId === t.order.threadId);
@@ -5521,7 +5524,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // journal's whole reply (the same source as #123's full answers).
     const lastReply = own ? this.fullLatestReply(own)?.reply : undefined;
     this.recordEvent({
-      eventId: ulid(), threadId: parentThreadId, orderId: parent.orderId, host: this.host, at: Date.now(),
+      eventId: ulid(), threadId: parentThreadId, orderId: parentOrderId, host: this.host, at: Date.now(),
       ...(this.tlsContext?.network ? { eventHostId: this.hostId } : {}),
       event: {
         type: "subthread.closed",
@@ -6673,6 +6676,43 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   // -------------------------------------------------------------------------
   // Recovery after a restart
   // -------------------------------------------------------------------------
+
+  /** Repair committed local cancellations before any client can reconnect or create a new turn. */
+  repairInterruptedCancellations(): void {
+    let cursor: { createdAt: number; threadId: string } | undefined;
+    while (true) {
+      const page = this.store.openThreadsPage(1000, cursor);
+      if (!page.length) return;
+      for (const meta of page) {
+        const { threadId, orderId } = meta;
+        const events = this.store.readOrderEvents(meta.file, orderId).filter((env) =>
+          env.threadId === threadId && env.host === this.host && (env.eventHostId === undefined || env.eventHostId === this.hostId));
+        // The normal recovery path owns a committed replacement of this indexed Order.
+        if (events.some(({ event }) => event.type === "order.replaced" && event.previousOrderId === orderId)) continue;
+        if (!events.some((env) => env.orderId === orderId && env.event.type === "order.cancelled")) continue;
+        const created = events.find((env) => env.orderId === orderId &&
+          (env.event.type === "order.created" || env.event.type === "order.replaced"))?.event;
+        if (created?.type !== "order.created" && created?.type !== "order.replaced") continue;
+        const order = created.order;
+        if (order.threadId !== threadId || order.orderId !== orderId || order.from.host !== this.host) continue;
+        const close = events.findLast((env) => env.orderId === orderId && env.event.type === "order.closed");
+        if (close) {
+          const repaired = this.updateMeta(close);
+          if (repaired) this.writeMeta(repaired);
+        } else {
+          this.emitEvent(order, { type: "order.closed", status: "cancelled" });
+          // The general writer can skip a close when the journal already has one. A conflicting
+          // record is not owner evidence and must not let this Order re-enter delivery tracking.
+          const persisted = this.store.getThread(threadId);
+          if (persisted?.orderId !== orderId || persisted.status !== "cancelled") {
+            throw new Error(`could not repair interrupted cancellation for Order ${orderId}: the exact cancelled close was not persisted`);
+          }
+        }
+      }
+      const last = page.at(-1)!;
+      cursor = { createdAt: last.createdAt, threadId: last.threadId };
+    }
+  }
 
   /**
    * Re-arm delivery tracking for Orders that originated here and were still open
@@ -8392,8 +8432,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const finalReplyAt = replies.at(-1)?.at ?? meta.finalReplyAt;
     const taskStatus = projectTaskStatus({ ...meta, finalReplyAt }, this.localTaskChildren(threadId, orderId), false);
     // r55 (#291): who asked and what, from the same read (the HTTP view prints it; agent RPCs ignore it).
-    const created = events.find(({ event }) => event.type === "order.created")?.event;
-    const order = created?.type === "order.created" ? { from: created.order.from.address, body: created.order.body } : undefined;
+    const created = events.find(({ event }) => (event.type === "order.created" || event.type === "order.replaced") &&
+      event.order.threadId === threadId && event.order.orderId === orderId)?.event;
+    const order = created?.type === "order.created" || created?.type === "order.replaced"
+      ? { from: created.order.from.address, body: created.order.body } : undefined;
     return { status: meta.status, taskStatus, finalReplyAt, replies, reports, ...(order ? { order } : {}) };
   }
 
