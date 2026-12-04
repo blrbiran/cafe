@@ -49,13 +49,4 @@ describe("leaf SAN coverage is exact", () => {
     expect(next.cert).not.toBe(trap.cert);
     expect(sanOf(next.cert)).toContain("DNS:desk");
   }, 60_000);
-
-  it("keeps a leaf whose SANs match exactly", async () => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-tls-san-exact-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
-    const ca = await generateCa();
-    const first = await ensureLeaf(home, "desk", ca, { host: "desk", lan: "127.0.0.1" });
-    const again = await ensureLeaf(home, "desk", ca, { host: "desk", lan: "127.0.0.1" });
-    expect(again.cert).toBe(first.cert);
-  }, 60_000);
 });

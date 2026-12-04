@@ -139,13 +139,6 @@ async function call<T>(method: string, path: string, body?: unknown, signal?: Ab
   return data as T;
 }
 
-export interface AgentStats {
-  answered: number;
-  declined: number;
-  failed: number;
-  lastAnsweredAt?: number;
-}
-
 export interface BaristaInfo {
   dir: string;
   agent: string;
@@ -263,7 +256,6 @@ export const api = {
     return call<CancelResult>("POST", `/api/threads/${encodeURIComponent(threadId)}/orders/${encodeURIComponent(orderId)}/cancel`, undefined, undefined, orderOwnerKey());
   },
   kick: (agentId: string) => call<{}>("DELETE", `/api/agents/${encodeURIComponent(agentId)}`),
-  agentStats: (since: number) => call<Record<string, AgentStats>>("GET", `/api/agents/stats?since=${since}`),
   /** Last 7 days per Barista identity (`name@host`); survives Barista restarts. */
   routingHints: () => call<{ learn: boolean; hints: Record<string, RoutingHint> }>("GET", "/api/routing/hints"),
   health: () => call<{ ok: boolean; host: string; isRoot: boolean; router: string; model?: string; error?: string; version?: string }>("GET", "/api/health"),

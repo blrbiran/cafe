@@ -1,6 +1,6 @@
 # Cafe #319：架构演进总纲
 
-本文供维护 Cafe 的人和 agent 使用。先看目标结构与阶段门禁，再看 [Round 65 的存储决策和证据](../superpowers/specs/2026-12-04-cafe-core-architecture-design.md)及[首个 Order 切片](2026-12-04-order-storage-slice.md)。本文不是生产迁移手册；未实现的设计和容量目标不代表当前发布能力。
+本文供维护 Cafe 的人和 agent 使用。先看目标结构与阶段门禁，再看 [Round 65 的存储决策和证据](../superpowers/specs/2026-12-04-cafe-core-architecture-design.md)、[首个 Order 切片](2026-12-04-order-storage-slice.md)及[模块收敛与性能验收细则](../superpowers/specs/2026-12-04-cafe-module-consolidation-design.md)。本文不是生产迁移手册；未实现的设计和容量目标不代表当前发布能力。
 
 ## 目标与选型
 

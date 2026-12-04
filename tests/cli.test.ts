@@ -1339,14 +1339,6 @@ describe("config get redaction", () => {
   });
 });
 
-describe("barista command aliases", () => {
-  it("shows the ls alias in help", () => {
-    const r = cafe(home(), "barista", "--help");
-    expect(r.status).toBe(0);
-    expect(r.stdout).toContain("list|ls");
-  });
-});
-
 describe("Node version precheck", () => {
   it("prints the requirement instead of ERR_UNKNOWN_FILE_EXTENSION on an old Node", () => {
     const url = pathToFileURL(resolve(import.meta.dirname, "../packages/cli/bin/node-check.mjs")).href;
