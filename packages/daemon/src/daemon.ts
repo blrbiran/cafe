@@ -4166,7 +4166,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const committed = this.store.findLastEvent(meta.file, ({ event }) => event.type === "order.created" && !!event.order.clarificationRecipient);
     if (committed?.event.type === "order.created" || meta.turns > 1) {
       const answer = committed?.event.type === "order.created" ? committed.event.order : undefined;
-      if (answer?.body === text) return { orderId: answer.orderId, threadId, decision };
+      if (answer?.body === text) {
+        const terminal = this.closingEvent(threadId, answer.orderId);
+        // A failed delivery is not an accepted answer. Once the exact requester is reachable,
+        // resume that same answer instead of returning its terminal failure forever.
+        if (terminal?.event.type === "order.closed" && terminal.event.status === "failed") {
+          return this.retryFailedClarification(meta, answer);
+        }
+        return { orderId: answer.orderId, threadId, decision };
+      }
       throw new RpcError("conflict", "this clarification already has an answer");
     }
     if (!this.closingEvent(threadId, meta.clarification.orderId)) throw new RpcError("conflict", "the clarification is still being published; retry shortly");
@@ -4241,6 +4249,43 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.emitEvent(order, { type: "order.routed", decision, deadlineAt: tracking.deadlineAt });
     this.dispatch(tracking, requesterId);
     return { orderId: order.orderId, threadId, decision };
+  }
+
+  /** Resume an already committed answer after a transient dispatch failure; never create a new answer. */
+  private retryFailedClarification(meta: ThreadMeta, answer: Order): CreatedOrder {
+    const requester = this.liveRequester(answer.clarificationRecipient!);
+    if (!requester || requester.id !== answer.clarificationRecipient!.id) {
+      throw new RpcError("requester_offline", "the member who asked is offline; the recorded answer can be retried when that member returns");
+    }
+    const decision = this.clarificationAnswerRoute(requester);
+    const creation = this.store.findLastEvent(meta.file, (env) => env.orderId === answer.orderId && env.event.type === "order.created");
+    if (!creation) throw new RpcError("not_found", "the recorded clarification answer cannot be read");
+    const previous = this.tracking.get(answer.orderId);
+    if (previous) this.finishTracking(previous, "failed");
+    const assignments = new Map<string, OrderAssignmentDelivery>();
+    for (const env of this.store.readOrderEvents(meta.file, answer.orderId)) {
+      if (env.event.type !== "order.assigned") continue;
+      const reference = OrderAssignmentReference.safeParse(env.event.assignment);
+      if (!reference.success) continue;
+      const assignment = reference.data;
+      assignments.set(assignment.targetAgentId, {
+        assignment, ownerHostId: this.hostId, orderCreatedEventId: creation.eventId, assignmentEventId: env.eventId,
+        creation: creation as OrderAssignmentDelivery["creation"], assignmentEvent: env as OrderAssignmentDelivery["assignmentEvent"],
+      });
+    }
+    const tracking: Tracking = {
+      order: answer, creation: creation as OrderAssignmentDelivery["creation"], assignments,
+      status: "open", replied: false, targets: new Map([[requester.id, "pending"]]), candidates: [], timers: new Map(),
+      deadlineAt: Date.now() + this.timing.unicastDeadlineMs, decision,
+    };
+    this.tracking.set(answer.orderId, tracking);
+    const reopened = { ...meta, status: "delivering" as const, closedAt: undefined };
+    this.metas.set(meta.threadId, reopened);
+    this.writeMeta(reopened);
+    this.knownOrders.set(answer.orderId, answer);
+    this.armAck(tracking, requester.id);
+    this.dispatch(tracking, requester.id);
+    return { orderId: answer.orderId, threadId: meta.threadId, decision };
   }
 
   private clarificationAnswerRoute(recipient: Party): RoutingDecision {

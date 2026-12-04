@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { barista, FAST, identity, startDaemon, waitFor } from "./helpers.ts";
 import { startEnrolledChild } from "./tls-helpers.ts";
+import { CafeClient } from "@cafe/protocol/client";
+import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
 
 const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -12,7 +14,7 @@ afterEach(async () => {
 
 type Created = { threadId: string; orderId: string; decision: { needsHuman?: boolean } };
 
-it.each(["direct", "retry", "stale"] as const)("handles a synchronized clarification with Root offline (%s)", async (mode) => {
+it.each(["direct", "retry", "stale", "revived"] as const)("handles a synchronized clarification with Root offline (%s)", async (mode) => {
   const temp = mkdtempSync(join(tmpdir(), "cafe-clarification-direct-"));
   cleanup.push(() => rmSync(temp, { recursive: true, force: true }));
   const home = (name: string) => {
@@ -28,11 +30,15 @@ it.each(["direct", "retry", "stale"] as const)("handles a synchronized clarifica
   const remote = await startEnrolledChild(root, "clar-worker", { home: home("worker"), timing });
   cleanup.push(remote.stop);
   const received: string[] = [];
-  const worker = await barista(remote.addr, identity("tester"), async (h) => {
+  const resumeFile = join(temp, "worker-resume.json");
+  const workerClient = new CafeClient({ daemon: remote.addr, resumeStore: managedAgentResumeStore(resumeFile) });
+  workerClient.onOrder(async (h) => {
     if (h.order.clarificationRecipient) received.push(h.order.orderId);
     await h.ack();
     await h.reply(h.order.clarificationRecipient ? "used the answer" : "need the syntax decision");
   });
+  const workerRecord = await workerClient.connect(identity("tester"));
+  const worker = { client: workerClient, rec: workerRecord! };
   cleanup.push(() => worker.client.close());
   await waitFor(() => owner.daemon.rootOnline && remote.daemon.rootOnline && !!owner.daemon.registry.get(worker.rec.agentId));
   await waitFor(() => /^wss:/.test(owner.daemon.store.getKv<Record<string, string>>("peerUrls")?.["clar-worker"] ?? ""));
@@ -56,7 +62,7 @@ it.each(["direct", "retry", "stale"] as const)("handles a synchronized clarifica
 
   await root.stop();
   await waitFor(() => !owner.daemon.rootOnline && !remote.daemon.rootOnline);
-  if (mode === "stale") await remote.stop();
+  if (mode === "stale" || mode === "revived") await remote.stop();
   const path = `/api/threads/${parent.threadId}/clarifications/${clarification.threadId}/answer`;
   const input = { clarificationOrderId: clarification.orderId, text: "include it" };
   const denied = await post(path, input, "b".repeat(64));
@@ -83,12 +89,30 @@ it.each(["direct", "retry", "stale"] as const)("handles a synchronized clarifica
   expect(retry.status, await retry.clone().text()).toBe(200);
   const answer = await retry.json() as Created;
   if (mode === "retry") expect(failedAssignment).toBe(true);
-  if (mode === "stale") {
+  if (mode === "stale" || mode === "revived") {
     await waitFor(() => owner.daemon.closingEvent(answer.threadId, answer.orderId)?.event.type === "order.closed", 5000);
     const events = owner.daemon.thread(answer.threadId)!.events.filter((e) => e.orderId === answer.orderId);
     expect(events.map(({ event }) => event)).toEqual(expect.arrayContaining([expect.objectContaining({ type: "order.failed", reason: "root_unreachable" }), { type: "order.closed", status: "failed" }]));
     expect(events.some(({ event }) => event.type === "order.acked" || event.type === "order.replied")).toBe(false);
     expect(received).toEqual([]);
+    if (mode === "revived") {
+      const revived = await startDaemon("clar-worker", { home: join(temp, "worker"), config: { port: remote.server.port, root: root.addr, security: remote.daemon.config.security }, timing });
+      cleanup.push(revived.stop);
+      const recoveredClient = new CafeClient({ daemon: revived.addr, resumeStore: managedAgentResumeStore(resumeFile) });
+      recoveredClient.onOrder(async (h) => {
+        if (h.order.clarificationRecipient) received.push(h.order.orderId);
+        await h.ack();
+        await h.reply(h.order.clarificationRecipient ? "used the answer" : "need the syntax decision");
+      });
+      const recoveredRecord = await recoveredClient.connect(identity("tester"));
+      const recoveredWorker = { client: recoveredClient, rec: recoveredRecord! };
+      cleanup.push(() => recoveredWorker.client.close());
+      expect(recoveredWorker.rec.agentId).toBe(worker.rec.agentId);
+      const repeated = await post(path, input);
+      expect(repeated.status, await repeated.clone().text()).toBe(200);
+      expect(await repeated.json()).toMatchObject({ orderId: answer.orderId });
+      expect(owner.daemon.thread(answer.threadId)?.meta.status).toBe("delivering");
+    }
   } else {
     await waitFor(() => owner.daemon.closingEvent(answer.threadId, answer.orderId)?.event.type === "order.closed", 8000);
     expect(received).toEqual([answer.orderId]);
