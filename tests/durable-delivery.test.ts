@@ -60,7 +60,7 @@ describe("durable delivery obligation (K1b C, fixture)", () => {
     const caller = await customer(root.addr);
     cleanups.push(() => caller.close());
     const result = await caller.ask({ body: "must be refused before append", to: "full-worker" });
-    await waitFor(() => root.daemon.thread(result.threadId)?.events.some(({ event }) =>
+    await waitFor(() => !!root.daemon.thread(result.threadId)?.events.some(({ event }) =>
       event.type === "order.failed" && event.reason.includes("cannot reserve durable delivery")), 8000);
     // No assignment reached the receiver and no delivery happened.
     expect(delivered).toBe(0);
