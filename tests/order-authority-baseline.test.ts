@@ -132,7 +132,13 @@ it("records distinct receipt, ACK, claim and execution on the JSONL Order path",
   expect(await exactHttp(first)).toMatchObject({ status: "done", order: { body: "first question" } });
   expect(await exactHttp(follow)).toMatchObject({ status: "done", order: { body: "distinct follow-up" } });
   expect(await exactHttp(stopped)).toMatchObject({ status: "cancelled", replies: [] });
-  await expect(reopenedAsker.client.orderResult(first.threadId, first.orderId)).resolves.toMatchObject({ orderId: first.orderId, replies: [{ text: "runtime executed: first question" }] });
+  const read = vi.spyOn(daemon.daemon.store, "readOrderEvents");
+  try {
+    await expect(reopenedAsker.client.orderResult(first.threadId, first.orderId)).resolves.toMatchObject({ orderId: first.orderId, replies: [{ text: "runtime executed: first question" }], declines: [] });
+    expect(read.mock.calls.filter(([, orderId]) => orderId === first.orderId)).toHaveLength(1);
+  } finally {
+    read.mockRestore();
+  }
   await expect(reopenedWorker.client.orderResult(first.threadId, first.orderId)).rejects.toMatchObject({ code: "not_found" });
 }, 30_000);
 

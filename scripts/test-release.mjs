@@ -7,11 +7,12 @@
 //   npm run test:release -- --with-optional   # also install it and check the LLM router loads
 //   npm run test:release -- --skip-build      # reuse an existing release/
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const args = new Set(process.argv.slice(2));
@@ -144,6 +145,20 @@ const env = { ...process.env, HOME: fakeHome, CAFE_HOME: home, CAFE_DISCOVERY: "
     assert(outText.includes("installed smoke"), outText);
     const link = join(home, "connectors/smoke/node_modules/@cafe/connector/package.json");
     assert(existsSync(link), `missing ${link}`);
+  });
+  await checkAsync("the installed connector SDK follows a real Thread stream", async () => {
+    const require = createRequire(join(home, "connectors/smoke/index.ts"));
+    const sdkPath = require.resolve("@cafe/connector/client");
+    assert(sdkPath === realpathSync(join(prefix, "lib/node_modules", pkg.name, "connector/index.js")), `not from the installed package: ${sdkPath}`);
+    const { CafeHttpClient } = await import(pathToFileURL(sdkPath).href);
+    const sdk = new CafeHttpClient({ daemon: `127.0.0.1:${port}` });
+    const res = await fetch(`http://127.0.0.1:${port}/api/threads?limit=1`, { signal: AbortSignal.timeout(5000) });
+    assert(res.ok, `Thread list HTTP ${res.status}`);
+    const [thread] = await res.json();
+    assert(thread?.threadId && thread?.orderId && thread.status === "done", "no closed echo Thread");
+    const events = [];
+    for await (const env of sdk.streamThread(thread.threadId, { orderId: thread.orderId, signal: AbortSignal.timeout(5000) })) events.push(env);
+    assert(events.some(({ orderId, event }) => orderId === thread.orderId && event.type === "order.closed" && event.status === "done"), "installed SDK missed the exact close");
   });
   await checkAsync("the supervised connector starts and reports running", async () => {
     cafe("connector", "start", "smoke");
