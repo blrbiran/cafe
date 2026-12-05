@@ -4289,9 +4289,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       if (peer) this.subscribe(order.threadId, peer);
       const references = prepared.map(({ assignment }) => assignment);
-      const replacement = this.emitEvent(order, {
-        type: "order.replaced", previousOrderId: replacing.order.orderId, order, decision, assignments: references, deadlineAt: replacementDeadlineAt,
-      }, { actor });
+      // K1b C: build the replacement envelope (and its frozen event ID) BEFORE the append, so each
+      // remote strict obligation is durable before the first journal byte.
+      const replacement = this.localEnvelope(order, {
+        type: "order.replaced" as const, previousOrderId: replacing.order.orderId, order, decision, assignments: references, deadlineAt: replacementDeadlineAt,
+      }, actor);
+      if (this.deliveryFixture) {
+        for (const assignment of references) {
+          this.reserveStrictDelivery(order, this.assignmentProof(assignment, replacement, replacement));
+        }
+      }
+      this.recordEvent(replacement, {});
       created = replacement;
       for (const assignment of references) {
         assignments.set(assignment.targetAgentId, { ...this.assignmentProof(assignment, replacement, replacement), predecessors });
@@ -6186,16 +6194,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   // Events: record locally, update metadata, fan out.
   // -------------------------------------------------------------------------
 
-  private localEnvelope<E extends ThreadEventBody>(order: Order, event: E, actor?: ThreadEnvelope["actor"]): ThreadEnvelope & { event: E } {
+  private localEnvelope<E extends ThreadEventBody>(order: Order, event: E, actor?: ThreadEnvelope["actor"], eventId?: string): ThreadEnvelope & { event: E } {
     return {
-      eventId: ulid(), threadId: order.threadId, orderId: order.orderId, host: this.host, at: Date.now(), event,
+      eventId: eventId ?? ulid(), threadId: order.threadId, orderId: order.orderId, host: this.host, at: Date.now(), event,
       ...(this.tlsContext?.network ? { eventHostId: this.hostId } : {}),
       ...(actor ? { actor } : {}),
     };
   }
 
-  private emitEvent<E extends ThreadEventBody>(order: Order, event: E, opts: { skipTrack?: boolean; actor?: ThreadEnvelope["actor"] } = {}): ThreadEnvelope & { event: E } {
-    const env = this.localEnvelope(order, event, opts.actor);
+  private emitEvent<E extends ThreadEventBody>(order: Order, event: E, opts: { skipTrack?: boolean; actor?: ThreadEnvelope["actor"]; eventId?: string } = {}): ThreadEnvelope & { event: E } {
+    const env = this.localEnvelope(order, event, opts.actor, opts.eventId);
     this.recordEvent(env, opts);
     return env;
   }
