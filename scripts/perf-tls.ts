@@ -34,7 +34,7 @@ process.env.CAFE_DISCOVERY = "0";
 
 const home = mkdtempSync(join(tmpdir(), "cafe-perf-tls-"));
 writeFileSync(join(home, "config.yml"), stringify({ host: "perftls", token: "perf", port: 0, mode: "root", advertise: "127.0.0.1", security: { mode: "tls", tls: { port: 0 } } }));
-const running = await runDaemon({ home, log: () => {}, noLock: true, noSupervisor: true, webDist: join(home, "no-web") });
+const running = await runDaemon({ home, log: () => {}, noSupervisor: true, webDist: join(home, "no-web") });
 const ca = readFileSync(join(home, "tls", "ca.crt"));
 const plainUrl = `ws://127.0.0.1:${running.server.port}/ws`;
 const tlsUrl = `wss://127.0.0.1:${running.server.tlsPort}/ws`;

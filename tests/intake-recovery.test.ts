@@ -93,7 +93,7 @@ it("finishes an acked-only Order after the client dies and the daemon restarts",
   const home = mkdtempSync(join(tmpdir(), "cafe-intake-restart-"));
   const agentHome = mkdtempSync(join(tmpdir(), "cafe-intake-agent-"));
   writeFileSync(join(home, "config.yml"), stringify({ host: "solo", token: "t", port: 0, mode: "root", advertise: "127.0.0.1", security: { mode: "plaintext" } }));
-  const opts = { home, timing: { ...FAST, ackTimeoutMs: 8000 }, log: () => {}, noLock: true, noSupervisor: true, webDist: join(home, "none") };
+  const opts = { home, timing: { ...FAST, ackTimeoutMs: 8000 }, log: () => {}, noSupervisor: true, webDist: join(home, "none") };
   const storeFile = join(agentHome, "agent-identities", "worker.json");
   const identity = { name: "worker", role: "barista" as const, mode: "headless" as const, cwd: process.cwd(), description: "", tags: [], scope: [], concurrency: 1 };
   let d = await runDaemon(opts);

@@ -61,7 +61,7 @@ for (const n of [100, 10_000]) {
 const setup = (home: string) => {
   const config = loadConfig(home);
   saveConfig({ ...config, host: from.host, mode: "root", discovery: false, security: { ...config.security, mode: "plaintext" } }, home);
-  return { home, port: 0, bind: "127.0.0.1", noSupervisor: true, noLock: true, webDist: join(home, "no-web"), log: () => {} };
+  return { home, port: 0, bind: "127.0.0.1", noSupervisor: true, webDist: join(home, "no-web"), log: () => {} };
 };
 const fanout = await scratch(async (home) => {
   const running = await runDaemon(setup(home));

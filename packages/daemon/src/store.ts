@@ -124,6 +124,15 @@ export class Store {
     this.home = home;
     mkdirSync(join(home, "sessions"), { recursive: true });
     this.db = new DatabaseSync(join(home, "cafe.db"));
+    try {
+      this.initialize();
+    } catch (error) {
+      try { this.db.close(); } catch { /* preserve the schema failure */ }
+      throw error;
+    }
+  }
+
+  private initialize(): void {
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       CREATE TABLE IF NOT EXISTS threads (

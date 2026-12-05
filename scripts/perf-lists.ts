@@ -60,7 +60,7 @@ for (const size of sizes) {
     saveConfig(config, home);
     let d: Daemon;
     if (http) {
-      running = await runDaemon({ home, port: 0, bind: "127.0.0.1", noLock: true, noSupervisor: true, log: () => {}, webDist: join(home, "no-web") });
+      running = await runDaemon({ home, port: 0, bind: "127.0.0.1", noSupervisor: true, log: () => {}, webDist: join(home, "no-web") });
       d = daemon = running.daemon;
     } else d = daemon = new Daemon({ config, home, log: () => {} });
     const at = 1_735_689_600_000;
