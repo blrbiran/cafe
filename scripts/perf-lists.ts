@@ -8,15 +8,17 @@ import { Daemon } from "../packages/daemon/src/daemon.ts";
 import { loadConfig, saveConfig } from "../packages/daemon/src/config.ts";
 import { runDaemon, type Running } from "../packages/daemon/src/index.ts";
 
-assert(process.argv.length >= 2 && process.argv.length <= 4, "usage: node scripts/perf-lists.ts [200,2000] [--http]");
-const http = process.argv.includes("--http");
-assert(process.argv.filter((argument) => argument === "--http").length === (http ? 1 : 0), "pass --http at most once");
-const sizes = (process.argv[2] && process.argv[2] !== "--http" ? process.argv[2] : "200,2000").split(",").map(Number);
-assert(sizes.length <= 4 && sizes.every((n) => Number.isInteger(n) && n > 0 && n <= 20_000),
-  "pass up to four comma-separated Thread counts, each within 1..20000");
+const usage = "usage: node scripts/perf-lists.ts [200,2000] [--http]";
+const args = process.argv.slice(2);
+const http = args.at(-1) === "--http";
+if (http) args.pop();
+const counts = args[0] ?? "200,2000";
+assert(args.length <= 1 && /^\d+(?:,\d+){0,3}$/.test(counts), usage);
+const sizes = counts.split(",").map(Number);
+assert(sizes.every((n) => n >= 1 && n <= 20_000), "Thread counts must be within 1..20000");
 
 const samples = 9;
-async function measure<T>(run: () => T | Promise<T>, check: (result: T) => void, prepared?: () => number) {
+async function measure<T>(run: () => T | Promise<T>, check: (result: T) => void, prepared?: () => number, bytesOf?: (result: T) => number) {
   check(await run()); // Warm the same read, not the daemon's live metadata cache.
   const elapsedMs: number[] = [];
   const prepareCalls: number[] = [];
@@ -27,17 +29,19 @@ async function measure<T>(run: () => T | Promise<T>, check: (result: T) => void,
     const result = await run();
     elapsedMs.push(performance.now() - start);
     prepareCalls.push((prepared?.() ?? 0) - before);
-    bytes.push(Buffer.byteLength(JSON.stringify(result)));
+    bytes.push(bytesOf ? bytesOf(result) : Buffer.byteLength(JSON.stringify(result)));
     check(result);
   }
   elapsedMs.sort((a, b) => a - b);
   return { medianMs: elapsedMs[4], maxMs: elapsedMs.at(-1), bytes, ...(prepared ? { prepareCalls } : {}) };
 }
-async function get(addr: string, path: string) {
+// Count the JSON body before decoding. HTTP headers and transport framing are excluded.
+async function get<T>(addr: string, path: string): Promise<{ bytes: number; json: T }> {
   const response = await fetch(`http://${addr}${path}`, { signal: AbortSignal.timeout(15_000) });
-  const body = await response.text();
-  assert.equal(response.status, 200, `${path}: ${body}`);
-  return JSON.parse(body);
+  const body = Buffer.from(await response.arrayBuffer());
+  const text = body.toString("utf8");
+  assert.equal(response.status, 200, `${path}: ${text}`);
+  return { bytes: body.length, json: JSON.parse(text) };
 }
 
 const results = [];
@@ -56,7 +60,7 @@ for (const size of sizes) {
     saveConfig(config, home);
     let d: Daemon;
     if (http) {
-      running = await runDaemon({ home, port: 0, noLock: true, noSupervisor: true, log: () => {}, webDist: join(home, "no-web") });
+      running = await runDaemon({ home, port: 0, bind: "127.0.0.1", noLock: true, noSupervisor: true, log: () => {}, webDist: join(home, "no-web") });
       d = daemon = running.daemon;
     } else d = daemon = new Daemon({ config, home, log: () => {} });
     const at = 1_735_689_600_000;
@@ -95,18 +99,14 @@ for (const size of sizes) {
       assert.equal(rows.reduce((total, row) => total + row.threads, 0), size);
     }, prepared);
     const addr = running ? `127.0.0.1:${running.server.port}` : undefined;
-    const httpSnapshot = addr ? await measure(async () => {
-      const payload = await get(addr, "/api/snapshot");
-      const result = { threads: payload.threads, agents: payload.agents };
-      return result;
-    }, (result) => {
-      checkPage(result.threads);
-      assert(Array.isArray(result.agents));
-    }) : undefined;
-    const httpChannels = addr ? await measure(() => get(addr, "/api/channels"), (rows) => {
-      assert.equal(rows.find((row: { name: string; threads: number }) => row.name === "ops")?.threads, Math.ceil(size / 3));
-      assert.equal(rows.reduce((total: number, row: { threads: number }) => total + row.threads, 0), size);
-    }) : undefined;
+    const httpSnapshot = addr ? await measure(() => get<{ threads: ThreadMeta[]; agents: unknown[] }>(addr, "/api/snapshot"), ({ json }) => {
+      checkPage(json.threads);
+      assert(Array.isArray(json.agents));
+    }, undefined, (result) => result.bytes) : undefined;
+    const httpChannels = addr ? await measure(() => get<Array<{ name: string; threads: number }>>(addr, "/api/channels"), ({ json: rows }) => {
+      assert.equal(rows.find((row) => row.name === "ops")?.threads, Math.ceil(size / 3));
+      assert.equal(rows.reduce((total, row) => total + row.threads, 0), size);
+    }, undefined, (result) => result.bytes) : undefined;
     results.push({ threads: size, snapshot, projection, channels, ...(httpSnapshot ? { httpSnapshot } : {}), ...(httpChannels ? { httpChannels } : {}) });
   } finally {
     while (cleanup.length) cleanup.pop()!();

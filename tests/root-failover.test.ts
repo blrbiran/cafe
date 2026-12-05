@@ -81,6 +81,29 @@ describe("Root address failover (#104)", () => {
     expect(candidates[0]).toBe("127.0.0.1:1"); // the configured address stays first
   });
 
+  it("learns addresses only from the current uplink's daemon snapshot", async () => {
+    const child = await startDaemon("child", { config: { discovery: false }, bind: "127.0.0.1" });
+    cleanup.push(child.stop);
+    const daemon = child.daemon;
+    // This handler compares socket identity. Use live Peer instances without opening sockets.
+    const socket = () => ({ send() {}, close() {} }) as unknown as WebSocket;
+    const previous = socket();
+    const current = socket();
+    const previousPeer = new Peer(previous);
+    const currentPeer = new Peer(current);
+    daemon["bindUplinkHandlers"](previousPeer, previous);
+    daemon["bindUplinkHandlers"](currentPeer, current);
+    daemon["uplinkSocket"] = current;
+    const host = "other-child";
+    const liveUrl = "ws://127.0.0.1:9001";
+    const snapshot = (url: string) => JSON.stringify({ method: Methods.daemonsChanged, params: [{ host, url, online: true }] });
+    await currentPeer.receive(snapshot(liveUrl));
+    expect(daemon.peerUrlFor(host)).toBe(liveUrl);
+    await previousPeer.receive(snapshot("ws://127.0.0.1:9002"));
+    expect(daemon.peerUrlFor(host)).toBe(liveUrl);
+    expect(daemon.store.getKv("peerUrls")).toMatchObject({ [host]: liveUrl });
+  });
+
   it("the Root tells a newly connected child where it can be reached", async () => {
     const root = await startDaemon("root", { mode: "root" });
     cleanup.push(root.stop);

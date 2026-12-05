@@ -77,6 +77,8 @@ export interface RunOptions {
   assignmentRelayFixture?: boolean;
   /** Enable the reserved roster CAS handlers in isolated Root fixtures. */
   rosterAckFixture?: boolean;
+  /** Bind address for the plaintext and TLS listeners (default `0.0.0.0`); fixtures pass loopback. */
+  bind?: string;
   timing?: DaemonOptions["timing"];
   log?: (m: string) => void;
   /** Skip the single-instance lock (tests run several daemons with distinct homes anyway). */
@@ -275,7 +277,7 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
   try {
     // A partially committed cancellation must be terminal before the first actor can reconnect.
     daemon.repairInterruptedCancellations();
-    server = await startServer(daemon, { port: config.port, webDist: opts.webDist, tlsPort: security.port, tls: tlsOpts });
+    server = await startServer(daemon, { port: config.port, bind: opts.bind, webDist: opts.webDist, tlsPort: security.port, tls: tlsOpts });
   } catch (e) {
     release();
     daemon.stop();
