@@ -353,6 +353,9 @@ const IDEMPOTENCY_WINDOW_MS = 10 * 60_000;
 const IDEMPOTENCY_MAX_ENTRIES = 1000;
 
 type CreatedOrder = { orderId: string; threadId: string; decision: RoutingDecision };
+
+/** K1b D: Thread/Order IDs frozen before the first append so a lost response can be adjudicated. */
+type ReservedRequestIds = { threadId: string; orderId: string };
 type CallerPrincipal = { kind: "human" | "connector" | "agent"; principalId: string };
 
 /** K1b D: the answer to a read-only request lookup. Nothing here creates an Order. */
@@ -3797,16 +3800,117 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     const entry: IdempotentOrder = { at: now, expiresAt: now + IDEMPOTENCY_WINDOW_MS, requestHash };
     this.idempotentOrders.set(scopedKey, entry);
-    entry.pending = this.createOrderInner(p, peer, ownerKey, principal);
+    // K1b D (fixture): a persisted record must exist before the first journal byte. It stores the
+    // frozen IDs; the ordinary Map path stays unchanged when the fixture is off.
+    if (this.requestLookupFixture) {
+      const prior = this.store.getRequestRecord(principal.kind, principal.principalId, key);
+      if (prior && prior.fingerprint !== requestHash) throw new RpcError("idempotency_conflict", "this idempotency key was already used with a different request");
+      // Only a proven-unwritten record may be retried. A persisted original response is replayed;
+      // a committed-but-unanswered or unresolved record is judged, never silently re-created.
+      if (prior?.state === "responded" && prior.responseJson) return JSON.parse(prior.responseJson) as CreatedOrder;
+      if (prior?.state === "committed" && prior.threadId && prior.orderId) {
+        throw new RpcError("order_committed", `Order ${prior.orderId} on Thread ${prior.threadId} was already committed; read its result instead of retrying`);
+      }
+      if (prior && prior.state !== "unwritten") throw new RpcError("request_unresolved", "the original request cannot be judged yet; retry later");
+      this.reserveRequest(principal, key, requestHash, p, now);
+    }
+    entry.pending = this.createOrderInner(p, peer, ownerKey, principal, this.requestLookupFixture ? this.reservedRequestIds(principal, key) : undefined);
     try {
       const result = await entry.pending;
       entry.result = result;
       entry.pending = undefined;
+      if (this.requestLookupFixture) this.commitRequest(principal, key, result);
       return result;
     } catch (err) {
       // A failed create is not a result: let the caller retry with the same key.
       this.idempotentOrders.delete(scopedKey);
+      if (this.requestLookupFixture) this.settleRequestAfterFailure(principal, key, err);
       throw err;
+    }
+  }
+
+  /**
+   * K1b D (fixture): freeze the request's IDs and preconditions before any journal write. A
+   * follow-up keeps its Thread; anything else gets a fresh ID. A record left `unwritten` by an
+   * earlier failed attempt reuses its reserved IDs (that is the only legitimate retry path).
+   */
+  private reserveRequest(principal: CallerPrincipal, requestKey: string, fingerprint: string, p: CreateOrderParams, now: number): void {
+    const existing = this.store.getRequestRecord(principal.kind, principal.principalId, requestKey);
+    if (existing) return;
+    this.store.putRequestRecord({
+      principalKind: principal.kind, principalId: principal.principalId, requestKey, fingerprint,
+      state: "reserved", reservedThreadId: p.threadId ?? ulid(), reservedOrderId: ulid(),
+      preconditionsJson: JSON.stringify({ body: p.body, kind: p.kind ?? "order" }),
+      createdAt: now,
+    });
+  }
+
+  private reservedRequestIds(principal: CallerPrincipal, requestKey: string): ReservedRequestIds | undefined {
+    const record = this.store.getRequestRecord(principal.kind, principal.principalId, requestKey);
+    return record?.reservedThreadId && record.reservedOrderId
+      ? { threadId: record.reservedThreadId, orderId: record.reservedOrderId } : undefined;
+  }
+
+  /** K1b D (fixture): a successful create is `committed` then `responded` with the exact result. */
+  private commitRequest(principal: CallerPrincipal, requestKey: string, result: CreatedOrder): void {
+    const record = this.store.getRequestRecord(principal.kind, principal.principalId, requestKey);
+    if (!record) return;
+    this.store.putRequestRecord({
+      ...record, state: "responded", threadId: result.threadId, orderId: result.orderId,
+      responseJson: JSON.stringify(result), expiresAt: Date.now() + IDEMPOTENCY_WINDOW_MS,
+    });
+  }
+
+  /**
+   * K1b D (fixture): a create that threw may still have appended the creation frame. Judge from the
+   * journal's exact bytes; never guess, and never let a retry mint a second Order.
+   */
+  private settleRequestAfterFailure(principal: CallerPrincipal, requestKey: string, error: unknown): void {
+    const record = this.store.getRequestRecord(principal.kind, principal.principalId, requestKey);
+    if (!record?.reservedThreadId) return;
+    const file = this.store.threadFile(record.reservedThreadId, record.createdAt ?? Date.now());
+    // A partial/torn tail is not proof that the record is whole: only a complete creation (with its
+    // recorded frame length) counts as committed; a matching prefix without a complete frame is
+    // `unknown`, and retrying with the reserved ID would then be unsafe.
+    const verdict = this.creationFrameVerdict(file, record.reservedOrderId ?? "");
+    this.store.putRequestRecord({
+      ...record, state: verdict,
+      threadId: verdict === "committed" ? record.reservedThreadId : undefined,
+      orderId: verdict === "committed" ? record.reservedOrderId : undefined,
+      journalPath: verdict === "committed" ? file : undefined,
+      journalOffset: verdict === "committed" ? 0 : undefined,
+      preconditionsJson: JSON.stringify({ ...(record.preconditionsJson ? JSON.parse(record.preconditionsJson) : {}), lastError: (error as Error).message }),
+    });
+  }
+
+  /**
+   * K1b D: does the journal hold a COMPLETE creation frame for this Order? A record without a
+   * trailing LF may be torn, so it is `unknown` — never "committed" and never safe to re-mint.
+   */
+  private creationFrameVerdict(file: string, orderId: string): "committed" | "unwritten" | "unknown" {
+    if (!orderId) return "unknown";
+    const tail = this.store.journalTail(file);
+    if (tail.size === 0) return "unwritten";
+    if (!tail.endsWithLf) return "unknown";
+    return this.store.readOrderEvents(file, orderId).length > 0 ? "committed" : "unwritten";
+  }
+
+  /**
+   * K1b D (fixture): judge records a previous process left `reserved`. The creation frame is the
+   * evidence: present and complete → committed, absent → unwritten, torn/conflicting → unknown.
+   */
+  settleReservedRequests(): void {
+    if (!this.requestLookupFixture) return;
+    for (const record of this.store.listUnsettledRequestRecords()) {
+      if (record.state !== "reserved" || !record.reservedThreadId) continue;
+      const file = this.store.threadFile(record.reservedThreadId, record.createdAt ?? Date.now());
+      const verdict = this.creationFrameVerdict(file, record.reservedOrderId ?? "");
+      this.store.putRequestRecord({
+        ...record, state: verdict,
+        threadId: verdict === "committed" ? record.reservedThreadId : undefined,
+        orderId: verdict === "committed" ? record.reservedOrderId : undefined,
+        journalPath: verdict === "committed" ? file : undefined,
+      });
     }
   }
 
@@ -3900,7 +4004,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
   }
 
-  private async createOrderInner(p: CreateOrderParams, peer?: Peer, ownerKey?: string, principal?: CallerPrincipal): Promise<CreatedOrder> {
+  private async createOrderInner(p: CreateOrderParams, peer?: Peer, ownerKey?: string, principal?: CallerPrincipal, reserved?: ReservedRequestIds): Promise<CreatedOrder> {
     if (this.draining) throw new RpcError("daemon_draining", "the daemon is draining for an update; retry after it restarts");
     // #149: `as` is a label, not an identity: `#` and `@` are what make an Agent address
     // (`name#n@host`), so a label can never be shaped like one (`orch#1` → `orch_1`).
@@ -4031,7 +4135,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       : undefined;
     if (depth > MAX_ORDER_DEPTH) throw new RpcError("too_deep", `order depth ${depth} exceeds ${MAX_ORDER_DEPTH}`);
 
-    const threadId = p.escalate ? ulid() : prior?.threadId ?? ulid();
+    const threadId = p.escalate ? ulid() : prior?.threadId ?? reserved?.threadId ?? ulid();
     // Channel (v4-11). A follow-up and a sub-Thread inherit; an explicit channel on a fresh Order
     // wins; a registered Agent defaults to its home channel (the first one it listed).
     const parentChannel = p.escalate && parent ? (this.metas.get(parent.threadId)?.channel ?? this.store.getThread(parent.threadId)?.channel ?? DEFAULT_CHANNEL) : undefined;
@@ -4077,7 +4181,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const authenticatedAgent = !!(peer?.meta.agentId && principal?.kind === "agent");
     const owner = !peer && principal?.kind === "human" && !p.escalate && p.kind === "order" ? OwnershipKey.safeParse(ownerKey) : undefined;
     const order: Order = {
-      orderId: ulid(),
+      orderId: reserved?.orderId ?? ulid(),
       threadId,
       kind: p.kind,
       channel,

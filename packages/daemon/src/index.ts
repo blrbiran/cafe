@@ -389,6 +389,9 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
     clearTimeout(searching);
     stopAdvert?.();
   };
+  // K1b D (fixture): adjudicate request records a previous process left reserved, before the
+  // ordinary recovery closes anything.
+  daemon.settleReservedRequests();
   daemon.recover();
   daemon.finishOrderRecovery();
   // K1b C (fixture): retry strict-delivery obligations left by a previous process.

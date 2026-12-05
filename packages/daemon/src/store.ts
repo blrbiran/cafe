@@ -971,6 +971,21 @@ export class Store {
       });
   }
 
+  /** K1b D: whether the journal's final byte is a complete-record LF (and its size). */
+  journalTail(file: string): { size: number; endsWithLf: boolean } {
+    if (!existsSync(file)) return { size: 0, endsWithLf: true };
+    const fd = openSync(file, "r");
+    try {
+      const size = fstatSync(fd).size;
+      if (size === 0) return { size, endsWithLf: true };
+      const last = Buffer.alloc(1);
+      readSync(fd, last, 0, 1, size - 1);
+      return { size, endsWithLf: last[0] === 0x0a };
+    } finally {
+      closeSync(fd);
+    }
+  }
+
   /** Current journal length; a not-yet-created Thread journal is empty. */
   journalSize(file: string): number {
     return existsSync(file) ? statSync(file).size : 0;

@@ -499,7 +499,7 @@ export async function startServer(daemon: Daemon, opts: { port: number; bind?: s
         return send(res, 413, { error: e.code, message: e.message });
       }
       if (e.code === "not_ready") return send(res, 503, { error: e.code, message: e.message });
-      send(res, e.code === "not_found" ? 404 : e.code === "host_online" || e.code === "conflict" || e.code === "idempotency_conflict" ? 409 : e.code === "caller_identity_required" ? 401 : e.code === "tls_required" || e.code === "operator_required" ? 403 : 400, { error: e.code ?? "error", message: e.message });
+      send(res, e.code === "not_found" ? 404 : e.code === "host_online" || e.code === "conflict" || e.code === "idempotency_conflict" || e.code === "order_committed" || e.code === "request_unresolved" ? 409 : e.code === "caller_identity_required" ? 401 : e.code === "tls_required" || e.code === "operator_required" ? 403 : 400, { error: e.code ?? "error", message: e.message });
     }
   };
 
