@@ -3,6 +3,7 @@ import { dirname, join, resolve, sep } from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { DEFAULT_CHANNEL, orderReplyView, threadParticipants, threadParticipantsFromEvents, type AgentRecord, type HostIdentity, type OrderAssignment, type OrderAssignmentReference, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { orderCloseView } from "./event-preparation.ts";
 
 /** Decode a Thread's metadata; a Thread written before channels existed is a default-channel Thread. */
 function threadMeta(raw: string): ThreadMeta {
@@ -976,6 +977,16 @@ export class Store {
       return false;
     });
     return { events: newestFirst.reverse(), hasMore, hiddenHeartbeats };
+  }
+
+  /** The last appended close view for this Order, including a replacement of that exact Order. */
+  readOrderClose(file: string, orderId: string): ThreadEnvelope | undefined {
+    let close: ThreadEnvelope | undefined;
+    this.scanBackward(file, (env) => {
+      close = orderCloseView(env, orderId);
+      return close !== undefined;
+    });
+    return close;
   }
 
   /**

@@ -18,6 +18,7 @@ import { RpcError } from "@cafe/protocol/peer";
 import { joinCommandsFor, type Daemon } from "./daemon.ts";
 import { homeId, loadConfig, saveConfig } from "./config.ts";
 import { eventMatches, parseEventFilter, replayAfter } from "./events.ts";
+import { orderCloseView } from "./event-preparation.ts";
 import { listRouterModels } from "./router.ts";
 import { connectorStatuses } from "./connector-status.ts";
 import { canonicalPathOrMissing, trustMemberPath } from "./team-paths.ts";
@@ -1468,11 +1469,7 @@ function stream(daemon: Daemon, threadId: string, orderId: string | undefined, r
   const onEvent = (env: ThreadEnvelope) => {
     if (env.threadId !== threadId || seen.has(env.eventId)) return;
     seen.add(env.eventId);
-    if (env.event.type === "order.replaced" && until === env.event.previousOrderId) {
-      write({ ...env, eventId: `${env.eventId}:previous`, orderId: until, event: { type: "order.closed", status: "cancelled" } });
-      return;
-    }
-    write(env);
+    write(orderCloseView(env, until) ?? env);
   };
   // Only journaled events can serve as resume cursors. Replay still includes historical heartbeats.
   const onLiveEvent = (env: ThreadEnvelope) => {

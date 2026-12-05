@@ -182,8 +182,24 @@ describe("thread_busy gives a way out (#60)", () => {
     });
     await expect(c.ask({ body: "invalid replacement", to: "unknown-address", threadId: first.threadId, replace: true })).rejects.toMatchObject({ code: "replacement_unroutable" });
     expect(d.daemon.thread(first.threadId)?.meta).toMatchObject({ orderId: first.orderId, status: "working" });
+
+    const streamUrl = `http://${d.addr}/api/threads/${first.threadId}/stream?orderId=${first.orderId}`;
+    const openStream = await fetch(streamUrl, { signal: AbortSignal.timeout(5000) });
+    expect(openStream.ok).toBe(true);
     const replaced = await c.ask({ body: "replacement", threadId: first.threadId, replace: true });
     expect(replaced.threadId).toBe(first.threadId);
     expect(replaced.decision).toBeTruthy();
+
+    const recorded = d.daemon.thread(first.threadId)?.events.find(({ event }) => event.type === "order.replaced");
+    expect(recorded).toMatchObject({ orderId: replaced.orderId });
+    const terminalEvents = (body: string) => body.split("\n")
+      .filter((line) => line.startsWith("data: "))
+      .map((line) => JSON.parse(line.slice(6)))
+      .filter(({ event }) => event.type === "order.closed");
+    const expected = [{ eventId: `${recorded!.eventId}:previous`, orderId: first.orderId, event: { type: "order.closed", status: "cancelled" } }];
+    expect(terminalEvents(await openStream.text())).toMatchObject(expected);
+    const replay = await fetch(streamUrl, { signal: AbortSignal.timeout(5000) });
+    expect(replay.ok).toBe(true);
+    expect(terminalEvents(await replay.text())).toMatchObject(expected);
   });
 });

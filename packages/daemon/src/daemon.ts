@@ -8926,13 +8926,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const live = this.tracking.get(orderId);
     if (live && live.status === "open") return undefined;
     const meta = this.metas.get(threadId) ?? this.store.getThread(threadId);
-    if (!meta) return undefined;
-    const last = this.store.findLastEvent(meta.file, (env) =>
-      (env.orderId === orderId && env.event.type === "order.closed") ||
-      (env.event.type === "order.replaced" && env.event.previousOrderId === orderId));
-    return last?.event.type === "order.replaced"
-      ? { ...last, eventId: `${last.eventId}:previous`, orderId, event: { type: "order.closed", status: "cancelled" } }
-      : last;
+    return meta && this.store.readOrderClose(meta.file, orderId);
   }
 
   /** Disconnect an Agent (web UI "kick"). Remote Agents are kicked via the Root. */

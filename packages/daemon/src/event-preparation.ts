@@ -1,5 +1,14 @@
 import type { ThreadEnvelope, ThreadEventBody } from "@cafe/protocol";
 
+/** Exact close evidence. A replacement closes its previous Order in views, not in the journal. */
+export function orderCloseView(env: ThreadEnvelope, orderId: string): ThreadEnvelope | undefined {
+  if (env.event.type === "order.closed" && env.orderId === orderId) return env;
+  if (env.event.type === "order.replaced" && env.event.previousOrderId === orderId) {
+    return { ...env, eventId: `${env.eventId}:previous`, orderId, event: { type: "order.closed", status: "cancelled" } };
+  }
+  return undefined;
+}
+
 /** The caller has already verified ingress and looked up the exact Order's close. */
 export function allowsEventAfterClose(
   { event, at, eventHostId }: Pick<ThreadEnvelope, "event" | "at" | "eventHostId">,
