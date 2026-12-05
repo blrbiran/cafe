@@ -1750,14 +1750,22 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private async answerAssignmentStatus(peer: Peer, p: { threadId: string; orderId: string; assignmentId: string; targetHostId?: string; deadlineAt?: number }): Promise<{ active: boolean }> {
+    if (typeof p?.threadId !== "string" || !p.threadId || typeof p.orderId !== "string" || !p.orderId ||
+        typeof p.assignmentId !== "string" || !p.assignmentId || (p.deadlineAt !== undefined && !Number.isFinite(p.deadlineAt))) {
+      return { active: false };
+    }
     const allowedRootRelay = !this.isRoot && peer === this.uplink;
     const targetHostId = allowedRootRelay ? p.targetHostId ?? peer.hostIdentity?.hostId ?? this.rootHost
       : peer.hostIdentity?.hostId ?? peer.meta.host;
+    if (typeof targetHostId !== "string" || !targetHostId) return { active: false };
     const order = this.findParentOrder(p.orderId, p.threadId);
-    if (typeof p.assignmentId !== "string" || !targetHostId) return { active: false };
     if (!order) throw new RpcError("assignment_pending", "waiting for the Order's assignment evidence");
     if (order.threadId !== p.threadId) return { active: false };
-    if (order.from.host === this.host) return { active: this.assignmentIsActive(order, p.assignmentId, targetHostId, p.deadlineAt) };
+    if (order.from.host === this.host) {
+      // Only this Host's tracking is recovering. A Root can still proxy a different owner.
+      if (this.recoveringOrders) throw new RpcError("assignment_pending", "waiting for the Order owner's recovery");
+      return { active: this.assignmentIsActive(order, p.assignmentId, targetHostId, p.deadlineAt) };
+    }
     if (!this.isRoot) return { active: false };
     const owner = this.children.get(order.from.host);
     if (!owner || owner.isClosed) throw new RpcError("assignment_pending", "waiting for the assignment's owner Host");
@@ -1773,6 +1781,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!assignment || assignment.orderId !== p.orderId || assignment.threadId !== p.threadId || assignment.targetAgentId !== agentId) {
       return { active: false };
     }
+    // An Agent can register before startup recovery installs the owner's tracking. An inactive
+    // receipt would make the SDK forget this exact durable assignment instead of retrying it.
+    if (this.recoveringOrders) throw new RpcError("assignment_pending", "waiting for local Order recovery");
     const order = this.findParentOrder(p.orderId, p.threadId);
     if (!order || order.threadId !== p.threadId || !this.canDeliverLocal(order, agentId, peer)) return { active: false };
     const active = order.from.host === this.host

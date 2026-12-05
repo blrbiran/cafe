@@ -5,11 +5,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Daemon, runDaemon, Supervisor, type ServerHandle } from "@cafe/daemon";
-import { CafeClient } from "@cafe/protocol/client";
+import { Methods } from "@cafe/protocol";
+import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
+import { CafeClient, type OrderHandle } from "@cafe/protocol/client";
+import { Peer } from "@cafe/protocol/peer";
 import { afterEach, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import * as transport from "../packages/daemon/src/server.ts";
-import { identity, startDaemon } from "./helpers.ts";
+import { barista, customer, identity, startDaemon, waitFor } from "./helpers.ts";
 
 function latch<T>() {
   let resolve!: (value: T) => void;
@@ -33,6 +36,18 @@ function startupWindow() {
       if (match) port.resolve(Number(match[1]));
     },
   };
+}
+
+function observeRecipientReceipt() {
+  // Observe the real SDK RPC result, without changing the response or the SDK's retry.
+  const receipt = latch<unknown>();
+  const request = Peer.prototype.request;
+  const spy = vi.spyOn(Peer.prototype, "request").mockImplementation(function <R>(this: Peer, method: string, params?: unknown, timeoutMs?: number) {
+    const result = request.call(this, method, params, timeoutMs) as Promise<R>;
+    if (method === Methods.orderReceive) void result.then(receipt.resolve, receipt.resolve);
+    return result;
+  });
+  return { result: receipt.promise, stop: () => spy.mockRestore() };
 }
 
 afterEach(() => vi.restoreAllMocks());
@@ -86,6 +101,184 @@ it("refuses real HTTP and registered WS Orders during startup without consuming 
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+it("keeps a durable receipt queued until the listening daemon finishes recovery", async () => {
+  const home = mkdtempSync(join(tmpdir(), "cafe-receipt-startup-"));
+  const workerFile = join(home, "agent-identities", "worker.json");
+  const worker = identity("worker", { cwd: home });
+  const opts = { home, mode: "root" as const, bind: "127.0.0.1", noLock: false,
+    timing: { ackTimeoutMs: 8000, heartbeatIntervalMs: 3000 } };
+  const first = await startDaemon("receipt-startup", opts);
+  const original = new CafeClient({ daemon: first.addr, resumeStore: managedAgentResumeStore(workerFile) });
+  const customer = new CafeClient({ daemon: first.addr });
+  let restarted: ReturnType<typeof startDaemon> | undefined;
+  let window: ReturnType<typeof startupWindow> | undefined;
+  let resumed: CafeClient | undefined;
+  try {
+    const acked = latch<Promise<void>>();
+    original.onOrder((handle) => acked.resolve(handle.ack()));
+    const registered = await original.connect(worker);
+    await customer.connect();
+    const { threadId, orderId } = await customer.ask({ body: "hold through startup", to: "worker", deadlineMs: 20_000 });
+    await acked.promise;
+    const queue = managedAgentResumeStore(workerFile)!.queue!;
+    const [queued] = queue.list();
+    expect(queued?.order).toMatchObject({ threadId, orderId });
+    expect(queue.isClaimed(queued!.assignmentId)).toBe(false);
+    original.close();
+    customer.close();
+    const port = first.server.port;
+    await first.stop();
+
+    window = startupWindow();
+    restarted = startDaemon("receipt-startup", { ...opts, noSupervisor: false, port, log: window.log });
+    expect(await window.port).toBe(port);
+
+    const receipt = observeRecipientReceipt();
+    const finished = latch<Promise<void>>();
+    const executions: string[] = [];
+    resumed = new CafeClient({ daemon: first.addr, resumeStore: managedAgentResumeStore(workerFile) });
+    resumed.onOrder((handle) => {
+      executions.push(handle.order.orderId);
+      handle.markDispatched?.();
+      finished.resolve(handle.reply("finished after startup", true));
+    });
+    expect((await resumed.connect(worker))?.agentId).toBe(registered?.agentId);
+    expect(await receipt.result).toMatchObject({ code: "assignment_pending" });
+    receipt.stop();
+    expect(managedAgentResumeStore(workerFile)!.queue!.list().map(({ assignmentId }) => assignmentId)).toEqual([queued!.assignmentId]);
+    expect(executions).toEqual([]);
+    const exact = { orderId, threadId, assignmentId: queued!.assignmentId };
+    expect(await resumed["peer"]!.request(Methods.orderReceive, { ...exact, orderId: "wrong-order" })).toEqual({ active: false });
+
+    window.resume();
+    const running = await restarted;
+    await finished.promise;
+    const meta = running.daemon.store.getThread(threadId)!;
+    const events = running.daemon.store.readOrderEvents(meta.file, orderId);
+    expect(executions).toEqual([orderId]);
+    expect(events.filter(({ event }) => event.type === "order.delivered")).toHaveLength(1);
+    expect(events.filter(({ event }) => event.type === "order.replied").map(({ event }) => event)).toEqual([
+      expect.objectContaining({ text: "finished after startup", final: true }),
+    ]);
+    expect(await resumed["peer"]!.request(Methods.orderReceive, exact)).toEqual({ active: false });
+  } finally {
+    window?.resume();
+    resumed?.close();
+    original.close();
+    customer.close();
+    if (restarted) await (await restarted).stop();
+    await first.stop();
+    rmSync(home, { recursive: true, force: true });
+  }
+}, 20_000);
+
+it("defers status for a recovering owner but forwards another Host's status", async () => {
+  const home = mkdtempSync(join(tmpdir(), "cafe-owner-startup-"));
+  const timing = { ackTimeoutMs: 8000, heartbeatIntervalMs: 3000, reconnectMinMs: 30, reconnectMaxMs: 100 };
+  const opts = { home, mode: "root" as const, bind: "127.0.0.1", noLock: false, timing };
+  const first = await startDaemon("owner-startup", opts);
+  const cleanups: Array<() => void | Promise<void>> = [];
+  const held = latch<void>();
+  let window: ReturnType<typeof startupWindow> | undefined;
+  let restarted: ReturnType<typeof startDaemon> | undefined;
+  try {
+    const child = await startDaemon("owner-child", { config: { root: first.addr }, timing });
+    cleanups.push(child.stop);
+    await waitFor(() => child.daemon.rootOnline);
+    const localWorker = await barista(child.addr, identity("worker"), async (handle) => {
+      await handle.ack();
+      await held.promise;
+    });
+    cleanups.push(() => localWorker.client.close());
+
+    const workerFile = join(child.home, "agent-identities", "remote-receipt.json");
+    const durableWorker = new CafeClient({ daemon: child.addr, resumeStore: managedAgentResumeStore(workerFile) });
+    cleanups.push(() => durableWorker.close());
+    const durableIdentity = identity("durable-worker", { cwd: child.home });
+    const firstAck = latch<Promise<void>>();
+    durableWorker.onOrder((handle) => firstAck.resolve(handle.ack()));
+    const durableRecord = (await durableWorker.connect(durableIdentity))!;
+    await waitFor(() => !!first.daemon.registry.get(durableRecord.agentId));
+    const rootCustomer = await customer(first.addr);
+    const childCustomer = await customer(child.addr);
+    cleanups.push(() => rootCustomer.close(), () => childCustomer.close());
+    const local = await rootCustomer.ask({ body: "issued by the Root", to: durableRecord.address, deadlineMs: 20_000 });
+    await firstAck.promise;
+    const remote = await childCustomer.ask({ body: "issued by a child", to: localWorker.rec.address, deadlineMs: 20_000 });
+    await waitFor(() => first.daemon.store.getThread(local.threadId)?.status === "working" &&
+      child.daemon.store.getThread(remote.threadId)?.status === "working" &&
+      !!first.daemon.store.getThread(remote.threadId));
+    const assignmentFor = (owner: Daemon, ids: { threadId: string; orderId: string }) => {
+      const event = owner.thread(ids.threadId)?.events.find(({ event }) => event.type === "order.assigned")?.event;
+      if (event?.type !== "order.assigned") throw new Error("fixture assignment is missing");
+      return { threadId: ids.threadId, orderId: ids.orderId, assignmentId: event.assignment.assignmentId };
+    };
+    const localStatus = assignmentFor(first.daemon, local);
+    const remoteStatus = assignmentFor(child.daemon, remote);
+    const port = first.server.port;
+    await first.stop();
+    await waitFor(() => !child.daemon.rootOnline);
+    window = startupWindow();
+    restarted = startDaemon("owner-startup", { ...opts, noSupervisor: false, port, log: window.log });
+    expect(await window.port).toBe(port);
+    await waitFor(() => child.daemon.rootOnline);
+    const uplink = child.daemon["uplink"]!;
+    const status = (params: unknown) => uplink.request(Methods.assignmentStatus, params, 3000);
+
+    expect(await status(remoteStatus)).toEqual({ active: true });
+    await expect(status(localStatus)).rejects.toMatchObject({ code: "assignment_pending" });
+    expect(await status({ ...localStatus, assignmentId: null })).toEqual({ active: false });
+
+    const other = await startDaemon("other-recipient", { config: { root: first.addr }, timing });
+    cleanups.push(other.stop);
+    await waitFor(() => other.daemon.rootOnline);
+    const otherWorker = await barista(other.addr, identity("other-worker"), async (handle) => {
+      await handle.ack();
+      await held.promise;
+    });
+    cleanups.push(() => otherWorker.client.close());
+    await waitFor(() => !!child.daemon.registry.get(otherWorker.rec.agentId));
+    const relayed = await childCustomer.ask({ body: "first relay through the recovering Root", to: otherWorker.rec.address, deadlineMs: 20_000 });
+    await waitFor(() => child.daemon.store.getThread(relayed.threadId)?.status === "working");
+
+    durableWorker.close();
+    const receipt = observeRecipientReceipt();
+    const finished = latch<OrderHandle>();
+    const executions: string[] = [];
+    const resumed = new CafeClient({ daemon: child.addr, resumeStore: managedAgentResumeStore(workerFile) });
+    cleanups.push(() => resumed.close());
+    resumed.onOrder((handle) => {
+      executions.push(handle.order.orderId);
+      handle.markDispatched?.();
+      finished.resolve(handle);
+    });
+    expect((await resumed.connect(durableIdentity))?.agentId).toBe(durableRecord.agentId);
+    expect(await receipt.result).toMatchObject({ code: "assignment_pending" });
+    receipt.stop();
+    expect(managedAgentResumeStore(workerFile)!.queue!.list().map(({ assignmentId }) => assignmentId)).toEqual([localStatus.assignmentId]);
+    expect(executions).toEqual([]);
+
+    window.resume();
+    const root = await restarted;
+    expect(await status(localStatus)).toEqual({ active: true });
+    expect(await status({ ...localStatus, assignmentId: "wrong-assignment" })).toEqual({ active: false });
+    const forged = { ...localStatus, targetHostId: "owner-child" };
+    expect(await other.daemon["uplink"]!.request(Methods.assignmentStatus, forged)).toEqual({ active: false });
+    await (await finished.promise).reply("finished after owner recovery", true);
+    await waitFor(() => root.daemon.store.getThread(local.threadId)?.status === "done");
+    expect(executions).toEqual([local.orderId]);
+    expect(root.daemon.thread(local.threadId)?.meta.replies.map(({ text }) => text)).toEqual(["finished after owner recovery"]);
+    expect(await status(localStatus)).toEqual({ active: false });
+  } finally {
+    held.resolve();
+    window?.resume();
+    for (const cleanup of cleanups.reverse()) await cleanup();
+    if (restarted) await (await restarted).stop();
+    await first.stop();
+    rmSync(home, { recursive: true, force: true });
+  }
+}, 20_000);
 
 it("releases the bound port, open socket and real lock after recovery throws", async () => {
   const home = mkdtempSync(join(tmpdir(), "cafe-recovery-failure-"));
