@@ -1,6 +1,6 @@
 # K1b D 第一片：不创建新单的持久请求裁决
 
-**状态：草案第二版（按独立审查修订），隔离夹具，未过门。** 承接 [D 的持久裁决设计](2026-12-05-k1b-durable-request-retry-design.md) 与 [独立评审门](2026-12-05-k1b-prerequisite-proof-design.md#独立审查后的-bd-实施门)。本片把身份隔离推进到**持久记录 + 只读裁决入口**，并在 fixture 门控下验证；生产入口与协议代际不变。
+**状态：第一片已实现并通过隔离验收；整体仍未过门。** 已交付：fixture 门控的 `request_records`、只读查询、冻结 Thread/Order ID、响应持久化、重启裁决与重试守卫、Connector 追回已提交原单。未交付：冻结 `eventId`、journal 文件身份/偏移、重启后「继续路由」的接缝、真实 Connector 冷启动矩阵。 承接 [D 的持久裁决设计](2026-12-05-k1b-durable-request-retry-design.md) 与 [独立评审门](2026-12-05-k1b-prerequisite-proof-design.md#独立审查后的-bd-实施门)。本片把身份隔离推进到**持久记录 + 只读裁决入口**，并在 fixture 门控下验证；生产入口与协议代际不变。
 
 ## 第一版被审查否掉的地方（修订依据）
 
@@ -53,6 +53,14 @@
 9. **预留帧核验**：在「写 reserved 后、append 前」中断，重启后为 `unwritten`；在 append 后核验，则 `committed`；破坏帧字节则 `unknown` 且不补造。
 
 报告读行、记录条数与最老未决记录年龄；不做生产 p99 声明。
+
+## 已实现与已验证的范围（第一片）
+
+- `requestLookupFixture` 打开时才建 `request_records`，`GET /api/orders/request` 才存在；关闭时表不存在、路由 404、查询不产生 principal（`tests/request-lookup.test.ts`）。
+- 带 key 的创建在首次 append 前写入 `reserved`（冻结 thread/order ID、指纹、前置事实），成功后 `responded` 并持久原响应；重试先按指纹冲突 → 原响应 → `order_committed` → 未决的顺序裁决，不会新建第二单。
+- 进程重启后，`settleReservedRequests` 用「journal 末尾是否有完整 LF 帧 + 该 Order 的创建帧是否存在」把 `reserved` 判为 `committed`/`unwritten`/`unknown`；坏尾一律 `unknown`，不补造。
+- Connector：无 ID 的 outbox 行先只读查询；`committed` 则写入原 ID 追读，`404`（旧 daemon）则保持未决，平台重投不会被当成新单。
+- **未证明**：冻结 `eventId`（当前仍由 `localEnvelope` 生成）、journal 文件身份与偏移的持久核验、重启后安装原 Order 并继续路由（因此「执行恰好一次」未宣称）、真实 Connector 冷启动与精确长历史回补。以上仍是过门条件。
 
 ## 停止条件
 

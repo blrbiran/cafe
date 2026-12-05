@@ -1,6 +1,6 @@
 # K1b C 第一片：assignment 绑定的持久发送义务
 
-**状态：草案第二版（按独立审查修订），仍未过门。** 承接 [C 的可靠补齐设计](2026-12-05-k1b-host-reconciliation-design.md) 与 [独立审查门](2026-12-05-k1b-prerequisite-proof-design.md#独立审查后的-bd-实施门)。本片只覆盖**已提交 assignment 的精确收件人**，并在**隔离能力门控**下交付；生产默认路径不变，不声明产品能力。JSONL 仍是事件权威。
+**状态：第一片已实现并通过隔离验收；整体仍未过门。** 已交付：fixture 门控的义务表、`order/relay-durable`、接收端按 assignmentId 原子入队与首次调度、满额前阻断、replacement 先预留后追加。未交付：Root 入站先预留、真实三 Host 断线/丢 ACK/重启矩阵、Root 部分扇出。 承接 [C 的可靠补齐设计](2026-12-05-k1b-host-reconciliation-design.md) 与 [独立审查门](2026-12-05-k1b-prerequisite-proof-design.md#独立审查后的-bd-实施门)。本片只覆盖**已提交 assignment 的精确收件人**，并在**隔离能力门控**下交付；生产默认路径不变，不声明产品能力。JSONL 仍是事件权威。
 
 ## 第一版被审查否掉的地方（修订依据）
 
@@ -56,6 +56,14 @@
 9. **Root 部分扇出**：Root 只对部分下游建立义务时，来源不得收到整体 `applied`；已建立部分可恢复。
 
 报告读字节、义务条数、重试次数和最老义务年龄；不冻结性能预算，不做生产 p99 声明。
+
+## 已实现与已验证的范围（第一片）
+
+- `deliveryFixture` 打开时：`outbound_deliveries` 表、`host-delivery-v1`（仅 TLS 网络）、`order/relay-durable`。关闭时表不存在、feature 不广播、handler 未注册（`tests/durable-delivery.test.ts`）。
+- 普通 strict assignment 在 append 前写义务；replacement 先构造一次 envelope、预留全部远端义务、再追加。
+- 接收端按 `assignmentId` 插入收件行，只有首次插入才调度；重复投递返回同一 `applied`，实际交付计数仍为 1（变异测试证明去掉该判断会变红）。
+- 义务表满额时在 append 前失败该目标，零交付、表大小不变。
+- **未证明**：发送端 `SIGKILL` 后重放一次、接收端重启、Root 入站先预留、Root 部分扇出、TLS 与明文三 Host 全矩阵。以上仍是过门条件。
 
 ## 停止条件
 
