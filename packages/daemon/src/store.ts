@@ -154,9 +154,39 @@ function requestRecordFrom(row: Record<string, unknown>): RequestRecord {
   };
 }
 
-/** Isolated acceptance fixtures opt in to the K1b D table; production never creates it. */
+function outboundDeliveryFrom(row: Record<string, unknown>): OutboundDelivery {
+  return {
+    obligationId: String(row.obligation_id),
+    targetHostId: String(row.target_host_id),
+    orderId: String(row.order_id),
+    threadId: String(row.thread_id),
+    assignmentId: String(row.assignment_id),
+    eventIds: JSON.parse(String(row.event_ids_json)) as string[],
+    payloadJson: String(row.payload_json),
+    createdAt: Number(row.created_at),
+    attempts: Number(row.attempts),
+    ...(typeof row.last_error === "string" ? { lastError: row.last_error } : {}),
+  };
+}
+
+/** Isolated acceptance fixtures opt in to the K1b D/C tables; production never creates them. */
 export interface StoreOptions {
   requestRecords?: boolean;
+  deliveryObligations?: boolean;
+}
+
+/** K1b C: a sender-side durable obligation for one strict assignment (fixture-gated). */
+export interface OutboundDelivery {
+  obligationId: string;
+  targetHostId: string;
+  orderId: string;
+  threadId: string;
+  assignmentId: string;
+  eventIds: string[];
+  payloadJson: string;
+  createdAt: number;
+  attempts: number;
+  lastError?: string;
 }
 
 const PENDING_EVENTS_MAX = 5000;
@@ -180,6 +210,7 @@ export class Store {
     try {
       this.initialize();
       if (opts.requestRecords) this.initializeRequestRecords();
+      if (opts.deliveryObligations) this.initializeOutboundDeliveries();
     } catch (error) {
       try { this.db.close(); } catch { /* preserve the schema failure */ }
       throw error;
@@ -363,6 +394,25 @@ export class Store {
     this.db.exec("CREATE INDEX IF NOT EXISTS threads_parent ON threads(parent_thread_id, created_at DESC)");
     this.db.exec("CREATE INDEX IF NOT EXISTS threads_parent_order ON threads(parent_thread_id, parent_order_id, created_at DESC)");
     this.upsertIndexRows = this.prepareIndexRows();
+  }
+
+  /** K1b C: only an isolated acceptance Store creates this table (never a production Home). */
+  private initializeOutboundDeliveries(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS outbound_deliveries (
+        obligation_id TEXT PRIMARY KEY,
+        target_host_id TEXT NOT NULL,
+        order_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        assignment_id TEXT NOT NULL UNIQUE,
+        event_ids_json TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT
+      );
+      CREATE INDEX IF NOT EXISTS outbound_deliveries_target ON outbound_deliveries(target_host_id, created_at);
+    `);
   }
 
   /** K1b D: only an isolated acceptance Store creates this table (never a production Home). */
@@ -603,6 +653,43 @@ export class Store {
     this.db.prepare("INSERT INTO caller_principals(kind, credential_digest, principal_id) VALUES (?, ?, ?)")
       .run(principal.kind, principal.credentialDigest, principal.principalId);
     return principal.principalId;
+  }
+
+  putOutboundDelivery(row: Omit<OutboundDelivery, "createdAt" | "attempts"> & { createdAt?: number; attempts?: number }): void {
+    this.db.prepare(`
+      INSERT INTO outbound_deliveries(obligation_id, target_host_id, order_id, thread_id, assignment_id, event_ids_json, payload_json, created_at, attempts, last_error)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(assignment_id) DO UPDATE SET payload_json = excluded.payload_json, event_ids_json = excluded.event_ids_json
+    `).run(row.obligationId, row.targetHostId, row.orderId, row.threadId, row.assignmentId,
+      JSON.stringify(row.eventIds), row.payloadJson, row.createdAt ?? Date.now(), row.attempts ?? 0, row.lastError ?? null);
+  }
+
+  getOutboundDelivery(assignmentId: string): OutboundDelivery | undefined {
+    const row = this.db.prepare("SELECT * FROM outbound_deliveries WHERE assignment_id = ?").get(assignmentId) as Record<string, unknown> | undefined;
+    return row ? outboundDeliveryFrom(row) : undefined;
+  }
+
+  listOutboundDeliveries(): OutboundDelivery[] {
+    return (this.db.prepare("SELECT * FROM outbound_deliveries ORDER BY created_at, obligation_id").all() as Record<string, unknown>[])
+      .map(outboundDeliveryFrom);
+  }
+
+  noteOutboundAttempt(assignmentId: string, error?: string): void {
+    this.db.prepare("UPDATE outbound_deliveries SET attempts = attempts + 1, last_error = ? WHERE assignment_id = ?")
+      .run(error ?? null, assignmentId);
+  }
+
+  removeOutboundDelivery(assignmentId: string): void {
+    this.db.prepare("DELETE FROM outbound_deliveries WHERE assignment_id = ?").run(assignmentId);
+  }
+
+  countOutboundDeliveries(): number {
+    return (this.db.prepare("SELECT COUNT(*) AS n FROM outbound_deliveries").get() as { n: number }).n;
+  }
+
+  /** K1b C receiver handoff: the atomic enqueue record is `recipient_assignments` keyed by assignment. */
+  removeRecipientAssignment(assignmentId: string): void {
+    this.db.prepare("DELETE FROM recipient_assignments WHERE assignment_id = ?").run(assignmentId);
   }
 
   getCallerPrincipal(kind: CallerPrincipalRecord["kind"], credentialDigest: string): string | undefined {

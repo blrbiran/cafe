@@ -27,6 +27,7 @@ import {
   DEFAULT_CHANNEL,
   CURRENT_FEATURES,
   RESERVED_ASSIGNMENT_FEATURES,
+  RESERVED_DELIVERY_FEATURES,
   HEARTBEAT_INTERVAL_MS,
   HEARTBEAT_MISSES,
   InitializeParams,
@@ -178,6 +179,8 @@ export interface DaemonOptions {
   rosterAckFixture?: boolean;
   /** K1b D: isolated request-adjudication records and the read-only lookup. */
   requestLookupFixture?: boolean;
+  /** K1b C: isolated durable assignment-delivery obligations and receipts. */
+  deliveryFixture?: boolean;
   /** Override the timing constants (tests). */
   timing?: Partial<Timing>;
   /** A managed startup has not yet run the local legacy Order recovery pass. */
@@ -590,6 +593,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** Reserved assignment relay protocol is available only to explicit fixture instances. */
   private readonly assignmentRelayFixture: boolean;
   private readonly requestLookupFixture: boolean;
+  private readonly deliveryFixture: boolean;
   private readonly rosterAckFixture: boolean;
   /** One log line while a roster cannot be published to an old Root (v4-12 D8). */
   private teamLocalLogged = false;
@@ -645,7 +649,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.hostAliases = [...opts.config.aliases];
     this.hostLegacyAliases = [...(opts.config.legacyAliases ?? [])];
     this.requestLookupFixture = opts.requestLookupFixture === true;
-    this.store = new Store(opts.home, { requestRecords: this.requestLookupFixture });
+    this.deliveryFixture = opts.deliveryFixture === true;
+    this.store = new Store(opts.home, { requestRecords: this.requestLookupFixture, deliveryObligations: this.deliveryFixture });
     try {
       this.operatorKeyDigest = loadOperatorDigest(opts.home, this.store, opts.log ?? ((m) => console.error(`[cafe] ${m}`)));
       this.testTeamRosterAckFeature = opts.testTeamRosterAckFeature === true;
@@ -978,7 +983,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** What the router is actually doing now (config may differ from it). */
   /** What this Daemon can do on the wire (v4-12). An older peer advertises nothing. */
   features(): readonly string[] {
-    const features = [...CURRENT_FEATURES];
+    const features: string[] = [...CURRENT_FEATURES];
     if (this.testTeamRosterAckFeature) features.push("team-roster-ack-v1");
     if (this.assignmentRelayFixture) {
       features.push(RESERVED_ASSIGNMENT_FEATURES[0]);
@@ -986,6 +991,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         features.push(RESERVED_ASSIGNMENT_FEATURES[1]);
       }
     }
+    // K1b C: the durable delivery obligation is an isolated acceptance path, never a production promise.
+    if (this.deliveryFixture && this.tlsContext?.network) features.push(RESERVED_DELIVERY_FEATURES[0]);
     return features;
   }
 
@@ -4981,6 +4988,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const env = this.localEnvelope(t.order, { type: "order.assigned", assignment });
     const witness: AssignmentAppendWitness = { state: "unwritten" };
     const proof = this.assignmentProof(assignment, t.creation, env);
+    // K1b C: the sender obligation must exist before the first journal byte (fixture-gated).
+    this.reserveStrictDelivery(order, proof);
     try {
       this.store.putOwnerDeliveryData("assignment", assignment.assignmentId, order.threadId, order);
       const written = this.writeRecordedEvent(env, {}, witness);
@@ -5076,9 +5085,88 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       await this.performStrictTransfer(x.order, x.agentId, proof);
       return { accepted: true, assignmentId: proof.assignment.assignmentId };
     });
+    if (this.deliveryFixture) peer.on(Methods.orderRelayDurable, (x: { order: Order; agentId: string; assignment?: unknown }) => this.acceptDurableRelay(peer, x));
   }
 
-  private async performStrictTransfer(order: Order, agentId: string, proof: OrderAssignmentDelivery): Promise<void> {
+  /**
+   * K1b C (fixture-gated): persist the sender obligation for a strict assignment. Called from
+   * `commitAssignment` BEFORE the assignment is appended, so a crash after the append can still find
+   * the exact event IDs to re-send.
+   */
+  private reserveStrictDelivery(order: Order, proof: OrderAssignmentDelivery): void {
+    if (!this.deliveryFixture) return;
+    if (proof.assignment.relayMode !== "strict" || proof.assignment.targetHostId === this.assignmentTargetHostId(this.host)) return;
+    const eventIds = [proof.creation.eventId, proof.assignmentEventId];
+    this.store.putOutboundDelivery({
+      obligationId: proof.assignmentEventId, targetHostId: proof.assignment.targetHostId,
+      orderId: order.orderId, threadId: order.threadId, assignmentId: proof.assignment.assignmentId,
+      eventIds, payloadJson: JSON.stringify({ order, agentId: proof.assignment.targetAgentId, assignment: proof }),
+    });
+  }
+
+  /**
+   * K1b C: send a reserved strict delivery and clear the obligation only on an application-level
+   * receipt for the exact events. A deferred/failed attempt keeps the row for the next flush.
+   */
+  private async sendObligation(peer: Peer, payload: { order: Order; agentId: string; assignment: OrderAssignmentDelivery }): Promise<string[]> {
+    const reply = await peer.request<{ applied?: string[] }>(Methods.orderRelayDurable, payload, this.timing.ackTimeoutMs);
+    return reply?.applied ?? [];
+  }
+
+  /** K1b C: retry every outstanding obligation whose target Host is reachable now. */
+  flushOutboundDeliveries(): void {
+    if (!this.deliveryFixture) return;
+    for (const row of this.store.listOutboundDeliveries()) {
+      void this.retryObligation(row).catch(() => {});
+    }
+  }
+
+  private async retryObligation(row: { assignmentId: string; payloadJson: string }): Promise<void> {
+    const payload = JSON.parse(row.payloadJson) as { order: Order; agentId: string; assignment: OrderAssignmentDelivery };
+    const applied = await this.performStrictTransfer(payload.order, payload.agentId, payload.assignment, true);
+    if (applied.includes(payload.assignment.creation.eventId) && applied.includes(payload.assignment.assignmentEventId)) {
+      this.store.removeOutboundDelivery(row.assignmentId);
+    }
+  }
+
+  /**
+   * K1b C (fixture-gated): the receiver side of `order/relay-durable`. Enqueue the assignment under
+   * its own ID atomically, then schedule delivery only for the first insert; a duplicate returns the
+   * same `applied` list without running the Order twice.
+   */
+  private async acceptDurableRelay(peer: Peer, x: { order: Order; agentId: string; assignment?: unknown }): Promise<{ applied: string[] }> {
+    const proof = this.verifyRelay(x.order, x.agentId, x.assignment);
+    if (proof.assignment.relayMode !== "strict" || !this.deliveryFixture || !this.tlsContext?.network) {
+      throw new RpcError("bad_assignment", "durable relay requires a TLS-bound strict assignment");
+    }
+    const fromRoot = peer === this.uplink && peer.hostIdentity?.hostId === this.rootHostId;
+    if (!fromRoot && (proof.ownerHostId !== peer.hostIdentity?.hostId || x.order.from.host !== peer.meta.host ||
+        proof.creation.eventHostId !== peer.hostIdentity?.hostId)) {
+      throw new RpcError("bad_assignment", "durable relay owner does not match the authenticated sending Host");
+    }
+    if (!this.isRoot && proof.assignment.targetHostId !== this.hostId) throw new RpcError("bad_assignment", "durable relay targets a different Host");
+    if (peer.meta.kind === "peer") {
+      this.joinThread(x.order.threadId, peer);
+      this.markBackfill(x.order.threadId, true);
+    }
+    // Idempotent handoff: the same assignment ID is a no-op once enqueued, so a retried send never
+    // starts a second run. The receipt is this store row, not the Agent's later acknowledgement.
+    const first = !this.store.getRecipientAssignment(proof.assignment.assignmentId);
+    await this.recordRelayProof(proof, peer);
+    if (first) {
+      // Only the first insert enqueues and schedules; a duplicate keeps the original row untouched.
+      // A full/unreclaimed inbox throws here, a definite refusal the sender keeps its obligation for.
+      this.store.putRecipientAssignment({
+        ...proof.assignment, body: x.order.body, history: x.order.history ?? [],
+        orderId: x.order.orderId, threadId: x.order.threadId,
+        receivedAt: Date.now(), ...(proof.assignment.deadlineAt !== undefined ? { deadlineAt: proof.assignment.deadlineAt } : {}),
+      });
+      await this.performStrictTransfer(x.order, x.agentId, proof);
+    }
+    return { applied: [proof.creation.eventId, proof.assignmentEventId] };
+  }
+
+  private async performStrictTransfer(order: Order, agentId: string, proof: OrderAssignmentDelivery, fromObligation = false): Promise<string[]> {
     const rec = this.registry.get(agentId);
     if (!rec || proof.assignment.targetAgentId !== agentId || proof.assignment.targetHostId !== this.assignmentTargetHostId(rec.host)) {
       throw new RpcError("bad_assignment", "strict assignment target changed");
@@ -5088,31 +5176,51 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (rec.host === this.host) {
       if (!this.agents.has(agentId) || this.local.get(agentId)?.durableAssignments !== true) throw new RpcError("assignment_unavailable", "the exact target Agent changed after preflight");
       this.deliverLocal(order, agentId, proof);
-      return;
+      return [proof.creation.eventId, proof.assignmentEventId];
     }
     const payload = { order, agentId, assignment: proof };
+    const durable = this.deliveryFixture;
     if (this.isRoot) {
       const child = this.children.get(rec.host);
       if (!child?.hostIdentity || child.isClosed || !child.meta.hostReady || !child.meta.features?.includes(RESERVED_ASSIGNMENT_FEATURES[0])) {
         throw new RpcError("unsupported_capability", `daemon ${rec.host} changed after strict preflight`);
       }
+      if (durable) {
+        if (!child.meta.features?.includes(RESERVED_DELIVERY_FEATURES[0])) throw new RpcError("unsupported_capability", `daemon ${rec.host} does not support durable delivery`);
+        return await this.sendObligation(child, payload);
+      }
       await child.request(Methods.assignmentRelay, payload, this.timing.ackTimeoutMs);
-      return;
+      return [proof.creation.eventId, proof.assignmentEventId];
     }
     if (this.rootOnline) {
       if (!this.uplink) throw new RpcError("assignment_unavailable", "Root disconnected after strict preflight");
+      if (durable) {
+        if (!this.uplink.meta.features?.includes(RESERVED_DELIVERY_FEATURES[0])) throw new RpcError("unsupported_capability", "Root does not support durable delivery");
+        return await this.sendObligation(this.uplink, payload);
+      }
       await this.uplink.request(Methods.assignmentRelay, payload, this.timing.ackTimeoutMs);
-      return;
+      return [proof.creation.eventId, proof.assignmentEventId];
     }
     const link = await this.link(rec.host);
     if (!link.hostIdentity || !link.meta.features?.includes(RESERVED_ASSIGNMENT_FEATURES[0])) throw new RpcError("unsupported_capability", "direct Host capability changed after strict preflight");
     this.joinThread(order.threadId, link);
     this.markBackfill(order.threadId, true);
+    if (durable) {
+      if (!link.meta.features?.includes(RESERVED_DELIVERY_FEATURES[0])) throw new RpcError("unsupported_capability", "direct Host does not support durable delivery");
+      return await this.sendObligation(link, payload);
+    }
     await link.request(Methods.assignmentRelay, payload, this.timing.ackTimeoutMs);
+    return [proof.creation.eventId, proof.assignmentEventId];
   }
 
   private deliverStrict(order: Order, agentId: string, proof: OrderAssignmentDelivery): void {
-    void this.performStrictTransfer(order, agentId, proof).catch((error) => {
+    void this.performStrictTransfer(order, agentId, proof).then((applied) => {
+      if (this.deliveryFixture && applied.includes(proof.creation.eventId) && applied.includes(proof.assignmentEventId)) {
+        this.store.removeOutboundDelivery(proof.assignment.assignmentId);
+      }
+    }).catch((error) => {
+      // A stopped daemon has closed its Store; an in-flight transfer failing then is not an attempt.
+      if (this.deliveryFixture && !this.stopped) this.store.noteOutboundAttempt(proof.assignment.assignmentId, (error as Error).message);
       this.log(`strict assignment relay failed for ${order.orderId}: ${(error as Error).message}`);
       this.relayFailure(order, agentId, (error as Error).message);
     });
@@ -7412,6 +7520,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       peer.on("host/ready", () => {
         if (peer.meta.hostReady) return {};
         peer.meta.hostReady = true;
+        // K1b C: a child that just finished its handshake may have obligations waiting for it.
+        if (this.deliveryFixture) queueMicrotask(() => this.flushOutboundDeliveries());
         // Updates and the fresh snapshot use the same ordered channel.
         peer.notify("host/bindings", this.store.listHostIdentities());
         publish();

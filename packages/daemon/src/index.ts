@@ -91,6 +91,8 @@ export interface RunOptions {
   rosterAckFixture?: boolean;
   /** K1b D: isolated request-adjudication records and the read-only lookup. */
   requestLookupFixture?: boolean;
+  /** K1b C: isolated durable assignment-delivery obligations and receipts. */
+  deliveryFixture?: boolean;
   /** Bind address for the plaintext and TLS listeners (default `0.0.0.0`); fixtures pass loopback. */
   bind?: string;
   timing?: DaemonOptions["timing"];
@@ -160,7 +162,7 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
   const log = opts.log ?? ((m: string) => logFile!(m));
   const daemon = opened.daemon = new Daemon({
     config, home, router: opts.router, routerFactory: opts.routerFactory, timing: opts.timing, log, version: opts.version,
-    assignmentRelayFixture: opts.assignmentRelayFixture, rosterAckFixture: opts.rosterAckFixture, requestLookupFixture: opts.requestLookupFixture,
+    assignmentRelayFixture: opts.assignmentRelayFixture, rosterAckFixture: opts.rosterAckFixture, requestLookupFixture: opts.requestLookupFixture, deliveryFixture: opts.deliveryFixture,
     testTeamRosterAckFeature: opts.testTeamRosterAckFeature, recoveringOrders: true,
   });
   daemon.setSupervisorBooting(!opts.noSupervisor);
@@ -389,6 +391,8 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
   };
   daemon.recover();
   daemon.finishOrderRecovery();
+  // K1b C (fixture): retry strict-delivery obligations left by a previous process.
+  daemon.flushOutboundDeliveries();
   daemon.backfillSearchIndex();
   daemon.backfillThreadParticipants();
   daemon.connectRoot();
