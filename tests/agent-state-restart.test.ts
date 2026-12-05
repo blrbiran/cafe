@@ -17,7 +17,7 @@ it("an Agent that still holds an acked Order is busy with it after the daemon re
   const home = mkdtempSync(join(tmpdir(), "cafe-state-restart-"));
   const agentHome = mkdtempSync(join(tmpdir(), "cafe-state-agent-"));
   writeFileSync(join(home, "config.yml"), stringify({ host: "solo", token: "t", port: 0, mode: "root", advertise: "127.0.0.1", security: { mode: "plaintext" } }));
-  const opts = { home, timing: { ...FAST, ackTimeoutMs: 8000 }, log: () => {}, noLock: true, noSupervisor: true, webDist: join(home, "none") };
+  const opts = { home, timing: { ...FAST, ackTimeoutMs: 8000 }, log: () => {}, noSupervisor: true, webDist: join(home, "none") };
   const identity = { name: "worker", role: "barista" as const, mode: "tui" as const, cwd: process.cwd(), description: "", tags: [], scope: [], concurrency: 1 };
   let d = await runDaemon(opts);
   const addr = `127.0.0.1:${d.server.port}`;

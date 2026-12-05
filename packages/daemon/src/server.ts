@@ -375,7 +375,7 @@ export function sourceNewerThanBuild(webDir: string): boolean {
   }
 }
 
-export function startServer(daemon: Daemon, opts: { port: number; bind?: string; webDist?: string; tlsPort?: number; tls?: TlsServerOptions }): Promise<ServerHandle> {
+export async function startServer(daemon: Daemon, opts: { port: number; bind?: string; webDist?: string; tlsPort?: number; tls?: TlsServerOptions }): Promise<ServerHandle> {
   const webDir = opts.webDist ?? defaultWebDist();
   const statics = loadStatic(webDir);
   // The UI is read into memory at start; remember which build that was so the page can say
@@ -527,51 +527,39 @@ export function startServer(daemon: Daemon, opts: { port: number; bind?: string;
   const server = createServer(handleRequest);
   server.on("upgrade", handleUpgrade);
 
-  return new Promise((resolveP, reject) => {
-    server.once("error", (err) => reject(portInUse(err, "port", opts.port)));
-    server.listen(opts.port, opts.bind ?? "0.0.0.0", () => {
-      const addr = server.address();
-      const httpPort = typeof addr === "object" && addr ? addr.port : opts.port;
-      const finish = (tlsServer?: import("node:https").Server, tlsPort?: number) => {
-        resolveP({
-          port: httpPort,
-          ...(tlsPort !== undefined ? { tlsPort } : {}),
-          close: () =>
-            new Promise<void>((r) => {
-              daemon.off("thread", remember);
-              for (const c of wss.clients) c.terminate();
-              wss.close();
-              server.closeAllConnections();
-              const closeTls = tlsServer
-                ? new Promise<void>((done) => {
-                    tlsServer.closeAllConnections();
-                    tlsServer.close(() => done());
-                  })
-                : Promise.resolve();
-              server.close(() => void closeTls.then(() => r()));
-            }),
-        });
-      };
-      if (!opts.tls) return finish();
-      // A TLS listener that fails to bind (port taken, bad certificate) is a startup failure, not a
-      // reason to fall back to plaintext.
-      let tlsServer: import("node:https").Server;
-      try {
-        tlsServer = createTlsServer(opts.tls, handleRequest, handleUpgrade);
-      } catch (err) {
-        server.close();
-        return reject(err);
-      }
-      tlsServer.once("error", (err) => {
-        server.close();
-        reject(portInUse(err, "security.tls.port", opts.tlsPort));
-      });
-      tlsServer.listen(opts.tlsPort ?? 0, opts.bind ?? "0.0.0.0", () => {
-        const a = tlsServer.address();
-        finish(tlsServer, typeof a === "object" && a ? a.port : opts.tlsPort ?? 0);
-      });
+  let tlsServer: import("node:https").Server | undefined;
+  // Wait for both close callbacks before a failed startup can relinquish the Home.
+  const close = async () => {
+    daemon.off("thread", remember);
+    for (const client of wss.clients) client.terminate();
+    wss.close();
+    await Promise.all([server, tlsServer].filter((listener) => listener !== undefined).map((listener) =>
+      new Promise<void>((done) => {
+        listener.close(() => done());
+        listener.closeAllConnections();
+      }),
+    ));
+  };
+  const listen = async (listener: typeof server | NonNullable<typeof tlsServer>, port: number, key: "port" | "security.tls.port") => {
+    await new Promise<void>((ready, reject) => {
+      listener.once("error", (err) => reject(portInUse(err, key, port)));
+      // The Promise executor also catches synchronous validation errors from listen().
+      listener.listen(port, opts.bind ?? "0.0.0.0", ready);
     });
-  });
+    const address = listener.address();
+    return typeof address === "object" && address ? address.port : port;
+  };
+  try {
+    const port = await listen(server, opts.port, "port");
+    if (!opts.tls) return { port, close };
+    // Binding TLS is required; never leave the plaintext listener open if it fails.
+    tlsServer = createTlsServer(opts.tls, handleRequest, handleUpgrade);
+    const tlsPort = await listen(tlsServer, opts.tlsPort ?? 0, "security.tls.port");
+    return { port, tlsPort, close };
+  } catch (error) {
+    await close();
+    throw error;
+  }
 }
 
 /**

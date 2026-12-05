@@ -634,120 +634,127 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.hostAliases = [...opts.config.aliases];
     this.hostLegacyAliases = [...(opts.config.legacyAliases ?? [])];
     this.store = new Store(opts.home);
-    this.operatorKeyDigest = loadOperatorDigest(opts.home, this.store, opts.log ?? ((m) => console.error(`[cafe] ${m}`)));
-    this.testTeamRosterAckFeature = opts.testTeamRosterAckFeature === true;
-    this.teamRosterCasStates = this.store.getKv<Record<string, TeamRosterCasState>>("teamRosterCas") ?? {};
-    this.hostId = this.store.getHostIdentityByHost(this.host)?.hostId ?? this.host;
-    this.rootHostId = this.isRoot ? this.hostId : this.store.getKv<string>("rootHostId");
-    this.rootBindings = new Map((this.store.getKv<HostIdentity[]>("rootHostBindings") ?? []).map((binding) => [binding.hostId, binding]));
-    this.teamsFile = join(opts.home, "teams.json");
     try {
-      const records: unknown = JSON.parse(readFileSync(this.teamsFile, "utf8"));
-      if (!Array.isArray(records)) throw new Error("expected saved team records");
-      for (const record of records) {
-        const t = TeamRecord.parse(record);
-        this.teamRecords.set(rosterKey(t), t);
-      }
-      this.loadedTeamRecords = true;
-    } catch {
-      // no saved rosters yet
-    }
-    // Digest cursors survive a restart; otherwise stored activity would be re-emitted (v4-11 review).
-    const savedDigests = this.store.getKv<Record<string, number>>("digestSince");
-    if (savedDigests) for (const [channel, ts] of Object.entries(savedDigests)) if (typeof ts === "number") this.digestSince.set(channel, ts);
-    const savedTies = this.store.getKv<Record<string, string>>("digestSinceThread");
-    if (savedTies) for (const [channel, id] of Object.entries(savedTies)) if (typeof id === "string" && this.digestSince.has(channel)) this.digestSinceThread.set(channel, id);
-    // Every SSE stream and Web UI attaches a "thread" listener; the default limit of 10 is far below
-    // normal use (one tab per Thread, `cafe tail`, MCP) and the warning was hidden by --no-warnings (#70).
-    this.setMaxListeners(0);
-    this.startLagSampler();
-    this.log = opts.log ?? ((m) => console.error(`[cafe ${this.host}] ${m}`));
-    this.timing = {
-      ackTimeoutMs: ACK_TIMEOUT_MS,
-      heartbeatIntervalMs: HEARTBEAT_INTERVAL_MS,
-      broadcastDeadlineMs: BROADCAST_DEADLINE_MS,
-      unicastDeadlineMs: 2 * 60 * 60_000,
-      deadlineHardMs: 6 * 60 * 60_000,
-      graceMs: 2_000,
-      reconnectMinMs: 500,
-      reconnectMaxMs: 30_000,
-      hintsIntervalMs: 30_000,
-      linkConnectTimeoutMs: 3000,
-      linkIdleMs: 5 * 60_000,
-      linkPingMs: Number(process.env.CAFE_LINK_PING_MS) || 30_000,
-      agentPingMs: Number(process.env.CAFE_AGENT_PING_MS) || 15_000,
-      agentProbeMs: Number(process.env.CAFE_AGENT_PROBE_MS) || 5_000,
-      leafCheckIntervalMs: 5 * 60_000,
-      digestIntervalMs: Number(process.env.CAFE_DIGEST_INTERVAL_MS) || 60_000,
-      refusedRecentMs: 10 * 60_000,
-      refusedForgetMs: 24 * 3600_000,
-      mirrorStaleMs: 24 * 3600_000,
-      enrolRetryBaseMs: 5_000,
-      enrolRetryMaxMs: 5 * 60_000,
-      ...opts.timing,
-    };
-    this.router = opts.router ?? new RulesRouter();
-    this.hasInjectedRouter = opts.router !== undefined;
-    this.routerFactory = opts.routerFactory;
-    this.registry.on("delta", (d) => {
-      this.emit("registry", d);
-      this.store.saveRegistry(this.registry.version, this.registry.all());
-      for (const ui of this.uis) ui.notify(Methods.registryDelta, d);
-    });
-    // Replica restored from disk; the Root will resync on connect.
-    const cached = this.store.loadRegistry();
-    if (!this.isRoot && cached.records.length) this.registry.applySnapshot(cached.version, cached.records.filter((r) => r.host !== this.host));
-    this.daemonRecords.set(this.host, { host: this.host, hostId: this.hostId, displayName: this.displayName, aliases: this.hostAliases, legacyAliases: this.hostLegacyAliases, url: this.url(), isRoot: this.isRoot, online: true, connectedAt: Date.now(), lastSeenAt: Date.now(), version: this.version, features: [...this.features()] });
-    this.schedulePrune();
-    this.schedulePulls();
-    this.stagingTimer = setInterval(() => {
+      this.operatorKeyDigest = loadOperatorDigest(opts.home, this.store, opts.log ?? ((m) => console.error(`[cafe] ${m}`)));
+      this.testTeamRosterAckFeature = opts.testTeamRosterAckFeature === true;
+      this.teamRosterCasStates = this.store.getKv<Record<string, TeamRosterCasState>>("teamRosterCas") ?? {};
+      this.hostId = this.store.getHostIdentityByHost(this.host)?.hostId ?? this.host;
+      this.rootHostId = this.isRoot ? this.hostId : this.store.getKv<string>("rootHostId");
+      this.rootBindings = new Map((this.store.getKv<HostIdentity[]>("rootHostBindings") ?? []).map((binding) => [binding.hostId, binding]));
+      this.teamsFile = join(opts.home, "teams.json");
       try {
-        this.cleanStagedArtifacts();
-      } catch (err) {
-        this.log(`staging cleanup failed: ${(err as Error).message}`);
-      }
-    }, 24 * 3600_000);
-    this.stagingTimer.unref?.();
-    this.digestTimer = setInterval(() => {
-      try {
-        this.emitDigests();
-      } catch (err) {
-        this.log(`digest failed: ${(err as Error).message}`);
-      }
-    }, this.timing.digestIntervalMs);
-    this.digestTimer.unref?.();
-    this.followupProjectionTimer = setInterval(() => {
-      try {
-        const batch = recoverFollowupBatch(this.store, { limit: 16, after: this.followupProjectionCursor, addressOf: (agentId) => this.registry.get(agentId)?.address });
-        this.followupProjectionCursor = batch.next;
-        for (const meta of batch.updated) if (this.metas.has(meta.threadId)) this.metas.set(meta.threadId, meta);
-        if (batch.unavailable.length) this.log(`follow-up projection journals unavailable: ${batch.unavailable.join(", ")}`);
-      } catch (err) {
-        this.log(`follow-up projection failed: ${(err as Error).message}`);
-      }
-    }, 1000);
-    this.followupProjectionTimer.unref?.();
-    if (this.isRoot) {
-      this.hintsTimer = setInterval(() => {
-        try {
-          this.pushHints();
-        } catch (err) {
-          this.log(`hints push failed: ${(err as Error).message}`);
+        const records: unknown = JSON.parse(readFileSync(this.teamsFile, "utf8"));
+        if (!Array.isArray(records)) throw new Error("expected saved team records");
+        for (const record of records) {
+          const t = TeamRecord.parse(record);
+          this.teamRecords.set(rosterKey(t), t);
         }
-      }, this.timing.hintsIntervalMs);
-      this.hintsTimer.unref?.();
-    } else {
-      for (const [h, u] of Object.entries(this.store.getKv<Record<string, string>>("peerUrls") ?? {})) this.peerUrls.set(h, u);
-      // `backfill` (ids) predates `backfillSince`; an id without a start is backfilled whole.
-      const since = this.store.getKv<Record<string, number>>("backfillSince") ?? {};
-      for (const id of this.store.getKv<string[]>("backfill") ?? []) this.backfill.set(id, since[id] ?? 0);
-      // Show the Root's real host name before the first (re)connection.
-      this.rootHost = this.store.getKv<string>("rootHost");
-      // Where the Root was reachable last time, and where it said it could be reached (v4-10).
-      this.rootAddressesLearned = this.store.getKv<string[]>("rootAddresses") ?? [];
-      this.lastRootAddr = this.store.getKv<string>("lastRoot") ?? undefined;
-      this.linkSweep = setInterval(() => this.sweepLinks(), Math.min(this.timing.linkIdleMs, 60_000));
-      this.linkSweep.unref?.();
+        this.loadedTeamRecords = true;
+      } catch {
+        // no saved rosters yet
+      }
+      // Digest cursors survive a restart; otherwise stored activity would be re-emitted (v4-11 review).
+      const savedDigests = this.store.getKv<Record<string, number>>("digestSince");
+      if (savedDigests) for (const [channel, ts] of Object.entries(savedDigests)) if (typeof ts === "number") this.digestSince.set(channel, ts);
+      const savedTies = this.store.getKv<Record<string, string>>("digestSinceThread");
+      if (savedTies) for (const [channel, id] of Object.entries(savedTies)) if (typeof id === "string" && this.digestSince.has(channel)) this.digestSinceThread.set(channel, id);
+      // Every SSE stream and Web UI attaches a "thread" listener; the default limit of 10 is far below
+      // normal use (one tab per Thread, `cafe tail`, MCP) and the warning was hidden by --no-warnings (#70).
+      this.setMaxListeners(0);
+      this.startLagSampler();
+      this.log = opts.log ?? ((m) => console.error(`[cafe ${this.host}] ${m}`));
+      this.timing = {
+        ackTimeoutMs: ACK_TIMEOUT_MS,
+        heartbeatIntervalMs: HEARTBEAT_INTERVAL_MS,
+        broadcastDeadlineMs: BROADCAST_DEADLINE_MS,
+        unicastDeadlineMs: 2 * 60 * 60_000,
+        deadlineHardMs: 6 * 60 * 60_000,
+        graceMs: 2_000,
+        reconnectMinMs: 500,
+        reconnectMaxMs: 30_000,
+        hintsIntervalMs: 30_000,
+        linkConnectTimeoutMs: 3000,
+        linkIdleMs: 5 * 60_000,
+        linkPingMs: Number(process.env.CAFE_LINK_PING_MS) || 30_000,
+        agentPingMs: Number(process.env.CAFE_AGENT_PING_MS) || 15_000,
+        agentProbeMs: Number(process.env.CAFE_AGENT_PROBE_MS) || 5_000,
+        leafCheckIntervalMs: 5 * 60_000,
+        digestIntervalMs: Number(process.env.CAFE_DIGEST_INTERVAL_MS) || 60_000,
+        refusedRecentMs: 10 * 60_000,
+        refusedForgetMs: 24 * 3600_000,
+        mirrorStaleMs: 24 * 3600_000,
+        enrolRetryBaseMs: 5_000,
+        enrolRetryMaxMs: 5 * 60_000,
+        ...opts.timing,
+      };
+      this.router = opts.router ?? new RulesRouter();
+      this.hasInjectedRouter = opts.router !== undefined;
+      this.routerFactory = opts.routerFactory;
+      this.registry.on("delta", (d) => {
+        this.emit("registry", d);
+        this.store.saveRegistry(this.registry.version, this.registry.all());
+        for (const ui of this.uis) ui.notify(Methods.registryDelta, d);
+      });
+      // Replica restored from disk; the Root will resync on connect.
+      const cached = this.store.loadRegistry();
+      if (!this.isRoot && cached.records.length) this.registry.applySnapshot(cached.version, cached.records.filter((r) => r.host !== this.host));
+      this.daemonRecords.set(this.host, { host: this.host, hostId: this.hostId, displayName: this.displayName, aliases: this.hostAliases, legacyAliases: this.hostLegacyAliases, url: this.url(), isRoot: this.isRoot, online: true, connectedAt: Date.now(), lastSeenAt: Date.now(), version: this.version, features: [...this.features()] });
+      this.schedulePrune();
+      this.schedulePulls();
+      this.stagingTimer = setInterval(() => {
+        try {
+          this.cleanStagedArtifacts();
+        } catch (err) {
+          this.log(`staging cleanup failed: ${(err as Error).message}`);
+        }
+      }, 24 * 3600_000);
+      this.stagingTimer.unref?.();
+      this.digestTimer = setInterval(() => {
+        try {
+          this.emitDigests();
+        } catch (err) {
+          this.log(`digest failed: ${(err as Error).message}`);
+        }
+      }, this.timing.digestIntervalMs);
+      this.digestTimer.unref?.();
+      this.followupProjectionTimer = setInterval(() => {
+        try {
+          const batch = recoverFollowupBatch(this.store, { limit: 16, after: this.followupProjectionCursor, addressOf: (agentId) => this.registry.get(agentId)?.address });
+          this.followupProjectionCursor = batch.next;
+          for (const meta of batch.updated) if (this.metas.has(meta.threadId)) this.metas.set(meta.threadId, meta);
+          if (batch.unavailable.length) this.log(`follow-up projection journals unavailable: ${batch.unavailable.join(", ")}`);
+        } catch (err) {
+          this.log(`follow-up projection failed: ${(err as Error).message}`);
+        }
+      }, 1000);
+      this.followupProjectionTimer.unref?.();
+      if (this.isRoot) {
+        this.hintsTimer = setInterval(() => {
+          try {
+            this.pushHints();
+          } catch (err) {
+            this.log(`hints push failed: ${(err as Error).message}`);
+          }
+        }, this.timing.hintsIntervalMs);
+        this.hintsTimer.unref?.();
+      } else {
+        for (const [h, u] of Object.entries(this.store.getKv<Record<string, string>>("peerUrls") ?? {})) this.peerUrls.set(h, u);
+        // `backfill` (ids) predates `backfillSince`; an id without a start is backfilled whole.
+        const since = this.store.getKv<Record<string, number>>("backfillSince") ?? {};
+        for (const id of this.store.getKv<string[]>("backfill") ?? []) this.backfill.set(id, since[id] ?? 0);
+        // Show the Root's real host name before the first (re)connection.
+        this.rootHost = this.store.getKv<string>("rootHost");
+        // Where the Root was reachable last time, and where it said it could be reached (v4-10).
+        this.rootAddressesLearned = this.store.getKv<string[]>("rootAddresses") ?? [];
+        this.lastRootAddr = this.store.getKv<string>("lastRoot") ?? undefined;
+        this.linkSweep = setInterval(() => this.sweepLinks(), Math.min(this.timing.linkIdleMs, 60_000));
+        this.linkSweep.unref?.();
+      }
+    } catch (error) {
+      this.stopped = true;
+      this.clearBackgroundTimers();
+      try { this.store.close(); } catch { /* preserve the constructor failure */ }
+      throw error;
     }
   }
 
@@ -8065,15 +8072,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   async sweepPulls(): Promise<void> {
+    if (this.stopped) return;
     // #186: a pull that never succeeds used to retry every 30 s forever, logging each time. Give up
     // after a bounded number of attempts and log once, so an offline origin cannot spam the log or
     // pin memory/serialized state forever.
     const MAX_ATTEMPTS = 240; // 240 × 30 s = 2 h
     for (const [key, p] of [...this.pendingPulls]) {
+      if (this.stopped) return;
       try {
         await this.pullAttachment(p.a, p.threadId);
+        if (this.stopped) return;
         this.pendingPulls.delete(key);
       } catch (err) {
+        if (this.stopped) return;
         const attempts = (p.attempts ?? 0) + 1;
         if (attempts >= MAX_ATTEMPTS) {
           this.pendingPulls.delete(key);
@@ -8317,6 +8328,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Pull one remote attachment into this Thread's directory (also used by the pull-later queue). */
   async pullAttachment(a: Attachment, threadId: string): Promise<void> {
+    if (this.stopped) throw new RpcError("not_ready", "daemon is stopping");
     if (!a.host || a.host === this.host) return;
     const existing = this.store.getArtifact(a.id);
     if (existing?.threadId === threadId && existsSync(this.artifactPath(existing, threadId))) return;
@@ -8328,6 +8340,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     });
     if (!res.ok) throw new Error(`origin ${a.host} returned HTTP ${res.status}`);
     const bytes = Buffer.from(await res.arrayBuffer());
+    // Network completion from a stopped daemon must not modify a successor's Home.
+    if (this.stopped) throw new RpcError("not_ready", "daemon is stopping");
     if (bytes.length !== a.size) throw new Error(`attachment ${a.id}: expected ${a.size} bytes, got ${bytes.length}`);
     const sha = createHash("sha256").update(bytes).digest("hex");
     if (sha !== a.sha256) throw new Error(`attachment ${a.id}: sha256 mismatch`);
@@ -9075,13 +9089,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     else throw new RpcError("root_unreachable", "root offline");
   }
 
-  stop(): void {
-    this.stopped = true;
-    for (const claim of this.terminalClaims.values()) clearTimeout(claim.timer);
-    for (const stop of this.linkWatchers) stop();
-    this.linkWatchers.clear();
-    this.registry.removeAllListeners();
-    this.removeAllListeners();
+  private clearBackgroundTimers(): void {
     clearTimeout(this.reconnectTimer);
     clearInterval(this.hintsTimer);
     clearInterval(this.linkSweep);
@@ -9094,6 +9102,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     clearInterval(this.lagTimer);
     clearInterval(this.leafTimer);
     clearTimeout(this.enrolTimer);
+  }
+
+  stop(): void {
+    this.stopped = true;
+    for (const claim of this.terminalClaims.values()) clearTimeout(claim.timer);
+    for (const stop of this.linkWatchers) stop();
+    this.linkWatchers.clear();
+    this.registry.removeAllListeners();
+    this.removeAllListeners();
+    this.clearBackgroundTimers();
     for (const t of this.tracking.values()) {
       for (const timer of t.timers.values()) clearTimeout(timer);
       if (t.deadline) clearTimeout(t.deadline);

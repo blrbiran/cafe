@@ -115,7 +115,7 @@ it("keeps a durable receipt queued until the listening daemon finishes recovery"
   const home = mkdtempSync(join(tmpdir(), "cafe-receipt-startup-"));
   const workerFile = join(home, "agent-identities", "worker.json");
   const worker = identity("worker", { cwd: home });
-  const opts = { home, mode: "root" as const, bind: "127.0.0.1", noLock: false,
+  const opts = { home, mode: "root" as const, bind: "127.0.0.1",
     timing: { ackTimeoutMs: budget(8000), heartbeatIntervalMs: budget(3000) } };
   const first = await startDaemon("receipt-startup", opts);
   const original = new CafeClient({ daemon: first.addr, resumeStore: managedAgentResumeStore(workerFile) });
@@ -191,7 +191,7 @@ it("does not delay a durable receipt owned by another Host during local recovery
   const rootHome = mkdtempSync(join(tmpdir(), "cafe-remote-owner-root-"));
   const childHome = mkdtempSync(join(tmpdir(), "cafe-remote-owner-child-"));
   const timing = { ackTimeoutMs: budget(8000), heartbeatIntervalMs: budget(3000), linkConnectTimeoutMs: 300, linkIdleMs: 60_000 };
-  const rootOpts = { home: rootHome, mode: "root" as const, bind: "127.0.0.1", noLock: false, timing };
+  const rootOpts = { home: rootHome, mode: "root" as const, bind: "127.0.0.1", timing };
   const first = await startDaemon("remote-owner-root", rootOpts);
   const clients: CafeClient[] = [];
   let child: Awaited<ReturnType<typeof startDaemon>> | undefined;
@@ -263,7 +263,7 @@ it("does not delay a durable receipt owned by another Host during local recovery
 it("defers status for a recovering owner but forwards another Host's status", async () => {
   const home = mkdtempSync(join(tmpdir(), "cafe-owner-startup-"));
   const timing = { ackTimeoutMs: 8000, heartbeatIntervalMs: 3000, reconnectMinMs: 30, reconnectMaxMs: 100 };
-  const opts = { home, mode: "root" as const, bind: "127.0.0.1", noLock: false, timing };
+  const opts = { home, mode: "root" as const, bind: "127.0.0.1", timing };
   const first = await startDaemon("owner-startup", opts);
   const cleanups: Array<() => void | Promise<void>> = [];
   const held = latch<void>();
@@ -394,7 +394,7 @@ it("releases the bound port, open socket and real lock after recovery throws", a
     vi.spyOn(this.store, "putThread").mockImplementation(() => { throw new Error("fixture metadata write failed"); });
     throw new Error("fixture recovery failed");
   });
-  const start = startDaemon("recovery-failure", { home, mode: "root", bind: "127.0.0.1", noSupervisor: false, noLock: false, log: window.log });
+  const start = startDaemon("recovery-failure", { home, mode: "root", bind: "127.0.0.1", noSupervisor: false, log: window.log });
   const failed = expect(start).rejects.toThrow("fixture recovery failed");
   let socket: WebSocket | undefined;
   let restarted: Awaited<ReturnType<typeof startDaemon>> | undefined;
@@ -411,7 +411,7 @@ it("releases the bound port, open socket and real lock after recovery throws", a
     expect(deferred).toHaveLength(2);
     for (const timer of deferred) expect(clearTimer).toHaveBeenCalledWith(timer);
     expect(() => daemon!.store.countThreads()).toThrow(/not open|closed/i);
-    restarted = await startDaemon("recovery-failure", { home, mode: "root", bind: "127.0.0.1", noLock: false, port });
+    restarted = await startDaemon("recovery-failure", { home, mode: "root", bind: "127.0.0.1", port });
     await closed;
     expect(restarted.server.port).toBe(port);
   } finally {
@@ -440,6 +440,12 @@ it("does not release a replacement daemon's lock when stopping its predecessor a
     next = await runDaemon(opts);
     await first.stop();
     expect(existsSync(join(home, "daemon.lock"))).toBe(true);
+    const contender = new DatabaseSync(join(home, "daemon-lease.db"));
+    try {
+      expect(() => contender.exec("BEGIN IMMEDIATE")).toThrow(/database is locked/i);
+    } finally {
+      contender.close();
+    }
   } finally {
     await next?.stop();
     rmSync(home, { recursive: true, force: true });

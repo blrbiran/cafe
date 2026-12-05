@@ -198,7 +198,7 @@ describe("observer digests and channel history (v4-11)", () => {
     cleanup.push(() => rmSync(home, { recursive: true, force: true }));
     writeFileSync(join(home, "config.yml"), stringify({ host: "solo", token: "t", port: 0, mode: "root", advertise: "127.0.0.1", security: { mode: "plaintext" } }));
     const timing = { ...FAST, graceMs: 60, digestIntervalMs: 100 };
-    const opts = { home, timing, log: () => {}, noLock: true, noSupervisor: true, webDist: join(home, "none") };
+    const opts = { home, timing, log: () => {}, noSupervisor: true, webDist: join(home, "none") };
     let d = await runDaemon(opts);
     const addr = `127.0.0.1:${d.server.port}`;
 

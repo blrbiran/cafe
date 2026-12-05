@@ -22,7 +22,7 @@ export async function startDaemon(host: string, opts: Partial<RunOptions> & { co
   // `security` block.
   const config = { security: { mode: "plaintext" }, ...opts.config };
   writeFileSync(join(home, "config.yml"), stringify({ host, token: "t0k", port: 0, advertise: "127.0.0.1", ...(opts.mode ? { mode: opts.mode } : {}), ...config }));
-  const r = await runDaemon({ home, timing: FAST, log: () => {}, noLock: true, noSupervisor: true, webDist: join(home, "no-web"), ...opts });
+  const r = await runDaemon({ home, timing: FAST, log: () => {}, noSupervisor: true, webDist: join(home, "no-web"), ...opts });
   const addr = `127.0.0.1:${r.server.port}`;
   const stop = r.stop;
   let stopped: Promise<void> | undefined;

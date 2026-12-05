@@ -106,7 +106,7 @@ describe("restart & reconnect", () => {
     cleanup.push(() => rmSync(home, { recursive: true, force: true }));
     writeFileSync(join(home, "config.yml"), stringify({ host: "solo", token: "t", port: 0, mode: "root", advertise: "127.0.0.1", security: { mode: "plaintext" } }));
     const timing = { ...FAST, heartbeatIntervalMs: 1000 };
-    const opts = { home, timing, log: () => {}, noLock: true, noSupervisor: true, webDist: join(home, "none") };
+    const opts = { home, timing, log: () => {}, noSupervisor: true, webDist: join(home, "none") };
     let d = await runDaemon(opts);
     const port = d.server.port;
     const addr = `127.0.0.1:${port}`;
@@ -145,7 +145,7 @@ describe("restart & reconnect", () => {
     cleanup.push(() => rmSync(home, { recursive: true, force: true }));
     writeFileSync(join(home, "config.yml"), stringify({ host: "solo", token: "t", port: 0, mode: "root", advertise: "127.0.0.1", security: { mode: "plaintext" } }));
     const timing = { ...FAST, heartbeatIntervalMs: 800 };
-    const opts = { home, timing, log: () => {}, noLock: true, noSupervisor: true, webDist: join(home, "none") };
+    const opts = { home, timing, log: () => {}, noSupervisor: true, webDist: join(home, "none") };
     let d = await runDaemon(opts);
     const port = d.server.port;
     const addr = `127.0.0.1:${port}`;
@@ -183,7 +183,7 @@ describe("restart & reconnect", () => {
     const home = mkdtempSync(join(tmpdir(), "cafe-restart-"));
     cleanup.push(() => rmSync(home, { recursive: true, force: true }));
     writeFileSync(join(home, "config.yml"), stringify({ host: "solo", token: "t", port: 0, mode: "root", advertise: "127.0.0.1", security: { mode: "plaintext" } }));
-    const opts = { home, timing: FAST, log: () => {}, noLock: true, noSupervisor: true, webDist: join(home, "none") };
+    const opts = { home, timing: FAST, log: () => {}, noSupervisor: true, webDist: join(home, "none") };
     let d = await runDaemon(opts);
     const addr = `127.0.0.1:${d.server.port}`;
     const b = new CafeClient({ daemon: addr });
@@ -404,7 +404,7 @@ describe("restart & reconnect", () => {
     const home = mkdtempSync(join(tmpdir(), "cafe-recover-many-"));
     cleanup.push(() => rmSync(home, { recursive: true, force: true }));
     writeFileSync(join(home, "config.yml"), stringify({ host: "solo", token: "t", port: 0, mode: "root", advertise: "127.0.0.1", security: { mode: "plaintext" } }));
-    const d = await runDaemon({ home, timing: { ...FAST, ackTimeoutMs: 60_000, heartbeatIntervalMs: 10_000, unicastDeadlineMs: 120_000 }, log: () => {}, noLock: true, noSupervisor: true, webDist: join(home, "none") });
+    const d = await runDaemon({ home, timing: { ...FAST, ackTimeoutMs: 60_000, heartbeatIntervalMs: 10_000, unicastDeadlineMs: 120_000 }, log: () => {}, noSupervisor: true, webDist: join(home, "none") });
     cleanup.push(() => d.stop());
     const b = new CafeClient({ daemon: `127.0.0.1:${d.server.port}` });
     const registered = await b.connect(identity("worker"));
@@ -450,7 +450,7 @@ describe("restart & reconnect", () => {
     const home = mkdtempSync(join(tmpdir(), "cafe-recover-mirror-"));
     cleanup.push(() => rmSync(home, { recursive: true, force: true }));
     writeFileSync(join(home, "config.yml"), stringify({ host: "solo", token: "t", port: 0, mode: "root", advertise: "127.0.0.1", security: { mode: "plaintext" } }));
-    const d = await runDaemon({ home, timing: FAST, log: () => {}, noLock: true, noSupervisor: true, webDist: join(home, "none") });
+    const d = await runDaemon({ home, timing: FAST, log: () => {}, noSupervisor: true, webDist: join(home, "none") });
     cleanup.push(() => d.stop());
     const store = d.daemon.store;
     const threadId = "mirror-thread";

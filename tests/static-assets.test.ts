@@ -24,7 +24,7 @@ async function withWeb() {
   writeFileSync(join(web, "index-BZg5MLuf.js"), js);
   writeFileSync(join(web, "index.html"), '<!doctype html><html><body><div id="root"></div><script type="module" src="/index-BZg5MLuf.js"></script></body></html>');
   writeFileSync(join(home, "config.yml"), stringify({ host: "pc1", token: "t0k", port: 0, security: { mode: "plaintext" } }));
-  const r = await runDaemon({ home, timing: FAST, log: () => {}, noLock: true, noSupervisor: true, webDist: web });
+  const r = await runDaemon({ home, timing: FAST, log: () => {}, noSupervisor: true, webDist: web });
   cleanup.push(async () => {
     await r.stop();
     rmSync(home, { recursive: true, force: true });

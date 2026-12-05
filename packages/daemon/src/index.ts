@@ -18,6 +18,7 @@ import { readTlsConfig } from "./tls/trust.ts";
 import { generateCa, hostIdFromCertificate, issuedBy, issueHostLeaf, issueLeaf, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, missingSans } from "./tls/certs.ts";
 import { createHash, createPublicKey } from "node:crypto";
 import { daemonHttpUrl } from "@cafe/protocol/urls";
+import { acquireWriterLease } from "./writer-lease.ts";
 
 export { Daemon, assertDaemonAddress, hostWithPort, joinAddresses, joinCommandsFor, lanAddress, advertisedAddress, type DaemonOptions, type Timing } from "./daemon.ts";
 export { CafeConfig, CONFIG_KEYS, cafeHome, configKeyPath, isConfigKey, configApplyMode, configInitialized, configPath, diffConfig, homeId, loadConfig, saveConfig, setConfigValue } from "./config.ts";
@@ -48,12 +49,23 @@ export function acquireLock(home: string): (() => void) | undefined {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const fd = openSync(path, "wx", 0o600);
-      writeSync(fd, String(process.pid));
-      closeSync(fd);
+      try {
+        try {
+          const pid = String(process.pid);
+          if (writeSync(fd, pid) !== pid.length) throw new Error("incomplete daemon PID marker write");
+        } finally {
+          closeSync(fd);
+        }
+      } catch (error) {
+        try { rmSync(path, { force: true }); } catch { /* preserve the publication failure */ }
+        throw error;
+      }
       return () => {
         try {
           if (readFileSync(path, "utf8") === String(process.pid)) rmSync(path);
-        } catch {}
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
       };
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
@@ -81,8 +93,6 @@ export interface RunOptions {
   bind?: string;
   timing?: DaemonOptions["timing"];
   log?: (m: string) => void;
-  /** Skip the single-instance lock (tests run several daemons with distinct homes anyway). */
-  noLock?: boolean;
   /** Do not manage headless Baristas (tests). */
   noSupervisor?: boolean;
   /** cafe release reported to other Daemons. */
@@ -97,20 +107,56 @@ export interface Running {
   stop(): Promise<void>;
 }
 
+interface StartupResources {
+  daemon?: Daemon;
+  server?: ServerHandle;
+  log?: ReturnType<typeof daemonLog>;
+  stopDiscovery?: () => void;
+  stopping?: boolean;
+}
+
 export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
   const home = opts.home ?? cafeHome();
+  const busy = () => new Error(`another cafe daemon is already running for ${home}`);
+  const releaseLease = acquireWriterLease(home);
+  if (!releaseLease) throw busy();
+  const opened: StartupResources = {};
+  let releasePid: (() => void) | undefined;
+  let stopping: Promise<void> | undefined;
+  const stop = () => stopping ??= cleanup();
+  async function cleanup(): Promise<void> {
+    opened.stopping = true;
+    const errors: unknown[] = [];
+    // Keep the Daemon alive while the Supervisor shuts down; always release ownership last.
+    for (const close of [opened.stopDiscovery, () => opened.daemon?.supervisor?.shutdown(),
+      () => opened.daemon?.stop(), () => opened.server?.close(), () => opened.log?.close(), releasePid, releaseLease]) {
+      try { await close?.(); } catch (error) { errors.push(error); }
+    }
+    if (errors.length) throw errors[0];
+  }
+  try {
+    // Compatibility with the CLI's PID marker and already-running legacy processes.
+    // Its existence is not evidence of the managed writer lock.
+    releasePid = acquireLock(home);
+    if (!releasePid) throw busy();
+    return await startOwnedDaemon(home, opts, opened, stop);
+  } catch (error) {
+    try { await stop(); } catch { /* preserve the original startup failure */ }
+    throw error;
+  }
+}
+
+async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupResources, stop: Running["stop"]): Promise<Running> {
   const config = loadConfig(home, { persist: true });
   if (opts.mode) config.mode = opts.mode;
   if (opts.port !== undefined) config.port = opts.port;
   if (opts.root) config.root = opts.root;
-  const release = opts.noLock ? () => {} : acquireLock(home);
-  if (!release) throw new Error(`another cafe daemon is already running for ${home}`);
   // The daemon owns daemon.log (timestamped, capped, #66) unless a caller supplies its own sink
   // (tests pass a no-op). Foreground `cafe daemon run` used to inherit stdout from launchd/systemd,
   // which cannot add timestamps or stop the file growing.
-  const logFile = opts.log ? undefined : daemonLog(config.host, home, { version: opts.version ?? "dev", pid: process.pid, mode: config.mode });
+  const logFile = opened.log = opts.log ? undefined : daemonLog(config.host, home, { version: opts.version ?? "dev", pid: process.pid, mode: config.mode });
   const log = opts.log ?? ((m: string) => logFile!(m));
-  const daemon = new Daemon({
+  const daemon = opened.daemon = new Daemon({
     config, home, router: opts.router, routerFactory: opts.routerFactory, timing: opts.timing, log, version: opts.version,
     assignmentRelayFixture: opts.assignmentRelayFixture, rosterAckFixture: opts.rosterAckFixture,
     testTeamRosterAckFeature: opts.testTeamRosterAckFeature, recoveringOrders: true,
@@ -187,9 +233,13 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
           });
           if (!pendingRoot) recordLocal(active!.cert);
           const renewListeners = new Set<() => void>();
+          const assertCanWriteLeaf = () => {
+            if (opened.stopping) throw new Error("daemon is stopping");
+          };
           // Write-through: a leaf issued here or by the Root replaces the on-disk one too, so a
           // restart after a renewal uses the fresh leaf instead of a stale file.
           const swap = (next: { cert: string; key: string }) => {
+            assertCanWriteLeaf();
             writeLeaf(home, config.host, next);
             active = next;
             for (const fn of renewListeners) fn();
@@ -252,6 +302,7 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
                     }
                     const renewed = await renewFromRoot(leafSans(), existingHostLeaf.key, enrolled.cert);
                     if (!issuedBy(enrolled.cert, renewed.cert)) throw new Error("renewal was not signed by the pinned Root CA");
+                    assertCanWriteLeaf();
                     const caFile = config.security.tls.ca ?? tlsPaths(home, "unused").caPath;
                     mkdirSync(join(caFile, ".."), { recursive: true });
                     writeFileSync(caFile, enrolled.cert, { mode: 0o644 });
@@ -273,16 +324,9 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
           return { ca: ca.cert, currentCa: () => daemon.tlsContext!.ca, current: () => active, onRenew: (fn: () => void) => daemon.tlsContext!.onRenew(fn), ...(enrol ? { enrol } : {}) };
         })()
       : undefined;
-  let server: ServerHandle;
-  try {
-    // A partially committed cancellation must be terminal before the first actor can reconnect.
-    daemon.repairInterruptedCancellations();
-    server = await startServer(daemon, { port: config.port, bind: opts.bind, webDist: opts.webDist, tlsPort: security.port, tls: tlsOpts });
-  } catch (e) {
-    release();
-    daemon.stop();
-    throw e;
-  }
+  // A partially committed cancellation must be terminal before the first actor can reconnect.
+  daemon.repairInterruptedCancellations();
+  const server = opened.server = await startServer(daemon, { port: config.port, bind: opts.bind, webDist: opts.webDist, tlsPort: security.port, tls: tlsOpts });
   tls = tlsOpts && server.tlsPort !== undefined ? { tlsPort: server.tlsPort, current: tlsOpts.current } : undefined;
   // Our TLS endpoint, for `url()` and `/api/tls` (v4-6 §10.3).
   if (tls) daemon.tlsPort = tls.tlsPort;
@@ -336,26 +380,13 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
   let stopAdvert: (() => void) | undefined;
   let searching: ReturnType<typeof setTimeout> | undefined;
   let stopped = false;
-  let stopping: Promise<void> | undefined;
-  const stop = () => stopping ??= cleanupDaemon();
-  async function cleanupDaemon(): Promise<void> {
+  opened.stopDiscovery = () => {
     stopped = true;
     clearTimeout(searching);
-    const errors: unknown[] = [];
-    // Keep the daemon available while the Supervisor shuts down; still release the listener and
-    // lock if any earlier step fails. The same path serves normal stop and failed Order recovery.
-    for (const cleanup of [stopAdvert, () => daemon.supervisor?.shutdown(), () => daemon.stop(), () => server.close(), () => logFile?.close(), release]) {
-      try { await cleanup?.(); } catch (error) { errors.push(error); }
-    }
-    if (errors.length) throw errors[0];
-  }
-  try {
-    daemon.recover();
-    daemon.finishOrderRecovery();
-  } catch (error) {
-    try { await stop(); } catch { /* preserve the original recovery failure */ }
-    throw error;
-  }
+    stopAdvert?.();
+  };
+  daemon.recover();
+  daemon.finishOrderRecovery();
   daemon.backfillSearchIndex();
   daemon.backfillThreadParticipants();
   daemon.connectRoot();

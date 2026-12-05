@@ -24,7 +24,7 @@ delete process.env.CAFE_TOKEN;
 // reproducible at the default concurrency. A new test that spawns a process belongs here.
 const PROCESS_TESTS = [
   "assignment-receipt-recovery", "attachments", "background-session", "bridge", "cli-follow-timeout", "cli-init", "cli",
-  "codex-tui", "commands", "config-keys", "connector", "daemon-ownership", "doctor", "forget-host-cli",
+  "codex-tui", "commands", "config-keys", "connector", "daemon-ownership", "daemon-writer-lease", "doctor", "forget-host-cli",
   "lan-https", "mcp", "runtime-probe", "supervisor", "team-path-cli", "team-worker-permissions", "tls-cli",
   "tls-multi-address", "update",
 ].map((name) => `tests/${name}.test.ts`);

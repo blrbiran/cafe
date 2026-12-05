@@ -9,7 +9,11 @@ import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
 
 const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
+  const errors: unknown[] = [];
+  for (const close of cleanup.splice(0).reverse()) {
+    try { await close(); } catch (error) { errors.push(error); }
+  }
+  if (errors.length) throw new AggregateError(errors, "clarification fixture cleanup failed");
 });
 
 type Created = { threadId: string; orderId: string; decision: { needsHuman?: boolean } };
@@ -31,15 +35,29 @@ it.each(["direct", "retry", "stale", "revived"] as const)("handles a synchronize
   cleanup.push(remote.stop);
   const received: string[] = [];
   const resumeFile = join(temp, "worker-resume.json");
+  const registerWorker = (client: CafeClient) => {
+    const replies: Promise<void>[] = [];
+    client.onOrder((h) => {
+      if (h.order.clarificationRecipient) received.push(h.order.orderId);
+      const reply = (async () => {
+        await h.ack();
+        await h.reply(h.order.clarificationRecipient ? "used the answer" : "need the syntax decision");
+      })();
+      // The owner can observe close before the replying client gets its RPC response.
+      // Observe errors now; await the original promise before closing the client.
+      void reply.catch(() => {});
+      replies.push(reply);
+    });
+    const drain = () => Promise.all(replies);
+    cleanup.push(async () => {
+      try { await drain(); } finally { client.close(); }
+    });
+    return drain;
+  };
   const workerClient = new CafeClient({ daemon: remote.addr, resumeStore: managedAgentResumeStore(resumeFile) });
-  workerClient.onOrder(async (h) => {
-    if (h.order.clarificationRecipient) received.push(h.order.orderId);
-    await h.ack();
-    await h.reply(h.order.clarificationRecipient ? "used the answer" : "need the syntax decision");
-  });
+  const drainWorker = registerWorker(workerClient);
   const workerRecord = await workerClient.connect(identity("tester"));
   const worker = { client: workerClient, rec: workerRecord! };
-  cleanup.push(() => worker.client.close());
   await waitFor(() => owner.daemon.rootOnline && remote.daemon.rootOnline && !!owner.daemon.registry.get(worker.rec.agentId));
   await waitFor(() => /^wss:/.test(owner.daemon.store.getKv<Record<string, string>>("peerUrls")?.["clar-worker"] ?? ""));
 
@@ -60,6 +78,7 @@ it.each(["direct", "retry", "stale", "revived"] as const)("handles a synchronize
     return owner.daemon.closingEvent(clarification.threadId, clarification.orderId)?.event.type === "order.closed";
   }, 5000);
 
+  await drainWorker();
   await root.stop();
   await waitFor(() => !owner.daemon.rootOnline && !remote.daemon.rootOnline);
   if (mode === "stale" || mode === "revived") await remote.stop();
@@ -99,14 +118,9 @@ it.each(["direct", "retry", "stale", "revived"] as const)("handles a synchronize
       const revived = await startDaemon("clar-worker", { home: join(temp, "worker"), config: { port: remote.server.port, root: root.addr, security: remote.daemon.config.security }, timing });
       cleanup.push(revived.stop);
       const recoveredClient = new CafeClient({ daemon: revived.addr, resumeStore: managedAgentResumeStore(resumeFile) });
-      recoveredClient.onOrder(async (h) => {
-        if (h.order.clarificationRecipient) received.push(h.order.orderId);
-        await h.ack();
-        await h.reply(h.order.clarificationRecipient ? "used the answer" : "need the syntax decision");
-      });
+      registerWorker(recoveredClient);
       const recoveredRecord = await recoveredClient.connect(identity("tester"));
       const recoveredWorker = { client: recoveredClient, rec: recoveredRecord! };
-      cleanup.push(() => recoveredWorker.client.close());
       expect(recoveredWorker.rec.agentId).toBe(worker.rec.agentId);
       const repeated = await post(path, input);
       expect(repeated.status, await repeated.clone().text()).toBe(200);
