@@ -1,234 +1,78 @@
-# Cafe #319：内核收敛与权威切换（方案）
+# Cafe #319：内核先行，受控切换权威
 
-状态：用户已选定路线 A（内核先行，最后一次断代切换权威）。本文是目标方案，不改变当前运行时行为；
-各阶段按独立门禁交付。关联 #321（Order 存储切片）、#323（恢复与查询）、#325/#327（域与测试）、
-#328/#329/#330（传输、适配与视图）。
+状态：已选路线 A。原草案经独立审查后修订；本文定义目标、依赖和验收，不代表产品能力或生产迁移许可。实施进度见[总纲](../../specs/2026-12-04-cafe-architecture-roadmap.md)和 [handoff](../../handoff/handoff.md)。
 
-## 1. 结论先行
+## 要解决什么
 
-Cafe 的问题不是缺功能，而是**同一条规则有两份实现**：实时路径（`updateMeta` / `track`）和重放路径
-（`applyFollowupEvent` / `recover`）各自维护 Order 与 Thread 的状态机，事件类型字面量散落 424 处、
-`case "order.*"` 72 处。这带来规则漂移、恢复语义难以证明、以及每次加功能都要改多处，是体量和稳定性的
-共同根因。
+Cafe 要能在单机和小团队长期无人值守运行。历史增长不拖慢新单；普通重启、断线、慢客户端、投影落后在明确的资源预算内自行恢复。保留现有功能、身份、授权、精确历史和各入口的用户行为。代码减半和局部 100× 是探索目标，不是承诺；不以删功能、弱化持久性或移动文件换数字。
 
-方案把系统切成七个模块，其中最核心的是 `core`：一个**纯函数域层**，以「显式输入 → 新状态 + 声明式
-副作用」的形式实现 Order 生命周期、路由决策、目标状态与 Thread 投影。实时处理与重放都调用同一组函数；
-重放只重建状态并按当前持久证据重新协调，绝不重新执行历史副作用。存储方面定义窄端口 `EventLog`，
-先在端口后跑诊断，再把实现从 JSONL 换成单 SQLite WAL 权威库（事件、关键投影、outbox 同事务），
-JSONL 降为导入源与异步审计导出。权威切换是一次性协议断代，放在人工门禁之后，并且只支持向前修复。
+现状：工作区产品 TS/TSX 约 41k 行，`daemon.ts` 约 9k 行，混合生命周期、鉴权、进程、投递和查询。热路径确有同步 JSONL 读、尾扫和追加；FTS 和元数据还有独立写入，但不是每个事件都执行全套写入。`closingEvent` 对已知活跃跟踪有快速返回，历史点查则可能扫很长的正文。测试围绕历次缺陷增长；文件多或事件分支多不能证明重复。前次静态审计仅定位数百行低风险净减，不给未经实测的百分点。
 
-明确不承诺：代码减半与端到端 100× 是探索目标，不是验收数字。可验收的是本文明列的工作量预算、
-等价性测试、以及同持久等级下的性能矩阵。
+## 路线选择
 
-## 2. 现状证据（本机实测，2026-12-05）
+- **A · 先收敛内核，最后换权威（采用）。** 固定可观察合同，先收窄精确证据与命令提交接口，再抽真正共用的规则。SQLite 候选只在隔离环境复用同一内核；最终一次断代。先付测试成本，避免在换存储时同时重做生命周期。
+- **B · 先换存储。** 最早验证事务收益，但会把现有读写、内存、授权和发布顺序耦合进新实现；后续拆核仍要重改。
+- **C · 并存双内核，长期按配置切换。** 能短期对照，却把规则漂移和运维选择永久化。不保留可写双权威；同一输入的离线对照不等于双写。
 
-- `packages/daemon/src/daemon.ts`：9,069 行、约 370 个成员。Order 创建/路由/投递/跟踪/关闭、恢复、
-  名册、TLS、查询、附件、搜索全部在这一个类里。`createOrderInner` 312 行、`bindAgentMethods` 300 行。
-- 状态派生双实现：实时 `updateMeta()`（约 160 行）与重放 `applyFollowupEvent()` + `projectFollowupEvent()`；
-  两者都要理解全部事件类型，规则只在测试里偶发对齐。
-- 写路径（每事件）：`openSync` + `fstatSync` + `readSync` 尾字节 + `appendFileSync` + `closeSync`，
-  然后 FTS 写入、把平均 1.6 KB 的 `ThreadMeta` 整份重新序列化写 SQLite、发布。`closingEvent()` 在每条
-  事件前还要从文件尾部反向解析 JSON。
-- 代码量：源码约 41k 行（daemon 18k、cli 8.6k、web 7.8k、protocol 2.9k、pi-extension 2.1k、connector 1.4k），
-  测试 32.7k 行 / 268 文件 / 1,490 用例。静态扫描（排除测试引用）真正无引用的导出仅约 100 行。
-  因此「减半」只能来自消除双实现与重复的传输、等待、DTO、夹具逻辑，不能来自删死代码；无功能损失的
-  现实区间估计为 25–35%。
-- 性能：真实 home 只有 60 Thread / 520 事件，当前规模下不存在有意义的 100×。性能目标必须写成指定
-  工作负载下的局部目标（10 万事件长 Thread 的精确读取、10 万 Thread 列表、深分页、冷启动恢复），
-  并注明同持久等级才比较。
+保留 TypeScript 单 daemon 进程和现有打包方式，先划职责再决定是否拆包；不做跨 Host 共识、物理分片、通用消息平台、全历史内存复制或重写 runtime。继续保留边缘路由、Root 在线中继、离线直连和补齐（ADR-0001/0002/0004）；不改变 Bridge、TUI 和权限默认（ADR-0005/0006）。普通启动仍用 JSONL（ADR-0003），不引入迁移。不要合入 `round-65-event-index` 或 `round-70-child-facts-experiment`。
 
-## 3. 目标与非目标
+## 模块、事实与副作用
 
-**目标**
+| 模块 | 职责及依赖 |
+| --- | --- |
+| Wire / DTO | 协议和输入校验，浏览器可用的读形状不引入 Node；不暴露路径、凭据、私有变体。 |
+| 应用层 | 解析并验证调用者；加载所需事实；执行规则；提交后发布并唤醒待发动作。调用窄端口，不接整只 `Daemon`。 |
+| Order 规则 | 对已验证事实和显式时钟做命令判定；事件应用更新事实，不发包、不查 registry、不读盘。能共享的状态转换才共享；读视图不是授权输入。 |
+| 存储 | 精确证据、命令变更集、提交结果、可重建视图进度；JSONL 物理路径和偏移只在旧适配/导入内部。 |
+| 投递 / 传输 | 续连、持久待发、按授权过滤的复制流，按条数与字节背压；连接写成功不是应用收件。 |
+| 名册 / runtime | 最后应用的名册减本人停止与 TUI 占用，区分安全 hold；每适配器声明真实能力。保留会话、写范围、取消和重新接单合同。 |
+| 查询与入口 | 查询分精确事实、摘要、可检测地不完整。Web 保持对话优先、中文/英文；CLI/MCP/Connector 共享结构化事实、分帧，不共享调用者信任、文案、等待预算或 Ctrl-C 语义。 |
 
-1. 每条业务规则只有一个实现，实时与重放共用。
-2. 每次查询/读取的工作量由其访问范围决定，历史增长不拖慢新单。
-3. 正常断线、普通重启、缓存或搜索投影落后不需要人干预；安全关键恢复先于接单。
-4. 权威可证明：一个 Host 的 Order 事件与影响正确性的投影在一个事务里提交。
-5. 保留全部现有功能、权限语义、精确历史与各入口行为；协议只断代一次。
-6. 性能有可复现的验收矩阵，不以微基准替代端到端。
+`updateMeta` 已被普通恢复调用；`applyFollowupEvent` 已被实时写和补建调用，二者不是可互删的完整状态机。前者关注当前 Thread，后者保存上一份已回答结果和当前 turn 的空路由/关闭证据，受 checkpoint 完整性约束。保留各自状态与语义，优先共享明确相同的叶子规则。差分按字段定义：稳定地址事实、事件顺序和字段期望固定后比较持久字段；实时 heartbeat 的 `lastActivityAt`、查读时的镜像/澄清可答性、后来改名都不从旧 journal 臆造。不能拿同一个 reducer 运行两遍当差分对照。
 
-**非目标**
+`track` 的目标状态、候选推进和结束判定可以拆成纯规则；`recover` 不是简单重放它。恢复需要 creation、精确 assignment/前驱、私有变体、收件/ACK/claim、已记录关闭、租期补偿，以及 replacement 重试证据。先分开测实时命令与重启协调，再抽等价部分；不执行历史 effects。定时器句柄、活跃连接与临时进度归运行层，接收暂存、处理去重记录归入站边界，mirror 标记/Host 观测归本地事实，路由提示不是权限证据。考虑 timer 到期、断线、派单结果为显式输入；不能预先提交 `close` 状态再调用只接受 open 的 `close()`。
 
-多租户、跨 Host 共识、远程 SQL 集群、物理分片、全量历史常驻内存、把 CLI/MCP/Web 文案统一。
+规格验收必须区分：未获 owner 接受的 final、operator override、audit-only 历史、cancel 之后的迟到结果；原 Order 与 follow-up/replace；本地 owner 与镜像；取消级联、`linkedOpen`、父方有权且去重的 `subthread.closed`；澄清可答、答复与已取消；exact/current 与 partial；扩展已取消单不重跑；heartbeat 只续租、不写 journal、不把 observer 摘要重复唤醒。收敛正常流水线不改这些合同。
 
-**反目标**
+## 先收窄证据，再做命令事务
 
-- 长期双权威（JSONL 与 SQLite 同为可写权威）。
-- 为迁移删除或旁路任何授权检查。
-- 通过放宽权限、降级 TLS、或丢弃精确历史换吞吐。
-- 用「删测试」达成代码减量；每删一条断言必须指明替代覆盖。
+第一片先冻结精确关闭选择，包含 replacement 的合成 `:previous` 关闭，不把该合成记录当成新 journal 事件。兼容实现仍可用文件尾扫，保持已知 open、缺失和坏行处理原样；不建通用 `EventLog` 包装或承诺有界。这是读取接缝，不是 #321 的命令级变更集。
 
-## 4. 备选路线与选择
+随后按 [#321 真实 Order 切片](../../specs/2026-12-04-order-storage-slice.md) 完成命令写入接缝：给规则的是验证过的精确事实，而不是 `Peer` 或文件；`missing*Evidence` 目前会读证据，不能直接改名当纯规则。准备阶段无已发布状态、持久写或外部副作用；有 await 的路由或附件阶段后，按身份、Order/assignment、版本、关闭等持久条件在提交内重验。约束原 ID、同请求指纹和精确的前置证据。不把有变量 `findLast` 谓词、物理 `file`、偏移或字节当通用接口；分别提供精确事件、assignment、关闭、指定 Order 分页和 keyset 边界。进度游标绑定数据代际和过滤范围，有分明的缺口／过期／损坏结果；超预算不能转同步全扫。
 
-| 路线 | 取舍 | 结论 |
-| --- | --- | --- |
-| **A. 内核先行，最后一次断代切换权威** | 先统一规则与模块边界，再把存储端口实现换成 SQLite；每一步可单独回退，换存储时调用面已收窄 | **采用** |
-| B. 存储先行，再拆域 | 崩溃语义最早落地，但要在 9k 行巨石里改存储两次，断代风险集中，旧重放与新存储纠缠 | 不选 |
-| C. 新内核并存、按开关切流量 | 长期双实现，授权与精确历史要验证两遍，与「减半」目标相反 | 不选 |
+当前 JSONL 的 append、内存、元数据和发布并不原子，不能把它们机械包进 SQLite 事务。最少固定追加前失败、追加后投影失败、未发布重试、相同键改正文拒绝等边界；兼容臂如实暴露限制。新候选把事件、正确性事实、命令幂等结果和 owner outbox 一次提交，提交后才装入缓存/跟踪及发布。保留先发布触发事件，再产生同步后续事件；明确 `skipTrack`、待验证入站暂存、验证后的 final 接受顺序。收件凭证、ACK、runtime durable claim 和实际执行是四件事，外部执行不参加数据库事务；不能判定是否已执行时不自动重跑。
 
-A 的代价：前两阶段没有用户可见性能收益，要先付等价性验证成本。这是可接受的，因为等价性测试本身就是
-后续所有阶段的安全网。
+恢复分健康可读、写命令安全就绪、投递/重连安全就绪、派生追平四个观测面。保留监听前取消修复及 Round 70 只守新单的门；单设计入站、重连和重派门。搜索/报表/导出按进度在后台重建，损坏或撕裂尾必须在有界时间明确无可用或阻断，不得因游标不前进而空转。
 
-## 5. 目标结构与依赖
+## 性能、代码与测试
 
-先在 TypeScript 工作区内划分模块、约束依赖，不规定新建多少 npm 包。
+同机器、版本、数据、冷/热条件和持久等级比较。Node `DatabaseSync` 在主线程的成本计入预算；先用索引和增量计算除掉扫描，再根据测量决定是否用独占存储 worker 把阻塞读写与网络隔离（队列与编解码也计入，不能把积压移出指标）。不默认上微服务、二进制协议或多可写库。
 
-| 模块 | 职责 | 允许依赖 |
-| --- | --- | --- |
-| `protocol` | zod wire 类型、方法表、浏览器可用类型；不引入 Node | 无 |
-| `core` | 纯规则：Order 生命周期、目标状态、路由决策、Thread 投影、事件资格；显式时钟/身份/证据输入；产出新状态与声明式副作用 | `protocol` |
-| `storage` | `EventLog` 端口；事件、关键投影、outbox；SQLite WAL 权威实现；JSONL 导入/导出器 | `protocol` |
-| `transport` | Peer RPC、续连、复制、待发重试、背压、SSE 分帧 | `protocol` |
-| `roster` | 名册/团队/频道、runtime 能力适配、进程编排 | `protocol`, `core`（只读决策） |
-| `query` | 列表/快照/精确历史/搜索的投影与分页 | `protocol`, `core`, `storage` |
-| `daemon` | 组合依赖、启动/关闭、把副作用交给 transport/roster | 全部 |
-| 入口 | CLI / MCP / Web / Connector / pi-extension / Bridge；各自拥有文案、交互、退出码、等待预算 | `protocol`, 少量 `daemon` API |
+| 路径 | 首选方案及验收负载 |
+| --- | --- |
+| 热路径点查、深页、正文 | 索引 `(threadId, orderId, …)` 等精确键；深页按可稳定定位的排序键，不按页数增长；分别测命中/不存在/无权限与完整输出。100→10 万事件、正文大于内存配额；正文完整传输成本至少与字节数成正比。 |
+| 列表与高扇出 | 只读窄事实，必要时按变更增量维护两套选择范围的证据。测 1 千→10 万 Thread；完全窗口、截断窗口及 exact 历史在 tied keys、越界和重排用例必须等价；高扇出不压掉同页其他父项；测 Root 合并、后台重建、写放大和空间。Round 70 截断臂不能替代全量验收。 |
+| 持续读写与恢复 | 单机/三 Host；空闲及 1/32/128 并发；短单、长结果和显式扇出。计进程重启、真冷盘、超内存历史及可中断重建，拆出监听、业务/投递可用、派生追平；SIGKILL 不证明断电。 |
+| 网络与客户端 | 按可见范围发送小变更，按字节排队，慢 UI 可检测缺口并增量追更/重取快照；耐久投递不可静默丢弃，控制帧不能被历史补齐饿死。测掉线积压、慢读者、跨 Host ACK、慢浏览器和大附件。先省字节/往返，再考虑编码或压缩；不能放宽 TLS 和权限。 |
 
-依赖方向单向：入口 → daemon → {core, storage, transport, roster, query} → protocol。
-任何模块不依赖整只 `Daemon` 对象。
+收集 p50/p95/p99（样本足够时）、同一 p99 约束的持续吞吐、CPU/单和 idle CPU、峰值 RSS/WAL/队列、读行与磁盘/网络字节、event-loop lag、错误、积压及归零时间。短单看回归、长历史看斜率；分别报整单与 Cafe 内部时间。用修正基线冻结绝对预算，再决定是否接受候选。100× 只用于可复现的某个热点对照，不许以语句数、局部热读或降低耐久等级外推。旧 JSONL 无显式同步不等同 WAL NORMAL/FULL；按实测的进程中断和设备断电合同分臂，没同级基线就不报倍数。
 
-## 6. 核心契约（本文最关键的接口）
+代码减少来自收掉已被替代的生命周期、旧代入口和重复客户端流程，不来自搬文件。先按「承诺 → 故障 → 观察入口 → 覆盖测试」建行为矩阵，再合并等价断言和夹具。重复状态组合留规则表；入口保留解析、身份/可见范围、不同等待动作、TLS、跨 Host、真实进程、安装包和负控制。量产品/测试/生成行数分别变化，并量 CI 时间、进程数和历史故障覆盖。每次删除写明哪条测试仍能抓住原故障；最后才按版本拒绝矩阵删除旧协议路径。不要把并发 flake 当冗余。
 
-### 6.1 Thread 投影：`evolve`
+## 从候选到单权威切换
 
-```ts
-export interface EvolveContext {
-  /** 事件写入时刻的地址解析；只影响展示字段，不影响状态判定。 */
-  addressOf(agentId: string): string | undefined;
-  /** 该 Host 的 journal 路径规则。 */
-  threadFile(threadId: string, createdAt: number): string;
-}
+目标每 Host 单 SQLite WAL 权威库；NORMAL 为既定目标默认，断电可丢最后提交，FULL 依赖底层正确同步，配置落地另有门禁；不写跨库事务。JSONL 只作为旧代只读导入源及异步审计导出。备份范围除 SQLite 一致性快照、JSONL 原始字节，还包括认证/邀请、caller principal、owner 私有资料、pending、收件/回执、session、reclaim fence、持久客户端 claim、复制进度、已应用名册/进程状态、配置及密钥、附件。逐项核对，不能仅数事件；投影重建不覆盖不可重建事实。
 
-export function evolve(meta: ThreadMeta | undefined, env: ThreadEnvelope, ctx: EvolveContext): ThreadMeta | undefined;
-```
+1. 隔离候选：仅启动器独占新建的 scratch，可在同一验证场景凭身份重开；拒绝现有 home、未知库及静默回退。先通过真实 create/assign/deliver/cancel/exact read、发送者/收件者重启、严格导入、进程中断和同等级性能；断电另测。旧 runtime 支持、跨 Host 与发布验证另有矩阵。
+2. 切换演练：排空并全部停写，备份、只读严格导入、对账及重复/中断测试。冲突、坏行、断尾、缺依赖、有写权歧义直接阻断。每来源持久序号、授权过滤流确认进度与本地回放位置分开；未授权或缺依赖不推进，旧 `{}` 不证明处理。按真实来源与文件内次序、事件 ID 和因果对账，不按墙钟重排。验证所有 Host 和客户端旧代拒绝与升级提示；不能用当前 `cafe update` 假装跨代安装。
+3. **生产另请授权：** 各 Host 独占写者和可恢复的选权威标记必须经故障演练；验证旧写者不能回来，再协同开启。同一时刻只有一个可写权威。新写入后只向前修，不拿过期备份或导出当无损回退。retention/手动删除后积压导出不得再生成资料；物理归档不属于首次切换，未来单独验证迁移、回迁和删除。
 
-- 语义与当前 `updateMeta` 逐字段等价（bounds、first-turn 标题、每轮重置、迟到的上一轮事件、报告、
-  override、replaced、clarification 等）。
-- 纯函数：不读 store、不读 registry、不改 trace、不发事件。
-- 输入不足时返回 `undefined`（例如没有 `order.created` 就收到别的类型）。
+## 阶段与依赖
 
-### 6.2 目标状态机：`reduceTargets`
+1. **K0｜收窄精确读。** 先冻结既有选择和权限边界，保留 JSONL 行为；本轮只给这一片写执行计划。此片不需要等待机器、生产数据或人工切换。
+2. **K1｜命令内核。** locator-free 变更集，提交内重验，外部发布后置；另审规格和异常矩阵。#321 实现、真实恢复与查询均不能用 K0 顶替。
+3. **K2｜收敛规则及接入。** 按实时与重启证据拆解，删除已证实重复的规则；投影、传输、runtime、测试收敛各有验收，兼容且独立的读侧性能可以早做。把完整/截断/历史与写成本一并测，不把先前实验合进来。
+4. **K3｜SQLite 候选和断代演练。** 按 K1 命令合同复用真入口做隔离验证。完成严格导入、耐久和多 Host 对账。K3 不是 live 切换。
+5. **K4｜停机授权、生产切换、旧路径退场。** 通过发布门、验证无损切换和错误恢复、人工确认窗口后再做。按证据和拒绝矩阵删掉旧可写运行路径；离线导入器不走普通启动。
 
-```ts
-export interface TargetMachine {
-  targets: Record<string, "pending" | "acked" | "done" | "failed">;
-  replied: boolean;
-  lastProgressAt?: number;
-  candidates: string[];
-  closed?: "done" | "failed" | "cancelled";
-}
-export type Effect =
-  | { kind: "armAck"; agentId: string }
-  | { kind: "armHeartbeat"; agentId: string }
-  | { kind: "armDeadline" }
-  | { kind: "clearTimer"; agentId: string }
-  | { kind: "armGrace" }
-  | { kind: "dispatch"; agentId: string }
-  | { kind: "emit"; event: ThreadEventBody; skipTrack?: true }
-  | { kind: "close"; status: "done" | "failed" | "cancelled" };
-
-export function reduceTargets(state: TargetMachine, env: ThreadEnvelope, input: ReduceInput): { state: TargetMachine; effects: Effect[] };
-```
-
-- 实时路径把 `effects` 交给 daemon 执行（定时器、投递、写事件）。
-- 重放路径**只**折叠 `state`，忽略 `emit`/`dispatch`/定时器类 effect，然后按当前持久证据重新协调。
-- `ReduceInput` 显式携带 `collect`、`kind`、`mode`、`clarificationRecipient`、`now`，不读实例字段。
-
-### 6.3 事件资格：已有纯函数保持
-
-`prepareEventDisposition`、`event-preparation.ts`、`allowsEventAfterClose`、`missing*Evidence` 已经是纯的；
-目标是把它们收进 `core/eligibility.ts`，由实时与重放共用。`recordEvent` 只保留「验证 → 资格 → 提交」。
-
-## 7. 存储端口与权威切换
-
-### 7.1 端口
-
-```ts
-export interface EventLog {
-  append(env: ThreadEnvelope): { offset: number; bytes: number };
-  readOrder(threadId: string, orderId: string): ThreadEnvelope[];
-  readPage(threadId: string, cursor: PageCursor): { events: ThreadEnvelope[]; hasMore: boolean };
-  readAfter(threadId: string, eventId: string, max: number): { events: ThreadEnvelope[]; found: boolean };
-  readFromOffset(file: string, offset: number, maxBytes: number, maxEvents: number): ...;
-  findLast(threadId: string, match: (env: ThreadEnvelope) => boolean): ThreadEnvelope | undefined;
-  openThreadsPage(limit: number, after?: Key): ThreadMeta[];
-  ...
-}
-```
-
-两个实现：`JsonlEventLog`（现有行为，作为对照臂与导入源）与 `SqliteEventLog`（目标权威）。
-端口之外不暴露 SQL、不暴露可任写的 DB 句柄。
-
-### 7.2 权威切换门禁（独立阶段，人工确认）
-
-1. 排空：停止接受新单，等在途 Order 关闭，旧写者全部退出。
-2. 备份：SQLite 一致性备份 + JSONL 原始字节。
-3. 导入：离线暂存区导入，逐事件核对 `eventId`、来源 Host、顺序、缺失/撕裂记录。
-4. 核对：新旧读结果逐 Thread、逐 Order 比对；投影可重建且与导入一致。
-5. 单权威标记：在一个事务里写入权威代际与迁移完成标记。
-6. 再启动：整网按协议版本协同升级，旧代 daemon 明确拒绝并提示升级。
-7. 切换后只支持向前修复；不承诺回退到旧快照或异步 JSONL。
-
-普通启动**不**做迁移；迁移只走独立命令与演练。
-
-### 7.3 同事务范围
-
-事件、影响正确性的投影（assignment、recipient receipt/claim、outcome、最终报告索引）、outbox 在同一
-事务提交。全文搜索、报表、JSONL 导出是独立追赶的可重建视图。附件实体、外部进程不在事务内。
-
-## 8. 性能验收矩阵
-
-固定 Node/SQLite、机器、文件系统、种子、并发与负载；标记冷/热、编排时间与 runtime 时间。
-
-| 工作负载 | 规模 | 指标 |
-| --- | --- | --- |
-| 长 Thread 精确读 | 100 → 100,000 事件 | p50/p95/p99、返回字节 |
-| Thread 列表/快照 | 1,000 → 100,000 Thread | p99、RSS、事件循环滞后 |
-| 深分页 | 尾页 → 首部 | 每页成本 |
-| 冷启动恢复 | 空/1 万/10 万 Thread | 监听 → 业务就绪 → 投影追平 |
-| 混合读写 | 32/128 并发 Order | 持续吞吐（满足 p99）、每单磁盘/网络字节 |
-| 高扇出 | 10,001 并列子项 | 单请求 CPU、RSS 峰值、写入放大 |
-| 断线积压/慢消费者 | 有界队列 | 缺口可检测、内存上限 |
-
-100× 只作为局部目标写在长 Thread 点查与索引化列表两行；端到端不报 100×。旧 JSONL 普通追加不显式
-同步，与 SQLite NORMAL/FULL 不是同一持久承诺，跨承诺不相处。
-
-## 9. 删代码与删测试政策
-
-- 以「重复实现」为计量对象，不以文件移动为减量。
-- 删除顺序：事件/恢复双实现 → SSE 分帧解析 → 精确结果 DTO → CLI/MCP 等待事实 → runtime 共用能力。
-- 每删一条断言，记录替代覆盖（文件:用例名）。
-- 测试分层：
-  1. 纯规则表（core，快、穷举）；
-  2. 入口契约（CLI/MCP/HTTP，解析/授权/呈现差异）；
-  3. 失败注入（崩溃点、重启、断线、取消）；
-  4. 真实 runtime / 安装包（少而慢）。
-- 夹具先共享：CLI spawn、TLS enrollment、fake runtime 清理、最小 Thread 夹具。260 个测试文件的夹具
-  减量是静态估计，节时数据另行测量。
-
-## 10. 阶段与门禁
-
-| 阶段 | 交付 | 过门条件 |
-| --- | --- | --- |
-| S0 方案 | 本文 + 独立审查 | 审查无阻塞项 |
-| S1 Thread 投影收敛 | `core/evolve.ts`，`updateMeta` 委托 | 差分测试：真实 journal 重放 == 持久 meta；全量测试通过 |
-| S2 目标状态机收敛 | `core/targets.ts`，`track` 改为执行 effect | 同一事件序列下状态与关闭时机等价；取消/扇出/澄清/重放测试通过 |
-| S3 模块切分 | `core/ storage/ transport/ roster/ query/`，`Daemon` 只装配 | 依赖方向检查；无行为变化；全量测试与 typecheck |
-| S4 存储端口 | `EventLog` + `JsonlEventLog` | 现有测试在端口上通过；基准脚本改用端口 |
-| S5 SQLite 权威候选 | `SqliteEventLog`，单事务提交 | 真实 Order 切片 + 进程中断/断电边界；同持久等级性能对比 |
-| S6 迁移与切换演练 | 导入器、核对器、演练脚本 | 隔离 home 全流程通过；无生产数据 |
-| S7 旧路径退场 | 删除旧协议分支与旧重放 | 拒绝矩阵、真实宿主回归、发布门禁 |
-
-本 session 交付 S0–S2（视进度到 S3 起步），其余按阶段提交。
-
-## 11. 证据边界
-
-本方案中的实测数字来自本机、热样本、合成或真实小规模数据；不是冷盘、p99、容量上限或生产尾延迟。
-差分测试证明规则等价性，不证明断电耐久。SQLite 事务边界需要独立的进程中断与断电演练，SIGKILL 只证明
-进程中断。
-
-## 12. 与既有决策的关系
-
-不推翻 ADR-0001（Root 在线中继）、ADR-0002（Registry 复制）、ADR-0004（离线直连）、ADR-0005/0006
-（Bridge 与 mod）。ADR-0003（JSONL 事件权威）在本方案 S6 之后才被替代，S6 之前一切照旧。
+独立审查裁定：不采用原草案的全字段 journal 等式、不提前重写 `track`/`recover`、不建立带文件偏移的伪通用端口、不以事件对账代替整库和复制验收。阶段计划按切片另审；总体目标不等于本轮达成。
