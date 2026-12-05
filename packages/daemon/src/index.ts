@@ -336,7 +336,9 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
   let stopAdvert: (() => void) | undefined;
   let searching: ReturnType<typeof setTimeout> | undefined;
   let stopped = false;
-  async function stop(): Promise<void> {
+  let stopping: Promise<void> | undefined;
+  const stop = () => stopping ??= cleanupDaemon();
+  async function cleanupDaemon(): Promise<void> {
     stopped = true;
     clearTimeout(searching);
     const errors: unknown[] = [];

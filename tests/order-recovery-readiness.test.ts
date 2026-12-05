@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { Daemon, Supervisor, type ServerHandle } from "@cafe/daemon";
+import { Daemon, runDaemon, Supervisor, type ServerHandle } from "@cafe/daemon";
 import { CafeClient } from "@cafe/protocol/client";
 import { afterEach, expect, it, vi } from "vitest";
 import WebSocket from "ws";
@@ -98,7 +98,22 @@ it("releases the bound port, open socket and real lock after recovery throws", a
     daemon = d;
     return server = await original(d, opts);
   });
-  vi.spyOn(Daemon.prototype, "recover").mockImplementationOnce(() => { throw new Error("fixture recovery failed"); });
+  const shutdown = vi.spyOn(Supervisor.prototype, "shutdown").mockRejectedValueOnce(new Error("fixture supervisor stop failed"));
+  const clearTimer = vi.spyOn(globalThis, "clearTimeout");
+  const deferred: Array<ReturnType<typeof setTimeout>> = [];
+  const recoverFailure = vi.spyOn(Daemon.prototype, "recover").mockImplementationOnce(function (this: Daemon) {
+    for (const threadId of ["a", "b"]) {
+      const meta = {
+        threadId, orderId: threadId, file: "/no-fixture-journal", createdAt: 1, from: { id: "cli:test", address: "cli@test", host: "test" },
+        status: "working" as const, kind: "order" as const, targets: [], turns: 1, summary: threadId, summaryTurn: 1, replies: [], declines: [],
+      };
+      this["metas"].set(threadId, meta);
+      this["scheduleMeta"](meta);
+      deferred.push(this["metaFlush"].get(threadId)!);
+    }
+    vi.spyOn(this.store, "putThread").mockImplementation(() => { throw new Error("fixture metadata write failed"); });
+    throw new Error("fixture recovery failed");
+  });
   const start = startDaemon("recovery-failure", { home, mode: "root", bind: "127.0.0.1", noSupervisor: false, noLock: false, log: window.log });
   const failed = expect(start).rejects.toThrow("fixture recovery failed");
   let socket: WebSocket | undefined;
@@ -111,6 +126,11 @@ it("releases the bound port, open socket and real lock after recovery throws", a
     void closed.catch(() => {});
     window.resume();
     await failed;
+    expect(recoverFailure).toHaveBeenCalledTimes(1);
+    expect(shutdown).toHaveBeenCalledTimes(1);
+    expect(deferred).toHaveLength(2);
+    for (const timer of deferred) expect(clearTimer).toHaveBeenCalledWith(timer);
+    expect(() => daemon!.store.countThreads()).toThrow(/not open|closed/i);
     restarted = await startDaemon("recovery-failure", { home, mode: "root", bind: "127.0.0.1", noLock: false, port });
     await closed;
     expect(restarted.server.port).toBe(port);
@@ -120,9 +140,28 @@ it("releases the bound port, open socket and real lock after recovery throws", a
     socket?.terminate();
     if (restarted) await restarted.stop();
     else {
+      vi.mocked(daemon?.store.putThread)?.mockRestore?.();
+      for (const timer of deferred) clearTimeout(timer);
       try { daemon?.stop(); } catch { /* may already have closed */ }
       await server?.close();
     }
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+it("does not release a replacement daemon's lock when stopping its predecessor again", async () => {
+  const home = mkdtempSync(join(tmpdir(), "cafe-repeated-stop-"));
+  const opts = { home, mode: "root" as const, bind: "127.0.0.1", port: 0, noSupervisor: true, log: () => {} };
+  writeFileSync(join(home, "config.yml"), "host: repeat-stop\ndiscovery: false\nsecurity:\n  mode: plaintext\n");
+  let next: Awaited<ReturnType<typeof runDaemon>> | undefined;
+  try {
+    const first = await runDaemon(opts);
+    await first.stop();
+    next = await runDaemon(opts);
+    await first.stop();
+    expect(existsSync(join(home, "daemon.lock"))).toBe(true);
+  } finally {
+    await next?.stop();
     rmSync(home, { recursive: true, force: true });
   }
 });

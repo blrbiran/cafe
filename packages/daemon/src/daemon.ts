@@ -5310,7 +5310,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private resumeReplacementDispatch(t: Tracking, agentId: string): void {
     this.clearTimer(t, agentId);
     t.timers.set(agentId, setTimeout(() => {
-      if (t.status !== "open" || t.targets.get(agentId) !== "pending") return;
+      if (this.stopped || t.status !== "open" || t.targets.get(agentId) !== "pending") return;
       const recipient = this.registry.get(agentId);
       const reachable = recipient && recipient.status !== "offline" &&
         this.hasOrderRecipientRoute(agentId, recipient.host);
@@ -5996,12 +5996,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private flushMetas(): void {
-    for (const [threadId, timer] of this.metaFlush) {
-      clearTimeout(timer);
+    const pending = [...this.metaFlush];
+    this.metaFlush.clear();
+    for (const [, timer] of pending) clearTimeout(timer);
+    for (const [threadId] of pending) {
       const meta = this.metas.get(threadId);
       if (meta) this.writeMeta(meta);
     }
-    this.metaFlush.clear();
   }
 
   /**
@@ -8950,7 +8951,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     for (const claim of this.terminalClaims.values()) clearTimeout(claim.timer);
     for (const stop of this.linkWatchers) stop();
     this.linkWatchers.clear();
-    this.flushMetas();
     this.registry.removeAllListeners();
     this.removeAllListeners();
     clearTimeout(this.reconnectTimer);
@@ -8965,17 +8965,23 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     clearInterval(this.lagTimer);
     clearInterval(this.leafTimer);
     clearTimeout(this.enrolTimer);
-    this.store.setKv("pendingPulls", [...this.pendingPulls.values()]);
-    for (const l of this.links.values()) l.ws.close();
-    this.uplinkSocket?.close();
     for (const t of this.tracking.values()) {
       for (const timer of t.timers.values()) clearTimeout(timer);
       if (t.deadline) clearTimeout(t.deadline);
       if (t.grace) clearTimeout(t.grace);
     }
-    for (const p of this.agents.values()) p.close();
-    for (const p of this.children.values()) p.close();
-    this.store.close();
+    // A failed recovery may have been caused by a persistent write error. Do not let a second
+    // write failure retain the connection or leave scheduled Order work behind.
+    try {
+      this.flushMetas();
+      this.store.setKv("pendingPulls", [...this.pendingPulls.values()]);
+    } finally {
+      for (const l of this.links.values()) l.ws.close();
+      this.uplinkSocket?.close();
+      for (const p of this.agents.values()) p.close();
+      for (const p of this.children.values()) p.close();
+      this.store.close();
+    }
   }
 }
 
