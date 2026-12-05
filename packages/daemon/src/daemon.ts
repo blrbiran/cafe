@@ -8420,20 +8420,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     });
   }
 
-  /** Thread-scoped children for the latest turn (#219); `partial` marks a truncated store page. */
-  private localTaskThreadChildren(threadId: string, limit = 10_000): { children: ThreadMeta[]; partial: boolean } {
-    const rows = this.store.listThreadsByParent(threadId, limit);
-    return {
-      partial: rows.length >= limit,
-      children: rows.map((meta) => {
-        const live = this.metas.get(meta.threadId);
-        return this.summaryMeta(live
-          ? { ...meta, lastActivityAt: Math.max(meta.lastActivityAt ?? 0, live.lastActivityAt ?? 0) }
-          : meta);
-      }),
-    };
-  }
-
   /**
    * #134: children page with an explicit `(createdAt, threadId)` cursor so same-millisecond
    * children are not skipped across a page boundary, and `nextCursor` lets a client reach past the
@@ -8545,22 +8531,28 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         // A list must remain bounded when the Root cannot answer. Fall back to local evidence below.
       }
     }
-    return Promise.all(metas.map(async (meta) => {
-      const latest = this.metas.get(meta.threadId) ?? this.store.getThread(meta.threadId);
-      const threadScoped = latest?.orderId === meta.orderId;
-      const threadChildren = threadScoped ? this.localTaskThreadChildren(meta.threadId) : undefined;
+    // Read the current turn after the Root RPC: a parent can advance while we wait.
+    const missing = new Set(metas.map(({ threadId }) => threadId).filter((id) => !this.metas.has(id)));
+    const stored = this.store.currentOrderIds([...missing]);
+    return metas.map((meta) => {
+      const live = this.metas.get(meta.threadId);
+      const threadScoped = (live ? live.orderId : stored.get(meta.threadId)) === meta.orderId;
+      // Only persisted child facts feed the reducers. Rendering a child here adds
+      // reply clipping and clarification journal reads whose output is discarded.
+      const children = threadScoped
+        ? this.store.listThreadsByParent(meta.threadId, 10_000)
+        : this.store.listThreadsByParentOrder(meta.threadId, meta.orderId);
+      const partial = threadScoped && children.length >= 10_000;
       const localStatus = threadScoped
-        ? projectThreadTaskStatus(meta, threadChildren!.children, threadChildren!.partial)
-        : projectTaskStatus(meta, this.localTaskChildren(meta.threadId, meta.orderId), false);
+        ? projectThreadTaskStatus(meta, children, partial)
+        : projectTaskStatus(meta, children, false);
       // #236: the count of linked children still running, from the same evidence as the status.
       // Only a complete view writes an integer; a partial view leaves it to the Root's answer.
-      const localPending = threadScoped && !threadChildren!.partial
-        ? this.pendingChildCount(threadChildren!.children)
-        : undefined;
+      const localPending = threadScoped && !partial ? this.pendingChildCount(children) : undefined;
       // #176: how many linked children this Thread has, from the same complete evidence as the status.
       // A front door that finished alone shows 0; a delegated Thread shows its children's count.
-      const localDelegated = threadScoped && !threadChildren!.partial
-        ? threadChildren!.children.filter((c) => !c.clarification || c.turns > 1).length
+      const localDelegated = threadScoped && !partial
+        ? children.filter((c) => !c.clarification || c.turns > 1).length
         : undefined;
       // #176: a team-channel Order routed to the front door — did the front door delegate, or finish
       // alone? Only set from a complete view, and only for a front-door route.
@@ -8580,7 +8572,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (localStatus) return { ...this.summaryMeta(meta), taskStatus: localStatus, ...(localPending !== undefined ? { pendingChildren: localPending } : {}), ...(localDelegated !== undefined ? { delegatedChildren: localDelegated } : {}), ...(localDelegation ? { delegationTarget: localDelegation } : {}) };
       if (localDelegated !== undefined) return { ...this.summaryMeta(meta), delegatedChildren: localDelegated, ...(localDelegation ? { delegationTarget: localDelegation } : {}) };
       return this.summaryMeta(meta);
-    }));
+    });
   }
 
   /**

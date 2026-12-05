@@ -1,6 +1,6 @@
 import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, rmdirSync, statSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { DEFAULT_CHANNEL, orderReplyView, threadParticipants, threadParticipantsFromEvents, type AgentRecord, type HostIdentity, type OrderAssignment, type OrderAssignmentReference, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 
@@ -1230,6 +1230,18 @@ export class Store {
     return row ? (threadMeta(row.meta)) : undefined;
   }
 
+  /** Batch current Order lookups without holding the whole decoded page in memory. */
+  currentOrderIds(threadIds: readonly string[]): Map<string, string> {
+    const result = new Map<string, string>();
+    for (let start = 0; start < threadIds.length; start += 32) {
+      const ids = threadIds.slice(start, start + 32);
+      const rows = this.db.prepare(`SELECT thread_id, meta FROM threads WHERE thread_id IN (${ids.map(() => "?").join(",")})`)
+        .all(...ids) as { thread_id: string; meta: string }[];
+      for (const row of rows) result.set(row.thread_id, threadMeta(row.meta).orderId);
+    }
+    return result;
+  }
+
   /** Cheap count for /api/health; never loads the metadata payloads. */
   countThreads(): number {
     return (this.db.prepare("SELECT COUNT(*) AS n FROM threads").get() as { n: number }).n;
@@ -1286,6 +1298,9 @@ export class Store {
     return rows.map(({ meta }) => threadMeta(meta));
   }
 
+  private threadChildrenQuery?: StatementSync;
+  private orderChildrenQuery?: StatementSync;
+
   /**
    * Clarification/assignment sub-Threads of one Thread, newest first (v4-13, #112).
    * #134: an explicit `(created_at, thread_id)` cursor, so same-millisecond children are not
@@ -1294,7 +1309,7 @@ export class Store {
   listThreadsByParent(parentThreadId: string, limit = 200, beforeId?: string): ThreadMeta[] {
     const n = Number.isInteger(limit) && limit >= 0 ? Math.min(limit, 10_000) : 200;
     const rows = (beforeId === undefined
-      ? this.db.prepare("SELECT meta, created_at, thread_id FROM threads WHERE parent_thread_id = ? ORDER BY created_at DESC, thread_id DESC LIMIT ?")
+      ? (this.threadChildrenQuery ??= this.db.prepare("SELECT meta, created_at, thread_id FROM threads WHERE parent_thread_id = ? ORDER BY created_at DESC, thread_id DESC LIMIT ?"))
         .all(parentThreadId, n)
       : this.db.prepare("SELECT meta, created_at, thread_id FROM threads WHERE parent_thread_id = ? AND (created_at, thread_id) < (?, ?) ORDER BY created_at DESC, thread_id DESC LIMIT ?")
         .all(parentThreadId, this.threadCreatedAt(parentThreadId, beforeId), beforeId, n)) as { meta: string }[];
@@ -1310,7 +1325,8 @@ export class Store {
   /** Children of one exact parent Order, newest first; limit+1 lets callers detect truncation. */
   listThreadsByParentOrder(parentThreadId: string, parentOrderId: string, limit = 10_001): ThreadMeta[] {
     const n = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 10_001) : 10_001;
-    const rows = this.db.prepare("SELECT meta FROM threads WHERE parent_thread_id = ? AND parent_order_id = ? ORDER BY created_at DESC LIMIT ?").all(parentThreadId, parentOrderId, n) as { meta: string }[];
+    const query = this.orderChildrenQuery ??= this.db.prepare("SELECT meta FROM threads WHERE parent_thread_id = ? AND parent_order_id = ? ORDER BY created_at DESC LIMIT ?");
+    const rows = query.all(parentThreadId, parentOrderId, n) as { meta: string }[];
     return rows.map((r) => threadMeta(r.meta));
   }
 

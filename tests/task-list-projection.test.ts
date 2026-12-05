@@ -1,0 +1,100 @@
+import { projectTaskStatus, type ThreadMeta } from "@cafe/protocol";
+import { Peer } from "@cafe/protocol/peer";
+import { afterEach, expect, it, vi } from "vitest";
+import { startDaemon } from "./helpers.ts";
+
+const stop: Array<() => Promise<void>> = [];
+afterEach(async () => {
+  vi.restoreAllMocks();
+  while (stop.length) await stop.pop()!();
+});
+
+const from = { id: "cli:owner", address: "cli@list-root", host: "list-root" };
+const row = (threadId: string, props: Partial<ThreadMeta> = {}): ThreadMeta => ({
+  threadId, orderId: `order-${threadId}`, file: "/not-a-journal", createdAt: 1, from,
+  status: "done", kind: "order", targets: [], summary: threadId, summaryTurn: 1, turns: 1, replies: [], declines: [], ...props,
+});
+
+it("shares projection reads without conflating current, historical, repeated or missing parents", async () => {
+  const { daemon, stop: close } = await startDaemon("list-root", { mode: "root", bind: "127.0.0.1" });
+  stop.push(close);
+  const parents = Array.from({ length: 65 }, (_, i) => row(`p${i}`, { orderId: i < 2 ? "shared" : `o${i}` }));
+  const [first, second] = parents as [ThreadMeta, ThreadMeta, ...ThreadMeta[]];
+  const older = row(first.threadId, { orderId: "old", summary: "historical question" });
+  const missing = row("not-persisted");
+  for (const parent of parents) daemon.store.putThread(parent);
+  daemon.store.putThread(row("older-work", { parentThreadId: first.threadId, parentOrderId: older.orderId, status: "working" }));
+  daemon.store.putThread(row("second-work", { parentThreadId: second.threadId, parentOrderId: "shared", status: "done" }));
+  daemon.store.putThread(row("clarification", { parentThreadId: second.threadId, parentOrderId: "shared", status: "working",
+    clarification: { orderId: "clarify", question: "choose" } }));
+  const prepare = vi.spyOn(daemon.store["db"], "prepare");
+  const input = [older, missing, ...parents, first];
+  const result = await daemon.projectTaskMetas(input);
+  expect(result.map(({ threadId, orderId }) => [threadId, orderId])).toEqual(input.map(({ threadId, orderId }) => [threadId, orderId]));
+  expect(result[0]).toMatchObject({ taskStatus: "working", summary: "historical question" });
+  expect(result[0]).not.toHaveProperty("pendingChildren");
+  expect(result[1]).not.toHaveProperty("taskStatus");
+  expect(result[2]).toMatchObject({ taskStatus: "working", pendingChildren: 1, delegatedChildren: 1 });
+  expect(result[3]).toMatchObject({ taskStatus: "done", pendingChildren: 0, delegatedChildren: 1 });
+  expect(result.at(-1)).toEqual(result[2]);
+  const queries = prepare.mock.calls.filter(([sql]) => /\bFROM threads\b/i.test(sql));
+  expect(queries.length).toBeLessThanOrEqual(5);
+});
+
+it("keeps each parent's cutoff and exact same-timestamp selection independently", async () => {
+  const { daemon, stop: close } = await startDaemon("list-root", { mode: "root", bind: "127.0.0.1" });
+  stop.push(close);
+  const big = row("big");
+  const small = row("small", { orderId: big.orderId });
+  daemon.store.putThread(big);
+  daemon.store.putThread(small);
+  const db = daemon.store["db"];
+  db.exec("BEGIN");
+  for (let i = 0; i <= 10_001; i++) {
+    daemon.store.putThread(row(`child-${String(i).padStart(5, "0")}`, {
+      parentThreadId: big.threadId, parentOrderId: big.orderId, status: i === 0 ? "working" : "done",
+    }));
+  }
+  db.exec("COMMIT");
+  daemon.store.putThread(row("small-child", { parentThreadId: small.threadId, parentOrderId: small.orderId, status: "working" }));
+  const [a, b] = await daemon.projectTaskMetas([big, small]);
+  expect(a).toMatchObject({ taskStatus: "unknown" });
+  expect(a).not.toHaveProperty("pendingChildren");
+  expect(a).not.toHaveProperty("childrenPartial");
+  expect(b).toMatchObject({ taskStatus: "working", pendingChildren: 1 });
+
+  // The legacy exact selector has no tie-breaker. Keep its cutoff membership rather
+  // than making the historical view depend on the Thread selector's ID tie-break.
+  const legacy = (db.prepare("SELECT meta FROM threads WHERE parent_thread_id = ? AND parent_order_id = ? ORDER BY created_at DESC LIMIT ?")
+    .all(big.threadId, big.orderId, 10_001) as { meta: string }[]).map(({ meta }) => JSON.parse(meta) as ThreadMeta);
+  expect(legacy).toHaveLength(10_001);
+  expect(daemon.store.listThreadsByParentOrder(big.threadId, big.orderId).map((r) => r.threadId)).toEqual(legacy.map((r) => r.threadId));
+  daemon.store.putThread({ ...big, orderId: "new-current" });
+  const [historical] = await daemon.projectTaskMetas([big]);
+  expect(historical).toMatchObject({ orderId: big.orderId, taskStatus: projectTaskStatus(big, legacy) });
+  expect(historical).not.toHaveProperty("pendingChildren");
+});
+
+it("chooses the local Order scope after the Root response but preserves the requested view", async () => {
+  const child = await startDaemon("list-root", { mode: "daemon", config: { discovery: false }, bind: "127.0.0.1" });
+  stop.push(child.stop);
+  const { daemon } = child;
+  const peer = new Peer({ send() {}, close() {} });
+  daemon["uplink"] = peer;
+  daemon["rootFeatures"] = ["team-child-view"];
+  let release!: (rows: unknown[]) => void;
+  const response = new Promise<unknown[]>((resolve) => { release = resolve; });
+  const request = vi.spyOn(peer, "request").mockReturnValue(response);
+  const first = row("parent", { summary: "original" });
+  daemon.store.putThread(first);
+  const later = row("parent", { orderId: "later", summary: "new" });
+  daemon.store.putThread(row("new-work", { parentThreadId: later.threadId, parentOrderId: later.orderId, status: "working" }));
+  const projection = daemon.projectTaskMetas([first]);
+  expect(request).toHaveBeenCalledOnce();
+  daemon["metas"].set(first.threadId, later);
+  release([]);
+  const [result] = await projection;
+  expect(result).toMatchObject({ orderId: first.orderId, summary: "original" });
+  expect(result).not.toHaveProperty("taskStatus");
+  expect(result).not.toHaveProperty("pendingChildren");
+});
