@@ -8,7 +8,7 @@
 
 **Tech Stack:** TypeScript, Vitest, existing HTTP caller principal and SQLite provisioning paths.
 
-**Spec:** [Independently reviewed D prerequisite](../specs/2026-12-05-k1b-prerequisite-proof-design.md#方案-3), specifically「人和 Connector 的摘要可能相同，不能复用裸摘要命名空间」. No new runtime specification or wire change is needed for this exact namespace correction.
+**Spec:** [Independently reviewed D prerequisite](../specs/2026-12-05-k1b-prerequisite-proof-design.md#d-提交后无原响应的重试契约), specifically「人和 Connector 的摘要可能相同，不能复用裸摘要命名空间」. No new runtime specification or wire change is needed for this exact namespace correction.
 
 ## Global Constraints
 

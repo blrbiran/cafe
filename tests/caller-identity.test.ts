@@ -62,6 +62,16 @@ describe("HTTP caller identity and idempotency", () => {
     expect((await post("connector", "changed payload")).status).toBe(409);
     expect(d.daemon.store.removeCallerPrincipal("connector", credentialDigest)).toBe(true);
     expect((await post("connector")).status).toBe(401);
+    d.daemon.store.putCallerPrincipal({ kind: "connector", credentialDigest, principalId: "connector:reprovisioned-fixture" });
+    const reprovisioned = await create("connector");
+    expect(reprovisioned.orderId).not.toBe(connector.orderId);
+    expect(await create("connector")).toEqual(reprovisioned);
+
+    // A child can finish enrolling in the same process; its Home and caller did not move.
+    d.daemon.setLocalHostIdentity({ host: d.daemon.host, hostId: `${d.daemon.hostId}-enrolled`,
+      keyFingerprint: "f".repeat(64), state: "enrolled", revision: 1 });
+    expect(await create("human")).toEqual(human);
+    expect(await create("connector")).toEqual(reprovisioned);
   });
 
   it("rejects a changed canonical payload under the same caller key", async () => {

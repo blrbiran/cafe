@@ -3767,7 +3767,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!principal) throw new RpcError("caller_identity_required", "an authenticated caller is required for idempotency");
     const now = Date.now();
     this.pruneIdempotent(now);
-    const scopedKey = JSON.stringify([this.hostId, principal.kind, principal.principalId, key]);
+    // The Map is already per Daemon/Home. Network enrollment may change hostId in place.
+    const scopedKey = JSON.stringify([principal.kind, principal.principalId, key]);
     const requestHash = createHash("sha256").update(canonicalJson(p)).digest("hex");
     const hit = this.idempotentOrders.get(scopedKey);
     if (hit && hit.expiresAt > now) {
