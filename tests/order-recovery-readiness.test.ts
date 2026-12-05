@@ -102,12 +102,21 @@ it("refuses real HTTP and registered WS Orders during startup without consuming 
   }
 });
 
+const SCALE = Math.max(1, Number(process.env.CAFE_TEST_TIME_SCALE) || 1);
+const budget = (ms: number) => Math.round(ms * SCALE);
+const receiptAt = (home: string, assignmentId: string) => {
+  const db = new DatabaseSync(join(home, "cafe.db"), { readOnly: true });
+  try {
+    return db.prepare("SELECT accepted_at FROM recipient_assignment_receipts WHERE assignment_id = ?").get(assignmentId) as { accepted_at: number } | undefined;
+  } finally { db.close(); }
+};
+
 it("keeps a durable receipt queued until the listening daemon finishes recovery", async () => {
   const home = mkdtempSync(join(tmpdir(), "cafe-receipt-startup-"));
   const workerFile = join(home, "agent-identities", "worker.json");
   const worker = identity("worker", { cwd: home });
   const opts = { home, mode: "root" as const, bind: "127.0.0.1", noLock: false,
-    timing: { ackTimeoutMs: 8000, heartbeatIntervalMs: 3000 } };
+    timing: { ackTimeoutMs: budget(8000), heartbeatIntervalMs: budget(3000) } };
   const first = await startDaemon("receipt-startup", opts);
   const original = new CafeClient({ daemon: first.addr, resumeStore: managedAgentResumeStore(workerFile) });
   const customer = new CafeClient({ daemon: first.addr });
@@ -119,12 +128,16 @@ it("keeps a durable receipt queued until the listening daemon finishes recovery"
     original.onOrder((handle) => acked.resolve(handle.ack()));
     const registered = await original.connect(worker);
     await customer.connect();
-    const { threadId, orderId } = await customer.ask({ body: "hold through startup", to: "worker", deadlineMs: 20_000 });
+    const { threadId, orderId } = await customer.ask({ body: "hold through startup", to: "worker", deadlineMs: budget(60_000) });
     await acked.promise;
     const queue = managedAgentResumeStore(workerFile)!.queue!;
-    const [queued] = queue.list();
-    expect(queued?.order).toMatchObject({ threadId, orderId });
-    expect(queue.isClaimed(queued!.assignmentId)).toBe(false);
+    const queuedList = queue.list();
+    expect(queuedList).toHaveLength(1);
+    const queued = queuedList[0]!;
+    expect(queued.order).toMatchObject({ threadId, orderId });
+    expect(queue.isClaimed(queued.assignmentId)).toBe(false);
+    const acceptedBefore = receiptAt(home, queued.assignmentId);
+    expect(acceptedBefore).toBeDefined();
     original.close();
     customer.close();
     const port = first.server.port;
@@ -146,9 +159,10 @@ it("keeps a durable receipt queued until the listening daemon finishes recovery"
     expect((await resumed.connect(worker))?.agentId).toBe(registered?.agentId);
     expect(await receipt.result).toMatchObject({ code: "assignment_pending" });
     receipt.stop();
-    expect(managedAgentResumeStore(workerFile)!.queue!.list().map(({ assignmentId }) => assignmentId)).toEqual([queued!.assignmentId]);
+    expect(managedAgentResumeStore(workerFile)!.queue!.list().map(({ assignmentId }) => assignmentId)).toEqual([queued.assignmentId]);
+    expect(receiptAt(home, queued.assignmentId)).toEqual(acceptedBefore);
     expect(executions).toEqual([]);
-    const exact = { orderId, threadId, assignmentId: queued!.assignmentId };
+    const exact = { orderId, threadId, assignmentId: queued.assignmentId };
     expect(await resumed["peer"]!.request(Methods.orderReceive, { ...exact, orderId: "wrong-order" })).toEqual({ active: false });
 
     window.resume();
@@ -167,11 +181,84 @@ it("keeps a durable receipt queued until the listening daemon finishes recovery"
     resumed?.close();
     original.close();
     customer.close();
-    if (restarted) await (await restarted).stop();
+    if (restarted) await (await restarted).stop().catch(() => {});
     await first.stop();
     rmSync(home, { recursive: true, force: true });
   }
-}, 20_000);
+}, budget(60_000));
+
+it("does not delay a durable receipt owned by another Host during local recovery", async () => {
+  const rootHome = mkdtempSync(join(tmpdir(), "cafe-remote-owner-root-"));
+  const childHome = mkdtempSync(join(tmpdir(), "cafe-remote-owner-child-"));
+  const timing = { ackTimeoutMs: budget(8000), heartbeatIntervalMs: budget(3000), linkConnectTimeoutMs: 300, linkIdleMs: 60_000 };
+  const rootOpts = { home: rootHome, mode: "root" as const, bind: "127.0.0.1", noLock: false, timing };
+  const first = await startDaemon("remote-owner-root", rootOpts);
+  const clients: CafeClient[] = [];
+  let child: Awaited<ReturnType<typeof startDaemon>> | undefined;
+  let restarted: ReturnType<typeof startDaemon> | undefined;
+  let window: ReturnType<typeof startupWindow> | undefined;
+  try {
+    child = await startDaemon("remote-owner-child", { config: { root: first.addr }, timing });
+    await waitFor(() => child!.daemon.rootOnline);
+    const workerFile = join(rootHome, "agent-identities", "root-worker.json");
+    const receipt = new CafeClient({ daemon: first.addr, resumeStore: managedAgentResumeStore(workerFile) });
+    clients.push(receipt);
+    const identityForWorker = identity("remote-owner-worker", { cwd: rootHome });
+    const firstAck = latch<Promise<void>>();
+    receipt.onOrder((handle) => firstAck.resolve(handle.ack()));
+    const agent = (await receipt.connect(identityForWorker))!;
+    await waitFor(() => !!child!.daemon.registry.get(agent.agentId));
+    const asker = await customer(child!.addr);
+    clients.push(asker);
+    // The Order is owned by the child, so its authority is the child's live tracking.
+    const order = await asker.ask({ body: "owned elsewhere", to: agent.address, deadlineMs: budget(60_000) });
+    await firstAck.promise;
+    const queue = managedAgentResumeStore(workerFile)!.queue!;
+    const queuedList = queue.list();
+    expect(queuedList).toHaveLength(1);
+    const queued = queuedList[0]!;
+    expect(queued.order).toMatchObject({ orderId: order.orderId, threadId: order.threadId });
+
+    receipt.close();
+    clients.splice(clients.indexOf(receipt), 1);
+    const port = first.server.port;
+    await first.stop();
+    window = startupWindow();
+    restarted = startDaemon("remote-owner-root", { ...rootOpts, port, noSupervisor: false, log: window.log });
+    expect(await window.port).toBe(port);
+    await waitFor(() => child!.daemon.rootOnline);
+    const resumed = new CafeClient({ daemon: `127.0.0.1:${port}`, resumeStore: managedAgentResumeStore(workerFile) });
+    clients.push(resumed);
+    const started = latch<Promise<void>>();
+    resumed.onOrder((handle) => {
+      handle.markDispatched?.();
+      started.resolve(handle.reply("answered while the Root recovers", true));
+    });
+    await resumed.connect(identityForWorker);
+    // The child remains the authority while the Root is recovering: the receipt must be usable
+    // immediately, not parked behind the Root's own startup work.
+    await Promise.race([
+      started.promise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error("receipt was parked behind the Root's recovery")), budget(8000)).unref?.()),
+    ]);
+
+    window.resume();
+    const root = await restarted;
+    window = undefined;
+    await waitFor(() => root.daemon.thread(order.threadId)?.meta.status === "done", budget(10_000));
+    const thread = root.daemon.thread(order.threadId)!;
+    expect(thread.meta.replies.map(({ text }) => text)).toEqual(["answered while the Root recovers"]);
+    expect(thread.events.filter(({ event }) => event.type === "order.replied")).toHaveLength(1);
+  } finally {
+    window?.resume();
+    for (const client of clients) client.close();
+    if (restarted) await (await restarted).stop().catch(() => {});
+    if (child) await child.stop();
+    await first.stop();
+    rmSync(rootHome, { recursive: true, force: true });
+    rmSync(childHome, { recursive: true, force: true });
+  }
+}, budget(60_000));
 
 it("defers status for a recovering owner but forwards another Host's status", async () => {
   const home = mkdtempSync(join(tmpdir(), "cafe-owner-startup-"));

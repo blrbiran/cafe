@@ -1781,11 +1781,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!assignment || assignment.orderId !== p.orderId || assignment.threadId !== p.threadId || assignment.targetAgentId !== agentId) {
       return { active: false };
     }
-    // An Agent can register before startup recovery installs the owner's tracking. An inactive
-    // receipt would make the SDK forget this exact durable assignment instead of retrying it.
-    if (this.recoveringOrders) throw new RpcError("assignment_pending", "waiting for local Order recovery");
     const order = this.findParentOrder(p.orderId, p.threadId);
     if (!order || order.threadId !== p.threadId || !this.canDeliverLocal(order, agentId, peer)) return { active: false };
+    // An Agent can register before startup recovery installs the local owner's tracking. An
+    // inactive receipt would make the SDK forget this exact durable assignment instead of
+    // retrying it. A remote-owned Order is decided by its owner Host, not by this restart.
+    if (this.recoveringOrders && order.from.host === this.host) {
+      throw new RpcError("assignment_pending", "waiting for local Order recovery");
+    }
     const active = order.from.host === this.host
       ? this.assignmentIsActive(order, p.assignmentId, assignment.targetHostId, assignment.deadlineAt)
       : await this.remoteAssignmentStatus(order, p.assignmentId, assignment.deadlineAt);
