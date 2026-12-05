@@ -15,7 +15,9 @@
 
 1. **只读裁决。** `GET /api/orders/request?key=…`（loopback 或 TLS）只查询，**绝不创建**。识别 principal 时使用只读解析路径（不存在时不写入新 principal）。
 2. **键与指纹。** 主键 `(principal.kind, principal.principalId, requestKey)`。指纹是版本化规范化的有效请求；指纹冲突返回 `idempotency_conflict`，不迁移键。
-3. **冻结与状态。** 首次 append 前持久写记录，状态 `reserved`，同时冻结 `reserved_thread_id`、`reserved_order_id`、`reserved_event_id` 与前置事实。成功后 `committed`（追加完成）→ `responded`（原响应已持久）。异常时用**有界追加证据**裁决为 `unwritten`（可复用原 ID）或 `unknown`（保留）。
+3. **冻结与状态。** 首次 append 前持久写记录，状态 `reserved`，同时冻结 `reserved_thread_id`、`reserved_order_id`、`reserved_event_id`、前置事实，以及**journal 文件身份、预期起始偏移与精确帧字节**(用于重启核验)。`localEnvelope` 必须接受冻结的 `eventId`（由 `emitEvent` 透传），`createOrderInner` 的首次与重试都使用冻结的 Thread/Order ID。成功后 `committed`（追加完成）→ `responded`（原响应已持久）。
+   - 进程中断不会进入 catch：重启时按持久化的文件身份、偏移与帧字节核验完整 LF 帧——完整则推进 `committed`，缺失则 `unwritten`，坏/不匹配则 `unknown`。异常路径仍用 `confirmAssignmentAppend` 同类有界证据裁决。
+   - 该核验只覆盖本片记录的单帧，不是通用 JSONL 见证，也不复用 B 的创建见证。
 4. **裁决结果。**
    - `responded` → 原响应。
    - `committed` 无原响应 → `order_committed` 错误 + `details: { threadId, orderId }`，不新建。
@@ -31,8 +33,8 @@
 | 位置 | 改动 |
 | --- | --- |
 | `packages/protocol/src/index.ts` | `Methods.orderRequestLookup`；`RequestLookupResult` 与 `RequestRecordState` 类型。 |
-| `packages/daemon/src/store.ts` | 表 `request_records`（主键三元组；`fingerprint`、`state`、`reserved_thread_id`、`reserved_order_id`、`reserved_event_id`、`thread_id`、`order_id`、`response_json`、`preconditions_json`、`created_at`、`updated_at`、`expires_at`）；`getCallerPrincipalReadOnly()`（不写入）。 |
-| `packages/daemon/src/daemon.ts` | `createOrder` 的 key 分支先 `reserveRequest()`（冻结 ID 与前置事实），再走现有 append；`createOrderInner` 接受可选预留 ID。异常用 `confirmAssignmentAppend` 同类有界证据裁决。新增 `lookupRequest()`。 |
+| `packages/daemon/src/store.ts` | 表 `request_records`（主键三元组；`fingerprint`、`state`、`reserved_thread_id`、`reserved_order_id`、`reserved_event_id`、`thread_id`、`order_id`、`response_json`、`preconditions_json`、`journal_path`、`journal_offset`、`frame_bytes`、`created_at`、`updated_at`、`expires_at`）；`getCallerPrincipalReadOnly()`（不写入）。 |
+| `packages/daemon/src/daemon.ts` | `createOrder` 的 key 分支先 `reserveRequest()`（冻结 ID、前置事实、journal 身份与偏移），再走现有 append；`createOrderInner` 接受可选预留的 Thread/Order ID；`localEnvelope` 接受可选冻结 `eventId`（`emitEvent` 透传）。新增 `lookupRequest()` 与启动期 `settleReservedRequests()`（核验冻结帧，推进 committed/unwritten/unknown）。 |
 | `packages/daemon/src/server.ts` | fixture 门控的 GET 路由；错误 catch 支持可选 `details`（旧客户端只读 `error/message`）。 |
 | `packages/connector/src/discord-core.ts` | 有 key 无 ID 的行：先查询，得 `order_committed` 则写入原 ID 追读，`not_found` 才允许平台重投创建。 |
 
@@ -42,12 +44,13 @@
 
 1. **真实 HTTP**：同 key 同指纹两次 → 同一 Order；改正文 → `idempotency_conflict`。
 2. **身份隔离**：human 与 connector 同裸摘要、同 key → 各自原单；撤销 principal 不能读；**查询不产生新 principal**（断言 `caller_principals` 行数不变）。
-3. **已提交无原响应**：在普通创建**追加后、路由前**杀进程（受控 IPC），重启后同 key 查询得 `order_committed` + 准确 `{threadId, orderId}`；断言实际执行计数为 1（不是 0，也不是 2）。此项要覆盖旧恢复会关单的路径。
-4. **原响应持久**：`responded` 后重放返回原值。
-5. **未写重试**：`unwritten` 且前置事实匹配 → 沿原 `reserved_order_id` 创建一次；前置事实变化 → 冲突。
+3. **已提交无原响应**：在普通创建**追加后、路由前**杀进程（受控 IPC），**重启 daemon** 后同 key 查询得 `order_committed` + 准确 `{threadId, orderId}`；断言实际执行计数为 1（不是 0，也不是 2）。此项要覆盖旧恢复会关单的路径，并需先有「恢复后安装已提交 ID 并继续路由」的接缝；该接缝不在本片实现时，只证明查询返回原定位、不关闭原单，不宣称执行一次。
+4. **原响应持久**：`responded` 后**重启 daemon** 重放返回原值（同进程会命中旧 Map，必须重启）。
+5. **未写重试**：`unwritten` 且前置事实匹配 → 沿原 `reserved_thread_id`/`reserved_order_id`/`reserved_event_id` 创建一次，断言三者都未重新分配；前置事实变化 → 冲突。
 6. **过期/降级**：记录过期返回 `not_found` 不补造；旧服务端无该能力时旧 POST 不变。
 7. **负对照**：回到内存 Map 后同一丢响应场景产生第二单，证明测试有效（**重启 daemon 后实际重 POST**，不是只做 GET）。
 8. **Connector 消费**：假 Discord 平台覆盖附件、`/new`、进程重启和原响应丢失；真 daemon 留一条 creation，追原单且保持原附件；有 key 无 ID 时通过查询拿回原单而不是跳过。
+9. **预留帧核验**：在「写 reserved 后、append 前」中断，重启后为 `unwritten`；在 append 后核验，则 `committed`；破坏帧字节则 `unknown` 且不补造。
 
 报告读行、记录条数与最老未决记录年龄；不做生产 p99 声明。
 
