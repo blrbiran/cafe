@@ -99,27 +99,42 @@ describe("Store", () => {
   });
 
   // #90: a 64 KiB read boundary can split a multi-byte character; every phase must decode intact.
+  // One line larger than the block spans the boundary; the trailing line's length shifts the split
+  // position, so a few fixed phases cover what the old 64 × 900-line matrix did — and unlike that
+  // matrix, `readOrderEvents` gets its `order.created` and returns a non-empty exact view.
   it("keeps CJK and emoji text intact whatever byte the read boundary falls on", () => {
     const home = temp();
     const store = new Store(home);
-    const text = (i: number) => `第${i}轮：根因在字节切分🙂。`.repeat(1 + (i % 7));
-    const reply = (i: number) =>
-      JSON.stringify({ eventId: `E${i}`, threadId: "T", orderId: "O", host: "h", at: i, event: { type: "order.replied", agentId: "A", text: text(i), final: false } });
-    let bad = 0;
-    for (let pad = 0; pad < 64; pad++) {
-      const file = join(home, "sessions", `utf8-${pad}.jsonl`);
-      const body = Array.from({ length: 900 }, (_, i) => reply(i)).join("\n") + "\n";
-      writeFileSync(file, "x".repeat(pad) + "\n" + body);
+    const order = { orderId: "O", threadId: "T", kind: "order" as const, from: { id: "c", address: "c@h", host: "h" }, body: "utf8", chain: [], depth: 0, createdAt: 0, turn: 1, history: [] };
+    const huge = `第几轮：根因在字节切分🙂。`.repeat(12_000); // well over one 64 KiB block
+    const reply = (i: number, text: string) =>
+      JSON.stringify({ eventId: `E${i}`, threadId: "T", orderId: "O", host: "h", at: i + 1, event: { type: "order.replied", agentId: "A", text, final: false } });
+    for (let phase = 0; phase < 6; phase++) {
+      const file = join(home, "sessions", `utf8-${phase}.jsonl`);
+      const lines = [
+        JSON.stringify({ eventId: "E0", threadId: "T", orderId: "O", host: "h", at: 0, event: { type: "order.created", order } }),
+        reply(1, huge),
+        reply(2, `第2轮🙂`),
+        reply(3, "x".repeat(phase)),
+      ];
+      writeFileSync(file, lines.join("\n") + "\n");
+      const expected = new Map([["E1", huge], ["E2", "第2轮🙂"], ["E3", "x".repeat(phase)]]);
       const check = (envs: ThreadEnvelope[]) => {
-        for (const e of envs) if (e.event.type === "order.replied" && e.event.text !== text(e.at)) bad++;
+        for (const e of envs) {
+          if (e.event.type !== "order.replied") continue;
+          expect({ id: e.eventId, text: e.event.text }).toEqual({ id: e.eventId, text: expected.get(e.eventId) });
+        }
       };
       check(store.readEventsSince(file, 0));
-      check(store.readEventsPage(file, 900).events);
-      check(store.readOrderEvents(file, "O"));
-      const hit = store.findLastEvent(file, (e) => e.at === 3);
-      if (hit) check([hit]);
+      const page = store.readEventsPage(file, 4).events;
+      expect(page.map((e) => e.eventId)).toEqual(["E0", "E1", "E2", "E3"]);
+      check(page);
+      const exact = store.readOrderEvents(file, "O");
+      expect(exact.map((e) => e.eventId)).toEqual(["E0", "E1", "E2", "E3"]);
+      check(exact);
+      const hit = store.findLastEvent(file, (e) => e.eventId === "E2");
+      expect(hit?.event.type === "order.replied" && hit.event.text).toBe("第2轮🙂");
     }
-    expect(bad).toBe(0);
   });
 
   it("pages open Threads in stable creation-time and id order", () => {
