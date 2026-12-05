@@ -5100,8 +5100,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const env = this.localEnvelope(t.order, { type: "order.assigned", assignment });
     const witness: AssignmentAppendWitness = { state: "unwritten" };
     const proof = this.assignmentProof(assignment, t.creation, env);
-    // K1b C: the sender obligation must exist before the first journal byte (fixture-gated).
-    this.reserveStrictDelivery(order, proof);
+    // K1b C: the sender obligation must exist before the first journal byte (fixture-gated). A
+    // refusal here fails the target before the assignment is appended; nothing is journaled.
+    try {
+      this.reserveStrictDelivery(order, proof);
+    } catch (error) {
+      return this.targetFailed(t, agentId, (error as Error).message);
+    }
     try {
       this.store.putOwnerDeliveryData("assignment", assignment.assignmentId, order.threadId, order);
       const written = this.writeRecordedEvent(env, {}, witness);
@@ -5209,11 +5214,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!this.deliveryFixture) return;
     if (proof.assignment.relayMode !== "strict" || proof.assignment.targetHostId === this.assignmentTargetHostId(this.host)) return;
     const eventIds = [proof.creation.eventId, proof.assignmentEventId];
-    this.store.putOutboundDelivery({
-      obligationId: proof.assignmentEventId, targetHostId: proof.assignment.targetHostId,
-      orderId: order.orderId, threadId: order.threadId, assignmentId: proof.assignment.assignmentId,
-      eventIds, payloadJson: JSON.stringify({ order, agentId: proof.assignment.targetAgentId, assignment: proof }),
-    });
+    try {
+      this.store.putOutboundDelivery({
+        obligationId: proof.assignmentEventId, targetHostId: proof.assignment.targetHostId,
+        orderId: order.orderId, threadId: order.threadId, assignmentId: proof.assignment.assignmentId,
+        eventIds, payloadJson: JSON.stringify({ order, agentId: proof.assignment.targetAgentId, assignment: proof }),
+      });
+    } catch (error) {
+      // A full obligation table is backpressure BEFORE the append, not after: nothing is journaled.
+      throw new RpcError("unavailable", `cannot reserve durable delivery: ${(error as Error).message}`);
+    }
   }
 
   /**

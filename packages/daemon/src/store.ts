@@ -190,6 +190,8 @@ export interface OutboundDelivery {
 }
 
 const PENDING_EVENTS_MAX = 5000;
+/** K1b C: a bounded sender obligation table (fixture-gated); refusing a new one is the backpressure. */
+const OUTBOUND_DELIVERIES_MAX = 5000;
 // Fail closed at capacity; evicting a receipt could let a replay inject accepted work twice.
 const RECIPIENT_ASSIGNMENTS_MAX = 5000;
 /** Wait conservatively past owner time so clock skew cannot erase a live acceptance receipt. */
@@ -656,6 +658,11 @@ export class Store {
   }
 
   putOutboundDelivery(row: Omit<OutboundDelivery, "createdAt" | "attempts"> & { createdAt?: number; attempts?: number }): void {
+    // Existing obligations and same-ID retries always fit; only a NEW one can be refused.
+    if (!this.getOutboundDelivery(row.assignmentId)) {
+      const count = (this.db.prepare("SELECT COUNT(*) AS n FROM outbound_deliveries").get() as { n: number }).n;
+      if (count >= OUTBOUND_DELIVERIES_MAX) throw new Error(`outbound delivery obligations are full (${OUTBOUND_DELIVERIES_MAX})`);
+    }
     this.db.prepare(`
       INSERT INTO outbound_deliveries(obligation_id, target_host_id, order_id, thread_id, assignment_id, event_ids_json, payload_json, created_at, attempts, last_error)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)

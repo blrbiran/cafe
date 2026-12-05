@@ -36,6 +36,37 @@ describe("durable delivery obligation (K1b C, fixture)", () => {
     expect(hasTable(root.home, "outbound_deliveries")).toBe(false);
   });
 
+  it("fails the target before the append when the obligation table is full", async () => {
+    const root = await startDaemon("durable-full", { config: { mode: "root", security: { mode: "tls", tls: { port: 0 } } }, assignmentRelayFixture: true, deliveryFixture: true, timing });
+    cleanups.push(root.stop);
+    const child = await startEnrolledChild(root, "durable-full-child", { assignmentRelayFixture: true, deliveryFixture: true, timing });
+    cleanups.push(child.stop);
+    const workerClient = new CafeClient({ daemon: child.addr, resumeStore: managedAgentResumeStore(join(child.home, "agent-identities", "full-worker.json")) });
+    cleanups.push(() => workerClient.close());
+    let delivered = 0;
+    workerClient.onOrder((h: OrderHandle) => { delivered += 1; void h.ack().then(() => h.reply("ok")).catch(() => {}); });
+    await workerClient.connect(identity("full-worker"));
+    await waitFor(() => root.daemon.registry.all().some((agent) => agent.name === "full-worker"), 8000);
+
+    // Stand in for a full table: the limit is enforced by count.
+    const store = root.daemon.store as unknown as { db: import("node:sqlite").DatabaseSync };
+    const now = Date.now();
+    const insert = store.db.prepare(`INSERT INTO outbound_deliveries(obligation_id, target_host_id, order_id, thread_id, assignment_id, event_ids_json, payload_json, created_at, attempts)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`);
+    store.db.exec("BEGIN");
+    for (let i = 0; i < 5000; i++) insert.run(`o${i}`, "host", "order", "thread", `a${i}`, "[]", "{}", now);
+    store.db.exec("COMMIT");
+
+    const caller = await customer(root.addr);
+    cleanups.push(() => caller.close());
+    const result = await caller.ask({ body: "must be refused before append", to: "full-worker" });
+    await waitFor(() => root.daemon.thread(result.threadId)?.events.some(({ event }) =>
+      event.type === "order.failed" && event.reason.includes("cannot reserve durable delivery")), 8000);
+    // No assignment reached the receiver and no delivery happened.
+    expect(delivered).toBe(0);
+    expect(root.daemon.store.countOutboundDeliveries()).toBe(5000);
+  });
+
   it("retries the same assignment through the receiver without running it twice", async () => {
     const root = await startDaemon("durable-root", { config: { mode: "root", security: { mode: "tls", tls: { port: 0 } } }, assignmentRelayFixture: true, deliveryFixture: true, timing });
     cleanups.push(root.stop);
