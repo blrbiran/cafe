@@ -8,7 +8,7 @@
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import type { ConnectorContext } from "@cafe/connector/sdk";
-import type { DiscordPlatform, PlatformAttachment, PlatformDownload, PlatformMessage } from "./discord-core.ts";
+import { readConfig, type DiscordPlatform, type PlatformAttachment, type PlatformDownload, type PlatformMessage } from "./discord-core.ts";
 
 interface AnyClient {
   login(token: string): Promise<unknown>;
@@ -16,6 +16,7 @@ interface AnyClient {
   isReady(): boolean;
   on(event: string, fn: (...args: any[]) => void): void;
   user?: { id: string };
+  channels: { fetch(id: string): Promise<AnyChannel | null> };
 }
 
 /** Fields we read from a discord.js Message (a structural subset; keeps this file type-safe without the dep). */
@@ -37,6 +38,7 @@ interface AnyMessage {
 interface AnyChannel {
   send(options: { content: string; nonce?: string; enforceNonce?: boolean }): Promise<unknown>;
   isDMBased?(): boolean;
+  guildId?: string | null;
 }
 
 interface AnyAttachment {
@@ -138,8 +140,19 @@ export async function createDiscordJsPlatform(ctx: ConnectorContext, opts: Disco
       await done;
     },
     async send(channelId, text, opts) {
-      const ch = channels.get(channelId);
-      if (!ch?.send) throw new Error(`discord channel ${channelId} is not known to this connector yet`);
+      const config = readConfig(ctx.config);
+      if (!client.isReady() || (config.allowChannels.length && !config.allowChannels.includes(channelId))) {
+        throw new Error("stored Discord channel is not available in the current scope");
+      }
+      // A fresh process has no message cache. Resolve the authorized outbox channel after login.
+      const ch = channels.get(channelId) ?? await client.channels.fetch(channelId);
+      // Even a cached channel can have been observed on a message rejected by the core.
+      if (!ch || typeof ch.send !== "function" || (ch.guildId
+        ? config.allowGuilds.length > 0 && !config.allowGuilds.includes(ch.guildId)
+        : !config.allowDMs || ch.isDMBased?.() !== true)) {
+        throw new Error("stored Discord channel is not sendable in the current scope");
+      }
+      channels.set(channelId, ch);
       // One options object: discord.js 14 ignores a second positional argument, and `enforceNonce`
       // makes Discord drop a resend that repeats the nonce, so recovery cannot double-post.
       await ch.send(opts?.nonce ? { content: text, nonce: opts.nonce, enforceNonce: true } : { content: text });

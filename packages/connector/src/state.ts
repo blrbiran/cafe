@@ -162,10 +162,16 @@ export class Outbox {
   add(item: Omit<OutboxItem, "at" | "updatedAt"> & Partial<Pick<OutboxItem, "at" | "updatedAt">>): OutboxItem {
     const now = Date.now();
     const record: OutboxItem = { at: now, updatedAt: now, ...item };
-    const at = this.items.findIndex((i) => i.eventId === item.eventId);
+    const previous = this.items;
+    const at = previous.findIndex((i) => i.eventId === item.eventId);
+    this.items = previous.slice();
     if (at >= 0) this.items[at] = record;
     else this.items.push(record);
-    this.save();
+    try { this.save(); }
+    catch (error) {
+      this.items = previous;
+      throw error;
+    }
     return record;
   }
 
@@ -183,7 +189,13 @@ export class Outbox {
   }
 
   markDelivered(eventId: string): OutboxItem | undefined {
-    return this.update(eventId, { delivered: true });
+    return this.update(eventId, { status: "sent", delivered: true, error: undefined });
+  }
+
+  markDeliveryPending(eventId: string, error: string): OutboxItem | undefined {
+    const item = this.get(eventId);
+    if (!item?.threadId || !item.orderId || item.delivered) return undefined;
+    return this.update(eventId, { status: "sent", error });
   }
 
   markFailed(eventId: string, error: string): OutboxItem | undefined {
@@ -191,10 +203,17 @@ export class Outbox {
   }
 
   private update(eventId: string, patch: Partial<OutboxItem>): OutboxItem | undefined {
-    const item = this.get(eventId);
-    if (!item) return undefined;
-    Object.assign(item, patch, { updatedAt: Date.now() });
-    this.save();
+    const at = this.items.findIndex((item) => item.eventId === eventId);
+    if (at < 0) return undefined;
+    const previous = this.items;
+    const item = { ...previous[at]!, ...patch, updatedAt: Date.now() };
+    this.items = previous.slice();
+    this.items[at] = item;
+    try { this.save(); }
+    catch (error) {
+      this.items = previous;
+      throw error;
+    }
     return item;
   }
 

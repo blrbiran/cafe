@@ -37,6 +37,43 @@ describe("HTTP caller identity and idempotency", () => {
     expect(second.threadId).not.toBe(first.threadId);
   });
 
+  it("isolates verified human and connector retries even when their credential bytes match", async () => {
+    const d = await startDaemon("cross-kind-scope");
+    cleanups.push(d.stop);
+    const credential = "e".repeat(64);
+    const credentialDigest = createHash("sha256").update(credential).digest("hex");
+    d.daemon.store.putCallerPrincipal({ kind: "connector", credentialDigest, principalId: "connector:fixture" });
+    const post = (kind: "human" | "connector", body = "same payload") => fetch(`http://${d.addr}/api/orders`, {
+      method: "POST",
+      headers: { "content-type": "application/json", [kind === "human" ? "x-cafe-order-owner" : "x-cafe-connector-key"]: credential },
+      body: JSON.stringify({ body, idempotencyKey: "same-platform-id" }),
+    });
+    const create = async (kind: "human" | "connector") => {
+      const response = await post(kind);
+      expect(response.status).toBe(200);
+      return await response.json() as { threadId: string; orderId: string };
+    };
+    const human = await create("human");
+    const connector = await create("connector");
+    expect(connector.threadId).not.toBe(human.threadId);
+    expect(connector.orderId).not.toBe(human.orderId);
+    expect(await create("human")).toEqual(human);
+    expect(await create("connector")).toEqual(connector);
+    expect((await post("connector", "changed payload")).status).toBe(409);
+    expect(d.daemon.store.removeCallerPrincipal("connector", credentialDigest)).toBe(true);
+    expect((await post("connector")).status).toBe(401);
+    d.daemon.store.putCallerPrincipal({ kind: "connector", credentialDigest, principalId: "connector:reprovisioned-fixture" });
+    const reprovisioned = await create("connector");
+    expect(reprovisioned.orderId).not.toBe(connector.orderId);
+    expect(await create("connector")).toEqual(reprovisioned);
+
+    // A child can finish enrolling in the same process; its Home and caller did not move.
+    d.daemon.setLocalHostIdentity({ host: d.daemon.host, hostId: `${d.daemon.hostId}-enrolled`,
+      keyFingerprint: "f".repeat(64), state: "enrolled", revision: 1 });
+    expect(await create("human")).toEqual(human);
+    expect(await create("connector")).toEqual(reprovisioned);
+  });
+
   it("rejects a changed canonical payload under the same caller key", async () => {
     const d = await startDaemon("caller-conflict");
     cleanups.push(d.stop);

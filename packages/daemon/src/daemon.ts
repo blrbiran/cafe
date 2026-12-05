@@ -348,7 +348,7 @@ const IDEMPOTENCY_WINDOW_MS = 10 * 60_000;
 const IDEMPOTENCY_MAX_ENTRIES = 1000;
 
 type CreatedOrder = { orderId: string; threadId: string; decision: RoutingDecision };
-type CallerPrincipal = { kind: "human" | "connector" | "agent"; principalId: string; scopeKey: string };
+type CallerPrincipal = { kind: "human" | "connector" | "agent"; principalId: string };
 
 /** One in-flight or completed idempotent create, keyed by authenticated caller and caller key. */
 interface IdempotentOrder {
@@ -3767,7 +3767,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!principal) throw new RpcError("caller_identity_required", "an authenticated caller is required for idempotency");
     const now = Date.now();
     this.pruneIdempotent(now);
-    const scopedKey = `${principal.scopeKey}:${key}`;
+    // The Map is already per Daemon/Home. Network enrollment may change hostId in place.
+    const scopedKey = JSON.stringify([principal.kind, principal.principalId, key]);
     const requestHash = createHash("sha256").update(canonicalJson(p)).digest("hex");
     const hit = this.idempotentOrders.get(scopedKey);
     if (hit && hit.expiresAt > now) {
@@ -3796,22 +3797,20 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     caller?: { kind: "human" | "connector"; credential: string },
   ): CallerPrincipal | undefined {
     if (peer?.meta.agentId && this.agents.get(peer.meta.agentId) === peer) {
-      const principalId = peer.meta.agentId;
-      const scopeKey = ownershipDigest(`agent:${this.hostId}:${principalId}`);
-      return { kind: "agent", principalId, scopeKey };
+      return { kind: "agent", principalId: peer.meta.agentId };
     }
     if (caller?.kind === "connector") {
       const parsed = OwnershipKey.safeParse(caller.credential);
       if (!parsed.success) return undefined;
       const digest = ownershipDigest(parsed.data);
       const principalId = this.store.getCallerPrincipal("connector", digest);
-      return principalId ? { kind: "connector", principalId, scopeKey: digest } : undefined;
+      return principalId ? { kind: "connector", principalId } : undefined;
     }
     const parsed = OwnershipKey.safeParse(caller?.credential ?? ownerKey);
     if (!parsed.success) return undefined;
     const digest = ownershipDigest(parsed.data);
     const principalId = this.store.putCallerPrincipal({ kind: "human", credentialDigest: digest, principalId: `human:${ulid()}` });
-    return { kind: "human", principalId, scopeKey: digest };
+    return { kind: "human", principalId };
   }
 
   private pruneIdempotent(now: number): void {
