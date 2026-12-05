@@ -88,7 +88,7 @@ import { type CafeConfig, diffConfig, loadConfig, saveConfig } from "./config.ts
 import { HINT_WINDOW_MS, computeHints, identityOf, orderKeywords } from "./hints.ts";
 import { Registry } from "./registry.ts";
 import { LlmRouter, RulesRouter, piComplete, type Router } from "./router.ts";
-import { Store, type HostInviteRecord, type MissingEventAuthority } from "./store.ts";
+import { Store, type HostInviteRecord, type MissingEventAuthority, type StoredArtifact } from "./store.ts";
 import { allowsEventAfterClose, prepareEventDisposition } from "./event-preparation.ts";
 import { projectFollowupEvent, recoverFollowupBatch } from "./followup-outcome.ts";
 import { summarize } from "./summary.ts";
@@ -100,6 +100,10 @@ const PERSON_LABELS = new Set(["cli", "web"]);
 const rosterKey = (t: { host: string; team: string; channel: string }): string => `${t.host}/${t.team}/${t.channel}`;
 const OwnershipKey = AgentIdentity.shape.resumeAgentId.unwrap().regex(/^[0-9a-f]{64}$/);
 const ownershipDigest = (key: string): string => createHash("sha256").update(key).digest("hex");
+
+function attachmentMetadata({ id, name, mime, size, sha256, host }: StoredArtifact): Attachment {
+  return { id, name, mime, size, sha256, host };
+}
 
 function assignmentHash(order: Order, targetAgentId: string, targetHostId: string): string {
   // Hash the JSON wire shape so omitted optional properties match on reload and at the recipient.
@@ -3971,8 +3975,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       preRouted = this.explicitDecision(probe);
       if (!preRouted.targets.length) refuse(preRouted);
     }
-    // Blobs were uploaded to this daemon before the Order; move them into the Thread now.
-    const attachments = p.attachments?.length ? this.commitAttachments(p.attachments, threadId) : undefined;
+    const requested = p.attachments?.length ? p.attachments : undefined;
+    // Unlike ordinary creation, a replacement can still be refused after routing/preflight.
+    // Inspect its upload metadata now; leave the blobs staged until those awaits finish.
+    const attachments = requested && (replacing
+      ? this.inspectAttachments(requested, threadId).map(attachmentMetadata)
+      : this.commitAttachments(requested, threadId));
     const authenticatedAgent = !!(peer?.meta.agentId && principal?.kind === "agent");
     const owner = !peer && principal?.kind === "human" && !p.escalate && p.kind === "order" ? OwnershipKey.safeParse(ownerKey) : undefined;
     const order: Order = {
@@ -4009,19 +4017,29 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // Only when no channel was named: a person who named a new channel keeps it (v4-23 review).
     const targetChannel = target && !p.channel ? this.registry.get(target)?.teamChannel : undefined;
     if (targetChannel) order.channel = targetChannel;
-    if (owner?.success) this.store.setKv(`human-owner:${order.orderId}`, ownershipDigest(owner.data));
-    const cancellationOwner = !peer ? OwnershipKey.safeParse(ownerKey) : undefined;
-    if (cancellationOwner?.success) this.store.setKv(`cancel-owner:${order.orderId}`, ownershipDigest(cancellationOwner.data));
-    if (principal?.kind === "connector") this.store.setKv(`connector-owner:${order.orderId}`, principal.principalId);
-    this.knownOrders.set(order.orderId, order);
+    const stageOwner = () => {
+      if (owner?.success) this.store.setKv(`human-owner:${order.orderId}`, ownershipDigest(owner.data));
+      const cancellationOwner = !peer ? OwnershipKey.safeParse(ownerKey) : undefined;
+      if (cancellationOwner?.success) this.store.setKv(`cancel-owner:${order.orderId}`, ownershipDigest(cancellationOwner.data));
+      if (principal?.kind === "connector") this.store.setKv(`connector-owner:${order.orderId}`, principal.principalId);
+      this.knownOrders.set(order.orderId, order);
+    };
+    if (!replacing) stageOwner();
     // Capture the preceding turn before creating the new turn resets this metadata.
     const answeredBefore = prior ? [...new Set(prior.replies.filter((reply) => reply.at < (prior!.closedAt ?? Number.POSITIVE_INFINITY)).map((r) => r.agentId))] : [];
     const priorTargets = prior ? (prior.targetStates?.length ? prior.targetStates.map((s) => s.agentId) : prior.targets) : [];
     const routeNew = () => this.route(order, { isFollowUp: !!prior, responders: answeredBefore, priorTargets }, p.broadcast ?? false);
     let acceptedReplacement: RoutingDecision | undefined;
     let replacementDeadlineAt: number | undefined;
+    const assertReplacementCaller = () => {
+      if (this.stopped || this.draining) throw new RpcError("daemon_draining", "the daemon is draining for an update; retry after it restarts");
+      if (peer?.isClosed || (agentId && this.agents.get(agentId) !== peer)) {
+        throw new RpcError("not_order_owner", "the original requester connection is no longer active");
+      }
+    };
     if (replacing) {
       acceptedReplacement = await routeNew();
+      assertReplacementCaller();
       if (replacing.status !== "open" || (this.metas.get(threadId) ?? this.store.getThread(threadId))?.orderId !== replacing.order.orderId) {
         throw new RpcError("stale_order", "the previous Order changed while routing the replacement");
       }
@@ -4031,27 +4049,49 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         throw new RpcError("replacement_unroutable", acceptedReplacement.reason || "no eligible target for the replacement");
       }
     }
-    if (peer) this.subscribe(order.threadId, peer);
     const customerPeer = peer && !peer.meta.party ? peer : undefined;
     const actor: EventActor | undefined = principal ? { kind: principal.kind, principalId: principal.principalId } : undefined;
     let created: OrderAssignmentDelivery["creation"];
     const assignments = new Map<string, OrderAssignmentDelivery>();
     if (replacing && acceptedReplacement) {
       const { variants, ...decision } = acceptedReplacement;
-      if (variants) this.store.putOwnerDeliveryData("variants", order.orderId, order.threadId, variants);
-      const references = decision.targets.map((agentId) => this.prepareAssignment(order, agentId, variants, replacementDeadlineAt!));
-      for (const assignment of references) {
+      const prepared = decision.targets.map((agentId) => this.prepareAssignment(order, agentId, variants, replacementDeadlineAt!));
+      for (const { assignment } of prepared) {
         if (assignment.relayMode === "strict") {
           await this.preflightAssignmentRoute({ threadId: order.threadId, orderId: order.orderId, assignmentId: assignment.assignmentId,
             agentId: assignment.targetAgentId, targetHostId: assignment.targetHostId, ownerHostId: this.hostId });
         }
       }
+      assertReplacementCaller();
       const current = this.tracking.get(replacing.order.orderId);
-      const currentThread = this.metas.get(threadId) ?? this.store.getThread(threadId);
-      if (current !== replacing || replacing.status !== "open" || currentThread?.orderId !== replacing.order.orderId) {
+      const liveTurn = this.metas.get(threadId)?.orderId;
+      if (current !== replacing || replacing.status !== "open" || (liveTurn && liveTurn !== replacing.order.orderId) ||
+          !this.store.isCurrentOrder(threadId, replacing.order.orderId)) {
         throw new RpcError("stale_order", "the previous Order changed during replacement preflight");
       }
+      if (Date.now() >= replacementDeadlineAt!) throw new RpcError("replacement_unroutable", "the replacement expired during preflight");
+      for (const { assignment } of prepared) {
+        const { targetAgentId, targetHostId, bodyHash } = assignment;
+        const recipient = this.registry.get(targetAgentId);
+        if (!recipient || this.assignmentTargetHostId(recipient.host) !== targetHostId ||
+            assignmentHash(this.forTarget(order, targetAgentId, variants ?? order.variants), targetAgentId, targetHostId) !== bodyHash) {
+          throw new RpcError("assignment_unavailable", "replacement assignment target or payload changed during preflight");
+        }
+      }
+      const staged = requested && this.inspectAttachments(requested, threadId);
+      if (staged && canonicalJson(staged.map(attachmentMetadata)) !== canonicalJson(attachments)) {
+        throw new RpcError("attachment_unavailable", "replacement attachment changed during preflight");
+      }
       const predecessors = this.replacementPredecessors(order.threadId, replacing.order.orderId);
+      // From here through append there is no await. The legacy staging writes are still not atomic.
+      if (staged) this.moveAttachments(staged, threadId);
+      stageOwner();
+      if (variants) this.store.putOwnerDeliveryData("variants", order.orderId, order.threadId, variants);
+      for (const { assignment, order: payload } of prepared) {
+        this.store.putOwnerDeliveryData("assignment", assignment.assignmentId, order.threadId, payload);
+      }
+      if (peer) this.subscribe(order.threadId, peer);
+      const references = prepared.map(({ assignment }) => assignment);
       const replacement = this.emitEvent(order, {
         type: "order.replaced", previousOrderId: replacing.order.orderId, order, decision, assignments: references, deadlineAt: replacementDeadlineAt,
       }, { actor });
@@ -4060,6 +4100,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         assignments.set(assignment.targetAgentId, { ...this.assignmentProof(assignment, replacement, replacement), predecessors });
       }
     } else {
+      if (peer) this.subscribe(order.threadId, peer);
       created = this.emitEvent(order, { type: "order.created", order }, { actor });
     }
     const t: Tracking = {
@@ -4750,7 +4791,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return variants?.[agentId] ?? order.body;
   }
 
-  private prepareAssignment(order: Order, agentId: string, variants: Record<string, string> | undefined, deadlineAt: number): OrderAssignmentReference {
+  private prepareAssignment(order: Order, agentId: string, variants: Record<string, string> | undefined, deadlineAt: number): { assignment: OrderAssignmentReference; order: Order } {
     const recipient = this.registry.get(agentId);
     const targetHostId = recipient && this.assignmentTargetHostId(recipient.host);
     if (!targetHostId || !recipient) throw new RpcError("assignment_unavailable", "no Host binding for the assignment target");
@@ -4761,8 +4802,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       relayMode: this.assignmentRelayMode(recipient.host),
       deadlineAt,
     };
-    this.store.putOwnerDeliveryData("assignment", assignment.assignmentId, order.threadId, targetOrder);
-    return assignment;
+    return { assignment, order: targetOrder };
   }
 
   private replacementPredecessors(threadId: string, previousOrderId: string): NonNullable<OrderAssignmentDelivery["predecessors"]> {
@@ -8200,11 +8240,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Move staged blobs into the Thread's directory and return wire metadata. */
   commitAttachments(requested: Attachment[], threadId: string): Attachment[] {
+    const staged = this.inspectAttachments(requested, threadId);
+    this.moveAttachments(staged, threadId);
+    return staged.map(attachmentMetadata);
+  }
+
+  private inspectAttachments(requested: Attachment[], threadId: string): StoredArtifact[] {
     const limits = this.attachmentLimits();
     if (requested.length > limits.maxCount) throw new RpcError("too_many_attachments", `at most ${limits.maxCount} attachments per Order`);
     let total = this.store.artifactsForThread(threadId).reduce((n, a) => n + a.size, 0);
     // Validate everything first: a rejected Order must not leave half the blobs in the Thread.
-    const staged = requested.map((req) => {
+    return requested.map((req) => {
       const stored = this.store.getArtifact(req.id);
       if (!stored || stored.host !== this.host) throw new RpcError("bad_request", `unknown attachment ${req.id}`);
       if (stored.threadId && stored.threadId !== threadId) throw new RpcError("bad_request", `attachment ${req.id} belongs to another thread`);
@@ -8213,7 +8259,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (!stored.threadId && !existsSync(this.artifactPath(stored))) throw new RpcError("attachment_unavailable", `attachment ${req.id} is missing on this host`);
       return stored;
     });
-    const committed: Attachment[] = [];
+  }
+
+  private moveAttachments(staged: StoredArtifact[], threadId: string): void {
     for (const stored of staged) {
       if (!stored.threadId) {
         const to = this.artifactPath(stored, threadId);
@@ -8221,9 +8269,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         renameSync(this.artifactPath(stored), to);
         this.store.putArtifact({ ...stored, threadId });
       }
-      committed.push({ id: stored.id, name: stored.name, mime: stored.mime, size: stored.size, sha256: stored.sha256, host: stored.host });
     }
-    return committed;
   }
 
   /** Local blob for an attachment, if this Host holds it. */

@@ -1,4 +1,7 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import type { Attachment, CreateOrderParams } from "@cafe/protocol";
+import { RpcError } from "@cafe/protocol/peer";
 import { join } from "node:path";
 import { CafeClient, keepAlive } from "@cafe/protocol/client";
 import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
@@ -11,6 +14,12 @@ afterEach(async () => {
 });
 
 const timing = { ...FAST, ackTimeoutMs: 2000, linkConnectTimeoutMs: 1500, linkIdleMs: 60_000 };
+
+async function stagedUpload(addr: string): Promise<Attachment> {
+  const res = await fetch(`http://${addr}/api/artifacts?name=notes.txt&mime=text%2Fplain`, { method: "POST", body: "验证附件" });
+  expect(res.status).toBe(200);
+  return (await res.json() as { attachment: Attachment }).attachment;
+}
 
 async function durableWorker(daemon: Awaited<ReturnType<typeof startDaemon>>) {
   const client = new CafeClient({ daemon: daemon.addr, resumeStore: managedAgentResumeStore(join(daemon.home, "agent-identities", "strict-worker.json")) });
@@ -88,10 +97,105 @@ describe("fixture-gated assignment relay", () => {
     cleanup.push(() => caller.close());
     const first = await caller.ask({ body: "hold the original Order", to: "original-worker" });
     await waitFor(() => root.daemon.thread(first.threadId)?.meta.status === "working");
-    await expect(caller.ask({ body: "try a replacement", threadId: first.threadId, replaceOrderId: first.orderId, to: "legacy-worker" }))
+    const attachment = await stagedUpload(root.addr);
+    const privateWrites = vi.spyOn(root.daemon.store, "putOwnerDeliveryData");
+    await expect(caller.ask({ body: "try a replacement", threadId: first.threadId, replaceOrderId: first.orderId, to: "legacy-worker", attachments: [attachment] }))
       .rejects.toMatchObject({ code: "unsupported_capability" });
     expect(root.daemon.thread(first.threadId)?.meta).toMatchObject({ orderId: first.orderId, status: "working" });
     expect(root.daemon.thread(first.threadId)?.events.some(({ event }) => event.type === "order.replaced")).toBe(false);
+    expect(root.daemon.store.getArtifact(attachment.id)?.threadId).toBeUndefined();
+    expect(readFileSync(root.daemon.artifactPath(attachment), "utf8")).toBe("验证附件");
+    expect(privateWrites).not.toHaveBeenCalled();
+  });
+
+  it.each(["stable", "upload claimed", "target moved", "prior closed", "drained"] as const)("revalidates a prepared replacement after strict preflight: %s", async (scenario) => {
+    const root = await startDaemon("held-replacement", { config: { mode: "root", security: { mode: "tls", tls: { port: 0 } } }, assignmentRelayFixture: true, timing });
+    cleanup.push(root.stop);
+    const original = new CafeClient({ daemon: root.addr, resumeStore: managedAgentResumeStore(join(root.home, "agent-identities", "original.json")) });
+    cleanup.push(() => original.close());
+    original.onOrder((h) => { void h.ack().catch(() => {}); });
+    await original.connect(identity("original-worker"));
+    const worker = await durableWorker(root);
+    const ownerKey = "d".repeat(64);
+    const headers = { "content-type": "application/json", "x-cafe-order-owner": ownerKey };
+    const post = async (p: Partial<CreateOrderParams> & { body: string }) => {
+      const res = await fetch(`http://${root.addr}/api/orders`, { method: "POST", headers, body: JSON.stringify(p) });
+      const body = await res.json() as { orderId: string; threadId: string; error: string; message: string };
+      if (!res.ok) throw new RpcError(body.error, body.message);
+      return body;
+    };
+    const first = await post({ body: "old round", to: "original-worker" });
+    await waitFor(() => root.daemon.thread(first.threadId)?.meta.status === "working");
+    const attachment = await stagedUpload(root.addr);
+
+    type Preflight = (p: { orderId: string; agentId: string }) => Promise<{ ready: true; features: string[] }>;
+    const internal = root.daemon as unknown as { preflightAssignmentRoute: Preflight; deliver: (...args: unknown[]) => void };
+    const preflight = internal.preflightAssignmentRoute.bind(internal);
+    let openGate!: () => void;
+    const gate = new Promise<void>((resolve) => { openGate = resolve; });
+    let attemptedId: string | undefined;
+    const hold = vi.spyOn(internal, "preflightAssignmentRoute").mockImplementation(async (params) => {
+      const ready = await preflight(params);
+      if (params.agentId === worker.rec.agentId && !attemptedId) {
+        attemptedId = params.orderId;
+        await gate;
+      }
+      return ready;
+    });
+    const privateWrites = vi.spyOn(root.daemon.store, "putOwnerDeliveryData");
+    const ownerWrites = vi.spyOn(root.daemon.store, "setKv");
+    const deliver = vi.spyOn(internal, "deliver");
+    let publishedBeforeDelivery = false;
+    root.daemon.on("thread", ({ event }) => {
+      if (event.type === "order.replaced") publishedBeforeDelivery = deliver.mock.calls.length === 0;
+    });
+    const pending = post({ body: "new round", threadId: first.threadId, replaceOrderId: first.orderId, to: "worker", attachments: [attachment] });
+    void pending.catch(() => {});
+    let claimant: string | undefined;
+    try {
+      await waitFor(() => attemptedId !== undefined);
+      expect(root.daemon.thread(first.threadId)?.meta.orderId).toBe(first.orderId);
+      const before = root.daemon.store.getArtifact(attachment.id)?.threadId;
+      const earlyPrivate = privateWrites.mock.calls.length;
+      const earlyOwner = ownerWrites.mock.calls.some(([key]) => key === `cancel-owner:${attemptedId}`);
+      if (scenario === "upload claimed") {
+        claimant = (await post({ body: "claim upload", to: "original-worker", attachments: [attachment] })).threadId;
+      } else if (scenario === "target moved") {
+        root.daemon.registry.upsert([{ ...worker.rec, host: "unbound-host" }]);
+      } else if (scenario === "prior closed") {
+        const res = await fetch(`http://${root.addr}/api/threads/${first.threadId}/cancel`, { method: "POST", headers, body: JSON.stringify({ orderId: first.orderId }) });
+        expect(res.status).toBe(200);
+        await res.text();
+      } else if (scenario === "drained") {
+        await root.daemon.drain(0);
+      }
+      expect(before).toBeUndefined();
+      expect(earlyPrivate).toBe(0);
+      expect(earlyOwner).toBe(false);
+    } finally {
+      openGate();
+    }
+    try {
+      if (scenario === "stable") {
+        const next = await pending;
+        await waitFor(() => root.daemon.closingEvent(next.threadId, next.orderId) !== undefined);
+        const events = root.daemon.thread(next.threadId)!.events;
+        const replaced = events.find((env) => env.orderId === next.orderId && env.event.type === "order.replaced");
+        expect(replaced?.event).toMatchObject({ previousOrderId: first.orderId, order: { attachments: [attachment] } });
+        expect(root.daemon.closingEvent(first.threadId, first.orderId)).toMatchObject({ eventId: `${replaced!.eventId}:previous`, event: { status: "cancelled" } });
+        expect(events).toContainEqual(expect.objectContaining({ orderId: next.orderId, event: expect.objectContaining({ type: "order.replied", text: "worker says: new round" }) }));
+        expect(root.daemon.store.getArtifact(attachment.id)?.threadId).toBe(first.threadId);
+        expect(publishedBeforeDelivery).toBe(true);
+      } else {
+        const code = { "upload claimed": "bad_request", "target moved": "assignment_unavailable", "prior closed": "stale_order", drained: "daemon_draining" }[scenario];
+        await expect(pending).rejects.toMatchObject({ code });
+        expect(root.daemon.thread(first.threadId)?.meta.orderId).toBe(first.orderId);
+        expect(root.daemon.store.getArtifact(attachment.id)?.threadId).toBe(claimant);
+        expect(ownerWrites.mock.calls.some(([key]) => key === `cancel-owner:${attemptedId}`)).toBe(false);
+      }
+    } finally {
+      hold.mockRestore();
+    }
   });
 
   it("uses acknowledged strict relay over an authenticated direct route", async () => {
