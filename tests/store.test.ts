@@ -98,42 +98,40 @@ describe("Store", () => {
     expect(store.findLastEvent(file, () => false)).toBeUndefined();
   });
 
-  // #90: a 64 KiB read boundary can split a multi-byte character; every phase must decode intact.
-  // One line larger than the block spans the boundary; the trailing line's length shifts the split
-  // position, so a few fixed phases cover what the old 64 × 900-line matrix did — and unlike that
-  // matrix, `readOrderEvents` gets its `order.created` and returns a non-empty exact view.
-  it("keeps CJK and emoji text intact whatever byte the read boundary falls on", () => {
-    const home = temp();
-    const store = new Store(home);
-    const order = { orderId: "O", threadId: "T", kind: "order" as const, from: { id: "c", address: "c@h", host: "h" }, body: "utf8", chain: [], depth: 0, createdAt: 0, turn: 1, history: [] };
-    const huge = `第几轮：根因在字节切分🙂。`.repeat(12_000); // well over one 64 KiB block
-    const reply = (i: number, text: string) =>
-      JSON.stringify({ eventId: `E${i}`, threadId: "T", orderId: "O", host: "h", at: i + 1, event: { type: "order.replied", agentId: "A", text, final: false } });
-    for (let phase = 0; phase < 6; phase++) {
-      const file = join(home, "sessions", `utf8-${phase}.jsonl`);
-      const lines = [
-        JSON.stringify({ eventId: "E0", threadId: "T", orderId: "O", host: "h", at: 0, event: { type: "order.created", order } }),
-        reply(1, huge),
-        reply(2, `第2轮🙂`),
-        reply(3, "x".repeat(phase)),
-      ];
-      writeFileSync(file, lines.join("\n") + "\n");
-      const expected = new Map([["E1", huge], ["E2", "第2轮🙂"], ["E3", "x".repeat(phase)]]);
-      const check = (envs: ThreadEnvelope[]) => {
-        for (const e of envs) {
-          if (e.event.type !== "order.replied") continue;
-          expect({ id: e.eventId, text: e.event.text }).toEqual({ id: e.eventId, text: expected.get(e.eventId) });
-        }
-      };
-      check(store.readEventsSince(file, 0));
-      const page = store.readEventsPage(file, 4).events;
-      expect(page.map((e) => e.eventId)).toEqual(["E0", "E1", "E2", "E3"]);
-      check(page);
-      const exact = store.readOrderEvents(file, "O");
-      expect(exact.map((e) => e.eventId)).toEqual(["E0", "E1", "E2", "E3"]);
-      check(exact);
-      const hit = store.findLastEvent(file, (e) => e.eventId === "E2");
-      expect(hit?.event.type === "order.replied" && hit.event.text).toBe("第2轮🙂");
+  it("reads complete CJK and emoji text at each interior UTF-8 block boundary", () => {
+    const store = new Store(temp());
+    const file = store.threadFile("T", 0);
+    const order = { orderId: "O", threadId: "T" };
+    const creation = { ...env(0), event: { type: "order.created", order } };
+    const reply = (text: string, index = 1): ThreadEnvelope => ({
+      ...env(index), event: { type: "order.replied", agentId: "A", text, final: false },
+    });
+    const blockBytes = 64 * 1024;
+    const check = (character: string, offset: number, blocks: number, newer: ThreadEnvelope[] = []) => {
+      const encode = (text: string) => Buffer.from([creation, reply(text), ...newer].map((event) => `${JSON.stringify(event)}\n`).join(""));
+      const compact = encode(character);
+      const start = compact.indexOf(character);
+      expect(start).toBeGreaterThan(0);
+      // The reader starts at EOF. Pad so the selected block splits inside this code point.
+      const split = start + offset;
+      const text = character + "x".repeat(blocks * blockBytes - (compact.length - split));
+      const bytes = encode(text);
+      expect(bytes.length - blocks * blockBytes).toBe(split);
+      writeFileSync(file, bytes);
+
+      const expected = [creation, reply(text), ...newer];
+      expect(store.readEventsSince(file, 0)).toEqual(expected);
+      expect(store.readEventsPage(file, expected.length).events).toEqual(expected);
+      expect(store.readOrderEvents(file, "O")).toEqual(expected);
+      expect(store.findLastEvent(file, (e) => e.eventId === "E1")).toEqual(reply(text));
+    };
+    try {
+      for (const character of ["问", "🙂"]) {
+        for (let offset = 1; offset < Buffer.byteLength(character); offset++) check(character, offset, 1);
+      }
+      check("🙂", 2, 2, [reply("later", 2), reply("latest", 3)]);
+    } finally {
+      store.close();
     }
   });
 

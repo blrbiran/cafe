@@ -50,6 +50,7 @@ describe("leaf renewal", () => {
     expect(second).toBe(body.fingerprint256);
     const after = readFileSync(leafPath, "utf8");
     expect(after).not.toBe(before);
+    expect(new X509Certificate(after).fingerprint256).toBe(second);
     expect(spkiOf(after)).toBe(spkiOf(before));
     // The CA is the same one: renewal does not change the trust anchor.
     expect(new X509Certificate(await leafPem(port, ca)).checkIssued(new X509Certificate(ca))).toBe(true);
