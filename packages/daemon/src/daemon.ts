@@ -89,6 +89,7 @@ import { HINT_WINDOW_MS, computeHints, identityOf, orderKeywords } from "./hints
 import { Registry } from "./registry.ts";
 import { LlmRouter, RulesRouter, piComplete, type Router } from "./router.ts";
 import { Store, type HostInviteRecord, type MissingEventAuthority } from "./store.ts";
+import { allowsEventAfterClose, prepareEventDisposition } from "./event-preparation.ts";
 import { projectFollowupEvent, recoverFollowupBatch } from "./followup-outcome.ts";
 import { summarize } from "./summary.ts";
 import { describeFetchError } from "./net-errors.ts";
@@ -6249,17 +6250,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     const closed = this.closingEvent(env.threadId, env.orderId);
     const authenticatedReplay = !!opts.from?.hostIdentity || opts.replaying === true;
-    const priorFinalDecision = event.type === "order.final-accepted" && closed?.eventHostId === env.eventHostId &&
-      env.eventHostId !== undefined && closed !== undefined && env.at <= closed.at && authenticatedReplay;
-    // A recipient can reconnect after the owner has already backfilled closure.
-    // The validated delivery can supply proof for a historical receipt or result.
-    const delayedDelivery = event.type === "order.delivered" && !!event.assignmentId && authenticatedReplay;
-    // #194: a `subthread.closed` is a system event appended to an already-closed parent Thread on
-    // purpose; the "no events after close" guard must not drop it.
-    if (closed && event.type !== "subthread.closed" && !(event.type === "order.replied" && event.final) && event.type !== "order.reported" && !priorFinalDecision && !delayedDelivery) return;
+    if (closed && !allowsEventAfterClose(env, closed, authenticatedReplay)) return;
     const tracking = this.tracking.get(env.orderId);
-    if (!opts.skipTrack && tracking?.status === "open" && "agentId" in event && typeof event.agentId === "string" && tracking.targets.get(event.agentId) === "failed" &&
-      (event.type === "order.acked" || event.type === "order.heartbeat" || event.type === "order.declined" || event.type === "order.failed")) return;
+    const targetAlreadyFailed = !opts.skipTrack && tracking?.status === "open" && "agentId" in event &&
+      typeof event.agentId === "string" && tracking.targets.get(event.agentId) === "failed";
+    const disposition = prepareEventDisposition(event, targetAlreadyFailed);
+    if (disposition === "skip") return;
     const rememberAfterAppend = event.type === "order.created" || event.type === "order.assigned" || event.type === "order.replaced";
     if (!rememberAfterAppend) this.rememberEvent(env.eventId);
 
@@ -6297,7 +6293,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (meta?.from.host === this.host) for (const a of carried ?? []) this.enqueuePull(a, env.threadId);
     if (meta) {
       // Heartbeats renew leases and remain visible live. Recovery only needs durable acks.
-      if (event.type !== "order.heartbeat") {
+      if (disposition === "persist") {
         const bytesBefore = replacementAppend?.offset ?? this.store.journalSize(meta.file);
         const bytesWritten = replacementAppend?.bytes ?? this.appendEvent(meta.file, env);
         if (rememberAfterAppend) this.rememberEvent(env.eventId);

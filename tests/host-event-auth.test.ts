@@ -51,8 +51,15 @@ describe("authenticated Host event authority", () => {
   it("stages a peer reply whose assignment has not arrived instead of accepting it", async () => {
     const d = await startDaemon("host-event-auth-pending", { mode: "root" });
     try {
+      const published: string[] = [];
+      d.daemon.on("thread", ({ eventId }) => published.push(eventId));
       const env = reply({}, { assignmentId: "assignment-not-yet-known" });
+      const heartbeat: ThreadEnvelope = { ...env, eventId: "unproven-heartbeat", event: {
+        type: "order.heartbeat", agentId: "agent-1", assignmentId: "assignment-not-yet-known",
+      } };
+      expect(() => d.daemon.recordEvent(heartbeat, { from: peer })).not.toThrow();
       expect(() => d.daemon.recordEvent(env, { from: peer })).not.toThrow();
+      expect(published).toEqual([]);
       expect(d.daemon.store.listPendingEvents("thread-auth").map(({ eventId }) => eventId)).toEqual(["forged-reply"]);
       expect(d.daemon.thread("thread-auth")).toBeUndefined();
     } finally {

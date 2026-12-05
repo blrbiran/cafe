@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ThreadEnvelope } from "@cafe/protocol";
@@ -119,6 +119,21 @@ it("records distinct receipt, ACK, claim and execution on the JSONL Order path",
   expect(await exactHttp(stopped)).toMatchObject({ status: "cancelled", replies: [] });
   expect(managedAgentResumeStore(workerState)!.queue!.list()).not.toEqual(expect.arrayContaining([expect.objectContaining({ assignmentId: held.assignmentId })]));
   expect(executed.map(({ orderId }) => orderId)).toEqual([first.orderId, follow.orderId]);
+
+  worker.client.close();
+  asker.client.close();
+  await daemon.stop();
+  daemon = await startDaemon("order-baseline", { home, mode: "root", timing });
+  cleanup.push(daemon.stop);
+  const reopenedAsker = await durable("asker", askerState);
+  const reopenedWorker = await durable("worker", workerState);
+  expect(reopenedAsker.id).toBe(firstAsker.id);
+  expect(reopenedWorker.id).toBe(firstWorker.id);
+  expect(await exactHttp(first)).toMatchObject({ status: "done", order: { body: "first question" } });
+  expect(await exactHttp(follow)).toMatchObject({ status: "done", order: { body: "distinct follow-up" } });
+  expect(await exactHttp(stopped)).toMatchObject({ status: "cancelled", replies: [] });
+  await expect(reopenedAsker.client.orderResult(first.threadId, first.orderId)).resolves.toMatchObject({ orderId: first.orderId, replies: [{ text: "runtime executed: first question" }] });
+  await expect(reopenedWorker.client.orderResult(first.threadId, first.orderId)).rejects.toMatchObject({ code: "not_found" });
 }, 30_000);
 
 it.each([false, true])("distinguishes failed JSONL creation from failed post-append projection (appended: %s)", async (appended) => {
@@ -146,7 +161,8 @@ it.each([false, true])("distinguishes failed JSONL creation from failed post-app
     expect(await response.json()).toMatchObject({ message: appended ? "fixture: after JSONL append" : "fixture: before JSONL append" });
     expect(seenCreation).toBeDefined();
     const { file, env } = seenCreation!;
-    expect(store.readEvents(file)).toEqual(appended ? [env] : []);
+    const journal = existsSync(file) ? readFileSync(file, "utf8") : "";
+    expect(journal).toBe(appended ? `${JSON.stringify(env)}\n` : "");
     expect(store.getThread(env.threadId)).toBeUndefined();
     expect(published).not.toContain(env.eventId);
   } finally {
