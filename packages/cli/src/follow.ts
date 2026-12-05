@@ -1,4 +1,5 @@
 import { orderReplyView, type AgentRecord, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { CafeSseDecoder } from "@cafe/protocol/sse";
 
 /**
  * Everything `follow()` touches outside its own logic. The CLI passes the real implementations;
@@ -270,8 +271,7 @@ async function followStream(
   if (!deps.jsonOut && !opts.quiet) for (const w of opts.warnings ?? []) deps.log(`warning: ${w}`);
   const res = await deps.stream(`/api/threads/${threadId}/stream${opts.orderId ? `?orderId=${opts.orderId}` : ""}`, { signal });
   if (!res.ok || !res.body) throw new Error(`cannot stream thread ${threadId}: ${res.status}`);
-  const decoder = new TextDecoder();
-  let buf = "";
+  const decoder = new CafeSseDecoder();
   let status = "unknown";
   let closedOrder: string | undefined;
   const repliesByOrder = new Map<string, unknown[]>();
@@ -292,14 +292,9 @@ async function followStream(
       break;
     }
     if (step.r.done) break;
-    buf += decoder.decode(step.r.value, { stream: true });
-    let i: number;
-    while ((i = buf.indexOf("\n\n")) >= 0) {
-      const block = buf.slice(0, i);
-      buf = buf.slice(i + 2);
-      const data = block.split("\n").find((l) => l.startsWith("data: "));
-      if (!data) continue;
-      const env = JSON.parse(data.slice(6)) as ThreadEnvelope;
+    for (const { data } of decoder.push(step.r.value)) {
+      if (data === undefined) continue;
+      const env = JSON.parse(data) as ThreadEnvelope;
       // Earlier turns are replayed; only report on the Order being followed.
       if (opts.orderId && env.orderId !== opts.orderId) continue;
       const result = orderReplyView(env.event);

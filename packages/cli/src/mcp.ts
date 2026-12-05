@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { cancelWaitingLines, declineStartedNote, orderReplyView, type AgentRecord, type Attachment, type CancelResult, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { callerCredentialTransport } from "@cafe/protocol/urls";
+import { CafeSseDecoder } from "@cafe/protocol/sse";
 import type { DaemonRequest } from "./daemon-http.ts";
 
 /** Below Claude Code's 2-minute auto-background and Codex's 300 s tool timeout (v3-1 Q77). */
@@ -194,16 +195,11 @@ export function runMcp(opts: McpOptions): Promise<void> {
     try {
       const res = await request(`/api/threads/${encodeURIComponent(threadId)}/stream?orderId=${encodeURIComponent(orderId)}`, { headers: headers(), signal: ctrl.signal });
       if (!res.ok || !res.body) throw new ToolError(`cannot follow thread ${threadId}: ${res.status}`);
-      const decoder = new TextDecoder();
-      let buf = "";
+      const decoder = new CafeSseDecoder();
       for await (const chunk of res.body as any as AsyncIterable<Uint8Array>) {
-        buf += decoder.decode(chunk, { stream: true });
-        let i: number;
-        while ((i = buf.indexOf("\n\n")) >= 0) {
-          const data = buf.slice(0, i).split("\n").find((l) => l.startsWith("data: "));
-          buf = buf.slice(i + 2);
-          if (!data) continue;
-          const env = JSON.parse(data.slice(6)) as ThreadEnvelope;
+        for (const { data } of decoder.push(chunk)) {
+          if (data === undefined) continue;
+          const env = JSON.parse(data) as ThreadEnvelope;
           if (env.orderId !== orderId) continue;
           const e = env.event;
           const reply = orderReplyView(e);

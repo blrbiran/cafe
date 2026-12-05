@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { Command, CommanderError } from "commander";
 import { afterCancelEventIds, headlessDialogCancellationText, isOrchestratorDuty, waitingText, cancelWaitingLines, memberAccess, onlineVersions, declineStartedNote, orderReplyView, recordedAddresses, renderTeamPlaybook, SUBTHREAD_REPLY_CHARS, subthreadReplyNote, type AgentRecord, type CancelResult, type DaemonRecord, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
+import { CafeSseDecoder } from "@cafe/protocol/sse";
 import { assertDaemonAddress, cafeHome, CONFIG_KEYS, configApplyMode, configKeyPath, isConfigKey, configInitialized, homeId, defaultExtensionPath, diffConfig, discoverRoots, formatRoutingStats, listRouterModels, loadConfig, runDaemon, saveConfig, setConfigValue, type RoutingStats, type WorkerInfo } from "@cafe/daemon";
 import { fingerprintOf, generateHostKeyPair, hostIdFromCertificate, issuedBy, issueLeaf, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, sanList } from "../../daemon/src/tls/certs.ts";
 import { ensureCaAsync, readLeaf, tlsPaths, writeLeaf } from "../../daemon/src/tls/store.ts";
@@ -1156,19 +1157,12 @@ program
         await new Promise((r) => setTimeout(r, 1000));
         continue;
       }
-      const decoder = new TextDecoder();
-      let buf = "";
+      const decoder = new CafeSseDecoder();
       for await (const chunk of res.body as any as AsyncIterable<Uint8Array>) {
-        buf += decoder.decode(chunk, { stream: true });
-        let i: number;
-        while ((i = buf.indexOf("\n\n")) >= 0) {
-          const block = buf.slice(0, i);
-          buf = buf.slice(i + 2);
-          const id = block.split("\n").find((l) => l.startsWith("id: "));
-          if (id) lastId = id.slice(4);
-          const data = block.split("\n").find((l) => l.startsWith("data: "));
-          if (!data) continue;
-          const env = JSON.parse(data.slice(6)) as ThreadEnvelope;
+        for (const { id, data } of decoder.push(chunk)) {
+          if (id !== undefined) lastId = id;
+          if (data === undefined) continue;
+          const env = JSON.parse(data) as ThreadEnvelope;
           if (JSON_OUT) {
             console.log(JSON.stringify(env));
             continue;

@@ -65,9 +65,8 @@ cpSync(join(root, "packages/daemon/src/proc/guard.mjs"), join(out, "dist/proc/gu
 cpSync(join(root, "scripts/readonly-runtime-probe.mjs"), join(out, "dist/readonly-runtime-probe.mjs"));
 // The connector SDK ships with the CLI so `cafe connector install` can resolve `@cafe/connector`
 // for a connector installed from a published cafe (#28). It lives at connector/ (npm refuses to pack
-// node_modules); `linkSdkPackages` finds it next to dist/. Type-only @cafe/protocol imports are
-// stripped by Node, so protocol (and zod/yaml) is not needed at runtime. Node does not strip types
-// under node_modules, hence JS bundles.
+// node_modules); `linkSdkPackages` finds it next to dist/. esbuild inlines runtime
+// protocol subpaths (including the SSE decoder), so the SDK needs no workspace package.
 const connectorDir = join(out, "connector");
 mkdirSync(connectorDir, { recursive: true });
 for (const [from, to] of [["index.ts", "index.js"], ["mock.ts", "mock.js"], ["discord-core.ts", "discord.js"], ["discordjs.ts", "discordjs.js"]]) {
