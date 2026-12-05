@@ -1686,10 +1686,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (!meta || !order || order.threadId !== p.threadId || order.from.id !== peer.meta.agentId) {
         throw new RpcError("not_found", "no matching Order this agent asked");
       }
-      const result = await this.orderResult(p.threadId, p.orderId);
-      if (!result?.order) throw new RpcError("not_found", "no matching Order this agent asked");
-      const declines = this.store.readOrderEvents(meta.file, p.orderId).flatMap(({ event }) =>
-        event.type === "order.declined" ? [{ agentId: event.agentId, ...this.declinerAddress(event.agentId, meta), reason: event.reason, ...(event.unavailable ? { unavailable: true, ...(typeof event.started === "boolean" ? { started: event.started } : {}) } : {}) }] : []);
+      const evidence = await this.readOrderResult(p.threadId, p.orderId, meta);
+      if (!evidence?.result.order) throw new RpcError("not_found", "no matching Order this agent asked");
+      const { result, declines } = evidence;
       return { threadId: p.threadId, orderId: p.orderId, status: result.status, replies: result.replies, reports: result.reports, declines };
     });
     // v4-26 rev.3: a roster observer reads a Thread of its own roster channels. Identity fields are
@@ -1709,11 +1708,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const orderId = typeof p.orderId === "string" ? p.orderId : meta.orderId;
       const order = this.findParentOrder(orderId, meta.threadId);
       if (!order || order.threadId !== meta.threadId) throw hidden();
-      const result = await this.orderResult(meta.threadId, orderId);
-      const declines = this.store.readOrderEvents(meta.file, orderId).flatMap(({ event }) =>
-        event.type === "order.declined" ? [{ agentId: event.agentId, ...this.declinerAddress(event.agentId, meta), reason: event.reason, ...(event.unavailable ? { unavailable: true, ...(typeof event.started === "boolean" ? { started: event.started } : {}) } : {}) }] : []);
+      const evidence = await this.readOrderResult(meta.threadId, orderId, meta);
+      if (!evidence) throw hidden();
+      const { result, declines } = evidence;
       const BODY = 8000;
-      if (!result) throw hidden();
       return {
         threadId: meta.threadId, orderId, summary: meta.orderId === orderId ? meta.summary : summarize(order.body),
         status: result.status,
@@ -1721,7 +1719,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         body: order.body.length > BODY ? order.body.slice(0, BODY) : order.body,
         ...(order.body.length > BODY ? { bodyLength: order.body.length } : {}),
         attachments: (order.attachments ?? []).map((a) => ({ name: a.name, size: a.size })),
-        replies: result?.replies ?? [], reports: result?.reports ?? [], declines,
+        replies: result.replies, reports: result.reports, declines,
       };
     });
     peer.on("thread/subscribe", (p: { threadId: string }) => {
@@ -8603,11 +8601,18 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Waiters read reports after the terminal Order stream has ended. */
   async orderResult(threadId: string, orderId: string) {
+    return (await this.readOrderResult(threadId, orderId))?.result;
+  }
+
+  /** WS readers bind the entire result to the caller's already-authorized journal. */
+  private async readOrderResult(threadId: string, orderId: string, authorized?: ThreadMeta) {
+    const authorizedFile = authorized?.file;
     let meta = this.taskOrderMeta(threadId, orderId);
-    if (!meta) return undefined;
+    if (!meta || (authorizedFile !== undefined && meta.file !== authorizedFile)) return undefined;
     if (!this.isRoot && this.rootOnline && this.rootSupports("team-child-view") && meta.from.host === this.host && meta.from.id.startsWith("cli:")) {
       await this.catchUpReports(meta, orderId);
       meta = this.taskOrderMeta(threadId, orderId) ?? meta;
+      if (authorizedFile !== undefined && meta.file !== authorizedFile) return undefined;
     }
     // `--order` / `/result?orderId=` describe that Order only; the Thread-scoped projection is for
     // list/detail of the latest turn.
@@ -8628,7 +8633,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       event.order.threadId === threadId && event.order.orderId === orderId)?.event;
     const order = created?.type === "order.created" || created?.type === "order.replaced"
       ? { from: created.order.from.address, body: created.order.body } : undefined;
-    return { status: meta.status, taskStatus, finalReplyAt, replies, reports, ...(order ? { order } : {}) };
+    const result = { status: meta.status, taskStatus, finalReplyAt, replies, reports, ...(order ? { order } : {}) };
+    const declines = authorized
+      ? events.flatMap(({ event }) =>
+        event.type === "order.declined" ? [{ agentId: event.agentId, ...this.declinerAddress(event.agentId, authorized), reason: event.reason, ...(event.unavailable ? { unavailable: true, ...(typeof event.started === "boolean" ? { started: event.started } : {}) } : {}) }] : [])
+      : [];
+    return { result, declines };
   }
 
   async projectTaskMeta(meta: ThreadMeta, includeRemote = true): Promise<ThreadMeta> {

@@ -1,8 +1,8 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, expect, it } from "vitest";
-import { TeamSpec } from "@cafe/protocol";
+import { afterEach, expect, it, vi } from "vitest";
+import { TeamSpec, type ThreadMeta } from "@cafe/protocol";
 import { CafeClient } from "@cafe/protocol/client";
 import { teamResumeStore } from "../packages/pi-extension/src/cafe.ts";
 import { barista, customer, identity, startDaemon, untilClosed } from "./helpers.ts";
@@ -30,7 +30,15 @@ it("a roster observer reads its channel's Threads; everyone else gets the same n
     return c;
   };
   const orch = await member("orch", { duty: "orchestrator" });
-  orch.onOrder((h) => void h.ack().then(() => h.reply("the full answer ".repeat(80), true)).catch(() => {}));
+  const declines = new Map<string, { unavailable?: boolean; started?: boolean }>([
+    ["not started", { unavailable: true, started: false }],
+    ["did start", { unavailable: true, started: true }],
+    ["not known", { unavailable: true }],
+    ["not my topic", {}],
+  ]);
+  orch.onOrder((h) => void h.ack().then(() => declines.has(h.order.body)
+    ? h.decline(h.order.body, declines.get(h.order.body))
+    : h.reply("the full answer ".repeat(80), true)).catch(() => {}));
   const outsider = await barista(d.addr, identity("other", { channels: ["elsewhere"] }));
   cleanup.push(() => outsider.client.close());
   const c = await customer(d.addr);
@@ -43,9 +51,47 @@ it("a roster observer reads its channel's Threads; everyone else gets the same n
   await untilClosed(c, inDefault.threadId, inDefault.orderId);
 
   const mon = await member("mon", { duty: "monitor", observer: true });
-  const r = await mon.observerRead(inLab.threadId);
-  expect(r).toMatchObject({ threadId: inLab.threadId, orderId: inLab.orderId, body: "fix the parser in lab", status: "done" });
-  expect(r.replies[0]!.text).toBe("the full answer ".repeat(80));
+  const later = [];
+  for (const [reason, opts] of declines) {
+    const created = await c.ask({ threadId: inLab.threadId, body: reason });
+    await untilClosed(c, created.threadId, created.orderId);
+    later.push({ created, reason, opts });
+  }
+  const read = vi.spyOn(d.daemon.store, "readOrderEvents");
+  try {
+    const r = await mon.observerRead(inLab.threadId, inLab.orderId);
+    expect(r).toMatchObject({ threadId: inLab.threadId, orderId: inLab.orderId, body: "fix the parser in lab", status: "done", declines: [] });
+    expect(r.replies[0]!.text).toBe("the full answer ".repeat(80));
+    expect(read.mock.calls.filter(([, id]) => id === inLab.orderId)).toHaveLength(1);
+    for (const { created, reason, opts } of later) {
+      const updated = await mon.observerRead(inLab.threadId, created.orderId);
+      expect(updated).toMatchObject({ orderId: created.orderId, status: "failed", replies: [], reports: [] });
+      expect(updated.declines).toHaveLength(1);
+      const { agentId: _agentId, address: _address, ...record } = updated.declines[0]!;
+      expect(record).toEqual({ reason, ...opts });
+      expect(read.mock.calls.filter(([, id]) => id === created.orderId)).toHaveLength(1);
+    }
+  } finally {
+    read.mockRestore();
+  }
+  const { created: last, reason } = later.at(-1)!;
+  const latest = d.daemon.store.getThread(last.threadId)!;
+  const otherFile = join(cafeHome, "different-result.journal");
+  writeFileSync(otherFile, readFileSync(latest.file, "utf8").replace(`"reason":"${reason}"`, '"reason":"not from the authorized journal"'), { flag: "wx" });
+  // Control a post-authorize result-path change without changing either the roster or its journal.
+  const taskMeta = vi.spyOn(d.daemon as unknown as { taskOrderMeta: (t: string, o: string) => ThreadMeta | undefined }, "taskOrderMeta");
+  taskMeta.mockReturnValueOnce({ ...latest, file: otherFile });
+  const readFiles = vi.spyOn(d.daemon.store, "readOrderEvents");
+  try {
+    await expect(mon.observerRead(last.threadId, last.orderId)).rejects.toThrow(/no Thread you can read here/);
+    expect(readFiles.mock.calls.filter(([, id]) => id === last.orderId)).toEqual([]);
+  } finally {
+    taskMeta.mockRestore();
+    readFiles.mockRestore();
+  }
+  const http = await fetch(`http://${d.addr}/api/threads/${last.threadId}/result?orderId=${last.orderId}`);
+  expect(http.status).toBe(200);
+  expect(await http.json()).not.toHaveProperty("declines");
 
   const hidden = /no Thread you can read here/;
   await expect(mon.observerRead(elsewhere.threadId)).rejects.toThrow(hidden);
