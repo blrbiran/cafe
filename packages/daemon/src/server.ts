@@ -499,7 +499,7 @@ export async function startServer(daemon: Daemon, opts: { port: number; bind?: s
         return send(res, 413, { error: e.code, message: e.message });
       }
       if (e.code === "not_ready") return send(res, 503, { error: e.code, message: e.message });
-      send(res, e.code === "not_found" ? 404 : e.code === "host_online" || e.code === "conflict" || e.code === "idempotency_conflict" || e.code === "order_committed" || e.code === "request_unresolved" ? 409 : e.code === "caller_identity_required" ? 401 : e.code === "tls_required" || e.code === "operator_required" ? 403 : 400, { error: e.code ?? "error", message: e.message });
+      send(res, e.code === "not_found" ? 404 : e.code === "host_online" || e.code === "conflict" || e.code === "idempotency_conflict" ? 409 : e.code === "caller_identity_required" ? 401 : e.code === "tls_required" || e.code === "operator_required" ? 403 : 400, { error: e.code ?? "error", message: e.message });
     }
   };
 
@@ -1043,21 +1043,6 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     return result ? send(res, 200, result) : send(res, 404, { error: "not_found" });
   }
   if (m === "GET" && (match = /^\/api\/threads\/([^/]+)\/stream$/.exec(path))) return stream(daemon, match[1]!, url.searchParams.get("orderId") ?? undefined, req, res);
-  if (m === "GET" && path === "/api/orders/request") {
-    if (!daemon.requestLookupEnabled()) return send(res, 404, { error: "not_found" });
-    if (!isLoopback(req) && (req.socket as { encrypted?: boolean }).encrypted !== true) {
-      throw new RpcError("tls_required", "caller credentials require loopback HTTP or Root-CA-verified TLS");
-    }
-    const key = url.searchParams.get("key");
-    if (!key) throw new RpcError("bad_request", "key is required");
-    const ownerKey = req.headers["x-cafe-order-owner"];
-    const connectorKey = req.headers["x-cafe-connector-key"];
-    if (typeof ownerKey === "string" && typeof connectorKey === "string") throw new RpcError("bad_request", "send only one caller capability");
-    const result = daemon.lookupRequest(key, undefined,
-      typeof ownerKey === "string" ? ownerKey : undefined,
-      typeof connectorKey === "string" ? { kind: "connector", credential: connectorKey } : undefined);
-    return result.state === "not_found" ? send(res, 404, { error: "not_found", state: "not_found" }) : send(res, 200, result);
-  }
   if (m === "POST" && path === "/api/orders") {
     if (!isLoopback(req) && (req.socket as { encrypted?: boolean }).encrypted !== true) {
       throw new RpcError("tls_required", "caller credentials require loopback HTTP or Root-CA-verified TLS");

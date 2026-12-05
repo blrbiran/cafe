@@ -106,92 +106,7 @@ export interface CallerPrincipalRecord {
   principalId: string;
 }
 
-/**
- * K1b D (fixture-gated): one adjudication record for an idempotent create. `state` follows the
- * design's reserved → committed → responded path, with `unwritten`/`unknown` as terminal judged
- * states. Rows only exist in an isolated acceptance Home (see `StoreOptions.requestRecords`).
- */
-export interface RequestRecord {
-  principalKind: string;
-  principalId: string;
-  requestKey: string;
-  fingerprint: string;
-  state: "reserved" | "unwritten" | "unknown" | "committed" | "responded";
-  threadId?: string;
-  orderId?: string;
-  responseJson?: string;
-  reservedThreadId?: string;
-  reservedOrderId?: string;
-  reservedEventId?: string;
-  preconditionsJson?: string;
-  journalPath?: string;
-  journalOffset?: number;
-  frameBytes?: string;
-  createdAt?: number;
-  expiresAt?: number;
-}
-
-function requestRecordFrom(row: Record<string, unknown>): RequestRecord {
-  const text = (v: unknown) => (typeof v === "string" ? v : undefined);
-  return {
-    principalKind: String(row.principal_kind),
-    principalId: String(row.principal_id),
-    requestKey: String(row.request_key),
-    fingerprint: String(row.fingerprint),
-    state: String(row.state) as RequestRecord["state"],
-    ...(text(row.thread_id) ? { threadId: text(row.thread_id) } : {}),
-    ...(text(row.order_id) ? { orderId: text(row.order_id) } : {}),
-    ...(text(row.response_json) ? { responseJson: text(row.response_json) } : {}),
-    ...(text(row.reserved_thread_id) ? { reservedThreadId: text(row.reserved_thread_id) } : {}),
-    ...(text(row.reserved_order_id) ? { reservedOrderId: text(row.reserved_order_id) } : {}),
-    ...(text(row.reserved_event_id) ? { reservedEventId: text(row.reserved_event_id) } : {}),
-    ...(text(row.preconditions_json) ? { preconditionsJson: text(row.preconditions_json) } : {}),
-    ...(text(row.journal_path) ? { journalPath: text(row.journal_path) } : {}),
-    ...(typeof row.journal_offset === "number" ? { journalOffset: row.journal_offset } : {}),
-    ...(text(row.frame_bytes) ? { frameBytes: text(row.frame_bytes) } : {}),
-    createdAt: Number(row.created_at),
-    ...(typeof row.expires_at === "number" ? { expiresAt: row.expires_at } : {}),
-  };
-}
-
-function outboundDeliveryFrom(row: Record<string, unknown>): OutboundDelivery {
-  return {
-    obligationId: String(row.obligation_id),
-    targetHostId: String(row.target_host_id),
-    orderId: String(row.order_id),
-    threadId: String(row.thread_id),
-    assignmentId: String(row.assignment_id),
-    eventIds: JSON.parse(String(row.event_ids_json)) as string[],
-    payloadJson: String(row.payload_json),
-    createdAt: Number(row.created_at),
-    attempts: Number(row.attempts),
-    ...(typeof row.last_error === "string" ? { lastError: row.last_error } : {}),
-  };
-}
-
-/** Isolated acceptance fixtures opt in to the K1b D/C tables; production never creates them. */
-export interface StoreOptions {
-  requestRecords?: boolean;
-  deliveryObligations?: boolean;
-}
-
-/** K1b C: a sender-side durable obligation for one strict assignment (fixture-gated). */
-export interface OutboundDelivery {
-  obligationId: string;
-  targetHostId: string;
-  orderId: string;
-  threadId: string;
-  assignmentId: string;
-  eventIds: string[];
-  payloadJson: string;
-  createdAt: number;
-  attempts: number;
-  lastError?: string;
-}
-
 const PENDING_EVENTS_MAX = 5000;
-/** K1b C: a bounded sender obligation table (fixture-gated); refusing a new one is the backpressure. */
-const OUTBOUND_DELIVERIES_MAX = 5000;
 // Fail closed at capacity; evicting a receipt could let a replay inject accepted work twice.
 const RECIPIENT_ASSIGNMENTS_MAX = 5000;
 /** Wait conservatively past owner time so clock skew cannot erase a live acceptance receipt. */
@@ -205,14 +120,12 @@ export class Store {
   private db: DatabaseSync;
   readonly home: string;
 
-  constructor(home: string, opts: StoreOptions = {}) {
+  constructor(home: string) {
     this.home = home;
     mkdirSync(join(home, "sessions"), { recursive: true });
     this.db = new DatabaseSync(join(home, "cafe.db"));
     try {
       this.initialize();
-      if (opts.requestRecords) this.initializeRequestRecords();
-      if (opts.deliveryObligations) this.initializeOutboundDeliveries();
     } catch (error) {
       try { this.db.close(); } catch { /* preserve the schema failure */ }
       throw error;
@@ -396,54 +309,6 @@ export class Store {
     this.db.exec("CREATE INDEX IF NOT EXISTS threads_parent ON threads(parent_thread_id, created_at DESC)");
     this.db.exec("CREATE INDEX IF NOT EXISTS threads_parent_order ON threads(parent_thread_id, parent_order_id, created_at DESC)");
     this.upsertIndexRows = this.prepareIndexRows();
-  }
-
-  /** K1b C: only an isolated acceptance Store creates this table (never a production Home). */
-  private initializeOutboundDeliveries(): void {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS outbound_deliveries (
-        obligation_id TEXT PRIMARY KEY,
-        target_host_id TEXT NOT NULL,
-        order_id TEXT NOT NULL,
-        thread_id TEXT NOT NULL,
-        assignment_id TEXT NOT NULL UNIQUE,
-        event_ids_json TEXT NOT NULL,
-        payload_json TEXT NOT NULL,
-        created_at INTEGER NOT NULL,
-        attempts INTEGER NOT NULL DEFAULT 0,
-        last_error TEXT
-      );
-      CREATE INDEX IF NOT EXISTS outbound_deliveries_target ON outbound_deliveries(target_host_id, created_at);
-    `);
-  }
-
-  /** K1b D: only an isolated acceptance Store creates this table (never a production Home). */
-  private initializeRequestRecords(): void {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS request_records (
-        principal_kind TEXT NOT NULL,
-        principal_id TEXT NOT NULL,
-        request_key TEXT NOT NULL,
-        fingerprint TEXT NOT NULL,
-        state TEXT NOT NULL,
-        thread_id TEXT,
-        order_id TEXT,
-        response_json TEXT,
-        reserved_thread_id TEXT,
-        reserved_order_id TEXT,
-        reserved_event_id TEXT,
-        preconditions_json TEXT,
-        journal_path TEXT,
-        journal_offset INTEGER,
-        frame_bytes TEXT,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL,
-        expires_at INTEGER,
-        PRIMARY KEY (principal_kind, principal_id, request_key)
-      );
-      CREATE INDEX IF NOT EXISTS request_records_expiry ON request_records(expires_at, created_at);
-      CREATE INDEX IF NOT EXISTS request_records_state ON request_records(state, created_at);
-    `);
   }
 
   putHostIdentity(identity: HostIdentity): void {
@@ -657,103 +522,10 @@ export class Store {
     return principal.principalId;
   }
 
-  putOutboundDelivery(row: Omit<OutboundDelivery, "createdAt" | "attempts"> & { createdAt?: number; attempts?: number }): void {
-    // Existing obligations and same-ID retries always fit; only a NEW one can be refused.
-    if (!this.getOutboundDelivery(row.assignmentId)) {
-      const count = (this.db.prepare("SELECT COUNT(*) AS n FROM outbound_deliveries").get() as { n: number }).n;
-      if (count >= OUTBOUND_DELIVERIES_MAX) throw new Error(`outbound delivery obligations are full (${OUTBOUND_DELIVERIES_MAX})`);
-    }
-    this.db.prepare(`
-      INSERT INTO outbound_deliveries(obligation_id, target_host_id, order_id, thread_id, assignment_id, event_ids_json, payload_json, created_at, attempts, last_error)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(assignment_id) DO UPDATE SET payload_json = excluded.payload_json, event_ids_json = excluded.event_ids_json
-    `).run(row.obligationId, row.targetHostId, row.orderId, row.threadId, row.assignmentId,
-      JSON.stringify(row.eventIds), row.payloadJson, row.createdAt ?? Date.now(), row.attempts ?? 0, row.lastError ?? null);
-  }
-
-  getOutboundDelivery(assignmentId: string): OutboundDelivery | undefined {
-    const row = this.db.prepare("SELECT * FROM outbound_deliveries WHERE assignment_id = ?").get(assignmentId) as Record<string, unknown> | undefined;
-    return row ? outboundDeliveryFrom(row) : undefined;
-  }
-
-  listOutboundDeliveries(): OutboundDelivery[] {
-    return (this.db.prepare("SELECT * FROM outbound_deliveries ORDER BY created_at, obligation_id").all() as Record<string, unknown>[])
-      .map(outboundDeliveryFrom);
-  }
-
-  noteOutboundAttempt(assignmentId: string, error?: string): void {
-    this.db.prepare("UPDATE outbound_deliveries SET attempts = attempts + 1, last_error = ? WHERE assignment_id = ?")
-      .run(error ?? null, assignmentId);
-  }
-
-  removeOutboundDelivery(assignmentId: string): void {
-    this.db.prepare("DELETE FROM outbound_deliveries WHERE assignment_id = ?").run(assignmentId);
-  }
-
-  countOutboundDeliveries(): number {
-    return (this.db.prepare("SELECT COUNT(*) AS n FROM outbound_deliveries").get() as { n: number }).n;
-  }
-
-  /** K1b C receiver handoff: the atomic enqueue record is `recipient_assignments` keyed by assignment. */
-  removeRecipientAssignment(assignmentId: string): void {
-    this.db.prepare("DELETE FROM recipient_assignments WHERE assignment_id = ?").run(assignmentId);
-  }
-
   getCallerPrincipal(kind: CallerPrincipalRecord["kind"], credentialDigest: string): string | undefined {
     const row = this.db.prepare("SELECT principal_id FROM caller_principals WHERE kind = ? AND credential_digest = ?")
       .get(kind, credentialDigest) as { principal_id: string } | undefined;
     return row?.principal_id;
-  }
-
-  /**
-   * K1b D: a request adjudication record. `reserved_*` and `journal_*` are frozen before the first
-   * journal byte, so a process that dies between append and response can be judged after restart.
-   */
-  putRequestRecord(record: RequestRecord): void {
-    const now = Date.now();
-    this.db.prepare(`
-      INSERT INTO request_records(principal_kind, principal_id, request_key, fingerprint, state, thread_id, order_id,
-        response_json, reserved_thread_id, reserved_order_id, reserved_event_id, preconditions_json,
-        journal_path, journal_offset, frame_bytes, created_at, updated_at, expires_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(principal_kind, principal_id, request_key) DO UPDATE SET
-        fingerprint = excluded.fingerprint,
-        state = excluded.state,
-        thread_id = excluded.thread_id,
-        order_id = excluded.order_id,
-        response_json = excluded.response_json,
-        reserved_thread_id = COALESCE(excluded.reserved_thread_id, request_records.reserved_thread_id),
-        reserved_order_id = COALESCE(excluded.reserved_order_id, request_records.reserved_order_id),
-        reserved_event_id = COALESCE(excluded.reserved_event_id, request_records.reserved_event_id),
-        preconditions_json = COALESCE(excluded.preconditions_json, request_records.preconditions_json),
-        journal_path = COALESCE(excluded.journal_path, request_records.journal_path),
-        journal_offset = COALESCE(excluded.journal_offset, request_records.journal_offset),
-        frame_bytes = COALESCE(excluded.frame_bytes, request_records.frame_bytes),
-        updated_at = excluded.updated_at,
-        expires_at = excluded.expires_at
-    `).run(
-      record.principalKind, record.principalId, record.requestKey, record.fingerprint, record.state,
-      record.threadId ?? null, record.orderId ?? null, record.responseJson ?? null,
-      record.reservedThreadId ?? null, record.reservedOrderId ?? null, record.reservedEventId ?? null,
-      record.preconditionsJson ?? null, record.journalPath ?? null, record.journalOffset ?? null,
-      record.frameBytes ?? null, record.createdAt ?? now, now, record.expiresAt ?? null,
-    );
-  }
-
-  getRequestRecord(kind: string, principalId: string, requestKey: string): RequestRecord | undefined {
-    const row = this.db.prepare("SELECT * FROM request_records WHERE principal_kind = ? AND principal_id = ? AND request_key = ?")
-      .get(kind, principalId, requestKey) as Record<string, unknown> | undefined;
-    return row ? requestRecordFrom(row) : undefined;
-  }
-
-  /** Reserved or unknown records: no ordinary TTL may drop them (K1b D). */
-  listUnsettledRequestRecords(): RequestRecord[] {
-    return (this.db.prepare("SELECT * FROM request_records WHERE state IN ('reserved', 'unknown') ORDER BY created_at, request_key")
-      .all() as Record<string, unknown>[]).map(requestRecordFrom);
-  }
-
-  countRequestRecords(): number {
-    return (this.db.prepare("SELECT COUNT(*) AS n FROM request_records").get() as { n: number }).n;
   }
 
   putOwnerDeliveryData(kind: "assignment" | "variants", id: string, threadId: string, value: unknown): void {
@@ -976,21 +748,6 @@ export class Store {
           return [];
         }
       });
-  }
-
-  /** K1b D: whether the journal's final byte is a complete-record LF (and its size). */
-  journalTail(file: string): { size: number; endsWithLf: boolean } {
-    if (!existsSync(file)) return { size: 0, endsWithLf: true };
-    const fd = openSync(file, "r");
-    try {
-      const size = fstatSync(fd).size;
-      if (size === 0) return { size, endsWithLf: true };
-      const last = Buffer.alloc(1);
-      readSync(fd, last, 0, 1, size - 1);
-      return { size, endsWithLf: last[0] === 0x0a };
-    } finally {
-      closeSync(fd);
-    }
   }
 
   /** Current journal length; a not-yet-created Thread journal is empty. */

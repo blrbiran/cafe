@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export { CURRENT_FEATURES, DEFAULT_PORT, FEATURES, RESERVED_ASSIGNMENT_FEATURES, RESERVED_DELIVERY_FEATURES, missingFeatures, onlineVersions, PROTOCOL_VERSION, type Feature } from "./version.ts";
+export { CURRENT_FEATURES, DEFAULT_PORT, FEATURES, RESERVED_ASSIGNMENT_FEATURES, missingFeatures, onlineVersions, PROTOCOL_VERSION, type Feature } from "./version.ts";
 
 /** Delivery deadlines (ms). See GLOSSARY: Order lifecycle. */
 export const ACK_TIMEOUT_MS = 30_000;
@@ -1529,8 +1529,6 @@ export const Methods = {
   orderDecline: "order/decline",
   orderCancel: "order/cancel",
   orderRelay: "order/relay",
-  /** K1b C (fixture-gated): relay an assignment with an application-level receipt. */
-  orderRelayDurable: "order/relay-durable",
   threadEvent: "thread/event",
   /** Child → Root: batch task-state projection for one visible list page. */
   threadTaskStatuses: "thread/task-statuses",

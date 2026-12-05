@@ -88,23 +88,6 @@ export class CafeHttpClient {
     return body as T;
   }
 
-  /**
-   * K1b D: ask a Daemon whether an earlier request with this key was already committed. A Daemon
-   * without the adjudication route answers 404, which callers must treat as "feature absent", not
-   * as "not found". This call never creates an Order.
-   */
-  async lookupRequest(key: string): Promise<{ state: string; threadId?: string; orderId?: string } | undefined> {
-    // The lookup identifies the caller by its capability; without it the Daemon answers 404 and the
-    // row simply stays unresolved (never an error that would look like "not committed").
-    const res = await fetch(`${this.base}/api/orders/request?key=${encodeURIComponent(key)}`, { headers: this.headers({}, true) });
-    const text = await res.text();
-    if (res.status === 404) return undefined;
-    let body: { state?: string; threadId?: string; orderId?: string } = {};
-    try { body = text ? JSON.parse(text) : {}; } catch { body = {}; }
-    if (!res.ok) return undefined;
-    return body as { state: string; threadId?: string; orderId?: string };
-  }
-
   /** Create an Order as an Agent relaying a platform message. */
   sendOrder(o: SendOrderOptions): Promise<CreatedOrder> {
     return this.request<CreatedOrder>("/api/orders", {

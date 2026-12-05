@@ -10,8 +10,6 @@ export const FEATURES = ["teams", "channels", "escalate", "collect", "digests", 
 export type Feature = (typeof FEATURES)[number];
 /** Reserved for fixture-gated Host relay verification; these are not production promises. */
 export const RESERVED_ASSIGNMENT_FEATURES = ["assignment-relay-v1", "assignment-receipt-v1"] as const;
-/** K1b C: reserved durable assignment delivery (fixture-gated; not a production promise yet). */
-export const RESERVED_DELIVERY_FEATURES = ["host-delivery-v1"] as const;
 // Recognize reserved wire names without promising that their enforcement is enabled.
 export const CURRENT_FEATURES: readonly Feature[] = FEATURES.filter((feature) => feature !== "caller-auth-v1" && feature !== "team-roster-ack-v1" && !RESERVED_ASSIGNMENT_FEATURES.includes(feature as (typeof RESERVED_ASSIGNMENT_FEATURES)[number]));
 

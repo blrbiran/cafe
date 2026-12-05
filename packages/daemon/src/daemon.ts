@@ -27,7 +27,6 @@ import {
   DEFAULT_CHANNEL,
   CURRENT_FEATURES,
   RESERVED_ASSIGNMENT_FEATURES,
-  RESERVED_DELIVERY_FEATURES,
   HEARTBEAT_INTERVAL_MS,
   HEARTBEAT_MISSES,
   InitializeParams,
@@ -177,10 +176,6 @@ export interface DaemonOptions {
   assignmentRelayFixture?: boolean;
   /** Enable the reserved Root roster CAS API in isolated acceptance tests. */
   rosterAckFixture?: boolean;
-  /** K1b D: isolated request-adjudication records and the read-only lookup. */
-  requestLookupFixture?: boolean;
-  /** K1b C: isolated durable assignment-delivery obligations and receipts. */
-  deliveryFixture?: boolean;
   /** Override the timing constants (tests). */
   timing?: Partial<Timing>;
   /** A managed startup has not yet run the local legacy Order recovery pass. */
@@ -353,18 +348,7 @@ const IDEMPOTENCY_WINDOW_MS = 10 * 60_000;
 const IDEMPOTENCY_MAX_ENTRIES = 1000;
 
 type CreatedOrder = { orderId: string; threadId: string; decision: RoutingDecision };
-
-/** K1b D: Thread/Order IDs frozen before the first append so a lost response can be adjudicated. */
-type ReservedRequestIds = { threadId: string; orderId: string };
 type CallerPrincipal = { kind: "human" | "connector" | "agent"; principalId: string };
-
-/** K1b D: the answer to a read-only request lookup. Nothing here creates an Order. */
-export type RequestLookupResult =
-  | { state: "responded"; response: unknown }
-  | { state: "committed"; threadId: string; orderId: string }
-  | { state: "unwritten"; threadId?: string; orderId?: string }
-  | { state: "unresolved" }
-  | { state: "not_found" };
 
 /** One in-flight or completed idempotent create, keyed by authenticated caller and caller key. */
 interface IdempotentOrder {
@@ -595,8 +579,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private rootFeatures: string[] = [];
   /** Reserved assignment relay protocol is available only to explicit fixture instances. */
   private readonly assignmentRelayFixture: boolean;
-  private readonly requestLookupFixture: boolean;
-  private readonly deliveryFixture: boolean;
   private readonly rosterAckFixture: boolean;
   /** One log line while a roster cannot be published to an old Root (v4-12 D8). */
   private teamLocalLogged = false;
@@ -651,9 +633,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.displayName = opts.config.displayName ?? opts.config.host;
     this.hostAliases = [...opts.config.aliases];
     this.hostLegacyAliases = [...(opts.config.legacyAliases ?? [])];
-    this.requestLookupFixture = opts.requestLookupFixture === true;
-    this.deliveryFixture = opts.deliveryFixture === true;
-    this.store = new Store(opts.home, { requestRecords: this.requestLookupFixture, deliveryObligations: this.deliveryFixture });
+    this.store = new Store(opts.home);
     try {
       this.operatorKeyDigest = loadOperatorDigest(opts.home, this.store, opts.log ?? ((m) => console.error(`[cafe] ${m}`)));
       this.testTeamRosterAckFeature = opts.testTeamRosterAckFeature === true;
@@ -986,7 +966,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** What the router is actually doing now (config may differ from it). */
   /** What this Daemon can do on the wire (v4-12). An older peer advertises nothing. */
   features(): readonly string[] {
-    const features: string[] = [...CURRENT_FEATURES];
+    const features = [...CURRENT_FEATURES];
     if (this.testTeamRosterAckFeature) features.push("team-roster-ack-v1");
     if (this.assignmentRelayFixture) {
       features.push(RESERVED_ASSIGNMENT_FEATURES[0]);
@@ -994,8 +974,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         features.push(RESERVED_ASSIGNMENT_FEATURES[1]);
       }
     }
-    // K1b C: the durable delivery obligation is an isolated acceptance path, never a production promise.
-    if (this.deliveryFixture && this.tlsContext?.network) features.push(RESERVED_DELIVERY_FEATURES[0]);
     return features;
   }
 
@@ -3800,117 +3778,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     const entry: IdempotentOrder = { at: now, expiresAt: now + IDEMPOTENCY_WINDOW_MS, requestHash };
     this.idempotentOrders.set(scopedKey, entry);
-    // K1b D (fixture): a persisted record must exist before the first journal byte. It stores the
-    // frozen IDs; the ordinary Map path stays unchanged when the fixture is off.
-    if (this.requestLookupFixture) {
-      const prior = this.store.getRequestRecord(principal.kind, principal.principalId, key);
-      if (prior && prior.fingerprint !== requestHash) throw new RpcError("idempotency_conflict", "this idempotency key was already used with a different request");
-      // Only a proven-unwritten record may be retried. A persisted original response is replayed;
-      // a committed-but-unanswered or unresolved record is judged, never silently re-created.
-      if (prior?.state === "responded" && prior.responseJson) return JSON.parse(prior.responseJson) as CreatedOrder;
-      if (prior?.state === "committed" && prior.threadId && prior.orderId) {
-        throw new RpcError("order_committed", `Order ${prior.orderId} on Thread ${prior.threadId} was already committed; read its result instead of retrying`);
-      }
-      if (prior && prior.state !== "unwritten") throw new RpcError("request_unresolved", "the original request cannot be judged yet; retry later");
-      this.reserveRequest(principal, key, requestHash, p, now);
-    }
-    entry.pending = this.createOrderInner(p, peer, ownerKey, principal, this.requestLookupFixture ? this.reservedRequestIds(principal, key) : undefined);
+    entry.pending = this.createOrderInner(p, peer, ownerKey, principal);
     try {
       const result = await entry.pending;
       entry.result = result;
       entry.pending = undefined;
-      if (this.requestLookupFixture) this.commitRequest(principal, key, result);
       return result;
     } catch (err) {
       // A failed create is not a result: let the caller retry with the same key.
       this.idempotentOrders.delete(scopedKey);
-      if (this.requestLookupFixture) this.settleRequestAfterFailure(principal, key, err);
       throw err;
-    }
-  }
-
-  /**
-   * K1b D (fixture): freeze the request's IDs and preconditions before any journal write. A
-   * follow-up keeps its Thread; anything else gets a fresh ID. A record left `unwritten` by an
-   * earlier failed attempt reuses its reserved IDs (that is the only legitimate retry path).
-   */
-  private reserveRequest(principal: CallerPrincipal, requestKey: string, fingerprint: string, p: CreateOrderParams, now: number): void {
-    const existing = this.store.getRequestRecord(principal.kind, principal.principalId, requestKey);
-    if (existing) return;
-    this.store.putRequestRecord({
-      principalKind: principal.kind, principalId: principal.principalId, requestKey, fingerprint,
-      state: "reserved", reservedThreadId: p.threadId ?? ulid(), reservedOrderId: ulid(),
-      preconditionsJson: JSON.stringify({ body: p.body, kind: p.kind ?? "order" }),
-      createdAt: now,
-    });
-  }
-
-  private reservedRequestIds(principal: CallerPrincipal, requestKey: string): ReservedRequestIds | undefined {
-    const record = this.store.getRequestRecord(principal.kind, principal.principalId, requestKey);
-    return record?.reservedThreadId && record.reservedOrderId
-      ? { threadId: record.reservedThreadId, orderId: record.reservedOrderId } : undefined;
-  }
-
-  /** K1b D (fixture): a successful create is `committed` then `responded` with the exact result. */
-  private commitRequest(principal: CallerPrincipal, requestKey: string, result: CreatedOrder): void {
-    const record = this.store.getRequestRecord(principal.kind, principal.principalId, requestKey);
-    if (!record) return;
-    this.store.putRequestRecord({
-      ...record, state: "responded", threadId: result.threadId, orderId: result.orderId,
-      responseJson: JSON.stringify(result), expiresAt: Date.now() + IDEMPOTENCY_WINDOW_MS,
-    });
-  }
-
-  /**
-   * K1b D (fixture): a create that threw may still have appended the creation frame. Judge from the
-   * journal's exact bytes; never guess, and never let a retry mint a second Order.
-   */
-  private settleRequestAfterFailure(principal: CallerPrincipal, requestKey: string, error: unknown): void {
-    const record = this.store.getRequestRecord(principal.kind, principal.principalId, requestKey);
-    if (!record?.reservedThreadId) return;
-    const file = this.store.threadFile(record.reservedThreadId, record.createdAt ?? Date.now());
-    // A partial/torn tail is not proof that the record is whole: only a complete creation (with its
-    // recorded frame length) counts as committed; a matching prefix without a complete frame is
-    // `unknown`, and retrying with the reserved ID would then be unsafe.
-    const verdict = this.creationFrameVerdict(file, record.reservedOrderId ?? "");
-    this.store.putRequestRecord({
-      ...record, state: verdict,
-      threadId: verdict === "committed" ? record.reservedThreadId : undefined,
-      orderId: verdict === "committed" ? record.reservedOrderId : undefined,
-      journalPath: verdict === "committed" ? file : undefined,
-      journalOffset: verdict === "committed" ? 0 : undefined,
-      preconditionsJson: JSON.stringify({ ...(record.preconditionsJson ? JSON.parse(record.preconditionsJson) : {}), lastError: (error as Error).message }),
-    });
-  }
-
-  /**
-   * K1b D: does the journal hold a COMPLETE creation frame for this Order? A record without a
-   * trailing LF may be torn, so it is `unknown` — never "committed" and never safe to re-mint.
-   */
-  private creationFrameVerdict(file: string, orderId: string): "committed" | "unwritten" | "unknown" {
-    if (!orderId) return "unknown";
-    const tail = this.store.journalTail(file);
-    if (tail.size === 0) return "unwritten";
-    if (!tail.endsWithLf) return "unknown";
-    return this.store.readOrderEvents(file, orderId).length > 0 ? "committed" : "unwritten";
-  }
-
-  /**
-   * K1b D (fixture): judge records a previous process left `reserved`. The creation frame is the
-   * evidence: present and complete → committed, absent → unwritten, torn/conflicting → unknown.
-   */
-  settleReservedRequests(): void {
-    if (!this.requestLookupFixture) return;
-    for (const record of this.store.listUnsettledRequestRecords()) {
-      if (record.state !== "reserved" || !record.reservedThreadId) continue;
-      const file = this.store.threadFile(record.reservedThreadId, record.createdAt ?? Date.now());
-      const verdict = this.creationFrameVerdict(file, record.reservedOrderId ?? "");
-      this.store.putRequestRecord({
-        ...record, state: verdict,
-        threadId: verdict === "committed" ? record.reservedThreadId : undefined,
-        orderId: verdict === "committed" ? record.reservedOrderId : undefined,
-        journalPath: verdict === "committed" ? file : undefined,
-      });
     }
   }
 
@@ -3936,62 +3813,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return { kind: "human", principalId };
   }
 
-  /**
-   * K1b D (isolated fixture): resolve a caller without creating a principal. A human credential that
-   * was never provisioned maps to `human:<digest>`, which is only ever used to look up a record.
-   */
-  private resolveCallerPrincipalReadOnly(
-    peer?: Peer,
-    ownerKey?: string,
-    caller?: { kind: "human" | "connector"; credential: string },
-  ): CallerPrincipal | undefined {
-    if (peer?.meta.agentId && this.agents.get(peer.meta.agentId) === peer) {
-      return { kind: "agent", principalId: peer.meta.agentId };
-    }
-    const kind = caller?.kind ?? "human";
-    const parsed = OwnershipKey.safeParse(caller?.credential ?? ownerKey);
-    if (!parsed.success) return undefined;
-    const digest = ownershipDigest(parsed.data);
-    const stored = this.store.getCallerPrincipal(kind, digest);
-    return { kind, principalId: stored ?? `${kind}:${digest}` };
-  }
-
-  /**
-   * K1b D (isolated fixture): judge a repeated request without creating anything. Only the exact
-   * revalidated principal may see its own record; everything else is `not_found`.
-   */
-  /** K1b D: only an isolated acceptance fixture exposes the route (production returns 404). */
-  requestLookupEnabled(): boolean {
-    return this.requestLookupFixture;
-  }
-
-  lookupRequest(
-    key: string,
-    peer?: Peer,
-    ownerKey?: string,
-    caller?: { kind: "human" | "connector"; credential: string },
-  ): RequestLookupResult {
-    if (!this.requestLookupFixture) throw new RpcError("not_found", "request lookup is not enabled");
-    const principal = this.resolveCallerPrincipalReadOnly(peer, ownerKey, caller);
-    if (!principal) return { state: "not_found" };
-    const record = this.store.getRequestRecord(principal.kind, principal.principalId, key);
-    if (!record || (record.expiresAt !== undefined && record.expiresAt <= Date.now() && record.state === "responded")) {
-      return { state: "not_found" };
-    }
-    switch (record.state) {
-      case "responded":
-        return { state: "responded", response: JSON.parse(record.responseJson ?? "null") };
-      case "committed":
-        if (!record.threadId || !record.orderId) return { state: "unresolved" };
-        return { state: "committed", threadId: record.threadId, orderId: record.orderId };
-      case "unwritten":
-        return { state: "unwritten", threadId: record.reservedThreadId, orderId: record.reservedOrderId };
-      case "unknown":
-      case "reserved":
-        return { state: "unresolved" };
-    }
-  }
-
   private pruneIdempotent(now: number): void {
     for (const [key, entry] of this.idempotentOrders) {
       if (entry.expiresAt <= now) this.idempotentOrders.delete(key);
@@ -4004,7 +3825,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
   }
 
-  private async createOrderInner(p: CreateOrderParams, peer?: Peer, ownerKey?: string, principal?: CallerPrincipal, reserved?: ReservedRequestIds): Promise<CreatedOrder> {
+  private async createOrderInner(p: CreateOrderParams, peer?: Peer, ownerKey?: string, principal?: CallerPrincipal): Promise<CreatedOrder> {
     if (this.draining) throw new RpcError("daemon_draining", "the daemon is draining for an update; retry after it restarts");
     // #149: `as` is a label, not an identity: `#` and `@` are what make an Agent address
     // (`name#n@host`), so a label can never be shaped like one (`orch#1` → `orch_1`).
@@ -4135,7 +3956,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       : undefined;
     if (depth > MAX_ORDER_DEPTH) throw new RpcError("too_deep", `order depth ${depth} exceeds ${MAX_ORDER_DEPTH}`);
 
-    const threadId = p.escalate ? ulid() : prior?.threadId ?? reserved?.threadId ?? ulid();
+    const threadId = p.escalate ? ulid() : prior?.threadId ?? ulid();
     // Channel (v4-11). A follow-up and a sub-Thread inherit; an explicit channel on a fresh Order
     // wins; a registered Agent defaults to its home channel (the first one it listed).
     const parentChannel = p.escalate && parent ? (this.metas.get(parent.threadId)?.channel ?? this.store.getThread(parent.threadId)?.channel ?? DEFAULT_CHANNEL) : undefined;
@@ -4181,7 +4002,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const authenticatedAgent = !!(peer?.meta.agentId && principal?.kind === "agent");
     const owner = !peer && principal?.kind === "human" && !p.escalate && p.kind === "order" ? OwnershipKey.safeParse(ownerKey) : undefined;
     const order: Order = {
-      orderId: reserved?.orderId ?? ulid(),
+      orderId: ulid(),
       threadId,
       kind: p.kind,
       channel,
@@ -4289,17 +4110,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       if (peer) this.subscribe(order.threadId, peer);
       const references = prepared.map(({ assignment }) => assignment);
-      // K1b C: build the replacement envelope (and its frozen event ID) BEFORE the append, so each
-      // remote strict obligation is durable before the first journal byte.
-      const replacement = this.localEnvelope(order, {
-        type: "order.replaced" as const, previousOrderId: replacing.order.orderId, order, decision, assignments: references, deadlineAt: replacementDeadlineAt,
-      }, actor);
-      if (this.deliveryFixture) {
-        for (const assignment of references) {
-          this.reserveStrictDelivery(order, this.assignmentProof(assignment, replacement, replacement));
-        }
-      }
-      this.recordEvent(replacement, {});
+      const replacement = this.emitEvent(order, {
+        type: "order.replaced", previousOrderId: replacing.order.orderId, order, decision, assignments: references, deadlineAt: replacementDeadlineAt,
+      }, { actor });
       created = replacement;
       for (const assignment of references) {
         assignments.set(assignment.targetAgentId, { ...this.assignmentProof(assignment, replacement, replacement), predecessors });
@@ -5100,13 +4913,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const env = this.localEnvelope(t.order, { type: "order.assigned", assignment });
     const witness: AssignmentAppendWitness = { state: "unwritten" };
     const proof = this.assignmentProof(assignment, t.creation, env);
-    // K1b C: the sender obligation must exist before the first journal byte (fixture-gated). A
-    // refusal here fails the target before the assignment is appended; nothing is journaled.
-    try {
-      this.reserveStrictDelivery(order, proof);
-    } catch (error) {
-      return this.targetFailed(t, agentId, (error as Error).message);
-    }
     try {
       this.store.putOwnerDeliveryData("assignment", assignment.assignmentId, order.threadId, order);
       const written = this.writeRecordedEvent(env, {}, witness);
@@ -5202,93 +5008,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       await this.performStrictTransfer(x.order, x.agentId, proof);
       return { accepted: true, assignmentId: proof.assignment.assignmentId };
     });
-    if (this.deliveryFixture) peer.on(Methods.orderRelayDurable, (x: { order: Order; agentId: string; assignment?: unknown }) => this.acceptDurableRelay(peer, x));
   }
 
-  /**
-   * K1b C (fixture-gated): persist the sender obligation for a strict assignment. Called from
-   * `commitAssignment` BEFORE the assignment is appended, so a crash after the append can still find
-   * the exact event IDs to re-send.
-   */
-  private reserveStrictDelivery(order: Order, proof: OrderAssignmentDelivery): void {
-    if (!this.deliveryFixture) return;
-    if (proof.assignment.relayMode !== "strict" || proof.assignment.targetHostId === this.assignmentTargetHostId(this.host)) return;
-    const eventIds = [proof.creation.eventId, proof.assignmentEventId];
-    try {
-      this.store.putOutboundDelivery({
-        obligationId: proof.assignmentEventId, targetHostId: proof.assignment.targetHostId,
-        orderId: order.orderId, threadId: order.threadId, assignmentId: proof.assignment.assignmentId,
-        eventIds, payloadJson: JSON.stringify({ order, agentId: proof.assignment.targetAgentId, assignment: proof }),
-      });
-    } catch (error) {
-      // A full obligation table is backpressure BEFORE the append, not after: nothing is journaled.
-      throw new RpcError("unavailable", `cannot reserve durable delivery: ${(error as Error).message}`);
-    }
-  }
-
-  /**
-   * K1b C: send a reserved strict delivery and clear the obligation only on an application-level
-   * receipt for the exact events. A deferred/failed attempt keeps the row for the next flush.
-   */
-  private async sendObligation(peer: Peer, payload: { order: Order; agentId: string; assignment: OrderAssignmentDelivery }): Promise<string[]> {
-    const reply = await peer.request<{ applied?: string[] }>(Methods.orderRelayDurable, payload, this.timing.ackTimeoutMs);
-    return reply?.applied ?? [];
-  }
-
-  /** K1b C: retry every outstanding obligation whose target Host is reachable now. */
-  flushOutboundDeliveries(): void {
-    if (!this.deliveryFixture) return;
-    for (const row of this.store.listOutboundDeliveries()) {
-      void this.retryObligation(row).catch(() => {});
-    }
-  }
-
-  private async retryObligation(row: { assignmentId: string; payloadJson: string }): Promise<void> {
-    const payload = JSON.parse(row.payloadJson) as { order: Order; agentId: string; assignment: OrderAssignmentDelivery };
-    const applied = await this.performStrictTransfer(payload.order, payload.agentId, payload.assignment, true);
-    if (applied.includes(payload.assignment.creation.eventId) && applied.includes(payload.assignment.assignmentEventId)) {
-      this.store.removeOutboundDelivery(row.assignmentId);
-    }
-  }
-
-  /**
-   * K1b C (fixture-gated): the receiver side of `order/relay-durable`. Enqueue the assignment under
-   * its own ID atomically, then schedule delivery only for the first insert; a duplicate returns the
-   * same `applied` list without running the Order twice.
-   */
-  private async acceptDurableRelay(peer: Peer, x: { order: Order; agentId: string; assignment?: unknown }): Promise<{ applied: string[] }> {
-    const proof = this.verifyRelay(x.order, x.agentId, x.assignment);
-    if (proof.assignment.relayMode !== "strict" || !this.deliveryFixture || !this.tlsContext?.network) {
-      throw new RpcError("bad_assignment", "durable relay requires a TLS-bound strict assignment");
-    }
-    const fromRoot = peer === this.uplink && peer.hostIdentity?.hostId === this.rootHostId;
-    if (!fromRoot && (proof.ownerHostId !== peer.hostIdentity?.hostId || x.order.from.host !== peer.meta.host ||
-        proof.creation.eventHostId !== peer.hostIdentity?.hostId)) {
-      throw new RpcError("bad_assignment", "durable relay owner does not match the authenticated sending Host");
-    }
-    if (!this.isRoot && proof.assignment.targetHostId !== this.hostId) throw new RpcError("bad_assignment", "durable relay targets a different Host");
-    if (peer.meta.kind === "peer") {
-      this.joinThread(x.order.threadId, peer);
-      this.markBackfill(x.order.threadId, true);
-    }
-    // Idempotent handoff: the same assignment ID is a no-op once enqueued, so a retried send never
-    // starts a second run. The receipt is this store row, not the Agent's later acknowledgement.
-    const first = !this.store.getRecipientAssignment(proof.assignment.assignmentId);
-    await this.recordRelayProof(proof, peer);
-    if (first) {
-      // Only the first insert enqueues and schedules; a duplicate keeps the original row untouched.
-      // A full/unreclaimed inbox throws here, a definite refusal the sender keeps its obligation for.
-      this.store.putRecipientAssignment({
-        ...proof.assignment, body: x.order.body, history: x.order.history ?? [],
-        orderId: x.order.orderId, threadId: x.order.threadId,
-        receivedAt: Date.now(), ...(proof.assignment.deadlineAt !== undefined ? { deadlineAt: proof.assignment.deadlineAt } : {}),
-      });
-      await this.performStrictTransfer(x.order, x.agentId, proof);
-    }
-    return { applied: [proof.creation.eventId, proof.assignmentEventId] };
-  }
-
-  private async performStrictTransfer(order: Order, agentId: string, proof: OrderAssignmentDelivery, fromObligation = false): Promise<string[]> {
+  private async performStrictTransfer(order: Order, agentId: string, proof: OrderAssignmentDelivery): Promise<void> {
     const rec = this.registry.get(agentId);
     if (!rec || proof.assignment.targetAgentId !== agentId || proof.assignment.targetHostId !== this.assignmentTargetHostId(rec.host)) {
       throw new RpcError("bad_assignment", "strict assignment target changed");
@@ -5298,51 +5020,31 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (rec.host === this.host) {
       if (!this.agents.has(agentId) || this.local.get(agentId)?.durableAssignments !== true) throw new RpcError("assignment_unavailable", "the exact target Agent changed after preflight");
       this.deliverLocal(order, agentId, proof);
-      return [proof.creation.eventId, proof.assignmentEventId];
+      return;
     }
     const payload = { order, agentId, assignment: proof };
-    const durable = this.deliveryFixture;
     if (this.isRoot) {
       const child = this.children.get(rec.host);
       if (!child?.hostIdentity || child.isClosed || !child.meta.hostReady || !child.meta.features?.includes(RESERVED_ASSIGNMENT_FEATURES[0])) {
         throw new RpcError("unsupported_capability", `daemon ${rec.host} changed after strict preflight`);
       }
-      if (durable) {
-        if (!child.meta.features?.includes(RESERVED_DELIVERY_FEATURES[0])) throw new RpcError("unsupported_capability", `daemon ${rec.host} does not support durable delivery`);
-        return await this.sendObligation(child, payload);
-      }
       await child.request(Methods.assignmentRelay, payload, this.timing.ackTimeoutMs);
-      return [proof.creation.eventId, proof.assignmentEventId];
+      return;
     }
     if (this.rootOnline) {
       if (!this.uplink) throw new RpcError("assignment_unavailable", "Root disconnected after strict preflight");
-      if (durable) {
-        if (!this.uplink.meta.features?.includes(RESERVED_DELIVERY_FEATURES[0])) throw new RpcError("unsupported_capability", "Root does not support durable delivery");
-        return await this.sendObligation(this.uplink, payload);
-      }
       await this.uplink.request(Methods.assignmentRelay, payload, this.timing.ackTimeoutMs);
-      return [proof.creation.eventId, proof.assignmentEventId];
+      return;
     }
     const link = await this.link(rec.host);
     if (!link.hostIdentity || !link.meta.features?.includes(RESERVED_ASSIGNMENT_FEATURES[0])) throw new RpcError("unsupported_capability", "direct Host capability changed after strict preflight");
     this.joinThread(order.threadId, link);
     this.markBackfill(order.threadId, true);
-    if (durable) {
-      if (!link.meta.features?.includes(RESERVED_DELIVERY_FEATURES[0])) throw new RpcError("unsupported_capability", "direct Host does not support durable delivery");
-      return await this.sendObligation(link, payload);
-    }
     await link.request(Methods.assignmentRelay, payload, this.timing.ackTimeoutMs);
-    return [proof.creation.eventId, proof.assignmentEventId];
   }
 
   private deliverStrict(order: Order, agentId: string, proof: OrderAssignmentDelivery): void {
-    void this.performStrictTransfer(order, agentId, proof).then((applied) => {
-      if (this.deliveryFixture && applied.includes(proof.creation.eventId) && applied.includes(proof.assignmentEventId)) {
-        this.store.removeOutboundDelivery(proof.assignment.assignmentId);
-      }
-    }).catch((error) => {
-      // A stopped daemon has closed its Store; an in-flight transfer failing then is not an attempt.
-      if (this.deliveryFixture && !this.stopped) this.store.noteOutboundAttempt(proof.assignment.assignmentId, (error as Error).message);
+    void this.performStrictTransfer(order, agentId, proof).catch((error) => {
       this.log(`strict assignment relay failed for ${order.orderId}: ${(error as Error).message}`);
       this.relayFailure(order, agentId, (error as Error).message);
     });
@@ -6204,16 +5906,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   // Events: record locally, update metadata, fan out.
   // -------------------------------------------------------------------------
 
-  private localEnvelope<E extends ThreadEventBody>(order: Order, event: E, actor?: ThreadEnvelope["actor"], eventId?: string): ThreadEnvelope & { event: E } {
+  private localEnvelope<E extends ThreadEventBody>(order: Order, event: E, actor?: ThreadEnvelope["actor"]): ThreadEnvelope & { event: E } {
     return {
-      eventId: eventId ?? ulid(), threadId: order.threadId, orderId: order.orderId, host: this.host, at: Date.now(), event,
+      eventId: ulid(), threadId: order.threadId, orderId: order.orderId, host: this.host, at: Date.now(), event,
       ...(this.tlsContext?.network ? { eventHostId: this.hostId } : {}),
       ...(actor ? { actor } : {}),
     };
   }
 
-  private emitEvent<E extends ThreadEventBody>(order: Order, event: E, opts: { skipTrack?: boolean; actor?: ThreadEnvelope["actor"]; eventId?: string } = {}): ThreadEnvelope & { event: E } {
-    const env = this.localEnvelope(order, event, opts.actor, opts.eventId);
+  private emitEvent<E extends ThreadEventBody>(order: Order, event: E, opts: { skipTrack?: boolean; actor?: ThreadEnvelope["actor"] } = {}): ThreadEnvelope & { event: E } {
+    const env = this.localEnvelope(order, event, opts.actor);
     this.recordEvent(env, opts);
     return env;
   }
@@ -7642,8 +7344,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       peer.on("host/ready", () => {
         if (peer.meta.hostReady) return {};
         peer.meta.hostReady = true;
-        // K1b C: a child that just finished its handshake may have obligations waiting for it.
-        if (this.deliveryFixture) queueMicrotask(() => this.flushOutboundDeliveries());
         // Updates and the fresh snapshot use the same ordered channel.
         peer.notify("host/bindings", this.store.listHostIdentities());
         publish();
