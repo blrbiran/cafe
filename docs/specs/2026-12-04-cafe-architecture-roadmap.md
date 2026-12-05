@@ -72,4 +72,4 @@ Cafe 面向单机和小团队，应该可以长期无人值守运行。历史增
 
 - [独立审查后的查询与恢复设计](../superpowers/specs/2026-12-05-query-recovery-design.md)先收缩兼容查询成本。列表在 Root 请求之后分批读取本地最新 Order ID，复用原子项选择语句，省去子项展示计算。Thread 与 exact Order 的选择、每父上限、并列排序、partial、原有权限及 Root 合并不变。此增量不加新表、索引或启动迁移。
 - 修正后的基准绑定 IPv4 回环，严格检查参数，`httpSnapshot.bytes` 和 `httpChannels.bytes` 计完整 UTF-8 JSON 正文字节（不含 HTTP 头或传输帧）。同夹具的 200 项投影，热样本 SQL prepare 从 400 降到 7（不代表 SQLite 执行次数或工作量降相同比例）。200/2,000 个存量 Thread 的 HTTP 快照正文分别为 226,209/227,405 字节，前后不变。频道统计仍随历史增长；未改聚合算法。
-- `node scripts/perf-query-recovery.ts` 增加长 Thread 早期 assignment 命中/缺失、单个高扇出父项与其他父项共页和实际监听/健康/首个假运行时 Order。单机热样本中 100→10,000 条约 0.18→12.56 ms（命中）；无索引改动。200 父项、一万余子项的单对照中位数约 585→261 ms，环境波动明显，优化后仍有数百毫秒的同步处理。本脚本不证明单请求峰值内存、接单门、崩溃安全或生产尾延迟。
+- `node scripts/perf-query-recovery.ts` 增加长 Thread 早期 assignment 命中/缺失、单个高扇出父项与其他父项共页和实际监听/健康/首个假运行时 Order。单机热样本中 100→10,000 条约 0.18→12.56 ms（命中）；无索引改动。200 父项、一万余子项的单对照中位数约 585→261 ms，环境波动明显，优化后仍有数百毫秒的同步处理。本脚本不证明单请求峰值内存、接单门、崩溃安全或生产尾延迟。另在内存 SQLite 验证 Thread 子列表的现有索引需要对并列键做临时排序，完整 `(parent_thread_id, created_at DESC, thread_id DESC)` 索引可消除该排序计划；未测写放大/建索引成本，未部署该索引。
