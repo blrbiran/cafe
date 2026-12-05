@@ -114,6 +114,14 @@ Cafe 面向单机和小团队，应该可以长期无人值守运行。历史增
 - managed startup 的 `/api/health.orderRecovery` 区分旧本地恢复流程进行中与返回。HTTP/已注册 WS 新单经同一入口拒绝 `not_ready`，不会消费身份或幂等键；恢复成功后可原样重试。注入恢复错误后可在同 Home 同端口重新启动。该门不拦入站/重连/恢复投递；不承诺搜索、参与者、结果投影追平，也不弥补 JSONL 追加与 metadata 提交之间的不一致。未引入自动客户端重试。
 - 下一道查询门禁按工作量而非 SQL 语句数判断：未完成或过期的摘要不能触发无界同步回退；分别验证完整视图、截断视图、精确历史、回填中断和 Root 合并。对同一持久等级测读写混合成本、额外磁盘页及删改父项时的写放大，再决定生产结构。
 
+### Round 74 接单恢复证据与独立收敛
+
+- [旧路径恢复基线](../superpowers/specs/2026-12-05-k1b-recovery-baseline-design.md)证实：完整首单无投影行、续单投影仍指向已关闭前轮时，真实入口在重启后不会找回新单；无 LF 的可解析尾行被旧反向读接受，同一旧读法引发的追加还会补全行界。该基线只复现问题，不修复权威路径。
+- [隔离重启取证](../superpowers/specs/2026-12-05-k1b-restart-witness-design.md)由不同子进程见证写前持久记录、原字节及精确 ID、两处再次修复中断和作用域阻断。该试验只有合成行、测试专用 DB 与相邻尾部锚点；假定独占写者和稳定路径，不核验所有历史前缀，不证明实际接单、附件、owner KV、真实 receipt/claim 或整网重启。生产下一片先设计并验证对所有相关入口的就绪门，再单独接普通创建/续单、替换，之后才进 K1c。
+- [分帧](../superpowers/specs/2026-12-05-sse-framing-consolidation-design.md)只共享 LF/UTF-8 解码和字段解析；各自停机、续连和错误合同不变。[结果取证](../superpowers/specs/2026-12-05-exact-result-evidence-design.md)在同 journal、同精确 Order 的 authorized Agent/Observer 调用中把 `readOrderEvents` 从两次减到一次，不估算延迟倍数，且仍不有界。
+- [慢读者](../superpowers/specs/2026-12-05-sse-slow-reader-proof-design.md)现场基线用回环暂停 `/api/events`，6 MiB 合成载荷观察到 `write(false)` 后继续排队。此处量 Node writable 队列，不是内核、RSS 或用户恢复的验收。`node scripts/perf-task-fanout-exact.ts` 在 10,002 个同时间戳子项及一个稀疏父项上验证两个原选择窗口；强行用新 tie-breaker 将 exact 状态由 `awaiting_report` 改成 `done`，不得作为优化合入。完整/截断/历史增量候选的修改与写放大尚未验证。
+- Supervisor 盘点：中断提交恢复会先尝试启动目标，普通 restore 随后可能再传入已运行成员。后一次不重启已有 worker，但 `startTeam()` 在 no-op 前仍校验 launch hash、注册差异、写权限与路径归属，并更新 worker 的 roster 元信息。不要直接用“已运行”跳过。先用隔离测试量同 roster 的检查/启动次数，再证明逐成员故障隔离及这些校验的替代 path；本轮无运行时产品改动或 idle CPU 结论。
+
 ### Round 73 替换准备与恢复顺序
 
 - [K1b 独立审查](../superpowers/specs/2026-12-05-order-intake-commit-design.md)把普通创建/续单与替换分开：前者先可见再路由，后者保留旧轮到 replacement append。此次只交付替换的只读准备和提交前重验：预检失败或事实变化时不占用上传、不写新单私有数据；稳定目标沿用原日志、旧轮精确关单及投递语义。无新 schema、协议、追加顺序、跨重启或性能验收。
