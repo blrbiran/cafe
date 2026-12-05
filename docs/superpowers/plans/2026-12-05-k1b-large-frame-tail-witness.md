@@ -25,7 +25,7 @@
 
 **Files:** create `packages/daemon/src/journal-witness.ts` and `tests/k1b-strict-witness.test.ts`.
 
-**Interfaces:** `prepareCreationWitness(file, env, stagedName?)` → `{ witness, frame, readBytes, peakReadBufferBytes } | undefined`. `inspectCreationWitness(file, witness: unknown)` and `appendWitnessedCreation(file, witness: unknown, frame)` → `{ state: 'complete' | 'unwritten' | 'unknown', readBytes, peakReadBufferBytes }`. `stagedName` is a `'.cafe-witness-'` prefixed basename opened exclusively by the caller in the same directory. The reservation is private to the Store layer.
+**Interfaces:** `prepareCreationWitness(file, env, stagedName?)` → `{ witness, frame, readBytes, peakReadBufferBytes } | undefined`. `inspectJournalWitness(file, witness: unknown)` and `appendWitnessedFrame(file, witness: unknown, frame)` → `{ state: 'complete' | 'unwritten' | 'unknown', readBytes, peakReadBufferBytes }`. `stagedName` is a `'.cafe-witness-'` prefixed basename opened exclusively by the caller in the same directory. The reservation is private to the Store layer.
 
 - [ ] Write the focused cases for existing, empty, and first-file bindings, the failure controls in Review Focus, and unchanged bytes after refused append. Pin identity prefix with an ID mismatch and the original digest.
 - [ ] Run `npm test -- tests/k1b-strict-witness.test.ts` and verify RED.

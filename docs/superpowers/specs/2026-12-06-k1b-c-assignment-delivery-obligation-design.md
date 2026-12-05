@@ -1,72 +1,27 @@
-# K1b C 第一片：assignment 绑定的持久发送义务
+# K1b C 持久发送义务
 
-**状态：第一片已实现并通过隔离验收；整体仍未过门。** 已交付：fixture 门控的义务表、`order/relay-durable`、接收端按 assignmentId 原子入队与首次调度、满额前阻断、replacement 先预留后追加。未交付：Root 入站先预留、真实三 Host 断线/丢 ACK/重启矩阵、Root 部分扇出。 承接 [C 的可靠补齐设计](2026-12-05-k1b-host-reconciliation-design.md) 与 [独立审查门](2026-12-05-k1b-prerequisite-proof-design.md#独立审查后的-bd-实施门)。本片只覆盖**已提交 assignment 的精确收件人**，并在**隔离能力门控**下交付；生产默认路径不变，不声明产品能力。JSONL 仍是事件权威。
+本设计承接[三链路缺口与可靠补齐](2026-12-05-k1b-host-reconciliation-design.md)。第一道验收是一个已准备、即将提交的普通 `order.assigned` 和它绑定的精确远端收件人。后续依次验 Root 中继、断线重连、替换和其余必要的通知。JSONL 仍是权威。
 
-## 第一版被审查否掉的地方（修订依据）
+## 提交者先持久预留义务
 
-1. **门槛被降低。** 第一版写「传输前写入义务」，而原设计要求「第一个可能提交的 JSONL 字节之前」。本版按原门槛：义务属于**提交 assignment 的命令**，不是传输动作。
-2. **接缝错误。** 不存在 `bindChild`；实际是 `onChildDaemon`、`bindUplinkHandlers`、双向 `bindLink`。也没有通用重连钩子；直连是按需拨号，只等重连会搁置义务。
-3. **漏掉 strict 路径。** `deliver()` 对 strict assignment 提前分流到 `deliverStrict`，Root 收件在 `performStrictTransfer` 内直接调用；三条 `assignmentRelay` 请求都绕过拟议接点。
-4. **提交后无义务的窗口有三处。** 普通 assignment 先追加、发布、再 `deliver`；替换在 `order.replaced` 内提交 assignment；Root 先 `recordRelayProof` 再出站。三处都能在崩溃或满额时留下「已提交但无可恢复发送义务」，且 `thread/event` 可能已出站。
-5. **重复证明仍可触发执行。** 事件去重不保证 `deliverLocal` 只执行一次；`recordEvent` 不返回追加结果，`pending_events` 只是入站暂存。
-6. **能力门与满额语义。** 生产 feature 超出隔离证明；满额必须在**提交前**阻断新义务，而不是投递时。
-7. **strict 缺能力必须 fail-closed**，旧 `notify` 只适用于 `relayMode === "compat"`。
+使用原 assignment 的目标 Host 和 Agent。单调代际、来源 Host、下一跳和最终收件人分别保存。源端在 `commitAssignment` 构造出确切 envelope 后，先持久预留，再触碰该帧的首个字节。SQLite 记录绑定 journal 文件身份、起点与 LF 帧摘要。完整且已安装的帧才能进入待发状态，证实未写或无法判定的帧保留各自处置结果。未决范围在接单、回执和派工前装入保护。既有 `confirmAssignmentAppend` 只覆盖同一进程的当前追加失败，不能证明重启状态。先在测试中证明可重开的 assignment 见证，复用 B 的有界字节核验，保留普通 `order.created` 与 `order.assigned` 的类型约束。
 
-## 本片范围（收窄后的诚实版本）
+Root 中继同理。第一处可能向 Root journal 追加之前，按同一不可变目标预留独立下游义务。只有 Root 自己的持久应用和下游义务均可恢复才确认上游。普通创建还没有可冻结的下游目标。Root 向 UI 广播和基于活动 registry 的 `fanOutToChildren` 保留各自用途，不能替代目标证据。替换涉及同一帧上的全部精确义务，等普通 assignment 过门后再设计批次预留。
 
-**只交付隔离证明**：一个 fixture 门控的持久义务 + 应用级应答通道，用真实三 Host 证明「已提交 assignment 的精确收件人」在断线、丢 ACK、重启、满额下不丢帧。生产默认路径、`PROTOCOL_VERSION`、真实创建/续单**均不启用**。
+## 收件、确认与恢复
 
-本片**不**解决：通用 Root 扇出、`thread/event` 通知的可靠补齐、跨 Host 事务、首次创建时目标尚未确定的义务。它们各自是后续切片。
+TLS 接收端用当前连接上已验证的 Host 身份，核对来路、目标、原 assignment/event 和代际。相同内容的持久重复返回匹配原 ID 的 `applied`。暂存、容量不足、连接失效、授权过期和冲突各有明确结果。Root 上游确认与终端 Host 确认分别归档。终点在应用确认前拥有可重开的待交接项，按 assignment ID 去重；待交接、Agent 收据、持久领取和实际执行分别验证。重启必须能再次调度已入队但尚未交接的项。已关闭单读取匹配的持久回执，不能恢复执行。暂存行、volatile `seen` 或整历史扫描均不足以判定已应用。
 
-## 合同
+启动与握手会合后才重试。Root 下发等子 Host 的 `registry/sync`，因为 `host/ready` 早于子端设置 uplink。子端在 `dialRoot` 同步完成后重试，离线直连还需要主动拨号。发送预算限制条数、帧字节、总字节及在途数，并让已入队项、控制帧和无关 Thread 在饱和时继续。具备旧 strict 能力的现有夹具仍可独立运行。新能力只在隔离环境开启，受保护的新请求遇到不支持的目标时拒绝，不降级传送。
 
-1. **义务归属提交命令。** 只对 `relayMode === "strict"` 的已提交 assignment 建立义务（strict 路径已绑定精确 `targetHostId`、`assignmentId`、owner）。普通 `order.assigned` 与 replacement 的 assignment 在同一命令内提交；义务记录必须在**调用现有 append 之前**写入本地 Store，且记录绑定：认证发送来源、目标 Host、`assignmentId`、`orderId`、`threadId`、creation 与 assignment 原 `eventId`、数据代际、授权范围。
-   - replacement 需把 `emitEvent` 拆成「构造一次 envelope → 持久预留该帧的全部远端义务 → 追加」。不能先追加再补义务。
-   - Root 入站（`assignmentRelay` / `orderRelay` 的 `recordRelayProof`）也要在**首次可能追加前**预留下游义务，不能先写 journal 再建义务。
-2. **fixture 门控。** `RunOptions.deliveryFixture`/`DaemonOptions.deliveryFixture` 开启时，Daemon 才广播保留 feature `host-delivery-v1` 并注册新 RPC。生产不开启；未开启时行为与当前完全一致。
-3. **应用级应答。** 新 RPC `order/relay-durable` 在完成 `recordRelayProof`（校验、写入、依赖重放）后返回 `{ applied: string[] }`（creation 与 assignment 的原 eventId）。`deferred` 保留义务；其他错误保留义务并记诊断，绝不视为已送达。接收端仍先做身份与 assignment 校验，降权或不全时不返回 `applied`。
-4. **终点交接按 assignmentId 原子幂等。** 接收端在 `deliverLocal` 之前持久写入收件/入队记录（唯一键 `assignment_id`）。首次写入者才调度执行；重复投递只返回相同的 `applied`。重启时续跑未完成交接，并沿用 strict Agent 收据去重。禁止「先标记已入队、再调度执行」的顺序——那会在中间崩溃时造成零次执行。
-5. **按原 ID 重试，有界。** 义务表按条数与字节设上限；满额时**新义务在提交前阻断**（调用方得到明确错误），既有义务、同 ID 重试与控制帧仍可推进。重放按稳定顺序，不重新路由、不生成新 ID。
-6. **重启与重连。** 义务持久化后从 Store 恢复。清空条件：收到 `applied`、或目标明确拒绝、或原 Order 已关闭且重放不需要副作用。重放触发点：`recover()` 之后一次、Root 侧子 Host **完成 `registry/sync` 之后**（`host/ready` 早于子端设置 uplink，不能在那里下发）、子端 `dialRoot` 握手完成、直连 `link()` 成功。不依赖单一重连钩子。fixture 的有界扫描必须能主动发起离线直连，而不只是等待重连。
-7. **Root 对账分开。** Root 先持久写入自己的接收事实（journal），再为下游建立独立义务；两者都可恢复才向来源返回 `applied`。部分扇出不得整体应答成功。
-8. **strict 缺能力 fail-closed。** 目标不支持 `host-delivery-v1` 时，strict 路径继续报 `unsupported_capability`，不退回旧 `notify`；旧 `notify` 只服务 `compat`。
+先测 TLS strict。明文 compat 需单独的已初始化连接、持久数据代际和退役约定。它不具备证书绑定，独立测同一路径，不能通过把 strict 标签用于明文来完成。历史 `thread/event` 三链路是独立的负对照。
 
-## 实现接缝（经源码核对）
+## 验收次序
 
-| 位置 | 改动 |
-| --- | --- |
-| `packages/protocol/src/version.ts` | 新增 `RESERVED_DELIVERY_FEATURES = ["host-delivery-v1"]`，不进入 `CURRENT_FEATURES`。 |
-| `packages/protocol/src/index.ts` | `Methods.orderRelayDurable = "order/relay-durable"`；应答 `{ applied: string[] }`。 |
-| `packages/daemon/src/store.ts` | 表 `outbound_deliveries`（`obligation_id` 主键；`target_host_id`、`order_id`、`thread_id`、`assignment_id`、`event_ids_json`、`payload_json`、`generation`、`created_at`、`attempts`、`last_error`），索引 `(target_host_id, created_at)`；增删、按目标取、计数、最老年龄。 |
-| `packages/daemon/src/daemon.ts` | `deliveryFixture` 选项与 feature 广播；`commitAssignment`/`emitEvent(order.replaced)` 的 strict 分支在 append 前写义务；`deliverStrict`/`performStrictTransfer` 的远端分支改用 `request(orderRelayDurable)`；`bindLink`、`onChildDaemon`、`bindUplinkHandlers` 注册同一 handler；`flushOutboundDeliveries()` 挂到 `recover()` 后、`host/ready`、`dialRoot` 成功、`link()` 成功，并有一个 fixture-only 的有界扫描。 |
-| 启动 | `runDaemon` 在 `recover()` 之后调用一次 flush；不阻塞监听。 |
+1. 普通 assignment 的源端先证预留后未写、完整追加后尚未允许发送、部分帧、意外文件身份及满载。各断点用 IPC 确认后从新进程查原 ID。第一片只在固定临时目录保存一个精确义务，满额须在首个追加字节前拒绝，且既有义务仍可裁决。真实链路切片还要检查接收方在断点前确实缺失目标帧。
+2. 只做 Root→子 TLS。丢失 ACK 后重放要核对同一收件证据、同一待交接记录以及 runtime 执行次数。再验证关闭后重投、收件方在首次交接前中断、错误来源和容量回收。
+3. 加子→Root→子和 Root 下线直连。验证 Root 收到但下游不可恢复时不确认、双向重启和来路切换，避免活跃的旧路径越过新约束。单独做明文，不改变既有信任边界。
 
-**不做：** 不把 `thread/event` 改成请求；不新增通用 outbox API；不动 `order/relay` 兼容方法；不做跨 Host 事务；不启用生产 feature。
+## 审查与实证
 
-## 验收（负对照按审查意见重做）
-
-1. **三 Host plaintext**：在**同一 relay 写边界**注入接收端 handler 首次 `deferred`（不是阻断 `order.closed`）；发送端义务保留且无 `applied`；释放后按原 event ID 补齐恰好一次。负对照：关闭 fixture 新门，同一夹具仍出现缺口——断言的是**旧 `assignmentRelay` 路径**缺少可恢复义务，而不是只关一个开关。
-2. **TLS 链路**：同一用例经 Root 中继到 enrolled TLS 子 Host 通过（strict 只在 TLS 生效；plaintext 不跑 strict relay）。proof 仍来自证书绑定身份。
-3. **发送端重启**：义务写入后、确认前 `SIGKILL`；**先确认接收端缺该帧**，再重启并在补齐后只得到一条记录；原 ID 不变，执行计数为 1。
-4. **接收端重启**：接收端写前中断，重启后重放补齐一次。
-5. **满额**：义务表达上限时**新提交被阻断**（可诊断），既有义务仍可重试成功，其他 Thread 不受影响。
-6. **已关单**：已关闭 Order 的义务重放不追加事件、不重跑副作用；断言执行计数而非仅日志 ID。
-7. **错误身份**：错误目标 Host 或错误来源的连接不能推进或冒领义务。
-8. **追加后、义务转为可发送前**：在此窗口中断，重启后义务仍在且重放只执行一次（与 #3 区分的点：journal 已有帧、发送端尚无 `applied`）。
-9. **Root 部分扇出**：Root 只对部分下游建立义务时，来源不得收到整体 `applied`；已建立部分可恢复。
-
-报告读字节、义务条数、重试次数和最老义务年龄；不冻结性能预算，不做生产 p99 声明。
-
-## 已实现与已验证的范围（第一片）
-
-- `deliveryFixture` 打开时：`outbound_deliveries` 表、`host-delivery-v1`（仅 TLS 网络）、`order/relay-durable`。关闭时表不存在、feature 不广播、handler 未注册（`tests/durable-delivery.test.ts`）。
-- 普通 strict assignment 在 append 前写义务；replacement 先构造一次 envelope、预留全部远端义务、再追加。
-- 接收端按 `assignmentId` 插入收件行，只有首次插入才调度；重复投递返回同一 `applied`，实际交付计数仍为 1（变异测试证明去掉该判断会变红）。
-- 义务表满额时在 append 前失败该目标，零交付、表大小不变。
-- **未证明**：发送端 `SIGKILL` 后重放一次、接收端重启、Root 入站先预留、Root 部分扇出、TLS 与明文三 Host 全矩阵。以上仍是过门条件。
-
-## 停止条件
-
-- 若 strict 之外的真实入口无法在首个 JSONL 字节前冻结合法义务，该入口不接入，留给扇出切片。
-- 若接收端只能用宽松整文件重扫判断「已应用」，先拆精确接收进度切片。
-- 若 fixture 下仍发现非协作写者能篡改义务或 journal，停止，先处理写者互斥边界。
+独立审查确认三处提交边界及终点可能重复交接。第一版接线在单 Root→子夹具中处理了一个并发重复请求，但发送端重启未清空原待发项。它缺持久的提交可发送证明、Root 写前下游预留及收件恢复，接线已撤回。随后通过 [隔离见证测试](../../../tests/k1b-strict-witness.test.ts) 验证单条源端义务预留、恢复及满额拒绝。真实接收与 ACK 仍待验证，C 尚未过门。真实创建和续单的恢复隔离继续以 C、D 通过为前提。

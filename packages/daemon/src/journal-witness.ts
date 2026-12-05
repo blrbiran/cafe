@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { constants, type BigIntStats } from "node:fs";
 import { link, lstat, open, type FileHandle } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import type { ThreadEnvelope } from "@cafe/protocol";
+import { OrderAssignmentReference, type ThreadEnvelope } from "@cafe/protocol";
 
 const CHUNK_BYTES = 64 * 1024;
 const MAX_FRAME_BYTES = 128 * 1024 * 1024;
@@ -128,9 +128,23 @@ class JournalReads {
  * the caller's input or the one-time JSON serialization needed to prepare the new frame.
  */
 export async function prepareCreationWitness(file: string, env: ThreadEnvelope, stagedName?: string) {
+  if (env.event.type !== "order.created" || env.event.order.threadId !== env.threadId || env.event.order.orderId !== env.orderId) {
+    return undefined;
+  }
+  return prepareFrameWitness(file, env, stagedName);
+}
+
+/** Ordinary TLS assignment on an existing journal; caller still verifies authority and holds the scope. */
+export async function prepareAssignmentWitness(file: string, env: ThreadEnvelope) {
+  if (env.event.type !== "order.assigned" || !isId(env.eventHostId)) return undefined;
+  const assignment = OrderAssignmentReference.strict().safeParse(env.event.assignment);
+  if (!assignment.success || assignment.data.relayMode !== "strict") return undefined;
+  return prepareFrameWitness(file, env);
+}
+
+async function prepareFrameWitness(file: string, env: ThreadEnvelope, stagedName?: string) {
   const { eventId, threadId, orderId, ...rest } = env;
-  if (!isId(eventId) || !isId(threadId) || !isId(orderId) || env.event.type !== "order.created" ||
-      env.event.order.threadId !== threadId || env.event.order.orderId !== orderId ||
+  if (!isId(eventId) || !isId(threadId) || !isId(orderId) ||
       (stagedName !== undefined && (!isStage(stagedName) || stagedName === basename(file)))) return undefined;
 
   const path = stagedName ? join(dirname(file), stagedName) : file;
@@ -209,10 +223,10 @@ async function inspectOrAppend(file: string, evidence: unknown, frame?: Buffer) 
   }
 }
 
-export function inspectCreationWitness(file: string, evidence: unknown) {
+export function inspectJournalWitness(file: string, evidence: unknown) {
   return inspectOrAppend(file, evidence);
 }
 
-export function appendWitnessedCreation(file: string, evidence: unknown, frame: Buffer) {
+export function appendWitnessedFrame(file: string, evidence: unknown, frame: Buffer) {
   return inspectOrAppend(file, evidence, frame);
 }

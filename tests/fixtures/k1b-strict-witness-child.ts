@@ -1,37 +1,81 @@
+import { createHash } from "node:crypto";
 import { appendFile, link, readFile, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { ThreadEnvelope } from "@cafe/protocol";
-import { appendWitnessedCreation, inspectCreationWitness, prepareCreationWitness } from "../../packages/daemon/src/journal-witness.ts";
+import { CreateOrderParams, RoutingDecision, canonicalJson, type ThreadEnvelope } from "@cafe/protocol";
+import { appendWitnessedFrame, inspectJournalWitness, prepareCreationWitness } from "../../packages/daemon/src/journal-witness.ts";
 
-const [, , home, step] = process.argv;
+const [, , home, step, lookupJson] = process.argv;
 if (!process.send || !home || !basename(home).startsWith("cafe-k1b-strict-")) throw new Error("isolated fixture required");
-const request = JSON.parse(await readFile(join(home, "request.json"), "utf8")) as ThreadEnvelope;
 const file = join(home, "thread.jsonl");
 const stagedName = ".cafe-witness-stage";
 const stage = join(home, stagedName);
-const reopen = step === "inspect";
+const reopen = step === "inspect" || step === "lookup";
 const db = new DatabaseSync(join(home, "reservation.db"), { readOnly: reopen });
 
-let value: string | undefined;
+type Scope = { kind: string; principalId: string; key: string; request: unknown };
+type SavedResponse = { threadId: string; orderId: string; decision: unknown };
+function fingerprint(request: unknown): string {
+  const { attachments, ...parsed } = CreateOrderParams.parse(request);
+  return createHash("sha256").update(canonicalJson([1, parsed, attachments?.map(({ id }) => id) ?? []])).digest("hex");
+}
+
+async function lookup(query: Scope & { now: number }) {
+  const row = db.prepare(`SELECT evidence, fingerprint, expires_at, response
+    FROM reservation WHERE principal_kind = ? AND principal_id = ? AND request_key = ?`)
+    .get(query.kind, query.principalId, query.key);
+  const unresolved = { state: "unresolved" };
+  if (!row || query.now >= Number(row.expires_at)) return { outcome: unresolved, readBytes: 0 };
+  if (fingerprint(query.request) !== row.fingerprint) return { outcome: { state: "conflict" }, readBytes: 0 };
+
+  const evidence = JSON.parse(String(row.evidence));
+  const { state, readBytes } = await inspectJournalWitness(file, evidence);
+  if (state === "unknown") return { outcome: unresolved, readBytes };
+  const { threadId, orderId, eventId } = evidence;
+  if (state === "unwritten") return { outcome: { state, threadId, orderId, eventId }, readBytes };
+  if (row.response === null) return { outcome: { state: "committed", threadId, orderId, eventId }, readBytes };
+  const response = JSON.parse(String(row.response)) as SavedResponse;
+  if (response.threadId !== threadId || response.orderId !== orderId || !RoutingDecision.safeParse(response.decision).success) {
+    return { outcome: unresolved, readBytes };
+  }
+  return { outcome: { state: "responded", response }, readBytes };
+}
+
+let value: string | Awaited<ReturnType<typeof lookup>>;
 try {
-  if (reopen) {
+  if (step === "lookup") {
+    value = await lookup(JSON.parse(lookupJson));
+  } else if (step === "inspect") {
     const row = db.prepare("SELECT evidence FROM reservation WHERE id = 1").get();
     if (!row) throw new Error("no committed reservation");
-    value = (await inspectCreationWitness(file, JSON.parse(String(row.evidence)))).state;
+    value = (await inspectJournalWitness(file, JSON.parse(String(row.evidence)))).state;
   } else {
+    const request = JSON.parse(await readFile(join(home, "request.json"), "utf8")) as ThreadEnvelope;
+    const scopeJson = await readFile(join(home, "request-scope.json"), "utf8").catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return undefined;
+    });
+    const scope = scopeJson ? JSON.parse(scopeJson) as Scope & { expiresAt: number; response: SavedResponse } : undefined;
     await writeFile(stage, "", { flag: "wx" });
     const ready = await prepareCreationWitness(file, request, stagedName);
     if (!ready) throw new Error("could not prepare the empty reservation");
-    db.exec("CREATE TABLE reservation(id INTEGER PRIMARY KEY, evidence TEXT NOT NULL)");
-    db.prepare("INSERT INTO reservation VALUES (1, ?)").run(JSON.stringify(ready.witness));
+    db.exec(`CREATE TABLE reservation(id INTEGER PRIMARY KEY, evidence TEXT NOT NULL, principal_kind TEXT,
+      principal_id TEXT, request_key TEXT, fingerprint TEXT, expires_at INTEGER, response TEXT)`);
+    db.prepare(`INSERT INTO reservation(id, evidence, principal_kind, principal_id, request_key, fingerprint, expires_at)
+      VALUES (1, ?, ?, ?, ?, ?, ?)`).run(JSON.stringify(ready.witness), scope?.kind ?? null,
+      scope?.principalId ?? null, scope?.key ?? null, scope ? fingerprint(scope.request) : null, scope?.expiresAt ?? null);
     if (step === "linked" || step === "partial") {
       // Simulate the exact intermediate filesystem state without adding hooks to the writer.
       await link(stage, file);
       if (step === "partial") await appendFile(file, ready.frame.subarray(0, -1));
-    } else if (step === "complete") {
-      const result = await appendWitnessedCreation(file, ready.witness, ready.frame);
+    } else if (step === "complete" || step === "responded" || step === "responded-wrong-id") {
+      const result = await appendWitnessedFrame(file, ready.witness, ready.frame);
       if (result.state !== "complete") throw new Error(`unexpected append result: ${result.state}`);
+      if (step !== "complete") {
+        if (!scope) throw new Error("no request scope for response");
+        const response = step === "responded" ? scope.response : { ...scope.response, orderId: "another-order" };
+        db.prepare("UPDATE reservation SET response = ? WHERE id = 1").run(JSON.stringify(response));
+      }
     } else if (step !== "reserved") {
       throw new Error(`unknown fixture step: ${step}`);
     }
