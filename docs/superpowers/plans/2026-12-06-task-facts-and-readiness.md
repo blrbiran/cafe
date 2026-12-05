@@ -26,17 +26,19 @@
 
 ---
 
+**Execution record:** Task 1’s original fixtures failed on the old code (HTTP 200 during startup and a retained lock after failure). The gate and follow-up cleanup regressions passed the focused run (16 tests across readiness, failover, Order baseline and update). Task 2’s three-arm script ran successfully, including the wrong-cutoff negative control and the strict standalone typecheck. The rejected prototype remains local and is not an implementation stage for this plan.
+
 ### Task 1: Legacy startup intake gate
 
 **Files:** `tests/order-recovery-readiness.test.ts`, `packages/daemon/src/{daemon,index,server}.ts`.
 
 **Interfaces:** `DaemonOptions.recoveringOrders?: boolean`, `Daemon.orderRecovery: "recovering" | "complete"`, `Daemon.finishOrderRecovery(): void`. `/api/health` adds `orderRecovery`, and HTTP 503 / WS `not_ready` is retryable by the caller.
 
-- [ ] **Write tests:** Pause `Supervisor.restore` with a controlled promise, get the actual port from the listener log, use HTTP and registered WS, and expect immediate refusal, zero Orders and no rejected caller principal. Release real startup, submit same keys and verify one exact result per entry. Verify fresh versus existing keyed WS requests while draining. Separately inject `Daemon.recover` failure after a WS registers, verify socket closes and restart on the same Home and port.
-- [ ] **RED:** `npx vitest run tests/order-recovery-readiness.test.ts`; expect `not_ready` missing and failed recovery leaves the existing listener or lock.
-- [ ] **Implement:** Run with the guard closed from construction, check `createOrder` before principal resolution, open after `recover()` returns. Share stop sequence for failed recovery, attempt all teardown steps, preserve original error. Do not gate delivery or change existing backfills.
-- [ ] **GREEN:** `npx vitest run tests/order-recovery-readiness.test.ts tests/update.test.ts tests/order-authority-baseline.test.ts`; expect zero failures.
-- [ ] **Commit** guard, tests and reviewed design after reviewing the diff.
+- [x] **Write tests:** Pause `Supervisor.restore` with a controlled promise, get the actual port from the listener log, use HTTP and registered WS, and expect immediate refusal, zero Orders and no rejected caller principal. Release real startup, submit same keys and verify one Order per entry. Verify fresh versus existing keyed WS requests while draining. Separately inject `Daemon.recover` failure with an open socket, verify it closes and restart on the same Home and port.
+- [x] **RED:** `npx vitest run tests/order-recovery-readiness.test.ts`; expect `not_ready` missing and failed recovery leaves the existing listener or lock.
+- [x] **Implement:** Run with the guard closed from construction, check `createOrder` before principal resolution, open after `recover()` returns. Share stop sequence for failed recovery, attempt all teardown steps, preserve original error. Do not gate delivery or change existing backfills.
+- [x] **GREEN:** `npx vitest run tests/order-recovery-readiness.test.ts tests/update.test.ts tests/order-authority-baseline.test.ts`; expect zero failures.
+- [x] **Commit** guard, tests and reviewed design after reviewing the diff.
 
 ### Task 2: Scratch high-fan-out algorithm
 
@@ -44,12 +46,12 @@
 
 **Interfaces:** `node scripts/perf-task-fanout.ts` emits three, nine-sample comparisons and asserts semantic parity; `--check-only` skips timed measurements.
 
-- [ ] Write deterministic fixture checks first: 200 parents; four tied high-fan-out parents; boundary at ranks 9,999/10,000/10,001; adjacent/newer/older updates, latest/earlier turns, unclear versus answered clarifications, terminal parent with open work. Compare the exact boundary key and status to the real Store selector and reducer. A deliberately wrong boundary should fail the same check.
-- [ ] Implement the scratch-only candidate with range seeks for adjacent keys and inclusive selected eligible-open lookup; update the cutoff and row changes in one transaction. Benchmark legacy, complete sort index and incremental boundary serially. Record elapsed, bytes/RSS measurement scope and representative mutation cost; no CI wall-clock assertions.
-- [ ] **Verify:** script exits 0 with verified fixture dimensions and matching statuses for all arms. **Commit** the experiment and plan after reviewing the diff.
+- [x] Write deterministic fixture checks: 200 parents; four tied high-fan-out parents; boundary at ranks 9,999/10,000/10,001; adjacent/newer/older updates, latest/earlier turns, unclear versus answered clarifications, terminal parent with open work. Compare the exact boundary key and status to the real Store selector and reducer. A deliberately wrong boundary must fail the same check.
+- [x] Implement the scratch-only candidate with range seeks for adjacent keys and inclusive selected eligible-open lookup; update the cutoff and row changes in one transaction. Benchmark legacy, complete sort index and incremental boundary serially. Record elapsed, RSS measurement scope and representative mutation cost; no CI wall-clock assertions.
+- [x] **Verify:** script exits 0 with verified fixture dimensions and matching statuses for all arms. **Commit** the experiment and plan after reviewing the diff.
 
 ### Task 3: Final review, verification and handoff
 
-- [ ] Request fresh read-only branch review. Fix any blocking finding and reverify.
-- [ ] Run typechecks, full suite, offline routing and isolated release smoke where available. Report failures and skips explicitly.
-- [ ] Update the existing roadmap and bounded Round 70 handoff (no fixed HEAD), fast-forward `main` and perform the user-authorized ordinary push after verification. Verify actual GitHub ref. Return numbered ledger recommendations in chat only; do not read or edit that ledger.
+- [x] Request fresh read-only branch review. The important findings reproduced before fixing: a second metadata write failure must not strand timers/SQLite, and a second `stop()` call must not release a replacement daemon's lock. The final failure fixture observes Supervisor shutdown, a failed cleanup write, open socket closure and reuse of the same port. The low-priority `--check-only` write-sampling nit is deferred; its read timing loop is skipped and it emits no write timings.
+- [x] Run typechecks, full suite, offline routing and isolated release smoke where available. Final serial suite: 265 files, 1,588 passed, 2 skipped; offline routing: 67/67. Cached offline package smoke ran the installed-runtime probes. See the Round 70 handoff for warnings and boundaries.
+- [x] Update the existing roadmap and bounded Round 70 handoff (no fixed HEAD). Integrate only the verified branch, by fast-forward and the user-authorized ordinary push; check the actual GitHub ref independently of the handoff. Ledger recommendations are advisory only; do not read or edit the external ledger.
