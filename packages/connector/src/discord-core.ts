@@ -8,7 +8,7 @@
 import { createHash } from "node:crypto";
 import type { ConnectorContext, ConnectorMain, ConnectorOptions } from "@cafe/connector/sdk";
 import { defineConnector } from "@cafe/connector/sdk";
-import type { ThreadEnvelope } from "@cafe/protocol";
+import type { OutboxItem } from "./state.ts";
 
 export const DISCORD_MAX_CHARS = 2000;
 
@@ -210,29 +210,69 @@ async function orderAttachments(ctx: ConnectorContext, platform: DiscordPlatform
   return { text: m.text, ...(attachments.length ? { attachments } : {}) };
 }
 
-/** Follow the Order's Thread over SSE and send each final reply back to Discord. */
-export async function followAndSend(ctx: ConnectorContext, platform: DiscordPlatform, item: { eventId: string; channel: string; threadId?: string; orderId?: string }): Promise<void> {
+/** Follow the exact Order's visible replay, then send its final replies to Discord. */
+export async function followAndSend(ctx: ConnectorContext, platform: DiscordPlatform, item: Pick<OutboxItem, "eventId" | "channel" | "threadId" | "orderId">, signal?: AbortSignal): Promise<void> {
   if (!item.threadId || !item.orderId) throw new Error(`event ${item.eventId} has no Thread/Order to follow`);
   const finals: string[] = [];
-  for await (const env of ctx.cafe.streamThread(item.threadId, { orderId: item.orderId })) {
-    const e = env as ThreadEnvelope;
-    if (e.orderId !== item.orderId) continue;
+  let opened = false;
+  let closed = false;
+  for await (const e of ctx.cafe.streamThread(item.threadId, { orderId: item.orderId, signal })) {
+    if (e.threadId !== item.threadId || e.orderId !== item.orderId) continue;
+    if (e.event.type === "order.created" || e.event.type === "order.replaced") opened = true;
     if (e.event.type === "order.replied" && e.event.final) finals.push(e.event.text);
-    if (e.event.type === "order.closed") break;
+    if (e.event.type === "order.closed") {
+      closed = true;
+      break;
+    }
   }
-  if (!finals.length) {
-    ctx.error(`order ${item.orderId} closed without a final reply`);
-  }
+  if (!opened || !closed) throw new Error(`incomplete result stream for Order ${item.orderId}`);
+  if (!finals.length) ctx.error(`order ${item.orderId} closed without a final reply`);
   let chunkIndex = 0;
   for (const text of finals) {
     for (const chunk of chunkText(text)) {
+      signal?.throwIfAborted();
       await platform.send(item.channel, chunk, { nonce: chunkNonce(item.eventId, chunkIndex++) });
     }
   }
   ctx.outbox.markDelivered(item.eventId);
 }
 
-async function sendAndFollow(ctx: ConnectorContext, platform: DiscordPlatform, m: PlatformMessage, fresh?: string): Promise<void> {
+const activeByContext = new WeakMap<ConnectorContext, Map<string, Promise<void>>>();
+
+function oncePerEvent(ctx: ConnectorContext, eventId: string, task: () => Promise<void>): Promise<void> {
+  let active = activeByContext.get(ctx);
+  if (!active) activeByContext.set(ctx, active = new Map());
+  const current = active.get(eventId);
+  if (current) return current;
+  const run = Promise.resolve().then(task).finally(() => active.delete(eventId));
+  active.set(eventId, run);
+  return run;
+}
+
+function noteFailure(ctx: ConnectorContext, eventId: string, error: unknown): void {
+  const message = error instanceof Error ? error.message : String(error);
+  ctx.error(`event ${eventId}: ${message}`);
+  try {
+    const item = ctx.outbox.get(eventId);
+    if (item?.threadId && item.orderId) ctx.outbox.markDeliveryPending(eventId, message);
+    else ctx.outbox.markFailed(eventId, message);
+  } catch (writeError) {
+    ctx.error(`event ${eventId}: could not persist failure: ${String(writeError)}`);
+  }
+}
+
+async function followStored(ctx: ConnectorContext, platform: DiscordPlatform, item: OutboxItem, signal?: AbortSignal): Promise<void> {
+  if (item.delivered || signal?.aborted) return;
+  const cfg = readConfig(ctx.config);
+  if (!allows(cfg.allowChannels, item.channel) || !allows(cfg.allowUsers, item.user)) {
+    noteFailure(ctx, item.eventId, "stored destination no longer allowed");
+    return;
+  }
+  try { await followAndSend(ctx, platform, item, signal); }
+  catch (error) { if (!signal?.aborted) noteFailure(ctx, item.eventId, error); }
+}
+
+async function sendAndFollow(ctx: ConnectorContext, platform: DiscordPlatform, m: PlatformMessage, fresh: string | undefined, signal?: AbortSignal): Promise<void> {
   try {
     const known = fresh === undefined ? await currentThread(ctx, m.channelId) : undefined;
     const { text, attachments } = await orderAttachments(ctx, platform, fresh === undefined ? m : { ...m, text: fresh });
@@ -245,51 +285,59 @@ async function sendAndFollow(ctx: ConnectorContext, platform: DiscordPlatform, m
       as: ctx.name,
       ...(attachments ? { attachments } : {}),
     });
+    if (typeof created.threadId !== "string" || !created.threadId || typeof created.orderId !== "string" || !created.orderId) {
+      throw new Error("daemon response did not identify the Order");
+    }
+    const item = ctx.outbox.markSent(m.eventId, created.threadId, created.orderId);
+    if (!item) throw new Error("missing outbox reservation for the accepted Order");
     ctx.threads.set(m.channelId, created.threadId);
-    ctx.outbox.markSent(m.eventId, created.threadId, created.orderId);
     ctx.seen.add(m.eventId);
-    await followAndSend(ctx, platform, { eventId: m.eventId, channel: m.channelId, threadId: created.threadId, orderId: created.orderId });
+    await followStored(ctx, platform, item, signal);
   } catch (err) {
-    ctx.outbox.markFailed(m.eventId, err instanceof Error ? err.message : String(err));
-    ctx.error(`event ${m.eventId}: ${err instanceof Error ? err.message : String(err)}`);
+    noteFailure(ctx, m.eventId, err);
   }
 }
 
 /** Handle one Discord message: filter, dedupe, send the Order, follow and reply. */
-export async function handleMessage(ctx: ConnectorContext, platform: DiscordPlatform, m: PlatformMessage): Promise<void> {
-  const cfg = readConfig(ctx.config);
-  const why = filterReason(m, cfg);
+export async function handleMessage(ctx: ConnectorContext, platform: DiscordPlatform, m: PlatformMessage, signal?: AbortSignal): Promise<void> {
+  const why = filterReason(m, readConfig(ctx.config));
   if (why) {
     ctx.log(`skip ${m.eventId}: ${why}`);
     return;
   }
-  if (ctx.seen.has(m.eventId)) {
-    ctx.log(`skip ${m.eventId}: already handled`);
-    return;
-  }
-  const existing = ctx.outbox.get(m.eventId);
-  if (existing?.status === "sent") {
-    ctx.seen.add(m.eventId);
-    if (!existing.delivered) await followAndSend(ctx, platform, existing).catch((err) => ctx.error(`event ${m.eventId}: ${(err as Error).message}`));
-    return;
-  }
-  const fresh = newCommand(m.text);
-  if (fresh !== undefined) ctx.threads.delete(m.channelId);
-  if (fresh === "" && !m.attachments?.length) {
-    // A bare `/new` is not a question: confirm and wait for the next message.
-    ctx.seen.add(m.eventId);
-    await platform.send(m.channelId, NEW_CONVERSATION_REPLY, { nonce: chunkNonce(m.eventId, 0) }).catch((err) => ctx.error(`event ${m.eventId}: ${(err as Error).message}`));
-    return;
-  }
-  const item = ctx.outbox.add({ eventId: m.eventId, channel: m.channelId, user: m.userId, text: m.text, status: "pending" });
-  await sendAndFollow(ctx, platform, m, fresh);
-  void item;
+  return oncePerEvent(ctx, m.eventId, async () => {
+    if (signal?.aborted) return;
+    const existing = ctx.outbox.get(m.eventId);
+    if (existing) {
+      if (existing.threadId && existing.orderId) await followStored(ctx, platform, existing, signal);
+      else ctx.log(`skip ${m.eventId}: waiting for the original Order outcome`);
+      return;
+    }
+    if (ctx.seen.has(m.eventId)) {
+      ctx.log(`skip ${m.eventId}: already handled`);
+      return;
+    }
+    const fresh = newCommand(m.text);
+    if (fresh !== undefined) ctx.threads.delete(m.channelId);
+    if (fresh === "" && !m.attachments?.length) {
+      ctx.seen.add(m.eventId);
+      await platform.send(m.channelId, NEW_CONVERSATION_REPLY, { nonce: chunkNonce(m.eventId, 0) }).catch((err) => ctx.error(`event ${m.eventId}: ${(err as Error).message}`));
+      return;
+    }
+    ctx.outbox.add({ eventId: m.eventId, channel: m.channelId, user: m.userId, text: m.text, status: "pending" });
+    await sendAndFollow(ctx, platform, m, fresh, signal);
+  });
 }
 
-/** Recover unfinished work after a restart; the platform event id keeps a retry idempotent. */
-export async function recover(ctx: ConnectorContext, platform: DiscordPlatform): Promise<void> {
-  for (const item of ctx.outbox.undelivered()) {
-    await followAndSend(ctx, platform, item).catch((err) => ctx.error(`event ${item.eventId}: ${(err as Error).message}`));
+/** Recover only Orders whose exact IDs are already known, including old retryable failed rows. */
+export async function recover(ctx: ConnectorContext, platform: DiscordPlatform, signal?: AbortSignal): Promise<void> {
+  const items = [...ctx.outbox.undelivered(), ...ctx.outbox.pending().filter((item) => !!item.threadId && !!item.orderId)];
+  for (const { eventId } of items) {
+    if (signal?.aborted) return;
+    await oncePerEvent(ctx, eventId, async () => {
+      const current = ctx.outbox.get(eventId);
+      if (current) await followStored(ctx, platform, current, signal);
+    });
   }
 }
 
@@ -302,11 +350,13 @@ export function createDiscordConnector(opts: DiscordConnectorOptions = {}): Conn
   let platform: DiscordPlatform | undefined;
   let gatewayState: "connecting" | "connected" | "disconnected" = "connecting";
   let stopRequested = false;
+  const lifetime = new AbortController();
   /** Set once the connector is holding the process open; `stop()` uses it to end `run()` cleanly. */
   let releaseHold: (() => void) | undefined;
 
   const shutdown = () => {
     stopRequested = true;
+    lifetime.abort();
     void platform?.close();
     releaseHold?.();
   };
@@ -316,12 +366,11 @@ export function createDiscordConnector(opts: DiscordConnectorOptions = {}): Conn
       throw new Error("config.token is not set (run `cafe connector config discord token <bot token>`)");
     }
     platform = opts.platform ? await opts.platform() : await (await import("./discordjs.ts")).createDiscordJsPlatform(ctx);
-    await recover(ctx, platform);
     // `connect()` resolves only when the connection ends. `onReady` fires once the gateway is up.
     const ready = new Promise<void>((resolve, reject) => {
       void platform!
         .connect(
-          (m) => (stopRequested ? Promise.resolve() : handleMessage(ctx, platform!, m)),
+          (m) => (stopRequested ? Promise.resolve() : handleMessage(ctx, platform!, m, lifetime.signal)),
           (err) => ctx.error(err.message),
           () => {
             gatewayState = "connected";
@@ -346,14 +395,21 @@ export function createDiscordConnector(opts: DiscordConnectorOptions = {}): Conn
       throw err;
     }
     ctx.log(`connected as ${ctx.address}`);
+    void recover(ctx, platform, lifetime.signal).catch((error) => ctx.error(`could not recover Discord replies: ${String(error)}`));
     // Hold the process open until a stop signal (or `main.stop()`); the gateway runs in the background.
-    await new Promise<void>((resolve) => {
-      releaseHold = resolve;
-      const stop = () => shutdown();
-      if (stopRequested) return stop();
-      process.once("SIGTERM", stop);
-      process.once("SIGINT", stop);
-    });
+    const stop = () => shutdown();
+    try {
+      await new Promise<void>((resolve) => {
+        releaseHold = resolve;
+        if (stopRequested) return stop();
+        process.once("SIGTERM", stop);
+        process.once("SIGINT", stop);
+      });
+    } finally {
+      process.off("SIGTERM", stop);
+      process.off("SIGINT", stop);
+      releaseHold = undefined;
+    }
   }, {
     ...opts,
     connectionState: () => gatewayState === "connected" && platform?.isReady?.() === false ? "disconnected" : gatewayState,

@@ -1,9 +1,13 @@
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { createDiscordConnector, chunkText, filterReason, readConfig, useReason, type DiscordPlatform, type PlatformMessage } from "../packages/connector/src/discord-core.ts";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createDiscordConnector, chunkText, filterReason, followAndSend, readConfig, useReason, type DiscordPlatform, type PlatformMessage } from "../packages/connector/src/discord-core.ts";
+import { createConnectorContext } from "../packages/connector/src/sdk.ts";
+import { Outbox } from "../packages/connector/src/state.ts";
 import { createDiscordJsPlatform, downloadDiscordAttachment } from "../packages/connector/src/discordjs.ts";
 import { barista, identity, startDaemon, waitFor } from "./helpers.ts";
 
@@ -62,7 +66,8 @@ describe("discord.js adapter", () => {
       Partials: { Channel: 1 },
     };
 
-    const platform = await createDiscordJsPlatform({ config: { token: "x" } } as any, { loadDiscordJs: () => fakeModule });
+    const config = { token: "x", allowDMs: true };
+    const platform = await createDiscordJsPlatform({ config } as any, { loadDiscordJs: () => fakeModule });
     const connected = platform.connect(async () => {}, () => {});
     // Deliver a message so the adapter remembers the channel, as it does in production.
     listeners.get("messageCreate")?.({
@@ -78,6 +83,9 @@ describe("discord.js adapter", () => {
     expect(calls).toHaveLength(1);
     expect(calls[0]).toHaveLength(1);
     expect(calls[0][0]).toEqual({ content: "hello", nonce: "abc123", enforceNonce: true });
+    config.allowDMs = false;
+    await expect(platform.send("c1", "never send this")).rejects.toThrow(/current scope/);
+    expect(calls).toHaveLength(1);
 
     await platform.close();
     await connected.catch(() => {});
@@ -261,6 +269,89 @@ describe("discord attachments end to end (fake platform)", () => {
     await runP.catch(() => {});
   }, 20_000);
 
+  it.each(["sent", "failed"] as const)("resumes the original known Order after a Discord send failure and cold adapter restart (%s)", async (savedStatus) => {
+    const d = await daemonWithBarista();
+    const stateDir = tempDir("cafe-discord-known-");
+    const { writeFileSync } = await import("node:fs");
+    writeFileSync(join(stateDir, "config.json"), JSON.stringify({ token: "x", allowGuilds: ["g1"], allowChannels: ["c1"], allowUsers: ["u1"] }));
+    const env = { CAFE_DAEMON: d.addr, CAFE_TOKEN: "t0k", CAFE_CONNECTOR_KEY: d.connectorKey, CAFE_CONNECTOR_STATE: stateDir,
+      CAFE_CONNECTOR_NAME: "discord", CAFE_CONNECTOR_CONFIG: join(stateDir, "config.json") };
+    const create = vi.spyOn(d.daemon, "createOrder");
+    const fake = fakePlatform();
+    const nonces: Array<string | undefined> = [];
+    fake.platform.send = async (_channel, _text, opts) => {
+      nonces.push(opts?.nonce);
+      throw new Error("fixture: outgoing send failed");
+    };
+    const signalListeners = [process.listenerCount("SIGTERM"), process.listenerCount("SIGINT")];
+    const main = createDiscordConnector({ platform: async () => fake.platform, env, heartbeatMs: 0, output: () => {} });
+    const first = main.run();
+    try {
+      await fake.ready;
+      await fake.push(baseMsg({ eventId: "known-order" }));
+    } finally {
+      main.stop();
+      await first;
+    }
+    expect([process.listenerCount("SIGTERM"), process.listenerCount("SIGINT")]).toEqual(signalListeners);
+    const known = new Outbox(stateDir).get("known-order");
+    expect(known).toMatchObject({ status: "sent", threadId: expect.any(String), orderId: expect.any(String), error: expect.stringContaining("outgoing send failed") });
+    expect(known?.delivered).not.toBe(true);
+    expect(nonces).toHaveLength(1);
+    const beforeRestart = new Outbox(stateDir);
+    if (savedStatus === "failed") beforeRestart.markFailed("known-order", "persisted by the previous version");
+    beforeRestart.add({ eventId: "ambiguous", channel: "c1", user: "u1", text: "/new would resubmit", status: "pending" });
+
+    const sends: Array<{ content: string; nonce?: string; enforceNonce?: boolean }> = [];
+    let unblock!: () => void;
+    const held = new Promise<void>((resolve) => { unblock = resolve; });
+    const channels: string[] = [];
+    const listeners = new Map<string, (...args: any[]) => void>();
+    class ColdClient {
+      loggedIn = false;
+      user = { id: "bot" };
+      on(event: string, listener: (...args: any[]) => void) { listeners.set(event, listener); }
+      isReady() { return this.loggedIn; }
+      async login() { this.loggedIn = true; listeners.get("ready")?.(); }
+      async destroy() { this.loggedIn = false; }
+      channels = { fetch: async (id: string) => {
+        expect(this.loggedIn).toBe(true);
+        channels.push(id);
+        return { guildId: "g1", send: async (options: typeof sends[number]) => {
+          sends.push(options);
+          if (options.nonce === nonces[0]) await held;
+        } };
+      } };
+    }
+    const mod = { Client: ColdClient, GatewayIntentBits: {}, Partials: {} };
+    const cold = createDiscordConnector({ env, heartbeatMs: 0, output: () => {}, platform: () =>
+      createDiscordJsPlatform(createConnectorContext({ env, output: () => {} }), { loadDiscordJs: () => mod }) });
+    const retry = cold.run();
+    try {
+      await waitFor(() => sends.length > 0, 5000);
+      expect(channels).toEqual(["c1"]); // No gateway traffic has seeded the cache yet.
+      const channel = { guildId: "g1", send: async (options: typeof sends[number]) => { sends.push(options); } };
+      for (const [id, content] of [["known-order", "replayed"], ["ambiguous", "/new would resubmit"], ["unrelated", "other message"]]) {
+        listeners.get("messageCreate")?.({ id, content, guildId: "g1", channelId: "c1", author: { id: "u1" },
+          channel, mentions: { users: { has: () => true } } });
+      }
+      await waitFor(() => sends.some((s) => s.content === "answered: other message"), 5000);
+      expect(sends.filter((s) => s.nonce === nonces[0])).toEqual([{
+        content: "answered: how do I deploy?", nonce: nonces[0], enforceNonce: true,
+      }]);
+      expect(create).toHaveBeenCalledTimes(2); // Original POST and unrelated control, no retry POST.
+      expect(new Outbox(stateDir).get("ambiguous")).toMatchObject({ status: "pending" });
+      unblock();
+      await waitFor(() => new Outbox(stateDir).get("known-order")?.delivered === true, 5000);
+      expect(new Outbox(stateDir).get("known-order")).toMatchObject({ threadId: known!.threadId, orderId: known!.orderId, delivered: true });
+    } finally {
+      unblock();
+      cold.stop();
+      await retry;
+      create.mockRestore();
+    }
+  }, 20_000);
+
   it("keeps a stable outbound nonce per reply chunk so a resend cannot double-post", async () => {
     const d = await daemonWithBarista();
     const stateDir = tempDir("cafe-discord-nonce-");
@@ -328,6 +419,39 @@ function fakePlatform() {
   };
   return { platform, sent, ready, push: (m: PlatformMessage) => deliver(m) };
 }
+
+it("does not publish a sent Outbox row in memory if persistence fails", () => {
+  const stateDir = tempDir("cafe-discord-outbox-write-");
+  const outbox = new Outbox(stateDir);
+  outbox.add({ eventId: "known", channel: "c1", user: "u1", text: "ask", status: "pending" });
+  const path = join(stateDir, "outbox.json");
+  renameSync(path, `${path}.preserved`);
+  mkdirSync(path);
+  expect(() => outbox.markSent("known", "thread", "order")).toThrow();
+  expect(outbox.get("known")).toMatchObject({ status: "pending" });
+  expect(outbox.get("known")?.orderId).toBeUndefined();
+});
+
+it.each(["early EOF", "close without creation"])("does not confirm Discord delivery on %s", async (scenario) => {
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    const event = scenario === "early EOF" ? { type: "order.replied", final: true, text: "incomplete stream" } : { type: "order.closed" };
+    res.end(`data: ${JSON.stringify({ threadId: "thread", orderId: "order", event })}\n\n`);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const port = (server.address() as { port: number }).port;
+  const ctx = createConnectorContext({ env: { CAFE_DAEMON: `127.0.0.1:${port}`, CAFE_CONNECTOR_STATE: tempDir("cafe-discord-eof-") } });
+  const item = ctx.outbox.add({ eventId: "known", channel: "c1", user: "u1", text: "ask", status: "sent", threadId: "thread", orderId: "order" });
+  const platform = fakePlatform();
+  try {
+    await expect(followAndSend(ctx, platform.platform, item)).rejects.toThrow(/incomplete/);
+    expect(platform.sent).toEqual([]);
+    expect(new Outbox(ctx.stateDir).get(item.eventId)?.delivered).not.toBe(true);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
 
 async function daemonWithBarista() {
   const d = await startDaemon("discord");
