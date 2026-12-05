@@ -497,6 +497,7 @@ export function startServer(daemon: Daemon, opts: { port: number; bind?: string;
         res.setHeader("connection", "close");
         return send(res, 413, { error: e.code, message: e.message });
       }
+      if (e.code === "not_ready") return send(res, 503, { error: e.code, message: e.message });
       send(res, e.code === "not_found" ? 404 : e.code === "host_online" || e.code === "conflict" || e.code === "idempotency_conflict" ? 409 : e.code === "caller_identity_required" ? 401 : e.code === "tls_required" || e.code === "operator_required" ? 403 : 400, { error: e.code ?? "error", message: e.message });
     }
   };
@@ -642,7 +643,7 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     const root = daemon.isRoot
       ? {}
       : { root: daemon.config.root, rootOnline: daemon.rootOnline, rootConnected: daemon.rootConnected, rootLastSeenAt: daemon.rootLastSeen };
-    return send(res, 200, { ok: true, host: daemon.host, hostId: daemon.hostId, rootHostId: daemon.rootHostId, homeId: homeId(daemon.store.home), startedAt: daemon.startedAt, tls: daemon.tlsStatus(), isRoot: daemon.isRoot, pid: process.pid, version: daemon.version, features: [...daemon.features()], ...(daemon.isRoot ? {} : { rootFeatures: daemon.rootFeatureList() }), draining: daemon.isDraining, finalReplyAtBackfilled: daemon.finalReplyAtBackfilled, finalReportBackfilled: daemon.finalReportBackfilled, recoveredOpenOrders: daemon.recoveredOpenOrders, recoverySkippedMirrors: daemon.recoverySkippedMirrors, ...root, ...daemon.routerStatus(), metrics: daemon.metrics() });
+    return send(res, 200, { ok: true, host: daemon.host, hostId: daemon.hostId, rootHostId: daemon.rootHostId, homeId: homeId(daemon.store.home), startedAt: daemon.startedAt, tls: daemon.tlsStatus(), isRoot: daemon.isRoot, pid: process.pid, version: daemon.version, features: [...daemon.features()], ...(daemon.isRoot ? {} : { rootFeatures: daemon.rootFeatureList() }), draining: daemon.isDraining, orderRecovery: daemon.orderRecovery, finalReplyAtBackfilled: daemon.finalReplyAtBackfilled, finalReportBackfilled: daemon.finalReportBackfilled, recoveredOpenOrders: daemon.recoveredOpenOrders, recoverySkippedMirrors: daemon.recoverySkippedMirrors, ...root, ...daemon.routerStatus(), metrics: daemon.metrics() });
   }
   if (m === "GET" && path === "/api/router/models") {
     return send(res, 200, { models: await routerModels(url.searchParams.get("search") ?? undefined) });

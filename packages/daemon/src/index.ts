@@ -113,7 +113,7 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
   const daemon = new Daemon({
     config, home, router: opts.router, routerFactory: opts.routerFactory, timing: opts.timing, log, version: opts.version,
     assignmentRelayFixture: opts.assignmentRelayFixture, rosterAckFixture: opts.rosterAckFixture,
-    testTeamRosterAckFeature: opts.testTeamRosterAckFeature,
+    testTeamRosterAckFeature: opts.testTeamRosterAckFeature, recoveringOrders: true,
   });
   daemon.setSupervisorBooting(!opts.noSupervisor);
   // Load the router in the background: loading pi's model runtime has taken tens of seconds, and the
@@ -333,15 +333,32 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
       daemon.setSupervisorBooting(false);
     }
   }
-  daemon.recover();
+  let stopAdvert: (() => void) | undefined;
+  let searching: ReturnType<typeof setTimeout> | undefined;
+  let stopped = false;
+  async function stop(): Promise<void> {
+    stopped = true;
+    clearTimeout(searching);
+    const errors: unknown[] = [];
+    // Keep the daemon available while the Supervisor shuts down; still release the listener and
+    // lock if any earlier step fails. The same path serves normal stop and failed Order recovery.
+    for (const cleanup of [stopAdvert, () => daemon.supervisor?.shutdown(), () => daemon.stop(), () => server.close(), () => logFile?.close(), release]) {
+      try { await cleanup?.(); } catch (error) { errors.push(error); }
+    }
+    if (errors.length) throw errors[0];
+  }
+  try {
+    daemon.recover();
+    daemon.finishOrderRecovery();
+  } catch (error) {
+    try { await stop(); } catch { /* preserve the original recovery failure */ }
+    throw error;
+  }
   daemon.backfillSearchIndex();
   daemon.backfillThreadParticipants();
   daemon.connectRoot();
   void daemon.announceRoot();
   const discovery = config.discovery && process.env.CAFE_DISCOVERY !== "0";
-  let stopAdvert: (() => void) | undefined;
-  let searching: ReturnType<typeof setTimeout> | undefined;
-  let stopped = false;
   if (discovery && config.mode === "root") {
     // Same formatter as every other address: `advertise` may already carry a port (#76).
     stopAdvert = advertiseRoot({ host: config.host, addr: () => advertisedAddress(config) });
@@ -361,18 +378,5 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
     };
     void search();
   }
-  return {
-    daemon,
-    server,
-    async stop() {
-      stopped = true;
-      clearTimeout(searching);
-      stopAdvert?.();
-      await daemon.supervisor?.shutdown();
-      daemon.stop();
-      await server.close();
-      logFile?.close();
-      release();
-    },
-  };
+  return { daemon, server, stop };
 }

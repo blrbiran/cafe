@@ -174,6 +174,8 @@ export interface DaemonOptions {
   rosterAckFixture?: boolean;
   /** Override the timing constants (tests). */
   timing?: Partial<Timing>;
+  /** A managed startup has not yet run the local legacy Order recovery pass. */
+  recoveringOrders?: boolean;
   /** Explicit test-fixture override; production config cannot enable the reserved CAS capability. */
   testTeamRosterAckFeature?: boolean;
   log?: (msg: string) => void;
@@ -547,6 +549,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private stopped = false;
   /** Set by `drain` for a controlled update: new Orders are refused until restart. */
   private draining = false;
+  private recoveringOrders: boolean;
   private rootHost?: string;
   /** cafe release of the Root, from the last handshake. */
   private rootVersion?: string;
@@ -599,6 +602,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   constructor(opts: DaemonOptions) {
     super();
+    this.recoveringOrders = opts.recoveringOrders ?? false;
     this.config = opts.config;
     this.version = opts.version ?? "dev";
     this.assignmentRelayFixture = opts.assignmentRelayFixture === true;
@@ -3713,6 +3717,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     ownerKey?: string,
     caller?: { kind: "human" | "connector"; credential: string },
   ): Promise<CreatedOrder> {
+    if (this.recoveringOrders) throw new RpcError("not_ready", "the daemon is recovering Orders; retry shortly");
     const principal = this.resolveCallerPrincipal(peer, ownerKey, caller);
     if ((ownerKey !== undefined || caller !== undefined) && !principal) {
       throw new RpcError("caller_identity_required", "the supplied caller credential is invalid or is not provisioned on this Host");
@@ -5757,6 +5762,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     while (Date.now() - start < timeoutMs && open().length) await new Promise((r) => setTimeout(r, 200));
     const still = open();
     return { waitedMs: Date.now() - start, openThreads: still.length, retryable: [...new Set(still.map((t) => t.order.threadId))] };
+  }
+
+  /** Tracks only the local legacy pass, not re-delivery readiness or projection catch-up. */
+  get orderRecovery(): "recovering" | "complete" {
+    return this.recoveringOrders ? "recovering" : "complete";
+  }
+
+  finishOrderRecovery(): void {
+    this.recoveringOrders = false;
   }
 
   get isDraining(): boolean {
