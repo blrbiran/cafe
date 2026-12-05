@@ -162,10 +162,16 @@ export class Outbox {
   add(item: Omit<OutboxItem, "at" | "updatedAt"> & Partial<Pick<OutboxItem, "at" | "updatedAt">>): OutboxItem {
     const now = Date.now();
     const record: OutboxItem = { at: now, updatedAt: now, ...item };
-    const at = this.items.findIndex((i) => i.eventId === item.eventId);
+    const previous = this.items;
+    const at = previous.findIndex((i) => i.eventId === item.eventId);
+    this.items = previous.slice();
     if (at >= 0) this.items[at] = record;
     else this.items.push(record);
-    this.save();
+    try { this.save(); }
+    catch (error) {
+      this.items = previous;
+      throw error;
+    }
     return record;
   }
 

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createDiscordConnector, chunkText, filterReason, followAndSend, readConfig, useReason, type DiscordPlatform, type PlatformMessage } from "../packages/connector/src/discord-core.ts";
+import { createDiscordConnector, chunkText, filterReason, followAndSend, readConfig, recover, useReason, type DiscordPlatform, type PlatformMessage } from "../packages/connector/src/discord-core.ts";
 import { createConnectorContext } from "../packages/connector/src/sdk.ts";
 import { Outbox } from "../packages/connector/src/state.ts";
 import { createDiscordJsPlatform, downloadDiscordAttachment } from "../packages/connector/src/discordjs.ts";
@@ -430,6 +430,8 @@ it("does not publish a sent Outbox row in memory if persistence fails", () => {
   expect(() => outbox.markSent("known", "thread", "order")).toThrow();
   expect(outbox.get("known")).toMatchObject({ status: "pending" });
   expect(outbox.get("known")?.orderId).toBeUndefined();
+  expect(() => outbox.add({ eventId: "new", channel: "c1", user: "u1", text: "ask", status: "pending" })).toThrow();
+  expect(outbox.get("new")).toBeUndefined();
 });
 
 it.each(["early EOF", "close without creation"])("does not confirm Discord delivery on %s", async (scenario) => {
@@ -450,6 +452,70 @@ it.each(["early EOF", "close without creation"])("does not confirm Discord deliv
     expect(new Outbox(ctx.stateDir).get(item.eventId)?.delivered).not.toBe(true);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+it("retries a message whose attachment preparation stopped it before the Order POST", async () => {
+  const d = await daemonWithBarista();
+  const stateDir = tempDir("cafe-discord-prep-");
+  const { writeFileSync } = await import("node:fs");
+  writeFileSync(join(stateDir, "config.json"), JSON.stringify({ token: "x", allowChannels: ["c1"], allowUsers: ["u1"], allowAttachments: true }));
+  const fake = fakePlatform();
+  let downloads = 0;
+  fake.platform.download = async () => {
+    if (++downloads === 1) throw new Error("fixture: download failed");
+    return { bytes: Buffer.from("text"), name: "notes.txt", mime: "text/plain" };
+  };
+  const main = createDiscordConnector({ platform: async () => fake.platform, heartbeatMs: 0, output: () => {},
+    env: { CAFE_DAEMON: d.addr, CAFE_TOKEN: "t0k", CAFE_CONNECTOR_KEY: d.connectorKey, CAFE_CONNECTOR_STATE: stateDir, CAFE_CONNECTOR_NAME: "discord", CAFE_CONNECTOR_CONFIG: join(stateDir, "config.json") } });
+  const run = main.run();
+  const attachment = { id: "a1", name: "notes.txt", url: "https://cdn.discordapp.com/notes.txt", size: 4, contentType: "text/plain" };
+  try {
+    await fake.ready;
+    const message = baseMsg({ eventId: "pre-submit", text: "see the file", attachments: [attachment] });
+    await fake.push(message);
+    expect(downloads).toBe(1);
+    expect(new Outbox(stateDir).get("pre-submit")).toBeUndefined();
+    expect(d.daemon.store.listThreads(10)).toHaveLength(0);
+    await fake.push(message);
+    expect(downloads).toBe(2);
+    await waitFor(() => fake.sent.some((s) => s.text === "answered: see the file"), 8000);
+    const created = new Outbox(stateDir).get("pre-submit");
+    expect(created).toMatchObject({ status: "sent", delivered: true });
+    expect(created?.orderId).toBeTruthy();
+    expect(d.daemon.store.listThreads(10)).toHaveLength(1);
+  } finally {
+    main.stop();
+    await run;
+  }
+}, 20_000);
+
+it("recovers later Orders while an earlier Order is still open", async () => {
+  const server = createServer((req, res) => {
+    const thread = /^\/api\/threads\/([^/]+)\/stream/.exec(req.url ?? "")?.[1];
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    if (thread === "first") return; // stays open: recovery must not wait for it
+    res.end([
+      { type: "order.created" }, { type: "order.replied", final: true, text: "second answer" }, { type: "order.closed" },
+    ].map((event) => `data: ${JSON.stringify({ threadId: thread, orderId: "order", event })}\n\n`).join(""));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const port = (server.address() as { port: number }).port;
+  const ctx = createConnectorContext({ env: { CAFE_DAEMON: `127.0.0.1:${port}`, CAFE_CONNECTOR_STATE: tempDir("cafe-discord-open-") } });
+  ctx.outbox.add({ eventId: "e1", channel: "c1", user: "u1", text: "first", status: "sent", threadId: "first", orderId: "order" });
+  ctx.outbox.add({ eventId: "e2", channel: "c1", user: "u1", text: "second", status: "sent", threadId: "second", orderId: "order" });
+  const platform = fakePlatform();
+  const lifetime = new AbortController();
+  const replay = recover(ctx, platform.platform, lifetime.signal);
+  try {
+    await waitFor(() => platform.sent.some((s) => s.text === "second answer"), 5000);
+    expect(ctx.outbox.get("e1")?.delivered).not.toBe(true);
+  } finally {
+    lifetime.abort();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await replay;
   }
 });
 

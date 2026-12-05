@@ -6,6 +6,7 @@
  * is the real implementation, loaded lazily so the SDK itself never depends on discord.js.
  */
 import { createHash } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import type { ConnectorContext, ConnectorMain, ConnectorOptions } from "@cafe/connector/sdk";
 import { defineConnector } from "@cafe/connector/sdk";
 import type { OutboxItem } from "./state.ts";
@@ -255,7 +256,7 @@ function noteFailure(ctx: ConnectorContext, eventId: string, error: unknown): vo
   try {
     const item = ctx.outbox.get(eventId);
     if (item?.threadId && item.orderId) ctx.outbox.markDeliveryPending(eventId, message);
-    else ctx.outbox.markFailed(eventId, message);
+    else if (item) ctx.outbox.markFailed(eventId, message);
   } catch (writeError) {
     ctx.error(`event ${eventId}: could not persist failure: ${String(writeError)}`);
   }
@@ -276,6 +277,10 @@ async function sendAndFollow(ctx: ConnectorContext, platform: DiscordPlatform, m
   try {
     const known = fresh === undefined ? await currentThread(ctx, m.channelId) : undefined;
     const { text, attachments } = await orderAttachments(ctx, platform, fresh === undefined ? m : { ...m, text: fresh });
+    signal?.throwIfAborted();
+    // Preparation cannot submit an Order. Save the reservation only after it succeeds, but before
+    // the POST, so a later failure is treated as ambiguous even after a restart.
+    ctx.outbox.add({ eventId: m.eventId, channel: m.channelId, user: m.userId, text: m.text, status: "pending" });
     const created = await ctx.cafe.sendOrder({
       body: text.trim() ? text : "Please see the attached file.",
       ...(known ? { threadId: known } : {}),
@@ -318,26 +323,47 @@ export async function handleMessage(ctx: ConnectorContext, platform: DiscordPlat
       return;
     }
     const fresh = newCommand(m.text);
-    if (fresh !== undefined) ctx.threads.delete(m.channelId);
     if (fresh === "" && !m.attachments?.length) {
+      ctx.threads.delete(m.channelId);
       ctx.seen.add(m.eventId);
       await platform.send(m.channelId, NEW_CONVERSATION_REPLY, { nonce: chunkNonce(m.eventId, 0) }).catch((err) => ctx.error(`event ${m.eventId}: ${(err as Error).message}`));
       return;
     }
-    ctx.outbox.add({ eventId: m.eventId, channel: m.channelId, user: m.userId, text: m.text, status: "pending" });
     await sendAndFollow(ctx, platform, m, fresh, signal);
   });
 }
 
+// Startup replay must not open one stream per persisted row or wait forever on open Orders.
+const RECOVERY_WORKERS = 4;
+const RECOVERY_WINDOW_MS = 10_000;
+const RECOVERY_RETRY_MS = 15_000;
+
 /** Recover only Orders whose exact IDs are already known, including old retryable failed rows. */
 export async function recover(ctx: ConnectorContext, platform: DiscordPlatform, signal?: AbortSignal): Promise<void> {
-  const items = [...ctx.outbox.undelivered(), ...ctx.outbox.pending().filter((item) => !!item.threadId && !!item.orderId)];
-  for (const { eventId } of items) {
-    if (signal?.aborted) return;
-    await oncePerEvent(ctx, eventId, async () => {
-      const current = ctx.outbox.get(eventId);
-      if (current) await followStored(ctx, platform, current, signal);
-    });
+  let eventIds = [...ctx.outbox.undelivered(), ...ctx.outbox.pending().filter((item) => !!item.threadId && !!item.orderId)]
+    .map(({ eventId }) => eventId);
+  while (!signal?.aborted && eventIds.length) {
+    const deferred: string[] = [];
+    let next = 0;
+    const worker = async () => {
+      while (!signal?.aborted && next < eventIds.length) {
+        const eventId = eventIds[next++]!;
+        if (activeByContext.get(ctx)?.has(eventId)) continue;
+        await oncePerEvent(ctx, eventId, async () => {
+          const current = ctx.outbox.get(eventId);
+          if (!current || current.delivered || signal?.aborted) return;
+          const window = AbortSignal.timeout(RECOVERY_WINDOW_MS);
+          await followStored(ctx, platform, current, signal ? AbortSignal.any([signal, window]) : window);
+          if (window.aborted && !signal?.aborted && !ctx.outbox.get(eventId)?.delivered) deferred.push(eventId);
+        }).catch((error) => ctx.error(`event ${eventId}: ${String(error)}`));
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(RECOVERY_WORKERS, eventIds.length) }, worker));
+    eventIds = deferred;
+    if (eventIds.length && !signal?.aborted) {
+      try { await delay(RECOVERY_RETRY_MS, undefined, { signal, ref: false }); }
+      catch (error) { if (!signal?.aborted) throw error; }
+    }
   }
 }
 
