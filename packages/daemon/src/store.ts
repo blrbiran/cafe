@@ -704,6 +704,29 @@ export class Store {
     }
   }
 
+  /** Fault-only witness at the append boundary already measured by the legacy writer. */
+  confirmAssignmentAppend(file: string, at: number, env: ThreadEnvelope): "unwritten" | "appended" | "unknown" {
+    try {
+      const fd = openSync(file, "r");
+      try {
+        const written = fstatSync(fd).size - at;
+        if (written === 0) return "unwritten";
+        const line = Buffer.from(`${JSON.stringify(env)}\n`);
+        if (written !== line.length && written !== line.length + 1) return "unknown";
+        const observed = Buffer.alloc(written);
+        if (readSync(fd, observed, 0, written, at) !== written) return "unknown";
+        const matches = written === line.length
+          ? observed.equals(line)
+          : observed[0] === 0x0a && observed.subarray(1).equals(line);
+        return matches ? "appended" : "unknown";
+      } finally {
+        closeSync(fd);
+      }
+    } catch {
+      return "unknown";
+    }
+  }
+
   readEvents(file: string): ThreadEnvelope[] {
     if (!existsSync(file)) return [];
     return readFileSync(file, "utf8")
@@ -1239,6 +1262,12 @@ export class Store {
   getThread(threadId: string): ThreadMeta | undefined {
     const row = this.db.prepare("SELECT meta FROM threads WHERE thread_id = ?").get(threadId) as { meta: string } | undefined;
     return row ? (threadMeta(row.meta)) : undefined;
+  }
+
+  /** Check only the stored turn identity, without materializing Thread history summaries in JS. */
+  isCurrentOrder(threadId: string, orderId: string): boolean {
+    return this.db.prepare("SELECT 1 FROM threads WHERE thread_id = ? AND json_extract(meta, '$.orderId') = ?")
+      .get(threadId, orderId) !== undefined;
   }
 
   /** Batch current Order lookups without holding the whole decoded page in memory. */

@@ -264,6 +264,8 @@ interface Tracking {
   creation: OrderAssignmentDelivery["creation"];
   /** Durable, target-specific assignment records, reused for every transport retry. */
   assignments: Map<string, OrderAssignmentDelivery>;
+  /** A damaged/unreadable append cannot authorize a fresh assignment to this target. */
+  uncertainAssignments?: Set<string>;
   /** Anonymous protocol customers own their Orders for the lifetime of their connection. */
   customerPeer?: Peer;
   status: "open" | "done" | "failed" | "cancelled";
@@ -283,6 +285,21 @@ interface Tracking {
   /** Multicast/broadcast: after the first final answer, when to skip silent targets. */
   grace?: ReturnType<typeof setTimeout>;
 }
+
+interface OwnerAssignmentChange {
+  order: Order;
+  creationEventId: string;
+  assignment: OrderAssignmentReference;
+}
+
+type RecordEventOptions = { skipTrack?: boolean; from?: Peer; replaying?: boolean };
+type AssignmentAppendWitness = { state: ReturnType<Store["confirmAssignmentAppend"]> };
+type WrittenEvent = {
+  kind: "appended" | "live-only" | "unlogged";
+  env: ThreadEnvelope;
+  meta: ThreadMeta | undefined;
+  tracking: Tracking | undefined;
+};
 
 /** Metadata keeps only recent reply/decline summaries; the JSONL log has the full history. */
 const MAX_META_REPLIES = 50;
@@ -4772,6 +4789,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private dispatch(t: Tracking, agentId: string): void {
+    if (this.stopped || t.status !== "open" || t.uncertainAssignments?.has(agentId)) return;
     t.targets.set(agentId, "pending");
     if (t.deadlineAt !== undefined && Date.now() >= t.deadlineAt) {
       this.finishOnDeadline(t);
@@ -4781,59 +4799,82 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!rec) return this.targetFailed(t, agentId, "unknown agent");
     const delivery = t.assignments.get(agentId);
     if (delivery) {
-      if (t.order.kind === "order") this.armAck(t, agentId);
       const order = this.store.getOwnerDeliveryData<Order>("assignment", delivery.assignment.assignmentId, t.order.threadId);
       if (!order || assignmentHash(order, agentId, delivery.assignment.targetHostId) !== delivery.assignment.bodyHash) {
         return this.targetFailed(t, agentId, "canonical assignment payload is unavailable");
       }
+      if (t.order.kind === "order") this.armAck(t, agentId);
       this.deliver(order, agentId, delivery);
       return;
     }
-    const order = this.forTarget(t.order, agentId, t.decision?.variants ?? t.order.variants);
     const targetHostId = this.assignmentTargetHostId(rec.host);
     if (!targetHostId) return this.targetFailed(t, agentId, "no authenticated Host binding for assignment target");
-    const assignment: OrderAssignmentReference = {
-      assignmentId: ulid(), targetAgentId: agentId, targetHostId,
-      bodyHash: assignmentHash(order, agentId, targetHostId),
-      relayMode: this.assignmentRelayMode(rec.host),
-      ...(t.deadlineAt ? { deadlineAt: t.deadlineAt } : {}),
-    };
+    const change = this.prepareOwnerAssignment(t, agentId, targetHostId, this.assignmentRelayMode(rec.host));
+    const { assignment, order } = change;
     if (assignment.relayMode === "strict") {
       void this.preflightAssignmentRoute({ threadId: order.threadId, orderId: order.orderId, assignmentId: assignment.assignmentId,
-        agentId, targetHostId, ownerHostId: this.hostId }).then(() => {
-        if (t.status === "open" && t.targets.get(agentId) === "pending" && !t.assignments.has(agentId)) {
-          this.commitAssignment(t, order, agentId, assignment);
+        agentId, targetHostId, ownerHostId: this.hostId }).then(() => this.commitAssignment(t, change)).catch((error: Error) => {
+        if (this.pendingAssignmentTarget(t, agentId) && !t.assignments.has(agentId) && !t.uncertainAssignments?.has(agentId)) {
+          this.targetFailed(t, agentId, error.message);
         }
-      }).catch((error: Error) => {
-        if (t.targets.get(agentId) === "pending") this.targetFailed(t, agentId, error.message);
       });
       return;
     }
-    this.commitAssignment(t, order, agentId, assignment);
+    this.commitAssignment(t, change);
   }
 
-  private commitAssignment(t: Tracking, order: Order, agentId: string, assignment: OrderAssignmentReference): void {
-    if (t.order.kind === "order") this.armAck(t, agentId);
-    this.store.putOwnerDeliveryData("assignment", assignment.assignmentId, t.order.threadId, order);
-    const remember = (assignmentEvent: OrderAssignmentDelivery["assignmentEvent"]): OrderAssignmentDelivery => {
-      const recorded: OrderAssignmentDelivery = {
-        assignment, ownerHostId: this.hostId, orderCreatedEventId: t.creation.eventId,
-        assignmentEventId: assignmentEvent.eventId, creation: t.creation, assignmentEvent,
-      };
-      t.assignments.set(agentId, recorded);
-      return recorded;
-    };
-    let delivery: OrderAssignmentDelivery;
+  private prepareOwnerAssignment(t: Tracking, agentId: string, targetHostId: string, relayMode: OrderAssignmentReference["relayMode"]): OwnerAssignmentChange {
+    const order = this.forTarget(t.order, agentId, t.decision?.variants ?? t.order.variants);
+    return { order, creationEventId: t.creation.eventId, assignment: {
+      assignmentId: ulid(), targetAgentId: agentId, targetHostId,
+      bodyHash: assignmentHash(order, agentId, targetHostId), relayMode,
+      ...(t.deadlineAt ? { deadlineAt: t.deadlineAt } : {}),
+    } };
+  }
+
+  private pendingAssignmentTarget(t: Tracking, agentId: string): boolean {
+    return !this.stopped && this.tracking.get(t.order.orderId) === t && t.status === "open" && t.targets.get(agentId) === "pending";
+  }
+
+  private commitAssignment(t: Tracking, { order, assignment, creationEventId }: OwnerAssignmentChange): void {
+    const agentId = assignment.targetAgentId;
+    if (!this.pendingAssignmentTarget(t, agentId) || t.assignments.has(agentId) || t.uncertainAssignments?.has(agentId)) return;
+    if (t.creation.eventId !== creationEventId || t.order.from.host !== this.host) return;
+    const live = this.metas.get(order.threadId);
+    if ((live && live.orderId !== order.orderId) || !this.store.isCurrentOrder(order.threadId, order.orderId)) return;
+    if (t.deadlineAt !== undefined && Date.now() >= t.deadlineAt) return this.finishOnDeadline(t);
+    const rec = this.registry.get(agentId);
+    if (!rec || this.assignmentTargetHostId(rec.host) !== assignment.targetHostId) {
+      return this.targetFailed(t, agentId, "assignment target changed before commit");
+    }
+    if (assignment.relayMode === "strict" && (assignment.deadlineAt !== t.deadlineAt ||
+        assignmentHash(this.forTarget(t.order, agentId, t.decision?.variants ?? t.order.variants), agentId, assignment.targetHostId) !== assignment.bodyHash)) {
+      return this.targetFailed(t, agentId, "assignment payload or deadline changed during preflight");
+    }
+
+    const env = this.localEnvelope(t.order, { type: "order.assigned", assignment });
+    const witness: AssignmentAppendWitness = { state: "unwritten" };
+    const proof = this.assignmentProof(assignment, t.creation, env);
     try {
-      delivery = remember(this.emitEvent(t.order, { type: "order.assigned", assignment }));
+      this.store.putOwnerDeliveryData("assignment", assignment.assignmentId, order.threadId, order);
+      const written = this.writeRecordedEvent(env, {}, witness);
+      if (written.kind !== "appended") return;
+      t.assignments.set(agentId, proof);
+      this.consumeRecordedEvent(written, {});
     } catch (error) {
-      const meta = this.metas.get(t.order.threadId);
-      const committed = meta && this.store.findLastEvent(meta.file, ({ orderId, event }) =>
-        orderId === t.order.orderId && event.type === "order.assigned" && event.assignment.assignmentId === assignment.assignmentId);
-      if (committed) remember({ ...committed, event: { type: "order.assigned", assignment } });
+      if (witness.state === "appended") {
+        this.rememberEvent(env.eventId);
+        t.assignments.set(agentId, proof);
+      } else if (witness.state === "unknown") {
+        (t.uncertainAssignments ??= new Set()).add(agentId);
+        this.log(`assignment ${assignment.assignmentId} for Order ${order.orderId}: append result unknown; not redispatching`);
+      }
       throw error;
     }
-    this.deliver(order, agentId, delivery);
+    // Publication can synchronously consume an already staged rejection or close the Order.
+    if (!this.pendingAssignmentTarget(t, agentId) || t.assignments.get(agentId) !== proof) return;
+    if (t.order.kind === "order") this.armAck(t, agentId);
+    this.deliver(order, agentId, proof);
   }
 
   /**
@@ -5807,12 +5848,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   // Events: record locally, update metadata, fan out.
   // -------------------------------------------------------------------------
 
-  private emitEvent<E extends ThreadEventBody>(order: Order, event: E, opts: { skipTrack?: boolean; actor?: ThreadEnvelope["actor"] } = {}): ThreadEnvelope & { event: E } {
-    const env: ThreadEnvelope & { event: E } = {
+  private localEnvelope<E extends ThreadEventBody>(order: Order, event: E, actor?: ThreadEnvelope["actor"]): ThreadEnvelope & { event: E } {
+    return {
       eventId: ulid(), threadId: order.threadId, orderId: order.orderId, host: this.host, at: Date.now(), event,
       ...(this.tlsContext?.network ? { eventHostId: this.hostId } : {}),
-      ...(opts.actor ? { actor: opts.actor } : {}),
+      ...(actor ? { actor } : {}),
     };
+  }
+
+  private emitEvent<E extends ThreadEventBody>(order: Order, event: E, opts: { skipTrack?: boolean; actor?: ThreadEnvelope["actor"] } = {}): ThreadEnvelope & { event: E } {
+    const env = this.localEnvelope(order, event, opts.actor);
     this.recordEvent(env, opts);
     return env;
   }
@@ -6235,7 +6280,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     } while (progress);
   }
 
-  recordEvent(env: ThreadEnvelope, opts: { skipTrack?: boolean; from?: Peer; replaying?: boolean } = {}): void {
+  recordEvent(env: ThreadEnvelope, opts: RecordEventOptions = {}): void {
+    const result = this.writeRecordedEvent(env, opts);
+    if ("env" in result) this.consumeRecordedEvent(result, opts);
+  }
+
+  private writeRecordedEvent(env: ThreadEnvelope, opts: RecordEventOptions, witness?: AssignmentAppendWitness): WrittenEvent | { kind: "skipped" | "staged" } {
     if (opts.from?.hostIdentity && !ThreadEnvelope.safeParse(env).success) {
       throw new RpcError("bad_request", "invalid authenticated thread event");
     }
@@ -6244,7 +6294,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         throw new RpcError("bad_identity", "event source differs from the authenticated Host");
       }
     }
-    if (this.stopped || this.seen.has(env.eventId)) return;
+    if (this.stopped || this.seen.has(env.eventId)) return { kind: "skipped" };
     // v4-20: any event a Host emitted is news from it — but a replayed old event is not fresh news,
     // so the time is the earlier of now and the event's own time (throttled, never moves back).
     this.noteHostSeen(env.host, false, Math.min(Date.now(), env.at));
@@ -6256,8 +6306,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (opts.from?.hostIdentity) {
       const missing = this.missingAssignmentEvidence(env);
       if (missing) {
-        if (event.type !== "order.heartbeat") this.store.stagePendingEvent(env, missing);
-        return;
+        if (event.type === "order.heartbeat") return { kind: "skipped" };
+        this.store.stagePendingEvent(env, missing);
+        return { kind: "staged" };
       }
     }
     if (event.type === "order.replied" && event.final && this.hasFinalOverride(env.threadId, env.orderId, event.agentId)) {
@@ -6265,12 +6316,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     const closed = this.closingEvent(env.threadId, env.orderId);
     const authenticatedReplay = !!opts.from?.hostIdentity || opts.replaying === true;
-    if (closed && !allowsEventAfterClose(env, closed, authenticatedReplay)) return;
+    if (closed && !allowsEventAfterClose(env, closed, authenticatedReplay)) return { kind: "skipped" };
     const tracking = this.tracking.get(env.orderId);
     const targetAlreadyFailed = !opts.skipTrack && tracking?.status === "open" && "agentId" in event &&
       typeof event.agentId === "string" && tracking.targets.get(event.agentId) === "failed";
     const disposition = prepareEventDisposition(event, targetAlreadyFailed);
-    if (disposition === "skip") return;
+    if (disposition === "skip") return { kind: "skipped" };
+    let kind: WrittenEvent["kind"] = disposition === "live-only" ? "live-only" : "unlogged";
     const rememberAfterAppend = event.type === "order.created" || event.type === "order.assigned" || event.type === "order.replaced";
     if (!rememberAfterAppend) this.rememberEvent(env.eventId);
 
@@ -6310,7 +6362,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // Heartbeats renew leases and remain visible live. Recovery only needs durable acks.
       if (disposition === "persist") {
         const bytesBefore = replacementAppend?.offset ?? this.store.journalSize(meta.file);
-        const bytesWritten = replacementAppend?.bytes ?? this.appendEvent(meta.file, env);
+        let bytesWritten: number;
+        try {
+          bytesWritten = replacementAppend?.bytes ?? this.appendEvent(meta.file, env);
+          if (witness) witness.state = "appended";
+        } catch (error) {
+          if (witness) witness.state = this.store.confirmAssignmentAppend(meta.file, bytesBefore, env);
+          throw error;
+        }
+        kind = "appended";
         if (rememberAfterAppend) this.rememberEvent(env.eventId);
         try {
           const projected = projectFollowupEvent(this.store, meta, env, bytesBefore, bytesWritten, (agentId) => this.registry.get(agentId)?.address);
@@ -6335,8 +6395,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         this.scheduleMeta(meta);
       }
     }
+    return { kind, env, meta, tracking };
+  }
+
+  private consumeRecordedEvent({ env, meta, tracking }: WrittenEvent, opts: RecordEventOptions): void {
     this.publishRecordedEvent(env, meta, opts);
-    if (tracking && env.event.type === "order.replied") this.acceptAgentFinal(tracking, env);
+    const event = env.event;
+    if (tracking && event.type === "order.replied") this.acceptAgentFinal(tracking, env);
     if (!opts.replaying && (event.type === "order.created" || event.type === "order.replaced" || event.type === "order.assigned" || event.type === "order.delivered" || event.type === "order.replied")) {
       const assignmentId = event.type === "order.assigned" ? event.assignment.assignmentId
         : event.type === "order.delivered" ? event.assignmentId : undefined;

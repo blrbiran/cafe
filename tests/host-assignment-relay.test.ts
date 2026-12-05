@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -145,7 +145,15 @@ describe("canonical Order assignments", () => {
     cleanup.push(() => caller.close());
 
     let delivered = false;
-    vi.spyOn(daemon.daemon as any, "deliver").mockImplementation((...args: any[]) => {
+    let published = false;
+    daemon.daemon.on("thread", ({ event }) => { if (event.type === "order.assigned") published = true; });
+    const internal = daemon.daemon as any;
+    const arm = internal.armAck.bind(internal);
+    vi.spyOn(internal, "armAck").mockImplementation((...args: any[]) => {
+      expect(published).toBe(true);
+      arm(...args);
+    });
+    vi.spyOn(internal, "deliver").mockImplementation((...args: any[]) => {
       const [order, agentId, proof] = args;
       const events = daemon.daemon.thread(order.threadId)!.events;
       const created = events.find((env) => env.orderId === order.orderId && env.event.type === "order.created")!;
@@ -181,32 +189,123 @@ describe("canonical Order assignments", () => {
     expect(delivered).toBe(true);
   });
 
-  it("reuses a journaled assignment if dispatch was interrupted after append", async () => {
+  it.each(["unwritten", "complete", "torn", "no-newline"] as const)("reconciles %s assignment append failures without false dispatch", async (mode) => {
     const daemon = await startDaemon("assignment-retry", { mode: "root" });
     cleanup.push(daemon.stop);
     const worker = await barista(daemon.addr, identity("worker"));
     cleanup.push(() => worker.client.close());
     const caller = await customer(daemon.addr);
     cleanup.push(() => caller.close());
-    const internal = daemon.daemon as unknown as {
-      tracking: Map<string, { order: { threadId: string } }>;
-      dispatch: (tracking: { order: { threadId: string } }, agentId: string) => void;
-    };
-    const append = daemon.daemon.store.appendEvent.bind(daemon.daemon.store);
-    const spy = vi.spyOn(daemon.daemon.store, "appendEvent").mockImplementation((file, event) => {
-      const bytes = append(file, event);
-      if (event.event.type === "order.assigned") throw new Error("interrupted after append");
-      return bytes;
+    const app = daemon.daemon;
+    const internal = app as any;
+    const append = app.store.appendEvent.bind(app.store);
+    const arm = vi.spyOn(internal, "armAck");
+    const deliver = vi.spyOn(internal, "deliver");
+    const published: string[] = [];
+    app.on("thread", (env) => { if (env.event.type === "order.assigned") published.push(env.eventId); });
+    let attempt!: { file: string; env: ThreadEnvelope; before: Buffer; suffix: string };
+    const spy = vi.spyOn(app.store, "appendEvent").mockImplementation((file, env) => {
+      if (env.event.type !== "order.assigned") return append(file, env);
+      const line = JSON.stringify(env);
+      attempt = { file, env, before: readFileSync(file), suffix: mode === "complete" ? `${line}\n` : mode === "torn" ? line.slice(0, -3) : mode === "no-newline" ? line : "" };
+      if (mode === "complete") append(file, env);
+      else if (attempt.suffix) appendFileSync(file, attempt.suffix);
+      throw new Error("assignment append fault");
     });
     try {
-      await expect(caller.ask({ body: "write the parser", to: "worker" })).rejects.toThrow("interrupted after append");
+      await expect(caller.ask({ body: "write the parser", to: "worker" })).rejects.toThrow("assignment append fault");
     } finally {
       spy.mockRestore();
     }
-    const tracking = [...internal.tracking.values()][0]!;
-    internal.dispatch(tracking, worker.rec.agentId);
-    const { events } = daemon.daemon.thread(tracking.order.threadId)!;
-    expect(events.filter(({ event }) => event.type === "order.assigned")).toHaveLength(1);
+    const { file, env, before, suffix } = attempt;
+    if (env.event.type !== "order.assigned") throw new Error("expected the attempted assignment");
+    const id = env.event.assignment.assignmentId;
+    expect(app.store.getOwnerDeliveryData("assignment", id, env.threadId)).toMatchObject({ body: "write the parser" });
+    expect(readFileSync(file)).toEqual(Buffer.concat([before, Buffer.from(suffix)]));
+    expect(arm).not.toHaveBeenCalled();
+    expect(deliver).not.toHaveBeenCalled();
+    expect(published).toEqual([]);
+    if (mode === "complete") {
+      app.recordEvent(env);
+      expect(readFileSync(file)).toEqual(Buffer.concat([before, Buffer.from(suffix)]));
+      expect(published).toEqual([]);
+    }
+    internal.dispatch(internal.tracking.get(env.orderId), worker.rec.agentId);
+    if (mode === "torn" || mode === "no-newline") {
+      expect(arm).not.toHaveBeenCalled();
+      expect(deliver).not.toHaveBeenCalled();
+      expect(readFileSync(file)).toEqual(Buffer.concat([before, Buffer.from(suffix)]));
+    } else {
+      const assignments = app.thread(env.threadId)!.events.filter(({ event }) => event.type === "order.assigned");
+      expect(assignments).toHaveLength(1);
+      expect(deliver).toHaveBeenCalledOnce();
+      expect(deliver.mock.calls[0]?.[2]).toMatchObject({ assignmentEventId: assignments[0]!.eventId });
+      if (mode === "complete") expect(assignments[0]!.eventId).toBe(env.eventId);
+      else expect(assignments[0]!.eventId).not.toBe(env.eventId);
+    }
+  });
+
+  it.each(["unchanged", "rebound", "closed"] as const)("revalidates assignment after preflight (%s)", async (mode) => {
+    const daemon = await startDaemon("assignment-preflight", { mode: "root" });
+    cleanup.push(daemon.stop);
+    const worker = await barista(daemon.addr, identity("worker"));
+    cleanup.push(() => worker.client.close());
+    const caller = await customer(daemon.addr);
+    cleanup.push(() => caller.close());
+    const app = daemon.daemon;
+    const internal = app as any;
+    type Preflight = { ready: true; features: string[] };
+    let release!: (value: Preflight) => void;
+    const preflight = new Promise<Preflight>((resolve) => { release = resolve; });
+    vi.spyOn(internal, "assignmentRelayMode").mockReturnValue("strict");
+    vi.spyOn(internal, "preflightAssignmentRoute").mockReturnValue(preflight);
+    const writePrivate = vi.spyOn(app.store, "putOwnerDeliveryData");
+    const arm = vi.spyOn(internal, "armAck");
+    const deliver = vi.spyOn(internal, "deliver").mockImplementation(() => {});
+    const ref = await caller.ask({ to: "worker", body: "assignment after preflight" });
+    expect(writePrivate).not.toHaveBeenCalled();
+    if (mode === "rebound") vi.spyOn(internal, "assignmentTargetHostId").mockReturnValue("changed-host-identity");
+    if (mode === "closed") await caller.cancel(ref.threadId, ref.orderId);
+    const loadFullMeta = vi.spyOn(app.store, "getThread");
+    release({ ready: true, features: [] });
+    await new Promise<void>((done) => setImmediate(done));
+    if (mode === "unchanged") expect(loadFullMeta.mock.calls).toHaveLength(0);
+    const assigned = app.thread(ref.threadId)!.events.filter(({ event }) => event.type === "order.assigned");
+    expect(assigned).toHaveLength(mode === "unchanged" ? 1 : 0);
+    expect(writePrivate).toHaveBeenCalledTimes(mode === "unchanged" ? 1 : 0);
+    expect(arm).toHaveBeenCalledTimes(mode === "unchanged" ? 1 : 0);
+    expect(deliver).toHaveBeenCalledTimes(mode === "unchanged" ? 1 : 0);
+  });
+
+  it("does not deliver an assignment rejected during its dependent-event replay", async () => {
+    const daemon = await startDaemon("assignment-replay", { mode: "root" });
+    cleanup.push(daemon.stop);
+    const worker = await barista(daemon.addr, identity("worker"));
+    cleanup.push(() => worker.client.close());
+    const caller = await customer(daemon.addr);
+    cleanup.push(() => caller.close());
+    const app = daemon.daemon;
+    const deliver = vi.spyOn(app as any, "deliver");
+    const append = app.store.appendEvent.bind(app.store);
+    vi.spyOn(app.store, "appendEvent").mockImplementation((file, env) => {
+      if (env.event.type === "order.assigned") {
+        const { assignment } = env.event;
+        const origin = new Peer({ send() {}, close() {} });
+        origin.meta.host = env.host;
+        origin.bindHostIdentity({ hostId: assignment.targetHostId, keyFingerprint: "fixture" });
+        app.recordEvent({ ...env, eventId: "recipient-rejected-assignment", eventHostId: assignment.targetHostId, event: {
+          type: "order.dispatch-failed", agentId: assignment.targetAgentId, assignmentId: assignment.assignmentId, reason: "fixture recipient refused the dispatch",
+        } }, { from: origin });
+        expect(app.store.listPendingEvents(env.threadId).map(({ eventId }) => eventId)).toContain("recipient-rejected-assignment");
+      }
+      return append(file, env);
+    });
+    const ref = await caller.ask({ to: "worker", body: "assignment with pending failure" });
+    expect(app.thread(ref.threadId)!.events.map(({ event }) => event.type)).toEqual([
+      "order.created", "order.routed", "order.assigned", "order.dispatch-failed", "order.failed", "order.closed",
+    ]);
+    expect(app.store.listPendingEvents(ref.threadId)).toEqual([]);
+    expect(deliver).not.toHaveBeenCalled();
   });
 
   it("rejects reuse of an assignment ID for a different target payload", () => {
