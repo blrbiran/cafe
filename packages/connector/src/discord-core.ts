@@ -303,6 +303,21 @@ async function sendAndFollow(ctx: ConnectorContext, platform: DiscordPlatform, m
   }
 }
 
+/**
+ * K1b D: a saved row without both IDs may still name a committed Order whose response was lost.
+ * Ask the Daemon (read-only). A Daemon without the adjudication route has no answer, and the row
+ * stays unresolved — never resubmit blindly. A committed answer is adopted and followed, not sent.
+ */
+async function adoptCommittedRequest(ctx: ConnectorContext, platform: DiscordPlatform, m: PlatformMessage, item: OutboxItem, signal?: AbortSignal): Promise<void> {
+  if (item.threadId && item.orderId) return followStored(ctx, platform, item, signal);
+  const found = await ctx.cafe.lookupRequest(m.eventId).catch(() => undefined);
+  if (found?.state === "committed" && found.threadId && found.orderId) {
+    const updated = ctx.outbox.markSent(m.eventId, found.threadId, found.orderId);
+    if (updated) { ctx.threads.set(m.channelId, found.threadId); await followStored(ctx, platform, updated, signal); return; }
+  }
+  ctx.log(`skip ${m.eventId}: waiting for the original Order outcome`);
+}
+
 /** Handle one Discord message: filter, dedupe, send the Order, follow and reply. */
 export async function handleMessage(ctx: ConnectorContext, platform: DiscordPlatform, m: PlatformMessage, signal?: AbortSignal): Promise<void> {
   const why = filterReason(m, readConfig(ctx.config));
@@ -315,7 +330,7 @@ export async function handleMessage(ctx: ConnectorContext, platform: DiscordPlat
     const existing = ctx.outbox.get(m.eventId);
     if (existing) {
       if (existing.threadId && existing.orderId) await followStored(ctx, platform, existing, signal);
-      else ctx.log(`skip ${m.eventId}: waiting for the original Order outcome`);
+      else await adoptCommittedRequest(ctx, platform, m, existing, signal);
       return;
     }
     if (ctx.seen.has(m.eventId)) {
@@ -340,6 +355,11 @@ const RECOVERY_RETRY_MS = 15_000;
 
 /** Recover only Orders whose exact IDs are already known, including old retryable failed rows. */
 export async function recover(ctx: ConnectorContext, platform: DiscordPlatform, signal?: AbortSignal): Promise<void> {
+  // Rows with both IDs are followed; id-less rows are asked about (K1b D) before they are skipped.
+  for (const item of ctx.outbox.pending().filter((row) => !row.threadId || !row.orderId)) {
+    const found = await ctx.cafe.lookupRequest(item.eventId).catch(() => undefined);
+    if (found?.state === "committed" && found.threadId && found.orderId) ctx.outbox.markSent(item.eventId, found.threadId, found.orderId);
+  }
   let eventIds = [...ctx.outbox.undelivered(), ...ctx.outbox.pending().filter((item) => !!item.threadId && !!item.orderId)]
     .map(({ eventId }) => eventId);
   while (!signal?.aborted && eventIds.length) {

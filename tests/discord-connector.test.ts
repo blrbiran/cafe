@@ -536,6 +536,37 @@ async function daemonWithBarista() {
   return Object.assign(d, { connectorKey });
 }
 
+it("adopts a committed Order whose POST response was lost instead of resubmitting (K1b D)", async () => {
+  const d = await startDaemon("discord-adopt", { requestLookupFixture: true });
+  cleanups.push(() => d.stop());
+  const connectorKey = randomBytes(32).toString("hex");
+  const credentialDigest = createHash("sha256").update(connectorKey).digest("hex");
+  const principalId = d.daemon.store.putCallerPrincipal({ kind: "connector", credentialDigest, principalId: "connector:adopt" });
+  const b = await barista(d.addr, identity("adopt-replier", { description: "answers questions" }), async (h) => {
+    await h.ack();
+    await h.reply(`answered: ${h.order.body}`);
+  });
+  cleanups.push(() => b.client.close());
+  // The Order exists (created by the first, response-lost POST) but its Discord row has no IDs.
+  const created = await d.daemon.createOrder({ body: "adopt me", kind: "order", idempotencyKey: "discord-msg-1" },
+    undefined, undefined, { kind: "connector", credential: connectorKey });
+  d.daemon.store.putRequestRecord({
+    principalKind: "connector", principalId, requestKey: "discord-msg-1", fingerprint: "unused-here",
+    state: "committed", threadId: created.threadId, orderId: created.orderId, createdAt: Date.now(),
+  });
+  const stateDir = tempDir("cafe-discord-adopt-");
+  const ctx = createConnectorContext({ env: { CAFE_DAEMON: d.addr, CAFE_CONNECTOR_KEY: connectorKey, CAFE_CONNECTOR_STATE: stateDir } });
+  const item = ctx.outbox.add({ eventId: "discord-msg-1", channel: "c1", user: "u1", text: "adopt me", status: "pending" });
+  const platform = fakePlatform();
+  try {
+    await recover(ctx, platform.platform);
+    expect(ctx.outbox.get(item.eventId)).toMatchObject({ orderId: created.orderId, threadId: created.threadId });
+    await waitFor(() => platform.sent.some((line) => line.text.includes("answered: adopt me")), 8000);
+  } finally {
+    await platform.platform.close();
+  }
+});
+
 describe("discord connector end to end (fake platform)", () => {
   it("turns a mention into an Order and posts the final answer back to the channel", async () => {
     const d = await daemonWithBarista();
