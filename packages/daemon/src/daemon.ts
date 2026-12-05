@@ -176,6 +176,8 @@ export interface DaemonOptions {
   assignmentRelayFixture?: boolean;
   /** Enable the reserved Root roster CAS API in isolated acceptance tests. */
   rosterAckFixture?: boolean;
+  /** K1b D: isolated request-adjudication records and the read-only lookup. */
+  requestLookupFixture?: boolean;
   /** Override the timing constants (tests). */
   timing?: Partial<Timing>;
   /** A managed startup has not yet run the local legacy Order recovery pass. */
@@ -349,6 +351,14 @@ const IDEMPOTENCY_MAX_ENTRIES = 1000;
 
 type CreatedOrder = { orderId: string; threadId: string; decision: RoutingDecision };
 type CallerPrincipal = { kind: "human" | "connector" | "agent"; principalId: string };
+
+/** K1b D: the answer to a read-only request lookup. Nothing here creates an Order. */
+export type RequestLookupResult =
+  | { state: "responded"; response: unknown }
+  | { state: "committed"; threadId: string; orderId: string }
+  | { state: "unwritten"; threadId?: string; orderId?: string }
+  | { state: "unresolved" }
+  | { state: "not_found" };
 
 /** One in-flight or completed idempotent create, keyed by authenticated caller and caller key. */
 interface IdempotentOrder {
@@ -579,6 +589,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private rootFeatures: string[] = [];
   /** Reserved assignment relay protocol is available only to explicit fixture instances. */
   private readonly assignmentRelayFixture: boolean;
+  private readonly requestLookupFixture: boolean;
   private readonly rosterAckFixture: boolean;
   /** One log line while a roster cannot be published to an old Root (v4-12 D8). */
   private teamLocalLogged = false;
@@ -633,7 +644,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.displayName = opts.config.displayName ?? opts.config.host;
     this.hostAliases = [...opts.config.aliases];
     this.hostLegacyAliases = [...(opts.config.legacyAliases ?? [])];
-    this.store = new Store(opts.home);
+    this.requestLookupFixture = opts.requestLookupFixture === true;
+    this.store = new Store(opts.home, { requestRecords: this.requestLookupFixture });
     try {
       this.operatorKeyDigest = loadOperatorDigest(opts.home, this.store, opts.log ?? ((m) => console.error(`[cafe] ${m}`)));
       this.testTeamRosterAckFeature = opts.testTeamRosterAckFeature === true;
@@ -3811,6 +3823,62 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const digest = ownershipDigest(parsed.data);
     const principalId = this.store.putCallerPrincipal({ kind: "human", credentialDigest: digest, principalId: `human:${ulid()}` });
     return { kind: "human", principalId };
+  }
+
+  /**
+   * K1b D (isolated fixture): resolve a caller without creating a principal. A human credential that
+   * was never provisioned maps to `human:<digest>`, which is only ever used to look up a record.
+   */
+  private resolveCallerPrincipalReadOnly(
+    peer?: Peer,
+    ownerKey?: string,
+    caller?: { kind: "human" | "connector"; credential: string },
+  ): CallerPrincipal | undefined {
+    if (peer?.meta.agentId && this.agents.get(peer.meta.agentId) === peer) {
+      return { kind: "agent", principalId: peer.meta.agentId };
+    }
+    const kind = caller?.kind ?? "human";
+    const parsed = OwnershipKey.safeParse(caller?.credential ?? ownerKey);
+    if (!parsed.success) return undefined;
+    const digest = ownershipDigest(parsed.data);
+    const stored = this.store.getCallerPrincipal(kind, digest);
+    return { kind, principalId: stored ?? `${kind}:${digest}` };
+  }
+
+  /**
+   * K1b D (isolated fixture): judge a repeated request without creating anything. Only the exact
+   * revalidated principal may see its own record; everything else is `not_found`.
+   */
+  /** K1b D: only an isolated acceptance fixture exposes the route (production returns 404). */
+  requestLookupEnabled(): boolean {
+    return this.requestLookupFixture;
+  }
+
+  lookupRequest(
+    key: string,
+    peer?: Peer,
+    ownerKey?: string,
+    caller?: { kind: "human" | "connector"; credential: string },
+  ): RequestLookupResult {
+    if (!this.requestLookupFixture) throw new RpcError("not_found", "request lookup is not enabled");
+    const principal = this.resolveCallerPrincipalReadOnly(peer, ownerKey, caller);
+    if (!principal) return { state: "not_found" };
+    const record = this.store.getRequestRecord(principal.kind, principal.principalId, key);
+    if (!record || (record.expiresAt !== undefined && record.expiresAt <= Date.now() && record.state === "responded")) {
+      return { state: "not_found" };
+    }
+    switch (record.state) {
+      case "responded":
+        return { state: "responded", response: JSON.parse(record.responseJson ?? "null") };
+      case "committed":
+        if (!record.threadId || !record.orderId) return { state: "unresolved" };
+        return { state: "committed", threadId: record.threadId, orderId: record.orderId };
+      case "unwritten":
+        return { state: "unwritten", threadId: record.reservedThreadId, orderId: record.reservedOrderId };
+      case "unknown":
+      case "reserved":
+        return { state: "unresolved" };
+    }
   }
 
   private pruneIdempotent(now: number): void {

@@ -89,6 +89,8 @@ export interface RunOptions {
   assignmentRelayFixture?: boolean;
   /** Enable the reserved roster CAS handlers in isolated Root fixtures. */
   rosterAckFixture?: boolean;
+  /** K1b D: isolated request-adjudication records and the read-only lookup. */
+  requestLookupFixture?: boolean;
   /** Bind address for the plaintext and TLS listeners (default `0.0.0.0`); fixtures pass loopback. */
   bind?: string;
   timing?: DaemonOptions["timing"];
@@ -158,7 +160,7 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
   const log = opts.log ?? ((m: string) => logFile!(m));
   const daemon = opened.daemon = new Daemon({
     config, home, router: opts.router, routerFactory: opts.routerFactory, timing: opts.timing, log, version: opts.version,
-    assignmentRelayFixture: opts.assignmentRelayFixture, rosterAckFixture: opts.rosterAckFixture,
+    assignmentRelayFixture: opts.assignmentRelayFixture, rosterAckFixture: opts.rosterAckFixture, requestLookupFixture: opts.requestLookupFixture,
     testTeamRosterAckFeature: opts.testTeamRosterAckFeature, recoveringOrders: true,
   });
   daemon.setSupervisorBooting(!opts.noSupervisor);
