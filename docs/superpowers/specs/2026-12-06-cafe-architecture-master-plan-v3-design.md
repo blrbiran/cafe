@@ -45,21 +45,26 @@ v3 的路线由用户 2026-12-06 拍板：**路线 B —— 存储换轨优先**
 
 | 整块可删/可退役 | 位置 | 行数 |
 | --- | --- | ---: |
-| journal 派生索引 | `journal-index.ts` + 测试 | 338 + 172 |
+| journal 派生索引（**本轮不删**：§5 R4 依赖其计数器，且签名判据尚未被投影取代） | `journal-index.ts` + 测试 | 0（保留） |
 | 反向扫描 / 整文件读 / 分页扫描 | `store.ts` `readEvents`/`scanBackward`/`readEventsPage`/`readEventsSince`/`readEventsTail` | ~180 |
-| `daemon.ts` 中的 51 处 journal 读（改为具名查询） | `daemon.ts` | ~600–900 |
+| `daemon.ts` 中 18 处 `findLastEvent`（改为具名查询） | `daemon.ts` | ~200–350（其余 35 处读不在此接口） |
 | K1b JSONL 提交见证 | `journal-witness.ts`、`confirmAssignmentAppend`、`pending_events` | 232 + ~90 |
 | 旧写入路径 / `noLock` / 测试专用 `commitPendingEvents` | `store.ts` | ~80 |
 | 修正旧数据的启动扫描（`finalReplyAt`/`finalReport` backfill） | `daemon.ts` + 3 个测试 | ~250 + ~500 |
 | 旧存储格式测试（K1b、JSONL 读写块） | `tests/k1b-*.test.ts`、`store.test.ts` 部分 | ~1,400 |
-| **小计** | | **产品 ~2,370 / 测试 ~2,250** |
+| **小计（评审后重估）** | | **产品 ~1,200–1,400 / 测试 ~1,700**；本轮 S1–S5 只触及其中约 300 行产品，其余要等 S6–S9 |
 
-**（c）技术债与 C/D 门禁。** C（发送义务）和 D（请求裁决）两轮了仍在"手工在文件上造事务语义"。有了事务，它们各自塌缩成：
+**（c）技术债与 C/D 门禁（独立评审后已收窄）。** 初稿说"事务会把 C/D 塌缩成两行表"，评审证明这是过度声明。准确边界：
 
-- **C** = 派单提交时，同一事务里多写一行 outbox。
-- **D** = 同一事务里写一行幂等键表（ingress key）。
+| 门禁 | 事务能替代吗 |
+| --- | --- |
+| B：见证帧三态、断尾/EOF、`confirmAssignmentAppend` | **能。** 一次提交就不存在"写了但没行"的中间态。 |
+| D：reserved / committed / unresolved，以及"不可创建的查询" | **能。** 同一事务写幂等键行。 |
+| C：入队在 journal 之后的**顺序** | **能。**（同一事务内） |
+| C：发送 → socket → 接收方应用，跨两进程/Host | **不能。** 丢 ACK、同 ID 重投、收件方 `applied/deferred`、重启重驱、能力协商、runtime 恰好执行一次，都是代码与外部进程事实。 |
+| 跨传输的 principal 身份（agentId 会变） | **不能。** |
 
-现在 C/D 规格里的"持久预留 / 写前容量 / 见证帧 / 三态"全部是为了在**不支持事务的存储上模拟事务**。这是本轮最重要的判断，也是评审必须首先挑战的判断。
+而且 P0/P1 期间**不存在横跨 JSONL 与 SQLite 的事务**（§2.1 的顺序是 append 再 upsert）。所以 S8 在本轮只能证明"SQLite 内的顺序与幂等"，不能声称 C/D 已过门；真正的合并要等 P2 切换之后。这条纠正直接决定 S8 的验收措辞。
 
 **（d）无人值守。** 现在"事件写了但 meta 没写"是一个真实的中间态，靠启动 backfill 修。事务让这个中间态不存在，删掉的是整整一类"需要人/需要重启修"的故障。
 
@@ -77,20 +82,46 @@ Route A / JSONL 权威 / ADR-0003 是现行已拍板决策。v3 **不推翻**，
 
 关键约束（必须写进每条切片）：**P0/P1 期间，投影不是授权证据。** 授权仍读 journal 原文（v2 §3.2 已定）。投影只回答"定位到哪里"，答案永远要对原文复验。
 
-### 2.1 为什么 P0 的同步性是安全的
+### 2.1 P0 的同步性：单写者假设的边界与失效判据
 
-全仓只有一个 journal 写入口：`store.ts:743` 的 `appendFileSync`（已核：`packages/daemon/src` 下没有第二处写 session 文件）。所以：
+**初稿说"全仓只有一个 journal 写入口"，独立评审证明这是错的。** 实际写会话文件的地方：
+
+| 写者 | 位置 | 当前状态 |
+| --- | --- | --- |
+| `Store.appendEvent` | `store.ts:743`（`appendFileSync`） | 生产唯一路径 |
+| `Store.commitPendingEvents` | `store.ts:953` → 调 `appendEvent` | 同一条路径 |
+| `journal-witness.appendWitnessedFrame` | `journal-witness.ts:193/208/203`（`O_APPEND` + `writeFile` + `link`） | 目前只在测试与 `tests/fixtures/k1b-*` 使用；**C/D 规格计划用它替换 `order.created` 的追加** |
+
+因此：
+
+- **P0/P1 的投影只对经过 `Store.appendEvent` 的写入保证同步。** 只要 witness 写入尚未接入生产，这个范围就是当前的完整生产范围。
+- **在任何 witness/creation 写入接入生产之前，必须先把它并入 `appendEvent` 的折子，或明确禁用投影。** 这是 S7 的前置门，不是备注。
+- 读路径不假设某条写路径已接线：见下面的失效判据。
+
+失效判据（初稿只用 `fstat().size`，评审指出这看不见**同尺寸替换、原地改写、截断后重写**）。改为与 `journal-index.ts:81-83` 同级的签名：
+
+```
+signature = dev:ino:size:mtime:ctime
+```
+
+`thread_journal` 存 `signature` 与 `appended_bytes`。读路径：
+
+1. 签名不符 → 视为 stale，回退扫描，并丢弃该 Thread 的投影行（不是"信任到下次"）。
+2. 签名相符但 `appended_bytes !== size` → stale，回退扫描。
+3. 只有在**两者都相符**时才用投影作答；任何一次作答仍要对原文复验（见 §3.1 的 `eventId` 回验）。
+
+这比初稿严格，也意味着 S7 不能删 `journal-index` 直到投影自带同等判据并有同夹具。**§5 R4 的工作量断言依赖 `journal-index` 的计数器，故 S7 本轮删 `journal-index` 的计划作废。**
+
+写入顺序与崩溃窗口不变（append → 同调用内 upsert），但现在的正确性论据是签名而不是尺寸：
 
 ```
 appendEvent(file, env):
-  1. 冲突检查（走投影唯一键，O(log n)）
+  1. 冲突检查（投影命中且非 stale 才用唯一索引；否则回退扫描，fail closed）
   2. append 一行
-  3. 同一同步调用内 upsert 投影行
+  3. 同一同步调用内 upsert 投影行 + 更新 signature/appended_bytes
 ```
 
-若第 2 步成功、第 3 步失败，或进程在两者之间被 SIGKILL：投影**落后**。`appendEvent` 返回前用 `fstat(fd).size` 与投影记录的行尾偏移比对，不一致即标记该 Thread 投影为 stale；读路径见到 stale 就回退扫描（与今天 journal-index 的 fail-closed 同一策略）。**不会出现"投影比 journal new"**，因为投影只在 append 之后写。
-
-重建：`rebuildProjection(threadFile)` 从 journal 全量重放。P0 阶段这等价于今天的 `readEvents` + 状态机，可复用 `domain/thread-state.ts`。
+重建：`rebuildProjection(threadFile)` 从 journal 全量重放，复用 `domain/thread-state.ts`。重建必须**幂等**，且对同一签名产出同一行。
 
 ### 2.2 被否决的备选
 
@@ -117,9 +148,15 @@ domain/                     纯规则（已有 thread-state、order-result、set
 store.ts (port) → projection.ts (派生读模型) / journal.ts (追加写)
 ```
 
-### 3.1 第一刀：`OrderFacts` 窄查询接口
+### 3.1 第一刀：`OrderFacts` 窄查询接口（已收窄适用范围）
 
-这是本轮**唯一**要新写的抽象层，也是 B 的落点。它在 `Store` 之上提供一个**具名事实**接口，把 106 处匿名谓词扫描收敛为**有限的具名查询**。
+这是本轮**唯一**要新写的抽象层。评审指出初稿把"具名查询"当成了"所有 journal 读"的替代，这会误导实施者。准确范围：
+
+- `OrderFacts` **只覆盖"最后一条匹配行"这一形状**，即 `daemon.ts` 的 18 处 `findLastEvent`。
+- `readOrderEvents`（13 处）、`readEvents`（5 处）、`readEventsSince`/`readEventsTail`/`readEventsPage`/`readEventsFromOffset`/`readEventsAfter`/`readMatchingEvents`（共 6 处）、`readOrderResultMarkers`/`readOrderClose`/`findEventById`/`getOrderAssignment`（9 处）**不在本接口内**。它们要么返回事件列表，要么有专门的窄方法。
+- 评审还指出两处热路径**必须进第二批**，不能留到后面：`closingEvent → readOrderClose`（每个入站事件都跑）与 `missingAssignmentEvidence`（1/2 认证 Host 事件都跑）。它们不在 18 处之内，是本轮之后的第一优先级。
+
+所以"把 106 处收敛成具名查询"的说法作废；实际是：**先收敛 18 处 `findLastEvent`，并单独量测 `readOrderClose` 与 `missingAssignmentEvidence`。**
 
 已实测的谓词形状（`daemon.ts` 全部 18 处 `findLastEvent` 调用点）：
 
@@ -132,9 +169,9 @@ store.ts (port) → projection.ts (派生读模型) / journal.ts (追加写)
 | `order.overridden` final | 1 | `overridden(orderId, agentId)` |
 | `subthread.closed` 去重 | 1 | `childClosed(childThreadId)` |
 | 结果标记（有无 report、最后 final 的 at） | 1 | `resultMarkers(orderId)`（已存在） |
-| 其余一次性的 | 4 | 保留通用 `findLast(orderId, predicate)` |
+| 其余（clarification question / final reply / replacement lineage） | 3 | 各自的具名查询或循环内 `creation()` |
 
-**规则**：具名查询必须能用投影表的索引回答；通用 `findLast(orderId, predicate)` 允许存在，但必须**按 orderId 收窄**（今天多数调用已经是），且每一处都要在代码注释里写明"为什么没有具名查询"。
+18 处全部落在具名查询内，见 §10 的逐行表。**规则**：具名查询必须能用投影表的索引回答；不在本接口内的读（事件列表、分页、SSE 尾）保留原方法，并各自单独量测。
 
 ### 3.2 投影表设计（P0）
 
@@ -176,11 +213,11 @@ order_targets(order_id, agent_id, host, delivered_event_id, delivered_at,
 | --- | --- | --- | --- |
 | **S1** | 测试等价基线 | 把现有 journal 读行为抽成一组**行为夹具**：给定 journal 字节，期望的 `OrderFacts` 答案。不改产品。 | 夹具覆盖 53 处调用点里所有不同谓词形状；对现有实现全绿。这是 S2 的对照臂。 |
 | **S2** | `OrderFacts` 接口 + 扫描实现 | 新接口的**扫描实现**（直译现有谓词）。53 处调用点逐处改为具名调用（可分批）。 | 全量测试绿；每处改动有"同一字节 → 同一答案"的对照；无行为变化。 |
-| **S3** | 投影表 + 同步 upsert | 建表；`appendEvent` 尾部 upsert；stale 检测。**读路径仍走 S2 的扫描实现**。 | 注入 SIGKILL 于 append 与 upsert 之间：重启后 stale 被识别、回退扫描、结果正确。投影行与重放结果逐字段一致（≥100 随机 Thread）。 |
+| **S3** | 投影表 + 同步 upsert | 建表；`appendEvent` 尾部 upsert；stale 检测。**读路径仍走 S2 的扫描实现**。 | 注入 SIGKILL 于 append 与 upsert 之间：重启后 stale 被识别、回退扫描、结果正确。投影行与重放结果逐字段一致，用**对抗性**夹具（重复 creation、歧义 assignment、替换链、`at: 0`、畸形行、同尺寸替换、截断后重写），不是随机抽样；prune 后无幽灵行；新旧库迁移矩阵见 §9.1。 |
 | **S4** | 具名查询改走投影 | `OrderFacts` 的实现从扫描切到投影；扫描保留为 fallback。 | 同夹具逐条等价；命中投影时 `readBytes` 有界（计数器证明，不用时钟）；任一不确定回退扫描。 |
 | **S5** | 写入路径去全扫 | `appendEvent` 的冲突检查改走唯一索引 + 回读比对；`O(n)` → `O(log n)`。 | 同 ID 同内容通过、同 ID 不同内容抛错、并发追加、外部追加、破坏尾行各有用例；与旧实现同一输入同样结果。 |
 | **S6** | 启动恢复有界化 | 用 `thread_journal` 游标做增量补齐；退役 `backfillSearchIndex`/`backfillThreadParticipants` 的全量扫。 | 1 万 Thread 的启动成本曲线（报告非门禁）；中断后续跑；未终结投影只扫一次。 |
-| **S7** | 退役清单 | 删 `journal-index.ts`、`confirmAssignmentAppend`、`pending_events`、`noLock`、`commitPendingEvents`、旧 backfill、对应测试。 | 每删一项列出替代覆盖；全量测试绿；`typecheck` 绿。 |
+| **S7** | 退役清单（已按评审缩小） | 删旧 backfill、`commitPendingEvents` 与对应测试。**保留** `journal-index.ts`、`confirmAssignmentAppend`、`pending_events`、`noLock` 直到 P2 切换（witness 写入一旦接线就绕过 `appendEvent`，删这些会让投影静默过期）。 | 每删一项列出替代覆盖；全量测试绿；`typecheck` 绿。witness 写入路径若已接线，先并入 `appendEvent` 再谈退役。 |
 | **S8** | C/D 收敛 | 用事务重写 C（outbox 一行）和 D（ingress key 一行）的**隔离夹具**；真实入口接线仍按各自门禁。 | 现有 C/D 负对照全部翻转；真实入口断言见 §6。 |
 | **S9** | 隔离演练（P2） | 隔离 home 中的 SQLite 权威候选 + 严格导入 + 停写对账。**不碰生产 home，不切权威。** | `docs/specs/2026-12-04-order-storage-slice.md` 的验收矩阵全过。 |
 
@@ -252,12 +289,31 @@ order_targets(order_id, agent_id, host, delivered_event_id, delivered_at,
 - 不承诺全仓 −47%；只按退场台账记实测。
 - 真实权威切换只做隔离演练，切换日单独授权。
 
-## 9. 待评审者回答的问题
+## 9. 独立评审记录与处理结果
 
-1. §2.1 的"投影只在 append 后写，因此不会比 journal new"是否在所有路径成立（含 `confirmAssignmentAppend`、附件落盘、Root 中继转发）？
-2. §3.1 的具名查询集合是否真的覆盖了全部谓词形状？有没有被我归类错的一次性查询其实很热？
-3. §1(c) 的判断——"C/D 的复杂度来自在不支持事务的存储上模拟事务"——是否成立？若成立，S8 应当直接替代 C/D 的部分规格，而不是并行实现。
-4. S1 的夹具设计能否真的在"同字节"层面固定行为？manifest 顺序、`at: 0`、无 LF 尾行、替换链这些边界是否都在夹具里？
+评审者：独立子代理（ecc:architect），2026-12-06。结论：**方向对（SQLite 查询权威），但初稿有三处硬伤，必须先修订再进入计划。**
+
+| 评审发现 | 严重度 | 处理 |
+| --- | --- | --- |
+| "单一 journal 写入口"不成立：`journal-witness.appendWitnessedFrame` 是第二个写者，C/D 计划让它接管 `order.created` | CRITICAL | §2.1 改为"投影只保证 `appendEvent` 范围"，并把 witness 并入或禁用投影列为 S7 前置门。 |
+| 失效判据只用 `size`，看不见同尺寸替换/原地改写/截断 | CRITICAL | §2.1 改为 `dev:ino:size:mtime:ctime` 签名，与 `journal-index.ts:81-83` 同级；签名不符即丢投影行并回退扫描。 |
+| `106 处` 数字错、`22` 个形状错、`appendEvent` 的 O(文件) 只在索引未命中时成立 | IMPORTANT | 全篇改为实测 53/49，形状表按 §10 的 18 行；§3.1 收窄为只覆盖 `findLastEvent`。 |
+| "事务塌缩 C/D"过度声明 | CRITICAL | §1(c) 改为逐门禁对照表：能替代 B、D、C 的顺序；不能替代 C 的跨进程投递与身份事实；P0/P1 不存在跨库事务。 |
+| S7 删 `journal-index` 与 §5 R4 依赖其计数器矛盾 | IMPORTANT | S7 保留 `journal-index`、`confirmAssignmentAppend`、`pending_events`、`noLock` 到 P2。 |
+| 缺 6 类门禁：并发写者/同尺寸替换、prune 清投影、Root 中继隔离、新旧库 schema 迁移、no-LF 偏移口径、对抗性夹具 | IMPORTANT | 全部补进 §9.1 的硬门列表。 |
+| `OrderFacts` 是错的第一个接缝：它只覆盖 last-wins，服务不了 13 处 `readOrderEvents`、分页、SSE 尾 | IMPORTANT | 承认其范围，不作为删读层的依据；真正的读层删除要等事件表（P2）。另立 `readOrderClose`/`missingAssignmentEvidence` 为第二优先级。 |
+
+评审判定本轮的"100×"应只相对冷读/未索引路径，不能相对暖索引（0.042 ms）。§6.1 已按此措辞。
+
+### 9.1 评审补充的硬门（缺一不可）
+
+1. **并发写者与同尺寸替换**：第二个进程追加、`rename` 覆盖同尺寸文件、截断后重写，都必须被签名判据识别并回退扫描。
+2. **prune 清投影**：`store.ts` 的 `deleteThreads` 必须在同一事务里删 `order_facts`/`order_deliveries`/`thread_journal`/`subthread_closed`；重建不得为不存在的文件复活行。
+3. **Root 中继隔离**：Host B 追加的事件只按 B 的字节更新 B 的投影；不得在 A 的投影上作答。
+4. **schema 迁移**：旧库开新码、新库开旧码、以及"有界 backfill 未完成就开始服务"三种情形都是硬门，不是报告项。
+5. **no-LF 偏移口径**：`store.ts:740` 会在缺失 LF 时补一个分隔符；`appended_bytes` 必须写明是否含它，并有对应用例。
+6. **对抗性夹具**：重复 creation、歧义 assignment、替换链、`at: 0`、畸形行、无 LF 尾，逐个进 `tests/order-facts.test.ts` 与投影等价表（不是随机抽 100 个 Thread）。
+
 ---
 
 ## 10. 评审前自查：18 处 `findLastEvent` 的完整分类
