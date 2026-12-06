@@ -6,6 +6,7 @@ import { DEFAULT_CHANNEL, orderReplyView, threadParticipants, threadParticipants
 import { orderCloseView } from "./event-preparation.ts";
 import { JournalIndex, fileSignature, type JournalIndexOptions, type JournalIndexStats } from "./journal-index.ts";
 import { ProjectionOrderFacts, type OrderFacts } from "./order-facts.ts";
+import { EVENT_COLUMN_NAMES, eventColumns, eventColumnValues } from "./event-columns.ts";
 import { foldOrderFacts, type OrderDeliveryRow, type OrderFactRow } from "./order-projection.ts";
 
 /** The assignments an envelope claims, by the append conflict check's own rule. */
@@ -349,6 +350,25 @@ export class Store {
         host TEXT NOT NULL,
         event_host_id TEXT,
         json TEXT NOT NULL,
+        -- Round 85 (#319 Phase 1): the named-fact columns. Every "last event matching this" query is
+        -- answered by one of these plus an index, so events is the only read model and no derived
+        -- projection has to be folded, validated or rebuilt.
+        type TEXT NOT NULL DEFAULT "",
+        agent_id TEXT,
+        assignment_id TEXT,
+        previous_order_id TEXT,
+        target_agent_id TEXT,
+        child_thread_id TEXT,
+        from_host TEXT,
+        clarification_recipient INTEGER,
+        source TEXT,
+        text_hash TEXT,
+        needs_human INTEGER,
+        final INTEGER,
+        audit_only INTEGER,
+        awaiting_owner INTEGER,
+        protected INTEGER,
+        status TEXT,
         UNIQUE(thread_id, seq)
       );
       CREATE INDEX IF NOT EXISTS events_thread_seq ON events(thread_id, seq);
@@ -417,7 +437,51 @@ export class Store {
     // yet, or rows written before this column) default to 'jsonl' — today's behavior.
     const journalCols = new Set((this.db.prepare("PRAGMA table_info(thread_journal)").all() as { name: string }[]).map((c) => c.name));
     if (!journalCols.has("authority")) this.db.exec("ALTER TABLE thread_journal ADD COLUMN authority TEXT NOT NULL DEFAULT 'jsonl'");
+    this.ensureEventColumns();
     this.upsertIndexRows = this.prepareIndexRows();
+  }
+
+  /**
+   * Round 85: add the named-fact columns to an `events` table created before they existed, then fill
+   * them from `json` once. The fill is bounded by the row count and is logged; on a fresh home it is
+   * a no-op.
+   */
+  private ensureEventColumns(): void {
+    const have = new Set((this.db.prepare("PRAGMA table_info(events)").all() as { name: string }[]).map((c) => c.name));
+    const missing = EVENT_COLUMN_NAMES.filter((name) => !have.has(name));
+    // These indexes name the extracted columns, so they can only be created after the columns exist.
+    // A database created before them gets both in one pass; one already up to date pays three
+    // `IF NOT EXISTS` no-ops.
+    const indexes = () => this.db.exec(`
+      CREATE INDEX IF NOT EXISTS events_type_order_seq ON events(type, order_id, seq);
+      CREATE INDEX IF NOT EXISTS events_assignment ON events(assignment_id) WHERE assignment_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS events_previous ON events(previous_order_id) WHERE previous_order_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS events_child ON events(child_thread_id) WHERE child_thread_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS events_text ON events(order_id, text_hash) WHERE text_hash IS NOT NULL;
+    `);
+    if (!missing.length) { indexes(); return; }
+    for (const name of missing) {
+      const columnType = ["clarification_recipient", "needs_human", "final", "audit_only", "awaiting_owner", "protected"].includes(name)
+        ? "INTEGER"
+        : name === "type" ? "TEXT NOT NULL DEFAULT ''" : "TEXT";
+      this.db.exec(`ALTER TABLE events ADD COLUMN ${name} ${columnType}`);
+    }
+    indexes();
+    const rows = this.db.prepare("SELECT event_id, json FROM events").all() as { event_id: string; json: string }[];
+    if (!rows.length) return;
+    const update = this.db.prepare(`UPDATE events SET ${EVENT_COLUMN_NAMES.map((n) => `${n} = ?`).join(", ")} WHERE event_id = ?`);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const row of rows) {
+        const env = parseEnvelope(row.json);
+        if (!env) continue;
+        update.run(...eventColumnValues(eventColumns(env)), row.event_id);
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   putHostIdentity(identity: HostIdentity): void {
@@ -928,8 +992,8 @@ export class Store {
         if (prior && prior.json !== json) throw new Error(`event ID conflict: ${env.eventId}`);
         if (!prior) {
           const next = this.lastSeq(threadId) + 1;
-          this.db.prepare("INSERT INTO events(event_id, thread_id, order_id, seq, at, host, event_host_id, json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-            .run(env.eventId, threadId, env.orderId, next, env.at, env.host, env.eventHostId ?? null, json);
+          this.db.prepare("INSERT INTO events(event_id, thread_id, order_id, seq, at, host, event_host_id, json, type, agent_id, assignment_id, previous_order_id, target_agent_id, child_thread_id, from_host, clarification_recipient, source, text_hash, needs_human, final, audit_only, awaiting_owner, protected, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+            .run(env.eventId, threadId, env.orderId, next, env.at, env.host, env.eventHostId ?? null, json, ...eventColumnValues(eventColumns(env)));
         }
         this.db.prepare("INSERT INTO thread_journal(thread_id, file, signature, appended_bytes, updated_at, authority) VALUES (?, ?, ?, ?, ?, 'sqlite') ON CONFLICT(thread_id) DO UPDATE SET file=excluded.file, appended_bytes=excluded.appended_bytes, updated_at=excluded.updated_at, authority='sqlite'")
           .run(threadId, file, "", size, Date.now());
@@ -960,11 +1024,11 @@ export class Store {
     let seq = this.lastSeq(threadId);
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const insert = this.db.prepare("INSERT OR IGNORE INTO events(event_id, thread_id, order_id, seq, at, host, event_host_id, json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+      const insert = this.db.prepare("INSERT OR IGNORE INTO events(event_id, thread_id, order_id, seq, at, host, event_host_id, json, type, agent_id, assignment_id, previous_order_id, target_agent_id, child_thread_id, from_host, clarification_recipient, source, text_hash, needs_human, final, audit_only, awaiting_owner, protected, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
       // Read the file directly, not via readEvents (which would answer from `events` for this thread).
       for (const env of this.readFileEvents(row.file)) {
         if (known.has(env.eventId)) continue;
-        insert.run(env.eventId, threadId, env.orderId, ++seq, env.at, env.host, env.eventHostId ?? null, JSON.stringify(env));
+        insert.run(env.eventId, threadId, env.orderId, ++seq, env.at, env.host, env.eventHostId ?? null, JSON.stringify(env), ...eventColumnValues(eventColumns(env)));
         added++;
       }
       if (added) this.db.prepare("UPDATE thread_journal SET appended_bytes = ? WHERE thread_id = ?").run(statSync(row.file).size, threadId);
@@ -974,6 +1038,11 @@ export class Store {
       throw error;
     }
     return added;
+  }
+
+  /** Test surface: one row's extracted columns, to assert the json and the columns agree. */
+  debugEventsColumns(eventId: string): Record<string, unknown> | undefined {
+    return this.db.prepare("SELECT type, agent_id, assignment_id, previous_order_id, target_agent_id, child_thread_id, from_host, clarification_recipient, source, text_hash, needs_human, final, audit_only, awaiting_owner, protected, status FROM events WHERE event_id = ?").get(eventId) as Record<string, unknown> | undefined;
   }
 
   /** Test hook: drop the `events` table so the next sqlite commit fails and demotes the thread. */
@@ -1003,9 +1072,9 @@ export class Store {
     try { size = statSync(file).size; } catch { size = 0; }
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const insert = this.db.prepare("INSERT OR IGNORE INTO events(event_id, thread_id, order_id, seq, at, host, event_host_id, json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+      const insert = this.db.prepare("INSERT OR IGNORE INTO events(event_id, thread_id, order_id, seq, at, host, event_host_id, json, type, agent_id, assignment_id, previous_order_id, target_agent_id, child_thread_id, from_host, clarification_recipient, source, text_hash, needs_human, final, audit_only, awaiting_owner, protected, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
       let seq = this.lastSeq(threadId);
-      for (const env of events) insert.run(env.eventId, threadId, env.orderId, ++seq, env.at, env.host, env.eventHostId ?? null, JSON.stringify(env));
+      for (const env of events) insert.run(env.eventId, threadId, env.orderId, ++seq, env.at, env.host, env.eventHostId ?? null, JSON.stringify(env), ...eventColumnValues(eventColumns(env)));
       let signature = "";
       try { signature = fileSignature(statSync(file)); } catch { signature = ""; }
       this.db.prepare("INSERT INTO thread_journal(thread_id, file, signature, appended_bytes, updated_at, authority, complete) VALUES (?, ?, ?, ?, ?, 'sqlite', 1) ON CONFLICT(thread_id) DO UPDATE SET file=excluded.file, signature=excluded.signature, appended_bytes=excluded.appended_bytes, updated_at=excluded.updated_at, authority='sqlite', complete=1")
