@@ -4,7 +4,7 @@
 
 ## 普通创建的冻结预约
 
-只门控落在**普通新建**：`idempotencyKey` 存在、调用者已解析为 principal、且请求没有 `threadId`、`escalate`、`replace` / `replaceOrderId`。跟进（带 `threadId`）、升级、替换、无键创建仍走原路径；跟进的下一切片只复用既有 Thread、不预留 Thread ID。指纹固定为 `sha256(canonicalJson([1, parsed, attachmentIds]))`：`parsed` 是 `CreateOrderParams.parse` 去掉 `attachments` 与 `idempotencyKey` 后的有效输入（默认值、正文、显式/省略等价），`attachmentIds` 保留原顺序与重复。POST 重试与查询必须用同一函数算同一值。
+只门控落在**普通新建**：`idempotencyKey` 存在、调用者已解析为 principal、且请求没有 `threadId`、`escalate`、`replace` / `replaceOrderId`。跟进（带 `threadId`）、升级、替换、无键创建仍走原路径；跟进的下一切片只复用既有 Thread、不预留 Thread ID。指纹固定为 `sha256(canonicalJson([1, parsed, attachmentIds]))`：`parsed` 是 `CreateOrderParams.parse` 去掉 `attachments` 与 `idempotencyKey` 后的有效输入（默认值、正文、显式/省略等价），`attachmentIds` 保留原顺序与重复。POST 重试与查询必须用同一函数算同一值。**门控开启时该指纹同时取代进程内 Map 的 `canonicalJson(p)` 哈希**（`daemon.ts:3773`），使同进程重试与跨重启裁决用同一冲突判据；门控关闭时 Map 哈希不变。两种哈希对「省略 kind vs 显式默认值」的判定不同，混用会让同进程与重启后的冲突结论漂移。
 
 预留的 Thread/Order ID 在 `createOrder` 判定门控后即冻结，作为可选参数传入 `createOrderInner`（`threadId = prior?.threadId ?? reserved.threadId ?? ulid()`、`orderId = reserved.orderId ?? ulid()`），不再第二次分配。envelope 的 eventId 在构造 `order.created` 时冻结：`localEnvelope`/`emitEvent` 增加可选 `eventId` 参数（仅本门控传入），使见证的帧与真正追加的字节是同一序列化结果。
 
