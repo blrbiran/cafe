@@ -260,6 +260,9 @@ it.each([
   ["reserved", { state: "unwritten", ...ids }, false],
   ["partial", { state: "unresolved" }, true],
   ["complete", { state: "committed", ...ids }, true],
+  // K1b D review P0-1: the real entry appends order.routed right after order.created. Today the
+  // suffix-only witness cannot judge that state — this arm documents the gap (expected unresolved).
+  ["complete-suffix", { state: "unresolved" }, true],
   ["responded", { state: "responded", response }, true],
   ["responded-wrong-id", { state: "unresolved" }, true],
 ])("looks up the original witnessed request without writing after SIGKILL (%s)", async (step, expected, hasJournal) => {
@@ -281,7 +284,12 @@ it.each([
   const journalBefore = hasJournal ? await readFile(file) : undefined;
   if (journalBefore) {
     const frame = Buffer.from(`${JSON.stringify(order)}\n`);
-    expect(journalBefore.equals(step === "partial" ? frame.subarray(0, -1) : frame)).toBe(true);
+    if (step === "complete-suffix") {
+      expect(journalBefore.subarray(0, frame.length).equals(frame)).toBe(true);
+      expect(journalBefore.length).toBeGreaterThan(frame.length);
+    } else {
+      expect(journalBefore.equals(step === "partial" ? frame.subarray(0, -1) : frame)).toBe(true);
+    }
   }
   const lookup = (change: Record<string, unknown> = {}) => runChild(dir, "lookup", {
     ...input, request: { ...input.request, kind: "order" }, now: recordedAt, ...change,

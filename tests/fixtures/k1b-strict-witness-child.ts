@@ -68,10 +68,15 @@ try {
       // Simulate the exact intermediate filesystem state without adding hooks to the writer.
       await link(stage, file);
       if (step === "partial") await appendFile(file, ready.frame.subarray(0, -1));
-    } else if (step === "complete" || step === "responded" || step === "responded-wrong-id") {
+    } else if (step === "complete" || step === "complete-suffix" || step === "responded" || step === "responded-wrong-id") {
       const result = await appendWitnessedFrame(file, ready.witness, ready.frame);
       if (result.state !== "complete") throw new Error(`unexpected append result: ${result.state}`);
-      if (step !== "complete") {
+      if (step === "complete-suffix") {
+        // The real entry appends order.routed milliseconds after order.created: a later frame is
+        // a suffix the witnessed range no longer covers (K1b D review P0-1).
+        await appendFile(file, Buffer.from(`${JSON.stringify({ ...request, eventId: "event-3", at: 43, event: { type: "order.routed", decision: { mode: "unicast", router: "explicit", reason: "fixture", candidates: [], targets: [] } } })}\n`));
+      }
+      if (step !== "complete" && step !== "complete-suffix") {
         if (!scope) throw new Error("no request scope for response");
         const response = step === "responded" ? scope.response : { ...scope.response, orderId: "another-order" };
         db.prepare("UPDATE reservation SET response = ? WHERE id = 1").run(JSON.stringify(response));
