@@ -257,6 +257,8 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **减量证据。** 一处 roster CLI wrapper 改用共享 runner，非公共类型收敛。独立测试审计证实 `tests/extension-freshness.test.ts` 的第二次同参数 `freshnessAdvice` + 同 matcher 无新覆盖；保留第一次、`memberFreshnessNote` 的双时间输入和 `tests/agent-process-start.test.ts` 的真实重连。保留专用 `waitFor`、进程/权限/协议与崩溃用例。模块变短主要是职责搬移，未实现全仓净减半。
 - **已验证。** Node 22.23.4 分支全量 285 文件、1,746 通过、2 默认跳过；根/Web 类型检查、Web 隔离构建（仍有 >500 kB chunk 警告）、离线路由 67/67、离线安装包冒烟通过，包含安装后的 Pi/OMP 只读探针；Discord 运行时联网获取未测。C/D 相关复测 47 项通过；C 丢确认仍是负对照，不算过门。没有动生产 Home、调用付费模型或发布 npm 包。
 - **评审。** 独立规格评审收窄了关闭、授权、聚合和 SSE 的边界；独立实现评审发现索引返回后外部追加会造成旧 miss。回归先复现，再加签名复验，48 项重点复测通过。缓存预算按索引文件字节和行数计，不等于实际 heap；新增 event-ID Map 的混合负载内存开销留待测量。`readIoBytes` 只计索引读回，不含建索引与 fallback。
+- **集成/运行。** `round-81-kernel-extraction` 已合入本地 `main` 并普通推送 `origin/main`，本轮授权已使用；合并树 Node 22.23.4 全量复测仍为 285 文件、1,746 通过、2 跳过。本机 Root 已重启，`doctor` 无失败（旧 Pi 入口警告仍在），teamlab 4/4 在线、0 open。此条推送后补记只在本地，下一次推送另行授权。
+- **远端 CI 不绿。** [本轮 CI](https://github.com/blrbiran/cafe/actions/runs/47638836417) 首跑 4 失败；重跑仅 `tests/team-path-auth.test.ts` 的「requires an exact local grant and invalidates a recreated target」仍失败，Round 80 的 CI 也有同一失败。四文件本地 Node 22 专项 125/125 通过。路径授权代码本轮未动；下一步在 Linux CI 确认重建前后目录身份（当前比较 dev/ino），包括文件系统复用 inode 的可能性，维持 fail-closed，不删或放宽断言。另三例先按未复现记录，不判为已修。
 - **Next.** C 按已评审的 §9–§10 做真实 TLS 两端进程屏障、先收件后交接、丢 ACK 与重驱；D 在真实 HTTP/已注册 WS 证实写入与原响应之间的裁决及原 ID。C/D 过门前不接真实创建/续单。独立推进 W1.2 请求内重读和 W1.3 高扇出候选（保留精确、截断和同时间戳选行），再按 W3–W5 抽应用端口、命令与名册。路线 A、JSONL 权威、K0–K4 不变；不要合入两条旧实验分支。真正的权威切换、停写/备份窗口、下一次 push/release 另行授权。
 - **Ledger recommendations（外部台账未读未改）:**
   - #319 → keep open. 记录第一批领域边界、SSE 去重、精确 event ID 点查和减量证据；未验证生产容量/p99，无全仓减半结论。
