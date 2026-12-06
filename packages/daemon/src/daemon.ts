@@ -6107,8 +6107,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       throw new RpcError("bad_identity", "clarification answer does not match the owner attestation");
     }
     const parentMeta = this.metas.get(proof.parentThreadId) ?? this.store.getThread(proof.parentThreadId);
-    const parent = parentMeta && this.store.findLastEvent(parentMeta.file, (entry) => entry.orderId === proof.parentOrderId &&
-      (entry.event.type === "order.created" || entry.event.type === "order.replaced"));
+    const parent = parentMeta && this.facts.creation(parentMeta.file, proof.parentOrderId);
     if (!parent || (parent.event.type !== "order.created" && parent.event.type !== "order.replaced")) {
       return { kind: "order", id: proof.parentOrderId };
     }
@@ -6117,8 +6116,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       throw new RpcError("bad_identity", "clarification answer must come from the original human owner Host");
     }
     const questionMeta = this.metas.get(env.threadId) ?? this.store.getThread(env.threadId);
-    const question = questionMeta && this.store.findLastEvent(questionMeta.file, ({ event, orderId }) =>
-      orderId === proof.clarificationOrderId && event.type === "order.created" && event.order.needsHuman === true);
+    const question = questionMeta && this.facts.clarificationQuestion(questionMeta.file, proof.clarificationOrderId);
     if (!question || question.event.type !== "order.created") return { kind: "order", id: proof.clarificationOrderId };
     if (question.event.order.from.id !== recipient.id || question.host !== recipient.host || question.eventHostId !== proof.recipientHostId ||
         question.event.order.parentOrderId !== proof.parentOrderId || question.event.order.parentThreadId !== proof.parentThreadId) {
@@ -6136,9 +6134,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private missingOwnerEvidence(env: ThreadEnvelope): MissingEventAuthority | undefined {
     const { event } = env;
     const meta = this.metas.get(env.threadId) ?? this.store.getThread(env.threadId);
-    const canonicalCreation = (orderId: string) => meta && this.store.findLastEvent(meta.file, (entry) =>
-      entry.threadId === env.threadId && entry.orderId === orderId &&
-      (entry.event.type === "order.created" || entry.event.type === "order.replaced"));
+    const canonicalCreation = (orderId: string) => meta && this.facts.creation(meta.file, orderId);
     if (event.type === "order.created" || event.type === "order.replaced") {
       if (event.order.orderId !== env.orderId || event.order.threadId !== env.threadId || event.order.from.host !== env.host) {
         throw new RpcError("bad_identity", "Order creation does not match its owning Host and Thread");
@@ -6646,8 +6642,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (this.closingEvent(creation.threadId, creation.orderId)) {
       throw new RpcError("stale_order", "the relayed Order has already closed");
     }
-    const priorCreation = meta && this.store.findLastEvent(meta.file, (env) =>
-      env.orderId === creation.orderId && (env.event.type === "order.created" || env.event.type === "order.replaced"));
+    const priorCreation = meta && this.facts.creation(meta.file, creation.orderId);
     if (priorCreation && priorCreation.eventId !== creation.eventId) {
       throw new RpcError("bad_assignment", "relay creation does not match the recorded Order");
     }
@@ -6768,8 +6763,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // A crash after appending answer acceptance can leave a closed publication in SQLite.
     // Repair the index from the journal so normal Order recovery can resume the original ID.
     for (const meta of this.store.unansweredClarifications()) {
-      const answer = this.store.findLastEvent(meta.file, ({ event }) => event.type === "order.created" &&
-        !!event.order.clarificationRecipient && event.order.from.host === this.host);
+      const answer = this.facts.clarificationAnswer(meta.file, this.host);
       if (!answer) continue;
       const events = this.store.readOrderEvents(meta.file, answer.orderId);
       for (const env of events) this.updateMeta(env);
@@ -6982,8 +6976,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         if (current.finalReplyAt !== undefined || current.orderId !== listed.orderId) continue;
         let final: ThreadEnvelope | undefined;
         try {
-          final = this.store.findLastEvent(current.file, (env) =>
-            env?.orderId === current.orderId && !!env.event && orderReplyView(env.event)?.final === true);
+          final = this.facts.finalReply(current.file, current.orderId);
         } catch (error) {
           this.log(`could not backfill final reply for ${current.threadId}: ${(error as Error).message}`);
           continue;

@@ -45,6 +45,8 @@ export interface OrderFacts {
    * author), so `agentId` is optional rather than defaulted.
    */
   reportExists(file: string, orderId: string, text: string, opts?: { agentId?: string; source?: "operator" }): ThreadEnvelope | undefined;
+  /** The last human-clarification question Order (`order.created` with `needsHuman`). */
+  clarificationQuestion(file: string, orderId: string): ThreadEnvelope | undefined;
   /** The last `order.overridden` that marks `final` for this agent. */
   overridden(file: string, orderId: string, agentId: string): ThreadEnvelope | undefined;
   /** The parent-side close recorded for a child Thread (`subthread.closed.childThreadId`). */
@@ -138,6 +140,11 @@ export class ScanOrderFacts implements OrderFacts {
       env.event.text === text &&
       (opts.agentId === undefined || env.event.agentId === opts.agentId) &&
       (opts.source === undefined || env.event.source === opts.source));
+  }
+
+  clarificationQuestion(file: string, orderId: string): ThreadEnvelope | undefined {
+    return this.store.findLastEvent(file, (env) => env.orderId === orderId && env.event.type === "order.created" &&
+      env.event.order.needsHuman === true);
   }
 
   overridden(file: string, orderId: string, agentId: string): ThreadEnvelope | undefined {

@@ -252,6 +252,16 @@ describe.each(implementations)("OrderFacts behaviour ($name)", ({ make }) => {
     });
   });
 
+  describe("clarificationQuestion", () => {
+    it("finds a needsHuman creation and ignores ordinary ones", () => {
+      const { file, facts, close } = setup([created("o1"), created("q1", 1, { needsHuman: true })]);
+      try {
+        expect(facts.clarificationQuestion(file, "q1")?.event).toMatchObject({ type: "order.created" });
+        expect(facts.clarificationQuestion(file, "o1")).toBeUndefined();
+      } finally { close(); }
+    });
+  });
+
   describe("reportExists", () => {
     it("matches the agent and text exactly", () => {
       const { file, facts, close } = setup([reported("o1", "done"), reported("o1", "operator note", { source: "operator" })]);
