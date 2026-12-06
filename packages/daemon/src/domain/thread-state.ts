@@ -1,0 +1,156 @@
+import { MAX_EARLIER_ADDRESSES, orderReplyView, recordedAddresses, type TargetState, type ThreadEnvelope, type ThreadEventBody, type ThreadMeta } from "@cafe/protocol";
+import { pushBounded } from "../bounded.ts";
+import { reportPreview } from "./thread-view.ts";
+
+/** Metadata keeps only recent reply/decline summaries; the JSONL log has the full history. */
+const MAX_META_REPLIES = 50;
+const MAX_META_DECLINES = 50;
+/** Attachments of every turn, listed on the Thread (deduplicated by id). */
+const MAX_META_ATTACHMENTS = 50;
+/**
+ * #261: events that change what an observer can see. `order.heartbeat` (and any other lease-only
+ * event) is deliberately absent: it renews liveness, not content, so it must not re-enter a digest.
+ */
+const CONTENT_ACTIVITY_EVENTS = new Set<string>([
+  "order.created",
+  "order.replaced",
+  "order.delivered",
+  "order.acked",
+  "order.replied",
+  "order.overridden",
+  "order.final-accepted",
+  "order.declined",
+  "order.failed",
+  "order.reported",
+  "order.cancelled",
+  "order.closed",
+  "subthread.closed",
+  "order.routed",
+]);
+export function isContentActivity(event: ThreadEventBody): boolean {
+  return CONTENT_ACTIVITY_EVENTS.has(event.type);
+}
+
+/** Transition the owned projection in place; the caller owns activity, caching and I/O. */
+export function applyThreadState(meta: ThreadMeta, env: ThreadEnvelope, addr: (id: string) => string | undefined, summarize: (body: string) => string): void {
+  const ev = env.event;
+  const setTargetState = (agentId: string, state: TargetState, onlyUpgrade = false) => {
+    const list = (meta.targetStates ??= []);
+    const entry = list.find((x) => x.agentId === agentId);
+    // r56: record the address while the target is known, so it still reads by name once removed.
+    const address = entry?.address ?? addr(agentId);
+    if (!entry) list.push({ agentId, state, ...(address ? { address } : {}) });
+    else {
+      if (!onlyUpgrade || entry.state === "pending") entry.state = state;
+      if (address && !entry.address) entry.address = address;
+    }
+  };
+  if (ev.type === "order.created" || ev.type === "order.replaced") {
+    // A new turn: the Thread now reflects this Order. The title stays on the
+    // first question so a multi-turn Thread is still recognisable in list views.
+    if (ev.order.turn < meta.turns) return;
+    if (ev.order.orderId !== meta.orderId || meta.turns === 0) {
+      const firstTurn = meta.turns === 0;
+      meta.orderId = ev.order.orderId;
+      // v4-20: the owner of this turn's Order, persisted (knownOrders is in memory and trimmed).
+      meta.orderHost = ev.order.from.host;
+      meta.turns = Math.max(meta.turns + 1, ev.order.turn);
+      if (firstTurn) {
+        meta.summary = summarize(ev.order.body);
+        meta.summaryTurn = ev.order.turn;
+      }
+      for (const a of ev.order.attachments ?? []) {
+        const list = (meta.attachments ??= []);
+        if (list.length < MAX_META_ATTACHMENTS && !list.some((x) => x.id === a.id)) list.push(a);
+      }
+      meta.turnStartedAt = ev.order.createdAt;
+      meta.origin = ev.order.origin;
+      meta.via = ev.order.via;
+      meta.provenanceVerified = ev.order.provenanceVerified;
+      meta.reason = undefined;
+      meta.router = undefined;
+      meta.status = "routing";
+      // r57: keep the names of this turn's parties before the per-turn lists reset.
+      if (!firstTurn) {
+        const earlier = new Map((meta.earlierAddresses ?? []).map((e) => [e.agentId, e.address]));
+        // Refresh the position of a party seen again, so the bound evicts the least recent first.
+        for (const [agentId, address] of recordedAddresses({ ...meta, earlierAddresses: undefined })) { earlier.delete(agentId); earlier.set(agentId, address); }
+        const kept = [...earlier].slice(-MAX_EARLIER_ADDRESSES).map(([agentId, address]) => ({ agentId, address }));
+        if (kept.length) meta.earlierAddresses = kept;
+      }
+      meta.replies = [];
+      meta.declines = [];
+      meta.targetStates = [];
+      meta.closedAt = undefined;
+      meta.finalReplyAt = undefined;
+      if (ev.type === "order.replaced") {
+        meta.mode = ev.decision.mode;
+        meta.reason = ev.decision.reason;
+        meta.router = ev.decision.router;
+        meta.status = "delivering";
+        for (const id of ev.decision.targets) {
+          if (!meta.targets.includes(id)) meta.targets.push(id);
+          setTargetState(id, "pending");
+        }
+      }
+    }
+    return;
+  }
+  // Late events from an earlier turn are recorded but do not change the Thread's state.
+  if (env.orderId !== meta.orderId) return;
+  switch (ev.type) {
+    case "order.routed":
+      meta.mode = ev.decision.mode;
+      meta.reason = ev.decision.reason;
+      meta.router = ev.decision.router;
+      for (const id of ev.decision.targets) if (!meta.targets.includes(id)) meta.targets.push(id);
+      for (const id of ev.decision.targets) setTargetState(id, "pending");
+      meta.status = "delivering";
+      break;
+    case "order.delivered":
+      if (meta.closedAt !== undefined) break;
+      if (!meta.targets.includes(ev.agentId)) meta.targets.push(ev.agentId);
+      setTargetState(ev.agentId, "pending");
+      break;
+    case "order.acked":
+      if (meta.status === "delivering" || meta.status === "routing") meta.status = "working";
+      if (meta.clarification && meta.turns > 1 && ev.agentId === meta.from.id) meta.clarification.acknowledged = true;
+      setTargetState(ev.agentId, "acked", true);
+      break;
+    case "order.replied":
+    case "order.overridden":
+    case "order.final-accepted": {
+      const reply = orderReplyView(ev);
+      if (!reply) break;
+      meta.firstReplyAt ??= env.at;
+      // #237: remember when this Order last answered (an operator override included: a person
+      // closing the loop is also a result). A reply after all child work is a report.
+      if (reply.final) meta.finalReplyAt = env.at;
+      if (reply.final) {
+        pushBounded(meta.replies, { agentId: reply.agentId, address: addr(reply.agentId), text: reply.text.slice(0, 600), at: env.at, ...(reply.source ? { source: reply.source } : {}) }, MAX_META_REPLIES);
+        if (meta.closedAt === undefined) setTargetState(reply.agentId, ev.type === "order.overridden" ? "overridden" : "replied");
+      }
+      break;
+    }
+    case "order.declined":
+      // A grace skip is not a decline: with a late reply the same agent would sit in both lists (#101).
+      // r55: `unavailable` (waiting at a dialog, timed out, shutting down) is not "this is not mine".
+      if (!ev.skipped) pushBounded(meta.declines, { agentId: ev.agentId, address: addr(ev.agentId), reason: ev.reason.slice(0, 300), at: env.at, ...(ev.unavailable ? { unavailable: true, ...(typeof ev.started === "boolean" ? { started: ev.started } : {}) } : {}) }, MAX_META_DECLINES);
+      setTargetState(ev.agentId, ev.skipped ? "skipped" : "declined");
+      break;
+    case "order.failed":
+      if (ev.agentId) setTargetState(ev.agentId, "failed");
+      break;
+    case "order.closed":
+      meta.status = ev.status;
+      meta.closedAt = env.at;
+      break;
+    case "order.reported": {
+      meta.reportedOrderId = env.orderId;
+      // #292: the conclusion itself, not only the fact that one exists. Bounded in the row; the
+      // whole text stays in the journal (`cafe thread`, `--order`).
+      meta.finalReport = reportPreview(env, ev, meta.status === "cancelled", addr(ev.agentId));
+      break;
+    }
+  }
+}
