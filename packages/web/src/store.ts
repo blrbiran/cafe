@@ -15,6 +15,9 @@ export interface State {
   /** The channel the Feed is showing (v4-11); `default` unless the URL says otherwise. */
   channel: string;
   error?: string;
+  /** #319: the daemon refused `initialize` (usually a version mismatch). Kept apart from the
+   *  transient `error` slot so a successful HTTP snapshot cannot erase the upgrade instruction. */
+  initializeError?: string;
   host: string;
   displayName?: string;
   isRoot: boolean;
@@ -395,14 +398,22 @@ function appendEvents(batch: ThreadEnvelope[], replay?: { startedAtCursor: strin
   const uniq = [...new Map(batch.map((e) => [e.eventId, e])).values()];
   set((s) => {
     // Use ring/delivery order, never wall-clock: peer clocks and replication can reorder `at`.
-    const lastEventId = replay && s.lastEventId !== replay.startedAtCursor
-      ? s.lastEventId : uniq[uniq.length - 1]!.eventId;
+    // The cursor advances to the batch tail unless a live frame OUTSIDE this batch arrived after
+    // the request began — that one is newer in transport order and must win. A live frame that is
+    // inside the batch is already accounted for by the tail.
+    const current = s.lastEventId;
+    const keepLive = replay && current !== undefined && current !== replay.startedAtCursor
+      && !uniq.some((e) => e.eventId === current);
+    const lastEventId = keepLive ? current : uniq[uniq.length - 1]!.eventId;
     const seen = new Set(s.events.map((e) => e.eventId));
     const fresh = uniq.filter((e) => !seen.has(e.eventId));
     const live = liveFromEvents(replay ? fresh : uniq, s.live);
-    // Sort during replay, where missing rows can straddle the head. Keep the usual live fast path.
-    const events = (replay ? [...fresh, ...s.events].sort((a, b) => b.at - a.at)
-      : [...fresh.sort((a, b) => b.at - a.at), ...s.events]).slice(0, 300);
+    // One bounded descending merge for both paths: a transport-later frame can carry an older
+    // `at` (cross-host clocks), and a blind prepend would put it above newer rows — the Live page
+    // renders in array order and reads "last update" from the head (#319).
+    const events = fresh.length
+      ? [...fresh, ...s.events].sort((a, b) => b.at - a.at).slice(0, 300)
+      : s.events;
     const openId = s.detail?.meta.threadId;
     const mine = openId ? uniq.filter((e) => e.threadId === openId) : [];
     if (!s.detail || !mine.length) return { live, events, lastEventId };
@@ -525,14 +536,29 @@ let hadConnection = false;
 /** The predecessor cursor of an in-flight reconnect replay; survives another disconnect. */
 let replayCursor: string | undefined;
 
+function scheduleConnect(): void {
+  const delay = Math.min(10_000, 500 * 2 ** retry++);
+  setTimeout(() => { if (ws === undefined) connect(); }, delay);
+}
+
 function connect(): void {
-  const sock = new WebSocket(wsUrl());
+  let sock: WebSocket;
+  try {
+    sock = new WebSocket(wsUrl());
+  } catch {
+    // A bad URL can throw before a socket exists or any close event fires.
+    httpFallback();
+    scheduleConnect();
+    return;
+  }
   ws = sock;
   let nextId = 1;
   sock.addEventListener("open", () => {
+    if (ws !== sock) return;
     sock.send(JSON.stringify({ id: nextId++, method: "initialize", params: { protocolVersion: PROTOCOL_VERSION, kind: "ui", token } }));
   });
   sock.addEventListener("message", (e) => {
+    if (ws !== sock) return;
     let frame: any;
     try {
       frame = JSON.parse(String(e.data));
@@ -546,16 +572,19 @@ function connect(): void {
     // Response to initialize: we are subscribed; take a fresh snapshot so nothing between load and subscribe is lost.
     if ("error" in frame) {
       if (frame.error?.code === "unauthorized") authState.markRequired();
-      set({ error: frame.error?.message ?? "initialize failed" });
       // The daemon answers an initialize error WITHOUT closing the socket (e.g. protocol
       // mismatch), so no close-driven fallback would ever fire: bootstrap over HTTP once (#319).
+      // The message lives in its own slot (a snapshot must not erase the upgrade instruction),
+      // and the refused socket is closed so the normal backoff path keeps retrying.
+      set({ initializeError: frame.error?.message ?? "initialize failed" });
       httpFallback();
+      try { sock.close(); } catch { /* already closed */ }
       return;
     }
     retry = 0;
     const reconnect = hadConnection;
     hadConnection = true;
-    set({ connected: true });
+    set({ connected: true, initializeError: undefined });
     void refresh();
     // Only a RE-connect replays history: the first subscription is covered by the snapshot.
     // The successor takes over the pending cursor, so a replay interrupted by another disconnect
@@ -575,8 +604,7 @@ function connect(): void {
     ws = undefined;
     set({ connected: false });
     httpFallback();
-    const delay = Math.min(10_000, 500 * 2 ** retry++);
-    setTimeout(() => { if (ws === undefined) connect(); }, delay);
+    scheduleConnect();
   });
 }
 
@@ -595,10 +623,11 @@ export function start(): void {
   // #319: the initialize response already triggers a refresh that covers everything up to the
   // subscription; a second full bootstrap here doubled the healthy-start requests. If the socket
   // never establishes (proxy blocks WS, daemon serves HTTP only) or opens but stalls without
-  // answering, a bounded timer falls back to one HTTP bootstrap.
-  connect();
+  // answering, a bounded timer falls back to one HTTP bootstrap. Arm it before connecting so a
+  // synchronous constructor throw cannot leave the page without a fallback.
   const fallback = setTimeout(httpFallback, 1500);
   fallback.unref?.();
+  connect();
 }
 
 /** Re-fetch the snapshot after a settings write (display names, router). */

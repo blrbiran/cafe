@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 
@@ -24,12 +24,10 @@ class FakeSocket {
   static autoOpen = true;
   listeners = new Map<string, Array<(e?: unknown) => void>>();
   sent: string[] = [];
-  constructor(url: string) {
-    this.url = url;
+  constructor() {
     FakeSocket.instances.push(this);
     if (FakeSocket.autoOpen) queueMicrotask(() => this.emit("open"));
   }
-  url: string;
   addEventListener(type: string, fn: (e?: unknown) => void): void {
     const list = this.listeners.get(type) ?? [];
     list.push(fn);
@@ -76,9 +74,12 @@ function mockWorld(plan: FetchPlan = {}) {
   return calls;
 }
 
-const settle = () => new Promise((r) => setTimeout(r, 30));
+const settle = () => vi.advanceTimersByTimeAsync(0);
 
+beforeEach(() => { vi.useFakeTimers(); });
 afterEach(() => {
+  vi.clearAllTimers();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.resetModules();
   FakeSocket.instances = [];
@@ -98,13 +99,48 @@ describe("web boot and reconnect gap (#319)", () => {
     expect(calls.filter((p) => p.startsWith("/api/teams")).length).toBe(1);
   });
 
+  it("opens but never answers initialize: one HTTP bootstrap after the boot timer", async () => {
+    const calls = mockWorld();
+    class SilentSocket extends FakeSocket {
+      override send(data: string): void {
+        // Never answer initialize, never close.
+        this.sent.push(data);
+      }
+    }
+    vi.stubGlobal("WebSocket", SilentSocket);
+    const store = await import("../packages/web/src/store.ts");
+    store.start();
+    await settle();
+    expect(store.getState().loaded).toBe(false);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(store.getState().loaded).toBe(true);
+    expect(calls.filter((p) => p.startsWith("/api/snapshot")).length).toBe(1);
+  });
+
+  it("fires only one HTTP bootstrap when close and the boot timer both trigger it", async () => {
+    const calls = mockWorld();
+    class ClosySocket extends FakeSocket {
+      override send(data: string): void {
+        this.sent.push(data);
+        // Refuse by closing immediately, leaving the 1.5 s timer to fire later too.
+        queueMicrotask(() => this.close());
+      }
+    }
+    vi.stubGlobal("WebSocket", ClosySocket);
+    const store = await import("../packages/web/src/store.ts");
+    store.start();
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(calls.filter((p) => p.startsWith("/api/snapshot")).length).toBe(1);
+    expect(store.getState().loaded).toBe(true);
+  });
+
   it("still bootstraps over HTTP when the WebSocket never opens", async () => {
     FakeSocket.autoOpen = false;
     const calls = mockWorld();
     const store = await import("../packages/web/src/store.ts");
     store.start();
     // The socket exists but never opens nor closes yet: the bounded HTTP fallback must not wait for it.
-    await new Promise((r) => setTimeout(r, 1550));
+    await vi.advanceTimersByTimeAsync(1500);
     expect(store.getState().loaded).toBe(true);
     expect(calls.filter((p) => p.startsWith("/api/snapshot")).length).toBe(1);
   });
@@ -123,8 +159,8 @@ describe("web boot and reconnect gap (#319)", () => {
     // Reconnect: the old socket closes, a new one initializes, and the ring no longer has e1.
     miss = true;
     sock.close();
-    await new Promise((r) => setTimeout(r, 650));
-    expect(FakeSocket.instances.length).toBe(2);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(FakeSocket.instances).toHaveLength(2);
     await settle();
     expect(store.getState().eventsGap).toBe(true);
     // A snapshot refresh does not rebuild Live: the notice must survive it.
@@ -156,7 +192,9 @@ describe("web boot and reconnect gap (#319)", () => {
     store.start();
     await settle();
     expect(store.getState().loaded).toBe(true);
-    // applySnapshot clears the transient initialize error once HTTP data lands (existing behavior).
+    // The actionable mismatch message survives the HTTP snapshot and is kept apart from the
+    // transient error slot (#319 review).
+    expect(store.getState().initializeError).toContain("upgrade");
     expect(calls.filter((p) => p.startsWith("/api/snapshot")).length).toBe(1);
   });
 
@@ -174,7 +212,7 @@ describe("web boot and reconnect gap (#319)", () => {
     expect(seen).toEqual([]);
     // Reconnect replays exactly once, from the cursor the old connection last applied.
     sock.close();
-    await new Promise((r) => setTimeout(r, 650));
+    await vi.advanceTimersByTimeAsync(500);
     await settle();
     expect(seen).toEqual(["e1"]);
     expect(store.getState().events.map((e) => e.eventId)).toEqual(["e2", "e1"]);
@@ -185,17 +223,13 @@ describe("web boot and reconnect gap (#319)", () => {
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
     const seen: string[] = [];
-    // Release the first response during the reconnect delay: it must not appear even before a
-    // successor replaces the closed socket. The successor gets an independent replay.
+    // A realistic ring: history returns everything after the requested cursor, in append order.
     const ring = [envelope("e1", 1000), envelope("e2", 2000), envelope("e3", 3000)];
     mockWorld({ history: async (after) => {
       seen.push(after);
-      if (seen.length === 1) {
-        await gate;
-        return { events: [ring[1]!], gap: false };
-      }
+      if (seen.length === 1) await gate;
       const at = ring.findIndex((e) => e.eventId === after);
-      return { events: at >= 0 ? ring.slice(at + 1, 2) : [], gap: at < 0 };
+      return { events: at >= 0 ? ring.slice(at + 1) : [], gap: at < 0 };
     } });
     const store = await import("../packages/web/src/store.ts");
     store.start();
@@ -205,22 +239,61 @@ describe("web boot and reconnect gap (#319)", () => {
     await settle();
     // Reconnect #1 starts a held history request from e1.
     sock.close();
-    await new Promise((r) => setTimeout(r, 650));
+    await vi.advanceTimersByTimeAsync(500);
     await settle();
     expect(seen).toEqual(["e1"]);
     const second = FakeSocket.instances[1]!;
+    // That connection dies too while its replay is still held. Its successor takes over the
+    // unconfirmed predecessor cursor (e1), even though lastEventId moved to e3 in the meantime.
+    second.notify("thread/event", { env: envelope("e3", 500) });
+    await settle();
+    expect(store.getState().lastEventId).toBe("e3");
+    // Keep the Live presentation ordered while the socket's cursor follows transport order.
+    expect(store.getState().events.map((e) => e.eventId)).toEqual(["e1", "e3"]);
     // A response after close still belongs to the dead socket, even before its successor exists.
     second.close();
     release();
     await settle();
-    expect(store.getState().events.map((e) => e.eventId)).toEqual(["e1"]);
-    expect(FakeSocket.instances).toHaveLength(2);
-    await new Promise((r) => setTimeout(r, 600));
+    expect(store.getState().lastEventId).toBe("e3");
+    await vi.advanceTimersByTimeAsync(500);
     const third = FakeSocket.instances[2]!;
-    third.notify("thread/event", { env: envelope("e3", 500) }); // transport order, not wall-clock
+    expect(third).toBeDefined();
     await settle();
+    // Both replays asked from e1. The dead connection's response is dropped; the live one
+    // applies e2 (deduped e3). The cursor stays on the transport-newest live frame.
     expect(seen).toEqual(["e1", "e1"]);
     expect(store.getState().lastEventId).toBe("e3");
-    expect(store.getState().events.map((e) => e.eventId).sort()).toEqual(["e1", "e2", "e3"]);
+    expect(store.getState().events.map((e) => e.eventId)).toEqual(["e2", "e1", "e3"]);
+  });
+
+  it("keeps a live frame that arrived during the replay and does not let an older tail regress it", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const seen: string[] = [];
+    mockWorld({ history: async (after) => {
+      seen.push(after);
+      await gate;
+      return { events: [envelope("e2", 2000)], gap: false };
+    } });
+    const store = await import("../packages/web/src/store.ts");
+    store.start();
+    await settle();
+    const sock = FakeSocket.instances[0]!;
+    sock.notify("thread/event", { env: envelope("e1", 1000) });
+    await settle();
+    sock.close();
+    await vi.advanceTimersByTimeAsync(500);
+    await settle();
+    expect(seen).toEqual(["e1"]);
+    // The current socket's replay is held; a live envelope arrives with a transport-newer id but
+    // an OLDER wall-clock (cross-host clocks). It is outside the replayed batch and must win.
+    FakeSocket.instances[1]!.notify("thread/event", { env: envelope("e9", 0) });
+    await settle();
+    expect(store.getState().lastEventId).toBe("e9");
+    release();
+    await settle();
+    expect(seen).toEqual(["e1"]);
+    expect(store.getState().lastEventId).toBe("e9");
+    expect(store.getState().events.map((e) => e.eventId)).toEqual(["e2", "e1", "e9"]);
   });
 });

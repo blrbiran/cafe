@@ -112,7 +112,7 @@ export function LivePage() {
         </div>
         <div className="grow" />
         <span className="hint flex items-center gap-1.5">
-          <span className="dot" data-dot={paused ? undefined : "ok"} />
+          <span className="dot" data-dot={eventsGap ? "warn" : paused ? undefined : "ok"} />
           <SyncedAgo latest={latest} />
         </span>
         <button type="button" className="btn-sm" onClick={togglePause}>
