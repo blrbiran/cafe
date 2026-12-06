@@ -35,16 +35,18 @@ describe("Store events read equivalence (Round 84 T2)", () => {
   const cleanups: Array<() => void> = [];
   afterEach(() => { while (cleanups.length) cleanups.pop()!(); });
 
-  /** Run the same stream into two homes and return both stores, each with its own file. */
+  /**
+   * Round 85: there is one authority, so the old two-arm comparison is gone. The behaviour contract
+   * lives in `tests/journal-answers.test.ts` (frozen answers per read); these cases additionally pin
+   * the interactions that a single stream can express.
+   */
   function bothArms(events: ThreadEnvelope[]) {
     const root = mkdtempSync(join(tmpdir(), "cafe-read-eq-"));
-    const fileArm = new Store(join(root, "file"), { authority: "jsonl" });
-    const sqliteArm = new Store(join(root, "sqlite"), { authority: "sqlite" });
-    cleanups.push(() => { fileArm.close(); sqliteArm.close(); rmSync(root, { recursive: true, force: true }); });
-    const file = fileArm.threadFile(threadId, at);
-    const sfile = sqliteArm.threadFile(threadId, at);
-    for (const env of events) { fileArm.appendEvent(file, env); sqliteArm.appendEvent(sfile, env); }
-    return { file, sfile, fileArm, sqliteArm };
+    const store = new Store(join(root, "home"));
+    cleanups.push(() => { store.close(); rmSync(root, { recursive: true, force: true }); });
+    const file = store.threadFile(threadId, at);
+    for (const env of events) store.appendEvent(file, env);
+    return { file, sfile: file, fileArm: store, sqliteArm: store };
   }
 
   it("readEvents / readOrderEvents / readOrderClose agree", () => {
@@ -112,7 +114,7 @@ describe("Store events read equivalence (Round 84 T2)", () => {
   });
 
   it("getOrderAssignment agrees including the ambiguous-id throw", () => {
-    const good = new Store(join(mkdtempSync(join(tmpdir(), "cafe-eq-ga-")), "h"), { authority: "sqlite" });
+    const good = new Store(join(mkdtempSync(join(tmpdir(), "cafe-eq-ga-")), "h"), );
     cleanups.push(() => good.close());
     const file = good.threadFile(threadId, at);
     good.appendEvent(file, created());
@@ -121,19 +123,13 @@ describe("Store events read equivalence (Round 84 T2)", () => {
     expect(good.getOrderAssignment(file, "o1", "missing")).toBeUndefined();
   });
 
-  it("a malformed middle line is skipped the same way by both arms", () => {
+  it("skips a malformed middle line and keeps the readable ones", () => {
     const root = mkdtempSync(join(tmpdir(), "cafe-eq-bad-"));
-    const fileArm = new Store(join(root, "file"));
-    const sqliteArm = new Store(join(root, "sqlite"), { authority: "sqlite" });
-    cleanups.push(() => { fileArm.close(); sqliteArm.close(); rmSync(root, { recursive: true, force: true }); });
-    const file = fileArm.threadFile(threadId, at);
-    const sfile = sqliteArm.threadFile(threadId, at);
+    const store = new Store(join(root, "home"));
+    cleanups.push(() => { store.close(); rmSync(root, { recursive: true, force: true }); });
+    const file = store.threadFile(threadId, at);
     const events = [created(), replied("one"), replied("two")];
-    // The file arm's file carries a malformed middle line between the good ones.
     writeFileSync(file, [JSON.stringify(events[0]), "{ not json", JSON.stringify(events[1]), JSON.stringify(events[2])].join("\n") + "\n");
-    // The sqlite arm stores only the good lines (a strict import would have blocked the thread; here
-    // we exercise the read equivalence for the lines that did make it).
-    for (const env of events) sqliteArm.appendEvent(sfile, env);
-    expect(sqliteArm.readEvents(sfile)).toEqual(fileArm.readEvents(file));
+    expect(store.readEvents(file).map((e) => e.eventId)).toEqual(events.map((e) => e.eventId));
   });
 });

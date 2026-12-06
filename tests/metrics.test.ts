@@ -19,8 +19,11 @@ interface Metrics {
   snapshotMs: number;
   searchMs: number;
   eventLoopLagMs: number;
-  journalIndex?: { files: number; hits: number; misses: number; rebuilds: number; readLines: number; readBytes: number } | null;
-  eventsAuthority?: { jsonl: number; sqlite: number; authorityScans: number; migration: { done: boolean; migrated: number; failed: number } | null };
+  eventAuthority?: {
+    threads: number; events: number; bytes: number;
+    exportLagSeq: number; exportFailures: number;
+    imported: number; importSkipped: number; importConflicts: number; externalAppends: number;
+  };
 }
 
 async function health(addr: string): Promise<{ ok: boolean; metrics?: Metrics }> {
@@ -48,26 +51,20 @@ describe("health metrics", () => {
     expect(h.metrics!.metaWrites).toBeGreaterThan(0);
     expect(h.metrics!.metaBytes).toBeGreaterThan(0);
     expect(h.metrics!.eventLoopLagMs).toBeGreaterThanOrEqual(0);
-    // Round 82: the index's read counters are how an unattended Host shows whether exact reads
-    // have degraded to scans. These are journal-index reads, not heap or fallback-scan I/O.
-    // `new Store(home)` always enables the index, so this daemon reports an object; a daemon with
-    // the index disabled would report null, which is covered directly at the Store level below.
-    expect(h.metrics!.journalIndex).not.toBeNull();
-    // One exact read afterwards must move its counters; a counter that never moves would leave an
-    // unattended Host unable to tell scan from index.
-    const file = d.daemon.store.getThread(res.threadId)!.file;
-    d.daemon.store.findEventById(file, "no-such-event");
-    const after = (await health(d.addr)).metrics!.journalIndex!;
-    expect(after.readLines + after.readBytes + after.hits + after.rebuilds).toBeGreaterThan(0);
+    // Round 85: the authority reports its own size and export state, so an unattended Host can tell
+    // "this Thread is in SQLite" from "it is still only a file".
+    expect(h.metrics!.eventAuthority).toBeDefined();
+    expect(h.metrics!.eventAuthority!.events).toBeGreaterThanOrEqual(3);
+    expect(h.metrics!.eventAuthority!.exportLagSeq).toBe(0);
   });
 
-  // A disabled Store is the only producer of `journalIndex: null`; assert that mapping here so the
-  // HTTP shape is not pinned by a branch production can never reach.
-  it("reports no journal-index counters when the index is disabled", () => {
+  // Round 85: the journal index is gone. The equivalent surface is the event authority's own
+  // counters, asserted here directly so the HTTP shape is not the only proof.
+  it("reports event-authority counters from a fresh Store", () => {
     const home = mkdtempSync(join(tmpdir(), "cafe-metrics-noindex-"));
-    const store = new Store(home, { journalIndex: false });
+    const store = new Store(home);
     try {
-      expect(store.journalIndexStats()).toBeUndefined();
+      expect(store.eventsMetrics()).toMatchObject({ threads: 0, events: 0, exportLagSeq: 0, importSkipped: 0 });
     } finally {
       store.close();
       rmSync(home, { recursive: true, force: true });
@@ -96,16 +93,17 @@ describe("health metrics", () => {
     expect(stats.truncated).toBe(false);
   });
 
-  it("reports the events authority split and migration state", async () => {
+  it("reports the event authority's import and export state", async () => {
     const d = await startDaemon("pc1");
     cleanup.push(d.stop);
     const body = await health(d.addr);
-    expect(body.metrics?.eventsAuthority).toBeDefined();
-    const a = body.metrics!.eventsAuthority!;
-    // A default daemon runs the jsonl authority; nothing is migrated.
-    expect(a.jsonl + a.sqlite).toBeGreaterThanOrEqual(0);
-    expect(a.migration).toBeNull();
-    expect(a.authorityScans).toBeGreaterThanOrEqual(0);
+    expect(body.metrics?.eventAuthority).toBeDefined();
+    const a = body.metrics!.eventAuthority!;
+    // A fresh daemon imports on first touch; nothing is skipped and nothing is lagging yet.
+    expect(a.importSkipped).toBeGreaterThanOrEqual(0);
+    expect(a.importConflicts).toBeGreaterThanOrEqual(0);
+    expect(a.exportLagSeq).toBeGreaterThanOrEqual(0);
+    expect(a.exportFailures).toBe(0);
   });
 });
 // #86: one flat object mixed "since this start" counters, database totals and last-operation

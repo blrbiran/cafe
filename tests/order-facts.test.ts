@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
 import type { OrderFacts } from "../packages/daemon/src/order-facts.ts";
-import { ProjectionOrderFacts } from "../packages/daemon/src/order-facts.ts";
+import { SqlOrderFacts } from "../packages/daemon/src/order-facts.ts";
 
 /**
  * Round 83 S1: one behaviour fixture for every named fact query. Each case is raw journal bytes plus
@@ -19,8 +19,12 @@ const host = "h1";
 const from = { id: "cli:owner", address: "cli@h1", host };
 
 let seq = 0;
-function env(orderId: string, event: Record<string, unknown>, when = at + ++seq, extra: Partial<ThreadEnvelope> = {}): ThreadEnvelope {
-  return { eventId: `${String(event.type)}-${orderId}-${seq}`, threadId, orderId, host, at: when, event, ...extra } as unknown as ThreadEnvelope;
+function env(orderId: string, event: Record<string, unknown>, when?: number, extra: Partial<ThreadEnvelope> = {}): ThreadEnvelope {
+  // The id must advance on every call, including one that supplies an explicit timestamp: the
+  // authority now rejects two different payloads under one id, which an earlier helper relied on not
+  // happening because the journal was append-only.
+  seq++;
+  return { eventId: `${String(event.type)}-${orderId}-${seq}`, threadId, orderId, host, at: when ?? at + seq, event, ...extra } as unknown as ThreadEnvelope;
 }
 
 const order = (orderId: string, turn = 1, extra: Record<string, unknown> = {}) => ({
@@ -50,40 +54,26 @@ const childClosed = (parentOrderId: string, childThreadId: string, parentThreadI
 
 const jsonl = (events: ThreadEnvelope[]): string => events.map((e) => JSON.stringify(e)).join("\n") + "\n";
 
-type Impl = { name: string; make: (home: string) => { facts: OrderFacts; close(): void } };
-
 /**
- * The scan implementation is the reference; the projection runs the identical table. The fixture
- * writes the journal through `appendEvent` so the projection is populated the way production does.
+ * Round 85: there is one implementation now. The table still runs — it is the behaviour spec for
+ * every named query — but it points at the SQL implementation rather than comparing two arms.
  */
-const implementations: Impl[] = [
-  {
-    name: "scan",
-    make: (home) => {
-      const store = new Store(home, { journalIndex: false });
-      return { facts: store.orderFacts, close: () => store.close() };
-    },
-  },
-  {
-    name: "projection",
-    make: (home) => {
-      const store = new Store(home, { journalIndex: false });
-      return { facts: new ProjectionOrderFacts(store), close: () => store.close() };
-    },
-  },
-];
+const make = (home: string): { facts: OrderFacts; close(): void } => {
+  const store = new Store(home);
+  return { facts: new SqlOrderFacts(store), close: () => store.close() };
+};
 
-describe.each(implementations)("OrderFacts behaviour ($name)", ({ make }) => {
+describe("OrderFacts behaviour (sql)", () => {
   const dirs: string[] = [];
   const setup = (events: ThreadEnvelope[]) => {
     const dir = mkdtempSync(join(tmpdir(), "cafe-facts-"));
     dirs.push(dir);
     const file = join(dir, `${threadId}.jsonl`);
-    // Populate through appendEvent so a projection implementation sees the same bytes the scan does.
-    const writer = new Store(join(dir, "writer"), { journalIndex: false });
+    // Populate through appendEvent: one Store owns the SQLite authority and the export it writes.
+    const { facts, close } = make(join(dir, "store"));
+    const writer = new Store(join(dir, "store"));
     for (const e of events) writer.appendEvent(file, e);
     writer.close();
-    const { facts, close } = make(join(dir, "store"));
     return { file, facts, close };
   };
   afterEach(() => {

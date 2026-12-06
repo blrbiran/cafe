@@ -1,7 +1,6 @@
 import { orderReplyView, type ThreadEnvelope } from "@cafe/protocol";
-import { fileSignature } from "./journal-index.ts";
-import { statSync } from "node:fs";
 import type { Store, OrderResultMarkers } from "./store.ts";
+import { textHash } from "./event-columns.ts";
 
 /**
  * Round 83: the named facts the daemon actually asks of a Thread journal (#319 route B).
@@ -68,43 +67,41 @@ export interface DeliveryEvidenceFilter {
   protectedIdentity?: boolean;
 }
 
-const creates = (orderId: string) => (env: ThreadEnvelope): boolean =>
-  (env.event.type === "order.created" && env.event.order.orderId === orderId) ||
-  (env.event.type === "order.replaced" && env.event.order.orderId === orderId);
-
 /**
- * Whether this envelope is a final answer a reader can show. `orderReplyView` already folds the
- * operator override into a final reply; a reply that is `auditOnly` or still `awaitingOwner` is not
- * one (the same rule the result projection uses), so the explicit `final` flag alone is not enough.
+ * The one implementation. Every method is a single indexed query: "the newest row of this type
+ * matching these columns", plus a re-read of that row's json when the caller needs an envelope.
+ *
+ * `orderReplyView` still decides "is this a final answer a reader can show", because that rule is a
+ * property of the event, not of the query: an `auditOnly` or `awaitingOwner` reply is present in the
+ * table but is not an answer.
  */
-const isFinalReply = (env: ThreadEnvelope): boolean => {
-  const reply = orderReplyView(env.event);
-  return reply?.final === true && reply.type === "order.replied";
-};
-
-/**
- * The reference implementation: each answer is the original backward scan, predicate unchanged.
- * This is the control arm — a projection implementation must return the same value for the same
- * journal bytes.
- */
-export class ScanOrderFacts implements OrderFacts {
-  // Node's type stripping rejects parameter properties; the field is declared and assigned in full.
+export class SqlOrderFacts implements OrderFacts {
   private readonly store: Store;
 
   constructor(store: Store) {
     this.store = store;
   }
 
+  private newest(file: string, sql: string, ...args: Array<string | number>): ThreadEnvelope | undefined {
+    return this.store.readNewestEvent(file, sql, ...args);
+  }
+
   creation(file: string, orderId: string): ThreadEnvelope | undefined {
-    return this.store.findLastEvent(file, (env) => env.orderId === orderId && creates(orderId)(env));
+    return this.newest(file,
+      "SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND type IN ('order.created','order.replaced') AND (json_extract(json, '$.event.order.orderId') = ?) ORDER BY seq DESC LIMIT 1",
+      orderId, orderId);
   }
 
   replacementOf(file: string, orderId: string): ThreadEnvelope | undefined {
-    return this.store.findLastEvent(file, (env) => env.event.type === "order.replaced" && env.event.previousOrderId === orderId);
+    return this.newest(file,
+      "SELECT json FROM events WHERE thread_id = ? AND type = 'order.replaced' AND previous_order_id = ? ORDER BY seq DESC LIMIT 1", orderId);
   }
 
   finalReply(file: string, orderId: string): ThreadEnvelope | undefined {
-    return this.store.findLastEvent(file, (env) => env.orderId === orderId && isFinalReply(env));
+    // `final_answer` is the indexed form of `orderReplyView(...)?.final === true`, so this is one row
+    // rather than a bounded walk that could drop an old final behind many newer non-final replies.
+    return this.newest(file,
+      "SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND final_answer = 1 ORDER BY seq DESC LIMIT 1", orderId);
   }
 
   resultMarkers(file: string, orderId: string): OrderResultMarkers {
@@ -116,150 +113,56 @@ export class ScanOrderFacts implements OrderFacts {
   }
 
   delivery(file: string, orderId: string, agentId: string, host: string, protectedIdentity = false): ThreadEnvelope | undefined {
-    return this.store.findLastEvent(file, (env) => env.orderId === orderId && env.host === host &&
-      env.event.type === "order.delivered" && env.event.agentId === agentId &&
-      (!protectedIdentity || env.event.protectedIdentity === true));
+    return this.newest(file,
+      `SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND type = 'order.delivered' AND agent_id = ? AND host = ?${protectedIdentity ? " AND protected = 1" : ""} ORDER BY seq DESC LIMIT 1`,
+      orderId, agentId, host);
   }
 
   deliveryEvidence(file: string, filter: DeliveryEvidenceFilter): ThreadEnvelope | undefined {
-    return this.store.findLastEvent(file, (env) => env.orderId === filter.orderId && env.event.type === "order.delivered" &&
-      (filter.threadId === undefined || env.threadId === filter.threadId) &&
-      (filter.host === undefined || env.host === filter.host) &&
-      (filter.eventHostId === undefined || env.eventHostId === filter.eventHostId) &&
-      (filter.agentId === undefined || env.event.agentId === filter.agentId) &&
-      (filter.assignmentId === undefined || env.event.assignmentId === filter.assignmentId) &&
-      (!filter.requireAssignmentId || !!env.event.assignmentId) &&
-      (!filter.protectedIdentity || env.event.protectedIdentity === true));
+    const where = ["order_id = ?", "type = 'order.delivered'"];
+    const args: Array<string | number> = [filter.orderId];
+    const add = (column: string, value: string | boolean | undefined) => {
+      if (value === undefined) return;
+      where.push(`${column} = ?`);
+      args.push(typeof value === "boolean" ? (value ? 1 : 0) : value);
+    };
+    add("thread_id", filter.threadId);
+    add("host", filter.host);
+    add("event_host_id", filter.eventHostId);
+    add("agent_id", filter.agentId);
+    add("assignment_id", filter.assignmentId);
+    if (filter.requireAssignmentId) where.push("assignment_id IS NOT NULL");
+    add("protected", filter.protectedIdentity);
+    return this.newest(file, `SELECT json FROM events WHERE thread_id = ? AND ${where.join(" AND ")} ORDER BY seq DESC LIMIT 1`, ...args);
   }
 
   clarificationAnswer(file: string, host?: string): ThreadEnvelope | undefined {
-    return this.store.findLastEvent(file, (env) => env.event.type === "order.created" &&
-      !!env.event.order.clarificationRecipient && (host === undefined || env.event.order.from.host === host));
+    return this.newest(file,
+      `SELECT json FROM events WHERE thread_id = ? AND type = 'order.created' AND clarification_recipient = 1${host !== undefined ? " AND from_host = ?" : ""} ORDER BY seq DESC LIMIT 1`,
+      ...(host !== undefined ? [host] : []));
   }
 
   reportExists(file: string, orderId: string, text: string, opts: { agentId?: string; source?: "operator" } = {}): ThreadEnvelope | undefined {
-    return this.store.findLastEvent(file, (env) => env.orderId === orderId && env.event.type === "order.reported" &&
-      env.event.text === text &&
-      (opts.agentId === undefined || env.event.agentId === opts.agentId) &&
-      (opts.source === undefined || env.event.source === opts.source));
+    const where = ["order_id = ?", "type = 'order.reported'", "text_hash = ?"];
+    const args: Array<string | number> = [orderId, textHash(text)];
+    if (opts.agentId !== undefined) { where.push("agent_id = ?"); args.push(opts.agentId); }
+    if (opts.source !== undefined) { where.push("source = ?"); args.push(opts.source); }
+    return this.newest(file, `SELECT json FROM events WHERE thread_id = ? AND ${where.join(" AND ")} ORDER BY seq DESC LIMIT 1`, ...args);
   }
 
   clarificationQuestion(file: string, orderId: string): ThreadEnvelope | undefined {
-    return this.store.findLastEvent(file, (env) => env.orderId === orderId && env.event.type === "order.created" &&
-      env.event.order.needsHuman === true);
+    return this.newest(file,
+      "SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND type = 'order.created' AND needs_human = 1 ORDER BY seq DESC LIMIT 1", orderId);
   }
 
   overridden(file: string, orderId: string, agentId: string): ThreadEnvelope | undefined {
-    return this.store.findLastEvent(file, (env) => env.orderId === orderId && env.event.type === "order.overridden" &&
-      env.event.final && env.event.targetAgentId === agentId);
+    return this.newest(file,
+      "SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND type = 'order.overridden' AND final = 1 AND target_agent_id = ? ORDER BY seq DESC LIMIT 1",
+      orderId, agentId);
   }
 
   childClosed(file: string, childThreadId: string): ThreadEnvelope | undefined {
-    return this.store.findLastEvent(file, (env) => env.event.type === "subthread.closed" && env.event.childThreadId === childThreadId);
-  }
-}
-
-/**
- * The projection-backed implementation. It answers a named query from the derived row **only** when
- * the Thread's byte cursor still describes the file on disk; otherwise every call falls back to the
- * scan. Answers that need a whole envelope re-read the journal at the exact `eventId` the projection
- * points to and verify it, so a projection can never return a different event than the journal holds.
- */
-export class ProjectionOrderFacts implements OrderFacts {
-  private readonly store: Store;
-  private readonly scan: ScanOrderFacts;
-
-  constructor(store: Store) {
-    this.store = store;
-    this.scan = new ScanOrderFacts(store);
-  }
-
-  /** The journal's byte cursor still matches the file, and the projection knows this Thread. */
-  private live(file: string, threadId: string): boolean {
-    const row = this.store.threadJournalRow(threadId);
-    if (!row || row.file !== file) return false;
-    try {
-      return fileSignature(statSync(file)) === row.signature;
-    } catch {
-      return false;
-    }
-  }
-
-  /**
-   * The envelope at a recorded byte offset, verified by event id. This is the whole point of the
-   * projection: locating the line must be an O(1) read, not a backward scan of the journal.
-   */
-  private event(file: string, eventId: string | undefined, offset: number | undefined): ThreadEnvelope | undefined {
-    if (!eventId || offset === undefined) return undefined;
-    const found = this.store.readAtOffsets(file, [offset])?.[0];
-    return found?.eventId === eventId ? found : undefined;
-  }
-
-  creation(file: string, orderId: string): ThreadEnvelope | undefined {
-    const row = this.store.orderFactRow(orderId);
-    if (!row || !this.live(file, row.threadId)) return this.scan.creation(file, orderId);
-    // A projection row without a creation is a real "not folded yet", so fall back rather than
-    // answering "no creation".
-    return this.event(file, row.creationEventId, row.creationOffset) ?? this.scan.creation(file, orderId);
-  }
-
-  replacementOf(file: string, orderId: string): ThreadEnvelope | undefined {
-    const row = this.store.orderFactRow(orderId);
-    if (!row || !this.live(file, row.threadId)) return this.scan.replacementOf(file, orderId);
-    return this.event(file, row.replacedByEventId, row.replacedByOffset) ?? this.scan.replacementOf(file, orderId);
-  }
-
-  finalReply(file: string, orderId: string): ThreadEnvelope | undefined {
-    const row = this.store.orderFactRow(orderId);
-    if (!row || !this.live(file, row.threadId)) return this.scan.finalReply(file, orderId);
-    return this.event(file, row.finalReplyEventId, row.finalReplyOffset) ?? this.scan.finalReply(file, orderId);
-  }
-
-  resultMarkers(file: string, orderId: string): OrderResultMarkers {
-    const row = this.store.orderFactRow(orderId);
-    if (!row || !this.live(file, row.threadId)) return this.scan.resultMarkers(file, orderId);
-    return { reported: row.hasReport, finalReplyAt: row.finalReplyAt };
-  }
-
-  close(file: string, orderId: string): ThreadEnvelope | undefined {
-    const row = this.store.orderFactRow(orderId);
-    if (!row || !this.live(file, row.threadId)) return this.scan.close(file, orderId);
-    return this.event(file, row.closeEventId, row.closeOffset) ?? this.scan.close(file, orderId);
-  }
-
-  delivery(file: string, orderId: string, agentId: string, host: string, protectedIdentity = false): ThreadEnvelope | undefined {
-    const fact = this.store.orderFactRow(orderId);
-    if (!fact || !this.live(file, fact.threadId)) return this.scan.delivery(file, orderId, agentId, host, protectedIdentity);
-    const row = this.store.orderDeliveryRow(orderId, agentId, host);
-    if (!row || (protectedIdentity && !row.protectedIdentity)) return this.scan.delivery(file, orderId, agentId, host, protectedIdentity);
-    return this.event(file, row.deliveredEventId, row.deliveredOffset) ?? this.scan.delivery(file, orderId, agentId, host, protectedIdentity);
-  }
-
-  deliveryEvidence(file: string, filter: DeliveryEvidenceFilter): ThreadEnvelope | undefined {
-    // The projection does not carry the Thread / emitting-host / source-host columns this check
-    // needs, so it must not answer it. This is the documented boundary in the v3 design §3.1.
-    return this.scan.deliveryEvidence(file, filter);
-  }
-
-  clarificationAnswer(file: string, host?: string): ThreadEnvelope | undefined {
-    return this.scan.clarificationAnswer(file, host);
-  }
-
-  clarificationQuestion(file: string, orderId: string): ThreadEnvelope | undefined {
-    return this.scan.clarificationQuestion(file, orderId);
-  }
-
-  reportExists(file: string, orderId: string, text: string, opts: { agentId?: string; source?: "operator" } = {}): ThreadEnvelope | undefined {
-    return this.scan.reportExists(file, orderId, text, opts);
-  }
-
-  overridden(file: string, orderId: string, agentId: string): ThreadEnvelope | undefined {
-    return this.scan.overridden(file, orderId, agentId);
-  }
-
-  childClosed(file: string, childThreadId: string): ThreadEnvelope | undefined {
-    const row = this.store.subthreadClosedRow(childThreadId);
-    if (!row) return this.scan.childClosed(file, childThreadId);
-    return this.event(file, row.eventId, row.offset) ?? this.scan.childClosed(file, childThreadId);
+    return this.newest(file,
+      "SELECT json FROM events WHERE thread_id = ? AND type = 'subthread.closed' AND child_thread_id = ? ORDER BY seq DESC LIMIT 1", childThreadId);
   }
 }

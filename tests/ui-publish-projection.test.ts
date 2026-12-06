@@ -48,9 +48,11 @@ describe("one UI projection per publication", () => {
     meta.turns = 1;
 
     const tabs = [await uiPeer(d.addr), await uiPeer(d.addr), await uiPeer(d.addr)];
-    const derive = vi.spyOn(d.daemon.store, "findLastEvent");
-    // A late report persists after close and never replays dependents, so every findLastEvent
-    // call in this synchronous window belongs to the UI derivation.
+    // Round 85: the derivation reads `clarificationAnswer` from the SQL authority rather than the
+    // journal scan, so that named query is the observable "one derivation" instead of findLastEvent.
+    const derive = vi.spyOn(d.daemon.facts, "clarificationAnswer");
+    // A late report persists after close and never replays dependents, so every read in this
+    // synchronous window belongs to the UI derivation.
     d.daemon.recordEvent({
       eventId: "ui-proj-report",
       threadId: res.threadId,
