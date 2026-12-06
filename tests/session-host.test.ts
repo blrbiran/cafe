@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { runSessionHost, type HostMessage } from "../packages/cli/src/bridge/session-host.ts";
-import { customer, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { customer, declineOf, replyOf, startDaemon, untilClosed, waitFor } from "./helpers.ts";
 
 // `cafe session-host` is what the Claude Code mod talks to. Here the test plays the mod: it reads the host's
 // messages and answers over the control socket, as claude-plugin/hooks/register.ts does.
@@ -38,9 +38,6 @@ async function setup(opts: { cafe?: string; injectTimeoutMs?: number } = {}) {
   const orders = () => msgs.filter((m): m is Extract<HostMessage, { type: "order" }> => m.type === "order");
   return { root, dir, host, msgs, orders, c, socket: host.socket! };
 }
-
-const replyOf = (events: { event: { type: string } }[]) => (events.find((e) => e.event.type === "order.replied")?.event as { text: string } | undefined)?.text;
-const declineOf = (events: { event: { type: string } }[]) => events.find((e) => e.event.type === "order.declined")?.event as { reason: string; unavailable?: boolean } | undefined;
 
 describe("cafe session-host (an interactive session as a Barista)", () => {
   it("registers as a Claude Code session, hands over one Order at a time, and returns the turn's text", async () => {

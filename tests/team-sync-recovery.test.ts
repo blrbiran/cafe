@@ -8,13 +8,7 @@ import { revokeMemberPath, trustMemberPath } from "../packages/daemon/src/team-p
 import { probeGroup } from "../packages/daemon/src/proc/processStart.ts";
 import type { TeamSpec } from "@cafe/protocol";
 import { readCafeFile } from "../packages/protocol/src/cafeFile.ts";
-async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!predicate()) {
-    if (Date.now() >= deadline) throw new Error("condition was not met before timeout");
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-}
+import { waitFor } from "./helpers.ts";
 
 const FAKE_PI = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "fake-pi.mjs");
 const cleanup: Array<() => Promise<void> | void> = [];

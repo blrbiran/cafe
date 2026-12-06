@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { runBridge } from "../packages/cli/src/bridge/barista.ts";
-import { customer, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { customer, declineOf, replyOf, startDaemon, untilClosed, waitFor } from "./helpers.ts";
 
 // A running Codex session (the TUI) as a Barista: questions go into the session's queue; the test plays the TUI.
 const FAKE = join(dirname(fileURLToPath(import.meta.url)), "fixtures/fake-codex-tui.mjs");
@@ -84,9 +84,6 @@ async function setup(opts: { thread?: string; injectTimeoutMs?: number; threads?
   const ask = async (body: string, threadId?: string) => c.ask({ body, to: "coder", threadId });
   return { root, dir, tui, c, ask, logs };
 }
-
-const replyOf = (events: { event: { type: string } }[]) => (events.find((e) => e.event.type === "order.replied")?.event as { text: string } | undefined)?.text;
-const declineOf = (events: { event: { type: string } }[]) => events.find((e) => e.event.type === "order.declined")?.event as { reason: string; unavailable?: boolean } | undefined;
 
 describe("Codex TUI Barista (barista run --agent codex --tui)", () => {
   it("uses the only session in its directory, says which one, and answers with the turn's final message", async () => {

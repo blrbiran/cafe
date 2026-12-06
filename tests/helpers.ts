@@ -110,6 +110,14 @@ export function untilClosed(
   });
 }
 
+/** The text of the turn's `order.replied` event, if it has one. */
+export const replyOf = (events: ThreadEnvelope[]): string | undefined =>
+  (events.find((e) => e.event.type === "order.replied")?.event as { text: string } | undefined)?.text;
+
+/** The turn's `order.declined` event, if it declined. */
+export const declineOf = (events: ThreadEnvelope[]): { reason: string; unavailable?: boolean } | undefined =>
+  events.find((e) => e.event.type === "order.declined")?.event as { reason: string; unavailable?: boolean } | undefined;
+
 /** Poll until true. A predicate that throws (a file the writer has not created yet) counts as "not yet". */
 export const WAIT_TIMEOUT_MS = scaled(3000);
 
