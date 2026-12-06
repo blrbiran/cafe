@@ -148,6 +148,24 @@ describe("order-facts projection", () => {
     } finally { store.close(); }
   });
 
+  it("survives a process restart without rebuilding", () => {
+    const { store, file } = make();
+    try {
+      store.appendEvent(file, created("o1"));
+      store.appendEvent(file, replied("o1", "answer", true, at + 50));
+      store.appendEvent(file, closed("o1"));
+    } finally { store.close(); }
+
+    // Reopen the same home: the projection must still answer, and still be complete.
+    const reopened = new Store(join(file, "..", "store"), { journalIndex: false });
+    try {
+      expect(reopened.threadJournalRow(threadId)).toMatchObject({ complete: true });
+      expect(reopened.debugThreadJournal(threadId)!.stale).toBe(false);
+      expect(reopened.orderFacts.finalReply(file, "o1")?.event).toMatchObject({ text: "answer" });
+      expect(reopened.orderFacts.close(file, "o1")?.event).toMatchObject({ status: "done" });
+    } finally { reopened.close(); }
+  });
+
   it("deletes projection rows with the Thread and does not rebuild them for a missing file", () => {
     const { store, file } = make();
     try {
