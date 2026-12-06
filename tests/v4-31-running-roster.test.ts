@@ -7,7 +7,7 @@ import { rosterDriftLines, TeamLaunchSpec, type TeamSpec } from "@cafe/protocol"
 import { memberLaunchHash, readCafeFile } from "@cafe/protocol/cafe-file";
 import { Supervisor } from "../packages/daemon/src/supervisor.ts";
 import { rosterDrift } from "../packages/daemon/src/team-drift.ts";
-import { FAST, barista, customer, identity, startDaemon } from "./helpers.ts";
+import { FAST, barista, customer, identity, startDaemon, waitFor } from "./helpers.ts";
 
 /**
  * v4-31 (#298/#301): the running team changes only on `cafe team sync`. A daemon restart brings back
@@ -23,14 +23,6 @@ afterEach(async () => {
   for (const pid of pids) for (const target of [-pid, pid]) try { process.kill(target, "SIGKILL"); } catch {}
   delete process.env.FAKE_PI_PIDFILE;
 });
-
-async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!predicate()) {
-    if (Date.now() >= deadline) throw new Error("condition was not met before timeout");
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-}
 
 type M = { name: string; duty?: string; mode?: "headless" | "tui"; dir: string; access?: "read-only" | "write"; bin?: string; observer?: boolean; description?: string };
 const yaml = (members: M[]) => [

@@ -84,6 +84,58 @@ describe("fixture-gated assignment relay", () => {
     expect(events.some((event) => event.event.type === "order.replied" && event.event.text === "worker says: strict root delivery")).toBe(true);
   });
 
+  it("records a relay timeout despite a durable recipient and Agent ACK when the child response is lost", async () => {
+    const root = await startDaemon("relay-loss-root", { mode: "root", bind: "127.0.0.1",
+      config: { security: { mode: "tls", tls: { port: 0 } } }, assignmentRelayFixture: true, timing: { ...timing, ackTimeoutMs: 4000 } });
+    cleanup.push(root.stop);
+    const child = await startEnrolledChild(root, "relay-loss-child", { assignmentRelayFixture: true, timing });
+    cleanup.push(child.stop);
+    const worker = new CafeClient({ daemon: child.addr, resumeStore: managedAgentResumeStore(join(child.home, "loss-worker.json")) });
+    cleanup.push(() => worker.close());
+    let receivedOrder: string | undefined;
+    let stops: (() => void) | undefined;
+    worker.onOrder((h) => {
+      receivedOrder = h.order.orderId;
+      stops = keepAlive(h, FAST.heartbeatIntervalMs);
+      void h.ack().catch(() => {});
+    });
+    cleanup.push(() => stops?.());
+    const rec = (await worker.connect(identity("worker")))!;
+    await waitFor(() => root.daemon.registry.all().some((agent) => agent.agentId === rec.agentId));
+
+    type RelayResponse = { result?: { accepted?: boolean; assignmentId?: string } };
+    const uplink = (child.daemon as unknown as { uplink?: { respond: (r: RelayResponse) => void } }).uplink;
+    expect(uplink).toBeDefined();
+    const respond = uplink!.respond.bind(uplink);
+    const suppressed: string[] = [];
+    const drop = vi.spyOn(uplink!, "respond").mockImplementation((frame) => {
+      const result = frame.result;
+      if (result?.accepted === true && result.assignmentId) suppressed.push(result.assignmentId);
+      else respond(frame);
+    });
+    const caller = await customer(root.addr);
+    cleanup.push(() => caller.close());
+    try {
+      const result = await caller.ask({ body: "relay response loss control", to: "worker" });
+      const events = await untilClosed(caller, result.threadId, result.orderId);
+      const assigned = events.find((e) => e.event.type === "order.assigned");
+      if (assigned?.event.type !== "order.assigned") throw new Error("assignment was not recorded");
+      const assignmentId = assigned.event.assignment.assignmentId;
+      expect(suppressed).toEqual([assignmentId]);
+      expect(receivedOrder).toBe(result.orderId);
+      expect(child.daemon.store.getRecipientAssignment(assignmentId)).toMatchObject({ orderId: result.orderId, targetAgentId: rec.agentId });
+      expect(child.daemon.store.getRecipientAssignmentReceipt(assignmentId)).toMatchObject({ assignmentId, agentId: rec.agentId });
+      expect(child.daemon.thread(result.threadId)?.events.filter(({ eventId }) => eventId === assigned.eventId)).toHaveLength(1);
+      const ack = events.findIndex((e) => e.event.type === "order.acked" && e.event.agentId === rec.agentId);
+      const failed = events.findIndex((e) => e.event.type === "order.failed" && e.event.reason === "assignment/relay timed out after 4000ms");
+      expect(ack, JSON.stringify(events.map(({ event }) => event))).toBeGreaterThanOrEqual(0);
+      expect(failed, JSON.stringify(events.map(({ event }) => event))).toBeGreaterThan(ack);
+    } finally {
+      drop.mockRestore();
+      stops?.();
+    }
+  });
+
   it("keeps the original Order active when strict replacement cannot use the new Agent", async () => {
     const root = await startDaemon("relay-replacement", { config: { mode: "root", security: { mode: "tls", tls: { port: 0 } } }, assignmentRelayFixture: true, timing });
     cleanup.push(root.stop);

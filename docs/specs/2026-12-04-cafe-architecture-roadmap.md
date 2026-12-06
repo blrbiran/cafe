@@ -200,6 +200,14 @@ Round 77 合并树的初始规模约 4.15 万行产品 TS/TSX、3.44 万行测�
 - D 的隔离夹具保存请求作用域、指纹和 B 的原始见证。新进程只读区分证实未写、未知、已提交但无原响应以及原响应已保存。错误身份、过期和修改输入不读 journal，错误 ID 响应不返回。真实 HTTP、已注册 WS、Connector 消费和恢复执行仍待接线。 [D 设计](../superpowers/specs/2026-12-06-k1b-d-request-adjudication-design.md)
 - Root 两次手动续证压成一次启动，保留 CA、新连接实际证书、公钥和磁盘私钥的断言。UTF-8 测试显式构造五个字符内部字节边界，并核对精确 Order 读的 ID、条数和原文。C、D 整体继续开放，默认运行路径仍使用 Round 77 的行为。
 
+### Round 79 实施结果
+
+- 浏览器浪费移除（独立于 C/D 门禁）：一次发布只派生一次 UI 视图（零标签页零派生）；健康启动一轮快照；历史回放只在重连成功后按上一连接的应用游标进行，中断由后继接管，死连接的迟到响应丢弃，游标按传输序推进；ring miss 显示持久中英提示，快照不清除。确定性计数验收，无延迟倍数主张。
+- D stage 1（夹具）：预约行在追加边界同步结算 `committed`，查询只对 `reserved` 行读 journal；`complete-suffix` 臂从 unresolved 翻为 committed（readBytes 0）。真实 HTTP/WS 接线未做。 [D 真实入口设计](../superpowers/specs/2026-12-06-k1b-d-real-entry-lookup-design.md)
+- C 负对照（真实 TLS）：子端 relay 成功响应被精确抑制后，收件行、worker 投递与 Agent ACK 均已持久，owner 仍以 relay 超时失败该单。这是 outbox 切片必须翻转的失败模式，无生产改动。 [C 下一片设计](../superpowers/specs/2026-12-06-k1b-c-root-child-tls-design.md)（§9–§10 为三轮独立审查后的实施门）
+- 夹具收敛：两处逐字节相同的 `waitFor` 与两对 `replyOf`/`declineOf` 改用共享 helper，无断言删除。
+- 验证：分支默认套件 276 文件、1,685 通过、2 默认跳过；根/Web 类型检查、离线路由 67/67、Web 构建、离线打包安装冒烟通过。本机基线（Node 24.22.3/macOS arm64，9 热样本）：assignment 命中 0.177→21.26 ms、缺失 0.376→32.45 ms（100→10,000 事件）；200 父项扇出中位 ~196–299 ms。局部基线，非产品提速或 p99。
+
 ## 证据边界
 
 代码检查确认上述扫描和基准 ID 复用；本机临时 home 的小样本测到了 1.6 MB Thread 的 assignment 约 4.6 ms/次、最近 12 条约 0.4 ms（不同夹具）。它们不是冷盘、p99 或生产容量指标。Round 65 故障注入只证明合成 WAL 事务的进程中断边界。真正旧数据迁移、跨 Host 同级基准、断电及新权威端到端性能仍待验证。
