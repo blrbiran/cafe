@@ -32,8 +32,12 @@ export interface OrderFacts {
    * original predicate did (recovery narrows to this Host; the reply guard does not).
    */
   clarificationAnswer(file: string, host?: string): ThreadEnvelope | undefined;
-  /** An identical `order.reported` already in the journal (same agent and text; `source` when given). */
-  reportExists(file: string, orderId: string, agentId: string, text: string, source?: "operator"): ThreadEnvelope | undefined;
+  /**
+   * An identical `order.reported` already in the journal, judged by text and, when given, agent and
+   * source. The operator report path matches on text+source only (its predicate never looked at the
+   * author), so `agentId` is optional rather than defaulted.
+   */
+  reportExists(file: string, orderId: string, text: string, opts?: { agentId?: string; source?: "operator" }): ThreadEnvelope | undefined;
   /** The last `order.overridden` that marks `final` for this agent. */
   overridden(file: string, orderId: string, agentId: string): ThreadEnvelope | undefined;
   /** The parent-side close recorded for a child Thread (`subthread.closed.childThreadId`). */
@@ -98,9 +102,11 @@ export class ScanOrderFacts implements OrderFacts {
       !!env.event.order.clarificationRecipient && (host === undefined || env.event.order.from.host === host));
   }
 
-  reportExists(file: string, orderId: string, agentId: string, text: string, source?: "operator"): ThreadEnvelope | undefined {
+  reportExists(file: string, orderId: string, text: string, opts: { agentId?: string; source?: "operator" } = {}): ThreadEnvelope | undefined {
     return this.store.findLastEvent(file, (env) => env.orderId === orderId && env.event.type === "order.reported" &&
-      env.event.agentId === agentId && env.event.text === text && (source === undefined || env.event.source === source));
+      env.event.text === text &&
+      (opts.agentId === undefined || env.event.agentId === opts.agentId) &&
+      (opts.source === undefined || env.event.source === opts.source));
   }
 
   overridden(file: string, orderId: string, agentId: string): ThreadEnvelope | undefined {

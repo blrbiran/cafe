@@ -1601,7 +1601,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       if (!this.closingEvent(p.threadId, p.orderId)) throw new RpcError("order_open", "reply to the open Order instead");
       const meta = this.metas.get(order.threadId) ?? this.store.getThread(order.threadId)!;
-      const duplicate = this.facts.reportExists(meta.file, order.orderId, agentId, p.text);
+      const duplicate = this.facts.reportExists(meta.file, order.orderId, p.text, { agentId });
       const report: ThreadEnvelope = duplicate ?? {
         eventId: ulid(), threadId: order.threadId, orderId: order.orderId, host: this.host, at: Date.now(),
         ...(this.tlsContext?.network ? { eventHostId: this.hostId } : {}),
@@ -5649,8 +5649,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const parentOrder = this.findParentOrder(parentOrderId, parentThreadId);
     if (parentOrder?.orderId !== parentOrderId || parentOrder.threadId !== parentThreadId || parentOrder.from.host !== this.host) return;
     // Deduplicate: a replay or a recovery must not append the event twice.
-    const seen = this.store.findLastEvent(parent.file, (env) =>
-      env.event.type === "subthread.closed" && env.event.childThreadId === t.order.threadId);
+    const seen = this.facts.childClosed(parent.file, t.order.threadId);
     if (seen) return;
     const own = this.metas.get(t.order.threadId);
     // #274: the meta copy is already clipped to 600, so "was it truncated" can only be told from the
@@ -6572,15 +6571,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** An exact delivery, from the Order log rather than the Thread's cumulative targets. */
   private hasFinalOverride(threadId: string, orderId: string, agentId: string): boolean {
     const meta = this.metas.get(threadId) ?? this.store.getThread(threadId);
-    return !!meta && !!this.store.findLastEvent(meta.file, ({ orderId: sourceOrderId, event }) =>
-      sourceOrderId === orderId && event.type === "order.overridden" && event.final && event.targetAgentId === agentId);
+    return !!meta && !!this.facts.overridden(meta.file, orderId, agentId);
   }
 
   private findDelivery(order: Order, agentId: string, host: string, protectedIdentity = false) {
     const meta = this.metas.get(order.threadId) ?? this.store.getThread(order.threadId);
-    const found = meta && this.store.findLastEvent(meta.file, (env) =>
-      env.orderId === order.orderId && env.host === host && env.event.type === "order.delivered" && env.event.agentId === agentId &&
-      (!protectedIdentity || env.event.protectedIdentity === true));
+    const found = meta && this.facts.delivery(meta.file, order.orderId, agentId, host, protectedIdentity);
     if (found?.event.type === "order.delivered") return found.event;
   }
 
@@ -7671,8 +7667,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     const meta = this.metas.get(threadId) ?? this.store.getThread(threadId)!;
     const actor: EventActor = humanOwner ? { kind: "human", principalId: "owner" } : { kind: "operator", principalId: "operator" };
-    const duplicate = this.store.findLastEvent(meta.file, (env) => env.orderId === orderId &&
-      env.event.type === "order.reported" && env.event.source === "operator" && env.event.text === text);
+    const duplicate = this.facts.reportExists(meta.file, orderId, text, { source: "operator" });
     const report: ThreadEnvelope = duplicate ?? {
       eventId: ulid(), threadId, orderId, host: this.host, at: Date.now(),
       ...(this.tlsContext?.network ? { eventHostId: this.hostId } : {}),

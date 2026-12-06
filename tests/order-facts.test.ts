@@ -223,9 +223,9 @@ describe.each(implementations)("OrderFacts behaviour ($name)", ({ make }) => {
     it("matches the agent and text exactly", () => {
       const { file, facts, close } = setup([reported("o1", "done"), reported("o1", "operator note", { source: "operator" })]);
       try {
-        expect(facts.reportExists(file, "o1", "worker", "done")?.event).toMatchObject({ text: "done" });
-        expect(facts.reportExists(file, "o1", "worker", "other")).toBeUndefined();
-        expect(facts.reportExists(file, "o1", "worker", "operator note", "operator")?.event).toMatchObject({ source: "operator" });
+        expect(facts.reportExists(file, "o1", "done", { agentId: "worker" })?.event).toMatchObject({ text: "done" });
+        expect(facts.reportExists(file, "o1", "other", { agentId: "worker" })).toBeUndefined();
+        expect(facts.reportExists(file, "o1", "operator note", { source: "operator" })?.event).toMatchObject({ source: "operator" });
       } finally { close(); }
     });
   });
