@@ -1157,28 +1157,11 @@ export class Store {
   }
 
   /**
-   * Append staged envelopes to their Thread journal and then delete their pending rows. If the process
-   * crashes between append and delete, replay is safe because eventId is checked before appending again.
+   * Round 84 (S7): `commitPendingEvents` was a test-only writer. The real inbound path stages a
+   * missing-evidence event (`stagePendingEvent`) and re-appends it through `recordEvent` once the
+   * evidence arrives (`replayAssignmentEvents`), which is covered by intake recovery. The store now
+   * only owns staging, listing and removal.
    */
-  commitPendingEvents(file: string, eventIds: string[]): ThreadEnvelope[] {
-    const unique = [...new Set(eventIds)];
-    const current = new Set(this.readEvents(file).map((env) => env.eventId));
-    const committed: ThreadEnvelope[] = [];
-    const remove = this.db.prepare("DELETE FROM pending_events WHERE event_id = ?");
-    for (const eventId of unique) {
-      const row = this.db.prepare("SELECT event_json, thread_id FROM pending_events WHERE event_id = ?").get(eventId) as { event_json: string; thread_id: string } | undefined;
-      if (!row) continue;
-      const env = JSON.parse(row.event_json) as ThreadEnvelope;
-      if (row.thread_id !== env.threadId) throw new Error(`pending event thread mismatch: ${eventId}`);
-      if (!current.has(eventId)) {
-        this.appendEvent(file, env);
-        current.add(eventId);
-      }
-      committed.push(env);
-      remove.run(eventId);
-    }
-    return committed;
-  }
 
   /** The last `limit` events, read from the end so a long Thread is not parsed whole. */
   readEventsTail(file: string, limit: number): ThreadEnvelope[] {
