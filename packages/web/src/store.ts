@@ -390,33 +390,19 @@ function appendEvent(env: ThreadEnvelope): void {
 let pendingEvents: ThreadEnvelope[] = [];
 let flushScheduled = false;
 
-function appendEvents(batch: ThreadEnvelope[]): void {
-  // The same envelope can arrive twice (replay + live): keep the first of each id.
-  const uniq: ThreadEnvelope[] = [];
-  const inBatch = new Set<string>();
-  for (const e of batch) {
-    if (inBatch.has(e.eventId)) continue;
-    inBatch.add(e.eventId);
-    uniq.push(e);
-  }
+function appendEvents(batch: ThreadEnvelope[], replay?: { startedAtCursor: string | undefined }): void {
+  if (!batch.length) return;
+  const uniq = [...new Map(batch.map((e) => [e.eventId, e])).values()];
   set((s) => {
-    let live = s.live;
-    // The cursor advances in TRANSPORT order (the ring/daemon append order), never by wall-clock:
-    // cross-host timestamps can arrive out of order, and a time-based head would regress it (#319).
-    const lastEventId = uniq[uniq.length - 1]!.eventId;
+    // Use ring/delivery order, never wall-clock: peer clocks and replication can reorder `at`.
+    const lastEventId = replay && s.lastEventId !== replay.startedAtCursor
+      ? s.lastEventId : uniq[uniq.length - 1]!.eventId;
     const seen = new Set(s.events.map((e) => e.eventId));
-    // A replayed batch may carry events older than what the current turn already folded; folding
-    // an already-seen older event must not erase the newer routing facts.
-    const headAt = s.events[0]?.at;
-    for (const env of uniq) {
-      if (headAt !== undefined && env.at < headAt && seen.has(env.eventId)) continue;
-      live = foldLive(live, env);
-    }
-    // Global Live page: newest first, bounded; the same envelopes can be replayed on reconnect.
     const fresh = uniq.filter((e) => !seen.has(e.eventId));
-    // A backfill batch can straddle the current head (a live frame flushed first): merge by time
-    // instead of blind prepend so Live rows stay ordered (#319).
-    const events = mergeByAtDesc(fresh, s.events).slice(0, 300);
+    const live = liveFromEvents(replay ? fresh : uniq, s.live);
+    // Sort during replay, where missing rows can straddle the head. Keep the usual live fast path.
+    const events = (replay ? [...fresh, ...s.events].sort((a, b) => b.at - a.at)
+      : [...fresh.sort((a, b) => b.at - a.at), ...s.events]).slice(0, 300);
     const openId = s.detail?.meta.threadId;
     const mine = openId ? uniq.filter((e) => e.threadId === openId) : [];
     if (!s.detail || !mine.length) return { live, events, lastEventId };
@@ -425,19 +411,6 @@ function appendEvents(batch: ThreadEnvelope[]): void {
     if (!add.length) return { live, events, lastEventId };
     return { live, events, lastEventId, detail: { ...s.detail, events: [...s.detail.events, ...add] } };
   });
-}
-
-/** Descending merge of two `at`-sorted arrays; unsorted input is sorted first (batches are small). */
-function mergeByAtDesc(a: ThreadEnvelope[], b: ThreadEnvelope[]): ThreadEnvelope[] {
-  const sorted = [...a].sort((x, y) => y.at - x.at);
-  const out: ThreadEnvelope[] = [];
-  let i = 0;
-  let j = 0;
-  while (i < sorted.length || j < b.length) {
-    if (j >= b.length || (i < sorted.length && sorted[i]!.at >= b[j]!.at)) out.push(sorted[i++]!);
-    else out.push(b[j++]!);
-  }
-  return out;
 }
 
 /** Merge two arrays that are each sorted by `at` without a full sort. */
@@ -524,8 +497,8 @@ async function refresh(): Promise<void> {
  * using the cursor the previous connection last applied. A manual refresh or channel switch
  * does not replay history (#319): only a successful re-initialize does.
  */
-async function backfillEvents(sock: WebSocket, after: string | undefined): Promise<void> {
-  if (!after) return;
+async function backfillEvents(sock: WebSocket, after: string): Promise<void> {
+  const startedAtCursor = state.lastEventId;
   try {
     const { events, gap } = await api.eventHistory(after);
     if (ws !== sock) return; // this connection died mid-replay; its successor owns the cursor
@@ -534,9 +507,11 @@ async function backfillEvents(sock: WebSocket, after: string | undefined): Promi
       // hole. Say so instead of silently presenting a partial stream. The notice stays for this
       // page's lifetime — neither a snapshot nor a later contiguous stretch proves the hole filled.
       set({ eventsGap: true });
-      return;
+    } else {
+      // Apply the replay as one batch: the cursor advances to the ring's tail in transport order
+      // unless a newer live frame already moved it while the request was in flight.
+      appendEvents(events, { startedAtCursor });
     }
-    for (const env of events) appendEvent(env);
   } catch {
     // The ring could not be read: the same detectable hole, not a silent partial stream.
     if (ws === sock) set({ eventsGap: true });
@@ -587,10 +562,12 @@ function connect(): void {
     // resumes from the same predecessor instead of stranding the gap.
     if (reconnect) {
       const after = replayCursor ?? state.lastEventId;
-      replayCursor = after;
-      void backfillEvents(sock, after).finally(() => {
-        if (ws === sock) replayCursor = undefined;
-      });
+      if (after) {
+        replayCursor = after;
+        void backfillEvents(sock, after).finally(() => {
+          if (ws === sock) replayCursor = undefined;
+        });
+      }
     }
   });
   sock.addEventListener("close", () => {
