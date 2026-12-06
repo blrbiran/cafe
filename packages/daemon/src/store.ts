@@ -4,6 +4,7 @@ import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { DEFAULT_CHANNEL, orderReplyView, threadParticipants, threadParticipantsFromEvents, type AgentRecord, type HostIdentity, type OrderAssignment, type OrderAssignmentReference, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { orderCloseView } from "./event-preparation.ts";
+import { JournalIndex, type JournalIndexOptions, type JournalIndexStats } from "./journal-index.ts";
 
 /** Decode a Thread's metadata; a Thread written before channels existed is a default-channel Thread. */
 function threadMeta(raw: string): ThreadMeta {
@@ -118,10 +119,12 @@ const RECIPIENT_ASSIGNMENT_CLOCK_SKEW_MS = 5 * 60_000;
  */
 export class Store {
   private db: DatabaseSync;
+  private readonly journalIndex: JournalIndex | undefined;
   readonly home: string;
 
-  constructor(home: string) {
+  constructor(home: string, opts: { journalIndex?: JournalIndexOptions | false } = {}) {
     this.home = home;
+    this.journalIndex = opts.journalIndex === false ? undefined : new JournalIndex(opts.journalIndex);
     mkdirSync(join(home, "sessions"), { recursive: true });
     this.db = new DatabaseSync(join(home, "cafe.db"));
     try {
@@ -652,16 +655,29 @@ export class Store {
 
   /** Look up one journaled assignment by both its owning Order ID and immutable assignment ID. */
   getOrderAssignment(file: string, orderId: string, assignmentId: string): StoredOrderAssignment | undefined {
+    const indexed = this.journalIndex?.get(file);
+    if (!indexed) return this.getOrderAssignmentScan(file, orderId, assignmentId);
+    const offsets = indexed.byAssignment.get(assignmentId) ?? [];
+    if (!offsets.length) return undefined;
+    const envelopes = this.readEnvelopesAt(file, offsets);
+    if (!envelopes) return this.getOrderAssignmentScan(file, orderId, assignmentId);
+    // The line must still carry this assignment. A same-size in-place rewrite (or a stale offset)
+    // is a doubt, and every doubt falls back to the authoritative scan.
+    if (!envelopes.every((env) => this.assignmentsIn(env).some((assignment) => assignment.assignmentId === assignmentId))) {
+      return this.getOrderAssignmentScan(file, orderId, assignmentId);
+    }
+    return this.findAssignment(envelopes, orderId, assignmentId);
+  }
+
+  private getOrderAssignmentScan(file: string, orderId: string, assignmentId: string): StoredOrderAssignment | undefined {
+    return this.findAssignment(this.readEvents(file), orderId, assignmentId);
+  }
+
+  private findAssignment(envelopes: ThreadEnvelope[], orderId: string, assignmentId: string): StoredOrderAssignment | undefined {
     let found: StoredOrderAssignment | undefined;
-    for (const env of this.readEvents(file)) {
-      if (env.orderId !== orderId) continue;
-      const event = env.event;
-      const assignments = event.type === "order.assigned"
-        ? [event.assignment]
-        : event.type === "order.replaced" && event.order.orderId === orderId && event.order.threadId === env.threadId
-          ? event.assignments ?? []
-          : [];
-      for (const assignment of assignments) {
+    for (const env of envelopes) {
+      if (!env || typeof env !== "object" || env.orderId !== orderId) continue;
+      for (const assignment of this.assignmentsIn(env)) {
         if (assignment.assignmentId !== assignmentId) continue;
         const candidate = { orderId, threadId: env.threadId, assignment };
         if (found && !isDeepStrictEqual(found, candidate)) {
@@ -671,6 +687,21 @@ export class Store {
       }
     }
     return found;
+  }
+
+  /** The assignments a journal envelope can prove, tolerating malformed lines. */
+  private assignmentsIn(env: ThreadEnvelope): Array<OrderAssignment | OrderAssignmentReference> {
+    try {
+      const event = env.event;
+      if (!event || typeof event !== "object") return [];
+      if (event.type === "order.assigned") return [event.assignment];
+      if (event.type === "order.replaced" && event.order.orderId === env.orderId && event.order.threadId === env.threadId) {
+        return event.assignments ?? [];
+      }
+      return [];
+    } catch {
+      return [];
+    }
   }
 
   removeCallerPrincipal(kind: CallerPrincipalRecord["kind"], credentialDigest: string): boolean {
@@ -701,13 +732,19 @@ export class Store {
     }
     const fd = openSync(file, "a+");
     try {
-      const size = fstatSync(fd).size;
+      const pre = fstatSync(fd);
+      const size = pre.size;
+      // The signature of the bytes the index must already describe, taken from the open fd so a
+      // non-assignment append adds no extra stat and a concurrent writer still invalidates.
+      const preSignature = `${pre.dev}:${pre.ino}:${pre.size}:${pre.mtimeMs}:${pre.ctimeMs}`;
       const tail = Buffer.alloc(1);
       // Preserve a torn record as-is and separate it from the next complete record.
       const separator = size > 0 && readSync(fd, tail, 0, 1, size - 1) === 1 && tail[0] !== 0x0a ? "\n" : "";
       const line = `${separator}${JSON.stringify(env)}\n`;
+      const lineBytes = Buffer.byteLength(line);
       appendFileSync(fd, line);
-      return Buffer.byteLength(line);
+      this.journalIndex?.noteAppend(file, size + Buffer.byteLength(separator), env, preSignature, size, size + lineBytes);
+      return lineBytes;
     } finally {
       closeSync(fd);
     }
@@ -748,6 +785,67 @@ export class Store {
           return [];
         }
       });
+  }
+
+  /**
+   * Parse only the journal lines that start at the given offsets, in ascending order. Returns
+   * `undefined` on any doubt (not a line start, unreadable, unparseable) so the caller can fall
+   * back to the authoritative scan instead of treating a stale offset as evidence.
+   */
+  private readEnvelopesAt(file: string, offsets: number[]): ThreadEnvelope[] | undefined {
+    if (!offsets.length) return [];
+    let fd: number;
+    try {
+      fd = openSync(file, "r");
+    } catch {
+      return undefined;
+    }
+    const out: ThreadEnvelope[] = [];
+    try {
+      const size = fstatSync(fd).size;
+      const chunk = Buffer.alloc(64 * 1024);
+      for (const offset of offsets) {
+        if (offset < 0 || offset >= size) return undefined;
+        if (offset > 0) {
+          const previous = Buffer.alloc(1);
+          if (readSync(fd, previous, 0, 1, offset - 1) !== 1 || previous[0] !== 0x0a) return undefined;
+        }
+        let pos = offset;
+        const parts: Buffer[] = [];
+        let length = 0;
+        let complete = false;
+        while (pos < size) {
+          const count = readSync(fd, chunk, 0, Math.min(chunk.length, size - pos), pos);
+          if (!count) break;
+          const part = chunk.subarray(0, count);
+          const newline = part.indexOf(0x0a);
+          if (newline >= 0) {
+            parts.push(part.subarray(0, newline));
+            length += newline;
+            complete = true;
+            break;
+          }
+          parts.push(Buffer.from(part));
+          length += count;
+          pos += count;
+        }
+        if (!parts.length) return undefined;
+        let env: ThreadEnvelope;
+        try {
+          env = JSON.parse(Buffer.concat(parts, length).toString("utf8")) as ThreadEnvelope;
+        } catch {
+          return undefined;
+        }
+        out.push(env);
+        this.journalIndex?.noteRead(1, length + (complete ? 1 : 0));
+      }
+    } catch {
+      // Any IO doubt makes the index unusable for this read; the caller falls back to the scan.
+      return undefined;
+    } finally {
+      closeSync(fd);
+    }
+    return out;
   }
 
   /** Current journal length; a not-yet-created Thread journal is empty. */
@@ -1026,6 +1124,32 @@ export class Store {
    * re-arms the latest Order of a Thread without parsing the whole Thread).
    */
   readOrderEvents(file: string, orderId: string): ThreadEnvelope[] {
+    const indexed = this.journalIndex?.get(file);
+    if (!indexed) return this.readOrderEventsScan(file, orderId);
+    const offsets = [...new Set([
+      ...(indexed.byOrder.get(orderId) ?? []),
+      ...(indexed.replacementOf.get(orderId) ?? []),
+    ])].sort((a, b) => a - b);
+    const events = this.readEnvelopesAt(file, offsets);
+    if (!events || events.length !== offsets.length) return this.readOrderEventsScan(file, orderId);
+    const matches = (env: ThreadEnvelope): boolean => {
+      if (!env || typeof env !== "object" || typeof env.orderId !== "string" || !env.event || typeof env.event !== "object") return false;
+      return env.orderId === orderId || (env.event.type === "order.replaced" && env.event.previousOrderId === orderId);
+    };
+    // A line that no longer matches the offset's promise is a doubt, not evidence.
+    if (!events.every(matches)) return this.readOrderEventsScan(file, orderId);
+    // The backward scan stops at the last creation it meets; returning from that creation keeps
+    // the same window when a malformed journal somehow has more than one.
+    let creation = -1;
+    for (let i = 0; i < events.length; i++) {
+      const event = events[i]!.event;
+      if ((event.type === "order.created" && event.order.orderId === orderId) ||
+          (event.type === "order.replaced" && event.order.orderId === orderId)) creation = i;
+    }
+    return creation >= 0 ? events.slice(creation) : [];
+  }
+
+  private readOrderEventsScan(file: string, orderId: string): ThreadEnvelope[] {
     const newestFirst: ThreadEnvelope[] = [];
     let foundCreation = false;
     this.scanBackward(file, (env) => {
@@ -1752,7 +1876,13 @@ export class Store {
     return out;
   }
 
+  /** Derived journal-index counters, for health/tests; undefined when the index is disabled. */
+  journalIndexStats(): JournalIndexStats | undefined {
+    return this.journalIndex?.stats();
+  }
+
   close(): void {
+    this.journalIndex?.invalidateAll();
     this.db.close();
   }
 }
