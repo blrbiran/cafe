@@ -6,6 +6,7 @@ import { DEFAULT_CHANNEL, orderReplyView, threadParticipants, threadParticipants
 import { orderCloseView } from "./event-preparation.ts";
 import { JournalIndex, fileSignature, type JournalIndexOptions, type JournalIndexStats } from "./journal-index.ts";
 import { ScanOrderFacts, type OrderFacts } from "./order-facts.ts";
+import { foldOrderFacts, type OrderDeliveryRow, type OrderFactRow } from "./order-projection.ts";
 
 /** Decode a Thread's metadata; a Thread written before channels existed is a default-channel Thread. */
 function threadMeta(raw: string): ThreadMeta {
@@ -270,6 +271,35 @@ export class Store {
         accepted_at INTEGER NOT NULL,
         record_json TEXT NOT NULL
       );
+      -- Round 83 (#319 route B): a derived, disposable order-facts projection. Written after a
+      -- successful journal append in the same synchronous call; never authorization evidence; dropped
+      -- whenever its signature no longer describes the journal bytes.
+      CREATE TABLE IF NOT EXISTS order_facts (
+        order_id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        host TEXT,
+        creation_event_id TEXT, creation_at INTEGER,
+        final_reply_event_id TEXT, final_reply_at INTEGER,
+        has_report INTEGER NOT NULL DEFAULT 0,
+        close_event_id TEXT, close_status TEXT, close_at INTEGER,
+        replaced_by_event_id TEXT, replaced_by_order_id TEXT
+      );
+      CREATE INDEX IF NOT EXISTS order_facts_thread ON order_facts(thread_id);
+      CREATE TABLE IF NOT EXISTS order_deliveries (
+        order_id TEXT NOT NULL, agent_id TEXT NOT NULL, host TEXT NOT NULL,
+        delivered_event_id TEXT, delivered_at INTEGER, protected INTEGER NOT NULL DEFAULT 0,
+        last_reply_event_id TEXT, last_reply_at INTEGER,
+        PRIMARY KEY(order_id, agent_id, host)
+      );
+      CREATE TABLE IF NOT EXISTS thread_journal (
+        thread_id TEXT PRIMARY KEY, file TEXT NOT NULL,
+        signature TEXT NOT NULL, appended_bytes INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS subthread_closed (
+        child_thread_id TEXT PRIMARY KEY, parent_thread_id TEXT NOT NULL,
+        event_id TEXT NOT NULL, at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS projection_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     `);
     const assignmentCols = new Set((this.db.prepare("PRAGMA table_info(recipient_assignments)").all() as { name: string }[]).map((c) => c.name));
     if (!assignmentCols.has("expires_at")) this.db.exec("ALTER TABLE recipient_assignments ADD COLUMN expires_at INTEGER");
@@ -743,6 +773,10 @@ export class Store {
       const lineBytes = Buffer.byteLength(line);
       appendFileSync(fd, line);
       this.journalIndex?.noteAppend(file, size + Buffer.byteLength(separator), env, preSignature, size, size + lineBytes);
+      // Round 83: fold the just-written event into the derived projection. `size + lineBytes` is the
+      // new file size **including** any separator LF this writer had to insert, which is exactly what
+      // the signature on disk will report — the cursor and the file must be comparable.
+      this.projectEvent(file, env, size + lineBytes);
       return lineBytes;
     } finally {
       closeSync(fd);
@@ -1643,6 +1677,12 @@ export class Store {
     const delIndexed = this.db.prepare("DELETE FROM search_indexed WHERE thread_id = ?");
     const delSessions = this.db.prepare("DELETE FROM agent_sessions WHERE thread_id = ?");
     const delArtifacts = this.db.prepare("DELETE FROM artifacts WHERE thread_id = ?");
+    // Round 83: the derived order-facts rows die with their Thread. A leftover row would let a
+    // rebuild resurrect facts for a journal file that no longer exists.
+    const delProjectionFacts = this.db.prepare("DELETE FROM order_facts WHERE thread_id = ?");
+    const delProjectionDeliveries = this.db.prepare("DELETE FROM order_deliveries WHERE order_id IN (SELECT order_id FROM order_facts WHERE thread_id = ?)");
+    const delProjectionJournal = this.db.prepare("DELETE FROM thread_journal WHERE thread_id = ?");
+    const delProjectionChildren = this.db.prepare("DELETE FROM subthread_closed WHERE parent_thread_id = ?");
     // One transaction for the row deletes (#34); the files go afterwards, outside the transaction.
     this.db.exec("BEGIN");
     try {
@@ -1654,6 +1694,10 @@ export class Store {
         delIndexed.run(m.threadId);
         delSessions.run(m.threadId);
         delArtifacts.run(m.threadId);
+        delProjectionDeliveries.run(m.threadId);
+        delProjectionFacts.run(m.threadId);
+        delProjectionJournal.run(m.threadId);
+        delProjectionChildren.run(m.threadId);
         // Never touch files outside this home's sessions/ directory, whatever the metadata says.
         const sessions = resolve(this.home, "sessions") + sep;
         if (resolve(m.file).startsWith(sessions) && existsSync(m.file)) {
@@ -1930,6 +1974,194 @@ export class Store {
     return (this.facts ??= new ScanOrderFacts(this));
   }
   private facts: OrderFacts | undefined;
+
+  // ---------------------------------------------------------------------------
+  // Round 83 (#319 route B): the derived order-facts projection.
+  //
+  // Written after a successful journal append, in the same synchronous call, and only for appends
+  // that went through this method. It is disposable: `rebuildOrderProjection` regenerates it from
+  // journal bytes, and any signature mismatch drops it and falls back to the scan. It is never
+  // authorization evidence (spec §2).
+  // ---------------------------------------------------------------------------
+
+  /** Fold one just-appended event into the projection. Best-effort: a failure marks the Thread stale. */
+  private projectEvent(file: string, env: ThreadEnvelope, size: number): void {
+    try {
+      const threadId = env.threadId;
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        foldOrderFacts(env, {
+          facts: (orderId) => this.readOrderFact(orderId),
+          delivery: (orderId, agentId, host) => this.readOrderDelivery(orderId, agentId, host),
+          putFacts: (row) => this.writeOrderFact(row),
+          putDelivery: (row) => this.writeOrderDelivery(row),
+          putSubthreadClosed: (childThreadId, parentThreadId, eventId, at) => {
+            this.db.prepare("INSERT INTO subthread_closed(child_thread_id, parent_thread_id, event_id, at) VALUES (?, ?, ?, ?) ON CONFLICT(child_thread_id) DO UPDATE SET parent_thread_id=excluded.parent_thread_id, event_id=excluded.event_id, at=excluded.at")
+              .run(childThreadId, parentThreadId, eventId, at);
+          },
+        });
+        let signature = "";
+        try { signature = fileSignature(statSync(file)); } catch { signature = ""; }
+        this.db.prepare("INSERT INTO thread_journal(thread_id, file, signature, appended_bytes, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET file=excluded.file, signature=excluded.signature, appended_bytes=excluded.appended_bytes, updated_at=excluded.updated_at")
+          .run(threadId, file, signature, size, Date.now());
+        this.db.exec("COMMIT");
+      } catch (error) {
+        this.db.exec("ROLLBACK");
+        throw error;
+      }
+    } catch {
+      // The journal is the authority; a projection failure must not fail the append. Drop the
+      // Thread's rows so the next read rebuilds from bytes instead of trusting a half-fold.
+      try { this.debugDeleteProjectionRows(env.threadId); } catch { /* leave it to the scan */ }
+    }
+  }
+
+  private readOrderFact(orderId: string): OrderFactRow | undefined {
+    const r = this.db.prepare("SELECT * FROM order_facts WHERE order_id = ?").get(orderId) as Record<string, unknown> | undefined;
+    return r ? {
+      orderId: r.order_id as string, threadId: r.thread_id as string,
+      ...(r.host != null ? { host: r.host as string } : {}),
+      ...(r.creation_event_id != null ? { creationEventId: r.creation_event_id as string, creationAt: r.creation_at as number } : {}),
+      ...(r.final_reply_event_id != null ? { finalReplyEventId: r.final_reply_event_id as string, finalReplyAt: r.final_reply_at as number } : {}),
+      hasReport: r.has_report === 1,
+      ...(r.close_event_id != null ? { closeEventId: r.close_event_id as string, closeStatus: r.close_status as string, closeAt: r.close_at as number } : {}),
+      ...(r.replaced_by_event_id != null ? { replacedByEventId: r.replaced_by_event_id as string, replacedByOrderId: r.replaced_by_order_id as string } : {}),
+    } : undefined;
+  }
+
+  private writeOrderFact(row: OrderFactRow): void {
+    this.db.prepare("INSERT INTO order_facts(order_id, thread_id, host, creation_event_id, creation_at, final_reply_event_id, final_reply_at, has_report, close_event_id, close_status, close_at, replaced_by_event_id, replaced_by_order_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(order_id) DO UPDATE SET thread_id=excluded.thread_id, host=excluded.host, creation_event_id=excluded.creation_event_id, creation_at=excluded.creation_at, final_reply_event_id=excluded.final_reply_event_id, final_reply_at=excluded.final_reply_at, has_report=excluded.has_report, close_event_id=excluded.close_event_id, close_status=excluded.close_status, close_at=excluded.close_at, replaced_by_event_id=excluded.replaced_by_event_id, replaced_by_order_id=excluded.replaced_by_order_id")
+      .run(row.orderId, row.threadId, row.host ?? null, row.creationEventId ?? null, row.creationAt ?? null,
+        row.finalReplyEventId ?? null, row.finalReplyAt ?? null, row.hasReport ? 1 : 0,
+        row.closeEventId ?? null, row.closeStatus ?? null, row.closeAt ?? null,
+        row.replacedByEventId ?? null, row.replacedByOrderId ?? null);
+  }
+
+  private readOrderDelivery(orderId: string, agentId: string, host: string): OrderDeliveryRow | undefined {
+    const r = this.db.prepare("SELECT * FROM order_deliveries WHERE order_id = ? AND agent_id = ? AND host = ?").get(orderId, agentId, host) as Record<string, unknown> | undefined;
+    return r ? {
+      orderId: r.order_id as string, agentId: r.agent_id as string, host: r.host as string,
+      ...(r.delivered_event_id != null ? { deliveredEventId: r.delivered_event_id as string, deliveredAt: r.delivered_at as number } : {}),
+      protectedIdentity: r.protected === 1,
+      ...(r.last_reply_event_id != null ? { lastReplyEventId: r.last_reply_event_id as string, lastReplyAt: r.last_reply_at as number } : {}),
+    } : undefined;
+  }
+
+  private writeOrderDelivery(row: OrderDeliveryRow): void {
+    this.db.prepare("INSERT INTO order_deliveries(order_id, agent_id, host, delivered_event_id, delivered_at, protected, last_reply_event_id, last_reply_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(order_id, agent_id, host) DO UPDATE SET delivered_event_id=excluded.delivered_event_id, delivered_at=excluded.delivered_at, protected=excluded.protected, last_reply_event_id=excluded.last_reply_event_id, last_reply_at=excluded.last_reply_at")
+      .run(row.orderId, row.agentId, row.host, row.deliveredEventId ?? null, row.deliveredAt ?? null,
+        row.protectedIdentity ? 1 : 0, row.lastReplyEventId ?? null, row.lastReplyAt ?? null);
+  }
+
+  /** Drop every projection row for one Thread (prune, or a suspected stale fold). */
+  debugDeleteProjectionRows(threadId: string): void {
+    try {
+      this.db.prepare("DELETE FROM order_deliveries WHERE order_id IN (SELECT order_id FROM order_facts WHERE thread_id = ?)").run(threadId);
+      this.db.prepare("DELETE FROM order_facts WHERE thread_id = ?").run(threadId);
+      this.db.prepare("DELETE FROM thread_journal WHERE thread_id = ?").run(threadId);
+      this.db.prepare("DELETE FROM subthread_closed WHERE parent_thread_id = ?").run(threadId);
+    } catch {
+      // A missing projection table means there is nothing to drop (fault injection, or a Store whose
+      // schema could not be created). The scan remains the answer.
+    }
+  }
+
+  /** Regenerate one Thread's projection from its journal bytes. Idempotent; no-op for a missing file. */
+  rebuildOrderProjection(file: string, threadId: string): void {
+    this.debugDeleteProjectionRows(threadId);
+    if (!existsSync(file)) return;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const env of this.readEvents(file)) {
+        foldOrderFacts(env, {
+          facts: (orderId) => this.readOrderFact(orderId),
+          delivery: (orderId, agentId, host) => this.readOrderDelivery(orderId, agentId, host),
+          putFacts: (row) => this.writeOrderFact(row),
+          putDelivery: (row) => this.writeOrderDelivery(row),
+          putSubthreadClosed: (childThreadId, parentThreadId, eventId, at) => {
+            this.db.prepare("INSERT INTO subthread_closed(child_thread_id, parent_thread_id, event_id, at) VALUES (?, ?, ?, ?) ON CONFLICT(child_thread_id) DO UPDATE SET parent_thread_id=excluded.parent_thread_id, event_id=excluded.event_id, at=excluded.at")
+              .run(childThreadId, parentThreadId, eventId, at);
+          },
+        });
+      }
+      const signature = fileSignature(statSync(file));
+      this.db.prepare("INSERT INTO thread_journal(thread_id, file, signature, appended_bytes, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET file=excluded.file, signature=excluded.signature, appended_bytes=excluded.appended_bytes, updated_at=excluded.updated_at")
+        .run(threadId, file, signature, statSync(file).size, Date.now());
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /** The projection row for one Order, or undefined (also the public read for `ProjectionOrderFacts`). */
+  orderFactRow(orderId: string): OrderFactRow | undefined {
+    return this.readOrderFact(orderId);
+  }
+
+  /** The projection row for one (Order, agent, host), or undefined. */
+  orderDeliveryRow(orderId: string, agentId: string, host: string): OrderDeliveryRow | undefined {
+    return this.readOrderDelivery(orderId, agentId, host);
+  }
+
+  /** Whether a child Thread is recorded as closed into its parent. */
+  subthreadClosedRow(childThreadId: string): { parentThreadId: string; eventId: string; at: number } | undefined {
+    try {
+      const r = this.db.prepare("SELECT parent_thread_id, event_id, at FROM subthread_closed WHERE child_thread_id = ?").get(childThreadId) as { parent_thread_id: string; event_id: string; at: number } | undefined;
+      return r ? { parentThreadId: r.parent_thread_id, eventId: r.event_id, at: r.at } : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** The journal byte cursor for a Thread, plus whether it still describes the file on disk. */
+  threadJournalRow(threadId: string): { file: string; signature: string; appendedBytes: number } | undefined {
+    try {
+      const r = this.db.prepare("SELECT file, signature, appended_bytes FROM thread_journal WHERE thread_id = ?").get(threadId) as { file: string; signature: string; appended_bytes: number } | undefined;
+      return r ? { file: r.file, signature: r.signature, appendedBytes: r.appended_bytes } : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Test and health surface: the raw projection row, or undefined. */
+  debugOrderFacts(orderId: string): OrderFactRow | undefined {
+    return this.readOrderFact(orderId);
+  }
+
+  debugOrderDelivery(orderId: string, agentId: string, host: string): OrderDeliveryRow | undefined {
+    return this.readOrderDelivery(orderId, agentId, host);
+  }
+
+  /** Test surface: the byte cursor plus whether the projection still matches the file on disk. */
+  debugThreadJournal(threadId: string): { file: string; signature: string; appendedBytes: number; stale: boolean } | undefined {
+    let r: { file: string; signature: string; appended_bytes: number } | undefined;
+    try {
+      r = this.db.prepare("SELECT file, signature, appended_bytes FROM thread_journal WHERE thread_id = ?").get(threadId) as typeof r;
+    } catch {
+      // A projection table that cannot be read is a stale projection, not an error to the caller.
+      return undefined;
+    }
+    if (!r) return undefined;
+    let stale = true;
+    try { stale = fileSignature(statSync(r.file)) !== r.signature; } catch { stale = true; }
+    return { file: r.file, signature: r.signature, appendedBytes: r.appended_bytes, stale };
+  }
+
+  /** Test surface: forget the projection for one Thread without touching the journal. */
+  debugClearProjection(threadId: string): void {
+    this.debugDeleteProjectionRows(threadId);
+  }
+
+  /** Test surface: simulate a projection that cannot be written, to prove append stays durable. */
+  debugDropProjectionTablesForTest(): void {
+    for (const t of ["order_facts", "order_deliveries", "thread_journal", "subthread_closed"]) this.db.exec(`DROP TABLE IF EXISTS ${t}`);
+  }
+
+  /** Restore the projection schema after a fault-injection test dropped it. */
+  debugRestoreProjectionTablesForTest(): void {
+    this.initialize();
+  }
 
   close(): void {
     this.journalIndex?.invalidateAll();

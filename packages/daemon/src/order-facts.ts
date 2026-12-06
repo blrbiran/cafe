@@ -1,4 +1,6 @@
 import { orderReplyView, type ThreadEnvelope } from "@cafe/protocol";
+import { fileSignature } from "./journal-index.ts";
+import { statSync } from "node:fs";
 import type { Store, OrderResultMarkers } from "./store.ts";
 
 /**
@@ -154,5 +156,105 @@ export class ScanOrderFacts implements OrderFacts {
 
   childClosed(file: string, childThreadId: string): ThreadEnvelope | undefined {
     return this.store.findLastEvent(file, (env) => env.event.type === "subthread.closed" && env.event.childThreadId === childThreadId);
+  }
+}
+
+/**
+ * The projection-backed implementation. It answers a named query from the derived row **only** when
+ * the Thread's byte cursor still describes the file on disk; otherwise every call falls back to the
+ * scan. Answers that need a whole envelope re-read the journal at the exact `eventId` the projection
+ * points to and verify it, so a projection can never return a different event than the journal holds.
+ */
+export class ProjectionOrderFacts implements OrderFacts {
+  private readonly store: Store;
+  private readonly scan: ScanOrderFacts;
+
+  constructor(store: Store) {
+    this.store = store;
+    this.scan = new ScanOrderFacts(store);
+  }
+
+  /** The journal's byte cursor still matches the file, and the projection knows this Thread. */
+  private live(file: string, threadId: string): boolean {
+    const row = this.store.threadJournalRow(threadId);
+    if (!row || row.file !== file) return false;
+    try {
+      return fileSignature(statSync(file)) === row.signature;
+    } catch {
+      return false;
+    }
+  }
+
+  /** The envelope with this exact id, or undefined when it is not there any more. */
+  private event(file: string, eventId: string | undefined): ThreadEnvelope | undefined {
+    return eventId ? this.store.findEventById(file, eventId) : undefined;
+  }
+
+  creation(file: string, orderId: string): ThreadEnvelope | undefined {
+    const row = this.store.orderFactRow(orderId);
+    if (!row || !this.live(file, row.threadId)) return this.scan.creation(file, orderId);
+    // A projection row without a creation is a real "not folded yet", so fall back rather than
+    // answering "no creation".
+    return this.event(file, row.creationEventId) ?? this.scan.creation(file, orderId);
+  }
+
+  replacementOf(file: string, orderId: string): ThreadEnvelope | undefined {
+    const row = this.store.orderFactRow(orderId);
+    if (!row || !this.live(file, row.threadId)) return this.scan.replacementOf(file, orderId);
+    return this.event(file, row.replacedByEventId) ?? this.scan.replacementOf(file, orderId);
+  }
+
+  finalReply(file: string, orderId: string): ThreadEnvelope | undefined {
+    const row = this.store.orderFactRow(orderId);
+    if (!row || !this.live(file, row.threadId)) return this.scan.finalReply(file, orderId);
+    return this.event(file, row.finalReplyEventId) ?? this.scan.finalReply(file, orderId);
+  }
+
+  resultMarkers(file: string, orderId: string): OrderResultMarkers {
+    const row = this.store.orderFactRow(orderId);
+    if (!row || !this.live(file, row.threadId)) return this.scan.resultMarkers(file, orderId);
+    return { reported: row.hasReport, finalReplyAt: row.finalReplyAt };
+  }
+
+  close(file: string, orderId: string): ThreadEnvelope | undefined {
+    const row = this.store.orderFactRow(orderId);
+    if (!row || !this.live(file, row.threadId)) return this.scan.close(file, orderId);
+    return this.event(file, row.closeEventId) ?? this.scan.close(file, orderId);
+  }
+
+  delivery(file: string, orderId: string, agentId: string, host: string, protectedIdentity = false): ThreadEnvelope | undefined {
+    const fact = this.store.orderFactRow(orderId);
+    if (!fact || !this.live(file, fact.threadId)) return this.scan.delivery(file, orderId, agentId, host, protectedIdentity);
+    const row = this.store.orderDeliveryRow(orderId, agentId, host);
+    if (!row || (protectedIdentity && !row.protectedIdentity)) return this.scan.delivery(file, orderId, agentId, host, protectedIdentity);
+    return this.event(file, row.deliveredEventId) ?? this.scan.delivery(file, orderId, agentId, host, protectedIdentity);
+  }
+
+  deliveryEvidence(file: string, filter: DeliveryEvidenceFilter): ThreadEnvelope | undefined {
+    // The projection does not carry the Thread / emitting-host / source-host columns this check
+    // needs, so it must not answer it. This is the documented boundary in the v3 design §3.1.
+    return this.scan.deliveryEvidence(file, filter);
+  }
+
+  clarificationAnswer(file: string, host?: string): ThreadEnvelope | undefined {
+    return this.scan.clarificationAnswer(file, host);
+  }
+
+  clarificationQuestion(file: string, orderId: string): ThreadEnvelope | undefined {
+    return this.scan.clarificationQuestion(file, orderId);
+  }
+
+  reportExists(file: string, orderId: string, text: string, opts: { agentId?: string; source?: "operator" } = {}): ThreadEnvelope | undefined {
+    return this.scan.reportExists(file, orderId, text, opts);
+  }
+
+  overridden(file: string, orderId: string, agentId: string): ThreadEnvelope | undefined {
+    return this.scan.overridden(file, orderId, agentId);
+  }
+
+  childClosed(file: string, childThreadId: string): ThreadEnvelope | undefined {
+    const row = this.store.subthreadClosedRow(childThreadId);
+    if (!row) return this.scan.childClosed(file, childThreadId);
+    return this.event(file, row.eventId) ?? this.scan.childClosed(file, childThreadId);
   }
 }
