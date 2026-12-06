@@ -249,6 +249,11 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 79 follow-up — browser review controls (local branch)
+
+- The final browser review arrived after the first integration. The follow-up is on `round-79-web-review-followup`. It preserves initialize refusal guidance across HTTP snapshots and resumes backoff, sorts the bounded Live list by display time separately from the transport cursor, and distinguishes the replay tail from newer live frames. Deterministic timer tests independently exercise cursor takeover and replay timing. A prior connection with no applied cursor still cannot establish the extent of missed history; no server watermark or byte backpressure was added.
+- Do not push or advance `main` until the unexpected `origin/main` reflog updates below are understood or the user authorizes that separately. The C/D and issue statuses below are unchanged.
+
 ### Round 79 — #319 browser waste removal and reviewed C/D next slices
 
 - **Resume here.** Check `git status`, local `main`, the tracking ref and the deployed daemon separately. The local `origin/main` ref already pointed at the Round 78 merge at session start (reflog `update by push`; trigger not established this session). Route A and JSONL authority are unchanged; the two old experiment branches remain excluded. Read the [C next-slice design](../superpowers/specs/2026-12-06-k1b-c-root-child-tls-design.md) (§9–§10 supersede incompatible parts of the draft), the [D real-entry design](../superpowers/specs/2026-12-06-k1b-d-real-entry-lookup-design.md), and the [D stage-1 plan](../superpowers/plans/2026-12-06-k1b-d-stage1-settled-rows.md).

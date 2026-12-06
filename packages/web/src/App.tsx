@@ -39,7 +39,7 @@ function usePresence(open: boolean, ms = 160): { mounted: boolean; closing: bool
 export function App() {
   const t = useT();
   const route = useRoute();
-  const error = useStore((s) => s.error);
+  const error = useStore((s) => s.initializeError ?? s.error);
   const loaded = useStore((s) => s.loaded);
   const needsToken = useSyncExternalStore(authState.subscribe, () => authState.required);
   const [settingsOpen, setSettingsOpen] = useState(false);
