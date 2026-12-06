@@ -88,6 +88,46 @@ describe("bounded SSE handlers", () => {
     expect(res.chunks.join("")).toContain('"reason":"slow_consumer"');
   });
 
+  it.each(["thread", "global"])("cleans up %s SSE when the reader leaves during replay", async (kind) => {
+    const daemon = new FakeDaemon();
+    const res = new FakeResponse();
+    const req = new FakeRequest("/api/threads/t1/stream");
+    const httpReq = req as unknown as IncomingMessage;
+    const httpRes = res as unknown as ServerResponse;
+    const replay = [envelope(0), envelope(1), envelope(2)];
+    daemon.replay = replay;
+    res.accept = false;
+    req.headers["last-event-id"] = "e0";
+    const sending = kind === "thread"
+      ? stream(daemon as unknown as Daemon, "t1", undefined, httpReq, httpRes)
+      : eventStream(daemon as unknown as Daemon, new URL("http://x/api/events"), httpReq, httpRes, replay);
+    await Promise.resolve();
+    expect(res.chunks).toHaveLength(1);
+    expect(daemon.streamCounts.sse).toBe(1);
+    req.emit("close");
+    await sending;
+    res.emit("close");
+    expect(daemon.streamCounts.sse).toBe(0);
+    expect(daemon.listenerCount("thread")).toBe(0);
+    expect(res.listenerCount("drain")).toBe(0);
+  });
+
+  it("flushes a queued close before ending the Thread SSE", async () => {
+    const daemon = new FakeDaemon();
+    const req = new FakeRequest("/api/threads/t1/stream");
+    const res = new FakeResponse();
+    res.accept = false;
+    await stream(daemon as unknown as Daemon, "t1", undefined, req as unknown as IncomingMessage, res as unknown as ServerResponse);
+    daemon.emit("thread", envelope(1));
+    daemon.emit("thread", { ...envelope(2), event: { type: "order.closed", status: "done" } });
+    expect(daemon.streamCounts.sse).toBe(0);
+    expect(res.ended).toBe(false);
+    res.accept = true;
+    res.emit("drain");
+    expect(res.chunks.at(-1)).toContain('"type":"order.closed"');
+    expect(res.ended).toBe(true);
+  });
+
   it("bounds the global event stream too", async () => {
     process.env.CAFE_SSE_MAX_QUEUE_BYTES = "100";
     const res = new FakeResponse();

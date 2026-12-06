@@ -1438,6 +1438,46 @@ function newSseWriter(res: ServerResponse): SseWriter {
   });
 }
 
+/** The handlers own what and when to replay; the connection owns the live listener and ping. */
+function openSse(daemon: Daemon, req: IncomingMessage, res: ServerResponse) {
+  res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
+  const writer = newSseWriter(res);
+  daemon.streamCounts.sse++;
+  let finished = false;
+  let live: ((env: ThreadEnvelope) => void) | undefined;
+  let ping: ReturnType<typeof setInterval> | undefined;
+  const detach = () => {
+    if (finished) return;
+    finished = true;
+    if (ping) clearInterval(ping);
+    if (live) daemon.off("thread", live);
+    daemon.streamCounts.sse = Math.max(0, daemon.streamCounts.sse - 1);
+  };
+  const close = () => {
+    detach();
+    writer.close();
+    req.off("close", close);
+    res.off("close", close);
+  };
+  // Close can interrupt a blocked replay, even before this connection subscribes to live events.
+  req.on("close", close);
+  res.on("close", close);
+  return {
+    writer, detach,
+    get finished() { return finished; },
+    subscribe(listener: (env: ThreadEnvelope) => void) {
+      if (finished) return;
+      live = listener;
+      daemon.on("thread", live);
+      ping = setInterval(() => {
+        if (finished) return;
+        writer.writeComment("ping");
+        if (writer.overflowed()) detach();
+      }, Number(process.env.CAFE_SSE_PING_MS) || 15_000);
+    },
+  };
+}
+
 async function stream(daemon: Daemon, threadId: string, orderId: string | undefined, req: IncomingMessage, res: ServerResponse): Promise<void> {
   const thread = daemon.thread(threadId);
   if (!thread) {
@@ -1451,34 +1491,17 @@ async function stream(daemon: Daemon, threadId: string, orderId: string | undefi
     send(res, 404, { error: "not_found", message: "no matching Order on this Thread" });
     return;
   }
-  res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
-  // A follow-up Thread keeps events after an earlier turn's close, and a late
-  // broadcast can arrive after the response ended: never write then (#54).
-  const writer = newSseWriter(res);
-  const counts = daemon.streamCounts;
-  counts.sse++;
-  let finished = false;
-  let ping: ReturnType<typeof setInterval> | undefined;
-  const cleanup = () => {
-    if (finished) return;
-    finished = true;
-    if (ping) clearInterval(ping);
-    daemon.off("thread", onLiveEvent);
-    counts.sse = Math.max(0, counts.sse - 1);
-  };
-  const done = () => {
-    cleanup();
-    writer.close();
-  };
+  const connection = openSse(daemon, req, res);
+  const { writer, detach } = connection;
   const write = (env: ThreadEnvelope) => {
-    if (finished) return;
+    if (connection.finished) return;
     writer.writeEvent(env);
     if (writer.overflowed()) {
-      cleanup();
+      detach();
       return;
     }
     if (env.event.type === "order.closed" && (!until || env.orderId === until)) {
-      cleanup();
+      detach();
       writer.endAfterDrain();
     }
   };
@@ -1492,16 +1515,7 @@ async function stream(daemon: Daemon, threadId: string, orderId: string | undefi
   const onLiveEvent = (env: ThreadEnvelope) => {
     if (env.event.type !== "order.heartbeat") onEvent(env);
   };
-  daemon.on("thread", onLiveEvent);
-  // Register cleanup before the replay: the replay itself can end the response.
-  req.on("close", done);
-  res.on("close", done);
-  const pingMs = Number(process.env.CAFE_SSE_PING_MS) || 15_000;
-  ping = setInterval(() => {
-    if (finished) return;
-    writer.writeComment("ping");
-    if (writer.overflowed()) cleanup();
-  }, pingMs);
+  connection.subscribe(onLiveEvent);
   // Resume from a cursor by reading after it, not by slicing the default page: a cursor older than the
   // page would otherwise replay the page and drop everything between the cursor and the page (#31).
   // A cursor the Thread does not have (or one with more than SSE_AFTER_MAX events behind it) is
@@ -1511,17 +1525,17 @@ async function stream(daemon: Daemon, threadId: string, orderId: string | undefi
   if (after) {
     const r = daemon.store.readEventsAfter(thread.meta.file, after, SSE_AFTER_MAX);
     if (r.found) replay = r.events;
-    else if (!finished) writer.writeFrame(`event: gap\ndata: ${JSON.stringify({ after, reason: "unknown_cursor" })}\n\n`);
+    else if (!connection.finished) writer.writeFrame(`event: gap\ndata: ${JSON.stringify({ after, reason: "unknown_cursor" })}\n\n`);
   }
   for (const env of replay) {
     await writer.drain();
-    if (finished) break;
+    if (connection.finished) break;
     onEvent(env);
   }
   // The page above is bounded: when the turn being followed closed before that page starts, its
   // `order.closed` is missing and the stream would keep the caller waiting forever (#31/#60). A replay
   // that did include the close has already finished the stream here.
-  if (!finished && until) {
+  if (!connection.finished && until) {
     const closed = daemon.closingEvent(threadId, until);
     if (closed) onEvent(closed);
   }
@@ -1530,37 +1544,17 @@ async function stream(daemon: Daemon, threadId: string, orderId: string | undefi
 /** SSE: every Thread event on the network, filtered. Heartbeats are hidden unless asked for. */
 async function eventStream(daemon: Daemon, url: URL, req: IncomingMessage, res: ServerResponse, recent: ThreadEnvelope[]): Promise<void> {
   const filter = parseEventFilter(url);
-  res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
-  const writer = newSseWriter(res);
-  let finished = false;
-  let ping: ReturnType<typeof setInterval> | undefined;
-  const counts = daemon.streamCounts;
-  counts.sse++;
-  // Replaced below once the handler is defined; cleanup can therefore run during the initial frame.
-  let onEvent: (env: ThreadEnvelope) => void = () => {};
-  const cleanup = () => {
-    if (finished) return;
-    finished = true;
-    if (ping) clearInterval(ping);
-    daemon.off("thread", onEvent);
-    counts.sse = Math.max(0, counts.sse - 1);
-  };
-  const done = () => {
-    cleanup();
-    writer.close();
-  };
+  const connection = openSse(daemon, req, res);
+  const { writer, detach } = connection;
   const write = (env: ThreadEnvelope) => {
-    if (finished) return;
+    if (connection.finished) return;
     if (!eventMatches(env, filter)) return;
     writer.writeEvent(env, { id: true });
-    if (writer.overflowed()) cleanup();
+    if (writer.overflowed()) detach();
   };
-  // Registered before the replay: a replay waiting for drain must still notice a client that left.
-  req.on("close", done);
-  res.on("close", done);
   writer.writeComment("connected");
   if (writer.overflowed()) {
-    cleanup();
+    detach();
     return;
   }
   // Resume after the last event the client saw; an id too old for the ring
@@ -1569,18 +1563,10 @@ async function eventStream(daemon: Daemon, url: URL, req: IncomingMessage, res: 
   const lastId = Array.isArray(header) ? header[0] : (header ?? url.searchParams.get("lastEventId") ?? undefined);
   for (const env of replayAfter(recent, lastId)) {
     await writer.drain();
-    if (finished) break;
+    if (connection.finished) break;
     write(env);
   }
-  if (finished) return;
-  onEvent = (env: ThreadEnvelope) => write(env);
-  daemon.on("thread", onEvent);
-  const pingMs = Number(process.env.CAFE_SSE_PING_MS) || 15_000;
-  ping = setInterval(() => {
-    if (finished) return;
-    writer.writeComment("ping");
-    if (writer.overflowed()) cleanup();
-  }, pingMs);
+  connection.subscribe(write);
 }
 
 export { Methods, stream, eventStream };
