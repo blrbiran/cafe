@@ -607,7 +607,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.displayName = opts.config.displayName ?? opts.config.host;
     this.hostAliases = [...opts.config.aliases];
     this.hostLegacyAliases = [...(opts.config.legacyAliases ?? [])];
-    this.store = new Store(opts.home);
+    this.store = new Store(opts.home, { authority: opts.config.store.authority });
     this.facts = this.store.orderFacts;
     try {
       this.operatorKeyDigest = loadOperatorDigest(opts.home, this.store, opts.log ?? ((m) => console.error(`[cafe] ${m}`)));
@@ -8178,6 +8178,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       root: this.config.root,
       router: this.config.router,
       retention: this.config.retention,
+      store: this.config.store,
       attachments: this.config.attachments,
       discovery: this.config.discovery,
       // Report the CA fingerprint actually in force, so a fingerprint enrolled automatically at

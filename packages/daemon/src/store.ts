@@ -137,10 +137,15 @@ const RECIPIENT_ASSIGNMENT_CLOCK_SKEW_MS = 5 * 60_000;
 export class Store {
   private db: DatabaseSync;
   private readonly journalIndex: JournalIndex | undefined;
+  /** Round 84: `sqlite` additionally commits every event into the `events` table and answers reads
+   * from it for switched threads. `jsonl` (the default) is today's behavior, byte for byte. */
+  private readonly commitAuthority: "jsonl" | "sqlite";
+  private fallbackScans = 0;
   readonly home: string;
 
-  constructor(home: string, opts: { journalIndex?: JournalIndexOptions | false } = {}) {
+  constructor(home: string, opts: { journalIndex?: JournalIndexOptions | false; authority?: "jsonl" | "sqlite" } = {}) {
     this.home = home;
+    this.commitAuthority = opts.authority ?? "jsonl";
     this.journalIndex = opts.journalIndex === false ? undefined : new JournalIndex(opts.journalIndex);
     mkdirSync(join(home, "sessions"), { recursive: true });
     this.db = new DatabaseSync(join(home, "cafe.db"));
@@ -314,6 +319,23 @@ export class Store {
       );
       CREATE TABLE IF NOT EXISTS projection_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS event_offsets (event_id TEXT PRIMARY KEY, file TEXT NOT NULL, offset INTEGER NOT NULL);
+      -- Round 84 (#319 route B, P2): the event authority. A thread whose thread_journal.authority
+      -- is 'sqlite' is answered from here instead of the JSONL file; JSONL stays synchronously
+      -- double-written so the file is always an exact copy, never a lagging export.
+      CREATE TABLE IF NOT EXISTS events (
+        event_id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        order_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        at INTEGER NOT NULL,
+        host TEXT NOT NULL,
+        event_host_id TEXT,
+        json TEXT NOT NULL,
+        UNIQUE(thread_id, seq)
+      );
+      CREATE INDEX IF NOT EXISTS events_thread_seq ON events(thread_id, seq);
+      CREATE INDEX IF NOT EXISTS events_order_seq ON events(order_id, seq);
+      CREATE INDEX IF NOT EXISTS events_at ON events(at);
       -- Round 83: one row per assignment id, so the append conflict check is a key lookup. The
       -- ambiguous flag records that two journal lines claim the same id with different bodies; every
       -- lookup then throws, exactly as the scan did.
@@ -373,6 +395,10 @@ export class Store {
     this.db.exec("CREATE INDEX IF NOT EXISTS threads_channel_activity ON threads(channel, last_activity DESC)");
     this.db.exec("CREATE INDEX IF NOT EXISTS threads_parent ON threads(parent_thread_id, created_at DESC)");
     this.db.exec("CREATE INDEX IF NOT EXISTS threads_parent_order ON threads(parent_thread_id, parent_order_id, created_at DESC)");
+    // Round 84: which authority answers a thread's reads. Existing threads (no row in thread_journal
+    // yet, or rows written before this column) default to 'jsonl' — today's behavior.
+    const journalCols = new Set((this.db.prepare("PRAGMA table_info(thread_journal)").all() as { name: string }[]).map((c) => c.name));
+    if (!journalCols.has("authority")) this.db.exec("ALTER TABLE thread_journal ADD COLUMN authority TEXT NOT NULL DEFAULT 'jsonl'");
     this.upsertIndexRows = this.prepareIndexRows();
   }
 
@@ -786,6 +812,17 @@ export class Store {
         throw new Error(`assignment ID conflict: ${assignment.assignmentId}`);
       }
     }
+    // Round 84: under the sqlite authority an event id is committed once. A same-id replay with the
+    // same json is a no-op (nothing is written again); different json is a conflict. The jsonl
+    // authority keeps today's append-only behavior — the daemon's `seen` set dedupes there.
+    if (this.commitAuthority === "sqlite") {
+      let prior: { json: string } | undefined;
+      try { prior = this.db.prepare("SELECT json FROM events WHERE event_id = ?").get(env.eventId) as { json: string } | undefined; } catch { prior = undefined; }
+      if (prior) {
+        if (prior.json !== JSON.stringify(env)) throw new Error(`event ID conflict: ${env.eventId}`);
+        return 0;
+      }
+    }
     const fd = openSync(file, "a+");
     try {
       const pre = fstatSync(fd);
@@ -804,10 +841,126 @@ export class Store {
       // new file size **including** any separator LF this writer had to insert, which is exactly what
       // the signature on disk will report — the cursor and the file must be comparable.
       this.projectEvent(file, env, size + lineBytes, size + Buffer.byteLength(separator));
+      // Round 84: commit the event into the SQLite authority in its own small transaction. A failure
+      // here must not fail the append — the journal is the authority — so the thread is demoted to
+      // the file read path and reconciled on the next open.
+      if (this.commitAuthority === "sqlite") this.commitEventToSqlite(file, env);
       return lineBytes;
     } finally {
       closeSync(fd);
     }
+  }
+
+  /** The authority that answers this thread's reads. Unknown threads behave as `jsonl`. */
+  authorityOf(threadId: string): "jsonl" | "sqlite" {
+    try {
+      const row = this.db.prepare("SELECT authority FROM thread_journal WHERE thread_id = ?").get(threadId) as { authority: string } | undefined;
+      return row?.authority === "sqlite" ? "sqlite" : "jsonl";
+    } catch {
+      return "jsonl";
+    }
+  }
+
+  /** The greatest seq committed for this thread, or 0 when none. */
+  lastSeq(threadId: string): number {
+    try {
+      const row = this.db.prepare("SELECT COALESCE(MAX(seq), 0) AS n FROM events WHERE thread_id = ?").get(threadId) as { n: number } | undefined;
+      return row?.n ?? 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  /** Events for a thread after `seq`, in append order (sqlite authority only). */
+  readEventsFromSeq(threadId: string, seq: number): ThreadEnvelope[] {
+    const rows = this.db.prepare("SELECT json FROM events WHERE thread_id = ? AND seq > ? ORDER BY seq").all(threadId, seq) as { json: string }[];
+    return rows.map((r) => JSON.parse(r.json) as ThreadEnvelope);
+  }
+
+  /** The thread id a journal file belongs to (`<id>.jsonl`). */
+  private fileThreadId(file: string): string | undefined {
+    const base = file.slice(file.lastIndexOf("/") + 1);
+    return base.endsWith(".jsonl") ? base.slice(0, -".jsonl".length) : undefined;
+  }
+
+  /** Whether this file's thread is answered from the SQLite authority. */
+  private isSqliteThread(file: string): boolean {
+    const threadId = this.fileThreadId(file);
+    return threadId !== undefined && this.authorityOf(threadId) === "sqlite";
+  }
+
+  private threadIdOfFile(file: string): string | undefined {
+    return this.fileThreadId(file);
+  }
+
+  /**
+   * Commit one event into the `events` authority. Best-effort in the same sense as the projection: a
+   * failure demotes the thread to `jsonl` and the append still stands. The caller has already checked
+   * for an id conflict, so a conflict here is unexpected and is rethrown rather than demoted.
+   */
+  private commitEventToSqlite(file: string, env: ThreadEnvelope): void {
+    const threadId = env.threadId;
+    const json = JSON.stringify(env);
+    try {
+      let size = 0;
+      try { size = statSync(file).size; } catch { /* a vanished file: keep the row, appended_bytes 0 */ }
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        const prior = this.db.prepare("SELECT json FROM events WHERE event_id = ?").get(env.eventId) as { json: string } | undefined;
+        if (prior && prior.json !== json) throw new Error(`event ID conflict: ${env.eventId}`);
+        if (!prior) {
+          const next = this.lastSeq(threadId) + 1;
+          this.db.prepare("INSERT INTO events(event_id, thread_id, order_id, seq, at, host, event_host_id, json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+            .run(env.eventId, threadId, env.orderId, next, env.at, env.host, env.eventHostId ?? null, json);
+        }
+        this.db.prepare("INSERT INTO thread_journal(thread_id, file, signature, appended_bytes, updated_at, authority) VALUES (?, ?, ?, ?, ?, 'sqlite') ON CONFLICT(thread_id) DO UPDATE SET file=excluded.file, appended_bytes=excluded.appended_bytes, updated_at=excluded.updated_at, authority='sqlite'")
+          .run(threadId, file, "", size, Date.now());
+        this.db.exec("COMMIT");
+      } catch (error) {
+        this.db.exec("ROLLBACK");
+        throw error;
+      }
+    } catch (error) {
+      // A genuine id conflict is the caller's error to see; anything else demotes the thread.
+      if (error instanceof Error && /event ID conflict/.test(error.message)) throw error;
+      try { this.db.prepare("UPDATE thread_journal SET authority = 'jsonl' WHERE thread_id = ?").run(threadId); } catch { /* nothing to demote */ }
+    }
+  }
+
+  /**
+   * After a crash between the file append and the SQL commit, the file may hold lines `events` never
+   * saw. Replay the file's tail into `events` by event id. Returns how many rows were added. Only
+   * threads already under the sqlite authority are reconciled; a `jsonl` thread is left alone.
+   */
+  reconcileEventsTail(threadId: string): number {
+    const row = this.threadJournalRow(threadId);
+    if (!row) return 0;
+    if (this.authorityOf(threadId) !== "sqlite") return 0;
+    if (!existsSync(row.file)) return 0;
+    const known = new Set((this.db.prepare("SELECT event_id FROM events WHERE thread_id = ?").all(threadId) as { event_id: string }[]).map((r) => r.event_id));
+    let added = 0;
+    let seq = this.lastSeq(threadId);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const insert = this.db.prepare("INSERT OR IGNORE INTO events(event_id, thread_id, order_id, seq, at, host, event_host_id, json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+      // Read the file directly, not via readEvents (which would answer from `events` for this thread).
+      for (const env of this.readFileEvents(row.file)) {
+        if (known.has(env.eventId)) continue;
+        insert.run(env.eventId, threadId, env.orderId, ++seq, env.at, env.host, env.eventHostId ?? null, JSON.stringify(env));
+        added++;
+      }
+      if (added) this.db.prepare("UPDATE thread_journal SET appended_bytes = ? WHERE thread_id = ?").run(statSync(row.file).size, threadId);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+    return added;
+  }
+
+  /** Test hook: drop the `events` table so the next sqlite commit fails and demotes the thread. */
+  debugDropEventsTableForTest(): void {
+    this.db.exec("DROP TABLE IF EXISTS events");
   }
 
   /** Fault-only witness at the append boundary already measured by the legacy writer. */
@@ -834,6 +987,12 @@ export class Store {
   }
 
   readEvents(file: string): ThreadEnvelope[] {
+    if (this.isSqliteThread(file)) return this.readEventsFromSeq(this.threadIdOfFile(file)!, 0);
+    return this.readFileEvents(file);
+  }
+
+  /** Parse a journal file line by line, skipping malformed lines. Never consults `events`. */
+  private readFileEvents(file: string): ThreadEnvelope[] {
     if (!existsSync(file)) return [];
     return readFileSync(file, "utf8")
       .split("\n")
@@ -1711,6 +1870,8 @@ export class Store {
     const delProjectionJournal = this.db.prepare("DELETE FROM thread_journal WHERE thread_id = ?");
     const delProjectionChildren = this.db.prepare("DELETE FROM subthread_closed WHERE parent_thread_id = ?");
     const delAssignments = this.db.prepare("DELETE FROM order_assignments WHERE thread_id = ?");
+    // Round 84: the SQLite event authority dies with its Thread, in the same transaction.
+    const delEvents = this.db.prepare("DELETE FROM events WHERE thread_id = ?");
     // One transaction for the row deletes (#34); the files go afterwards, outside the transaction.
     this.db.exec("BEGIN");
     try {
@@ -1727,6 +1888,7 @@ export class Store {
         delProjectionJournal.run(m.threadId);
         delProjectionChildren.run(m.threadId);
         delAssignments.run(m.threadId);
+        delEvents.run(m.threadId);
         // Never touch files outside this home's sessions/ directory, whatever the metadata says.
         const sessions = resolve(this.home, "sessions") + sep;
         if (resolve(m.file).startsWith(sessions) && existsSync(m.file)) {

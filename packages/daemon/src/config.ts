@@ -36,6 +36,13 @@ export const CafeConfig = z.object({
     .default({}),
   /** Automatic pruning: delete finished threads and stats older than `days`. Unset = never (use `cafe prune`). */
   retention: z.object({ days: z.number().int().positive().optional() }).default({}),
+  /**
+   * Round 84 (#319 P2): where a Thread's events are read from. `jsonl` (default) keeps today's file
+   * authority; `sqlite` commits each event into the database as well and answers reads from it. JSONL
+   * is written either way, so switching back is safe. Flipping a production home is a separate,
+   * confirmed step — the default never changes behavior.
+   */
+  store: z.object({ authority: z.enum(["jsonl", "sqlite"]).default("jsonl") }).default({}),
   /** Order / reply files. Blobs live under CAFE_HOME/artifacts, never in the Thread JSONL. */
   attachments: z
     .object({
@@ -170,6 +177,7 @@ const DIFF_KEYS = [
   "router.timeoutMs",
   "router.concurrency",
   "retention.days",
+  "store.authority",
   "attachments.maxMb",
   "attachments.threadMaxMb",
   "attachments.maxCount",
