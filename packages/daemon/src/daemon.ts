@@ -8473,7 +8473,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       threadId, orderId, meta, events, ...(authorized ? { authorized } : {}),
       children: () => this.localTaskChildren(threadId, orderId),
       replyAddress: (agentId) => this.registry.get(agentId)?.address,
-      declineAddress: (agentId, at) => this.declinerAddress(agentId, at),
+      declineAddress: (agentId, authorized) => this.declinerAddress(agentId, authorized),
     });
   }
 

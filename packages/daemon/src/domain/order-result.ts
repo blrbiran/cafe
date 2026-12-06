@@ -15,7 +15,7 @@ export interface OrderResultProjectionArgs {
   /** Live registry address only: a reply never falls back to a recorded address. */
   replyAddress: (agentId: string) => string | undefined;
   /** Registry, then addresses the Thread recorded (a removed member), from the authorized meta. */
-  declineAddress: (agentId: string, meta: ThreadMeta) => { address?: string };
+  declineAddress: (agentId: string, authorized: ThreadMeta) => { address?: string };
 }
 
 /**
