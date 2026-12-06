@@ -8,6 +8,8 @@ import { dirname, join, resolve } from "node:path";
 import { ulid } from "ulid";
 import WebSocket from "ws";
 import { isAssignedOrigin, isRecordedOwner, matchesAcceptedReply } from "./domain/assignment-evidence.ts";
+import { projectOrderResult } from "./domain/order-result.ts";
+import type { JournalIndexStats } from "./journal-index.ts";
 import { hasPendingTarget, isPendingTarget, settledStatus } from "./domain/settlement.ts";
 import { applyThreadState, isContentActivity } from "./domain/thread-state.ts";
 import { clipThreadSummary, currentFinalReport, reportPreview } from "./domain/thread-view.ts";
@@ -6005,6 +6007,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     indexedEventsTotal: number;
     lastSnapshotMs: number;
     lastSearchMs: number;
+    /** Derived journal-index read counters; null when the index is disabled. Not heap or scan I/O. */
+    journalIndex: JournalIndexStats | null;
   } {
     const threads = this.store.countThreads();
     const indexed = this.store.countIndexed();
@@ -6020,6 +6024,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       indexedEventsTotal: indexed,
       lastSnapshotMs: this.stats.snapshotMs,
       lastSearchMs: this.stats.searchMs,
+      journalIndex: this.store.journalIndexStats() ?? null,
       threads,
       ...this.stats,
       eventLoopLagMs: this.loopLagMs,
@@ -8431,19 +8436,18 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const order = this.findParentOrder(orderId, threadId);
     const closed = this.closingEvent(threadId, orderId)?.event;
     if (order?.threadId !== threadId || closed?.type !== "order.closed") return undefined;
-    const reported = this.store.findLastEvent(meta.file, (env) => env.orderId === orderId && env.event.type === "order.reported");
     // #237: `meta.finalReplyAt` describes the latest turn; this projection is about an exact
-    // (possibly earlier) Order, so read that Order's own last final reply from the journal.
-    const ownFinal = this.store.findLastEvent(meta.file, (env) =>
-      env.orderId === orderId && orderReplyView(env.event)?.final === true);
+    // (possibly earlier) Order, so read that Order's own markers from the journal. Round 82: one
+    // reverse pass instead of two, over one snapshot of the file.
+    const markers = this.store.readOrderResultMarkers(meta.file, orderId);
     return {
       ...meta,
       orderId,
       from: order.from,
       origin: order.origin,
       status: closed.status,
-      reportedOrderId: reported ? orderId : undefined,
-      ...(ownFinal ? { finalReplyAt: ownFinal.at } : { finalReplyAt: undefined }),
+      reportedOrderId: markers.reported ? orderId : undefined,
+      ...(markers.finalReplyAt !== undefined ? { finalReplyAt: markers.finalReplyAt } : { finalReplyAt: undefined }),
     };
   }
 
@@ -8465,28 +8469,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // `--order` / `/result?orderId=` describe that Order only; the Thread-scoped projection is for
     // list/detail of the latest turn.
     const events = this.store.readOrderEvents(meta.file, orderId);
-    const replies = events.flatMap(({ event, at, eventId }) => {
-      const reply = orderReplyView(event);
-      return reply?.final
-        ? [{ agentId: reply.agentId, ...(this.registry.get(reply.agentId)?.address ? { address: this.registry.get(reply.agentId)!.address } : {}), eventId, text: reply.text, at, final: true as const, ...(reply.source ? { source: reply.source } : {}) }]
-        : [];
+    return projectOrderResult({
+      threadId, orderId, meta, events, ...(authorized ? { authorized } : {}),
+      children: () => this.localTaskChildren(threadId, orderId),
+      replyAddress: (agentId) => this.registry.get(agentId)?.address,
+      declineAddress: (agentId, at) => this.declinerAddress(agentId, at),
     });
-    const reports = events.flatMap(({ event }) =>
-      event.type === "order.reported" ? [{ agentId: event.agentId, text: event.text }] : [],
-    );
-    const finalReplyAt = replies.at(-1)?.at ?? meta.finalReplyAt;
-    const taskStatus = projectTaskStatus({ ...meta, finalReplyAt }, this.localTaskChildren(threadId, orderId), false);
-    // r55 (#291): who asked and what, from the same read (the HTTP view prints it; agent RPCs ignore it).
-    const created = events.find(({ event }) => (event.type === "order.created" || event.type === "order.replaced") &&
-      event.order.threadId === threadId && event.order.orderId === orderId)?.event;
-    const order = created?.type === "order.created" || created?.type === "order.replaced"
-      ? { from: created.order.from.address, body: created.order.body } : undefined;
-    const result = { status: meta.status, taskStatus, finalReplyAt, replies, reports, ...(order ? { order } : {}) };
-    const declines = authorized
-      ? events.flatMap(({ event }) =>
-        event.type === "order.declined" ? [{ agentId: event.agentId, ...this.declinerAddress(event.agentId, authorized), reason: event.reason, ...(event.unavailable ? { unavailable: true, ...(typeof event.started === "boolean" ? { started: event.started } : {}) } : {}) }] : [])
-      : [];
-    return { result, declines };
   }
 
   async projectTaskMeta(meta: ThreadMeta, includeRemote = true): Promise<ThreadMeta> {

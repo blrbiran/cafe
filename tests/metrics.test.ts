@@ -15,6 +15,7 @@ interface Metrics {
   snapshotMs: number;
   searchMs: number;
   eventLoopLagMs: number;
+  journalIndex?: { files: number; hits: number; misses: number; rebuilds: number; readLines: number; readBytes: number } | null;
 }
 
 async function health(addr: string): Promise<{ ok: boolean; metrics?: Metrics }> {
@@ -42,6 +43,15 @@ describe("health metrics", () => {
     expect(h.metrics!.metaWrites).toBeGreaterThan(0);
     expect(h.metrics!.metaBytes).toBeGreaterThan(0);
     expect(h.metrics!.eventLoopLagMs).toBeGreaterThanOrEqual(0);
+    // Round 82: the index's read counters are how an unattended Host shows whether exact reads
+    // have degraded to scans. These are journal-index reads, not heap or fallback-scan I/O.
+    expect(h.metrics).toHaveProperty("journalIndex");
+    // `new Store(home)` always enables the index. One exact read afterwards must move its counters;
+    // a counter that never moves would leave an unattended Host unable to tell scan from index.
+    const file = d.daemon.store.getThread(res.threadId)!.file;
+    d.daemon.store.findEventById(file, "no-such-event");
+    const after = (await health(d.addr)).metrics!.journalIndex!;
+    expect(after.readLines + after.readBytes + after.hits + after.rebuilds).toBeGreaterThan(0);
   });
 
   it("reports search scans, elapsed time and truncation via ?stats=1", async () => {

@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CafeClient } from "@cafe/protocol/client";
 import type { ThreadMeta } from "@cafe/protocol";
+import { projectTaskStatus } from "@cafe/protocol";
 import { barista, identity, startDaemon, waitFor } from "./helpers.ts";
 
 const cleanup: Array<() => Promise<void> | void> = [];
@@ -59,6 +60,81 @@ it("refuses an exact Agent result whose creation is missing from its journal", a
     await expect(asker.orderResult(order.threadId, order.orderId)).rejects.toThrow("no matching Order this agent asked");
   } finally {
     missing.mockRestore();
+  }
+});
+
+// Round 82: the result window stops at the Order's last creation. A final that sits before a
+// repeated creation is therefore not in `replies`, but the Order's metadata keeps the timestamp and
+// it still decides `taskStatus` — the two facts must not be conflated.
+it("keeps a pre-creation final as metadata evidence, not as a reply", async () => {
+  const d = await startDaemon("exact-prior-final", { mode: "root" });
+  cleanup.push(d.stop);
+  const asker = new CafeClient({ daemon: d.addr });
+  cleanup.push(() => asker.close());
+  await asker.connect(identity("asker"));
+  const worker = await barista(d.addr, identity("worker"), async (h) => { await h.ack(); await h.reply("the answer"); });
+  cleanup.push(() => worker.client.close());
+
+  const order = await asker.ask({ body: "recorded question", to: "worker" });
+  await waitFor(() => d.daemon.closingEvent(order.threadId, order.orderId)?.event.type === "order.closed");
+  const meta = d.daemon.store.getThread(order.threadId)!;
+  const file = meta.file;
+  const priorFinal = d.daemon.store.readOrderEvents(file, order.orderId).find(({ event }) => event.type === "order.replied" && event.final)!;
+  // Move the Order's only creation behind its final, so the window starts after the reply.
+  const created = d.daemon.store.readOrderEvents(file, order.orderId).find(({ event }) => event.type === "order.created")!;
+  d.daemon.store.appendEvent(file, { ...created, eventId: `${created.eventId}-repeated`, at: priorFinal.at + 1 });
+  // `appendEvent` is synchronous; re-read to prove the repeated creation is now what the window starts at.
+  expect(d.daemon.store.readOrderEvents(file, order.orderId)[0]?.eventId).toBe(`${created.eventId}-repeated`);
+  // The adapter prefers its live meta, so the timestamp evidence must be set there too.
+  const live = { ...meta, finalReplyAt: priorFinal.at };
+  d.daemon.store.putThread(live);
+  (d.daemon as unknown as { metas: Map<string, ThreadMeta> }).metas.set(live.threadId, live);
+  // A linked agent-origin child closes before that final timestamp: the whole-task status can only
+  // be `done` if the metadata fallback really reaches `taskStatus` (without it: awaiting_report).
+  const child = {
+    ...live, threadId: `${live.threadId}-child`, orderId: `${live.orderId}-child`,
+    parentThreadId: live.threadId, parentOrderId: live.orderId,
+    status: "done" as const, origin: "agent" as const, closedAt: priorFinal.at - 1,
+    summary: "child", replies: [], declines: [],
+  };
+  d.daemon.store.putThread(child);
+
+  // The Agent RPC drops `finalReplyAt`; the HTTP result view is the one that shows it.
+  const response = await fetch(`http://${d.addr}/api/threads/${order.threadId}/result?orderId=${order.orderId}`);
+  expect(response.status).toBe(200);
+  const result = (await response.json()) as { replies: unknown[]; finalReplyAt?: number; taskStatus?: string };
+  expect(result.replies).toEqual([]);
+  expect(result.finalReplyAt).toBe(priorFinal.at);
+  expect(result.taskStatus).toBe("done");
+  expect(projectTaskStatus(live, [child])).toBe("done");
+});
+
+// Round 82: one exact historical read used to run two independent reverse scans for its markers.
+// Count the work, not the clock: the merged store call replaces both findLastEvent predicates.
+it("resolves an exact historical Order with one merged marker read", async () => {
+  const d = await startDaemon("exact-markers", { mode: "root" });
+  cleanup.push(d.stop);
+  const asker = new CafeClient({ daemon: d.addr });
+  cleanup.push(() => asker.close());
+  await asker.connect(identity("asker"));
+  const worker = await barista(d.addr, identity("worker"), async (h) => { await h.ack(); await h.reply("first answer"); });
+  cleanup.push(() => worker.client.close());
+  const first = await asker.ask({ body: "first", to: "worker" });
+  await waitFor(() => d.daemon.closingEvent(first.threadId, first.orderId)?.event.type === "order.closed");
+  const second = await asker.ask({ body: "second", to: "worker", threadId: first.threadId });
+  await waitFor(() => d.daemon.closingEvent(second.threadId, second.orderId)?.event.type === "order.closed");
+
+  const daemon = d.daemon as unknown as { taskOrderMeta: (t: string, o: string) => ThreadMeta | undefined };
+  const lastEvent = vi.spyOn(d.daemon.store, "findLastEvent");
+  const markers = vi.spyOn(d.daemon.store, "readOrderResultMarkers");
+  try {
+    expect(daemon.taskOrderMeta(second.threadId, first.orderId)).toMatchObject({ orderId: first.orderId, status: "done", reportedOrderId: undefined });
+    expect(markers).toHaveBeenCalledTimes(1);
+    // The merged read replaces both former findLastEvent predicates at this call site.
+    expect(lastEvent).not.toHaveBeenCalled();
+  } finally {
+    lastEvent.mockRestore();
+    markers.mockRestore();
   }
 });
 
