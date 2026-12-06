@@ -251,12 +251,13 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 ### Round 80 — #319 v2 总纲与第一刀（本地分支）
 
-- **Resume here.** 分支 `round-80-architecture-master-plan`，本地 `main` 已合入 Round 79 的 Web review follow-up。先看 [总纲 v2](../superpowers/specs/2026-12-06-cafe-architecture-master-plan-design.md) 与 [实施计划](../superpowers/plans/2026-12-06-cafe-architecture-master-plan.md)。路线 A、JSONL 权威、K0–K4 不变；C/D 门禁与 #321/#323 状态不变。
+- **Resume here.** Round 79 follow-up 与 Round 80 已合入本地 `main` 并推送 `origin/main`（本轮授权）；分支 `round-80-architecture-master-plan` 保留。先看 [总纲 v2](../superpowers/specs/2026-12-06-cafe-architecture-master-plan-design.md) 与 [实施计划](../superpowers/plans/2026-12-06-cafe-architecture-master-plan.md)。路线 A、JSONL 权威、K0–K4 不变；C/D 门禁与 #321/#323 状态不变。
 - **S1 有界 journal 索引。** 新增 `packages/daemon/src/journal-index.ts`：按 `dev:ino:size:mtime:ctime` 失效的偏移索引，`Store.getOrderAssignment`/`readOrderEvents` 只读匹配行，append 冲突检查复用。文件过大、签名变化、并发写、畸形/标量行、原地改写都回退原扫描；索引不持久化。新增 `readLines`/`readBytes` 计数。
 - **S2 共享 SSE 有界 writer。** 新增 `packages/daemon/src/sse-writer.ts`；两条 UI 流共用。实时帧按字节/帧数限界，溢出写 `event: gap`（`slow_consumer`）并结束；重放逐帧 `await drain`，健康大页不被误判为慢消费者；`endAfterDrain` 5 s 强制结束。CLI/MCP/tail/Connector 跳过命名帧。
 - **S3 测试夹具。** `tests/cli-runner.ts` 统一 attachments/codex-tui/connector 的 CLI 启动；`daemon-writer-lease` 保留其 daemon 启动器。`sse-slow-reader-baseline` 改为现行有界行为。
 - **评审。** 独立子代理评审了设计、计划与实现；C1/C2/C3（健康重放误判、消费者不认识 gap、索引不够 fail-closed）与 I1–I6 已修，I7（SSE 生命周期去重）未完成并如实记录。
 - **验证。** 最终默认套件 **281 文件、1,724 通过、2 默认跳过**（含新增的 journal-index / store-journal-index / sse-writer / sse-backpressure / sse-envelopes 测试）；根类型检查、Web 构建、离线路由 67/67 通过。`perf-query-recovery.ts` 9 热样本：10,000 事件 assignment 命中中位 ~0.042 ms、缺失 ~0.0035 ms（100 事件 ~0.048/~0.0046 ms），对比 Round 79 基线命中 21.26 ms；这是暖索引点查，不是冷读、p99 或全系统提速；200 父项扇出中位 ~172 ms。
+- **集成。** 本地 `main` 以 `--no-ff` 合入 Round 80；合并树全量重跑 281 文件、1,724 通过、2 默认跳过；`origin/main` 已快进推送到本轮的合并提交。推送授权只属于本轮，下一轮需重新确认。
 - **未完成。** S4 无用导出分类、S5 authority 证据纯函数抽取、SSE cleanup/ping 去重；代码净减不是本轮结论。
 - **Ledger recommendations (external ledger not read or edited):**
   - #319 → keep open. Record the v2 master plan, bounded journal index with fallback/read counters, replay-aware bounded SSE writer, named-frame consumption, and the independent review. Production capacity/p99, C/D real wiring, and the remaining W1–W6 slices stay open.
