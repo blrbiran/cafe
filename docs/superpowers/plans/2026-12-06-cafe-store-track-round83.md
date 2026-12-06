@@ -276,3 +276,30 @@ git commit -m "feat(store): derive an order-facts projection alongside each jour
 
 - S6 (bounded startup backfill), S7 (retirement of journal index/witness), S8 (C/D via transactions), S9 (isolated SQLite authority drill) — each gets its own plan once S1–S5 land.
 - Any change to `server.ts` SSE, Supervisor, roster, CLI, Web.
+---
+
+## Execution record (2026-12-06)
+
+### Task 1 — done
+
+`packages/daemon/src/order-facts.ts` + `tests/order-facts.test.ts` (22 cases, one table). Committed `5a1b508`.
+
+Findings while building it:
+
+- Node's type stripping rejects TypeScript parameter properties (`ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX`), so the Store field is declared and assigned in full. Any new class in this repo has the same constraint.
+- The operator report duplicate predicate never checked `agentId`; the port first demanded one and would have silently narrowed the match. `reportExists` now takes `{ agentId?, source? }`.
+- The inbound evidence check filters six fields at once, so it got its own `deliveryEvidence(filter)` rather than being forced into the narrower `delivery()`.
+- The fixture caught a test-side bug (reading `.text` off the envelope instead of `envelope.event`), which is exactly why the fixture exists before the projection.
+
+### Task 2 — done
+
+All 18 `findLastEvent` sites in `daemon.ts` now call `OrderFacts`; `grep -c "this.store.findLastEvent" packages/daemon/src/daemon.ts` is 0. Committed in four batches (`ea183ce`, `dfbc891`, `be10262`, `3b95348`) so a regression bisects to one predicate family. Full suite after the last batch: **288 files, 1,789 passed, 2 default skips** (baseline before this round: 287 / 1,766 / 2).
+
+### Task 3b gate — checked, skipped
+
+`grep -rn "appendWitnessedFrame" packages/` finds no production caller (only `journal-witness.ts` itself, tests, and `tests/fixtures/k1b-*`). The projection's single-writer scope therefore covers the whole production write path today. **Before C/D routes `order.created` through the witness writer, Task 3b must be revisited.**
+
+### Deferred, recorded
+
+- `readOrderClose` (every inbound event) and `missingAssignmentEvidence` are the next hot reads after the 18; they are not in `OrderFacts` and need their own slice.
+- `journal-index.ts`, `confirmAssignmentAppend`, `pending_events` and `noLock` stay until P2 (spec §5 R4 depends on the index counters).
