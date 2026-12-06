@@ -1,4 +1,8 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Store } from "../packages/daemon/src/store.ts";
 import { barista, customer, identity, startDaemon, untilClosed } from "./helpers.ts";
 
 const cleanup: Array<() => Promise<void> | void> = [];
@@ -45,13 +49,28 @@ describe("health metrics", () => {
     expect(h.metrics!.eventLoopLagMs).toBeGreaterThanOrEqual(0);
     // Round 82: the index's read counters are how an unattended Host shows whether exact reads
     // have degraded to scans. These are journal-index reads, not heap or fallback-scan I/O.
-    expect(h.metrics).toHaveProperty("journalIndex");
-    // `new Store(home)` always enables the index. One exact read afterwards must move its counters;
-    // a counter that never moves would leave an unattended Host unable to tell scan from index.
+    // `new Store(home)` always enables the index, so this daemon reports an object; a daemon with
+    // the index disabled would report null, which is covered directly at the Store level below.
+    expect(h.metrics!.journalIndex).not.toBeNull();
+    // One exact read afterwards must move its counters; a counter that never moves would leave an
+    // unattended Host unable to tell scan from index.
     const file = d.daemon.store.getThread(res.threadId)!.file;
     d.daemon.store.findEventById(file, "no-such-event");
     const after = (await health(d.addr)).metrics!.journalIndex!;
     expect(after.readLines + after.readBytes + after.hits + after.rebuilds).toBeGreaterThan(0);
+  });
+
+  // A disabled Store is the only producer of `journalIndex: null`; assert that mapping here so the
+  // HTTP shape is not pinned by a branch production can never reach.
+  it("reports no journal-index counters when the index is disabled", () => {
+    const home = mkdtempSync(join(tmpdir(), "cafe-metrics-noindex-"));
+    const store = new Store(home, { journalIndex: false });
+    try {
+      expect(store.journalIndexStats()).toBeUndefined();
+    } finally {
+      store.close();
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it("reports search scans, elapsed time and truncation via ?stats=1", async () => {
