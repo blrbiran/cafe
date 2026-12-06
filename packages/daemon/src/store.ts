@@ -963,6 +963,18 @@ export class Store {
     this.db.exec("DROP TABLE IF EXISTS events");
   }
 
+  /** Round 84: per-authority thread counts, and the last migration's tally. */
+  eventsAuthorityMetrics(): { jsonl: number; sqlite: number; fallbackScans: number; migration: { done: boolean; migrated: number; failed: number } | null } {
+    let sqlite = 0;
+    try {
+      const row = this.db.prepare("SELECT COUNT(*) AS n FROM thread_journal WHERE authority = 'sqlite'").get() as { n: number };
+      sqlite = row.n;
+    } catch { sqlite = 0; }
+    const total = this.countThreads();
+    const m = this.getKv<{ done: boolean; migrated: number; failed: number }>("eventsMigration");
+    return { jsonl: Math.max(0, total - sqlite), sqlite, fallbackScans: this.fallbackScans, migration: m ? { done: m.done, migrated: m.migrated, failed: m.failed } : null };
+  }
+
   /**
    * Round 84 T5: import a strictly-parsed journal into the `events` authority in one transaction and
    * switch the thread's reads to it. The caller has already validated every line; a torn or duplicate
@@ -1510,6 +1522,7 @@ export class Store {
     // source becomes an index scan instead of a file scan.
     if (this.isSqliteThread(file)) {
       const rows = this.db.prepare("SELECT json FROM events WHERE thread_id = ? ORDER BY seq DESC").all(this.threadIdOfFile(file)!) as { json: string }[];
+      this.fallbackScans++;
       for (const row of rows) {
         let env: ThreadEnvelope;
         try { env = JSON.parse(row.json) as ThreadEnvelope; } catch { continue; }

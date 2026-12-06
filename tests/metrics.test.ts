@@ -20,6 +20,7 @@ interface Metrics {
   searchMs: number;
   eventLoopLagMs: number;
   journalIndex?: { files: number; hits: number; misses: number; rebuilds: number; readLines: number; readBytes: number } | null;
+  eventsAuthority?: { jsonl: number; sqlite: number; fallbackScans: number; migration: { done: boolean; migrated: number; failed: number } | null };
 }
 
 async function health(addr: string): Promise<{ ok: boolean; metrics?: Metrics }> {
@@ -93,6 +94,18 @@ describe("health metrics", () => {
     expect(stats.scanned).toBeGreaterThanOrEqual(1);
     expect(stats.elapsedMs).toBeGreaterThanOrEqual(0);
     expect(stats.truncated).toBe(false);
+  });
+
+  it("reports the events authority split and migration state", async () => {
+    const d = await startDaemon("pc1");
+    cleanup.push(d.stop);
+    const body = await health(d.addr);
+    expect(body.metrics?.eventsAuthority).toBeDefined();
+    const a = body.metrics!.eventsAuthority!;
+    // A default daemon runs the jsonl authority; nothing is migrated.
+    expect(a.jsonl + a.sqlite).toBeGreaterThanOrEqual(0);
+    expect(a.migration).toBeNull();
+    expect(a.fallbackScans).toBeGreaterThanOrEqual(0);
   });
 });
 // #86: one flat object mixed "since this start" counters, database totals and last-operation

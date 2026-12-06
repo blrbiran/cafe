@@ -6010,6 +6010,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     lastSearchMs: number;
     /** Derived journal-index read counters; null when the index is disabled. Not heap or scan I/O. */
     journalIndex: JournalIndexStats | null;
+    /** Round 84 (#319 P2): per-authority thread counts, scan fallbacks, and migration state. */
+    eventsAuthority: { jsonl: number; sqlite: number; fallbackScans: number; migration: { done: boolean; migrated: number; failed: number } | null };
   } {
     const threads = this.store.countThreads();
     const indexed = this.store.countIndexed();
@@ -6038,6 +6040,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       subscribedThreads: this.subscribers.size,
       sseClients: this.streamCounts.sse,
       wsClients: this.streamCounts.ws,
+      eventsAuthority: this.store.eventsAuthorityMetrics(),
     };
   }
 
