@@ -249,6 +249,21 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 81 — #319 内核边界第一刀与有界点查
+
+- **Resume here.** 先看[本轮修订设计](../superpowers/specs/2026-12-06-cafe-kernel-extraction-round81-design.md)、[实施记录](../superpowers/plans/2026-12-06-cafe-kernel-extraction-round81.md)和[总纲进展](../specs/2026-12-04-cafe-architecture-roadmap.md#round-81-实施结果领域规则第一刀)。分支 `round-81-kernel-extraction`；接手时分别核对本地、GitHub 实际 `main` 与运行进程，不按文档猜 HEAD 或已部署状态。
+- **领域分层。** ThreadMeta 状态转移、列表摘要/报告预览、普通关闭选择、owner/assignment/final-source 证据匹配抽入 `packages/daemon/src/domain/`。保持原对象身份和 activity→淘汰→已知 Order 的时序，授权读取仍懒执行，计时/写入/投递仍由 Daemon 编排。还不是 Order/Delivery/Roster 服务拆分。
+- **传输与查询。** 两路 SSE 共享连接生命周期，保留不同的实时监听/回放顺序及终帧冲洗；`Store.findEventById` 从派生索引定位、按原文验证，异常回原扫描。10,000 行点查中位 10.99→0.036 ms（Node 24.22.3/macOS arm64，9 个热样本，实际单次读 64 KiB/解析一行）；首次 17.51 ms，100,000 行超 cap 仍扫描。不是冷盘或产品 p99，高扇出聚合未上线。
+- **减量证据。** 一处 roster CLI wrapper 改用共享 runner，非公共类型收敛。独立测试审计证实 `tests/extension-freshness.test.ts` 的第二次同参数 `freshnessAdvice` + 同 matcher 无新覆盖；保留第一次、`memberFreshnessNote` 的双时间输入和 `tests/agent-process-start.test.ts` 的真实重连。保留专用 `waitFor`、进程/权限/协议与崩溃用例。模块变短主要是职责搬移，未实现全仓净减半。
+- **已验证。** Node 22.23.4 分支全量 285 文件、1,746 通过、2 默认跳过；根/Web 类型检查、Web 隔离构建（仍有 >500 kB chunk 警告）、离线路由 67/67、离线安装包冒烟通过，包含安装后的 Pi/OMP 只读探针；Discord 运行时联网获取未测。C/D 相关复测 47 项通过；C 丢确认仍是负对照，不算过门。没有动生产 Home、调用付费模型或发布 npm 包。
+- **评审。** 独立规格评审收窄了关闭、授权、聚合和 SSE 的边界；独立实现评审发现索引返回后外部追加会造成旧 miss。回归先复现，再加签名复验，48 项重点复测通过。缓存预算按索引文件字节和行数计，不等于实际 heap；新增 event-ID Map 的混合负载内存开销留待测量。`readIoBytes` 只计索引读回，不含建索引与 fallback。
+- **Next.** C 按已评审的 §9–§10 做真实 TLS 两端进程屏障、先收件后交接、丢 ACK 与重驱；D 在真实 HTTP/已注册 WS 证实写入与原响应之间的裁决及原 ID。C/D 过门前不接真实创建/续单。独立推进 W1.2 请求内重读和 W1.3 高扇出候选（保留精确、截断和同时间戳选行），再按 W3–W5 抽应用端口、命令与名册。路线 A、JSONL 权威、K0–K4 不变；不要合入两条旧实验分支。真正的权威切换、停写/备份窗口、下一次 push/release 另行授权。
+- **Ledger recommendations（外部台账未读未改）:**
+  - #319 → keep open. 记录第一批领域边界、SSE 去重、精确 event ID 点查和减量证据；未验证生产容量/p99，无全仓减半结论。
+  - #321 → keep open. 没有新增真实创建/续单/替换、终态见证或权威切换证明。
+  - #323 → keep open. 丢 ACK 负对照仍成立，没有通用断线重投/重启验收。
+  - #325、#327–#330 → 无新结案证据，等对应替代路径就绪再复测。
+
 ### Round 80 — #319 v2 总纲与第一刀（本地分支）
 
 - **Resume here.** Round 79 follow-up 与 Round 80 已合入本地 `main` 并推送 `origin/main`（本轮授权）；分支 `round-80-architecture-master-plan` 保留。先看 [总纲 v2](../superpowers/specs/2026-12-06-cafe-architecture-master-plan-design.md) 与 [实施计划](../superpowers/plans/2026-12-06-cafe-architecture-master-plan.md)。路线 A、JSONL 权威、K0–K4 不变；C/D 门禁与 #321/#323 状态不变。
