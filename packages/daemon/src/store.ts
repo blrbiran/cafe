@@ -1210,6 +1210,16 @@ export class Store {
     return dot > 0 ? base.slice(0, dot) : base || undefined;
   }
 
+  /** Threads whose rows cannot be served authoritatively (a creation line that never imported). */
+  quarantinedCount(): number {
+    const row = this.db.prepare(`
+      SELECT COUNT(*) AS n FROM (
+        SELECT thread_id FROM events GROUP BY thread_id
+        HAVING SUM(CASE WHEN type IN ('order.created','order.replaced') THEN 1 ELSE 0 END) = 0
+      )`).get() as { n: number };
+    return row.n;
+  }
+
   /** Test surface: one row's extracted columns, to assert the json and the columns agree. */
   debugEventsColumns(eventId: string): Record<string, unknown> | undefined {
     return this.db.prepare("SELECT type, agent_id, assignment_id, previous_order_id, target_agent_id, child_thread_id, from_host, clarification_recipient, source, text_hash, needs_human, final, final_answer, audit_only, awaiting_owner, protected, status FROM events WHERE event_id = ?").get(eventId) as Record<string, unknown> | undefined;
@@ -1220,6 +1230,7 @@ export class Store {
     threads: number; events: number; bytes: number;
     exportLagSeq: number; exportFailures: number;
     imported: number; importSkipped: number; importConflicts: number; externalAppends: number;
+    quarantined: number;
   } {
     const agg = this.db.prepare("SELECT COUNT(*) AS events, COALESCE(SUM(LENGTH(json)), 0) AS bytes, COUNT(DISTINCT thread_id) AS threads FROM events").get() as { events: number; bytes: number; threads: number };
     const lag = this.db.prepare(`SELECT COALESCE(SUM((SELECT COALESCE(MAX(seq), 0) FROM events e WHERE e.thread_id = j.thread_id) - j.export_seq), 0) AS n FROM journal_export j`).get() as { n: number };
@@ -1227,7 +1238,7 @@ export class Store {
       threads: agg.threads, events: agg.events, bytes: agg.bytes,
       exportLagSeq: Math.max(0, lag.n), exportFailures: this.exportFailures,
       imported: this.imported.size, importSkipped: this.importSkipped, importConflicts: this.importConflicts,
-      externalAppends: this.externalAppends,
+      externalAppends: this.externalAppends, quarantined: this.quarantinedCount(),
     };
   }
 
@@ -1280,6 +1291,26 @@ export class Store {
   /** Whether this Thread has any event at all (a cheap existence check, no row decode). */
   hasEvents(threadId: string): boolean {
     return !!this.db.prepare("SELECT 1 FROM events WHERE thread_id = ? LIMIT 1").get(threadId);
+  }
+
+  /**
+   * Whether this Thread's rows can be served as authoritative.
+   *
+   * A file whose `order.created` line could not be parsed yields rows with no creation; every window
+   * read then answers `[]`, recovery skips the Order, and the Thread looks alive but can never close.
+   * That is worse than refusing it: the reader learns the Thread is quarantined instead of believing
+   * an empty answer. A Thread with no file at all (created by an append) is not affected.
+   */
+  threadHealth(threadId: string): { quarantined: false } | { quarantined: true; reason: string } {
+    const row = this.db.prepare("SELECT file FROM journal_export WHERE thread_id = ?").get(threadId) as { file: string } | undefined;
+    if (!row) return { quarantined: false };
+    const orders = this.db.prepare("SELECT DISTINCT order_id FROM events WHERE thread_id = ?").all(threadId) as { order_id: string }[];
+    if (!orders.length) return { quarantined: false };
+    for (const { order_id: orderId } of orders) {
+      const creation = this.db.prepare("SELECT 1 FROM events WHERE thread_id = ? AND order_id = ? AND type IN ('order.created','order.replaced') LIMIT 1").get(threadId, orderId);
+      if (!creation) return { quarantined: true, reason: `Order ${orderId} has no readable creation in this Thread` };
+    }
+    return { quarantined: false };
   }
 
   /** Import one Thread's journal now (the operator warm-up path; ordinary reads do it lazily). */

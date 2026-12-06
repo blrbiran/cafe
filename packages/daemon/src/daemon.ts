@@ -4420,8 +4420,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** Earlier turns of a Thread, oldest first, bounded for prompt size. */
   private history(meta: ThreadMeta): Order["history"] {
     const out: Order["history"] = [];
+    // A prompt history only ever reads creations and final answers, so the authority narrows the
+    // candidate rows by type instead of decoding the whole Thread (#319 Phase 1 review).
     const events = this.store.readMatchingEvents(meta.file, 12, ({ event }) =>
       event.type === "order.created" || event.type === "order.replaced" || orderReplyView(event)?.final === true,
+      ["order.created", "order.replaced", "order.replied", "order.final-accepted", "order.overridden"],
     );
     for (const env of events) {
       const ev = env.event;
@@ -6017,6 +6020,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       threads: number; events: number; bytes: number;
       exportLagSeq: number; exportFailures: number;
       imported: number; importSkipped: number; importConflicts: number; externalAppends: number;
+      quarantined: number;
     };
   } {
     const threads = this.store.countThreads();

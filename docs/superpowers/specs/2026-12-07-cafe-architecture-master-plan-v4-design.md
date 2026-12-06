@@ -1,6 +1,6 @@
 # Cafe 架构演进总纲 v4（Round 85）
 
-日期：2026-12-07。状态：待独立评审。
+日期：2026-12-07。状态：Phase 1 已实现并验证；独立评审记录见 §9。
 前篇：[v3 总纲](2026-12-06-cafe-architecture-master-plan-v3-design.md)、[P2 设计](2026-12-07-cafe-p2-authority-design.md)、[路线图](../../specs/2026-12-04-cafe-architecture-roadmap.md)、[handoff §5](../../handoff/handoff.md#5-waiting-on-the-user-start-the-next-session-here)。
 
 ## 0. 这份文档要解决什么
@@ -140,6 +140,7 @@ appendEvent(file, env):
 
 - **提交点是 SQLite 事务。** 不存在"文件写了、库没写"的窗口，`reconcileEventsTail` 随之删除。
 - **导出幂等。** 重复执行只会跳过已导出的 seq；导出中途崩溃，重启从 `export_seq` 续写。导出行 = `json` 原文 + `\n`，与历史文件逐字节一致。
+- **导入与导出水位分开（评审后修订）。** `imported_signature`/`import_offset` 只由导入推进，`export_seq`/`exported_signature` 只由导出推进。导入**不**把 `export_seq` 抬到 Thread 的 `lastSeq`，只抬到"文件里实际存在的最大 seq"——否则一次失败的导出会被永久标记为已完成，JSONL 审计文件从此缺行。
 - **同步性**：默认在 `appendEvent` 返回前尝试导出（一次 `appendFileSync`，成本与今天相同），所以现有的直接读 JSONL 的测试与运维脚本看到的行为不变；但**没有任何正确性依赖它**，定时器与启动会补齐。后续可把导出移到 worker，无需改语义。
 - **`journalSize` 删除**，两个消费者改 `seq`：
   - replacement append（`daemon.ts:6345`）：用 `store.lastSeq(threadId)` 作为"追加前位置"，用于 follow-up 投影进度。
@@ -162,7 +163,7 @@ appendEvent(file, env):
 | `readEventsAfter` | 锚点 seq；`seq > anchor LIMIT max+1`，超限返回 `found:false` |
 | `readEventsFromSeq` | `seq > ? LIMIT n` |
 | `readMatchingEvents` | 谓词是任意 JS 函数，**不能下推 SQL**。SQL 只做候选收窄（`thread_id` + 可选 `type IN (...)`），再在内存过滤；`readBytes` 按实际读出的 json 字节计。它的成本门禁单列，不并入"常数读"门。当前唯一调用点是 prompt history（只看 creation/replaced/final reply），因此候选集可收窄为 `type IN ('order.created','order.replaced','order.replied','order.final-accepted','order.overridden')`。 |
-| `getOrderAssignment` | `order_assignments` 唯一键 → 回读 `events` 的 json 复核；歧义仍在同 assignmentId 全部出现上判定 |
+| `getOrderAssignment` | `event_assignments`（子表，含 replacement 携带的数组）按 `(thread_id, assignment_id)` 取候选，回读 `events` 的 json 复核；歧义仍在同 assignmentId 全部出现上判定 |
 | `journalSize` | **删除** |
 
 删除：`scanBackward`、`readFileEvents`（仅保留给导入器，改名 `readJournalFile` 并只在 `events-migration.ts` 可见）、`JournalIndex`（整个文件）、`readEventsFromOffset`、`readAtOffsets`/`eventOffset`/`threadJournalRow`/`projectionCoversFile`/`threadJournalComplete`、`rebuildOrderProjection`/`projectEvent`/`writeOrderFact`/`readOrderFact`/`writeOrderDelivery`/`readOrderDelivery`/`subthreadClosedRow`、全部 `debug*Projection*`。
@@ -177,19 +178,20 @@ appendEvent(file, env):
 
 ```
 ensureImported(file):
-  if (importedOnce.has(file)) return          // 本 Store 的内存集合，进程内一次
-  threadId = fileThreadId(file)
-  if (rows exist for threadId) { mark; return }
-  if (!existsSync(file)) { mark; return }     // 不存在的 Thread 就是空 Thread
-  importFile(file, threadId)                  // 一个事务
-  mark
+  signature = stat(file)                      // 每次访问一次 stat，不是一次进程
+  if signature == journal_export.imported_signature: return
+  page = readJournalFile(file, from = importOffsetOf(...), maxBytes = 2 MiB)
+  one transaction: upsert rows, advance import_offset/imported_size/prefix_hash
 ```
 
-- `appendEvent`、`readEvents`、`readOrderEvents`、`findEventById`、`readEventsPage`、`OrderFacts` 的每个方法都先调它。命中内存集合后零成本；集合是每 `Store` 实例一份，进程重启后每个 Thread 付一次 `SELECT 1 ... LIMIT 1`（走 `events_thread_seq` 索引）。
+- `appendEvent` 与每个读入口都先调它。签名未变时只付一次 `stat`。
+- **导入是有界分页的（评审后修订）。** 一次访问最多读 2 MiB 的完整记录；更长的文件在后续访问里续读。`import_offset` 让续读从上次的整行边界开始。
+- **续读只在"文件的已导入前缀未变"时成立。** 判据是 `prefixHash(file, import_offset)`，不是尺寸：一次短改长、或同长度的原地重写都会让前缀不同，此时从 0 重导（幂等）。这是唯一会整文件重读的情形，也是评审指出的"尺寸判据看不见同尺寸替换"的正面修补。
+- 未导入 Thread 的第一次读是 `O(文件)`；这是历史数据的一次性代价，不是每次启动。`recover()` 只付 open Thread 的那一次。
 - **这同时解决了三件事**：①存量 home 无需"迁移窗口"，第一条访问即导入；②`writeFileSync` 直接写 journal 的测试夹具无需改写——读之前会先导入；③两个 Store 句柄顺序打开同一 home（重启类测试）各自导入一次，幂等。
 - `importFile` 逐行解析：完整行插入并计数；**断尾**（末行无 LF 且不可解析）不插入、但导入完成后检查文件是否以 `\n` 结尾，不以则导出器首次追加前补一个分隔 LF（沿用旧 `appendEvent` 的 `separator` 逻辑），并把尾部原始字节复制到 `<file>.torn` 供排查；**中段畸形行**跳过并记 `skipped[]`；**重复 `event_id`** 同 json 幂等跳过、不同 json 记 `conflicts[]` 并跳过该行（旧读路径也跳过坏行，行为一致）。
 - `export_seq` 在导入后设为 `MAX(seq)`：这些行本来就在文件里，已导出。
-- 导入是**有界**的：一个 Thread 一次事务；10 万事件的 Thread 导入约几百毫秒，发生时该 Thread 的第一次访问变慢，其他 Thread 不受影响。不做全库扫描，因此启动成本与 Thread 数无关，只与实际被访问的 Thread 有关。`recover()` 访问 open Thread，所以启动成本 = open Thread 的导入成本（一次性），随后清零。
+- 不做全库扫描，因此稳态启动成本与 Thread 数无关，只与实际被访问的 Thread 有关。`recover()` 访问 open Thread，其首次导入是分页的；后续启动只付 `stat`。
 - 后台不在启动时跑全量迁移；`scripts/migrate-events.ts` 保留为运维工具（`--all` 预热导入），删除 `store.authority` 配置与 `migrateAllThreads` 的启动调用。
 - `deleteThreads` 同事务删 `events` 与 `journal_export` 行，并清 `importedOnce`。
 
@@ -208,7 +210,7 @@ ensureImported(file):
 | # | 切片 | 交付 | 硬门 |
 | --- | --- | --- | --- |
 | P1.1 | `events` 列 + 索引 + `eventColumns` | schema、抽取器、对全事件类型矩阵的单测 | 每个抽取列与该事件 json 字段逐一相等；NULL 口径明确 |
-| P1.2 | 写路径事务 + 导出器 | §3.2；`journal_export` | 同 ID 同 json 幂等、不同 json 抛错；提交前 SIGKILL 无行、提交后 SIGKILL 有行且导出可补；导出失败不影响提交；两个 Store 句柄交替写 seq 单调 |
+| P1.2 | 写路径事务 + 导出器 | §3.2；`journal_export` | 同 ID 同 json 幂等、不同 json 抛错；导出失败不影响提交且不推进 `export_seq`；两个 Store 句柄交替写 seq 单调 |
 | P1.3 | 读路径全量 SQL + 删旧臂 | §3.3；删 `scanBackward`/`JournalIndex`/投影表 | 每个方法与旧实现同夹具等价（`at:0`、畸形行、断尾、替换链、心跳隐藏、`found:false` 超限）；`readBytes` 为常数；**全量测试绿** |
 | P1.4 | 具名事实单实现 | `SqlOrderFacts`；删 `ScanOrderFacts`/`ProjectionOrderFacts` | 行为表全绿；`order-facts.test.ts` 只跑一臂；`readOrderClose`/`deliveryEvidence` 的等价用例 |
 | P1.5 | 退役 | 删 `JournalIndex`、投影表与折叠、`journal-witness`、`confirmAssignmentAppend`、`journalSize`、`readEventsFromOffset`、`store.authority` 配置。**保留 `pending_events` 与 `replayAssignmentEvents`（Phase 2 退役）** | 每删一项写明替代覆盖；确认无生产调用方；typecheck + 全量绿 |
@@ -297,3 +299,42 @@ ensureImported(file):
 - 不做 Phase 2–5 的实现；不接 C/D 的真实入口。
 - 不碰生产 `~/.cafe`（隔离 home 演练；生产迁移与切换单独确认）。
 - 不承诺全仓减半；按退场台账记实测。
+## 9. 独立评审记录（2026-12-07）
+
+评审者：独立子代理（ecc:architect），评审对象是本文件初稿，逐条对码核实。结论：**方向成立，但初稿不足以按原样实施；三处承重判断是错的。** 处理结果如下。
+
+| 评审发现 | 严重度 | 处理 |
+| --- | --- | --- |
+| 删除 `pending_events`/`replayAssignmentEvents` 的依据是误诊：它承接的是**跨 Host 因果乱序**（`order.routed` 早于 `order.created`、`order.replied` 早于 `order.delivered`），本地事务无法替代 | CRITICAL | 初稿已改：两者保留到 Phase 2 游标复制。旧扫描路径删除**不**影响它们——它们暂存的是"证据未到"，不是"行未写"。七项门禁见下。 |
+| "读时按需导入"把首读/启动重新变成 `O(文件)`，与性能表矛盾 | CRITICAL | 已改为分页导入（每访问 2 MiB 上限、整行边界续读）；稳态启动只付 `stat`。首读代价如实写入 §3.4，不再声称"与历史无关"。 |
+| 导入/导出水位混用：每次启动全量重导，且失败导出可能被永久标记完成 | CRITICAL | 已分开：`imported_signature`/`import_offset` 只由导入推进，`export_seq` 只由导出推进；导出的 `export_seq` 只到文件实际含有的最大 seq。 |
+| `getOrderAssignment` 不是纯列查询：replacement 携带的 assignments 是多值 | IMPORTANT | 新增 `event_assignments(event_id, thread_id, assignment_id, order_id, body_hash)` 子表，append 与 import 都写。 |
+| `final` 列不足以支撑 `finalReply`/`resultMarkers`；`LIMIT 64` 会丢早期 final | IMPORTANT | 新增 `final_answer` 列，取 `orderReplyView(...)?.final === true` 本身；两个查询各一行，无上限走查。 |
+| `readEventsSince` 的 SQL 若写成 `at >= ?` 会丢时钟偏移下的事件 | IMPORTANT | 已写为 `MAX(seq) WHERE at < since` 之后的后缀；冻结答案表含该场景。 |
+| Order 读缺 `thread_id` 作用域（旧扫描天然限于一个文件） | IMPORTANT | 三个方法都加 `thread_id = ?`。 |
+| Connector CLI 在 daemon 运行时另开 `Store` 写，且无 `busy_timeout` | IMPORTANT | 已加 `PRAGMA busy_timeout = 5000`；直连写入口仍按 Phase 4 收敛。 |
+| 重复 id 冲突时"导入到冲突前"会丢掉后续合法事件 | IMPORTANT | 已改为只跳过冲突行并继续；行为与旧读一致。 |
+| `imported` 内存集合让外部追加在进程内不可见 | MINOR–IMPORTANT | 已改为每次访问比对签名；文件变化即重导。 |
+| `deleteThreads` 不删 `journal_export`，重建的 Thread 永不导出 | MINOR（实测为真 bug） | 已在同一事务内删 `event_assignments`/`journal_export` 并清内存标记；演练含 prune-then-recreate。 |
+| 减量估计偏高 2–4 倍 | MINOR | 已改为实测：见 §9.1。 |
+
+### 9.1 Phase 1 实测（Round 85）
+
+| 指标 | 起点 | Phase 1 后 | Δ |
+| --- | ---: | ---: | ---: |
+| 产品 TS/TSX | 43,493 | **42,625** | −868 |
+| 测试行 / 文件 | 37,059 / 294 | **35,767 / 289** | −1,292 / −5 |
+| `store.ts` | 2,503 | **2,226** | −277 |
+| `daemon.ts` | 8,997 | **9,008** | +11 |
+
+删除面：`journal-index.ts` 338 + `order-projection.ts` 129 + 投影方法块 ~330 + 旧扫描读路径 ~260 + witness/pending 的写入面 ~90 + 被删测试 5 文件 ~1,300。新增面：`event-columns.ts` 137 + `journal-import.ts` 140 + `SqlOrderFacts` ~120 + 导出器/分页导入 ~180。
+
+**比初稿的估计小得多。** 初稿写"产品 2,300–2,800、测试 4,000–5,500"是把"这一轮以后可能删的"算进了这一轮。真实的可删面就是上面这些；剩余减量在 Phase 3（`daemon.ts` 的 shadow tracking）和 Phase 4（客户端收敛），不在存储层。
+
+### 9.2 评审后仍缺的门（留给下一轮，已记入 handoff）
+
+1. **乱序 relay 的正向重放**：`tls-bootstrap`、`host-assignment-relay`、`followup-recovery` 三处场景在 `pending_events` 仍在时全绿；Phase 2 删除它之前必须把这些场景改成游标复制的正向用例。
+2. **导出失败 + 外部追加 + 重启**的组合：不得双重导出、不得漏导出、不得冗余全量重导。
+3. **两个 Store 句柄 / Connector CLI 并发**：`busy_timeout` 已有，超时语义与重试未测。
+4. **坏行是 `order.created` 的 Thread**：现在会被跳过后成为无 creation 的孤儿。需要标记为隔离并拒绝当权威服务，而不是只报 `skipped[]`。
+5. **`readMatchingEvents` 仍是全 Thread 解码**（`history()` 的谓词），需要调用方传类型收窄 + 有界读门禁。
