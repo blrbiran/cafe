@@ -22,7 +22,9 @@
 
 ## Review Focus (from the independent spec review)
 
-- Every append path must be accounted for: `Store.appendEvent` (the only `appendFileSync`), `commitPendingEvents` (calls `appendEvent`), Root relay/catch-up (`recordEvent` → `appendEvent` on the receiving daemon), and test-only helpers.
+- Every append path must be accounted for: `Store.appendEvent` (the only `appendFileSync`), `commitPendingEvents` (calls `appendEvent`), and Root relay/catch-up (`recordEvent` → `appendEvent` on the receiving daemon). **`journal-witness.appendWitnessedFrame` is a second session-file writer** (`journal-witness.ts:193/208`) and C/D plan to route `order.created` through it; the projection is only guaranteed for `appendEvent`, so that path must be folded in or the projection disabled first.
+- Staleness is a `dev:ino:size:mtime:ctime` signature, not `size` alone: same-size replacement, in-place rewrite and truncate-then-rewrite must all be detected and fall back to the scan.
+- `OrderFacts` covers only last-wins reads (18 `findLastEvent` sites). `readOrderEvents` (13), paging, and the SSE tail stay on the journal and are not in this interface.
 - Prune deletes journal files (`store.ts` prune): a projection row whose file is gone must not answer "no such Order" as if it were evidence.
 - An older `~/.cafe/cafe.db` opened by the new code must migrate without a manual step, and must not lose rows it cannot derive yet.
 - Threads larger than the 8 MiB journal-index cap (measured: 100,000 events / 21 MB → 103 ms per assignment lookup) are exactly the ones the projection must fix.
@@ -195,6 +197,19 @@ git commit -m "feat(store): derive an order-facts projection alongside each jour
 
 ---
 
+### Task 3b: Funnel the witness writer (if it is wired) — hard gate
+
+**Files:**
+- Modify: `packages/daemon/src/journal-witness.ts` and/or the caller that will replace `appendEvent` for `order.created`
+- Test: `tests/order-projection.test.ts`
+
+**Design details:** Confirm by grep whether any production path calls `appendWitnessedFrame`. If none, record that in the task's commit message and skip. If one exists (or is added in the same round), it must upsert the projection too — otherwise a created Order is invisible to `OrderFacts` forever.
+
+- [ ] **Step 1:** `grep -rn "appendWitnessedFrame" packages/` — record the result.
+- [ ] **Step 2:** If wired, either route it through `appendEvent`'s fold or delete the projection's claim for that path and fail closed. Write the failing test first.
+
+---
+
 ### Task 4: Prove the crash window (append without fold)
 
 **Files:**
@@ -205,7 +220,10 @@ git commit -m "feat(store): derive an order-facts projection alongside each jour
 2. `thread_journal.appended_bytes < fileSize` (stale marker);
 3. the next `facts.*` read falls back to the scan and answers correctly;
 4. a reopen + `rebuildOrderProjection` repairs the row;
-5. re-running the rebuild is idempotent.
+5. re-running the rebuild is idempotent;
+6. a same-size in-place rewrite of the journal invalidates the thread (signature differs, size equal);
+7. a `renameSync` over the journal with a different inode invalidates it;
+8. `prune`/`deleteThreads` removes the projection rows and a rebuild does not resurrect them for a missing file.
 
 - [ ] **Step 1: Write the failing test**, run it (fails because the stale marker is not consulted yet), then implement the stale check in the projection path.
 - [ ] **Step 2: Run**: `npx vitest run tests/order-projection-crash.test.ts`
@@ -237,7 +255,7 @@ git commit -m "feat(store): derive an order-facts projection alongside each jour
 - Modify: `packages/daemon/src/store.ts` (`appendEvent` conflict check)
 - Test: `tests/order-facts.test.ts` (conflict cases)
 
-**Design details:** The assignment conflict check currently calls `getOrderAssignment` → full read. Replace with `INSERT … ON CONFLICT(assignment_id)`-style detection against `order_deliveries`/a new `order_assignments(assignment_id PK, order_id, body_hash)` table, then read back and compare `bodyHash`. Same-ID-same-body passes; same-ID-different-body throws the same error text `assignment ID conflict: <id>`. Ambiguity across two different candidates keeps throwing the existing `assignment ID is ambiguous within Order …`.
+**Design details:** The assignment conflict check currently calls `getOrderAssignment`, which answers from the journal index when warm and only full-reads on a miss or doubt. Replace with `INSERT … ON CONFLICT(assignment_id)`-style detection against `order_deliveries`/a new `order_assignments(assignment_id PK, order_id, body_hash)` table, then read back and compare `bodyHash`. Same-ID-same-body passes; same-ID-different-body throws the same error text `assignment ID conflict: <id>`. Ambiguity across two different candidates keeps throwing the existing `assignment ID is ambiguous within Order …`.
 
 - [ ] **Step 1: Write the failing equivalence tests** (same ID same content, same ID different content, ambiguous duplicate lines, missing).
 - [ ] **Step 2: Implement**, keeping the old path behind `orderFacts: "scan"`.
