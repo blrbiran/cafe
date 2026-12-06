@@ -208,6 +208,15 @@ Round 77 合并树的初始规模约 4.15 万行产品 TS/TSX、3.44 万行测�
 - 夹具收敛：两处逐字节相同的 `waitFor` 与两对 `replyOf`/`declineOf` 改用共享 helper，无断言删除。
 - 验证：分支默认套件 276 文件、1,685 通过、2 默认跳过；根/Web 类型检查、离线路由 67/67、Web 构建、离线打包安装冒烟通过。本机基线（Node 24.22.3/macOS arm64，9 热样本）：assignment 命中 0.177→21.26 ms、缺失 0.376→32.45 ms（100→10,000 事件）；200 父项扇出中位 ~196–299 ms。局部基线，非产品提速或 p99。
 
+### Round 80 实施结果：总纲 v2 第一刀
+
+- **总纲 v2**：[设计](../superpowers/specs/2026-12-06-cafe-architecture-master-plan-design.md) 与 [实施计划](../superpowers/plans/2026-12-06-cafe-architecture-master-plan.md)。路线 A、JSONL 权威、K0–K4 不变。总纲把目标拆成“单一所有者、有界工作、确定性恢复、可观察退化、行为保全”，并列出 W1–W6、代码/测试减量账本、负载矩阵与 100× 的适用范围。
+- **S1 有界 journal 索引**：新增派生的、按 `dev:ino:size:mtime:ctime` 失效的偏移索引，`getOrderAssignment`/`readOrderEvents` 只读匹配行，append 冲突检查复用；文件过大、签名变化、并发写、畸形行、标量行、原地改写均回退原扫描。索引不持久化，删除即可回退。新增 `readLines`/`readBytes` 计数。
+- **S2 共享 SSE 有界 writer**：两条 UI 流共用一个写队列；尊重 `write(false)`/`drain`；实时帧按字节与帧数限界，溢出写 `event: gap`（`slow_consumer`）并结束；重放逐帧 `await drain`，健康的大页不会被误判为慢消费者；`endAfterDrain` 有 5 s 强制结束。CLI/MCP/Connector 跳过命名帧，不再把 `gap` 当 envelope。
+- **S3 测试夹具**：`tests/cli-runner.ts` 统一 3 个进程测试的 CLI 启动；`daemon-writer-lease` 保留其通用进程启动器（它启动 daemon，不是 CLI）。`sse-slow-reader-baseline` 从“旧 writer 继续排队”的基线改为“有界并显式 gap”的现行行为。
+- **未完成**：S4 无用导出分类、S5 authority 证据纯函数抽取、SSE 生命周期去重（共享 writer 已落地，cleanup/ping 仍重复，净行数为负）。代码净减不是本轮结论。
+- 验证：最终默认套件 **281 文件、1,724 通过、2 默认跳过**；根类型检查、Web 构建、离线路由 67/67。`perf-query-recovery.ts` 9 热样本：10,000 事件 assignment 命中中位 ~0.042 ms、缺失 ~0.0035 ms（100 事件 ~0.048/~0.0046 ms），对比 Round 79 基线命中 21.26 ms；这是暖索引点查，不是冷读、p99 或全系统提速；200 父项扇出中位 ~172 ms。
+
 ## 证据边界
 
 代码检查确认上述扫描和基准 ID 复用；本机临时 home 的小样本测到了 1.6 MB Thread 的 assignment 约 4.6 ms/次、最近 12 条约 0.4 ms（不同夹具）。它们不是冷盘、p99 或生产容量指标。Round 65 故障注入只证明合成 WAL 事务的进程中断边界。真正旧数据迁移、跨 Host 同级基准、断电及新权威端到端性能仍待验证。
