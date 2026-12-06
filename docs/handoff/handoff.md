@@ -45,7 +45,8 @@ npm workspaces, TypeScript run directly by Node ≥ 22.18 (type stripping, no bu
 | `packages/daemon/src/discovery.ts` | mDNS advertise (Root) / discover (`multicast-dns`) |
 | `packages/daemon/src/order-facts.ts` | Round 83: the named journal-fact queries the daemon asks (`OrderFacts`), with a scan implementation and a projection-backed one that reads at recorded byte offsets. |
 | `packages/daemon/src/order-projection.ts` | Round 83: the pure fold from one journal event to the derived `order_facts` / `order_deliveries` rows. Shared by the live append path and `rebuildOrderProjection`. |
-| `packages/daemon/src/store.ts` | SQLite: thread metadata, registry cache (upsert instead of delete+insert), `agent_events` (+ `identity`, `tokens`), `agent_sessions`, **`artifacts` (blob metadata; blob paths are derived)**, `kv`. `readEventsTail` / `openThreads` for long Threads and recovery. Thread contents are JSONL under `~/.cafe/sessions/<date>/` (ADR-0003) |
+| `packages/daemon/src/store.ts` | SQLite: thread metadata, registry cache (upsert instead of delete+insert), `agent_events` (+ `identity`, `tokens`), `agent_sessions`, **`artifacts` (blob metadata; blob paths are derived)**, `kv`. **Round 84 P2: an `events` table and `thread_journal.authority` per Thread** — `jsonl` (default) answers from the file, `sqlite` answers from `events`; JSONL is synchronously double-written either way. `recover()`/`readOrderEvents` are unchanged. `readEventsTail` / `openThreads` for long Threads and recovery. Thread contents are JSONL under `~/.cafe/sessions/<date>/` (ADR-0003) |
+| `packages/daemon/src/events-migration.ts` | Round 84 P2: strict, resumable import of a Thread's JSONL into `events` (a bad/torn/duplicate line keeps it on `jsonl`, reported with line/byte, never silently truncated). `scripts/migrate-events.ts` is the operator entry. |
 | `packages/daemon/src/tls/` | v4-6 TLS: `certs.ts` (forge CA + RSA leaf, SANs, fingerprint), `trust.ts` (TOFU/pin policy, `readTlsConfig`), `store.ts` (`CAFE_HOME/tls/` paths, `ensureCa/Leaf`, `readLeaf/writeLeaf`), `bootstrap.ts` (`bootstrapCa`, `fetchRootCa`, `fetchLeafFromRoot`, `trustCaForClient`) |
 | `packages/daemon/src/summary.ts` | Faithful list titles: word/sentence-boundary truncation with `…` |
 | `packages/daemon/src/server.ts` | Two listeners sharing one handler: plaintext **4777** (HTTP API, `/ws`, static web UI) and optional TLS **4778** (`security.mode: tls`, `SNICallback` hot renew). `/api/tls` (CA + fingerprint + `web` encrypted addresses, public), **`/ca.crt` (installable CA, v4-9)**, `/api/tls/leaf` (Root issues a child leaf), `/api/tls/renew`. `?token=` is gone — Authorization: Bearer only. New: `/api/host`, `/api/hosts/rename`, **`/api/hosts/test`, `/api/hosts/reconnect`**, `/api/agents/rename`, `/api/router/models`, `POST /api/router`, `POST /api/baristas` (start), `GET /api/settings` (root + masked token), **`GET /api/config` (running config + `pending`, no token; for `cafe config diff`), `GET /api/doctor`**, **`POST /api/artifacts` (streaming upload) and `GET /api/artifacts/:id` (local file or origin proxy)**, `GET /api/events` (SSE with `id:` lines and `Last-Event-ID` replay from a 500-event ring), **`GET /api/events/history?after=` (JSON backfill for the WebSocket reconnect)**, structured `/api/reload` (`ok/router/model/error`), **`/api/snapshot` summary threads (replies/declines clipped) and `webStale`**, **paged `/api/threads/:id?limit=&before=` and SSE `?after=`** |
@@ -250,6 +251,25 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 ## 5. Waiting on the user (start the next session here)
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
+
+### Round 84 — #319 P2：SQLite 事件权威与有界启动
+
+- **Resume here.** 先看[P2 设计](../superpowers/specs/2026-12-07-cafe-p2-authority-design.md)（含 2026-12-07 独立评审的 3 CRITICAL / 6 IMPORTANT 修订记录）、[计划](../superpowers/plans/2026-12-07-cafe-p2-authority.md)、[隔离演练记录](../superpowers/plans/2026-12-07-p2-drill.md)，以及[路线图 Round 84 进展](../specs/2026-12-04-cafe-architecture-roadmap.md#round-84-实施结果p2-事件权威sqlite-有界启动)。接手时分别现查本地 `main`、远端 `main` 与运行进程；不要按文档抄 HEAD 或部署状态。
+- **用户拍板（2026-12-07）。** 目标形态：**单租户产品化 + 预留多租户接缝**（本轮不加 `tenant_id`，只保证数据都在 `Store(home)` 之下、旁路已消失、主键不假设全局身份）。下一里程碑：**先冲 P2 权威切换**。接受 v3 的诚实上限：可替代/删除约产品 2–3 千行、测试 6–8 千行，不按配额删。
+- **关键设计（评审后收窄）。** 原稿让 JSONL 变成"可滞后的异步导出"，评审证明这会破坏 `journalSize` 的两处**字节偏移**消费者（replacement append `daemon.ts:6342`、follow-up `bytesBefore` `daemon.ts:6370`）和 `ProjectionOrderFacts` 的文件签名判据。改为 **JSONL 同步双写、SQLite 只接管读权威**：导出不可能滞后，这两处与 OrderFacts 的判据都不用改。
+- **T1 `events` 表 + `authority` 开关。** `thread_journal.authority` 默认 `jsonl`，所以 290 个既有测试的控制臂完全不变。`authority='sqlite'` 时 `appendEvent` 先写文件（同一段代码），再一个事务写事件行；事务失败**降级回 `jsonl` 不抛错**（journal 仍是权威）。`reconcileEventsTail` 补齐"文件已写、事务未提交"的崩溃窗口。`deleteThreads` 同事务删 `events`。
+- **T2 读路径。** 全部基于谓词的读都建在 `scanBackward` 上；sqlite 线程只让这一处反转遍历 `events`，谓词不改。`readOrderEvents` 复用同一扫描保持 creation 窗口；`findEventById` 走主键。等价表把同一流跑两臂，逐项断言 paging/`found:false`/结果标记/replacement 合成关闭/畸形行。
+- **T3 有界启动。** `threadsNeedingIndex` 去掉"该 Thread 没有 `search_indexed` 行"这一条件（旧查询让心跳/ack-only 的 Thread 每次重扫）。`recover()` 逻辑不变，只因 `readOrderEvents` 读 `events`，成本从按 Thread 字节变成按 Order 事件数。
+- **T4 退役。** 删 `commitPendingEvents`（测试专用；真实入站走 `stagePendingEvent`+`replayAssignmentEvents`）。`noLock` 已无引用。
+- **T5 迁移。** `events-migration.ts` 严格解析并报告 `line:byte`：中段畸形、断尾、重复 ID 不同 json、缺 creation 都让该 Thread 留在 `jsonl`，不静默截断；成功者一个事务导入并切 sqlite。`scripts/migrate-events.ts` 取写者租约、无 `--home` 拒绝。
+- **T6 指标 + 演练。** `/api/health.metrics.eventsAuthority` 给 jsonl/sqlite 计数、谓词扫描计数、迁移记录。`node scripts/p2-drill.ts` 在 scratch home 跑完整生命周期，**10/10 通过**（含崩溃窗口 reconcile 与幂等重跑）。
+- **验证。** 基线 `npm test` 290 文件 / 1827 通过 / 2 跳过；本轮全部改动后 **294 文件 / 1857 通过 / 2 跳过**（+4 文件、+30 测试，全绿）；typecheck 干净；`routing:eval` 67/67；Web 构建通过（既有 >500 kB 警告）；`node scripts/p2-drill.ts` 10/10。
+- **刻意未做（等人/需单独授权）。** ①生产 `~/.cafe` 的迁移与 `store.authority: sqlite` 切换——需要用户确认的单独动作；②跨 Host 中继在 sqlite 权威下的复测；③异步导出阶段（届时才需要 `seq` 游标并把 `ProjectionOrderFacts` 的 live 判据整体改为 `authority` 驱动）；④C/D 真实入口接线；⑤`journal-index.ts` 的 `JournalIndex` 类是否删除（`fileSignature` 保留），要等 T2 在真实 home 上验证。
+- **Ledger recommendations（外部台账未读未改）:**
+  - #319 → keep open. 记录 P2 的事件表、权威开关、同步双写、严格迁移与有界启动；生产切换未做，无全仓减半/生产 p99 结论。
+  - #321 → keep open. 隔离演练 10/10，但生产迁移与真实持久提交链未做。
+  - #323 → keep open. 启动只做了"不重扫心跳-only Thread"，`recover()` 全量契约未在真实大库复测。
+  - #325、#327–#330 → 无新结案证据。
 
 ### Round 83 — #319 路线 B：存储换轨第一刀（具名事实 + 派生投影）
 

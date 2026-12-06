@@ -243,6 +243,18 @@ Round 77 合并树的初始规模约 4.15 万行产品 TS/TSX、3.44 万行测�
 - **评审**：三处硬伤已修——第二写者（`journal-witness`）、尺寸判据、C/D 事务过度声明；读点计数由 106 更正为 53、形状由 22 更正为 18。**前置门**：C/D 把 `order.created` 接入 witness 写路径前，必须先把折叠并入，否则投影静默过期。
 - **保留**：`journal-index`、`confirmAssignmentAppend`、`pending_events`、`noLock` 到 P2；S6–S9 未做。
 
+### Round 84 实施结果：P2 事件权威（SQLite）+ 有界启动
+
+- [设计](../superpowers/specs/2026-12-07-cafe-p2-authority-design.md)（含一轮独立评审的 3 CRITICAL / 6 IMPORTANT 修订记录）、[计划](../superpowers/plans/2026-12-07-cafe-p2-authority.md)、[隔离演练](../superpowers/plans/2026-12-07-p2-drill.md)。用户 2026-12-07 拍板：**单租户产品化、预留多租户接缝；先冲 P2 权威切换**。
+- **核心决定（评审后收窄）**：JSONL 保持**同步双写**，SQLite 接管**读权威**。上一稿想让 JSONL 变成可滞后的异步导出，评审证明这会让 `journalSize` 的字节偏移消费者（replacement、follow-up）和 `ProjectionOrderFacts` 的文件签名判据出错；改为同步双写后，导出不可能滞后，这两个消费者无需改动。
+- **T1 `events` 表 + 权威开关**：新增 `events(event_id, thread_id, order_id, seq, at, host, json, …)` 与 `thread_journal.authority`（默认 `jsonl`）。`authority='sqlite'` 时 `appendEvent` 先写文件（不变），再一个事务写事件行；事务失败**降级回 `jsonl` 而不抛错**，保持"journal 是权威"。`reconcileEventsTail` 在文件写与提交之间崩溃后按 `event_id` 补齐。`deleteThreads` 同事务删 `events`。
+- **T2 读路径**：所有基于谓词的读都建在 `scanBackward` 上，在 sqlite 线程只让这一处反转遍历 `events` 行，谓词一行不改；`readOrderEvents` 复用同一扫描保持"从最后一条 creation 起"的窗口规则；`findEventById` 走主键。一张等价表把同一事件流跑两臂（`jsonl` vs `sqlite`），断言 paging（心跳隐藏/`hasMore`/before 游标）、SSE `found:false`、结果标记、replacement 合成关闭、since/matching、畸形行跳过逐项深等。
+- **T3 有界启动**：`threadsNeedingIndex` 去掉"该 Thread 没有任何 `search_indexed` 行"这一条件——旧查询会让全是心跳/ack 的 Thread 每次启动被重扫。`recover()` **逻辑不变**，只因 `readOrderEvents` 现在读 `events`，成本从"按 Thread 字节"变成"按该 Order 事件数"。
+- **T4 退役**：删 `commitPendingEvents`（产品无调用方，只有测试；真实入站走 `stagePendingEvent` + `replayAssignmentEvents`，由 intake recovery 覆盖）。`noLock` 已无引用。
+- **T5 迁移**：`events-migration.ts` 严格解析（中段畸形/断尾/重复 ID 不同 json/缺 creation 都阻断该 Thread 并报 `line:byte`，留在 `jsonl`，不静默截断），成功者一个事务导入并切 `authority='sqlite'`，可重入。`scripts/migrate-events.ts` 取写者租约、无 `--home` 拒绝运行。
+- **T6 指标与演练**：`/api/health.metrics.eventsAuthority` 暴露 jsonl/sqlite 线程数、谓词扫描计数、迁移记录。`scripts/p2-drill.ts` 在 scratch home 跑 create→assign→deliver→ack→reply→close，**10/10 通过**（含崩溃窗口 reconcile 与幂等重跑）。
+- **未做（需单独确认）**：生产 `~/.cafe` 的迁移与权威切换；跨 Host 中继在 sqlite 权威下的复测；异步导出阶段（那时才需 seq 游标与 `ProjectionOrderFacts` 的 live 判据改写）。C/D 真实入口未接线。
+
 ## 证据边界
 
 代码检查确认上述扫描和基准 ID 复用；本机临时 home 的小样本测到了 1.6 MB Thread 的 assignment 约 4.6 ms/次、最近 12 条约 0.4 ms（不同夹具）。它们不是冷盘、p99 或生产容量指标。Round 65 故障注入只证明合成 WAL 事务的进程中断边界。真正旧数据迁移、跨 Host 同级基准、断电及新权威端到端性能仍待验证。

@@ -140,7 +140,7 @@ export class Store {
   /** Round 84: `sqlite` additionally commits every event into the `events` table and answers reads
    * from it for switched threads. `jsonl` (the default) is today's behavior, byte for byte. */
   private readonly commitAuthority: "jsonl" | "sqlite";
-  private fallbackScans = 0;
+  private authorityScans = 0;
   readonly home: string;
 
   constructor(home: string, opts: { journalIndex?: JournalIndexOptions | false; authority?: "jsonl" | "sqlite" } = {}) {
@@ -964,7 +964,7 @@ export class Store {
   }
 
   /** Round 84: per-authority thread counts, and the last migration's tally. */
-  eventsAuthorityMetrics(): { jsonl: number; sqlite: number; fallbackScans: number; migration: { done: boolean; migrated: number; failed: number } | null } {
+  eventsAuthorityMetrics(): { jsonl: number; sqlite: number; authorityScans: number; migration: { done: boolean; migrated: number; failed: number } | null } {
     let sqlite = 0;
     try {
       const row = this.db.prepare("SELECT COUNT(*) AS n FROM thread_journal WHERE authority = 'sqlite'").get() as { n: number };
@@ -972,7 +972,7 @@ export class Store {
     } catch { sqlite = 0; }
     const total = this.countThreads();
     const m = this.getKv<{ done: boolean; migrated: number; failed: number }>("eventsMigration");
-    return { jsonl: Math.max(0, total - sqlite), sqlite, fallbackScans: this.fallbackScans, migration: m ? { done: m.done, migrated: m.migrated, failed: m.failed } : null };
+    return { jsonl: Math.max(0, total - sqlite), sqlite, authorityScans: this.authorityScans, migration: m ? { done: m.done, migrated: m.migrated, failed: m.failed } : null };
   }
 
   /**
@@ -1522,7 +1522,7 @@ export class Store {
     // source becomes an index scan instead of a file scan.
     if (this.isSqliteThread(file)) {
       const rows = this.db.prepare("SELECT json FROM events WHERE thread_id = ? ORDER BY seq DESC").all(this.threadIdOfFile(file)!) as { json: string }[];
-      this.fallbackScans++;
+      this.authorityScans++;
       for (const row of rows) {
         let env: ThreadEnvelope;
         try { env = JSON.parse(row.json) as ThreadEnvelope; } catch { continue; }
