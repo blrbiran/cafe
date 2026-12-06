@@ -29,7 +29,7 @@ function seedThread(store: Store, threadId: string, replies: number, heartbeats:
   store.appendEvent(file, env(threadId, 0, { type: "order.created", order: { orderId: "o1", threadId, from: { id: "cli:1", address: "cli@h1", host: "h1" }, body: "q", kind: "order", turn: 1, createdAt: at } }));
   for (let i = 0; i < replies; i++) store.appendEvent(file, env(threadId, 1 + i, { type: "order.replied", agentId: "a", text: `answer ${i}`, final: false }));
   for (let i = 0; i < heartbeats; i++) store.appendEvent(file, env(threadId, 1 + replies + i, { type: "order.heartbeat", agentId: "a", assignmentId: "as1" }));
-  const meta: ThreadMeta = { threadId, orderId: "o1", kind: "order", from: { id: "cli:1", address: "cli@h1", host: "h1" }, targets: ["a"], status: "done", summary: threadId, createdAt: at, file, turns: 1, replies: [], declines: [] };
+  const meta: ThreadMeta = { threadId, orderId: "o1", kind: "order", from: { id: "cli:1", address: "cli@h1", host: "h1" }, targets: ["a"], status: "done", summary: threadId, summaryTurn: 1, createdAt: at, file, turns: 1, replies: [], declines: [] };
   store.putThread(meta);
   return file;
 }
