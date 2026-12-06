@@ -19,7 +19,7 @@ const env = (event: Record<string, unknown>, extra: Partial<ThreadEnvelope> = {}
 const empty = {
   agentId: null, assignmentId: null, previousOrderId: null, targetAgentId: null, childThreadId: null,
   fromHost: null, clarificationRecipient: null, source: null, textHash: null, needsHuman: null,
-  final: null, auditOnly: null, awaitingOwner: null, protected: null, status: null,
+  final: null, finalAnswer: null, auditOnly: null, awaitingOwner: null, protected: null, status: null,
 };
 
 describe("eventColumns", () => {
@@ -64,7 +64,20 @@ describe("eventColumns", () => {
 
   it("order.replied carries final/auditOnly/awaitingOwner/source and the text hash", () => {
     expect(eventColumns(env({ type: "order.replied", agentId: "w", assignmentId: "as1", text: "hi", final: true, auditOnly: true, awaitingOwner: true, source: "operator" })))
-      .toEqual({ ...empty, type: "order.replied", agentId: "w", assignmentId: "as1", textHash: textHash("hi"), final: 1, auditOnly: 1, awaitingOwner: 1, source: "operator" });
+      .toEqual({ ...empty, type: "order.replied", agentId: "w", assignmentId: "as1", textHash: textHash("hi"), final: 1, finalAnswer: null, auditOnly: 1, awaitingOwner: 1, source: "operator" });
+  });
+
+  it("finalAnswer mirrors the view: an auditOnly or awaitingOwner reply is not one", () => {
+    expect(eventColumns(env({ type: "order.replied", agentId: "w", text: "hi", final: true })).finalAnswer).toBe(1);
+    expect(eventColumns(env({ type: "order.replied", agentId: "w", text: "hi", final: true, auditOnly: true })).finalAnswer).toBeNull();
+    expect(eventColumns(env({ type: "order.replied", agentId: "w", text: "hi", final: true, awaitingOwner: true })).finalAnswer).toBeNull();
+    expect(eventColumns(env({ type: "order.replied", agentId: "w", text: "hi", final: false })).finalAnswer).toBeNull();
+  });
+
+  it("finalAnswer is set for a final-accepted and a final override", () => {
+    expect(eventColumns(env({ type: "order.final-accepted", agentId: "w", assignmentId: "a", replyEventId: "r", text: "x" })).finalAnswer).toBe(1);
+    expect(eventColumns(env({ type: "order.overridden", targetAgentId: "w", text: "x", final: true })).finalAnswer).toBe(1);
+    expect(eventColumns(env({ type: "order.overridden", targetAgentId: "w", text: "x", final: false })).finalAnswer).toBeNull();
   });
 
   it("order.replied with final:false is 0, not NULL", () => {
@@ -73,7 +86,7 @@ describe("eventColumns", () => {
 
   it("order.final-accepted has no final flag of its own (it is always final by view)", () => {
     expect(eventColumns(env({ type: "order.final-accepted", agentId: "w", assignmentId: "as1", replyEventId: "r", text: "hi" })))
-      .toEqual({ ...empty, type: "order.final-accepted", agentId: "w", assignmentId: "as1" });
+      .toEqual({ ...empty, type: "order.final-accepted", agentId: "w", assignmentId: "as1", finalAnswer: 1 });
   });
 
   it("order.reported hashes its text and keeps the optional source", () => {
@@ -88,7 +101,7 @@ describe("eventColumns", () => {
 
   it("order.overridden carries the target, its final flag and the text hash", () => {
     expect(eventColumns(env({ type: "order.overridden", targetAgentId: "w", text: "op", final: true })))
-      .toEqual({ ...empty, type: "order.overridden", targetAgentId: "w", textHash: textHash("op"), final: 1 });
+      .toEqual({ ...empty, type: "order.overridden", targetAgentId: "w", textHash: textHash("op"), final: 1, finalAnswer: 1 });
   });
 
   it("order.closed carries its status", () => {

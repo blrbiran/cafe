@@ -51,16 +51,16 @@ describe("events columns", () => {
   it("every stored row's columns equal the extractor's answer for its json", () => {
     const dir = mkdtempSync(join(tmpdir(), "cafe-cols-"));
     dirs.push(dir);
-    const store = new Store(dir, { authority: "sqlite" });
+    const store = new Store(dir);
     const file = store.threadFile(T, at);
     for (const e of stream()) store.appendEvent(file, e);
     const db = new DatabaseSync(join(dir, "cafe.db"), { readOnly: true });
     try {
-      const rows = db.prepare("SELECT json, type, agent_id, assignment_id, previous_order_id, target_agent_id, child_thread_id, from_host, clarification_recipient, source, text_hash, needs_human, final, audit_only, awaiting_owner, protected, status FROM events WHERE thread_id = ? ORDER BY seq").all(T) as Record<string, unknown>[];
+      const rows = db.prepare("SELECT json, type, agent_id, assignment_id, previous_order_id, target_agent_id, child_thread_id, from_host, clarification_recipient, source, text_hash, needs_human, final, final_answer, audit_only, awaiting_owner, protected, status FROM events WHERE thread_id = ? ORDER BY seq").all(T) as Record<string, unknown>[];
       expect(rows).toHaveLength(stream().length);
       for (const row of rows) {
         const expected = eventColumnValues(eventColumns(JSON.parse(row.json as string) as ThreadEnvelope));
-        const actual = [row.type, row.agent_id, row.assignment_id, row.previous_order_id, row.target_agent_id, row.child_thread_id, row.from_host, row.clarification_recipient, row.source, row.text_hash, row.needs_human, row.final, row.audit_only, row.awaiting_owner, row.protected, row.status];
+        const actual = [row.type, row.agent_id, row.assignment_id, row.previous_order_id, row.target_agent_id, row.child_thread_id, row.from_host, row.clarification_recipient, row.source, row.text_hash, row.needs_human, row.final, row.final_answer, row.audit_only, row.awaiting_owner, row.protected, row.status];
         expect(actual).toEqual(expected);
       }
     } finally {
@@ -80,12 +80,12 @@ describe("events columns", () => {
       .run(legacy.eventId, T, "o1", 1, legacy.at, host, null, JSON.stringify(legacy));
     db.close();
 
-    const store = new Store(dir, { authority: "sqlite" });
+    const store = new Store(dir);
     try {
       const first = store.debugEventsColumns(legacy.eventId);
       expect(first).toMatchObject({ type: "order.replied", agent_id: "w", final: 1 });
       store.close();
-      const again = new Store(dir, { authority: "sqlite" });
+      const again = new Store(dir);
       try {
         expect(again.debugEventsColumns(legacy.eventId)).toEqual(first);
       } finally { again.close(); }

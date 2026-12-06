@@ -4,10 +4,12 @@ import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { DEFAULT_CHANNEL, orderReplyView, threadParticipants, threadParticipantsFromEvents, type AgentRecord, type HostIdentity, type OrderAssignment, type OrderAssignmentReference, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { orderCloseView } from "./event-preparation.ts";
-import { JournalIndex, fileSignature, type JournalIndexOptions, type JournalIndexStats } from "./journal-index.ts";
-import { ProjectionOrderFacts, type OrderFacts } from "./order-facts.ts";
+import { fileStatSignature, prefixHash, readJournalFile } from "./journal-import.ts";
+
+/** How much of one journal an ordinary read imports in a single pass. */
+const IMPORT_PAGE_BYTES = 2 * 1024 * 1024;
+import { SqlOrderFacts, type OrderFacts } from "./order-facts.ts";
 import { EVENT_COLUMN_NAMES, eventColumns, eventColumnValues } from "./event-columns.ts";
-import { foldOrderFacts, type OrderDeliveryRow, type OrderFactRow } from "./order-projection.ts";
 
 /** The assignments an envelope claims, by the append conflict check's own rule. */
 function assignmentsOf(env: ThreadEnvelope): Array<OrderAssignment | OrderAssignmentReference> {
@@ -155,17 +157,25 @@ const RECIPIENT_ASSIGNMENT_CLOCK_SKEW_MS = 5 * 60_000;
  */
 export class Store {
   private db: DatabaseSync;
-  private readonly journalIndex: JournalIndex | undefined;
   /** Round 84: `sqlite` additionally commits every event into the `events` table and answers reads
    * from it for switched threads. `jsonl` (the default) is today's behavior, byte for byte. */
   private readonly commitAuthority: "jsonl" | "sqlite";
+  /** Threads this Store has already checked against `events` (one key lookup per Thread per process). */
+  private readonly imported = new Set<string>();
+  /** Export health, surfaced on `/api/health`. */
+  private exportFailures = 0;
+  private exportLagSeq = 0;
+  private importSkipped = 0;
+  private importConflicts = 0;
+  private externalAppends = 0;
   private authorityScans = 0;
+  /** Optional diagnostic sink; the daemon passes its logger. */
+  logMessage?: (message: string) => void;
   readonly home: string;
 
-  constructor(home: string, opts: { journalIndex?: JournalIndexOptions | false; authority?: "jsonl" | "sqlite" } = {}) {
+  constructor(home: string) {
     this.home = home;
-    this.commitAuthority = opts.authority ?? "jsonl";
-    this.journalIndex = opts.journalIndex === false ? undefined : new JournalIndex(opts.journalIndex);
+    this.commitAuthority = "sqlite";
     mkdirSync(join(home, "sessions"), { recursive: true });
     this.db = new DatabaseSync(join(home, "cafe.db"));
     try {
@@ -179,6 +189,9 @@ export class Store {
   private initialize(): void {
     this.db.exec(`
       PRAGMA journal_mode = WAL;
+      -- Round 85 (#319 review): the Connector CLI opens its own Store while the daemon runs. Without a
+      -- busy timeout the second writer fails on the first BEGIN IMMEDIATE instead of waiting.
+      PRAGMA busy_timeout = 5000;
       CREATE TABLE IF NOT EXISTS threads (
         thread_id TEXT PRIMARY KEY,
         created_at INTEGER NOT NULL,
@@ -365,6 +378,10 @@ export class Store {
         text_hash TEXT,
         needs_human INTEGER,
         final INTEGER,
+        -- 1 only when orderReplyView would call this row a final answer (the daemon's predicate:
+        -- a reply that is auditOnly/awaitingOwner is not one; a final-accepted always is; an
+        -- override only when final). Mirrors the view, so a single indexed row is the answer.
+        final_answer INTEGER,
         audit_only INTEGER,
         awaiting_owner INTEGER,
         protected INTEGER,
@@ -374,6 +391,30 @@ export class Store {
       CREATE INDEX IF NOT EXISTS events_thread_seq ON events(thread_id, seq);
       CREATE INDEX IF NOT EXISTS events_order_seq ON events(order_id, seq);
       CREATE INDEX IF NOT EXISTS events_at ON events(at);
+      -- Round 85: the export watermark. One row per Thread that has ever been appended or imported;
+      -- export_seq is the greatest seq already present in the JSONL file.
+      -- Round 85 (#319 review): the assignments an event claims, multi-valued (a replacement carries
+      -- an array). Without this, getOrderAssignment has to JSON-scan every replaced row.
+      CREATE TABLE IF NOT EXISTS event_assignments (
+        event_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        assignment_id TEXT NOT NULL,
+        order_id TEXT NOT NULL,
+        body_hash TEXT NOT NULL,
+        PRIMARY KEY(event_id, assignment_id)
+      );
+      CREATE INDEX IF NOT EXISTS event_assignments_lookup ON event_assignments(thread_id, assignment_id);
+      CREATE TABLE IF NOT EXISTS journal_export (
+        thread_id TEXT PRIMARY KEY,
+        file TEXT NOT NULL,
+        export_seq INTEGER NOT NULL DEFAULT 0,
+        imported_signature TEXT NOT NULL DEFAULT '',
+        imported_prefix_hash TEXT NOT NULL DEFAULT '',
+        exported_signature TEXT NOT NULL DEFAULT '',
+        import_offset INTEGER NOT NULL DEFAULT 0,
+        imported_size INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL
+      );
       -- Round 83: one row per assignment id, so the append conflict check is a key lookup. The
       -- ambiguous flag records that two journal lines claim the same id with different bodies; every
       -- lookup then throws, exactly as the scan did.
@@ -461,7 +502,7 @@ export class Store {
     `);
     if (!missing.length) { indexes(); return; }
     for (const name of missing) {
-      const columnType = ["clarification_recipient", "needs_human", "final", "audit_only", "awaiting_owner", "protected"].includes(name)
+      const columnType = ["clarification_recipient", "needs_human", "final", "final_answer", "audit_only", "awaiting_owner", "protected"].includes(name)
         ? "INTEGER"
         : name === "type" ? "TEXT NOT NULL DEFAULT ''" : "TEXT";
       this.db.exec(`ALTER TABLE events ADD COLUMN ${name} ${columnType}`);
@@ -815,24 +856,20 @@ export class Store {
     return row ? JSON.parse(row.record_json) as RecipientAssignmentReceipt : undefined;
   }
 
-  /** Look up one journaled assignment by both its owning Order ID and immutable assignment ID. */
+  /**
+   * Look up one journaled assignment by both its owning Order ID and immutable assignment ID.
+   *
+   * `event_assignments` holds every claim (including the array a replacement carries), so the
+   * candidate rows are an indexed lookup. The answer is still decided over **every** row that claims
+   * the id, because "ambiguous" is a property of the whole Thread, not of the key row.
+   */
   getOrderAssignment(file: string, orderId: string, assignmentId: string): StoredOrderAssignment | undefined {
-    const indexed = this.journalIndex?.get(file);
-    if (!indexed) return this.getOrderAssignmentScan(file, orderId, assignmentId);
-    const offsets = indexed.byAssignment.get(assignmentId) ?? [];
-    if (!offsets.length) return undefined;
-    const envelopes = this.readEnvelopesAt(file, offsets);
-    if (!envelopes) return this.getOrderAssignmentScan(file, orderId, assignmentId);
-    // The line must still carry this assignment. A same-size in-place rewrite (or a stale offset)
-    // is a doubt, and every doubt falls back to the authoritative scan.
-    if (!envelopes.every((env) => this.assignmentsIn(env).some((assignment) => assignment.assignmentId === assignmentId))) {
-      return this.getOrderAssignmentScan(file, orderId, assignmentId);
-    }
-    return this.findAssignment(envelopes, orderId, assignmentId);
-  }
-
-  private getOrderAssignmentScan(file: string, orderId: string, assignmentId: string): StoredOrderAssignment | undefined {
-    return this.findAssignment(this.readEvents(file), orderId, assignmentId);
+    const threadId = this.requireThreadId(file);
+    this.ensureImported(file, threadId);
+    const rows = this.db.prepare(
+      "SELECT e.json FROM event_assignments a JOIN events e ON e.event_id = a.event_id WHERE a.thread_id = ? AND a.assignment_id = ? ORDER BY e.seq",
+    ).all(threadId, assignmentId) as { json: string }[];
+    return this.findAssignment(this.rowsToEnvelopes(rows), orderId, assignmentId);
   }
 
   private findAssignment(envelopes: ThreadEnvelope[], orderId: string, assignmentId: string): StoredOrderAssignment | undefined {
@@ -879,369 +916,319 @@ export class Store {
     return join(dir, `${threadId}.jsonl`);
   }
 
-  /** Append one event line; returns the bytes written (for /api/health counters). */
+  /**
+   * Append one event: the SQLite transaction is the commit point, and the JSONL line is an export
+   * written afterwards (Round 85).
+   *
+   * Returns the bytes exported (0 when the export did not complete), purely as a health counter —
+   * nothing may branch on it. A failure to export never fails the append and never loses the event:
+   * `exportEvents` resumes from `export_seq`.
+   */
   appendEvent(file: string, env: ThreadEnvelope): number {
-    const assignments = env.event.type === "order.assigned"
-      ? [env.event.assignment]
-      : env.event.type === "order.replaced" && env.event.order.orderId === env.orderId && env.event.order.threadId === env.threadId
-        ? env.event.assignments ?? []
-        : [];
-    for (const assignment of assignments) {
-      // The index answers first; the journal scan only runs when the index has nothing to say. A
-      // reply-heavy Thread has no assignment rows at all, so the common append pays one key lookup
-      // instead of a whole-file read.
-      if (this.indexedAssignmentConflict(file, env, assignment)) {
-        throw new Error(`assignment ID conflict: ${assignment.assignmentId}`);
+    const threadId = this.requireThreadId(file);
+    this.ensureImported(file, threadId);
+    const json = JSON.stringify(env);
+    const assignments = assignmentsOf(env);
+    this.db.exec("BEGIN IMMEDIATE");
+    let duplicate = false;
+    try {
+      for (const assignment of assignments) {
+        const row = this.db.prepare("SELECT order_id, thread_id, body_hash, ambiguous FROM order_assignments WHERE assignment_id = ?")
+          .get(assignment.assignmentId) as { order_id: string; thread_id: string; body_hash: string; ambiguous: number } | undefined;
+        const bodyHash = (assignment as { bodyHash?: string }).bodyHash ?? "";
+        if (row && (row.ambiguous === 1 || row.order_id !== env.orderId || row.thread_id !== env.threadId || row.body_hash !== bodyHash)) {
+          throw new Error(`assignment ID conflict: ${assignment.assignmentId}`);
+        }
       }
-    }
-    // Round 84: under the sqlite authority an event id is committed once. A same-id replay with the
-    // same json is a no-op (nothing is written again); different json is a conflict. The jsonl
-    // authority keeps today's append-only behavior — the daemon's `seen` set dedupes there.
-    if (this.commitAuthority === "sqlite") {
-      let prior: { json: string } | undefined;
-      try { prior = this.db.prepare("SELECT json FROM events WHERE event_id = ?").get(env.eventId) as { json: string } | undefined; } catch { prior = undefined; }
+      const prior = this.db.prepare("SELECT json FROM events WHERE event_id = ?").get(env.eventId) as { json: string } | undefined;
       if (prior) {
-        if (prior.json !== JSON.stringify(env)) throw new Error(`event ID conflict: ${env.eventId}`);
-        return 0;
+        // A same-id replay with the same payload is the retry path; a different payload is a conflict.
+        if (prior.json !== json) throw new Error(`event ID conflict: ${env.eventId}`);
+        duplicate = true;
+      } else {
+        const seq = this.lastSeq(threadId) + 1;
+        this.db.prepare(`INSERT INTO events(event_id, thread_id, order_id, seq, at, host, event_host_id, json, ${EVENT_COLUMN_NAMES.join(", ")}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ${EVENT_COLUMN_NAMES.map(() => "?").join(", ")})`)
+          .run(env.eventId, threadId, env.orderId, seq, env.at, env.host, env.eventHostId ?? null, json, ...eventColumnValues(eventColumns(env)));
+        for (const assignment of assignments) {
+          // Two lines may legitimately claim one id with different payloads; the journal has always
+          // allowed it and `getOrderAssignment` is the place that calls it ambiguous. Only a claim
+          // on another Order or Thread is refused, by the check above.
+          const bodyHash = (assignment as { bodyHash?: string }).bodyHash ?? "";
+          this.db.prepare("INSERT OR IGNORE INTO order_assignments(assignment_id, order_id, thread_id, body_hash, event_id, ambiguous) VALUES (?, ?, ?, ?, ?, 0)")
+            .run(assignment.assignmentId, env.orderId, env.threadId, bodyHash, env.eventId);
+          // The child table is what `getOrderAssignment` reads; it must be written on every append,
+          // not only on import, or an assignment created today would be invisible until a re-import.
+          this.db.prepare("INSERT OR IGNORE INTO event_assignments(event_id, thread_id, assignment_id, order_id, body_hash) VALUES (?, ?, ?, ?, ?)")
+            .run(env.eventId, env.threadId, assignment.assignmentId, env.orderId, bodyHash);
+        }
+        // A new append is ours: the import cursor moves with it (there is nothing to re-import), but
+        // the export cursor does not — `exportEvents` below advances that.
+        this.db.prepare("INSERT INTO journal_export(thread_id, file, export_seq, imported_signature, updated_at) VALUES (?, ?, 0, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET file = excluded.file, imported_signature = excluded.imported_signature, updated_at = excluded.updated_at")
+          .run(threadId, file, fileStatSignature(file), Date.now());
       }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
     }
-    const fd = openSync(file, "a+");
+    if (duplicate) return 0;
+    return this.exportEvents(threadId, file);
+  }
+
+  /** Export every committed row the file does not hold yet. Idempotent; failures are counted. */
+  private exportEvents(threadId: string, file: string): number {
     try {
-      const pre = fstatSync(fd);
-      const size = pre.size;
-      // The signature of the bytes the index must already describe, taken from the open fd so a
-      // non-assignment append adds no extra stat and a concurrent writer still invalidates.
-      const preSignature = fileSignature(pre);
+      const row = this.db.prepare("SELECT export_seq FROM journal_export WHERE thread_id = ?").get(threadId) as { export_seq: number } | undefined;
+      const last = this.lastSeq(threadId);
+      // `export_seq` is the last seq known to be in the file. A missing row means this Thread has
+      // never been exported or imported, so nothing can be assumed present.
+      if (last === 0) return 0;
+      const exported = row?.export_seq ?? 0;
+      if (exported >= last) return 0;
+      const pending = this.db.prepare("SELECT seq, json FROM events WHERE thread_id = ? AND seq > ? ORDER BY seq").all(threadId, exported) as { seq: number; json: string }[];
+      if (!pending.length) return 0;
+      mkdirSync(dirname(file), { recursive: true });
       const tail = Buffer.alloc(1);
-      // Preserve a torn record as-is and separate it from the next complete record.
-      const separator = size > 0 && readSync(fd, tail, 0, 1, size - 1) === 1 && tail[0] !== 0x0a ? "\n" : "";
-      const line = `${separator}${JSON.stringify(env)}\n`;
-      const lineBytes = Buffer.byteLength(line);
-      appendFileSync(fd, line);
-      this.journalIndex?.noteAppend(file, size + Buffer.byteLength(separator), env, preSignature, size, size + lineBytes);
-      // Round 83: fold the just-written event into the derived projection. `size + lineBytes` is the
-      // new file size **including** any separator LF this writer had to insert, which is exactly what
-      // the signature on disk will report — the cursor and the file must be comparable.
-      this.projectEvent(file, env, size + lineBytes, size + Buffer.byteLength(separator));
-      // Round 84: commit the event into the SQLite authority in its own small transaction. A failure
-      // here must not fail the append — the journal is the authority — so the thread is demoted to
-      // the file read path and reconciled on the next open.
-      if (this.commitAuthority === "sqlite") this.commitEventToSqlite(file, env);
-      return lineBytes;
-    } finally {
-      closeSync(fd);
+      let separator = "";
+      try {
+        const fd = openSync(file, "r");
+        try {
+          const size = fstatSync(fd).size;
+          if (size > 0 && readSync(fd, tail, 0, 1, size - 1) === 1 && tail[0] !== 0x0a) separator = "\n";
+        } finally { closeSync(fd); }
+      } catch { /* a new file starts with no separator */ }
+      const text = separator + pending.map((p) => `${p.json}\n`).join("");
+      appendFileSync(file, text);
+      const maxSeq = pending[pending.length - 1]!.seq;
+      // The bytes just written are ours, so the import cursor moves with them; otherwise every read
+      // would re-import what the export itself appended.
+      const signature = fileStatSignature(file);
+      const size = statSync(file).size;
+      this.db.prepare("UPDATE journal_export SET export_seq = ?, exported_signature = ?, imported_signature = ?, imported_prefix_hash = ?, import_offset = ?, imported_size = ?, updated_at = ? WHERE thread_id = ?")
+        .run(maxSeq, signature, signature, prefixHash(file, size), size, size, Date.now(), threadId);
+      this.exportLagSeq = Math.max(0, last - maxSeq);
+      return Buffer.byteLength(text);
+    } catch (error) {
+      this.exportFailures++;
+      this.logMessage?.(`journal export: ${(error as Error).message}`);
+      return 0;
     }
   }
 
-  /** The authority that answers this thread's reads. Unknown threads behave as `jsonl`. */
-  authorityOf(threadId: string): "jsonl" | "sqlite" {
-    try {
-      const row = this.db.prepare("SELECT authority FROM thread_journal WHERE thread_id = ?").get(threadId) as { authority: string } | undefined;
-      return row?.authority === "sqlite" ? "sqlite" : "jsonl";
-    } catch {
-      return "jsonl";
-    }
+  /** The thread id a journal path names; every read resolves through it. */
+  private requireThreadId(file: string): string {
+    const threadId = this.fileThreadId(file);
+    if (!threadId) throw new Error(`not a journal path: ${file}`);
+    return threadId;
   }
 
-  /** The greatest seq committed for this thread, or 0 when none. */
+  /** How many events this Thread has in the authority. */
   lastSeq(threadId: string): number {
+    const row = this.db.prepare("SELECT COALESCE(MAX(seq), 0) AS n FROM events WHERE thread_id = ?").get(threadId) as { n: number };
+    return row.n;
+  }
+
+  /** The seq of one event in a Thread, or undefined when it is not there. */
+  seqOf(threadId: string, eventId: string): number | undefined {
+    const row = this.db.prepare("SELECT seq FROM events WHERE thread_id = ? AND event_id = ?").get(threadId, eventId) as { seq: number } | undefined;
+    return row?.seq;
+  }
+
+  /** Events for a thread after `seq`, in append order. */
+  /**
+   * Events after `seq`, oldest first. `limit` bounds one sweep's work per Thread (a catch-up that
+   * processes a page per pass rather than the whole history); the caller advances `seq` itself.
+   */
+  readEventsFromSeq(threadId: string, seq: number, limit?: number): ThreadEnvelope[] {
+    // Pick up an external append before answering, so a seq cursor never silently misses a line that
+    // an older writer (or a restore) put in the file.
+    this.syncFromJournal(threadId);
+    const sql = `SELECT json FROM events WHERE thread_id = ? AND seq > ? ORDER BY seq${limit ? " LIMIT ?" : ""}`;
+    const rows = (limit ? this.db.prepare(sql).all(threadId, seq, limit) : this.db.prepare(sql).all(threadId, seq)) as { json: string }[];
+    return this.rowsToEnvelopes(rows);
+  }
+
+  /** Re-import the Thread's file if it changed since the last import. */
+  private syncFromJournal(threadId: string): void {
+    const row = this.db.prepare("SELECT file FROM journal_export WHERE thread_id = ?").get(threadId) as { file: string } | undefined;
+    if (row) this.ensureImported(row.file, threadId);
+  }
+
+  /**
+   * Round 85: make `events` describe this Thread's file before anything reads or appends.
+   *
+   * The file is the historical source and `events` is the reader's source, so the first touch of a
+   * Thread imports it. Afterwards, a file whose signature changed (someone appended or replaced it
+   * outside this Store) is re-imported by `event_id`; nothing is ever read from the file to answer a
+   * question.
+   */
+  private ensureImported(file: string, threadId = this.requireThreadId(file)): void {
+    // One `stat` per access: the file is the historical source, so a change to it (an append from an
+    // older writer, a restore from backup, a rewrite in a test) must be picked up. Reading only the
+    // first time would answer from a stale copy forever.
+    const signature = fileStatSignature(file);
+    if (!signature) {
+      // No file: nothing to import. An in-memory Thread (created by an append) already has rows.
+      this.imported.add(threadId);
+      return;
+    }
+    const row = this.db.prepare("SELECT imported_signature FROM journal_export WHERE thread_id = ?").get(threadId) as { imported_signature: string } | undefined;
+    if (row && row.imported_signature === signature && this.imported.has(threadId)) return;
+    if (row && row.imported_signature === signature) { this.imported.add(threadId); return; }
     try {
-      const row = this.db.prepare("SELECT COALESCE(MAX(seq), 0) AS n FROM events WHERE thread_id = ?").get(threadId) as { n: number } | undefined;
-      return row?.n ?? 0;
+      if (row) this.externalAppends++;
+      this.importFile(file, threadId);
+      this.imported.add(threadId);
+    } catch (error) {
+      // Do not mark it: the next access retries, and a broken file must not poison the Thread forever.
+      this.logMessage?.(`journal import failed for ${threadId}: ${(error as Error).message}`);
+    }
+  }
+
+  /**
+   * Import a Thread's file into the authority. Idempotent by `event_id`; one transaction.
+   *
+   * The file is the historical source. After this returns, `events` holds exactly what the file
+   * held (plus anything already committed), and `export_seq` says how far the file is known to be
+   * current — which is the last seq **actually present in the file**, not the Thread's last seq. That
+   * distinction is what stops a failed export from being marked done forever.
+   */
+  private importFile(file: string, threadId: string): void {
+    // One bounded page per access. A Thread whose file is longer than the page is caught up over
+    // several accesses (its first read, then each later one); it is never one unbounded parse.
+    const from = this.importOffsetOf(file, threadId);
+    const page = readJournalFile(file, { from, maxBytes: IMPORT_PAGE_BYTES });
+    this.importSkipped += page.report.skipped.length;
+    this.importConflicts += page.report.conflicts.length;
+    if (page.report.skipped.length) this.logMessage?.(`journal ${threadId}: skipped ${page.report.skipped.length} unreadable line(s)`);
+    if (page.report.conflicts.length) this.logMessage?.(`journal ${threadId}: ${page.report.conflicts.length} duplicate id(s) with a different payload`);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      // An id already present keeps its seq so pagination order never shifts; a changed payload is
+      // updated in place, because the file is the record the reader is asking about.
+      const upsert = this.db.prepare(`INSERT INTO events(event_id, thread_id, order_id, seq, at, host, event_host_id, json, ${EVENT_COLUMN_NAMES.join(", ")}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ${EVENT_COLUMN_NAMES.map(() => "?").join(", ")}) ON CONFLICT(event_id) DO UPDATE SET json = excluded.json, at = excluded.at, host = excluded.host, event_host_id = excluded.event_host_id, ${EVENT_COLUMN_NAMES.map((n) => `${n} = excluded.${n}`).join(", ")}`);
+      const seqOf = this.db.prepare("SELECT seq, thread_id FROM events WHERE event_id = ?");
+      const clearAssignments = this.db.prepare("DELETE FROM event_assignments WHERE event_id = ?");
+      const addAssignment = this.db.prepare("INSERT OR IGNORE INTO event_assignments(event_id, thread_id, assignment_id, order_id, body_hash) VALUES (?, ?, ?, ?, ?)");
+      let next = this.lastSeq(threadId);
+      let fileLastSeq = 0;
+      for (const env of page.events) {
+        const known = seqOf.get(env.eventId) as { seq: number; thread_id: string } | undefined;
+        if (known && known.thread_id !== threadId) {
+          // One event id belongs to one Thread. Two files claiming it is a data fault; rewriting the
+          // other Thread's row would silently move an event between Threads, so it is reported and
+          // skipped instead.
+          this.importConflicts++;
+          this.logMessage?.(`journal ${threadId}: event ${env.eventId} already belongs to Thread ${known.thread_id}; skipped`);
+          continue;
+        }
+        const seq = known?.seq ?? ++next;
+        upsert.run(env.eventId, threadId, env.orderId, seq, env.at, env.host, env.eventHostId ?? null, JSON.stringify(env), ...eventColumnValues(eventColumns(env)));
+        // The child table is derived from the row that just won, so it is rewritten rather than
+        // ignored: a changed payload may claim a different assignment set.
+        clearAssignments.run(env.eventId);
+        for (const assignment of assignmentsOf(env)) {
+          addAssignment.run(env.eventId, threadId, assignment.assignmentId, env.orderId, (assignment as { bodyHash?: string }).bodyHash ?? "");
+        }
+        if (seq > fileLastSeq) fileLastSeq = seq;
+      }
+      const existing = this.db.prepare("SELECT export_seq FROM journal_export WHERE thread_id = ?").get(threadId) as { export_seq: number } | undefined;
+      const signature = fileStatSignature(file);
+      // Import never advances `export_seq` past what the file holds (that is `fileLastSeq`), so a
+      // failed export is never marked done. `import_offset` records how far this page read.
+      const size = (() => { try { return statSync(file).size; } catch { return 0; } })();
+      this.db.prepare("INSERT INTO journal_export(thread_id, file, export_seq, imported_signature, imported_prefix_hash, exported_signature, import_offset, imported_size, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET file = excluded.file, export_seq = MAX(journal_export.export_seq, excluded.export_seq), imported_signature = excluded.imported_signature, imported_prefix_hash = excluded.imported_prefix_hash, exported_signature = excluded.exported_signature, import_offset = excluded.import_offset, imported_size = excluded.imported_size, updated_at = excluded.updated_at")
+        .run(threadId, file, Math.max(existing?.export_seq ?? 0, fileLastSeq), signature, prefixHash(file, page.next), signature, page.next, size, Date.now());
+      this.db.exec("COMMIT");
+      if (page.report.tornTail) this.exportSeparator(file);
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /**
+   * How far this Thread's file has already been imported, or 0.
+   *
+   * Resuming is only sound when the file merely **grew**: then the bytes before `import_offset` are
+   * the ones already imported (appends are not rewrites). A file that shrank, or whose size did not
+   * change while its signature did, was rewritten in place — the prefix cannot be trusted, so the
+   * import restarts from 0. The restart is correct (import is idempotent by `event_id`) and it is the
+   * only case where it costs a full re-read.
+   */
+  private importOffsetOf(file: string, threadId: string): number {
+    const row = this.db.prepare("SELECT import_offset, imported_size, imported_prefix_hash, file FROM journal_export WHERE thread_id = ?").get(threadId) as { import_offset: number; imported_size: number; imported_prefix_hash: string; file: string } | undefined;
+    if (!row || row.file !== file) return 0;
+    try {
+      // Only a file that grew with its already-imported prefix intact can be resumed. Size alone is
+      // not enough: a rewrite that happens to keep the length (or grows past it after a shorter
+      // rewrite) would leave a different prefix behind the cursor. The prefix hash settles it.
+      const size = statSync(file).size;
+      if (size < row.imported_size) return 0;
+      if (row.imported_prefix_hash && prefixHash(file, row.import_offset) !== row.imported_prefix_hash) return 0;
+      return row.import_offset;
     } catch {
       return 0;
     }
   }
 
-  /** Events for a thread after `seq`, in append order (sqlite authority only). */
-  readEventsFromSeq(threadId: string, seq: number): ThreadEnvelope[] {
-    const rows = this.db.prepare("SELECT json FROM events WHERE thread_id = ? AND seq > ? ORDER BY seq").all(threadId, seq) as { json: string }[];
-    return rows.map((r) => JSON.parse(r.json) as ThreadEnvelope);
-  }
-
-  /** The thread id a journal file belongs to (`<id>.jsonl`). */
-  private fileThreadId(file: string): string | undefined {
-    const base = file.slice(file.lastIndexOf("/") + 1);
-    return base.endsWith(".jsonl") ? base.slice(0, -".jsonl".length) : undefined;
-  }
-
-  /** Whether this file's thread is answered from the SQLite authority. */
-  private isSqliteThread(file: string): boolean {
-    const threadId = this.fileThreadId(file);
-    return threadId !== undefined && this.authorityOf(threadId) === "sqlite";
-  }
-
-  private threadIdOfFile(file: string): string | undefined {
-    return this.fileThreadId(file);
-  }
-
-  /**
-   * Commit one event into the `events` authority. Best-effort in the same sense as the projection: a
-   * failure demotes the thread to `jsonl` and the append still stands. The caller has already checked
-   * for an id conflict, so a conflict here is unexpected and is rethrown rather than demoted.
-   */
-  private commitEventToSqlite(file: string, env: ThreadEnvelope): void {
-    const threadId = env.threadId;
-    const json = JSON.stringify(env);
+  /** Terminate a torn final line so the next export starts on a fresh line. */
+  private exportSeparator(file: string): void {
     try {
-      let size = 0;
-      try { size = statSync(file).size; } catch { /* a vanished file: keep the row, appended_bytes 0 */ }
-      this.db.exec("BEGIN IMMEDIATE");
-      try {
-        const prior = this.db.prepare("SELECT json FROM events WHERE event_id = ?").get(env.eventId) as { json: string } | undefined;
-        if (prior && prior.json !== json) throw new Error(`event ID conflict: ${env.eventId}`);
-        if (!prior) {
-          const next = this.lastSeq(threadId) + 1;
-          this.db.prepare("INSERT INTO events(event_id, thread_id, order_id, seq, at, host, event_host_id, json, type, agent_id, assignment_id, previous_order_id, target_agent_id, child_thread_id, from_host, clarification_recipient, source, text_hash, needs_human, final, audit_only, awaiting_owner, protected, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-            .run(env.eventId, threadId, env.orderId, next, env.at, env.host, env.eventHostId ?? null, json, ...eventColumnValues(eventColumns(env)));
-        }
-        this.db.prepare("INSERT INTO thread_journal(thread_id, file, signature, appended_bytes, updated_at, authority) VALUES (?, ?, ?, ?, ?, 'sqlite') ON CONFLICT(thread_id) DO UPDATE SET file=excluded.file, appended_bytes=excluded.appended_bytes, updated_at=excluded.updated_at, authority='sqlite'")
-          .run(threadId, file, "", size, Date.now());
-        this.db.exec("COMMIT");
-      } catch (error) {
-        this.db.exec("ROLLBACK");
-        throw error;
-      }
-    } catch (error) {
-      // A genuine id conflict is the caller's error to see; anything else demotes the thread.
-      if (error instanceof Error && /event ID conflict/.test(error.message)) throw error;
-      try { this.db.prepare("UPDATE thread_journal SET authority = 'jsonl' WHERE thread_id = ?").run(threadId); } catch { /* nothing to demote */ }
-    }
-  }
-
-  /**
-   * After a crash between the file append and the SQL commit, the file may hold lines `events` never
-   * saw. Replay the file's tail into `events` by event id. Returns how many rows were added. Only
-   * threads already under the sqlite authority are reconciled; a `jsonl` thread is left alone.
-   */
-  reconcileEventsTail(threadId: string): number {
-    const row = this.threadJournalRow(threadId);
-    if (!row) return 0;
-    if (this.authorityOf(threadId) !== "sqlite") return 0;
-    if (!existsSync(row.file)) return 0;
-    const known = new Set((this.db.prepare("SELECT event_id FROM events WHERE thread_id = ?").all(threadId) as { event_id: string }[]).map((r) => r.event_id));
-    let added = 0;
-    let seq = this.lastSeq(threadId);
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const insert = this.db.prepare("INSERT OR IGNORE INTO events(event_id, thread_id, order_id, seq, at, host, event_host_id, json, type, agent_id, assignment_id, previous_order_id, target_agent_id, child_thread_id, from_host, clarification_recipient, source, text_hash, needs_human, final, audit_only, awaiting_owner, protected, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
-      // Read the file directly, not via readEvents (which would answer from `events` for this thread).
-      for (const env of this.readFileEvents(row.file)) {
-        if (known.has(env.eventId)) continue;
-        insert.run(env.eventId, threadId, env.orderId, ++seq, env.at, env.host, env.eventHostId ?? null, JSON.stringify(env), ...eventColumnValues(eventColumns(env)));
-        added++;
-      }
-      if (added) this.db.prepare("UPDATE thread_journal SET appended_bytes = ? WHERE thread_id = ?").run(statSync(row.file).size, threadId);
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
-    return added;
-  }
-
-  /** Test surface: one row's extracted columns, to assert the json and the columns agree. */
-  debugEventsColumns(eventId: string): Record<string, unknown> | undefined {
-    return this.db.prepare("SELECT type, agent_id, assignment_id, previous_order_id, target_agent_id, child_thread_id, from_host, clarification_recipient, source, text_hash, needs_human, final, audit_only, awaiting_owner, protected, status FROM events WHERE event_id = ?").get(eventId) as Record<string, unknown> | undefined;
-  }
-
-  /** Test hook: drop the `events` table so the next sqlite commit fails and demotes the thread. */
-  debugDropEventsTableForTest(): void {
-    this.db.exec("DROP TABLE IF EXISTS events");
-  }
-
-  /** Round 84: per-authority thread counts, and the last migration's tally. */
-  eventsAuthorityMetrics(): { jsonl: number; sqlite: number; authorityScans: number; migration: { done: boolean; migrated: number; failed: number } | null } {
-    let sqlite = 0;
-    try {
-      const row = this.db.prepare("SELECT COUNT(*) AS n FROM thread_journal WHERE authority = 'sqlite'").get() as { n: number };
-      sqlite = row.n;
-    } catch { sqlite = 0; }
-    const total = this.countThreads();
-    const m = this.getKv<{ done: boolean; migrated: number; failed: number }>("eventsMigration");
-    return { jsonl: Math.max(0, total - sqlite), sqlite, authorityScans: this.authorityScans, migration: m ? { done: m.done, migrated: m.migrated, failed: m.failed } : null };
-  }
-
-  /**
-   * Round 84 T5: import a strictly-parsed journal into the `events` authority in one transaction and
-   * switch the thread's reads to it. The caller has already validated every line; a torn or duplicate
-   * id never reaches here. `appended_bytes` is the file size so a later tail is reconcilable.
-   */
-  importThreadEvents(threadId: string, file: string, events: ThreadEnvelope[]): void {
-    let size = 0;
-    try { size = statSync(file).size; } catch { size = 0; }
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const insert = this.db.prepare("INSERT OR IGNORE INTO events(event_id, thread_id, order_id, seq, at, host, event_host_id, json, type, agent_id, assignment_id, previous_order_id, target_agent_id, child_thread_id, from_host, clarification_recipient, source, text_hash, needs_human, final, audit_only, awaiting_owner, protected, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
-      let seq = this.lastSeq(threadId);
-      for (const env of events) insert.run(env.eventId, threadId, env.orderId, ++seq, env.at, env.host, env.eventHostId ?? null, JSON.stringify(env), ...eventColumnValues(eventColumns(env)));
-      let signature = "";
-      try { signature = fileSignature(statSync(file)); } catch { signature = ""; }
-      this.db.prepare("INSERT INTO thread_journal(thread_id, file, signature, appended_bytes, updated_at, authority, complete) VALUES (?, ?, ?, ?, ?, 'sqlite', 1) ON CONFLICT(thread_id) DO UPDATE SET file=excluded.file, signature=excluded.signature, appended_bytes=excluded.appended_bytes, updated_at=excluded.updated_at, authority='sqlite', complete=1")
-        .run(threadId, file, signature, size, Date.now());
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
-  }
-
-  /** Fault-only witness at the append boundary already measured by the legacy writer. */
-  confirmAssignmentAppend(file: string, at: number, env: ThreadEnvelope): "unwritten" | "appended" | "unknown" {
-    try {
+      const stat = statSync(file);
+      if (!stat.size) return;
       const fd = openSync(file, "r");
+      const tail = Buffer.alloc(1);
       try {
-        const written = fstatSync(fd).size - at;
-        if (written === 0) return "unwritten";
-        const line = Buffer.from(`${JSON.stringify(env)}\n`);
-        if (written !== line.length && written !== line.length + 1) return "unknown";
-        const observed = Buffer.alloc(written);
-        if (readSync(fd, observed, 0, written, at) !== written) return "unknown";
-        const matches = written === line.length
-          ? observed.equals(line)
-          : observed[0] === 0x0a && observed.subarray(1).equals(line);
-        return matches ? "appended" : "unknown";
-      } finally {
-        closeSync(fd);
-      }
-    } catch {
-      return "unknown";
-    }
+        if (readSync(fd, tail, 0, 1, stat.size - 1) === 1 && tail[0] !== 0x0a) appendFileSync(file, "\n");
+      } finally { closeSync(fd); }
+    } catch { /* an unreadable file is left alone; the export path re-checks */ }
   }
 
-  readEvents(file: string): ThreadEnvelope[] {
-    if (this.isSqliteThread(file)) return this.readEventsFromSeq(this.threadIdOfFile(file)!, 0);
-    return this.readFileEvents(file);
-  }
-
-  /** Parse a journal file line by line, skipping malformed lines. Never consults `events`. */
-  private readFileEvents(file: string): ThreadEnvelope[] {
-    if (!existsSync(file)) return [];
-    return readFileSync(file, "utf8")
-      .split("\n")
-      .filter(Boolean)
-      .flatMap((line) => {
-        try {
-          const env = parseEnvelope(line);
-          return env ? [env] : [];
-        } catch {
-          return [];
-        }
-      });
-  }
-
-  /**
-   * Parse only the journal lines that start at the given offsets, in ascending order. Returns
-   * `undefined` on any doubt (not a line start, unreadable, unparseable) so the caller can fall
-   * back to the authoritative scan instead of treating a stale offset as evidence.
-   */
-  private readEnvelopesAt(file: string, offsets: number[], signature?: string): ThreadEnvelope[] | undefined {
-    if (!offsets.length) return [];
-    let fd: number;
-    try {
-      fd = openSync(file, "r");
-    } catch {
-      return undefined;
-    }
+  private rowsToEnvelopes(rows: { json: string }[]): ThreadEnvelope[] {
     const out: ThreadEnvelope[] = [];
-    try {
-      const stat = fstatSync(fd);
-      if (signature !== undefined && fileSignature(stat) !== signature) return undefined;
-      const size = stat.size;
-      const chunk = Buffer.alloc(64 * 1024);
-      for (const offset of offsets) {
-        if (offset < 0 || offset >= size) return undefined;
-        if (offset > 0) {
-          const previous = Buffer.alloc(1);
-          const before = readSync(fd, previous, 0, 1, offset - 1);
-          this.journalIndex?.noteReadIo(before);
-          if (before !== 1 || previous[0] !== 0x0a) return undefined;
-        }
-        let pos = offset;
-        const parts: Buffer[] = [];
-        let length = 0;
-        let complete = false;
-        while (pos < size) {
-          const count = readSync(fd, chunk, 0, Math.min(chunk.length, size - pos), pos);
-          this.journalIndex?.noteReadIo(count);
-          if (!count) return undefined;
-          const part = chunk.subarray(0, count);
-          const newline = part.indexOf(0x0a);
-          if (newline >= 0) {
-            parts.push(part.subarray(0, newline));
-            length += newline;
-            complete = true;
-            break;
-          }
-          parts.push(Buffer.from(part));
-          length += count;
-          pos += count;
-        }
-        if (!parts.length) return undefined;
-        let env: ThreadEnvelope;
-        try {
-          const parsed = parseEnvelope(Buffer.concat(parts, length));
-          if (!parsed) return undefined;
-          env = parsed;
-        } catch {
-          return undefined;
-        }
-        out.push(env);
-        this.journalIndex?.noteRead(1, length + (complete ? 1 : 0));
-      }
-      if (signature !== undefined && (fileSignature(fstatSync(fd)) !== signature || fileSignature(statSync(file)) !== signature)) return undefined;
-    } catch {
-      // Any IO doubt makes the index unusable for this read; the caller falls back to the scan.
-      return undefined;
-    } finally {
-      closeSync(fd);
+    for (const row of rows) {
+      const env = parseEnvelope(row.json);
+      if (env) out.push(env);
     }
     return out;
   }
 
-  /** Current journal length; a not-yet-created Thread journal is empty. */
-  journalSize(file: string): number {
-    return existsSync(file) ? statSync(file).size : 0;
+  /** The thread id a journal path names, or undefined when it names none. */
+  threadIdOf(file: string): string | undefined {
+    return this.fileThreadId(file);
   }
 
-  /** Read complete JSONL records from a byte cursor, yielding after a bounded batch. */
-  readEventsFromOffset(file: string, offset: number, maxBytes = 64 * 1024, maxEvents = 500): { events: ThreadEnvelope[]; offset: number; fileSize: number } {
-    if (!existsSync(file)) throw new Error(`journal is unavailable: ${file}`);
-    const fileSize = statSync(file).size;
-    let cursor = offset > fileSize ? 0 : Math.max(0, offset);
-    if (cursor === fileSize) return { events: [], offset: cursor, fileSize };
-    const fd = openSync(file, "r");
-    const events: ThreadEnvelope[] = [];
-    let line = Buffer.alloc(0);
-    let readOffset = cursor;
-    let completeOffset = cursor;
-    const chunk = Buffer.alloc(8192);
-    try {
-      while (readOffset < fileSize) {
-        const count = readSync(fd, chunk, 0, Math.min(chunk.length, fileSize - readOffset), readOffset);
-        if (!count) break;
-        const part = chunk.subarray(0, count);
-        let start = 0;
-        for (let i = 0; i < part.length; i++) {
-          if (part[i] !== 0x0a) continue;
-          const record = Buffer.concat([line, part.subarray(start, i)]).toString("utf8");
-          if (record) {
-            const parsed = parseEnvelope(record);
-            if (parsed) events.push(parsed);
-          }
-          completeOffset = readOffset + i + 1;
-          line = Buffer.alloc(0);
-          start = i + 1;
-          if (completeOffset - cursor >= maxBytes || events.length >= maxEvents) break;
-        }
-        if (start < part.length) line = Buffer.concat([line, part.subarray(start)]);
-        readOffset += count;
-        if (completeOffset - cursor >= maxBytes || events.length >= maxEvents) break;
-      }
-    } finally {
-      closeSync(fd);
-    }
-    return { events, offset: completeOffset, fileSize };
+  /**
+   * The Thread a journal path names: its basename without a trailing `.jsonl` (or any extension for a
+   * legacy path). Every read resolves through this, so `meta.file` and the event rows always agree.
+   */
+  private fileThreadId(file: string): string | undefined {
+    const base = file.slice(file.lastIndexOf("/") + 1);
+    if (base.endsWith(".jsonl")) return base.slice(0, -".jsonl".length);
+    const dot = base.lastIndexOf(".");
+    return dot > 0 ? base.slice(0, dot) : base || undefined;
+  }
+
+  /** Test surface: one row's extracted columns, to assert the json and the columns agree. */
+  debugEventsColumns(eventId: string): Record<string, unknown> | undefined {
+    return this.db.prepare("SELECT type, agent_id, assignment_id, previous_order_id, target_agent_id, child_thread_id, from_host, clarification_recipient, source, text_hash, needs_human, final, final_answer, audit_only, awaiting_owner, protected, status FROM events WHERE event_id = ?").get(eventId) as Record<string, unknown> | undefined;
+  }
+
+  /** Round 85 (#319 Phase 1): the authority's own health, for `/api/health`. */
+  eventsMetrics(): {
+    threads: number; events: number; bytes: number;
+    exportLagSeq: number; exportFailures: number;
+    imported: number; importSkipped: number; importConflicts: number; externalAppends: number;
+  } {
+    const agg = this.db.prepare("SELECT COUNT(*) AS events, COALESCE(SUM(LENGTH(json)), 0) AS bytes, COUNT(DISTINCT thread_id) AS threads FROM events").get() as { events: number; bytes: number; threads: number };
+    const lag = this.db.prepare(`SELECT COALESCE(SUM((SELECT COALESCE(MAX(seq), 0) FROM events e WHERE e.thread_id = j.thread_id) - j.export_seq), 0) AS n FROM journal_export j`).get() as { n: number };
+    return {
+      threads: agg.threads, events: agg.events, bytes: agg.bytes,
+      exportLagSeq: Math.max(0, lag.n), exportFailures: this.exportFailures,
+      imported: this.imported.size, importSkipped: this.importSkipped, importConflicts: this.importConflicts,
+      externalAppends: this.externalAppends,
+    };
   }
 
   /** Persist an authenticated event that is waiting for its Order/assignment evidence. */
@@ -1283,14 +1270,24 @@ export class Store {
     this.db.prepare("DELETE FROM pending_events WHERE event_id = ?").run(eventId);
   }
 
-  /**
-   * Round 84 (S7): `commitPendingEvents` was a test-only writer. The real inbound path stages a
-   * missing-evidence event (`stagePendingEvent`) and re-appends it through `recordEvent` once the
-   * evidence arrives (`replayAssignmentEvents`), which is covered by intake recovery. The store now
-   * only owns staging, listing and removal.
-   */
+  /** Every event of a Thread, oldest first. */
+  readEvents(file: string): ThreadEnvelope[] {
+    const threadId = this.requireThreadId(file);
+    this.ensureImported(file, threadId);
+    return this.readEventsFromSeq(threadId, 0);
+  }
 
-  /** The last `limit` events, read from the end so a long Thread is not parsed whole. */
+  /** Whether this Thread has any event at all (a cheap existence check, no row decode). */
+  hasEvents(threadId: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM events WHERE thread_id = ? LIMIT 1").get(threadId);
+  }
+
+  /** Import one Thread's journal now (the operator warm-up path; ordinary reads do it lazily). */
+  importThread(threadId: string, file: string): void {
+    this.ensureImported(file, threadId);
+  }
+
+  /** The last `limit` events, newest page first-complete, oldest first. */
   readEventsTail(file: string, limit: number): ThreadEnvelope[] {
     return this.readEventsPage(file, limit).events;
   }
@@ -1310,8 +1307,7 @@ export class Store {
 
   /**
    * Index one event for `cafe search`. `who` resolves an agent id to its display address. Text shorter
-   * than the trigram minimum still goes in (trigram ignores it) — `search()` scans the JSONL for short
-   * queries.
+   * than the trigram minimum still goes in (trigram ignores it) — `search()` scans for short queries.
    */
   indexEvent(env: ThreadEnvelope, who: (agentId: string) => string): void {
     // Only events with searchable text belong in the index (#67). Heartbeats, acks and closes made
@@ -1407,262 +1403,180 @@ export class Store {
     return { hits: rows.map((r) => ({ eventId: r.event_id, threadId: r.thread_id, orderId: r.order_id, who: r.who, at: Number(r.at), text: r.text })), short: false };
   }
 
-  /** Everything indexed so far, grouped by Thread — used to backfill the index once on first start. */
-  indexedThreadIds(): Set<string> {
-    const rows = this.db.prepare("SELECT DISTINCT thread_id FROM search_index").all() as { thread_id: string }[];
-    return new Set(rows.map((r) => r.thread_id));
-  }
-
   /**
-   * A page of events read backwards from the end: the newest `limit` events, or
-   * those strictly before `before` (an eventId). The cost is proportional to the
-   * bytes scanned, not to the Thread length, and `hasMore` tells the client
-   * whether older events remain (#31).
+   * A page of events read from the end: the newest `limit` events, or those strictly before `before`
+   * (an eventId). `hasMore` says whether a further page exists, and `hiddenHeartbeats` counts the
+   * heartbeat rows skipped **between the page and the stop point** — not the Thread's whole history.
    */
   readEventsPage(file: string, limit: number, before?: string, opts: { heartbeats?: boolean } = {}): { events: ThreadEnvelope[]; hasMore: boolean; hiddenHeartbeats: number } {
     if (limit <= 0) return { events: [], hasMore: false, hiddenHeartbeats: 0 };
-    // #153: historical order.heartbeat rows (written before the write path stopped persisting them)
-    // crowd out the real question. Opt out with heartbeats:false to skip them, and report how many
-    // were skipped so the caller can say "N events, M heartbeats hidden".
-    const keep = (env: ThreadEnvelope) => opts.heartbeats !== false || env.event.type !== "order.heartbeat";
-    let skipping = !!before;
-    const newestFirst: ThreadEnvelope[] = [];
-    let hasMore = false;
+    const threadId = this.requireThreadId(file);
+    this.ensureImported(file, threadId);
+    // The default page keeps heartbeats (legacy Threads need them for lease evidence); a caller that
+    // wants them out of the way asks for `heartbeats: false` and gets the count of what was skipped.
+    const hide = opts.heartbeats === false;
+    let upper = this.lastSeq(threadId) + 1;
+    if (before) {
+      const row = this.db.prepare("SELECT seq FROM events WHERE event_id = ? AND thread_id = ?").get(before, threadId) as { seq: number } | undefined;
+      if (!row) return { events: [], hasMore: false, hiddenHeartbeats: 0 };
+      upper = row.seq;
+    }
+    // Fetch one more than the page so `hasMore` is exact, and (when heartbeats are hidden) enough
+    // rows to survive them: a Thread can be almost all heartbeats.
+    const rows = this.db.prepare(
+      `SELECT seq, json FROM events WHERE thread_id = ? AND seq < ? ${hide ? "AND type <> 'order.heartbeat'" : ""} ORDER BY seq DESC LIMIT ?`,
+    ).all(threadId, upper, limit + 1) as { seq: number; json: string }[];
+    const hasMore = rows.length > limit;
+    const page = rows.slice(0, limit);
+    const events = this.rowsToEnvelopes(page.map((r) => ({ json: r.json }))).reverse();
     let hiddenHeartbeats = 0;
-    this.scanBackward(file, (env) => {
-      if (skipping) {
-        if (env.eventId === before) skipping = false;
-        return false;
-      }
-      if (!keep(env)) {
-        hiddenHeartbeats++;
-        return false;
-      }
-      if (newestFirst.length === limit) {
-        hasMore = true;
-        return true;
-      }
-      newestFirst.push(env);
-      return false;
-    });
-    return { events: newestFirst.reverse(), hasMore, hiddenHeartbeats };
+    if (hide) {
+      // The rows the page did not show but the stop point did include: between the oldest kept row
+      // (or the tail) and the newest dropped row, only heartbeats.
+      const stopSeq = page.length ? page[page.length - 1]!.seq : upper;
+      const row = this.db.prepare("SELECT COUNT(*) AS n FROM events WHERE thread_id = ? AND type = 'order.heartbeat' AND seq >= ? AND seq < ?")
+        .get(threadId, stopSeq, upper) as { n: number };
+      hiddenHeartbeats = row.n;
+      if (before) hiddenHeartbeats -= 0; // the cursor row is above `upper`, never counted
+    }
+    return { events, hasMore, hiddenHeartbeats };
   }
 
   /**
-   * The two history markers an exact Order result needs, from one reverse pass of one journal
-   * snapshot: whether it has a report, and the `at` of its last appended final reply. The two old
-   * predicates ran as separate scans that each opened the file at its own length; a merged pass
-   * observes one file extent, so parity is stated against the same snapshot.
+   * The two history markers an exact Order result needs: whether it has a report, and the `at` of its
+   * last appended final reply. Asked as two indexed "last row" queries, so the cost does not grow
+   * with the Thread.
    */
   readOrderResultMarkers(file: string, orderId: string): OrderResultMarkers {
-    let reported = false;
-    let finalReplyAt: number | undefined;
-    this.scanBackward(file, (env) => {
-      if (env.orderId !== orderId) return false;
-      if (!reported && env.event.type === "order.reported") reported = true;
-      if (finalReplyAt === undefined && orderReplyView(env.event)?.final === true) finalReplyAt = env.at;
-      return reported && finalReplyAt !== undefined;
-    });
-    return { reported, finalReplyAt };
-  }
-
-  /** The last appended close view for this Order, including a replacement of that exact Order. */
-  readOrderClose(file: string, orderId: string): ThreadEnvelope | undefined {
-    let close: ThreadEnvelope | undefined;
-    this.scanBackward(file, (env) => {
-      close = orderCloseView(env, orderId);
-      return close !== undefined;
-    });
-    return close;
+    const threadId = this.requireThreadId(file);
+    this.ensureImported(file, threadId);
+    const reported = !!this.db.prepare("SELECT 1 FROM events WHERE thread_id = ? AND order_id = ? AND type = 'order.reported' LIMIT 1").get(threadId, orderId);
+    const final = this.db.prepare("SELECT at FROM events WHERE thread_id = ? AND order_id = ? AND final_answer = 1 ORDER BY seq DESC LIMIT 1").get(threadId, orderId) as { at: number } | undefined;
+    return { reported, finalReplyAt: final?.at };
   }
 
   /**
-   * The events of one Order, oldest first, read backwards until its `order.created` (#31: recovery
-   * re-arms the latest Order of a Thread without parsing the whole Thread).
+   * The last durable close of exactly this Order. A replacement of the Order closes it in views, not
+   * in the journal, so it is synthesized the same way `orderCloseView` does.
+   */
+  readOrderClose(file: string, orderId: string): ThreadEnvelope | undefined {
+    const threadId = this.requireThreadId(file);
+    this.ensureImported(file, threadId);
+    const rows = this.db.prepare(
+      "SELECT json FROM events WHERE thread_id = ? AND ((order_id = ? AND type = 'order.closed') OR (previous_order_id = ? AND type = 'order.replaced')) ORDER BY seq DESC LIMIT 1",
+    ).all(threadId, orderId, orderId) as { json: string }[];
+    const env = rows.length ? parseEnvelope(rows[0]!.json) : undefined;
+    return env ? orderCloseView(env, orderId) : undefined;
+  }
+
+  /**
+   * The events of one Order, oldest first, from its latest creation onward (#31: recovery re-arms the
+   * latest Order of a Thread without parsing the whole Thread). A replacement naming this Order as
+   * its predecessor belongs to the window too.
    */
   readOrderEvents(file: string, orderId: string): ThreadEnvelope[] {
-    // Under the sqlite authority answer from `events` with the same backward-scan + window rule the
-    // file path uses, by walking the shared scan (which reverses for sqlite threads).
-    if (this.isSqliteThread(file)) return this.readOrderEventsScan(file, orderId);
-    const indexed = this.journalIndex?.get(file);
-    if (!indexed) return this.readOrderEventsScan(file, orderId);
-    const offsets = [...new Set([
-      ...(indexed.byOrder.get(orderId) ?? []),
-      ...(indexed.replacementOf.get(orderId) ?? []),
-    ])].sort((a, b) => a - b);
-    const events = this.readEnvelopesAt(file, offsets);
-    if (!events || events.length !== offsets.length) return this.readOrderEventsScan(file, orderId);
-    const matches = (env: ThreadEnvelope): boolean => {
-      if (!env || typeof env !== "object" || typeof env.orderId !== "string" || !env.event || typeof env.event !== "object") return false;
-      return env.orderId === orderId || (env.event.type === "order.replaced" && env.event.previousOrderId === orderId);
-    };
-    // A line that no longer matches the offset's promise is a doubt, not evidence.
-    if (!events.every(matches)) return this.readOrderEventsScan(file, orderId);
-    // The backward scan stops at the last creation it meets; returning from that creation keeps
-    // the same window when a malformed journal somehow has more than one.
+    const threadId = this.requireThreadId(file);
+    this.ensureImported(file, threadId);
+    const rows = this.db.prepare(
+      "SELECT json FROM events WHERE thread_id = ? AND (order_id = ? OR previous_order_id = ?) ORDER BY seq",
+    ).all(threadId, orderId, orderId) as { json: string }[];
+    const events = this.rowsToEnvelopes(rows);
+    // The window starts at the last creation of this Order; a malformed journal with more than one
+    // keeps the same rule the backward scan used.
     let creation = -1;
     for (let i = 0; i < events.length; i++) {
       const event = events[i]!.event;
-      if ((event.type === "order.created" && event.order.orderId === orderId) ||
-          (event.type === "order.replaced" && event.order.orderId === orderId)) creation = i;
+      if ((event.type === "order.created" || event.type === "order.replaced") && event.order.orderId === orderId) creation = i;
     }
     return creation >= 0 ? events.slice(creation) : [];
   }
 
-  private readOrderEventsScan(file: string, orderId: string): ThreadEnvelope[] {
-    const newestFirst: ThreadEnvelope[] = [];
-    let foundCreation = false;
-    this.scanBackward(file, (env) => {
-      const event = env.event;
-      const isCreatedHere = event.type === "order.created" && event.order.orderId === orderId;
-      const isReplacementOfOrder = event.type === "order.replaced" && event.previousOrderId === orderId;
-      const isReplacementCreation = event.type === "order.replaced" && event.order.orderId === orderId;
-      if (env.orderId !== orderId && !isReplacementOfOrder) return false;
-      newestFirst.push(env);
-      return (foundCreation = isCreatedHere || isReplacementCreation);
-    });
-    return foundCreation ? newestFirst.reverse() : [];
-  }
-
   /**
-   * Events whose `at` is at or after `since`, oldest first, read backwards until the first older one
-   * (#31: a backfill touches only the window the Root missed). Events are appended in arrival order, so
-   * callers pass a margin for clock skew between Hosts.
+   * Events whose `at` is at or after `since`, oldest first — by the append-order boundary the file
+   * path used: everything after the last event earlier than `since`. Order matters because arrival
+   * order and clocks can disagree between Hosts.
    */
   readEventsSince(file: string, since: number): ThreadEnvelope[] {
-    const newestFirst: ThreadEnvelope[] = [];
-    this.scanBackward(file, (env) => {
-      if (env.at < since) return true;
-      newestFirst.push(env);
-      return false;
-    });
-    return newestFirst.reverse();
+    const threadId = this.requireThreadId(file);
+    this.ensureImported(file, threadId);
+    const row = this.db.prepare("SELECT COALESCE(MAX(seq), 0) AS n FROM events WHERE thread_id = ? AND at < ?").get(threadId, since) as { n: number };
+    return this.readEventsFromSeq(threadId, row.n);
   }
 
   /**
-   * Events strictly after `after` (an eventId), oldest first, read backwards until the cursor (#31: an
-   * SSE client resuming from a cursor older than the default page must get every later event).
-   * `found: false` when the cursor is not in the file, or more than `max` events follow it — the caller
-   * reports a gap rather than silently sending a partial replay.
+   * Events strictly after `after` (an eventId), oldest first. `found: false` when the cursor is not in
+   * the Thread, or more than `max` events follow it — the caller reports a gap rather than silently
+   * sending a partial replay.
    */
   readEventsAfter(file: string, after: string, max: number): { events: ThreadEnvelope[]; found: boolean } {
-    const newestFirst: ThreadEnvelope[] = [];
-    let found = false;
-    this.scanBackward(file, (env) => {
-      if (env.eventId === after) return (found = true);
-      if (newestFirst.length === max) return true;
-      newestFirst.push(env);
-      return false;
-    });
-    return found ? { events: newestFirst.reverse(), found } : { events: [], found };
+    const threadId = this.requireThreadId(file);
+    this.ensureImported(file, threadId);
+    const anchor = this.db.prepare("SELECT seq FROM events WHERE event_id = ? AND thread_id = ?").get(after, threadId) as { seq: number } | undefined;
+    if (!anchor) return { events: [], found: false };
+    const rows = this.db.prepare("SELECT json FROM events WHERE thread_id = ? AND seq > ? ORDER BY seq LIMIT ?").all(threadId, anchor.seq, max + 1) as { json: string }[];
+    if (rows.length > max) return { events: [], found: false };
+    return { events: this.rowsToEnvelopes(rows), found: true };
   }
 
-  /** The latest matching events, in chronological order. Only matches count toward the limit. */
-  readMatchingEvents(file: string, limit: number, matches: (env: ThreadEnvelope) => boolean): ThreadEnvelope[] {
+  /**
+   * The latest matching events, in chronological order. The predicate is an arbitrary function, so
+   * SQL narrows the candidates by Thread (and by type when the caller can supply one) and the filter
+   * runs in memory. This is the one read whose cost is not constant.
+   */
+  readMatchingEvents(file: string, limit: number, matches: (env: ThreadEnvelope) => boolean, types?: readonly string[]): ThreadEnvelope[] {
     if (limit <= 0) return [];
+    const threadId = this.requireThreadId(file);
+    this.ensureImported(file, threadId);
+    const sql = types?.length
+      ? `SELECT json FROM events WHERE thread_id = ? AND type IN (${types.map(() => "?").join(", ")}) ORDER BY seq DESC`
+      : "SELECT json FROM events WHERE thread_id = ? ORDER BY seq DESC";
+    const rows = this.db.prepare(sql).all(threadId, ...(types ?? [])) as { json: string }[];
     const events: ThreadEnvelope[] = [];
-    this.scanBackward(file, (env) => {
-      if (matches(env)) events.push(env);
-      return events.length >= limit;
-    });
+    for (const row of rows) {
+      const env = parseEnvelope(row.json);
+      if (env && matches(env)) events.push(env);
+      if (events.length >= limit) break;
+    }
     return events.reverse();
   }
 
-  /** Exact event ID in append order. The cache locates the row but only the journal supplies it. */
-  findEventById(file: string, eventId: string): ThreadEnvelope | undefined {
-    // A sqlite thread answers by primary-key lookup, not a file scan.
-    const threadId = this.fileThreadId(file);
-    if (threadId && this.authorityOf(threadId) === "sqlite") {
-      const row = this.db.prepare("SELECT json FROM events WHERE event_id = ? AND thread_id = ?").get(eventId, threadId) as { json: string } | undefined;
-      return row ? (JSON.parse(row.json) as ThreadEnvelope) : undefined;
-    }
-    const entry = this.journalIndex?.get(file);
-    if (entry?.eventIdsReliable) {
-      const offset = entry.byEventId.get(eventId);
-      if (offset === undefined) {
-        // A negative result also needs a current snapshot: appends can land after get()'s stat.
-        try {
-          if (fileSignature(statSync(file)) === entry.signature) return undefined;
-        } catch { /* let the compatibility scan handle the filesystem result */ }
-      } else if (offset >= 0) {
-        const found = this.readEnvelopesAt(file, [offset], entry.signature)?.[0];
-        if (found?.eventId === eventId) return found;
-      }
-    }
-    return this.findLastEvent(file, ({ eventId: id }) => id === eventId);
+  /** One row of a caller's query, as an envelope (for `SqlOrderFacts`). */
+  readNewestEvent(file: string, sql: string, ...args: Array<string | number>): ThreadEnvelope | undefined {
+    const threadId = this.requireThreadId(file);
+    this.ensureImported(file, threadId);
+    const row = this.db.prepare(sql).get(threadId, ...args) as { json: string } | undefined;
+    return row ? parseEnvelope(row.json) : undefined;
   }
 
-  /** The newest event matching `match`, read from the end; stops at the first hit (#31). */
+  /** Up to the caller's limit, newest first, as envelopes (for `SqlOrderFacts`). */
+  readNewestEvents(file: string, sql: string, ...args: Array<string | number>): ThreadEnvelope[] {
+    const threadId = this.requireThreadId(file);
+    this.ensureImported(file, threadId);
+    const rows = this.db.prepare(sql).all(threadId, ...args) as { json: string }[];
+    return this.rowsToEnvelopes(rows);
+  }
+
+  /** The newest event matching `match`, newest first; stops at the first hit. */
   findLastEvent(file: string, match: (env: ThreadEnvelope) => boolean): ThreadEnvelope | undefined {
-    let hit: ThreadEnvelope | undefined;
-    this.scanBackward(file, (env) => {
-      if (!match(env)) return false;
-      hit = env;
-      return true;
-    });
-    return hit;
+    const threadId = this.requireThreadId(file);
+    this.ensureImported(file, threadId);
+    const rows = this.db.prepare("SELECT json FROM events WHERE thread_id = ? ORDER BY seq DESC").all(threadId) as { json: string }[];
+    for (const row of rows) {
+      const env = parseEnvelope(row.json);
+      if (env && match(env)) return env;
+    }
+    return undefined;
   }
 
-  /**
-   * Visit a Thread's events newest first, reading 64 KiB chunks from the end; `visit` returns true to
-   * stop. Unparseable lines are skipped.
-   */
-  private scanBackward(file: string, visit: (env: ThreadEnvelope) => boolean): void {
-    // Round 84: every predicate-based read is built on this walk. Under the sqlite authority the same
-    // walk runs over the `events` rows in reverse, so each caller's predicate is unchanged while the
-    // source becomes an index scan instead of a file scan.
-    if (this.isSqliteThread(file)) {
-      const rows = this.db.prepare("SELECT json FROM events WHERE thread_id = ? ORDER BY seq DESC").all(this.threadIdOfFile(file)!) as { json: string }[];
-      this.authorityScans++;
-      for (const row of rows) {
-        let env: ThreadEnvelope;
-        try { env = JSON.parse(row.json) as ThreadEnvelope; } catch { continue; }
-        if (visit(env)) return;
-      }
-      return;
-    }
-    if (!existsSync(file)) return;
-    const fd = openSync(file, "r");
-    try {
-      const size = fstatSync(fd).size;
-      const chunk = 64 * 1024;
-      let pos = size;
-      // The first line of a backwards chunk can be cut in half; carry its bytes into the next (earlier)
-      // read. Lines are split on the 0x0A byte and decoded whole: a chunk boundary can fall inside a
-      // multi-byte UTF-8 character, and decoding a chunk before joining would turn it into U+FFFD (#90).
-      // 0x0A never occurs inside a multi-byte sequence, so splitting the raw bytes is safe.
-      let carry: Buffer = Buffer.alloc(0);
-      const take = (line: Buffer): boolean => {
-        if (!line.length) return false;
-        const env = parseEnvelope(line);
-        if (!env) return false;
-        return visit(env);
-      };
-      while (pos > 0) {
-        const len = Math.min(chunk, pos);
-        pos -= len;
-        const b = Buffer.allocUnsafe(len);
-        readSync(fd, b, 0, len, pos);
-        const buf = carry.length ? Buffer.concat([b, carry]) : b;
-        // Walk the lines newest first; `end` is the exclusive end of the current line.
-        let end = buf.length;
-        for (let nl = buf.lastIndexOf(0x0a, end - 1); nl >= 0; nl = buf.lastIndexOf(0x0a, end - 1)) {
-          if (take(buf.subarray(nl + 1, end))) return;
-          end = nl;
-          if (end === 0) break;
-        }
-        // Whatever precedes the first newline is incomplete when there are bytes before this chunk.
-        carry = buf.subarray(0, end);
-        if (pos === 0 && take(carry)) return;
-      }
-    } finally {
-      closeSync(fd);
-    }
+  /** Exact event ID; a primary-key lookup inside this Thread. */
+  findEventById(file: string, eventId: string): ThreadEnvelope | undefined {
+    const threadId = this.requireThreadId(file);
+    this.ensureImported(file, threadId);
+    const row = this.db.prepare("SELECT json FROM events WHERE event_id = ? AND thread_id = ?").get(eventId, threadId) as { json: string } | undefined;
+    return row ? parseEnvelope(row.json) : undefined;
   }
 
-
-
-  /** Published clarifications whose metadata has not yet recorded an answer. */
+  /** Published clarifications whose metadata has not yet recorded an answer. */  /** Published clarifications whose metadata has not yet recorded an answer. */
   unansweredClarifications(): ThreadMeta[] {
     const rows = this.db.prepare(`SELECT meta FROM threads
       WHERE json_extract(meta, '$.clarification.orderId') IS NOT NULL
@@ -2002,8 +1916,11 @@ export class Store {
     const delProjectionJournal = this.db.prepare("DELETE FROM thread_journal WHERE thread_id = ?");
     const delProjectionChildren = this.db.prepare("DELETE FROM subthread_closed WHERE parent_thread_id = ?");
     const delAssignments = this.db.prepare("DELETE FROM order_assignments WHERE thread_id = ?");
-    // Round 84: the SQLite event authority dies with its Thread, in the same transaction.
+    // Round 84/85: the event authority and its export watermark die with their Thread, in the same
+    // transaction. A stale `journal_export` row would make a recreated Thread skip its export.
     const delEvents = this.db.prepare("DELETE FROM events WHERE thread_id = ?");
+    const delEventAssignments = this.db.prepare("DELETE FROM event_assignments WHERE thread_id = ?");
+    const delJournalExport = this.db.prepare("DELETE FROM journal_export WHERE thread_id = ?");
     // One transaction for the row deletes (#34); the files go afterwards, outside the transaction.
     this.db.exec("BEGIN");
     try {
@@ -2021,6 +1938,9 @@ export class Store {
         delProjectionChildren.run(m.threadId);
         delAssignments.run(m.threadId);
         delEvents.run(m.threadId);
+        delEventAssignments.run(m.threadId);
+        delJournalExport.run(m.threadId);
+        this.imported.delete(m.threadId);
         // Never touch files outside this home's sessions/ directory, whatever the metadata says.
         const sessions = resolve(this.home, "sessions") + sep;
         if (resolve(m.file).startsWith(sessions) && existsSync(m.file)) {
@@ -2284,307 +2204,23 @@ export class Store {
     return out;
   }
 
-  /** Derived journal-index counters, for health/tests; undefined when the index is disabled. */
-  journalIndexStats(): JournalIndexStats | undefined {
-    return this.journalIndex?.stats();
-  }
-
   /**
    * #319 route B: the named fact queries the daemon asks of a journal. The projection answers when
    * its byte cursor still describes the file, and falls back to the scan otherwise; both run the
    * same behaviour table in `tests/order-facts.test.ts`.
    */
   get orderFacts(): OrderFacts {
-    return (this.facts ??= new ProjectionOrderFacts(this));
+    return (this.facts ??= new SqlOrderFacts(this));
   }
   private facts: OrderFacts | undefined;
 
   // ---------------------------------------------------------------------------
-  // Round 83 (#319 route B): the derived order-facts projection.
-  //
-  // Written after a successful journal append, in the same synchronous call, and only for appends
-  // that went through this method. It is disposable: `rebuildOrderProjection` regenerates it from
-  // journal bytes, and any signature mismatch drops it and falls back to the scan. It is never
-  // authorization evidence (spec §2).
-  // ---------------------------------------------------------------------------
-
-  /** Fold one just-appended event into the projection. Best-effort: a failure marks the Thread stale. */
-  private projectEvent(file: string, env: ThreadEnvelope, size: number, offset: number): void {
-    try {
-      const threadId = env.threadId;
-      this.db.exec("BEGIN IMMEDIATE");
-      try {
-        // The projection describes every byte only when the file held nothing before this append, or
-        // when it was already complete and its signature still matched the bytes we just extended.
-        // The projection describes every byte only when it already did and the bytes it described are
-        // still the bytes on disk, or when this append started the file. `priorSize === offset` is the
-        // proof that no one else wrote in between: our cursor is where this line begins.
-        const prior = this.threadJournalRow(env.threadId);
-        const completeAfterAppend = prior ? (prior.complete && prior.appendedBytes === offset) : offset === 0;
-        this.db.prepare("INSERT INTO event_offsets(event_id, file, offset) VALUES (?, ?, ?) ON CONFLICT(event_id) DO UPDATE SET file=excluded.file, offset=excluded.offset").run(env.eventId, file, offset);
-        foldOrderFacts(env, {
-          offsetOf: () => offset,
-          facts: (orderId) => this.readOrderFact(orderId),
-          delivery: (orderId, agentId, host) => this.readOrderDelivery(orderId, agentId, host),
-          putFacts: (row) => this.writeOrderFact(row),
-          putDelivery: (row) => this.writeOrderDelivery(row),
-          putSubthreadClosed: (childThreadId, parentThreadId, eventId, at) => {
-            this.db.prepare("INSERT INTO subthread_closed(child_thread_id, parent_thread_id, event_id, at, offset) VALUES (?, ?, ?, ?, ?) ON CONFLICT(child_thread_id) DO UPDATE SET parent_thread_id=excluded.parent_thread_id, event_id=excluded.event_id, at=excluded.at, offset=excluded.offset")
-              .run(childThreadId, parentThreadId, eventId, at, this.eventOffset(eventId) ?? null);
-          },
-        });
-        for (const assignment of assignmentsOf(env)) this.recordAssignment(env, assignment);
-        let signature = "";
-        try { signature = fileSignature(statSync(file)); } catch { signature = ""; }
-        this.db.prepare("INSERT INTO thread_journal(thread_id, file, signature, appended_bytes, updated_at, complete) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET file=excluded.file, signature=excluded.signature, appended_bytes=excluded.appended_bytes, updated_at=excluded.updated_at, complete=excluded.complete")
-          .run(threadId, file, signature, size, Date.now(), completeAfterAppend ? 1 : 0);
-        this.db.exec("COMMIT");
-      } catch (error) {
-        this.db.exec("ROLLBACK");
-        throw error;
-      }
-    } catch {
-      // The journal is the authority; a projection failure must not fail the append. Drop the
-      // Thread's rows so the next read rebuilds from bytes instead of trusting a half-fold.
-      try { this.debugDeleteProjectionRows(env.threadId); } catch { /* leave it to the scan */ }
-    }
-  }
-
-  /** The assignments this envelope claims, by the same rule the append conflict check uses. */
-  private recordAssignment(env: ThreadEnvelope, assignment: OrderAssignment | OrderAssignmentReference): void {
-    const row = this.db.prepare("SELECT order_id, thread_id, body_hash FROM order_assignments WHERE assignment_id = ?").get(assignment.assignmentId) as { order_id: string; thread_id: string; body_hash: string } | undefined;
-    const bodyHash = (assignment as { bodyHash?: string }).bodyHash ?? "";
-    if (!row) {
-      this.db.prepare("INSERT INTO order_assignments(assignment_id, order_id, thread_id, body_hash, event_id, ambiguous) VALUES (?, ?, ?, ?, ?, 0)")
-        .run(assignment.assignmentId, env.orderId, env.threadId, bodyHash, env.eventId);
-      return;
-    }
-    if (row.order_id !== env.orderId || row.thread_id !== env.threadId || row.body_hash !== bodyHash) {
-      this.db.prepare("UPDATE order_assignments SET ambiguous = 1 WHERE assignment_id = ?").run(assignment.assignmentId);
-    }
-  }
-
-  /**
-   * Whether appending this assignment would create a conflict. The index is asked first and its
-   * answer is authoritative when it has a row (the row was written under the same append path). With
-   * no row it proves nothing — the journal may hold an assignment from before the projection existed,
-   * or from another writer — so the scan decides. Ambiguity means the journal itself already holds two
-   * claims for this id, and the scan reproduces the original throw.
-   */
-  private indexedAssignmentConflict(file: string, env: ThreadEnvelope, assignment: OrderAssignment | OrderAssignmentReference): boolean {
-    const bodyHash = (assignment as { bodyHash?: string }).bodyHash ?? "";
-    let row: { order_id: string; thread_id: string; body_hash: string; ambiguous: number } | undefined;
-    try {
-      row = this.db.prepare("SELECT order_id, thread_id, body_hash, ambiguous FROM order_assignments WHERE assignment_id = ?").get(assignment.assignmentId) as typeof row;
-    } catch {
-      row = undefined;
-    }
-    if (row) {
-      if (row.ambiguous === 1) {
-        // Confirm against the journal so the error (conflict vs ambiguity) is the one the scan threw.
-        this.getOrderAssignmentScan(file, env.orderId, assignment.assignmentId);
-      }
-      if (row.ambiguous === 1 || row.order_id !== env.orderId || row.thread_id !== env.threadId || row.body_hash !== bodyHash) return true;
-      return false;
-    }
-    // No indexed row. That is only evidence of absence when the projection covers every byte of the
-    // file and still matches it; otherwise the journal decides.
-    if (this.projectionCoversFile(env.threadId, file)) return false;
-    const existing = this.getOrderAssignment(file, env.orderId, assignment.assignmentId);
-    return !!existing && !isDeepStrictEqual(existing.assignment, assignment);
-  }
-
-  private readOrderFact(orderId: string): OrderFactRow | undefined {
-    const r = this.db.prepare("SELECT * FROM order_facts WHERE order_id = ?").get(orderId) as Record<string, unknown> | undefined;
-    return r ? {
-      orderId: r.order_id as string, threadId: r.thread_id as string,
-      ...(r.host != null ? { host: r.host as string } : {}),
-      ...(r.creation_event_id != null ? { creationEventId: r.creation_event_id as string, creationAt: r.creation_at as number, ...(r.creation_offset != null ? { creationOffset: r.creation_offset as number } : {}) } : {}),
-      ...(r.final_reply_event_id != null ? { finalReplyEventId: r.final_reply_event_id as string, finalReplyAt: r.final_reply_at as number, ...(r.final_reply_offset != null ? { finalReplyOffset: r.final_reply_offset as number } : {}) } : {}),
-      hasReport: r.has_report === 1,
-      ...(r.close_event_id != null ? { closeEventId: r.close_event_id as string, closeStatus: r.close_status as string, closeAt: r.close_at as number, ...(r.close_offset != null ? { closeOffset: r.close_offset as number } : {}) } : {}),
-      ...(r.replaced_by_event_id != null ? { replacedByEventId: r.replaced_by_event_id as string, replacedByOrderId: r.replaced_by_order_id as string, ...(r.replaced_by_offset != null ? { replacedByOffset: r.replaced_by_offset as number } : {}) } : {}),
-    } : undefined;
-  }
-
-  private writeOrderFact(row: OrderFactRow): void {
-    this.db.prepare("INSERT INTO order_facts(order_id, thread_id, host, creation_event_id, creation_at, creation_offset, final_reply_event_id, final_reply_at, final_reply_offset, has_report, close_event_id, close_status, close_at, close_offset, replaced_by_event_id, replaced_by_order_id, replaced_by_offset) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(order_id) DO UPDATE SET thread_id=excluded.thread_id, host=excluded.host, creation_event_id=excluded.creation_event_id, creation_at=excluded.creation_at, creation_offset=excluded.creation_offset, final_reply_event_id=excluded.final_reply_event_id, final_reply_at=excluded.final_reply_at, final_reply_offset=excluded.final_reply_offset, has_report=excluded.has_report, close_event_id=excluded.close_event_id, close_status=excluded.close_status, close_at=excluded.close_at, close_offset=excluded.close_offset, replaced_by_event_id=excluded.replaced_by_event_id, replaced_by_order_id=excluded.replaced_by_order_id, replaced_by_offset=excluded.replaced_by_offset")
-      .run(row.orderId, row.threadId, row.host ?? null, row.creationEventId ?? null, row.creationAt ?? null, row.creationOffset ?? null,
-        row.finalReplyEventId ?? null, row.finalReplyAt ?? null, row.finalReplyOffset ?? null, row.hasReport ? 1 : 0,
-        row.closeEventId ?? null, row.closeStatus ?? null, row.closeAt ?? null, row.closeOffset ?? null,
-        row.replacedByEventId ?? null, row.replacedByOrderId ?? null, row.replacedByOffset ?? null);
-  }
-
-  private readOrderDelivery(orderId: string, agentId: string, host: string): OrderDeliveryRow | undefined {
-    const r = this.db.prepare("SELECT * FROM order_deliveries WHERE order_id = ? AND agent_id = ? AND host = ?").get(orderId, agentId, host) as Record<string, unknown> | undefined;
-    return r ? {
-      orderId: r.order_id as string, agentId: r.agent_id as string, host: r.host as string,
-      ...(r.delivered_event_id != null ? { deliveredEventId: r.delivered_event_id as string, deliveredAt: r.delivered_at as number, ...(r.delivered_offset != null ? { deliveredOffset: r.delivered_offset as number } : {}) } : {}),
-      protectedIdentity: r.protected === 1,
-      ...(r.last_reply_event_id != null ? { lastReplyEventId: r.last_reply_event_id as string, lastReplyAt: r.last_reply_at as number, ...(r.last_reply_offset != null ? { lastReplyOffset: r.last_reply_offset as number } : {}) } : {}),
-    } : undefined;
-  }
-
-  private writeOrderDelivery(row: OrderDeliveryRow): void {
-    this.db.prepare("INSERT INTO order_deliveries(order_id, agent_id, host, delivered_event_id, delivered_at, delivered_offset, protected, last_reply_event_id, last_reply_at, last_reply_offset) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(order_id, agent_id, host) DO UPDATE SET delivered_event_id=excluded.delivered_event_id, delivered_at=excluded.delivered_at, delivered_offset=excluded.delivered_offset, protected=excluded.protected, last_reply_event_id=excluded.last_reply_event_id, last_reply_at=excluded.last_reply_at, last_reply_offset=excluded.last_reply_offset")
-      .run(row.orderId, row.agentId, row.host, row.deliveredEventId ?? null, row.deliveredAt ?? null, row.deliveredOffset ?? null,
-        row.protectedIdentity ? 1 : 0, row.lastReplyEventId ?? null, row.lastReplyAt ?? null, row.lastReplyOffset ?? null);
-  }
-
-  /** Drop every projection row for one Thread (prune, or a suspected stale fold). */
-  debugDeleteProjectionRows(threadId: string): void {
-    try {
-      this.db.prepare("DELETE FROM order_deliveries WHERE order_id IN (SELECT order_id FROM order_facts WHERE thread_id = ?)").run(threadId);
-      this.db.prepare("DELETE FROM order_facts WHERE thread_id = ?").run(threadId);
-      this.db.prepare("DELETE FROM thread_journal WHERE thread_id = ?").run(threadId);
-      this.db.prepare("DELETE FROM subthread_closed WHERE parent_thread_id = ?").run(threadId);
-    } catch {
-      // A missing projection table means there is nothing to drop (fault injection, or a Store whose
-      // schema could not be created). The scan remains the answer.
-    }
-  }
-
-  /** Regenerate one Thread's projection from its journal bytes. Idempotent; no-op for a missing file. */
-  rebuildOrderProjection(file: string, threadId: string): void {
-    this.debugDeleteProjectionRows(threadId);
-    if (!existsSync(file)) return;
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const remember = this.db.prepare("INSERT INTO event_offsets(event_id, file, offset) VALUES (?, ?, ?) ON CONFLICT(event_id) DO UPDATE SET file=excluded.file, offset=excluded.offset");
-      let offset = 0;
-      for (const env of this.readEvents(file)) {
-        remember.run(env.eventId, file, offset);
-        for (const assignment of assignmentsOf(env)) this.recordAssignment(env, assignment);
-        foldOrderFacts(env, {
-          offsetOf: (eventId) => this.eventOffset(eventId, file),
-          facts: (orderId) => this.readOrderFact(orderId),
-          delivery: (orderId, agentId, host) => this.readOrderDelivery(orderId, agentId, host),
-          putFacts: (row) => this.writeOrderFact(row),
-          putDelivery: (row) => this.writeOrderDelivery(row),
-          putSubthreadClosed: (childThreadId, parentThreadId, eventId, at) => {
-            this.db.prepare("INSERT INTO subthread_closed(child_thread_id, parent_thread_id, event_id, at, offset) VALUES (?, ?, ?, ?, ?) ON CONFLICT(child_thread_id) DO UPDATE SET parent_thread_id=excluded.parent_thread_id, event_id=excluded.event_id, at=excluded.at, offset=excluded.offset")
-              .run(childThreadId, parentThreadId, eventId, at, this.eventOffset(eventId) ?? null);
-          },
-        });
-        offset += Buffer.byteLength(JSON.stringify(env) + "\n");
-      }
-      const signature = fileSignature(statSync(file));
-      this.db.prepare("INSERT INTO thread_journal(thread_id, file, signature, appended_bytes, updated_at, complete) VALUES (?, ?, ?, ?, ?, 1) ON CONFLICT(thread_id) DO UPDATE SET file=excluded.file, signature=excluded.signature, appended_bytes=excluded.appended_bytes, updated_at=excluded.updated_at, complete=1")
-        .run(threadId, file, signature, statSync(file).size, Date.now());
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
-  }
-
-  /** The projection row for one Order, or undefined (also the public read for `ProjectionOrderFacts`). */
-  orderFactRow(orderId: string): OrderFactRow | undefined {
-    return this.readOrderFact(orderId);
-  }
-
-  /** The projection row for one (Order, agent, host), or undefined. */
-  orderDeliveryRow(orderId: string, agentId: string, host: string): OrderDeliveryRow | undefined {
-    return this.readOrderDelivery(orderId, agentId, host);
-  }
-
-  /** Whether a child Thread is recorded as closed into its parent. */
-  subthreadClosedRow(childThreadId: string): { parentThreadId: string; eventId: string; at: number; offset?: number } | undefined {
-    try {
-      const r = this.db.prepare("SELECT parent_thread_id, event_id, at, offset FROM subthread_closed WHERE child_thread_id = ?").get(childThreadId) as { parent_thread_id: string; event_id: string; at: number; offset: number | null } | undefined;
-      return r ? { parentThreadId: r.parent_thread_id, eventId: r.event_id, at: r.at, ...(r.offset != null ? { offset: r.offset } : {}) } : undefined;
-    } catch {
-      return undefined;
-    }
-  }
-
-  /** Byte offset of an event in a journal, from the derived offsets table. */
-  eventOffset(eventId: string, file?: string): number | undefined {
-    try {
-      const r = this.db.prepare("SELECT offset, file FROM event_offsets WHERE event_id = ?").get(eventId) as { offset: number; file: string } | undefined;
-      return r && (file === undefined || r.file === file) ? r.offset : undefined;
-    } catch {
-      return undefined;
-    }
-  }
-
-  /** Read the envelopes at known byte offsets, verifying each is a line start. Undefined on doubt. */
-  readAtOffsets(file: string, offsets: number[]): ThreadEnvelope[] | undefined {
-    return this.readEnvelopesAt(file, offsets);
-  }
-
-  /** The journal byte cursor for a Thread, plus whether it still describes the file on disk. */
-  threadJournalRow(threadId: string): { file: string; signature: string; appendedBytes: number; complete: boolean } | undefined {
-    try {
-      const r = this.db.prepare("SELECT file, signature, appended_bytes, complete FROM thread_journal WHERE thread_id = ?").get(threadId) as { file: string; signature: string; appended_bytes: number; complete: number } | undefined;
-      return r ? { file: r.file, signature: r.signature, appendedBytes: r.appended_bytes, complete: r.complete === 1 } : undefined;
-    } catch {
-      return undefined;
-    }
-  }
-
-  /** The projection is complete for this Thread and its signature still describes the file. */
-  private projectionCoversFile(threadId: string, file: string): boolean {
-    const row = this.threadJournalRow(threadId);
-    if (!row || !row.complete || row.file !== file) return false;
-    try {
-      return fileSignature(statSync(file)) === row.signature;
-    } catch {
-      return false;
-    }
-  }
-
-  /** Whether every byte of this Thread's journal is already folded into the projection. */
-  private threadJournalComplete(threadId: string): boolean {
-    try {
-      const r = this.db.prepare("SELECT complete FROM thread_journal WHERE thread_id = ?").get(threadId) as { complete: number } | undefined;
-      return r?.complete === 1;
-    } catch {
-      return false;
-    }
-  }
-
-  /** Test and health surface: the raw projection row, or undefined. */
-  debugOrderFacts(orderId: string): OrderFactRow | undefined {
-    return this.readOrderFact(orderId);
-  }
-
-  debugOrderDelivery(orderId: string, agentId: string, host: string): OrderDeliveryRow | undefined {
-    return this.readOrderDelivery(orderId, agentId, host);
-  }
-
-  /** Test surface: the byte cursor plus whether the projection still matches the file on disk. */
-  debugThreadJournal(threadId: string): { file: string; signature: string; appendedBytes: number; stale: boolean } | undefined {
-    let r: { file: string; signature: string; appended_bytes: number } | undefined;
-    try {
-      r = this.db.prepare("SELECT file, signature, appended_bytes FROM thread_journal WHERE thread_id = ?").get(threadId) as typeof r;
-    } catch {
-      // A projection table that cannot be read is a stale projection, not an error to the caller.
-      return undefined;
-    }
-    if (!r) return undefined;
-    let stale = true;
-    try { stale = fileSignature(statSync(r.file)) !== r.signature; } catch { stale = true; }
-    return { file: r.file, signature: r.signature, appendedBytes: r.appended_bytes, stale };
-  }
-
-  /** Test surface: forget the projection for one Thread without touching the journal. */
-  debugClearProjection(threadId: string): void {
-    this.debugDeleteProjectionRows(threadId);
-  }
-
-  /** Test surface: simulate a projection that cannot be written, to prove append stays durable. */
-  debugDropProjectionTablesForTest(): void {
-    for (const t of ["order_facts", "order_deliveries", "thread_journal", "subthread_closed"]) this.db.exec(`DROP TABLE IF EXISTS ${t}`);
-  }
-
-  /** Restore the projection schema after a fault-injection test dropped it. */
-  debugRestoreProjectionTablesForTest(): void {
-    this.initialize();
+  /** Test surface: the search index's event count for one Thread, used by prune tests. */
+  debugIndexedCount(threadId: string): number {
+    return (this.db.prepare("SELECT COUNT(*) AS n FROM search_indexed WHERE thread_id = ?").get(threadId) as { n: number }).n;
   }
 
   close(): void {
-    this.journalIndex?.invalidateAll();
     this.db.close();
   }
 }

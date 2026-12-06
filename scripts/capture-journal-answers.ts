@@ -3,8 +3,12 @@
 //
 // The single-authority rework replaces four implementations with one, so the old "run both arms and
 // compare" equivalence tables stop being a control (both arms become the same code). The control
-// becomes data: this script records the answers of the current implementation for a set of
-// adversarial journals, and `tests/journal-answers.test.ts` replays each scenario and compares.
+// becomes data: `tests/fixtures/journal-answers.json` was captured from the pre-rework implementation
+// and is replayed against the current one by `tests/journal-answers.test.ts`.
+//
+// Do **not** re-record the fixture to make a failing test pass. A diff means the SQL implementation
+// answers something differently, which is the thing this file exists to catch. Re-record only when
+// the behaviour change is deliberate, and say so in the commit body.
 //
 //   node scripts/capture-journal-answers.ts            # writes tests/fixtures/journal-answers.json
 //   node scripts/capture-journal-answers.ts --print    # prints instead of writing
@@ -111,7 +115,7 @@ export function scenarios(): Scenario[] {
 /** Every answer the rework must preserve, keyed by scenario then method. */
 export function capture(scenario: Scenario): Record<string, unknown> {
   const dir = mkdtempSync(join(tmpdir(), "cafe-answers-"));
-  const store = new Store(join(dir, "home"), { journalIndex: false });
+  const store = new Store(join(dir, "home"));
   const file = store.threadFile(scenario.threadId, at);
   try {
     if (scenario.raw) writeFileSync(file, scenario.raw(scenario.events));

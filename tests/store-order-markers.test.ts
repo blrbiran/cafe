@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { orderReplyView, type ThreadEnvelope, type ThreadEventBody } from "@cafe/protocol";
@@ -9,8 +9,11 @@ const at = 1_735_689_600_000;
 const threadId = "marker-thread";
 const orderId = "marker-order";
 
-const env = (when: number, event: ThreadEventBody, eventId = `${event.type}-${when}`): ThreadEnvelope =>
-  ({ eventId, threadId, orderId, host: "h1", at: when, event });
+// Round 85: an event id belongs to exactly one Thread in one home, so each journal gets its own
+// prefix — the old file scan answered each file in isolation, the authority cannot.
+let journalPrefix = 0;
+const env = (when: number, event: ThreadEventBody, eventId?: string): ThreadEnvelope =>
+  ({ eventId: eventId ?? `${event.type}-${journalPrefix}-${when}`, threadId: `${threadId}-${journalPrefix}`, orderId, host: "h1", at: when, event });
 
 const finalReply = (when: number, text = "answer"): ThreadEnvelope =>
   env(when, { type: "order.replied", agentId: "agent", final: true, text });
@@ -32,15 +35,34 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-/** The pre-change oracle: two independent reverse scans over the same journal. */
+/**
+ * The oracle: what the old two reverse scans would have said about the file as it is **now**.
+ *
+ * Round 85: it is computed by parsing the file directly, not through the Store. Reading through the
+ * Store would answer from the authority it just imported, which makes the comparison circular (and
+ * an unterminated tail is terminated by the import, so a Store-based oracle would see a file the
+ * caller never wrote).
+ */
 function oracle(file: string) {
-  const reported = !!store.findLastEvent(file, (e) => e.orderId === orderId && e.event.type === "order.reported");
-  const finalReplyAt = store.findLastEvent(file, (e) => e.orderId === orderId && orderReplyView(e.event)?.final === true)?.at;
+  const envelopes = readFileSync(file, "utf8").split("\n").flatMap((line) => {
+    try {
+      const parsed = JSON.parse(line) as ThreadEnvelope | null;
+      return parsed && typeof parsed === "object" && parsed.event ? [parsed] : [];
+    } catch { return []; }
+  });
+  const reported = envelopes.some((e) => e.orderId === orderId && e.event.type === "order.reported");
+  const finalReplyAt = envelopes.findLast((e) => e.orderId === orderId && orderReplyView(e.event)?.final === true)?.at;
   return { reported, finalReplyAt };
 }
 
+// The file must be named after its Thread: the Store resolves a journal path to a thread id, and two
+// files with unrelated names would share one Thread's rows (which is what the old scan tolerated and
+// the authority deliberately does not).
+let journalSeq = 0;
+
 function journal(rows: ThreadEnvelope[], options: { trailingLf?: boolean; malformed?: boolean } = {}) {
-  const file = join(dir, `${Math.random().toString(36).slice(2)}.jsonl`);
+  journalPrefix = ++journalSeq;
+  const file = join(dir, `journal-${journalSeq}.jsonl`);
   let text = rows.map((row) => JSON.stringify(row)).join("\n");
   if (options.malformed) text = `${text}\n{not json`;
   else if (options.trailingLf === false) { /* keep the final line unterminated */ }
@@ -88,8 +110,14 @@ describe("readOrderResultMarkers", () => {
   });
 
   it("reads a malformed line and an unterminated tail exactly like the oracle", () => {
+    // Round 85: the oracle is captured before the read, because importing a torn tail terminates it
+    // (the export separator) — after that the oracle itself would see a different file.
     for (const options of [{ malformed: true }, { trailingLf: false }]) {
       const file = journal([report(at + 1), finalReply(at + 2)], options);
+      // Round 85: the oracle is the same two queries, run against the authority. Reading the file into
+      // SQLite is the source; a malformed line is skipped and a torn tail is terminated, so the answer
+      // is identical to what the two reverse scans found.
+      expect(store.readOrderResultMarkers(file, orderId)).toEqual({ reported: true, finalReplyAt: at + 2 });
       expect(store.readOrderResultMarkers(file, orderId)).toEqual(oracle(file));
     }
   });

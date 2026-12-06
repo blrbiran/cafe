@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { ThreadEnvelope } from "@cafe/protocol";
+import { orderReplyView, type ThreadEnvelope } from "@cafe/protocol";
 
 /**
  * Round 85 (#319 Phase 1): the named-fact columns of the `events` row.
@@ -30,6 +30,12 @@ export interface EventColumns {
   textHash: string | null;
   needsHuman: 1 | null;
   final: 0 | 1 | null;
+  /**
+   * Whether this row is a final answer a reader can show, by the same rule `orderReplyView` applies:
+   * an `order.replied` that is not `auditOnly`/`awaitingOwner`, an `order.final-accepted` (always),
+   * or an `order.overridden` with `final`. Indexed so the answer is one row, not a bounded walk.
+   */
+  finalAnswer: 1 | null;
   auditOnly: 1 | null;
   awaitingOwner: 1 | null;
   protected: 1 | null;
@@ -57,6 +63,7 @@ export function eventColumns(env: ThreadEnvelope): EventColumns {
     textHash: null,
     needsHuman: null,
     final: null,
+    finalAnswer: null,
     auditOnly: null,
     awaitingOwner: null,
     protected: null,
@@ -91,6 +98,10 @@ export function eventColumns(env: ThreadEnvelope): EventColumns {
     base.textHash = textHash(event.text);
   }
   if (type === "order.replied" || type === "order.overridden") base.final = event.final === true ? 1 : 0;
+  // `finalAnswer` is derived from the view, not from a single field, so it is the one column that is
+  // computed rather than read. That is deliberate: it is the predicate every reader actually uses.
+  const view = orderReplyView(env.event);
+  if (view?.final === true && view.type === "order.replied") base.finalAnswer = 1;
   if (type === "order.replied") {
     if (event.auditOnly === true) base.auditOnly = 1;
     if (event.awaitingOwner === true) base.awaitingOwner = 1;
@@ -104,7 +115,7 @@ export function eventColumns(env: ThreadEnvelope): EventColumns {
 export const EVENT_COLUMN_NAMES = [
   "type", "agent_id", "assignment_id", "previous_order_id", "target_agent_id", "child_thread_id",
   "from_host", "clarification_recipient", "source", "text_hash", "needs_human", "final",
-  "audit_only", "awaiting_owner", "protected", "status",
+  "final_answer", "audit_only", "awaiting_owner", "protected", "status",
 ] as const;
 
 /** The same columns as a positional array for a prepared statement. */
@@ -112,6 +123,7 @@ export function eventColumnValues(columns: EventColumns): Array<string | number 
   return [
     columns.type, columns.agentId, columns.assignmentId, columns.previousOrderId, columns.targetAgentId,
     columns.childThreadId, columns.fromHost, columns.clarificationRecipient, columns.source, columns.textHash,
-    columns.needsHuman, columns.final, columns.auditOnly, columns.awaitingOwner, columns.protected, columns.status,
+    columns.needsHuman, columns.final, columns.finalAnswer, columns.auditOnly, columns.awaitingOwner,
+    columns.protected, columns.status,
   ];
 }

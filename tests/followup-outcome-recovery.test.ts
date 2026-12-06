@@ -71,9 +71,10 @@ describe("follow-up projection recovery", () => {
         current = { ...current, orderId: env.event.order.orderId, status: "routing", turns: env.event.order.turn, summaryTurn: env.event.order.turn, replies: [] };
       } else if (env.event.type === "order.routed") current = { ...current, status: "delivering" };
       else if (env.event.type === "order.closed" && "status" in env.event) current = { ...current, status: env.event.status };
-      const before = store.journalSize(file);
-      const written = store.appendEvent(file, env as never);
-      projectFollowupEvent(store, current, env as never, before, written, () => "worker@root");
+      // Round 85: progress is a Thread seq, not a byte offset.
+      const before = store.lastSeq(env.threadId);
+      store.appendEvent(file, env as never);
+      projectFollowupEvent(store, current, env as never, before, store.lastSeq(env.threadId), () => "worker@root");
     }
     expect(store.getThread("live")).toMatchObject({ orderId: "live-next", status: "failed", replies: [], followupOutcome: { orderId: "live-next", answer: { orderId: "live-first", turn: 1, address: "worker@root", text: "saved answer" } } });
     store.close();
@@ -128,16 +129,15 @@ describe("follow-up projection recovery", () => {
     store.close();
   });
 
-  it("bounds journal reads by both bytes and records", () => {
+  it("reads a bounded page by record count", () => {
     const { store } = fixture();
     const file = join(store.home, "sessions", "bounded.jsonl");
     for (const env of history("bounded")) store.appendEvent(file, env as never);
-    const byteBound = store.readEventsFromOffset(file, 0, 1, 500);
-    expect(byteBound.events).toHaveLength(1);
-    expect(byteBound.offset).toBeLessThan(byteBound.fileSize);
-    const recordBound = store.readEventsFromOffset(file, 0, Number.MAX_SAFE_INTEGER, 2);
-    expect(recordBound.events).toHaveLength(2);
-    expect(recordBound.offset).toBeLessThan(recordBound.fileSize);
+    // Round 85: the byte bound became a seq cursor; the promise is now "a page, then the next".
+    expect(store.readEventsFromSeq(store.threadIdOf(file)!, 0).length).toBeGreaterThan(2);
+    const page = store.readEventsPage(file, 2).events;
+    expect(page).toHaveLength(2);
+    expect(store.readEventsPage(file, 2, page[0]!.eventId).events.every((e) => e.eventId !== page[0]!.eventId)).toBe(true);
     store.close();
   });
 

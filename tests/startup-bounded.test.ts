@@ -14,9 +14,9 @@ const at = 1_735_689_600_000;
 const cleanups: Array<() => void> = [];
 afterEach(() => { while (cleanups.length) cleanups.pop()!(); });
 
-function home(authority: "jsonl" | "sqlite" = "jsonl") {
+function home() {
   const dir = mkdtempSync(join(tmpdir(), "cafe-startup-"));
-  const store = new Store(join(dir, "home"), { authority });
+  const store = new Store(join(dir, "home"));
   cleanups.push(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
   return store;
 }
@@ -53,7 +53,7 @@ describe("bounded startup (Round 84 T3)", () => {
   });
 
   it("reads only the open order's events from a long sqlite thread", () => {
-    const store = home("sqlite");
+    const store = home();
     const file = seedThread(store, "long", 400, 0);
     // A later turn: a new Order follows many replies on the same thread.
     store.appendEvent(file, env("long", 1000, { type: "order.created", order: { orderId: "o2", threadId: "long", from: { id: "cli:1", address: "cli@h1", host: "h1" }, body: "q2", kind: "order", turn: 2, createdAt: at } }, "o2"));

@@ -20,7 +20,8 @@ describe("frozen journal answers", () => {
   it.each(scenarios().map((s) => [s.name, s] as const))("%s", (_name, scenario) => {
     const got = normalize(capture(scenario));
     for (const [method, want] of Object.entries(expected[scenario.name]!)) {
-      expect({ method, value: got[method] }, method).toEqual({ method, value: want });
+      const label = `${scenario.name}.${method}`;
+      expect(JSON.stringify(got[method]), label).toEqual(JSON.stringify(want));
     }
     // A new read method must be added to the capture script, or it has no control arm.
     expect(Object.keys(got).sort()).toEqual(Object.keys(expected[scenario.name]!).sort());

@@ -5,9 +5,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
 
-// Round 84 T1: SQLite takes over reading behind a per-thread `authority` switch while JSONL stays
-// synchronously double-written. These tests pin the commit path: idempotence, conflict, the crash
-// window between the file write and the SQL transaction, seq monotonicity, and thread deletion.
+// Round 85: `events` is the only authority and JSONL is its export. These pin the commit path:
+// idempotence, conflict, seq monotonicity, export, re-import of an externally appended line, and
+// thread deletion.
 
 const at = 1_735_689_600_000;
 const threadId = "t-sqlite";
@@ -32,12 +32,12 @@ describe("Store events authority (Round 84 T1)", () => {
 
   function home(name: string): { dir: string; store: Store; file: string } {
     const dir = mkdtempSync(join(tmpdir(), `cafe-events-${name}-`));
-    const store = new Store(join(dir, "home"), { authority: "sqlite" });
+    const store = new Store(join(dir, "home"));
     cleanups.push(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
     return { dir, store, file: store.threadFile(threadId, at) };
   }
 
-  it("keeps JSONL synchronously double-written on every append", () => {
+  it("exports every append to the JSONL file", () => {
     const { store, file } = home("double");
     store.appendEvent(file, created());
     store.appendEvent(file, replied("one"));
@@ -72,29 +72,16 @@ describe("Store events authority (Round 84 T1)", () => {
     expect(() => store.appendEvent(file, { ...created(), host: "h2" })).toThrow(/event ID conflict/i);
   });
 
-  it("keeps the journal as authority when the SQL commit fails", () => {
-    const { store, file } = home("demote");
+  it("re-imports a line an external writer appended to the file", () => {
+    const { store, file } = home("external");
     store.appendEvent(file, created());
-    // Force the next SQL commit to fail, as a full disk or a corrupt DB would.
-    store.debugDropEventsTableForTest();
-    const env = replied("survives");
-    expect(() => store.appendEvent(file, env)).not.toThrow();
-    expect(readFileSync(file, "utf8")).toContain("reply-survives");
-    expect(store.authorityOf(threadId)).toBe("jsonl");
-    // The read path still answers via the file after the demotion.
-    expect(store.readEvents(file).map((e) => e.eventId)).toContain("reply-survives");
-  });
-
-  it("reconciles a file line that the SQLite transaction never saw (crash window)", () => {
-    const { store, file } = home("reconcile");
-    store.appendEvent(file, created());
-    // A crash between the file append and the SQL commit: a line lands in the file, never in `events`.
-    const orphan = replied("orphan");
-    writeFileSync(file, readFileSync(file, "utf8") + JSON.stringify(orphan) + "\n");
-    expect(store.readEventsFromSeq(threadId, 0).map((e) => e.eventId)).not.toContain("reply-orphan");
-    expect(store.reconcileEventsTail(threadId)).toBe(1);
-    expect(store.readEventsFromSeq(threadId, 0).map((e) => e.eventId)).toContain("reply-orphan");
-    expect(store.reconcileEventsTail(threadId)).toBe(0);
+    // An older binary, a restore, or a person with an editor added a line. The file is the historical
+    // record, so the next read picks it up; there is no separate "migration" step.
+    writeFileSync(file, readFileSync(file, "utf8") + JSON.stringify(replied("external")) + "\n");
+    expect(store.readEventsFromSeq(threadId, 0).map((e) => e.eventId)).toContain("reply-external");
+    expect(store.eventsMetrics().externalAppends).toBeGreaterThan(0);
+    // A second read is stable (the import cursor moved with the file).
+    expect(store.readEvents(file)).toHaveLength(2);
   });
 
   it("drops events when a thread is deleted", () => {
@@ -107,13 +94,14 @@ describe("Store events authority (Round 84 T1)", () => {
     expect(store.lastSeq(threadId)).toBe(0);
   });
 
-  it("defaults to the jsonl authority, leaving the current path untouched", () => {
-    const dir = mkdtempSync(join(tmpdir(), "cafe-events-default-"));
-    const store = new Store(join(dir, "home"));
-    cleanups.push(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
-    const file = store.threadFile(threadId, at);
+  it("a pruned Thread that is recreated starts from seq 1 and exports again", () => {
+    const { store, file } = home("recreate");
     store.appendEvent(file, created());
-    expect(store.authorityOf(threadId)).toBe("jsonl");
-    expect(store.readEvents(file)).toHaveLength(1);
+    const meta = { threadId, orderId: "o1", kind: "order", from: { id: "cli:1", address: "cli@h1", host: "h1" }, targets: [], status: "done", summary: "s", createdAt: at, file, turns: 1, replies: [], declines: [] } as never;
+    store.deleteThreads([meta]);
+    // Same Thread id, a fresh journal: a stale export watermark would silently stop the export.
+    store.appendEvent(file, created());
+    expect(store.lastSeq(threadId)).toBe(1);
+    expect(readFileSync(file, "utf8")).toContain("created-o1");
   });
 });

@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-// Round 84 T6 (#319 P2): an isolated drill. It only ever builds a scratch home under the OS temp
-// directory and refuses to run against an existing path. It proves the sqlite authority end-to-end
-// and prints a machine-readable line per check, recording raw numbers — not a timing gate.
+// Round 85 (#319 Phase 1): an isolated drill for the single authority. It only ever builds a scratch
+// home under the OS temp directory. It proves the end-to-end path — commit, export, re-import,
+// recovery — and prints one machine-readable line per check. Raw numbers, not a timing gate.
 //
-//   node scripts/p2-drill.ts
-import { mkdtempSync, rmSync } from "node:fs";
+//   node scripts/authority-drill.ts
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ThreadEnvelope } from "@cafe/protocol";
@@ -18,9 +18,9 @@ const check = (name: string, ok: boolean, detail?: string) => { checks.push({ na
 async function main() {
   const home = mkdtempSync(join(tmpdir(), "cafe-p2-drill-"));
   try {
-    // The daemon owns config + Store; `store.authority: sqlite` is set through config before start.
+    // The daemon owns config + Store; there is no authority switch any more.
     const { writeFileSync } = await import("node:fs");
-    writeFileSync(join(home, "config.yml"), "mode: root\nhost: drill\nport: 0\ndiscovery: false\nsecurity:\n  mode: plaintext\nstore:\n  authority: sqlite\n");
+    writeFileSync(join(home, "config.yml"), "mode: root\nhost: drill\nport: 0\ndiscovery: false\nsecurity:\n  mode: plaintext\n");
     const running = await runDaemon({ home, noSupervisor: true });
     const store = running.daemon.store;
     const base = `http://127.0.0.1:${running.server.port}`;
@@ -29,7 +29,7 @@ async function main() {
     const created = (orderId: string, threadId: string): ThreadEnvelope =>
       ({ eventId: `created-${orderId}`, host: "drill", at: Date.now(), threadId, orderId, event: { type: "order.created", order: { orderId, threadId, from: { id: "cli:1", address: "cli@drill", host: "drill" }, body: "drill question " + orderId, kind: "order", turn: 1, createdAt: Date.now() } } } as unknown as ThreadEnvelope);
 
-    check("daemon starts under the sqlite authority", running.daemon.metrics() !== undefined);
+    check("daemon starts", running.daemon.metrics() !== undefined);
 
     // Create → assign → deliver → ack → reply → close as events through the real Store append path.
     const threadId = "drill-thread";
@@ -45,8 +45,8 @@ async function main() {
     push({ eventId: "final-1", host: "drill", at: Date.now(), threadId, orderId, event: { type: "order.replied", agentId: "a", text: "the answer", final: true, assignmentId: "as-1" } } as unknown as ThreadEnvelope);
     push({ eventId: "closed-1", host: "drill", at: Date.now(), threadId, orderId, event: { type: "order.closed", status: "done" } } as unknown as ThreadEnvelope);
 
-    check("thread is on the sqlite authority", store.authorityOf(threadId) === "sqlite", store.authorityOf(threadId));
     check("all six events are readable from events", store.readEventsFromSeq(threadId, 0).length === 6);
+    check("the export holds the same six events", readFileSync(file, "utf8").trim().split("\n").length === 6);
     check("the close is found", store.readOrderClose(file, orderId)?.eventId === "closed-1");
     const markers = store.readOrderResultMarkers(file, orderId);
     check("result markers find the final reply", markers.finalReplyAt !== undefined);
@@ -60,21 +60,26 @@ async function main() {
     push(retryDuplicate);
     check("same-id same-json replay is a no-op", store.readEvents(file).length === before);
 
-    // Crash between file write and commit: append a line straight to the file, then reconcile.
+    // A line an external writer appended to the export file is picked up on the next read.
     const { appendFileSync } = await import("node:fs");
     const orphan = { eventId: "orphan-1", host: "drill", at: Date.now(), threadId, orderId, event: { type: "order.replied", agentId: "a", text: "orphan", final: false } };
     appendFileSync(file, JSON.stringify(orphan) + "\n");
-    const reconciled = store.reconcileEventsTail(threadId);
-    check("reconcile backfills the crash-window line", reconciled === 1, String(reconciled));
+    check("an external append is re-imported", store.readEvents(file).some((e) => e.eventId === "orphan-1"));
 
-    // The HTTP health endpoint exposes the split.
-    const health = (await meta("/api/health")) as { metrics?: { eventsAuthority?: { sqlite: number; jsonl: number } } };
-    check("health reports the authority split", (health.metrics?.eventsAuthority?.sqlite ?? 0) >= 1, JSON.stringify(health.metrics?.eventsAuthority));
+    // The export watermark is honest: nothing lags after the writes above.
+    const metrics = store.eventsMetrics();
+    check("no export lag after the appends", metrics.exportLagSeq === 0, String(metrics.exportLagSeq));
 
-    // Migration is idempotent after the daemon has already imported what it could.
-    const eng = await import("../packages/daemon/src/events-migration.ts");
-    const rerun = eng.migrateAllThreads(store);
-    check("a second migration is a no-op for sqlite threads", rerun.migrated === 0);
+    // Delete the file: the authority still answers, because it is the source.
+    rmSync(file, { force: true });
+    check("reads survive deleting the export file", store.readOrderClose(file, orderId)?.eventId === "closed-1");
+
+    // A pruned Thread must leave no export watermark, or a recreated one never exports.
+    check("a pruned Thread leaves no export watermark", (() => {
+      const metaRow = { threadId, orderId, kind: "order", from: { id: "cli:1", address: "cli@drill", host: "drill" }, targets: [], status: "done", summary: "s", createdAt: Date.now(), file, turns: 1, replies: [], declines: [] } as never;
+      store.deleteThreads([metaRow]);
+      return store.lastSeq(threadId) === 0;
+    })());
 
     await running.stop();
   } finally {

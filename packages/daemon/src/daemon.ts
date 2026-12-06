@@ -10,7 +10,6 @@ import WebSocket from "ws";
 import { isAssignedOrigin, isRecordedOwner, matchesAcceptedReply } from "./domain/assignment-evidence.ts";
 import { projectOrderResult } from "./domain/order-result.ts";
 import type { OrderFacts } from "./order-facts.ts";
-import type { JournalIndexStats } from "./journal-index.ts";
 import { hasPendingTarget, isPendingTarget, settledStatus } from "./domain/settlement.ts";
 import { applyThreadState, isContentActivity } from "./domain/thread-state.ts";
 import { clipThreadSummary, currentFinalReport, reportPreview } from "./domain/thread-view.ts";
@@ -302,7 +301,13 @@ interface OwnerAssignmentChange {
 }
 
 type RecordEventOptions = { skipTrack?: boolean; from?: Peer; replaying?: boolean };
-type AssignmentAppendWitness = { state: ReturnType<Store["confirmAssignmentAppend"]> };
+/**
+ * Round 85: whether the assignment append committed. The SQLite transaction is the commit point, so
+ * there are two outcomes — committed, or thrown before the commit — and no "unknown" state. The
+ * witness records the first so a later failure in the same call does not redispatch an event that
+ * is already durable.
+ */
+type AssignmentAppendWitness = { state: "unwritten" | "appended" };
 type WrittenEvent = {
   kind: "appended" | "live-only" | "unlogged";
   env: ThreadEnvelope;
@@ -607,7 +612,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.displayName = opts.config.displayName ?? opts.config.host;
     this.hostAliases = [...opts.config.aliases];
     this.hostLegacyAliases = [...(opts.config.legacyAliases ?? [])];
-    this.store = new Store(opts.home, { authority: opts.config.store.authority });
+    this.store = new Store(opts.home);
     this.facts = this.store.orderFacts;
     try {
       this.operatorKeyDigest = loadOperatorDigest(opts.home, this.store, opts.log ?? ((m) => console.error(`[cafe] ${m}`)));
@@ -4893,12 +4898,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       t.assignments.set(agentId, proof);
       this.consumeRecordedEvent(written, {});
     } catch (error) {
+      // A throw from `writeRecordedEvent` before the transaction committed leaves nothing durable;
+      // after it (a metadata write failed) the event is there and must not be redelivered.
       if (witness.state === "appended") {
         this.rememberEvent(env.eventId);
         t.assignments.set(agentId, proof);
-      } else if (witness.state === "unknown") {
-        (t.uncertainAssignments ??= new Set()).add(agentId);
-        this.log(`assignment ${assignment.assignmentId} for Order ${order.orderId}: append result unknown; not redispatching`);
       }
       throw error;
     }
@@ -6008,10 +6012,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     indexedEventsTotal: number;
     lastSnapshotMs: number;
     lastSearchMs: number;
-    /** Derived journal-index read counters; null when the index is disabled. Not heap or scan I/O. */
-    journalIndex: JournalIndexStats | null;
-    /** Round 84 (#319 P2): per-authority thread counts, scan fallbacks, and migration state. */
-    eventsAuthority: { jsonl: number; sqlite: number; authorityScans: number; migration: { done: boolean; migrated: number; failed: number } | null };
+    /** Round 85 (#319 Phase 1): the event authority's size, import and export state. */
+    eventAuthority: {
+      threads: number; events: number; bytes: number;
+      exportLagSeq: number; exportFailures: number;
+      imported: number; importSkipped: number; importConflicts: number; externalAppends: number;
+    };
   } {
     const threads = this.store.countThreads();
     const indexed = this.store.countIndexed();
@@ -6027,7 +6033,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       indexedEventsTotal: indexed,
       lastSnapshotMs: this.stats.snapshotMs,
       lastSearchMs: this.stats.searchMs,
-      journalIndex: this.store.journalIndexStats() ?? null,
       threads,
       ...this.stats,
       eventLoopLagMs: this.loopLagMs,
@@ -6040,7 +6045,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       subscribedThreads: this.subscribers.size,
       sseClients: this.streamCounts.sse,
       wsClients: this.streamCounts.ws,
-      eventsAuthority: this.store.eventsAuthorityMetrics(),
+      eventAuthority: this.store.eventsMetrics(),
     };
   }
 
@@ -6335,16 +6340,18 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const rememberAfterAppend = event.type === "order.created" || event.type === "order.assigned" || event.type === "order.replaced";
     if (!rememberAfterAppend) this.rememberEvent(env.eventId);
 
-    let replacementAppend: { offset: number; bytes: number } | undefined;
+    let replacementAppend: { seqBefore: number; seqAfter: number } | undefined;
     if (event.type === "order.replaced") {
       if (event.order.threadId !== env.threadId || event.order.orderId !== env.orderId || event.previousOrderId === env.orderId) {
         throw new RpcError("bad_request", "replacement must name the previous and new Orders on one Thread");
       }
       const prior = this.metas.get(env.threadId) ?? this.store.getThread(env.threadId);
       const file = prior?.file ?? this.store.threadFile(env.threadId, event.order.createdAt);
-      const offset = this.store.journalSize(file);
-      const bytes = this.appendEvent(file, env);
-      replacementAppend = { offset, bytes };
+      // Round 85: the cursor is the Thread's seq, not a byte offset. The journal is an export now, so
+      // its length is not a stable position; the event sequence is.
+      const seqBefore = this.store.lastSeq(env.threadId);
+      this.appendEvent(file, env);
+      replacementAppend = { seqBefore, seqAfter: this.store.lastSeq(env.threadId) };
       const previous = this.tracking.get(event.previousOrderId);
       if (previous) this.finishTracking(previous, "cancelled");
     }
@@ -6370,19 +6377,22 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (meta) {
       // Heartbeats renew leases and remain visible live. Recovery only needs durable acks.
       if (disposition === "persist") {
-        const bytesBefore = replacementAppend?.offset ?? this.store.journalSize(meta.file);
-        let bytesWritten: number;
+        const seqBefore = replacementAppend?.seqBefore ?? this.store.lastSeq(env.threadId);
         try {
-          bytesWritten = replacementAppend?.bytes ?? this.appendEvent(meta.file, env);
+          if (!replacementAppend) this.appendEvent(meta.file, env);
           if (witness) witness.state = "appended";
         } catch (error) {
-          if (witness) witness.state = this.store.confirmAssignmentAppend(meta.file, bytesBefore, env);
+          // The transaction is the commit point: a throw can arrive after it committed (a later step
+          // in the same call failed), and the authority is the only thing that can tell. If the event
+          // is there the assignment must not be dispatched a second time; if it is not, nothing was
+          // written and the retry is safe.
+          if (witness && this.store.findEventById(meta.file, env.eventId)) witness.state = "appended";
           throw error;
         }
         kind = "appended";
         if (rememberAfterAppend) this.rememberEvent(env.eventId);
         try {
-          const projected = projectFollowupEvent(this.store, meta, env, bytesBefore, bytesWritten, (agentId) => this.registry.get(agentId)?.address);
+          const projected = projectFollowupEvent(this.store, meta, env, seqBefore, this.store.lastSeq(env.threadId), (agentId) => this.registry.get(agentId)?.address);
           if (projected) {
             meta = projected;
             this.metas.set(meta.threadId, meta);
@@ -8181,7 +8191,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       root: this.config.root,
       router: this.config.router,
       retention: this.config.retention,
-      store: this.config.store,
+      // Round 85: the storage authority is no longer a choice; JSONL is an export.
+
       attachments: this.config.attachments,
       discovery: this.config.discovery,
       // Report the CA fingerprint actually in force, so a fingerprint enrolled automatically at
@@ -8836,7 +8847,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     let head: ThreadEnvelope | undefined;
     if (!onPage) {
       try {
-        head = this.store.readEventsFromOffset(meta.file, 0, 256 * 1024, 4).events
+        head = this.store.readEventsFromSeq(this.store.threadIdOf(meta.file)!, 0)
           .find((e) => e.event.type === "order.created" && e.event.order.turn === 1);
       } catch { /* no journal (legacy or deleted): the summary stands in */ }
     }

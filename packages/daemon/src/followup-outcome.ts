@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { existsSync } from "node:fs";
 import { orderReplyView, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import type { Store } from "./store.ts";
 
@@ -48,15 +49,16 @@ export function applyFollowupEvent(state: FollowupProjectionState, env: ThreadEn
   return state;
 }
 
-export function projectFollowupEvent(store: Store, meta: ThreadMeta, env: ThreadEnvelope, bytesBefore: number, bytesWritten: number, addressOf?: (agentId: string) => string | undefined): ThreadMeta | undefined {
+export function projectFollowupEvent(store: Store, meta: ThreadMeta, env: ThreadEnvelope, seqBefore: number, seqAfter: number, addressOf?: (agentId: string) => string | undefined): ThreadMeta | undefined {
   const progress = store.getFollowupProgress<FollowupProjectionState>(meta.threadId);
-  if ((progress && progress.offset !== bytesBefore) || (!progress && bytesBefore !== 0)) return undefined;
+  // Round 85: progress is a Thread sequence number, not a byte offset — the journal is an export now.
+  if ((progress && progress.offset !== seqBefore) || (!progress && seqBefore !== 0)) return undefined;
   let state = progress?.state ?? emptyFollowupProjection();
   state = applyFollowupEvent(state, env, addressOf);
   const { followupOutcome: _stale, ...withoutStaleOutcome } = meta;
   const outcome = outcomeFor(state, meta, true);
   const projected = outcome ? { ...withoutStaleOutcome, followupOutcome: outcome } : withoutStaleOutcome;
-  const nextProgress = { offset: bytesBefore + bytesWritten, complete: true, state };
+  const nextProgress = { offset: seqAfter, complete: true, state };
   if (isDeepStrictEqual(meta.followupOutcome, outcome)) store.saveFollowupProgress(meta.threadId, nextProgress);
   else store.saveFollowupProjection(projected, nextProgress);
   return isDeepStrictEqual(meta.followupOutcome, outcome) ? undefined : projected;
@@ -74,14 +76,18 @@ export function recoverFollowupBatch(store: Store, options: { limit: number; aft
     let state = (progress?.state as FollowupProjectionState | undefined) ?? emptyFollowupProjection();
     let offset = progress?.offset ?? 0;
     try {
-      const page = store.readEventsFromOffset(listed.file, offset, options.maxBytesPerThread ?? 64 * 1024, options.maxEventsPerThread ?? 500);
-      if (offset > page.fileSize) {
-        offset = 0;
-        state = emptyFollowupProjection();
+      // Round 85: a Thread with neither an authority row nor a file cannot be projected; report it the
+      // way a missing journal always was, rather than silently "processing" it as empty.
+      if (!store.hasEvents(listed.threadId) && !existsSync(listed.file)) {
+        unavailable.push(listed.threadId);
+        continue;
       }
-      for (const env of page.events) state = applyFollowupEvent(state, env, options.addressOf);
-      offset = page.offset;
-      const complete = offset >= page.fileSize;
+      // A bounded page per pass: a Thread with a long tail is caught up over several sweeps rather
+      // than in one unbounded read.
+      const page = store.readEventsFromSeq(listed.threadId, offset, options.maxEventsPerThread ?? 500);
+      for (const env of page) state = applyFollowupEvent(state, env, options.addressOf);
+      offset = page.length ? store.seqOf(listed.threadId, page[page.length - 1]!.eventId) ?? offset : offset;
+      const complete = store.lastSeq(listed.threadId) <= offset;
       const latest = store.getThread(listed.threadId) ?? listed;
       const { followupOutcome: _stale, ...withoutStaleOutcome } = latest;
       const outcome = outcomeFor(state, latest, complete);
@@ -90,7 +96,7 @@ export function recoverFollowupBatch(store: Store, options: { limit: number; aft
       if (!isDeepStrictEqual(latest.followupOutcome, outcome)) {
         store.saveFollowupProjection(projected, nextProgress);
         updated.push(projected);
-      } else if (page.events.length || !progress || offset !== progress.offset || complete !== progress.complete) {
+      } else if (page.length || !progress || offset !== progress.offset || complete !== progress.complete) {
         store.saveFollowupProgress(latest.threadId, nextProgress);
       }
       processed++;
