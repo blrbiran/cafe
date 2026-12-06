@@ -182,3 +182,14 @@
 全部用独占临时 Home；不碰 live Home、不跑真实模型、不迁移数据、不发布、不改生产 schema 或开关。`SIGKILL` 只证明进程边界，不证明设备断电。本片即使全绿，**C 整体仍未过门**：Root 写前下游义务与上游确认分离、子→Root、离线直连、明文代际都还在后面。真实创建/续单接线继续以 C、D 同时过门为前提。
 
 台账建议：#319 保持开放，记「Root→子 TLS 单条 assignment 的接收端持久进度、丢失 ACK 与两端重启」这一格的实证与其精确边界；#321、#323 无新关闭证据。
+
+## 9. 独立审查后的实施门（先于任何接线）
+
+第二轮独立审查（对本文当前版本）裁定以下各点必须在 plan 中逐条落实，否则不实现：
+
+1. **单一写路径与 EOF 策略（P0）**：`writeRecordedEvent` 现走同步 `appendEvent`（其 assignment 冲突扫描在 B 之外）。预留后直接再调旧路径会二次追加；整体替换又丢冲突检查。实施必须在同一持久边界共享冲突与资格检查、只追加一次准备字节，并把 B 的判定与字节范围喂回既有投影/发布。`confirmAssignmentAppend` 留在旧路径。准备→预留→追加→结算全程持 Home 租约与 Thread 写者栅栏。**B 要求见证帧处 EOF**：同 Thread 后续合法事件（receipt、close）会让 complete 帧在重放时判 unknown。未决预留保留精确 EOF 检查；结算后改用有界的、容忍后缀的安装范围核验。加一个「合法后续帧」的重放对照。
+2. **恢复先于旧启动动作设栅栏（P0）**：`repairInterruptedCancellations` 与 `recover()` 的宽容读会把缺 LF 的完整 JSON 尾行装进 tracking，`armAck`/`deliverStrict` 可能在重放前终结授权。持久义务必须在修复、入站与恢复之前装载并裁决；受保护投递（含首发）走同一 outbox 路径；传输错误与 Agent ACK 失败分开；重投只在 owner 恢复完成且链路已认证、registry 已同步后。重开精确私有 Order 并按见证 reference 核 hash。kv 需要补有界列出/删除操作。
+3. **journal 先、入队后（P0）**：入队必须在 `recordRelayProof` 之后（两帧已 LF 完整在本机 journal）；`findLastEvent` 接受无 LF 的可解析尾行，遇此尾行必须 deferred，防旧追加补封后重复。`notifyLocal` 内第二次 `putRecipientAssignment` 用旧形状 deep-compare 会与新 JSON 字段冲突——统一一条规范入队路径，保留 `receivedAt`，交接消费该行。待交接、收据、claim、执行四事实分立。
+4. **协商与精确应答（P1）**：`assignment-relay-v1` 只承诺旧 `{accepted, assignmentId}`。缺 `applied` 当未确认保护了删除，但旧 strict 接收端仍会执行正文——preflight 必须显式返回 durable-ACK 支持并在每次连接重验；新接收语义只对本片已认证 Root uplink 开放。`deferred` 不带 `applied`。**已关闭重投**：精确既有持久应用＋匹配关闭 → 返回原 ACK 不交接（或单独的已认证终态退役结果），不得 `stale_order` 卡死槽位。
+5. **进程用例可行性（P1）**：需要新的 fork 型 daemon 夹具与显式屏障（预留后、complete 追加后推进/发送前、收件箱提交后 ACK 前）。「预留后未写即杀 Root」与「正重启」分臂——unwritten 规则禁止前者沿原预留续写。交接前恢复用例须按住子的 `orderDeliver`、验证 Agent 队列为空、并抑制发送端重投但保留 `assignment/status`，否则重复 RPC 掩盖恢复扫描失效。receipt-agent 夹具需扩展为分别观察 claim 与执行。
+6. **持久数据代际（P1）**：每次启动生成的 epoch 会破坏恢复；`homeId` 是路径摘要，原地重建 Home 不变。本片若沿用则明说是「夹具路径绑定」，或改为每数据 Home 初始化一次的持久代际（独立于 TLS hostId）。收件行 `generation` 字段指谁的数据store须写明；冻结的 relay 请求不带发送端代际。
