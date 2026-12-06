@@ -198,6 +198,39 @@ describe.each(implementations)("OrderFacts behaviour ($name)", ({ make }) => {
     });
   });
 
+  describe("deliveryEvidence", () => {
+    it("requires every supplied field and reports the legacy no-assignment case", () => {
+      const { file, facts, close } = setup([
+        delivered("o1", "worker", { assignmentId: undefined }),
+        delivered("o1", "worker", { assignmentId: "a1", protectedIdentity: true }, at + 5),
+      ]);
+      try {
+        // The newest delivery for the order/agent/host wins regardless of assignment.
+        expect(facts.deliveryEvidence(file, { orderId: "o1", threadId, host, agentId: "worker" })?.event)
+          .toMatchObject({ assignmentId: "a1" });
+        // A filter on the exact assignment still finds it.
+        expect(facts.deliveryEvidence(file, { orderId: "o1", assignmentId: "a1" })?.event)
+          .toMatchObject({ assignmentId: "a1" });
+        // A filter that only the older, assignment-less delivery satisfies finds nothing newer.
+        expect(facts.deliveryEvidence(file, { orderId: "o1", assignmentId: "missing" })).toBeUndefined();
+        // requireAssignmentId never returns the legacy delivery.
+        expect(facts.deliveryEvidence(file, { orderId: "o1", requireAssignmentId: true })?.event)
+          .toMatchObject({ assignmentId: "a1" });
+        // A wrong host or source host matches nothing.
+        expect(facts.deliveryEvidence(file, { orderId: "o1", host: "elsewhere" })).toBeUndefined();
+        expect(facts.deliveryEvidence(file, { orderId: "o1", eventHostId: "h2" })).toBeUndefined();
+      } finally { close(); }
+    });
+
+    it("returns a legacy delivery with no assignment when nothing else is required", () => {
+      const { file, facts, close } = setup([delivered("o1", "worker", { assignmentId: undefined })]);
+      try {
+        expect(facts.deliveryEvidence(file, { orderId: "o1", agentId: "worker" })?.event).toMatchObject({ agentId: "worker" });
+        expect(facts.deliveryEvidence(file, { orderId: "o1", requireAssignmentId: true })).toBeUndefined();
+      } finally { close(); }
+    });
+  });
+
   describe("clarificationAnswer", () => {
     it("finds the newest clarification answer in the Thread and honours a host filter", () => {
       const { file, facts, close } = setup([

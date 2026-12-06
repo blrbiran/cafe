@@ -6234,9 +6234,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // An earlier build published reports without an assignment ID. Recover their authority
       // from the original delivery instead of relying on whether the Agent is still registered.
       const delivery = event.type === "order.reported" && meta && env.eventHostId &&
-        this.store.findLastEvent(meta.file, (entry) => entry.orderId === env.orderId &&
-          entry.threadId === env.threadId && entry.host === env.host && entry.eventHostId === env.eventHostId &&
-          entry.event.type === "order.delivered" && entry.event.agentId === event.agentId && !!entry.event.assignmentId);
+        this.facts.deliveryEvidence(meta.file, {
+          orderId: env.orderId, threadId: env.threadId, host: env.host, eventHostId: env.eventHostId,
+          agentId: event.agentId, requireAssignmentId: true,
+        });
       if (!delivery || delivery.event.type !== "order.delivered" || !delivery.event.assignmentId) {
         throw new RpcError("bad_identity", "Agent event requires a recorded assignment from its Host");
       }
@@ -6252,10 +6253,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (env.actor?.kind !== "agent" || env.actor.principalId !== event.agentId) {
       throw new RpcError("bad_assignment", "event actor does not match the assigned Agent");
     }
-    const delivered = this.store.findLastEvent(meta.file, (entry) =>
-      entry.orderId === env.orderId && entry.threadId === env.threadId && entry.host === env.host &&
-      entry.eventHostId === env.eventHostId && entry.event.type === "order.delivered" &&
-      entry.event.assignmentId === assignmentId && entry.event.agentId === event.agentId);
+    const delivered = this.facts.deliveryEvidence(meta.file, {
+      orderId: env.orderId, threadId: env.threadId, host: env.host, eventHostId: env.eventHostId,
+      assignmentId, agentId: event.agentId,
+    });
     if (!delivered) return { kind: "delivery", id: assignmentId };
   }
 

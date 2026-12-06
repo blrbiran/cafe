@@ -28,6 +28,13 @@ export interface OrderFacts {
   /** The last `order.delivered` for (Order, agent, host), optionally protected-identity only. */
   delivery(file: string, orderId: string, agentId: string, host: string, protectedIdentity?: boolean): ThreadEnvelope | undefined;
   /**
+   * The last delivery matching **every** supplied field — the inbound-evidence check, which is
+   * stricter than "was delivered": it also pins the Thread, the emitting host, the authenticated
+   * source Host and the exact assignment. A projection for this query needs those columns; until it
+   * has them it must answer from the journal.
+   */
+  deliveryEvidence(file: string, filter: DeliveryEvidenceFilter): ThreadEnvelope | undefined;
+  /**
    * The newest clarified answer creation in this Thread. `host` narrows it only where the caller's
    * original predicate did (recovery narrows to this Host; the reply guard does not).
    */
@@ -42,6 +49,19 @@ export interface OrderFacts {
   overridden(file: string, orderId: string, agentId: string): ThreadEnvelope | undefined;
   /** The parent-side close recorded for a child Thread (`subthread.closed.childThreadId`). */
   childClosed(file: string, childThreadId: string): ThreadEnvelope | undefined;
+}
+
+/** Every field is optional except the Order; a supplied field must match exactly. */
+export interface DeliveryEvidenceFilter {
+  orderId: string;
+  threadId?: string;
+  host?: string;
+  eventHostId?: string;
+  agentId?: string;
+  assignmentId?: string;
+  /** Require the delivery to carry a nonempty assignmentId (legacy deliveries may omit it). */
+  requireAssignmentId?: boolean;
+  protectedIdentity?: boolean;
 }
 
 const creates = (orderId: string) => (env: ThreadEnvelope): boolean =>
@@ -95,6 +115,17 @@ export class ScanOrderFacts implements OrderFacts {
     return this.store.findLastEvent(file, (env) => env.orderId === orderId && env.host === host &&
       env.event.type === "order.delivered" && env.event.agentId === agentId &&
       (!protectedIdentity || env.event.protectedIdentity === true));
+  }
+
+  deliveryEvidence(file: string, filter: DeliveryEvidenceFilter): ThreadEnvelope | undefined {
+    return this.store.findLastEvent(file, (env) => env.orderId === filter.orderId && env.event.type === "order.delivered" &&
+      (filter.threadId === undefined || env.threadId === filter.threadId) &&
+      (filter.host === undefined || env.host === filter.host) &&
+      (filter.eventHostId === undefined || env.eventHostId === filter.eventHostId) &&
+      (filter.agentId === undefined || env.event.agentId === filter.agentId) &&
+      (filter.assignmentId === undefined || env.event.assignmentId === filter.assignmentId) &&
+      (!filter.requireAssignmentId || !!env.event.assignmentId) &&
+      (!filter.protectedIdentity || env.event.protectedIdentity === true));
   }
 
   clarificationAnswer(file: string, host?: string): ThreadEnvelope | undefined {
