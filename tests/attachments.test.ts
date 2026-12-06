@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { runCafe } from "./cli-runner.ts";
 
 const cleanup: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -13,14 +14,7 @@ afterEach(async () => {
 const BIN = resolve(import.meta.dirname, "../packages/cli/bin/cafe.js");
 
 function cli(home: string, addr: string, ...args: string[]): Promise<{ status: number | null; stdout: string; stderr: string }> {
-  return new Promise((resolvePromise) => {
-    const p = spawn(process.execPath, [BIN, ...args], { env: { ...process.env, HOME: home, CAFE_HOME: home, CAFE_DAEMON: addr, CAFE_TOKEN: "t0k" } });
-    let stdout = "";
-    let stderr = "";
-    p.stdout.on("data", (d) => (stdout += d));
-    p.stderr.on("data", (d) => (stderr += d));
-    p.on("close", (status) => resolvePromise({ status, stdout, stderr }));
-  });
+  return runCafe(args, { home, addr });
 }
 
 async function upload(addr: string, name: string, body: string, mime = "text/plain") {

@@ -249,6 +249,21 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 80 — #319 v2 总纲与第一刀（本地分支）
+
+- **Resume here.** 分支 `round-80-architecture-master-plan`，本地 `main` 已合入 Round 79 的 Web review follow-up。先看 [总纲 v2](../superpowers/specs/2026-12-06-cafe-architecture-master-plan-design.md) 与 [实施计划](../superpowers/plans/2026-12-06-cafe-architecture-master-plan.md)。路线 A、JSONL 权威、K0–K4 不变；C/D 门禁与 #321/#323 状态不变。
+- **S1 有界 journal 索引。** 新增 `packages/daemon/src/journal-index.ts`：按 `dev:ino:size:mtime:ctime` 失效的偏移索引，`Store.getOrderAssignment`/`readOrderEvents` 只读匹配行，append 冲突检查复用。文件过大、签名变化、并发写、畸形/标量行、原地改写都回退原扫描；索引不持久化。新增 `readLines`/`readBytes` 计数。
+- **S2 共享 SSE 有界 writer。** 新增 `packages/daemon/src/sse-writer.ts`；两条 UI 流共用。实时帧按字节/帧数限界，溢出写 `event: gap`（`slow_consumer`）并结束；重放逐帧 `await drain`，健康大页不被误判为慢消费者；`endAfterDrain` 5 s 强制结束。CLI/MCP/tail/Connector 跳过命名帧。
+- **S3 测试夹具。** `tests/cli-runner.ts` 统一 attachments/codex-tui/connector 的 CLI 启动；`daemon-writer-lease` 保留其 daemon 启动器。`sse-slow-reader-baseline` 改为现行有界行为。
+- **评审。** 独立子代理评审了设计、计划与实现；C1/C2/C3（健康重放误判、消费者不认识 gap、索引不够 fail-closed）与 I1–I6 已修，I7（SSE 生命周期去重）未完成并如实记录。
+- **验证。** 最终默认套件 **281 文件、1,724 通过、2 默认跳过**（含新增的 journal-index / store-journal-index / sse-writer / sse-backpressure / sse-envelopes 测试）；根类型检查、Web 构建、离线路由 67/67 通过。`perf-query-recovery.ts` 9 热样本：10,000 事件 assignment 命中中位 ~0.042 ms、缺失 ~0.0035 ms（100 事件 ~0.048/~0.0046 ms），对比 Round 79 基线命中 21.26 ms；这是暖索引点查，不是冷读、p99 或全系统提速；200 父项扇出中位 ~172 ms。
+- **未完成。** S4 无用导出分类、S5 authority 证据纯函数抽取、SSE cleanup/ping 去重；代码净减不是本轮结论。
+- **Ledger recommendations (external ledger not read or edited):**
+  - #319 → keep open. Record the v2 master plan, bounded journal index with fallback/read counters, replay-aware bounded SSE writer, named-frame consumption, and the independent review. Production capacity/p99, C/D real wiring, and the remaining W1–W6 slices stay open.
+  - #321 → keep open. No real create/follow-up/replacement or terminal-write witness this round.
+  - #323 → keep open. The three route gaps and the TLS lost-ACK negative control remain; no general reconnect/re-delivery acceptance.
+  - #325, #327–#330 → no new closure evidence; retest after their replacement paths are ready.
+
 ### Round 79 follow-up — browser review controls (local branch)
 
 - The final browser review arrived after the first integration. The follow-up is on `round-79-web-review-followup`. It preserves initialize refusal guidance across HTTP snapshots and resumes backoff, sorts the bounded Live list by display time separately from the transport cursor, and distinguishes the replay tail from newer live frames. Deterministic timer tests independently exercise cursor takeover and replay timing. A prior connection with no applied cursor still cannot establish the extent of missed history; no server watermark or byte backpressure was added.

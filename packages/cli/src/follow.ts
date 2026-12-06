@@ -1,5 +1,5 @@
 import { orderReplyView, type AgentRecord, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
-import { CafeSseDecoder } from "@cafe/protocol/sse";
+import { CafeSseDecoder, sseEnvelopes } from "@cafe/protocol/sse";
 
 /**
  * Everything `follow()` touches outside its own logic. The CLI passes the real implementations;
@@ -292,9 +292,7 @@ async function followStream(
       break;
     }
     if (step.r.done) break;
-    for (const { data } of decoder.push(step.r.value)) {
-      if (data === undefined) continue;
-      const env = JSON.parse(data) as ThreadEnvelope;
+    for (const env of sseEnvelopes<ThreadEnvelope>(decoder.push(step.r.value))) {
       // Earlier turns are replayed; only report on the Order being followed.
       if (opts.orderId && env.orderId !== opts.orderId) continue;
       const result = orderReplyView(env.event);

@@ -1,4 +1,4 @@
-interface CafeSseFrame {
+export interface CafeSseFrame {
   event?: string;
   id?: string;
   data?: string;
@@ -28,5 +28,16 @@ export class CafeSseDecoder {
     } finally {
       if (start) this.buf = this.buf.slice(start);
     }
+  }
+}
+
+/**
+ * Yield the JSON envelopes of an SSE frame stream. Named frames (`event: gap`, future control
+ * notices) are not Thread envelopes; a consumer that needs the name can inspect frames itself.
+ */
+export function* sseEnvelopes<T>(frames: Iterable<CafeSseFrame>): IterableIterator<T> {
+  for (const { data, event } of frames) {
+    if (event !== undefined || data === undefined) continue;
+    yield JSON.parse(data) as T;
   }
 }
