@@ -9,6 +9,7 @@ import { ulid } from "ulid";
 import WebSocket from "ws";
 import { isAssignedOrigin, isRecordedOwner, matchesAcceptedReply } from "./domain/assignment-evidence.ts";
 import { projectOrderResult } from "./domain/order-result.ts";
+import type { OrderFacts } from "./order-facts.ts";
 import type { JournalIndexStats } from "./journal-index.ts";
 import { hasPendingTarget, isPendingTarget, settledStatus } from "./domain/settlement.ts";
 import { applyThreadState, isContentActivity } from "./domain/thread-state.ts";
@@ -368,6 +369,8 @@ export function digestPreview(text: string): string {
 export class Daemon extends EventEmitter<DaemonEvents> {
   readonly config: CafeConfig;
   readonly store: Store;
+  /** Named journal facts (#319 route B); one seam for the reads that are "last matching line". */
+  readonly facts: OrderFacts;
   private operatorKeyDigest: string;
   readonly registry = new Registry();
   readonly isRoot: boolean;
@@ -605,6 +608,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.hostAliases = [...opts.config.aliases];
     this.hostLegacyAliases = [...(opts.config.legacyAliases ?? [])];
     this.store = new Store(opts.home);
+    this.facts = this.store.orderFacts;
     try {
       this.operatorKeyDigest = loadOperatorDigest(opts.home, this.store, opts.log ?? ((m) => console.error(`[cafe] ${m}`)));
       this.testTeamRosterAckFeature = opts.testTeamRosterAckFeature === true;
@@ -1597,8 +1601,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       if (!this.closingEvent(p.threadId, p.orderId)) throw new RpcError("order_open", "reply to the open Order instead");
       const meta = this.metas.get(order.threadId) ?? this.store.getThread(order.threadId)!;
-      const duplicate = this.store.findLastEvent(meta.file, (env) => env.orderId === order.orderId &&
-        env.event.type === "order.reported" && env.event.agentId === agentId && env.event.text === p.text);
+      const duplicate = this.facts.reportExists(meta.file, order.orderId, agentId, p.text);
       const report: ThreadEnvelope = duplicate ?? {
         eventId: ulid(), threadId: order.threadId, orderId: order.orderId, host: this.host, at: Date.now(),
         ...(this.tlsContext?.network ? { eventHostId: this.hostId } : {}),
@@ -4216,7 +4219,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     const decision = this.clarificationAnswerRoute(meta.from);
     // JSONL is the acceptance record. The metadata write can lag a journal append at a crash.
-    const committed = this.store.findLastEvent(meta.file, ({ event }) => event.type === "order.created" && !!event.order.clarificationRecipient);
+    const committed = this.facts.clarificationAnswer(meta.file);
     if (committed?.event.type === "order.created" || meta.turns > 1) {
       const answer = committed?.event.type === "order.created" ? committed.event.order : undefined;
       if (answer?.body === text) {
@@ -4311,7 +4314,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       throw new RpcError("requester_offline", "the member who asked is offline; the recorded answer can be retried when that member returns");
     }
     const decision = this.clarificationAnswerRoute(requester);
-    const creation = this.store.findLastEvent(meta.file, (env) => env.orderId === answer.orderId && env.event.type === "order.created");
+    const creation = this.facts.creation(meta.file, answer.orderId);
     if (!creation) throw new RpcError("not_found", "the recorded clarification answer cannot be read");
     const previous = this.tracking.get(answer.orderId);
     if (previous) this.finishTracking(previous, "failed");
@@ -4440,7 +4443,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!parentThreadId) return undefined;
     const meta = this.metas.get(parentThreadId) ?? this.store.getThread(parentThreadId);
     if (!meta) return undefined;
-    const found = this.store.findLastEvent(meta.file, (env) => (env.event.type === "order.created" || env.event.type === "order.replaced") && env.orderId === orderId);
+    const found = this.facts.creation(meta.file, orderId);
     return found?.event.type === "order.created" || found?.event.type === "order.replaced" ? found.event.order : undefined;
   }
 
@@ -4800,8 +4803,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const lineage: NonNullable<OrderAssignmentDelivery["predecessors"]> = [];
     let orderId = previousOrderId;
     while (lineage.length < 64) {
-      const previous = this.store.findLastEvent(meta.file, (env) => env.orderId === orderId &&
-        (env.event.type === "order.created" || env.event.type === "order.replaced"));
+      const previous = this.facts.creation(meta.file, orderId);
       if (!previous) break;
       const { event } = previous;
       if (event.type !== "order.created" && event.type !== "order.replaced") break;
@@ -8594,7 +8596,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** An answer Order is journaled for this clarification (the durable acceptance record). */
   private answeredClarification(meta: ThreadMeta): boolean {
-    return !!this.store.findLastEvent(meta.file, ({ event }) => event.type === "order.created" && !!event.order.clarificationRecipient);
+    return !!this.facts.clarificationAnswer(meta.file);
   }
 
   /** List views need the latest outcome, not the whole reply text. */
