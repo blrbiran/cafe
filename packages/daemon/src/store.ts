@@ -963,6 +963,30 @@ export class Store {
     this.db.exec("DROP TABLE IF EXISTS events");
   }
 
+  /**
+   * Round 84 T5: import a strictly-parsed journal into the `events` authority in one transaction and
+   * switch the thread's reads to it. The caller has already validated every line; a torn or duplicate
+   * id never reaches here. `appended_bytes` is the file size so a later tail is reconcilable.
+   */
+  importThreadEvents(threadId: string, file: string, events: ThreadEnvelope[]): void {
+    let size = 0;
+    try { size = statSync(file).size; } catch { size = 0; }
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const insert = this.db.prepare("INSERT OR IGNORE INTO events(event_id, thread_id, order_id, seq, at, host, event_host_id, json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+      let seq = this.lastSeq(threadId);
+      for (const env of events) insert.run(env.eventId, threadId, env.orderId, ++seq, env.at, env.host, env.eventHostId ?? null, JSON.stringify(env));
+      let signature = "";
+      try { signature = fileSignature(statSync(file)); } catch { signature = ""; }
+      this.db.prepare("INSERT INTO thread_journal(thread_id, file, signature, appended_bytes, updated_at, authority, complete) VALUES (?, ?, ?, ?, ?, 'sqlite', 1) ON CONFLICT(thread_id) DO UPDATE SET file=excluded.file, signature=excluded.signature, appended_bytes=excluded.appended_bytes, updated_at=excluded.updated_at, authority='sqlite', complete=1")
+        .run(threadId, file, signature, size, Date.now());
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   /** Fault-only witness at the append boundary already measured by the legacy writer. */
   confirmAssignmentAppend(file: string, at: number, env: ThreadEnvelope): "unwritten" | "appended" | "unknown" {
     try {

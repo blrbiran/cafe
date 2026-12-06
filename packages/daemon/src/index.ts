@@ -386,6 +386,18 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
     stopAdvert?.();
   };
   daemon.recover();
+  // Round 84 (#319 P2): when the operator has switched to the sqlite authority, import any Thread
+  // still on jsonl before serving. The import is strict and resumable; a Thread that cannot be
+  // imported cleanly stays on jsonl and is reported, so a crash-torn journal never blocks startup.
+  if (config.store.authority === "sqlite") {
+    try {
+      const { migrateAllThreads } = await import("./events-migration.ts");
+      const r = migrateAllThreads(daemon.store, { log });
+      if (r.migrated || r.failed.length) log(`events migration: ${r.migrated} imported, ${r.skipped} already sqlite, ${r.failed.length} left on jsonl`);
+    } catch (err) {
+      log(`events migration failed: ${(err as Error).message}`);
+    }
+  }
   daemon.finishOrderRecovery();
   daemon.backfillSearchIndex();
   daemon.backfillThreadParticipants();
