@@ -29,7 +29,7 @@ export interface JournalIndexStats {
   /** Journal lines and bytes actually read through the index since process start. */
   readLines: number;
   readBytes: number;
-  /** Bytes obtained from the file descriptor, including read-ahead and line-boundary checks. */
+  /** Indexed read-back I/O, including read-ahead and line-boundary checks; not build or scan I/O. */
   readIoBytes: number;
 }
 

@@ -1,7 +1,7 @@
 import { appendFileSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
 
@@ -147,6 +147,23 @@ describe("Store journal index integration", () => {
     expect(after.readLines - before.readLines).toBe(1);
     expect(after.readIoBytes - before.readIoBytes).toBeLessThanOrEqual(64 * 1024);
     expect(after.rebuilds).toBe(before.rebuilds);
+  });
+
+  it("does not treat a stale index miss as proof after an external append", () => {
+    const first = replied("first");
+    const next = replied("next");
+    writeFileSync(file, jsonl([first]));
+    expect(indexed.findEventById(file, first.eventId)).toEqual(first);
+    const cache = indexed["journalIndex"]!;
+    const get = cache.get.bind(cache);
+    const probe = vi.spyOn(cache, "get").mockImplementationOnce((path) => {
+      const cached = get(path);
+      appendFileSync(file, jsonl([next]));
+      return cached;
+    });
+    try {
+      expect(indexed.findEventById(file, next.eventId)).toEqual(next);
+    } finally { probe.mockRestore(); }
   });
 
   it("preserves newest duplicate, malformed-scalar fallback and no-LF tail behavior", () => {

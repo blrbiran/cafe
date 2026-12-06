@@ -1211,8 +1211,12 @@ export class Store {
     const entry = this.journalIndex?.get(file);
     if (entry?.eventIdsReliable) {
       const offset = entry.byEventId.get(eventId);
-      if (offset === undefined) return undefined;
-      if (offset >= 0) {
+      if (offset === undefined) {
+        // A negative result also needs a current snapshot: appends can land after get()'s stat.
+        try {
+          if (fileSignature(statSync(file)) === entry.signature) return undefined;
+        } catch { /* let the compatibility scan handle the filesystem result */ }
+      } else if (offset >= 0) {
         const found = this.readEnvelopesAt(file, [offset], entry.signature)?.[0];
         if (found?.eventId === eventId) return found;
       }
