@@ -243,6 +243,20 @@ Round 77 合并树的初始规模约 4.15 万行产品 TS/TSX、3.44 万行测�
 - **评审**：三处硬伤已修——第二写者（`journal-witness`）、尺寸判据、C/D 事务过度声明；读点计数由 106 更正为 53、形状由 22 更正为 18。**前置门**：C/D 把 `order.created` 接入 witness 写路径前，必须先把折叠并入，否则投影静默过期。
 - **保留**：`journal-index`、`confirmAssignmentAppend`、`pending_events`、`noLock` 到 P2；S6–S9 未做。
 
+### Round 85 实施结果：单一权威（v4 Phase 1）
+
+- [v4 总纲与评审记录](../superpowers/specs/2026-12-07-cafe-architecture-master-plan-v4-design.md)、[实施计划](../superpowers/plans/2026-12-07-cafe-single-authority.md)。用户 2026-12-07 拍板方向 A（单权威 + 单内核），并明确 **JSONL 最终定位为导出、允许滞后**。
+- **论点换轨。** v2/v3 九轮的增量都是"把臂做快"，v4 的论点是"删臂"。同一条事实原有四个所有者（JSONL 扫描、`journal-index`、`order_facts` 投影、`events` 表）+ 每读点回退扫描；Phase 1 合成一个。
+- **写路径。** `appendEvent` 的 `BEGIN IMMEDIATE` 事务是提交点（冲突检查 + 事件行 + `event_assignments` 子表 + 导出水位），提交后把 `seq > export_seq` 的行走 `appendFileSync` 追加到 JSONL。导出失败只记日志、不抛错、不推进水位。`reconcileEventsTail`、降级回 `jsonl`、`store.authority` 开关随之删除。
+- **读路径。** 全部 SQL；`scanBackward`、`JournalIndex`、`rebuildOrderProjection`、`readEventsFromOffset`/`readAtOffsets`/`journalSize` 删除。`readEventsSince` 保留"最后一条 `at < since` 之后的后缀"语义（写成 `at >= since` 会在时钟偏移下丢事件）。Order 读全部补 `thread_id` 作用域。
+- **`final_answer` 列。** `orderReplyView(...)?.final === true` 的索引化形态（`order.final-accepted` 恒真、`order.replied` 排除 `auditOnly`/`awaitingOwner`、`order.overridden` 看 `final`）。没有它，`LIMIT 64` 之类的有界走查会丢掉更早的 final。
+- **按需导入。** `ensureImported` 每次访问比对文件签名，变了就分页导入（每访问 2 MiB 整行边界），只在已导入前缀哈希未变时续读；外部追加、恢复备份、断尾都是"又一次导入"。没有迁移窗口，`scripts/migrate-events.ts` 降为运维预热工具。
+- **保留 staging。** `pending_events`/`replayAssignmentEvents` 承接跨 Host 因果乱序，本地事务替代不了；退役条件是 Phase 2 游标复制。
+- **控制臂。** `tests/journal-answers.test.ts` + `tests/fixtures/journal-answers.json`：从改前实现录制 8 个对抗性 journal（plain、replacement、`at:0`、50 心跳、畸形行、断尾、多 close、歧义 assignment）的全部读答案。它抓到过两处真实错误：分页的心跳默认值写反、`readEventsSince` 的边界。
+- **实测减量。** 产品 43,493 → 42,625（−868）；测试 37,059 → 35,767 / 294 → 289 文件（−1,292）；`store.ts` 2,503 → 2,226；`daemon.ts` 8,997 → 9,008。**比初稿估值小 3 倍**：初稿把"后续 Phase 可能删的"算进了本轮。
+- **验证。** 290 文件 / 1,784 通过 / 2 跳过；`typecheck` 干净；`routing:eval` 67/67；Web 构建通过；`authority-drill.ts` 11/11（提交、导出、外部追加、删文件后仍可读、prune 不留水位）。
+- **生产。** 用户事先同意后重启本机 Root；切换前备份到 `~/.cafe-backup-2026-12-07/`。健康页按需导入、零冲突、零滞后；真实历史单读出完整内容。新代码没有"回退到 jsonl 权威"的开关。
+
 ### Round 84 实施结果：P2 事件权威（SQLite）+ 有界启动
 
 - [设计](../superpowers/specs/2026-12-07-cafe-p2-authority-design.md)（含一轮独立评审的 3 CRITICAL / 6 IMPORTANT 修订记录）、[计划](../superpowers/plans/2026-12-07-cafe-p2-authority.md)、[隔离演练](../superpowers/plans/2026-12-07-p2-drill.md)。用户 2026-12-07 拍板：**单租户产品化、预留多租户接缝；先冲 P2 权威切换**。

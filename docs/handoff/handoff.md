@@ -252,6 +252,27 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 85 — #319 Phase 1：单一权威（SQLite 读模型，JSONL 导出）
+
+- **Resume here.** 先看[v4 总纲与评审记录](../superpowers/specs/2026-12-07-cafe-architecture-master-plan-v4-design.md)与[实施计划](../superpowers/plans/2026-12-07-cafe-single-authority.md)。接手时分别现查本地 `main`、远端 `main` 与运行进程；不要按文档抄 HEAD 或部署状态（写这份 handoff 的提交本身就会改 HEAD）。
+- **用户拍板（2026-12-07）。** 方向 A：单权威 + 单内核；**JSONL 最终定位为导出，允许滞后**；"值得就做"的 worker 化列入 Phase 5 带门；本轮 spec → 独立评审 → plan → 全量实现，产出 local merge 到 `main` 并 push（本轮授权已用）。
+- **核心决定。** 四个"因为日志不是查询库"而存在的补偿结构全部删除，而不是优化：反向扫描、`journal-index` 内存索引、`order_facts` 派生投影、字节偏移读取。`events` 一表即读模型。
+- **写路径。** `appendEvent` 一个 `BEGIN IMMEDIATE` 事务是提交点（冲突检查 + 事件行 + 分配子表 + 导出水位），提交后把 `seq > export_seq` 的行按序追加到 JSONL。导出失败只记日志与计数、不抛错、不推进水位——审计文件下次续写，不会缺行。
+- **列。** `event-columns.ts` 是唯一映射：`type/agent_id/assignment_id/previous_order_id/target_agent_id/child_thread_id/from_host/clarification_recipient/source/text_hash/needs_human/final/**final_answer**/audit_only/awaiting_owner/protected/status`。`final_answer` 是 `orderReplyView(...)?.final === true` 的索引化形态，不是单一字段的复制。`event_assignments` 子表保存 replacement 携带的多值 assignment。
+- **读路径。** 全部 SQL。`readEventsSince` 是"最后一条 `at < since` 之后的后缀"（**不是 `at >= since`**）；`readEventsPage` 的 `hiddenHeartbeats` 只算页与停止点之间；Order 读一律带 `thread_id`。
+- **导入。** 没有迁移窗口，也没有 `store.authority` 开关。`ensureImported` 每次访问比对文件签名，变了就分页导入（每访问 2 MiB 整行边界），仅在已导入前缀哈希未变时续读。未导入 Thread 的第一次读是 `O(文件)`，这是历史数据的一次性代价；稳态启动只付 `stat`。**这条与 R84/spec 初稿的"启动全量导入"不同，是评审后改的。**
+- **没有 creation 的 Thread。** 创建行不可解析时，读会返回一个永远关不掉的孤儿单。`Store.threadHealth` 与 `metrics.eventAuthority.quarantined` 报出来；**尚未做到拒绝服务**（见下）。
+- **保留 `pending_events` / `replayAssignmentEvents`。** 评审证明它们承接的是**跨 Host 因果乱序**（routed 早于 created、reply 早于 delivered），不是"行未写"，本地事务替代不了。退役条件写在 Phase 2（游标复制）的硬门里。
+- **验证。** 290 文件 / 1,784 通过 / 2 跳过（合并树 289 文件 / 1,783 通过，多出的一个是删除的临时文件）；`typecheck` 干净；`routing:eval` 67/67；Web 构建通过；`node scripts/authority-drill.ts` 11/11。**新增控制臂** `tests/journal-answers.test.ts`：从改前实现录制 8 个对抗性 journal 的全部读答案，实现换代后必须原样通过，不得改 fixture 迁就。
+- **实测减量。** 产品 43,493 → **42,625**（−868）；测试 37,059 → **35,767**（−1,292，5 个文件）；`store.ts` 2,503 → 2,226；`daemon.ts` 8,997 → 9,008。比 v4 初稿的估值小得多——初稿把"以后可能删的"算进了本轮。真实减量在 Phase 3/4，不在存储层。
+- **生产 home。** 已按用户事先同意重启：切换前备份到 `~/.cafe-backup-2026-12-07/`（`cafe.db` + `sessions.tar.gz`）。重启后 `/api/health` 正常，`eventAuthority` 显示按需导入（读过的 Thread 才导入：12→14）、`exportLagSeq 0`、`importSkipped 0`、`importConflicts 0`、`quarantined 0`；`cafe threads` 与 `cafe thread <id>` 对真实历史单读出完整内容。**注意：新代码不再有"回退到 jsonl 权威"的开关**，回退只能靠快照。
+- **下一轮入口（按顺序）。** ① 乱序 relay 的正向重放：`tls-bootstrap`、`host-assignment-relay`、`followup-recovery` 三处场景，在删除 `pending_events` 前必须改造成游标复制的正向用例。② Phase 2 游标复制（`(origin_host, origin_seq)` + 每 Host 每 `(thread, origin)` 游标），做完才能退役 staging 与 C/D 的 push 三态。③ 坏行是 `order.created` 的 Thread：把 `threadHealth` 从"报告"升级为"拒绝当权威服务 + 隔离标记"。④ 两个 Store 句柄 / Connector CLI 并发：`busy_timeout` 已有 5 s，超时后的重试语义未测。⑤ `readMatchingEvents` 仍可被任意谓词调用；`history()` 已传类型收窄，其余调用点待核。
+- **Ledger recommendations（外部台账未读未改）:**
+  - #319 → keep open. 记录 Phase 1 单权威落地、删四臂、冻结答案表、按需导入、减量实测。无全仓减半、无生产 p99、无跨 Host 复测。
+  - #321 → keep open. SQLite 已是唯一权威，但没有真实断电演练、没有跨 Host 同级性能、没有回退脚本。
+  - #323 → keep open. 启动首次读仍是 `O(文件)`（分页）；通用断线重投未验收。
+  - #325、#327–#330 → 无新结案证据；`daemon.ts` 方法数未降，Phase 3 才动。
+
 ### Round 84 — #319 P2：SQLite 事件权威与有界启动
 
 - **Resume here.** 先看[P2 设计](../superpowers/specs/2026-12-07-cafe-p2-authority-design.md)（含 2026-12-07 独立评审的 3 CRITICAL / 6 IMPORTANT 修订记录）、[计划](../superpowers/plans/2026-12-07-cafe-p2-authority.md)、[隔离演练记录](../superpowers/plans/2026-12-07-p2-drill.md)，以及[路线图 Round 84 进展](../specs/2026-12-04-cafe-architecture-roadmap.md#round-84-实施结果p2-事件权威sqlite-有界启动)。接手时分别现查本地 `main`、远端 `main` 与运行进程；不要按文档抄 HEAD 或部署状态。

@@ -254,6 +254,17 @@ SELECT COUNT(*) FROM events WHERE thread_id=? AND type='order.heartbeat'
 
 ---
 
+## Execution record (2026-12-07)
+
+- Tasks 0–5 delivered; Task 6's on-demand import replaced the planned startup migration (the reviewer
+  showed a full-history first touch contradicted the performance table, so the import is paged and
+  resumes only behind an unchanged prefix hash).
+- Task 7 delivered as `scripts/authority-drill.ts` (11 checks) plus `metrics.eventAuthority`.
+- The reviewer's three criticals and five importants are fixed with tests; see the spec's §9.
+- Still open, recorded in the handoff: out-of-order relay replay before `pending_events` retires,
+  cursor replication (Phase 2), quarantining rather than merely reporting a creation-less Thread,
+  concurrent-Store timeout semantics, and remaining `readMatchingEvents` call sites.
+
 ## Integration
 
 - [ ] Merge `round-85-single-authority` into `main` with `--no-ff` if the branch approach is used, or commit directly if the session works on `main`. This session was authorized to push once at the end.
