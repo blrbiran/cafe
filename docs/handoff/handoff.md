@@ -43,6 +43,8 @@ npm workspaces, TypeScript run directly by Node ≥ 22.18 (type stripping, no bu
 | `packages/daemon/src/router.ts` | `RulesRouter`, `LlmRouter` (weak hints, 10 s timeout, single-candidate short circuit, concurrency gate, `confidence`/`whyNot`/`fanout` observability), `piComplete()` (reuses one ResourceLoader, aborts on timeout), `listRouterModels()` |
 | `packages/daemon/src/routing-stats.ts` | Pure aggregate over recent `ThreadMeta`: unicast/multicast/broadcast counts, average fan-out, first-reply and close latency; `formatRoutingStats()` for `cafe stats` |
 | `packages/daemon/src/discovery.ts` | mDNS advertise (Root) / discover (`multicast-dns`) |
+| `packages/daemon/src/order-facts.ts` | Round 83: the named journal-fact queries the daemon asks (`OrderFacts`), with a scan implementation and a projection-backed one that reads at recorded byte offsets. |
+| `packages/daemon/src/order-projection.ts` | Round 83: the pure fold from one journal event to the derived `order_facts` / `order_deliveries` rows. Shared by the live append path and `rebuildOrderProjection`. |
 | `packages/daemon/src/store.ts` | SQLite: thread metadata, registry cache (upsert instead of delete+insert), `agent_events` (+ `identity`, `tokens`), `agent_sessions`, **`artifacts` (blob metadata; blob paths are derived)**, `kv`. `readEventsTail` / `openThreads` for long Threads and recovery. Thread contents are JSONL under `~/.cafe/sessions/<date>/` (ADR-0003) |
 | `packages/daemon/src/tls/` | v4-6 TLS: `certs.ts` (forge CA + RSA leaf, SANs, fingerprint), `trust.ts` (TOFU/pin policy, `readTlsConfig`), `store.ts` (`CAFE_HOME/tls/` paths, `ensureCa/Leaf`, `readLeaf/writeLeaf`), `bootstrap.ts` (`bootstrapCa`, `fetchRootCa`, `fetchLeafFromRoot`, `trustCaForClient`) |
 | `packages/daemon/src/summary.ts` | Faithful list titles: word/sentence-boundary truncation with `…` |
@@ -248,6 +250,26 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 ## 5. Waiting on the user (start the next session here)
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
+
+### Round 83 — #319 路线 B：存储换轨第一刀（具名事实 + 派生投影）
+
+- **Resume here.** 先看[总纲 v3 设计](../superpowers/specs/2026-12-06-cafe-architecture-master-plan-v3-design.md)（含 §9 独立评审记录）、[实施计划与执行记录](../superpowers/plans/2026-12-06-cafe-store-track-round83.md)，以及[路线图 Round 83 进展](../specs/2026-12-04-cafe-architecture-roadmap.md#round-83-实施结果路线-b-存储换轨第一刀)。接手时分别现查本地 `main`、远端 `main` 与运行进程；不要按文档抄 HEAD 或部署状态。
+- **用户拍板的路线。** 2026-12-06 选定**路线 B（存储换轨优先）**，并预授权"在合适的时机切换权威"。本轮只做 P0（JSONL 仍是权威，投影为派生读模型），**没有做权威切换**。
+- **为什么换路线。** 六轮 v2 后实测：产品 TS/TSX 41,570→42,384，测试 34,856→36,488 行，`daemon.ts` 9,218→9,002。增量都是"让扫描变便宜"，没有减少。本轮新测到决定性证据：journal 索引有 8 MiB 上限，**100,000 事件（21 MB）时索引整块失效，精确点查 103 ms**。
+- **S1–S2 具名事实。** 新增 `packages/daemon/src/order-facts.ts`：`OrderFacts` 端口把 `daemon.ts` 全部 **18 处 `findLastEvent`** 收敛为 9 个具名查询（creation / replacementOf / finalReply / resultMarkers / close / delivery / deliveryEvidence / clarificationAnswer / clarificationQuestion / reportExists / overridden / childClosed）。`grep -c "this.store.findLastEvent" daemon.ts` 现为 0。扫描实现与投影实现跑**同一张行为表**（`tests/order-facts.test.ts`，44 例）。
+- **修掉的既有偏差。** operator report 去重谓词从来不检查 `agentId`；端口初稿要求了它，会静默收窄匹配——现改为可选。入站证据检查同时过滤六个字段，另立 `deliveryEvidence(filter)` 而不是硬塞进更窄的 `delivery()`。
+- **S3 派生投影。** 四张派生表（`order_facts`、`order_deliveries`、`thread_journal`、`subthread_closed`）在 `appendEvent` 成功后于**同一同步调用**内折叠；折叠是纯函数，与 `rebuildOrderProjection` 共用，所以"投影等于重放"由构造保证。每行记录**字节偏移**，读路径按偏移读一行并校验 `eventId`。
+- **失败语义：fail-closed，不是 fail-fast。** 折叠出错只丢该 Thread 的投影行、append 照常成功（journal 是权威）。失效判据是 `dev:ino:size:mtime:ctime` 签名，不是尺寸，所以同尺寸替换、原地改写、截断后重写都能识别。prune 在同一事务里删投影行；文件缺失时重建**删除**而不是复活行。
+- **实测（Node 24.22.3 / macOS arm64，9 热样本，局部读臂，不是端到端 p99）。** 事实位于长日志头部的精确读：扫描 2.20 / 21.9 / 195.9 ms（1k/10k/100k 事件）→ 投影 0.23 / 0.25 / 0.25 ms（9.5× / 88× / **768×**），投影对历史大小持平。写入侧 assignment 冲突检查从整文件读改为唯一键：生产路径 0.62 / 0.50 / 0.27 ms，不再随历史增长。
+- **独立评审（重要）。** 规格评审抓到三处硬伤并已修：①"唯一写入口"不成立（`journal-witness.appendWitnessedFrame` 是第二写者，C/D 计划让它接管 `order.created`）；②只用 size 的失效判据看不见同尺寸替换；③"事务会塌缩 C/D"是过度声明（事务能替代 B、D 与 C 的顺序，不能替代 C 的跨进程投递）。评审还纠正了读点计数（**53 处**，不是 106）与形状表（**18**，不是 22）。**已验证** `appendWitnessedFrame` 目前在生产包无调用方；**在 C/D 把它接入生产前，必须先把折叠并入该写路径**，否则投影会静默过期。
+- **刻意保留。** `journal-index.ts`、`confirmAssignmentAppend`、`pending_events`、`noLock` 都**不删**：R4 的工作量断言依赖索引计数器，witness 路径尚未并入投影。S6（有界启动补齐）、S7（退场）、S8（C/D 收敛）、S9（隔离 SQLite 演练）留给下一轮，各有独立计划。
+- **重启后仍有效。** 投影存在 SQLite 里并带字节游标，重开 Store 直接作答、无需重建、无 stale（`tests/order-projection.test.ts` 钉住）。
+- **验证。** 全量 290 文件 / 1,825 通过 / 2 默认跳过；typecheck、离线路由 67/67、Web 构建、离线打包冒烟全通过。本机 Root 已重启，`cafe doctor` 无失败（1 条既有 Pi 入口警告），teamlab 4/4 在线、0 open。
+- **Ledger recommendations（外部台账未读未改）:**
+  - #319 → keep open. 记录路线 B、具名事实端口、派生投影与实测读数；S6–S9 未做，无全仓减半结论。
+  - #321 → keep open. P0 投影不是 SQLite 权威；真实创建/续单的持久提交链未做。
+  - #323 → keep open. 启动恢复仍走原路径（S6 未做）。
+  - #325、#327–#330 → 无新结案证据；#325 拆包在 B 落地后再评估。
 
 ### Round 82 — #319 精确结果查询与单一历史取证
 

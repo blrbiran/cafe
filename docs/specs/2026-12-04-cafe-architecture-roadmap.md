@@ -233,6 +233,16 @@ Round 77 合并树的初始规模约 4.15 万行产品 TS/TSX、3.44 万行测�
 - 高扇出（Node 22.23.4/macOS arm64，9 热样本，合成夹具）：exact 负对照不变——换并列排序仍把 `awaiting_report` 变 `done`（`parent-00000` 被丢）；截断候选旧读/排序索引/增量边界中位 ~734/~229/~2.55 ms。增量臂只覆盖当前 Thread 截断状态，完整、历史、Root 合并、重建与写放大仍未验收，因此**不接产品**。
 - 测试减量：计划中拟删的 `store-journal-index.test.ts` 重复断言经核对并非重复（查找前/查找后各一条，后者守「不能建索引的查找不留空条目」），保留并记录。本轮无 schema、协议、TLS、授权或权威变化；C/D 门禁不变。
 
+### Round 83 实施结果：路线 B 存储换轨第一刀
+
+- **路线切换（用户 2026-12-06 拍板）**：v2 跑六轮后规模反而增长（产品 41,570→42,384 行，测试 34,856→36,488 行），因为增量都是"让扫描变便宜"。改为**存储换轨优先**：先把"日志当查询库"这件事解决，再谈拆包。总纲 [v3](../superpowers/specs/2026-12-06-cafe-architecture-master-plan-v3-design.md)、[计划](../superpowers/plans/2026-12-06-cafe-store-track-round83.md)。JSONL 权威、协议、授权、关闭选择不变；本轮仅是 P0。
+- **决定性证据**：journal 索引的 8 MiB 上限意味着 100,000 事件（21 MB）的 Thread 精确点查 **103 ms**（扫描回退），索引整块失效。这不是理论风险。
+- **S1/S2 具名事实端口**：`OrderFacts` 覆盖 `daemon.ts` 全部 18 处 `findLastEvent`（53 处 journal 读中的这一形状），收敛为 creation / replacementOf / finalReply / resultMarkers / close / delivery / deliveryEvidence / clarificationAnswer / clarificationQuestion / reportExists / overridden / childClosed。扫描与投影两个实现跑同一张 44 例行为表。发现并修正一处既有偏差（operator report 去重不检查 agentId）。
+- **S3 派生投影**：四张派生表在 `appendEvent` 后同步折叠，纯函数与重建共用；每行带字节偏移。失效判据为 `dev:ino:size:mtime:ctime` 签名（不是 size）。折叠失败不改写 append 结果，只丢该 Thread 的投影行。prune 同事务删行；缺文件的重建删除而非复活。重开 Store 直接作答，无需重建。
+- **实测（局部读臂，不是 p99）**：早期事实精确读 1k/10k/100k 事件为扫描 2.20/21.9/195.9 ms vs 投影 0.23/0.25/0.25 ms（768× 于 100k，且投影持平）。写入侧 assignment 冲突检查改唯一键，生产路径 0.62/0.50/0.27 ms。
+- **评审**：三处硬伤已修——第二写者（`journal-witness`）、尺寸判据、C/D 事务过度声明；读点计数由 106 更正为 53、形状由 22 更正为 18。**前置门**：C/D 把 `order.created` 接入 witness 写路径前，必须先把折叠并入，否则投影静默过期。
+- **保留**：`journal-index`、`confirmAssignmentAppend`、`pending_events`、`noLock` 到 P2；S6–S9 未做。
+
 ## 证据边界
 
 代码检查确认上述扫描和基准 ID 复用；本机临时 home 的小样本测到了 1.6 MB Thread 的 assignment 约 4.6 ms/次、最近 12 条约 0.4 ms（不同夹具）。它们不是冷盘、p99 或生产容量指标。Round 65 故障注入只证明合成 WAL 事务的进程中断边界。真正旧数据迁移、跨 Host 同级基准、断电及新权威端到端性能仍待验证。
