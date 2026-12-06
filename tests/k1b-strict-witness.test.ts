@@ -260,9 +260,9 @@ it.each([
   ["reserved", { state: "unwritten", ...ids }, false],
   ["partial", { state: "unresolved" }, true],
   ["complete", { state: "committed", ...ids }, true],
-  // K1b D review P0-1: the real entry appends order.routed right after order.created. Today the
-  // suffix-only witness cannot judge that state — this arm documents the gap (expected unresolved).
-  ["complete-suffix", { state: "unresolved" }, true],
+  // K1b D review P0-1: state settled committed before order.routed; later suffix does not hide
+  // the exact committed IDs. The lookup trusts the settled row after structural validation.
+  ["complete-suffix", { state: "committed", ...ids }, true],
   ["responded", { state: "responded", response }, true],
   ["responded-wrong-id", { state: "unresolved" }, true],
 ])("looks up the original witnessed request without writing after SIGKILL (%s)", async (step, expected, hasJournal) => {
@@ -294,7 +294,12 @@ it.each([
   const lookup = (change: Record<string, unknown> = {}) => runChild(dir, "lookup", {
     ...input, request: { ...input.request, kind: "order" }, now: recordedAt, ...change,
   });
-  expect(await lookup()).toEqual({ outcome: expected, readBytes: expect.any(Number) });
+  const answer = await lookup();
+  expect(answer).toEqual({ outcome: expected, readBytes: expect.any(Number) });
+  if (step === "complete" || step === "complete-suffix" || step === "responded" || step === "responded-wrong-id") {
+    // Settled rows are adjudicated from structurally validated IDs without a journal read.
+    expect((answer as { readBytes: number }).readBytes).toBe(0);
+  }
   if (step === "complete") {
     const missed = { outcome: { state: "unresolved" }, readBytes: 0 };
     expect(await lookup({ kind: "human" })).toEqual(missed);
@@ -305,7 +310,7 @@ it.each([
     expect(await lookup({ request: { body: "问🌱", attachments: [second, first] } })).toEqual({ outcome: { state: "conflict" }, readBytes: 0 });
     expect(await lookup({ request: { body: "问🌱", attachments: [{ ...first, id: "changed-attachment" }, second] } }))
       .toEqual({ outcome: { state: "conflict" }, readBytes: 0 });
-    expect(await lookup()).toEqual({ outcome: expected, readBytes: journalBefore!.length });
+    expect(await lookup()).toEqual({ outcome: expected, readBytes: 0 });
   }
   expect((await readFile(reservation)).equals(dbBefore)).toBe(true);
   if (journalBefore) expect((await readFile(file)).equals(journalBefore)).toBe(true);

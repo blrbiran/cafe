@@ -21,7 +21,7 @@ function fingerprint(request: unknown): string {
 }
 
 async function lookup(query: Scope & { now: number }) {
-  const row = db.prepare(`SELECT evidence, fingerprint, expires_at, response
+  const row = db.prepare(`SELECT evidence, fingerprint, expires_at, response, state
     FROM reservation WHERE principal_kind = ? AND principal_id = ? AND request_key = ?`)
     .get(query.kind, query.principalId, query.key);
   const unresolved = { state: "unresolved" };
@@ -29,16 +29,29 @@ async function lookup(query: Scope & { now: number }) {
   if (fingerprint(query.request) !== row.fingerprint) return { outcome: { state: "conflict" }, readBytes: 0 };
 
   const evidence = JSON.parse(String(row.evidence));
+  const { threadId, orderId, eventId } = evidence;
+  // Settled committed/responded rows were advanced synchronously at the append boundary, before
+  // any later frame could append a suffix. Trust the structurally valid IDs without re-reading
+  // the journal: suffixes would only make the EOF-based witness report unknown (K1b D P0-1).
+  if (row.state === "committed") {
+    if (typeof threadId !== "string" || typeof orderId !== "string" || typeof eventId !== "string") {
+      return { outcome: unresolved, readBytes: 0 };
+    }
+    return { outcome: { state: "committed", threadId, orderId, eventId }, readBytes: 0 };
+  }
+  if (row.state === "responded" && row.response !== null) {
+    const response = JSON.parse(String(row.response)) as SavedResponse;
+    if (response.threadId !== threadId || response.orderId !== orderId || !RoutingDecision.safeParse(response.decision).success) {
+      return { outcome: unresolved, readBytes: 0 };
+    }
+    return { outcome: { state: "responded", response }, readBytes: 0 };
+  }
+  // Still reserved: inspect the journal (only this state reads bytes). A complete frame means
+  // the process died between append and settle; a suffix on a reserved row is unknown by design.
   const { state, readBytes } = await inspectJournalWitness(file, evidence);
   if (state === "unknown") return { outcome: unresolved, readBytes };
-  const { threadId, orderId, eventId } = evidence;
   if (state === "unwritten") return { outcome: { state, threadId, orderId, eventId }, readBytes };
-  if (row.response === null) return { outcome: { state: "committed", threadId, orderId, eventId }, readBytes };
-  const response = JSON.parse(String(row.response)) as SavedResponse;
-  if (response.threadId !== threadId || response.orderId !== orderId || !RoutingDecision.safeParse(response.decision).success) {
-    return { outcome: unresolved, readBytes };
-  }
-  return { outcome: { state: "responded", response }, readBytes };
+  return { outcome: { state: "committed", threadId, orderId, eventId }, readBytes };
 }
 
 let value: string | Awaited<ReturnType<typeof lookup>>;
@@ -60,7 +73,8 @@ try {
     const ready = await prepareCreationWitness(file, request, stagedName);
     if (!ready) throw new Error("could not prepare the empty reservation");
     db.exec(`CREATE TABLE reservation(id INTEGER PRIMARY KEY, evidence TEXT NOT NULL, principal_kind TEXT,
-      principal_id TEXT, request_key TEXT, fingerprint TEXT, expires_at INTEGER, response TEXT)`);
+      principal_id TEXT, request_key TEXT, fingerprint TEXT, expires_at INTEGER, response TEXT,
+      state TEXT NOT NULL DEFAULT 'reserved')`);
     db.prepare(`INSERT INTO reservation(id, evidence, principal_kind, principal_id, request_key, fingerprint, expires_at)
       VALUES (1, ?, ?, ?, ?, ?, ?)`).run(JSON.stringify(ready.witness), scope?.kind ?? null,
       scope?.principalId ?? null, scope?.key ?? null, scope ? fingerprint(scope.request) : null, scope?.expiresAt ?? null);
@@ -71,6 +85,9 @@ try {
     } else if (step === "complete" || step === "complete-suffix" || step === "responded" || step === "responded-wrong-id") {
       const result = await appendWitnessedFrame(file, ready.witness, ready.frame);
       if (result.state !== "complete") throw new Error(`unexpected append result: ${result.state}`);
+      // K1b D review P0-1: settle committed synchronously at the append boundary, before any
+      // later frame can append a suffix the witnessed range no longer covers.
+      db.prepare("UPDATE reservation SET state = 'committed' WHERE id = 1").run();
       if (step === "complete-suffix") {
         // The real entry appends order.routed milliseconds after order.created: a later frame is
         // a suffix the witnessed range no longer covers (K1b D review P0-1).
@@ -79,7 +96,7 @@ try {
       if (step !== "complete" && step !== "complete-suffix") {
         if (!scope) throw new Error("no request scope for response");
         const response = step === "responded" ? scope.response : { ...scope.response, orderId: "another-order" };
-        db.prepare("UPDATE reservation SET response = ? WHERE id = 1").run(JSON.stringify(response));
+        db.prepare("UPDATE reservation SET response = ?, state = 'responded' WHERE id = 1").run(JSON.stringify(response));
       }
     } else if (step !== "reserved") {
       throw new Error(`unknown fixture step: ${step}`);
