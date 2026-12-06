@@ -249,6 +249,25 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 82 — #319 精确结果查询与单一历史取证
+
+- **Resume here.** 先看[本轮设计](../superpowers/specs/2026-12-06-cafe-exact-query-round82-design.md)、[实施计划](../superpowers/plans/2026-12-06-cafe-exact-query-round82.md)（含执行记录与 Ruling）和[总纲进展](../specs/2026-12-04-cafe-architecture-roadmap.md#round-82-实施结果精确结果查询与单一历史取证)。接手时分别核对本地 `main`、GitHub 实际 `main` 与运行进程，不按文档猜 HEAD 或已部署状态。分支 `round-82-exact-query` 保留。
+- **搬迁的边界。** 精确 Order 的结果组装移入 `packages/daemon/src/domain/order-result.ts`，HTTP / Agent / Observer 三入口共享同一视图；授权（asker-only / Observer 名册）、源文件绑定、`catchUpReports` 与 journal I/O 仍留在 `Daemon` 适配器。`order/resume-results` 的 21 条特例未并入。
+- **钉住的等价行为。** reply 地址只取实时 registry（不回落历史地址）；decline 用 registry 再历史地址、只在授权时构造，`started` 仅在 `unavailable` 且为布尔时保留；`finalReplyAt` 取最后追加的 final（`at: 0` 有效），窗口无 final 时回退 `meta.finalReplyAt` 并继续参与 `taskStatus`；替换旧轮读回 `cancelled`。catch-up 后二次定位两分支各有真实入口测试：返回 `undefined` 沿用旧 meta，返回不同文件在任何 journal 读前停止。
+- **取证收敛。** `Store.readOrderResultMarkers(file, orderId)` 一趟反向扫描同时给出「是否有 report」与「最后 final 的 `at`」，`taskOrderMeta` 不再各扫一次。等价性对着同一 journal 快照声明：旧路径两次打开可各自看见不同文件长度，合并后只观察一次。确定性断言：一次历史读取 `readOrderResultMarkers` 1 次、`findLastEvent` 0 次。仍不是 O(1)：单个标记缺失时仍扫到文件头。
+- **可观测性。** `/api/health.metrics.journalIndex` 暴露索引文件数、命中/未命中、重建、实际读行/读字节；不冒充 fallback I/O 或 heap。无人值守时可据此判断精确读是否退化为扫描。
+- **高扇出（未接产品）。** 合成夹具重跑（Node 22.23.4/macOS arm64，9 热样本）：exact 负对照不变——换并列排序仍把 `awaiting_report` 变 `done`；截断候选旧读/排序索引/增量边界中位 ~734/~229/~2.55 ms。增量臂只覆盖当前 Thread 截断状态；完整、历史、Root 合并、重建与写放大未验收，因此未接产品。
+- **减量。** 计划中拟删的 `store-journal-index.test.ts` 断言经核对并非重复（查找前/查找后各一条，后者守「不能建索引的查找不留空条目」），保留并记录。本轮没有净减代码的目标，新增主要是测试。
+- **评审。** 独立规格评审补了三条按断点（catch-up 两分支、`at: 0` 与 meta 回退、快照等价口径）；独立实现评审无 Critical，两项 Important 均为测试问题（空断言、未 await 的 `waitFor`），已修并做变异验证。`declineAddress` 参数命名、`lastEvent` 零调用的耦合性等 Minor 留档。
+- **已验证。** Node 22.23.4：分支与合并树 typecheck 均干净、全量均为 287 文件、1,766 通过、2 默认跳过；Web 检查与隔离构建通过（既有 >500 kB chunk 警告）；离线路由 67/67；离线打包安装冒烟 19 项 ok（含安装后 Pi/OMP 只读探针，Discord 仅离线安装）。合并树复测与 push 记录见「集成/运行」条。
+- **集成/运行。** `round-82-exact-query` 以 `--no-ff` 合入本地 `main` 并普通推送 `origin/main`（本轮授权已使用；合并提交与远端 ref 一致，接手时以 `git status`/`ls-remote` 现查为准，不写死 HEAD）。分支保留。本轮改动是只读查询与存储取证路径，不含 schema/协议迁移。本机 Root 重启与诊断结果见下条。
+- **运行核对。** 合并后本机 Root 已重启（`cafe daemon stop` → `cafe daemon start`），`cafe doctor` 无失败（旧 Pi 入口警告仍在）；teamlab 4/4 在线、0 open（`cafe team status --dir ~/code/skills/orca/cafe_teamtest/teamlab`）。新健康字段 `journalIndex` 已在 `/api/health.metrics` 可见（重启后为 0 计数）。远端 CI 目录重建授权用例仍待 Linux 侧确认（本轮未动授权规则、未放宽断言）。
+- **Next.** 继续把结果查询之后的编排搬出 `Daemon`：列表/快照投影（先钉 mirror、澄清、前门判定与 Root 合并）、再投递与名册。W1.3 高扇出候选只有在完整/截断/历史/Root 合并/重建/写放大逐项过门后才接产品。C/D 仍按已评审的 §9–§10 做真实两端进程与真实入口裁决，过门前不接真实创建/续单。路线 A、JSONL 权威、K0–K4 不变；下一次 release、权威切换需另行授权。
+- **Ledger recommendations（外部台账未读未改）:**
+  - #319 → keep open. 记录精确结果查询边界、单一历史取证与 `journalIndex` 健康指标；高扇出未上线，无生产容量/p99，无全仓减半结论。
+  - #321 → keep open. 没有新增真实创建/续单/替换、终态见证或权威切换证明。
+  - #323 → keep open. 丢 ACK 负对照仍成立，没有通用断线重投/重启验收。
+  - #325、#327–#330 → 无新结案证据，等对应替代路径就绪再复测。
 ### Round 81 — #319 内核边界第一刀与有界点查
 
 - **Resume here.** 先看[本轮修订设计](../superpowers/specs/2026-12-06-cafe-kernel-extraction-round81-design.md)、[实施记录](../superpowers/plans/2026-12-06-cafe-kernel-extraction-round81.md)和[总纲进展](../specs/2026-12-04-cafe-architecture-roadmap.md#round-81-实施结果领域规则第一刀)。分支 `round-81-kernel-extraction`；接手时分别核对本地、GitHub 实际 `main` 与运行进程，不按文档猜 HEAD 或已部署状态。
