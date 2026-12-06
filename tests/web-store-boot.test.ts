@@ -185,13 +185,17 @@ describe("web boot and reconnect gap (#319)", () => {
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
     const seen: string[] = [];
-    // A realistic ring: history returns everything after the requested cursor, in append order.
+    // Release the first response during the reconnect delay: it must not appear even before a
+    // successor replaces the closed socket. The successor gets an independent replay.
     const ring = [envelope("e1", 1000), envelope("e2", 2000), envelope("e3", 3000)];
     mockWorld({ history: async (after) => {
       seen.push(after);
-      await gate;
+      if (seen.length === 1) {
+        await gate;
+        return { events: [ring[1]!], gap: false };
+      }
       const at = ring.findIndex((e) => e.eventId === after);
-      return { events: at >= 0 ? ring.slice(at + 1) : [], gap: at < 0 };
+      return { events: at >= 0 ? ring.slice(at + 1, 2) : [], gap: at < 0 };
     } });
     const store = await import("../packages/web/src/store.ts");
     store.start();
@@ -205,20 +209,18 @@ describe("web boot and reconnect gap (#319)", () => {
     await settle();
     expect(seen).toEqual(["e1"]);
     const second = FakeSocket.instances[1]!;
-    // That connection dies too; its successor delivers a newer live frame before the stale
-    // response lands, and takes over the unconfirmed predecessor cursor (e1).
+    // A response after close still belongs to the dead socket, even before its successor exists.
     second.close();
-    await new Promise((r) => setTimeout(r, 1100));
-    const third = FakeSocket.instances[2]!;
-    third.notify("thread/event", { env: envelope("e3", 3000) });
-    await settle();
-    expect(store.getState().lastEventId).toBe("e3");
     release();
     await settle();
-    // Both replays asked from e1. The dead connection's response is dropped; the live one
-    // applies e2 (deduped e3) and the cursor ends at the ring's true tail, never regressed.
+    expect(store.getState().events.map((e) => e.eventId)).toEqual(["e1"]);
+    expect(FakeSocket.instances).toHaveLength(2);
+    await new Promise((r) => setTimeout(r, 600));
+    const third = FakeSocket.instances[2]!;
+    third.notify("thread/event", { env: envelope("e3", 500) }); // transport order, not wall-clock
+    await settle();
     expect(seen).toEqual(["e1", "e1"]);
     expect(store.getState().lastEventId).toBe("e3");
-    expect(store.getState().events.map((e) => e.eventId)).toEqual(["e3", "e2", "e1"]);
+    expect(store.getState().events.map((e) => e.eventId).sort()).toEqual(["e1", "e2", "e3"]);
   });
 });

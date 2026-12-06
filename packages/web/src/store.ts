@@ -572,10 +572,11 @@ function connect(): void {
   });
   sock.addEventListener("close", () => {
     if (ws !== sock) return;
+    ws = undefined;
     set({ connected: false });
     httpFallback();
     const delay = Math.min(10_000, 500 * 2 ** retry++);
-    setTimeout(connect, delay);
+    setTimeout(() => { if (ws === undefined) connect(); }, delay);
   });
 }
 
