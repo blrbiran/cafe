@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { TeamSpec, type ThreadMeta } from "@cafe/protocol";
 import { CafeClient } from "@cafe/protocol/client";
+import { Peer } from "@cafe/protocol/peer";
 import { teamResumeStore } from "../packages/pi-extension/src/cafe.ts";
 import { barista, customer, identity, startDaemon, untilClosed } from "./helpers.ts";
 
@@ -106,4 +107,48 @@ it("a roster observer reads its channel's Threads; everyone else gets the same n
   await expect(fake.observerRead(inLab.threadId)).rejects.toThrow(hidden);
   // The asker-only rule of order/result is unchanged for an observer.
   await expect(mon.orderResult(inLab.threadId, inLab.orderId)).rejects.toThrow(/no matching Order this agent asked/);
+});
+
+// Round 82: after a Root catch-up the adapter resolves the Order again. Both branches decide whether
+// the authorized journal may still be read, so neither may silently widen what the caller can see.
+it("binds the exact result to the source found after a catch-up", async () => {
+  const child = await startDaemon("obs-catchup", { mode: "daemon", config: { discovery: false }, bind: "127.0.0.1" });
+  cleanup.push(child.stop);
+  const daemon = child.daemon;
+  const peer = new Peer({ send() {}, close() {} });
+  daemon["uplink"] = peer;
+  daemon["rootFeatures"] = ["team-child-view"];
+  const meta: ThreadMeta = {
+    threadId: "catch-thread", orderId: "catch-order", file: join(child.home, "catch.journal"), createdAt: 1,
+    from: { id: "cli:person", address: `cli@${daemon.host}`, host: daemon.host },
+    kind: "order", status: "done", targets: [], turns: 1, summary: "q", summaryTurn: 1, replies: [], declines: [],
+  };
+  daemon.store.putThread(meta);
+  (daemon as unknown as { metas: Map<string, ThreadMeta> }).metas.set(meta.threadId, meta);
+  const catchUp = vi.spyOn(daemon as unknown as { catchUpReports: (m: ThreadMeta, o: string) => Promise<void> }, "catchUpReports").mockResolvedValue(undefined);
+  const read = vi.spyOn(daemon.store, "readOrderEvents");
+  try {
+    // The second resolution finds nothing: keep the pre-catch-up meta and read it, once.
+    const first = vi.spyOn(daemon as unknown as { taskOrderMeta: (t: string, o: string) => ThreadMeta | undefined }, "taskOrderMeta")
+      .mockReturnValue(meta).mockReturnValueOnce(meta).mockReturnValue(undefined);
+    read.mockClear();
+    await expect(daemon["readOrderResult"](meta.threadId, meta.orderId, meta)).resolves.toBeDefined();
+    expect(catchUp).toHaveBeenCalledOnce();
+    expect(read.mock.calls.filter(([, id]) => id === meta.orderId)).toHaveLength(1);
+    first.mockRestore();
+
+    // The second resolution finds a different source: refuse before reading anything.
+    const other = join(child.home, "other.journal");
+    writeFileSync(other, "", { flag: "wx" });
+    const second = vi.spyOn(daemon as unknown as { taskOrderMeta: (t: string, o: string) => ThreadMeta | undefined }, "taskOrderMeta")
+      .mockReturnValueOnce(meta).mockReturnValue({ ...meta, file: other });
+    read.mockClear();
+    await expect(daemon["readOrderResult"](meta.threadId, meta.orderId, meta)).resolves.toBeUndefined();
+    expect(read.mock.calls.filter(([, id]) => id === meta.orderId)).toEqual([]);
+    second.mockRestore();
+  } finally {
+    catchUp.mockRestore();
+    read.mockRestore();
+    peer.close();
+  }
 });

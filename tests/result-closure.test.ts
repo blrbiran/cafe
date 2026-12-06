@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CafeClient } from "@cafe/protocol/client";
 import type { ThreadMeta } from "@cafe/protocol";
+import { projectTaskStatus } from "@cafe/protocol";
 import { barista, identity, startDaemon, waitFor } from "./helpers.ts";
 
 const cleanup: Array<() => Promise<void> | void> = [];
@@ -60,6 +61,41 @@ it("refuses an exact Agent result whose creation is missing from its journal", a
   } finally {
     missing.mockRestore();
   }
+});
+
+// Round 82: the result window stops at the Order's last creation. A final that sits before a
+// repeated creation is therefore not in `replies`, but the Order's metadata keeps the timestamp and
+// it still decides `taskStatus` — the two facts must not be conflated.
+it("keeps a pre-creation final as metadata evidence, not as a reply", async () => {
+  const d = await startDaemon("exact-prior-final", { mode: "root" });
+  cleanup.push(d.stop);
+  const asker = new CafeClient({ daemon: d.addr });
+  cleanup.push(() => asker.close());
+  await asker.connect(identity("asker"));
+  const worker = await barista(d.addr, identity("worker"), async (h) => { await h.ack(); await h.reply("the answer"); });
+  cleanup.push(() => worker.client.close());
+
+  const order = await asker.ask({ body: "recorded question", to: "worker" });
+  await waitFor(() => d.daemon.closingEvent(order.threadId, order.orderId)?.event.type === "order.closed");
+  const meta = d.daemon.store.getThread(order.threadId)!;
+  const file = meta.file;
+  const priorFinal = d.daemon.store.readOrderEvents(file, order.orderId).find(({ event }) => event.type === "order.replied" && event.final)!;
+  // Move the Order's only creation behind its final, so the window starts after the reply.
+  const created = d.daemon.store.readOrderEvents(file, order.orderId).find(({ event }) => event.type === "order.created")!;
+  d.daemon.store.appendEvent(file, { ...created, eventId: `${created.eventId}-repeated`, at: priorFinal.at + 1 });
+  waitFor(() => d.daemon.store.readOrderEvents(file, order.orderId)[0]?.eventId === `${created.eventId}-repeated`);
+  // The adapter prefers its live meta, so the timestamp evidence must be set there too.
+  const live = { ...meta, finalReplyAt: priorFinal.at };
+  d.daemon.store.putThread(live);
+  (d.daemon as unknown as { metas: Map<string, ThreadMeta> }).metas.set(live.threadId, live);
+
+  // The Agent RPC drops `finalReplyAt`; the HTTP result view is the one that shows it.
+  const response = await fetch(`http://${d.addr}/api/threads/${order.threadId}/result?orderId=${order.orderId}`);
+  expect(response.status).toBe(200);
+  const result = (await response.json()) as { replies: unknown[]; finalReplyAt?: number; taskStatus?: string };
+  expect(result.replies).toEqual([]);
+  expect(result.finalReplyAt).toBe(priorFinal.at);
+  expect(result.taskStatus).toBe(projectTaskStatus(live, []));
 });
 
 /** #197/#236: a human front door that delegated agent work and only wrote a final reply has no way to
