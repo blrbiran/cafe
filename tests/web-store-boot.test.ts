@@ -1,0 +1,224 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
+import { PROTOCOL_VERSION } from "@cafe/protocol/version";
+
+/**
+ * #319 track 2.5 (web half): a healthy start fetches the snapshot once, a WebSocket that never
+ * opens still bootstraps over HTTP, and a reconnect whose cursor fell out of the ring marks the
+ * Live gap instead of silently keeping it. Mock fetch + mock WebSocket, same pattern as
+ * web-store-paging.test.ts.
+ */
+const meta = (id: string, createdAt: number): ThreadMeta =>
+  ({ threadId: id, createdAt, lastActivityAt: createdAt, status: "done", channel: "default", orderId: `o-${id}`, turns: 1, replies: [], declines: [], targets: [], summary: id } as unknown as ThreadMeta);
+
+const snapshot = (threads: ThreadMeta[]) => ({
+  host: "h", isRoot: true, rootOnline: true, router: "rules", registryVersion: 1,
+  agents: [], daemons: [], threads, features: ["channels"],
+});
+
+const envelope = (eventId: string, at: number): ThreadEnvelope =>
+  ({ eventId, threadId: "t1", orderId: "o-t1", host: "h", at, event: { type: "order.heartbeat", agentId: "a" } } as ThreadEnvelope);
+
+class FakeSocket {
+  static instances: FakeSocket[] = [];
+  static autoOpen = true;
+  listeners = new Map<string, Array<(e?: unknown) => void>>();
+  sent: string[] = [];
+  constructor(url: string) {
+    this.url = url;
+    FakeSocket.instances.push(this);
+    if (FakeSocket.autoOpen) queueMicrotask(() => this.emit("open"));
+  }
+  url: string;
+  addEventListener(type: string, fn: (e?: unknown) => void): void {
+    const list = this.listeners.get(type) ?? [];
+    list.push(fn);
+    this.listeners.set(type, list);
+  }
+  send(data: string): void {
+    this.sent.push(data);
+    const frame = JSON.parse(data) as { id: number; method: string };
+    if (frame.method === "initialize") {
+      queueMicrotask(() => this.emit("message", { data: JSON.stringify({ id: frame.id, result: { protocolVersion: PROTOCOL_VERSION } }) }));
+    }
+  }
+  close(): void { this.emit("close"); }
+  emit(type: string, e?: unknown): void {
+    for (const fn of this.listeners.get(type) ?? []) fn(e);
+  }
+  notify(method: string, params: unknown): void {
+    this.emit("message", { data: JSON.stringify({ method, params }) });
+  }
+}
+
+interface FetchPlan {
+  history?: (after: string) => { events: ThreadEnvelope[]; gap: boolean } | Promise<{ events: ThreadEnvelope[]; gap: boolean }>;
+  gateSnapshot?: Promise<void>;
+}
+
+function mockWorld(plan: FetchPlan = {}) {
+  const calls: string[] = [];
+  vi.stubGlobal("WebSocket", FakeSocket);
+  vi.stubGlobal("location", { protocol: "http:", host: "127.0.0.1:1", href: "http://127.0.0.1:1/", hash: "" });
+  vi.stubGlobal("fetch", vi.fn(async (path: string) => {
+    const p = String(path);
+    calls.push(p);
+    let body: unknown = [];
+    if (p.startsWith("/api/snapshot")) {
+      await plan.gateSnapshot;
+      body = snapshot([meta("t1", 1000)]);
+    } else if (p.startsWith("/api/events/history")) {
+      const after = decodeURIComponent(p.split("after=")[1] ?? "");
+      body = plan.history ? await plan.history(after) : { events: [], gap: false };
+    }
+    return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+  }));
+  return calls;
+}
+
+const settle = () => new Promise((r) => setTimeout(r, 30));
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.resetModules();
+  FakeSocket.instances = [];
+  FakeSocket.autoOpen = true;
+});
+
+describe("web boot and reconnect gap (#319)", () => {
+  it("fetches the snapshot exactly once on a healthy start", async () => {
+    const calls = mockWorld();
+    const store = await import("../packages/web/src/store.ts");
+    store.start();
+    await settle();
+    expect(store.getState().loaded).toBe(true);
+    expect(store.getState().connected).toBe(true);
+    expect(calls.filter((p) => p.startsWith("/api/snapshot")).length).toBe(1);
+    expect(calls.filter((p) => p.startsWith("/api/channels")).length).toBe(1);
+    expect(calls.filter((p) => p.startsWith("/api/teams")).length).toBe(1);
+  });
+
+  it("still bootstraps over HTTP when the WebSocket never opens", async () => {
+    FakeSocket.autoOpen = false;
+    const calls = mockWorld();
+    const store = await import("../packages/web/src/store.ts");
+    store.start();
+    // The socket exists but never opens nor closes yet: the bounded HTTP fallback must not wait for it.
+    await new Promise((r) => setTimeout(r, 1550));
+    expect(store.getState().loaded).toBe(true);
+    expect(calls.filter((p) => p.startsWith("/api/snapshot")).length).toBe(1);
+  });
+
+  it("marks the Live gap on a ring miss and keeps the notice across snapshots", async () => {
+    let miss = false;
+    const calls = mockWorld({ history: () => (miss ? { events: [], gap: true } : { events: [], gap: false }) });
+    const store = await import("../packages/web/src/store.ts");
+    store.start();
+    await settle();
+    const sock = FakeSocket.instances[0]!;
+    sock.notify("thread/event", { env: envelope("e1", 2000) });
+    await settle();
+    expect(store.getState().lastEventId).toBe("e1");
+    expect(store.getState().eventsGap).toBeFalsy();
+    // Reconnect: the old socket closes, a new one initializes, and the ring no longer has e1.
+    miss = true;
+    sock.close();
+    await new Promise((r) => setTimeout(r, 650));
+    expect(FakeSocket.instances.length).toBe(2);
+    await settle();
+    expect(store.getState().eventsGap).toBe(true);
+    // A snapshot refresh does not rebuild Live: the notice must survive it.
+    await store.refreshStore();
+    expect(store.getState().eventsGap).toBe(true);
+    // Later live events still arrive while the notice stands.
+    FakeSocket.instances[1]!.notify("thread/event", { env: envelope("e9", 9000) });
+    await settle();
+    expect(store.getState().events.map((e) => e.eventId)).toContain("e9");
+    expect(calls.some((p) => p.startsWith("/api/events/history"))).toBe(true);
+  });
+
+  it("bootstraps over HTTP when initialize is refused and the socket stays open", async () => {
+    const calls = mockWorld();
+    // A daemon answering protocol_mismatch keeps the socket open: no close event ever fires.
+    const store = await import("../packages/web/src/store.ts");
+    const RealSocket = FakeSocket;
+    class RefusingSocket extends RealSocket {
+      override send(data: string): void {
+        const frame = JSON.parse(data) as { id: number; method: string };
+        if (frame.method === "initialize") {
+          queueMicrotask(() => this.emit("message", { data: JSON.stringify({ id: frame.id, error: { code: "protocol_mismatch", message: "upgrade cafe" } }) }));
+          return;
+        }
+        super.send(data);
+      }
+    }
+    vi.stubGlobal("WebSocket", RefusingSocket);
+    store.start();
+    await settle();
+    expect(store.getState().loaded).toBe(true);
+    // applySnapshot clears the transient initialize error once HTTP data lands (existing behavior).
+    expect(calls.filter((p) => p.startsWith("/api/snapshot")).length).toBe(1);
+  });
+
+  it("replays from the previous connection's cursor on reconnect, not on manual refresh", async () => {
+    const seen: string[] = [];
+    mockWorld({ history: (after) => { seen.push(after); return { events: [envelope("e2", 2000)], gap: false }; } });
+    const store = await import("../packages/web/src/store.ts");
+    store.start();
+    await settle();
+    const sock = FakeSocket.instances[0]!;
+    sock.notify("thread/event", { env: envelope("e1", 1000) });
+    await settle();
+    // A manual refresh must NOT replay history.
+    await store.refreshStore();
+    expect(seen).toEqual([]);
+    // Reconnect replays exactly once, from the cursor the old connection last applied.
+    sock.close();
+    await new Promise((r) => setTimeout(r, 650));
+    await settle();
+    expect(seen).toEqual(["e1"]);
+    expect(store.getState().events.map((e) => e.eventId)).toEqual(["e2", "e1"]);
+    expect(store.getState().lastEventId).toBe("e2");
+  });
+
+  it("ignores a dead connection's late history response; the successor resumes the same cursor", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const seen: string[] = [];
+    // A realistic ring: history returns everything after the requested cursor, in append order.
+    const ring = [envelope("e1", 1000), envelope("e2", 2000), envelope("e3", 3000)];
+    mockWorld({ history: async (after) => {
+      seen.push(after);
+      await gate;
+      const at = ring.findIndex((e) => e.eventId === after);
+      return { events: at >= 0 ? ring.slice(at + 1) : [], gap: at < 0 };
+    } });
+    const store = await import("../packages/web/src/store.ts");
+    store.start();
+    await settle();
+    const sock = FakeSocket.instances[0]!;
+    sock.notify("thread/event", { env: envelope("e1", 1000) });
+    await settle();
+    // Reconnect #1 starts a held history request from e1.
+    sock.close();
+    await new Promise((r) => setTimeout(r, 650));
+    await settle();
+    expect(seen).toEqual(["e1"]);
+    const second = FakeSocket.instances[1]!;
+    // That connection dies too; its successor delivers a newer live frame before the stale
+    // response lands, and takes over the unconfirmed predecessor cursor (e1).
+    second.close();
+    await new Promise((r) => setTimeout(r, 1100));
+    const third = FakeSocket.instances[2]!;
+    third.notify("thread/event", { env: envelope("e3", 3000) });
+    await settle();
+    expect(store.getState().lastEventId).toBe("e3");
+    release();
+    await settle();
+    // Both replays asked from e1. The dead connection's response is dropped; the live one
+    // applies e2 (deduped e3) and the cursor ends at the ring's true tail, never regressed.
+    expect(seen).toEqual(["e1", "e1"]);
+    expect(store.getState().lastEventId).toBe("e3");
+    expect(store.getState().events.map((e) => e.eventId)).toEqual(["e3", "e2", "e1"]);
+  });
+});

@@ -46,6 +46,8 @@ export interface State {
   events: ThreadEnvelope[];
   /** The newest event id, used to resume Live after a WebSocket reconnect. */
   lastEventId?: string;
+  /** #319: the reconnect cursor fell out of the daemon's ring; the Live list has a visible hole. */
+  eventsGap?: boolean;
   /** The "Ask" composer on the feed; `to` prefilled by "Ask it". */
   composer?: { to?: string };
   /** Older threads fetched with "Load older" (beyond the snapshot's newest SNAPSHOT_LIMIT). */
@@ -399,12 +401,22 @@ function appendEvents(batch: ThreadEnvelope[]): void {
   }
   set((s) => {
     let live = s.live;
-    for (const env of uniq) live = foldLive(live, env);
-    // Global Live page: newest first, bounded; the same envelopes can be replayed on reconnect.
-    const seen = new Set(s.events.map((e) => e.eventId));
-    const fresh = uniq.filter((e) => !seen.has(e.eventId));
-    const events = [...[...fresh].sort((a, b) => b.at - a.at), ...s.events].slice(0, 300);
+    // The cursor advances in TRANSPORT order (the ring/daemon append order), never by wall-clock:
+    // cross-host timestamps can arrive out of order, and a time-based head would regress it (#319).
     const lastEventId = uniq[uniq.length - 1]!.eventId;
+    const seen = new Set(s.events.map((e) => e.eventId));
+    // A replayed batch may carry events older than what the current turn already folded; folding
+    // an already-seen older event must not erase the newer routing facts.
+    const headAt = s.events[0]?.at;
+    for (const env of uniq) {
+      if (headAt !== undefined && env.at < headAt && seen.has(env.eventId)) continue;
+      live = foldLive(live, env);
+    }
+    // Global Live page: newest first, bounded; the same envelopes can be replayed on reconnect.
+    const fresh = uniq.filter((e) => !seen.has(e.eventId));
+    // A backfill batch can straddle the current head (a live frame flushed first): merge by time
+    // instead of blind prepend so Live rows stay ordered (#319).
+    const events = mergeByAtDesc(fresh, s.events).slice(0, 300);
     const openId = s.detail?.meta.threadId;
     const mine = openId ? uniq.filter((e) => e.threadId === openId) : [];
     if (!s.detail || !mine.length) return { live, events, lastEventId };
@@ -413,6 +425,19 @@ function appendEvents(batch: ThreadEnvelope[]): void {
     if (!add.length) return { live, events, lastEventId };
     return { live, events, lastEventId, detail: { ...s.detail, events: [...s.detail.events, ...add] } };
   });
+}
+
+/** Descending merge of two `at`-sorted arrays; unsorted input is sorted first (batches are small). */
+function mergeByAtDesc(a: ThreadEnvelope[], b: ThreadEnvelope[]): ThreadEnvelope[] {
+  const sorted = [...a].sort((x, y) => y.at - x.at);
+  const out: ThreadEnvelope[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < sorted.length || j < b.length) {
+    if (j >= b.length || (i < sorted.length && sorted[i]!.at >= b[j]!.at)) out.push(sorted[i++]!);
+    else out.push(b[j++]!);
+  }
+  return out;
 }
 
 /** Merge two arrays that are each sorted by `at` without a full sort. */
@@ -488,29 +513,42 @@ async function refresh(): Promise<void> {
     set({ channels: channelProbe.list, teams: teamProbe.list });
     const open = state.detail?.meta.threadId;
     if (open) await openThread(open);
-    await backfillEvents();
   } catch (err) {
     if (seq !== snapshotSeq) return;
     set({ error: (err as Error).message });
   }
 }
 
-/** After a reconnect the WebSocket only resumes from now; fill the gap from the daemon's ring. */
-async function backfillEvents(): Promise<void> {
-  const after = state.lastEventId;
+/**
+ * After a reconnect the WebSocket only resumes from now; fill the gap from the daemon's ring
+ * using the cursor the previous connection last applied. A manual refresh or channel switch
+ * does not replay history (#319): only a successful re-initialize does.
+ */
+async function backfillEvents(sock: WebSocket, after: string | undefined): Promise<void> {
   if (!after) return;
   try {
     const { events, gap } = await api.eventHistory(after);
-    if (gap) return; // too old for the ring; the snapshot already resynced the thread list
+    if (ws !== sock) return; // this connection died mid-replay; its successor owns the cursor
+    if (gap) {
+      // Too old for the ring: the snapshot resyncs the thread list, but the Live list keeps a
+      // hole. Say so instead of silently presenting a partial stream. The notice stays for this
+      // page's lifetime — neither a snapshot nor a later contiguous stretch proves the hole filled.
+      set({ eventsGap: true });
+      return;
+    }
     for (const env of events) appendEvent(env);
   } catch {
-    // Backfill is best-effort; live events keep arriving through the socket.
+    // The ring could not be read: the same detectable hole, not a silent partial stream.
+    if (ws === sock) set({ eventsGap: true });
   }
 }
 
 let ws: WebSocket | undefined;
 let retry = 0;
 let started = false;
+let hadConnection = false;
+/** The predecessor cursor of an in-flight reconnect replay; survives another disconnect. */
+let replayCursor: string | undefined;
 
 function connect(): void {
   const sock = new WebSocket(wsUrl());
@@ -534,26 +572,55 @@ function connect(): void {
     if ("error" in frame) {
       if (frame.error?.code === "unauthorized") authState.markRequired();
       set({ error: frame.error?.message ?? "initialize failed" });
+      // The daemon answers an initialize error WITHOUT closing the socket (e.g. protocol
+      // mismatch), so no close-driven fallback would ever fire: bootstrap over HTTP once (#319).
+      httpFallback();
       return;
     }
     retry = 0;
+    const reconnect = hadConnection;
+    hadConnection = true;
     set({ connected: true });
     void refresh();
+    // Only a RE-connect replays history: the first subscription is covered by the snapshot.
+    // The successor takes over the pending cursor, so a replay interrupted by another disconnect
+    // resumes from the same predecessor instead of stranding the gap.
+    if (reconnect) {
+      const after = replayCursor ?? state.lastEventId;
+      replayCursor = after;
+      void backfillEvents(sock, after).finally(() => {
+        if (ws === sock) replayCursor = undefined;
+      });
+    }
   });
   sock.addEventListener("close", () => {
     if (ws !== sock) return;
     set({ connected: false });
+    httpFallback();
     const delay = Math.min(10_000, 500 * 2 ** retry++);
     setTimeout(connect, delay);
   });
 }
 
-/** Start the live store once: snapshot over HTTP, then deltas over the WebSocket. */
+/** One HTTP bootstrap when the WebSocket path cannot deliver data; never stacks with a live refresh. */
+let bootHttpStarted = false;
+function httpFallback(): void {
+  if (bootHttpStarted || state.loaded || state.connected || snapshotSeq > 0) return;
+  bootHttpStarted = true;
+  void refresh();
+}
+
+/** Start the live store once: subscribe over the WebSocket, then take the snapshot it authorizes. */
 export function start(): void {
   if (started) return;
   started = true;
-  void refresh();
+  // #319: the initialize response already triggers a refresh that covers everything up to the
+  // subscription; a second full bootstrap here doubled the healthy-start requests. If the socket
+  // never establishes (proxy blocks WS, daemon serves HTTP only) or opens but stalls without
+  // answering, a bounded timer falls back to one HTTP bootstrap.
   connect();
+  const fallback = setTimeout(httpFallback, 1500);
+  fallback.unref?.();
 }
 
 /** Re-fetch the snapshot after a settings write (display names, router). */

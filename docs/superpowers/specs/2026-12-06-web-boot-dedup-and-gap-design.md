@@ -1,35 +1,21 @@
 # #319：Web 启动去重与重连缺口显式化
 
-目标：去掉 Web store 每次启动的两轮全量刷新；让 WebSocket 重连的事件缺口可检测。只改 `packages/web/src/store.ts`；不改 daemon、协议、API 形状。保留：HTTP bootstrap（WS 不可用时仍有数据）、断线重连快照刷新、频道切换重置、草稿保留、Live 页回填、`lastEventId` 语义。
+目标：健康启动只请求一轮 snapshot/channels/teams；WebSocket 不可用时仍有 HTTP 首屏；Live 的重连缺口不再静默。保留频道切换、分页、草稿、快照与会话详情；不改服务端、授权、协议或历史 API。
 
-## 现状（已核对源码）
+## 现状和选项
 
-1. `start()`（`store.ts:552`）先 `void refresh()` 再 `connect()`；`initialize` 响应后（`store.ts:541`）又 `void refresh()`。健康启动打两轮 snapshot+channels+teams（6 个请求），第一轮的结果几乎立即被第二轮覆盖。
-2. `backfillEvents()`（`store.ts:499`）读 `state.lastEventId` 发起 `GET /api/events/history?after=`；若 ring 里没有该 ID 返回 `gap:true`，函数直接 return——Feed 靠快照重同步，但 **Live 页（`state.events`）静默保留缺口**，没有任何标记。
-3. 竞态：`refresh()` 内先 `applySnapshot` 再 `await backfillEvents()`；期间新 live 帧可推进 `lastEventId`，导致 backfill 用「未来」的游标取样，跳过快照与游标之间的事件（Live 页丢帧不可检测）。
+`start()` 先 `refresh()` 后连接，`initialize` 成功又刷一次。保留订阅后刷新，避免删掉第二次而遗失订阅前后状态；不扩展初始化协议来携带整份快照。以前每次刷新都按最新事件游标尝试补齐，无视衔接的具体连接，且忽略 ring miss。
 
-## 方案
+## 审查后方案
 
-- **启动单轮**：`start()` 只 `connect()`；`initialize` 成功后的那次 `refresh()` 保留（它保证「订阅前发生的事件不丢」）。WS 连接失败/超时（比如 daemon 只开 HTTP、或 WS 被代理挡掉）时退回 HTTP：`connect()` 的 `close`/`error` 路径上若从未 `loaded`，触发一次 `refresh()`。`connected:false` 时 UI 已有断线提示，行为不变。
-  - 保守边界：`initialize` 响应错误（unauthorized 等）路径保持现状（auth gate 自己处理）。
-- **缺口显式**：`State` 增加 `eventsGap?: boolean`。`backfillEvents` 收到 `gap:true` 时 `set({ eventsGap: true })`；成功补齐或下一次全量快照重建 Live 时清除。Live 页在 `eventsGap` 时显示一行「事件流有缺口，重连后自动补齐/刷新」提示（zh/en，走现有 i18n dict）。
-- **游标取样竞态**：`refresh()` 在发起快照请求**之前**记录 `const cursor = state.lastEventId`，快照落地后 `backfillEvents(cursor)` 用该固定游标，而不是落地后的最新值。期间到达的 live 帧照常应用；`appendEvents` 已按 eventId 去重，重放安全。
-- 不改 `refresh()` 对 channels/teams 的并行请求、`snapshotSeq` 竞态保护和 `openThread` 重读。
+- 初始化成功，立即请求一次 HTTP 视图；未初始化的连接关闭、拒绝初始化或启动满 1.5 秒还没有刷新，触发一次 HTTP fallback。拒绝的连接可以保持打开，如版本不匹配，仍不影响 HTTP。已启动 HTTP 时接续订阅仍刷新：这是降级路径，不算健康启动。保持原未授权处理。
+- 离开已连接的 socket 时记录最后应用的现场游标，以这枚游标在下一次初始化成功后查全局 ring。手动刷新、频道切换和详情读不启动历史请求。若补齐未完成再次断线，未确认的起始游标由下一连接接管；忽略失效 socket 的结果。回放在仍无更新游标时可推进到 ring 返回的最后一条，绝不用跨 Host 时间戳定游标。已在 Live 窗口内的事件按 ID 去重；Live 列表继续最多 300 条。旧回放不可把同一轮已显示的路由抹掉。
+- Ring miss 及历史请求失败说明 Live 可能缺内容。保留当前页的缺口提示，后续现场事件照常更新；会话快照和从新起点成功开始的历史都不证明旧缺口已补，不能清除提示。说明仅限 Live 最近事件，完整会话仍用其历史查询。保留现有宽度、交互和中英呈现。
 
-## 备选与取舍
-
-- 服务端 WS 推送全量快照替代 HTTP bootstrap：改协议和授权面，超出本片，不取。
-- 给 Live 缺口做精确补齐（服务端按 ID 范围回放）：需要新端点与持久 ring，属 K2 传输片，本片只把缺口从「静默」变「可见」，不承诺补齐。
+不在浏览器引入另一个等待回放的无界队列；不声称本片限制了原有 WS 底层写队列、ring 响应字节或单条正文。真正的范围订阅、字节背压和快照水位另立规格。
 
 ## 验收
 
-新增/扩展 `tests/web-store-boot.test.ts`（mock fetch + mock WebSocket，模式沿用 `web-store-paging.test.ts`）：
-
-1. 健康启动：`start()` 后 snapshot/channels/teams 各恰好 1 次请求（现状 2 次，先红）。
-2. WS 永远连不上：仍完成一轮 HTTP bootstrap，`loaded:true`。
-3. 重连且 ring 命中：事件按序补齐、无重复（eventId 去重）、`eventsGap` 不为 true。
-4. ring miss：`eventsGap:true`；下一次成功快照后清除。
-5. 快照在途期间来 live 帧：backfill 用快照前游标，事件不丢（构造 ring 返回序列断言）。
-6. 现有 web 测试与全量回归通过；`npm run check --workspace @cafe/web && npm run build:web` 通过。
-
-不改交互布局；Live 提示是状态行不是新组件，无需原型审批（沿用现有 banner 样式）。
+- 真实启动计数的替身测试：健康路径 HTTP 各 1 次；WS 不打开、打开不返回、拒绝但不断开均能完成 HTTP 首屏；多回调只起一轮 HTTP fallback。
+- 已连接断开并重连，历史以旧游标请求一次。匹配同 ID 不重复；新帧在补齐前到达（包括更早的墙钟时间）时，新游标不被回放覆盖。旧连接结果迟到不起作用。
+- Ring miss 后提示，快照不能清掉。新事件仍入列。现有 Web store 分页、任务状态和事件测试通过；Web 类型检查与构建通过。

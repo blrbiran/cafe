@@ -71,6 +71,7 @@ function SyncedAgo({ latest }: { latest: number | undefined }) {
 export function LivePage() {
   const t = useT();
   const events = useStore((s) => s.events);
+  const eventsGap = useStore((s) => s.eventsGap);
   const agents = useStore((s) => s.agents);
   const daemons = useStore((s) => s.daemons);
   const [host, setHost] = useState("");
@@ -92,6 +93,9 @@ export function LivePage() {
   return (
     <>
       <PageHeader title={t.liveTitle} sub={t.liveSub} />
+      {eventsGap && (
+        <div role="status" className="well mt-2 text-sm" data-tone="warn">{t.liveGap}</div>
+      )}
       <div className="flex flex-wrap items-center gap-2">
         <div role="group" aria-label={t.liveTitle} className="flex flex-wrap gap-2">
           <button type="button" className="chip" aria-pressed={!host && !failedOnly} onClick={() => { setHost(""); setFailedOnly(false); }}>
