@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import { DEFAULT_CHANNEL, orderReplyView, threadParticipants, threadParticipantsFromEvents, type AgentRecord, type HostIdentity, type OrderAssignment, type OrderAssignmentReference, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { orderCloseView } from "./event-preparation.ts";
 import { JournalIndex, fileSignature, type JournalIndexOptions, type JournalIndexStats } from "./journal-index.ts";
+import { ScanOrderFacts, type OrderFacts } from "./order-facts.ts";
 
 /** Decode a Thread's metadata; a Thread written before channels existed is a default-channel Thread. */
 function threadMeta(raw: string): ThreadMeta {
@@ -1920,6 +1921,15 @@ export class Store {
   journalIndexStats(): JournalIndexStats | undefined {
     return this.journalIndex?.stats();
   }
+
+  /**
+   * #319 route B: the named fact queries the daemon asks of a journal. Today this is the scan
+   * implementation; a projection-backed one joins this accessor once its equivalence is proven.
+   */
+  get orderFacts(): OrderFacts {
+    return (this.facts ??= new ScanOrderFacts(this));
+  }
+  private facts: OrderFacts | undefined;
 
   close(): void {
     this.journalIndex?.invalidateAll();
