@@ -23,6 +23,24 @@ function threadMeta(raw: string): ThreadMeta {
   return meta.channel === undefined ? { ...meta, channel: DEFAULT_CHANNEL } : meta;
 }
 
+/**
+ * Parse one journal line into an envelope, or `undefined` when the line is not an object with an
+ * event. A journal can hold scalar lines (`null`, `42`) written by an old or broken writer; every
+ * reader must skip them like a malformed line rather than crash on `env.event.type`.
+ */
+export function parseEnvelope(line: Buffer | string): ThreadEnvelope | undefined {
+  let value: unknown;
+  try {
+    value = JSON.parse(typeof line === "string" ? line : line.toString("utf8"));
+  } catch {
+    return undefined;
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const env = value as ThreadEnvelope;
+  if (typeof env.eventId !== "string" || !env.event || typeof env.event !== "object") return undefined;
+  return env;
+}
+
 export interface StoredArtifact {
   id: string;
   /** Unset while the blob is staged, before its Order (and Thread) exists. */
@@ -1035,7 +1053,8 @@ export class Store {
       .filter(Boolean)
       .flatMap((line) => {
         try {
-          return [JSON.parse(line) as ThreadEnvelope];
+          const env = parseEnvelope(line);
+          return env ? [env] : [];
         } catch {
           return [];
         }
@@ -1092,7 +1111,9 @@ export class Store {
         if (!parts.length) return undefined;
         let env: ThreadEnvelope;
         try {
-          env = JSON.parse(Buffer.concat(parts, length).toString("utf8")) as ThreadEnvelope;
+          const parsed = parseEnvelope(Buffer.concat(parts, length));
+          if (!parsed) return undefined;
+          env = parsed;
         } catch {
           return undefined;
         }
@@ -1136,7 +1157,8 @@ export class Store {
           if (part[i] !== 0x0a) continue;
           const record = Buffer.concat([line, part.subarray(start, i)]).toString("utf8");
           if (record) {
-            try { events.push(JSON.parse(record) as ThreadEnvelope); } catch { /* skip torn or malformed records */ }
+            const parsed = parseEnvelope(record);
+            if (parsed) events.push(parsed);
           }
           completeOffset = readOffset + i + 1;
           line = Buffer.alloc(0);
@@ -1543,12 +1565,8 @@ export class Store {
       let carry: Buffer = Buffer.alloc(0);
       const take = (line: Buffer): boolean => {
         if (!line.length) return false;
-        let env: ThreadEnvelope;
-        try {
-          env = JSON.parse(line.toString("utf8")) as ThreadEnvelope;
-        } catch {
-          return false;
-        }
+        const env = parseEnvelope(line);
+        if (!env) return false;
         return visit(env);
       };
       while (pos > 0) {
