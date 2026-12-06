@@ -259,7 +259,7 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **高扇出（未接产品）。** 合成夹具重跑（Node 22.23.4/macOS arm64，9 热样本）：exact 负对照不变——换并列排序仍把 `awaiting_report` 变 `done`；截断候选旧读/排序索引/增量边界中位 ~734/~229/~2.55 ms。增量臂只覆盖当前 Thread 截断状态；完整、历史、Root 合并、重建与写放大未验收，因此未接产品。
 - **减量。** 计划中拟删的 `store-journal-index.test.ts` 断言经核对并非重复（查找前/查找后各一条，后者守「不能建索引的查找不留空条目」），保留并记录。本轮没有净减代码的目标，新增主要是测试。
 - **评审。** 独立规格评审补了三条按断点（catch-up 两分支、`at: 0` 与 meta 回退、快照等价口径）；独立实现评审无 Critical，两项 Important 均为测试问题（空断言、未 await 的 `waitFor`），已修并做变异验证。`declineAddress` 参数命名、`lastEvent` 零调用的耦合性等 Minor 留档。
-- **已验证。** Node 22.23.4：分支与合并树 typecheck 均干净、全量均为 287 文件、1,766 通过、2 默认跳过；Web 检查与隔离构建通过（既有 >500 kB chunk 警告）；离线路由 67/67；离线打包安装冒烟 19 项 ok（含安装后 Pi/OMP 只读探针，Discord 仅离线安装）。合并树复测与 push 记录见「集成/运行」条。
+- **已验证。** Node 22.23.4：分支与合并树 typecheck 均干净、全量均为 287 文件、1,766 通过、2 默认跳过；Web 检查与隔离构建通过（既有 >500 kB chunk 警告）；离线路由 67/67；离线打包安装冒烟 19 项 ok（含安装后 Pi/OMP 只读探针，Discord 仅离线安装）。合并树复测与 push 记录见「集成/运行」条；此条推送后补记只在本地，下一次推送另行授权。
 - **集成/运行。** `round-82-exact-query` 以 `--no-ff` 合入本地 `main` 并普通推送 `origin/main`（本轮授权已使用；合并提交与远端 ref 一致，接手时以 `git status`/`ls-remote` 现查为准，不写死 HEAD）。分支保留。本轮改动是只读查询与存储取证路径，不含 schema/协议迁移。本机 Root 重启与诊断结果见下条。
 - **运行核对。** 合并后本机 Root 已重启（`cafe daemon stop` → `cafe daemon start`），`cafe doctor` 无失败（旧 Pi 入口警告仍在）；teamlab 4/4 在线、0 open（`cafe team status --dir ~/code/skills/orca/cafe_teamtest/teamlab`）。新健康字段 `journalIndex` 已在 `/api/health.metrics` 可见（重启后为 0 计数）。远端 CI 目录重建授权用例仍待 Linux 侧确认（本轮未动授权规则、未放宽断言）。
 - **Next.** 继续把结果查询之后的编排搬出 `Daemon`：列表/快照投影（先钉 mirror、澄清、前门判定与 Root 合并）、再投递与名册。W1.3 高扇出候选只有在完整/截断/历史/Root 合并/重建/写放大逐项过门后才接产品。C/D 仍按已评审的 §9–§10 做真实两端进程与真实入口裁决，过门前不接真实创建/续单。路线 A、JSONL 权威、K0–K4 不变；下一次 release、权威切换需另行授权。
