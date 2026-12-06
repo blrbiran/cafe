@@ -8,6 +8,7 @@ import { dirname, join, resolve } from "node:path";
 import { ulid } from "ulid";
 import WebSocket from "ws";
 import { isAssignedOrigin, isRecordedOwner, matchesAcceptedReply } from "./domain/assignment-evidence.ts";
+import { projectOrderResult } from "./domain/order-result.ts";
 import { hasPendingTarget, isPendingTarget, settledStatus } from "./domain/settlement.ts";
 import { applyThreadState, isContentActivity } from "./domain/thread-state.ts";
 import { clipThreadSummary, currentFinalReport, reportPreview } from "./domain/thread-view.ts";
@@ -8465,28 +8466,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // `--order` / `/result?orderId=` describe that Order only; the Thread-scoped projection is for
     // list/detail of the latest turn.
     const events = this.store.readOrderEvents(meta.file, orderId);
-    const replies = events.flatMap(({ event, at, eventId }) => {
-      const reply = orderReplyView(event);
-      return reply?.final
-        ? [{ agentId: reply.agentId, ...(this.registry.get(reply.agentId)?.address ? { address: this.registry.get(reply.agentId)!.address } : {}), eventId, text: reply.text, at, final: true as const, ...(reply.source ? { source: reply.source } : {}) }]
-        : [];
+    return projectOrderResult({
+      threadId, orderId, meta, events, ...(authorized ? { authorized } : {}),
+      children: () => this.localTaskChildren(threadId, orderId),
+      replyAddress: (agentId) => this.registry.get(agentId)?.address,
+      declineAddress: (agentId, at) => this.declinerAddress(agentId, at),
     });
-    const reports = events.flatMap(({ event }) =>
-      event.type === "order.reported" ? [{ agentId: event.agentId, text: event.text }] : [],
-    );
-    const finalReplyAt = replies.at(-1)?.at ?? meta.finalReplyAt;
-    const taskStatus = projectTaskStatus({ ...meta, finalReplyAt }, this.localTaskChildren(threadId, orderId), false);
-    // r55 (#291): who asked and what, from the same read (the HTTP view prints it; agent RPCs ignore it).
-    const created = events.find(({ event }) => (event.type === "order.created" || event.type === "order.replaced") &&
-      event.order.threadId === threadId && event.order.orderId === orderId)?.event;
-    const order = created?.type === "order.created" || created?.type === "order.replaced"
-      ? { from: created.order.from.address, body: created.order.body } : undefined;
-    const result = { status: meta.status, taskStatus, finalReplyAt, replies, reports, ...(order ? { order } : {}) };
-    const declines = authorized
-      ? events.flatMap(({ event }) =>
-        event.type === "order.declined" ? [{ agentId: event.agentId, ...this.declinerAddress(event.agentId, authorized), reason: event.reason, ...(event.unavailable ? { unavailable: true, ...(typeof event.started === "boolean" ? { started: event.started } : {}) } : {}) }] : [])
-      : [];
-    return { result, declines };
   }
 
   async projectTaskMeta(meta: ThreadMeta, includeRemote = true): Promise<ThreadMeta> {

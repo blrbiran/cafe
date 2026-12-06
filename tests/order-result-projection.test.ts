@@ -1,0 +1,90 @@
+import { projectTaskStatus, type ThreadEnvelope, type ThreadEventBody, type ThreadMeta } from "@cafe/protocol";
+import { describe, expect, it, vi } from "vitest";
+import { projectOrderResult } from "../packages/daemon/src/domain/order-result.ts";
+
+const at = 1_735_689_600_000;
+const from = { id: "cli:owner", address: "cli@owner", host: "owner" };
+const base: ThreadMeta = {
+  threadId: "thread", orderId: "order", file: "/journal", createdAt: at, from,
+  kind: "order", status: "done", targets: [], turns: 1, summary: "question", summaryTurn: 1,
+  replies: [], declines: [],
+};
+const env = (orderId: string, when: number, event: ThreadEventBody, eventId = `${event.type}-${when}`): ThreadEnvelope =>
+  ({ eventId, threadId: "thread", orderId, host: "owner", at: when, event });
+const args = (events: ThreadEnvelope[], meta: Partial<ThreadMeta> = {}, extra: Partial<Parameters<typeof projectOrderResult>[0]> = {}) => ({
+  threadId: "thread", orderId: "order", meta: { ...base, ...meta }, events,
+  children: () => [], replyAddress: () => undefined, declineAddress: () => ({}), ...extra,
+});
+
+describe("projectOrderResult", () => {
+  it("uses the last appended final's timestamp and keeps replies in append order", () => {
+    const events = [
+      env("order", at + 30, { type: "order.replied", agentId: "late", final: true, text: "first appended" }),
+      env("order", at + 20, { type: "order.replied", agentId: "early", final: true, text: "second appended" }),
+    ];
+    const { result } = projectOrderResult(args(events));
+    expect(result.finalReplyAt).toBe(at + 20);
+    expect(result.replies.map((r) => r.text)).toEqual(["first appended", "second appended"]);
+  });
+
+  it("takes a reply address only from the live registry callback", () => {
+    const events = [env("order", at, { type: "order.replied", agentId: "present", final: true, text: "a" }),
+      env("order", at + 1, { type: "order.replied", agentId: "gone", final: true, text: "b" })];
+    const { result } = projectOrderResult(args(events, {}, {
+      replyAddress: (agentId) => (agentId === "present" ? "present@host" : undefined),
+    }));
+    expect(result.replies[0]).toMatchObject({ agentId: "present", address: "present@host" });
+    expect(result.replies[1]).not.toHaveProperty("address");
+  });
+
+  it("falls back to the metadata final timestamp when the window has no final", () => {
+    const withMeta = projectOrderResult(args([env("order", at, { type: "order.reported", agentId: "w", text: "done" })], { finalReplyAt: at + 7 }));
+    expect(withMeta.result.replies).toEqual([]);
+    expect(withMeta.result.finalReplyAt).toBe(at + 7);
+    const withoutMeta = projectOrderResult(args([]));
+    expect(withoutMeta.result).toHaveProperty("finalReplyAt", undefined);
+  });
+
+  it("lets a window final at zero win over the metadata timestamp", () => {
+    const { result } = projectOrderResult(args([env("order", 0, { type: "order.replied", agentId: "w", final: true, text: "zero" })], { finalReplyAt: at + 7 }));
+    expect(result.finalReplyAt).toBe(0);
+  });
+
+  it("keeps decline fields exactly as the journal recorded them", () => {
+    const events = [
+      env("order", at, { type: "order.declined", agentId: "stopped", reason: "busy", unavailable: true, started: false }),
+      env("order", at + 1, { type: "order.declined", agentId: "unknown", reason: "no idea", unavailable: true }),
+      env("order", at + 2, { type: "order.declined", agentId: "topic", reason: "not mine" }),
+    ];
+    const { declines } = projectOrderResult(args(events, {}, {
+      authorized: base, declineAddress: (agentId) => (agentId === "topic" ? {} : { address: `${agentId}@host` }),
+    }));
+    expect(declines).toEqual([
+      { agentId: "stopped", address: "stopped@host", reason: "busy", unavailable: true, started: false },
+      { agentId: "unknown", address: "unknown@host", reason: "no idea", unavailable: true },
+      { agentId: "topic", reason: "not mine" },
+    ]);
+  });
+
+  it("leaves declines empty unless the caller is authorized", () => {
+    const events = [env("order", at, { type: "order.declined", agentId: "a", reason: "no", unavailable: true })];
+    expect(projectOrderResult(args(events)).declines).toEqual([]);
+  });
+
+  it("includes the order only when the window holds its creation or replacement", () => {
+    const order = { threadId: "thread", orderId: "order", kind: "order" as const, body: "why", turn: 1, createdAt: at, from: { id: "cli:o", host: "owner", address: "cli@owner" }, chain: [], depth: 0, history: [] };
+    const withCreate = projectOrderResult(args([env("order", at, { type: "order.created", order } as ThreadEventBody)]));
+    expect(withCreate.result.order).toEqual({ from: "cli@owner", body: "why" });
+    expect(projectOrderResult(args([env("order", at, { type: "order.reported", agentId: "w", text: "x" })])).result).not.toHaveProperty("order");
+  });
+
+  it("derives taskStatus from the children callback, exactly as the Thread reducer would", () => {
+    const child: ThreadMeta = { ...base, threadId: "child", orderId: "c1", parentThreadId: "thread", parentOrderId: "order", status: "done", origin: "agent" };
+    const children = vi.fn(() => [child]);
+    const events = [env("order", at, { type: "order.replied", agentId: "w", final: true, text: "done" })];
+    const { result } = projectOrderResult(args(events, {}, { children }));
+    expect(children).toHaveBeenCalledTimes(1);
+    expect(result.taskStatus).toBe(projectTaskStatus({ ...base, finalReplyAt: at }, [child], false));
+    expect(result.taskStatus).toBe("awaiting_report");
+  });
+});
