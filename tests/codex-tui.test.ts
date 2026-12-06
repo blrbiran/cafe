@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { runBridge } from "../packages/cli/src/bridge/barista.ts";
 import { customer, declineOf, replyOf, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { runCafe } from "./cli-runner.ts";
 
 // A running Codex session (the TUI) as a Barista: questions go into the session's queue; the test plays the TUI.
 const FAKE = join(dirname(fileURLToPath(import.meta.url)), "fixtures/fake-codex-tui.mjs");
@@ -262,14 +263,7 @@ describe("supervised Codex TUI Barista", () => {
 describe("barista start reports a Barista that cannot start (#82)", () => {
   const BIN = join(dirname(fileURLToPath(import.meta.url)), "../packages/cli/bin/cafe.js");
   function cli(addr: string, env: Record<string, string>, ...args: string[]): Promise<{ status: number | null; stdout: string; stderr: string }> {
-    return new Promise((done) => {
-      const p = spawn(process.execPath, [BIN, ...args], { env: { ...process.env, CAFE_DAEMON: addr, CAFE_TOKEN: "t0k", ...env } });
-      let stdout = "";
-      let stderr = "";
-      p.stdout.on("data", (d) => (stdout += d));
-      p.stderr.on("data", (d) => (stderr += d));
-      p.on("close", (status) => done({ status, stdout, stderr }));
-    });
+    return runCafe(args, { addr, env });
   }
   function workDir(name: string) {
     const tmp = mkdtempSync(join(tmpdir(), "cafe-82-"));

@@ -8,6 +8,7 @@ import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { createMockConnector } from "../packages/connector/src/mock.ts";
 import { barista, identity, startDaemon, waitFor } from "./helpers.ts";
+import { runCafe } from "./cli-runner.ts";
 
 const BIN = resolve(import.meta.dirname, "../packages/cli/bin/cafe.js");
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -213,16 +214,7 @@ describe("/api/orders idempotencyKey", () => {
 
 describe("cafe connector CLI", () => {
   function cli(home: string, args: string[], extraEnv: Record<string, string> = {}) {
-    return new Promise<{ status: number | null; stdout: string; stderr: string }>((resolveP) => {
-      const p = spawn(process.execPath, [BIN, ...args], {
-        env: { ...process.env, CAFE_HOME: home, CAFE_DAEMON: "", CAFE_TOKEN: "", ...extraEnv },
-      });
-      let stdout = "";
-      let stderr = "";
-      p.stdout.on("data", (d) => (stdout += d));
-      p.stderr.on("data", (d) => (stderr += d));
-      p.on("close", (status) => resolveP({ status, stdout, stderr }));
-    });
+    return runCafe(args, { home, env: { CAFE_DAEMON: "", CAFE_TOKEN: "", ...extraEnv } });
   }
 
   it("loads the installed Discord entry and its local runtime after npm installation", async () => {
