@@ -1249,9 +1249,13 @@ export class Store {
 
   /** Threads requiring search-index work, including the one-time report upgrade scan, oldest first. */
   threadsNeedingIndex(limit: number): ThreadMeta[] {
+    // Round 84 (S6): the one-time scan is keyed only by the backfill marker. The previous query also
+    // asked "does this thread have any search_indexed row", which re-selected every thread whose
+    // events were all non-searchable (heartbeat/ack-only) on every start. Live appends still index
+    // themselves, so the marker is enough and startup no longer rescans history.
     const rows = this.db
       .prepare(
-        "SELECT meta FROM threads WHERE thread_id NOT IN (SELECT thread_id FROM search_backfilled_threads) OR thread_id NOT IN (SELECT DISTINCT thread_id FROM search_indexed) ORDER BY created_at ASC LIMIT ?",
+        "SELECT meta FROM threads WHERE thread_id NOT IN (SELECT thread_id FROM search_backfilled_threads) ORDER BY created_at ASC LIMIT ?",
       )
       .all(limit) as { meta: string }[];
     return rows.map((r) => threadMeta(r.meta));
@@ -1367,6 +1371,9 @@ export class Store {
    * re-arms the latest Order of a Thread without parsing the whole Thread).
    */
   readOrderEvents(file: string, orderId: string): ThreadEnvelope[] {
+    // Under the sqlite authority answer from `events` with the same backward-scan + window rule the
+    // file path uses, by walking the shared scan (which reverses for sqlite threads).
+    if (this.isSqliteThread(file)) return this.readOrderEventsScan(file, orderId);
     const indexed = this.journalIndex?.get(file);
     if (!indexed) return this.readOrderEventsScan(file, orderId);
     const offsets = [...new Set([
@@ -1453,6 +1460,12 @@ export class Store {
 
   /** Exact event ID in append order. The cache locates the row but only the journal supplies it. */
   findEventById(file: string, eventId: string): ThreadEnvelope | undefined {
+    // A sqlite thread answers by primary-key lookup, not a file scan.
+    const threadId = this.fileThreadId(file);
+    if (threadId && this.authorityOf(threadId) === "sqlite") {
+      const row = this.db.prepare("SELECT json FROM events WHERE event_id = ? AND thread_id = ?").get(eventId, threadId) as { json: string } | undefined;
+      return row ? (JSON.parse(row.json) as ThreadEnvelope) : undefined;
+    }
     const entry = this.journalIndex?.get(file);
     if (entry?.eventIdsReliable) {
       const offset = entry.byEventId.get(eventId);
@@ -1485,6 +1498,18 @@ export class Store {
    * stop. Unparseable lines are skipped.
    */
   private scanBackward(file: string, visit: (env: ThreadEnvelope) => boolean): void {
+    // Round 84: every predicate-based read is built on this walk. Under the sqlite authority the same
+    // walk runs over the `events` rows in reverse, so each caller's predicate is unchanged while the
+    // source becomes an index scan instead of a file scan.
+    if (this.isSqliteThread(file)) {
+      const rows = this.db.prepare("SELECT json FROM events WHERE thread_id = ? ORDER BY seq DESC").all(this.threadIdOfFile(file)!) as { json: string }[];
+      for (const row of rows) {
+        let env: ThreadEnvelope;
+        try { env = JSON.parse(row.json) as ThreadEnvelope; } catch { continue; }
+        if (visit(env)) return;
+      }
+      return;
+    }
     if (!existsSync(file)) return;
     const fd = openSync(file, "r");
     try {
