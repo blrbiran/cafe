@@ -39,16 +39,9 @@ describe("extension freshness (#222)", () => {
     expect(f).toMatchObject({ missing: true });
   });
 
-  // #222: the advice is only correct when it compares the extension's mtime with the PROCESS start.
-  // A reconnect moves registeredAt, so a member restarted after a daemon restart looked "newer than
-  // the extension" and the warning disappeared — the exact false-green the issue describes.
-  it("judges freshness by the process start, so a reconnect does not hide an old member", () => {
+  it("warns when a terminal process started before the extension file", () => {
     const mtime = 1_000_000;
     const fresh = { mtime };
-    // A process that started before the file: warn.
-    expect(freshnessAdvice(fresh, [{ mode: "tui", startedAt: mtime - 60_000 }])).toMatch(/restart/);
-    // The same process after a reconnect (registeredAt moved forward): the caller passes
-    // processStartedAt, so the advice is unchanged.
     expect(freshnessAdvice(fresh, [{ mode: "tui", startedAt: mtime - 60_000 }])).toMatch(/restart/);
   });
 

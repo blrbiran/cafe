@@ -58,6 +58,37 @@ for (const n of [100, 10_000]) {
   }));
 }
 
+const eventIdReads = [];
+for (const events of [100, 10_000, 100_000]) {
+  eventIdReads.push(await scratch(async (home) => {
+    const indexed = new Store(home);
+    const legacy = new Store(join(home, "legacy"), { journalIndex: false });
+    try {
+      const file = indexed.threadFile("event-fixture", at);
+      const row = (i: number): ThreadEnvelope => ({
+        eventId: `event-${i}`, threadId: "event-fixture", orderId: "event-order", at: at + i,
+        host: from.host, event: { type: "order.replied", agentId: "probe", final: false, text: `答案 🧪 ${i}` },
+      });
+      for (let i = 0; i < events; i++) indexed.appendEvent(file, row(i));
+      const check = (result: ThreadEnvelope | undefined) => assert.deepEqual(result, row(0));
+      const journalBytes = statSync(file).size;
+      const scan = await measure(() => legacy.findEventById(file, "event-0"), check);
+      const start = performance.now();
+      const first = indexed.findEventById(file, "event-0");
+      const firstLookupMs = performance.now() - start;
+      check(first);
+      const before = indexed.journalIndexStats()!;
+      const repeat = await measure(() => indexed.findEventById(file, "event-0"), check);
+      const after = indexed.journalIndexStats()!;
+      assert.equal(before.rebuilds, after.rebuilds);
+      if (before.rebuilds) assert.equal(after.readLines - before.readLines, 10);
+      return { events, journalBytes, scan, firstLookupMs, indexed: before.rebuilds > 0, repeat,
+        indexedLinesPerRepeat: (after.readLines - before.readLines) / 10,
+        indexedIoBytesPerRepeat: (after.readIoBytes - before.readIoBytes) / 10 };
+    } finally { legacy.close(); indexed.close(); }
+  }));
+}
+
 const setup = (home: string) => {
   const config = loadConfig(home);
   saveConfig({ ...config, host: from.host, mode: "root", discovery: false, security: { ...config.security, mode: "plaintext" } }, home);
@@ -164,5 +195,5 @@ for (const closed of [0, 2_000]) {
 }
 
 console.log(JSON.stringify({ node: process.version, platform: process.platform, arch: process.arch,
-  scope: "9 warm samples for read arms; one restart per fixture with no open work; not a readiness gate, projection catch-up, cold disk or p99",
-  assignmentScans, fanout, restarts, processPeakRssKiBIncludingFixtures: process.resourceUsage().maxRSS }, null, 2));
+  scope: "9 warm samples for read arms; event-ID first lookup starts with no index but OS cache may be warm; one restart per fixture with no open work; not a readiness gate, projection catch-up, cold disk or p99",
+  assignmentScans, eventIdReads, fanout, restarts, processPeakRssKiBIncludingFixtures: process.resourceUsage().maxRSS }, null, 2));

@@ -377,7 +377,7 @@ function compatibleVersion(reported: string | undefined, agent: ReadonlyAgent): 
   return reported !== undefined && reported.split(".")[0] === testedMajor;
 }
 
-export interface RuntimeProbeOptions {
+interface RuntimeProbeOptions {
   home: string;
   probeScript?: string;
   path?: string;

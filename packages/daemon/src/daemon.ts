@@ -7,7 +7,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import { dirname, join, resolve } from "node:path";
 import { ulid } from "ulid";
 import WebSocket from "ws";
-import { pushBounded } from "./bounded.ts";
+import { isAssignedOrigin, isRecordedOwner, matchesAcceptedReply } from "./domain/assignment-evidence.ts";
+import { hasPendingTarget, isPendingTarget, settledStatus } from "./domain/settlement.ts";
+import { applyThreadState, isContentActivity } from "./domain/thread-state.ts";
+import { clipThreadSummary, currentFinalReport, reportPreview } from "./domain/thread-view.ts";
 import { watchLiveness, type LivenessWatch } from "./liveness.ts";
 import { discoverRoots } from "./discovery.ts";
 import { checkServerIdentity, type PeerCertificate } from "node:tls";
@@ -65,7 +68,6 @@ import {
   ThreadEnvelope,
   type ThreadEventBody,
   recordedAddresses,
-  MAX_EARLIER_ADDRESSES,
   type ThreadMeta,
   TeamRecord,
   type TeamSpec,
@@ -305,34 +307,9 @@ type WrittenEvent = {
   tracking: Tracking | undefined;
 };
 
-/** Metadata keeps only recent reply/decline summaries; the JSONL log has the full history. */
-const MAX_META_REPLIES = 50;
-const MAX_META_DECLINES = 50;
-/** Attachments of every turn, listed on the Thread (deduplicated by id). */
-const MAX_META_ATTACHMENTS = 50;
 /** Backfill reads a little before the outage began, for clock skew between Hosts (#31). */
 const BACKFILL_SKEW_MS = 10 * 60_000;
 
-/**
- * #261: events that change what an observer can see. `order.heartbeat` (and any other lease-only
- * event) is deliberately absent: it renews liveness, not content, so it must not re-enter a digest.
- */
-const CONTENT_ACTIVITY_EVENTS = new Set<string>([
-  "order.created",
-  "order.replaced",
-  "order.delivered",
-  "order.acked",
-  "order.replied",
-  "order.overridden",
-  "order.final-accepted",
-  "order.declined",
-  "order.failed",
-  "order.reported",
-  "order.cancelled",
-  "order.closed",
-  "subthread.closed",
-  "order.routed",
-]);
 /** Events per threadBackfill request, so a long outage is not one huge frame. */
 const BACKFILL_BATCH = 500;
 /** In-memory caches are bounded so a long-running Daemon does not grow with history (#31). */
@@ -384,14 +361,6 @@ export function digestPreview(text: string): string {
   const head = text.slice(0, 120).replace(/[\uD800-\uDBFF]$/, "");
   const tail = text.slice(-280).replace(/^[\uDC00-\uDFFF]/, "");
   return `${head} … ${tail}`;
-}
-
-/** #292: how much of a result report the Thread row keeps (the journal has all of it). */
-const REPORT_META_CHARS = 4000;
-
-/** r55 (#292): the stored result report answers the Thread's current Order, not an earlier turn. */
-function currentFinalReport(meta: ThreadMeta): boolean {
-  return !!meta.finalReport && meta.finalReport.orderId === meta.orderId;
 }
 
 export class Daemon extends EventEmitter<DaemonEvents> {
@@ -5558,7 +5527,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           // In a fan-out, one good answer is enough: give the others a short
           // grace window instead of holding the Thread to the deadline (#39).
           // `collect: all` deliberately has no grace: silence is not success (v4-11).
-          if (t.decision?.mode !== "unicast" && !t.grace && this.hasPending(t) && t.order.collect !== "all") {
+          if (t.decision?.mode !== "unicast" && !t.grace && hasPendingTarget(t.targets.values()) && t.order.collect !== "all") {
             t.grace = setTimeout(() => this.finishGrace(t), this.timing.graceMs);
           }
           this.maybeClose(t);
@@ -5569,7 +5538,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         if (t.targets.get(ev.agentId) !== "pending" && t.targets.get(ev.agentId) !== "acked") break;
         this.clearTimer(t, ev.agentId);
         t.targets.set(ev.agentId, "done");
-        if (t.decision?.mode === "unicast" && !this.hasReply(t)) {
+        if (t.decision?.mode === "unicast" && !t.replied) {
           const next = t.candidates.shift();
           if (next) {
             this.dispatch(t, next);
@@ -5590,27 +5559,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private maybeClose(t: Tracking): void {
-    if (t.order.kind === "notice") {
-      // #159: a notice used to idle until the (long) broadcast deadline even after every
-      // target had answered. Close as soon as nothing is pending; a notice with no targets
-      // keeps its fire-and-forget deadline semantics.
-      const states = [...t.targets.values()];
-      if (states.length && !states.some((s) => s === "pending" || s === "acked")) this.close(t, "done");
-      return;
-    }
-    const states = [...t.targets.values()];
-    if (states.some((s) => s === "pending" || s === "acked")) return;
-    const anyReply = this.hasReply(t);
-    this.close(t, anyReply ? "done" : "failed");
-  }
-
-  private hasReply(t: Tracking): boolean {
-    return t.replied;
-  }
-
-  private hasPending(t: Tracking): boolean {
-    for (const s of t.targets.values()) if (s === "pending" || s === "acked") return true;
-    return false;
+    const outcome = settledStatus(t.order.kind, t.targets, t.replied);
+    if (outcome) this.close(t, outcome);
   }
 
   /** The grace window expired: keep the answer, mark the silent targets as skipped. */
@@ -5618,7 +5568,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (t.status !== "open") return;
     t.grace = undefined;
     for (const [id, s] of t.targets) {
-      if (s !== "pending" && s !== "acked") continue;
+      if (!isPendingTarget(s)) continue;
       this.clearTimer(t, id);
       t.targets.set(id, "done");
       // Reuses the decline event so the skip is auditable, but marks it `skipped`: the thread closed
@@ -5643,7 +5593,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         ? "deadline"
         : "deadline_idle";
     for (const [id, s] of t.targets) {
-      if (s !== "pending" && s !== "acked") continue;
+      if (!isPendingTarget(s)) continue;
       this.clearTimer(t, id);
       t.targets.set(id, all ? "done" : "failed");
       if (all) this.emitEvent(t.order, { type: "order.declined", agentId: id, reason, unavailable: true, skipped: true }, { skipTrack: true });
@@ -6214,7 +6164,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const orderId = event.type === "order.replaced" ? event.previousOrderId : env.orderId;
     const creation = canonicalCreation(orderId);
     if (!creation) return { kind: "order", id: orderId };
-    if (!creation.eventHostId || env.eventHostId !== creation.eventHostId || env.host !== creation.host) {
+    if (!isRecordedOwner(env, creation)) {
       // Older Host Auth peers use order.failed for a recipient-side dispatch
       // failure. Accept it only for an exact, public assignment to that Host.
       if (creation.eventHostId && meta && event.type === "order.failed" && event.agentId && env.eventHostId) {
@@ -6246,13 +6196,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const event = env.event;
     if (event.type === "order.final-accepted") {
       const meta = this.metas.get(env.threadId) ?? this.store.getThread(env.threadId);
-      const source = meta && this.store.findLastEvent(meta.file, ({ eventId }) => eventId === event.replyEventId);
+      const source = meta && this.store.findEventById(meta.file, event.replyEventId);
       if (!source) return { kind: "reply", id: event.replyEventId };
-      const reply = source.event;
-      if (source.orderId !== env.orderId || source.threadId !== env.threadId || reply.type !== "order.replied" ||
-          !reply.final || !reply.awaitingOwner || reply.auditOnly || reply.agentId !== event.agentId ||
-          reply.assignmentId !== event.assignmentId || reply.text !== event.text ||
-          canonicalJson(reply.attachments) !== canonicalJson(event.attachments)) {
+      if (!matchesAcceptedReply(env, source)) {
         throw new RpcError("bad_assignment", "owner decision does not match its source reply");
       }
       return this.missingAssignmentEvidence(source);
@@ -6293,8 +6239,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!meta) return { kind: "order", id: env.orderId };
     const assignment = this.store.getOrderAssignment(meta.file, env.orderId, assignmentId);
     if (!assignment) return { kind: "assignment", id: assignmentId };
-    if (assignment.threadId !== env.threadId || assignment.assignment.targetAgentId !== event.agentId ||
-        assignment.assignment.targetHostId !== env.eventHostId) {
+    if (!isAssignedOrigin(env, event.agentId, assignment)) {
       throw new RpcError("bad_assignment", "event does not match its assigned Agent and Host");
     }
     if (event.type === "order.delivered" || event.type === "order.dispatch-failed") return;
@@ -6328,7 +6273,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           continue;
         }
         const meta = this.metas.get(threadId) ?? this.store.getThread(threadId);
-        if (!meta || !this.store.findLastEvent(meta.file, ({ eventId }) => eventId === env.eventId)) {
+        if (!meta || !this.store.findEventById(meta.file, env.eventId)) {
           // The sender was authenticated when the envelope entered the pending journal.
           this.recordEvent(env, { skipTrack: opts.skipTrack && !this.tracking.has(env.orderId), replaying: true });
         }
@@ -6704,7 +6649,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     const pending = new Map<string, ThreadEnvelope>();
     for (const event of [...(proof.predecessors ?? []), creation, assignmentEvent]) {
-      const existing = meta && this.store.findLastEvent(meta.file, ({ eventId }) => eventId === event.eventId);
+      const existing = meta && this.store.findEventById(meta.file, event.eventId);
       if (existing) {
         if (canonicalJson(existing) !== canonicalJson(event)) throw new RpcError("bad_assignment", "relay proof conflicts with the journal");
       } else {
@@ -6717,7 +6662,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       this.recordEvent(event, { from, skipTrack: true });
       const current = this.metas.get(event.threadId) ?? this.store.getThread(event.threadId);
-      if (!current || !this.store.findLastEvent(current.file, ({ eventId }) => eventId === event.eventId)) {
+      if (!current || !this.store.findEventById(current.file, event.eventId)) {
         throw new RpcError("assignment_pending", "the owner creation and assignment must be journaled before relay");
       }
     }
@@ -6761,130 +6706,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // #261: a heartbeat (and anything else that only renews a lease) keeps `lastActivityAt` moving so
     // list ordering and card time stay truthful, but it must not count as a content change. The
     // observer digest pages on `contentActivityAt`, so an unchanged working Thread appears once.
-    if (CONTENT_ACTIVITY_EVENTS.has(ev.type)) meta.contentActivityAt = env.at;
+    if (isContentActivity(ev)) meta.contentActivityAt = env.at;
     this.evictCaches();
-    const addr = (id: string) => this.registry.get(id)?.address;
-    type TargetState = "pending" | "acked" | "replied" | "declined" | "failed" | "skipped" | "overridden";
-    const setTargetState = (agentId: string, state: TargetState, onlyUpgrade = false) => {
-      const list = (meta.targetStates ??= []);
-      const entry = list.find((x) => x.agentId === agentId);
-      // r56: record the address while the target is known, so it still reads by name once removed.
-      const address = entry?.address ?? addr(agentId);
-      if (!entry) list.push({ agentId, state, ...(address ? { address } : {}) });
-      else {
-        if (!onlyUpgrade || entry.state === "pending") entry.state = state;
-        if (address && !entry.address) entry.address = address;
-      }
-    };
-    if (ev.type === "order.created" || ev.type === "order.replaced") {
-      this.knownOrders.set(ev.order.orderId, ev.order);
-      // A new turn: the Thread now reflects this Order. The title stays on the
-      // first question so a multi-turn Thread is still recognisable in list views.
-      if (ev.order.turn < meta.turns) return meta;
-      if (ev.order.orderId !== meta.orderId || meta.turns === 0) {
-        const firstTurn = meta.turns === 0;
-        meta.orderId = ev.order.orderId;
-        // v4-20: the owner of this turn's Order, persisted (knownOrders is in memory and trimmed).
-        meta.orderHost = ev.order.from.host;
-        meta.turns = Math.max(meta.turns + 1, ev.order.turn);
-        if (firstTurn) {
-          meta.summary = summarize(ev.order.body);
-          meta.summaryTurn = ev.order.turn;
-        }
-        for (const a of ev.order.attachments ?? []) {
-          const list = (meta.attachments ??= []);
-          if (list.length < MAX_META_ATTACHMENTS && !list.some((x) => x.id === a.id)) list.push(a);
-        }
-        meta.turnStartedAt = ev.order.createdAt;
-        meta.origin = ev.order.origin;
-        meta.via = ev.order.via;
-        meta.provenanceVerified = ev.order.provenanceVerified;
-        meta.reason = undefined;
-        meta.router = undefined;
-        meta.status = "routing";
-        // r57: keep the names of this turn's parties before the per-turn lists reset.
-        if (!firstTurn) {
-          const earlier = new Map((meta.earlierAddresses ?? []).map((e) => [e.agentId, e.address]));
-          // Refresh the position of a party seen again, so the bound evicts the least recent first.
-          for (const [agentId, address] of recordedAddresses({ ...meta, earlierAddresses: undefined })) { earlier.delete(agentId); earlier.set(agentId, address); }
-          const kept = [...earlier].slice(-MAX_EARLIER_ADDRESSES).map(([agentId, address]) => ({ agentId, address }));
-          if (kept.length) meta.earlierAddresses = kept;
-        }
-        meta.replies = [];
-        meta.declines = [];
-        meta.targetStates = [];
-        meta.closedAt = undefined;
-        meta.finalReplyAt = undefined;
-        if (ev.type === "order.replaced") {
-          meta.mode = ev.decision.mode;
-          meta.reason = ev.decision.reason;
-          meta.router = ev.decision.router;
-          meta.status = "delivering";
-          for (const id of ev.decision.targets) {
-            if (!meta.targets.includes(id)) meta.targets.push(id);
-            setTargetState(id, "pending");
-          }
-        }
-      }
-      return meta;
-    }
-    // Late events from an earlier turn are recorded but do not change the Thread's state.
-    if (env.orderId !== meta.orderId) return meta;
-    switch (ev.type) {
-      case "order.routed":
-        meta.mode = ev.decision.mode;
-        meta.reason = ev.decision.reason;
-        meta.router = ev.decision.router;
-        for (const id of ev.decision.targets) if (!meta.targets.includes(id)) meta.targets.push(id);
-        for (const id of ev.decision.targets) setTargetState(id, "pending");
-        meta.status = "delivering";
-        break;
-      case "order.delivered":
-        if (meta.closedAt !== undefined) break;
-        if (!meta.targets.includes(ev.agentId)) meta.targets.push(ev.agentId);
-        setTargetState(ev.agentId, "pending");
-        break;
-      case "order.acked":
-        if (meta.status === "delivering" || meta.status === "routing") meta.status = "working";
-        if (meta.clarification && meta.turns > 1 && ev.agentId === meta.from.id) meta.clarification.acknowledged = true;
-        setTargetState(ev.agentId, "acked", true);
-        break;
-      case "order.replied":
-      case "order.overridden":
-      case "order.final-accepted": {
-        const reply = orderReplyView(ev);
-        if (!reply) break;
-        meta.firstReplyAt ??= env.at;
-        // #237: remember when this Order last answered (an operator override included: a person
-        // closing the loop is also a result). A reply after all child work is a report.
-        if (reply.final) meta.finalReplyAt = env.at;
-        if (reply.final) {
-          pushBounded(meta.replies, { agentId: reply.agentId, address: addr(reply.agentId), text: reply.text.slice(0, 600), at: env.at, ...(reply.source ? { source: reply.source } : {}) }, MAX_META_REPLIES);
-          if (meta.closedAt === undefined) setTargetState(reply.agentId, ev.type === "order.overridden" ? "overridden" : "replied");
-        }
-        break;
-      }
-      case "order.declined":
-        // A grace skip is not a decline: with a late reply the same agent would sit in both lists (#101).
-        // r55: `unavailable` (waiting at a dialog, timed out, shutting down) is not "this is not mine".
-        if (!ev.skipped) pushBounded(meta.declines, { agentId: ev.agentId, address: addr(ev.agentId), reason: ev.reason.slice(0, 300), at: env.at, ...(ev.unavailable ? { unavailable: true, ...(typeof ev.started === "boolean" ? { started: ev.started } : {}) } : {}) }, MAX_META_DECLINES);
-        setTargetState(ev.agentId, ev.skipped ? "skipped" : "declined");
-        break;
-      case "order.failed":
-        if (ev.agentId) setTargetState(ev.agentId, "failed");
-        break;
-      case "order.closed":
-        meta.status = ev.status;
-        meta.closedAt = env.at;
-        break;
-      case "order.reported": {
-        meta.reportedOrderId = env.orderId;
-        // #292: the conclusion itself, not only the fact that one exists. Bounded in the row; the
-        // whole text stays in the journal (`cafe thread`, `--order`).
-        meta.finalReport = this.finalReportOf(env, ev, meta.orderId === env.orderId && meta.status === "cancelled");
-        break;
-      }
-    }
+    if (ev.type === "order.created" || ev.type === "order.replaced") this.knownOrders.set(ev.order.orderId, ev.order);
+    applyThreadState(meta, env, (id) => this.registry.get(id)?.address, summarize);
     return meta;
   }
 
@@ -7092,14 +6917,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** #292: the row copy of a result report (bounded; the journal keeps the whole text). */
   private finalReportOf(env: ThreadEnvelope, ev: { agentId: string; text: string }, afterCancel: boolean, address?: string): NonNullable<ThreadMeta["finalReport"]> {
-    const text = ev.text.length > REPORT_META_CHARS ? ev.text.slice(0, REPORT_META_CHARS) : ev.text;
-    const known = this.registry.get(ev.agentId)?.address ?? address;
-    return {
-      orderId: env.orderId, agentId: ev.agentId, at: env.at, text,
-      ...(known ? { address: known } : {}),
-      ...(text.length < ev.text.length ? { truncated: true, length: ev.text.length } : {}),
-      ...(afterCancel ? { afterCancel: true } : {}),
-    };
+    return reportPreview(env, ev, afterCancel, this.registry.get(ev.agentId)?.address ?? address);
   }
 
   /**
@@ -8965,29 +8783,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
 
   summaryMeta(meta: ThreadMeta): ThreadMeta {
-    const all = meta.replies ?? [];
-    const kept = all.slice(-3);
-    const clipped = kept.some((r) => String(r.text ?? "").length > 160);
-    // r55 (#292): a report of an earlier turn is not this turn's conclusion; the list omits it.
-    const { finalReport: _stored, ...state } = this.withClarificationState(meta);
-    return {
-      ...state,
-      replies: kept.map((r) => {
-        const text = String(r.text ?? "");
-        return { ...r, text: text.length > 160 ? `${text.slice(0, 159)}…` : text };
-      }),
-      // #212: say when the list view is not the whole story, so a clipped reply is not read as final.
-      ...(clipped ? { repliesTruncated: true } : {}),
-      ...(all.length > kept.length ? { repliesOmitted: all.length - kept.length } : {}),
-      declines: (meta.declines ?? []).slice(-3).map((d) => {
-        const reason = String(d.reason ?? "");
-        return { ...d, reason: reason.length > 160 ? `${reason.slice(0, 159)}…` : reason };
-      }),
-      // #292: the list keeps the conclusion visible, clipped like a reply but with its full length.
-      ...(meta.finalReport && currentFinalReport(meta) ? { finalReport: meta.finalReport.text.length > 600
-        ? { ...meta.finalReport, text: `${meta.finalReport.text.slice(0, 599)}…`, truncated: true, length: meta.finalReport.length ?? meta.finalReport.text.length }
-        : meta.finalReport } : {}),
-    };
+    return clipThreadSummary(this.withClarificationState(meta));
   }
 
   snapshot(channel?: string) {
@@ -9017,7 +8813,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const reports = await link.request<ThreadEnvelope[]>("thread/reports", { threadId: meta.threadId, orderId }, 2000);
       for (const env of reports) {
         if (env.threadId !== meta.threadId || (orderId && env.orderId !== orderId) || env.event.type !== "order.reported") continue;
-        if (!this.store.findLastEvent(meta.file, (event) => event.eventId === env.eventId)) this.recordEvent(env, { from: link, skipTrack: true });
+        if (!this.store.findEventById(meta.file, env.eventId)) this.recordEvent(env, { from: link, skipTrack: true });
       }
     } catch {
       // Local reports remain readable while Root is unavailable.

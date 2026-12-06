@@ -1,7 +1,7 @@
 import type { ServerResponse } from "node:http";
 import type { ThreadEnvelope } from "@cafe/protocol";
 
-export interface SseWriterOptions {
+interface SseWriterOptions {
   /** How many bytes may wait for `drain` before the connection is declared too slow. */
   maxQueuedBytes?: number;
   /** How many frames may wait for `drain` before the connection is declared too slow. */
