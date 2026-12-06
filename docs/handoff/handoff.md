@@ -265,6 +265,7 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **刻意保留。** `journal-index.ts`、`confirmAssignmentAppend`、`pending_events`、`noLock` 都**不删**：R4 的工作量断言依赖索引计数器，witness 路径尚未并入投影。S6（有界启动补齐）、S7（退场）、S8（C/D 收敛）、S9（隔离 SQLite 演练）留给下一轮，各有独立计划。
 - **重启后仍有效。** 投影存在 SQLite 里并带字节游标，重开 Store 直接作答、无需重建、无 stale（`tests/order-projection.test.ts` 钉住）。
 - **验证。** 全量 290 文件 / 1,825 通过 / 2 默认跳过；typecheck、离线路由 67/67、Web 构建、离线打包冒烟全通过。本机 Root 已重启，`cafe doctor` 无失败（1 条既有 Pi 入口警告），teamlab 4/4 在线、0 open。
+- **集成/推送。** 本轮全部提交直接落在本地 `main`（无分支合并），全量复测 290 文件 / 1,827 通过 / 2 默认跳过后普通推送 `origin/main`（本轮授权已使用）。远端 ref 与本地一致。下一次 push、release、权威切换仍需单独授权。
 - **Ledger recommendations（外部台账未读未改）:**
   - #319 → keep open. 记录路线 B、具名事实端口、派生投影与实测读数；S6–S9 未做，无全仓减半结论。
   - #321 → keep open. P0 投影不是 SQLite 权威；真实创建/续单的持久提交链未做。
