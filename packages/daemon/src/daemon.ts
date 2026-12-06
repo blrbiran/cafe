@@ -8432,19 +8432,18 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const order = this.findParentOrder(orderId, threadId);
     const closed = this.closingEvent(threadId, orderId)?.event;
     if (order?.threadId !== threadId || closed?.type !== "order.closed") return undefined;
-    const reported = this.store.findLastEvent(meta.file, (env) => env.orderId === orderId && env.event.type === "order.reported");
     // #237: `meta.finalReplyAt` describes the latest turn; this projection is about an exact
-    // (possibly earlier) Order, so read that Order's own last final reply from the journal.
-    const ownFinal = this.store.findLastEvent(meta.file, (env) =>
-      env.orderId === orderId && orderReplyView(env.event)?.final === true);
+    // (possibly earlier) Order, so read that Order's own markers from the journal. Round 82: one
+    // reverse pass instead of two, over one snapshot of the file.
+    const markers = this.store.readOrderResultMarkers(meta.file, orderId);
     return {
       ...meta,
       orderId,
       from: order.from,
       origin: order.origin,
       status: closed.status,
-      reportedOrderId: reported ? orderId : undefined,
-      ...(ownFinal ? { finalReplyAt: ownFinal.at } : { finalReplyAt: undefined }),
+      reportedOrderId: markers.reported ? orderId : undefined,
+      ...(markers.finalReplyAt !== undefined ? { finalReplyAt: markers.finalReplyAt } : { finalReplyAt: undefined }),
     };
   }
 

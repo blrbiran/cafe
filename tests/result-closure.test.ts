@@ -98,6 +98,34 @@ it("keeps a pre-creation final as metadata evidence, not as a reply", async () =
   expect(result.taskStatus).toBe(projectTaskStatus(live, []));
 });
 
+// Round 82: one exact historical read used to run two independent reverse scans for its markers.
+// Count the work, not the clock: the merged store call replaces both findLastEvent predicates.
+it("resolves an exact historical Order with one merged marker read", async () => {
+  const d = await startDaemon("exact-markers", { mode: "root" });
+  cleanup.push(d.stop);
+  const asker = new CafeClient({ daemon: d.addr });
+  cleanup.push(() => asker.close());
+  await asker.connect(identity("asker"));
+  const worker = await barista(d.addr, identity("worker"), async (h) => { await h.ack(); await h.reply("first answer"); });
+  cleanup.push(() => worker.client.close());
+  const first = await asker.ask({ body: "first", to: "worker" });
+  await waitFor(() => d.daemon.closingEvent(first.threadId, first.orderId)?.event.type === "order.closed");
+  const second = await asker.ask({ body: "second", to: "worker", threadId: first.threadId });
+  await waitFor(() => d.daemon.closingEvent(second.threadId, second.orderId)?.event.type === "order.closed");
+
+  const daemon = d.daemon as unknown as { taskOrderMeta: (t: string, o: string) => ThreadMeta | undefined };
+  const lastEvent = vi.spyOn(d.daemon.store, "findLastEvent");
+  const markers = vi.spyOn(d.daemon.store, "readOrderResultMarkers");
+  try {
+    expect(daemon.taskOrderMeta(second.threadId, first.orderId)).toMatchObject({ orderId: first.orderId, status: "done", reportedOrderId: undefined });
+    expect(markers).toHaveBeenCalledTimes(1);
+    expect(lastEvent).not.toHaveBeenCalled();
+  } finally {
+    lastEvent.mockRestore();
+    markers.mockRestore();
+  }
+});
+
 /** #197/#236: a human front door that delegated agent work and only wrote a final reply has no way to
  * close its taskStatus; the human-owner report is that exit, and pendingChildren is real. */
 describe("result closure for a human front door (#197/#236)", () => {

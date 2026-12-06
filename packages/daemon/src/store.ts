@@ -44,6 +44,12 @@ interface FollowupProgress {
   state: unknown;
 }
 
+/** The exact-Order history markers, read together (Round 82). */
+export interface OrderResultMarkers {
+  reported: boolean;
+  finalReplyAt: number | undefined;
+}
+
 export interface StoredOrderAssignment {
   orderId: string;
   threadId: string;
@@ -1105,6 +1111,24 @@ export class Store {
       return false;
     });
     return { events: newestFirst.reverse(), hasMore, hiddenHeartbeats };
+  }
+
+  /**
+   * The two history markers an exact Order result needs, from one reverse pass of one journal
+   * snapshot: whether it has a report, and the `at` of its last appended final reply. The two old
+   * predicates ran as separate scans that each opened the file at its own length; a merged pass
+   * observes one file extent, so parity is stated against the same snapshot.
+   */
+  readOrderResultMarkers(file: string, orderId: string): OrderResultMarkers {
+    let reported = false;
+    let finalReplyAt: number | undefined;
+    this.scanBackward(file, (env) => {
+      if (env.orderId !== orderId) return false;
+      if (!reported && env.event.type === "order.reported") reported = true;
+      if (finalReplyAt === undefined && orderReplyView(env.event)?.final === true) finalReplyAt = env.at;
+      return reported && finalReplyAt !== undefined;
+    });
+    return { reported, finalReplyAt };
   }
 
   /** The last appended close view for this Order, including a replacement of that exact Order. */
