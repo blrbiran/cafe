@@ -10,7 +10,18 @@
 
 门控下新增的普通创建不再直接 `emitEvent(order.created)`，而是显式拆成：`localEnvelope(order, {type:"order.created", order}, actor, reserved.eventId)` → `prepareCreationWitness` → 落行 → `recordEvent(env)`。行只在**首个 journal 字节之前**、且在 envelope 完整构造之后写入；新建 Thread 用确定性 stage 名（`.cafe-witness-<reservedOrderId>`）创建空的 staged 文件，重试时复用仍为空的同名 stage；既有文件则直接对原文件准备。随后一次性写入 `(principalKind, principalId, requestKey, fingerprint, reservedThreadId, reservedOrderId, witness, journalPath, createdAt, expiresAt, state = reserved)`。`journalPath` 由 `meta.file` 记录并限制在 `Home/sessions/` 内，创建前不再有次级 await。插入失败（容量）在首字节前拒绝。该门控下 `writeRecordedEvent` 对 `order.created` 的 `appendEvent` 改为 `appendWitnessedFrame(file, witness, Buffer.from(JSON.stringify(env)+"\n"))`，它是唯一写入者；见证未落行就绝不追加。只有 `inspectJournalWitness` 返回 `unwritten` 且指纹相符时才允许复用预留 ID；重试在新边界重算见证并更新该行。
 
-## 提交后原响应、失败与重启
+## 提交后原响应、失败与重启（独立审查后修订）
+
+**审查发现的核心矛盾**：B 的 `inspectOpen` 只接受 `baseLength` 或 `baseLength+frameLength` 两种文件尺寸；真实入口在 `order.created` 之后毫秒级就追加 `order.routed`/`order.failed`/`order.closed`。若行停留在 `reserved` 而 journal 已有后缀，见证判 `unknown`，最常见的 kill 窗口全部落空。修订：
+
+- **`committed` 在追加边界同步推进**：`appendWitnessedFrame` 返回 `complete` 的同一同步窗口内把行推进为 `committed`，先于任何后续 journal 写与 await。由此 `reserved` 行按构造不可能面对后缀。
+- **失败结算与重启结算只检查仍为 `reserved` 的行**；`committed`/`responded` 行信任行内事实（结构校验 ID 与 witness 一致），查询不重读 journal。「witness unknown → unresolved」只作用于 `reserved` 行。
+- **投影缺口**：kill 落在追加完成与 `writeMeta` 之间时，journal 有帧而 SQLite 无 Thread 行，`recover()` 的 `openThreadsPage` 永远看不到它。`settleReservedRequests()` 对判成 `committed` 的行先做有界投影修复（把见证帧重放进 meta），再进 `recover()`；否则「committed 但执行计数永远 0」。
+- **POST 重试语义**（门控下 durable 行是唯一裁决者，Map 让位）：`responded` → 原响应；`committed` → `order_committed` 错误（带原两 ID，指引读结果，不二次创建）；`unwritten` 且指纹相符 → 复用预留 ID 重试；`unknown`/`reserved` → `request_unresolved`；过期行允许同键新预约整行替换（与今天 Map 过期后新建一致），过期+指纹不同 → `conflict` 优先。
+- **WS principal  durability**：Agent 重启后 agentId 会变，除非用 resumeProof 恢复；WS 验收腿必须用 `managedAgentResumeStore` 的 proof-backed resume，否则重试是 `not_found`+第二单。跨传输查询（HTTP 创建、WS 查询）按 principal kind 不同本来就是 `not_found`，写明by design。
+- **附件与容量顺序**：`commitAttachments` 在边界前搬 blob；容量拒绝必须发生在附件提交之前，stage 名由请求键派生（`.cafe-witness-<requestKeyHash>`）而非每次新 reservedOrderId，重试复用同名空 stage，拒绝路径清理孤儿 stage。
+- **启动顺序**：`settleReservedRequests()` 还必须先于 `repairInterruptedCancellations()`（`index.ts:328`，它会写 journal）。
+- **容量退场**：未决行不按 TTL 淘汰，但 1000 条卡死会永久阻塞键控创建；提供 operator 可见的退场命令（列出+按 ID 显式退役），本片至少列出。门控关闭的 404 不带 `state` 字段（能力判别）；查询 handler 绕过通用 RpcError 映射直接发 200-unresolved 与带 state 的 404。attachmentIds-only 指纹假设 artifact id 每次上传不可变（现状如此），写明。
 
 `appendWitnessedFrame` 返回 `complete` 后才把行推进为 `committed`。`createOrderInner` 返回后、对调用方发送前，把原响应 `{threadId, orderId, decision}`（精确两个 ID 与当时公开的 `RoutingDecision`）持久化为 `responded`；读取时须再次校验 ID 与 witness 一致、`RoutingDecision.safeParse` 通过，否则 `unresolved`，绝不从当前路由推算旧响应。
 
@@ -30,12 +41,17 @@ HTTP 用 `GET /api/orders/request?key=…`，注册 WS 用 `order/lookup`，两�
 
 本片只接普通新建；跟进、升级、替换、无键入口、Connector/Discord 消费与跨 Host 重连都在后续切片。门控关闭时不建 `request_records` 表、不注册方法、不加路由。fixture 表预算：最多 1000 行；单行 witness/evidence ≤ 8 KiB、原响应 ≤ 64 KiB；终态保留至少 10 分钟（沿用幂等窗口），未决/未写行不按普通 TTL 淘汰；表满时只在首字节前拒绝新预约，既有键仍可查询。见证/查询的读字节上限复用 B 的有界缓冲。
 
-## 验收
+## 验收（按断点拆分，独立审查后修订）
 
-- 真实 HTTP 与已注册 WS 各做一次丢响应：在 journal 出现该 `order.created` 完整帧后 `SIGKILL` 守护进程；重启后同键同指纹重试（POST）与查询（GET / `order/lookup`）返回原两 ID 与原 decision，journal 中该 scope 仍只有一条创建帧，投递/执行计数仍为 1。
-- 等键改正文或附件顺序 → `conflict`（HTTP 409，WS 同）；另一 principal 即使知道键 → `not_found`；未 provision 的有效人类凭据 → `not_found` 且不新增 principal 行。
-- 三个断点：预约行已落、journal 未写 → 查询 `unwritten` 且 ID 可复用；完整帧已落、原响应未落 → `committed`，重试不二次追加；原响应已落、未发送 → `responded` 原值返回。另一进程全程只读，核对 DB 摘要与 journal 字节未被查询修改。
-- 门控关闭：POST/WS 创建、幂等 Map、`/api/orders/request` 404、`order/lookup` `unknown_method`、无新表，均与今天一致。旧服务端 404 只判能力缺失。
+分三阶段交付，每阶段独立记账：
+
+**Stage 1（夹具，先证核心选择）**：在 `k1b-strict-witness.test.ts` 加一个「见证帧之后已追加后缀」的 crash 臂，证明今天 inspect → unknown；然后实现同步 committed-at-boundary + reserved-only 检查 + 已结算行信任，证明 (i) reserved 行按构造无后缀，(ii) kill 在 `order.routed` 之后 → 查询 `committed`。
+
+**Stage 2（真实 POST，门控开）**：三个断点各自期望——kill-after-responded → 原 decision；kill-after-created-before-responded → `committed {threadId, orderId, eventId}`（**无 decision**，响应尚未持久化）；预约后未写 → `unwritten` 可复用。另加 append-before-writeMeta 的 kill 证明投影修复后投递/执行计数 1。Map/durable 优先级与过期替换各有用例。
+
+**Stage 3（读面）**：GET 与 `order/lookup` 同一结果；等键改正文或附件顺序 → `conflict`（HTTP 409，WS 同）；另一 principal → `not_found`；未 provision 的有效人类凭据 → `not_found` 且不新增 principal 行；旧服务端 404 只判能力缺失；另一进程全程只读核对 DB 摘要与 journal 字节；容量饱和时既有键仍可查询。WS 腿用 proof-backed resume。
+
+门控关闭：POST/WS 创建、幂等 Map、`/api/orders/request` 404（无 state）、`order/lookup` `unknown_method`、无新表，均与今天一致。
 
 ## 与已撤回接线的区别
 
