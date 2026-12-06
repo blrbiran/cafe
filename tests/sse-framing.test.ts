@@ -32,7 +32,7 @@ it("Connector defers malformed JSON until iteration reaches it in the same body 
   }
 });
 
-it("Connector yields the valid named frame before rejecting the following malformed frame", async () => {
+it("Connector skips a named frame and rejects the following malformed frame", async () => {
   const env = {
     eventId: "e-1", threadId: "t-1", orderId: "o-1", host: "fixture", at: 1,
     event: { type: "order.reported", agentId: "a-1", text: "中文🙂" },
@@ -54,7 +54,7 @@ it("Connector yields the valid named frame before rejecting the following malfor
     if (!addr || typeof addr === "string") throw new Error("expected a loopback TCP address");
     const client = new CafeHttpClient({ daemon: `127.0.0.1:${addr.port}`, token: "fixture", connectorKey: "fixture" });
     const stream = client.streamThread("t-1", { orderId: "o-1", signal: AbortSignal.timeout(5_000) });
-    await expect(stream.next()).resolves.toEqual({ value: env, done: false });
+    // The named frame is a control notice, not an envelope; iteration reaches the malformed frame.
     await expect(stream.next()).rejects.toBeInstanceOf(SyntaxError);
   } finally {
     const closed = new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));

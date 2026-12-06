@@ -1159,9 +1159,10 @@ program
       }
       const decoder = new CafeSseDecoder();
       for await (const chunk of res.body as any as AsyncIterable<Uint8Array>) {
-        for (const { id, data } of decoder.push(chunk)) {
+        for (const { id, data, event: named } of decoder.push(chunk)) {
           if (id !== undefined) lastId = id;
-          if (data === undefined) continue;
+          // A named frame (`gap`) is a control notice, not a Thread envelope.
+          if (named !== undefined || data === undefined) continue;
           const env = JSON.parse(data) as ThreadEnvelope;
           if (JSON_OUT) {
             console.log(JSON.stringify(env));

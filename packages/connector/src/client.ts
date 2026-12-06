@@ -1,6 +1,6 @@
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { callerCredentialTransport } from "@cafe/protocol/urls";
-import { CafeSseDecoder } from "@cafe/protocol/sse";
+import { CafeSseDecoder, sseEnvelopes } from "@cafe/protocol/sse";
 
 export interface CafeHttpClientOptions {
   /** `host:port` (or `http(s)://host:port`); defaults to CAFE_DAEMON or 127.0.0.1:4777. */
@@ -153,9 +153,8 @@ export class CafeHttpClient {
     }
     const decoder = new CafeSseDecoder();
     for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
-      for (const { data } of decoder.push(chunk)) {
-        if (data === undefined) continue;
-        yield JSON.parse(data) as ThreadEnvelope;
+      for (const env of sseEnvelopes<ThreadEnvelope>(decoder.push(chunk))) {
+        yield env;
       }
     }
   }

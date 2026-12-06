@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { cancelWaitingLines, declineStartedNote, orderReplyView, type AgentRecord, type Attachment, type CancelResult, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { callerCredentialTransport } from "@cafe/protocol/urls";
-import { CafeSseDecoder } from "@cafe/protocol/sse";
+import { CafeSseDecoder, sseEnvelopes } from "@cafe/protocol/sse";
 import type { DaemonRequest } from "./daemon-http.ts";
 
 /** Below Claude Code's 2-minute auto-background and Codex's 300 s tool timeout (v3-1 Q77). */
@@ -197,9 +197,7 @@ export function runMcp(opts: McpOptions): Promise<void> {
       if (!res.ok || !res.body) throw new ToolError(`cannot follow thread ${threadId}: ${res.status}`);
       const decoder = new CafeSseDecoder();
       for await (const chunk of res.body as any as AsyncIterable<Uint8Array>) {
-        for (const { data } of decoder.push(chunk)) {
-          if (data === undefined) continue;
-          const env = JSON.parse(data) as ThreadEnvelope;
+        for (const env of sseEnvelopes<ThreadEnvelope>(decoder.push(chunk))) {
           if (env.orderId !== orderId) continue;
           const e = env.event;
           const reply = orderReplyView(e);

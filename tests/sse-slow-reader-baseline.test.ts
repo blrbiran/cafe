@@ -3,23 +3,23 @@ import type { ThreadEnvelope } from "@cafe/protocol";
 import { expect, it, vi } from "vitest";
 import { startDaemon, waitFor } from "./helpers.ts";
 
-it("legacy UI notification writer queues more frames after a real slow socket signals backpressure", async () => {
+it("bounded UI writer stops at the cap and disconnects a real slow socket", async () => {
   const d = await startDaemon("sse-slow-baseline", { mode: "root", bind: "127.0.0.1", config: { discovery: false } });
   const route = "/api/events?baseline=paused";
   let request: ReturnType<typeof get> | undefined;
   let response: IncomingMessage | undefined;
   let writes = 0;
   let refused = 0;
-  let peakQueued = 0;
-  let highWaterMark = 0;
+  let gapWritten = false;
   const write = ServerResponse.prototype.write;
   const spy = vi.spyOn(ServerResponse.prototype, "write").mockImplementation(function (this: ServerResponse, ...args: Parameters<ServerResponse["write"]>) {
     const ready = write.apply(this, args);
-    if (this.req.url === route && typeof args[0] === "string" && args[0].startsWith("id: fixture-")) {
-      writes++;
-      if (!ready) refused++;
-      peakQueued = Math.max(peakQueued, this.writableLength);
-      highWaterMark = this.writableHighWaterMark;
+    if (this.req.url === route && typeof args[0] === "string") {
+      if (args[0].startsWith("id: fixture-")) {
+        writes++;
+        if (!ready) refused++;
+      }
+      if (args[0].startsWith("event: gap") && args[0].includes("slow_consumer")) gapWritten = true;
     }
     return ready;
   });
@@ -52,10 +52,13 @@ it("legacy UI notification writer queues more frames after a real slow socket si
       };
       d.daemon.emit("thread", env, undefined);
     }
-    expect(writes).toBe(frameCount);
-    expect(refused).toBeGreaterThan(1);
-    expect(highWaterMark).toBeGreaterThan(0);
-    expect(peakQueued).toBeGreaterThan(2 * highWaterMark);
+    // The writer stops after the first refused write and holds at most its byte cap; the rest of the
+    // burst never reaches the kernel/Node buffer. The connection is ended with an explicit gap.
+    expect(writes).toBeLessThan(frameCount);
+    expect(writes).toBeLessThanOrEqual(4);
+    expect(refused).toBeGreaterThan(0);
+    expect(gapWritten).toBe(true);
+    await waitFor(() => d.daemon.streamCounts.sse === 0);
     const healthy = await fetch(`http://${d.addr}/api/health`, { signal: AbortSignal.timeout(8000) });
     expect(healthy.ok).toBe(true);
   } finally {
