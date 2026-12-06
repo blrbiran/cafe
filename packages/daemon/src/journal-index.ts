@@ -1,4 +1,4 @@
-import { readFileSync, statSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readSync, statSync, type Stats } from "node:fs";
 import type { OrderAssignment, OrderAssignmentReference, ThreadEnvelope } from "@cafe/protocol";
 
 /**
@@ -29,6 +29,8 @@ export interface JournalIndexStats {
   /** Journal lines and bytes actually read through the index since process start. */
   readLines: number;
   readBytes: number;
+  /** Bytes obtained from the file descriptor, including read-ahead and line-boundary checks. */
+  readIoBytes: number;
 }
 
 export interface JournalIndexEntry {
@@ -36,6 +38,8 @@ export interface JournalIndexEntry {
   bytes: number;
   offsets: number[];
   byOrder: Map<string, number[]>;
+  byEventId: Map<string, number>;
+  eventIdsReliable: boolean;
   byAssignment: Map<string, number[]>;
   /** Events that are `order.replaced` for an earlier Order (matched by `previousOrderId`). */
   replacementOf: Map<string, number[]>;
@@ -74,11 +78,22 @@ const assignmentsOf = (env: ThreadEnvelope): Array<OrderAssignment | OrderAssign
   }
 };
 
+export function fileSignature(stat: Stats): string {
+  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+}
+
+function noteEventId(entry: JournalIndexEntry, env: ThreadEnvelope, offset: number): void {
+  if (typeof env.eventId !== "string") {
+    entry.eventIdsReliable = false;
+    return;
+  }
+  entry.byEventId.set(env.eventId, entry.byEventId.has(env.eventId) ? -1 : offset);
+}
+
 /** The stat signature that makes a cached index stale when the file is appended, replaced or truncated. */
 function signatureOf(file: string): string | undefined {
   try {
-    const stat = statSync(file);
-    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+    return fileSignature(statSync(file));
   } catch {
     return undefined;
   }
@@ -97,6 +112,7 @@ export class JournalIndex {
   private evictionCount = 0;
   private readLines = 0;
   private readBytes = 0;
+  private readIoBytes = 0;
 
   constructor(opts: JournalIndexOptions = {}) {
     this.maxFileBytes = Math.max(0, opts.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES);
@@ -157,7 +173,11 @@ export class JournalIndex {
     let size = -1;
     try {
       const stat = statSync(file);
-      current = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+      if (!preSignature.startsWith(`${stat.dev}:${stat.ino}:`)) {
+        this.drop(file);
+        return;
+      }
+      current = fileSignature(stat);
       size = stat.size;
     } catch {
       this.drop(file);
@@ -165,7 +185,8 @@ export class JournalIndex {
     }
     // `offset` is the new line's start. The cached entry must describe exactly the bytes that were
     // on disk before this append, and the append must have produced exactly the expected size.
-    if (entry.bytes !== preSize || size !== expectedSize || offset < preSize) {
+    if (entry.bytes !== preSize || size !== expectedSize || offset < preSize ||
+        size > this.maxFileBytes || entry.offsets.length >= this.maxLinesPerFile) {
       this.drop(file);
       return;
     }
@@ -175,6 +196,7 @@ export class JournalIndex {
       return;
     }
     entry.offsets.push(offset);
+    noteEventId(entry, env, offset);
     const event = env.event;
     push(entry.byOrder, env.orderId, offset);
     for (const assignment of assignmentsOf(env)) push(entry.byAssignment, assignment.assignmentId, offset);
@@ -201,6 +223,7 @@ export class JournalIndex {
       evictions: this.evictionCount,
       readLines: this.readLines,
       readBytes: this.readBytes,
+      readIoBytes: this.readIoBytes,
     };
   }
 
@@ -210,22 +233,39 @@ export class JournalIndex {
     this.readBytes += bytes;
   }
 
+  noteReadIo(bytes: number): void {
+    this.readIoBytes += bytes;
+  }
+
   private build(file: string, signature: string): JournalIndexEntry | undefined {
     let buf: Buffer;
+    let fd: number | undefined;
     try {
-      const stat = statSync(file);
-      if (stat.size > this.maxFileBytes) return undefined;
-      buf = readFileSync(file);
-      // A concurrent append between stat and read means the signature no longer describes `buf`.
-      if (buf.length !== stat.size) return undefined;
+      const named = statSync(file);
+      if (!named.isFile() || named.size > this.maxFileBytes || fileSignature(named) !== signature) return undefined;
+      fd = openSync(file, "r");
+      if (fileSignature(fstatSync(fd)) !== signature) return undefined;
+      // Read exactly the checked size: a concurrent grow cannot enlarge this allocation.
+      buf = Buffer.allocUnsafe(named.size);
+      let at = 0;
+      while (at < buf.length) {
+        const n = readSync(fd, buf, at, buf.length - at, at);
+        if (!n) return undefined;
+        at += n;
+      }
+      if (fileSignature(fstatSync(fd)) !== signature || signatureOf(file) !== signature) return undefined;
     } catch {
       return undefined;
+    } finally {
+      if (fd !== undefined) closeSync(fd);
     }
     const entry: JournalIndexEntry = {
       signature,
       bytes: buf.length,
       offsets: [],
       byOrder: new Map(),
+      byEventId: new Map(),
+      eventIdsReliable: true,
       byAssignment: new Map(),
       replacementOf: new Map(),
     };
@@ -235,8 +275,13 @@ export class JournalIndex {
       entry.offsets.push(start);
       try {
         const parsed: unknown = JSON.parse(buf.subarray(start, end).toString("utf8"));
-        if (!isEnvelope(parsed)) return;
+        if (!isEnvelope(parsed)) {
+          // The exact compatibility scan may observe a valid JSON non-envelope (including null).
+          entry.eventIdsReliable = false;
+          return;
+        }
         const env = parsed;
+        noteEventId(entry, env, start);
         push(entry.byOrder, env.orderId, start);
         for (const assignment of assignmentsOf(env)) push(entry.byAssignment, assignment.assignmentId, start);
         const event = env.event;
@@ -254,7 +299,7 @@ export class JournalIndex {
     // A valid final JSON line without a trailing LF is still a journal record (`readEvents` and
     // `scanBackward` both accept it). A later append adds a separator; the offset stays valid.
     if (start < buf.length) take(buf.length);
-    return entry;
+    return entry.offsets.length <= this.maxLinesPerFile ? entry : undefined;
   }
 
   private replaceSignature(file: string, entry: JournalIndexEntry, signature: string | undefined, size: number): void {

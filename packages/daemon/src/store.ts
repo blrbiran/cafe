@@ -4,7 +4,7 @@ import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { DEFAULT_CHANNEL, orderReplyView, threadParticipants, threadParticipantsFromEvents, type AgentRecord, type HostIdentity, type OrderAssignment, type OrderAssignmentReference, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { orderCloseView } from "./event-preparation.ts";
-import { JournalIndex, type JournalIndexOptions, type JournalIndexStats } from "./journal-index.ts";
+import { JournalIndex, fileSignature, type JournalIndexOptions, type JournalIndexStats } from "./journal-index.ts";
 
 /** Decode a Thread's metadata; a Thread written before channels existed is a default-channel Thread. */
 function threadMeta(raw: string): ThreadMeta {
@@ -736,7 +736,7 @@ export class Store {
       const size = pre.size;
       // The signature of the bytes the index must already describe, taken from the open fd so a
       // non-assignment append adds no extra stat and a concurrent writer still invalidates.
-      const preSignature = `${pre.dev}:${pre.ino}:${pre.size}:${pre.mtimeMs}:${pre.ctimeMs}`;
+      const preSignature = fileSignature(pre);
       const tail = Buffer.alloc(1);
       // Preserve a torn record as-is and separate it from the next complete record.
       const separator = size > 0 && readSync(fd, tail, 0, 1, size - 1) === 1 && tail[0] !== 0x0a ? "\n" : "";
@@ -792,7 +792,7 @@ export class Store {
    * `undefined` on any doubt (not a line start, unreadable, unparseable) so the caller can fall
    * back to the authoritative scan instead of treating a stale offset as evidence.
    */
-  private readEnvelopesAt(file: string, offsets: number[]): ThreadEnvelope[] | undefined {
+  private readEnvelopesAt(file: string, offsets: number[], signature?: string): ThreadEnvelope[] | undefined {
     if (!offsets.length) return [];
     let fd: number;
     try {
@@ -802,13 +802,17 @@ export class Store {
     }
     const out: ThreadEnvelope[] = [];
     try {
-      const size = fstatSync(fd).size;
+      const stat = fstatSync(fd);
+      if (signature !== undefined && fileSignature(stat) !== signature) return undefined;
+      const size = stat.size;
       const chunk = Buffer.alloc(64 * 1024);
       for (const offset of offsets) {
         if (offset < 0 || offset >= size) return undefined;
         if (offset > 0) {
           const previous = Buffer.alloc(1);
-          if (readSync(fd, previous, 0, 1, offset - 1) !== 1 || previous[0] !== 0x0a) return undefined;
+          const before = readSync(fd, previous, 0, 1, offset - 1);
+          this.journalIndex?.noteReadIo(before);
+          if (before !== 1 || previous[0] !== 0x0a) return undefined;
         }
         let pos = offset;
         const parts: Buffer[] = [];
@@ -816,7 +820,8 @@ export class Store {
         let complete = false;
         while (pos < size) {
           const count = readSync(fd, chunk, 0, Math.min(chunk.length, size - pos), pos);
-          if (!count) break;
+          this.journalIndex?.noteReadIo(count);
+          if (!count) return undefined;
           const part = chunk.subarray(0, count);
           const newline = part.indexOf(0x0a);
           if (newline >= 0) {
@@ -839,6 +844,7 @@ export class Store {
         out.push(env);
         this.journalIndex?.noteRead(1, length + (complete ? 1 : 0));
       }
+      if (signature !== undefined && (fileSignature(fstatSync(fd)) !== signature || fileSignature(statSync(file)) !== signature)) return undefined;
     } catch {
       // Any IO doubt makes the index unusable for this read; the caller falls back to the scan.
       return undefined;
@@ -1206,6 +1212,20 @@ export class Store {
       return events.length >= limit;
     });
     return events.reverse();
+  }
+
+  /** Exact event ID in append order. The cache locates the row but only the journal supplies it. */
+  findEventById(file: string, eventId: string): ThreadEnvelope | undefined {
+    const entry = this.journalIndex?.get(file);
+    if (entry?.eventIdsReliable) {
+      const offset = entry.byEventId.get(eventId);
+      if (offset === undefined) return undefined;
+      if (offset >= 0) {
+        const found = this.readEnvelopesAt(file, [offset], entry.signature)?.[0];
+        if (found?.eventId === eventId) return found;
+      }
+    }
+    return this.findLastEvent(file, ({ eventId: id }) => id === eventId);
   }
 
   /** The newest event matching `match`, read from the end; stops at the first hit (#31). */

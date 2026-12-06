@@ -1,4 +1,4 @@
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -134,6 +134,65 @@ describe("Store journal index integration", () => {
     const stats = indexed.journalIndexStats()!;
     expect(stats.readLines).toBeLessThanOrEqual(2);
     expect(stats.readBytes).toBeLessThan(Buffer.byteLength(jsonl(events)));
+  });
+
+  it("reads one original line for a warm event-ID hit and no lines for a miss", () => {
+    const first = { ...replied("答案 🧪"), eventId: "first" };
+    writeFileSync(file, jsonl([first, ...Array.from({ length: 10_000 }, (_, i) => replied(`later-${i}`))]));
+    expect(indexed.findEventById(file, first.eventId)).toEqual(first);
+    const before = indexed.journalIndexStats()!;
+    expect(indexed.findEventById(file, first.eventId)).toEqual(scanned.findLastEvent(file, (e) => e.eventId === first.eventId));
+    expect(indexed.findEventById(file, "absent")).toBeUndefined();
+    const after = indexed.journalIndexStats()!;
+    expect(after.readLines - before.readLines).toBe(1);
+    expect(after.readIoBytes - before.readIoBytes).toBeLessThanOrEqual(64 * 1024);
+    expect(after.rebuilds).toBe(before.rebuilds);
+  });
+
+  it("preserves newest duplicate, malformed-scalar fallback and no-LF tail behavior", () => {
+    const first = { ...replied("first"), eventId: "same", at: at + 10 };
+    const last = { ...replied("latest"), eventId: "same", at };
+    writeFileSync(file, jsonl([first]) + "{torn\n" + JSON.stringify(last));
+    expect(indexed.findEventById(file, "same")).toEqual(last);
+    expect(indexed.journalIndexStats()!.readLines).toBe(0);
+    appendFileSync(file, "\nnull\n");
+    expect(() => indexed.findEventById(file, "same")).toThrow(TypeError);
+  });
+
+  it("sees an event appended to the cached file and rejects stale offsets on replace and truncate", () => {
+    const first = replied("first");
+    writeFileSync(file, JSON.stringify(first));
+    expect(indexed.findEventById(file, first.eventId)).toEqual(first);
+    const next = replied("next");
+    indexed.appendEvent(file, next);
+    expect(indexed.findEventById(file, next.eventId)).toEqual(next);
+    expect(indexed.journalIndexStats()!.rebuilds).toBe(1);
+    const last = replied("last");
+    appendFileSync(file, jsonl([last]));
+    expect(indexed.findEventById(file, last.eventId)).toEqual(last);
+    const replacement = `${file}.new`;
+    writeFileSync(replacement, jsonl([last]));
+    renameSync(replacement, file);
+    expect(indexed.findEventById(file, first.eventId)).toBeUndefined();
+    expect(indexed.findEventById(file, last.eventId)).toEqual(last);
+    writeFileSync(file, "");
+    expect(indexed.findEventById(file, last.eventId)).toBeUndefined();
+  });
+
+  it("drops a warm index when append crosses its byte or line cap", () => {
+    const first = replied("first");
+    for (const journalIndex of [{ maxFileBytes: Buffer.byteLength(jsonl([first])) }, { maxLinesPerFile: 1 }]) {
+      writeFileSync(file, jsonl([first]));
+      const capped = new Store(join(dir, "capped"), { journalIndex });
+      try {
+        expect(capped.findEventById(file, first.eventId)).toEqual(first);
+        const next = replied("next");
+        capped.appendEvent(file, next);
+        expect(capped.journalIndexStats()!.files).toBe(0);
+        expect(capped.findEventById(file, next.eventId)).toEqual(next);
+        expect(capped.journalIndexStats()!.files).toBe(0);
+      } finally { capped.close(); }
+    }
   });
 
   it("tolerates a malformed line and a valid final line without LF", () => {

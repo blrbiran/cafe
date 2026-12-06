@@ -6196,7 +6196,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const event = env.event;
     if (event.type === "order.final-accepted") {
       const meta = this.metas.get(env.threadId) ?? this.store.getThread(env.threadId);
-      const source = meta && this.store.findLastEvent(meta.file, ({ eventId }) => eventId === event.replyEventId);
+      const source = meta && this.store.findEventById(meta.file, event.replyEventId);
       if (!source) return { kind: "reply", id: event.replyEventId };
       if (!matchesAcceptedReply(env, source)) {
         throw new RpcError("bad_assignment", "owner decision does not match its source reply");
@@ -6273,7 +6273,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           continue;
         }
         const meta = this.metas.get(threadId) ?? this.store.getThread(threadId);
-        if (!meta || !this.store.findLastEvent(meta.file, ({ eventId }) => eventId === env.eventId)) {
+        if (!meta || !this.store.findEventById(meta.file, env.eventId)) {
           // The sender was authenticated when the envelope entered the pending journal.
           this.recordEvent(env, { skipTrack: opts.skipTrack && !this.tracking.has(env.orderId), replaying: true });
         }
@@ -6649,7 +6649,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     const pending = new Map<string, ThreadEnvelope>();
     for (const event of [...(proof.predecessors ?? []), creation, assignmentEvent]) {
-      const existing = meta && this.store.findLastEvent(meta.file, ({ eventId }) => eventId === event.eventId);
+      const existing = meta && this.store.findEventById(meta.file, event.eventId);
       if (existing) {
         if (canonicalJson(existing) !== canonicalJson(event)) throw new RpcError("bad_assignment", "relay proof conflicts with the journal");
       } else {
@@ -6662,7 +6662,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       this.recordEvent(event, { from, skipTrack: true });
       const current = this.metas.get(event.threadId) ?? this.store.getThread(event.threadId);
-      if (!current || !this.store.findLastEvent(current.file, ({ eventId }) => eventId === event.eventId)) {
+      if (!current || !this.store.findEventById(current.file, event.eventId)) {
         throw new RpcError("assignment_pending", "the owner creation and assignment must be journaled before relay");
       }
     }
@@ -8813,7 +8813,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const reports = await link.request<ThreadEnvelope[]>("thread/reports", { threadId: meta.threadId, orderId }, 2000);
       for (const env of reports) {
         if (env.threadId !== meta.threadId || (orderId && env.orderId !== orderId) || env.event.type !== "order.reported") continue;
-        if (!this.store.findLastEvent(meta.file, (event) => event.eventId === env.eventId)) this.recordEvent(env, { from: link, skipTrack: true });
+        if (!this.store.findEventById(meta.file, env.eventId)) this.recordEvent(env, { from: link, skipTrack: true });
       }
     } catch {
       // Local reports remain readable while Root is unavailable.
