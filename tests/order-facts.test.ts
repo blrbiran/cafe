@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
 import type { OrderFacts } from "../packages/daemon/src/order-facts.ts";
+import { ProjectionOrderFacts } from "../packages/daemon/src/order-facts.ts";
 
 /**
  * Round 83 S1: one behaviour fixture for every named fact query. Each case is raw journal bytes plus
@@ -51,13 +52,23 @@ const jsonl = (events: ThreadEnvelope[]): string => events.map((e) => JSON.strin
 
 type Impl = { name: string; make: (home: string) => { facts: OrderFacts; close(): void } };
 
-/** The scan implementation is the reference; a later projection implementation joins this table. */
+/**
+ * The scan implementation is the reference; the projection runs the identical table. The fixture
+ * writes the journal through `appendEvent` so the projection is populated the way production does.
+ */
 const implementations: Impl[] = [
   {
     name: "scan",
     make: (home) => {
       const store = new Store(home, { journalIndex: false });
       return { facts: store.orderFacts, close: () => store.close() };
+    },
+  },
+  {
+    name: "projection",
+    make: (home) => {
+      const store = new Store(home, { journalIndex: false });
+      return { facts: new ProjectionOrderFacts(store), close: () => store.close() };
     },
   },
 ];
@@ -68,7 +79,10 @@ describe.each(implementations)("OrderFacts behaviour ($name)", ({ make }) => {
     const dir = mkdtempSync(join(tmpdir(), "cafe-facts-"));
     dirs.push(dir);
     const file = join(dir, `${threadId}.jsonl`);
-    writeFileSync(file, jsonl(events));
+    // Populate through appendEvent so a projection implementation sees the same bytes the scan does.
+    const writer = new Store(join(dir, "writer"), { journalIndex: false });
+    for (const e of events) writer.appendEvent(file, e);
+    writer.close();
     const { facts, close } = make(join(dir, "store"));
     return { file, facts, close };
   };

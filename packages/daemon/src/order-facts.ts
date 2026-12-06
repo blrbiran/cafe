@@ -185,9 +185,14 @@ export class ProjectionOrderFacts implements OrderFacts {
     }
   }
 
-  /** The envelope with this exact id, or undefined when it is not there any more. */
-  private event(file: string, eventId: string | undefined): ThreadEnvelope | undefined {
-    return eventId ? this.store.findEventById(file, eventId) : undefined;
+  /**
+   * The envelope at a recorded byte offset, verified by event id. This is the whole point of the
+   * projection: locating the line must be an O(1) read, not a backward scan of the journal.
+   */
+  private event(file: string, eventId: string | undefined, offset: number | undefined): ThreadEnvelope | undefined {
+    if (!eventId || offset === undefined) return undefined;
+    const found = this.store.readAtOffsets(file, [offset])?.[0];
+    return found?.eventId === eventId ? found : undefined;
   }
 
   creation(file: string, orderId: string): ThreadEnvelope | undefined {
@@ -195,19 +200,19 @@ export class ProjectionOrderFacts implements OrderFacts {
     if (!row || !this.live(file, row.threadId)) return this.scan.creation(file, orderId);
     // A projection row without a creation is a real "not folded yet", so fall back rather than
     // answering "no creation".
-    return this.event(file, row.creationEventId) ?? this.scan.creation(file, orderId);
+    return this.event(file, row.creationEventId, row.creationOffset) ?? this.scan.creation(file, orderId);
   }
 
   replacementOf(file: string, orderId: string): ThreadEnvelope | undefined {
     const row = this.store.orderFactRow(orderId);
     if (!row || !this.live(file, row.threadId)) return this.scan.replacementOf(file, orderId);
-    return this.event(file, row.replacedByEventId) ?? this.scan.replacementOf(file, orderId);
+    return this.event(file, row.replacedByEventId, row.replacedByOffset) ?? this.scan.replacementOf(file, orderId);
   }
 
   finalReply(file: string, orderId: string): ThreadEnvelope | undefined {
     const row = this.store.orderFactRow(orderId);
     if (!row || !this.live(file, row.threadId)) return this.scan.finalReply(file, orderId);
-    return this.event(file, row.finalReplyEventId) ?? this.scan.finalReply(file, orderId);
+    return this.event(file, row.finalReplyEventId, row.finalReplyOffset) ?? this.scan.finalReply(file, orderId);
   }
 
   resultMarkers(file: string, orderId: string): OrderResultMarkers {
@@ -219,7 +224,7 @@ export class ProjectionOrderFacts implements OrderFacts {
   close(file: string, orderId: string): ThreadEnvelope | undefined {
     const row = this.store.orderFactRow(orderId);
     if (!row || !this.live(file, row.threadId)) return this.scan.close(file, orderId);
-    return this.event(file, row.closeEventId) ?? this.scan.close(file, orderId);
+    return this.event(file, row.closeEventId, row.closeOffset) ?? this.scan.close(file, orderId);
   }
 
   delivery(file: string, orderId: string, agentId: string, host: string, protectedIdentity = false): ThreadEnvelope | undefined {
@@ -227,7 +232,7 @@ export class ProjectionOrderFacts implements OrderFacts {
     if (!fact || !this.live(file, fact.threadId)) return this.scan.delivery(file, orderId, agentId, host, protectedIdentity);
     const row = this.store.orderDeliveryRow(orderId, agentId, host);
     if (!row || (protectedIdentity && !row.protectedIdentity)) return this.scan.delivery(file, orderId, agentId, host, protectedIdentity);
-    return this.event(file, row.deliveredEventId) ?? this.scan.delivery(file, orderId, agentId, host, protectedIdentity);
+    return this.event(file, row.deliveredEventId, row.deliveredOffset) ?? this.scan.delivery(file, orderId, agentId, host, protectedIdentity);
   }
 
   deliveryEvidence(file: string, filter: DeliveryEvidenceFilter): ThreadEnvelope | undefined {
@@ -255,6 +260,6 @@ export class ProjectionOrderFacts implements OrderFacts {
   childClosed(file: string, childThreadId: string): ThreadEnvelope | undefined {
     const row = this.store.subthreadClosedRow(childThreadId);
     if (!row) return this.scan.childClosed(file, childThreadId);
-    return this.event(file, row.eventId) ?? this.scan.childClosed(file, childThreadId);
+    return this.event(file, row.eventId, row.offset) ?? this.scan.childClosed(file, childThreadId);
   }
 }

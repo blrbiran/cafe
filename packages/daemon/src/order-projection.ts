@@ -16,14 +16,18 @@ export interface OrderFactRow {
   host?: string;
   creationEventId?: string;
   creationAt?: number;
+  creationOffset?: number;
   finalReplyEventId?: string;
   finalReplyAt?: number;
+  finalReplyOffset?: number;
   hasReport: boolean;
   closeEventId?: string;
   closeStatus?: string;
   closeAt?: number;
+  closeOffset?: number;
   replacedByEventId?: string;
   replacedByOrderId?: string;
+  replacedByOffset?: number;
 }
 
 /** The `order_deliveries` row for (Order, agent, host). */
@@ -33,12 +37,16 @@ export interface OrderDeliveryRow {
   host: string;
   deliveredEventId?: string;
   deliveredAt?: number;
+  deliveredOffset?: number;
   protectedIdentity: boolean;
   lastReplyEventId?: string;
   lastReplyAt?: number;
+  lastReplyOffset?: number;
 }
 
 export interface FoldTarget {
+  /** Byte offset in the journal where the event that carries `eventId` begins. */
+  offsetOf(eventId: string): number | undefined;
   /** Read the current row (undefined when absent). */
   facts(orderId: string): OrderFactRow | undefined;
   delivery(orderId: string, agentId: string, host: string): OrderDeliveryRow | undefined;
@@ -68,11 +76,12 @@ export function foldOrderFacts(env: ThreadEnvelope, target: FoldTarget): void {
       host: env.host,
       creationEventId: env.eventId,
       creationAt: env.at,
+      creationOffset: target.offsetOf(env.eventId),
     });
     if (event.type === "order.replaced" && event.previousOrderId) {
       const previous = target.facts(event.previousOrderId);
       if (previous) {
-        target.putFacts({ ...previous, replacedByEventId: env.eventId, replacedByOrderId: env.orderId });
+        target.putFacts({ ...previous, replacedByEventId: env.eventId, replacedByOrderId: env.orderId, replacedByOffset: target.offsetOf(env.eventId) });
       }
     }
     // The replacement is itself a creation for the new Order, already written above.
@@ -87,8 +96,9 @@ export function foldOrderFacts(env: ThreadEnvelope, target: FoldTarget): void {
       host: env.host,
       deliveredEventId: env.eventId,
       deliveredAt: env.at,
+      deliveredOffset: target.offsetOf(env.eventId),
       protectedIdentity: event.protectedIdentity === true || existing?.protectedIdentity === true,
-      ...(existing?.lastReplyEventId ? { lastReplyEventId: existing.lastReplyEventId, lastReplyAt: existing.lastReplyAt } : {}),
+      ...(existing?.lastReplyEventId ? { lastReplyEventId: existing.lastReplyEventId, lastReplyAt: existing.lastReplyAt, lastReplyOffset: existing.lastReplyOffset } : {}),
     });
     return;
   }
@@ -97,11 +107,11 @@ export function foldOrderFacts(env: ThreadEnvelope, target: FoldTarget): void {
   if (reply?.final) {
     const existing = target.delivery(env.orderId, reply.agentId, env.host);
     if (existing) {
-      target.putDelivery({ ...existing, lastReplyEventId: env.eventId, lastReplyAt: env.at });
+      target.putDelivery({ ...existing, lastReplyEventId: env.eventId, lastReplyAt: env.at, lastReplyOffset: target.offsetOf(env.eventId) });
     } else {
       // A final reply for an agent with no recorded delivery here: still a real fact, but it must not
       // claim a delivery happened. Record it with no deliveredEventId.
-      target.putDelivery({ orderId: env.orderId, agentId: reply.agentId, host: env.host, protectedIdentity: false, lastReplyEventId: env.eventId, lastReplyAt: env.at });
+      target.putDelivery({ orderId: env.orderId, agentId: reply.agentId, host: env.host, protectedIdentity: false, lastReplyEventId: env.eventId, lastReplyAt: env.at, lastReplyOffset: target.offsetOf(env.eventId) });
     }
   }
 
@@ -110,9 +120,9 @@ export function foldOrderFacts(env: ThreadEnvelope, target: FoldTarget): void {
   if (env.event.type === "order.reported") {
     target.putFacts({ ...facts, hasReport: true });
   } else if (reply?.final) {
-    target.putFacts({ ...facts, finalReplyEventId: env.eventId, finalReplyAt: env.at });
+    target.putFacts({ ...facts, finalReplyEventId: env.eventId, finalReplyAt: env.at, finalReplyOffset: target.offsetOf(env.eventId) });
   } else if (env.event.type === "order.closed") {
-    target.putFacts({ ...facts, closeEventId: env.eventId, closeStatus: env.event.status, closeAt: env.at });
+    target.putFacts({ ...facts, closeEventId: env.eventId, closeStatus: env.event.status, closeAt: env.at, closeOffset: target.offsetOf(env.eventId) });
   } else if (env.event.type === "subthread.closed") {
     target.putSubthreadClosed(env.event.childThreadId, env.threadId, env.eventId, env.at);
   }

@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import { DEFAULT_CHANNEL, orderReplyView, threadParticipants, threadParticipantsFromEvents, type AgentRecord, type HostIdentity, type OrderAssignment, type OrderAssignmentReference, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { orderCloseView } from "./event-preparation.ts";
 import { JournalIndex, fileSignature, type JournalIndexOptions, type JournalIndexStats } from "./journal-index.ts";
-import { ScanOrderFacts, type OrderFacts } from "./order-facts.ts";
+import { ProjectionOrderFacts, type OrderFacts } from "./order-facts.ts";
 import { foldOrderFacts, type OrderDeliveryRow, type OrderFactRow } from "./order-projection.ts";
 
 /** Decode a Thread's metadata; a Thread written before channels existed is a default-channel Thread. */
@@ -278,17 +278,17 @@ export class Store {
         order_id TEXT PRIMARY KEY,
         thread_id TEXT NOT NULL,
         host TEXT,
-        creation_event_id TEXT, creation_at INTEGER,
-        final_reply_event_id TEXT, final_reply_at INTEGER,
+        creation_event_id TEXT, creation_at INTEGER, creation_offset INTEGER,
+        final_reply_event_id TEXT, final_reply_at INTEGER, final_reply_offset INTEGER,
         has_report INTEGER NOT NULL DEFAULT 0,
-        close_event_id TEXT, close_status TEXT, close_at INTEGER,
-        replaced_by_event_id TEXT, replaced_by_order_id TEXT
+        close_event_id TEXT, close_status TEXT, close_at INTEGER, close_offset INTEGER,
+        replaced_by_event_id TEXT, replaced_by_order_id TEXT, replaced_by_offset INTEGER
       );
       CREATE INDEX IF NOT EXISTS order_facts_thread ON order_facts(thread_id);
       CREATE TABLE IF NOT EXISTS order_deliveries (
         order_id TEXT NOT NULL, agent_id TEXT NOT NULL, host TEXT NOT NULL,
-        delivered_event_id TEXT, delivered_at INTEGER, protected INTEGER NOT NULL DEFAULT 0,
-        last_reply_event_id TEXT, last_reply_at INTEGER,
+        delivered_event_id TEXT, delivered_at INTEGER, delivered_offset INTEGER, protected INTEGER NOT NULL DEFAULT 0,
+        last_reply_event_id TEXT, last_reply_at INTEGER, last_reply_offset INTEGER,
         PRIMARY KEY(order_id, agent_id, host)
       );
       CREATE TABLE IF NOT EXISTS thread_journal (
@@ -297,9 +297,10 @@ export class Store {
       );
       CREATE TABLE IF NOT EXISTS subthread_closed (
         child_thread_id TEXT PRIMARY KEY, parent_thread_id TEXT NOT NULL,
-        event_id TEXT NOT NULL, at INTEGER NOT NULL
+        event_id TEXT NOT NULL, at INTEGER NOT NULL, offset INTEGER
       );
       CREATE TABLE IF NOT EXISTS projection_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS event_offsets (event_id TEXT PRIMARY KEY, file TEXT NOT NULL, offset INTEGER NOT NULL);
     `);
     const assignmentCols = new Set((this.db.prepare("PRAGMA table_info(recipient_assignments)").all() as { name: string }[]).map((c) => c.name));
     if (!assignmentCols.has("expires_at")) this.db.exec("ALTER TABLE recipient_assignments ADD COLUMN expires_at INTEGER");
@@ -776,7 +777,7 @@ export class Store {
       // Round 83: fold the just-written event into the derived projection. `size + lineBytes` is the
       // new file size **including** any separator LF this writer had to insert, which is exactly what
       // the signature on disk will report — the cursor and the file must be comparable.
-      this.projectEvent(file, env, size + lineBytes);
+      this.projectEvent(file, env, size + lineBytes, size + Buffer.byteLength(separator));
       return lineBytes;
     } finally {
       closeSync(fd);
@@ -1967,11 +1968,12 @@ export class Store {
   }
 
   /**
-   * #319 route B: the named fact queries the daemon asks of a journal. Today this is the scan
-   * implementation; a projection-backed one joins this accessor once its equivalence is proven.
+   * #319 route B: the named fact queries the daemon asks of a journal. The projection answers when
+   * its byte cursor still describes the file, and falls back to the scan otherwise; both run the
+   * same behaviour table in `tests/order-facts.test.ts`.
    */
   get orderFacts(): OrderFacts {
-    return (this.facts ??= new ScanOrderFacts(this));
+    return (this.facts ??= new ProjectionOrderFacts(this));
   }
   private facts: OrderFacts | undefined;
 
@@ -1985,19 +1987,21 @@ export class Store {
   // ---------------------------------------------------------------------------
 
   /** Fold one just-appended event into the projection. Best-effort: a failure marks the Thread stale. */
-  private projectEvent(file: string, env: ThreadEnvelope, size: number): void {
+  private projectEvent(file: string, env: ThreadEnvelope, size: number, offset: number): void {
     try {
       const threadId = env.threadId;
       this.db.exec("BEGIN IMMEDIATE");
       try {
+        this.db.prepare("INSERT INTO event_offsets(event_id, file, offset) VALUES (?, ?, ?) ON CONFLICT(event_id) DO UPDATE SET file=excluded.file, offset=excluded.offset").run(env.eventId, file, offset);
         foldOrderFacts(env, {
+          offsetOf: () => offset,
           facts: (orderId) => this.readOrderFact(orderId),
           delivery: (orderId, agentId, host) => this.readOrderDelivery(orderId, agentId, host),
           putFacts: (row) => this.writeOrderFact(row),
           putDelivery: (row) => this.writeOrderDelivery(row),
           putSubthreadClosed: (childThreadId, parentThreadId, eventId, at) => {
-            this.db.prepare("INSERT INTO subthread_closed(child_thread_id, parent_thread_id, event_id, at) VALUES (?, ?, ?, ?) ON CONFLICT(child_thread_id) DO UPDATE SET parent_thread_id=excluded.parent_thread_id, event_id=excluded.event_id, at=excluded.at")
-              .run(childThreadId, parentThreadId, eventId, at);
+            this.db.prepare("INSERT INTO subthread_closed(child_thread_id, parent_thread_id, event_id, at, offset) VALUES (?, ?, ?, ?, ?) ON CONFLICT(child_thread_id) DO UPDATE SET parent_thread_id=excluded.parent_thread_id, event_id=excluded.event_id, at=excluded.at, offset=excluded.offset")
+              .run(childThreadId, parentThreadId, eventId, at, this.eventOffset(eventId) ?? null);
           },
         });
         let signature = "";
@@ -2021,36 +2025,36 @@ export class Store {
     return r ? {
       orderId: r.order_id as string, threadId: r.thread_id as string,
       ...(r.host != null ? { host: r.host as string } : {}),
-      ...(r.creation_event_id != null ? { creationEventId: r.creation_event_id as string, creationAt: r.creation_at as number } : {}),
-      ...(r.final_reply_event_id != null ? { finalReplyEventId: r.final_reply_event_id as string, finalReplyAt: r.final_reply_at as number } : {}),
+      ...(r.creation_event_id != null ? { creationEventId: r.creation_event_id as string, creationAt: r.creation_at as number, ...(r.creation_offset != null ? { creationOffset: r.creation_offset as number } : {}) } : {}),
+      ...(r.final_reply_event_id != null ? { finalReplyEventId: r.final_reply_event_id as string, finalReplyAt: r.final_reply_at as number, ...(r.final_reply_offset != null ? { finalReplyOffset: r.final_reply_offset as number } : {}) } : {}),
       hasReport: r.has_report === 1,
-      ...(r.close_event_id != null ? { closeEventId: r.close_event_id as string, closeStatus: r.close_status as string, closeAt: r.close_at as number } : {}),
-      ...(r.replaced_by_event_id != null ? { replacedByEventId: r.replaced_by_event_id as string, replacedByOrderId: r.replaced_by_order_id as string } : {}),
+      ...(r.close_event_id != null ? { closeEventId: r.close_event_id as string, closeStatus: r.close_status as string, closeAt: r.close_at as number, ...(r.close_offset != null ? { closeOffset: r.close_offset as number } : {}) } : {}),
+      ...(r.replaced_by_event_id != null ? { replacedByEventId: r.replaced_by_event_id as string, replacedByOrderId: r.replaced_by_order_id as string, ...(r.replaced_by_offset != null ? { replacedByOffset: r.replaced_by_offset as number } : {}) } : {}),
     } : undefined;
   }
 
   private writeOrderFact(row: OrderFactRow): void {
-    this.db.prepare("INSERT INTO order_facts(order_id, thread_id, host, creation_event_id, creation_at, final_reply_event_id, final_reply_at, has_report, close_event_id, close_status, close_at, replaced_by_event_id, replaced_by_order_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(order_id) DO UPDATE SET thread_id=excluded.thread_id, host=excluded.host, creation_event_id=excluded.creation_event_id, creation_at=excluded.creation_at, final_reply_event_id=excluded.final_reply_event_id, final_reply_at=excluded.final_reply_at, has_report=excluded.has_report, close_event_id=excluded.close_event_id, close_status=excluded.close_status, close_at=excluded.close_at, replaced_by_event_id=excluded.replaced_by_event_id, replaced_by_order_id=excluded.replaced_by_order_id")
-      .run(row.orderId, row.threadId, row.host ?? null, row.creationEventId ?? null, row.creationAt ?? null,
-        row.finalReplyEventId ?? null, row.finalReplyAt ?? null, row.hasReport ? 1 : 0,
-        row.closeEventId ?? null, row.closeStatus ?? null, row.closeAt ?? null,
-        row.replacedByEventId ?? null, row.replacedByOrderId ?? null);
+    this.db.prepare("INSERT INTO order_facts(order_id, thread_id, host, creation_event_id, creation_at, creation_offset, final_reply_event_id, final_reply_at, final_reply_offset, has_report, close_event_id, close_status, close_at, close_offset, replaced_by_event_id, replaced_by_order_id, replaced_by_offset) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(order_id) DO UPDATE SET thread_id=excluded.thread_id, host=excluded.host, creation_event_id=excluded.creation_event_id, creation_at=excluded.creation_at, creation_offset=excluded.creation_offset, final_reply_event_id=excluded.final_reply_event_id, final_reply_at=excluded.final_reply_at, final_reply_offset=excluded.final_reply_offset, has_report=excluded.has_report, close_event_id=excluded.close_event_id, close_status=excluded.close_status, close_at=excluded.close_at, close_offset=excluded.close_offset, replaced_by_event_id=excluded.replaced_by_event_id, replaced_by_order_id=excluded.replaced_by_order_id, replaced_by_offset=excluded.replaced_by_offset")
+      .run(row.orderId, row.threadId, row.host ?? null, row.creationEventId ?? null, row.creationAt ?? null, row.creationOffset ?? null,
+        row.finalReplyEventId ?? null, row.finalReplyAt ?? null, row.finalReplyOffset ?? null, row.hasReport ? 1 : 0,
+        row.closeEventId ?? null, row.closeStatus ?? null, row.closeAt ?? null, row.closeOffset ?? null,
+        row.replacedByEventId ?? null, row.replacedByOrderId ?? null, row.replacedByOffset ?? null);
   }
 
   private readOrderDelivery(orderId: string, agentId: string, host: string): OrderDeliveryRow | undefined {
     const r = this.db.prepare("SELECT * FROM order_deliveries WHERE order_id = ? AND agent_id = ? AND host = ?").get(orderId, agentId, host) as Record<string, unknown> | undefined;
     return r ? {
       orderId: r.order_id as string, agentId: r.agent_id as string, host: r.host as string,
-      ...(r.delivered_event_id != null ? { deliveredEventId: r.delivered_event_id as string, deliveredAt: r.delivered_at as number } : {}),
+      ...(r.delivered_event_id != null ? { deliveredEventId: r.delivered_event_id as string, deliveredAt: r.delivered_at as number, ...(r.delivered_offset != null ? { deliveredOffset: r.delivered_offset as number } : {}) } : {}),
       protectedIdentity: r.protected === 1,
-      ...(r.last_reply_event_id != null ? { lastReplyEventId: r.last_reply_event_id as string, lastReplyAt: r.last_reply_at as number } : {}),
+      ...(r.last_reply_event_id != null ? { lastReplyEventId: r.last_reply_event_id as string, lastReplyAt: r.last_reply_at as number, ...(r.last_reply_offset != null ? { lastReplyOffset: r.last_reply_offset as number } : {}) } : {}),
     } : undefined;
   }
 
   private writeOrderDelivery(row: OrderDeliveryRow): void {
-    this.db.prepare("INSERT INTO order_deliveries(order_id, agent_id, host, delivered_event_id, delivered_at, protected, last_reply_event_id, last_reply_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(order_id, agent_id, host) DO UPDATE SET delivered_event_id=excluded.delivered_event_id, delivered_at=excluded.delivered_at, protected=excluded.protected, last_reply_event_id=excluded.last_reply_event_id, last_reply_at=excluded.last_reply_at")
-      .run(row.orderId, row.agentId, row.host, row.deliveredEventId ?? null, row.deliveredAt ?? null,
-        row.protectedIdentity ? 1 : 0, row.lastReplyEventId ?? null, row.lastReplyAt ?? null);
+    this.db.prepare("INSERT INTO order_deliveries(order_id, agent_id, host, delivered_event_id, delivered_at, delivered_offset, protected, last_reply_event_id, last_reply_at, last_reply_offset) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(order_id, agent_id, host) DO UPDATE SET delivered_event_id=excluded.delivered_event_id, delivered_at=excluded.delivered_at, delivered_offset=excluded.delivered_offset, protected=excluded.protected, last_reply_event_id=excluded.last_reply_event_id, last_reply_at=excluded.last_reply_at, last_reply_offset=excluded.last_reply_offset")
+      .run(row.orderId, row.agentId, row.host, row.deliveredEventId ?? null, row.deliveredAt ?? null, row.deliveredOffset ?? null,
+        row.protectedIdentity ? 1 : 0, row.lastReplyEventId ?? null, row.lastReplyAt ?? null, row.lastReplyOffset ?? null);
   }
 
   /** Drop every projection row for one Thread (prune, or a suspected stale fold). */
@@ -2072,17 +2076,22 @@ export class Store {
     if (!existsSync(file)) return;
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      const remember = this.db.prepare("INSERT INTO event_offsets(event_id, file, offset) VALUES (?, ?, ?) ON CONFLICT(event_id) DO UPDATE SET file=excluded.file, offset=excluded.offset");
+      let offset = 0;
       for (const env of this.readEvents(file)) {
+        remember.run(env.eventId, file, offset);
         foldOrderFacts(env, {
+          offsetOf: (eventId) => this.eventOffset(eventId, file),
           facts: (orderId) => this.readOrderFact(orderId),
           delivery: (orderId, agentId, host) => this.readOrderDelivery(orderId, agentId, host),
           putFacts: (row) => this.writeOrderFact(row),
           putDelivery: (row) => this.writeOrderDelivery(row),
           putSubthreadClosed: (childThreadId, parentThreadId, eventId, at) => {
-            this.db.prepare("INSERT INTO subthread_closed(child_thread_id, parent_thread_id, event_id, at) VALUES (?, ?, ?, ?) ON CONFLICT(child_thread_id) DO UPDATE SET parent_thread_id=excluded.parent_thread_id, event_id=excluded.event_id, at=excluded.at")
-              .run(childThreadId, parentThreadId, eventId, at);
+            this.db.prepare("INSERT INTO subthread_closed(child_thread_id, parent_thread_id, event_id, at, offset) VALUES (?, ?, ?, ?, ?) ON CONFLICT(child_thread_id) DO UPDATE SET parent_thread_id=excluded.parent_thread_id, event_id=excluded.event_id, at=excluded.at, offset=excluded.offset")
+              .run(childThreadId, parentThreadId, eventId, at, this.eventOffset(eventId) ?? null);
           },
         });
+        offset += Buffer.byteLength(JSON.stringify(env) + "\n");
       }
       const signature = fileSignature(statSync(file));
       this.db.prepare("INSERT INTO thread_journal(thread_id, file, signature, appended_bytes, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET file=excluded.file, signature=excluded.signature, appended_bytes=excluded.appended_bytes, updated_at=excluded.updated_at")
@@ -2105,13 +2114,28 @@ export class Store {
   }
 
   /** Whether a child Thread is recorded as closed into its parent. */
-  subthreadClosedRow(childThreadId: string): { parentThreadId: string; eventId: string; at: number } | undefined {
+  subthreadClosedRow(childThreadId: string): { parentThreadId: string; eventId: string; at: number; offset?: number } | undefined {
     try {
-      const r = this.db.prepare("SELECT parent_thread_id, event_id, at FROM subthread_closed WHERE child_thread_id = ?").get(childThreadId) as { parent_thread_id: string; event_id: string; at: number } | undefined;
-      return r ? { parentThreadId: r.parent_thread_id, eventId: r.event_id, at: r.at } : undefined;
+      const r = this.db.prepare("SELECT parent_thread_id, event_id, at, offset FROM subthread_closed WHERE child_thread_id = ?").get(childThreadId) as { parent_thread_id: string; event_id: string; at: number; offset: number | null } | undefined;
+      return r ? { parentThreadId: r.parent_thread_id, eventId: r.event_id, at: r.at, ...(r.offset != null ? { offset: r.offset } : {}) } : undefined;
     } catch {
       return undefined;
     }
+  }
+
+  /** Byte offset of an event in a journal, from the derived offsets table. */
+  eventOffset(eventId: string, file?: string): number | undefined {
+    try {
+      const r = this.db.prepare("SELECT offset, file FROM event_offsets WHERE event_id = ?").get(eventId) as { offset: number; file: string } | undefined;
+      return r && (file === undefined || r.file === file) ? r.offset : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Read the envelopes at known byte offsets, verifying each is a line start. Undefined on doubt. */
+  readAtOffsets(file: string, offsets: number[]): ThreadEnvelope[] | undefined {
+    return this.readEnvelopesAt(file, offsets);
   }
 
   /** The journal byte cursor for a Thread, plus whether it still describes the file on disk. */
