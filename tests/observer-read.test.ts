@@ -134,7 +134,7 @@ it("binds the exact result to the source found after a catch-up", async () => {
     read.mockClear();
     await expect(daemon["readOrderResult"](meta.threadId, meta.orderId, meta)).resolves.toBeDefined();
     expect(catchUp).toHaveBeenCalledOnce();
-    expect(read.mock.calls.filter(([, id]) => id === meta.orderId)).toHaveLength(1);
+    expect(read).toHaveBeenCalledWith(meta.file, meta.orderId);
     first.mockRestore();
 
     // The second resolution finds a different source: refuse before reading anything.

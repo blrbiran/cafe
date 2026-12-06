@@ -46,12 +46,12 @@ describe("health metrics", () => {
     // Round 82: the index's read counters are how an unattended Host shows whether exact reads
     // have degraded to scans. These are journal-index reads, not heap or fallback-scan I/O.
     expect(h.metrics).toHaveProperty("journalIndex");
-    const index = h.metrics!.journalIndex;
-    if (index) {
-      expect(index.readLines).toBeGreaterThanOrEqual(0);
-      expect(index.readBytes).toBeGreaterThanOrEqual(0);
-      expect(index).not.toHaveProperty("heapBytes");
-    }
+    // `new Store(home)` always enables the index. One exact read afterwards must move its counters;
+    // a counter that never moves would leave an unattended Host unable to tell scan from index.
+    const file = d.daemon.store.getThread(res.threadId)!.file;
+    d.daemon.store.findEventById(file, "no-such-event");
+    const after = (await health(d.addr)).metrics!.journalIndex!;
+    expect(after.readLines + after.readBytes + after.hits + after.rebuilds).toBeGreaterThan(0);
   });
 
   it("reports search scans, elapsed time and truncation via ?stats=1", async () => {

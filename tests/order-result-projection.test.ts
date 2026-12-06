@@ -87,4 +87,19 @@ describe("projectOrderResult", () => {
     expect(result.taskStatus).toBe(projectTaskStatus({ ...base, finalReplyAt: at }, [child], false));
     expect(result.taskStatus).toBe("awaiting_report");
   });
+
+  // The status must read the window's final, not the metadata row: with a final at 0 and a child
+  // that closed later, only `replies.at(-1)?.at` makes `taskReported` false (awaiting_report);
+  // the metadata timestamp would let the child count as reported (done).
+  it("lets the window final, not the metadata timestamp, decide taskStatus", () => {
+    const child: ThreadMeta = {
+      ...base, threadId: "child", orderId: "c1", parentThreadId: "thread", parentOrderId: "order",
+      status: "done", origin: "agent", closedAt: 5,
+    };
+    const atZero = projectOrderResult(args([env("order", 0, { type: "order.replied", agentId: "w", final: true, text: "zero" })], { finalReplyAt: 100 }, { children: () => [child] }));
+    expect(atZero.result.finalReplyAt).toBe(0);
+    expect(atZero.result.taskStatus).toBe("awaiting_report");
+    const atHundred = projectOrderResult(args([], { finalReplyAt: 100 }, { children: () => [child] }));
+    expect(atHundred.result.taskStatus).toBe("done");
+  });
 });

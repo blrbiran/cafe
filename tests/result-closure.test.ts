@@ -83,11 +83,21 @@ it("keeps a pre-creation final as metadata evidence, not as a reply", async () =
   // Move the Order's only creation behind its final, so the window starts after the reply.
   const created = d.daemon.store.readOrderEvents(file, order.orderId).find(({ event }) => event.type === "order.created")!;
   d.daemon.store.appendEvent(file, { ...created, eventId: `${created.eventId}-repeated`, at: priorFinal.at + 1 });
-  waitFor(() => d.daemon.store.readOrderEvents(file, order.orderId)[0]?.eventId === `${created.eventId}-repeated`);
+  // `appendEvent` is synchronous; re-read to prove the repeated creation is now what the window starts at.
+  expect(d.daemon.store.readOrderEvents(file, order.orderId)[0]?.eventId).toBe(`${created.eventId}-repeated`);
   // The adapter prefers its live meta, so the timestamp evidence must be set there too.
   const live = { ...meta, finalReplyAt: priorFinal.at };
   d.daemon.store.putThread(live);
   (d.daemon as unknown as { metas: Map<string, ThreadMeta> }).metas.set(live.threadId, live);
+  // A linked agent-origin child closes before that final timestamp: the whole-task status can only
+  // be `done` if the metadata fallback really reaches `taskStatus` (without it: awaiting_report).
+  const child = {
+    ...live, threadId: `${live.threadId}-child`, orderId: `${live.orderId}-child`,
+    parentThreadId: live.threadId, parentOrderId: live.orderId,
+    status: "done" as const, origin: "agent" as const, closedAt: priorFinal.at - 1,
+    summary: "child", replies: [], declines: [],
+  };
+  d.daemon.store.putThread(child);
 
   // The Agent RPC drops `finalReplyAt`; the HTTP result view is the one that shows it.
   const response = await fetch(`http://${d.addr}/api/threads/${order.threadId}/result?orderId=${order.orderId}`);
@@ -95,7 +105,8 @@ it("keeps a pre-creation final as metadata evidence, not as a reply", async () =
   const result = (await response.json()) as { replies: unknown[]; finalReplyAt?: number; taskStatus?: string };
   expect(result.replies).toEqual([]);
   expect(result.finalReplyAt).toBe(priorFinal.at);
-  expect(result.taskStatus).toBe(projectTaskStatus(live, []));
+  expect(result.taskStatus).toBe("done");
+  expect(projectTaskStatus(live, [child])).toBe("done");
 });
 
 // Round 82: one exact historical read used to run two independent reverse scans for its markers.
@@ -119,6 +130,7 @@ it("resolves an exact historical Order with one merged marker read", async () =>
   try {
     expect(daemon.taskOrderMeta(second.threadId, first.orderId)).toMatchObject({ orderId: first.orderId, status: "done", reportedOrderId: undefined });
     expect(markers).toHaveBeenCalledTimes(1);
+    // The merged read replaces both former findLastEvent predicates at this call site.
     expect(lastEvent).not.toHaveBeenCalled();
   } finally {
     lastEvent.mockRestore();
