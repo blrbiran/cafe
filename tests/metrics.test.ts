@@ -15,6 +15,7 @@ interface Metrics {
   snapshotMs: number;
   searchMs: number;
   eventLoopLagMs: number;
+  journalIndex?: { files: number; hits: number; misses: number; rebuilds: number; readLines: number; readBytes: number } | null;
 }
 
 async function health(addr: string): Promise<{ ok: boolean; metrics?: Metrics }> {
@@ -42,6 +43,15 @@ describe("health metrics", () => {
     expect(h.metrics!.metaWrites).toBeGreaterThan(0);
     expect(h.metrics!.metaBytes).toBeGreaterThan(0);
     expect(h.metrics!.eventLoopLagMs).toBeGreaterThanOrEqual(0);
+    // Round 82: the index's read counters are how an unattended Host shows whether exact reads
+    // have degraded to scans. These are journal-index reads, not heap or fallback-scan I/O.
+    expect(h.metrics).toHaveProperty("journalIndex");
+    const index = h.metrics!.journalIndex;
+    if (index) {
+      expect(index.readLines).toBeGreaterThanOrEqual(0);
+      expect(index.readBytes).toBeGreaterThanOrEqual(0);
+      expect(index).not.toHaveProperty("heapBytes");
+    }
   });
 
   it("reports search scans, elapsed time and truncation via ?stats=1", async () => {

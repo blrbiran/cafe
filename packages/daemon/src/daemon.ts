@@ -9,6 +9,7 @@ import { ulid } from "ulid";
 import WebSocket from "ws";
 import { isAssignedOrigin, isRecordedOwner, matchesAcceptedReply } from "./domain/assignment-evidence.ts";
 import { projectOrderResult } from "./domain/order-result.ts";
+import type { JournalIndexStats } from "./journal-index.ts";
 import { hasPendingTarget, isPendingTarget, settledStatus } from "./domain/settlement.ts";
 import { applyThreadState, isContentActivity } from "./domain/thread-state.ts";
 import { clipThreadSummary, currentFinalReport, reportPreview } from "./domain/thread-view.ts";
@@ -6006,6 +6007,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     indexedEventsTotal: number;
     lastSnapshotMs: number;
     lastSearchMs: number;
+    /** Derived journal-index read counters; null when the index is disabled. Not heap or scan I/O. */
+    journalIndex: JournalIndexStats | null;
   } {
     const threads = this.store.countThreads();
     const indexed = this.store.countIndexed();
@@ -6021,6 +6024,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       indexedEventsTotal: indexed,
       lastSnapshotMs: this.stats.snapshotMs,
       lastSearchMs: this.stats.searchMs,
+      journalIndex: this.store.journalIndexStats() ?? null,
       threads,
       ...this.stats,
       eventLoopLagMs: this.loopLagMs,
