@@ -224,6 +224,15 @@ Round 77 合并树的初始规模约 4.15 万行产品 TS/TSX、3.44 万行测�
 - `Store.findEventById` 用派生索引定位原文，覆盖简单 event ID 比对点，不改变其他 Order 范围。10,000 行／约 2.08 MB 的首行命中，关闭索引 10.99 ms vs 暖索引 0.036 ms（9 样本中位，Node 24.22.3/macOS arm64，一行、实际读 64 KiB）；首次建索引 17.51 ms，100,000 行超 8 MiB 后仍走扫描（约 98.5 ms）。不是冷盘、端到端 p99 或生产容量。高扇出未接线：换历史并列选择规则已被负对照证实会改变结果。
 - C/D 现状没有推进：复跑 47 项，包括真实 TLS 丢 ACK 负对照和隔离请求裁决；仍需 C 的两端进程重启与收件未交接正证据、D 的真实入口断点和原 ID 裁决，之后才接真实创建/续单。#319/#321/#323 继续开放。生产仍无 schema、协议或数据权威变化。
 
+### Round 82 实施结果：精确结果查询与单一历史取证
+
+- [设计](../superpowers/specs/2026-12-06-cafe-exact-query-round82-design.md)与[计划](../superpowers/plans/2026-12-06-cafe-exact-query-round82.md)。只读结果组装搬入 `domain/order-result.ts`：HTTP、Agent、Observer 三个入口共享同一结果视图，但各自的授权、源文件绑定、catch-up 与 journal I/O 仍在 Daemon 适配器。`order/resume-results` 的 21 条特例未并入。
+- 保留的等价行为由测试钉住：reply 地址只取实时 registry（无历史兜底）；decline 用 registry 再历史地址、只在授权时构造，`started` 仅在 `unavailable` 且为布尔时保留；`finalReplyAt` 取最后追加的 final（含 `at: 0`），窗口无 final 时回退 meta 并继续参与 `taskStatus`；替换旧轮读回 `cancelled`。catch-up 后二次定位的「返回 undefined 沿用旧 meta」「返回不同文件则在任何 journal 读前停止」两分支各有真实入口测试，并做过变异验证。
+- 历史轮的两个标记（是否有 report、最后 final 的 `at`）改由 `Store.readOrderResultMarkers` 一趟反向扫描取得，`taskOrderMeta` 不再各扫一次。等价性对着同一 journal 快照：旧路径两次打开可各自看见不同文件长度，合并后只观察一次，差距如实记录。确定性断言：一次历史读取 `readOrderResultMarkers` 调用 1 次、`findLastEvent` 0 次。
+- 可观测性：`/api/health.metrics.journalIndex` 暴露索引文件数、命中/未命中、重建、实际读行/读字节；不冒充 fallback I/O 或 heap。
+- 高扇出（Node 22.23.4/macOS arm64，9 热样本，合成夹具）：exact 负对照不变——换并列排序仍把 `awaiting_report` 变 `done`（`parent-00000` 被丢）；截断候选旧读/排序索引/增量边界中位 ~734/~229/~2.55 ms。增量臂只覆盖当前 Thread 截断状态，完整、历史、Root 合并、重建与写放大仍未验收，因此**不接产品**。
+- 测试减量：计划中拟删的 `store-journal-index.test.ts` 重复断言经核对并非重复（查找前/查找后各一条，后者守「不能建索引的查找不留空条目」），保留并记录。本轮无 schema、协议、TLS、授权或权威变化；C/D 门禁不变。
+
 ## 证据边界
 
 代码检查确认上述扫描和基准 ID 复用；本机临时 home 的小样本测到了 1.6 MB Thread 的 assignment 约 4.6 ms/次、最近 12 条约 0.4 ms（不同夹具）。它们不是冷盘、p99 或生产容量指标。Round 65 故障注入只证明合成 WAL 事务的进程中断边界。真正旧数据迁移、跨 Host 同级基准、断电及新权威端到端性能仍待验证。
