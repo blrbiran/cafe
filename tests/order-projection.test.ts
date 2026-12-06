@@ -120,6 +120,34 @@ describe("order-facts projection", () => {
     } finally { store.close(); }
   });
 
+  it("indexes assignments so a same-ID conflict is caught from the key", () => {
+    const { store, file } = make();
+    try {
+      const assign = (assignmentId: string, bodyHash: string) => env("o1", {
+        type: "order.assigned",
+        assignment: { assignmentId, targetAgentId: "worker", targetHostId: host, bodyHash },
+      });
+      store.appendEvent(file, created("o1"));
+      store.appendEvent(file, assign("a1", "0".repeat(64)));
+      // Same id, same body: allowed (idempotent replay).
+      expect(() => store.appendEvent(file, assign("a1", "0".repeat(64)))).not.toThrow();
+      // Same id, different body: conflict, as before.
+      expect(() => store.appendEvent(file, assign("a1", "f".repeat(64)))).toThrow(/assignment ID conflict/);
+    } finally { store.close(); }
+  });
+
+  it("keeps conflict detection for an index built by a rebuild", () => {
+    const { store, file } = make();
+    try {
+      store.appendEvent(file, created("o1"));
+      store.appendEvent(file, env("o1", { type: "order.assigned", assignment: { assignmentId: "a1", targetAgentId: "worker", targetHostId: host, bodyHash: "0".repeat(64) } }));
+      store.debugClearProjection(threadId);
+      store.rebuildOrderProjection(file, threadId);
+      expect(() => store.appendEvent(file, env("o1", { type: "order.assigned", assignment: { assignmentId: "a1", targetAgentId: "worker", targetHostId: host, bodyHash: "f".repeat(64) } })))
+        .toThrow(/assignment ID conflict/);
+    } finally { store.close(); }
+  });
+
   it("deletes projection rows with the Thread and does not rebuild them for a missing file", () => {
     const { store, file } = make();
     try {

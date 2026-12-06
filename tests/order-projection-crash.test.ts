@@ -90,6 +90,27 @@ describe("order-facts projection fail-closed", () => {
     } finally { store.close(); }
   });
 
+  it("proves absence only when the projection covers every byte", () => {
+    const { store, file } = make();
+    try {
+      const assign = (assignmentId: string, bodyHash: string) => env("o1", {
+        type: "order.assigned", assignment: { assignmentId, targetAgentId: "worker", targetHostId: host, bodyHash },
+      });
+      // A file the Store never wrote: the projection cannot prove an assignment is absent.
+      writeFileSync(file, jsonl([created("o1"), assign("legacy", "0".repeat(64))]));
+      expect(store.threadJournalRow(threadId)).toBeUndefined();
+      expect(() => store.appendEvent(file, assign("legacy", "f".repeat(64)))).toThrow(/assignment ID conflict/);
+
+      // A file this Store created from byte zero is complete, so absence is evidence.
+      const { store: fresh, file: freshFile } = make();
+      try {
+        fresh.appendEvent(freshFile, created("o1"));
+        expect(fresh.threadJournalRow(threadId)!.complete).toBe(true);
+        expect(() => fresh.appendEvent(freshFile, assign("new", "0".repeat(64)))).not.toThrow();
+      } finally { fresh.close(); }
+    } finally { store.close(); }
+  });
+
   it("rebuild after a missing file removes rows instead of resurrecting them", () => {
     const { store, file } = make();
     try {

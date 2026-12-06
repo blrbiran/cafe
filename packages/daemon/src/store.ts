@@ -8,6 +8,15 @@ import { JournalIndex, fileSignature, type JournalIndexOptions, type JournalInde
 import { ProjectionOrderFacts, type OrderFacts } from "./order-facts.ts";
 import { foldOrderFacts, type OrderDeliveryRow, type OrderFactRow } from "./order-projection.ts";
 
+/** The assignments an envelope claims, by the append conflict check's own rule. */
+function assignmentsOf(env: ThreadEnvelope): Array<OrderAssignment | OrderAssignmentReference> {
+  if (env.event.type === "order.assigned") return [env.event.assignment];
+  if (env.event.type === "order.replaced" && env.event.order.orderId === env.orderId && env.event.order.threadId === env.threadId) {
+    return env.event.assignments ?? [];
+  }
+  return [];
+}
+
 /** Decode a Thread's metadata; a Thread written before channels existed is a default-channel Thread. */
 function threadMeta(raw: string): ThreadMeta {
   const meta = JSON.parse(raw) as ThreadMeta;
@@ -293,7 +302,11 @@ export class Store {
       );
       CREATE TABLE IF NOT EXISTS thread_journal (
         thread_id TEXT PRIMARY KEY, file TEXT NOT NULL,
-        signature TEXT NOT NULL, appended_bytes INTEGER NOT NULL, updated_at INTEGER NOT NULL
+        signature TEXT NOT NULL, appended_bytes INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+        -- 1 only when the projection above was derived from every byte of the file (a rebuild, or a
+        -- file this Store has tracked since its first byte). Absence of a row is authoritative only
+        -- then; otherwise a missing row means "not indexed", never "not present".
+        complete INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS subthread_closed (
         child_thread_id TEXT PRIMARY KEY, parent_thread_id TEXT NOT NULL,
@@ -301,6 +314,17 @@ export class Store {
       );
       CREATE TABLE IF NOT EXISTS projection_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS event_offsets (event_id TEXT PRIMARY KEY, file TEXT NOT NULL, offset INTEGER NOT NULL);
+      -- Round 83: one row per assignment id, so the append conflict check is a key lookup. The
+      -- ambiguous flag records that two journal lines claim the same id with different bodies; every
+      -- lookup then throws, exactly as the scan did.
+      CREATE TABLE IF NOT EXISTS order_assignments (
+        assignment_id TEXT PRIMARY KEY,
+        order_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        body_hash TEXT NOT NULL,
+        event_id TEXT NOT NULL,
+        ambiguous INTEGER NOT NULL DEFAULT 0
+      );
     `);
     const assignmentCols = new Set((this.db.prepare("PRAGMA table_info(recipient_assignments)").all() as { name: string }[]).map((c) => c.name));
     if (!assignmentCols.has("expires_at")) this.db.exec("ALTER TABLE recipient_assignments ADD COLUMN expires_at INTEGER");
@@ -755,8 +779,10 @@ export class Store {
         ? env.event.assignments ?? []
         : [];
     for (const assignment of assignments) {
-      const existing = this.getOrderAssignment(file, env.orderId, assignment.assignmentId);
-      if (existing && !isDeepStrictEqual(existing.assignment, assignment)) {
+      // The index answers first; the journal scan only runs when the index has nothing to say. A
+      // reply-heavy Thread has no assignment rows at all, so the common append pays one key lookup
+      // instead of a whole-file read.
+      if (this.indexedAssignmentConflict(file, env, assignment)) {
         throw new Error(`assignment ID conflict: ${assignment.assignmentId}`);
       }
     }
@@ -1684,6 +1710,7 @@ export class Store {
     const delProjectionDeliveries = this.db.prepare("DELETE FROM order_deliveries WHERE order_id IN (SELECT order_id FROM order_facts WHERE thread_id = ?)");
     const delProjectionJournal = this.db.prepare("DELETE FROM thread_journal WHERE thread_id = ?");
     const delProjectionChildren = this.db.prepare("DELETE FROM subthread_closed WHERE parent_thread_id = ?");
+    const delAssignments = this.db.prepare("DELETE FROM order_assignments WHERE thread_id = ?");
     // One transaction for the row deletes (#34); the files go afterwards, outside the transaction.
     this.db.exec("BEGIN");
     try {
@@ -1699,6 +1726,7 @@ export class Store {
         delProjectionFacts.run(m.threadId);
         delProjectionJournal.run(m.threadId);
         delProjectionChildren.run(m.threadId);
+        delAssignments.run(m.threadId);
         // Never touch files outside this home's sessions/ directory, whatever the metadata says.
         const sessions = resolve(this.home, "sessions") + sep;
         if (resolve(m.file).startsWith(sessions) && existsSync(m.file)) {
@@ -1992,6 +2020,13 @@ export class Store {
       const threadId = env.threadId;
       this.db.exec("BEGIN IMMEDIATE");
       try {
+        // The projection describes every byte only when the file held nothing before this append, or
+        // when it was already complete and its signature still matched the bytes we just extended.
+        // The projection describes every byte only when it already did and the bytes it described are
+        // still the bytes on disk, or when this append started the file. `priorSize === offset` is the
+        // proof that no one else wrote in between: our cursor is where this line begins.
+        const prior = this.threadJournalRow(env.threadId);
+        const completeAfterAppend = prior ? (prior.complete && prior.appendedBytes === offset) : offset === 0;
         this.db.prepare("INSERT INTO event_offsets(event_id, file, offset) VALUES (?, ?, ?) ON CONFLICT(event_id) DO UPDATE SET file=excluded.file, offset=excluded.offset").run(env.eventId, file, offset);
         foldOrderFacts(env, {
           offsetOf: () => offset,
@@ -2004,10 +2039,11 @@ export class Store {
               .run(childThreadId, parentThreadId, eventId, at, this.eventOffset(eventId) ?? null);
           },
         });
+        for (const assignment of assignmentsOf(env)) this.recordAssignment(env, assignment);
         let signature = "";
         try { signature = fileSignature(statSync(file)); } catch { signature = ""; }
-        this.db.prepare("INSERT INTO thread_journal(thread_id, file, signature, appended_bytes, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET file=excluded.file, signature=excluded.signature, appended_bytes=excluded.appended_bytes, updated_at=excluded.updated_at")
-          .run(threadId, file, signature, size, Date.now());
+        this.db.prepare("INSERT INTO thread_journal(thread_id, file, signature, appended_bytes, updated_at, complete) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET file=excluded.file, signature=excluded.signature, appended_bytes=excluded.appended_bytes, updated_at=excluded.updated_at, complete=excluded.complete")
+          .run(threadId, file, signature, size, Date.now(), completeAfterAppend ? 1 : 0);
         this.db.exec("COMMIT");
       } catch (error) {
         this.db.exec("ROLLBACK");
@@ -2018,6 +2054,50 @@ export class Store {
       // Thread's rows so the next read rebuilds from bytes instead of trusting a half-fold.
       try { this.debugDeleteProjectionRows(env.threadId); } catch { /* leave it to the scan */ }
     }
+  }
+
+  /** The assignments this envelope claims, by the same rule the append conflict check uses. */
+  private recordAssignment(env: ThreadEnvelope, assignment: OrderAssignment | OrderAssignmentReference): void {
+    const row = this.db.prepare("SELECT order_id, thread_id, body_hash FROM order_assignments WHERE assignment_id = ?").get(assignment.assignmentId) as { order_id: string; thread_id: string; body_hash: string } | undefined;
+    const bodyHash = (assignment as { bodyHash?: string }).bodyHash ?? "";
+    if (!row) {
+      this.db.prepare("INSERT INTO order_assignments(assignment_id, order_id, thread_id, body_hash, event_id, ambiguous) VALUES (?, ?, ?, ?, ?, 0)")
+        .run(assignment.assignmentId, env.orderId, env.threadId, bodyHash, env.eventId);
+      return;
+    }
+    if (row.order_id !== env.orderId || row.thread_id !== env.threadId || row.body_hash !== bodyHash) {
+      this.db.prepare("UPDATE order_assignments SET ambiguous = 1 WHERE assignment_id = ?").run(assignment.assignmentId);
+    }
+  }
+
+  /**
+   * Whether appending this assignment would create a conflict. The index is asked first and its
+   * answer is authoritative when it has a row (the row was written under the same append path). With
+   * no row it proves nothing — the journal may hold an assignment from before the projection existed,
+   * or from another writer — so the scan decides. Ambiguity means the journal itself already holds two
+   * claims for this id, and the scan reproduces the original throw.
+   */
+  private indexedAssignmentConflict(file: string, env: ThreadEnvelope, assignment: OrderAssignment | OrderAssignmentReference): boolean {
+    const bodyHash = (assignment as { bodyHash?: string }).bodyHash ?? "";
+    let row: { order_id: string; thread_id: string; body_hash: string; ambiguous: number } | undefined;
+    try {
+      row = this.db.prepare("SELECT order_id, thread_id, body_hash, ambiguous FROM order_assignments WHERE assignment_id = ?").get(assignment.assignmentId) as typeof row;
+    } catch {
+      row = undefined;
+    }
+    if (row) {
+      if (row.ambiguous === 1) {
+        // Confirm against the journal so the error (conflict vs ambiguity) is the one the scan threw.
+        this.getOrderAssignmentScan(file, env.orderId, assignment.assignmentId);
+      }
+      if (row.ambiguous === 1 || row.order_id !== env.orderId || row.thread_id !== env.threadId || row.body_hash !== bodyHash) return true;
+      return false;
+    }
+    // No indexed row. That is only evidence of absence when the projection covers every byte of the
+    // file and still matches it; otherwise the journal decides.
+    if (this.projectionCoversFile(env.threadId, file)) return false;
+    const existing = this.getOrderAssignment(file, env.orderId, assignment.assignmentId);
+    return !!existing && !isDeepStrictEqual(existing.assignment, assignment);
   }
 
   private readOrderFact(orderId: string): OrderFactRow | undefined {
@@ -2080,6 +2160,7 @@ export class Store {
       let offset = 0;
       for (const env of this.readEvents(file)) {
         remember.run(env.eventId, file, offset);
+        for (const assignment of assignmentsOf(env)) this.recordAssignment(env, assignment);
         foldOrderFacts(env, {
           offsetOf: (eventId) => this.eventOffset(eventId, file),
           facts: (orderId) => this.readOrderFact(orderId),
@@ -2094,7 +2175,7 @@ export class Store {
         offset += Buffer.byteLength(JSON.stringify(env) + "\n");
       }
       const signature = fileSignature(statSync(file));
-      this.db.prepare("INSERT INTO thread_journal(thread_id, file, signature, appended_bytes, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET file=excluded.file, signature=excluded.signature, appended_bytes=excluded.appended_bytes, updated_at=excluded.updated_at")
+      this.db.prepare("INSERT INTO thread_journal(thread_id, file, signature, appended_bytes, updated_at, complete) VALUES (?, ?, ?, ?, ?, 1) ON CONFLICT(thread_id) DO UPDATE SET file=excluded.file, signature=excluded.signature, appended_bytes=excluded.appended_bytes, updated_at=excluded.updated_at, complete=1")
         .run(threadId, file, signature, statSync(file).size, Date.now());
       this.db.exec("COMMIT");
     } catch (error) {
@@ -2139,12 +2220,33 @@ export class Store {
   }
 
   /** The journal byte cursor for a Thread, plus whether it still describes the file on disk. */
-  threadJournalRow(threadId: string): { file: string; signature: string; appendedBytes: number } | undefined {
+  threadJournalRow(threadId: string): { file: string; signature: string; appendedBytes: number; complete: boolean } | undefined {
     try {
-      const r = this.db.prepare("SELECT file, signature, appended_bytes FROM thread_journal WHERE thread_id = ?").get(threadId) as { file: string; signature: string; appended_bytes: number } | undefined;
-      return r ? { file: r.file, signature: r.signature, appendedBytes: r.appended_bytes } : undefined;
+      const r = this.db.prepare("SELECT file, signature, appended_bytes, complete FROM thread_journal WHERE thread_id = ?").get(threadId) as { file: string; signature: string; appended_bytes: number; complete: number } | undefined;
+      return r ? { file: r.file, signature: r.signature, appendedBytes: r.appended_bytes, complete: r.complete === 1 } : undefined;
     } catch {
       return undefined;
+    }
+  }
+
+  /** The projection is complete for this Thread and its signature still describes the file. */
+  private projectionCoversFile(threadId: string, file: string): boolean {
+    const row = this.threadJournalRow(threadId);
+    if (!row || !row.complete || row.file !== file) return false;
+    try {
+      return fileSignature(statSync(file)) === row.signature;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Whether every byte of this Thread's journal is already folded into the projection. */
+  private threadJournalComplete(threadId: string): boolean {
+    try {
+      const r = this.db.prepare("SELECT complete FROM thread_journal WHERE thread_id = ?").get(threadId) as { complete: number } | undefined;
+      return r?.complete === 1;
+    } catch {
+      return false;
     }
   }
 
