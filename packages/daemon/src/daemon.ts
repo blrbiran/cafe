@@ -6480,7 +6480,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // #244: a live push carries the same derived clarification state as a list view, or the card
     // would flicker back to "in progress" until the next snapshot. #319: derive once per publication
     // — the derivation reads the journal, and every connected tab used to pay that read again.
-    const uiMeta = meta ? this.withClarificationState(meta) : undefined;
+    // With zero tabs the loop was free; keep it free (no derivation, no mirror-mark cleanup).
+    const uiMeta = this.uis.size && meta ? this.withClarificationState(meta) : undefined;
     for (const ui of this.uis) ui.notify(Methods.threadEvent, { env, ...(uiMeta ? { meta: uiMeta } : {}) });
     if (this.isRoot) this.fanOutToChildren(env, opts.from, parent?.from.host);
     else if (this.rootOnline && opts.from !== this.uplink && (!this.uplink!.hostIdentity || env.eventHostId === this.hostId)) this.uplink!.notify(Methods.threadEvent, env);

@@ -71,6 +71,31 @@ describe("one UI projection per publication", () => {
     expect(new Set(states).size).toBe(1);
   });
 
+  it("derives nothing when no tab is connected", async () => {
+    const d = await startDaemon("ui-proj-zero", { mode: "root" });
+    cleanup.push(d.stop);
+    const b = await barista(d.addr, identity("widgets"));
+    cleanup.push(() => b.client.close());
+    const c = await customer(d.addr);
+    cleanup.push(() => c.close());
+    const res = await c.ask({ body: "hello" });
+    await untilClosed(c, res.threadId, res.orderId);
+    const meta = d.daemon.thread(res.threadId)!.meta;
+    meta.clarification = { orderId: res.orderId, question: "which syntax?" };
+    meta.turns = 1;
+    const derive = vi.spyOn(d.daemon.store, "findLastEvent");
+    d.daemon.recordEvent({
+      eventId: "ui-proj-zero-report",
+      threadId: res.threadId,
+      orderId: res.orderId,
+      host: "ui-proj-zero",
+      at: Date.now(),
+      event: { type: "order.reported", agentId: b.rec.agentId, text: "late result" },
+    } as ThreadEnvelope);
+    expect(derive).not.toHaveBeenCalled();
+    derive.mockRestore();
+  });
+
   it("keeps meta off a live-only push when the Thread has no projection", async () => {
     const d = await startDaemon("ui-proj-none", { mode: "root" });
     cleanup.push(d.stop);
