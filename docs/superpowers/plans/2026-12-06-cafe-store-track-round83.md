@@ -53,8 +53,8 @@ export interface OrderFacts {
   close(file: string, orderId: string): ThreadEnvelope | undefined;
   /** The last `order.delivered` for (orderId, agentId, host), optionally protected-identity only. */
   delivery(file: string, orderId: string, agentId: string, host: string, protectedIdentity?: boolean): ThreadEnvelope | undefined;
-  /** The last clarified answer creation in this Thread, from this Host. */
-  clarificationAnswer(file: string, host: string): ThreadEnvelope | undefined;
+  /** The last clarified answer creation in this Thread; `host` narrows it only where the caller did. */
+  clarificationAnswer(file: string, host?: string): ThreadEnvelope | undefined;
   /** Whether an identical `order.reported` already exists (agent, text, optional source). */
   reportExists(file: string, orderId: string, agentId: string, text: string, source?: "operator"): ThreadEnvelope | undefined;
   /** The last operator override marking `final` for this agent. */
@@ -151,6 +151,12 @@ CREATE TABLE IF NOT EXISTS order_deliveries (
 CREATE TABLE IF NOT EXISTS thread_journal (
   thread_id TEXT PRIMARY KEY, file TEXT NOT NULL,
   appended_bytes INTEGER NOT NULL, lines INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
+-- childClosed() keys on the CHILD thread id, which lives inside `subthread.closed` and is not the
+-- envelope's own threadId, so it needs its own table (an index on order_facts cannot serve it).
+CREATE TABLE IF NOT EXISTS subthread_closed (
+  child_thread_id TEXT PRIMARY KEY, parent_thread_id TEXT NOT NULL,
+  event_id TEXT NOT NULL, at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS projection_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ```
