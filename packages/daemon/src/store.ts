@@ -38,7 +38,7 @@ export interface RecipientAssignmentReceipt {
   acceptedAt: number;
 }
 
-export interface FollowupProgress {
+interface FollowupProgress {
   offset: number;
   complete: boolean;
   state: unknown;
@@ -84,7 +84,7 @@ export interface HostInviteRecord {
   sansHash?: string;
 }
 
-export interface HostEnrollmentInput {
+interface HostEnrollmentInput {
   inviteDigest: string;
   now: number;
   requestId: string;
@@ -95,7 +95,7 @@ export interface HostEnrollmentInput {
   replacementHostOnline?: boolean;
 }
 
-export interface HostEnrollmentResult {
+interface HostEnrollmentResult {
   identity: HostIdentity;
   redemption: InviteRedemptionRecord;
   retry: boolean;
@@ -376,15 +376,7 @@ export class Store {
     return row ? JSON.parse(row.record_json) as HostInviteRecord : undefined;
   }
 
-  commitHostEnrollment(input: {
-    inviteDigest: string;
-    now: number;
-    requestId: string;
-    publicKeyFingerprint: string;
-    sansHash: string;
-    certificate: string;
-    replacementHostOnline?: boolean;
-  }): HostEnrollmentResult {
+  commitHostEnrollment(input: HostEnrollmentInput): HostEnrollmentResult {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const invite = this.getHostInvite(input.inviteDigest);

@@ -1,30 +1,20 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
+import { runCafe } from "./cli-runner.ts";
 import { startDaemon } from "./helpers.ts";
 import { copyOfSyncedRoot, type SyncedRoster } from "../packages/cli/src/team-roster.ts";
 import { teamRosterChecks } from "../packages/cli/src/doctor.ts";
 
 /** v4-31 (#301/#302): the CLI shows the running team, lists how the file differs, and finds the root. */
-const BIN = join(dirname(fileURLToPath(import.meta.url)), "..", "packages", "cli", "bin", "cafe.js");
 const cleanup: Array<() => unknown> = [];
 afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
 
-function run(cwd: string, h: string, addr: string, ...args: string[]): Promise<{ status: number | null; stdout: string; stderr: string }> {
-  return new Promise((resolve) => {
-    const p = spawn(process.execPath, [BIN, ...args], { cwd, env: { ...process.env, CAFE_HOME: h, CAFE_DAEMON: addr, CAFE_TOKEN: "t0k" } });
-    let stdout = "";
-    let stderr = "";
-    p.stdout.on("data", (d) => (stdout += d));
-    p.stderr.on("data", (d) => (stderr += d));
-    p.on("close", (status) => resolve({ status, stdout, stderr }));
-  });
-}
+const run = (cwd: string, home: string, addr: string, ...args: string[]) => runCafe(args, { cwd, addr, env: { CAFE_HOME: home } });
 
 const roster = (members: string[]) => ["name: lab", "team:", "  channel: lab", "  members:", ...members.map((m) => `    - ${m}`), ""].join("\n");
 const orch = "{ name: orch, duty: orchestrator, dir: ., description: \"Front door.\" }";
@@ -173,7 +163,7 @@ describe("v4-31 a running team whose .cafe file is gone", () => {
 describe("v4-31 helpers", () => {
   const synced = (rosterDir: string, team = "lab"): SyncedRoster => ({ rosterDir, team, channel: "lab", members: [], desired: [], file: { state: "matches", onlyInFile: [], onlyRunning: [], changed: [] } });
   it("a nested team with another name, or a plain subdirectory without .git, is not a copy", () => {
-    const root = realpathSync(join(dirname(fileURLToPath(import.meta.url)), ".."));
+    const root = realpathSync(join(import.meta.dirname, ".."));
     expect(copyOfSyncedRoot({ rosterDir: join(root, "tests"), team: { name: "other", channel: "lab" } }, [synced(root)])).toBeUndefined();
     expect(copyOfSyncedRoot({ rosterDir: join(root, "tests"), team: { name: "lab", channel: "lab" } }, [synced(root)])).toBeUndefined();
     expect(copyOfSyncedRoot({ rosterDir: root, team: { name: "lab", channel: "lab" } }, [synced(root)])).toBeUndefined();

@@ -1,7 +1,7 @@
 import type { ThreadEnvelope } from "@cafe/protocol";
 
 /** Filters for the global event stream (`GET /api/events`, `cafe tail`). */
-export interface EventFilter {
+interface EventFilter {
   /** Origin host (`env.host`), not the host that relayed it. */
   host?: string;
   /** Event types to include; undefined = all. */
