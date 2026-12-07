@@ -10,8 +10,17 @@ export const FEATURES = ["teams", "channels", "escalate", "collect", "digests", 
 export type Feature = (typeof FEATURES)[number];
 /** Reserved for fixture-gated Host relay verification; these are not production promises. */
 export const RESERVED_ASSIGNMENT_FEATURES = ["assignment-relay-v1", "assignment-receipt-v1"] as const;
+/**
+ * Recognized wire names that this build must not advertise, because the method behind them has no
+ * handler yet. `ordered-replication-v1` (Round 86) landed the schema and the protocol method name,
+ * but `thread/events-since` is only served once P2.2's pull loop exists. Advertising it would make a
+ * peer skip the event-push path and receive `unknown_method`. Re-list it when P2.2 lands.
+ */
+export const UNIMPLEMENTED_FEATURES = ["ordered-replication-v1"] as const;
 // Recognize reserved wire names without promising that their enforcement is enabled.
-export const CURRENT_FEATURES: readonly Feature[] = FEATURES.filter((feature) => feature !== "caller-auth-v1" && feature !== "team-roster-ack-v1" && !RESERVED_ASSIGNMENT_FEATURES.includes(feature as (typeof RESERVED_ASSIGNMENT_FEATURES)[number]));
+export const CURRENT_FEATURES: readonly Feature[] = FEATURES.filter((feature) => feature !== "caller-auth-v1" && feature !== "team-roster-ack-v1" &&
+  !RESERVED_ASSIGNMENT_FEATURES.includes(feature as (typeof RESERVED_ASSIGNMENT_FEATURES)[number]) &&
+  !UNIMPLEMENTED_FEATURES.includes(feature as (typeof UNIMPLEMENTED_FEATURES)[number]));
 
 /** Features in `need` that `have` lacks (undefined/absent = none). */
 export function missingFeatures(have: readonly string[] | undefined, need: readonly string[]): string[] {

@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export { CURRENT_FEATURES, DEFAULT_PORT, FEATURES, RESERVED_ASSIGNMENT_FEATURES, missingFeatures, onlineVersions, PROTOCOL_VERSION, type Feature } from "./version.ts";
+export { CURRENT_FEATURES, DEFAULT_PORT, FEATURES, RESERVED_ASSIGNMENT_FEATURES, UNIMPLEMENTED_FEATURES, missingFeatures, onlineVersions, PROTOCOL_VERSION, type Feature } from "./version.ts";
 
 /** Delivery deadlines (ms). See GLOSSARY: Order lifecycle. */
 export const ACK_TIMEOUT_MS = 30_000;

@@ -27,6 +27,15 @@ describe("Host and caller authorization protocol", () => {
     expect(protocol.PROTOCOL_VERSION).toBe(1);
   });
 
+  it("does not advertise ordered replication before its method has a handler (Round 86 follow-up)", () => {
+    // The name stays on the wire vocabulary so a future peer can negotiate it, but this build must
+    // not claim it: a peer that trusts the flag skips the event-push path and asks for
+    // `thread/events-since`, which has no handler until P2.2's pull loop lands.
+    expect(protocol.FEATURES).toContain("ordered-replication-v1");
+    expect(protocol.UNIMPLEMENTED_FEATURES).toContain("ordered-replication-v1");
+    expect(protocol.CURRENT_FEATURES).not.toContain("ordered-replication-v1");
+  });
+
   it("accepts legacy envelopes while retaining authenticated source and actor on new envelopes", () => {
     const legacy = protocol.ThreadEnvelope.parse({
       eventId: "legacy-event",
