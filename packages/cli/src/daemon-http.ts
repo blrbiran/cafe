@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { request as httpsRequest } from "node:https";
 import { Readable } from "node:stream";
+import { createGunzip } from "node:zlib";
 import { checkServerIdentity } from "node:tls";
 import { X509Certificate } from "node:crypto";
 import { discoverTls } from "../../daemon/src/tls/bootstrap.ts";
@@ -40,6 +41,10 @@ export async function pinnedRootRequest(endpoint: URL, pins: { caPath: string; c
     const url = new URL(path, origin);
     if (url.origin !== origin.origin) throw new Error("daemon request must stay on the pinned Root");
     const headers = new Headers(init.headers);
+    // Round 91 (#319 v8 A1): ask for compression explicitly. `fetch` sends this on its own, but a
+    // hand-built request sends no default header, so without it a remote CLI would fetch the whole
+    // snapshot uncompressed while the browser on the same daemon gets 1/5 of the bytes.
+    if (!headers.has("accept-encoding")) headers.set("accept-encoding", "gzip");
     const body = init.body;
     if (body != null && typeof body !== "string" && !(body instanceof Uint8Array)) throw new TypeError("unsupported daemon request body");
     if (body != null && !headers.has("content-length")) headers.set("content-length", String(Buffer.byteLength(body)));
@@ -65,8 +70,29 @@ export async function pinnedRootRequest(endpoint: URL, pins: { caPath: string; c
           for (const item of Array.isArray(value) ? value : value === undefined ? [] : [value]) responseHeaders.append(name, item);
         }
         const noBody = init.method === "HEAD" || status === 204 || status === 205 || status === 304;
-        if (noBody) res.resume();
-        resolve(new Response(noBody ? null : Readable.toWeb(res) as ReadableStream<Uint8Array>, { status, headers: responseHeaders }));
+        // Round 91 (#319 v8 A1): undici's `fetch` decompresses transparently, but a Response built here
+        // from a raw socket does not. A gzipped `/api/snapshot` (the daemon now compresses JSON) would
+        // reach every remote CLI as binary that `res.json()` cannot parse. Decompress and drop the
+        // header, so callers see exactly what they saw before the daemon started compressing.
+        const encoding = String(responseHeaders.get("content-encoding") ?? "").toLowerCase();
+        const gzipped = encoding === "gzip" || encoding === "x-gzip";
+        if (noBody) {
+          res.resume();
+          resolve(new Response(null, { status, headers: responseHeaders }));
+          return;
+        }
+        if (!gzipped) {
+          if (encoding) {
+            res.resume();
+            reject(new Error(`the pinned Root sent an unsupported content-encoding: ${encoding}`));
+            return;
+          }
+          resolve(new Response(Readable.toWeb(res) as ReadableStream<Uint8Array>, { status, headers: responseHeaders }));
+          return;
+        }
+        responseHeaders.delete("content-encoding");
+        responseHeaders.delete("content-length");
+        resolve(new Response(Readable.toWeb(res.pipe(createGunzip())) as ReadableStream<Uint8Array>, { status, headers: responseHeaders }));
       });
       req.once("error", reject);
       req.end(body ?? undefined);

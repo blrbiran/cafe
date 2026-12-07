@@ -239,9 +239,29 @@ async function readJson(req: IncomingMessage): Promise<any> {
   return text ? JSON.parse(text) : {};
 }
 
+/**
+ * Round 91 (#319 v8 A1): a JSON response above a floor is gzipped when the caller accepts it.
+ *
+ * The static assets were pre-gzipped, but every `/api/*` response was sent raw. A snapshot is ~90 KB
+ * of mostly repetitive thread metadata (measured 90,834 B → 17,804 B on the live home, 5.1×); on a
+ * CJK-heavy corpus the ratio is far higher. `res.req` is the request, so all 100+ call sites keep
+ * their signature.
+ *
+ * The floor keeps small bodies (health polls, 404s) on one write without a compressor round trip:
+ * below a few hundred bytes gzip neither saves much nor pays for itself.
+ */
+const GZIP_MIN_BYTES = 1024;
+
 function send(res: ServerResponse, status: number, body: unknown): void {
+  const json = JSON.stringify(body);
+  const accepts = String(res.req?.headers["accept-encoding"] ?? "");
+  if (json.length >= GZIP_MIN_BYTES && /\bgzip\b/.test(accepts)) {
+    res.writeHead(status, { "content-type": "application/json", "content-encoding": "gzip", vary: "accept-encoding" });
+    res.end(gzipSync(json));
+    return;
+  }
   res.writeHead(status, { "content-type": "application/json" });
-  res.end(JSON.stringify(body));
+  res.end(json);
 }
 
 const MAX_LIMIT = 1000;
