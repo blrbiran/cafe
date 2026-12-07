@@ -5,6 +5,8 @@ import { isDeepStrictEqual } from "node:util";
 import { DEFAULT_CHANNEL, orderReplyView, threadParticipants, threadParticipantsFromEvents, type AgentRecord, type HostIdentity, type OrderAssignment, type OrderAssignmentReference, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { threadMeta, type SqliteDb } from "./store/core.ts";
 import { SearchIndex } from "./store/search.ts";
+import { RecipientInbox } from "./store/inbox.ts";
+import type { RecipientAssignmentReceipt, RecipientAssignmentRecord } from "./store/inbox.ts";
 import { orderCloseView } from "./event-preparation.ts";
 import { fileStatSignature, prefixHash, readJournalFile, type JournalPage } from "./journal-import.ts";
 
@@ -52,19 +54,7 @@ export interface StoredArtifact {
   createdAt: number;
 }
 
-export interface RecipientAssignmentRecord extends OrderAssignment {
-  orderId: string;
-  threadId: string;
-  receivedAt: number;
-  /** Absolute owner-issued deadline; legacy rows without one are retained safely. */
-  deadlineAt?: number;
-}
-
-export interface RecipientAssignmentReceipt {
-  assignmentId: string;
-  agentId: string;
-  acceptedAt: number;
-}
+export type { RecipientAssignmentReceipt, RecipientAssignmentRecord };
 
 interface FollowupProgress {
   offset: number;
@@ -153,6 +143,8 @@ const RECIPIENT_ASSIGNMENT_CLOCK_SKEW_MS = 5 * 60_000;
  */
 export class Store {
   private db: DatabaseSync;
+  /** Round 91 (#319 v8 C): the recipient-side assignment inbox, its own domain module. */
+  private readonly inbox: RecipientInbox;
   /** Round 84: `sqlite` additionally commits every event into the `events` table and answers reads
    * from it for switched threads. `jsonl` (the default) is today's behavior, byte for byte. */
   /** Threads this Store has already checked against `events` (one key lookup per Thread per process). */
@@ -180,6 +172,10 @@ export class Store {
     this.home = home;
     mkdirSync(join(home, "sessions"), { recursive: true });
     this.db = new DatabaseSync(join(home, "cafe.db"));
+    this.inbox = new RecipientInbox(this.db, {
+      get: <T>(key: string) => this.getKv<T>(key),
+      set: (key: string, value: unknown) => this.setKv(key, value),
+    });
     try {
       this.initialize();
     } catch (error) {
@@ -915,29 +911,11 @@ export class Store {
     return row ? JSON.parse(row.value) as T : undefined;
   }
 
-  /** Remove only rows whose owner-issued deadline is safely in the past. Legacy rows have no expiry. */
-  private deleteExpiredRecipientAssignments(expiredBy: number): number {
-    const rows = this.db.prepare("SELECT assignment_id, expires_at FROM recipient_assignments WHERE expires_at IS NOT NULL AND expires_at <= ?")
-      .all(expiredBy) as { assignment_id: string; expires_at: number }[];
-    if (!rows.length) return 0;
-    // Keep the fence in the same transaction as the deletion so a wall-clock
-    // rollback cannot make a reclaimed assignment eligible for reinsertion.
-    const fencedThrough = this.getKv<number>("recipientInboxReclaimedThrough") ?? 0;
-    this.setKv("recipientInboxReclaimedThrough", Math.max(fencedThrough, ...rows.map(({ expires_at }) => expires_at)));
-    const delReceipt = this.db.prepare("DELETE FROM recipient_assignment_receipts WHERE assignment_id = ?");
-    const delAssignment = this.db.prepare("DELETE FROM recipient_assignments WHERE assignment_id = ?");
-    for (const { assignment_id } of rows) {
-      delReceipt.run(assignment_id);
-      delAssignment.run(assignment_id);
-    }
-    return rows.length;
-  }
-
   /** Reclaim rows only after the owner deadline plus the cross-Host clock-skew allowance. */
   reclaimExpiredRecipientAssignments(now = Date.now()): number {
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const removed = this.deleteExpiredRecipientAssignments(now - RECIPIENT_ASSIGNMENT_CLOCK_SKEW_MS);
+      const removed = this.inbox.removeExpired(now - RECIPIENT_ASSIGNMENT_CLOCK_SKEW_MS);
       this.db.exec("COMMIT");
       return removed;
     } catch (error) {
@@ -947,10 +925,7 @@ export class Store {
   }
 
   putRecipientAssignment(record: RecipientAssignmentRecord): RecipientAssignmentRecord {
-    if (!record.assignmentId || !record.orderId || !record.threadId || !record.targetAgentId || !record.targetHostId || !record.bodyHash) {
-      throw new Error("recipient assignment requires exact IDs and body hash");
-    }
-    const existing = this.getRecipientAssignment(record.assignmentId);
+    const existing = this.inbox.get(record.assignmentId);
     if (existing) {
       if (!isDeepStrictEqual(existing, record)) throw new Error(`recipient assignment conflict: ${record.assignmentId}`);
       return existing;
@@ -958,23 +933,18 @@ export class Store {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       // Recheck under the write lock so parallel retries cannot exceed the bounded inbox.
-      const raced = this.getRecipientAssignment(record.assignmentId);
+      const raced = this.inbox.get(record.assignmentId);
       if (raced) {
         if (!isDeepStrictEqual(raced, record)) throw new Error(`recipient assignment conflict: ${record.assignmentId}`);
         this.db.exec("COMMIT");
         return raced;
       }
-      this.deleteExpiredRecipientAssignments(Date.now() - RECIPIENT_ASSIGNMENT_CLOCK_SKEW_MS);
-      const fencedThrough = this.getKv<number>("recipientInboxReclaimedThrough") ?? 0;
-      if (record.deadlineAt !== undefined && record.deadlineAt <= fencedThrough) {
+      this.inbox.removeExpired(Date.now() - RECIPIENT_ASSIGNMENT_CLOCK_SKEW_MS);
+      if (record.deadlineAt !== undefined && record.deadlineAt <= this.inbox.fence()) {
         throw new Error("recipient assignment is at or before a reclaimed deadline");
       }
-      const count = (this.db.prepare("SELECT COUNT(*) AS n FROM recipient_assignments").get() as { n: number }).n;
-      if (count >= RECIPIENT_ASSIGNMENTS_MAX) throw new Error(`recipient assignment inbox is full (${RECIPIENT_ASSIGNMENTS_MAX})`);
-      this.db.prepare(`
-        INSERT INTO recipient_assignments(assignment_id, order_id, thread_id, target_agent_id, target_host_id, record_json, received_at, expires_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(record.assignmentId, record.orderId, record.threadId, record.targetAgentId, record.targetHostId, JSON.stringify(record), record.receivedAt, record.deadlineAt ?? null);
+      if (this.inbox.count() >= RECIPIENT_ASSIGNMENTS_MAX) throw new Error(`recipient assignment inbox is full (${RECIPIENT_ASSIGNMENTS_MAX})`);
+      this.inbox.insert(record);
       this.db.exec("COMMIT");
       return record;
     } catch (error) {
@@ -984,27 +954,22 @@ export class Store {
   }
 
   getRecipientAssignment(assignmentId: string): RecipientAssignmentRecord | undefined {
-    const row = this.db.prepare("SELECT record_json FROM recipient_assignments WHERE assignment_id = ?")
-      .get(assignmentId) as { record_json: string } | undefined;
-    return row ? JSON.parse(row.record_json) as RecipientAssignmentRecord : undefined;
+    return this.inbox.get(assignmentId);
   }
 
   putRecipientAssignmentReceipt(receipt: RecipientAssignmentReceipt): RecipientAssignmentReceipt {
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const assignment = this.getRecipientAssignment(receipt.assignmentId);
+      const assignment = this.inbox.get(receipt.assignmentId);
       if (!assignment) throw new Error(`recipient assignment not found: ${receipt.assignmentId}`);
-      const existing = this.getRecipientAssignmentReceipt(receipt.assignmentId);
+      const existing = this.inbox.getReceipt(receipt.assignmentId);
       if (existing) {
         if (!isDeepStrictEqual(existing, receipt)) throw new Error(`recipient receipt conflict: ${receipt.assignmentId}`);
         this.db.exec("COMMIT");
         return existing;
       }
       if (assignment.targetAgentId !== receipt.agentId) throw new Error("recipient receipt Agent does not match assignment target Agent");
-      this.db.prepare(`
-        INSERT INTO recipient_assignment_receipts(assignment_id, agent_id, accepted_at, record_json)
-        VALUES (?, ?, ?, ?)
-      `).run(receipt.assignmentId, receipt.agentId, receipt.acceptedAt, JSON.stringify(receipt));
+      this.inbox.insertReceipt(receipt);
       this.db.exec("COMMIT");
       return receipt;
     } catch (error) {
@@ -1014,9 +979,7 @@ export class Store {
   }
 
   getRecipientAssignmentReceipt(assignmentId: string): RecipientAssignmentReceipt | undefined {
-    const row = this.db.prepare("SELECT record_json FROM recipient_assignment_receipts WHERE assignment_id = ?")
-      .get(assignmentId) as { record_json: string } | undefined;
-    return row ? JSON.parse(row.record_json) as RecipientAssignmentReceipt : undefined;
+    return this.inbox.getReceipt(assignmentId);
   }
 
   /**
