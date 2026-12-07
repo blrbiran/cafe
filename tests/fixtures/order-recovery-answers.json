@@ -1,0 +1,309 @@
+{
+  "needs-human-closes-done": {
+    "tracking": {
+      "t-needs-human:o1": {
+        "targets": [],
+        "candidates": [],
+        "replied": false,
+        "status": "done",
+        "lastProgress": null,
+        "deadlineFrom": "created",
+        "deadlineMs": null,
+        "hardDeadlineFromCreated": null,
+        "timers": [],
+        "deadlineTimer": false,
+        "graceTimer": false
+      }
+    },
+    "appended": [
+      {
+        "type": "order.closed",
+        "status": "done"
+      }
+    ],
+    "metaStatus": "done"
+  },
+  "replaced-undelivered": {
+    "tracking": {
+      "t-replaced:o2": {
+        "targets": [
+          [
+            "a",
+            "pending"
+          ]
+        ],
+        "candidates": [],
+        "replied": false,
+        "status": "open",
+        "lastProgress": null,
+        "deadlineFrom": "progress",
+        "deadlineMs": 7200000,
+        "hardDeadlineFromCreated": 21600000,
+        "timers": [
+          "a"
+        ],
+        "deadlineTimer": true,
+        "graceTimer": false
+      }
+    },
+    "appended": [],
+    "metaStatus": "delivering"
+  },
+  "declined-not-a-target": {
+    "tracking": {
+      "t-decline-stranger:o1": {
+        "targets": [
+          [
+            "a",
+            "acked"
+          ],
+          [
+            "b",
+            "done"
+          ]
+        ],
+        "candidates": [],
+        "replied": false,
+        "status": "open",
+        "lastProgress": "now",
+        "deadlineFrom": "progress",
+        "deadlineMs": 7200000,
+        "hardDeadlineFromCreated": 21600000,
+        "timers": [
+          "a"
+        ],
+        "deadlineTimer": true,
+        "graceTimer": false
+      }
+    },
+    "appended": [],
+    "metaStatus": "working"
+  },
+  "failed-after-replied": {
+    "tracking": {
+      "t-fail-after:o1": {
+        "targets": [
+          [
+            "a",
+            "failed"
+          ]
+        ],
+        "candidates": [],
+        "replied": true,
+        "status": "done",
+        "lastProgress": "now",
+        "deadlineFrom": "progress",
+        "deadlineMs": 7200000,
+        "hardDeadlineFromCreated": 21600000,
+        "timers": [],
+        "deadlineTimer": true,
+        "graceTimer": false
+      }
+    },
+    "appended": [
+      {
+        "type": "order.closed",
+        "status": "done"
+      }
+    ],
+    "metaStatus": "done"
+  },
+  "final-reply-no-close": {
+    "tracking": {
+      "t-final-noclose:o1": {
+        "targets": [
+          [
+            "a",
+            "done"
+          ]
+        ],
+        "candidates": [],
+        "replied": true,
+        "status": "done",
+        "lastProgress": "now",
+        "deadlineFrom": "progress",
+        "deadlineMs": 7200000,
+        "hardDeadlineFromCreated": 21600000,
+        "timers": [],
+        "deadlineTimer": true,
+        "graceTimer": false
+      }
+    },
+    "appended": [
+      {
+        "type": "order.closed",
+        "status": "done"
+      }
+    ],
+    "metaStatus": "done"
+  },
+  "acked-idle-after-restart": {
+    "tracking": {
+      "t-acked-idle:o1": {
+        "targets": [
+          [
+            "a",
+            "acked"
+          ]
+        ],
+        "candidates": [],
+        "replied": false,
+        "status": "open",
+        "lastProgress": "now",
+        "deadlineFrom": "progress",
+        "deadlineMs": 7200000,
+        "hardDeadlineFromCreated": 21600000,
+        "timers": [
+          "a"
+        ],
+        "deadlineTimer": true,
+        "graceTimer": false
+      }
+    },
+    "appended": [],
+    "metaStatus": "working"
+  },
+  "multicast-grace-not-rearmed": {
+    "tracking": {
+      "t-grace:o1": {
+        "targets": [
+          [
+            "a",
+            "done"
+          ],
+          [
+            "b",
+            "acked"
+          ]
+        ],
+        "candidates": [],
+        "replied": true,
+        "status": "open",
+        "lastProgress": "now",
+        "deadlineFrom": "created",
+        "deadlineMs": 120000,
+        "hardDeadlineFromCreated": 21600000,
+        "timers": [
+          "b"
+        ],
+        "deadlineTimer": true,
+        "graceTimer": false
+      }
+    },
+    "appended": [],
+    "metaStatus": "working"
+  },
+  "collect-all-skip": {
+    "tracking": {
+      "t-collect:o1": {
+        "targets": [
+          [
+            "a",
+            "done"
+          ],
+          [
+            "b",
+            "done"
+          ]
+        ],
+        "candidates": [],
+        "replied": true,
+        "status": "done",
+        "lastProgress": "now",
+        "deadlineFrom": "created",
+        "deadlineMs": 120000,
+        "hardDeadlineFromCreated": 21600000,
+        "timers": [],
+        "deadlineTimer": true,
+        "graceTimer": false
+      }
+    },
+    "appended": [
+      {
+        "type": "order.closed",
+        "status": "done"
+      }
+    ],
+    "metaStatus": "done"
+  },
+  "clarification-foreign-ack": {
+    "tracking": {
+      "t-clarify:o1": {
+        "targets": [
+          [
+            "a",
+            "acked"
+          ]
+        ],
+        "candidates": [],
+        "replied": false,
+        "status": "open",
+        "lastProgress": "now",
+        "deadlineFrom": "progress",
+        "deadlineMs": 7200000,
+        "hardDeadlineFromCreated": 21600000,
+        "timers": [
+          "a"
+        ],
+        "deadlineTimer": true,
+        "graceTimer": false
+      }
+    },
+    "appended": [],
+    "metaStatus": "working"
+  },
+  "created-no-routed": {
+    "tracking": {
+      "t-no-routed:o1": {
+        "targets": [],
+        "candidates": [],
+        "replied": false,
+        "status": "failed",
+        "lastProgress": null,
+        "deadlineFrom": "created",
+        "deadlineMs": null,
+        "hardDeadlineFromCreated": null,
+        "timers": [],
+        "deadlineTimer": false,
+        "graceTimer": false
+      }
+    },
+    "appended": [
+      {
+        "type": "order.failed",
+        "reason": "daemon restarted before routing finished"
+      },
+      {
+        "type": "order.closed",
+        "status": "failed"
+      }
+    ],
+    "metaStatus": "failed"
+  },
+  "notice-answered": {
+    "tracking": {
+      "t-notice:o1": {
+        "targets": [
+          [
+            "a",
+            "acked"
+          ]
+        ],
+        "candidates": [],
+        "replied": false,
+        "status": "open",
+        "lastProgress": "now",
+        "deadlineFrom": "created",
+        "deadlineMs": 120000,
+        "hardDeadlineFromCreated": null,
+        "timers": [
+          "a"
+        ],
+        "deadlineTimer": true,
+        "graceTimer": false
+      }
+    },
+    "appended": [],
+    "metaStatus": "working"
+  }
+}

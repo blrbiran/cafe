@@ -1,0 +1,54 @@
+import { describe, expect, it } from "vitest";
+import fixture from "./fixtures/order-recovery-answers.json" with { type: "json" };
+import { capture } from "../scripts/capture-order-recovery-answers.ts";
+
+/**
+ * Phase 3 (#319) control arm: `tests/fixtures/order-recovery-answers.json` was captured from the
+ * pre-rework `recover()` (`scripts/capture-order-recovery-answers.ts`). The OrderCore rework folds
+ * the journal through one reducer shared with the live path, so most answers must stay identical.
+ *
+ * A small number of rows are **intended** changes: the old recovery replay had its own semantics
+ * that diverged from live tracking, and the design chooses live semantics (spec §0, §8). They are
+ * listed below with the reason. Every other difference is a regression.
+ *
+ * The flag is flipped by the commit that lands the shared reducer — the fixture itself is never
+ * re-recorded. That keeps the before/after diff honest: the rework commit changes exactly the rows
+ * below and nothing else.
+ *
+ * Do not re-record the fixture to make this pass. To accept a new difference, add it here and say
+ * why in the commit body.
+ */
+const APPLY_LIVE_SEMANTICS = false;
+const INTENDED_CHANGES: Record<string, Record<string, Record<string, unknown>>> = {
+  // Live `track()` ignores a decline from an agent that was never a target (it only moves a
+  // pending/acked target); the old recovery loop recorded every decline as done.
+  "declined-not-a-target": { "t-decline-stranger:o1": { targets: [["a", "acked"]] } },
+  // Live `track()` does not overwrite a target that is already done, and a final reply is not a
+  // progress marker (only ack/heartbeat are). The old recovery loop did both.
+  "failed-after-replied": { "t-fail-after:o1": { targets: [["a", "done"]], lastProgress: 5 } },
+  // A clarification Order only accepts ack/reply from the recorded recipient Host; the old
+  // recovery loop applied the ack from another Host.
+  "clarification-foreign-ack": { "t-clarify:o1": { targets: [["a", "pending"]], lastProgress: null } },
+};
+
+describe("order recovery answers (Phase 3 control arm)", () => {
+  const got = capture();
+
+  it("covers every scenario the script defines", () => {
+    expect(Object.keys(got).sort()).toEqual(Object.keys(fixture).sort());
+  });
+
+  it.each(Object.keys(fixture).map((name) => [name] as const))("%s", (name) => {
+    const expected = structuredClone(fixture[name as keyof typeof fixture]) as {
+      tracking: Record<string, Record<string, unknown>>;
+      appended: unknown[];
+      metaStatus: string | undefined;
+    };
+    for (const [orderId, patch] of Object.entries((APPLY_LIVE_SEMANTICS ? INTENDED_CHANGES[name] : undefined) ?? {})) {
+      const row = expected.tracking[orderId];
+      if (!row) throw new Error(`intended change names unknown order ${orderId} in ${name}`);
+      Object.assign(row, patch);
+    }
+    expect(got[name]).toEqual(expected);
+  });
+});

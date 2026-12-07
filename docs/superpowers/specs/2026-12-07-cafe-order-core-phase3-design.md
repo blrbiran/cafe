@@ -1,192 +1,261 @@
 # Phase 3 设计：OrderCore —— 一份状态转移，实时与重放共用
 
-日期：2026-12-07。状态：设计稿（待独立评审）。
+日期：2026-12-07。状态：设计稿 rev.2（rev.1 经独立评审，4 CRITICAL 已修，见 §11）。
 父设计：[v5 总纲](2026-12-07-cafe-architecture-master-plan-v5-design.md) §4.1。
 上一轮：[Round 86 执行记录](../../plans/2026-12-07-round-86-execution.md)。
 
 ## 0. 为什么这轮先做 Phase 3
 
-上一轮用户拍板 A→B（先 Phase 2 复制，再 Phase 3）。独立评审批评时提出反对意见：`reduce` 只依赖本地 `seq`，与跨 Host 复制正交，而减量全在 Phase 3。用户 2026-12-07 本轮改序，采纳评审意见。
+上一轮用户拍板 A→B（先 Phase 2 复制，再 Phase 3）。独立评审当时提出反对：`reduce` 只依赖本地 `seq`，与跨 Host 复制正交，而减量全在 Phase 3。用户 2026-12-07 本轮改序，采纳。
 
 **改序的技术理由（逐条对码核实）：**
 
 | 事实 | 位置 | 含义 |
 | --- | --- | --- |
-| `track()` 66 行，`switch (ev.type)` | `daemon.ts:5504` | 实时状态机 |
-| `recover()` 内联 per-target 循环 | `daemon.ts:6887-6895` | 重放状态机，同一个 `switch` 的简化版 |
-| `updateMeta()` | `daemon.ts:6699` | ThreadMeta 投影，第三份 |
-| `applyThreadState()` 156 行 | `domain/thread-state.ts` | 第四份，`updateMeta` 调它 |
+| `track()` 67 行，`switch (ev.type)` | `daemon.ts:5504` | 实时状态机 |
+| `recover()` 内联 per-target 循环 | `daemon.ts:6887-6895` | 重放状态机 |
+| `targetFailed`/`finishGrace`/`finishOnDeadline`/`maybeClose` | `daemon.ts:5488-5614` | 计时器驱动的转移，回调里再调 `targetFailed` |
+| `armAck`/`armDeadline`/`armHeartbeat` | `daemon.ts:5412-5482` | 转移逻辑与 `setTimeout` 混在一起 |
 
-同一个语义（"这条事件让这个 Order 的哪个 target 进入什么状态"）有**两份投递状态机**（`track` / `recover` 内联）和**两份 Thread 投影**（`updateMeta` / `applyThreadState`）。前者靠测试维持一致，后者已经在 `domain/` 里。
+同一个语义——"这条事件/这个计时器让哪个 target 进入什么状态"——有两份实现。而且**已经分叉**（评审核实）：
 
-两份投递状态机今天已经分叉：`order.delivered` 在 `track()` 里没有分支（实时路径由 `dispatch` 直接置 `pending`），在 `recover()` 里要处理；`order.acked` 在两处的守卫写法不同但必须同步演进。新增一个事件类型要改两处 `switch`，而编译器不会提示漏了第二处。
+- `recover()` 把 `order.declined` 一律置 `done`（`6893`），实时只从 `pending`/`acked` 转（`5548-5550`）。
+- `recover()` 把 `order.failed` 一律置 `failed`（`6894`），实时跳过已 `done`/`failed` 的（`5489-5491`）。
+- `recover()` 的 final reply 不经过 `orderReplyView` 的 null 检查（`6890-6892`），实时经过。
+- `recover()` 没有 `clarificationRecipient` 的 host/agent 过滤（`5508-5514`），实时有。
+- `order.delivered` 只在 `recover()` 里有分支（`6888`），实时没有（`dispatch` 先置 pending，`4832`）。
+
+新增一个事件类型要改两处 `switch`，编译器不会提示漏了第二处。
 
 ## 1. 目标与非目标
 
 **目标。**
 
-1. 一个纯函数 `reduceOrder(state, input, ctx) → { state, effects }`，实时路径与重启重放共用。`input` 包括两种：持久事件（`ThreadEnvelope`）与计时器触发（ack 超时、heartbeat 丢失、deadline、grace）。
-2. `effects` 是声明式的：`emit`（追加一条新事件）、`dispatch`（向某个 target 发货）、`arm`/`clear`（计时器）、`probe`（liveness 探测）。实时路径全部执行；重放路径只执行幂等的那几类，并由 `finalizeReplay` 产出"崩溃中断、日志里缺的终态事件"。
-3. `daemon.ts` 不再持有投递状态机：`track()`、`targetFailed()`、`finishGrace()`、`finishOnDeadline()`、`recover()` 的 per-target 循环全部删除，改为一处 fold。
+1. 一个纯函数 `reduceOrder(state, input, ctx) → { state, effects }`。`input` 四类：
+   - `event`：持久或 live-only 的 `ThreadEnvelope`；
+   - `timer`：`ack` / `heartbeat` / `deadline` / `grace` 到期；
+   - `command`：`dispatch-start`、`dispatch-verified`、`fail-target`、`cancel`；
+   - `resume`：重放开始时注入一次"重启视为一次 progress"的规则。
+2. `effects` 是声明式的：`emit`、`dispatch`、`probe`、`clear`。实时路径全部执行；重放路径由 `finalizeReplay` 只产出日志里缺的终态事件。
+3. `daemon.ts` 不再有投递状态机：`track()`、`targetFailed()`、`finishGrace()`、`finishOnDeadline()`、`maybeClose()` 删除；`recover()` 的 per-target 重建、`lastProgressAt` 回填、deadline 重算删除；`armDeadline` 不再计算、只按 `state.deadlineAt` 设超时。
+4. **计时器判断进入 reducer，`setTimeout` 留在 shell。** 这条是 rev.2 的关键修正：今天的 `armAck`/`armDeadline` 同时做"该不该 arm"和"arm 多久"，两份逻辑混在一起；reducer 产出 `deadlineAt`/`graceAt`/`arm` 效果后，shell 只负责 `setTimeout` 与回调时把 `timer` 输入送回 reducer。
 
-**非目标（明确不做，理由写在 §6）。**
+**非目标。**
 
-- 不把 `ThreadMeta` 投影合并进同一个 reducer。它回答的是另一个问题（"这个 Thread 长什么样"），生命周期与投递状态不同（持久化 vs 内存）。本轮只把两块投影的**创建**收敛到一处工厂，并删掉 `updateMeta` 里与 `applyThreadState` 重复的字段重置。
+- 不合并 `ThreadMeta` 投影（理由见 §6）。
 - 不改产品行为、事件类型、协议、授权、UI。
-- 不做 Phase 2 游标复制（另案，P2.2 计划仍在）。
+- 不做 Phase 2 游标复制。
 
 ## 2. 状态形状
 
 ```ts
-// domain/order-core.ts — 纯数据，可序列化，不含计时器句柄与 Peer。
+// domain/order-core.ts —— 纯数据，可序列化；不含计时器句柄、Peer、Store 句柄。
 export type TargetPhase = "pending" | "acked" | "done" | "failed";
 
 export interface OrderState {
   order: Order;
   decision?: RoutingDecision;
-  /** 每个 target 的投递阶段。recover 今天重建的就是这张表。 */
   targets: Map<string, TargetPhase>;
-  /** 单播回退队列（路由给出的 candidates，按序）。 */
+  /** 单播回退队列（路由 candidates，按序消费）。 */
   candidates: string[];
-  /** 是否收到过任一 final reply。 */
   replied: boolean;
   status: "open" | "done" | "failed" | "cancelled";
-  /** #181：最近一次 ack/heartbeat/reply 的时间。deadline 从这里量。 */
+  /** #181：最近一次 ack/heartbeat/reply 的时间。 */
   lastProgressAt?: number;
   /** #181：绝对上限。 */
   hardDeadlineAt?: number;
-  /** 已计算出的 idle/hard 截止时刻。 */
+  /** reducer 算出的 idle/hard 截止时刻。shell 只按它 setTimeout。 */
   deadlineAt?: number;
-  /** 多播首答后的 grace 截止时刻；到时把静默 target 标 skipped。 */
+  /** 多播首答后的 grace 截止时刻。 */
   graceAt?: number;
 }
 ```
 
-**不在 reducer 里**：`assignments`（持久证据，由 Store 提供，reducer 只接收 `assignmentIdOf(agentId)` 的只读投影）、`customerPeer`、`uncertainAssignments`、`creation`、计时器句柄。它们留在 shell（原 `Tracking` 的剩余字段）。
+**留在 shell（原 `Tracking` 的其余字段）**：`creation`、`assignments`、`uncertainAssignments`、`customerPeer`、计时器句柄。
 
-## 3. 输入与上下文
+**不进 reducer 的事实通过 `OrderContext` 注入**（reducer 不读 Store / Registry）：
+
+```ts
+export interface OrderContext {
+  now: number;
+  /** 该 target 当前持久 assignment 的 id；没有则 undefined。 */
+  assignmentIdOf(agentId: string): string | undefined;
+  /** 该 Host 是否是这条 Order 的 owner（reducer 只处理 owner 侧）。 */
+  ownOrder: boolean;
+  /** 该 target 当前的 host（registry 不可读时 undefined）。 */
+  hostOf(agentId: string): string | undefined;
+  timing: {
+    ackTimeoutMs: number;
+    heartbeatIntervalMs: number;
+    /** 模块常量 HEARTBEAT_MISSES，不是配置。 */
+    heartbeatMisses: number;
+    unicastDeadlineMs: number;
+    deadlineIdleMs?: number;
+    broadcastDeadlineMs: number;
+    deadlineHardMs?: number;
+    graceMs: number;
+    agentProbeMs: number;
+  };
+}
+```
+
+## 3. 输入
 
 ```ts
 export type OrderInput =
   | { kind: "event"; env: ThreadEnvelope }
-  | { kind: "timer"; timer: "ack" | "heartbeat" | "deadline" | "grace"; agentId?: string; now: number };
-
-export interface OrderContext {
-  /** 该 target 当前持久 assignment 的 id；reducer 不读 Store。 */
-  assignmentIdOf(agentId: string): string | undefined;
-  /** 该 Host 是不是本地（只对本地 owner 跟踪）。 */
-  ownOrder: boolean;
-  timing: {
-    ackTimeoutMs: number;
-    heartbeatMisses: number;
-    heartbeatIntervalMs: number;
-    deadlineIdleMs: number;
-    broadcastDeadlineMs: number;
-    deadlineHardMs?: number;
-  };
-  now: number;
-}
+  | { kind: "timer"; timer: "ack" | "heartbeat" | "deadline" | "grace"; agentId?: string }
+  | { kind: "command"; command: "dispatch-start" | "dispatch-verified" | "cancel"; agentId?: string; by?: string }
+  | { kind: "command"; command: "fail-target"; agentId: string; reason: string; emit: boolean }
+  | { kind: "resume" };
 ```
+
+`dispatch-start`：shell 在 `dispatch()` 开头送入（今天 `t.targets.set(agentId,"pending")`，`4832`）。
+`dispatch-verified`：assignment 已持久可用、即将投递时送入（今天 `armAck` 的两个调用点，`4845`、`4914`）。
+`fail-target`：今天 7 处同步 `targetFailed` 调用全部改为这个输入（`1412` 断线、`4838`/`4843`/`4850`/`4857`/`4887`/`4891` dispatch 失败）。
+`cancel`：`cancel()` 的终态（`5728` 之后）。`emit: false` 用于"事件已经记录、只需状态"的路径（`5567`）。
+
+**`resume`** 只在重放时送一次，规则与今天 `recover()` 完全一致（评审 IMPORTANT #6）：若任一 target 仍为 `acked`，`lastProgressAt = ctx.now`；否则保留日志推出的值。不是无条件注入。
 
 ## 4. 效果
 
 ```ts
 export type OrderEffect =
-  | { kind: "emit"; event: ThreadEventBody }              // order.failed / order.declined(skipped) / order.closed
-  | { kind: "dispatch"; agentId: string }                 // 单播回退：向下一候选发货
-  | { kind: "arm"; timer: "ack" | "heartbeat"; agentId: string }
-  | { kind: "arm-deadline"; at: number }
-  | { kind: "arm-grace"; at: number }
-  | { kind: "clear"; agentId: string }
-  | { kind: "probe"; agentId: string };                   // no-ack 时的 liveness 探测（#276）
+  | { kind: "emit"; event: ThreadEventBody }   // order.failed / order.declined(skipped) / order.closed
+  | { kind: "dispatch"; agentId: string }      // 单播回退下一候选
+  | { kind: "probe"; agentId: string }         // #276 no-ack 前探测
+  | { kind: "clear"; agentId?: string };       // 目标终态清计时器；无 agentId 清该 Order 全部
 ```
 
-`close` 不再是一个特殊效果：reducer 把 `status` 置为终态并产出 `emit(order.closed)`。`noteChildClosed`（#194）留在 shell 的 `emit` 执行器里，因为它要读父 Thread 的 journal——它是 I/O，不是状态转移。
+- **reducer 计算 `deadlineAt`/`graceAt`；shell 的 `armDeadline`/`armGrace` 只读 state 设超时。** `armAck`/`armHeartbeat` 仍由 shell 在既有位置调用（arming 时点与 commit/pull 顺序绑定，见 §5.1），回调把 `timer` 输入送回 reducer。
+- **grace 不在重放中重装**（评审 IMPORTANT #7）。`finalizeReplay` 不产出 `arm-grace`；`recover()` 今天也不重装。
+- 终态清理（清全部计时器、60 s 后删 `tracking`、`linkedOpen`、`noteChildClosed`）留在 shell 的 `close` 执行器里，因为它们是 I/O 与跨 Thread 事实，不是 Order 状态转移。
 
-**执行器分类。** 实时路径：全部执行。重放路径：丢弃 fold 期间产出的所有 `emit`（那些事件要么已在日志里，要么是"应当已经发生"的历史），执行 `arm`/`clear` 只在 fold 结束后按最终状态重装一次；`dispatch` 不在重放中执行——恢复后由既有 `resumeReplacementDispatch` / `armAck` 语义接管（见 §5.3）。
+## 5. 接线
 
-## 5. 三处接线
-
-### 5.1 实时：`track()` 删除
+### 5.1 实时
 
 `publishRecordedEvent` 末尾的 `this.track(env)` 改为：
 
 ```ts
-const { state, effects } = reduceOrder(t.state, { kind: "event", env }, this.orderContext());
-t.state = state;
-this.runOrderEffects(t, effects);   // 唯一执行器
+this.orderInput(t, { kind: "event", env });
 ```
 
-`runOrderEffects` 是今天 `armAck`/`armHeartbeat`/`armDeadline`/`clearTimer`/`targetFailed` 的合并版：它只做 I/O（setTimeout、send、emitEvent、probe），不再做状态判断。任何"该不该"都在 reducer 里。
-
-计时器回调改为向 reducer 发 `timer` 输入，再跑效果：
+`orderInput` 是唯一入口：
 
 ```ts
-setTimeout(() => this.orderTick(t, "ack", agentId), ackTimeoutMs);
+private orderInput(t: Tracking, input: OrderInput): void {
+  const { state, effects } = reduceOrder(t.state, input, this.orderContext(t));
+  t.state = state;
+  this.runOrderEffects(t, effects);
+}
 ```
 
-### 5.2 重放：`recover()` 的 per-target 循环删除
+`runOrderEffects`：`emit` → `emitEvent`（内部事件带 `skipTrack`，与今天一致）；`dispatch` → 既有 `dispatch`；`probe` → 既有 liveness probe；`clear` → `clearTimeout`。**`dispatch` 仍是 shell 方法，但它不再直接改 `targets`**：改走 `orderInput(t, {kind:"command", command:"dispatch-start", agentId})`，再按今天的顺序 commit/deliver；失败路径改送 `fail-target`。
+
+计时器回调：
 
 ```ts
-let state = initialOrderState(order, decisionFromJournal, assignmentIds);
-for (const env of events) state = reduceOrder(state, { kind: "event", env }, ctx).state;
-const minted = finalizeReplay(state, ctx);   // 只产出日志里缺的终态：close / failed-before-routing
-t.state = state;
-this.runOrderEffects(t, [...minted, ...armFromState(state)]);
+t.timers.set(agentId, setTimeout(() => this.orderInput(t, { kind: "timer", timer: "ack", agentId }), this.timing.ackTimeoutMs));
 ```
 
-`recover()` 里 6885-6917 的三段（targets 重建、lastProgressAt 回填、deadline 重算）全部由 reducer 与 `armFromState` 取代。**重启视为一次 progress**（#181 的既有决定）由 `finalizeReplay` 注入一次 `lastProgressAt = now`，保持今天的行为。
+### 5.2 重放
 
-### 5.3 行为保持清单（每条都要有测试）
+```ts
+let state = initialOrderState(order, journalDecision, assignmentIds);  // 只建初值，不跑事件
+for (const env of orderEvents) state = reduceOrder(state, { kind: "event", env }, ctx).state;
+state = reduceOrder(state, { kind: "resume" }, ctx).state;
+const minted = finalizeReplay(state, ctx);   // 日志里缺的终态：needsHuman→done / 路由缺失→failed / 已结算→close
+t.state = state;
+this.runOrderEffects(t, minted);             // 只执行 emit 与 clear
+this.armFromState(t);                        // 按最终 state 重装 ack/heartbeat/deadline；不装 grace
+```
+
+`finalizeReplay` 的三个终态（rev.1 只写了两个，评审 CRITICAL #1）：
+
+1. `order.needsHuman` → `status = "done"` + `emit(order.closed{done})`。**不能交给 `settledStatus`**：clarification 的 `targets` 为空、`replied` 为 false，会算出 `failed`。
+2. 有 `order.created`/`order.replaced`、没有 `order.routed`、且非 needsHuman → `emit(order.failed{"daemon restarted before routing finished"})` + close failed（`6878-6882`）。
+3. 其余：`settledStatus(kind, targets, replied)` 有值且 `status === "open"` → close 该状态。`order.closed` 已存在时 `emitEvent` 幂等跳过（`6344-6346`），执行器仍做终态清理。
+
+**replacement 恢复（评审 CRITICAL #2）不是 reducer 的事**：今天 `recover()` 在 pending 且 `created.type === "order.replaced"` 且 `assignments.has(id)` 且 `!wasDelivered(...)` 时调 `resumeReplacementDispatch`（`6897-6900`），它是个带重试的计时器。这段保留在 shell 的 `armFromState` 里：`armFromState(t)` 对 pending 目标先做 replacement 判断，再做普通 `armAck`。rstate 需要 `initialOrderState` 记住 `createdType`，或在 `Tracking` 上保留一个 `replacement: boolean`。选后者：它本来就在 `Tracking` 里（`created.type` 可推），不动 reducer 形状。
+
+`initialOrderState` **不 fold `order.created`**：它直接用创建事件与 routed 事件建初值（与今天 `recover()` 6866-6884 等价）。因此 `reduceOrder` 对 `order.created`/`order.replaced` 不需要转移分支——但为幂等起见，遇到时返回空效果。
+
+### 5.3 行为保持清单
 
 | 行为 | 今天的位置 | 由谁保持 |
 | --- | --- | --- |
-| acked 只从 pending 升级 | `track` acked 分支 | reducer |
-| heartbeat 只从 acked 续租，且算 progress | `track` heartbeat | reducer |
-| final reply → target done + replied + grace（非 collect:all） | `track` replied | reducer |
-| 非 final reply 续 heartbeat | `track` replied else | reducer |
-| declined 只从 pending/acked；单播回退下一候选 | `track` declined | reducer（产 `dispatch`） |
+| acked 只从 pending 升级 | `track` acked | reducer |
+| heartbeat 只从 acked 续租、算 progress | `track` heartbeat | reducer |
+| final reply → done + replied + grace（非 collect:all）；非 final 续租 | `track` replied | reducer |
+| declined 只从 pending/acked；单播回退 | `track` declined | reducer（`dispatch` 效果） |
 | dispatch-failed 只匹配当前 assignment | `track` dispatch-failed | reducer（经 `assignmentIdOf`） |
-| failed 置 target failed（不再 emit） | `track` failed | reducer |
-| deadline：idle 窗口 + hard cap；`collect:all` 记 skipped declines | `finishOnDeadline` | reducer（timer input） |
-| grace 到期把静默 target 标 skipped，不记账 | `finishGrace` | reducer（timer input） |
-| no-ack 时先 probe 再失败（非 busy target） | `armAck` 回调 | reducer（probe effect） |
-| notice 仍有 deadline | `armDeadline` | reducer |
-| 崩溃后缺 close → 补写 | `recover` maybeClose | `finalizeReplay` |
-| 路由未完成 → `order.failed` | `recover` routed 缺失分支 | `finalizeReplay` |
-| 重启给 acked target 一个新 idle 窗口 | `recover` lastProgressAt=now | `finalizeReplay` |
+| failed 终态化 target（emit=false 路径） | `track` failed | reducer |
+| deadline：idle + hard；notice 也受 deadline；`collect:all` 记 skipped | `finishOnDeadline` | reducer（timer） |
+| grace 到期标 skipped、不记账 | `finishGrace` | reducer（timer） |
+| no-ack 先 probe（busy 只抑制 probe，不抑制失败） | `armAck` 回调 | reducer（`probe` 效果 + `fail-target`） |
+| clarified Order 的 ack/reply 只认 recipient host/agent | `track` 开头过滤 | reducer |
+| 断线失败非 durable-acked 目标 | `onPeerClosed` | shell 送 `fail-target` |
+| dispatch 同步失败 7 处 | `dispatch`/`commitAssignment` | shell 送 `fail-target` |
+| 崩溃缺 close → 补写 | `recover` maybeClose | `finalizeReplay` |
+| 路由未完成 → failed | `recover` 缺失 routed | `finalizeReplay` |
+| needsHuman → done | `recover` 6874 | `finalizeReplay` |
+| 重启给仍 acked 的目标一个新 idle 窗口 | `recover` 6912 | `resume` 输入 |
+| replacement 未投递重试 | `resumeReplacementDispatch` | shell 的 `armFromState` |
+| grace 不在重启重装 | `recover` 无 grace | `finalizeReplay` 不产出 |
 
 ## 6. 为什么不合并 ThreadMeta
 
-`ThreadMeta` 是**持久化投影**：跨 turn、写 SQLite、给列表/搜索/UI 读。`OrderState` 是**内存投递状态**：单 Order、重启可重建、驱动计时器与发货。两者词汇表也不同（`replied`/`declined`/`skipped`/`overridden` vs `done`/`failed`）。
-
-把它们并成一个 reducer 会制造一个新的 god-object，正好违反 v4 总纲"由相同故障轨迹证明可删分支，不以一个大 reducer 取代协调"。本轮只做两件安全的事：
-
-1. 抽 `newThreadMeta(order, env)` 工厂，删掉 `updateMeta` 里与 `applyThreadState` 重复的初始字段（`summary`、`summaryTurn`、`orderId`、`orderHost`、`turns`、`status` 被 `applyThreadState` 再设一遍）。
-2. 把 `applyThreadState` 保持为 ThreadMeta 转移的唯一实现（它已经是）。
+`ThreadMeta` 是持久化投影（跨 turn、写 SQLite、给列表/搜索/UI 读），`OrderState` 是内存投递状态（单 Order、重启可重建、驱动计时器与发货），词汇表也不同。合并会造一个新的 god-object，违反 v4 总纲"不以一个大 reducer 取代协调"。本轮只抽 `newThreadMeta(order, env)` 工厂，删掉 `updateMeta` 里被 `applyThreadState` 再设一遍的初始字段（`summary`/`summaryTurn`/`orderId`/`orderHost`/`turns`/`status`）。
 
 ## 7. 硬门禁
 
-1. **实时与重放等价（新增控制臂）。** `tests/order-core-equivalence.test.ts`：一组对抗轨迹（取消、替换、迟到事件、乱序、重启、丢 ACK、grace、deadline、collect:all、clarification）分别走 (a) 逐事件 `reduceOrder` 与 (b) 写到 journal 后 `recover()` 的 fold，断言最终 `OrderState` 相等、终态事件序列相等。这是本阶段的承重测试。
-2. **既有行为不回归。** `deadline-progress`、`routing-grace`、`unicast-deadline`、`notice-close`、`settlement`、`until-closed`、`intake-recovery`、`order-recovery-readiness`、`followup-recovery`、`e2e` 全部原样通过，不改期望值。
-3. **确定性。** reducer 单测不依赖墙钟：所有时间从 `ctx.now` 与 `env.at` 来；计时器用注入的假计时器。
-4. **删净影子状态。** `daemon.ts` 不再有 `track()`、`targetFailed()`、`finishGrace()`、`finishOnDeadline()`，`Tracking` 里的 `targets`/`candidates`/`replied`/`status`/`lastProgressAt`/`hardDeadlineAt`/`deadlineAt`/`grace` 移入 `state`。行数账本如实记录（预期净增约 20-40 行：显式类型与效果分类的成本；减量不来自这一片）。
+1. **冻结恢复答案表（承重控制臂，rev.2 重设计）。** 在删旧实现**之前**，用 `scripts/capture-order-recovery-answers.ts` 从当前 `recover()` 录一组对抗 journal 的结果（needsHuman、replaced、declined-after-done、failed-after-done、final reply、acked+idle、grace-eligible、collect:all、clarification host filter、缺失 routed、已 closed）。归一化墙钟（`deadlineAt - createdAt`、`lastProgressAt - createdAt`）后写入 `tests/fixtures/order-recovery-answers.json`，由 `tests/order-recovery-answers.test.ts` 重放。**改实现后不得重录 fixture**；差异是行为变更，必须单独说明。
+2. **既有生命周期套件原样通过**：`deadline-progress`、`routing-grace`、`unicast-deadline`、`notice-close`、`settlement`、`until-closed`、`intake-recovery`、`order-recovery-readiness`、`followup-recovery`、`e2e`，不改期望值。
+3. **reducer 单测确定性**：所有时间来自 `ctx.now` 与 `env.at`；计时器不参与单测（输入是显式 `timer`）。
+4. **删净影子状态**：`daemon.ts` 不再有 `track`/`targetFailed`/`finishGrace`/`finishOnDeadline`/`maybeClose`；`Tracking` 的 `targets`/`candidates`/`replied`/`status`/`lastProgressAt`/`hardDeadlineAt`/`deadlineAt`/`grace` 移入 `state`。
+5. **行数账本如实**：预期净增 **+70 ~ +150**（reducer + 类型 + 执行器重写了被删的 210 行）。本阶段买的是单一实现与可证明的重放等价，不是减量；减量在删掉旧实现之后由 P2.3/Phase 4 兑现。
 
 ## 8. 风险
 
 | 风险 | 处置 |
 | --- | --- |
-| reducer 与既有测试的时序语义有细微差别 | 等价控制臂 + 既有生命周期套件原样通过；每改一处跑一次 |
-| 计时器回调重入（timer 输入产生 emit，emit 又触发 track） | 执行器串行：`runOrderEffects` 在一个 `while (queue.length)` 循环里消费，reducer 对终态输入幂等（`status !== "open"` 直接返回空效果） |
-| `dispatch` 的异步失败（preflight）回灌 | 失败回灌为 `order.dispatch-failed` 事件（既有路径），reducer 只处理该事件 |
-| 重放误发历史事件 | 重放丢弃 fold 期 `emit`；终态事件只由 `finalizeReplay` 按最终状态产出，且 `emitEvent` 对已存在 close 幂等 |
+| reducer 与既有行为的细微差别 | 冻结恢复答案表（改前录制）+ 既有套件原样通过 |
+| 重放与实时对 live-only 事件（heartbeat）不可能逐字段相等 | 门禁不比较 `lastProgressAt` 这类 live-only 字段；恢复答案表的归一化只含可从日志重建的事实 |
+| 计时器重入（timer→emit→track） | `runOrderEffects` 串行消费；reducer 对终态输入返回空效果；内部 emit 保留 `skipTrack` |
+| `dispatch` 同步失败被吞 | 7 处全部改送 `fail-target` 输入，逐条对照原调用点 |
+| 重放误发历史事件 | fold 期丢弃 `emit`；终态只由 `finalizeReplay` 按最终状态产出；close 幂等 |
+| 旧实现的 recover 与实时光语义不同 | 统一取**实时语义**；恢复答案表记录差异点，测试固定新语义 |
 
 ## 9. 验收
 
 - 全量 `npm test`、`typecheck`、`routing:eval`、Web check + build、`authority-drill` 全绿。
-- 新增等价控制臂通过；`daemon.ts` 行数与 `Tracking` 字段账本记录在 handoff。
-- 生产 home 不做迁移、不重启（本阶段无 schema/协议变化）。
+- 恢复答案表通过且 fixture 未重录；reducer 单测覆盖 §5.3 每一行。
+- `daemon.ts` 行数与 `Tracking` 字段账本记录进 handoff。
+- 无 schema/协议变化，不碰生产 home。
 
-## 10. 附：同轮修掉的能力广播缺陷
+## 10. 附：能力广播缺陷（已在本分支修掉，`d8c766c`）
 
-`ordered-replication-v1` 在 `FEATURES` 里且未被 `CURRENT_FEATURES` 过滤，但 `threadEventsSince` 没有 handler、没有拉取循环。任何读到该 feature 的对端会跳过 push 路径并收到 `unknown_method`。P2.2 落地前，把它从 `CURRENT_FEATURES` 排除（保留 wire 名，同 `RESERVED_ASSIGNMENT_FEATURES` 的写法），并加断言测试。这是独立的一小笔 commit，不属于 Phase 3。
+`ordered-replication-v1` 通过 `CURRENT_FEATURES` 广播，但 `thread/events-since` 没有 handler。已加入 `UNIMPLEMENTED_FEATURES` 并从广播排除，`tests/protocol-auth.test.ts` 断言。**当前没有代码读这个 flag**，所以故障是前瞻性的（对端实现了拉取才会踩），但广播本身是错的。
+
+## 11. 独立评审记录（2026-12-07，rev.1 → rev.2）
+
+评审者：独立子代理（ecc:architect），逐条对码。rev.1 被判定"方向成立，但重放契约不成立"。
+
+| 发现 | 严重度 | 处理 |
+| --- | --- | --- |
+| `finalizeReplay` 漏了 `needsHuman` 终态；`settledStatus` 会把它算成 failed | CRITICAL | 已改：§5.2 三个终态分支，needsHuman 显式 done |
+| replacement 恢复路径无对应 effect/context；照 rev.1 实现会把已提交 replacement 目标当普通 pending，ack 超时后误判 no-ack | CRITICAL | 已改：`resumeReplacementDispatch` 保留在 shell 的 `armFromState` |
+| 等价控制臂不可证明：heartbeat 是 live-only，fold journal 得不到 `lastProgressAt`；两臂都调 reducer 则是同义反复 | CRITICAL | 已改：控制臂换成"改前录制、改后重放"的恢复答案表（§7.1） |
+| `dispatch` 不是纯 I/O：同步失败 7 处、直接改 targets、同步调 `finishOnDeadline`/`targetFailed` | CRITICAL | 已改：新增 `command` 输入（dispatch-start/verified/fail-target/cancel），dispatch 失败回灌 reducer |
+| timing 缺 `unicastDeadlineMs`/`graceMs`/`agentProbeMs`；`heartbeatMisses` 是发明 | IMPORTANT | 已改：§2 补全，`heartbeatMisses` 注明是模块常量 |
+| "重启视为 progress"不是无条件规则：只有仍有 acked 目标时才注入 | IMPORTANT | 已改：`resume` 输入按今天的条件 |
+| grace 重放未定义，且重装会导致停机后立即跳过静默目标 | IMPORTANT | 已改：明确不重装 |
+| `recover()` 与实时语义有 5 处不同（declined/failed 无条件、缺 null 检查、缺 clarification 过滤） | IMPORTANT | 已改：统一取实时语义，恢复答案表固定差异 |
+| 效果清单缺终态清理、`linkedOpen`、`noteChildClosed`、`acceptAgentFinal`、历史 `recordOutcome` | IMPORTANT | 已改：终态清理留 shell；`acceptAgentFinal`/历史 `recordOutcome` 保留在 `recover()` 的 shell 段 |
+| 重入只在计时器上设防 | IMPORTANT | 已改：§8 行 3 |
+| probe 措辞会被误读为"busy 则不失败" | IMPORTANT | 已改：§5.3 明写"busy 只抑制 probe，不抑制失败" |
+| `initialOrderState` 未定义；fold 会二次处理 created/replaced | IMPORTANT | 已改：§5.2 明写不 fold 创建事件 |
+| 删 ~210 行、净增预期 +20-40 不可信 | MINOR | 已改：§7.5 改为 +70~+150 |
+| §0 的 `order.delivered` 分叉例子只是表象 | MINOR | 已改：§0 列出 5 处真实语义分叉 |
+| §10 措辞（当前无人读该 flag） | MINOR | 已改：§10 明说是前瞻性故障 |
