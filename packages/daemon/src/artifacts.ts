@@ -1,0 +1,309 @@
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import type { Attachment, Order } from "@cafe/protocol";
+import { RpcError } from "@cafe/protocol/peer";
+import type { Store, StoredArtifact } from "./store.ts";
+
+/**
+ * Round 88 (#319 v6 P1.2): attachments, one owner.
+ *
+ * Moved verbatim out of `daemon.ts` (`attachmentLimits` … `pullAttachment`, plus the staged/pull
+ * queue and the orphan GC). The rules did not change; what changed is that the 9k-line class no
+ * longer carries blob lifecycles. Everything here depends on the Store and on three injections
+ * from the daemon: where to write logs, which URL another Host is reachable at, and whether the
+ * daemon is stopping (a network completion must not modify a successor's Home).
+ */
+
+export function attachmentMetadata({ id, name, mime, size, sha256, host }: StoredArtifact): Attachment {
+  return { id, name, mime, size, sha256, host };
+}
+
+export interface AttachmentLimits {
+  maxBytes: number;
+  threadMaxBytes: number;
+  maxCount: number;
+}
+
+export interface ArtifactDeps {
+  store: Store;
+  host: string;
+  attachments: { maxMb: number; threadMaxMb: number; maxCount: number };
+  token?: string;
+  /** The HTTP base another Host can download from, or undefined when that Host is unknown. */
+  originOf(host: string): string | undefined;
+  log(message: string): void;
+  isStopping(): boolean;
+}
+
+export class Artifacts {
+  /** Pulls that could not finish yet; `(threadId, artifactId)` is the key. Persisted in kv. */
+  private pendingPulls = new Map<string, { a: Attachment; threadId: string; attempts?: number }>();
+  private pullTimer?: ReturnType<typeof setInterval>;
+
+  private readonly deps: ArtifactDeps;
+
+  constructor(deps: ArtifactDeps) {
+    this.deps = deps;
+  }
+
+  limits(): AttachmentLimits {
+    const a = this.deps.attachments;
+    return { maxBytes: a.maxMb * 1024 * 1024, threadMaxBytes: a.threadMaxMb * 1024 * 1024, maxCount: a.maxCount };
+  }
+
+  /** Keep the download name filesystem-safe; only the display name keeps the original. */
+  static safeName(name: string): string {
+    const base = name.split(/[\\/]/).pop() ?? "file";
+    const safe = base.replace(/[^A-Za-z0-9._-]/g, "_").replace(/^\.+/, "_").slice(0, 120);
+    return safe || "file";
+  }
+
+  path(a: { id: string; name: string }, threadId?: string): string {
+    return join(this.deps.store.home, "artifacts", threadId ?? "_staging", `${a.id}-${Artifacts.safeName(a.name)}`);
+  }
+
+  ensureDir(threadId?: string): string {
+    const dir = join(this.deps.store.home, "artifacts", threadId ?? "_staging");
+    mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
+  /** A completed upload, before its Order exists. */
+  registerStaged(input: { id: string; name: string; mime: string; size: number; sha256: string; uploader?: Attachment["uploader"] }): Attachment {
+    const artifact: Attachment = { id: input.id, name: input.name, mime: input.mime, size: input.size, sha256: input.sha256, host: this.deps.host };
+    this.deps.store.putArtifact({ id: input.id, name: input.name, mime: input.mime, size: input.size, sha256: input.sha256, host: this.deps.host, createdAt: Date.now() });
+    return input.uploader ? { ...artifact, uploader: input.uploader } : artifact;
+  }
+
+  /** Move staged blobs into the Thread's directory and return wire metadata. */
+  commit(requested: Attachment[], threadId: string): Attachment[] {
+    const staged = this.inspect(requested, threadId);
+    this.move(staged, threadId);
+    return staged.map(attachmentMetadata);
+  }
+
+  /** Validate without moving anything: a rejected Order must not leave half the blobs in the Thread. */
+  inspect(requested: Attachment[], threadId: string): StoredArtifact[] {
+    const limits = this.limits();
+    if (requested.length > limits.maxCount) throw new RpcError("too_many_attachments", `at most ${limits.maxCount} attachments per Order`);
+    let total = this.deps.store.artifactsForThread(threadId).reduce((n, a) => n + a.size, 0);
+    return requested.map((req) => {
+      const stored = this.deps.store.getArtifact(req.id);
+      if (!stored || stored.host !== this.deps.host) throw new RpcError("bad_request", `unknown attachment ${req.id}`);
+      if (stored.threadId && stored.threadId !== threadId) throw new RpcError("bad_request", `attachment ${req.id} belongs to another thread`);
+      total += stored.size;
+      if (total > limits.threadMaxBytes) throw new RpcError("attachment_too_large", "this Thread exceeds attachments.threadMaxMb");
+      if (!stored.threadId && !existsSync(this.path(stored))) throw new RpcError("attachment_unavailable", `attachment ${req.id} is missing on this host`);
+      return stored;
+    });
+  }
+
+  /** Move staged blobs into the Thread (the second half of `commit`, exposed for replacement preflight). */
+  move(staged: StoredArtifact[], threadId: string): void {
+    for (const stored of staged) {
+      if (!stored.threadId) {
+        const to = this.path(stored, threadId);
+        mkdirSync(dirname(to), { recursive: true });
+        renameSync(this.path(stored), to);
+        this.deps.store.putArtifact({ ...stored, threadId });
+      }
+    }
+  }
+
+  /** Local blob for an attachment, if this Host holds it. */
+  read(id: string): { artifact: Attachment; path: string } | undefined {
+    const stored = this.deps.store.getArtifact(id);
+    if (!stored) return undefined;
+    const path = this.path(stored, stored.threadId);
+    if (!existsSync(path)) return undefined;
+    return { artifact: attachmentMetadata(stored), path };
+  }
+
+  /** Absolute paths the Barista can open (same Host only). */
+  pathsFor(order: Order): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const a of order.attachments ?? []) {
+      const found = this.read(a.id);
+      if (found) out[a.id] = found.path;
+    }
+    return out;
+  }
+
+  /** Fetch missing blobs from their origin Host before the Barista is told about the Order. */
+  async pullAll(order: Order): Promise<void> {
+    for (const a of order.attachments ?? []) await this.pull(a, order.threadId);
+  }
+
+  /** Pull one remote attachment into this Thread's directory (also used by the pull-later queue). */
+  async pull(a: Attachment, threadId: string): Promise<void> {
+    if (this.deps.isStopping()) throw new RpcError("not_ready", "daemon is stopping");
+    if (!a.host || a.host === this.deps.host) return;
+    const existing = this.deps.store.getArtifact(a.id);
+    if (existing?.threadId === threadId && existsSync(this.path(existing, threadId))) return;
+    const base = this.deps.originOf(a.host);
+    if (!base) throw new Error(`origin host ${a.host} is not known to this daemon`);
+    const res = await fetch(`${base}/api/artifacts/${encodeURIComponent(a.id)}`, {
+      headers: this.deps.token ? { authorization: `Bearer ${this.deps.token}` } : {},
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (!res.ok) throw new Error(`origin ${a.host} returned HTTP ${res.status}`);
+    const bytes = Buffer.from(await res.arrayBuffer());
+    // Network completion from a stopped daemon must not modify a successor's Home.
+    if (this.deps.isStopping()) throw new RpcError("not_ready", "daemon is stopping");
+    if (bytes.length !== a.size) throw new Error(`attachment ${a.id}: expected ${a.size} bytes, got ${bytes.length}`);
+    const sha = createHash("sha256").update(bytes).digest("hex");
+    if (sha !== a.sha256) throw new Error(`attachment ${a.id}: sha256 mismatch`);
+    const path = this.path(a, threadId);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, bytes);
+    this.deps.store.putArtifact({ id: a.id, threadId, host: a.host, name: a.name, mime: a.mime, size: a.size, sha256: a.sha256, createdAt: Date.now() });
+  }
+
+  // ---- pull-later queue (#186) ---------------------------------------------------------------
+
+  /** Restore the queue saved by a previous process and start the retry timer. */
+  start(): void {
+    for (const p of this.deps.store.getKv<Array<{ a: Attachment; threadId: string }>>("pendingPulls") ?? []) {
+      this.pendingPulls.set(`${p.threadId}:${p.a.id}`, p);
+    }
+    this.pullTimer = setInterval(() => void this.sweep(), 30_000);
+    this.pullTimer.unref?.();
+  }
+
+  /** Persist the queue and stop the timer (called from `Daemon.stop()`). */
+  stop(): void {
+    if (this.pullTimer) clearInterval(this.pullTimer);
+    this.pullTimer = undefined;
+    this.deps.store.setKv("pendingPulls", [...this.pendingPulls.values()]);
+  }
+
+  /** Queue a pull whose origin was not reachable yet. */
+  enqueue(a: Attachment, threadId: string): void {
+    if (!a.host || a.host === this.deps.host) return;
+    const key = `${threadId}:${a.id}`;
+    if (this.pendingPulls.has(key)) return;
+    this.pendingPulls.set(key, { a, threadId });
+    this.deps.store.setKv("pendingPulls", [...this.pendingPulls.values()]);
+  }
+
+  async sweep(): Promise<void> {
+    if (this.deps.isStopping()) return;
+    // #186: a pull that never succeeds used to retry every 30 s forever, logging each time. Give up
+    // after a bounded number of attempts and log once, so an offline origin cannot spam the log or
+    // pin memory/serialized state forever.
+    const MAX_ATTEMPTS = 240; // 240 × 30 s = 2 h
+    for (const [key, p] of [...this.pendingPulls]) {
+      if (this.deps.isStopping()) return;
+      try {
+        await this.pull(p.a, p.threadId);
+        if (this.deps.isStopping()) return;
+        this.pendingPulls.delete(key);
+      } catch (err) {
+        if (this.deps.isStopping()) return;
+        const attempts = (p.attempts ?? 0) + 1;
+        if (attempts >= MAX_ATTEMPTS) {
+          this.pendingPulls.delete(key);
+          this.deps.log(`giving up on attachment ${p.a.id} from ${p.a.host} after ${attempts} attempts: ${(err as Error).message}`);
+          continue;
+        }
+        p.attempts = attempts;
+        if (attempts === 1 || attempts % 20 === 0) this.deps.log(`attachment ${p.a.id} still waiting for ${p.a.host} (attempt ${attempts}): ${(err as Error).message}`);
+      }
+    }
+    this.deps.store.setKv("pendingPulls", [...this.pendingPulls.values()]);
+  }
+
+  // ---- staged uploads and orphan blobs (#186) ------------------------------------------------
+
+  /** Delete staged uploads that never became part of an Order (default: older than 24 h). */
+  cleanStaged(maxAgeMs = 24 * 3600_000): number {
+    const cutoff = Date.now() - maxAgeMs;
+    let bytes = 0;
+    for (const a of this.deps.store.stagedArtifacts(cutoff)) {
+      const path = this.path(a);
+      if (existsSync(path)) {
+        bytes += statSync(path).size;
+        rmSync(path, { force: true });
+      } else {
+        // #186: the blob is already gone; drop the dead staged row instead of leaving a phantom
+        // upload that `doctor` would report as "record but no file" forever.
+        this.deps.store.deleteArtifact(a.id);
+      }
+    }
+    this.deps.store.deleteStagedArtifacts(cutoff);
+    return bytes;
+  }
+
+  /**
+   * #186: artifact blobs no row points at (a deleted Thread, a restored backup, or a crash between
+   * the write and the row). Read-only — it only reports, so a caller cannot lose a valid download by
+   * accident. A blob whose name (`<id>-...`) still matches a live artifact row is never an orphan.
+   */
+  orphans(): { dir: string; files: string[]; bytes: number } {
+    const live = new Set(this.deps.store.allArtifacts().map((a) => a.id));
+    const files: string[] = [];
+    let bytes = 0;
+    const root = join(this.deps.store.home, "artifacts");
+    let dirs: string[];
+    try {
+      dirs = readdirSync(root);
+    } catch {
+      return { dir: root, files, bytes };
+    }
+    for (const sub of dirs) {
+      const dir = join(root, sub);
+      let names: string[];
+      try {
+        names = readdirSync(dir);
+      } catch {
+        continue;
+      }
+      for (const name of names) {
+        const id = name.split("-")[0];
+        if (id && live.has(id)) continue;
+        const path = join(dir, name);
+        try {
+          if (statSync(path).isFile()) {
+            files.push(path);
+            bytes += statSync(path).size;
+          }
+        } catch {
+          // vanished between listing and stat
+        }
+      }
+    }
+    return { dir: root, files, bytes };
+  }
+
+  /** #186: delete the orphan blobs `orphans()` reported. Explicit (a person/cron decides). */
+  collectOrphans(): { removed: number; bytes: number } {
+    const { files, bytes } = this.orphans();
+    let removed = 0;
+    const touched = new Set<string>();
+    for (const path of files) {
+      try {
+        rmSync(path, { force: true });
+        removed++;
+        touched.add(dirname(path));
+      } catch {
+        // keep going; a locked file is retried next run
+      }
+    }
+    // An emptied `artifacts/<threadId>/` directory is left over too (#186); `_staging` is recreated
+    // on demand, so an empty one may go as well. Only directories this run emptied are touched.
+    for (const dir of touched) {
+      try {
+        if (!readdirSync(dir).length) rmdirSync(dir);
+      } catch {
+        // not empty any more, or already gone
+      }
+    }
+    return { removed, bytes };
+  }
+
+  /** Report blobs whose rows exist but whose files are gone (`doctor` uses this). */
+  missingBlobs(): StoredArtifact[] {
+    return this.deps.store.reconcileArtifacts((a) => this.path(a, a.threadId)).missingBlob;
+  }
+}

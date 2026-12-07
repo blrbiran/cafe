@@ -156,7 +156,7 @@ describe("fixture-gated assignment relay", () => {
     expect(root.daemon.thread(first.threadId)?.meta).toMatchObject({ orderId: first.orderId, status: "working" });
     expect(root.daemon.thread(first.threadId)?.events.some(({ event }) => event.type === "order.replaced")).toBe(false);
     expect(root.daemon.store.getArtifact(attachment.id)?.threadId).toBeUndefined();
-    expect(readFileSync(root.daemon.artifactPath(attachment), "utf8")).toBe("验证附件");
+    expect(readFileSync(root.daemon.artifacts.path(attachment), "utf8")).toBe("验证附件");
     expect(privateWrites).not.toHaveBeenCalled();
   });
 

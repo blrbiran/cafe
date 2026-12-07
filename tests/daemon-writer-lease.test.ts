@@ -230,7 +230,7 @@ it("does not let a predecessor save an in-flight attachment after the Home has a
   cleanups.push(first.stop);
   vi.spyOn(first.daemon, "artifactOrigin").mockReturnValue(`http://127.0.0.1:${address.port}`);
   const text = "body held until after restart";
-  const pull = first.daemon.pullAttachment({ id: "held", host: "origin", name: "test.txt", mime: "text/plain",
+  const pull = first.daemon.artifacts.pull({ id: "held", host: "origin", name: "test.txt", mime: "text/plain",
     size: Buffer.byteLength(text), sha256: createHash("sha256").update(text).digest("hex") }, "test-thread");
   const settled = pull.catch(() => {});
   const res = await pending;

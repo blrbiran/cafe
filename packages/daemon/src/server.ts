@@ -883,9 +883,9 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     const mime = url.searchParams.get("mime") ?? "application/octet-stream";
     if (!name || /[\\/]/.test(name) || name.includes("..") || /[\x00-\x1f]/.test(name)) throw new RpcError("bad_request", "invalid attachment name");
     const id = ulid();
-    const dest = daemon.artifactPath({ id, name });
-    daemon.ensureArtifactDir();
-    const { size, sha256 } = await readUpload(req, dest, daemon.attachmentLimits().maxBytes);
+    const dest = daemon.artifacts.path({ id, name });
+    daemon.artifacts.ensureDir();
+    const { size, sha256 } = await readUpload(req, dest, daemon.artifacts.limits().maxBytes);
     if (size === 0) {
       try {
         unlinkSync(dest);
@@ -894,12 +894,12 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
       }
       throw new RpcError("bad_request", "empty files are not accepted");
     }
-    return send(res, 200, { attachment: daemon.registerStaged({ id, name, mime, size, sha256 }) });
+    return send(res, 200, { attachment: daemon.artifacts.registerStaged({ id, name, mime, size, sha256 }) });
   }
   const artifactId = /^\/api\/artifacts\/([^/]+)$/.exec(path)?.[1];
   if (m === "GET" && artifactId) {
     const id = decodeURIComponent(artifactId);
-    const local = daemon.readArtifact(id);
+    const local = daemon.artifacts.read(id);
     if (local) {
       res.writeHead(200, artifactHeaders(local.artifact));
       createReadStream(local.path).pipe(res);
@@ -984,8 +984,8 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     return send(res, 200, daemon.setChannelHidden(decodeURIComponent(match[1]!), body.hidden));
   }
   // #186: report orphan attachment blobs (read-only); DELETE removes them on explicit request.
-  if (m === "GET" && path === "/api/artifacts/orphans") return send(res, 200, daemon.orphanArtifacts());
-  if (m === "DELETE" && path === "/api/artifacts/orphans") return send(res, 200, daemon.collectOrphanArtifacts());
+  if (m === "GET" && path === "/api/artifacts/orphans") return send(res, 200, daemon.artifacts.orphans());
+  if (m === "DELETE" && path === "/api/artifacts/orphans") return send(res, 200, daemon.artifacts.collectOrphans());
   if (m === "GET" && (match = /^\/api\/channels\/([^/]+)\/threads$/.exec(path))) {
     const afterRaw = Number(url.searchParams.get("after"));
     const beforeRaw = Number(url.searchParams.get("before"));

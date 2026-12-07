@@ -82,8 +82,8 @@ describe("attachments", () => {
 
     // Pull-later: the Customer's daemon copies the blob in the background, so the
     // download keeps working after the Barista's host goes offline.
-    await root.daemon.sweepPulls();
-    expect(root.daemon.readArtifact(reply.attachments![0]!.id)).toBeTruthy();
+    await root.daemon.artifacts.sweep();
+    expect(root.daemon.artifacts.read(reply.attachments![0]!.id)).toBeTruthy();
     await child.stop();
     const local = await fetch(`http://${root.addr}/api/artifacts/${reply.attachments![0]!.id}`);
     expect(local.status).toBe(200);
@@ -98,7 +98,7 @@ describe("attachments", () => {
     expect(stored.threadId).toBeUndefined();
     // Age it past the cleanup window.
     d.daemon.store.putArtifact({ ...stored, createdAt: Date.now() - 48 * 3600_000 });
-    const freed = d.daemon.cleanStagedArtifacts();
+    const freed = d.daemon.artifacts.cleanStaged();
     expect(freed).toBeGreaterThan(0);
     expect(d.daemon.store.getArtifact(up.attachment.id)).toBeUndefined();
     const got = await fetch(`http://${d.addr}/api/artifacts/${up.attachment.id}`);
@@ -112,21 +112,21 @@ describe("attachments", () => {
     const orphanPath = join(d.home, "artifacts", "_staging", "NO-ROW-orphan.bin");
     mkdirSync(dirname(orphanPath), { recursive: true });
     writeFileSync(orphanPath, "stray bytes");
-    const report = d.daemon.orphanArtifacts();
+    const report = d.daemon.artifacts.orphans();
     expect(report.files).toContain(orphanPath);
     // Reporting never deletes.
     expect(existsSync(orphanPath)).toBe(true);
-    const collected = d.daemon.collectOrphanArtifacts();
+    const collected = d.daemon.artifacts.collectOrphans();
     expect(collected.removed).toBeGreaterThanOrEqual(1);
     expect(existsSync(orphanPath)).toBe(false);
-    expect(d.daemon.orphanArtifacts().files).not.toContain(orphanPath);
+    expect(d.daemon.artifacts.orphans().files).not.toContain(orphanPath);
 
     // A staged row whose blob was already removed must be dropped, not left as a phantom "record but no file".
     const up = await upload(d.addr, "gone.txt", "x");
-    rmSync(d.daemon.artifactPath({ id: up.attachment.id, name: "gone.txt" }));
+    rmSync(d.daemon.artifacts.path({ id: up.attachment.id, name: "gone.txt" }));
     const stored = d.daemon.store.getArtifact(up.attachment.id)!;
     d.daemon.store.putArtifact({ ...stored, createdAt: Date.now() - 48 * 3600_000 });
-    d.daemon.cleanStagedArtifacts();
+    d.daemon.artifacts.cleanStaged();
     expect(d.daemon.store.getArtifact(up.attachment.id)).toBeUndefined();
   });
 
@@ -138,7 +138,7 @@ describe("attachments", () => {
     const strayDir = join(d.home, "artifacts", "01DEADTHREAD");
     mkdirSync(strayDir, { recursive: true });
     writeFileSync(join(strayDir, "NO-ROW-stray.bin"), "bytes");
-    d.daemon.collectOrphanArtifacts();
+    d.daemon.artifacts.collectOrphans();
     expect(existsSync(strayDir)).toBe(false);
 
     const up = await upload(d.addr, "kept.txt", "x");
@@ -270,13 +270,14 @@ describe("pendingPulls give up (#186)", () => {
     const d = await startDaemon("pull-giveup", { mode: "root" });
     try {
       // A foreign-host attachment that can never be downloaded.
-      (d.daemon as any).enqueuePull({ id: "A1", name: "x", mime: "text/plain", size: 1, host: "ghost", sha256: "0" }, "T1");
-      expect((d.daemon as any).pendingPulls.size).toBe(1);
+      const artifacts = d.daemon.artifacts as any;
+      artifacts.enqueue({ id: "A1", name: "x", mime: "text/plain", size: 1, host: "ghost", sha256: "0" }, "T1");
+      expect(artifacts.pendingPulls.size).toBe(1);
       // Force a give-up without waiting 2 h: set attempts just under the cap, then sweep once.
-      const entry = [...(d.daemon as any).pendingPulls.values()][0];
+      const entry = [...artifacts.pendingPulls.values()][0];
       entry.attempts = 239;
-      await d.daemon.sweepPulls();
-      expect((d.daemon as any).pendingPulls.size).toBe(0);
+      await artifacts.sweep();
+      expect(artifacts.pendingPulls.size).toBe(0);
     } finally {
       await d.stop();
     }
