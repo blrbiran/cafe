@@ -404,6 +404,19 @@ export class Store {
         PRIMARY KEY(event_id, assignment_id)
       );
       CREATE INDEX IF NOT EXISTS event_assignments_lookup ON event_assignments(thread_id, assignment_id);
+      /* Round 86 (#319 Phase 2): replication position. origin_host is the Host that emitted the
+         event (never the one relaying it), and origin_seq is that Host's own counter for the
+         Thread. A receiving Host advances one cursor per (Thread, origin), so catch-up after a
+         disconnect is "pull past my cursor" — not a guess at a time window, and not a scan for ids
+         that might already be present. Both columns are NULL on rows that predate this and on rows
+         whose origin cannot be established; the importer still records origin_host for them. */
+      CREATE TABLE IF NOT EXISTS replication_cursor (
+        thread_id TEXT NOT NULL,
+        origin_host TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (thread_id, origin_host)
+      );
       CREATE TABLE IF NOT EXISTS journal_export (
         thread_id TEXT PRIMARY KEY,
         file TEXT NOT NULL,
@@ -430,6 +443,13 @@ export class Store {
     const assignmentCols = new Set((this.db.prepare("PRAGMA table_info(recipient_assignments)").all() as { name: string }[]).map((c) => c.name));
     if (!assignmentCols.has("expires_at")) this.db.exec("ALTER TABLE recipient_assignments ADD COLUMN expires_at INTEGER");
     this.db.exec("CREATE INDEX IF NOT EXISTS recipient_assignments_expiry ON recipient_assignments(expires_at, assignment_id)");
+    // Round 86 (#319 Phase 2): add the replication columns to an existing `events` table, then make
+    // the origin position unique. `origin_seq` is assigned inside the append transaction, so two
+    // events from one Host can never share a position; a relayed event keeps the sender's pair.
+    const eventCols = new Set((this.db.prepare("PRAGMA table_info(events)").all() as { name: string }[]).map((c) => c.name));
+    if (!eventCols.has("origin_host")) this.db.exec("ALTER TABLE events ADD COLUMN origin_host TEXT");
+    if (!eventCols.has("origin_seq")) this.db.exec("ALTER TABLE events ADD COLUMN origin_seq INTEGER");
+    this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS events_origin_seq ON events(origin_host, origin_seq) WHERE origin_host IS NOT NULL AND origin_seq IS NOT NULL");
     // v2: identity (`name@host`, survives restarts) and the Order's keywords, for routing hints.
     const cols = new Set((this.db.prepare("PRAGMA table_info(agent_events)").all() as { name: string }[]).map((c) => c.name));
     if (!cols.has("identity")) this.db.exec("ALTER TABLE agent_events ADD COLUMN identity TEXT");
@@ -947,8 +967,13 @@ export class Store {
         duplicate = true;
       } else {
         const seq = this.lastSeq(threadId) + 1;
-        this.db.prepare(`INSERT INTO events(event_id, thread_id, order_id, seq, at, host, event_host_id, json, ${EVENT_COLUMN_NAMES.join(", ")}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ${EVENT_COLUMN_NAMES.map(() => "?").join(", ")})`)
-          .run(env.eventId, threadId, env.orderId, seq, env.at, env.host, env.eventHostId ?? null, json, ...eventColumnValues(eventColumns(env)));
+        // Round 86: our own rows get our own replication position, allocated in this transaction.
+        // A row that came from another Host arrives with its origin already set (see `importPage`
+        // and `ingestReplicated`), so a relay never renames the source.
+        const originHost = env.eventHostId ?? env.host;
+        const originSeq = this.nextOriginSeq(threadId, originHost);
+        this.db.prepare(`INSERT INTO events(event_id, thread_id, order_id, seq, at, host, event_host_id, json, origin_host, origin_seq, ${EVENT_COLUMN_NAMES.join(", ")}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${EVENT_COLUMN_NAMES.map(() => "?").join(", ")})`)
+          .run(env.eventId, threadId, env.orderId, seq, env.at, env.host, env.eventHostId ?? null, json, originHost, originSeq, ...eventColumnValues(eventColumns(env)));
         for (const assignment of assignments) {
           // Two lines may legitimately claim one id with different payloads; the journal has always
           // allowed it and `getOrderAssignment` is the place that calls it ambiguous. Only a claim
@@ -1042,6 +1067,65 @@ export class Store {
     return row?.seq;
   }
 
+  /** The replication position of one event, if it has one. */
+  originSeqIn(threadId: string, eventId: string): number | null {
+    const row = this.db.prepare("SELECT origin_seq FROM events WHERE thread_id = ? AND event_id = ?").get(threadId, eventId) as { origin_seq: number | null } | undefined;
+    return row?.origin_seq ?? null;
+  }
+
+  /**
+   * The next position this Host assigns for `(threadId, originHost)`.
+   *
+   * Must be called inside the writer's transaction (`BEGIN IMMEDIATE`), so two appends cannot read
+   * the same maximum. A relayed event does not call this: it carries the sender's position.
+   */
+  private nextOriginSeq(threadId: string, originHost: string): number {
+    const row = this.db.prepare("SELECT COALESCE(MAX(origin_seq), 0) AS n FROM events WHERE thread_id = ? AND origin_host = ?").get(threadId, originHost) as { n: number };
+    return row.n + 1;
+  }
+
+  /** How far this Host has applied events from `originHost` in a Thread (0 = nothing yet). */
+  replicationCursor(threadId: string, originHost: string): number {
+    const row = this.db.prepare("SELECT seq FROM replication_cursor WHERE thread_id = ? AND origin_host = ?").get(threadId, originHost) as { seq: number } | undefined;
+    return row?.seq ?? 0;
+  }
+
+  /** Advance a replication cursor. Never moves backwards: a replay applies older rows idempotently. */
+  advanceReplicationCursor(threadId: string, originHost: string, seq: number): void {
+    this.db.prepare("INSERT INTO replication_cursor(thread_id, origin_host, seq, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(thread_id, origin_host) DO UPDATE SET seq = MAX(replication_cursor.seq, excluded.seq), updated_at = excluded.updated_at")
+      .run(threadId, originHost, seq, Date.now());
+  }
+
+  /**
+   * Events of one Thread from one origin after `seq`, oldest first, bounded by `limit`.
+   *
+   * This is what a peer pulls after a disconnect. Ordering is by `origin_seq` (the origin's own
+   * sequence), not by arrival time, so a receiver reconstructs the sender's order exactly.
+   */
+  readOriginEventsSince(threadId: string, originHost: string, seq: number, limit: number): ThreadEnvelope[] {
+    const rows = this.db.prepare("SELECT json FROM events WHERE thread_id = ? AND origin_host = ? AND origin_seq > ? ORDER BY origin_seq LIMIT ?")
+      .all(threadId, originHost, seq, limit) as { json: string }[];
+    return this.rowsToEnvelopes(rows);
+  }
+
+  /** Every origin this Thread holds events from, so a replica knows what to pull. */
+  originsOf(threadId: string): Array<{ originHost: string; maxSeq: number }> {
+    return (this.db.prepare("SELECT origin_host AS originHost, MAX(origin_seq) AS maxSeq FROM events WHERE thread_id = ? AND origin_host IS NOT NULL GROUP BY origin_host").all(threadId) as Array<{ originHost: string; maxSeq: number }>);
+  }
+
+  /** The replication lag per origin: how far behind this Host is. Used by health. */
+  replicationLag(): Array<{ threadId: string; originHost: string; behind: number }> {
+    return (this.db.prepare(`
+      SELECT e.thread_id AS threadId, e.origin_host AS originHost,
+             MAX(e.origin_seq) - COALESCE(c.seq, 0) AS behind
+      FROM events e
+      LEFT JOIN replication_cursor c ON c.thread_id = e.thread_id AND c.origin_host = e.origin_host
+      WHERE e.origin_host IS NOT NULL AND e.origin_seq IS NOT NULL
+      GROUP BY e.thread_id, e.origin_host
+      HAVING behind > 0`)
+      .all() as Array<{ threadId: string; originHost: string; behind: number }>);
+  }
+
   /** Events for a thread after `seq`, in append order. */
   /**
    * Events after `seq`, oldest first. `limit` bounds one sweep's work per Thread (a catch-up that
@@ -1129,7 +1213,7 @@ export class Store {
     try {
       // An id already present keeps its seq so pagination order never shifts; a changed payload is
       // updated in place, because the file is the record the reader is asking about.
-      const upsert = this.db.prepare(`INSERT INTO events(event_id, thread_id, order_id, seq, at, host, event_host_id, json, ${EVENT_COLUMN_NAMES.join(", ")}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ${EVENT_COLUMN_NAMES.map(() => "?").join(", ")}) ON CONFLICT(event_id) DO UPDATE SET json = excluded.json, at = excluded.at, host = excluded.host, event_host_id = excluded.event_host_id, ${EVENT_COLUMN_NAMES.map((n) => `${n} = excluded.${n}`).join(", ")}`);
+      const upsert = this.db.prepare(`INSERT INTO events(event_id, thread_id, order_id, seq, at, host, event_host_id, json, origin_host, origin_seq, ${EVENT_COLUMN_NAMES.join(", ")}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${EVENT_COLUMN_NAMES.map(() => "?").join(", ")}) ON CONFLICT(event_id) DO UPDATE SET json = excluded.json, at = excluded.at, host = excluded.host, event_host_id = excluded.event_host_id, ${EVENT_COLUMN_NAMES.map((n) => `${n} = excluded.${n}`).join(", ")}`);
       const seqOf = this.db.prepare("SELECT seq, thread_id FROM events WHERE event_id = ?");
       const clearAssignments = this.db.prepare("DELETE FROM event_assignments WHERE event_id = ?");
       const addAssignment = this.db.prepare("INSERT OR IGNORE INTO event_assignments(event_id, thread_id, assignment_id, order_id, body_hash) VALUES (?, ?, ?, ?, ?)");
@@ -1146,7 +1230,12 @@ export class Store {
           continue;
         }
         const seq = known?.seq ?? ++next;
-        upsert.run(env.eventId, threadId, env.orderId, seq, env.at, env.host, env.eventHostId ?? null, JSON.stringify(env), ...eventColumnValues(eventColumns(env)));
+        // Round 86: the importing Host is not the origin. A row keeps the pair its emitting Host
+        // would have given it; for a legacy line with no pair the stable stand-in is the Thread's
+        // local seq, which is unique per (origin, seq) by this loop's own construction.
+        const originHost = env.eventHostId ?? env.host;
+        const originSeq = known ? this.originSeqIn(threadId, env.eventId) : null;
+        upsert.run(env.eventId, threadId, env.orderId, seq, env.at, env.host, env.eventHostId ?? null, JSON.stringify(env), originHost, originSeq ?? this.nextOriginSeq(threadId, originHost), ...eventColumnValues(eventColumns(env)));
         // The child table is derived from the row that just won, so it is rewritten rather than
         // ignored: a changed payload may claim a different assignment set.
         clearAssignments.run(env.eventId);
