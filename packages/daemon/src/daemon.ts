@@ -1,3 +1,4 @@
+import { broadcastDecision, channelFailure, escalationDecision, frontDoorDecision } from "./orders/routing.ts";
 import { EventEmitter } from "node:events";
 import { Agent as HttpsAgent } from "node:https";
 import { createHash, randomBytes, randomUUID, timingSafeEqual, X509Certificate } from "node:crypto";
@@ -4584,19 +4585,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private frontDoorDecision(name: string, result: ReturnType<Daemon["resolveTeamTarget"]>): RoutingDecision {
-    const reason = result.failure === "self_delivery"
-      ? `you are the front door of ${name}; address a member explicitly`
-      : result.failure === "loose_team"
-        ? `team ${name} is only known from live registrations (loose); run \`cafe team sync\` in its roster directory to publish the roster`
-        : result.failure ? `team ${name}: ${result.failure}` : `team ${name} front door (orchestrator)`;
-    return { targets: result.ids, mode: "unicast", reason, router: "explicit", candidates: [], failure: result.failure };
+    return frontDoorDecision(name, result);
   }
 
   private broadcastDecision(order: Order, candidates: AgentRecord[]): RoutingDecision {
     const { team, ambiguous } = this.teamScope(order);
-    if (ambiguous) return { targets: [], mode: "broadcast", reason: `channel #${order.channel} is shared; select a team before broadcasting`, router: "explicit", candidates: [], failure: "ambiguous_channel" };
     const targets = (team ? candidates.filter((r) => this.isTeamMember(r, team)) : candidates).map((r) => r.agentId);
-    return this.channelFailure(order, { targets, mode: "broadcast", reason: team ? `explicit broadcast to team ${team.team}` : "customer asked everyone", router: "explicit", candidates: [] });
+    const channel = order.channel ?? DEFAULT_CHANNEL;
+    return broadcastDecision(targets, { ambiguousChannel: !!ambiguous, channel, team, defaultChannel: DEFAULT_CHANNEL, elsewhere: this.channelMembersElsewhere(channel) });
   }
 
   /**
@@ -4604,12 +4600,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * an agent does not read it as "everyone is offline" (v4-11).
    */
   private channelFailure(order: Order, decision: RoutingDecision): RoutingDecision {
-    if (decision.targets.length || decision.failure) return decision;
     const channel = order.channel ?? DEFAULT_CHANNEL;
-    const elsewhere = this.registry.all().some((r) => r.role === "barista" && r.status !== "offline" && !r.observer && !channelsOf(r).includes(channel));
-    // The eligible pool is empty. Name the scope whenever there is one (a non-default channel, or
-    // baristas somewhere else); only a truly empty default network is a plain "nobody online".
-    return { ...decision, failure: channel !== DEFAULT_CHANNEL || elsewhere ? "no_channel_members" : "no_online_barista" };
+    return channelFailure(decision, channel, DEFAULT_CHANNEL, this.channelMembersElsewhere(channel));
+  }
+
+  /** Any online barista outside `channel`? The scope names "no_channel_members" when one exists. */
+  private channelMembersElsewhere(channel: string): boolean {
+    return this.registry.all().some((r) => r.role === "barista" && r.status !== "offline" && !r.observer && !channelsOf(r).includes(channel));
   }
 
   /**
@@ -4622,20 +4619,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (broadcast) return this.broadcastDecision(order, this.eligible(order));
     const parent = order.parentOrderId ? this.findParentOrder(order.parentOrderId, order.parentThreadId) : undefined;
     const rec = parent ? this.registry.get(parent.from.id) : undefined;
-    if (parent && (parent.from.id.startsWith("cli:") || rec?.role === "customer")) {
-      return { targets: [], mode: "unicast", reason: "the requester is a person; ask for clarification in the original conversation", router: "explicit", candidates: [], failure: "parent_not_agent" };
-    }
-    if (rec && rec.role === "barista" && rec.status !== "offline") {
-      return { targets: [rec.agentId], mode: "unicast", reason: `escalate to parent ${rec.address}`, router: "explicit", candidates: [] };
-    }
-    return {
-      targets: [],
-      mode: "unicast",
-      reason: `parent ${parent?.from.address ?? order.parentOrderId} is not an online barista`,
-      router: "explicit",
-      candidates: [],
-      failure: "parent_offline",
-    };
+    return escalationDecision({ hasTo: false, parentOrderId: order.parentOrderId, parent, parentRecord: rec });
   }
 
   /**
