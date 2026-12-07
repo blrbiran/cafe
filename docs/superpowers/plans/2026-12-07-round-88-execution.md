@@ -68,7 +68,7 @@ planner 退回 `events_thread_seq` 全 Thread 扫（10k 事件 3.13 ms）。修�
 
 | 位置 | 旧行为 | 修法 |
 | --- | --- | --- |
-| Thread SSE 流 | 每个连接保留它写过的全部 event id | 用最后写入的 `seq` 去重，O(1) |
+| Thread SSE 流 | 每个连接保留它写过的全部 event id，随流量无限增长 | 保留 id 集（跨 replay/live 去重的契约），但上限 4096，按插入序淘汰；`sse-backpressure` 的 7 条用例证明不能只靠 seq |
 | 跟进投影扫描 | 每分钟从头扫全部 Thread，完成的也扫 | 只选无进度行或 `complete = 0` |
 
 ## 确定性门禁（替代计时断言）

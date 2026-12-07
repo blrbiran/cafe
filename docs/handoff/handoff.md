@@ -264,7 +264,7 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **发现两处真实的"承诺未兑现"（不是优化）。** ①`nextOriginSeq` 的 `MAX(origin_seq)` 没重复 partial index 的谓词，SQLite 全 Thread 扫索引：append 10k 事件 0.81 ms、50k 事件 4.12 ms，随历史线性增长。补上谓词后 0.38 ms 且 10k/50k 相同。**Round 86 记录的"append 已平坦"是错的**——那次测量没覆盖这条路径。②`readOrderClose`/`readOrderEvents` 用 OR 跨 `order_id` 与 `previous_order_id`，planner 退回全 Thread 扫（10k 事件 3.13 ms）；拆成两个 `UNION ALL` 半查询后各走自己的索引（0.03 ms）。
 - **点读不再解码整条 Thread。** `thread()` 的 `openingBody`（#291）改为一条索引行（`openingOrderBody`）；`history()` 的候选行改为 200 行分页、命中即停（`readMatchingEvents`）；澄清补齐的成员判断改主键点查（`existingEventIds`）。
 - **两个按事件计费的热点。** meta 缓存淘汰改 1.25×/0.5× 迟滞（旧实现缓存一超限就每个事件排序全部 meta）；registry delta 只写 `upsert`/`remove` 里的行（旧实现每次重读并序列化全 registry）。
-- **无界内存两处。** Thread SSE 流用最后写入的 `seq` 去重（旧实现每个连接保留全部 event id）；跟进投影扫描只选无进度行或 `complete = 0`（旧实现每分钟从头扫全部 Thread）。
+- **无界内存两处。** Thread SSE 流的 id 去重集封顶 4096（旧实现随连接寿命无限增长；`sse-backpressure.test.ts` 证明不能用 seq 代替 id 集，因为它用假 daemon 驱动 handler，事件不在 store 里）；跟进投影扫描只选无进度行或 `complete = 0`（旧实现每分钟从头扫全部 Thread）。
 - **列表聚合改增量。** `channelStats`/`channelOutcomes` 由全表 GROUP BY 改为每频道计数行，`putThread`/`deleteThreads` 维护；时间列在删除或换频道时用索引 MAX 重算，所以是精确值而不是"只增不减"的戳。20k Thread 实测 9.0 ms → **0.012 ms**。`channelStatsFromTable`/`channelOutcomesFromTable` 保留为一次性重建与测试 oracle。
 - **确定性门禁（替代计时断言）。** `tests/query-plans.test.ts` 用 `EXPLAIN QUERY PLAN` 断言 5 条热路径走索引；`tests/channel-stats.test.ts` 在七种变更序列下比对增量计数与全表答案；`scripts/perf-matrix.ts`（`npm run perf:matrix`）是固定负载矩阵，只报告不作门禁。
 - **P1 前三是搬移，不是减量。** `src/net/addresses.ts`、`src/artifacts.ts`、`src/mirrors.ts` 从 `daemon.ts` 原样搬出（−824 行），但新模块 +548 行，**净 −276**。评审指出 v6 初稿把搬移算成减量（写成 −1,030），已改为"只有删除/去重计入"，总量下修到 −1,180~−1,970。
