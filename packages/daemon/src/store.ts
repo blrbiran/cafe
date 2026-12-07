@@ -1,10 +1,10 @@
-import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, rmdirSync, statSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { DEFAULT_CHANNEL, orderReplyView, threadParticipants, threadParticipantsFromEvents, type AgentRecord, type HostIdentity, type OrderAssignment, type OrderAssignmentReference, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { orderCloseView } from "./event-preparation.ts";
-import { fileStatSignature, prefixHash, readJournalFile } from "./journal-import.ts";
+import { fileStatSignature, prefixHash, readJournalFile, type JournalPage } from "./journal-import.ts";
 
 /** How much of one journal an ordinary read imports in a single pass. */
 const IMPORT_PAGE_BYTES = 2 * 1024 * 1024;
@@ -961,10 +961,12 @@ export class Store {
           this.db.prepare("INSERT OR IGNORE INTO event_assignments(event_id, thread_id, assignment_id, order_id, body_hash) VALUES (?, ?, ?, ?, ?)")
             .run(env.eventId, env.threadId, assignment.assignmentId, env.orderId, bodyHash);
         }
-        // A new append is ours: the import cursor moves with it (there is nothing to re-import), but
-        // the export cursor does not — `exportEvents` below advances that.
-        this.db.prepare("INSERT INTO journal_export(thread_id, file, export_seq, imported_signature, updated_at) VALUES (?, ?, 0, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET file = excluded.file, imported_signature = excluded.imported_signature, updated_at = excluded.updated_at")
-          .run(threadId, file, fileStatSignature(file), Date.now());
+        // Round 86: a new append only has to make sure a `journal_export` row exists for this file.
+        // It must NOT stamp the file's signature here: this transaction runs before the export, so
+        // the signature describes a file that does not hold this row yet. `exportEvents` writes the
+        // truthful watermark after the append lands (or leaves it unclaimed if it fails).
+        this.db.prepare("INSERT INTO journal_export(thread_id, file, export_seq, updated_at) VALUES (?, ?, 0, ?) ON CONFLICT(thread_id) DO UPDATE SET file = excluded.file, updated_at = excluded.updated_at")
+          .run(threadId, file, Date.now());
       }
       this.db.exec("COMMIT");
     } catch (error) {
@@ -1002,10 +1004,16 @@ export class Store {
       const maxSeq = pending[pending.length - 1]!.seq;
       // The bytes just written are ours, so the import cursor moves with them; otherwise every read
       // would re-import what the export itself appended.
+      //
+      // Round 86: the prefix hash is deliberately left empty here. It exists to prove that bytes we
+      // did *not* write are still the ones we imported; bytes we just appended need no proof, and
+      // hashing the whole file on every append made commit latency grow with history (measured
+      // 0.54 ms at 1k events → 3.72 ms at 9k). An empty hash means "no proof stored", so the first
+      // change we did not make re-imports from the start — the exact case where a full read is owed.
       const signature = fileStatSignature(file);
       const size = statSync(file).size;
-      this.db.prepare("UPDATE journal_export SET export_seq = ?, exported_signature = ?, imported_signature = ?, imported_prefix_hash = ?, import_offset = ?, imported_size = ?, updated_at = ? WHERE thread_id = ?")
-        .run(maxSeq, signature, signature, prefixHash(file, size), size, size, Date.now(), threadId);
+      this.db.prepare("UPDATE journal_export SET export_seq = ?, exported_signature = ?, imported_signature = ?, imported_prefix_hash = '', import_offset = ?, imported_size = ?, updated_at = ? WHERE thread_id = ?")
+        .run(maxSeq, signature, signature, size, size, Date.now(), threadId);
       this.exportLagSeq = Math.max(0, last - maxSeq);
       return Buffer.byteLength(text);
     } catch (error) {
@@ -1094,10 +1102,25 @@ export class Store {
    * distinction is what stops a failed export from being marked done forever.
    */
   private importFile(file: string, threadId: string): void {
-    // One bounded page per access. A Thread whose file is longer than the page is caught up over
-    // several accesses (its first read, then each later one); it is never one unbounded parse.
-    const from = this.importOffsetOf(file, threadId);
-    const page = readJournalFile(file, { from, maxBytes: IMPORT_PAGE_BYTES });
+    // Round 86: the page bound is a *memory* bound, not a progress bound. A reader that returned the
+    // first 2 MiB of a 60 MiB Thread would answer a question about history it has not read, so one
+    // import call loops pages to completion. Each page is buffered and committed separately, so peak
+    // memory stays page-sized while the answer is still the whole file.
+    let from = this.importOffsetOf(file, threadId);
+    let lastSeqBefore = this.lastSeq(threadId);
+    let existing = this.db.prepare("SELECT export_seq FROM journal_export WHERE thread_id = ?").get(threadId) as { export_seq: number } | undefined;
+    for (;;) {
+      const page = readJournalFile(file, { from, maxBytes: IMPORT_PAGE_BYTES });
+      const advanced = this.importPage(file, threadId, page, lastSeqBefore, existing);
+      lastSeqBefore = advanced.lastSeq;
+      existing = advanced.existing;
+      if (page.complete || page.next <= from) return;
+      from = page.next;
+    }
+  }
+
+  /** Commit one bounded page of a Thread's journal. Returns the watermarks the next page starts from. */
+  private importPage(file: string, threadId: string, page: JournalPage, lastSeqBefore: number, existing: { export_seq: number } | undefined): { lastSeq: number; existing: { export_seq: number } } {
     this.importSkipped += page.report.skipped.length;
     this.importConflicts += page.report.conflicts.length;
     if (page.report.skipped.length) this.logMessage?.(`journal ${threadId}: skipped ${page.report.skipped.length} unreadable line(s)`);
@@ -1132,15 +1155,21 @@ export class Store {
         }
         if (seq > fileLastSeq) fileLastSeq = seq;
       }
-      const existing = this.db.prepare("SELECT export_seq FROM journal_export WHERE thread_id = ?").get(threadId) as { export_seq: number } | undefined;
       const signature = fileStatSignature(file);
       // Import never advances `export_seq` past what the file holds (that is `fileLastSeq`), so a
       // failed export is never marked done. `import_offset` records how far this page read.
+      //
+      // Round 86: `imported_signature` used to be the *whole* file's signature on every page, which
+      // claimed the rest of the file had been read. It is now set only when this page reached EOF;
+      // a middle page stores its own prefix hash and no end-of-file claim, so the next access resumes
+      // from `import_offset` instead of trusting a signature it has not earned.
       const size = (() => { try { return statSync(file).size; } catch { return 0; } })();
-      this.db.prepare("INSERT INTO journal_export(thread_id, file, export_seq, imported_signature, imported_prefix_hash, exported_signature, import_offset, imported_size, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET file = excluded.file, export_seq = MAX(journal_export.export_seq, excluded.export_seq), imported_signature = excluded.imported_signature, imported_prefix_hash = excluded.imported_prefix_hash, exported_signature = excluded.exported_signature, import_offset = excluded.import_offset, imported_size = excluded.imported_size, updated_at = excluded.updated_at")
-        .run(threadId, file, Math.max(existing?.export_seq ?? 0, fileLastSeq), signature, prefixHash(file, page.next), signature, page.next, size, Date.now());
+      this.db.prepare("INSERT INTO journal_export(thread_id, file, export_seq, imported_signature, imported_prefix_hash, exported_signature, import_offset, imported_size, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET file = excluded.file, export_seq = MAX(journal_export.export_seq, excluded.export_seq), imported_signature = CASE WHEN excluded.imported_signature <> '' THEN excluded.imported_signature ELSE journal_export.imported_signature END, imported_prefix_hash = excluded.imported_prefix_hash, exported_signature = CASE WHEN excluded.exported_signature <> '' THEN excluded.exported_signature ELSE journal_export.exported_signature END, import_offset = excluded.import_offset, imported_size = excluded.imported_size, updated_at = excluded.updated_at")
+        .run(threadId, file, Math.max(existing?.export_seq ?? 0, fileLastSeq), page.complete ? signature : "", prefixHash(file, page.next), page.complete ? signature : "", page.next, size, Date.now());
       this.db.exec("COMMIT");
       if (page.report.tornTail) this.exportSeparator(file);
+      const after = this.db.prepare("SELECT export_seq FROM journal_export WHERE thread_id = ?").get(threadId) as { export_seq: number };
+      return { lastSeq: Math.max(lastSeqBefore, fileLastSeq, this.lastSeq(threadId)), existing: after };
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
@@ -1165,7 +1194,11 @@ export class Store {
       // rewrite) would leave a different prefix behind the cursor. The prefix hash settles it.
       const size = statSync(file).size;
       if (size < row.imported_size) return 0;
-      if (row.imported_prefix_hash && prefixHash(file, row.import_offset) !== row.imported_prefix_hash) return 0;
+      // Round 86: no stored prefix hash means no proof that the bytes before the cursor are ours
+      // (the export path writes an empty hash on purpose — see `exportEvents`). Resuming would then
+      // skip whatever changed there, so the only sound answer is to re-read from 0.
+      if (!row.imported_prefix_hash) return 0;
+      if (prefixHash(file, row.import_offset) !== row.imported_prefix_hash) return 0;
       return row.import_offset;
     } catch {
       return 0;
@@ -2249,6 +2282,20 @@ export class Store {
   /** Test surface: the search index's event count for one Thread, used by prune tests. */
   debugIndexedCount(threadId: string): number {
     return (this.db.prepare("SELECT COUNT(*) AS n FROM search_indexed WHERE thread_id = ?").get(threadId) as { n: number }).n;
+  }
+
+  /** Test surface: write one line into the Thread's JSONL as an outside writer would. */
+  appendExternalLine(file: string, env: ThreadEnvelope): void {
+    mkdirSync(dirname(file), { recursive: true });
+    appendFileSync(file, `${JSON.stringify(env)}\n`);
+  }
+
+  /** Test surface: rewrite a Thread's file with the same byte length but different content. */
+  rewriteSameLength(file: string, first: ThreadEnvelope, original: ThreadEnvelope, replacement: ThreadEnvelope): void {
+    const before = `${JSON.stringify(first)}\n${JSON.stringify(original)}\n`;
+    const after = `${JSON.stringify(first)}\n${JSON.stringify(replacement)}\n`;
+    if (Buffer.byteLength(before) !== Buffer.byteLength(after)) throw new Error("fixture must keep the length");
+    writeFileSync(file, after);
   }
 
   close(): void {

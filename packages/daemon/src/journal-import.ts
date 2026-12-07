@@ -15,6 +15,19 @@ import { parseEnvelope } from "./store.ts";
  * reported, and the first row wins. Two rows for one id would let a replay change history.
  */
 
+/**
+ * Round 86 (#319 Phase 2, P2.0): the journal IO a call performed.
+ *
+ * A steady-state append must not read history. That is a claim about bytes, not milliseconds, so it
+ * is asserted with counters: a wall-clock ratio on a shared machine is noise, and the old slope was
+ * invisible to the health page because it never showed as an import.
+ */
+export const journalIoStats = { bytesRead: 0, prefixHashCalls: 0 };
+export function resetJournalIoStats(): void {
+  journalIoStats.bytesRead = 0;
+  journalIoStats.prefixHashCalls = 0;
+}
+
 export interface ImportReport {
   threadId: string;
   imported: number;
@@ -83,6 +96,7 @@ export function readJournalFile(file: string, opts: { from?: number; maxBytes?: 
     while (pos < size) {
       const count = readSync(fd, chunk, 0, Math.min(chunk.length, size - pos), pos);
       if (!count) break;
+      journalIoStats.bytesRead += count;
       const part = chunk.subarray(0, count);
       let start = 0;
       for (let i = 0; i < part.length; i++) {
@@ -101,7 +115,12 @@ export function readJournalFile(file: string, opts: { from?: number; maxBytes?: 
       pos += count;
       // Stop on a record boundary once this page has done its share of work. A pending `carry` is an
       // incomplete line; it is re-read by the next page rather than committed half-parsed.
-      if (!carry.length && next - from >= budget) break;
+      //
+      // Round 86: `next` is only updated when an LF is consumed, so testing `next - from` charged a
+      // whole read chunk against the budget. One 64 KiB chunk therefore consumed nothing, the loop ran
+      // to EOF, and the "2 MiB bounded page" in `importFile` was a full synchronous parse of any
+      // journal up to 64 KiB * chunk-count. Compare bytes *read* against the budget instead.
+      if (!carry.length && pos - from >= budget) break;
     }
     if (carry.length) {
       // Bytes after the last LF: either a complete record that merely lacks its terminator, or a torn
@@ -129,11 +148,13 @@ export function statSignature(stat: { dev: number; ino: number; size: number; mt
 /** A hash of the first `length` bytes, or "" when the file cannot be read. */
 export function prefixHash(file: string, length: number): string {
   if (length <= 0) return "";
+  journalIoStats.prefixHashCalls++;
   try {
     const buf = Buffer.alloc(length);
     const fd = openSync(file, "r");
     try {
       const count = readSync(fd, buf, 0, length, 0);
+      journalIoStats.bytesRead += count;
       return createHash("sha256").update(buf.subarray(0, count)).digest("hex");
     } finally { closeSync(fd); }
   } catch { return ""; }
