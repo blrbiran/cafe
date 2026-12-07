@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -269,5 +269,42 @@ describe("readEventsPage heartbeat filter (#153)", () => {
     const withHb = store.readEventsPage(file, 5);
     expect(withHb.events.length).toBe(5);
     expect(withHb.hasMore).toBe(true);
+  });
+});
+
+// Round 90 (#319 v7 B4): a failed COMMIT must not have already deleted the Thread's file.
+// The old implementation called rmSync inside the transaction; a rollback then left the row alive
+// but its JSONL gone, and the next read treated the Thread as "imported but empty".
+describe("deleteThreads removes files only after the commit (#319 v7 B4)", () => {
+  it("keeps the file when the delete transaction rolls back", () => {
+    const home = temp();
+    const store = new Store(home);
+    const file = store.threadFile("T4", 1_700_000_000_000);
+    store.appendEvent(file, {
+      eventId: "T4-created", threadId: "T4", orderId: "O4", host: "h", at: 1,
+      event: { type: "order.created", order: { orderId: "O4", threadId: "T4", kind: "order", from: { id: "cli:1", address: "cli@h", host: "h" }, body: "q", createdAt: 1, chain: [], depth: 0, history: [], turn: 1 } },
+    });
+    store.putThread({
+      threadId: "T4", orderId: "O4", kind: "order", from: { id: "cli:1", address: "cli@h", host: "h" },
+      targets: [], status: "done", summary: "q", summaryTurn: 1, createdAt: 1, file, turns: 1, replies: [], declines: [],
+    });
+    const db = (store as unknown as { db: { exec: (sql: string) => void } }).db;
+    // Force the loop to fail part-way, after some DELETEs but before COMMIT.
+    const realRun = (store as unknown as { db: { prepare: (sql: string) => { run: (...a: unknown[]) => unknown } } }).db;
+    let calls = 0;
+    const failing = { exec: (sql: string) => { if (sql === "COMMIT") throw new Error("forced commit failure"); db.exec(sql); } };
+    (store as unknown as { db: unknown }).db = new Proxy(realRun as object, {
+      get(target, prop) {
+        if (prop === "exec") return failing.exec;
+        const value = (target as Record<string, unknown>)[prop as string];
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    expect(() => { calls++; store.deleteThreads([store.getThread("T4")!]); }).toThrow(/forced commit failure/);
+    (store as unknown as { db: unknown }).db = realRun;
+    // Rolled back: the Thread row and its file both still exist.
+    expect(store.getThread("T4")).toBeDefined();
+    expect(existsSync(file)).toBe(true);
+    expect(calls).toBe(1);
   });
 });

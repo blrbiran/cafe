@@ -2417,7 +2417,11 @@ export class Store {
     // a recreated Thread look ahead); wipe both here so a recreated Thread starts clean.
     const delEventTotals = this.db.prepare("DELETE FROM events_totals WHERE thread_id = ?");
     const delOriginSeqMax = this.db.prepare("DELETE FROM origin_seq_max WHERE thread_id = ?");
-    // One transaction for the row deletes (#34); the files go afterwards, outside the transaction.
+    // One transaction for the row deletes (#34). Round 90 (#319 v7 B4): the files are removed only
+    // AFTER the COMMIT. Deleting them inside the transaction meant a failed COMMIT (a constraint or
+    // a crash) left rows pointing at a file that was already gone; a retried Thread then looked
+    // "imported but empty". The file paths are computed here, the removals happen below.
+    const doomed: string[] = [];
     this.db.exec("BEGIN");
     try {
       for (const m of metas) {
@@ -2443,16 +2447,18 @@ export class Store {
         this.imported.delete(m.threadId);
         // Never touch files outside this home's sessions/ directory, whatever the metadata says.
         const sessions = resolve(this.home, "sessions") + sep;
-        if (resolve(m.file).startsWith(sessions) && existsSync(m.file)) {
-          bytes += statSync(m.file).size;
-          rmSync(m.file, { force: true });
-          dirs.add(dirname(m.file));
-        }
+        if (resolve(m.file).startsWith(sessions)) doomed.push(m.file);
       }
       this.db.exec("COMMIT");
     } catch (e) {
       this.db.exec("ROLLBACK");
       throw e;
+    }
+    for (const file of doomed) {
+      if (!existsSync(file)) continue;
+      bytes += statSync(file).size;
+      rmSync(file, { force: true });
+      dirs.add(dirname(file));
     }
     for (const d of dirs) {
       try {
