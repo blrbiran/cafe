@@ -5306,6 +5306,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private async flushBackfill(): Promise<void> {
+    // Round 91: a root handshake resolved after `stop()` used to call into a closed Store
+    // (`database is not open`). The uplink closes first, but the handshake callback is a queued
+    // microtask; the stop flag is the one guard both paths honour.
+    if (this.stopped) return;
     if (this.isRoot) return this.pullFromChildren();
     if (!this.uplink || !this.rootOnline) return;
     if (!this.rootSupports("ordered-replication-v1")) return this.flushBackfillLegacy();
