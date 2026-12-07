@@ -1474,6 +1474,34 @@ export class Store {
     return this.readEventsFromSeq(threadId, 0);
   }
 
+  /** Which of these event ids this Thread already holds (bounded by the caller's list, not history). */
+  existingEventIds(file: string, ids: readonly string[]): Set<string> {
+    if (!ids.length) return new Set();
+    const threadId = this.requireThreadId(file);
+    this.ensureImported(file, threadId);
+    const rows = this.db.prepare(
+      `SELECT event_id FROM events WHERE thread_id = ? AND event_id IN (${ids.map(() => "?").join(", ")})`,
+    ).all(threadId, ...ids) as { event_id: string }[];
+    return new Set(rows.map((r) => r.event_id));
+  }
+
+  /**
+   * #291: the first Order's whole body, read from the head of the Thread.
+   *
+   * `thread()` used to answer this by decoding the entire Thread (`readEventsFromSeq(id, 0)`) for
+   * every detail view past its first page — an O(history) read for one string. The creation is the
+   * Thread's own first event by definition, so one indexed row is enough.
+   */
+  openingOrderBody(file: string): string | undefined {
+    const threadId = this.requireThreadId(file);
+    this.ensureImported(file, threadId);
+    const row = this.db.prepare(
+      "SELECT json FROM events WHERE thread_id = ? AND type = 'order.created' ORDER BY seq ASC LIMIT 1",
+    ).get(threadId) as { json: string } | undefined;
+    const env = row ? parseEnvelope(row.json) : undefined;
+    return env?.event.type === "order.created" ? env.event.order.body : undefined;
+  }
+
   /** Whether this Thread has any event at all (a cheap existence check, no row decode). */
   hasEvents(threadId: string): boolean {
     return !!this.db.prepare("SELECT 1 FROM events WHERE thread_id = ? LIMIT 1").get(threadId);
@@ -1757,15 +1785,27 @@ export class Store {
     if (limit <= 0) return [];
     const threadId = this.requireThreadId(file);
     this.ensureImported(file, threadId);
-    const sql = types?.length
-      ? `SELECT json FROM events WHERE thread_id = ? AND type IN (${types.map(() => "?").join(", ")}) ORDER BY seq DESC`
-      : "SELECT json FROM events WHERE thread_id = ? ORDER BY seq DESC";
-    const rows = this.db.prepare(sql).all(threadId, ...(types ?? [])) as { json: string }[];
+    // Round 88 (#319 v6 P0): one bounded page at a time instead of pulling every candidate row into
+    // memory. A Thread can hold thousands of non-final replies between two finals; the old SQL
+    // returned all of them and stopped decoding only after `limit` matches. Walking newest-first in
+    // pages, decoding each row once, produces exactly the same answer with bounded memory.
+    const PAGE = 200;
+    const base = types?.length
+      ? `SELECT seq, json FROM events WHERE thread_id = ? AND type IN (${types.map(() => "?").join(", ")})`
+      : "SELECT seq, json FROM events WHERE thread_id = ?";
     const events: ThreadEnvelope[] = [];
-    for (const row of rows) {
-      const env = parseEnvelope(row.json);
-      if (env && matches(env)) events.push(env);
-      if (events.length >= limit) break;
+    let cursor: number | undefined;
+    for (;;) {
+      const rows = (cursor === undefined
+        ? this.db.prepare(`${base} ORDER BY seq DESC LIMIT ?`).all(threadId, ...(types ?? []), PAGE)
+        : this.db.prepare(`${base} AND seq < ? ORDER BY seq DESC LIMIT ?`).all(threadId, ...(types ?? []), cursor, PAGE)) as { seq: number; json: string }[];
+      if (!rows.length) break;
+      for (const row of rows) {
+        const env = parseEnvelope(row.json);
+        if (env && matches(env)) events.push(env);
+        if (events.length >= limit) return events.reverse();
+      }
+      cursor = rows[rows.length - 1]!.seq;
     }
     return events.reverse();
   }

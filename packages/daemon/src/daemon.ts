@@ -4206,8 +4206,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (meta?.clarification && this.closingEvent(threadId, meta.clarification.orderId)) return;
     const page = await link.request<{ events: ThreadEnvelope[] } | undefined>("thread/linked-detail", { threadId, parentThreadId, clarificationOnly: true }, 2000);
     const current = this.metas.get(threadId) ?? this.store.getThread(threadId);
-    const known = new Set(current ? this.store.readEvents(current.file).map((env) => env.eventId) : []);
-    for (const env of page?.events ?? []) {
+    // Round 88 (#319 v6 P0): membership is a primary-key lookup for the handful of ids being
+    // considered, not a decode of the whole Thread.
+    const incoming = page?.events ?? [];
+    const known = current ? this.store.existingEventIds(current.file, incoming.map((env) => env.eventId)) : new Set<string>();
+    for (const env of incoming) {
       if (!known.has(env.eventId)) this.recordEvent(env, { from: link, skipTrack: true });
     }
   }
@@ -8459,15 +8462,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // Thread's hidden history is not silently invisible.
     // #291: the summary is a short title; a reader needs the first Order's whole body even when this
     // page starts later. It is the journal's first event, read from the head of the file.
-    const onPage = page.events.some((e) => e.event.type === "order.created" && e.event.order.turn === 1);
-    let head: ThreadEnvelope | undefined;
-    if (!onPage) {
-      try {
-        head = this.store.readEventsFromSeq(this.store.threadIdOf(meta.file)!, 0)
-          .find((e) => e.event.type === "order.created" && e.event.order.turn === 1);
-      } catch { /* no journal (legacy or deleted): the summary stands in */ }
-    }
-    const openingBody = head?.event.type === "order.created" ? head.event.order.body : undefined;
+    // #291: the first Order's whole body. The creation is the Thread's first event, so this is one
+    // indexed row — it used to decode the whole Thread for every detail view past the first page.
+    const openingBody = this.store.openingOrderBody(meta.file);
     return { meta, ...page, ...(openingBody !== undefined ? { openingBody } : {}) };
   }
 
