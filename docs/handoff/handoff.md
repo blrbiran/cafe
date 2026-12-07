@@ -269,7 +269,9 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **确定性门禁（替代计时断言）。** `tests/query-plans.test.ts` 用 `EXPLAIN QUERY PLAN` 断言 5 条热路径走索引；`tests/channel-stats.test.ts` 在七种变更序列下比对增量计数与全表答案；`scripts/perf-matrix.ts`（`npm run perf:matrix`）是固定负载矩阵，只报告不作门禁。
 - **P1 前三是搬移，不是减量。** `src/net/addresses.ts`、`src/artifacts.ts`、`src/mirrors.ts` 从 `daemon.ts` 原样搬出（−824 行），但新模块 +548 行，**净 −276**。评审指出 v6 初稿把搬移算成减量（写成 −1,030），已改为"只有删除/去重计入"，总量下修到 −1,180~−1,970。
 - **没做，以及为什么。** ①`src/health.ts` 与 `src/orders/shell.ts`：评审核实 `doctor()` 会改写 Host 记录、清理过期 refusal、可能持久化 `dropMarks`，shell 拥有 `Tracking` 计时器且只在 `stop()` 清理、由 `recover()` 重建——都不是机械搬移，搬运前要补"计时器不泄漏""记录清理时序"的断言。②P2 游标复制：单元测试证明不了"断线→写入→重连→集合相等"，要在 `sim-hosts.sh` 三 Host 跑；`ordered-replication-v1` 仍在 `UNIMPLEMENTED_FEATURES`。③P3–P5 依赖上述两项。
-- **验证。** 全量 **294 文件 / 1,826 通过 / 2 跳过**，零失败；`typecheck` 干净；Web check + build 通过。新增的 5 条查询计划断言与 3 条计数等价断言是本轮的回归门禁。
+- **验证。** 全量 **294 文件 / 1,826 通过 / 2 跳过**，零失败；`typecheck` 干净；`routing:eval` 67/67；Web check + build 通过；`authority-drill` 11/11；`cafe doctor` 1 条既有 warning、无失败。新增的 5 条查询计划断言与 3 条计数等价断言是本轮的回归门禁。首次全量曾红过 `sse-backpressure.test.ts` 5 条——该文件用假 daemon 驱动 handler，事件不在 store 里，证明"用 seq 代替 id 集"不成立；改为保留 id 集并封顶 4096 后全绿。
+- **生产 home。** 已用新代码重启本机 Root：`/api/health` ok，14 Thread / 77 事件，`exportLagSeq 0`、`importSkipped 0`、`importConflicts 0`、`quarantined 0`、`replicationLag []`、`recoveredOpenOrders 0`；`cafe doctor` 无失败（1 条既有 warning）。无 schema 破坏性变化：`channel_stats` 是新建表，旧 home 首次读时回退到全表并可由 `rebuildChannelStats()` 补建。
+- **已 push。** `main` 已推送到 `origin/main`（15 笔 commit）。
 - **账本（如实）。** 本批**不是减量批次**：产品行数净增约 +180（计数器 + 测试辅助），删了两个真冗余测试块（−169）并新增 247 行门禁。买的是"承诺的复杂度真的成立"，减量要等 P1.4/P1.5、P3、P5。
 - **必须等人 / 下一轮入口（按顺序）。** ①P1.4/P1.5 先用断言钉住 `doctor()` 的写副作用与 shell 的计时器所有权，再搬。②P2 在 `sim-hosts.sh` 三 Host 上做游标复制三链路（Root→子、子→Root、离线直连）× 明文/TLS，完成判据是 `(origin_host, origin_seq)` 集合相等**且跨过事件数 > 0**（`replicationLag()==0` 在空历史上也成立）。③P3 teams G1（机械）→ G2/G3（语义，证明不了就停在 G1）。④P4 routing 抽取是搬移，减量只来自删除重复 helper。⑤P5 runtime 队列：只合存储/ack/cancel/drain/stopBeat，调度策略、取消机制、idle gate、看门狗、`markDispatched` 时机留在调用方；先补 `serve` 多并发用例。
 - **Ledger recommendations（外部台账未读未改）:**
