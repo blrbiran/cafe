@@ -1096,7 +1096,14 @@ export class Store {
    * the same maximum. A relayed event does not call this: it carries the sender's position.
    */
   private nextOriginSeq(threadId: string, originHost: string): number {
-    const row = this.db.prepare("SELECT COALESCE(MAX(origin_seq), 0) AS n FROM events WHERE thread_id = ? AND origin_host = ?").get(threadId, originHost) as { n: number };
+    // Round 88 (#319 v6 P0): the index is PARTIAL (`WHERE origin_host IS NOT NULL AND origin_seq IS
+    // NOT NULL`). SQLite only uses a partial index when the query repeats its predicate; without the
+    // two extra conditions the planner fell back to scanning every index entry of the Thread, so this
+    // read grew linearly with history and dominated append (measured 0.8 ms at 10k events, 4.9 ms at
+    // 50k, against 0.013 ms with the predicate). The predicate belongs in the SQL, not only in the DDL.
+    const row = this.db.prepare(
+      "SELECT COALESCE(MAX(origin_seq), 0) AS n FROM events WHERE thread_id = ? AND origin_host = ? AND origin_host IS NOT NULL AND origin_seq IS NOT NULL",
+    ).get(threadId, originHost) as { n: number };
     return row.n + 1;
   }
 
@@ -1660,9 +1667,17 @@ export class Store {
   readOrderClose(file: string, orderId: string): ThreadEnvelope | undefined {
     const threadId = this.requireThreadId(file);
     this.ensureImported(file, threadId);
+    // Round 88 (#319 v6 P0): the OR across two different columns made the planner scan
+    // `events_thread_seq` for the whole Thread (3.1 ms at 10k events — the "exact read" cost the
+    // roadmap promises is constant). Asking each half separately lets each use its own index
+    // (`events_type_order_seq`, `events_previous`); the outer sort sees at most two rows.
     const rows = this.db.prepare(
-      "SELECT json FROM events WHERE thread_id = ? AND ((order_id = ? AND type = 'order.closed') OR (previous_order_id = ? AND type = 'order.replaced')) ORDER BY seq DESC LIMIT 1",
-    ).all(threadId, orderId, orderId) as { json: string }[];
+      `SELECT json FROM (
+         SELECT seq, json FROM events WHERE thread_id = ? AND order_id = ? AND type = 'order.closed'
+         UNION ALL
+         SELECT seq, json FROM events WHERE thread_id = ? AND previous_order_id = ? AND type = 'order.replaced'
+       ) ORDER BY seq DESC LIMIT 1`,
+    ).all(threadId, orderId, threadId, orderId) as { json: string }[];
     const env = rows.length ? parseEnvelope(rows[0]!.json) : undefined;
     return env ? orderCloseView(env, orderId) : undefined;
   }
@@ -1675,9 +1690,14 @@ export class Store {
   readOrderEvents(file: string, orderId: string): ThreadEnvelope[] {
     const threadId = this.requireThreadId(file);
     this.ensureImported(file, threadId);
+    // Round 88 (#319 v6 P0): split the OR so each half is an index seek instead of one Thread scan.
     const rows = this.db.prepare(
-      "SELECT json FROM events WHERE thread_id = ? AND (order_id = ? OR previous_order_id = ?) ORDER BY seq",
-    ).all(threadId, orderId, orderId) as { json: string }[];
+      `SELECT json FROM (
+         SELECT seq, json FROM events WHERE thread_id = ? AND order_id = ?
+         UNION ALL
+         SELECT seq, json FROM events WHERE thread_id = ? AND previous_order_id = ?
+       ) ORDER BY seq`,
+    ).all(threadId, orderId, threadId, orderId) as { json: string }[];
     const events = this.rowsToEnvelopes(rows);
     // The window starts at the last creation of this Order; a malformed journal with more than one
     // keeps the same rule the backward scan used.

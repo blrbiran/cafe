@@ -22,6 +22,7 @@
     "test:claude-plugin": "claude plugin validate claude-plugin && claude plugin test claude-plugin",
     "routing:eval": "node scripts/router-eval.ts",
     "perf:store": "node scripts/perf-store.ts",
+    "perf:matrix": "node scripts/perf-matrix.ts",
     "perf:tls": "node scripts/perf-tls.ts"
   },
   "devDependencies": {

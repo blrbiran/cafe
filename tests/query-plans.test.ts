@@ -1,0 +1,104 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import type { ThreadEnvelope } from "@cafe/protocol";
+import { Store } from "../packages/daemon/src/store.ts";
+
+/**
+ * Round 88 (#319 v6 P0): the read and write paths that "must not grow with a Thread's history".
+ *
+ * The roadmap promises constant-cost exact reads and commit latency that does not slope with the
+ * Thread's length. A wall-clock assertion would be machine-dependent and flaky, so this test pins
+ * the property that actually causes the slope: the SQLite query plan. A plan that scans
+ * `events_thread_seq` for a whole Thread is the defect; an index seek is the requirement.
+ *
+ * This matters because two real regressions shipped exactly this way:
+ *   - `MAX(origin_seq)` did not repeat the partial index's predicate, so every append scanned the
+ *     Thread's index (0.8 ms at 10k events, 4.9 ms at 50k — measured).
+ *   - `readOrderClose`/`readOrderEvents` OR'd two different columns, which forced a Thread scan
+ *     (3.1 ms at 10k events — measured).
+ */
+
+const cleanups: Array<() => void> = [];
+afterEach(() => { while (cleanups.length) cleanups.pop()!(); });
+
+const at = 1_700_000_000_000;
+
+function seeded(count: number): Store {
+  const home = mkdtempSync(join(tmpdir(), "cafe-qplan-"));
+  const store = new Store(home);
+  cleanups.push(() => { store.close(); rmSync(home, { recursive: true, force: true }); });
+  const file = store.threadFile("t", at);
+  const events: ThreadEnvelope[] = [
+    { eventId: "e0", threadId: "t", orderId: "o1", host: "root", at, event: { type: "order.created", order: { orderId: "o1", threadId: "t", from: { id: "cli:1", address: "cli@root", host: "root" }, body: "q", kind: "order", turn: 1, createdAt: at } } },
+    { eventId: "e1", threadId: "t", orderId: "o1", host: "root", at, event: { type: "order.replied", agentId: "a", text: "answer", final: true } },
+    { eventId: "e2", threadId: "t", orderId: "o1", host: "root", at, event: { type: "order.closed", status: "done" } },
+  ];
+  for (const env of events) store.appendEvent(file, env);
+  for (let i = 3; i < count; i++) {
+    store.appendEvent(file, { eventId: `e${i}`, threadId: "t", orderId: "o1", host: "root", at, event: { type: "order.replied", agentId: "a", text: `filler ${i}`, final: false } });
+  }
+  return store;
+}
+
+/** The plan, with whitespace folded, so an assertion reads as one line. */
+function plan(store: Store, sql: string, ...params: unknown[]): string {
+  // `Store` keeps its DatabaseSync private on purpose; the plan is a diagnostic of the schema the
+  // Store built, so reaching for it here is the point of the test, not an encapsulation break.
+  const db = (store as unknown as { db: { prepare(sql: string): { all(...a: unknown[]): Array<{ detail: string }> } } }).db;
+  return db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params).map((row) => row.detail).join(" | ").replace(/\s+/g, " ");
+}
+
+describe("query plans stay index-bounded as a Thread grows (#319 v6 P0)", () => {
+  it("assigns the next origin position with a covering-index seek, not a Thread scan", () => {
+    const store = seeded(200);
+    // The exact statement `Store.nextOriginSeq` runs. SQLite only uses the partial index when the
+    // query repeats its predicate, so this assertion is really "the predicate was not dropped".
+    const text = plan(store,
+      "SELECT COALESCE(MAX(origin_seq), 0) AS n FROM events WHERE thread_id = ? AND origin_host = ? AND origin_host IS NOT NULL AND origin_seq IS NOT NULL",
+      "t", "root");
+    expect(text).toContain("events_thread_origin_seq");
+    expect(text).not.toContain("events_thread_seq");
+  });
+
+  it("reads the last close through per-column indexes, never a Thread scan", () => {
+    const store = seeded(200);
+    const text = plan(store,
+      `SELECT json FROM (
+         SELECT seq, json FROM events WHERE thread_id = ? AND order_id = ? AND type = 'order.closed'
+         UNION ALL
+         SELECT seq, json FROM events WHERE thread_id = ? AND previous_order_id = ? AND type = 'order.replaced'
+       ) ORDER BY seq DESC LIMIT 1`,
+      "t", "o1", "t", "o1");
+    expect(text).toContain("events_type_order_seq");
+    expect(text).toContain("events_previous");
+    expect(text).not.toMatch(/events_thread_seq \(thread_id=\?\)(?![^|]*(order|type|previous))/);
+  });
+
+  it("reads an Order's own events through per-column indexes", () => {
+    const store = seeded(200);
+    const text = plan(store,
+      `SELECT json FROM (
+         SELECT seq, json FROM events WHERE thread_id = ? AND order_id = ?
+         UNION ALL
+         SELECT seq, json FROM events WHERE thread_id = ? AND previous_order_id = ?
+       ) ORDER BY seq`,
+      "t", "o1", "t", "o1");
+    expect(text).toContain("events_previous");
+  });
+
+  it("answers the result markers with a point query", () => {
+    const store = seeded(200);
+    const text = plan(store, "SELECT seq FROM events WHERE thread_id = ? AND order_id = ? AND final_answer = 1 ORDER BY seq DESC LIMIT 1", "t", "o1");
+    expect(text).toMatch(/events_(order_seq|type_order_seq)/);
+  });
+
+  it("keeps the append transaction's own reads plan-stable", () => {
+    // Both the Thread's last seq and each assignment check are covered by an index; a missing one
+    // turns every append into a scan of the Thread or of `order_assignments`.
+    const store = seeded(50);
+    expect(plan(store, "SELECT seq FROM events WHERE thread_id = ? ORDER BY seq DESC LIMIT 1", "t")).toContain("events_thread_seq");
+    expect(plan(store, "SELECT order_id, thread_id, body_hash, ambiguous FROM order_assignments WHERE assignment_id = ?", "as1")).toContain("sqlite_autoindex_order_assignments");
+  });
+});
