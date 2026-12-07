@@ -79,6 +79,12 @@ let done = false;
 const extras = {};
 let timer;
 let poll;
+// Round 90 (#319 v7 B1): if the supervisor times out it SIGTERMs this probe; finish() kills the
+// detached runtime group before exiting. Without this a wedged probe's runtime group outlived the
+// probe (its own SIGKILL never ran finish), and reapStale never knew the group's pid.
+for (const sig of ["SIGTERM", "SIGINT"]) {
+  process.on(sig, () => finish({ supported: false, code: "probe_timeout", reason: "the probe was stopped before it finished" }));
+}
 child.stdout.on("data", (chunk) => { stdout = (stdout + chunk).toString("utf8").slice(-65_536); });
 child.stderr.on("data", (chunk) => { stderr = (stderr + chunk).toString("utf8").slice(-4096); });
 child.on("error", (error) => finish({ supported: false, code: "probe_unavailable", reason: error.message }));

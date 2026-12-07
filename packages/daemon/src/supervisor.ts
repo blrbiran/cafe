@@ -10,7 +10,7 @@ import { canonicalPathOrMissing, declaredMemberAccess, effectiveMemberAccess, va
 import { openWorkerLog, type RotatingLog } from "./proc/cappedLog.ts";
 import { WorkerLogFilter } from "./proc/logFilter.ts";
 import { RpcDialogCanceller } from "./rpc-ui.ts";
-import { probeGroup, readProcessStart, signalGroup } from "./proc/processStart.ts";
+import { probeGroup, readProcessGroup, readProcessStart, signalGroup } from "./proc/processStart.ts";
 
 export interface BaristaSpec {
   /** Directory the headless pi runs in (its `.cafe` decides identity). */
@@ -343,18 +343,31 @@ function runAsync(command: string, args: string[], options: { cwd?: string; env:
     let timedOut = false;
     let child: ChildProcess;
     try {
-      child = spawn(command, args, { cwd: options.cwd, env: options.env, stdio: ["ignore", "pipe", "pipe"] });
+      // Round 90 (#319 v7 B1): detached so a timeout can kill the probe's whole group. The probe's
+      // own runtime is detached again by the probe; its SIGTERM handler calls finish() -> killGroup.
+      child = spawn(command, args, { cwd: options.cwd, env: options.env, stdio: ["ignore", "pipe", "pipe"], detached: true });
     } catch (error) {
       done({ status: null, stdout, stderr, error: error as NodeJS.ErrnoException });
       return;
     }
     child.stdout!.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
     child.stderr!.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
-    const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, options.timeout);
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      // Ask the probe to clean up its detached runtime (SIGTERM -> finish -> killGroup), then SIGKILL
+      // its own group if it does not exit promptly. detached:true makes -pid its group, not ours.
+      try { if (process.platform !== "win32" && child.pid) process.kill(-child.pid, "SIGTERM"); else child.kill("SIGTERM"); } catch { /* already gone */ }
+      killTimer = setTimeout(() => {
+        try { if (process.platform !== "win32" && child.pid) process.kill(-child.pid, "SIGKILL"); else child.kill("SIGKILL"); } catch { /* already gone */ }
+      }, 1_500);
+      killTimer.unref?.();
+    }, options.timeout);
     let spawnError: NodeJS.ErrnoException | undefined;
     child.on("error", (error) => { spawnError = error as NodeJS.ErrnoException; });
     child.on("close", (status) => {
       clearTimeout(timer);
+      clearTimeout(killTimer);
       const error = timedOut ? Object.assign(new Error(`spawn ${command} ETIMEDOUT`), { code: "ETIMEDOUT" }) as NodeJS.ErrnoException : spawnError;
       done({ status, stdout, stderr, ...(error ? { error } : {}) });
     });
@@ -1932,7 +1945,7 @@ export class Supervisor {
       if (pgid) {
         this.retainWriter(w, pgid);
         const startedAt = w.startedAt;
-        setTimeout(() => { void killVerifiedGroup(pgid, startedAt); }, EXIT_DRAIN_MS).unref?.();
+        setTimeout(() => { void killVerifiedGroup(pgid, startedAt, true); }, EXIT_DRAIN_MS).unref?.();
       }
       setTimeout(() => {
         // #125: the stdout filter may still hold a trailing partial line; write it before closing.
@@ -1982,7 +1995,7 @@ export class Supervisor {
     if (w.writeScope) this.saveRuntime();
     signalGroup(pgid, "SIGTERM");
     const startedAt = w.startedAt;
-    setTimeout(() => { void killVerifiedGroup(pgid, startedAt); }, this.graceMs).unref?.();
+    setTimeout(() => { void killVerifiedGroup(pgid, startedAt, true); }, this.graceMs).unref?.();
   }
 
   /**
@@ -2107,8 +2120,25 @@ function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-async function killVerifiedGroup(pid: number, startedAt?: string): Promise<boolean> {
-  if (!startedAt || probeGroup(pid) !== "present" || await readProcessStart(pid) !== startedAt.trim()) return false;
+/**
+ * SIGKILL a worker's process group, but only when the pid still names the process we started.
+ *
+ * Round 90 (#319 v7 B2): `startedAt` is filled in asynchronously right after spawn (`ps -o lstart`).
+ * A stop within those first milliseconds used to skip the SIGKILL entirely (`!startedAt` -> false),
+ * so a worker ignoring SIGTERM survived. The caller now passes `ownChild`: only when it still holds
+ * the live ChildProcess handle for this pid may we SIGKILL without a start-time proof, and even then
+ * `readProcessGroup(child.pid) === child.pid` confirms the pid is still the group we created and was
+ * not recycled. `reapStale` (no live handle) keeps the strict start-time check.
+ */
+async function killVerifiedGroup(pid: number, startedAt?: string, ownChild = false): Promise<boolean> {
+  if (probeGroup(pid) !== "present") return false;
+  if (startedAt) {
+    if (await readProcessStart(pid) !== startedAt.trim()) return false;
+  } else if (ownChild) {
+    if (await readProcessGroup(pid) !== pid) return false;
+  } else {
+    return false;
+  }
   signalGroup(pid, "SIGKILL");
   return true;
 }
