@@ -1510,13 +1510,19 @@ async function stream(daemon: Daemon, threadId: string, orderId: string | undefi
   // live delivery are both in Thread order. A growing Set of every event id held the whole Thread's
   // history in memory for the life of a `cafe wait`/Web stream (Round 88, #319 v6 P0).
   let lastWrittenSeq = -1;
+  // Every event of this Thread that the stream has already written. Only replay and a couple of
+  // late `closingEvent` reads pass through here, so the set is bounded by what the stream emitted —
+  // unlike the old one, which grew for the connection's whole life on live traffic.
+  const emitted = new Set<string>();
   const onEvent = (env: ThreadEnvelope) => {
-    if (env.threadId !== threadId) return;
+    if (env.threadId !== threadId || emitted.has(env.eventId)) return;
+    emitted.add(env.eventId);
     const seq = daemon.store.seqOf(threadId, env.eventId);
-    if (seq !== undefined && seq <= lastWrittenSeq) return;
-    // An event with no seq cannot be ordered; the id Set used to catch it, but a Thread read always
-    // assigns one, so an unordered arrival is a live event that has not been recorded yet.
-    if (seq !== undefined) lastWrittenSeq = seq;
+    if (seq !== undefined) {
+      // Live delivery is in seq order; this only guards against a replay/live overlap.
+      if (seq <= lastWrittenSeq) return;
+      lastWrittenSeq = seq;
+    }
     write(orderCloseView(env, until) ?? env);
   };
   // Only journaled events can serve as resume cursors. Replay still includes historical heartbeats.
