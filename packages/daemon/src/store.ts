@@ -159,7 +159,6 @@ export class Store {
   private db: DatabaseSync;
   /** Round 84: `sqlite` additionally commits every event into the `events` table and answers reads
    * from it for switched threads. `jsonl` (the default) is today's behavior, byte for byte. */
-  private readonly commitAuthority: "jsonl" | "sqlite";
   /** Threads this Store has already checked against `events` (one key lookup per Thread per process). */
   private readonly imported = new Set<string>();
   /** Export health, surfaced on `/api/health`. */
@@ -168,14 +167,12 @@ export class Store {
   private importSkipped = 0;
   private importConflicts = 0;
   private externalAppends = 0;
-  private authorityScans = 0;
   /** Optional diagnostic sink; the daemon passes its logger. */
   logMessage?: (message: string) => void;
   readonly home: string;
 
   constructor(home: string) {
     this.home = home;
-    this.commitAuthority = "sqlite";
     mkdirSync(join(home, "sessions"), { recursive: true });
     this.db = new DatabaseSync(join(home, "cafe.db"));
     try {
@@ -1927,14 +1924,6 @@ export class Store {
     return row ? parseEnvelope(row.json) : undefined;
   }
 
-  /** Up to the caller's limit, newest first, as envelopes (for `SqlOrderFacts`). */
-  readNewestEvents(file: string, sql: string, ...args: Array<string | number>): ThreadEnvelope[] {
-    const threadId = this.requireThreadId(file);
-    this.ensureImported(file, threadId);
-    const rows = this.db.prepare(sql).all(threadId, ...args) as { json: string }[];
-    return this.rowsToEnvelopes(rows);
-  }
-
   /** The newest event matching `match`, newest first; stops at the first hit. */
   findLastEvent(file: string, match: (env: ThreadEnvelope) => boolean): ThreadEnvelope | undefined {
     const threadId = this.requireThreadId(file);
@@ -2731,11 +2720,6 @@ export class Store {
   private facts: OrderFacts | undefined;
 
   // ---------------------------------------------------------------------------
-  /** Test surface: the search index's event count for one Thread, used by prune tests. */
-  debugIndexedCount(threadId: string): number {
-    return (this.db.prepare("SELECT COUNT(*) AS n FROM search_indexed WHERE thread_id = ?").get(threadId) as { n: number }).n;
-  }
-
   /** Test surface: write one line into the Thread's JSONL as an outside writer would. */
   appendExternalLine(file: string, env: ThreadEnvelope): void {
     mkdirSync(dirname(file), { recursive: true });
