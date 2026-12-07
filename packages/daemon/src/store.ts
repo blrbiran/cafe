@@ -463,6 +463,62 @@ export class Store {
         ambiguous INTEGER NOT NULL DEFAULT 0
       );
     `);
+    // Round 90 (#319 v7 A2/A3): two derived tables, kept exact by triggers rather than by every
+    // write path remembering to update them. `SUM(LENGTH(json))` over a large home was 40 ms and the
+    // replication-lag GROUP BY another 18 ms per health poll; both are now a one-row read.
+    //
+    // `chars` follows SQLite's `LENGTH(json)` (code points, not UTF-8 bytes): the value must equal
+    // the old `SUM(LENGTH(json))` exactly, including for CJK bodies.
+    //
+    // `origin_seq_max` mirrors the partial-unique-index predicate: rows without an origin position
+    // are ignored, so it never disagrees with `originsOf()`'s WHERE clause.
+    //
+    // Both tables are marked built by a `kv` key (`eventsTotalsBuilt`), not by non-emptiness: an empty
+    // home legitimately has zero rows, and a rebuild marker is what lets `replicationLag()` tell
+    // "nothing lags" from "the table was never created".
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS events_totals (
+        thread_id TEXT PRIMARY KEY,
+        n INTEGER NOT NULL,
+        chars INTEGER NOT NULL,
+        creations INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS origin_seq_max (
+        thread_id TEXT NOT NULL,
+        origin_host TEXT NOT NULL,
+        max_seq INTEGER NOT NULL,
+        PRIMARY KEY (thread_id, origin_host)
+      );
+      CREATE TRIGGER IF NOT EXISTS events_totals_ai AFTER INSERT ON events BEGIN
+        INSERT INTO events_totals(thread_id,n,chars,creations)
+          VALUES (new.thread_id,1,LENGTH(new.json),CASE WHEN new.type IN ('order.created','order.replaced') THEN 1 ELSE 0 END)
+          ON CONFLICT(thread_id) DO UPDATE SET
+            n=n+1, chars=chars+LENGTH(new.json),
+            creations=creations+(CASE WHEN new.type IN ('order.created','order.replaced') THEN 1 ELSE 0 END);
+        INSERT INTO origin_seq_max(thread_id,origin_host,max_seq)
+          SELECT new.thread_id, new.origin_host, new.origin_seq
+          WHERE new.origin_host IS NOT NULL AND new.origin_seq IS NOT NULL
+          ON CONFLICT(thread_id,origin_host) DO UPDATE SET max_seq=MAX(origin_seq_max.max_seq, new.origin_seq);
+      END;
+      CREATE TRIGGER IF NOT EXISTS events_totals_ad AFTER DELETE ON events BEGIN
+        UPDATE events_totals SET
+          n=n-1, chars=chars-LENGTH(old.json),
+          creations=creations-(CASE WHEN old.type IN ('order.created','order.replaced') THEN 1 ELSE 0 END)
+          WHERE thread_id=old.thread_id;
+      END;
+      CREATE TRIGGER IF NOT EXISTS events_totals_au AFTER UPDATE ON events BEGIN
+        UPDATE events_totals SET
+          n=n-1, chars=chars-LENGTH(old.json),
+          creations=creations-(CASE WHEN old.type IN ('order.created','order.replaced') THEN 1 ELSE 0 END)
+          WHERE thread_id=old.thread_id;
+        INSERT INTO events_totals(thread_id,n,chars,creations)
+          VALUES (new.thread_id,1,LENGTH(new.json),CASE WHEN new.type IN ('order.created','order.replaced') THEN 1 ELSE 0 END)
+          ON CONFLICT(thread_id) DO UPDATE SET
+            n=n+1, chars=chars+LENGTH(new.json),
+            creations=creations+(CASE WHEN new.type IN ('order.created','order.replaced') THEN 1 ELSE 0 END);
+        -- an import rewrite never changes origin_host/origin_seq, so max_seq needs no update here.
+      END;
+    `);
     const assignmentCols = new Set((this.db.prepare("PRAGMA table_info(recipient_assignments)").all() as { name: string }[]).map((c) => c.name));
     if (!assignmentCols.has("expires_at")) this.db.exec("ALTER TABLE recipient_assignments ADD COLUMN expires_at INTEGER");
     this.db.exec("CREATE INDEX IF NOT EXISTS recipient_assignments_expiry ON recipient_assignments(expires_at, assignment_id)");
@@ -525,7 +581,37 @@ export class Store {
     const journalCols = new Set((this.db.prepare("PRAGMA table_info(thread_journal)").all() as { name: string }[]).map((c) => c.name));
     if (!journalCols.has("authority")) this.db.exec("ALTER TABLE thread_journal ADD COLUMN authority TEXT NOT NULL DEFAULT 'jsonl'");
     this.ensureEventColumns();
+    this.rebuildEventTotalsIfNeeded();
     this.upsertIndexRows = this.prepareIndexRows();
+  }
+
+  /**
+   * Round 90 (#319 v7 A2/A3): build the derived totals once per home, then let the triggers keep
+   * them exact. The marker is a `kv` key so an empty home (zero rows) is still "built" and
+   * `replicationLag()` can distinguish "nothing lags" from "the table was never created".
+   */
+  private rebuildEventTotalsIfNeeded(): void {
+    if (this.getKv<boolean>("eventsTotalsBuilt") === true) return;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.exec("DELETE FROM events_totals");
+      this.db.exec("DELETE FROM origin_seq_max");
+      this.db.exec(`
+        INSERT INTO events_totals(thread_id,n,chars,creations)
+          SELECT thread_id, COUNT(*), COALESCE(SUM(LENGTH(json)), 0),
+                 SUM(CASE WHEN type IN ('order.created','order.replaced') THEN 1 ELSE 0 END)
+          FROM events GROUP BY thread_id;
+        INSERT INTO origin_seq_max(thread_id,origin_host,max_seq)
+          SELECT thread_id, origin_host, MAX(origin_seq)
+          FROM events WHERE origin_host IS NOT NULL AND origin_seq IS NOT NULL
+          GROUP BY thread_id, origin_host;
+      `);
+      this.db.prepare("INSERT INTO kv(key,value) VALUES('eventsTotalsBuilt','true') ON CONFLICT(key) DO UPDATE SET value='true'").run();
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   /**
@@ -1169,21 +1255,21 @@ export class Store {
     ).all(limit) as Array<{ thread_id: string }>).map((row) => row.thread_id);
   }
 
-  /** Every origin this Thread holds events from, so a replica knows what to pull. */
+  /** Every origin this Thread holds events from, so a replica knows what to pull. Derived table so a
+   * 500-Thread `askAhead` does not GROUP BY over each Thread's whole history. */
   originsOf(threadId: string): Array<{ originHost: string; maxSeq: number }> {
-    return (this.db.prepare("SELECT origin_host AS originHost, MAX(origin_seq) AS maxSeq FROM events WHERE thread_id = ? AND origin_host IS NOT NULL GROUP BY origin_host").all(threadId) as Array<{ originHost: string; maxSeq: number }>);
+    return (this.db.prepare("SELECT origin_host AS originHost, max_seq AS maxSeq FROM origin_seq_max WHERE thread_id = ? ORDER BY origin_host").all(threadId) as Array<{ originHost: string; maxSeq: number }>);
   }
 
-  /** The replication lag per origin: how far behind this Host is. Used by health. */
+  /** The replication lag per origin: how far behind this Host is. Reads `origin_seq_max` (kept by
+   * triggers) instead of grouping over `events`, so the 2 s retry loop is cheap at any history size. */
   replicationLag(): Array<{ threadId: string; originHost: string; behind: number }> {
     return (this.db.prepare(`
-      SELECT e.thread_id AS threadId, e.origin_host AS originHost,
-             MAX(e.origin_seq) - COALESCE(c.seq, 0) AS behind
-      FROM events e
-      LEFT JOIN replication_cursor c ON c.thread_id = e.thread_id AND c.origin_host = e.origin_host
-      WHERE e.origin_host IS NOT NULL AND e.origin_seq IS NOT NULL
-      GROUP BY e.thread_id, e.origin_host
-      HAVING behind > 0`)
+      SELECT o.thread_id AS threadId, o.origin_host AS originHost,
+             o.max_seq - COALESCE(c.seq, 0) AS behind
+      FROM origin_seq_max o
+      LEFT JOIN replication_cursor c ON c.thread_id = o.thread_id AND c.origin_host = o.origin_host
+      WHERE o.max_seq - COALESCE(c.seq, 0) > 0`)
       .all() as Array<{ threadId: string; originHost: string; behind: number }>);
   }
 
@@ -1408,13 +1494,10 @@ export class Store {
     return dot > 0 ? base.slice(0, dot) : base || undefined;
   }
 
-  /** Threads whose rows cannot be served authoritatively (a creation line that never imported). */
+  /** Threads whose rows cannot be served authoritatively (a creation line that never imported).
+   * `events_totals.creations` is maintained by the triggers, so this is a one-table count. */
   quarantinedCount(): number {
-    const row = this.db.prepare(`
-      SELECT COUNT(*) AS n FROM (
-        SELECT thread_id FROM events GROUP BY thread_id
-        HAVING SUM(CASE WHEN type IN ('order.created','order.replaced') THEN 1 ELSE 0 END) = 0
-      )`).get() as { n: number };
+    const row = this.db.prepare("SELECT COUNT(*) AS n FROM events_totals WHERE n > 0 AND creations = 0").get() as { n: number };
     return row.n;
   }
 
@@ -1432,7 +1515,7 @@ export class Store {
     /** Round 86: replication backlog per (Thread, origin), so a lagging replica is visible. */
     replicationLag: Array<{ threadId: string; originHost: string; behind: number }>;
   } {
-    const agg = this.db.prepare("SELECT COUNT(*) AS events, COALESCE(SUM(LENGTH(json)), 0) AS bytes, COUNT(DISTINCT thread_id) AS threads FROM events").get() as { events: number; bytes: number; threads: number };
+    const agg = this.db.prepare("SELECT COALESCE(SUM(n), 0) AS events, COALESCE(SUM(chars), 0) AS bytes, COUNT(*) AS threads FROM events_totals WHERE n > 0").get() as { events: number; bytes: number; threads: number };
     const lag = this.db.prepare(`SELECT COALESCE(SUM((SELECT COALESCE(MAX(seq), 0) FROM events e WHERE e.thread_id = j.thread_id) - j.export_seq), 0) AS n FROM journal_export j`).get() as { n: number };
     return {
       threads: agg.threads, events: agg.events, bytes: agg.bytes,
@@ -2329,6 +2412,11 @@ export class Store {
     // with the same id (a restored backup) would otherwise resume from a cursor past its own events
     // and never pull the rows before it.
     const delReplicationCursor = this.db.prepare("DELETE FROM replication_cursor WHERE thread_id = ?");
+    // Round 90 (#319 v7 A2/A3): the derived totals die with their Thread. The events triggers keep
+    // events_totals exact, but origin_seq_max has no DELETE trigger (a stale origin row would make
+    // a recreated Thread look ahead); wipe both here so a recreated Thread starts clean.
+    const delEventTotals = this.db.prepare("DELETE FROM events_totals WHERE thread_id = ?");
+    const delOriginSeqMax = this.db.prepare("DELETE FROM origin_seq_max WHERE thread_id = ?");
     // One transaction for the row deletes (#34); the files go afterwards, outside the transaction.
     this.db.exec("BEGIN");
     try {
@@ -2350,6 +2438,8 @@ export class Store {
         delEventAssignments.run(m.threadId);
         delJournalExport.run(m.threadId);
         delReplicationCursor.run(m.threadId);
+        delEventTotals.run(m.threadId);
+        delOriginSeqMax.run(m.threadId);
         this.imported.delete(m.threadId);
         // Never touch files outside this home's sessions/ directory, whatever the metadata says.
         const sessions = resolve(this.home, "sessions") + sep;
