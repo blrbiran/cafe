@@ -46,6 +46,9 @@ npm workspaces, TypeScript run directly by Node ≥ 22.18 (type stripping, no bu
 | `packages/daemon/src/order-facts.ts` | Round 83: the named journal-fact queries the daemon asks (`OrderFacts`), with a scan implementation and a projection-backed one that reads at recorded byte offsets. |
 | `packages/daemon/src/order-projection.ts` | Round 83: the pure fold from one journal event to the derived `order_facts` / `order_deliveries` rows. Shared by the live append path and `rebuildOrderProjection`. |
 | `packages/daemon/src/domain/order-core.ts` | Round 87: the one Order delivery state machine. `reduceOrder(state, input, ctx) -> {state, effects}` is shared by the live path and restart replay; inputs are events, timer expiries, commands and `resume`; effects are emit/close/dispatch/probe/leases/clear. Pure (protocol imports only, enforced by `architecture-boundaries`). |
+| `packages/daemon/src/net/addresses.ts` | Round 88: `joinCommandsFor`, `joinAddresses`, `lanAddress`, `hostWithPort`, `bareHost`, `advertisedAddress`, `assertDaemonAddress`. Pure rules; moved out of `daemon.ts`. |
+| `packages/daemon/src/artifacts.ts` | Round 88: attachment staging/commit, blob read, cross-Host pull, the pull-later queue with its bounded retry, staged cleanup and orphan GC. Injected: log, origin URL, stopping flag. |
+| `packages/daemon/src/mirrors.ts` | Round 88: v4-20 copies of another Host's open Order — hostSeen bookkeeping, set-aside marks, the derived `mirrorOf` judgement. Owner-state/forgotten/staleness are injected. |
 | `packages/daemon/src/store.ts` | SQLite: thread metadata, registry cache (upsert instead of delete+insert), `agent_events` (+ `identity`, `tokens`), `agent_sessions`, **`artifacts` (blob metadata; blob paths are derived)**, `kv`. **Round 85: `events` is the single read model** (named fact columns + indexes; `event-columns.ts` is the only mapping) and JSONL is an export after the commit. **Round 86: `events.origin_host`/`origin_seq` + `replication_cursor`** give every event a replication position; JSONL/import are the only code that reads a file. Thread contents are JSONL under `~/.cafe/sessions/<date>/` (ADR-0003) |
 | `packages/daemon/src/journal-import.ts` | Round 85/86: the only code that reads a `.jsonl`. Strict/tolerant line parsing with bounded pages (`readJournalFile`), `prefixHash`/`statSignature` for "is this file still ours", and `journalIoStats` — the deterministic counters the append-cost gate asserts on. |
 | `packages/daemon/src/events-migration.ts` | Round 84 P2: strict, resumable import of a Thread's JSONL into `events` (a bad/torn/duplicate line keeps it on `jsonl`, reported with line/byte, never silently truncated). `scripts/migrate-events.ts` is the operator entry. Round 85 made ordinary reads import lazily, so this is now only the operator warm-up path. |
@@ -253,6 +256,27 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 ## 5. Waiting on the user (start the next session here)
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
+
+### Round 88 — #319 v6 总纲（第一批：承诺的复杂度变成真的）
+
+- **Resume here.** 先看 [v6 总纲（含 §9 独立评审记录）](../superpowers/specs/2026-12-07-cafe-architecture-master-plan-v6-design.md)、[本轮执行记录](../superpowers/plans/2026-12-07-round-88-execution.md)。接手时现查 `git log --oneline -10`、`git status --short --branch` 与运行进程；不要按文档抄 HEAD 或部署状态。
+- **用户拍板（2026-12-07）。** 路线 B：先写 v6 总纲，按骨架重排阶段；**runtime 适配层合并在范围内**；spec 过独立 subagent 评审后再写 plan 并实现；每阶段一笔 commit；全部完成后 local merge 到 `main` 并 push 一次。遇到必须等人的事项记录在此。
+- **发现两处真实的"承诺未兑现"（不是优化）。** ①`nextOriginSeq` 的 `MAX(origin_seq)` 没重复 partial index 的谓词，SQLite 全 Thread 扫索引：append 10k 事件 0.81 ms、50k 事件 4.12 ms，随历史线性增长。补上谓词后 0.38 ms 且 10k/50k 相同。**Round 86 记录的"append 已平坦"是错的**——那次测量没覆盖这条路径。②`readOrderClose`/`readOrderEvents` 用 OR 跨 `order_id` 与 `previous_order_id`，planner 退回全 Thread 扫（10k 事件 3.13 ms）；拆成两个 `UNION ALL` 半查询后各走自己的索引（0.03 ms）。
+- **点读不再解码整条 Thread。** `thread()` 的 `openingBody`（#291）改为一条索引行（`openingOrderBody`）；`history()` 的候选行改为 200 行分页、命中即停（`readMatchingEvents`）；澄清补齐的成员判断改主键点查（`existingEventIds`）。
+- **两个按事件计费的热点。** meta 缓存淘汰改 1.25×/0.5× 迟滞（旧实现缓存一超限就每个事件排序全部 meta）；registry delta 只写 `upsert`/`remove` 里的行（旧实现每次重读并序列化全 registry）。
+- **无界内存两处。** Thread SSE 流用最后写入的 `seq` 去重（旧实现每个连接保留全部 event id）；跟进投影扫描只选无进度行或 `complete = 0`（旧实现每分钟从头扫全部 Thread）。
+- **列表聚合改增量。** `channelStats`/`channelOutcomes` 由全表 GROUP BY 改为每频道计数行，`putThread`/`deleteThreads` 维护；时间列在删除或换频道时用索引 MAX 重算，所以是精确值而不是"只增不减"的戳。20k Thread 实测 9.0 ms → **0.012 ms**。`channelStatsFromTable`/`channelOutcomesFromTable` 保留为一次性重建与测试 oracle。
+- **确定性门禁（替代计时断言）。** `tests/query-plans.test.ts` 用 `EXPLAIN QUERY PLAN` 断言 5 条热路径走索引；`tests/channel-stats.test.ts` 在七种变更序列下比对增量计数与全表答案；`scripts/perf-matrix.ts`（`npm run perf:matrix`）是固定负载矩阵，只报告不作门禁。
+- **P1 前三是搬移，不是减量。** `src/net/addresses.ts`、`src/artifacts.ts`、`src/mirrors.ts` 从 `daemon.ts` 原样搬出（−824 行），但新模块 +548 行，**净 −276**。评审指出 v6 初稿把搬移算成减量（写成 −1,030），已改为"只有删除/去重计入"，总量下修到 −1,180~−1,970。
+- **没做，以及为什么。** ①`src/health.ts` 与 `src/orders/shell.ts`：评审核实 `doctor()` 会改写 Host 记录、清理过期 refusal、可能持久化 `dropMarks`，shell 拥有 `Tracking` 计时器且只在 `stop()` 清理、由 `recover()` 重建——都不是机械搬移，搬运前要补"计时器不泄漏""记录清理时序"的断言。②P2 游标复制：单元测试证明不了"断线→写入→重连→集合相等"，要在 `sim-hosts.sh` 三 Host 跑；`ordered-replication-v1` 仍在 `UNIMPLEMENTED_FEATURES`。③P3–P5 依赖上述两项。
+- **验证。** 全量 **294 文件 / 1,826 通过 / 2 跳过**，零失败；`typecheck` 干净；Web check + build 通过。新增的 5 条查询计划断言与 3 条计数等价断言是本轮的回归门禁。
+- **账本（如实）。** 本批**不是减量批次**：产品行数净增约 +180（计数器 + 测试辅助），删了两个真冗余测试块（−169）并新增 247 行门禁。买的是"承诺的复杂度真的成立"，减量要等 P1.4/P1.5、P3、P5。
+- **必须等人 / 下一轮入口（按顺序）。** ①P1.4/P1.5 先用断言钉住 `doctor()` 的写副作用与 shell 的计时器所有权，再搬。②P2 在 `sim-hosts.sh` 三 Host 上做游标复制三链路（Root→子、子→Root、离线直连）× 明文/TLS，完成判据是 `(origin_host, origin_seq)` 集合相等**且跨过事件数 > 0**（`replicationLag()==0` 在空历史上也成立）。③P3 teams G1（机械）→ G2/G3（语义，证明不了就停在 G1）。④P4 routing 抽取是搬移，减量只来自删除重复 helper。⑤P5 runtime 队列：只合存储/ack/cancel/drain/stopBeat，调度策略、取消机制、idle gate、看门狗、`markDispatched` 时机留在调用方；先补 `serve` 多并发用例。
+- **Ledger recommendations（外部台账未读未改）:**
+  - #319 → keep open. 记录 v6 总纲、独立评审的 2 个 CRITICAL 与 6 处措辞修正、两处查询计划缺陷的实测读数、P1 前三块的净行数（−276，不是 −1,030）。仍无跨 Host 复测、无全仓减半、无生产 p99。
+  - #321 → keep open. 无新持久提交链证据。
+  - #323 → keep open. 启动仍按页导入；`recover()` 全量契约未在大库复测。
+  - #325、#327–#330 → 无新结案证据；P3–P5 未动。
 
 ### Round 87 — #319 Phase 3：OrderCore（一份状态转移，实时与重放共用）
 

@@ -111,7 +111,7 @@
 
 每段独立可发布可回滚，每段一笔 commit，每段全量测试绿。顺序按"风险低、收益确定"优先，**不按行数优先**。
 
-### P0 · 冻结基线与门禁
+### P0 · 冻结基线与门禁（Round 88 已实现）
 
 **交付**
 - `scripts/perf-matrix.ts`（新）：固定负载矩阵跑四段计时（提交 / 收件 / runtime / 订阅可见）。负载：单机与三 Host；Thread 1k / 10k / 100k 事件；冷热盘；`synchronous=NORMAL`。
@@ -126,6 +126,8 @@
 **明确不做**：不把计时写成 CI 断言（机器差异会造成假红）。
 
 ### P1 · daemon 机械抽取（不改语义）
+
+**Round 88 已实现**：`src/net/addresses.ts`、`src/artifacts.ts`、`src/mirrors.ts`（三块均为搬移，计 0）。`health.ts` 与 `orders/shell.ts` 按评审意见推迟，理由见 §9。
 
 从 `daemon.ts` 抽出，方法体基本原样，仅改可见性与传参：
 
@@ -190,6 +192,8 @@ P2.3：`stagePendingEvent` 已包 `BEGIN IMMEDIATE`（Round 86 已做，核实�
 **明确不做**：不合并各入口的授权检查；不合并退出码文案；不改 SSE 分帧（已共享）。
 
 ### P6 · 启动增量化 + 搜索/列表 + 测试体系
+
+**Round 88 已实现**：channel 增量计数（9.0→0.012 ms @ 20k Thread）、跟进投影扫描只选未完成 Thread、五个 O(history) 点读改为索引点查/分页、SSE 去重改 seq、删两个冗余测试块与陈旧配置项。
 
 1. 启动六趟扫描各自记住进度（`kv` 水位），稳态只付 `CREATE IF NOT EXISTS` 级成本。**但任何"跳过"必须有确定性计数证明，不能凭假设**。
 2. `channelStats` / `channelOutcomes` 全表 group-by 改增量计数（只在实测证明它是热点后做）。
