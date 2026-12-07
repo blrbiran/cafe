@@ -3,6 +3,8 @@ import { dirname, join, resolve, sep } from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { DEFAULT_CHANNEL, orderReplyView, threadParticipants, threadParticipantsFromEvents, type AgentRecord, type HostIdentity, type OrderAssignment, type OrderAssignmentReference, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { threadMeta, type SqliteDb } from "./store/core.ts";
+import { SearchIndex } from "./store/search.ts";
 import { orderCloseView } from "./event-preparation.ts";
 import { fileStatSignature, prefixHash, readJournalFile, type JournalPage } from "./journal-import.ts";
 
@@ -18,12 +20,6 @@ function assignmentsOf(env: ThreadEnvelope): Array<OrderAssignment | OrderAssign
     return env.event.assignments ?? [];
   }
   return [];
-}
-
-/** Decode a Thread's metadata; a Thread written before channels existed is a default-channel Thread. */
-function threadMeta(raw: string): ThreadMeta {
-  const meta = JSON.parse(raw) as ThreadMeta;
-  return meta.channel === undefined ? { ...meta, channel: DEFAULT_CHANNEL } : meta;
 }
 
 /**
@@ -579,7 +575,6 @@ export class Store {
     if (!journalCols.has("authority")) this.db.exec("ALTER TABLE thread_journal ADD COLUMN authority TEXT NOT NULL DEFAULT 'jsonl'");
     this.ensureEventColumns();
     this.rebuildEventTotalsIfNeeded();
-    this.upsertIndexRows = this.prepareIndexRows();
   }
 
   /**
@@ -1644,114 +1639,41 @@ export class Store {
   }
 
   // ---------------------------------------------------------------------------
-  // Search index (#34)
+  // Search index (#34) — owned by store/search.ts (Round 90 #319 v7 D1). These delegate so the
+  // Store's public surface and every caller stay unchanged.
   // ---------------------------------------------------------------------------
 
-  /** The searchable text of an event: the question, a Barista reply, or a result report; undefined otherwise. */
-  private static searchable(env: ThreadEnvelope, who: (agentId: string) => string): { who: string; text: string } | undefined {
-    const ev = env.event;
-    if (ev.type === "order.created" || ev.type === "order.replaced") return { who: ev.order.from.address, text: ev.order.body };
-    if (ev.type === "order.reported") return { who: who(ev.agentId), text: ev.text };
-    const reply = orderReplyView(ev);
-    return reply ? { who: who(reply.agentId), text: reply.text } : undefined;
+  private get searchDb(): SearchIndex {
+    return (this.searchIndexInstance ??= new SearchIndex(this.db));
   }
+  private searchIndexInstance?: SearchIndex;
 
-  /**
-   * Index one event for `cafe search`. `who` resolves an agent id to its display address. Text shorter
-   * than the trigram minimum still goes in (trigram ignores it) — `search()` scans for short queries.
-   */
   indexEvent(env: ThreadEnvelope, who: (agentId: string) => string): void {
-    // Only events with searchable text belong in the index (#67). Heartbeats, acks and closes made
-    // up most of the write volume and produced nothing `cafe search` could ever match.
-    const hit = Store.searchable(env, who);
-    if (!hit?.text) return;
-    if (this.upsertIndexRows) {
-      this.upsertIndexRows(env, hit);
-      return;
-    }
-    if (this.db.prepare("SELECT 1 FROM search_indexed WHERE event_id = ?").get(env.eventId)) return;
-    this.db.prepare("INSERT OR IGNORE INTO search_indexed(event_id, thread_id) VALUES (?, ?)").run(env.eventId, env.threadId);
-    this.db.prepare("INSERT INTO search_index(event_id, thread_id, order_id, who, at, text) VALUES (?, ?, ?, ?, ?, ?)").run(env.eventId, env.threadId, env.orderId, hit.who, env.at, hit.text);
+    this.searchDb.indexEvent(env, who);
   }
 
-  /** Pre-compiled index statements; `indexEvent` runs on the event hot path. */
-  private upsertIndexRows?: ReturnType<Store["prepareIndexRows"]>;
-
-  private prepareIndexRows() {
-    const seen = this.db.prepare("SELECT 1 FROM search_indexed WHERE event_id = ?");
-    const mark = this.db.prepare("INSERT OR IGNORE INTO search_indexed(event_id, thread_id) VALUES (?, ?)");
-    const insert = this.db.prepare("INSERT INTO search_index(event_id, thread_id, order_id, who, at, text) VALUES (?, ?, ?, ?, ?, ?)");
-    return (env: ThreadEnvelope, hit: { who: string; text: string }) => {
-      if (seen.get(env.eventId)) return;
-      mark.run(env.eventId, env.threadId);
-      insert.run(env.eventId, env.threadId, env.orderId, hit.who, env.at, hit.text);
-    };
-  }
-
-  /** Whether the FTS index has an entry for this event (a Thread migrated before indexing). */
   isIndexed(eventId: string): boolean {
-    return !!this.db.prepare("SELECT 1 FROM search_indexed WHERE event_id = ?").get(eventId);
+    return this.searchDb.isIndexed(eventId);
   }
 
-  /** Number of indexed events, for diagnostics. */
   countIndexed(): number {
-    return (this.db.prepare("SELECT COUNT(*) AS n FROM search_indexed").get() as { n: number }).n;
+    return this.searchDb.countIndexed();
   }
 
-  /** Drop all index rows for a Thread (prune). */
   unindexThread(threadId: string): void {
-    this.db.prepare("DELETE FROM search_index WHERE thread_id = ?").run(threadId);
-    this.db.prepare("DELETE FROM search_indexed WHERE thread_id = ?").run(threadId);
+    this.searchDb.unindexThread(threadId);
   }
 
-  /** Threads requiring search-index work, including the one-time report upgrade scan, oldest first. */
   threadsNeedingIndex(limit: number): ThreadMeta[] {
-    // Round 84 (S6): the one-time scan is keyed only by the backfill marker. The previous query also
-    // asked "does this thread have any search_indexed row", which re-selected every thread whose
-    // events were all non-searchable (heartbeat/ack-only) on every start. Live appends still index
-    // themselves, so the marker is enough and startup no longer rescans history.
-    const rows = this.db
-      .prepare(
-        "SELECT meta FROM threads WHERE thread_id NOT IN (SELECT thread_id FROM search_backfilled_threads) ORDER BY created_at ASC LIMIT ?",
-      )
-      .all(limit) as { meta: string }[];
-    return rows.map((r) => threadMeta(r.meta));
+    return this.searchDb.threadsNeedingIndex(limit);
   }
 
-  /** Mark a Thread scanned for report events during the bounded search-index upgrade. */
   markSearchBackfilled(threadId: string): void {
-    this.db.prepare("INSERT OR IGNORE INTO search_backfilled_threads(thread_id) VALUES (?)").run(threadId);
+    this.searchDb.markSearchBackfilled(threadId);
   }
 
-  /**
-   * Substring search over the FTS trigram index. Returns raw hits in recency order (newest first),
-   * capped at `limit` Threads. A query shorter than 3 characters (the trigram minimum) yields `short: true`.
-   */
   searchIndex(q: string, limit: number, channel?: string): { hits: { eventId: string; threadId: string; orderId: string; who: string; at: number; text: string }[]; short: boolean } {
-    if (q.length < 3) return { hits: [], short: true };
-    // FTS5 string literals: wrap in double quotes, doubling any embedded quote; the trigram tokenizer
-    // then treats the whole thing as a case-insensitive substring.
-    const phrase = `"${q.replace(/"/g, '""')}"`;
-    let rows: { event_id: string; thread_id: string; order_id: string; who: string; at: string; text: string }[];
-    try {
-      // The channel predicate is applied BEFORE the limit so a channel with matches is never
-      // starved by hits from other channels (v4-11 review).
-      rows = (
-        channel
-          ? this.db
-              .prepare(
-                "SELECT si.event_id, si.thread_id, si.order_id, si.who, si.at, si.text FROM search_index si JOIN threads t ON t.thread_id = si.thread_id WHERE si.search_index MATCH ? AND t.channel = ? ORDER BY si.at DESC LIMIT ?",
-              )
-              .all(phrase, channel, Math.max(1, limit) * 20)
-          : this.db
-              .prepare("SELECT event_id, thread_id, order_id, who, at, text FROM search_index WHERE search_index MATCH ? ORDER BY at DESC LIMIT ?")
-              .all(phrase, Math.max(1, limit) * 20)
-      ) as typeof rows;
-    } catch {
-      // A query the tokenizer rejects (unbalanced quote, symbol-only): no hits rather than an error.
-      return { hits: [], short: false };
-    }
-    return { hits: rows.map((r) => ({ eventId: r.event_id, threadId: r.thread_id, orderId: r.order_id, who: r.who, at: Number(r.at), text: r.text })), short: false };
+    return this.searchDb.searchIndex(q, limit, channel);
   }
 
   /**
