@@ -24,3 +24,30 @@ it("detects direct, re-exported, and literal dynamic runtime dependencies", () =
     import { apply } from "./settlement.ts";`;
   expect(specifiers(source).filter((name) => !allowed(name))).toEqual(["../store.ts", "../daemon.ts", "node:fs"]);
 });
+
+/**
+ * Round 91 (#319 v8 C): a store domain module may depend on the database primitives and on sibling
+ * domains, never on the composition root that owns them (`store.ts`), the daemon, or the server.
+ *
+ * This is the boundary that makes the split worth doing: without it, `store/inbox.ts` could import
+ * `Store` "just for the type", the two would form a cycle, and the next domain slice would copy the
+ * mistake. It is a source-level check, not a proof — the same limit the domain rule already states.
+ */
+const storeDir = join(import.meta.dirname, "../packages/daemon/src/store");
+const storeAllowed = (name: string) =>
+  name === "@cafe/protocol" ||
+  /^\.\/[\w-]+\.ts$/.test(name) ||          // a sibling domain
+  name === "node:util" || name === "node:fs" || name === "node:sqlite"; // side-effect-free standard modules
+
+it("keeps store domains independent of the composition root and the daemon", () => {
+  const files = readdirSync(storeDir).filter((name) => name.endsWith(".ts"));
+  expect(files.length).toBeGreaterThan(0);
+  for (const file of files) {
+    const source = readFileSync(join(storeDir, file), "utf8");
+    const offenders = specifiers(source).filter((name) => !storeAllowed(name));
+    expect(offenders, file).toEqual([]);
+    // Re-exporting a forbidden module is the same dependency as importing it.
+    expect(source, file).not.toMatch(/from\s+["']\.\.\/store\.ts["']/);
+    expect(source, file).not.toMatch(/from\s+["']\.\.\/daemon\.ts["']/);
+  }
+});
