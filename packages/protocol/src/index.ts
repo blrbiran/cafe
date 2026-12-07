@@ -996,6 +996,13 @@ export const ThreadEnvelope = z.object({
   host: z.string(),
   /** Immutable authenticated source Host ID; absent only on legacy/unverified entries. */
   eventHostId: z.string().min(1).optional(),
+  /**
+   * Round 86 (#319 Phase 2): the emitter's replication position for this Thread. Assigned once, on
+   * the Host that created the event, and carried unchanged by every relay: a receiver applies it at
+   * that position, so two Hosts cannot number one Thread independently. Absent on legacy rows.
+   */
+  originHost: z.string().min(1).optional(),
+  originSeq: z.number().int().positive().optional(),
   /** Authenticated caller principal; legacy entries may omit it. */
   actor: EventActor.optional(),
   at: z.number(),
@@ -1541,6 +1548,13 @@ export const Methods = {
   hintsUpdate: "hints/update",
   /** Daemon→Root after reconnecting: events of Threads that went direct while the Root was offline. */
   threadBackfill: "thread/backfill",
+  /**
+   * Round 86 (#319 Phase 2): pull one Thread's events from one origin past a sequence position.
+   * Replaces guessing a time window after a disconnect: the receiver names the position it has
+   * applied, and the sender returns exactly what follows. Capability-gated by `ordered-replication-v1`
+   * so a mixed network keeps the old path instead of failing.
+   */
+  threadEventsSince: "thread/events-since",
   rootMoved: "root/moved",
   daemonsChanged: "daemons/changed",
   /** v4-11: a daemon publishes a full team roster (revision-guarded) to the Root / children. */

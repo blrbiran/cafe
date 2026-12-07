@@ -206,10 +206,19 @@ describe("canonical Order assignments", () => {
     let attempt!: { file: string; env: ThreadEnvelope; before: Buffer; suffix: string };
     const spy = vi.spyOn(app.store, "appendEvent").mockImplementation((file, env) => {
       if (env.event.type !== "order.assigned") return append(file, env);
+      // Round 86: `appendEvent` stamps the replication position onto the envelope it is given, so the
+      // exact bytes a real append writes are only knowable *after* the call. Run it, then treat the
+      // written line as the suffix and everything before it as `before`.
+      const pre = readFileSync(file);
+      if (mode === "complete") {
+        append(file, env);
+        const post = readFileSync(file);
+        attempt = { file, env, before: Buffer.from(post.subarray(0, pre.length)), suffix: post.subarray(pre.length).toString() };
+        throw new Error("assignment append fault");
+      }
       const line = JSON.stringify(env);
-      attempt = { file, env, before: readFileSync(file), suffix: mode === "complete" ? `${line}\n` : mode === "torn" ? line.slice(0, -3) : mode === "no-newline" ? line : "" };
-      if (mode === "complete") append(file, env);
-      else if (attempt.suffix) appendFileSync(file, attempt.suffix);
+      attempt = { file, env, before: pre, suffix: mode === "torn" ? line.slice(0, -3) : mode === "no-newline" ? line : "" };
+      if (attempt.suffix) appendFileSync(file, attempt.suffix);
       throw new Error("assignment append fault");
     });
     try {

@@ -449,7 +449,10 @@ export class Store {
     const eventCols = new Set((this.db.prepare("PRAGMA table_info(events)").all() as { name: string }[]).map((c) => c.name));
     if (!eventCols.has("origin_host")) this.db.exec("ALTER TABLE events ADD COLUMN origin_host TEXT");
     if (!eventCols.has("origin_seq")) this.db.exec("ALTER TABLE events ADD COLUMN origin_seq INTEGER");
-    this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS events_origin_seq ON events(origin_host, origin_seq) WHERE origin_host IS NOT NULL AND origin_seq IS NOT NULL");
+    // Round 86: a position is per (Thread, origin). The Thread must be in the key — without it, the
+    // first event of every Thread an origin writes would all claim position 1.
+    this.db.exec("DROP INDEX IF EXISTS events_origin_seq");
+    this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS events_thread_origin_seq ON events(thread_id, origin_host, origin_seq) WHERE origin_host IS NOT NULL AND origin_seq IS NOT NULL");
     // v2: identity (`name@host`, survives restarts) and the Order's keywords, for routing hints.
     const cols = new Set((this.db.prepare("PRAGMA table_info(agent_events)").all() as { name: string }[]).map((c) => c.name));
     if (!cols.has("identity")) this.db.exec("ALTER TABLE agent_events ADD COLUMN identity TEXT");
@@ -940,15 +943,26 @@ export class Store {
    * Append one event: the SQLite transaction is the commit point, and the JSONL line is an export
    * written afterwards (Round 85).
    *
+   * `originHost`/`originSeq` belong to the **emitter** (Round 86). When the envelope already carries
+   * a pair, the append keeps it: that is a relayed event, and renaming it to the receiver's own
+   * counter would let two Hosts number one Thread independently — the unique position index then
+   * rejects the second writer. When it does not, this Store assigns the next position under
+   * `originHost` (the emitting Host's id) and **stamps it onto `env`**, so every later relay and every
+   * exported line carries the same pair. The caller's object is mutated on purpose: the fan-out
+   * publishes this exact envelope.
+   *
    * Returns the bytes exported (0 when the export did not complete), purely as a health counter —
    * nothing may branch on it. A failure to export never fails the append and never loses the event:
    * `exportEvents` resumes from `export_seq`.
    */
-  appendEvent(file: string, env: ThreadEnvelope): number {
+  appendEvent(file: string, env: ThreadEnvelope, originHost?: string): number {
     const threadId = this.requireThreadId(file);
     this.ensureImported(file, threadId);
-    const json = JSON.stringify(env);
     const assignments = assignmentsOf(env);
+    const origin = env.originHost ?? originHost ?? env.eventHostId ?? env.host;
+    // A relayed event keeps the pair it was given; only an event we originate gets a new one.
+    const reuseSeq = env.originSeq;
+    const json = JSON.stringify(env);
     this.db.exec("BEGIN IMMEDIATE");
     let duplicate = false;
     try {
@@ -967,13 +981,15 @@ export class Store {
         duplicate = true;
       } else {
         const seq = this.lastSeq(threadId) + 1;
-        // Round 86: our own rows get our own replication position, allocated in this transaction.
-        // A row that came from another Host arrives with its origin already set (see `importPage`
-        // and `ingestReplicated`), so a relay never renames the source.
-        const originHost = env.eventHostId ?? env.host;
-        const originSeq = this.nextOriginSeq(threadId, originHost);
+        // Round 86: a relayed event arrives with its pair and keeps it; one we originate gets the
+        // next position under the emitting Host. Either way the envelope is stamped, so the fan-out
+        // and the exported JSONL carry the position a replica will apply it at.
+        const originSeq = reuseSeq ?? this.nextOriginSeq(threadId, origin);
+        env.originHost = origin;
+        env.originSeq = originSeq;
+        const storedJson = JSON.stringify(env);
         this.db.prepare(`INSERT INTO events(event_id, thread_id, order_id, seq, at, host, event_host_id, json, origin_host, origin_seq, ${EVENT_COLUMN_NAMES.join(", ")}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${EVENT_COLUMN_NAMES.map(() => "?").join(", ")})`)
-          .run(env.eventId, threadId, env.orderId, seq, env.at, env.host, env.eventHostId ?? null, json, originHost, originSeq, ...eventColumnValues(eventColumns(env)));
+          .run(env.eventId, threadId, env.orderId, seq, env.at, env.host, env.eventHostId ?? null, storedJson, origin, originSeq, ...eventColumnValues(eventColumns(env)));
         for (const assignment of assignments) {
           // Two lines may legitimately claim one id with different payloads; the journal has always
           // allowed it and `getOrderAssignment` is the place that calls it ambiguous. Only a claim
@@ -1219,6 +1235,21 @@ export class Store {
       const addAssignment = this.db.prepare("INSERT OR IGNORE INTO event_assignments(event_id, thread_id, assignment_id, order_id, body_hash) VALUES (?, ?, ?, ?, ?)");
       let next = this.lastSeq(threadId);
       let fileLastSeq = 0;
+      // Round 86: allocate positions from an in-page counter instead of one `MAX(origin_seq)` scan
+      // per row. The old shape made a first import quadratic in the Thread's length (4k rows took
+      // ~2 s, 12k took ~18 s); the counter starts from one query per origin per page.
+      const originCounters = new Map<string, number>();
+      const nextSeqFor = (origin: string): number => {
+        let n = originCounters.get(origin);
+        if (n === undefined) n = pageOriginMax(origin);
+        n += 1;
+        originCounters.set(origin, n);
+        return n;
+      };
+      const pageOriginMax = (origin: string): number => {
+        const row = this.db.prepare("SELECT COALESCE(MAX(origin_seq), 0) AS n FROM events WHERE thread_id = ? AND origin_host = ?").get(threadId, origin) as { n: number };
+        return row.n;
+      };
       for (const env of page.events) {
         const known = seqOf.get(env.eventId) as { seq: number; thread_id: string } | undefined;
         if (known && known.thread_id !== threadId) {
@@ -1230,12 +1261,12 @@ export class Store {
           continue;
         }
         const seq = known?.seq ?? ++next;
-        // Round 86: the importing Host is not the origin. A row keeps the pair its emitting Host
-        // would have given it; for a legacy line with no pair the stable stand-in is the Thread's
-        // local seq, which is unique per (origin, seq) by this loop's own construction.
-        const originHost = env.eventHostId ?? env.host;
-        const originSeq = known ? this.originSeqIn(threadId, env.eventId) : null;
-        upsert.run(env.eventId, threadId, env.orderId, seq, env.at, env.host, env.eventHostId ?? null, JSON.stringify(env), originHost, originSeq ?? this.nextOriginSeq(threadId, originHost), ...eventColumnValues(eventColumns(env)));
+        // Round 86: the importing Host is not the origin. A line that already carries a pair (a
+        // relayed event, or a JSONL exported after this round) keeps it; a legacy line gets the
+        // emitting Host's next position, so history imported here stays one origin's stream.
+        const originHost = env.originHost ?? env.eventHostId ?? env.host;
+        const originSeq = env.originSeq ?? nextSeqFor(originHost);
+        upsert.run(env.eventId, threadId, env.orderId, seq, env.at, env.host, env.eventHostId ?? null, JSON.stringify(env), originHost, originSeq, ...eventColumnValues(eventColumns(env)));
         // The child table is derived from the row that just won, so it is rewritten rather than
         // ignored: a changed payload may claim a different assignment set.
         clearAssignments.run(env.eventId);

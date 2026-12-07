@@ -6,7 +6,7 @@ export const DEFAULT_PORT = 4777;
  * Feature flags a Daemon advertises (v4-11 §7 named the idea; v4-12 adds the wire fields and the
  * mixed-release behaviour). An old peer omits the list; absent means none.
  */
-export const FEATURES = ["teams", "channels", "escalate", "collect", "digests", "team-sessions", "team-child-view", "human-clarifications", "host-auth-v1", "caller-auth-v1", "team-roster-ack-v1", "assignment-relay-v1", "assignment-receipt-v1"] as const;
+export const FEATURES = ["teams", "channels", "escalate", "collect", "digests", "team-sessions", "team-child-view", "human-clarifications", "host-auth-v1", "caller-auth-v1", "team-roster-ack-v1", "assignment-relay-v1", "assignment-receipt-v1", "ordered-replication-v1"] as const;
 export type Feature = (typeof FEATURES)[number];
 /** Reserved for fixture-gated Host relay verification; these are not production promises. */
 export const RESERVED_ASSIGNMENT_FEATURES = ["assignment-relay-v1", "assignment-receipt-v1"] as const;

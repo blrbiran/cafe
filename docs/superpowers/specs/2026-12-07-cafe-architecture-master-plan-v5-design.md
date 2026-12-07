@@ -48,6 +48,8 @@ appendEvent 中位延迟，单 Thread，500 字节事件
 
 **选定 B。** A 会让一个已有的产品承诺退化，代价大于收益；B 能删掉的是本轮真正的债（时间窗猜测、时钟偏移、重复 id 扫描），而保留的那一处（跨 origin 因果）在 B 下是精确的授权判定，不是模糊推断。
 
+**评审补充（2026-12-07）**：A 的说法过宽。ADR-0004 只要求 **Root** 离线，发起方 Host 仍在线；而"owner"就是发起方，所以 owner 定序在直连场景里通常可行，真正被破坏的是**owner 自己中途下线**这一窄情形。评审还提出一个初稿漏掉的第三选项：**Root 在线时用 hub 定序，Root 离线时用 per-origin 游标**——ADR-0001 本来就让在线时所有 Order 过 Root，Root 是免费的全局定序器。这个混合方案值得在 P2.2 实施前重新评估；它能让 Phase 3 在常规路径上拿到单一全局序。本轮不实现，记录在此。
+
 **因此对 v4 的一处修正。** v4 §4.1 说 Phase 2 落地后 `pending_events` 退役。按 B 的结论，退役的是它的**排序推断部分**（`replayAssignmentEvents` 里"共享 id 就重放"的扫描），保留的是"证据未到先放着"的持久行；后者的触发条件从"我猜它缺什么"变成"游标显示它的前驱还没到"。spec 不再声称整表删除。这是本轮第一处对前稿的自我修正。
 
 ## 3. Phase 2 切片
@@ -79,7 +81,8 @@ ensureImported(file):
 ```sql
 ALTER TABLE events ADD COLUMN origin_host TEXT;   -- 发送 Host 的 hostId（不是显示名）
 ALTER TABLE events ADD COLUMN origin_seq  INTEGER;
-CREATE UNIQUE INDEX events_origin_seq ON events(origin_host, origin_seq)
+-- 位置是每 Thread 每 origin。索引必须带 thread_id：否则每个 Thread 的首事件都自称位置 1。
+CREATE UNIQUE INDEX events_thread_origin_seq ON events(thread_id, origin_host, origin_seq)
   WHERE origin_host IS NOT NULL AND origin_seq IS NOT NULL;
 
 -- 每个 Host 对每个 (thread, origin) 拉到了哪里。
@@ -92,11 +95,11 @@ CREATE TABLE replication_cursor (
 );
 ```
 
-- `origin_host`/`origin_seq` 由**产生**事件的 Host 分配（`appendEvent` 在同一事务里给自己加一）；转发不重新分配。
-- 老事件没有这两列：导入时按 Thread 内 seq 顺序补号，`origin_host` 取 `event_host_id ?? host`。迁移是一次性的，走已有的 `ensureEventColumns` 通道。
-- 唯一键 `(origin_host, origin_seq)` 让重复投递变成 `INSERT OR IGNORE` 而不是"读回一段找 id"。
+- `origin_host`/`origin_seq` 由**产生**事件的 Host 分配（`appendEvent` 在同一事务里给自己加一），并**写回 envelope**，随 fan-out 与导出传播；转发不重新分配，已带 pair 的事件保留原值。协议 `ThreadEnvelope` 增加两个可选字段——不让接收方重新编号是这条设计的全部意义。
+- 老事件没有这两列：导入时按行补号，`origin_host` 取 `origin_host ?? event_host_id ?? host`。迁移走 `initialize()` 的显式 `ALTER TABLE`（不是 `ensureEventColumns`，后者只管 `EVENT_COLUMN_NAMES`）。
+- 唯一键用于**拒绝**同一位置的两个不同事件（抛错），**不是** `INSERT OR IGNORE`。重复投递的去重仍然是 `event_id` 主键，本来就有；用位置键 IGNORE 会静默丢掉一个不同的事件。
 
-**门禁。** 同一条事件投递三次，events 行数不变；两个 Host 并发分配 origin_seq 不冲突（不同 origin_host）；迁移后的老 Thread 每个 origin 的 origin_seq 从 1 连续。
+**门禁。** 同一事件投递三次，events 行数不变；两个 Host 并发分配不冲突；迁移后的老 Thread 每个 origin 的 origin_seq 从 1 连续；**两个不同 Thread 各在位置 1 不冲突**（评审抓到的索引缺陷，已有回归测试）。
 
 ### P2.2 拉取替代时间窗补齐
 
@@ -105,6 +108,14 @@ CREATE TABLE replication_cursor (
 新增：`Methods.threadEventsSince(threadId, originHost, seq, limit)` —— 返回 `origin_seq > seq` 的行（按 origin_seq 升序，有界）。
 - 发送方：拉取请求到达时，从自己的 `events` 读；不做权限推导（是否可见由既有授权检查决定，不变）。
 - 接收方：`pullThread(threadId, originHost)` 循环拉到空为止，每页应用后推进游标。断线、丢 ACK、重启都塌缩成"游标没前进就再拉"。
+
+**评审补充的三个缺口（必须写进实现，否则会静默漏事件）**：
+
+1. **新 origin 发现。** `originsOf(threadId)` 读的是**接收方自己**的 events；一个从未见过 origin C 的 Host 不会有 C 的行，也就永远不拉 C。所以发送方要先告知：`threadEventsSince` 的响应带 `{ events, done, origins: {host, maxSeq}[] }`，接收方据此对新 origin 从 0 拉。或者 Root 在 Thread 快照里带 origins。
+2. **在线实时触发。** 现在的两处 `threadBackfill({events:[report]})`（daemon.ts:1622、7694）是**在线即时推送**，不是补齐。删掉 `threadBackfill` 时，这两条必须改走正常的 `threadEvent` 通知（`publishRecordedEvent` 已经会发给 uplink），否则报告会等到下一次重连。
+3. **child→Root 方向。** 拉取模型里 Root 是接收方，但它不知道子 Host 手里有哪些 Thread（脏集合 `kv["backfill"]` 在子 Host 上）。必须由子 Host 在重连时先发一个"我有这些 Thread 的新事件"的摘要，Root 再按 origin 拉。
+
+**`origin_seq IS NULL` 的存量行**：`readOriginEventsSince` 只返回有位置的行。P2.1 的导入路径会给每行补位置，所以第一次读（`importThread`）之后就没有 NULL 行；但迁移必须在接线上线前确认一遍（`SELECT COUNT(*) WHERE origin_seq IS NULL` 为 0）。
 
 **为什么这比时间窗正确。** 今天 `flushBackfill` 用"断线开始时间 − 10 分钟时钟偏移"去猜该补哪些事件；时钟偏了、或某条事件 `at` 落后于它的写入时刻，就会漏。游标是精确位置，不漏不重，也不需要偏斜常数。
 
@@ -115,6 +126,10 @@ CREATE TABLE replication_cursor (
 `replayAssignmentEvents` 里"`pendingDependentThreads` 按 id 扫所有暂存行"这一段删除，改为：一条暂存行记 `missing: { origin_host, origin_seq }`；某 origin 的游标推进到它之后，再试一次授权检查。
 
 保留 `missingAssignmentEvidence` 本身（它是授权：证明这条事件确实属于某个真实 assignment），只是不再兼任排序。
+
+**评审修正：这不是删除条件。** 来自 origin R 的事件仍可能早于 origin O 的 assignment 到达——两者是独立 origin，换个键不改变这一点。表能真正消失的最小条件是：**每个事件声明它因果依赖的 origin pair，且每个 origin 的游标不越过依赖未应用的事件**。在做到这一点之前，**如实承认 `pending_events` 是永久结构**，撤回"Phase 2 退役它"的说法。
+
+**评审补充：`stagePendingEvent` 不是事务。** 它现在是 `SELECT` → `COUNT` → `INSERT` 三步无 `BEGIN`，有 check-then-insert 的 TOCTOU。P2.3 必须先把它包进 `BEGIN IMMEDIATE`，或者明确写下"单进程串行"这个前提。现在两者都没有。
 
 **门禁。** 现有三处乱序场景（`tls-bootstrap` 的 CA 补齐、`host-assignment-relay` 的 routed-before-created、`followup-recovery` 的 reply-before-delivered）改为正向用例：游标补齐后事件按 origin 序应用，且同一事件不会应用两次。
 
@@ -155,10 +170,12 @@ CREATE TABLE replication_cursor (
 
 | 场景 | 固定负载 | 今天 | 门禁 |
 | --- | --- | --- | --- |
-| 单 Thread append | 10k 事件 / 500 B | 0.54 → 3.72 ms（1k→9k） | 比值 < 1.5 |
+| 单 Thread append | 10k 事件 / 500 B | 0.54 → 3.72 ms（1k→9k） | **确定性计数**：稳态 append 使 `journalIoStats.bytesRead` 与 `prefixHashCalls` 都为 0（比值只作报告） |
 | 精确 Order 读 | 100k 事件 | 常数（R83 已验证） | 保持 |
 | 跨 Host 补齐 | 断线 1 小时后重连 | 时间窗猜测 | 游标精确，事件集合相等 |
 | 列表 | 2 万 Thread | 0.31 ms | 保持 |
+
+**门禁口径（评审修正）**：不用原始 `readSync` 调用数——`exportEvents` 恒有一次 1 字节的分隔符探针，那是 O(1) 的合法操作。计数只统计**导入器与前缀哈希**读的字节和哈希调用。
 
 **不宣称**：全系统 100×、模型时间、跨 Host RTT、冷盘首读。这些是外部项，写进验收只会制造假承诺。
 
@@ -185,3 +202,25 @@ CREATE TABLE replication_cursor (
 - 不做 owner 定序（见 §2 的取舍）。
 - 不做 Phase 3–5 的实现。
 - 不碰生产 `~/.cafe`；不承诺全仓减半。
+
+## 8. 独立评审记录（2026-12-07）
+
+评审者：独立子代理（ecc:architect），「陌生构建者」视角，逐条对码核实。结论：方向成立，但初稿有 4 处 CRITICAL 承重错误。以下逐条记录处理。
+
+| 评审发现 | 严重度 | 处理 |
+| --- | --- | --- |
+| 初稿说 append 每次付**两次**全文件哈希；实测 `ensureImported` 在签名一致时早返回，稳态只有 `exportEvents` 一次 | CRITICAL | 已改：§0/§3 P2.0 的机制改为「export 侧一次」，并给出实测斜率（0.54→3.72 ms）。修复后实测 0.29→0.28 ms（平坦）。 |
+| 初稿的 `UNIQUE(origin_host, origin_seq)` 缺 `thread_id`：每个 Thread 的序号都从 1 开始，第二个 Thread 必然冲突 | CRITICAL | 已改：`UNIQUE(thread_id, origin_host, origin_seq)`。实现时确实踩中（`direct-links` 红了），补了跨 Thread 回归测试。 |
+| 中继路径会**重新分配** origin_seq：pair 没有随 envelope 传播，接收方按本地重新编号，同一事件在不同 Host 上位置不同 | CRITICAL | 已改：`appendEvent` 把分配到的 pair **写回 envelope** 并随 fan-out/导出传播；已带 pair 的事件保留原值。协议 `ThreadEnvelope` 增加两个可选字段。 |
+| 游标设计有三个未写缺口：新 origin 发现、在线实时触发、child→Root 方向 | CRITICAL | 已改：§3 P2.2 明确了三者；并承认 P2.2 未实施（本轮只落地 P2.0/P2.1）。 |
+| 明文网络 origin 退回可变 `host` slug 而非 `hostId` | IMPORTANT | 已知问题，列为 P2.2 前置；实现上先按 envelope 的 `eventHostId ?? host`，与 ADR-0003 的既有身份观一致。 |
+| 「唯一键让重复投递变成 `INSERT OR IGNORE`」是错的：按 `event_id` 去重本来就有；用位置键 IGNORE 会丢不同事件 | IMPORTANT | 已改：去重语义仍是 `event_id`；位置冲突抛错而不是忽略。 |
+| `pending_events` 用游标触发只是换了键，不是退役条件 | IMPORTANT | 已改：§3 P2.3 明确「最小删除条件是事件声明因果依赖且每个 origin 严格按序号应用」，否则如实写「保留为永久」。 |
+| Phase 3 并不依赖 Phase 2：本地 `seq` 已经确定有序 | IMPORTANT | **采纳评审建议，但保留用户拍板的顺序**（见 §1）。评审的 Phase 2a/3/2b 拆分记在 §9.1，供用户下一轮决定是否倒序。 |
+| perf 门禁同时写了「计时比值」和「确定性计数」；`readSync === 0` 不可能（1 字节分隔探针） | IMPORTANT | 已改：门禁是确定性计数（`journalIoStats` 的字节/哈希调用 = 0），比值只作报告。 |
+| witness 是**两态**（unwritten/appended），不是三态；方法数约 348 不是 343 | MINOR | 已在实现前修正计数口径。 |
+| `pending_events` 的读写在**非事务**中（check-then-insert TOCTOU） | IMPORTANT | 记为 P2.3 的必改项。 |
+
+### 8.1 评审建议的另一种顺序（本轮未采纳，留给下一轮）
+
+评审提出把 Phase 2 拆成 2a（P2.0+P2.1 schema）→ Phase 3（本地 reducer）→ 2b（游标复制），理由是 `reduce` 只依赖本地 `seq`，而复制是正交的跨 Host 属性。这个论证成立；本轮仍按用户拍板的 A→B 执行，因为 P2.0/P2.1 已是低风险基础，而 Phase 3 的工作量远大于本轮剩余预算。下一轮若想更早拿到减量，应先切 Phase 3。

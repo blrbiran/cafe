@@ -169,8 +169,24 @@ export function capture(scenario: Scenario): Record<string, unknown> {
  * JSON cannot hold `undefined`, and a dropped key is indistinguishable from a "not found" answer.
  * Marking it explicitly keeps the comparison honest about the key set.
  */
+/**
+ * Round 86: `originHost`/`originSeq` are replication metadata, not part of what a reader asked
+ * for. They were added after the fixture was captured, so comparing them would turn this control
+ * arm into a record of a transport field rather than of read semantics. Strip them from every
+ * envelope the capture compares; the keys of the answer are otherwise untouched, so a genuine
+ * change in any read still fails the table.
+ */
+function stripReplicationPosition(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stripReplicationPosition);
+  if (!value || typeof value !== "object") return value;
+  const { originHost: _h, originSeq: _s, ...rest } = value as Record<string, unknown>;
+  // Answers are nested (`{ events: [...] }`, an event carrying an envelope, …), so recurse into
+  // the remaining properties too.
+  return Object.fromEntries(Object.entries(rest).map(([k, v]) => [k, stripReplicationPosition(v)]));
+}
+
 export function normalize(answers: Record<string, unknown>): Record<string, unknown> {
-  return Object.fromEntries(Object.entries(answers).map(([k, v]) => [k, v === undefined ? { $undefined: true } : v]));
+  return Object.fromEntries(Object.entries(answers).map(([k, v]) => [k, v === undefined ? { $undefined: true } : stripReplicationPosition(v)]));
 }
 
 export function captureAll(): Record<string, Record<string, unknown>> {

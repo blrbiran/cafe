@@ -38,6 +38,8 @@ const created = (threadId = "t1", orderId = "o1", host = "h1"): ThreadEnvelope =
     },
   },
 });
+// A fresh envelope each time: `appendEvent` stamps the assigned position onto the object it is
+// given (so the fan-out publishes it), and reusing one object would carry the old pair forward.
 const replied = (i: number, threadId = "t1", orderId = "o1", host = "h1"): ThreadEnvelope => ({
   eventId: `e${i}`, threadId, orderId, host, eventHostId: host, at: i + 1,
   event: { type: "order.replied", agentId: "a", text: `answer ${i}`, final: false },
@@ -49,9 +51,13 @@ describe("replication position", () => {
     cleanups.push(() => store.close());
     const file = store.threadFile("t1", 1_700_000_000_000);
     store.appendEvent(file, created());
-    for (let i = 1; i <= 5; i++) store.appendEvent(file, replied(i));
-    // A same-id replay is the retry path, not a new event.
-    store.appendEvent(file, replied(5));
+    const last = replied(5);
+    for (let i = 1; i <= 5; i++) store.appendEvent(file, i === 5 ? last : replied(i));
+    // A replay of the same event (same payload, including the pair it was stamped with) is the
+    // retry path, not a new event. A replay with a different pair is a different event identity
+    // and is refused — one event cannot hold two positions.
+    expect(() => store.appendEvent(file, { ...last })).not.toThrow();
+    expect(() => store.appendEvent(file, { ...replied(5), originHost: "h1", originSeq: 99 })).toThrow(/conflict/);
     const positions = store.readOriginEventsSince("t1", "h1", 0, 100)
       .map((env) => store.originSeqIn("t1", env.eventId));
     expect(positions).toEqual([1, 2, 3, 4, 5, 6]);
@@ -94,6 +100,47 @@ describe("replication position", () => {
     expect(store.replicationCursor("t1", "h1")).toBe(6);
     expect(store.readOriginEventsSince("t1", "h1", 6, 10).map((e) => e.eventId)).toEqual(["e6", "e7", "e8"]);
     expect(store.replicationLag()).toEqual([{ threadId: "t1", originHost: "h1", behind: 3 }]);
+  });
+
+  it("numbers positions per Thread, not globally", () => {
+    // A position is per (Thread, origin): the first event of every Thread one Host writes sits at
+    // position 1. A global unique index on (origin_host, origin_seq) rejects the second Thread —
+    // which is exactly the bug this test was written for.
+    const store = scratch();
+    cleanups.push(() => store.close());
+    store.appendEvent(store.threadFile("t1", 1), created("t1", "o1"));
+    store.appendEvent(store.threadFile("t2", 2), created("t2", "o2"));
+    expect(store.originsOf("t1")).toEqual([{ originHost: "h1", maxSeq: 1 }]);
+    expect(store.originsOf("t2")).toEqual([{ originHost: "h1", maxSeq: 1 }]);
+  });
+
+  it("does not relabel a relayed event as the receiver's own", () => {
+    // Two Hosts write to one Thread. Each numbers its own events from 1 under its own origin;
+    // neither may claim the other's rows, and the two counters are independent.
+    const store = scratch();
+    cleanups.push(() => store.close());
+    const file = store.threadFile("t1", 1_700_000_000_000);
+    store.appendEvent(file, created("t1", "o1", "h1"));
+    store.appendEvent(file, replied(1, "t1", "o1", "h1"));
+    store.appendEvent(file, { ...replied(9, "t1", "o1", "h2"), eventId: "h2-first", eventHostId: "h2" });
+    expect(store.originsOf("t1")).toEqual([{ originHost: "h1", maxSeq: 2 }, { originHost: "h2", maxSeq: 1 }]);
+  });
+
+  it("keeps a relayed event's pair instead of renumbering it locally", () => {
+    // The failure this guards: a receiver re-derives the pair from its own counter, so the same
+    // logical event sits at a different position on every Host. A replica must apply the sender's
+    // position, or two Hosts disagree about order and one of them collides on the unique index.
+    const store = scratch();
+    cleanups.push(() => store.close());
+    const file = store.threadFile("t1", 1_700_000_000_000);
+    store.appendEvent(file, created());
+    // Arrives already stamped by the sender at h1 position 7 (say, after a gap the sender filled).
+    const relayed: ThreadEnvelope = { ...replied(1), originHost: "h1", originSeq: 7 };
+    store.appendEvent(file, relayed);
+    expect(store.originSeqIn("t1", "e1")).toBe(7);
+    // And the next locally-originated event continues from the sender's high-water mark, not 2.
+    store.appendEvent(file, replied(2));
+    expect(store.originSeqIn("t1", "e2")).toBe(8);
   });
 
   it("tracks two origins independently in one Thread", () => {

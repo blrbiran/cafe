@@ -5963,7 +5963,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     attempt();
   }
 
-  /** Append to the Thread's JSONL, keeping the byte counters for /api/health. */
+  /**
+   * Append to the Thread's JSONL, keeping the byte counters for /api/health.
+   *
+   * Round 86: the replication origin comes from the envelope itself — `eventHostId` on a TLS network
+   * (an immutable Host id, set by whoever emitted the event) or `host` on plaintext (the emitter's
+   * display name, for both local and relayed rows). `Store` derives it; passing `this.hostId` here
+   * would relabel a relayed event as ours and collide with the sender's own numbering.
+   */
   private appendEvent(file: string, env: ThreadEnvelope): number {
     const written = this.store.appendEvent(file, env);
     this.stats.appendBytes += written;

@@ -352,7 +352,10 @@ describe("restart & reconnect", () => {
     try {
       crashed.putThread(open);
       if (wrongHostClose) {
-        crashed.appendEvent(open.file, { ...recorded!, eventId: "foreign-close-fixture", host: "foreign-host", event: { type: "order.closed", status: "done" } });
+        // Round 86: a genuinely foreign event carries no position from this Host's sequence; copying
+        // one would claim a slot already taken. Strip the pair so the Store assigns a fresh one.
+        const { originHost: _h, originSeq: _s, ...fresh } = recorded!;
+        crashed.appendEvent(open.file, { ...fresh, eventId: "foreign-close-fixture", host: "foreign-host", event: { type: "order.closed", status: "done" } });
       }
     } finally {
       crashed.close();

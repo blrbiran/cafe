@@ -99,6 +99,12 @@ export function readJournalFile(file: string, opts: { from?: number; maxBytes?: 
       journalIoStats.bytesRead += count;
       const part = chunk.subarray(0, count);
       let start = 0;
+      // Round 86: a 64 KiB chunk holds up to ~130 records of this size, so checking the budget only
+      // after the whole chunk charged 64 KiB against a 2 MiB page while consuming far less — and, with
+      // the old `next - from` arithmetic, nothing at all. Stop at the first record boundary past the
+      // budget, and keep the untouched remainder as `carry` for the next page.
+      let cut = part.length;
+      let stoppedByBudget = false;
       for (let i = 0; i < part.length; i++) {
         if (part[i] !== 0x0a) continue;
         const segment = part.subarray(start, i);
@@ -106,21 +112,15 @@ export function readJournalFile(file: string, opts: { from?: number; maxBytes?: 
         carry = Buffer.alloc(0);
         start = i + 1;
         next = pos + start;
+        if (next - from >= budget) { cut = i + 1; stoppedByBudget = true; break; }
       }
-      if (start < part.length) {
-        const rest = Buffer.from(part.subarray(start));
+      if (start < cut) {
+        const rest = Buffer.from(part.subarray(start, cut));
         if (!carry.length) carryStart = pos + start;
         carry = carry.length ? Buffer.concat([carry, rest]) : rest;
       }
-      pos += count;
-      // Stop on a record boundary once this page has done its share of work. A pending `carry` is an
-      // incomplete line; it is re-read by the next page rather than committed half-parsed.
-      //
-      // Round 86: `next` is only updated when an LF is consumed, so testing `next - from` charged a
-      // whole read chunk against the budget. One 64 KiB chunk therefore consumed nothing, the loop ran
-      // to EOF, and the "2 MiB bounded page" in `importFile` was a full synchronous parse of any
-      // journal up to 64 KiB * chunk-count. Compare bytes *read* against the budget instead.
-      if (!carry.length && pos - from >= budget) break;
+      pos += cut;
+      if (stoppedByBudget) break;
     }
     if (carry.length) {
       // Bytes after the last LF: either a complete record that merely lacks its terminator, or a torn
