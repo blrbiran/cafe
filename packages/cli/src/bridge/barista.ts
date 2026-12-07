@@ -3,6 +3,7 @@ import { loadAgentIdentity, managedAgentResumeStore } from "@cafe/protocol/cafe-
 import { CafeClient, keepAlive, type OrderHandle } from "@cafe/protocol/client";
 import { buildFollowup, buildPrompt, DECLINE_MARKER } from "../serve.ts";
 import { extractAttachments } from "../artifacts.ts";
+import { OrderQueue } from "../queue.ts";
 import { ClaudeEngine } from "./claude.ts";
 import { CodexEngine } from "./codex.ts";
 import { CodexTuiEngine } from "./codex-tui.ts";
@@ -59,7 +60,7 @@ export async function runBridge(opts: BridgeOptions): Promise<{ client: CafeClie
 
   const client = new CafeClient({ daemon: opts.daemon, token: opts.token, reconnect: true, log, resumeStore: managedAgentResumeStore() });
   // An Order is acknowledged on arrival, so it needs heartbeats while it waits behind a long turn.
-  const queue: Array<{ h: OrderHandle; stopBeat: () => void }> = [];
+  const queue = new OrderQueue();
   let current: { orderId: string; abort: AbortController } | undefined;
   let stopped = false;
 
@@ -115,8 +116,7 @@ export async function runBridge(opts: BridgeOptions): Promise<{ client: CafeClie
     running = true;
     try {
       while (queue.length && !stopped) {
-        const next = queue.shift()!;
-        next.stopBeat(); // `handle` takes over with its own heartbeat
+        const next = queue.take()!; // stops the wait heartbeat; `handle` takes over with its own
         await handle(next.h);
       }
     } finally {
@@ -126,13 +126,11 @@ export async function runBridge(opts: BridgeOptions): Promise<{ client: CafeClie
   };
 
   client.onOrder((h) => {
-    void h.ack().catch(() => {});
-    queue.push({ h, stopBeat: keepAlive(h) });
+    queue.enqueue(h); // ack + heartbeat are the queue's
     void pump();
   });
   client.onCancel(({ orderId, by }) => {
-    const i = queue.findIndex((q) => q.h.order.orderId === orderId);
-    if (i >= 0) queue.splice(i, 1)[0]!.stopBeat();
+    queue.cancel(orderId);
     if (current?.orderId === orderId) current.abort.abort();
     log(`cancelled by ${by}: ${orderId}`);
   });
@@ -163,9 +161,10 @@ export async function runBridge(opts: BridgeOptions): Promise<{ client: CafeClie
     client,
     stop: async () => {
       stopped = true;
-      for (const q of queue.splice(0)) {
-        q.stopBeat();
-        await q.h.decline("barista is shutting down", { unavailable: true, started: false }).catch(() => {});
+      // Drain the waiters and await each decline: this stop then waits for the interrupted turn to
+      // report back, so the queued declines must be in flight too before the connection closes.
+      for (let next = queue.take(); next; next = queue.take()) {
+        await next.h.decline("barista is shutting down", { unavailable: true, started: false }).catch(() => {});
       }
       current?.abort.abort();
       // Let the interrupted turn report back before the connection goes.

@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { loadAgentIdentity } from "@cafe/protocol/cafe-file";
 import { describeRosterChange, digestThreadLine, headlessDialogCancellationText } from "@cafe/protocol";
 import { CafeClient, keepAlive, type OrderHandle } from "@cafe/protocol/client";
+import { OrderQueue } from "../queue.ts";
 import { buildFollowup, buildPrompt, DECLINE_MARKER } from "../serve.ts";
 import { quoteShellArg } from "../shell.ts";
 
@@ -107,7 +108,7 @@ export async function runSessionHost(opts: SessionHostOptions): Promise<{ client
 
   const client = new CafeClient({ daemon: opts.daemon, token: opts.token, reconnect: true, log });
   // An Order is acknowledged on arrival, so it needs heartbeats while it waits for the session's current turn.
-  const queue: Array<{ h: OrderHandle; stopBeat: () => void }> = [];
+  const queue = new OrderQueue();
   /** Threads this session has answered in: their follow-ups need no repeated history. */
   const answered = new Set<string>();
   let current: { h: OrderHandle; started: boolean; cancelled: boolean; timer?: NodeJS.Timeout; stopBeat: () => void } | undefined;
@@ -140,9 +141,8 @@ export async function runSessionHost(opts: SessionHostOptions): Promise<{ client
 
   const pump = () => {
     if (current || paused || stopped) return;
-    const next = queue.shift();
+    const next = queue.take(); // stops the wait heartbeat; `current` takes over with its own
     if (!next) return;
-    next.stopBeat(); // `current` takes over with its own heartbeat
     const h = next.h;
     // #257: the Order is handed to the session (opts.send below); that is the dispatch point.
     h.markDispatched?.();
@@ -196,9 +196,8 @@ export async function runSessionHost(opts: SessionHostOptions): Promise<{ client
     paused = p;
     if (p) {
       // Leave the network: queued Orders go back unanswered, the running one finishes.
-      for (const q of queue.splice(0)) {
-        q.stopBeat();
-        await q.h.decline("the session stopped taking questions", { unavailable: true, started: false }).catch(() => {});
+      for (let next = queue.take(); next; next = queue.take()) {
+        await next.h.decline("the session stopped taking questions", { unavailable: true, started: false }).catch(() => {});
       }
       if (!current) client.close();
     } else {
@@ -208,12 +207,12 @@ export async function runSessionHost(opts: SessionHostOptions): Promise<{ client
   };
 
   client.onOrder((h) => {
-    void h.ack().catch(() => {});
     if (paused || stopped) {
+      void h.ack().catch(() => {});
       void h.decline("the session stopped taking questions", { unavailable: true, started: false }).catch(() => {});
       return;
     }
-    queue.push({ h, stopBeat: keepAlive(h) });
+    queue.enqueue(h); // ack + heartbeat are the queue's
     pump();
   });
   client.onDigest((d) => {
@@ -226,8 +225,7 @@ export async function runSessionHost(opts: SessionHostOptions): Promise<{ client
     if (!paused && !stopped) opts.send({ type: "digest", text });
   });
   client.onCancel(({ orderId, by }) => {
-    const i = queue.findIndex((q) => q.h.order.orderId === orderId);
-    if (i >= 0) queue.splice(i, 1)[0]!.stopBeat();
+    queue.cancel(orderId);
     if (current?.h.order.orderId === orderId) {
       current.cancelled = true;
       opts.send({ type: "cancel", orderId });
@@ -281,9 +279,8 @@ export async function runSessionHost(opts: SessionHostOptions): Promise<{ client
     stop: async () => {
       if (stopped) return;
       stopped = true;
-      for (const q of queue.splice(0)) {
-        q.stopBeat();
-        await q.h.decline("the session closed", { unavailable: true, started: false }).catch(() => {});
+      for (let next = queue.take(); next; next = queue.take()) {
+        await next.h.decline("the session closed", { unavailable: true, started: false }).catch(() => {});
       }
       if (current && !current.cancelled) await current.h.decline("the session closed", { unavailable: true, started: current.started }).catch(() => {});
       if (current) finish();

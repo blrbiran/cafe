@@ -6,6 +6,7 @@ import { loadAgentIdentity } from "@cafe/protocol/cafe-file";
 import { CafeClient, keepAlive, type OrderHandle } from "@cafe/protocol/client";
 import { compactHistoryText, describeRosterChange, type Order } from "@cafe/protocol";
 import { extractAttachments } from "./artifacts.ts";
+import { OrderQueue } from "./queue.ts";
 
 /**
  * Ready-made commands for common agent CLIs. Each reads the prompt from stdin and prints the answer on stdout.
@@ -114,7 +115,7 @@ export async function serve(opts: ServeOptions): Promise<{ client: CafeClient; s
 
   const client = new CafeClient({ daemon: opts.daemon, token: opts.token, reconnect: true, log });
   // An Order is acknowledged on arrival, so it needs heartbeats while it waits for a free slot.
-  const queue: Array<{ h: OrderHandle; stopBeat: () => void }> = [];
+  const queue = new OrderQueue();
   const running = new Map<string, () => void>(); // orderId → kill
   let active = 0;
   // v4-13: the team playbook is delivered once per process, before the first Order; roster
@@ -177,20 +178,17 @@ export async function serve(opts: ServeOptions): Promise<{ client: CafeClient; s
 
   const pump = () => {
     while (active < (identity.concurrency ?? 1) && queue.length) {
-      const next = queue.shift()!;
-      next.stopBeat(); // `run` takes over with its own heartbeat
+      const next = queue.take()!; // stops the wait heartbeat; `run` takes over with its own
       void run(next.h);
     }
   };
 
   client.onOrder((h) => {
-    void h.ack().catch(() => {});
-    queue.push({ h, stopBeat: keepAlive(h) });
+    queue.enqueue(h); // ack + heartbeat are the queue's
     pump();
   });
   client.onCancel(({ orderId, by }) => {
-    const i = queue.findIndex((q) => q.h.order.orderId === orderId);
-    if (i >= 0) queue.splice(i, 1)[0]!.stopBeat();
+    queue.cancel(orderId);
     running.get(orderId)?.();
     log(`cancelled by ${by}: ${orderId}`);
   });
@@ -200,10 +198,7 @@ export async function serve(opts: ServeOptions): Promise<{ client: CafeClient; s
   return {
     client,
     stop: () => {
-      for (const q of queue.splice(0)) {
-        q.stopBeat();
-        void q.h.decline("barista is shutting down", { unavailable: true, started: false }).catch(() => {});
-      }
+      queue.drain("barista is shutting down");
       for (const kill of running.values()) kill();
       client.close();
     },

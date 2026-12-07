@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -107,4 +107,25 @@ describe("cafe serve --exec", () => {
     // The exported table is the read-only default.
     expect(PRESETS.codex).toContain("read-only");
   });
+});
+
+// Round 90 (#319 v7 C2): the shared queue skeleton must not silently serialize `serve`. With
+// concurrency 2, two Orders must run their commands at the same time; the wall-clock fallback is
+// robust to delivery ordering (if they were serial, the total would be ~2x one command).
+describe("serve concurrency (#319 v7 C2)", () => {
+  it("runs up to `concurrency` commands at once, not one after another", async () => {
+    const root = await startDaemon("root", { mode: "root" });
+    cleanup.push(root.stop);
+    const s = await serve({ exec: `node -e "setTimeout(()=>console.log('ok'),1200)"`, dir: barDir("name: pair\ndescription: two at once\ntags: [pair]\nconcurrency: 2\n"), daemon: root.addr, log: () => {} });
+    cleanup.push(s.stop);
+    const c = await customer(root.addr);
+    cleanup.push(() => c.close());
+    const t0 = Date.now();
+    const a = await c.ask({ body: "first", to: "pair" });
+    const b = await c.ask({ body: "second", to: "pair" });
+    await Promise.all([untilClosed(c, a.threadId, a.orderId), untilClosed(c, b.threadId, b.orderId)]);
+    const elapsed = Date.now() - t0;
+    // Two 1.2 s commands concurrently finish well under 2 s; serialized they take ~2.4 s.
+    expect(elapsed).toBeLessThan(2_000);
+  }, 30_000);
 });
