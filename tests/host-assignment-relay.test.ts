@@ -148,8 +148,10 @@ describe("canonical Order assignments", () => {
     let published = false;
     daemon.daemon.on("thread", ({ event }) => { if (event.type === "order.assigned") published = true; });
     const internal = daemon.daemon as any;
-    const arm = internal.armAck.bind(internal);
-    vi.spyOn(internal, "armAck").mockImplementation((...args: any[]) => {
+    // Round 89 (#319 v6 P1.5): the ack lease is armed by the Order shell, so the seam this test
+    // observes moved from the daemon to `daemon.orders`. The ordering it asserts is unchanged.
+    const arm = internal.orders.armAck.bind(internal.orders);
+    vi.spyOn(internal.orders, "armAck").mockImplementation((...args: any[]) => {
       expect(published).toBe(true);
       arm(...args);
     });
@@ -199,7 +201,7 @@ describe("canonical Order assignments", () => {
     const app = daemon.daemon;
     const internal = app as any;
     const append = app.store.appendEvent.bind(app.store);
-    const arm = vi.spyOn(internal, "armAck");
+    const arm = vi.spyOn(internal.orders, "armAck");
     const deliver = vi.spyOn(internal, "deliver");
     const published: string[] = [];
     app.on("thread", (env) => { if (env.event.type === "order.assigned") published.push(env.eventId); });
@@ -279,7 +281,7 @@ describe("canonical Order assignments", () => {
     vi.spyOn(internal, "assignmentRelayMode").mockReturnValue("strict");
     vi.spyOn(internal, "preflightAssignmentRoute").mockReturnValue(preflight);
     const writePrivate = vi.spyOn(app.store, "putOwnerDeliveryData");
-    const arm = vi.spyOn(internal, "armAck");
+    const arm = vi.spyOn(internal.orders, "armAck");
     const deliver = vi.spyOn(internal, "deliver").mockImplementation(() => {});
     const ref = await caller.ask({ to: "worker", body: "assignment after preflight" });
     expect(writePrivate).not.toHaveBeenCalled();

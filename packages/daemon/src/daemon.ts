@@ -24,6 +24,7 @@ import { clipThreadSummary, currentFinalReport, reportPreview } from "./domain/t
 import { Artifacts, attachmentMetadata } from "./artifacts.ts";
 import { Mirrors } from "./mirrors.ts";
 import { machineChecks, type Check, type DoctorSnapshot, type TlsSnapshot } from "./health.ts";
+import { OrderShell, type ShellTracking } from "./orders/shell.ts";
 import { watchLiveness, type LivenessWatch } from "./liveness.ts";
 import {
   advertisedAddress,
@@ -283,7 +284,7 @@ const DISCOVERY_MAX_TRIES = 6;
 const HINTS_MAX_AGE_MS = 3600_000;
 
 /** Live delivery state of one Order on its origin Daemon. */
-interface Tracking {
+interface Tracking extends ShellTracking {
   order: Order;
   creation: OrderAssignmentDelivery["creation"];
   /** Durable, target-specific assignment records, reused for every transport retry. */
@@ -292,21 +293,6 @@ interface Tracking {
   uncertainAssignments?: Set<string>;
   /** Anonymous protocol customers own their Orders for the lifetime of their connection. */
   customerPeer?: Peer;
-  /**
-   * Phase 3 (#319): the delivery state, owned by the pure reducer in `domain/order-core.ts`.
-   * Everything below the state is shell bookkeeping: timers, peers, durable assignments.
-   */
-  state: OrderState;
-  timers: Map<string, ReturnType<typeof setTimeout>>;
-  /** The deadline timer currently armed for `state.deadlineAt` (re-armed only when it moves). */
-  deadline?: ReturnType<typeof setTimeout>;
-  /** The grace timer currently armed for `state.graceAt`; never re-armed on replay. */
-  grace?: ReturnType<typeof setTimeout>;
-  /** The deadline/grace values those timers were armed for, so a reconcile only re-arms on change. */
-  armedDeadlineAt?: number;
-  armedGraceAt?: number;
-  /** The reducer already produced the one close; a repeated effect must not append a second. */
-  closeMinted?: boolean;
 }
 
 interface OwnerAssignmentChange {
@@ -532,6 +518,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private tracking = new Map<string, Tracking>();
   /** Set for the duration of one reduceOrder call so `assignmentIdOf` can read the shell's map. */
   private activeTracking?: Tracking;
+  /** Round 89 (#319 v6 P1.5): owns every Order timer; `activeTracking` is set for its reducer call. */
+  private orders!: OrderShell<Tracking>;
   /** Thread metadata cache for threads seen here (origin or relay). */
   private metas = new Map<string, ThreadMeta>();
   private uis = new Set<Peer>();
@@ -706,6 +694,35 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         enrolRetryMaxMs: 5 * 60_000,
         ...opts.timing,
       };
+      // Round 89 (#319 v6 P1.5): the shell that owns the Order timers. The daemon supplies the
+      // meaning of each effect; the shell owns when a lease is armed and when it is cleared.
+      this.orders = new OrderShell<Tracking>({
+        timing: {
+          ackTimeoutMs: this.timing.ackTimeoutMs,
+          heartbeatIntervalMs: this.timing.heartbeatIntervalMs,
+          heartbeatMisses: HEARTBEAT_MISSES,
+          unicastDeadlineMs: this.timing.unicastDeadlineMs,
+          deadlineIdleMs: this.timing.deadlineIdleMs,
+          broadcastDeadlineMs: this.timing.broadcastDeadlineMs,
+          deadlineHardMs: this.timing.deadlineHardMs,
+          graceMs: this.timing.graceMs,
+        },
+        assignmentIdOf: (agentId) => this.trackingOfAssignment(agentId),
+        emit: (t, event) => this.emitEvent(t.order, event, { skipTrack: true }),
+        dispatch: (t, agentId) => this.dispatch(t, agentId),
+        probe: (t, agentId) => {
+          // #276: a target that never acknowledged may be frozen. A target busy with another Order
+          // may just be blocked in a long step; the periodic ping still catches it if it is gone.
+          if (this.registry.get(agentId)?.status !== "busy") {
+            (this.agents.get(agentId)?.meta.liveness as LivenessWatch | undefined)?.probe(this.timing.agentProbeMs);
+          }
+        },
+        retryAck: (t, agentId) => this.retryClarificationAck(t, agentId),
+        close: (t, status) => this.closeOrder(t, status),
+        resumeReplacementDispatch: (t, agentId) => this.resumeReplacementDispatch(t, agentId),
+        needsDispatch: (t, agentId) => t.assignments.has(agentId) && !this.wasDelivered(t.order, agentId, this.registry.get(agentId)?.host ?? this.host),
+        active: (t) => { this.activeTracking = t; },
+      });
       this.router = opts.router ?? new RulesRouter();
       this.hasInjectedRouter = opts.router !== undefined;
       this.routerFactory = opts.routerFactory;
@@ -5452,36 +5469,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * executes its effects and reconciles the deadline/grace timers.
    */
   private orderInput(t: Tracking, input: OrderInput): void {
-    const previous = this.activeTracking;
-    this.activeTracking = t;
-    let reduced: ReturnType<typeof reduceOrder>;
-    try {
-      reduced = reduceOrder(t.state, input, this.orderContext());
-    } finally {
-      this.activeTracking = previous;
-    }
-    const { state, effects } = reduced;
-    t.state = state;
-    this.runOrderEffects(t, effects);
-    this.syncOrderTimers(t);
+    this.orders.input(t, input);
   }
 
   private orderContext(): OrderContext {
-    return {
-      now: Date.now(),
-      ownOrder: true,
-      assignmentIdOf: (agentId) => this.trackingOfAssignment(agentId),
-      timing: {
-        ackTimeoutMs: this.timing.ackTimeoutMs,
-        heartbeatIntervalMs: this.timing.heartbeatIntervalMs,
-        heartbeatMisses: HEARTBEAT_MISSES,
-        unicastDeadlineMs: this.timing.unicastDeadlineMs,
-        deadlineIdleMs: this.timing.deadlineIdleMs,
-        broadcastDeadlineMs: this.timing.broadcastDeadlineMs,
-        deadlineHardMs: this.timing.deadlineHardMs,
-        graceMs: this.timing.graceMs,
-      },
-    };
+    return this.orders.context();
   }
 
   /** The assignment id for one target of the Order currently being reduced. */
@@ -5492,39 +5484,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private runOrderEffects(t: Tracking, effects: readonly OrderEffect[]): void {
-    for (const effect of effects) {
-      switch (effect.kind) {
-        case "emit":
-          this.emitEvent(t.order, effect.event, { skipTrack: true });
-          break;
-        case "dispatch":
-          this.dispatch(t, effect.agentId);
-          break;
-        case "probe":
-          // #276: a target that never acknowledged may be frozen. A target busy with another Order
-          // may just be blocked in a long step; the periodic ping still catches it if it is gone.
-          if (this.registry.get(effect.agentId)?.status !== "busy") {
-            (this.agents.get(effect.agentId)?.meta.liveness as LivenessWatch | undefined)?.probe(this.timing.agentProbeMs);
-          }
-          break;
-        case "arm-ack":
-          this.armAck(t, effect.agentId);
-          break;
-        case "arm-heartbeat":
-          this.armHeartbeat(t, effect.agentId);
-          break;
-        case "retry-ack":
-          this.retryClarificationAck(t, effect.agentId);
-          break;
-        case "clear":
-          if (effect.agentId) this.clearTimer(t, effect.agentId);
-          else this.clearOrderTimers(t);
-          break;
-        case "close":
-          this.closeOrder(t, effect.status);
-          break;
-      }
-    }
+    this.orders.runEffects(t, effects);
   }
 
   /** The single terminal exit: state is already terminal, this does the I/O and the cleanup once. */
@@ -5542,48 +5502,31 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.noteChildClosed(t, status);
   }
 
-  /**
-   * The grace window expired: keep the answer, mark the silent targets as skipped. Deliberately a
-   * timer input to the reducer, so the transition is the same one replay would have produced.
-   */
+  // The timers themselves live in `orders/shell.ts` (Round 89, #319 v6 P1.5). These thin wrappers
+  // exist because the daemon's order paths and `stop()`/`recover()` call them; there is one owner.
+
   private armDeadline(t: Tracking): void {
-    if (t.deadline) clearTimeout(t.deadline);
-    t.deadline = undefined;
-    t.armedDeadlineAt = t.state.deadlineAt;
-    if (t.state.status !== "open" || t.state.deadlineAt === undefined) return;
-    t.deadline = setTimeout(() => this.orderInput(t, { kind: "timer", timer: "deadline" }), Math.max(0, t.state.deadlineAt - Date.now()));
-    t.deadline.unref?.();
-  }
-
-  /** Re-arm the deadline/grace timers only when the reducer moved their moment. */
-  private syncOrderTimers(t: Tracking): void {
-    if (t.armedDeadlineAt !== t.state.deadlineAt) this.armDeadline(t);
-    if (t.armedGraceAt !== t.state.graceAt) {
-      if (t.grace) clearTimeout(t.grace);
-      t.grace = undefined;
-      t.armedGraceAt = t.state.graceAt;
-      // Never re-armed on replay: only a live transition sets `graceAt` and calls this.
-      if (t.state.graceAt !== undefined && t.state.status === "open") {
-        t.grace = setTimeout(() => this.orderInput(t, { kind: "timer", timer: "grace" }), Math.max(0, t.state.graceAt - Date.now()));
-        t.grace.unref?.();
-      }
-    }
-  }
-
-  private clearOrderTimers(t: Tracking): void {
-    for (const timer of t.timers.values()) clearTimeout(timer);
-    t.timers.clear();
-    if (t.deadline) clearTimeout(t.deadline);
-    t.deadline = undefined;
-    t.armedDeadlineAt = undefined;
-    if (t.grace) clearTimeout(t.grace);
-    t.grace = undefined;
-    t.armedGraceAt = undefined;
+    this.orders.armDeadline(t);
   }
 
   private armAck(t: Tracking, agentId: string): void {
-    this.clearTimer(t, agentId);
-    t.timers.set(agentId, setTimeout(() => this.orderInput(t, { kind: "timer", timer: "ack", agentId }), this.timing.ackTimeoutMs));
+    this.orders.armAck(t, agentId);
+  }
+
+  private armHeartbeat(t: Tracking, agentId: string): void {
+    this.orders.armHeartbeat(t, agentId);
+  }
+
+  private clearTimer(t: Tracking, agentId: string): void {
+    this.orders.clearTimer(t, agentId);
+  }
+
+  private clearOrderTimers(t: Tracking): void {
+    this.orders.clearAll(t);
+  }
+
+  private armFromState(t: Tracking): void {
+    this.orders.armFromState(t);
   }
 
   /** Today's clarification branch of the ack timeout: retry delivery, never fail the target. */
@@ -5603,48 +5546,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
   }
 
-  private armHeartbeat(t: Tracking, agentId: string): void {
-    this.clearTimer(t, agentId);
-    t.timers.set(
-      agentId,
-      setTimeout(() => this.orderInput(t, { kind: "timer", timer: "heartbeat", agentId }), this.timing.heartbeatIntervalMs * HEARTBEAT_MISSES),
-    );
-  }
-
-  private clearTimer(t: Tracking, agentId: string): void {
-    const timer = t.timers.get(agentId);
-    if (timer) clearTimeout(timer);
-    t.timers.delete(agentId);
-  }
-
-  /** Lease every target the final state says is still live. Grace is deliberately not re-armed. */
-  private armFromState(t: Tracking): void {
-    const leases = armFromState(t.state);
-    if (t.creation.event.type === "order.replaced") {
-      for (const agentId of leases.ack) {
-        if (t.assignments.has(agentId) && !this.wasDelivered(t.order, agentId, this.registry.get(agentId)?.host ?? this.host)) {
-          this.resumeReplacementDispatch(t, agentId);
-          continue;
-        }
-        this.armAck(t, agentId);
-      }
-    } else {
-      for (const agentId of leases.ack) this.armAck(t, agentId);
-    }
-    for (const agentId of leases.heartbeat) this.armHeartbeat(t, agentId);
-    this.armDeadline(t);
-  }
-
   private finishTracking(t: Tracking, status: "done" | "failed" | "cancelled"): void {
     t.state.status = status;
-    for (const timer of t.timers.values()) clearTimeout(timer);
-    t.timers.clear();
-    if (t.deadline) clearTimeout(t.deadline);
-    t.deadline = undefined;
-    if (t.grace) clearTimeout(t.grace);
-    t.grace = undefined;
-    t.armedDeadlineAt = undefined;
-    t.armedGraceAt = undefined;
+    this.orders.clearAll(t);
     setTimeout(() => this.tracking.delete(t.order.orderId), 60_000).unref?.();
   }
 
@@ -8410,11 +8314,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.registry.removeAllListeners();
     this.removeAllListeners();
     this.clearBackgroundTimers();
-    for (const t of this.tracking.values()) {
-      for (const timer of t.timers.values()) clearTimeout(timer);
-      if (t.deadline) clearTimeout(t.deadline);
-      if (t.grace) clearTimeout(t.grace);
-    }
+    // Round 89 (#319 v6 P1.5): one owner clears every Order timer, including the armed markers.
+    for (const t of this.tracking.values()) this.orders.clearAll(t);
     // A failed recovery may have been caused by a persistent write error. Do not let a second
     // write failure retain the connection or leave scheduled Order work behind.
     try {
