@@ -82,7 +82,10 @@ it("keeps a pre-creation final as metadata evidence, not as a reply", async () =
   const priorFinal = d.daemon.store.readOrderEvents(file, order.orderId).find(({ event }) => event.type === "order.replied" && event.final)!;
   // Move the Order's only creation behind its final, so the window starts after the reply.
   const created = d.daemon.store.readOrderEvents(file, order.orderId).find(({ event }) => event.type === "order.created")!;
-  d.daemon.store.appendEvent(file, { ...created, eventId: `${created.eventId}-repeated`, at: priorFinal.at + 1 });
+  // Round 86: a copy carrying the same position would claim a slot already taken. This fixture is a
+  // second, distinct row, so the Store must assign it a fresh position — strip the inherited pair.
+  const { originHost: _h, originSeq: _s, ...freshCreation } = created;
+  d.daemon.store.appendEvent(file, { ...freshCreation, eventId: `${created.eventId}-repeated`, at: priorFinal.at + 1 });
   // `appendEvent` is synchronous; re-read to prove the repeated creation is now what the window starts at.
   expect(d.daemon.store.readOrderEvents(file, order.orderId)[0]?.eventId).toBe(`${created.eventId}-repeated`);
   // The adapter prefers its live meta, so the timestamp evidence must be set there too.

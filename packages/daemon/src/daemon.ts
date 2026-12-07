@@ -6028,6 +6028,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       exportLagSeq: number; exportFailures: number;
       imported: number; importSkipped: number; importConflicts: number; externalAppends: number;
       quarantined: number;
+      /** Round 86: replication backlog per (Thread, origin). */
+      replicationLag: Array<{ threadId: string; originHost: string; behind: number }>;
     };
   } {
     const threads = this.store.countThreads();

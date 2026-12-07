@@ -1384,6 +1384,8 @@ export class Store {
     exportLagSeq: number; exportFailures: number;
     imported: number; importSkipped: number; importConflicts: number; externalAppends: number;
     quarantined: number;
+    /** Round 86: replication backlog per (Thread, origin), so a lagging replica is visible. */
+    replicationLag: Array<{ threadId: string; originHost: string; behind: number }>;
   } {
     const agg = this.db.prepare("SELECT COUNT(*) AS events, COALESCE(SUM(LENGTH(json)), 0) AS bytes, COUNT(DISTINCT thread_id) AS threads FROM events").get() as { events: number; bytes: number; threads: number };
     const lag = this.db.prepare(`SELECT COALESCE(SUM((SELECT COALESCE(MAX(seq), 0) FROM events e WHERE e.thread_id = j.thread_id) - j.export_seq), 0) AS n FROM journal_export j`).get() as { n: number };
@@ -1392,6 +1394,7 @@ export class Store {
       exportLagSeq: Math.max(0, lag.n), exportFailures: this.exportFailures,
       imported: this.imported.size, importSkipped: this.importSkipped, importConflicts: this.importConflicts,
       externalAppends: this.externalAppends, quarantined: this.quarantinedCount(),
+      replicationLag: this.replicationLag(),
     };
   }
 
@@ -1400,19 +1403,30 @@ export class Store {
     if (!env.eventHostId) throw new Error("pending event must have an authenticated eventHostId");
     if (!missing.id) throw new Error("pending event requires a missing authority id");
     const eventJson = JSON.stringify(env);
-    const existing = this.db.prepare("SELECT event_json FROM pending_events WHERE event_id = ?").get(env.eventId) as { event_json: string } | undefined;
-    if (existing) {
-      if (existing.event_json !== eventJson && !isDeepStrictEqual(JSON.parse(existing.event_json), JSON.parse(eventJson))) {
-        throw new Error(`pending event id conflict: ${env.eventId}`);
+    // Round 86 (review): the check-then-insert used to run outside any transaction, so two callers
+    // (the Connector CLI opens its own Store while the daemon runs) could both pass the count and
+    // the id check. One `BEGIN IMMEDIATE` makes the read and the write one step.
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const existing = this.db.prepare("SELECT event_json FROM pending_events WHERE event_id = ?").get(env.eventId) as { event_json: string } | undefined;
+      if (existing) {
+        if (existing.event_json !== eventJson && !isDeepStrictEqual(JSON.parse(existing.event_json), JSON.parse(eventJson))) {
+          throw new Error(`pending event id conflict: ${env.eventId}`);
+        }
+        this.db.prepare("UPDATE pending_events SET missing_authority = ? WHERE event_id = ?").run(JSON.stringify(missing), env.eventId);
+        this.db.exec("COMMIT");
+        return;
       }
-      this.db.prepare("UPDATE pending_events SET missing_authority = ? WHERE event_id = ?").run(JSON.stringify(missing), env.eventId);
-      return;
+      const count = (this.db.prepare("SELECT COUNT(*) AS n FROM pending_events").get() as { n: number }).n;
+      if (count >= PENDING_EVENTS_MAX) throw new Error(`pending event journal is full (${PENDING_EVENTS_MAX})`);
+      this.db.prepare(
+        "INSERT INTO pending_events(event_id, thread_id, order_id, missing_authority, event_json, at) VALUES (?, ?, ?, ?, ?, ?)",
+      ).run(env.eventId, env.threadId, env.orderId, JSON.stringify(missing), eventJson, env.at);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
     }
-    const count = (this.db.prepare("SELECT COUNT(*) AS n FROM pending_events").get() as { n: number }).n;
-    if (count >= PENDING_EVENTS_MAX) throw new Error(`pending event journal is full (${PENDING_EVENTS_MAX})`);
-    this.db.prepare(
-      "INSERT INTO pending_events(event_id, thread_id, order_id, missing_authority, event_json, at) VALUES (?, ?, ?, ?, ?, ?)",
-    ).run(env.eventId, env.threadId, env.orderId, JSON.stringify(missing), eventJson, env.at);
   }
 
   /** Pending events are returned oldest-first so dependencies can be applied in journal order. */

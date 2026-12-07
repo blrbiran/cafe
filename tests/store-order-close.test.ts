@@ -25,6 +25,13 @@ function close(orderId: string, at: number): ThreadEnvelope {
   };
 }
 
+/**
+ * Round 86: `appendEvent` stamps the replication position onto the envelope it stores, so a strict
+ * deep-equality against a fixture that has none would now fail on transport metadata alone. Strip
+ * it for the comparison — the reads are unaffected by it.
+ */
+const withoutPosition = ({ originHost: _h, originSeq: _s, ...env }: ThreadEnvelope): ThreadEnvelope => env;
+
 it.each([false, true])("picks the last appended exact close (genuine close last: %s)", (genuineLast) => {
   const home = mkdtempSync(join(tmpdir(), "cafe-store-order-close-"));
   try {
@@ -39,15 +46,17 @@ it.each([false, true])("picks the last appended exact close (genuine close last:
       expect(store.readOrderClose(file, "next")).toBeUndefined();
       store.appendEvent(file, next);
 
-      expect(store.readOrderClose(file, "old")).toEqual(genuineLast ? old : {
+      const read = store.readOrderClose(file, "old");
+      expect(read && withoutPosition(read)).toEqual(withoutPosition(genuineLast ? old : {
         eventId: "replacement:previous", threadId: "thread", orderId: "old", host: "owner", eventHostId: "owner-id", at: 10,
         actor: { kind: "human", principalId: "caller" },
         event: { type: "order.closed", status: "cancelled" },
-      });
-      expect(store.readOrderClose(file, "next")).toEqual(next);
+      }));
+      const nextClose = store.readOrderClose(file, "next");
+      expect(nextClose && withoutPosition(nextClose)).toEqual(withoutPosition(next));
       expect(store.readOrderClose(file, "unrelated")).toBeUndefined();
       expect(store.readOrderClose(join(home, "missing.jsonl"), "old")).toBeUndefined();
-      expect(store.readEvents(file)).toEqual([...events, next]);
+      expect(store.readEvents(file).map(withoutPosition)).toEqual([...events, next].map(withoutPosition));
     } finally {
       store.close();
     }
