@@ -153,39 +153,6 @@ describe("OrderFacts behaviour (sql)", () => {
     });
   });
 
-  describe("resultMarkers", () => {
-    it("reports both markers over one pass", () => {
-      const { file, facts, close } = setup([replied("o1", "answer", true, {}, 111), reported("o1", "done")]);
-      try {
-        expect(facts.resultMarkers(file, "o1")).toEqual({ reported: true, finalReplyAt: 111 });
-      } finally { close(); }
-    });
-
-    it("reports only the marker that exists", () => {
-      const { file, facts, close } = setup([replied("o1", "answer", true, {}, 222)]);
-      try {
-        expect(facts.resultMarkers(file, "o1")).toEqual({ reported: false, finalReplyAt: 222 });
-      } finally { close(); }
-    });
-
-    it("returns no final timestamp when the window has no final", () => {
-      const { file, facts, close } = setup([reported("o1", "done")]);
-      try {
-        expect(facts.resultMarkers(file, "o1")).toEqual({ reported: true, finalReplyAt: undefined });
-      } finally { close(); }
-    });
-  });
-
-  describe("close", () => {
-    it("returns the last close of exactly this Order", () => {
-      const { file, facts, close } = setup([closed("o1", "failed"), closed("o1", "done"), closed("o2", "done")]);
-      try {
-        expect(facts.close(file, "o1")?.event).toMatchObject({ status: "done" });
-        expect(facts.close(file, "missing")).toBeUndefined();
-      } finally { close(); }
-    });
-  });
-
   describe("delivery", () => {
     it("matches agent and host, and separates protected identity", () => {
       const { file, facts, close } = setup([

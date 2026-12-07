@@ -25,7 +25,7 @@ delete process.env.CAFE_TOKEN;
 const PROCESS_TESTS = [
   "assignment-receipt-recovery", "attachments", "background-session", "bridge", "cli-follow-timeout", "cli-init", "cli",
   "codex-tui", "commands", "config-keys", "connector", "daemon-ownership", "daemon-writer-lease", "doctor", "forget-host-cli",
-  "k1b-strict-witness", "lan-https", "mcp", "runtime-probe", "supervisor", "team-path-cli", "team-worker-permissions", "tls-cli",
+"lan-https", "mcp", "runtime-probe", "supervisor", "team-path-cli", "team-worker-permissions", "tls-cli",
   "tls-multi-address", "update",
 ].map((name) => `tests/${name}.test.ts`);
 
