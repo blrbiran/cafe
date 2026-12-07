@@ -79,14 +79,14 @@ planner 退回 `events_thread_seq` 全 Thread 扫（10k 事件 3.13 ms）。修�
 
 ## 实测（本机 macOS arm64 / Node 24.22.3，修后）
 
-| 场景 | 1k 事件 | 10k 事件 | 备注 |
-| --- | ---: | ---: | --- |
-| append | 0.39 ms | 0.38 ms | 修前 10k 为 4.48 ms |
-| `readOrderClose` | 0.03 ms | 0.03 ms | 修前 10k 为 3.13 ms |
-| `readEventsPage(50)` | 0.11 ms | 0.10 ms | — |
-| 冷开 + 首页 | 0.16 ms | 0.15 ms | — |
-| `listThreads(200)` | — | 0.27 ms @ 20k Thread | — |
-| `channelStats` | — | **0.012 ms** @ 20k Thread | 修前 9.0 ms |
+| 场景 | 1k 事件 | 10k 事件 | 100k 事件 | 备注 |
+| --- | ---: | ---: | ---: | --- |
+| append | 0.389 ms | 0.374 ms | **0.338 ms** | 修前 10k 为 4.48 ms；修后 100k 仍平坦 |
+| `readOrderClose` | 0.029 ms | 0.027 ms | **0.028 ms** | 修前 10k 为 3.13 ms |
+| `readEventsPage(50)` | 0.110 ms | 0.112 ms | 0.112 ms | — |
+| 冷开 + 首页 | 0.140 ms | 0.133 ms | 0.135 ms | — |
+| `listThreads(200)` | — | — | 0.267 ms @ 20k Thread | — |
+| `channelStats` | — | — | **0.011 ms** @ 20k Thread | 修前 9.0 ms |
 
 ## 为什么停在 P1.3 / 不做 P2–P5
 
