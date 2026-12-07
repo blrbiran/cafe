@@ -10,7 +10,7 @@ import { rosterFileMatches } from "./team-paths.ts";
 import { rosterDrift } from "./team-drift.ts";
 import { rosterDriftSummary } from "@cafe/protocol";
 import { advertiseRoot, discoverRoots } from "./discovery.ts";
-import { advertisedAddress } from "./daemon.ts";
+import { advertisedAddress } from "./net/addresses.ts";
 import { daemonLog } from "./proc/daemonLog.ts";
 import { ensureLeaf, leafNeedsRenewal, readLeaf, tlsPaths, writeLeaf } from "./tls/store.ts";
 import { bootstrapCa, fetchLeafFromRoot, fetchRootCa, renewHostFromRoot, tlsAddressOf, trustCaForClient } from "./tls/bootstrap.ts";
@@ -20,7 +20,8 @@ import { createHash, createPublicKey } from "node:crypto";
 import { daemonHttpUrl } from "@cafe/protocol/urls";
 import { acquireWriterLease } from "./writer-lease.ts";
 
-export { Daemon, assertDaemonAddress, hostWithPort, joinAddresses, joinCommandsFor, lanAddress, advertisedAddress, type DaemonOptions, type Timing } from "./daemon.ts";
+export { Daemon, type DaemonOptions, type Timing } from "./daemon.ts";
+export { advertisedAddress, assertDaemonAddress, bareHost, hostWithPort, joinAddresses, joinCommandsFor, lanAddress } from "./net/addresses.ts";
 export { CafeConfig, CONFIG_KEYS, cafeHome, configKeyPath, isConfigKey, configApplyMode, configInitialized, configPath, diffConfig, homeId, loadConfig, saveConfig, setConfigValue } from "./config.ts";
 export { Registry } from "./registry.ts";
 export { LlmRouter, RulesRouter, listRouterModels, type CompleteFn, type Router } from "./router.ts";

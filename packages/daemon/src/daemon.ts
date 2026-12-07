@@ -2,7 +2,6 @@ import { EventEmitter } from "node:events";
 import { Agent as HttpsAgent } from "node:https";
 import { createHash, randomBytes, randomUUID, timingSafeEqual, X509Certificate } from "node:crypto";
 import { chmodSync, closeSync, createReadStream, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { networkInterfaces } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { dirname, join, resolve } from "node:path";
 import { ulid } from "ulid";
@@ -23,6 +22,15 @@ import {
 } from "./domain/order-core.ts";
 import { clipThreadSummary, currentFinalReport, reportPreview } from "./domain/thread-view.ts";
 import { watchLiveness, type LivenessWatch } from "./liveness.ts";
+import {
+  advertisedAddress,
+  assertDaemonAddress,
+  bareHost,
+  hostWithPort,
+  joinAddresses,
+  joinCommandsFor,
+  lanAddress,
+} from "./net/addresses.ts";
 import { discoverRoots } from "./discovery.ts";
 import { checkServerIdentity, type PeerCertificate } from "node:tls";
 import { tlsAddressOf } from "./tls/bootstrap.ts";
@@ -8875,85 +8883,3 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 }
 
-/**
- * #247: build the `cafe connect` commands shown in the Web's "join another machine" block.
- *
- * One one-use invite exists, so at most ONE command may carry it: repeating it on every address
- * looked like "four commands to try", and the first failed attempt could consume the redemption and
- * strand the rest. The first address gets the ticket; later ones say how to mint a fresh one.
- */
-export function joinCommandsFor(input: {
-  addresses: string[];
-  token: string;
-  inviteCode?: string;
-  caFingerprint?: string;
-}): string[] {
-  return input.addresses.map((address, i) => {
-    const invite = input.inviteCode
-      ? (i === 0 ? ` --invite ${input.inviteCode}` : "")
-      : " --invite <code from cafe host invite>";
-    return `cafe connect ${address} --token ${input.token}${invite}${input.caFingerprint ? ` --ca-fingerprint ${input.caFingerprint}` : ""}`;
-  });
-}
-
-/** The addresses another machine can try to join this Root at (#95); see `Daemon.joinHint()`. */
-export function joinAddresses(o: { advertise?: string; port: number; tlsPort?: number; lan: string[] }): { addresses: string[]; advertised: boolean } {
-  const port = o.tlsPort || o.port;
-  if (o.advertise) {
-    const address = hostWithPort(o.advertise, port);
-    // An explicit public port may be forwarded by NAT. Keep it as a candidate, and include
-    // the TLS listener when the old advertised address explicitly names the main port.
-    const namesMainPort = address === hostWithPort(bareHost(address), o.port);
-    const tlsAddress = hostWithPort(bareHost(address), port);
-    return { addresses: namesMainPort && tlsAddress !== address ? [tlsAddress, address] : [address], advertised: true };
-  }
-  const lan = o.lan.length ? o.lan : ["127.0.0.1"];
-  return { addresses: lan.map((a) => hostWithPort(a, port)), advertised: false };
-}
-
-export function lanAddress(): string {
-  for (const list of Object.values(networkInterfaces())) {
-    for (const ni of list ?? []) if (ni.family === "IPv4" && !ni.internal) return ni.address;
-  }
-  return "127.0.0.1";
-}
-
-/** Does this look like `host:port` (rather than a bare host or an IPv6 address)? */
-function hasPort(addr: string): boolean {
-  if (addr.startsWith("[")) return /^\[[^\]]+\]:\d+$/.test(addr);
-  return /^[^:]+:\d+$/.test(addr);
-}
-
-/**
- * `advertise` may be a bare host or already carry a port. Appending `:port` unconditionally produced
- * `ws://127.0.0.1:4801:4801`, which was then persisted as a child's `root:` and killed it on boot (#76).
- */
-export function hostWithPort(addr: string, port: number): string {
-  return hasPort(addr) ? addr : `${addr}:${port}`;
-}
-
-/** `advertise` without any port it carries (the TLS address uses the TLS port instead). */
-export function bareHost(addr: string): string {
-  if (!hasPort(addr)) return addr;
-  return addr.replace(/:\d+$/, "");
-}
-
-/** The address this Host tells other machines to dial: `advertise` (if set) or the LAN IP, plus the port. */
-export function advertisedAddress(config: { advertise?: string; port: number }): string {
-  return hostWithPort(config.advertise ?? lanAddress(), config.port);
-}
-
-/** A Root/peer address is accepted only when it can become a WebSocket URL. */
-export function assertDaemonAddress(addr: string): string {
-  const trimmed = addr.trim();
-  if (!trimmed) throw new RpcError("bad_request", "address is required");
-  let url: URL;
-  try {
-    url = new URL(`ws://${trimmed}`);
-  } catch {
-    throw new RpcError("bad_request", `'${addr}' is not a host:port address`);
-  }
-  if (!url.hostname || !url.port) throw new RpcError("bad_request", `'${addr}' must be host:port (for example 192.168.1.20:4777)`);
-  if (url.pathname !== "/" || url.search || url.hash) throw new RpcError("bad_request", `'${addr}' must be host:port, without a path`);
-  return trimmed;
-}

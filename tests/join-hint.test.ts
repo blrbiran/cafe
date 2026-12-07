@@ -42,7 +42,7 @@ describe("Settings shows how to join this Root", () => {
 
 // #95: a Root with several interfaces (LAN + VPN) is reached at a different address from each network.
 // Offer every candidate unless the person set `advertise`, and the leaf must name all of them (#91).
-import { joinAddresses } from "../packages/daemon/src/daemon.ts";
+import { joinAddresses } from "../packages/daemon/src/net/addresses.ts";
 import { sanList } from "../packages/daemon/src/tls/certs.ts";
 
 describe("join addresses on a multi-interface Root (#95)", () => {

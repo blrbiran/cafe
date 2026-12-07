@@ -15,7 +15,8 @@ import { CreateOrderParams, Methods, rosterDriftSummary, sameJson, TeamSpec, typ
 import { rosterDrift } from "./team-drift.ts";
 import { loadTeamMember, readCafeFile } from "@cafe/protocol/cafe-file";
 import { RpcError } from "@cafe/protocol/peer";
-import { joinCommandsFor, type Daemon } from "./daemon.ts";
+import { joinCommandsFor } from "./net/addresses.ts";
+import type { Daemon } from "./daemon.ts";
 import { homeId, loadConfig, saveConfig } from "./config.ts";
 import { eventMatches, parseEventFilter, replayAfter } from "./events.ts";
 import { orderCloseView } from "./event-preparation.ts";

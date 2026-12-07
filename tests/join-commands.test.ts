@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { inviteText } from "../packages/cli/src/join-text.ts";
-import { joinCommandsFor } from "../packages/daemon/src/daemon.ts";
+import { joinCommandsFor } from "../packages/daemon/src/net/addresses.ts";
 
 // #247: the Root mints ONE one-use invite. Giving it to every address looked like four commands to
 // try; the wrong pick can consume the redemption and strand the rest. Deterministic, independent of
