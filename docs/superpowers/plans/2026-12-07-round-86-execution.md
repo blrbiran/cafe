@@ -30,7 +30,7 @@
 
 - `tests/replication-position.test.ts` 8 例；`tests/append-io-cost.test.ts` 5 例。
 - 受影响的既有套件：`direct-links`、`clarification-direct`、`host-assignment-relay`、`followup-recovery`、`journal-answers`（冻结答案表）——冻结表抓到了新增字段，按「剥离传输元数据、不动读语义」处理，而不是改期望值。
-- 全量套件结果见 handoff。
+- 全量：291 文件 / 1,796 通过 / 2 跳过后零失败；typecheck 干净；routing 67/67；Web check + build 通过；`scripts/authority-drill.ts` 11/11（其中一处夹具也要修正：它在打戳前克隆 envelope，重放就变成了不同 json）。
 
 ## 账本（实测）
 

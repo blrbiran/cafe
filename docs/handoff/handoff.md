@@ -258,12 +258,13 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **Resume here.** 先看 [v5 总纲与评审记录](../superpowers/specs/2026-12-07-cafe-architecture-master-plan-v5-design.md)、[本轮执行记录](../superpowers/plans/2026-12-07-round-86-execution.md)、[P2.2 计划](../superpowers/plans/2026-12-07-p22-cursor-replication.md)。接手时分别现查本地 `main`、远端 `main` 与运行进程；不要按文档抄 HEAD 或部署状态。
 - **用户拍板（2026-12-07）。** 顺序先 Phase 2（跨 Host 复制）再 Phase 3（`OrderCore`）。本轮授权：做完整轮、local merge 到 `main`、push 一次。
 - **实测缺陷（本轮修的，不是设计推测）。** ①`readJournalFile` 的页预算写成 `next - from`，而 `next` 只在消费整行时前进——**「每次访问 2 MiB 有界导入」从来没有生效**，任何首次读都是整文件同步解析。②`importFile` 只读一页就把整文件签名记成「已导入」，修好①之后会**静默截断** >2 MiB 的 Thread；现在签名只在 `page.complete` 时写，导入调用循环到 EOF。③`exportEvents` 每次 append 对整文件算 SHA-256。④导入时每行一次 `MAX(origin_seq)`，12,000 行 17.8 s。
-- **修复后实测（单 Thread，500 B 事件）。** append 中位：0.54→3.72 ms（1k→9k，线性）变成 **0.29→0.28 ms（平坦）**；12,000 行首次导入 17.8 s → **0.26 s**。门禁是确定性的（`journalReadStats` 字节/哈希调用=0），不是计时比值。
+- **修复后实测（单 Thread，500 B 事件）。** append 中位：0.54→3.72 ms（1k→9k，线性）变成 **0.29→0.28 ms（平坦）**；12,000 行首次导入 17.8 s → **0.26 s**。门禁是确定性的（`journalIoStats` 字节/哈希调用=0），不是计时比值。
 - **P2.1 复制位置。** `events` 增加 `origin_host`/`origin_seq`，唯一键 **`(thread_id, origin_host, origin_seq)`**；`replication_cursor`、`readOriginEventsSince`、`advanceReplicationCursor`、`originsOf`、`replicationLag`。pair 由**产生**事件的 Host 分配并**写回 envelope**，随 fan-out 与导出传播；接收方保留原值不重编号。位置冲突抛错，`event_id` 去重不变。`/api/health.metrics.eventAuthority.replicationLag` 给出每个 `(Thread, origin)` 的落后量。
 - **评审（4 CRITICAL）。** 独立子代理抓到的都已修或写进 spec：索引缺 `thread_id`（实现时真踩中，`direct-links` 红）、中继重编号、页预算从未生效、游标设计的三个缺口（新 origin 发现 / 在线实时触发 / child→Root 方向）。**P2.2 因此没有实施**——照初稿会静默漏事件。
 - **P2.2 的三个必做缺口（下一轮入口）。** ① 新 origin 发现：`threadEventsSince` 响应必须带 `origins[]`，或 Root 快照带 origins。② 在线实时触发：`daemon.ts:1622`、`7694` 两处即时推送要改走 `publishRecordedEvent` 的 `threadEvent`，否则删掉 `threadBackfill` 后报告要等重连。③ child→Root：子 Host 重连时先发「我有这些 Thread 的新事件」摘要，Root 再按 origin 拉。
 - **评审建议的另一种顺序（未采纳，已记录）。** 评审论证 `reduce` 只依赖本地 `seq`、与跨 Host 复制正交，建议 2a（P2.0/P2.1）→ Phase 3（本地 reducer）→ 2b（游标复制）。论证成立；下一轮若想更早拿到减量，应先切 Phase 3。
-- **故意没做。** 生产 `~/.cafe` 的任何操作；P2.2 线级替换；`origin_host` 在明文网络仍是 `host` slug（评审建议持久化一个与 TLS 无关的 `hostId`，列 P2.2 前置）。
+- **验证。** 全量 **291 文件 / 1,796 通过 / 2 跳过**，零失败；`typecheck` 干净；`routing:eval` 67/67；Web check + build 通过；`node scripts/authority-drill.ts` **11/11**。process 组（`bridge`、`cli-*`）在并发跑全量时会因资源竞争间歇失败，隔离运行均通过——这是既有现象，不是本轮引入。
+- **账本。** 产品 42,625 → 44,736（**+2,111**）、测试 35,767 → 36,693（+926）、`store.ts` 2,226 → 2,438、`daemon.ts` 9,008 → 9,021。**本轮是净增**：增量全是 P2.1 的新功能与测试；删臂属于 P2.2 与 Phase 3，本轮一条旧臂都没删。P2.0 单独看净增约 10 行，但把 append 的历史斜率从线性变成平坦。
 - **Ledger recommendations（外部台账未读未改）:**
   - #319 → keep open. 记录 P2.0 的三个实测缺陷与修复读数、P2.1 复制位置、评审的 4 CRITICAL 与修订。无跨 Host 复测、无全仓减半。
   - #321 → keep open. 无新持久提交链证据。

@@ -37,8 +37,10 @@ async function main() {
     const orderId = "drill-order";
     const push = (env: ThreadEnvelope) => store.appendEvent(file, env);
     const first = created(orderId, threadId);
-    const retryDuplicate = JSON.parse(JSON.stringify(first)) as ThreadEnvelope;
     push(first);
+    // Round 86: `appendEvent` stamps the replication position onto the envelope, so a replay of the
+    // same event must clone it *after* the write, or the json differs and is (correctly) a conflict.
+    const retryDuplicate = JSON.parse(JSON.stringify(first)) as ThreadEnvelope;
     push({ eventId: "assigned-1", host: "drill", at: Date.now(), threadId, orderId, event: { type: "order.assigned", assignment: { assignmentId: "as-1", targetAgentId: "a", targetHostId: "drill", bodyHash: "0".repeat(64) } } } as unknown as ThreadEnvelope);
     push({ eventId: "delivered-1", host: "drill", at: Date.now(), threadId, orderId, event: { type: "order.delivered", agentId: "a", assignmentId: "as-1" } } as unknown as ThreadEnvelope);
     push({ eventId: "acked-1", host: "drill", at: Date.now(), threadId, orderId, event: { type: "order.acked", agentId: "a", assignmentId: "as-1" } } as unknown as ThreadEnvelope);
