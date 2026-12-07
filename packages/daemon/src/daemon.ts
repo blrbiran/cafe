@@ -10,7 +10,7 @@ import WebSocket from "ws";
 import { isAssignedOrigin, isRecordedOwner, matchesAcceptedReply } from "./domain/assignment-evidence.ts";
 import { projectOrderResult } from "./domain/order-result.ts";
 import type { OrderFacts } from "./order-facts.ts";
-import { applyThreadState, isContentActivity } from "./domain/thread-state.ts";
+import { applyThreadState, isContentActivity, newThreadMeta } from "./domain/thread-state.ts";
 import {
   armFromState,
   finalizeReplay,
@@ -6678,30 +6678,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     let meta = this.metas.get(env.threadId) ?? this.store.getThread(env.threadId);
     if (!meta) {
       if (ev.type !== "order.created" && ev.type !== "order.replaced") return undefined;
-      meta = {
-        threadId: env.threadId,
-        orderId: env.orderId,
-        kind: ev.order.kind,
-        ...(ev.order.channel ? { channel: ev.order.channel } : {}),
-        ...(ev.order.parentThreadId ? { parentThreadId: ev.order.parentThreadId } : {}),
-        ...(ev.order.parentOrderId ? { parentOrderId: ev.order.parentOrderId } : {}),
-        ...(ev.order.parentOwnerVerified ? { parentOwnerVerified: true as const } : {}),
-        ...(ev.order.needsHuman ? { clarification: { orderId: ev.order.orderId, question: ev.order.body } } : {}),
-        from: ev.order.from,
-        orderHost: ev.order.from.host,
-        ...(ev.order.origin ? { origin: ev.order.origin } : {}),
-        ...(ev.order.via ? { via: ev.order.via } : {}),
-        ...(ev.order.provenanceVerified !== undefined ? { provenanceVerified: ev.order.provenanceVerified } : {}),
-        targets: [],
-        status: "routing",
-        summary: summarize(ev.order.body),
-        summaryTurn: ev.order.turn,
-        createdAt: ev.order.createdAt,
-        file: this.store.threadFile(env.threadId, ev.order.createdAt),
-        turns: 0,
-        replies: [],
-        declines: [],
-      };
+      meta = newThreadMeta(env, this.store.threadFile(env.threadId, ev.order.createdAt), summarize);
     }
     this.metas.set(env.threadId, meta);
     meta.lastActivityAt = env.at;

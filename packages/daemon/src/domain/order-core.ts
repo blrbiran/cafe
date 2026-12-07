@@ -298,8 +298,9 @@ function onCommand(state: OrderState, input: Extract<OrderInput, { kind: "comman
   switch (input.command) {
     case "dispatch-start": {
       if (!input.agentId) return { state, effects };
+      // Live `dispatch` set `pending` unconditionally before any I/O; keep that exact write.
       const targets = new Map(state.targets);
-      if (!targets.has(input.agentId)) targets.set(input.agentId, "pending");
+      targets.set(input.agentId, "pending");
       const next = { ...state, targets };
       // A dispatch that begins after the deadline is the deadline, not a delivery (live: `dispatch`
       // calls `finishOnDeadline` synchronously).

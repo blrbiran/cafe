@@ -31,6 +31,42 @@ export function isContentActivity(event: ThreadEventBody): boolean {
   return CONTENT_ACTIVITY_EVENTS.has(event.type);
 }
 
+/**
+ * The initial row for a Thread, before `applyThreadState` folds the creating event into it.
+ * It lives here so the live path and any future rebuild create a Thread the same way; the caller
+ * owns the file path, caching and I/O.
+ */
+export function newThreadMeta(env: ThreadEnvelope, file: string, summarize: (body: string) => string): ThreadMeta {
+  if (env.event.type !== "order.created" && env.event.type !== "order.replaced") {
+    throw new Error("a Thread is created by order.created or order.replaced");
+  }
+  const order = env.event.order;
+  return {
+    threadId: env.threadId,
+    orderId: env.orderId,
+    kind: order.kind,
+    ...(order.channel ? { channel: order.channel } : {}),
+    ...(order.parentThreadId ? { parentThreadId: order.parentThreadId } : {}),
+    ...(order.parentOrderId ? { parentOrderId: order.parentOrderId } : {}),
+    ...(order.parentOwnerVerified ? { parentOwnerVerified: true as const } : {}),
+    ...(order.needsHuman ? { clarification: { orderId: order.orderId, question: order.body } } : {}),
+    from: order.from,
+    orderHost: order.from.host,
+    ...(order.origin ? { origin: order.origin } : {}),
+    ...(order.via ? { via: order.via } : {}),
+    ...(order.provenanceVerified !== undefined ? { provenanceVerified: order.provenanceVerified } : {}),
+    targets: [],
+    status: "routing",
+    summary: summarize(order.body),
+    summaryTurn: order.turn,
+    createdAt: order.createdAt,
+    file,
+    turns: 0,
+    replies: [],
+    declines: [],
+  };
+}
+
 /** Transition the owned projection in place; the caller owns activity, caching and I/O. */
 export function applyThreadState(meta: ThreadMeta, env: ThreadEnvelope, addr: (id: string) => string | undefined, summarize: (body: string) => string): void {
   const ev = env.event;
