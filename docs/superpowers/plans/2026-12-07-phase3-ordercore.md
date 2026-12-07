@@ -47,11 +47,11 @@
   - `finalizeReplay(state, ctx): { state; effects }`
   - `settledStatus` reused from `./settlement.ts`.
 
-- [ ] **Step 1: Write the failing tests** in `tests/order-core.test.ts`: one `it` per §5.3 row — acked-from-pending only; heartbeat only from acked and counts progress; final reply → done+replied+grace only when multicast not collect:all; non-final reply arms heartbeat; declined from pending/acked only and dispatches next candidate on unicast; dispatch-failed only with matching assignment; `fail-target` marks failed; deadline idle/hard/notice/collect-all skip semantics; grace marks skipped without bookkeeping; ack timeout probes then fails (non-clarification); clarification ack timeout emits `retry-ack`; closed state ignores every later input; `resume` sets `lastProgressAt = now` only when some target is acked.
-- [ ] **Step 2: Run `npx vitest run tests/order-core.test.ts`** — expect failure (module missing).
-- [ ] **Step 3: Implement `order-core.ts`** with the shapes above; transitions in one `switch`; deadline computation in one helper reproducing `armDeadline` (notice and broadcast from `createdAt`, explicit `deadlineMs` absolute, unicast idle from `lastProgressAt`, `hardDeadlineAt` cap); comment each branch with the live code it replaces.
-- [ ] **Step 4: Run the unit test** — expect PASS.
-- [ ] **Step 5: Commit** `feat(domain): add pure OrderCore reducer`.
+- [x] **Step 1: Write the failing tests** in `tests/order-core.test.ts`: one `it` per §5.3 row — acked-from-pending only; heartbeat only from acked and counts progress; final reply → done+replied+grace only when multicast not collect:all; non-final reply arms heartbeat; declined from pending/acked only and dispatches next candidate on unicast; dispatch-failed only with matching assignment; `fail-target` marks failed; deadline idle/hard/notice/collect-all skip semantics; grace marks skipped without bookkeeping; ack timeout probes then fails (non-clarification); clarification ack timeout emits `retry-ack`; closed state ignores every later input; `resume` sets `lastProgressAt = now` only when some target is acked.
+- [x] **Step 2: Run `npx vitest run tests/order-core.test.ts`** — expect failure (module missing).
+- [x] **Step 3: Implement `order-core.ts`** with the shapes above; transitions in one `switch`; deadline computation in one helper reproducing `armDeadline` (notice and broadcast from `createdAt`, explicit `deadlineMs` absolute, unicast idle from `lastProgressAt`, `hardDeadlineAt` cap); comment each branch with the live code it replaces.
+- [x] **Step 4: Run the unit test** — expect PASS.
+- [x] **Step 5: Commit** `feat(domain): add pure OrderCore reducer`.
 
 ---
 
@@ -65,12 +65,12 @@
 - Consumes: Task 1's reducer and types.
 - Produces on `Daemon`: `private orderInput(t, input, opts?): void`, `private orderContext(): OrderContext`, `private runOrderEffects(t, effects): void`, `private closeOrder(t, status): void`, `private syncOrderTimers(t): void`.
 
-- [ ] **Step 1: Add `state: OrderState` to `Tracking`; convert every read/write of `targets`/`candidates`/`replied`/`status`/`lastProgressAt`/`hardDeadlineAt`/`deadlineAt` to the state field** (grep `t.targets`, `t.status`, `t.replied`, `t.candidates`).
-- [ ] **Step 2: `orderInput` = reduce → assign `t.state` → `runOrderEffects` → `syncOrderTimers`; `runOrderEffects` maps effects: emit (internal events with `skipTrack` as today), dispatch, probe (skip when busy), arm-ack/arm-heartbeat/clear (setTimeout handles), retry-ack (clarification branch of today's `armAck`), close (`closeOrder`).**
-- [ ] **Step 3: Route every mutation path through inputs**: `dispatch()` sends `dispatch-start` before its I/O and `dispatch-verified` after commit/deliver; the 7 synchronous `targetFailed` calls become `fail-target` inputs; `onPeerClosed` sends `fail-target`; `agentEvent` sends `ensure-target`; `cancel`/`cascade` send `cancel`; creation sets `initialOrderState` and lets the `order.routed` event set decision/targets/deadline, sending `timer:deadline` when the route is already expired.
-- [ ] **Step 4: Delete `track`, `targetFailed`, `finishGrace`, `finishOnDeadline`, `maybeClose`; `armDeadline`/`armGrace` read `state.deadlineAt`/`state.graceAt`; timer callbacks send `timer` inputs.**
-- [ ] **Step 5: Run `deadline-progress`, `routing-grace`, `unicast-deadline`, `notice-close`, `e2e`, `stop-peer-close`** — expect PASS; then `npm run typecheck`.
-- [ ] **Step 6: Commit** `refactor(order): route live delivery through OrderCore`.
+- [x] **Step 1: Add `state: OrderState` to `Tracking`; convert every read/write of `targets`/`candidates`/`replied`/`status`/`lastProgressAt`/`hardDeadlineAt`/`deadlineAt` to the state field** (grep `t.targets`, `t.status`, `t.replied`, `t.candidates`).
+- [x] **Step 2: `orderInput` = reduce → assign `t.state` → `runOrderEffects` → `syncOrderTimers`; `runOrderEffects` maps effects: emit (internal events with `skipTrack` as today), dispatch, probe (skip when busy), arm-ack/arm-heartbeat/clear (setTimeout handles), retry-ack (clarification branch of today's `armAck`), close (`closeOrder`).**
+- [x] **Step 3: Route every mutation path through inputs**: `dispatch()` sends `dispatch-start` before its I/O and `dispatch-verified` after commit/deliver; the 7 synchronous `targetFailed` calls become `fail-target` inputs; `onPeerClosed` sends `fail-target`; `agentEvent` sends `ensure-target`; `cancel`/`cascade` send `cancel`; creation sets `initialOrderState` and lets the `order.routed` event set decision/targets/deadline, sending `timer:deadline` when the route is already expired.
+- [x] **Step 4: Delete `track`, `targetFailed`, `finishGrace`, `finishOnDeadline`, `maybeClose`; `armDeadline`/`armGrace` read `state.deadlineAt`/`state.graceAt`; timer callbacks send `timer` inputs.**
+- [x] **Step 5: Run `deadline-progress`, `routing-grace`, `unicast-deadline`, `notice-close`, `e2e`, `stop-peer-close`** — expect PASS; then `npm run typecheck`.
+- [x] **Step 6: Commit** `refactor(order): route live delivery through OrderCore`.
 
 ---
 
@@ -83,12 +83,12 @@
 **Interfaces:**
 - Consumes: Task 1's `initialOrderState`/`reduceOrder`/`finalizeReplay`; Task 2's `orderInput` executor pieces.
 
-- [ ] **Step 1: `recover()` builds `initialOrderState(order, { decision: journalDecision, targets, deadlineAt })`, folds events, sends `resume`, calls `finalizeReplay`, assigns `t.state`, runs its `emit`/`clear` effects, then `armFromState`.**
-- [ ] **Step 2: `finalizeReplay` returns three terminal cases: needsHuman → done; no decision and no clarification route → `order.failed("daemon restarted before routing finished")` + close failed; settled → close that status. It never arms grace.**
-- [ ] **Step 3: Keep the shell-only replay steps: `resumeReplacementDispatch` for an undelivered replaced target, `acceptAgentFinal`, historical `recordOutcome`; delete the per-target loop, `lastProgressAt` backfill and deadline recomputation.**
-- [ ] **Step 4: Flip `APPLY_LIVE_SEMANTICS = true`** in `tests/order-recovery-answers.test.ts`.
-- [ ] **Step 5: Run the recovery suites** — expect PASS with the three declared rows changed.
-- [ ] **Step 6: Commit** `refactor(order): fold recovery through OrderCore`.
+- [x] **Step 1: `recover()` builds `initialOrderState(order, { decision: journalDecision, targets, deadlineAt })`, folds events, sends `resume`, calls `finalizeReplay`, assigns `t.state`, runs its `emit`/`clear` effects, then `armFromState`.**
+- [x] **Step 2: `finalizeReplay` returns three terminal cases: needsHuman → done; no decision and no clarification route → `order.failed("daemon restarted before routing finished")` + close failed; settled → close that status. It never arms grace.**
+- [x] **Step 3: Keep the shell-only replay steps: `resumeReplacementDispatch` for an undelivered replaced target, `acceptAgentFinal`, historical `recordOutcome`; delete the per-target loop, `lastProgressAt` backfill and deadline recomputation.**
+- [x] **Step 4: Flip `APPLY_LIVE_SEMANTICS = true`** in `tests/order-recovery-answers.test.ts`.
+- [x] **Step 5: Run the recovery suites** — expect PASS with the three declared rows changed.
+- [x] **Step 6: Commit** `refactor(order): fold recovery through OrderCore`.
 
 ---
 
@@ -98,17 +98,17 @@
 - Modify: `packages/daemon/src/domain/thread-state.ts` (or new `domain/thread-meta.ts`), `daemon.ts:6699-6735`
 - Test: existing `journal-answers`, `thread-paging`, `order-facts`
 
-- [ ] **Step 1: Move meta creation into `newThreadMeta(env, file)` in domain; `updateMeta` calls it and then `applyThreadState`; delete the duplicated initial fields.**
-- [ ] **Step 2: Run affected suites + full `npm test`; typecheck.**
-- [ ] **Step 3: Commit** `refactor(thread): create ThreadMeta in one place`.
+- [x] **Step 1: Move meta creation into `newThreadMeta(env, file)` in domain; `updateMeta` calls it and then `applyThreadState`; delete the duplicated initial fields.**
+- [x] **Step 2: Run affected suites + full `npm test`; typecheck.**
+- [x] **Step 3: Commit** `refactor(thread): create ThreadMeta in one place`.
 
 ---
 
 ### Task 5: Bookkeeping and docs
 
-- [ ] **Step 1: Run the full gate**: `npm test`, `npm run typecheck`, `npm run routing:eval`, `npm run check --workspace @cafe/web && npm run build:web`, `node scripts/authority-drill.ts`.
-- [ ] **Step 2: Record the line ledger** (`daemon.ts` before/after, deleted methods, net delta) in the execution doc and handoff.
-- [ ] **Step 3: Commit** docs.
+- [x] **Step 1: Run the full gate**: `npm test`, `npm run typecheck`, `npm run routing:eval`, `npm run check --workspace @cafe/web && npm run build:web`, `node scripts/authority-drill.ts`.
+- [x] **Step 2: Record the line ledger** (`daemon.ts` before/after, deleted methods, net delta) in the execution doc and handoff.
+- [x] **Step 3: Commit** docs.
 
 ## Self-Review
 
@@ -116,3 +116,13 @@
 - Spec §5.2 branch 2 keys off "no routed event"; the plan keys off `state.decision` / journal decision, which is also correct for a replacement whose route is synthesized from `created.decision` (review finding N4).
 - Live creation is covered by `initialOrderState` + the `order.routed` event + `dispatch-start` (review finding N2); `ensure-target` covers `agentEvent:1811` (N3).
 - Clarification ack timeout is a distinct `retry-ack` effect, not `probe`+fail (N5).
+
+---
+
+## Outcome (2026-12-07)
+
+All five tasks landed on `refactor/319-phase3-ordercore`; see
+[Round 87 execution record](2026-12-07-round-87-execution.md). Measured ledger: product +362,
+tests +305, `daemon.ts` −65. The plan's +70..150 estimate was too low; the reducer plus effects
+and the 23 unit tests cost more than the deleted 210 lines. This slice buys one implementation
+and a provable replay equivalence, not line count.
