@@ -737,7 +737,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.digestTimer.unref?.();
       this.followupProjectionTimer = setInterval(() => {
         try {
-          const batch = recoverFollowupBatch(this.store, { limit: 16, after: this.followupProjectionCursor, addressOf: (agentId) => this.registry.get(agentId)?.address });
+          const batch = recoverFollowupBatch(this.store, { limit: 16, after: this.followupProjectionCursor, incompleteOnly: true, addressOf: (agentId) => this.registry.get(agentId)?.address });
           this.followupProjectionCursor = batch.next;
           for (const meta of batch.updated) if (this.metas.has(meta.threadId)) this.metas.set(meta.threadId, meta);
           if (batch.unavailable.length) this.log(`follow-up projection journals unavailable: ${batch.unavailable.join(", ")}`);

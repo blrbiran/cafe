@@ -64,8 +64,8 @@ export function projectFollowupEvent(store: Store, meta: ThreadMeta, env: Thread
   return isDeepStrictEqual(meta.followupOutcome, outcome) ? undefined : projected;
 }
 
-export function recoverFollowupBatch(store: Store, options: { limit: number; after?: { createdAt: number; threadId: string }; maxBytesPerThread?: number; maxEventsPerThread?: number; addressOf?: (agentId: string) => string | undefined }): { processed: number; unavailable: string[]; updated: ThreadMeta[]; next?: { createdAt: number; threadId: string } } {
-  const threads = store.threadsForFollowupProjection(options.after, options.limit);
+export function recoverFollowupBatch(store: Store, options: { limit: number; after?: { createdAt: number; threadId: string }; maxBytesPerThread?: number; maxEventsPerThread?: number; addressOf?: (agentId: string) => string | undefined; incompleteOnly?: boolean }): { processed: number; unavailable: string[]; updated: ThreadMeta[]; next?: { createdAt: number; threadId: string } } {
+  const threads = store.threadsForFollowupProjection(options.after, options.limit, { incompleteOnly: options.incompleteOnly === true });
   let processed = 0;
   const unavailable: string[] = [];
   const updated: ThreadMeta[] = [];

@@ -209,6 +209,18 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS thread_participants_agent ON thread_participants(agent_id, thread_id);
       CREATE INDEX IF NOT EXISTS threads_status_created_id ON threads(status, created_at, thread_id);
+      -- Round 88 (#319 v6 P6.2): derived per-channel counters, maintained by putThread/deleteThreads.
+      -- Derived and rebuildable: an empty table means "not built yet" and the readers fall back.
+      CREATE TABLE IF NOT EXISTS channel_stats (
+        channel TEXT PRIMARY KEY,
+        threads INTEGER NOT NULL DEFAULT 0,
+        last_activity INTEGER NOT NULL DEFAULT 0,
+        content_activity INTEGER NOT NULL DEFAULT 0,
+        done INTEGER NOT NULL DEFAULT 0,
+        failed INTEGER NOT NULL DEFAULT 0,
+        cancelled INTEGER NOT NULL DEFAULT 0,
+        open INTEGER NOT NULL DEFAULT 0
+      );
       CREATE TABLE IF NOT EXISTS registry (
         agent_id TEXT PRIMARY KEY,
         record TEXT NOT NULL
@@ -1848,13 +1860,69 @@ export class Store {
   /** Upsert one Thread's metadata; returns the serialized bytes (for /api/health counters). */
   putThread(meta: ThreadMeta): number {
     const json = JSON.stringify(meta);
+    // Round 88 (#319 v6 P6.2): keep the per-channel counters current in the same write. The previous
+    // row decides whether this is a new Thread, a status change or just an activity bump.
+    const prior = this.db.prepare("SELECT channel, status FROM threads WHERE thread_id = ?").get(meta.threadId) as { channel: string | null; status: string } | undefined;
     this.db
       .prepare("INSERT INTO threads(thread_id, created_at, status, channel, last_activity, content_activity, parent_thread_id, parent_order_id, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET status=excluded.status, channel=excluded.channel, last_activity=excluded.last_activity, content_activity=excluded.content_activity, parent_thread_id=excluded.parent_thread_id, parent_order_id=excluded.parent_order_id, meta=excluded.meta")
       .run(meta.threadId, meta.createdAt, meta.status, meta.channel ?? "default", meta.lastActivityAt ?? meta.createdAt, meta.contentActivityAt ?? meta.lastActivityAt ?? meta.createdAt, meta.parentThreadId ?? null, meta.parentOrderId ?? null, json);
+    this.bumpChannelStats(meta, prior, +1);
     // #255: refresh the participant index alongside the row. A caller may already hold a
     // transaction (saveFollowupProjection), so this is one statement, never a nested BEGIN.
     this.writeParticipants(meta.threadId, threadParticipants(meta));
     return Buffer.byteLength(json);
+  }
+
+  /**
+   * Round 88 (#319 v6 P6.2): one upsert per Thread write instead of a full-table GROUP BY per list.
+   *
+   * The counters are derived and rebuildable: `channelStats()`/`channelOutcomes()` fall back to the
+   * table when no counter row exists (a home written before this table). Only counts live here —
+   * the activity columns are answered by an indexed MAX, so deletes and old-timestamp re-projections
+   * stay correct without a scan.
+   */
+  private bumpChannelStats(meta: ThreadMeta, prior: { channel: string | null; status: string } | undefined, sign: 1 | -1): void {
+    const channel = meta.channel ?? "default";
+    const bucket = (status: string) => (status === "done" || status === "failed" || status === "cancelled" ? status : "open");
+    if (sign === -1) {
+      const priorChannel = prior?.channel ?? channel;
+      this.db.prepare(`UPDATE channel_stats SET threads = MAX(0, threads - 1), ${bucket(prior?.status ?? meta.status)} = MAX(0, ${bucket(prior?.status ?? meta.status)} - 1) WHERE channel = ?`).run(priorChannel);
+      this.db.prepare("DELETE FROM channel_stats WHERE channel = ? AND threads = 0").run(priorChannel);
+      this.refreshChannelTimes(priorChannel);
+      return;
+    }
+    this.db.prepare("INSERT INTO channel_stats(channel, threads) VALUES (?, 0) ON CONFLICT(channel) DO NOTHING").run(channel);
+    if (!prior) {
+      this.db.prepare(`UPDATE channel_stats SET threads = threads + 1, ${bucket(meta.status)} = ${bucket(meta.status)} + 1 WHERE channel = ?`).run(channel);
+      this.refreshChannelTimes(channel);
+      return;
+    }
+    const priorChannel = prior.channel ?? "default";
+    if (priorChannel !== channel) {
+      this.db.prepare(`UPDATE channel_stats SET threads = MAX(0, threads - 1), ${bucket(prior.status)} = MAX(0, ${bucket(prior.status)} - 1) WHERE channel = ?`).run(priorChannel);
+      this.db.prepare("DELETE FROM channel_stats WHERE channel = ? AND threads = 0").run(priorChannel);
+      this.db.prepare(`UPDATE channel_stats SET threads = threads + 1, ${bucket(meta.status)} = ${bucket(meta.status)} + 1 WHERE channel = ?`).run(channel);
+      this.refreshChannelTimes(priorChannel);
+      this.refreshChannelTimes(channel);
+      return;
+    }
+    if (bucket(prior.status) !== bucket(meta.status)) {
+      this.db.prepare(`UPDATE channel_stats SET ${bucket(prior.status)} = MAX(0, ${bucket(prior.status)} - 1), ${bucket(meta.status)} = ${bucket(meta.status)} + 1 WHERE channel = ?`).run(channel);
+    }
+    this.refreshChannelTimes(channel);
+  }
+
+  /**
+   * Recompute one channel's two time columns from the table. An indexed MAX over
+   * `(channel, last_activity DESC)` / `(channel, content_activity DESC)`, so this is a seek, not a
+   * scan, and it is exact — the reason the columns live here rather than being stamped with `MAX()`.
+   */
+  private refreshChannelTimes(channel: string): void {
+    const row = this.db.prepare(
+      "SELECT MAX(COALESCE(last_activity, created_at)) AS at, MAX(COALESCE(content_activity, last_activity, created_at)) AS content FROM threads WHERE channel = ?",
+    ).get(channel) as { at: number | null; content: number | null } | undefined;
+    if (!row) return;
+    this.db.prepare("UPDATE channel_stats SET last_activity = ?, content_activity = ? WHERE channel = ?").run(row.at ?? 0, row.content ?? 0, channel);
   }
 
   /** Replace one Thread's participant set in a single statement (safe inside an open transaction). */
@@ -1946,11 +2014,19 @@ export class Store {
   }
 
   /** All Threads in stable pages for the bounded journal projection worker. */
-  threadsForFollowupProjection(after: { createdAt: number; threadId: string } | undefined, limit: number): ThreadMeta[] {
+  threadsForFollowupProjection(after: { createdAt: number; threadId: string } | undefined, limit: number, opts: { incompleteOnly?: boolean } = {}): ThreadMeta[] {
     const n = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 1000) : 100;
+    // Round 88 (#319 v6 P6.2): the repair sweep used to walk every Thread forever, because the
+    // caller restarted its keyset cursor at the end of each pass. A Thread whose projection is
+    // already complete needs no further pass — the live write path keeps it current — so the sweep
+    // asks only for Threads with no progress row or `complete = 0`.
+    const incomplete = opts.incompleteOnly
+      ? "FROM threads t LEFT JOIN followup_projection_progress p ON p.thread_id = t.thread_id WHERE (p.thread_id IS NULL OR p.complete = 0)"
+      : "FROM threads t WHERE 1";
+    const tail = opts.incompleteOnly ? "t.meta, t.created_at, t.thread_id" : "t.meta";
     const rows = (after
-      ? this.db.prepare("SELECT meta FROM threads WHERE (created_at > ? OR (created_at = ? AND thread_id > ?)) ORDER BY created_at, thread_id LIMIT ?").all(after.createdAt, after.createdAt, after.threadId, n)
-      : this.db.prepare("SELECT meta FROM threads ORDER BY created_at, thread_id LIMIT ?").all(n)) as { meta: string }[];
+      ? this.db.prepare(`SELECT ${tail} ${incomplete} AND (t.created_at > ? OR (t.created_at = ? AND t.thread_id > ?)) ORDER BY t.created_at, t.thread_id LIMIT ?`).all(after.createdAt, after.createdAt, after.threadId, n)
+      : this.db.prepare(`SELECT ${tail} ${incomplete} ORDER BY t.created_at, t.thread_id LIMIT ?`).all(n)) as { meta: string }[];
     return rows.map((row) => threadMeta(row.meta));
   }
 
@@ -2077,18 +2153,62 @@ export class Store {
 
   /** Per-channel counts for /api/channels (v4-11). */
   channelStats(): { channel: string; threads: number; lastActivityAt: number; contentActivityAt: number }[] {
+    // Round 88 (#319 v6 P6.2): one row per channel instead of a full-table GROUP BY per list request.
+    // A delete or a channel move recomputes that channel's two time columns from the table (an
+    // indexed MAX), so `MAX` here is exact even when a Thread is removed or re-projected.
+    const rows = this.db.prepare("SELECT channel, threads, last_activity, content_activity FROM channel_stats").all() as {
+      channel: string; threads: number; last_activity: number; content_activity: number;
+    }[];
+    if (!rows.length) return this.channelStatsFromTable();
+    // #119/#261: `contentActivityAt` ignores lease events, so a heartbeat is not "the channel was used".
+    return rows.map((r) => ({ channel: r.channel, threads: r.threads, lastActivityAt: r.last_activity, contentActivityAt: r.content_activity }));
+  }
+
+  /** The full-table answer, kept for the one-time rebuild and as a correctness oracle in tests. */
+  channelStatsFromTable(): { channel: string; threads: number; lastActivityAt: number; contentActivityAt: number }[] {
     const rows = this.db.prepare("SELECT COALESCE(channel, 'default') AS channel, COUNT(*) AS n, MAX(COALESCE(last_activity, created_at)) AS at, MAX(COALESCE(content_activity, last_activity, created_at)) AS content FROM threads GROUP BY COALESCE(channel, 'default')").all() as {
       channel: string;
       n: number;
       at: number;
       content: number;
     }[];
-    // #119/#261: `contentActivityAt` ignores lease events, so a heartbeat is not "the channel was used".
     return rows.map((r) => ({ channel: r.channel, threads: r.n, lastActivityAt: r.at, contentActivityAt: r.content }));
+  }
+
+  /** Build the derived counters from the table once (old home, or after a corrupt counter row). */
+  rebuildChannelStats(): void {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.exec("DELETE FROM channel_stats");
+      const rows = this.db.prepare("SELECT COALESCE(channel, 'default') AS channel, status AS status, COUNT(*) AS n FROM threads GROUP BY COALESCE(channel, 'default'), status").all() as {
+        channel: string; status: string; n: number;
+      }[];
+      const channels = new Set<string>();
+      for (const row of rows) {
+        const bucket = row.status === "done" || row.status === "failed" || row.status === "cancelled" ? row.status : "open";
+        this.db.prepare("INSERT INTO channel_stats(channel, threads) VALUES (?, 0) ON CONFLICT(channel) DO NOTHING").run(row.channel);
+        this.db.prepare(`UPDATE channel_stats SET threads = threads + ?, ${bucket} = ${bucket} + ? WHERE channel = ?`).run(row.n, row.n, row.channel);
+        channels.add(row.channel);
+      }
+      for (const channel of channels) this.refreshChannelTimes(channel);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   /** Terminal outcome counts per channel, so a health view can show a failure rate (#190). */
   channelOutcomes(): Map<string, { done: number; failed: number; cancelled: number; open: number }> {
+    const rows = this.db.prepare("SELECT channel, done, failed, cancelled, open FROM channel_stats").all() as {
+      channel: string; done: number; failed: number; cancelled: number; open: number;
+    }[];
+    if (!rows.length) return this.channelOutcomesFromTable();
+    return new Map(rows.map((row) => [row.channel, { done: row.done, failed: row.failed, cancelled: row.cancelled, open: row.open }]));
+  }
+
+  /** The full-table answer, kept for the rebuild and as a correctness oracle in tests. */
+  channelOutcomesFromTable(): Map<string, { done: number; failed: number; cancelled: number; open: number }> {
     const rows = this.db.prepare("SELECT COALESCE(channel, 'default') AS channel, status AS status, COUNT(*) AS n FROM threads GROUP BY COALESCE(channel, 'default'), status").all() as {
       channel: string;
       status: string;
@@ -2143,6 +2263,7 @@ export class Store {
     this.db.exec("BEGIN");
     try {
       for (const m of metas) {
+        this.bumpChannelStats(m, { channel: m.channel ?? "default", status: m.status }, -1);
         del.run(m.threadId);
         delFollowupProgress.run(m.threadId);
         delOwnerDeliveryData.run(m.threadId);

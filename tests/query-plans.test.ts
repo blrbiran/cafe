@@ -31,7 +31,7 @@ function seeded(count: number): Store {
   cleanups.push(() => { store.close(); rmSync(home, { recursive: true, force: true }); });
   const file = store.threadFile("t", at);
   const events: ThreadEnvelope[] = [
-    { eventId: "e0", threadId: "t", orderId: "o1", host: "root", at, event: { type: "order.created", order: { orderId: "o1", threadId: "t", from: { id: "cli:1", address: "cli@root", host: "root" }, body: "q", kind: "order", turn: 1, createdAt: at } } },
+    { eventId: "e0", threadId: "t", orderId: "o1", host: "root", at, event: { type: "order.created", order: { orderId: "o1", threadId: "t", from: { id: "cli:1", address: "cli@root", host: "root" }, body: "q", kind: "order", turn: 1, createdAt: at, chain: [], depth: 0, history: [] } } },
     { eventId: "e1", threadId: "t", orderId: "o1", host: "root", at, event: { type: "order.replied", agentId: "a", text: "answer", final: true } },
     { eventId: "e2", threadId: "t", orderId: "o1", host: "root", at, event: { type: "order.closed", status: "done" } },
   ];
