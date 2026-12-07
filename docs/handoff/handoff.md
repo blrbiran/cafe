@@ -257,6 +257,34 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 91 — #319 v8 第一批（写路径/复制/传输热点 + 首个领域切片，含独立评审返工）
+
+- **Resume here.** 先看 [v8 总纲](../superpowers/specs/2026-12-08-cafe-architecture-master-plan-v8-design.md)（§9 是独立评审记录与逐条采纳）、[本轮执行账本](../superpowers/plans/2026-12-08-round-91-execution.md)。接手时现查 `git log --oneline -10`、`git status --short --branch` 与运行进程；不要按文档抄 HEAD 或部署状态。
+- **用户拍板（2026-12-08 第二轮）。** 优先级 性能 > 技术债少 > 算法好 > 好维护 > 代码量少；遇到必须等人的事就跳过继续做别的；spec 过独立 subagent 评审再实现；每阶段一笔 commit；全部完成后 local merge 到 `main` 并 push 一次。
+- **本轮实测兑现（都是「不随历史变坏」，不是全仓 100×）：**
+  - `putThread`（2,000 Thread / 52 参与者）**4.44 ms → 0.18 ms**：频道活动时间改成写时盖章（只在删除/换频道/时间回退时重算），参与者集合先比对、差量用 `json_each` 一条 SQL。
+  - 复制 tick：`recentThreadsForReplication` 用 `threads.terminal` 生成列+覆盖索引（0.71 → 0.15 ms）；500 次 `originsOf` 合并成一条 `IN`（5.87 → 0.53 ms）。
+  - `fullLatestReply` 从「解码整条 Order」改成索引点读（0.67 → 0.03 ms @500 事件）。
+  - `exportLagSeq` @10,000 Thread 4.24 ms → ~0.002 ms（写时计数，四条路径各有 oracle 用例）。
+  - `/api/*` JSON 压缩：线上 `/api/snapshot` 90,834 B → 17,804 B；CJK 200 Thread 摘要 143×。
+  - `snapshot` 的子 Thread N+1 改成一次批量（`childrenForParents`，保留 threadScoped 的 `parent_order_id` 分裂）。
+- **结构：** 第一个 `store/inbox.ts` 领域切片 + 收紧的 `architecture-boundaries`（store 领域不许 import 组合根/daemon/server）；`server.ts` 的请求原语搬到 `api/http.ts`；supervisor 的原子写搬到 `proc/atomic.ts`；删两个零调用包装与一个重复类型成员。
+- **独立评审的三个 CRITICAL 与处置（务必先读 v8 §9）：**
+  1. **A6 排序语义**：`facts.finalReply` 是「最后追加」，不是「时间最晚」。已新增 `latestFinalReplyByTime`（`at DESC, seq DESC`）给读者，`finalReply` 保持原契约给 `recover`。乱序 backfill 用例在 `tests/latest-final-answer.test.ts`。
+  2. **B3 删除**：`events` 无正文索引列，「短查询走索引且命中集合不变」不可兼得；保留「全扫 + budget + 如实 truncated」。
+  3. **D 鉴权拆两层**：`api()` 只做 transport/loopback/token；operator/isRoot/body 前置在 handler。静态策略表达不了 `/api/metrics` 的 loopback **OR** token 等 8 处例外。
+- **全量：** 303 文件 / 1,868 通过 / 2 跳过，零失败；`typecheck` 干净；墙钟 248.6 s → **183.1 s**。
+- **必须等人 / 下一轮入口（按顺序）：**
+  1. **B3 worker 环境白名单**（v7 遗留）：真实 runtime 依赖哪些变量仍未确认；worker 仍继承 daemon 全量 env（含 `CAFE_TOKEN`）。安全债。
+  2. **C 其余领域**：`events`/`threads`/`journal`/`hosts`/`artifacts`/`stats`/`replication` 未拆；**只有组合根开事务**这条已写进 spec 与 `store/inbox.ts` 的注释，下一片照做。跨域环（`replicationLag` 用 events 与 journal 两域）要先想清楚再拆。
+  3. **D 路由表**：`api()` 仍是 1,459 行的一串 `if`。拆成 `routes.ts` 时必须同时做两层鉴权，并逐条列出 8 个例外。
+  4. **D supervise/cli 其余**：`proc/` 余下（spawn/guard/probe/log）、`team/write-scope.ts`、cli 命令组未拆。
+  5. **F2/F3**：本轮核实了 e2e/routing-rules、sse-envelopes/sse-framing、store-order-markers/order-facts 都是**分层互补**，没有可证明的删除对象；F2 实际没删。F3 的 9 个源码子串测试未动。
+  6. **E1 teams G2/G3**：证明不了就停在 G1。**E2 `pending_events` 退役**：需三 Host 因果乱序用例。
+- **Ledger recommendations（外部台账未读未改）:**
+  - #319 → keep open. 记录 v8 第一批：putThread 24×、复制 tick、传输压缩、`store/inbox.ts` 切片、独立评审的三个 CRITICAL 与处置。仍无全仓减半、无生产 p99、C/D 只做了首片。
+  - #321/#323/#325/#327–#330 → 无新结案证据。
+
 ### Round 90 — #319 v7 第一批（性能归零 + 稳定性/CLI 缺陷 + 共享队列 + routing/离场切片）
 
 - **Resume here.** 先看 [v7 总纲](../superpowers/specs/2026-12-08-cafe-architecture-master-plan-v7-design.md)（含 §9 独立评审记录）、[本轮执行账本](../superpowers/plans/2026-12-08-round-90-execution.md)。接手时现查 `git log --oneline -10`、`git status --short --branch` 与运行进程；不要按文档抄 HEAD 或部署状态。
