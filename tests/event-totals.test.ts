@@ -62,7 +62,9 @@ describe("derived event totals stay exact (#319 v7 A2/A3)", () => {
 
     // An import rewrite of the same event id with a different payload (same order/thread/type) is
     // the case a sum-only implementation would drift on.
-    store.appendExternalLine(file, JSON.stringify({ ...replied("t1", "o1", 2, "改写后的更长的一段回答内容") }).replace(/"at":3/, "\"at\":3"));
+    store.appendExternalLine(file, replied("t1", "o1", 2, "改写后的更长的一段回答内容"));
+    // Reading re-imports the changed line: same event id, new payload — an UPDATE, not an INSERT.
+    store.readEvents(file);
     expectParity(store);
 
     store.advanceReplicationCursor("t1", "h1", 2);

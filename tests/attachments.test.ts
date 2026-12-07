@@ -283,3 +283,20 @@ describe("pendingPulls give up (#186)", () => {
     }
   });
 });
+
+// Round 90 (#319 v7 B5): the generic `GET /api/artifacts/:id` route used to capture "orphans"
+// as an attachment id, so `cafe artifacts report` and `gc` (no --yes) 404'd. The routes must
+// resolve to the orphan report, over HTTP, not only through the in-process API.
+describe("orphan report route (#319 v7 B5)", () => {
+  it("serves the orphan report over GET and the delete over DELETE", async () => {
+    const d = await startDaemon("pc1", { mode: "root" });
+    cleanup.push(d.stop);
+    const get = await fetch(`http://${d.addr}/api/artifacts/orphans`);
+    expect(get.status).toBe(200);
+    const report = (await get.json()) as { dir: string; files: string[]; bytes: number };
+    expect(Array.isArray(report.files)).toBe(true);
+    const del = await fetch(`http://${d.addr}/api/artifacts/orphans`, { method: "DELETE" });
+    expect(del.status).toBe(200);
+    expect(await del.json()).toMatchObject({ removed: expect.any(Number), bytes: expect.any(Number) });
+  });
+});

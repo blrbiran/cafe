@@ -904,6 +904,11 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     }
     return send(res, 200, { attachment: daemon.artifacts.registerStaged({ id, name, mime, size, sha256 }) });
   }
+  // #186: report orphan attachment blobs (read-only); DELETE removes them on explicit request.
+  // Round 90 (#319 v7 B5): these must come BEFORE the generic `:id` route below, which otherwise
+  // captures "orphans" as an attachment id and makes `cafe artifacts report` / `gc` (no --yes) 404.
+  if (m === "GET" && path === "/api/artifacts/orphans") return send(res, 200, daemon.artifacts.orphans());
+  if (m === "DELETE" && path === "/api/artifacts/orphans") return send(res, 200, daemon.artifacts.collectOrphans());
   const artifactId = /^\/api\/artifacts\/([^/]+)$/.exec(path)?.[1];
   if (m === "GET" && artifactId) {
     const id = decodeURIComponent(artifactId);
@@ -991,9 +996,6 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     if (typeof body.hidden !== "boolean") throw new RpcError("bad_request", "hidden (true or false) required");
     return send(res, 200, daemon.setChannelHidden(decodeURIComponent(match[1]!), body.hidden));
   }
-  // #186: report orphan attachment blobs (read-only); DELETE removes them on explicit request.
-  if (m === "GET" && path === "/api/artifacts/orphans") return send(res, 200, daemon.artifacts.orphans());
-  if (m === "DELETE" && path === "/api/artifacts/orphans") return send(res, 200, daemon.artifacts.collectOrphans());
   if (m === "GET" && (match = /^\/api\/channels\/([^/]+)\/threads$/.exec(path))) {
     const afterRaw = Number(url.searchParams.get("after"));
     const beforeRaw = Number(url.searchParams.get("before"));
@@ -1569,9 +1571,16 @@ async function eventStream(daemon: Daemon, url: URL, req: IncomingMessage, res: 
   const filter = parseEventFilter(url);
   const connection = openSse(daemon, req, res);
   const { writer, detach } = connection;
+  // Round 90 (#319 v7 B5): subscribe BEFORE replaying, de-duplicate by event id, exactly as the
+  // per-Thread `stream()` does. The old order (replay, then subscribe) dropped any live event that
+  // arrived while `await writer.drain()` yielded the event loop.
+  const emitted = new Set<string>();
   const write = (env: ThreadEnvelope) => {
     if (connection.finished) return;
     if (!eventMatches(env, filter)) return;
+    if (emitted.has(env.eventId)) return;
+    emitted.add(env.eventId);
+    if (emitted.size > 4096) emitted.clear(); // a bounded memory guard; ids older than the ring are gone
     writer.writeEvent(env, { id: true });
     if (writer.overflowed()) detach();
   };
@@ -1580,6 +1589,7 @@ async function eventStream(daemon: Daemon, url: URL, req: IncomingMessage, res: 
     detach();
     return;
   }
+  connection.subscribe(write);
   // Resume after the last event the client saw; an id too old for the ring
   // replays nothing and the client re-syncs (the Web UI uses snapshots).
   const header = req.headers["last-event-id"];
@@ -1589,7 +1599,6 @@ async function eventStream(daemon: Daemon, url: URL, req: IncomingMessage, res: 
     if (connection.finished) break;
     write(env);
   }
-  connection.subscribe(write);
 }
 
 export { Methods, stream, eventStream };
