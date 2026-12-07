@@ -20,11 +20,11 @@
 | 指标 | 值 |
 | --- | ---: |
 | 产品 TS（packages/*/src，去测试） | 44,626 行 |
-| `daemon.ts`（单类 339 个方法） | 8,471 |
-| `cli/main.ts`（92 个命令） | 3,173 |
+| `daemon.ts`（单类 335 个方法） | 8,483 |
+| `cli/main.ts`（105 个命令） | 3,173 |
 | `store.ts`（145 个方法、33 张表） | 2,662 |
 | `supervisor.ts` | 2,153 |
-| `server.ts`（`api()` 一个函数 69 个分支） | 1,604 |
+| `server.ts`（`api()` 一个函数 81+ 分支） | 1,604 |
 | 测试 | 299 文件 / 37,736 行 / 1,851 通过 |
 | 全量测试墙钟 | 248.6 s |
 
@@ -87,19 +87,19 @@ Web 端每次 initialize/重连都拉全量 snapshot；无压缩等于把 5 倍�
 
 | 主题 | 现有实现 | 后果 |
 | --- | --- | --- |
-| 事件 → Thread 视图 | `updateMeta()`（live）、`recover()` 内联、`repairInterruptedCancellations()` 内联、`replayAssignmentEvents()` | 4 处，任何规则改动要改 4 次 |
-| 列表视图组装 | `summaryMeta` / `withClarificationState` / `mirrorOf` / `projectTaskMetas` 在 8 个路由里以不同组合调用 | 裁剪与派生状态按端点漂移（#123、#292、#244 都是这么来的） |
-| 每 Thread 的子 Thread 查询 | `snapshot` 对 200 条各查一次 `listThreadsByParent`，最多 10k 行 | N+1，且单次无上限 |
+| 事件 → Thread 视图 | `updateMeta()`（live）、`recover()`、`repairInterruptedCancellations()`、pending 重放 | **已基本只有一份**：后三者都调 `updateMeta`。另有一条独立的折叠 `domain/order-core.ts:reduceOrder`（Order 交付状态机），与 Thread 视图是不同投影，不是重复 |
+| 列表视图组装 | `summaryMeta` 是唯一组合器，但出站形状有 7 种：snapshot / `/api/threads` / `/api/search` / 频道页 / 详情 / WS 推送 / digest；**WS 推送不裁剪**，详情重新塞回未裁剪 `finalReport` | 裁剪与派生状态按端点漂移（#123、#292、#244 都是这么来的） |
+| 每 Thread 的子 Thread 查询 | `snapshot` 对 200 条各查一次 `listThreadsByParent`，最多 10k 行；且 snapshot 对每条 `summaryMeta` 两次 | N+1，且单次无上限 |
 | 跨 Host 复制 | 逐事件 push + `threadBackfill` + witness + `pending_events` | 4 套并行机制（v7 已定：`pending_events` 退役留后） |
-| 客户端等待/跟随 | CLI `follow.ts`、MCP `waitOrder`、pi-extension、connector 各写一遍 | 同一个「等到关闭」语义 4 份 |
+| 客户端等待/跟随 | CLI `follow.ts`、MCP `waitOrder`、pi-extension | 同一个「等到关闭」语义 3 份（connector 只有 SSE 流，没有等待） |
 | 布局 SQL 分散 | `store.ts` 一文件 33 张表；领域边界只切了 `search.ts` | 无边界可强制 |
 
 ### 1.7 测试资产：37.7k 行，其中大量是重复的脚手架
 
-- `helpers.ts` 的 `startDaemon` 被 169/299 文件复用，但 **25 个文件各自实现 `mkdtemp` 脚手架**，`mkdtempSync` 全仓 226 处。
-- root+child 双进程套路复制 **117 个文件**；`restartableRoot` 有 2 份近似实现；CLI 子进程包装约 10 份；HTTP stub 约 20 种形状；TLS 注册流程 2 份。
-- 明确的重复场景：`e2e.test.ts` 的 3 条路由断言重测 `routing-rules.test.ts`；`web-task-status.test.ts` 的 `projectThreadTaskStatus` 块被 `result-exit.test.ts` 覆盖；`store-order-markers.test.ts` 与 `order-facts.test.ts` 重测同一组标记语义；`sse-envelopes.test.ts` 与 `sse-framing.test.ts` 重测解码器。
-- 13 个 `web-*.test.ts` 用 `readFileSync` 读 `.tsx` 源码断言子串——它们保护的是文本不是行为。
+- `helpers.ts` 的 `startDaemon` 被 168/299 文件复用，但 **约 126 个测试文件各自调用 `mkdtempSync`**（`tests/` 内 355 处），连 `helpers.ts` 自己也算一份。
+- root+child 双进程套路出现在约 151 个文件（`mode: "root"` 510 处）；`restartableRoot` 有 2 份近似实现；CLI 子进程包装约 10 份；HTTP stub 约 20 种形状；TLS 注册流程 2 份。
+- 明确的重复场景：`e2e.test.ts` 有 7 处断言 `decision.targets`，与 `routing-rules.test.ts` 分层互证；`web-task-status.test.ts` 的 `projectThreadTaskStatus` 块与 `result-exit.test.ts` 重叠（但前者独有的 clarification 两条不同）；`store-order-markers.test.ts` 与 `order-facts.test.ts` 是 Store 层/facts 层互证；`sse-envelopes.test.ts` 与 `sse-framing.test.ts` 形状/帧互补。
+- 9 个 `web-*.test.ts` 用 `readFileSync` 读 `.tsx` 源码断言子串——它们保护的是文本不是行为（`web-icon`/`web-favicon` 读 HTML/资产，属合理静态守卫）。
 - 全量 248 s 里，`pi-extension.test.ts`（2,095 行、144 个 `waitFor`）是最大的单点成本。
 
 ## 2. 目标架构：五层 + 三条「唯一一份」
@@ -136,19 +136,20 @@ runtime/    supervisor / cli / web / connector                         （只经
 | A1 | `send()` 按 `accept-encoding` 对 **> 1 KB** 的 JSON 做 gzip；`daemon-http.ts` 的 pinned 传输解压并去掉 `content-encoding` | `/api/snapshot` 响应头 `content-encoding: gzip` 且字节数 < 原始 1/2；远程 CLI 全量测试绿 |
 | A2 | 频道活动时间改为**写时盖章**（`MAX(last_activity, 新值)`），删除与换频道时 `refreshChannelTimes()` 重算 | `channel-stats.test.ts` 七种序列与 oracle 相等；`putThread` 不再调用该查询（查询计数器断言） |
 | A3 | `writeParticipants` 先比对当前集合，只有变化才写；差量用 `json_each` 一条 SQL | 参与者索引与 `threadParticipantsFromEvents` oracle 相等；稳态写路径 0 次写 |
-| A4 | `threads` 增加 `terminal` 列（`status IN (done,failed,cancelled)`）+ `(terminal, last_activity DESC)` 索引；`recentThreadsForReplication` 走索引 | `EXPLAIN QUERY PLAN` 不含 `USE TEMP B-TREE`；返回集合与旧表达式逐项相等 |
-| A5 | `originsOf` 批量版一次查多个 Thread；`askAhead` 用它 | 与逐条结果等价；500 Thread 只发 1 条 SQL |
-| A6 | `fullLatestReply` 改用 `facts.finalReply`（索引点读），仅在事实缺失时回退整条读 | digest / `full=1` 文案与事件时间不变；`readOrderEvents` 调用计数下降 |
-| A7 | 新增 `events(thread_id, order_id, final_answer, seq DESC) WHERE final_answer = 1` 部分索引 | 查询计划用该索引；`finalReply` 语义用例不变 |
-| A8 | `exportLagSeq` 改为写时维护的计数（导出前进、删除回退），`eventsMetrics` 不再逐 `journal_export` 行子查询 | 与旧全表答案逐场景相等；`/api/metrics` 无 `journal_export` 子查询 |
+| A4 | `threads` 增加 `terminal` 列（`status IN (done,failed,cancelled)`）+ `(terminal, last_activity DESC, thread_id)` 覆盖索引；`recentThreadsForReplication` 走索引 | `EXPLAIN QUERY PLAN` 不含 `USE TEMP B-TREE`；返回集合与旧表达式逐项相等 |
+| A5 | `originsOf` 批量版一次查多个 Thread；`askAhead`/`pullLagged`/`flushBackfill`/replication-state 全用它 | 与逐条结果等价；500 Thread 只发 1 条 SQL |
+| A6 | `fullLatestReply` 改用**按事件时间**的 `facts.latestFinalReplyByTime`（`ORDER BY at DESC, seq DESC`）；`facts.finalReply` 保持追加顺序给 `recover` | 乱序 backfill 用例：晚 `at` 的答案胜出；同刻 tie 用追加顺序 |
+| A7 | 新增 `events(thread_id, order_id, final_answer, at DESC, seq DESC) WHERE final_answer = 1` 部分索引 | 查询计划用该索引；`finalReply` 语义用例不变 |
+| A8 | `exportLagSeq` 改为写时维护的计数（append +1 / export −N / import 前进 / delete 减该 Thread），`eventsMetrics` 不再逐 `journal_export` 行子查询 | 四条路径各一条对全表 oracle 的等价用例；reopen 种子用例 |
 
 ### B · 读路径统一（正确性 + 结构）
 
 | 段 | 内容 | 门禁 |
 | --- | --- | --- |
-| B1 | 新增 `views/thread-view.ts`：唯一出站组装（裁剪、clarification 派生状态、mirror、参与者）。8 个路由改调它 | 每个端点返回的 `ThreadMeta` 与改前逐字段相等（快照对比用例）；文案不变 |
-| B2 | `projectTaskMetas` 的子 Thread 查询改为一次 `IN (…)` 分组查询，单条 Thread 的子数量设上限并显式报告 partial | 200 Thread snapshot 只发 1 条子查询；`taskStatus`/`pendingChildren`/`delegatedChildren` 与旧值相等 |
-| B3 | `search` 的短查询回退改为走 `events` 表的索引范围 + `LIMIT`，不再全量解码所有 JSONL | 短查询命中集合不变；`stats.scanned` 有上界 |
+| B1 | 新增 `views/thread-view.ts`：唯一出站组装，签名 `threadView(meta, { clip: "list" \| "detail" \| "full" \| "live", task?, children? })`。**裁剪档位是必填参数**：WS 推送必须 `live`（不裁剪，否则打开中的会话被截成 160 字），列表 `list`，详情 `detail`，`full=1` 频道页 `full` | 每个端点返回的 `ThreadMeta` 与改前逐字段相等（快照对比用例）；`tests/ui-publish-projection.test.ts` 保持 WS 全量 |
+| B2 | `projectTaskMetas` 的子 Thread 查询改为批量：显式保留 `threadScoped` 的 `parent_order_id` 分裂与排序差异，每 parent 设上限并报告 partial | 语句数不回升；`taskStatus`/`pendingChildren`/`delegatedChildren` 与旧值相等（`task-list-projection`） |
+
+**B3 删除**（评审 C3）：`events` 表没有可索引的正文列，子串查询在 B-tree 上不可行；「走索引 + 命中集合不变」自相矛盾。现有「全扫 + `budgetMs` 截断 + 如实 `stats.truncated`」保留，代价在 §1.7 如实记录。
 
 ### C · store 领域拆分收尾
 
@@ -158,15 +159,22 @@ runtime/    supervisor / cli / web / connector                         （只经
 
 **做法**：领域对象自己拥有 SQL 与语句缓存；`Store` 变成组合根，`store.events.readOrderEvents(...)`。调用点分领域迁移；迁移完的域，`Store` 上的同名转发删除。**不允许**为了少改调用点而永久保留第二份实现。
 
-门禁：每段 diff 里 SQL 文本只出现在领域文件；`architecture-boundaries` 阻止 `daemon.ts` 直接拼 SQL；全量绿。
+**事务所有权（评审必改）**：**只有组合根开事务**。领域方法只发语句，不 `BEGIN`/`COMMIT`/`ROLLBACK`；需要原子性的跨域写入由组合根的 `tx(fn)` 包裹（或可重入的 `SAVEPOINT`）。现有 18 处 `BEGIN` 全在组合根，拆分时必须保持这一点，否则「BEGIN inside BEGIN」会在首日全红。
+
+门禁：每段 diff 里 SQL 文本只出现在领域文件；`architecture-boundaries` 阻止 `daemon.ts` 直接拼 SQL（对 `terminalThreadsPage` 这类动态 `WHERE` 拼装豁免）；全量绿。
 
 ### D · server 拆文件 + 声明式路由表
 
-- 路由表：`routes.ts` 导出 `{ method, pattern, auth, handler }[]`；`api()` 变成「匹配 → 鉴权 → 调 handler」的 40 行调度器。
-- 鉴权策略集中成 5 个具名策略（`public`/`loopback`/`token`/`agent`/`operator`），每个现有分支映射到一个策略并逐条对齐。
+- 路由表：`routes.ts` 导出 `{ method, pattern, handler }[]`；`api()` 变成「匹配 → 调 handler」的调度器。
+- **鉴权拆两层**（评审必改）：`api()` 只做 **transport/loopback/token** 这一层，全部路由一致；handler 内做**操作前置条件**（operator key、`isRoot`、`tlsContext`、`body` 字段）。原因是这些路由无法用静态策略表达：
+  - `/api/metrics`：loopback **OR** token
+  - `/api/tls/challenge`、`/api/tls/leaf`：`isRoot AND tlsContext AND token`
+  - `/api/host/join-command`、`/api/host/invites`、`/api/teams/prune`：`loopback AND (isRoot OR operator)`
+  - `/api/orders`：`x-cafe-order-owner` XOR `x-cafe-connector-key`（header 二选一）
+  - `/api/baristas`、`/api/teams`、`/api/team-sync`：取决于 **body** 字段
 - 静态、TLS、上传、SSE 各自成文件。
 
-门禁：路由清单与改前逐条对齐（表驱动用例断言 method+path 集合不变）；鉴权用例全绿。
+门禁：路由清单与改前逐条对齐（表驱动用例断言 method+path 集合不变）；鉴权用例全绿；上列例外各有具名用例。
 
 ### E · supervisor / cli 拆分
 
@@ -178,9 +186,9 @@ runtime/    supervisor / cli / web / connector                         （只经
 
 | 段 | 内容 |
 | --- | --- |
-| F1 | `tests/harness/`：`tmpHome()`、`rootChild()`、`restartableRoot()`、`runCafe()`、`stubDaemon()`、`fakeAppServer()`、`TLS_MODE`。25 份 mkdtemp、117 处 root+child、10 份 CLI 包装、20 种 stub 收敛到各一份 |
-| F2 | 删除被完全覆盖的重复场景（§1.7 清单），保留每一层至少一条 |
-| F3 | 13 个源码子串测试：能改写成行为断言的改写，纯结构守卫的合并成 1 个文件 |
+| F1 | `tests/harness/`：`tmpHome()`、`rootChild()`、`restartableRoot()`、`runCafe()`、`stubDaemon()`、`fakeAppServer()`、`TLS_MODE`。**增量新增，不改 `startDaemon` 的 plaintext 默认**（168 个文件依赖它）。收敛对象：约 126 份 mkdtemp、约 151 个文件的 root+child、约 10 份 CLI 包装、约 20 种 stub |
+| F2 | 删除被**覆盖率**证明完全重复的场景（§1.7），每层保留至少一条；不按名字删 |
+| F3 | 9 个读 `.tsx` 源码的子串测试：能改写成行为断言的改写，纯结构守卫的合并成 1 个文件 |
 
 门禁：全量绿；文件数下降；墙钟不回升。
 
@@ -219,9 +227,55 @@ runtime/    supervisor / cli / web / connector                         （只经
 - **等人**：A4 `synchronous=NORMAL` 的断电语义（v7 已应用，用户 2026-12-08 已说可接受 → 本项结案，只记录）。
 - Teams G2/G3 继续停在 G1。
 
-## 7. 与「减半 / 100×」的关系
+## 9. 独立评审记录（2026-12-08，Round 91）
+
+评审者：独立子代理（`ecc:architect`），「陌生构建者」视角，逐条对码。该环境无 Bash，毫秒/字节数**未能复现**，但逐个核对了产生这些数字的 SQL 形状与钉住它们的测试。结论：方向正确，A 段性能判断大体成立，A4/A7 实现优于 spec；但有 3 个会直接改坏行为/无法落地的问题，以及一批被低估/夸大的数字。以下为采纳情况。
+
+| 评审发现 | 严重度 | 采纳与处置 |
+| --- | --- | --- |
+| **A6 最危险的静默改行为**：`facts.finalReply` 是 `ORDER BY seq DESC`（追加顺序），旧 `fullLatestReply` 是「事件时间最大者」。乱序 backfill 会改变 digest / `full=1` / child-close 的文案，且无测试能抓到 | CRITICAL | **已改**：新增 `facts.latestFinalReplyByTime`（`ORDER BY at DESC, seq DESC`），`fullLatestReply` 用它；`finalReply` 保持「追加顺序」给它在 `recover` 的调用方。新增 `tests/latest-final-answer.test.ts` 钉住乱序与同刻 tie |
+| **B3 「走 events 索引 + 命中集合不变」自相矛盾**：`events` 无正文索引列，<3 字符子串无法用 B-tree | CRITICAL | **已按评审删除该段**。保留现有「全扫 + `budgetMs` + 如实 `truncated`」，只在 spec 里如实命名代价，不再承诺索引化 |
+| **D 鉴权 5 个静态策略无法表达**：`/api/metrics` 是 loopback **OR** token；`/api/tls/leaf` 是 `isRoot AND tlsContext AND token`；`/api/orders` 是 header 二选一；`/api/baristas` 依赖 body | CRITICAL | **已改**：鉴权拆两层——`api()` 只做 transport/loopback/token，handler 内做 operator/root/body 前置；路由表项写 `auth` 名称而非闭包，例外逐个具名 |
+| **A1 门槛用 `json.length`（UTF-16 单元）不是字节**：500 个汉字 ≈1.5 KB 但 `length=500 < 1024` 不压缩——恰好漏掉本轮动机（CJK） | IMPORTANT | **已修**：`Buffer.byteLength(json)`；压缩用例用 CJK 文本，不再用 ASCII |
+| **A1 第二处手工字节读取**：`daemon.ts` 的 `daemonFetch` 自拼 `https.request` + `JSON.parse(text)`，今天不发 `accept-encoding` 所以安全，但同类隐患 | IMPORTANT | **已在 spec 记录并加注释**：该函数不得添加 `accept-encoding`，或必须像 `pinnedRootRequest` 一样解压 |
+| **A2 删除路径每 Thread 一次频道全扫**：prune 1,000 条 = 1,000 次扫描 | IMPORTANT | **已修**：`bumpChannelStats` 增加 `deferTimes`，`deleteThreads` 在循环后按受影响频道各刷新一次 |
+| **A3 oracle 等价声明错误**：`threadParticipants(meta)` 只覆盖当前轮，`threadParticipantsFromEvents` 覆盖全部轮，稳态本就不等 | IMPORTANT | **已修**：用例改成「稳态 = 当前轮参与者；`backfillParticipants()` 后 = 全量 oracle」，注释写明这是设计而非缺陷 |
+| **A4 缺 query-plan 用例；索引未含 `thread_id` 不是覆盖索引** | IMPORTANT | **已修**：索引改为 `(terminal, last_activity DESC, thread_id)`（旧形状自动替换）；`tests/query-plans.test.ts` 加断言（无 `TEMP B-TREE`，命中 `threads_terminal_activity`） |
+| **A5 `pullLagged` 与 replication-state 仍逐条 `originsOf`** | IMPORTANT | **已修**：全部改 `originsOfMany`；新增批量等价用例 |
+| **A8 收益低、维护面大（4 条写路径）** | MINOR | **不删，改为钉死**：实测 10,000 Thread 时旧查询 4.24 ms 且随历史增长。四条路径（append/export/import 前进/delete）各写一条对 oracle 的等价用例（`tests/export-lag.test.ts`），reopen 种子也有用例 |
+| **B1 `threadView` 签名不够**：7 种出站形状，WS 推送不能裁剪（否则打开中的会话被截成 160 字） | IMPORTANT | **已在 spec 改为带档位**：`threadView(meta, { clip: "list" \| "detail" \| "full" \| "live", task, children })`，并写明 WS 保持 live 档为门禁 |
+| **B2 必须保留 threadScoped 的 `parent_order_id` 分裂** | IMPORTANT | **已遵守**：`childrenForParents` 显式分 exact / loose 两路；`task-list-projection.test.ts` 的语句计数用例绿（且比原实现少一条） |
+| **C 事务嵌套**：18 处 `BEGIN`，领域方法若自己 `BEGIN` 会直接抛错 | IMPORTANT | **已写入 spec**：只有组合根开事务，领域方法只发语句 |
+| 规模数字：`cli` 命令 92→105；事件折叠 4→1（已基本成立）；等待 4→3；`mkdtemp` 脚手架 25→126；web 源码测试 13→9；`e2e` 路由断言 3→≥7 | MINOR | **已按评审修正 spec 数字** |
+
+**评审确认无误**：A7 语义与索引正确；A4 用 VIRTUAL 生成列优于 spec 的触发器方案；F2 应按覆盖率删而不是按名字删；`startDaemon` 已覆盖大部分 harness，F1 应增量新增、不要重写默认 plaintext。
+
+### 9.1 本轮实测（Round 91）
+
+| 场景 | 改前 | 改后 |
+| --- | ---: | ---: |
+| `putThread`（2,000 Thread，52 参与者） | 4.44 ms | **0.18 ms**（24×） |
+| 　其中 `refreshChannelTimes` | 1.70 ms | 0（稳态盖章） |
+| 　其中 `writeParticipants` | 1.73 ms | 0（集合不变不写） |
+| `recentThreadsForReplication(500)` | 0.71 ms（SCAN + TEMP B-TREE） | 0.15 ms（覆盖索引） |
+| 500 × `originsOf` | 5.87 ms | **0.53 ms**（一条 `IN`） |
+| `fullLatestReply`（500 事件 Order） | 0.67 ms（全解码） | 0.03 ms（索引点读） |
+| `eventsMetrics().exportLagSeq` @10,000 Thread | 4.24 ms | **~0.002 ms**（计数器） |
+| `/api/snapshot` 线上载荷 | 90,834 B | 17,804 B（5.1×） |
+| 200 Thread CJK 摘要载荷 | 567 KB | 3.9 KB（143×） |
+
+## 10. 与「减半 / 100×」的关系
 
 诚实口径：
 
-- **性能**：A 段兑现的是「热点不再随历史增长」+ 单点 5–60×（频道时间、参与者、复制 tick、摘要解码、传输字节）。不存在全仓 100×；本轮不宣称。
+- **性能**：A 段兑现的是「热点不再随历史增长」+ 单点 5–24×（频道时间、参与者、复制 tick、摘要解码、传输字节）。不存在全仓 100×；本轮不宣称。
 - **减量**：真实减量来自（1）删除被覆盖的重复测试，（2）删除死代码与重复骨架。**容器拆分（C/D/E）不计减量**。2,000 行级的一步到位不现实，本轮给的是「边界可被机器检查」。
+
+## 11. 路线的取舍（为什么不是别的做法）
+
+本轮的「整体最优」不是把五个大文件拆成五十个小文件，而是在**不改变可观测行为**的前提下，让每个热点变成 O(1) 或 O(增量)，并用确定性断言钉住。
+
+- **不做全仓重写**：cafe 有 1,850 条测试在保护行为，重写的风险是静默回归；而性能问题集中在约 8 条路径上，定点改造收益/风险比更高。
+- **不做「一次到位」的 store 拆分**：18 处 `BEGIN` 与跨域派生表会让一次性拆分首日全红；按域迁移、每域一笔、全量绿，是唯一能持续交付的顺序。
+- **不做「框架化」重构**（依赖注入容器、事件总线）：现状的 `this.store` 直接调用是可读的；引入间接层只会增加技术债。
+- **性能门禁用查询计划与语句计数，不用计时**：计时在 CI 上抖动，会逼出「为了让测试变绿而调数值」的坏习惯。

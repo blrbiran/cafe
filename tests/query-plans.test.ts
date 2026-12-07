@@ -113,9 +113,10 @@ describe("the derived write and replication paths stay index-bounded (#319 v8 A4
     expect(text).not.toContain("TEMP B-TREE");
   });
 
-  it("answers a final-answer lookup from its own partial index", () => {
+  it("answers the reader's final-answer lookup from the partial index", () => {
     const store = seeded(200);
-    const text = plan(store, "SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND final_answer = 1 ORDER BY seq DESC LIMIT 1", "t", "o1");
-    expect(text).toContain("events_final_answer");
+    // The reader's question (later event time wins) is the index's own order: one covering seek.
+    expect(plan(store, "SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND final_answer = 1 ORDER BY at DESC, seq DESC LIMIT 1", "t", "o1"))
+      .toContain("events_final_answer");
   });
 });

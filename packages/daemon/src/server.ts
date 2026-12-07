@@ -255,7 +255,9 @@ const GZIP_MIN_BYTES = 1024;
 function send(res: ServerResponse, status: number, body: unknown): void {
   const json = JSON.stringify(body);
   const accepts = String(res.req?.headers["accept-encoding"] ?? "");
-  if (json.length >= GZIP_MIN_BYTES && /\bgzip\b/.test(accepts)) {
+  // `json.length` is UTF-16 code units, not bytes: 500 CJK characters are 500 units but ~1.5 KB on
+  // the wire — the exact payload the compression is for. Measure the bytes that will be sent.
+  if (Buffer.byteLength(json) >= GZIP_MIN_BYTES && /\bgzip\b/.test(accepts)) {
     res.writeHead(status, { "content-type": "application/json", "content-encoding": "gzip", vary: "accept-encoding" });
     res.end(gzipSync(json));
     return;

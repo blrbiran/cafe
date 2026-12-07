@@ -1265,6 +1265,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           const chunks: Buffer[] = [];
           res.on("data", (c: Buffer) => chunks.push(c));
           res.on("end", () => {
+            // Round 91 (#319 v8 A1): this hand-built request deliberately does NOT send
+            // `accept-encoding`, so the response is never compressed and `text` is always plain JSON.
+            // If that ever changes, decompress here the way `pinnedRootRequest` does — a gzipped body
+            // would reach `JSON.parse` as binary and fail as an opaque syntax error.
             const text = Buffer.concat(chunks).toString("utf8");
             const status = res.statusCode ?? 0;
             resolve({ ok: status >= 200 && status < 300, status, json: async () => JSON.parse(text) });
@@ -2089,7 +2093,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // (`final_answer = 1`, partial-indexed). Decoding the Order's whole history was 0.67 ms at 500
       // events — paid for every digest row, every `full=1` channel page and every child close — for
       // a question the events table already has a column for (0.03 ms here, 0.009 ms on the index).
-      const final = meta.orderId ? this.facts.finalReply(meta.file, meta.orderId) : undefined;
+      const final = meta.orderId ? this.facts.latestFinalReplyByTime(meta.file, meta.orderId) : undefined;
       if (final) {
         const reply = orderReplyView(final.event);
         if (reply?.final) {
@@ -8196,15 +8200,22 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // Read the current turn after the Root RPC: a parent can advance while we wait.
     const missing = new Set(metas.map(({ threadId }) => threadId).filter((id) => !this.metas.has(id)));
     const stored = this.store.currentOrderIds([...missing]);
+    const threadScopedOf = (meta: ThreadMeta) => (this.metas.get(meta.threadId)?.orderId ?? stored.get(meta.threadId)) === meta.orderId;
+    // Round 91 (#319 v8 B2): one batched child lookup for the page instead of two queries per row.
+    // The exact-Order form is only used for a Thread whose metadata describes a different (later)
+    // turn, so the two kinds are split exactly as the per-Thread code did.
+    const childParents = metas.map((meta) => ({
+      threadId: meta.threadId,
+      ...(threadScopedOf(meta) ? {} : { orderId: meta.orderId }),
+    }));
+    const childRows = this.store.childrenForParents(childParents, { cap: 10_000 });
     return metas.map((meta) => {
-      const live = this.metas.get(meta.threadId);
-      const threadScoped = (live ? live.orderId : stored.get(meta.threadId)) === meta.orderId;
+      const threadScoped = threadScopedOf(meta);
       // Only persisted child facts feed the reducers. Rendering a child here adds
       // reply clipping and clarification journal reads whose output is discarded.
-      const children = threadScoped
-        ? this.store.listThreadsByParent(meta.threadId, 10_000)
-        : this.store.listThreadsByParentOrder(meta.threadId, meta.orderId);
-      const partial = threadScoped && children.length >= 10_000;
+      const childView = childRows.get(meta.threadId) ?? { children: [], partial: false };
+      const children = childView.children;
+      const partial = threadScoped && childView.partial;
       const localStatus = threadScoped
         ? projectThreadTaskStatus(meta, children, partial)
         : projectTaskStatus(meta, children, false);
