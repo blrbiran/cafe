@@ -273,7 +273,8 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
   1. **A6 排序语义**：`facts.finalReply` 是「最后追加」，不是「时间最晚」。已新增 `latestFinalReplyByTime`（`at DESC, seq DESC`）给读者，`finalReply` 保持原契约给 `recover`。乱序 backfill 用例在 `tests/latest-final-answer.test.ts`。
   2. **B3 删除**：`events` 无正文索引列，「短查询走索引且命中集合不变」不可兼得；保留「全扫 + budget + 如实 truncated」。
   3. **D 鉴权拆两层**：`api()` 只做 transport/loopback/token；operator/isRoot/body 前置在 handler。静态策略表达不了 `/api/metrics` 的 loopback **OR** token 等 8 处例外。
-- **全量：** 303 文件 / 1,868 通过 / 2 跳过，零失败；`typecheck` 干净；墙钟 248.6 s → **183.1 s**。
+- **全量：** 303 文件 / 1,869 通过 / 2 跳过，零失败；`typecheck` 干净；墙钟 248.6 s → **183.1 s**，再降到 **120.9 s**。
+- **注意一个还没完全消掉的 shutdown 竞态。** 本轮修了 `flushBackfill` 在 `stop()` 后调已关闭 Store 的那一处（unhandled rejection）。但同一次验证里还偶发过 1–2 个 unhandled error，随后两次重跑全绿，说明还有一条同类的「stop 之后仍有一条异步路径碰 Store」的窗口。特征是：只在 daemon 停止的瞬间出现，`daemon is not open`，不会让任何 `it()` 失败。下一轮若要彻底清掉，把 `Daemon.stop()` 里所有 `void this.xxx()` 的异步尾巴逐个加 `stopped` 守卫（`flushBackfill` 是本轮加的示例），并为每个加一条「stop 后立刻触发」的用例。
 - **必须等人 / 下一轮入口（按顺序）：**
   1. **B3 worker 环境白名单**（v7 遗留）：真实 runtime 依赖哪些变量仍未确认；worker 仍继承 daemon 全量 env（含 `CAFE_TOKEN`）。安全债。
   2. **C 其余领域**：`events`/`threads`/`journal`/`hosts`/`artifacts`/`stats`/`replication` 未拆；**只有组合根开事务**这条已写进 spec 与 `store/inbox.ts` 的注释，下一片照做。跨域环（`replicationLag` 用 events 与 journal 两域）要先想清楚再拆。
