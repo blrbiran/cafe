@@ -27,13 +27,14 @@ describe("Host and caller authorization protocol", () => {
     expect(protocol.PROTOCOL_VERSION).toBe(1);
   });
 
-  it("does not advertise ordered replication before its method has a handler (Round 86 follow-up)", () => {
-    // The name stays on the wire vocabulary so a future peer can negotiate it, but this build must
-    // not claim it: a peer that trusts the flag skips the event-push path and asks for
-    // `thread/events-since`, which has no handler until P2.2's pull loop lands.
+  it("advertises ordered replication only once its method has a handler (Round 89)", () => {
+    // Round 86 landed the schema and the name but no handler, so the build had to withhold it: a
+    // peer that trusts the flag skips the push path and asks for `thread/events-since`. Round 89
+    // added the handler and the pull loop, so the flag is now advertised and the old push path is
+    // only a fallback for peers that do not advertise it.
     expect(protocol.FEATURES).toContain("ordered-replication-v1");
-    expect(protocol.UNIMPLEMENTED_FEATURES).toContain("ordered-replication-v1");
-    expect(protocol.CURRENT_FEATURES).not.toContain("ordered-replication-v1");
+    expect(protocol.UNIMPLEMENTED_FEATURES).not.toContain("ordered-replication-v1");
+    expect(protocol.CURRENT_FEATURES).toContain("ordered-replication-v1");
   });
 
   it("accepts legacy envelopes while retaining authenticated source and actor on new envelopes", () => {
