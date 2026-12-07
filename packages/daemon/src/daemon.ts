@@ -480,7 +480,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
      */
     issue?(sans: string[], publicKey?: string): Promise<{ cert: string; key: string }>;
     issueHost?(sans: string[], hostId: string, publicKey: string): Promise<{ cert: string; key: string }>;
-    issueHost?(sans: string[], hostId: string, publicKey: string): Promise<{ cert: string; key: string }>;
     /**
      * Reissue this Host's leaf and swap it in (v4-6 §5 B). A long-running Daemon would otherwise
      * outlive its 90-day leaf and the whole fleet would fail closed at once. The renewal keeps the
@@ -5623,16 +5622,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.orders.armAck(t, agentId);
   }
 
-  private armHeartbeat(t: Tracking, agentId: string): void {
-    this.orders.armHeartbeat(t, agentId);
-  }
-
   private clearTimer(t: Tracking, agentId: string): void {
     this.orders.clearTimer(t, agentId);
-  }
-
-  private clearOrderTimers(t: Tracking): void {
-    this.orders.clearAll(t);
   }
 
   private armFromState(t: Tracking): void {
