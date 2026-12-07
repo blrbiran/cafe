@@ -28,7 +28,7 @@ appendEvent 中位延迟，单 Thread，500 字节事件
 
 ## 1. 用户已拍板（2026-12-07）
 
-1. **顺序：先 Phase 2（跨 Host 复制），再 Phase 3（`OrderCore`）。** 理由：`reduce(state, event)` 的正确性前提是"事件流是唯一、有序的事实"，而今天正是 `pending_events` 在替跨 Host 乱序兜底。先做 Phase 2，Phase 3 的 reduce 只写一次。
+1. **顺序：先 Phase 2（跨 Host 复制），再 Phase 3（`OrderCore`）。** 用户在 2026-12-07 拍板。**评审对此提出了一个成立的反对意见**：本地 `seq` 已经给出确定顺序，`reduce` 并不依赖跨 Host 收敛，所以 Phase 3 可以先做；拆分方案见 §8.1。本轮按用户拍板的顺序执行。
 2. **目标不变**：单机/小团队长期无人值守；保留全部产品功能；代码减量与性能数量级是方向性指标，不是配额；不按 LOC 删代码。
 3. **纪律不变**：spec → 独立评审（陌生构建者视角）→ plan → TDD → 验证 → 提交；生产 `~/.cafe` 迁移与 release 各自单独确认。
 

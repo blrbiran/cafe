@@ -243,6 +243,14 @@ Round 77 合并树的初始规模约 4.15 万行产品 TS/TSX、3.44 万行测�
 - **评审**：三处硬伤已修——第二写者（`journal-witness`）、尺寸判据、C/D 事务过度声明；读点计数由 106 更正为 53、形状由 22 更正为 18。**前置门**：C/D 把 `order.created` 接入 witness 写路径前，必须先把折叠并入，否则投影静默过期。
 - **保留**：`journal-index`、`confirmAssignmentAppend`、`pending_events`、`noLock` 到 P2；S6–S9 未做。
 
+### Round 86 实施结果：Phase 2 起步（写路径 O(1) + 复制位置）
+
+- [v5 总纲与评审记录](../superpowers/specs/2026-12-07-cafe-architecture-master-plan-v5-design.md)、[执行记录](../superpowers/plans/2026-12-07-round-86-execution.md)、[P2.2 计划](../superpowers/plans/2026-12-07-p22-cursor-replication.md)。用户 2026-12-07 拍板：先 Phase 2 再 Phase 3。
+- **三个实测缺陷**（不是设计推测）：①`readJournalFile` 的页预算按 `next - from` 计，而 `next` 只在消费整行时前进——一个 64 KiB 块消费零字节，循环到 EOF，**2 MiB 有界导入从未生效**。②`importFile` 只读一页就把整文件签名记成「已导入」，修好①后会静默截断长 Thread；现在签名只在 EOF 写，导入调用循环到完成。③`exportEvents` 每次 append 全文件 SHA-256。④导入每行一次 `MAX(origin_seq)`。
+- **读数（单 Thread）**：append 1k→9k 事件 0.54→3.72 ms（线性）→ **0.29→0.28 ms（平坦）**；12,000 行首次导入 17.8 s → **0.26 s**。门禁为确定性计数（导入器/哈希读取字节 = 0），非计时比值。
+- **P2.1 复制位置**：`events.origin_host/origin_seq`、`UNIQUE(thread_id, origin_host, origin_seq)`、`replication_cursor`。pair 由发出 Host 分配并写回 envelope 随 fan-out 传播，接收方不重编号；位置冲突抛错，去重仍按 `event_id`。
+- **评审 4 CRITICAL 已处理**：索引缺 `thread_id`（实现时真踩中）、中继重编号、页预算、游标三缺口。**P2.2 未实施**：新 origin 发现、在线实时触发、child→Root 方向必须先写进实现，否则删掉时间窗补齐会静默漏事件。
+
 ### Round 85 实施结果：单一权威（v4 Phase 1）
 
 - [v4 总纲与评审记录](../superpowers/specs/2026-12-07-cafe-architecture-master-plan-v4-design.md)、[实施计划](../superpowers/plans/2026-12-07-cafe-single-authority.md)。用户 2026-12-07 拍板方向 A（单权威 + 单内核），并明确 **JSONL 最终定位为导出、允许滞后**。
