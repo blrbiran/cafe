@@ -53,7 +53,7 @@
 
 - 全量：**293 文件 / 1,832 通过 / 2 跳过**，零失败（本轮新增 2 个测试文件：`order-core.test.ts` 23 例、`order-recovery-answers.test.ts` 12 例）。
 - `typecheck` 干净；`routing:eval` 67/67；Web check + build 通过；`node scripts/authority-drill.ts` **11/11**。
-- process 组（`cli.test.ts` 的 #120 一例）在并发跑全量时超时一次，隔离运行通过——与 Round 86 记录的既有资源竞争现象一致，不是本轮引入。
+- process 组（`cli.test.ts` 的 #120 一例）在并发跑全量时超时一次，隔离运行通过——与 Round 86 记录的既有资源竞争现象一致，不是本轮引入。最终分支上再跑全量（含最后的计时器句柄清理）为 293 文件 / 1,832 通过 / 2 跳过。
 
 ## 账本（实测）
 
