@@ -10,26 +10,25 @@ afterEach(async () => {
   while (cleanup.length) await cleanup.pop()!();
 });
 
-interface Metrics {
-  threads: number;
-  events: number;
-  appendBytes: number;
-  metaWrites: number;
-  metaBytes: number;
-  snapshotMs: number;
-  searchMs: number;
-  eventLoopLagMs: number;
-  eventAuthority?: {
-    threads: number; events: number; bytes: number;
-    exportLagSeq: number; exportFailures: number;
-    imported: number; importSkipped: number; importConflicts: number; externalAppends: number;
-  };
+/** The shape of GET /api/metrics: the event authority's whole-table counters. */
+interface Authority {
+  threads: number; events: number; bytes: number;
+  exportLagSeq: number; exportFailures: number;
+  imported: number; importSkipped: number; importConflicts: number; externalAppends: number;
+  quarantined: number;
+  replicationLag: Array<{ threadId: string; originHost: string; behind: number }>;
 }
 
-async function health(addr: string): Promise<{ ok: boolean; metrics?: Metrics }> {
+async function authority(addr: string): Promise<Authority> {
+  const res = await fetch(`http://${addr}/api/metrics`);
+  expect(res.status).toBe(200);
+  return (await res.json()) as Authority;
+}
+// The cheap counters stay on /api/health.
+async function health(addr: string): Promise<any> {
   const res = await fetch(`http://${addr}/api/health`);
   expect(res.status).toBe(200);
-  return (await res.json()) as { ok: boolean; metrics?: Metrics };
+  return await res.json();
 }
 
 describe("health metrics", () => {
@@ -45,17 +44,17 @@ describe("health metrics", () => {
 
     const h = await health(d.addr);
     expect(h.metrics).toBeDefined();
-    expect(h.metrics!.threads).toBeGreaterThanOrEqual(1);
-    expect(h.metrics!.events).toBeGreaterThanOrEqual(3); // created, delivered/acked/replied, closed
-    expect(h.metrics!.appendBytes).toBeGreaterThan(0);
-    expect(h.metrics!.metaWrites).toBeGreaterThan(0);
-    expect(h.metrics!.metaBytes).toBeGreaterThan(0);
-    expect(h.metrics!.eventLoopLagMs).toBeGreaterThanOrEqual(0);
+    expect(h.metrics.threads).toBeGreaterThanOrEqual(1);
+    expect(h.metrics.events).toBeGreaterThanOrEqual(3); // created, delivered/acked/replied, closed
+    expect(h.metrics.appendBytes).toBeGreaterThan(0);
+    expect(h.metrics.metaWrites).toBeGreaterThan(0);
+    expect(h.metrics.metaBytes).toBeGreaterThan(0);
+    expect(h.metrics.eventLoopLagMs).toBeGreaterThanOrEqual(0);
     // Round 85: the authority reports its own size and export state, so an unattended Host can tell
-    // "this Thread is in SQLite" from "it is still only a file".
-    expect(h.metrics!.eventAuthority).toBeDefined();
-    expect(h.metrics!.eventAuthority!.events).toBeGreaterThanOrEqual(3);
-    expect(h.metrics!.eventAuthority!.exportLagSeq).toBe(0);
+    // "this Thread is in SQLite" from "it is still only a file". Round 90: on /api/metrics.
+    const a = await authority(d.addr);
+    expect(a.events).toBeGreaterThanOrEqual(3);
+    expect(a.exportLagSeq).toBe(0);
   });
 
   // Round 85: the journal index is gone. The equivalent surface is the event authority's own
@@ -96,9 +95,8 @@ describe("health metrics", () => {
   it("reports the event authority's import and export state", async () => {
     const d = await startDaemon("pc1");
     cleanup.push(d.stop);
-    const body = await health(d.addr);
-    expect(body.metrics?.eventAuthority).toBeDefined();
-    const a = body.metrics!.eventAuthority!;
+    const body = await authority(d.addr);
+    const a = body;
     // A fresh daemon imports on first touch; nothing is skipped and nothing is lagging yet.
     expect(a.importSkipped).toBeGreaterThanOrEqual(0);
     expect(a.importConflicts).toBeGreaterThanOrEqual(0);
@@ -108,6 +106,22 @@ describe("health metrics", () => {
 });
 // #86: one flat object mixed "since this start" counters, database totals and last-operation
 // timings, so a restarted daemon showed "49 threads, 0 events". Each scope now has its own name.
+describe("health stays a liveness probe (#319 v7 A1)", () => {
+  it("serves counters on /api/metrics and keeps /api/health free of whole-table work", async () => {
+    const d = await startDaemon("pc1", { mode: "root" });
+    cleanup.push(d.stop);
+    const health = (await (await fetch(`http://${d.addr}/api/health`)).json()) as Record<string, unknown>;
+    expect(health.ok).toBe(true);
+    // A 100 ms liveness poll must not run COUNT(*) over events; that work moved to its own route.
+    expect(health.metrics).not.toHaveProperty("eventAuthority");
+    // Cheap counters remain on /api/health.
+    expect(health.metrics).toHaveProperty("eventsSinceStart");
+    const authority = (await (await fetch(`http://${d.addr}/api/metrics`)).json()) as Record<string, unknown>;
+    expect(authority).toHaveProperty("replicationLag");
+    expect(authority).toHaveProperty("quarantined");
+  });
+});
+
 describe("health metrics name their scope (#86)", () => {
   it("separates since-start counters, totals and last timings, and says when the daemon started", async () => {
     const { mkdtempSync, rmSync } = await import("node:fs");
@@ -122,25 +136,26 @@ describe("health metrics name their scope (#86)", () => {
     const c = await customer(d.addr);
     const res = await c.ask({ body: "metrics scope probe", to: "builder" });
     await untilClosed(c, res.threadId, res.orderId);
-    const first = (await fetch(`http://${d.addr}/api/health`).then((r) => r.json())) as any;
-    expect(first.startedAt).toBeGreaterThanOrEqual(before - 1000);
-    expect(first.metrics.eventsSinceStart).toBeGreaterThanOrEqual(3);
-    expect(first.metrics.eventsSinceStart).toBe(first.metrics.events); // old name kept for one release
-    expect(first.metrics.appendBytesSinceStart).toBeGreaterThan(0);
-    expect(first.metrics.metaWritesSinceStart).toBeGreaterThan(0);
-    expect(first.metrics.threadsTotal).toBe(1);
-    expect(first.metrics).toHaveProperty("indexedEventsTotal");
-    expect(first.metrics).toHaveProperty("lastSnapshotMs");
-    expect(first.metrics).toHaveProperty("lastSearchMs");
+    const healthNow = (await (await fetch(`http://${d.addr}/api/health`)).json()) as any;
+    expect(healthNow.startedAt).toBeGreaterThanOrEqual(before - 1000);
+    const first = (await fetch(`http://${d.addr}/api/health`).then((r) => r.json())).metrics;
+    expect(first.eventsSinceStart).toBeGreaterThanOrEqual(3);
+    expect(first.eventsSinceStart).toBe(first.events); // old name kept for one release
+    expect(first.appendBytesSinceStart).toBeGreaterThan(0);
+    expect(first.metaWritesSinceStart).toBeGreaterThan(0);
+    expect(first.threadsTotal).toBe(1);
+    expect(first).toHaveProperty("indexedEventsTotal");
+    expect(first).toHaveProperty("lastSnapshotMs");
+    expect(first).toHaveProperty("lastSearchMs");
     c.close();
     b.client.close();
     await d.stop();
 
     const again = await startDaemon("pc1", { mode: "root", home });
     cleanup.push(again.stop);
-    const second = (await fetch(`http://${again.addr}/api/health`).then((r) => r.json())) as any;
-    expect(second.metrics.eventsSinceStart).toBe(0);
-    expect(second.metrics.threadsTotal).toBe(1);
+    const second = (await fetch(`http://${again.addr}/api/health`).then((r) => r.json())).metrics;
+    expect(second.eventsSinceStart).toBe(0);
+    expect(second.threadsTotal).toBe(1);
   });
 });
 

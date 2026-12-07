@@ -61,7 +61,7 @@ describe("agent liveness (#276)", () => {
     cleanup.push(d.stop);
     const healthy = await barista(d.addr, identity("healthy"));
     cleanup.push(() => healthy.client.close());
-    const events = async () => ((await (await fetch(`http://${d.addr}/api/health`)).json()) as { eventsSinceStart: number }).eventsSinceStart;
+    const events = async () => ((await (await fetch(`http://${d.addr}/api/health`)).json()) as { metrics: { eventsSinceStart: number } }).metrics.eventsSinceStart;
     const before = await events();
     await new Promise((r) => setTimeout(r, 800)); // ~16 ping intervals
     expect(d.daemon.registry.get(healthy.rec.agentId)?.status).toBe("idle");

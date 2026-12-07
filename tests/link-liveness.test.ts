@@ -108,12 +108,12 @@ describe("link liveness (#99)", () => {
     const child = await startDaemon("pc1", { config: { root: root.addr }, timing: { ...FAST, linkPingMs: PING_MS } });
     cleanup.push(child.stop);
     await waitFor(() => child.daemon.rootOnline, 5000);
-    const health = async () => (await (await fetch(`http://${child.addr}/api/health`)).json()) as { eventsSinceStart?: number };
+    const health = async () => (await (await fetch(`http://${child.addr}/api/health`)).json()) as { metrics?: { eventsSinceStart?: number } };
     const before = await health();
     await new Promise((r) => setTimeout(r, PING_MS * 5));
     expect(child.daemon.rootOnline).toBe(true);
     const after = await health();
     // Pings are transport-level: an idle link must not look like traffic.
-    expect(after.eventsSinceStart ?? 0).toBe(before.eventsSinceStart ?? 0);
+    expect(after.metrics?.eventsSinceStart ?? 0).toBe(before.metrics?.eventsSinceStart ?? 0);
   });
 });

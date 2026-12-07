@@ -636,6 +636,14 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
       : { root: daemon.config.root, rootOnline: daemon.rootOnline, rootConnected: daemon.rootConnected, rootLastSeenAt: daemon.rootLastSeen };
     return send(res, 200, { ok: true, host: daemon.host, hostId: daemon.hostId, rootHostId: daemon.rootHostId, homeId: homeId(daemon.store.home), startedAt: daemon.startedAt, tls: daemon.tlsStatus(), isRoot: daemon.isRoot, pid: process.pid, version: daemon.version, features: [...daemon.features()], ...(daemon.isRoot ? {} : { rootFeatures: daemon.rootFeatureList() }), draining: daemon.isDraining, orderRecovery: daemon.orderRecovery, finalReplyAtBackfilled: daemon.finalReplyAtBackfilled, finalReportBackfilled: daemon.finalReportBackfilled, recoveredOpenOrders: daemon.recoveredOpenOrders, recoverySkippedMirrors: daemon.recoverySkippedMirrors, ...root, ...daemon.routerStatus(), metrics: daemon.metrics() });
   }
+  // Round 90 (#319 v7 A1): the expensive counters live on their own route. `eventAuthorityMetrics()`
+  // answers whole-table questions (event totals, replication lag); a liveness probe that polls every
+  // 100 ms must not pay for them. Same access as `/api/health`: loopback, or a caller presenting the
+  // daemon token over the network (a remote `cafe status --json` keeps its numbers).
+  if (m === "GET" && path === "/api/metrics") {
+    if (!isLoopback(req) && tokenOf(req) !== daemon.config.token) throw new RpcError("unauthorized", "metrics require loopback access or the daemon token");
+    return send(res, 200, daemon.eventAuthorityMetrics());
+  }
   if (m === "GET" && path === "/api/router/models") {
     return send(res, 200, { models: await routerModels(url.searchParams.get("search") ?? undefined) });
   }

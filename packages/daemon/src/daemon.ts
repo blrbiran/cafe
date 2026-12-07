@@ -6018,7 +6018,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.lagTimer.unref?.();
   }
 
-  /** Snapshot of the counters exposed at GET /api/health. */
+  /** Round 90 (#319 v7 A1): the cheap half of the counters. `eventAuthority` is the expensive
+   * whole-table half and lives on `eventAuthorityMetrics()` / GET /api/metrics instead, so a 100 ms
+   * liveness poll never pays for it. */
   metrics(): {
     threads: number;
     events: number;
@@ -6045,15 +6047,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     indexedEventsTotal: number;
     lastSnapshotMs: number;
     lastSearchMs: number;
-    /** Round 85 (#319 Phase 1): the event authority's size, import and export state. */
-    eventAuthority: {
-      threads: number; events: number; bytes: number;
-      exportLagSeq: number; exportFailures: number;
-      imported: number; importSkipped: number; importConflicts: number; externalAppends: number;
-      quarantined: number;
-      /** Round 86: replication backlog per (Thread, origin). */
-      replicationLag: Array<{ threadId: string; originHost: string; behind: number }>;
-    };
   } {
     const threads = this.store.countThreads();
     const indexed = this.store.countIndexed();
@@ -6081,8 +6074,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       subscribedThreads: this.subscribers.size,
       sseClients: this.streamCounts.sse,
       wsClients: this.streamCounts.ws,
-      eventAuthority: this.store.eventsMetrics(),
     };
+  }
+
+  /** Round 90 (#319 v7 A1/A2): the event authority's size and replication state, for GET /api/metrics.
+   * Kept out of `metrics()` because it answers whole-table questions. */
+  eventAuthorityMetrics(): {
+    threads: number; events: number; bytes: number;
+    exportLagSeq: number; exportFailures: number;
+    imported: number; importSkipped: number; importConflicts: number; externalAppends: number;
+    quarantined: number;
+    replicationLag: Array<{ threadId: string; originHost: string; behind: number }>;
+  } {
+    return this.store.eventsMetrics();
   }
 
   /** Pending metadata writes, coalesced so a burst of events does not rewrite a growing row each time. */
