@@ -11,8 +11,15 @@
 | A1 | JSON 响应 > 1 KB gzip；pinned 传输 gunzip | `8e27e85` |
 | A2/A3 | 频道时间写时盖章 + 参与者差量写入（`putThread` 4.44 → 0.18 ms） | `9dbf8f8` |
 | A4–A7 | `terminal` 生成列 + 覆盖索引；`originsOfMany`；`latestFinalReplyByTime` 点读；`final_answer` 部分索引 | `82f3349` |
-| 返工 | 见下 | 本笔 |
-| B2 | `childrenForParents` 批量（snapshot 的 N+1） | 本笔 |
+| 返工 | 见下 | `b1f4220` |
+| B2 | `childrenForParents` 批量（snapshot 的 N+1） | `b1f4220` |
+| C | `store/inbox.ts` 首个「事务归组合根」的领域切片；`architecture-boundaries` 阻止领域 import 组合根 | `09e1fe3` + `737fd9e` |
+| D3 | supervisor 原子写搬到 `proc/atomic.ts` | `888b167` |
+| D5 | 删两个零调用包装 + 一个重复类型成员 | `db3b5cd` |
+| D2 | `server.ts` 请求原语搬到 `api/http.ts`（1,604 → 1,459 行） | `a6096ab` |
+| F1 | `tests/harness/pair.ts`：`tmpHome`/`rootChild`/`restartableRoot`，增量新增 | `fdd21e4` |
+| F2 | **核实后无可删**：e2e/routing-rules、sse-envelopes/sse-framing、store-order-markers/order-facts 都是分层互补 | — |
+| 全量 | 303 文件 / 1,869 通过 / 2 跳过，墙钟 248.6 s → **120.9 s** | — |
 
 ## 评审返工（独立 subagent，2026-12-08）
 
