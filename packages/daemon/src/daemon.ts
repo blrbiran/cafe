@@ -480,7 +480,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
      */
     issue?(sans: string[], publicKey?: string): Promise<{ cert: string; key: string }>;
     issueHost?(sans: string[], hostId: string, publicKey: string): Promise<{ cert: string; key: string }>;
-    issueHost?(sans: string[], hostId: string, publicKey: string): Promise<{ cert: string; key: string }>;
     /**
      * Reissue this Host's leaf and swap it in (v4-6 §5 B). A long-running Daemon would otherwise
      * outlive its 90-day leaf and the whole fleet would fail closed at once. The renewal keeps the
@@ -1265,6 +1264,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           const chunks: Buffer[] = [];
           res.on("data", (c: Buffer) => chunks.push(c));
           res.on("end", () => {
+            // Round 91 (#319 v8 A1): this hand-built request deliberately does NOT send
+            // `accept-encoding`, so the response is never compressed and `text` is always plain JSON.
+            // If that ever changes, decompress here the way `pinnedRootRequest` does — a gzipped body
+            // would reach `JSON.parse` as binary and fail as an opaque syntax error.
             const text = Buffer.concat(chunks).toString("utf8");
             const status = res.statusCode ?? 0;
             resolve({ ok: status >= 200 && status < 300, status, json: async () => JSON.parse(text) });
@@ -2084,17 +2087,21 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const cached = [...(meta.replies ?? [])].sort((a, b) => b.at - a.at)[0];
     if (!cached) return undefined;
     try {
-      const events = meta.orderId ? this.store.readOrderEvents(meta.file, meta.orderId) : [];
-      // Ties use journal order. Delayed backfill may append an event with an older timestamp.
       const addresses = recordedAddresses(meta);
-      let latest: { reply: ThreadMeta["replies"][number]; eventId: string } | undefined;
-      for (const { at, event, eventId } of events) {
-        if (latest && at < latest.reply.at) continue;
-        const reply = orderReplyView(event);
-        if (!reply?.final) continue;
-        latest = { reply: { agentId: reply.agentId, address: addresses.get(reply.agentId), at, text: reply.text, source: reply.source }, eventId };
+      // Round 91 (#319 v8 A6): the indexed fact answers "the last final answer" with one seek
+      // (`final_answer = 1`, partial-indexed). Decoding the Order's whole history was 0.67 ms at 500
+      // events — paid for every digest row, every `full=1` channel page and every child close — for
+      // a question the events table already has a column for (0.03 ms here, 0.009 ms on the index).
+      const final = meta.orderId ? this.facts.latestFinalReplyByTime(meta.file, meta.orderId) : undefined;
+      if (final) {
+        const reply = orderReplyView(final.event);
+        if (reply?.final) {
+          return {
+            reply: { agentId: reply.agentId, address: addresses.get(reply.agentId) ?? cached.address, at: final.at, text: reply.text, source: reply.source },
+            eventId: final.eventId,
+          };
+        }
       }
-      if (latest) return latest;
     } catch {
       // A replica without the journal falls back to the meta's copy.
     }
@@ -5306,12 +5313,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private async flushBackfill(): Promise<void> {
+    // Round 91: a root handshake resolved after `stop()` used to call into a closed Store
+    // (`database is not open`). The uplink closes first, but the handshake callback is a queued
+    // microtask; the stop flag is the one guard both paths honour.
+    if (this.stopped) return;
     if (this.isRoot) return this.pullFromChildren();
     if (!this.uplink || !this.rootOnline) return;
     if (!this.rootSupports("ordered-replication-v1")) return this.flushBackfillLegacy();
     // The child's own dirty set (Threads it wrote while the Root was away) plus every Thread it
     // holds; the peer distinguishes "behind" from "already here" by comparing maxima.
-    const items = [...this.backfill.keys()].map((threadId) => ({ threadId, origins: this.store.originsOf(threadId) }));
+    // Round 91 (#319 v8 A5): one batch query, not one per dirty Thread.
+    const dirty = [...this.backfill.keys()];
+    const dirtyOrigins = this.store.originsOfMany(dirty);
+    const items = dirty.map((threadId) => ({ threadId, origins: dirtyOrigins.get(threadId) ?? [] }));
     const fetched = this.replication.deps.fetch;
     const first = await this.replication.pullThreads(items, fetched, this.host).catch((err: Error) => {
       this.log(`replication failed: ${err.message}`);
@@ -5354,8 +5368,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     for (const [host, threadIds] of byOrigin) {
       const peer = this.children.get(host);
       if (!peer || peer.isClosed || !(peer.meta.features ?? []).includes("ordered-replication-v1")) continue;
+      const origins = this.store.originsOfMany(threadIds);
       applied += (await this.replication
-        .pullThreads(threadIds.map((threadId) => ({ threadId, origins: this.store.originsOf(threadId) })), (args) => peer.request(Methods.threadEventsSince, args, 30_000), this.host)
+        .pullThreads(threadIds.map((threadId) => ({ threadId, origins: origins.get(threadId) ?? [] })), (args) => peer.request(Methods.threadEventsSince, args, 30_000), this.host)
         .catch((err) => {
           this.log(`pull from ${host} failed: ${(err as Error).message}`);
           return { confirmed: [], events: 0 };
@@ -5607,16 +5622,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.orders.armAck(t, agentId);
   }
 
-  private armHeartbeat(t: Tracking, agentId: string): void {
-    this.orders.armHeartbeat(t, agentId);
-  }
-
   private clearTimer(t: Tracking, agentId: string): void {
     this.orders.clearTimer(t, agentId);
-  }
-
-  private clearOrderTimers(t: Tracking): void {
-    this.orders.clearAll(t);
   }
 
   private armFromState(t: Tracking): void {
@@ -7618,7 +7625,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const events = this.store.readOriginEventsSince(x.threadId, x.originHost, seq, limit + 1);
       return { events: events.slice(0, limit), done: events.length <= limit, origins: this.store.originsOf(x.threadId) };
     });
-    peer.on("thread/replication-dirty", () => [...this.backfill.keys()].map((threadId) => ({ threadId, origins: this.store.originsOf(threadId) })));
+    peer.on("thread/replication-dirty", () => {
+      const ids = [...this.backfill.keys()];
+      const origins = this.store.originsOfMany(ids);
+      return ids.map((threadId) => ({ threadId, origins: origins.get(threadId) ?? [] }));
+    });
     peer.on("agent/kick", (x: { agentId: string }) => this.agents.get(x.agentId)?.close());
   }
 
@@ -8180,15 +8191,22 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // Read the current turn after the Root RPC: a parent can advance while we wait.
     const missing = new Set(metas.map(({ threadId }) => threadId).filter((id) => !this.metas.has(id)));
     const stored = this.store.currentOrderIds([...missing]);
+    const threadScopedOf = (meta: ThreadMeta) => (this.metas.get(meta.threadId)?.orderId ?? stored.get(meta.threadId)) === meta.orderId;
+    // Round 91 (#319 v8 B2): one batched child lookup for the page instead of two queries per row.
+    // The exact-Order form is only used for a Thread whose metadata describes a different (later)
+    // turn, so the two kinds are split exactly as the per-Thread code did.
+    const childParents = metas.map((meta) => ({
+      threadId: meta.threadId,
+      ...(threadScopedOf(meta) ? {} : { orderId: meta.orderId }),
+    }));
+    const childRows = this.store.childrenForParents(childParents, { cap: 10_000 });
     return metas.map((meta) => {
-      const live = this.metas.get(meta.threadId);
-      const threadScoped = (live ? live.orderId : stored.get(meta.threadId)) === meta.orderId;
+      const threadScoped = threadScopedOf(meta);
       // Only persisted child facts feed the reducers. Rendering a child here adds
       // reply clipping and clarification journal reads whose output is discarded.
-      const children = threadScoped
-        ? this.store.listThreadsByParent(meta.threadId, 10_000)
-        : this.store.listThreadsByParentOrder(meta.threadId, meta.orderId);
-      const partial = threadScoped && children.length >= 10_000;
+      const childView = childRows.get(meta.threadId) ?? { children: [], partial: false };
+      const children = childView.children;
+      const partial = threadScoped && childView.partial;
       const localStatus = threadScoped
         ? projectThreadTaskStatus(meta, children, partial)
         : projectTaskStatus(meta, children, false);

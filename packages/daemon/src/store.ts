@@ -5,6 +5,8 @@ import { isDeepStrictEqual } from "node:util";
 import { DEFAULT_CHANNEL, orderReplyView, threadParticipants, threadParticipantsFromEvents, type AgentRecord, type HostIdentity, type OrderAssignment, type OrderAssignmentReference, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { threadMeta, type SqliteDb } from "./store/core.ts";
 import { SearchIndex } from "./store/search.ts";
+import { RecipientInbox } from "./store/inbox.ts";
+import type { RecipientAssignmentReceipt, RecipientAssignmentRecord } from "./store/inbox.ts";
 import { orderCloseView } from "./event-preparation.ts";
 import { fileStatSignature, prefixHash, readJournalFile, type JournalPage } from "./journal-import.ts";
 
@@ -52,19 +54,7 @@ export interface StoredArtifact {
   createdAt: number;
 }
 
-export interface RecipientAssignmentRecord extends OrderAssignment {
-  orderId: string;
-  threadId: string;
-  receivedAt: number;
-  /** Absolute owner-issued deadline; legacy rows without one are retained safely. */
-  deadlineAt?: number;
-}
-
-export interface RecipientAssignmentReceipt {
-  assignmentId: string;
-  agentId: string;
-  acceptedAt: number;
-}
+export type { RecipientAssignmentReceipt, RecipientAssignmentRecord };
 
 interface FollowupProgress {
   offset: number;
@@ -153,13 +143,24 @@ const RECIPIENT_ASSIGNMENT_CLOCK_SKEW_MS = 5 * 60_000;
  */
 export class Store {
   private db: DatabaseSync;
+  /** Round 91 (#319 v8 C): the recipient-side assignment inbox, its own domain module. */
+  private readonly inbox: RecipientInbox;
   /** Round 84: `sqlite` additionally commits every event into the `events` table and answers reads
    * from it for switched threads. `jsonl` (the default) is today's behavior, byte for byte. */
   /** Threads this Store has already checked against `events` (one key lookup per Thread per process). */
   private readonly imported = new Set<string>();
   /** Export health, surfaced on `/api/health`. */
   private exportFailures = 0;
+  /**
+   * Round 91 (#319 v8 A8): the exported-but-not-yet-exported seq total, maintained at the three places
+   * that can change it. The read used one indexed `MAX(seq)` subquery per `journal_export` row —
+   * measured 1.06 ms at 2,000 Threads and 4.24 ms at 10,000, i.e. growing with history, which is
+   * exactly what `/api/metrics` is not allowed to do.
+   */
   private exportLagSeq = 0;
+  /** `journal_export.export_seq` reads already made, so the seed does not repeat every call. */
+  private readonly exportLagRows = new Map<string, number>();
+  private exportLagSeeded = false;
   private importSkipped = 0;
   private importConflicts = 0;
   private externalAppends = 0;
@@ -171,6 +172,10 @@ export class Store {
     this.home = home;
     mkdirSync(join(home, "sessions"), { recursive: true });
     this.db = new DatabaseSync(join(home, "cafe.db"));
+    this.inbox = new RecipientInbox(this.db, {
+      get: <T>(key: string) => this.getKv<T>(key),
+      set: (key: string, value: unknown) => this.setKv(key, value),
+    });
     try {
       this.initialize();
     } catch (error) {
@@ -569,12 +574,36 @@ export class Store {
     this.db.exec("CREATE INDEX IF NOT EXISTS threads_channel_activity ON threads(channel, last_activity DESC)");
     this.db.exec("CREATE INDEX IF NOT EXISTS threads_parent ON threads(parent_thread_id, created_at DESC)");
     this.db.exec("CREATE INDEX IF NOT EXISTS threads_parent_order ON threads(parent_thread_id, parent_order_id, created_at DESC)");
+    // Round 91 (#319 v8 A4): replication asks for "open Threads first, then newest activity" every
+    // 2 s. `ORDER BY (status IN (...))` is an expression, so SQLite scanned `threads` and sorted it
+    // (0.71 ms at 2,000 Threads, measured). A virtual generated column can be indexed, makes the
+    // ordering a plain indexed scan-with-limit (0.15 ms), and cannot drift: it is computed from
+    // `status`, which only `putThread` writes.
+    //
+    // The column set was read before this block; re-read it, because the ALTERs above are no-ops on
+    // a later open of the same home and this check must not repeat them. `PRAGMA table_info` hides
+    // generated columns — `table_xinfo` is the one that lists them.
+    const afterAlter = new Set((this.db.prepare("PRAGMA table_xinfo(threads)").all() as { name: string }[]).map((c) => c.name));
+    if (!afterAlter.has("terminal")) {
+      this.db.exec("ALTER TABLE threads ADD COLUMN terminal INTEGER GENERATED ALWAYS AS (CASE WHEN status IN ('done','failed','cancelled') THEN 1 ELSE 0 END) VIRTUAL");
+    }
+    // `thread_id` is in the index too, so the replication query's `SELECT thread_id ... ORDER BY
+    // terminal, last_activity DESC LIMIT ?` is a covering scan: without it every row costs a table
+    // lookup after the index seek. An index created by an earlier build lacks that column, so it is
+    // replaced when its definition does not match.
+    const terminalIndex = this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'threads_terminal_activity'").get() as { sql: string } | undefined;
+    if (terminalIndex && !/thread_id/.test(terminalIndex.sql)) this.db.exec("DROP INDEX threads_terminal_activity");
+    this.db.exec("CREATE INDEX IF NOT EXISTS threads_terminal_activity ON threads(terminal, last_activity DESC, thread_id)");
     // Round 84: which authority answers a thread's reads. Existing threads (no row in thread_journal
     // yet, or rows written before this column) default to 'jsonl' — today's behavior.
     const journalCols = new Set((this.db.prepare("PRAGMA table_info(thread_journal)").all() as { name: string }[]).map((c) => c.name));
     if (!journalCols.has("authority")) this.db.exec("ALTER TABLE thread_journal ADD COLUMN authority TEXT NOT NULL DEFAULT 'jsonl'");
     this.ensureEventColumns();
     this.rebuildEventTotalsIfNeeded();
+    // Round 91 (#319 v8 A8): a Store opened on an existing home must know its starting export
+    // backlog before the first increment lands, or the increments would be applied to zero and the
+    // reported lag would be wrong until a restart.
+    this.seedExportLag();
   }
 
   /**
@@ -623,6 +652,12 @@ export class Store {
       CREATE INDEX IF NOT EXISTS events_previous ON events(previous_order_id) WHERE previous_order_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS events_child ON events(child_thread_id) WHERE child_thread_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS events_text ON events(order_id, text_hash) WHERE text_hash IS NOT NULL;
+      -- Round 91 (#319 v8 A7): "the last final answer of this Order" is asked by the digest, the
+      -- full=1 channel page and the child-close note. Without this index it walked
+      -- events_order_seq for the Order's whole history (0.083 ms at 500 events, measured); the
+      -- partial index answers it with one seek. at DESC, seq DESC is the order both readers want
+      -- (the later-timed answer wins, ties go to the later append), so it is the indexed order.
+      CREATE INDEX IF NOT EXISTS events_final_answer ON events(thread_id, order_id, final_answer, at DESC, seq DESC) WHERE final_answer = 1;
     `);
     if (!missing.length) { indexes(); return; }
     for (const name of missing) {
@@ -876,29 +911,11 @@ export class Store {
     return row ? JSON.parse(row.value) as T : undefined;
   }
 
-  /** Remove only rows whose owner-issued deadline is safely in the past. Legacy rows have no expiry. */
-  private deleteExpiredRecipientAssignments(expiredBy: number): number {
-    const rows = this.db.prepare("SELECT assignment_id, expires_at FROM recipient_assignments WHERE expires_at IS NOT NULL AND expires_at <= ?")
-      .all(expiredBy) as { assignment_id: string; expires_at: number }[];
-    if (!rows.length) return 0;
-    // Keep the fence in the same transaction as the deletion so a wall-clock
-    // rollback cannot make a reclaimed assignment eligible for reinsertion.
-    const fencedThrough = this.getKv<number>("recipientInboxReclaimedThrough") ?? 0;
-    this.setKv("recipientInboxReclaimedThrough", Math.max(fencedThrough, ...rows.map(({ expires_at }) => expires_at)));
-    const delReceipt = this.db.prepare("DELETE FROM recipient_assignment_receipts WHERE assignment_id = ?");
-    const delAssignment = this.db.prepare("DELETE FROM recipient_assignments WHERE assignment_id = ?");
-    for (const { assignment_id } of rows) {
-      delReceipt.run(assignment_id);
-      delAssignment.run(assignment_id);
-    }
-    return rows.length;
-  }
-
   /** Reclaim rows only after the owner deadline plus the cross-Host clock-skew allowance. */
   reclaimExpiredRecipientAssignments(now = Date.now()): number {
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const removed = this.deleteExpiredRecipientAssignments(now - RECIPIENT_ASSIGNMENT_CLOCK_SKEW_MS);
+      const removed = this.inbox.removeExpired(now - RECIPIENT_ASSIGNMENT_CLOCK_SKEW_MS);
       this.db.exec("COMMIT");
       return removed;
     } catch (error) {
@@ -908,10 +925,7 @@ export class Store {
   }
 
   putRecipientAssignment(record: RecipientAssignmentRecord): RecipientAssignmentRecord {
-    if (!record.assignmentId || !record.orderId || !record.threadId || !record.targetAgentId || !record.targetHostId || !record.bodyHash) {
-      throw new Error("recipient assignment requires exact IDs and body hash");
-    }
-    const existing = this.getRecipientAssignment(record.assignmentId);
+    const existing = this.inbox.get(record.assignmentId);
     if (existing) {
       if (!isDeepStrictEqual(existing, record)) throw new Error(`recipient assignment conflict: ${record.assignmentId}`);
       return existing;
@@ -919,23 +933,18 @@ export class Store {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       // Recheck under the write lock so parallel retries cannot exceed the bounded inbox.
-      const raced = this.getRecipientAssignment(record.assignmentId);
+      const raced = this.inbox.get(record.assignmentId);
       if (raced) {
         if (!isDeepStrictEqual(raced, record)) throw new Error(`recipient assignment conflict: ${record.assignmentId}`);
         this.db.exec("COMMIT");
         return raced;
       }
-      this.deleteExpiredRecipientAssignments(Date.now() - RECIPIENT_ASSIGNMENT_CLOCK_SKEW_MS);
-      const fencedThrough = this.getKv<number>("recipientInboxReclaimedThrough") ?? 0;
-      if (record.deadlineAt !== undefined && record.deadlineAt <= fencedThrough) {
+      this.inbox.removeExpired(Date.now() - RECIPIENT_ASSIGNMENT_CLOCK_SKEW_MS);
+      if (record.deadlineAt !== undefined && record.deadlineAt <= this.inbox.fence()) {
         throw new Error("recipient assignment is at or before a reclaimed deadline");
       }
-      const count = (this.db.prepare("SELECT COUNT(*) AS n FROM recipient_assignments").get() as { n: number }).n;
-      if (count >= RECIPIENT_ASSIGNMENTS_MAX) throw new Error(`recipient assignment inbox is full (${RECIPIENT_ASSIGNMENTS_MAX})`);
-      this.db.prepare(`
-        INSERT INTO recipient_assignments(assignment_id, order_id, thread_id, target_agent_id, target_host_id, record_json, received_at, expires_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(record.assignmentId, record.orderId, record.threadId, record.targetAgentId, record.targetHostId, JSON.stringify(record), record.receivedAt, record.deadlineAt ?? null);
+      if (this.inbox.count() >= RECIPIENT_ASSIGNMENTS_MAX) throw new Error(`recipient assignment inbox is full (${RECIPIENT_ASSIGNMENTS_MAX})`);
+      this.inbox.insert(record);
       this.db.exec("COMMIT");
       return record;
     } catch (error) {
@@ -945,27 +954,22 @@ export class Store {
   }
 
   getRecipientAssignment(assignmentId: string): RecipientAssignmentRecord | undefined {
-    const row = this.db.prepare("SELECT record_json FROM recipient_assignments WHERE assignment_id = ?")
-      .get(assignmentId) as { record_json: string } | undefined;
-    return row ? JSON.parse(row.record_json) as RecipientAssignmentRecord : undefined;
+    return this.inbox.get(assignmentId);
   }
 
   putRecipientAssignmentReceipt(receipt: RecipientAssignmentReceipt): RecipientAssignmentReceipt {
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const assignment = this.getRecipientAssignment(receipt.assignmentId);
+      const assignment = this.inbox.get(receipt.assignmentId);
       if (!assignment) throw new Error(`recipient assignment not found: ${receipt.assignmentId}`);
-      const existing = this.getRecipientAssignmentReceipt(receipt.assignmentId);
+      const existing = this.inbox.getReceipt(receipt.assignmentId);
       if (existing) {
         if (!isDeepStrictEqual(existing, receipt)) throw new Error(`recipient receipt conflict: ${receipt.assignmentId}`);
         this.db.exec("COMMIT");
         return existing;
       }
       if (assignment.targetAgentId !== receipt.agentId) throw new Error("recipient receipt Agent does not match assignment target Agent");
-      this.db.prepare(`
-        INSERT INTO recipient_assignment_receipts(assignment_id, agent_id, accepted_at, record_json)
-        VALUES (?, ?, ?, ?)
-      `).run(receipt.assignmentId, receipt.agentId, receipt.acceptedAt, JSON.stringify(receipt));
+      this.inbox.insertReceipt(receipt);
       this.db.exec("COMMIT");
       return receipt;
     } catch (error) {
@@ -975,9 +979,7 @@ export class Store {
   }
 
   getRecipientAssignmentReceipt(assignmentId: string): RecipientAssignmentReceipt | undefined {
-    const row = this.db.prepare("SELECT record_json FROM recipient_assignment_receipts WHERE assignment_id = ?")
-      .get(assignmentId) as { record_json: string } | undefined;
-    return row ? JSON.parse(row.record_json) as RecipientAssignmentReceipt : undefined;
+    return this.inbox.getReceipt(assignmentId);
   }
 
   /**
@@ -1109,6 +1111,9 @@ export class Store {
         // truthful watermark after the append lands (or leaves it unclaimed if it fails).
         this.db.prepare("INSERT INTO journal_export(thread_id, file, export_seq, updated_at) VALUES (?, ?, 0, ?) ON CONFLICT(thread_id) DO UPDATE SET file = excluded.file, updated_at = excluded.updated_at")
           .run(threadId, file, Date.now());
+        // Round 91 (#319 v8 A8): this append is one more seq the file does not hold yet. The export
+        // below (or a later one) takes it back off.
+        this.adjustExportLag(threadId, 1);
       }
       this.db.exec("COMMIT");
     } catch (error) {
@@ -1144,6 +1149,10 @@ export class Store {
       const text = separator + pending.map((p) => `${p.json}\n`).join("");
       appendFileSync(file, text);
       const maxSeq = pending[pending.length - 1]!.seq;
+      // Round 91 (#319 v8 A8): move the lag counter with the watermark. Every row just written is
+      // now in the file, so the backlog for this Thread drops by as many seqs as the watermark rose.
+      const before = row?.export_seq ?? 0;
+      this.adjustExportLag(threadId, -Math.max(0, maxSeq - before));
       // The bytes just written are ours, so the import cursor moves with them; otherwise every read
       // would re-import what the export itself appended.
       //
@@ -1156,7 +1165,6 @@ export class Store {
       const size = statSync(file).size;
       this.db.prepare("UPDATE journal_export SET export_seq = ?, exported_signature = ?, imported_signature = ?, imported_prefix_hash = '', import_offset = ?, imported_size = ?, updated_at = ? WHERE thread_id = ?")
         .run(maxSeq, signature, signature, size, size, Date.now(), threadId);
-      this.exportLagSeq = Math.max(0, last - maxSeq);
       return Buffer.byteLength(text);
     } catch (error) {
       this.exportFailures++;
@@ -1243,7 +1251,7 @@ export class Store {
    */
   recentThreadsForReplication(limit: number): string[] {
     return (this.db.prepare(
-      "SELECT thread_id FROM threads ORDER BY (status IN ('done','failed','cancelled')) ASC, last_activity DESC LIMIT ?",
+      "SELECT thread_id FROM threads ORDER BY terminal ASC, last_activity DESC LIMIT ?",
     ).all(limit) as Array<{ thread_id: string }>).map((row) => row.thread_id);
   }
 
@@ -1251,6 +1259,30 @@ export class Store {
    * 500-Thread `askAhead` does not GROUP BY over each Thread's whole history. */
   originsOf(threadId: string): Array<{ originHost: string; maxSeq: number }> {
     return (this.db.prepare("SELECT origin_host AS originHost, max_seq AS maxSeq FROM origin_seq_max WHERE thread_id = ? ORDER BY origin_host").all(threadId) as Array<{ originHost: string; maxSeq: number }>);
+  }
+
+  /**
+   * Round 91 (#319 v8 A5): `originsOf` for many Threads in one statement.
+   *
+   * `askAhead` called the single-Thread form once per candidate — 500 indexed queries (5.9 ms
+   * measured) every 2 s. One `IN (...)` answers the same question in 0.53 ms because the per-query
+   * overhead dominates at this size. The result is grouped in JS so callers keep the same shape.
+   */
+  originsOfMany(threadIds: readonly string[]): Map<string, Array<{ originHost: string; maxSeq: number }>> {
+    const out = new Map<string, Array<{ originHost: string; maxSeq: number }>>();
+    if (!threadIds.length) return out;
+    const unique = [...new Set(threadIds)];
+    // SQLite's default limit is 32,766 bound parameters; a batch this large is still far below it.
+    const rows = this.db.prepare(
+      `SELECT thread_id, origin_host AS originHost, max_seq AS maxSeq FROM origin_seq_max
+        WHERE thread_id IN (${unique.map(() => "?").join(", ")}) ORDER BY thread_id, origin_host`,
+    ).all(...unique) as Array<{ thread_id: string; originHost: string; maxSeq: number }>;
+    for (const row of rows) {
+      const list = out.get(row.thread_id) ?? [];
+      list.push({ originHost: row.originHost, maxSeq: row.maxSeq });
+      out.set(row.thread_id, list);
+    }
+    return out;
   }
 
   /** The replication lag per origin: how far behind this Host is. Reads `origin_seq_max` (kept by
@@ -1407,6 +1439,8 @@ export class Store {
       // a middle page stores its own prefix hash and no end-of-file claim, so the next access resumes
       // from `import_offset` instead of trusting a signature it has not earned.
       const size = (() => { try { return statSync(file).size; } catch { return 0; } })();
+      // Round 91 (#319 v8 A8): the watermark may move forward here too, which shrinks the backlog.
+      this.adjustExportLag(threadId, -Math.max(0, Math.max(existing?.export_seq ?? 0, fileLastSeq) - (existing?.export_seq ?? 0)));
       this.db.prepare("INSERT INTO journal_export(thread_id, file, export_seq, imported_signature, imported_prefix_hash, exported_signature, import_offset, imported_size, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET file = excluded.file, export_seq = MAX(journal_export.export_seq, excluded.export_seq), imported_signature = CASE WHEN excluded.imported_signature <> '' THEN excluded.imported_signature ELSE journal_export.imported_signature END, imported_prefix_hash = excluded.imported_prefix_hash, exported_signature = CASE WHEN excluded.exported_signature <> '' THEN excluded.exported_signature ELSE journal_export.exported_signature END, import_offset = excluded.import_offset, imported_size = excluded.imported_size, updated_at = excluded.updated_at")
         .run(threadId, file, Math.max(existing?.export_seq ?? 0, fileLastSeq), page.complete ? signature : "", prefixHash(file, page.next), page.complete ? signature : "", page.next, size, Date.now());
       this.db.exec("COMMIT");
@@ -1508,14 +1542,56 @@ export class Store {
     replicationLag: Array<{ threadId: string; originHost: string; behind: number }>;
   } {
     const agg = this.db.prepare("SELECT COALESCE(SUM(n), 0) AS events, COALESCE(SUM(chars), 0) AS bytes, COUNT(*) AS threads FROM events_totals WHERE n > 0").get() as { events: number; bytes: number; threads: number };
-    const lag = this.db.prepare(`SELECT COALESCE(SUM((SELECT COALESCE(MAX(seq), 0) FROM events e WHERE e.thread_id = j.thread_id) - j.export_seq), 0) AS n FROM journal_export j`).get() as { n: number };
+    this.seedExportLag();
     return {
       threads: agg.threads, events: agg.events, bytes: agg.bytes,
-      exportLagSeq: Math.max(0, lag.n), exportFailures: this.exportFailures,
+      exportLagSeq: this.exportLagSeq, exportFailures: this.exportFailures,
       imported: this.imported.size, importSkipped: this.importSkipped, importConflicts: this.importConflicts,
       externalAppends: this.externalAppends, quarantined: this.quarantinedCount(),
       replicationLag: this.replicationLag(),
     };
+  }
+
+  /**
+   * Round 91 (#319 v8 A8): one Thread's export backlog — `max(seq) - export_seq`, floored at zero.
+   * Only delete needs this, because the counter cannot "un-add" a Thread it is about to forget.
+   */
+  private exportLagForThread(threadId: string): number {
+    const row = this.db.prepare(
+      `SELECT (SELECT COALESCE(MAX(seq), 0) FROM events WHERE thread_id = ?) - COALESCE((SELECT export_seq FROM journal_export WHERE thread_id = ?), 0) AS n`,
+    ).get(threadId, threadId) as { n: number };
+    return Math.max(0, row.n);
+  }
+
+  /** Fold one Thread's export backlog change into the counter. Called inside the append/export txn. */
+  private adjustExportLag(threadId: string, delta: number): void {
+    if (!delta) return;
+    this.seedExportLag();
+    const before = this.exportLagRows.get(threadId) ?? 0;
+    const after = Math.max(0, before + delta);
+    this.exportLagRows.set(threadId, after);
+    this.exportLagSeq = Math.max(0, this.exportLagSeq + (after - before));
+  }
+
+  /**
+   * Round 91 (#319 v8 A8): read every watermark once, so a Store opened on an existing home knows
+   * its starting backlog. Called lazily from the counter's readers; the first call pays one scan.
+   */
+  private seedExportLag(): void {
+    if (this.exportLagSeeded) return;
+    this.exportLagSeeded = true;
+    const rows = this.db.prepare(
+      `SELECT j.thread_id AS threadId,
+              (SELECT COALESCE(MAX(e.seq), 0) FROM events e WHERE e.thread_id = j.thread_id) - j.export_seq AS n
+         FROM journal_export j`,
+    ).all() as Array<{ threadId: string; n: number }>;
+    let total = 0;
+    for (const row of rows) {
+      const lag = Math.max(0, row.n);
+      this.exportLagRows.set(row.threadId, lag);
+      total += lag;
+    }
+    this.exportLagSeq = total;
   }
 
   /** Persist an authenticated event that is waiting for its Order/assignment evidence. */
@@ -1922,7 +1998,7 @@ export class Store {
     const json = JSON.stringify(meta);
     // Round 88 (#319 v6 P6.2): keep the per-channel counters current in the same write. The previous
     // row decides whether this is a new Thread, a status change or just an activity bump.
-    const prior = this.db.prepare("SELECT channel, status FROM threads WHERE thread_id = ?").get(meta.threadId) as { channel: string | null; status: string } | undefined;
+    const prior = this.db.prepare("SELECT channel, status, last_activity, content_activity FROM threads WHERE thread_id = ?").get(meta.threadId) as { channel: string | null; status: string; last_activity: number | null; content_activity: number | null } | undefined;
     this.db
       .prepare("INSERT INTO threads(thread_id, created_at, status, channel, last_activity, content_activity, parent_thread_id, parent_order_id, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET status=excluded.status, channel=excluded.channel, last_activity=excluded.last_activity, content_activity=excluded.content_activity, parent_thread_id=excluded.parent_thread_id, parent_order_id=excluded.parent_order_id, meta=excluded.meta")
       .run(meta.threadId, meta.createdAt, meta.status, meta.channel ?? "default", meta.lastActivityAt ?? meta.createdAt, meta.contentActivityAt ?? meta.lastActivityAt ?? meta.createdAt, meta.parentThreadId ?? null, meta.parentOrderId ?? null, json);
@@ -1941,20 +2017,22 @@ export class Store {
    * the activity columns are answered by an indexed MAX, so deletes and old-timestamp re-projections
    * stay correct without a scan.
    */
-  private bumpChannelStats(meta: ThreadMeta, prior: { channel: string | null; status: string } | undefined, sign: 1 | -1): void {
+  private bumpChannelStats(meta: ThreadMeta, prior: { channel: string | null; status: string; last_activity?: number | null; content_activity?: number | null } | undefined, sign: 1 | -1, deferTimes = false): void {
     const channel = meta.channel ?? "default";
     const bucket = (status: string) => (status === "done" || status === "failed" || status === "cancelled" ? status : "open");
     if (sign === -1) {
       const priorChannel = prior?.channel ?? channel;
       this.db.prepare(`UPDATE channel_stats SET threads = MAX(0, threads - 1), ${bucket(prior?.status ?? meta.status)} = MAX(0, ${bucket(prior?.status ?? meta.status)} - 1) WHERE channel = ?`).run(priorChannel);
       this.db.prepare("DELETE FROM channel_stats WHERE channel = ? AND threads = 0").run(priorChannel);
-      this.refreshChannelTimes(priorChannel);
+      // Round 91 (review): a bulk delete deferred this so the channel is rescanned once, not once
+      // per deleted Thread — the caller refreshes the affected channels after its loop.
+      if (!deferTimes) this.refreshChannelTimes(priorChannel);
       return;
     }
     this.db.prepare("INSERT INTO channel_stats(channel, threads) VALUES (?, 0) ON CONFLICT(channel) DO NOTHING").run(channel);
     if (!prior) {
       this.db.prepare(`UPDATE channel_stats SET threads = threads + 1, ${bucket(meta.status)} = ${bucket(meta.status)} + 1 WHERE channel = ?`).run(channel);
-      this.refreshChannelTimes(channel);
+      this.stampChannelTimes(channel, meta);
       return;
     }
     const priorChannel = prior.channel ?? "default";
@@ -1962,6 +2040,7 @@ export class Store {
       this.db.prepare(`UPDATE channel_stats SET threads = MAX(0, threads - 1), ${bucket(prior.status)} = MAX(0, ${bucket(prior.status)} - 1) WHERE channel = ?`).run(priorChannel);
       this.db.prepare("DELETE FROM channel_stats WHERE channel = ? AND threads = 0").run(priorChannel);
       this.db.prepare(`UPDATE channel_stats SET threads = threads + 1, ${bucket(meta.status)} = ${bucket(meta.status)} + 1 WHERE channel = ?`).run(channel);
+      // A move leaves both partitions: recompute so neither keeps the moved Thread's time.
       this.refreshChannelTimes(priorChannel);
       this.refreshChannelTimes(channel);
       return;
@@ -1969,7 +2048,32 @@ export class Store {
     if (bucket(prior.status) !== bucket(meta.status)) {
       this.db.prepare(`UPDATE channel_stats SET ${bucket(prior.status)} = MAX(0, ${bucket(prior.status)} - 1), ${bucket(meta.status)} = ${bucket(meta.status)} + 1 WHERE channel = ?`).run(channel);
     }
-    this.refreshChannelTimes(channel);
+    // Round 91 (#319 v8 A2): stamp, do not rescan. `lastActivityAt` moves forward on the live path, so
+    // a `MAX(...)` update is exact and costs one indexed row write instead of two full-channel scans
+    // per metadata write (the old `MAX(COALESCE(...))` was 1.7 ms of the 4.4 ms putThread at 2,000
+    // Threads). It is NOT monotone in general — a delayed backfill or a recovery replay can rewrite
+    // an older timestamp — so when this Thread's own value went backwards, the channel may have lost
+    // its maximum and is recomputed. Only that one channel, and only on that rarer path.
+    if (prior.last_activity !== undefined && prior.last_activity !== null && (meta.lastActivityAt ?? meta.createdAt) < prior.last_activity
+      || prior.content_activity !== undefined && prior.content_activity !== null && (meta.contentActivityAt ?? meta.lastActivityAt ?? meta.createdAt) < prior.content_activity) {
+      this.refreshChannelTimes(channel);
+      return;
+    }
+    this.stampChannelTimes(channel, meta);
+  }
+
+  /**
+   * Round 91 (#319 v8 A2): fold one Thread's activity into its channel's counters.
+   *
+   * `MAX` keeps this exact even when a delayed backfill re-projects an older timestamp: the channel's
+   * value only ever moves to the greater of the two. Deletion and a channel move cannot be handled by
+   * folding (the removed Thread may have been the maximum), so those two paths still recompute.
+   */
+  private stampChannelTimes(channel: string, meta: ThreadMeta): void {
+    const last = meta.lastActivityAt ?? meta.createdAt;
+    const content = meta.contentActivityAt ?? meta.lastActivityAt ?? meta.createdAt;
+    this.db.prepare("UPDATE channel_stats SET last_activity = MAX(last_activity, ?), content_activity = MAX(content_activity, ?) WHERE channel = ?")
+      .run(last, content, channel);
   }
 
   /**
@@ -1985,11 +2089,18 @@ export class Store {
     this.db.prepare("UPDATE channel_stats SET last_activity = ?, content_activity = ? WHERE channel = ?").run(row.at ?? 0, row.content ?? 0, channel);
   }
 
-  /** Replace one Thread's participant set in a single statement (safe inside an open transaction). */
+  /** Replace one Thread's participant set, writing only the rows that changed (#255, #319 v8 A3). */
   private writeParticipants(threadId: string, ids: readonly string[]): void {
-    this.db.prepare("DELETE FROM thread_participants WHERE thread_id = ?").run(threadId);
-    const insert = this.db.prepare("INSERT OR IGNORE INTO thread_participants(thread_id, agent_id) VALUES (?, ?)");
-    for (const id of ids) insert.run(threadId, id);
+    // Round 91: this ran on every metadata write (≈150 ms coalesced per event), and each call was a
+    // DELETE of the whole set plus one INSERT per id — 1.7 ms of the 4.4 ms putThread with 52
+    // participants. Most writes (an activity bump, a status change) do not change the set at all, so
+    // the common case is now a read of a small index range and no write.
+    const next = new Set(ids);
+    const current = new Set((this.db.prepare("SELECT agent_id FROM thread_participants WHERE thread_id = ?").all(threadId) as { agent_id: string }[]).map((r) => r.agent_id));
+    if (next.size === current.size && [...next].every((id) => current.has(id))) return;
+    const json = JSON.stringify([...next]);
+    this.db.prepare("DELETE FROM thread_participants WHERE thread_id = ? AND agent_id NOT IN (SELECT value FROM json_each(?))").run(threadId, json);
+    this.db.prepare("INSERT OR IGNORE INTO thread_participants(thread_id, agent_id) SELECT ?, value FROM json_each(?)").run(threadId, json);
   }
 
   /** Whether the participant index has been backfilled from the journal for every Thread (#255). */
@@ -2059,12 +2170,13 @@ export class Store {
   /** Batch current Order lookups without holding the whole decoded page in memory. */
   currentOrderIds(threadIds: readonly string[]): Map<string, string> {
     const result = new Map<string, string>();
-    for (let start = 0; start < threadIds.length; start += 32) {
-      const ids = threadIds.slice(start, start + 32);
-      const rows = this.db.prepare(`SELECT thread_id, meta FROM threads WHERE thread_id IN (${ids.map(() => "?").join(",")})`)
-        .all(...ids) as { thread_id: string; meta: string }[];
-      for (const row of rows) result.set(row.thread_id, threadMeta(row.meta).orderId);
-    }
+    // Round 91: one statement for the whole page. The 32-chunk loop existed to stay under SQLite's
+    // old 999-variable default; node:sqlite's limit is far higher (32,766), and a projection page is
+    // bounded at 1,000 rows, so chunking only multiplied statements.
+    if (!threadIds.length) return result;
+    const rows = this.db.prepare(`SELECT thread_id, meta FROM threads WHERE thread_id IN (${threadIds.map(() => "?").join(",")})`)
+      .all(...threadIds) as { thread_id: string; meta: string }[];
+    for (const row of rows) result.set(row.thread_id, threadMeta(row.meta).orderId);
     return result;
   }
 
@@ -2167,6 +2279,78 @@ export class Store {
   /** #317: whether any Thread of the channel is still open — an existence check, never a page. */
   hasOpenThreadIn(channel: string): boolean {
     return !!this.db.prepare("SELECT 1 FROM threads WHERE channel = ? AND status IN ('routing', 'delivering', 'working') LIMIT 1").get(channel);
+  }
+
+  /**
+   * Round 91 (#319 v8 B2): the child rows `projectTaskMetas` needs for a whole page, in two
+   * statements instead of two per Thread.
+   *
+   * A list projection asked `listThreadsByParent(t, 10_000)` (or the exact-Order form) once per row —
+   * 200 indexed queries and up to 10,000 decoded children each for a snapshot. This answers the same
+   * two questions for every parent at once, with a per-parent cap; a parent whose children are
+   * truncated is reported so callers can keep their "partial" semantics.
+   */
+  childrenForParents(
+    parents: ReadonlyArray<{ threadId: string; orderId?: string }>,
+    opts: { cap?: number } = {},
+  ): Map<string, { children: ThreadMeta[]; partial: boolean }> {
+    const cap = opts.cap ?? 10_001;
+    const out = new Map<string, { children: ThreadMeta[]; partial: boolean }>();
+    if (!parents.length) return out;
+    const ids = [...new Set(parents.map((p) => p.threadId))];
+    // Exact (thread, order) parents ask only for that turn's children; everything else asks for the
+    // Thread's children. The set is small (one page), so one statement per kind is enough.
+    const exact = new Map(parents.filter((p) => p.orderId).map((p) => [p.threadId, p.orderId!]));
+    const loose = ids.filter((id) => !exact.has(id));
+    const byParent = new Map<string, ThreadMeta[]>();
+    const note = (parentId: string, rows: { meta: string }[]) => {
+      const existing = byParent.get(parentId) ?? [];
+      for (const row of rows) existing.push(threadMeta(row.meta));
+      byParent.set(parentId, existing);
+    };
+    if (loose.length) {
+      // One row per child; the window is bounded by `cap` per parent, best effort — the caller only
+      // needs counts and open/closed, so newest first is the right slice.
+      const rows = this.db.prepare(
+        `SELECT parent_thread_id AS pid, meta FROM (
+           SELECT parent_thread_id, meta, ROW_NUMBER() OVER (PARTITION BY parent_thread_id ORDER BY created_at DESC, thread_id DESC) AS rn
+             FROM threads WHERE parent_thread_id IN (${loose.map(() => "?").join(", ")})
+         ) WHERE rn <= ?`,
+      ).all(...loose, cap) as Array<{ pid: string; meta: string }>;
+      const grouped = new Map<string, { meta: string }[]>();
+      for (const row of rows) {
+        const list = grouped.get(row.pid);
+        if (list) list.push(row);
+        else grouped.set(row.pid, [row]);
+      }
+      for (const [pid, list] of grouped) note(pid, list);
+    }
+    // Several parents in one page can name the same Order (a repeated request, or two views of one
+    // turn), so the exact form is grouped into one statement per distinct Order rather than one per
+    // parent — otherwise a page would issue 65 queries where 2 suffice.
+    const exactByOrder = new Map<string, string[]>();
+    for (const [threadId, orderId] of exact) {
+      const list = exactByOrder.get(orderId);
+      if (list) list.push(threadId);
+      else exactByOrder.set(orderId, [threadId]);
+    }
+    for (const [orderId, threadIds] of exactByOrder) {
+      const rows = this.db.prepare(
+        `SELECT parent_thread_id AS pid, meta FROM threads
+          WHERE parent_thread_id IN (${threadIds.map(() => "?").join(", ")}) AND parent_order_id = ?
+          ORDER BY created_at DESC`,
+      ).all(...threadIds, orderId) as Array<{ pid: string; meta: string }>;
+      for (const row of rows) {
+        const existing = byParent.get(row.pid) ?? [];
+        existing.push(threadMeta(row.meta));
+        byParent.set(row.pid, existing);
+      }
+    }
+    for (const id of ids) {
+      const children = byParent.get(id) ?? [];
+      out.set(id, { children, partial: children.length >= cap });
+    }
+    return out;
   }
 
   /** Newest first, restricted to one channel (v4-11). */
@@ -2333,10 +2517,16 @@ export class Store {
     // a crash) left rows pointing at a file that was already gone; a retried Thread then looked
     // "imported but empty". The file paths are computed here, the removals happen below.
     const doomed: string[] = [];
+    const touchedChannels = new Set<string>();
     this.db.exec("BEGIN");
     try {
       for (const m of metas) {
-        this.bumpChannelStats(m, { channel: m.channel ?? "default", status: m.status }, -1);
+        const channel = m.channel ?? "default";
+        touchedChannels.add(channel);
+        // Round 91 (review): counts are decremented per Thread, but the channel's activity columns
+        // are recomputed once per channel after the loop. Recomputing per Thread made a 1,000-row
+        // prune run 1,000 full-channel scans.
+        this.bumpChannelStats(m, { channel, status: m.status }, -1, true);
         del.run(m.threadId);
         delFollowupProgress.run(m.threadId);
         delOwnerDeliveryData.run(m.threadId);
@@ -2349,6 +2539,9 @@ export class Store {
         delProjectionJournal.run(m.threadId);
         delProjectionChildren.run(m.threadId);
         delAssignments.run(m.threadId);
+        // Round 91 (#319 v8 A8): the Thread leaves with its watermark, so its slice of the lag leaves
+        // too. Read the slice before the rows go.
+        this.adjustExportLag(m.threadId, -this.exportLagForThread(m.threadId));
         delEvents.run(m.threadId);
         delEventAssignments.run(m.threadId);
         delJournalExport.run(m.threadId);
@@ -2360,6 +2553,8 @@ export class Store {
         const sessions = resolve(this.home, "sessions") + sep;
         if (resolve(m.file).startsWith(sessions)) doomed.push(m.file);
       }
+      // Round 91 (review): one recompute per affected channel, inside the same transaction.
+      for (const channel of touchedChannels) this.refreshChannelTimes(channel);
       this.db.exec("COMMIT");
     } catch (e) {
       this.db.exec("ROLLBACK");

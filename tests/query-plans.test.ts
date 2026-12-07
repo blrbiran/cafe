@@ -91,7 +91,9 @@ describe("query plans stay index-bounded as a Thread grows (#319 v6 P0)", () => 
   it("answers the result markers with a point query", () => {
     const store = seeded(200);
     const text = plan(store, "SELECT seq FROM events WHERE thread_id = ? AND order_id = ? AND final_answer = 1 ORDER BY seq DESC LIMIT 1", "t", "o1");
-    expect(text).toMatch(/events_(order_seq|type_order_seq)/);
+    // Round 91: the dedicated partial index (events_final_answer) now answers this; the older
+    // order/type indexes would also be index seeks, so any of the three is acceptable here.
+    expect(text).toMatch(/events_(final_answer|order_seq|type_order_seq)/);
   });
 
   it("keeps the append transaction's own reads plan-stable", () => {
@@ -100,5 +102,21 @@ describe("query plans stay index-bounded as a Thread grows (#319 v6 P0)", () => 
     const store = seeded(50);
     expect(plan(store, "SELECT seq FROM events WHERE thread_id = ? ORDER BY seq DESC LIMIT 1", "t")).toContain("events_thread_seq");
     expect(plan(store, "SELECT order_id, thread_id, body_hash, ambiguous FROM order_assignments WHERE assignment_id = ?", "as1")).toContain("sqlite_autoindex_order_assignments");
+  });
+});
+
+describe("the derived write and replication paths stay index-bounded (#319 v8 A4/A7)", () => {
+  it("orders replication candidates with an indexed scan, not a temp B-tree sort", () => {
+    const store = seeded(50);
+    const text = plan(store, "SELECT thread_id FROM threads ORDER BY terminal ASC, last_activity DESC LIMIT ?", 500);
+    expect(text).toContain("threads_terminal_activity");
+    expect(text).not.toContain("TEMP B-TREE");
+  });
+
+  it("answers the reader's final-answer lookup from the partial index", () => {
+    const store = seeded(200);
+    // The reader's question (later event time wins) is the index's own order: one covering seek.
+    expect(plan(store, "SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND final_answer = 1 ORDER BY at DESC, seq DESC LIMIT 1", "t", "o1"))
+      .toContain("events_final_answer");
   });
 });

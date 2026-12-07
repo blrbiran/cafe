@@ -22,6 +22,15 @@ export interface OrderFacts {
   replacementOf(file: string, orderId: string): ThreadEnvelope | undefined;
   /** The last appended final answer for this Order, in append order (an operator override counts). */
   finalReply(file: string, orderId: string): ThreadEnvelope | undefined;
+  /**
+   * The final answer with the greatest event time, ties broken by append order (#319 v8 A6).
+   *
+   * This is the reader's view, not the journal's: a delayed backfill can append an event whose `at`
+   * is older than a final already present, and a list or digest must still show the later-timed
+   * answer. `finalReply` deliberately answers the other question ("what was appended last"), so the
+   * two are separate facts rather than one that quietly changed meaning.
+   */
+  latestFinalReplyByTime(file: string, orderId: string): ThreadEnvelope | undefined;
   /** Whether this Order has a report, plus the last final's `at`, read in one pass. */
   resultMarkers(file: string, orderId: string): OrderResultMarkers;
   /** The last durable close of exactly this Order (including a replacement of it). */
@@ -102,6 +111,11 @@ export class SqlOrderFacts implements OrderFacts {
     // rather than a bounded walk that could drop an old final behind many newer non-final replies.
     return this.newest(file,
       "SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND final_answer = 1 ORDER BY seq DESC LIMIT 1", orderId);
+  }
+
+  latestFinalReplyByTime(file: string, orderId: string): ThreadEnvelope | undefined {
+    return this.newest(file,
+      "SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND final_answer = 1 ORDER BY at DESC, seq DESC LIMIT 1", orderId);
   }
 
   resultMarkers(file: string, orderId: string): OrderResultMarkers {

@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { loadIdentity } from "@cafe/protocol/cafe-file";
 import { sameJson, TeamLaunchSpec, type HeadlessDialogCancellation, type MemberRunState, type TeamMember, type TeamSpec } from "@cafe/protocol";
+import { writeAtomic } from "./proc/atomic.ts";
 import { canonicalPathOrMissing, declaredMemberAccess, effectiveMemberAccess, validateMemberPath } from "./team-paths.ts";
 import { openWorkerLog, type RotatingLog } from "./proc/cappedLog.ts";
 import { WorkerLogFilter } from "./proc/logFilter.ts";
@@ -2091,17 +2092,6 @@ export class Supervisor {
     const specs: BaristaSpec[] = [...plain.values()];
     for (const [dir, t] of teams) specs.push({ dir, team: { rosterDir: dir, spec: { ...t.meta, members: t.members } } });
     writeAtomic(this.file, JSON.stringify(specs, null, 2));
-  }
-}
-
-function writeAtomic(path: string, text: string, required = false): void {
-  try {
-    mkdirSync(dirname(path), { recursive: true });
-    const tmp = `${path}.tmp-${process.pid}`;
-    writeFileSync(tmp, text, { mode: 0o600 });
-    renameSync(tmp, path);
-  } catch (err) {
-    if (required) throw err;
   }
 }
 
