@@ -265,6 +265,7 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **评审建议的另一种顺序（未采纳，已记录）。** 评审论证 `reduce` 只依赖本地 `seq`、与跨 Host 复制正交，建议 2a（P2.0/P2.1）→ Phase 3（本地 reducer）→ 2b（游标复制）。论证成立；下一轮若想更早拿到减量，应先切 Phase 3。
 - **验证。** 全量 **291 文件 / 1,796 通过 / 2 跳过**，零失败；`typecheck` 干净；`routing:eval` 67/67；Web check + build 通过；`node scripts/authority-drill.ts` **11/11**。process 组（`bridge`、`cli-*`）在并发跑全量时会因资源竞争间歇失败，隔离运行均通过——这是既有现象，不是本轮引入。
 - **账本。** 产品 42,625 → 44,736（**+2,111**）、测试 35,767 → 36,693（+926）、`store.ts` 2,226 → 2,438、`daemon.ts` 9,008 → 9,021。**本轮是净增**：增量全是 P2.1 的新功能与测试；删臂属于 P2.2 与 Phase 3，本轮一条旧臂都没删。P2.0 单独看净增约 10 行，但把 append 的历史斜率从线性变成平坦。
+- **生产 home。** 已重启本机 Root（新代码）：`/api/health` ok，按需导入 14 个 Thread / 77 事件，`exportLagSeq 0`、`importSkipped 0`、`importConflicts 0`、`quarantined 0`、`replicationLag` 为空；`cafe thread` 对真实历史读出完整内容；`cafe doctor` 无失败（1 条既有警告）。**没有做迁移窗口**——新 schema 是 `ALTER TABLE` 加列，旧行由第一次读补位置。
 - **Ledger recommendations（外部台账未读未改）:**
   - #319 → keep open. 记录 P2.0 的三个实测缺陷与修复读数、P2.1 复制位置、评审的 4 CRITICAL 与修订。无跨 Host 复测、无全仓减半。
   - #321 → keep open. 无新持久提交链证据。
