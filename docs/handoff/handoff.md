@@ -45,6 +45,7 @@ npm workspaces, TypeScript run directly by Node ≥ 22.18 (type stripping, no bu
 | `packages/daemon/src/discovery.ts` | mDNS advertise (Root) / discover (`multicast-dns`) |
 | `packages/daemon/src/order-facts.ts` | Round 83: the named journal-fact queries the daemon asks (`OrderFacts`), with a scan implementation and a projection-backed one that reads at recorded byte offsets. |
 | `packages/daemon/src/order-projection.ts` | Round 83: the pure fold from one journal event to the derived `order_facts` / `order_deliveries` rows. Shared by the live append path and `rebuildOrderProjection`. |
+| `packages/daemon/src/domain/order-core.ts` | Round 87: the one Order delivery state machine. `reduceOrder(state, input, ctx) -> {state, effects}` is shared by the live path and restart replay; inputs are events, timer expiries, commands and `resume`; effects are emit/close/dispatch/probe/leases/clear. Pure (protocol imports only, enforced by `architecture-boundaries`). |
 | `packages/daemon/src/store.ts` | SQLite: thread metadata, registry cache (upsert instead of delete+insert), `agent_events` (+ `identity`, `tokens`), `agent_sessions`, **`artifacts` (blob metadata; blob paths are derived)**, `kv`. **Round 85: `events` is the single read model** (named fact columns + indexes; `event-columns.ts` is the only mapping) and JSONL is an export after the commit. **Round 86: `events.origin_host`/`origin_seq` + `replication_cursor`** give every event a replication position; JSONL/import are the only code that reads a file. Thread contents are JSONL under `~/.cafe/sessions/<date>/` (ADR-0003) |
 | `packages/daemon/src/journal-import.ts` | Round 85/86: the only code that reads a `.jsonl`. Strict/tolerant line parsing with bounded pages (`readJournalFile`), `prefixHash`/`statSignature` for "is this file still ours", and `journalIoStats` — the deterministic counters the append-cost gate asserts on. |
 | `packages/daemon/src/events-migration.ts` | Round 84 P2: strict, resumable import of a Thread's JSONL into `events` (a bad/torn/duplicate line keeps it on `jsonl`, reported with line/byte, never silently truncated). `scripts/migrate-events.ts` is the operator entry. Round 85 made ordinary reads import lazily, so this is now only the operator warm-up path. |
@@ -252,6 +253,25 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 ## 5. Waiting on the user (start the next session here)
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
+
+### Round 87 — #319 Phase 3：OrderCore（一份状态转移，实时与重放共用）
+
+- **Resume here.** 先看 [Phase 3 设计（rev.3，含两轮独立评审）](../superpowers/specs/2026-12-07-cafe-order-core-phase3-design.md)、[执行记录](../superpowers/plans/2026-12-07-round-87-execution.md)、[实施计划](../superpowers/plans/2026-12-07-phase3-ordercore.md)。接手时分别现查本地 `main`、远端 `main` 与运行进程；不要按文档抄 HEAD 或部署状态。
+- **用户拍板（2026-12-07）。** 改序：先 Phase 3 再收尾 Phase 2。理由是独立评审提出并经对码核实——`reduce` 只依赖本地 `seq`、与跨 Host 复制正交，减量全在 Phase 3。本轮授权：做完、local merge 到 `main`、push 一次。
+- **能力广播缺陷已修（`d8c766c`）。** `ordered-replication-v1` 曾通过 `CURRENT_FEATURES` 广播，但 `thread/events-since` 没有 handler。现由 `UNIMPLEMENTED_FEATURES` 排除，wire 名保留；P2.2 落地时移出。当前没有代码读该 flag，故障是前瞻性的。
+- **控制臂先于实现（`95c0822`）。** `scripts/capture-order-recovery-answers.ts` 从**改前** `recover()` 录制 11 个对抗 journal 的答案到 `tests/fixtures/order-recovery-answers.json`；`tests/order-recovery-answers.test.ts` 重放。三处「旧恢复语义 → 实时语义」的差异以 `INTENDED_CHANGES` 显式声明（declined 非 target、failed-after-replied、clarification host 过滤、已结算不再留 deadline 计时器）。**fixture 不重录**；未声明的差异即回归。
+- **纯 reducer（`5a5ebfe`）。** `packages/daemon/src/domain/order-core.ts`：`reduceOrder(state, input, ctx) → { state, effects }`。输入 = event / timer / command（dispatch-start、dispatch-verified、fail-target、ensure-target、cancel、finish）/ resume；效果 = emit、close、dispatch、probe、arm-ack、arm-heartbeat、retry-ack、clear。无 Store/Peer/时钟/计时器；`armDeadline` 的算术整体搬入。23 条单测覆盖行为清单。
+- **实时与重放共用（`ca2eb42`）。** `track`/`targetFailed`/`finishGrace`/`finishOnDeadline`/`maybeClose`/`close` 删除；所有事件、计时器与命令走 `orderInput`。重放是纯 fold（不执行 dispatch/emit），`resume` 保留「仍有 acked 才注入 now」，`finalizeReplay` 补 needsHuman→done、无 decision→failed+restart reason、已结算→close，`armFromState` 只装 pending 的 ack/acked 的 heartbeat/replacement 重试，**不装 grace**。
+- **ThreadMeta 创建收敛（`2f38d22`）。** `domain/thread-state.ts` 的 `newThreadMeta` 成为唯一创建处；`updateMeta` 不再内联字面量。
+- **验证。** 全量 **293 文件 / 1,832 通过 / 2 跳过**，零失败；typecheck 干净；`routing:eval` 67/67；Web check + build 通过；`authority-drill` 11/11。process 组 `cli.test.ts` 的 #120 一例在并发全量中超时一次，隔离通过——既有的资源竞争现象。
+- **账本（实测）。** 产品 42,885 → **43,247（+362）**、测试 36,693 → 36,998（+305）、`daemon.ts` 9,021 → **8,956（−65）**、`order-core.ts` +396、`thread-state.ts` +36。**如实说明：本轮净增。** 增量是 reducer 的显式类型/效果分类与单测；买的是单一实现与可证明的重放等价，不是行数。
+- **刻意的取舍。** 不合并 ThreadMeta（持久投影 vs 内存投递状态）；重放统一取实时语义（旧 `recover()` 有 5 处真实分叉）；P2.2 仍未做。
+- **下一轮入口（按顺序）。** ① P2.2 游标复制（三个缺口；同时把 `ordered-replication-v1` 移回广播）。② P2.3：`stagePendingEvent` 包 `BEGIN IMMEDIATE`；`pending_events` 触发改游标。③ Phase 4 客户端收敛。④ 性能臂：`getOrderAssignment` 实测已平坦（1k→50k 事件 0.037→0.064 ms，索引命中），不再是热点；`channelStats` 全表 group-by 与启动六趟扫描仍是候选，须先钉负载矩阵。
+- **Ledger recommendations（外部台账未读未改）:**
+  - #319 → keep open. 记录 Phase 3 的 OrderCore 落地、控制臂方法、两轮评审修订与实测账本。无跨 Host 复测、无全仓减半、无生产 p99。
+  - #321 → keep open. 无新持久提交链证据。
+  - #323 → keep open. 启动首次读仍是分页导入；通用断线重投未验收。
+  - #325、#327–#330 → 无新结案证据；Phase 4 未动。
 
 ### Round 86 — #319 Phase 2 起步（P2.0 写路径 O(1) + P2.1 复制位置）
 

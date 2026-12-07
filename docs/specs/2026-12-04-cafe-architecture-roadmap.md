@@ -243,6 +243,14 @@ Round 77 合并树的初始规模约 4.15 万行产品 TS/TSX、3.44 万行测�
 - **评审**：三处硬伤已修——第二写者（`journal-witness`）、尺寸判据、C/D 事务过度声明；读点计数由 106 更正为 53、形状由 22 更正为 18。**前置门**：C/D 把 `order.created` 接入 witness 写路径前，必须先把折叠并入，否则投影静默过期。
 - **保留**：`journal-index`、`confirmAssignmentAppend`、`pending_events`、`noLock` 到 P2；S6–S9 未做。
 
+### Round 87 实施结果：Phase 3（OrderCore）
+
+- 用户改序：先 Phase 3 再收尾 Phase 2（评审论证 `reduce` 与复制正交、减量最大）。
+- `domain/order-core.ts`：`reduceOrder(state, input, ctx)` 成为投递状态的唯一实现；实时 `track`/`targetFailed`/`finishGrace`/`finishOnDeadline`/`maybeClose` 与重放的 per-target 循环全部删除，改为一处 fold。
+- 控制臂：从改前实现录制的 11 个恢复答案（`tests/order-recovery-answers.test.ts`），三处旧恢复语义差异显式声明；fixture 不重录。
+- 实测账本：产品 +362、测试 +305、`daemon.ts` −65。本片是净增，买的是单一实现与可重放等价；减量仍待 P2.3/Phase 4。
+- 验证：293 文件 / 1,832 通过 / 2 跳过；typecheck、routing 67/67、Web build、authority-drill 11/11。
+
 ### Round 86 实施结果：Phase 2 起步（写路径 O(1) + 复制位置）
 
 - [v5 总纲与评审记录](../superpowers/specs/2026-12-07-cafe-architecture-master-plan-v5-design.md)、[执行记录](../superpowers/plans/2026-12-07-round-86-execution.md)、[P2.2 计划](../superpowers/plans/2026-12-07-p22-cursor-replication.md)。用户 2026-12-07 拍板：先 Phase 2 再 Phase 3。

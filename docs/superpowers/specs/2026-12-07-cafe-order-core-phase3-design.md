@@ -223,7 +223,7 @@ this.armFromState(t);                        // 按最终 state 重装 ack/heart
 2. **既有生命周期套件原样通过**：`deadline-progress`、`routing-grace`、`unicast-deadline`、`notice-close`、`settlement`、`until-closed`、`intake-recovery`、`order-recovery-readiness`、`followup-recovery`、`e2e`，不改期望值。
 3. **reducer 单测确定性**：所有时间来自 `ctx.now` 与 `env.at`；计时器不参与单测（输入是显式 `timer`）。
 4. **删净影子状态**：`daemon.ts` 不再有 `track`/`targetFailed`/`finishGrace`/`finishOnDeadline`/`maybeClose`；`Tracking` 的 `targets`/`candidates`/`replied`/`status`/`lastProgressAt`/`hardDeadlineAt`/`deadlineAt`/`grace` 移入 `state`。
-5. **行数账本如实**：预期净增 **+70 ~ +150**（reducer + 类型 + 执行器重写了被删的 210 行）。本阶段买的是单一实现与可证明的重放等价，不是减量；减量在删掉旧实现之后由 P2.3/Phase 4 兑现。
+5. **行数账本如实**：实测产品 **+362**、测试 **+305**、`daemon.ts` **−65**（reducer 396 行重写了被删的 210 行状态机，另加 23 条单测）。本阶段买的是单一实现与可证明的重放等价，不是减量；减量由 P2.3/Phase 4 兑现。
 
 ## 8. 风险
 
@@ -268,3 +268,23 @@ this.armFromState(t);                        // 按最终 state 重装 ack/heart
 | 删 ~210 行、净增预期 +20-40 不可信 | MINOR | 已改：§7.5 改为 +70~+150 |
 | §0 的 `order.delivered` 分叉例子只是表象 | MINOR | 已改：§0 列出 5 处真实语义分叉 |
 | §10 措辞（当前无人读该 flag） | MINOR | 已改：§10 明说是前瞻性故障 |
+
+### 11.1 第二轮机审（rev.2 → rev.3）
+
+第二轮只审「rev.1 的发现是否真的闭合」。结论：CRITICAL 1/2/4 闭合，CRITICAL 3 仍开放（控制臂缺「旧答案 vs 新语义」的显式声明），另有 8 条新发现：
+
+| 发现 | 严重度 | 处理 |
+| --- | --- | --- |
+| N1 结算职责矛盾：fold 若按实时语义把 `status` 置终态，`finalizeReplay` 的「`status === "open"` 才补 close」就永远不触发；若把结算留给 shell，状态又跑出 reducer | CRITICAL | 已改：reducer 产出 `close` 效果（唯一终态出口）；重放丢弃 fold 期效果，`finalizeReplay` 对**任何**已终态状态重发一次 `close`，shell 的 `closeOrder` 一次性执行清理与 emit（日志已有 close 时 append 被幂等跳过） |
+| N2 实时创建不是输入：`Tracking` 字面量直接写 decision/targets/deadline，`order.created` 在 tracking 存在之前发出 | IMPORTANT | 已改：创建用 `initialOrderState` + 路由结果种入（含私有 variants），`order.routed` 事件在 reducer 里只作为重放来源 |
+| N3 输入并集仍缺：`agentEvent:1811`、路由已过期、`dispatch` 内同步 `finishOnDeadline`、替换时 `finishTracking(previous)`、级联取消 | IMPORTANT | 已改：`ensure-target`、`timer:deadline`、`dispatch-start` 内判过期、cancel 命令；替换的旧 tracking 清理保留在 shell（不是本 Order 的转移） |
+| N4 `finalizeReplay` 的「无 routed 事件」会误杀 replacement（它从 `created.decision` 合成路由） | IMPORTANT | 已改：按 `state.decision` 是否存在判断 |
+| N5 clarification 的 ack 超时不可表达：它从不失败，只重派/重装 | IMPORTANT | 已改：`retry-ack` 效果专用于 clarification |
+| N6 §4 声称 reducer 产出 `arm` 效果，但效果并集没有 arm；arming 触发点未定义 | IMPORTANT | 已改：显式 `arm-ack`/`arm-heartbeat` 效果；deadline/grace 由 `syncOrderTimers` 按 state 重装 |
+| N7 `dispatch-verified` 的调用点数量写错（armAck 有 9 处） | MINOR | 已改：只把「assignment 已验证」的 3 处算作该命令；其余 arming 保留在 shell/replay |
+| N8 §7.1 的「declined-after-done」在两臂都是 no-op；真正的分叉是 declined-after-failed/未知 target | MINOR | 已改：控制臂场景改为 `declined-not-a-target`，差异显式声明 |
+| 行数净增预期 +70~150 仍偏低 | MINOR | 已按实测改为 +362 |
+
+### 11.2 控制臂的最终形态
+
+fixture 从改前实现录制；测试用 `APPLY_LIVE_SEMANTICS` 与 `INTENDED_CHANGES` 把三处「旧恢复语义 → 实时语义」的差异逐字段声明（declined 非 target、failed-after-replied、clarification host 过滤，以及已结算 Order 不再保留 deadline 计时器）。任何未声明的差异都失败；fixture 不重录。
