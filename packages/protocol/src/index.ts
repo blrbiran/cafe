@@ -1555,6 +1555,13 @@ export const Methods = {
    * so a mixed network keeps the old path instead of failing.
    */
   threadEventsSince: "thread/events-since",
+  /**
+   * Round 89 (#319 v6 P2.2): a child reports the origin positions it holds for the Threads it
+   * cares about; the Root answers with the Threads where it is ahead. This is the Root→child
+   * direction of position replication: without it a child that missed a live push has no way to
+   * learn that the Root has more, because both sides compare against their own rows.
+   */
+  replicationState: "thread/replication-state",
   rootMoved: "root/moved",
   daemonsChanged: "daemons/changed",
   /** v4-11: a daemon publishes a full team roster (revision-guarded) to the Root / children. */

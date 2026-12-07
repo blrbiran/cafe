@@ -23,6 +23,9 @@ import {
 import { clipThreadSummary, currentFinalReport, reportPreview } from "./domain/thread-view.ts";
 import { Artifacts, attachmentMetadata } from "./artifacts.ts";
 import { Mirrors } from "./mirrors.ts";
+import { machineChecks, type Check, type DoctorSnapshot, type TlsSnapshot } from "./health.ts";
+import { OrderShell, type ShellTracking } from "./orders/shell.ts";
+import { Replication } from "./replication.ts";
 import { watchLiveness, type LivenessWatch } from "./liveness.ts";
 import {
   advertisedAddress,
@@ -41,6 +44,7 @@ import { routingStats as computeRoutingStats } from "./routing-stats.ts";
 import { readProcessGroup } from "./proc/processStart.ts";
 import { canonicalPathOrMissing, readPathGrants, revokeMemberPath, validateMemberPath, type PathGrant } from "./team-paths.ts";
 import { rosterDrift } from "./team-drift.ts";
+import { persistRosterFile, releaseRosterPins, rosterCursor, rosterKey as rosterKeyOf, rosterSupersedes, teamContentHash, tombstoneOf } from "./teams/roster-store.ts";
 import { memberLaunchHash } from "@cafe/protocol/cafe-file";
 import { hintsFromSummary } from "./hints.ts";
 import {
@@ -120,7 +124,7 @@ import { describeFetchError } from "./net-errors.ts";
 /** A roster is unique per (host, team, channel): two same-named teams on one Host may differ by channel (v4-13, #108). */
 /** #275: names a person uses by default (`cafe ask --as` defaults to `cli`; the Web posts as `web`). */
 const PERSON_LABELS = new Set(["cli", "web"]);
-const rosterKey = (t: { host: string; team: string; channel: string }): string => `${t.host}/${t.team}/${t.channel}`;
+const rosterKey = rosterKeyOf;
 const OwnershipKey = AgentIdentity.shape.resumeAgentId.unwrap().regex(/^[0-9a-f]{64}$/);
 const ownershipDigest = (key: string): string => createHash("sha256").update(key).digest("hex");
 
@@ -282,7 +286,7 @@ const DISCOVERY_MAX_TRIES = 6;
 const HINTS_MAX_AGE_MS = 3600_000;
 
 /** Live delivery state of one Order on its origin Daemon. */
-interface Tracking {
+interface Tracking extends ShellTracking {
   order: Order;
   creation: OrderAssignmentDelivery["creation"];
   /** Durable, target-specific assignment records, reused for every transport retry. */
@@ -291,21 +295,6 @@ interface Tracking {
   uncertainAssignments?: Set<string>;
   /** Anonymous protocol customers own their Orders for the lifetime of their connection. */
   customerPeer?: Peer;
-  /**
-   * Phase 3 (#319): the delivery state, owned by the pure reducer in `domain/order-core.ts`.
-   * Everything below the state is shell bookkeeping: timers, peers, durable assignments.
-   */
-  state: OrderState;
-  timers: Map<string, ReturnType<typeof setTimeout>>;
-  /** The deadline timer currently armed for `state.deadlineAt` (re-armed only when it moves). */
-  deadline?: ReturnType<typeof setTimeout>;
-  /** The grace timer currently armed for `state.graceAt`; never re-armed on replay. */
-  grace?: ReturnType<typeof setTimeout>;
-  /** The deadline/grace values those timers were armed for, so a reconcile only re-arms on change. */
-  armedDeadlineAt?: number;
-  armedGraceAt?: number;
-  /** The reducer already produced the one close; a repeated effect must not append a second. */
-  closeMinted?: boolean;
 }
 
 interface OwnerAssignmentChange {
@@ -329,8 +318,6 @@ type WrittenEvent = {
   tracking: Tracking | undefined;
 };
 
-/** Backfill reads a little before the outage began, for clock skew between Hosts (#31). */
-const BACKFILL_SKEW_MS = 10 * 60_000;
 
 /** Events per threadBackfill request, so a long outage is not one huge frame. */
 const BACKFILL_BATCH = 500;
@@ -531,6 +518,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private tracking = new Map<string, Tracking>();
   /** Set for the duration of one reduceOrder call so `assignmentIdOf` can read the shell's map. */
   private activeTracking?: Tracking;
+  /** Round 89 (#319 v6 P1.5): owns every Order timer; `activeTracking` is set for its reducer call. */
+  private orders!: OrderShell<Tracking>;
+  /** Round 89 (#319 v6 P2.2): pulls dirty Threads by position after a reconnect. */
+  private replication!: Replication;
+  /** Retries a pull that failed while the peer was not ready yet (a reconnect, then a retry). */
+  private replicationTimer?: ReturnType<typeof setInterval>;
+  private replicationBusy = false;
   /** Thread metadata cache for threads seen here (origin or relay). */
   private metas = new Map<string, ThreadMeta>();
   private uis = new Set<Peer>();
@@ -659,6 +653,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // normal use (one tab per Thread, `cafe tail`, MCP) and the warning was hidden by --no-warnings (#70).
       this.setMaxListeners(0);
       this.startLagSampler();
+      // Round 89: a pull that failed because the peer was not ready must be retried, or the dirty
+      // mark (and the gap it stands for) would stay forever. One retry loop for both sides.
+      this.replicationTimer = setInterval(() => void this.retryReplication(), 2_000);
+      this.replicationTimer.unref?.();
       this.log = opts.log ?? ((m) => console.error(`[cafe ${this.host}] ${m}`));
       this.mirrors = new Mirrors({
         store: this.store,
@@ -705,6 +703,47 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         enrolRetryMaxMs: 5 * 60_000,
         ...opts.timing,
       };
+      // Round 89 (#319 v6 P1.5): the shell that owns the Order timers. The daemon supplies the
+      // meaning of each effect; the shell owns when a lease is armed and when it is cleared.
+      this.orders = new OrderShell<Tracking>({
+        timing: {
+          ackTimeoutMs: this.timing.ackTimeoutMs,
+          heartbeatIntervalMs: this.timing.heartbeatIntervalMs,
+          heartbeatMisses: HEARTBEAT_MISSES,
+          unicastDeadlineMs: this.timing.unicastDeadlineMs,
+          deadlineIdleMs: this.timing.deadlineIdleMs,
+          broadcastDeadlineMs: this.timing.broadcastDeadlineMs,
+          deadlineHardMs: this.timing.deadlineHardMs,
+          graceMs: this.timing.graceMs,
+        },
+        assignmentIdOf: (agentId) => this.trackingOfAssignment(agentId),
+        emit: (t, event) => this.emitEvent(t.order, event, { skipTrack: true }),
+        dispatch: (t, agentId) => this.dispatch(t, agentId),
+        probe: (t, agentId) => {
+          // #276: a target that never acknowledged may be frozen. A target busy with another Order
+          // may just be blocked in a long step; the periodic ping still catches it if it is gone.
+          if (this.registry.get(agentId)?.status !== "busy") {
+            (this.agents.get(agentId)?.meta.liveness as LivenessWatch | undefined)?.probe(this.timing.agentProbeMs);
+          }
+        },
+        retryAck: (t, agentId) => this.retryClarificationAck(t, agentId),
+        close: (t, status) => this.closeOrder(t, status),
+        resumeReplacementDispatch: (t, agentId) => this.resumeReplacementDispatch(t, agentId),
+        needsDispatch: (t, agentId) => t.assignments.has(agentId) && !this.wasDelivered(t.order, agentId, this.registry.get(agentId)?.host ?? this.host),
+        active: (t) => { this.activeTracking = t; },
+      });
+      // Round 89 (#319 v6 P2.2): the pull loop. Positions live in the store; this class only orders
+      // the requests. `dirty` is the old `backfill` id set, kept across restarts.
+      this.replication = new Replication({
+        store: this.store,
+        apply: (env) => this.recordEvent(env, { from: this.isRoot ? undefined : this.uplink, skipTrack: true }),
+        fetch: async (args) => {
+          const peer = this.replicationPeer();
+          if (!peer) throw new Error("no root link to pull from");
+          return peer.request<{ events: ThreadEnvelope[]; done: boolean; origins?: Array<{ originHost: string; maxSeq: number }> }>(Methods.threadEventsSince, args, 30_000);
+        },
+        log: (m) => this.log(m),
+      });
       this.router = opts.router ?? new RulesRouter();
       this.hasInjectedRouter = opts.router !== undefined;
       this.routerFactory = opts.routerFactory;
@@ -757,9 +796,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         this.hintsTimer.unref?.();
       } else {
         for (const [h, u] of Object.entries(this.store.getKv<Record<string, string>>("peerUrls") ?? {})) this.peerUrls.set(h, u);
-        // `backfill` (ids) predates `backfillSince`; an id without a start is backfilled whole.
-        const since = this.store.getKv<Record<string, number>>("backfillSince") ?? {};
-        for (const id of this.store.getKv<string[]>("backfill") ?? []) this.backfill.set(id, since[id] ?? 0);
+        // Round 89: the dirty set is ids only; the position to resume from is the replication cursor.
+        // `backfill` is the pre-Round-89 key, read once so an upgrade does not lose pending work.
+        for (const id of this.store.getKv<string[]>("replicationDirty") ?? this.store.getKv<string[]>("backfill") ?? []) this.backfill.set(id, 0);
         // Show the Root's real host name before the first (re)connection.
         this.rootHost = this.store.getKv<string>("rootHost");
         // Where the Root was reachable last time, and where it said it could be reached (v4-10).
@@ -1651,14 +1690,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         actor: { kind: "agent", principalId: agentId },
         event: { type: "order.reported", agentId, ...(this.tlsContext?.network ? { assignmentId: delivery.assignmentId } : {}), text: p.text },
       };
-      if (!duplicate) {
-        if (!this.isRoot) this.markBackfill(order.threadId, true);
-        this.recordEvent(report);
-      }
-      if (!this.isRoot) {
-        if (!this.rootOnline) throw new RpcError("report_pending", "report saved on this Host and will sync when Root reconnects");
-        await this.uplink!.request(Methods.threadBackfill, { events: [report] }, 5000);
-      }
+      if (!duplicate) this.recordEvent(report);
+      if (!this.isRoot) this.deliverReportToRoot(order.threadId, report);
       return {};
     });
     const cancel = (p: { threadId: string; orderId: string }) => this.cancel(p?.threadId, p?.orderId, { peer });
@@ -2296,8 +2329,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Content identity of a roster; an identical re-publish changes nothing (v4-13). */
   private teamHash(rec: Pick<TeamRecord, "team" | "channel" | "members" | "removed" | "authoritative">): string {
-    const members = [...rec.members].sort((a, b) => a.name.localeCompare(b.name)).map((m) => JSON.stringify(m));
-    return createHash("sha256").update([rec.team, rec.channel, rec.removed ? "removed" : "live", rec.authoritative ? "auth" : "derived", ...members].join("\n")).digest("hex").slice(0, 16);
+    return teamContentHash(rec);
   }
 
   /** The compact roster in a `team/roster` update / `teamContext`. */
@@ -2348,12 +2380,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const key = rosterKey(rec);
     const current = this.teamRecords.get(key);
     const contentHash = this.teamHash(rec);
-    // Identical content is a no-op: no revision bump, no roster note, no broadcast. This is what
-    // makes `team start`/`team sync` idempotent and keeps a removed member from reappearing.
-    if (current?.contentHash === contentHash && !rec.removed) return;
-    // A strictly newer revision wins. Equal means a replay/retry: applying it again would only
-    // reopen a window for a stale clock to overwrite a genuine update (v4-11 review).
-    if (current?.revision !== undefined && rec.revision !== undefined && current.revision >= rec.revision) return;
+    if (!rosterSupersedes(current, rec, contentHash)) return;
     const next: TeamRecord = { ...rec, contentHash };
     if (opts.requireDurable) {
       const records = new Map(this.teamRecords);
@@ -2370,13 +2397,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private persistTeams(records: TeamRecord[]): void {
-    const tmp = `${this.teamsFile}.tmp`;
-    writeFileSync(tmp, JSON.stringify(records, null, 2), { mode: 0o600, flush: true });
-    const fileFd = openSync(tmp, "r");
-    try { fsyncSync(fileFd); } finally { closeSync(fileFd); }
-    renameSync(tmp, this.teamsFile);
-    const directoryFd = openSync(dirname(this.teamsFile), "r");
-    try { fsyncSync(directoryFd); } finally { closeSync(directoryFd); }
+    persistRosterFile(this.teamsFile, records);
   }
 
   private saveTeams(): void {
@@ -2395,14 +2416,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     const parsed = TeamRosterStateRequest.safeParse(raw);
     if (!parsed.success) throw new RpcError("bad_request", parsed.error.message);
-    const owned = [...this.teamRecords.values()].filter((record) =>
-      record.rosterRootId === parsed.data.rosterRootId && record.rosterOwnerHostId === peer.hostIdentity!.hostId);
-    const cursor = owned.sort((a, b) => (b.rosterCasRevision ?? 0) - (a.rosterCasRevision ?? 0))[0];
-    return {
-      rosterRootId: parsed.data.rosterRootId,
-      revision: cursor?.rosterCasRevision ?? 0,
-      contentHash: cursor?.rosterCasContentHash ?? null,
-    };
+    const state = rosterCursor(this.teamRecords.values(), parsed.data.rosterRootId, peer.hostIdentity!.hostId);
+    return { rosterRootId: parsed.data.rosterRootId, revision: state.revision, contentHash: state.contentHash };
   }
 
   /** Root-side durable compare-and-swap. The authenticated peer identity, never request data, owns the roster. */
@@ -2426,11 +2441,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
     const owned = [...this.teamRecords.values()].filter((record) =>
       record.rosterRootId === request.rosterRootId && record.rosterOwnerHostId === peer.hostIdentity!.hostId);
-    const cursor = owned.sort((a, b) => (b.rosterCasRevision ?? 0) - (a.rosterCasRevision ?? 0))[0];
-    const currentRevision = cursor?.rosterCasRevision ?? 0;
-    const currentHash = cursor?.rosterCasContentHash ?? null;
+    const cursor = rosterCursor(this.teamRecords.values(), request.rosterRootId, peer.hostIdentity!.hostId);
+    const currentRevision = cursor.revision;
+    const currentHash = cursor.contentHash;
     const requestHash = createHash("sha256").update(canonicalJson(request)).digest("hex");
-    if (currentRevision === request.revision && currentHash === request.contentHash && cursor?.rosterCasRequestHash === requestHash) {
+    // The same request replayed (a retry whose answer was lost) is an ack, not a second commit.
+    if (currentRevision === request.revision && currentHash === request.contentHash && cursor.requestHash === requestHash) {
       return { status: "ack", rosterRootId: request.rosterRootId, revision: request.revision, contentHash: request.contentHash };
     }
 
@@ -2444,12 +2460,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
     const next = new Map(this.teamRecords);
     const changed: Array<{ previous?: TeamRecord; next: TeamRecord }> = [];
-    const tombstone = (previous: TeamRecord): TeamRecord => ({
-      ...previous,
-      members: [],
-      revision: request.revision,
-      contentHash: this.teamHash({ ...previous, members: [], removed: true }),
-      removed: true,
+    const tombstone = (previous: TeamRecord): TeamRecord => tombstoneOf(previous, request.revision, {
       rosterOwnerHostId: peer.hostIdentity!.hostId,
       rosterCasRevision: request.revision,
       rosterCasContentHash: request.contentHash,
@@ -3231,15 +3242,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * can be released by the same person action instead of blocking `team prune` forever.
    */
   releaseTeamPins(teamName: string, host: string = this.host, channel?: string, only?: (dir: string) => boolean): number {
-    const owners = { ...(this.store.getKv<Record<string, string>>("rosterOwners") ?? {}) };
-    let released = 0;
-    for (const [key, dir] of Object.entries(owners)) {
-      if (!key.startsWith(`${host}/${teamName}/`)) continue;
-      if (channel !== undefined && key !== `${host}/${teamName}/${channel}`) continue;
-      if (only && !only(dir)) continue;
-      delete owners[key];
-      released++;
-    }
+    const { owners, released } = releaseRosterPins(this.store.getKv<Record<string, string>>("rosterOwners") ?? {}, host, teamName, channel, only);
     if (released) this.store.setKv("rosterOwners", owners);
     return released;
   }
@@ -5290,24 +5293,102 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private saveBackfill(): void {
-    // Both keys: an older release reads `backfill` as a list of ids.
-    this.store.setKv("backfill", [...this.backfill.keys()]);
-    this.store.setKv("backfillSince", Object.fromEntries(this.backfill));
+    this.store.setKv("replicationDirty", [...this.backfill.keys()]);
   }
 
   /**
-   * After reconnecting: give the Root the Threads it missed while we went direct — only the events
-   * since the outage began (with a margin for clock skew between Hosts), in bounded batches (#31).
+   * Round 89 (#319 v6 P2.2): after reconnecting, catch the Root up by position instead of by a
+   * guessed time window. Each dirty Thread is pulled origin by origin; the cursor advances as a
+   * page applies, so a break mid-way resumes from the last applied event.
+   *
+   * A peer that does not advertise `ordered-replication-v1` still gets the old push, so a mixed
+   * network degrades instead of failing (the method is capability-gated on both ends).
    */
+  /** The retry loop's body: only does work when a position is actually behind or a mark is set. */
+  private async retryReplication(): Promise<void> {
+    if (this.stopped || this.replicationBusy) return;
+    if (!this.isRoot && (!this.rootOnline || !this.uplink)) return;
+    const dirty = this.backfill.size > 0;
+    const lagging = this.store.replicationLag().length > 0;
+    if (!dirty && !lagging) return;
+    this.replicationBusy = true;
+    try {
+      await this.flushBackfill();
+    } catch (err) {
+      this.log(`replication retry failed: ${(err as Error).message}`);
+    } finally {
+      this.replicationBusy = false;
+    }
+  }
+
   private async flushBackfill(): Promise<void> {
-    for (const [id, since] of [...this.backfill]) {
+    if (this.isRoot) return this.pullFromChildren();
+    if (!this.uplink || !this.rootOnline) return;
+    if (!this.rootSupports("ordered-replication-v1")) return this.flushBackfillLegacy();
+    // The child's own dirty set (Threads it wrote while the Root was away) plus every Thread it
+    // holds; the peer distinguishes "behind" from "already here" by comparing maxima.
+    const items = [...this.backfill.keys()].map((threadId) => ({ threadId, origins: this.store.originsOf(threadId) }));
+    const fetched = this.replication.deps.fetch;
+    const first = await this.replication.pullThreads(items, fetched, this.host).catch((err: Error) => {
+      this.log(`replication failed: ${err.message}`);
+      return { confirmed: [] as string[], events: 0 };
+    });
+    // Also catch up every Thread whose stored position is behind the Root: that covers a push lost
+    // on a link that stayed up, which the dirty set never saw (it only knows local writes).
+    const lagged = await this.replication.pullLagged(fetched, this.host).catch((err: Error) => {
+      this.log(`replication catch-up failed: ${err.message}`);
+      return { confirmed: [] as string[], events: 0 };
+    });
+    // Root→child: ask the Root which positions it holds beyond these (covers a lost push).
+    const state = await this.replication
+      .askAhead((x) => this.uplink!.request(Methods.replicationState, x, 30_000), this.host)
+      .catch((err: Error) => {
+        this.log(`replication state failed: ${err.message}`);
+        return { confirmed: [] as string[], events: 0 };
+      });
+    const confirmed = [...new Set([...first.confirmed, ...lagged.confirmed, ...state.confirmed])];
+    const events = first.events + lagged.events + state.events;
+    // Only a Thread that drained completely loses its mark; one that threw keeps it for the retry.
+    let cleared = false;
+    for (const threadId of confirmed) cleared = this.backfill.delete(threadId) || cleared;
+    if (cleared) this.saveBackfill();
+    if (confirmed.length || events) this.log(`replicated ${events} event(s) across ${confirmed.length} thread(s) after reconnect`);
+  }
+
+  /** Root: catch up from whichever child reports a position we are behind on. */
+  private async pullFromChildren(): Promise<void> {
+    const lag = this.store.replicationLag();
+    if (!lag.length) return;
+    const byOrigin = new Map<string, string[]>();
+    for (const { threadId, originHost } of lag) {
+      if (originHost === this.host) continue;
+      const list = byOrigin.get(originHost) ?? [];
+      list.push(threadId);
+      byOrigin.set(originHost, list);
+    }
+    let applied = 0;
+    for (const [host, threadIds] of byOrigin) {
+      const peer = this.children.get(host);
+      if (!peer || peer.isClosed || !(peer.meta.features ?? []).includes("ordered-replication-v1")) continue;
+      applied += (await this.replication
+        .pullThreads(threadIds.map((threadId) => ({ threadId, origins: this.store.originsOf(threadId) })), (args) => peer.request(Methods.threadEventsSince, args, 30_000), this.host)
+        .catch((err) => {
+          this.log(`pull from ${host} failed: ${(err as Error).message}`);
+          return { confirmed: [], events: 0 };
+        })).events;
+    }
+    if (applied) this.log(`pulled ${applied} event(s) from reconnecting Hosts`);
+  }
+
+  /** Pre-cursor peers: push the whole dirty Thread (the receiver dedupes by event id). */
+  private async flushBackfillLegacy(): Promise<void> {
+    for (const [id] of [...this.backfill]) {
       if (!this.rootOnline) return;
       const meta = this.metas.get(id) ?? this.store.getThread(id);
       try {
         let rejected = false;
         if (meta) {
-          const events = (since ? this.store.readEventsSince(meta.file, since - BACKFILL_SKEW_MS) : this.store.readEvents(meta.file))
-            .filter((event) => !this.tlsContext?.network || event.eventHostId === this.hostId);
+          const events = this.store.readEvents(meta.file).filter((event) => !this.tlsContext?.network || event.eventHostId === this.hostId);
           for (let i = 0; i < events.length; i += BACKFILL_BATCH) {
             try {
               await this.uplink!.request(Methods.threadBackfill, { events: events.slice(i, i + BACKFILL_BATCH) }, 30_000);
@@ -5327,6 +5408,53 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         return;
       }
     }
+  }
+
+  /** Pull every dirty Thread to the Root's positions. Called on reconnect and by the retry timer. */
+  async pullReplication(): Promise<void> {
+    await this.flushBackfill();
+  }
+
+  /**
+   * Root: pull from a child that just connected. The child names no Threads; the Root asks for the
+   * ones it knows, and a Thread the child has but the Root does not is discovered from the child's
+   * per-Thread `origins` on the first request (a Thread the Root can only learn by id, so the child
+   * also announces its dirty ids).
+   */
+  private async pullFromChild(host: string, peer: Peer): Promise<void> {
+    if (peer.isClosed || this.children.get(host) !== peer) return;
+    let dirty: Array<{ threadId: string; origins: Array<{ originHost: string; maxSeq: number }> }> = [];
+    try {
+      dirty = await peer.request<typeof dirty>("thread/replication-dirty", {}, 10_000);
+    } catch {
+      // An older child does not announce; its events still arrive by the push path.
+      return;
+    }
+    const { events } = await this.replication.pullThreads(dirty, (args) => peer.request(Methods.threadEventsSince, args, 30_000)).catch((err) => {
+      this.log(`pull from ${host} failed: ${(err as Error).message}`);
+      return { confirmed: [], events: 0 };
+    });
+    if (events) this.log(`pulled ${events} event(s) from ${host} after reconnect`);
+  }
+
+  /**
+   * A report written on a child still goes to the Root immediately, as one event, not as a time
+   * window of the Thread: the push path is now a single-event fan-out and the pull path catches up
+   * whatever the Root missed. `report_pending` means the Root is away and the dirty set will carry it.
+   */
+  private deliverReportToRoot(threadId: string, _report: ThreadEnvelope): void {
+    // `recordEvent` already fanned the envelope out to the Root as `threadEvent`; this only has to
+    // keep the "saved here, will sync later" contract when the Root is away.
+    if (this.rootOnline && this.uplink) return;
+    this.markBackfill(threadId, true);
+    throw new RpcError("report_pending", "report saved on this Host and will sync when Root reconnects");
+  }
+
+  /** The link positions are pulled from: the Root's uplink, or a direct link when the Root is away. */
+  private replicationPeer(): Peer | undefined {
+    if (this.uplink && !this.uplink.isClosed) return this.uplink;
+    for (const link of this.links.values()) if (!link.peer.isClosed) return link.peer;
+    return undefined;
   }
 
   private deliverLocal(order: Order, agentId: string, assignment: OrderAssignmentDelivery): void {
@@ -5451,36 +5579,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * executes its effects and reconciles the deadline/grace timers.
    */
   private orderInput(t: Tracking, input: OrderInput): void {
-    const previous = this.activeTracking;
-    this.activeTracking = t;
-    let reduced: ReturnType<typeof reduceOrder>;
-    try {
-      reduced = reduceOrder(t.state, input, this.orderContext());
-    } finally {
-      this.activeTracking = previous;
-    }
-    const { state, effects } = reduced;
-    t.state = state;
-    this.runOrderEffects(t, effects);
-    this.syncOrderTimers(t);
+    this.orders.input(t, input);
   }
 
   private orderContext(): OrderContext {
-    return {
-      now: Date.now(),
-      ownOrder: true,
-      assignmentIdOf: (agentId) => this.trackingOfAssignment(agentId),
-      timing: {
-        ackTimeoutMs: this.timing.ackTimeoutMs,
-        heartbeatIntervalMs: this.timing.heartbeatIntervalMs,
-        heartbeatMisses: HEARTBEAT_MISSES,
-        unicastDeadlineMs: this.timing.unicastDeadlineMs,
-        deadlineIdleMs: this.timing.deadlineIdleMs,
-        broadcastDeadlineMs: this.timing.broadcastDeadlineMs,
-        deadlineHardMs: this.timing.deadlineHardMs,
-        graceMs: this.timing.graceMs,
-      },
-    };
+    return this.orders.context();
   }
 
   /** The assignment id for one target of the Order currently being reduced. */
@@ -5491,39 +5594,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private runOrderEffects(t: Tracking, effects: readonly OrderEffect[]): void {
-    for (const effect of effects) {
-      switch (effect.kind) {
-        case "emit":
-          this.emitEvent(t.order, effect.event, { skipTrack: true });
-          break;
-        case "dispatch":
-          this.dispatch(t, effect.agentId);
-          break;
-        case "probe":
-          // #276: a target that never acknowledged may be frozen. A target busy with another Order
-          // may just be blocked in a long step; the periodic ping still catches it if it is gone.
-          if (this.registry.get(effect.agentId)?.status !== "busy") {
-            (this.agents.get(effect.agentId)?.meta.liveness as LivenessWatch | undefined)?.probe(this.timing.agentProbeMs);
-          }
-          break;
-        case "arm-ack":
-          this.armAck(t, effect.agentId);
-          break;
-        case "arm-heartbeat":
-          this.armHeartbeat(t, effect.agentId);
-          break;
-        case "retry-ack":
-          this.retryClarificationAck(t, effect.agentId);
-          break;
-        case "clear":
-          if (effect.agentId) this.clearTimer(t, effect.agentId);
-          else this.clearOrderTimers(t);
-          break;
-        case "close":
-          this.closeOrder(t, effect.status);
-          break;
-      }
-    }
+    this.orders.runEffects(t, effects);
   }
 
   /** The single terminal exit: state is already terminal, this does the I/O and the cleanup once. */
@@ -5541,48 +5612,31 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.noteChildClosed(t, status);
   }
 
-  /**
-   * The grace window expired: keep the answer, mark the silent targets as skipped. Deliberately a
-   * timer input to the reducer, so the transition is the same one replay would have produced.
-   */
+  // The timers themselves live in `orders/shell.ts` (Round 89, #319 v6 P1.5). These thin wrappers
+  // exist because the daemon's order paths and `stop()`/`recover()` call them; there is one owner.
+
   private armDeadline(t: Tracking): void {
-    if (t.deadline) clearTimeout(t.deadline);
-    t.deadline = undefined;
-    t.armedDeadlineAt = t.state.deadlineAt;
-    if (t.state.status !== "open" || t.state.deadlineAt === undefined) return;
-    t.deadline = setTimeout(() => this.orderInput(t, { kind: "timer", timer: "deadline" }), Math.max(0, t.state.deadlineAt - Date.now()));
-    t.deadline.unref?.();
-  }
-
-  /** Re-arm the deadline/grace timers only when the reducer moved their moment. */
-  private syncOrderTimers(t: Tracking): void {
-    if (t.armedDeadlineAt !== t.state.deadlineAt) this.armDeadline(t);
-    if (t.armedGraceAt !== t.state.graceAt) {
-      if (t.grace) clearTimeout(t.grace);
-      t.grace = undefined;
-      t.armedGraceAt = t.state.graceAt;
-      // Never re-armed on replay: only a live transition sets `graceAt` and calls this.
-      if (t.state.graceAt !== undefined && t.state.status === "open") {
-        t.grace = setTimeout(() => this.orderInput(t, { kind: "timer", timer: "grace" }), Math.max(0, t.state.graceAt - Date.now()));
-        t.grace.unref?.();
-      }
-    }
-  }
-
-  private clearOrderTimers(t: Tracking): void {
-    for (const timer of t.timers.values()) clearTimeout(timer);
-    t.timers.clear();
-    if (t.deadline) clearTimeout(t.deadline);
-    t.deadline = undefined;
-    t.armedDeadlineAt = undefined;
-    if (t.grace) clearTimeout(t.grace);
-    t.grace = undefined;
-    t.armedGraceAt = undefined;
+    this.orders.armDeadline(t);
   }
 
   private armAck(t: Tracking, agentId: string): void {
-    this.clearTimer(t, agentId);
-    t.timers.set(agentId, setTimeout(() => this.orderInput(t, { kind: "timer", timer: "ack", agentId }), this.timing.ackTimeoutMs));
+    this.orders.armAck(t, agentId);
+  }
+
+  private armHeartbeat(t: Tracking, agentId: string): void {
+    this.orders.armHeartbeat(t, agentId);
+  }
+
+  private clearTimer(t: Tracking, agentId: string): void {
+    this.orders.clearTimer(t, agentId);
+  }
+
+  private clearOrderTimers(t: Tracking): void {
+    this.orders.clearAll(t);
+  }
+
+  private armFromState(t: Tracking): void {
+    this.orders.armFromState(t);
   }
 
   /** Today's clarification branch of the ack timeout: retry delivery, never fail the target. */
@@ -5602,48 +5656,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
   }
 
-  private armHeartbeat(t: Tracking, agentId: string): void {
-    this.clearTimer(t, agentId);
-    t.timers.set(
-      agentId,
-      setTimeout(() => this.orderInput(t, { kind: "timer", timer: "heartbeat", agentId }), this.timing.heartbeatIntervalMs * HEARTBEAT_MISSES),
-    );
-  }
-
-  private clearTimer(t: Tracking, agentId: string): void {
-    const timer = t.timers.get(agentId);
-    if (timer) clearTimeout(timer);
-    t.timers.delete(agentId);
-  }
-
-  /** Lease every target the final state says is still live. Grace is deliberately not re-armed. */
-  private armFromState(t: Tracking): void {
-    const leases = armFromState(t.state);
-    if (t.creation.event.type === "order.replaced") {
-      for (const agentId of leases.ack) {
-        if (t.assignments.has(agentId) && !this.wasDelivered(t.order, agentId, this.registry.get(agentId)?.host ?? this.host)) {
-          this.resumeReplacementDispatch(t, agentId);
-          continue;
-        }
-        this.armAck(t, agentId);
-      }
-    } else {
-      for (const agentId of leases.ack) this.armAck(t, agentId);
-    }
-    for (const agentId of leases.heartbeat) this.armHeartbeat(t, agentId);
-    this.armDeadline(t);
-  }
-
   private finishTracking(t: Tracking, status: "done" | "failed" | "cancelled"): void {
     t.state.status = status;
-    for (const timer of t.timers.values()) clearTimeout(timer);
-    t.timers.clear();
-    if (t.deadline) clearTimeout(t.deadline);
-    t.deadline = undefined;
-    if (t.grace) clearTimeout(t.grace);
-    t.grace = undefined;
-    t.armedDeadlineAt = undefined;
-    t.armedGraceAt = undefined;
+    this.orders.clearAll(t);
     setTimeout(() => this.tracking.delete(t.order.orderId), 60_000).unref?.();
   }
 
@@ -7027,6 +7042,36 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     peer.on(Methods.registryUpsert, (x: { records: AgentRecord[] }) => {
       this.broadcastDelta(this.registry.upsert(x.records.map((r) => ({ ...r, host }))));
     });
+    // Round 89 (#319 v6 P2.2): one page of a Thread's events from one origin, past a position the
+    // child says it applied. This is what replaces the time-window backfill: the child names the
+    // position, so there is no clock skew to guess at.
+    peer.on(Methods.threadEventsSince, (x: { threadId?: unknown; originHost?: unknown; seq?: unknown; limit?: unknown }) => {
+      if (typeof x?.threadId !== "string" || typeof x?.originHost !== "string") throw new RpcError("bad_request", "threadId and originHost are required");
+      const seq = Math.max(0, Number(x.seq) || 0);
+      const limit = Math.min(Replication.PAGE, Math.max(1, Number(x.limit) || Replication.PAGE));
+      const meta = this.metas.get(x.threadId) ?? this.store.getThread(x.threadId);
+      if (!meta) throw new RpcError("not_found", `unknown thread ${x.threadId}`);
+      // The child only receives Threads it can already see (it asked by id); the check keeps a
+      // stray id from reading another Host's history.
+      const events = this.store.readOriginEventsSince(x.threadId, x.originHost, seq, limit + 1);
+      const done = events.length <= limit;
+      return { events: events.slice(0, limit), done, origins: this.store.originsOf(x.threadId) };
+    });
+    // Round 89: the Root→child half of position replication. The child names what it holds; the
+    // Root answers with the Threads where it is ahead, which is the only way a child learns that a
+    // live push was lost (nothing local records the Root's higher position).
+    peer.on(Methods.replicationState, (x: { threads?: unknown }) => {
+      const items = Array.isArray(x?.threads) ? (x.threads as Array<{ threadId?: unknown; origins?: Array<{ originHost?: unknown; maxSeq?: unknown }> }>) : [];
+      const ahead: Array<{ threadId: string; origins: Array<{ originHost: string; maxSeq: number }> }> = [];
+      for (const item of items.slice(0, 1000)) {
+        if (typeof item?.threadId !== "string") continue;
+        const mine = this.store.originsOf(item.threadId);
+        if (!mine.length) continue;
+        const theirs = new Map((item.origins ?? []).filter((o) => typeof o?.originHost === "string").map((o) => [o.originHost as string, Number(o.maxSeq) || 0]));
+        if (mine.some(({ originHost, maxSeq }) => maxSeq > (theirs.get(originHost) ?? 0))) ahead.push({ threadId: item.threadId, origins: mine });
+      }
+      return { ahead };
+    });
     if (this.rosterAckFixture || this.testTeamRosterAckFeature) {
       peer.on(Methods.teamRosterState, (x: unknown) => this.rosterState(peer, x));
       peer.on(Methods.teamRosterAck, (x: unknown) => this.acknowledgeRoster(peer, x));
@@ -7124,13 +7169,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       return this.thread(p.threadId, { limit: Math.min(200, Math.max(1, Number(p.limit) || 100)), before: p.before });
     });
+    // Pre-Round-89 peers still push a window; this handler exists only for them and is a no-op for
+    // current ones, which pull by position. Deduplication is now a primary-key lookup per id: the
+    // old path read the Thread back to `min(at) - 10 min`, so a wide window cost a full re-decode.
     peer.on(Methods.threadBackfill, (x: { events: ThreadEnvelope[] }) => {
-      // Skip events already on file (the Root may have restarted and lost its in-memory dedupe set).
       const first = x.events[0];
       const meta = first ? (this.metas.get(first.threadId) ?? this.store.getThread(first.threadId)) : undefined;
-      // Only the Root's events from that window can repeat these (#31): read the tail back to there.
-      const from = Math.min(...x.events.map((e) => e.at)) - BACKFILL_SKEW_MS;
-      const known = new Set(meta ? this.store.readEventsSince(meta.file, from).map((e) => e.eventId) : []);
+      const known = meta ? this.store.existingEventIds(meta.file, x.events.map((e) => e.eventId)) : new Set<string>();
       let rejected: RpcError | undefined;
       for (const env of x.events) {
         if (known.has(env.eventId)) continue;
@@ -7161,6 +7206,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       peer.on("host/ready", () => {
         if (peer.meta.hostReady) return {};
         peer.meta.hostReady = true;
+        // Round 89: the child may hold events this Root missed; ask once the link is usable.
+        setTimeout(() => void this.pullFromChild(host, peer), 0).unref?.();
         // Updates and the fresh snapshot use the same ordered channel.
         peer.notify("host/bindings", this.store.listHostIdentities());
         publish();
@@ -7168,6 +7215,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       });
     } else {
       setImmediate(publish);
+      // Plaintext Hosts have no `host/ready` handshake; pull as soon as the link is up.
+      setTimeout(() => void this.pullFromChild(host, peer), 0).unref?.();
     }
     return {
       protocolVersion: PROTOCOL_VERSION, cafeVersion: this.version, ...this.hostLinkHello(), host: this.host,
@@ -7571,6 +7620,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.deliverLocal(x.order, x.agentId, proof);
     });
     peer.on(Methods.threadEvent, (env: ThreadEnvelope) => this.recordEvent(env, { from: peer }));
+    // Round 89 (#319 v6 P2.2): the Root pulls a Thread's events from this child by position
+    // (child→Root), and asks which Threads this child wrote while the link was down.
+    peer.on(Methods.threadEventsSince, (x: { threadId?: unknown; originHost?: unknown; seq?: unknown; limit?: unknown }) => {
+      if (typeof x?.threadId !== "string" || typeof x?.originHost !== "string") throw new RpcError("bad_request", "threadId and originHost are required");
+      const seq = Math.max(0, Number(x.seq) || 0);
+      const limit = Math.min(Replication.PAGE, Math.max(1, Number(x.limit) || Replication.PAGE));
+      if (!this.store.getThread(x.threadId)) throw new RpcError("not_found", `unknown thread ${x.threadId}`);
+      const events = this.store.readOriginEventsSince(x.threadId, x.originHost, seq, limit + 1);
+      return { events: events.slice(0, limit), done: events.length <= limit, origins: this.store.originsOf(x.threadId) };
+    });
+    peer.on("thread/replication-dirty", () => [...this.backfill.keys()].map((threadId) => ({ threadId, origins: this.store.originsOf(threadId) })));
     peer.on("agent/kick", (x: { agentId: string }) => this.agents.get(x.agentId)?.close());
   }
 
@@ -7667,14 +7727,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       actor,
       event: { type: "order.reported", agentId: targetAgentId ?? "operator", source: "operator", text },
     };
-    if (!duplicate) {
-      if (!this.isRoot) this.markBackfill(threadId, true);
-      this.recordEvent(report);
-    }
-    if (!this.isRoot) {
-      if (!this.rootOnline) throw new RpcError("report_pending", "report saved on this Host and will sync when Root reconnects");
-      await this.uplink!.request(Methods.threadBackfill, { events: [report] }, 5000);
-    }
+    if (!duplicate) this.recordEvent(report);
+    if (!this.isRoot) this.deliverReportToRoot(threadId, report);
     return { reported: !duplicate, threadId, orderId };
   }
 
@@ -7946,182 +8000,71 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /** Machine-level checks for the Web Settings page; the CLI doctor adds extension/skill checks. */
-  doctor(webStale = false, webBuildBehind = false): { ok: boolean; checks: { name: string; level: "ok" | "warn" | "fail"; detail: string; next?: string }[] } {
-    const checks: { name: string; level: "ok" | "warn" | "fail"; detail: string; next?: string }[] = [];
-    checks.push({ name: "daemon", level: "ok", detail: `${this.host}${this.isRoot ? " (hub)" : ""}, ${this.daemons().length} machine(s) known` });
-
-    const configured = this.config.router.model;
-    if (!configured) checks.push({ name: "router", level: "ok", detail: "rules (no router.model configured)", next: "cafe config set router.model <provider/model>" });
-    else if (this.routerLoading) checks.push({ name: "router", level: "warn", detail: `loading ${configured}; Orders wait for it`, next: "cafe doctor (again in a moment)" });
-    else if (this.router.name !== "llm" || this.routerModel !== configured) {
-      checks.push({ name: "router", level: "fail", detail: `configured ${configured}, running ${this.routerModel ?? this.router.name}${this.lastRouterError ? ` (${this.lastRouterError})` : ""}`, next: `cafe router set ${configured}` });
-    } else checks.push({ name: "router", level: "ok", detail: `llm (${configured})` });
-
-    if (this.isRoot) checks.push({ name: "root", level: "ok", detail: "this machine is the hub" });
-    else if (this.rootOnline) checks.push({ name: "root", level: "ok", detail: `hub ${this.config.root ?? "discovered"} online` });
-    else checks.push({ name: "root", level: "warn", detail: "hub offline; cross-machine orders use direct links", next: "cafe root test" });
-
-    const pending = this.runtimeConfig().pending;
-    const restart = pending.filter((p) => p.mode === "restart-required");
-    const hot = pending.filter((p) => p.mode === "hot");
-    if (restart.length) checks.push({ name: "config", level: "warn", detail: `restart required: ${restart.map((p) => p.key).join(", ")}`, next: "cafe daemon restart" });
-    else if (hot.length) checks.push({ name: "config", level: "warn", detail: `hot changes not applied: ${hot.map((p) => p.key).join(", ")}`, next: "cafe config apply" });
-    else checks.push({ name: "config", level: "ok", detail: "config.yml matches the running daemon" });
-
-    // The source check first: its next step (build, then restart) also covers a stale served build.
-    if (webBuildBehind) checks.push({ name: "web", level: "warn", detail: "Web source files are newer than the last build; pages may show an older UI", next: "npm run build:web, then cafe daemon restart" });
-    else if (webStale) checks.push({ name: "web", level: "warn", detail: "the build on disk is newer than the one served", next: "cafe daemon restart" });
-
-    // v4-20 (#154): copies of another Host's open Orders whose owner has been away for long.
+  doctor(webStale = false, webBuildBehind = false): { ok: boolean; checks: Check[] } {
+    // Round 89 (#319 v6 P1.4): the view lives in health.ts and is pure. Everything this method
+    // does that writes is here, before the snapshot: `daemons()` refreshes this Host's record,
+    // `openCopies()` may drop a set-aside mark, and `refusals()` forgets an aged-out refusal with
+    // the record it alone created. Those are the lazy-cleanup contract, not read-side effects to
+    // move away.
+    const known = this.daemons();
+    const waiting = this.openCopies().filter((c) => c.mirror?.state === "waiting").map((c) => ({ owner: c.owner, since: c.mirror!.since }));
+    let artifacts: DoctorSnapshot["artifacts"];
     try {
-      const waiting = this.openCopies().filter((c) => c.mirror?.state === "waiting");
-      if (waiting.length) {
-        const oldest = waiting.reduce((a, b) => (a.mirror!.since <= b.mirror!.since ? a : b));
-        const hosts = [...new Set(waiting.map((c) => c.owner))];
-        const hours = Math.max(1, Math.round((Date.now() - oldest.mirror!.since) / 3_600_000));
-        checks.push({
-          name: "mirrors", level: "warn",
-          detail: `${waiting.length} open cop${waiting.length === 1 ? "y waits" : "ies wait"} on ${hosts.length === 1 ? `${hosts[0]}, which` : `${hosts.length} Hosts; ${oldest.owner}`} has been away for ${hours} h; they are not counted as in progress`,
-          next: `cafe threads --owned-by ${oldest.owner} --abandon-copies   (dry run; add --yes to set them aside here)`,
-        });
-      }
-    } catch (err) {
-      this.log(`mirror check failed: ${(err as Error).message}`);
-    }
-
-    // #186: a blob whose row is gone (restored backup / manual delete) is invisible otherwise.
-    try {
-      const orphans = this.artifacts.missingBlobs();
-      if (orphans.length) {
-        // #186: the file is gone, so "download it" cannot help. Name the Threads, and offer what does:
-        // restore the files from a backup, or remove the Thread (a person decides; nothing is automatic).
-        const threads = [...new Set(orphans.map((a) => a.threadId ?? "(staged upload)"))];
-        const shown = threads.slice(0, 3);
-        const firstThread = threads.find((id) => id !== "(staged upload)");
-        checks.push({
-          name: "artifacts", level: "warn",
-          detail: `${orphans.length} attachment(s) have a record but no file, so they cannot be downloaded (in ${shown.join(", ")}${threads.length > shown.length ? `, +${threads.length - shown.length} more` : ""})`,
-          next: firstThread ? `restore the files from a backup, or remove the Thread: cafe thread ${firstThread} --rm` : "restore the files from a backup; a staged upload is dropped automatically after a day",
-        });
-      }
+      artifacts = { missing: this.artifacts.missingBlobs(), orphanFiles: this.artifacts.orphans().files.length, orphanBytes: this.artifacts.orphans().bytes };
     } catch (err) {
       this.log(`artifact reconcile failed: ${(err as Error).message}`);
     }
-    // #186: a blob no row points at (deleted Thread / restored backup) still takes disk. Report it
-    // without removing anything; `cafe artifacts gc` is the explicit action.
-    try {
-      const orphaned = this.artifacts.orphans();
-      if (orphaned.files.length) checks.push({ name: "artifact-blobs", level: "warn", detail: `${orphaned.files.length} orphan attachment file(s), ${orphaned.bytes} bytes, no record points at them`, next: "cafe artifacts gc" });
-    } catch (err) {
-      this.log(`artifact orphan scan failed: ${(err as Error).message}`);
-    }
-
-    checks.push(this.tlsCheck());
-    if (this.tlsContext) {
-      if (this.isRoot) {
-        const legacy = [...new Set([...Object.keys(this.config.knownDaemons), ...this.daemonRecords.keys()])]
-          .filter((host) => host !== this.host && !this.store.getHostIdentityByHost(host));
-        if (legacy.length) checks.push({
-          name: "host-auth",
-          level: "warn",
-          detail: `these machines need Host enrollment: ${legacy.join(", ")}`,
-          next: "upgrade them and create a one-use invitation on this Root for each Host",
-        });
-        else checks.push({ name: "host-auth", level: "ok", detail: "Host connections require an enrolled certificate" });
-      } else if (this.config.root && this.tlsContext.network && !this.rootOnline) {
-        checks.push({
-          name: "host-auth",
-          level: "warn",
-          detail: "Root is offline. Direct links can use cached Host bindings until the peer certificate expires.",
-          next: "restore the Root connection to refresh Host bindings and revocations",
-        });
-      }
-      const refused = this.refusals();
-      const trying = refused.filter((r) => r.recent);
-      const stopped = refused.filter((r) => !r.recent);
-      const who = (list: typeof refused) => list.map((r) => `${r.host}${r.version ? ` (cafe ${r.version})` : ""}`).join(", ");
-      const ago = (at: number) => `${Math.max(1, Math.round((Date.now() - at) / 60_000))}m ago`;
-      checks.push(
-        trying.length
-          ? {
-              name: "tls-links",
-              level: "fail",
-              detail: `refusing plaintext links from ${who(trying)}; they stay off the network until they connect over TLS${stopped.length ? ` (also refused earlier: ${stopped.map((r) => `${r.host} ${ago(r.at)}`).join(", ")})` : ""}`,
-              next: "on each: upgrade cafe, cafe config set security.mode tls, cafe daemon restart",
-            }
-          : stopped.length
-            ? {
-                name: "tls-links",
-                level: "warn",
-                detail: `refused a plaintext link from ${stopped.map((r) => `${r.host}${r.version ? ` (cafe ${r.version})` : ""} ${ago(r.at)}`).join(", ")}; not tried since (forgotten after ${Math.round(this.timing.refusedForgetMs / 3_600_000) || 1} h)`,
-                next: "nothing to do unless that machine should join: then on it, upgrade cafe, cafe config set security.mode tls, cafe daemon restart",
-              }
-          : { name: "tls-links", level: "ok", detail: "every Daemon link uses TLS" },
-      );
-    }
-
-    // #82: a supervised Barista that gave up says why, instead of only failing in its own log.
-    for (const w of this.supervisor?.list() ?? []) {
-      if (w.state !== "failed") continue;
-      checks.push({ name: "barista", level: "fail", detail: `${w.dir}#${w.slot} (${w.agent}) gave up: ${w.lastError?.split("\n")[0] ?? "it kept exiting"} — log: ${w.log}`, next: `cafe barista start --dir ${w.dir}${w.agent !== "pi" ? ` --agent ${w.agent}` : ""}` });
-    }
-
-    // #66: the log is capped, but a person should still hear about a file that keeps hitting the cap.
+    const refused = this.refusals();
+    const legacyHosts = this.isRoot && this.tlsContext
+      ? [...new Set([...Object.keys(this.config.knownDaemons), ...this.daemonRecords.keys()])].filter((host) => host !== this.host && !this.store.getHostIdentityByHost(host))
+      : undefined;
+    const hostAuth = !this.isRoot && this.config.root && this.tlsContext?.network && !this.rootOnline
+      ? { level: "warn" as const, detail: "Root is offline. Direct links can use cached Host bindings until the peer certificate expires.", next: "restore the Root connection to refresh Host bindings and revocations" }
+      : undefined;
+    let logBytes: number | undefined;
     try {
       const logPath = join(this.store.home, "daemon.log");
-      if (existsSync(logPath) && statSync(logPath).size > 15 * 1024 * 1024) {
-        checks.push({ name: "log", level: "warn", detail: `daemon.log is ${Math.round(statSync(logPath).size / 1024 / 1024)} MB; past versions are in daemon.log.1`, next: "cafe daemon restart" });
-      }
+      if (existsSync(logPath)) logBytes = statSync(logPath).size;
     } catch {
       // no log yet
     }
-
-    const offline = this.daemons().filter((d) => d.host !== this.host && !d.online);
-    if (offline.length) checks.push({ name: "machines", level: "warn", detail: `offline: ${offline.map((d) => d.displayName ?? d.host).join(", ")}`, next: "cafe daemon status" });
-    else checks.push({ name: "machines", level: "ok", detail: "every known machine is online" });
-
+    const offline = known.filter((d) => d.host !== this.host && !d.online).map((d) => ({ displayName: d.displayName, host: d.host }));
+    const snapshot: DoctorSnapshot = {
+      host: this.host,
+      isRoot: this.isRoot,
+      knownMachines: known.length,
+      router: { configured: this.config.router.model, loading: this.routerLoading !== undefined, runningName: this.router.name, runningModel: this.routerModel, lastError: this.lastRouterError },
+      rootOnline: this.rootOnline,
+      configuredRoot: this.config.root,
+      pending: this.runtimeConfig().pending,
+      webStale,
+      webBuildBehind,
+      waitingCopies: waiting,
+      artifacts,
+      tls: this.tlsSnapshot(),
+      legacyHosts,
+      hostAuth,
+      refusals: refused,
+      failedBaristas: (this.supervisor?.list() ?? []).filter((w) => w.state === "failed").map((w) => ({ dir: w.dir, slot: w.slot, agent: w.agent, lastError: w.lastError, log: w.log })),
+      logBytes,
+      offlineMachines: offline,
+      refusedForgetMs: this.timing.refusedForgetMs,
+      now: Date.now(),
+    };
+    const checks = machineChecks(snapshot);
     return { ok: !checks.some((c) => c.level === "fail"), checks };
   }
 
-  /** TLS state for `cafe doctor` (v4-6 §10.3, #81A): mode, port, network, leaf expiry and SAN. */
-  private tlsCheck(): { name: string; level: "ok" | "warn" | "fail"; detail: string; next?: string } {
+  /** The read-only TLS facts `health.tlsCheck` needs; the leaf parse stays here (no new parsing path). */
+  private tlsSnapshot(): TlsSnapshot {
     const st = this.tlsStatus();
-    if (st.mode === "plaintext") {
-      return { name: "tls", level: "warn", detail: "TLS is off (security.mode: plaintext): traffic between machines is not encrypted", next: "cafe config set security.mode tls && cafe daemon restart" };
-    }
-    const port = st.port ? `:${st.port}` : "(no TLS port)";
-    if (!st.network) {
-      const detail = `TLS on ${port}, but not on the network yet — not connecting to the hub until it is: ${st.waiting}`;
-      if (/fingerprint/i.test(st.waiting ?? "")) {
-        return { name: "tls", level: "fail", detail, next: "cafe root show (on the hub) and compare the CA fingerprint" };
-      }
-      if (this.tlsNeedsEnrollment) {
-        return {
-          name: "tls", level: "fail", detail,
-          next: "On the Root, run `cafe host invite`. Here, run `cafe connect <root> --invite <code>`, then `cafe daemon restart`.",
-        };
-      }
-      return { name: "tls", level: "fail", detail, next: "cafe root test" };
-    }
+    const base: TlsSnapshot = { mode: st.mode, port: st.port, network: st.network, waiting: st.waiting, caFingerprint: st.caFingerprint, needsEnrollment: this.tlsNeedsEnrollment, leafCheckIntervalMs: this.timing.leafCheckIntervalMs };
+    if (st.mode !== "tls" || !st.network) return base;
     try {
       const leaf = new X509Certificate(this.tlsContext!.current().cert);
-      const days = Math.floor((Date.parse(leaf.validTo) - Date.now()) / 86_400_000);
-      // Every address another machine may dial, not just `advertise` (#91): a leaf missing the VPN
-      // address passed this check while the child behind the VPN failed with "IP address mismatch".
-      const missing = missingSans(this.tlsContext!.current().cert, this.desiredSans());
-      const base = `on ${port}, ca ${st.caFingerprint?.slice(0, 11)}…, leaf valid ${days} more days`;
-      if (days < 21) return { name: "tls", level: "warn", detail: `${base} (renews automatically within 21 days; renewal has not happened yet)`, next: "cafe daemon renew-cert" };
-      if (missing.length) {
-        return {
-          name: "tls",
-          level: "warn",
-          detail: `${base}, but the leaf does not name ${missing.join(", ")} (machines dialling ${missing.length > 1 ? "those addresses" : "that address"} are refused; it renews within ${Math.round(this.timing.leafCheckIntervalMs / 60_000) || 1} min)`,
-          next: "cafe daemon renew-cert",
-        };
-      }
-      return { name: "tls", level: "ok", detail: base };
+      return { ...base, leaf: { validTo: leaf.validTo, missingSans: missingSans(this.tlsContext!.current().cert, this.desiredSans()) } };
     } catch (err) {
-      return { name: "tls", level: "warn", detail: `TLS on ${port}; cannot read the leaf: ${(err as Error).message}`, next: "cafe daemon renew-cert" };
+      return { ...base, tlsReadError: (err as Error).message };
     }
   }
 
@@ -8500,6 +8443,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   private clearBackgroundTimers(): void {
     clearTimeout(this.reconnectTimer);
+    clearInterval(this.replicationTimer);
     clearInterval(this.hintsTimer);
     clearInterval(this.linkSweep);
     clearTimeout(this.pruneTimer);
@@ -8520,11 +8464,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.registry.removeAllListeners();
     this.removeAllListeners();
     this.clearBackgroundTimers();
-    for (const t of this.tracking.values()) {
-      for (const timer of t.timers.values()) clearTimeout(timer);
-      if (t.deadline) clearTimeout(t.deadline);
-      if (t.grace) clearTimeout(t.grace);
-    }
+    // Round 89 (#319 v6 P1.5): one owner clears every Order timer, including the armed markers.
+    for (const t of this.tracking.values()) this.orders.clearAll(t);
     // A failed recovery may have been caused by a persistent write error. Do not let a second
     // write failure retain the connection or leave scheduled Order work behind.
     try {

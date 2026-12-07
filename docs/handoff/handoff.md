@@ -257,6 +257,26 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 89 — #319 v6 第二批（P1.4/P1.5 落地，P2 游标复制上线，P3 G1）
+
+- **Resume here.** 先看 [v6 总纲](../superpowers/specs/2026-12-07-cafe-architecture-master-plan-v6-design.md)（§9 评审记录）、[本轮执行账本](../superpowers/plans/2026-12-07-round-89-execution.md)。接手时现查 `git log --oneline -10`、`git status --short --branch` 与运行进程；不要按文档抄 HEAD 或部署状态。
+- **用户拍板（2026-12-07）。** 按 A→F 顺序：先补断言，再搬 P1.4/P1.5，再做 P2 三链路，再做 P3 G1；每段一笔 commit；全部做完后 local merge 到 `main` 并 push 一次（本轮授权已用）；必须等人的事项记录在此。
+- **A：先补断言（控制臂）。** `tests/doctor-write-effects.test.ts`（4 条）钉住 `doctor()` 的三处写副作用顺序：`daemons()` 刷新自身记录、`refusals()` 只忘掉超时那条及其独占记录、`mirrorOf()` 只在副本关闭时丢 set-aside 标记。`tests/order-shell-timers.test.ts`（3 条）钉住 `stop()` 清空全部 Order 计时器、`recover()` 不重装 grace。两条都在搬移前的实现上先绿，搬移后作为回归门禁。
+- **B：P1.4 `src/health.ts`。** `doctor()` 从 140 行字符串拼接改为「先收集快照、再交给纯视图」：`machineChecks(snapshot)` / `tlsCheck(snapshot)` 不读 Store、不读时钟、不碰网络。三处写副作用留在 `Daemon` 且留在快照之前。`tests/health-view.test.ts`（6 条）不启 Daemon 就能钉住检查顺序与文案。`daemon.ts` 净 −110 行。
+- **C：P1.5 `src/orders/shell.ts`。** `OrderShell` 拥有 `Tracking.timers`/`.deadline`/`.grace`，`input()` 是唯一入口（reduce → runEffects → syncTimers），`armFromState` 只按折叠后的状态装 ack/heartbeat/deadline、永不重装 grace。Daemon 只保留「effect 的含义」（emit/dispatch/probe/close/replacement 重试）经 `OrderShellDeps` 注入；`stop()`/`finishTracking` 统一走 `clearAll`。`host-assignment-relay` 观察的接缝从 `daemon.armAck` 移到 `daemon.orders.armAck`（断言不变）。
+- **D：P2 游标复制（本轮重头）。** `thread/events-since` 在 Root↔子两端都实现；`thread/replication-state` 让子端知道 Root 比自己多（丢掉的实时 push 不会在本地留痕，只有对端能说）。接收端按 origin 分页拉取后**按事件时间 k 路归并**再应用——owner 的 `order.closed` 写在它得知 recipient 回复之后，逐个 origin 排空会让 close 先落地而被 close-order 规则丢弃。游标对**每个被消费的 envelope** 前进（合法跳过的事件仍占位置，否则永远重试）。补了 2 秒重试循环覆盖「重连时对端尚未就绪」。`ordered-replication-v1` 移回广播；不广告它的旧 peer 走 push 降级，那条路径的去重也从「回读窗口」改成主键点查。
+- **D 的验证。** `tests/replication-cursor.test.ts`（4 条）覆盖 Root→子、子→Root、幂等重放、游标只前进到已应用位置；判据是 `(origin_host, origin_seq)` **位置集合相等 且 跨过事件数 > 0**（不是 `replicationLag()==0`，空历史也返回 0）。`direct-links` 的 #31 用例改写为位置契约，`protocol-auth` 的能力位断言随之更新。
+- **E：P3 G1 `src/teams/roster-store.ts`。** `teamContentHash`、`persistRosterFile`（文件 fsync + 目录 fsync 的原子写）、`rosterSupersedes`、`rosterCursor`、`releaseRosterPins`、`tombstoneOf` 从 daemon 抽出为纯函数，`team/upsert` 与 durable CAS 两条写路径共用一份。**故意停在 G1**：G2/G3（liveRosters/teams/rosterEntries 三处 join 等价、supervisor 接管）现有测试给不出等价证明，v6 计划规定证明不了就停。
+- **验证。** 全量 **298 文件 / 1,843 通过 / 2 跳过**，零失败；`typecheck` 干净；`routing:eval` 67/67；Web build 通过；`authority-drill` 11/11；`sim-hosts.sh` 六步全过（step 4 补齐后 Root 2 条 Thread）；`perf:matrix` 复测 append @100k 0.335 ms、`readOrderClose` @100k 0.031 ms、`channelStats` @20k 0.013 ms。
+- **生产 home。** 已用新代码重启本机 Root：`/api/health` ok，14 Thread / 77 事件，`exportLagSeq 0`、`importSkipped 0`、`importConflicts 0`、`quarantined 0`、`replicationLag []`；`cafe doctor` 无失败（1 条既有 warning）。无破坏性 schema：`replication_cursor` 表 P2.1 已有。
+- **账本（如实）。** `daemon.ts` 从 8,542 降到 **8,483**；新增 `health.ts` 227、`orders/shell.ts` 202、`replication.ts` 164、`teams/roster-store.ts` 93；产品总行约 44.0k（搬移为主，净减很小）。本轮买的是结构、一份实现和可证明的复制语义，不是行数。真正的减量仍要等 P4/P5。
+- **必须等人 / 下一轮入口（按顺序）。** ① P4 routing 抽取（`decide(order, ctx)` 纯函数；失败码与 reason 字符串逐字保持；`hasOrderRoute` 的五个调用点 guard 逐个具名化，不合并）。② P5 runtime 队列共享骨架（先补 `serve` 多并发用例；调度策略、取消机制、idle gate、`markDispatched` 时机全部留调用方）。③ P3 G2/G3：要先把三处 join 的等价写成用例，否则不动。④ `pending_events` 的退役：游标复制已上线，因果乱序仍需三 Host 专项用例后才能删。⑤ v7 总纲候选：`server.ts`(1,587)/`supervisor.ts`(2,123)/`store.ts`(2,629)/`cli/main.ts`(3,168) 的职责切分，是「删一半」唯一还剩的真实空间。
+- **Ledger recommendations（外部台账未读未改）:**
+  - #319 → keep open. 记录 P1.4/P1.5/P2.2/P3-G1 落地、游标复制的三条完成判据、k 路归并与「游标随消费前进」两个非显然决定。仍无全仓减半、无生产 p99、P4/P5 未动。
+  - #321 → keep open. 无新的持久提交链证据。
+  - #323 → keep open. 启动仍按需导入；`recover()` 全量契约未在大库复测。
+  - #325、#327–#330 → 无新结案证据。
+
 ### Round 88 — #319 v6 总纲（第一批：承诺的复杂度变成真的）
 
 - **Resume here.** 先看 [v6 总纲（含 §9 独立评审记录）](../superpowers/specs/2026-12-07-cafe-architecture-master-plan-v6-design.md)、[本轮执行记录](../superpowers/plans/2026-12-07-round-88-execution.md)。接手时现查 `git log --oneline -10`、`git status --short --branch` 与运行进程；不要按文档抄 HEAD 或部署状态。

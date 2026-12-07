@@ -1125,6 +1125,11 @@ export class Store {
     return row?.seq ?? 0;
   }
 
+  /** Every origin this Host has a replication position for in a Thread (pulled, not only held). */
+  replicationCursors(threadId: string): Array<{ originHost: string; seq: number }> {
+    return this.db.prepare("SELECT origin_host AS originHost, seq FROM replication_cursor WHERE thread_id = ?").all(threadId) as Array<{ originHost: string; seq: number }>;
+  }
+
   /** Advance a replication cursor. Never moves backwards: a replay applies older rows idempotently. */
   advanceReplicationCursor(threadId: string, originHost: string, seq: number): void {
     this.db.prepare("INSERT INTO replication_cursor(thread_id, origin_host, seq, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(thread_id, origin_host) DO UPDATE SET seq = MAX(replication_cursor.seq, excluded.seq), updated_at = excluded.updated_at")
@@ -1141,6 +1146,16 @@ export class Store {
     const rows = this.db.prepare("SELECT json FROM events WHERE thread_id = ? AND origin_host = ? AND origin_seq > ? ORDER BY origin_seq LIMIT ?")
       .all(threadId, originHost, seq, limit) as { json: string }[];
     return this.rowsToEnvelopes(rows);
+  }
+
+  /**
+   * Thread ids most likely to need replication: every open Thread plus the most recently active
+   * closed ones. Bounded on purpose — "every Thread ever" is unbounded work for a position summary.
+   */
+  recentThreadsForReplication(limit: number): string[] {
+    return (this.db.prepare(
+      "SELECT thread_id FROM threads ORDER BY (status IN ('done','failed','cancelled')) ASC, last_activity DESC LIMIT ?",
+    ).all(limit) as Array<{ thread_id: string }>).map((row) => row.thread_id);
   }
 
   /** Every origin this Thread holds events from, so a replica knows what to pull. */
@@ -2299,6 +2314,10 @@ export class Store {
     const delEvents = this.db.prepare("DELETE FROM events WHERE thread_id = ?");
     const delEventAssignments = this.db.prepare("DELETE FROM event_assignments WHERE thread_id = ?");
     const delJournalExport = this.db.prepare("DELETE FROM journal_export WHERE thread_id = ?");
+    // Round 89: a deleted Thread must not leave a replication position behind. A recreated Thread
+    // with the same id (a restored backup) would otherwise resume from a cursor past its own events
+    // and never pull the rows before it.
+    const delReplicationCursor = this.db.prepare("DELETE FROM replication_cursor WHERE thread_id = ?");
     // One transaction for the row deletes (#34); the files go afterwards, outside the transaction.
     this.db.exec("BEGIN");
     try {
@@ -2319,6 +2338,7 @@ export class Store {
         delEvents.run(m.threadId);
         delEventAssignments.run(m.threadId);
         delJournalExport.run(m.threadId);
+        delReplicationCursor.run(m.threadId);
         this.imported.delete(m.threadId);
         // Never touch files outside this home's sessions/ directory, whatever the metadata says.
         const sessions = resolve(this.home, "sessions") + sep;

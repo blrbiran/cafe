@@ -1,0 +1,227 @@
+/**
+ * Round 89 (#319 v6 P1.4): what `cafe doctor`, `/api/health` and `cafe daemon status` report.
+ *
+ * This module is deliberately a **pure view**: it receives a snapshot and returns text. It does not
+ * read the store, the network or the clock, and — importantly — it does not perform the three
+ * lazy-cleanup writes `doctor()` is known for. Those stay in `Daemon`:
+ *
+ *   - `daemons()` refreshes this Host's own record and applies address pins;
+ *   - `refusals()` forgets an aged-out refusal together with the record the refusal alone created;
+ *   - `openCopies()` → `mirrorOf()` may persist a dropped set-aside mark.
+ *
+ * The snapshot fields below are exactly the facts those methods produce, so the split costs nothing
+ * at the call site and keeps the cleanup ordering in the one place that owns it.
+ */
+
+export type Check = { name: string; level: "ok" | "warn" | "fail"; detail: string; next?: string };
+
+export interface TlsSnapshot {
+  /** Absent when the daemon runs plaintext, which is itself a warning. */
+  mode: "plaintext" | "tls";
+  port?: number;
+  network?: boolean;
+  waiting?: string;
+  caFingerprint?: string;
+  /** An unenrolled Host cannot join until a person runs the two commands. */
+  needsEnrollment: boolean;
+  /** `undefined` when the leaf could not be read (`tlsReadError` then says why). */
+  leaf?: { validTo: string; missingSans: string[] };
+  tlsReadError?: string;
+  leafCheckIntervalMs: number;
+}
+
+export interface WaitingCopy {
+  owner: string;
+  /** The copy's own last activity, used when the owner was never recorded. */
+  since: number;
+}
+
+export interface DoctorSnapshot {
+  host: string;
+  isRoot: boolean;
+  knownMachines: number;
+  router: {
+    configured?: string;
+    loading: boolean;
+    runningName: string;
+    runningModel?: string;
+    lastError?: string;
+  };
+  rootOnline: boolean;
+  configuredRoot?: string;
+  /** `runtimeConfig().pending`: saved-but-not-applied config keys and how each applies. */
+  pending: Array<{ key: string; mode: "restart-required" | "hot" | string }>;
+  webStale: boolean;
+  webBuildBehind: boolean;
+  waitingCopies: WaitingCopy[];
+  /** `undefined` when the artifact probe threw; the daemon has already logged why. */
+  artifacts?: {
+    missing: Array<{ threadId?: string }>;
+    orphanFiles: number;
+    orphanBytes: number;
+  };
+  tls: TlsSnapshot;
+  /** Root only: known/enrolled Hosts that predate Host enrollment. */
+  legacyHosts?: string[];
+  hostAuth?: { level: "warn" | "ok"; detail: string; next?: string };
+  refusals: Array<{ host: string; version?: string; at: number; recent: boolean }>;
+  failedBaristas: Array<{ dir: string; slot: number; agent: string; lastError?: string; log: string }>;
+  logBytes?: number;
+  offlineMachines: Array<{ displayName?: string; host: string }>;
+  refusedForgetMs: number;
+  now: number;
+}
+
+/** The TLS check (v4-6 §10.3, #81A): mode, network, leaf expiry and the SANs machines will dial. */
+export function tlsCheck(tls: TlsSnapshot, now = Date.now()): Check {
+  if (tls.mode === "plaintext") {
+    return { name: "tls", level: "warn", detail: "TLS is off (security.mode: plaintext): traffic between machines is not encrypted", next: "cafe config set security.mode tls && cafe daemon restart" };
+  }
+  const port = tls.port ? `:${tls.port}` : "(no TLS port)";
+  if (!tls.network) {
+    const detail = `TLS on ${port}, but not on the network yet — not connecting to the hub until it is: ${tls.waiting}`;
+    if (/fingerprint/i.test(tls.waiting ?? "")) {
+      return { name: "tls", level: "fail", detail, next: "cafe root show (on the hub) and compare the CA fingerprint" };
+    }
+    if (tls.needsEnrollment) {
+      return {
+        name: "tls", level: "fail", detail,
+        next: "On the Root, run `cafe host invite`. Here, run `cafe connect <root> --invite <code>`, then `cafe daemon restart`.",
+      };
+    }
+    return { name: "tls", level: "fail", detail, next: "cafe root test" };
+  }
+  if (!tls.leaf) {
+    return { name: "tls", level: "warn", detail: `TLS on ${port}; cannot read the leaf: ${tls.tlsReadError}`, next: "cafe daemon renew-cert" };
+  }
+  const days = Math.floor((Date.parse(tls.leaf.validTo) - now) / 86_400_000);
+  // Every address another machine may dial, not just `advertise` (#91): a leaf missing the VPN
+  // address passed this check while the child behind the VPN failed with "IP address mismatch".
+  const base = `on ${port}, ca ${tls.caFingerprint?.slice(0, 11)}…, leaf valid ${days} more days`;
+  if (days < 21) return { name: "tls", level: "warn", detail: `${base} (renews automatically within 21 days; renewal has not happened yet)`, next: "cafe daemon renew-cert" };
+  const missing = tls.leaf.missingSans;
+  if (missing.length) {
+    return {
+      name: "tls",
+      level: "warn",
+      detail: `${base}, but the leaf does not name ${missing.join(", ")} (machines dialling ${missing.length > 1 ? "those addresses" : "that address"} are refused; it renews within ${Math.round(tls.leafCheckIntervalMs / 60_000) || 1} min)`,
+      next: "cafe daemon renew-cert",
+    };
+  }
+  return { name: "tls", level: "ok", detail: base };
+}
+
+/**
+ * The machine-level checks for the Web Settings page; the CLI doctor adds extension/skill checks.
+ * Order is part of the output a person reads (config before web, tls before tls-links), so the
+ * sequence here is the sequence `doctor()` always produced.
+ */
+export function machineChecks(snap: DoctorSnapshot): Check[] {
+  const checks: Check[] = [];
+  checks.push({ name: "daemon", level: "ok", detail: `${snap.host}${snap.isRoot ? " (hub)" : ""}, ${snap.knownMachines} machine(s) known` });
+
+  const configured = snap.router.configured;
+  if (!configured) checks.push({ name: "router", level: "ok", detail: "rules (no router.model configured)", next: "cafe config set router.model <provider/model>" });
+  else if (snap.router.loading) checks.push({ name: "router", level: "warn", detail: `loading ${configured}; Orders wait for it`, next: "cafe doctor (again in a moment)" });
+  else if (snap.router.runningName !== "llm" || snap.router.runningModel !== configured) {
+    checks.push({ name: "router", level: "fail", detail: `configured ${configured}, running ${snap.router.runningModel ?? snap.router.runningName}${snap.router.lastError ? ` (${snap.router.lastError})` : ""}`, next: `cafe router set ${configured}` });
+  } else checks.push({ name: "router", level: "ok", detail: `llm (${configured})` });
+
+  if (snap.isRoot) checks.push({ name: "root", level: "ok", detail: "this machine is the hub" });
+  else if (snap.rootOnline) checks.push({ name: "root", level: "ok", detail: `hub ${snap.configuredRoot ?? "discovered"} online` });
+  else checks.push({ name: "root", level: "warn", detail: "hub offline; cross-machine orders use direct links", next: "cafe root test" });
+
+  const restart = snap.pending.filter((p) => p.mode === "restart-required");
+  const hot = snap.pending.filter((p) => p.mode === "hot");
+  if (restart.length) checks.push({ name: "config", level: "warn", detail: `restart required: ${restart.map((p) => p.key).join(", ")}`, next: "cafe daemon restart" });
+  else if (hot.length) checks.push({ name: "config", level: "warn", detail: `hot changes not applied: ${hot.map((p) => p.key).join(", ")}`, next: "cafe config apply" });
+  else checks.push({ name: "config", level: "ok", detail: "config.yml matches the running daemon" });
+
+  // The source check first: its next step (build, then restart) also covers a stale served build.
+  if (snap.webBuildBehind) checks.push({ name: "web", level: "warn", detail: "Web source files are newer than the last build; pages may show an older UI", next: "npm run build:web, then cafe daemon restart" });
+  else if (snap.webStale) checks.push({ name: "web", level: "warn", detail: "the build on disk is newer than the one served", next: "cafe daemon restart" });
+
+  // v4-20 (#154): copies of another Host's open Orders whose owner has been away for long.
+  const waiting = snap.waitingCopies;
+  if (waiting.length) {
+    const oldest = waiting.reduce((a, b) => (a.since <= b.since ? a : b));
+    const hosts = [...new Set(waiting.map((c) => c.owner))];
+    const hours = Math.max(1, Math.round((snap.now - oldest.since) / 3_600_000));
+    checks.push({
+      name: "mirrors", level: "warn",
+      detail: `${waiting.length} open cop${waiting.length === 1 ? "y waits" : "ies wait"} on ${hosts.length === 1 ? `${hosts[0]}, which` : `${hosts.length} Hosts; ${oldest.owner}`} has been away for ${hours} h; they are not counted as in progress`,
+      next: `cafe threads --owned-by ${oldest.owner} --abandon-copies   (dry run; add --yes to set them aside here)`,
+    });
+  }
+
+  // #186: a blob whose row is gone (restored backup / manual delete) is invisible otherwise.
+  // #186 (second half): a blob no row points at still takes disk — reported, never removed here.
+  if (snap.artifacts) {
+    const orphans = snap.artifacts.missing;
+    if (orphans.length) {
+      // #186: the file is gone, so "download it" cannot help. Name the Threads, and offer what does:
+      // restore the files from a backup, or remove the Thread (a person decides; nothing is automatic).
+      const threads = [...new Set(orphans.map((a) => a.threadId ?? "(staged upload)"))];
+      const shown = threads.slice(0, 3);
+      const firstThread = threads.find((id) => id !== "(staged upload)");
+      checks.push({
+        name: "artifacts", level: "warn",
+        detail: `${orphans.length} attachment(s) have a record but no file, so they cannot be downloaded (in ${shown.join(", ")}${threads.length > shown.length ? `, +${threads.length - shown.length} more` : ""})`,
+        next: firstThread ? `restore the files from a backup, or remove the Thread: cafe thread ${firstThread} --rm` : "restore the files from a backup; a staged upload is dropped automatically after a day",
+      });
+    }
+    if (snap.artifacts.orphanFiles) checks.push({ name: "artifact-blobs", level: "warn", detail: `${snap.artifacts.orphanFiles} orphan attachment file(s), ${snap.artifacts.orphanBytes} bytes, no record points at them`, next: "cafe artifacts gc" });
+  }
+
+  checks.push(tlsCheck(snap.tls, snap.now));
+  if (snap.legacyHosts) {
+    if (snap.legacyHosts.length) checks.push({
+      name: "host-auth",
+      level: "warn",
+      detail: `these machines need Host enrollment: ${snap.legacyHosts.join(", ")}`,
+      next: "upgrade them and create a one-use invitation on this Root for each Host",
+    });
+    else checks.push({ name: "host-auth", level: "ok", detail: "Host connections require an enrolled certificate" });
+  } else if (snap.hostAuth) {
+    checks.push({ name: "host-auth", ...snap.hostAuth });
+  }
+
+  const refused = snap.refusals;
+  const trying = refused.filter((r) => r.recent);
+  const stopped = refused.filter((r) => !r.recent);
+  const who = (list: typeof refused) => list.map((r) => `${r.host}${r.version ? ` (cafe ${r.version})` : ""}`).join(", ");
+  const ago = (at: number) => `${Math.max(1, Math.round((snap.now - at) / 60_000))}m ago`;
+  checks.push(
+    trying.length
+      ? {
+          name: "tls-links",
+          level: "fail",
+          detail: `refusing plaintext links from ${who(trying)}; they stay off the network until they connect over TLS${stopped.length ? ` (also refused earlier: ${stopped.map((r) => `${r.host} ${ago(r.at)}`).join(", ")})` : ""}`,
+          next: "on each: upgrade cafe, cafe config set security.mode tls, cafe daemon restart",
+        }
+      : stopped.length
+        ? {
+            name: "tls-links",
+            level: "warn",
+            detail: `refused a plaintext link from ${stopped.map((r) => `${r.host}${r.version ? ` (cafe ${r.version})` : ""} ${ago(r.at)}`).join(", ")}; not tried since (forgotten after ${Math.round(snap.refusedForgetMs / 3_600_000) || 1} h)`,
+            next: "nothing to do unless that machine should join: then on it, upgrade cafe, cafe config set security.mode tls, cafe daemon restart",
+          }
+        : { name: "tls-links", level: "ok", detail: "every Daemon link uses TLS" },
+  );
+
+  // #82: a supervised Barista that gave up says why, instead of only failing in its own log.
+  for (const w of snap.failedBaristas) {
+    checks.push({ name: "barista", level: "fail", detail: `${w.dir}#${w.slot} (${w.agent}) gave up: ${w.lastError?.split("\n")[0] ?? "it kept exiting"} — log: ${w.log}`, next: `cafe barista start --dir ${w.dir}${w.agent !== "pi" ? ` --agent ${w.agent}` : ""}` });
+  }
+
+  // #66: the log is capped, but a person should still hear about a file that keeps hitting the cap.
+  if (snap.logBytes !== undefined && snap.logBytes > 15 * 1024 * 1024) {
+    checks.push({ name: "log", level: "warn", detail: `daemon.log is ${Math.round(snap.logBytes / 1024 / 1024)} MB; past versions are in daemon.log.1`, next: "cafe daemon restart" });
+  }
+
+  const offline = snap.offlineMachines;
+  if (offline.length) checks.push({ name: "machines", level: "warn", detail: `offline: ${offline.map((d) => d.displayName ?? d.host).join(", ")}`, next: "cafe daemon status" });
+  else checks.push({ name: "machines", level: "ok", detail: "every known machine is online" });
+
+  return checks;
+}

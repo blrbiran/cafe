@@ -12,11 +12,10 @@ export type Feature = (typeof FEATURES)[number];
 export const RESERVED_ASSIGNMENT_FEATURES = ["assignment-relay-v1", "assignment-receipt-v1"] as const;
 /**
  * Recognized wire names that this build must not advertise, because the method behind them has no
- * handler yet. `ordered-replication-v1` (Round 86) landed the schema and the protocol method name,
- * but `thread/events-since` is only served once P2.2's pull loop exists. Advertising it would make a
- * peer skip the event-push path and receive `unknown_method`. Re-list it when P2.2 lands.
+ * handler yet. Empty as of Round 89: `ordered-replication-v1` gained its `thread/events-since`
+ * handler and the pull loop, so both ends can now rely on positions instead of a time window.
  */
-export const UNIMPLEMENTED_FEATURES = ["ordered-replication-v1"] as const;
+export const UNIMPLEMENTED_FEATURES = [] as const;
 // Recognize reserved wire names without promising that their enforcement is enabled.
 export const CURRENT_FEATURES: readonly Feature[] = FEATURES.filter((feature) => feature !== "caller-auth-v1" && feature !== "team-roster-ack-v1" &&
   !RESERVED_ASSIGNMENT_FEATURES.includes(feature as (typeof RESERVED_ASSIGNMENT_FEATURES)[number]) &&
