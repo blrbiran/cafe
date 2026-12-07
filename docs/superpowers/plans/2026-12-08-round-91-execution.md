@@ -19,7 +19,7 @@
 | D2 | `server.ts` 请求原语搬到 `api/http.ts`（1,604 → 1,459 行） | `a6096ab` |
 | F1 | `tests/harness/pair.ts`：`tmpHome`/`rootChild`/`restartableRoot`，增量新增 | `fdd21e4` |
 | F2 | **核实后无可删**：e2e/routing-rules、sse-envelopes/sse-framing、store-order-markers/order-facts 都是分层互补 | — |
-| 全量 | 304 文件 / 1,872 通过 / 2 跳过 / 零 unhandled error，墙钟 248.6 s → **120.9 s** | — |
+| 全量 | 305 文件 / 1,873 通过 / 2 跳过 / 零 unhandled error，墙钟 248.6 s → **120.9 s** | — |
 
 ## 评审返工（独立 subagent，2026-12-08）
 
