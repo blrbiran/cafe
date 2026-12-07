@@ -1509,19 +1509,20 @@ async function stream(daemon: Daemon, threadId: string, orderId: string | undefi
   // The `seq` of the last event written is the only de-duplication this stream needs: replay and
   // live delivery are both in Thread order. A growing Set of every event id held the whole Thread's
   // history in memory for the life of a `cafe wait`/Web stream (Round 88, #319 v6 P0).
-  let lastWrittenSeq = -1;
-  // Every event of this Thread that the stream has already written. Only replay and a couple of
-  // late `closingEvent` reads pass through here, so the set is bounded by what the stream emitted —
-  // unlike the old one, which grew for the connection's whole life on live traffic.
+  // De-duplication across the replay/live boundary only. The old set grew for the connection's whole
+  // life on live traffic; this one is capped, so a long stream holds a fixed amount of memory.
   const emitted = new Set<string>();
+  const EMITTED_MAX = 4096;
   const onEvent = (env: ThreadEnvelope) => {
     if (env.threadId !== threadId || emitted.has(env.eventId)) return;
     emitted.add(env.eventId);
-    const seq = daemon.store.seqOf(threadId, env.eventId);
-    if (seq !== undefined) {
-      // Live delivery is in seq order; this only guards against a replay/live overlap.
-      if (seq <= lastWrittenSeq) return;
-      lastWrittenSeq = seq;
+    if (emitted.size > EMITTED_MAX) {
+      // Set iteration is insertion order: drop the oldest ids first.
+      let excess = emitted.size - EMITTED_MAX;
+      for (const id of emitted) {
+        if (excess-- <= 0) break;
+        emitted.delete(id);
+      }
     }
     write(orderCloseView(env, until) ?? env);
   };
