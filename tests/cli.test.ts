@@ -1530,3 +1530,19 @@ describe("cafe ask --delegate and cafe report (#199/#197)", () => {
     expect(warn.stdout + warn.stderr).toMatch(/provenance only/);
   }, 25_000);
 });
+
+// Round 90 (#319 v7 B6): `team prune --json` used to declare its own --json, which Commander
+// parsed at the root; the action then saw o.json undefined and appended human lines after the JSON.
+describe("team prune --json is a clean JSON document (#319 v7 B6)", () => {
+  it("prints only JSON whether --json is before or after the subcommand", async () => {
+    const d = await startDaemon("prune-host", { mode: "root", noSupervisor: false });
+    cleanup.push(d.stop);
+    for (const args of [["--json", "team", "prune", "--dry-run"], ["team", "prune", "--dry-run", "--json"]]) {
+      const r = await cafeAsync(d.home, d.addr, ...args);
+      expect(r.status, r.stderr).toBe(0);
+      // The whole stdout must parse as one JSON value; no trailing "no tombstones to clear".
+      const parsed = JSON.parse(r.stdout);
+      expect(parsed).toHaveProperty("purged");
+    }
+  }, 30_000);
+});

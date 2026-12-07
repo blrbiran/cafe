@@ -1044,7 +1044,10 @@ program
 
 program
   .command("wait")
-  .description("follow an Order until it closes, and a delegated task until its result report")
+  // Round 90 (#319 v7 B6): `ask` exits 0 once the Order was accepted (it may still be working),
+  // `wait` exits 0 only when the Order actually reached a terminal status. That difference is
+  // deliberate; the help text now says so instead of leaving scripts to discover it.
+  .description("follow an Order until it closes (exit 0 only when it reached done/failed/cancelled), and a delegated task until its result report")
   .argument("<threadId>")
   .option("--order <orderId>", "a specific Order in the Thread (default: the latest one)")
   .option("--no-wait-report", "return when the Order closes, without waiting for delegated work and its result report")
@@ -2665,7 +2668,9 @@ team
   .command("prune")
   .description("clear removed-team tombstones that nothing still uses (#264)")
   .option("--dry-run", "list what would be cleared without changing anything")
-  .option("--json", "machine-readable output")
+  // Round 90 (#319 v7 B6): no local --json here. A child option with the same long name as the
+  // root's made Commander parse `--json` at the root, so `o.json` was undefined and this action
+  // printed human lines after the JSON. Read the global JSON_OUT instead.
   .action(async (o) => {
     await ensureDaemon();
     await requireTeamSessions();
@@ -2674,7 +2679,7 @@ team
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ dryRun: !!o.dryRun }),
     });
-    if (o.json) return out("", r);
+    if (JSON_OUT) return out("", r);
     const list = o.dryRun ? r.wouldPurge : r.purged;
     if (!list.length) console.log("no tombstones to clear");
     else for (const name of list) console.log(`${o.dryRun ? "would clear" : "cleared"} ${name}`);
@@ -2700,7 +2705,7 @@ barista
     const { stop } = await runBridge({
       agent: o.agent as AgentKind,
       dir: o.dir,
-      daemon: base().replace(/^http:\/\//, ""),
+      daemon: base().replace(/^https?:\/\//, ""),
       token: process.env.CAFE_TOKEN,
       access: o.write ? "workspace-write" : "read-only",
       model: o.model,
@@ -2752,7 +2757,7 @@ program
     ({ stop } = await runSessionHost({
       agent: o.agent,
       dir: o.dir,
-      daemon: base().replace(/^http:\/\//, ""),
+      daemon: base().replace(/^https?:\/\//, ""),
       token: process.env.CAFE_TOKEN,
       pid: o.pid ? Number(o.pid) : parent,
       send,
