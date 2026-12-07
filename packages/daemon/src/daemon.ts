@@ -5346,6 +5346,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       });
     const confirmed = [...new Set([...first.confirmed, ...lagged.confirmed, ...state.confirmed])];
     const events = first.events + lagged.events + state.events;
+    // Round 91 (#319 v8): `stop()` may have run during any of the three awaits above, and it closes
+    // the Store. Everything past this point writes (the persisted dirty set, the log), so a stopped
+    // daemon must return here — a one-off check at the top of the method is not enough, because the
+    // window is the whole await chain, not the synchronous prologue.
+    if (this.stopped) return;
     // Only a Thread that drained completely loses its mark; one that threw keeps it for the retry.
     let cleared = false;
     for (const threadId of confirmed) cleared = this.backfill.delete(threadId) || cleared;
@@ -5366,6 +5371,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     let applied = 0;
     for (const [host, threadIds] of byOrigin) {
+      if (this.stopped) return;
       const peer = this.children.get(host);
       if (!peer || peer.isClosed || !(peer.meta.features ?? []).includes("ordered-replication-v1")) continue;
       const origins = this.store.originsOfMany(threadIds);
@@ -5376,6 +5382,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           return { confirmed: [], events: 0 };
         })).events;
     }
+    // Round 91 (#319 v8): the last iteration may have awaited past a `stop()`; do not read a Store
+    // the shutdown has closed.
+    if (this.stopped) return;
     if (applied) this.log(`pulled ${applied} event(s) from reconnecting Hosts`);
   }
 
@@ -5399,6 +5408,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           }
         }
         if (!rejected) {
+          // Round 91 (#319 v8): the batched requests above can await past a `stop()`. The Store is
+          // closed by then, so neither the dirty set nor its persistence may run.
+          if (this.stopped) return;
           this.backfill.delete(id);
           this.saveBackfill();
         }
@@ -5433,6 +5445,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.log(`pull from ${host} failed: ${(err as Error).message}`);
       return { confirmed: [], events: 0 };
     });
+    // Round 91 (#319 v8): `stop()` may have closed the Store during the await.
+    if (this.stopped) return;
     if (events) this.log(`pulled ${events} event(s) from ${host} after reconnect`);
   }
 
