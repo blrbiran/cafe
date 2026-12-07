@@ -273,8 +273,8 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
   1. **A6 排序语义**：`facts.finalReply` 是「最后追加」，不是「时间最晚」。已新增 `latestFinalReplyByTime`（`at DESC, seq DESC`）给读者，`finalReply` 保持原契约给 `recover`。乱序 backfill 用例在 `tests/latest-final-answer.test.ts`。
   2. **B3 删除**：`events` 无正文索引列，「短查询走索引且命中集合不变」不可兼得；保留「全扫 + budget + 如实 truncated」。
   3. **D 鉴权拆两层**：`api()` 只做 transport/loopback/token；operator/isRoot/body 前置在 handler。静态策略表达不了 `/api/metrics` 的 loopback **OR** token 等 8 处例外。
-- **全量：** 303 文件 / 1,869 通过 / 2 跳过，零失败；`typecheck` 干净；墙钟 248.6 s → **183.1 s**，再降到 **120.9 s**。
-- **注意一个还没完全消掉的 shutdown 竞态。** 本轮修了 `flushBackfill` 在 `stop()` 后调已关闭 Store 的那一处（unhandled rejection）。但同一次验证里还偶发过 1–2 个 unhandled error，随后两次重跑全绿，说明还有一条同类的「stop 之后仍有一条异步路径碰 Store」的窗口。特征是：只在 daemon 停止的瞬间出现，`daemon is not open`，不会让任何 `it()` 失败。下一轮若要彻底清掉，把 `Daemon.stop()` 里所有 `void this.xxx()` 的异步尾巴逐个加 `stopped` 守卫（`flushBackfill` 是本轮加的示例），并为每个加一条「stop 后立刻触发」的用例。
+- **全量：** 304 文件 / 1,872 通过 / 2 跳过，零失败、零 unhandled error；`typecheck` 干净；墙钟 248.6 s → **120.9 s**。
+- **shutdown 竞态已定位并修完（不要再当成已知遗留）。** 症状是全量里偶发 1–2 个 unhandled `database is not open`，`it()` 全绿所以容易忽略。根因：`flushBackfill` 的三个 `await`（`pullThreads`/`pullLagged`/`askAhead`）期间 `stop()` 关掉了 Store，醒来后仍 `saveBackfill()` 写 kv。修法是**每个 await 之后重新检查 `this.stopped`**，不是只在方法入口检查一次；同一形状在 `pullFromChildren` 的 per-host 循环和 `flushBackfillLegacy` 也有，一并加了。复现方式：把 `replication-cursor`/`direct-links`/`e2e` 连跑 6 次，修前 4 次触发；修后 8 次 + 另一组 5 次全干净。**下一轮若再加「await 之后写 Store」的路径，照这个模式加守卫。**
 - **必须等人 / 下一轮入口（按顺序）：**
   1. **B3 worker 环境白名单**（v7 遗留）：真实 runtime 依赖哪些变量仍未确认；worker 仍继承 daemon 全量 env（含 `CAFE_TOKEN`）。安全债。
   2. **C 其余领域**：`events`/`threads`/`journal`/`hosts`/`artifacts`/`stats`/`replication` 未拆；**只有组合根开事务**这条已写进 spec 与 `store/inbox.ts` 的注释，下一片照做。跨域环（`replicationLag` 用 events 与 journal 两域）要先想清楚再拆。
