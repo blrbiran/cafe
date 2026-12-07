@@ -5608,8 +5608,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     for (const timer of t.timers.values()) clearTimeout(timer);
     t.timers.clear();
     if (t.deadline) clearTimeout(t.deadline);
+    t.deadline = undefined;
     if (t.grace) clearTimeout(t.grace);
     t.grace = undefined;
+    t.armedDeadlineAt = undefined;
+    t.armedGraceAt = undefined;
     setTimeout(() => this.tracking.delete(t.order.orderId), 60_000).unref?.();
   }
 
