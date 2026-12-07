@@ -2452,16 +2452,26 @@ export class Store {
    * `full`: replace (startup, registry snapshot). Otherwise the delta path: only rows whose
    * record changed are rewritten, and a version bump alone costs no row write (#34).
    */
-  saveRegistry(version: number, records: AgentRecord[], opts: { full?: boolean } = {}): void {
+  saveRegistry(version: number, records: AgentRecord[] | undefined, opts: { full?: boolean; changed?: AgentRecord[]; removed?: string[] } = {}): void {
+    // Round 88 (#319 v6 P0): a delta carries exactly the rows that changed, so the common case
+    // (one agent's status) writes one row instead of re-reading and re-serializing the whole
+    // registry. `records` is only needed for a full snapshot; when it is omitted the caller has
+    // already told us what changed.
     const existing = new Map<string, string>();
-    for (const row of this.db.prepare("SELECT agent_id, record FROM registry").all() as { agent_id: string; record: string }[]) existing.set(row.agent_id, row.record);
-    const keep = new Set(records.map((r) => r.agentId));
-    const changed: Array<{ agentId: string; json: string }> = [];
-    for (const r of records) {
-      const json = JSON.stringify(r);
-      if (opts.full || existing.get(r.agentId) !== json) changed.push({ agentId: r.agentId, json });
+    if (!opts.changed && !opts.removed) {
+      for (const row of this.db.prepare("SELECT agent_id, record FROM registry").all() as { agent_id: string; record: string }[]) existing.set(row.agent_id, row.record);
     }
-    const removed = [...existing.keys()].filter((id) => !keep.has(id));
+    const keep = new Set((records ?? []).map((r) => r.agentId));
+    const changed: Array<{ agentId: string; json: string }> = [];
+    if (opts.changed) {
+      for (const r of opts.changed) changed.push({ agentId: r.agentId, json: JSON.stringify(r) });
+    } else {
+      for (const r of records ?? []) {
+        const json = JSON.stringify(r);
+        if (opts.full || existing.get(r.agentId) !== json) changed.push({ agentId: r.agentId, json });
+      }
+    }
+    const removed = opts.removed ?? [...existing.keys()].filter((id) => !keep.has(id));
     // A version bump with no row changes (the common status-toggle case) skips the row writes (#34).
     this.db.exec("BEGIN");
     try {

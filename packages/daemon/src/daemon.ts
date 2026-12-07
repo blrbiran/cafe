@@ -710,7 +710,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.routerFactory = opts.routerFactory;
       this.registry.on("delta", (d) => {
         this.emit("registry", d);
-        this.store.saveRegistry(this.registry.version, this.registry.all());
+        this.store.saveRegistry(this.registry.version, undefined, { changed: d.upsert, removed: d.remove });
         for (const ui of this.uis) ui.notify(Methods.registryDelta, d);
       });
       // Replica restored from disk; the Root will resync on connect.
@@ -6099,12 +6099,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    */
   private evictCaches(): void {
     const metaMax = META_CACHE_MAX();
-    if (metaMax > 0 && this.metas.size > metaMax) {
-      const keep = metaMax / 2;
+    // Round 88 (#319 v6 P0): this runs on every event, so it must be O(evicted), not O(cache).
+    // The old body sorted every cached meta as soon as the cache was over the bound — which is the
+    // steady state on a busy home — making each heartbeat pay M log M. Hysteresis (evict at 1.25×
+    // down to 0.5×) makes the expensive pass rare and amortised.
+    const high = Math.floor(metaMax * 1.25);
+    if (metaMax > 0 && this.metas.size > high) {
       const victims = [...this.metas.values()]
         .filter((m) => m.status === "done" || m.status === "failed" || m.status === "cancelled")
         .sort((a, b) => (a.lastActivityAt ?? 0) - (b.lastActivityAt ?? 0))
-        .slice(0, Math.max(0, this.metas.size - keep));
+        .slice(0, Math.max(0, this.metas.size - Math.floor(metaMax / 2)));
       for (const m of victims) {
         if (this.metaFlush.has(m.threadId)) continue;
         this.metas.delete(m.threadId);
