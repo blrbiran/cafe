@@ -257,6 +257,32 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 90 — #319 v7 第一批（性能归零 + 稳定性/CLI 缺陷 + 共享队列 + routing/离场切片）
+
+- **Resume here.** 先看 [v7 总纲](../superpowers/specs/2026-12-08-cafe-architecture-master-plan-v7-design.md)（含 §9 独立评审记录）、[本轮执行账本](../superpowers/plans/2026-12-08-round-90-execution.md)。接手时现查 `git log --oneline -10`、`git status --short --branch` 与运行进程；不要按文档抄 HEAD 或部署状态。
+- **用户拍板（2026-12-08）。** 优先级：**性能 > 技术债少 > 算法好 > 好维护 > 代码量少**；不关心删多少行，「减半 / 100×」是方向不是硬指标。按 A→E 做；spec 过独立评审；每阶段一笔 commit；完成后 local merge 到 `main`（有冲突要修）并 push 一次；必须等人的事项记入本 handoff。
+- **A · 性能归零（3 笔）。**
+  - A4 `store.ts` PRAGMA：`synchronous=NORMAL`、`cache_size=-64000`、`mmap_size=256MiB`、`temp_store=MEMORY`。**注意**：NORMAL 只保证进程崩溃一致，断电可能丢最后一次 commit（权威是 JSONL，可重导入）——必须等人确认。
+  - A1 `GET /api/metrics`：只把昂贵的 `eventAuthorityMetrics()` 移出 `/api/health`；廉价 metrics 留 health。**整移会断端口**（评审 C1，CLI `status --json`、订阅/存活测试）。鉴权 = loopback 或 daemon token。
+  - A2/A3 `events_totals` + `origin_seq_max` 两张派生表，由 **SQLite 触发器**在 append / import-upsert / delete 三种变更上精确维护；`chars` 沿用 `LENGTH()` 字符语义（CJK 不变）；`eventsTotalsBuilt` kv 标记让空 home 不被误判「未建表」；`deleteThreads` 清两张表。`originsOf`/`replicationLag`/`quarantined` 全部 O(1)。
+  - **实测**：`eventsMetrics()` @100k 175 ms → **~1 ms**；`replicationLag()` 18.3 → **0.44 ms**。`tests/event-totals.test.ts` 用全表 oracle 钉住七种变更序列。
+- **B · 稳定性与 CLI（4 笔）。**
+  - B5 `GET /api/artifacts/orphans` 曾被 `:id` 正则抢先拦截（`cafe artifacts report`/`gc` 404）；两条 orphans 路由移到 `:id` 之前。`/api/events` 改为**先 subscribe 后 replay** 并按 id 去重（旧的先 replay 会丢 drain 期间到达的 live 事件）。
+  - B6 `team prune` 删除子命令 `--json`（曾被根命令吞掉、JSON 后追加人读行），改读全局 `JSON_OUT`；`barista run`/`session-host` 的 scheme 剥离统一为 `/^https?:\/\//`；`wait` 帮助文案写明「完成才 exit 0」。
+  - B4 `deleteThreads` 的 `rmSync` 移到 COMMIT 之后（旧的在事务内，回滚会留「行在、文件没了」）。
+  - B1/B2 supervisor：探针改为 `detached:true`，超时 SIGTERM 其组（探针新 SIGTERM handler 走 `finish()->killGroup`）再 SIGKILL；`killVerifiedGroup` 只在持有活 child 且 `readProcessGroup(pid)===pid` 时允许无 `startedAt` 的兜底，`reapStale` 仍严格。
+- **C · 算法与公共方法（2 笔）。** C2 `packages/cli/src/queue.ts` 的 `OrderQueue`（存储 + ack + cancel + drain + stopBeat）收敛 serve/bridge/session-host 三份骨架，调度策略留调用方；先加 `serve` 并发用例（1.2 s×2 / concurrency 2 < 2 s）。C1 `orders/routing.ts` 的 `frontDoorDecision`/`broadcastDecision`/`channelFailure`/`escalationDecision` 纯函数，失败码与文案逐字保持；`routing:eval` 67/67。
+- **D · 离场切片（2 笔）。** D5 删零调用的 `readNewestEvents`/`debugIndexedCount` 与死字段 `commitAuthority`/`authorityScans`（`findLastEvent`/`openThreads` 仍被测试用，保留）。D1 首个 store 领域切片 `store/search.ts` + `store/core.ts`（Store 保留同名委托，零调用方改动）。
+- **必须等人（本 session 未做）。**
+  1. **B3 worker 环境白名单**：worker 仍继承 daemon 全量 env（含 `CAFE_TOKEN` 与云凭据）。real runtime 可能依赖 `HOME`/`XDG_*`/模型 key，需先确认可丢集合。安全债，已记录。
+  2. **A4 断电语义**：确认 `synchronous=NORMAL` 可接受，或改 `FULL`。
+  3. **D1 其余领域拆分 / D2–D4**：store 的 journal/threads/hosts/recipient 需先列全 `core.ts` 接口；server/supervisor/cli 拆文件本轮未做。
+  4. **E1 teams G2/G3**：证明不了就停在 G1（v6 规则）。
+  5. **E2 `pending_events` 退役**：留到下一轮（用户已定），需三 Host 因果乱序用例。
+- **Ledger recommendations（外部台账未读未改）:**
+  - #319 → keep open. 记录 v7 第一批：性能归零（eventsMetrics 175→1 ms）、A/B/C/D 切片；仍无全仓减半、无生产 p99、无 D2–D4/E1。
+  - #321/#323/#325/#327–#330 → 无新结案证据。
+
 ### Round 89 — #319 v6 第二批（P1.4/P1.5 落地，P2 游标复制上线，P3 G1）
 
 - **Resume here.** 先看 [v6 总纲](../superpowers/specs/2026-12-07-cafe-architecture-master-plan-v6-design.md)（§9 评审记录）、[本轮执行账本](../superpowers/plans/2026-12-07-round-89-execution.md)。接手时现查 `git log --oneline -10`、`git status --short --branch` 与运行进程；不要按文档抄 HEAD 或部署状态。
