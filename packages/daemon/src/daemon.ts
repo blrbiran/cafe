@@ -23,6 +23,7 @@ import {
 import { clipThreadSummary, currentFinalReport, reportPreview } from "./domain/thread-view.ts";
 import { Artifacts, attachmentMetadata } from "./artifacts.ts";
 import { Mirrors } from "./mirrors.ts";
+import { machineChecks, type Check, type DoctorSnapshot, type TlsSnapshot } from "./health.ts";
 import { watchLiveness, type LivenessWatch } from "./liveness.ts";
 import {
   advertisedAddress,
@@ -7946,182 +7947,71 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /** Machine-level checks for the Web Settings page; the CLI doctor adds extension/skill checks. */
-  doctor(webStale = false, webBuildBehind = false): { ok: boolean; checks: { name: string; level: "ok" | "warn" | "fail"; detail: string; next?: string }[] } {
-    const checks: { name: string; level: "ok" | "warn" | "fail"; detail: string; next?: string }[] = [];
-    checks.push({ name: "daemon", level: "ok", detail: `${this.host}${this.isRoot ? " (hub)" : ""}, ${this.daemons().length} machine(s) known` });
-
-    const configured = this.config.router.model;
-    if (!configured) checks.push({ name: "router", level: "ok", detail: "rules (no router.model configured)", next: "cafe config set router.model <provider/model>" });
-    else if (this.routerLoading) checks.push({ name: "router", level: "warn", detail: `loading ${configured}; Orders wait for it`, next: "cafe doctor (again in a moment)" });
-    else if (this.router.name !== "llm" || this.routerModel !== configured) {
-      checks.push({ name: "router", level: "fail", detail: `configured ${configured}, running ${this.routerModel ?? this.router.name}${this.lastRouterError ? ` (${this.lastRouterError})` : ""}`, next: `cafe router set ${configured}` });
-    } else checks.push({ name: "router", level: "ok", detail: `llm (${configured})` });
-
-    if (this.isRoot) checks.push({ name: "root", level: "ok", detail: "this machine is the hub" });
-    else if (this.rootOnline) checks.push({ name: "root", level: "ok", detail: `hub ${this.config.root ?? "discovered"} online` });
-    else checks.push({ name: "root", level: "warn", detail: "hub offline; cross-machine orders use direct links", next: "cafe root test" });
-
-    const pending = this.runtimeConfig().pending;
-    const restart = pending.filter((p) => p.mode === "restart-required");
-    const hot = pending.filter((p) => p.mode === "hot");
-    if (restart.length) checks.push({ name: "config", level: "warn", detail: `restart required: ${restart.map((p) => p.key).join(", ")}`, next: "cafe daemon restart" });
-    else if (hot.length) checks.push({ name: "config", level: "warn", detail: `hot changes not applied: ${hot.map((p) => p.key).join(", ")}`, next: "cafe config apply" });
-    else checks.push({ name: "config", level: "ok", detail: "config.yml matches the running daemon" });
-
-    // The source check first: its next step (build, then restart) also covers a stale served build.
-    if (webBuildBehind) checks.push({ name: "web", level: "warn", detail: "Web source files are newer than the last build; pages may show an older UI", next: "npm run build:web, then cafe daemon restart" });
-    else if (webStale) checks.push({ name: "web", level: "warn", detail: "the build on disk is newer than the one served", next: "cafe daemon restart" });
-
-    // v4-20 (#154): copies of another Host's open Orders whose owner has been away for long.
+  doctor(webStale = false, webBuildBehind = false): { ok: boolean; checks: Check[] } {
+    // Round 89 (#319 v6 P1.4): the view lives in health.ts and is pure. Everything this method
+    // does that writes is here, before the snapshot: `daemons()` refreshes this Host's record,
+    // `openCopies()` may drop a set-aside mark, and `refusals()` forgets an aged-out refusal with
+    // the record it alone created. Those are the lazy-cleanup contract, not read-side effects to
+    // move away.
+    const known = this.daemons();
+    const waiting = this.openCopies().filter((c) => c.mirror?.state === "waiting").map((c) => ({ owner: c.owner, since: c.mirror!.since }));
+    let artifacts: DoctorSnapshot["artifacts"];
     try {
-      const waiting = this.openCopies().filter((c) => c.mirror?.state === "waiting");
-      if (waiting.length) {
-        const oldest = waiting.reduce((a, b) => (a.mirror!.since <= b.mirror!.since ? a : b));
-        const hosts = [...new Set(waiting.map((c) => c.owner))];
-        const hours = Math.max(1, Math.round((Date.now() - oldest.mirror!.since) / 3_600_000));
-        checks.push({
-          name: "mirrors", level: "warn",
-          detail: `${waiting.length} open cop${waiting.length === 1 ? "y waits" : "ies wait"} on ${hosts.length === 1 ? `${hosts[0]}, which` : `${hosts.length} Hosts; ${oldest.owner}`} has been away for ${hours} h; they are not counted as in progress`,
-          next: `cafe threads --owned-by ${oldest.owner} --abandon-copies   (dry run; add --yes to set them aside here)`,
-        });
-      }
-    } catch (err) {
-      this.log(`mirror check failed: ${(err as Error).message}`);
-    }
-
-    // #186: a blob whose row is gone (restored backup / manual delete) is invisible otherwise.
-    try {
-      const orphans = this.artifacts.missingBlobs();
-      if (orphans.length) {
-        // #186: the file is gone, so "download it" cannot help. Name the Threads, and offer what does:
-        // restore the files from a backup, or remove the Thread (a person decides; nothing is automatic).
-        const threads = [...new Set(orphans.map((a) => a.threadId ?? "(staged upload)"))];
-        const shown = threads.slice(0, 3);
-        const firstThread = threads.find((id) => id !== "(staged upload)");
-        checks.push({
-          name: "artifacts", level: "warn",
-          detail: `${orphans.length} attachment(s) have a record but no file, so they cannot be downloaded (in ${shown.join(", ")}${threads.length > shown.length ? `, +${threads.length - shown.length} more` : ""})`,
-          next: firstThread ? `restore the files from a backup, or remove the Thread: cafe thread ${firstThread} --rm` : "restore the files from a backup; a staged upload is dropped automatically after a day",
-        });
-      }
+      artifacts = { missing: this.artifacts.missingBlobs(), orphanFiles: this.artifacts.orphans().files.length, orphanBytes: this.artifacts.orphans().bytes };
     } catch (err) {
       this.log(`artifact reconcile failed: ${(err as Error).message}`);
     }
-    // #186: a blob no row points at (deleted Thread / restored backup) still takes disk. Report it
-    // without removing anything; `cafe artifacts gc` is the explicit action.
-    try {
-      const orphaned = this.artifacts.orphans();
-      if (orphaned.files.length) checks.push({ name: "artifact-blobs", level: "warn", detail: `${orphaned.files.length} orphan attachment file(s), ${orphaned.bytes} bytes, no record points at them`, next: "cafe artifacts gc" });
-    } catch (err) {
-      this.log(`artifact orphan scan failed: ${(err as Error).message}`);
-    }
-
-    checks.push(this.tlsCheck());
-    if (this.tlsContext) {
-      if (this.isRoot) {
-        const legacy = [...new Set([...Object.keys(this.config.knownDaemons), ...this.daemonRecords.keys()])]
-          .filter((host) => host !== this.host && !this.store.getHostIdentityByHost(host));
-        if (legacy.length) checks.push({
-          name: "host-auth",
-          level: "warn",
-          detail: `these machines need Host enrollment: ${legacy.join(", ")}`,
-          next: "upgrade them and create a one-use invitation on this Root for each Host",
-        });
-        else checks.push({ name: "host-auth", level: "ok", detail: "Host connections require an enrolled certificate" });
-      } else if (this.config.root && this.tlsContext.network && !this.rootOnline) {
-        checks.push({
-          name: "host-auth",
-          level: "warn",
-          detail: "Root is offline. Direct links can use cached Host bindings until the peer certificate expires.",
-          next: "restore the Root connection to refresh Host bindings and revocations",
-        });
-      }
-      const refused = this.refusals();
-      const trying = refused.filter((r) => r.recent);
-      const stopped = refused.filter((r) => !r.recent);
-      const who = (list: typeof refused) => list.map((r) => `${r.host}${r.version ? ` (cafe ${r.version})` : ""}`).join(", ");
-      const ago = (at: number) => `${Math.max(1, Math.round((Date.now() - at) / 60_000))}m ago`;
-      checks.push(
-        trying.length
-          ? {
-              name: "tls-links",
-              level: "fail",
-              detail: `refusing plaintext links from ${who(trying)}; they stay off the network until they connect over TLS${stopped.length ? ` (also refused earlier: ${stopped.map((r) => `${r.host} ${ago(r.at)}`).join(", ")})` : ""}`,
-              next: "on each: upgrade cafe, cafe config set security.mode tls, cafe daemon restart",
-            }
-          : stopped.length
-            ? {
-                name: "tls-links",
-                level: "warn",
-                detail: `refused a plaintext link from ${stopped.map((r) => `${r.host}${r.version ? ` (cafe ${r.version})` : ""} ${ago(r.at)}`).join(", ")}; not tried since (forgotten after ${Math.round(this.timing.refusedForgetMs / 3_600_000) || 1} h)`,
-                next: "nothing to do unless that machine should join: then on it, upgrade cafe, cafe config set security.mode tls, cafe daemon restart",
-              }
-          : { name: "tls-links", level: "ok", detail: "every Daemon link uses TLS" },
-      );
-    }
-
-    // #82: a supervised Barista that gave up says why, instead of only failing in its own log.
-    for (const w of this.supervisor?.list() ?? []) {
-      if (w.state !== "failed") continue;
-      checks.push({ name: "barista", level: "fail", detail: `${w.dir}#${w.slot} (${w.agent}) gave up: ${w.lastError?.split("\n")[0] ?? "it kept exiting"} — log: ${w.log}`, next: `cafe barista start --dir ${w.dir}${w.agent !== "pi" ? ` --agent ${w.agent}` : ""}` });
-    }
-
-    // #66: the log is capped, but a person should still hear about a file that keeps hitting the cap.
+    const refused = this.refusals();
+    const legacyHosts = this.isRoot && this.tlsContext
+      ? [...new Set([...Object.keys(this.config.knownDaemons), ...this.daemonRecords.keys()])].filter((host) => host !== this.host && !this.store.getHostIdentityByHost(host))
+      : undefined;
+    const hostAuth = !this.isRoot && this.config.root && this.tlsContext?.network && !this.rootOnline
+      ? { level: "warn" as const, detail: "Root is offline. Direct links can use cached Host bindings until the peer certificate expires.", next: "restore the Root connection to refresh Host bindings and revocations" }
+      : undefined;
+    let logBytes: number | undefined;
     try {
       const logPath = join(this.store.home, "daemon.log");
-      if (existsSync(logPath) && statSync(logPath).size > 15 * 1024 * 1024) {
-        checks.push({ name: "log", level: "warn", detail: `daemon.log is ${Math.round(statSync(logPath).size / 1024 / 1024)} MB; past versions are in daemon.log.1`, next: "cafe daemon restart" });
-      }
+      if (existsSync(logPath)) logBytes = statSync(logPath).size;
     } catch {
       // no log yet
     }
-
-    const offline = this.daemons().filter((d) => d.host !== this.host && !d.online);
-    if (offline.length) checks.push({ name: "machines", level: "warn", detail: `offline: ${offline.map((d) => d.displayName ?? d.host).join(", ")}`, next: "cafe daemon status" });
-    else checks.push({ name: "machines", level: "ok", detail: "every known machine is online" });
-
+    const offline = known.filter((d) => d.host !== this.host && !d.online).map((d) => ({ displayName: d.displayName, host: d.host }));
+    const snapshot: DoctorSnapshot = {
+      host: this.host,
+      isRoot: this.isRoot,
+      knownMachines: known.length,
+      router: { configured: this.config.router.model, loading: this.routerLoading !== undefined, runningName: this.router.name, runningModel: this.routerModel, lastError: this.lastRouterError },
+      rootOnline: this.rootOnline,
+      configuredRoot: this.config.root,
+      pending: this.runtimeConfig().pending,
+      webStale,
+      webBuildBehind,
+      waitingCopies: waiting,
+      artifacts,
+      tls: this.tlsSnapshot(),
+      legacyHosts,
+      hostAuth,
+      refusals: refused,
+      failedBaristas: (this.supervisor?.list() ?? []).filter((w) => w.state === "failed").map((w) => ({ dir: w.dir, slot: w.slot, agent: w.agent, lastError: w.lastError, log: w.log })),
+      logBytes,
+      offlineMachines: offline,
+      refusedForgetMs: this.timing.refusedForgetMs,
+      now: Date.now(),
+    };
+    const checks = machineChecks(snapshot);
     return { ok: !checks.some((c) => c.level === "fail"), checks };
   }
 
-  /** TLS state for `cafe doctor` (v4-6 §10.3, #81A): mode, port, network, leaf expiry and SAN. */
-  private tlsCheck(): { name: string; level: "ok" | "warn" | "fail"; detail: string; next?: string } {
+  /** The read-only TLS facts `health.tlsCheck` needs; the leaf parse stays here (no new parsing path). */
+  private tlsSnapshot(): TlsSnapshot {
     const st = this.tlsStatus();
-    if (st.mode === "plaintext") {
-      return { name: "tls", level: "warn", detail: "TLS is off (security.mode: plaintext): traffic between machines is not encrypted", next: "cafe config set security.mode tls && cafe daemon restart" };
-    }
-    const port = st.port ? `:${st.port}` : "(no TLS port)";
-    if (!st.network) {
-      const detail = `TLS on ${port}, but not on the network yet — not connecting to the hub until it is: ${st.waiting}`;
-      if (/fingerprint/i.test(st.waiting ?? "")) {
-        return { name: "tls", level: "fail", detail, next: "cafe root show (on the hub) and compare the CA fingerprint" };
-      }
-      if (this.tlsNeedsEnrollment) {
-        return {
-          name: "tls", level: "fail", detail,
-          next: "On the Root, run `cafe host invite`. Here, run `cafe connect <root> --invite <code>`, then `cafe daemon restart`.",
-        };
-      }
-      return { name: "tls", level: "fail", detail, next: "cafe root test" };
-    }
+    const base: TlsSnapshot = { mode: st.mode, port: st.port, network: st.network, waiting: st.waiting, caFingerprint: st.caFingerprint, needsEnrollment: this.tlsNeedsEnrollment, leafCheckIntervalMs: this.timing.leafCheckIntervalMs };
+    if (st.mode !== "tls" || !st.network) return base;
     try {
       const leaf = new X509Certificate(this.tlsContext!.current().cert);
-      const days = Math.floor((Date.parse(leaf.validTo) - Date.now()) / 86_400_000);
-      // Every address another machine may dial, not just `advertise` (#91): a leaf missing the VPN
-      // address passed this check while the child behind the VPN failed with "IP address mismatch".
-      const missing = missingSans(this.tlsContext!.current().cert, this.desiredSans());
-      const base = `on ${port}, ca ${st.caFingerprint?.slice(0, 11)}…, leaf valid ${days} more days`;
-      if (days < 21) return { name: "tls", level: "warn", detail: `${base} (renews automatically within 21 days; renewal has not happened yet)`, next: "cafe daemon renew-cert" };
-      if (missing.length) {
-        return {
-          name: "tls",
-          level: "warn",
-          detail: `${base}, but the leaf does not name ${missing.join(", ")} (machines dialling ${missing.length > 1 ? "those addresses" : "that address"} are refused; it renews within ${Math.round(this.timing.leafCheckIntervalMs / 60_000) || 1} min)`,
-          next: "cafe daemon renew-cert",
-        };
-      }
-      return { name: "tls", level: "ok", detail: base };
+      return { ...base, leaf: { validTo: leaf.validTo, missingSans: missingSans(this.tlsContext!.current().cert, this.desiredSans()) } };
     } catch (err) {
-      return { name: "tls", level: "warn", detail: `TLS on ${port}; cannot read the leaf: ${(err as Error).message}`, next: "cafe daemon renew-cert" };
+      return { ...base, tlsReadError: (err as Error).message };
     }
   }
 
