@@ -9,9 +9,9 @@ import type { Store } from "./store.ts";
  * could not prove it had not. Here each side compares what it holds per `(thread, origin)` with
  * what the peer reports and asks for exactly the gap.
  *
- * The comparison is on `originSeq` maxima, not on the local `replication_cursor`: a push that
- * arrives on the live link writes rows without advancing a cursor, so a cursor alone would report
- * a healthy Thread as behind forever. Maxima are what the peer can actually distinguish.
+ * Comparison uses both: the rows a Host holds (a live push writes rows without a cursor) and its
+ * cursor (an event it consumed and legitimately skipped has no row). Positions reached are the
+ * higher of the two, and that is what "caught up" is measured against.
  */
 
 export type PageFetcher = (args: { threadId: string; originHost: string; seq: number; limit: number }) => Promise<{
