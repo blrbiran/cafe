@@ -192,6 +192,17 @@ export class Store {
       -- Round 85 (#319 review): the Connector CLI opens its own Store while the daemon runs. Without a
       -- busy timeout the second writer fails on the first BEGIN IMMEDIATE instead of waiting.
       PRAGMA busy_timeout = 5000;
+      -- Round 90 (#319 v7 A4): production defaults. WAL already preserves consistency after a crash
+      -- at NORMAL; the difference is that a committed transaction may lose its last sync on OS/power
+      -- loss, not that the database can corrupt. Cafe's authority is the JSONL journal (fsynced by
+      -- roster-store's atomic writer and re-importable), so losing the tail of the derived SQLite
+      -- cache is recoverable; paying two fsyncs per Order event is not.
+      PRAGMA synchronous = NORMAL;
+      -- 64 MiB page cache and a 256 MiB mmap keep the hot index pages resident without growing the
+      -- process heap with SQLite's per-page allocations.
+      PRAGMA cache_size = -64000;
+      PRAGMA mmap_size = 268435456;
+      PRAGMA temp_store = MEMORY;
       CREATE TABLE IF NOT EXISTS threads (
         thread_id TEXT PRIMARY KEY,
         created_at INTEGER NOT NULL,
