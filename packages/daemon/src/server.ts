@@ -3,7 +3,6 @@ import { createServer as createHttpsServer } from "node:https";
 import { createSecureContext, TLSSocket, type SecureContext } from "node:tls";
 import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
-import { networkInterfaces } from "node:os";
 import { createReadStream, createWriteStream, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs";
 import { Readable } from "node:stream";
 import { finished, pipeline } from "node:stream/promises";
@@ -24,6 +23,7 @@ import { createSseWriter, type SseWriter } from "./sse-writer.ts";
 import { listRouterModels } from "./router.ts";
 import { connectorStatuses } from "./connector-status.ts";
 import { canonicalPathOrMissing, trustMemberPath } from "./team-paths.ts";
+import { MAX_JSON_BYTES, hostAllowed, hostOnly, isLoopback, isWrite, originAllowed, parseBefore, parseLimit, parseStatus, readJson, send, tokenOf } from "./api/http.ts";
 
 /** pi's model catalogue is expensive to build; settings can ask for it repeatedly. */
 let modelCache: { at: number; models: string[] } | undefined;
@@ -43,6 +43,16 @@ const AGENT_NAMES = ["pi", "omp", "codex", "claude"] as const;
  * ones, and the WebSocket is same-origin. `ws:`/`wss:` keep the live stream working over either (#69).
  */
 const CSP = "default-src 'self'; img-src 'self' data:; connect-src 'self' ws: wss:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self'";
+
+/** Round 91 (#319 v8 D2): the few daemon facts the host/origin checks need. */
+const hostFacts = (daemon: Daemon) => ({ id: daemon, host: daemon.config.host, advertise: daemon.config.advertise });
+
+/**
+ * A content-hashed asset name. Vite's hash is base64url-ish (`index-BZg5MLuf.js`,
+ * `index-lV5otHzq.css`), not hex, so only the shape `-<8+ word chars>.<ext>` may be assumed; anything
+ * else must be revalidated (#69).
+ */
+const HASHED_ASSET = /-[A-Za-z0-9_-]{8,}\.[a-z0-9]+$/;
 
 const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -111,184 +121,6 @@ function fingerprintIcons(html: Buffer, statics: Map<string, StaticFile>): Buffe
   const alias = [...statics.keys()].find((k) => /^icon-[0-9a-f]+\.svg$/.test(k));
   if (!alias) return html;
   return Buffer.from(html.toString("utf8").replaceAll('href="/icon.svg"', `href="/${alias}"`));
-}
-
-function isLoopback(req: IncomingMessage): boolean {
-  const a = req.socket.remoteAddress ?? "";
-  return a === "127.0.0.1" || a === "::1" || a === "::ffff:127.0.0.1";
-}
-
-/** `host:port`, `[::1]:port` and a bare IPv6 address all reduce to the host part. */
-function hostOnly(host: string): string {
-  const v6 = /^\[([^\]]+)\](?::\d+)?$/.exec(host);
-  if (v6) return v6[1]!;
-  const withPort = /^([^:]+):\d+$/.exec(host);
-  return (withPort ? withPort[1]! : host).toLowerCase();
-}
-
-/**
- * Hosts a browser may use to reach this daemon (#65). A page can only be trusted
- * when it came from one of these: a DNS-rebinding page arrives with its own
- * domain in `Host`, and an IP that belongs to this machine cannot be rebound.
- */
-function allowedHosts(daemon: Daemon, fresh = false): Set<string> {
-  if (hostCache?.daemon === daemon && !fresh) return hostCache.hosts;
-  const hosts = new Set<string>(["localhost", "127.0.0.1", "::1", daemon.config.host.toLowerCase()]);
-  const advertise = daemon.config.advertise;
-  if (advertise) hosts.add(hostOnly(advertise));
-  for (const list of Object.values(networkInterfaces())) {
-    for (const ni of list ?? []) if (ni.address) hosts.add(ni.address.toLowerCase());
-  }
-  hostCache = { daemon, hosts };
-  return hosts;
-}
-let hostCache: { daemon: Daemon; hosts: Set<string>; at?: number } | undefined;
-
-/**
- * An address that came up after the cache was built (a VPN, a DHCP change) is ours too. Rebuild on a
- * miss, at most once a second, so an unknown Host cannot make every request walk the interfaces.
- */
-function isOurHost(daemon: Daemon, host: string): boolean {
-  if (allowedHosts(daemon).has(host)) return true;
-  const now = Date.now();
-  if (hostCache && hostCache.daemon === daemon && hostCache.at && now - hostCache.at < 1000) return false;
-  const hosts = allowedHosts(daemon, true);
-  hostCache!.at = now;
-  return hosts.has(host);
-}
-
-function hostAllowed(req: IncomingMessage, daemon: Daemon): boolean {
-  const raw = req.headers.host;
-  // HTTP/1.1 requires Host; a missing one is not a browser we can vouch for.
-  if (!raw) return false;
-  return isOurHost(daemon, hostOnly(raw));
-}
-
-/**
- * A browser sends `Origin` on every cross-origin write, and a page cannot forge
- * it. A request from the console/CLI/MCP has no Origin at all, so it is allowed;
- * what must never pass is a page on some other site (CSRF, #65). Same-origin means
- * the Origin names exactly the scheme + host + port the request arrived on, not
- * merely a hostname this machine answers to (#65 follow-up).
- */
-function originAllowed(req: IncomingMessage, daemon: Daemon): boolean {
-  const origin = req.headers.origin;
-  if (!origin) return true;
-  const host = req.headers.host;
-  if (!host) return false;
-  let url: URL;
-  try {
-    url = new URL(origin);
-  } catch {
-    return false;
-  }
-  const scheme = (req.socket as { encrypted?: boolean }).encrypted ? "https" : "http";
-  if (url.protocol !== `${scheme}:`) return false;
-  if (url.host.toLowerCase() !== hostOnlyPort(host)) return false;
-  // Belt and braces: a forged Host that is not one of ours still fails.
-  return isOurHost(daemon, hostOnly(url.host.toLowerCase()));
-}
-
-/** `Host` header reduced to what an Origin must match: lowercase host:port, default port dropped. */
-function hostOnlyPort(host: string): string {
-  const lower = host.trim().toLowerCase();
-  try {
-    return new URL(`http://${lower}`).host;
-  } catch {
-    return lower;
-  }
-}
-
-/**
- * A content-hashed asset name. Vite's hash is base64url-ish (`index-BZg5MLuf.js`,
- * `index-lV5otHzq.css`), not hex, so only the shape `-<8+ word chars>.<ext>` may be
- * assumed; anything else must be revalidated (#69).
- */
-const HASHED_ASSET = /-[A-Za-z0-9_-]{8,}\.[a-z0-9]+$/;
-
-/** GET/HEAD change nothing; everything else can. */
-function isWrite(method: string | undefined): boolean {
-  return !!method && method !== "GET" && method !== "HEAD" && method !== "OPTIONS";
-}
-
-/**
- * The caller's token. Only `Authorization: Bearer` is accepted (v4-6 §3.6): a `?token=` parameter
- * ends up in logs, shell history and every proxy along the way.
- */
-function tokenOf(req: IncomingMessage): string | undefined {
-  const h = req.headers.authorization;
-  return h?.startsWith("Bearer ") ? h.slice(7) : undefined;
-}
-
-// Large content belongs in the separately bounded artifact upload endpoint.
-const MAX_JSON_BYTES = 1024 * 1024;
-
-async function readJson(req: IncomingMessage): Promise<any> {
-  const tooLarge = () => new RpcError("body_too_large", "JSON body exceeds 1 MiB; upload large content as an attachment");
-  if (Number(req.headers["content-length"]) > MAX_JSON_BYTES) throw tooLarge();
-  const chunks: Buffer[] = [];
-  let bytes = 0;
-  // Leave the socket open long enough to deliver a 413 if a chunked request exceeds the limit.
-  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
-    const buf = chunk as Buffer;
-    bytes += buf.length;
-    if (bytes > MAX_JSON_BYTES) throw tooLarge();
-    chunks.push(buf);
-  }
-  const text = Buffer.concat(chunks, bytes).toString("utf8");
-  return text ? JSON.parse(text) : {};
-}
-
-/**
- * Round 91 (#319 v8 A1): a JSON response above a floor is gzipped when the caller accepts it.
- *
- * The static assets were pre-gzipped, but every `/api/*` response was sent raw. A snapshot is ~90 KB
- * of mostly repetitive thread metadata (measured 90,834 B → 17,804 B on the live home, 5.1×); on a
- * CJK-heavy corpus the ratio is far higher. `res.req` is the request, so all 100+ call sites keep
- * their signature.
- *
- * The floor keeps small bodies (health polls, 404s) on one write without a compressor round trip:
- * below a few hundred bytes gzip neither saves much nor pays for itself.
- */
-const GZIP_MIN_BYTES = 1024;
-
-function send(res: ServerResponse, status: number, body: unknown): void {
-  const json = JSON.stringify(body);
-  const accepts = String(res.req?.headers["accept-encoding"] ?? "");
-  // `json.length` is UTF-16 code units, not bytes: 500 CJK characters are 500 units but ~1.5 KB on
-  // the wire — the exact payload the compression is for. Measure the bytes that will be sent.
-  if (Buffer.byteLength(json) >= GZIP_MIN_BYTES && /\bgzip\b/.test(accepts)) {
-    res.writeHead(status, { "content-type": "application/json", "content-encoding": "gzip", vary: "accept-encoding" });
-    res.end(gzipSync(json));
-    return;
-  }
-  res.writeHead(status, { "content-type": "application/json" });
-  res.end(json);
-}
-
-const MAX_LIMIT = 1000;
-const THREAD_STATUSES = ["routing", "delivering", "working", "done", "failed", "cancelled"];
-
-/** A page-size query parameter. SQLite treats LIMIT -1 as "no limit", so nothing invalid may reach it. */
-function parseLimit(raw: string | null, def: number, opts: { zeroOk?: boolean } = {}): number {
-  if (raw === null || raw === "") return def;
-  const n = Number(raw);
-  const min = opts.zeroOk ? 0 : 1;
-  if (!Number.isInteger(n) || n < min || n > MAX_LIMIT) throw new RpcError("bad_request", `invalid limit: expected integer in ${min}..${MAX_LIMIT}`);
-  return n;
-}
-
-function parseBefore(raw: string | null): number | undefined {
-  if (raw === null || raw === "") return undefined;
-  const n = Number(raw);
-  if (!Number.isFinite(n) || n <= 0) throw new RpcError("bad_request", "invalid before: expected a positive timestamp");
-  return n;
-}
-
-function parseStatus(raw: string | null): string | undefined {
-  if (raw === null || raw === "") return undefined;
-  if (!THREAD_STATUSES.includes(raw)) throw new RpcError("bad_request", `invalid status: expected ${THREAD_STATUSES.join("|")}`);
-  return raw;
 }
 
 /** Stream an upload to disk while hashing; never buffer the whole file. */
@@ -453,12 +285,12 @@ export async function startServer(daemon: Daemon, opts: { port: number; bind?: s
       // Any Host we do not answer to is a DNS-rebinding attempt (#65). Static files are included:
       // the page itself decides which API calls it makes, so a rebound page must not load at all.
       // Only loopback needs this: a non-loopback request still has to present the token.
-      if (isLoopback(req) && !hostAllowed(req, daemon)) {
+      if (isLoopback(req) && !hostAllowed(req, hostFacts(daemon))) {
         return send(res, 403, { error: "forbidden_host", message: `this daemon does not answer to Host '${req.headers.host ?? ""}'` });
       }
       if (path.startsWith("/api/")) {
         // A cross-site page must not be able to write, even though the socket is loopback (#65).
-        if (isWrite(req.method) && !originAllowed(req, daemon)) {
+        if (isWrite(req.method) && !originAllowed(req, hostFacts(daemon))) {
           return send(res, 403, { error: "forbidden_origin", message: "cross-site requests cannot change this daemon; use the Web UI or the CLI" });
         }
         // GET /api/tls is public: the CA certificate and the TLS port are what a joining Host needs
@@ -533,7 +365,7 @@ export async function startServer(daemon: Daemon, opts: { port: number; bind?: s
     // A browser always sends Origin on a WebSocket handshake and cannot forge it; CLI clients send
     // none. Without this a page on any site could open the socket (loopback skips the token, #65).
     // Host matters for loopback only, exactly as on the HTTP side.
-    if ((isLoopback(req) && !hostAllowed(req, daemon)) || !originAllowed(req, daemon)) {
+    if ((isLoopback(req) && !hostAllowed(req, hostFacts(daemon))) || !originAllowed(req, hostFacts(daemon))) {
       socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
       return socket.destroy();
     }
