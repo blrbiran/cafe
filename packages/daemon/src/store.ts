@@ -1922,7 +1922,7 @@ export class Store {
     const json = JSON.stringify(meta);
     // Round 88 (#319 v6 P6.2): keep the per-channel counters current in the same write. The previous
     // row decides whether this is a new Thread, a status change or just an activity bump.
-    const prior = this.db.prepare("SELECT channel, status FROM threads WHERE thread_id = ?").get(meta.threadId) as { channel: string | null; status: string } | undefined;
+    const prior = this.db.prepare("SELECT channel, status, last_activity, content_activity FROM threads WHERE thread_id = ?").get(meta.threadId) as { channel: string | null; status: string; last_activity: number | null; content_activity: number | null } | undefined;
     this.db
       .prepare("INSERT INTO threads(thread_id, created_at, status, channel, last_activity, content_activity, parent_thread_id, parent_order_id, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET status=excluded.status, channel=excluded.channel, last_activity=excluded.last_activity, content_activity=excluded.content_activity, parent_thread_id=excluded.parent_thread_id, parent_order_id=excluded.parent_order_id, meta=excluded.meta")
       .run(meta.threadId, meta.createdAt, meta.status, meta.channel ?? "default", meta.lastActivityAt ?? meta.createdAt, meta.contentActivityAt ?? meta.lastActivityAt ?? meta.createdAt, meta.parentThreadId ?? null, meta.parentOrderId ?? null, json);
@@ -1941,7 +1941,7 @@ export class Store {
    * the activity columns are answered by an indexed MAX, so deletes and old-timestamp re-projections
    * stay correct without a scan.
    */
-  private bumpChannelStats(meta: ThreadMeta, prior: { channel: string | null; status: string } | undefined, sign: 1 | -1): void {
+  private bumpChannelStats(meta: ThreadMeta, prior: { channel: string | null; status: string; last_activity?: number | null; content_activity?: number | null } | undefined, sign: 1 | -1): void {
     const channel = meta.channel ?? "default";
     const bucket = (status: string) => (status === "done" || status === "failed" || status === "cancelled" ? status : "open");
     if (sign === -1) {
@@ -1954,7 +1954,7 @@ export class Store {
     this.db.prepare("INSERT INTO channel_stats(channel, threads) VALUES (?, 0) ON CONFLICT(channel) DO NOTHING").run(channel);
     if (!prior) {
       this.db.prepare(`UPDATE channel_stats SET threads = threads + 1, ${bucket(meta.status)} = ${bucket(meta.status)} + 1 WHERE channel = ?`).run(channel);
-      this.refreshChannelTimes(channel);
+      this.stampChannelTimes(channel, meta);
       return;
     }
     const priorChannel = prior.channel ?? "default";
@@ -1962,6 +1962,7 @@ export class Store {
       this.db.prepare(`UPDATE channel_stats SET threads = MAX(0, threads - 1), ${bucket(prior.status)} = MAX(0, ${bucket(prior.status)} - 1) WHERE channel = ?`).run(priorChannel);
       this.db.prepare("DELETE FROM channel_stats WHERE channel = ? AND threads = 0").run(priorChannel);
       this.db.prepare(`UPDATE channel_stats SET threads = threads + 1, ${bucket(meta.status)} = ${bucket(meta.status)} + 1 WHERE channel = ?`).run(channel);
+      // A move leaves both partitions: recompute so neither keeps the moved Thread's time.
       this.refreshChannelTimes(priorChannel);
       this.refreshChannelTimes(channel);
       return;
@@ -1969,7 +1970,32 @@ export class Store {
     if (bucket(prior.status) !== bucket(meta.status)) {
       this.db.prepare(`UPDATE channel_stats SET ${bucket(prior.status)} = MAX(0, ${bucket(prior.status)} - 1), ${bucket(meta.status)} = ${bucket(meta.status)} + 1 WHERE channel = ?`).run(channel);
     }
-    this.refreshChannelTimes(channel);
+    // Round 91 (#319 v8 A2): stamp, do not rescan. `lastActivityAt` moves forward on the live path, so
+    // a `MAX(...)` update is exact and costs one indexed row write instead of two full-channel scans
+    // per metadata write (the old `MAX(COALESCE(...))` was 1.7 ms of the 4.4 ms putThread at 2,000
+    // Threads). It is NOT monotone in general — a delayed backfill or a recovery replay can rewrite
+    // an older timestamp — so when this Thread's own value went backwards, the channel may have lost
+    // its maximum and is recomputed. Only that one channel, and only on that rarer path.
+    if (prior.last_activity !== undefined && prior.last_activity !== null && (meta.lastActivityAt ?? meta.createdAt) < prior.last_activity
+      || prior.content_activity !== undefined && prior.content_activity !== null && (meta.contentActivityAt ?? meta.lastActivityAt ?? meta.createdAt) < prior.content_activity) {
+      this.refreshChannelTimes(channel);
+      return;
+    }
+    this.stampChannelTimes(channel, meta);
+  }
+
+  /**
+   * Round 91 (#319 v8 A2): fold one Thread's activity into its channel's counters.
+   *
+   * `MAX` keeps this exact even when a delayed backfill re-projects an older timestamp: the channel's
+   * value only ever moves to the greater of the two. Deletion and a channel move cannot be handled by
+   * folding (the removed Thread may have been the maximum), so those two paths still recompute.
+   */
+  private stampChannelTimes(channel: string, meta: ThreadMeta): void {
+    const last = meta.lastActivityAt ?? meta.createdAt;
+    const content = meta.contentActivityAt ?? meta.lastActivityAt ?? meta.createdAt;
+    this.db.prepare("UPDATE channel_stats SET last_activity = MAX(last_activity, ?), content_activity = MAX(content_activity, ?) WHERE channel = ?")
+      .run(last, content, channel);
   }
 
   /**
@@ -1985,11 +2011,18 @@ export class Store {
     this.db.prepare("UPDATE channel_stats SET last_activity = ?, content_activity = ? WHERE channel = ?").run(row.at ?? 0, row.content ?? 0, channel);
   }
 
-  /** Replace one Thread's participant set in a single statement (safe inside an open transaction). */
+  /** Replace one Thread's participant set, writing only the rows that changed (#255, #319 v8 A3). */
   private writeParticipants(threadId: string, ids: readonly string[]): void {
-    this.db.prepare("DELETE FROM thread_participants WHERE thread_id = ?").run(threadId);
-    const insert = this.db.prepare("INSERT OR IGNORE INTO thread_participants(thread_id, agent_id) VALUES (?, ?)");
-    for (const id of ids) insert.run(threadId, id);
+    // Round 91: this ran on every metadata write (≈150 ms coalesced per event), and each call was a
+    // DELETE of the whole set plus one INSERT per id — 1.7 ms of the 4.4 ms putThread with 52
+    // participants. Most writes (an activity bump, a status change) do not change the set at all, so
+    // the common case is now a read of a small index range and no write.
+    const next = new Set(ids);
+    const current = new Set((this.db.prepare("SELECT agent_id FROM thread_participants WHERE thread_id = ?").all(threadId) as { agent_id: string }[]).map((r) => r.agent_id));
+    if (next.size === current.size && [...next].every((id) => current.has(id))) return;
+    const json = JSON.stringify([...next]);
+    this.db.prepare("DELETE FROM thread_participants WHERE thread_id = ? AND agent_id NOT IN (SELECT value FROM json_each(?))").run(threadId, json);
+    this.db.prepare("INSERT OR IGNORE INTO thread_participants(thread_id, agent_id) SELECT ?, value FROM json_each(?)").run(threadId, json);
   }
 
   /** Whether the participant index has been backfilled from the journal for every Thread (#255). */
