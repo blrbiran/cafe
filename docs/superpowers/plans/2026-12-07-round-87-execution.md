@@ -69,6 +69,10 @@
 
 **如实说明：本轮是净增，不是净减。** 增量是 reducer 的显式类型、输入/效果分类与 23 条单测；`daemon.ts` 只减 65 行，因为被删的 210 行状态机被 396 行的 reducer 与执行器重写了。这一片买的是**一份实现**与**可证明的重放等价**，不是行数。减量要在后续删掉旧语义（P2.3 的 pending 推断、Phase 4 客户端收敛）时兑现。
 
+## 生产 home
+
+已重启本机 Root（`cafe daemon stop/start`，新代码）：`/api/health` ok，14 Thread / 77 事件，`exportLagSeq 0`、`importSkipped 0`、`importConflicts 0`、`quarantined 0`、`replicationLag` 空，`recoveredOpenOrders 0`；`cafe doctor` 无失败（1 条既有 warning）。本阶段无 schema/协议变化，无需迁移窗口。
+
 ## 刻意的取舍
 
 - **ThreadMeta 不并入 reducer。** 它是持久化投影（跨 turn、写 SQLite），`OrderState` 是内存投递状态；合并会造一个 god-object。本轮只抽创建工厂。

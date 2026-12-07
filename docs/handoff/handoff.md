@@ -264,6 +264,7 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **实时与重放共用（`ca2eb42`）。** `track`/`targetFailed`/`finishGrace`/`finishOnDeadline`/`maybeClose`/`close` 删除；所有事件、计时器与命令走 `orderInput`。重放是纯 fold（不执行 dispatch/emit），`resume` 保留「仍有 acked 才注入 now」，`finalizeReplay` 补 needsHuman→done、无 decision→failed+restart reason、已结算→close，`armFromState` 只装 pending 的 ack/acked 的 heartbeat/replacement 重试，**不装 grace**。
 - **ThreadMeta 创建收敛（`2f38d22`）。** `domain/thread-state.ts` 的 `newThreadMeta` 成为唯一创建处；`updateMeta` 不再内联字面量。
 - **验证。** 全量 **293 文件 / 1,832 通过 / 2 跳过**，零失败；typecheck 干净；`routing:eval` 67/67；Web check + build 通过；`authority-drill` 11/11。process 组 `cli.test.ts` 的 #120 一例在并发全量中超时一次，隔离通过——既有的资源竞争现象。
+- **生产 home。** 已重启本机 Root（新代码）：`/api/health` ok，14 Thread / 77 事件，`exportLagSeq 0`、`importSkipped 0`、`importConflicts 0`、`quarantined 0`、`replicationLag` 空，`recoveredOpenOrders 0`；`cafe doctor` 无失败（1 条既有 warning）。无 schema/协议变化，无需迁移窗口。
 - **账本（实测）。** 产品 42,885 → **43,247（+362）**、测试 36,693 → 36,998（+305）、`daemon.ts` 9,021 → **8,956（−65）**、`order-core.ts` +396、`thread-state.ts` +36。**如实说明：本轮净增。** 增量是 reducer 的显式类型/效果分类与单测；买的是单一实现与可证明的重放等价，不是行数。
 - **刻意的取舍。** 不合并 ThreadMeta（持久投影 vs 内存投递状态）；重放统一取实时语义（旧 `recover()` 有 5 处真实分叉）；P2.2 仍未做。
 - **下一轮入口（按顺序）。** ① P2.2 游标复制（三个缺口；同时把 `ordered-replication-v1` 移回广播）。② P2.3：`stagePendingEvent` 包 `BEGIN IMMEDIATE`；`pending_events` 触发改游标。③ Phase 4 客户端收敛。④ 性能臂：`getOrderAssignment` 实测已平坦（1k→50k 事件 0.037→0.064 ms，索引命中），不再是热点；`channelStats` 全表 group-by 与启动六趟扫描仍是候选，须先钉负载矩阵。
