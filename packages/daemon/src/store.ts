@@ -569,6 +569,20 @@ export class Store {
     this.db.exec("CREATE INDEX IF NOT EXISTS threads_channel_activity ON threads(channel, last_activity DESC)");
     this.db.exec("CREATE INDEX IF NOT EXISTS threads_parent ON threads(parent_thread_id, created_at DESC)");
     this.db.exec("CREATE INDEX IF NOT EXISTS threads_parent_order ON threads(parent_thread_id, parent_order_id, created_at DESC)");
+    // Round 91 (#319 v8 A4): replication asks for "open Threads first, then newest activity" every
+    // 2 s. `ORDER BY (status IN (...))` is an expression, so SQLite scanned `threads` and sorted it
+    // (0.71 ms at 2,000 Threads, measured). A virtual generated column can be indexed, makes the
+    // ordering a plain indexed scan-with-limit (0.15 ms), and cannot drift: it is computed from
+    // `status`, which only `putThread` writes.
+    //
+    // The column set was read before this block; re-read it, because the ALTERs above are no-ops on
+    // a later open of the same home and this check must not repeat them. `PRAGMA table_info` hides
+    // generated columns — `table_xinfo` is the one that lists them.
+    const afterAlter = new Set((this.db.prepare("PRAGMA table_xinfo(threads)").all() as { name: string }[]).map((c) => c.name));
+    if (!afterAlter.has("terminal")) {
+      this.db.exec("ALTER TABLE threads ADD COLUMN terminal INTEGER GENERATED ALWAYS AS (CASE WHEN status IN ('done','failed','cancelled') THEN 1 ELSE 0 END) VIRTUAL");
+    }
+    this.db.exec("CREATE INDEX IF NOT EXISTS threads_terminal_activity ON threads(terminal, last_activity DESC)");
     // Round 84: which authority answers a thread's reads. Existing threads (no row in thread_journal
     // yet, or rows written before this column) default to 'jsonl' — today's behavior.
     const journalCols = new Set((this.db.prepare("PRAGMA table_info(thread_journal)").all() as { name: string }[]).map((c) => c.name));
@@ -623,6 +637,11 @@ export class Store {
       CREATE INDEX IF NOT EXISTS events_previous ON events(previous_order_id) WHERE previous_order_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS events_child ON events(child_thread_id) WHERE child_thread_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS events_text ON events(order_id, text_hash) WHERE text_hash IS NOT NULL;
+      -- Round 91 (#319 v8 A7): "the last final answer of this Order" is asked by the digest, the
+      -- full=1 channel page and the child-close note. Without this index it walked
+      -- events_order_seq for the Order's whole history (0.083 ms at 500 events, measured); the
+      -- partial index answers it with one seek (0.009 ms).
+      CREATE INDEX IF NOT EXISTS events_final_answer ON events(thread_id, order_id, final_answer, seq DESC) WHERE final_answer = 1;
     `);
     if (!missing.length) { indexes(); return; }
     for (const name of missing) {
@@ -1243,7 +1262,7 @@ export class Store {
    */
   recentThreadsForReplication(limit: number): string[] {
     return (this.db.prepare(
-      "SELECT thread_id FROM threads ORDER BY (status IN ('done','failed','cancelled')) ASC, last_activity DESC LIMIT ?",
+      "SELECT thread_id FROM threads ORDER BY terminal ASC, last_activity DESC LIMIT ?",
     ).all(limit) as Array<{ thread_id: string }>).map((row) => row.thread_id);
   }
 
@@ -1251,6 +1270,30 @@ export class Store {
    * 500-Thread `askAhead` does not GROUP BY over each Thread's whole history. */
   originsOf(threadId: string): Array<{ originHost: string; maxSeq: number }> {
     return (this.db.prepare("SELECT origin_host AS originHost, max_seq AS maxSeq FROM origin_seq_max WHERE thread_id = ? ORDER BY origin_host").all(threadId) as Array<{ originHost: string; maxSeq: number }>);
+  }
+
+  /**
+   * Round 91 (#319 v8 A5): `originsOf` for many Threads in one statement.
+   *
+   * `askAhead` called the single-Thread form once per candidate — 500 indexed queries (5.9 ms
+   * measured) every 2 s. One `IN (...)` answers the same question in 0.53 ms because the per-query
+   * overhead dominates at this size. The result is grouped in JS so callers keep the same shape.
+   */
+  originsOfMany(threadIds: readonly string[]): Map<string, Array<{ originHost: string; maxSeq: number }>> {
+    const out = new Map<string, Array<{ originHost: string; maxSeq: number }>>();
+    if (!threadIds.length) return out;
+    const unique = [...new Set(threadIds)];
+    // SQLite's default limit is 32,766 bound parameters; a batch this large is still far below it.
+    const rows = this.db.prepare(
+      `SELECT thread_id, origin_host AS originHost, max_seq AS maxSeq FROM origin_seq_max
+        WHERE thread_id IN (${unique.map(() => "?").join(", ")}) ORDER BY thread_id, origin_host`,
+    ).all(...unique) as Array<{ thread_id: string; originHost: string; maxSeq: number }>;
+    for (const row of rows) {
+      const list = out.get(row.thread_id) ?? [];
+      list.push({ originHost: row.originHost, maxSeq: row.maxSeq });
+      out.set(row.thread_id, list);
+    }
+    return out;
   }
 
   /** The replication lag per origin: how far behind this Host is. Reads `origin_seq_max` (kept by

@@ -87,8 +87,10 @@ export class Replication {
     excludeOrigin?: string,
   ): Promise<{ confirmed: string[]; events: number }> {
     const store = this.deps.store;
-    const threads = store.recentThreadsForReplication(500)
-      .map((threadId) => ({ threadId, origins: store.originsOf(threadId) }))
+    const ids = store.recentThreadsForReplication(500);
+    const origins = store.originsOfMany(ids);
+    const threads = ids
+      .map((threadId) => ({ threadId, origins: origins.get(threadId) ?? [] }))
       .filter((t) => t.origins.length);
     if (!threads.length) return { confirmed: [], events: 0 };
     const { ahead } = await ask({ threads });
@@ -99,7 +101,8 @@ export class Replication {
   /** Pull every Thread the store says holds an origin this Host is behind on (drops a lost push). */
   async pullLagged(fetch: PageFetcher = this.deps.fetch, excludeOrigin?: string): Promise<{ confirmed: string[]; events: number }> {
     const threads = [...new Set(this.deps.store.replicationLag().map(({ threadId }) => threadId))];
-    return this.pullThreads(threads.map((threadId) => ({ threadId, origins: this.deps.store.originsOf(threadId) })), fetch, excludeOrigin);
+    const origins = this.deps.store.originsOfMany(threads);
+    return this.pullThreads(threads.map((threadId) => ({ threadId, origins: origins.get(threadId) ?? [] })), fetch, excludeOrigin);
   }
 
   /**

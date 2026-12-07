@@ -2084,17 +2084,21 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const cached = [...(meta.replies ?? [])].sort((a, b) => b.at - a.at)[0];
     if (!cached) return undefined;
     try {
-      const events = meta.orderId ? this.store.readOrderEvents(meta.file, meta.orderId) : [];
-      // Ties use journal order. Delayed backfill may append an event with an older timestamp.
       const addresses = recordedAddresses(meta);
-      let latest: { reply: ThreadMeta["replies"][number]; eventId: string } | undefined;
-      for (const { at, event, eventId } of events) {
-        if (latest && at < latest.reply.at) continue;
-        const reply = orderReplyView(event);
-        if (!reply?.final) continue;
-        latest = { reply: { agentId: reply.agentId, address: addresses.get(reply.agentId), at, text: reply.text, source: reply.source }, eventId };
+      // Round 91 (#319 v8 A6): the indexed fact answers "the last final answer" with one seek
+      // (`final_answer = 1`, partial-indexed). Decoding the Order's whole history was 0.67 ms at 500
+      // events — paid for every digest row, every `full=1` channel page and every child close — for
+      // a question the events table already has a column for (0.03 ms here, 0.009 ms on the index).
+      const final = meta.orderId ? this.facts.finalReply(meta.file, meta.orderId) : undefined;
+      if (final) {
+        const reply = orderReplyView(final.event);
+        if (reply?.final) {
+          return {
+            reply: { agentId: reply.agentId, address: addresses.get(reply.agentId) ?? cached.address, at: final.at, text: reply.text, source: reply.source },
+            eventId: final.eventId,
+          };
+        }
       }
-      if (latest) return latest;
     } catch {
       // A replica without the journal falls back to the meta's copy.
     }
@@ -5315,7 +5319,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!this.rootSupports("ordered-replication-v1")) return this.flushBackfillLegacy();
     // The child's own dirty set (Threads it wrote while the Root was away) plus every Thread it
     // holds; the peer distinguishes "behind" from "already here" by comparing maxima.
-    const items = [...this.backfill.keys()].map((threadId) => ({ threadId, origins: this.store.originsOf(threadId) }));
+    // Round 91 (#319 v8 A5): one batch query, not one per dirty Thread.
+    const dirty = [...this.backfill.keys()];
+    const dirtyOrigins = this.store.originsOfMany(dirty);
+    const items = dirty.map((threadId) => ({ threadId, origins: dirtyOrigins.get(threadId) ?? [] }));
     const fetched = this.replication.deps.fetch;
     const first = await this.replication.pullThreads(items, fetched, this.host).catch((err: Error) => {
       this.log(`replication failed: ${err.message}`);
@@ -5358,8 +5365,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     for (const [host, threadIds] of byOrigin) {
       const peer = this.children.get(host);
       if (!peer || peer.isClosed || !(peer.meta.features ?? []).includes("ordered-replication-v1")) continue;
+      const origins = this.store.originsOfMany(threadIds);
       applied += (await this.replication
-        .pullThreads(threadIds.map((threadId) => ({ threadId, origins: this.store.originsOf(threadId) })), (args) => peer.request(Methods.threadEventsSince, args, 30_000), this.host)
+        .pullThreads(threadIds.map((threadId) => ({ threadId, origins: origins.get(threadId) ?? [] })), (args) => peer.request(Methods.threadEventsSince, args, 30_000), this.host)
         .catch((err) => {
           this.log(`pull from ${host} failed: ${(err as Error).message}`);
           return { confirmed: [], events: 0 };
@@ -7622,7 +7630,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const events = this.store.readOriginEventsSince(x.threadId, x.originHost, seq, limit + 1);
       return { events: events.slice(0, limit), done: events.length <= limit, origins: this.store.originsOf(x.threadId) };
     });
-    peer.on("thread/replication-dirty", () => [...this.backfill.keys()].map((threadId) => ({ threadId, origins: this.store.originsOf(threadId) })));
+    peer.on("thread/replication-dirty", () => {
+      const ids = [...this.backfill.keys()];
+      const origins = this.store.originsOfMany(ids);
+      return ids.map((threadId) => ({ threadId, origins: origins.get(threadId) ?? [] }));
+    });
     peer.on("agent/kick", (x: { agentId: string }) => this.agents.get(x.agentId)?.close());
   }
 

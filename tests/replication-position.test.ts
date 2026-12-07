@@ -167,3 +167,22 @@ describe("replication position", () => {
     expect(store.originsOf("t1")).toEqual([{ originHost: "h1", maxSeq: 1 }]);
   });
 });
+describe("batch origin lookup (#319 v8 A5)", () => {
+  it("answers many Threads in one call, identical to the per-Thread form", () => {
+    const store = scratch();
+    cleanups.push(() => store.close());
+    const file1 = store.threadFile("t1", 1_700_000_000_000);
+    const file2 = store.threadFile("t2", 1_700_000_000_000);
+    store.appendEvent(file1, created("t1", "o1", "h1"));
+    store.appendEvent(file2, created("t2", "o2", "h2"));
+    store.appendEvent(file2, replied(9, "t2", "o2", "h2"));
+    const ids = ["t1", "t2", "missing"];
+    const batch = store.originsOfMany(ids);
+    for (const id of ids) {
+      const single = id === "missing" ? [] : store.originsOf(id);
+      expect(batch.get(id) ?? []).toEqual(single);
+    }
+    // An empty input issues no statement and returns an empty map, not a malformed query.
+    expect(store.originsOfMany([]).size).toBe(0);
+  });
+});
