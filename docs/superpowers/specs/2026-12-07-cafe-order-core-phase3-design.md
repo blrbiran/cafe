@@ -1,6 +1,6 @@
 # Phase 3 设计：OrderCore —— 一份状态转移，实时与重放共用
 
-日期：2026-12-07。状态：设计稿 rev.2（rev.1 经独立评审，4 CRITICAL 已修，见 §11）。
+日期：2026-12-07。状态：设计稿 rev.3（rev.1 经独立评审 4 CRITICAL；rev.2 经第二轮机审，8 条已修，见 §11）。
 父设计：[v5 总纲](2026-12-07-cafe-architecture-master-plan-v5-design.md) §4.1。
 上一轮：[Round 86 执行记录](../../plans/2026-12-07-round-86-execution.md)。
 
@@ -101,35 +101,44 @@ export interface OrderContext {
 
 ## 3. 输入
 
-```ts
 export type OrderInput =
   | { kind: "event"; env: ThreadEnvelope }
   | { kind: "timer"; timer: "ack" | "heartbeat" | "deadline" | "grace"; agentId?: string }
   | { kind: "command"; command: "dispatch-start" | "dispatch-verified" | "cancel"; agentId?: string; by?: string }
   | { kind: "command"; command: "fail-target"; agentId: string; reason: string; emit: boolean }
+  | { kind: "command"; command: "ensure-target"; agentId: string }
   | { kind: "resume" };
 ```
 
 `dispatch-start`：shell 在 `dispatch()` 开头送入（今天 `t.targets.set(agentId,"pending")`，`4832`）。
-`dispatch-verified`：assignment 已持久可用、即将投递时送入（今天 `armAck` 的两个调用点，`4845`、`4914`）。
+`dispatch-verified`：assignment 已持久可用、开始等 ack 时送入（今天 `armAck` 的 dispatch 后调用点）。产出 `arm-ack`。
 `fail-target`：今天 7 处同步 `targetFailed` 调用全部改为这个输入（`1412` 断线、`4838`/`4843`/`4850`/`4857`/`4887`/`4891` dispatch 失败）。
-`cancel`：`cancel()` 的终态（`5728` 之后）。`emit: false` 用于"事件已经记录、只需状态"的路径（`5567`）。
+`ensure-target`：`agentEvent` 给不在 targets 里的 agent 置 pending（`1811`）。
+`cancel`：`cancel()` 与级联取消的终态（`5728`、`5798`）。`emit: false` 用于"事件已经记录、只需状态"的路径（`5567`）。
 
-**`resume`** 只在重放时送一次，规则与今天 `recover()` 完全一致（评审 IMPORTANT #6）：若任一 target 仍为 `acked`，`lastProgressAt = ctx.now`；否则保留日志推出的值。不是无条件注入。
+**实时创建不走事件输入（rev.3，闭合 N2）。** 创建路径用 `initialOrderState(order, { decision, targets, deadlineAt, hardDeadlineAt })` 建初值，然后 `order.routed` 事件把 decision/targets/deadline 写进 state；路由已过期时送入 `timer:deadline`。这与今天 `createOrderInner` 的两次直接写入等价，但只保留一条状态来源。
+
+**`resume`** 只在重放时送一次，规则与今天 `recover()` 完全一致（评审 IMPORTANT #6）：若任一 target 仍为 `acked`，`lastProgressAt = ctx.now`；否则保留日志推出的值。不是无条件注入。注意实时 `track()` 不把 final reply 计为 progress（`6909-6910` 的重放会），rev.3 取实时语义，`resume` 也不因 reply 延长窗口。
 
 ## 4. 效果
 
 ```ts
 export type OrderEffect =
-  | { kind: "emit"; event: ThreadEventBody }   // order.failed / order.declined(skipped) / order.closed
+  | { kind: "emit"; event: ThreadEventBody }   // order.failed / order.declined(skipped)
+  | { kind: "close"; status: "done" | "failed" | "cancelled" }  // 唯一终态出口，见下
   | { kind: "dispatch"; agentId: string }      // 单播回退下一候选
-  | { kind: "probe"; agentId: string }         // #276 no-ack 前探测
-  | { kind: "clear"; agentId?: string };       // 目标终态清计时器；无 agentId 清该 Order 全部
+  | { kind: "probe"; agentId: string }         // #276 no-ack 前探测（busy 只抑制探测）
+  | { kind: "arm-ack"; agentId: string }       // assignment 已验证、开始等 ack
+  | { kind: "arm-heartbeat"; agentId: string } // ack/heartbeat 后续租
+  | { kind: "retry-ack"; agentId: string }     // clarification 的 ack 超时：重派而非失败
+  | { kind: "clear"; agentId?: string };       // 目标终态清计时器；无 agentId 清全部
 ```
 
-- **reducer 计算 `deadlineAt`/`graceAt`；shell 的 `armDeadline`/`armGrace` 只读 state 设超时。** `armAck`/`armHeartbeat` 仍由 shell 在既有位置调用（arming 时点与 commit/pull 顺序绑定，见 §5.1），回调把 `timer` 输入送回 reducer。
-- **grace 不在重放中重装**（评审 IMPORTANT #7）。`finalizeReplay` 不产出 `arm-grace`；`recover()` 今天也不重装。
-- 终态清理（清全部计时器、60 s 后删 `tracking`、`linkedOpen`、`noteChildClosed`）留在 shell 的 `close` 执行器里，因为它们是 I/O 与跨 Thread 事实，不是 Order 状态转移。
+- **`close` 是唯一终态出口（rev.3，闭合机审 N1）。** reducer 把 `state.status` 置为终态并产出 `close`；shell 的 `closeOrder(t, status)` 负责 `finishTracking`（清计时器、60 s 后删 `tracking`）、emit `order.closed`、`linkedOpen` 与 `noteChildClosed`。重放时 fold 丢弃 `close` 与 `emit`，`finalizeReplay` 只在日志缺 close 时补发一次 `close`。这样"结算发生在 reducer 里"与"终态清理只在 shell 里"不再矛盾：状态归 reducer，副作用归 shell。
+- **deadline/grace 不进 effects（rev.3，闭合 N6）。** reducer 只算 `state.deadlineAt`/`state.graceAt`；shell 每次 `orderInput` 返回后调 `syncOrderTimers(t)`：与已装计时器的时刻不同才重装/清除。`armAck`/`armHeartbeat` 由 reducer 的显式效果触发，触发点因此从 shell 挪进转移（ack 后、dispatch 验证后、非 final reply 后）。
+- **clarification 的 ack 超时是 `retry-ack`（rev.3，闭合 N5）。** 今天 `armAck` 对 clarification 目标从不失败，只重派/重装；把它建模成 `probe`+失败会回归 #208 的重试。
+- **grace 不在重放中重装**（评审 IMPORTANT #7）。`finalizeReplay` 不产出 arm；`recover()` 今天也不重装。
+- 终态清理与跨 Thread 事实留在 shell，因为它们是 I/O，不是 Order 状态转移。
 
 ## 5. 接线
 
@@ -173,9 +182,9 @@ this.armFromState(t);                        // 按最终 state 重装 ack/heart
 
 `finalizeReplay` 的三个终态（rev.1 只写了两个，评审 CRITICAL #1）：
 
-1. `order.needsHuman` → `status = "done"` + `emit(order.closed{done})`。**不能交给 `settledStatus`**：clarification 的 `targets` 为空、`replied` 为 false，会算出 `failed`。
-2. 有 `order.created`/`order.replaced`、没有 `order.routed`、且非 needsHuman → `emit(order.failed{"daemon restarted before routing finished"})` + close failed（`6878-6882`）。
-3. 其余：`settledStatus(kind, targets, replied)` 有值且 `status === "open"` → close 该状态。`order.closed` 已存在时 `emitEvent` 幂等跳过（`6344-6346`），执行器仍做终态清理。
+1. `order.needsHuman` → `status = "done"` + `close(done)`。**不能交给 `settledStatus`**：clarification 的 `targets` 为空、`replied` 为 false，会算出 `failed`。
+2. 没有 decision（日志里既无 `order.routed`，也没有 replacement 自带的 `created.decision`，也没有 clarification 路由）且非 needsHuman → `emit(order.failed{"daemon restarted before routing finished"})` + `close(failed)`。**不能按"有没有 routed 事件"判断**（rev.3，闭合 N4）：replacement 没有 routed 事件，`recover()` 从 `created.decision` 合成（`6867-6871`）。
+3. 其余：`settledStatus(kind, targets, replied)` 有值且 `status === "open"` → `close` 该状态。shell 在 `closeOrder` 前查 `facts.close(file, orderId)`：日志已有 close 就只做终态清理，不再追加（`order.closed` 本身对已 close 幂等，`6344-6346`）。
 
 **replacement 恢复（评审 CRITICAL #2）不是 reducer 的事**：今天 `recover()` 在 pending 且 `created.type === "order.replaced"` 且 `assignments.has(id)` 且 `!wasDelivered(...)` 时调 `resumeReplacementDispatch`（`6897-6900`），它是个带重试的计时器。这段保留在 shell 的 `armFromState` 里：`armFromState(t)` 对 pending 目标先做 replacement 判断，再做普通 `armAck`。rstate 需要 `initialOrderState` 记住 `createdType`，或在 `Tracking` 上保留一个 `replacement: boolean`。选后者：它本来就在 `Tracking` 里（`created.type` 可推），不动 reducer 形状。
 

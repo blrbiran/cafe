@@ -1,0 +1,374 @@
+import { orderReplyView, type Order, type RoutingDecision, type ThreadEnvelope, type ThreadEventBody } from "@cafe/protocol";
+import { hasPendingTarget, isPendingTarget, settledStatus } from "./settlement.ts";
+
+/**
+ * Phase 3 (#319): the one delivery state machine. Before this file the same transition existed in
+ * `Daemon.track()` (live), in `Daemon.recover()`'s inline replay loop, and again in the timer
+ * callbacks (`targetFailed`/`finishGrace`/`finishOnDeadline`). They had already drifted (see
+ * docs/superpowers/specs/2026-12-07-cafe-order-core-phase3-design.md §0).
+ *
+ * This module is pure: no Store, no Peer, no clock of its own, no timers. Time is an input
+ * (`ctx.now`, `env.at`); every side effect is returned as a declarative `OrderEffect` the shell
+ * executes. The architecture boundary test allows only `@cafe/protocol` and `./*.ts` imports here.
+ */
+export type TargetPhase = "pending" | "acked" | "done" | "failed";
+
+export interface OrderState {
+  order: Order;
+  decision?: RoutingDecision;
+  targets: Map<string, TargetPhase>;
+  candidates: string[];
+  replied: boolean;
+  status: "open" | "done" | "failed" | "cancelled";
+  lastProgressAt?: number;
+  hardDeadlineAt?: number;
+  deadlineAt?: number;
+  graceAt?: number;
+}
+
+export interface OrderTiming {
+  ackTimeoutMs: number;
+  heartbeatIntervalMs: number;
+  /** Module constant HEARTBEAT_MISSES, not a config knob. */
+  heartbeatMisses: number;
+  unicastDeadlineMs: number;
+  deadlineIdleMs?: number;
+  broadcastDeadlineMs: number;
+  deadlineHardMs?: number;
+  graceMs: number;
+}
+
+export interface OrderContext {
+  now: number;
+  /** True only on the Host that owns the Order; a replica never drives this machine. */
+  ownOrder: boolean;
+  /** The current durable assignment ID for one target, if any. */
+  assignmentIdOf(agentId: string): string | undefined;
+  timing: OrderTiming;
+}
+
+export type OrderInput =
+  | { kind: "event"; env: ThreadEnvelope }
+  | { kind: "timer"; timer: "ack" | "heartbeat" | "deadline" | "grace"; agentId?: string }
+  | { kind: "command"; command: "dispatch-start" | "dispatch-verified" | "cancel"; agentId?: string; by?: string }
+  | { kind: "command"; command: "fail-target"; agentId: string; reason: string; emit: boolean }
+  | { kind: "command"; command: "ensure-target"; agentId: string }
+  | { kind: "resume" };
+
+export type OrderEffect =
+  | { kind: "emit"; event: ThreadEventBody }
+  | { kind: "close"; status: "done" | "failed" | "cancelled" }
+  | { kind: "dispatch"; agentId: string }
+  | { kind: "probe"; agentId: string }
+  | { kind: "arm-ack"; agentId: string }
+  | { kind: "arm-heartbeat"; agentId: string }
+  | { kind: "retry-ack"; agentId: string }
+  | { kind: "clear"; agentId?: string };
+
+export interface OrderInit {
+  decision?: RoutingDecision;
+  targets?: Iterable<string>;
+  deadlineAt?: number;
+  hardDeadlineAt?: number;
+}
+
+export function initialOrderState(order: Order, init: OrderInit = {}): OrderState {
+  const state: OrderState = {
+    order,
+    ...(init.decision ? { decision: init.decision } : {}),
+    targets: new Map([...(init.targets ?? [])].map((id): [string, TargetPhase] => [id, "pending"])),
+    // The unicast fallback queue is the router's candidate list; live seeding did this separately.
+    candidates: [...(init.decision?.candidates ?? [])],
+    replied: false,
+    status: "open",
+    ...(init.deadlineAt !== undefined ? { deadlineAt: init.deadlineAt } : {}),
+    ...(init.hardDeadlineAt !== undefined ? { hardDeadlineAt: init.hardDeadlineAt } : {}),
+  };
+  return state;
+}
+
+/** `armDeadline`'s arithmetic, moved here so live and replay cannot disagree. */
+function deadlineFor(state: OrderState, timing: OrderTiming): number | undefined {
+  if (state.status !== "open") return undefined;
+  const { order } = state;
+  if (order.kind === "notice") return order.createdAt + (order.deadlineMs ?? timing.broadcastDeadlineMs);
+  const unicast = state.decision?.mode === "unicast";
+  const idleMs = unicast ? (timing.deadlineIdleMs ?? timing.unicastDeadlineMs) : timing.broadcastDeadlineMs;
+  const at = order.deadlineMs !== undefined
+    ? order.createdAt + order.deadlineMs
+    : unicast
+      ? (state.lastProgressAt ?? order.createdAt) + idleMs
+      : order.createdAt + idleMs;
+  const hard = state.hardDeadlineAt ?? order.createdAt + (timing.deadlineHardMs ?? Number.POSITIVE_INFINITY);
+  return Math.min(at, hard);
+}
+
+function withDeadline(state: OrderState, timing: OrderTiming): OrderState {
+  const hardDeadlineAt = state.hardDeadlineAt ?? (state.status === "open" ? state.order.createdAt + (timing.deadlineHardMs ?? Number.POSITIVE_INFINITY) : undefined);
+  const next = hardDeadlineAt === state.hardDeadlineAt ? state : { ...state, hardDeadlineAt };
+  const deadlineAt = deadlineFor(next, timing);
+  return deadlineAt === next.deadlineAt ? next : { ...next, deadlineAt };
+}
+
+/** `settledStatus` + close, as one transition. */
+function settle(state: OrderState, effects: OrderEffect[]): OrderState {
+  if (state.status !== "open") return state;
+  const outcome = settledStatus(state.order.kind, state.targets, state.replied);
+  if (!outcome) return state;
+  effects.push({ kind: "close", status: outcome });
+  return { ...state, status: outcome };
+}
+
+/** `targetFailed`, including its unicast fallback and settle step. */
+function failTarget(state: OrderState, agentId: string, reason: string, emit: boolean): { state: OrderState; effects: OrderEffect[] } {
+  const effects: OrderEffect[] = [];
+  if (state.status !== "open") return { state, effects };
+  const phase = state.targets.get(agentId);
+  if (phase === "done" || phase === "failed") return { state, effects };
+  effects.push({ kind: "clear", agentId });
+  const targets = new Map(state.targets);
+  targets.set(agentId, "failed");
+  let next: OrderState = { ...state, targets };
+  if (emit) effects.push({ kind: "emit", event: { type: "order.failed", agentId, reason } });
+  if (next.decision?.mode === "unicast") {
+    const candidate = next.candidates.shift();
+    if (candidate) {
+      effects.push({ kind: "dispatch", agentId: candidate });
+      return { state: next, effects };
+    }
+  }
+  next = settle(next, effects);
+  return { state: next, effects };
+}
+
+function onEvent(state: OrderState, env: ThreadEnvelope, ctx: OrderContext): { state: OrderState; effects: OrderEffect[] } {
+  const effects: OrderEffect[] = [];
+  if (state.status !== "open") return { state, effects };
+  const ev = env.event;
+  // Today's live guard: a clarification answer Thread only accepts acks/replies from the exact
+  // recipient Host; a normalized final from the dispatching owner is also valid.
+  const recipient = state.order.clarificationRecipient;
+  if (recipient && "agentId" in ev) {
+    const ownerDecision = ev.type === "order.final-accepted" || ev.type === "order.failed" || ev.type === "order.dispatch-failed";
+    if (ev.agentId !== recipient.id || (env.host !== recipient.host && !(ownerDecision && env.host === state.order.from.host))) {
+      return { state, effects };
+    }
+  }
+  switch (ev.type) {
+    case "order.acked": {
+      if (state.targets.get(ev.agentId) !== "pending") break;
+      const targets = new Map(state.targets);
+      targets.set(ev.agentId, "acked");
+      effects.push({ kind: "arm-heartbeat", agentId: ev.agentId });
+      return { state: withDeadline({ ...state, targets, lastProgressAt: env.at }, ctx.timing), effects };
+    }
+    case "order.heartbeat": {
+      if (state.targets.get(ev.agentId) === "acked") effects.push({ kind: "arm-heartbeat", agentId: ev.agentId });
+      return { state: withDeadline({ ...state, lastProgressAt: env.at }, ctx.timing), effects };
+    }
+    case "order.replied":
+    case "order.overridden":
+    case "order.final-accepted": {
+      const reply = orderReplyView(ev);
+      if (!reply) break;
+      if (!reply.final) {
+        if (ev.type === "order.replied") effects.push({ kind: "arm-heartbeat", agentId: reply.agentId });
+        break;
+      }
+      effects.push({ kind: "clear", agentId: reply.agentId });
+      const targets = new Map(state.targets);
+      targets.set(reply.agentId, "done");
+      let next: OrderState = { ...state, targets, replied: true };
+      // In a fan-out one good answer is enough: give the others a short grace window instead of
+      // holding the Thread to the deadline. `collect: all` deliberately has no grace.
+      if (next.decision?.mode !== "unicast" && next.graceAt === undefined && hasPendingTarget(next.targets.values()) && next.order.collect !== "all") {
+        next = { ...next, graceAt: env.at + ctx.timing.graceMs };
+      }
+      next = settle(next, effects);
+      return { state: next, effects };
+    }
+    case "order.declined": {
+      const phase = state.targets.get(ev.agentId);
+      if (phase !== "pending" && phase !== "acked") break;
+      effects.push({ kind: "clear", agentId: ev.agentId });
+      const targets = new Map(state.targets);
+      targets.set(ev.agentId, "done");
+      let next: OrderState = { ...state, targets };
+      if (next.decision?.mode === "unicast" && !next.replied) {
+        const candidate = next.candidates.shift();
+        if (candidate) {
+          effects.push({ kind: "dispatch", agentId: candidate });
+          return { state: next, effects };
+        }
+      }
+      next = settle(next, effects);
+      return { state: next, effects };
+    }
+    case "order.dispatch-failed": {
+      if (state.targets.get(ev.agentId) !== "pending") break;
+      if (ctx.assignmentIdOf(ev.agentId) !== ev.assignmentId) break;
+      return failTarget(state, ev.agentId, ev.reason, true);
+    }
+    case "order.failed": {
+      if (!ev.agentId) break;
+      // The `order.failed` event is the record; the transition must not append a duplicate.
+      return failTarget(state, ev.agentId, ev.reason, false);
+    }
+    default:
+      break;
+  }
+  return { state, effects };
+}
+
+function onTimer(state: OrderState, timer: "ack" | "heartbeat" | "deadline" | "grace", agentId: string | undefined, ctx: OrderContext): { state: OrderState; effects: OrderEffect[] } {
+  const effects: OrderEffect[] = [];
+  if (state.status !== "open") return { state, effects };
+  switch (timer) {
+    case "ack": {
+      if (!agentId) return { state, effects };
+      // Clarification answers retry delivery instead of failing: there is a person at the other end
+      // and #208 keeps the roster identity across a restart.
+      if (state.order.clarificationRecipient) return { state, effects: [{ kind: "retry-ack", agentId }] };
+      effects.push({ kind: "probe", agentId });
+      const failed = failTarget(state, agentId, "no ack", true);
+      return { state: failed.state, effects: [...effects, ...failed.effects] };
+    }
+    case "heartbeat": {
+      if (!agentId) return { state, effects };
+      return failTarget(state, agentId, "lost (missed heartbeats)", true);
+    }
+    case "deadline": {
+      if (state.order.kind === "notice") {
+        effects.push({ kind: "close", status: "done" });
+        return { state: { ...state, status: "done" }, effects };
+      }
+      const all = state.order.collect === "all";
+      // #181: say which bound fired — no progress (`deadline_idle`) or past the hard cap.
+      const reason = state.hardDeadlineAt !== undefined && ctx.now >= state.hardDeadlineAt
+        ? "deadline_hard"
+        : state.order.deadlineMs !== undefined
+          ? "deadline"
+          : "deadline_idle";
+      const targets = new Map(state.targets);
+      for (const [id, phase] of targets) {
+        if (!isPendingTarget(phase)) continue;
+        effects.push({ kind: "clear", agentId: id });
+        targets.set(id, all ? "done" : "failed");
+        effects.push(all
+          ? { kind: "emit", event: { type: "order.declined", agentId: id, reason, unavailable: true, skipped: true } }
+          : { kind: "emit", event: { type: "order.failed", agentId: id, reason, unavailable: true } });
+      }
+      let next: OrderState = { ...state, targets };
+      next = settle(next, effects);
+      return { state: next, effects };
+    }
+    case "grace": {
+      const targets = new Map(state.targets);
+      for (const [id, phase] of targets) {
+        if (!isPendingTarget(phase)) continue;
+        effects.push({ kind: "clear", agentId: id });
+        targets.set(id, "done");
+        // Reuses the decline event so the skip is auditable, but marks it `skipped`: the Thread
+        // closed first, so this is neither a refusal on the topic nor a decline in the books (#101).
+        effects.push({ kind: "emit", event: { type: "order.declined", agentId: id, reason: "skipped: another Barista answered first", unavailable: true, skipped: true } });
+      }
+      let next: OrderState = { ...state, graceAt: undefined, targets };
+      next = settle(next, effects);
+      return { state: next, effects };
+    }
+  }
+}
+
+function onCommand(state: OrderState, input: Extract<OrderInput, { kind: "command" }>, ctx: OrderContext): { state: OrderState; effects: OrderEffect[] } {
+  const effects: OrderEffect[] = [];
+  if (state.status !== "open" && input.command !== "cancel") return { state, effects };
+  switch (input.command) {
+    case "dispatch-start": {
+      if (!input.agentId) return { state, effects };
+      const targets = new Map(state.targets);
+      if (!targets.has(input.agentId)) targets.set(input.agentId, "pending");
+      const next = { ...state, targets };
+      // A dispatch that begins after the deadline is the deadline, not a delivery (live: `dispatch`
+      // calls `finishOnDeadline` synchronously).
+      if (next.deadlineAt !== undefined && ctx.now >= next.deadlineAt) {
+        return onTimer(next, "deadline", undefined, ctx);
+      }
+      return { state: next, effects };
+    }
+    case "dispatch-verified": {
+      if (!input.agentId) return { state, effects };
+      effects.push({ kind: "arm-ack", agentId: input.agentId });
+      return { state, effects };
+    }
+    case "fail-target":
+      return failTarget(state, input.agentId, input.reason, input.emit);
+    case "ensure-target": {
+      const targets = new Map(state.targets);
+      if (!targets.has(input.agentId)) targets.set(input.agentId, "pending");
+      return { state: { ...state, targets }, effects };
+    }
+    case "cancel": {
+      if (state.status !== "open") return { state, effects };
+      effects.push({ kind: "clear" });
+      effects.push({ kind: "close", status: "cancelled" });
+      return { state: { ...state, status: "cancelled" }, effects };
+    }
+  }
+}
+
+export function reduceOrder(state: OrderState, input: OrderInput, ctx: OrderContext): { state: OrderState; effects: OrderEffect[] } {
+  if (!ctx.ownOrder) return { state, effects: [] };
+  switch (input.kind) {
+    case "event":
+      return onEvent(state, input.env, ctx);
+    case "timer":
+      return onTimer(state, input.timer, input.agentId, ctx);
+    case "command":
+      return onCommand(state, input, ctx);
+    case "resume": {
+      const effects: OrderEffect[] = [];
+      if (state.status !== "open") return { state, effects };
+      // Today's recovery rule: a restart counts as progress only while a target is still acked
+      // (`daemon.ts:6912`). Heartbeats are not persisted, so the journal's last ack may already be
+      // outside the idle window even though the Barista is alive.
+      if ([...state.targets.values()].some((phase) => phase === "acked")) {
+        return { state: withDeadline({ ...state, lastProgressAt: ctx.now }, ctx.timing), effects };
+      }
+      return { state: withDeadline(state, ctx.timing), effects };
+    }
+  }
+}
+
+/**
+ * The terminal state a journal replay must mint if its own events never recorded it. Only the
+ * events the journal cannot contain are produced here; a close whose event is already in the
+ * journal is suppressed by the shell (`facts.close`).
+ */
+export function finalizeReplay(state: OrderState, ctx: OrderContext): { state: OrderState; effects: OrderEffect[] } {
+  const effects: OrderEffect[] = [];
+  if (state.status !== "open") return { state, effects };
+  if (state.order.needsHuman) {
+    effects.push({ kind: "close", status: "done" });
+    return { state: { ...state, status: "done" }, effects };
+  }
+  // A replacement carries its route in `created.decision`; only an Order with no route at all was
+  // interrupted before routing finished (`recover()` 6878-6882).
+  if (!state.decision) {
+    effects.push({ kind: "emit", event: { type: "order.failed", reason: "daemon restarted before routing finished" } });
+    effects.push({ kind: "close", status: "failed" });
+    return { state: { ...state, status: "failed" }, effects };
+  }
+  const settled = settle(state, effects);
+  return { state: settled, effects };
+}
+
+/** Targets that should have a live lease armed after a replay. Grace is deliberately excluded. */
+export function armFromState(state: OrderState): { ack: string[]; heartbeat: string[] } {
+  const ack: string[] = [];
+  const heartbeat: string[] = [];
+  for (const [agentId, phase] of state.targets) {
+    if (phase === "pending") ack.push(agentId);
+    else if (phase === "acked") heartbeat.push(agentId);
+  }
+  return { ack, heartbeat };
+}

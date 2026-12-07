@@ -35,7 +35,7 @@ const nextEvent = (seed: Seed, threadId: string, orderId: string, event: Record<
   ({ eventId: `${threadId}-e${++seed.seq}`, threadId, orderId, host, at: at + seed.seq, event, ...extra } as unknown as ThreadEnvelope);
 
 const order = (threadId: string, orderId: string, turn = 1, extra: Record<string, unknown> = {}) => ({
-  orderId, threadId, kind: "order", from, body: `body-${orderId}`, createdAt: at, turn, chain: [], depth: 0, history: [], ...extra,
+  orderId, threadId, kind: "order" as const, from, body: `body-${orderId}`, createdAt: at, turn, chain: [], depth: 0, history: [], ...extra,
 });
 const routed = (targets: string[], mode = "unicast", extra: Record<string, unknown> = {}) =>
   ({ type: "order.routed", decision: { targets, mode, reason: "test route", router: "rules", candidates: [], ...extra } });
@@ -54,14 +54,14 @@ export interface RecoveryScenario {
 
 function metaFor(s: RecoveryScenario, file: string): ThreadMeta {
   const created = s.events.find((e) => e.event.type === "order.created" || e.event.type === "order.replaced")!;
-  const body = created.event.type === "order.created" ? created.event.order : created.event.type === "order.replaced" ? created.event.order : order(s.meta.threadId, s.meta.orderId);
-  return {
+  const body = created.event.type === "order.created" || created.event.type === "order.replaced" ? created.event.order : order(s.meta.threadId, s.meta.orderId);
+  const base: ThreadMeta = {
     threadId: s.meta.threadId,
-    orderId: s.meta.orderId ?? body.orderId,
+    orderId: s.meta.orderId,
     kind: body.kind,
     from: body.from,
     targets: [],
-    status: (s.meta.status ?? "working") as ThreadMeta["status"],
+    status: s.meta.status ?? "working",
     summary: s.meta.threadId,
     summaryTurn: 1,
     createdAt: at,
@@ -69,8 +69,10 @@ function metaFor(s: RecoveryScenario, file: string): ThreadMeta {
     turns: 1,
     replies: [],
     declines: [],
-    ...s.meta,
   };
+  // The scenario may override the row on purpose (a stale orderId after a committed replacement);
+  // identity and file stay fixed.
+  return Object.assign(base, s.meta, { threadId: s.meta.threadId, orderId: s.meta.orderId, file });
 }
 
 export function scenarios(): RecoveryScenario[] {

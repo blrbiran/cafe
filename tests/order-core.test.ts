@@ -1,0 +1,238 @@
+import { describe, expect, it } from "vitest";
+import type { Order, ThreadEnvelope, ThreadEventBody } from "@cafe/protocol";
+import {
+  armFromState,
+  finalizeReplay,
+  initialOrderState,
+  reduceOrder,
+  type OrderContext,
+  type OrderState,
+  type OrderTiming,
+} from "../packages/daemon/src/domain/order-core.ts";
+
+const at = 1_700_000_000_000;
+const from = { id: "cli:owner", address: "cli@h1", host: "h1" };
+const recipient = { id: "a", address: "a@h1", host: "h1" };
+
+const timing: OrderTiming = {
+  ackTimeoutMs: 30_000,
+  heartbeatIntervalMs: 5_000,
+  heartbeatMisses: 3,
+  unicastDeadlineMs: 2 * 60 * 60_000,
+  broadcastDeadlineMs: 120_000,
+  deadlineHardMs: 6 * 60 * 60_000,
+  graceMs: 2_000,
+};
+
+function order(extra: Partial<Order> = {}): Order {
+  return { orderId: "o1", threadId: "t1", kind: "order", from, body: "q", createdAt: at, turn: 1, chain: [], depth: 0, history: [], ...extra } as Order;
+}
+
+let seq = 0;
+function env(event: ThreadEventBody, extra: Partial<ThreadEnvelope> = {}): ThreadEnvelope {
+  return { eventId: `e${++seq}`, threadId: "t1", orderId: "o1", host: "h1", at: at + seq, event, ...extra } as ThreadEnvelope;
+}
+
+function context(overrides: Partial<OrderContext> = {}): OrderContext {
+  const assignments = overrides.assignmentIdOf;
+  return { now: at, ownOrder: true, assignmentIdOf: assignments ?? (() => undefined), timing, ...overrides };
+}
+
+function open(extra: Partial<Order> = {}, init: Parameters<typeof initialOrderState>[1] = {}): OrderState {
+  return initialOrderState(order(extra), {
+    decision: { targets: ["a"], mode: "unicast", reason: "route", router: "rules", candidates: [] },
+    targets: ["a"],
+    ...init,
+  });
+}
+const apply = (state: OrderState, input: Parameters<typeof reduceOrder>[1], ctx = context()) => reduceOrder(state, input, ctx);
+
+describe("OrderCore live transitions (§5.3)", () => {
+  it("moves acked only from pending and arms a heartbeat lease", () => {
+    const { state, effects } = apply(open(), { kind: "event", env: env({ type: "order.acked", agentId: "a" }) });
+    expect(state.targets.get("a")).toBe("acked");
+    expect(state.lastProgressAt).toBe(at + 1);
+    expect(effects).toContainEqual({ kind: "arm-heartbeat", agentId: "a" });
+    // A second ack is a no-op.
+    const again = apply(state, { kind: "event", env: env({ type: "order.acked", agentId: "a" }) });
+    expect(again.effects).toEqual([]);
+    expect(again.state.targets.get("a")).toBe("acked");
+  });
+
+  it("treats a heartbeat as progress only from acked and re-arms the lease", () => {
+    const pending = apply(open(), { kind: "event", env: env({ type: "order.heartbeat", agentId: "a" }) });
+    expect(pending.effects).toEqual([]);
+    const acked = apply(open(), { kind: "event", env: env({ type: "order.acked", agentId: "a" }) }).state;
+    const beatEnv = env({ type: "order.heartbeat", agentId: "a" });
+    const beat = apply(acked, { kind: "event", env: beatEnv });
+    expect(beat.effects).toContainEqual({ kind: "arm-heartbeat", agentId: "a" });
+    expect(beat.state.lastProgressAt).toBe(beatEnv.at);
+  });
+
+  it("closes done on a final reply, marks the target done, and arms grace for a fan-out", () => {
+    const state = open({}, { decision: { targets: ["a", "b"], mode: "multicast", reason: "fan", router: "rules", candidates: [] }, targets: ["a", "b"] });
+    const replyEnv = env({ type: "order.replied", agentId: "a", text: "done", final: true });
+    const { state: next, effects } = apply(state, { kind: "event", env: replyEnv });
+    expect(next.targets.get("a")).toBe("done");
+    expect(next.replied).toBe(true);
+    expect(next.graceAt).toBe(replyEnv.at + timing.graceMs);
+    expect(next.status).toBe("open");
+    expect(effects).toContainEqual({ kind: "clear", agentId: "a" });
+  });
+
+  it("does not arm grace for collect: all, and closes only when every target settled", () => {
+    const state = open({ collect: "all" }, { decision: { targets: ["a", "b"], mode: "multicast", reason: "fan", router: "rules", candidates: [] }, targets: ["a", "b"] });
+    const { state: next } = apply(state, { kind: "event", env: env({ type: "order.replied", agentId: "a", text: "done", final: true }) });
+    expect(next.graceAt).toBeUndefined();
+    expect(next.status).toBe("open");
+    const { state: closed, effects } = apply(next, { kind: "event", env: env({ type: "order.declined", agentId: "b", reason: "x", skipped: true }) });
+    expect(closed.targets.get("b")).toBe("done");
+    expect(closed.status).toBe("done");
+    expect(effects).toContainEqual({ kind: "close", status: "done" });
+  });
+
+  it("re-arms the heartbeat lease for a non-final reply", () => {
+    const state = apply(open(), { kind: "event", env: env({ type: "order.acked", agentId: "a" }) }).state;
+    const { effects } = apply(state, { kind: "event", env: env({ type: "order.replied", agentId: "a", text: "working", final: false }) });
+    expect(effects).toContainEqual({ kind: "arm-heartbeat", agentId: "a" });
+  });
+
+  it("ignores a decline from an agent that is not a target", () => {
+    const { state, effects } = apply(open(), { kind: "event", env: env({ type: "order.declined", agentId: "z", reason: "not mine" }) });
+    expect(state.targets.has("z")).toBe(false);
+    expect(effects).toEqual([]);
+  });
+
+  it("falls back to the next candidate when a unicast target declines", () => {
+    const state = open({}, { decision: { targets: ["a"], mode: "unicast", reason: "r", router: "rules", candidates: ["b"] }, targets: ["a"] });
+    const { state: next, effects } = apply(state, { kind: "event", env: env({ type: "order.declined", agentId: "a", reason: "not mine" }) });
+    expect(effects).toContainEqual({ kind: "dispatch", agentId: "b" });
+    expect(next.candidates).toEqual([]);
+    expect(next.status).toBe("open");
+  });
+
+  it("fails a target only for its current assignment", () => {
+    const ctx = context({ assignmentIdOf: () => "as-1" });
+    const stale = apply(open(), { kind: "event", env: env({ type: "order.dispatch-failed", agentId: "a", assignmentId: "as-0", reason: "gone" }) }, ctx);
+    expect(stale.state.targets.get("a")).toBe("pending");
+    const current = apply(open(), { kind: "event", env: env({ type: "order.dispatch-failed", agentId: "a", assignmentId: "as-1", reason: "gone" }) }, ctx);
+    expect(current.state.targets.get("a")).toBe("failed");
+  });
+
+  it("records a failed target from an order.failed event without appending a duplicate", () => {
+    const { state, effects } = apply(open(), { kind: "event", env: env({ type: "order.failed", agentId: "a", reason: "boom" }) });
+    expect(state.targets.get("a")).toBe("failed");
+    expect(effects.some((e) => e.kind === "emit")).toBe(false);
+    expect(state.status).toBe("failed");
+  });
+
+  it("closes a notice done on its deadline regardless of acked progress", () => {
+    const state = open({ kind: "notice" });
+    const { state: next, effects } = apply(state, { kind: "timer", timer: "deadline" }, context({ now: at + timing.broadcastDeadlineMs }));
+    expect(next.status).toBe("done");
+    expect(effects).toContainEqual({ kind: "close", status: "done" });
+  });
+
+  it("records collect:all deadline silences as skipped declines, not failures", () => {
+    const state = open({ collect: "all" }, { decision: { targets: ["a", "b"], mode: "multicast", reason: "fan", router: "rules", candidates: [] }, targets: ["a", "b"] });
+    const { state: next, effects } = apply(state, { kind: "timer", timer: "deadline" });
+    expect(next.targets.get("a")).toBe("done");
+    expect(effects).toContainEqual({ kind: "emit", event: { type: "order.declined", agentId: "a", reason: "deadline_idle", unavailable: true, skipped: true } });
+    // Nobody ever answered: a skip is not an answer, so the Order itself closes failed (live: settledStatus).
+    expect(next.status).toBe("failed");
+  });
+
+  it("marks silent targets skipped when grace expires without booking a decline", () => {
+    const state = { ...open({}, { decision: { targets: ["a", "b"], mode: "multicast", reason: "fan", router: "rules", candidates: [] }, targets: ["a", "b"] }), graceAt: at };
+    const { state: next, effects } = apply(state, { kind: "timer", timer: "grace" });
+    expect(next.targets.get("b")).toBe("done");
+    expect(next.graceAt).toBeUndefined();
+    expect(effects).toContainEqual({ kind: "emit", event: { type: "order.declined", agentId: "b", reason: "skipped: another Barista answered first", unavailable: true, skipped: true } });
+  });
+
+  it("probes and fails a silent target on ack timeout, but retries a clarification", () => {
+    const failed = apply(open(), { kind: "timer", timer: "ack", agentId: "a" });
+    expect(failed.effects).toContainEqual({ kind: "probe", agentId: "a" });
+    expect(failed.state.targets.get("a")).toBe("failed");
+    const clarification = open({ clarificationRecipient: recipient });
+    const retried = apply(clarification, { kind: "timer", timer: "ack", agentId: "a" });
+    expect(retried.effects).toContainEqual({ kind: "retry-ack", agentId: "a" });
+    expect(retried.state.targets.get("a")).toBe("pending");
+  });
+
+  it("fails a target that misses heartbeats", () => {
+    const state = apply(open(), { kind: "event", env: env({ type: "order.acked", agentId: "a" }) }).state;
+    const { state: next } = apply(state, { kind: "timer", timer: "heartbeat", agentId: "a" });
+    expect(next.targets.get("a")).toBe("failed");
+  });
+
+  it("ignores every input after the Order closed", () => {
+    const state = { ...open(), status: "done" as const };
+    for (const input of [
+      { kind: "event", env: env({ type: "order.acked", agentId: "a" }) },
+      { kind: "timer", timer: "ack", agentId: "a" },
+      { kind: "command", command: "fail-target", agentId: "a", reason: "late", emit: true },
+      { kind: "command", command: "dispatch-start", agentId: "b" },
+      { kind: "resume" },
+    ] as const) {
+      expect(apply(state, input as never)).toEqual({ state, effects: [] });
+    }
+  });
+
+  it("keeps the clarification host filter: an ack from another Host does not move the target", () => {
+    const state = open({ clarificationRecipient: recipient });
+    const { state: next, effects } = apply(state, { kind: "event", env: env({ type: "order.acked", agentId: "a" }, { host: "h2" }) });
+    expect(next.targets.get("a")).toBe("pending");
+    expect(effects).toEqual([]);
+  });
+
+  it("does not drive the machine on a replica", () => {
+    const { state } = apply(open(), { kind: "event", env: env({ type: "order.acked", agentId: "a" }) }, context({ ownOrder: false }));
+    expect(state.targets.get("a")).toBe("pending");
+  });
+
+  it("cancels through the one terminal exit", () => {
+    const { state, effects } = apply(open(), { kind: "command", command: "cancel" });
+    expect(state.status).toBe("cancelled");
+    expect(effects).toContainEqual({ kind: "close", status: "cancelled" });
+  });
+});
+
+describe("OrderCore replay rules", () => {
+  it("resume gives a fresh idle window only while a target is still acked", () => {
+    const acked = apply(open(), { kind: "event", env: env({ type: "order.acked", agentId: "a" }) }).state;
+    const resumed = apply(acked, { kind: "resume" }, context({ now: at + 10 * 60_000 }));
+    expect(resumed.state.lastProgressAt).toBe(at + 10 * 60_000);
+    const pending = open();
+    const untouched = apply(pending, { kind: "resume" }, context({ now: at + 10 * 60_000 }));
+    expect(untouched.state.lastProgressAt).toBeUndefined();
+  });
+
+  it("finalizeReplay closes a needsHuman order done, never failed", () => {
+    const state = initialOrderState(order({ needsHuman: true }));
+    const { state: next, effects } = finalizeReplay(state, context());
+    expect(next.status).toBe("done");
+    expect(effects).toContainEqual({ kind: "close", status: "done" });
+  });
+
+  it("finalizeReplay fails an order that never got a route", () => {
+    const state = initialOrderState(order());
+    const { state: next, effects } = finalizeReplay(state, context());
+    expect(next.status).toBe("failed");
+    expect(effects).toContainEqual({ kind: "emit", event: { type: "order.failed", reason: "daemon restarted before routing finished" } });
+    expect(effects).toContainEqual({ kind: "close", status: "failed" });
+  });
+
+  it("finalizeReplay settles a fully answered order that lost its close", () => {
+    const state = apply(open(), { kind: "event", env: env({ type: "order.replied", agentId: "a", text: "done", final: true }) }).state;
+    expect(state.status).toBe("done"); // live semantics settle inside the reducer
+    const { state: next, effects } = finalizeReplay(state, context());
+    expect(next.status).toBe("done");
+    expect(effects).toEqual([]);
+  });
+
+  it("arms leases from the final state and never arms grace", () => {
+    const state = { ...open({}, { targets: ["a", "b"] }), graceAt: at + 5_000, targets: new Map([["a", "acked"], ["b", "pending"]]) as OrderState["targets"] };
+    expect(armFromState(state)).toEqual({ ack: ["b"], heartbeat: ["a"] });
+  });
+});
