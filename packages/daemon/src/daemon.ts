@@ -10,8 +10,17 @@ import WebSocket from "ws";
 import { isAssignedOrigin, isRecordedOwner, matchesAcceptedReply } from "./domain/assignment-evidence.ts";
 import { projectOrderResult } from "./domain/order-result.ts";
 import type { OrderFacts } from "./order-facts.ts";
-import { hasPendingTarget, isPendingTarget, settledStatus } from "./domain/settlement.ts";
 import { applyThreadState, isContentActivity } from "./domain/thread-state.ts";
+import {
+  armFromState,
+  finalizeReplay,
+  initialOrderState,
+  reduceOrder,
+  type OrderContext,
+  type OrderEffect,
+  type OrderInput,
+  type OrderState,
+} from "./domain/order-core.ts";
 import { clipThreadSummary, currentFinalReport, reportPreview } from "./domain/thread-view.ts";
 import { watchLiveness, type LivenessWatch } from "./liveness.ts";
 import { discoverRoots } from "./discovery.ts";
@@ -276,22 +285,21 @@ interface Tracking {
   uncertainAssignments?: Set<string>;
   /** Anonymous protocol customers own their Orders for the lifetime of their connection. */
   customerPeer?: Peer;
-  status: "open" | "done" | "failed" | "cancelled";
-  /** Any final reply received for this Order. */
-  replied: boolean;
-  decision?: RoutingDecision;
-  /** per-target state */
-  targets: Map<string, "pending" | "acked" | "done" | "failed">;
-  candidates: string[];
+  /**
+   * Phase 3 (#319): the delivery state, owned by the pure reducer in `domain/order-core.ts`.
+   * Everything below the state is shell bookkeeping: timers, peers, durable assignments.
+   */
+  state: OrderState;
   timers: Map<string, ReturnType<typeof setTimeout>>;
-  deadlineAt?: number;
+  /** The deadline timer currently armed for `state.deadlineAt` (re-armed only when it moves). */
   deadline?: ReturnType<typeof setTimeout>;
-  /** #181: last ack/heartbeat/reply; the idle deadline is measured from here, not from creation. */
-  lastProgressAt?: number;
-  /** #181: the absolute upper bound, never extended by progress. */
-  hardDeadlineAt?: number;
-  /** Multicast/broadcast: after the first final answer, when to skip silent targets. */
+  /** The grace timer currently armed for `state.graceAt`; never re-armed on replay. */
   grace?: ReturnType<typeof setTimeout>;
+  /** The deadline/grace values those timers were armed for, so a reconcile only re-arms on change. */
+  armedDeadlineAt?: number;
+  armedGraceAt?: number;
+  /** The reducer already produced the one close; a repeated effect must not append a second. */
+  closeMinted?: boolean;
 }
 
 interface OwnerAssignmentChange {
@@ -511,6 +519,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private subscribers = new Map<string, Set<Peer>>();
   /** Orders originated here. */
   private tracking = new Map<string, Tracking>();
+  /** Set for the duration of one reduceOrder call so `assignmentIdOf` can read the shell's map. */
+  private activeTracking?: Tracking;
   /** Thread metadata cache for threads seen here (origin or relay). */
   private metas = new Map<string, ThreadMeta>();
   private uis = new Set<Peer>();
@@ -1406,10 +1416,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 // restart, #257) and its lease/deadline governs it, so it must not be failed on disconnect. An
 // acked assignment that is already answered never reaches here; an in-process reconnect re-attaches.
       for (const t of this.tracking.values()) {
-        const s = t.targets.get(agentId);
+        const s = t.state.targets.get(agentId);
         const durableAcked = durable && s === "acked";
         if ((s === "pending" || s === "acked") && !durableAcked && !(s === "pending" && (t.order.clarificationRecipient || durable))) {
-          this.targetFailed(t, agentId, "agent disconnected");
+          this.orderInput(t, { kind: "command", command: "fail-target", agentId, reason: "agent disconnected", emit: true });
         }
       }
     }
@@ -1484,7 +1494,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         // acked by this same Agent ID is still its work: put it back on the record.
         // Matched by Agent ID only, so a new process (a new ID) never inherits another's work.
         const held = [...this.tracking.values()]
-          .filter((t) => t.status === "open" && t.targets.get(record.agentId) === "acked")
+          .filter((t) => t.state.status === "open" && t.state.targets.get(record.agentId) === "acked")
           .map((t) => ({ threadId: t.order.threadId, orderId: t.order.orderId }));
         if (held.length) Object.assign(record, { activeOrders: held, activeThreadId: held.at(-1)!.threadId, activeOrderId: held.at(-1)!.orderId });
         if (proof) this.store.setKv(`agent-proof:${record.agentId}`, proof);
@@ -1716,11 +1726,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   private assignmentIsActive(order: Order, assignmentId: string, targetHostId: string, deadlineAt?: number): boolean {
     const tracking = this.tracking.get(order.orderId);
-    if (order.from.host !== this.host || tracking?.status !== "open" || (tracking.deadlineAt !== undefined && Date.now() >= tracking.deadlineAt)) return false;
+    if (order.from.host !== this.host || tracking?.state.status !== "open" || (tracking.state.deadlineAt !== undefined && Date.now() >= tracking.state.deadlineAt)) return false;
     const assignment = [...tracking.assignments.values()].find(({ assignment }) => assignment.assignmentId === assignmentId)?.assignment;
     if (!assignment || assignment.targetHostId !== targetHostId ||
         (deadlineAt !== undefined && assignment.deadlineAt !== deadlineAt)) return false;
-    const state = tracking.targets.get(assignment.targetAgentId);
+    const state = tracking.state.targets.get(assignment.targetAgentId);
     return state === "pending" || state === "acked";
   }
 
@@ -1805,10 +1815,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
 
     const tracking = this.tracking.get(order.orderId);
-    const closed = tracking ? tracking.status !== "open" : !!this.closingEvent(p.threadId, p.orderId);
+    const closed = tracking ? tracking.state.status !== "open" : !!this.closingEvent(p.threadId, p.orderId);
     if (closed && !(event.type === "order.replied" && event.final)) return {};
-    if (tracking?.targets.get(agentId) === "failed" && !(event.type === "order.replied" && event.final)) return {};
-    if (tracking && !tracking.targets.has(agentId)) tracking.targets.set(agentId, "pending");
+    if (tracking?.state.targets.get(agentId) === "failed" && !(event.type === "order.replied" && event.final)) return {};
+    if (tracking && !tracking.state.targets.has(agentId)) this.orderInput(tracking, { kind: "command", command: "ensure-target", agentId });
 
     let accepted = event;
     if (event.type === "order.replied" && event.attachments?.length) {
@@ -3894,7 +3904,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (p.replaceOrderId && (!prior || prior.orderId !== p.replaceOrderId)) throw new RpcError("stale_order", "the Order selected for replacement is no longer current");
     if (prior) {
       const tracked = this.tracking.get(prior.orderId);
-      const open = tracked?.status === "open" && tracked.order.threadId === prior.threadId ? tracked : undefined;
+      const open = tracked?.state.status === "open" && tracked.order.threadId === prior.threadId ? tracked : undefined;
       if (p.replaceOrderId && !open) throw new RpcError("stale_order", "the Order selected for replacement is no longer open");
       if (open && !p.replace && !p.replaceOrderId) {
         throw new RpcError("thread_busy", `the previous question in this thread is still open; wait or run \`cafe cancel ${prior.threadId}\``);
@@ -4037,7 +4047,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (replacing) {
       acceptedReplacement = await routeNew();
       assertReplacementCaller();
-      if (replacing.status !== "open" || (this.metas.get(threadId) ?? this.store.getThread(threadId))?.orderId !== replacing.order.orderId) {
+      if (replacing.state.status !== "open" || (this.metas.get(threadId) ?? this.store.getThread(threadId))?.orderId !== replacing.order.orderId) {
         throw new RpcError("stale_order", "the previous Order changed while routing the replacement");
       }
       const defaultMs = order.kind === "notice" || acceptedReplacement.mode !== "unicast" ? this.timing.broadcastDeadlineMs : this.timing.unicastDeadlineMs;
@@ -4062,7 +4072,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       assertReplacementCaller();
       const current = this.tracking.get(replacing.order.orderId);
       const liveTurn = this.metas.get(threadId)?.orderId;
-      if (current !== replacing || replacing.status !== "open" || (liveTurn && liveTurn !== replacing.order.orderId) ||
+      if (current !== replacing || replacing.state.status !== "open" || (liveTurn && liveTurn !== replacing.order.orderId) ||
           !this.store.isCurrentOrder(threadId, replacing.order.orderId)) {
         throw new RpcError("stale_order", "the previous Order changed during replacement preflight");
       }
@@ -4104,12 +4114,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       order,
       creation: created,
       assignments,
-      deadlineAt: replacementDeadlineAt,
       customerPeer,
-      status: "open",
-      replied: false,
-      targets: new Map(),
-      candidates: [],
+      state: initialOrderState(order, replacementDeadlineAt !== undefined ? { deadlineAt: replacementDeadlineAt } : {}),
       timers: new Map(),
     };
     this.tracking.set(order.orderId, t);
@@ -4119,38 +4125,45 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       : acceptedReplacement ?? explicit ?? await routeNew();
     const { variants, ...publicDecision } = decision;
     const result = { orderId: order.orderId, threadId: order.threadId, decision: publicDecision };
-    if (t.status !== "open") return result;
-    t.decision = decision;
-    t.candidates = [...decision.candidates];
+    if (t.state.status !== "open") return result;
     const defaultMs = order.kind === "notice" || decision.mode !== "unicast" ? this.timing.broadcastDeadlineMs : this.timing.unicastDeadlineMs;
     // #181: only the *default* unicast window is idle-based; an explicit deadlineMs is the caller's
     // absolute bound, and the hard cap still applies to both.
     const idleMs = decision.mode === "unicast" ? (this.timing.deadlineIdleMs ?? defaultMs) : defaultMs;
     const hardMs = this.timing.deadlineHardMs;
-    t.hardDeadlineAt ??= order.createdAt + (hardMs ?? Number.POSITIVE_INFINITY);
-    const deadlineAt = Math.min(order.createdAt + (order.deadlineMs ?? idleMs), t.hardDeadlineAt);
-    t.deadlineAt = deadlineAt;
+    const hardDeadlineAt = order.createdAt + (hardMs ?? Number.POSITIVE_INFINITY);
+    const deadlineAt = Math.min(order.createdAt + (order.deadlineMs ?? idleMs), hardDeadlineAt);
+    // The route (with its private per-target variants) is seeded here; the routed event that goes
+    // on the wire carries only the public decision. A replacement carries its route in its own
+    // creation event and emits no routed event.
+    t.state = {
+      ...t.state,
+      decision,
+      candidates: [...decision.candidates],
+      targets: new Map([...decision.targets].map((id) => [id, "pending" as const])),
+      hardDeadlineAt,
+      deadlineAt,
+    };
+    t.armedDeadlineAt = undefined;
     if (!acceptedReplacement) {
       if (variants) this.store.putOwnerDeliveryData("variants", order.orderId, order.threadId, variants);
       this.emitEvent(order, { type: "order.routed", decision: publicDecision, deadlineAt });
     }
     if (needsHuman) {
-      this.close(t, "done");
+      this.orderInput(t, { kind: "command", command: "finish", status: "done" });
       return result;
     }
     if (decision.targets.length === 0) {
       this.emitEvent(order, { type: "order.failed", reason: decision.failure ?? "no barista available" });
-      this.close(t, "failed");
+      this.orderInput(t, { kind: "command", command: "finish", status: "failed" });
       return result;
     }
     if (Date.now() >= deadlineAt) {
-      for (const id of decision.targets) t.targets.set(id, "pending");
-      this.finishOnDeadline(t);
+      this.orderInput(t, { kind: "timer", timer: "deadline" });
       return result;
     }
     // Route time consumes the same idle/hard lifetime as execution and recovery (#181).
     this.armDeadline(t);
-    for (const id of decision.targets) t.targets.set(id, "pending");
     for (const id of decision.targets) this.dispatch(t, id);
     return result;
   }
@@ -4294,20 +4307,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       order,
       creation: created,
       assignments: new Map(),
-      status: "open",
-      replied: false,
-      targets: new Map(),
-      candidates: [],
+      state: initialOrderState(order, { decision, targets: [requesterId], deadlineAt: order.createdAt + this.timing.unicastDeadlineMs }),
       timers: new Map(),
-      deadlineAt: order.createdAt + this.timing.unicastDeadlineMs,
-      decision,
     };
     this.tracking.set(order.orderId, tracking);
-    const remainingMs = Math.max(0, tracking.deadlineAt! - Date.now());
-    tracking.deadline = setTimeout(() => this.finishOnDeadline(tracking), remainingMs);
-    tracking.targets.set(requesterId, "pending");
+    this.armDeadline(tracking);
     this.armAck(tracking, requesterId);
-    this.emitEvent(order, { type: "order.routed", decision, deadlineAt: tracking.deadlineAt });
+    this.emitEvent(order, { type: "order.routed", decision, deadlineAt: tracking.state.deadlineAt });
     this.dispatch(tracking, requesterId);
     return { orderId: order.orderId, threadId, decision };
   }
@@ -4336,8 +4342,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     const tracking: Tracking = {
       order: answer, creation: creation as OrderAssignmentDelivery["creation"], assignments,
-      status: "open", replied: false, targets: new Map([[requester.id, "pending"]]), candidates: [], timers: new Map(),
-      deadlineAt: Date.now() + this.timing.unicastDeadlineMs, decision,
+      state: initialOrderState(answer, { decision, targets: [requester.id], deadlineAt: Date.now() + this.timing.unicastDeadlineMs }),
+      timers: new Map(),
     };
     this.tracking.set(answer.orderId, tracking);
     const reopened = { ...meta, status: "delivering" as const, closedAt: undefined };
@@ -4737,7 +4743,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       return !!asker && isPerson && asker.name === parsed.name && (!parsed.host || parsed.host === asker.host);
     };
     const mine = this.store.listThreadsByParticipant(order.from.id, 200).find(askedBy);
-    if (mine) return { threadId: mine.threadId, orderId: mine.orderId, mine: true, open: this.tracking.get(mine.orderId)?.status === "open" };
+    if (mine) return { threadId: mine.threadId, orderId: mine.orderId, mine: true, open: this.tracking.get(mine.orderId)?.state.status === "open" };
     // Not one the sender took part in: say only that it is a person; never hand out another
     // person's Thread (a report there would fail `not_a_target` anyway).
     const any = this.store.listThreads(300).find(askedBy);
@@ -4828,33 +4834,30 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private dispatch(t: Tracking, agentId: string): void {
-    if (this.stopped || t.status !== "open" || t.uncertainAssignments?.has(agentId)) return;
-    t.targets.set(agentId, "pending");
-    if (t.deadlineAt !== undefined && Date.now() >= t.deadlineAt) {
-      this.finishOnDeadline(t);
-      return;
-    }
+    if (this.stopped || t.state.status !== "open" || t.uncertainAssignments?.has(agentId)) return;
+    this.orderInput(t, { kind: "command", command: "dispatch-start", agentId });
+    if (t.state.status !== "open") return;
     const rec = this.registry.get(agentId);
-    if (!rec) return this.targetFailed(t, agentId, "unknown agent");
+    if (!rec) return this.orderInput(t, { kind: "command", command: "fail-target", agentId, reason: "unknown agent", emit: true });
     const delivery = t.assignments.get(agentId);
     if (delivery) {
       const order = this.store.getOwnerDeliveryData<Order>("assignment", delivery.assignment.assignmentId, t.order.threadId);
       if (!order || assignmentHash(order, agentId, delivery.assignment.targetHostId) !== delivery.assignment.bodyHash) {
-        return this.targetFailed(t, agentId, "canonical assignment payload is unavailable");
+        return this.orderInput(t, { kind: "command", command: "fail-target", agentId, reason: "canonical assignment payload is unavailable", emit: true });
       }
-      if (t.order.kind === "order") this.armAck(t, agentId);
+      if (t.order.kind === "order") this.orderInput(t, { kind: "command", command: "dispatch-verified", agentId });
       this.deliver(order, agentId, delivery);
       return;
     }
     const targetHostId = this.assignmentTargetHostId(rec.host);
-    if (!targetHostId) return this.targetFailed(t, agentId, "no authenticated Host binding for assignment target");
+    if (!targetHostId) return this.orderInput(t, { kind: "command", command: "fail-target", agentId, reason: "no authenticated Host binding for assignment target", emit: true });
     const change = this.prepareOwnerAssignment(t, agentId, targetHostId, this.assignmentRelayMode(rec.host));
     const { assignment, order } = change;
     if (assignment.relayMode === "strict") {
       void this.preflightAssignmentRoute({ threadId: order.threadId, orderId: order.orderId, assignmentId: assignment.assignmentId,
         agentId, targetHostId, ownerHostId: this.hostId }).then(() => this.commitAssignment(t, change)).catch((error: Error) => {
         if (this.pendingAssignmentTarget(t, agentId) && !t.assignments.has(agentId) && !t.uncertainAssignments?.has(agentId)) {
-          this.targetFailed(t, agentId, error.message);
+          this.orderInput(t, { kind: "command", command: "fail-target", agentId, reason: error.message, emit: true });
         }
       });
       return;
@@ -4863,16 +4866,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private prepareOwnerAssignment(t: Tracking, agentId: string, targetHostId: string, relayMode: OrderAssignmentReference["relayMode"]): OwnerAssignmentChange {
-    const order = this.forTarget(t.order, agentId, t.decision?.variants ?? t.order.variants);
+    const order = this.forTarget(t.order, agentId, t.state.decision?.variants ?? t.order.variants);
     return { order, creationEventId: t.creation.eventId, assignment: {
       assignmentId: ulid(), targetAgentId: agentId, targetHostId,
       bodyHash: assignmentHash(order, agentId, targetHostId), relayMode,
-      ...(t.deadlineAt ? { deadlineAt: t.deadlineAt } : {}),
+      ...(t.state.deadlineAt ? { deadlineAt: t.state.deadlineAt } : {}),
     } };
   }
 
   private pendingAssignmentTarget(t: Tracking, agentId: string): boolean {
-    return !this.stopped && this.tracking.get(t.order.orderId) === t && t.status === "open" && t.targets.get(agentId) === "pending";
+    return !this.stopped && this.tracking.get(t.order.orderId) === t && t.state.status === "open" && t.state.targets.get(agentId) === "pending";
   }
 
   private commitAssignment(t: Tracking, { order, assignment, creationEventId }: OwnerAssignmentChange): void {
@@ -4881,14 +4884,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (t.creation.eventId !== creationEventId || t.order.from.host !== this.host) return;
     const live = this.metas.get(order.threadId);
     if ((live && live.orderId !== order.orderId) || !this.store.isCurrentOrder(order.threadId, order.orderId)) return;
-    if (t.deadlineAt !== undefined && Date.now() >= t.deadlineAt) return this.finishOnDeadline(t);
+    if (t.state.deadlineAt !== undefined && Date.now() >= t.state.deadlineAt) {
+      this.orderInput(t, { kind: "timer", timer: "deadline" });
+      return;
+    }
     const rec = this.registry.get(agentId);
     if (!rec || this.assignmentTargetHostId(rec.host) !== assignment.targetHostId) {
-      return this.targetFailed(t, agentId, "assignment target changed before commit");
+      return this.orderInput(t, { kind: "command", command: "fail-target", agentId, reason: "assignment target changed before commit", emit: true });
     }
-    if (assignment.relayMode === "strict" && (assignment.deadlineAt !== t.deadlineAt ||
-        assignmentHash(this.forTarget(t.order, agentId, t.decision?.variants ?? t.order.variants), agentId, assignment.targetHostId) !== assignment.bodyHash)) {
-      return this.targetFailed(t, agentId, "assignment payload or deadline changed during preflight");
+    if (assignment.relayMode === "strict" && (assignment.deadlineAt !== t.state.deadlineAt ||
+        assignmentHash(this.forTarget(t.order, agentId, t.state.decision?.variants ?? t.order.variants), agentId, assignment.targetHostId) !== assignment.bodyHash)) {
+      return this.orderInput(t, { kind: "command", command: "fail-target", agentId, reason: "assignment payload or deadline changed during preflight", emit: true });
     }
 
     const env = this.localEnvelope(t.order, { type: "order.assigned", assignment });
@@ -4911,7 +4917,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     // Publication can synchronously consume an already staged rejection or close the Order.
     if (!this.pendingAssignmentTarget(t, agentId) || t.assignments.get(agentId) !== proof) return;
-    if (t.order.kind === "order") this.armAck(t, agentId);
+    if (t.order.kind === "order") this.orderInput(t, { kind: "command", command: "dispatch-verified", agentId });
     this.deliver(order, agentId, proof);
   }
 
@@ -5334,7 +5340,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     try {
       this.notifyLocal(order, agentId, peer, assignment);
       const tracking = this.tracking.get(order.orderId);
-      if (tracking && order.kind === "order") this.armAck(tracking, agentId);
+      if (tracking && order.kind === "order") this.orderInput(tracking, { kind: "command", command: "dispatch-verified", agentId });
     } catch (err) {
       this.log(`could not deliver ${order.orderId} after downloading attachments: ${(err as Error).message}`);
     }
@@ -5345,7 +5351,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const hardDeadline = deadlineAt ?? (order.deadlineMs === undefined ? undefined : order.createdAt + order.deadlineMs);
     if (hardDeadline !== undefined && Date.now() >= hardDeadline) return false;
     const tracking = this.tracking.get(order.orderId);
-    return tracking ? tracking.status === "open" : !this.closingEvent(order.threadId, order.orderId);
+    return tracking ? tracking.state.status === "open" : !this.closingEvent(order.threadId, order.orderId);
   }
 
   private notifyLocal(order: Order, agentId: string, peer: Peer, assignment: OrderAssignmentDelivery): void {
@@ -5389,7 +5395,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private resumeReplacementDispatch(t: Tracking, agentId: string): void {
     this.clearTimer(t, agentId);
     t.timers.set(agentId, setTimeout(() => {
-      if (this.stopped || t.status !== "open" || t.targets.get(agentId) !== "pending") return;
+      if (this.stopped || t.state.status !== "open" || t.state.targets.get(agentId) !== "pending") return;
       const recipient = this.registry.get(agentId);
       const reachable = recipient && recipient.status !== "offline" &&
         this.hasOrderRecipientRoute(agentId, recipient.host);
@@ -5409,73 +5415,167 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }, this.timing.ackTimeoutMs));
   }
 
-  private armAck(t: Tracking, agentId: string): void {
-    this.clearTimer(t, agentId);
-    t.timers.set(agentId, setTimeout(() => {
-      if (!t.order.clarificationRecipient) {
-        // #276: a target that never acknowledged may be frozen. Prove it now rather than leaving
-        // it "online · idle" (and routable) until the next ping round.
-        // A target busy with another Order may just be blocked in a long step; the periodic ping
-        // (misses × agentPingMs) still catches it if it is really gone.
-        if (this.registry.get(agentId)?.status !== "busy") (this.agents.get(agentId)?.meta.liveness as LivenessWatch | undefined)?.probe(this.timing.agentProbeMs);
-        return this.targetFailed(t, agentId, "no ack");
+  /**
+   * Phase 3 (#319): the one live entry point. The reducer owns every transition; the shell only
+   * executes its effects and reconciles the deadline/grace timers.
+   */
+  private orderInput(t: Tracking, input: OrderInput): void {
+    const previous = this.activeTracking;
+    this.activeTracking = t;
+    let reduced: ReturnType<typeof reduceOrder>;
+    try {
+      reduced = reduceOrder(t.state, input, this.orderContext());
+    } finally {
+      this.activeTracking = previous;
+    }
+    const { state, effects } = reduced;
+    t.state = state;
+    this.runOrderEffects(t, effects);
+    this.syncOrderTimers(t);
+  }
+
+  private orderContext(): OrderContext {
+    return {
+      now: Date.now(),
+      ownOrder: true,
+      assignmentIdOf: (agentId) => this.trackingOfAssignment(agentId),
+      timing: {
+        ackTimeoutMs: this.timing.ackTimeoutMs,
+        heartbeatIntervalMs: this.timing.heartbeatIntervalMs,
+        heartbeatMisses: HEARTBEAT_MISSES,
+        unicastDeadlineMs: this.timing.unicastDeadlineMs,
+        deadlineIdleMs: this.timing.deadlineIdleMs,
+        broadcastDeadlineMs: this.timing.broadcastDeadlineMs,
+        deadlineHardMs: this.timing.deadlineHardMs,
+        graceMs: this.timing.graceMs,
+      },
+    };
+  }
+
+  /** The assignment id for one target of the Order currently being reduced. */
+  private trackingOfAssignment(agentId: string): string | undefined {
+    // reduceOrder runs synchronously inside orderInput with the state it mutates; the caller sets
+    // `activeTracking` for the duration of the call.
+    return this.activeTracking?.assignments.get(agentId)?.assignment.assignmentId;
+  }
+
+  private runOrderEffects(t: Tracking, effects: readonly OrderEffect[]): void {
+    for (const effect of effects) {
+      switch (effect.kind) {
+        case "emit":
+          this.emitEvent(t.order, effect.event, { skipTrack: true });
+          break;
+        case "dispatch":
+          this.dispatch(t, effect.agentId);
+          break;
+        case "probe":
+          // #276: a target that never acknowledged may be frozen. A target busy with another Order
+          // may just be blocked in a long step; the periodic ping still catches it if it is gone.
+          if (this.registry.get(effect.agentId)?.status !== "busy") {
+            (this.agents.get(effect.agentId)?.meta.liveness as LivenessWatch | undefined)?.probe(this.timing.agentProbeMs);
+          }
+          break;
+        case "arm-ack":
+          this.armAck(t, effect.agentId);
+          break;
+        case "arm-heartbeat":
+          this.armHeartbeat(t, effect.agentId);
+          break;
+        case "retry-ack":
+          this.retryClarificationAck(t, effect.agentId);
+          break;
+        case "clear":
+          if (effect.agentId) this.clearTimer(t, effect.agentId);
+          else this.clearOrderTimers(t);
+          break;
+        case "close":
+          this.closeOrder(t, effect.status);
+          break;
       }
-      if (t.status !== "open" || t.targets.get(agentId) !== "pending") return;
-      const rec = this.registry.get(agentId);
-      if (!rec || rec.status === "offline" || !this.hasOrderRecipientRoute(agentId, rec.host)) {
-        this.armAck(t, agentId);
-        return;
-      }
-      try {
-        // A recovered answer may still need its first durable assignment.
-        this.dispatch(t, agentId);
-      } catch (err) {
-        this.log(`clarification retry failed for ${t.order.orderId}: ${(err as Error).message}`);
-        if (t.status === "open" && t.targets.get(agentId) === "pending") this.armAck(t, agentId);
-      }
-    }, this.timing.ackTimeoutMs));
+    }
+  }
+
+  /** The single terminal exit: state is already terminal, this does the I/O and the cleanup once. */
+  private closeOrder(t: Tracking, status: "done" | "failed" | "cancelled"): void {
+    if (t.closeMinted) return;
+    t.closeMinted = true;
+    this.finishTracking(t, status);
+    // v4-22 rev.3: a front door that delegated closes its Order while the work runs; say so on the
+    // close itself, so the asker is not invited to chase a result that will come as a report.
+    const linkedOpen = status === "done"
+      ? this.localTaskChildren(t.order.threadId, t.order.orderId, 1_000).filter((c) => !c.clarification &&
+        (c.status === "routing" || c.status === "delivering" || c.status === "working")).length
+      : 0;
+    this.emitEvent(t.order, { type: "order.closed", status, ...(linkedOpen > 0 ? { linkedOpen } : {}) });
+    this.noteChildClosed(t, status);
   }
 
   /**
-   * #181: the Order-level deadline is the earlier of (a) idle since the last progress and (b) the
-   * absolute hard cap. Called on creation and on every ack/heartbeat, so a live Barista is never
-   * failed for being slow, while a leaked Order is still bounded.
+   * The grace window expired: keep the answer, mark the silent targets as skipped. Deliberately a
+   * timer input to the reducer, so the transition is the same one replay would have produced.
    */
   private armDeadline(t: Tracking): void {
-    if (t.status !== "open") return;
     if (t.deadline) clearTimeout(t.deadline);
-    const now = Date.now();
-    // A notice is fire-and-forget: delivery is the outcome, but a target that keeps acking and
-    // heartbeating must still be bounded (review finding: the old code kept no timer for a notice).
-    if (t.order.kind === "notice") {
-      const at = t.order.createdAt + (t.order.deadlineMs ?? this.timing.broadcastDeadlineMs);
-      t.deadlineAt = at;
-      t.deadline = setTimeout(() => this.finishOnDeadline(t), Math.max(0, at - now));
-      t.deadline.unref?.();
+    t.deadline = undefined;
+    t.armedDeadlineAt = t.state.deadlineAt;
+    if (t.state.status !== "open" || t.state.deadlineAt === undefined) return;
+    t.deadline = setTimeout(() => this.orderInput(t, { kind: "timer", timer: "deadline" }), Math.max(0, t.state.deadlineAt - Date.now()));
+    t.deadline.unref?.();
+  }
+
+  /** Re-arm the deadline/grace timers only when the reducer moved their moment. */
+  private syncOrderTimers(t: Tracking): void {
+    if (t.armedDeadlineAt !== t.state.deadlineAt) this.armDeadline(t);
+    if (t.armedGraceAt !== t.state.graceAt) {
+      if (t.grace) clearTimeout(t.grace);
+      t.grace = undefined;
+      t.armedGraceAt = t.state.graceAt;
+      // Never re-armed on replay: only a live transition sets `graceAt` and calls this.
+      if (t.state.graceAt !== undefined && t.state.status === "open") {
+        t.grace = setTimeout(() => this.orderInput(t, { kind: "timer", timer: "grace" }), Math.max(0, t.state.graceAt - Date.now()));
+        t.grace.unref?.();
+      }
+    }
+  }
+
+  private clearOrderTimers(t: Tracking): void {
+    for (const timer of t.timers.values()) clearTimeout(timer);
+    t.timers.clear();
+    if (t.deadline) clearTimeout(t.deadline);
+    t.deadline = undefined;
+    t.armedDeadlineAt = undefined;
+    if (t.grace) clearTimeout(t.grace);
+    t.grace = undefined;
+    t.armedGraceAt = undefined;
+  }
+
+  private armAck(t: Tracking, agentId: string): void {
+    this.clearTimer(t, agentId);
+    t.timers.set(agentId, setTimeout(() => this.orderInput(t, { kind: "timer", timer: "ack", agentId }), this.timing.ackTimeoutMs));
+  }
+
+  /** Today's clarification branch of the ack timeout: retry delivery, never fail the target. */
+  private retryClarificationAck(t: Tracking, agentId: string): void {
+    if (t.state.status !== "open" || t.state.targets.get(agentId) !== "pending") return;
+    const rec = this.registry.get(agentId);
+    if (!rec || rec.status === "offline" || !this.hasOrderRecipientRoute(agentId, rec.host)) {
+      this.armAck(t, agentId);
       return;
     }
-    // The progress-based idle window applies to a UNICAST default only. A multicast/broadcast keeps
-    // its own `broadcastDeadlineMs` (review finding: it was being replaced with the unicast window,
-    // so a broadcast collected for hours). An explicit `deadlineMs` is the caller's absolute bound.
-    const unicast = t.decision?.mode === "unicast";
-    const idleMs = unicast ? (this.timing.deadlineIdleMs ?? this.timing.unicastDeadlineMs) : this.timing.broadcastDeadlineMs;
-    const at = t.order.deadlineMs !== undefined
-      ? t.order.createdAt + t.order.deadlineMs
-      : unicast
-        ? (t.lastProgressAt ?? t.order.createdAt) + idleMs
-        : t.order.createdAt + idleMs;
-    const bounded = Math.min(at, t.hardDeadlineAt ?? Number.POSITIVE_INFINITY);
-    t.hardDeadlineAt ??= t.order.createdAt + (this.timing.deadlineHardMs ?? Number.POSITIVE_INFINITY);
-    t.deadlineAt = bounded;
-    t.deadline = setTimeout(() => this.finishOnDeadline(t), Math.max(0, bounded - now));
-    t.deadline.unref?.();
+    try {
+      // A recovered answer may still need its first durable assignment.
+      this.dispatch(t, agentId);
+    } catch (err) {
+      this.log(`clarification retry failed for ${t.order.orderId}: ${(err as Error).message}`);
+      if (t.state.status === "open" && t.state.targets.get(agentId) === "pending") this.armAck(t, agentId);
+    }
   }
 
   private armHeartbeat(t: Tracking, agentId: string): void {
     this.clearTimer(t, agentId);
     t.timers.set(
       agentId,
-      setTimeout(() => this.targetFailed(t, agentId, "lost (missed heartbeats)"), this.timing.heartbeatIntervalMs * HEARTBEAT_MISSES),
+      setTimeout(() => this.orderInput(t, { kind: "timer", timer: "heartbeat", agentId }), this.timing.heartbeatIntervalMs * HEARTBEAT_MISSES),
     );
   }
 
@@ -5485,158 +5585,32 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     t.timers.delete(agentId);
   }
 
-  private targetFailed(t: Tracking, agentId: string, reason: string, emit = true): void {
-    if (t.status !== "open") return;
-    const state = t.targets.get(agentId);
-    if (state === "done" || state === "failed") return;
-    this.clearTimer(t, agentId);
-    t.targets.set(agentId, "failed");
-    if (emit) this.emitEvent(t.order, { type: "order.failed", agentId, reason }, { skipTrack: true });
-    // Unicast: try the next candidate.
-    if (t.decision?.mode === "unicast") {
-      const next = t.candidates.shift();
-      if (next) return this.dispatch(t, next);
-    }
-    this.maybeClose(t);
-  }
-
-  /** Apply an event to origin tracking. */
-  private track(env: ThreadEnvelope): void {
-    const t = this.tracking.get(env.orderId);
-    if (!t || t.status !== "open") return;
-    const ev = env.event;
-    if (t.order.clarificationRecipient && "agentId" in ev) {
-      const recipient = t.order.clarificationRecipient;
-      const ownerDecision = ev.type === "order.final-accepted" || ev.type === "order.failed" || ev.type === "order.dispatch-failed";
-      // Acknowledgements and replies name the actual recipient Host. A normalized final or
-      // a failure recorded by the dispatching owner is also valid for that exact recipient.
-      if (ev.agentId !== recipient.id || (env.host !== recipient.host && !(ownerDecision && env.host === t.order.from.host))) return;
-    }
-    switch (ev.type) {
-      case "order.acked":
-        if (t.targets.get(ev.agentId) !== "pending") break;
-        t.targets.set(ev.agentId, "acked");
-        this.armHeartbeat(t, ev.agentId);
-        // #181: an ack is progress; do not fail the Order on the idle window while it works.
-        t.lastProgressAt = env.at;
-        this.armDeadline(t);
-        break;
-      case "order.heartbeat":
-        if (t.targets.get(ev.agentId) === "acked") this.armHeartbeat(t, ev.agentId);
-        t.lastProgressAt = env.at;
-        this.armDeadline(t);
-        break;
-      case "order.replied":
-      case "order.overridden":
-      case "order.final-accepted": {
-        const reply = orderReplyView(ev);
-        if (!reply) break;
-        if (reply.final) {
-          t.replied = true;
-          this.clearTimer(t, reply.agentId);
-          t.targets.set(reply.agentId, "done");
-          // In a fan-out, one good answer is enough: give the others a short
-          // grace window instead of holding the Thread to the deadline (#39).
-          // `collect: all` deliberately has no grace: silence is not success (v4-11).
-          if (t.decision?.mode !== "unicast" && !t.grace && hasPendingTarget(t.targets.values()) && t.order.collect !== "all") {
-            t.grace = setTimeout(() => this.finishGrace(t), this.timing.graceMs);
-          }
-          this.maybeClose(t);
-        } else if (ev.type === "order.replied") this.armHeartbeat(t, reply.agentId);
-        break;
+  /** Lease every target the final state says is still live. Grace is deliberately not re-armed. */
+  private armFromState(t: Tracking): void {
+    const leases = armFromState(t.state);
+    if (t.creation.event.type === "order.replaced") {
+      for (const agentId of leases.ack) {
+        if (t.assignments.has(agentId) && !this.wasDelivered(t.order, agentId, this.registry.get(agentId)?.host ?? this.host)) {
+          this.resumeReplacementDispatch(t, agentId);
+          continue;
+        }
+        this.armAck(t, agentId);
       }
-      case "order.declined":
-        if (t.targets.get(ev.agentId) !== "pending" && t.targets.get(ev.agentId) !== "acked") break;
-        this.clearTimer(t, ev.agentId);
-        t.targets.set(ev.agentId, "done");
-        if (t.decision?.mode === "unicast" && !t.replied) {
-          const next = t.candidates.shift();
-          if (next) {
-            this.dispatch(t, next);
-            break;
-          }
-        }
-        this.maybeClose(t);
-        break;
-      case "order.dispatch-failed":
-        if (t.targets.get(ev.agentId) === "pending" && t.assignments.get(ev.agentId)?.assignment.assignmentId === ev.assignmentId) {
-          this.targetFailed(t, ev.agentId, ev.reason);
-        }
-        break;
-      case "order.failed":
-        if (ev.agentId) this.targetFailed(t, ev.agentId, ev.reason, false);
-        break;
+    } else {
+      for (const agentId of leases.ack) this.armAck(t, agentId);
     }
-  }
-
-  private maybeClose(t: Tracking): void {
-    const outcome = settledStatus(t.order.kind, t.targets, t.replied);
-    if (outcome) this.close(t, outcome);
-  }
-
-  /** The grace window expired: keep the answer, mark the silent targets as skipped. */
-  private finishGrace(t: Tracking): void {
-    if (t.status !== "open") return;
-    t.grace = undefined;
-    for (const [id, s] of t.targets) {
-      if (!isPendingTarget(s)) continue;
-      this.clearTimer(t, id);
-      t.targets.set(id, "done");
-      // Reuses the decline event so the skip is auditable, but marks it `skipped`: the thread closed
-      // first, so this is neither a refusal on the topic nor a decline in the books (#101).
-      this.emitEvent(t.order, { type: "order.declined", agentId: id, reason: "skipped: another Barista answered first", unavailable: true, skipped: true }, { skipTrack: true });
-    }
-    this.maybeClose(t);
-  }
-
-  private finishOnDeadline(t: Tracking): void {
-    if (t.status !== "open") return;
-    if (t.order.kind === "notice") return this.close(t, "done");
-    // A deadline is final: unlike a refusal, there is no time left to try the next candidate.
-    // `collect: all` reports silent targets as skipped (auditable), not as declines (#101);
-    // `any` keeps the old failure semantics, where nobody answered.
-    const all = t.order.collect === "all";
-    // #181: say which bound fired — no progress (`deadline_idle`) or past the hard cap
-    // (`deadline_hard`) — rather than a bare `deadline`.
-    const reason = t.hardDeadlineAt !== undefined && Date.now() >= t.hardDeadlineAt
-      ? "deadline_hard"
-      : t.order.deadlineMs !== undefined
-        ? "deadline"
-        : "deadline_idle";
-    for (const [id, s] of t.targets) {
-      if (!isPendingTarget(s)) continue;
-      this.clearTimer(t, id);
-      t.targets.set(id, all ? "done" : "failed");
-      if (all) this.emitEvent(t.order, { type: "order.declined", agentId: id, reason, unavailable: true, skipped: true }, { skipTrack: true });
-      else this.emitEvent(t.order, { type: "order.failed", agentId: id, reason, unavailable: true }, { skipTrack: true });
-    }
-    this.maybeClose(t);
+    for (const agentId of leases.heartbeat) this.armHeartbeat(t, agentId);
+    this.armDeadline(t);
   }
 
   private finishTracking(t: Tracking, status: "done" | "failed" | "cancelled"): void {
-    t.status = status;
+    t.state.status = status;
     for (const timer of t.timers.values()) clearTimeout(timer);
     t.timers.clear();
     if (t.deadline) clearTimeout(t.deadline);
     if (t.grace) clearTimeout(t.grace);
     t.grace = undefined;
     setTimeout(() => this.tracking.delete(t.order.orderId), 60_000).unref?.();
-  }
-
-  private close(t: Tracking, status: "done" | "failed" | "cancelled"): void {
-    if (t.status !== "open") return;
-    this.finishTracking(t, status);
-    // v4-22 rev.3: a front door that delegated closes its Order while the work runs; say so on the
-    // close itself, so the asker is not invited to chase a result that will come as a report.
-    // A clarification back to the asker is a question for them, not work going on, so it is not
-    // counted. On a child Host the count is a lower bound (children made elsewhere may be missing);
-    // the renderer says only "still running", never a number.
-    const linkedOpen = status === "done"
-      ? this.localTaskChildren(t.order.threadId, t.order.orderId, 1_000).filter((c) => !c.clarification &&
-        (c.status === "routing" || c.status === "delivering" || c.status === "working")).length
-      : 0;
-    this.emitEvent(t.order, { type: "order.closed", status, ...(linkedOpen > 0 ? { linkedOpen } : {}) });
-    this.noteChildClosed(t, status);
   }
 
   /**
@@ -5687,7 +5661,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (owner && current && (current.status === "routing" || current.status === "delivering" || current.status === "working")) {
       throw new RpcError("owned_elsewhere", `that Order belongs to Host ${owner}; cancel it there (\`cafe cancel ${threadId}\` on ${owner}). If ${owner} is gone for good, this copy stays open until that Host reports back.`);
     }
-    if (!t || current?.orderId !== orderId || t.status !== "open" || t.order.threadId !== threadId || t.order.from.host !== this.host) {
+    if (!t || current?.orderId !== orderId || t.state.status !== "open" || t.order.threadId !== threadId || t.order.from.host !== this.host) {
       throw new RpcError("stale_order", "that Order is no longer open on this Host");
     }
     const peer = auth.peer;
@@ -5714,7 +5688,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     // Capture the same local connection so a reconnect's initial idle status cannot confirm recovery.
     const observed = new Map<string, Peer>();
-    const waiting = [...t.targets.keys()].flatMap((id): CancelWaiting[] => {
+    const waiting = [...t.state.targets.keys()].flatMap((id): CancelWaiting[] => {
       const local = this.local.get(id);
       const rec = local ?? this.registry.get(id);
       const prompt = rec?.waitingFor;
@@ -5726,7 +5700,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         ...(abortable ? { omitTerminalActionHint: true } : {}) }];
     });
     this.emitEvent(t.order, { type: "order.cancelled", by: actor?.kind === "operator" ? "operator" : t.order.from.address }, { actor });
-    this.close(t, "cancelled");
+    this.orderInput(t, { kind: "command", command: "cancel" });
     const cascade = this.cascadeCancel(t.order.threadId, t.order.orderId, actor);
     const recovered = observed.size ? await this.observeCancelRecovery(observed) : [];
     return {
@@ -5792,11 +5766,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (children.length >= 10_000) partial = true;
       for (const child of children) {
         if (child.parentOrderId !== item.orderId) continue;
-        const open = [...this.tracking.values()].find((candidate) => candidate.status === "open" && candidate.order.threadId === child.threadId);
-        if (open && open.status === "open") {
+        const open = [...this.tracking.values()].find((candidate) => candidate.state.status === "open" && candidate.order.threadId === child.threadId);
+        if (open && open.state.status === "open") {
           if (open.order.from.host === this.host) {
             this.emitEvent(open.order, { type: "order.cancelled", by: open.order.from.address, reason: "parent_cancelled" }, { actor });
-            this.close(open, "cancelled");
+            this.orderInput(open, { kind: "command", command: "cancel" });
             cascaded.push({ threadId: child.threadId, orderId: open.order.orderId });
           } else {
             notInThisDaemon.push({ threadId: child.threadId, orderId: open.order.orderId, host: open.order.from.host });
@@ -5817,7 +5791,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   async drain(timeoutMs = 30_000): Promise<{ waitedMs: number; openThreads: number; retryable: string[] }> {
     this.draining = true;
     const start = Date.now();
-    const open = () => [...this.tracking.values()].filter((t) => t.status === "open");
+    const open = () => [...this.tracking.values()].filter((t) => t.state.status === "open");
     while (Date.now() - start < timeoutMs && open().length) await new Promise((r) => setTimeout(r, 200));
     const still = open();
     return { waitedMs: Date.now() - start, openThreads: still.length, retryable: [...new Set(still.map((t) => t.order.threadId))] };
@@ -5842,14 +5816,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!meta) throw new RpcError("not_found", `unknown thread ${threadId}`);
     const orderId = p.orderId;
     const t = this.tracking.get(orderId);
-    if (!t || meta.orderId !== orderId || t.status !== "open" || t.order.threadId !== threadId || t.order.from.host !== this.host) {
+    if (!t || meta.orderId !== orderId || t.state.status !== "open" || t.order.threadId !== threadId || t.order.from.host !== this.host) {
       throw new RpcError("not_open", `order ${orderId} is not open on this daemon`);
     }
-    const ids = this.registry.resolve(this.normalizeAddress(p.agent)).filter((id) => t.targets.has(id));
+    const ids = this.registry.resolve(this.normalizeAddress(p.agent)).filter((id) => t.state.targets.has(id));
     if (ids.length !== 1) throw new RpcError("bad_request", `${p.agent} must identify one target of this Order`);
     const targetId = ids[0]!;
-    if (t.targets.get(targetId) === "done") throw new RpcError("target_already_final", "the target already has a terminal result");
-    if (p.final === false && t.targets.get(targetId) === "failed") throw new RpcError("target_already_final", "a failed target cannot receive an interim update");
+    if (t.state.targets.get(targetId) === "done") throw new RpcError("target_already_final", "the target already has a terminal result");
+    if (p.final === false && t.state.targets.get(targetId) === "failed") throw new RpcError("target_already_final", "a failed target cannot receive an interim update");
     const attachments = p.attachments?.length ? this.commitAttachments(p.attachments, threadId) : undefined;
     const actor = { kind: "operator" as const, principalId: this.store.putCallerPrincipal({ kind: "operator", credentialDigest: this.operatorKeyDigest, principalId: ulid() }) };
     this.emitEvent(t.order, {
@@ -6345,8 +6319,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const authenticatedReplay = !!opts.from?.hostIdentity || opts.replaying === true;
     if (closed && !allowsEventAfterClose(env, closed, authenticatedReplay)) return { kind: "skipped" };
     const tracking = this.tracking.get(env.orderId);
-    const targetAlreadyFailed = !opts.skipTrack && tracking?.status === "open" && "agentId" in event &&
-      typeof event.agentId === "string" && tracking.targets.get(event.agentId) === "failed";
+    const targetAlreadyFailed = !opts.skipTrack && tracking?.state.status === "open" && "agentId" in event &&
+      typeof event.agentId === "string" && tracking.state.targets.get(event.agentId) === "failed";
     const disposition = prepareEventDisposition(event, targetAlreadyFailed);
     if (disposition === "skip") return { kind: "skipped" };
     let kind: WrittenEvent["kind"] = disposition === "live-only" ? "live-only" : "unlogged";
@@ -6481,14 +6455,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     else if (env.event.type === "order.replied" && env.event.final && orderReplyView(env.event) && env.event.source !== "operator") this.recordOutcome(env, env.event.agentId, "answered");
     else if (env.event.type === "order.declined" && !env.event.skipped) this.recordOutcome(env, env.event.agentId, "declined", env.event.unavailable);
     else if (env.event.type === "order.failed" && env.event.agentId) this.recordOutcome(env, env.event.agentId, "failed");
-    if (!opts.skipTrack) this.track(env);
+    if (!opts.skipTrack) {
+      const tracked = this.tracking.get(env.orderId);
+      if (tracked) this.orderInput(tracked, { kind: "event", env });
+    }
   }
 
   private acceptAgentFinal(t: Tracking, env: ThreadEnvelope): void {
     const reply = env.event;
     if (reply.type !== "order.replied" || !reply.final || !reply.awaitingOwner || reply.auditOnly || !reply.assignmentId ||
-        t.status !== "open" || t.order.from.host !== this.host) return;
-    const state = t.targets.get(reply.agentId);
+        t.state.status !== "open" || t.order.from.host !== this.host) return;
+    const state = t.state.targets.get(reply.agentId);
     if (!state || state === "done" || this.missingAssignmentEvidence(env)) return;
     this.emitEvent(t.order, {
       type: "order.final-accepted", agentId: reply.agentId, assignmentId: reply.assignmentId,
@@ -6851,18 +6828,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           });
         }
       }
-      const t: Tracking = {
-        order,
-        creation: { ...createdEnv, event: created },
-        assignments,
-        status: "open",
-        replied: false,
-        targets: new Map(),
-        candidates: [],
-        timers: new Map(),
-      };
-      this.tracking.set(order.orderId, t);
-      n++;
       const savedRoute = events.find((e) => e.event.type === "order.routed")?.event;
       const routed = savedRoute ?? (created.type === "order.replaced"
         ? { type: "order.routed" as const, decision: created.decision, deadlineAt: created.deadlineAt }
@@ -6870,54 +6835,47 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           ? { type: "order.routed" as const, decision: this.clarificationAnswerRoute(order.clarificationRecipient) }
           : undefined);
       const routedDeadlineAt = routed?.type === "order.routed" ? routed.deadlineAt : undefined;
-      t.deadlineAt = routedDeadlineAt ?? [...assignments.values()].find(({ assignment }) => assignment.deadlineAt !== undefined)?.assignment.deadlineAt;
-      if (order.needsHuman) {
-        this.close(t, "done");
-        continue;
-      }
-      if (!routed || routed.type !== "order.routed") {
-        this.emitEvent(order, { type: "order.failed", reason: "daemon restarted before routing finished" });
-        this.close(t, "failed");
-        continue;
-      }
       const variants = this.store.getOwnerDeliveryData<Record<string, string>>("variants", order.orderId, order.threadId);
-      t.decision = variants ? { ...routed.decision, variants } : routed.decision;
-      for (const id of routed.decision.targets) t.targets.set(id, "pending");
-      for (const id of assignments.keys()) t.targets.set(id, "pending");
-      for (const { event: ev } of events) {
-        if (ev.type === "order.delivered" && !t.targets.has(ev.agentId)) t.targets.set(ev.agentId, "pending");
-        else if (ev.type === "order.acked" && t.targets.get(ev.agentId) === "pending") t.targets.set(ev.agentId, "acked");
-        else if (orderReplyView(ev)?.final) {
-          t.targets.set(orderReplyView(ev)!.agentId, "done");
-          t.replied = true;
-        } else if (ev.type === "order.declined") t.targets.set(ev.agentId, "done");
-        else if (ev.type === "order.failed" && ev.agentId) t.targets.set(ev.agentId, "failed");
+      const decision = routed?.type === "order.routed" ? (variants ? { ...routed.decision, variants } : routed.decision) : undefined;
+      // The journal is folded through the same reducer the live path uses. The initial state carries
+      // the route (from the routed event, or a replacement's own decision) so the fold only replays
+      // per-target facts; `finalizeReplay` mints the termini the journal cannot contain.
+      const t: Tracking = {
+        order,
+        creation: { ...createdEnv, event: created },
+        assignments,
+        state: initialOrderState(order, {
+          ...(decision ? { decision, targets: [...decision.targets, ...assignments.keys()] } : {}),
+          ...(routedDeadlineAt ?? [...assignments.values()].find(({ assignment }) => assignment.deadlineAt !== undefined)?.assignment.deadlineAt
+            ? { deadlineAt: routedDeadlineAt ?? [...assignments.values()].find(({ assignment }) => assignment.deadlineAt !== undefined)!.assignment.deadlineAt! }
+            : {}),
+        }),
+        timers: new Map(),
+      };
+      this.tracking.set(order.orderId, t);
+      n++;
+      // A fold, not `orderInput`: historical effects must not run (no dispatches, no emits). The
+      // only effects a replay executes are the terminal ones `finalizeReplay` mints below.
+      {
+        const previous = this.activeTracking;
+        this.activeTracking = t;
+        try {
+          for (const env of events) t.state = reduceOrder(t.state, { kind: "event", env }, this.orderContext()).state;
+          t.state = reduceOrder(t.state, { kind: "resume" }, this.orderContext()).state;
+        } finally {
+          this.activeTracking = previous;
+        }
       }
-      t.candidates = routed.decision.candidates.filter((id) => !t.targets.has(id));
-      for (const [id, st] of t.targets) {
-        if (st === "pending" && created.type === "order.replaced" && assignments.has(id) && !this.wasDelivered(order, id, this.registry.get(id)?.host ?? this.host)) {
-          this.resumeReplacementDispatch(t, id);
-        } else if (st === "pending") this.armAck(t, id);
-        else if (st === "acked") this.armHeartbeat(t, id);
-      }
-      // A recovered Order gets the same idle/hard bounds as a fresh one (#181): last progress is
-      // reconstructed from the journal, so a Barista that keeps heartbeating after a restart is not
-      // failed on an absolute clock.
-      // Heartbeats are not persisted, so the journal's last ack can be older than the idle window
-      // even though the Barista is alive. Treat the restart as progress: a still-acked target gets
-      // one fresh idle window, and its heartbeat lease (re-armed below) still catches a dead one.
-      for (const { event: ev, at } of events) {
-        if (ev.type === "order.acked" || ev.type === "order.heartbeat" || ev.type === "order.replied") t.lastProgressAt = Math.max(t.lastProgressAt ?? 0, at);
-      }
-      if ([...t.targets.values()].some((st) => st === "acked")) t.lastProgressAt = Date.now();
-      const defaultMs = routed.decision.mode !== "unicast" || order.kind === "notice" ? this.timing.broadcastDeadlineMs : this.timing.unicastDeadlineMs;
-      t.deadlineAt ??= Math.min((t.lastProgressAt ?? order.createdAt) + (order.deadlineMs ?? defaultMs), order.createdAt + (this.timing.deadlineHardMs ?? Number.POSITIVE_INFINITY));
-      this.armDeadline(t);
+      const replay = finalizeReplay(t.state, this.orderContext());
+      t.state = replay.state;
+      // Fold-time emits are historical: the journal already holds them. Only the terminal states
+      // finalizeReplay had to mint are executed.
+      this.runOrderEffects(t, replay.effects.filter((effect) => effect.kind === "emit" || effect.kind === "close" || effect.kind === "clear"));
       for (const env of events) {
         if (env.event.type === "order.replied" && env.event.awaitingOwner) this.acceptAgentFinal(t, env);
         if (env.event.type === "order.final-accepted") this.recordOutcome(env, env.event.agentId, "answered");
       }
-      this.maybeClose(t);
+      this.armFromState(t);
       }
       const last = page.at(-1)!;
       cursor = { createdAt: last.createdAt, threadId: last.threadId };
@@ -7714,7 +7672,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // v4-20: a copy a person set aside may be deleted here, on a Root or a child.
     const setAside = this.mirrorOf(meta)?.state === "set_aside";
     // A set-aside copy skips only the status check; an Order this Host still tracks is never deleted.
-    if (this.tracking.get(meta.orderId)?.status === "open" || (!setAside && (meta.status === "routing" || meta.status === "delivering" || meta.status === "working"))) {
+    if (this.tracking.get(meta.orderId)?.state.status === "open" || (!setAside && (meta.status === "routing" || meta.status === "delivering" || meta.status === "working"))) {
       throw new RpcError("order_open", "cancel the open Order before deleting the Thread");
     }
     if (!setAside && meta.from.host !== this.host && !this.isRoot) throw new RpcError("not_owner", "delete the Thread on the Host that created it");
@@ -7731,7 +7689,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   prune(days: number, dryRun: boolean): { dryRun: boolean; cutoff: number; threads: number; bytes: number; agentEvents: number; oldest?: number } {
     const cutoff = Date.now() - days * 24 * 3600_000;
-    const open = new Set([...this.tracking.values()].filter((t) => t.status === "open").map((t) => t.order.threadId));
+    const open = new Set([...this.tracking.values()].filter((t) => t.state.status === "open").map((t) => t.order.threadId));
     const stale = this.store.staleThreads(cutoff).filter((m) => !open.has(m.threadId));
     const oldest = stale.reduce<number | undefined>((o, m) => (o === undefined || m.createdAt < o ? m.createdAt : o), undefined);
     if (dryRun) {
@@ -8878,7 +8836,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    */
   closingEvent(threadId: string, orderId: string): ThreadEnvelope | undefined {
     const live = this.tracking.get(orderId);
-    if (live && live.status === "open") return undefined;
+    if (live && live.state.status === "open") return undefined;
     const meta = this.metas.get(threadId) ?? this.store.getThread(threadId);
     return meta && this.store.readOrderClose(meta.file, orderId);
   }

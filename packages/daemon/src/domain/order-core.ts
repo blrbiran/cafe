@@ -51,6 +51,7 @@ export type OrderInput =
   | { kind: "event"; env: ThreadEnvelope }
   | { kind: "timer"; timer: "ack" | "heartbeat" | "deadline" | "grace"; agentId?: string }
   | { kind: "command"; command: "dispatch-start" | "dispatch-verified" | "cancel"; agentId?: string; by?: string }
+  | { kind: "command"; command: "finish"; status: "done" | "failed" | "cancelled" }
   | { kind: "command"; command: "fail-target"; agentId: string; reason: string; emit: boolean }
   | { kind: "command"; command: "ensure-target"; agentId: string }
   | { kind: "resume" };
@@ -104,7 +105,10 @@ function deadlineFor(state: OrderState, timing: OrderTiming): number | undefined
 }
 
 function withDeadline(state: OrderState, timing: OrderTiming): OrderState {
-  const hardDeadlineAt = state.hardDeadlineAt ?? (state.status === "open" ? state.order.createdAt + (timing.deadlineHardMs ?? Number.POSITIVE_INFINITY) : undefined);
+  // A notice is bounded by its own broadcast window; `armDeadline` never applied the hard cap to it.
+  const hardDeadlineAt = state.order.kind === "notice"
+    ? state.hardDeadlineAt
+    : state.hardDeadlineAt ?? (state.status === "open" ? state.order.createdAt + (timing.deadlineHardMs ?? Number.POSITIVE_INFINITY) : undefined);
   const next = hardDeadlineAt === state.hardDeadlineAt ? state : { ...state, hardDeadlineAt };
   const deadlineAt = deadlineFor(next, timing);
   return deadlineAt === next.deadlineAt ? next : { ...next, deadlineAt };
@@ -155,6 +159,15 @@ function onEvent(state: OrderState, env: ThreadEnvelope, ctx: OrderContext): { s
     }
   }
   switch (ev.type) {
+    case "order.routed": {
+      // Creation emits this after the route is decided; a replay folds it from the journal. The
+      // replacement path never emits it (its decision is carried by `order.replaced`), so this is a
+      // no-op there.
+      if (state.decision) break;
+      const targets = new Map(state.targets);
+      for (const id of ev.decision.targets) if (!targets.has(id)) targets.set(id, "pending");
+      return { state: withDeadline({ ...state, decision: ev.decision, targets, candidates: [...ev.decision.candidates] }, ctx.timing), effects };
+    }
     case "order.acked": {
       if (state.targets.get(ev.agentId) !== "pending") break;
       const targets = new Map(state.targets);
@@ -281,7 +294,7 @@ function onTimer(state: OrderState, timer: "ack" | "heartbeat" | "deadline" | "g
 
 function onCommand(state: OrderState, input: Extract<OrderInput, { kind: "command" }>, ctx: OrderContext): { state: OrderState; effects: OrderEffect[] } {
   const effects: OrderEffect[] = [];
-  if (state.status !== "open" && input.command !== "cancel") return { state, effects };
+  if (state.status !== "open" && input.command !== "finish") return { state, effects };
   switch (input.command) {
     case "dispatch-start": {
       if (!input.agentId) return { state, effects };
@@ -312,6 +325,12 @@ function onCommand(state: OrderState, input: Extract<OrderInput, { kind: "comman
       effects.push({ kind: "clear" });
       effects.push({ kind: "close", status: "cancelled" });
       return { state: { ...state, status: "cancelled" }, effects };
+    }
+    case "finish": {
+      if (state.status !== "open") return { state, effects };
+      effects.push({ kind: "clear" });
+      effects.push({ kind: "close", status: input.status });
+      return { state: { ...state, status: input.status }, effects };
     }
   }
 }
@@ -346,17 +365,19 @@ export function reduceOrder(state: OrderState, input: OrderInput, ctx: OrderCont
  */
 export function finalizeReplay(state: OrderState, ctx: OrderContext): { state: OrderState; effects: OrderEffect[] } {
   const effects: OrderEffect[] = [];
-  if (state.status !== "open") return { state, effects };
+  // A settled fold already produced its close effect, which the replay dropped. Return it again;
+  // the shell's close is idempotent (journal close check + one-shot guard).
+  if (state.status !== "open") return { state, effects: [{ kind: "close", status: state.status }] };
   if (state.order.needsHuman) {
     effects.push({ kind: "close", status: "done" });
-    return { state: { ...state, status: "done" }, effects };
+    return { state: { ...state, status: "done", deadlineAt: undefined, hardDeadlineAt: undefined }, effects };
   }
   // A replacement carries its route in `created.decision`; only an Order with no route at all was
   // interrupted before routing finished (`recover()` 6878-6882).
   if (!state.decision) {
     effects.push({ kind: "emit", event: { type: "order.failed", reason: "daemon restarted before routing finished" } });
     effects.push({ kind: "close", status: "failed" });
-    return { state: { ...state, status: "failed" }, effects };
+    return { state: { ...state, status: "failed", deadlineAt: undefined, hardDeadlineAt: undefined }, effects };
   }
   const settled = settle(state, effects);
   return { state: settled, effects };

@@ -19,8 +19,8 @@ describe("daemon stop and late socket close", () => {
       const c = await customer(d.addr);
       const order = await c.ask({ body: "hold this", to: "busy" });
       await waitFor(() => d.daemon.thread(order.threadId)?.meta.status === "working");
-      const tracking = (d.daemon as unknown as { tracking: Map<string, { targets: Map<string, string> }> }).tracking;
-      const targets = [...tracking.values()].find((t) => t.targets.has(b.rec!.agentId))!.targets;
+      const tracking = (d.daemon as unknown as { tracking: Map<string, { state: { targets: Map<string, string> } }> }).tracking;
+      const targets = [...tracking.values()].find((t) => t.state.targets.has(b.rec!.agentId))!.state.targets;
       await d.stop();
       await new Promise((r) => setTimeout(r, 300));
       b.client.close();

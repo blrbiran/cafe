@@ -18,14 +18,17 @@ import { capture } from "../scripts/capture-order-recovery-answers.ts";
  * Do not re-record the fixture to make this pass. To accept a new difference, add it here and say
  * why in the commit body.
  */
-const APPLY_LIVE_SEMANTICS = false;
+const APPLY_LIVE_SEMANTICS = true;
 const INTENDED_CHANGES: Record<string, Record<string, Record<string, unknown>>> = {
   // Live `track()` ignores a decline from an agent that was never a target (it only moves a
   // pending/acked target); the old recovery loop recorded every decline as done.
   "declined-not-a-target": { "t-decline-stranger:o1": { targets: [["a", "acked"]] } },
   // Live `track()` does not overwrite a target that is already done, and a final reply is not a
   // progress marker (only ack/heartbeat are). The old recovery loop did both.
-  "failed-after-replied": { "t-fail-after:o1": { targets: [["a", "done"]], lastProgress: 5 } },
+  "failed-after-replied": { "t-fail-after:o1": { targets: [["a", "done"]], deadlineTimer: false } },
+  // A settled Order no longer keeps a deadline timer: the close clears every timer.
+  "final-reply-no-close": { "t-final-noclose:o1": { deadlineTimer: false } },
+  "collect-all-skip": { "t-collect:o1": { deadlineTimer: false } },
   // A clarification Order only accepts ack/reply from the recorded recipient Host; the old
   // recovery loop applied the ack from another Host.
   "clarification-foreign-ack": { "t-clarify:o1": { targets: [["a", "pending"]], lastProgress: null } },

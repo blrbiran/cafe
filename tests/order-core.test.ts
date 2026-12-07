@@ -228,7 +228,8 @@ describe("OrderCore replay rules", () => {
     expect(state.status).toBe("done"); // live semantics settle inside the reducer
     const { state: next, effects } = finalizeReplay(state, context());
     expect(next.status).toBe("done");
-    expect(effects).toEqual([]);
+    // The fold settled it; the close is re-minted so the shell can perform its terminal cleanup.
+    expect(effects).toContainEqual({ kind: "close", status: "done" });
   });
 
   it("arms leases from the final state and never arms grace", () => {
