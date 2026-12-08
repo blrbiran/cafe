@@ -1,10 +1,9 @@
-import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { TeamSpec } from "@cafe/protocol";
 import { CafeClient, keepAlive } from "@cafe/protocol/client";
 import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
-import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
+import { FAST, barista, customer, identity, readState, startDaemon, untilClosed, useCleanup, waitFor } from "./helpers.ts";
 
 // v4-13: a team has one front door. `to: <team>` and a fresh message in the team channel reach
 // the orchestrator, never everyone; `broadcast` is the only way to wake the whole team; a
@@ -378,7 +377,7 @@ describe("team sessions (v4-13)", () => {
     const ok = await del();
     expect(ok.status, await ok.text()).toBe(200);
     expect(d.daemon.teams()).toHaveLength(0);
-    const saved = JSON.parse(readFileSync(join(d.home, "teams.json"), "utf8")) as Array<{ team: string; removed?: boolean }>;
+    const saved = readState(d.home, "teams.json") as Array<{ team: string; removed?: boolean }>;
     expect(saved.some((t) => t.team === "shop" && !t.removed)).toBe(false);
   });
 

@@ -127,6 +127,7 @@ import { Store, type MissingEventAuthority } from "./store.ts";
 import type { HostInviteRecord } from "./store/hosts.ts";
 import { allowsEventAfterClose, prepareEventDisposition } from "./event-preparation.ts";
 import { nextFollowupOutcome, redecideFollowupOutcome } from "./followup-outcome.ts";
+import { migrateStateFiles } from "./state-files.ts";
 import { summarize } from "./summary.ts";
 import { assignmentHash, verifyRelayProof } from "./orders/relay-proof.ts";
 import { describeFetchError } from "./net-errors.ts";
@@ -601,9 +602,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.hostId = this.store.hosts.getHostIdentityByHost(this.host)?.hostId ?? this.host;
       this.rootHostId = this.isRoot ? this.hostId : this.store.getKv<string>("rootHostId");
       this.rootBindings = new Map((this.store.getKv<HostIdentity[]>("rootHostBindings") ?? []).map((binding) => [binding.hostId, binding]));
-      this.rosterBook = new RosterBook(join(opts.home, "teams.json"), (m) => this.log(m));
+      this.rosterBook = new RosterBook(this.store, (m) => this.log(m));
       this.linkTable = new LinkTable({ kv: { get: (key) => this.store.getKv(key), set: (key, value) => this.store.setKv(key, value) }, idleMs: () => this.timing.linkIdleMs });
       this.rootAddresses = new RootAddresses({ kv: { get: (key) => this.store.getKv(key), set: (key, value) => this.store.setKv(key, value) } });
+      // Round 96 (#319 v12 §3.5): the state files move into cafe.db once, before anything reads them.
+      migrateStateFiles(this.store, (m) => this.log(m));
       this.rosterBook.load();
       // Digest cursors survive a restart; otherwise stored activity would be re-emitted (v4-11 review).
       // Every dependency is read when it is used (#319 v9 rule 6): `supervisor` is assigned after this
@@ -2258,7 +2261,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   revokeTeamPath(grantId: string): PathGrant {
-    const grant = revokeMemberPath(this.store.home, grantId, "revoked-pending");
+    const grant = revokeMemberPath(this.store, grantId, "revoked-pending");
     const owners = this.rosterOwners();
     for (const record of this.local.values()) {
       if (record.team !== grant.team || (record.member ?? record.name) !== grant.member || !record.teamChannel) continue;
@@ -2274,9 +2277,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   localTeamPathGrants(): PathGrant[] {
-    return readPathGrants(this.store.home).map((grant) => {
+    return readPathGrants(this.store).map((grant) => {
       if (grant.state !== "revoked-pending" || this.supervisor?.isStoppingTeamPath(grant.rosterRoot, grant.target)) return grant;
-      return revokeMemberPath(this.store.home, grant.grantId);
+      return revokeMemberPath(this.store, grant.grantId);
     });
   }
 
@@ -2318,7 +2321,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         throw new RpcError("team_launch_mismatch", "sync the team before opening this member's terminal");
       }
       if (this.supervisor.heldMembers(dir).includes(memberName)) throw new RpcError("team_launch_mismatch", "this member was held after a safety stop; run cafe team sync first");
-      const memberDir = validateMemberPath(this.store.home, dir, memberName, entry.dir).realPath;
+      const memberDir = validateMemberPath(this.store, dir, memberName, entry.dir).realPath;
       if (canonicalPathOrMissing(identity.cwd) !== memberDir) throw new RpcError("team_launch_mismatch", `open this member's terminal in ${memberDir}`);
       if (!identity.memberLaunchHash) throw new RpcError("team_terminal_outdated", "this terminal's cafe extension predates the daemon; install the current extension and reopen the terminal");
       if (identity.memberLaunchHash !== memberLaunchHash(dir, synced, entry, memberDir)) {
@@ -2332,7 +2335,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     let allowed: string | undefined;
     try {
       cwd = realpathSync(identity.cwd);
-      if (owner && member) allowed = validateMemberPath(this.store.home, owner, memberName, member.dir).realPath;
+      if (owner && member) allowed = validateMemberPath(this.store, owner, memberName, member.dir).realPath;
     } catch { /* fail closed on a stale or revoked path */ }
     // #228: separate "this terminal is in the wrong directory" from "this terminal runs an older
     // build". They need different next steps, and after an upgrade the second is the common one.
@@ -2365,7 +2368,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const owner = this.rosterOwnerOf(key);
     if (!owner) return false;
     try {
-      const expected = validateMemberPath(this.store.home, owner, memberName, member.dir).realPath;
+      const expected = validateMemberPath(this.store, owner, memberName, member.dir).realPath;
       return realpathSync(identity.cwd) !== expected;
     } catch {
       return false;
@@ -2477,7 +2480,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!existsSync(newFile) || createHash("sha256").update(readFileSync(newFile)).digest("hex") !== targetHash) {
       throw new RpcError("conflict", "destination roster changed during relocation; retry with the current file");
     }
-    for (const member of team.members) validateMemberPath(this.store.home, destination, member.name, member.dir);
+    for (const member of team.members) validateMemberPath(this.store, destination, member.name, member.dir);
     let result: Awaited<ReturnType<NonNullable<Daemon["supervisor"]>["relocateTeam"]>>;
     try {
       result = await this.supervisor.relocateTeam({
@@ -2503,7 +2506,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     const destinationTeam = TeamLaunchSpec.safeParse(relocation.targetSpec);
     if (!destinationTeam.success) throw new RpcError("bad_request", destinationTeam.error.message);
-    for (const member of destinationTeam.data.members) validateMemberPath(this.store.home, relocation.toPath, member.name, member.dir);
+    for (const member of destinationTeam.data.members) validateMemberPath(this.store, relocation.toPath, member.name, member.dir);
     if (Object.entries(owners).some(([key, path]) => key !== relocation.ownerKey && canonicalPathOrMissing(path) === relocation.toPath)) {
       throw new RpcError("conflict", "destination acquired a different roster owner during relocation");
     }
@@ -2512,7 +2515,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.quarantineTeamRoster(relocation.fromPath);
       this.store.setKv("rosterOwners", { ...owners, [relocation.ownerKey]: relocation.toPath });
     }
-    for (const grant of readPathGrants(this.store.home)) if (grant.rosterRoot === relocation.fromPath && grant.state !== "revoked") revokeMemberPath(this.store.home, grant.grantId);
+    for (const grant of readPathGrants(this.store)) if (grant.rosterRoot === relocation.fromPath && grant.state !== "revoked") revokeMemberPath(this.store, grant.grantId);
     const ids = this.store.getKv<Record<string, string>>("rosterRootIds") ?? {};
     const { [relocation.fromPath]: _sourceId, ...otherIds } = ids;
     this.store.setKv("rosterRootIds", { ...otherIds, [relocation.toPath]: relocation.rosterRootId });
@@ -2537,7 +2540,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const launches: Array<{ name: string; cwd: string; hash: string }> = [];
     try {
       for (const member of team.members) {
-        const { realPath } = validateMemberPath(this.store.home, canonical, member.name, member.dir);
+        const { realPath } = validateMemberPath(this.store, canonical, member.name, member.dir);
         if (member.mode === "tui") launches.push({ name: member.name, cwd: realPath, hash: memberLaunchHash(canonical, team, member, realPath) });
       }
     } catch (err) {
@@ -2607,6 +2610,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const host = opts.host ?? this.host;
     const owners = this.rosterOwners();
     const purged: string[] = [];
+    const purgedKeys: string[] = [];
     const wouldPurge: string[] = [];
     const skipped: Array<{ team: string; channel: string; reason: string }> = [];
     // #317: every Thread of the channel counts, not the newest page (a follow-up reopens an old one).
@@ -2642,12 +2646,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (opts.dryRun) wouldPurge.push(name);
       else {
         this.supervisor?.dropTeamRecords(t.team, t.channel);
-        this.rosterBook.delete(key);
+        purgedKeys.push(key);
         purged.push(name);
       }
     }
     if (!opts.dryRun && purged.length) {
-      this.rosterBook.save();
+      this.rosterBook.deleteMany(purgedKeys);
       // A child cannot broadcast; the Root stores the purge and re-broadcasts the absence is implied
       // by the tombstone never returning. Only log here — peers drop a purged record on next sync.
       this.log(`purged ${purged.length} team tombstone(s): ${purged.join(", ")}`);
@@ -3064,14 +3068,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (config.length) saveConfig(this.config, this.store.home);
     // A forgotten Host's rosters must not linger: a stale member name could make a bare team
     // address ambiguous or resolve to a machine that is no longer part of the network.
-    let droppedTeams = 0;
-    for (const [key] of this.rosterBook.entries()) {
-      if (key.startsWith(`${host}/`)) {
-        this.rosterBook.delete(key);
-        droppedTeams++;
-      }
-    }
-    if (droppedTeams) this.rosterBook.save();
+    this.rosterBook.deleteMany(this.rosterBook.entries().map(([key]) => key).filter((key) => key.startsWith(`${host}/`)));
     this.emitDaemons();
     for (const child of this.children.values()) child.notify(Methods.hostForgotten, { host });
     this.log(`forgot host ${host} (${ids.length} agent(s)${config.length ? `; ${config.join(", ")}` : ""})`);

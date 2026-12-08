@@ -6,6 +6,7 @@ import { afterEach } from "vitest";
 import { CafeClient, keepAlive, type OrderHandle } from "@cafe/protocol/client";
 import type { AgentIdentity, ThreadEnvelope } from "@cafe/protocol";
 import { runDaemon, type Running, type RunOptions } from "@cafe/daemon";
+import { Store } from "../packages/daemon/src/store.ts";
 
 /**
  * A cleanup stack that runs after each test, last in first out (#319 v10 D1: 130 files each wrote
@@ -165,4 +166,67 @@ export async function waitFor(fn: () => boolean | Promise<boolean>, timeoutMs = 
 /** `waitFor` with an explicit base timeout and scale (used to test the scaling itself). */
 export async function scaledWaitFor(fn: () => boolean | Promise<boolean>, baseMs: number, scale: number): Promise<void> {
   return waitFor(fn, Math.round(baseMs * Math.max(1, scale)));
+}
+
+/**
+ * Round 96 (#319 v12 §3.7): the daemon's own state (Supervisor, rosters, path grants) lives in the
+ * home's cafe.db. Tests that used to read or write the state files go through these, with the same
+ * names and JSON shapes the files had. One Store per home, opened on first use.
+ */
+const stateStores = new Map<string, Store>();
+export function stateStore(home: string): Store {
+  let store = stateStores.get(home);
+  if (!store || store.isClosed) {
+    store = new Store(home);
+    stateStores.set(home, store);
+  }
+  return store;
+}
+
+type StateFileName = "baristas.json" | "baristas.runtime.json" | "team-write-scopes.json" | "team-sync.json" | "team-sync.dropped.json" | "team-relocations.json" | "teams.json" | "team-path-grants.json";
+
+export function readState<T = any>(home: string, file: StateFileName): T {
+  const s = stateStore(home);
+  switch (file) {
+    case "baristas.json": return s.state.list("barista_specs") as T;
+    case "baristas.runtime.json": return Object.values(s.state.map("barista_runtime")) as T;
+    case "team-write-scopes.json": return s.state.list("team_write_scopes") as T;
+    case "team-sync.json": return s.state.map("team_sync") as T;
+    case "team-sync.dropped.json": return s.state.dropped() as T;
+    case "team-relocations.json": {
+      const pending = s.getKv("teamRelocationPending");
+      return { relocatedRoots: s.state.map("team_relocated_roots"), ...(pending ? { pending } : {}) } as T;
+    }
+    case "teams.json": return Object.values(s.state.map("team_rosters")) as T;
+    case "team-path-grants.json": return s.state.list("team_path_grants") as T;
+  }
+}
+
+/** Whether a state that used to be a file has ever been written (the file existed). */
+export function hasState(home: string, file: StateFileName): boolean {
+  const s = stateStore(home);
+  if (file === "team-write-scopes.json") return s.getKv("rosterWriteScopesBootstrapped") === true;
+  if (file === "teams.json") return s.getKv("rosterBookLoaded") === true;
+  const value = readState(home, file);
+  return Array.isArray(value) ? value.length > 0 : Object.keys(value as object).length > 0;
+}
+
+export function writeState(home: string, file: StateFileName, value: unknown): void {
+  const s = stateStore(home);
+  s.durably(() => {
+    switch (file) {
+      case "baristas.json": return s.state.replaceList("barista_specs", value as unknown[]);
+      case "baristas.runtime.json": return s.state.replaceMap("barista_runtime", Object.fromEntries((value as Array<{ pid: number }>).map((e) => [String(e.pid), e])));
+      case "team-write-scopes.json": s.state.replaceList("team_write_scopes", value as unknown[]); return s.setKv("rosterWriteScopesBootstrapped", true);
+      case "team-sync.json": return s.state.replaceMap("team_sync", value as Record<string, unknown>);
+      case "team-sync.dropped.json": for (const e of value as Array<{ at: number; state: unknown }>) s.state.appendDropped(e.at, e.state); return;
+      case "team-relocations.json": {
+        const v = value as { relocatedRoots: Record<string, unknown>; pending?: unknown };
+        s.state.replaceMap("team_relocated_roots", v.relocatedRoots);
+        return v.pending ? s.setKv("teamRelocationPending", v.pending) : s.deleteKv("teamRelocationPending");
+      }
+      case "teams.json": s.state.replaceMap("team_rosters", Object.fromEntries((value as Array<{ host: string; team: string; channel: string }>).map((r) => [`${r.host}/${r.team}/${r.channel}`, r]))); return s.setKv("rosterBookLoaded", true);
+      case "team-path-grants.json": return s.state.replaceList("team_path_grants", value as unknown[]);
+    }
+  });
 }

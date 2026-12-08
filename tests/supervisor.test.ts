@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { Supervisor } from "@cafe/daemon";
 import { readProcessStart } from "../packages/daemon/src/proc/processStart.ts";
-import { waitFor, tempDir } from "./helpers.ts";
+import { readState, tempDir, waitFor, writeState } from "./helpers.ts";
 
 const FAKE_PI = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "fake-pi.mjs");
 const SUPERVISE = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "supervise.ts");
@@ -86,8 +86,8 @@ describe("supervisor", () => {
     expect(started[0]?.warning).toContain("concurrency 3");
     await waitFor(() => pidsIn(pidfile).length === 1, 5000);
     expect(sup.list().every((w) => w.running)).toBe(true);
-    expect(JSON.parse(readFileSync(join(home, "baristas.json"), "utf8"))).toEqual([{ dir }]);
-    await waitFor(() => JSON.parse(readFileSync(join(home, "baristas.runtime.json"), "utf8")).length === 1, 5000);
+    expect(readState(home, "baristas.json")).toEqual([{ dir }]);
+    await waitFor(() => readState(home, "baristas.runtime.json").length === 1, 5000);
 
     // Worker output reaches the per-worker log.
     const log = sup.list()[0]!.log;
@@ -129,8 +129,8 @@ describe("supervisor", () => {
     stale.on("error", () => {});
     await waitFor(() => pidsIn(pidfile).length === 1, 5000);
     const startedAt = (await readProcessStart(stale.pid!))!;
-    writeFileSync(join(home, "baristas.json"), JSON.stringify([{ dir }]));
-    writeFileSync(join(home, "baristas.runtime.json"), JSON.stringify([{ dir, slot: 1, pid: stale.pid, startedAt }]));
+    writeState(home, "baristas.json", ([{ dir }]));
+    writeState(home, "baristas.runtime.json", ([{ dir, slot: 1, pid: stale.pid, startedAt }]));
 
     const sup = supervisor(home);
     const result = await sup.restore();
@@ -146,7 +146,7 @@ describe("supervisor", () => {
     const other = spawn(FAKE_PI, [], { detached: true, stdio: "ignore", env: process.env });
     other.on("error", () => {});
     await waitFor(() => pidsIn(pidfile).length === 1, 5000);
-    writeFileSync(join(home, "baristas.runtime.json"), JSON.stringify([{ dir: "/x", slot: 1, pid: other.pid, startedAt: "Mon Jan  1 00:00:00 2001" }]));
+    writeState(home, "baristas.runtime.json", ([{ dir: "/x", slot: 1, pid: other.pid, startedAt: "Mon Jan  1 00:00:00 2001" }]));
     const sup = supervisor(home);
     const result = await sup.restore();
     expect(result.reaped).toBe(0);
@@ -161,14 +161,13 @@ describe("supervisor", () => {
     await waitFor(() => pidsIn(pidfile).length === 1);
     const path = realpathSync(dir);
     const { dev, ino } = statSync(path, { bigint: true });
-    const runtime = join(home, "baristas.runtime.json");
-    writeFileSync(runtime, JSON.stringify([{ dir, slot: 1, pid: other.pid, startedAt: "not verified", writeScope: { path, ancestors: [`${dev}:${ino}`] } }]));
+    writeState(home, "baristas.runtime.json", [{ dir, slot: 1, pid: other.pid, startedAt: "not verified", writeScope: { path, ancestors: [`${dev}:${ino}`] } }]);
     const sup = supervisor(home);
     const result = await sup.restore();
     expect(result.reaped).toBe(0);
     expect(alive(other.pid!)).toBe(true);
     expect(() => sup.start({ dir, access: "workspace-write" })).toThrow(/still stopping/);
-    expect(JSON.parse(readFileSync(runtime, "utf8"))).toEqual([expect.objectContaining({ pid: other.pid })]);
+    expect(readState(home, "baristas.runtime.json")).toEqual([expect.objectContaining({ pid: other.pid })]);
   });
 
   it("a missing pi binary is refused by the read-only probe instead of hot-looping", async () => {

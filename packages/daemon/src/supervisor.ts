@@ -2,12 +2,13 @@ import { workerBaseEnv, workerEnv } from "./proc/worker-env.ts";
 import { defaultCliBin, defaultExtensionPath } from "./paths.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, type Stats } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadIdentity } from "@cafe/protocol/cafe-file";
 import { sameJson, TeamLaunchSpec, type HeadlessDialogCancellation, type MemberRunState, type TeamMember, type TeamSpec } from "@cafe/protocol";
-import { writeAtomic } from "./proc/atomic.ts";
+import { Store } from "./store.ts";
+import { migrateStateFiles } from "./state-files.ts";
 import { canonicalPathOrMissing, declaredMemberAccess, effectiveMemberAccess, validateMemberPath } from "./team-paths.ts";
 import { openWorkerLog, type RotatingLog } from "./proc/cappedLog.ts";
 import { WorkerLogFilter } from "./proc/logFilter.ts";
@@ -124,6 +125,12 @@ interface RuntimeEntry {
 
 export interface SupervisorOptions {
   home: string;
+  /**
+   * Round 96 (#319 v12 §3): where the Supervisor's state lives — the daemon passes its own Store (one
+   * connection per process). Without one (standalone tests, the fixture process) the Supervisor
+   * opens the home's Store itself, migrates any state files there, and closes it in `stopAll`.
+   */
+  store?: Store;
   daemonAddr: string;
   piBin?: string;
   extension?: string;
@@ -228,13 +235,8 @@ function agentKind(bin: string): "pi" | "omp" | undefined {
  */
 export class Supervisor {
   private workers: Worker[] = [];
-  private readonly file: string;
-  private readonly runtimeFile: string;
-  private readonly rosterWriteFile: string;
-  private readonly teamSyncFile: string;
-  private readonly relocationFile: string;
-  private relocationState: TeamRelocationState;
-  private rosterWriteScopes: RosterWriteScope[];
+  private readonly store: Store;
+  private readonly ownsStore: boolean;
   private readonly logDir: string;
   private readonly env: NodeJS.ProcessEnv;
   private readonly piBin: string;
@@ -252,23 +254,13 @@ export class Supervisor {
   private readonly trustUnverifiedRuntime: boolean;
 
   constructor(opts: SupervisorOptions) {
-    this.file = join(opts.home, "baristas.json");
-    this.runtimeFile = join(opts.home, "baristas.runtime.json");
-    this.rosterWriteFile = join(opts.home, "team-write-scopes.json");
-    this.teamSyncFile = join(opts.home, "team-sync.json");
-    this.relocationFile = join(opts.home, "team-relocations.json");
-    this.relocationState = existsSync(this.relocationFile)
-      ? JSON.parse(readFileSync(this.relocationFile, "utf8")) as TeamRelocationState
-      : { relocatedRoots: {} };
-    if (!this.relocationState || typeof this.relocationState.relocatedRoots !== "object" || Array.isArray(this.relocationState.relocatedRoots)) {
-      throw new Error(`invalid team relocation state in ${this.relocationFile}`);
-    }
-    this.rosterWriteScopes = existsSync(this.rosterWriteFile) ? JSON.parse(readFileSync(this.rosterWriteFile, "utf8")) as RosterWriteScope[] : [];
-    if (!Array.isArray(this.rosterWriteScopes) || this.rosterWriteScopes.some((entry) =>
-      typeof entry?.rosterDir !== "string" || typeof entry.member !== "string" ||
-      typeof entry.scope?.path !== "string" || !Array.isArray(entry.scope.ancestors) || entry.scope.ancestors.length === 0)) {
-      throw new Error(`invalid committed write scopes in ${this.rosterWriteFile}`);
-    }
+    this.ownsStore = !opts.store;
+    this.store = opts.store ?? new Store(opts.home);
+    if (this.ownsStore) migrateStateFiles(this.store, opts.log);
+    // Unreadable write scopes or relocation state stop the Supervisor here, as their files did
+    // (state-files.ts keeps the file and the error until it is fixed).
+    this.store.state.check("team-relocations.json");
+    this.store.state.check("team-write-scopes.json");
     this.logDir = join(opts.home, "logs");
     this.piBin = opts.piBin ?? process.env.CAFE_PI_BIN ?? "pi";
     this.extension = opts.extension ?? defaultExtensionPath();
@@ -346,26 +338,30 @@ export class Supervisor {
       }
     }
     if (Object.keys(states).length) this.writeSyncStates(this.syncStates());
-    if (this.relocationState.pending) {
-      const pending = this.relocationState.pending;
+    const relocating = this.relocationState.pending;
+    if (relocating) {
+      const pending = relocating;
       const live = pending.affectedGroups.filter((group) => probeGroup(group.pid) !== "gone");
       if (live.length) {
         for (const group of live) result.skipped.push(`${pending.fromPath}#${group.member}: relocation stop pending`);
       } else {
         try {
-          this.finishRelocationScopes(pending);
-          pending.phase = "committing";
-          this.saveRelocationState();
+          // One transaction: the moved scopes and the phase that says they moved (§3.4).
+          const scopes = this.finishRelocationScopes(pending);
+          this.store.durably(() => {
+            this.writeScopes(scopes);
+            this.writePendingRelocation({ ...pending, phase: "committing" });
+          });
         } catch (error) {
           result.skipped.push(`${pending.fromPath}: relocation recovery failed: ${(error as Error).message}`);
         }
       }
     }
-    if (existsSync(this.file)) {
+    {
       try {
         const savedStates = this.syncStates();
         const fenced = new Set(Object.values(savedStates).filter((state) => state.intent).map((state) => state.rosterDir));
-        for (const spec of JSON.parse(readFileSync(this.file, "utf8")) as BaristaSpec[]) {
+        for (const spec of this.store.state.list<BaristaSpec>("barista_specs")) {
           if (spec.team && (skipRemoved?.(spec.team.spec) || fenced.has(spec.team.rosterDir))) continue;
           // v4-31: a synced roster is restored from team-sync.json below, whatever this file says (#298).
           if (spec.team && savedStates[spec.team.rosterDir]) continue;
@@ -452,17 +448,19 @@ export class Supervisor {
     const dropped = Object.entries(states).filter(([dir, state]) => (!onlyDir || dir === onlyDir) && state.spec.name === team &&
       (channel === undefined || state.spec.channel === channel) && !this.workers.some((worker) => worker.rosterDir === dir) && !this.hasRetiringTeamGroup(dir));
     if (!dropped.length) return [];
-    const archive = join(this.home, "team-sync.dropped.json");
-    const previous = existsSync(archive) ? JSON.parse(readFileSync(archive, "utf8")) : [];
-    writeAtomic(archive, JSON.stringify([...previous, ...dropped.map(([, state]) => ({ at: Date.now(), state }))], null, 2), true);
+    this.store.state.check("team-sync.dropped.json");
     const directories = new Set(dropped.map(([dir]) => dir));
-    if (existsSync(this.file)) {
-      const saved = JSON.parse(readFileSync(this.file, "utf8")) as BaristaSpec[];
-      const remaining = saved.filter((spec) => !spec.team || !directories.has(canonicalPathOrMissing(spec.team.rosterDir)));
-      if (remaining.length !== saved.length) writeAtomic(this.file, JSON.stringify(remaining, null, 2), true);
-    }
+    const saved = this.store.state.list<BaristaSpec>("barista_specs");
+    const remaining = saved.filter((spec) => !spec.team || !directories.has(canonicalPathOrMissing(spec.team.rosterDir)));
     for (const dir of directories) delete states[dir];
-    this.writeSyncStates(states);
+    // One transaction: the archive, the saved specs and the sync states (the file version could
+    // archive and then fail halfway).
+    this.store.durably(() => {
+      const at = Date.now();
+      for (const [, state] of dropped) this.store.state.appendDropped(at, state);
+      if (remaining.length !== saved.length) this.store.state.replaceList("barista_specs", remaining);
+      this.store.state.replaceMap("team_sync", states);
+    });
     return [...directories];
   }
 
@@ -510,7 +508,7 @@ export class Supervisor {
 
   /** Migrate all saved authoritative local rosters before restoring or admitting workers. */
   bootstrapRosterWriteScopes(rosters: Array<{ directory: string; team: TeamSpec }>): void {
-    if (existsSync(this.rosterWriteFile)) return;
+    if (this.store.getKv<boolean>("rosterWriteScopesBootstrapped") === true) return;
     let scopes: RosterWriteScope[] = [];
     for (const { directory, team } of rosters) {
       // v4-24 (review r50): one roster that cannot be reserved (a default writer meeting another
@@ -518,15 +516,13 @@ export class Supervisor {
       try { scopes = this.prepareRosterWriteScopes(directory, team, scopes); }
       catch (error) { this.log(`roster ${directory}: write scopes not reserved: ${(error as Error).message}`); }
     }
-    writeAtomic(this.rosterWriteFile, JSON.stringify(scopes, null, 2), true);
-    this.rosterWriteScopes = scopes;
+    this.saveRosterWriteScopes(scopes);
   }
 
   /** Keep all configured managed write scopes, including members omitted from a partial start. */
   commitRosterWriteScopes(rosterDir: string, team: TeamSpec): void {
     const next = this.prepareRosterWriteScopes(rosterDir, team, this.rosterWriteScopes);
-    writeAtomic(this.rosterWriteFile, JSON.stringify(next, null, 2), true);
-    this.rosterWriteScopes = next;
+    this.saveRosterWriteScopes(next);
   }
 
   private prepareRosterWriteScopes(rosterDir: string, team: TeamSpec, current: RosterWriteScope[], stopping?: ReadonlySet<string>): RosterWriteScope[] {
@@ -543,7 +539,7 @@ export class Supervisor {
     };
     for (const member of team.members) {
       if (member.mode !== "tui" && effectiveMemberAccess(member, team.members) !== "write") continue;
-      const scope = captureWriteScope(validateMemberPath(this.home, root, member.name, member.dir).realPath);
+      const scope = captureWriteScope(validateMemberPath(this.store, root, member.name, member.dir).realPath);
       const prior = member.mode === "tui" ? current.find((entry) => entry.rosterDir === root && entry.member === member.name &&
         entry.tui && !entry.tui.stale && entry.scope.path === scope.path && entry.scope.ancestors[0] === scope.ancestors[0])?.tui : undefined;
       const tui = member.mode === "tui" ? prior ?? { reservationId: randomUUID(), stale: false } : undefined;
@@ -589,8 +585,7 @@ export class Supervisor {
       return { ...entry, tui: { ...entry.tui, stale: true } };
     });
     if (reservations.length) {
-      writeAtomic(this.rosterWriteFile, JSON.stringify(next, null, 2), true);
-      this.rosterWriteScopes = next;
+      this.saveRosterWriteScopes(next);
     }
     return reservations;
   }
@@ -598,8 +593,7 @@ export class Supervisor {
   releaseTuiReservation(reservationId: string): boolean {
     const next = this.rosterWriteScopes.filter((entry) => !(entry.tui?.stale && entry.tui.reservationId === reservationId));
     if (next.length === this.rosterWriteScopes.length) return false;
-    writeAtomic(this.rosterWriteFile, JSON.stringify(next, null, 2), true);
-    this.rosterWriteScopes = next;
+    this.saveRosterWriteScopes(next);
     return true;
   }
 
@@ -643,24 +637,17 @@ export class Supervisor {
    * write it back. Read on every Agent registration and team operation (51 call sites).
    */
   private syncStates(): Record<string, TeamSyncState> {
-    let stat: Stats;
-    try {
-      stat = statSync(this.teamSyncFile);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
-      throw error;
-    }
-    const signature = `${stat.size}:${stat.mtimeMs}:${stat.ino}`;
-    if (this.syncCache?.signature !== signature) {
-      const states = JSON.parse(readFileSync(this.teamSyncFile, "utf8")) as Record<string, TeamSyncState>;
-      if (!states || typeof states !== "object" || Array.isArray(states)) throw new Error(`invalid team sync state in ${this.teamSyncFile}`);
-      for (const [dir, state] of Object.entries(states)) states[dir] = this.migrateSyncState(state);
-      this.syncCache = { signature, states };
-    }
-    return structuredClone(this.syncCache.states);
+    // Round 96 (#319 v12 §3): read from cafe.db, migrated per state on read (never rewritten by a
+    // read), cached until any state write here or on another connection; every caller gets its own
+    // copy because callers edit the result and write it back.
+    this.store.state.check("team-sync.json");
+    const states = this.store.state.cached("team_sync", () => {
+      const raw = this.store.state.map<TeamSyncState>("team_sync");
+      for (const [dir, state] of Object.entries(raw)) raw[dir] = this.migrateSyncState(state);
+      return raw;
+    });
+    return structuredClone(states);
   }
-
-  private syncCache?: { signature: string; states: Record<string, TeamSyncState> };
 
   /**
    * v4-32 (#311): an old state says only `wanted`, written by eight different paths. Nothing that is
@@ -718,10 +705,7 @@ export class Supervisor {
   }
 
   private writeSyncStates(states: Record<string, TeamSyncState>): void {
-    writeAtomic(this.teamSyncFile, JSON.stringify(states, null, 2), true);
-    // The next read re-stats; dropping the cache only after a successful write keeps a failed write
-    // from leaving memory ahead of the file.
-    this.syncCache = undefined;
+    this.store.durably(() => this.store.state.replaceMap("team_sync", states));
   }
 
   private registrationChanged(before: TeamSpec, old: TeamMember, after: TeamSpec, next: TeamMember): boolean {
@@ -765,7 +749,7 @@ export class Supervisor {
     for (const member of team.members) merged.set(member.name, member);
     const members = { ...(prior?.members ?? {}) };
     for (const member of team.members) {
-      const launchHash = this.launchHash(team, member, validateMemberPath(this.home, rosterDir, member.name, member.dir).realPath);
+      const launchHash = this.launchHash(team, member, validateMemberPath(this.store, rosterDir, member.name, member.dir).realPath);
       members[member.name] = { launchHash };
     }
     const spec = { ...prior?.spec, ...team, members: [...merged.values()] } as TeamSpec;
@@ -809,7 +793,7 @@ export class Supervisor {
     for (const member of team.members) {
       if (member.mode !== "tui" && this.hasRetiringTeamGroup(dir, member.name)) throw new Error(`${member.name} has a worker still stopping`);
     }
-    const validatedPaths = new Map(team.members.map((member) => [member.name, validateMemberPath(this.home, dir, member.name, member.dir).realPath]));
+    const validatedPaths = new Map(team.members.map((member) => [member.name, validateMemberPath(this.store, dir, member.name, member.dir).realPath]));
     for (const member of team.members) {
       const running = this.workers.find((worker) => worker.rosterDir === dir && worker.member === member.name && !worker.failed);
       if (!running) continue;
@@ -933,7 +917,7 @@ export class Supervisor {
     const spec = TeamLaunchSpec.parse(requested);
     const dir = realpathSync(rosterDir);
     if (this.relocationFenceBlocks(dir)) throw new Error(`team directory ${dir} is fenced by a roster relocation`);
-    const paths = new Map(spec.members.map((member) => [member.name, validateMemberPath(this.home, dir, member.name, member.dir).realPath]));
+    const paths = new Map(spec.members.map((member) => [member.name, validateMemberPath(this.store, dir, member.name, member.dir).realPath]));
     const plan = this.teamSyncChanges(dir, spec, this.syncStates()[dir], paths);
     this.prepareRosterWriteScopes(dir, spec, this.rosterWriteScopes, new Set([...plan.stopped, ...plan.restarted]));
     return plan;
@@ -965,13 +949,13 @@ export class Supervisor {
       else if (worker.writeScope && effectiveMemberAccess(next, team.members) !== "write") revoked.add(name);
       try {
         if (!oldMember) throw new Error("missing committed member");
-        const oldPath = validateMemberPath(this.home, dir, name, oldMember.dir);
+        const oldPath = validateMemberPath(this.store, dir, name, oldMember.dir);
         if (oldPath.realPath !== worker.cwd || (prior?.members[name]?.launchHash && prior.members[name]!.launchHash !== this.launchHash(prior.spec, oldMember, oldPath.realPath))) {
           revoked.add(name);
         }
       } catch { revoked.add(name); }
       if (next) {
-        try { validateMemberPath(this.home, dir, next.name, next.dir); }
+        try { validateMemberPath(this.store, dir, next.name, next.dir); }
         catch { revoked.add(name); }
       }
     }
@@ -1027,7 +1011,7 @@ export class Supervisor {
     // intentionally already durable if an unrelated member fails this preflight.
     let resolved: Map<string, string>;
     try {
-      resolved = new Map(team.members.map((member) => [member.name, validateMemberPath(this.home, dir, member.name, member.dir).realPath]));
+      resolved = new Map(team.members.map((member) => [member.name, validateMemberPath(this.store, dir, member.name, member.dir).realPath]));
       const writers = team.members.filter((member) => member.mode !== "tui" && effectiveMemberAccess(member, team.members) === "write");
       for (const [index, member] of writers.entries()) {
         const scope = captureWriteScope(resolved.get(member.name)!);
@@ -1151,7 +1135,7 @@ export class Supervisor {
       if (!member || member.mode !== "headless") return true;
       if (worker.writeScope && effectiveMemberAccess(member, team!.members) !== "write") return true;
       try {
-        const path = validateMemberPath(this.home, canonical, member.name, member.dir).realPath;
+        const path = validateMemberPath(this.store, canonical, member.name, member.dir).realPath;
         if (path !== worker.cwd) return true;
         return !!worker.writeScope && captureWriteScope(path).ancestors[0] !== worker.writeScope.ancestors[0];
       } catch { return true; }
@@ -1236,8 +1220,7 @@ export class Supervisor {
         committedHash: input.committedHash, targetHash: input.targetHash, targetSpec,
         affectedGroups, staleTuiReservationIds, phase: "relocating",
       };
-      this.relocationState.pending = relocation;
-      this.saveRelocationState();
+      this.savePendingRelocation(relocation);
     }
     input.quarantineSource?.();
     const selected = this.workers.filter((worker) => worker.rosterDir === fromPath);
@@ -1251,12 +1234,16 @@ export class Supervisor {
     }));
     if (pending.length) {
       relocation.phase = "stop-pending";
-      this.saveRelocationState();
+      this.savePendingRelocation(relocation);
       return { pending, relocation };
     }
-    this.finishRelocationScopes(relocation);
+    const scopes = this.finishRelocationScopes(relocation);
     relocation.phase = "committing";
-    this.saveRelocationState();
+    const committing = relocation;
+    this.store.durably(() => {
+      this.writeScopes(scopes);
+      this.writePendingRelocation(committing);
+    });
     return { pending, relocation };
   }
 
@@ -1269,37 +1256,68 @@ export class Supervisor {
     const state = states[relocation.fromPath];
     if (state) {
       const members = Object.fromEntries(relocation.targetSpec.members.map((member) => [member.name, {
-        launchHash: this.launchHash(relocation.targetSpec, member, validateMemberPath(this.home, relocation.toPath, member.name, member.dir).realPath),
+        launchHash: this.launchHash(relocation.targetSpec, member, validateMemberPath(this.store, relocation.toPath, member.name, member.dir).realPath),
       }]));
       states[relocation.toPath] = { ...state, rosterDir: relocation.toPath, spec: relocation.targetSpec, committedHash: relocation.targetHash, members };
       delete states[relocation.fromPath];
-      this.writeSyncStates(states);
     }
-    this.relocationState.relocatedRoots[relocation.fromPath] = relocation.toPath;
-    delete this.relocationState.pending;
-    this.saveRelocationState();
+    // One transaction: the moved sync state, the relocated root and the end of the pending relocation.
+    this.store.durably(() => {
+      if (state) this.store.state.replaceMap("team_sync", states);
+      this.store.state.put("team_relocated_roots", relocation.fromPath, relocation.toPath);
+      this.writePendingRelocation(undefined);
+    });
   }
 
   relocationFenceBlocks(path: string): boolean {
     return this.isRelocatedRoot(path) || this.relocationState.pending?.toPath === path;
   }
 
+  /**
+   * Round 96 (#319 v12 §3.3/§3.8 I4): read from cafe.db (cached until any state write), returned as a
+   * copy: a method takes it once, builds the next state and writes it with `durably`.
+   */
+  private get relocationState(): TeamRelocationState {
+    return structuredClone(this.store.state.cached("team_relocations", () => ({
+      relocatedRoots: this.store.state.map<string>("team_relocated_roots"),
+      pending: this.store.getKv<TeamRelocation>("teamRelocationPending"),
+    })));
+  }
+
+  private get rosterWriteScopes(): RosterWriteScope[] {
+    return structuredClone(this.store.state.cached("team_write_scopes", () => this.store.state.list<RosterWriteScope>("team_write_scopes")));
+  }
+
+  /** Every write of the scopes also records that they exist (it was the file's existence, review I3). */
+  private writeScopes(next: RosterWriteScope[]): void {
+    this.store.state.replaceList("team_write_scopes", next);
+    this.store.setKv("rosterWriteScopesBootstrapped", true);
+  }
+
+  private saveRosterWriteScopes(next: RosterWriteScope[]): void {
+    this.store.durably(() => this.writeScopes(next));
+  }
+
+  private writePendingRelocation(pending: TeamRelocation | undefined): void {
+    if (pending) this.store.setKv("teamRelocationPending", pending);
+    else this.store.deleteKv("teamRelocationPending");
+  }
+
+  private savePendingRelocation(pending: TeamRelocation | undefined): void {
+    this.store.durably(() => this.writePendingRelocation(pending));
+  }
+
   private isRelocatedRoot(path: string): boolean {
     return Object.hasOwn(this.relocationState.relocatedRoots, path) || this.relocationState.pending?.fromPath === path;
   }
 
-  private finishRelocationScopes(relocation: TeamRelocation): void {
+  /** The write scopes after a relocation (written by the caller with the relocation's phase). */
+  private finishRelocationScopes(relocation: TeamRelocation): RosterWriteScope[] {
     const stale = this.rosterWriteScopes.flatMap((entry) => {
       if (entry.rosterDir !== relocation.fromPath) return [entry];
       return entry.tui ? [{ ...entry, tui: { ...entry.tui, stale: true } }] : [];
     });
-    const next = this.prepareRosterWriteScopes(relocation.toPath, relocation.targetSpec, stale);
-    writeAtomic(this.rosterWriteFile, JSON.stringify(next, null, 2), true);
-    this.rosterWriteScopes = next;
-  }
-
-  private saveRelocationState(): void {
-    writeAtomic(this.relocationFile, JSON.stringify(this.relocationState, null, 2), true);
+    return this.prepareRosterWriteScopes(relocation.toPath, relocation.targetSpec, stale);
   }
 
   /**
@@ -1426,6 +1444,9 @@ export class Supervisor {
     for (const w of this.workers) this.kill(w);
     const deadline = Date.now() + this.graceMs + 500;
     while (groups.some((g) => probeGroup(g) === "present") && Date.now() < deadline) await sleep(50);
+    // A Store this Supervisor opened for itself (no daemon) closes with it; later process callbacks
+    // see it closed and skip their snapshot writes.
+    if (this.ownsStore) this.store.close();
   }
 
   // ---------------------------------------------------------------------------
@@ -1702,18 +1723,13 @@ export class Supervisor {
   private async reapStale(): Promise<{ reaped: number; skipped: string[] }> {
     const skipped: string[] = [];
     let reaped = 0;
-    let entries: RuntimeEntry[] = [];
-    try {
-      if (existsSync(this.runtimeFile)) entries = JSON.parse(readFileSync(this.runtimeFile, "utf8")) as RuntimeEntry[];
-    } catch {
-      skipped.push(`${this.runtimeFile}: unreadable`);
-    }
+    const entries: RuntimeEntry[] = Object.values(this.store.state.map<RuntimeEntry>("barista_runtime"));
     try {
       for (const state of Object.values(this.syncStates())) for (const group of state.intent?.affectedGroups ?? []) {
         if (!entries.some((entry) => entry.pid === group.pid)) entries.push({ dir: state.intent!.fromPath, slot: 1, pid: group.pid, startedAt: group.startedAt, writeScope: group.scope });
       }
     } catch {
-      skipped.push(`${this.teamSyncFile}: unreadable`);
+      skipped.push(`${join(this.home, "team-sync.json")}: unreadable`);
     }
     for (const entry of entries) {
       if (Number.isSafeInteger(entry.pid) && entry.pid > 0 && entry.writeScope &&
@@ -1764,7 +1780,22 @@ export class Supervisor {
       if (probeGroup(pid) === "gone") this.retiringWriters.delete(pid);
       else entries.set(pid, entry);
     }
-    writeAtomic(this.runtimeFile, JSON.stringify([...entries.values()], null, 2));
+    this.persistQuietly("worker groups", () => this.store.state.replaceMap("barista_runtime", Object.fromEntries([...entries].map(([pid, entry]) => [String(pid), entry]))));
+  }
+
+  /**
+   * The saved specs and live process groups are snapshots rewritten on every change, often from a
+   * process callback (an exit, a probe result) where a throw would be an uncaught exception (review
+   * I6). A failed write is logged and the next change writes the whole snapshot again; after the
+   * Store is closed (shutdown) there is nothing to write to.
+   */
+  private persistQuietly(what: string, write: () => void): void {
+    if (this.store.isClosed) return;
+    try {
+      this.store.durably(write);
+    } catch (error) {
+      this.log(`cannot save ${what}: ${(error as Error).message}`);
+    }
   }
 
   private save(): void {
@@ -1786,7 +1817,7 @@ export class Supervisor {
     }
     const specs: BaristaSpec[] = [...plain.values()];
     for (const [dir, t] of teams) specs.push({ dir, team: { rosterDir: dir, spec: { ...t.meta, members: t.members } } });
-    writeAtomic(this.file, JSON.stringify(specs, null, 2));
+    this.persistQuietly("Barista specs", () => this.store.state.replaceList("barista_specs", specs));
   }
 }
 

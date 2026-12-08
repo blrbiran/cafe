@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { runBridge } from "../packages/cli/src/bridge/barista.ts";
-import { customer, declineOf, replyOf, startDaemon, untilClosed, waitFor, useCleanup, tempDir } from "./helpers.ts";
+import { customer, declineOf, readState, replyOf, startDaemon, tempDir, untilClosed, useCleanup, waitFor } from "./helpers.ts";
 import { runCafe } from "./cli-runner.ts";
 
 // A running Codex session (the TUI) as a Barista: questions go into the session's queue; the test plays the TUI.
@@ -249,7 +249,7 @@ describe("supervised Codex TUI Barista", () => {
     expect(workers).toHaveLength(1);
     await waitFor(() => root.daemon.registry.all().some((r) => r.name === "tuicoder" && r.status === "idle"), 15_000);
     expect(root.daemon.registry.all().filter((r) => r.name === "tuicoder")).toMatchObject([{ mode: "tui", agent: "codex" }]);
-    expect(JSON.parse(readFileSync(join(root.home, "baristas.json"), "utf8"))).toMatchObject([{ dir, agent: "codex", tui: true }]);
+    expect(readState(root.home, "baristas.json")).toMatchObject([{ dir, agent: "codex", tui: true }]);
   }, 30_000);
 });
 

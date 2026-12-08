@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Peer } from "@cafe/protocol/peer";
-import { readFileSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startDaemon, waitFor, useCleanup } from "./helpers.ts";
+import { readState, startDaemon, useCleanup, waitFor } from "./helpers.ts";
 import { enrollTestChild } from "./tls-helpers.ts";
 
 const cleanup = useCleanup();
@@ -68,13 +68,13 @@ describe("durable Root roster compare-and-swap", () => {
     const renamedRequest = { rosterRootId: base.rosterRootId, baseRevision: 1, baseContentHash: hash1, revision: 2, contentHash: hash2, roster: renamedRoster, tombstones: [] };
     const renameAck = await uplink().request("team/rosterAck", renamedRequest);
     expect(renameAck).toEqual({ status: "ack", rosterRootId: base.rosterRootId, revision: 2, contentHash: hash2 });
-    const renamedRecords = JSON.parse(readFileSync(join(rootHome, "teams.json"), "utf8")) as Array<{ host: string; team: string; removed?: boolean; rosterRootId?: string }>;
+    const renamedRecords = readState(rootHome, "teams.json") as Array<{ host: string; team: string; removed?: boolean; rosterRootId?: string }>;
     expect(renamedRecords).toContainEqual(expect.objectContaining({ host: "cas-child", team: "shop", removed: true, rosterRootId: base.rosterRootId }));
     expect(root.daemon.teams()).toContainEqual(expect.objectContaining({ host: "cas-child", team: "shop-renamed", rosterRootId: base.rosterRootId }));
 
     await expect(uplink().request("team/rosterAck", { ...request, roster: record("other-host", base.rosterRootId, 1, hash1) })).rejects.toMatchObject({ code: "bad_identity" });
 
-    const persisted = JSON.parse(readFileSync(join(rootHome, "teams.json"), "utf8")) as Array<{ rosterRootId?: string; host: string; revision?: number; contentHash?: string }>;
+    const persisted = readState(rootHome, "teams.json") as Array<{ rosterRootId?: string; host: string; revision?: number; contentHash?: string }>;
     expect(persisted).toContainEqual(expect.objectContaining({ rosterRootId: base.rosterRootId, host: "cas-child", team: "shop-renamed", revision: 2, contentHash: hash2 }));
 
     const originalUplink = uplink();

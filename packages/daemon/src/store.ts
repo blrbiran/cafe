@@ -14,6 +14,7 @@ import { ArtifactRecords } from "./store/artifacts.ts";
 import { HostDirectory, type HostEnrollmentInput, type HostEnrollmentResult } from "./store/hosts.ts";
 import { RecipientInbox } from "./store/inbox.ts";
 import { ThreadRows } from "./store/threads.ts";
+import { DaemonState, stateSchema } from "./store/daemon-state.ts";
 import type { RecipientAssignmentReceipt, RecipientAssignmentRecord } from "./store/inbox.ts";
 import { orderCloseView } from "./event-preparation.ts";
 import { readJournalFile, type JournalPage } from "./journal-import.ts";
@@ -93,6 +94,8 @@ export class Store {
   readonly ownerDelivery: OwnerDeliveryData;
   /** Round 92 (#319 v9 C): authenticated events waiting for their Order/assignment evidence. */
   readonly pending: PendingEvents;
+  /** Round 96 (#319 v12 §3): the daemon's own state (Supervisor, rosters, path grants), one table each. */
+  readonly state: DaemonState;
   /**
    * Round 95 (#319 v11 §3): the one-way JSONL mirror. Only a Store that appends (the daemon's, under
    * the writer lease) ever schedules it; its cursor rides the next transaction (`flushMirrorCursor`).
@@ -142,6 +145,7 @@ export class Store {
     this.principals = new CallerPrincipals(this.db);
     this.ownerDelivery = new OwnerDeliveryData(this.db);
     this.pending = new PendingEvents(this.db);
+    this.state = new DaemonState(this.db);
     this.inbox = new RecipientInbox(this.db, {
       get: <T>(key: string) => this.getKv<T>(key),
       set: (key: string, value: unknown) => this.setKv(key, value),
@@ -638,6 +642,7 @@ export class Store {
       -- Round 95: an exact duplicate of UNIQUE(thread_id, seq)'s own index; every append wrote both.
       DROP INDEX IF EXISTS events_thread_seq;
     `);
+    this.db.exec(stateSchema());
     this.ensureEventColumns();
     this.rebuildEventTotalsIfNeeded();
     // Round 93 (write-amplification §2.5): a home first opened by this version starts its search
@@ -762,8 +767,8 @@ export class Store {
    * every event in the group has moved and nothing has left the process, so the daemon exits and
    * recovery rebuilds from what is durable. No after-commit action runs and the gate is not opened.
    */
-  commitGroup(): void {
-    if (!this.grouped) return;
+  commitGroup(): boolean {
+    if (!this.grouped) return true;
     this.grouped = false;
     try {
       this.control("COMMIT");
@@ -775,7 +780,7 @@ export class Store {
         if (this.db.isTransaction) this.control("ROLLBACK");
       } catch { /* the original error is the one that matters */ }
       this.onGroupFailed?.(error as Error);
-      return;
+      return false;
     }
     // The gate opens as soon as the COMMIT is done: the contract is "nothing leaves before its
     // COMMIT", and the JSONL export is not the authority. Releasing only after the after-commit
@@ -789,6 +794,38 @@ export class Store {
     } finally {
       this.draining = false;
     }
+    return true;
+  }
+
+  /**
+   * Round 96 (#319 v12 §3.4): run `fn` and have it committed by the time this returns — for the
+   * daemon's own state, where a process side effect (spawn, kill, a reply naming the result) follows
+   * the write, as it followed the old atomic file write. Outside a transaction this is
+   * `transaction(fn)`. Between two units of an open group it commits the group first (the outbound
+   * gate opens that much earlier; still nothing leaves before its COMMIT); a failed group COMMIT
+   * throws here so the side effect does not happen. Called inside a transaction body it throws: the
+   * caller would act before its write is durable.
+   */
+  durably<T>(fn: () => T): T {
+    if (this.closed) throw new Error("the store is closed");
+    if (this.db.isTransaction) {
+      if (!this.grouped || this.savepoints > 0) throw new Error("a durable write cannot run inside an open transaction body");
+      if (!this.commitGroup()) throw new Error("the open group failed to commit");
+    }
+    this.state.writing = true;
+    try {
+      return this.transaction(fn);
+    } catch (error) {
+      this.state.invalidate();
+      throw error;
+    } finally {
+      this.state.writing = false;
+    }
+  }
+
+  /** Whether `close()` ran (state writes from late process callbacks then become logged no-ops). */
+  get isClosed(): boolean {
+    return this.closed;
   }
 
   /**
@@ -1819,6 +1856,10 @@ export class Store {
 
   setKv(key: string, value: unknown): void {
     this.db.prepare("INSERT INTO kv(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(key, JSON.stringify(value));
+  }
+
+  deleteKv(key: string): void {
+    this.db.prepare("DELETE FROM kv WHERE key = ?").run(key);
   }
 
   /**

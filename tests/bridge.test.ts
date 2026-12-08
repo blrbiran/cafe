@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import { runBridge, type Access, type AgentKind } from "../packages/cli/src/bridge/barista.ts";
 import { claudeArgs } from "../packages/cli/src/bridge/claude.ts";
 import { refuseServerRequest } from "../packages/cli/src/bridge/codex.ts";
-import { customer, startDaemon, untilClosed, waitFor, useCleanup, tempDir } from "./helpers.ts";
+import { customer, readState, startDaemon, tempDir, untilClosed, useCleanup, waitFor } from "./helpers.ts";
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures");
 const BIN: Record<AgentKind, string> = { codex: join(FIX, "fake-codex.mjs"), claude: join(FIX, "fake-claude.mjs") };
@@ -189,6 +189,6 @@ describe("supervised native barista", () => {
     const res = await c.ask({ body: "hello", to: "supcoder" });
     const events = await untilClosed(c, res.threadId, res.orderId, 10_000);
     expect(replyOf(events)).toBe("turn=1 kind=fresh q=hello");
-    expect(JSON.parse(readFileSync(join(root.home, "baristas.json"), "utf8"))).toMatchObject([{ dir, agent: "codex" }]);
+    expect(readState(root.home, "baristas.json")).toMatchObject([{ dir, agent: "codex" }]);
   }, 30_000);
 });
