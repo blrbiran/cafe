@@ -94,3 +94,47 @@ export function assertDaemonAddress(addr: string): string {
   if (url.pathname !== "/" || url.search || url.hash) throw new RpcError("bad_request", `'${addr}' must be host:port, without a path`);
   return trimmed;
 }
+
+/**
+ * Round 92 (#319 v9, Host network operations): what a person's pin for another Host means as a dial
+ * address. On a TLS network a pin is a main address: once that Host has told us its TLS port the
+ * address is its `wss://` endpoint; until then it stays a bare `host:port`, which is upgraded when
+ * dialled — never shown or used as `ws://` (#92).
+ */
+export function pinnedDialAddress(pin: string | undefined, tlsNetwork: boolean, tlsEndpoints: ReadonlyMap<string, string>): string | undefined {
+  if (!pin) return undefined;
+  if (/^wss?:\/\//.test(pin)) return pin;
+  if (tlsNetwork) return tlsEndpoints.get(pin) ?? pin;
+  return `ws://${pin}`;
+}
+
+/**
+ * A child address proven reachable from this Host. A pin counts only once the probe recorded it as
+ * known; until then the last verified address keeps being shared, so an unreachable pin never breaks
+ * the other children's direct links. A plaintext address remembered before the network used TLS is
+ * stale: nothing dials it as is, and handing it out showed `ws://<old address>` (#92).
+ */
+export function verifiedDialAddress(pinned: string | undefined, known: string | undefined, tlsNetwork: boolean): string | undefined {
+  if (pinned && known === pinned) return pinned;
+  if (known && tlsNetwork && known.startsWith("ws://")) return undefined;
+  return known || undefined;
+}
+
+/** The TLS pin keys an address stands for: its `host:port`, plus its learned TLS endpoint's. */
+export function endpointKeys(url: string, tlsEndpoints: ReadonlyMap<string, string>): string[] {
+  const keyOf = (u: string) => u.replace(/^wss?:\/\//, "").replace(/\/.*$/, "");
+  const plain = keyOf(url);
+  const tls = tlsEndpoints.get(plain);
+  return tls ? [plain, keyOf(tls)] : [plain];
+}
+
+/**
+ * v4-8: the TLS pins a forgotten Host's address held that may be dropped — those no other peer
+ * address (and not the Root) still uses. A reused address must not lose a live peer's pin: clearing
+ * it would silently trust that peer's next key.
+ */
+export function releasablePins(url: string, stillUsed: Iterable<string>, tlsEndpoints: ReadonlyMap<string, string>, pins: Readonly<Record<string, unknown>>): string[] {
+  const inUse = new Set<string>();
+  for (const u of stillUsed) for (const k of endpointKeys(u, tlsEndpoints)) inUse.add(k);
+  return endpointKeys(url, tlsEndpoints).filter((k) => k in pins && !inUse.has(k));
+}

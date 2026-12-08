@@ -261,10 +261,6 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
   return { ok: checks.every((c) => c.level !== "fail"), checks };
 }
 
-/**
- * #267: the closing line must agree with the details. `ok` only means "no failures"; a warn is
- * still something to look at, so "all checks passed" is printed only when every check is ok.
- */
 /** v4-31: one check per running team on this Host: ok when its .cafe file matches, warn otherwise. */
 export function teamRosterChecks(rosters: Array<{ rosterDir: string; team?: string; wanted?: string[]; stopped?: string[]; desired?: string[]; held?: string[]; file?: RosterDrift }>): DoctorCheck[] {
   return rosters.filter((r) => r.file && (r.wanted?.length || r.desired || r.file.state !== "matches")).map((r) => r.file!.state === "matches"
@@ -301,6 +297,10 @@ export function toolProblemCheck(agents: Array<{ status?: string; toolProblem?: 
   };
 }
 
+/**
+ * #267: the closing line must agree with the details. `ok` only means "no failures"; a warn is
+ * still something to look at, so "all checks passed" is printed only when every check is ok.
+ */
 export function doctorSummary(checks: Array<{ level: string }>): string {
   const fails = checks.filter((c) => c.level === "fail").length;
   const warns = checks.filter((c) => c.level === "warn").length;

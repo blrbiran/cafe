@@ -299,14 +299,14 @@ export function describeRosterChange(update: TeamRosterUpdate): string {
   return `Team ${update.team} roster changed (revision ${update.revision}): ${parts || "members updated"}. ${now}${frontDoor}${by}`;
 }
 
+/** #296: a description is free text written for people; keep the playbook bounded. */
+const SELF_DESCRIPTION_CHARS = 1000;
+
 /**
  * The team playbook (v4-13). One template for every client, so pi/Claude/CLI see the same words.
  * It is deliberately short: it is injected once per process, and the roster is repeated only as
  * a compact list.
  */
-/** #296: a description is free text written for people; keep the playbook bounded. */
-const SELF_DESCRIPTION_CHARS = 1000;
-
 export function renderTeamPlaybook(input: { team: string; channel: string; self: TeamRosterEntry; orchestrator: string; roster: TeamRosterEntry[]; fullTextAvailable?: boolean; runtime?: string; selfDescription?: string; rosterDir?: string }): string {
   const { team, channel, self, orchestrator, roster } = input;
   // #296: the member's own roster description, so "the ledger named in your description" points at
@@ -957,7 +957,6 @@ export function subthreadReplyNote(reply: { text: string; truncated?: true; leng
 }
 export type ThreadEventBody = z.infer<typeof ThreadEvent>;
 
-/** The result presented to callers. Audit-only replies stay in the journal. */
 /**
  * #294: replies and result reports that arrived after their Order was cancelled. The daemon still
  * records a late final reply (the member's work is not thrown away), but nobody is waiting for it
@@ -1188,8 +1187,8 @@ export const ThreadMeta = z.object({
   taskStatus: TaskStatus.optional(),
   /** True when the parent projection could not query all relevant Hosts. */
   childrenPartial: z.boolean().optional(),
-  /** Per-target state of the latest Order (v4-11); absent on old rows. */
-  /** r56: `address` is recorded when the target is first set, so a member later removed from the
+  /** Per-target state of the latest Order (v4-11); absent on old rows.
+   *  r56: `address` is recorded when the target is first set, so a member later removed from the
    *  roster (gone from the registry) still reads by name, not as an id fragment. */
   targetStates: z.array(z.object({ agentId: z.string(), state: TargetState, address: z.string().optional() })).optional(),
   /** r57: addresses recorded in earlier turns of this Thread (targets, repliers, decliners), kept when
@@ -1206,10 +1205,6 @@ export const ThreadMeta = z.object({
 });
 export type ThreadMeta = z.infer<typeof ThreadMeta>;
 
-/**
- * v4-30: what an operational decline means for the next step, for text read by people and models.
- * Empty for a topic decline or when the decliner did not say whether the work began.
- */
 /**
  * v4-31 (#301): how a roster's `.cafe` file differs from the running team (the last `cafe team sync`).
  * Computed by the daemon that runs the team; a `matches` drift has empty lists.
@@ -1244,6 +1239,10 @@ export function rosterDriftSummary(drift: RosterDrift): string {
   return rosterDriftLines(drift).join("; ");
 }
 
+/**
+ * v4-30: what an operational decline means for the next step, for text read by people and models.
+ * Empty for a topic decline or when the decliner did not say whether the work began.
+ */
 export function declineStartedNote(d: { unavailable?: boolean; started?: boolean }): string {
   if (!d.unavailable) return "";
   if (d.started === false) return " (not started: nothing was changed; send it again or to someone else)";
@@ -1511,7 +1510,6 @@ export const Methods = {
   agentRegister: "agent/register",
   agentStatus: "agent/status",
   agentsList: "agents/list",
-  /** A→D: the external session (Codex thread, Claude session) a bridged Barista uses for a cafe Thread. */
   /** #276: a client's liveness check after a quiet spell; any answer proves the link. */
   ping: "cafe/ping",
   agentSessionGet: "agent/session/get",

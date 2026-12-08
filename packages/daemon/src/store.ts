@@ -80,8 +80,6 @@ export class Store {
   readonly ownerDelivery: OwnerDeliveryData;
   /** Round 92 (#319 v9 C): authenticated events waiting for their Order/assignment evidence. */
   readonly pending: PendingEvents;
-  /** Round 84: `sqlite` additionally commits every event into the `events` table and answers reads
-   * from it for switched threads. `jsonl` (the default) is today's behavior, byte for byte. */
   /** Threads this Store has already checked against `events` (one key lookup per Thread per process). */
   private readonly imported = new Set<string>();
   /** Export health, surfaced on `/api/health`. */
@@ -938,7 +936,6 @@ export class Store {
     return row.n + 1;
   }
 
-  /** Events for a thread after `seq`, in append order. */
   /**
    * Events after `seq`, oldest first. `limit` bounds one sweep's work per Thread (a catch-up that
    * processes a page per pass rather than the whole history); the caller advances `seq` itself.

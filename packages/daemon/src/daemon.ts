@@ -33,6 +33,9 @@ import {
   hostWithPort,
   joinAddresses,
   lanAddress,
+  pinnedDialAddress,
+  releasablePins,
+  verifiedDialAddress,
 } from "./net/addresses.ts";
 import { discoverRoots } from "./discovery.ts";
 import { checkServerIdentity, type PeerCertificate } from "node:tls";
@@ -43,7 +46,8 @@ import { readProcessGroup } from "./proc/processStart.ts";
 import { canonicalPathOrMissing, readPathGrants, revokeMemberPath, validateMemberPath, type PathGrant } from "./team-paths.ts";
 import { rosterDrift } from "./team-drift.ts";
 import { isTeamMember, liveRosters, recipientNames, resolveDuty, resolveTeamTarget, teamFrontDoor, teamScope, type TeamView } from "./teams/resolution.ts";
-import { persistRosterFile, releaseRosterPins, rosterCursor, rosterKey as rosterKeyOf, rosterSupersedes, teamContentHash, tombstoneOf } from "./teams/roster-store.ts";
+import { planRosterAck, releaseRosterPins, rosterCursor, rosterKey as rosterKeyOf } from "./teams/roster-store.ts";
+import { RosterBook } from "./services/roster-book.ts";
 import { memberLaunchHash } from "@cafe/protocol/cafe-file";
 import {
   ACK_TIMEOUT_MS,
@@ -122,20 +126,14 @@ import type { HostInviteRecord } from "./store/hosts.ts";
 import { allowsEventAfterClose, prepareEventDisposition } from "./event-preparation.ts";
 import { projectFollowupEvent, recoverFollowupBatch } from "./followup-outcome.ts";
 import { summarize } from "./summary.ts";
+import { assignmentHash, verifyRelayProof } from "./orders/relay-proof.ts";
 import { describeFetchError } from "./net-errors.ts";
 
-/** A roster is unique per (host, team, channel): two same-named teams on one Host may differ by channel (v4-13, #108). */
 /** #275: names a person uses by default (`cafe ask --as` defaults to `cli`; the Web posts as `web`). */
 const PERSON_LABELS = new Set(["cli", "web"]);
 const rosterKey = rosterKeyOf;
 const OwnershipKey = AgentIdentity.shape.resumeAgentId.unwrap().regex(/^[0-9a-f]{64}$/);
 const ownershipDigest = (key: string): string => createHash("sha256").update(key).digest("hex");
-
-function assignmentHash(order: Order, targetAgentId: string, targetHostId: string): string {
-  // Hash the JSON wire shape so omitted optional properties match on reload and at the recipient.
-  const wire = JSON.parse(JSON.stringify({ order, targetAgentId, targetHostId }));
-  return createHash("sha256").update(canonicalJson(wire)).digest("hex");
-}
 
 function loadOperatorDigest(home: string, store: Store, log?: (message: string) => void): string {
   const file = join(home, "operator.key");
@@ -261,7 +259,6 @@ export interface Timing {
   enrolRetryMaxMs: number;
 }
 
-/** Re-discovery of an orphaned child: start often, back off, and give up after a few minutes (#104). */
 /** Round 92 (#319 v9 B1): how much of a Thread an outbound view carries; see `Daemon.threadView`. */
 export type ThreadViewClip = "live" | "list" | "detail" | "full";
 
@@ -343,16 +340,16 @@ type DaemonEvents = {
   daemons: [DaemonRecord[]];
 };
 
-/**
- * One Daemon per Host. With `config.mode === "root"` it is also the Root Daemon:
- * it owns the authoritative Registry and relays every Order (ADR-0001, ADR-0002).
- */
 /** v4-24: a headless member's effective access on its roster entry (none for a terminal). */
 function effectiveAccessEntry(member: AccessMember, roster: readonly AccessMember[]): { access?: "read-only" | "write" } {
   const { access } = memberAccess(member, roster);
   return access === "host-managed" ? {} : { access };
 }
 
+/**
+ * One Daemon per Host. With `config.mode === "root"` it is also the Root Daemon:
+ * it owns the authoritative Registry and relays every Order (ADR-0001, ADR-0002).
+ */
 export class Daemon extends EventEmitter<DaemonEvents> {
   readonly config: CafeConfig;
   readonly store: Store;
@@ -518,15 +515,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private idempotentOrders = new Map<string, IdempotentOrder>();
   /** Agents registered on this Host (authoritative local set, survives Registry snapshots). */
   private local = new Map<string, AgentRecord>();
-  /** v4-11 team rosters by `<host>/<team>`; the Root is authoritative and children replicate. */
-  private teamRecords = new Map<string, TeamRecord>();
   /** Channels already reported as used by more than one team (one log line per channel). */
   private teamConflicts = new Set<string>();
   /** Tombstoned rosters already explained in the log (one line per roster, not per reconnect). */
   private teamRemovedLogged = new Set<string>();
-  /** Rosters survive a daemon restart; the Root replays them on reconnect. */
-  private teamsFile: string;
-  private loadedTeamRecords = false;
+  /**
+   * v4-11 rosters by `<host>/<team>/<channel>` and teams.json (#319 v9 Teams). The Root is
+   * authoritative and children replicate; rosters survive a restart and the Root replays them.
+   */
+  readonly rosterBook: RosterBook;
   private readonly testTeamRosterAckFeature: boolean;
 
   /** Root side: connected child Daemons by host. */
@@ -564,7 +561,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private linking = new Map<string, Promise<Peer>>();
   /** Direct links taking part in each Thread (both directions). */
   private threadLinks = new Map<string, Set<Peer>>();
-  /** Threads that went direct while the Root was offline; sent to the Root when it is back. */
   /** Threads the Root missed while it was offline → when that began (ms; 0 = the whole Thread). */
   private backfill = new Map<string, number>();
   private linkSweep?: ReturnType<typeof setInterval>;
@@ -598,18 +594,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.hostId = this.store.hosts.getHostIdentityByHost(this.host)?.hostId ?? this.host;
       this.rootHostId = this.isRoot ? this.hostId : this.store.getKv<string>("rootHostId");
       this.rootBindings = new Map((this.store.getKv<HostIdentity[]>("rootHostBindings") ?? []).map((binding) => [binding.hostId, binding]));
-      this.teamsFile = join(opts.home, "teams.json");
-      try {
-        const records: unknown = JSON.parse(readFileSync(this.teamsFile, "utf8"));
-        if (!Array.isArray(records)) throw new Error("expected saved team records");
-        for (const record of records) {
-          const t = TeamRecord.parse(record);
-          this.teamRecords.set(rosterKey(t), t);
-        }
-        this.loadedTeamRecords = true;
-      } catch {
-        // no saved rosters yet
-      }
+      this.rosterBook = new RosterBook(join(opts.home, "teams.json"), (m) => this.log(m));
+      this.rosterBook.load();
       // Digest cursors survive a restart; otherwise stored activity would be re-emitted (v4-11 review).
       // Every dependency is read when it is used (#319 v9 rule 6): `supervisor` is assigned after this
       // constructor, and a captured value would silently drop headless dialog cancellations.
@@ -1009,7 +995,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (this.routerLoading) await this.routerLoading;
   }
 
-  /** What the router is actually doing now (config may differ from it). */
   /** What this Daemon can do on the wire (v4-12). An older peer advertises nothing. */
   features(): readonly string[] {
     const features = [...CURRENT_FEATURES];
@@ -1079,16 +1064,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   tlsWaiting?: string;
   tlsNeedsEnrollment = false;
 
-  /**
-   * Hosts whose Daemon link arrived on the plaintext port while TLS is on, and was refused (#89).
-   * Cleared when that Host next connects over TLS.
-   */
   /** `host:port` (a main, plaintext-port address) → the `wss://` endpoint that Host answered with (#92). */
   private tlsEndpoints = new Map<string, string>();
   /** Root: the address each child reported in its latest handshake, so clearing a pin returns to it (#92). */
   private reportedUrls = new Map<string, string>();
   /** Root: Hosts forgotten (v4-8) → when. An address probe that started before that must not write them back. */
   private forgotten = new Map<string, number>();
+  /**
+   * Hosts whose Daemon link arrived on the plaintext port while TLS is on, and was refused (#89).
+   * Cleared when that Host next connects over TLS.
+   */
   private refusedPlaintext = new Map<string, { host: string; kind: "daemon" | "peer"; at: number; version?: string; ownRecord?: boolean }>();
 
   /**
@@ -1110,7 +1095,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return [...this.refusedPlaintext.values()].map(({ ownRecord: _own, ...r }) => ({ ...r, recent: now - r.at < this.timing.refusedRecentMs }));
   }
 
-  /** Transport state for `/api/health`, `cafe doctor` and `cafe daemon status`. */
   /** This Daemon's main (plaintext-port) address as other machines reach it: what `root:` / `cafe connect` take. */
   mainAddress(): string {
     return hostWithPort(this.config.advertise ?? lanAddress(), this.config.port);
@@ -1503,7 +1487,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         this.refuseDuplicateMember(identity);
         // #183: a headless member started outside its roster directory is visible, not refused.
         const teamKey = identity.team && identity.teamChannel ? rosterKey({ host: this.host, team: identity.team, channel: identity.teamChannel }) : undefined;
-        const teamRec = teamKey ? this.teamRecords.get(teamKey) : undefined;
+        const teamRec = teamKey ? this.rosterBook.get(teamKey) : undefined;
         const dirMismatch = teamKey
           ? this.headlessMemberDirMismatch(identity, teamRec, teamKey, teamRec?.members.find((m) => m.name === (identity.member ?? identity.name)), identity.member ?? identity.name)
           : false;
@@ -1749,7 +1733,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const hidden = () => new RpcError("not_found", "no Thread you can read here; ask the orchestrator for its detail");
       const rec = peer.meta.agentId ? this.registry.get(peer.meta.agentId) : undefined;
       if (!local || !rec || rec.host !== this.host || !rec.team || !rec.teamChannel || !rec.member || typeof p?.threadId !== "string") throw hidden();
-      const roster = this.teamRecords.get(rosterKey({ host: this.host, team: rec.team, channel: rec.teamChannel }));
+      const roster = this.rosterBook.get(rosterKey({ host: this.host, team: rec.team, channel: rec.teamChannel }));
       const entry = roster?.authoritative && !roster.removed ? roster.members.find((m) => m.name === rec.member) : undefined;
       if (!entry?.observer) throw hidden();
       const allowed = new Set(entry.channels?.length ? entry.channels : [roster!.channel]);
@@ -1923,13 +1907,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Published and loose rosters, without computing any Thread statistics. */
   private liveRosters(): TeamRecord[] {
-    return liveRosters(this.teamRecords, this.registry.all());
+    return liveRosters(this.rosterBook.view, this.registry.all());
   }
 
   /** Round 92 (#319 v9 S5b): one snapshot of rosters and agents for a team-name resolution. */
   private teamView(): TeamView {
     const agents = this.registry.all();
-    return { rosters: liveRosters(this.teamRecords, agents), agents, agent: (id) => (id ? this.registry.get(id) : undefined), hasOrderRoute: (host) => this.hasOrderRoute(host) };
+    return { rosters: liveRosters(this.rosterBook.view, agents), agents, agent: (id) => (id ? this.registry.get(id) : undefined), hasOrderRoute: (host) => this.hasOrderRoute(host) };
   }
 
   /** Root delivery cannot be called complete until the Root acknowledges a revision/hash CAS. */
@@ -1980,7 +1964,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       });
   }
 
-  /** Channel index for the Web (v4-11): DB counts plus the teams that use each channel. */
   /**
    * #119: hide a channel from the lists. Only a marker (name → when) is stored; nothing is renamed,
    * merged or deleted. A channel with activity after it was hidden, or one a team uses, is listed
@@ -2097,15 +2080,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.links.get(rec.host)?.peer.notify(method, { ...params, agentId });
   }
 
-  /**
-   * One digest per observer per channel while there is new activity (v4-11). It is assembled from the
-   * Threads this daemon can see; a child marks it partial because it sees only its own Host.
-   */
-  /** Content identity of a roster; an identical re-publish changes nothing (v4-13). */
-  private teamHash(rec: Pick<TeamRecord, "team" | "channel" | "members" | "removed" | "authoritative">): string {
-    return teamContentHash(rec);
-  }
-
   /** The compact roster in a `team/roster` update / `teamContext`. */
   private rosterEntries(rec: TeamRecord): TeamRosterEntry[] {
     const agents = this.registry.all().filter((r) => r.host === rec.host && r.team === rec.team && r.teamChannel === rec.channel);
@@ -2144,42 +2118,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** One warning per channel that more than one team claims (v4-13, #113). */
   private noteChannelConflict(rec: TeamRecord): void {
     if (rec.removed) return;
-    const others = [...this.teamRecords.values()].filter((t) => !t.removed && t.channel === rec.channel && (t.host !== rec.host || t.team !== rec.team));
+    const others = [...this.rosterBook.values()].filter((t) => !t.removed && t.channel === rec.channel && (t.host !== rec.host || t.team !== rec.team));
     if (!others.length || this.teamConflicts.has(rec.channel)) return;
     this.teamConflicts.add(rec.channel);
     this.log(`channel #${rec.channel} is used by ${[...others, rec].map((t) => `${t.team}@${t.host}`).join(", ")}; a message without a target is ambiguous`);
   }
 
   private storeTeam(rec: TeamRecord, from?: Peer, opts: { skipAgentId?: string; requireDurable?: boolean } = {}): void {
-    const key = rosterKey(rec);
-    const current = this.teamRecords.get(key);
-    const contentHash = this.teamHash(rec);
-    if (!rosterSupersedes(current, rec, contentHash)) return;
-    const next: TeamRecord = { ...rec, contentHash };
-    if (opts.requireDurable) {
-      const records = new Map(this.teamRecords);
-      records.set(key, next);
-      this.persistTeams([...records.values()]);
-      this.teamRecords = records;
-    } else {
-      this.teamRecords.set(key, next);
-      this.saveTeams();
-    }
+    const stored = this.rosterBook.put(rec, opts.requireDurable);
+    if (!stored) return;
+    const { current, next } = stored;
     this.noteChannelConflict(next);
     this.notifyRosterChange(current, next, opts);
     if (this.isRoot) for (const child of this.children.values()) if (child !== from && (child.meta.features as string[] | undefined)?.includes("teams")) child.notify(Methods.teamUpsert, { team: next });
-  }
-
-  private persistTeams(records: TeamRecord[]): void {
-    persistRosterFile(this.teamsFile, records);
-  }
-
-  private saveTeams(): void {
-    try {
-      this.persistTeams([...this.teamRecords.values()]);
-    } catch (err) {
-      this.log(`cannot save teams.json: ${(err as Error).message}`);
-    }
   }
 
   private rosterState(peer: Peer, raw: unknown): TeamRosterStateResult {
@@ -2190,7 +2141,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     const parsed = TeamRosterStateRequest.safeParse(raw);
     if (!parsed.success) throw new RpcError("bad_request", parsed.error.message);
-    const state = rosterCursor(this.teamRecords.values(), parsed.data.rosterRootId, peer.hostIdentity!.hostId);
+    const state = rosterCursor(this.rosterBook.values(), parsed.data.rosterRootId, peer.hostIdentity!.hostId);
     return { rosterRootId: parsed.data.rosterRootId, revision: state.revision, contentHash: state.contentHash };
   }
 
@@ -2213,73 +2164,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       throw new RpcError("bad_identity", "roster tombstones must belong to this authenticated Host and rosterRootId");
     }
 
-    const owned = [...this.teamRecords.values()].filter((record) =>
-      record.rosterRootId === request.rosterRootId && record.rosterOwnerHostId === peer.hostIdentity!.hostId);
-    const cursor = rosterCursor(this.teamRecords.values(), request.rosterRootId, peer.hostIdentity!.hostId);
-    const currentRevision = cursor.revision;
-    const currentHash = cursor.contentHash;
-    const requestHash = createHash("sha256").update(canonicalJson(request)).digest("hex");
-    // The same request replayed (a retry whose answer was lost) is an ack, not a second commit.
-    if (currentRevision === request.revision && currentHash === request.contentHash && cursor.requestHash === requestHash) {
-      return { status: "ack", rosterRootId: request.rosterRootId, revision: request.revision, contentHash: request.contentHash };
-    }
-
-    const occupied = this.teamRecords.get(rosterKey(request.roster));
-    if (occupied?.rosterRootId && occupied.rosterRootId !== request.rosterRootId) {
-      return { status: "conflict", reason: "destination_owned", rosterRootId: request.rosterRootId, revision: currentRevision, contentHash: currentHash };
-    }
-    if (currentRevision !== request.baseRevision || currentHash !== request.baseContentHash || request.revision !== request.baseRevision + 1) {
-      return { status: "conflict", reason: "stale_base", rosterRootId: request.rosterRootId, revision: currentRevision, contentHash: currentHash };
-    }
-
-    const next = new Map(this.teamRecords);
-    const changed: Array<{ previous?: TeamRecord; next: TeamRecord }> = [];
-    const tombstone = (previous: TeamRecord): TeamRecord => tombstoneOf(previous, request.revision, {
-      rosterOwnerHostId: peer.hostIdentity!.hostId,
-      rosterCasRevision: request.revision,
-      rosterCasContentHash: request.contentHash,
-      rosterCasRequestHash: requestHash,
-    });
-    for (const previous of owned) {
-      const renamed = !request.roster.removed && !previous.removed &&
-        (previous.team !== request.roster.team || previous.channel !== request.roster.channel);
-      if (renamed) {
-        const removed = tombstone(previous);
-        next.set(rosterKey(removed), removed);
-        changed.push({ previous, next: removed });
-      }
-    }
-    for (const requestedTombstone of request.tombstones) {
-      const key = rosterKey(requestedTombstone);
-      const previous = owned.find((record) => rosterKey(record) === key) ?? this.teamRecords.get(key);
-      if (!previous || previous.host !== host || (previous.rosterRootId && previous.rosterRootId !== request.rosterRootId) ||
-          (previous.rosterOwnerHostId && previous.rosterOwnerHostId !== peer.hostIdentity.hostId)) {
-        throw new RpcError("bad_request", "a roster tombstone must refer to a record owned by this authenticated Host and rosterRootId");
-      }
-      const removed = tombstone({ ...previous, rosterRootId: request.rosterRootId });
-      next.set(rosterKey(removed), removed);
-      changed.push({ previous, next: removed });
-    }
-    const priorAtKey = next.get(rosterKey(request.roster));
-    const committed: TeamRecord = {
-      ...request.roster,
-      rosterOwnerHostId: peer.hostIdentity.hostId,
-      contentHash: request.contentHash,
-      revision: request.revision,
-      rosterCasRevision: request.revision,
-      rosterCasContentHash: request.contentHash,
-      rosterCasRequestHash: requestHash,
-    };
-    next.set(rosterKey(committed), committed);
-    changed.push({ previous: priorAtKey, next: committed });
-    for (const [key, record] of next) {
-      if (record.rosterRootId !== request.rosterRootId || record.rosterOwnerHostId !== peer.hostIdentity.hostId) continue;
-      next.set(key, { ...record, rosterCasRevision: request.revision, rosterCasContentHash: request.contentHash, rosterCasRequestHash: requestHash });
-    }
+    const plan = planRosterAck(this.rosterBook.view, request, host, peer.hostIdentity.hostId);
+    if (plan.kind === "invalid") throw new RpcError("bad_request", plan.message);
+    if (plan.kind === "answer") return plan.result;
+    const { next, changed } = plan;
 
     // Persist the complete upsert+tombstone set before mutating memory or returning an acknowledgment.
-    this.persistTeams([...next.values()]);
-    this.teamRecords = next;
+    this.rosterBook.replace(next);
     for (const item of changed) {
       this.noteChannelConflict(item.next);
       this.notifyRosterChange(item.previous, item.next);
@@ -2287,7 +2178,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         if ((child.meta.features as string[] | undefined)?.includes("teams")) child.notify(Methods.teamUpsert, { team: item.next });
       }
     }
-    return { status: "ack", rosterRootId: request.rosterRootId, revision: request.revision, contentHash: request.contentHash };
+    return plan.result;
   }
 
   /** Find the nearest recorded roster owner for implicit sync when the file cannot be read. */
@@ -2367,7 +2258,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private refuseDuplicateMember(identity: AgentIdentity): void {
     if (!identity.team || !identity.teamChannel) return;
     const name = identity.member ?? identity.name;
-    const roster = this.teamRecords.get(rosterKey({ host: this.host, team: identity.team, channel: identity.teamChannel }));
+    const roster = this.rosterBook.get(rosterKey({ host: this.host, team: identity.team, channel: identity.teamChannel }));
     if (!roster?.authoritative) return;
     if (!roster.members.some((m) => m.name === name)) return;
     const live = [...this.local.values()].find((r) => r.host === this.host && r.team === identity.team && r.teamChannel === identity.teamChannel && (r.member ?? r.name) === name && this.agents.has(r.agentId));
@@ -2380,7 +2271,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (relocation?.ownerKey === key || this.supervisor?.relocationFenceBlocks(canonicalPathOrMissing(identity.cwd))) {
       throw new RpcError("team_relocating", "this team is relocating; retry after cafe team relocate completes");
     }
-    const roster = this.teamRecords.get(key);
+    const roster = this.rosterBook.get(key);
     const memberName = identity.member ?? identity.name;
     const member = roster?.members.find((entry) => entry.name === memberName);
     if (identity.mode !== "tui" && member?.mode !== "tui") return;
@@ -2454,7 +2345,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private learnTeam(rec: AgentRecord): void {
     if (!rec.team || !rec.teamChannel) return;
     const key = rosterKey({ host: rec.host, team: rec.team, channel: rec.teamChannel });
-    const current = this.teamRecords.get(key);
+    const current = this.rosterBook.get(key);
     if (current?.removed) {
       if (!this.teamRemovedLogged.has(key)) {
         this.teamRemovedLogged.add(key);
@@ -2474,7 +2365,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!this.isRoot && this.rootOnline) {
       if (this.rootSupports("teams")) {
         this.teamLocalLogged = false;
-        const saved = this.teamRecords.get(key);
+        const saved = this.rosterBook.get(key);
         if (saved) this.uplink!.notify(Methods.teamUpsert, { team: saved });
       } else if (!this.teamLocalLogged) {
         this.teamLocalLogged = true;
@@ -2491,7 +2382,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   restoreLocalRosterWriteScopes(supervisor: NonNullable<Daemon["supervisor"]>): void {
     const owners = this.store.getKv<Record<string, string>>("rosterOwners") ?? {};
     const rosters: Array<{ directory: string; team: TeamSpec }> = [];
-    for (const [key, record] of this.teamRecords) {
+    for (const [key, record] of this.rosterBook.entries()) {
       if (record.host !== this.host || !record.authoritative || record.removed || !owners[key]) continue;
       if (!record.members.some((member) => member.mode === "tui" || memberAccess(member, record.members).access === "write")) continue;
       rosters.push({ directory: owners[key], team: { name: record.team, channel: record.channel, members: record.members } });
@@ -2545,7 +2436,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (destinationOwner || (owners[ownerKey] && owners[ownerKey] !== source && owners[ownerKey] !== destination)) {
       throw new RpcError("conflict", `destination ${destination} already has a roster owner`);
     }
-    const currentSource = this.teamRecords.get(ownerKey);
+    const currentSource = this.rosterBook.get(ownerKey);
     if (currentSource && (currentSource.team !== team.name || currentSource.channel !== team.channel)) {
       throw new RpcError("conflict", "relocation must retain the exact saved team and channel identity");
     }
@@ -2606,7 +2497,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!team.name || !team.channel) return;
     const key = rosterKey({ host: this.host, team: team.name, channel: team.channel });
     this.assertTeamNotRemoving(key);
-    const previous = this.teamRecords.get(key);
+    const previous = this.rosterBook.get(key);
     const canonical = this.canonicalRosterDir(rosterDir);
     const relocation = this.supervisor?.pendingTeamRelocation();
     if ((relocation?.fromPath === canonical || relocation?.toPath === canonical) && relocation.id !== relocationId) {
@@ -2637,7 +2528,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const useRosterCas = !this.isRoot && this.testTeamRosterAckFeature;
     const renamedRecords = useRosterCas
       ? [...owners].filter(([oldKey, directory]) => oldKey !== key && directory === canonical)
-        .map(([oldKey]) => this.teamRecords.get(oldKey)).filter((record): record is TeamRecord => !!record && !record.removed)
+        .map(([oldKey]) => this.rosterBook.get(oldKey)).filter((record): record is TeamRecord => !!record && !record.removed)
       : [];
     try {
       this.supervisor?.commitRosterWriteScopes(canonical, team);
@@ -2659,7 +2550,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       try { this.checkTuiLaunch(record); } catch { this.agents.get(record.agentId)?.close(); }
     }
     if (!this.isRoot) {
-      const saved = this.teamRecords.get(key);
+      const saved = this.rosterBook.get(key);
       if (saved && useRosterCas) {
         const rosterRootId = this.rosterCas.prepare(canonical, saved, renamedRecords);
         if (this.rootOnline && this.uplink && this.rootSupports("team-roster-ack-v1")) void this.rosterCas.sync(this.uplink, rosterRootId);
@@ -2672,7 +2563,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Every stored roster record, including tombstones (#264: the remove path must see them). */
   allTeamRecords(): TeamRecord[] {
-    return [...this.teamRecords.values()];
+    return [...this.rosterBook.values()];
   }
 
   /**
@@ -2689,7 +2580,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const skipped: Array<{ team: string; channel: string; reason: string }> = [];
     // #317: every Thread of the channel counts, not the newest page (a follow-up reopens an old one).
     const open = (channel: string) => this.store.threads.hasOpenIn(channel);
-    for (const [key, t] of [...this.teamRecords]) {
+    for (const [key, t] of this.rosterBook.entries()) {
       if (!t.removed || t.host !== host) continue;
       if (this.removingTeams.has(key)) {
         skipped.push({ team: t.team, channel: t.channel ?? DEFAULT_CHANNEL, reason: "team removal is still in progress" });
@@ -2720,12 +2611,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (opts.dryRun) wouldPurge.push(name);
       else {
         this.supervisor?.dropTeamRecords(t.team, t.channel);
-        this.teamRecords.delete(key);
+        this.rosterBook.delete(key);
         purged.push(name);
       }
     }
     if (!opts.dryRun && purged.length) {
-      this.saveTeams();
+      this.rosterBook.save();
       // A child cannot broadcast; the Root stores the purge and re-broadcasts the absence is implied
       // by the tombstone never returning. Only log here — peers drop a purged record on next sync.
       this.log(`purged ${purged.length} team tombstone(s): ${purged.join(", ")}`);
@@ -2797,16 +2688,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** Remove a roster everywhere the network remembers it (v4-13, #113). Returns how many records were tombstoned. */
   removeTeam(teamName: string, host: string = this.host, from?: Peer, channel?: string, dropState = true): number {
     let removed = 0;
-    for (const [key, t] of [...this.teamRecords]) {
+    for (const [key, t] of this.rosterBook.entries()) {
       if (t.host !== host || t.team !== teamName || t.removed) continue;
       // #252 review: same-named teams on one Host may differ by channel. A caller that names one
       // channel removes only that roster; without a channel every matching roster is removed.
       if (channel !== undefined && t.channel !== channel) continue;
       this.storeTeam({ ...t, members: [], removed: true, revision: Math.max(Date.now(), (t.revision ?? 0) + 1) }, from, { requireDurable: host === this.host });
-      if (this.teamRecords.get(key)?.removed) removed++;
+      if (this.rosterBook.get(key)?.removed) removed++;
       // A child cannot broadcast to the network; the Root stores the tombstone and re-broadcasts it.
       if (!this.isRoot && this.rootOnline && this.rootSupports("teams")) {
-        const saved = this.teamRecords.get(key);
+        const saved = this.rosterBook.get(key);
         if (saved) this.uplink!.notify(Methods.teamUpsert, { team: saved });
       }
     }
@@ -2842,16 +2733,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   skipSavedTeam(spec: TeamSpec, interrupted = false): boolean {
     if (!spec.name || !spec.channel) return false;
     const key = rosterKey({ host: this.host, team: spec.name, channel: spec.channel });
-    const record = this.teamRecords.get(key);
+    const record = this.rosterBook.get(key);
     if (record?.removed) return true;
-    if (record || !this.loadedTeamRecords || interrupted) return false;
+    if (record || !this.rosterBook.loaded || interrupted) return false;
     const owner = this.store.getKv<Record<string, string>>("rosterOwners")?.[key];
     return !owner;
   }
 
   /** v4-31: whether this Host's roster of that team and channel was removed (tombstoned). */
   teamRemoved(team: string, channel: string): boolean {
-    return this.teamRecords.get(rosterKey({ host: this.host, team, channel }))?.removed === true;
+    return this.rosterBook.get(rosterKey({ host: this.host, team, channel }))?.removed === true;
   }
 
   /**
@@ -3142,13 +3033,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // A forgotten Host's rosters must not linger: a stale member name could make a bare team
     // address ambiguous or resolve to a machine that is no longer part of the network.
     let droppedTeams = 0;
-    for (const key of [...this.teamRecords.keys()]) {
+    for (const [key] of this.rosterBook.entries()) {
       if (key.startsWith(`${host}/`)) {
-        this.teamRecords.delete(key);
+        this.rosterBook.delete(key);
         droppedTeams++;
       }
     }
-    if (droppedTeams) this.saveTeams();
+    if (droppedTeams) this.rosterBook.save();
     this.emitDaemons();
     for (const child of this.children.values()) child.notify(Methods.hostForgotten, { host });
     this.log(`forgot host ${host} (${ids.length} agent(s)${config.length ? `; ${config.join(", ")}` : ""})`);
@@ -3174,50 +3065,28 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (url === undefined) return;
     this.peerUrls.delete(host);
     this.store.setKv("peerUrls", Object.fromEntries(this.peerUrls));
-    const keyOf = (u: string) => u.replace(/^wss?:\/\//, "").replace(/\/.*$/, "");
-    const keysFor = (u: string) => {
-      const plain = keyOf(u);
-      const tls = this.tlsEndpoints.get(plain);
-      return tls ? [plain, keyOf(tls)] : [plain];
-    };
-    const inUse = new Set<string>([...[...this.peerUrls.values()].flatMap(keysFor), ...(this.config.root ? keysFor(this.config.root) : [])]);
+    const stillUsed = [...this.peerUrls.values(), ...(this.config.root ? [this.config.root] : [])];
     const pins = this.config.security.tls.pins;
-    let changed = false;
-    for (const k of keysFor(url)) {
-      if (k in pins && !inUse.has(k)) {
-        delete pins[k];
-        changed = true;
-      }
-    }
+    const drop = releasablePins(url, stillUsed, this.tlsEndpoints, pins);
+    for (const k of drop) delete pins[k];
+    const changed = drop.length > 0;
     if (changed) saveConfig(this.config, this.store.home);
     this.log(`hub forgot host ${host}; dropped its address${changed ? " and TLS pin" : ""}`);
   }
 
   /** The pinned address if a person set one; also the only child address worth broadcasting. */
   private pinnedAddress(host: string): string | undefined {
-    const pin = this.config.pinnedDaemons[host];
-    if (!pin) return undefined;
-    if (/^wss?:\/\//.test(pin)) return pin;
-    // On a TLS network a pin is a main address: once the Host has told us its TLS port the address is
-    // its `wss://` endpoint; until then it stays a bare `host:port`, which is upgraded when dialled —
-    // never shown or used as `ws://` (#92).
-    if (this.tlsContext?.network) return this.tlsEndpoints.get(pin) ?? pin;
-    return `ws://${pin}`;
+    return pinnedDialAddress(this.config.pinnedDaemons[host], !!this.tlsContext?.network, this.tlsEndpoints);
   }
 
-  /**
-   * A child address has been proven reachable from this Host (pinned, or probed before saving).
-   * A pin counts only once the probe recorded it in `knownDaemons`; until then the last verified
-   * address keeps being shared, so an unreachable pin never breaks the other children's direct links.
-   */
+  /** A child address proven reachable from this Host (see `verifiedDialAddress`). */
   private verifiedAddress(host: string): string | undefined {
-    const pinned = this.pinnedAddress(host);
-    const known = this.config.knownDaemons[host];
-    if (pinned && known === pinned) return pinned;
-    // A plaintext address remembered before this network used TLS is stale: nothing dials it as is, and
-    // handing it out made children (and the Network page) show `ws://<old address>` (#92).
-    if (known && this.tlsContext?.network && known.startsWith("ws://")) return undefined;
-    return known ? known : undefined;
+    return verifiedDialAddress(this.pinnedAddress(host), this.config.knownDaemons[host], !!this.tlsContext?.network);
+  }
+
+  /** Where to dial `host` directly: its pin, its record, the configured Root, then the last known address. */
+  private dialAddress(host: string, rec: DaemonRecord | undefined): string | undefined {
+    return this.pinnedAddress(host) || rec?.url || (host === "root" && this.config.root ? `ws://${this.config.root}` : undefined) || this.config.knownDaemons[host];
   }
 
   /** What another Host actually remembered for `host`, for tests and diagnosis. */
@@ -3234,7 +3103,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   async testHost(host: string): Promise<{ host: string; online: boolean; via?: "direct" | "uplink"; address?: string; latencyMs?: number; version?: string; error?: string; code?: string }> {
     if (host === this.host) return { host, online: true, latencyMs: 0, version: this.version };
     const rec = this.daemons().find((d) => d.host === host);
-    const url = this.pinnedAddress(host) || rec?.url || (host === "root" && this.config.root ? `ws://${this.config.root}` : undefined) || this.config.knownDaemons[host];
+    const url = this.dialAddress(host, rec);
     const viaUplink = (failure: { error?: string; code?: string }, address?: string) => ({
       host,
       online: true,
@@ -3288,7 +3157,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!this.isRoot) throw new RpcError("not_root", "only the Root can reconnect another Host");
     if (this.children.has(host)) return this.testHost(host);
     const rec = this.daemons().find((d) => d.host === host);
-    const url = this.pinnedAddress(host) || rec?.url || (host === "root" && this.config.root ? `ws://${this.config.root}` : undefined) || this.config.knownDaemons[host];
+    const url = this.dialAddress(host, rec);
     if (!url) throw new RpcError("not_found", `no daemon '${host}'`);
     const me = this.mainAddress();
     try {
@@ -4040,11 +3909,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /**
-   * An authoritative `.cafe` roster owns membership: an agent removed from it must not be a
-   * routing target even while its process is still registered (v4-13). A loose team has no roster
-   * to enforce, and a non-team agent always passes.
-   */
-  /**
    * The `/api/agents` view. Same records as the registry, plus a hint for a roster member that is
    * still running but no longer in the authoritative roster (#140): it can be seen, but it is not a
    * delivery target, and the Web should say so rather than show it as a normal agent.
@@ -4062,9 +3926,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     });
   }
 
+  /**
+   * An authoritative `.cafe` roster owns membership: an agent removed from it must not be a
+   * routing target even while its process is still registered (v4-13). A loose team has no roster
+   * to enforce, and a non-team agent always passes.
+   */
   private inTeamRoster(r: AgentRecord): boolean {
     if (!r.team || !r.teamChannel) return true;
-    const rec = this.teamRecords.get(rosterKey({ host: r.host, team: r.team, channel: r.teamChannel }));
+    const rec = this.rosterBook.get(rosterKey({ host: r.host, team: r.team, channel: r.teamChannel }));
     if (!rec) return true;
     if (rec.removed) return false;
     if (!rec.authoritative) return true;
@@ -4605,7 +4474,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     peer.on(Methods.assignmentPreflight, (p) => this.answerAssignmentPreflight(peer, p));
     peer.on(Methods.assignmentRelay, async (x: { order: Order; agentId: string; assignment?: unknown }) => {
       if (!peer.hostIdentity || !peer.meta.features?.includes(RESERVED_ASSIGNMENT_FEATURES[0])) throw new RpcError("unsupported_capability", "authenticated peer does not support strict assignment relay");
-      const proof = this.verifyRelay(x.order, x.agentId, x.assignment);
+      const proof = verifyRelayProof(x.order, x.agentId, x.assignment);
       if (proof.assignment.relayMode !== "strict" || !this.assignmentRelayFixture || !this.tlsContext?.network) throw new RpcError("bad_assignment", "strict relay requires a TLS-bound strict assignment");
       const fromRoot = peer === this.uplink && peer.hostIdentity.hostId === this.rootHostId;
       if (!fromRoot && (proof.ownerHostId !== peer.hostIdentity.hostId || x.order.from.host !== peer.meta.host ||
@@ -4770,53 +4639,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return attempt;
   }
 
-  private verifyRelay(order: Order, agentId: string, raw: unknown): OrderAssignmentDelivery {
-    const result = OrderAssignmentDelivery.safeParse(raw);
-    if (!result.success) throw new RpcError("assignment_required", "relay requires a canonical assignment reference");
-    const proof = result.data;
-    const reference = proof.assignment;
-    const creation = proof.creation;
-    const ancestors = proof.predecessors ?? [];
-    if (ancestors.length) {
-      let previousId: string | undefined;
-      const orderIds = new Set([order.orderId]);
-      for (const ancestor of ancestors) {
-        const prior = ancestor.event;
-        if (orderIds.has(ancestor.orderId) || ancestor.threadId !== order.threadId || prior.order.threadId !== order.threadId ||
-            ancestor.host !== creation.host || ancestor.eventHostId !== creation.eventHostId || prior.order.from.host !== creation.host ||
-            ancestor.orderId !== prior.order.orderId || (prior.type === "order.replaced" ? prior.previousOrderId !== previousId : previousId !== undefined)) {
-          throw new RpcError("bad_assignment", "replacement lineage does not match the owning Host or preceding Order");
-        }
-        orderIds.add(ancestor.orderId);
-        previousId = ancestor.orderId;
-      }
-      if (creation.event.type !== "order.replaced" || creation.event.previousOrderId !== previousId) {
-        throw new RpcError("bad_assignment", "replacement lineage does not end at the preceding Order");
-      }
-    }
-    const assigned = proof.assignmentEvent;
-    const assignmentRef = assigned.event.type === "order.assigned"
-      ? assigned.event.assignment
-      : assigned.event.assignments.find((item) => item.assignmentId === reference.assignmentId);
-    if (!assignmentRef || assigned.eventId !== proof.assignmentEventId || assigned.orderId !== order.orderId || assigned.threadId !== order.threadId ||
-        assigned.host !== creation.host || assigned.eventHostId !== creation.eventHostId ||
-        canonicalJson(assignmentRef) !== canonicalJson(reference) ||
-        creation.eventId !== proof.orderCreatedEventId || creation.orderId !== order.orderId || creation.threadId !== order.threadId ||
-        creation.event.order.orderId !== order.orderId || creation.event.order.threadId !== order.threadId ||
-        creation.host !== order.from.host || creation.event.order.from.host !== creation.host ||
-        (creation.eventHostId !== undefined && creation.eventHostId !== proof.ownerHostId) || reference.targetAgentId !== agentId ||
-        reference.bodyHash !== assignmentHash(order, agentId, reference.targetHostId)) {
-      throw new RpcError("bad_assignment", "relayed Order does not match its assignment");
-    }
-    return proof;
-  }
-
   /** Handlers shared by both ends of a direct link. */
   private bindLink(peer: Peer): void {
     peer.on(Methods.assignmentStatus, (p) => this.answerAssignmentStatus(peer, p));
     this.bindAssignmentHostMethods(peer);
     peer.on(Methods.orderRelay, async (x: { order: Order; agentId: string; assignment?: unknown }) => {
-      const proof = this.verifyRelay(x.order, x.agentId, x.assignment);
+      const proof = verifyRelayProof(x.order, x.agentId, x.assignment);
       if (proof.assignment.relayMode === "strict") throw new RpcError("strict_relay_required", "strict assignments cannot use the compatibility relay method");
       if (proof.assignment.targetHostId !== this.assignmentTargetHostId(this.host) ||
           (peer.hostIdentity && (proof.ownerHostId !== peer.hostIdentity.hostId || x.order.from.host !== peer.meta.host))) {
@@ -4889,14 +4717,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.store.setKv("replicationDirty", [...this.backfill.keys()]);
   }
 
-  /**
-   * Round 89 (#319 v6 P2.2): after reconnecting, catch the Root up by position instead of by a
-   * guessed time window. Each dirty Thread is pulled origin by origin; the cursor advances as a
-   * page applies, so a break mid-way resumes from the last applied event.
-   *
-   * A peer that does not advertise `ordered-replication-v1` still gets the old push, so a mixed
-   * network degrades instead of failing (the method is capability-gated on both ends).
-   */
   /** The retry loop's body: only does work when a position is actually behind or a mark is set. */
   private async retryReplication(): Promise<void> {
     if (this.stopped || this.replicationBusy) return;
@@ -4914,6 +4734,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
   }
 
+  /**
+   * Round 89 (#319 v6 P2.2): after reconnecting, catch the Root up by position instead of by a
+   * guessed time window. Each dirty Thread is pulled origin by origin; the cursor advances as a
+   * page applies, so a break mid-way resumes from the last applied event.
+   *
+   * A peer that does not advertise `ordered-replication-v1` still gets the old push, so a mixed
+   * network degrades instead of failing (the method is capability-gated on both ends).
+   */
   private async flushBackfill(): Promise<void> {
     // Round 91: a root handshake resolved after `stop()` used to call into a closed Store
     // (`database is not open`). The uplink closes first, but the handshake callback is a queued
@@ -5512,7 +5340,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Entry point for every event, local or relayed. Idempotent on eventId. */
   private seen = new Set<string>();
-  /** Cheap counters for /api/health (dogfooding probes, #31/#34): since this Daemon started. */
   /** When this daemon process started (ms); the *SinceStart metrics count from here. */
   readonly startedAt = Date.now();
   /** Historical finalReplyAt metadata rows repaired during this daemon's startup recovery. */
@@ -5524,7 +5351,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   recoveredOpenOrders = 0;
   private stats = { events: 0, appendBytes: 0, metaWrites: 0, metaBytes: 0, snapshotMs: 0, };
   private loopLagMs = 0;
-  /** Cost of the last routing-hint recompute, for /api/health (#68). */
   /** Live SSE/WebSocket clients, maintained by the server (#70). */
   readonly streamCounts = { sse: 0, ws: 0 };
   private lagTimer?: ReturnType<typeof setInterval>;
@@ -6661,7 +6487,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     peer.on(Methods.teamUpsert, (x: { team: TeamRecord }) => {
       const { rosterRootId: _rootId, rosterOwnerHostId: _owner, rosterCasRevision: _casRevision, rosterCasContentHash: _casHash, rosterCasRequestHash: _requestHash, ...legacyTeam } = x.team;
-      const existing = this.teamRecords.get(rosterKey({ ...legacyTeam, host }));
+      const existing = this.rosterBook.get(rosterKey({ ...legacyTeam, host }));
       if (existing?.rosterRootId) throw new RpcError("conflict", "this roster is managed by durable roster CAS; legacy team/upsert is refused");
       this.storeTeam({ ...legacyTeam, host }, peer);
       return {};
@@ -6669,7 +6495,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     peer.on(Methods.teamRemove, (x: { team?: unknown; host?: unknown }) => {
       if (typeof x?.team !== "string" || !x.team) throw new RpcError("bad_request", "team is required");
       if (typeof x.host === "string" && x.host && x.host !== host) throw new RpcError("bad_identity", "a Host can remove only its own team rosters");
-      if ([...this.teamRecords.values()].some((record) => record.host === host && record.team === x.team && record.rosterRootId)) {
+      if ([...this.rosterBook.values()].some((record) => record.host === host && record.team === x.team && record.rosterRootId)) {
         throw new RpcError("conflict", "this roster is managed by durable roster CAS; remove it with a CAS tombstone");
       }
       this.removeTeam(x.team, host, peer);
@@ -6697,7 +6523,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     peer.on(Methods.assignmentStatus, (p) => this.answerAssignmentStatus(peer, p));
     this.bindAssignmentHostMethods(peer);
     peer.on(Methods.orderRelay, async (x: { order: Order; agentId: string; assignment?: unknown }) => {
-      const proof = this.verifyRelay(x.order, x.agentId, x.assignment);
+      const proof = verifyRelayProof(x.order, x.agentId, x.assignment);
       if (proof.assignment.relayMode === "strict") throw new RpcError("strict_relay_required", "strict assignments cannot use the compatibility relay method");
       if (peer.hostIdentity && (proof.ownerHostId !== peer.hostIdentity.hostId || x.order.from.host !== host || proof.creation.eventHostId !== peer.hostIdentity.hostId)) {
         throw new RpcError("bad_assignment", "relay owner does not match the authenticated Host");
@@ -6782,7 +6608,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (this.children.get(host) !== peer) return;
       this.emitDaemons();
       peer.notify(Methods.registrySnapshot, { version: this.registry.version, records: this.registry.all().filter((r) => publishableTo(r, peer.meta.features as string[] | undefined)) });
-      for (const team of this.teamRecords.values()) if ((peer.meta.features as string[] | undefined)?.includes("teams")) peer.notify(Methods.teamUpsert, { team });
+      for (const team of this.rosterBook.values()) if ((peer.meta.features as string[] | undefined)?.includes("teams")) peer.notify(Methods.teamUpsert, { team });
       this.hints.push(peer);
     };
     if (peer.hostIdentity) {
@@ -7081,14 +6907,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         if (this.rootSupports("teams")) {
           if (this.rootSupports("team-roster-ack-v1")) {
             const owners = this.store.getKv<Record<string, string>>("rosterOwners") ?? {};
-            for (const team of this.teamRecords.values()) {
+            for (const team of this.rosterBook.values()) {
               if (team.host !== this.host || !team.authoritative || team.removed) continue;
               const directory = owners[rosterKey(team)];
               if (directory) this.rosterCas.prepare(directory, team);
             }
             this.rosterCas.syncAll(peer);
           } else {
-            for (const team of this.teamRecords.values()) if (team.host === this.host) peer.notify(Methods.teamUpsert, { team });
+            for (const team of this.rosterBook.values()) if (team.host === this.host) peer.notify(Methods.teamUpsert, { team });
           }
         }
         void this.flushBackfill();
@@ -7101,7 +6927,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     });
     const bindUplink = () => this.bindUplinkHandlers(peer, ws);
     if (!this.tlsContext?.network) bindUplink();
-    ws.on("message", (data) => void peer.receive(data.toString()));
+    // A superseded uplink (`setRoot`, a newer dial) dispatches nothing: `ws` still delivers frames
+    // during the close handshake, and a Host that left a Root must not apply that Root's late events.
+    ws.on("message", (data) => {
+      if (this.uplinkSocket === ws) void peer.receive(data.toString());
+      else peer.closed();
+    });
     ws.on("error", () => {});
     ws.on("close", () => {
       this.dropHostCertificate(peer);
@@ -7193,7 +7024,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     peer.on(Methods.assignmentStatus, (p) => this.answerAssignmentStatus(peer, p));
     this.bindAssignmentHostMethods(peer);
     peer.on(Methods.orderRelay, async (x: { order: Order; agentId: string; assignment?: unknown }) => {
-      const proof = this.verifyRelay(x.order, x.agentId, x.assignment);
+      const proof = verifyRelayProof(x.order, x.agentId, x.assignment);
       if (proof.assignment.relayMode === "strict") throw new RpcError("strict_relay_required", "strict assignments cannot use the compatibility relay method");
       if (proof.assignment.targetHostId !== this.assignmentTargetHostId(this.host)) {
         throw new RpcError("bad_assignment", "relay targets a different Host");
@@ -7275,10 +7106,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   // -------------------------------------------------------------------------
 
   /**
-   * Finished threads and outcome stats older than `days`. `dryRun` (the default
-   * for callers) only reports what would go; nothing is deleted without it off.
-   */
-  /**
    * A human owner (or the local operator) writes the final result back to a closed human Order (#197).
    * This is the CLI/MCP/HTTP counterpart of the extension's `cafe_reply(reportThreadId, reportOrderId)`.
    * It records `order.reported { source: "operator" }`, attributed to the owner, never impersonating a
@@ -7350,6 +7177,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return bytes;
   }
 
+  /**
+   * Finished threads and outcome stats older than `days`. `dryRun` (the default
+   * for callers) only reports what would go; nothing is deleted without it off.
+   */
   prune(days: number, dryRun: boolean): { dryRun: boolean; cutoff: number; threads: number; bytes: number; agentEvents: number; oldest?: number } {
     const cutoff = Date.now() - days * 24 * 3600_000;
     const open = new Set([...this.tracking.values()].filter((t) => t.state.status === "open").map((t) => t.order.threadId));
@@ -7700,7 +7531,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     for (const id of meta.targets ?? []) {
       const rec = this.registry.get(id);
       if (!rec?.team || !rec.teamChannel) continue;
-      const roster = this.teamRecords.get(rosterKey({ host: rec.host, team: rec.team, channel: rec.teamChannel }));
+      const roster = this.rosterBook.get(rosterKey({ host: rec.host, team: rec.team, channel: rec.teamChannel }));
       const member = roster?.members.find((m) => m.name === (rec.member ?? rec.name));
       if (member ? isOrchestratorDuty(member.duty) : isOrchestratorDuty(rec.duty)) return true;
     }
@@ -7745,7 +7576,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return !!this.facts.clarificationAnswer(meta.file);
   }
 
-  /** List views need the latest outcome, not the whole reply text. */
   /** #244: a copy of `meta` carrying the derived clarification state, if it has a clarification. */
   private withClarificationState(meta: ThreadMeta): ThreadMeta {
     const withState = meta.clarification ? { ...meta, clarification: { ...meta.clarification, ...this.clarificationState(meta) } } : meta;

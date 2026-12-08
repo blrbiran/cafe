@@ -33,6 +33,14 @@
 | 脚本 | scripts 入 typecheck；修 5 个坏脚本；删 3 个无引用导出 | `e43eea5` |
 | supervisor | `proc/runtime-probe.ts`、`teams/write-scope.ts`、`proc/process-group.ts`；`defaultProbeScript` → `paths.ts` | `048c407` |
 | C+++ | `store.search.*`，去 7 个转发 | `1662063` |
+| T1 | Root 侧 roster CAS 判定 → 纯函数 `planRosterAck`（6 个单测） | `80ca39b` |
+| T2 | `services/roster-book.ts`（`daemon.rosterBook`）：记录 Map、`teams.json`、loaded 标记 | `c181cec` |
+| 卫生 | 删 17 处孤立单行 JSDoc；16 处多行块挂回原声明（含 `Daemon` 类说明）；`doc-comment-hygiene` 门禁 | `4f34525` `a5908bf` |
+| S6-纯 | 主机地址/TLS pin 释放规则纯函数化；`dialAddress()` 去重 | `ea2ed76` |
+| 纯 | `orders/relay-proof.ts`（`verifyRelayProof`、`assignmentHash`） | `03f09f3` |
+| 修 | 换 Root 后旧 uplink 仍派发帧；确定性回归用例（`4ff0acb` 的说明误称是 flake 根因） | `4ff0acb` `1722622` |
+| 修 | team-sessions 偶发失败真根因：测试断线被 v4-10 Root 地址回落恢复；断线期间钉住 `rootCandidates`。修前 3/12、5/12，修后 24/24 | `4bd0cec` |
+| 全量（第四批后） | 317 文件 / 1,909 通过 / 2 跳过；typecheck（含 scripts）；routing:eval 67/67；Web build；authority-drill 11/11；`test:release` 19/19 | — |
 | 全量（第三批后） | 313 文件 / 1,898 通过 / 2 跳过；typecheck（含 scripts）；routing:eval 67/67；Web check+build；authority-drill 11/11；`test:release` 19/19 | — |
 | 全量（第二批后） | 312 文件 / 1,892 通过 / 2 跳过，零失败、零 unhandled；typecheck 干净；routing:eval 67/67；Web check；authority-drill 11/11；`test:release` 19/19 | — |
 
@@ -41,7 +49,7 @@
 | 文件 | 本轮前 | 本轮后 |
 | --- | ---: | ---: |
 | `store.ts` | 2,857 | 1,693（另有 10 个领域文件） |
-| `daemon.ts` | 8,568 | 7,976（另有 4 个服务共 736 行、`teams/resolution.ts` 142 行） |
+| `daemon.ts` | 8,568 | 7,806（另有 5 个服务共 837 行、`teams/resolution.ts` 142 行） |
 | `supervisor.ts` | 2,099 | 1,781（另有 3 个纯模块） |
 | `cli/main.ts` | 3,173 | 124（另有 `context.ts` 与 13 个组文件） |
 | `server.ts` | 1,458 | ≈1,560（路由表语法略长；`api()` 本身 20 行） |
@@ -72,7 +80,7 @@
 
 ## 已知不稳定
 
-- `team-sessions`「projects child work … disconnect before closure: true」负载下偶发失败，改动前代码同样出现；未抓到失败输出，未修。
+- ~~`team-sessions`「disconnect before closure: true」~~ 已定根因并修复（第四批）：`setRoot` 到死地址后 Host 按 `rootCandidates` 回落到上次可用的 Root，负载下 child 关闭晚于重连。CPU 占满 + 12 路并行：修前 3/12、5/12 失败，修后 24/24 通过。
 
 ## 必须等人
 

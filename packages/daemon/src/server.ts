@@ -188,11 +188,6 @@ export interface TlsServerOptions {
 }
 
 /**
- * Two listeners share one request handler (v4-6 §3.1): the plaintext port (4777) serves the Web UI
- * and loopback calls; the TLS port (4778) serves the same API and `/ws` for agents, the CLI,
- * connectors and other Daemons. There is no protocol sniffing and no plaintext fallback.
- */
-/**
  * #266 (round 57 note): in a source checkout the Web is served from `packages/web/dist`, and a person
  * (or tester) who pulled new code but did not run `build:web` sees an old UI while every other check
  * is green. True when any file under the sibling `src/` (or `index.html`) is newer than the built
@@ -231,6 +226,11 @@ export function sourceNewerThanBuild(webDir: string): boolean {
   }
 }
 
+/**
+ * Two listeners share one request handler (v4-6 §3.1): the plaintext port (4777) serves the Web UI
+ * and loopback calls; the TLS port (4778) serves the same API and `/ws` for agents, the CLI,
+ * connectors and other Daemons. There is no protocol sniffing and no plaintext fallback.
+ */
 export async function startServer(daemon: Daemon, opts: { port: number; bind?: string; webDist?: string; tlsPort?: number; tls?: TlsServerOptions }): Promise<ServerHandle> {
   const webDir = opts.webDist ?? defaultWebDist();
   const statics = loadStatic(webDir);
@@ -1382,7 +1382,6 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
 /** The most events an SSE `after=` resume replays; beyond that the client is told about a gap (#31). */
 const SSE_AFTER_MAX = 5_000;
 
-/** SSE: replay the Thread so far, then follow live events until it closes. */
 /** One bounded writer per SSE connection; the caps can be lowered in tests. */
 function newSseWriter(res: ServerResponse): SseWriter {
   const bytes = Number(process.env.CAFE_SSE_MAX_QUEUE_BYTES);

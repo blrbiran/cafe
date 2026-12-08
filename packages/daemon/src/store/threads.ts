@@ -490,7 +490,6 @@ export class ThreadRows {
     return out;
   }
 
-  /** Finished threads whose last activity is before `cutoff` (candidates for pruning). */
   /** Rows whose last activity is older than the cutoff and that already finished (#34: push both filters to SQL). */
   stale(cutoff: number, statuses: ThreadMeta["status"][] = ["done", "failed", "cancelled"]): ThreadMeta[] {
     if (!statuses.length) return [];
