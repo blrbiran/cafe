@@ -1,8 +1,7 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { barista, identity, startDaemon, waitFor } from "./helpers.ts";
+import { describe, expect, it } from "vitest";
+import { barista, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
+const cleanup = useCleanup();
 
 // #149: `as` is a free-text label for a non-Agent caller (a connector's user name, "web", "mcp"). It
 // was pasted verbatim into `from.address`, so `as: "orch#1"` produced `orch#1@<host>` — exactly an

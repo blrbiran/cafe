@@ -4,13 +4,10 @@ import { join } from "node:path";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
 import { CafeClient, type OrderHandle } from "@cafe/protocol/client";
-import { afterEach, expect, it, vi } from "vitest";
-import { FAST, identity, startDaemon, waitFor } from "./helpers.ts";
+import { expect, it, vi } from "vitest";
+import { FAST, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
-const cleanup: Array<() => void | Promise<void>> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 type Ref = { threadId: string; orderId: string };
 
 it("records distinct receipt, ACK, claim and execution on the JSONL Order path", async () => {

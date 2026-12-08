@@ -1,14 +1,11 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { CafeClient, keepAlive } from "@cafe/protocol/client";
-import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 type Delegated = { orderId: string; threadId: string; decision: { mode: string; targets: string[]; reason: string; failure?: string } };
 

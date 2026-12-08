@@ -4,17 +4,14 @@ import { createInterface } from "node:readline";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { keepAlive } from "@cafe/protocol/client";
 import { runMcp } from "../packages/cli/src/mcp.ts";
-import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 
 const CAFE = join(dirname(fileURLToPath(import.meta.url)), "..", "packages", "cli", "bin", "cafe.js");
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 /** An MCP client over in-memory streams talking to runMcp. */
 function mcpClient(base: string, maxWaitS?: number, operatorKey?: string) {

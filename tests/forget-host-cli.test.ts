@@ -2,15 +2,12 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { startDaemon } from "./helpers.ts";
+import { describe, expect, it } from "vitest";
+import { startDaemon, useCleanup } from "./helpers.ts";
 
 // v4-8: `cafe host forget <host>` on the Root. Async spawn: the daemon lives in this process (§8 trap).
 const BIN = resolve(import.meta.dirname, "../packages/cli/bin/cafe.js");
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 function cafe(addr: string, ...args: string[]): Promise<{ status: number | null; stdout: string; stderr: string }> {
   const home = mkdtempSync(join(tmpdir(), "cafe-cli-"));

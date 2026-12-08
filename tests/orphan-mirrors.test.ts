@@ -1,17 +1,14 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { keepAlive } from "@cafe/protocol/client";
 import type { ThreadMeta } from "@cafe/protocol";
-import { FAST, barista, customer, identity, startDaemon, waitFor } from "./helpers.ts";
+import { FAST, barista, customer, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
 // v4-20 (#154 step 2): a Host holds a copy of another Host's open Order. When the owner is gone for
 // good, the copy used to read "in progress" forever and nothing could end it here.
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 const STALE = 400;
 

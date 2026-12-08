@@ -1,16 +1,13 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { TeamSpec } from "@cafe/protocol";
 import { CafeClient } from "@cafe/protocol/client";
-import { identity, startDaemon } from "./helpers.ts";
+import { identity, startDaemon, useCleanup } from "./helpers.ts";
 
 // #140: a member removed from an authoritative roster can no longer be a delivery target, but
 // /api/agents still listed it as a normal idle agent — a person had no way to see it was excluded.
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 describe("a removed roster member is marked, not silent (#140)", () => {
   it("carries inRoster (false when removed) in the agents view", async () => {

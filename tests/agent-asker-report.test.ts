@@ -1,14 +1,13 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { TeamSpec } from "@cafe/protocol";
 import { CafeClient, type OrderHandle } from "@cafe/protocol/client";
 import { teamResumeStore } from "../packages/pi-extension/src/cafe.ts";
-import { barista, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { barista, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
+const cleanup = useCleanup();
 
 // v4-22 (r48 live run B): the monitor (an Agent) asked the front door; the front door delegated,
 // closed, and then could not report — `order/report` accepted only a person's Order.

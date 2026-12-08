@@ -2,15 +2,12 @@ import { generateKeyPairSync } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { request as httpsPostRequest } from "node:https";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { hostIdFromCertificate } from "../packages/daemon/src/tls/certs.ts";
-import { startDaemon } from "./helpers.ts";
+import { startDaemon, useCleanup } from "./helpers.ts";
 import { httpsRequest } from "./tls-helpers.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 function postTls(opts: { host: string; port: number; path: string; ca: string; headers?: Record<string, string>; body: unknown }): Promise<{ status: number; body: any }> {
   const body = JSON.stringify(opts.body);

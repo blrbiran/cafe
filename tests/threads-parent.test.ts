@@ -1,14 +1,11 @@
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import type { ThreadMeta } from "@cafe/protocol";
-import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 
 // #112: clarification/assignment sub-Threads are queryable by parent; #114: a Thread written
 // before channels existed reads back as `channel: "default"` on every API that returns meta.
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 describe("sub-Thread links and legacy channel reads (v4-13)", () => {
   it("lists the sub-Threads of a parent Thread", async () => {

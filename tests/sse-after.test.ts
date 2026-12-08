@@ -1,15 +1,12 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
-import { startDaemon } from "./helpers.ts";
+import { startDaemon, useCleanup } from "./helpers.ts";
 
 // #31 (tester's round 10): `/api/threads/:id/stream?after=<eventId>` sliced the default 200-event page.
 // A cursor older than that page fell through `findIndex = -1` → the whole page was replayed, and the
 // events between the cursor and the page start were never sent, with no gap marker. Now the replay
 // reads from the cursor itself; a cursor the Thread does not have is announced as `event: gap`.
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 const id = (i: number) => String(i).padStart(26, "0");
 

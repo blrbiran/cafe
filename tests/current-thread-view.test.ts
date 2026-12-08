@@ -1,14 +1,11 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { keepAlive } from "@cafe/protocol/client";
-import { FAST, barista, customer, identity, startDaemon, waitFor } from "./helpers.ts";
+import { FAST, barista, customer, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
 // #207: `/api/agents` and the Teams roster must agree about what an agent is currently running.
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 describe("current-thread projection is shared (#207)", () => {
   it("reports the same currentThread from /api/agents and /api/teams while an Order runs", async () => {

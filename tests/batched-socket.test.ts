@@ -1,13 +1,13 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { WebSocket, WebSocketServer } from "ws";
 import { batchedFrames } from "../packages/daemon/src/net/batched-socket.ts";
+import { useCleanup } from "./helpers.ts";
 
 /**
  * #319 v10 A3: frames sent to one socket in one synchronous run reach the stream as one batched
  * write (one `writev`), in order and byte-identical; frames of a later tick are a new batch.
  */
-const cleanup: Array<() => void | Promise<void>> = [];
-afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
+const cleanup = useCleanup();
 
 async function pair(): Promise<{ server: WebSocket; client: WebSocket }> {
   const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });

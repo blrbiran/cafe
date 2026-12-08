@@ -1,10 +1,10 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import WebSocket from "ws";
 import { PROTOCOL_VERSION } from "@cafe/protocol";
-import { FAST, startDaemon, waitFor } from "./helpers.ts";
+import { FAST, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
 /**
  * Round 89 (#319 v6 P1.4): `doctor()` reads. It also writes — deliberately:
@@ -17,10 +17,7 @@ import { FAST, startDaemon, waitFor } from "./helpers.ts";
  * the read-only views move to `src/health.ts`. These assertions are the control arm: they pass on
  * today's implementation, so moving the code either keeps them green or the move changed behaviour.
  */
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 const TLS = { security: { mode: "tls", tls: { port: 0 } } };
 const AGES = { refusedRecentMs: 300, refusedForgetMs: 900 };

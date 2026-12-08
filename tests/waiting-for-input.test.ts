@@ -1,15 +1,12 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import type { ChannelDigest } from "@cafe/protocol";
 import { CafeClient, keepAlive } from "@cafe/protocol/client";
-import { FAST, barista, customer, identity, startDaemon, waitFor } from "./helpers.ts";
+import { FAST, barista, customer, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
 /** v4-25 (#293 b/c): a member waiting at a dialog says so, in the Registry, digests and cancels. */
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 describe("waitingFor (v4-25)", () => {
   it("is published with status, survives plain status calls, and clears when the dialog ends", async () => {

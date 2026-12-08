@@ -1,9 +1,9 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { Order, type RoutingDecision } from "@cafe/protocol";
 import { RulesRouter } from "../packages/daemon/src/router.ts";
 import type { Router } from "@cafe/daemon";
 import { agentRecords, evalOrder } from "./routing-fixtures.ts";
-import { barista, customer, FAST, identity, startDaemon, untilClosed } from "./helpers.ts";
+import { barista, customer, FAST, identity, startDaemon, untilClosed, useCleanup } from "./helpers.ts";
 
 /**
  * #39 remainder — per-target sub-questions (docs/specs/v4-7-per-target-questions.md).
@@ -14,10 +14,7 @@ import { barista, customer, FAST, identity, startDaemon, untilClosed } from "./h
 const BARISTAS = agentRecords("h");
 const nameOf = (agentId: string) => BARISTAS.find((b) => b.agentId === agentId)?.name ?? agentId;
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 describe("Order.variants wire type", () => {
   it("accepts an Order without variants and with a partial map", () => {

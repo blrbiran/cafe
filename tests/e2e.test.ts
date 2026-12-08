@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { describe, expect, it } from "vitest";
+import { barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 import type { Router } from "@cafe/daemon";
 import { createConnection, createServer, type AddressInfo, type Socket } from "node:net";
 
@@ -21,10 +21,7 @@ function tcpFront() {
   return front;
 }
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 async function rootAndChild(opts: { router?: Router } = {}) {
   const root = await startDaemon("root", { mode: "root", router: opts.router });

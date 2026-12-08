@@ -1,13 +1,10 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { CafeClient } from "../packages/protocol/src/client.ts";
-import { startDaemon, waitFor } from "./helpers.ts";
+import { startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
 // #85: a closed peer left one empty Set per thread it had subscribed to, forever, and no metric
 // showed it (threadListeners counts EventEmitter listeners, not this map).
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 const metrics = (addr: string) => fetch(`http://${addr}/api/health`).then((r) => r.json()).then((h) => h.metrics);
 

@@ -1,17 +1,14 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import type { Attachment, CreateOrderParams } from "@cafe/protocol";
 import { RpcError } from "@cafe/protocol/peer";
 import { join } from "node:path";
 import { CafeClient, keepAlive } from "@cafe/protocol/client";
 import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
-import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 import { startEnrolledChild } from "./tls-helpers.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 const timing = { ...FAST, ackTimeoutMs: 2000, linkConnectTimeoutMs: 1500, linkIdleMs: 60_000 };
 

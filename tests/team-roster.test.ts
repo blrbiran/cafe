@@ -1,20 +1,17 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CafeClient } from "@cafe/protocol/client";
 import { memberLaunchHash, readCafeFile } from "@cafe/protocol/cafe-file";
-import { FAST, barista, identity, startDaemon, waitFor } from "./helpers.ts";
+import { FAST, barista, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 import { CafeConfig, Daemon } from "@cafe/daemon";
 
 // v4-11 review: a roster read from an authoritative `.cafe` must replace membership (removing a
 // member has to take effect), a forgotten Host must not keep its teams, and a roster must not be
 // resurrected by a stale revision.
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 const roster = (members: string[]) =>
   ["name: repo", "team:", "  channel: repo-dev", "  members:", "    - name: orch", "      duty: orchestrator", "      dir: ."]

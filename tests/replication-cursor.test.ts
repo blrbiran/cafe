@@ -1,11 +1,11 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stringify } from "yaml";
 import { writeFileSync } from "node:fs";
 import { runDaemon, type Running } from "@cafe/daemon";
-import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 
 /**
  * Round 89 (#319 v6 P2.2): replication by position, the three links, and the negative controls.
@@ -15,10 +15,7 @@ import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor } 
  * link is down and asserts both the equality and that at least one event crossed.
  */
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 const timing = { ...FAST, linkConnectTimeoutMs: 300, linkIdleMs: 60_000 };
 

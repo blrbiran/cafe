@@ -1,9 +1,9 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { barista, customer, FAST, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { barista, customer, FAST, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 import { startEnrolledChild } from "./tls-helpers.ts";
 
 /**
@@ -13,10 +13,7 @@ import { startEnrolledChild } from "./tls-helpers.ts";
  * future replacement, must keep: every Host converges on the same finished Thread, with the same events,
  * and nothing left staged.
  */
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 type Recorder = { recordEvent: (env: ThreadEnvelope, opts?: unknown) => unknown };
 

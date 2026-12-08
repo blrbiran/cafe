@@ -1,5 +1,6 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { generateCa, issueLeaf } from "../packages/daemon/src/tls/certs.ts";
+import { useCleanup } from "./helpers.ts";
 
 /**
  * A custom `checkServerIdentity` **replaces** Node's default SAN check; it does not run alongside it.
@@ -12,10 +13,7 @@ import { generateCa, issueLeaf } from "../packages/daemon/src/tls/certs.ts";
  * behaviour, not the wiring.
  */
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (await cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 async function scratchServer(leaf: { cert: string; key: string }) {
   const { createServer } = await import("node:https");

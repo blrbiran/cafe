@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
@@ -6,13 +6,10 @@ import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { stringify } from "yaml";
 import { runDaemon } from "@cafe/daemon";
-import { FAST } from "./helpers.ts";
+import { FAST, useCleanup } from "./helpers.ts";
 
 // #69: the built UI was served raw (336 kB JS every load), with no ETag and no CSP.
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 async function withWeb() {
   const home = mkdtempSync(join(tmpdir(), "cafe-web-"));

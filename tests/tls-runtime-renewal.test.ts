@@ -2,9 +2,9 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { X509Certificate } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { Agent, get } from "node:https";
-import { startDaemon } from "./helpers.ts";
+import { startDaemon, useCleanup } from "./helpers.ts";
 
 /**
  * A Daemon that stays up must renew its own leaf before expiry (v4-6 §5 B). Here the leaf starts
@@ -12,10 +12,7 @@ import { startDaemon } from "./helpers.ts";
  * changes and the on-disk leaf is replaced — with no restart.
  */
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (await cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 function leafPem(port: number, ca: string): Promise<string> {
   return new Promise((resolve, reject) => {

@@ -1,15 +1,12 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { barista, customer, identity, startDaemon, waitFor } from "./helpers.ts";
+import { barista, customer, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
 // #121: an agent that answered a Thread could not follow up on it — `eligible()` excludes
 // `order.from.id` unconditionally, so the responder's own follow-up became
 // `responders_offline` with the false message "nobody who answered … is online".
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 describe("an answering agent may follow up on its own thread (#121)", () => {
   it("routes the responder's follow-up back to itself", async () => {

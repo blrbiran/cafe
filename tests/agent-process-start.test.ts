@@ -1,15 +1,12 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { CafeClient } from "@cafe/protocol/client";
-import { identity, startDaemon, waitFor } from "./helpers.ts";
+import { identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
 // #222: `/api/agents` had no "when did this process start" field, so `cafe doctor`,
 // `cafe extension status` and `cafe team status` all used `registeredAt`. A reconnect moves that
 // forward, which made a member that had been running for hours look newer than the extension file —
 // the false green that hid "your TUI still runs the old build".
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 describe("agent process start (#222)", () => {
   it("reports processStartedAt at registration and keeps it across a reconnect", async () => {

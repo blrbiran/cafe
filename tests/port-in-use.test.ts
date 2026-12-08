@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { startDaemon } from "./helpers.ts";
+import { describe, expect, it } from "vitest";
+import { startDaemon, useCleanup } from "./helpers.ts";
 
 /**
  * A second Daemon on the same machine used to fail with a bare `listen EADDRINUSE 0.0.0.0:4778`. The
@@ -7,10 +7,7 @@ import { startDaemon } from "./helpers.ts";
  *
  * Own file: a TLS Daemon adds its CA to the process-wide trust store.
  */
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 describe("a port already in use is reported with the setting that moves it", () => {
   it("names security.tls.port when the TLS port is taken", async () => {

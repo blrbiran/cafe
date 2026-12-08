@@ -2,10 +2,10 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { X509Certificate, createHash } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { httpsRequest } from "./tls-helpers.ts";
 import { daemonHttpUrl } from "@cafe/protocol/urls";
-import { startDaemon } from "./helpers.ts";
+import { startDaemon, useCleanup } from "./helpers.ts";
 
 /**
  * Hot renewal (v4-6 §3.5 / §5 A): a reissued leaf is used by the next connection with no restart,
@@ -14,10 +14,7 @@ import { startDaemon } from "./helpers.ts";
  * The observable that survives rotation is the public key; the certificate itself must change.
  */
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (await cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 const spkiOf = (pem: string): string =>
   createHash("sha256")

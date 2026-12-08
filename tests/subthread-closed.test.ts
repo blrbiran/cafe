@@ -1,14 +1,11 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { SUBTHREAD_REPLY_CHARS, subthreadReplyNote, type Order } from "@cafe/protocol";
-import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 
 // #194: the person's Thread only ever showed "delegated"; the child's real conclusion lived behind
 // `cafe thread --children`. When the child closes, the parent Thread gets one system event with the
 // child's last reply — a Thread event, never a reply, so it cannot be mistaken for the Barista's words.
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 describe("a child close is visible on its parent Thread (#194)", () => {
   it("appends exactly one subthread.closed with the child's last reply", async () => {

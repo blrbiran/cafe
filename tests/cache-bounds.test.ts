@@ -1,10 +1,7 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { customer, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { describe, expect, it } from "vitest";
+import { customer, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 /**
  * #31: the in-memory Thread and Order caches are bounded. The limits are read from the

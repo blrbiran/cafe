@@ -1,10 +1,7 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { describe, expect, it } from "vitest";
+import { barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 describe("host display names", () => {
   it("renames a Host without changing its internal id, and keeps the old name as an alias", async () => {

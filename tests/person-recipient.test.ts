@@ -1,14 +1,11 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { TeamSpec } from "@cafe/protocol";
-import { FAST, barista, customer, identity, startDaemon, waitFor } from "./helpers.ts";
+import { FAST, barista, customer, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
 // #275: an Agent reporting "back to the person" with `to: cli` (the default `cafe ask --as`) was
 // resolved as a DUTY: it failed with `unknown_duty` ("duty cli"), and when a roster member held a
 // duty `cli` the report was delivered silently to that Agent. A person is never a duty.
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 describe("a person is never resolved as a duty (#275)", () => {
   it("refuses to: <person> with a pointer to the report path, and never picks a same-named duty", async () => {

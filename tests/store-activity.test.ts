@@ -1,16 +1,14 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store } from "@cafe/daemon";
 import type { ThreadMeta } from "@cafe/protocol";
+import { useCleanup } from "./helpers.ts";
 
 // v4-12: channel history and digests page by activity. Before this a reply on an old Thread that
 // fell outside the newest-N-by-creation window was invisible to observers and channel catch-up.
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 const meta = (id: string, createdAt: number, lastActivityAt: number) =>
   ({ threadId: id, createdAt, lastActivityAt, status: "done", channel: "default", orderId: `o-${id}`, turns: 1, targets: [], summary: id }) as unknown as ThreadMeta;

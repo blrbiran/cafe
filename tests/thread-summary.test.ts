@@ -1,11 +1,8 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { summarize } from "../packages/daemon/src/summary.ts";
-import { barista, customer, identity, startDaemon, untilClosed } from "./helpers.ts";
+import { barista, customer, identity, startDaemon, untilClosed, useCleanup } from "./helpers.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 describe("summarize", () => {
   it("keeps short text unchanged", () => {

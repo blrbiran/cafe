@@ -2,11 +2,11 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { request as httpsPostRequest } from "node:https";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import type { Peer } from "@cafe/protocol/peer";
 import { fingerprintOf } from "../packages/daemon/src/tls/certs.ts";
-import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 
 /**
  * CA bootstrap in `runDaemon` (v4-6 §3.3):
@@ -17,10 +17,7 @@ import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "
  *   silently enrols on its own when the Root later appears.
  */
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (await cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 /** Redeem an invite over Root TLS and install the child's cert/key before it starts. */
 async function enrollChild(root: { home: string; addr: string; server: { tlsPort?: number } }, rootHostId: string, childHome: string, childHost: string) {

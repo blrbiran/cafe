@@ -1,8 +1,8 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { startDaemon } from "./helpers.ts";
+import { describe, expect, it } from "vitest";
+import { startDaemon, useCleanup } from "./helpers.ts";
 
 /**
  * Round 91 (#319 v8): a daemon stopped while a replication flush is in flight must not touch the
@@ -23,8 +23,7 @@ import { startDaemon } from "./helpers.ts";
  * against the *shape* regressing: a stop during a live replication flush must stay silent.
  */
 
-const cleanups: Array<() => Promise<void> | void> = [];
-afterEach(async () => { while (cleanups.length) await cleanups.pop()!(); });
+const cleanups = useCleanup();
 
 describe("stopping a daemon mid-replication (#319 v8)", () => {
   it("never throws an unhandled rejection across repeated stop-during-flush", async () => {

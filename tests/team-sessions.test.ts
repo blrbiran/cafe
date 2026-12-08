@@ -1,19 +1,16 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { TeamSpec } from "@cafe/protocol";
 import { CafeClient, keepAlive } from "@cafe/protocol/client";
 import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
-import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 
 // v4-13: a team has one front door. `to: <team>` and a fresh message in the team channel reach
 // the orchestrator, never everyone; `broadcast` is the only way to wake the whole team; a
 // follow-up never falls back to the router; a roster change reaches online members without an
 // Order. These tests use the public daemon surface (`publishRoster`, the HTTP API, CafeClient).
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 const team = (channel: string, members: Array<{ name: string; duty?: string; observer?: boolean }>) =>
   TeamSpec.parse({

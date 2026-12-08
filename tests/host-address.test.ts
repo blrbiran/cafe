@@ -1,12 +1,9 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { startDaemon, waitFor } from "./helpers.ts";
+import { describe, expect, it } from "vitest";
+import { startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
 // #75: the Root took a child's self-reported address as the only truth, so a Docker/container address
 // could never be corrected from the Root side and was broadcast to every child as the direct-link target.
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 async function post(addr: string, path: string, body: unknown) {
   const res = await fetch(`http://${addr}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });

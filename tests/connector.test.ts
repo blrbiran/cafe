@@ -5,16 +5,13 @@ import { tmpdir } from "node:os";
 import { createServer as createNetServer } from "node:net";
 import { delimiter, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { createMockConnector } from "../packages/connector/src/mock.ts";
-import { barista, identity, startDaemon, waitFor } from "./helpers.ts";
+import { barista, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 import { runCafe } from "./cli-runner.ts";
 
-const cleanups: Array<() => Promise<void> | void> = [];
+const cleanups = useCleanup();
 
-afterEach(async () => {
-  while (cleanups.length) await cleanups.pop()!();
-});
 
 function tempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));

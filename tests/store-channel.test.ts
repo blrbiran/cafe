@@ -1,10 +1,7 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { FAST, barista, customer, identity, startDaemon, waitFor } from "./helpers.ts";
+import { describe, expect, it } from "vitest";
+import { FAST, barista, customer, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 describe("channel filtering in the store and HTTP API (v4-11)", () => {
   it("returns only the selected channel from snapshot, threads and search", async () => {

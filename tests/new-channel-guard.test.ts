@@ -1,14 +1,11 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { TeamSpec } from "@cafe/protocol";
-import { barista, identity, startDaemon, waitFor } from "./helpers.ts";
+import { barista, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
 // v4-23 (#278): `cafe ask --channel nosuchchan72 "…"` failed routing but still wrote a failed Thread
 // into the typo channel, so the channel list and the Web rail kept a junk channel. An Order that
 // can reach no one never creates a channel.
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 const post = async (addr: string, body: Record<string, unknown>) => {
   const res = await fetch(`http://${addr}/api/orders`, {

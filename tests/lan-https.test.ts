@@ -4,9 +4,9 @@ import { createInterface } from "node:readline";
 import { join, resolve } from "node:path";
 import { request as httpRequest } from "node:http";
 import { Agent, request } from "node:https";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { localAddresses } from "../packages/daemon/src/tls/certs.ts";
-import { barista, identity, startDaemon } from "./helpers.ts";
+import { barista, identity, startDaemon, useCleanup } from "./helpers.ts";
 
 /**
  * v4-9: the TLS port already serves the Web UI; the daemon publishes the CA as an installable file
@@ -14,10 +14,7 @@ import { barista, identity, startDaemon } from "./helpers.ts";
  * to the process-wide trust store (requests pass `ca` explicitly).
  */
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 const TLS = (extra: Record<string, unknown> = {}) => ({ security: { mode: "tls", tls: { port: 0 } }, ...extra });
 

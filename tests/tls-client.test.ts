@@ -1,10 +1,10 @@
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { CafeClient } from "@cafe/protocol/client";
 import { daemonHttpUrl, daemonWsUrl } from "@cafe/protocol/urls";
-import { identity, startDaemon } from "./helpers.ts";
+import { identity, startDaemon, useCleanup } from "./helpers.ts";
 
 /**
  * Scheme helpers (v4-6). Every hard-coded `ws://`/`http://` becomes a call so `wss://`/`https://` is
@@ -12,10 +12,7 @@ import { identity, startDaemon } from "./helpers.ts";
  * by disabling verification.
  */
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (await cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 describe("daemon URL helpers", () => {
   it("builds ws/http for plaintext and wss/https for TLS", () => {

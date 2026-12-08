@@ -1,11 +1,8 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { discoverRoots } from "@cafe/daemon";
-import { startDaemon, waitFor } from "./helpers.ts";
+import { startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 // Opt back in to mDNS, on a service name no real Root uses.
 const saved = { d: process.env.CAFE_DISCOVERY, s: process.env.CAFE_MDNS_SERVICE };

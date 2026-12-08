@@ -2,9 +2,10 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { X509Certificate } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { generateCa, issueLeaf } from "../packages/daemon/src/tls/certs.ts";
 import { ensureLeaf, readLeaf } from "../packages/daemon/src/tls/store.ts";
+import { useCleanup } from "./helpers.ts";
 
 /**
  * A 90-day leaf with no renewal path expires and leaves a fail-closed fleet that refuses every
@@ -12,10 +13,7 @@ import { ensureLeaf, readLeaf } from "../packages/daemon/src/tls/store.ts";
  * renew an expiring leaf either. Renewal must also happen before the expiry, not after it.
  */
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (await cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 const daysLeft = (pem: string): number => (Date.parse(new X509Certificate(pem).validTo) - Date.now()) / 86_400_000;
 

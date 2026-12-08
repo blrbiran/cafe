@@ -2,19 +2,16 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { runBridge, type Access, type AgentKind } from "../packages/cli/src/bridge/barista.ts";
 import { claudeArgs } from "../packages/cli/src/bridge/claude.ts";
 import { refuseServerRequest } from "../packages/cli/src/bridge/codex.ts";
-import { customer, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { customer, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures");
 const BIN: Record<AgentKind, string> = { codex: join(FIX, "fake-codex.mjs"), claude: join(FIX, "fake-claude.mjs") };
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 async function setup(agent: AgentKind, access?: Access, concurrency = 1) {
   const root = await startDaemon("root", { mode: "root" });

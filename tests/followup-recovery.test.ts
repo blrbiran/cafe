@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { stringify } from "yaml";
 import { CafeClient, keepAlive } from "@cafe/protocol/client";
@@ -9,12 +9,9 @@ import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
 import type { Order, ThreadMeta } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
 import { runDaemon } from "@cafe/daemon";
-import { barista, customer, FAST, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { barista, customer, FAST, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 describe("follow-ups", () => {
   it("routes a follow-up to whoever answered, with the earlier turns as history", async () => {

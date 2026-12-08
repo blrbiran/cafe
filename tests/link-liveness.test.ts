@@ -1,10 +1,10 @@
 import { createServer } from "node:net";
 import { WebSocket, WebSocketServer } from "ws";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { Peer } from "../packages/protocol/src/peer.ts";
 import { Methods, PROTOCOL_VERSION } from "../packages/protocol/src/index.ts";
 import { watchLiveness } from "../packages/daemon/src/liveness.ts";
-import { FAST, startDaemon, waitFor } from "./helpers.ts";
+import { FAST, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
 /**
  * #99: a Daemon link with no application-level liveness never noticed a half-open socket. The child
@@ -13,10 +13,7 @@ import { FAST, startDaemon, waitFor } from "./helpers.ts";
  * socket locally so the existing close handlers reconnect / mark the Host offline.
  */
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (await cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 const PING_MS = 150;
 

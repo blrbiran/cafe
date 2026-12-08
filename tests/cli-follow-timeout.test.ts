@@ -2,15 +2,12 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { CafeClient, keepAlive } from "@cafe/protocol/client";
-import { FAST, identity, startDaemon } from "./helpers.ts";
+import { FAST, identity, startDaemon, useCleanup } from "./helpers.ts";
 
 const BIN = resolve(import.meta.dirname, "../packages/cli/bin/cafe.js");
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 /** Run the real `cafe` binary against a scratch daemon, capturing output and timing. */
 function cafeAsync(addr: string, home: string, args: string[], killAfterMs: number) {

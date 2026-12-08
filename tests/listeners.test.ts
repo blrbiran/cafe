@@ -1,12 +1,9 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { startDaemon } from "./helpers.ts";
+import { describe, expect, it } from "vitest";
+import { startDaemon, useCleanup } from "./helpers.ts";
 
 // #70: every SSE stream adds a "thread" listener to the same Daemon; Node warns past 10 and the
 // production wrapper hides the warning, so real concurrency looked like a leak nobody could see.
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 describe("daemon listeners and metrics (#70)", () => {
   it("allows many thread listeners without a MaxListeners warning", async () => {

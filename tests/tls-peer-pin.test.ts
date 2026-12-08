@@ -5,18 +5,15 @@ import { X509Certificate } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:net";
 import WebSocket from "ws";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { CURRENT_FEATURES, Methods, PROTOCOL_VERSION } from "@cafe/protocol";
 import { Peer } from "@cafe/protocol/peer";
-import { startDaemon, waitFor } from "./helpers.ts";
+import { startDaemon, waitFor, useCleanup } from "./helpers.ts";
 import { enrollTestChild } from "./tls-helpers.ts";
 
 /** Authenticated links bind the CA, signed Host ID, and the Root's current key binding. */
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (await cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 function fakeFingerprint(): string {
   return Array.from({ length: 32 }, (_, i) => (i % 2 ? "AA" : "11")).join(":");

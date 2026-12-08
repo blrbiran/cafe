@@ -1,15 +1,14 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, expect, it, vi } from "vitest";
+import { expect, it, vi } from "vitest";
 import { TeamSpec, type ThreadMeta } from "@cafe/protocol";
 import { CafeClient } from "@cafe/protocol/client";
 import { Peer } from "@cafe/protocol/peer";
 import { teamResumeStore } from "../packages/pi-extension/src/cafe.ts";
-import { barista, customer, identity, startDaemon, untilClosed } from "./helpers.ts";
+import { barista, customer, identity, startDaemon, untilClosed, useCleanup } from "./helpers.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
+const cleanup = useCleanup();
 
 // v4-26 rev.3: a roster observer reads the Threads of its roster channels itself; identity fields
 // are client-supplied, so only a loopback connection plus the authoritative roster authorize.

@@ -1,16 +1,13 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { WebSocketServer, WebSocket } from "ws";
 import type { AgentRecord } from "@cafe/protocol";
 import { Peer } from "@cafe/protocol/peer";
 import { CafeClient } from "@cafe/protocol/client";
-import { barista, identity, startDaemon, waitFor } from "./helpers.ts";
+import { barista, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
 // v4-12: a new client may not silently inherit an old Daemon's semantics. The fake below speaks
 // protocol 1 like a pre-v4-11 daemon: it advertises nothing and its register echo drops new fields.
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 interface FakeOptions {
   features?: string[];

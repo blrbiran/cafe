@@ -1,17 +1,14 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stringify } from "yaml";
 import { runDaemon, advertisedAddress } from "@cafe/daemon";
-import { FAST, startDaemon } from "./helpers.ts";
+import { FAST, startDaemon, useCleanup } from "./helpers.ts";
 
 // #76: `advertise: 127.0.0.1:4801` used to become `ws://127.0.0.1:4801:4801`, which was then persisted
 // as a child's `root:` and killed that daemon on every start with an uncaught Invalid URL.
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 describe("daemon addresses (#76)", () => {
   it("does not append the port twice when advertise already carries one", async () => {

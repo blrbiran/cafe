@@ -1,10 +1,10 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import type { ThreadMeta } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
-import { startDaemon } from "./helpers.ts";
+import { startDaemon, useCleanup } from "./helpers.ts";
 
 /**
  * Round 92 (#319 v9 P1): starting a Daemon on 20,000 Threads took 4.3 s (measured, `scripts/perf-read.ts`).
@@ -15,8 +15,7 @@ import { startDaemon } from "./helpers.ts";
  * here (an index seek, never a sort), and a second start runs neither repair query.
  */
 
-const cleanups: Array<() => void | Promise<void>> = [];
-afterEach(async () => { while (cleanups.length) await cleanups.pop()!(); });
+const cleanups = useCleanup();
 
 type Db = { prepare(sql: string): { all(...a: unknown[]): Array<{ detail: string }> } };
 

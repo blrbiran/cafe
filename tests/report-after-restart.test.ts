@@ -1,14 +1,13 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { TeamSpec } from "@cafe/protocol";
 import { CafeClient } from "@cafe/protocol/client";
 import { teamResumeStore } from "../packages/pi-extension/src/cafe.ts";
-import { customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
+const cleanup = useCleanup();
 
 // #208: a member that restarts must keep the right to report on the Order it answered before the
 // restart. End to end through the store the pi/omp extension uses for a team member

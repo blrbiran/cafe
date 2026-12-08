@@ -1,17 +1,14 @@
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { TeamSpec } from "@cafe/protocol";
-import { startDaemon } from "./helpers.ts";
+import { startDaemon, useCleanup } from "./helpers.ts";
 
 // #195/#189: once a rosterOwner was pinned to a directory, `team remove` never cleared it, so
 // delete-then-rebuild in a new directory was refused forever, and the error pointed at the old
 // (possibly deleted) directory without naming `cafe team relocate`.
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 const roster = (name: string) => [
   `name: ${name}`,

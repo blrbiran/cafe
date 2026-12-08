@@ -1,12 +1,9 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { TeamSpec, Methods } from "@cafe/protocol";
-import { barista, identity, startDaemon, waitFor } from "./helpers.ts";
+import { barista, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
+const cleanup = useCleanup();
 
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
 
 describe("team roster updates", () => {
   it("refreshes the orchestrator in a member's team context after re-duty", async () => {

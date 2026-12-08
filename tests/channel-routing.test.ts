@@ -1,10 +1,7 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { FAST, barista, customer, identity, startDaemon, waitFor } from "./helpers.ts";
+import { describe, expect, it } from "vitest";
+import { FAST, barista, customer, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 describe("channel routing (v4-11)", () => {
   it("keeps default and team broadcast pools apart", async () => {

@@ -2,17 +2,14 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { isBackgroundSession, runSessionHost } from "../packages/cli/src/bridge/session-host.ts";
-import { startDaemon, waitFor } from "./helpers.ts";
+import { startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
 // A Claude Code session started in the background (`claude --bg`, no terminal attached) still registers
 // an Agent; on the Agents page it looked like a stale record nobody could find. Mark it.
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 const table: Record<number, { ppid: number; command: string }> = {
   100: { ppid: 50, command: "claude" },

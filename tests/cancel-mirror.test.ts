@@ -1,8 +1,7 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { startDaemon } from "./helpers.ts";
+import { describe, expect, it } from "vitest";
+import { startDaemon, useCleanup } from "./helpers.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
+const cleanup = useCleanup();
 
 // #154 step 1: cancelling a mirrored Thread (its Order is owned by another Host) said "that Order is
 // no longer open on this Host" — which reads as "already finished". It is still open, just elsewhere.

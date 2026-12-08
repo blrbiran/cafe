@@ -1,12 +1,11 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { startDaemon } from "./helpers.ts";
+import { describe, expect, it } from "vitest";
+import { startDaemon, useCleanup } from "./helpers.ts";
 
 /**
  * #319 v10 C6: routes that need the local operator credential declare it in the route table and the
  * dispatcher refuses before the handler runs — the same 403 `operator_required` body for each.
  */
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
+const cleanup = useCleanup();
 
 describe("operator routes (#319 v10 C6)", () => {
   it("refuses each operator route without the credential, and with a wrong one", async () => {

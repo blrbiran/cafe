@@ -1,10 +1,10 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CafeClient, keepAlive } from "@cafe/protocol/client";
 import type { OrderHandle } from "@cafe/protocol/client";
-import { FAST, customer, identity, startDaemon, waitFor } from "./helpers.ts";
+import { FAST, customer, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
 /**
  * Round 89 (#319 v6 P1.5): the Order shell owns `Tracking.timers` / `.deadline` / `.grace`.
@@ -17,10 +17,7 @@ import { FAST, customer, identity, startDaemon, waitFor } from "./helpers.ts";
  * Node marks a cleared timer's handle `_destroyed`; that is the assertion, not a wait for effects.
  */
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 type Timer = { _destroyed?: boolean };
 type TimerSet = { timers: Map<string, Timer>; deadline?: Timer; grace?: Timer; armedDeadlineAt?: number; armedGraceAt?: number };

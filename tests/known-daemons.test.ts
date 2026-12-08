@@ -1,10 +1,7 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { startDaemon, waitFor } from "./helpers.ts";
+import { describe, expect, it } from "vitest";
+import { startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 describe("knownDaemons", () => {
   it("saves a child's address only after the Root can reach it", async () => {

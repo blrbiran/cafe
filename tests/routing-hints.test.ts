@@ -1,13 +1,10 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import type { AgentRecord, Order, RoutingHint } from "@cafe/protocol";
 import { LlmRouter, RulesRouter } from "../packages/daemon/src/router.ts";
 import { HINT_HALF_LIFE_MS, MAX_PENALTY, computeHints, historyPenalty, orderKeywords, tokenize } from "../packages/daemon/src/hints.ts";
-import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 function rec(name: string, extra: Partial<AgentRecord> = {}): AgentRecord {
   return {

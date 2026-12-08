@@ -1,8 +1,8 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import WebSocket from "ws";
 import { PROTOCOL_VERSION } from "@cafe/protocol";
 import { tlsLine } from "../packages/cli/src/tls-line.ts";
-import { startDaemon, waitFor } from "./helpers.ts";
+import { startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
 /**
  * #93: one refused plaintext handshake (a probe, a machine that was since renamed or retired) kept
@@ -12,10 +12,7 @@ import { startDaemon, waitFor } from "./helpers.ts";
  *
  * Own file: a TLS Daemon adds its CA to the process-wide trust store.
  */
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 const TLS = { security: { mode: "tls", tls: { port: 0 } } };
 const AGES = { refusedRecentMs: 400, refusedForgetMs: 1_200 };

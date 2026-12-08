@@ -1,13 +1,10 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { afterEach, describe, expect, it } from "vitest";
-import { barista, identity, startDaemon } from "./helpers.ts";
+import { describe, expect, it } from "vitest";
+import { barista, identity, startDaemon, useCleanup } from "./helpers.ts";
 import { callerCredentialTransport } from "../packages/protocol/src/urls.ts";
 
-const cleanups: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanups.length) await cleanups.pop()!();
-});
+const cleanups = useCleanup();
 
 describe("HTTP caller identity and idempotency", () => {
   it("classifies where caller capabilities can be sent", () => {

@@ -1,14 +1,11 @@
-import { afterEach, describe, it } from "vitest";
+import { describe, it } from "vitest";
 import { keepAlive, type OrderHandle } from "@cafe/protocol/client";
-import { FAST, barista, customer, identity, startDaemon, waitFor } from "./helpers.ts";
+import { FAST, barista, customer, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
 // #209: a member holding two Orders could only reach the one its extension considered "current";
 // progress on the other had to go through bash. An authenticated agent may now reply to any Order
 // it was delivered, identified by (threadId, orderId).
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 describe("an agent can reply to another Order it holds (#209)", () => {
   it("writes an interim reply to the non-current Order", async () => {

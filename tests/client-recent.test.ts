@@ -1,10 +1,7 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { barista, customer, identity, startDaemon, untilClosed } from "./helpers.ts";
+import { describe, expect, it } from "vitest";
+import { barista, customer, identity, startDaemon, untilClosed, useCleanup } from "./helpers.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 describe("client recent events", () => {
   it("can still read a thread that finished before untilClosed subscribed", async () => {

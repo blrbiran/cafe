@@ -2,9 +2,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { X509Certificate } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { generateCa, issueLeaf } from "../packages/daemon/src/tls/certs.ts";
 import { ensureLeaf, writeLeaf } from "../packages/daemon/src/tls/store.ts";
+import { useCleanup } from "./helpers.ts";
 
 /**
  * `ensureLeaf` reissues when the requested SANs are not covered by the leaf on disk. That check was a
@@ -13,10 +14,7 @@ import { ensureLeaf, writeLeaf } from "../packages/daemon/src/tls/store.ts";
  * name failed closed with `ERR_TLS_CERT_ALTNAME_INVALID`.
  */
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (await cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 const sanOf = (pem: string): string => new X509Certificate(pem).subjectAltName ?? "";
 

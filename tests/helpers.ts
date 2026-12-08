@@ -2,9 +2,29 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stringify } from "yaml";
+import { afterEach } from "vitest";
 import { CafeClient, keepAlive, type OrderHandle } from "@cafe/protocol/client";
 import type { AgentIdentity, ThreadEnvelope } from "@cafe/protocol";
 import { runDaemon, type Running, type RunOptions } from "@cafe/daemon";
+
+/**
+ * A cleanup stack that runs after each test, last in first out (#319 v10 D1: 130 files each wrote
+ * this by hand). Call it at module or `describe` level.
+ */
+export function useCleanup(): Array<() => unknown> {
+  const stack: Array<() => unknown> = [];
+  afterEach(async () => {
+    while (stack.length) await stack.pop()!();
+  });
+  return stack;
+}
+
+/** A scratch directory removed by `cleanup` after the test. */
+export function tempDir(cleanup: Array<() => unknown>, prefix = "cafe-test-"): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
 
 // #235: sub-second FAST timers time out under load. A single scale lets a busy machine (or CI)
 // enlarge every timer at once instead of chasing individual flakes.

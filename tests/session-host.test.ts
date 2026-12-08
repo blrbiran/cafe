@@ -2,17 +2,14 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { runSessionHost, type HostMessage } from "../packages/cli/src/bridge/session-host.ts";
-import { customer, declineOf, replyOf, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { customer, declineOf, replyOf, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 
 // `cafe session-host` is what the Claude Code mod talks to. Here the test plays the mod: it reads the host's
 // messages and answers over the control socket, as claude-plugin/hooks/register.ts does.
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 function post(socket: string, path: string, body: unknown): Promise<any> {
   return new Promise((ok, fail) => {

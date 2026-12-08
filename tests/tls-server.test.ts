@@ -2,9 +2,9 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { httpsRequest } from "./tls-helpers.ts";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { generateCa } from "../packages/daemon/src/tls/certs.ts";
-import { startDaemon } from "./helpers.ts";
+import { startDaemon, useCleanup } from "./helpers.ts";
 import { once } from "node:events";
 import WebSocket from "ws";
 import { CURRENT_FEATURES, Methods, PROTOCOL_VERSION } from "@cafe/protocol";
@@ -16,10 +16,7 @@ import { Peer } from "@cafe/protocol/peer";
  * must fail — there is no fallback.
  */
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (await cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 /** A Root that generates its own CA and leaf on start, as a real Root does. */
 async function tlsDaemon() {

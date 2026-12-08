@@ -1,14 +1,11 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { TeamSpec } from "@cafe/protocol";
-import { barista, customer, identity, startDaemon } from "./helpers.ts";
+import { barista, customer, identity, startDaemon, useCleanup } from "./helpers.ts";
 
 // #196: a team started only from TUIs has no authoritative roster. `to: <team>` used to answer
 // `no_orchestrator`, which reads as "this team has no front door" and says nothing about the fix.
 // The failure is now its own code and names `cafe team sync`.
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 describe("loose team addressing (#196)", () => {
   it("reports loose_team, not no_orchestrator, and points at cafe team sync", async () => {

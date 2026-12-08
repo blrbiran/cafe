@@ -1,13 +1,12 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { TeamSpec } from "@cafe/protocol";
 import { closeNames } from "../packages/daemon/src/suggest.ts";
-import { FAST, barista, customer, identity, startDaemon } from "./helpers.ts";
+import { FAST, barista, customer, identity, startDaemon, useCleanup } from "./helpers.ts";
 
 // r48: `cafe ask --to revewer` failed with "duty revewer" and nothing else; the asker (and the team's
 // monitor, in a live run) had to work out the typo by hand. The tool parameters already say "did you
 // mean"; a recipient should too.
-const cleanup: Array<() => unknown> = [];
-afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
+const cleanup = useCleanup();
 
 describe("closeNames", () => {
   it("suggests names within a small edit distance, closest first", () => {

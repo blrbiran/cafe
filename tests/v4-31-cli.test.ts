@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -6,13 +6,12 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCafe } from "./cli-runner.ts";
-import { startDaemon } from "./helpers.ts";
+import { startDaemon, useCleanup } from "./helpers.ts";
 import { copyOfSyncedRoot, type SyncedRoster } from "../packages/cli/src/team-roster.ts";
 import { teamRosterChecks } from "../packages/cli/src/doctor.ts";
 
 /** v4-31 (#301/#302): the CLI shows the running team, lists how the file differs, and finds the root. */
-const cleanup: Array<() => unknown> = [];
-afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
+const cleanup = useCleanup();
 
 const run = (cwd: string, home: string, addr: string, ...args: string[]) => runCafe(args, { cwd, addr, env: { CAFE_HOME: home } });
 

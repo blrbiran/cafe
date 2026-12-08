@@ -2,15 +2,12 @@ import { createServer, type Server } from "node:http";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parse } from "yaml";
-import { afterEach, describe, expect, it } from "vitest";
-import { barista, identity, startDaemon, waitFor } from "./helpers.ts";
+import { describe, expect, it } from "vitest";
+import { barista, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
 // v4-8: remove an offline machine ("forget a Host"). A retired machine stayed on the Root's Network page,
 // in `cafe doctor` and in `knownDaemons` with no way to drop it short of editing config.yml and restarting.
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 type AnyDaemon = Record<string, any>;
 const priv = (d: unknown) => d as AnyDaemon;

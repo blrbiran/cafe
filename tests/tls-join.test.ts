@@ -2,8 +2,8 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { startDaemon, waitFor } from "./helpers.ts";
+import { describe, expect, it } from "vitest";
+import { startDaemon, waitFor, useCleanup } from "./helpers.ts";
 import { enrollTestChild } from "./tls-helpers.ts";
 
 /**
@@ -13,10 +13,7 @@ import { enrollTestChild } from "./tls-helpers.ts";
  *
  * Own file: a TLS child adds the network CA to the process-wide trust store.
  */
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 const TLS = { security: { mode: "tls", tls: { port: 0 } } };
 const FAST_ENROL = { enrolRetryBaseMs: 100, enrolRetryMaxMs: 400 };

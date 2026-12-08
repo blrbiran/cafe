@@ -1,13 +1,10 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { DEFAULT_THREAD_PAGE } from "@cafe/protocol";
 import { eventMatches, parseEventFilter, replayAfter } from "../packages/daemon/src/events.ts";
-import { barista, customer, identity, startDaemon, untilClosed } from "./helpers.ts";
+import { barista, customer, identity, startDaemon, untilClosed, useCleanup } from "./helpers.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 const env = (host: string, type: string, threadId = "T1"): ThreadEnvelope =>
   ({ eventId: "E1", threadId, orderId: "O1", host, at: 1, event: { type } as ThreadEnvelope["event"] });
