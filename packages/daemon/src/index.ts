@@ -184,7 +184,7 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
             saveConfig(config, home);
           }
           const leafSans = () => daemon.desiredSans();
-          const storedHostIdentity = daemon.store.getHostIdentityByHost(config.host);
+          const storedHostIdentity = daemon.store.hosts.getHostIdentityByHost(config.host);
           const existingHostLeaf = readLeaf(home, config.host);
           const enrolledHostId = existingHostLeaf ? hostIdFromCertificate(existingHostLeaf.cert) : undefined;
           const hostId = (remote ? enrolledHostId : storedHostIdentity?.hostId ?? enrolledHostId) ?? ulid();

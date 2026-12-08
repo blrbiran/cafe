@@ -117,7 +117,8 @@ import { type CafeConfig, diffConfig, loadConfig, saveConfig } from "./config.ts
 import { HINT_WINDOW_MS, computeHints, identityOf, orderKeywords } from "./hints.ts";
 import { Registry } from "./registry.ts";
 import { LlmRouter, RulesRouter, piComplete, type Router } from "./router.ts";
-import { Store, type HostInviteRecord, type MissingEventAuthority, type StoredArtifact } from "./store.ts";
+import { Store, type MissingEventAuthority, type StoredArtifact } from "./store.ts";
+import type { HostInviteRecord } from "./store/hosts.ts";
 import { allowsEventAfterClose, prepareEventDisposition } from "./event-preparation.ts";
 import { projectFollowupEvent, recoverFollowupBatch } from "./followup-outcome.ts";
 import { summarize } from "./summary.ts";
@@ -637,7 +638,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.operatorKeyDigest = loadOperatorDigest(opts.home, this.store, opts.log ?? ((m) => console.error(`[cafe] ${m}`)));
       this.testTeamRosterAckFeature = opts.testTeamRosterAckFeature === true;
       this.teamRosterCasStates = this.store.getKv<Record<string, TeamRosterCasState>>("teamRosterCas") ?? {};
-      this.hostId = this.store.getHostIdentityByHost(this.host)?.hostId ?? this.host;
+      this.hostId = this.store.hosts.getHostIdentityByHost(this.host)?.hostId ?? this.host;
       this.rootHostId = this.isRoot ? this.hostId : this.store.getKv<string>("rootHostId");
       this.rootBindings = new Map((this.store.getKv<HostIdentity[]>("rootHostBindings") ?? []).map((binding) => [binding.hostId, binding]));
       this.teamsFile = join(opts.home, "teams.json");
@@ -825,7 +826,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   setLocalHostIdentity(identity: HostIdentity): void {
     if (identity.host !== this.host) throw new Error(`Host identity slug ${identity.host} does not match this Daemon (${this.host})`);
-    this.store.putHostIdentity(identity);
+    this.store.hosts.putHostIdentity(identity);
     this.hostId = identity.hostId;
     if (this.isRoot) {
       this.rootHostId = identity.hostId;
@@ -856,7 +857,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     let replacement: Pick<HostInviteRecord, "expectedHostRevision" | "expectedKeyFingerprint" | "replaceHostSlug"> = {};
     if (input.replaceHost) {
       const current = this.daemonRecords.get(input.replaceHost);
-      const identity = this.store.getHostIdentityByHost(input.replaceHost);
+      const identity = this.store.hosts.getHostIdentityByHost(input.replaceHost);
       if (!current && !identity) throw new RpcError("not_found", `unknown Host '${input.replaceHost}'`);
       if (current?.online) throw new RpcError("host_online", `Host '${input.replaceHost}' must be offline before re-enrollment`);
       host = input.replaceHost;
@@ -871,11 +872,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     } else {
       if (input.name && !/^[a-zA-Z0-9_.-]{1,64}$/.test(input.name)) throw new RpcError("bad_request", "Host name must use letters, numbers, dot, underscore, or dash");
       host = input.name?.trim() || `host-${ulid().slice(-8).toLowerCase()}`;
-      if (this.daemonRecords.has(host) || this.store.getHostIdentityByHost(host)) throw new RpcError("conflict", `Host '${host}' already exists; choose another name or use --replace`);
+      if (this.daemonRecords.has(host) || this.store.hosts.getHostIdentityByHost(host)) throw new RpcError("conflict", `Host '${host}' already exists; choose another name or use --replace`);
       hostId = ulid();
     }
     const inviteCode = randomBytes(32).toString("hex");
-    this.store.createHostInvite({ inviteDigest: ownershipDigest(inviteCode), createdAt: now, expiresAt, hostId, host, state: "issued", ...replacement });
+    this.store.hosts.createHostInvite({ inviteDigest: ownershipDigest(inviteCode), createdAt: now, expiresAt, hostId, host, state: "issued", ...replacement });
     return { inviteCode, hostId, host, expiresAt };
   }
 
@@ -887,11 +888,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const sans = [...new Set(input.sans.map((name) => name.trim()).filter(Boolean))].sort();
     if (!sans.length || sans.length > 64) throw new RpcError("bad_request", "sans must contain 1–64 unique Host addresses");
     const inviteDigest = ownershipDigest(input.inviteCode);
-    const invite = this.store.getHostInvite(inviteDigest);
+    const invite = this.store.hosts.getHostInvite(inviteDigest);
     if (!invite) throw new RpcError("invite_not_found", "Host invite is unknown or expired");
     const publicKeyFingerprint = keyFingerprintOfPublicKey(input.publicKey);
     const sansHash = createHash("sha256").update(JSON.stringify(sans)).digest("hex");
-    const existingRedemption = this.store.getInviteRedemption(inviteDigest);
+    const existingRedemption = this.store.hosts.getInviteRedemption(inviteDigest);
     const replacementHostOnline = !!(invite.replaceHostSlug && this.daemonRecords.get(invite.replaceHostSlug)?.online);
     if (existingRedemption) {
       const replay = this.store.commitHostEnrollment({
@@ -927,7 +928,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const id = link.hostIdentity!;
       if (id.hostId === result.identity.hostId && id.keyFingerprint !== result.identity.keyFingerprint) link.close();
     }
-    const bindings = this.store.listHostIdentities();
+    const bindings = this.store.hosts.listHostIdentities();
     for (const child of this.children.values()) if (child.hostIdentity) child.notify("host/bindings", bindings);
     this.emitDaemons();
     return { hostId: result.identity.hostId, host: result.identity.host, cert: result.redemption.certificate!, caFingerprint: this.tlsContext.caFingerprint, retry: result.retry };
@@ -938,7 +939,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   issueHostChallenge(hostId: string): { nonce: string; expiresAt: number } {
     if (!this.isRoot) throw new RpcError("not_root", "only the Root issues Host renewal challenges");
-    const identity = this.store.getHostIdentity(hostId);
+    const identity = this.store.hosts.getHostIdentity(hostId);
     if (!identity || identity.state !== "enrolled") throw new RpcError("not_found", "no enrolled Host with that Host ID");
     const now = Date.now();
     for (const [id, challenge] of this.hostChallenges) if (challenge.expiresAt <= now) this.hostChallenges.delete(id);
@@ -950,7 +951,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   async renewHostLeaf(input: { hostId: string; nonce: string; signature: string; publicKey: string; sans: string[] }): Promise<{ cert: string; hostId: string; caFingerprint: string }> {
     if (!this.isRoot || !this.tlsContext?.issueHost) throw new RpcError("not_root", "only the Root issues Host certificates");
-    const identity = this.store.getHostIdentity(input.hostId);
+    const identity = this.store.hosts.getHostIdentity(input.hostId);
     if (!identity || identity.state !== "enrolled") throw new RpcError("not_found", "no enrolled Host with that Host ID");
     const challenge = this.hostChallenges.get(input.hostId);
     if (!challenge || challenge.nonce !== input.nonce || challenge.expiresAt <= Date.now()) {
@@ -966,7 +967,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const sans = [...new Set(input.sans.map((name) => name.trim()).filter(Boolean))].sort();
     if (!sans.length || sans.length > 64) throw new RpcError("bad_request", "sans must contain 1–64 unique Host addresses");
     const leaf = await this.tlsContext.issueHost(sans, input.hostId, input.publicKey);
-    const binding = this.store.getHostIdentity(input.hostId);
+    const binding = this.store.hosts.getHostIdentity(input.hostId);
     if (binding?.state !== "enrolled" || binding.keyFingerprint !== identity.keyFingerprint || binding.revision !== identity.revision) {
       throw new RpcError("credential_superseded", "Host key changed during certificate renewal");
     }
@@ -1300,7 +1301,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** `ws` client options for a Daemon link: trust exactly the network's CA, never disable verification. */
   private linkOptions(host: string | undefined, verified: (cert: X509Certificate) => void): import("ws").ClientOptions {
     if (!this.tlsContext?.network) return {};
-    const expected = host === undefined ? this.rootHostId : [...this.rootBindings.values()].find((binding) => binding.host === host)?.hostId ?? (this.isRoot ? this.store.getHostIdentityByHost(host)?.hostId : undefined);
+    const expected = host === undefined ? this.rootHostId : [...this.rootBindings.values()].find((binding) => binding.host === host)?.hostId ?? (this.isRoot ? this.store.hosts.getHostIdentityByHost(host)?.hostId : undefined);
     if (!expected) throw new RpcError("host_auth_required", "no authenticated Host binding; reconnect to an enrolled Root first");
     const check = (name: string, peerCert: PeerCertificate): Error | undefined => {
       const error = checkServerIdentity(name, peerCert);
@@ -1346,7 +1347,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private hostLinks = new Set<Peer>();
 
   private trustBinding(hostId: string): HostIdentity | undefined {
-    return this.isRoot ? this.store.getHostIdentity(hostId) : this.rootBindings.get(hostId);
+    return this.isRoot ? this.store.hosts.getHostIdentity(hostId) : this.rootBindings.get(hostId);
   }
 
   private installRootBindings(raw: unknown): void {
@@ -4813,7 +4814,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (host === this.host) return this.hostId;
     if (host === this.rootHost) return this.rootHostId;
     const binding = this.isRoot
-      ? this.store.getHostIdentityByHost(host)
+      ? this.store.hosts.getHostIdentityByHost(host)
       : [...this.rootBindings.values()].find((candidate) => candidate.host === host);
     return binding?.state === "enrolled" ? binding.hostId : undefined;
   }
@@ -7244,7 +7245,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         // Round 89: the child may hold events this Root missed; ask once the link is usable.
         setTimeout(() => void this.pullFromChild(host, peer), 0).unref?.();
         // Updates and the fresh snapshot use the same ordered channel.
-        peer.notify("host/bindings", this.store.listHostIdentities());
+        peer.notify("host/bindings", this.store.hosts.listHostIdentities());
         publish();
         return {};
       });
@@ -7256,7 +7257,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return {
       protocolVersion: PROTOCOL_VERSION, cafeVersion: this.version, ...this.hostLinkHello(), host: this.host,
       displayName: this.displayName, aliases: this.hostAliases, isRoot: true, registryVersion: this.registry.version,
-      ...(peer.hostIdentity ? { hostBindings: this.store.listHostIdentities() } : {}),
+      ...(peer.hostIdentity ? { hostBindings: this.store.hosts.listHostIdentities() } : {}),
     };
   }
 
@@ -8055,7 +8056,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     const refused = this.refusals();
     const legacyHosts = this.isRoot && this.tlsContext
-      ? [...new Set([...Object.keys(this.config.knownDaemons), ...this.daemonRecords.keys()])].filter((host) => host !== this.host && !this.store.getHostIdentityByHost(host))
+      ? [...new Set([...Object.keys(this.config.knownDaemons), ...this.daemonRecords.keys()])].filter((host) => host !== this.host && !this.store.hosts.getHostIdentityByHost(host))
       : undefined;
     const hostAuth = !this.isRoot && this.config.root && this.tlsContext?.network && !this.rootOnline
       ? { level: "warn" as const, detail: "Root is offline. Direct links can use cached Host bindings until the peer certificate expires.", next: "restore the Root connection to refresh Host bindings and revocations" }
