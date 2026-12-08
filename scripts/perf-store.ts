@@ -164,11 +164,9 @@ let hintRows = 0;
 const hintSummaryMs = ms(() => {
   hintRows = store.agents.outcomeSummary(now - 7 * 24 * 3600_000).length;
 });
-let hintOldMs = 0;
 const hintOldRowsMs = ms(() => {
   store.agents.outcomes(now - 7 * 24 * 3600_000);
 });
-hintOldMs = hintOldRowsMs;
 
 let registryUnchangedMs = 0;
 registryUnchangedMs = ms(() => {

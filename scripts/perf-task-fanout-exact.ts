@@ -38,7 +38,7 @@ try {
   const alternate = db.prepare(`SELECT meta FROM threads WHERE parent_thread_id=? AND parent_order_id=?
     ORDER BY created_at DESC, thread_id DESC LIMIT 10001`);
   const ids = (metas: ThreadMeta[]) => metas.map((m) => m.threadId).sort();
-  const legacy = () => s.listThreadsByParentOrder(parent.threadId, parent.orderId);
+  const legacy = () => s.threads.listByParentOrder(parent.threadId, parent.orderId);
   const proposed = () => alternate.all(parent.threadId, parent.orderId).map(({ meta }) => JSON.parse(String(meta)) as ThreadMeta);
   const old = legacy();
   const alt = proposed();
@@ -52,14 +52,14 @@ try {
   const snapshots = [];
   const remove = db.prepare("DELETE FROM threads WHERE thread_id = ?");
   for (let n = 10_002; n >= 9_999; n--) {
-    const current = s.listThreadsByParent(parent.threadId, 10_000);
+    const current = s.threads.listByParent(parent.threadId, 10_000);
     const exact = legacy();
     const currentStatus = projectThreadTaskStatus(parent, current, current.length === 10_000);
     assert.equal(current.length, Math.min(n, 10_000));
     assert.equal(exact.length, Math.min(n, 10_001));
     assert.equal(currentStatus, n >= 10_000 ? "unknown" : "awaiting_report");
     if (n <= 10_001) assert.deepEqual(ids(exact), ids(proposed()));
-    assert.equal(projectThreadTaskStatus(sparse, s.listThreadsByParent(sparse.threadId)), "working");
+    assert.equal(projectThreadTaskStatus(sparse, s.threads.listByParent(sparse.threadId)), "working");
     snapshots.push({ n, currentLength: current.length, currentStatus, exactLength: exact.length });
     if (n > 9_999) assert.equal(remove.run(child(parent, n - 1).threadId).changes, 1);
   }

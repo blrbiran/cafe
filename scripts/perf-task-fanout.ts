@@ -41,7 +41,7 @@ try {
     }
     for (const p of parents.slice(high.length)) s.putThread(child(p, 1, { status: "working" }));
   });
-  const select = (p: ThreadMeta) => s.listThreadsByParent(p.threadId, cap);
+  const select = (p: ThreadMeta) => s.threads.listByParent(p.threadId, cap);
   const reduce = (p: ThreadMeta, rows = select(p)) => projectThreadTaskStatus(p, rows, rows.length >= cap);
   const legacy = () => parents.map((p) => reduce(p));
   const expected = ["unknown", "working", "unknown", "working", ...parents.slice(4).map(() => "working")];
