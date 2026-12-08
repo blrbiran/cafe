@@ -9,7 +9,7 @@ import { cafeHome, CONFIG_KEYS, configApplyMode, configKeyPath, isConfigKey, con
 import { tlsPaths } from "../../daemon/src/tls/store.ts";
 import { readTlsConfig } from "../../daemon/src/tls/trust.ts";
 import { trustCaForClient } from "../../daemon/src/tls/bootstrap.ts";
-import { daemonHttpUrl } from "@cafe/protocol/urls";
+import { daemonHttpUrl, isLoopbackAddr, isLoopbackHost } from "@cafe/protocol/urls";
 import { protocolMismatch } from "@cafe/protocol/version";
 import { isLoopbackDaemon, pinnedRootRequest, type DaemonRequest } from "./daemon-http.ts";
 import { follow as followRun } from "./follow.ts";
@@ -97,8 +97,7 @@ export function orderOwnerKey(): string {
 }
 
 export function isLocalDaemon(): boolean {
-  const host = new URL(base()).hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  return host === "localhost" || host === "::1" || /^127\.\d+\.\d+\.\d+$/.test(host);
+  return isLoopbackHost(new URL(base()).hostname);
 }
 
 export async function cancelOrder(threadId: string, orderId: string | undefined, operator = false): Promise<CancelResult> {
@@ -126,9 +125,7 @@ export function mcpOwnerKey(): string {
 }
 
 export function localOperatorKey(): string {
-  const target = new URL(base());
-  const host = target.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  if (!(host === "localhost" || host === "::1" || /^127\.\d+\.\d+\.\d+$/.test(host))) {
+  if (!isLoopbackHost(new URL(base()).hostname)) {
     throw new Error("operator actions must run on the Host that owns the Cafe Daemon; refusing to send the local operator key remotely");
   }
   const path = join(cafeHome(), "operator.key");
@@ -245,9 +242,7 @@ export async function assertNotForeign(home: string): Promise<boolean> {
 /** The daemon is on this machine (its directories are ours), not a remote CAFE_DAEMON. */
 export function localDaemon(): boolean {
   const target = process.env.CAFE_DAEMON;
-  if (!target) return true;
-  const host = target.replace(/:\d+$/, "").replace(/^\[|\]$/g, "");
-  return host === "127.0.0.1" || host === "localhost" || host === "::1";
+  return !target || isLoopbackAddr(target);
 }
 
 /**

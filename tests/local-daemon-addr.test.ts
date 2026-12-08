@@ -40,3 +40,13 @@ describe("local Daemon address (#319 v10 C8)", () => {
     }
   });
 });
+
+describe("client loopback check (#319 v10 C8)", () => {
+  it("treats localhost, ::1 in any spelling and 127/8 as this machine, and nothing else", async () => {
+    const { isLoopbackAddr, isLoopbackHost } = await import("@cafe/protocol/urls");
+    for (const h of ["localhost", "LOCALHOST", "::1", "[::1]", "127.0.0.1", "127.0.0.2"]) expect(isLoopbackHost(h), h).toBe(true);
+    for (const h of ["10.0.0.1", "example.com", "localhost.example.com", "128.0.0.1", "::2"]) expect(isLoopbackHost(h), h).toBe(false);
+    for (const a of ["127.0.0.1:4777", "[::1]:4777", "localhost:4777", "http://127.0.0.5:4777", "https://localhost", "::1"]) expect(isLoopbackAddr(a), a).toBe(true);
+    for (const a of ["10.0.0.2:4777", "https://example.com", "http://[::2]:1"]) expect(isLoopbackAddr(a), a).toBe(false);
+  });
+});

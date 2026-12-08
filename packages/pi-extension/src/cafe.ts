@@ -1,3 +1,4 @@
+import { isLoopbackAddr } from "@cafe/protocol/urls";
 import { uploadAttachment as uploadFile } from "@cafe/protocol/artifacts";
 import { localDaemonAddr } from "@cafe/protocol/local-daemon";
 import { spawn } from "node:child_process";
@@ -81,8 +82,7 @@ function cafeCliPath(): string {
  */
 export async function ensureDaemon(addr = daemonAddr(), timeoutMs = 5000): Promise<boolean> {
   if (await healthy(addr)) return true;
-  const host = addr.split(":")[0];
-  if (host !== "127.0.0.1" && host !== "localhost") return false;
+  if (!isLoopbackAddr(addr)) return false;
   const cli = cafeCliPath();
   // Under oh-my-pi (Bun) process.execPath is the omp binary itself: start the daemon with Node.
   const node = process.versions.bun ? (process.env.CAFE_NODE ?? "node") : process.execPath;
