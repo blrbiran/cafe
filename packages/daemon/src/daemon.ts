@@ -757,7 +757,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         store: this.store,
         // Round 97 (v13 D3): a page is applied with the link it came over. A Root's pull names the
         // child (`pullFromChild*`); a child pulls from its uplink, the Root being the trusted relay.
-        apply: (env, from) => this.recordEvent(env, { from: (from as Peer | undefined) ?? (this.isRoot ? undefined : this.uplink), skipTrack: true }),
+        // Round 97: a pulled event for an Order still open here feeds its tracking, as a pushed one
+        // does (and as the pending replay does). With `skipTrack: true` a reply that a position pull
+        // brought before its live push never reached the owner's tracking, the push was then a
+        // duplicate, and the Order never closed (the replication-cursor/direct-links stress flakes).
+        apply: (env, from) => this.recordEvent(env, { from: (from as Peer | undefined) ?? (this.isRoot ? undefined : this.uplink), skipTrack: !this.tracking.has(env.orderId) }),
         fetch: async (args) => {
           const peer = this.replicationPeer();
           if (!peer) throw new Error("no root link to pull from");

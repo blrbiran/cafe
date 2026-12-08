@@ -32,12 +32,12 @@ function dropFirst(peer: Notifier, type: string): { dropped: () => boolean } {
   return { dropped: () => done };
 }
 
-async function plaintextNetwork() {
-  const root = await startDaemon("root", { mode: "root", timing });
+async function plaintextNetwork(t: typeof timing = timing) {
+  const root = await startDaemon("root", { mode: "root", timing: t });
   cleanup.push(root.stop);
-  const a = await startDaemon("pc1", { config: { root: root.addr }, timing });
+  const a = await startDaemon("pc1", { config: { root: root.addr }, timing: t });
   cleanup.push(a.stop);
-  const b = await startDaemon("pc2", { config: { root: root.addr }, timing });
+  const b = await startDaemon("pc2", { config: { root: root.addr }, timing: t });
   cleanup.push(b.stop);
   await waitFor(() => a.daemon.rootOnline && b.daemon.rootOnline);
   const worker = await barista(b.addr, identity("worker"));
@@ -68,6 +68,21 @@ describe("a push lost on a live link is recovered (#319 v13 D1)", () => {
     await untilClosed(c, res.threadId, res.orderId);
     await waitFor(() => lost.dropped(), 3000);
     await waitFor(() => b.daemon.thread(res.threadId)?.meta.status === "done", 8000);
+  }, 30_000);
+
+  // Round 97: a reply that reaches the owner by a position pull (its push was lost or late) must feed
+  // the owner's tracking, or the Order never closes — the stress flake that exposed `skipTrack: true`.
+  it("closes the Order when the owner gets the answer by a pull, not a push", async () => {
+    // Deadlines longer than a retry tick or two: the answer arrives by the next position exchange.
+    const { root, a } = await plaintextNetwork({ ...timing, ackTimeoutMs: 10_000, heartbeatIntervalMs: 3_000 });
+    const toA = (root.daemon as unknown as { children: Map<string, Notifier> }).children.get("pc1")!;
+    const lost = dropFirst(toA, "order.replied");
+    const c = await customer(a.addr);
+    cleanup.push(() => c.close());
+    const res = await c.ask({ body: "answer by pull", to: "worker" });
+    await untilClosed(c, res.threadId, res.orderId, 10_000);
+    expect(lost.dropped()).toBe(true);
+    expect(a.daemon.thread(res.threadId)?.meta.status).toBe("done");
   }, 30_000);
 
   it("the Root hints each child, once per tick, which Threads it pushed to it", async () => {
