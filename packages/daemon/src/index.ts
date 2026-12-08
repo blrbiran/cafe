@@ -91,6 +91,12 @@ export interface RunOptions {
   assignmentRelayFixture?: boolean;
   /** Enable the reserved roster CAS handlers in isolated Root fixtures. */
   rosterAckFixture?: boolean;
+  /**
+   * Called when a group commit's COMMIT fails (fail-stop, user decision Round 93). Default: log and
+   * exit, so launchd/systemd restarts the daemon and recovery rebuilds from durable state. Tests
+   * running daemons in-process pass their own.
+   */
+  onFatal?: (error: Error) => void;
   /** Bind address for the plaintext and TLS listeners (default `0.0.0.0`); fixtures pass loopback. */
   bind?: string;
   timing?: DaemonOptions["timing"];
@@ -162,6 +168,7 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
     config, home, router: opts.router, routerFactory: opts.routerFactory, timing: opts.timing, log, version: opts.version,
     assignmentRelayFixture: opts.assignmentRelayFixture, rosterAckFixture: opts.rosterAckFixture,
     testTeamRosterAckFeature: opts.testTeamRosterAckFeature, recoveringOrders: true,
+    onFatal: opts.onFatal,
   });
   daemon.setSupervisorBooting(!opts.noSupervisor);
   // Load the router in the background: loading pi's model runtime has taken tens of seconds, and the

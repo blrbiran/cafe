@@ -20,7 +20,7 @@ export function countCommits(db: DatabaseSync): { commits: () => number; eventCo
   db.exec = ((sql: string) => {
     if (/^\s*COMMIT\b/i.test(sql)) {
       commits++;
-      if (new Error().stack?.includes("writeRecordedEvent")) eventCommits++;
+      if (/writeRecordedEvent|commitGroup/.test(new Error().stack ?? "")) eventCommits++;
     }
     return exec(sql);
   }) as DatabaseSync["exec"];
@@ -34,7 +34,7 @@ export function countCommits(db: DatabaseSync): { commits: () => number; eventCo
       const run = st.run.bind(st);
       st.run = ((...args: unknown[]) => {
         commits++;
-        if (new Error().stack?.includes("writeRecordedEvent")) eventCommits++;
+        if (/writeRecordedEvent|commitGroup/.test(new Error().stack ?? "")) eventCommits++;
         return run(...(args as []));
       }) as StatementSync["run"];
     }
@@ -56,6 +56,24 @@ export function countCommits(db: DatabaseSync): { commits: () => number; eventCo
 }
 
 describe("SQLite commits per recorded event", () => {
+  it("shares commits between concurrent Orders", async () => {
+    const d = await startDaemon("cpe-many");
+    cleanup.push(d.stop);
+    const b = await barista(d.addr, identity("worker"));
+    cleanup.push(() => b.client.close());
+    const c = await customer(d.addr);
+    cleanup.push(() => c.close());
+    const w = await c.ask({ to: "worker", body: "warm" });
+    await untilClosed(c, w.threadId, w.orderId);
+    const counter = countCommits((d.daemon.store as unknown as { db: DatabaseSync }).db);
+    const events0 = (d.daemon as unknown as { stats: { events: number } }).stats.events;
+    const orders = await Promise.all(Array.from({ length: 12 }, (_, i) => c.ask({ to: "worker", body: `parallel ${i}` })));
+    await Promise.all(orders.map((o) => untilClosed(c, o.threadId, o.orderId)));
+    const events = (d.daemon as unknown as { stats: { events: number } }).stats.events - events0;
+    if (process.env.CAFE_COMMITS_VERBOSE) console.log(`concurrent events=${events} commits=${counter.commits()}`);
+    expect(counter.commits()).toBeLessThan(events);
+  });
+
   it("one local Order round trip", async () => {
     const d = await startDaemon("cpe");
     cleanup.push(d.stop);
@@ -81,9 +99,12 @@ describe("SQLite commits per recorded event", () => {
     // transaction; the export watermark and the follow-up progress no longer commit on their own.
     // Measured after the change: 7 events, 7 event commits, plus 2 registry saves and 2 publish-phase
     // outcome rows (11 in all; 27 before).
-    expect(counter.eventCommits()).toBe(events);
+    // Round 93 group commit: the events of one callback share a COMMIT, so event commits ≤ events.
+    // Measured: 7 events, 5 commits in all (27 before the round).
+    expect(counter.eventCommits()).toBeGreaterThan(0);
+    expect(counter.eventCommits()).toBeLessThanOrEqual(events);
     for (const sql of counter.bySql.keys()) expect(sql).not.toMatch(/journal_export|followup_projection_progress|search_|INTO events\(/);
     // Round 93 second batch: + at most one batched search catch-up per burst (write-amplification spec).
-    expect(counter.commits()).toBeLessThanOrEqual(events + 5);
+    expect(counter.commits()).toBeLessThanOrEqual(events);
   });
 });

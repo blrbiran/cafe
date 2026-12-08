@@ -1,3 +1,4 @@
+import type { OutboundGate } from "@cafe/protocol/peer";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import { createSecureContext, TLSSocket, type SecureContext } from "node:tls";
@@ -279,6 +280,7 @@ export async function startServer(daemon: Daemon, opts: { port: number; bind?: s
   daemon.on("thread", remember);
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
+    gateResponse(res, daemon.outboundGate);
     const url = new URL(req.url ?? "/", "http://x");
     const path = url.pathname;
     try {
@@ -477,6 +479,26 @@ function createTlsServer(
   // A plaintext client hitting the TLS port fails its handshake; do not let that kill the process.
   server.on("tlsClientError", (_err, socket) => (socket as { destroy(): void }).destroy());
   return server;
+}
+
+/**
+ * #319 group commit: an HTTP body or SSE line may reflect a write of the open group, so it leaves
+ * only after that group commits. `writeHead` only buffers headers in Node, so gating `write` and
+ * `end` holds the whole response; held calls run in order when the gate opens.
+ */
+function gateResponse(res: ServerResponse, gate: OutboundGate): void {
+  const write = res.write.bind(res) as (...args: unknown[]) => boolean;
+  const end = res.end.bind(res) as (...args: unknown[]) => ServerResponse;
+  res.write = ((...args: unknown[]) => {
+    if (!gate.held()) return write(...args);
+    gate.defer(() => { write(...args); });
+    return true;
+  }) as ServerResponse["write"];
+  res.end = ((...args: unknown[]) => {
+    if (!gate.held()) return end(...args);
+    gate.defer(() => { end(...args); });
+    return res;
+  }) as ServerResponse["end"];
 }
 
 /**
