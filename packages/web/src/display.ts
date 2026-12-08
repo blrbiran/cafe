@@ -46,9 +46,3 @@ export function memberLabel(a: Pick<AgentRecord, "duty" | "member" | "name" | "t
   const role = a.duty ?? a.member ?? a.name;
   return a.team ? `${role} · ${a.team}` : role;
 }
-
-/** The label to show for an Agent in a conversation: `duty · team` for a roster member, else its name. */
-export function participantLabel(a: AgentRecord | undefined, daemons: DaemonRecord[], fallback: string): string {
-  if (!a) return fallback;
-  return memberLabel(a) ?? agentLabel(a, daemons);
-}

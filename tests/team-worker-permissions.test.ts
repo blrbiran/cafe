@@ -3,7 +3,9 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, w
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { defaultProbeScript, probeReadonlyRuntime, readonlyToolArgs, Supervisor } from "../packages/daemon/src/supervisor.ts";
+import { Supervisor } from "../packages/daemon/src/supervisor.ts";
+import { defaultProbeScript } from "../packages/daemon/src/paths.ts";
+import { probeReadonlyRuntime, readonlyToolArgs } from "../packages/daemon/src/proc/runtime-probe.ts";
 
 const root = mkdtempSync(join(tmpdir(), "cafe-runtime-probe-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -57,27 +59,6 @@ if (process.env.CAFE_PROBE_OUT) {
 } else {
   setInterval(() => {}, 1000);
 }
-`);
-}
-
-/** A runtime that answers RPC but never writes the probe document. */
-function silentRuntime(dirName: string): string {
-  mkdirSync(join(root, dirName));
-  return fakeRuntime(join(dirName, "pi"), `
-const a = process.argv.slice(2);
-if (a.includes("--version")) { console.log("1.6.0"); process.exit(0); }
-process.stdin.on("data", () => console.log(JSON.stringify({ id: 1, type: "response", command: "get_state", success: true, data: {} })));
-setInterval(() => {}, 1000);
-`);
-}
-
-/** A runtime whose version is outside the tested table. */
-function futureRuntime(dirName: string): string {
-  mkdirSync(join(root, dirName));
-  return fakeRuntime(join(dirName, "pi"), `
-const a = process.argv.slice(2);
-if (a.includes("--version")) { console.log("1.7.0"); process.exit(0); }
-setInterval(() => {}, 1000);
 `);
 }
 

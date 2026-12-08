@@ -61,3 +61,33 @@ describe("fan-out encodes a published event once (#319 v9)", () => {
     expect(new Set(uiFrames).size).toBe(1);
   });
 });
+
+describe("registry deltas are encoded once per publication class (#319 v9 S4a)", () => {
+  it("filters and encodes a delta once per class, and each child gets what it may see", async () => {
+    const d = await startDaemon("fanout-reg", { mode: "root" });
+    cleanup.push(d.stop);
+    const daemon = d.daemon as unknown as { children: Map<string, Peer>; broadcastDelta(delta: unknown): void };
+    const frames = new Map<string, string[]>();
+    const K = 20;
+    for (let i = 0; i < K; i++) {
+      const id = `child-${i}`;
+      const peer = new Peer({ send: (f: string) => void frames.get(id)!.push(f), close: () => {} });
+      peer.meta.features = i % 2 ? ["channels", "digests"] : [];
+      frames.set(id, []);
+      daemon.children.set(id, peer);
+      cleanup.push(() => void daemon.children.delete(id));
+    }
+    const rec = (agentId: string, extra: object) => ({ agentId, name: agentId, host: "h", address: `${agentId}@h`, aliases: [], legacyAliases: [], ...extra });
+    const delta = { version: 2, upsert: [rec("plain", {}), rec("obs", { observer: true }), rec("chan", { channels: ["ops"] })], remove: [] };
+    const stringify = vi.spyOn(JSON, "stringify");
+    daemon.broadcastDelta(delta);
+    const deltaEncodings = stringify.mock.calls.filter(([v]) => v && typeof v === "object" && "upsert" in (v as object)).length;
+    stringify.mockRestore();
+    expect(deltaEncodings).toBe(2);
+    for (const [id, got] of frames) {
+      const full = Number(id.split("-")[1]) % 2 === 1;
+      const ids = (JSON.parse(got[0]!) as { params: { upsert: { agentId: string }[] } }).params.upsert.map((r) => r.agentId);
+      expect(ids).toEqual(full ? ["plain", "obs", "chan"] : ["plain"]);
+    }
+  });
+});

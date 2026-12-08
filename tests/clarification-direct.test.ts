@@ -2,7 +2,7 @@ import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { barista, FAST, identity, startDaemon, waitFor } from "./helpers.ts";
+import { FAST, identity, startDaemon, waitFor } from "./helpers.ts";
 import { startEnrolledChild } from "./tls-helpers.ts";
 import { CafeClient } from "@cafe/protocol/client";
 import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";

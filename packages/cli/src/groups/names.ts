@@ -5,11 +5,9 @@ import { joinCommandsFor } from "../../../daemon/src/net/addresses.ts";
 import { inviteText } from "../join-text.ts";
 
 import { api, healthy, localOperatorKey, out } from "../context.ts";
-import { entryHere } from "../context.ts";
 
 /** Round 92 (#319 v9 E2): the `names` commands, registered by main.ts in their original order. */
 export function registerNames(program: Command): void {
-  const here = entryHere();
 
 const host = program.command("host").description("this Host's display name and aliases (internal ids and Addresses stay stable)");
 host

@@ -38,18 +38,18 @@ describe("bounded startup (Round 84 T3)", () => {
   it("drops a finished thread from the search work list even with no searchable rows", () => {
     const store = home();
     seedThread(store, "heartbeat-only", 0, 5);
-    expect(store.threadsNeedingIndex(10).map((m) => m.threadId)).toContain("heartbeat-only");
-    store.markSearchBackfilled("heartbeat-only");
-    expect(store.threadsNeedingIndex(10).map((m) => m.threadId)).not.toContain("heartbeat-only");
+    expect(store.search.threadsNeedingIndex(10).map((m) => m.threadId)).toContain("heartbeat-only");
+    store.search.markSearchBackfilled("heartbeat-only");
+    expect(store.search.threadsNeedingIndex(10).map((m) => m.threadId)).not.toContain("heartbeat-only");
   });
 
   it("does not re-select a fully backfilled home", () => {
     const store = home();
     for (const id of ["a", "b", "c"]) {
       seedThread(store, id, 2, 0);
-      store.markSearchBackfilled(id);
+      store.search.markSearchBackfilled(id);
     }
-    expect(store.threadsNeedingIndex(10)).toEqual([]);
+    expect(store.search.threadsNeedingIndex(10)).toEqual([]);
   });
 
   it("reads only the open order's events from a long sqlite thread", () => {

@@ -124,7 +124,6 @@ export class ObserverDigests {
       if (!changed.length && !waitingChanged && !headlessDialogCancellations.length) continue;
       const visible = changed.slice(0, 20);
       const omitted = changed.slice(20);
-      const overflow = omitted.length > 0;
       const digest: ChannelDigest = {
         digestId: `${role.host}:${++this.seq}`,
         channel,

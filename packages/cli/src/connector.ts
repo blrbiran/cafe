@@ -385,7 +385,7 @@ export function installConnector(home: string, source: string, opts: { force?: b
   cpSync(src, dest, { recursive: true, force: true });
   if (!existsSync(join(dest, manifest.entry))) throw new Error(`connector '${manifest.name}': copied entry ${manifest.entry} is missing`);
   writeMarker(dest, manifest, src);
-  const config = ensureConfig(home, manifest);
+  ensureConfig(home, manifest);
   mkdirSync(connectorStateDir(home, manifest.name), { recursive: true });
   registerConnectorPrincipal(home, manifest.name);
   const runtime = ensureDiscordRuntime(dest, manifest.name);

@@ -16,11 +16,9 @@ import { formatThreadRow, mirrorText } from "../thread-row.ts";
 import { formatApiError } from "../errors.ts";
 
 import { AFTER_CANCEL, api, cancelOrder, daemonRequest, describe, ensureDaemon, jsonOut, localOperatorKey, out, time } from "../context.ts";
-import { entryHere } from "../context.ts";
 
 /** Round 92 (#319 v9 E2): the `core` commands, registered by main.ts in their original order. */
 export function registerCore(program: Command): void {
-  const here = entryHere();
 
 const operator = program.command("operator").description("manage this Host's local operator credential");
 operator

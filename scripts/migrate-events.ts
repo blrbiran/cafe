@@ -6,12 +6,11 @@
 // a journal; a Thread that does not import cleanly stays on the jsonl authority and is reported.
 //
 //   node scripts/migrate-events.ts --home /path/to/home [--repair-tail] [--json]
-import { realpathSync, rmSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { acquireWriterLease } from "../packages/daemon/src/writer-lease.ts";
 import { Store } from "../packages/daemon/src/store.ts";
-import { migrateAllThreads } from "../packages/daemon/src/events-migration.ts";
+import { warmAll } from "../packages/daemon/src/events-migration.ts";
 
 const args = process.argv.slice(2);
 const homeArg = args.includes("--home") ? args[args.indexOf("--home") + 1] : undefined;
@@ -28,13 +27,13 @@ if (!release) {
   process.exit(3);
 }
 try {
-  const store = new Store(homeArg, { authority: "sqlite" });
+  const store = new Store(homeArg);
   try {
-    const result = migrateAllThreads(store, { log: (m) => (json ? console.error(m) : console.log(m)) });
+    const result = warmAll(store, { log: (m: string) => (json ? console.error(m) : console.log(m)) });
     if (json) console.log(JSON.stringify(result));
     else {
-      console.log(`migrated ${result.migrated}, skipped ${result.skipped} (already sqlite), failed ${result.failed.length}`);
-      for (const f of result.failed.slice(0, 20)) console.log(`  ${f.threadId}: ${f.reason} at line ${f.line} (byte ${f.byte}) — ${f.detail}`);
+      console.log(`imported ${result.imported} of ${result.threaded} thread(s), failed ${result.failed.length}`);
+      for (const f of result.failed.slice(0, 20)) console.log(`  ${f.threadId}: ${f.reason}`);
     }
     process.exitCode = result.failed.length ? 1 : 0;
   } finally {

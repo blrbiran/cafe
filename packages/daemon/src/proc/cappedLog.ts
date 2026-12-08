@@ -1,4 +1,4 @@
-import { closeSync, constants, existsSync, fstatSync, ftruncateSync, openSync, renameSync, statSync, writeSync } from "node:fs";
+import { closeSync, constants, fstatSync, ftruncateSync, openSync, renameSync, writeSync } from "node:fs";
 
 // Adapted from ccloop src/runtime/streamLines.ts (CappedLineFile): positional writes through a kept-open
 // descriptor (bytes are on disk when write() returns, so a SIGKILLed daemon loses nothing it accepted); when a

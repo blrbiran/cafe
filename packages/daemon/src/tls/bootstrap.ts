@@ -233,21 +233,6 @@ export async function fetchRootCa(root: string, expected: string | undefined, _t
 }
 
 /**
- * Request this Host's leaf from the Root (a child with the network token but no CA key). A dedicated
- * `https` request with `ca` is deliberate: it verifies against the enrolled CA without depending on
- * the process-wide default trust store, which several Daemons in one process would otherwise share.
- *
- * `publicKey` (SPKI PEM) is the key the child already uses. Sending it makes a reissue keep the
- * child's identity, so peers that pinned this Host's leaf keep accepting it (v4-6 §5 A/B). With no
- * `publicKey` this is a first issuance and the Root generates a key pair.
- */
-export function fetchLeafFromRoot(rootTls: string, caPem: string, token: string, sans: string[], publicKey?: string): Promise<{ cert: string; key: string }> {
-  const root = rootTls;
-  const payload = JSON.stringify({ sans, ...(publicKey ? { publicKey } : {}) });
-  return postTlsJson(root, caPem, "/api/tls/leaf", payload, { authorization: `Bearer ${token}` });
-}
-
-/**
  * Redeem a one-use Root invitation for this Host's durable public key. The Root verifies its Root
  * Host ID before this call; every retry keeps the same requestId so a lost response replays the
  * committed certificate rather than issuing another Host identity.

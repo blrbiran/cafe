@@ -1,9 +1,6 @@
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { TeamSpec } from "@cafe/protocol";
-import { CafeClient } from "@cafe/protocol/client";
 import { barista, identity, startDaemon, waitFor } from "./helpers.ts";
 import { readFileSync, existsSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
@@ -62,11 +59,6 @@ describe("a clarification stays answerable after the asker restarts (#208)", () 
   });
 });
 
-async function ownerHeader(home: string): Promise<Record<string, string>> {
-  const { readFileSync, existsSync } = await import("node:fs");
-  const file = join(home, "order-owner.key");
-  return existsSync(file) ? { "x-cafe-order-owner": readFileSync(file, "utf8").trim() } : {};
-}
 describe("a clarification is answerable without protected assignment evidence (#244)", () => {
   it("accepts the answer for a legacy journal whose delivery predates protected identity", async () => {
     // The observed case (#244): the clarification was written on 2026-11-27, before

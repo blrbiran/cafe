@@ -241,12 +241,12 @@ describe("deleteThreads cascades derived rows (#166)", () => {
   it("removes the search index and session mapping with the Thread", () => {
     const store = new Store(temp());
     store.putThread(meta("T"));
-    store.indexEvent({ eventId: "E1", threadId: "T", orderId: "O-T", host: "h", at: 1, event: { type: "order.replied", agentId: "a", text: "hello world", final: true } }, () => "a@h");
+    store.search.indexEvent({ eventId: "E1", threadId: "T", orderId: "O-T", host: "h", at: 1, event: { type: "order.replied", agentId: "a", text: "hello world", final: true } }, () => "a@h");
     store.agents.setSession("codex", "/w", "T", "sess-1");
-    expect(store.countIndexed()).toBe(1);
+    expect(store.search.countIndexed()).toBe(1);
     expect(store.agents.getSession("codex", "/w", "T")).toBe("sess-1");
     store.deleteThreads([meta("T")]);
-    expect(store.countIndexed()).toBe(0);
+    expect(store.search.countIndexed()).toBe(0);
     expect(store.agents.getSession("codex", "/w", "T")).toBeUndefined();
     expect(store.threads.get("T")).toBeUndefined();
   });

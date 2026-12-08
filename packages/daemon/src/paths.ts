@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -28,4 +28,12 @@ export function defaultCliBin(): string {
   const bundled = resolve(here, "../bin/cafe.js");
   if (existsSync(bundled)) return bundled;
   return resolve(here, "../../cli/bin/cafe.js");
+}
+
+/** The packaged probe first, then the repository copy for source runs. */
+export function defaultProbeScript(): string | undefined {
+  const candidates = [join(here, "readonly-runtime-probe.mjs"), resolve(here, "../../../scripts/readonly-runtime-probe.mjs")];
+  return candidates.find((path) => {
+    try { return statSync(path).isFile(); } catch { return false; }
+  });
 }

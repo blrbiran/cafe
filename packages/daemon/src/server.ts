@@ -23,7 +23,7 @@ import { createSseWriter, type SseWriter } from "./sse-writer.ts";
 import { listRouterModels } from "./router.ts";
 import { connectorStatuses } from "./connector-status.ts";
 import { canonicalPathOrMissing, trustMemberPath } from "./team-paths.ts";
-import { MAX_JSON_BYTES, hostAllowed, hostOnly, isLoopback, isWrite, originAllowed, parseBefore, parseLimit, parseStatus, readJson, send, tokenOf } from "./api/http.ts";
+import { hostAllowed, isLoopback, isWrite, originAllowed, parseBefore, parseLimit, parseStatus, readJson, send, tokenOf } from "./api/http.ts";
 
 /** pi's model catalogue is expensive to build; settings can ask for it repeatedly. */
 let modelCache: { at: number; models: string[] } | undefined;
@@ -1151,7 +1151,7 @@ const ROUTES: Route[] = [
     if (body?.dryRun !== undefined && typeof body.dryRun !== "boolean") throw new RpcError("bad_request", "dryRun must be a boolean");
     return send(res, 200, daemon.pruneTeams({ dryRun: body?.dryRun === true }));
   } },
-  { method: "*", path: "/api/baristas", handler: async ({ daemon, req, res, url, path, m }) => {
+  { method: "*", path: "/api/baristas", handler: async ({ daemon, req, res, url, m }) => {
     const sup = daemon.supervisor;
     const refuseStartInDrift = (rosterDir: string) => {
       const synced = sup?.syncedSpec?.(rosterDir);

@@ -99,7 +99,7 @@ export function isBackgroundSession(pid: number, read: (pid: number) => ProcInfo
 export async function runSessionHost(opts: SessionHostOptions): Promise<{ client?: CafeClient; socket?: string; stop: () => Promise<void> }> {
   const log = opts.log ?? ((m: string) => console.error(`[cafe session] ${m}`));
   const dir = resolve(opts.dir);
-  const { cafe, file, identity: baseIdentity } = loadAgentIdentity(dir);
+  const { file, identity: baseIdentity } = loadAgentIdentity(dir);
   if (!file || baseIdentity.role !== "barista") {
     opts.send({ type: "none", reason: !file ? `no .cafe in ${dir} or its parents` : `${file} is not a barista` });
     return { stop: async () => {} };

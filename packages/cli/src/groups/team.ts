@@ -12,11 +12,9 @@ import { extensionFreshness, memberFreshnessNote, toolProblemNote, ompExtensionS
 import { quoteShellArg } from "../shell.ts";
 
 import { api, ensureDaemon, jsonOut, localOperatorKey, out, requireTeamSessions, time } from "../context.ts";
-import { entryHere } from "../context.ts";
 
 /** Round 92 (#319 v9 E2): the `team` commands, registered by main.ts in their original order. */
 export function registerTeam(program: Command): void {
-  const here = entryHere();
 
 
 const rosterAt = (dir: string, teamDir?: string) => {

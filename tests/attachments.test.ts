@@ -1,8 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
 import { runCafe } from "./cli-runner.ts";
 
@@ -10,8 +9,6 @@ const cleanup: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
   while (cleanup.length) await cleanup.pop()!();
 });
-
-const BIN = resolve(import.meta.dirname, "../packages/cli/bin/cafe.js");
 
 function cli(home: string, addr: string, ...args: string[]): Promise<{ status: number | null; stdout: string; stderr: string }> {
   return runCafe(args, { home, addr });

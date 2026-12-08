@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { Daemon, type DaemonOptions } from "./daemon.ts";
 import { cafeHome, loadConfig, saveConfig } from "./config.ts";
 import { startServer, type ServerHandle } from "./server.ts";
-import { defaultProbeScript, Supervisor } from "./supervisor.ts";
+import { Supervisor } from "./supervisor.ts";
+import { defaultProbeScript } from "./paths.ts";
 import { rosterFileMatches } from "./team-paths.ts";
 import { rosterDrift } from "./team-drift.ts";
 import { rosterDriftSummary } from "@cafe/protocol";
@@ -13,11 +14,10 @@ import { advertiseRoot, discoverRoots } from "./discovery.ts";
 import { advertisedAddress } from "./net/addresses.ts";
 import { daemonLog } from "./proc/daemonLog.ts";
 import { ensureLeaf, leafNeedsRenewal, readLeaf, tlsPaths, writeLeaf } from "./tls/store.ts";
-import { bootstrapCa, fetchLeafFromRoot, fetchRootCa, renewHostFromRoot, tlsAddressOf, trustCaForClient } from "./tls/bootstrap.ts";
+import { bootstrapCa, fetchRootCa, renewHostFromRoot, tlsAddressOf, trustCaForClient } from "./tls/bootstrap.ts";
 import { readTlsConfig } from "./tls/trust.ts";
-import { generateCa, hostIdFromCertificate, issuedBy, issueHostLeaf, issueLeaf, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, missingSans } from "./tls/certs.ts";
-import { createHash, createPublicKey } from "node:crypto";
-import { daemonHttpUrl } from "@cafe/protocol/urls";
+import { generateCa, hostIdFromCertificate, issuedBy, issueHostLeaf, issueLeaf, keyFingerprintOf, localAddresses, missingSans } from "./tls/certs.ts";
+import { createPublicKey } from "node:crypto";
 import { acquireWriterLease } from "./writer-lease.ts";
 
 export { Daemon, type DaemonOptions, type Timing } from "./daemon.ts";
@@ -30,8 +30,8 @@ export { Store } from "./store.ts";
 export { routingStats, formatRoutingStats, type RoutingStats } from "./routing-stats.ts";
 export { discoverRoots, type FoundRoot } from "./discovery.ts";
 export { daemonLog, daemonLogPath, type DaemonLogOptions } from "./proc/daemonLog.ts";
-export { defaultCliBin, defaultExtensionPath } from "./paths.ts";
-export { defaultProbeScript, Supervisor, type BaristaSpec, type SupervisorOptions, type WorkerInfo } from "./supervisor.ts";
+export { defaultCliBin, defaultExtensionPath, defaultProbeScript } from "./paths.ts";
+export { Supervisor, type BaristaSpec, type SupervisorOptions, type WorkerInfo } from "./supervisor.ts";
 
 function alive(pid: number): boolean {
   try {

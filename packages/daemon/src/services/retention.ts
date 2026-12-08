@@ -1,13 +1,11 @@
 import { DEFAULT_CHANNEL, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import type { SearchIndex } from "../store/search.ts";
 
 /** The Store reads and index writes retention needs (a narrow view; services never import `store.ts`). */
 export interface RetentionStore {
-  searchIndex(q: string, limit: number, channel?: string): { hits: { eventId: string; threadId: string; orderId: string; who: string; at: number; text: string }[]; short: boolean };
+  search: Pick<SearchIndex, "searchIndex" | "threadsNeedingIndex" | "indexEvent" | "markSearchBackfilled">;
   threads: { all(): ThreadMeta[] };
   readEvents(file: string): ThreadEnvelope[];
-  threadsNeedingIndex(limit: number): ThreadMeta[];
-  indexEvent(env: ThreadEnvelope, who: (agentId: string) => string): void;
-  markSearchBackfilled(threadId: string): void;
   backfillParticipants(readEvents: (file: string) => { event: unknown }[]): { completed: boolean; scanned: number };
 }
 
@@ -94,7 +92,7 @@ export class Retention {
     // Very short queries (below the trigram minimum) and any index failure fall back to the scan.
     if (needle.length >= 3) {
       try {
-        const indexed = this.deps.store.searchIndex(q, limit * 5, channel);
+        const indexed = this.deps.store.search.searchIndex(q, limit * 5, channel);
         if (!indexed.short) {
           const byThread = new Map<string, { meta: ThreadMeta; hits: { orderId: string; who: string; text: string; at: number }[] }>();
           const seenEvents = new Set<string>();
@@ -171,7 +169,7 @@ export class Retention {
       if (this.deps.stopped()) return;
       let todo: ThreadMeta[];
       try {
-        todo = this.deps.store.threadsNeedingIndex(batch);
+        todo = this.deps.store.search.threadsNeedingIndex(batch);
       } catch {
         return;
       }
@@ -180,8 +178,8 @@ export class Retention {
       const who = (id: string) => this.deps.addressOf(id);
       for (const m of todo) {
         try {
-          for (const env of this.deps.store.readEvents(m.file)) this.deps.store.indexEvent(env, who);
-          this.deps.store.markSearchBackfilled(m.threadId);
+          for (const env of this.deps.store.readEvents(m.file)) this.deps.store.search.indexEvent(env, who);
+          this.deps.store.search.markSearchBackfilled(m.threadId);
         } catch {
           // An unreadable Thread must not stop the backfill; it remains eligible on the next start.
         }

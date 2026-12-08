@@ -9,7 +9,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { runDaemon } from "../packages/daemon/src/index.ts";
-import { Store } from "../packages/daemon/src/store.ts";
 
 type Check = { name: string; ok: boolean; detail?: string };
 const checks: Check[] = [];
@@ -23,8 +22,6 @@ async function main() {
     writeFileSync(join(home, "config.yml"), "mode: root\nhost: drill\nport: 0\ndiscovery: false\nsecurity:\n  mode: plaintext\n");
     const running = await runDaemon({ home, noSupervisor: true });
     const store = running.daemon.store;
-    const base = `http://127.0.0.1:${running.server.port}`;
-    const meta = async (path: string) => (await (await fetch(`${base}${path}`)).json()) as Record<string, unknown>;
 
     const created = (orderId: string, threadId: string): ThreadEnvelope =>
       ({ eventId: `created-${orderId}`, host: "drill", at: Date.now(), threadId, orderId, event: { type: "order.created", order: { orderId, threadId, from: { id: "cli:1", address: "cli@drill", host: "drill" }, body: "drill question " + orderId, kind: "order", turn: 1, createdAt: Date.now() } } } as unknown as ThreadEnvelope);

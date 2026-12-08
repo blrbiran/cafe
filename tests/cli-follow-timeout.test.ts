@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CafeClient, keepAlive } from "@cafe/protocol/client";
-import { barista, FAST, identity, startDaemon } from "./helpers.ts";
+import { FAST, identity, startDaemon } from "./helpers.ts";
 
 const BIN = resolve(import.meta.dirname, "../packages/cli/bin/cafe.js");
 const cleanup: Array<() => Promise<void> | void> = [];

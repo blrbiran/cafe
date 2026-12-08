@@ -25,18 +25,18 @@ const reply = (id: string, text: string) => env(id, { type: "order.replied", age
 describe("search index skips events with no text (#67)", () => {
   it("does not index heartbeats, acks or closes", () => {
     const s = store();
-    s.indexEvent(heartbeat("h1"), (x) => x);
-    s.indexEvent(env("a1", { type: "order.acked", agentId: "a" } as ThreadEnvelope["event"]), (x) => x);
-    s.indexEvent(env("c1", { type: "order.closed", status: "done" } as ThreadEnvelope["event"]), (x) => x);
-    expect(s.countIndexed()).toBe(0);
-    expect(s.isIndexed("h1")).toBe(false);
+    s.search.indexEvent(heartbeat("h1"), (x) => x);
+    s.search.indexEvent(env("a1", { type: "order.acked", agentId: "a" } as ThreadEnvelope["event"]), (x) => x);
+    s.search.indexEvent(env("c1", { type: "order.closed", status: "done" } as ThreadEnvelope["event"]), (x) => x);
+    expect(s.search.countIndexed()).toBe(0);
+    expect(s.search.isIndexed("h1")).toBe(false);
   });
 
   it("still indexes questions and replies, and stays idempotent", () => {
     const s = store();
-    s.indexEvent(reply("r1", "the brown fox"), (x) => x);
-    s.indexEvent(reply("r1", "the brown fox"), (x) => x);
-    expect(s.countIndexed()).toBe(1);
-    expect(s.searchIndex("brown fox", 10).hits).toHaveLength(1);
+    s.search.indexEvent(reply("r1", "the brown fox"), (x) => x);
+    s.search.indexEvent(reply("r1", "the brown fox"), (x) => x);
+    expect(s.search.countIndexed()).toBe(1);
+    expect(s.search.searchIndex("brown fox", 10).hits).toHaveLength(1);
   });
 });

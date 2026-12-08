@@ -1,4 +1,4 @@
-import { orderReplyView, type ThreadEnvelope } from "@cafe/protocol";
+import { type ThreadEnvelope } from "@cafe/protocol";
 import type { Store, OrderResultMarkers } from "./store.ts";
 import { textHash } from "./event-columns.ts";
 

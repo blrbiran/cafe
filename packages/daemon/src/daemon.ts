@@ -1,10 +1,10 @@
 import { broadcastDecision, channelFailure, escalationDecision, frontDoorDecision } from "./orders/routing.ts";
 import { EventEmitter } from "node:events";
 import { Agent as HttpsAgent } from "node:https";
-import { createHash, randomBytes, randomUUID, timingSafeEqual, X509Certificate } from "node:crypto";
-import { chmodSync, closeSync, createReadStream, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes, timingSafeEqual, X509Certificate } from "node:crypto";
+import { chmodSync, existsSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { ulid } from "ulid";
 import WebSocket from "ws";
 import { isAssignedOrigin, isRecordedOwner, matchesAcceptedReply } from "./domain/assignment-evidence.ts";
@@ -12,14 +12,12 @@ import { projectOrderResult } from "./domain/order-result.ts";
 import type { OrderFacts } from "./order-facts.ts";
 import { applyThreadState, isContentActivity, newThreadMeta } from "./domain/thread-state.ts";
 import {
-  armFromState,
   finalizeReplay,
   initialOrderState,
   reduceOrder,
   type OrderContext,
   type OrderEffect,
   type OrderInput,
-  type OrderState,
 } from "./domain/order-core.ts";
 import { clipThreadSummary, currentFinalReport, reportPreview } from "./domain/thread-view.ts";
 import { publishedJson } from "./wire.ts";
@@ -30,12 +28,10 @@ import { OrderShell, type ShellTracking } from "./orders/shell.ts";
 import { Replication } from "./replication.ts";
 import { watchLiveness, type LivenessWatch } from "./liveness.ts";
 import {
-  advertisedAddress,
   assertDaemonAddress,
   bareHost,
   hostWithPort,
   joinAddresses,
-  joinCommandsFor,
   lanAddress,
 } from "./net/addresses.ts";
 import { discoverRoots } from "./discovery.ts";
@@ -46,6 +42,7 @@ import { routingStats as computeRoutingStats } from "./routing-stats.ts";
 import { readProcessGroup } from "./proc/processStart.ts";
 import { canonicalPathOrMissing, readPathGrants, revokeMemberPath, validateMemberPath, type PathGrant } from "./team-paths.ts";
 import { rosterDrift } from "./team-drift.ts";
+import { isTeamMember, liveRosters, recipientNames, resolveDuty, resolveTeamTarget, teamFrontDoor, teamScope, type TeamView } from "./teams/resolution.ts";
 import { persistRosterFile, releaseRosterPins, rosterCursor, rosterKey as rosterKeyOf, rosterSupersedes, teamContentHash, tombstoneOf } from "./teams/roster-store.ts";
 import { memberLaunchHash } from "@cafe/protocol/cafe-file";
 import {
@@ -116,11 +113,11 @@ import { type CafeConfig, diffConfig, loadConfig, saveConfig } from "./config.ts
 import { identityOf, orderKeywords } from "./hints.ts";
 import { ObserverDigests } from "./services/observer-digest.ts";
 import { Retention } from "./services/retention.ts";
+import { RosterCas } from "./services/roster-cas.ts";
 import { RoutingHints } from "./services/routing-hints.ts";
-import { Registry } from "./registry.ts";
+import { deltaFor, publicationClass, publishableTo, Registry } from "./registry.ts";
 import { LlmRouter, RulesRouter, piComplete, type Router } from "./router.ts";
 import { Store, type MissingEventAuthority } from "./store.ts";
-import type { StoredArtifact } from "./store/artifacts.ts";
 import type { HostInviteRecord } from "./store/hosts.ts";
 import { allowsEventAfterClose, prepareEventDisposition } from "./event-preparation.ts";
 import { projectFollowupEvent, recoverFollowupBatch } from "./followup-outcome.ts";
@@ -212,25 +209,6 @@ export interface DaemonOptions {
   /** Explicit test-fixture override; production config cannot enable the reserved CAS capability. */
   testTeamRosterAckFeature?: boolean;
   log?: (msg: string) => void;
-}
-
-interface RosterCasDesired {
-  roster: TeamRecord;
-  contentHash: string;
-  tombstones: TeamRecord[];
-}
-
-interface RosterCasAcknowledged extends RosterCasDesired {
-  revision: number;
-}
-
-interface TeamRosterCasState {
-  rosterRootId: string;
-  rosterDir: string;
-  status: "publish_pending" | "acknowledged" | "revision_conflict";
-  acknowledged?: RosterCasAcknowledged;
-  desired: RosterCasDesired;
-  pending?: TeamRosterAckRequest;
 }
 
 export interface Timing {
@@ -331,7 +309,6 @@ type WrittenEvent = {
   meta: ThreadMeta | undefined;
   tracking: Tracking | undefined;
 };
-
 
 /** Events per threadBackfill request, so a long outage is not one huge frame. */
 const BACKFILL_BATCH = 500;
@@ -550,9 +527,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** Rosters survive a daemon restart; the Root replays them on reconnect. */
   private teamsFile: string;
   private loadedTeamRecords = false;
-  /** Child-side durable CAS cursor and exact in-flight request, keyed by stable rosterRootId. */
-  private teamRosterCasStates: Record<string, TeamRosterCasState> = {};
-  private rosterCasSending = new Set<string>();
   private readonly testTeamRosterAckFeature: boolean;
 
   /** Root side: connected child Daemons by host. */
@@ -596,6 +570,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private linkSweep?: ReturnType<typeof setInterval>;
   /** Round 92 (#319 v9 S2): search, the search/participant backfills and the daily prune timer. */
   readonly retention: Retention;
+  /** Round 92 (#319 v9 S5a): child-side roster publication with compare-and-swap. */
+  readonly rosterCas: RosterCas;
   private stagingTimer?: ReturnType<typeof setInterval>;
   /** Round 92 (#319 v9 S1): the per-channel observer digests and their persisted cursors. */
   readonly digests: ObserverDigests;
@@ -619,7 +595,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     try {
       this.operatorKeyDigest = loadOperatorDigest(opts.home, this.store, opts.log ?? ((m) => console.error(`[cafe] ${m}`)));
       this.testTeamRosterAckFeature = opts.testTeamRosterAckFeature === true;
-      this.teamRosterCasStates = this.store.getKv<Record<string, TeamRosterCasState>>("teamRosterCas") ?? {};
       this.hostId = this.store.hosts.getHostIdentityByHost(this.host)?.hostId ?? this.host;
       this.rootHostId = this.isRoot ? this.hostId : this.store.getKv<string>("rootHostId");
       this.rootBindings = new Map((this.store.getKv<HostIdentity[]>("rootHostBindings") ?? []).map((binding) => [binding.hostId, binding]));
@@ -715,6 +690,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         stopped: () => this.stopped,
         log: (message) => this.log(message),
         intervalMs: () => this.timing.hintsIntervalMs,
+      });
+      this.rosterCas = new RosterCas({
+        kv: { get: (key) => this.store.getKv(key), set: (key, value) => this.store.setKv(key, value) },
+        rootSupports: (feature) => this.rootSupports(feature),
+        uplinkIs: (peer) => this.rootOnline && this.uplink === peer,
+        log: (message) => this.log(message),
       });
       this.retention = new Retention({
         store: this.store,
@@ -1932,7 +1913,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   private publishAgents(records: AgentRecord[]): void {
     if (this.isRoot) this.broadcastDelta(this.registry.upsert(records));
-    else if (this.rootOnline) this.uplink!.notify(Methods.registryUpsert, { records: records.filter((r) => this.publishableTo(r, this.rootFeatures)) });
+    else if (this.rootOnline) this.uplink!.notify(Methods.registryUpsert, { records: records.filter((r) => publishableTo(r, this.rootFeatures)) });
     else this.registry.upsert(records); // Root down: keep a local view; resynced on reconnect.
   }
 
@@ -1942,30 +1923,18 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Published and loose rosters, without computing any Thread statistics. */
   private liveRosters(): TeamRecord[] {
-    const byKey = new Map(this.teamRecords);
-    // A team started only by TUIs (no `team start`) still appears: derive from live registrations.
-    // An authoritative `.cafe` roster owns membership, and a tombstone must not be resurrected.
-    for (const r of this.registry.all()) {
-      if (!r.team || !r.teamChannel) continue;
-      const key = rosterKey({ host: r.host, team: r.team, channel: r.teamChannel });
-      const rec = byKey.get(key);
-      if (rec?.authoritative || rec?.removed) continue;
-      const next = rec ?? { team: r.team, host: r.host, channel: r.teamChannel, members: [], revision: 0 };
-      const name = r.member ?? r.name;
-      if (!next.members.some((m) => m.name === name)) {
-        next.members = [...next.members, { name, duty: r.duty, description: r.description, tags: r.tags, scope: r.scope, mode: "headless" as const, dir: r.cwd, observer: r.observer }];
-      }
-      byKey.set(key, next);
-    }
-    return [...byKey.values()].filter((t) => !t.removed);
+    return liveRosters(this.teamRecords, this.registry.all());
+  }
+
+  /** Round 92 (#319 v9 S5b): one snapshot of rosters and agents for a team-name resolution. */
+  private teamView(): TeamView {
+    const agents = this.registry.all();
+    return { rosters: liveRosters(this.teamRecords, agents), agents, agent: (id) => (id ? this.registry.get(id) : undefined), hasOrderRoute: (host) => this.hasOrderRoute(host) };
   }
 
   /** Root delivery cannot be called complete until the Root acknowledges a revision/hash CAS. */
   teamPublishPending(rosterDir: string): boolean {
-    if (this.isRoot) return false;
-    const ids = this.store.getKv<Record<string, string>>("rosterRootIds") ?? {};
-    const id = ids[canonicalPathOrMissing(rosterDir)];
-    return !id || this.teamRosterCasStates[id]?.status !== "acknowledged";
+    return !this.isRoot && this.rosterCas.publishPending(rosterDir);
   }
 
   /** The live team view used by /api/teams and the Web. */
@@ -2112,111 +2081,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // A replica without the journal falls back to the meta's copy.
     }
     return { reply: cached };
-  }
-
-  /**
-   * `to: <team>` has one meaning in v4-13: the team's front door, its orchestrator. Reaching every
-   * member requires an explicit `broadcast`.
-   */
-  private resolveTeamTarget(name: string, host: string | undefined, sender: Party): { ids: string[]; failure?: "unknown_team" | "team_offline" | "ambiguous_team" | "loose_team" | "no_orchestrator" | "self_delivery" } {
-    let teams = this.liveRosters().filter((t) => t.team === name && (!host || t.host === host));
-    if (!teams.length) return { ids: [], failure: "unknown_team" };
-    if (teams.length > 1) {
-      // Prefer the sender's Host, then a team sharing the sender's own team channel.
-      const sameHost = teams.filter((t) => t.host === sender.host);
-      const pool = sameHost.length ? sameHost : teams;
-      if (pool.length === 1) teams = pool;
-      else {
-        const senderRec = sender.id ? this.registry.get(sender.id) : undefined;
-        const sameChannel = senderRec?.teamChannel ? pool.filter((t) => t.channel === senderRec.teamChannel) : [];
-        if (sameChannel.length === 1) teams = sameChannel;
-        else return { ids: [], failure: "ambiguous_team" };
-      }
-    }
-    return this.teamFrontDoor(teams[0]!, sender);
-  }
-
-  private teamFrontDoor(team: TeamRecord, sender: Party): { ids: string[]; failure?: "loose_team" | "no_orchestrator" | "team_offline" | "self_delivery" } {
-    const leads = team.members.filter((m) => isOrchestratorDuty(m.duty));
-    // #196: a cohort known only from live registrations has no authoritative roster. That is a
-    // different state from "a published roster has no front door", and the caller needs the fix.
-    if (!team.authoritative) return { ids: [], failure: "loose_team" };
-    if (leads.length !== 1 || leads[0]!.observer) return { ids: [], failure: "no_orchestrator" };
-    const online = this.registry.all().filter((r) => this.isTeamMember(r, team) && (r.member ?? r.name) === leads[0]!.name &&
-      r.role === "barista" && !r.observer && r.status !== "offline" && (this.hasOrderRoute(r.host)));
-    if (online.length !== 1) return { ids: [], failure: "team_offline" };
-    if (online[0]!.agentId === sender.id) return { ids: [], failure: "self_delivery" };
-    return { ids: [online[0]!.agentId] };
-  }
-
-  private isTeamMember(rec: AgentRecord, team: TeamRecord, includeObserver = false): boolean {
-    return rec.host === team.host && rec.team === team.team && rec.teamChannel === team.channel &&
-      team.members.some((m) => m.name === (rec.member ?? rec.name) && (includeObserver || !m.observer));
-  }
-
-  private teamScope(order: Order): { team?: TeamRecord; ambiguous?: true } {
-    if (!order.channel || order.channel === DEFAULT_CHANNEL) return {};
-    const owners = this.liveRosters().filter((t) => t.channel === order.channel);
-    if (owners.every((t) => !t.authoritative)) return {};
-    const sender = this.registry.get(order.from.id);
-    if (sender?.team && sender.teamChannel === order.channel) {
-      const own = owners.find((t) => t.authoritative && this.isTeamMember(sender, t));
-      return own ? { team: own } : { ambiguous: true };
-    }
-    if (owners.length === 1 && owners[0]!.authoritative) return { team: owners[0] };
-    return owners.length ? { ambiguous: true } : {};
-  }
-
-  /**
-   * Names a caller could have meant (r48 "did you mean"): members and duties of the team in scope
-   * first; with no scope, every live roster's team, member and duty names and the registered Agents.
-   */
-  private recipientNames(order: Order): string[] {
-    const { team } = this.teamScope(order);
-    const rosters = team ? [team] : this.liveRosters();
-    const names = rosters.flatMap((t) => [t.team, ...t.members.flatMap((m) => [m.name, ...(m.duty ? [m.duty] : [])])]);
-    if (!team) names.push(...this.registry.all().filter((r) => r.role === "barista").map((r) => r.name));
-    return [...new Set(names)];
-  }
-
-  /** A duty is a roster label in the current team scope. */
-  private resolveDuty(order: Order, duty: string, host?: string): { ids: string[]; failure: "ambiguous_channel" | "ambiguous_duty" | "unknown_duty" | "unknown_team" | "no_online_barista" | "not_in_roster" } | { ids: string[]; failure?: undefined } {
-    const want = duty.trim().toLowerCase();
-    const { team, ambiguous } = this.teamScope(order);
-    if (ambiguous) return { ids: [], failure: "ambiguous_channel" };
-    // #117: a duty is resolvable even when the Order carries no channel (the default channel). Prefer
-    // the current scope; otherwise look across live rosters — a duty held by exactly one roster
-    // resolves there. A name held by no roster at all, with no scope to place it in, is not a duty:
-    // keep the honest `unknown_team` rather than claiming a duty name we cannot find.
-    let target = team;
-    if (!target) {
-      const holders = this.liveRosters().filter((t) => t.authoritative && t.members.some((m) => m.duty?.trim().toLowerCase() === want));
-      if (holders.length > 1 && new Set(holders.map((t) => t.channel)).size > 1) return { ids: [], failure: "ambiguous_channel" };
-      if (holders.length > 1) return { ids: [], failure: "ambiguous_duty" };
-      target = holders[0];
-    }
-    if (!target) return { ids: [], failure: "unknown_team" };
-    // #117: `duty@host` against a host that does not hold it is a duty miss, not an unknown team —
-    // but only when the duty is real somewhere; a name nobody holds stays `unknown_team`.
-    if (host && host !== target.host) {
-      const known = this.liveRosters().some((t) => t.members.some((m) => m.duty?.trim().toLowerCase() === want));
-      return { ids: [], failure: known ? "unknown_duty" : "unknown_team" };
-    }
-    const names = new Set(target.members.filter((m) => m.duty?.trim().toLowerCase() === want).map((m) => m.name));
-    // Explicit `to: <duty>` is the escape hatch: it may reach an online observer too (#117/#192),
-    // unlike routing-eligible candidates.
-    const candidates = this.registry.all().filter((r) =>
-      this.isTeamMember(r, target!, true) && names.has(r.member ?? r.name) && r.role === "barista" && r.status !== "offline");
-    if (candidates.length > 1) return { ids: [], failure: "ambiguous_duty" };
-    if (candidates.length === 1) return { ids: [candidates[0]!.agentId] };
-    if (!names.size) return { ids: [], failure: "unknown_duty" };
-    // #189: the duty exists in the roster but no in-roster member is online. If an out-of-roster
-    // Agent with that duty is online, say so plainly — "nobody is online" would mislead the caller
-    // into starting the member it can already see running.
-    if (this.registry.all().some((r) => r.role === "barista" && r.status !== "offline" && (r.duty ?? "").trim().toLowerCase() === want)) {
-      return { ids: [], failure: "not_in_roster" };
-    }
-    return { ids: [], failure: "no_online_barista" };
   }
 
   /** Send a notification to an Agent wherever it is registered (v4-11 digests). */
@@ -2635,158 +2499,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     supervisor.bootstrapRosterWriteScopes(rosters);
   }
 
-  private persistTeamRosterCas(): void {
-    this.store.setKv("teamRosterCas", this.teamRosterCasStates);
-  }
-
-  private rosterRootIdFor(canonicalDir: string): string {
-    const ids = this.store.getKv<Record<string, string>>("rosterRootIds") ?? {};
-    if (ids[canonicalDir]) return ids[canonicalDir]!;
-    const rosterRootId = randomUUID();
-    this.store.setKv("rosterRootIds", { ...ids, [canonicalDir]: rosterRootId });
-    return rosterRootId;
-  }
-
-  private rosterCasContentHash(roster: TeamRecord): string {
-    const { revision: _revision, contentHash: _hash, rosterOwnerHostId: _owner, rosterCasRevision: _casRevision,
-      rosterCasContentHash: _casHash, rosterCasRequestHash: _requestHash, ...content } = roster;
-    return createHash("sha256").update(canonicalJson(content)).digest("hex");
-  }
-
-  private teamRosterDesiredMatchesAck(state: TeamRosterCasState): boolean {
-    return state.desired.contentHash === state.acknowledged?.contentHash &&
-      canonicalJson(state.desired.tombstones) === canonicalJson(state.acknowledged.tombstones);
-  }
-
-  private rosterCasTombstones(state: TeamRosterCasState, roster: TeamRecord, revision: number): TeamRecord[] {
-    const candidates = [...state.desired.tombstones];
-    if (state.acknowledged && (state.acknowledged.roster.team !== roster.team || state.acknowledged.roster.channel !== roster.channel)) {
-      candidates.push(state.acknowledged.roster);
-    }
-    const unique = new Map(candidates.map((record) => [rosterKey(record), record]));
-    return [...unique.values()].map((record) => ({ ...record, rosterRootId: state.rosterRootId, members: [], revision, removed: true }));
-  }
-
-  private prepareTeamRosterCas(rosterDir: string, roster: TeamRecord, tombstones: TeamRecord[] = []): string {
-    const rosterRootId = this.rosterRootIdFor(rosterDir);
-    const baseRoster: TeamRecord = { ...roster, rosterRootId };
-    const contentHash = this.rosterCasContentHash(baseRoster);
-    const current: TeamRosterCasState = this.teamRosterCasStates[rosterRootId] ?? {
-      rosterRootId,
-      rosterDir,
-      status: "publish_pending",
-      desired: { roster: baseRoster, contentHash, tombstones },
-    };
-    current.rosterDir = rosterDir;
-    current.desired = { roster: baseRoster, contentHash, tombstones };
-    if (!current.pending && this.teamRosterDesiredMatchesAck(current)) {
-      current.status = "acknowledged";
-    } else if (!current.pending) {
-      const revision = (current.acknowledged?.revision ?? 0) + 1;
-      const nextRoster = { ...baseRoster, revision, contentHash };
-      const casTombstones = this.rosterCasTombstones(current, nextRoster, revision);
-      current.pending = {
-        rosterRootId,
-        baseRevision: current.acknowledged?.revision ?? 0,
-        baseContentHash: current.acknowledged?.contentHash ?? null,
-        revision,
-        contentHash,
-        roster: nextRoster,
-        tombstones: casTombstones,
-      };
-      current.status = "publish_pending";
-    } else {
-      current.status = "publish_pending";
-    }
-    this.teamRosterCasStates[rosterRootId] = current;
-    this.persistTeamRosterCas();
-    return rosterRootId;
-  }
-
-  private async syncTeamRosterCas(peer: Peer, rosterRootId: string): Promise<void> {
-    if (this.rosterCasSending.has(rosterRootId) || peer.isClosed || !this.rootSupports("team-roster-ack-v1")) return;
-    this.rosterCasSending.add(rosterRootId);
-    let retryAfter = false;
-    try {
-      for (let pass = 0; pass < 2; pass++) {
-        let state = this.teamRosterCasStates[rosterRootId];
-        if (!state) return;
-        const rootState = await peer.request<TeamRosterStateResult>(Methods.teamRosterState, { rosterRootId });
-        state = this.teamRosterCasStates[rosterRootId]!;
-        const matches = (revision: number, contentHash: string | null) => rootState.revision === revision && rootState.contentHash === contentHash;
-        if (state.pending && matches(state.pending.revision, state.pending.contentHash)) {
-          state.acknowledged = { roster: state.pending.roster, contentHash: state.pending.contentHash, tombstones: state.pending.tombstones, revision: state.pending.revision };
-          state.pending = undefined;
-          state.status = "acknowledged";
-          this.persistTeamRosterCas();
-        } else if (state.acknowledged
-          ? !matches(state.acknowledged.revision, state.acknowledged.contentHash)
-          : !matches(0, null)) {
-          state.status = "revision_conflict";
-          this.persistTeamRosterCas();
-          this.log(`team roster ${rosterRootId} conflicts with Root revision ${rootState.revision}; inspect and resolve before publishing`);
-          return;
-        }
-        if (!state.pending && !this.teamRosterDesiredMatchesAck(state)) {
-          const revision = (state.acknowledged?.revision ?? 0) + 1;
-          const roster = { ...state.desired.roster, revision, contentHash: state.desired.contentHash };
-          const tombstones = this.rosterCasTombstones(state, roster, revision);
-          state.pending = {
-            rosterRootId,
-            baseRevision: state.acknowledged?.revision ?? 0,
-            baseContentHash: state.acknowledged?.contentHash ?? null,
-            revision,
-            contentHash: state.desired.contentHash,
-            roster,
-            tombstones,
-          };
-          state.status = "publish_pending";
-          this.persistTeamRosterCas();
-        }
-        if (!state.pending) return;
-        const pending = state.pending;
-        const result = await peer.request<TeamRosterAckResult>(Methods.teamRosterAck, pending);
-        state = this.teamRosterCasStates[rosterRootId]!;
-        if (result.status === "conflict") {
-          state.status = "revision_conflict";
-          this.persistTeamRosterCas();
-          this.log(`team roster ${rosterRootId} conflicts with Root state (${result.reason}, revision ${result.revision}); inspect and resolve before publishing`);
-          return;
-        }
-        if (result.rosterRootId !== rosterRootId || result.revision !== pending.revision || result.contentHash !== pending.contentHash) {
-          state.status = "revision_conflict";
-          this.persistTeamRosterCas();
-          this.log(`Root acknowledged an unexpected revision for team roster ${rosterRootId}; inspect and resolve before publishing`);
-          return;
-        }
-        state.acknowledged = { roster: pending.roster, contentHash: pending.contentHash, tombstones: pending.tombstones, revision: pending.revision };
-        state.pending = undefined;
-        state.status = "acknowledged";
-        this.persistTeamRosterCas();
-        if (state.desired.contentHash === state.acknowledged.contentHash) return;
-      }
-      const latest = this.teamRosterCasStates[rosterRootId];
-      retryAfter = !!latest && !this.teamRosterDesiredMatchesAck(latest);
-    } catch (error) {
-      const state = this.teamRosterCasStates[rosterRootId];
-      if (state) {
-        state.status = "publish_pending";
-        this.persistTeamRosterCas();
-      }
-      this.log(`team roster ${rosterRootId} publication pending: ${(error as Error).message}`);
-    } finally {
-      this.rosterCasSending.delete(rosterRootId);
-      if (retryAfter && this.rootOnline && this.uplink === peer) {
-        const timer = setTimeout(() => void this.syncTeamRosterCas(peer, rosterRootId), 0);
-        timer.unref?.();
-      }
-    }
-  }
-
-  private syncAllTeamRosterCas(peer: Peer): void {
-    for (const rosterRootId of Object.keys(this.teamRosterCasStates)) void this.syncTeamRosterCas(peer, rosterRootId);
-  }
-
   /** #189: a roster directory that is not there is the caller's mistake, said plainly (not a raw ENOENT). */
   private canonicalRosterDir(rosterDir: string): string {
     try {
@@ -2847,7 +2559,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     let result: Awaited<ReturnType<NonNullable<Daemon["supervisor"]>["relocateTeam"]>>;
     try {
       result = await this.supervisor.relocateTeam({
-        rosterRootId: pending?.rosterRootId ?? this.rosterRootIdFor(source),
+        rosterRootId: pending?.rosterRootId ?? this.rosterCas.rootIdFor(source),
         ownerKey, fromPath: source, toPath: destination, committedHash, targetHash, targetSpec: team,
         quarantineSource: () => this.quarantineTeamRoster(source),
       });
@@ -2882,11 +2594,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const ids = this.store.getKv<Record<string, string>>("rosterRootIds") ?? {};
     const { [relocation.fromPath]: _sourceId, ...otherIds } = ids;
     this.store.setKv("rosterRootIds", { ...otherIds, [relocation.toPath]: relocation.rosterRootId });
-    const casState = this.teamRosterCasStates[relocation.rosterRootId];
-    if (casState) {
-      casState.rosterDir = relocation.toPath;
-      this.persistTeamRosterCas();
-    }
+    this.rosterCas.relocated(relocation.rosterRootId, relocation.toPath);
     this.publishRoster(relocation.toPath, relocation.targetSpec, relocation.id);
     this.supervisor!.completeTeamRelocation(relocation.id);
   }
@@ -2953,8 +2661,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!this.isRoot) {
       const saved = this.teamRecords.get(key);
       if (saved && useRosterCas) {
-        const rosterRootId = this.prepareTeamRosterCas(canonical, saved, renamedRecords);
-        if (this.rootOnline && this.uplink && this.rootSupports("team-roster-ack-v1")) void this.syncTeamRosterCas(this.uplink, rosterRootId);
+        const rosterRootId = this.rosterCas.prepare(canonical, saved, renamedRecords);
+        if (this.rootOnline && this.uplink && this.rootSupports("team-roster-ack-v1")) void this.rosterCas.sync(this.uplink, rosterRootId);
       } else if (saved && this.rootOnline && this.rootSupports("teams")) {
         this.uplink!.notify(Methods.teamUpsert, { team: saved });
       }
@@ -3649,27 +3357,23 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     else this.registry.remove([agentId]);
   }
 
-  private broadcastDelta(delta: RegistryDelta): void {
-    for (const child of this.children.values()) child.notify(Methods.registryDelta, this.deltaFor(delta, child.meta.features as string[] | undefined));
-  }
-
   /**
-   * v4-12 D5: an incapable routing peer must not learn an Agent it would mishandle — an old
-   * Daemon's `eligible()` knows neither `observer` nor `channels`, so publishing an observer or a
-   * channel-only member to it would let it select that Agent. The local registry keeps the record;
-   * the peer simply does not see it until it upgrades (a new connection resyncs).
+   * Round 92 (#319 v9 S4a): one delta reaches every child Host. Children with the same features
+   * see the same filtered delta, so it is filtered and encoded once per publication class
+   * (`publicationClass`) instead of once per child (the same encode-once rule as event fan-out).
    */
-  private publishableTo(rec: AgentRecord, features: readonly string[] | undefined): boolean {
-    const caps = features ?? [];
-    if (rec.observer && !caps.includes("digests")) return false;
-    if (!caps.includes("channels") && !channelsOf(rec).includes(DEFAULT_CHANNEL)) return false;
-    return true;
-  }
-
-  private deltaFor(delta: RegistryDelta, features: readonly string[] | undefined): RegistryDelta {
-    if (!delta.upsert.length) return delta;
-    const upsert = delta.upsert.filter((r) => this.publishableTo(r, features));
-    return upsert.length === delta.upsert.length ? delta : { ...delta, upsert };
+  private broadcastDelta(delta: RegistryDelta): void {
+    const views = new Map<string, { view: RegistryDelta; json: string }>();
+    for (const child of this.children.values()) {
+      const features = child.meta.features as string[] | undefined;
+      const key = publicationClass(features);
+      let v = views.get(key);
+      if (!v) {
+        const view = deltaFor(delta, features);
+        views.set(key, (v = { view, json: JSON.stringify(view) }));
+      }
+      child.notify(Methods.registryDelta, v.view, v.json);
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -4431,7 +4135,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const responders = (followUp.responders ?? []).filter(isEligibleNow);
       const prior = (followUp.priorTargets ?? []).filter(isEligibleNow);
       const next = responders.length ? responders : prior;
-      const scope = this.teamScope(order);
+      const scope = teamScope(this.teamView(), order);
       if (next.length > 1 && (scope.team || scope.ambiguous)) {
         const names = next.map((id) => this.registry.get(id)?.address ?? id).join(", ");
         return { targets: [], mode: "unicast", reason: `choose a recipient for this follow-up with to: ${names}`, router: "followup", candidates: [], failure: "ambiguous_address" };
@@ -4473,7 +4177,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         return { targets: [], mode: "unicast", reason: `channel #${channel} is used by several teams; address one with to:`, router: "explicit", candidates: [], failure: "ambiguous_channel" };
       }
       const owner = owners[0];
-      if (owner) return this.frontDoorDecision(owner.team, this.teamFrontDoor(owner, order.from));
+      if (owner) return frontDoorDecision(owner.team, teamFrontDoor(this.teamView(), owner, order.from));
     }
     await this.routerReady();
     if (this.router.name === "rules" && this.config.router.fallback === "root" && !this.isRoot && this.rootOnline) {
@@ -4493,13 +4197,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return this.channelFailure(order, await this.router.decide({ order, candidates, hints: this.hints.hintsFor(candidates) }));
   }
 
-  private frontDoorDecision(name: string, result: ReturnType<Daemon["resolveTeamTarget"]>): RoutingDecision {
-    return frontDoorDecision(name, result);
-  }
-
   private broadcastDecision(order: Order, candidates: AgentRecord[]): RoutingDecision {
-    const { team, ambiguous } = this.teamScope(order);
-    const targets = (team ? candidates.filter((r) => this.isTeamMember(r, team)) : candidates).map((r) => r.agentId);
+    const { team, ambiguous } = teamScope(this.teamView(), order);
+    const targets = (team ? candidates.filter((r) => isTeamMember(r, team)) : candidates).map((r) => r.agentId);
     const channel = order.channel ?? DEFAULT_CHANNEL;
     return broadcastDecision(targets, { ambiguousChannel: !!ambiguous, channel, team, defaultChannel: DEFAULT_CHANNEL, elsewhere: this.channelMembersElsewhere(channel) });
   }
@@ -4559,8 +4259,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // Not an Agent: `to: <team>` (optionally `team@host`) is the team's front door.
     const parsed = order.to ? parseAddress(this.normalizeAddress(order.to)) : undefined;
     if (parsed) {
-      const team = this.resolveTeamTarget(parsed.name, parsed.host, order.from);
-      if (team.failure !== "unknown_team") return this.frontDoorDecision(order.to!, team);
+      const team = resolveTeamTarget(this.teamView(), parsed.name, parsed.host, order.from);
+      if (team.failure !== "unknown_team") return frontDoorDecision(order.to!, team);
       // #275: a person is never a duty. The asker up the parent chain is the strongest evidence and
       // wins over anything; a name that merely looks like a person (`cli`, a Customer record) is
       // checked after roster members and duties, and a name that is both is refused as ambiguous.
@@ -4570,7 +4270,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const personFailure = (why: string): RoutingDecision => ({ targets: [], mode: "unicast", reason: `${order.to} is a person (${why}), not an Agent; a person cannot receive an Order.${backToPerson}`, router: "explicit", candidates: [], failure: "recipient_is_person" });
       if (this.parentAsker(order, parsed)) return personFailure("the asker of the parent task");
       const person = this.personRecipient(order, parsed);
-      const scope = this.teamScope(order).team;
+      const scope = teamScope(this.teamView(), order).team;
       if (scope && (!parsed.host || parsed.host === scope.host) && scope.members.some((member) => member.name === parsed.name)) {
         return { targets: [], mode: "unicast", reason: `team member ${parsed.name} is not online`, router: "explicit", candidates: [], failure: "no_online_barista" };
       }
@@ -4581,7 +4281,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (rosterMember) {
         return { targets: [], mode: "unicast", reason: `team member ${parsed.name} is not online`, router: "explicit", candidates: [], failure: "no_online_barista" };
       }
-      const duty = this.resolveDuty(order, parsed.name, parsed.host);
+      const duty = resolveDuty(this.teamView(), order, parsed.name, parsed.host);
       if (duty.ids.length) {
         // #275: never deliver silently to a duty that shares a person's name.
         if (person) {
@@ -4608,7 +4308,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (duty.failure === "unknown_team") {
         const hint = askerHint();
         if (hint) return hint;
-        return { targets: [], mode: "unicast", reason: `unknown target ${order.to}${didYouMean(parsed.name, this.recipientNames(order))}`, router: "explicit", candidates: [], failure: "unknown_team" };
+        return { targets: [], mode: "unicast", reason: `unknown target ${order.to}${didYouMean(parsed.name, recipientNames(this.teamView(), order))}`, router: "explicit", candidates: [], failure: "unknown_team" };
       }
       if (duty.failure) {
         const names =
@@ -4625,13 +4325,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
               .filter((r) => r.role === "barista" && r.status !== "offline" && (r.duty ?? "").trim().toLowerCase() === parsed.name.trim().toLowerCase())
               .map((r) => r.address).join(", ")}); add it to the roster or address that Agent by name`
           // r48: a misspelled duty names the likely one ("duty revewer (did you mean reviewer?)").
-          : duty.failure === "unknown_duty" ? didYouMean(parsed.name, this.recipientNames(order))
+          : duty.failure === "unknown_duty" ? didYouMean(parsed.name, recipientNames(this.teamView(), order))
           : "";
         // r48: a name no member or duty of the team carries is not "a duty"; say where it was looked for.
         if (duty.failure === "unknown_duty") {
           const hint = askerHint();
           if (hint) return hint;
-          const scope = this.teamScope(order).team;
+          const scope = teamScope(this.teamView(), order).team;
           return { targets: [], mode: "unicast", reason: `no member or duty named ${parsed.name}${scope ? ` in team ${scope.team}` : ""}${why}`, router: "explicit", candidates: [], failure: duty.failure };
         }
         return { targets: [], mode: "unicast", reason: `duty ${parsed.name}${names}${why}`, router: "explicit", candidates: [], failure: duty.failure };
@@ -4639,7 +4339,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // Neither an agent, a team, nor a duty: keep the v4-11 diagnostic, plus a likely name (r48).
       const hint = askerHint();
       if (hint) return hint;
-      return { targets: [], mode: "unicast", reason: `unknown target ${order.to}${didYouMean(parsed.name, this.recipientNames(order))}`, router: "explicit", candidates: [], failure: "unknown_team" };
+      return { targets: [], mode: "unicast", reason: `unknown target ${order.to}${didYouMean(parsed.name, recipientNames(this.teamView(), order))}`, router: "explicit", candidates: [], failure: "unknown_team" };
     }
     return { targets: [], mode: "unicast", reason: `no online barista at ${order.to}`, router: "explicit", candidates: [], failure: "no_online_barista" };
   }
@@ -5953,7 +5653,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     lastSearchMs: number;
   } {
     const threads = this.store.threads.count();
-    const indexed = this.store.countIndexed();
+    const indexed = this.store.search.countIndexed();
     return {
       // Scoped names (#86): *SinceStart reset when the daemon restarts (see startedAt in /api/health),
       // *Total are what the database holds, last* time the most recent operation. The unscoped
@@ -6307,7 +6007,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     let projectionPersisted = false;
     // Keep `cafe search` current without rescanning JSONL (#34); the index is best-effort.
     try {
-      this.store.indexEvent(env, (id) => this.registry.get(id)?.address ?? id);
+      this.store.search.indexEvent(env, (id) => this.registry.get(id)?.address ?? id);
     } catch (err) {
       this.log(`search index: ${(err as Error).message}`);
     }
@@ -7081,7 +6781,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const publish = () => {
       if (this.children.get(host) !== peer) return;
       this.emitDaemons();
-      peer.notify(Methods.registrySnapshot, { version: this.registry.version, records: this.registry.all().filter((r) => this.publishableTo(r, peer.meta.features as string[] | undefined)) });
+      peer.notify(Methods.registrySnapshot, { version: this.registry.version, records: this.registry.all().filter((r) => publishableTo(r, peer.meta.features as string[] | undefined)) });
       for (const team of this.teamRecords.values()) if ((peer.meta.features as string[] | undefined)?.includes("teams")) peer.notify(Methods.teamUpsert, { team });
       this.hints.push(peer);
     };
@@ -7241,7 +6941,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return watch;
   }
 
-
   /** Root: the addresses it tells its children about (the same set `cafe root show` prints). */
   private rootAddressesForPeers(): string[] {
     const all = joinAddresses({ advertise: this.config.advertise, port: this.config.port, lan: localAddresses() }).addresses;
@@ -7376,7 +7075,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         this.lastRootAddr = target;
         this.store.setKv("lastRoot", target);
         this.setRootOnline(true);
-        await peer.request("registry/sync", { records: [...this.local.values()].filter((r) => this.publishableTo(r, this.rootFeatures)) });
+        await peer.request("registry/sync", { records: [...this.local.values()].filter((r) => publishableTo(r, this.rootFeatures)) });
         // A roster learned while the Root was offline was stored but never published. The Root
         // replays its own records on connect; send this Host's rosters the other way too (v4-11 review).
         if (this.rootSupports("teams")) {
@@ -7385,9 +7084,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
             for (const team of this.teamRecords.values()) {
               if (team.host !== this.host || !team.authoritative || team.removed) continue;
               const directory = owners[rosterKey(team)];
-              if (directory) this.prepareTeamRosterCas(directory, team);
+              if (directory) this.rosterCas.prepare(directory, team);
             }
-            this.syncAllTeamRosterCas(peer);
+            this.rosterCas.syncAll(peer);
           } else {
             for (const team of this.teamRecords.values()) if (team.host === this.host) peer.notify(Methods.teamUpsert, { team });
           }
@@ -7643,7 +7342,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     for (const id of ids) {
       this.metas.delete(id);
       this.store.artifacts.deleteForThread(id);
-      this.store.unindexThread(id);
+      this.store.search.unindexThread(id);
       rmSync(join(this.store.home, "artifacts", id), { recursive: true, force: true });
     }
     this.mirrors.dropMarks(ids);

@@ -29,7 +29,6 @@ describe("daemon-to-daemon Host identity", () => {
     cleanup.push(() => rmSync(rootHome, { recursive: true, force: true }), () => rmSync(childHome, { recursive: true, force: true }));
     const root = await startDaemon("pinroot", { home: rootHome, mode: "root", config: { security: { mode: "tls", tls: { port: 0 } } } });
     cleanup.push(root.stop);
-    const ca = readFileSync(join(rootHome, "tls", "ca.crt"), "utf8");
     const rootAddr = `127.0.0.1:${root.server.tlsPort}`;
     const enrolled = await enrollTestChild(root, root.daemon.hostId, childHome, "pinchild");
 
@@ -54,7 +53,6 @@ describe("daemon-to-daemon Host identity", () => {
     cleanup.push(() => rmSync(rootHome, { recursive: true, force: true }), () => rmSync(childHome, { recursive: true, force: true }));
     const root = await startDaemon("badpinroot", { home: rootHome, mode: "root", config: { security: { mode: "tls", tls: { port: 0 } } } });
     cleanup.push(root.stop);
-    const ca = readFileSync(join(rootHome, "tls", "ca.crt"), "utf8");
     const rootAddr = `127.0.0.1:${root.server.tlsPort}`;
     const enrolled = await enrollTestChild(root, root.daemon.hostId, childHome, "badpinchild");
     const child = await startDaemon("badpinchild", {

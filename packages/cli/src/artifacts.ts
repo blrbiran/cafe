@@ -34,8 +34,6 @@ export async function uploadAttachment(base: string, file: string, token?: strin
   return body.attachment;
 }
 
-export const ATTACH_MARKER = "CAFE_ATTACH:";
-
 /**
  * A Barista's stdout / final text can carry files with lines like
  * `CAFE_ATTACH: /abs/path.log`. They are removed from the text and uploaded; the

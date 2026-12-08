@@ -100,18 +100,23 @@ try {
       threadId: `lt-${i}`,
       orderId: `lo-${i}`,
       file: join(home, "list", "sessions.jsonl"),
+      kind: "order",
+      targets: [],
+      turns: 1,
+      summary: "q",
+      summaryTurn: 1,
       status: i % 3 === 0 ? "done" : "working",
       channel: `c${i % 7}`,
       createdAt: base + i,
       lastActivityAt: base + i,
       contentActivityAt: base + i,
-      from: { address: "cli@root", host: "root" },
+      from: { id: "cli:1", address: "cli@root", host: "root" },
       replies: [],
       declines: [],
     });
   }
-  rows.push(await measure(`listThreads(200) @ ${quick ? 2_000 : 20_000} threads`, () => many.listThreads(200)));
-  rows.push(await measure(`channelStats @ ${quick ? 2_000 : 20_000} threads`, () => many.channelStats()));
+  rows.push(await measure(`listThreads(200) @ ${quick ? 2_000 : 20_000} threads`, () => many.threads.list(200)));
+  rows.push(await measure(`channelStats @ ${quick ? 2_000 : 20_000} threads`, () => many.threads.channelStats()));
   many.close();
   store.close();
 } finally {

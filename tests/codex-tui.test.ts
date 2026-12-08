@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -261,7 +260,6 @@ describe("supervised Codex TUI Barista", () => {
 // #82: `barista start --agent codex --tui` said "started" in a directory with no Codex session;
 // the worker then failed in the background forever and nothing told the person why.
 describe("barista start reports a Barista that cannot start (#82)", () => {
-  const BIN = join(dirname(fileURLToPath(import.meta.url)), "../packages/cli/bin/cafe.js");
   function cli(addr: string, env: Record<string, string>, ...args: string[]): Promise<{ status: number | null; stdout: string; stderr: string }> {
     return runCafe(args, { addr, env });
   }
