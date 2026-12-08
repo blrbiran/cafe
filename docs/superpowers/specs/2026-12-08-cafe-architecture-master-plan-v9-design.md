@@ -99,6 +99,19 @@
 - **主机网络操作**（`testHost`、`reconnectHost`、`setHostAddress`、`forgetHost`、`onHostForgotten`、`peerUrlFor`、`pinnedAddress`、`verifiedAddress`）——与 S6 peers 一起做；
 - **命名**（`renameHost/Agent`、别名增删、冲突检查、`cleanName`）——在 `hostAliases/displayName` 归属定下来之后做（它们目前是 Daemon 全局状态）。S4–S6 在下一轮按同一规则推进。
 
+### 4.4 S6 peers：依赖清单与切片（Round 92 第五批，待独立评审）
+
+**实测**（`grep -c "this.<field>"`，daemon.ts @7,806 行）：`uplink` 40、`children` 38、`daemonRecords` 34、`peerUrls` 14、`links` 11、`backfill` 10、`rootHost` 10、`uplinkSocket` 9、`refusedPlaintext` 9、`rootFeatures` 7、`threadLinks` 6、`rootAddressesLearned` 5、`rootDialIndex` 5、`reconnectDelay` 5、`lastRootAddr` 4、`forgotten` 4、`linking` 3、`linkSweep` 3、`tlsEndpoints` 3、`reportedUrls` 3。
+
+**结论**：S6 不是一个服务。`uplink`/`children`/`daemonRecords` 被几乎每个段落读（Orders、Teams、Registry、Health、Replication），按规则 2 不搬——它们是组合根的连接表，留在 Daemon，读者通过闭包拿。能按「状态归属」干净切出的是两块：
+
+- **S6a `services/root-addresses.ts`（`daemon.rootAddresses`）**——子 Host 找 Root 的地址簿：拥有 `rootAddressesLearned`（kv `rootAddresses`，≤8，新的在前）、`lastRootAddr`（kv `lastRoot`）、`rootDialIndex`（#104 轮转）与 mDNS 重新发现的退避（`discoveryDelayMs`/`discoveryTries`/`lastRootDiscoveryAt`）。方法：`load()`、`candidates(configured)`、`pick(list)`、`remember(addrs)`、`connected(target): boolean`（是否换了地址，用于日志）、`failed(n): boolean`（是否该重新发现）、`resetRotation()`、`mayDiscover(now): boolean`。依赖：kv 两个函数。**`Daemon.rootCandidates()` 保留为公开委托**——测试（root-failover、team-sessions）对它打桩，`nextRootTarget` 必须经由它取列表。拨号本身（`connectRoot`/`dialRoot`/握手）留 Daemon：它碰 TLS、注册、复制、摘要接管。
+- **S6b `services/link-table.ts`（`daemon.linkTable`）**——直连（ADR-0004）的状态：`links`（host → {peer, ws, lastUsed}）、`linking`（在途拨号去重）、`threadLinks`（Thread → 参与的 peer 集合）、`peerUrls`（kv `peerUrls`）与空闲清扫计时器。方法：`get/set/delete` 链接、`pending/track` 在途、`touch(peer)`、`join(threadId, peer)`、`drop(peer)`、`peersOf(threadId)`、`sweep(now, idleMs)`、`urlOf/hasUrl/forgetUrl/learnUrls(list): boolean`、`closeAll()`。依赖：kv、`idleMs()`、`log`。**建链（`link()` 里的 WebSocket、TLS 身份校验、`bindLink` 处理器）留 Daemon**：它要 12 个以上 Daemon 成员（`resolveDaemonUrl`、`linkOptions`、`verifyHostHello`、`trustBinding`、`bindHostCertificate`……），超出规则 2 的上限；`learnPeers` 里的 `rootDaemonsOnline` 部分也留 Daemon（它属于 owner 在线视图，不属于直连）。
+
+**不变式（两片都要用例钉住）**：①`rootCandidates` 去重且顺序为 配置 → 上次可用 → 学到的；`remember` 过滤非 `host:port`、去重、截到 8、无变化不写 kv。②`failed` 每 `max(2, 2n)` 次触发一次重新发现，`connected` 清零轮转并重置退避。③`drop(peer)` 从每个 Thread 集合里删掉该 peer，空集合删键；`sweep` 只关 `lastUsed` 超过 `idleMs` 的链接。④`learnUrls` 只在有变化时写 kv；`forgetUrl` 写 kv。⑤行为逐字不变：这是搬移，不改协议、不改时序。
+
+**顺序**：S6a → S6b，每片一笔 commit，全量绿再下一片。S6 的其余部分（`children`/`uplink`/`daemonRecords`、Root 侧握手、`refusedPlaintext`）不在本轮。
+
 ### 4.3 风险与处置
 
 | 风险 | 处置 |
