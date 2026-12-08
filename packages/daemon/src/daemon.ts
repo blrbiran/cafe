@@ -340,16 +340,16 @@ type DaemonEvents = {
   daemons: [DaemonRecord[]];
 };
 
-/**
- * One Daemon per Host. With `config.mode === "root"` it is also the Root Daemon:
- * it owns the authoritative Registry and relays every Order (ADR-0001, ADR-0002).
- */
 /** v4-24: a headless member's effective access on its roster entry (none for a terminal). */
 function effectiveAccessEntry(member: AccessMember, roster: readonly AccessMember[]): { access?: "read-only" | "write" } {
   const { access } = memberAccess(member, roster);
   return access === "host-managed" ? {} : { access };
 }
 
+/**
+ * One Daemon per Host. With `config.mode === "root"` it is also the Root Daemon:
+ * it owns the authoritative Registry and relays every Order (ADR-0001, ADR-0002).
+ */
 export class Daemon extends EventEmitter<DaemonEvents> {
   readonly config: CafeConfig;
   readonly store: Store;
@@ -1064,16 +1064,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   tlsWaiting?: string;
   tlsNeedsEnrollment = false;
 
-  /**
-   * Hosts whose Daemon link arrived on the plaintext port while TLS is on, and was refused (#89).
-   * Cleared when that Host next connects over TLS.
-   */
   /** `host:port` (a main, plaintext-port address) → the `wss://` endpoint that Host answered with (#92). */
   private tlsEndpoints = new Map<string, string>();
   /** Root: the address each child reported in its latest handshake, so clearing a pin returns to it (#92). */
   private reportedUrls = new Map<string, string>();
   /** Root: Hosts forgotten (v4-8) → when. An address probe that started before that must not write them back. */
   private forgotten = new Map<string, number>();
+  /**
+   * Hosts whose Daemon link arrived on the plaintext port while TLS is on, and was refused (#89).
+   * Cleared when that Host next connects over TLS.
+   */
   private refusedPlaintext = new Map<string, { host: string; kind: "daemon" | "peer"; at: number; version?: string; ownRecord?: boolean }>();
 
   /**
@@ -3909,11 +3909,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /**
-   * An authoritative `.cafe` roster owns membership: an agent removed from it must not be a
-   * routing target even while its process is still registered (v4-13). A loose team has no roster
-   * to enforce, and a non-team agent always passes.
-   */
-  /**
    * The `/api/agents` view. Same records as the registry, plus a hint for a roster member that is
    * still running but no longer in the authoritative roster (#140): it can be seen, but it is not a
    * delivery target, and the Web should say so rather than show it as a normal agent.
@@ -3931,6 +3926,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     });
   }
 
+  /**
+   * An authoritative `.cafe` roster owns membership: an agent removed from it must not be a
+   * routing target even while its process is still registered (v4-13). A loose team has no roster
+   * to enforce, and a non-team agent always passes.
+   */
   private inTeamRoster(r: AgentRecord): boolean {
     if (!r.team || !r.teamChannel) return true;
     const rec = this.rosterBook.get(rosterKey({ host: r.host, team: r.team, channel: r.teamChannel }));
@@ -4717,14 +4717,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.store.setKv("replicationDirty", [...this.backfill.keys()]);
   }
 
-  /**
-   * Round 89 (#319 v6 P2.2): after reconnecting, catch the Root up by position instead of by a
-   * guessed time window. Each dirty Thread is pulled origin by origin; the cursor advances as a
-   * page applies, so a break mid-way resumes from the last applied event.
-   *
-   * A peer that does not advertise `ordered-replication-v1` still gets the old push, so a mixed
-   * network degrades instead of failing (the method is capability-gated on both ends).
-   */
   /** The retry loop's body: only does work when a position is actually behind or a mark is set. */
   private async retryReplication(): Promise<void> {
     if (this.stopped || this.replicationBusy) return;
@@ -4742,6 +4734,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
   }
 
+  /**
+   * Round 89 (#319 v6 P2.2): after reconnecting, catch the Root up by position instead of by a
+   * guessed time window. Each dirty Thread is pulled origin by origin; the cursor advances as a
+   * page applies, so a break mid-way resumes from the last applied event.
+   *
+   * A peer that does not advertise `ordered-replication-v1` still gets the old push, so a mixed
+   * network degrades instead of failing (the method is capability-gated on both ends).
+   */
   private async flushBackfill(): Promise<void> {
     // Round 91: a root handshake resolved after `stop()` used to call into a closed Store
     // (`database is not open`). The uplink closes first, but the handshake callback is a queued
@@ -7106,10 +7106,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   // -------------------------------------------------------------------------
 
   /**
-   * Finished threads and outcome stats older than `days`. `dryRun` (the default
-   * for callers) only reports what would go; nothing is deleted without it off.
-   */
-  /**
    * A human owner (or the local operator) writes the final result back to a closed human Order (#197).
    * This is the CLI/MCP/HTTP counterpart of the extension's `cafe_reply(reportThreadId, reportOrderId)`.
    * It records `order.reported { source: "operator" }`, attributed to the owner, never impersonating a
@@ -7181,6 +7177,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return bytes;
   }
 
+  /**
+   * Finished threads and outcome stats older than `days`. `dryRun` (the default
+   * for callers) only reports what would go; nothing is deleted without it off.
+   */
   prune(days: number, dryRun: boolean): { dryRun: boolean; cutoff: number; threads: number; bytes: number; agentEvents: number; oldest?: number } {
     const cutoff = Date.now() - days * 24 * 3600_000;
     const open = new Set([...this.tracking.values()].filter((t) => t.state.status === "open").map((t) => t.order.threadId));

@@ -80,8 +80,6 @@ export class Store {
   readonly ownerDelivery: OwnerDeliveryData;
   /** Round 92 (#319 v9 C): authenticated events waiting for their Order/assignment evidence. */
   readonly pending: PendingEvents;
-  /** Round 84: `sqlite` additionally commits every event into the `events` table and answers reads
-   * from it for switched threads. `jsonl` (the default) is today's behavior, byte for byte. */
   /** Threads this Store has already checked against `events` (one key lookup per Thread per process). */
   private readonly imported = new Set<string>();
   /** Export health, surfaced on `/api/health`. */

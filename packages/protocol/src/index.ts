@@ -299,14 +299,14 @@ export function describeRosterChange(update: TeamRosterUpdate): string {
   return `Team ${update.team} roster changed (revision ${update.revision}): ${parts || "members updated"}. ${now}${frontDoor}${by}`;
 }
 
+/** #296: a description is free text written for people; keep the playbook bounded. */
+const SELF_DESCRIPTION_CHARS = 1000;
+
 /**
  * The team playbook (v4-13). One template for every client, so pi/Claude/CLI see the same words.
  * It is deliberately short: it is injected once per process, and the roster is repeated only as
  * a compact list.
  */
-/** #296: a description is free text written for people; keep the playbook bounded. */
-const SELF_DESCRIPTION_CHARS = 1000;
-
 export function renderTeamPlaybook(input: { team: string; channel: string; self: TeamRosterEntry; orchestrator: string; roster: TeamRosterEntry[]; fullTextAvailable?: boolean; runtime?: string; selfDescription?: string; rosterDir?: string }): string {
   const { team, channel, self, orchestrator, roster } = input;
   // #296: the member's own roster description, so "the ledger named in your description" points at
@@ -1206,10 +1206,6 @@ export const ThreadMeta = z.object({
 export type ThreadMeta = z.infer<typeof ThreadMeta>;
 
 /**
- * v4-30: what an operational decline means for the next step, for text read by people and models.
- * Empty for a topic decline or when the decliner did not say whether the work began.
- */
-/**
  * v4-31 (#301): how a roster's `.cafe` file differs from the running team (the last `cafe team sync`).
  * Computed by the daemon that runs the team; a `matches` drift has empty lists.
  */
@@ -1243,6 +1239,10 @@ export function rosterDriftSummary(drift: RosterDrift): string {
   return rosterDriftLines(drift).join("; ");
 }
 
+/**
+ * v4-30: what an operational decline means for the next step, for text read by people and models.
+ * Empty for a topic decline or when the decliner did not say whether the work began.
+ */
 export function declineStartedNote(d: { unavailable?: boolean; started?: boolean }): string {
   if (!d.unavailable) return "";
   if (d.started === false) return " (not started: nothing was changed; send it again or to someone else)";

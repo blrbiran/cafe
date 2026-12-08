@@ -76,11 +76,6 @@ function readAgentsOpen(): boolean {
   return typeof window === "undefined" || !window.matchMedia("(max-width: 760px)").matches;
 }
 
-/**
- * One Agent in the nav sublist, with the same actions as its card on the Agents page (#45).
- * The menu opens on right-click (or the keyboard context-menu keys); a visible ⋯ button
- * would land on a second grid row and clutter the compact list.
- */
 /** #126: one rail row for a whole roster — the team name, its channel and how many members are up. */
 function NavTeam({ group, daemons, t }: { group: Extract<ReturnType<typeof groupAgents>[number], { kind: "team" }>; daemons: DaemonRecord[]; t: ReturnType<typeof useT> }) {
   const online = group.members.filter((m) => m.status !== "offline").length;
@@ -103,6 +98,11 @@ function NavTeam({ group, daemons, t }: { group: Extract<ReturnType<typeof group
   );
 }
 
+/**
+ * One Agent in the nav sublist, with the same actions as its card on the Agents page (#45).
+ * The menu opens on right-click (or the keyboard context-menu keys); a visible ⋯ button
+ * would land on a second grid row and clutter the compact list.
+ */
 function NavAgent({ a, daemons, navChannel }: { a: AgentRecord; daemons: DaemonRecord[]; navChannel: string }) {
   const t = useT();
   const [open, setOpen] = useState(false);

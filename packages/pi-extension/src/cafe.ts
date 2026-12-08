@@ -430,16 +430,16 @@ async function persist(fn: () => Promise<void>, tries = 30, delayMs = 1000): Pro
 }
 
 /**
- * cafe pi extension: registers this session with the local Daemon as a Barista
- * (or Customer), serves incoming Orders when idle, and exposes cafe_* tools.
- */
-/**
  * #200: the cafe_ask parameters this extension build registers. Declared at registration so the
  * daemon's playbook only names capabilities this process really has. Update this list whenever a new
  * cafe_ask option is added (a stale list is detected by the playbook-consistency test).
  */
 export const PI_TOOL_FEATURES = ["ask", "delegate", "escalate", "broadcast", "collect", "report", "attach", "result"];
 
+/**
+ * cafe pi extension: registers this session with the local Daemon as a Barista
+ * (or Customer), serves incoming Orders when idle, and exposes cafe_* tools.
+ */
 export default function cafe(pi: ExtensionAPI) {
   let client: CafeClient | undefined;
   let ctxRef: ExtensionContext | undefined;

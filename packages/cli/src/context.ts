@@ -278,10 +278,6 @@ export async function uploadAttachment(file: string) {
   return uploadArtifact(base(), file, process.env.CAFE_TOKEN, daemonRequest);
 }
 
-/**
- * Write a config value and apply it. A value the running daemon rejects (an
- * unknown router model) is rolled back, so config and running state stay equal.
- */
 /** `config get` and `config set` accept the same keys; a misspelt one fails with suggestions (#94). */
 export function assertConfigKey(key: string): void {
   if (isConfigKey(key)) return;

@@ -209,11 +209,6 @@ function memberFromDocument(file: string, cafe: CafeDocument, memberName: string
   return { file, cafe, team: cafe.team, member };
 }
 
-/**
- * The identity a process should register. A member selected by `member`/`CAFE_TEAM_MEMBER` (with
- * `teamDir`/`CAFE_TEAM_DIR`) wins over the top-level `.cafe` identity; its roster is authoritative
- * even when the member's own directory has no `.cafe` (v4-11).
- */
 /** Captures launch-critical roster settings for the lifetime of a TUI session. */
 export function memberLaunchHash(rosterDir: string, team: TeamSpec, member: TeamMember, memberDir?: string): string {
   const root = realpathSync(rosterDir);
@@ -225,6 +220,11 @@ export function memberLaunchHash(rosterDir: string, team: TeamSpec, member: Team
   ])).digest("hex");
 }
 
+/**
+ * The identity a process should register. A member selected by `member`/`CAFE_TEAM_MEMBER` (with
+ * `teamDir`/`CAFE_TEAM_DIR`) wins over the top-level `.cafe` identity; its roster is authoritative
+ * even when the member's own directory has no `.cafe` (v4-11).
+ */
 export function loadAgentIdentity(cwd: string): { file?: string; cafe: CafeDocument; team?: TeamSpec; member?: TeamMember; identity: Omit<AgentIdentity, "mode" | "cwd"> } {
   const memberName = process.env.CAFE_TEAM_MEMBER;
   const teamDir = process.env.CAFE_TEAM_DIR;

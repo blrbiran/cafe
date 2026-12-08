@@ -7,6 +7,7 @@ import { RpcError } from "@cafe/protocol/peer";
  * They read no Daemon state; they hash and throw, so they live beside the Order shell rather than in
  * the dependency-free `domain/` kernel.
  */
+
 /** The body hash an assignment pins: the JSON wire shape, so omitted optional properties match on reload and at the recipient. */
 export function assignmentHash(order: Order, targetAgentId: string, targetHostId: string): string {
   const wire = JSON.parse(JSON.stringify({ order, targetAgentId, targetHostId }));
