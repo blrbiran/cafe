@@ -1575,7 +1575,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       };
       if (!takeover) {
         if (identity.team && identity.teamChannel && identity.mode !== "tui") {
-          const owner = this.store.getKv<Record<string, string>>("rosterOwners")?.[rosterKey({ host: this.host, team: identity.team, channel: identity.teamChannel })];
+          const owner = this.rosterOwnerOf(rosterKey({ host: this.host, team: identity.team, channel: identity.teamChannel }));
           if (owner && this.terminalClaims.has(this.terminalClaimKey(canonicalPathOrMissing(owner), identity.member ?? identity.name))) {
             throw new RpcError("member_already_online", `${identity.member ?? identity.name} is in a terminal`);
           }
@@ -1925,6 +1925,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return { rosters: liveRosters(this.rosterBook.view, agents), agents, agent: (id) => (id ? this.registry.get(id) : undefined), hasOrderRoute: (host) => this.hasOrderRoute(host) };
   }
 
+  /** Roster key (`host/team/channel`) → the directory of the `.cafe` that owns it on this Host. */
+  private rosterOwners(): Record<string, string> {
+    return this.store.getKv<Record<string, string>>("rosterOwners") ?? {};
+  }
+
+  private rosterOwnerOf(key: string): string | undefined {
+    return this.rosterOwners()[key];
+  }
+
   /** Root delivery cannot be called complete until the Root acknowledges a revision/hash CAS. */
   teamPublishPending(rosterDir: string): boolean {
     return !this.isRoot && this.rosterCas.publishPending(rosterDir);
@@ -2132,7 +2141,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       members: this.rosterEntries(next),
       change: { added, removed, updated },
       ...(next.removed ? { removedTeam: true } : {}),
-      by: { host: next.host, ...(this.store.getKv<Record<string, string>>("rosterOwners")?.[rosterKey(next)] ? { dir: this.store.getKv<Record<string, string>>("rosterOwners")![rosterKey(next)] } : {}) },
+      by: { host: next.host, ...(this.rosterOwnerOf(rosterKey(next)) ? { dir: this.rosterOwnerOf(rosterKey(next))! } : {}) },
     };
     for (const r of this.registry.all()) {
       if (r.host !== this.host || r.team !== next.team || r.teamChannel !== next.channel || r.agentId === opts.skipAgentId) continue;
@@ -2208,7 +2217,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Find the nearest recorded roster owner for implicit sync when the file cannot be read. */
   savedRosterAncestor(start: string): string | undefined {
-    const owners = this.store.getKv<Record<string, string>>("rosterOwners") ?? {};
+    const owners = this.rosterOwners();
     const paths = new Set(Object.values(owners).map(canonicalPathOrMissing));
     let dir = canonicalPathOrMissing(start);
     while (!paths.has(dir)) {
@@ -2221,7 +2230,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   quarantineTeamRoster(rosterDir: string): string[] {
     const canonical = canonicalPathOrMissing(rosterDir);
-    const owners = this.store.getKv<Record<string, string>>("rosterOwners") ?? {};
+    const owners = this.rosterOwners();
     const affected = new Set<string>();
     for (const [key, value] of Object.entries(owners)) {
       if (canonicalPathOrMissing(value) === canonical) affected.add(key);
@@ -2241,7 +2250,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   quarantineTeamMember(rosterDir: string, memberName: string): void {
     const canonical = canonicalPathOrMissing(rosterDir);
-    const owners = this.store.getKv<Record<string, string>>("rosterOwners") ?? {};
+    const owners = this.rosterOwners();
     for (const record of this.local.values()) {
       if (!record.team || !record.teamChannel || (record.member ?? record.name) !== memberName) continue;
       const key = rosterKey({ host: this.host, team: record.team, channel: record.teamChannel });
@@ -2253,7 +2262,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   revokeTeamPath(grantId: string): PathGrant {
     const grant = revokeMemberPath(this.store.home, grantId, "revoked-pending");
-    const owners = this.store.getKv<Record<string, string>>("rosterOwners") ?? {};
+    const owners = this.rosterOwners();
     for (const record of this.local.values()) {
       if (record.team !== grant.team || (record.member ?? record.name) !== grant.member || !record.teamChannel) continue;
       const key = rosterKey({ host: this.host, team: record.team, channel: record.teamChannel });
@@ -2303,7 +2312,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!roster?.authoritative || roster.removed) {
       throw new RpcError("team_not_published", "publish this team with cafe team sync before opening its terminal session");
     }
-    const owner = this.store.getKv<Record<string, string>>("rosterOwners")?.[key];
+    const owner = this.rosterOwnerOf(key);
     if (identity.mode === "tui" && member?.mode !== "tui" && owner && this.supervisor) {
       const dir = canonicalPathOrMissing(owner);
       const synced = this.supervisor.syncedSpec(dir);
@@ -2356,7 +2365,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     memberName: string,
   ): boolean {
     if (!member || member.mode === "tui" || !roster?.authoritative || roster.removed) return false;
-    const owner = this.store.getKv<Record<string, string>>("rosterOwners")?.[key];
+    const owner = this.rosterOwnerOf(key);
     if (!owner) return false;
     try {
       const expected = validateMemberPath(this.store.home, owner, memberName, member.dir).realPath;
@@ -2405,7 +2414,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * this is the only operation that clears a tombstone, and it always publishes the full roster.
    */
   restoreLocalRosterWriteScopes(supervisor: NonNullable<Daemon["supervisor"]>): void {
-    const owners = this.store.getKv<Record<string, string>>("rosterOwners") ?? {};
+    const owners = this.rosterOwners();
     const rosters: Array<{ directory: string; team: TeamSpec }> = [];
     for (const [key, record] of this.rosterBook.entries()) {
       if (record.host !== this.host || !record.authoritative || record.removed || !owners[key]) continue;
@@ -2430,7 +2439,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const key = rosterKey({ host: this.host, team: team.name, channel: team.channel });
     this.assertTeamNotRemoving(key);
     const canonical = this.canonicalRosterDir(rosterDir);
-    const owner = this.store.getKv<Record<string, string>>("rosterOwners")?.[key];
+    const owner = this.rosterOwnerOf(key);
     if (!owner) return;
     let canonicalOwner: string | undefined;
     try { canonicalOwner = realpathSync(owner); } catch { /* a missing legacy owner cannot authorize a new path */ }
@@ -2448,7 +2457,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!name || !channel) throw new RpcError("bad_request", "destination must contain a valid named team roster");
     const team = parsed.data;
     const ownerKey = rosterKey({ host: this.host, team: name, channel });
-    const owners = this.store.getKv<Record<string, string>>("rosterOwners") ?? {};
+    const owners = this.rosterOwners();
     const pending = this.supervisor.pendingTeamRelocation();
     if (pending && (pending.ownerKey !== ownerKey || pending.fromPath !== source || pending.toPath !== destination ||
         pending.targetHash !== targetHash || canonicalJson(pending.targetSpec) !== canonicalJson(team))) {
@@ -2490,7 +2499,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   async recoverTeamRelocation(): Promise<void> {
     const relocation = this.supervisor?.pendingTeamRelocation();
     if (!relocation || relocation.phase !== "committing") return;
-    const owners = this.store.getKv<Record<string, string>>("rosterOwners") ?? {};
+    const owners = this.rosterOwners();
     const file = join(relocation.toPath, ".cafe");
     if (!existsSync(file) || createHash("sha256").update(readFileSync(file)).digest("hex") !== relocation.targetHash) {
       throw new RpcError("conflict", "destination roster changed while relocation was pending");
@@ -2537,7 +2546,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     } catch (err) {
       throw new RpcError("bad_request", (err as Error).message);
     }
-    const owners = new Map(Object.entries(this.store.getKv<Record<string, string>>("rosterOwners") ?? {}));
+    const owners = new Map(Object.entries(this.rosterOwners()));
     const owner = owners.get(key);
     if (owner) {
       let canonicalOwner: string | undefined;
@@ -2599,7 +2608,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    */
   pruneTeams(opts: { dryRun?: boolean; host?: string } = {}): { purged: string[]; wouldPurge: string[]; skipped: Array<{ team: string; channel: string; reason: string }> } {
     const host = opts.host ?? this.host;
-    const owners = this.store.getKv<Record<string, string>>("rosterOwners") ?? {};
+    const owners = this.rosterOwners();
     const purged: string[] = [];
     const wouldPurge: string[] = [];
     const skipped: Array<{ team: string; channel: string; reason: string }> = [];
@@ -2679,7 +2688,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   async removeLocalTeam(teamName: string, channel: string): Promise<{ removed: number; stopped: number }> {
     const key = rosterKey({ host: this.host, team: teamName, channel });
     const sup = this.supervisor;
-    const owner = this.store.getKv<Record<string, string>>("rosterOwners")?.[key];
+    const owner = this.rosterOwnerOf(key);
     const dirs = new Set(sup?.syncedRosters().filter(({ spec }) => spec.name === teamName && spec.channel === channel).map(({ rosterDir }) => rosterDir));
     if (owner) dirs.add(owner);
     const remove = async (): Promise<{ removed: number; stopped: number }> => {
@@ -2761,7 +2770,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const record = this.rosterBook.get(key);
     if (record?.removed) return true;
     if (record || !this.rosterBook.loaded || interrupted) return false;
-    const owner = this.store.getKv<Record<string, string>>("rosterOwners")?.[key];
+    const owner = this.rosterOwnerOf(key);
     return !owner;
   }
 
@@ -2776,7 +2785,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * can be released by the same person action instead of blocking `team prune` forever.
    */
   releaseTeamPins(teamName: string, host: string = this.host, channel?: string, only?: (dir: string) => boolean): number {
-    const { owners, released } = releaseRosterPins(this.store.getKv<Record<string, string>>("rosterOwners") ?? {}, host, teamName, channel, only);
+    const { owners, released } = releaseRosterPins(this.rosterOwners(), host, teamName, channel, only);
     if (released) this.store.setKv("rosterOwners", owners);
     return released;
   }
@@ -2796,7 +2805,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // #296: the member's own description (a ledger path lives there) and the roster directory its
     // relative paths start from; the directory is known only for a roster published on this Host.
     const description = team.members.find((m) => m.name === self.name)?.description?.trim() || undefined;
-    const rosterDir = team.host === this.host ? this.store.getKv<Record<string, string>>("rosterOwners")?.[rosterKey(team)] : undefined;
+    const rosterDir = team.host === this.host ? this.rosterOwnerOf(rosterKey(team)) : undefined;
     const playbook = renderTeamPlaybook({ team: team.team, channel: team.channel, self: { name: self.name, ...(self.duty ? { duty: self.duty } : {}), online: true, ...(self.observer ? { observer: true } : {}), ...(self.toolFeatures?.length ? { toolFeatures: self.toolFeatures } : {}), ...(selfAccess ? { access: selfAccess } : {}) }, orchestrator: orch.name, roster, ...(rec.agent ? { runtime: rec.agent } : {}), ...(description ? { selfDescription: description } : {}), ...(rosterDir ? { rosterDir } : {}) });
     return {
       team: team.team,
@@ -6914,7 +6923,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         // replays its own records on connect; send this Host's rosters the other way too (v4-11 review).
         if (this.rootSupports("teams")) {
           if (this.rootSupports("team-roster-ack-v1")) {
-            const owners = this.store.getKv<Record<string, string>>("rosterOwners") ?? {};
+            const owners = this.rosterOwners();
             for (const team of this.rosterBook.values()) {
               if (team.host !== this.host || !team.authoritative || team.removed) continue;
               const directory = owners[rosterKey(team)];
