@@ -2817,6 +2817,22 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Rename this Host (hot) and/or add/remove aliases. Addresses embed the stable `host`, not this name. */
   setHostIdentity(displayName?: string, addAliases: string[] = [], removeAliases: string[] = []): DaemonRecord {
+    const rec = this.applyHostNames(displayName, addAliases, removeAliases);
+    this.log(`renamed host to ${this.displayName}${this.hostAliases.length ? ` (aliases: ${this.hostAliases.join(", ")})` : ""}`);
+    return rec;
+  }
+
+  /** Remove a user-added alias of this Host. Legacy names (and the stable host id) stay routable. */
+  removeHostAlias(alias: string): DaemonRecord {
+    return this.applyHostNames(undefined, [], [alias.trim()]);
+  }
+
+  /**
+   * The one place this Host's own names change: validate, update the config and the daemon record,
+   * tell the UIs and children, and the Root (v10 C3: `setHostIdentity` and `removeHostAlias` were two
+   * copies of this sequence).
+   */
+  private applyHostNames(displayName: string | undefined, addAliases: string[], removeAliases: string[]): DaemonRecord {
     if (displayName) this.assertHostNameFree(displayName);
     for (const alias of addAliases.filter(Boolean)) this.assertHostNameFree(alias);
     for (const alias of removeAliases.filter(Boolean)) this.assertHostAliasRemovable(alias);
@@ -2838,7 +2854,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     rec.legacyAliases = this.hostLegacyAliases;
     this.emitDaemons();
     if (!this.isRoot && this.rootOnline) this.uplink!.notify(Methods.hostIdentity, { displayName: this.displayName, aliases: this.hostAliases, removeAliases, legacyAliases: this.hostLegacyAliases });
-    this.log(`renamed host to ${this.displayName}${this.hostAliases.length ? ` (aliases: ${this.hostAliases.join(", ")})` : ""}`);
     return rec;
   }
 
@@ -2869,67 +2884,65 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return rec;
   }
 
-  /** Rename a local Agent: the Address (and agentId) stay stable; the old name stays routable as a legacy alias. */
-  renameAgent(agentId: string, displayName: string): AgentRecord {
+  /**
+   * Change a local Agent's record and publish it: the one write path for a person's edits to a local
+   * Agent (v10 C3; it was repeated in every rename/alias method).
+   */
+  private updateLocalAgent(agentId: string, change: (rec: AgentRecord) => AgentRecord): AgentRecord {
     const rec = this.local.get(agentId);
     if (!rec) throw new RpcError("not_found", "not a local agent");
-    this.assertAgentNameFree(displayName, rec.host, agentId);
-    const name = displayName.trim();
-    const prev = rec.displayName ?? rec.name;
-    const legacyAliases = [...new Set([...rec.legacyAliases, ...(prev !== name ? [prev] : [])])];
-    const aliases = rec.aliases.filter((a) => a !== name && !legacyAliases.includes(a));
-    const next = { ...rec, displayName: name, aliases, legacyAliases };
+    const next = change(rec);
     this.local.set(agentId, next);
     this.publishAgents([next]);
     return next;
   }
 
-  /** Local agent or, at the Root, an Agent on a connected child (relayed over `agent/rename`). */
-  async renameAgentAny(address: string, displayName: string): Promise<AgentRecord> {
+  /** Rename a local Agent: the Address (and agentId) stay stable; the old name stays routable as a legacy alias. */
+  renameAgent(agentId: string, displayName: string): AgentRecord {
+    return this.updateLocalAgent(agentId, (rec) => {
+      this.assertAgentNameFree(displayName, rec.host, agentId);
+      const name = displayName.trim();
+      const prev = rec.displayName ?? rec.name;
+      const legacyAliases = [...new Set([...rec.legacyAliases, ...(prev !== name ? [prev] : [])])];
+      const aliases = rec.aliases.filter((a) => a !== name && !legacyAliases.includes(a));
+      return { ...rec, displayName: name, aliases, legacyAliases };
+    });
+  }
+
+  /**
+   * Run a name edit on the Agent at `address`: locally, or at the Root on a connected child over
+   * `agent/rename` (whose params carry the same edit).
+   */
+  private async agentNameEdit(address: string, local: (agentId: string) => AgentRecord, relay: Record<string, string>): Promise<AgentRecord> {
     const ids = this.registry.resolve(this.normalizeAddress(address));
     const rec = ids.length ? this.registry.get(ids[0]!) : undefined;
     if (!rec) throw new RpcError("not_found", `no agent at '${address}'`);
-    if (rec.host === this.host) return this.renameAgent(rec.agentId, displayName);
+    if (rec.host === this.host) return local(rec.agentId);
     const child = this.children.get(rec.host);
     if (!child) throw new RpcError("unreachable", `${rec.host} is not connected to the Root`);
-    return child.request<AgentRecord>(Methods.agentRename, { agentId: rec.agentId, displayName });
+    return child.request<AgentRecord>(Methods.agentRename, { agentId: rec.agentId, ...relay });
+  }
+
+  /** Local agent or, at the Root, an Agent on a connected child (relayed over `agent/rename`). */
+  renameAgentAny(address: string, displayName: string): Promise<AgentRecord> {
+    return this.agentNameEdit(address, (id) => this.renameAgent(id, displayName), { displayName });
   }
 
   /** Add an alias that still resolves to a local Agent (no rename). */
   aliasAgent(agentId: string, alias: string): AgentRecord {
-    const rec = this.local.get(agentId);
-    if (!rec) throw new RpcError("not_found", "not a local agent");
-    this.assertAgentNameFree(alias, rec.host, agentId);
-    const next = { ...rec, aliases: [...new Set([...rec.aliases, alias.trim()])] };
-    this.local.set(agentId, next);
-    this.publishAgents([next]);
-    return next;
+    return this.updateLocalAgent(agentId, (rec) => {
+      this.assertAgentNameFree(alias, rec.host, agentId);
+      return { ...rec, aliases: [...new Set([...rec.aliases, alias.trim()])] };
+    });
   }
 
   /** Remove a user-added alias. Automatic legacy aliases stay routable and cannot be removed this way. */
   removeAgentAlias(agentId: string, alias: string): AgentRecord {
-    const rec = this.local.get(agentId);
-    if (!rec) throw new RpcError("not_found", "not a local agent");
-    const a = alias.trim();
-    if (!rec.aliases.includes(a)) throw new RpcError("bad_request", `'${a}' is not a removable alias of ${rec.address}${rec.legacyAliases.includes(a) ? " (it is a legacy name kept for routing)" : ""}`);
-    const next = { ...rec, aliases: rec.aliases.filter((x) => x !== a) };
-    this.local.set(agentId, next);
-    this.publishAgents([next]);
-    return next;
-  }
-
-  /** Remove a user-added alias of this Host. Legacy names (and the stable host id) stay routable. */
-  removeHostAlias(alias: string): DaemonRecord {
-    const a = alias.trim();
-    this.assertHostAliasRemovable(a);
-    this.hostAliases = this.hostAliases.filter((x) => x !== a);
-    this.config.aliases = this.hostAliases;
-    saveConfig(this.config, this.store.home);
-    const rec = this.daemonRecords.get(this.host)!;
-    rec.aliases = this.hostAliases;
-    this.emitDaemons();
-    if (!this.isRoot && this.rootOnline) this.uplink!.notify(Methods.hostIdentity, { displayName: this.displayName, aliases: this.hostAliases, removeAliases: [a], legacyAliases: this.hostLegacyAliases });
-    return rec;
+    return this.updateLocalAgent(agentId, (rec) => {
+      const a = alias.trim();
+      if (!rec.aliases.includes(a)) throw new RpcError("bad_request", `'${a}' is not a removable alias of ${rec.address}${rec.legacyAliases.includes(a) ? " (it is a legacy name kept for routing)" : ""}`);
+      return { ...rec, aliases: rec.aliases.filter((x) => x !== a) };
+    });
   }
 
   private assertHostAliasRemovable(alias: string): void {
@@ -2939,24 +2952,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!this.hostAliases.includes(a)) throw new RpcError("bad_request", `'${a}' is not an alias of this Host`);
   }
 
-  async aliasAgentAny(address: string, alias: string): Promise<AgentRecord> {
-    const ids = this.registry.resolve(this.normalizeAddress(address));
-    const rec = ids.length ? this.registry.get(ids[0]!) : undefined;
-    if (!rec) throw new RpcError("not_found", `no agent at '${address}'`);
-    if (rec.host === this.host) return this.aliasAgent(rec.agentId, alias);
-    const child = this.children.get(rec.host);
-    if (!child) throw new RpcError("unreachable", `${rec.host} is not connected to the Root`);
-    return child.request<AgentRecord>(Methods.agentRename, { agentId: rec.agentId, alias });
+  aliasAgentAny(address: string, alias: string): Promise<AgentRecord> {
+    return this.agentNameEdit(address, (id) => this.aliasAgent(id, alias), { alias });
   }
 
-  async removeAgentAliasAny(address: string, alias: string): Promise<AgentRecord> {
-    const ids = this.registry.resolve(this.normalizeAddress(address));
-    const rec = ids.length ? this.registry.get(ids[0]!) : undefined;
-    if (!rec) throw new RpcError("not_found", `no agent at '${address}'`);
-    if (rec.host === this.host) return this.removeAgentAlias(rec.agentId, alias);
-    const child = this.children.get(rec.host);
-    if (!child) throw new RpcError("unreachable", `${rec.host} is not connected to the Root`);
-    return child.request<AgentRecord>(Methods.agentRename, { agentId: rec.agentId, removeAlias: alias });
+  removeAgentAliasAny(address: string, alias: string): Promise<AgentRecord> {
+    return this.agentNameEdit(address, (id) => this.removeAgentAlias(id, alias), { removeAlias: alias });
   }
 
   /**
