@@ -376,7 +376,6 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS events_thread_seq ON events(thread_id, seq);
       CREATE INDEX IF NOT EXISTS events_order_seq ON events(order_id, seq);
-      CREATE INDEX IF NOT EXISTS events_at ON events(at);
       -- Round 85: the export watermark. One row per Thread that has ever been appended or imported;
       -- export_seq is the greatest seq already present in the JSONL file.
       -- Round 85 (#319 review): the assignments an event claims, multi-valued (a replacement carries
@@ -766,10 +765,15 @@ export class Store {
     // `IF NOT EXISTS` no-ops.
     const indexes = () => this.db.exec(`
       CREATE INDEX IF NOT EXISTS events_type_order_seq ON events(type, order_id, seq);
-      CREATE INDEX IF NOT EXISTS events_assignment ON events(assignment_id) WHERE assignment_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS events_previous ON events(previous_order_id) WHERE previous_order_id IS NOT NULL;
-      CREATE INDEX IF NOT EXISTS events_child ON events(child_thread_id) WHERE child_thread_id IS NOT NULL;
-      CREATE INDEX IF NOT EXISTS events_text ON events(order_id, text_hash) WHERE text_hash IS NOT NULL;
+      -- Round 93 (index audit): events_at, events_assignment, events_child and events_text were used by
+      -- no query plan (every statement the full suite prepares was EXPLAINed; the readers of those
+      -- columns seek events_type_order_seq or events_thread_seq first). Each cost index pages on
+      -- every append; dropped below for existing homes.
+      DROP INDEX IF EXISTS events_at;
+      DROP INDEX IF EXISTS events_assignment;
+      DROP INDEX IF EXISTS events_child;
+      DROP INDEX IF EXISTS events_text;
       -- Round 91 (#319 v8 A7): "the last final answer of this Order" is asked by the digest, the
       -- full=1 channel page and the child-close note. Without this index it walked
       -- events_order_seq for the Order's whole history (0.083 ms at 500 events, measured); the

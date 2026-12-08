@@ -129,3 +129,18 @@ describe("staged-event lookups stay index-bounded (#319 v9)", () => {
     expect(text).not.toMatch(/SCAN pending_events\b(?! USING)/);
   });
 });
+
+describe("index audit (Round 93)", () => {
+  it("drops the four events indexes no plan used, and their readers still seek", () => {
+    const store = seeded(50);
+    const db = (store as unknown as { db: { prepare(sql: string): { all(...a: unknown[]): unknown[] } } }).db;
+    const names = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'events'").all() as { name: string }[]).map((r) => r.name);
+    for (const gone of ["events_at", "events_assignment", "events_child", "events_text"]) expect(names).not.toContain(gone);
+    const plan = (sql: string) => (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as { detail: string }[]).map((r) => r.detail).join(" | ");
+    for (const sql of [
+      "SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND type = 'order.reported' AND text_hash = ? ORDER BY seq DESC LIMIT 1",
+      "SELECT json FROM events WHERE thread_id = ? AND type = 'subthread.closed' AND child_thread_id = ? ORDER BY seq DESC LIMIT 1",
+      "SELECT COALESCE(MAX(seq), 0) AS n FROM events WHERE thread_id = ? AND at < ?",
+    ]) expect(plan(sql)).toMatch(/^SEARCH events USING (COVERING )?INDEX/);
+  });
+});
