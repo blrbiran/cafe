@@ -493,6 +493,8 @@ export default function cafe(pi: ExtensionAPI) {
     handedBack?: boolean;
     /** r56: a conclusion (final reply or decline) already reached this session for a handed-back Order. */
     concluded?: boolean;
+    /** Round 97 (v13 D6): events of this Order already handled, so a resume after a reconnect replays none twice. */
+    seenIds?: Set<string>;
   };
   const asked = new Map<string, Asked>();
   /**
@@ -732,6 +734,8 @@ export default function cafe(pi: ExtensionAPI) {
       return;
     }
     if (env.orderId !== entry.orderId) return;
+    if (entry.seenIds?.has(env.eventId)) return;
+    (entry.seenIds ??= new Set()).add(env.eventId);
     if (entry.onEvent) return entry.onEvent(env);
     const text = describeThreadEvent(env, addrOf);
     const closed = env.event.type === "order.closed";
@@ -1180,8 +1184,9 @@ export default function cafe(pi: ExtensionAPI) {
             for (const event of events) if (event.event.type === "order.reported") onThreadEvent(event);
           }).catch(() => {});
         }
+        // Round 97 (v13 D6): every Order still awaited — a plain or `wait: true` ask too, not only
+        // collect-all — is re-subscribed and caught up; `seenIds` drops what was already handled.
         for (const [threadId, entry] of asked) {
-          if (!entry.collected) continue;
           void c.resumeOrderResults(threadId, entry.orderId).then((events) => {
             for (const event of events) onThreadEvent(event);
           }).catch(() => {
