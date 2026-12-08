@@ -39,7 +39,7 @@ function mockConfig(d: Awaited<ReturnType<typeof startDaemon>>, stateDir: string
   const configPath = join(stateDir, "config.json");
   writeFileSync(configPath, JSON.stringify(config));
   const connectorKey = randomBytes(32).toString("hex");
-  d.daemon.store.putCallerPrincipal({
+  d.daemon.store.principals.put({
     kind: "connector",
     credentialDigest: createHash("sha256").update(connectorKey).digest("hex"),
     principalId: `connector:${config.name ?? "test"}`,

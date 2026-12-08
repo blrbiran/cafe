@@ -168,9 +168,9 @@ function registerConnectorPrincipal(home: string, name: string): void {
   const credentialDigest = createHash("sha256").update(key).digest("hex");
   const store = new Store(home);
   try {
-    const existing = store.getCallerPrincipal("connector", credentialDigest);
+    const existing = store.principals.get("connector", credentialDigest);
     if (existing && existing !== principalId) throw new Error(`connector principal mismatch for ${name}; remove and reinstall this connector`);
-    store.putCallerPrincipal({ kind: "connector", credentialDigest, principalId });
+    store.principals.put({ kind: "connector", credentialDigest, principalId });
   } finally {
     store.close();
   }
@@ -182,7 +182,7 @@ function revokeConnectorPrincipal(home: string, name: string): void {
   const credentialDigest = createHash("sha256").update(identity.key).digest("hex");
   const store = new Store(home);
   try {
-    store.removeCallerPrincipal("connector", credentialDigest);
+    store.principals.remove("connector", credentialDigest);
   } finally {
     store.close();
   }

@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { DEFAULT_CHANNEL, orderReplyView, threadParticipants, threadParticipantsFromEvents, type AgentRecord, type HostIdentity, type OrderAssignment, type OrderAssignmentReference, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { cacheStatements, envelopesOf, parseEnvelope, threadMeta, type SqliteDb } from "./store/core.ts";
+import { CallerPrincipals } from "./store/principals.ts";
 import { ReplicationPositions } from "./store/replication.ts";
 import { SearchIndex } from "./store/search.ts";
 import { AgentRecords } from "./store/agents.ts";
@@ -49,12 +50,6 @@ export interface MissingEventAuthority {
   id: string;
 }
 
-export interface CallerPrincipalRecord {
-  kind: "human" | "connector" | "operator";
-  credentialDigest: string;
-  principalId: string;
-}
-
 const PENDING_EVENTS_MAX = 5000;
 // Fail closed at capacity; evicting a receipt could let a replay inject accepted work twice.
 const RECIPIENT_ASSIGNMENTS_MAX = 5000;
@@ -82,6 +77,8 @@ export class Store {
   readonly threads: ThreadRows;
   /** Round 92 (#319 v9 C): where each Thread's events stand per origin Host (cursors, origins, lag). */
   readonly replication: ReplicationPositions;
+  /** Round 92 (#319 v9 C): which principal a caller credential (human / connector / operator) maps to. */
+  readonly principals: CallerPrincipals;
   /** Round 84: `sqlite` additionally commits every event into the `events` table and answers reads
    * from it for switched threads. `jsonl` (the default) is today's behavior, byte for byte. */
   /** Threads this Store has already checked against `events` (one key lookup per Thread per process). */
@@ -114,6 +111,7 @@ export class Store {
     this.agents = new AgentRecords(this.db);
     this.threads = new ThreadRows(this.db);
     this.replication = new ReplicationPositions(this.db);
+    this.principals = new CallerPrincipals(this.db);
     this.inbox = new RecipientInbox(this.db, {
       get: <T>(key: string) => this.getKv<T>(key),
       set: (key: string, value: unknown) => this.setKv(key, value),
@@ -646,20 +644,6 @@ export class Store {
     return this.tx(() => this.hosts.enroll(input));
   }
 
-  putCallerPrincipal(principal: CallerPrincipalRecord): string {
-    const existing = this.getCallerPrincipal(principal.kind, principal.credentialDigest);
-    if (existing) return existing;
-    this.db.prepare("INSERT INTO caller_principals(kind, credential_digest, principal_id) VALUES (?, ?, ?)")
-      .run(principal.kind, principal.credentialDigest, principal.principalId);
-    return principal.principalId;
-  }
-
-  getCallerPrincipal(kind: CallerPrincipalRecord["kind"], credentialDigest: string): string | undefined {
-    const row = this.db.prepare("SELECT principal_id FROM caller_principals WHERE kind = ? AND credential_digest = ?")
-      .get(kind, credentialDigest) as { principal_id: string } | undefined;
-    return row?.principal_id;
-  }
-
   putOwnerDeliveryData(kind: "assignment" | "variants", id: string, threadId: string, value: unknown): void {
     const json = JSON.stringify(value);
     const result = this.db.prepare("INSERT OR IGNORE INTO owner_delivery_data(kind, id, thread_id, value) VALUES (?, ?, ?, ?)")
@@ -777,12 +761,6 @@ export class Store {
     } catch {
       return [];
     }
-  }
-
-  removeCallerPrincipal(kind: CallerPrincipalRecord["kind"], credentialDigest: string): boolean {
-    const result = this.db.prepare("DELETE FROM caller_principals WHERE kind = ? AND credential_digest = ?")
-      .run(kind, credentialDigest);
-    return result.changes > 0;
   }
 
   threadFile(threadId: string, createdAt: number): string {

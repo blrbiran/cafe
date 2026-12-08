@@ -52,7 +52,7 @@ describe("connector caller credential lifecycle", () => {
     const digest = createHash("sha256").update(key).digest("hex");
     const store = new Store(home);
     try {
-      const principalId = store.getCallerPrincipal("connector", digest);
+      const principalId = store.principals.get("connector", digest);
       expect(principalId).toBeTruthy();
       expect((await import("node:fs")).statSync(keyPath).mode & 0o077).toBe(0);
 
@@ -66,11 +66,11 @@ describe("connector caller credential lifecycle", () => {
 
       installConnector(home, source, { force: true });
       expect(readFileSync(keyPath, "utf8")).toBe(key);
-      expect(store.getCallerPrincipal("connector", digest)).toBe(principalId);
+      expect(store.principals.get("connector", digest)).toBe(principalId);
 
       const removed = await removeConnector(home, "fixture");
       expect(removed.removed).toBe(true);
-      expect(store.getCallerPrincipal("connector", digest)).toBeUndefined();
+      expect(store.principals.get("connector", digest)).toBeUndefined();
       expect(existsSync(keyPath)).toBe(false);
     } finally {
       store.close();

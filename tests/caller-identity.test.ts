@@ -42,7 +42,7 @@ describe("HTTP caller identity and idempotency", () => {
     cleanups.push(d.stop);
     const credential = "e".repeat(64);
     const credentialDigest = createHash("sha256").update(credential).digest("hex");
-    d.daemon.store.putCallerPrincipal({ kind: "connector", credentialDigest, principalId: "connector:fixture" });
+    d.daemon.store.principals.put({ kind: "connector", credentialDigest, principalId: "connector:fixture" });
     const post = (kind: "human" | "connector", body = "same payload") => fetch(`http://${d.addr}/api/orders`, {
       method: "POST",
       headers: { "content-type": "application/json", [kind === "human" ? "x-cafe-order-owner" : "x-cafe-connector-key"]: credential },
@@ -60,9 +60,9 @@ describe("HTTP caller identity and idempotency", () => {
     expect(await create("human")).toEqual(human);
     expect(await create("connector")).toEqual(connector);
     expect((await post("connector", "changed payload")).status).toBe(409);
-    expect(d.daemon.store.removeCallerPrincipal("connector", credentialDigest)).toBe(true);
+    expect(d.daemon.store.principals.remove("connector", credentialDigest)).toBe(true);
     expect((await post("connector")).status).toBe(401);
-    d.daemon.store.putCallerPrincipal({ kind: "connector", credentialDigest, principalId: "connector:reprovisioned-fixture" });
+    d.daemon.store.principals.put({ kind: "connector", credentialDigest, principalId: "connector:reprovisioned-fixture" });
     const reprovisioned = await create("connector");
     expect(reprovisioned.orderId).not.toBe(connector.orderId);
     expect(await create("connector")).toEqual(reprovisioned);
@@ -121,8 +121,8 @@ describe("HTTP caller identity and idempotency", () => {
 
     expect((await post(credential)).status).toBe(401);
     const credentialDigest = createHash("sha256").update(credential).digest("hex");
-    d.daemon.store.putCallerPrincipal({ kind: "connector", credentialDigest, principalId: "connector:installed" });
-    expect(d.daemon.store.getCallerPrincipal("connector", credentialDigest)).toBe("connector:installed");
+    d.daemon.store.principals.put({ kind: "connector", credentialDigest, principalId: "connector:installed" });
+    expect(d.daemon.store.principals.get("connector", credentialDigest)).toBe("connector:installed");
     const accepted = await post(credential);
     const acceptedBody = await accepted.json();
     expect(accepted.status, JSON.stringify(acceptedBody)).toBe(200);

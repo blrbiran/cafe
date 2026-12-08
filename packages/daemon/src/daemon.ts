@@ -3839,13 +3839,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const parsed = OwnershipKey.safeParse(caller.credential);
       if (!parsed.success) return undefined;
       const digest = ownershipDigest(parsed.data);
-      const principalId = this.store.getCallerPrincipal("connector", digest);
+      const principalId = this.store.principals.get("connector", digest);
       return principalId ? { kind: "connector", principalId } : undefined;
     }
     const parsed = OwnershipKey.safeParse(caller?.credential ?? ownerKey);
     if (!parsed.success) return undefined;
     const digest = ownershipDigest(parsed.data);
-    const principalId = this.store.putCallerPrincipal({ kind: "human", credentialDigest: digest, principalId: `human:${ulid()}` });
+    const principalId = this.store.principals.put({ kind: "human", credentialDigest: digest, principalId: `human:${ulid()}` });
     return { kind: "human", principalId };
   }
 
@@ -4337,7 +4337,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         throw new RpcError("clarification_expired", "this clarification can no longer be delivered to the member that asked; ask the question again in the original conversation");
       }
     }
-    const actor = { kind: "human" as const, principalId: this.store.putCallerPrincipal({ kind: "human", credentialDigest: digest, principalId: ulid() }) };
+    const actor = { kind: "human" as const, principalId: this.store.principals.put({ kind: "human", credentialDigest: digest, principalId: ulid() }) };
     const order: Order = {
       orderId, threadId, kind: "order", from: parent.from, channel: meta.channel, origin: "human", body: text,
       ...(parentAssignmentId && recipientHostId ? { parentOwnerAttestation: {
@@ -5736,7 +5736,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // Anonymous protocol customers can cancel only from their original connection.
     } else if (auth.operatorKey !== undefined) {
       if (!auth.loopback || !this.verifyOperatorCredential(auth.operatorKey)) throw new RpcError("unauthorized", "cancellation requires the local operator credential on the Order's Host");
-      actor = { kind: "operator", principalId: this.store.putCallerPrincipal({ kind: "operator", credentialDigest: this.operatorKeyDigest, principalId: ulid() }) };
+      actor = { kind: "operator", principalId: this.store.principals.put({ kind: "operator", credentialDigest: this.operatorKeyDigest, principalId: ulid() }) };
     } else if (auth.connectorKey !== undefined) {
       const principal = this.resolveCallerPrincipal(undefined, undefined, { kind: "connector", credential: auth.connectorKey });
       if (!principal || this.store.getKv<string>(`connector-owner:${t.order.orderId}`) !== principal.principalId) {
@@ -5744,7 +5744,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       actor = { kind: "connector", principalId: principal.principalId };
     } else if (this.ownsCancellation(t.order, auth.ownerKey)) {
-      actor = { kind: "human", principalId: this.store.putCallerPrincipal({ kind: "human", credentialDigest: ownershipDigest(auth.ownerKey!), principalId: ulid() }) };
+      actor = { kind: "human", principalId: this.store.principals.put({ kind: "human", credentialDigest: ownershipDigest(auth.ownerKey!), principalId: ulid() }) };
     } else {
       throw new RpcError("not_order_owner", "only the requester or a local operator can cancel this Order");
     }
@@ -5887,7 +5887,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (t.state.targets.get(targetId) === "done") throw new RpcError("target_already_final", "the target already has a terminal result");
     if (p.final === false && t.state.targets.get(targetId) === "failed") throw new RpcError("target_already_final", "a failed target cannot receive an interim update");
     const attachments = p.attachments?.length ? this.artifacts.commit(p.attachments, threadId) : undefined;
-    const actor = { kind: "operator" as const, principalId: this.store.putCallerPrincipal({ kind: "operator", credentialDigest: this.operatorKeyDigest, principalId: ulid() }) };
+    const actor = { kind: "operator" as const, principalId: this.store.principals.put({ kind: "operator", credentialDigest: this.operatorKeyDigest, principalId: ulid() }) };
     this.emitEvent(t.order, {
       type: "order.overridden",
       targetAgentId: targetId,

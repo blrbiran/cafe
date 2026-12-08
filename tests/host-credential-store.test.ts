@@ -3,7 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { HostIdentity } from "@cafe/protocol";
-import { Store, type CallerPrincipalRecord } from "../packages/daemon/src/store.ts";
+import { Store } from "../packages/daemon/src/store.ts";
+import type { CallerPrincipalRecord } from "../packages/daemon/src/store/principals.ts";
 import type { InviteRedemptionRecord } from "../packages/daemon/src/store/hosts.ts";
 
 function home(): string {
@@ -66,10 +67,10 @@ describe("Store Host and caller identity persistence", () => {
   it("maps one credential digest to the same opaque actor principal after restart", () => {
     const path = home();
     const store = new Store(path);
-    expect(store.putCallerPrincipal(principal)).toBe("principal-1");
+    expect(store.principals.put(principal)).toBe("principal-1");
 
     const reloaded = new Store(path);
-    expect(reloaded.getCallerPrincipal("human", "owner-digest")).toBe("principal-1");
-    expect(reloaded.putCallerPrincipal({ ...principal, principalId: "principal-2" })).toBe("principal-1");
+    expect(reloaded.principals.get("human", "owner-digest")).toBe("principal-1");
+    expect(reloaded.principals.put({ ...principal, principalId: "principal-2" })).toBe("principal-1");
   });
 });
