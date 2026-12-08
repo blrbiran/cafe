@@ -49,7 +49,7 @@ export function applyFollowupEvent(state: FollowupProjectionState, env: ThreadEn
   return state;
 }
 
-export function projectFollowupEvent(store: Store, meta: ThreadMeta, env: ThreadEnvelope, seqBefore: number, seqAfter: number, addressOf?: (agentId: string) => string | undefined): ThreadMeta | undefined {
+export function projectFollowupEvent(store: Store, meta: ThreadMeta, env: ThreadEnvelope, seqBefore: number, seqAfter: number, addressOf?: (agentId: string) => string | undefined, onMetaWrite?: (bytes: number) => void): ThreadMeta | undefined {
   const progress = store.threads.getFollowupProgress<FollowupProjectionState>(meta.threadId);
   // Round 85: progress is a Thread sequence number, not a byte offset — the journal is an export now.
   if ((progress && progress.offset !== seqBefore) || (!progress && seqBefore !== 0)) return undefined;
@@ -60,7 +60,11 @@ export function projectFollowupEvent(store: Store, meta: ThreadMeta, env: Thread
   const projected = outcome ? { ...withoutStaleOutcome, followupOutcome: outcome } : withoutStaleOutcome;
   const nextProgress = { offset: seqAfter, complete: true, state };
   if (isDeepStrictEqual(meta.followupOutcome, outcome)) store.threads.saveFollowupProgress(meta.threadId, nextProgress);
-  else store.saveFollowupProjection(projected, nextProgress);
+  else {
+    // Not `onMetaWrite?.(save(...))`: an optional call skips evaluating its arguments, write included.
+    const bytes = store.saveFollowupProjection(projected, nextProgress);
+    onMetaWrite?.(bytes);
+  }
   return isDeepStrictEqual(meta.followupOutcome, outcome) ? undefined : projected;
 }
 

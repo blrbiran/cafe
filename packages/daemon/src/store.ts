@@ -86,6 +86,10 @@ export class Store {
   readonly pending: PendingEvents;
   /** Threads this Store has already checked against `events` (one key lookup per Thread per process). */
   private readonly imported = new Set<string>();
+  /** Per Thread, the file signature this Store last saw its `journal_export` row agree with. */
+  private readonly confirmedSignatures = new Map<string, string>();
+  /** Threads with an export already queued for the open transaction's COMMIT (v10 review I3). */
+  private readonly exportsQueued = new Set<string>();
   /** Export health, surfaced on `/api/health`. */
   private exportFailures = 0;
   /**
@@ -604,11 +608,15 @@ export class Store {
         return result;
       } catch (error) {
         this.committed.length = queued;
+        this.exportsQueued.clear();
         // SQLite may already have rolled the whole transaction back (SQLITE_FULL, IOERR): then
         // there is no savepoint left, and the original error is the one to report.
         if (this.db.isTransaction) {
           this.control(`ROLLBACK TO ${name}`);
+          this.pending.invalidate();
           this.control(`RELEASE ${name}`);
+        } else {
+          this.lostWholeTransaction(error as Error);
         }
         throw error;
       } finally {
@@ -623,11 +631,29 @@ export class Store {
       this.control("COMMIT");
     } catch (error) {
       this.committed.length = 0;
+      this.exportsQueued.clear();
+      this.pending.invalidate();
       if (this.db.isTransaction) this.control("ROLLBACK");
       throw error;
     }
     this.runAfterCommit();
     return result;
+  }
+
+  /**
+   * v10 review I1: SQLite rolled the whole transaction back underneath a savepoint (SQLITE_FULL,
+   * IOERR). Everything queued after-commit is gone with it. Inside a group, the in-memory state of
+   * every event of the group has already moved and its frames are held, so this is the same failure
+   * as a failed group COMMIT: fail-stop. Leaving `grouped` set would let the next `group()` open a
+   * fresh transaction that the queued `commitGroup` then commits, releasing frames for lost events.
+   */
+  private lostWholeTransaction(error: Error): void {
+    this.committed.length = 0;
+    this.exportsQueued.clear();
+    this.pending.invalidate();
+    if (!this.grouped) return;
+    this.grouped = false;
+    this.onGroupFailed?.(error);
   }
 
   /**
@@ -685,6 +711,8 @@ export class Store {
       this.control("COMMIT");
     } catch (error) {
       this.committed.length = 0;
+      this.exportsQueued.clear();
+      this.pending.invalidate();
       try {
         if (this.db.isTransaction) this.control("ROLLBACK");
       } catch { /* the original error is the one that matters */ }
@@ -940,7 +968,7 @@ export class Store {
    * from `export_seq`. Round 93 (§3.2): the export is an after-commit action, so an append inside a
    * caller's larger transaction reaches the file only after that transaction commits.
    */
-  appendEvent(file: string, env: ThreadEnvelope, originHost?: string): void {
+  appendEvent(file: string, env: ThreadEnvelope, originHost?: string): number | undefined {
     const threadId = this.requireThreadId(file);
     this.ensureImported(file, threadId);
     const assignments = assignmentsOf(env);
@@ -948,6 +976,7 @@ export class Store {
     // A relayed event keeps the pair it was given; only an event we originate gets a new one.
     const reuseSeq = env.originSeq;
     let duplicate = false;
+    let appendedSeq: number | undefined;
     this.transaction(() => {
       for (const assignment of assignments) {
         const row = this.db.prepare("SELECT order_id, thread_id, body_hash, ambiguous FROM order_assignments WHERE assignment_id = ?")
@@ -965,6 +994,7 @@ export class Store {
         duplicate = true;
       } else {
         const seq = this.lastSeq(threadId) + 1;
+        appendedSeq = seq;
         // Round 86: a relayed event arrives with its pair and keeps it; one we originate gets the
         // next position under the emitting Host. Either way the envelope is stamped, so the fan-out
         // and the exported JSONL carry the position a replica will apply it at.
@@ -992,38 +1022,45 @@ export class Store {
         // truthful watermark after the append lands (or leaves it unclaimed if it fails).
         this.db.prepare("INSERT INTO journal_export(thread_id, file, export_seq, updated_at) VALUES (?, ?, 0, ?) ON CONFLICT(thread_id) DO UPDATE SET file = excluded.file, updated_at = excluded.updated_at")
           .run(threadId, file, Date.now());
-        // Round 91 (#319 v8 A8): this append is one more seq the file does not hold yet. The export
-        // below (or a later one) takes it back off.
-        // Review I2: an in-memory counter must not move for a row a ROLLBACK takes back.
-        // Round 93 group commit: several appends of one Thread can share a COMMIT and one export
-        // writes all of them, so the counter is re-derived for the Thread, never moved by a delta.
-        this.afterCommit(() => this.syncExportLag(threadId));
+        // Round 91 (#319 v8 A8): this append is one more seq the file does not hold yet; the export
+        // queued below re-derives the Thread's backlog after the COMMIT (Review I2: never for a row a
+        // ROLLBACK takes back), whether it writes the file or fails.
       }
     });
-    if (!duplicate) {
-      this.afterCommit(() => this.exportEvents(threadId, file));
-      this.afterCommit(() => this.scheduleSearchCatchUp());
+    if (!duplicate && !this.exportsQueued.has(threadId)) {
+      // v10 review I3: one export per Thread per commit, however many of its appends share it (a
+      // group can hold several). A rollback that drops queued actions clears the set, so a later
+      // append queues again; an extra queued export is harmless (it is idempotent).
+      this.exportsQueued.add(threadId);
+      this.afterCommit(() => {
+        this.exportsQueued.delete(threadId);
+        this.exportEvents(threadId, file);
+        this.scheduleSearchCatchUp();
+      });
     }
+    return appendedSeq;
   }
 
   /** Export every committed row the file does not hold yet. Idempotent; failures are counted. */
   private exportEvents(threadId: string, file: string): number {
     try {
-      const last = this.lastSeq(threadId);
       // `export_seq` is the last seq known to be in the file. A missing row means this Thread has
-      // never been exported or imported, so nothing can be assumed present.
-      if (last === 0) return 0;
+      // never been exported or imported, so nothing can be assumed present. Round 94 (v10 A1): the
+      // rows past it are read in one statement, so their last seq is the Thread's last seq at this
+      // moment — no separate `MAX(seq)` per export (it was 2 of the 5 per recorded event).
       const exported = this.exportedSeq(threadId);
-      if (exported >= last) return 0;
       const pending = this.db.prepare("SELECT seq, json FROM events WHERE thread_id = ? AND seq > ? ORDER BY seq").all(threadId, exported) as { seq: number; json: string }[];
-      if (!pending.length) return 0;
+      if (!pending.length) {
+        this.syncExportLag(threadId, 0);
+        return 0;
+      }
       // Round 92: one cached append handle (see journal-append.ts); a file that is not the size we
       // left it at gets its torn last line terminated first, as before.
       const { bytes, stats } = this.appendFds.append(file, pending.map((p) => `${p.json}\n`).join(""));
       const maxSeq = pending[pending.length - 1]!.seq;
       // Round 91 (#319 v8 A8): move the lag counter with the watermark. Every row just written is
       // now in the file, so the backlog for this Thread drops by as many seqs as the watermark rose.
-      this.syncExportLag(threadId, last - maxSeq);
+      this.syncExportLag(threadId, 0);
       // The bytes just written are ours, so the import cursor moves with them; otherwise every read
       // would re-import what the export itself appended.
       //
@@ -1043,6 +1080,9 @@ export class Store {
     } catch (error) {
       this.exportFailures++;
       this.logMessage?.(`journal export: ${(error as Error).message}`);
+      try {
+        this.syncExportLag(threadId);
+      } catch { /* the export error is the one to report */ }
       return 0;
     }
   }
@@ -1154,11 +1194,18 @@ export class Store {
       this.imported.add(threadId);
       return;
     }
+    // Round 94 (v10 A1): the file is unchanged since this Store last saw its row agree with it, so
+    // the row still agrees: only an import (ours, or another Store's after the file changed) rewrites
+    // `imported_signature`, and an import leaves it equal to the file. Skips one SELECT per access.
+    if (this.confirmedSignatures.get(threadId) === signature) return;
     // Round 93 (§3.3): a pending watermark describes bytes this process wrote, so it is read through.
     const pending = this.pendingWatermarks.get(threadId)?.signature;
     const row = pending !== undefined ? { imported_signature: pending } : this.db.prepare("SELECT imported_signature FROM journal_export WHERE thread_id = ?").get(threadId) as { imported_signature: string } | undefined;
-    if (row && row.imported_signature === signature && this.imported.has(threadId)) return;
-    if (row && row.imported_signature === signature) { this.imported.add(threadId); return; }
+    if (row && row.imported_signature === signature) {
+      this.imported.add(threadId);
+      this.confirmedSignatures.set(threadId, signature);
+      return;
+    }
     try {
       // The import reads and rewrites the row's other columns, which must be current first.
       this.flushWatermarks();
@@ -1802,11 +1849,15 @@ export class Store {
     return { completed: true, scanned };
   }
 
-  /** Commit the derived Thread fields and matching byte cursor as one SQLite transaction. */
-  saveFollowupProjection(meta: ThreadMeta, progress: FollowupProgress): void {
-    this.transaction(() => {
-      this.threads.write(meta);
+  /**
+   * Commit the derived Thread fields and matching byte cursor as one SQLite transaction. Returns the
+   * bytes of the meta row written (for the daemon's write counters).
+   */
+  saveFollowupProjection(meta: ThreadMeta, progress: FollowupProgress): number {
+    return this.transaction(() => {
+      const bytes = this.threads.write(meta);
       this.threads.saveFollowupProgress(meta.threadId, progress);
+      return bytes;
     });
   }
 
@@ -1887,6 +1938,7 @@ export class Store {
         delEventTotals.run(m.threadId);
         delOriginSeqMax.run(m.threadId);
         this.imported.delete(m.threadId);
+        this.confirmedSignatures.delete(m.threadId);
         // Never touch files outside this home's sessions/ directory, whatever the metadata says.
         const sessions = resolve(this.home, "sessions") + sep;
         if (resolve(m.file).startsWith(sessions)) doomed.push(m.file);

@@ -1,3 +1,4 @@
+import { batchedFrames } from "./net/batched-socket.ts";
 import { broadcastDecision, channelFailure, escalationDecision, frontDoorDecision } from "./orders/routing.ts";
 import { EventEmitter } from "node:events";
 import { Agent as HttpsAgent } from "node:https";
@@ -1363,7 +1364,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Attach a freshly accepted socket. `local` = loopback (no token required for UI and Agents). */
   accept(ws: WebSocket, local: boolean, secure = false, certificate?: X509Certificate): void {
-    const peer = new Peer(ws);
+    const peer = new Peer(batchedFrames(ws));
     peer.gate = this.outboundGate;
     ws.on("message", (data) => void peer.receive(data.toString()));
     ws.on("close", () => {
@@ -1929,10 +1930,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return !this.isRoot && this.rosterCas.publishPending(rosterDir);
   }
 
-  /** The live team view used by /api/teams and the Web. */
-  teams() {
-    const rosters = this.liveRosters();
+  /**
+   * The live team view used by /api/teams and the Web. `only` narrows the rosters before anything is built (v10 A4: an Agent registration
+   * needs one team, and used to pay a pass over every cached Thread and every roster for it).
+   */
+  teams(only?: (roster: { host: string; team: string; channel: string }) => boolean) {
+    const rosters = only ? this.liveRosters().filter(only) : this.liveRosters();
     if (!rosters.length) return [];
+    const channels = new Set(rosters.map((t) => t.channel));
     const outcomes = this.store.threads.channelOutcomes();
     // One pass over the registry and one over the Thread metas, not one of each per roster (G2).
     const all = this.registry.all();
@@ -1941,6 +1946,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const threadsByChannel = new Map<string, ThreadMeta[]>();
     for (const m of this.metas.values()) {
       const channel = m.channel ?? DEFAULT_CHANNEL;
+      if (!channels.has(channel)) continue;
       const list = threadsByChannel.get(channel);
       if (list) list.push(m);
       else threadsByChannel.set(channel, [m]);
@@ -1976,7 +1982,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           revision: t.revision,
           openThreads: threads.filter((m) => m.status === "routing" || m.status === "delivering" || m.status === "working").length,
           ...(outcome ? { failedThreads: outcome.failed, doneThreads: outcome.done + outcome.cancelled } : {}),
-          ...(threads.length ? { lastActivityAt: Math.max(...threads.map((m) => m.lastActivityAt ?? m.createdAt)) } : {}),
+          ...(threads.length ? { lastActivityAt: threads.reduce((max, m) => Math.max(max, m.lastActivityAt ?? m.createdAt), 0) } : {}),
           // Whether this roster reaches the Root; `partial` is about Thread metrics only (v4-12 D8).
           rosterShared: this.isRoot || this.rootSupports("teams"),
         };
@@ -2778,7 +2784,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** The playbook + roster a registering member receives (v4-13). */
   private teamContextFor(rec: AgentRecord): TeamContext | undefined {
     if (!rec.team || !rec.teamChannel) return undefined;
-    const team = this.teams().find((t) => t.host === rec.host && t.team === rec.team && t.channel === rec.teamChannel);
+    const team = this.teams((t) => t.host === rec.host && t.team === rec.team && t.channel === rec.teamChannel)[0];
     if (!team) return undefined;
     const orch = team.roster.find((m) => isOrchestratorDuty(m.duty));
     const self = team.roster.find((m) => m.name === (rec.member ?? rec.name));
@@ -4606,7 +4612,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       let certificate: X509Certificate | undefined;
       const ws = new WebSocket(`${url}/ws`, this.linkOptions(host, (cert) => { certificate = cert; }));
       this.watchLink(ws);
-      const peer = new Peer(ws);
+      const peer = new Peer(batchedFrames(ws));
       peer.gate = this.outboundGate;
       peer.meta.kind = "peer";
       peer.meta.host = host;
@@ -5328,6 +5334,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** #154: `recover()`'s return value, kept so /api/health can show it without re-running recovery. */
   recoveredOpenOrders = 0;
   private stats = { events: 0, metaWrites: 0, metaBytes: 0, snapshotMs: 0, };
+  /** Cache size below which `evictCaches` does not retry after a pass that could not shrink it. */
+  private metaEvictFloor = 0;
   private loopLagMs = 0;
   /** Live SSE/WebSocket clients, maintained by the server (#70). */
   readonly streamCounts = { sse: 0, ws: 0 };
@@ -5402,10 +5410,21 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * (an immutable Host id, set by whoever emitted the event) or `host` on plaintext (the emitter's
    * display name, for both local and relayed rows). `Store` derives it; passing `this.hostId` here
    * would relabel a relayed event as ours and collide with the sender's own numbering.
+   *
+   * Returns the seq the append was given, or undefined for a same-payload replay of a known event.
    */
-  private appendEvent(file: string, env: ThreadEnvelope): void {
-    this.store.appendEvent(file, env);
+  private appendEvent(file: string, env: ThreadEnvelope): number | undefined {
+    const seq = this.store.appendEvent(file, env);
     this.stats.events++;
+    return seq;
+  }
+
+  /** The Thread's seq range an append covered: a replay covers nothing, so both ends are the last seq. */
+  private appendRange(file: string, env: ThreadEnvelope): { seqBefore: number; seqAfter: number } {
+    const seq = this.appendEvent(file, env);
+    if (seq !== undefined) return { seqBefore: seq - 1, seqAfter: seq };
+    const last = this.store.lastSeq(env.threadId);
+    return { seqBefore: last, seqAfter: last };
   }
 
   /** Outbound I/O held while a group commit is open (#319 group commit); released in order after it. */
@@ -5550,7 +5569,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // steady state on a busy home — making each heartbeat pay M log M. Hysteresis (evict at 1.25×
     // down to 0.5×) makes the expensive pass rare and amortised.
     const high = Math.floor(metaMax * 1.25);
-    if (metaMax > 0 && this.metas.size > high) {
+    // v10 A4: when a pass could not bring the cache under the bound (every cached Thread open, or
+    // waiting for a flush), the next pass waits until the cache grows another quarter; without this
+    // every event re-filtered the whole cache. Shrinking back under the bound resets it.
+    if (this.metas.size <= high) this.metaEvictFloor = 0;
+    if (metaMax > 0 && this.metas.size > Math.max(high, this.metaEvictFloor)) {
       const victims = [...this.metas.values()]
         .filter((m) => m.status === "done" || m.status === "failed" || m.status === "cancelled")
         .sort((a, b) => (a.lastActivityAt ?? 0) - (b.lastActivityAt ?? 0))
@@ -5559,6 +5582,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         if (this.metaFlush.has(m.threadId)) continue;
         this.metas.delete(m.threadId);
       }
+      if (this.metas.size > high) this.metaEvictFloor = Math.floor(this.metas.size * 1.25);
     }
     const ordersMax = KNOWN_ORDERS_MAX();
     if (ordersMax > 0 && this.knownOrders.size > ordersMax) {
@@ -5821,9 +5845,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const file = prior?.file ?? this.store.threadFile(env.threadId, event.order.createdAt);
       // Round 85: the cursor is the Thread's seq, not a byte offset. The journal is an export now, so
       // its length is not a stable position; the event sequence is.
-      const seqBefore = this.store.lastSeq(env.threadId);
-      this.appendEvent(file, env);
-      replacementAppend = { seqBefore, seqAfter: this.store.lastSeq(env.threadId) };
+      replacementAppend = this.appendRange(file, env);
       const previous = this.tracking.get(event.previousOrderId);
       if (previous) this.finishTracking(previous, "cancelled");
     }
@@ -5853,15 +5875,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (!meta) return;
       // Heartbeats renew leases and remain visible live. Recovery only needs durable acks.
       if (disposition === "persist") {
-        const seqBefore = replacementAppend?.seqBefore ?? this.store.lastSeq(env.threadId);
-        if (!replacementAppend) this.appendEvent(meta.file, env);
+        // A replacement's `finishTracking` above may have appended nested events to this Thread after
+        // it, so its range ends at the Thread's last seq now; an ordinary append ends at its own seq.
+        const range = replacementAppend
+          ? { seqBefore: replacementAppend.seqBefore, seqAfter: this.store.lastSeq(env.threadId) }
+          : this.appendRange(meta.file, env);
         appended = true;
         try {
-          const projected = this.store.transaction(() => projectFollowupEvent(this.store, meta!, env, seqBefore, this.store.lastSeq(env.threadId), (agentId) => this.registry.get(agentId)?.address));
+          const projected = this.store.transaction(() => projectFollowupEvent(this.store, meta!, env, range.seqBefore, range.seqAfter, (agentId) => this.registry.get(agentId)?.address, (bytes) => { this.stats.metaBytes += bytes; }));
           if (projected) {
             meta = projected;
             this.metas.set(meta.threadId, meta);
-            this.stats.metaBytes += Buffer.byteLength(JSON.stringify(meta));
             this.stats.metaWrites++;
             projectionPersisted = true;
           }
@@ -5918,14 +5942,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private publishRecordedEvent(env: ThreadEnvelope, meta: ThreadMeta | undefined, opts: { skipTrack?: boolean; from?: Peer }): void {
     // Fan out first: tracking may synchronously emit follow-up events (e.g. order.closed).
     const parent = meta && this.linkedParent(meta);
-    const subscribers = new Set(this.subscribers.get(env.threadId));
-    if (parent?.from.host === this.host) {
-      for (const s of this.subscribers.get(parent.threadId) ?? []) subscribers.add(s);
-    }
+    const own = this.subscribers.get(env.threadId);
+    const parentSubs = parent?.from.host === this.host ? this.subscribers.get(parent.threadId) : undefined;
     // #319 v9: encode the envelope once for every receiver below (subscribers, children, uplink,
     // direct links and SSE streams via `envelopeJson`); it used to be encoded once per receiver.
     const wire = publishedJson(env);
-    for (const s of subscribers) if (s !== opts.from) s.notify(Methods.threadEvent, env, wire);
+    if (own?.size || parentSubs?.size) {
+      // A snapshot: a notify may (un)subscribe synchronously. v10 A4: none is built with no subscriber.
+      const subscribers = new Set(own);
+      for (const s of parentSubs ?? []) subscribers.add(s);
+      for (const s of subscribers) if (s !== opts.from) s.notify(Methods.threadEvent, env, wire);
+    }
     // #244: a live push carries the same derived clarification state as a list view, or the card
     // would flicker back to "in progress" until the next snapshot. #319: derive once per publication
     // — the derivation reads the journal, and every connected tab used to pay that read again.
@@ -6828,7 +6855,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.uplinkSocket = ws;
     // A half-open uplink never fires `close`; the pong watcher is what notices (#99).
     this.watchLink(ws, () => (this.rootLastSeenAt = Date.now()));
-    const peer = new Peer(ws);
+    const peer = new Peer(batchedFrames(ws));
     peer.gate = this.outboundGate;
     ws.on("open", async () => {
       try {
@@ -7236,9 +7263,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (this.isRoot) {
       const verified = list.map((d) => (d.host === this.host ? d : { ...d, url: this.verifiedAddress(d.host) ?? "" }));
       const rootAddresses = this.rootAddressesForPeers();
+      // v10 A4: encoded once for every child (as `broadcastDelta` does), not once per child.
+      const verifiedJson = JSON.stringify(verified);
+      const movedParams = { addresses: rootAddresses };
+      const movedJson = JSON.stringify(movedParams);
       for (const child of this.children.values()) {
-        child.notify(Methods.daemonsChanged, verified);
-        child.notify(Methods.rootMoved, { addresses: rootAddresses });
+        child.notify(Methods.daemonsChanged, verified, verifiedJson);
+        child.notify(Methods.rootMoved, movedParams, movedJson);
       }
     }
   }
