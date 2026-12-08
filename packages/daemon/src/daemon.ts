@@ -6596,7 +6596,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     });
     this.log(`daemon ${host} connected (${p.url})`);
     const publish = () => {
-      if (this.children.get(host) !== peer) return;
+      if (this.stopped || this.children.get(host) !== peer) return;
       this.emitDaemons();
       peer.notify(Methods.registrySnapshot, { version: this.registry.version, records: this.registry.all().filter((r) => publishableTo(r, peer.meta.features as string[] | undefined)) });
       for (const team of this.rosterBook.values()) if ((peer.meta.features as string[] | undefined)?.includes("teams")) peer.notify(Methods.teamUpsert, { team });

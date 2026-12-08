@@ -39,6 +39,8 @@ export class DaemonState {
    */
   private epoch = 0;
   writing = false;
+  /** Set by `Store.close()`: a late callback during shutdown gets the last value read, never the closed handle. */
+  closed = false;
   private readonly cache = new Map<string, { epoch: number; version: number; value: unknown }>();
 
   constructor(db: SqliteDb) {
@@ -53,6 +55,11 @@ export class DaemonState {
   /** `read()`'s result, reused until any state write (here or on another connection). */
   cached<T>(key: string, read: () => T): T {
     if (this.writing) return read();
+    if (this.closed) {
+      const last = this.cache.get(key);
+      if (last) return last.value as T;
+      throw new Error("the store is closed");
+    }
     const version = (this.db.prepare("PRAGMA data_version").get() as { data_version: number }).data_version;
     const hit = this.cache.get(key);
     if (hit && hit.epoch === this.epoch && hit.version === version) return hit.value as T;

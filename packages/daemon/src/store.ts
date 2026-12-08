@@ -1874,6 +1874,7 @@ export class Store {
   // ---------------------------------------------------------------------------
   close(): void {
     if (this.closed) return;
+    this.state.closed = true;
     // A group still open at close (a write in the same callback as the stop) commits first.
     this.commitGroup();
     // Review I4: no final catch-up (the next open or read does it); no timer may fire on a closed DB.
