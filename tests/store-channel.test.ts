@@ -19,7 +19,7 @@ describe("channel filtering in the store and HTTP API (v4-11)", () => {
 
     const a = await c.ask({ body: "default needle", to: "def" });
     const b = await c.ask({ body: "team needle", to: "teamie", channel: "team" });
-    await waitFor(() => d.daemon.store.getThread(a.threadId) !== undefined && d.daemon.store.getThread(b.threadId) !== undefined, 5000);
+    await waitFor(() => d.daemon.store.threads.get(a.threadId) !== undefined && d.daemon.store.threads.get(b.threadId) !== undefined, 5000);
 
     const teamSnap = (await (await fetch(`http://${d.addr}/api/snapshot?channel=team`)).json()) as { threads: { threadId: string; channel?: string }[] };
     expect(teamSnap.threads.map((t) => t.threadId)).toContain(b.threadId);
@@ -44,8 +44,8 @@ describe("channel filtering in the store and HTTP API (v4-11)", () => {
     const c = await customer(d.addr);
     cleanup.push(() => c.close());
     const a = await c.ask({ body: "plain", to: "def" });
-    await waitFor(() => d.daemon.store.getThread(a.threadId) !== undefined, 5000);
-    const defaults = d.daemon.store.listThreadsIn("default");
+    await waitFor(() => d.daemon.store.threads.get(a.threadId) !== undefined, 5000);
+    const defaults = d.daemon.store.threads.listIn("default");
     expect(defaults.map((m) => m.threadId)).toContain(a.threadId);
   });
 });

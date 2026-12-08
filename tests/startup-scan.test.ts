@@ -55,9 +55,9 @@ describe("startup passes stay index-bounded (#319 v9 P1)", () => {
         cursor = { createdAt: rows.at(-1)!.createdAt, threadId: rows.at(-1)!.threadId };
       }
     };
-    const open = walk((n, a) => store.openThreadsPage(n, a));
-    const terminal = walk((n, a) => store.terminalThreadsPage(n, a));
-    const reported = walk((n, a) => store.reportedWithoutFinalReportPage(n, a));
+    const open = walk((n, a) => store.threads.openPage(n, a));
+    const terminal = walk((n, a) => store.threads.terminalPage(n, a));
+    const reported = walk((n, a) => store.threads.reportedWithoutFinalReportPage(n, a));
     restore();
 
     // The keyset pages return exactly the rows the old status-list filter selected, in order.

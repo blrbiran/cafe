@@ -136,7 +136,7 @@ describe("prune", () => {
     const real = await post({ olderThanDays: 30, dryRun: false });
     expect(real).toMatchObject({ dryRun: false, threads: 1, agentEvents: 1 });
     expect(existsSync(meta.file)).toBe(false);
-    expect(root.daemon.store.getThread(a.threadId)).toBeUndefined();
+    expect(root.daemon.store.threads.get(a.threadId)).toBeUndefined();
 
     const again = await post({ olderThanDays: 30, dryRun: false });
     expect(again).toMatchObject({ threads: 0, agentEvents: 0 });

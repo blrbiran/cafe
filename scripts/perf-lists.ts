@@ -75,7 +75,7 @@ for (const size of sizes) {
         kind: "order", targets: ["a"], summary: `Fixture question ${i}`, summaryTurn: 1,
       } satisfies ThreadMeta);
     }
-    assert.equal(d.store.countThreads(), size);
+    assert.equal(d.store.threads.count(), size);
     // Diagnostic: count prepare() calls, not SQLite VM work or executions of cached statements.
     const db = d.store["db"];
     const prepare = db.prepare.bind(db);

@@ -303,7 +303,7 @@ export function capture(): Record<string, RecoveryAnswer> {
     out[s.name] = {
       tracking,
       appended: appended[s.name] ?? [],
-      metaStatus: daemon.store.getThread(s.meta.threadId)?.status,
+      metaStatus: daemon.store.threads.get(s.meta.threadId)?.status,
     };
   }
   daemon.stop();

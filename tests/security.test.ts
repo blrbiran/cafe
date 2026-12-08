@@ -63,7 +63,7 @@ describe("browser-facing auth (#65)", () => {
       body: JSON.stringify({ body: "csrf probe" }),
     });
     expect(res.status).toBe(403);
-    expect(d.daemon.store.listThreads(10)).toHaveLength(0);
+    expect(d.daemon.store.threads.list(10)).toHaveLength(0);
   });
 
   it("rejects a DNS-rebinding Host header on a loopback read", async () => {
@@ -116,7 +116,7 @@ describe("browser-facing auth (#65)", () => {
     });
     expect(res.status).toBe(403);
     expect(JSON.parse(res.body).error).toBe("forbidden_origin");
-    expect(d.daemon.store.listThreads(10)).toHaveLength(0);
+    expect(d.daemon.store.threads.list(10)).toHaveLength(0);
   });
 
   it("rejects a write from a different scheme on the same host and port", async () => {

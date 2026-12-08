@@ -35,7 +35,7 @@ async function rootWithChildCopy(rootHome?: string) {
   cleanup.push(() => c.close());
   const ask = async (body: string) => {
     const res = await c.ask({ body, to: "slow" });
-    await waitFor(() => root.daemon.store.getThread(res.threadId)?.status === "working");
+    await waitFor(() => root.daemon.store.threads.get(res.threadId)?.status === "working");
     return res;
   };
   /** The owner goes away: the child stops (its Barista with it). */
@@ -100,7 +100,7 @@ describe("copies of another Host's open Order (v4-20)", () => {
     // Delete it; the mark goes with it.
     r = await http(root.addr, `/api/threads/${res.threadId}`, { method: "DELETE" });
     expect(r.status).toBe(200);
-    expect(root.daemon.store.getThread(res.threadId)).toBeUndefined();
+    expect(root.daemon.store.threads.get(res.threadId)).toBeUndefined();
     expect(root.daemon.store.getKv<Record<string, unknown>>("abandonedMirrors")?.[res.threadId]).toBeUndefined();
   });
 
@@ -175,7 +175,7 @@ describe("copies of another Host's open Order (v4-20)", () => {
       targets: [], status: "working", summary: "x", summaryTurn: 1, createdAt: Date.now(), lastActivityAt: Date.now(),
       file: "/nonexistent/T1.jsonl", turns: 2, replies: [], declines: [],
     } as never);
-    const meta = d.daemon.store.getThread("T1")!;
+    const meta = d.daemon.store.threads.get("T1")!;
     expect(d.daemon.mirrorOf(meta)).toBeUndefined();
     await new Promise((r) => setTimeout(r, 50));
     const forced = { ...meta };

@@ -379,7 +379,7 @@ describe("restart & reconnect", () => {
     const closes = view.events.filter(({ event }) => event.type === "order.closed");
     expect(closes).toMatchObject([{ threadId: cancelled.threadId, orderId: cancelled.orderId, event: { status: "cancelled" } }]);
     if (boundary === "order.closed") expect(closes[0]).toEqual(recorded);
-    expect(restored.daemon.store.getThread(cancelled.threadId)?.closedAt).toBe(closes[0]!.at);
+    expect(restored.daemon.store.threads.get(cancelled.threadId)?.closedAt).toBe(closes[0]!.at);
 
     const resumed = new CafeClient({ daemon: restored.addr, resumeStore: resume });
     cleanup.push(() => resumed.close());

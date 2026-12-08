@@ -114,7 +114,7 @@ describe("doctor() write side effects are deliberate and ordered (#319 v6 P1.4)"
       "t-other": { orderId: "o-other", owner: "elsewhere", markedAt: now, by: "local" },
     });
     // Reading the closed copy is the lazy-cleanup path: its own mark goes, the other one stays.
-    expect(d.daemon.mirrorOf(store.getThread("t-set-aside")!)).toBeUndefined();
+    expect(d.daemon.mirrorOf(store.threads.get("t-set-aside")!)).toBeUndefined();
     const kept = store.getKv<Record<string, { orderId: string }>>("abandonedMirrors") ?? {};
     expect(kept["t-set-aside"]).toBeUndefined();
     expect(kept["t-other"]?.orderId).toBe("o-other");

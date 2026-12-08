@@ -77,7 +77,7 @@ describe("derived event totals stay exact (#319 v7 A2/A3)", () => {
       from: { id: "cli:1", address: "cli@h1", host: "h1" }, targets: [], status: "done" as never,
       summary: "q", summaryTurn: 1, createdAt: 1, file, turns: 1, replies: [], declines: [],
     });
-    store.deleteThreads(store.listThreads(10));
+    store.deleteThreads(store.threads.list(10));
     expectParity(store);
     expect(store.originsOf("t1")).toEqual([]);
   });

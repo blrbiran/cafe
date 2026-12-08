@@ -154,9 +154,9 @@ describe("Store", () => {
     });
     for (const item of [meta("b", 10), meta("a", 10), meta("d", 20), meta("c", 20)]) store.putThread(item);
 
-    const first = store.openThreadsPage(2);
-    const second = store.openThreadsPage(2, { createdAt: first[1]!.createdAt, threadId: first[1]!.threadId });
-    const end = store.openThreadsPage(2, { createdAt: second[1]!.createdAt, threadId: second[1]!.threadId });
+    const first = store.threads.openPage(2);
+    const second = store.threads.openPage(2, { createdAt: first[1]!.createdAt, threadId: first[1]!.threadId });
+    const end = store.threads.openPage(2, { createdAt: second[1]!.createdAt, threadId: second[1]!.threadId });
 
     expect(first.map((item) => item.threadId)).toEqual(["a", "b"]);
     expect(second.map((item) => item.threadId)).toEqual(["c", "d"]);
@@ -173,7 +173,7 @@ describe("Store", () => {
     });
     const alreadyBackfilled = { ...meta("e", 30, "done"), finalReplyAt: 5 };
     for (const item of [meta("b", 10, "done"), meta("a", 10, "failed"), meta("d", 20, "cancelled"), meta("c", 20, "working"), alreadyBackfilled]) store.putThread(item);
-    const page = (store as unknown as { terminalThreadsPage?: (limit: number, after?: { createdAt: number; threadId: string }) => ThreadMeta[] }).terminalThreadsPage?.bind(store);
+    const page = (limit: number, after?: { createdAt: number; threadId: string }) => store.threads.terminalPage(limit, after);
 
     const first = page?.(2);
     expect(first?.map((item) => item.threadId)).toEqual(["a", "b"]);
@@ -203,7 +203,7 @@ describe("Store", () => {
     });
     for (const meta of [child("old-turn", "old-order", 1), child("current-a", "current-order", 2), child("current-b", "current-order", 3)]) store.putThread(meta);
 
-    expect(store.listThreadsByParentOrder("parent", "current-order").map((meta) => meta.threadId)).toEqual(["current-b", "current-a"]);
+    expect(store.threads.listByParentOrder("parent", "current-order").map((meta) => meta.threadId)).toEqual(["current-b", "current-a"]);
   });
 
   it("returns only unfinished threads for recovery", () => {
@@ -227,7 +227,7 @@ describe("Store", () => {
     store.putThread(meta("routing", "routing"));
     store.putThread(meta("done", "done"));
     store.putThread(meta("failed", "failed"));
-    expect(store.openThreads().map((m) => m.threadId).sort()).toEqual(["open", "routing"]);
+    expect(store.threads.listOpen().map((m) => m.threadId).sort()).toEqual(["open", "routing"]);
   });
 });
 
@@ -248,7 +248,7 @@ describe("deleteThreads cascades derived rows (#166)", () => {
     store.deleteThreads([meta("T")]);
     expect(store.countIndexed()).toBe(0);
     expect(store.agents.getSession("codex", "/w", "T")).toBeUndefined();
-    expect(store.getThread("T")).toBeUndefined();
+    expect(store.threads.get("T")).toBeUndefined();
   });
 });
 
@@ -300,10 +300,10 @@ describe("deleteThreads removes files only after the commit (#319 v7 B4)", () =>
         return typeof value === "function" ? value.bind(target) : value;
       },
     });
-    expect(() => { calls++; store.deleteThreads([store.getThread("T4")!]); }).toThrow(/forced commit failure/);
+    expect(() => { calls++; store.deleteThreads([store.threads.get("T4")!]); }).toThrow(/forced commit failure/);
     (store as unknown as { db: unknown }).db = realRun;
     // Rolled back: the Thread row and its file both still exist.
-    expect(store.getThread("T4")).toBeDefined();
+    expect(store.threads.get("T4")).toBeDefined();
     expect(existsSync(file)).toBe(true);
     expect(calls).toBe(1);
   });

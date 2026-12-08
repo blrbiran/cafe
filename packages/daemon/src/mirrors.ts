@@ -154,7 +154,7 @@ export class Mirrors {
     const out: Array<{ meta: ThreadMeta; owner: string; mirror: ThreadMeta["mirror"] }> = [];
     let cursor: { createdAt: number; threadId: string } | undefined;
     while (true) {
-      const page = this.deps.store.openThreadsPage(1000, cursor);
+      const page = this.deps.store.threads.openPage(1000, cursor);
       if (!page.length) break;
       for (const stored of page) {
         const meta = liveMeta(stored.threadId) ?? stored;

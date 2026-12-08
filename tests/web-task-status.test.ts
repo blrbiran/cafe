@@ -240,7 +240,7 @@ describe("channel outcomes", () => {
     put("a", "done");
     put("b", "failed");
     put("c", "working");
-    expect(store.channelOutcomes().get("ops")).toEqual({ done: 1, failed: 1, cancelled: 0, open: 1 });
+    expect(store.threads.channelOutcomes().get("ops")).toEqual({ done: 1, failed: 1, cancelled: 0, open: 1 });
   });
 });
 

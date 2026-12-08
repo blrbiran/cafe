@@ -40,7 +40,7 @@ export function warmAll(store: Store, opts: { limit?: number; log?: (m: string) 
   let beforeId: string | undefined;
   const limit = opts.limit ?? 200;
   while (true) {
-    const page = store.listThreads(limit, undefined, before, beforeId);
+    const page = store.threads.list(limit, undefined, before, beforeId);
     if (!page.length) break;
     for (const meta of page) {
       threaded++;

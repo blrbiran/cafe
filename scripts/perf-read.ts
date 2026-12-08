@@ -93,7 +93,7 @@ for (const n of THREADS) {
 
     // Fan-out: K tabs + K subscribers of one Thread, one published event.
     const daemon = r.daemon as any;
-    const meta = daemon.store.getThread("T00000000") as ThreadMeta;
+    const meta = daemon.store.threads.get("T00000000") as ThreadMeta;
     for (const k of TABS) {
       let encodes = 0;
       let bytes = 0;

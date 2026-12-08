@@ -168,7 +168,7 @@ it("keeps a durable receipt queued until the listening daemon finishes recovery"
     window.resume();
     const running = await restarted;
     await finished.promise;
-    const meta = running.daemon.store.getThread(threadId)!;
+    const meta = running.daemon.store.threads.get(threadId)!;
     const events = running.daemon.store.readOrderEvents(meta.file, orderId);
     expect(executions).toEqual([orderId]);
     expect(events.filter(({ event }) => event.type === "order.delivered")).toHaveLength(1);
@@ -293,9 +293,9 @@ it("defers status for a recovering owner but forwards another Host's status", as
     const local = await rootCustomer.ask({ body: "issued by the Root", to: durableRecord.address, deadlineMs: 20_000 });
     await firstAck.promise;
     const remote = await childCustomer.ask({ body: "issued by a child", to: localWorker.rec.address, deadlineMs: 20_000 });
-    await waitFor(() => first.daemon.store.getThread(local.threadId)?.status === "working" &&
-      child.daemon.store.getThread(remote.threadId)?.status === "working" &&
-      !!first.daemon.store.getThread(remote.threadId));
+    await waitFor(() => first.daemon.store.threads.get(local.threadId)?.status === "working" &&
+      child.daemon.store.threads.get(remote.threadId)?.status === "working" &&
+      !!first.daemon.store.threads.get(remote.threadId));
     const assignmentFor = (owner: Daemon, ids: { threadId: string; orderId: string }) => {
       const event = owner.thread(ids.threadId)?.events.find(({ event }) => event.type === "order.assigned")?.event;
       if (event?.type !== "order.assigned") throw new Error("fixture assignment is missing");
@@ -327,7 +327,7 @@ it("defers status for a recovering owner but forwards another Host's status", as
     cleanups.push(() => otherWorker.client.close());
     await waitFor(() => !!child.daemon.registry.get(otherWorker.rec.agentId));
     const relayed = await childCustomer.ask({ body: "first relay through the recovering Root", to: otherWorker.rec.address, deadlineMs: 20_000 });
-    await waitFor(() => child.daemon.store.getThread(relayed.threadId)?.status === "working");
+    await waitFor(() => child.daemon.store.threads.get(relayed.threadId)?.status === "working");
 
     durableWorker.close();
     const receipt = observeRecipientReceipt();
@@ -353,7 +353,7 @@ it("defers status for a recovering owner but forwards another Host's status", as
     const forged = { ...localStatus, targetHostId: "owner-child" };
     expect(await other.daemon["uplink"]!.request(Methods.assignmentStatus, forged)).toEqual({ active: false });
     await (await finished.promise).reply("finished after owner recovery", true);
-    await waitFor(() => root.daemon.store.getThread(local.threadId)?.status === "done");
+    await waitFor(() => root.daemon.store.threads.get(local.threadId)?.status === "done");
     expect(executions).toEqual([local.orderId]);
     expect(root.daemon.thread(local.threadId)?.meta.replies.map(({ text }) => text)).toEqual(["finished after owner recovery"]);
     expect(await status(localStatus)).toEqual({ active: false });
@@ -410,7 +410,7 @@ it("releases the bound port, open socket and real lock after recovery throws", a
     expect(shutdown).toHaveBeenCalledTimes(1);
     expect(deferred).toHaveLength(2);
     for (const timer of deferred) expect(clearTimer).toHaveBeenCalledWith(timer);
-    expect(() => daemon!.store.countThreads()).toThrow(/not open|closed/i);
+    expect(() => daemon!.store.threads.count()).toThrow(/not open|closed/i);
     restarted = await startDaemon("recovery-failure", { home, mode: "root", bind: "127.0.0.1", port });
     await closed;
     expect(restarted.server.port).toBe(port);

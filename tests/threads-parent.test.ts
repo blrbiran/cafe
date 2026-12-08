@@ -39,7 +39,7 @@ describe("sub-Thread links and legacy channel reads (v4-13)", () => {
     const detail = (await (await fetch(`http://${d.addr}/api/threads/${childThreadId}`)).json()) as { meta: ThreadMeta };
     expect(detail.meta.parentThreadId).toBe(parent.threadId);
     // The parent page sees no children of its own parent.
-    expect(d.daemon.store.listThreadsByParent(childThreadId!)).toEqual([]);
+    expect(d.daemon.store.threads.listByParent(childThreadId!)).toEqual([]);
   });
 
   it("reads a pre-channel Thread as default on /api/threads, /api/snapshot and /api/threads/:id", async () => {

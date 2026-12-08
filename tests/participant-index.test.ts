@@ -28,15 +28,15 @@ describe("participant index (#255)", () => {
       seed(store, "declined", { targets: ["carol"], declines: [{ agentId: "carol", address: "c@solo", reason: "no", at: 2 }] });
       seed(store, "replied", { targets: ["dave"], replies: [{ agentId: "dave", address: "d@solo", text: "ok", at: 2 }] });
       seed(store, "target-only", { targets: ["frank"] });
-      expect(store.listThreadsByParticipant("alice").map((t) => t.threadId)).toEqual(["asked"]);
-      expect(store.listThreadsByParticipant("carol").map((t) => t.threadId)).toEqual(["declined"]);
-      expect(store.listThreadsByParticipant("dave").map((t) => t.threadId)).toEqual(["replied"]);
+      expect(store.threads.listByParticipant("alice").map((t) => t.threadId)).toEqual(["asked"]);
+      expect(store.threads.listByParticipant("carol").map((t) => t.threadId)).toEqual(["declined"]);
+      expect(store.threads.listByParticipant("dave").map((t) => t.threadId)).toEqual(["replied"]);
       // A routed target that never answered did not take part.
-      expect(store.listThreadsByParticipant("frank")).toHaveLength(0);
+      expect(store.threads.listByParticipant("frank")).toHaveLength(0);
       // Re-writing a Thread replaces its participant set rather than accumulating stale ids.
       seed(store, "declined", { declines: [{ agentId: "erin", address: "e@solo", reason: "no", at: 2 }] });
-      expect(store.listThreadsByParticipant("carol")).toHaveLength(0);
-      expect(store.listThreadsByParticipant("erin").map((t) => t.threadId)).toEqual(["declined"]);
+      expect(store.threads.listByParticipant("carol")).toHaveLength(0);
+      expect(store.threads.listByParticipant("erin").map((t) => t.threadId)).toEqual(["declined"]);
       store.close();
     } finally {
       rmSync(home, { recursive: true, force: true });
@@ -69,9 +69,9 @@ describe("participant backfill (#255)", () => {
       seed(store, "multi", { orderId: "o2", file });
       const first = store.backfillParticipants((f) => store.readEvents(f));
       expect(first.completed).toBe(true);
-      expect(store.listThreadsByParticipant("asker1").map((t) => t.threadId)).toEqual(["multi"]);
-      expect(store.listThreadsByParticipant("asker2").map((t) => t.threadId)).toEqual(["multi"]);
-      expect(store.listThreadsByParticipant("alice").map((t) => t.threadId)).toEqual(["multi"]);
+      expect(store.threads.listByParticipant("asker1").map((t) => t.threadId)).toEqual(["multi"]);
+      expect(store.threads.listByParticipant("asker2").map((t) => t.threadId)).toEqual(["multi"]);
+      expect(store.threads.listByParticipant("alice").map((t) => t.threadId)).toEqual(["multi"]);
       // Running again is a no-op once the marker is set.
       expect(store.backfillParticipants((f) => store.readEvents(f))).toEqual({ completed: true, scanned: 0 });
       store.close();

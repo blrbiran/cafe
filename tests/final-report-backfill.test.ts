@@ -63,12 +63,12 @@ it("fills in the result report of Threads closed before the field existed (#292 
   cleanup.push(d.stop);
   const health = await fetch(`http://${d.addr}/api/health`).then((r) => r.json()) as { finalReportBackfilled?: number };
   expect(health.finalReportBackfilled).toBe(4);
-  expect(d.daemon.store.getThread("follow")?.finalReport).toMatchObject({ orderId: "order-follow-a", text: "late", afterCancel: true });
-  expect(d.daemon.store.getThread("done")?.finalReport).toMatchObject({ orderId: "order-done", agentId: "agent:orch", address: `orch@${host}`, text: "all green on the committed tree", at: 300 });
-  expect(d.daemon.store.getThread("done")?.finalReport?.afterCancel).toBeUndefined();
-  expect(d.daemon.store.getThread("long")?.finalReport).toMatchObject({ truncated: true, length: longText.length });
-  expect(d.daemon.store.getThread("late")?.finalReport).toMatchObject({ text: "finished anyway", afterCancel: true });
-  expect(d.daemon.store.getThread("kept")?.finalReport?.text).toBe("already here");
+  expect(d.daemon.store.threads.get("follow")?.finalReport).toMatchObject({ orderId: "order-follow-a", text: "late", afterCancel: true });
+  expect(d.daemon.store.threads.get("done")?.finalReport).toMatchObject({ orderId: "order-done", agentId: "agent:orch", address: `orch@${host}`, text: "all green on the committed tree", at: 300 });
+  expect(d.daemon.store.threads.get("done")?.finalReport?.afterCancel).toBeUndefined();
+  expect(d.daemon.store.threads.get("long")?.finalReport).toMatchObject({ truncated: true, length: longText.length });
+  expect(d.daemon.store.threads.get("late")?.finalReport).toMatchObject({ text: "finished anyway", afterCancel: true });
+  expect(d.daemon.store.threads.get("kept")?.finalReport?.text).toBe("already here");
   // The list and `--json` read the row: the conclusion is there without digging through events.
   const listed = await fetch(`http://${d.addr}/api/threads?limit=10`).then((r) => r.json()) as ThreadMeta[];
   expect(listed.find((t) => t.threadId === "done")?.finalReport?.text).toBe("all green on the committed tree");

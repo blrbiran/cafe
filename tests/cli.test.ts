@@ -581,7 +581,7 @@ describe("thread child results", () => {
     const [a, b] = await Promise.all(["First question", "Second question"].map((body) =>
       d.daemon.createOrder({ kind: "order", body, channel: "history" }),
     ));
-    for (const row of d.daemon.store.listThreadsIn("history")) d.daemon.store.putThread({ ...row, lastActivityAt: 100 });
+    for (const row of d.daemon.store.threads.listIn("history")) d.daemon.store.putThread({ ...row, lastActivityAt: 100 });
     const first = await cafeAsync(d.home, d.addr, "--json", "channel", "threads", "history", "--limit", "1");
     expect(first.status, first.stderr).toBe(0);
     const page = JSON.parse(first.stdout);
@@ -597,7 +597,7 @@ describe("thread child results", () => {
     const d = await startDaemon("thread-times", { mode: "root" });
     cleanup.push(d.stop);
     const thread = await d.daemon.createOrder({ kind: "order", body: "Check timestamps" });
-    const row = d.daemon.store.getThread(thread.threadId)!;
+    const row = d.daemon.store.threads.get(thread.threadId)!;
     const createdAt = Date.UTC(2026, 10, 27, 12, 0, 0);
     const closedAt = createdAt + 42_000;
     for (const status of ["done", "failed", "cancelled"] as const) {

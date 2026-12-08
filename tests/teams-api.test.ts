@@ -35,7 +35,7 @@ describe("team records and team addressing", () => {
     put("c", "shared", "failed");
     put("d", "history", "failed");
     put("e", "history", "failed");
-    const aggregate = vi.spyOn(d.daemon.store, "channelOutcomes");
+    const aggregate = vi.spyOn(d.daemon.store.threads, "channelOutcomes");
     const get = async (path: string) => {
       aggregate.mockClear();
       const response = await fetch(`http://${d.addr}/api/${path}`);
@@ -182,7 +182,7 @@ describe("team records and team addressing", () => {
         file: `/nonexistent/NEWER${i}.jsonl`, turns: 1, replies: [], declines: [],
       } as never);
     }
-    expect(d.daemon.store.listThreadsIn("myteam", 200).some((m) => m.threadId === old.threadId)).toBe(false);
+    expect(d.daemon.store.threads.listIn("myteam", 200).some((m) => m.threadId === old.threadId)).toBe(false);
     const r = d.daemon.pruneTeams({ dryRun: true });
     expect(r.wouldPurge).toEqual([]);
     expect(r.skipped[0]?.reason).toMatch(/open Thread/);

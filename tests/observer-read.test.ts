@@ -76,7 +76,7 @@ it("a roster observer reads its channel's Threads; everyone else gets the same n
     read.mockRestore();
   }
   const { created: last, reason } = later.at(-1)!;
-  const latest = d.daemon.store.getThread(last.threadId)!;
+  const latest = d.daemon.store.threads.get(last.threadId)!;
   const otherFile = join(cafeHome, "different-result.journal");
   writeFileSync(otherFile, readFileSync(latest.file, "utf8").replace(`"reason":"${reason}"`, '"reason":"not from the authorized journal"'), { flag: "wx" });
   // Control a post-authorize result-path change without changing either the roster or its journal.

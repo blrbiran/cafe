@@ -315,7 +315,7 @@ try {
   parent = await ask(`FIXTURE-PARENT: Ask the observer ${mon.address} once and wait for the answer before reporting what it found. Use exactly this review question: ${reviewPrompt}`, orch.address);
   const reported = await final(parent, orch);
   assert.deepEqual(calls, phases);
-  const reviews = daemon.store.listThreads(20).flatMap((meta) => daemon.thread(meta.threadId).events)
+  const reviews = daemon.store.threads.list(20).flatMap((meta) => daemon.thread(meta.threadId).events)
     .map(created).filter((order) => order?.from.id === orch.agentId);
   assert.equal(reviews.length, 1, "expected exactly one review from the front door");
   const [review] = reviews;

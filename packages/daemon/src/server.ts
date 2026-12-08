@@ -812,8 +812,8 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     const agent = url.searchParams.get("agent");
     if (agent !== null && !/^[a-zA-Z0-9_.:-]{1,128}$/.test(agent)) throw new RpcError("bad_request", "agent must be an Agent ID");
     const rows = agent
-      ? daemon.store.listThreadsByParticipant(agent, limit, before, beforeId).filter((r) => !channel || (r.channel ?? "default") === channel)
-      : channel ? daemon.store.listThreadsIn(channel, limit, status, before, beforeId) : daemon.store.listThreads(limit, status, before, beforeId);
+      ? daemon.store.threads.listByParticipant(agent, limit, before, beforeId).filter((r) => !channel || (r.channel ?? "default") === channel)
+      : channel ? daemon.store.threads.listIn(channel, limit, status, before, beforeId) : daemon.store.threads.list(limit, status, before, beforeId);
     // v4-20: a copy waiting on an offline owner is not "working" here; filter after the projection.
     const projected = await daemon.projectTaskMetas(rows);
     return send(res, 200, status ? projected.filter((r) => r.status === status && !r.mirror) : projected);

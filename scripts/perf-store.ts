@@ -72,11 +72,11 @@ const page3Ms = ms(() => {
 for (let i = 0; i < 10_000; i++) store.putThread({ ...meta, threadId: `t${i}`, orderId: `o${i}`, replies: [], createdAt: i, file: f2 });
 let listCount = 0;
 const list200Ms = ms(() => {
-  listCount = store.listThreads(200).length;
+  listCount = store.threads.list(200).length;
 });
 let allThreadsCount = 0;
 const allThreads10kMs = ms(() => {
-  allThreadsCount = store.allThreads().length;
+  allThreadsCount = store.threads.all().length;
 });
 
 const records = Array.from({ length: 100 }, (_, i) => ({
@@ -127,7 +127,7 @@ const searchScan2000x20Ms = ms(() => {
 });
 let staleCount = 0;
 const stale10kMs = ms(() => {
-  staleCount = store.staleThreads(now + 1).length;
+  staleCount = store.threads.stale(now + 1).length;
 });
 
 // Search: index 2000 threads x 20 events, then run the FTS path the daemon uses for 3+ char queries.

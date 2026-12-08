@@ -62,7 +62,7 @@ describe("the metadata write path is incremental (#319 v8 A2/A3)", () => {
       store.putThread(thread("t1", { lastActivityAt: at + 1_000, contentActivityAt: at + 1_000 }));
       expect(channelScan(statements), "steady-state write must not rescan the channel").toBe(0);
       // ...and the counter moved anyway.
-      expect(store.channelStats().find((c) => c.channel === "default")?.lastActivityAt).toBe(at + 1_000);
+      expect(store.threads.channelStats().find((c) => c.channel === "default")?.lastActivityAt).toBe(at + 1_000);
     } finally { restore(); }
   });
 
@@ -73,7 +73,7 @@ describe("the metadata write path is incremental (#319 v8 A2/A3)", () => {
     // The max holder now reports an older time (a delayed backfill re-projection).
     store.putThread(thread("t1", { lastActivityAt: at + 1_000, contentActivityAt: at + 1_000 }));
     // The channel's time must fall to t2's value, not stay pinned at t1's old maximum.
-    expect(store.channelStats()).toEqual(store.channelStatsFromTable());
+    expect(store.threads.channelStats()).toEqual(store.threads.channelStatsFromTable());
   });
 
   it("does not rewrite a participant set that did not change", () => {
@@ -85,7 +85,7 @@ describe("the metadata write path is incremental (#319 v8 A2/A3)", () => {
       store.putThread(thread("t1", { replies, status: "done", lastActivityAt: at + 1 }));
       expect(participantDelete(statements), "an unchanged set must not be rewritten").toBe(0);
     } finally { restore(); }
-    expect(store.listThreadsByParticipant("a").map((t) => t.threadId)).toEqual(["t1"]);
+    expect(store.threads.listByParticipant("a").map((t) => t.threadId)).toEqual(["t1"]);
   });
 
   it("writes only the difference when the participant set changes", () => {
@@ -93,12 +93,12 @@ describe("the metadata write path is incremental (#319 v8 A2/A3)", () => {
     const base = [{ agentId: "a", address: "a@solo", text: "x", at }];
     store.putThread(thread("t1", { replies: base }));
     store.putThread(thread("t1", { replies: [...base, { agentId: "b", address: "b@solo", text: "y", at }] }));
-    expect(store.listThreadsByParticipant("a").map((t) => t.threadId)).toEqual(["t1"]);
-    expect(store.listThreadsByParticipant("b").map((t) => t.threadId)).toEqual(["t1"]);
+    expect(store.threads.listByParticipant("a").map((t) => t.threadId)).toEqual(["t1"]);
+    expect(store.threads.listByParticipant("b").map((t) => t.threadId)).toEqual(["t1"]);
     // And removing a participant drops it.
     store.putThread(thread("t1", { replies: [{ agentId: "b", address: "b@solo", text: "y", at }] }));
-    expect(store.listThreadsByParticipant("a")).toHaveLength(0);
-    expect(store.listThreadsByParticipant("b").map((t) => t.threadId)).toEqual(["t1"]);
+    expect(store.threads.listByParticipant("a")).toHaveLength(0);
+    expect(store.threads.listByParticipant("b").map((t) => t.threadId)).toEqual(["t1"]);
   });
 
   it("keeps the index equal to the journal-derived participant set after the backfill", () => {
@@ -125,13 +125,13 @@ describe("the metadata write path is incremental (#319 v8 A2/A3)", () => {
       orderId: "o2", turns: 2,
       replies: [{ agentId: "b", address: "b@solo", text: "second", at: at + 3 }],
     }));
-    expect(store.listThreadsByParticipant("b").map((t) => t.threadId)).toEqual(["t1"]);
-    expect(store.listThreadsByParticipant("a")).toHaveLength(0);
-    expect(store.listThreadsByParticipant("asker2")).toHaveLength(0);
+    expect(store.threads.listByParticipant("b").map((t) => t.threadId)).toEqual(["t1"]);
+    expect(store.threads.listByParticipant("a")).toHaveLength(0);
+    expect(store.threads.listByParticipant("asker2")).toHaveLength(0);
     // After it, the index matches the whole-journal oracle.
     store.backfillParticipants((f) => store.readEvents(f));
     for (const id of ["asker", "a", "asker2", "b"]) {
-      expect(store.listThreadsByParticipant(id).map((t) => t.threadId), id).toEqual(["t1"]);
+      expect(store.threads.listByParticipant(id).map((t) => t.threadId), id).toEqual(["t1"]);
     }
     expect(new Set(threadParticipantsFromEvents(events))).toEqual(new Set(["asker", "a", "asker2", "b"]));
   });
@@ -169,6 +169,6 @@ describe("a metadata write assigns only what changed, in one commit (#319 v9)", 
     expect(begins).toHaveLength(1);
     expect(db.prepare("SELECT status, channel, parent_thread_id FROM threads WHERE thread_id = ?").get("t1"))
       .toEqual({ status: "done", channel: "ops", parent_thread_id: "p" });
-    expect(store.channelStats()).toEqual(store.channelStatsFromTable());
+    expect(store.threads.channelStats()).toEqual(store.threads.channelStatsFromTable());
   });
 });

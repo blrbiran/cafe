@@ -603,8 +603,8 @@ describe("team sessions (v4-13)", () => {
     });
     const parentStatus = async () => (await (await fetch(`http://${origin.addr}/api/threads/${parent.threadId}`)).json() as { meta: { taskStatus?: string } }).meta.taskStatus;
     // Both Hosts index the child under the exact parent Order, independent of display paging.
-    expect(origin.daemon.store.listThreadsByParentOrder(parent.threadId, parent.orderId).map((row) => row.threadId)).toEqual([child!.threadId]);
-    expect(root.daemon.store.listThreadsByParentOrder(parent.threadId, parent.orderId).map((row) => row.threadId)).toEqual([child!.threadId]);
+    expect(origin.daemon.store.threads.listByParentOrder(parent.threadId, parent.orderId).map((row) => row.threadId)).toEqual([child!.threadId]);
+    expect(root.daemon.store.threads.listByParentOrder(parent.threadId, parent.orderId).map((row) => row.threadId)).toEqual([child!.threadId]);
     await waitFor(async () => await parentStatus() === "awaiting_report");
     await lead.client.report({ threadId: parent.threadId, orderId: parent.orderId, text: "parser regression reviewed" });
     await waitFor(async () => await parentStatus() === "done");
