@@ -1,4 +1,5 @@
 import { mkdtempSync, rmSync } from "node:fs";
+import type { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -111,11 +112,19 @@ describe("query plans stay index-bounded as a Thread grows (#319 v6 P0)", () => 
 });
 
 describe("the derived write and replication paths stay index-bounded (#319 v8 A4/A7)", () => {
-  it("orders replication candidates with an indexed scan, not a temp B-tree sort", () => {
+  it("orders replication candidates through the two partial indexes, sorting only open Threads", () => {
     const store = seeded(50);
-    const text = plan(store, "SELECT thread_id FROM threads ORDER BY terminal ASC, last_activity DESC LIMIT ?", 500);
-    expect(text).toContain("threads_terminal_activity");
-    expect(text).not.toContain("TEMP B-TREE");
+    const db = (store as unknown as { db: DatabaseSync }).db;
+    const sqls: string[] = [];
+    const prepare = db.prepare;
+    db.prepare = ((sql: string) => { sqls.push(sql); return prepare.call(db, sql); }) as typeof db.prepare;
+    try { store.replication.recentThreads(500); } finally { db.prepare = prepare; }
+    const text = plan(store, sqls.find((s) => /terminal = 1/.test(s))!, 500);
+    // Round 96 (#319 v12 A3): the closed half is an indexed scan; the only sort is over open Threads.
+    expect(text).toContain("threads_open_created");
+    expect(text).toContain("threads_closed_activity");
+    expect(text).not.toMatch(/SCAN threads(?! USING)/);
+    expect(text.match(/TEMP B-TREE/g) ?? []).toHaveLength(1);
   });
 
   it("answers the reader's final-answer lookup from the partial index", () => {

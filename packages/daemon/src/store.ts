@@ -580,8 +580,13 @@ export class Store {
     this.db.exec("DROP INDEX IF EXISTS threads_created");
     this.db.exec("DROP INDEX IF EXISTS threads_channel_created");
     this.db.exec("CREATE INDEX IF NOT EXISTS threads_channel_activity ON threads(channel, last_activity DESC)");
-    this.db.exec("CREATE INDEX IF NOT EXISTS threads_parent ON threads(parent_thread_id, created_at DESC)");
-    this.db.exec("CREATE INDEX IF NOT EXISTS threads_parent_order ON threads(parent_thread_id, parent_order_id, created_at DESC)");
+    // Round 96 (#319 v12 A3): only child Threads have a parent, so the parent indexes are partial; a
+    // top-level Thread no longer writes them. `parent_thread_id = ?` / `IN (...)` implies the
+    // predicate, so every parent query still seeks them.
+    this.db.exec("DROP INDEX IF EXISTS threads_parent");
+    this.db.exec("DROP INDEX IF EXISTS threads_parent_order");
+    this.db.exec("CREATE INDEX IF NOT EXISTS threads_children ON threads(parent_thread_id, created_at DESC) WHERE parent_thread_id IS NOT NULL");
+    this.db.exec("CREATE INDEX IF NOT EXISTS threads_children_order ON threads(parent_thread_id, parent_order_id, created_at DESC) WHERE parent_thread_id IS NOT NULL");
     // Round 91 (#319 v8 A4): replication asks for "open Threads first, then newest activity" every
     // 2 s. `ORDER BY (status IN (...))` is an expression, so SQLite scanned `threads` and sorted it
     // (0.71 ms at 2,000 Threads, measured). A virtual generated column can be indexed, makes the
@@ -595,19 +600,16 @@ export class Store {
     if (!afterAlter.has("terminal")) {
       this.db.exec("ALTER TABLE threads ADD COLUMN terminal INTEGER GENERATED ALWAYS AS (CASE WHEN status IN ('done','failed','cancelled') THEN 1 ELSE 0 END) VIRTUAL");
     }
-    // `thread_id` is in the index too, so the replication query's `SELECT thread_id ... ORDER BY
-    // terminal, last_activity DESC LIMIT ?` is a covering scan: without it every row costs a table
-    // lookup after the index seek. An index created by an earlier build lacks that column, so it is
-    // replaced when its definition does not match.
-    const terminalIndex = this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'threads_terminal_activity'").get() as { sql: string } | undefined;
-    if (terminalIndex && !/thread_id/.test(terminalIndex.sql)) this.db.exec("DROP INDEX threads_terminal_activity");
-    this.db.exec("CREATE INDEX IF NOT EXISTS threads_terminal_activity ON threads(terminal, last_activity DESC, thread_id)");
-    // Round 92 (#319 v9 P1): the startup passes (open-Order recovery, interrupted cancellations, the
-    // one-time finalReplyAt/finalReport repairs) walk Threads in (created_at, thread_id) keyset pages.
-    // `status IN (...) ORDER BY created_at` is three index ranges merged by a temp B-tree sort, so
-    // every 1,000-row page re-sorted every matching row: 4.3 s to start on 20,000 Threads. One
-    // range on the generated `terminal` column keeps each page an index seek.
-    this.db.exec("CREATE INDEX IF NOT EXISTS threads_terminal_created ON threads(terminal, created_at, thread_id)");
+    // Round 96 (#319 v12 A3): `(terminal, created_at, thread_id)` and `(terminal, last_activity DESC,
+    // thread_id)` indexed every Thread twice and moved on every close and every activity bump of an
+    // open Thread. Two partial indexes replace them: open Threads by creation (the startup passes'
+    // keyset pages, Round 92 P1; small and hot), closed Threads by activity (replication's "most
+    // recently active closed", Round 91 A4). The closed-Thread repair passes page through
+    // threads_created_id and filter, which is the same range they read before.
+    this.db.exec("DROP INDEX IF EXISTS threads_terminal_activity");
+    this.db.exec("DROP INDEX IF EXISTS threads_terminal_created");
+    this.db.exec("CREATE INDEX IF NOT EXISTS threads_open_created ON threads(created_at, thread_id) WHERE terminal = 0");
+    this.db.exec("CREATE INDEX IF NOT EXISTS threads_closed_activity ON threads(last_activity DESC, thread_id) WHERE terminal = 1");
     // Round 95 (#319 v11 §3.4): the Round 83/84 projection tables were never read or written after
     // Round 85 (`events` is the only read model); existing homes drop them once.
     this.db.exec(`

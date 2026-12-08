@@ -70,7 +70,9 @@ describe("startup passes stay index-bounded (#319 v9 P1)", () => {
     expect(pageQueries.length).toBeGreaterThanOrEqual(6);
     for (const sql of pageQueries) {
       const text = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map((r) => r.detail).join(" | ");
-      expect(text, sql).toContain("threads_terminal_created");
+      // Round 96 (#319 v12 A3): open pages walk the partial open-Thread index, closed pages walk
+      // (created_at, thread_id) and filter; neither sorts.
+      expect(text, sql).toContain(sql.includes("terminal = 0") ? "threads_open_created" : "threads_created_id");
       expect(text, sql).not.toContain("TEMP B-TREE");
     }
   });
