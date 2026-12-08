@@ -602,17 +602,6 @@ const ROUTES: Route[] = [
     const fp = new (await import("node:crypto")).X509Certificate(current.cert).fingerprint256;
     return send(res, 200, { ok: true, fingerprint256: fp });
   } },
-  { method: "POST", path: "/api/tls/pins", handler: async ({ daemon, req, res }) => {
-    // Clear one peer's leaf-key pin so the next connection pins its current key (a deliberate
-    // reinstall, or a key that was replaced out of band). Pins are a hot setting: nothing the listener
-    // owns changes, so no restart is needed.
-    const { peer, clear } = await readJson(req);
-    if (typeof peer !== "string" || !peer) throw new RpcError("bad_request", "peer is required (host:port)");
-    if (clear !== true) throw new RpcError("bad_request", "only clearing a pin is supported; set clear: true");
-    delete daemon.config.security.tls.pins[peer];
-    saveConfig(daemon.config, daemon.store.home);
-    return send(res, 200, { ok: true, peer, pins: daemon.config.security.tls.pins });
-  } },
   { method: "GET", path: "/api/tls", handler: async ({ daemon, res }) => {
     // The trust anchor a person or a child Host needs to enrol: the CA and its fingerprint. Public
     // on purpose (a CA certificate is not a secret); the private key never appears here.

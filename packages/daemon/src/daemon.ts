@@ -35,7 +35,6 @@ import {
   joinAddresses,
   lanAddress,
   pinnedDialAddress,
-  releasablePins,
   verifiedDialAddress,
 } from "./net/addresses.ts";
 import { discoverRoots } from "./discovery.ts";
@@ -3071,24 +3070,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return { host, agents: ids.length, config, ...(openCopies ? { openCopies } : {}) };
   }
 
-  /**
-   * Child: the Root forgot `host` (v4-8). Drop its address and direct link, and the TLS pins for its
-   * endpoints — unless another peer or the Root uses the same endpoint (a reused address must not lose a
-   * live peer's pin: clearing it would silently trust that peer's next key).
-   */
+  /** Child: the Root forgot `host` (v4-8). Drop its address and direct link. */
   private onHostForgotten(x: { host: string }): void {
     const host = x?.host;
     if (!host || host === this.host || host === this.rootHost || host === "__root__") return;
     this.linkTable.dropHost(host);
-    const url = this.linkTable.forgetUrl(host);
-    if (url === undefined) return;
-    const stillUsed = [...this.linkTable.allUrls(), ...(this.config.root ? [this.config.root] : [])];
-    const pins = this.config.security.tls.pins;
-    const drop = releasablePins(url, stillUsed, this.tlsEndpoints, pins);
-    for (const k of drop) delete pins[k];
-    const changed = drop.length > 0;
-    if (changed) saveConfig(this.config, this.store.home);
-    this.log(`hub forgot host ${host}; dropped its address${changed ? " and TLS pin" : ""}`);
+    if (this.linkTable.forgetUrl(host) === undefined) return;
+    this.log(`hub forgot host ${host}; dropped its address`);
   }
 
   /** The pinned address if a person set one; also the only child address worth broadcasting. */
