@@ -443,6 +443,16 @@ cafe doctor
 
 Changing the Node version (or moving the repo) invalidates the absolute paths recorded by `cafe daemon install`, `cafe mcp install` and `cafe claude install`; run them again. In a container or behind NAT, set `advertise` to an address the Root can reach. Running pi / omp sessions keep their old extension until the host restarts.
 
+### Upgrading to protocol 2
+
+This release raises the wire protocol from 1 to 2 and drops the paths that only served older Hosts. A Host on protocol 2 refuses a protocol-1 peer with `protocol_mismatch`, and the CLI and MCP server refuse a daemon on another protocol before they create anything. `cafe update apply` will not install a release on a different protocol, so upgrade by hand:
+
+1. Install the new release on every Host: `npm i -g @blrbiran/cafe@<version>` (a source install: the steps above).
+2. Restart the daemon on each Host with `cafe daemon restart`, the Root first. Until every Host is upgraded, Hosts on different protocols do not talk to each other.
+3. Check with `cafe daemon status` on the Root that every Host is online on the same version.
+
+API callers that still send the old `replace: true` on `POST /api/orders` must send `replaceOrderId` (the exact Order to replace) instead.
+
 ## oh-my-pi
 
 The same pi extension works in oh-my-pi (omp): `cafe extension install --agent omp`, headless via `cafe barista start --dir <dir> --agent omp`. Differences are handled in [`docs/specs/v2-6-oh-my-pi.md`](docs/specs/v2-6-oh-my-pi.md).

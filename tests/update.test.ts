@@ -4,6 +4,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { PROTOCOL_VERSION } from "../packages/protocol/src/version.ts";
 import { applyUpdate, readUpdateState, rollbackUpdate, updateStatus } from "../packages/cli/src/update.ts";
 import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
 
@@ -48,7 +49,7 @@ import { join } from "node:path";
 const args = process.argv.slice(2);
 const version = ${JSON.stringify(version)};
 if (args[0] === "--version") { console.log(version); process.exit(0); }
-if (args[0] === "--protocol-version") { console.log(${opts.protocol ?? 1}); process.exit(0); }
+if (args[0] === "--protocol-version") { console.log(${opts.protocol ?? PROTOCOL_VERSION}); process.exit(0); }
 if (args[0] === "daemon" && args[1] === "start") {
   ${opts.failStart ? "process.exit(1);" : ""}
   const home = process.env.CAFE_HOME;

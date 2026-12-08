@@ -10,6 +10,7 @@ import { tlsPaths } from "../../daemon/src/tls/store.ts";
 import { readTlsConfig } from "../../daemon/src/tls/trust.ts";
 import { trustCaForClient } from "../../daemon/src/tls/bootstrap.ts";
 import { daemonHttpUrl } from "@cafe/protocol/urls";
+import { protocolMismatch } from "@cafe/protocol/version";
 import { isLoopbackDaemon, pinnedRootRequest, type DaemonRequest } from "./daemon-http.ts";
 import { follow as followRun } from "./follow.ts";
 import { formatApiError } from "./errors.ts";
@@ -143,11 +144,11 @@ export function localOperatorKey(): string {
 let lastHealthCode: string | undefined;
 let lastHealthError: string | undefined;
 
-export type DaemonHealth = { host: string; version?: string; features?: string[] };
+export type DaemonHealth = { host: string; version?: string; protocolVersion?: number; features?: string[] };
 
 /**
  * A mixed-release note (v4-12). `undefined` means the feature is advertised. When the list is
- * absent, say "does not advertise" — a v4-11 build may still support it (support unconfirmed).
+ * absent, say "does not advertise" — an older build may still support it (support unconfirmed).
  */
 export function featureWarning(h: DaemonHealth, feature: string, effect: string): string | undefined {
   if (Array.isArray(h.features) && h.features.includes(feature)) return undefined;
@@ -155,30 +156,24 @@ export function featureWarning(h: DaemonHealth, feature: string, effect: string)
   return `${h.host} (cafe ${h.version ?? "unknown"}) ${claim} ${feature}; ${effect}. If that Host already runs a newer cafe, restart it there (cafe daemon restart); otherwise upgrade cafe on it first.`;
 }
 
-/**
- * Team commands write to `/api/baristas`. A pre-v4-11 Daemon ignores the team selector and may
- * stop unrelated workers, so refuse before any POST/DELETE (v4-12 D7). With no feature list the
- * endpoint itself is the probe (v4-11 has it).
- */
-export async function requireTeams(): Promise<DaemonHealth> {
-  const h = await api<DaemonHealth>("/api/health");
-  if (Array.isArray(h.features) && h.features.includes("teams")) return h;
-  try {
-    await api("/api/teams");
-  } catch (err) {
-    throw new Error(featureWarning(h, "teams", "team commands are unavailable on this daemon") + ` (${(err as Error).message})`);
-  }
-  return h;
-}
+let protocolChecked: Promise<DaemonHealth> | undefined;
 
 /**
- * v4-13: a v4-11/v4-12 daemon has `teams` but not the front-door semantics (`to: <team>` is a
- * multicast there). Team commands must not write against it.
+ * Protocol 2 (#319 v10 B1): refuse a daemon on another protocol before any write. Checked once per
+ * process; it replaces the per-feature checks for the early capabilities (teams, channels,
+ * escalate, collect, team-sessions), which every protocol-2 daemon has.
  */
-export async function requireTeamSessions(): Promise<DaemonHealth> {
-  const h = await requireTeams();
-  if (Array.isArray(h.features) && h.features.includes("team-sessions")) return h;
-  throw new Error(featureWarning(h, "team-sessions", "team start/stop/sync/remove need the v4-13 front-door semantics"));
+export function requireProtocol(): Promise<DaemonHealth> {
+  protocolChecked ??= api<DaemonHealth>("/api/health").then((h) => {
+    const mismatch = protocolMismatch(h);
+    if (mismatch) throw new Error(mismatch);
+    return h;
+  }, (err: unknown) => {
+    // An unreachable daemon is not an answer; the next call asks again.
+    protocolChecked = undefined;
+    throw err;
+  });
+  return protocolChecked;
 }
 
 /** v4-13: refuse a field the daemon cannot honour before creating an Order (never a silent downgrade). */

@@ -24,7 +24,7 @@ describe("Host and caller authorization protocol", () => {
     expect(protocol.FEATURES).toContain("caller-auth-v1");
     expect(protocol.CURRENT_FEATURES).not.toContain("caller-auth-v1");
     expect(protocol.CURRENT_FEATURES).not.toContain("team-roster-ack-v1");
-    expect(protocol.PROTOCOL_VERSION).toBe(1);
+    expect(protocol.PROTOCOL_VERSION).toBe(2);
   });
 
   it("advertises ordered replication only once its method has a handler (Round 89)", () => {

@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export { CURRENT_FEATURES, DEFAULT_PORT, FEATURES, RESERVED_ASSIGNMENT_FEATURES, UNIMPLEMENTED_FEATURES, missingFeatures, onlineVersions, PROTOCOL_VERSION, type Feature } from "./version.ts";
+export { CURRENT_FEATURES, DEFAULT_PORT, FEATURES, RESERVED_ASSIGNMENT_FEATURES, UNIMPLEMENTED_FEATURES, missingFeatures, onlineVersions, PROTOCOL_VERSION, protocolMismatch, type Feature } from "./version.ts";
 
 /** Delivery deadlines (ms). See GLOSSARY: Order lifecycle. */
 export const ACK_TIMEOUT_MS = 30_000;
@@ -1474,8 +1474,6 @@ export const CreateOrderParams = z.object({
   broadcast: z.boolean().optional(),
   /** Follow-up only: replace this exact still-open Order after owner authorization. */
   replaceOrderId: z.string().min(1).optional(),
-  /** @deprecated transitional legacy request field; removed after all callers send replaceOrderId. */
-  replace: z.boolean().optional(),
   /**
    * Customer-side dedupe key (a platform event id for connectors). A repeated
    * request inside the Daemon's short window returns the first Order/Thread
@@ -1544,13 +1542,11 @@ export const Methods = {
   routeDecide: "route/decide",
   /** Root→Daemon: latest routing hints (not versioned; replaces the previous set). */
   hintsUpdate: "hints/update",
-  /** Daemon→Root after reconnecting: events of Threads that went direct while the Root was offline. */
-  threadBackfill: "thread/backfill",
   /**
    * Round 86 (#319 Phase 2): pull one Thread's events from one origin past a sequence position.
    * Replaces guessing a time window after a disconnect: the receiver names the position it has
-   * applied, and the sender returns exactly what follows. Capability-gated by `ordered-replication-v1`
-   * so a mixed network keeps the old path instead of failing.
+   * applied, and the sender returns exactly what follows. Capability-gated by `ordered-replication-v1`;
+   * protocol 2 removed the old push (`thread/backfill`).
    */
   threadEventsSince: "thread/events-since",
   /**

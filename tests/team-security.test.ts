@@ -474,7 +474,7 @@ describe("active Order identity", () => {
     await handles.get(first.orderId).heartbeat();
     await handles.get(first.orderId).decline("late decline");
     expect(d.daemon.thread(first.threadId)!.events.slice(beforeLateNoise)).toEqual([]);
-    const second = await c.ask({ body: "second turn", to: "worker", threadId: first.threadId, replace: true });
+    const second = await c.ask({ body: "second turn", to: "worker", threadId: first.threadId });
     await waitFor(() => handles.has(second.orderId));
     await expect(c.cancel(first.threadId, first.orderId)).rejects.toMatchObject({ code: "stale_order" });
     expect((d.daemon.registry.get(record!.agentId) as any)?.activeOrderId).toBe(second.orderId);
@@ -549,7 +549,7 @@ describe("linked parent authorization", () => {
     const parent = await c.ask({ body: "check release", to: "lead" });
     await untilClosed(c, parent.threadId, parent.orderId);
     await waitFor(() => !!childThreadId && d.daemon.thread(childThreadId)?.meta.status === "working");
-    const rejected = await attacker.client.ask({ body: "replace work", threadId: childThreadId!, replace: true }).catch((e: { code?: string }) => e);
+    const rejected = await attacker.client.ask({ body: "replace work", threadId: childThreadId!, replaceOrderId: d.daemon.thread(childThreadId!)!.meta.orderId }).catch((e: { code?: string }) => e);
     expect((rejected as { code?: string }).code).toBe("not_a_target");
     expect(d.daemon.thread(childThreadId!)?.meta.status).toBe("working");
     release();

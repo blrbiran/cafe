@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { cancelWaitingLines, declineStartedNote, orderReplyView, type AgentRecord, type Attachment, type CancelResult, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { callerCredentialTransport } from "@cafe/protocol/urls";
+import { protocolMismatch } from "@cafe/protocol/version";
 import { CafeSseDecoder, sseEnvelopes } from "@cafe/protocol/sse";
 import type { DaemonRequest } from "./daemon-http.ts";
 
@@ -275,30 +276,12 @@ export function runMcp(opts: McpOptions): Promise<void> {
         const body = str(args.question, "question", true)!;
         const to = str(args.to, "to");
         const channel = str(args.channel, "channel");
-        // v4-13: MCP is HTTP-only, so it checks /api/health itself and refuses BEFORE creating an
-        // Order. A silent downgrade (a team broadcast, an escalation routed like a normal ask) is
-        // worse than an error (#110).
-        const h = await api<{ host: string; version?: string; features?: string[] }>("/api/health").catch(() => undefined);
-        const need = (feature: string, used: boolean, effect: string): void => {
-          if (!used) return;
-          if (Array.isArray(h?.features) && h.features.includes(feature)) return;
-          throw new ToolError(`${h?.host ?? "this daemon"} (cafe ${h?.version ?? "unknown"}) does not support ${feature}; ${effect}. If that Host already runs a newer cafe, restart it there (cafe daemon restart); otherwise upgrade cafe on it first.`);
-        };
-        need("channels", !!channel, `channel #${channel} would be ignored`);
-        need("collect", args.collect === "all", "the first answer may close the thread instead of waiting for every target");
-        need("escalate", args.escalate === true, "the question would become a normal routed ask, not a sub-Thread to the parent");
-        if (to) {
-          const name = to.replace(/[#@].*$/, "");
-          const host = /@([a-zA-Z0-9_.-]+)$/.exec(to)?.[1];
-          const [teams, agents] = await Promise.all([
-            api<{ team: string; host: string }[]>("/api/teams").catch(() => []),
-            api<{ name: string; address: string; displayName?: string }[]>("/api/agents").catch(() => []),
-          ]);
-          // An agent name wins over a team name (the daemon's own resolution order).
-          const agentHit = agents.some((a) => a.address === to || a.name === name || a.displayName === name);
-          const teamHit = !agentHit && teams.some((t) => t.team === name && (!host || t.host === host));
-          need("team-sessions", teamHit, `to: ${to} would reach every member instead of the orchestrator`);
-        }
+        // Protocol 2 (#319 v10 B1): MCP is HTTP-only, so it checks /api/health itself and refuses
+        // a daemon on another protocol BEFORE creating an Order. The server outlives daemon
+        // restarts, so the one check runs per ask (it replaced one health read per ask).
+        const h = await api<{ host: string; version?: string; protocolVersion?: number }>("/api/health").catch(() => undefined);
+        const mismatch = h && protocolMismatch(h);
+        if (mismatch) throw new ToolError(mismatch);
         const files = Array.isArray(args.attachments) ? args.attachments.map((f) => str(f, "attachment", true)!) : [];
         const attachments: Attachment[] = [];
         for (const file of files) attachments.push(await upload(file));

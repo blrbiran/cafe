@@ -309,8 +309,6 @@ type WrittenEvent = {
   tracking: Tracking | undefined;
 };
 
-/** Events per threadBackfill request, so a long outage is not one huge frame. */
-const BACKFILL_BATCH = 500;
 /** In-memory caches are bounded so a long-running Daemon does not grow with history (#31). */
 function cacheLimit(name: string, fallback: number): number {
   const n = Number(process.env[name]);
@@ -3439,7 +3437,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const tracked = this.tracking.get(prior.orderId);
       const open = tracked?.state.status === "open" && tracked.order.threadId === prior.threadId ? tracked : undefined;
       if (p.replaceOrderId && !open) throw new RpcError("stale_order", "the Order selected for replacement is no longer open");
-      if (open && !p.replace && !p.replaceOrderId) {
+      if (open && !p.replaceOrderId) {
         throw new RpcError("thread_busy", `the previous question in this thread is still open; wait or run \`cafe cancel ${prior.threadId}\``);
       }
       if (open) {
@@ -4724,8 +4722,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * guessed time window. Each dirty Thread is pulled origin by origin; the cursor advances as a
    * page applies, so a break mid-way resumes from the last applied event.
    *
-   * A peer that does not advertise `ordered-replication-v1` still gets the old push, so a mixed
-   * network degrades instead of failing (the method is capability-gated on both ends).
+   * Protocol 2 dropped the pre-Round-89 push (`thread/backfill`); every peer pulls by position.
    */
   private async flushBackfill(): Promise<void> {
     // Round 91: a root handshake resolved after `stop()` used to call into a closed Store
@@ -4734,7 +4731,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (this.stopped) return;
     if (this.isRoot) return this.pullFromChildren();
     if (!this.uplink || !this.rootOnline) return;
-    if (!this.rootSupports("ordered-replication-v1")) return this.flushBackfillLegacy();
+    if (!this.rootSupports("ordered-replication-v1")) return;
     // The child's own dirty set (Threads it wrote while the Root was away) plus every Thread it
     // holds; the peer distinguishes "behind" from "already here" by comparing maxima.
     // Round 91 (#319 v8 A5): one batch query, not one per dirty Thread.
@@ -4801,39 +4798,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // the shutdown has closed.
     if (this.stopped) return;
     if (applied) this.log(`pulled ${applied} event(s) from reconnecting Hosts`);
-  }
-
-  /** Pre-cursor peers: push the whole dirty Thread (the receiver dedupes by event id). */
-  private async flushBackfillLegacy(): Promise<void> {
-    for (const [id] of [...this.backfill]) {
-      if (!this.rootOnline) return;
-      const meta = this.metas.get(id) ?? this.store.threads.get(id);
-      try {
-        let rejected = false;
-        if (meta) {
-          const events = this.store.readEvents(meta.file).filter((event) => !this.tlsContext?.network || event.eventHostId === this.hostId);
-          for (let i = 0; i < events.length; i += BACKFILL_BATCH) {
-            try {
-              await this.uplink!.request(Methods.threadBackfill, { events: events.slice(i, i + BACKFILL_BATCH) }, 30_000);
-            } catch (error) {
-              if (!(error instanceof RpcError) || error.code !== "event_rejected") throw error;
-              rejected = true;
-              this.log(`backfill of ${id} retained for review: ${error.message}`);
-            }
-          }
-        }
-        if (!rejected) {
-          // Round 91 (#319 v8): the batched requests above can await past a `stop()`. The Store is
-          // closed by then, so neither the dirty set nor its persistence may run.
-          if (this.stopped) return;
-          this.backfill.delete(id);
-          this.saveBackfill();
-        }
-      } catch (err) {
-        this.log(`backfill of ${id} failed: ${(err as Error).message}`);
-        return;
-      }
-    }
   }
 
   /** Pull every dirty Thread to the Root's positions. Called on reconnect and by the retry timer. */
@@ -6615,26 +6579,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         return { events: this.store.readOrderEvents(meta.file, meta.clarification.orderId).slice(0, 8) };
       }
       return this.thread(p.threadId, { limit: Math.min(200, Math.max(1, Number(p.limit) || 100)), before: p.before });
-    });
-    // Pre-Round-89 peers still push a window; this handler exists only for them and is a no-op for
-    // current ones, which pull by position. Deduplication is now a primary-key lookup per id: the
-    // old path read the Thread back to `min(at) - 10 min`, so a wide window cost a full re-decode.
-    peer.on(Methods.threadBackfill, (x: { events: ThreadEnvelope[] }) => {
-      const first = x.events[0];
-      const meta = first ? (this.metas.get(first.threadId) ?? this.store.threads.get(first.threadId)) : undefined;
-      const known = meta ? this.store.existingEventIds(meta.file, x.events.map((e) => e.eventId)) : new Set<string>();
-      let rejected: RpcError | undefined;
-      for (const env of x.events) {
-        if (known.has(env.eventId)) continue;
-        try {
-          this.recordEvent(env, { from: peer, skipTrack: true });
-        } catch (error) {
-          if (!peer.hostIdentity || !(error instanceof RpcError) || !["bad_identity", "bad_assignment", "bad_request"].includes(error.code)) throw error;
-          rejected ??= error;
-        }
-      }
-      if (rejected) throw new RpcError("event_rejected", rejected.message);
-      return {};
     });
     peer.on(Methods.routeDecide, async (x: { order: Order; candidates: string[]; broadcast?: boolean }) => {
       const cands = x.candidates.map((id) => this.registry.get(id)).filter((r): r is AgentRecord => !!r);

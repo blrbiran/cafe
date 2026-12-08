@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parse, stringify } from "yaml";
 import { formatApiError } from "../packages/cli/src/errors.ts";
+import { PROTOCOL_VERSION } from "../packages/protocol/src/version.ts";
 import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
 
 const BIN = resolve(import.meta.dirname, "../packages/cli/bin/cafe.js");
@@ -832,7 +833,7 @@ describe("cafe wait cancellation is honest (#60)", () => {
     const server = http.createServer((req, res) => {
       const url = req.url ?? "/";
       calls.push(`${req.method} ${url}`);
-      if (url.startsWith("/api/health")) return res.end(JSON.stringify({ ok: true, host: "stub", pid: 1, isRoot: true, version: "0.1.4" }));
+      if (url.startsWith("/api/health")) return res.end(JSON.stringify({ ok: true, host: "stub", pid: 1, isRoot: true, version: "0.1.4", protocolVersion: PROTOCOL_VERSION }));
       if (url.startsWith("/api/agents")) return res.end("[]");
       if (url === "/api/orders") return res.end(JSON.stringify({ threadId: "t1", orderId: "o1", decision: { mode: "unicast", reason: "stub" } }));
       if (url.endsWith("/cancel")) {
@@ -886,7 +887,7 @@ describe("cafe wait cancellation is honest (#60)", () => {
     const server = http.createServer((req, res) => {
       const url = req.url ?? "/";
       res.setHeader("content-type", "application/json");
-      if (url.startsWith("/api/health")) return res.end(JSON.stringify({ ok: true, host: "stub", pid: 1, isRoot: true, version: "0.2.0" }));
+      if (url.startsWith("/api/health")) return res.end(JSON.stringify({ ok: true, host: "stub", pid: 1, isRoot: true, version: "0.2.0", protocolVersion: PROTOCOL_VERSION }));
       if (url.startsWith("/api/agents")) return res.end("[]");
       if (url === "/api/threads?parent=t1") return res.end("[]");
       if (url === "/api/threads/t1") return res.end(JSON.stringify({ meta: { threadId: "t1", orderId: "o1", taskStatus: "awaiting_report", status: "done" }, events: [] }));
@@ -923,8 +924,8 @@ describe("cafe wait cancellation is honest (#60)", () => {
   });
 });
 
-describe("mixed-release preflights (v4-12)", () => {
-  /** A pre-v4-11 Daemon: no feature list, no /api/teams. Records every request. */
+describe("protocol preflight (#319 v10 B1)", () => {
+  /** A protocol-1 Daemon: no protocolVersion in /api/health, no /api/teams. Records every request. */
   async function oldDaemon() {
     const http = await import("node:http");
     const calls: string[] = [];
@@ -947,11 +948,12 @@ describe("mixed-release preflights (v4-12)", () => {
     return { addr: `127.0.0.1:${(server.address() as { port: number }).port}`, calls };
   }
 
-  it("refuses a channel on an old daemon before creating the order (v4-13 hard reject)", async () => {
+  it("refuses an ask on a protocol-1 daemon before creating the order", async () => {
     const { addr, calls } = await oldDaemon();
     const r = await cafeAsync(home(), addr, "ask", "--channel", "dev", "--async", "hello");
     expect(r.status, r.stderr).not.toBe(0);
-    expect(r.stderr).toContain("does not advertise channels");
+    expect(r.stderr).toContain("protocol_mismatch");
+    expect(r.stderr).toContain("npm i -g @blrbiran/cafe@latest");
     expect(calls).not.toContain("POST /api/orders");
   });
 
@@ -961,7 +963,7 @@ describe("mixed-release preflights (v4-12)", () => {
     const requests: string[] = [];
     const server = http.createServer((req, res) => {
       res.setHeader("content-type", "application/json");
-      if (req.url === "/api/health") return res.end(JSON.stringify({ ok: true, host: "stub", isRoot: true, features: ["teams", "team-sessions"] }));
+      if (req.url === "/api/health") return res.end(JSON.stringify({ ok: true, host: "stub", isRoot: true, protocolVersion: PROTOCOL_VERSION, features: ["teams", "team-sessions"] }));
       if (req.method === "DELETE" && req.url?.startsWith("/api/baristas?")) {
         requests.push(req.url);
         return res.end(JSON.stringify({ stopped: 1 }));
@@ -982,7 +984,7 @@ describe("mixed-release preflights (v4-12)", () => {
     const { addr, calls } = await oldDaemon();
     const r = await cafeAsync(home(), addr, "team", "stop");
     expect(r.status).not.toBe(0);
-    expect(r.stderr).toContain("team commands are unavailable");
+    expect(r.stderr).toContain("protocol_mismatch");
     expect(calls.some((c) => c.startsWith("DELETE /api/baristas"))).toBe(false);
   });
 });
