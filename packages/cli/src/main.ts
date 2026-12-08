@@ -10,16 +10,22 @@ import { Command, CommanderError } from "commander";
 import { afterCancelEventIds, headlessDialogCancellationText, isOrchestratorDuty, waitingText, cancelWaitingLines, memberAccess, onlineVersions, declineStartedNote, orderReplyView, recordedAddresses, renderTeamPlaybook, SUBTHREAD_REPLY_CHARS, subthreadReplyNote, type AgentRecord, type CancelResult, type DaemonRecord, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { CafeSseDecoder } from "@cafe/protocol/sse";
-import { assertDaemonAddress, cafeHome, CONFIG_KEYS, configApplyMode, configKeyPath, isConfigKey, configInitialized, homeId, defaultExtensionPath, diffConfig, discoverRoots, formatRoutingStats, listRouterModels, loadConfig, runDaemon, saveConfig, setConfigValue, type RoutingStats, type WorkerInfo } from "@cafe/daemon";
+// Round 92 (#319 v9): import the light modules directly. The `@cafe/daemon` barrel loads the whole daemon
+// (≈175 ms of the CLI's 250 ms start in a source run); the three commands that need it import it lazily.
+import { cafeHome, CONFIG_KEYS, configApplyMode, configKeyPath, isConfigKey, configInitialized, homeId, diffConfig, loadConfig, saveConfig, setConfigValue } from "../../daemon/src/config.ts";
+import { defaultExtensionPath } from "../../daemon/src/paths.ts";
+import { formatRoutingStats, type RoutingStats } from "../../daemon/src/routing-stats.ts";
+import type { WorkerInfo } from "../../daemon/src/supervisor.ts";
 import { fingerprintOf, generateHostKeyPair, hostIdFromCertificate, issuedBy, issueLeaf, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, sanList } from "../../daemon/src/tls/certs.ts";
 import { ensureCaAsync, readLeaf, tlsPaths, writeLeaf } from "../../daemon/src/tls/store.ts";
 import { normalizeFingerprint, readTlsConfig } from "../../daemon/src/tls/trust.ts";
 import { discoverTls, enrollHostFromRoot, trustCaForClient, tlsAddressOf } from "../../daemon/src/tls/bootstrap.ts";
 import { daemonHttpUrl } from "@cafe/protocol/urls";
+import { cafeFileIsGitTracked } from "./init.ts";
 import { isLoopbackDaemon, pinnedRootRequest, type DaemonRequest } from "./daemon-http.ts";
 import { follow as followRun } from "./follow.ts";
 import { readCafeFile, tuiAccessNotice, CAFE_FILE_NAME } from "@cafe/protocol/cafe-file";
-import { joinAddresses, joinCommandsFor } from "@cafe/daemon";
+import { assertDaemonAddress, joinAddresses, joinCommandsFor } from "../../daemon/src/net/addresses.ts";
 import { formatThreadRow, mirrorText } from "./thread-row.ts";
 import { inviteText, joinText } from "./join-text.ts";
 import { tlsLine } from "./tls-line.ts";
@@ -29,18 +35,12 @@ import { threadOutcome } from "./team-status.ts";
 import { uploadAttachment as uploadArtifact } from "./artifacts.ts";
 import { PRESETS, presetCommand, serve } from "./serve.ts";
 import { BRIDGED_AGENTS, runBridge, type AgentKind } from "./bridge/barista.ts";
-import { runSessionHost, type HostMessage } from "./bridge/session-host.ts";
-import { CodexTuiEngine } from "./bridge/codex-tui.ts";
+import type { HostMessage } from "./bridge/session-host.ts";
 import { copyOfSyncedRoot, defaultAccessNotice, discoverTeamRoster, memberAccessNote, rosterDriftBlock, skippedTeamRosterWarning, syncedRosterAt, teamRosterNotFound, type LocalTeamRoster, type SyncedRoster } from "./team-roster.ts";
-import { cafeFileIsGitTracked, runInit } from "./init.ts";
 import { describePiInstall, extensionFreshness, freshnessAdvice, loadsExtension, memberFreshnessNote, toolProblemNote, extensionPackageDir, installPiExtension, ompExtensionCommand, ompExtensionState, piExtensionState, removePiExtension, summarizeProcessError } from "./extension.ts";
-import { doctorSummary, runDoctor } from "./doctor.ts";
 import { quoteShellArg } from "./shell.ts";
 import { claudeCommandPath, claudeCommandState, commandsStatus, installClaudeCommand, uninstallClaudeCommand } from "./commands.ts";
-import { claudePluginPlan, claudePluginState, MARKETPLACE as CLAUDE_MARKETPLACE, PLUGIN as CLAUDE_PLUGIN, pluginSource, writeClaudePlugin } from "./claude-plugin.ts";
-import { mcpInstallCommands, runMcp, runMcpInstall } from "./mcp.ts";
-import { installService, serviceFile, servicePath, startInstalledService, uninstallService } from "./service.ts";
-import { applyUpdate, checkUpdate, rollbackUpdate, updateStatus } from "./update.ts";
+import { MARKETPLACE as CLAUDE_MARKETPLACE, PLUGIN as CLAUDE_PLUGIN } from "./claude-plugin.ts";
 import { addConnectorCommands } from "./connector.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -349,7 +349,7 @@ async function ensureDaemon(opts: { root?: boolean } = {}): Promise<void> {
     );
   }
   // Autostart installed for this home: let launchd/systemd run it so it stays supervised.
-  if (startInstalledService(home)) {
+  if ((await import("./service.ts")).startInstalledService(home)) {
     for (let i = 0; i < 50; i++) {
       await new Promise((r) => setTimeout(r, 100));
       if (await healthy()) return;
@@ -605,7 +605,7 @@ program
   .option("--force", "replace a standalone identity after saving a backup (preserves team rosters)")
   .option("--gitignore", "add .cafe to this directory's .gitignore")
   .action(async (dir: string | undefined, o) => {
-    const res = await runInit({ dir, name: o.name, description: o.description, tags: o.tags, scope: o.scope, role: o.role, concurrency: o.concurrency, yes: o.yes, force: o.force, gitignore: o.gitignore });
+    const res = await (await import("./init.ts")).runInit({ dir, name: o.name, description: o.description, tags: o.tags, scope: o.scope, role: o.role, concurrency: o.concurrency, yes: o.yes, force: o.force, gitignore: o.gitignore });
     const result = res.gitignoreOnly
       ? res.gitignoreFile ? `added ${CAFE_FILE_NAME} to ${res.gitignoreFile}` : `${res.file} is already ignored`
       : res.backupFile ? `replaced ${res.file}\nbackup: ${res.backupFile}` : `created ${res.file}`;
@@ -655,7 +655,7 @@ update
   .command("status")
   .description("current / lastGood / pending release and the running daemon")
   .action(async () => {
-    const s = await updateStatus(cafeHome(), base());
+    const s = await (await import("./update.ts")).updateStatus(cafeHome(), base());
     const lines = [
       `current:  ${s.current ?? "(none)"}${s.currentTarget ? ` -> ${s.currentTarget}` : ""}`,
       `lastGood: ${s.lastGood ?? "(none)"}`,
@@ -669,7 +669,7 @@ update
   .command("check")
   .description("running version vs the latest published version")
   .action(async () => {
-    const c = await checkUpdate(base());
+    const c = await (await import("./update.ts")).checkUpdate(base());
     out(`running: ${c.running ?? "not running"}\nlatest:  ${c.latest ?? "(npm unreachable)"}\n${c.upToDate ? "up to date" : c.latest ? "an update is available: cafe update apply --version " + c.latest : ""}`, c);
   });
 update
@@ -691,8 +691,8 @@ update
     }
     if (!file) throw new Error("give --file <tgz> or --version <x>");
     try {
-      const r = await applyUpdate({ home: cafeHome(), base: base(), file, sha256: o.sha256, drainTimeoutMs: Math.max(0, o.timeout) * 1000 });
-      const svc = serviceFile({ platform: process.platform, node: process.execPath, bin: "", cafeHome: cafeHome(), path: "" });
+      const r = await (await import("./update.ts")).applyUpdate({ home: cafeHome(), base: base(), file, sha256: o.sha256, drainTimeoutMs: Math.max(0, o.timeout) * 1000 });
+      const svc = (await import("./service.ts")).serviceFile({ platform: process.platform, node: process.execPath, bin: "", cafeHome: cafeHome(), path: "" });
       const serviceNote =
         r.ok && existsSync(svc.file) && !readFileSync(svc.file, "utf8").includes(join(cafeHome(), "current", "bin", "cafe.js"))
           ? "\nautostart still points at the old entry; run `cafe daemon install` to point it at current"
@@ -710,7 +710,7 @@ update
   .command("rollback")
   .description("switch back to the last-known-good release and restart")
   .action(async () => {
-    const r = await rollbackUpdate({ home: cafeHome(), base: base() });
+    const r = await (await import("./update.ts")).rollbackUpdate({ home: cafeHome(), base: base() });
     out(`rollback ${r.ok ? "ok" : "FAILED"}: → ${r.to}\nhealth: ${r.health.ok ? r.health.version : r.health.error}`, r);
     if (!r.ok) process.exitCode = 1;
   });
@@ -729,6 +729,7 @@ daemon
   .option("--root", "run as the Root Daemon")
   .option("--port <port>", "listen port", Number)
   .action(async (o) => {
+    const { runDaemon } = await import("@cafe/daemon");
     const running = await runDaemon({ mode: o.root ? "root" : undefined, port: o.port, version: cafeVersion() });
     const stop = async () => {
       await running.stop();
@@ -841,12 +842,12 @@ daemon
     // After a controlled update, `current` is the release the service should run;
     // before any update there is no `current`, so use this CLI's own entry.
     const currentBin = join(cafeHome(), "current", "bin", "cafe.js");
-    const f = serviceFile({
+    const f = (await import("./service.ts")).serviceFile({
       platform: process.platform,
       node: process.execPath,
       bin: existsSync(currentBin) ? currentBin : join(here, "..", "bin", "cafe.js"),
       cafeHome: cafeHome(),
-      path: servicePath(process.env.PATH),
+      path: (await import("./service.ts")).servicePath(process.env.PATH),
     });
     if (o.dryRun) return out(`# ${f.file}\n${f.content}\n# then: ${f.load.map((c) => c.join(" ")).join(" && ")}`, f);
     if (o.root) setConfigValue("mode", "root");
@@ -855,16 +856,16 @@ daemon
       await api("/api/shutdown", { method: "POST" });
       for (let i = 0; i < 50 && (await healthy()); i++) await new Promise((r) => setTimeout(r, 100));
     }
-    installService(f);
+    (await import("./service.ts")).installService(f);
     for (let i = 0; i < 50 && !(await healthy()); i++) await new Promise((r) => setTimeout(r, 100));
     out(`installed ${f.file}; daemon ${(await healthy()) ? "running" : "not answering yet, see ~/.cafe/daemon.log"}`, { file: f.file });
   });
 daemon
   .command("uninstall")
   .description("stop starting the daemon at login (also stops it)")
-  .action(() => {
-    const f = serviceFile({ platform: process.platform, node: process.execPath, bin: "", cafeHome: cafeHome(), path: "" });
-    out(uninstallService(f) ? `removed ${f.file}` : "autostart was not installed", { file: f.file });
+  .action(async () => {
+    const f = (await import("./service.ts")).serviceFile({ platform: process.platform, node: process.execPath, bin: "", cafeHome: cafeHome(), path: "" });
+    out((await import("./service.ts")).uninstallService(f) ? `removed ${f.file}` : "autostart was not installed", { file: f.file });
   });
 daemon
   .command("status")
@@ -1858,6 +1859,7 @@ root
   .description("look for Root Daemons on the local network (mDNS)")
   .option("--timeout <ms>", "how long to listen", Number, 2000)
   .action(async (o) => {
+    const { discoverRoots } = await import("../../daemon/src/discovery.ts");
     const found = await discoverRoots(o.timeout);
     out(
       found.length ? found.map((r) => `${r.host.padEnd(20)} ${r.addr}    cafe root set ${r.addr}`).join("\n") : "(no root found on the local network)",
@@ -2015,6 +2017,7 @@ router
   .argument("[search]")
   .description("list the provider/model ids pi knows (optionally filtered)")
   .action(async (search?: string) => {
+    const { listRouterModels } = await import("../../daemon/src/router.ts");
     const models = await listRouterModels(search);
     out(models.join("\n") || "(no models found)", models);
   });
@@ -2072,7 +2075,7 @@ barista
     // looking, instead of only inside the supervised worker whose error nobody sees (#82). A remote
     // daemon's directory is not on this machine, so only a local daemon is checked here.
     if (o.tui && localDaemon()) {
-      const engine = new CodexTuiEngine({ dir, thread: o.thread, access: "read-only" });
+      const engine = new (await import("./bridge/codex-tui.ts")).CodexTuiEngine({ dir, thread: o.thread, access: "read-only" });
       const probe = await engine.probe();
       await engine.close().catch(() => {});
       if (!probe.ok) throw new Error(`cannot start a Codex TUI barista: ${probe.error}\nnext: start codex in ${dir} (or pass --thread <id>) and run this command again`);
@@ -2754,7 +2757,7 @@ program
       if (process.ppid !== parent) void quit();
     }, 2000).unref();
     if (!process.env.CAFE_DAEMON) await ensureDaemon();
-    ({ stop } = await runSessionHost({
+    ({ stop } = await (await import("./bridge/session-host.ts")).runSessionHost({
       agent: o.agent,
       dir: o.dir,
       daemon: base().replace(/^https?:\/\//, ""),
@@ -2770,16 +2773,16 @@ const mcp = program
   .option("--as <name>", "customer name shown to others (default: the MCP client's name)")
   .option("--operator", "enable local cafe_reply operator overrides")
   .action(async (o) => {
-    await runMcp({ base: base(), request: daemonRequest, token: process.env.CAFE_TOKEN, ownerKey: mcpOwnerKey(), orderOwnerKey: orderOwnerKey(), ...(o.operator ? { operatorKey: localOperatorKey() } : {}), ensure: ensureDaemon, as: o.as, version: cafeVersion() });
+    await (await import("./mcp.ts")).runMcp({ base: base(), request: daemonRequest, token: process.env.CAFE_TOKEN, ownerKey: mcpOwnerKey(), orderOwnerKey: orderOwnerKey(), ...(o.operator ? { operatorKey: localOperatorKey() } : {}), ensure: ensureDaemon, as: o.as, version: cafeVersion() });
   });
 mcp
   .command("install")
   .description("register `cafe mcp` with Claude Code and/or Codex (user scope)")
   .option("--client <name>", "claude, codex or all", "all")
   .option("--dry-run", "print the commands without running them")
-  .action((o) => {
+  .action(async (o) => {
     if (!["claude", "codex", "all"].includes(o.client)) throw new Error("--client must be claude, codex or all");
-    const cmds = mcpInstallCommands([process.execPath, join(here, "..", "bin", "cafe.js"), "mcp"]);
+    const cmds = (await import("./mcp.ts")).mcpInstallCommands([process.execPath, join(here, "..", "bin", "cafe.js"), "mcp"]);
     const chosen = (o.client === "all" ? ["claude", "codex"] : [o.client]) as ("claude" | "codex")[];
     const results: { client: string; command: string; status: string }[] = [];
     for (const c of chosen) {
@@ -2789,7 +2792,7 @@ mcp
         results.push({ client: c, command: shown, status: "dry-run" });
         continue;
       }
-      const status = runMcpInstall(c, cmd, (argv) => spawnSync(argv[0]!, argv.slice(1), { encoding: "utf8" }));
+      const status = (await import("./mcp.ts")).runMcpInstall(c, cmd, (argv) => spawnSync(argv[0]!, argv.slice(1), { encoding: "utf8" }));
       results.push({ client: c, command: shown, status });
     }
     out(results.map((r) => `${r.client}: ${r.status}\n  ${r.command}`).join("\n"), results);
@@ -2800,11 +2803,11 @@ claudeCmd
   .command("install")
   .description("install the cafe plugin into Claude Code (user scope, from a local marketplace in CAFE_HOME)")
   .option("--dry-run", "print what would be written and run")
-  .action((o) => {
-    const plan = claudePluginPlan(cafeHome(), [process.execPath, join(here, "..", "bin", "cafe.js")]);
+  .action(async (o) => {
+    const plan = (await import("./claude-plugin.ts")).claudePluginPlan(cafeHome(), [process.execPath, join(here, "..", "bin", "cafe.js")]);
     const shown = plan.commands.map((c) => c.join(" "));
-    if (o.dryRun) return out([`write ${plan.marketplace} (plugin from ${pluginSource()}, cafe.json argv ${plan.argv.join(" ")})`, ...shown].join("\n"), { ...plan, dryRun: true });
-    writeClaudePlugin(plan);
+    if (o.dryRun) return out([`write ${plan.marketplace} (plugin from ${(await import("./claude-plugin.ts")).pluginSource()}, cafe.json argv ${plan.argv.join(" ")})`, ...shown].join("\n"), { ...plan, dryRun: true });
+    (await import("./claude-plugin.ts")).writeClaudePlugin(plan);
     const results: string[] = [`wrote ${plan.marketplace}`];
     let failed = 0;
     for (const cmd of plan.commands) {
@@ -2962,8 +2965,8 @@ const commandsCmd = program.command("commands").description("slash-command entry
 commandsCmd
   .command("status")
   .description("show each host's /cafe or $cafe entry point and whether it is installed")
-  .action(() => {
-    const rows = commandsStatus({ userHome: homedir(), claudePlugin: claudePluginState() });
+  .action(async () => {
+    const rows = commandsStatus({ userHome: homedir(), claudePlugin: (await import("./claude-plugin.ts")).claudePluginState() });
     out(rows.map((r) => `${r.agent.padEnd(7)} ${r.entry.padEnd(10)} ${r.status.padEnd(11)} ${r.detail}`).join("\n"), rows);
   });
 
@@ -3028,9 +3031,9 @@ program
   .command("doctor")
   .description("check daemon, identity, extension, skill and root; print the next command")
   .action(async () => {
-    const res = await runDoctor({ base: base(), home: cafeHome(), cwd: process.cwd(), token: process.env.CAFE_TOKEN ?? loadConfig().token });
+    const res = await (await import("./doctor.ts")).runDoctor({ base: base(), home: cafeHome(), cwd: process.cwd(), token: process.env.CAFE_TOKEN ?? loadConfig().token });
     const lines = res.checks.map((c) => `${c.level.padEnd(4)} ${c.name.padEnd(9)} ${c.detail}${c.next ? `\n     next: ${c.next}` : ""}`);
-    lines.push(doctorSummary(res.checks));
+    lines.push((await import("./doctor.ts")).doctorSummary(res.checks));
     out(lines.join("\n"), { ok: res.ok, checks: res.checks });
     if (!res.ok) process.exitCode = 1;
   });
