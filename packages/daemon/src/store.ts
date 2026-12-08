@@ -307,43 +307,8 @@ export class Store {
         accepted_at INTEGER NOT NULL,
         record_json TEXT NOT NULL
       );
-      -- Round 83 (#319 route B): a derived, disposable order-facts projection. Written after a
-      -- successful journal append in the same synchronous call; never authorization evidence; dropped
-      -- whenever its signature no longer describes the journal bytes.
-      CREATE TABLE IF NOT EXISTS order_facts (
-        order_id TEXT PRIMARY KEY,
-        thread_id TEXT NOT NULL,
-        host TEXT,
-        creation_event_id TEXT, creation_at INTEGER, creation_offset INTEGER,
-        final_reply_event_id TEXT, final_reply_at INTEGER, final_reply_offset INTEGER,
-        has_report INTEGER NOT NULL DEFAULT 0,
-        close_event_id TEXT, close_status TEXT, close_at INTEGER, close_offset INTEGER,
-        replaced_by_event_id TEXT, replaced_by_order_id TEXT, replaced_by_offset INTEGER
-      );
-      CREATE INDEX IF NOT EXISTS order_facts_thread ON order_facts(thread_id);
-      CREATE TABLE IF NOT EXISTS order_deliveries (
-        order_id TEXT NOT NULL, agent_id TEXT NOT NULL, host TEXT NOT NULL,
-        delivered_event_id TEXT, delivered_at INTEGER, delivered_offset INTEGER, protected INTEGER NOT NULL DEFAULT 0,
-        last_reply_event_id TEXT, last_reply_at INTEGER, last_reply_offset INTEGER,
-        PRIMARY KEY(order_id, agent_id, host)
-      );
-      CREATE TABLE IF NOT EXISTS thread_journal (
-        thread_id TEXT PRIMARY KEY, file TEXT NOT NULL,
-        signature TEXT NOT NULL, appended_bytes INTEGER NOT NULL, updated_at INTEGER NOT NULL,
-        -- 1 only when the projection above was derived from every byte of the file (a rebuild, or a
-        -- file this Store has tracked since its first byte). Absence of a row is authoritative only
-        -- then; otherwise a missing row means "not indexed", never "not present".
-        complete INTEGER NOT NULL DEFAULT 0
-      );
-      CREATE TABLE IF NOT EXISTS subthread_closed (
-        child_thread_id TEXT PRIMARY KEY, parent_thread_id TEXT NOT NULL,
-        event_id TEXT NOT NULL, at INTEGER NOT NULL, offset INTEGER
-      );
-      CREATE TABLE IF NOT EXISTS projection_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS event_offsets (event_id TEXT PRIMARY KEY, file TEXT NOT NULL, offset INTEGER NOT NULL);
-      -- Round 84 (#319 route B, P2): the event authority. A thread whose thread_journal.authority
-      -- is 'sqlite' is answered from here instead of the JSONL file; JSONL stays synchronously
-      -- double-written so the file is always an exact copy, never a lagging export.
+      -- Round 84 (#319 route B, P2): the event authority. Round 95: the only one — the JSONL files
+      -- are a one-way mirror written from these rows (journal-mirror.ts).
       CREATE TABLE IF NOT EXISTS events (
         event_id TEXT PRIMARY KEY,
         thread_id TEXT NOT NULL,
@@ -573,10 +538,16 @@ export class Store {
     // every 1,000-row page re-sorted every matching row: 4.3 s to start on 20,000 Threads. One
     // range on the generated `terminal` column keeps each page an index seek.
     this.db.exec("CREATE INDEX IF NOT EXISTS threads_terminal_created ON threads(terminal, created_at, thread_id)");
-    // Round 84: which authority answers a thread's reads. Existing threads (no row in thread_journal
-    // yet, or rows written before this column) default to 'jsonl' — today's behavior.
-    const journalCols = new Set((this.db.prepare("PRAGMA table_info(thread_journal)").all() as { name: string }[]).map((c) => c.name));
-    if (!journalCols.has("authority")) this.db.exec("ALTER TABLE thread_journal ADD COLUMN authority TEXT NOT NULL DEFAULT 'jsonl'");
+    // Round 95 (#319 v11 §3.4): the Round 83/84 projection tables were never read or written after
+    // Round 85 (`events` is the only read model); existing homes drop them once.
+    this.db.exec(`
+      DROP TABLE IF EXISTS order_facts;
+      DROP TABLE IF EXISTS order_deliveries;
+      DROP TABLE IF EXISTS thread_journal;
+      DROP TABLE IF EXISTS subthread_closed;
+      DROP TABLE IF EXISTS projection_meta;
+      DROP TABLE IF EXISTS event_offsets;
+    `);
     this.ensureEventColumns();
     this.rebuildEventTotalsIfNeeded();
     // Round 91 (#319 v8 A8): a Store opened on an existing home must know its starting export
@@ -1874,12 +1845,6 @@ export class Store {
     const delIndexed = this.db.prepare("DELETE FROM search_indexed WHERE thread_id = ?");
     const delSessions = this.db.prepare("DELETE FROM agent_sessions WHERE thread_id = ?");
     const delArtifacts = this.db.prepare("DELETE FROM artifacts WHERE thread_id = ?");
-    // Round 83: the derived order-facts rows die with their Thread. A leftover row would let a
-    // rebuild resurrect facts for a journal file that no longer exists.
-    const delProjectionFacts = this.db.prepare("DELETE FROM order_facts WHERE thread_id = ?");
-    const delProjectionDeliveries = this.db.prepare("DELETE FROM order_deliveries WHERE order_id IN (SELECT order_id FROM order_facts WHERE thread_id = ?)");
-    const delProjectionJournal = this.db.prepare("DELETE FROM thread_journal WHERE thread_id = ?");
-    const delProjectionChildren = this.db.prepare("DELETE FROM subthread_closed WHERE parent_thread_id = ?");
     const delAssignments = this.db.prepare("DELETE FROM order_assignments WHERE thread_id = ?");
     // Round 84/85: the event authority and its export watermark die with their Thread, in the same
     // transaction. A stale `journal_export` row would make a recreated Thread skip its export.
@@ -1916,10 +1881,6 @@ export class Store {
         delIndexed.run(m.threadId);
         delSessions.run(m.threadId);
         delArtifacts.run(m.threadId);
-        delProjectionDeliveries.run(m.threadId);
-        delProjectionFacts.run(m.threadId);
-        delProjectionJournal.run(m.threadId);
-        delProjectionChildren.run(m.threadId);
         delAssignments.run(m.threadId);
         // Round 91 (#319 v8 A8): the Thread leaves with its watermark, so its slice of the lag leaves
         // too. Read the slice before the rows go.
