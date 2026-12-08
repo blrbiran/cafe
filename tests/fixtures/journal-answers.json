@@ -300,7 +300,11 @@
     },
     "readOrderResultMarkersO1": {
       "reported": true,
-      "finalReplyAt": 1735689600008
+      "finalReplyAt": 1735689600008,
+      "closedChildren": [
+        "child-t1"
+      ],
+      "finalReplyChildren": []
     },
     "readEventsPage3": {
       "events": [
@@ -607,7 +611,11 @@
     },
     "factsResultMarkers": {
       "reported": true,
-      "finalReplyAt": 1735689600008
+      "finalReplyAt": 1735689600008,
+      "closedChildren": [
+        "child-t1"
+      ],
+      "finalReplyChildren": []
     },
     "factsClose": {
       "eventId": "order.closed-o1-10",

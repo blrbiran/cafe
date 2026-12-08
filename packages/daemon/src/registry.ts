@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import type { AgentRecord, RegistryDelta } from "@cafe/protocol";
-import { channelsOf, DEFAULT_CHANNEL, parseAddress } from "@cafe/protocol";
+import { parseAddress } from "@cafe/protocol";
 
 /**
  * The Registry of all Agents. The Root owns the authoritative copy and bumps
@@ -79,32 +79,3 @@ export class Registry extends EventEmitter<{ delta: [RegistryDelta] }> {
   }
 }
 
-/**
- * v4-12 D5: an incapable routing peer must not learn an Agent it would mishandle — an old
- * Daemon's `eligible()` knows neither `observer` nor `channels`, so publishing an observer or a
- * channel-only member to it would let it select that Agent. The local registry keeps the record;
- * the peer simply does not see it until it upgrades (a new connection resyncs).
- * Round 92 (#319 v9 S4a): pure, moved here from `daemon.ts`.
- */
-export function publishableTo(rec: AgentRecord, features: readonly string[] | undefined): boolean {
-  const caps = features ?? [];
-  if (rec.observer && !caps.includes("digests")) return false;
-  if (!caps.includes("channels") && !channelsOf(rec).includes(DEFAULT_CHANNEL)) return false;
-  return true;
-}
-
-/**
- * The features `publishableTo` reads, as a key: peers with the same class see the same records.
- * Keep it in step with `publishableTo`.
- */
-export function publicationClass(features: readonly string[] | undefined): string {
-  const caps = features ?? [];
-  return `${caps.includes("digests") ? "d" : "-"}${caps.includes("channels") ? "c" : "-"}`;
-}
-
-/** The part of `delta` a peer with `features` may see; the same object when nothing is withheld. */
-export function deltaFor(delta: RegistryDelta, features: readonly string[] | undefined): RegistryDelta {
-  if (!delta.upsert.length) return delta;
-  const upsert = delta.upsert.filter((r) => publishableTo(r, features));
-  return upsert.length === delta.upsert.length ? delta : { ...delta, upsert };
-}

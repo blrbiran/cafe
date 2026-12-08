@@ -122,7 +122,7 @@ describe("cafe doctor", () => {
     const fake = createServer((req, res) => {
       res.setHeader("content-type", "application/json");
       if ((req.url ?? "").startsWith("/api/health")) {
-        return res.end(JSON.stringify({ ok: true, host: "hub", version: "0.2.0", protocolVersion: 2, isRoot: true, features: [] }));
+        return res.end(JSON.stringify({ ok: true, host: "hub", version: "0.2.0", protocolVersion: 3, isRoot: true, features: [] }));
       }
       if ((req.url ?? "").startsWith("/api/doctor")) {
         return res.end(JSON.stringify({

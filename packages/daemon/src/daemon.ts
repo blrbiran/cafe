@@ -121,7 +121,7 @@ import { ObserverDigests } from "./services/observer-digest.ts";
 import { Retention } from "./services/retention.ts";
 import { RosterCas } from "./services/roster-cas.ts";
 import { RoutingHints } from "./services/routing-hints.ts";
-import { deltaFor, publicationClass, publishableTo, Registry } from "./registry.ts";
+import { Registry } from "./registry.ts";
 import { LlmRouter, RulesRouter, piComplete, type Router } from "./router.ts";
 import { Store, type MissingEventAuthority } from "./store.ts";
 import type { HostInviteRecord } from "./store/hosts.ts";
@@ -561,7 +561,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private readonly assignmentRelayFixture: boolean;
   private readonly rosterAckFixture: boolean;
   /** One log line while a roster cannot be published to an old Root (v4-12 D8). */
-  private teamLocalLogged = false;
 
   /** Round 92 (#319 v9 S3): routing hints — own, the Root's, and the Root's push to children. */
   readonly hints: RoutingHints;
@@ -1033,6 +1032,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return this.isRoot ? [...this.features()] : [...this.rootFeatures];
   }
 
+  /** Round 97: a Root handshake happened (the Root's feature list arrived); a Root is always "handshaken". */
+  private get rootHandshaken(): boolean {
+    return this.isRoot || this.rootFeatures.length > 0;
+  }
+
   /** True when the connected Root advertises every feature in `need` (an absent list = none). */
   private rootSupports(...need: string[]): boolean {
     return this.isRoot || need.every((f) => this.rootFeatures.includes(f));
@@ -1313,6 +1317,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   private verifyHostHello(hello: { protocolVersion?: number; features?: string[]; hostId?: string; rootHostId?: string }, certificate: X509Certificate): string {
     if (hello.protocolVersion !== PROTOCOL_VERSION) throw new RpcError("protocol_mismatch", "remote Host uses a different protocol version");
+    // Kept in protocol 3: the TLS Host-authentication handshake is opted into explicitly, and a peer
+    // that does not claim it fails closed (tls-peer-pin), whatever its protocol number says.
     if (!hello.features?.includes("host-auth-v1")) throw new RpcError("host_auth_required", "upgrade and enroll the remote Host");
     const id = hostIdFromCertificate(certificate.toString());
     if (!id || hello.hostId !== id || hello.rootHostId !== this.rootHostId) throw new RpcError("bad_identity", "remote Host hello does not match the certificate or pinned Root");
@@ -1746,7 +1752,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const evidence = await this.readOrderResult(p.threadId, p.orderId, meta);
       if (!evidence?.result.order) throw new RpcError("not_found", "no matching Order this agent asked");
       const { result, declines } = evidence;
-      return { threadId: p.threadId, orderId: p.orderId, status: result.status, replies: result.replies, reports: result.reports, declines };
+      return { threadId: p.threadId, orderId: p.orderId, status: result.status, taskStatus: result.taskStatus, finalReplyAt: result.finalReplyAt, replies: result.replies, reports: result.reports, declines };
     });
     // v4-26 rev.3: a roster observer reads a Thread of its own roster channels. Identity fields are
     // client-supplied, so only a loopback connection plus this Host's authoritative roster authorize.
@@ -1918,7 +1924,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   private publishAgents(records: AgentRecord[]): void {
     if (this.isRoot) this.broadcastDelta(this.registry.upsert(records));
-    else if (this.rootOnline) this.uplink!.notify(Methods.registryUpsert, { records: records.filter((r) => publishableTo(r, this.rootFeatures)) });
+    else if (this.rootOnline) this.uplink!.notify(Methods.registryUpsert, { records });
     else this.registry.upsert(records); // Root down: keep a local view; resynced on reconnect.
   }
 
@@ -2005,7 +2011,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           ...(outcome ? { failedThreads: outcome.failed, doneThreads: outcome.done + outcome.cancelled } : {}),
           ...(threads.length ? { lastActivityAt: threads.reduce((max, m) => Math.max(max, m.lastActivityAt ?? m.createdAt), 0) } : {}),
           // Whether this roster reaches the Root; `partial` is about Thread metrics only (v4-12 D8).
-          rosterShared: this.isRoot || this.rootSupports("teams"),
+          rosterShared: this.isRoot || this.rootHandshaken,
         };
       });
   }
@@ -2176,7 +2182,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const { current, next } = stored;
     this.noteChannelConflict(next);
     this.notifyRosterChange(current, next, opts);
-    if (this.isRoot) for (const child of this.children.values()) if (child !== from && (child.meta.features as string[] | undefined)?.includes("teams")) child.notify(Methods.teamUpsert, { team: next });
+    if (this.isRoot) for (const child of this.children.values()) if (child !== from) child.notify(Methods.teamUpsert, { team: next });
   }
 
   private rosterState(peer: Peer, raw: unknown): TeamRosterStateResult {
@@ -2221,7 +2227,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.noteChannelConflict(item.next);
       this.notifyRosterChange(item.previous, item.next);
       for (const child of this.children.values()) {
-        if ((child.meta.features as string[] | undefined)?.includes("teams")) child.notify(Methods.teamUpsert, { team: item.next });
+        child.notify(Methods.teamUpsert, { team: item.next });
       }
     }
     return plan.result;
@@ -2409,14 +2415,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const team: TeamRecord = { team: rec.team, host: rec.host, channel: rec.teamChannel, members: [...members, member], revision, authoritative: false };
     this.storeTeam(team, undefined, { skipAgentId: rec.agentId });
     if (!this.isRoot && this.rootOnline) {
-      if (this.rootSupports("teams")) {
-        this.teamLocalLogged = false;
-        const saved = this.rosterBook.get(key);
-        if (saved) this.uplink!.notify(Methods.teamUpsert, { team: saved });
-      } else if (!this.teamLocalLogged) {
-        this.teamLocalLogged = true;
-        this.log("root does not advertise teams; rosters stay local (cafe team status shows this)");
-      }
+      const saved = this.rosterBook.get(key);
+      if (saved) this.uplink!.notify(Methods.teamUpsert, { team: saved });
     }
   }
 
@@ -2600,7 +2600,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (saved && useRosterCas) {
         const rosterRootId = this.rosterCas.prepare(canonical, saved, renamedRecords);
         if (this.rootOnline && this.uplink && this.rootSupports("team-roster-ack-v1")) void this.rosterCas.sync(this.uplink, rosterRootId);
-      } else if (saved && this.rootOnline && this.rootSupports("teams")) {
+      } else if (saved && this.rootOnline) {
         this.uplink!.notify(Methods.teamUpsert, { team: saved });
       }
     }
@@ -2743,7 +2743,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.storeTeam({ ...t, members: [], removed: true, revision: Math.max(Date.now(), (t.revision ?? 0) + 1) }, from, { requireDurable: host === this.host });
       if (this.rosterBook.get(key)?.removed) removed++;
       // A child cannot broadcast to the network; the Root stores the tombstone and re-broadcasts it.
-      if (!this.isRoot && this.rootOnline && this.rootSupports("teams")) {
+      if (!this.isRoot && this.rootOnline) {
         const saved = this.rosterBook.get(key);
         if (saved) this.uplink!.notify(Methods.teamUpsert, { team: saved });
       }
@@ -3251,22 +3251,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /**
-   * Round 92 (#319 v9 S4a): one delta reaches every child Host. Children with the same features
-   * see the same filtered delta, so it is filtered and encoded once per publication class
-   * (`publicationClass`) instead of once per child (the same encode-once rule as event fan-out).
+   * One delta reaches every child Host, encoded once. Round 97 (protocol 3): every peer handles
+   * observer and channel-scoped records, so the per-feature publication classes (v4-12 D5, an old
+   * Daemon's `eligible()` that would mishandle them) are gone.
    */
   private broadcastDelta(delta: RegistryDelta): void {
-    const views = new Map<string, { view: RegistryDelta; json: string }>();
-    for (const child of this.children.values()) {
-      const features = child.meta.features as string[] | undefined;
-      const key = publicationClass(features);
-      let v = views.get(key);
-      if (!v) {
-        const view = deltaFor(delta, features);
-        views.set(key, (v = { view, json: JSON.stringify(view) }));
-      }
-      child.notify(Methods.registryDelta, v.view, v.json);
-    }
+    if (!this.children.size) return;
+    const json = JSON.stringify(delta);
+    for (const child of this.children.values()) child.notify(Methods.registryDelta, delta, json);
   }
 
   // -------------------------------------------------------------------------
@@ -3708,7 +3700,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Hydrate only the publishing turn when serving a missed clarification on its original Host. */
   async catchUpClarification(parentThreadId: string, threadId: string): Promise<void> {
-    if (this.isRoot || !this.rootOnline || !this.rootSupports("team-child-view")) return;
+    if (this.isRoot || !this.rootOnline) return;
     const parent = this.metaOf(parentThreadId);
     if (parent?.from.host !== this.host) return;
     const link = this.uplink!;
@@ -3906,9 +3898,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private canPublishClarificationTo(host: string): boolean {
     if (this.isRoot) {
       const target = this.daemonRecords.get(host);
-      return !!target?.online && !!target.features?.includes("human-clarifications");
+      return !!target?.online;
     }
-    return this.rootOnline && this.rootSupports("human-clarifications") &&
+    return this.rootOnline &&
       (host === this.rootHost || this.clarificationHosts.get(this.uplink!)?.has(host) === true);
   }
 
@@ -4074,17 +4066,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     await this.routerReady();
     if (this.router.name === "rules" && this.config.router.fallback === "root" && !this.isRoot && this.rootOnline) {
-      // An old Root's router lacks channel/duty inputs; for a scoped ask, decide locally from the
-      // already channel-filtered candidates instead (v4-12 D6).
-      const scoped = (order.channel ?? DEFAULT_CHANNEL) !== DEFAULT_CHANNEL;
-      if (scoped && !this.rootSupports("channels")) {
-        this.log("root does not advertise channels; routing this channel order locally");
-      } else {
-        try {
-          return this.channelFailure(order, await this.uplink!.request<RoutingDecision>(Methods.routeDecide, { order, candidates: candidates.map((c) => c.agentId), broadcast }, 60_000));
-        } catch (err) {
-          this.log(`root route/decide failed: ${(err as Error).message}`);
-        }
+      try {
+        return this.channelFailure(order, await this.uplink!.request<RoutingDecision>(Methods.routeDecide, { order, candidates: candidates.map((c) => c.agentId), broadcast }, 60_000));
+      } catch (err) {
+        this.log(`root route/decide failed: ${(err as Error).message}`);
       }
     }
     return this.channelFailure(order, await this.router.decide({ order, candidates, hints: this.hints.hintsFor(candidates) }));
@@ -4638,6 +4623,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       ws.on("open", async () => {
         try {
           const hello = await peer.request(Methods.initialize, { ...this.hostLinkHello(), protocolVersion: PROTOCOL_VERSION, cafeVersion: this.version, kind: "peer", token: this.config.token, host: this.host, url: this.url() });
+          // Round 97: the answering side refuses another protocol already; checking its answer too
+          // keeps a link from opening to a Host that does not (defence in depth, both modes).
+          if (hello?.protocolVersion !== PROTOCOL_VERSION) throw new RpcError("protocol_mismatch", this.mismatchMessage({ ...hello, kind: "peer" } as InitializeParams));
           if (this.tlsContext?.network) {
             if (!certificate) throw new RpcError("host_auth_required", "direct link has no verified certificate");
             const id = this.verifyHostHello(hello, certificate);
@@ -4772,7 +4760,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (this.stopped) return;
     if (this.isRoot) return this.pullFromChildren();
     if (!this.uplink || !this.rootOnline) return;
-    if (!this.rootSupports("ordered-replication-v1")) return;
     // The child's own dirty set (Threads it wrote while the Root was away) plus every Thread it
     // holds; the peer distinguishes "behind" from "already here" by comparing maxima.
     // Round 91 (#319 v8 A5): one batch query, not one per dirty Thread.
@@ -4858,7 +4845,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     let applied = 0;
     for (const [host, { peer, threadIds: ids }] of byChild) {
       if (this.stopped) return;
-      if (peer.isClosed || !(peer.meta.features ?? []).includes("ordered-replication-v1")) continue;
+      if (peer.isClosed) continue;
       const threadIds = [...ids];
       const origins = this.store.replication.originsOfMany(threadIds);
       applied += (await this.replication
@@ -6689,8 +6676,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const publish = () => {
       if (this.stopped || this.children.get(host) !== peer) return;
       this.emitDaemons();
-      peer.notify(Methods.registrySnapshot, { version: this.registry.version, records: this.registry.all().filter((r) => publishableTo(r, peer.meta.features as string[] | undefined)) });
-      for (const team of this.rosterBook.values()) if ((peer.meta.features as string[] | undefined)?.includes("teams")) peer.notify(Methods.teamUpsert, { team });
+      peer.notify(Methods.registrySnapshot, { version: this.registry.version, records: this.registry.all() });
+      for (const team of this.rosterBook.values()) peer.notify(Methods.teamUpsert, { team });
       this.hints.push(peer);
     };
     if (peer.hostIdentity) {
@@ -6915,6 +6902,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           url: this.url(),
           registryVersion: this.registry.version,
         });
+        // Round 97: in both modes (TLS checked it in `verifyHostHello` only).
+        if (hello.protocolVersion !== PROTOCOL_VERSION) throw new RpcError("protocol_mismatch", this.mismatchMessage({ ...hello, kind: "daemon" } as unknown as InitializeParams));
         // A rotated candidate may answer from a different Root (same token, a sibling network, a
         // spoofed discovery answer). Only an address the person set is trusted to change the Root.
         const knownRoot = this.rootHost ?? this.store.getKv<string>("rootHost");
@@ -6952,21 +6941,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         // `root:` setting: a hand-set root may be an ssh tunnel that is right even when a probe fails.
         this.rootAddresses.connected(target);
         this.setRootOnline(true);
-        await peer.request("registry/sync", { records: [...this.local.values()].filter((r) => publishableTo(r, this.rootFeatures)) });
+        await peer.request("registry/sync", { records: [...this.local.values()] });
         // A roster learned while the Root was offline was stored but never published. The Root
         // replays its own records on connect; send this Host's rosters the other way too (v4-11 review).
-        if (this.rootSupports("teams")) {
-          if (this.rootSupports("team-roster-ack-v1")) {
-            const owners = this.rosterOwners();
-            for (const team of this.rosterBook.values()) {
-              if (team.host !== this.host || !team.authoritative || team.removed) continue;
-              const directory = owners[rosterKey(team)];
-              if (directory) this.rosterCas.prepare(directory, team);
-            }
-            this.rosterCas.syncAll(peer);
-          } else {
-            for (const team of this.rosterBook.values()) if (team.host === this.host) peer.notify(Methods.teamUpsert, { team });
+        if (this.rootSupports("team-roster-ack-v1")) {
+          const owners = this.rosterOwners();
+          for (const team of this.rosterBook.values()) {
+            if (team.host !== this.host || !team.authoritative || team.removed) continue;
+            const directory = owners[rosterKey(team)];
+            if (directory) this.rosterCas.prepare(directory, team);
           }
+          this.rosterCas.syncAll(peer);
+        } else {
+          for (const team of this.rosterBook.values()) if (team.host === this.host) peer.notify(Methods.teamUpsert, { team });
         }
         void this.flushBackfill(true);
         this.log(`connected to root ${target}`);
@@ -7028,7 +7015,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (this.uplinkSocket !== ws) return;
       // TLS sends this before replying to host/ready. Associate it with this Peer
       // now, but only consult the snapshot through the active uplink.
-      this.clarificationHosts.set(peer, new Set(list.filter((d) => d.online && d.features?.includes("human-clarifications")).map((d) => d.host)));
+      this.clarificationHosts.set(peer, new Set(list.filter((d) => d.online).map((d) => d.host)));
       this.learnPeers(list);
     });
     peer.on(Methods.rootMoved, (x: { addresses?: string[] }) => this.rootAddresses.remember(x?.addresses ?? []));
@@ -7443,7 +7430,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     });
     if (this.isRoot) return pageOf(localPage, localPartial);
     const parent = this.metaOf(threadId);
-    if (parent?.from.host !== this.host || !this.rootOnline || !this.rootSupports("team-child-view")) {
+    if (parent?.from.host !== this.host || !this.rootOnline) {
       return { children: local, partial: true, ...(local.length ? { nextCursor: local[local.length - 1]!.threadId } : {}) };
     }
     try {
@@ -7485,7 +7472,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     };
   }
 
-  /** Waiters read reports after the terminal Order stream has ended. */
+  /** Waiters read reports after the terminal Order stream has ended. Declines stay off HTTP (observer-read pins it). */
   async orderResult(threadId: string, orderId: string) {
     return (await this.readOrderResult(threadId, orderId))?.result;
   }
@@ -7495,7 +7482,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const authorizedFile = authorized?.file;
     let meta = this.taskOrderMeta(threadId, orderId);
     if (!meta || (authorizedFile !== undefined && meta.file !== authorizedFile)) return undefined;
-    if (!this.isRoot && this.rootOnline && this.rootSupports("team-child-view") && meta.from.host === this.host && meta.from.id.startsWith("cli:")) {
+    if (!this.isRoot && this.rootOnline && meta.from.host === this.host && meta.from.id.startsWith("cli:")) {
       await this.catchUpReports(meta, orderId);
       meta = this.taskOrderMeta(threadId, orderId) ?? meta;
       if (authorizedFile !== undefined && meta.file !== authorizedFile) return undefined;
@@ -7522,7 +7509,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   async projectTaskMetas(metas: ThreadMeta[], clip: ThreadViewClip = "list"): Promise<ThreadMeta[]> {
     const parents = this.isRoot ? [] : metas.filter((meta) => meta.from.host === this.host);
     let remote = new Map<string, { taskStatus?: ThreadMeta["taskStatus"]; pendingChildren?: number; childrenPartial: boolean; reportedOrderId?: string }>();
-    if (!this.isRoot && this.rootOnline && this.rootSupports("team-child-view") && parents.length) {
+    if (!this.isRoot && this.rootOnline && parents.length) {
       try {
         const rows = await this.uplink!.request<Array<{ threadId: string; orderId: string; taskStatus?: ThreadMeta["taskStatus"]; pendingChildren?: number; childrenPartial: boolean; reportedOrderId?: string }>>(
           Methods.threadTaskStatuses,
@@ -7771,7 +7758,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   async linkedThreadDetail(threadId: string, opts: { limit?: number; before?: string; heartbeats?: boolean }) {
     const local = this.thread(threadId, opts);
-    if (this.isRoot || !this.rootOnline || !this.rootSupports("team-child-view")) return local;
+    if (this.isRoot || !this.rootOnline) return local;
     if (!local || (local.meta.parentThreadId && local.meta.from.host !== this.host)) {
       try {
         return await this.uplink!.request<ReturnType<Daemon["thread"]>>("thread/linked-detail", { threadId, ...opts }, 2000) ?? local;

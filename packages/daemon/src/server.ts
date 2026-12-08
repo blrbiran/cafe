@@ -1461,7 +1461,9 @@ async function stream(daemon: Daemon, threadId: string, orderId: string | undefi
   const { writer, detach } = connection;
   const write = (env: ThreadEnvelope) => {
     if (connection.finished) return;
-    writer.writeEvent(env);
+    // Round 97 (protocol 3): each journaled event carries its id, the `after=` resume cursor. A live-only
+    // heartbeat and the synthesized close of a replaced Order (`…:previous`) are not cursors.
+    writer.writeEvent(env, { id: env.event.type !== "order.heartbeat" && !env.eventId.endsWith(":previous") });
     if (writer.overflowed()) {
       detach();
       return;

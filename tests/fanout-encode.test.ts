@@ -86,8 +86,8 @@ describe("a recorded event is encoded once, storage and publication together (#3
   });
 });
 
-describe("registry deltas are encoded once per publication class (#319 v9 S4a)", () => {
-  it("filters and encodes a delta once per class, and each child gets what it may see", async () => {
+describe("a registry delta is encoded once for every child (#319 v9 S4a, Round 97 protocol 3)", () => {
+  it("sends every child the whole delta from one encoding", async () => {
     const d = await startDaemon("fanout-reg", { mode: "root" });
     cleanup.push(d.stop);
     const daemon = d.daemon as unknown as { children: Map<string, Peer>; broadcastDelta(delta: unknown): void };
@@ -96,7 +96,6 @@ describe("registry deltas are encoded once per publication class (#319 v9 S4a)",
     for (let i = 0; i < K; i++) {
       const id = `child-${i}`;
       const peer = new Peer({ send: (f: string) => void frames.get(id)!.push(f), close: () => {} });
-      peer.meta.features = i % 2 ? ["channels", "digests"] : [];
       frames.set(id, []);
       daemon.children.set(id, peer);
       cleanup.push(() => void daemon.children.delete(id));
@@ -105,13 +104,12 @@ describe("registry deltas are encoded once per publication class (#319 v9 S4a)",
     const delta = { version: 2, upsert: [rec("plain", {}), rec("obs", { observer: true }), rec("chan", { channels: ["ops"] })], remove: [] };
     const stringify = vi.spyOn(JSON, "stringify");
     daemon.broadcastDelta(delta);
-    const deltaEncodings = stringify.mock.calls.filter(([v]) => v && typeof v === "object" && "upsert" in (v as object)).length;
+    const deltaEncodings = stringify.mock.calls.filter(([v]) => v === delta).length;
     stringify.mockRestore();
-    expect(deltaEncodings).toBe(2);
-    for (const [id, got] of frames) {
-      const full = Number(id.split("-")[1]) % 2 === 1;
+    expect(deltaEncodings).toBe(1);
+    for (const got of frames.values()) {
       const ids = (JSON.parse(got[0]!) as { params: { upsert: { agentId: string }[] } }).params.upsert.map((r) => r.agentId);
-      expect(ids).toEqual(full ? ["plain", "obs", "chan"] : ["plain"]);
+      expect(ids).toEqual(["plain", "obs", "chan"]);
     }
   });
 });

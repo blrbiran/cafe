@@ -797,7 +797,7 @@ export class CafeClient {
 
   /** v4-21: the whole result of an Order this Agent asked (replies, result reports, declines). */
   async orderResult(threadId: string, orderId: string): Promise<{
-    threadId: string; orderId: string; status: string;
+    threadId: string; orderId: string; status: string; taskStatus?: string; finalReplyAt?: number;
     replies: Array<{ agentId: string; address?: string; eventId?: string; text: string; at: number }>;
     reports: Array<{ agentId: string; text: string }>;
     declines: Array<{ agentId: string; address?: string; reason: string; unavailable?: boolean; started?: boolean }>;
