@@ -58,3 +58,20 @@ describe("AppendFds", () => {
     expect(fds.size).toBe(0);
   });
 });
+
+describe("journal append I/O gate (perf-p99 follow-up)", () => {
+  it("opens an active Thread's journal once for many appends, and closes it with the Store", async () => {
+    const { Store } = await import("../packages/daemon/src/store.ts");
+    const home = dir();
+    const store = new Store(home);
+    const now = Date.now();
+    const file = store.threadFile("t1", now);
+    for (let i = 0; i < 50; i++) {
+      store.appendEvent(file, { eventId: String(i).padStart(26, "0"), threadId: "t1", orderId: "o1", host: "h", at: now, event: { type: "order.replied", agentId: "a", text: `r${i}`, final: false } } as never);
+    }
+    expect(store.appendFds.opens).toBe(1);
+    expect(store.readEvents(file)).toHaveLength(50);
+    store.close();
+    expect(store.appendFds.size).toBe(0);
+  });
+});

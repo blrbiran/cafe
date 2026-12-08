@@ -1670,7 +1670,7 @@ export class Store {
   }
 
   /** Round 92: open append handles for Thread journals (one write per export, no open/close). */
-  private readonly appendFds = new AppendFds();
+  readonly appendFds = new AppendFds();
 
   /** Test surface: rewrite a Thread's file with the same byte length but different content. */
   rewriteSameLength(file: string, first: ThreadEnvelope, original: ThreadEnvelope, replacement: ThreadEnvelope): void {

@@ -65,6 +65,9 @@ export class AppendFds {
     return this.open.size;
   }
 
+  /** How many times a journal was opened (a perf gate: appends to an active Thread reuse the handle). */
+  opens = 0;
+
   private handle(file: string): { fd: number; dev: number; ino: number; end?: number } {
     const h = this.open.get(file);
     if (h) {
@@ -81,6 +84,7 @@ export class AppendFds {
       this.drop(file);
     }
     let fd: number;
+    this.opens++;
     try {
       fd = openSync(file, "a+");
     } catch (error) {
