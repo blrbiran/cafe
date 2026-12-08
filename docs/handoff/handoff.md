@@ -263,6 +263,67 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 96 — #319 v12：逐语句计页 → 写放大 −36% → daemon 状态并入 cafe.db → 追问回答者缺陷（已合并到 main 并推送）
+
+- **状态快照（接手先核对，不要照抄 HEAD）：** 本轮以一个 merge 提交并入 main，之后有一个热修复（`fix(daemon): migrate the state files after the logger exists`）和本 handoff 的文档提交；`git rev-list --left-right --count main...origin/main` 应为 `0 0`。本轮分支 `round-96`、`round-96-hotfix`、上一轮遗留的 3 个 `.claude/worktrees/agent-*`（内容已在 main）以及被否决的 `round-65-event-index`、`round-70-child-facts-experiment` 都已按用户要求删除，提交 id 在 `.git/worktree-backups-2026-12-08/deleted-branches-round96.txt`。现在只有 `main`，没有其它工作树。daemon 已用新代码重启：health ok、协议 2、6 个 agent 在线（orca#1 不在线）；重启前把 `~/.cafe/cafe.db*` 与全部状态文件备份到 `~/.cafe/backups/round-96-<时间>/`。
+- **⚠ 重启事故（已修，需知悉）：** 合并后第一次重启失败 4 次，报「this.log is not a function」。原因：Daemon 构造函数在 `this.log` 赋值前调用状态文件迁移；测试里 daemon 启动时 home 没有旧状态文件，迁移不打日志，所以没暴露。每次失败的启动都把一个文件完整迁移完（写表、标记、改名都在打日志之前）才崩，数据一致。热修复把迁移挪到日志之后，并加了「daemon 在带旧文件的 home 上启动」的测试（修前失败）。重启后逐项与备份比对：baristas、write-scopes、team-sync 完全一致；teams 内容一致（只是键序不同）；8 个 kv 迁移标记齐全；4 个 headless 成员按迁移后的 team sync 状态恢复。
+- **阅读顺序：** [v12 总纲](../superpowers/specs/2026-12-08-cafe-architecture-master-plan-v12-design.md)（§1 计页方法与结果，§2.9 阶段 A as built，§3.8 第二轮评审与处置，§3.9 阶段 B as built，§9 第一轮评审，§10 实测）→ [Round 96 账本](../superpowers/plans/2026-12-09-round-96-execution.md)。路线总纲开头新增「当前状态（Round 96）」一节（原文写于 JSONL 还是权威的时候）。
+- **用户拍板（本轮）：** 断电安全暂不考虑（保持 NORMAL）；先逐条测每次提交写多少页再定杠杆；状态文件并入 SQLite，按「每种状态一张表、内存不留副本」做；删除 round-65/70；做完合并并推送。
+- **新的不变量（改动前必读）：**
+  1. daemon 的持久状态全部在 `cafe.db`。Supervisor 的 specs、进程组、写权限、搬迁、team sync 及其归档，team rosters，成员路径授权，都在 `state_*` 表里（`store/daemon-state.ts`）。旧文件只在 daemon 启动时迁移一次（`state-files.ts`），迁移后改名 `*.migrated` 保留。不迁的有 `config.yml`、`operator.key`、TLS 文件和 `runtime-probes.json`（缓存）。
+  2. 状态写一律走 `Store.durably(fn)`：返回时已提交。在组的两个单元之间，它会先提交组；组提交失败就抛错；在事务体内调用也抛错。spawn/kill 只能放在它返回之后。
+  3. 状态读缓存只认两样：`DaemonState.epoch`（任何状态写、`durably` 回滚时加一）和 `PRAGMA data_version`（其它连接的提交）。`durably` 的函数体内不用缓存；Store 关闭后返回最后读到的值。不要另加内存副本。
+  4. 坏的状态文件保持今天的行为。specs、runtime、teams 视为空，文件另存 `.corrupt-<时间>`。write-scopes 与 relocations 让 Supervisor 在构造时失败。team-sync、它的归档和 grants 在读到时报原来的错。这些都要**修好文件并重启**才生效。
+  5. 服务层（`services/`）只能依赖窄接口（RosterBook 用 `RosterStore`），不能引入 `store.ts`（`architecture-boundaries` 测试）。
+  6. 计划审计规则：改索引或查询时，等值前缀变短，或计划只剩 `sqlite_autoindex_events_2 (thread_id=?)`，都算回归。「本 Order 最后一个 X」类查询的 `ORDER BY seq` 已改成 `+seq`，不要改回去（`query-plans.test.ts` 钉住）。
+  7. follow-up 结果只在当前 Order 以 failed 关单时，从 `events` 当场算出；行离开该 failed Order 就清掉。`followup_projection_progress` 表和每秒补扫已删除，不要恢复。
+  8. Root 不持久化 registry；子 Host 每 2 秒和停止时写一份完整快照。
+  9. 追问的「上一轮回答者」按事件顺序判断：关单后的回答标 `late`，由 `turnResponders` 计算。不要再用毫秒时间戳比较先后。
+  10. Round 93–95 的不变量照旧。
+- **结果：**
+  - **性能**（交错 `perf-p99` 全量 3 对，外部负载 13–15）：吞吐 98.6/95.1/96.0 → 105.5/105.8/110.1 单/秒；往返 p50 108/109/108 → 99/98/98 ms；p99 在噪声内；snapshot 与列表 p50 −5~−11%；RSS −4%。只做阶段 A 时（负载 4–6）吞吐 +8–9%、p99 −6~−12%。
+  - **写放大**（`perf-p99 --pages`）：写语句 −35%，COMMIT 次数 −34%，写页 −36%（每单 212 → 135 页）。剩下的页几乎都是功能必需的：事件行和它的去重/查询索引（45%），新 Thread 与关单（38%）。
+  - **逐项来源**：
+    - follow-up 改为关单时算出（−8%）；
+    - `events` 两个 Order 索引合并（−12% 的索引页）；
+    - `threads` 用部分索引（新 Thread 少写 2 棵树）；
+    - 10 张小表改 WITHOUT ROWID；
+    - Root 不写 registry（−4%）；
+    - 追加路径不写 `journal_export`（−2%）。
+  - **修复**：
+    - `team-sessions`「routes to: <team>」偶发的真因是**产品缺陷**：最后一个回答与关单同毫秒，被排除在「上一轮回答者」之外；两人广播时，追问只会发给先回答的人。
+    - 镜像在「事件先于 Thread 行提交、其间崩溃」时找不到文件。
+    - 子 Host 连接后的 publish 在 daemon 停止后读已关闭的库（4 路并行压测里出现过一次）。
+    - 三条 Order 查询原本走 Thread 全段。
+  - **删除**：
+    - `threadHealth`（产品无调用方）；
+    - follow-up 进度表、补扫定时器、`recoverFollowupBatch`、`appendRange`；
+    - registry 增量写接口；
+    - `persistRosterFile`；
+    - Supervisor 的 8 套文件读写和 stat 签名缓存。
+  - **代码量**：对上一轮 main，packages +850/−496，tests +597/−184。这一轮主要是性能和一个权威，代码量没有下降。
+  - **门禁**：
+    - typecheck（含 scripts）；
+    - 全量 331 文件 / 1,940 通过 / 2 跳过，无未处理错误；
+    - `routing:eval` 67/67；`authority-drill` 11/11；web check+build；`test:release` 19/19；
+    - 7 个多 Host 文件 4 路并行 × 3 轮：12/12。
+- **量过、不做：** WAL 自动检查点阈值（差异在噪声内）；UI WebSocket 帧合并（已有）；`threads` 改 WITHOUT ROWID（行大会溢出）；`kv`/`registry`/`owner_delivery_data` 改 WITHOUT ROWID（值可能是整份 JSON）；去掉 `threads_channel_content_activity`（观察者摘要会变成区间扫描加排序）。
+- **等用户/下一轮：**
+  1. **既有缺陷（同类，未修）：** `taskReported` 用 `child.closedAt < parent.finalReplyAt`（毫秒）判断前门是否在子任务结束后作答（`protocol/src/index.ts`）。同毫秒时会误判成 `awaiting_report`。本轮全量测试里 `cli.test.ts`「shows exact historical replies and task status」出现过一次；单独压测分支和 main 各 18/18、整文件 8 路并行各 16/16，都复现不了，所以不算本轮回归。建议下一轮改成按父 Thread 里 `subthread.closed` 与终答的 seq 先后判断，与本轮修的回答者问题同一思路。
+  2. Identity/Teams 服务化：本轮没有重测依赖数（v9 实测 33 个，规则要求 ≤15）。
+  3. 下一个性能杠杆：写页里剩下的基本是功能必需的。剖析里 SQLite `run` 约 25%（COMMIT 为主），socket 写约 13%，压测进程自身约 15%。要再有数量级的提升，得改架构（例如把读查询移出主线程、减少每单的事件数）；建议先做一次「每单事件数与每事件写入」的功能审计再定。
+  4. TUI 会话 orca#1 仍需重启一次 pi/omp（协议 2）。
+- **行为变化（需知悉）：**
+  - 非持久的 roster 写入失败时，不再保留在内存里、也不再广播（以前会通知一个没存下的记录）。
+  - 状态写的持久等级从文件 fsync 变为 NORMAL，与事件同级；Root 给 Host 的 roster CAS 确认也随之降级。
+  - 运行中修好坏的状态文件，要重启 daemon 才生效。
+- **建议技能：** 改 schema 或查询时，先用 `perf-p99 --pages-save` 录一份，再用 `scripts/sql-pages.ts` 的 `compare` 离线比较候选方案；计划审计用 `NODE_OPTIONS=--import <preload>` 跑全量收集 SQL，再逐条 `EXPLAIN`（v12 附录 A）。新杠杆仍然先写 spec，派独立评审（`superpowers:requesting-code-review`）。交错 A/B 的基线工作树要自己 `npm install`。
+- **Dogfooding 台账建议（纯文本，便于转给测试者）：**
+  - 新问题（建议登记并标为已修）：给两个及以上成员广播并等齐回答（collect all）后，不带 `to:` 追问，本该提示「请选择回答者」，实际只发给了先回答的那个人。原因是最后一个回答与关单在同一毫秒，被排除了。证据：`tests/turn-responders.test.ts`，以及 `team-sessions`「routes to: <team>」压测从 2/18 失败变为 18/18 通过。待测试者复测：广播给两个成员、等两人都回答后不带 `to:` 追问，应收到 ambiguous_address 并列出两人。
+  - 行为变化（建议在台账备注）：`~/.cafe` 下的 `baristas.json`、`baristas.runtime.json`、`team-sync.json`、`team-write-scopes.json`、`teams.json`（以及存在时的 `team-sync.dropped.json`、`team-relocations.json`、`team-path-grants.json`）已并入 `cafe.db`，原文件改名为 `*.migrated`。手工编辑这些文件不再生效。待测试者复测：升级后 `ls ~/.cafe/*.migrated` 能看到这些文件；重启 daemon 后，团队成员、`cafe team` 与 barista 列表与升级前一致。
+  - 待观察（不登记为新缺陷，附注即可）：委派了子任务的 Order，如果前门在子任务结束的同一毫秒作答，可能显示「等待汇报」而不是「完成」。属既有的时间戳判断，下一轮计划修。
+  - 本轮未处理既有台账条目。
+
 ### Round 95 — #319 v11：JSONL 单向异步镜像 → 删死表与重复索引 → `team-sessions` 偶发根因（已合并到 main 并推送）
 
 - **状态快照（接手先核对，不要照抄 HEAD）：** `round-95` 以一个 merge 提交并入 main 并推送，其后只有本 handoff 的文档提交；`git rev-list --left-right --count main...origin/main` 应为 `0 0`。`round-95` 与上一轮的 `round-94a/b/c`、B 段工作树都已按用户要求删除，被删分支的提交 id 记在 `.git/worktree-backups-2026-12-08/deleted-branches-round95.txt`。剩下 3 个 `.claude/worktrees/agent-*` 和 `round-65-event-index`、`round-70-child-facts-experiment` **未合并**，没动。daemon 已用新代码重启：health ok、协议 2；重启前把 `~/.cafe/cafe.db*` 备份到 `~/.cafe/backups/round-95-<时间>/`；一次性迁移日志「imported 46 changed legacy file(s), 46 Thread(s) to catch up, 85 ms」；之后逐 Thread 核对 60/60 个文件与数据库逐条一致、`exportLagSeq` 0、失败 0、冲突 0。
