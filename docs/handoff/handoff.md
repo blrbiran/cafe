@@ -317,6 +317,7 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
   3. **先建测试再做两件阻塞项**：三 Host 因果乱序用例 → 退役 `pending_events`；teams 等价性用例 → G2/G3。
   4. **下一轮方向：先测 p99 再重构。** 先做可重复的生产形态负载基准（多 Host、多标签、长历史的 p50/p99）并接入回归门禁，再按数据排序推进 命名 → events/journal 核心 → Supervisor 类（各自先 spec 送审）。
 - **必须等人 / 下一轮入口（按顺序）：**
+  - **用户拍板（2026-12-08 第六批之后）：** ① worker 隔离 = **收口 `/api/settings`**：token 只在请求带 operator 凭据时返回（Web 已有 operator 凭据机制），同用户读配置文件是写明的边界，不做 OS 用户/沙箱隔离。② 下一轮第一优先 = **events/journal 核心**（spec → 独立评审 → 合并每事件的多次提交，先定 SQLite 与 JSONL 的崩溃顺序；用 `perf-p99` 同负载 A/B 验收）。③ **保留** `journal-append.ts` 句柄缓存（提交合并后文件 I/O 占比上升再复测）。
   0. **第六批之后的入口**：① events/journal 核心 spec（数据：每事件提交次数是 CPU 饱和下的最大项，见第六批；先定 SQLite 事件表与 JSONL 导出的崩溃顺序契约，再合并提交）；② `pending_events` 退役 = 游标复制保证因果顺序 + 保持 `causal-reorder` 绿；③ teams G3；④ 命名（spec 先定 `hostAliases/displayName` 归属）；⑤ Supervisor 类。worker 隔离等你在文末的决定。
   1. **（已拍板并按评审落地为卫生，见第六批）拍板 b：限定范围 worker token。** 分析：`CAFE_TOKEN` 是 worker 自己连 daemon 的凭据（pi-extension、cafe CLI/MCP 都读它），删不掉；真正的债是它是 daemon 的全权 token 且 LLM 的 shell 能读到。建议：每个 worker 一个只能以该 Barista 身份注册/回复/提问的 token，worker 停即吊销；pi-extension 读到后从 `process.env` 删除。另：非 team worker 也会继承 daemon 进程环境里的 `CAFE_TEAM_*` 等变量（评审 M2）。
   2. **按状态继续拆**：roster 持久化（`daemon.rosterBook`）、S6a/S6b（`daemon.rootAddresses`、`daemon.linkTable`）已完成；`uplink`/`children`/`daemonRecords` 按 v9 §4.4 结论留在 Daemon。下一片是命名（先写 spec 定 `hostAliases/displayName` 归属，再送审）。规则见 v9 §4.1。观察（未改）：`setRoot` 主动换 Root 时不走 `setRootOnline(false)`（旧 socket 的 close 处理因 `uplinkSocket !== ws` 提前返回），摘要接管等副作用不触发——是否应触发需要先看设计意图。
