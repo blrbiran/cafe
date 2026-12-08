@@ -117,7 +117,7 @@ import { identityOf, orderKeywords } from "./hints.ts";
 import { ObserverDigests } from "./services/observer-digest.ts";
 import { Retention } from "./services/retention.ts";
 import { RoutingHints } from "./services/routing-hints.ts";
-import { Registry } from "./registry.ts";
+import { deltaFor, publicationClass, publishableTo, Registry } from "./registry.ts";
 import { LlmRouter, RulesRouter, piComplete, type Router } from "./router.ts";
 import { Store, type MissingEventAuthority } from "./store.ts";
 import type { StoredArtifact } from "./store/artifacts.ts";
@@ -1932,7 +1932,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   private publishAgents(records: AgentRecord[]): void {
     if (this.isRoot) this.broadcastDelta(this.registry.upsert(records));
-    else if (this.rootOnline) this.uplink!.notify(Methods.registryUpsert, { records: records.filter((r) => this.publishableTo(r, this.rootFeatures)) });
+    else if (this.rootOnline) this.uplink!.notify(Methods.registryUpsert, { records: records.filter((r) => publishableTo(r, this.rootFeatures)) });
     else this.registry.upsert(records); // Root down: keep a local view; resynced on reconnect.
   }
 
@@ -3649,27 +3649,23 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     else this.registry.remove([agentId]);
   }
 
-  private broadcastDelta(delta: RegistryDelta): void {
-    for (const child of this.children.values()) child.notify(Methods.registryDelta, this.deltaFor(delta, child.meta.features as string[] | undefined));
-  }
-
   /**
-   * v4-12 D5: an incapable routing peer must not learn an Agent it would mishandle — an old
-   * Daemon's `eligible()` knows neither `observer` nor `channels`, so publishing an observer or a
-   * channel-only member to it would let it select that Agent. The local registry keeps the record;
-   * the peer simply does not see it until it upgrades (a new connection resyncs).
+   * Round 92 (#319 v9 S4a): one delta reaches every child Host. Children with the same features
+   * see the same filtered delta, so it is filtered and encoded once per publication class
+   * (`publicationClass`) instead of once per child (the same encode-once rule as event fan-out).
    */
-  private publishableTo(rec: AgentRecord, features: readonly string[] | undefined): boolean {
-    const caps = features ?? [];
-    if (rec.observer && !caps.includes("digests")) return false;
-    if (!caps.includes("channels") && !channelsOf(rec).includes(DEFAULT_CHANNEL)) return false;
-    return true;
-  }
-
-  private deltaFor(delta: RegistryDelta, features: readonly string[] | undefined): RegistryDelta {
-    if (!delta.upsert.length) return delta;
-    const upsert = delta.upsert.filter((r) => this.publishableTo(r, features));
-    return upsert.length === delta.upsert.length ? delta : { ...delta, upsert };
+  private broadcastDelta(delta: RegistryDelta): void {
+    const views = new Map<string, { view: RegistryDelta; json: string }>();
+    for (const child of this.children.values()) {
+      const features = child.meta.features as string[] | undefined;
+      const key = publicationClass(features);
+      let v = views.get(key);
+      if (!v) {
+        const view = deltaFor(delta, features);
+        views.set(key, (v = { view, json: JSON.stringify(view) }));
+      }
+      child.notify(Methods.registryDelta, v.view, v.json);
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -7081,7 +7077,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const publish = () => {
       if (this.children.get(host) !== peer) return;
       this.emitDaemons();
-      peer.notify(Methods.registrySnapshot, { version: this.registry.version, records: this.registry.all().filter((r) => this.publishableTo(r, peer.meta.features as string[] | undefined)) });
+      peer.notify(Methods.registrySnapshot, { version: this.registry.version, records: this.registry.all().filter((r) => publishableTo(r, peer.meta.features as string[] | undefined)) });
       for (const team of this.teamRecords.values()) if ((peer.meta.features as string[] | undefined)?.includes("teams")) peer.notify(Methods.teamUpsert, { team });
       this.hints.push(peer);
     };
@@ -7376,7 +7372,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         this.lastRootAddr = target;
         this.store.setKv("lastRoot", target);
         this.setRootOnline(true);
-        await peer.request("registry/sync", { records: [...this.local.values()].filter((r) => this.publishableTo(r, this.rootFeatures)) });
+        await peer.request("registry/sync", { records: [...this.local.values()].filter((r) => publishableTo(r, this.rootFeatures)) });
         // A roster learned while the Root was offline was stored but never published. The Root
         // replays its own records on connect; send this Host's rosters the other way too (v4-11 review).
         if (this.rootSupports("teams")) {
