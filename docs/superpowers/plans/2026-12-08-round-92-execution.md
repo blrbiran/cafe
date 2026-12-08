@@ -26,14 +26,23 @@
 | S4 | 实测耦合 33 种外部成员 > 上限 15：不搬，按职责重新划分为 registry 发布 / 主机网络操作 / 命名三块（spec §4.2） | `b0ca982` |
 | CLI 启动 | 不再加载 `@cafe/daemon` 整包；重模块在命令内懒加载；`defaultExtensionPath/defaultCliBin` → 轻量 `paths.ts` | `c1d1033` |
 | E2 | 第二次独立评审（2 CRITICAL，spec §9.1）→ ①全命令树帮助快照 ②就位搬移 ③`cli/context.ts`（`initEntry` 注入入口、`jsonOut` 访问器）④13 个 `cli/groups/*.ts`；`main.ts` 3,173 → 124 行 | `9bbdc67` `8bd9b74` `d44e872` |
+| S4a | registry 发布无状态 → 纯函数进 `registry.ts`；`broadcastDelta` 按发布类过滤+编码一次 | `069c86a` |
+| S5a | `services/roster-cas.ts`（`daemon.rosterCas`） | `7a91b77` |
+| S5b | `teams/resolution.ts`（`TeamView` 快照）；修 loose roster 别名写入 | `9bffec8` |
+| 债务 | 166 处未用声明清零，`noUnusedLocals` 入门禁 | `91ba039` |
+| 脚本 | scripts 入 typecheck；修 5 个坏脚本；删 3 个无引用导出 | `e43eea5` |
+| supervisor | `proc/runtime-probe.ts`、`teams/write-scope.ts`、`proc/process-group.ts`；`defaultProbeScript` → `paths.ts` | `048c407` |
+| C+++ | `store.search.*`，去 7 个转发 | `1662063` |
+| 全量（第三批后） | 313 文件 / 1,898 通过 / 2 跳过；typecheck（含 scripts）；routing:eval 67/67；Web check+build；authority-drill 11/11；`test:release` 19/19 | — |
 | 全量（第二批后） | 312 文件 / 1,892 通过 / 2 跳过，零失败、零 unhandled；typecheck 干净；routing:eval 67/67；Web check；authority-drill 11/11；`test:release` 19/19 | — |
 
 ## 行数账本（如实：搬移不计减量）
 
 | 文件 | 本轮前 | 本轮后 |
 | --- | ---: | ---: |
-| `store.ts` | 2,857 | 1,720（另有 9 个领域文件） |
-| `daemon.ts` | 8,568 | 8,277（另有 3 个服务共 515 行） |
+| `store.ts` | 2,857 | 1,693（另有 10 个领域文件） |
+| `daemon.ts` | 8,568 | 7,976（另有 4 个服务共 736 行、`teams/resolution.ts` 142 行） |
+| `supervisor.ts` | 2,099 | 1,781（另有 3 个纯模块） |
 | `cli/main.ts` | 3,173 | 124（另有 `context.ts` 与 13 个组文件） |
 | `server.ts` | 1,458 | ≈1,560（路由表语法略长；`api()` 本身 20 行） |
 
@@ -60,6 +69,10 @@
 3. **语句缓存挂在句柄实例上**而不是包一层代理：测试的语句录制器替换的是实例上的 `prepare`，仍能看到每次调用（否则「稳态 0 次扫描」这类门禁会假通过）。
 4. **调度器在处理器没写响应时回落 404**：旧 if 链里分支体不返回会落到末尾的 404（`/api/baristas` 接收任意方法）。
 5. **F3（9 个读 `.tsx` 源码的 web 测试）不动**：都是毫秒级静态守卫，不是重复；改写成行为测试要引入 DOM 测试基建，收益不抵成本。
+
+## 已知不稳定
+
+- `team-sessions`「projects child work … disconnect before closure: true」负载下偶发失败，改动前代码同样出现；未抓到失败输出，未修。
 
 ## 必须等人
 
