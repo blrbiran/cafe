@@ -58,16 +58,16 @@ describe("historical final reply backfill (#240)", () => {
     cleanup.push(first.stop);
     const firstHealth = await fetch(`http://${first.addr}/api/health`).then((response) => response.json()) as { finalReplyAtBackfilled?: number };
     expect(firstHealth.finalReplyAtBackfilled).toBe(2);
-    expect(first.daemon.store.getThread(after.threadId)?.finalReplyAt).toBe(400);
-    expect(first.daemon.store.getThread(before.threadId)?.finalReplyAt).toBe(1150);
-    expect(first.daemon.store.getThread(none.threadId)?.finalReplyAt).toBeUndefined();
-    expect((await first.daemon.projectTaskMeta(first.daemon.store.getThread(after.threadId)!)).taskStatus).toBe("done");
-    expect((await first.daemon.projectTaskMeta(first.daemon.store.getThread(before.threadId)!)).taskStatus).toBe("awaiting_report");
+    expect(first.daemon.store.threads.get(after.threadId)?.finalReplyAt).toBe(400);
+    expect(first.daemon.store.threads.get(before.threadId)?.finalReplyAt).toBe(1150);
+    expect(first.daemon.store.threads.get(none.threadId)?.finalReplyAt).toBeUndefined();
+    expect((await first.daemon.projectTaskMeta(first.daemon.store.threads.get(after.threadId)!)).taskStatus).toBe("done");
+    expect((await first.daemon.projectTaskMeta(first.daemon.store.threads.get(before.threadId)!)).taskStatus).toBe("awaiting_report");
     for (const meta of [after, before, none]) {
       expect(first.daemon.store.readOrderEvents(meta.file, meta.orderId)).toHaveLength(eventCounts.get(meta.threadId)!);
     }
 
-    const repaired = first.daemon.store.getThread(after.threadId)!;
+    const repaired = first.daemon.store.threads.get(after.threadId)!;
     first.daemon.store.putThread({ ...repaired, finalReplyAt: undefined });
     await expect(first.daemon.orderResult(after.threadId, after.orderId)).resolves.toMatchObject({
       taskStatus: "done", finalReplyAt: 400, replies: [{ text: "answer after", final: true }],

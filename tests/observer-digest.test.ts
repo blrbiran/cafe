@@ -103,14 +103,14 @@ describe("observer digests and channel history (v4-11)", () => {
       targets: [], status: "done", summary: `q${i}`, summaryTurn: 1, createdAt: base + i, lastActivityAt: base + i,
       file: `/nonexistent/${id}.jsonl`, turns: 1, replies: [], declines: [], channel: "team",
     } as any));
-    (d.daemon as any).emitDigests();
+    d.daemon.digests.emit();
     await waitFor(() => digests.length >= 1, 5000);
     expect(digests[0]!.threads).toHaveLength(20);
     // #132: the omitted ids come with the digest, so the observer can open them directly.
     expect(digests[0]!.omittedThreadIds).toHaveLength(5);
     const visibleIds = new Set(digests[0]!.threads.map((entry) => entry.threadId));
     expect(digests[0]!.omittedThreadIds!.every((id) => !visibleIds.has(id))).toBe(true);
-    (d.daemon as any).emitDigests();
+    d.daemon.digests.emit();
     await waitFor(() => digests.length >= 2, 5000);
     const seen = new Set(digests.flatMap((digest) => digest.threads.map((entry) => entry.threadId)));
     expect(ids.every((id) => seen.has(id))).toBe(true);
@@ -139,7 +139,7 @@ describe("observer digests and channel history (v4-11)", () => {
       const rounds = Math.ceil(count / 20) + 2;
       for (let i = 0; i < rounds; i++) {
         const before = digests.length;
-        (d.daemon as any).emitDigests();
+        d.daemon.digests.emit();
         await new Promise((r) => setTimeout(r, 30));
         if (digests.length === before) break;
       }
@@ -161,7 +161,7 @@ describe("observer digests and channel history (v4-11)", () => {
     cleanup.push(() => c.close());
 
     const failures = await Promise.all(Array.from({ length: 25 }, (_, i) => c.ask({ body: `failure ${i}`, to: "offline-worker", channel: "team" })));
-    (d.daemon as any).emitDigests();
+    d.daemon.digests.emit();
     await waitFor(() => digests.some((digest) => digest.omitted === 5), 5000);
     const digest = digests.find((entry) => entry.omitted === 5)!;
     const visible = digest.threads.map((entry) => entry.orderId);
@@ -180,7 +180,7 @@ describe("observer digests and channel history (v4-11)", () => {
     const c = await customer(d.addr);
     cleanup.push(() => c.close());
     const a = await c.ask({ body: "one", to: "worker", channel: "team" });
-    await waitFor(() => d.daemon.store.getThread(a.threadId) !== undefined, 5000);
+    await waitFor(() => d.daemon.store.threads.get(a.threadId) !== undefined, 5000);
 
     const channels = (await (await fetch(`http://${d.addr}/api/channels`)).json()) as { name: string; threads: number }[];
     expect(channels.find((x) => x.name === "team")?.threads).toBeGreaterThanOrEqual(1);
@@ -302,13 +302,14 @@ describe("channel pull returns the full latest answer (#123)", () => {
     const c = await customer(d.addr);
     cleanup.push(() => c.close());
     await c.ask({ body: "write it", to: "writer", channel: "ops" });
-    await waitFor(() => d.daemon.store.listThreadsIn("ops", 5).some((t) => t.replies.length > 0), 6000);
+    await waitFor(() => d.daemon.store.threads.listIn("ops", 5).some((t) => t.replies.length > 0), 6000);
 
-    const preview = d.daemon.channelThreads("ops", { limit: 5 });
-    expect(preview.threads[0]?.replies[0]?.text).not.toContain("END-OF-ANSWER");
-    const full = d.daemon.channelThreads("ops", { limit: 5, full: true });
-    expect(full.threads[0]?.repliesFull).toBe(true);
-    expect(full.threads[0]?.replies[0]?.text).toBe(long);
+    const rows = d.daemon.channelThreads("ops", { limit: 5 }).threads;
+    const [preview] = await d.daemon.projectTaskMetas(rows, "list");
+    expect(preview?.replies[0]?.text).not.toContain("END-OF-ANSWER");
+    const [full] = await d.daemon.projectTaskMetas(rows, "full");
+    expect(full?.repliesFull).toBe(true);
+    expect(full?.replies[0]?.text).toBe(long);
   });
 
   // #123: `cafe channel threads --full` goes over HTTP, where the task projection re-ran the list
@@ -323,7 +324,7 @@ describe("channel pull returns the full latest answer (#123)", () => {
     const c = await customer(d.addr);
     cleanup.push(() => c.close());
     await c.ask({ body: "write a long one", to: "writer2", channel: "ops2" });
-    await waitFor(() => d.daemon.store.listThreadsIn("ops2", 5).some((t) => t.replies.length > 0), 6000);
+    await waitFor(() => d.daemon.store.threads.listIn("ops2", 5).some((t) => t.replies.length > 0), 6000);
 
     const page = await (await fetch(`http://${d.addr}/api/channels/ops2/threads?full=1&limit=5`)).json() as { threads: Array<{ repliesFull?: boolean; repliesTruncated?: boolean; replies: Array<{ text: string }> }> };
     expect(page.threads[0]?.repliesFull).toBe(true);

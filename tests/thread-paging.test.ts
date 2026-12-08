@@ -116,7 +116,7 @@ describe("snapshot summaries", () => {
   it("tolerates old thread metadata without replies/declines arrays", async () => {
     const d = await startDaemon("pc1", { mode: "root" });
     cleanup.push(d.stop);
-    expect(() => d.daemon.summaryMeta({ threadId: "t1", replies: undefined, declines: undefined } as never)).not.toThrow();
+    expect(() => d.daemon.threadView({ threadId: "t1", replies: undefined, declines: undefined } as never, "list")).not.toThrow();
   });
 
   it("clips long reply texts so the list payload stays small", async () => {
@@ -180,7 +180,7 @@ describe("child Thread paging (#134)", () => {
       const seen: string[] = [];
       let cursor: string | undefined;
       for (let page = 0; page < 10; page++) {
-        const rows = store.listThreadsByParent("parent", 3, cursor);
+        const rows = store.threads.listByParent("parent", 3, cursor);
         if (!rows.length) break;
         seen.push(...rows.map((r) => r.threadId));
         cursor = rows[rows.length - 1]!.threadId;

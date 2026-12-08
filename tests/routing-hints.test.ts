@@ -167,7 +167,7 @@ describe("hints end to end", () => {
     expect(events.some((e) => e.event.type === "order.replied" && e.event.agentId === helper.rec.agentId)).toBe(true);
 
     // Root computed the hint and pushed it to the child, which routes the next order itself.
-    await waitFor(() => (child.daemon.routingHints()["picky@root"]?.declinedTopics.css ?? 0) > 0, 3000);
+    await waitFor(() => (child.daemon.hints.current()["picky@root"]?.declinedTopics.css ?? 0) > 0, 3000);
     const second = await c.ask({ body: "css footer looks wrong" });
     expect(second.decision.targets).toEqual([helper.rec.agentId]);
     expect(second.decision.reason).toContain("declined similar orders");
@@ -192,7 +192,7 @@ describe("hints end to end", () => {
     cleanup.push(() => c.close());
     const r = await c.ask({ body: "css question" });
     await untilClosed(c, r.threadId, r.orderId);
-    const h = root.daemon.routingHints()["busy@root"];
+    const h = root.daemon.hints.current()["busy@root"];
     expect(h?.declined).toBe(1);
     expect(h?.declinedTopics).toEqual({});
   });

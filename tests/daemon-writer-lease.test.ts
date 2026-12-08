@@ -240,7 +240,7 @@ it("does not let a predecessor save an in-flight attachment after the Home has a
   res.end(text);
   await settled;
   expect(existsSync(join(dir, "artifacts", "test-thread", "held-test.txt"))).toBe(false);
-  expect(successor.daemon.store.getArtifact("held")).toBeUndefined();
+  expect(successor.daemon.store.artifacts.get("held")).toBeUndefined();
 });
 
 it("keeps Connector installation and revocation usable while the managed daemon writes Orders", async () => {

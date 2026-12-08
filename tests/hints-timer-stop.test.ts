@@ -8,12 +8,10 @@ import { startDaemon } from "./helpers.js";
 describe("hints timer after stop (#227)", () => {
   it("a hints push after stop() is a no-op instead of a closed-store throw", async () => {
     const d = await startDaemon("hints-stop", { mode: "root" });
-    const s = d.daemon as unknown as { hintsDirty: boolean; localHintsAt: number };
-    s.hintsDirty = true; // force a recompute instead of returning the cached hints
-    s.localHintsAt = 0;
+    d.daemon.hints.invalidate(); // force a recompute instead of returning the cached hints
     await d.stop();
-    const push = (d.daemon as unknown as { pushHints: () => void }).pushHints.bind(d.daemon);
-    // Before the fix this reached Store.outcomeSummary() on a closed DB and threw
+    const push = () => d.daemon.hints.push();
+    // Before the fix this reached Store.agents.outcomeSummary() on a closed DB and threw
     // "database is not open". A stopped Daemon has nothing to publish.
     expect(() => push()).not.toThrow();
   });

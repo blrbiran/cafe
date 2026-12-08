@@ -45,7 +45,7 @@ describe("HTTP JSON body limit", () => {
     const base = `http://${d.addr}`;
     const payload = JSON.stringify({ body: "a".repeat(maxBytes) });
     expect(await post(base, payload, chunked)).toMatchObject({ status: 413, body: { error: "body_too_large" } });
-    expect(d.daemon.store.listThreads(1)).toEqual([]);
+    expect(d.daemon.store.threads.list(1)).toEqual([]);
   });
 
   it("accepts a JSON body at the limit and persists the complete question", async () => {

@@ -109,7 +109,7 @@ describe("canonical Order assignments", () => {
       targetHostId: assignment.targetHostId,
       deadlineAt: assignment.deadlineAt,
     }, 1500);
-    expect(daemon.daemon.store.getThread(order.threadId)).toBeUndefined();
+    expect(daemon.daemon.store.threads.get(order.threadId)).toBeUndefined();
   });
 
   it("keeps relayed proof pending when owner authority is unavailable", async () => {
@@ -133,7 +133,7 @@ describe("canonical Order assignments", () => {
 
     await expect(Promise.resolve((daemon.daemon as any).recordRelayProof({ assignment, ownerHostId: "owner-host-id", creation, assignmentEvent }, from)))
       .rejects.toMatchObject({ code: "assignment_pending" });
-    expect(daemon.daemon.store.getThread(order.threadId)).toBeUndefined();
+    expect(daemon.daemon.store.threads.get(order.threadId)).toBeUndefined();
   });
 
   it("journals the target assignment before handing it to delivery with canonical event references", async () => {
@@ -287,7 +287,7 @@ describe("canonical Order assignments", () => {
     expect(writePrivate).not.toHaveBeenCalled();
     if (mode === "rebound") vi.spyOn(internal, "assignmentTargetHostId").mockReturnValue("changed-host-identity");
     if (mode === "closed") await caller.cancel(ref.threadId, ref.orderId);
-    const loadFullMeta = vi.spyOn(app.store, "getThread");
+    const loadFullMeta = vi.spyOn(app.store.threads, "get");
     release({ ready: true, features: [] });
     await new Promise<void>((done) => setImmediate(done));
     if (mode === "unchanged") expect(loadFullMeta.mock.calls).toHaveLength(0);

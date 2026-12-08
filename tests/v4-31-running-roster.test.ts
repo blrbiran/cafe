@@ -399,12 +399,12 @@ describe("v4-32 lifecycle", () => {
     const asker = await customer(d.addr);
     cleanup.push(() => asker.close());
     const order = await asker.ask({ body: "hold", to: worker.rec.address, channel: "lab" });
-    await waitFor(() => d.daemon.store.getThread(order.threadId)?.targetStates?.some((target) => target.state === "acked") === true);
+    await waitFor(() => d.daemon.store.threads.get(order.threadId)?.targetStates?.some((target) => target.state === "acked") === true);
     const terminal = await barista(d.addr, { ...id, mode: "tui", pid: process.pid, memberLaunchHash: memberLaunchHash(roster, spec, member) });
     cleanup.push(() => terminal.client.close());
     expect(terminal.rec.agentId).not.toBe(worker.rec.agentId);
     expect(sup.list()).toEqual([]);
-    expect(d.daemon.store.getThread(order.threadId)?.declines).toEqual([expect.objectContaining({ unavailable: true, started: true })]);
+    expect(d.daemon.store.threads.get(order.threadId)?.declines).toEqual([expect.objectContaining({ unavailable: true, started: true })]);
     expect((await sup.syncTeam(roster, spec)).started).toEqual([]);
     expect(sup.syncedRosters()[0]!.run.dev2).toBe("terminal");
     const refused = await fetch(`http://${d.addr}/api/teams?team=lab`, { method: "DELETE" });

@@ -77,7 +77,7 @@ it("keeps a pre-creation final as metadata evidence, not as a reply", async () =
 
   const order = await asker.ask({ body: "recorded question", to: "worker" });
   await waitFor(() => d.daemon.closingEvent(order.threadId, order.orderId)?.event.type === "order.closed");
-  const meta = d.daemon.store.getThread(order.threadId)!;
+  const meta = d.daemon.store.threads.get(order.threadId)!;
   const file = meta.file;
   const priorFinal = d.daemon.store.readOrderEvents(file, order.orderId).find(({ event }) => event.type === "order.replied" && event.final)!;
   // Move the Order's only creation behind its final, so the window starts after the reply.

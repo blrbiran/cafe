@@ -109,7 +109,7 @@ const fanout = await scratch(async (home) => {
     for (let i = 0; i <= 10_000; i++) daemon.store.putThread(child(big, i, i === 0 ? "working" : "done"));
     daemon.store.putThread(child(sibling, 0, "working"));
     db.exec("COMMIT");
-    const selected = daemon.store.listThreadsByParent(big.threadId, 10_000);
+    const selected = daemon.store.threads.listByParent(big.threadId, 10_000);
     assert.equal(selected.length, 10_000);
     assert(selected.every((c) => c.status === "done"));
     const timing = await measure(() => daemon.projectTaskMetas(parents), (rows) => {

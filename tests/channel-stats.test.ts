@@ -47,9 +47,9 @@ function thread(id: string, opts: Partial<ThreadMeta> & { channel?: string; stat
 const sorted = <T>(rows: T[], key: (row: T) => string) => [...rows].sort((a, b) => key(a).localeCompare(key(b)));
 
 function expectCountersMatch(store: Store, label: string) {
-  expect(sorted(store.channelStats(), (r) => r.channel), label).toEqual(sorted(store.channelStatsFromTable(), (r) => r.channel));
-  const derived = [...store.channelOutcomes()].sort(([a], [b]) => a.localeCompare(b));
-  const oracle = [...store.channelOutcomesFromTable()].sort(([a], [b]) => a.localeCompare(b));
+  expect(sorted(store.threads.channelStats(), (r) => r.channel), label).toEqual(sorted(store.threads.channelStatsFromTable(), (r) => r.channel));
+  const derived = [...store.threads.channelOutcomes()].sort(([a], [b]) => a.localeCompare(b));
+  const oracle = [...store.threads.channelOutcomesFromTable()].sort(([a], [b]) => a.localeCompare(b));
   expect(derived, label).toEqual(oracle);
 }
 
@@ -83,7 +83,7 @@ describe("channel counters stay equal to the table (#319 v6 P6.2)", () => {
     for (let i = 0; i < 30; i++) store.putThread(thread(`t${i}`, { channel: `c${i % 4}`, status: i % 3 === 0 ? "done" : "working" }));
     store.rebuildChannelStats();
     expectCountersMatch(store, "after rebuild");
-    expect(store.channelStats()).toHaveLength(4);
+    expect(store.threads.channelStats()).toHaveLength(4);
   });
 
   it("falls back to the table on a home whose counters were never built", () => {
@@ -92,7 +92,7 @@ describe("channel counters stay equal to the table (#319 v6 P6.2)", () => {
     store.putThread(thread("t1", { channel: "a" }));
     store.rebuildChannelStats();
     (store as unknown as { db: { exec(sql: string): void } }).db.exec("DELETE FROM channel_stats");
-    expect(store.channelStats()).toEqual(store.channelStatsFromTable());
+    expect(store.threads.channelStats()).toEqual(store.threads.channelStatsFromTable());
     expectCountersMatch(store, "fallback");
   });
 });

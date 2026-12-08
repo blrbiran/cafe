@@ -50,7 +50,7 @@ export function applyFollowupEvent(state: FollowupProjectionState, env: ThreadEn
 }
 
 export function projectFollowupEvent(store: Store, meta: ThreadMeta, env: ThreadEnvelope, seqBefore: number, seqAfter: number, addressOf?: (agentId: string) => string | undefined): ThreadMeta | undefined {
-  const progress = store.getFollowupProgress<FollowupProjectionState>(meta.threadId);
+  const progress = store.threads.getFollowupProgress<FollowupProjectionState>(meta.threadId);
   // Round 85: progress is a Thread sequence number, not a byte offset — the journal is an export now.
   if ((progress && progress.offset !== seqBefore) || (!progress && seqBefore !== 0)) return undefined;
   let state = progress?.state ?? emptyFollowupProjection();
@@ -59,20 +59,20 @@ export function projectFollowupEvent(store: Store, meta: ThreadMeta, env: Thread
   const outcome = outcomeFor(state, meta, true);
   const projected = outcome ? { ...withoutStaleOutcome, followupOutcome: outcome } : withoutStaleOutcome;
   const nextProgress = { offset: seqAfter, complete: true, state };
-  if (isDeepStrictEqual(meta.followupOutcome, outcome)) store.saveFollowupProgress(meta.threadId, nextProgress);
+  if (isDeepStrictEqual(meta.followupOutcome, outcome)) store.threads.saveFollowupProgress(meta.threadId, nextProgress);
   else store.saveFollowupProjection(projected, nextProgress);
   return isDeepStrictEqual(meta.followupOutcome, outcome) ? undefined : projected;
 }
 
 export function recoverFollowupBatch(store: Store, options: { limit: number; after?: { createdAt: number; threadId: string }; maxBytesPerThread?: number; maxEventsPerThread?: number; addressOf?: (agentId: string) => string | undefined; incompleteOnly?: boolean }): { processed: number; unavailable: string[]; updated: ThreadMeta[]; next?: { createdAt: number; threadId: string } } {
-  const threads = store.threadsForFollowupProjection(options.after, options.limit, { incompleteOnly: options.incompleteOnly === true });
+  const threads = store.threads.forFollowupProjection(options.after, options.limit, { incompleteOnly: options.incompleteOnly === true });
   let processed = 0;
   const unavailable: string[] = [];
   const updated: ThreadMeta[] = [];
   let next: { createdAt: number; threadId: string } | undefined;
   for (const listed of threads) {
     next = { createdAt: listed.createdAt, threadId: listed.threadId };
-    const progress = store.getFollowupProgress(listed.threadId);
+    const progress = store.threads.getFollowupProgress(listed.threadId);
     let state = (progress?.state as FollowupProjectionState | undefined) ?? emptyFollowupProjection();
     let offset = progress?.offset ?? 0;
     try {
@@ -88,7 +88,7 @@ export function recoverFollowupBatch(store: Store, options: { limit: number; aft
       for (const env of page) state = applyFollowupEvent(state, env, options.addressOf);
       offset = page.length ? store.seqOf(listed.threadId, page[page.length - 1]!.eventId) ?? offset : offset;
       const complete = store.lastSeq(listed.threadId) <= offset;
-      const latest = store.getThread(listed.threadId) ?? listed;
+      const latest = store.threads.get(listed.threadId) ?? listed;
       const { followupOutcome: _stale, ...withoutStaleOutcome } = latest;
       const outcome = outcomeFor(state, latest, complete);
       const projected = outcome ? { ...withoutStaleOutcome, followupOutcome: outcome } : withoutStaleOutcome;
@@ -97,7 +97,7 @@ export function recoverFollowupBatch(store: Store, options: { limit: number; aft
         store.saveFollowupProjection(projected, nextProgress);
         updated.push(projected);
       } else if (page.length || !progress || offset !== progress.offset || complete !== progress.complete) {
-        store.saveFollowupProgress(latest.threadId, nextProgress);
+        store.threads.saveFollowupProgress(latest.threadId, nextProgress);
       }
       processed++;
     } catch {

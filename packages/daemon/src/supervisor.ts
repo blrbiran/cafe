@@ -1,3 +1,4 @@
+import { sanitizedEnv, workerBaseEnv, workerEnv } from "./proc/worker-env.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -205,22 +206,6 @@ export interface ProbeResult {
 function hashFile(path: string): string {
   try { return createHash("sha256").update(readFileSync(path)).digest("hex"); }
   catch { return ""; }
-}
-
-/** A minimal environment for an unverified binary: no token, daemon, node injection or user profile. */
-function sanitizedEnv(home: string): NodeJS.ProcessEnv {
-  return {
-    PATH: process.env.PATH ?? "",
-    ...(process.env.LANG ? { LANG: process.env.LANG } : {}),
-    ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}),
-    ...(process.env.SYSTEMROOT ? { SYSTEMROOT: process.env.SYSTEMROOT } : {}),
-    HOME: home,
-    XDG_CONFIG_HOME: join(home, "xdg_config_home"),
-    XDG_CACHE_HOME: join(home, "xdg_cache_home"),
-    XDG_DATA_HOME: join(home, "xdg_data_home"),
-    XDG_STATE_HOME: join(home, "xdg_state_home"),
-    PI_OFFLINE: "1",
-  };
 }
 
 type WriteScope = { path: string; ancestors: string[] };
@@ -597,14 +582,7 @@ export class Supervisor {
     this.probeScript = opts.probeScript;
     this.probeDeadlineMs = opts.probeDeadlineMs ?? 4000;
     this.trustUnverifiedRuntime = opts.trustUnverifiedRuntime === true;
-    this.env = {
-      ...process.env,
-      CAFE_DAEMON: opts.daemonAddr,
-      CAFE_TOKEN: opts.token,
-      CAFE_HEADLESS: "1",
-      CAFE_GUARD_FD: "3",
-      CAFE_GUARD_GRACE_MS: String(this.graceMs),
-    };
+    this.env = workerBaseEnv({ addr: opts.daemonAddr, token: opts.token, graceMs: this.graceMs });
   }
 
   /** Reap worker groups left by a previous daemon, then start the persisted Baristas. */
@@ -1857,16 +1835,12 @@ export class Supervisor {
     const bin = this.workerBin(w);
     const args = [GUARD, bin, ...this.runtimeArgs(w)];
     const scope = createHash("sha256").update(JSON.stringify([w.rosterDir ?? null, w.member ?? null, workDir, w.slot, w.spec.agent ?? w.spec.bin ?? this.piBin, w.spec.access ?? "read-only", Boolean(w.spec.tui)])).digest("hex");
-    const env: NodeJS.ProcessEnv = {
-      ...this.env,
+    const env = workerEnv(this.env, {
       ...(w.member && w.spec.team ? {
         CAFE_TEAM_MEMBER: w.member, CAFE_TEAM_DIR: w.rosterDir!, CAFE_TEAM_LAUNCH_SPEC: JSON.stringify(w.spec.team.spec),
       } : {}),
       CAFE_AGENT_RESUME_FILE: join(this.home, "agent-identities", `${scope}.json`),
-    };
-    // A daemon-level probe switch must never turn a production worker into a probe.
-    delete env.CAFE_PROBE;
-    delete env.CAFE_PROBE_OUT;
+    });
     // fd 3 is the guard's parent-death pipe: we keep our end open and never write to it.
     const child = spawn(process.execPath, args, { cwd: workDir, env, stdio: ["pipe", "pipe", "pipe", "pipe"], detached: true });
     w.child = child;

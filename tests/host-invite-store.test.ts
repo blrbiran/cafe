@@ -3,7 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { HostIdentity } from "@cafe/protocol";
-import { Store, type HostInviteRecord } from "../packages/daemon/src/store.ts";
+import { Store } from "../packages/daemon/src/store.ts";
+import type { HostInviteRecord } from "../packages/daemon/src/store/hosts.ts";
 
 function home(): string {
   return mkdtempSync(join(tmpdir(), "cafe-host-invite-"));
@@ -32,7 +33,7 @@ describe("Store Root Host invite redemption", () => {
   it("commits one enrollment and replays the same result after the redemption window", () => {
     const path = home();
     const store = new Store(path);
-    store.createHostInvite(invite);
+    store.hosts.createHostInvite(invite);
 
     const first = store.commitHostEnrollment(redemption);
     expect(first.retry).toBe(false);
@@ -47,11 +48,11 @@ describe("Store Root Host invite redemption", () => {
 
   it("rejects first redemption after expiry and rejects changed request, key, or SAN on replay", () => {
     const expired = new Store(home());
-    expired.createHostInvite(invite);
+    expired.hosts.createHostInvite(invite);
     expect(() => expired.commitHostEnrollment({ ...redemption, now: 201 })).toThrow(/expired/i);
 
     const store = new Store(home());
-    store.createHostInvite(invite);
+    store.hosts.createHostInvite(invite);
     store.commitHostEnrollment(redemption);
     expect(() => store.commitHostEnrollment({ ...redemption, requestId: "different-request" })).toThrow(/already|request/i);
     expect(() => store.commitHostEnrollment({ ...redemption, publicKeyFingerprint: "FF:EE:DD" })).toThrow(/already|key/i);
@@ -61,26 +62,26 @@ describe("Store Root Host invite redemption", () => {
   it("compare-and-swaps replacement against the old Host binding and requires it offline", () => {
     const store = new Store(home());
     const oldHost: HostIdentity = { hostId, host: "child-host", keyFingerprint: "OLD:KEY", state: "enrolled", revision: 4 };
-    store.putHostIdentity(oldHost);
-    store.createHostInvite({ ...invite, expectedHostRevision: 4, expectedKeyFingerprint: "OLD:KEY" });
+    store.hosts.putHostIdentity(oldHost);
+    store.hosts.createHostInvite({ ...invite, expectedHostRevision: 4, expectedKeyFingerprint: "OLD:KEY" });
 
     expect(() => store.commitHostEnrollment({ ...redemption, publicKeyFingerprint: "NEW:KEY", replacementHostOnline: true })).toThrow(/offline/i);
-    expect(store.getHostIdentity(hostId)).toEqual(oldHost);
+    expect(store.hosts.getHostIdentity(hostId)).toEqual(oldHost);
     const changed = store.commitHostEnrollment({ ...redemption, publicKeyFingerprint: "NEW:KEY", replacementHostOnline: false });
     expect(changed.identity).toMatchObject({ hostId, keyFingerprint: "NEW:KEY", revision: 5 });
 
     const stale = new Store(home());
-    stale.putHostIdentity(oldHost);
-    stale.createHostInvite({ ...invite, expectedHostRevision: 4, expectedKeyFingerprint: "OLD:KEY" });
-    stale.putHostIdentity({ ...oldHost, keyFingerprint: "CHANGED:KEY", revision: 5 });
+    stale.hosts.putHostIdentity(oldHost);
+    stale.hosts.createHostInvite({ ...invite, expectedHostRevision: 4, expectedKeyFingerprint: "OLD:KEY" });
+    stale.hosts.putHostIdentity({ ...oldHost, keyFingerprint: "CHANGED:KEY", revision: 5 });
     expect(() => stale.commitHostEnrollment({ ...redemption, publicKeyFingerprint: "NEW:KEY", replacementHostOnline: false })).toThrow(/revision|fingerprint/i);
   });
 
   it("keeps a non-secret credential-superseded tombstone after a later rekey", () => {
     const store = new Store(home());
-    store.createHostInvite(invite);
+    store.hosts.createHostInvite(invite);
     store.commitHostEnrollment(redemption);
-    store.markInviteSuperseded(invite.inviteDigest, "01J33333333333333333333333", 2);
+    store.hosts.markInviteSuperseded(invite.inviteDigest, "01J33333333333333333333333", 2);
 
     const staleRetry = store.commitHostEnrollment({ ...redemption, now: 500 });
     expect(staleRetry.retry).toBe(false);

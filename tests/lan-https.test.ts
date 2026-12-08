@@ -130,13 +130,13 @@ describe("encrypted Web for other devices (v4-9)", () => {
     } })}\n`);
     const response = JSON.parse(await answer);
     expect(response.result.content[0].text).toContain("pinned-worker says: check the MCP totals");
-    const total = d.daemon.store.listThreads(10).length;
+    const total = d.daemon.store.threads.list(10).length;
     expect(total).toBe(2);
     config("01J00000000000000000000000");
     const rejected = await ask();
     expect(rejected.code).toBe(1);
     expect(rejected.stderr).toContain("pinned Root Host ID");
-    expect(d.daemon.store.listThreads(10)).toHaveLength(total);
+    expect(d.daemon.store.threads.list(10)).toHaveLength(total);
   });
 
   it("checks remote clarification answer transport before processing the request", async () => {

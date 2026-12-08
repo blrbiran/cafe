@@ -76,7 +76,7 @@ describe("follow-up projection recovery", () => {
       store.appendEvent(file, env as never);
       projectFollowupEvent(store, current, env as never, before, store.lastSeq(env.threadId), () => "worker@root");
     }
-    expect(store.getThread("live")).toMatchObject({ orderId: "live-next", status: "failed", replies: [], followupOutcome: { orderId: "live-next", answer: { orderId: "live-first", turn: 1, address: "worker@root", text: "saved answer" } } });
+    expect(store.threads.get("live")).toMatchObject({ orderId: "live-next", status: "failed", replies: [], followupOutcome: { orderId: "live-next", answer: { orderId: "live-first", turn: 1, address: "worker@root", text: "saved answer" } } });
     store.close();
   });
 
@@ -86,13 +86,13 @@ describe("follow-up projection recovery", () => {
     store.putThread(meta("resume", file));
     for (const env of history("resume").slice(0, 3)) store.appendEvent(file, env as never);
     expect(recoverFollowupBatch(store, { limit: 1 }).processed).toBe(1);
-    const progress = store.getFollowupProgress<FollowupProjectionState>("resume");
+    const progress = store.threads.getFollowupProgress<FollowupProjectionState>("resume");
     expect(progress?.state.lastAnswer).toMatchObject({ orderId: "resume-first", text: "saved answer" });
     for (const env of history("resume").slice(3)) store.appendEvent(file, env as never);
     store.close();
     const restarted = new Store(store.home);
     expect(recoverFollowupBatch(restarted, { limit: 1 }).processed).toBe(1);
-    expect(restarted.getThread("resume")?.followupOutcome).toMatchObject({ orderId: "resume-next", answer: { orderId: "resume-first", text: "saved answer" } });
+    expect(restarted.threads.get("resume")?.followupOutcome).toMatchObject({ orderId: "resume-next", answer: { orderId: "resume-first", text: "saved answer" } });
     expect(recoverFollowupBatch(restarted, { limit: 1 }).updated).toEqual([]);
     restarted.close();
   });
@@ -103,12 +103,12 @@ describe("follow-up projection recovery", () => {
     store.putThread(meta("bounded-restart", file));
     for (const env of history("bounded-restart")) store.appendEvent(file, env as never);
     expect(recoverFollowupBatch(store, { limit: 1, maxEventsPerThread: 2 }).processed).toBe(1);
-    expect(store.getFollowupProgress("bounded-restart")?.complete).toBe(false);
+    expect(store.threads.getFollowupProgress("bounded-restart")?.complete).toBe(false);
     store.close();
     const restarted = new Store(store.home);
     recoverFollowupBatch(restarted, { limit: 1, maxEventsPerThread: 2 });
     recoverFollowupBatch(restarted, { limit: 1, maxEventsPerThread: 2 });
-    expect(restarted.getThread("bounded-restart")?.followupOutcome?.orderId).toBe("bounded-restart-next");
+    expect(restarted.threads.get("bounded-restart")?.followupOutcome?.orderId).toBe("bounded-restart-next");
     restarted.close();
   });
 
@@ -121,11 +121,11 @@ describe("follow-up projection recovery", () => {
     const batch = recoverFollowupBatch(store, { limit: 2 });
     expect(batch.processed).toBe(1);
     expect(batch.unavailable).toEqual(["missing"]);
-    expect(store.getThread("available")?.followupOutcome?.orderId).toBe("available-next");
+    expect(store.threads.get("available")?.followupOutcome?.orderId).toBe("available-next");
     const missingFile = join(store.home, "sessions", "missing.jsonl");
     for (const env of history("missing")) store.appendEvent(missingFile, env as never);
     expect(recoverFollowupBatch(store, { limit: 2 }).unavailable).toEqual([]);
-    expect(store.getThread("missing")?.followupOutcome?.orderId).toBe("missing-next");
+    expect(store.threads.get("missing")?.followupOutcome?.orderId).toBe("missing-next");
     store.close();
   });
 
@@ -145,9 +145,9 @@ describe("follow-up projection recovery", () => {
     const { store } = fixture();
     const thread = meta("pruned", join(store.home, "sessions", "pruned.jsonl"));
     store.putThread(thread);
-    store.saveFollowupProgress(thread.threadId, { offset: 10, complete: false, state: { lastAnswer: { orderId: "old", turn: 1, agentId: "worker", text: "answer", truncated: false } } });
+    store.threads.saveFollowupProgress(thread.threadId, { offset: 10, complete: false, state: { lastAnswer: { orderId: "old", turn: 1, agentId: "worker", text: "answer", truncated: false } } });
     store.deleteThreads([thread]);
-    expect(store.getFollowupProgress(thread.threadId)).toBeUndefined();
+    expect(store.threads.getFollowupProgress(thread.threadId)).toBeUndefined();
     store.close();
   });
 
@@ -159,7 +159,7 @@ describe("follow-up projection recovery", () => {
       for (const env of history(id)) store.appendEvent(file, env as never);
     }
     expect(recoverFollowupBatch(store, { limit: 2 }).processed).toBe(2);
-    expect(["one", "two", "three"].filter((id) => store.getFollowupProgress(id) === undefined)).toHaveLength(1);
+    expect(["one", "two", "three"].filter((id) => store.threads.getFollowupProgress(id) === undefined)).toHaveLength(1);
     store.close();
   });
 });

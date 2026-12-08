@@ -87,8 +87,8 @@ export class Replication {
     excludeOrigin?: string,
   ): Promise<{ confirmed: string[]; events: number }> {
     const store = this.deps.store;
-    const ids = store.recentThreadsForReplication(500);
-    const origins = store.originsOfMany(ids);
+    const ids = store.replication.recentThreads(500);
+    const origins = store.replication.originsOfMany(ids);
     const threads = ids
       .map((threadId) => ({ threadId, origins: origins.get(threadId) ?? [] }))
       .filter((t) => t.origins.length);
@@ -100,8 +100,8 @@ export class Replication {
 
   /** Pull every Thread the store says holds an origin this Host is behind on (drops a lost push). */
   async pullLagged(fetch: PageFetcher = this.deps.fetch, excludeOrigin?: string): Promise<{ confirmed: string[]; events: number }> {
-    const threads = [...new Set(this.deps.store.replicationLag().map(({ threadId }) => threadId))];
-    const origins = this.deps.store.originsOfMany(threads);
+    const threads = [...new Set(this.deps.store.replication.lag().map(({ threadId }) => threadId))];
+    const origins = this.deps.store.replication.originsOfMany(threads);
     return this.pullThreads(threads.map((threadId) => ({ threadId, origins: origins.get(threadId) ?? [] })), fetch, excludeOrigin);
   }
 
@@ -120,7 +120,7 @@ export class Replication {
    */
   private async pullThread(threadId: string, fetch: PageFetcher, excludeOrigin?: string, peerOrigins?: Array<{ originHost: string; maxSeq: number }>): Promise<PullResult> {
     const store = this.deps.store;
-    const held = new Map(store.originsOf(threadId).map(({ originHost, maxSeq }) => [originHost, maxSeq]));
+    const held = new Map(store.replication.originsOf(threadId).map(({ originHost, maxSeq }) => [originHost, maxSeq]));
     const reported = new Map((peerOrigins ?? []).map(({ originHost, maxSeq }) => [originHost, maxSeq]));
     // `excludeOrigin` filters the *held* set only: an origin the peer explicitly reports may be a
     // row we have never seen, even on a Host whose name matches ours in a test topology.
@@ -132,7 +132,7 @@ export class Replication {
       if (!active.length) break;
       // One page per origin, then merge by time. A page that comes back empty retires its origin.
       const pages = await Promise.all(active.map(async (originHost) => {
-        const cursor = store.replicationCursor(threadId, originHost);
+        const cursor = store.replication.cursor(threadId, originHost);
         const seq = cursor > 0 ? cursor : (held.get(originHost) ?? 0);
         const page = await fetch({ threadId, originHost, seq, limit: Replication.PAGE });
         for (const report of page.origins ?? []) if (report.maxSeq > (reported.get(report.originHost) ?? 0)) reported.set(report.originHost, report.maxSeq);
@@ -151,11 +151,11 @@ export class Replication {
         if ((env.originSeq ?? 0) > 0) advanced.set(origin, Math.max(advanced.get(origin) ?? 0, env.originSeq!));
         held.set(origin, Math.max(held.get(origin) ?? 0, env.originSeq ?? 0));
       }
-      for (const [originHost, seq] of advanced) store.advanceReplicationCursor(threadId, originHost, seq);
+      for (const [originHost, seq] of advanced) store.replication.advance(threadId, originHost, seq);
     }
     let complete = true;
     for (const originHost of origins) {
-      const reached = Math.max(store.replicationCursor(threadId, originHost), held.get(originHost) ?? 0);
+      const reached = Math.max(store.replication.cursor(threadId, originHost), held.get(originHost) ?? 0);
       if ((reported.get(originHost) ?? 0) > reached) complete = false;
     }
     return { processed, complete };

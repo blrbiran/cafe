@@ -68,6 +68,6 @@ describe("fan-out wait policy (#39)", () => {
     await waitFor(() => (d.daemon.thread(res.threadId)?.meta.replies ?? []).some((r) => r.agentId === slow.rec.agentId), 5000);
     const meta = d.daemon.thread(res.threadId)!.meta;
     expect(meta.declines ?? []).not.toContainEqual(expect.objectContaining({ agentId: slow.rec.agentId }));
-    expect(d.daemon.routingHints()[`slow@pc1`]?.declined ?? 0).toBe(0);
+    expect(d.daemon.hints.current()[`slow@pc1`]?.declined ?? 0).toBe(0);
   });
 });

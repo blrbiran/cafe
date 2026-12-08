@@ -64,7 +64,7 @@ it.each(["plaintext", "tls"] as const)("observes the legacy one-way close gap on
           event: { type: "order.closed", status: "done" } });
         expect(receivingHost).toBe(mode === "tls" ? sender.daemon.hostId : undefined);
         const readExact = (d: typeof owner, threadId: string, orderId: string) => {
-          const meta = d.daemon.store.getThread(threadId);
+          const meta = d.daemon.store.threads.get(threadId);
           return meta ? d.daemon.store.readOrderEvents(meta.file, orderId) : [];
         };
         expect(readExact(sender, affected.threadId, affected.orderId).filter((e) => e.eventId === blocked?.eventId)).toHaveLength(1);

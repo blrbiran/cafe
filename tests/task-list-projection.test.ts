@@ -68,7 +68,7 @@ it("keeps each parent's cutoff and exact same-timestamp selection independently"
   const legacy = (db.prepare("SELECT meta FROM threads WHERE parent_thread_id = ? AND parent_order_id = ? ORDER BY created_at DESC LIMIT ?")
     .all(big.threadId, big.orderId, 10_001) as { meta: string }[]).map(({ meta }) => JSON.parse(meta) as ThreadMeta);
   expect(legacy).toHaveLength(10_001);
-  expect(daemon.store.listThreadsByParentOrder(big.threadId, big.orderId).map((r) => r.threadId)).toEqual(legacy.map((r) => r.threadId));
+  expect(daemon.store.threads.listByParentOrder(big.threadId, big.orderId).map((r) => r.threadId)).toEqual(legacy.map((r) => r.threadId));
   daemon.store.putThread({ ...big, orderId: "new-current" });
   const [historical] = await daemon.projectTaskMetas([big]);
   expect(historical).toMatchObject({ orderId: big.orderId, taskStatus: projectTaskStatus(big, legacy) });

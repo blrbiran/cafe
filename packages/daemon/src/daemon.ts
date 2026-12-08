@@ -22,6 +22,7 @@ import {
   type OrderState,
 } from "./domain/order-core.ts";
 import { clipThreadSummary, currentFinalReport, reportPreview } from "./domain/thread-view.ts";
+import { publishedJson } from "./wire.ts";
 import { Artifacts, attachmentMetadata } from "./artifacts.ts";
 import { Mirrors } from "./mirrors.ts";
 import { machineChecks, type Check, type DoctorSnapshot, type TlsSnapshot } from "./health.ts";
@@ -47,7 +48,6 @@ import { canonicalPathOrMissing, readPathGrants, revokeMemberPath, validateMembe
 import { rosterDrift } from "./team-drift.ts";
 import { persistRosterFile, releaseRosterPins, rosterCursor, rosterKey as rosterKeyOf, rosterSupersedes, teamContentHash, tombstoneOf } from "./teams/roster-store.ts";
 import { memberLaunchHash } from "@cafe/protocol/cafe-file";
-import { hintsFromSummary } from "./hints.ts";
 import {
   ACK_TIMEOUT_MS,
   AgentIdentity,
@@ -113,10 +113,14 @@ import {
 import { closeNames, didYouMean } from "./suggest.ts";
 import { Peer, RpcError } from "@cafe/protocol/peer";
 import { type CafeConfig, diffConfig, loadConfig, saveConfig } from "./config.ts";
-import { HINT_WINDOW_MS, computeHints, identityOf, orderKeywords } from "./hints.ts";
+import { identityOf, orderKeywords } from "./hints.ts";
+import { ObserverDigests } from "./services/observer-digest.ts";
+import { RoutingHints } from "./services/routing-hints.ts";
 import { Registry } from "./registry.ts";
 import { LlmRouter, RulesRouter, piComplete, type Router } from "./router.ts";
-import { Store, type HostInviteRecord, type MissingEventAuthority, type StoredArtifact } from "./store.ts";
+import { Store, type MissingEventAuthority } from "./store.ts";
+import type { StoredArtifact } from "./store/artifacts.ts";
+import type { HostInviteRecord } from "./store/hosts.ts";
 import { allowsEventAfterClose, prepareEventDisposition } from "./event-preparation.ts";
 import { projectFollowupEvent, recoverFollowupBatch } from "./followup-outcome.ts";
 import { summarize } from "./summary.ts";
@@ -279,12 +283,20 @@ export interface Timing {
 }
 
 /** Re-discovery of an orphaned child: start often, back off, and give up after a few minutes (#104). */
+/** Round 92 (#319 v9 B1): how much of a Thread an outbound view carries; see `Daemon.threadView`. */
+export type ThreadViewClip = "live" | "list" | "detail" | "full";
+
+/**
+ * Round 92: kv record of the one-time startup repairs a home has finished (see `recover()`). It
+ * assumes no older binary writes rows after the mark is set: after running a build from before
+ * Round 92 on this home, delete this key so the next start repairs again (review M5).
+ */
+const STARTUP_REPAIRS_KEY = "startupRepairs";
 const DISCOVERY_MIN_MS = 30_000;
 const DISCOVERY_MAX_MS = 5 * 60_000;
 const DISCOVERY_MAX_TRIES = 6;
 
 /** Recompute hints at least this often even without new outcomes, so time decay shows. */
-const HINTS_MAX_AGE_MS = 3600_000;
 
 /** Live delivery state of one Order on its origin Daemon. */
 interface Tracking extends ShellTracking {
@@ -361,16 +373,6 @@ type DaemonEvents = {
 function effectiveAccessEntry(member: AccessMember, roster: readonly AccessMember[]): { access?: "read-only" | "write" } {
   const { access } = memberAccess(member, roster);
   return access === "host-managed" ? {} : { access };
-}
-
-/** v4-26: a digest reply preview: replies longer than this keep their head and tail. */
-const DIGEST_PREVIEW_CHARS = 400;
-/** v4-26 (#289): first 120 + last 280 chars, so a failure at the end of a long reply is visible. */
-export function digestPreview(text: string): string {
-  if (text.length <= DIGEST_PREVIEW_CHARS) return text;
-  const head = text.slice(0, 120).replace(/[\uD800-\uDBFF]$/, "");
-  const tail = text.slice(-280).replace(/^[\uDC00-\uDFFF]/, "");
-  return `${head} … ${tail}`;
 }
 
 export class Daemon extends EventEmitter<DaemonEvents> {
@@ -514,6 +516,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private agents = new Map<string, Peer>();
   /** Customer subscriptions: threadId → peers wanting thread/event. */
   private subscribers = new Map<string, Set<Peer>>();
+  /** #319 v9: the reverse of `subscribers`, so a closing peer leaves only its own Threads (not a scan of every Thread). */
+  private subscriptionsOf = new WeakMap<Peer, Set<string>>();
   /** Orders originated here. */
   private tracking = new Map<string, Tracking>();
   /** Set for the duration of one reduceOrder call so `assignmentIdOf` can read the shell's map. */
@@ -542,8 +546,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private teamConflicts = new Set<string>();
   /** Tombstoned rosters already explained in the log (one line per roster, not per reconnect). */
   private teamRemovedLogged = new Set<string>();
-  /** When a child takes over digests after losing the Root, new channels start from here (v4-13). */
-  private digestTakeoverAt?: number;
   /** Rosters survive a daemon restart; the Root replays them on reconnect. */
   private teamsFile: string;
   private loadedTeamRecords = false;
@@ -576,14 +578,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** One log line while a roster cannot be published to an old Root (v4-12 D8). */
   private teamLocalLogged = false;
 
-  /** Routing hints computed from this Daemon's own outcomes (agent_events). */
-  private localHints: Record<string, RoutingHint> = {};
-  private localHintsAt = 0;
-  private hintsDirty = true;
-  /** Child side: the network-wide hints last pushed by the Root. */
-  private rootHints?: Record<string, RoutingHint>;
-  private pushedHints = "";
-  private hintsTimer?: ReturnType<typeof setInterval>;
+  /** Round 92 (#319 v9 S3): routing hints — own, the Root's, and the Root's push to children. */
+  readonly hints: RoutingHints;
 
   // Direct links between Daemons, used only while the Root is offline (ADR-0004).
   /** host → ws URL of other Daemons, learned from the Root and kept across restarts. */
@@ -600,14 +596,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private pruneTimer?: ReturnType<typeof setTimeout>;
   private pruneInterval?: ReturnType<typeof setInterval>;
   private stagingTimer?: ReturnType<typeof setInterval>;
-  private digestTimer?: ReturnType<typeof setInterval>;
-  private digestSeq = 0;
-  /** channel → last digest timestamp. Persisted: a restarted daemon must not re-emit stored activity. */
-  private digestSince = new Map<string, number>();
-  /** #132: the last Thread a channel's digest covered at `digestSince` (the cursor's tie-breaker). */
-  private digestSinceThread = new Map<string, string>();
-  /** v4-25: the waiting set last sent per channel, so a steady dialog is not re-sent every interval. */
-  private digestWaitingSig = new Map<string, string>();
+  /** Round 92 (#319 v9 S1): the per-channel observer digests and their persisted cursors. */
+  readonly digests: ObserverDigests;
   private followupProjectionTimer?: ReturnType<typeof setInterval>;
   private followupProjectionCursor?: { createdAt: number; threadId: string };
 
@@ -629,7 +619,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.operatorKeyDigest = loadOperatorDigest(opts.home, this.store, opts.log ?? ((m) => console.error(`[cafe] ${m}`)));
       this.testTeamRosterAckFeature = opts.testTeamRosterAckFeature === true;
       this.teamRosterCasStates = this.store.getKv<Record<string, TeamRosterCasState>>("teamRosterCas") ?? {};
-      this.hostId = this.store.getHostIdentityByHost(this.host)?.hostId ?? this.host;
+      this.hostId = this.store.hosts.getHostIdentityByHost(this.host)?.hostId ?? this.host;
       this.rootHostId = this.isRoot ? this.hostId : this.store.getKv<string>("rootHostId");
       this.rootBindings = new Map((this.store.getKv<HostIdentity[]>("rootHostBindings") ?? []).map((binding) => [binding.hostId, binding]));
       this.teamsFile = join(opts.home, "teams.json");
@@ -645,10 +635,23 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         // no saved rosters yet
       }
       // Digest cursors survive a restart; otherwise stored activity would be re-emitted (v4-11 review).
-      const savedDigests = this.store.getKv<Record<string, number>>("digestSince");
-      if (savedDigests) for (const [channel, ts] of Object.entries(savedDigests)) if (typeof ts === "number") this.digestSince.set(channel, ts);
-      const savedTies = this.store.getKv<Record<string, string>>("digestSinceThread");
-      if (savedTies) for (const [channel, id] of Object.entries(savedTies)) if (typeof id === "string" && this.digestSince.has(channel)) this.digestSinceThread.set(channel, id);
+      // Every dependency is read when it is used (#319 v9 rule 6): `supervisor` is assigned after this
+      // constructor, and a captured value would silently drop headless dialog cancellations.
+      this.digests = new ObserverDigests({
+        changedIn: (channel, after, limit) => this.store.threads.listInByContentAfter(channel, after, limit),
+        kv: { get: (key) => this.store.getKv(key), set: (key, value) => this.store.setKv(key, value) },
+        registry: () => this.registry,
+        role: () => ({ isRoot: this.isRoot, rootOnline: this.rootOnline, host: this.host }),
+        connected: (r) => {
+          const peer = r.host === this.host ? this.agents.get(r.agentId) : this.children.get(r.host);
+          return !!peer && !peer.isClosed;
+        },
+        latestReply: (meta) => this.fullLatestReply(meta),
+        takeDialogCancellations: (channel) => this.supervisor?.takeDialogCancellations?.(channel) ?? [],
+        notify: (agentId, digest) => this.notifyAgent(agentId, Methods.channelDigest, { digest }),
+        log: (message) => this.log(message),
+      });
+      this.digests.load();
       // Every SSE stream and Web UI attaches a "thread" listener; the default limit of 10 is far below
       // normal use (one tab per Thread, `cafe tail`, MCP) and the warning was hidden by --no-warnings (#70).
       this.setMaxListeners(0);
@@ -703,6 +706,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         enrolRetryMaxMs: 5 * 60_000,
         ...opts.timing,
       };
+      this.hints = new RoutingHints({
+        outcomeSummary: (since) => this.store.agents.outcomeSummary(since),
+        role: () => ({ isRoot: this.isRoot, rootOnline: this.rootOnline }),
+        children: () => this.children.values(),
+        learn: () => this.config.router.learn,
+        stopped: () => this.stopped,
+        log: (message) => this.log(message),
+        intervalMs: () => this.timing.hintsIntervalMs,
+      });
       // Round 89 (#319 v6 P1.5): the shell that owns the Order timers. The daemon supplies the
       // meaning of each effect; the shell owns when a lease is armed and when it is cleared.
       this.orders = new OrderShell<Tracking>({
@@ -753,7 +765,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         for (const ui of this.uis) ui.notify(Methods.registryDelta, d);
       });
       // Replica restored from disk; the Root will resync on connect.
-      const cached = this.store.loadRegistry();
+      const cached = this.store.agents.loadRegistry();
       if (!this.isRoot && cached.records.length) this.registry.applySnapshot(cached.version, cached.records.filter((r) => r.host !== this.host));
       this.daemonRecords.set(this.host, { host: this.host, hostId: this.hostId, displayName: this.displayName, aliases: this.hostAliases, legacyAliases: this.hostLegacyAliases, url: this.url(), isRoot: this.isRoot, online: true, connectedAt: Date.now(), lastSeenAt: Date.now(), version: this.version, features: [...this.features()] });
       this.schedulePrune();
@@ -766,14 +778,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         }
       }, 24 * 3600_000);
       this.stagingTimer.unref?.();
-      this.digestTimer = setInterval(() => {
-        try {
-          this.emitDigests();
-        } catch (err) {
-          this.log(`digest failed: ${(err as Error).message}`);
-        }
-      }, this.timing.digestIntervalMs);
-      this.digestTimer.unref?.();
+      this.digests.start(this.timing.digestIntervalMs);
       this.followupProjectionTimer = setInterval(() => {
         try {
           const batch = recoverFollowupBatch(this.store, { limit: 16, after: this.followupProjectionCursor, incompleteOnly: true, addressOf: (agentId) => this.registry.get(agentId)?.address });
@@ -786,14 +791,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }, 1000);
       this.followupProjectionTimer.unref?.();
       if (this.isRoot) {
-        this.hintsTimer = setInterval(() => {
-          try {
-            this.pushHints();
-          } catch (err) {
-            this.log(`hints push failed: ${(err as Error).message}`);
-          }
-        }, this.timing.hintsIntervalMs);
-        this.hintsTimer.unref?.();
+        this.hints.start();
       } else {
         for (const [h, u] of Object.entries(this.store.getKv<Record<string, string>>("peerUrls") ?? {})) this.peerUrls.set(h, u);
         // Round 89: the dirty set is ids only; the position to resume from is the replication cursor.
@@ -817,7 +815,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   setLocalHostIdentity(identity: HostIdentity): void {
     if (identity.host !== this.host) throw new Error(`Host identity slug ${identity.host} does not match this Daemon (${this.host})`);
-    this.store.putHostIdentity(identity);
+    this.store.hosts.putHostIdentity(identity);
     this.hostId = identity.hostId;
     if (this.isRoot) {
       this.rootHostId = identity.hostId;
@@ -848,7 +846,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     let replacement: Pick<HostInviteRecord, "expectedHostRevision" | "expectedKeyFingerprint" | "replaceHostSlug"> = {};
     if (input.replaceHost) {
       const current = this.daemonRecords.get(input.replaceHost);
-      const identity = this.store.getHostIdentityByHost(input.replaceHost);
+      const identity = this.store.hosts.getHostIdentityByHost(input.replaceHost);
       if (!current && !identity) throw new RpcError("not_found", `unknown Host '${input.replaceHost}'`);
       if (current?.online) throw new RpcError("host_online", `Host '${input.replaceHost}' must be offline before re-enrollment`);
       host = input.replaceHost;
@@ -863,11 +861,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     } else {
       if (input.name && !/^[a-zA-Z0-9_.-]{1,64}$/.test(input.name)) throw new RpcError("bad_request", "Host name must use letters, numbers, dot, underscore, or dash");
       host = input.name?.trim() || `host-${ulid().slice(-8).toLowerCase()}`;
-      if (this.daemonRecords.has(host) || this.store.getHostIdentityByHost(host)) throw new RpcError("conflict", `Host '${host}' already exists; choose another name or use --replace`);
+      if (this.daemonRecords.has(host) || this.store.hosts.getHostIdentityByHost(host)) throw new RpcError("conflict", `Host '${host}' already exists; choose another name or use --replace`);
       hostId = ulid();
     }
     const inviteCode = randomBytes(32).toString("hex");
-    this.store.createHostInvite({ inviteDigest: ownershipDigest(inviteCode), createdAt: now, expiresAt, hostId, host, state: "issued", ...replacement });
+    this.store.hosts.createHostInvite({ inviteDigest: ownershipDigest(inviteCode), createdAt: now, expiresAt, hostId, host, state: "issued", ...replacement });
     return { inviteCode, hostId, host, expiresAt };
   }
 
@@ -879,11 +877,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const sans = [...new Set(input.sans.map((name) => name.trim()).filter(Boolean))].sort();
     if (!sans.length || sans.length > 64) throw new RpcError("bad_request", "sans must contain 1–64 unique Host addresses");
     const inviteDigest = ownershipDigest(input.inviteCode);
-    const invite = this.store.getHostInvite(inviteDigest);
+    const invite = this.store.hosts.getHostInvite(inviteDigest);
     if (!invite) throw new RpcError("invite_not_found", "Host invite is unknown or expired");
     const publicKeyFingerprint = keyFingerprintOfPublicKey(input.publicKey);
     const sansHash = createHash("sha256").update(JSON.stringify(sans)).digest("hex");
-    const existingRedemption = this.store.getInviteRedemption(inviteDigest);
+    const existingRedemption = this.store.hosts.getInviteRedemption(inviteDigest);
     const replacementHostOnline = !!(invite.replaceHostSlug && this.daemonRecords.get(invite.replaceHostSlug)?.online);
     if (existingRedemption) {
       const replay = this.store.commitHostEnrollment({
@@ -919,7 +917,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const id = link.hostIdentity!;
       if (id.hostId === result.identity.hostId && id.keyFingerprint !== result.identity.keyFingerprint) link.close();
     }
-    const bindings = this.store.listHostIdentities();
+    const bindings = this.store.hosts.listHostIdentities();
     for (const child of this.children.values()) if (child.hostIdentity) child.notify("host/bindings", bindings);
     this.emitDaemons();
     return { hostId: result.identity.hostId, host: result.identity.host, cert: result.redemption.certificate!, caFingerprint: this.tlsContext.caFingerprint, retry: result.retry };
@@ -930,7 +928,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   issueHostChallenge(hostId: string): { nonce: string; expiresAt: number } {
     if (!this.isRoot) throw new RpcError("not_root", "only the Root issues Host renewal challenges");
-    const identity = this.store.getHostIdentity(hostId);
+    const identity = this.store.hosts.getHostIdentity(hostId);
     if (!identity || identity.state !== "enrolled") throw new RpcError("not_found", "no enrolled Host with that Host ID");
     const now = Date.now();
     for (const [id, challenge] of this.hostChallenges) if (challenge.expiresAt <= now) this.hostChallenges.delete(id);
@@ -942,7 +940,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   async renewHostLeaf(input: { hostId: string; nonce: string; signature: string; publicKey: string; sans: string[] }): Promise<{ cert: string; hostId: string; caFingerprint: string }> {
     if (!this.isRoot || !this.tlsContext?.issueHost) throw new RpcError("not_root", "only the Root issues Host certificates");
-    const identity = this.store.getHostIdentity(input.hostId);
+    const identity = this.store.hosts.getHostIdentity(input.hostId);
     if (!identity || identity.state !== "enrolled") throw new RpcError("not_found", "no enrolled Host with that Host ID");
     const challenge = this.hostChallenges.get(input.hostId);
     if (!challenge || challenge.nonce !== input.nonce || challenge.expiresAt <= Date.now()) {
@@ -958,7 +956,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const sans = [...new Set(input.sans.map((name) => name.trim()).filter(Boolean))].sort();
     if (!sans.length || sans.length > 64) throw new RpcError("bad_request", "sans must contain 1–64 unique Host addresses");
     const leaf = await this.tlsContext.issueHost(sans, input.hostId, input.publicKey);
-    const binding = this.store.getHostIdentity(input.hostId);
+    const binding = this.store.hosts.getHostIdentity(input.hostId);
     if (binding?.state !== "enrolled" || binding.keyFingerprint !== identity.keyFingerprint || binding.revision !== identity.revision) {
       throw new RpcError("credential_superseded", "Host key changed during certificate renewal");
     }
@@ -1292,7 +1290,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** `ws` client options for a Daemon link: trust exactly the network's CA, never disable verification. */
   private linkOptions(host: string | undefined, verified: (cert: X509Certificate) => void): import("ws").ClientOptions {
     if (!this.tlsContext?.network) return {};
-    const expected = host === undefined ? this.rootHostId : [...this.rootBindings.values()].find((binding) => binding.host === host)?.hostId ?? (this.isRoot ? this.store.getHostIdentityByHost(host)?.hostId : undefined);
+    const expected = host === undefined ? this.rootHostId : [...this.rootBindings.values()].find((binding) => binding.host === host)?.hostId ?? (this.isRoot ? this.store.hosts.getHostIdentityByHost(host)?.hostId : undefined);
     if (!expected) throw new RpcError("host_auth_required", "no authenticated Host binding; reconnect to an enrolled Root first");
     const check = (name: string, peerCert: PeerCertificate): Error | undefined => {
       const error = checkServerIdentity(name, peerCert);
@@ -1338,7 +1336,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private hostLinks = new Set<Peer>();
 
   private trustBinding(hostId: string): HostIdentity | undefined {
-    return this.isRoot ? this.store.getHostIdentity(hostId) : this.rootBindings.get(hostId);
+    return this.isRoot ? this.store.hosts.getHostIdentity(hostId) : this.rootBindings.get(hostId);
   }
 
   private installRootBindings(raw: unknown): void {
@@ -1447,10 +1445,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (peer.meta.kind === "peer") this.dropLink(peer);
     // Drop the key with its last subscriber, as dropLink() does for threadLinks; otherwise every
     // thread ever subscribed keeps an empty Set for the life of the process (#85).
-    for (const [threadId, subs] of this.subscribers) {
-      subs.delete(peer);
-      if (subs.size === 0) this.subscribers.delete(threadId);
+    for (const threadId of this.subscriptionsOf.get(peer) ?? []) {
+      const subs = this.subscribers.get(threadId);
+      subs?.delete(peer);
+      if (subs?.size === 0) this.subscribers.delete(threadId);
     }
+    this.subscriptionsOf.delete(peer);
     // A Root shutting down does not mark its children's Agents offline: they may keep working over direct links.
     if (peer.meta.kind === "daemon" && peer.meta.host && !this.stopped) {
       const host = peer.meta.host as string;
@@ -1686,7 +1686,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         throw new RpcError("not_a_target", "only a recipient of the original Order can report its result");
       }
       if (!this.closingEvent(p.threadId, p.orderId)) throw new RpcError("order_open", "reply to the open Order instead");
-      const meta = this.metas.get(order.threadId) ?? this.store.getThread(order.threadId)!;
+      const meta = this.metas.get(order.threadId) ?? this.store.threads.get(order.threadId)!;
       const duplicate = this.facts.reportExists(meta.file, order.orderId, p.text, { agentId });
       const report: ThreadEnvelope = duplicate ?? {
         eventId: ulid(), threadId: order.threadId, orderId: order.orderId, host: this.host, at: Date.now(),
@@ -1713,16 +1713,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     };
     peer.on(Methods.agentSessionGet, (p: { threadId: string; kind: string }) => {
       const k = sessionKey(p);
-      return { sessionId: this.store.getAgentSession(k.kind, k.cwd, k.threadId) };
+      return { sessionId: this.store.agents.getSession(k.kind, k.cwd, k.threadId) };
     });
     peer.on(Methods.agentSessionSet, (p: { threadId: string; kind: string; sessionId: string }) => {
       const k = sessionKey(p);
       if (typeof p.sessionId !== "string" || !p.sessionId) throw new RpcError("bad_request", "sessionId is required");
-      this.store.setAgentSession(k.kind, k.cwd, k.threadId, p.sessionId);
+      this.store.agents.setSession(k.kind, k.cwd, k.threadId, p.sessionId);
       return {};
     });
     peer.on("order/resume-results", (p: { threadId: string; orderId: string }) => {
-      const meta = this.metas.get(p.threadId) ?? this.store.getThread(p.threadId);
+      const meta = this.metas.get(p.threadId) ?? this.store.threads.get(p.threadId);
       const order = meta ? this.findParentOrder(p.orderId, p.threadId) : undefined;
       if (!meta || !order || order.threadId !== p.threadId || order.from.id !== peer.meta.agentId) {
         throw new RpcError("not_found", "no matching Order for this agent");
@@ -1742,7 +1742,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // clipped copy (read-only members have no shell to run `cafe thread`). Same authorization as
     // resume-results: only the asker.
     peer.on("order/result", async (p: { threadId: string; orderId: string }) => {
-      const meta = this.metas.get(p.threadId) ?? this.store.getThread(p.threadId);
+      const meta = this.metas.get(p.threadId) ?? this.store.threads.get(p.threadId);
       const order = meta && typeof p.orderId === "string" ? this.findParentOrder(p.orderId, p.threadId) : undefined;
       if (!meta || !order || order.threadId !== p.threadId || order.from.id !== peer.meta.agentId) {
         throw new RpcError("not_found", "no matching Order this agent asked");
@@ -1762,9 +1762,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const entry = roster?.authoritative && !roster.removed ? roster.members.find((m) => m.name === rec.member) : undefined;
       if (!entry?.observer) throw hidden();
       const allowed = new Set(entry.channels?.length ? entry.channels : [roster!.channel]);
-      const meta = this.metas.get(p.threadId) ?? this.store.getThread(p.threadId);
+      const meta = this.metas.get(p.threadId) ?? this.store.threads.get(p.threadId);
       if (!meta || meta.mirror) throw hidden();
-      const parent = !meta.channel && meta.parentThreadId ? this.metas.get(meta.parentThreadId) ?? this.store.getThread(meta.parentThreadId) : undefined;
+      const parent = !meta.channel && meta.parentThreadId ? this.metas.get(meta.parentThreadId) ?? this.store.threads.get(meta.parentThreadId) : undefined;
       if (!allowed.has(meta.channel ?? parent?.channel ?? DEFAULT_CHANNEL)) throw hidden();
       const orderId = typeof p.orderId === "string" ? p.orderId : meta.orderId;
       const order = this.findParentOrder(orderId, meta.threadId);
@@ -1870,7 +1870,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (typeof p?.orderId !== "string" || !p.orderId || typeof p.threadId !== "string" || !p.threadId) {
       throw new RpcError("bad_request", "orderId and threadId are required");
     }
-    const meta = this.metas.get(p.threadId) ?? this.store.getThread(p.threadId);
+    const meta = this.metas.get(p.threadId) ?? this.store.threads.get(p.threadId);
     const order = meta ? this.findParentOrder(p.orderId, p.threadId) : undefined;
     if (!order || order.threadId !== p.threadId) throw new RpcError("not_found", "no matching Order on this Thread");
     const delivery = this.findDelivery(order, agentId, this.host);
@@ -1911,6 +1911,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     let s = this.subscribers.get(threadId);
     if (!s) this.subscribers.set(threadId, (s = new Set()));
     s.add(peer);
+    let mine = this.subscriptionsOf.get(peer);
+    if (!mine) this.subscriptionsOf.set(peer, (mine = new Set()));
+    mine.add(threadId);
   }
 
   // -------------------------------------------------------------------------
@@ -1959,7 +1962,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   teams() {
     const rosters = this.liveRosters();
     if (!rosters.length) return [];
-    const outcomes = this.store.channelOutcomes();
+    const outcomes = this.store.threads.channelOutcomes();
     return rosters
       .map((t) => {
         const agents = this.registry.all().filter((r) => r.host === t.host && r.team === t.team && r.teamChannel === t.channel);
@@ -2016,8 +2019,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   channels(opts: { all?: boolean } = {}) {
     const hiddenMarks = this.store.getKv<Record<string, number>>("hiddenChannels") ?? {};
-    const stats = new Map(this.store.channelStats().map((s) => [s.channel, s]));
-    const outcomes = this.store.channelOutcomes();
+    const stats = new Map(this.store.threads.channelStats().map((s) => [s.channel, s]));
+    const outcomes = this.store.threads.channelOutcomes();
     const teamsByChannel = new Map<string, { team: string; host: string }[]>();
     for (const { team, host, channel } of this.liveRosters()) {
       const teams = teamsByChannel.get(channel) ?? [];
@@ -2049,7 +2052,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * mark, or a registered Agent (offline records included) lists it.
    */
   private channelExists(name: string): boolean {
-    if (name === DEFAULT_CHANNEL || this.store.channelHasThreads(name)) return true;
+    if (name === DEFAULT_CHANNEL || this.store.threads.channelHasAny(name)) return true;
     if (this.liveRosters().some((t) => t.channel === name)) return true;
     const hidden = this.store.getKv<Record<string, number>>("hiddenChannels") ?? {};
     if (hidden[name] !== undefined) return true;
@@ -2057,25 +2060,18 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /** A page of one channel's Threads for an observer (v4-11), newest activity first. */
-  channelThreads(channel: string, opts: { after?: number; before?: number; cursor?: { at: number; threadId: string }; limit?: number; full?: boolean } = {}) {
+  channelThreads(channel: string, opts: { after?: number; before?: number; cursor?: { at: number; threadId: string }; limit?: number } = {}) {
     const limit = Number.isInteger(opts.limit) && opts.limit! > 0 ? Math.min(opts.limit!, 200) : 50;
-    const all = this.store.listThreadsInByActivity(channel, { ...opts, limit: limit + 1 });
+    const all = this.store.threads.listInByActivity(channel, { ...opts, limit: limit + 1 });
     const last = all.length > limit ? all[limit - 1] : undefined;
     return {
       // #123: an observer's digest carries a 200-char preview; `--full` is one call that returns the
       // latest reply's whole body, so "what did the front door say" does not need a `cafe thread` per id.
-      threads: all.slice(0, limit).map((m) => {
-        const summary = this.summaryMeta(m);
-        if (!opts.full) return summary;
-        const latest = this.fullLatestReply(m);
-        if (!latest?.eventId) return summary;
-        const { repliesTruncated: _clipped, repliesOmitted: _omitted, ...rest } = summary;
-        // #292: with --full the conclusion is not clipped to a list preview either.
-        return { ...rest, replies: [latest.reply], repliesFull: true, ...(currentFinalReport(m) ? { finalReport: m.finalReport } : {}) };
-      }),
+      // Stored rows; the caller projects them once with `projectTaskMetas(rows, full ? "full" : "list")`.
+      threads: all.slice(0, limit),
       hasMore: !!last,
       ...(last ? { nextCursor: `${last.lastActivityAt ?? last.createdAt}:${last.threadId}` } : {}),
-      exists: all.length > 0 || this.store.listThreadsIn(channel, 1).length > 0 || this.teams().some((t) => t.channel === channel),
+      exists: all.length > 0 || this.store.threads.listIn(channel, 1).length > 0 || this.teams().some((t) => t.channel === channel),
     };
   }
   /**
@@ -2231,110 +2227,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * One digest per observer per channel while there is new activity (v4-11). It is assembled from the
    * Threads this daemon can see; a child marks it partial because it sees only its own Host.
    */
-  private emitDigests(): void {
-    // v4-13: the Root publishes the complete network view while it is online; a child only takes
-    // over when the Root is offline (its digest is then `partial`). This is one publisher per
-    // observer, with the complete view whenever one exists (#109).
-    if (!this.isRoot && this.rootOnline) return;
-    // The Root sees every observer and the complete network, so it publishes for all of them; a
-    // child only publishes for observers registered on itself, and only while the Root is away.
-    const observers = this.registry.all().filter((r) => r.observer && (this.isRoot || r.host === this.host));
-    if (!observers.length) return;
-    const channels = [...new Set(observers.flatMap((r) => channelsOf(r)))];
-    let moved = false;
-    for (const channel of channels) {
-      // A child that just took over starts from the takeover moment instead of replaying what the
-      // Root already covered. Its existing cursors are moved forward in setRootOnline(false).
-      const since = this.digestSince.get(channel) ?? this.digestTakeoverAt ?? 0;
-      // #261: content activity, not raw activity — a heartbeat must not re-open a Thread.
-      // #132: oldest first after the composite cursor (at, threadId): the 20 oldest changes are
-      // shown, the cursor advances exactly past them, and everything newer (ties at the same
-      // millisecond and a backlog beyond this 200-row page included) follows on the next interval.
-      const changed = this.store.listThreadsInByContentAfter(channel, { at: since, threadId: this.digestSinceThread.get(channel) ?? "" }, 200);
-      // v4-25: who is waiting at a dialog, read from the Registry now. It is not Thread content and
-      // never moves the cursor (#261); a change in it alone is worth one digest, a steady state is not.
-      const waiting = this.registry.all()
-        .filter((r) => r.waitingFor && r.status !== "offline" && channelsOf(r).includes(channel))
-        .map((r) => ({ agentId: r.agentId, address: r.address, ...r.waitingFor! }));
-      const waitingSig = JSON.stringify(waiting.map((w) => [w.agentId, w.since]));
-      const waitingChanged = waitingSig !== (this.digestWaitingSig.get(channel) ?? "[]");
-      this.digestWaitingSig.set(channel, waitingSig);
-      // A shrinking set is news too (a dialog was answered): it stops a pending observer wake.
-      // Do not consume a local notice just because an offline observer is still in the registry.
-      const channelObservers = observers.filter((r) => channelsOf(r).includes(channel));
-      const reachable = channelObservers.filter((r) => {
-        const peer = r.host === this.host ? this.agents.get(r.agentId) : this.children.get(r.host);
-        return r.status !== "offline" && peer && !peer.isClosed;
-      });
-      const headlessDialogCancellations = reachable.length ? this.supervisor?.takeDialogCancellations?.(channel) ?? [] : [];
-      if (!changed.length && !waitingChanged && !headlessDialogCancellations.length) continue;
-      const visible = changed.slice(0, 20);
-      const omitted = changed.slice(20);
-      const overflow = omitted.length > 0;
-      const digest: ChannelDigest = {
-        digestId: `${this.host}:${++this.digestSeq}`,
-        channel,
-        since,
-        threads: visible.map((m) => ({
-          threadId: m.threadId,
-          orderId: m.orderId,
-          status: m.status,
-          from: m.from,
-          summary: m.summary,
-          targets: m.targets,
-          replies: (m.replies ?? []).length,
-          declined: (m.declines ?? []).length,
-          ...(m.closedAt ? { closedAt: m.closedAt } : {}),
-          ...(m.parentThreadId ? { parentThreadId: m.parentThreadId } : {}),
-          // #123: an observer needs to see who last spoke and roughly what, not only counts.
-          ...(() => {
-            // v4-26 (#289): the meta keeps only 600 chars of a reply; read the whole one from the
-            // journal, and keep both ends — the tail is where errors and verdicts usually are.
-            const latest = this.fullLatestReply(m);
-            if (!latest) return {};
-            const { reply, eventId } = latest;
-            const clipped = reply.text.length > DIGEST_PREVIEW_CHARS;
-            return {
-              lastReplier: reply.agentId,
-              lastReplierAddress: reply.address ?? this.registry.get(reply.agentId)?.address,
-              lastReplyAt: reply.at,
-              lastReplyText: clipped ? digestPreview(reply.text) : reply.text,
-              ...(eventId ? { lastReplyEventId: eventId } : {}),
-              ...(reply.source ? { lastReplySource: reply.source } : {}),
-              ...(clipped || !eventId ? { lastReplyTruncated: true } : {}),
-              ...(clipped && eventId ? { lastReplyLength: reply.text.length } : {}),
-            };
-          })(),
-        })),
-        omitted: omitted.length,
-        ...(omitted.length ? { omittedThreadIds: omitted.map((m) => m.threadId) } : {}),
-        omittedFailures: omitted.flatMap((m) =>
-          m.status === "failed" && m.closedAt !== undefined && m.orderId
-            ? [{ threadId: m.threadId, orderId: m.orderId, status: "failed" as const, summary: m.summary, closedAt: m.closedAt }]
-            : [],
-        ),
-        ...(this.isRoot ? {} : { partial: true }),
-        // A cancellation-only digest must not turn an unchanged wait into a new actionable alert.
-        ...((waitingChanged || (changed.length && waiting.length)) ? { waiting } : {}),
-        ...(headlessDialogCancellations.length ? { headlessDialogCancellations } : {}),
-      };
-      for (const rec of channelObservers) this.notifyAgent(rec.agentId, Methods.channelDigest, { digest });
-      if (!visible.length) continue;
-      // A channel cursor is global (one digest per channel per interval); persisting it is what
-      // stops a restart from replaying stored activity to a new observer (v4-11 review).
-      // #132: advance exactly past the newest Thread shown (time AND id), never to "now": a Thread
-      // tied at that millisecond, or written between the read and now, is still ahead of the cursor.
-      const lastShown = visible.at(-1)!;
-      this.digestSince.set(channel, lastShown.contentActivityAt ?? lastShown.lastActivityAt ?? since);
-      this.digestSinceThread.set(channel, lastShown.threadId);
-      moved = true;
-    }
-    if (moved) {
-      this.store.setKv("digestSince", Object.fromEntries(this.digestSince));
-      this.store.setKv("digestSinceThread", Object.fromEntries(this.digestSinceThread));
-    }
-  }
-
   /** Content identity of a roster; an identical re-publish changes nothing (v4-13). */
   private teamHash(rec: Pick<TeamRecord, "team" | "channel" | "members" | "removed" | "authoritative">): string {
     return teamContentHash(rec);
@@ -3078,7 +2970,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const wouldPurge: string[] = [];
     const skipped: Array<{ team: string; channel: string; reason: string }> = [];
     // #317: every Thread of the channel counts, not the newest page (a follow-up reopens an old one).
-    const open = (channel: string) => this.store.hasOpenThreadIn(channel);
+    const open = (channel: string) => this.store.threads.hasOpenIn(channel);
     for (const [key, t] of [...this.teamRecords]) {
       if (!t.removed || t.host !== host) continue;
       if (this.removingTeams.has(key)) {
@@ -3128,7 +3020,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!peer) return;
     let cursor: { createdAt: number; threadId: string } | undefined;
     while (true) {
-      const page = this.store.openThreadsPage(200, cursor);
+      const page = this.store.threads.openPage(200, cursor);
       if (!page.length) break;
       for (const meta of page) {
         const order = this.findParentOrder(meta.orderId, meta.threadId);
@@ -3831,13 +3723,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const parsed = OwnershipKey.safeParse(caller.credential);
       if (!parsed.success) return undefined;
       const digest = ownershipDigest(parsed.data);
-      const principalId = this.store.getCallerPrincipal("connector", digest);
+      const principalId = this.store.principals.get("connector", digest);
       return principalId ? { kind: "connector", principalId } : undefined;
     }
     const parsed = OwnershipKey.safeParse(caller?.credential ?? ownerKey);
     if (!parsed.success) return undefined;
     const digest = ownershipDigest(parsed.data);
-    const principalId = this.store.putCallerPrincipal({ kind: "human", credentialDigest: digest, principalId: `human:${ulid()}` });
+    const principalId = this.store.principals.put({ kind: "human", credentialDigest: digest, principalId: `human:${ulid()}` });
     return { kind: "human", principalId };
   }
 
@@ -3865,7 +3757,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // Provenance-only parentOrderId keeps its legacy meaning: it may be an ID this Host no longer
     // indexes. A linked child or an escalation must resolve to a real parent.
     if ((p.escalate || p.parentThreadId) && p.parentOrderId && !parent) {
-      const knownThread = p.parentThreadId && (this.metas.has(p.parentThreadId) || this.store.getThread(p.parentThreadId));
+      const knownThread = p.parentThreadId && (this.metas.has(p.parentThreadId) || this.store.threads.get(p.parentThreadId));
       throw new RpcError("unknown_parent", knownThread
         ? `parent Thread ${p.parentThreadId} exists but its Order ${p.parentOrderId} could not be read here; run cafe thread ${p.parentThreadId} --order ${p.parentOrderId} on the Host that created it`
         : `cannot find parent order ${p.parentOrderId}${p.parentThreadId ? ` in thread ${p.parentThreadId}` : ""}`);
@@ -3897,7 +3789,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // Order per Thread is the invariant that keeps replies/history/cancel unambiguous (v4-11).
     let prior: ThreadMeta | undefined;
     if (!p.escalate && p.threadId) {
-      prior = this.metas.get(p.threadId) ?? this.store.getThread(p.threadId);
+      prior = this.metas.get(p.threadId) ?? this.store.threads.get(p.threadId);
       if (!prior) throw new RpcError("not_found", `unknown thread ${p.threadId}`);
       if (prior.clarification) throw new RpcError("clarification_required", "answer the clarification from the original conversation");
       const tc = prior.channel ?? DEFAULT_CHANNEL;
@@ -3920,7 +3812,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const linkedFollowup = !!(prior?.parentOrderId && prior.parentThreadId);
     const needsResolvedParent = !!effectiveParentThreadId || !!p.escalate || linkedFollowup;
     if (needsResolvedParent && effectiveParentOrderId && !linkedParent) {
-      const knownThread = effectiveParentThreadId && (this.metas.has(effectiveParentThreadId) || this.store.getThread(effectiveParentThreadId));
+      const knownThread = effectiveParentThreadId && (this.metas.has(effectiveParentThreadId) || this.store.threads.get(effectiveParentThreadId));
       throw new RpcError("unknown_parent", knownThread
         ? `parent Thread ${effectiveParentThreadId} exists but its Order ${effectiveParentOrderId} could not be read here; run cafe thread ${effectiveParentThreadId} --order ${effectiveParentOrderId} on the Host that created it`
         : `cannot find parent order ${effectiveParentOrderId}${effectiveParentThreadId ? ` in thread ${effectiveParentThreadId}` : ""}`);
@@ -3987,7 +3879,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const threadId = p.escalate ? ulid() : prior?.threadId ?? ulid();
     // Channel (v4-11). A follow-up and a sub-Thread inherit; an explicit channel on a fresh Order
     // wins; a registered Agent defaults to its home channel (the first one it listed).
-    const parentChannel = p.escalate && parent ? (this.metas.get(parent.threadId)?.channel ?? this.store.getThread(parent.threadId)?.channel ?? DEFAULT_CHANNEL) : undefined;
+    const parentChannel = p.escalate && parent ? (this.metas.get(parent.threadId)?.channel ?? this.store.threads.get(parent.threadId)?.channel ?? DEFAULT_CHANNEL) : undefined;
     let channel: string;
     if (p.escalate) {
       channel = parentChannel ?? DEFAULT_CHANNEL;
@@ -4086,7 +3978,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (replacing) {
       acceptedReplacement = await routeNew();
       assertReplacementCaller();
-      if (replacing.state.status !== "open" || (this.metas.get(threadId) ?? this.store.getThread(threadId))?.orderId !== replacing.order.orderId) {
+      if (replacing.state.status !== "open" || (this.metas.get(threadId) ?? this.store.threads.get(threadId))?.orderId !== replacing.order.orderId) {
         throw new RpcError("stale_order", "the previous Order changed while routing the replacement");
       }
       const defaultMs = order.kind === "notice" || acceptedReplacement.mode !== "unicast" ? this.timing.broadcastDeadlineMs : this.timing.unicastDeadlineMs;
@@ -4112,7 +4004,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const current = this.tracking.get(replacing.order.orderId);
       const liveTurn = this.metas.get(threadId)?.orderId;
       if (current !== replacing || replacing.state.status !== "open" || (liveTurn && liveTurn !== replacing.order.orderId) ||
-          !this.store.isCurrentOrder(threadId, replacing.order.orderId)) {
+          !this.store.threads.isCurrentOrder(threadId, replacing.order.orderId)) {
         throw new RpcError("stale_order", "the previous Order changed during replacement preflight");
       }
       if (Date.now() >= replacementDeadlineAt!) throw new RpcError("replacement_unroutable", "the replacement expired during preflight");
@@ -4210,13 +4102,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** Hydrate only the publishing turn when serving a missed clarification on its original Host. */
   async catchUpClarification(parentThreadId: string, threadId: string): Promise<void> {
     if (this.isRoot || !this.rootOnline || !this.rootSupports("team-child-view")) return;
-    const parent = this.metas.get(parentThreadId) ?? this.store.getThread(parentThreadId);
+    const parent = this.metas.get(parentThreadId) ?? this.store.threads.get(parentThreadId);
     if (parent?.from.host !== this.host) return;
     const link = this.uplink!;
-    const meta = this.metas.get(threadId) ?? this.store.getThread(threadId);
+    const meta = this.metas.get(threadId) ?? this.store.threads.get(threadId);
     if (meta?.clarification && this.closingEvent(threadId, meta.clarification.orderId)) return;
     const page = await link.request<{ events: ThreadEnvelope[] } | undefined>("thread/linked-detail", { threadId, parentThreadId, clarificationOnly: true }, 2000);
-    const current = this.metas.get(threadId) ?? this.store.getThread(threadId);
+    const current = this.metas.get(threadId) ?? this.store.threads.get(threadId);
     // Round 88 (#319 v6 P0): membership is a primary-key lookup for the handful of ids being
     // considered, not a decode of the whole Thread.
     const incoming = page?.events ?? [];
@@ -4260,7 +4152,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const key = OwnershipKey.safeParse(ownerKey);
     const text = typeof input.text === "string" ? input.text.trim() : "";
     if (!text || text.length > 12_000) throw new RpcError("bad_request", "answer text must be 1–12000 characters");
-    const meta = this.metas.get(threadId) ?? this.store.getThread(threadId);
+    const meta = this.metas.get(threadId) ?? this.store.threads.get(threadId);
     if (!meta?.clarification || meta.clarification.orderId !== input.clarificationOrderId || meta.parentThreadId !== parentThreadId) {
       throw new RpcError("not_found", "no matching clarification in this conversation");
     }
@@ -4329,7 +4221,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         throw new RpcError("clarification_expired", "this clarification can no longer be delivered to the member that asked; ask the question again in the original conversation");
       }
     }
-    const actor = { kind: "human" as const, principalId: this.store.putCallerPrincipal({ kind: "human", credentialDigest: digest, principalId: ulid() }) };
+    const actor = { kind: "human" as const, principalId: this.store.principals.put({ kind: "human", credentialDigest: digest, principalId: ulid() }) };
     const order: Order = {
       orderId, threadId, kind: "order", from: parent.from, channel: meta.channel, origin: "human", body: text,
       ...(parentAssignmentId && recipientHostId ? { parentOwnerAttestation: {
@@ -4497,7 +4389,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const known = this.knownOrders.get(orderId);
     if (known) return known;
     if (!parentThreadId) return undefined;
-    const meta = this.metas.get(parentThreadId) ?? this.store.getThread(parentThreadId);
+    const meta = this.metas.get(parentThreadId) ?? this.store.threads.get(parentThreadId);
     if (!meta) return undefined;
     const found = this.facts.creation(meta.file, orderId);
     return found?.event.type === "order.created" || found?.event.type === "order.replaced" ? found.event.order : undefined;
@@ -4588,7 +4480,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         }
       }
     }
-    return this.channelFailure(order, await this.router.decide({ order, candidates, hints: this.hintsFor(candidates) }));
+    return this.channelFailure(order, await this.router.decide({ order, candidates, hints: this.hints.hintsFor(candidates) }));
   }
 
   private frontDoorDecision(name: string, result: ReturnType<Daemon["resolveTeamTarget"]>): RoutingDecision {
@@ -4767,11 +4659,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const isPerson = rec ? rec.role === "customer" : meta.from.id.startsWith("cli:");
       return !!asker && isPerson && asker.name === parsed.name && (!parsed.host || parsed.host === asker.host);
     };
-    const mine = this.store.listThreadsByParticipant(order.from.id, 200).find(askedBy);
+    const mine = this.store.threads.listByParticipant(order.from.id, 200).find(askedBy);
     if (mine) return { threadId: mine.threadId, orderId: mine.orderId, mine: true, open: this.tracking.get(mine.orderId)?.state.status === "open" };
     // Not one the sender took part in: say only that it is a person; never hand out another
     // person's Thread (a report there would fail `not_a_target` anyway).
-    const any = this.store.listThreads(300).find(askedBy);
+    const any = this.store.threads.list(300).find(askedBy);
     return any ? { threadId: any.threadId, orderId: any.orderId, mine: false, open: false } : undefined;
   }
 
@@ -4779,7 +4671,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private parentAsker(order: Order, parsed: { name: string; host?: string }): boolean {
     let threadId = order.parentThreadId;
     for (let hops = 0; threadId && hops <= MAX_ORDER_DEPTH; hops++) {
-      const meta = this.metas.get(threadId) ?? this.store.getThread(threadId);
+      const meta = this.metas.get(threadId) ?? this.store.threads.get(threadId);
       if (!meta) break;
       const asker = parseAddress(meta.from.address);
       // The same test as the task projection: a Customer record, or (no record) a person's id.
@@ -4807,7 +4699,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (host === this.host) return this.hostId;
     if (host === this.rootHost) return this.rootHostId;
     const binding = this.isRoot
-      ? this.store.getHostIdentityByHost(host)
+      ? this.store.hosts.getHostIdentityByHost(host)
       : [...this.rootBindings.values()].find((candidate) => candidate.host === host);
     return binding?.state === "enrolled" ? binding.hostId : undefined;
   }
@@ -4837,7 +4729,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private replacementPredecessors(threadId: string, previousOrderId: string): NonNullable<OrderAssignmentDelivery["predecessors"]> {
-    const meta = this.metas.get(threadId) ?? this.store.getThread(threadId);
+    const meta = this.metas.get(threadId) ?? this.store.threads.get(threadId);
     if (!meta) throw new RpcError("assignment_pending", "replacement lineage is unavailable");
     const lineage: NonNullable<OrderAssignmentDelivery["predecessors"]> = [];
     let orderId = previousOrderId;
@@ -4908,7 +4800,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!this.pendingAssignmentTarget(t, agentId) || t.assignments.has(agentId) || t.uncertainAssignments?.has(agentId)) return;
     if (t.creation.eventId !== creationEventId || t.order.from.host !== this.host) return;
     const live = this.metas.get(order.threadId);
-    if ((live && live.orderId !== order.orderId) || !this.store.isCurrentOrder(order.threadId, order.orderId)) return;
+    if ((live && live.orderId !== order.orderId) || !this.store.threads.isCurrentOrder(order.threadId, order.orderId)) return;
     if (t.state.deadlineAt !== undefined && Date.now() >= t.state.deadlineAt) {
       this.orderInput(t, { kind: "timer", timer: "deadline" });
       return;
@@ -5300,7 +5192,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (this.stopped || this.replicationBusy) return;
     if (!this.isRoot && (!this.rootOnline || !this.uplink)) return;
     const dirty = this.backfill.size > 0;
-    const lagging = this.store.replicationLag().length > 0;
+    const lagging = this.store.replication.lag().length > 0;
     if (!dirty && !lagging) return;
     this.replicationBusy = true;
     try {
@@ -5324,7 +5216,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // holds; the peer distinguishes "behind" from "already here" by comparing maxima.
     // Round 91 (#319 v8 A5): one batch query, not one per dirty Thread.
     const dirty = [...this.backfill.keys()];
-    const dirtyOrigins = this.store.originsOfMany(dirty);
+    const dirtyOrigins = this.store.replication.originsOfMany(dirty);
     const items = dirty.map((threadId) => ({ threadId, origins: dirtyOrigins.get(threadId) ?? [] }));
     const fetched = this.replication.deps.fetch;
     const first = await this.replication.pullThreads(items, fetched, this.host).catch((err: Error) => {
@@ -5360,7 +5252,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Root: catch up from whichever child reports a position we are behind on. */
   private async pullFromChildren(): Promise<void> {
-    const lag = this.store.replicationLag();
+    const lag = this.store.replication.lag();
     if (!lag.length) return;
     const byOrigin = new Map<string, string[]>();
     for (const { threadId, originHost } of lag) {
@@ -5374,7 +5266,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (this.stopped) return;
       const peer = this.children.get(host);
       if (!peer || peer.isClosed || !(peer.meta.features ?? []).includes("ordered-replication-v1")) continue;
-      const origins = this.store.originsOfMany(threadIds);
+      const origins = this.store.replication.originsOfMany(threadIds);
       applied += (await this.replication
         .pullThreads(threadIds.map((threadId) => ({ threadId, origins: origins.get(threadId) ?? [] })), (args) => peer.request(Methods.threadEventsSince, args, 30_000), this.host)
         .catch((err) => {
@@ -5392,7 +5284,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private async flushBackfillLegacy(): Promise<void> {
     for (const [id] of [...this.backfill]) {
       if (!this.rootOnline) return;
-      const meta = this.metas.get(id) ?? this.store.getThread(id);
+      const meta = this.metas.get(id) ?? this.store.threads.get(id);
       try {
         let rejected = false;
         if (meta) {
@@ -5679,7 +5571,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // A clarification closes itself `done` the moment it is asked (it becomes a turn once the
     // person answers). That is not a finished child; the answer turn carries the real outcome.
     if (t.order.needsHuman) return;
-    const parent = this.metas.get(parentThreadId) ?? this.store.getThread(parentThreadId);
+    const parent = this.metas.get(parentThreadId) ?? this.store.threads.get(parentThreadId);
     if (!parent || parent.from.host !== this.host) return;
     const parentOrder = this.findParentOrder(parentOrderId, parentThreadId);
     if (parentOrder?.orderId !== parentOrderId || parentOrder.threadId !== parentThreadId || parentOrder.from.host !== this.host) return;
@@ -5709,7 +5601,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       throw new RpcError("bad_request", "threadId and orderId are required to cancel an Order");
     }
     const t = this.tracking.get(orderId);
-    const current = this.metas.get(threadId) ?? this.store.getThread(threadId);
+    const current = this.metas.get(threadId) ?? this.store.threads.get(threadId);
     // #154: a mirror of an Order another Host owns is still open — say where, not "no longer open".
     const owner = current?.orderId === orderId && current.from.host !== this.host ? current.from.host : t && t.order.from.host !== this.host ? t.order.from.host : undefined;
     if (owner && current && (current.status === "routing" || current.status === "delivering" || current.status === "working")) {
@@ -5728,7 +5620,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // Anonymous protocol customers can cancel only from their original connection.
     } else if (auth.operatorKey !== undefined) {
       if (!auth.loopback || !this.verifyOperatorCredential(auth.operatorKey)) throw new RpcError("unauthorized", "cancellation requires the local operator credential on the Order's Host");
-      actor = { kind: "operator", principalId: this.store.putCallerPrincipal({ kind: "operator", credentialDigest: this.operatorKeyDigest, principalId: ulid() }) };
+      actor = { kind: "operator", principalId: this.store.principals.put({ kind: "operator", credentialDigest: this.operatorKeyDigest, principalId: ulid() }) };
     } else if (auth.connectorKey !== undefined) {
       const principal = this.resolveCallerPrincipal(undefined, undefined, { kind: "connector", credential: auth.connectorKey });
       if (!principal || this.store.getKv<string>(`connector-owner:${t.order.orderId}`) !== principal.principalId) {
@@ -5736,7 +5628,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       actor = { kind: "connector", principalId: principal.principalId };
     } else if (this.ownsCancellation(t.order, auth.ownerKey)) {
-      actor = { kind: "human", principalId: this.store.putCallerPrincipal({ kind: "human", credentialDigest: ownershipDigest(auth.ownerKey!), principalId: ulid() }) };
+      actor = { kind: "human", principalId: this.store.principals.put({ kind: "human", credentialDigest: ownershipDigest(auth.ownerKey!), principalId: ulid() }) };
     } else {
       throw new RpcError("not_order_owner", "only the requester or a local operator can cancel this Order");
     }
@@ -5816,7 +5708,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         partial = true;
         continue;
       }
-      const children = this.store.listThreadsByParent(item.threadId, 10_000);
+      const children = this.store.threads.listByParent(item.threadId, 10_000);
       if (children.length >= 10_000) partial = true;
       for (const child of children) {
         if (child.parentOrderId !== item.orderId) continue;
@@ -5866,7 +5758,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Record an operator override on an open Order, clearly distinguished from an authenticated Barista reply. */
   replyAs(threadId: string, p: { orderId: string; agent: string; text: string; final?: boolean; attachments?: Attachment[] }): {} {
-    const meta = this.metas.get(threadId) ?? this.store.getThread(threadId);
+    const meta = this.metas.get(threadId) ?? this.store.threads.get(threadId);
     if (!meta) throw new RpcError("not_found", `unknown thread ${threadId}`);
     const orderId = p.orderId;
     const t = this.tracking.get(orderId);
@@ -5879,7 +5771,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (t.state.targets.get(targetId) === "done") throw new RpcError("target_already_final", "the target already has a terminal result");
     if (p.final === false && t.state.targets.get(targetId) === "failed") throw new RpcError("target_already_final", "a failed target cannot receive an interim update");
     const attachments = p.attachments?.length ? this.artifacts.commit(p.attachments, threadId) : undefined;
-    const actor = { kind: "operator" as const, principalId: this.store.putCallerPrincipal({ kind: "operator", credentialDigest: this.operatorKeyDigest, principalId: ulid() }) };
+    const actor = { kind: "operator" as const, principalId: this.store.principals.put({ kind: "operator", credentialDigest: this.operatorKeyDigest, principalId: ulid() }) };
     this.emitEvent(t.order, {
       type: "order.overridden",
       targetAgentId: targetId,
@@ -5923,8 +5815,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private stats = { events: 0, appendBytes: 0, metaWrites: 0, metaBytes: 0, snapshotMs: 0, searchMs: 0 };
   private loopLagMs = 0;
   /** Cost of the last routing-hint recompute, for /api/health (#68). */
-  private hintMs = 0;
-  private hintRows = 0;
   /** Live SSE/WebSocket clients, maintained by the server (#70). */
   readonly streamCounts = { sse: 0, ws: 0 };
   private lagTimer?: ReturnType<typeof setInterval>;
@@ -6053,7 +5943,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     lastSnapshotMs: number;
     lastSearchMs: number;
   } {
-    const threads = this.store.countThreads();
+    const threads = this.store.threads.count();
     const indexed = this.store.countIndexed();
     return {
       // Scoped names (#86): *SinceStart reset when the daemon restarts (see startedAt in /api/health),
@@ -6073,8 +5963,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       cachedThreads: this.metas.size,
       cachedOrders: this.knownOrders.size,
       indexedEvents: indexed,
-      hintMs: Math.round(this.hintMs * 100) / 100,
-      hintRows: this.hintRows,
+      hintMs: Math.round(this.hints.cost().ms * 100) / 100,
+      hintRows: this.hints.cost().rows,
       threadListeners: this.listenerCount("thread"),
       subscribedThreads: this.subscribers.size,
       sseClients: this.streamCounts.sse,
@@ -6163,7 +6053,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         proof.recipientAgentId !== recipient.id || proof.answerHash !== createHash("sha256").update(answer.body).digest("hex")) {
       throw new RpcError("bad_identity", "clarification answer does not match the owner attestation");
     }
-    const parentMeta = this.metas.get(proof.parentThreadId) ?? this.store.getThread(proof.parentThreadId);
+    const parentMeta = this.metas.get(proof.parentThreadId) ?? this.store.threads.get(proof.parentThreadId);
     const parent = parentMeta && this.facts.creation(parentMeta.file, proof.parentOrderId);
     if (!parent || (parent.event.type !== "order.created" && parent.event.type !== "order.replaced")) {
       return { kind: "order", id: proof.parentOrderId };
@@ -6172,7 +6062,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         parent.actor.principalId !== env.actor.principalId || parent.event.order.from.id !== answer.from.id) {
       throw new RpcError("bad_identity", "clarification answer must come from the original human owner Host");
     }
-    const questionMeta = this.metas.get(env.threadId) ?? this.store.getThread(env.threadId);
+    const questionMeta = this.metas.get(env.threadId) ?? this.store.threads.get(env.threadId);
     const question = questionMeta && this.facts.clarificationQuestion(questionMeta.file, proof.clarificationOrderId);
     if (!question || question.event.type !== "order.created") return { kind: "order", id: proof.clarificationOrderId };
     if (question.event.order.from.id !== recipient.id || question.host !== recipient.host || question.eventHostId !== proof.recipientHostId ||
@@ -6190,7 +6080,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   private missingOwnerEvidence(env: ThreadEnvelope): MissingEventAuthority | undefined {
     const { event } = env;
-    const meta = this.metas.get(env.threadId) ?? this.store.getThread(env.threadId);
+    const meta = this.metas.get(env.threadId) ?? this.store.threads.get(env.threadId);
     const canonicalCreation = (orderId: string) => meta && this.facts.creation(meta.file, orderId);
     if (event.type === "order.created" || event.type === "order.replaced") {
       if (event.order.orderId !== env.orderId || event.order.threadId !== env.threadId || event.order.from.host !== env.host) {
@@ -6254,7 +6144,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (missingOwner) return missingOwner;
     const event = env.event;
     if (event.type === "order.final-accepted") {
-      const meta = this.metas.get(env.threadId) ?? this.store.getThread(env.threadId);
+      const meta = this.metas.get(env.threadId) ?? this.store.threads.get(env.threadId);
       const source = meta && this.store.findEventById(meta.file, event.replyEventId);
       if (!source) return { kind: "reply", id: event.replyEventId };
       if (!matchesAcceptedReply(env, source)) {
@@ -6281,7 +6171,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         event.type !== "order.declined" && event.type !== "order.reported" && event.type !== "order.delivered" &&
         event.type !== "order.dispatch-failed") return;
     if (!event.agentId) throw new RpcError("bad_identity", "Agent event requires a nonempty Agent ID");
-    const meta = this.metas.get(env.threadId) ?? this.store.getThread(env.threadId);
+    const meta = this.metas.get(env.threadId) ?? this.store.threads.get(env.threadId);
     let assignmentId = event.assignmentId;
     if (!assignmentId) {
       // An earlier build published reports without an assignment ID. Recover their authority
@@ -6332,7 +6222,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           this.store.removePendingEvent(env.eventId);
           continue;
         }
-        const meta = this.metas.get(threadId) ?? this.store.getThread(threadId);
+        const meta = this.metas.get(threadId) ?? this.store.threads.get(threadId);
         if (!meta || !this.store.findEventById(meta.file, env.eventId)) {
           // The sender was authenticated when the envelope entered the pending journal.
           this.recordEvent(env, { skipTrack: opts.skipTrack && !this.tracking.has(env.orderId), replaying: true });
@@ -6394,7 +6284,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (event.order.threadId !== env.threadId || event.order.orderId !== env.orderId || event.previousOrderId === env.orderId) {
         throw new RpcError("bad_request", "replacement must name the previous and new Orders on one Thread");
       }
-      const prior = this.metas.get(env.threadId) ?? this.store.getThread(env.threadId);
+      const prior = this.metas.get(env.threadId) ?? this.store.threads.get(env.threadId);
       const file = prior?.file ?? this.store.threadFile(env.threadId, event.order.createdAt);
       // Round 85: the cursor is the Thread's seq, not a byte offset. The journal is an export now, so
       // its length is not a stable position; the event sequence is.
@@ -6417,8 +6307,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const carried = env.event.type === "order.created" || env.event.type === "order.replaced"
       ? env.event.order.attachments : orderReplyView(env.event)?.attachments;
     for (const a of carried ?? []) {
-      if (!a.host || a.host === this.host || this.store.getArtifact(a.id)) continue;
-      this.store.putArtifact({ id: a.id, threadId: env.threadId, host: a.host, name: a.name, mime: a.mime, size: a.size, sha256: a.sha256, createdAt: env.at });
+      if (!a.host || a.host === this.host || this.store.artifacts.get(a.id)) continue;
+      this.store.artifacts.put({ id: a.id, threadId: env.threadId, host: a.host, name: a.name, mime: a.mime, size: a.size, sha256: a.sha256, createdAt: env.at });
     }
     // The Customer's own daemon pulls reply/order blobs in the background, so a
     // download still works after the origin Host goes offline again.
@@ -6486,19 +6376,25 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (parent?.from.host === this.host) {
       for (const s of this.subscribers.get(parent.threadId) ?? []) subscribers.add(s);
     }
-    for (const s of subscribers) if (s !== opts.from) s.notify(Methods.threadEvent, env);
+    // #319 v9: encode the envelope once for every receiver below (subscribers, children, uplink,
+    // direct links and SSE streams via `envelopeJson`); it used to be encoded once per receiver.
+    const wire = publishedJson(env);
+    for (const s of subscribers) if (s !== opts.from) s.notify(Methods.threadEvent, env, wire);
     // #244: a live push carries the same derived clarification state as a list view, or the card
     // would flicker back to "in progress" until the next snapshot. #319: derive once per publication
     // — the derivation reads the journal, and every connected tab used to pay that read again.
     // With zero tabs the loop was free; keep it free (no derivation, no mirror-mark cleanup).
-    const uiMeta = this.uis.size && meta ? this.withClarificationState(meta) : undefined;
-    for (const ui of this.uis) ui.notify(Methods.threadEvent, { env, ...(uiMeta ? { meta: uiMeta } : {}) });
+    const uiMeta = this.uis.size && meta ? this.threadView(meta, "live") : undefined;
+    if (this.uis.size) {
+      const uiWire = `{"env":${wire}${uiMeta ? `,"meta":${JSON.stringify(uiMeta)}` : ""}}`;
+      for (const ui of this.uis) ui.notify(Methods.threadEvent, { env, ...(uiMeta ? { meta: uiMeta } : {}) }, uiWire);
+    }
     if (this.isRoot) this.fanOutToChildren(env, opts.from, parent?.from.host);
-    else if (this.rootOnline && opts.from !== this.uplink && (!this.uplink!.hostIdentity || env.eventHostId === this.hostId)) this.uplink!.notify(Methods.threadEvent, env);
+    else if (this.rootOnline && opts.from !== this.uplink && (!this.uplink!.hostIdentity || env.eventHostId === this.hostId)) this.uplink!.notify(Methods.threadEvent, env, wire);
     for (const l of this.threadLinks.get(env.threadId) ?? []) {
       if (l === opts.from || l.isClosed || (l.hostIdentity && env.eventHostId !== this.hostId)) continue;
       this.touchLink(l);
-      l.notify(Methods.threadEvent, env);
+      l.notify(Methods.threadEvent, env, wire);
     }
     this.emit("thread", env, meta);
     if (env.event.type === "order.cancelled") this.notifyCancelled(env);
@@ -6539,67 +6435,22 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private recordOutcome(env: ThreadEnvelope, agentId: string, kind: "answered" | "declined" | "failed", noTopic?: boolean): void {
     const rec = this.registry.get(agentId) ?? this.local.get(agentId);
     const order = this.knownOrders.get(env.orderId);
-    this.store.recordAgentEvent(agentId, kind, env.at, env.threadId, {
+    this.store.agents.recordOutcome(agentId, kind, env.at, env.threadId, {
       identity: rec ? identityOf(rec) : undefined,
       ...(env.event.type === "order.final-accepted" ? { resultId: env.event.replyEventId } : {}),
       tokens: order && !noTopic ? orderKeywords(order.body) : undefined,
     });
-    this.hintsDirty = true;
+    this.hints.invalidate();
   }
 
   // -------------------------------------------------------------------------
   // Routing hints (docs/specs/v2-1-routing-hints.md)
   // -------------------------------------------------------------------------
 
-  /** Hints from this Daemon's own outcomes, recomputed lazily. */
-  private ownHints(): Record<string, RoutingHint> {
-    const now = Date.now();
-    if (!this.hintsDirty && now - this.localHintsAt < HINTS_MAX_AGE_MS) return this.localHints;
-    // Grouped in SQL (#68): pulling every row of the last week into JS blocked the event loop for a
-    // quarter second on a busy Root, every 30 seconds, whether or not anything had changed.
-    const started = performance.now();
-    const rows = this.store.outcomeSummary(now - HINT_WINDOW_MS);
-    this.localHints = hintsFromSummary(rows, now);
-    this.hintMs = performance.now() - started;
-    this.hintRows = rows.length;
-    this.localHintsAt = now;
-    this.hintsDirty = false;
-    return this.localHints;
-  }
-
-  /** Hints by identity: the Root's network-wide view while it is online, else our own. */
-  routingHints(): Record<string, RoutingHint> {
-    if (!this.isRoot && this.rootOnline && this.rootHints) return this.rootHints;
-    return this.ownHints();
-  }
-
   /** Recent routing mix, fan-out and response timings from Thread metadata (no JSONL scan). */
   routingStats(limit = 200) {
     const n = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 1000) : 200;
-    return computeRoutingStats(this.store.listThreads(n));
-  }
-
-  private hintsFor(candidates: AgentRecord[]): Map<string, RoutingHint> | undefined {
-    if (!this.config.router.learn) return undefined;
-    const all = this.routingHints();
-    const out = new Map<string, RoutingHint>();
-    for (const c of candidates) {
-      const h = all[identityOf(c)];
-      if (h) out.set(c.agentId, h);
-    }
-    return out.size ? out : undefined;
-  }
-
-  /** Root: push hints to child Daemons when they changed. */
-  private pushHints(force?: Peer): void {
-    if (!this.isRoot) return;
-    if (this.stopped) return; // #227: a tick that races stop() must not touch the closed store
-    const hints = this.ownHints();
-    const json = JSON.stringify(hints);
-    if (force) return force.notify(Methods.hintsUpdate, { hints });
-    if (json === this.pushedHints) return;
-    this.pushedHints = json;
-    for (const child of this.children.values()) child.notify(Methods.hintsUpdate, { hints });
+    return computeRoutingStats(this.store.threads.list(n));
   }
 
   private clearActiveOrder(agentId: string, threadId: string, orderId: string): void {
@@ -6632,12 +6483,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** An exact delivery, from the Order log rather than the Thread's cumulative targets. */
   private hasFinalOverride(threadId: string, orderId: string, agentId: string): boolean {
-    const meta = this.metas.get(threadId) ?? this.store.getThread(threadId);
+    const meta = this.metas.get(threadId) ?? this.store.threads.get(threadId);
     return !!meta && !!this.facts.overridden(meta.file, orderId, agentId);
   }
 
   private findDelivery(order: Order, agentId: string, host: string, protectedIdentity = false) {
-    const meta = this.metas.get(order.threadId) ?? this.store.getThread(order.threadId);
+    const meta = this.metas.get(order.threadId) ?? this.store.threads.get(order.threadId);
     const found = meta && this.facts.delivery(meta.file, order.orderId, agentId, host, protectedIdentity);
     if (found?.event.type === "order.delivered") return found.event;
   }
@@ -6689,7 +6540,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     hosts.delete(this.host);
     for (const h of hosts) {
       const child = this.children.get(h);
-      if (child && child !== from) child.notify(Methods.threadEvent, env);
+      if (child && child !== from) child.notify(Methods.threadEvent, env, publishedJson(env));
     }
   }
 
@@ -6703,7 +6554,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       deadlineAt: assignment.deadlineAt,
     }, 1500);
     if (status.active !== true) throw new RpcError("stale_order", "the Order owner no longer authorizes this assignment for delivery");
-    const meta = this.metas.get(creation.threadId) ?? this.store.getThread(creation.threadId);
+    const meta = this.metas.get(creation.threadId) ?? this.store.threads.get(creation.threadId);
     if (this.closingEvent(creation.threadId, creation.orderId)) {
       throw new RpcError("stale_order", "the relayed Order has already closed");
     }
@@ -6725,7 +6576,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         throw new RpcError("stale_order", "the relayed Order closed while its proof was being recorded");
       }
       this.recordEvent(event, { from, skipTrack: true });
-      const current = this.metas.get(event.threadId) ?? this.store.getThread(event.threadId);
+      const current = this.metas.get(event.threadId) ?? this.store.threads.get(event.threadId);
       if (!current || !this.store.findEventById(current.file, event.eventId)) {
         throw new RpcError("assignment_pending", "the owner creation and assignment must be journaled before relay");
       }
@@ -6737,7 +6588,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   private updateMeta(env: ThreadEnvelope): ThreadMeta | undefined {
     const ev = env.event;
-    let meta = this.metas.get(env.threadId) ?? this.store.getThread(env.threadId);
+    let meta = this.metas.get(env.threadId) ?? this.store.threads.get(env.threadId);
     if (!meta) {
       if (ev.type !== "order.created" && ev.type !== "order.replaced") return undefined;
       meta = newThreadMeta(env, this.store.threadFile(env.threadId, ev.order.createdAt), summarize);
@@ -6762,7 +6613,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   repairInterruptedCancellations(): void {
     let cursor: { createdAt: number; threadId: string } | undefined;
     while (true) {
-      const page = this.store.openThreadsPage(1000, cursor);
+      const page = this.store.threads.openPage(1000, cursor);
       if (!page.length) return;
       for (const meta of page) {
         const { threadId, orderId } = meta;
@@ -6784,7 +6635,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           this.emitEvent(order, { type: "order.closed", status: "cancelled" });
           // The general writer can skip a close when the journal already has one. A conflicting
           // record is not owner evidence and must not let this Order re-enter delivery tracking.
-          const persisted = this.store.getThread(threadId);
+          const persisted = this.store.threads.get(threadId);
           if (persisted?.orderId !== orderId || persisted.status !== "cancelled") {
             throw new Error(`could not repair interrupted cancellation for Order ${orderId}: the exact cancelled close was not persisted`);
           }
@@ -6804,7 +6655,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   recover(): number {
     // A crash after appending answer acceptance can leave a closed publication in SQLite.
     // Repair the index from the journal so normal Order recovery can resume the original ID.
-    for (const meta of this.store.unansweredClarifications()) {
+    for (const meta of this.store.threads.unansweredClarifications()) {
       const answer = this.facts.clarificationAnswer(meta.file, this.host);
       if (!answer) continue;
       const events = this.store.readOrderEvents(meta.file, answer.orderId);
@@ -6815,7 +6666,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     let n = 0;
     let cursor: { createdAt: number; threadId: string } | undefined;
     while (true) {
-      const page = this.store.openThreadsPage(1000, cursor);
+      const page = this.store.threads.openPage(1000, cursor);
       if (!page.length) break;
       for (const listed of page) {
         let meta = listed;
@@ -6927,8 +6778,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         this.log(`pending assignment recovery failed for ${threadId}: ${(err as Error).message}`);
       }
     }
-    this.backfillFinalReplyTimestamps();
-    this.backfillFinalReports();
+    // Round 92 (#319 v9 P1): both repairs are for rows written before the field existed. The live
+    // fold (`applyThreadState`) has set `finalReplyAt` and `finalReport` ever since, so a home whose
+    // pass finished without an error never needs it again — and re-reading every terminal Thread that
+    // simply has no final reply cost each restart a scan of the whole table. A pass that hit an error
+    // (an unreadable journal) is not marked, so it runs again on the next start.
+    const repairs = this.store.getKv<Record<string, boolean>>(STARTUP_REPAIRS_KEY) ?? {};
+    const done = { ...repairs };
+    if (!repairs.finalReplyAt && this.backfillFinalReplyTimestamps()) done.finalReplyAt = true;
+    if (!repairs.finalReport && this.backfillFinalReports()) done.finalReport = true;
+    if (done.finalReplyAt !== repairs.finalReplyAt || done.finalReport !== repairs.finalReport) this.store.setKv(STARTUP_REPAIRS_KEY, done);
     if (this.finalReportBackfilled) this.log(`filled in ${this.finalReportBackfilled} result report(s) for Threads closed before the field existed`);
     if (n) this.log(`recovered ${n} open order(s)`);
     if (this.recoverySkippedMirrors) this.log(`skipped ${this.recoverySkippedMirrors} open order(s) owned by another Host (mirrors cannot be resumed or cancelled here)`);
@@ -6963,11 +6822,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return report ? { ...current, finalReport: report } : undefined;
   }
 
-  /** #292 (r78): fill `finalReport` of Threads closed before the field existed, once per row. */
-  private backfillFinalReports(): void {
+  /** #292 (r78): fill `finalReport` of Threads closed before the field existed, once per row. True when no row failed. */
+  private backfillFinalReports(): boolean {
+    let clean = true;
     let cursor: { createdAt: number; threadId: string } | undefined;
     while (true) {
-      const page = this.store.reportedWithoutFinalReportPage(1000, cursor);
+      const page = this.store.threads.reportedWithoutFinalReportPage(1000, cursor);
       if (!page.length) break;
       for (const listed of page) {
         const cached = this.metas.get(listed.threadId);
@@ -6979,19 +6839,22 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           if (cached) this.metas.set(reported.threadId, reported);
           this.finalReportBackfilled++;
         } catch (error) {
+          clean = false;
           this.log(`could not backfill the result report for ${current.threadId}: ${(error as Error).message}`);
         }
       }
       const last = page.at(-1)!;
       cursor = { createdAt: last.createdAt, threadId: last.threadId };
     }
+    return clean;
   }
 
-  /** Fill missing latest-turn timestamps from terminal Orders' journals, without appending events. */
-  private backfillFinalReplyTimestamps(): void {
+  /** Fill missing latest-turn timestamps from terminal Orders' journals, without appending events. True when no row failed. */
+  private backfillFinalReplyTimestamps(): boolean {
+    let clean = true;
     let cursor: { createdAt: number; threadId: string } | undefined;
     while (true) {
-      const page = this.store.terminalThreadsPage(1000, cursor);
+      const page = this.store.threads.terminalPage(1000, cursor);
       if (!page.length) break;
       for (const listed of page) {
         const cached = this.metas.get(listed.threadId);
@@ -7001,6 +6864,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         try {
           final = this.facts.finalReply(current.file, current.orderId);
         } catch (error) {
+          clean = false;
           this.log(`could not backfill final reply for ${current.threadId}: ${(error as Error).message}`);
           continue;
         }
@@ -7013,6 +6877,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const last = page.at(-1)!;
       cursor = { createdAt: last.createdAt, threadId: last.threadId };
     }
+    return clean;
   }
 
   // -------------------------------------------------------------------------
@@ -7058,13 +6923,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (typeof x?.threadId !== "string" || typeof x?.originHost !== "string") throw new RpcError("bad_request", "threadId and originHost are required");
       const seq = Math.max(0, Number(x.seq) || 0);
       const limit = Math.min(Replication.PAGE, Math.max(1, Number(x.limit) || Replication.PAGE));
-      const meta = this.metas.get(x.threadId) ?? this.store.getThread(x.threadId);
+      const meta = this.metas.get(x.threadId) ?? this.store.threads.get(x.threadId);
       if (!meta) throw new RpcError("not_found", `unknown thread ${x.threadId}`);
       // The child only receives Threads it can already see (it asked by id); the check keeps a
       // stray id from reading another Host's history.
-      const events = this.store.readOriginEventsSince(x.threadId, x.originHost, seq, limit + 1);
+      const events = this.store.replication.eventsSince(x.threadId, x.originHost, seq, limit + 1);
       const done = events.length <= limit;
-      return { events: events.slice(0, limit), done, origins: this.store.originsOf(x.threadId) };
+      return { events: events.slice(0, limit), done, origins: this.store.replication.originsOf(x.threadId) };
     });
     // Round 89: the Root→child half of position replication. The child names what it holds; the
     // Root answers with the Threads where it is ahead, which is the only way a child learns that a
@@ -7074,7 +6939,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const ahead: Array<{ threadId: string; origins: Array<{ originHost: string; maxSeq: number }> }> = [];
       for (const item of items.slice(0, 1000)) {
         if (typeof item?.threadId !== "string") continue;
-        const mine = this.store.originsOf(item.threadId);
+        const mine = this.store.replication.originsOf(item.threadId);
         if (!mine.length) continue;
         const theirs = new Map((item.origins ?? []).filter((o) => typeof o?.originHost === "string").map((o) => [o.originHost as string, Number(o.maxSeq) || 0]));
         if (mine.some(({ originHost, maxSeq }) => maxSeq > (theirs.get(originHost) ?? 0))) ahead.push({ threadId: item.threadId, origins: mine });
@@ -7163,14 +7028,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     });
     peer.on("thread/reports", (p: { threadId: string; orderId?: string }) => {
       if (typeof p.threadId !== "string") return [];
-      const meta = p.orderId ? this.taskOrderMeta(p.threadId, p.orderId) : this.metas.get(p.threadId) ?? this.store.getThread(p.threadId);
+      const meta = p.orderId ? this.taskOrderMeta(p.threadId, p.orderId) : this.metas.get(p.threadId) ?? this.store.threads.get(p.threadId);
       if (!meta || meta.from.host !== host) return [];
       const events = p.orderId ? this.store.readOrderEvents(meta.file, p.orderId) : this.store.readEventsTail(meta.file, 200);
       return events.filter((env) => env.event.type === "order.reported");
     });
     peer.on("thread/linked-detail", (p: { threadId: string; parentThreadId?: string; limit?: number; before?: string; clarificationOnly?: boolean }) => {
       if (typeof p.threadId !== "string") throw new RpcError("bad_request", "threadId is required");
-      const meta = this.metas.get(p.threadId) ?? this.store.getThread(p.threadId);
+      const meta = this.metas.get(p.threadId) ?? this.store.threads.get(p.threadId);
       if (!meta || this.linkedParent(meta)?.from.host !== host) return undefined;
       if (p.clarificationOnly) {
         if (!meta.clarification || meta.parentThreadId !== p.parentThreadId) return undefined;
@@ -7183,7 +7048,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // old path read the Thread back to `min(at) - 10 min`, so a wide window cost a full re-decode.
     peer.on(Methods.threadBackfill, (x: { events: ThreadEnvelope[] }) => {
       const first = x.events[0];
-      const meta = first ? (this.metas.get(first.threadId) ?? this.store.getThread(first.threadId)) : undefined;
+      const meta = first ? (this.metas.get(first.threadId) ?? this.store.threads.get(first.threadId)) : undefined;
       const known = meta ? this.store.existingEventIds(meta.file, x.events.map((e) => e.eventId)) : new Set<string>();
       let rejected: RpcError | undefined;
       for (const env of x.events) {
@@ -7201,7 +7066,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     peer.on(Methods.routeDecide, async (x: { order: Order; candidates: string[]; broadcast?: boolean }) => {
       const cands = x.candidates.map((id) => this.registry.get(id)).filter((r): r is AgentRecord => !!r);
       await this.routerReady();
-      return this.router.decide({ order: x.order, candidates: cands, hints: this.hintsFor(cands), broadcast: x.broadcast });
+      return this.router.decide({ order: x.order, candidates: cands, hints: this.hints.hintsFor(cands), broadcast: x.broadcast });
     });
     this.log(`daemon ${host} connected (${p.url})`);
     const publish = () => {
@@ -7209,7 +7074,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.emitDaemons();
       peer.notify(Methods.registrySnapshot, { version: this.registry.version, records: this.registry.all().filter((r) => this.publishableTo(r, peer.meta.features as string[] | undefined)) });
       for (const team of this.teamRecords.values()) if ((peer.meta.features as string[] | undefined)?.includes("teams")) peer.notify(Methods.teamUpsert, { team });
-      this.pushHints(peer);
+      this.hints.push(peer);
     };
     if (peer.hostIdentity) {
       peer.on("host/ready", () => {
@@ -7218,7 +7083,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         // Round 89: the child may hold events this Root missed; ask once the link is usable.
         setTimeout(() => void this.pullFromChild(host, peer), 0).unref?.();
         // Updates and the fresh snapshot use the same ordered channel.
-        peer.notify("host/bindings", this.store.listHostIdentities());
+        peer.notify("host/bindings", this.store.hosts.listHostIdentities());
         publish();
         return {};
       });
@@ -7230,7 +7095,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return {
       protocolVersion: PROTOCOL_VERSION, cafeVersion: this.version, ...this.hostLinkHello(), host: this.host,
       displayName: this.displayName, aliases: this.hostAliases, isRoot: true, registryVersion: this.registry.version,
-      ...(peer.hostIdentity ? { hostBindings: this.store.listHostIdentities() } : {}),
+      ...(peer.hostIdentity ? { hostBindings: this.store.hosts.listHostIdentities() } : {}),
     };
   }
 
@@ -7536,7 +7401,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (this.uplinkSocket !== ws) return;
       const wasOnline = this.uplink === peer;
       this.uplink = undefined;
-      this.rootHints = undefined;
+      this.hints.setRootHints(undefined);
       if (wasOnline) {
         this.setRootOnline(false);
         this.log("root connection lost");
@@ -7608,7 +7473,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       return {};
     });
     peer.on(Methods.hintsUpdate, (x: { hints: Record<string, RoutingHint> }) => {
-      this.rootHints = x.hints;
+      this.hints.setRootHints(x.hints);
     });
     peer.on(Methods.registryDelta, (raw) => {
       const d = RegistryDelta.parse(raw);
@@ -7635,13 +7500,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (typeof x?.threadId !== "string" || typeof x?.originHost !== "string") throw new RpcError("bad_request", "threadId and originHost are required");
       const seq = Math.max(0, Number(x.seq) || 0);
       const limit = Math.min(Replication.PAGE, Math.max(1, Number(x.limit) || Replication.PAGE));
-      if (!this.store.getThread(x.threadId)) throw new RpcError("not_found", `unknown thread ${x.threadId}`);
-      const events = this.store.readOriginEventsSince(x.threadId, x.originHost, seq, limit + 1);
-      return { events: events.slice(0, limit), done: events.length <= limit, origins: this.store.originsOf(x.threadId) };
+      if (!this.store.threads.get(x.threadId)) throw new RpcError("not_found", `unknown thread ${x.threadId}`);
+      const events = this.store.replication.eventsSince(x.threadId, x.originHost, seq, limit + 1);
+      return { events: events.slice(0, limit), done: events.length <= limit, origins: this.store.replication.originsOf(x.threadId) };
     });
     peer.on("thread/replication-dirty", () => {
       const ids = [...this.backfill.keys()];
-      const origins = this.store.originsOfMany(ids);
+      const origins = this.store.replication.originsOfMany(ids);
       return ids.map((threadId) => ({ threadId, origins: origins.get(threadId) ?? [] }));
     });
     peer.on("agent/kick", (x: { agentId: string }) => this.agents.get(x.agentId)?.close());
@@ -7662,14 +7527,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     else this.rootConnectedAddr = undefined;
     // v4-13 digest handover: the Root publishes while connected. When a child takes over, start
     // from now instead of replaying activity the Root already summarized (#109).
-    if (online) this.digestTakeoverAt = undefined;
-    else if (!this.isRoot && !this.stopped) {
-      this.digestTakeoverAt = Date.now();
-      for (const ch of this.digestSince.keys()) this.digestSince.set(ch, this.digestTakeoverAt);
-      this.digestSinceThread.clear();
-      this.store.setKv("digestSince", Object.fromEntries(this.digestSince));
-      this.store.setKv("digestSinceThread", {});
-    }
+    // `!this.stopped`: this runs from the uplink's close handler, which can fire after stop() closed
+    // the Store (review I4).
+    if (online) this.digests.rootRegained();
+    else if (!this.isRoot && !this.stopped) this.digests.rootLost();
     this.daemonRecords.set("__root__", rec);
     if (!online) {
       // Remote agents become unreachable unless their Daemon can be reached directly (ADR-0004).
@@ -7731,7 +7592,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (!rec) throw new RpcError("unknown_target", `no registered Barista matches ${auth.asMember}`);
       targetAgentId = rec.agentId;
     }
-    const meta = this.metas.get(threadId) ?? this.store.getThread(threadId)!;
+    const meta = this.metas.get(threadId) ?? this.store.threads.get(threadId)!;
     const actor: EventActor = humanOwner ? { kind: "human", principalId: "owner" } : { kind: "operator", principalId: "operator" };
     const duplicate = this.facts.reportExists(meta.file, orderId, text, { source: "operator" });
     const report: ThreadEnvelope = duplicate ?? {
@@ -7749,7 +7610,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * Thread (cancel it first) and a Thread this Host did not create, so a stray id cannot remove
    * another Host's history. */
   deleteThread(threadId: string): { threadId: string; bytes: number } {
-    const meta = this.metas.get(threadId) ?? this.store.getThread(threadId);
+    const meta = this.metas.get(threadId) ?? this.store.threads.get(threadId);
     if (!meta) throw new RpcError("not_found", `unknown thread ${threadId}`);
     // v4-20: a copy a person set aside may be deleted here, on a Root or a child.
     const setAside = this.mirrors.mirrorOf(meta)?.state === "set_aside";
@@ -7759,20 +7620,20 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     if (!setAside && meta.from.host !== this.host && !this.isRoot) throw new RpcError("not_owner", "delete the Thread on the Host that created it");
     const bytes = this.store.deleteThreads([meta]);
-    this.store.deleteAgentSessions([threadId]);
-    this.store.deleteArtifactsForThread(threadId);
+    this.store.agents.deleteSessions([threadId]);
+    this.store.artifacts.deleteForThread(threadId);
     this.store.unindexThread(threadId);
     this.metas.delete(threadId);
     this.mirrors.dropMarks([threadId]);
     rmSync(join(this.store.home, "artifacts", threadId), { recursive: true, force: true });
-    this.hintsDirty = true;
+    this.hints.invalidate();
     return { threadId, bytes };
   }
 
   prune(days: number, dryRun: boolean): { dryRun: boolean; cutoff: number; threads: number; bytes: number; agentEvents: number; oldest?: number } {
     const cutoff = Date.now() - days * 24 * 3600_000;
     const open = new Set([...this.tracking.values()].filter((t) => t.state.status === "open").map((t) => t.order.threadId));
-    const stale = this.store.staleThreads(cutoff).filter((m) => !open.has(m.threadId));
+    const stale = this.store.threads.stale(cutoff).filter((m) => !open.has(m.threadId));
     const oldest = stale.reduce<number | undefined>((o, m) => (o === undefined || m.createdAt < o ? m.createdAt : o), undefined);
     if (dryRun) {
       let bytes = 0;
@@ -7783,19 +7644,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           // file already gone
         }
       }
-      return { dryRun, cutoff, threads: stale.length, bytes, agentEvents: this.store.countAgentEventsBefore(cutoff), oldest };
+      return { dryRun, cutoff, threads: stale.length, bytes, agentEvents: this.store.agents.countEventsBefore(cutoff), oldest };
     }
     const bytes = this.store.deleteThreads(stale);
-    this.store.deleteAgentSessions(stale.map((m) => m.threadId));
+    this.store.agents.deleteSessions(stale.map((m) => m.threadId));
     for (const m of stale) {
       this.metas.delete(m.threadId);
-      this.store.deleteArtifactsForThread(m.threadId);
+      this.store.artifacts.deleteForThread(m.threadId);
       this.store.unindexThread(m.threadId);
       rmSync(join(this.store.home, "artifacts", m.threadId), { recursive: true, force: true });
     }
     this.mirrors.dropMarks(stale.map((m) => m.threadId));
-    const agentEvents = this.store.deleteAgentEventsBefore(cutoff);
-    this.hintsDirty = true;
+    const agentEvents = this.store.agents.deleteEventsBefore(cutoff);
+    this.hints.invalidate();
     this.log(`pruned ${stale.length} thread(s), ${agentEvents} stat row(s) older than ${days} day(s)`);
     return { dryRun, cutoff, threads: stale.length, bytes, agentEvents, oldest };
   }
@@ -7829,7 +7690,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           const byThread = new Map<string, { meta: ThreadMeta; hits: { orderId: string; who: string; text: string; at: number }[] }>();
           const seenEvents = new Set<string>();
           for (const h of indexed.hits) {
-            const meta = this.metas.get(h.threadId) ?? this.store.getThread(h.threadId);
+            const meta = this.metas.get(h.threadId) ?? this.store.threads.get(h.threadId);
             if (!meta) continue;
             if (channel && (meta.channel ?? DEFAULT_CHANNEL) !== channel) continue;
             if (seenEvents.has(h.eventId)) continue;
@@ -7850,7 +7711,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     const out: { meta: ThreadMeta; hits: { orderId: string; who: string; text: string; at: number }[] }[] = [];
     let scanned = 0;
-    for (const meta of this.store.allThreads()) {
+    for (const meta of this.store.threads.all()) {
       if (channel && (meta.channel ?? DEFAULT_CHANNEL) !== channel) continue;
       scanned++;
       const hits: { orderId: string; who: string; text: string; at: number }[] = [];
@@ -8029,7 +7890,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     const refused = this.refusals();
     const legacyHosts = this.isRoot && this.tlsContext
-      ? [...new Set([...Object.keys(this.config.knownDaemons), ...this.daemonRecords.keys()])].filter((host) => host !== this.host && !this.store.getHostIdentityByHost(host))
+      ? [...new Set([...Object.keys(this.config.knownDaemons), ...this.daemonRecords.keys()])].filter((host) => host !== this.host && !this.store.hosts.getHostIdentityByHost(host))
       : undefined;
     const hostAuth = !this.isRoot && this.config.root && this.tlsContext?.network && !this.rootOnline
       ? { level: "warn" as const, detail: "Root is offline. Direct links can use cached Host bindings until the peer certificate expires.", next: "restore the Root connection to refresh Host bindings and revocations" }
@@ -8082,17 +7943,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private localChildren(threadId: string, limit: number, beforeId?: string): ThreadMeta[] {
-    return this.store.listThreadsByParent(threadId, limit, beforeId).map((meta) => this.summaryMeta(this.metas.get(meta.threadId) ?? meta));
+    return this.store.threads.listByParent(threadId, limit, beforeId).map((meta) => this.threadView(this.metas.get(meta.threadId) ?? meta, "list"));
   }
 
   private localTaskChildren(threadId: string, orderId: string, limit = 10_001): ThreadMeta[] {
     // `order.created`/`order.closed` are written to SQLite synchronously, so the row carries the
     // durable lifecycle status; an in-memory meta may still hold an earlier snapshot of it.
-    return this.store.listThreadsByParentOrder(threadId, orderId, limit).map((meta) => {
+    return this.store.threads.listByParentOrder(threadId, orderId, limit).map((meta) => {
       const live = this.metas.get(meta.threadId);
-      return this.summaryMeta(live
+      return this.threadView(live
         ? { ...meta, lastActivityAt: Math.max(meta.lastActivityAt ?? 0, live.lastActivityAt ?? 0) }
-        : meta);
+        : meta, "list");
     });
   }
 
@@ -8113,7 +7974,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       ...(all.length > pageLimit ? { nextCursor: all[pageLimit - 1]!.threadId } : {}),
     });
     if (this.isRoot) return pageOf(localPage, localPartial);
-    const parent = this.metas.get(threadId) ?? this.store.getThread(threadId);
+    const parent = this.metas.get(threadId) ?? this.store.threads.get(threadId);
     if (parent?.from.host !== this.host || !this.rootOnline || !this.rootSupports("team-child-view")) {
       return { children: local, partial: true, ...(local.length ? { nextCursor: local[local.length - 1]!.threadId } : {}) };
     }
@@ -8134,7 +7995,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private taskOrderMeta(threadId: string, orderId: string): ThreadMeta | undefined {
-    const meta = this.metas.get(threadId) ?? this.store.getThread(threadId);
+    const meta = this.metas.get(threadId) ?? this.store.threads.get(threadId);
     if (!meta || meta.orderId === orderId) return meta;
     const order = this.findParentOrder(orderId, threadId);
     const closed = this.closingEvent(threadId, orderId)?.event;
@@ -8180,14 +8041,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     });
   }
 
-  async projectTaskMeta(meta: ThreadMeta, includeRemote = true): Promise<ThreadMeta> {
-    const [projected] = await this.projectTaskMetas([meta]);
+  async projectTaskMeta(meta: ThreadMeta, includeRemote = true, clip: ThreadViewClip = "list"): Promise<ThreadMeta> {
+    const [projected] = await this.projectTaskMetas([meta], clip);
     if (!includeRemote) return projected;
     const display = await this.childView(meta.threadId, 200);
     return display.partial ? { ...projected, childrenPartial: true } : projected;
   }
 
-  async projectTaskMetas(metas: ThreadMeta[]): Promise<ThreadMeta[]> {
+  /** Stored rows → outbound views (`threadView` at `clip`) carrying the derived task status. */
+  async projectTaskMetas(metas: ThreadMeta[], clip: ThreadViewClip = "list"): Promise<ThreadMeta[]> {
     const parents = this.isRoot ? [] : metas.filter((meta) => meta.from.host === this.host);
     let remote = new Map<string, { taskStatus?: ThreadMeta["taskStatus"]; pendingChildren?: number; childrenPartial: boolean; reportedOrderId?: string }>();
     if (!this.isRoot && this.rootOnline && this.rootSupports("team-child-view") && parents.length) {
@@ -8204,7 +8066,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     // Read the current turn after the Root RPC: a parent can advance while we wait.
     const missing = new Set(metas.map(({ threadId }) => threadId).filter((id) => !this.metas.has(id)));
-    const stored = this.store.currentOrderIds([...missing]);
+    const stored = this.store.threads.currentOrderIds([...missing]);
     const threadScopedOf = (meta: ThreadMeta) => (this.metas.get(meta.threadId)?.orderId ?? stored.get(meta.threadId)) === meta.orderId;
     // Round 91 (#319 v8 B2): one batched child lookup for the page instead of two queries per row.
     // The exact-Order form is only used for a Thread whose metadata describes a different (later)
@@ -8213,8 +8075,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       threadId: meta.threadId,
       ...(threadScopedOf(meta) ? {} : { orderId: meta.orderId }),
     }));
-    const childRows = this.store.childrenForParents(childParents, { cap: 10_000 });
+    const childRows = this.store.threads.childrenForParents(childParents, { cap: 10_000 });
     return metas.map((meta) => {
+      const view = this.threadView(meta, clip);
       const threadScoped = threadScopedOf(meta);
       // Only persisted child facts feed the reducers. Rendering a child here adds
       // reply clipping and clarification journal reads whose output is discarded.
@@ -8245,11 +8108,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         if (taskStatus === undefined || (projected.childrenPartial === true && localStatus)) taskStatus = localStatus ?? taskStatus;
         if ((meta.reportedOrderId === meta.orderId || projected.reportedOrderId === meta.orderId) && taskStatus !== "working" && taskStatus !== "unknown") taskStatus = "done";
         const pendingChildren = projected.childrenPartial === false && projected.pendingChildren !== undefined ? projected.pendingChildren : localPending ?? projected.pendingChildren;
-        return { ...this.summaryMeta(meta), ...projected, ...(taskStatus ? { taskStatus } : {}), ...(pendingChildren !== undefined ? { pendingChildren } : {}), ...(localDelegated !== undefined ? { delegatedChildren: localDelegated } : {}), ...(localDelegation ? { delegationTarget: localDelegation } : {}) };
+        return { ...view, ...projected, ...(taskStatus ? { taskStatus } : {}), ...(pendingChildren !== undefined ? { pendingChildren } : {}), ...(localDelegated !== undefined ? { delegatedChildren: localDelegated } : {}), ...(localDelegation ? { delegationTarget: localDelegation } : {}) };
       }
-      if (localStatus) return { ...this.summaryMeta(meta), taskStatus: localStatus, ...(localPending !== undefined ? { pendingChildren: localPending } : {}), ...(localDelegated !== undefined ? { delegatedChildren: localDelegated } : {}), ...(localDelegation ? { delegationTarget: localDelegation } : {}) };
-      if (localDelegated !== undefined) return { ...this.summaryMeta(meta), delegatedChildren: localDelegated, ...(localDelegation ? { delegationTarget: localDelegation } : {}) };
-      return this.summaryMeta(meta);
+      if (localStatus) return { ...view, taskStatus: localStatus, ...(localPending !== undefined ? { pendingChildren: localPending } : {}), ...(localDelegated !== undefined ? { delegatedChildren: localDelegated } : {}), ...(localDelegation ? { delegationTarget: localDelegation } : {}) };
+      if (localDelegated !== undefined) return { ...view, delegatedChildren: localDelegated, ...(localDelegation ? { delegationTarget: localDelegation } : {}) };
+      return view;
     });
   }
 
@@ -8354,16 +8217,40 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * event: the owner is not told, nothing is closed, and the owner coming back makes it live again.
    */
   abandonCopy(threadId: string, by = "local"): { threadId: string; owner: string; at: number } {
-    return this.mirrors.abandonCopy(threadId, by, (id) => this.metas.get(id) ?? this.store.getThread(id), (code, message) => new RpcError(code, message));
+    return this.mirrors.abandonCopy(threadId, by, (id) => this.metas.get(id) ?? this.store.threads.get(id), (code, message) => new RpcError(code, message));
   }
 
   /** v4-20 bulk form: every waiting copy owned by `host`; a dry run unless `yes`. */
   abandonCopies(host: string, yes: boolean): { host: string; threads: string[]; applied: boolean } {
-    return this.mirrors.abandonCopies(host, yes, (id) => this.metas.get(id), (id) => this.metas.get(id) ?? this.store.getThread(id), (code, message) => new RpcError(code, message));
+    return this.mirrors.abandonCopies(host, yes, (id) => this.metas.get(id), (id) => this.metas.get(id) ?? this.store.threads.get(id), (code, message) => new RpcError(code, message));
   }
 
-  summaryMeta(meta: ThreadMeta): ThreadMeta {
-    return clipThreadSummary(this.withClarificationState(meta));
+  /**
+   * Round 92 (#319 v9 B1): the one outbound `ThreadMeta` view. Every list, page, detail, snapshot and
+   * live push goes through here, so the derived state (#244 clarification, v4-20 mirror) and the
+   * clipping rules cannot drift per endpoint again (#123, #244, #292 all did). `clip` is required:
+   *
+   *   - `live`   — the WebSocket push: derived state, nothing clipped (an open conversation must not
+   *                be cut to a 160-char preview).
+   *   - `list`   — lists, search, snapshot, children: replies/declines clipped, the current turn's
+   *                report clipped to 600 chars, an earlier turn's report omitted (#292 r55).
+   *   - `detail` — one Thread: the list view plus the whole stored report (the row keeps 4,000 chars).
+   *   - `full`   — a `full=1` channel page (#123/#292): the latest reply's whole body from the journal
+   *                and the current turn's report unclipped.
+   *
+   * `list` is idempotent (`threadView(threadView(m, "list"), "list")` equals `threadView(m, "list")`),
+   * which is what lets a caller project a stored row exactly once.
+   */
+  threadView(meta: ThreadMeta, clip: ThreadViewClip): ThreadMeta {
+    const state = this.withClarificationState(meta);
+    if (clip === "live") return state;
+    const listed = clipThreadSummary(state);
+    if (clip === "list") return listed;
+    if (clip === "detail") return meta.finalReport ? { ...listed, finalReport: meta.finalReport } : listed;
+    const latest = this.fullLatestReply(meta);
+    if (!latest?.eventId) return listed;
+    const { repliesTruncated: _clipped, repliesOmitted: _omitted, finalReport: _preview, ...rest } = listed;
+    return { ...rest, replies: [latest.reply], repliesFull: true, ...(currentFinalReport(meta) ? { finalReport: meta.finalReport } : {}) };
   }
 
   snapshot(channel?: string) {
@@ -8381,10 +8268,21 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       features: [...this.features()],
       agents: this.registry.all(),
       daemons: this.daemons(),
-      threads: (channel ? this.store.listThreadsIn(channel, 200) : this.store.listThreads(200)).map((m) => this.summaryMeta(m)),
+      // The stored rows. `snapshotView()` projects them once; projecting here too was a second
+      // clarification/mirror derivation per row that the projection immediately redid (#319 v9 B1).
+      threads: channel ? this.store.threads.listIn(channel, 200) : this.store.threads.list(200),
     };
     this.stats.snapshotMs = performance.now() - started;
     return result;
+  }
+
+  /** `GET /api/snapshot`: the header plus the 200 newest Threads as list views with task status. */
+  async snapshotView(channel?: string) {
+    const started = performance.now();
+    const snap = this.snapshot(channel);
+    const threads = await this.projectTaskMetas(snap.threads, "list");
+    this.stats.snapshotMs = performance.now() - started;
+    return { ...snap, threads };
   }
 
   private async catchUpReports(meta: ThreadMeta, orderId?: string): Promise<void> {
@@ -8418,7 +8316,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   thread(threadId: string, opts: { limit?: number; before?: string; heartbeats?: boolean } = {}) {
-    const meta = this.metas.get(threadId) ?? this.store.getThread(threadId);
+    const meta = this.metas.get(threadId) ?? this.store.threads.get(threadId);
     if (!meta) return undefined;
     // A default page rather than the whole JSONL: the Web UI, SSE replay and `cafe thread` all hit this
     // path, and parsing a long Thread whole blocked the event loop (#31). Callers that truly need
@@ -8446,7 +8344,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   closingEvent(threadId: string, orderId: string): ThreadEnvelope | undefined {
     const live = this.tracking.get(orderId);
     if (live && live.state.status === "open") return undefined;
-    const meta = this.metas.get(threadId) ?? this.store.getThread(threadId);
+    const meta = this.metas.get(threadId) ?? this.store.threads.get(threadId);
     return meta && this.store.readOrderClose(meta.file, orderId);
   }
 
@@ -8464,12 +8362,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private clearBackgroundTimers(): void {
     clearTimeout(this.reconnectTimer);
     clearInterval(this.replicationTimer);
-    clearInterval(this.hintsTimer);
+    // Optional: a constructor that threw may not have created the service yet (review I3).
+    this.hints?.stop();
     clearInterval(this.linkSweep);
     clearTimeout(this.pruneTimer);
     clearInterval(this.pruneInterval);
     clearInterval(this.stagingTimer);
-    clearInterval(this.digestTimer);
+    this.digests?.stop();
     clearInterval(this.followupProjectionTimer);
     clearInterval(this.lagTimer);
     clearInterval(this.leafTimer);

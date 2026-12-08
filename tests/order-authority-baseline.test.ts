@@ -36,7 +36,7 @@ it("records distinct receipt, ACK, claim and execution on the JSONL Order path",
     return { client, id: record!.agentId };
   };
   const journal = (ref: Ref) => {
-    const meta = daemon.daemon.store.getThread(ref.threadId);
+    const meta = daemon.daemon.store.threads.get(ref.threadId);
     return meta ? daemon.daemon.store.readOrderEvents(meta.file, ref.orderId) : [];
   };
   const phases = (ref: Ref) => journal(ref).map(({ event }) => event.type);
@@ -169,7 +169,7 @@ it.each([false, true])("distinguishes failed JSONL creation from failed post-app
     const { file, env } = seenCreation!;
     const journal = existsSync(file) ? readFileSync(file, "utf8") : "";
     expect(journal).toBe(appended ? `${JSON.stringify(env)}\n` : "");
-    expect(store.getThread(env.threadId)).toBeUndefined();
+    expect(store.threads.get(env.threadId)).toBeUndefined();
     expect(published).not.toContain(env.eventId);
   } finally {
     projection?.mockRestore();

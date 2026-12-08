@@ -67,7 +67,7 @@ describe("derived event totals stay exact (#319 v7 A2/A3)", () => {
     store.readEvents(file);
     expectParity(store);
 
-    store.advanceReplicationCursor("t1", "h1", 2);
+    store.replication.advance("t1", "h1", 2);
     expectParity(store);
 
     // Put a threads row first: deleteThreads removes both the imported events (via the DELETE
@@ -77,15 +77,15 @@ describe("derived event totals stay exact (#319 v7 A2/A3)", () => {
       from: { id: "cli:1", address: "cli@h1", host: "h1" }, targets: [], status: "done" as never,
       summary: "q", summaryTurn: 1, createdAt: 1, file, turns: 1, replies: [], declines: [],
     });
-    store.deleteThreads(store.listThreads(10));
+    store.deleteThreads(store.threads.list(10));
     expectParity(store);
-    expect(store.originsOf("t1")).toEqual([]);
+    expect(store.replication.originsOf("t1")).toEqual([]);
   });
 
   it("does not treat an empty home as 'never built'", () => {
     const store = scratch();
     // A fresh store has zero rows but must still answer "nothing lags" (not "table missing").
-    expect(store.replicationLag()).toEqual([]);
+    expect(store.replication.lag()).toEqual([]);
     expect(store.eventsMetrics()).toMatchObject({ events: 0, bytes: 0, threads: 0, quarantined: 0 });
   });
 

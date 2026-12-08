@@ -1,3 +1,4 @@
+import { envelopeJson } from "./wire.ts";
 import type { ServerResponse } from "node:http";
 import type { ThreadEnvelope } from "@cafe/protocol";
 
@@ -152,7 +153,7 @@ export function createSseWriter(res: ServerResponse, opts: SseWriterOptions = {}
     writeFrame: send,
     writeEvent(env, eventOpts = {}) {
       const prefix = `${eventOpts.event ? `event: ${eventOpts.event}\n` : ""}${eventOpts.id ? `id: ${env.eventId}\n` : ""}`;
-      return send(`${prefix}data: ${JSON.stringify(env)}\n\n`);
+      return send(`${prefix}data: ${envelopeJson(env)}\n\n`);
     },
     writeComment(text) {
       send(`: ${text}\n\n`);

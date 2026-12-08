@@ -476,14 +476,14 @@ it("retries a message whose attachment preparation stopped it before the Order P
     await fake.push(message);
     expect(downloads).toBe(1);
     expect(new Outbox(stateDir).get("pre-submit")).toBeUndefined();
-    expect(d.daemon.store.listThreads(10)).toHaveLength(0);
+    expect(d.daemon.store.threads.list(10)).toHaveLength(0);
     await fake.push(message);
     expect(downloads).toBe(2);
     await waitFor(() => fake.sent.some((s) => s.text === "answered: see the file"), 8000);
     const created = new Outbox(stateDir).get("pre-submit");
     expect(created).toMatchObject({ status: "sent", delivered: true });
     expect(created?.orderId).toBeTruthy();
-    expect(d.daemon.store.listThreads(10)).toHaveLength(1);
+    expect(d.daemon.store.threads.list(10)).toHaveLength(1);
   } finally {
     main.stop();
     await run;
@@ -523,7 +523,7 @@ async function daemonWithBarista() {
   const d = await startDaemon("discord");
   cleanups.push(() => d.stop());
   const connectorKey = randomBytes(32).toString("hex");
-  d.daemon.store.putCallerPrincipal({
+  d.daemon.store.principals.put({
     kind: "connector",
     credentialDigest: createHash("sha256").update(connectorKey).digest("hex"),
     principalId: "connector:test-discord",

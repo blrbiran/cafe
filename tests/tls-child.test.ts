@@ -112,7 +112,7 @@ describe("a TLS child daemon reaches a TLS Root", () => {
     await waitFor(() => root.daemon.thread(contested.threadId)?.meta.status === "done");
     for (const d of [root, child]) {
       expect(d.daemon.thread(contested.threadId)?.meta.replies.map(({ text }) => text)).toEqual(["operator result"]);
-      expect(d.daemon.store.outcomes(0).filter((entry) => entry.agentId === held.rec.agentId && entry.kind === "answered")).toEqual([]);
+      expect(d.daemon.store.agents.outcomes(0).filter((entry) => entry.agentId === held.rec.agentId && entry.kind === "answered")).toEqual([]);
     }
 
     const durable = new CafeClient({ daemon: root.addr, resumeStore: managedAgentResumeStore(join(rootHome, "agent-identities", "receipt.json")) });

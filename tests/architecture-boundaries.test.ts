@@ -51,3 +51,19 @@ it("keeps store domains independent of the composition root and the daemon", () 
     expect(source, file).not.toMatch(/from\s+["']\.\.\/daemon\.ts["']/);
   }
 });
+
+/**
+ * Round 92 (#319 v9 §4.1 rule 2): a daemon service gets its facts through an explicit, narrow deps
+ * interface. Importing the Daemon (even "just for the type") or the HTTP layer would let it reach
+ * the whole object again, which is the coupling the split removes.
+ */
+const servicesDir = join(import.meta.dirname, "../packages/daemon/src/services");
+it("keeps daemon services independent of the Daemon and the server", () => {
+  const files = readdirSync(servicesDir).filter((name) => name.endsWith(".ts"));
+  expect(files.length).toBeGreaterThan(0);
+  for (const file of files) {
+    const source = readFileSync(join(servicesDir, file), "utf8");
+    const forbidden = specifiers(source).filter((name) => /(^|\/)(daemon|server|store)\.ts$/.test(name));
+    expect(forbidden, file).toEqual([]);
+  }
+});

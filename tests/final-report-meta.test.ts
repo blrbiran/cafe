@@ -44,6 +44,16 @@ it("carries the result report in the Thread meta, apart from interim replies (#2
   expect(row.finalReport).toMatchObject({ orderId: order.orderId, truncated: true, length: long.length });
   expect(row.finalReport!.text.startsWith("R done.")).toBe(true);
   expect(row.finalReport!.text.length).toBeLessThanOrEqual(600);
+  // #319 v9 B1: a `full=1` channel page is the "whole conclusion" view. The task projection used to
+  // re-run the list clip on it, so the report came back cut to 600 chars with no way to get the rest.
+  const page = (await (await fetch(`http://${d.addr}/api/channels/lab/threads?full=1`)).json()) as { threads: Meta[] };
+  const fullRow = page.threads.find((t) => t.orderId === order.orderId)!;
+  expect(fullRow.finalReport).toMatchObject({ orderId: order.orderId, text: long });
+  expect(fullRow.finalReport!.truncated).toBeUndefined();
+  // The same Thread is the same list view in the snapshot and in /api/threads (one projection).
+  const snap = (await (await fetch(`http://${d.addr}/api/snapshot`)).json()) as { threads: Array<Meta & { threadId: string }> };
+  const listedAgain = ((await (await fetch(`http://${d.addr}/api/threads?limit=8`)).json()) as Array<Meta & { threadId: string }>).find((t) => t.orderId === order.orderId);
+  expect(snap.threads.find((t) => t.orderId === order.orderId)).toEqual(listedAgain);
 });
 
 // r55 (#292): after a follow-up Order the stored report belongs to the previous turn. The list must not

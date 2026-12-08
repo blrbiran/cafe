@@ -17,8 +17,8 @@ describe("orphan artifact reconciliation (#186)", () => {
       targets: [], status: "done", summary: "s", summaryTurn: 1, createdAt: 1, file: "/t1.jsonl",
       turns: 1, replies: [], declines: [],
     } as never);
-    store.putArtifact({ id: "a1", threadId: "t1", host: "h", name: "a.txt", mime: "text/plain", size: 3, sha256: "x", createdAt: 1 });
-    const report = store.reconcileArtifacts((a) => join(temp(), `${a.id}-${a.name}`));
+    store.artifacts.put({ id: "a1", threadId: "t1", host: "h", name: "a.txt", mime: "text/plain", size: 3, sha256: "x", createdAt: 1 });
+    const report = store.artifacts.reconcile((a) => join(temp(), `${a.id}-${a.name}`));
     expect(report.missingBlob.map((a) => a.id)).toEqual(["a1"]);
   });
 
@@ -29,8 +29,8 @@ describe("orphan artifact reconciliation (#186)", () => {
       targets: [], status: "done", summary: "s", summaryTurn: 1, createdAt: 1, file: "/t1.jsonl",
       turns: 1, replies: [], declines: [],
     } as never);
-    store.putArtifact({ id: "a1", threadId: "t1", host: "h", name: "a.txt", mime: "text/plain", size: 3, sha256: "x", createdAt: 1 });
-    const report = store.reconcileArtifacts(() => "/definitely/present", () => true);
+    store.artifacts.put({ id: "a1", threadId: "t1", host: "h", name: "a.txt", mime: "text/plain", size: 3, sha256: "x", createdAt: 1 });
+    const report = store.artifacts.reconcile(() => "/definitely/present", () => true);
     expect(report.missingBlob).toEqual([]);
   });
 });

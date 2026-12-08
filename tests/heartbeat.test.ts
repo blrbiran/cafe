@@ -40,7 +40,7 @@ describe("heartbeat lease", () => {
     expect(types).toContain("order.replied");
     expect(types).not.toContain("order.failed");
     expect(liveHeartbeats.has(res.orderId)).toBe(true);
-    const meta = root.daemon.store.getThread(res.threadId);
+    const meta = root.daemon.store.threads.get(res.threadId);
     expect(meta).toBeDefined();
     const journal = root.daemon.store.readOrderEvents(meta!.file, res.orderId);
     expect(journal.map(({ event }) => event.type)).toContain("order.closed");

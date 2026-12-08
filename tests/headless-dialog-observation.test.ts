@@ -36,8 +36,8 @@ const tick = setInterval(() => {
   const sup = new Supervisor({ home: d.home, daemonAddr: d.addr, token: "t0k", piBin: runtime, trustUnverifiedRuntime: true, graceMs: 100 });
   d.daemon.supervisor = sup;
   const team = TeamSpec.parse({ name: "lab", channel: "lab", members: [{ name: "dev", dir: "." }] });
-  const daemon = d.daemon as unknown as { emitDigests(): void; notifyAgent(id: string, method: string, params: unknown): void };
-  const emit = () => daemon.emitDigests();
+  const daemon = d.daemon as unknown as { notifyAgent(id: string, method: string, params: unknown): void };
+  const emit = () => d.daemon.digests.emit();
   const sent = vi.spyOn(daemon, "notifyAgent");
   const list = async () => await (await fetch(`http://${d.addr}/api/baristas`)).json() as Array<{
     member: string; pid: number; dialogCancellations?: { at: number; count: number };

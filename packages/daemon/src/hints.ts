@@ -70,7 +70,7 @@ export interface OutcomeRow {
 }
 
 /**
- * Build hints from pre-counted outcomes (#68). `Store.outcomeSummary()` does the grouping in SQL, so
+ * Build hints from pre-counted outcomes (#68). `Store.agents.outcomeSummary()` does the grouping in SQL, so
  * this only has to weight the recent decline topics; it no longer walks every row of the last week.
  */
 export function hintsFromSummary(
