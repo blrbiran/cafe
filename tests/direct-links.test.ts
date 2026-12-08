@@ -54,7 +54,7 @@ async function network() {
   // The Root's host name is remembered for display before the next connection.
   expect(a.daemon.store.getKv("rootHost")).toBe("root");
   // pc1 learns pc2's address from the Root.
-  await waitFor(() => a.daemon.daemons().length > 0 && (a.daemon as any).peerUrls.has("pc2"));
+  await waitFor(() => a.daemon.daemons().length > 0 && a.daemon.linkTable.hasUrl("pc2"));
   return { root, a, b, worker };
 }
 

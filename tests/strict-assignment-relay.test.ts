@@ -260,7 +260,7 @@ describe("fixture-gated assignment relay", () => {
     await waitFor(() => source.daemon.rootOnline && recipient.daemon.rootOnline);
     const worker = await durableWorker(recipient);
     await waitFor(() => source.daemon.registry.all().some((agent) => agent.agentId === worker.rec.agentId));
-    await waitFor(() => (source.daemon as any).peerUrls.has("direct-recipient"));
+    await waitFor(() => source.daemon.linkTable.hasUrl("direct-recipient"));
     await root.stop();
     await waitFor(() => !source.daemon.rootOnline);
 

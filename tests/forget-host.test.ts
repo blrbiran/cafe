@@ -70,13 +70,12 @@ describe("forget an offline Host (v4-8)", () => {
     cleanup.push(other.stop);
     await waitFor(() => other.daemon.rootOnline);
     await waitFor(() => other.daemon.registry.all().some((a) => a.host === "pc1"));
-    priv(other.daemon).peerUrls.set("pc1", `ws://${child.addr}`);
-    other.daemon.store.setKv("peerUrls", { pc1: `ws://${child.addr}` });
+    other.daemon.linkTable.learnUrls([{ host: "pc1", url: `ws://${child.addr}` }], other.daemon.host);
     await child.stop();
     await waitFor(() => root.daemon.daemons().some((d) => d.host === "pc1" && !d.online));
 
     expect((await forget(root.addr, "pc1")).status).toBe(200);
-    await waitFor(() => !priv(other.daemon).peerUrls.has("pc1"));
+    await waitFor(() => !other.daemon.linkTable.hasUrl("pc1"));
     expect((other.daemon.store.getKv("peerUrls") as Record<string, string>)?.pc1).toBeUndefined();
     await waitFor(() => !other.daemon.registry.all().some((a) => a.host === "pc1"));
   }, 30_000);
@@ -161,16 +160,18 @@ describe("a child drops the forgotten Host's TLS pins (v4-8 §3.3)", () => {
   it("removes the pin for the forgotten peer and keeps pins another peer or the Root still uses", async () => {
     const { root, child } = await network();
     const c = priv(child.daemon);
-    c.peerUrls.set("gone", "wss://10.0.0.9:4778");
-    c.peerUrls.set("alive", "wss://10.0.0.7:4778");
-    c.peerUrls.set("reused", "wss://10.0.0.7:4778"); // a reused address shared with a live peer
+    child.daemon.linkTable.learnUrls([
+      { host: "gone", url: "wss://10.0.0.9:4778" },
+      { host: "alive", url: "wss://10.0.0.7:4778" },
+      { host: "reused", url: "wss://10.0.0.7:4778" }, // a reused address shared with a live peer
+    ], child.daemon.host);
     child.daemon.config.security.tls.pins = { "10.0.0.9:4778": "sha256:GONE", "10.0.0.7:4778": "sha256:ALIVE", [root.addr]: "sha256:ROOT" };
     c.onHostForgotten({ host: "gone" });
     c.onHostForgotten({ host: "reused" });
     c.onHostForgotten({ host: "root" }); // its own Root: ignored
     expect(child.daemon.config.security.tls.pins).toEqual({ "10.0.0.7:4778": "sha256:ALIVE", [root.addr]: "sha256:ROOT" });
-    expect(c.peerUrls.has("gone")).toBe(false);
-    expect(c.peerUrls.has("reused")).toBe(false);
-    expect(c.peerUrls.has("alive")).toBe(true);
+    expect(child.daemon.linkTable.hasUrl("gone")).toBe(false);
+    expect(child.daemon.linkTable.hasUrl("reused")).toBe(false);
+    expect(child.daemon.linkTable.hasUrl("alive")).toBe(true);
   }, 30_000);
 });

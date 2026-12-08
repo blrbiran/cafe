@@ -49,6 +49,7 @@ import { isTeamMember, liveRosters, recipientNames, resolveDuty, resolveTeamTarg
 import { planRosterAck, releaseRosterPins, rosterCursor, rosterKey as rosterKeyOf } from "./teams/roster-store.ts";
 import { RosterBook } from "./services/roster-book.ts";
 import { RootAddresses } from "./services/root-addresses.ts";
+import { LinkTable } from "./services/link-table.ts";
 import { memberLaunchHash } from "@cafe/protocol/cafe-file";
 import {
   ACK_TIMEOUT_MS,
@@ -551,17 +552,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** Round 92 (#319 v9 S3): routing hints — own, the Root's, and the Root's push to children. */
   readonly hints: RoutingHints;
 
-  // Direct links between Daemons, used only while the Root is offline (ADR-0004).
-  /** host → ws URL of other Daemons, learned from the Root and kept across restarts. */
-  private peerUrls = new Map<string, string>();
-  /** Outgoing direct links by host. */
-  private links = new Map<string, { peer: Peer; ws: WebSocket; lastUsed: number }>();
-  private linking = new Map<string, Promise<Peer>>();
-  /** Direct links taking part in each Thread (both directions). */
-  private threadLinks = new Map<string, Set<Peer>>();
+  /**
+   * Direct links between Daemons, used only while the Root is offline (ADR-0004). Round 92 (#319 v9
+   * S6b): open links, dials in flight, per-Thread links, other Hosts' URLs (kv) and the idle sweep.
+   */
+  readonly linkTable: LinkTable;
   /** Threads the Root missed while it was offline → when that began (ms; 0 = the whole Thread). */
   private backfill = new Map<string, number>();
-  private linkSweep?: ReturnType<typeof setInterval>;
   /** Round 92 (#319 v9 S2): search, the search/participant backfills and the daily prune timer. */
   readonly retention: Retention;
   /** Round 92 (#319 v9 S5a): child-side roster publication with compare-and-swap. */
@@ -593,6 +590,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.rootHostId = this.isRoot ? this.hostId : this.store.getKv<string>("rootHostId");
       this.rootBindings = new Map((this.store.getKv<HostIdentity[]>("rootHostBindings") ?? []).map((binding) => [binding.hostId, binding]));
       this.rosterBook = new RosterBook(join(opts.home, "teams.json"), (m) => this.log(m));
+      this.linkTable = new LinkTable({ kv: { get: (key) => this.store.getKv(key), set: (key, value) => this.store.setKv(key, value) }, idleMs: () => this.timing.linkIdleMs });
       this.rootAddresses = new RootAddresses({ kv: { get: (key) => this.store.getKv(key), set: (key, value) => this.store.setKv(key, value) } });
       this.rosterBook.load();
       // Digest cursors survive a restart; otherwise stored activity would be re-emitted (v4-11 review).
@@ -769,7 +767,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (this.isRoot) {
         this.hints.start();
       } else {
-        for (const [h, u] of Object.entries(this.store.getKv<Record<string, string>>("peerUrls") ?? {})) this.peerUrls.set(h, u);
+        this.linkTable.load();
         // Round 89: the dirty set is ids only; the position to resume from is the replication cursor.
         // `backfill` is the pre-Round-89 key, read once so an upgrade does not lose pending work.
         for (const id of this.store.getKv<string[]>("replicationDirty") ?? this.store.getKv<string[]>("backfill") ?? []) this.backfill.set(id, 0);
@@ -777,8 +775,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         this.rootHost = this.store.getKv<string>("rootHost");
         // Where the Root was reachable last time, and where it said it could be reached (v4-10).
         this.rootAddresses.load();
-        this.linkSweep = setInterval(() => this.sweepLinks(), Math.min(this.timing.linkIdleMs, 60_000));
-        this.linkSweep.unref?.();
+        this.linkTable.start();
       }
     } catch (error) {
       this.stopped = true;
@@ -1415,7 +1412,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   private onPeerClosed(peer: Peer): void {
     this.uis.delete(peer);
-    if (peer.meta.kind === "peer") this.dropLink(peer);
+    if (peer.meta.kind === "peer") this.linkTable.drop(peer);
     // Drop the key with its last subscriber, as dropLink() does for threadLinks; otherwise every
     // thread ever subscribed keeps an empty Set for the life of the process (#85).
     for (const threadId of this.subscriptionsOf.get(peer) ?? []) {
@@ -1773,7 +1770,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private async remoteAssignmentStatus(order: Order, assignmentId: string, deadlineAt?: number): Promise<boolean> {
-    const direct = [...(this.threadLinks.get(order.threadId) ?? [])].find((peer) => !peer.isClosed && peer.meta.host === order.from.host);
+    const direct = [...(this.linkTable.peersOf(order.threadId) ?? [])].find((peer) => !peer.isClosed && peer.meta.host === order.from.host);
     const route = direct ?? (this.isRoot ? this.children.get(order.from.host) : this.uplink);
     if (!route || route.isClosed) throw new RpcError("assignment_pending", "waiting for the assignment's owner Host");
     const result = await route.request<{ active: boolean }>(Methods.assignmentStatus, {
@@ -2075,7 +2072,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       return;
     }
     if (this.rootOnline) return this.uplink!.notify(method, { ...params, agentId });
-    this.links.get(rec.host)?.peer.notify(method, { ...params, agentId });
+    this.linkTable.get(rec.host)?.peer.notify(method, { ...params, agentId });
   }
 
   /** The compact roster in a `team/roster` update / `teamContext`. */
@@ -3054,16 +3051,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private onHostForgotten(x: { host: string }): void {
     const host = x?.host;
     if (!host || host === this.host || host === this.rootHost || host === "__root__") return;
-    const link = this.links.get(host);
-    if (link) {
-      this.links.delete(host);
-      link.ws.close();
-    }
-    const url = this.peerUrls.get(host);
+    this.linkTable.dropHost(host);
+    const url = this.linkTable.forgetUrl(host);
     if (url === undefined) return;
-    this.peerUrls.delete(host);
-    this.store.setKv("peerUrls", Object.fromEntries(this.peerUrls));
-    const stillUsed = [...this.peerUrls.values(), ...(this.config.root ? [this.config.root] : [])];
+    const stillUsed = [...this.linkTable.allUrls(), ...(this.config.root ? [this.config.root] : [])];
     const pins = this.config.security.tls.pins;
     const drop = releasablePins(url, stillUsed, this.tlsEndpoints, pins);
     for (const k of drop) delete pins[k];
@@ -3089,7 +3080,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** What another Host actually remembered for `host`, for tests and diagnosis. */
   peerUrlFor(host: string): string | undefined {
-    return this.peerUrls.get(host);
+    return this.linkTable.urlOf(host);
   }
 
   /**
@@ -3888,7 +3879,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** A candidate route, not proof that a particular Agent is running or accepted an Order. */
   private hasOrderRoute(host: string): boolean {
-    return this.rootOnline || host === this.host || this.peerUrls.has(host);
+    return this.rootOnline || host === this.host || this.linkTable.hasUrl(host);
   }
 
   private hasOrderRecipientRoute(agentId: string, host: string): boolean {
@@ -4481,7 +4472,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       if (!this.isRoot && proof.assignment.targetHostId !== this.hostId) throw new RpcError("bad_assignment", "strict relay targets a different Host");
       if (peer.meta.kind === "peer") {
-        this.joinThread(x.order.threadId, peer);
+        this.linkTable.join(x.order.threadId, peer);
         this.markBackfill(x.order.threadId, true);
       }
       await this.recordRelayProof(proof, peer);
@@ -4518,7 +4509,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     const link = await this.link(rec.host);
     if (!link.hostIdentity || !link.meta.features?.includes(RESERVED_ASSIGNMENT_FEATURES[0])) throw new RpcError("unsupported_capability", "direct Host capability changed after strict preflight");
-    this.joinThread(order.threadId, link);
+    this.linkTable.join(order.threadId, link);
     this.markBackfill(order.threadId, true);
     await link.request(Methods.assignmentRelay, payload, this.timing.ackTimeoutMs);
   }
@@ -4556,7 +4547,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       return;
     }
     if (rec.host === this.host) return this.deliverLocal(targetOrder, agentId, assignment);
-    if (this.peerUrls.has(rec.host)) return void this.deliverDirect(targetOrder, agentId, rec.host, assignment);
+    if (this.linkTable.hasUrl(rec.host)) return void this.deliverDirect(targetOrder, agentId, rec.host, assignment);
     this.relayFailure(targetOrder, agentId, "root_unreachable");
   }
 
@@ -4567,7 +4558,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private async deliverDirect(order: Order, agentId: string, host: string, assignment: OrderAssignmentDelivery): Promise<void> {
     try {
       const link = await this.link(host);
-      this.joinThread(order.threadId, link);
+      this.linkTable.join(order.threadId, link);
       this.markBackfill(order.threadId);
       link.notify(Methods.orderRelay, { order, agentId, assignment });
     } catch (err) {
@@ -4578,14 +4569,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** An open outgoing link to `host`, connecting on demand. */
   private link(host: string): Promise<Peer> {
-    const cur = this.links.get(host);
+    const cur = this.linkTable.get(host);
     if (cur && !cur.peer.isClosed) {
       cur.lastUsed = Date.now();
       return Promise.resolve(cur.peer);
     }
-    const pending = this.linking.get(host);
+    const pending = this.linkTable.pending(host);
     if (pending) return pending;
-    const stored = this.peerUrls.get(host);
+    const stored = this.linkTable.urlOf(host);
     if (!stored) return Promise.reject(new Error(`no address for ${host}`));
     const attempt = this.resolveDaemonUrl(stored).then((url) => new Promise<Peer>((resolve, reject) => {
       let certificate: X509Certificate | undefined;
@@ -4604,8 +4595,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         clearTimeout(timer);
         this.dropHostCertificate(peer);
         peer.closed();
-        this.dropLink(peer);
-        if (this.links.get(host)?.peer === peer) this.links.delete(host);
+        this.linkTable.drop(peer);
+        this.linkTable.deleteIf(host, peer);
         reject(new Error("connection closed"));
       });
       ws.on("open", async () => {
@@ -4623,7 +4614,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           peer.meta.features = hello.features ?? [];
           this.bindLink(peer);
           clearTimeout(timer);
-          this.links.set(host, { peer, ws, lastUsed: Date.now() });
+          this.linkTable.set(host, { peer, ws, lastUsed: Date.now() });
           this.log(`direct link to ${host} open`);
           resolve(peer);
         } catch (err) {
@@ -4632,9 +4623,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           reject(err as Error);
         }
       });
-    })).finally(() => this.linking.delete(host));
-    this.linking.set(host, attempt);
-    return attempt;
+    }));
+    return this.linkTable.track(host, attempt);
   }
 
   /** Handlers shared by both ends of a direct link. */
@@ -4649,46 +4639,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         throw new RpcError("bad_assignment", "direct relay does not match the sending and receiving Hosts");
       }
       await this.recordRelayProof(proof, peer);
-      this.joinThread(x.order.threadId, peer);
+      this.linkTable.join(x.order.threadId, peer);
       this.markBackfill(x.order.threadId, true);
       this.deliverLocal(x.order, x.agentId, proof);
     });
     peer.on(Methods.threadEvent, (env: ThreadEnvelope) => {
-      this.touchLink(peer);
+      this.linkTable.touch(peer);
       this.recordEvent(env, { from: peer });
     });
   }
 
-  private joinThread(threadId: string, peer: Peer): void {
-    let set = this.threadLinks.get(threadId);
-    if (!set) this.threadLinks.set(threadId, (set = new Set()));
-    set.add(peer);
-  }
-
-  private dropLink(peer: Peer): void {
-    for (const [id, set] of this.threadLinks) {
-      set.delete(peer);
-      if (set.size === 0) this.threadLinks.delete(id);
-    }
-  }
-
-  private touchLink(peer: Peer): void {
-    const host = peer.meta.host as string | undefined;
-    const cur = host ? this.links.get(host) : undefined;
-    if (cur?.peer === peer) cur.lastUsed = Date.now();
-  }
-
-  private sweepLinks(): void {
-    const now = Date.now();
-    for (const [host, l] of this.links) {
-      if (now - l.lastUsed < this.timing.linkIdleMs) continue;
-      this.links.delete(host);
-      l.ws.close();
-    }
-  }
-
   private learnPeers(list: { host: string; url: string; online?: boolean }[]): void {
-    let changed = false;
     // v4-20: keep the Root's online view, so a child can tell an offline owner from a Customer-only
     // Host (no Agents) that is online. A Host going offline in the list is the moment it was last seen.
     for (const d of list) {
@@ -4697,12 +4658,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.rootDaemonsOnline.set(d.host, d.online);
       if (d.online || was) this.noteHostSeen(d.host, was === true && !d.online);
     }
-    for (const d of list) {
-      if (d.host === this.host || !d.url || this.peerUrls.get(d.host) === d.url) continue;
-      this.peerUrls.set(d.host, d.url);
-      changed = true;
-    }
-    if (changed) this.store.setKv("peerUrls", Object.fromEntries(this.peerUrls));
+    this.linkTable.learnUrls(list, this.host);
   }
 
   private markBackfill(threadId: string, force = false): void {
@@ -4894,8 +4850,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** The link positions are pulled from: the Root's uplink, or a direct link when the Root is away. */
   private replicationPeer(): Peer | undefined {
     if (this.uplink && !this.uplink.isClosed) return this.uplink;
-    for (const link of this.links.values()) if (!link.peer.isClosed) return link.peer;
-    return undefined;
+    return this.linkTable.firstOpen();
   }
 
   private deliverLocal(order: Order, agentId: string, assignment: OrderAssignmentDelivery): void {
@@ -5925,9 +5880,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     if (this.isRoot) this.fanOutToChildren(env, opts.from, parent?.from.host);
     else if (this.rootOnline && opts.from !== this.uplink && (!this.uplink!.hostIdentity || env.eventHostId === this.hostId)) this.uplink!.notify(Methods.threadEvent, env, wire);
-    for (const l of this.threadLinks.get(env.threadId) ?? []) {
+    for (const l of this.linkTable.peersOf(env.threadId) ?? []) {
       if (l === opts.from || l.isClosed || (l.hostIdentity && env.eventHostId !== this.hostId)) continue;
-      this.touchLink(l);
+      this.linkTable.touch(l);
       l.notify(Methods.threadEvent, env, wire);
     }
     this.emit("thread", env, meta);
@@ -7040,7 +6995,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.daemonRecords.set("__root__", rec);
     if (!online) {
       // Remote agents become unreachable unless their Daemon can be reached directly (ADR-0004).
-      const remote = this.registry.all().filter((r) => r.host !== this.host && r.status !== "offline" && !this.peerUrls.has(r.host));
+      const remote = this.registry.all().filter((r) => r.host !== this.host && r.status !== "offline" && !this.linkTable.hasUrl(r.host));
       if (remote.length) this.registry.upsert(remote.map(({ waitingFor: _w, ...r }) => ({ ...r, status: "offline" as const })));
     }
     this.emitDaemons();
@@ -7218,7 +7173,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   artifactOrigin(host: string): string | undefined {
     if (host === this.host) return `http://127.0.0.1:${this.config.port}`;
     const d = this.daemons().find((x) => x.host === host || x.displayName === host || x.aliases.includes(host));
-    const url = d?.url ?? this.peerUrls.get(host);
+    const url = d?.url ?? this.linkTable.urlOf(host);
     return url?.replace(/^ws(s?):\/\//, "http$1://").replace(/\/ws$/, "");
   }
 
@@ -7736,7 +7691,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     clearInterval(this.replicationTimer);
     // Optional: a constructor that threw may not have created the service yet (review I3).
     this.hints?.stop();
-    clearInterval(this.linkSweep);
+    this.linkTable?.stop();
     this.retention?.stop();
     clearInterval(this.stagingTimer);
     this.digests?.stop();
@@ -7762,7 +7717,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.flushMetas();
       this.artifacts.stop();
     } finally {
-      for (const l of this.links.values()) l.ws.close();
+      this.linkTable.closeAll();
       this.uplinkSocket?.close();
       for (const p of this.agents.values()) p.close();
       for (const p of this.children.values()) p.close();
