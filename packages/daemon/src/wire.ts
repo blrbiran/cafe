@@ -20,6 +20,15 @@ export function publishedJson(env: ThreadEnvelope): string {
   return json;
 }
 
+/**
+ * Round 97 (#319 v13 §3.3): the Store already encoded a new envelope to store it, after stamping its
+ * origin; publication reuses that string instead of encoding the same object again. A cache, not
+ * state: it says nothing about whether the event landed (the gate opens after COMMIT, Round 93).
+ */
+export function rememberEncoding(env: ThreadEnvelope, json: string): void {
+  encoded.set(env, json);
+}
+
 /** The envelope's JSON: the published encoding when there is one, otherwise a fresh encoding. */
 export function envelopeJson(env: ThreadEnvelope): string {
   return encoded.get(env) ?? JSON.stringify(env);

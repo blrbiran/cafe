@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
 import { Peer } from "@cafe/protocol/peer";
 import { startDaemon } from "./helpers.ts";
+import { publishedJson } from "../packages/daemon/src/wire.ts";
 
 /**
  * Round 92 (#319 v9): one published event used to be `JSON.stringify`-ed once per receiver — every
@@ -59,6 +60,29 @@ describe("fan-out encodes a published event once (#319 v9)", () => {
     expect(ui.params.env).toEqual(env);
     expect(ui.params.meta?.threadId).toBe(threadId);
     expect(new Set(uiFrames).size).toBe(1);
+  });
+});
+
+describe("a recorded event is encoded once, storage and publication together (#319 v13 §3.3)", () => {
+  it("publishes the string the Store stored, without encoding the envelope again", async () => {
+    const d = await startDaemon("encode-once", { mode: "root" });
+    cleanup.push(d.stop);
+    const store = d.daemon.store;
+    const file = store.threadFile("T-ONCE", 1);
+    const env = { eventId: "E-ONCE", threadId: "T-ONCE", orderId: "O-ONCE", host: "encode-once", at: 1, event: { type: "order.created", order: { orderId: "O-ONCE", threadId: "T-ONCE", kind: "order", from: { id: "cli:1", address: "cli@encode-once", host: "encode-once" }, body: "q", createdAt: 1, chain: [], depth: 0, history: [], turn: 1 } } } as unknown as ThreadEnvelope;
+    const stringify = vi.spyOn(JSON, "stringify");
+    store.appendEvent(file, env);
+    const wire = publishedJson(env);
+    const encodings = stringify.mock.calls.filter(([value]) => value === env).length;
+    stringify.mockRestore();
+    expect(encodings).toBe(1);
+    // The stamped envelope (origin pair included) is what every receiver gets, byte for byte.
+    expect(wire).toBe(JSON.stringify(env));
+    expect(JSON.parse(wire)).toMatchObject({ originHost: "encode-once", originSeq: 1 });
+    // A duplicate append (the retry path) leaves the cache alone.
+    const again = { ...env };
+    store.appendEvent(file, again);
+    expect(publishedJson(again)).toBe(wire);
   });
 });
 

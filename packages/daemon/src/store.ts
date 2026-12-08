@@ -17,6 +17,7 @@ import { ThreadRows } from "./store/threads.ts";
 import { DaemonState, stateSchema } from "./store/daemon-state.ts";
 import type { RecipientAssignmentReceipt, RecipientAssignmentRecord } from "./store/inbox.ts";
 import { orderCloseView } from "./event-preparation.ts";
+import { rememberEncoding } from "./wire.ts";
 import { readJournalFile, type JournalPage } from "./journal-import.ts";
 import { JournalMirror, type MirrorRow } from "./journal-mirror.ts";
 
@@ -1158,6 +1159,7 @@ export class Store {
     const reuseSeq = env.originSeq;
     let duplicate = false;
     let appendedSeq: number | undefined;
+    let storedJson: string | undefined;
     this.transaction(() => {
       for (const assignment of assignments) {
         const row = this.db.prepare("SELECT order_id, thread_id, body_hash, ambiguous FROM order_assignments WHERE assignment_id = ?")
@@ -1182,7 +1184,7 @@ export class Store {
         const originSeq = reuseSeq ?? this.nextOriginSeq(threadId, origin);
         env.originHost = origin;
         env.originSeq = originSeq;
-        const storedJson = JSON.stringify(env);
+        storedJson = JSON.stringify(env);
         this.db.prepare(`INSERT INTO events(event_id, thread_id, order_id, seq, at, host, event_host_id, json, origin_host, origin_seq, ${EVENT_COLUMN_NAMES.join(", ")}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${EVENT_COLUMN_NAMES.map(() => "?").join(", ")})`)
           .run(env.eventId, threadId, env.orderId, seq, env.at, env.host, env.eventHostId ?? null, storedJson, origin, originSeq, ...eventColumnValues(eventColumns(env)));
         for (const assignment of assignments) {
@@ -1203,6 +1205,7 @@ export class Store {
       }
     });
     if (!duplicate) this.queueMirrorKick();
+    if (storedJson !== undefined && !duplicate) rememberEncoding(env, storedJson);
     return appendedSeq;
   }
 
