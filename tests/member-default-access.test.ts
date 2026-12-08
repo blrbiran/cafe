@@ -31,7 +31,7 @@ function setup() {
   pidfiles.push(pidfile);
   process.env.FAKE_PI_PIDFILE = pidfile;
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
-  const sup = new Supervisor({ home, daemonAddr: "127.0.0.1:1", token: "t", piBin: FAKE_PI, extension: "/dev/null", graceMs: 250, trustUnverifiedRuntime: true });
+  const sup = new Supervisor({ home, daemonAddr: "127.0.0.1:1", piBin: FAKE_PI, extension: "/dev/null", graceMs: 250, trustUnverifiedRuntime: true });
   cleanup.push(() => sup.shutdown());
   return { roster, sup };
 }

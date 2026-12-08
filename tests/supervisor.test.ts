@@ -61,7 +61,7 @@ function setup(concurrency = 1) {
 }
 
 function supervisor(home: string, extra: { backoffBaseMs?: number; log?: (message: string) => void } = {}) {
-  const sup = new Supervisor({ home, daemonAddr: "127.0.0.1:1", token: "t", piBin: FAKE_PI, extension: "/dev/null", graceMs: 500, trustUnverifiedRuntime: true, ...extra });
+  const sup = new Supervisor({ home, daemonAddr: "127.0.0.1:1", piBin: FAKE_PI, extension: "/dev/null", graceMs: 500, trustUnverifiedRuntime: true, ...extra });
   cleanup.push(() => sup.shutdown());
   return sup;
 }
@@ -173,7 +173,7 @@ describe("supervisor", () => {
 
   it("a missing pi binary is refused by the read-only probe instead of hot-looping", async () => {
     const { home, dir } = setup();
-    const sup = new Supervisor({ home, daemonAddr: "127.0.0.1:1", token: "t", piBin: "/nonexistent/pi", graceMs: 200, backoffBaseMs: 300 });
+    const sup = new Supervisor({ home, daemonAddr: "127.0.0.1:1", piBin: "/nonexistent/pi", graceMs: 200, backoffBaseMs: 300 });
     cleanup.push(() => sup.shutdown());
     sup.start({ dir });
     // The isolation probe fails closed before process creation: the worker never spawns, so it cannot
@@ -229,7 +229,7 @@ describe("supervisor failed state (#82)", () => {
   it("stops restarting after three quick failures and keeps the reason", async () => {
     const { root, home, dir } = setup();
     const logged: string[] = [];
-    const sup = new Supervisor({ home, daemonAddr: "127.0.0.1:1", token: "t", piBin: FAKE_PI, extension: "/dev/null", graceMs: 500, backoffBaseMs: 20, trustUnverifiedRuntime: true, log: (m: string) => logged.push(m) });
+    const sup = new Supervisor({ home, daemonAddr: "127.0.0.1:1", piBin: FAKE_PI, extension: "/dev/null", graceMs: 500, backoffBaseMs: 20, trustUnverifiedRuntime: true, log: (m: string) => logged.push(m) });
     cleanup.push(() => sup.shutdown());
     sup.start({ dir, bin: failing(root) });
     await waitFor(() => sup.list()[0]?.state === "failed", 8000);
@@ -269,7 +269,7 @@ describe("supervisor failed state (#82)", () => {
     writeFileSync(join(a, ".cafe"), "name: worker\n");
     writeFileSync(join(b, ".cafe"), "name: worker\n");
     cleanup.push(() => rmSync(root, { recursive: true, force: true }));
-    const sup = new Supervisor({ home, daemonAddr: "127.0.0.1:1", token: "t", piBin: FAKE_PI, extension: "/dev/null", graceMs: 200, trustUnverifiedRuntime: true });
+    const sup = new Supervisor({ home, daemonAddr: "127.0.0.1:1", piBin: FAKE_PI, extension: "/dev/null", graceMs: 200, trustUnverifiedRuntime: true });
     cleanup.push(() => sup.shutdown());
 
     const wa = sup.start({ dir: a })[0]!;

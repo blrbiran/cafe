@@ -45,7 +45,7 @@ import { routingStats as computeRoutingStats } from "./routing-stats.ts";
 import { readProcessGroup } from "./proc/processStart.ts";
 import { canonicalPathOrMissing, readPathGrants, revokeMemberPath, validateMemberPath, type PathGrant } from "./team-paths.ts";
 import { rosterDrift } from "./team-drift.ts";
-import { isTeamMember, liveRosters, recipientNames, resolveDuty, resolveTeamTarget, teamFrontDoor, teamScope, type TeamView } from "./teams/resolution.ts";
+import { agentsByMember, isTeamMember, liveRosters, recipientNames, resolveDuty, resolveTeamTarget, teamFrontDoor, teamScope, type TeamView } from "./teams/resolution.ts";
 import { planRosterAck, releaseRosterPins, rosterCursor, rosterKey as rosterKeyOf } from "./teams/roster-store.ts";
 import { RosterBook } from "./services/roster-book.ts";
 import { RootAddresses } from "./services/root-addresses.ts";
@@ -1921,11 +1921,22 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const rosters = this.liveRosters();
     if (!rosters.length) return [];
     const outcomes = this.store.threads.channelOutcomes();
+    // One pass over the registry and one over the Thread metas, not one of each per roster (G2).
+    const all = this.registry.all();
+    const byMember = agentsByMember(all);
+    const onlineHosts = new Set(all.filter((r) => r.status !== "offline").map((r) => r.host));
+    const threadsByChannel = new Map<string, ThreadMeta[]>();
+    for (const m of this.metas.values()) {
+      const channel = m.channel ?? DEFAULT_CHANNEL;
+      const list = threadsByChannel.get(channel);
+      if (list) list.push(m);
+      else threadsByChannel.set(channel, [m]);
+    }
     return rosters
       .map((t) => {
-        const agents = this.registry.all().filter((r) => r.host === t.host && r.team === t.team && r.teamChannel === t.channel);
+        const agents = byMember.get(rosterKey(t));
         const roster = t.members.map((m) => {
-          const a = agents.find((r) => (r.member ?? r.name) === m.name);
+          const a = agents?.get(m.name);
           return {
             name: m.name,
             ...(m.duty ? { duty: m.duty } : {}),
@@ -1936,14 +1947,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
             ...(a ? { address: a.address, status: a.status, registeredAt: a.registeredAt, ...(a.activeThreadId ? { currentThread: a.activeThreadId } : {}), ...(a.processStartedAt ? { processStartedAt: a.processStartedAt } : {}), ...(a.agent ? { agent: a.agent } : {}), ...(a.toolFeatures?.length ? { toolFeatures: a.toolFeatures } : {}), ...(a.toolProblem ? { toolProblem: a.toolProblem } : {}), ...(a.waitingFor && a.status !== "offline" ? { waitingFor: a.waitingFor } : {}) } : {}),
           };
         });
-        const threads = [...this.metas.values()].filter((m) => (m.channel ?? DEFAULT_CHANNEL) === t.channel);
+        const threads = threadsByChannel.get(t.channel) ?? [];
         const outcome = outcomes.get(t.channel);
         return {
           ...t,
           // A child sees the network registry (and therefore whether any member is online) but only
           // its own Threads: mark the view local instead of letting zero counts read as "idle"
           // (v4-11 review). Membership itself is replicated, so the roster is still complete.
-          hostOnline: t.host === this.host || this.registry.all().some((r) => r.host === t.host && r.status !== "offline"),
+          hostOnline: t.host === this.host || onlineHosts.has(t.host),
           ...(this.isRoot ? {} : { partial: true }),
           roster,
           online: roster.filter((m) => "status" in m && m.status !== "offline").length,
@@ -2077,12 +2088,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** The compact roster in a `team/roster` update / `teamContext`. */
   private rosterEntries(rec: TeamRecord): TeamRosterEntry[] {
-    const agents = this.registry.all().filter((r) => r.host === rec.host && r.team === rec.team && r.teamChannel === rec.channel);
+    const agents = agentsByMember(this.registry.all()).get(rosterKey(rec));
     // #115: mark the front door on the entry itself, so a handover note names the new one from data
     // rather than each client re-deriving it (and the note is never sent bare).
     const frontDoor = rec.members.find((m) => isOrchestratorDuty(m.duty))?.name;
     return rec.members.map((m) => {
-      const a = agents.find((r) => (r.member ?? r.name) === m.name);
+      const a = agents?.get(m.name);
       return { name: m.name, ...(m.duty ? { duty: m.duty } : {}), ...(m.dutyAliases?.length ? { dutyAliases: m.dutyAliases } : {}), online: !!a && a.status !== "offline", ...(m.observer ? { observer: true } : {}), ...(m.name === frontDoor ? { frontDoor: true } : {}), ...(a?.toolFeatures?.length ? { toolFeatures: a.toolFeatures } : {}), ...effectiveAccessEntry(m, rec.members) };
     });
   }
@@ -6860,13 +6871,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.dropHostCertificate(peer);
       peer.closed();
       if (this.uplinkSocket !== ws) return;
-      const wasOnline = this.uplink === peer;
-      this.uplink = undefined;
-      this.hints.setRootHints(undefined);
-      if (wasOnline) {
-        this.setRootOnline(false);
-        this.log("root connection lost");
-      }
+      this.uplinkLost(peer, "root connection lost");
       this.rootFailed();
       this.scheduleReconnect();
     });
@@ -7017,10 +7022,32 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.reconnectDelay = 0;
     this.rootAddresses.resetRotation();
     const old = this.uplinkSocket;
+    const oldPeer = this.uplink;
     this.uplinkSocket = undefined;
     old?.close();
-    this.uplink = undefined;
+    // User decision 2026-12-08: a hand switch is a disconnect like any other. The old socket's close
+    // handler returns early once it is superseded, so the switch runs the same flow itself.
+    if (oldPeer) {
+      this.dropHostCertificate(oldPeer);
+      oldPeer.closed();
+    }
+    this.uplinkLost(oldPeer, `left root ${this.rootConnectedAddr ?? "(previous)"} for ${clean}`);
     this.connectRoot();
+  }
+
+  /**
+   * The current uplink is gone (closed, or replaced by `setRoot`): forget it and its routing hints,
+   * and if it was the online Root run the offline flow — Root record offline, remote agents without
+   * a direct route offline, digest take-over (v4-13).
+   */
+  private uplinkLost(peer: Peer | undefined, why: string): void {
+    const wasOnline = peer !== undefined && this.uplink === peer;
+    this.uplink = undefined;
+    this.hints.setRootHints(undefined);
+    if (wasOnline) {
+      this.setRootOnline(false);
+      this.log(why);
+    }
   }
 
   // -------------------------------------------------------------------------

@@ -36,7 +36,7 @@ function setup(): { home: string; roster: string; pidfile: string } {
 }
 
 function supervisor(home: string) {
-  const sup = new Supervisor({ home, daemonAddr: "127.0.0.1:1", token: "t", piBin: FAKE_PI, extension: "/dev/null", graceMs: 500, trustUnverifiedRuntime: true });
+  const sup = new Supervisor({ home, daemonAddr: "127.0.0.1:1", piBin: FAKE_PI, extension: "/dev/null", graceMs: 500, trustUnverifiedRuntime: true });
   cleanup.push(() => sup.shutdown());
   return sup;
 }

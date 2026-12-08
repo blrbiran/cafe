@@ -125,7 +125,6 @@ interface RuntimeEntry {
 export interface SupervisorOptions {
   home: string;
   daemonAddr: string;
-  token: string;
   piBin?: string;
   extension?: string;
   /** SIGTERM → SIGKILL grace for a worker group (default 5s). */
@@ -284,7 +283,7 @@ export class Supervisor {
     this.probeScript = opts.probeScript;
     this.probeDeadlineMs = opts.probeDeadlineMs ?? 4000;
     this.trustUnverifiedRuntime = opts.trustUnverifiedRuntime === true;
-    this.env = workerBaseEnv({ addr: opts.daemonAddr, token: opts.token, graceMs: this.graceMs });
+    this.env = workerBaseEnv({ addr: opts.daemonAddr, graceMs: this.graceMs });
   }
 
   /**

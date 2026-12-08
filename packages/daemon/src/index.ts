@@ -349,7 +349,6 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
       const supervisor = new Supervisor({
         home,
         daemonAddr: `127.0.0.1:${server.port}`,
-        token: config.token,
         log: (m) => daemon.log(m),
         onTeamMemberStopping: (rosterDir, member) => daemon.quarantineTeamMember(rosterDir, member),
         probeScript: defaultProbeScript(),

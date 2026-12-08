@@ -298,6 +298,14 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
   - **S6b `services/link-table.ts`（`daemon.linkTable`）**：直连（ADR-0004）的状态——打开的链接、在途拨号（每 Host 一个）、每个 Thread 的参与链接、其它 Host 的地址（kv `peerUrls`）、空闲清扫。建链（WebSocket、TLS 身份、处理器）留 Daemon。删除是「比较后删除」，旧 socket 关闭不会删掉替换它的新链接（有用例）。5 个测试文件从私有字段改到服务 API。
   - `daemon.ts` 7,806 → 7,728。
   - **记录未改（评审 M2）**：Root 握手成功段在 `await` 之后不再查 `stopped`；`stop()` 恰在握手中途时，Store 写入抛错被已有 `catch` 吸收，后果是一行多余日志和一次轮转，无错误状态。属潜在隐患，未构造出失败用例，没改。
+- **第六批（同一 session，按用户四项拍板执行）：**
+  - **拍板 4：先测 p99。** `scripts/perf-p99.ts`：进程内 Root + 2 个子 Host、长历史、Web 标签、两边各 4 个 Barista、每台 Host 并发 Customer；报 订单往返/snapshot/列表/标签事件延迟 的 p50/p95/p99；`--profile=<file>` 只录测量窗口（整进程剖析被灌历史主导，曾误导）。**实测结论**：单单往返本地 4.6 ms、跨 Host 7.7 ms；并发下的 p50 ≈65 ms 是排队（三个 daemon 共用一个事件循环，CPU 饱和）。窗口剖析：`recordEvent` 占 55%，`appendEvent` 的事务 26%，SQLite `exec`（BEGIN/COMMIT）是最大自身项——**下一个杠杆是每个事件的提交次数**（追加事务、导出水位 UPDATE、`putThread`、进度/搜索写各自提交），合并它们会动 SQLite 事件表与 JSONL 导出的崩溃顺序契约，属 events/journal 核心，先写 spec。首轮在负载 24 的机器上测得 12.8 单/秒、p50 420 ms，那是机器负载，不是代码——同负载交错 A/B 才算数。
+  - **日志追加句柄缓存**（`journal-append.ts`）：每个事件的导出原来是 mkdir + 开/读尾/关 + appendFileSync（开/写/关）+ 两次 stat；macOS 上「写后关闭」≈200 µs。改为有界的打开句柄，写前 stat 比对 (dev, ino)，被删除/原子替换的文件重开（持有期间 inode 不会被复用）；尾字节只在大小不等于本句柄上次写完的位置时读。微基准 40 个活跃 Thread 2.5–2.8 → ≈1.5 ms/事件；**端到端基准交错 A/B 无可测差异**（瓶颈不在这里），如实记录。确定性门禁：50 次追加只打开 1 次。
+  - **拍板 2：手动 `setRoot` 走完整断开流程。** 原来旧 socket 的 close 处理在被取代后提前返回，新 Root 连不上时：Root 记录仍显示在线、无直连路由的远端 agent 仍在线、摘要不接管。现在 close 处理与 `setRoot` 共用 `uplinkLost()`；确定性用例在无修复时失败。
+  - **拍板 1：worker 凭据（spec + 独立安全评审，1 CRITICAL 采纳）。** worker 一律走 loopback、loopback 不查 token，所以环境里的 `CAFE_TOKEN` 毫无用处、只是网络凭据的副本：已去掉，并且 worker 不再继承 daemon 自己的 `CAFE_TEAM_*`/`CAFE_VIA`/`CAFE_CONNECTOR_*` 等身份变量（`WORKER_IDENTITY_VARS`，分类用例保证新身份变量不会无声泄漏）。**评审 CRITICAL：这只是卫生，不是隔离**——worker 仍可经 loopback `GET /api/settings` 或同用户的配置文件读到 token，worker 之间也不隔离。真正的隔离需要你另做决定（见文末）。按评审结论，**Barista 专属 token 不做**：在 loopback 不查 token 的前提下它不增加任何安全性，只增加签发/吊销/持久化的债。
+  - **拍板 3：先建测试。** `tests/causal-reorder.test.ts`：TLS 网络（暂存只对已认证的 Host 链路生效）上 Root 先收到 Order 的后续事件、后收到创建；断言暂存路径被走到、三台 Host 收敛到同一事件集、无残留暂存——`pending_events` 的任何替代都必须保持它绿。**G2 已完成**：`agentsByMember` 一次索引替换 `teams()`/`rosterEntries()` 里每 roster×每成员的 filter+find，`teams()` 的 Thread 统计按频道一次分组；500 组随机注册表的性质测试证明与旧语义（首个匹配）等价。`pending_events` 退役本身仍需游标复制保证因果顺序（下一轮，带 spec）；G3（supervisor 接管）未做。
+  - **未定根因（如实）**：一次全量里 `team-sessions`「disconnect before closure: true」在负载 24 下以 10.8 s 失败，只被预算报告器记下、无失败输出；随后 12 路并行重跑全绿。下次复现先保留输出。
+- **全量（第六批后）：** 322 文件 / 1,926 通过 / 2 跳过，零失败；typecheck（含 scripts）干净；`test:release` 19/19（真实 pi/omp worker 在环境里没有 token 时正常）。
 - **全量（第五批后）：** 319 文件 / 1,918 通过 / 2 跳过，零失败；typecheck（含 scripts）干净；routing:eval、authority-drill、Web build、`test:release` 见执行账本。
 - **全量（第四批后）：** 317 文件 / 1,909 通过 / 2 跳过，零失败；typecheck（含 scripts）干净；routing:eval 67/67；Web build；authority-drill 11/11；`test:release` 19/19。
 - **全量（第三批后）：** 313 文件 / 1,898 通过 / 2 跳过，零失败、零 unhandled；typecheck（含 scripts）干净；routing:eval 67/67；Web check+build；authority-drill 11/11；`test:release` 19/19；源码运行的 `cafe daemon start`（空 CAFE_HOME）正常。
@@ -309,7 +317,8 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
   3. **先建测试再做两件阻塞项**：三 Host 因果乱序用例 → 退役 `pending_events`；teams 等价性用例 → G2/G3。
   4. **下一轮方向：先测 p99 再重构。** 先做可重复的生产形态负载基准（多 Host、多标签、长历史的 p50/p99）并接入回归门禁，再按数据排序推进 命名 → events/journal 核心 → Supervisor 类（各自先 spec 送审）。
 - **必须等人 / 下一轮入口（按顺序）：**
-  1. **（已拍板，见上）拍板 b：限定范围 worker token。** 分析：`CAFE_TOKEN` 是 worker 自己连 daemon 的凭据（pi-extension、cafe CLI/MCP 都读它），删不掉；真正的债是它是 daemon 的全权 token 且 LLM 的 shell 能读到。建议：每个 worker 一个只能以该 Barista 身份注册/回复/提问的 token，worker 停即吊销；pi-extension 读到后从 `process.env` 删除。另：非 team worker 也会继承 daemon 进程环境里的 `CAFE_TEAM_*` 等变量（评审 M2）。
+  0. **第六批之后的入口**：① events/journal 核心 spec（数据：每事件提交次数是 CPU 饱和下的最大项，见第六批；先定 SQLite 事件表与 JSONL 导出的崩溃顺序契约，再合并提交）；② `pending_events` 退役 = 游标复制保证因果顺序 + 保持 `causal-reorder` 绿；③ teams G3；④ 命名（spec 先定 `hostAliases/displayName` 归属）；⑤ Supervisor 类。worker 隔离等你在文末的决定。
+  1. **（已拍板并按评审落地为卫生，见第六批）拍板 b：限定范围 worker token。** 分析：`CAFE_TOKEN` 是 worker 自己连 daemon 的凭据（pi-extension、cafe CLI/MCP 都读它），删不掉；真正的债是它是 daemon 的全权 token 且 LLM 的 shell 能读到。建议：每个 worker 一个只能以该 Barista 身份注册/回复/提问的 token，worker 停即吊销；pi-extension 读到后从 `process.env` 删除。另：非 team worker 也会继承 daemon 进程环境里的 `CAFE_TEAM_*` 等变量（评审 M2）。
   2. **按状态继续拆**：roster 持久化（`daemon.rosterBook`）、S6a/S6b（`daemon.rootAddresses`、`daemon.linkTable`）已完成；`uplink`/`children`/`daemonRecords` 按 v9 §4.4 结论留在 Daemon。下一片是命名（先写 spec 定 `hostAliases/displayName` 归属，再送审）。规则见 v9 §4.1。观察（未改）：`setRoot` 主动换 Root 时不走 `setRootOnline(false)`（旧 socket 的 close 处理因 `uplinkSocket !== ws` 提前返回），摘要接管等副作用不触发——是否应触发需要先看设计意图。
   3. **store events/journal 核心**（约 800 行：`appendEvent`/导出/导入/`ensureImported`/各种 read*，v8 提醒的跨域环）——先写 spec 送评审。
   4. **supervisor 类本身**（1,781 行：spawn/guard/日志/team sync）——先写 spec。

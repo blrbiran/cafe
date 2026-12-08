@@ -1,4 +1,4 @@
-import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readSync, readdirSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readSync, readdirSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
@@ -16,7 +16,8 @@ import { RecipientInbox } from "./store/inbox.ts";
 import { ThreadRows, type FollowupProgress } from "./store/threads.ts";
 import type { RecipientAssignmentReceipt, RecipientAssignmentRecord } from "./store/inbox.ts";
 import { orderCloseView } from "./event-preparation.ts";
-import { fileStatSignature, prefixHash, readJournalFile, type JournalPage } from "./journal-import.ts";
+import { fileStatSignature, prefixHash, readJournalFile, statSignature, type JournalPage } from "./journal-import.ts";
+import { AppendFds } from "./journal-append.ts";
 
 /** How much of one journal an ordinary read imports in a single pass. */
 const IMPORT_PAGE_BYTES = 2 * 1024 * 1024;
@@ -856,18 +857,9 @@ export class Store {
       if (exported >= last) return 0;
       const pending = this.db.prepare("SELECT seq, json FROM events WHERE thread_id = ? AND seq > ? ORDER BY seq").all(threadId, exported) as { seq: number; json: string }[];
       if (!pending.length) return 0;
-      mkdirSync(dirname(file), { recursive: true });
-      const tail = Buffer.alloc(1);
-      let separator = "";
-      try {
-        const fd = openSync(file, "r");
-        try {
-          const size = fstatSync(fd).size;
-          if (size > 0 && readSync(fd, tail, 0, 1, size - 1) === 1 && tail[0] !== 0x0a) separator = "\n";
-        } finally { closeSync(fd); }
-      } catch { /* a new file starts with no separator */ }
-      const text = separator + pending.map((p) => `${p.json}\n`).join("");
-      appendFileSync(file, text);
+      // Round 92: one cached append handle (see journal-append.ts); a file that is not the size we
+      // left it at gets its torn last line terminated first, as before.
+      const { bytes, stats } = this.appendFds.append(file, pending.map((p) => `${p.json}\n`).join(""));
       const maxSeq = pending[pending.length - 1]!.seq;
       // Round 91 (#319 v8 A8): move the lag counter with the watermark. Every row just written is
       // now in the file, so the backlog for this Thread drops by as many seqs as the watermark rose.
@@ -881,11 +873,11 @@ export class Store {
       // hashing the whole file on every append made commit latency grow with history (measured
       // 0.54 ms at 1k events → 3.72 ms at 9k). An empty hash means "no proof stored", so the first
       // change we did not make re-imports from the start — the exact case where a full read is owed.
-      const signature = fileStatSignature(file);
-      const size = statSync(file).size;
+      const signature = statSignature(stats);
+      const size = stats.size;
       this.db.prepare("UPDATE journal_export SET export_seq = ?, exported_signature = ?, imported_signature = ?, imported_prefix_hash = '', import_offset = ?, imported_size = ?, updated_at = ? WHERE thread_id = ?")
         .run(maxSeq, signature, signature, size, size, Date.now(), threadId);
-      return Buffer.byteLength(text);
+      return bytes;
     } catch (error) {
       this.exportFailures++;
       this.logMessage?.(`journal export: ${(error as Error).message}`);
@@ -1623,6 +1615,7 @@ export class Store {
     for (const file of doomed) {
       if (!existsSync(file)) continue;
       bytes += statSync(file).size;
+      this.appendFds.drop(file);
       rmSync(file, { force: true });
       dirs.add(dirname(file));
     }
@@ -1676,6 +1669,9 @@ export class Store {
     appendFileSync(file, `${JSON.stringify(env)}\n`);
   }
 
+  /** Round 92: open append handles for Thread journals (one write per export, no open/close). */
+  readonly appendFds = new AppendFds();
+
   /** Test surface: rewrite a Thread's file with the same byte length but different content. */
   rewriteSameLength(file: string, first: ThreadEnvelope, original: ThreadEnvelope, replacement: ThreadEnvelope): void {
     const before = `${JSON.stringify(first)}\n${JSON.stringify(original)}\n`;
@@ -1685,6 +1681,7 @@ export class Store {
   }
 
   close(): void {
+    this.appendFds.closeAll();
     this.db.close();
   }
 }
