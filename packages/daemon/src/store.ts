@@ -410,7 +410,7 @@ export class Store {
         status TEXT,
         UNIQUE(thread_id, seq)
       );
-      CREATE INDEX IF NOT EXISTS events_thread_seq ON events(thread_id, seq);
+      -- Round 95: no separate (thread_id, seq) index — UNIQUE(thread_id, seq) already is one.
       CREATE INDEX IF NOT EXISTS events_order_seq ON events(order_id, seq);
       -- Round 85 (#319 review): the assignments an event claims, multi-valued (a replacement carries
       -- an array). Without this, getOrderAssignment has to JSON-scan every replaced row.
@@ -606,6 +606,8 @@ export class Store {
       DROP TABLE IF EXISTS subthread_closed;
       DROP TABLE IF EXISTS projection_meta;
       DROP TABLE IF EXISTS event_offsets;
+      -- Round 95: an exact duplicate of UNIQUE(thread_id, seq)'s own index; every append wrote both.
+      DROP INDEX IF EXISTS events_thread_seq;
     `);
     this.ensureEventColumns();
     this.rebuildEventTotalsIfNeeded();
@@ -824,7 +826,7 @@ export class Store {
       CREATE INDEX IF NOT EXISTS events_previous ON events(previous_order_id) WHERE previous_order_id IS NOT NULL;
       -- Round 93 (index audit): events_at, events_assignment, events_child and events_text were used by
       -- no query plan (every statement the full suite prepares was EXPLAINed; the readers of those
-      -- columns seek events_type_order_seq or events_thread_seq first). Each cost index pages on
+      -- columns seek events_type_order_seq or the (thread_id, seq) unique index first). Each cost index pages on
       -- every append; dropped below for existing homes.
       DROP INDEX IF EXISTS events_at;
       DROP INDEX IF EXISTS events_assignment;
@@ -972,10 +974,16 @@ export class Store {
     }
   }
 
+  private readonly dayDirs = new Set<string>();
+
   threadFile(threadId: string, createdAt: number): string {
     const day = new Date(createdAt).toISOString().slice(0, 10);
     const dir = join(this.home, "sessions", day);
-    mkdirSync(dir, { recursive: true });
+    // Round 95: one synchronous mkdir per day directory per process (it was one per new Thread).
+    if (!this.dayDirs.has(dir)) {
+      mkdirSync(dir, { recursive: true });
+      this.dayDirs.add(dir);
+    }
     return join(dir, `${threadId}.jsonl`);
   }
 
@@ -1038,7 +1046,7 @@ export class Store {
           this.db.prepare("INSERT OR IGNORE INTO order_assignments(assignment_id, order_id, thread_id, body_hash, event_id, ambiguous) VALUES (?, ?, ?, ?, ?, 0)")
             .run(assignment.assignmentId, env.orderId, env.threadId, bodyHash, env.eventId);
           // The child table is what `getOrderAssignment` reads; it must be written on every append,
-          // not only on import, or an assignment created today would be invisible until a re-import.
+          // not only on import, or an assignment created today would be invisible.
           this.db.prepare("INSERT OR IGNORE INTO event_assignments(event_id, thread_id, assignment_id, order_id, body_hash) VALUES (?, ?, ?, ?, ?)")
             .run(env.eventId, env.threadId, assignment.assignmentId, env.orderId, bodyHash);
         }
@@ -1454,7 +1462,7 @@ export class Store {
   readOrderClose(file: string, orderId: string): ThreadEnvelope | undefined {
     const threadId = this.requireThreadId(file);
     // Round 88 (#319 v6 P0): the OR across two different columns made the planner scan
-    // `events_thread_seq` for the whole Thread (3.1 ms at 10k events — the "exact read" cost the
+    // the (thread_id, seq) index for the whole Thread (3.1 ms at 10k events — the "exact read" cost the
     // roadmap promises is constant). Asking each half separately lets each use its own index
     // (`events_type_order_seq`, `events_previous`); the outer sort sees at most two rows.
     const rows = this.db.prepare(
@@ -1644,8 +1652,8 @@ export class Store {
     const delSessions = this.db.prepare("DELETE FROM agent_sessions WHERE thread_id = ?");
     const delArtifacts = this.db.prepare("DELETE FROM artifacts WHERE thread_id = ?");
     const delAssignments = this.db.prepare("DELETE FROM order_assignments WHERE thread_id = ?");
-    // Round 84/85: the event authority and its export watermark die with their Thread, in the same
-    // transaction. A stale `journal_export` row would make a recreated Thread skip its export.
+    // Round 84/85: the event authority and its mirror-file row die with their Thread, in the same
+    // transaction (Round 95: the mirror removes the file once this commits).
     const delEvents = this.db.prepare("DELETE FROM events WHERE thread_id = ?");
     const delEventAssignments = this.db.prepare("DELETE FROM event_assignments WHERE thread_id = ?");
     const delJournalExport = this.db.prepare("DELETE FROM journal_export WHERE thread_id = ?");
@@ -1736,9 +1744,8 @@ export class Store {
   }
 
   /**
-   * #319 route B: the named fact queries the daemon asks of a journal. The projection answers when
-   * its byte cursor still describes the file, and falls back to the scan otherwise; both run the
-   * same behaviour table in `tests/order-facts.test.ts`.
+   * #319 route B: the named fact queries the daemon asks of a Thread, answered by indexed reads of
+   * `events` (the behaviour table is `tests/order-facts.test.ts`).
    */
   get orderFacts(): OrderFacts {
     return (this.facts ??= new SqlOrderFacts(this));
