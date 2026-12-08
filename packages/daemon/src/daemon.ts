@@ -42,6 +42,7 @@ import { routingStats as computeRoutingStats } from "./routing-stats.ts";
 import { readProcessGroup } from "./proc/processStart.ts";
 import { canonicalPathOrMissing, readPathGrants, revokeMemberPath, validateMemberPath, type PathGrant } from "./team-paths.ts";
 import { rosterDrift } from "./team-drift.ts";
+import { isTeamMember, liveRosters, recipientNames, resolveDuty, resolveTeamTarget, teamFrontDoor, teamScope, type TeamView } from "./teams/resolution.ts";
 import { persistRosterFile, releaseRosterPins, rosterCursor, rosterKey as rosterKeyOf, rosterSupersedes, teamContentHash, tombstoneOf } from "./teams/roster-store.ts";
 import { memberLaunchHash } from "@cafe/protocol/cafe-file";
 import {
@@ -308,7 +309,6 @@ type WrittenEvent = {
   meta: ThreadMeta | undefined;
   tracking: Tracking | undefined;
 };
-
 
 /** Events per threadBackfill request, so a long outage is not one huge frame. */
 const BACKFILL_BATCH = 500;
@@ -1923,22 +1923,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Published and loose rosters, without computing any Thread statistics. */
   private liveRosters(): TeamRecord[] {
-    const byKey = new Map(this.teamRecords);
-    // A team started only by TUIs (no `team start`) still appears: derive from live registrations.
-    // An authoritative `.cafe` roster owns membership, and a tombstone must not be resurrected.
-    for (const r of this.registry.all()) {
-      if (!r.team || !r.teamChannel) continue;
-      const key = rosterKey({ host: r.host, team: r.team, channel: r.teamChannel });
-      const rec = byKey.get(key);
-      if (rec?.authoritative || rec?.removed) continue;
-      const next = rec ?? { team: r.team, host: r.host, channel: r.teamChannel, members: [], revision: 0 };
-      const name = r.member ?? r.name;
-      if (!next.members.some((m) => m.name === name)) {
-        next.members = [...next.members, { name, duty: r.duty, description: r.description, tags: r.tags, scope: r.scope, mode: "headless" as const, dir: r.cwd, observer: r.observer }];
-      }
-      byKey.set(key, next);
-    }
-    return [...byKey.values()].filter((t) => !t.removed);
+    return liveRosters(this.teamRecords, this.registry.all());
+  }
+
+  /** Round 92 (#319 v9 S5b): one snapshot of rosters and agents for a team-name resolution. */
+  private teamView(): TeamView {
+    const agents = this.registry.all();
+    return { rosters: liveRosters(this.teamRecords, agents), agents, agent: (id) => (id ? this.registry.get(id) : undefined), hasOrderRoute: (host) => this.hasOrderRoute(host) };
   }
 
   /** Root delivery cannot be called complete until the Root acknowledges a revision/hash CAS. */
@@ -2090,111 +2081,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // A replica without the journal falls back to the meta's copy.
     }
     return { reply: cached };
-  }
-
-  /**
-   * `to: <team>` has one meaning in v4-13: the team's front door, its orchestrator. Reaching every
-   * member requires an explicit `broadcast`.
-   */
-  private resolveTeamTarget(name: string, host: string | undefined, sender: Party): { ids: string[]; failure?: "unknown_team" | "team_offline" | "ambiguous_team" | "loose_team" | "no_orchestrator" | "self_delivery" } {
-    let teams = this.liveRosters().filter((t) => t.team === name && (!host || t.host === host));
-    if (!teams.length) return { ids: [], failure: "unknown_team" };
-    if (teams.length > 1) {
-      // Prefer the sender's Host, then a team sharing the sender's own team channel.
-      const sameHost = teams.filter((t) => t.host === sender.host);
-      const pool = sameHost.length ? sameHost : teams;
-      if (pool.length === 1) teams = pool;
-      else {
-        const senderRec = sender.id ? this.registry.get(sender.id) : undefined;
-        const sameChannel = senderRec?.teamChannel ? pool.filter((t) => t.channel === senderRec.teamChannel) : [];
-        if (sameChannel.length === 1) teams = sameChannel;
-        else return { ids: [], failure: "ambiguous_team" };
-      }
-    }
-    return this.teamFrontDoor(teams[0]!, sender);
-  }
-
-  private teamFrontDoor(team: TeamRecord, sender: Party): { ids: string[]; failure?: "loose_team" | "no_orchestrator" | "team_offline" | "self_delivery" } {
-    const leads = team.members.filter((m) => isOrchestratorDuty(m.duty));
-    // #196: a cohort known only from live registrations has no authoritative roster. That is a
-    // different state from "a published roster has no front door", and the caller needs the fix.
-    if (!team.authoritative) return { ids: [], failure: "loose_team" };
-    if (leads.length !== 1 || leads[0]!.observer) return { ids: [], failure: "no_orchestrator" };
-    const online = this.registry.all().filter((r) => this.isTeamMember(r, team) && (r.member ?? r.name) === leads[0]!.name &&
-      r.role === "barista" && !r.observer && r.status !== "offline" && (this.hasOrderRoute(r.host)));
-    if (online.length !== 1) return { ids: [], failure: "team_offline" };
-    if (online[0]!.agentId === sender.id) return { ids: [], failure: "self_delivery" };
-    return { ids: [online[0]!.agentId] };
-  }
-
-  private isTeamMember(rec: AgentRecord, team: TeamRecord, includeObserver = false): boolean {
-    return rec.host === team.host && rec.team === team.team && rec.teamChannel === team.channel &&
-      team.members.some((m) => m.name === (rec.member ?? rec.name) && (includeObserver || !m.observer));
-  }
-
-  private teamScope(order: Order): { team?: TeamRecord; ambiguous?: true } {
-    if (!order.channel || order.channel === DEFAULT_CHANNEL) return {};
-    const owners = this.liveRosters().filter((t) => t.channel === order.channel);
-    if (owners.every((t) => !t.authoritative)) return {};
-    const sender = this.registry.get(order.from.id);
-    if (sender?.team && sender.teamChannel === order.channel) {
-      const own = owners.find((t) => t.authoritative && this.isTeamMember(sender, t));
-      return own ? { team: own } : { ambiguous: true };
-    }
-    if (owners.length === 1 && owners[0]!.authoritative) return { team: owners[0] };
-    return owners.length ? { ambiguous: true } : {};
-  }
-
-  /**
-   * Names a caller could have meant (r48 "did you mean"): members and duties of the team in scope
-   * first; with no scope, every live roster's team, member and duty names and the registered Agents.
-   */
-  private recipientNames(order: Order): string[] {
-    const { team } = this.teamScope(order);
-    const rosters = team ? [team] : this.liveRosters();
-    const names = rosters.flatMap((t) => [t.team, ...t.members.flatMap((m) => [m.name, ...(m.duty ? [m.duty] : [])])]);
-    if (!team) names.push(...this.registry.all().filter((r) => r.role === "barista").map((r) => r.name));
-    return [...new Set(names)];
-  }
-
-  /** A duty is a roster label in the current team scope. */
-  private resolveDuty(order: Order, duty: string, host?: string): { ids: string[]; failure: "ambiguous_channel" | "ambiguous_duty" | "unknown_duty" | "unknown_team" | "no_online_barista" | "not_in_roster" } | { ids: string[]; failure?: undefined } {
-    const want = duty.trim().toLowerCase();
-    const { team, ambiguous } = this.teamScope(order);
-    if (ambiguous) return { ids: [], failure: "ambiguous_channel" };
-    // #117: a duty is resolvable even when the Order carries no channel (the default channel). Prefer
-    // the current scope; otherwise look across live rosters — a duty held by exactly one roster
-    // resolves there. A name held by no roster at all, with no scope to place it in, is not a duty:
-    // keep the honest `unknown_team` rather than claiming a duty name we cannot find.
-    let target = team;
-    if (!target) {
-      const holders = this.liveRosters().filter((t) => t.authoritative && t.members.some((m) => m.duty?.trim().toLowerCase() === want));
-      if (holders.length > 1 && new Set(holders.map((t) => t.channel)).size > 1) return { ids: [], failure: "ambiguous_channel" };
-      if (holders.length > 1) return { ids: [], failure: "ambiguous_duty" };
-      target = holders[0];
-    }
-    if (!target) return { ids: [], failure: "unknown_team" };
-    // #117: `duty@host` against a host that does not hold it is a duty miss, not an unknown team —
-    // but only when the duty is real somewhere; a name nobody holds stays `unknown_team`.
-    if (host && host !== target.host) {
-      const known = this.liveRosters().some((t) => t.members.some((m) => m.duty?.trim().toLowerCase() === want));
-      return { ids: [], failure: known ? "unknown_duty" : "unknown_team" };
-    }
-    const names = new Set(target.members.filter((m) => m.duty?.trim().toLowerCase() === want).map((m) => m.name));
-    // Explicit `to: <duty>` is the escape hatch: it may reach an online observer too (#117/#192),
-    // unlike routing-eligible candidates.
-    const candidates = this.registry.all().filter((r) =>
-      this.isTeamMember(r, target!, true) && names.has(r.member ?? r.name) && r.role === "barista" && r.status !== "offline");
-    if (candidates.length > 1) return { ids: [], failure: "ambiguous_duty" };
-    if (candidates.length === 1) return { ids: [candidates[0]!.agentId] };
-    if (!names.size) return { ids: [], failure: "unknown_duty" };
-    // #189: the duty exists in the roster but no in-roster member is online. If an out-of-roster
-    // Agent with that duty is online, say so plainly — "nobody is online" would mislead the caller
-    // into starting the member it can already see running.
-    if (this.registry.all().some((r) => r.role === "barista" && r.status !== "offline" && (r.duty ?? "").trim().toLowerCase() === want)) {
-      return { ids: [], failure: "not_in_roster" };
-    }
-    return { ids: [], failure: "no_online_barista" };
   }
 
   /** Send a notification to an Agent wherever it is registered (v4-11 digests). */
@@ -4249,7 +4135,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const responders = (followUp.responders ?? []).filter(isEligibleNow);
       const prior = (followUp.priorTargets ?? []).filter(isEligibleNow);
       const next = responders.length ? responders : prior;
-      const scope = this.teamScope(order);
+      const scope = teamScope(this.teamView(), order);
       if (next.length > 1 && (scope.team || scope.ambiguous)) {
         const names = next.map((id) => this.registry.get(id)?.address ?? id).join(", ");
         return { targets: [], mode: "unicast", reason: `choose a recipient for this follow-up with to: ${names}`, router: "followup", candidates: [], failure: "ambiguous_address" };
@@ -4291,7 +4177,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         return { targets: [], mode: "unicast", reason: `channel #${channel} is used by several teams; address one with to:`, router: "explicit", candidates: [], failure: "ambiguous_channel" };
       }
       const owner = owners[0];
-      if (owner) return this.frontDoorDecision(owner.team, this.teamFrontDoor(owner, order.from));
+      if (owner) return frontDoorDecision(owner.team, teamFrontDoor(this.teamView(), owner, order.from));
     }
     await this.routerReady();
     if (this.router.name === "rules" && this.config.router.fallback === "root" && !this.isRoot && this.rootOnline) {
@@ -4311,13 +4197,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return this.channelFailure(order, await this.router.decide({ order, candidates, hints: this.hints.hintsFor(candidates) }));
   }
 
-  private frontDoorDecision(name: string, result: ReturnType<Daemon["resolveTeamTarget"]>): RoutingDecision {
-    return frontDoorDecision(name, result);
-  }
-
   private broadcastDecision(order: Order, candidates: AgentRecord[]): RoutingDecision {
-    const { team, ambiguous } = this.teamScope(order);
-    const targets = (team ? candidates.filter((r) => this.isTeamMember(r, team)) : candidates).map((r) => r.agentId);
+    const { team, ambiguous } = teamScope(this.teamView(), order);
+    const targets = (team ? candidates.filter((r) => isTeamMember(r, team)) : candidates).map((r) => r.agentId);
     const channel = order.channel ?? DEFAULT_CHANNEL;
     return broadcastDecision(targets, { ambiguousChannel: !!ambiguous, channel, team, defaultChannel: DEFAULT_CHANNEL, elsewhere: this.channelMembersElsewhere(channel) });
   }
@@ -4377,8 +4259,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // Not an Agent: `to: <team>` (optionally `team@host`) is the team's front door.
     const parsed = order.to ? parseAddress(this.normalizeAddress(order.to)) : undefined;
     if (parsed) {
-      const team = this.resolveTeamTarget(parsed.name, parsed.host, order.from);
-      if (team.failure !== "unknown_team") return this.frontDoorDecision(order.to!, team);
+      const team = resolveTeamTarget(this.teamView(), parsed.name, parsed.host, order.from);
+      if (team.failure !== "unknown_team") return frontDoorDecision(order.to!, team);
       // #275: a person is never a duty. The asker up the parent chain is the strongest evidence and
       // wins over anything; a name that merely looks like a person (`cli`, a Customer record) is
       // checked after roster members and duties, and a name that is both is refused as ambiguous.
@@ -4388,7 +4270,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const personFailure = (why: string): RoutingDecision => ({ targets: [], mode: "unicast", reason: `${order.to} is a person (${why}), not an Agent; a person cannot receive an Order.${backToPerson}`, router: "explicit", candidates: [], failure: "recipient_is_person" });
       if (this.parentAsker(order, parsed)) return personFailure("the asker of the parent task");
       const person = this.personRecipient(order, parsed);
-      const scope = this.teamScope(order).team;
+      const scope = teamScope(this.teamView(), order).team;
       if (scope && (!parsed.host || parsed.host === scope.host) && scope.members.some((member) => member.name === parsed.name)) {
         return { targets: [], mode: "unicast", reason: `team member ${parsed.name} is not online`, router: "explicit", candidates: [], failure: "no_online_barista" };
       }
@@ -4399,7 +4281,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (rosterMember) {
         return { targets: [], mode: "unicast", reason: `team member ${parsed.name} is not online`, router: "explicit", candidates: [], failure: "no_online_barista" };
       }
-      const duty = this.resolveDuty(order, parsed.name, parsed.host);
+      const duty = resolveDuty(this.teamView(), order, parsed.name, parsed.host);
       if (duty.ids.length) {
         // #275: never deliver silently to a duty that shares a person's name.
         if (person) {
@@ -4426,7 +4308,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (duty.failure === "unknown_team") {
         const hint = askerHint();
         if (hint) return hint;
-        return { targets: [], mode: "unicast", reason: `unknown target ${order.to}${didYouMean(parsed.name, this.recipientNames(order))}`, router: "explicit", candidates: [], failure: "unknown_team" };
+        return { targets: [], mode: "unicast", reason: `unknown target ${order.to}${didYouMean(parsed.name, recipientNames(this.teamView(), order))}`, router: "explicit", candidates: [], failure: "unknown_team" };
       }
       if (duty.failure) {
         const names =
@@ -4443,13 +4325,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
               .filter((r) => r.role === "barista" && r.status !== "offline" && (r.duty ?? "").trim().toLowerCase() === parsed.name.trim().toLowerCase())
               .map((r) => r.address).join(", ")}); add it to the roster or address that Agent by name`
           // r48: a misspelled duty names the likely one ("duty revewer (did you mean reviewer?)").
-          : duty.failure === "unknown_duty" ? didYouMean(parsed.name, this.recipientNames(order))
+          : duty.failure === "unknown_duty" ? didYouMean(parsed.name, recipientNames(this.teamView(), order))
           : "";
         // r48: a name no member or duty of the team carries is not "a duty"; say where it was looked for.
         if (duty.failure === "unknown_duty") {
           const hint = askerHint();
           if (hint) return hint;
-          const scope = this.teamScope(order).team;
+          const scope = teamScope(this.teamView(), order).team;
           return { targets: [], mode: "unicast", reason: `no member or duty named ${parsed.name}${scope ? ` in team ${scope.team}` : ""}${why}`, router: "explicit", candidates: [], failure: duty.failure };
         }
         return { targets: [], mode: "unicast", reason: `duty ${parsed.name}${names}${why}`, router: "explicit", candidates: [], failure: duty.failure };
@@ -4457,7 +4339,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // Neither an agent, a team, nor a duty: keep the v4-11 diagnostic, plus a likely name (r48).
       const hint = askerHint();
       if (hint) return hint;
-      return { targets: [], mode: "unicast", reason: `unknown target ${order.to}${didYouMean(parsed.name, this.recipientNames(order))}`, router: "explicit", candidates: [], failure: "unknown_team" };
+      return { targets: [], mode: "unicast", reason: `unknown target ${order.to}${didYouMean(parsed.name, recipientNames(this.teamView(), order))}`, router: "explicit", candidates: [], failure: "unknown_team" };
     }
     return { targets: [], mode: "unicast", reason: `no online barista at ${order.to}`, router: "explicit", candidates: [], failure: "no_online_barista" };
   }
@@ -7058,7 +6940,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     ws.once("close", () => this.linkWatchers.delete(watch.stop));
     return watch;
   }
-
 
   /** Root: the addresses it tells its children about (the same set `cafe root show` prints). */
   private rootAddressesForPeers(): string[] {

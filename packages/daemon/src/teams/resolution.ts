@@ -1,0 +1,142 @@
+import { DEFAULT_CHANNEL, isOrchestratorDuty, type AgentRecord, type Order, type Party, type TeamRecord } from "@cafe/protocol";
+import { rosterKey } from "./roster-store.ts";
+
+/**
+ * Round 92 (#319 v9 S5b): resolving team names — `to: <team>` (the front door), `to: <duty>`, the
+ * team scope of an Order and "did you mean" names — as pure functions over one snapshot of the
+ * rosters and agents. Split out of `daemon.ts`; the Daemon builds the snapshot (`teamView()`).
+ */
+export interface TeamView {
+  /** Published rosters plus loose ones derived from live registrations (`liveRosters`). */
+  readonly rosters: readonly TeamRecord[];
+  readonly agents: readonly AgentRecord[];
+  agent(agentId: string | undefined): AgentRecord | undefined;
+  /** Whether an Order can reach `host` now. */
+  hasOrderRoute(host: string): boolean;
+}
+
+/** Published and loose rosters, without computing any Thread statistics. */
+export function liveRosters(saved: ReadonlyMap<string, TeamRecord>, agents: readonly AgentRecord[]): TeamRecord[] {
+  const byKey = new Map(saved);
+  // A team started only by TUIs (no `team start`) still appears: derive from live registrations.
+  // An authoritative `.cafe` roster owns membership, and a tombstone must not be resurrected.
+  for (const r of agents) {
+    if (!r.team || !r.teamChannel) continue;
+    const key = rosterKey({ host: r.host, team: r.team, channel: r.teamChannel });
+    const rec = byKey.get(key);
+    if (rec?.authoritative || rec?.removed) continue;
+    // A copy: this is a view, and the saved loose roster must not collect live members (Round 92 fix).
+    const next = rec ? { ...rec } : { team: r.team, host: r.host, channel: r.teamChannel, members: [], revision: 0 };
+    const name = r.member ?? r.name;
+    if (!next.members.some((m) => m.name === name)) {
+      next.members = [...next.members, { name, duty: r.duty, description: r.description, tags: r.tags, scope: r.scope, mode: "headless" as const, dir: r.cwd, observer: r.observer }];
+    }
+    byKey.set(key, next);
+  }
+  return [...byKey.values()].filter((t) => !t.removed);
+}
+
+export function isTeamMember(rec: AgentRecord, team: TeamRecord, includeObserver = false): boolean {
+  return rec.host === team.host && rec.team === team.team && rec.teamChannel === team.channel &&
+    team.members.some((m) => m.name === (rec.member ?? rec.name) && (includeObserver || !m.observer));
+}
+
+export function teamScope(view: TeamView, order: Order): { team?: TeamRecord; ambiguous?: true } {
+  if (!order.channel || order.channel === DEFAULT_CHANNEL) return {};
+  const owners = view.rosters.filter((t) => t.channel === order.channel);
+  if (owners.every((t) => !t.authoritative)) return {};
+  const sender = view.agent(order.from.id);
+  if (sender?.team && sender.teamChannel === order.channel) {
+    const own = owners.find((t) => t.authoritative && isTeamMember(sender, t));
+    return own ? { team: own } : { ambiguous: true };
+  }
+  if (owners.length === 1 && owners[0]!.authoritative) return { team: owners[0] };
+  return owners.length ? { ambiguous: true } : {};
+}
+
+/**
+ * `to: <team>` has one meaning in v4-13: the team's front door, its orchestrator. Reaching every
+ * member requires an explicit `broadcast`.
+ */
+export function resolveTeamTarget(view: TeamView, name: string, host: string | undefined, sender: Party): { ids: string[]; failure?: "unknown_team" | "team_offline" | "ambiguous_team" | "loose_team" | "no_orchestrator" | "self_delivery" } {
+  let teams = view.rosters.filter((t) => t.team === name && (!host || t.host === host));
+  if (!teams.length) return { ids: [], failure: "unknown_team" };
+  if (teams.length > 1) {
+    // Prefer the sender's Host, then a team sharing the sender's own team channel.
+    const sameHost = teams.filter((t) => t.host === sender.host);
+    const pool = sameHost.length ? sameHost : teams;
+    if (pool.length === 1) teams = pool;
+    else {
+      const senderRec = sender.id ? view.agent(sender.id) : undefined;
+      const sameChannel = senderRec?.teamChannel ? pool.filter((t) => t.channel === senderRec.teamChannel) : [];
+      if (sameChannel.length === 1) teams = sameChannel;
+      else return { ids: [], failure: "ambiguous_team" };
+    }
+  }
+  return teamFrontDoor(view, teams[0]!, sender);
+}
+
+export function teamFrontDoor(view: TeamView, team: TeamRecord, sender: Party): { ids: string[]; failure?: "loose_team" | "no_orchestrator" | "team_offline" | "self_delivery" } {
+  const leads = team.members.filter((m) => isOrchestratorDuty(m.duty));
+  // #196: a cohort known only from live registrations has no authoritative roster. That is a
+  // different state from "a published roster has no front door", and the caller needs the fix.
+  if (!team.authoritative) return { ids: [], failure: "loose_team" };
+  if (leads.length !== 1 || leads[0]!.observer) return { ids: [], failure: "no_orchestrator" };
+  const online = view.agents.filter((r) => isTeamMember(r, team) && (r.member ?? r.name) === leads[0]!.name &&
+    r.role === "barista" && !r.observer && r.status !== "offline" && (view.hasOrderRoute(r.host)));
+  if (online.length !== 1) return { ids: [], failure: "team_offline" };
+  if (online[0]!.agentId === sender.id) return { ids: [], failure: "self_delivery" };
+  return { ids: [online[0]!.agentId] };
+}
+
+/**
+ * Names a caller could have meant (r48 "did you mean"): members and duties of the team in scope
+ * first; with no scope, every live roster's team, member and duty names and the registered Agents.
+ */
+export function recipientNames(view: TeamView, order: Order): string[] {
+  const { team } = teamScope(view, order);
+  const rosters = team ? [team] : view.rosters;
+  const names = rosters.flatMap((t) => [t.team, ...t.members.flatMap((m) => [m.name, ...(m.duty ? [m.duty] : [])])]);
+  if (!team) names.push(...view.agents.filter((r) => r.role === "barista").map((r) => r.name));
+  return [...new Set(names)];
+}
+
+/** A duty is a roster label in the current team scope. */
+export function resolveDuty(view: TeamView, order: Order, duty: string, host?: string): { ids: string[]; failure: "ambiguous_channel" | "ambiguous_duty" | "unknown_duty" | "unknown_team" | "no_online_barista" | "not_in_roster" } | { ids: string[]; failure?: undefined } {
+  const want = duty.trim().toLowerCase();
+  const { team, ambiguous } = teamScope(view, order);
+  if (ambiguous) return { ids: [], failure: "ambiguous_channel" };
+  // #117: a duty is resolvable even when the Order carries no channel (the default channel). Prefer
+  // the current scope; otherwise look across live rosters — a duty held by exactly one roster
+  // resolves there. A name held by no roster at all, with no scope to place it in, is not a duty:
+  // keep the honest `unknown_team` rather than claiming a duty name we cannot find.
+  let target = team;
+  if (!target) {
+    const holders = view.rosters.filter((t) => t.authoritative && t.members.some((m) => m.duty?.trim().toLowerCase() === want));
+    if (holders.length > 1 && new Set(holders.map((t) => t.channel)).size > 1) return { ids: [], failure: "ambiguous_channel" };
+    if (holders.length > 1) return { ids: [], failure: "ambiguous_duty" };
+    target = holders[0];
+  }
+  if (!target) return { ids: [], failure: "unknown_team" };
+  // #117: `duty@host` against a host that does not hold it is a duty miss, not an unknown team —
+  // but only when the duty is real somewhere; a name nobody holds stays `unknown_team`.
+  if (host && host !== target.host) {
+    const known = view.rosters.some((t) => t.members.some((m) => m.duty?.trim().toLowerCase() === want));
+    return { ids: [], failure: known ? "unknown_duty" : "unknown_team" };
+  }
+  const names = new Set(target.members.filter((m) => m.duty?.trim().toLowerCase() === want).map((m) => m.name));
+  // Explicit `to: <duty>` is the escape hatch: it may reach an online observer too (#117/#192),
+  // unlike routing-eligible candidates.
+  const candidates = view.agents.filter((r) =>
+    isTeamMember(r, target!, true) && names.has(r.member ?? r.name) && r.role === "barista" && r.status !== "offline");
+  if (candidates.length > 1) return { ids: [], failure: "ambiguous_duty" };
+  if (candidates.length === 1) return { ids: [candidates[0]!.agentId] };
+  if (!names.size) return { ids: [], failure: "unknown_duty" };
+  // #189: the duty exists in the roster but no in-roster member is online. If an out-of-roster
+  // Agent with that duty is online, say so plainly — "nobody is online" would mislead the caller
+  // into starting the member it can already see running.
+  if (view.agents.some((r) => r.role === "barista" && r.status !== "offline" && (r.duty ?? "").trim().toLowerCase() === want)) {
+    return { ids: [], failure: "not_in_roster" };
+  }
+  return { ids: [], failure: "no_online_barista" };
+}
