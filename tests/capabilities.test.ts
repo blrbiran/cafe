@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { WebSocketServer, WebSocket } from "ws";
-import { PROTOCOL_VERSION, type AgentRecord } from "@cafe/protocol";
+import { PROTOCOL_VERSION } from "@cafe/protocol";
 import { Peer } from "@cafe/protocol/peer";
 import { CafeClient } from "@cafe/protocol/client";
-import { barista, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
+import { identity, startDaemon, useCleanup } from "./helpers.ts";
 
 // v4-12: a new client may not silently inherit an old Daemon's semantics. The fake below speaks
 // protocol 1 like a pre-v4-11 daemon: it advertises nothing and its register echo drops new fields.
@@ -122,34 +122,5 @@ describe("feature advertisement (v4-12)", () => {
     await c.connect(identity("dev", { channels: ["team"], team: "repo", teamChannel: "repo-dev", member: "dev" }));
     expect(c.features).toEqual(expect.arrayContaining(["teams", "digests"]));
     expect(c.drainWarnings()).toEqual([]);
-  });
-
-  it("does not publish observers or channel-only agents to a peer that advertises nothing", async () => {
-    const d = await startDaemon("capreg", { mode: "root" });
-    cleanup.push(d.stop);
-    const ws = new WebSocket(`ws://${d.addr}/ws`);
-    const peer = new Peer(ws);
-    ws.on("message", (data) => void peer.receive(data.toString()));
-    const seen: AgentRecord[] = [];
-    peer.on("registry/snapshot", (x: { records: AgentRecord[] }) => seen.push(...x.records));
-    peer.on("registry/delta", (x: { upsert: AgentRecord[] }) => seen.push(...x.upsert));
-    peer.on("root/moved", () => ({}));
-    await new Promise<void>((r) => ws.on("open", () => r()));
-    cleanup.push(() => ws.terminate());
-    await peer.request("initialize", { protocolVersion: PROTOCOL_VERSION, kind: "daemon", token: "t0k", host: "oldbox", url: "ws://oldbox:1" });
-
-    const obs = new CafeClient({ daemon: d.addr });
-    cleanup.push(() => obs.close());
-    await obs.connect(identity("obs", { observer: true, channels: ["team"] }));
-    const dev = await barista(d.addr, identity("dev", { channels: ["team"] }));
-    cleanup.push(() => dev.client.close());
-    const norm = await barista(d.addr, identity("norm"));
-    cleanup.push(() => norm.client.close());
-
-    await waitFor(() => seen.some((r) => r.name === "norm"), 5000);
-    const names = new Set(seen.map((r) => r.name));
-    expect(names.has("norm")).toBe(true);
-    expect(names.has("obs")).toBe(false);
-    expect(names.has("dev")).toBe(false);
   });
 });

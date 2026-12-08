@@ -2,71 +2,14 @@
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Command, CommanderError } from "commander";
-// Round 92 (#319 v9 E2): the `cafe` entry. Shared helpers live in ./context.ts and each command group in
-// ./groups/*.ts; this file builds the program, registers the groups in their original order (help and
-// the unknown-command suggestions follow registration order; tests/cli-command-tree.test.ts pins it),
-// and parses. Group modules import heavy daemon code lazily inside their commands.
-import { addConnectorCommands } from "./connector.ts";
-
-import { base, cafeVersion, initEntry, out, setJsonOut, similar } from "./context.ts";
-
-import { registerSetup } from "./groups/setup.ts";
-import { registerUpdate } from "./groups/update.ts";
-import { registerDaemon } from "./groups/daemon.ts";
-import { registerOrders } from "./groups/orders.ts";
-import { registerCore } from "./groups/core.ts";
-import { registerNames } from "./groups/names.ts";
-import { registerRoot } from "./groups/root.ts";
-import { registerConfig } from "./groups/config.ts";
-import { registerBarista } from "./groups/barista.ts";
-import { registerTeam } from "./groups/team.ts";
-import { registerSessions } from "./groups/sessions.ts";
-import { registerIntegrations } from "./groups/integrations.ts";
-import { registerMaintenance } from "./groups/maintenance.ts";
+// The `cafe` entry: builds the command tree (./program.ts), checks the first positional, and parses.
+import { initEntry, similar } from "./context.ts";
+import { buildProgram } from "./program.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 initEntry({ main: fileURLToPath(import.meta.url), here });
 
-const program = new Command("cafe")
-  .description("cafe: route a message to the agent(s) on the network that can answer it")
-  .version(cafeVersion(), "-V, --version")
-  .option("--json", "machine-readable output")
-  .hook("preAction", (cmd) => {
-    setJsonOut(!!cmd.opts().json);
-  });
-
-program.addHelpText(
-  "after",
-  `
-Quick start:
-  cafe init                                  create a .cafe identity in this directory
-  cafe daemon start --root                   run this machine as the Root daemon
-  cafe extension install                     load the cafe extension in new pi / omp sessions
-  cafe skill install                         register the cafe skill for Claude Code / Codex
-  cafe mcp install                           let Claude Code / Codex ask questions as a Customer
-  cafe barista start --dir <dir>             a pi/omp Barista for that directory
-  cafe config set router.model <provider/model>   optional: LLM routing
-  open http://127.0.0.1:4777/                the web UI
-`,
-);
-
-registerSetup(program);
-registerUpdate(program);
-registerDaemon(program);
-registerOrders(program);
-registerCore(program);
-registerNames(program);
-registerRoot(program);
-registerConfig(program);
-registerBarista(program);
-registerTeam(program);
-registerSessions(program);
-registerIntegrations(program);
-registerMaintenance(program);
-
-// Out-of-process Customer connectors live in their own namespace, separate from
-// the pi/omp Barista extensions (`cafe extension`).
-addConnectorCommands(program, out, base);
+const program = buildProgram();
 
 // --json is read from argv here because an error can happen before any action's preAction hook
 // sets the JSON flag (a misspelt command never reaches one).

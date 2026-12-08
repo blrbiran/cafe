@@ -106,6 +106,31 @@ describe("follow() enforces its timeout without the reader's cooperation (#258)"
     expect(d.lines.join("\n")).not.toContain("A1");
   });
 
+  // Round 97 (#319 v13 D5): a daemon restart ends the stream before the Order closes. `cafe ask` used
+  // to finish as "unknown" (exit 1); it now resumes from the last event id it holds.
+  it("resumes with after=<last event id> when the stream ends before the Order closed", async () => {
+    const frame = (e: Record<string, unknown>) => `id: ${e.eventId}\ndata: ${JSON.stringify(e)}\n\n`;
+    const body = (text: string) => ({ [Symbol.asyncIterator]() { let sent = false; return { next: async () => (sent ? { done: true, value: undefined } : ((sent = true), { done: false, value: new TextEncoder().encode(text) })) }; } }) as unknown as ReadableStream<Uint8Array>;
+    const opened: string[] = [];
+    const d = deps({
+      stream: async (path) => {
+        opened.push(path);
+        if (opened.length === 1) return { ok: true, status: 200, body: body(frame({ eventId: "E1", threadId: "T9", orderId: "O9", event: { type: "order.acked", agentId: "A1" } })) } as unknown as Response;
+        if (opened.length === 2) throw new Error("connect ECONNREFUSED"); // still restarting
+        return { ok: true, status: 200, body: body(frame({ eventId: "E2", threadId: "T9", orderId: "O9", event: { type: "order.replied", agentId: "A1", text: "after the restart", final: true } }) + frame({ eventId: "E3", threadId: "T9", orderId: "O9", event: { type: "order.closed", status: "done" } })) } as unknown as Response;
+      },
+      api: async <T>(path: string) => (path === "/api/agents" ? ([] as T)
+        : path.includes("/result") ? ({ taskStatus: "done", reports: [] } as T)
+          : path.includes("?parent=") ? ([] as T) : ({ meta: { orderId: "O9" } } as T)),
+    });
+    const status = await follow("T9", { orderId: "O9", timeoutMs: 10_000 }, d);
+    expect(status).toBe("done");
+    expect(opened[0]).not.toContain("after=");
+    expect(opened.at(-1)).toContain("after=E1");
+    expect(d.lines.join("\n")).toContain("after the restart");
+    expect(d.cancelled).toEqual([]);
+  });
+
   it("returns the final status when the stream closes normally, without cancelling", async () => {
     const d = deps({
       stream: scriptedStream([{ threadId: "T4", orderId: "O4", event: { type: "order.closed", status: "done" } }]),

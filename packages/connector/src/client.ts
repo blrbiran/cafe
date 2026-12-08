@@ -1,7 +1,7 @@
 import { localDaemonAddr } from "@cafe/protocol/local-daemon";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { callerCredentialTransport } from "@cafe/protocol/urls";
-import { CafeSseDecoder, sseEnvelopes } from "@cafe/protocol/sse";
+import { followOrder } from "@cafe/protocol/order-wait";
 
 export interface CafeHttpClientOptions {
   /** `host:port` (or `http(s)://host:port`); defaults to CAFE_DAEMON or 127.0.0.1:4777. */
@@ -135,28 +135,38 @@ export class CafeHttpClient {
     return this.request<ThreadResponse>(`/api/threads/${encodeURIComponent(threadId)}${query}`);
   }
 
-  /** Follow a Thread over SSE until the server closes the stream (the Order closed). */
+  /**
+   * Follow a Thread over SSE until the followed Order closes. Round 97 (#319 v13 §3.6): the shared
+   * follower — a stop that does not wait for the next chunk (#258), and the same frame handling as
+   * the CLI and MCP.
+   */
   async *streamThread(threadId: string, opts: StreamOptions = {}): AsyncGenerator<ThreadEnvelope> {
-    const query = opts.orderId ? `?orderId=${encodeURIComponent(opts.orderId)}` : "";
-    const res = await fetch(`${this.base}/api/threads/${encodeURIComponent(threadId)}/stream${query}`, {
-      headers: this.headers({ accept: "text/event-stream", "content-type": "text/plain" }),
-      signal: opts.signal,
+    yield* followOrder({
+      orderId: opts.orderId,
+      // The outbox retries an Order whose stream ended early (recovery); no resume here.
+      reconnectForMs: 0,
+      signal: opts.signal ?? new AbortController().signal,
+      open: async (after, signal) => {
+        const params = new URLSearchParams();
+        if (opts.orderId) params.set("orderId", opts.orderId);
+        if (after) params.set("after", after);
+        const query = params.toString();
+        const res = await fetch(`${this.base}/api/threads/${encodeURIComponent(threadId)}/stream${query ? `?${query}` : ""}`, {
+          headers: this.headers({ accept: "text/event-stream", "content-type": "text/plain" }),
+          signal,
+        });
+        if (!res.ok || !res.body) {
+          const text = await res.text().catch(() => "");
+          let body: unknown = {};
+          try {
+            body = text ? JSON.parse(text) : {};
+          } catch {
+            body = { message: text };
+          }
+          throw Object.assign(errorFrom(res.status, body), { status: res.status });
+        }
+        return res;
+      },
     });
-    if (!res.ok || !res.body) {
-      const text = await res.text().catch(() => "");
-      let body: unknown = {};
-      try {
-        body = text ? JSON.parse(text) : {};
-      } catch {
-        body = { message: text };
-      }
-      throw errorFrom(res.status, body);
-    }
-    const decoder = new CafeSseDecoder();
-    for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
-      for (const env of sseEnvelopes<ThreadEnvelope>(decoder.push(chunk))) {
-        yield env;
-      }
-    }
   }
 }

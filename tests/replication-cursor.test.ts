@@ -162,4 +162,27 @@ describe("replication by position (#319 v6 P2.2)", () => {
     expect(root.daemon.store.replication.cursor(res.threadId, "pc1")).toBe(max);
     expect(root.daemon.store.replication.lag()).toEqual([]);
   }, 30_000);
+
+  // Round 97 (v13 D1): the cursor moved only on a pull, so every Host that wrote or received a pushed
+  // event stayed "behind" forever and the 2 s retry pulled empty pages for every such Thread — work
+  // that grew with history, not with lag. A live-only Order must leave nothing behind.
+  it("goes idle after a live Order: no Host lags and no catch-up page is served", async () => {
+    const { root, a, b } = await network();
+    const c = await customer(a.addr);
+    cleanup.push(() => c.close());
+    const res = await c.ask({ body: "live only", to: "worker" });
+    await untilClosed(c, res.threadId, res.orderId);
+    await waitFor(() => [root, a, b].every((d) => d.daemon.thread(res.threadId)?.meta.status === "done"), 3000);
+    await waitFor(() => [root, a, b].every((d) => d.daemon.store.replication.lag().length === 0), 8000).catch(() => {
+      throw new Error(`still lagging: ${JSON.stringify([root, a, b].map((d) => d.daemon.store.replication.lag()))}`);
+    });
+    let served = 0;
+    for (const d of [root, a, b]) {
+      const daemon = d.daemon as unknown as { eventsSincePage(x: unknown): unknown };
+      const original = daemon.eventsSincePage.bind(daemon);
+      daemon.eventsSincePage = (x: unknown) => { served++; return original(x); };
+    }
+    await new Promise((r) => setTimeout(r, 2500));
+    expect(served).toBe(0);
+  }, 30_000);
 });

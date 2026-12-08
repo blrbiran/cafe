@@ -447,6 +447,42 @@ describe("pi extension", () => {
     expect(results[0]!.message.content).toContain("beta finished");
   });
 
+  // Round 97 (v13 D6): a new connection has no subscriptions. Only collect-all asks were resumed, so a
+  // plain ask (and a `wait: true` ask) asked before a reconnect never heard its answer.
+  it("recovers a plain ask's answer after reconnecting, once", async () => {
+    const { pi, root } = await setup();
+    let reply: (() => Promise<void>) | undefined;
+    const agent = await barista(root.addr, identity("alpha"), async (h) => { await h.ack(); reply = () => h.reply("ALPHA-AFTER-RECONNECT"); });
+    cleanup.push(() => agent.client.close());
+    await pi.tools.get("cafe_ask").execute("b-reconnect", { body: "slow question", to: "alpha" });
+    await waitFor(() => reply !== undefined);
+    const sender = root.daemon.registry.all().find((r) => r.name === "widgets")!;
+    root.daemon.kick(sender.agentId);
+    await waitFor(() => !root.daemon.registry.get(sender.agentId));
+    await waitFor(() => root.daemon.registry.all().some((r) => r.name === "widgets"));
+    await reply!();
+    await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-reply" && String(s.message.content).includes("ALPHA-AFTER-RECONNECT")), 5000);
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    expect(pi.sent.filter((s) => s.message.customType === "cafe-reply" && String(s.message.content).includes("ALPHA-AFTER-RECONNECT"))).toHaveLength(1);
+  });
+
+  it("finishes a wait:true ask whose answer arrives after a reconnect", async () => {
+    const { pi, root } = await setup();
+    let reply: (() => Promise<void>) | undefined;
+    const agent = await barista(root.addr, identity("alpha"), async (h) => { await h.ack(); reply = () => h.reply("WAITED-ANSWER"); });
+    cleanup.push(() => agent.client.close());
+    const pending = pi.tools.get("cafe_ask").execute("b-wait-reconnect", { body: "slow question", to: "alpha", wait: true });
+    await waitFor(() => reply !== undefined);
+    const sender = root.daemon.registry.all().find((r) => r.name === "widgets")!;
+    root.daemon.kick(sender.agentId);
+    await waitFor(() => !root.daemon.registry.get(sender.agentId));
+    await waitFor(() => root.daemon.registry.all().some((r) => r.name === "widgets"));
+    await reply!();
+    const result = await pending;
+    expect(result.content[0].text).toContain("WAITED-ANSWER");
+    expect(result.content[0].text).not.toContain("still running");
+  });
+
   it("coalesces interim replies into one wake instead of one turn per reply", async () => {
     const { pi, root } = await setup();
     const interim: Array<() => Promise<void>> = [];

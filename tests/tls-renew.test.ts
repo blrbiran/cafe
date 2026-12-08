@@ -1,8 +1,8 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { X509Certificate, createHash } from "node:crypto";
+import { X509Certificate } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { httpsRequest } from "./tls-helpers.ts";
+import { httpsRequest, spkiOf } from "./tls-helpers.ts";
 import { daemonHttpUrl } from "@cafe/protocol/urls";
 import { startDaemon, useCleanup, tempDir } from "./helpers.ts";
 
@@ -15,10 +15,6 @@ import { startDaemon, useCleanup, tempDir } from "./helpers.ts";
 
 const cleanup = useCleanup();
 
-const spkiOf = (pem: string): string =>
-  createHash("sha256")
-    .update(new X509Certificate(pem).publicKey.export({ type: "spki", format: "der" }))
-    .digest("hex");
 
 describe("leaf renewal", () => {
   it("reissues for the same key, keeps the CA, and the next connection presents the new leaf", async () => {

@@ -17,6 +17,7 @@ import { ThreadRows } from "./store/threads.ts";
 import { DaemonState, stateSchema } from "./store/daemon-state.ts";
 import type { RecipientAssignmentReceipt, RecipientAssignmentRecord } from "./store/inbox.ts";
 import { orderCloseView } from "./event-preparation.ts";
+import { rememberEncoding } from "./wire.ts";
 import { readJournalFile, type JournalPage } from "./journal-import.ts";
 import { JournalMirror, type MirrorRow } from "./journal-mirror.ts";
 
@@ -41,10 +42,42 @@ export type { RecipientAssignmentReceipt, RecipientAssignmentRecord };
 export type { MissingEventAuthority };
 
 
+/**
+ * The insert trigger behind `events_totals` and `origin_seq_max`. Round 97 (#319 v13 D1): it also keeps
+ * `origin_seq_max.applied`, the position up to which this Host holds an origin's events without a
+ * gap — a pushed or locally written event next in line moves it, on the row the trigger already
+ * updates. `lag()` compares the maximum with it, so a Host that is caught up is idle.
+ */
+const EVENTS_TOTALS_AI = `
+      CREATE TRIGGER IF NOT EXISTS events_totals_ai AFTER INSERT ON events BEGIN
+        INSERT INTO events_totals(thread_id,n,chars,creations)
+          VALUES (new.thread_id,1,LENGTH(new.json),CASE WHEN new.type IN ('order.created','order.replaced') THEN 1 ELSE 0 END)
+          ON CONFLICT(thread_id) DO UPDATE SET
+            n=n+1, chars=chars+LENGTH(new.json),
+            creations=creations+(CASE WHEN new.type IN ('order.created','order.replaced') THEN 1 ELSE 0 END);
+        INSERT INTO origin_seq_max(thread_id,origin_host,max_seq,applied)
+          SELECT new.thread_id, new.origin_host, new.origin_seq, CASE WHEN new.origin_seq = 1 THEN 1 ELSE 0 END
+          WHERE new.origin_host IS NOT NULL AND new.origin_seq IS NOT NULL
+          ON CONFLICT(thread_id,origin_host) DO UPDATE SET
+            max_seq=MAX(origin_seq_max.max_seq, new.origin_seq),
+            applied=CASE
+              WHEN new.origin_seq <> origin_seq_max.applied + 1 THEN origin_seq_max.applied
+              WHEN origin_seq_max.max_seq <= new.origin_seq THEN new.origin_seq
+              -- Filled a gap below rows already held (a relayed creation arrives before its routing):
+              -- chase to the end of the run. Only out-of-order arrivals pay these index probes.
+              ELSE (SELECT MIN(e.origin_seq) FROM events e
+                    WHERE e.thread_id = new.thread_id AND e.origin_host = new.origin_host AND e.origin_seq >= new.origin_seq
+                      AND NOT EXISTS (SELECT 1 FROM events n WHERE n.thread_id = e.thread_id AND n.origin_host = e.origin_host AND n.origin_seq = e.origin_seq + 1))
+            END;
+      END;`;
+
 /** The exact-Order history markers, read together (Round 82). */
 export interface OrderResultMarkers {
   reported: boolean;
   finalReplyAt: number | undefined;
+  /** Round 97: children whose `subthread.closed` this Order recorded, and those before its last final. */
+  closedChildren: string[] | undefined;
+  finalReplyChildren: string[] | undefined;
 }
 
 export interface StoredOrderAssignment {
@@ -508,19 +541,10 @@ export class Store {
         thread_id TEXT NOT NULL,
         origin_host TEXT NOT NULL,
         max_seq INTEGER NOT NULL,
+        applied INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (thread_id, origin_host)
       ) WITHOUT ROWID;
-      CREATE TRIGGER IF NOT EXISTS events_totals_ai AFTER INSERT ON events BEGIN
-        INSERT INTO events_totals(thread_id,n,chars,creations)
-          VALUES (new.thread_id,1,LENGTH(new.json),CASE WHEN new.type IN ('order.created','order.replaced') THEN 1 ELSE 0 END)
-          ON CONFLICT(thread_id) DO UPDATE SET
-            n=n+1, chars=chars+LENGTH(new.json),
-            creations=creations+(CASE WHEN new.type IN ('order.created','order.replaced') THEN 1 ELSE 0 END);
-        INSERT INTO origin_seq_max(thread_id,origin_host,max_seq)
-          SELECT new.thread_id, new.origin_host, new.origin_seq
-          WHERE new.origin_host IS NOT NULL AND new.origin_seq IS NOT NULL
-          ON CONFLICT(thread_id,origin_host) DO UPDATE SET max_seq=MAX(origin_seq_max.max_seq, new.origin_seq);
-      END;
+      ${EVENTS_TOTALS_AI}
       CREATE TRIGGER IF NOT EXISTS events_totals_ad AFTER DELETE ON events BEGIN
         UPDATE events_totals SET
           n=n-1, chars=chars-LENGTH(old.json),
@@ -644,7 +668,11 @@ export class Store {
     `);
     this.db.exec(stateSchema());
     this.ensureEventColumns();
+    const originCols = new Set((this.db.prepare("PRAGMA table_info(origin_seq_max)").all() as Array<{ name: string }>).map((c) => c.name));
+    if (!originCols.has("applied")) this.db.exec("ALTER TABLE origin_seq_max ADD COLUMN applied INTEGER NOT NULL DEFAULT 0");
     this.rebuildEventTotalsIfNeeded();
+    this.buildOriginAppliedIfNeeded();
+    this.pruneOrphanParticipantsOnce();
     // Round 93 (write-amplification §2.5): a home first opened by this version starts its search
     // watermark at the current end; everything after it is indexed by catch-up.
     this.searchWatermark();
@@ -888,6 +916,41 @@ export class Store {
   }
 
   /**
+   * Round 97 (#319 v13 review #16): `deleteThreads` did not delete `thread_participants`, so every
+   * pruned or deleted Thread left its agent rows behind. Once per home, drop the rows whose Thread is
+   * gone (a range read of the table and a key lookup per Thread); `deleteThreads` deletes them now.
+   */
+  private pruneOrphanParticipantsOnce(): void {
+    if (this.getKv<boolean>("participantsPruned") === true) return;
+    this.transaction(() => {
+      this.db.exec("DELETE FROM thread_participants WHERE NOT EXISTS (SELECT 1 FROM threads t WHERE t.thread_id = thread_participants.thread_id)");
+      this.db.prepare("INSERT INTO kv(key,value) VALUES('participantsPruned','true') ON CONFLICT(key) DO UPDATE SET value='true'").run();
+    });
+  }
+
+  /**
+   * Round 97 (#319 v13 D1): `origin_seq_max.applied`, the position up to which this Host holds an
+   * origin's events without a gap, kept by the insert trigger on the row it already updates (no extra
+   * page). A home from before this gets the column, the new trigger and the value once: a group whose
+   * rows are dense (`COUNT = MAX`, positions are unique per origin) is applied to its maximum; any other
+   * keeps the pull cursor, and the next retry pulls the gap once. Idempotent; a kv marker skips it.
+   */
+  private buildOriginAppliedIfNeeded(): void {
+    if (this.getKv<boolean>("originAppliedBuilt") === true) return;
+    this.transaction(() => {
+      this.db.exec("DROP TRIGGER IF EXISTS events_totals_ai");
+      this.db.exec(EVENTS_TOTALS_AI);
+      this.db.exec(`
+        UPDATE origin_seq_max SET applied = CASE
+          WHEN (SELECT COUNT(*) FROM events e WHERE e.thread_id = origin_seq_max.thread_id AND e.origin_host = origin_seq_max.origin_host AND e.origin_seq IS NOT NULL) = max_seq THEN max_seq
+          ELSE MAX(applied, COALESCE((SELECT c.seq FROM replication_cursor c WHERE c.thread_id = origin_seq_max.thread_id AND c.origin_host = origin_seq_max.origin_host), 0))
+        END;
+      `);
+      this.db.prepare("INSERT INTO kv(key,value) VALUES('originAppliedBuilt','true') ON CONFLICT(key) DO UPDATE SET value='true'").run();
+    });
+  }
+
+  /**
    * Round 90 (#319 v7 A2/A3): build the derived totals once per home, then let the triggers keep
    * them exact. The marker is a `kv` key so an empty home (zero rows) is still "built" and
    * `replicationLag()` can distinguish "nothing lags" from "the table was never created".
@@ -902,8 +965,8 @@ export class Store {
           SELECT thread_id, COUNT(*), COALESCE(SUM(LENGTH(json)), 0),
                  SUM(CASE WHEN type IN ('order.created','order.replaced') THEN 1 ELSE 0 END)
           FROM events GROUP BY thread_id;
-        INSERT INTO origin_seq_max(thread_id,origin_host,max_seq)
-          SELECT thread_id, origin_host, MAX(origin_seq)
+        INSERT INTO origin_seq_max(thread_id,origin_host,max_seq,applied)
+          SELECT thread_id, origin_host, MAX(origin_seq), CASE WHEN COUNT(*) = MAX(origin_seq) THEN MAX(origin_seq) ELSE 0 END
           FROM events WHERE origin_host IS NOT NULL AND origin_seq IS NOT NULL
           GROUP BY thread_id, origin_host;
       `);
@@ -1118,6 +1181,7 @@ export class Store {
     const reuseSeq = env.originSeq;
     let duplicate = false;
     let appendedSeq: number | undefined;
+    let storedJson: string | undefined;
     this.transaction(() => {
       for (const assignment of assignments) {
         const row = this.db.prepare("SELECT order_id, thread_id, body_hash, ambiguous FROM order_assignments WHERE assignment_id = ?")
@@ -1142,7 +1206,7 @@ export class Store {
         const originSeq = reuseSeq ?? this.nextOriginSeq(threadId, origin);
         env.originHost = origin;
         env.originSeq = originSeq;
-        const storedJson = JSON.stringify(env);
+        storedJson = JSON.stringify(env);
         this.db.prepare(`INSERT INTO events(event_id, thread_id, order_id, seq, at, host, event_host_id, json, origin_host, origin_seq, ${EVENT_COLUMN_NAMES.join(", ")}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${EVENT_COLUMN_NAMES.map(() => "?").join(", ")})`)
           .run(env.eventId, threadId, env.orderId, seq, env.at, env.host, env.eventHostId ?? null, storedJson, origin, originSeq, ...eventColumnValues(eventColumns(env)));
         for (const assignment of assignments) {
@@ -1163,6 +1227,7 @@ export class Store {
       }
     });
     if (!duplicate) this.queueMirrorKick();
+    if (storedJson !== undefined && !duplicate) rememberEncoding(env, storedJson);
     return appendedSeq;
   }
 
@@ -1536,8 +1601,16 @@ export class Store {
     // `+seq` (Round 96): ordering by the bare column let the planner walk the whole Thread on the
     // (thread_id, seq) index for its order; the partial final-answer index seeks the Order's finals
     // (one or two rows) and sorts them.
-    const final = this.db.prepare("SELECT at FROM events WHERE thread_id = ? AND order_id = ? AND final_answer = 1 ORDER BY +seq DESC LIMIT 1").get(threadId, orderId) as { at: number } | undefined;
-    return { reported, finalReplyAt: final?.at };
+    const final = this.db.prepare("SELECT at, seq FROM events WHERE thread_id = ? AND order_id = ? AND final_answer = 1 ORDER BY +seq DESC LIMIT 1").get(threadId, orderId) as { at: number; seq: number } | undefined;
+    // Round 97: the children's closes this Order recorded, by event order (`taskReported`).
+    const closes = this.db.prepare("SELECT child_thread_id AS child, seq FROM events WHERE thread_id = ? AND order_id = ? AND type = 'subthread.closed' ORDER BY +seq").all(threadId, orderId) as { child: string | null; seq: number }[];
+    const ids = (rows: typeof closes) => [...new Set(rows.flatMap((r) => (r.child ? [r.child] : [])))];
+    return {
+      reported,
+      finalReplyAt: final?.at,
+      closedChildren: closes.length ? ids(closes) : undefined,
+      finalReplyChildren: final && closes.length ? ids(closes.filter((r) => r.seq < final.seq)) : undefined,
+    };
   }
 
   /**
@@ -1776,6 +1849,9 @@ export class Store {
     // a recreated Thread look ahead); wipe both here so a recreated Thread starts clean.
     const delEventTotals = this.db.prepare("DELETE FROM events_totals WHERE thread_id = ?");
     const delOriginSeqMax = this.db.prepare("DELETE FROM origin_seq_max WHERE thread_id = ?");
+    // Round 97 (#319 v13 review #16): participants were never deleted, so a pruned Thread kept its
+    // agent rows (and the agent index) forever.
+    const delParticipants = this.db.prepare("DELETE FROM thread_participants WHERE thread_id = ?");
     // One transaction for the row deletes (#34). Round 90 (#319 v7 B4): the files are removed only
     // AFTER the COMMIT. Deleting them inside the transaction meant a failed COMMIT (a constraint or
     // a crash) left rows pointing at a file that was already gone; a retried Thread then looked
@@ -1794,6 +1870,7 @@ export class Store {
         // prune run 1,000 full-channel scans.
         this.threads.bumpChannelStats(m, { channel, status: m.status }, -1, true);
         del.run(m.threadId);
+        delParticipants.run(m.threadId);
         delOwnerDeliveryData.run(m.threadId);
         delIndex.run(m.threadId);
         delIndexed.run(m.threadId);

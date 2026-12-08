@@ -37,7 +37,18 @@ function truth(store: Store) {
   const db = (store as unknown as { db: { prepare: (sql: string) => { get: () => unknown; all: () => unknown[] } } }).db;
   const agg = db.prepare("SELECT COUNT(*) AS events, COALESCE(SUM(LENGTH(json)),0) AS bytes, COUNT(DISTINCT thread_id) AS threads FROM events").get() as { events: number; bytes: number; threads: number };
   const quarantined = (db.prepare("SELECT COUNT(*) AS n FROM (SELECT thread_id FROM events GROUP BY thread_id HAVING SUM(CASE WHEN type IN ('order.created','order.replaced') THEN 1 ELSE 0 END) = 0)").get() as { n: number }).n;
-  const lag = (db.prepare("SELECT e.thread_id AS threadId, e.origin_host AS originHost, MAX(e.origin_seq)-COALESCE(c.seq,0) AS behind FROM events e LEFT JOIN replication_cursor c ON c.thread_id=e.thread_id AND c.origin_host=e.origin_host WHERE e.origin_host IS NOT NULL AND e.origin_seq IS NOT NULL GROUP BY e.thread_id,e.origin_host HAVING behind > 0").all() as Array<{ threadId: string; originHost: string; behind: number }>);
+  // Round 97 (v13 D1): behind = the highest position held minus the gap-free prefix held (or the pull
+  // cursor, if further). Positions are unique per origin, so the prefix is where `origin_seq` still
+  // equals its rank. The old oracle (`MAX - cursor`) called a Host holding every row "behind".
+  const lag = (db.prepare(`
+    SELECT p.thread_id AS threadId, p.origin_host AS originHost, p.mx - MAX(p.prefix, COALESCE(c.seq, 0)) AS behind
+    FROM (
+      SELECT thread_id, origin_host, MAX(origin_seq) AS mx, MAX(CASE WHEN origin_seq = rn THEN origin_seq ELSE 0 END) AS prefix
+      FROM (SELECT thread_id, origin_host, origin_seq, ROW_NUMBER() OVER (PARTITION BY thread_id, origin_host ORDER BY origin_seq) AS rn
+            FROM events WHERE origin_host IS NOT NULL AND origin_seq IS NOT NULL)
+      GROUP BY thread_id, origin_host
+    ) p LEFT JOIN replication_cursor c ON c.thread_id = p.thread_id AND c.origin_host = p.origin_host
+    WHERE p.mx - MAX(p.prefix, COALESCE(c.seq, 0)) > 0`).all() as Array<{ threadId: string; originHost: string; behind: number }>);
   return { agg, quarantined, lag };
 }
 

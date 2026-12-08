@@ -72,7 +72,8 @@ describe("bounded SSE handlers", () => {
     const daemon = new FakeDaemon();
     daemon.replay = Array.from({ length: 200 }, (_, i) => envelope(i, "x".repeat(1000)));
     await stream(daemon as unknown as Daemon, "t1", undefined, new FakeRequest("/api/threads/t1/stream") as unknown as IncomingMessage, res as unknown as ServerResponse);
-    expect(res.chunks.filter((chunk) => chunk.startsWith("data: "))).toHaveLength(200);
+    // Round 97: journaled events carry their `id:` (the resume cursor) before `data:`.
+    expect(res.chunks.filter((chunk) => /^(id: [^\n]*\n)?data: /.test(chunk))).toHaveLength(200);
     expect(res.chunks.join("")).not.toContain("slow_consumer");
   });
 

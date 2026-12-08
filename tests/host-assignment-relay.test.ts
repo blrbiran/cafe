@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { Methods, type OrderAssignment, type ThreadEnvelope } from "@cafe/protocol";
 import { Peer, RpcError } from "@cafe/protocol/peer";
 import { Store } from "../packages/daemon/src/store.ts";
-import { barista, customer, identity, startDaemon, useCleanup, tempDir } from "./helpers.ts";
+import { barista, customer, identity, startDaemon, useCleanup, tempDir, waitFor } from "./helpers.ts";
 
 const cleanup = useCleanup();
 
@@ -232,7 +232,9 @@ describe("canonical Order assignments", () => {
     const { file, env, suffix } = attempt;
     if (env.event.type !== "order.assigned") throw new Error("expected the attempted assignment");
     const id = env.event.assignment.assignmentId;
-    expect(app.store.ownerDelivery.get("assignment", id, env.threadId)).toMatchObject({ body: "write the parser" });
+    // Round 97 (#319 v13 §3.7): a payload equal to the Order is not stored; dispatch rebuilds it from
+    // the Order and checks the body hash.
+    expect(app.store.ownerDelivery.get("assignment", id, env.threadId)).toBeUndefined();
     // Round 95: the file is a one-way mirror and is never read back, so whatever the fault left in it
     // does not matter to the authority; only what committed does.
     expect(arm).not.toHaveBeenCalled();
@@ -291,7 +293,8 @@ describe("canonical Order assignments", () => {
     if (mode === "unchanged") expect(loadFullMeta.mock.calls).toHaveLength(0);
     const assigned = app.thread(ref.threadId)!.events.filter(({ event }) => event.type === "order.assigned");
     expect(assigned).toHaveLength(mode === "unchanged" ? 1 : 0);
-    expect(writePrivate).toHaveBeenCalledTimes(mode === "unchanged" ? 1 : 0);
+    // Round 97: the unchanged Order is the payload; nothing private to store.
+    expect(writePrivate).toHaveBeenCalledTimes(0);
     expect(arm).toHaveBeenCalledTimes(mode === "unchanged" ? 1 : 0);
     expect(deliver).toHaveBeenCalledTimes(mode === "unchanged" ? 1 : 0);
   });
@@ -359,3 +362,46 @@ function envelope(event: ThreadEnvelope["event"], eventId = "assigned-1"): Threa
     event,
   };
 }
+
+// Round 97 (#319 v13 §3.7, review #17): an assignment whose payload equals the Order stores nothing
+// private; a redispatch (recovery, a retry) rebuilds it from the Order and the body hash admits it.
+describe("redispatch rebuilds an unstored owner payload", () => {
+  it("delivers the same Order again, checked by its body hash", async () => {
+    const d = await startDaemon("redispatch", { mode: "root" });
+    try {
+      const worker = await barista(d.addr, identity("worker"), async () => { /* never answers */ });
+      const c = await customer(d.addr);
+      try {
+        const res = await c.ask({ body: "rebuild me", to: "worker" });
+        const internal = d.daemon as unknown as {
+          tracking: Map<string, { assignments: Map<string, { assignment: { assignmentId: string } }> }>;
+          dispatch(t: unknown, agentId: string): void;
+          deliver(order: { body: string }, agentId: string, proof: unknown): void;
+          orderInput(t: unknown, input: { kind: string; command?: string }): void;
+        };
+        await waitFor(() => internal.tracking.get(res.orderId)?.assignments.has(worker.rec.agentId) === true);
+        const t = internal.tracking.get(res.orderId)!;
+        const id = t.assignments.get(worker.rec.agentId)!.assignment.assignmentId;
+        expect(d.daemon.store.ownerDelivery.get("assignment", id, res.threadId)).toBeUndefined();
+        const delivered: string[] = [];
+        const failed: string[] = [];
+        const deliver = vi.spyOn(internal, "deliver").mockImplementation((order) => { delivered.push(order.body); });
+        const input = vi.spyOn(internal, "orderInput");
+        try {
+          internal.dispatch(t, worker.rec.agentId);
+          for (const [, arg] of input.mock.calls) if ((arg as { command?: string }).command === "fail-target") failed.push("fail");
+        } finally {
+          deliver.mockRestore();
+          input.mockRestore();
+        }
+        expect(failed).toEqual([]);
+        expect(delivered).toEqual(["rebuild me"]);
+      } finally {
+        c.close();
+        worker.client.close();
+      }
+    } finally {
+      await d.stop();
+    }
+  });
+});

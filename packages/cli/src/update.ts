@@ -205,7 +205,7 @@ export async function applyUpdate(opts: ApplyOptions): Promise<ApplyResult> {
         throw new Error(
           `protocol_mismatch: the release speaks protocol ${stagedProtocol}, this cafe speaks ${PROTOCOL_VERSION}, so \`cafe update\` will not install it. ` +
             `Upgrade every Host instead: run npm i -g @blrbiran/cafe@${to} on each Host (the Root first), then cafe daemon restart on each; ` +
-            "Hosts on different protocols cannot talk to each other until all are upgraded (see \"Upgrading to protocol 2\" in the README).",
+            "Hosts on different protocols cannot talk to each other until all are upgraded (see \"Upgrading to protocol 3\" in the README).",
         );
       }
       const releaseDir = join(releasesDir(home), to);

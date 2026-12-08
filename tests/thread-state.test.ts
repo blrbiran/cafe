@@ -27,8 +27,11 @@ it("updates the shared Thread projection in place, keeping lease activity and tu
     });
     update(env(4, { type: "order.heartbeat", agentId: "worker" }));
     probe.mockRestore();
-    expect(beforeEviction).toEqual([4]);
-    expect(first).toMatchObject({ contentActivityAt: 3, lastActivityAt: 4, status: "working", targetStates: [{ agentId: "worker", state: "acked" }] });
+    // Round 97 (#319 v13 §3.2): a heartbeat is a lease, not state — the row keeps the last content
+    // activity (no fold, no cache pass, nothing to flush); only the outbound view shows the live time.
+    expect(beforeEviction).toEqual([]);
+    expect(first).toMatchObject({ contentActivityAt: 3, lastActivityAt: 3, status: "working", targetStates: [{ agentId: "worker", state: "acked" }] });
+    expect(daemon.threadView(first, "list").lastActivityAt).toBe(4);
 
     update(env(5, { type: "order.replied", agentId: "worker", text: "answer", final: true }));
     update(env(6, { type: "order.closed", status: "done" }));

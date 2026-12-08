@@ -35,7 +35,7 @@ export function projectOrderResult(args: OrderResultProjectionArgs) {
   );
   // The last final in append order, not the greatest timestamp; `at` 0 is a real value.
   const finalReplyAt = replies.at(-1)?.at ?? meta.finalReplyAt;
-  const taskStatus = projectTaskStatus({ ...meta, finalReplyAt }, args.children(), false);
+  const taskStatus = projectTaskStatus({ ...meta, finalReplyAt, ...childClosesByOrder(events, meta) }, args.children(), false);
   // r55 (#291): who asked and what, from the same read (the HTTP view prints it; agent RPCs ignore it).
   const created = events.find(({ event }) => (event.type === "order.created" || event.type === "order.replaced") &&
     event.order.threadId === threadId && event.order.orderId === orderId)?.event;
@@ -47,4 +47,19 @@ export function projectOrderResult(args: OrderResultProjectionArgs) {
       event.type === "order.declined" ? [{ agentId: event.agentId, ...args.declineAddress(event.agentId, authorized), reason: event.reason, ...(event.unavailable ? { unavailable: true as const, ...(typeof event.started === "boolean" ? { started: event.started } : {}) } : {}) }] : [])
     : [];
   return { result, declines };
+}
+
+/**
+ * Round 97: the children whose `subthread.closed` this Order's window recorded, and those recorded
+ * before its last final reply, by event order (see `taskReported`). A window without a final keeps
+ * the metadata's own markers.
+ */
+function childClosesByOrder(events: ThreadEnvelope[], meta: ThreadMeta): Pick<ThreadMeta, "closedChildren" | "finalReplyChildren"> {
+  const closed: string[] = [];
+  let beforeFinal: string[] | undefined;
+  for (const { event } of events) {
+    if (event.type === "subthread.closed") { if (!closed.includes(event.childThreadId)) closed.push(event.childThreadId); }
+    else if (orderReplyView(event)?.final) beforeFinal = [...closed];
+  }
+  return beforeFinal ? { closedChildren: closed, finalReplyChildren: beforeFinal } : { closedChildren: meta.closedChildren, finalReplyChildren: meta.finalReplyChildren };
 }

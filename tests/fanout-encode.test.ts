@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
 import { Peer } from "@cafe/protocol/peer";
 import { startDaemon } from "./helpers.ts";
+import { publishedJson } from "../packages/daemon/src/wire.ts";
 
 /**
  * Round 92 (#319 v9): one published event used to be `JSON.stringify`-ed once per receiver — every
@@ -62,8 +63,31 @@ describe("fan-out encodes a published event once (#319 v9)", () => {
   });
 });
 
-describe("registry deltas are encoded once per publication class (#319 v9 S4a)", () => {
-  it("filters and encodes a delta once per class, and each child gets what it may see", async () => {
+describe("a recorded event is encoded once, storage and publication together (#319 v13 §3.3)", () => {
+  it("publishes the string the Store stored, without encoding the envelope again", async () => {
+    const d = await startDaemon("encode-once", { mode: "root" });
+    cleanup.push(d.stop);
+    const store = d.daemon.store;
+    const file = store.threadFile("T-ONCE", 1);
+    const env = { eventId: "E-ONCE", threadId: "T-ONCE", orderId: "O-ONCE", host: "encode-once", at: 1, event: { type: "order.created", order: { orderId: "O-ONCE", threadId: "T-ONCE", kind: "order", from: { id: "cli:1", address: "cli@encode-once", host: "encode-once" }, body: "q", createdAt: 1, chain: [], depth: 0, history: [], turn: 1 } } } as unknown as ThreadEnvelope;
+    const stringify = vi.spyOn(JSON, "stringify");
+    store.appendEvent(file, env);
+    const wire = publishedJson(env);
+    const encodings = stringify.mock.calls.filter(([value]) => value === env).length;
+    stringify.mockRestore();
+    expect(encodings).toBe(1);
+    // The stamped envelope (origin pair included) is what every receiver gets, byte for byte.
+    expect(wire).toBe(JSON.stringify(env));
+    expect(JSON.parse(wire)).toMatchObject({ originHost: "encode-once", originSeq: 1 });
+    // A duplicate append (the retry path) leaves the cache alone.
+    const again = { ...env };
+    store.appendEvent(file, again);
+    expect(publishedJson(again)).toBe(wire);
+  });
+});
+
+describe("a registry delta is encoded once for every child (#319 v9 S4a, Round 97 protocol 3)", () => {
+  it("sends every child the whole delta from one encoding", async () => {
     const d = await startDaemon("fanout-reg", { mode: "root" });
     cleanup.push(d.stop);
     const daemon = d.daemon as unknown as { children: Map<string, Peer>; broadcastDelta(delta: unknown): void };
@@ -72,7 +96,6 @@ describe("registry deltas are encoded once per publication class (#319 v9 S4a)",
     for (let i = 0; i < K; i++) {
       const id = `child-${i}`;
       const peer = new Peer({ send: (f: string) => void frames.get(id)!.push(f), close: () => {} });
-      peer.meta.features = i % 2 ? ["channels", "digests"] : [];
       frames.set(id, []);
       daemon.children.set(id, peer);
       cleanup.push(() => void daemon.children.delete(id));
@@ -81,13 +104,12 @@ describe("registry deltas are encoded once per publication class (#319 v9 S4a)",
     const delta = { version: 2, upsert: [rec("plain", {}), rec("obs", { observer: true }), rec("chan", { channels: ["ops"] })], remove: [] };
     const stringify = vi.spyOn(JSON, "stringify");
     daemon.broadcastDelta(delta);
-    const deltaEncodings = stringify.mock.calls.filter(([v]) => v && typeof v === "object" && "upsert" in (v as object)).length;
+    const deltaEncodings = stringify.mock.calls.filter(([v]) => v === delta).length;
     stringify.mockRestore();
-    expect(deltaEncodings).toBe(2);
-    for (const [id, got] of frames) {
-      const full = Number(id.split("-")[1]) % 2 === 1;
+    expect(deltaEncodings).toBe(1);
+    for (const got of frames.values()) {
       const ids = (JSON.parse(got[0]!) as { params: { upsert: { agentId: string }[] } }).params.upsert.map((r) => r.agentId);
-      expect(ids).toEqual(full ? ["plain", "obs", "chan"] : ["plain"]);
+      expect(ids).toEqual(["plain", "obs", "chan"]);
     }
   });
 });
