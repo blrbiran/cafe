@@ -2062,22 +2062,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /** A page of one channel's Threads for an observer (v4-11), newest activity first. */
-  channelThreads(channel: string, opts: { after?: number; before?: number; cursor?: { at: number; threadId: string }; limit?: number; full?: boolean } = {}) {
+  channelThreads(channel: string, opts: { after?: number; before?: number; cursor?: { at: number; threadId: string }; limit?: number } = {}) {
     const limit = Number.isInteger(opts.limit) && opts.limit! > 0 ? Math.min(opts.limit!, 200) : 50;
     const all = this.store.listThreadsInByActivity(channel, { ...opts, limit: limit + 1 });
     const last = all.length > limit ? all[limit - 1] : undefined;
     return {
       // #123: an observer's digest carries a 200-char preview; `--full` is one call that returns the
       // latest reply's whole body, so "what did the front door say" does not need a `cafe thread` per id.
-      threads: all.slice(0, limit).map((m) => {
-        const summary = this.summaryMeta(m);
-        if (!opts.full) return summary;
-        const latest = this.fullLatestReply(m);
-        if (!latest?.eventId) return summary;
-        const { repliesTruncated: _clipped, repliesOmitted: _omitted, ...rest } = summary;
-        // #292: with --full the conclusion is not clipped to a list preview either.
-        return { ...rest, replies: [latest.reply], repliesFull: true, ...(currentFinalReport(m) ? { finalReport: m.finalReport } : {}) };
-      }),
+      // Stored rows; the caller projects them once with `projectTaskMetas(rows, full ? "full" : "list")`.
+      threads: all.slice(0, limit),
       hasMore: !!last,
       ...(last ? { nextCursor: `${last.lastActivityAt ?? last.createdAt}:${last.threadId}` } : {}),
       exists: all.length > 0 || this.store.listThreadsIn(channel, 1).length > 0 || this.teams().some((t) => t.channel === channel),
@@ -6496,7 +6489,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // would flicker back to "in progress" until the next snapshot. #319: derive once per publication
     // — the derivation reads the journal, and every connected tab used to pay that read again.
     // With zero tabs the loop was free; keep it free (no derivation, no mirror-mark cleanup).
-    const uiMeta = this.uis.size && meta ? this.withClarificationState(meta) : undefined;
+    const uiMeta = this.uis.size && meta ? this.threadView(meta, "live") : undefined;
     for (const ui of this.uis) ui.notify(Methods.threadEvent, { env, ...(uiMeta ? { meta: uiMeta } : {}) });
     if (this.isRoot) this.fanOutToChildren(env, opts.from, parent?.from.host);
     else if (this.rootOnline && opts.from !== this.uplink && (!this.uplink!.hostIdentity || env.eventHostId === this.hostId)) this.uplink!.notify(Methods.threadEvent, env);
@@ -8101,7 +8094,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private localChildren(threadId: string, limit: number, beforeId?: string): ThreadMeta[] {
-    return this.store.listThreadsByParent(threadId, limit, beforeId).map((meta) => this.summaryMeta(this.metas.get(meta.threadId) ?? meta));
+    return this.store.listThreadsByParent(threadId, limit, beforeId).map((meta) => this.threadView(this.metas.get(meta.threadId) ?? meta, "list"));
   }
 
   private localTaskChildren(threadId: string, orderId: string, limit = 10_001): ThreadMeta[] {
@@ -8109,9 +8102,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // durable lifecycle status; an in-memory meta may still hold an earlier snapshot of it.
     return this.store.listThreadsByParentOrder(threadId, orderId, limit).map((meta) => {
       const live = this.metas.get(meta.threadId);
-      return this.summaryMeta(live
+      return this.threadView(live
         ? { ...meta, lastActivityAt: Math.max(meta.lastActivityAt ?? 0, live.lastActivityAt ?? 0) }
-        : meta);
+        : meta, "list");
     });
   }
 
@@ -8199,14 +8192,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     });
   }
 
-  async projectTaskMeta(meta: ThreadMeta, includeRemote = true): Promise<ThreadMeta> {
-    const [projected] = await this.projectTaskMetas([meta]);
+  async projectTaskMeta(meta: ThreadMeta, includeRemote = true, clip: ThreadViewClip = "list"): Promise<ThreadMeta> {
+    const [projected] = await this.projectTaskMetas([meta], clip);
     if (!includeRemote) return projected;
     const display = await this.childView(meta.threadId, 200);
     return display.partial ? { ...projected, childrenPartial: true } : projected;
   }
 
-  async projectTaskMetas(metas: ThreadMeta[]): Promise<ThreadMeta[]> {
+  /** Stored rows → outbound views (`threadView` at `clip`) carrying the derived task status. */
+  async projectTaskMetas(metas: ThreadMeta[], clip: ThreadViewClip = "list"): Promise<ThreadMeta[]> {
     const parents = this.isRoot ? [] : metas.filter((meta) => meta.from.host === this.host);
     let remote = new Map<string, { taskStatus?: ThreadMeta["taskStatus"]; pendingChildren?: number; childrenPartial: boolean; reportedOrderId?: string }>();
     if (!this.isRoot && this.rootOnline && this.rootSupports("team-child-view") && parents.length) {
@@ -8234,6 +8228,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }));
     const childRows = this.store.childrenForParents(childParents, { cap: 10_000 });
     return metas.map((meta) => {
+      const view = this.threadView(meta, clip);
       const threadScoped = threadScopedOf(meta);
       // Only persisted child facts feed the reducers. Rendering a child here adds
       // reply clipping and clarification journal reads whose output is discarded.
@@ -8264,11 +8259,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         if (taskStatus === undefined || (projected.childrenPartial === true && localStatus)) taskStatus = localStatus ?? taskStatus;
         if ((meta.reportedOrderId === meta.orderId || projected.reportedOrderId === meta.orderId) && taskStatus !== "working" && taskStatus !== "unknown") taskStatus = "done";
         const pendingChildren = projected.childrenPartial === false && projected.pendingChildren !== undefined ? projected.pendingChildren : localPending ?? projected.pendingChildren;
-        return { ...this.summaryMeta(meta), ...projected, ...(taskStatus ? { taskStatus } : {}), ...(pendingChildren !== undefined ? { pendingChildren } : {}), ...(localDelegated !== undefined ? { delegatedChildren: localDelegated } : {}), ...(localDelegation ? { delegationTarget: localDelegation } : {}) };
+        return { ...view, ...projected, ...(taskStatus ? { taskStatus } : {}), ...(pendingChildren !== undefined ? { pendingChildren } : {}), ...(localDelegated !== undefined ? { delegatedChildren: localDelegated } : {}), ...(localDelegation ? { delegationTarget: localDelegation } : {}) };
       }
-      if (localStatus) return { ...this.summaryMeta(meta), taskStatus: localStatus, ...(localPending !== undefined ? { pendingChildren: localPending } : {}), ...(localDelegated !== undefined ? { delegatedChildren: localDelegated } : {}), ...(localDelegation ? { delegationTarget: localDelegation } : {}) };
-      if (localDelegated !== undefined) return { ...this.summaryMeta(meta), delegatedChildren: localDelegated, ...(localDelegation ? { delegationTarget: localDelegation } : {}) };
-      return this.summaryMeta(meta);
+      if (localStatus) return { ...view, taskStatus: localStatus, ...(localPending !== undefined ? { pendingChildren: localPending } : {}), ...(localDelegated !== undefined ? { delegatedChildren: localDelegated } : {}), ...(localDelegation ? { delegationTarget: localDelegation } : {}) };
+      if (localDelegated !== undefined) return { ...view, delegatedChildren: localDelegated, ...(localDelegation ? { delegationTarget: localDelegation } : {}) };
+      return view;
     });
   }
 
@@ -8381,8 +8376,32 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return this.mirrors.abandonCopies(host, yes, (id) => this.metas.get(id), (id) => this.metas.get(id) ?? this.store.getThread(id), (code, message) => new RpcError(code, message));
   }
 
-  summaryMeta(meta: ThreadMeta): ThreadMeta {
-    return clipThreadSummary(this.withClarificationState(meta));
+  /**
+   * Round 92 (#319 v9 B1): the one outbound `ThreadMeta` view. Every list, page, detail, snapshot and
+   * live push goes through here, so the derived state (#244 clarification, v4-20 mirror) and the
+   * clipping rules cannot drift per endpoint again (#123, #244, #292 all did). `clip` is required:
+   *
+   *   - `live`   — the WebSocket push: derived state, nothing clipped (an open conversation must not
+   *                be cut to a 160-char preview).
+   *   - `list`   — lists, search, snapshot, children: replies/declines clipped, the current turn's
+   *                report clipped to 600 chars, an earlier turn's report omitted (#292 r55).
+   *   - `detail` — one Thread: the list view plus the whole stored report (the row keeps 4,000 chars).
+   *   - `full`   — a `full=1` channel page (#123/#292): the latest reply's whole body from the journal
+   *                and the current turn's report unclipped.
+   *
+   * `list` is idempotent (`threadView(threadView(m, "list"), "list")` equals `threadView(m, "list")`),
+   * which is what lets a caller project a stored row exactly once.
+   */
+  threadView(meta: ThreadMeta, clip: ThreadViewClip): ThreadMeta {
+    const state = this.withClarificationState(meta);
+    if (clip === "live") return state;
+    const listed = clipThreadSummary(state);
+    if (clip === "list") return listed;
+    if (clip === "detail") return meta.finalReport ? { ...listed, finalReport: meta.finalReport } : listed;
+    const latest = this.fullLatestReply(meta);
+    if (!latest?.eventId) return listed;
+    const { repliesTruncated: _clipped, repliesOmitted: _omitted, finalReport: _preview, ...rest } = listed;
+    return { ...rest, replies: [latest.reply], repliesFull: true, ...(currentFinalReport(meta) ? { finalReport: meta.finalReport } : {}) };
   }
 
   snapshot(channel?: string) {
@@ -8400,10 +8419,21 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       features: [...this.features()],
       agents: this.registry.all(),
       daemons: this.daemons(),
-      threads: (channel ? this.store.listThreadsIn(channel, 200) : this.store.listThreads(200)).map((m) => this.summaryMeta(m)),
+      // The stored rows. `snapshotView()` projects them once; projecting here too was a second
+      // clarification/mirror derivation per row that the projection immediately redid (#319 v9 B1).
+      threads: channel ? this.store.listThreadsIn(channel, 200) : this.store.listThreads(200),
     };
     this.stats.snapshotMs = performance.now() - started;
     return result;
+  }
+
+  /** `GET /api/snapshot`: the header plus the 200 newest Threads as list views with task status. */
+  async snapshotView(channel?: string) {
+    const started = performance.now();
+    const snap = this.snapshot(channel);
+    const threads = await this.projectTaskMetas(snap.threads, "list");
+    this.stats.snapshotMs = performance.now() - started;
+    return { ...snap, threads };
   }
 
   private async catchUpReports(meta: ThreadMeta, orderId?: string): Promise<void> {

@@ -2177,9 +2177,11 @@ export class Store {
     // old 999-variable default; node:sqlite's limit is far higher (32,766), and a projection page is
     // bounded at 1,000 rows, so chunking only multiplied statements.
     if (!threadIds.length) return result;
-    const rows = this.db.prepare(`SELECT thread_id, meta FROM threads WHERE thread_id IN (${threadIds.map(() => "?").join(",")})`)
-      .all(...threadIds) as { thread_id: string; meta: string }[];
-    for (const row of rows) result.set(row.thread_id, threadMeta(row.meta).orderId);
+    // Round 92 (#319 v9): only the Order ID leaves SQLite. Decoding each whole row in JS to read one
+    // field cost ~0.08 ms a row — a quarter of a 200-row snapshot.
+    const rows = this.db.prepare(`SELECT thread_id, json_extract(meta, '$.orderId') AS order_id FROM threads WHERE thread_id IN (${threadIds.map(() => "?").join(",")})`)
+      .all(...threadIds) as { thread_id: string; order_id: string | null }[];
+    for (const row of rows) if (typeof row.order_id === "string") result.set(row.thread_id, row.order_id);
     return result;
   }
 

@@ -304,11 +304,12 @@ describe("channel pull returns the full latest answer (#123)", () => {
     await c.ask({ body: "write it", to: "writer", channel: "ops" });
     await waitFor(() => d.daemon.store.listThreadsIn("ops", 5).some((t) => t.replies.length > 0), 6000);
 
-    const preview = d.daemon.channelThreads("ops", { limit: 5 });
-    expect(preview.threads[0]?.replies[0]?.text).not.toContain("END-OF-ANSWER");
-    const full = d.daemon.channelThreads("ops", { limit: 5, full: true });
-    expect(full.threads[0]?.repliesFull).toBe(true);
-    expect(full.threads[0]?.replies[0]?.text).toBe(long);
+    const rows = d.daemon.channelThreads("ops", { limit: 5 }).threads;
+    const [preview] = await d.daemon.projectTaskMetas(rows, "list");
+    expect(preview?.replies[0]?.text).not.toContain("END-OF-ANSWER");
+    const [full] = await d.daemon.projectTaskMetas(rows, "full");
+    expect(full?.repliesFull).toBe(true);
+    expect(full?.replies[0]?.text).toBe(long);
   });
 
   // #123: `cafe channel threads --full` goes over HTTP, where the task projection re-ran the list

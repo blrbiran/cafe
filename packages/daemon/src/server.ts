@@ -514,8 +514,7 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
   }
   if (m === "GET" && path === "/api/events") return eventStream(daemon, url, req, res, recentEvents.get(daemon) ?? []);
   if (m === "GET" && path === "/api/snapshot") {
-    const snap = daemon.snapshot(url.searchParams.get("channel") ?? undefined);
-    snap.threads = await daemon.projectTaskMetas(snap.threads);
+    const snap = await daemon.snapshotView(url.searchParams.get("channel") ?? undefined);
     return send(res, 200, { ...snap, ...(webEntry ? { webEntry } : {}), ...(webStale() ? { webStale: true } : {}) });
   }
   if (m === "POST" && path === "/api/tls/renew") {
@@ -863,17 +862,9 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
       ...(Number.isFinite(afterRaw) && afterRaw > 0 ? { after: afterRaw } : {}),
       ...(Number.isFinite(beforeRaw) && beforeRaw > 0 ? { before: beforeRaw } : {}),
       limit: parseLimit(url.searchParams.get("limit"), 50),
-      ...(url.searchParams.get("full") === "1" ? { full: true } : {}),
     });
-    const projected = await daemon.projectTaskMetas(page.threads);
-    // #123: the projection adds task status but rebuilds the list summary (160-char replies); a
-    // `full=1` page keeps the whole latest answer channelThreads() read from the journal.
-    page.threads = projected.map((meta, i) => {
-      const source = page.threads[i]!;
-      if (!source.repliesFull) return meta;
-      const { repliesTruncated: _clipped, repliesOmitted: _omitted, ...rest } = meta;
-      return { ...rest, replies: source.replies, repliesFull: true };
-    });
+    // #123/#292: `full=1` carries the latest reply's whole body and the unclipped report (`threadView`).
+    page.threads = await daemon.projectTaskMetas(page.threads, url.searchParams.get("full") === "1" ? "full" : "list");
     return send(res, 200, page);
   }
   if (m === "GET" && (match = /^\/api\/threads\/([^/]+)$/.exec(path))) {
@@ -884,7 +875,7 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
     const t = await daemon.linkedThreadDetail(match[1]!, { ...(limit !== undefined ? { limit } : {}), ...(before ? { before } : {}), heartbeats });
     if (!t) return send(res, 404, { error: "not_found" });
     // #292: the detail view keeps the whole stored result report; lists get the clipped preview.
-    return send(res, 200, { ...t, meta: { ...await daemon.projectTaskMeta(t.meta), ...(t.meta.finalReport ? { finalReport: t.meta.finalReport } : {}) } });
+    return send(res, 200, { ...t, meta: await daemon.projectTaskMeta(t.meta, true, "detail") });
   }
   // v4-20: set aside this Host's copy of another Host's open Order. Local only, like DELETE: the
   // shared network token is held by every joined Host and is not a person on this machine.
