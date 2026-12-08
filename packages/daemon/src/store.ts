@@ -1522,11 +1522,6 @@ export class Store {
     return { quarantined: false };
   }
 
-  /** Import one Thread's journal now (the operator warm-up path; ordinary reads do it lazily). */
-  importThread(threadId: string, file: string): void {
-    this.ensureImported(file, threadId);
-  }
-
   /** The last `limit` events, newest page first-complete, oldest first. */
   readEventsTail(file: string, limit: number): ThreadEnvelope[] {
     return this.readEventsPage(file, limit).events;
