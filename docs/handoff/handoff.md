@@ -278,9 +278,13 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
   - **冗余索引删除：** `threads_created`、`threads_channel_created` 分别是 `threads_created_id`、`threads_channel_created_id` 同序的严格前缀，删除后每次 `putThread` 少写两个索引；查询计划核对：列表/频道/状态/时间范围查询都直接走长索引，无临时排序。
   - **杠杆 b 只出设计：分组提交**（[spec](../superpowers/specs/2026-12-08-group-commit-design.md)，独立评审 3 CRITICAL / 3 IMPORTANT 已写入 spec §6：排空时的再入、跟踪输入与发布要拆开、出站闸门放在 `socket.send`/SSE/`send`；先做按宏任务的边界）：一个事件循环轮次内的多个事件共用一次 COMMIT，所有出站帧/HTTP/SSE 在 COMMIT 后放行，COMMIT 失败即退出由 launchd 重启（fail-stop）。
   - **门禁（第二批后）：** 全量 325 文件 / 1,938 通过 / 2 跳过；typecheck（含 scripts）；`routing:eval` 67/67；`authority-drill` 11/11；`test:release` 19/19。
-- **需要你判断：** 见聊天（分组提交的 fail-stop 是否接受）。
+- **第三批（同一 session，用户拍板：接受 fail-stop，先做按回调的小粒度分组）：分组提交已实现但未合并。**
+  - **在本地分支 `round-93c`（commit 写明 WIP，未推送）。** 做法比 spec 更保守：发布与跟踪逻辑仍同步执行（内存顺序与现在相同，评审 C1/C2 不再成立），只有出站字节等待——每个 daemon 一道闸门挡住 Peer 帧（`Peer.send` 是唯一出口）、HTTP 响应体与 SSE（`handleRequest` 里包住 `res.write/end`）；同一回调内的事件共用一次 COMMIT（`queueMicrotask`）；COMMIT 失败走 `RunOptions.onFatal`（默认退出码 70，由 launchd 重启）；删除 Thread 的文件移到提交后；导出积压改为按 Thread 重算（同组多次追加共用一次导出时增量记账会漂移）。
+  - **实测：** 顺序往返 7 事件 → 4 次提交（本轮开始时 27 次）；12 个并发 Order 84 事件 → 4 次提交。门禁：每一帧发出时用第二个只读连接确认帧里的事件已提交；强制 COMMIT 失败时 fail-stop 且没有任何帧外泄；两项都做了变异验证（关掉闸门即失败）。全量 326 文件 / 1,940 通过。
+  - **为什么没合并（如实）：** 4 路并行负载下，`replication-cursor`「Root→child」5/6 失败（pc2 晚收到 `order.closed`，Root 已 done 而 pc2 仍 working；放宽等待到 15 s 则 6/6 通过，即变慢不是卡死）；同负载下 main 0/6。单独跑 8/8 通过。还见到 `team-sessions` 2 次 `failed` ≠ `done`（main 同负载 1 次，变体不同）。**根因未找到。** 已排除：“帧等到回调结束才放行”——测试里收发同进程，接收方本来就要等回调结束。下一步：在 pc2 的入站与 Root 的出站各打时间戳，定位延迟发生在哪一跳；复现方法：`for i in 1..6; npx vitest run tests/replication-cursor.test.ts tests/direct-links.test.ts &`。
+  - **外部写入者的边界（记录）：** 分组之后本进程只导出已提交的行；若外部写入者在 daemon 已重试之后补上一整行被回滚事件，导入会把它当作第二条分配（导入行为未变，只是该夹具的时序变了；`host-assignment-relay` 的 `no-newline` 分支并入 `complete`）。
 - **门禁：** 全量 324 文件 / 1,934 通过 / 2 跳过；typecheck（含 scripts）；`routing:eval` 67/67；`authority-drill` 11/11；`test:release` 19/19。
-- **下一轮入口：** ① 分组提交（spec 已评审，实现前等你对 fail-stop 的决定）；② `events`/`threads` 索引审计（13+13 个索引，每个都要有对应查询计划才保留，可直接降每事件页数）；③ teams G3（supervisor 接管）；④ 命名（ADR-0007 已定 `displayName/aliases` 归属，剩代码收口）；⑤ Supervisor 类；⑥ `order.replaced` 也并入单事务。
+- **下一轮入口：** ① 分组提交：在 `round-93c` 上查清并行负载下的变慢根因，再按 spec 合并（fail-stop 已拍板）；② `events`/`threads` 索引审计（13+13 个索引，每个都要有对应查询计划才保留，可直接降每事件页数）；③ teams G3（supervisor 接管）；④ 命名（ADR-0007 已定 `displayName/aliases` 归属，剩代码收口）；⑤ Supervisor 类；⑥ `order.replaced` 也并入单事务。
 
 ### Round 92 — #319 v9（启动/读/扇出热点 + 统一出站视图 + store 十个领域 + 路由表 + daemon.ts 四个服务 + cli/supervisor 拆分 + 债务门禁，含两次独立评审）
 
