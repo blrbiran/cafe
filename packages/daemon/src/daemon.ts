@@ -4654,21 +4654,53 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return this.linkTable.track(host, attempt);
   }
 
-  /** Handlers shared by both ends of a direct link. */
-  private bindLink(peer: Peer): void {
+  /**
+   * The compatibility `order/relay` method of a Host link (v10 C2: the Root side, the uplink and a
+   * direct link each had a copy). The proof and the strict-mode refusal are common; `accept` is the
+   * role's own identity check (the Root checks the sending child owns the Order, a child that the
+   * assignment targets it, a direct link both) and `deliver` its target.
+   */
+  private bindOrderRelay(
+    peer: Peer,
+    accept: (proof: OrderAssignmentDelivery, order: Order) => void,
+    deliver: (order: Order, agentId: string, proof: OrderAssignmentDelivery) => void,
+  ): void {
     peer.on(Methods.assignmentStatus, (p) => this.answerAssignmentStatus(peer, p));
     this.bindAssignmentHostMethods(peer);
     peer.on(Methods.orderRelay, async (x: { order: Order; agentId: string; assignment?: unknown }) => {
       const proof = verifyRelayProof(x.order, x.agentId, x.assignment);
       if (proof.assignment.relayMode === "strict") throw new RpcError("strict_relay_required", "strict assignments cannot use the compatibility relay method");
+      accept(proof, x.order);
+      await this.recordRelayProof(proof, peer);
+      deliver(x.order, x.agentId, proof);
+    });
+  }
+
+  /**
+   * Round 89 (#319 v6 P2.2): one page of a Thread's events from one origin past a position the other
+   * side applied — the Root answers a child, a child answers the Root. Only a Thread this Host knows
+   * is read: the asker names it by id, and the check keeps a stray id from reading other history.
+   */
+  private eventsSincePage(x: { threadId?: unknown; originHost?: unknown; seq?: unknown; limit?: unknown }) {
+    if (typeof x?.threadId !== "string" || typeof x?.originHost !== "string") throw new RpcError("bad_request", "threadId and originHost are required");
+    const seq = Math.max(0, Number(x.seq) || 0);
+    const limit = Math.min(Replication.PAGE, Math.max(1, Number(x.limit) || Replication.PAGE));
+    if (!this.metaOf(x.threadId)) throw new RpcError("not_found", `unknown thread ${x.threadId}`);
+    const events = this.store.replication.eventsSince(x.threadId, x.originHost, seq, limit + 1);
+    return { events: events.slice(0, limit), done: events.length <= limit, origins: this.store.replication.originsOf(x.threadId) };
+  }
+
+  /** Handlers shared by both ends of a direct link. */
+  private bindLink(peer: Peer): void {
+    this.bindOrderRelay(peer, (proof, order) => {
       if (proof.assignment.targetHostId !== this.assignmentTargetHostId(this.host) ||
-          (peer.hostIdentity && (proof.ownerHostId !== peer.hostIdentity.hostId || x.order.from.host !== peer.meta.host))) {
+          (peer.hostIdentity && (proof.ownerHostId !== peer.hostIdentity.hostId || order.from.host !== peer.meta.host))) {
         throw new RpcError("bad_assignment", "direct relay does not match the sending and receiving Hosts");
       }
-      await this.recordRelayProof(proof, peer);
-      this.linkTable.join(x.order.threadId, peer);
-      this.markBackfill(x.order.threadId, true);
-      this.deliverLocal(x.order, x.agentId, proof);
+    }, (order, agentId, proof) => {
+      this.linkTable.join(order.threadId, peer);
+      this.markBackfill(order.threadId, true);
+      this.deliverLocal(order, agentId, proof);
     });
     peer.on(Methods.threadEvent, (env: ThreadEnvelope) => {
       this.linkTable.touch(peer);
@@ -6462,18 +6494,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // Round 89 (#319 v6 P2.2): one page of a Thread's events from one origin, past a position the
     // child says it applied. This is what replaces the time-window backfill: the child names the
     // position, so there is no clock skew to guess at.
-    peer.on(Methods.threadEventsSince, (x: { threadId?: unknown; originHost?: unknown; seq?: unknown; limit?: unknown }) => {
-      if (typeof x?.threadId !== "string" || typeof x?.originHost !== "string") throw new RpcError("bad_request", "threadId and originHost are required");
-      const seq = Math.max(0, Number(x.seq) || 0);
-      const limit = Math.min(Replication.PAGE, Math.max(1, Number(x.limit) || Replication.PAGE));
-      const meta = this.metaOf(x.threadId);
-      if (!meta) throw new RpcError("not_found", `unknown thread ${x.threadId}`);
-      // The child only receives Threads it can already see (it asked by id); the check keeps a
-      // stray id from reading another Host's history.
-      const events = this.store.replication.eventsSince(x.threadId, x.originHost, seq, limit + 1);
-      const done = events.length <= limit;
-      return { events: events.slice(0, limit), done, origins: this.store.replication.originsOf(x.threadId) };
-    });
+    peer.on(Methods.threadEventsSince, (x) => this.eventsSincePage(x));
     // Round 89: the Root→child half of position replication. The child names what it holds; the
     // Root answers with the Threads where it is ahead, which is the only way a child learns that a
     // live push was lost (nothing local records the Root's higher position).
@@ -6528,17 +6549,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (x.records.length) this.broadcastDelta(this.registry.upsert(x.records.map((r) => ({ ...r, host }))));
       return {};
     });
-    peer.on(Methods.assignmentStatus, (p) => this.answerAssignmentStatus(peer, p));
-    this.bindAssignmentHostMethods(peer);
-    peer.on(Methods.orderRelay, async (x: { order: Order; agentId: string; assignment?: unknown }) => {
-      const proof = verifyRelayProof(x.order, x.agentId, x.assignment);
-      if (proof.assignment.relayMode === "strict") throw new RpcError("strict_relay_required", "strict assignments cannot use the compatibility relay method");
-      if (peer.hostIdentity && (proof.ownerHostId !== peer.hostIdentity.hostId || x.order.from.host !== host || proof.creation.eventHostId !== peer.hostIdentity.hostId)) {
+    this.bindOrderRelay(peer, (proof, order) => {
+      if (peer.hostIdentity && (proof.ownerHostId !== peer.hostIdentity.hostId || order.from.host !== host || proof.creation.eventHostId !== peer.hostIdentity.hostId)) {
         throw new RpcError("bad_assignment", "relay owner does not match the authenticated Host");
       }
-      await this.recordRelayProof(proof, peer);
-      this.deliver(x.order, x.agentId, proof);
-    });
+    }, (order, agentId, proof) => this.deliver(order, agentId, proof));
     peer.on(Methods.threadEvent, (env: ThreadEnvelope) => this.recordEvent(env, { from: peer }));
     peer.on("agent/kick", (x: { agentId: string }) => this.kick(x.agentId));
     peer.on("thread/children", (p: { threadId: string; limit: number; beforeId?: string }) => {
@@ -6972,28 +6987,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         ws.close();
       }
     });
-    peer.on(Methods.assignmentStatus, (p) => this.answerAssignmentStatus(peer, p));
-    this.bindAssignmentHostMethods(peer);
-    peer.on(Methods.orderRelay, async (x: { order: Order; agentId: string; assignment?: unknown }) => {
-      const proof = verifyRelayProof(x.order, x.agentId, x.assignment);
-      if (proof.assignment.relayMode === "strict") throw new RpcError("strict_relay_required", "strict assignments cannot use the compatibility relay method");
+    this.bindOrderRelay(peer, (proof) => {
       if (proof.assignment.targetHostId !== this.assignmentTargetHostId(this.host)) {
         throw new RpcError("bad_assignment", "relay targets a different Host");
       }
-      await this.recordRelayProof(proof, peer);
-      this.deliverLocal(x.order, x.agentId, proof);
-    });
+    }, (order, agentId, proof) => this.deliverLocal(order, agentId, proof));
     peer.on(Methods.threadEvent, (env: ThreadEnvelope) => this.recordEvent(env, { from: peer }));
     // Round 89 (#319 v6 P2.2): the Root pulls a Thread's events from this child by position
     // (child→Root), and asks which Threads this child wrote while the link was down.
-    peer.on(Methods.threadEventsSince, (x: { threadId?: unknown; originHost?: unknown; seq?: unknown; limit?: unknown }) => {
-      if (typeof x?.threadId !== "string" || typeof x?.originHost !== "string") throw new RpcError("bad_request", "threadId and originHost are required");
-      const seq = Math.max(0, Number(x.seq) || 0);
-      const limit = Math.min(Replication.PAGE, Math.max(1, Number(x.limit) || Replication.PAGE));
-      if (!this.store.threads.get(x.threadId)) throw new RpcError("not_found", `unknown thread ${x.threadId}`);
-      const events = this.store.replication.eventsSince(x.threadId, x.originHost, seq, limit + 1);
-      return { events: events.slice(0, limit), done: events.length <= limit, origins: this.store.replication.originsOf(x.threadId) };
-    });
+    peer.on(Methods.threadEventsSince, (x) => this.eventsSincePage(x));
     peer.on("thread/replication-dirty", () => {
       const ids = [...this.backfill.keys()];
       const origins = this.store.replication.originsOfMany(ids);
