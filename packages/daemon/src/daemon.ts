@@ -5338,7 +5338,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return env;
   }
 
-  /** Entry point for every event, local or relayed. Idempotent on eventId. */
+  /** Event ids already recorded by this process (the fast idempotence check in `recordEvent`). */
   private seen = new Set<string>();
   /** When this daemon process started (ms); the *SinceStart metrics count from here. */
   readonly startedAt = Date.now();
@@ -5768,6 +5768,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     } while (progress);
   }
 
+  /** Entry point for every event, local or relayed. Idempotent on eventId. */
   recordEvent(env: ThreadEnvelope, opts: RecordEventOptions = {}): void {
     const result = this.writeRecordedEvent(env, opts);
     if ("env" in result) this.consumeRecordedEvent(result, opts);
