@@ -1,7 +1,6 @@
+import { uploadAttachment } from "@cafe/protocol/artifacts";
 import { createInterface } from "node:readline";
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { basename, resolve } from "node:path";
 import { cancelWaitingLines, declineStartedNote, orderReplyView, type AgentRecord, type Attachment, type CancelResult, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { callerCredentialTransport } from "@cafe/protocol/urls";
 import { protocolMismatch } from "@cafe/protocol/version";
@@ -165,17 +164,11 @@ export function runMcp(opts: McpOptions): Promise<void> {
   /** Attachments are local paths: the MCP server is local, so it reads and uploads them. */
   const upload = async (file: string): Promise<Attachment> => {
     await api("/api/health");
-    const path = resolve(file);
-    if (!existsSync(path)) throw new ToolError(`attachment not found: ${file}`);
-    const name = basename(path);
-    const res = await request(`/api/artifacts?name=${encodeURIComponent(name)}&mime=application/octet-stream`, {
-      method: "POST",
-      body: readFileSync(path),
-      headers: opts.token ? { authorization: `Bearer ${opts.token}` } : {},
-    });
-    const body = (await res.json().catch(() => ({}))) as any;
-    if (!res.ok) throw new ToolError(`upload ${file} failed: ${body.error ?? res.status}: ${body.message ?? ""}`.trim());
-    return body.attachment as Attachment;
+    try {
+      return await uploadAttachment(request, file, { token: opts.token, missing: (f) => `attachment not found: ${f}` });
+    } catch (error) {
+      throw new ToolError((error as Error).message);
+    }
   };
 
   /** Follow one Order over SSE until it closes or `seconds` pass. */

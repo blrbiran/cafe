@@ -12,7 +12,8 @@
     "./urls": "./src/urls.ts",
     "./version": "./src/version.ts",
     "./local-daemon": "./src/local-daemon.ts",
-    "./names": "./src/names.ts"
+    "./names": "./src/names.ts",
+    "./artifacts": "./src/artifacts.ts"
   },
   "dependencies": {
     "yaml": "^2.9.1",

@@ -1,7 +1,8 @@
+import { uploadAttachment as uploadFile } from "@cafe/protocol/artifacts";
 import { localDaemonAddr } from "@cafe/protocol/local-daemon";
 import { spawn } from "node:child_process";
-import { mkdirSync, renameSync, writeFileSync, existsSync, readFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { mkdirSync, renameSync, writeFileSync, existsSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -57,17 +58,8 @@ async function healthy(addr: string): Promise<boolean> {
 }
 
 /** Reply attachments are uploaded to the local daemon first, then referenced by metadata (v4-1 phase 2). */
-async function uploadAttachment(path: string): Promise<Attachment> {
-  if (!existsSync(path)) throw new Error(`attachment not found: ${path}`);
-  const name = basename(path);
-  const res = await fetch(`http://${daemonAddr()}/api/artifacts?name=${encodeURIComponent(name)}&mime=application/octet-stream`, {
-    method: "POST",
-    body: readFileSync(path),
-    headers: process.env.CAFE_TOKEN ? { authorization: `Bearer ${process.env.CAFE_TOKEN}` } : {},
-  });
-  const body = (await res.json().catch(() => ({}))) as { attachment?: Attachment; error?: string; message?: string };
-  if (!res.ok || !body.attachment) throw new Error(`upload ${path} failed: ${body.error ?? res.status}: ${body.message ?? ""}`.trim());
-  return body.attachment;
+function uploadAttachment(path: string): Promise<Attachment> {
+  return uploadFile((p, init) => fetch(`http://${daemonAddr()}${p}`, init), path, { token: process.env.CAFE_TOKEN, missing: (f) => `attachment not found: ${f}` });
 }
 
 /** The `cafe` CLI entry: the installed `@cafe/cli`, else the sibling workspace package. */
