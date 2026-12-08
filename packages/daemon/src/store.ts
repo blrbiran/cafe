@@ -166,7 +166,6 @@ export class Store {
         parent_order_id TEXT,
         meta TEXT NOT NULL
       );
-      CREATE INDEX IF NOT EXISTS threads_created ON threads(created_at DESC);
       -- #255: which Agents took part in a Thread, so "this agent's conversations" is an indexed join.
       CREATE TABLE IF NOT EXISTS thread_participants (
         thread_id TEXT NOT NULL,
@@ -530,7 +529,12 @@ export class Store {
     this.db.exec("CREATE INDEX IF NOT EXISTS threads_channel_content_activity ON threads(channel, content_activity DESC)");
     this.db.exec("CREATE INDEX IF NOT EXISTS threads_created_id ON threads(created_at DESC, thread_id DESC)");
     this.db.exec("CREATE INDEX IF NOT EXISTS threads_channel_created_id ON threads(channel, created_at DESC, thread_id DESC)");
-    this.db.exec("CREATE INDEX IF NOT EXISTS threads_channel_created ON threads(channel, created_at DESC)");
+    // Round 93 (write amplification): `threads_created` and `threads_channel_created` were strict
+    // prefixes, in the same order, of `threads_created_id` / `threads_channel_created_id`; the planner
+    // uses the longer index for every query the prefix served, and each extra index costs pages on
+    // every `putThread`.
+    this.db.exec("DROP INDEX IF EXISTS threads_created");
+    this.db.exec("DROP INDEX IF EXISTS threads_channel_created");
     this.db.exec("CREATE INDEX IF NOT EXISTS threads_channel_activity ON threads(channel, last_activity DESC)");
     this.db.exec("CREATE INDEX IF NOT EXISTS threads_parent ON threads(parent_thread_id, created_at DESC)");
     this.db.exec("CREATE INDEX IF NOT EXISTS threads_parent_order ON threads(parent_thread_id, parent_order_id, created_at DESC)");
