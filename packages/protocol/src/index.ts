@@ -1576,6 +1576,12 @@ export const Methods = {
    * learn that the Root has more, because both sides compare against their own rows.
    */
   replicationState: "thread/replication-state",
+  /**
+   * Round 97 (#319 v13 D1): Root → child, once per retry tick: the Threads the Root pushed to this child
+   * since the last tick. The child compares their positions with the Root on its next tick (a push
+   * lost on a link that stayed up is otherwise invisible to the receiver: nothing marks the tail).
+   */
+  replicationHint: "thread/replication-hint",
   rootMoved: "root/moved",
   daemonsChanged: "daemons/changed",
   /** v4-11: a daemon publishes a full team roster (revision-guarded) to the Root / children. */

@@ -26,7 +26,7 @@ import { Artifacts, attachmentMetadata } from "./artifacts.ts";
 import { Mirrors } from "./mirrors.ts";
 import { machineChecks, type Check, type DoctorSnapshot, type TlsSnapshot } from "./health.ts";
 import { OrderShell, type ShellTracking } from "./orders/shell.ts";
-import { Replication } from "./replication.ts";
+import { Replication, type PullSource } from "./replication.ts";
 import { watchLiveness, type LivenessWatch } from "./liveness.ts";
 import {
   assertDaemonAddress,
@@ -508,6 +508,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** Retries a pull that failed while the peer was not ready yet (a reconnect, then a retry). */
   private replicationTimer?: ReturnType<typeof setInterval>;
   private replicationBusy = false;
+  /** Round 97 (v13 D1): child — Threads with events recorded (or hinted by the Root) since the last position exchange. */
+  private readonly replicationTouched = new Set<string>();
+  /** Round 97 (v13 D1): Root — per child host, Threads pushed to it since the last retry tick. */
+  private readonly replicationHints = new Map<string, Set<string>>();
   /** Thread metadata cache for threads seen here (origin or relay). */
   private metas = new Map<string, ThreadMeta>();
   private uis = new Set<Peer>();
@@ -747,7 +751,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // the requests. `dirty` is the old `backfill` id set, kept across restarts.
       this.replication = new Replication({
         store: this.store,
-        apply: (env) => this.recordEvent(env, { from: this.isRoot ? undefined : this.uplink, skipTrack: true }),
+        // Round 97 (v13 D3): a page is applied with the link it came over. A Root's pull names the
+        // child (`pullFromChild*`); a child pulls from its uplink, the Root being the trusted relay.
+        apply: (env, from) => this.recordEvent(env, { from: (from as Peer | undefined) ?? (this.isRoot ? undefined : this.uplink), skipTrack: true }),
         fetch: async (args) => {
           const peer = this.replicationPeer();
           if (!peer) throw new Error("no root link to pull from");
@@ -4731,10 +4737,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** The retry loop's body: only does work when a position is actually behind or a mark is set. */
   private async retryReplication(): Promise<void> {
     if (this.stopped || this.replicationBusy) return;
+    if (this.isRoot) this.sendReplicationHints();
     if (!this.isRoot && (!this.rootOnline || !this.uplink)) return;
     const dirty = this.backfill.size > 0;
+    const touched = !this.isRoot && this.replicationTouched.size > 0;
     const lagging = this.store.replication.lag().length > 0;
-    if (!dirty && !lagging) return;
+    if (!dirty && !lagging && !touched) return;
     this.replicationBusy = true;
     try {
       await this.flushBackfill();
@@ -4752,7 +4760,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    *
    * Protocol 2 dropped the pre-Round-89 push (`thread/backfill`); every peer pulls by position.
    */
-  private async flushBackfill(): Promise<void> {
+  private async flushBackfill(full = false): Promise<void> {
     // Round 91: a root handshake resolved after `stop()` used to call into a closed Store
     // (`database is not open`). The uplink closes first, but the handshake callback is a queued
     // microtask; the stop flag is the one guard both paths honour.
@@ -4777,9 +4785,18 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.log(`replication catch-up failed: ${err.message}`);
       return { confirmed: [] as string[], events: 0 };
     });
-    // Root→child: ask the Root which positions it holds beyond these (covers a lost push).
+    // Compare positions with the Root (covers a push lost on a link that stayed up, either way).
+    // Round 97 (v13 D1): on (re)connect, the bounded recent set; on a retry tick, only the Threads
+    // touched here or hinted by the Root since the last exchange — work that follows activity, not
+    // history. The Root answers with what it holds beyond ours and pulls what we hold beyond it.
+    const touched = full ? undefined : [...this.replicationTouched].slice(0, 500);
     const state = await this.replication
-      .askAhead((x) => this.uplink!.request(Methods.replicationState, x, 30_000), this.host)
+      .askAhead((x) => this.uplink!.request(Methods.replicationState, x, 30_000), this.host, touched)
+      .then((result) => {
+        for (const id of touched ?? []) this.replicationTouched.delete(id);
+        if (full) this.replicationTouched.clear();
+        return result;
+      })
       .catch((err: Error) => {
         this.log(`replication state failed: ${err.message}`);
         return { confirmed: [] as string[], events: 0 };
@@ -4798,25 +4815,49 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (confirmed.length || events) this.log(`replicated ${events} event(s) across ${confirmed.length} thread(s) after reconnect`);
   }
 
+  /**
+   * Round 97 (v13 D2/D3): the child link an origin's events come from, and the origin names that
+   * child may serve. `children` is keyed by host name, while under TLS `origin_host` is the child's
+   * `hostId` (older rows may still carry the name): both resolve.
+   */
+  private childPullSource(peer: Peer): PullSource {
+    // Authentication exists only on a TLS link: there a pulled event goes through the same source
+    // checks and causal staging as a pushed one, and each origin is pulled from that origin. A
+    // plaintext link authenticates nothing (its pushes are not checked either) and has no staging, so
+    // it keeps pulling every origin the child holds — the time-merged page is what orders a reply
+    // after the creation another child wrote (review #6).
+    const hostId = peer.hostIdentity?.hostId;
+    return hostId ? { from: peer, onlyOrigins: new Set([hostId]) } : {};
+  }
+
+  private childForOrigin(origin: string): { host: string; peer: Peer } | undefined {
+    const byName = this.children.get(origin);
+    if (byName) return { host: origin, peer: byName };
+    for (const [host, peer] of this.children) if (peer.hostIdentity?.hostId === origin) return { host, peer };
+    return undefined;
+  }
+
   /** Root: catch up from whichever child reports a position we are behind on. */
   private async pullFromChildren(): Promise<void> {
     const lag = this.store.replication.lag();
     if (!lag.length) return;
-    const byOrigin = new Map<string, string[]>();
+    const byChild = new Map<string, { peer: Peer; threadIds: Set<string> }>();
     for (const { threadId, originHost } of lag) {
-      if (originHost === this.host) continue;
-      const list = byOrigin.get(originHost) ?? [];
-      list.push(threadId);
-      byOrigin.set(originHost, list);
+      if (originHost === this.host || originHost === this.hostId) continue;
+      const child = this.childForOrigin(originHost);
+      if (!child) continue;
+      const entry = byChild.get(child.host) ?? { peer: child.peer, threadIds: new Set<string>() };
+      entry.threadIds.add(threadId);
+      byChild.set(child.host, entry);
     }
     let applied = 0;
-    for (const [host, threadIds] of byOrigin) {
+    for (const [host, { peer, threadIds: ids }] of byChild) {
       if (this.stopped) return;
-      const peer = this.children.get(host);
-      if (!peer || peer.isClosed || !(peer.meta.features ?? []).includes("ordered-replication-v1")) continue;
+      if (peer.isClosed || !(peer.meta.features ?? []).includes("ordered-replication-v1")) continue;
+      const threadIds = [...ids];
       const origins = this.store.replication.originsOfMany(threadIds);
       applied += (await this.replication
-        .pullThreads(threadIds.map((threadId) => ({ threadId, origins: origins.get(threadId) ?? [] })), (args) => peer.request(Methods.threadEventsSince, args, 30_000), this.host)
+        .pullThreads(threadIds.map((threadId) => ({ threadId, origins: origins.get(threadId) ?? [] })), (args) => peer.request(Methods.threadEventsSince, args, 30_000), this.host, this.childPullSource(peer))
         .catch((err) => {
           this.log(`pull from ${host} failed: ${(err as Error).message}`);
           return { confirmed: [], events: 0 };
@@ -4830,7 +4871,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Pull every dirty Thread to the Root's positions. Called on reconnect and by the retry timer. */
   async pullReplication(): Promise<void> {
-    await this.flushBackfill();
+    await this.flushBackfill(true);
   }
 
   /**
@@ -4848,7 +4889,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // An older child does not announce; its events still arrive by the push path.
       return;
     }
-    const { events } = await this.replication.pullThreads(dirty, (args) => peer.request(Methods.threadEventsSince, args, 30_000)).catch((err) => {
+    const { events } = await this.replication.pullThreads(dirty, (args) => peer.request(Methods.threadEventsSince, args, 30_000), undefined, this.childPullSource(peer)).catch((err) => {
       this.log(`pull from ${host} failed: ${(err as Error).message}`);
       return { confirmed: [], events: 0 };
     });
@@ -5935,6 +5976,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const parent = meta && this.linkedParent(meta);
     const own = this.subscribers.get(env.threadId);
     const parentSubs = parent?.from.host === this.host ? this.subscribers.get(parent.threadId) : undefined;
+    // Round 97 (v13 D1): a child compares this Thread's positions with the Root on its next tick.
+    if (!this.isRoot && this.replicationTouched.size < 100_000) this.replicationTouched.add(env.threadId);
     // #319 v9: encode the envelope once for every receiver below (subscribers, children, uplink,
     // direct links and SSE streams via `envelopeJson`); it used to be encoded once per receiver.
     const wire = publishedJson(env);
@@ -6104,8 +6147,22 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     hosts.delete(this.host);
     for (const h of hosts) {
       const child = this.children.get(h);
-      if (child && child !== from) child.notify(Methods.threadEvent, env, publishedJson(env));
+      if (child && child !== from) {
+        child.notify(Methods.threadEvent, env, publishedJson(env));
+        let hinted = this.replicationHints.get(h);
+        if (!hinted) this.replicationHints.set(h, (hinted = new Set()));
+        hinted.add(env.threadId);
+      }
     }
+  }
+
+  /** Round 97 (v13 D1): Root, once per retry tick — tell each child which Threads it was pushed. */
+  private sendReplicationHints(): void {
+    for (const [host, ids] of this.replicationHints) {
+      const child = this.children.get(host);
+      if (child && !child.isClosed) child.notify(Methods.replicationHint, { threadIds: [...ids].slice(0, 2000) });
+    }
+    this.replicationHints.clear();
   }
 
   private async recordRelayProof(proof: OrderAssignmentDelivery, from: Peer): Promise<void> {
@@ -6490,12 +6547,23 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     peer.on(Methods.replicationState, (x: { threads?: unknown }) => {
       const items = Array.isArray(x?.threads) ? (x.threads as Array<{ threadId?: unknown; origins?: Array<{ originHost?: unknown; maxSeq?: unknown }> }>) : [];
       const ahead: Array<{ threadId: string; origins: Array<{ originHost: string; maxSeq: number }> }> = [];
+      const behind: typeof ahead = [];
       for (const item of items.slice(0, 1000)) {
         if (typeof item?.threadId !== "string") continue;
         const mine = this.store.replication.originsOf(item.threadId);
-        if (!mine.length) continue;
         const theirs = new Map((item.origins ?? []).filter((o) => typeof o?.originHost === "string").map((o) => [o.originHost as string, Number(o.maxSeq) || 0]));
-        if (mine.some(({ originHost, maxSeq }) => maxSeq > (theirs.get(originHost) ?? 0))) ahead.push({ threadId: item.threadId, origins: mine });
+        if (mine.length && mine.some(({ originHost, maxSeq }) => maxSeq > (theirs.get(originHost) ?? 0))) ahead.push({ threadId: item.threadId, origins: mine });
+        // Round 97 (v13 D1): the child holds more of its own events than we do (a lost push).
+        const own = this.childPullSource(peer).onlyOrigins ?? new Set([host]);
+        const held = new Map(mine.map(({ originHost, maxSeq }) => [originHost, maxSeq]));
+        if ([...theirs].some(([origin, seq]) => own.has(origin) && seq > (held.get(origin) ?? 0))) behind.push({ threadId: item.threadId, origins: [...theirs].map(([originHost, maxSeq]) => ({ originHost, maxSeq })) });
+      }
+      if (behind.length) {
+        setTimeout(() => {
+          if (this.stopped || this.children.get(host) !== peer) return;
+          void this.replication.pullThreads(behind, (args) => peer.request(Methods.threadEventsSince, args, 30_000), this.host, this.childPullSource(peer))
+            .catch((err) => this.log(`pull from ${host} failed: ${(err as Error).message}`));
+        }, 0).unref?.();
       }
       return { ahead };
     });
@@ -6878,7 +6946,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
             for (const team of this.rosterBook.values()) if (team.host === this.host) peer.notify(Methods.teamUpsert, { team });
           }
         }
-        void this.flushBackfill();
+        void this.flushBackfill(true);
         this.log(`connected to root ${target}`);
       } catch (err) {
         this.log(`root handshake failed: ${(err as Error).message}`);
@@ -6906,6 +6974,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private bindUplinkHandlers(peer: Peer, ws: WebSocket): void {
+    peer.on(Methods.replicationHint, (x: { threadIds?: unknown }) => {
+      if (!Array.isArray(x?.threadIds)) return;
+      for (const id of x.threadIds.slice(0, 2000)) if (typeof id === "string" && this.replicationTouched.size < 100_000) this.replicationTouched.add(id);
+    });
     peer.on("host/bindings", (bindings: unknown) => {
       if (peer.hostIdentity?.hostId === this.rootHostId && this.uplinkSocket === ws) this.installRootBindings(bindings);
     });

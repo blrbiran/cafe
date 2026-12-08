@@ -29,6 +29,8 @@ export class ReplicationPositions {
   advance(threadId: string, originHost: string, seq: number): void {
     this.db.prepare("INSERT INTO replication_cursor(thread_id, origin_host, seq, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(thread_id, origin_host) DO UPDATE SET seq = MAX(replication_cursor.seq, excluded.seq), updated_at = excluded.updated_at")
       .run(threadId, originHost, seq, Date.now());
+    // Round 97 (v13 D1): a pull consumed every position up to `seq` (applied or legitimately skipped).
+    this.db.prepare("UPDATE origin_seq_max SET applied = MAX(applied, ?) WHERE thread_id = ? AND origin_host = ?").run(seq, threadId, originHost);
   }
 
   /**
@@ -65,6 +67,12 @@ export class ReplicationPositions {
     return (this.db.prepare("SELECT origin_host AS originHost, max_seq AS maxSeq FROM origin_seq_max WHERE thread_id = ? ORDER BY origin_host").all(threadId) as Array<{ originHost: string; maxSeq: number }>);
   }
 
+  /** Round 97 (v13 D1): per origin, the position this Host holds without a gap (`origin_seq_max.applied`). */
+  appliedOf(threadId: string): Map<string, number> {
+    const rows = this.db.prepare("SELECT origin_host AS originHost, applied FROM origin_seq_max WHERE thread_id = ?").all(threadId) as Array<{ originHost: string; applied: number }>;
+    return new Map(rows.map((r) => [r.originHost, r.applied]));
+  }
+
   /**
    * Round 91 (#319 v8 A5): `originsOf` for many Threads in one statement.
    *
@@ -89,15 +97,19 @@ export class ReplicationPositions {
     return out;
   }
 
-  /** The replication lag per origin: how far behind this Host is. Reads `origin_seq_max` (kept by
-   * triggers) instead of grouping over `events`, so the 2 s retry loop is cheap at any history size. */
+  /**
+   * The replication lag per origin: positions this Host knows exist (it holds a later one) but has
+   * not applied without a gap. Reads `origin_seq_max` (kept by triggers) instead of grouping over
+   * `events`, so the 2 s retry loop is cheap at any history size. Round 97 (v13 D1): measured against
+   * `applied` (pushed and local rows advance it), not only the pull cursor, so a caught-up Host is idle.
+   */
   lag(): Array<{ threadId: string; originHost: string; behind: number }> {
     return (this.db.prepare(`
       SELECT o.thread_id AS threadId, o.origin_host AS originHost,
-             o.max_seq - COALESCE(c.seq, 0) AS behind
+             o.max_seq - MAX(o.applied, COALESCE(c.seq, 0)) AS behind
       FROM origin_seq_max o
       LEFT JOIN replication_cursor c ON c.thread_id = o.thread_id AND c.origin_host = o.origin_host
-      WHERE o.max_seq - COALESCE(c.seq, 0) > 0`)
+      WHERE o.max_seq > o.applied AND o.max_seq - MAX(o.applied, COALESCE(c.seq, 0)) > 0`)
       .all() as Array<{ threadId: string; originHost: string; behind: number }>);
   }
 }

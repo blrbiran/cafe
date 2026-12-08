@@ -41,6 +41,27 @@ export type { RecipientAssignmentReceipt, RecipientAssignmentRecord };
 export type { MissingEventAuthority };
 
 
+/**
+ * The insert trigger behind `events_totals` and `origin_seq_max`. Round 97 (#319 v13 D1): it also keeps
+ * `origin_seq_max.applied`, the position up to which this Host holds an origin's events without a
+ * gap — a pushed or locally written event next in line moves it, on the row the trigger already
+ * updates. `lag()` compares the maximum with it, so a Host that is caught up is idle.
+ */
+const EVENTS_TOTALS_AI = `
+      CREATE TRIGGER IF NOT EXISTS events_totals_ai AFTER INSERT ON events BEGIN
+        INSERT INTO events_totals(thread_id,n,chars,creations)
+          VALUES (new.thread_id,1,LENGTH(new.json),CASE WHEN new.type IN ('order.created','order.replaced') THEN 1 ELSE 0 END)
+          ON CONFLICT(thread_id) DO UPDATE SET
+            n=n+1, chars=chars+LENGTH(new.json),
+            creations=creations+(CASE WHEN new.type IN ('order.created','order.replaced') THEN 1 ELSE 0 END);
+        INSERT INTO origin_seq_max(thread_id,origin_host,max_seq,applied)
+          SELECT new.thread_id, new.origin_host, new.origin_seq, CASE WHEN new.origin_seq = 1 THEN 1 ELSE 0 END
+          WHERE new.origin_host IS NOT NULL AND new.origin_seq IS NOT NULL
+          ON CONFLICT(thread_id,origin_host) DO UPDATE SET
+            max_seq=MAX(origin_seq_max.max_seq, new.origin_seq),
+            applied=CASE WHEN new.origin_seq = origin_seq_max.applied + 1 THEN new.origin_seq ELSE origin_seq_max.applied END;
+      END;`;
+
 /** The exact-Order history markers, read together (Round 82). */
 export interface OrderResultMarkers {
   reported: boolean;
@@ -511,19 +532,10 @@ export class Store {
         thread_id TEXT NOT NULL,
         origin_host TEXT NOT NULL,
         max_seq INTEGER NOT NULL,
+        applied INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (thread_id, origin_host)
       ) WITHOUT ROWID;
-      CREATE TRIGGER IF NOT EXISTS events_totals_ai AFTER INSERT ON events BEGIN
-        INSERT INTO events_totals(thread_id,n,chars,creations)
-          VALUES (new.thread_id,1,LENGTH(new.json),CASE WHEN new.type IN ('order.created','order.replaced') THEN 1 ELSE 0 END)
-          ON CONFLICT(thread_id) DO UPDATE SET
-            n=n+1, chars=chars+LENGTH(new.json),
-            creations=creations+(CASE WHEN new.type IN ('order.created','order.replaced') THEN 1 ELSE 0 END);
-        INSERT INTO origin_seq_max(thread_id,origin_host,max_seq)
-          SELECT new.thread_id, new.origin_host, new.origin_seq
-          WHERE new.origin_host IS NOT NULL AND new.origin_seq IS NOT NULL
-          ON CONFLICT(thread_id,origin_host) DO UPDATE SET max_seq=MAX(origin_seq_max.max_seq, new.origin_seq);
-      END;
+      ${EVENTS_TOTALS_AI}
       CREATE TRIGGER IF NOT EXISTS events_totals_ad AFTER DELETE ON events BEGIN
         UPDATE events_totals SET
           n=n-1, chars=chars-LENGTH(old.json),
@@ -647,7 +659,10 @@ export class Store {
     `);
     this.db.exec(stateSchema());
     this.ensureEventColumns();
+    const originCols = new Set((this.db.prepare("PRAGMA table_info(origin_seq_max)").all() as Array<{ name: string }>).map((c) => c.name));
+    if (!originCols.has("applied")) this.db.exec("ALTER TABLE origin_seq_max ADD COLUMN applied INTEGER NOT NULL DEFAULT 0");
     this.rebuildEventTotalsIfNeeded();
+    this.buildOriginAppliedIfNeeded();
     // Round 93 (write-amplification §2.5): a home first opened by this version starts its search
     // watermark at the current end; everything after it is indexed by catch-up.
     this.searchWatermark();
@@ -891,6 +906,28 @@ export class Store {
   }
 
   /**
+   * Round 97 (#319 v13 D1): `origin_seq_max.applied`, the position up to which this Host holds an
+   * origin's events without a gap, kept by the insert trigger on the row it already updates (no extra
+   * page). A home from before this gets the column, the new trigger and the value once: a group whose
+   * rows are dense (`COUNT = MAX`, positions are unique per origin) is applied to its maximum; any other
+   * keeps the pull cursor, and the next retry pulls the gap once. Idempotent; a kv marker skips it.
+   */
+  private buildOriginAppliedIfNeeded(): void {
+    if (this.getKv<boolean>("originAppliedBuilt") === true) return;
+    this.transaction(() => {
+      this.db.exec("DROP TRIGGER IF EXISTS events_totals_ai");
+      this.db.exec(EVENTS_TOTALS_AI);
+      this.db.exec(`
+        UPDATE origin_seq_max SET applied = CASE
+          WHEN (SELECT COUNT(*) FROM events e WHERE e.thread_id = origin_seq_max.thread_id AND e.origin_host = origin_seq_max.origin_host AND e.origin_seq IS NOT NULL) = max_seq THEN max_seq
+          ELSE MAX(applied, COALESCE((SELECT c.seq FROM replication_cursor c WHERE c.thread_id = origin_seq_max.thread_id AND c.origin_host = origin_seq_max.origin_host), 0))
+        END;
+      `);
+      this.db.prepare("INSERT INTO kv(key,value) VALUES('originAppliedBuilt','true') ON CONFLICT(key) DO UPDATE SET value='true'").run();
+    });
+  }
+
+  /**
    * Round 90 (#319 v7 A2/A3): build the derived totals once per home, then let the triggers keep
    * them exact. The marker is a `kv` key so an empty home (zero rows) is still "built" and
    * `replicationLag()` can distinguish "nothing lags" from "the table was never created".
@@ -905,8 +942,8 @@ export class Store {
           SELECT thread_id, COUNT(*), COALESCE(SUM(LENGTH(json)), 0),
                  SUM(CASE WHEN type IN ('order.created','order.replaced') THEN 1 ELSE 0 END)
           FROM events GROUP BY thread_id;
-        INSERT INTO origin_seq_max(thread_id,origin_host,max_seq)
-          SELECT thread_id, origin_host, MAX(origin_seq)
+        INSERT INTO origin_seq_max(thread_id,origin_host,max_seq,applied)
+          SELECT thread_id, origin_host, MAX(origin_seq), CASE WHEN COUNT(*) = MAX(origin_seq) THEN MAX(origin_seq) ELSE 0 END
           FROM events WHERE origin_host IS NOT NULL AND origin_seq IS NOT NULL
           GROUP BY thread_id, origin_host;
       `);

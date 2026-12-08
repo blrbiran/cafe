@@ -96,7 +96,9 @@ describe("replication position", () => {
     store.replication.advance("t1", "h1", 2);
     expect(store.replication.cursor("t1", "h1")).toBe(6);
     expect(store.replication.eventsSince("t1", "h1", 6, 10).map((e) => e.eventId)).toEqual(["e6", "e7", "e8"]);
-    expect(store.replication.lag()).toEqual([{ threadId: "t1", originHost: "h1", behind: 3 }]);
+    // Round 97 (v13 D1): every row is held without a gap (written here), so nothing lags; the
+    // cursor alone used to make this Host "3 behind" its own rows.
+    expect(store.replication.lag()).toEqual([]);
   });
 
   it("numbers positions per Thread, not globally", () => {
