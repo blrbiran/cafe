@@ -48,14 +48,15 @@ export class ReplicationPositions {
    * closed ones. Bounded on purpose — "every Thread ever" is unbounded work for a position summary.
    */
   recentThreads(limit: number): string[] {
-    // Round 96 (#319 v12 A3): two partial indexes, one per half (open, then closed by activity).
-    // The open half sorts the open Threads only, which is the small set.
-    return (this.db.prepare(
-      `SELECT thread_id FROM (SELECT thread_id FROM threads WHERE terminal = 0 ORDER BY last_activity DESC, thread_id LIMIT ?1)
-       UNION ALL
-       SELECT thread_id FROM (SELECT thread_id FROM threads WHERE terminal = 1 ORDER BY last_activity DESC, thread_id LIMIT ?1)
-       LIMIT ?1`,
-    ).all(limit) as Array<{ thread_id: string }>).map((row) => row.thread_id);
+    // Round 96 (#319 v12 A3, review I4): one statement per partial index — open Threads (sorted;
+    // the small set), then the most recently active closed ones — so "open first" does not depend on
+    // how a compound SELECT happens to emit its rows.
+    const open = (this.db.prepare("SELECT thread_id FROM threads WHERE terminal = 0 ORDER BY last_activity DESC, thread_id LIMIT ?")
+      .all(limit) as Array<{ thread_id: string }>).map((row) => row.thread_id);
+    if (open.length >= limit) return open;
+    const closed = (this.db.prepare("SELECT thread_id FROM threads WHERE terminal = 1 ORDER BY last_activity DESC, thread_id LIMIT ?")
+      .all(limit - open.length) as Array<{ thread_id: string }>).map((row) => row.thread_id);
+    return [...open, ...closed];
   }
 
   /** Every origin this Thread holds events from, so a replica knows what to pull. Derived table so a

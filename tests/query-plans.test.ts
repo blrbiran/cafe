@@ -134,12 +134,12 @@ describe("the derived write and replication paths stay index-bounded (#319 v8 A4
     const prepare = db.prepare;
     db.prepare = ((sql: string) => { sqls.push(sql); return prepare.call(db, sql); }) as typeof db.prepare;
     try { store.replication.recentThreads(500); } finally { db.prepare = prepare; }
-    const text = plan(store, sqls.find((s) => /terminal = 1/.test(s))!, 500);
+    const open = plan(store, sqls.find((s) => /terminal = 0/.test(s))!, 500);
+    const closed = plan(store, sqls.find((s) => /terminal = 1/.test(s))!, 500);
     // Round 96 (#319 v12 A3): the closed half is an indexed scan; the only sort is over open Threads.
-    expect(text).toContain("threads_open_created");
-    expect(text).toContain("threads_closed_activity");
-    expect(text).not.toMatch(/SCAN threads(?! USING)/);
-    expect(text.match(/TEMP B-TREE/g) ?? []).toHaveLength(1);
+    expect(open).toContain("threads_open_created");
+    expect(closed).toContain("threads_closed_activity");
+    expect(closed).not.toContain("TEMP B-TREE");
   });
 
   it("answers the reader's final-answer lookup from the partial index", () => {
