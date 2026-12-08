@@ -95,15 +95,18 @@ export class SqlOrderFacts implements OrderFacts {
     return this.store.readNewestEvent(file, sql, ...args);
   }
 
+  // Round 96 (review I3): `ORDER BY +seq` where the bare column made the planner prefer walking the
+  // Thread's (thread_id, seq) index backwards over seeking the Order (or previous-Order) index and
+  // sorting its few rows. Without ANALYZE the planner cannot tell those ranges apart; this can.
   creation(file: string, orderId: string): ThreadEnvelope | undefined {
     return this.newest(file,
-      "SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND type IN ('order.created','order.replaced') AND (json_extract(json, '$.event.order.orderId') = ?) ORDER BY seq DESC LIMIT 1",
+      "SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND type IN ('order.created','order.replaced') AND (json_extract(json, '$.event.order.orderId') = ?) ORDER BY +seq DESC LIMIT 1",
       orderId, orderId);
   }
 
   replacementOf(file: string, orderId: string): ThreadEnvelope | undefined {
     return this.newest(file,
-      "SELECT json FROM events WHERE thread_id = ? AND type = 'order.replaced' AND previous_order_id = ? ORDER BY seq DESC LIMIT 1", orderId);
+      "SELECT json FROM events WHERE thread_id = ? AND type = 'order.replaced' AND previous_order_id = ? ORDER BY +seq DESC LIMIT 1", orderId);
   }
 
   finalReply(file: string, orderId: string): ThreadEnvelope | undefined {
@@ -148,7 +151,7 @@ export class SqlOrderFacts implements OrderFacts {
     add("assignment_id", filter.assignmentId);
     if (filter.requireAssignmentId) where.push("assignment_id IS NOT NULL");
     add("protected", filter.protectedIdentity);
-    return this.newest(file, `SELECT json FROM events WHERE thread_id = ? AND ${where.join(" AND ")} ORDER BY seq DESC LIMIT 1`, ...args);
+    return this.newest(file, `SELECT json FROM events WHERE thread_id = ? AND ${where.join(" AND ")} ORDER BY +seq DESC LIMIT 1`, ...args);
   }
 
   clarificationAnswer(file: string, host?: string): ThreadEnvelope | undefined {
@@ -162,7 +165,7 @@ export class SqlOrderFacts implements OrderFacts {
     const args: Array<string | number> = [orderId, textHash(text)];
     if (opts.agentId !== undefined) { where.push("agent_id = ?"); args.push(opts.agentId); }
     if (opts.source !== undefined) { where.push("source = ?"); args.push(opts.source); }
-    return this.newest(file, `SELECT json FROM events WHERE thread_id = ? AND ${where.join(" AND ")} ORDER BY seq DESC LIMIT 1`, ...args);
+    return this.newest(file, `SELECT json FROM events WHERE thread_id = ? AND ${where.join(" AND ")} ORDER BY +seq DESC LIMIT 1`, ...args);
   }
 
   clarificationQuestion(file: string, orderId: string): ThreadEnvelope | undefined {

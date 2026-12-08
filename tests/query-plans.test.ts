@@ -102,6 +102,21 @@ describe("query plans stay index-bounded as a Thread grows (#319 v6 P0)", () => 
     }
   });
 
+  it("seeks the Order for a creation, a replacement and filtered delivery evidence (review I3)", () => {
+    const store = seeded(200);
+    // The exact statements of SqlOrderFacts.creation / replacementOf / deliveryEvidence(threadId set).
+    const cases: Array<[string, string, unknown[]]> = [
+      ["SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND type IN ('order.created','order.replaced') AND (json_extract(json, '$.event.order.orderId') = ?) ORDER BY +seq DESC LIMIT 1", "events_order_type_seq", ["t", "o1", "o1"]],
+      ["SELECT json FROM events WHERE thread_id = ? AND type = 'order.replaced' AND previous_order_id = ? ORDER BY +seq DESC LIMIT 1", "events_previous", ["t", "o1"]],
+      ["SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND type = 'order.delivered' AND thread_id = ? AND host = ? AND agent_id = ? ORDER BY +seq DESC LIMIT 1", "events_order_type_seq", ["t", "o1", "t", "h", "a"]],
+    ];
+    for (const [sql, index, args] of cases) {
+      const text = plan(store, sql, ...args);
+      expect(text, sql).toContain(index);
+      expect(text, sql).not.toContain("sqlite_autoindex_events_2 (thread_id=?)");
+    }
+  });
+
   it("keeps the append transaction's own reads plan-stable", () => {
     // Both the Thread's last seq and each assignment check are covered by an index; a missing one
     // turns every append into a scan of the Thread or of `order_assignments`.
