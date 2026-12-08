@@ -48,7 +48,6 @@ import { canonicalPathOrMissing, readPathGrants, revokeMemberPath, validateMembe
 import { rosterDrift } from "./team-drift.ts";
 import { persistRosterFile, releaseRosterPins, rosterCursor, rosterKey as rosterKeyOf, rosterSupersedes, teamContentHash, tombstoneOf } from "./teams/roster-store.ts";
 import { memberLaunchHash } from "@cafe/protocol/cafe-file";
-import { hintsFromSummary } from "./hints.ts";
 import {
   ACK_TIMEOUT_MS,
   AgentIdentity,
@@ -114,7 +113,8 @@ import {
 import { closeNames, didYouMean } from "./suggest.ts";
 import { Peer, RpcError } from "@cafe/protocol/peer";
 import { type CafeConfig, diffConfig, loadConfig, saveConfig } from "./config.ts";
-import { HINT_WINDOW_MS, computeHints, identityOf, orderKeywords } from "./hints.ts";
+import { identityOf, orderKeywords } from "./hints.ts";
+import { RoutingHints } from "./services/routing-hints.ts";
 import { Registry } from "./registry.ts";
 import { LlmRouter, RulesRouter, piComplete, type Router } from "./router.ts";
 import { Store, type MissingEventAuthority } from "./store.ts";
@@ -296,7 +296,6 @@ const DISCOVERY_MAX_MS = 5 * 60_000;
 const DISCOVERY_MAX_TRIES = 6;
 
 /** Recompute hints at least this often even without new outcomes, so time decay shows. */
-const HINTS_MAX_AGE_MS = 3600_000;
 
 /** Live delivery state of one Order on its origin Daemon. */
 interface Tracking extends ShellTracking {
@@ -590,14 +589,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** One log line while a roster cannot be published to an old Root (v4-12 D8). */
   private teamLocalLogged = false;
 
-  /** Routing hints computed from this Daemon's own outcomes (agent_events). */
-  private localHints: Record<string, RoutingHint> = {};
-  private localHintsAt = 0;
-  private hintsDirty = true;
-  /** Child side: the network-wide hints last pushed by the Root. */
-  private rootHints?: Record<string, RoutingHint>;
-  private pushedHints = "";
-  private hintsTimer?: ReturnType<typeof setInterval>;
+  /** Round 92 (#319 v9 S3): routing hints — own, the Root's, and the Root's push to children. */
+  readonly hints: RoutingHints;
 
   // Direct links between Daemons, used only while the Root is offline (ADR-0004).
   /** host → ws URL of other Daemons, learned from the Root and kept across restarts. */
@@ -717,6 +710,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         enrolRetryMaxMs: 5 * 60_000,
         ...opts.timing,
       };
+      this.hints = new RoutingHints({
+        outcomeSummary: (since) => this.store.agents.outcomeSummary(since),
+        role: () => ({ isRoot: this.isRoot, rootOnline: this.rootOnline }),
+        children: () => this.children.values(),
+        learn: () => this.config.router.learn,
+        stopped: () => this.stopped,
+        log: (message) => this.log(message),
+        intervalMs: () => this.timing.hintsIntervalMs,
+      });
       // Round 89 (#319 v6 P1.5): the shell that owns the Order timers. The daemon supplies the
       // meaning of each effect; the shell owns when a lease is armed and when it is cleared.
       this.orders = new OrderShell<Tracking>({
@@ -800,14 +802,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }, 1000);
       this.followupProjectionTimer.unref?.();
       if (this.isRoot) {
-        this.hintsTimer = setInterval(() => {
-          try {
-            this.pushHints();
-          } catch (err) {
-            this.log(`hints push failed: ${(err as Error).message}`);
-          }
-        }, this.timing.hintsIntervalMs);
-        this.hintsTimer.unref?.();
+        this.hints.start();
       } else {
         for (const [h, u] of Object.entries(this.store.getKv<Record<string, string>>("peerUrls") ?? {})) this.peerUrls.set(h, u);
         // Round 89: the dirty set is ids only; the position to resume from is the replication cursor.
@@ -4600,7 +4595,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         }
       }
     }
-    return this.channelFailure(order, await this.router.decide({ order, candidates, hints: this.hintsFor(candidates) }));
+    return this.channelFailure(order, await this.router.decide({ order, candidates, hints: this.hints.hintsFor(candidates) }));
   }
 
   private frontDoorDecision(name: string, result: ReturnType<Daemon["resolveTeamTarget"]>): RoutingDecision {
@@ -5935,8 +5930,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private stats = { events: 0, appendBytes: 0, metaWrites: 0, metaBytes: 0, snapshotMs: 0, searchMs: 0 };
   private loopLagMs = 0;
   /** Cost of the last routing-hint recompute, for /api/health (#68). */
-  private hintMs = 0;
-  private hintRows = 0;
   /** Live SSE/WebSocket clients, maintained by the server (#70). */
   readonly streamCounts = { sse: 0, ws: 0 };
   private lagTimer?: ReturnType<typeof setInterval>;
@@ -6085,8 +6078,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       cachedThreads: this.metas.size,
       cachedOrders: this.knownOrders.size,
       indexedEvents: indexed,
-      hintMs: Math.round(this.hintMs * 100) / 100,
-      hintRows: this.hintRows,
+      hintMs: Math.round(this.hints.cost().ms * 100) / 100,
+      hintRows: this.hints.cost().rows,
       threadListeners: this.listenerCount("thread"),
       subscribedThreads: this.subscribers.size,
       sseClients: this.streamCounts.sse,
@@ -6562,62 +6555,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       ...(env.event.type === "order.final-accepted" ? { resultId: env.event.replyEventId } : {}),
       tokens: order && !noTopic ? orderKeywords(order.body) : undefined,
     });
-    this.hintsDirty = true;
+    this.hints.invalidate();
   }
 
   // -------------------------------------------------------------------------
   // Routing hints (docs/specs/v2-1-routing-hints.md)
   // -------------------------------------------------------------------------
 
-  /** Hints from this Daemon's own outcomes, recomputed lazily. */
-  private ownHints(): Record<string, RoutingHint> {
-    const now = Date.now();
-    if (!this.hintsDirty && now - this.localHintsAt < HINTS_MAX_AGE_MS) return this.localHints;
-    // Grouped in SQL (#68): pulling every row of the last week into JS blocked the event loop for a
-    // quarter second on a busy Root, every 30 seconds, whether or not anything had changed.
-    const started = performance.now();
-    const rows = this.store.agents.outcomeSummary(now - HINT_WINDOW_MS);
-    this.localHints = hintsFromSummary(rows, now);
-    this.hintMs = performance.now() - started;
-    this.hintRows = rows.length;
-    this.localHintsAt = now;
-    this.hintsDirty = false;
-    return this.localHints;
-  }
-
-  /** Hints by identity: the Root's network-wide view while it is online, else our own. */
-  routingHints(): Record<string, RoutingHint> {
-    if (!this.isRoot && this.rootOnline && this.rootHints) return this.rootHints;
-    return this.ownHints();
-  }
-
   /** Recent routing mix, fan-out and response timings from Thread metadata (no JSONL scan). */
   routingStats(limit = 200) {
     const n = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 1000) : 200;
     return computeRoutingStats(this.store.threads.list(n));
-  }
-
-  private hintsFor(candidates: AgentRecord[]): Map<string, RoutingHint> | undefined {
-    if (!this.config.router.learn) return undefined;
-    const all = this.routingHints();
-    const out = new Map<string, RoutingHint>();
-    for (const c of candidates) {
-      const h = all[identityOf(c)];
-      if (h) out.set(c.agentId, h);
-    }
-    return out.size ? out : undefined;
-  }
-
-  /** Root: push hints to child Daemons when they changed. */
-  private pushHints(force?: Peer): void {
-    if (!this.isRoot) return;
-    if (this.stopped) return; // #227: a tick that races stop() must not touch the closed store
-    const hints = this.ownHints();
-    const json = JSON.stringify(hints);
-    if (force) return force.notify(Methods.hintsUpdate, { hints });
-    if (json === this.pushedHints) return;
-    this.pushedHints = json;
-    for (const child of this.children.values()) child.notify(Methods.hintsUpdate, { hints });
   }
 
   private clearActiveOrder(agentId: string, threadId: string, orderId: string): void {
@@ -7233,7 +7181,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     peer.on(Methods.routeDecide, async (x: { order: Order; candidates: string[]; broadcast?: boolean }) => {
       const cands = x.candidates.map((id) => this.registry.get(id)).filter((r): r is AgentRecord => !!r);
       await this.routerReady();
-      return this.router.decide({ order: x.order, candidates: cands, hints: this.hintsFor(cands), broadcast: x.broadcast });
+      return this.router.decide({ order: x.order, candidates: cands, hints: this.hints.hintsFor(cands), broadcast: x.broadcast });
     });
     this.log(`daemon ${host} connected (${p.url})`);
     const publish = () => {
@@ -7241,7 +7189,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.emitDaemons();
       peer.notify(Methods.registrySnapshot, { version: this.registry.version, records: this.registry.all().filter((r) => this.publishableTo(r, peer.meta.features as string[] | undefined)) });
       for (const team of this.teamRecords.values()) if ((peer.meta.features as string[] | undefined)?.includes("teams")) peer.notify(Methods.teamUpsert, { team });
-      this.pushHints(peer);
+      this.hints.push(peer);
     };
     if (peer.hostIdentity) {
       peer.on("host/ready", () => {
@@ -7568,7 +7516,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (this.uplinkSocket !== ws) return;
       const wasOnline = this.uplink === peer;
       this.uplink = undefined;
-      this.rootHints = undefined;
+      this.hints.setRootHints(undefined);
       if (wasOnline) {
         this.setRootOnline(false);
         this.log("root connection lost");
@@ -7640,7 +7588,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       return {};
     });
     peer.on(Methods.hintsUpdate, (x: { hints: Record<string, RoutingHint> }) => {
-      this.rootHints = x.hints;
+      this.hints.setRootHints(x.hints);
     });
     peer.on(Methods.registryDelta, (raw) => {
       const d = RegistryDelta.parse(raw);
@@ -7797,7 +7745,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.metas.delete(threadId);
     this.mirrors.dropMarks([threadId]);
     rmSync(join(this.store.home, "artifacts", threadId), { recursive: true, force: true });
-    this.hintsDirty = true;
+    this.hints.invalidate();
     return { threadId, bytes };
   }
 
@@ -7827,7 +7775,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     this.mirrors.dropMarks(stale.map((m) => m.threadId));
     const agentEvents = this.store.agents.deleteEventsBefore(cutoff);
-    this.hintsDirty = true;
+    this.hints.invalidate();
     this.log(`pruned ${stale.length} thread(s), ${agentEvents} stat row(s) older than ${days} day(s)`);
     return { dryRun, cutoff, threads: stale.length, bytes, agentEvents, oldest };
   }
@@ -8533,7 +8481,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private clearBackgroundTimers(): void {
     clearTimeout(this.reconnectTimer);
     clearInterval(this.replicationTimer);
-    clearInterval(this.hintsTimer);
+    // Optional: a constructor that threw may not have created the service yet (review I3).
+    this.hints?.stop();
     clearInterval(this.linkSweep);
     clearTimeout(this.pruneTimer);
     clearInterval(this.pruneInterval);

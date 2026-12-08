@@ -733,7 +733,7 @@ const ROUTES: Route[] = [
     return send(res, 200, daemon.store.agents.stats(since));
   } },
   { method: "GET", path: "/api/routing/hints", handler: async ({ daemon, res }) => {
-    return send(res, 200, { learn: daemon.config.router.learn, hints: daemon.routingHints() });
+    return send(res, 200, { learn: daemon.config.router.learn, hints: daemon.hints.current() });
   } },
   { method: "GET", path: "/api/routing/stats", handler: async ({ daemon, res, url }) => {
     return send(res, 200, daemon.routingStats(parseLimit(url.searchParams.get("limit"), 200)));
