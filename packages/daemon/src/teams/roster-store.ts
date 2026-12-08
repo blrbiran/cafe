@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { closeSync, fsyncSync, openSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import type { TeamRecord } from "@cafe/protocol";
+import { canonicalJson, type TeamRecord, type TeamRosterAckRequest, type TeamRosterAckResult } from "@cafe/protocol";
 
 /**
  * Round 89 (#319 v6 P3 G1): where a roster lives and how it is persisted.
@@ -90,4 +90,69 @@ export function releaseRosterPins(
 export function tombstoneOf(previous: TeamRecord, revision: number, extra: Partial<TeamRecord> = {}): TeamRecord {
   const base: TeamRecord = { ...previous, members: [], revision, removed: true, ...extra };
   return { ...base, contentHash: teamContentHash({ ...base, members: [], removed: true }) };
+}
+
+/** What a Root-side roster CAS decides, before anything is written (#319 v9 Teams). */
+export type RosterAckPlan =
+  | { kind: "answer"; result: TeamRosterAckResult }
+  | { kind: "invalid"; message: string }
+  | { kind: "commit"; next: Map<string, TeamRecord>; changed: Array<{ previous?: TeamRecord; next: TeamRecord }>; result: TeamRosterAckResult };
+
+/**
+ * The Root's durable compare-and-swap for one authenticated Host's roster, as a pure decision over
+ * the stored records. `host`/`ownerHostId` come from the authenticated connection, never from the
+ * request. A replay of the committed request answers `ack`; a moved base or an occupied destination
+ * answers `conflict`; otherwise the complete upsert+tombstone set is returned for the caller to
+ * persist before it replaces its records (the caller never mutates `records` in place).
+ */
+export function planRosterAck(records: ReadonlyMap<string, TeamRecord>, request: TeamRosterAckRequest, host: string, ownerHostId: string): RosterAckPlan {
+  const ids = { rosterRootId: request.rosterRootId };
+  const owned = [...records.values()].filter((record) => record.rosterRootId === request.rosterRootId && record.rosterOwnerHostId === ownerHostId);
+  const cursor = rosterCursor(records.values(), request.rosterRootId, ownerHostId);
+  const requestHash = createHash("sha256").update(canonicalJson(request)).digest("hex");
+  // The same request replayed (a retry whose answer was lost) is an ack, not a second commit.
+  if (cursor.revision === request.revision && cursor.contentHash === request.contentHash && cursor.requestHash === requestHash) {
+    return { kind: "answer", result: { status: "ack", ...ids, revision: request.revision, contentHash: request.contentHash } };
+  }
+  const occupied = records.get(rosterKey(request.roster));
+  if (occupied?.rosterRootId && occupied.rosterRootId !== request.rosterRootId) {
+    return { kind: "answer", result: { status: "conflict", reason: "destination_owned", ...ids, revision: cursor.revision, contentHash: cursor.contentHash } };
+  }
+  if (cursor.revision !== request.baseRevision || cursor.contentHash !== request.baseContentHash || request.revision !== request.baseRevision + 1) {
+    return { kind: "answer", result: { status: "conflict", reason: "stale_base", ...ids, revision: cursor.revision, contentHash: cursor.contentHash } };
+  }
+
+  const cas = { rosterCasRevision: request.revision, rosterCasContentHash: request.contentHash, rosterCasRequestHash: requestHash };
+  const next = new Map(records);
+  const changed: Array<{ previous?: TeamRecord; next: TeamRecord }> = [];
+  const tombstone = (previous: TeamRecord): TeamRecord => tombstoneOf(previous, request.revision, { rosterOwnerHostId: ownerHostId, ...cas });
+  for (const previous of owned) {
+    const renamed = !request.roster.removed && !previous.removed &&
+      (previous.team !== request.roster.team || previous.channel !== request.roster.channel);
+    if (!renamed) continue;
+    const removed = tombstone(previous);
+    next.set(rosterKey(removed), removed);
+    changed.push({ previous, next: removed });
+  }
+  for (const requestedTombstone of request.tombstones) {
+    const key = rosterKey(requestedTombstone);
+    const previous = owned.find((record) => rosterKey(record) === key) ?? records.get(key);
+    if (!previous || previous.host !== host || (previous.rosterRootId && previous.rosterRootId !== request.rosterRootId) ||
+        (previous.rosterOwnerHostId && previous.rosterOwnerHostId !== ownerHostId)) {
+      return { kind: "invalid", message: "a roster tombstone must refer to a record owned by this authenticated Host and rosterRootId" };
+    }
+    const removed = tombstone({ ...previous, rosterRootId: request.rosterRootId });
+    next.set(rosterKey(removed), removed);
+    changed.push({ previous, next: removed });
+  }
+  const priorAtKey = next.get(rosterKey(request.roster));
+  const committed: TeamRecord = { ...request.roster, rosterOwnerHostId: ownerHostId, contentHash: request.contentHash, revision: request.revision, ...cas };
+  next.set(rosterKey(committed), committed);
+  changed.push({ previous: priorAtKey, next: committed });
+  // Every row of this root carries the new cursor, so `rosterCursor` finds it whichever row wins.
+  for (const [key, record] of next) {
+    if (record.rosterRootId !== request.rosterRootId || record.rosterOwnerHostId !== ownerHostId) continue;
+    next.set(key, { ...record, ...cas });
+  }
+  return { kind: "commit", next, changed, result: { status: "ack", ...ids, revision: request.revision, contentHash: request.contentHash } };
 }

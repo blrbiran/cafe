@@ -43,7 +43,7 @@ import { readProcessGroup } from "./proc/processStart.ts";
 import { canonicalPathOrMissing, readPathGrants, revokeMemberPath, validateMemberPath, type PathGrant } from "./team-paths.ts";
 import { rosterDrift } from "./team-drift.ts";
 import { isTeamMember, liveRosters, recipientNames, resolveDuty, resolveTeamTarget, teamFrontDoor, teamScope, type TeamView } from "./teams/resolution.ts";
-import { persistRosterFile, releaseRosterPins, rosterCursor, rosterKey as rosterKeyOf, rosterSupersedes, teamContentHash, tombstoneOf } from "./teams/roster-store.ts";
+import { persistRosterFile, planRosterAck, releaseRosterPins, rosterCursor, rosterKey as rosterKeyOf, rosterSupersedes, teamContentHash } from "./teams/roster-store.ts";
 import { memberLaunchHash } from "@cafe/protocol/cafe-file";
 import {
   ACK_TIMEOUT_MS,
@@ -2097,15 +2097,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.links.get(rec.host)?.peer.notify(method, { ...params, agentId });
   }
 
-  /**
-   * One digest per observer per channel while there is new activity (v4-11). It is assembled from the
-   * Threads this daemon can see; a child marks it partial because it sees only its own Host.
-   */
-  /** Content identity of a roster; an identical re-publish changes nothing (v4-13). */
-  private teamHash(rec: Pick<TeamRecord, "team" | "channel" | "members" | "removed" | "authoritative">): string {
-    return teamContentHash(rec);
-  }
-
   /** The compact roster in a `team/roster` update / `teamContext`. */
   private rosterEntries(rec: TeamRecord): TeamRosterEntry[] {
     const agents = this.registry.all().filter((r) => r.host === rec.host && r.team === rec.team && r.teamChannel === rec.channel);
@@ -2153,7 +2144,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private storeTeam(rec: TeamRecord, from?: Peer, opts: { skipAgentId?: string; requireDurable?: boolean } = {}): void {
     const key = rosterKey(rec);
     const current = this.teamRecords.get(key);
-    const contentHash = this.teamHash(rec);
+    const contentHash = teamContentHash(rec);
     if (!rosterSupersedes(current, rec, contentHash)) return;
     const next: TeamRecord = { ...rec, contentHash };
     if (opts.requireDurable) {
@@ -2213,69 +2204,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       throw new RpcError("bad_identity", "roster tombstones must belong to this authenticated Host and rosterRootId");
     }
 
-    const owned = [...this.teamRecords.values()].filter((record) =>
-      record.rosterRootId === request.rosterRootId && record.rosterOwnerHostId === peer.hostIdentity!.hostId);
-    const cursor = rosterCursor(this.teamRecords.values(), request.rosterRootId, peer.hostIdentity!.hostId);
-    const currentRevision = cursor.revision;
-    const currentHash = cursor.contentHash;
-    const requestHash = createHash("sha256").update(canonicalJson(request)).digest("hex");
-    // The same request replayed (a retry whose answer was lost) is an ack, not a second commit.
-    if (currentRevision === request.revision && currentHash === request.contentHash && cursor.requestHash === requestHash) {
-      return { status: "ack", rosterRootId: request.rosterRootId, revision: request.revision, contentHash: request.contentHash };
-    }
-
-    const occupied = this.teamRecords.get(rosterKey(request.roster));
-    if (occupied?.rosterRootId && occupied.rosterRootId !== request.rosterRootId) {
-      return { status: "conflict", reason: "destination_owned", rosterRootId: request.rosterRootId, revision: currentRevision, contentHash: currentHash };
-    }
-    if (currentRevision !== request.baseRevision || currentHash !== request.baseContentHash || request.revision !== request.baseRevision + 1) {
-      return { status: "conflict", reason: "stale_base", rosterRootId: request.rosterRootId, revision: currentRevision, contentHash: currentHash };
-    }
-
-    const next = new Map(this.teamRecords);
-    const changed: Array<{ previous?: TeamRecord; next: TeamRecord }> = [];
-    const tombstone = (previous: TeamRecord): TeamRecord => tombstoneOf(previous, request.revision, {
-      rosterOwnerHostId: peer.hostIdentity!.hostId,
-      rosterCasRevision: request.revision,
-      rosterCasContentHash: request.contentHash,
-      rosterCasRequestHash: requestHash,
-    });
-    for (const previous of owned) {
-      const renamed = !request.roster.removed && !previous.removed &&
-        (previous.team !== request.roster.team || previous.channel !== request.roster.channel);
-      if (renamed) {
-        const removed = tombstone(previous);
-        next.set(rosterKey(removed), removed);
-        changed.push({ previous, next: removed });
-      }
-    }
-    for (const requestedTombstone of request.tombstones) {
-      const key = rosterKey(requestedTombstone);
-      const previous = owned.find((record) => rosterKey(record) === key) ?? this.teamRecords.get(key);
-      if (!previous || previous.host !== host || (previous.rosterRootId && previous.rosterRootId !== request.rosterRootId) ||
-          (previous.rosterOwnerHostId && previous.rosterOwnerHostId !== peer.hostIdentity.hostId)) {
-        throw new RpcError("bad_request", "a roster tombstone must refer to a record owned by this authenticated Host and rosterRootId");
-      }
-      const removed = tombstone({ ...previous, rosterRootId: request.rosterRootId });
-      next.set(rosterKey(removed), removed);
-      changed.push({ previous, next: removed });
-    }
-    const priorAtKey = next.get(rosterKey(request.roster));
-    const committed: TeamRecord = {
-      ...request.roster,
-      rosterOwnerHostId: peer.hostIdentity.hostId,
-      contentHash: request.contentHash,
-      revision: request.revision,
-      rosterCasRevision: request.revision,
-      rosterCasContentHash: request.contentHash,
-      rosterCasRequestHash: requestHash,
-    };
-    next.set(rosterKey(committed), committed);
-    changed.push({ previous: priorAtKey, next: committed });
-    for (const [key, record] of next) {
-      if (record.rosterRootId !== request.rosterRootId || record.rosterOwnerHostId !== peer.hostIdentity.hostId) continue;
-      next.set(key, { ...record, rosterCasRevision: request.revision, rosterCasContentHash: request.contentHash, rosterCasRequestHash: requestHash });
-    }
+    const plan = planRosterAck(this.teamRecords, request, host, peer.hostIdentity.hostId);
+    if (plan.kind === "invalid") throw new RpcError("bad_request", plan.message);
+    if (plan.kind === "answer") return plan.result;
+    const { next, changed } = plan;
 
     // Persist the complete upsert+tombstone set before mutating memory or returning an acknowledgment.
     this.persistTeams([...next.values()]);
@@ -2287,7 +2219,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         if ((child.meta.features as string[] | undefined)?.includes("teams")) child.notify(Methods.teamUpsert, { team: item.next });
       }
     }
-    return { status: "ack", rosterRootId: request.rosterRootId, revision: request.revision, contentHash: request.contentHash };
+    return plan.result;
   }
 
   /** Find the nearest recorded roster owner for implicit sync when the file cannot be read. */
