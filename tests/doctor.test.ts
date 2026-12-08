@@ -84,7 +84,7 @@ describe("cafe doctor", () => {
     expect(r.stdout).toContain("cafe init");
   });
 
-  it("warns when the running daemon does not advertise features (v4-12)", async () => {
+  it("fails with the upgrade steps when the running daemon speaks another protocol (Round 94)", async () => {
     const server = createServer((req, res) => {
       const url = req.url ?? "/";
       res.setHeader("content-type", "application/json");
@@ -106,7 +106,8 @@ describe("cafe doctor", () => {
     writeFileSync(join(cwd, ".cafe"), "name: widgets\ndescription: answers widget questions\n");
 
     const r = await doctor(cwd, home, addr, userHome);
-    expect(r.stdout).toContain("does not advertise features");
+    expect(r.stdout).toContain("protocol_mismatch: oldbox (cafe 0.1.5) speaks protocol 1");
+    expect(r.stdout).toContain("npm i -g @blrbiran/cafe@latest");
   });
 
   // #262: the CLI used to forward only tls/tls-links/barista/root from /api/doctor and drop every
@@ -121,7 +122,7 @@ describe("cafe doctor", () => {
     const fake = createServer((req, res) => {
       res.setHeader("content-type", "application/json");
       if ((req.url ?? "").startsWith("/api/health")) {
-        return res.end(JSON.stringify({ ok: true, host: "hub", version: "0.2.0", isRoot: true, features: [] }));
+        return res.end(JSON.stringify({ ok: true, host: "hub", version: "0.2.0", protocolVersion: 2, isRoot: true, features: [] }));
       }
       if ((req.url ?? "").startsWith("/api/doctor")) {
         return res.end(JSON.stringify({
