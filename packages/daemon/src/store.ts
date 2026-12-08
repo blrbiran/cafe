@@ -106,7 +106,7 @@ export class Store {
   private afterCommitFailures = 0;
   private grouped = false;
   private draining = false;
-  /** The daemon opens its outbound gate here, after the group's after-commit actions. */
+  /** The daemon opens its outbound gate here, right after the group's COMMIT. */
   onGroupCommitted?: () => void;
   /** The daemon's fail-stop when a group's COMMIT fails. */
   onGroupFailed?: (error: Error) => void;
@@ -692,13 +692,17 @@ export class Store {
       this.onGroupFailed?.(error as Error);
       return;
     }
+    // The gate opens as soon as the COMMIT is done: the contract is "nothing leaves before its
+    // COMMIT", and the JSONL export is not the authority. Releasing only after the after-commit
+    // drain made the first frame of a group wait for every export in it (measured up to 50 ms
+    // under load, which tripped 300 ms test ack timeouts).
+    this.onGroupCommitted?.();
     this.draining = true;
     try {
       this.runAfterCommit();
     } finally {
       this.draining = false;
     }
-    this.onGroupCommitted?.();
   }
 
   /**
