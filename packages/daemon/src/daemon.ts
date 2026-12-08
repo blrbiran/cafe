@@ -114,6 +114,7 @@ import { closeNames, didYouMean } from "./suggest.ts";
 import { Peer, RpcError } from "@cafe/protocol/peer";
 import { type CafeConfig, diffConfig, loadConfig, saveConfig } from "./config.ts";
 import { identityOf, orderKeywords } from "./hints.ts";
+import { ObserverDigests } from "./services/observer-digest.ts";
 import { RoutingHints } from "./services/routing-hints.ts";
 import { Registry } from "./registry.ts";
 import { LlmRouter, RulesRouter, piComplete, type Router } from "./router.ts";
@@ -374,16 +375,6 @@ function effectiveAccessEntry(member: AccessMember, roster: readonly AccessMembe
   return access === "host-managed" ? {} : { access };
 }
 
-/** v4-26: a digest reply preview: replies longer than this keep their head and tail. */
-const DIGEST_PREVIEW_CHARS = 400;
-/** v4-26 (#289): first 120 + last 280 chars, so a failure at the end of a long reply is visible. */
-export function digestPreview(text: string): string {
-  if (text.length <= DIGEST_PREVIEW_CHARS) return text;
-  const head = text.slice(0, 120).replace(/[\uD800-\uDBFF]$/, "");
-  const tail = text.slice(-280).replace(/^[\uDC00-\uDFFF]/, "");
-  return `${head} … ${tail}`;
-}
-
 export class Daemon extends EventEmitter<DaemonEvents> {
   readonly config: CafeConfig;
   readonly store: Store;
@@ -555,8 +546,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private teamConflicts = new Set<string>();
   /** Tombstoned rosters already explained in the log (one line per roster, not per reconnect). */
   private teamRemovedLogged = new Set<string>();
-  /** When a child takes over digests after losing the Root, new channels start from here (v4-13). */
-  private digestTakeoverAt?: number;
   /** Rosters survive a daemon restart; the Root replays them on reconnect. */
   private teamsFile: string;
   private loadedTeamRecords = false;
@@ -607,14 +596,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private pruneTimer?: ReturnType<typeof setTimeout>;
   private pruneInterval?: ReturnType<typeof setInterval>;
   private stagingTimer?: ReturnType<typeof setInterval>;
-  private digestTimer?: ReturnType<typeof setInterval>;
-  private digestSeq = 0;
-  /** channel → last digest timestamp. Persisted: a restarted daemon must not re-emit stored activity. */
-  private digestSince = new Map<string, number>();
-  /** #132: the last Thread a channel's digest covered at `digestSince` (the cursor's tie-breaker). */
-  private digestSinceThread = new Map<string, string>();
-  /** v4-25: the waiting set last sent per channel, so a steady dialog is not re-sent every interval. */
-  private digestWaitingSig = new Map<string, string>();
+  /** Round 92 (#319 v9 S1): the per-channel observer digests and their persisted cursors. */
+  readonly digests: ObserverDigests;
   private followupProjectionTimer?: ReturnType<typeof setInterval>;
   private followupProjectionCursor?: { createdAt: number; threadId: string };
 
@@ -652,10 +635,23 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         // no saved rosters yet
       }
       // Digest cursors survive a restart; otherwise stored activity would be re-emitted (v4-11 review).
-      const savedDigests = this.store.getKv<Record<string, number>>("digestSince");
-      if (savedDigests) for (const [channel, ts] of Object.entries(savedDigests)) if (typeof ts === "number") this.digestSince.set(channel, ts);
-      const savedTies = this.store.getKv<Record<string, string>>("digestSinceThread");
-      if (savedTies) for (const [channel, id] of Object.entries(savedTies)) if (typeof id === "string" && this.digestSince.has(channel)) this.digestSinceThread.set(channel, id);
+      // Every dependency is read when it is used (#319 v9 rule 6): `supervisor` is assigned after this
+      // constructor, and a captured value would silently drop headless dialog cancellations.
+      this.digests = new ObserverDigests({
+        changedIn: (channel, after, limit) => this.store.threads.listInByContentAfter(channel, after, limit),
+        kv: { get: (key) => this.store.getKv(key), set: (key, value) => this.store.setKv(key, value) },
+        registry: () => this.registry,
+        role: () => ({ isRoot: this.isRoot, rootOnline: this.rootOnline, host: this.host }),
+        connected: (r) => {
+          const peer = r.host === this.host ? this.agents.get(r.agentId) : this.children.get(r.host);
+          return !!peer && !peer.isClosed;
+        },
+        latestReply: (meta) => this.fullLatestReply(meta),
+        takeDialogCancellations: (channel) => this.supervisor?.takeDialogCancellations?.(channel) ?? [],
+        notify: (agentId, digest) => this.notifyAgent(agentId, Methods.channelDigest, { digest }),
+        log: (message) => this.log(message),
+      });
+      this.digests.load();
       // Every SSE stream and Web UI attaches a "thread" listener; the default limit of 10 is far below
       // normal use (one tab per Thread, `cafe tail`, MCP) and the warning was hidden by --no-warnings (#70).
       this.setMaxListeners(0);
@@ -782,14 +778,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         }
       }, 24 * 3600_000);
       this.stagingTimer.unref?.();
-      this.digestTimer = setInterval(() => {
-        try {
-          this.emitDigests();
-        } catch (err) {
-          this.log(`digest failed: ${(err as Error).message}`);
-        }
-      }, this.timing.digestIntervalMs);
-      this.digestTimer.unref?.();
+      this.digests.start(this.timing.digestIntervalMs);
       this.followupProjectionTimer = setInterval(() => {
         try {
           const batch = recoverFollowupBatch(this.store, { limit: 16, after: this.followupProjectionCursor, incompleteOnly: true, addressOf: (agentId) => this.registry.get(agentId)?.address });
@@ -2238,110 +2227,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * One digest per observer per channel while there is new activity (v4-11). It is assembled from the
    * Threads this daemon can see; a child marks it partial because it sees only its own Host.
    */
-  private emitDigests(): void {
-    // v4-13: the Root publishes the complete network view while it is online; a child only takes
-    // over when the Root is offline (its digest is then `partial`). This is one publisher per
-    // observer, with the complete view whenever one exists (#109).
-    if (!this.isRoot && this.rootOnline) return;
-    // The Root sees every observer and the complete network, so it publishes for all of them; a
-    // child only publishes for observers registered on itself, and only while the Root is away.
-    const observers = this.registry.all().filter((r) => r.observer && (this.isRoot || r.host === this.host));
-    if (!observers.length) return;
-    const channels = [...new Set(observers.flatMap((r) => channelsOf(r)))];
-    let moved = false;
-    for (const channel of channels) {
-      // A child that just took over starts from the takeover moment instead of replaying what the
-      // Root already covered. Its existing cursors are moved forward in setRootOnline(false).
-      const since = this.digestSince.get(channel) ?? this.digestTakeoverAt ?? 0;
-      // #261: content activity, not raw activity — a heartbeat must not re-open a Thread.
-      // #132: oldest first after the composite cursor (at, threadId): the 20 oldest changes are
-      // shown, the cursor advances exactly past them, and everything newer (ties at the same
-      // millisecond and a backlog beyond this 200-row page included) follows on the next interval.
-      const changed = this.store.threads.listInByContentAfter(channel, { at: since, threadId: this.digestSinceThread.get(channel) ?? "" }, 200);
-      // v4-25: who is waiting at a dialog, read from the Registry now. It is not Thread content and
-      // never moves the cursor (#261); a change in it alone is worth one digest, a steady state is not.
-      const waiting = this.registry.all()
-        .filter((r) => r.waitingFor && r.status !== "offline" && channelsOf(r).includes(channel))
-        .map((r) => ({ agentId: r.agentId, address: r.address, ...r.waitingFor! }));
-      const waitingSig = JSON.stringify(waiting.map((w) => [w.agentId, w.since]));
-      const waitingChanged = waitingSig !== (this.digestWaitingSig.get(channel) ?? "[]");
-      this.digestWaitingSig.set(channel, waitingSig);
-      // A shrinking set is news too (a dialog was answered): it stops a pending observer wake.
-      // Do not consume a local notice just because an offline observer is still in the registry.
-      const channelObservers = observers.filter((r) => channelsOf(r).includes(channel));
-      const reachable = channelObservers.filter((r) => {
-        const peer = r.host === this.host ? this.agents.get(r.agentId) : this.children.get(r.host);
-        return r.status !== "offline" && peer && !peer.isClosed;
-      });
-      const headlessDialogCancellations = reachable.length ? this.supervisor?.takeDialogCancellations?.(channel) ?? [] : [];
-      if (!changed.length && !waitingChanged && !headlessDialogCancellations.length) continue;
-      const visible = changed.slice(0, 20);
-      const omitted = changed.slice(20);
-      const overflow = omitted.length > 0;
-      const digest: ChannelDigest = {
-        digestId: `${this.host}:${++this.digestSeq}`,
-        channel,
-        since,
-        threads: visible.map((m) => ({
-          threadId: m.threadId,
-          orderId: m.orderId,
-          status: m.status,
-          from: m.from,
-          summary: m.summary,
-          targets: m.targets,
-          replies: (m.replies ?? []).length,
-          declined: (m.declines ?? []).length,
-          ...(m.closedAt ? { closedAt: m.closedAt } : {}),
-          ...(m.parentThreadId ? { parentThreadId: m.parentThreadId } : {}),
-          // #123: an observer needs to see who last spoke and roughly what, not only counts.
-          ...(() => {
-            // v4-26 (#289): the meta keeps only 600 chars of a reply; read the whole one from the
-            // journal, and keep both ends — the tail is where errors and verdicts usually are.
-            const latest = this.fullLatestReply(m);
-            if (!latest) return {};
-            const { reply, eventId } = latest;
-            const clipped = reply.text.length > DIGEST_PREVIEW_CHARS;
-            return {
-              lastReplier: reply.agentId,
-              lastReplierAddress: reply.address ?? this.registry.get(reply.agentId)?.address,
-              lastReplyAt: reply.at,
-              lastReplyText: clipped ? digestPreview(reply.text) : reply.text,
-              ...(eventId ? { lastReplyEventId: eventId } : {}),
-              ...(reply.source ? { lastReplySource: reply.source } : {}),
-              ...(clipped || !eventId ? { lastReplyTruncated: true } : {}),
-              ...(clipped && eventId ? { lastReplyLength: reply.text.length } : {}),
-            };
-          })(),
-        })),
-        omitted: omitted.length,
-        ...(omitted.length ? { omittedThreadIds: omitted.map((m) => m.threadId) } : {}),
-        omittedFailures: omitted.flatMap((m) =>
-          m.status === "failed" && m.closedAt !== undefined && m.orderId
-            ? [{ threadId: m.threadId, orderId: m.orderId, status: "failed" as const, summary: m.summary, closedAt: m.closedAt }]
-            : [],
-        ),
-        ...(this.isRoot ? {} : { partial: true }),
-        // A cancellation-only digest must not turn an unchanged wait into a new actionable alert.
-        ...((waitingChanged || (changed.length && waiting.length)) ? { waiting } : {}),
-        ...(headlessDialogCancellations.length ? { headlessDialogCancellations } : {}),
-      };
-      for (const rec of channelObservers) this.notifyAgent(rec.agentId, Methods.channelDigest, { digest });
-      if (!visible.length) continue;
-      // A channel cursor is global (one digest per channel per interval); persisting it is what
-      // stops a restart from replaying stored activity to a new observer (v4-11 review).
-      // #132: advance exactly past the newest Thread shown (time AND id), never to "now": a Thread
-      // tied at that millisecond, or written between the read and now, is still ahead of the cursor.
-      const lastShown = visible.at(-1)!;
-      this.digestSince.set(channel, lastShown.contentActivityAt ?? lastShown.lastActivityAt ?? since);
-      this.digestSinceThread.set(channel, lastShown.threadId);
-      moved = true;
-    }
-    if (moved) {
-      this.store.setKv("digestSince", Object.fromEntries(this.digestSince));
-      this.store.setKv("digestSinceThread", Object.fromEntries(this.digestSinceThread));
-    }
-  }
-
   /** Content identity of a roster; an identical re-publish changes nothing (v4-13). */
   private teamHash(rec: Pick<TeamRecord, "team" | "channel" | "members" | "removed" | "authoritative">): string {
     return teamContentHash(rec);
@@ -7642,14 +7527,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     else this.rootConnectedAddr = undefined;
     // v4-13 digest handover: the Root publishes while connected. When a child takes over, start
     // from now instead of replaying activity the Root already summarized (#109).
-    if (online) this.digestTakeoverAt = undefined;
-    else if (!this.isRoot && !this.stopped) {
-      this.digestTakeoverAt = Date.now();
-      for (const ch of this.digestSince.keys()) this.digestSince.set(ch, this.digestTakeoverAt);
-      this.digestSinceThread.clear();
-      this.store.setKv("digestSince", Object.fromEntries(this.digestSince));
-      this.store.setKv("digestSinceThread", {});
-    }
+    // `!this.stopped`: this runs from the uplink's close handler, which can fire after stop() closed
+    // the Store (review I4).
+    if (online) this.digests.rootRegained();
+    else if (!this.isRoot && !this.stopped) this.digests.rootLost();
     this.daemonRecords.set("__root__", rec);
     if (!online) {
       // Remote agents become unreachable unless their Daemon can be reached directly (ADR-0004).
@@ -8487,7 +8368,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     clearTimeout(this.pruneTimer);
     clearInterval(this.pruneInterval);
     clearInterval(this.stagingTimer);
-    clearInterval(this.digestTimer);
+    this.digests?.stop();
     clearInterval(this.followupProjectionTimer);
     clearInterval(this.lagTimer);
     clearInterval(this.leafTimer);

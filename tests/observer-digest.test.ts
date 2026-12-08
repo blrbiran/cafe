@@ -103,14 +103,14 @@ describe("observer digests and channel history (v4-11)", () => {
       targets: [], status: "done", summary: `q${i}`, summaryTurn: 1, createdAt: base + i, lastActivityAt: base + i,
       file: `/nonexistent/${id}.jsonl`, turns: 1, replies: [], declines: [], channel: "team",
     } as any));
-    (d.daemon as any).emitDigests();
+    d.daemon.digests.emit();
     await waitFor(() => digests.length >= 1, 5000);
     expect(digests[0]!.threads).toHaveLength(20);
     // #132: the omitted ids come with the digest, so the observer can open them directly.
     expect(digests[0]!.omittedThreadIds).toHaveLength(5);
     const visibleIds = new Set(digests[0]!.threads.map((entry) => entry.threadId));
     expect(digests[0]!.omittedThreadIds!.every((id) => !visibleIds.has(id))).toBe(true);
-    (d.daemon as any).emitDigests();
+    d.daemon.digests.emit();
     await waitFor(() => digests.length >= 2, 5000);
     const seen = new Set(digests.flatMap((digest) => digest.threads.map((entry) => entry.threadId)));
     expect(ids.every((id) => seen.has(id))).toBe(true);
@@ -139,7 +139,7 @@ describe("observer digests and channel history (v4-11)", () => {
       const rounds = Math.ceil(count / 20) + 2;
       for (let i = 0; i < rounds; i++) {
         const before = digests.length;
-        (d.daemon as any).emitDigests();
+        d.daemon.digests.emit();
         await new Promise((r) => setTimeout(r, 30));
         if (digests.length === before) break;
       }
@@ -161,7 +161,7 @@ describe("observer digests and channel history (v4-11)", () => {
     cleanup.push(() => c.close());
 
     const failures = await Promise.all(Array.from({ length: 25 }, (_, i) => c.ask({ body: `failure ${i}`, to: "offline-worker", channel: "team" })));
-    (d.daemon as any).emitDigests();
+    d.daemon.digests.emit();
     await waitFor(() => digests.some((digest) => digest.omitted === 5), 5000);
     const digest = digests.find((entry) => entry.omitted === 5)!;
     const visible = digest.threads.map((entry) => entry.orderId);

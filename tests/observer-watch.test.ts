@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { digestThreadLine, renderTeamPlaybook, type ChannelDigest } from "@cafe/protocol";
-import { digestPreview } from "../packages/daemon/src/daemon.ts";
+import { digestPreview } from "../packages/daemon/src/services/observer-digest.ts";
 import { defaultAccessNotice, memberAccessNote } from "../packages/cli/src/team-roster.ts";
 
 /** v4-26 (#289/#290): what an observer's watch means, and how it records. */

@@ -394,7 +394,7 @@ describe("pi extension", () => {
     const { pi, c, root } = await setup(60_000);
     pi.setIdle(false);
     const failures = await Promise.all(Array.from({ length: 100 }, (_, i) => c.ask({ body: `failure ${i}`, to: "offline-worker", channel: "demo" })));
-    (root.daemon as any).emitDigests();
+    root.daemon.digests.emit();
     await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-digest" && s.message.details.digest.omittedFailures?.length === 80), 5000);
     const digest = pi.sent.find((s) => s.message.customType === "cafe-digest")!.message.details.digest;
 
@@ -1090,7 +1090,7 @@ describe("pi extension under oh-my-pi", () => {
     await pi.fire("message_end", { type: "message_end", message: asCustom(orders(pi)[0]!) }, dir);
     const task = await c.ask({ body: "Check parser", to: "worker", channel: "demo" });
     expect((await untilClosed(c, task.threadId, task.orderId)).map(({ event }) => event)).toContainEqual(expect.objectContaining({ type: "order.replied", final: true }));
-    (root.daemon as any).emitDigests();
+    root.daemon.digests.emit();
     await waitFor(() => pi.sent.some((s) => s.message.customType === "cafe-digest" && s.message.content.includes(task.orderId)));
     const digest = pi.sent.find((s) => s.message.customType === "cafe-digest" && s.message.content.includes(task.orderId));
     expect(digest?.options).toEqual({ triggerTurn: false, deliverAs: "nextTurn" });
