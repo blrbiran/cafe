@@ -38,3 +38,16 @@ Neither removing nor scoping the env copy isolates a worker while the token stay
 - CRITICAL adopted: the change is described as hygiene, not isolation. Real isolation needs one of: (a) stop returning the token on loopback `GET /api/settings` (the #249 Web convenience) and keep it out of files the agent's user can read; (b) run workers as a separate OS user or in a sandbox; (c) stop trusting loopback (per-connection credentials for agents). Each changes product behaviour and is a user decision.
 - IMPORTANT adopted: loopback trust means workers are not isolated from each other (any local process can claim an agent identity at `initialize`). A same-host reverse proxy would make remote traffic look like loopback; that risk predates this change.
 - MINOR adopted: the classification test reads only literal `process.env.CAFE_*`/`env.CAFE_*` names; a dynamically built name escapes it. `CAFE_HOME`, `CAFE_HOST_AGENT` and `CAFE_DISCOVERY` are inherited deliberately (decision a), noted in the classification.
+
+## 7. Closing the `/api/settings` path: the premise did not hold (Round 93)
+
+The decision after batch six was "return the token only with the operator credential (the Web already has an operator credential mechanism)". Checked against the code, the Web has **no** operator credential: `packages/web/src` never sends `x-cafe-operator-key`; every operator action in the Web is either loopback-trusted or refers the person to the CLI. And the token reaches loopback callers by **two** routes, not one:
+
+- `GET /api/settings` returns `token` to any loopback caller (#249: Settings shows and copies it);
+- `POST /api/host/join-command` (loopback, Root only) returns commands carrying `--token` **and mints a one-use enrolment invite** (#247: the join command runs as copied).
+
+Gating both on the operator credential therefore removes the Web's token display and its runnable join command — a product change the decision did not intend. Not implemented; the options are put to the user (handoff, Round 93):
+
+1. **A Web operator session**: `cafe web` (new) opens the browser with a one-time ticket derived from the operator key; the daemon exchanges it for an HttpOnly, SameSite=Strict session cookie; token reveal and join-command minting require operator key or session. Keeps #249/#247; a worker can still obtain it by reading the operator key file (the documented same-user boundary). Cost: a small session subsystem and a new command.
+2. **Gate both routes on the operator header only**: the Web shows the mask and tells the person to run `cafe config get token` / `cafe host invite`. Simplest, regresses #249/#247.
+3. **Keep loopback trust, document it**: loopback = the same-user boundary already accepted for the config file; no product change, no isolation gain.

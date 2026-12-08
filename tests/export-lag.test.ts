@@ -30,6 +30,8 @@ function fresh(): { store: Store; home: string } {
 
 /** The full-table answer the counter must match, computed independently of it. */
 function oracle(store: Store): number {
+  // Round 93: the export watermark rides the next transaction; the table answer needs it written.
+  store.flushWatermarks();
   const db = (store as unknown as { db: { prepare(sql: string): { get(): unknown } } }).db;
   const row = db.prepare(
     `SELECT COALESCE(SUM(MAX(0, (SELECT COALESCE(MAX(e.seq), 0) FROM events e WHERE e.thread_id = j.thread_id) - j.export_seq)), 0) AS n
@@ -58,7 +60,7 @@ describe("the export backlog counter matches the table on every path (#319 v8 A8
     const file = store.threadFile("t1", at);
     store.putThread({ ...thread("t1", "o1"), file } as never);
     for (let i = 1; i <= 3; i++) store.appendEvent(file, replied(i, "t1", "o1"));
-    // Each append lands in the file synchronously (export is inline), so the backlog is 0.
+    // Each append lands in the file right after its commit (an after-commit action), so the backlog is 0.
     expect(store.eventsMetrics().exportLagSeq).toBe(oracle(store));
   });
 
@@ -68,6 +70,7 @@ describe("the export backlog counter matches the table on every path (#319 v8 A8
     store.putThread({ ...thread("t1", "o1"), file } as never);
     store.appendEvent(file, created("t1", "o1"));
     // Simulate an export that never landed: rewind the watermark behind the events.
+    store.flushWatermarks();
     const db = (store as unknown as { db: { prepare(sql: string): { run(...a: unknown[]): void } } }).db;
     db.prepare("UPDATE journal_export SET export_seq = 0 WHERE thread_id = ?").run("t1");
     // The counter was not told, so it now under-reports — this test documents that the counter is a
@@ -95,6 +98,7 @@ describe("the export backlog counter matches the table on every path (#319 v8 A8
     const file = store.threadFile("t1", at);
     store.putThread({ ...thread("t1", "o1"), file } as never);
     store.appendEvent(file, created("t1", "o1"));
+    store.flushWatermarks();
     const db = (store as unknown as { db: { prepare(sql: string): { run(...a: unknown[]): void } } }).db;
     db.prepare("UPDATE journal_export SET export_seq = 0 WHERE thread_id = ?").run("t1");
     store.close();

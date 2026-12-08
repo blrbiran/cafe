@@ -159,13 +159,14 @@ describe("a metadata write assigns only what changed, in one commit (#319 v9)", 
   it("moves a changed status, channel and parent, and runs as one transaction", () => {
     const store = fresh();
     store.putThread(thread("t1"));
-    const db = (store as unknown as { db: { exec(sql: string): void; prepare(sql: string): { get(...a: unknown[]): unknown } } }).db;
-    const exec = db.exec.bind(db);
+    const db = (store as unknown as { db: { prepare(sql: string): { get(...a: unknown[]): unknown } } }).db;
+    // Round 93: transaction control runs through the statement cache (`Store.control`).
+    const prepare = db.prepare.bind(db);
     const begins: string[] = [];
-    db.exec = (sql: string) => { if (/^BEGIN/.test(sql)) begins.push(sql); exec(sql); };
+    db.prepare = (sql: string) => { if (/^BEGIN/.test(sql)) begins.push(sql); return prepare(sql); };
     try {
       store.putThread(thread("t1", { status: "done", channel: "ops", parentThreadId: "p" }));
-    } finally { db.exec = exec; }
+    } finally { db.prepare = prepare; }
     expect(begins).toHaveLength(1);
     expect(db.prepare("SELECT status, channel, parent_thread_id FROM threads WHERE thread_id = ?").get("t1"))
       .toEqual({ status: "done", channel: "ops", parent_thread_id: "p" });

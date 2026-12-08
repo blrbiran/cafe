@@ -296,7 +296,7 @@ type RecordEventOptions = { skipTrack?: boolean; from?: Peer; replaying?: boolea
  * Round 85: whether the assignment append committed. The SQLite transaction is the commit point, so
  * there are two outcomes — committed, or thrown before the commit — and no "unknown" state. The
  * witness records the first so a later failure in the same call does not redispatch an event that
- * is already durable.
+ * is already durable. Round 93: it is set only after the event's transaction commits.
  */
 type AssignmentAppendWitness = { state: "unwritten" | "appended" };
 type WrittenEvent = {
@@ -5313,7 +5313,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   recoverySkippedMirrors = 0;
   /** #154: `recover()`'s return value, kept so /api/health can show it without re-running recovery. */
   recoveredOpenOrders = 0;
-  private stats = { events: 0, appendBytes: 0, metaWrites: 0, metaBytes: 0, snapshotMs: 0, };
+  private stats = { events: 0, metaWrites: 0, metaBytes: 0, snapshotMs: 0, };
   private loopLagMs = 0;
   /** Live SSE/WebSocket clients, maintained by the server (#70). */
   readonly streamCounts = { sse: 0, ws: 0 };
@@ -5389,11 +5389,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * display name, for both local and relayed rows). `Store` derives it; passing `this.hostId` here
    * would relabel a relayed event as ours and collide with the sender's own numbering.
    */
-  private appendEvent(file: string, env: ThreadEnvelope): number {
-    const written = this.store.appendEvent(file, env);
-    this.stats.appendBytes += written;
+  private appendEvent(file: string, env: ThreadEnvelope): void {
+    this.store.appendEvent(file, env);
     this.stats.events++;
-    return written;
   }
 
   /** Write Thread metadata, keeping the write counters for /api/health. */
@@ -5449,7 +5447,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // *Total are what the database holds, last* time the most recent operation. The unscoped
       // names below are the same values, kept for one release for existing readers.
       eventsSinceStart: this.stats.events,
-      appendBytesSinceStart: this.stats.appendBytes,
+      // Round 93: the export is an after-commit action, so the Store counts its bytes.
+      appendBytesSinceStart: this.store.exportedBytes,
       metaWritesSinceStart: this.stats.metaWrites,
       metaBytesSinceStart: this.stats.metaBytes,
       threadsTotal: threads,
@@ -5458,6 +5457,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       lastSearchMs: this.retention.lastSearchMs(),
       threads,
       ...this.stats,
+      appendBytes: this.store.exportedBytes,
       eventLoopLagMs: this.loopLagMs,
       cachedThreads: this.metas.size,
       cachedOrders: this.knownOrders.size,
@@ -5796,42 +5796,38 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     let meta = this.updateMeta(env);
     let projectionPersisted = false;
-    // Keep `cafe search` current without rescanning JSONL (#34); the index is best-effort.
-    try {
-      this.store.search.indexEvent(env, (id) => this.registry.get(id)?.address ?? id);
-    } catch (err) {
-      this.log(`search index: ${(err as Error).message}`);
-    }
-    // Attachments live on their origin Host. Elsewhere they are metadata only,
-    // but the row is needed so the local Web/CLI can proxy the download.
-    const carried = env.event.type === "order.created" || env.event.type === "order.replaced"
-      ? env.event.order.attachments : orderReplyView(env.event)?.attachments;
-    for (const a of carried ?? []) {
-      if (!a.host || a.host === this.host || this.store.artifacts.get(a.id)) continue;
-      this.store.artifacts.put({ id: a.id, threadId: env.threadId, host: a.host, name: a.name, mime: a.mime, size: a.size, sha256: a.sha256, createdAt: env.at });
-    }
-    // The Customer's own daemon pulls reply/order blobs in the background, so a
-    // download still works after the origin Host goes offline again.
-    if (meta?.from.host === this.host) for (const a of carried ?? []) this.artifacts.enqueue(a, env.threadId);
-    if (meta) {
+    let appended = false;
+    // Round 93 (events/journal core §3.4): everything durable below is one transaction — one commit
+    // per recorded event instead of ~4. The export reaches the file after COMMIT (Store.afterCommit)
+    // and publication follows in `consumeRecordedEvent`, so a subscriber never sees an uncommitted
+    // event. `order.replaced` is excluded: `finishTracking` above may already have published.
+    const durable = () => {
+      // Keep `cafe search` current without rescanning JSONL (#34); the index is best-effort, and its
+      // own savepoint keeps a failed index write from committing half of itself with the event.
+      try {
+        this.store.transaction(() => this.store.search.indexEvent(env, (id) => this.registry.get(id)?.address ?? id));
+      } catch (err) {
+        this.log(`search index: ${(err as Error).message}`);
+      }
+      // Attachments live on their origin Host. Elsewhere they are metadata only,
+      // but the row is needed so the local Web/CLI can proxy the download.
+      const carried = env.event.type === "order.created" || env.event.type === "order.replaced"
+        ? env.event.order.attachments : orderReplyView(env.event)?.attachments;
+      for (const a of carried ?? []) {
+        if (!a.host || a.host === this.host || this.store.artifacts.get(a.id)) continue;
+        this.store.artifacts.put({ id: a.id, threadId: env.threadId, host: a.host, name: a.name, mime: a.mime, size: a.size, sha256: a.sha256, createdAt: env.at });
+      }
+      // The Customer's own daemon pulls reply/order blobs in the background, so a
+      // download still works after the origin Host goes offline again.
+      if (meta?.from.host === this.host) for (const a of carried ?? []) this.artifacts.enqueue(a, env.threadId);
+      if (!meta) return;
       // Heartbeats renew leases and remain visible live. Recovery only needs durable acks.
       if (disposition === "persist") {
         const seqBefore = replacementAppend?.seqBefore ?? this.store.lastSeq(env.threadId);
+        if (!replacementAppend) this.appendEvent(meta.file, env);
+        appended = true;
         try {
-          if (!replacementAppend) this.appendEvent(meta.file, env);
-          if (witness) witness.state = "appended";
-        } catch (error) {
-          // The transaction is the commit point: a throw can arrive after it committed (a later step
-          // in the same call failed), and the authority is the only thing that can tell. If the event
-          // is there the assignment must not be dispatched a second time; if it is not, nothing was
-          // written and the retry is safe.
-          if (witness && this.store.findEventById(meta.file, env.eventId)) witness.state = "appended";
-          throw error;
-        }
-        kind = "appended";
-        if (rememberAfterAppend) this.rememberEvent(env.eventId);
-        try {
-          const projected = projectFollowupEvent(this.store, meta, env, seqBefore, this.store.lastSeq(env.threadId), (agentId) => this.registry.get(agentId)?.address);
+          const projected = this.store.transaction(() => projectFollowupEvent(this.store, meta!, env, seqBefore, this.store.lastSeq(env.threadId), (agentId) => this.registry.get(agentId)?.address));
           if (projected) {
             meta = projected;
             this.metas.set(meta.threadId, meta);
@@ -5852,11 +5848,31 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       } else {
         this.scheduleMeta(meta);
       }
+    };
+    try {
+      if (replacementAppend) durable();
+      else this.store.transaction(durable);
+    } catch (error) {
+      // Review C1: nothing may claim the event landed unless it committed. The id remembered before
+      // the transaction is forgotten again, so a retry is not dropped as a duplicate; the witness is
+      // set only below, after COMMIT. A throw after the replacement's own commit is told apart by
+      // the authority, as before.
+      if (!rememberAfterAppend) this.seen.delete(env.eventId);
+      if (witness && meta && this.store.findEventById(meta.file, env.eventId)) witness.state = "appended";
+      throw error;
+    }
+    if (appended) {
+      kind = "appended";
+      if (witness) witness.state = "appended";
+      if (rememberAfterAppend) this.rememberEvent(env.eventId);
     }
     return { kind, env, meta, tracking };
   }
 
   private consumeRecordedEvent({ env, meta, tracking }: WrittenEvent, opts: RecordEventOptions): void {
+    // Round 93 (review): publication must follow the commit; a nested publish inside an open
+    // transaction is a programming error, not a state to tolerate.
+    if (this.store.inTransaction) throw new Error(`publication inside an open transaction: ${env.eventId}`);
     this.publishRecordedEvent(env, meta, opts);
     const event = env.event;
     if (tracking && event.type === "order.replied") this.acceptAgentFinal(tracking, env);

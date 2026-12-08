@@ -121,6 +121,7 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 ## 4. Decisions you must not silently undo
 
+- **Round 93: one transaction per recorded event.** The SQLite commit is the commit point; the JSONL export is an after-commit action; the export watermark rides the next transaction (it may lag in memory, import heals a lost one). Do not add a standalone autocommit on the event path, do not publish inside a transaction, and do not set "landed" in-memory state (witness, `seen`) before the commit.
 - Terminology is fixed in `GLOSSARY.md`. Do not use "producer" or "consumer".
 - ADR-0001: the Root relays every Order while online and does not re-route. ADR-0002: Registry replication, routing at the origin. ADR-0003: JSONL + SQLite. **ADR-0004: direct links only while the Root is offline**, backfill on return. **ADR-0005: Codex / Claude Baristas are Bridges; read-only by default, never full access; Claude uses the local login with `--setting-sources user` (`--bare` with an API key); session mapping lives in the Daemon.** **ADR-0006: running Claude Code sessions join through a mod (not channels), automatically in a dir with a Barista `.cafe`, `/cafe off` pauses; running Codex sessions through `thread/queue/add` (`--tui`); both use the session's own permissions (approvals stay with the person), and an Order not started within 120 s is withdrawn and declined as unavailable.**
 - Every running instance is its own Agent, including two in the same directory.
@@ -260,6 +261,18 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 ## 5. Waiting on the user (start the next session here)
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
+
+### Round 93 — events/journal 核心：每个事件一次提交（#319，spec 经独立评审）
+
+- **Resume here.** 先看 [events/journal 核心 spec](../superpowers/specs/2026-12-08-events-journal-core-design.md)（§2 是不变的崩溃顺序契约，§6 是评审逐条采纳）。接手时现查 `git log --oneline -10`、`git status -sb`。
+- **做了什么：** `Store.transaction` 嵌套改为 SAVEPOINT（去掉了「tx 体内不得吞嵌套写异常」这条隐患）；`Store.afterCommit` 让导出在最外层 COMMIT 之后执行、ROLLBACK 时丢弃；导出水位不再单独 UPDATE，而是留在内存、由下一个事务顺带写入（关闭时也会写；没有空闲定时器），热路径读穿内存值；`writeRecordedEvent` 的持久部分（追加、搜索索引、附件行、跟进投影、创建/关闭时的 `putThread`）合成一个事务，`order.replaced` 除外（它的 `finishTracking` 可能先发布）。发布仍在提交之后，`consumeRecordedEvent` 在事务内被调用会直接抛错（守卫）。
+- **实测（计数门禁，不计时）：** 一次本地 Order 往返 7 个事件，提交 27 → **11** 次（每事件 3.86 → 1.57；事件路径正好 1 次，其余 4 次是注册表保存和发布阶段的结果行）。`tests/commits-per-event.test.ts` 按语句断言形状。
+- **语义变化（有意、更严格）：** 追加之后的步骤失败时，事件与其投影一起回滚，不再出现「已提交但调用失败」。以前靠「追加后抛异常」模拟崩溃的 4 个测试改为在提交之后（`consumeRecordedEvent`）模拟；`host-assignment-relay` 的 `complete` 分支现在与 `unwritten` 相同（回滚、换新 id 重试）。崩溃恢复代码不变，仍有用例覆盖。
+- **崩溃窗口：** 内存水位在崩溃中丢失，等同于原有的「文件领先于行」窗口：签名不符 → 幂等重导入 → `export_seq` 提到文件末 seq，不写重复行（`tests/journal-core.test.ts` 覆盖：重开、第二个 Store 同时写、删除后重建、回滚不导出、savepoint 回滚）。
+- **性能 A/B：** `perf-p99 --quick` 交错 4 对（外部负载 10–25，来自其他项目的测试；第 1 对两臂负载差 25 对 14，不计）：负载相近的 3 对吞吐 68.9 → 70.9 单/秒、往返 p50 77.6 → 74.5 ms，在噪声内；**无回退，端到端收益在 quick 规模下不可分辨**。测量窗口剖析：起初 `exec` 占比反而 17 → 21%（新增的 SAVEPOINT/RELEASE 每次 `exec` 都要解析 SQL），把事务控制改走语句缓存（`Store.control`）后，SQLite 控制+写合计 32.0 → 29.3%，窗口样本 613 → 577（约 -6%），单次 A/B 66.7 → 72.7 单/秒。如实：省掉的是提交次数和 CPU，不是并发下的排队主因；下一个杠杆要重新剖析（`get`/`all` 读、`writev` 写帧）。
+- **需要你判断（未做）：** 见文末/聊天：① `/api/settings` 收口的前提不成立（Web 没有 operator 凭据，且 `join-command` 也会给出 token 并签发邀请），三个方案写在 [worker 凭据 spec §7](../superpowers/specs/2026-12-08-worker-credential-design.md)；② 是否仍要退役 `pending_events`。
+- **门禁：** 全量 324 文件 / 1,934 通过 / 2 跳过；typecheck（含 scripts）；`routing:eval` 67/67；`authority-drill` 11/11；`test:release` 19/19。
+- **下一轮入口（不需要等人）：** ① teams G3（supervisor 接管）；② 命名（spec 先定 `hostAliases/displayName` 归属）；③ Supervisor 类；④ `order.replaced` 路径也并入单事务（需先把 `finishTracking` 的发布移到提交后）。
 
 ### Round 92 — #319 v9（启动/读/扇出热点 + 统一出站视图 + store 十个领域 + 路由表 + daemon.ts 四个服务 + cli/supervisor 拆分 + 债务门禁，含两次独立评审）
 

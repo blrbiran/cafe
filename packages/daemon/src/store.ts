@@ -96,6 +96,18 @@ export class Store {
   private readonly exportLagRows = new Map<string, number>();
   private exportLagSeeded = false;
   private importSkipped = 0;
+  /** Open SAVEPOINT depth inside the outermost transaction (names stay unique). */
+  private savepoints = 0;
+  /** After-commit actions queued by the open transaction, in order (§3.2). */
+  private readonly committed: Array<() => void> = [];
+  private afterCommitFailures = 0;
+  /** Bytes the export wrote since this Store opened (health only; nothing branches on it). */
+  exportedBytes = 0;
+  /**
+   * Round 93 (§3.3): export watermarks written to the file but not yet to `journal_export`. They
+   * describe bytes this process wrote itself, so they are never staler than the row.
+   */
+  private readonly pendingWatermarks = new Map<string, { exportSeq: number; signature: string; size: number }>();
   private importConflicts = 0;
   private externalAppends = 0;
   /** Optional diagnostic sink; the daemon passes its logger. */
@@ -560,20 +572,84 @@ export class Store {
   /**
    * Round 92 (#319 v9): the composition root's transaction primitive. Domain modules issue
    * statements and never `BEGIN` (v8 C); a write that spans several statements runs here so it is
-   * one commit, not one WAL commit per statement. Re-entrant: inside a transaction the caller already
-   * owns, `fn` simply runs in it — with no SAVEPOINT, so **a tx body must never catch and swallow an
-   * exception from a nested write** (the inner partial writes would commit with the outer one).
+   * one commit, not one WAL commit per statement.
+   *
+   * Round 93 (events/journal core §3.1): a nested call is a SAVEPOINT, so a body that catches a
+   * nested write's exception (best-effort steps such as the search index) keeps none of that write's
+   * partial statements. Only the outermost call commits; after-commit actions run then (§3.2).
    */
-  private tx<T>(fn: () => T): T {
-    if (this.db.isTransaction) return fn();
-    this.db.exec("BEGIN IMMEDIATE");
+  transaction<T>(fn: () => T): T {
+    if (this.db.isTransaction) {
+      const name = `s${++this.savepoints}`;
+      const queued = this.committed.length;
+      this.control(`SAVEPOINT ${name}`);
+      try {
+        const result = fn();
+        this.control(`RELEASE ${name}`);
+        return result;
+      } catch (error) {
+        this.committed.length = queued;
+        // SQLite may already have rolled the whole transaction back (SQLITE_FULL, IOERR): then
+        // there is no savepoint left, and the original error is the one to report.
+        if (this.db.isTransaction) {
+          this.control(`ROLLBACK TO ${name}`);
+          this.control(`RELEASE ${name}`);
+        }
+        throw error;
+      } finally {
+        this.savepoints--;
+      }
+    }
+    this.control("BEGIN IMMEDIATE");
+    let result: T;
     try {
-      const result = fn();
-      this.db.exec("COMMIT");
-      return result;
+      this.flushWatermarks();
+      result = fn();
+      this.control("COMMIT");
     } catch (error) {
-      this.db.exec("ROLLBACK");
+      this.committed.length = 0;
+      if (this.db.isTransaction) this.control("ROLLBACK");
       throw error;
+    }
+    this.runAfterCommit();
+    return result;
+  }
+
+  /**
+   * Transaction control through the statement cache: `exec` parses its SQL on every call, and with
+   * savepoints a recorded event issues several of these (measured: `exec` was the top self-time item).
+   * Savepoint names are per depth (`s1`, `s2`, …), so the cached set stays small.
+   */
+  private control(sql: string): void {
+    this.db.prepare(sql).run();
+  }
+
+  /** Whether a transaction is open on this Store's connection (publication must wait for COMMIT). */
+  get inTransaction(): boolean {
+    return this.db.isTransaction;
+  }
+
+  /**
+   * Run `fn` once the outermost transaction commits (at once when none is open); dropped on
+   * ROLLBACK. A failing action is logged and counted: the data it follows has already committed, so
+   * its caller must not see an error (§3.2).
+   */
+  afterCommit(fn: () => void): void {
+    if (!this.db.isTransaction) return this.runAction(fn);
+    this.committed.push(fn);
+  }
+
+  private runAfterCommit(): void {
+    // An action may open its own transaction (and queue more); drain until nothing is left.
+    while (this.committed.length) this.runAction(this.committed.shift()!);
+  }
+
+  private runAction(fn: () => void): void {
+    try {
+      fn();
+    } catch (error) {
+      this.afterCommitFailures++;
+      this.logMessage?.(`after-commit action failed: ${(error as Error).message}`);
     }
   }
 
@@ -584,7 +660,7 @@ export class Store {
    */
   private rebuildEventTotalsIfNeeded(): void {
     if (this.getKv<boolean>("eventsTotalsBuilt") === true) return;
-    this.tx(() => {
+    this.transaction(() => {
       this.db.exec("DELETE FROM events_totals");
       this.db.exec("DELETE FROM origin_seq_max");
       this.db.exec(`
@@ -636,7 +712,7 @@ export class Store {
     const rows = this.db.prepare("SELECT event_id, json FROM events").all() as { event_id: string; json: string }[];
     if (!rows.length) return;
     const update = this.db.prepare(`UPDATE events SET ${EVENT_COLUMN_NAMES.map((n) => `${n} = ?`).join(", ")} WHERE event_id = ?`);
-    this.tx(() => {
+    this.transaction(() => {
       for (const row of rows) {
         const env = parseEnvelope(row.json);
         if (!env) continue;
@@ -652,17 +728,17 @@ export class Store {
    */
   stagePendingEvent(env: ThreadEnvelope, missing: MissingEventAuthority): void {
     this.pending.validate(env, missing);
-    this.tx(() => this.pending.stage(env, missing));
+    this.transaction(() => this.pending.stage(env, missing));
   }
 
   /** Round 92 (#319 v9 C): the enrollment transition runs in one transaction the root owns. */
   commitHostEnrollment(input: HostEnrollmentInput): HostEnrollmentResult {
-    return this.tx(() => this.hosts.enroll(input));
+    return this.transaction(() => this.hosts.enroll(input));
   }
 
   /** Reclaim rows only after the owner deadline plus the cross-Host clock-skew allowance. */
   reclaimExpiredRecipientAssignments(now = Date.now()): number {
-    return this.tx(() => {
+    return this.transaction(() => {
       const removed = this.inbox.removeExpired(now - RECIPIENT_ASSIGNMENT_CLOCK_SKEW_MS);
       return removed;
     });
@@ -674,7 +750,7 @@ export class Store {
       if (!isDeepStrictEqual(existing, record)) throw new Error(`recipient assignment conflict: ${record.assignmentId}`);
       return existing;
     }
-    return this.tx(() => {
+    return this.transaction(() => {
       // Recheck under the write lock so parallel retries cannot exceed the bounded inbox.
       const raced = this.inbox.get(record.assignmentId);
       if (raced) {
@@ -700,7 +776,7 @@ export class Store {
   }
 
   putRecipientAssignmentReceipt(receipt: RecipientAssignmentReceipt): RecipientAssignmentReceipt {
-    return this.tx(() => {
+    return this.transaction(() => {
       const assignment = this.inbox.get(receipt.assignmentId);
       if (!assignment) throw new Error(`recipient assignment not found: ${receipt.assignmentId}`);
       const existing = this.inbox.getReceipt(receipt.assignmentId);
@@ -780,11 +856,11 @@ export class Store {
    * exported line carries the same pair. The caller's object is mutated on purpose: the fan-out
    * publishes this exact envelope.
    *
-   * Returns the bytes exported (0 when the export did not complete), purely as a health counter —
-   * nothing may branch on it. A failure to export never fails the append and never loses the event:
-   * `exportEvents` resumes from `export_seq`.
+   * A failure to export never fails the append and never loses the event: `exportEvents` resumes
+   * from `export_seq`. Round 93 (§3.2): the export is an after-commit action, so an append inside a
+   * caller's larger transaction reaches the file only after that transaction commits.
    */
-  appendEvent(file: string, env: ThreadEnvelope, originHost?: string): number {
+  appendEvent(file: string, env: ThreadEnvelope, originHost?: string): void {
     const threadId = this.requireThreadId(file);
     this.ensureImported(file, threadId);
     const assignments = assignmentsOf(env);
@@ -792,7 +868,7 @@ export class Store {
     // A relayed event keeps the pair it was given; only an event we originate gets a new one.
     const reuseSeq = env.originSeq;
     let duplicate = false;
-    this.tx(() => {
+    this.transaction(() => {
       for (const assignment of assignments) {
         const row = this.db.prepare("SELECT order_id, thread_id, body_hash, ambiguous FROM order_assignments WHERE assignment_id = ?")
           .get(assignment.assignmentId) as { order_id: string; thread_id: string; body_hash: string; ambiguous: number } | undefined;
@@ -838,22 +914,21 @@ export class Store {
           .run(threadId, file, Date.now());
         // Round 91 (#319 v8 A8): this append is one more seq the file does not hold yet. The export
         // below (or a later one) takes it back off.
-        this.adjustExportLag(threadId, 1);
+        // Review I2: an in-memory counter must not move for a row a ROLLBACK takes back.
+        this.afterCommit(() => this.adjustExportLag(threadId, 1));
       }
     });
-    if (duplicate) return 0;
-    return this.exportEvents(threadId, file);
+    if (!duplicate) this.afterCommit(() => this.exportEvents(threadId, file));
   }
 
   /** Export every committed row the file does not hold yet. Idempotent; failures are counted. */
   private exportEvents(threadId: string, file: string): number {
     try {
-      const row = this.db.prepare("SELECT export_seq FROM journal_export WHERE thread_id = ?").get(threadId) as { export_seq: number } | undefined;
       const last = this.lastSeq(threadId);
       // `export_seq` is the last seq known to be in the file. A missing row means this Thread has
       // never been exported or imported, so nothing can be assumed present.
       if (last === 0) return 0;
-      const exported = row?.export_seq ?? 0;
+      const exported = this.exportedSeq(threadId);
       if (exported >= last) return 0;
       const pending = this.db.prepare("SELECT seq, json FROM events WHERE thread_id = ? AND seq > ? ORDER BY seq").all(threadId, exported) as { seq: number; json: string }[];
       if (!pending.length) return 0;
@@ -863,7 +938,7 @@ export class Store {
       const maxSeq = pending[pending.length - 1]!.seq;
       // Round 91 (#319 v8 A8): move the lag counter with the watermark. Every row just written is
       // now in the file, so the backlog for this Thread drops by as many seqs as the watermark rose.
-      const before = row?.export_seq ?? 0;
+      const before = exported;
       this.adjustExportLag(threadId, -Math.max(0, maxSeq - before));
       // The bytes just written are ours, so the import cursor moves with them; otherwise every read
       // would re-import what the export itself appended.
@@ -873,16 +948,46 @@ export class Store {
       // hashing the whole file on every append made commit latency grow with history (measured
       // 0.54 ms at 1k events → 3.72 ms at 9k). An empty hash means "no proof stored", so the first
       // change we did not make re-imports from the start — the exact case where a full read is owed.
-      const signature = statSignature(stats);
-      const size = stats.size;
-      this.db.prepare("UPDATE journal_export SET export_seq = ?, exported_signature = ?, imported_signature = ?, imported_prefix_hash = '', import_offset = ?, imported_size = ?, updated_at = ? WHERE thread_id = ?")
-        .run(maxSeq, signature, signature, size, size, Date.now(), threadId);
+      //
+      // Round 93 (§3.3): the watermark is kept in memory and written by the next transaction (or the
+      // idle flush, or close). Losing it in a crash leaves the file ahead of the row — the window
+      // import already heals: signature mismatch, idempotent re-import, `export_seq` raised to the
+      // file's last seq, no duplicate line.
+      this.pendingWatermarks.set(threadId, { exportSeq: maxSeq, signature: statSignature(stats), size: stats.size });
+      this.exportedBytes += bytes;
       return bytes;
     } catch (error) {
       this.exportFailures++;
       this.logMessage?.(`journal export: ${(error as Error).message}`);
       return 0;
     }
+  }
+
+  /** The last seq known to be in the Thread's file: the pending watermark, else the row. */
+  private exportedSeq(threadId: string): number {
+    const pending = this.pendingWatermarks.get(threadId);
+    if (pending) return pending.exportSeq;
+    const row = this.db.prepare("SELECT export_seq FROM journal_export WHERE thread_id = ?").get(threadId) as { export_seq: number } | undefined;
+    return row?.export_seq ?? 0;
+  }
+
+  /**
+   * Write every pending watermark (§3.3). Runs inside the outermost transaction when one opens, so a
+   * burst of appends pays no commit of its own for it; otherwise it opens one.
+   * `MAX(export_seq, ?)`: another writer's Store may have imported further meanwhile.
+   */
+  flushWatermarks(): void {
+    if (!this.pendingWatermarks.size) return;
+    if (!this.db.isTransaction) return this.transaction(() => {});
+    // Review I4: a row another writer's import already moved past is left alone, cursor and all.
+    const update = this.db.prepare("UPDATE journal_export SET export_seq = ?, exported_signature = ?, imported_signature = ?, imported_prefix_hash = '', import_offset = ?, imported_size = ?, updated_at = ? WHERE thread_id = ? AND export_seq <= ?");
+    const now = Date.now();
+    const written = [...this.pendingWatermarks];
+    for (const [threadId, w] of written) update.run(w.exportSeq, w.signature, w.signature, w.size, w.size, now, threadId, w.exportSeq);
+    // Review I3: forget an entry only once its row committed, and only if no newer export replaced it.
+    this.afterCommit(() => {
+      for (const [threadId, w] of written) if (this.pendingWatermarks.get(threadId) === w) this.pendingWatermarks.delete(threadId);
+    });
   }
 
   /** The thread id a journal path names; every read resolves through it. */
@@ -965,10 +1070,14 @@ export class Store {
       this.imported.add(threadId);
       return;
     }
-    const row = this.db.prepare("SELECT imported_signature FROM journal_export WHERE thread_id = ?").get(threadId) as { imported_signature: string } | undefined;
+    // Round 93 (§3.3): a pending watermark describes bytes this process wrote, so it is read through.
+    const pending = this.pendingWatermarks.get(threadId)?.signature;
+    const row = pending !== undefined ? { imported_signature: pending } : this.db.prepare("SELECT imported_signature FROM journal_export WHERE thread_id = ?").get(threadId) as { imported_signature: string } | undefined;
     if (row && row.imported_signature === signature && this.imported.has(threadId)) return;
     if (row && row.imported_signature === signature) { this.imported.add(threadId); return; }
     try {
+      // The import reads and rewrites the row's other columns, which must be current first.
+      this.flushWatermarks();
       if (row) this.externalAppends++;
       this.importFile(file, threadId);
       this.imported.add(threadId);
@@ -1013,7 +1122,7 @@ export class Store {
     // Round 92: the post-commit work (the torn-tail separator, the watermark read) runs after the
     // transaction, so a failure there is reported as itself rather than as a ROLLBACK with no
     // transaction open.
-    const fileLastSeq = this.tx(() => {
+    const fileLastSeq = this.transaction(() => {
       // An id already present keeps its seq so pagination order never shifts; a changed payload is
       // updated in place, because the file is the record the reader is asking about.
       const upsert = this.db.prepare(`INSERT INTO events(event_id, thread_id, order_id, seq, at, host, event_host_id, json, origin_host, origin_seq, ${EVENT_COLUMN_NAMES.join(", ")}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${EVENT_COLUMN_NAMES.map(() => "?").join(", ")}) ON CONFLICT(event_id) DO UPDATE SET json = excluded.json, at = excluded.at, host = excluded.host, event_host_id = excluded.event_host_id, ${EVENT_COLUMN_NAMES.map((n) => `${n} = excluded.${n}`).join(", ")}`);
@@ -1177,6 +1286,7 @@ export class Store {
    * Only delete needs this, because the counter cannot "un-add" a Thread it is about to forget.
    */
   private exportLagForThread(threadId: string): number {
+    this.flushWatermarks();
     const row = this.db.prepare(
       `SELECT (SELECT COALESCE(MAX(seq), 0) FROM events WHERE thread_id = ?) - COALESCE((SELECT export_seq FROM journal_export WHERE thread_id = ?), 0) AS n`,
     ).get(threadId, threadId) as { n: number };
@@ -1200,6 +1310,7 @@ export class Store {
   private seedExportLag(): void {
     if (this.exportLagSeeded) return;
     this.exportLagSeeded = true;
+    this.flushWatermarks();
     const rows = this.db.prepare(
       `SELECT j.thread_id AS threadId,
               (SELECT COALESCE(MAX(e.seq), 0) FROM events e WHERE e.thread_id = j.thread_id) - j.export_seq AS n
@@ -1487,7 +1598,7 @@ export class Store {
 
   /** One metadata write, one commit (see `ThreadRows.write`). */
   putThread(meta: ThreadMeta): number {
-    return this.tx(() => this.threads.write(meta));
+    return this.transaction(() => this.threads.write(meta));
   }
 
   /** Whether the participant index has been backfilled from the journal for every Thread (#255). */
@@ -1508,7 +1619,7 @@ export class Store {
       const after = this.getKv<{ createdAt: number; threadId: string }>("participantsBackfillCursor");
       const rows = this.threads.page(after, pageSize);
       if (!rows.length) break;
-      this.tx(() => {
+      this.transaction(() => {
         for (const row of rows) {
           this.threads.writeParticipants(row.threadId, threadParticipantsFromEvents(readEvents(row.file)));
           scanned++;
@@ -1524,7 +1635,7 @@ export class Store {
 
   /** Commit the derived Thread fields and matching byte cursor as one SQLite transaction. */
   saveFollowupProjection(meta: ThreadMeta, progress: FollowupProgress): void {
-    this.tx(() => {
+    this.transaction(() => {
       this.threads.write(meta);
       this.threads.saveFollowupProgress(meta.threadId, progress);
     });
@@ -1532,7 +1643,7 @@ export class Store {
 
   /** Build the derived counters from the table once (old home, or after a corrupt counter row). */
   rebuildChannelStats(): void {
-    this.tx(() => this.threads.rebuildChannelStats());
+    this.transaction(() => this.threads.rebuildChannelStats());
   }
 
   /** Delete thread rows and their JSONL files; empty day directories go too. Returns bytes freed. */
@@ -1575,7 +1686,7 @@ export class Store {
     // "imported but empty". The file paths are computed here, the removals happen below.
     const doomed: string[] = [];
     const touchedChannels = new Set<string>();
-    this.tx(() => {
+    this.transaction(() => {
       for (const m of metas) {
         const channel = m.channel ?? "default";
         touchedChannels.add(channel);
@@ -1601,6 +1712,8 @@ export class Store {
         delEvents.run(m.threadId);
         delEventAssignments.run(m.threadId);
         delJournalExport.run(m.threadId);
+        // Review I3: a recreated Thread with the same id must not inherit this process's watermark.
+        this.pendingWatermarks.delete(m.threadId);
         delReplicationCursor.run(m.threadId);
         delEventTotals.run(m.threadId);
         delOriginSeqMax.run(m.threadId);
@@ -1635,7 +1748,7 @@ export class Store {
    * logic lives in `store/agents.ts`.
    */
   saveRegistry(version: number, records: AgentRecord[] | undefined, opts: { full?: boolean; changed?: AgentRecord[]; removed?: string[] } = {}): void {
-    this.tx(() => this.agents.saveRegistry(version, records, opts));
+    this.transaction(() => this.agents.saveRegistry(version, records, opts));
   }
 
   getKv<T>(key: string): T | undefined {
@@ -1681,6 +1794,11 @@ export class Store {
   }
 
   close(): void {
+    try {
+      this.flushWatermarks();
+    } catch (error) {
+      this.logMessage?.(`journal watermark flush: ${(error as Error).message}`);
+    }
     this.appendFds.closeAll();
     this.db.close();
   }

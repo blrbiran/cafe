@@ -331,7 +331,9 @@ describe("explicit escalation (v4-11)", () => {
     await waitFor(() => first.daemon.thread(parent.threadId)?.meta.status === "done");
     const question = await worker.ask({ body: "cover older syntax?", escalate: true, parentOrderId: parent.orderId, parentThreadId: parent.threadId });
     const input = { clarificationOrderId: question.orderId, text: "yes" };
-    const write = vi.spyOn(first.daemon.store, "putThread").mockImplementationOnce(() => { throw new Error("simulated index interruption"); });
+    // Round 93 (events/journal core §3.4): the event and its metadata commit together, so the crash
+    // is modelled after the commit — the process dies before anything consumes the recorded answer.
+    const write = vi.spyOn(first.daemon as never as { consumeRecordedEvent: () => void }, "consumeRecordedEvent").mockImplementationOnce(() => { throw new Error("simulated index interruption"); });
     expect(() => first.daemon.answerClarification(parent.threadId, question.threadId, input, owner)).toThrow("simulated index interruption");
     write.mockRestore();
     const original = first.daemon.thread(question.threadId)!.meta.orderId;
