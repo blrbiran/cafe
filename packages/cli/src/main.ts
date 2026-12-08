@@ -568,6 +568,36 @@ function versionLines(daemons: DaemonRecord[]): string[] {
   ];
 }
 
+/** `configured (online via <addr>)` / `(offline, last heard Ns ago)`; the connected address may differ after a move (#104). */
+function rootLine(h: { root?: string; rootOnline?: boolean; rootConnected?: string; rootLastSeenAt?: number }): string {
+  if (!h.root) return "mDNS discovery";
+  if (!h.rootOnline) {
+    const ago = h.rootLastSeenAt ? Math.round((Date.now() - h.rootLastSeenAt) / 1000) : undefined;
+    return `${h.root} (offline${ago !== undefined ? `, last heard ${ago}s ago` : ""})`;
+  }
+  return h.rootConnected && h.rootConnected !== h.root ? `${h.root} (online via ${h.rootConnected})` : `${h.root} (online)`;
+}
+
+function editDistance(a: string, b: string): number {
+  const d = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
+  for (let j = 1; j <= b.length; j++) d[0][j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+  }
+  return d[a.length][b.length];
+}
+
+/** Commands within a small edit distance (or sharing a prefix), nearest first. */
+function similar(word: string, names: string[]): string[] {
+  return names
+    .map((n) => ({ n, d: n.startsWith(word) || word.startsWith(n) ? 1 : editDistance(word, n) }))
+    .filter((x) => x.d <= Math.max(2, Math.floor(word.length / 3)))
+    .sort((x, y) => x.d - y.d)
+    .map((x) => x.n);
+}
+
 const program = new Command("cafe")
   .description("cafe: route a message to the agent(s) on the network that can answer it")
   .version(cafeVersion(), "-V, --version")
@@ -639,16 +669,6 @@ program
     if (snap.webStale) lines.push("web:     the built UI on disk is newer; cafe daemon restart");
     out(lines.join("\n"), { running: true, health: h, threads: snap.threads.length, agents: snap.agents.length, machines: snap.daemons.length, pending, webStale: !!snap.webStale });
   });
-
-/** `configured (online via <addr>)` / `(offline, last heard Ns ago)`; the connected address may differ after a move (#104). */
-function rootLine(h: { root?: string; rootOnline?: boolean; rootConnected?: string; rootLastSeenAt?: number }): string {
-  if (!h.root) return "mDNS discovery";
-  if (!h.rootOnline) {
-    const ago = h.rootLastSeenAt ? Math.round((Date.now() - h.rootLastSeenAt) / 1000) : undefined;
-    return `${h.root} (offline${ago !== undefined ? `, last heard ${ago}s ago` : ""})`;
-  }
-  return h.rootConnected && h.rootConnected !== h.root ? `${h.root} (online via ${h.rootConnected})` : `${h.root} (online)`;
-}
 
 const update = program.command("update").description("controlled upgrade and rollback of this machine's cafe (v4-2)");
 update
@@ -1358,20 +1378,6 @@ program
     const what = `${r.threads} finished thread(s) (${(r.bytes / 1024).toFixed(1)} KiB${r.oldest ? `, oldest ${new Date(r.oldest).toLocaleDateString()}` : ""}) and ${r.agentEvents} stat row(s) older than ${o.olderThan} day(s)`;
     out(r.dryRun ? `would delete ${what}\nrun again with --yes to delete` : `deleted ${what}`, r);
   });
-
-/**
- * #189: ask the daemon to start (or sync) roster members by NAME; the roster is read from disk.
- * A daemon from before this change refuses the `members` field, so retry once with the older
- * roster-shaped `team` body (same selection).
- */
-async function startTeamMembers(dir: string, body: { members: string[]; sync?: boolean }, legacy: Record<string, unknown>): Promise<unknown> {
-  try {
-    return await api("/api/baristas", { method: "POST", body: JSON.stringify({ dir, ...body }) });
-  } catch (err) {
-    if (!/unknown field\(s\): members/.test((err as Error).message)) throw err;
-    return api("/api/baristas", { method: "POST", body: JSON.stringify({ dir, ...legacy }) });
-  }
-}
 
 program
   .command("threads")
@@ -2138,6 +2144,44 @@ barista
     const registered = await api<any[]>("/api/agents").then((as) => as.filter((a) => a.role === "barista").length).catch(() => 0);
     out(`(no supervised workers)${registered ? `\n${registered} registered barista(s) are connected; run \`cafe agents\` to list them` : ""}`, ws);
   });
+barista
+  .command("run")
+  .description("run a Codex / Claude Code Barista in the foreground (what `barista start --agent codex|claude` supervises)")
+  .requiredOption("--agent <name>", "codex or claude")
+  .option("--dir <dir>", "directory whose .cafe gives the identity (and where the agent works)", process.cwd())
+  .option("--write", "allow editing files in --dir (default: read-only)")
+  .option("--model <model>", "model to use")
+  .option("--tui", "codex only: attach to the Codex TUI session already running in --dir (this command does not open a UI)")
+  .option("--thread <id>", "with --tui: the Codex thread to use (required when --dir has more than one idle session)")
+  .option("--member <name>", "register as this roster member")
+  .option("--team-dir <dir>", "directory holding the roster .cafe (with --member)")
+  .action(async (o) => {
+    if (!BRIDGED_AGENTS.includes(o.agent)) throw new Error(`--agent must be ${BRIDGED_AGENTS.join(" or ")}`);
+    if (!process.env.CAFE_DAEMON) await ensureDaemon();
+    if (o.member) process.env.CAFE_TEAM_MEMBER = o.member;
+    if (o.teamDir) process.env.CAFE_TEAM_DIR = resolve(o.teamDir);
+    const { stop } = await runBridge({
+      agent: o.agent as AgentKind,
+      dir: o.dir,
+      daemon: base().replace(/^https?:\/\//, ""),
+      token: process.env.CAFE_TOKEN,
+      access: o.write ? "workspace-write" : "read-only",
+      model: o.model,
+      tui: !!o.tui,
+      thread: o.thread,
+    });
+    let quitting = false;
+    const quit = async () => {
+      if (quitting) return;
+      quitting = true;
+      await stop();
+      process.exit(0);
+    };
+    process.on("SIGINT", quit);
+    process.on("SIGTERM", quit);
+  });
+
+
 const rosterAt = (dir: string, teamDir?: string) => {
   const rosterDir = resolve(teamDir ?? dir);
   const file = join(rosterDir, ".cafe");
@@ -2198,6 +2242,20 @@ async function locateRoster(o: { dir?: string; teamDir?: string }, purpose: "rea
 const trackedRosterWarning = (rosterDir: string) => cafeFileIsGitTracked(rosterDir)
   ? "warning: .cafe is tracked by git; a branch merge can rewrite this roster. Use `cafe init --gitignore`, then `git rm --cached .cafe`."
   : undefined;
+
+/**
+ * #189: ask the daemon to start (or sync) roster members by NAME; the roster is read from disk.
+ * A daemon from before this change refuses the `members` field, so retry once with the older
+ * roster-shaped `team` body (same selection).
+ */
+async function startTeamMembers(dir: string, body: { members: string[]; sync?: boolean }, legacy: Record<string, unknown>): Promise<unknown> {
+  try {
+    return await api("/api/baristas", { method: "POST", body: JSON.stringify({ dir, ...body }) });
+  } catch (err) {
+    if (!/unknown field\(s\): members/.test((err as Error).message)) throw err;
+    return api("/api/baristas", { method: "POST", body: JSON.stringify({ dir, ...legacy }) });
+  }
+}
 
 const team = program.command("team").description("agent teams declared in .cafe (v4-11)");
 team
@@ -2689,43 +2747,6 @@ team
     for (const skip of r.skipped) console.log(`kept ${skip.team} (#${skip.channel}): ${skip.reason}`);
     if (o.dryRun && list.length) console.log("run `cafe team prune` without --dry-run to clear them");
   });
-barista
-  .command("run")
-  .description("run a Codex / Claude Code Barista in the foreground (what `barista start --agent codex|claude` supervises)")
-  .requiredOption("--agent <name>", "codex or claude")
-  .option("--dir <dir>", "directory whose .cafe gives the identity (and where the agent works)", process.cwd())
-  .option("--write", "allow editing files in --dir (default: read-only)")
-  .option("--model <model>", "model to use")
-  .option("--tui", "codex only: attach to the Codex TUI session already running in --dir (this command does not open a UI)")
-  .option("--thread <id>", "with --tui: the Codex thread to use (required when --dir has more than one idle session)")
-  .option("--member <name>", "register as this roster member")
-  .option("--team-dir <dir>", "directory holding the roster .cafe (with --member)")
-  .action(async (o) => {
-    if (!BRIDGED_AGENTS.includes(o.agent)) throw new Error(`--agent must be ${BRIDGED_AGENTS.join(" or ")}`);
-    if (!process.env.CAFE_DAEMON) await ensureDaemon();
-    if (o.member) process.env.CAFE_TEAM_MEMBER = o.member;
-    if (o.teamDir) process.env.CAFE_TEAM_DIR = resolve(o.teamDir);
-    const { stop } = await runBridge({
-      agent: o.agent as AgentKind,
-      dir: o.dir,
-      daemon: base().replace(/^https?:\/\//, ""),
-      token: process.env.CAFE_TOKEN,
-      access: o.write ? "workspace-write" : "read-only",
-      model: o.model,
-      tui: !!o.tui,
-      thread: o.thread,
-    });
-    let quitting = false;
-    const quit = async () => {
-      if (quitting) return;
-      quitting = true;
-      await stop();
-      process.exit(0);
-    };
-    process.on("SIGINT", quit);
-    process.on("SIGTERM", quit);
-  });
-
 program
   .command("session-host", { hidden: true })
   .description("serve Orders to a running interactive session (run by the cafe Claude Code plugin); JSON lines on stdout")
@@ -3038,6 +3059,14 @@ program
     if (!res.ok) process.exitCode = 1;
   });
 
+function lstatSafe(p: string) {
+  try {
+    return lstatSync(p);
+  } catch {
+    return undefined;
+  }
+}
+
 program
   .command("skill")
   .description("manage the cafe skill for Claude Code / Codex / pi")
@@ -3088,14 +3117,6 @@ program
     out(done.join("\n"), { targets: done, dryRun: !!o.dryRun });
   });
 
-function lstatSafe(p: string) {
-  try {
-    return lstatSync(p);
-  } catch {
-    return undefined;
-  }
-}
-
 // Out-of-process Customer connectors live in their own namespace, separate from
 // the pi/omp Barista extensions (`cafe extension`).
 addConnectorCommands(program, out, base);
@@ -3112,26 +3133,6 @@ function fail(error: string, message: string, extra: { suggestions?: string[]; h
     console.error(`cafe: ${message}${extra.hint ? `\n${extra.hint}` : ""}`);
   }
   process.exit(1);
-}
-
-function editDistance(a: string, b: string): number {
-  const d = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
-  for (let j = 1; j <= b.length; j++) d[0][j] = j;
-  for (let i = 1; i <= a.length; i++) {
-    for (let j = 1; j <= b.length; j++) {
-      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
-    }
-  }
-  return d[a.length][b.length];
-}
-
-/** Commands within a small edit distance (or sharing a prefix), nearest first. */
-function similar(word: string, names: string[]): string[] {
-  return names
-    .map((n) => ({ n, d: n.startsWith(word) || word.startsWith(n) ? 1 : editDistance(word, n) }))
-    .filter((x) => x.d <= Math.max(2, Math.floor(word.length / 3)))
-    .sort((x, y) => x.d - y.d)
-    .map((x) => x.n);
 }
 
 // Commander falls back to the top-level help (exit 0) for `cafe <typo> --help`.
