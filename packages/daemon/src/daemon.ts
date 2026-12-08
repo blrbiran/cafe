@@ -48,6 +48,7 @@ import { rosterDrift } from "./team-drift.ts";
 import { isTeamMember, liveRosters, recipientNames, resolveDuty, resolveTeamTarget, teamFrontDoor, teamScope, type TeamView } from "./teams/resolution.ts";
 import { planRosterAck, releaseRosterPins, rosterCursor, rosterKey as rosterKeyOf } from "./teams/roster-store.ts";
 import { RosterBook } from "./services/roster-book.ts";
+import { RootAddresses } from "./services/root-addresses.ts";
 import { memberLaunchHash } from "@cafe/protocol/cafe-file";
 import {
   ACK_TIMEOUT_MS,
@@ -268,9 +269,6 @@ export type ThreadViewClip = "live" | "list" | "detail" | "full";
  * Round 92 on this home, delete this key so the next start repairs again (review M5).
  */
 const STARTUP_REPAIRS_KEY = "startupRepairs";
-const DISCOVERY_MIN_MS = 30_000;
-const DISCOVERY_MAX_MS = 5 * 60_000;
-const DISCOVERY_MAX_TRIES = 6;
 
 /** Recompute hints at least this often even without new outcomes, so time decay shows. */
 
@@ -595,6 +593,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.rootHostId = this.isRoot ? this.hostId : this.store.getKv<string>("rootHostId");
       this.rootBindings = new Map((this.store.getKv<HostIdentity[]>("rootHostBindings") ?? []).map((binding) => [binding.hostId, binding]));
       this.rosterBook = new RosterBook(join(opts.home, "teams.json"), (m) => this.log(m));
+      this.rootAddresses = new RootAddresses({ kv: { get: (key) => this.store.getKv(key), set: (key, value) => this.store.setKv(key, value) } });
       this.rosterBook.load();
       // Digest cursors survive a restart; otherwise stored activity would be re-emitted (v4-11 review).
       // Every dependency is read when it is used (#319 v9 rule 6): `supervisor` is assigned after this
@@ -777,8 +776,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         // Show the Root's real host name before the first (re)connection.
         this.rootHost = this.store.getKv<string>("rootHost");
         // Where the Root was reachable last time, and where it said it could be reached (v4-10).
-        this.rootAddressesLearned = this.store.getKv<string[]>("rootAddresses") ?? [];
-        this.lastRootAddr = this.store.getKv<string>("lastRoot") ?? undefined;
+        this.rootAddresses.load();
         this.linkSweep = setInterval(() => this.sweepLinks(), Math.min(this.timing.linkIdleMs, 60_000));
         this.linkSweep.unref?.();
       }
@@ -6717,32 +6715,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Where this Host may look for its Root: the configured address, the last one that worked, learned ones. */
   rootCandidates(): string[] {
-    const list = [this.config.root, this.lastRootAddr, ...this.rootAddressesLearned].filter((x): x is string => !!x);
-    return [...new Set(list)];
+    return this.rootAddresses.candidates(this.config.root);
   }
 
   private nextRootTarget(): string {
-    const list = this.rootCandidates();
-    return list[this.rootDialIndex % list.length] ?? this.config.root!;
-  }
-
-  /**
-   * Merge Root addresses learned from `root/moved` (v4-10). Bounded, newest first: a Root on several
-   * networks reports every address it has, and an old one is kept as a fallback.
-   */
-  rememberRootAddresses(addresses: string[]): void {
-    const clean = addresses.filter((a) => typeof a === "string" && /^[^\s:]+:\d+$|^\[[^\]]+\]:\d+$/.test(a));
-    if (!clean.length) return;
-    const merged = [...new Set([...clean, ...this.rootAddressesLearned])].slice(0, 8);
-    if (merged.join() === this.rootAddressesLearned.join()) return;
-    this.rootAddressesLearned = merged;
-    this.store.setKv("rootAddresses", merged);
+    return this.rootAddresses.pick(this.rootCandidates(), this.config.root!);
   }
 
   /** A dial failed or a working address dropped: try the next candidate, and rediscover now and then. */
   private rootFailed(): void {
-    this.rootDialIndex += 1;
-    if (this.rootDialIndex % Math.max(2, this.rootCandidates().length * 2) === 0) this.discoverRootOnce();
+    if (this.rootAddresses.failed(this.rootCandidates().length)) this.discoverRootOnce();
   }
 
   /** The address the current uplink uses (undefined while offline). */
@@ -6778,24 +6760,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /** Try mDNS again while every known Root address is failing (v4-10); rate-limited, respects config. */
-  private discoveryDelayMs = DISCOVERY_MIN_MS;
-  private discoveryTries = 0;
   private discoverRootOnce(): void {
     if (this.stopped || this.rootOnline || !this.config.discovery || process.env.CAFE_DISCOVERY === "0") return;
-    if (this.discoveryTries >= DISCOVERY_MAX_TRIES) return;
-    const now = Date.now();
-    if (now - this.lastRootDiscoveryAt < this.discoveryDelayMs) return;
-    this.lastRootDiscoveryAt = now;
-    this.discoveryTries += 1;
-    // 30 s → 1 m → 2 m → 4 m → 5 m, then stop trying: a permanently orphaned child must not multicast forever.
-    this.discoveryDelayMs = Math.min(DISCOVERY_MAX_MS, this.discoveryDelayMs * 2);
+    if (!this.rootAddresses.mayDiscover(Date.now())) return;
     void discoverRoots(2000)
       .then((roots) => {
         if (this.stopped || this.rootOnline) return;
         const addrs = roots.filter((r) => r.host !== this.host).map((r) => r.addr);
         if (!addrs.length) return;
         this.log(`discovery: root candidates ${addrs.join(", ")}`);
-        this.rememberRootAddresses(addrs);
+        this.rootAddresses.remember(addrs);
         this.reconnectDelay = 0;
         this.connectRoot();
       })
@@ -6808,12 +6782,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** The address the current uplink was dialled at: `config.root` may have moved since (v4-10). */
   private rootConnectedAddr?: string;
   private rootLastSeenAt?: number;
-  /** Reconnect rotation over `rootCandidates()` (#104); advanced on every dropped/failed dial. */
-  private rootDialIndex = 0;
-  private lastRootDiscoveryAt = 0;
-  /** Root addresses learned through `root/moved`, newest first, bounded (v4-10). */
-  private rootAddressesLearned: string[] = [];
-  private lastRootAddr?: string;
+  /** Round 92 (#319 v9 S6a): learned/last Root addresses, reconnect rotation, rediscovery backoff. */
+  readonly rootAddresses: RootAddresses;
 
   private async dialRoot(target: string, gen: number): Promise<void> {
     this.dialTarget = target;
@@ -6891,16 +6861,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         this.rootDisplayName = hello.displayName;
         this.store.setKv("rootHost", hello.host);
         this.reconnectDelay = 0;
-        this.rootDialIndex = 0;
         this.rootConnectedAddr = target;
         this.rootLastSeenAt = Date.now();
-        this.discoveryDelayMs = DISCOVERY_MIN_MS;
-        this.discoveryTries = 0;
-        if (this.lastRootAddr !== target) this.log(`root reachable at ${target}`);
+        if (this.rootAddresses.last !== target) this.log(`root reachable at ${target}`);
         // The address that worked is remembered as a candidate, not written over the person's
         // `root:` setting: a hand-set root may be an ssh tunnel that is right even when a probe fails.
-        this.lastRootAddr = target;
-        this.store.setKv("lastRoot", target);
+        this.rootAddresses.connected(target);
         this.setRootOnline(true);
         await peer.request("registry/sync", { records: [...this.local.values()].filter((r) => publishableTo(r, this.rootFeatures)) });
         // A roster learned while the Root was offline was stored but never published. The Root
@@ -6983,7 +6949,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.clarificationHosts.set(peer, new Set(list.filter((d) => d.online && d.features?.includes("human-clarifications")).map((d) => d.host)));
       this.learnPeers(list);
     });
-    peer.on(Methods.rootMoved, (x: { addresses?: string[] }) => this.rememberRootAddresses(x?.addresses ?? []));
+    peer.on(Methods.rootMoved, (x: { addresses?: string[] }) => this.rootAddresses.remember(x?.addresses ?? []));
     peer.on(Methods.hostForgotten, (x: { host: string }) => this.onHostForgotten(x));
     peer.on(Methods.hostIdentity, (x: { displayName?: string; aliases?: string[]; removeAliases?: string[]; legacyAliases?: string[] }) => {
       if (x.displayName) {
@@ -7094,7 +7060,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.config.root = clean;
     saveConfig(this.config, this.store.home);
     this.reconnectDelay = 0;
-    this.rootDialIndex = 0;
+    this.rootAddresses.resetRotation();
     const old = this.uplinkSocket;
     this.uplinkSocket = undefined;
     old?.close();
