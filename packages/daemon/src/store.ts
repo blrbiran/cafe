@@ -938,7 +938,6 @@ export class Store {
     return row.n + 1;
   }
 
-  /** Events for a thread after `seq`, in append order. */
   /**
    * Events after `seq`, oldest first. `limit` bounds one sweep's work per Thread (a catch-up that
    * processes a page per pass rather than the whole history); the caller advances `seq` itself.

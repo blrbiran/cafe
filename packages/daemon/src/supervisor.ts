@@ -34,8 +34,10 @@ export interface BaristaSpec {
   tui?: boolean;
   /** With `tui`: the Codex thread to use. */
   thread?: string;
-  /** v4-11: this spec starts one worker per roster member; `dir` is the roster directory. */
-  /** v4-24: `roster` is the full roster `spec` was taken from; access defaults are judged against it. */
+  /**
+   * v4-11: this spec starts one worker per roster member; `dir` is the roster directory.
+   * v4-24: `roster` is the full roster `spec` was taken from; access defaults are judged against it.
+   */
   team?: { rosterDir: string; spec: TeamSpec; roster?: TeamSpec["members"] };
 }
 
@@ -285,7 +287,6 @@ export class Supervisor {
     this.env = workerBaseEnv({ addr: opts.daemonAddr, token: opts.token, graceMs: this.graceMs });
   }
 
-  /** Reap worker groups left by a previous daemon, then start the persisted Baristas. */
   /**
    * `validateRoster` is the strict check for an interrupted sync (the file must still say what was being
    * applied). v4-31: `validateRestore` checks an ordinary synced roster against its synced spec and

@@ -1382,7 +1382,6 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
 /** The most events an SSE `after=` resume replays; beyond that the client is told about a gap (#31). */
 const SSE_AFTER_MAX = 5_000;
 
-/** SSE: replay the Thread so far, then follow live events until it closes. */
 /** One bounded writer per SSE connection; the caps can be lowered in tests. */
 function newSseWriter(res: ServerResponse): SseWriter {
   const bytes = Number(process.env.CAFE_SSE_MAX_QUEUE_BYTES);

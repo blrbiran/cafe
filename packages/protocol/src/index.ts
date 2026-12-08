@@ -957,7 +957,6 @@ export function subthreadReplyNote(reply: { text: string; truncated?: true; leng
 }
 export type ThreadEventBody = z.infer<typeof ThreadEvent>;
 
-/** The result presented to callers. Audit-only replies stay in the journal. */
 /**
  * #294: replies and result reports that arrived after their Order was cancelled. The daemon still
  * records a late final reply (the member's work is not thrown away), but nobody is waiting for it
@@ -1188,8 +1187,8 @@ export const ThreadMeta = z.object({
   taskStatus: TaskStatus.optional(),
   /** True when the parent projection could not query all relevant Hosts. */
   childrenPartial: z.boolean().optional(),
-  /** Per-target state of the latest Order (v4-11); absent on old rows. */
-  /** r56: `address` is recorded when the target is first set, so a member later removed from the
+  /** Per-target state of the latest Order (v4-11); absent on old rows.
+   *  r56: `address` is recorded when the target is first set, so a member later removed from the
    *  roster (gone from the registry) still reads by name, not as an id fragment. */
   targetStates: z.array(z.object({ agentId: z.string(), state: TargetState, address: z.string().optional() })).optional(),
   /** r57: addresses recorded in earlier turns of this Thread (targets, repliers, decliners), kept when
@@ -1511,7 +1510,6 @@ export const Methods = {
   agentRegister: "agent/register",
   agentStatus: "agent/status",
   agentsList: "agents/list",
-  /** A→D: the external session (Codex thread, Claude session) a bridged Barista uses for a cafe Thread. */
   /** #276: a client's liveness check after a quiet spell; any answer proves the link. */
   ping: "cafe/ping",
   agentSessionGet: "agent/session/get",

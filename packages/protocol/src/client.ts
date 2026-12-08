@@ -308,7 +308,6 @@ export class CafeClient {
     return () => this.connectListeners.delete(fn);
   }
 
-  /** Connect and (optionally) register. Resolves once registered. */
   /** #222: when this client process started; stable across reconnects within one process. */
   private readonly processStartedAt = Math.round(Date.now() - process.uptime() * 1000);
 

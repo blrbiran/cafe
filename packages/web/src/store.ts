@@ -163,7 +163,6 @@ function applySnapshot(s: Snapshot, channelsOk: boolean): void {
   });
 }
 
-/** Fetch the next page of threads older than everything loaded. */
 /**
  * #255: page an Agent's conversations from the daemon's participant index. Kept separate from
  * `loadOlder` because the base list is a channel snapshot, not a participant query.

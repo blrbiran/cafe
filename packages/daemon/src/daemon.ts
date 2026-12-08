@@ -125,7 +125,6 @@ import { projectFollowupEvent, recoverFollowupBatch } from "./followup-outcome.t
 import { summarize } from "./summary.ts";
 import { describeFetchError } from "./net-errors.ts";
 
-/** A roster is unique per (host, team, channel): two same-named teams on one Host may differ by channel (v4-13, #108). */
 /** #275: names a person uses by default (`cafe ask --as` defaults to `cli`; the Web posts as `web`). */
 const PERSON_LABELS = new Set(["cli", "web"]);
 const rosterKey = rosterKeyOf;
@@ -262,7 +261,6 @@ export interface Timing {
   enrolRetryMaxMs: number;
 }
 
-/** Re-discovery of an orphaned child: start often, back off, and give up after a few minutes (#104). */
 /** Round 92 (#319 v9 B1): how much of a Thread an outbound view carries; see `Daemon.threadView`. */
 export type ThreadViewClip = "live" | "list" | "detail" | "full";
 
@@ -519,13 +517,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private idempotentOrders = new Map<string, IdempotentOrder>();
   /** Agents registered on this Host (authoritative local set, survives Registry snapshots). */
   private local = new Map<string, AgentRecord>();
-  /** v4-11 team rosters by `<host>/<team>`; the Root is authoritative and children replicate. */
   /** Channels already reported as used by more than one team (one log line per channel). */
   private teamConflicts = new Set<string>();
   /** Tombstoned rosters already explained in the log (one line per roster, not per reconnect). */
   private teamRemovedLogged = new Set<string>();
-  /** Rosters survive a daemon restart; the Root replays them on reconnect. */
-  /** Stored roster records and teams.json (#319 v9 Teams). */
+  /**
+   * v4-11 rosters by `<host>/<team>/<channel>` and teams.json (#319 v9 Teams). The Root is
+   * authoritative and children replicate; rosters survive a restart and the Root replays them.
+   */
   readonly rosterBook: RosterBook;
   private readonly testTeamRosterAckFeature: boolean;
 
@@ -564,7 +563,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private linking = new Map<string, Promise<Peer>>();
   /** Direct links taking part in each Thread (both directions). */
   private threadLinks = new Map<string, Set<Peer>>();
-  /** Threads that went direct while the Root was offline; sent to the Root when it is back. */
   /** Threads the Root missed while it was offline → when that began (ms; 0 = the whole Thread). */
   private backfill = new Map<string, number>();
   private linkSweep?: ReturnType<typeof setInterval>;
@@ -999,7 +997,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (this.routerLoading) await this.routerLoading;
   }
 
-  /** What the router is actually doing now (config may differ from it). */
   /** What this Daemon can do on the wire (v4-12). An older peer advertises nothing. */
   features(): readonly string[] {
     const features = [...CURRENT_FEATURES];
@@ -1100,7 +1097,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return [...this.refusedPlaintext.values()].map(({ ownRecord: _own, ...r }) => ({ ...r, recent: now - r.at < this.timing.refusedRecentMs }));
   }
 
-  /** Transport state for `/api/health`, `cafe doctor` and `cafe daemon status`. */
   /** This Daemon's main (plaintext-port) address as other machines reach it: what `root:` / `cafe connect` take. */
   mainAddress(): string {
     return hostWithPort(this.config.advertise ?? lanAddress(), this.config.port);
@@ -1970,7 +1966,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       });
   }
 
-  /** Channel index for the Web (v4-11): DB counts plus the teams that use each channel. */
   /**
    * #119: hide a channel from the lists. Only a marker (name → when) is stored; nothing is renamed,
    * merged or deleted. A channel with activity after it was hidden, or one a team uses, is listed
@@ -5410,7 +5405,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Entry point for every event, local or relayed. Idempotent on eventId. */
   private seen = new Set<string>();
-  /** Cheap counters for /api/health (dogfooding probes, #31/#34): since this Daemon started. */
   /** When this daemon process started (ms); the *SinceStart metrics count from here. */
   readonly startedAt = Date.now();
   /** Historical finalReplyAt metadata rows repaired during this daemon's startup recovery. */
@@ -5422,7 +5416,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   recoveredOpenOrders = 0;
   private stats = { events: 0, appendBytes: 0, metaWrites: 0, metaBytes: 0, snapshotMs: 0, };
   private loopLagMs = 0;
-  /** Cost of the last routing-hint recompute, for /api/health (#68). */
   /** Live SSE/WebSocket clients, maintained by the server (#70). */
   readonly streamCounts = { sse: 0, ws: 0 };
   private lagTimer?: ReturnType<typeof setInterval>;
@@ -7643,7 +7636,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return !!this.facts.clarificationAnswer(meta.file);
   }
 
-  /** List views need the latest outcome, not the whole reply text. */
   /** #244: a copy of `meta` carrying the derived clarification state, if it has a clarification. */
   private withClarificationState(meta: ThreadMeta): ThreadMeta {
     const withState = meta.clarification ? { ...meta, clarification: { ...meta.clarification, ...this.clarificationState(meta) } } : meta;
