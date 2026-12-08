@@ -3,7 +3,8 @@ import { dirname, join, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { DEFAULT_CHANNEL, orderReplyView, threadParticipants, threadParticipantsFromEvents, type AgentRecord, type HostIdentity, type OrderAssignment, type OrderAssignmentReference, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
-import { cacheStatements, threadMeta, type SqliteDb } from "./store/core.ts";
+import { cacheStatements, envelopesOf, parseEnvelope, threadMeta, type SqliteDb } from "./store/core.ts";
+import { ReplicationPositions } from "./store/replication.ts";
 import { SearchIndex } from "./store/search.ts";
 import { AgentRecords } from "./store/agents.ts";
 import { ArtifactRecords } from "./store/artifacts.ts";
@@ -26,24 +27,6 @@ function assignmentsOf(env: ThreadEnvelope): Array<OrderAssignment | OrderAssign
     return env.event.assignments ?? [];
   }
   return [];
-}
-
-/**
- * Parse one journal line into an envelope, or `undefined` when the line is not an object with an
- * event. A journal can hold scalar lines (`null`, `42`) written by an old or broken writer; every
- * reader must skip them like a malformed line rather than crash on `env.event.type`.
- */
-export function parseEnvelope(line: Buffer | string): ThreadEnvelope | undefined {
-  let value: unknown;
-  try {
-    value = JSON.parse(typeof line === "string" ? line : line.toString("utf8"));
-  } catch {
-    return undefined;
-  }
-  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-  const env = value as ThreadEnvelope;
-  if (typeof env.eventId !== "string" || !env.event || typeof env.event !== "object") return undefined;
-  return env;
 }
 
 export type { RecipientAssignmentReceipt, RecipientAssignmentRecord };
@@ -97,6 +80,8 @@ export class Store {
    * counters, the participant index, follow-up projection progress.
    */
   readonly threads: ThreadRows;
+  /** Round 92 (#319 v9 C): where each Thread's events stand per origin Host (cursors, origins, lag). */
+  readonly replication: ReplicationPositions;
   /** Round 84: `sqlite` additionally commits every event into the `events` table and answers reads
    * from it for switched threads. `jsonl` (the default) is today's behavior, byte for byte. */
   /** Threads this Store has already checked against `events` (one key lookup per Thread per process). */
@@ -128,6 +113,7 @@ export class Store {
     this.artifacts = new ArtifactRecords(this.db);
     this.agents = new AgentRecords(this.db);
     this.threads = new ThreadRows(this.db);
+    this.replication = new ReplicationPositions(this.db);
     this.inbox = new RecipientInbox(this.db, {
       get: <T>(key: string) => this.getKv<T>(key),
       set: (key: string, value: unknown) => this.setKv(key, value),
@@ -759,7 +745,7 @@ export class Store {
     const rows = this.db.prepare(
       "SELECT e.json FROM event_assignments a JOIN events e ON e.event_id = a.event_id WHERE a.thread_id = ? AND a.assignment_id = ? ORDER BY e.seq",
     ).all(threadId, assignmentId) as { json: string }[];
-    return this.findAssignment(this.rowsToEnvelopes(rows), orderId, assignmentId);
+    return this.findAssignment(envelopesOf(rows), orderId, assignmentId);
   }
 
   private findAssignment(envelopes: ThreadEnvelope[], orderId: string, assignmentId: string): StoredOrderAssignment | undefined {
@@ -975,87 +961,6 @@ export class Store {
     return row.n + 1;
   }
 
-  /** How far this Host has applied events from `originHost` in a Thread (0 = nothing yet). */
-  replicationCursor(threadId: string, originHost: string): number {
-    const row = this.db.prepare("SELECT seq FROM replication_cursor WHERE thread_id = ? AND origin_host = ?").get(threadId, originHost) as { seq: number } | undefined;
-    return row?.seq ?? 0;
-  }
-
-  /** Every origin this Host has a replication position for in a Thread (pulled, not only held). */
-  replicationCursors(threadId: string): Array<{ originHost: string; seq: number }> {
-    return this.db.prepare("SELECT origin_host AS originHost, seq FROM replication_cursor WHERE thread_id = ?").all(threadId) as Array<{ originHost: string; seq: number }>;
-  }
-
-  /** Advance a replication cursor. Never moves backwards: a replay applies older rows idempotently. */
-  advanceReplicationCursor(threadId: string, originHost: string, seq: number): void {
-    this.db.prepare("INSERT INTO replication_cursor(thread_id, origin_host, seq, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(thread_id, origin_host) DO UPDATE SET seq = MAX(replication_cursor.seq, excluded.seq), updated_at = excluded.updated_at")
-      .run(threadId, originHost, seq, Date.now());
-  }
-
-  /**
-   * Events of one Thread from one origin after `seq`, oldest first, bounded by `limit`.
-   *
-   * This is what a peer pulls after a disconnect. Ordering is by `origin_seq` (the origin's own
-   * sequence), not by arrival time, so a receiver reconstructs the sender's order exactly.
-   */
-  readOriginEventsSince(threadId: string, originHost: string, seq: number, limit: number): ThreadEnvelope[] {
-    const rows = this.db.prepare("SELECT json FROM events WHERE thread_id = ? AND origin_host = ? AND origin_seq > ? ORDER BY origin_seq LIMIT ?")
-      .all(threadId, originHost, seq, limit) as { json: string }[];
-    return this.rowsToEnvelopes(rows);
-  }
-
-  /**
-   * Thread ids most likely to need replication: every open Thread plus the most recently active
-   * closed ones. Bounded on purpose — "every Thread ever" is unbounded work for a position summary.
-   */
-  recentThreadsForReplication(limit: number): string[] {
-    return (this.db.prepare(
-      "SELECT thread_id FROM threads ORDER BY terminal ASC, last_activity DESC LIMIT ?",
-    ).all(limit) as Array<{ thread_id: string }>).map((row) => row.thread_id);
-  }
-
-  /** Every origin this Thread holds events from, so a replica knows what to pull. Derived table so a
-   * 500-Thread `askAhead` does not GROUP BY over each Thread's whole history. */
-  originsOf(threadId: string): Array<{ originHost: string; maxSeq: number }> {
-    return (this.db.prepare("SELECT origin_host AS originHost, max_seq AS maxSeq FROM origin_seq_max WHERE thread_id = ? ORDER BY origin_host").all(threadId) as Array<{ originHost: string; maxSeq: number }>);
-  }
-
-  /**
-   * Round 91 (#319 v8 A5): `originsOf` for many Threads in one statement.
-   *
-   * `askAhead` called the single-Thread form once per candidate — 500 indexed queries (5.9 ms
-   * measured) every 2 s. One `IN (...)` answers the same question in 0.53 ms because the per-query
-   * overhead dominates at this size. The result is grouped in JS so callers keep the same shape.
-   */
-  originsOfMany(threadIds: readonly string[]): Map<string, Array<{ originHost: string; maxSeq: number }>> {
-    const out = new Map<string, Array<{ originHost: string; maxSeq: number }>>();
-    if (!threadIds.length) return out;
-    const unique = [...new Set(threadIds)];
-    // SQLite's default limit is 32,766 bound parameters; a batch this large is still far below it.
-    const rows = this.db.prepare(
-      `SELECT thread_id, origin_host AS originHost, max_seq AS maxSeq FROM origin_seq_max
-        WHERE thread_id IN (${unique.map(() => "?").join(", ")}) ORDER BY thread_id, origin_host`,
-    ).all(...unique) as Array<{ thread_id: string; originHost: string; maxSeq: number }>;
-    for (const row of rows) {
-      const list = out.get(row.thread_id) ?? [];
-      list.push({ originHost: row.originHost, maxSeq: row.maxSeq });
-      out.set(row.thread_id, list);
-    }
-    return out;
-  }
-
-  /** The replication lag per origin: how far behind this Host is. Reads `origin_seq_max` (kept by
-   * triggers) instead of grouping over `events`, so the 2 s retry loop is cheap at any history size. */
-  replicationLag(): Array<{ threadId: string; originHost: string; behind: number }> {
-    return (this.db.prepare(`
-      SELECT o.thread_id AS threadId, o.origin_host AS originHost,
-             o.max_seq - COALESCE(c.seq, 0) AS behind
-      FROM origin_seq_max o
-      LEFT JOIN replication_cursor c ON c.thread_id = o.thread_id AND c.origin_host = o.origin_host
-      WHERE o.max_seq - COALESCE(c.seq, 0) > 0`)
-      .all() as Array<{ threadId: string; originHost: string; behind: number }>);
-  }
-
   /** Events for a thread after `seq`, in append order. */
   /**
    * Events after `seq`, oldest first. `limit` bounds one sweep's work per Thread (a catch-up that
@@ -1067,7 +972,7 @@ export class Store {
     this.syncFromJournal(threadId);
     const sql = `SELECT json FROM events WHERE thread_id = ? AND seq > ? ORDER BY seq${limit ? " LIMIT ?" : ""}`;
     const rows = (limit ? this.db.prepare(sql).all(threadId, seq, limit) : this.db.prepare(sql).all(threadId, seq)) as { json: string }[];
-    return this.rowsToEnvelopes(rows);
+    return envelopesOf(rows);
   }
 
   /** Re-import the Thread's file if it changed since the last import. */
@@ -1253,15 +1158,6 @@ export class Store {
     } catch { /* an unreadable file is left alone; the export path re-checks */ }
   }
 
-  private rowsToEnvelopes(rows: { json: string }[]): ThreadEnvelope[] {
-    const out: ThreadEnvelope[] = [];
-    for (const row of rows) {
-      const env = parseEnvelope(row.json);
-      if (env) out.push(env);
-    }
-    return out;
-  }
-
   /** The thread id a journal path names, or undefined when it names none. */
   threadIdOf(file: string): string | undefined {
     return this.fileThreadId(file);
@@ -1306,7 +1202,7 @@ export class Store {
       exportLagSeq: this.exportLagSeq, exportFailures: this.exportFailures,
       imported: this.imported.size, importSkipped: this.importSkipped, importConflicts: this.importConflicts,
       externalAppends: this.externalAppends, quarantined: this.quarantinedCount(),
-      replicationLag: this.replicationLag(),
+      replicationLag: this.replication.lag(),
     };
   }
 
@@ -1529,7 +1425,7 @@ export class Store {
     ).all(threadId, upper, limit + 1) as { seq: number; json: string }[];
     const hasMore = rows.length > limit;
     const page = rows.slice(0, limit);
-    const events = this.rowsToEnvelopes(page.map((r) => ({ json: r.json }))).reverse();
+    const events = envelopesOf(page.map((r) => ({ json: r.json }))).reverse();
     let hiddenHeartbeats = 0;
     if (hide) {
       // The rows the page did not show but the stop point did include: between the oldest kept row
@@ -1594,7 +1490,7 @@ export class Store {
          SELECT seq, json FROM events WHERE thread_id = ? AND previous_order_id = ?
        ) ORDER BY seq`,
     ).all(threadId, orderId, threadId, orderId) as { json: string }[];
-    const events = this.rowsToEnvelopes(rows);
+    const events = envelopesOf(rows);
     // The window starts at the last creation of this Order; a malformed journal with more than one
     // keeps the same rule the backward scan used.
     let creation = -1;
@@ -1629,7 +1525,7 @@ export class Store {
     if (!anchor) return { events: [], found: false };
     const rows = this.db.prepare("SELECT json FROM events WHERE thread_id = ? AND seq > ? ORDER BY seq LIMIT ?").all(threadId, anchor.seq, max + 1) as { json: string }[];
     if (rows.length > max) return { events: [], found: false };
-    return { events: this.rowsToEnvelopes(rows), found: true };
+    return { events: envelopesOf(rows), found: true };
   }
 
   /**

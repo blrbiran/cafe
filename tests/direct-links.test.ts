@@ -151,8 +151,8 @@ describe("direct links while the Root is offline (ADR-0004)", () => {
     await waitFor(() => a.daemon.rootOnline, 5000);
     await waitFor(() => root.daemon.thread(first.threadId)?.meta.turns === 2 && root.daemon.thread(first.threadId)?.meta.status === "done", 5000);
     // Position-for-position equality, not just "the Root has some events": the completion criterion.
-    const positions = (d: { daemon: { store: { originsOf(id: string): Array<{ originHost: string; maxSeq: number }> } } }) =>
-      Object.fromEntries(d.daemon.store.originsOf(first.threadId).map(({ originHost, maxSeq }) => [originHost, maxSeq]));
+    const positions = (d: { daemon: { store: { replication: { originsOf(id: string): Array<{ originHost: string; maxSeq: number }> } } } }) =>
+      Object.fromEntries(d.daemon.store.replication.originsOf(first.threadId).map(({ originHost, maxSeq }) => [originHost, maxSeq]));
     await waitFor(() => JSON.stringify(positions(root)) === JSON.stringify(positions(a)), 5000);
     const ids = root.daemon.thread(first.threadId)!.events.map((e) => e.eventId);
     expect(new Set(ids).size).toBe(ids.length);

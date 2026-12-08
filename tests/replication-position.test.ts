@@ -58,7 +58,7 @@ describe("replication position", () => {
     // and is refused — one event cannot hold two positions.
     expect(() => store.appendEvent(file, { ...last })).not.toThrow();
     expect(() => store.appendEvent(file, { ...replied(5), originHost: "h1", originSeq: 99 })).toThrow(/conflict/);
-    const positions = store.readOriginEventsSince("t1", "h1", 0, 100)
+    const positions = store.replication.eventsSince("t1", "h1", 0, 100)
       .map((env) => store.originSeqIn("t1", env.eventId));
     expect(positions).toEqual([1, 2, 3, 4, 5, 6]);
   });
@@ -72,13 +72,13 @@ describe("replication position", () => {
     sender.appendEvent(senderFile, replied(1));
 
     const receiverFile = receiver.threadFile("t1", 1_700_000_000_000);
-    for (const env of sender.readOriginEventsSince("t1", "h1", 0, 100)) receiver.appendEvent(receiverFile, env);
+    for (const env of sender.replication.eventsSince("t1", "h1", 0, 100)) receiver.appendEvent(receiverFile, env);
 
     // The receiver's local seq is its own; the origin pair is the sender's.
-    expect(receiver.readOriginEventsSince("t1", "h1", 0, 100).map((e) => e.eventId)).toEqual(["o1-created", "e1"]);
+    expect(receiver.replication.eventsSince("t1", "h1", 0, 100).map((e) => e.eventId)).toEqual(["o1-created", "e1"]);
     expect(receiver.originSeqIn("t1", "e1")).toBe(2);
     // And the receiver did not invent a second origin for the same rows.
-    expect(receiver.originsOf("t1")).toEqual([{ originHost: "h1", maxSeq: 2 }]);
+    expect(receiver.replication.originsOf("t1")).toEqual([{ originHost: "h1", maxSeq: 2 }]);
   });
 
   it("pulls each event exactly once and never rewinds a cursor", () => {
@@ -88,18 +88,18 @@ describe("replication position", () => {
     store.appendEvent(file, created());
     for (let i = 1; i <= 8; i++) store.appendEvent(file, replied(i));
 
-    const first = store.readOriginEventsSince("t1", "h1", 0, 3);
+    const first = store.replication.eventsSince("t1", "h1", 0, 3);
     expect(first.map((e) => e.eventId)).toEqual(["o1-created", "e1", "e2"]);
-    store.advanceReplicationCursor("t1", "h1", 3);
-    const second = store.readOriginEventsSince("t1", "h1", store.replicationCursor("t1", "h1"), 3);
+    store.replication.advance("t1", "h1", 3);
+    const second = store.replication.eventsSince("t1", "h1", store.replication.cursor("t1", "h1"), 3);
     expect(second.map((e) => e.eventId)).toEqual(["e3", "e4", "e5"]);
-    store.advanceReplicationCursor("t1", "h1", 6);
+    store.replication.advance("t1", "h1", 6);
 
     // A stale advance (an older page applied late) must not move the cursor back.
-    store.advanceReplicationCursor("t1", "h1", 2);
-    expect(store.replicationCursor("t1", "h1")).toBe(6);
-    expect(store.readOriginEventsSince("t1", "h1", 6, 10).map((e) => e.eventId)).toEqual(["e6", "e7", "e8"]);
-    expect(store.replicationLag()).toEqual([{ threadId: "t1", originHost: "h1", behind: 3 }]);
+    store.replication.advance("t1", "h1", 2);
+    expect(store.replication.cursor("t1", "h1")).toBe(6);
+    expect(store.replication.eventsSince("t1", "h1", 6, 10).map((e) => e.eventId)).toEqual(["e6", "e7", "e8"]);
+    expect(store.replication.lag()).toEqual([{ threadId: "t1", originHost: "h1", behind: 3 }]);
   });
 
   it("numbers positions per Thread, not globally", () => {
@@ -110,8 +110,8 @@ describe("replication position", () => {
     cleanups.push(() => store.close());
     store.appendEvent(store.threadFile("t1", 1), created("t1", "o1"));
     store.appendEvent(store.threadFile("t2", 2), created("t2", "o2"));
-    expect(store.originsOf("t1")).toEqual([{ originHost: "h1", maxSeq: 1 }]);
-    expect(store.originsOf("t2")).toEqual([{ originHost: "h1", maxSeq: 1 }]);
+    expect(store.replication.originsOf("t1")).toEqual([{ originHost: "h1", maxSeq: 1 }]);
+    expect(store.replication.originsOf("t2")).toEqual([{ originHost: "h1", maxSeq: 1 }]);
   });
 
   it("does not relabel a relayed event as the receiver's own", () => {
@@ -123,7 +123,7 @@ describe("replication position", () => {
     store.appendEvent(file, created("t1", "o1", "h1"));
     store.appendEvent(file, replied(1, "t1", "o1", "h1"));
     store.appendEvent(file, { ...replied(9, "t1", "o1", "h2"), eventId: "h2-first", eventHostId: "h2" });
-    expect(store.originsOf("t1")).toEqual([{ originHost: "h1", maxSeq: 2 }, { originHost: "h2", maxSeq: 1 }]);
+    expect(store.replication.originsOf("t1")).toEqual([{ originHost: "h1", maxSeq: 2 }, { originHost: "h2", maxSeq: 1 }]);
   });
 
   it("keeps a relayed event's pair instead of renumbering it locally", () => {
@@ -154,8 +154,8 @@ describe("replication position", () => {
       eventId: "delivered-1", threadId: "t1", orderId: "o1", host: "h2", eventHostId: "h2", at: 3,
       event: { type: "order.delivered", agentId: "a", assignmentId: "a1" },
     } as ThreadEnvelope);
-    expect(store.originsOf("t1")).toEqual([{ originHost: "h1", maxSeq: 2 }, { originHost: "h2", maxSeq: 1 }]);
-    expect(store.readOriginEventsSince("t1", "h2", 0, 10).map((e) => e.eventId)).toEqual(["delivered-1"]);
+    expect(store.replication.originsOf("t1")).toEqual([{ originHost: "h1", maxSeq: 2 }, { originHost: "h2", maxSeq: 1 }]);
+    expect(store.replication.eventsSince("t1", "h2", 0, 10).map((e) => e.eventId)).toEqual(["delivered-1"]);
   });
 
   it("falls back to the emitting Host when a legacy row has no eventHostId", () => {
@@ -164,7 +164,7 @@ describe("replication position", () => {
     const file = store.threadFile("t1", 1_700_000_000_000);
     // Plaintext networks never set eventHostId; `host` is the emitting Host's name.
     store.appendEvent(file, { ...created(), eventHostId: undefined });
-    expect(store.originsOf("t1")).toEqual([{ originHost: "h1", maxSeq: 1 }]);
+    expect(store.replication.originsOf("t1")).toEqual([{ originHost: "h1", maxSeq: 1 }]);
   });
 });
 describe("batch origin lookup (#319 v8 A5)", () => {
@@ -177,12 +177,12 @@ describe("batch origin lookup (#319 v8 A5)", () => {
     store.appendEvent(file2, created("t2", "o2", "h2"));
     store.appendEvent(file2, replied(9, "t2", "o2", "h2"));
     const ids = ["t1", "t2", "missing"];
-    const batch = store.originsOfMany(ids);
+    const batch = store.replication.originsOfMany(ids);
     for (const id of ids) {
-      const single = id === "missing" ? [] : store.originsOf(id);
+      const single = id === "missing" ? [] : store.replication.originsOf(id);
       expect(batch.get(id) ?? []).toEqual(single);
     }
     // An empty input issues no statement and returns an empty map, not a malformed query.
-    expect(store.originsOfMany([]).size).toBe(0);
+    expect(store.replication.originsOfMany([]).size).toBe(0);
   });
 });

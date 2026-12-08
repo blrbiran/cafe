@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
 import type { ThreadEnvelope } from "@cafe/protocol";
-import { parseEnvelope } from "./store.ts";
+import { parseEnvelope } from "./store/core.ts";
 
 /**
  * Round 85 (#319 Phase 1): reading a journal file into the `events` authority.

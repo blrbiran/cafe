@@ -5308,7 +5308,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (this.stopped || this.replicationBusy) return;
     if (!this.isRoot && (!this.rootOnline || !this.uplink)) return;
     const dirty = this.backfill.size > 0;
-    const lagging = this.store.replicationLag().length > 0;
+    const lagging = this.store.replication.lag().length > 0;
     if (!dirty && !lagging) return;
     this.replicationBusy = true;
     try {
@@ -5332,7 +5332,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // holds; the peer distinguishes "behind" from "already here" by comparing maxima.
     // Round 91 (#319 v8 A5): one batch query, not one per dirty Thread.
     const dirty = [...this.backfill.keys()];
-    const dirtyOrigins = this.store.originsOfMany(dirty);
+    const dirtyOrigins = this.store.replication.originsOfMany(dirty);
     const items = dirty.map((threadId) => ({ threadId, origins: dirtyOrigins.get(threadId) ?? [] }));
     const fetched = this.replication.deps.fetch;
     const first = await this.replication.pullThreads(items, fetched, this.host).catch((err: Error) => {
@@ -5368,7 +5368,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Root: catch up from whichever child reports a position we are behind on. */
   private async pullFromChildren(): Promise<void> {
-    const lag = this.store.replicationLag();
+    const lag = this.store.replication.lag();
     if (!lag.length) return;
     const byOrigin = new Map<string, string[]>();
     for (const { threadId, originHost } of lag) {
@@ -5382,7 +5382,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (this.stopped) return;
       const peer = this.children.get(host);
       if (!peer || peer.isClosed || !(peer.meta.features ?? []).includes("ordered-replication-v1")) continue;
-      const origins = this.store.originsOfMany(threadIds);
+      const origins = this.store.replication.originsOfMany(threadIds);
       applied += (await this.replication
         .pullThreads(threadIds.map((threadId) => ({ threadId, origins: origins.get(threadId) ?? [] })), (args) => peer.request(Methods.threadEventsSince, args, 30_000), this.host)
         .catch((err) => {
@@ -7090,9 +7090,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (!meta) throw new RpcError("not_found", `unknown thread ${x.threadId}`);
       // The child only receives Threads it can already see (it asked by id); the check keeps a
       // stray id from reading another Host's history.
-      const events = this.store.readOriginEventsSince(x.threadId, x.originHost, seq, limit + 1);
+      const events = this.store.replication.eventsSince(x.threadId, x.originHost, seq, limit + 1);
       const done = events.length <= limit;
-      return { events: events.slice(0, limit), done, origins: this.store.originsOf(x.threadId) };
+      return { events: events.slice(0, limit), done, origins: this.store.replication.originsOf(x.threadId) };
     });
     // Round 89: the Root→child half of position replication. The child names what it holds; the
     // Root answers with the Threads where it is ahead, which is the only way a child learns that a
@@ -7102,7 +7102,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const ahead: Array<{ threadId: string; origins: Array<{ originHost: string; maxSeq: number }> }> = [];
       for (const item of items.slice(0, 1000)) {
         if (typeof item?.threadId !== "string") continue;
-        const mine = this.store.originsOf(item.threadId);
+        const mine = this.store.replication.originsOf(item.threadId);
         if (!mine.length) continue;
         const theirs = new Map((item.origins ?? []).filter((o) => typeof o?.originHost === "string").map((o) => [o.originHost as string, Number(o.maxSeq) || 0]));
         if (mine.some(({ originHost, maxSeq }) => maxSeq > (theirs.get(originHost) ?? 0))) ahead.push({ threadId: item.threadId, origins: mine });
@@ -7664,12 +7664,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const seq = Math.max(0, Number(x.seq) || 0);
       const limit = Math.min(Replication.PAGE, Math.max(1, Number(x.limit) || Replication.PAGE));
       if (!this.store.threads.get(x.threadId)) throw new RpcError("not_found", `unknown thread ${x.threadId}`);
-      const events = this.store.readOriginEventsSince(x.threadId, x.originHost, seq, limit + 1);
-      return { events: events.slice(0, limit), done: events.length <= limit, origins: this.store.originsOf(x.threadId) };
+      const events = this.store.replication.eventsSince(x.threadId, x.originHost, seq, limit + 1);
+      return { events: events.slice(0, limit), done: events.length <= limit, origins: this.store.replication.originsOf(x.threadId) };
     });
     peer.on("thread/replication-dirty", () => {
       const ids = [...this.backfill.keys()];
-      const origins = this.store.originsOfMany(ids);
+      const origins = this.store.replication.originsOfMany(ids);
       return ids.map((threadId) => ({ threadId, origins: origins.get(threadId) ?? [] }));
     });
     peer.on("agent/kick", (x: { agentId: string }) => this.agents.get(x.agentId)?.close());

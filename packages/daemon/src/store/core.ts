@@ -1,5 +1,5 @@
 import type { DatabaseSync, StatementSync } from "node:sqlite";
-import type { ThreadMeta } from "@cafe/protocol";
+import type { ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
 import { DEFAULT_CHANNEL } from "@cafe/protocol";
 
 /**
@@ -42,4 +42,32 @@ export function cacheStatements(db: DatabaseSync, max = 512): DatabaseSync {
     return statement;
   }) as DatabaseSync["prepare"];
   return db;
+}
+
+/**
+ * Parse one journal line into an envelope, or `undefined` when the line is not an object with an
+ * event. A journal can hold scalar lines (`null`, `42`) written by an old or broken writer; every
+ * reader must skip them like a malformed line rather than crash on `env.event.type`.
+ */
+export function parseEnvelope(line: Buffer | string): ThreadEnvelope | undefined {
+  let value: unknown;
+  try {
+    value = JSON.parse(typeof line === "string" ? line : line.toString("utf8"));
+  } catch {
+    return undefined;
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const env = value as ThreadEnvelope;
+  if (typeof env.eventId !== "string" || !env.event || typeof env.event !== "object") return undefined;
+  return env;
+}
+
+/** Decode `events.json` rows, skipping any that are not envelopes. */
+export function envelopesOf(rows: { json: string }[]): ThreadEnvelope[] {
+  const out: ThreadEnvelope[] = [];
+  for (const row of rows) {
+    const env = parseEnvelope(row.json);
+    if (env) out.push(env);
+  }
+  return out;
 }
