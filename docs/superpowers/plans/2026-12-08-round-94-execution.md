@@ -29,3 +29,54 @@ Interleaved `perf-p99` (full shape: 10k history, 50 tabs, 3 Hosts, 480 orders), 
 | 3 | 94a | 82.8 | 126.9 | 218.6 | 202.5 |
 
 All three pairs in the same direction: throughput +25 % (median 67.5 → 84.1), round-trip p50 −20 %, p99 −19 %.
+
+## Phase B — deletions (branch `round-94b`, by a subagent in a worktree; merged into `round-94c`)
+
+| Item | Commit subject | Net |
+|---|---|---|
+| B1 | protocol 2 flag day: `PROTOCOL_VERSION` 2; `flushBackfillLegacy` and the Root's `thread/backfill` handler gone (the `backfill` dirty-set pull and the compat order relay stay — review C2); `replace` request field gone; `/api/health.protocolVersion` + CLI `requireProtocol()` once per process replaces the early feature gates (`requireFeature` kept for `caller-auth-v1`); `cafe update` and README say how to upgrade (review I5/I6) | +118 / −166 |
+| B2 | leaf TOFU pin subsystem deleted (`cafe host pin`, `/api/tls/pins`, `checkPeerPin`/`pinnedIdentityCheck`/`defaultSanCheck`, `releasablePins`); config still accepts and ignores `security.tls.pins`; the SAN case moved onto production `linkOptions` (`tls-peer-pin`) | +64 / −382 |
+| B3 | seven zero-reference scripts + `events-migration.ts` + `Store.importThread` | −1,154 |
+| B4 | production functions only tests called (`computeHints`, `projectFollowupOutcomes`, `resolveMemberPath`, `resetJournalIoStats`, `lastAssistantText`, `visibleWidth`, `entryScriptOf`); `dictFor`/`getState` kept (only handle a test has on React-hook state) | +61 / −132 |
+| B5 | Web legacy no-channels mode | +13 / −48 |
+
+Gates on `round-94b`: full 326 / 1,931; routing:eval 67/67; web check+build; test:release.
+
+## Phase C — dedupe (branch `round-94c`)
+
+| Item | What | Note |
+|---|---|---|
+| C8 port | `@cafe/protocol/local-daemon`: pi/omp extension and connector SDK read `port` from config.yml (they hard-coded 4777) | real bug; `local-daemon-addr.test.ts` |
+| C3 | `applyHostNames` (setHostIdentity/removeHostAlias), `updateLocalAgent`, `agentNameEdit` | |
+| C4 | `rosterOwners()` / `rosterOwnerOf()` for 20 inline kv reads | no cache: tests write the kv directly |
+| C6 | `Route.operator`: the dispatcher checks the operator credential; `/api/host/invites` no longer hand-rolls it | `operator-routes.test.ts` (mutation-checked) — no test covered the refusal before |
+| metaOf | 44 `metas.get ?? store.threads.get` | |
+| C2 | `bindOrderRelay(peer, accept, deliver)` + `eventsSincePage` shared by Root side, uplink, direct link | survey estimated −150; real shared part ≈ 40 lines — `hostIdentity`/`teamUpsert`/`teamRemove` rules genuinely differ by role |
+| C8 names | `@cafe/protocol/names` (alias/host label) for CLI + Web | |
+| C8 upload | `@cafe/protocol/artifacts` `uploadAttachment` for CLI, MCP, pi (MCP/pi now send the MIME type) | connector uploads bytes, separate API |
+| C8 loopback | `isLoopbackHost`/`isLoopbackAddr` for nine client copies (pi now auto-starts a Daemon at `::1`) | Daemon's socket check unchanged (I7); Web keeps its `.localhost` rule |
+| not done | C1 `hostRoute` (each site carries different failure/strict/broadcast logic — an indirection without savings), C5 `OwnerAuth` (≈4 lines), C7 supervisor `RetiringGroups` (≈10 lines), C9 S4/S5 services | recorded, low value |
+
+## Phase D — tests
+
+D1: `useCleanup()` (138 files) and `tempDir(cleanup)` (46 files): −490 lines net. D3 TLS renewal merge not done (three different entry points; merging only saves headers and costs file-level parallelism). D5: the two 5 s sleeps the survey flagged are inside background Barista handlers, not test waits.
+
+## Totals and final gates (round-94c vs main)
+
+- `git diff --shortstat main`: 219 files, +1,673 / −3,247 (packages +670/−850, tests +834/−1,297, scripts −1,090; the + side includes this spec, this ledger and new tests).
+- Gates: typecheck; full 328 files / 1,936 passed / 2 skipped; routing:eval 67/67; web check+build; test:release 19/19.
+- 4-way stress, six multi-Host files × 2 rounds × 2, interleaved: branch 16/16, main 15/16 (known `team-sessions` load flake).
+- Interleaved `perf-p99` full shape (pair 3 discarded: both arms fell to ~20 orders/s under an external disturbance):
+
+| pair | arm | orders/s | rt p50 | rt p99 | snapshot p50 | list p50 |
+|---|---|---:|---:|---:|---:|---:|
+| 1 | main | 69.1 | 156.2 | 248.3 | 251.5 | 212.3 |
+| 1 | 94c | 85.5 | 125.8 | 213.5 | 201.1 | 194.7 |
+| 2 | main | 71.3 | 147.4 | 235.4 | 236.2 | 211.9 |
+| 2 | 94c | 88.7 | 116.9 | 185.6 | 202.5 | 168.2 |
+| 4 | main | 61.8 | 169.1 | 308.8 | 260.5 | 267.5 |
+| 4 | 94c | 84.8 | 124.4 | 187.5 | 213.7 | 197.4 |
+
+## What the profile says next (for the next round, needs the owner)
+
+After phase A, SQL is ≈ 2.1 s of a 6.8 s window (COMMIT 0.9 s = 4,238 commits). The JSONL export does synchronous file I/O on the event loop: `open` of each new Thread file ≈ 0.3 s, `writeBuffer` ≈ 0.32 s, LRU `close` ≈ 0.08 s (≈ 10 % of CPU). The two remaining levers both touch a decision: cross-callback group commit (review C3: non-gated side effects vs fail-stop) and whether JSONL stays a continuous mirror (ADR-0003) or becomes an on-demand export.

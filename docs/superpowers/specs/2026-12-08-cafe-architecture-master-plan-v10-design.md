@@ -1,6 +1,6 @@
 # Cafe 架构演进总纲 v10（Round 94）
 
-日期：2026-12-08。状态：独立评审完成（§9，3 CRITICAL / 7 IMPORTANT / 若干 MINOR，全部采纳）；§3–§6 以 §9 的修正为准。
+日期：2026-12-08。状态：独立评审完成（§9，3 CRITICAL / 7 IMPORTANT / 若干 MINOR，全部采纳）；§3–§6 以 §9 的修正为准。**Round 94 已实现**：A（A2 未做）、B1–B5、C2/C3/C4/C6/C8 与 `metaOf`、D1；未做项与原因、实测见 [Round 94 账本](../plans/2026-12-08-round-94-execution.md)。
 前篇：[v9 总纲](2026-12-08-cafe-architecture-master-plan-v9-design.md)、[Round 93 账本](../plans/2026-12-08-round-93-execution.md)、[分组提交 §7](2026-12-08-group-commit-design.md)。
 
 ## 0. 用户拍板（2026-12-08，Round 94）
