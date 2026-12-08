@@ -13,7 +13,8 @@ import { AgentRecords } from "./store/agents.ts";
 import { ArtifactRecords } from "./store/artifacts.ts";
 import { HostDirectory, type HostEnrollmentInput, type HostEnrollmentResult } from "./store/hosts.ts";
 import { RecipientInbox } from "./store/inbox.ts";
-import { ThreadRows, type FollowupProgress } from "./store/threads.ts";
+import { ThreadRows } from "./store/threads.ts";
+import { DaemonState, stateSchema } from "./store/daemon-state.ts";
 import type { RecipientAssignmentReceipt, RecipientAssignmentRecord } from "./store/inbox.ts";
 import { orderCloseView } from "./event-preparation.ts";
 import { readJournalFile, type JournalPage } from "./journal-import.ts";
@@ -57,6 +58,14 @@ const RECIPIENT_ASSIGNMENTS_MAX = 5000;
 /** Wait conservatively past owner time so clock skew cannot erase a live acceptance receipt. */
 const RECIPIENT_ASSIGNMENT_CLOCK_SKEW_MS = 5 * 60_000;
 
+/** Round 96 (#319 v12 A4): small key-addressed tables stored as one B-tree (see `rebuildWithoutRowid`). */
+// Not `kv`, `registry`, `owner_delivery_data`: their values can be whole JSON documents, and a WITHOUT
+// ROWID leaf keeps only ~1 KiB of a row locally (a rowid leaf ~4 KiB), so they would overflow.
+const WITHOUT_ROWID_TABLES = [
+  "events_totals", "origin_seq_max", "thread_participants", "event_assignments", "order_assignments",
+  "channel_stats", "search_indexed", "replication_cursor", "agent_sessions", "search_backfilled_threads",
+] as const;
+
 /**
  * The daemon's one authority (Round 95, #319 v11): every event, Thread row and piece of daemon state
  * lives in `cafe.db`. The per-Thread JSONL files under `sessions/` are a one-way mirror of `events`
@@ -85,12 +94,14 @@ export class Store {
   readonly ownerDelivery: OwnerDeliveryData;
   /** Round 92 (#319 v9 C): authenticated events waiting for their Order/assignment evidence. */
   readonly pending: PendingEvents;
+  /** Round 96 (#319 v12 §3): the daemon's own state (Supervisor, rosters, path grants), one table each. */
+  readonly state: DaemonState;
   /**
    * Round 95 (#319 v11 §3): the one-way JSONL mirror. Only a Store that appends (the daemon's, under
    * the writer lease) ever schedules it; its cursor rides the next transaction (`flushMirrorCursor`).
    */
   readonly mirror: JournalMirror;
-  /** The mirror file each Thread appended in this process maps to (one `journal_export` upsert each). */
+  /** The mirror file of each Thread this process appended to or imported (memory only, Round 96 A6). */
   private readonly mirrorFiles = new Map<string, string>();
   private mirrorCursorDirty = false;
   /** A mirror kick is already queued for the open transaction's COMMIT. */
@@ -109,8 +120,17 @@ export class Store {
   onGroupFailed?: (error: Error) => void;
   private importConflicts = 0;
   private importedFiles = 0;
-  /** Optional diagnostic sink; the daemon passes its logger. */
-  logMessage?: (message: string) => void;
+  private sink?: (message: string) => void;
+  /** Messages from the constructor (schema rebuilds), held until a sink is set. */
+  private readonly earlyLog: string[] = [];
+  /** Optional diagnostic sink; the daemon passes its logger. Setting it writes the held messages. */
+  get logMessage(): ((message: string) => void) | undefined {
+    return this.sink ?? ((message) => { if (this.earlyLog.length < 100) this.earlyLog.push(message); });
+  }
+  set logMessage(sink: ((message: string) => void) | undefined) {
+    this.sink = sink;
+    if (sink) for (const message of this.earlyLog.splice(0)) sink(message);
+  }
   readonly home: string;
 
   constructor(home: string) {
@@ -125,6 +145,7 @@ export class Store {
     this.principals = new CallerPrincipals(this.db);
     this.ownerDelivery = new OwnerDeliveryData(this.db);
     this.pending = new PendingEvents(this.db);
+    this.state = new DaemonState(this.db);
     this.inbox = new RecipientInbox(this.db, {
       get: <T>(key: string) => this.getKv<T>(key),
       set: (key: string, value: unknown) => this.setKv(key, value),
@@ -149,11 +170,28 @@ export class Store {
         this.db.prepare("SELECT rowid AS r, thread_id AS threadId, seq, json FROM events WHERE rowid > ? ORDER BY rowid LIMIT ?").all(rowid, limit) as unknown as MirrorRow[],
       threadRowsAfter: (threadId: string, seq: number, limit: number) =>
         this.db.prepare("SELECT rowid AS r, thread_id AS threadId, seq, json FROM events WHERE thread_id = ? AND seq > ? ORDER BY seq LIMIT ?").all(threadId, seq, limit) as unknown as MirrorRow[],
-      fileOf: (threadId: string) =>
-        this.mirrorFiles.get(threadId) ?? (this.db.prepare("SELECT file FROM journal_export WHERE thread_id = ?").get(threadId) as { file: string } | undefined)?.file,
+      fileOf: (threadId: string) => this.mirrorFileOf(threadId),
       seqOf: (threadId: string, eventId: string) => this.seqOf(threadId, eventId),
       end: () => this.eventsEnd(),
     };
+  }
+
+  /**
+   * Round 96 (#319 v12 A6): a Thread's mirror file is its row's `meta.file`. Appends only remember it
+   * in memory (no write per Thread per process); a home from before Round 96 may still name a file
+   * only in `journal_export`.
+   */
+  private mirrorFileOf(threadId: string): string | undefined {
+    const known = this.mirrorFiles.get(threadId);
+    if (known) return known;
+    const row = (this.db.prepare("SELECT json_extract(meta, '$.file') AS file FROM threads WHERE thread_id = ?").get(threadId) as { file: string | null } | undefined)
+      ?? (this.db.prepare("SELECT file FROM journal_export WHERE thread_id = ?").get(threadId) as { file: string } | undefined);
+    if (row?.file && this.fileThreadId(row.file) === threadId) return row.file;
+    // Review I6: events can commit before their Thread row (a replacement appends before the row is
+    // written); after a crash in between, the file follows from the first event's day, the same
+    // place `threadFile` puts it. No events: the Thread is gone.
+    const first = this.db.prepare("SELECT at FROM events WHERE thread_id = ? ORDER BY seq LIMIT 1").get(threadId) as { at: number } | undefined;
+    return first ? this.threadFile(threadId, first.at) : undefined;
   }
 
   /** Write the mirror's cursor (inside the transaction being opened, or on close). */
@@ -199,7 +237,7 @@ export class Store {
           }
         }
         if (this.lastSeq(row.threadId) > (row.exported ?? 0)) {
-          if (this.mirrorFiles.get(row.threadId) !== row.file) this.transaction(() => this.rememberMirrorFile(row.threadId, row.file!));
+          this.mirrorFiles.set(row.threadId, row.file);
           behind.push(row.threadId);
         }
       }
@@ -248,7 +286,7 @@ export class Store {
         thread_id TEXT NOT NULL,
         agent_id TEXT NOT NULL,
         PRIMARY KEY (thread_id, agent_id)
-      );
+      ) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS thread_participants_agent ON thread_participants(agent_id, thread_id);
       CREATE INDEX IF NOT EXISTS threads_status_created_id ON threads(status, created_at, thread_id);
       -- Round 88 (#319 v6 P6.2): derived per-channel counters, maintained by putThread/deleteThreads.
@@ -262,18 +300,12 @@ export class Store {
         failed INTEGER NOT NULL DEFAULT 0,
         cancelled INTEGER NOT NULL DEFAULT 0,
         open INTEGER NOT NULL DEFAULT 0
-      );
+      ) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS registry (
         agent_id TEXT PRIMARY KEY,
         record TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS followup_projection_progress (
-        thread_id TEXT PRIMARY KEY,
-        offset INTEGER NOT NULL,
-        complete INTEGER NOT NULL,
-        state_json TEXT NOT NULL
-      );
       CREATE TABLE IF NOT EXISTS agent_events (
         agent_id TEXT NOT NULL,
         kind TEXT NOT NULL,
@@ -288,7 +320,7 @@ export class Store {
         session_id TEXT NOT NULL,
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (kind, cwd, thread_id)
-      );
+      ) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS artifacts (
         id TEXT PRIMARY KEY,
         thread_id TEXT,
@@ -304,8 +336,8 @@ export class Store {
       -- case-insensitive substring match (cafe search is substring, not word, matching); a query
       -- shorter than 3 characters falls back to the JSONL scan.
       CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(event_id UNINDEXED, thread_id UNINDEXED, order_id UNINDEXED, who UNINDEXED, at UNINDEXED, text, tokenize='trigram');
-      CREATE TABLE IF NOT EXISTS search_indexed (event_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS search_backfilled_threads (thread_id TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS search_indexed (event_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS search_backfilled_threads (thread_id TEXT PRIMARY KEY) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS pending_events (
         event_id TEXT PRIMARY KEY,
         thread_id TEXT NOT NULL,
@@ -411,7 +443,6 @@ export class Store {
         UNIQUE(thread_id, seq)
       );
       -- Round 95: no separate (thread_id, seq) index — UNIQUE(thread_id, seq) already is one.
-      CREATE INDEX IF NOT EXISTS events_order_seq ON events(order_id, seq);
       -- Round 85 (#319 review): the assignments an event claims, multi-valued (a replacement carries
       -- an array). Without this, getOrderAssignment has to JSON-scan every replaced row.
       CREATE TABLE IF NOT EXISTS event_assignments (
@@ -421,7 +452,7 @@ export class Store {
         order_id TEXT NOT NULL,
         body_hash TEXT NOT NULL,
         PRIMARY KEY(event_id, assignment_id)
-      );
+      ) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS event_assignments_lookup ON event_assignments(thread_id, assignment_id);
       /* Round 86 (#319 Phase 2): replication position. origin_host is the Host that emitted the
          event (never the one relaying it), and origin_seq is that Host's own counter for the
@@ -435,7 +466,7 @@ export class Store {
         seq INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (thread_id, origin_host)
-      );
+      ) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS journal_export (
         thread_id TEXT PRIMARY KEY,
         file TEXT NOT NULL,
@@ -451,7 +482,7 @@ export class Store {
         body_hash TEXT NOT NULL,
         event_id TEXT NOT NULL,
         ambiguous INTEGER NOT NULL DEFAULT 0
-      );
+      ) WITHOUT ROWID;
     `);
     // Round 90 (#319 v7 A2/A3): two derived tables, kept exact by triggers rather than by every
     // write path remembering to update them. `SUM(LENGTH(json))` over a large home was 40 ms and the
@@ -472,13 +503,13 @@ export class Store {
         n INTEGER NOT NULL,
         chars INTEGER NOT NULL,
         creations INTEGER NOT NULL
-      );
+      ) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS origin_seq_max (
         thread_id TEXT NOT NULL,
         origin_host TEXT NOT NULL,
         max_seq INTEGER NOT NULL,
         PRIMARY KEY (thread_id, origin_host)
-      );
+      ) WITHOUT ROWID;
       CREATE TRIGGER IF NOT EXISTS events_totals_ai AFTER INSERT ON events BEGIN
         INSERT INTO events_totals(thread_id,n,chars,creations)
           VALUES (new.thread_id,1,LENGTH(new.json),CASE WHEN new.type IN ('order.created','order.replaced') THEN 1 ELSE 0 END)
@@ -569,8 +600,13 @@ export class Store {
     this.db.exec("DROP INDEX IF EXISTS threads_created");
     this.db.exec("DROP INDEX IF EXISTS threads_channel_created");
     this.db.exec("CREATE INDEX IF NOT EXISTS threads_channel_activity ON threads(channel, last_activity DESC)");
-    this.db.exec("CREATE INDEX IF NOT EXISTS threads_parent ON threads(parent_thread_id, created_at DESC)");
-    this.db.exec("CREATE INDEX IF NOT EXISTS threads_parent_order ON threads(parent_thread_id, parent_order_id, created_at DESC)");
+    // Round 96 (#319 v12 A3): only child Threads have a parent, so the parent indexes are partial; a
+    // top-level Thread no longer writes them. `parent_thread_id = ?` / `IN (...)` implies the
+    // predicate, so every parent query still seeks them.
+    this.db.exec("DROP INDEX IF EXISTS threads_parent");
+    this.db.exec("DROP INDEX IF EXISTS threads_parent_order");
+    this.db.exec("CREATE INDEX IF NOT EXISTS threads_children ON threads(parent_thread_id, created_at DESC) WHERE parent_thread_id IS NOT NULL");
+    this.db.exec("CREATE INDEX IF NOT EXISTS threads_children_order ON threads(parent_thread_id, parent_order_id, created_at DESC) WHERE parent_thread_id IS NOT NULL");
     // Round 91 (#319 v8 A4): replication asks for "open Threads first, then newest activity" every
     // 2 s. `ORDER BY (status IN (...))` is an expression, so SQLite scanned `threads` and sorted it
     // (0.71 ms at 2,000 Threads, measured). A virtual generated column can be indexed, makes the
@@ -584,19 +620,16 @@ export class Store {
     if (!afterAlter.has("terminal")) {
       this.db.exec("ALTER TABLE threads ADD COLUMN terminal INTEGER GENERATED ALWAYS AS (CASE WHEN status IN ('done','failed','cancelled') THEN 1 ELSE 0 END) VIRTUAL");
     }
-    // `thread_id` is in the index too, so the replication query's `SELECT thread_id ... ORDER BY
-    // terminal, last_activity DESC LIMIT ?` is a covering scan: without it every row costs a table
-    // lookup after the index seek. An index created by an earlier build lacks that column, so it is
-    // replaced when its definition does not match.
-    const terminalIndex = this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'threads_terminal_activity'").get() as { sql: string } | undefined;
-    if (terminalIndex && !/thread_id/.test(terminalIndex.sql)) this.db.exec("DROP INDEX threads_terminal_activity");
-    this.db.exec("CREATE INDEX IF NOT EXISTS threads_terminal_activity ON threads(terminal, last_activity DESC, thread_id)");
-    // Round 92 (#319 v9 P1): the startup passes (open-Order recovery, interrupted cancellations, the
-    // one-time finalReplyAt/finalReport repairs) walk Threads in (created_at, thread_id) keyset pages.
-    // `status IN (...) ORDER BY created_at` is three index ranges merged by a temp B-tree sort, so
-    // every 1,000-row page re-sorted every matching row: 4.3 s to start on 20,000 Threads. One
-    // range on the generated `terminal` column keeps each page an index seek.
-    this.db.exec("CREATE INDEX IF NOT EXISTS threads_terminal_created ON threads(terminal, created_at, thread_id)");
+    // Round 96 (#319 v12 A3): `(terminal, created_at, thread_id)` and `(terminal, last_activity DESC,
+    // thread_id)` indexed every Thread twice and moved on every close and every activity bump of an
+    // open Thread. Two partial indexes replace them: open Threads by creation (the startup passes'
+    // keyset pages, Round 92 P1; small and hot), closed Threads by activity (replication's "most
+    // recently active closed", Round 91 A4). The closed-Thread repair passes page through
+    // threads_created_id and filter, which is the same range they read before.
+    this.db.exec("DROP INDEX IF EXISTS threads_terminal_activity");
+    this.db.exec("DROP INDEX IF EXISTS threads_terminal_created");
+    this.db.exec("CREATE INDEX IF NOT EXISTS threads_open_created ON threads(created_at, thread_id) WHERE terminal = 0");
+    this.db.exec("CREATE INDEX IF NOT EXISTS threads_closed_activity ON threads(last_activity DESC, thread_id) WHERE terminal = 1");
     // Round 95 (#319 v11 §3.4): the Round 83/84 projection tables were never read or written after
     // Round 85 (`events` is the only read model); existing homes drop them once.
     this.db.exec(`
@@ -609,6 +642,7 @@ export class Store {
       -- Round 95: an exact duplicate of UNIQUE(thread_id, seq)'s own index; every append wrote both.
       DROP INDEX IF EXISTS events_thread_seq;
     `);
+    this.db.exec(stateSchema());
     this.ensureEventColumns();
     this.rebuildEventTotalsIfNeeded();
     // Round 93 (write-amplification §2.5): a home first opened by this version starts its search
@@ -733,8 +767,8 @@ export class Store {
    * every event in the group has moved and nothing has left the process, so the daemon exits and
    * recovery rebuilds from what is durable. No after-commit action runs and the gate is not opened.
    */
-  commitGroup(): void {
-    if (!this.grouped) return;
+  commitGroup(): boolean {
+    if (!this.grouped) return true;
     this.grouped = false;
     try {
       this.control("COMMIT");
@@ -746,7 +780,7 @@ export class Store {
         if (this.db.isTransaction) this.control("ROLLBACK");
       } catch { /* the original error is the one that matters */ }
       this.onGroupFailed?.(error as Error);
-      return;
+      return false;
     }
     // The gate opens as soon as the COMMIT is done: the contract is "nothing leaves before its
     // COMMIT", and the JSONL export is not the authority. Releasing only after the after-commit
@@ -760,6 +794,38 @@ export class Store {
     } finally {
       this.draining = false;
     }
+    return true;
+  }
+
+  /**
+   * Round 96 (#319 v12 §3.4): run `fn` and have it committed by the time this returns — for the
+   * daemon's own state, where a process side effect (spawn, kill, a reply naming the result) follows
+   * the write, as it followed the old atomic file write. Outside a transaction this is
+   * `transaction(fn)`. Between two units of an open group it commits the group first (the outbound
+   * gate opens that much earlier; still nothing leaves before its COMMIT); a failed group COMMIT
+   * throws here so the side effect does not happen. Called inside a transaction body it throws: the
+   * caller would act before its write is durable.
+   */
+  durably<T>(fn: () => T): T {
+    if (this.closed) throw new Error("the store is closed");
+    if (this.db.isTransaction) {
+      if (!this.grouped || this.savepoints > 0) throw new Error("a durable write cannot run inside an open transaction body");
+      if (!this.commitGroup()) throw new Error("the open group failed to commit");
+    }
+    this.state.writing = true;
+    try {
+      return this.transaction(fn);
+    } catch (error) {
+      this.state.invalidate();
+      throw error;
+    } finally {
+      this.state.writing = false;
+    }
+  }
+
+  /** Whether `close()` ran (state writes from late process callbacks then become logged no-ops). */
+  get isClosed(): boolean {
+    return this.closed;
   }
 
   /**
@@ -783,6 +849,41 @@ export class Store {
     } catch (error) {
       this.afterCommitFailures++;
       this.logMessage?.(`after-commit action failed: ${(error as Error).message}`);
+    }
+  }
+
+  /**
+   * Round 96 (#319 v12 A4): a TEXT or composite primary key on an ordinary table is two B-trees —
+   * the rowid table and the key's automatic index — so every write to it writes both. These tables
+   * have small rows, are read by their key, and nothing uses their rowid, so they are WITHOUT ROWID
+   * (one B-tree). A home created before that rebuilds each one once, in its own transaction, from
+   * its own stored definition: copy, drop, rename, recreate its indexes. `legacy_alter_table` keeps
+   * the rename from rewriting the `events_totals_*` trigger bodies, which name these tables. A row
+   * whose key is NULL (legal in a rowid table, impossible here) is dropped and counted in the log.
+   * Only the daemon calls this, under its writer lease (review I5): a rebuild of a large table holds
+   * the write lock, and a Connector CLI's Store must never make the daemon wait on it.
+   */
+  rebuildWithoutRowid(): void {
+    for (const table of WITHOUT_ROWID_TABLES) {
+      const row = this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(table) as { sql: string } | undefined;
+      if (!row || /WITHOUT\s+ROWID\s*$/i.test(row.sql)) continue;
+      const keys = (this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string; pk: number }>).filter((c) => c.pk > 0).map((c) => c.name);
+      const indexes = (this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL").all(table) as Array<{ sql: string }>).map((i) => i.sql);
+      const started = Date.now();
+      this.db.exec("PRAGMA legacy_alter_table = ON");
+      try {
+        this.transaction(() => {
+          this.db.exec(`${row.sql.replace(new RegExp(`^CREATE TABLE\\s+"?${table}"?`, "i"), `CREATE TABLE ${table}__rebuild`)} WITHOUT ROWID`);
+          const copied = Number(this.db.prepare(`INSERT INTO ${table}__rebuild SELECT * FROM ${table} WHERE ${keys.map((k) => `${k} IS NOT NULL`).join(" AND ")}`).run().changes);
+          const total = (this.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
+          this.db.exec(`DROP TABLE ${table}`);
+          this.db.exec(`ALTER TABLE ${table}__rebuild RENAME TO ${table}`);
+          for (const sql of indexes) this.db.exec(sql);
+          this.logMessage?.(`store: ${table} rebuilt WITHOUT ROWID (${copied} rows${total > copied ? `, ${total - copied} with a NULL key dropped` : ""}, ${Date.now() - started} ms)`);
+        });
+      } finally {
+        this.db.exec("PRAGMA legacy_alter_table = OFF");
+      }
     }
   }
 
@@ -822,11 +923,17 @@ export class Store {
     // A database created before them gets both in one pass; one already up to date pays three
     // `IF NOT EXISTS` no-ops.
     const indexes = () => this.db.exec(`
-      CREATE INDEX IF NOT EXISTS events_type_order_seq ON events(type, order_id, seq);
+      -- Round 96 (#319 v12 A2): one Order index instead of (type, order_id, seq) + (order_id, seq).
+      -- Every "last event of this type in this Order" read is an equality seek on (order_id, type)
+      -- plus seq order; reading an Order's whole history sorts its few rows. The two old indexes
+      -- were 12% of all pages written per COMMIT (perf-p99 --pages).
+      CREATE INDEX IF NOT EXISTS events_order_type_seq ON events(order_id, type, seq);
+      DROP INDEX IF EXISTS events_type_order_seq;
+      DROP INDEX IF EXISTS events_order_seq;
       CREATE INDEX IF NOT EXISTS events_previous ON events(previous_order_id) WHERE previous_order_id IS NOT NULL;
       -- Round 93 (index audit): events_at, events_assignment, events_child and events_text were used by
       -- no query plan (every statement the full suite prepares was EXPLAINed; the readers of those
-      -- columns seek events_type_order_seq or the (thread_id, seq) unique index first). Each cost index pages on
+      -- columns seek the Order index or the (thread_id, seq) unique index first). Each cost index pages on
       -- every append; dropped below for existing homes.
       DROP INDEX IF EXISTS events_at;
       DROP INDEX IF EXISTS events_assignment;
@@ -834,7 +941,7 @@ export class Store {
       DROP INDEX IF EXISTS events_text;
       -- Round 91 (#319 v8 A7): "the last final answer of this Order" is asked by the digest, the
       -- full=1 channel page and the child-close note. Without this index it walked
-      -- events_order_seq for the Order's whole history (0.083 ms at 500 events, measured); the
+      -- the Order's whole history (0.083 ms at 500 events, measured); the
       -- partial index answers it with one seek. at DESC, seq DESC is the order both readers want
       -- (the later-timed answer wins, ties go to the later append), so it is the indexed order.
       CREATE INDEX IF NOT EXISTS events_final_answer ON events(thread_id, order_id, final_answer, at DESC, seq DESC) WHERE final_answer = 1;
@@ -1050,19 +1157,13 @@ export class Store {
           this.db.prepare("INSERT OR IGNORE INTO event_assignments(event_id, thread_id, assignment_id, order_id, body_hash) VALUES (?, ?, ?, ?, ?)")
             .run(env.eventId, env.threadId, assignment.assignmentId, env.orderId, bodyHash);
         }
-        // Round 95: the mirror finds a Thread's file here; one upsert per Thread per process.
-        if (this.mirrorFiles.get(threadId) !== file) this.rememberMirrorFile(threadId, file);
+        // Round 96 (A6): remembered in memory only. A rolled-back append leaves the same Thread ->
+        // file pair behind, which is still true (the path is the Thread's).
+        if (!this.mirrorFiles.has(threadId)) this.mirrorFiles.set(threadId, file);
       }
     });
     if (!duplicate) this.queueMirrorKick();
     return appendedSeq;
-  }
-
-  /** Record where a Thread's mirror file is; the memory map follows only once the row commits. */
-  private rememberMirrorFile(threadId: string, file: string): void {
-    this.db.prepare("INSERT INTO journal_export(thread_id, file, updated_at) VALUES (?, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET file = excluded.file, updated_at = excluded.updated_at")
-      .run(threadId, file, Date.now());
-    this.afterCommit(() => this.mirrorFiles.set(threadId, file));
   }
 
   /** Once per commit: wake the mirror and the search catch-up for the rows this commit added. */
@@ -1195,7 +1296,7 @@ export class Store {
         }
         imported++;
       }
-      if (imported) this.rememberMirrorFile(threadId, file);
+      if (imported) this.mirrorFiles.set(threadId, file);
       return { imported, conflicts };
     });
   }
@@ -1290,25 +1391,6 @@ export class Store {
     return !!this.db.prepare("SELECT 1 FROM events WHERE thread_id = ? LIMIT 1").get(threadId);
   }
 
-  /**
-   * Whether this Thread's rows can be served as authoritative.
-   *
-   * A file whose `order.created` line could not be parsed yields rows with no creation; every window
-   * read then answers `[]`, recovery skips the Order, and the Thread looks alive but can never close.
-   * That is worse than refusing it: the reader learns the Thread is quarantined instead of believing
-   * an empty answer. A Thread with no file at all (created by an append) is not affected.
-   */
-  threadHealth(threadId: string): { quarantined: false } | { quarantined: true; reason: string } {
-    const row = this.db.prepare("SELECT file FROM journal_export WHERE thread_id = ?").get(threadId) as { file: string } | undefined;
-    if (!row) return { quarantined: false };
-    const orders = this.db.prepare("SELECT DISTINCT order_id FROM events WHERE thread_id = ?").all(threadId) as { order_id: string }[];
-    if (!orders.length) return { quarantined: false };
-    for (const { order_id: orderId } of orders) {
-      const creation = this.db.prepare("SELECT 1 FROM events WHERE thread_id = ? AND order_id = ? AND type IN ('order.created','order.replaced') LIMIT 1").get(threadId, orderId);
-      if (!creation) return { quarantined: true, reason: `Order ${orderId} has no readable creation in this Thread` };
-    }
-    return { quarantined: false };
-  }
 
   /** The last `limit` events, newest page first-complete, oldest first. */
   readEventsTail(file: string, limit: number): ThreadEnvelope[] {
@@ -1451,7 +1533,10 @@ export class Store {
   readOrderResultMarkers(file: string, orderId: string): OrderResultMarkers {
     const threadId = this.requireThreadId(file);
     const reported = !!this.db.prepare("SELECT 1 FROM events WHERE thread_id = ? AND order_id = ? AND type = 'order.reported' LIMIT 1").get(threadId, orderId);
-    const final = this.db.prepare("SELECT at FROM events WHERE thread_id = ? AND order_id = ? AND final_answer = 1 ORDER BY seq DESC LIMIT 1").get(threadId, orderId) as { at: number } | undefined;
+    // `+seq` (Round 96): ordering by the bare column let the planner walk the whole Thread on the
+    // (thread_id, seq) index for its order; the partial final-answer index seeks the Order's finals
+    // (one or two rows) and sorts them.
+    const final = this.db.prepare("SELECT at FROM events WHERE thread_id = ? AND order_id = ? AND final_answer = 1 ORDER BY +seq DESC LIMIT 1").get(threadId, orderId) as { at: number } | undefined;
     return { reported, finalReplyAt: final?.at };
   }
 
@@ -1464,7 +1549,7 @@ export class Store {
     // Round 88 (#319 v6 P0): the OR across two different columns made the planner scan
     // the (thread_id, seq) index for the whole Thread (3.1 ms at 10k events — the "exact read" cost the
     // roadmap promises is constant). Asking each half separately lets each use its own index
-    // (`events_type_order_seq`, `events_previous`); the outer sort sees at most two rows.
+    // (`events_order_type_seq`, `events_previous`); the outer sort sees at most two rows.
     const rows = this.db.prepare(
       `SELECT json FROM (
          SELECT seq, json FROM events WHERE thread_id = ? AND order_id = ? AND type = 'order.closed'
@@ -1623,15 +1708,41 @@ export class Store {
   }
 
   /**
-   * Commit the derived Thread fields and matching byte cursor as one SQLite transaction. Returns the
-   * bytes of the meta row written (for the daemon's write counters).
+   * Round 96 (#319 v12 A1): the events that can change a follow-up outcome, in append order:
+   * creations, routing, closes and final answers (`final_answer` mirrors `orderReplyView`).
    */
-  saveFollowupProjection(meta: ThreadMeta, progress: FollowupProgress): number {
-    return this.transaction(() => {
-      const bytes = this.threads.write(meta);
-      this.threads.saveFollowupProgress(meta.threadId, progress);
-      return bytes;
+  followupEvents(threadId: string): ThreadEnvelope[] {
+    return envelopesOf(this.db.prepare(
+      "SELECT json FROM events WHERE thread_id = ? AND (type IN ('order.created', 'order.replaced', 'order.routed', 'order.closed') OR final_answer = 1) ORDER BY seq",
+    ).all(threadId) as { json: string }[]);
+  }
+
+  /**
+   * Round 96 (#319 v12 A1): the daemon's one-time switch from the per-event follow-up projection.
+   * Every failed Thread is decided again from its events (review I1: a projection that stalled on an
+   * offset mismatch still claimed to be complete), then the progress table goes.
+   */
+  finishFollowupProjection(decide: (meta: ThreadMeta) => ThreadMeta | undefined): number {
+    if (this.getKv<number>("followupAtClose") === 1) return 0;
+    let changed = 0;
+    let after: { createdAt: number; threadId: string } | undefined;
+    for (;;) {
+      const page = this.threads.statusPage("failed", 500, after);
+      if (!page.length) break;
+      this.transaction(() => {
+        for (const meta of page) {
+          const next = decide(meta);
+          if (next) { this.threads.write(next); changed++; }
+        }
+      });
+      const last = page[page.length - 1]!;
+      after = { createdAt: last.createdAt, threadId: last.threadId };
+    }
+    this.transaction(() => {
+      this.db.exec("DROP TABLE IF EXISTS followup_projection_progress");
+      this.setKv("followupAtClose", 1);
     });
+    return changed;
   }
 
   /** Build the derived counters from the table once (old home, or after a corrupt counter row). */
@@ -1643,7 +1754,6 @@ export class Store {
   deleteThreads(metas: ThreadMeta[]): number {
     let bytes = 0;
     const del = this.db.prepare("DELETE FROM threads WHERE thread_id = ?");
-    const delFollowupProgress = this.db.prepare("DELETE FROM followup_projection_progress WHERE thread_id = ?");
     const delOwnerDeliveryData = this.db.prepare("DELETE FROM owner_delivery_data WHERE thread_id = ?");
     // Search index and external session mappings are derived per Thread; drop them here so every
     // caller (prune, by-id delete) leaves no ghost search rows (#166).
@@ -1684,7 +1794,6 @@ export class Store {
         // prune run 1,000 full-channel scans.
         this.threads.bumpChannelStats(m, { channel, status: m.status }, -1, true);
         del.run(m.threadId);
-        delFollowupProgress.run(m.threadId);
         delOwnerDeliveryData.run(m.threadId);
         delIndex.run(m.threadId);
         delIndexed.run(m.threadId);
@@ -1721,12 +1830,18 @@ export class Store {
   }
 
 
-  /**
-   * Round 92 (#319 v9 C): the registry cache write runs in one transaction the root owns; the delta
-   * logic lives in `store/agents.ts`.
-   */
-  saveRegistry(version: number, records: AgentRecord[] | undefined, opts: { full?: boolean; changed?: AgentRecord[]; removed?: string[] } = {}): void {
-    this.transaction(() => this.agents.saveRegistry(version, records, opts));
+  /** Round 96 (#319 v12 A5): forget the registry cache (a Root's start; no-op when it is empty). */
+  dropRegistryCache(): void {
+    if (!this.db.prepare("SELECT 1 FROM registry LIMIT 1").get() && this.getKv("registryVersion") === undefined) return;
+    this.transaction(() => {
+      this.db.exec("DELETE FROM registry");
+      this.db.prepare("DELETE FROM kv WHERE key = 'registryVersion'").run();
+    });
+  }
+
+  /** Round 96 (#319 v12 A5): a child Host's registry snapshot, one transaction (`store/agents.ts`). */
+  saveRegistry(version: number, records: AgentRecord[]): void {
+    this.transaction(() => this.agents.saveRegistry(version, records));
   }
 
   getKv<T>(key: string): T | undefined {
@@ -1743,6 +1858,10 @@ export class Store {
     this.db.prepare("INSERT INTO kv(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(key, JSON.stringify(value));
   }
 
+  deleteKv(key: string): void {
+    this.db.prepare("DELETE FROM kv WHERE key = ?").run(key);
+  }
+
   /**
    * #319 route B: the named fact queries the daemon asks of a Thread, answered by indexed reads of
    * `events` (the behaviour table is `tests/order-facts.test.ts`).
@@ -1755,6 +1874,7 @@ export class Store {
   // ---------------------------------------------------------------------------
   close(): void {
     if (this.closed) return;
+    this.state.closed = true;
     // A group still open at close (a write in the same callback as the stop) commits first.
     this.commitGroup();
     // Review I4: no final catch-up (the next open or read does it); no timer may fire on a closed DB.

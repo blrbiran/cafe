@@ -32,6 +32,17 @@ export function isContentActivity(event: ThreadEventBody): boolean {
 }
 
 /**
+ * Round 96: who gave this turn a final answer before it closed, first answer first — where a
+ * follow-up goes. Event order decides (`late`), not `at < closedAt`: the last answer closes the
+ * turn in the same millisecond, and the old comparison dropped it. A row written before `late`
+ * existed falls back to the time, counting a tie as before the close (the common case).
+ */
+export function turnResponders(meta: Pick<ThreadMeta, "replies" | "closedAt">): string[] {
+  const closedAt = meta.closedAt ?? Number.POSITIVE_INFINITY;
+  return [...new Set(meta.replies.filter((reply) => !reply.late && reply.at <= closedAt).map((reply) => reply.agentId))];
+}
+
+/**
  * The initial row for a Thread, before `applyThreadState` folds the creating event into it.
  * It lives here so the live path and any future rebuild create a Thread the same way; the caller
  * owns the file path, caching and I/O.
@@ -163,7 +174,9 @@ export function applyThreadState(meta: ThreadMeta, env: ThreadEnvelope, addr: (i
       // closing the loop is also a result). A reply after all child work is a report.
       if (reply.final) meta.finalReplyAt = env.at;
       if (reply.final) {
-        pushBounded(meta.replies, { agentId: reply.agentId, address: addr(reply.agentId), text: reply.text.slice(0, 600), at: env.at, ...(reply.source ? { source: reply.source } : {}) }, MAX_META_REPLIES);
+        // Round 96: a final answer recorded after this turn closed is marked, because the close's
+        // millisecond cannot tell it apart (the last answer closes the turn in the same callback).
+        pushBounded(meta.replies, { agentId: reply.agentId, address: addr(reply.agentId), text: reply.text.slice(0, 600), at: env.at, ...(reply.source ? { source: reply.source } : {}), ...(meta.closedAt !== undefined ? { late: true } : {}) }, MAX_META_REPLIES);
         if (meta.closedAt === undefined) setTargetState(reply.agentId, ev.type === "order.overridden" ? "overridden" : "replied");
       }
       break;

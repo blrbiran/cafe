@@ -1,10 +1,9 @@
-import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { TeamSpec } from "@cafe/protocol";
 import { CafeClient, keepAlive } from "@cafe/protocol/client";
 import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
-import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
+import { FAST, barista, customer, identity, readState, startDaemon, untilClosed, useCleanup, waitFor } from "./helpers.ts";
 
 // v4-13: a team has one front door. `to: <team>` and a fresh message in the team channel reach
 // the orchestrator, never everyone; `broadcast` is the only way to wake the whole team; a
@@ -55,9 +54,10 @@ describe("team sessions (v4-13)", () => {
     const fresh = await c.ask({ body: "fresh channel message", channel: "shop" });
     expect(fresh.decision).toMatchObject({ targets: [orch.rec.agentId], mode: "unicast" });
     // The whole team is woken only when the sender says so.
-    // `collect: "all"`: the follow-up below is ambiguous only if all three answered this turn. With
-    // the default grace (60 ms here) a loaded machine closed the turn on the first answer, which is
-    // the Round 92–95 "routes to: <team>" load flake.
+    // `collect: "all"`: the follow-up below is ambiguous only if all three answered this turn (with
+    // the 60 ms grace a loaded machine may close on the first answer). The Round 92–96 flake itself
+    // was the product's: the last answer closes the turn in its own millisecond and was not counted
+    // as a responder (`turn-responders.test.ts`).
     const all = await c.ask({ body: "stand up", channel: "shop", broadcast: true, collect: "all" });
     expect(new Set(all.decision.targets)).toEqual(new Set([orch.rec.agentId, dev1.rec.agentId, dev2.rec.agentId]));
     await untilClosed(c, all.threadId);
@@ -377,7 +377,7 @@ describe("team sessions (v4-13)", () => {
     const ok = await del();
     expect(ok.status, await ok.text()).toBe(200);
     expect(d.daemon.teams()).toHaveLength(0);
-    const saved = JSON.parse(readFileSync(join(d.home, "teams.json"), "utf8")) as Array<{ team: string; removed?: boolean }>;
+    const saved = readState(d.home, "teams.json") as Array<{ team: string; removed?: boolean }>;
     expect(saved.some((t) => t.team === "shop" && !t.removed)).toBe(false);
   });
 

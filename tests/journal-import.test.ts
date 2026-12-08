@@ -2,7 +2,6 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import type { ThreadEnvelope } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
 
 /**
@@ -61,14 +60,7 @@ describe("journal import", () => {
     writeFileSync(file, ["{ not json", replied()].join("\n") + "\n");
     store.importJournal(file);
     expect(store.readEvents(file).length).toBeGreaterThan(0);
-    expect(store.threadHealth("t-import")).toMatchObject({ quarantined: true });
     expect(store.eventsMetrics().quarantined).toBe(1);
-  });
-
-  it("does not quarantine a Thread that has no file at all", () => {
-    const { store, file } = open();
-    store.appendEvent(file, JSON.parse(created()) as ThreadEnvelope);
-    expect(store.threadHealth("t-import")).toEqual({ quarantined: false });
   });
 
   it("is idempotent across imports and reopens and never duplicates a row", () => {

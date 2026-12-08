@@ -7,7 +7,7 @@ import { Supervisor } from "../packages/daemon/src/supervisor.ts";
 import { revokeMemberPath, trustMemberPath } from "../packages/daemon/src/team-paths.ts";
 import { probeGroup } from "../packages/daemon/src/proc/processStart.ts";
 import type { TeamSpec } from "@cafe/protocol";
-import { waitFor } from "./helpers.ts";
+import { readState, stateStore, waitFor, writeState } from "./helpers.ts";
 
 const FAKE_PI = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "fake-pi.mjs");
 const cleanup: Array<() => Promise<void> | void> = [];
@@ -95,10 +95,10 @@ describe("team sync recovery", () => {
     const restored = makeSupervisor();
     await restored.restore();
     expect(restored.list().map((worker) => worker.member)).toEqual(["one"]);
-    const durable = JSON.parse(readFileSync(join(home, "team-sync.json"), "utf8")) as Record<string, { committedHash: string; stopped?: string[]; held?: string[] }>;
+    const durable = readState(home, "team-sync.json") as Record<string, { committedHash: string; stopped?: string[]; held?: string[] }>;
     expect(Object.values(durable)[0]!.stopped ?? []).not.toContain("one");
     expect(Object.values(durable)[0]!.held ?? []).not.toContain("one");
-    const saved = JSON.parse(readFileSync(join(home, "baristas.json"), "utf8")) as Array<{ team: { spec: TeamSpec } }>;
+    const saved = readState(home, "baristas.json") as Array<{ team: { spec: TeamSpec } }>;
     expect(saved[0]!.team.spec.members[0]!.access).toBe("read-only");
   });
 
@@ -120,7 +120,7 @@ describe("team sync recovery", () => {
     const restored = makeSupervisor();
     await restored.restore();
     expect(restored.list().map((worker) => worker.member)).toEqual(["two"]);
-    const states = JSON.parse(readFileSync(join(home, "team-sync.json"), "utf8")) as Record<string, { held?: string[] }>;
+    const states = readState(home, "team-sync.json") as Record<string, { held?: string[] }>;
     expect(Object.values(states)[0]!.held).toContain("one");
   });
 
@@ -129,12 +129,12 @@ describe("team sync recovery", () => {
     const external = join(dirname(roster), "external-next");
     mkdirSync(external);
     writeFileSync(join(roster, ".cafe"), "name: repo\nteam:\n  channel: dev\n  members:\n    - name: orch\n      duty: orchestrator\n      dir: .\n    - name: outside\n      dir: ../external-next\n");
-    trustMemberPath(home, roster, "repo", "outside", "../external-next");
+    trustMemberPath(stateStore(home), roster, "repo", "outside", "../external-next");
     const supervisor = makeSupervisor();
     supervisor.startTeam(roster, rosterSpec([member("one", "one"), member("two", "two"), member("outside", "../external-next")]));
     await waitFor(() => supervisor.list().filter((worker) => worker.running).length === 3);
-    const grantId = JSON.parse(readFileSync(join(home, "team-path-grants.json"), "utf8"))[0].grantId as string;
-    revokeMemberPath(home, grantId);
+    const grantId = readState(home, "team-path-grants.json")[0].grantId as string;
+    revokeMemberPath(stateStore(home), grantId);
 
     const invalid = rosterSpec([member("one", "one"), member("two", "two"), member("outside", "three"), member("invalid", "missing")]);
     await expect(supervisor.syncTeam(roster, invalid)).rejects.toThrow(/does not exist/);
@@ -146,13 +146,13 @@ describe("team sync recovery", () => {
     const external = join(dirname(roster), "external");
     mkdirSync(external);
     writeFileSync(join(roster, ".cafe"), "name: repo\nteam:\n  channel: dev\n  members:\n    - name: orch\n      duty: orchestrator\n      dir: .\n    - name: outside\n      dir: ../external\n");
-    trustMemberPath(home, roster, "repo", "outside", "../external");
+    trustMemberPath(stateStore(home), roster, "repo", "outside", "../external");
     const supervisor = makeSupervisor();
     const original = rosterSpec([member("one", "one"), member("two", "two"), member("outside", "../external")]);
     supervisor.startTeam(roster, original);
     await waitFor(() => supervisor.list().filter((worker) => worker.running).length === 3);
-    const grantId = JSON.parse(readFileSync(join(home, "team-path-grants.json"), "utf8"))[0].grantId as string;
-    revokeMemberPath(home, grantId);
+    const grantId = readState(home, "team-path-grants.json")[0].grantId as string;
+    revokeMemberPath(stateStore(home), grantId);
 
     const invalid = rosterSpec([
       member("one", "one"),
@@ -162,7 +162,7 @@ describe("team sync recovery", () => {
     ]);
     await expect(supervisor.syncTeam(roster, invalid)).rejects.toThrow(/exact local grant/);
     expect(supervisor.list().map((worker) => worker.member).sort()).toEqual(["one", "two"]);
-    const state = JSON.parse(readFileSync(join(home, "team-sync.json"), "utf8")) as Record<string, { held?: string[] }>;
+    const state = readState(home, "team-sync.json") as Record<string, { held?: string[] }>;
     expect(Object.values(state)[0]!.held).toContain("outside");
   });
 
@@ -177,19 +177,18 @@ describe("team sync recovery", () => {
     await initial.shutdown();
     await waitFor(() => probeGroup(stoppedPid) === "gone");
 
-    const syncPath = join(home, "team-sync.json");
-    const states = JSON.parse(readFileSync(syncPath, "utf8")) as Record<string, any>;
+    const states = readState(home, "team-sync.json") as Record<string, any>;
     const state = Object.values(states)[0]!;
     state.stopped = [];
     state.intent = { rosterRootId: state.rosterRootId, fromPath: state.rosterDir, committedHash: state.committedHash, targetHash: state.committedHash, phase: "committing", affectedGroups: [], staleTuiReservationIds: [] };
     state.pendingSpec = configured;
-    writeFileSync(syncPath, JSON.stringify(states));
-    writeFileSync(join(home, "baristas.json"), "[]");
+    writeState(home, "team-sync.json", states);
+    writeState(home, "baristas.json", []);
 
     const restored = makeSupervisor();
     await restored.restore();
     expect(restored.list().map((worker) => worker.member)).toEqual(["one"]);
-    expect(JSON.parse(readFileSync(syncPath, "utf8"))[Object.keys(states)[0]!]!.intent).toBeUndefined();
+    expect(readState(home, "team-sync.json")[Object.keys(states)[0]!]!.intent).toBeUndefined();
   });
 
   it("preserves an intentional stop issued while sync waits for the old group", async () => {
@@ -205,7 +204,7 @@ describe("team sync recovery", () => {
     expect(supervisor.personStop(roster, "one")).toBe(0);
     await syncing;
     expect(supervisor.list()).toEqual([]);
-    const state = JSON.parse(readFileSync(join(home, "team-sync.json"), "utf8")) as Record<string, { stopped?: string[] }>;
+    const state = readState(home, "team-sync.json") as Record<string, { stopped?: string[] }>;
     expect(Object.values(state)[0]!.stopped).toContain("one");
   });
 
@@ -243,7 +242,7 @@ describe("team sync recovery", () => {
       () => { throw new Error("roster changed during sync"); },
     )).rejects.toThrow(/roster changed during sync/);
     expect(supervisor.list()).toEqual([]);
-    const states = JSON.parse(readFileSync(join(home, "team-sync.json"), "utf8")) as Record<string, { held?: string[] }>;
+    const states = readState(home, "team-sync.json") as Record<string, { held?: string[] }>;
     expect(Object.values(states)[0]!.held).toContain("one");
   });
 
@@ -255,7 +254,7 @@ describe("team sync recovery", () => {
       home, daemonAddr: "127.0.0.1:1", cliBin: FAKE_PI, graceMs: 250, trustUnverifiedRuntime: true,
       onTeamMemberStopping: (root: string, name: string) => {
         if (name !== "one") return;
-        const state = JSON.parse(readFileSync(join(home, "team-sync.json"), "utf8"))[root];
+        const state = readState(home, "team-sync.json")[root];
         const pid = supervisor.list().find((worker) => worker.member === name)?.pid;
         observations.push({ intent: state?.intent?.phase === "stopping", groupPresent: !!pid && probeGroup(pid) === "present" });
       },
@@ -277,11 +276,11 @@ describe("team sync recovery", () => {
     supervisor.startTeam(roster, original);
     await recordedPids(pidfile, 1);
     const livePid = supervisor.list()[0]?.pid!;
-    const states = JSON.parse(readFileSync(join(home, "team-sync.json"), "utf8")) as Record<string, any>;
+    const states = readState(home, "team-sync.json") as Record<string, any>;
     const state = Object.values(states)[0]!;
     state.intent = { rosterRootId: state.rosterRootId, fromPath: state.rosterDir, committedHash: state.committedHash, targetHash: "pending", phase: "stop-pending", affectedGroups: [{ member: "one", pid: livePid, startedAt: "unavailable" }], staleTuiReservationIds: [] };
     state.pendingSpec = rosterSpec([{ ...member("one", "one"), access: "read-only", agent: "claude" }]);
-    writeFileSync(join(home, "team-sync.json"), JSON.stringify(states));
+    writeState(home, "team-sync.json", (states));
     const updated = state.pendingSpec as TeamSpec;
 
     const retry = await supervisor.syncTeam(roster, updated);

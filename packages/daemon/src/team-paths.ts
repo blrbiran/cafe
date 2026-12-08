@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import type { DaemonState } from "./store/daemon-state.ts";
+import { realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { memberAccess, sameJson, type AccessMember } from "@cafe/protocol";
 import { readCafeFile } from "@cafe/protocol/cafe-file";
@@ -25,8 +26,15 @@ export interface ResolvedMemberPath {
 }
 export interface RevokedPathGrant extends PathGrant { state: "revoked"; }
 
-const GRANTS_FILE = "team-path-grants.json";
-function grantsPath(home: string): string { return join(home, GRANTS_FILE); }
+/**
+ * Round 96 (#319 v12 §3): grants live in the daemon's database (`state_team_path_grants`, in
+ * creation order); `team-path-grants.json` is migrated once at the daemon's start
+ * (`state-files.ts`). Every change commits before the caller acts on it.
+ */
+export interface PathGrantStore {
+  readonly state: DaemonState;
+  durably<T>(fn: () => T): T;
+}
 function safeInput(memberDir: string): void {
   if (typeof memberDir !== "string" || memberDir.length === 0) throw new Error("member directory path must not be empty");
   if (memberDir.includes("\0")) throw new Error("member directory path contains NUL");
@@ -57,21 +65,12 @@ export function canonicalPathOrMissing(path: string): string {
 }
 function requireSeparator(): string { return process.platform === "win32" ? "\\" : "/"; }
 
-function readRaw(home: string): PathGrant[] {
-  const path = grantsPath(home);
-  if (!existsSync(path)) return [];
-  const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
-  if (!Array.isArray(parsed) || parsed.some((grant) => !grant || typeof grant.grantId !== "string" || typeof grant.rosterRoot !== "string" || typeof grant.member !== "string" || typeof grant.target !== "string")) {
-    throw new Error(`invalid local path grant file: ${path}`);
-  }
-  return parsed as PathGrant[];
+function readRaw(store: PathGrantStore): PathGrant[] {
+  store.state.check("team-path-grants.json");
+  return store.state.list<PathGrant>("team_path_grants");
 }
-function save(home: string, grants: PathGrant[]): void {
-  mkdirSync(home, { recursive: true, mode: 0o700 });
-  const path = grantsPath(home);
-  const tmp = join(home, `.${basename(path)}.${process.pid}.${randomUUID()}.tmp`);
-  writeFileSync(tmp, `${JSON.stringify(grants, null, 2)}\n`, { mode: 0o600, flag: "wx" });
-  renameSync(tmp, path);
+function save(store: PathGrantStore, grants: PathGrant[]): void {
+  store.durably(() => store.state.replaceList("team_path_grants", grants));
 }
 function grantState(grant: PathGrant): PathGrantState {
   if (grant.state === "revoked" || grant.state === "revoked-pending") return grant.state;
@@ -82,7 +81,7 @@ function grantState(grant: PathGrant): PathGrantState {
   } catch { return "stale"; }
 }
 
-export function trustMemberPath(home: string, rosterRoot: string, team: string, member: string, memberDir: string): { grantId: string; realPath: string } {
+export function trustMemberPath(store: PathGrantStore, rosterRoot: string, team: string, member: string, memberDir: string): { grantId: string; realPath: string } {
   safeInput(memberDir);
   const root = canonicalRoot(rosterRoot);
   let realPath: string;
@@ -99,15 +98,15 @@ export function trustMemberPath(home: string, rosterRoot: string, team: string, 
   try { declaredTarget = realpathSync(resolve(root, declaredMember.dir)); }
   catch { throw new Error(`declared member directory does not exist: ${declaredMember.dir}`); }
   if (declaredTarget !== realPath) throw new Error(`path grant target does not match member '${member}' current declared directory`);
-  const grants = readRaw(home);
+  const grants = readRaw(store);
   const existing = grants.find((g) => g.rosterRoot === root && g.team === team && g.member === member && g.target === realPath && g.dev === stat.dev && g.ino === stat.ino && grantState(g) === "active");
   if (existing) return { grantId: existing.grantId, realPath };
   const grant: PathGrant = { grantId: randomUUID(), rosterRoot: root, team, member, target: realPath, dev: stat.dev, ino: stat.ino, state: "active", createdAt: new Date().toISOString() };
-  save(home, [...grants, grant]);
+  save(store, [...grants, grant]);
   return { grantId: grant.grantId, realPath };
 }
 
-export function validateMemberPath(home: string, rosterRoot: string, member: string, memberDir: string): ResolvedMemberPath {
+export function validateMemberPath(store: PathGrantStore, rosterRoot: string, member: string, memberDir: string): ResolvedMemberPath {
   safeInput(memberDir);
   const root = canonicalRoot(rosterRoot);
   let realPath: string;
@@ -117,25 +116,25 @@ export function validateMemberPath(home: string, rosterRoot: string, member: str
   if (!stat.isDirectory()) throw new Error(`member path is not a directory: ${memberDir}`);
   const insideRoot = realPath === root || realPath.startsWith(root + requireSeparator());
   if (!insideRoot) {
-    const granted = readRaw(home).some((g) => g.state === "active" && g.rosterRoot === root && g.member === member && g.target === realPath && g.dev === stat.dev && g.ino === stat.ino && grantState(g) === "active");
+    const granted = readRaw(store).some((g) => g.state === "active" && g.rosterRoot === root && g.member === member && g.target === realPath && g.dev === stat.dev && g.ino === stat.ino && grantState(g) === "active");
     if (!granted) throw new Error(`external member path requires an exact local grant for ${member}: ${realPath}`);
   }
   return { rosterRoot: root, realPath, dev: stat.dev, ino: stat.ino, insideRoot };
 }
 
-export function readPathGrants(home: string): PathGrant[] {
-  return readRaw(home).map((grant) => ({ ...grant, state: grantState(grant) }));
+export function readPathGrants(store: PathGrantStore): PathGrant[] {
+  return readRaw(store).map((grant) => ({ ...grant, state: grantState(grant) }));
 }
 
-export function revokeMemberPath(home: string, grantId: string): RevokedPathGrant;
-export function revokeMemberPath(home: string, grantId: string, state: "revoked" | "revoked-pending"): PathGrant;
-export function revokeMemberPath(home: string, grantId: string, state: "revoked" | "revoked-pending" = "revoked"): PathGrant {
-  const grants = readRaw(home);
+export function revokeMemberPath(store: PathGrantStore, grantId: string): RevokedPathGrant;
+export function revokeMemberPath(store: PathGrantStore, grantId: string, state: "revoked" | "revoked-pending"): PathGrant;
+export function revokeMemberPath(store: PathGrantStore, grantId: string, state: "revoked" | "revoked-pending" = "revoked"): PathGrant {
+  const grants = readRaw(store);
   const grant = grants.find((g) => g.grantId === grantId);
   if (!grant) throw new Error(`unknown path grant '${grantId}'`);
   if (grant.state !== state) {
     grant.state = state;
-    save(home, grants);
+    save(store, grants);
   }
   return { ...grant };
 }

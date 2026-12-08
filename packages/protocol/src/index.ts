@@ -1131,8 +1131,11 @@ export const ThreadMeta = z.object({
    * digest. Absent on Threads written before this field existed (it falls back to lastActivityAt).
    */
   contentActivityAt: z.number().optional(),
-  /** Final replies of the latest Order (text truncated), for list views. */
-  replies: z.array(z.object({ agentId: z.string(), address: z.string().optional(), text: z.string(), at: z.number(), source: z.enum(["agent", "operator"]).optional() })).default([]),
+  /**
+   * Final replies of the latest Order (text truncated), for list views. `late`: recorded after this
+   * turn closed (Round 96), so not one of the turn's responders.
+   */
+  replies: z.array(z.object({ agentId: z.string(), address: z.string().optional(), text: z.string(), at: z.number(), source: z.enum(["agent", "operator"]).optional(), late: z.boolean().optional() })).default([]),
   /** Declines of the latest Order. */
   declines: z.array(z.object({ agentId: z.string(), address: z.string().optional(), reason: z.string(), at: z.number(), unavailable: z.boolean().optional(), started: z.boolean().optional() })).default([]),
   /** #212: this list view clipped at least one reply text (open the Thread for the full answer). */

@@ -7,7 +7,7 @@ import { rosterDriftLines, TeamLaunchSpec, type TeamSpec } from "@cafe/protocol"
 import { memberLaunchHash, readCafeFile } from "@cafe/protocol/cafe-file";
 import { Supervisor } from "../packages/daemon/src/supervisor.ts";
 import { rosterDrift } from "../packages/daemon/src/team-drift.ts";
-import { FAST, barista, customer, identity, startDaemon, waitFor } from "./helpers.ts";
+import { FAST, barista, customer, identity, readState, startDaemon, waitFor, writeState } from "./helpers.ts";
 
 /**
  * v4-31 (#298/#301): the running team changes only on `cafe team sync`. A daemon restart brings back
@@ -90,7 +90,7 @@ describe("v4-31 restore and sync keep the running team (#298)", () => {
     expect(notes.concat(restored.notes).join("\n")).toMatch(/dev2: running, not in the file/);
     expect(restored.notes.join("\n")).toMatch(/mon: access write → read-only in the file/);
     // baristas.json may say anything, even [] (the #298 state): team-sync.json is the record.
-    writeFileSync(join(home, "baristas.json"), "[]");
+    writeState(home, "baristas.json", []);
     await second.shutdown();
     const third = make();
     await third.restore(undefined, () => undefined);
@@ -137,12 +137,11 @@ describe("v4-31 restore and sync keep the running team (#298)", () => {
     first.commitRosterWriteScopes(roster, team);
     first.startTeam(roster, team);
     await first.shutdown();
-    const file = join(home, "team-sync.json");
-    const states = JSON.parse(readFileSync(file, "utf8"));
+    const states = readState(home, "team-sync.json");
     const state = states[roster];
     state.stopped = ["dev2"];
     state.intent = { rosterRootId: state.rosterRootId, fromPath: roster, committedHash: state.committedHash, targetHash: "x", phase: "stopping", affectedGroups: [], staleTuiReservationIds: [] };
-    writeFileSync(file, JSON.stringify(states));
+    writeState(home, "team-sync.json", states);
     const second = make();
     await second.restore(undefined, () => undefined);
     expect(running(second)).toEqual(["mon"]);
@@ -331,7 +330,7 @@ describe("v4-32 lifecycle", () => {
   it("migrates a missing old member record and preserves an old safety stop", async () => {
     const { home, roster, write, make } = fixture();
     const spec = write(five);
-    writeFileSync(join(home, "team-sync.json"), JSON.stringify({ [roster]: {
+    writeState(home, "team-sync.json", ({ [roster]: {
       spec, rosterDir: roster, rosterRootId: "old", committedHash: "old",
       members: { mon: { launchHash: "old", wanted: false, restartWanted: true } },
     } }));
@@ -343,20 +342,20 @@ describe("v4-32 lifecycle", () => {
 
   it("archives an old purged team's saved roster even while its directory still exists", async () => {
     const { home, roster, write, make } = fixture();
-    writeFileSync(join(home, "teams.json"), "[]");
+    writeState(home, "teams.json", []);
     const d = await startDaemon("v432-purged", { home, mode: "root" });
     cleanup.push(d.stop);
     const spec = write([five[0]!, five[2]!]);
-    writeFileSync(join(home, "team-sync.json"), JSON.stringify({ [roster]: {
+    writeState(home, "team-sync.json", ({ [roster]: {
       spec, rosterDir: roster, rosterRootId: "old", committedHash: "old", members: { dev2: { launchHash: "old", wanted: true } },
     } }));
-    writeFileSync(join(home, "baristas.json"), JSON.stringify([{ dir: roster, team: { rosterDir: roster, spec } }]));
+    writeState(home, "baristas.json", ([{ dir: roster, team: { rosterDir: roster, spec } }]));
     const sup = make();
     await sup.restore(undefined, undefined, (team, interrupted) => d.daemon.skipSavedTeam(team, interrupted));
     expect(sup.list()).toEqual([]);
     expect(sup.syncedRosters()).toEqual([]);
-    expect(JSON.parse(readFileSync(join(home, "baristas.json"), "utf8"))).toEqual([]);
-    expect(JSON.parse(readFileSync(join(home, "team-sync.dropped.json"), "utf8"))).toEqual([expect.objectContaining({ state: expect.objectContaining({ rosterDir: roster }) })]);
+    expect(readState(home, "baristas.json")).toEqual([]);
+    expect(readState(home, "team-sync.dropped.json")).toEqual([expect.objectContaining({ state: expect.objectContaining({ rosterDir: roster }) })]);
   });
 
   it("previews process changes and refuses an invalid dry run without stopping the worker", async () => {
@@ -368,7 +367,7 @@ describe("v4-32 lifecycle", () => {
     const spec = write(five);
     sup.startTeam(roster, spec);
     d.daemon.publishRoster(roster, spec);
-    const before = readFileSync(join(home, "team-sync.json"), "utf8");
+    const before = readState(home, "team-sync.json");
     const post = () => fetch(`http://${d.addr}/api/baristas`, { method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ dir: roster, members: ["orch"], sync: true, dryRun: true }) });
     write([five[0]!, { ...five[1]!, access: "read-only" }, { name: "new", dir: "dev" }]);
@@ -377,7 +376,7 @@ describe("v4-32 lifecycle", () => {
     expect(await preview.json()).toMatchObject({ stopped: ["dev2"], restarted: ["mon"], started: ["new"] });
     writeFileSync(join(roster, ".cafe"), "team: [broken");
     expect((await post()).status).toBe(400);
-    expect(readFileSync(join(home, "team-sync.json"), "utf8")).toBe(before);
+    expect(readState(home, "team-sync.json")).toEqual(before);
     expect(running(sup)).toEqual(["dev2", "mon"]);
   });
 

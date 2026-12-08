@@ -4,10 +4,15 @@
  * never ~/.cafe), a long stored history on the Root, live Web tabs on the Root, Baristas on both
  * children, and Customers on every Host asking concurrently across Hosts.
  *
- *   node scripts/perf-p99.ts [--quick] [--json] [--profile=<file.cpuprofile>]
+ *   node scripts/perf-p99.ts [--quick] [--json] [--profile=<file.cpuprofile>] [--pages]
  *
  * `--profile` records a CPU profile of the measured window only (setup, seeding and teardown are
  * excluded; a whole-process profile is dominated by seeding the history).
+ *
+ * `--pages` (Round 96) records every write of the three daemons in the measured window and replays
+ * it afterwards to count the pages each statement and index writes at COMMIT (`sql-pages.ts`). The
+ * recording slows the run, so its latency numbers are not comparable with a plain run.
+ * `--pages-save=<dir>` keeps the recording instead, for `scripts/pages-scenarios.ts`.
  *
  * Reports p50 / p95 / p99 / max for:
  *   - order round trip   ask() → order.closed seen by the asking Customer (cross-Host and local)
@@ -17,16 +22,22 @@
  * Report only, not a test gate: wall-clock gates flake on a busy machine (project rule). The
  * deterministic counters live in tests. Compare runs on the same machine; the JSON form is for that.
  */
-import { writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { Session } from "node:inspector/promises";
 import { join } from "node:path";
 import WebSocket from "ws";
 import { PROTOCOL_VERSION, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "../tests/helpers.ts";
+import { analyze, installSqlTrace, saveTraces, startTrace, stopTraces } from "./sql-pages.ts";
 
 const quick = process.argv.includes("--quick");
 const asJson = process.argv.includes("--json");
 const profileOut = process.argv.find((a) => a.startsWith("--profile="))?.slice("--profile=".length);
+const pagesSave = process.argv.find((a) => a.startsWith("--pages-save="))?.slice("--pages-save=".length);
+const pages = process.argv.includes("--pages") || !!pagesSave;
+if (pages) installSqlTrace();
+const pagesDir = pages ? mkdtempSync(join(tmpdir(), "cafe-pages-snap-")) : "";
 const HISTORY = quick ? 2_000 : 10_000;
 const TABS = quick ? 10 : 50;
 const BARISTAS_PER_CHILD = 4;
@@ -129,6 +140,7 @@ try {
     await session.post("Profiler.enable");
     await session.post("Profiler.start");
   }
+  if (pages) for (const h of hosts) startTrace((h.daemon.store as any).db, join(h.home, "cafe.db"), pagesDir);
   const started = performance.now();
   await Promise.all(customers.map(async (c, ci) => {
     for (let i = 0; i < ORDERS_PER_CUSTOMER; i++) {
@@ -146,6 +158,7 @@ try {
   const wallMs = performance.now() - started;
   running = false;
   await reader;
+  const traces = pages ? stopTraces() : [];
   if (session && profileOut) {
     const { profile } = await session.post("Profiler.stop");
     writeFileSync(profileOut, JSON.stringify(profile));
@@ -167,6 +180,12 @@ try {
     console.log(`throughput: ${JSON.stringify(report.throughput)}${failures.length ? ` first failure: ${failures[0]}` : ""}`);
     for (const k of ["orderRoundTripMs", "snapshotMs", "threadListMs", "webTabEventLagMs"] as const) console.log(`${k.padEnd(18)} ${JSON.stringify(report[k])}`);
     console.log(`rss: ${report.rssMiB} MiB (all three daemons in one process)`);
+  }
+  if (pages) {
+    for (const f of cleanup.splice(0).reverse()) { try { await f(); } catch { /* best effort */ } }
+    if (pagesSave) saveTraces(traces, pagesSave);
+    else console.log(analyze(traces));
+    rmSync(pagesDir, { recursive: true, force: true });
   }
 } finally {
   for (const f of cleanup.reverse()) { try { await f(); } catch { /* best effort */ } }

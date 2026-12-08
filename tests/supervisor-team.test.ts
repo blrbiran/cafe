@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { Supervisor } from "@cafe/daemon";
 import type { TeamSpec } from "@cafe/protocol";
 import { effectiveMemberAccess, trustMemberPath } from "../packages/daemon/src/team-paths.ts";
-import { waitFor } from "./helpers.ts";
+import { readState, stateStore, waitFor } from "./helpers.ts";
 
 const FAKE_PI = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "fake-pi.mjs");
 chmodSync(FAKE_PI, 0o755);
@@ -159,7 +159,7 @@ describe("supervisor teams (v4-11)", () => {
     const sup = supervisor(home);
     expect(() => sup.startTeam(roster, team)).toThrow(/exact local grant/);
     expect(sup.list()).toHaveLength(0);
-    trustMemberPath(home, roster, "repo", "arch", "../repo-arch");
+    trustMemberPath(stateStore(home), roster, "repo", "arch", "../repo-arch");
     const started = sup.startTeam(roster, team);
     expect(started.map((w) => w.member).sort()).toEqual(["arch", "dev1", "dev2"]);
     expect(started.find((w) => w.member === "arch")!.cwd).toBe(realpathSync(join(dirname(roster), "repo-arch")));
@@ -172,7 +172,7 @@ describe("supervisor teams (v4-11)", () => {
 
     // save() keeps one spec per roster, with exactly the supervised headless members (a TUI member
     // is never a worker and must not be resurrected into one).
-    const saved = JSON.parse(readFileSync(join(home, "baristas.json"), "utf8")) as { team?: { spec: TeamSpec } }[];
+    const saved = readState(home, "baristas.json") as { team?: { spec: TeamSpec } }[];
     expect(saved).toHaveLength(1);
     expect(saved[0]!.team!.spec.members.map((m) => m.name).sort()).toEqual(["arch", "dev1", "dev2"]);
 
@@ -196,7 +196,7 @@ describe("supervisor teams (v4-11)", () => {
   it("restores supervised team members after a restart", async () => {
     const { home, roster } = setup();
     const sup = supervisor(home);
-    trustMemberPath(home, roster, "repo", "arch", "../repo-arch");
+    trustMemberPath(stateStore(home), roster, "repo", "arch", "../repo-arch");
     sup.startTeam(roster, team);
     await sup.shutdown();
     const again = supervisor(home);
@@ -212,12 +212,12 @@ describe("supervisor teams (v4-11)", () => {
     sup.startTeam(roster, { ...team, members: [team.members[1]!] });
     expect(sup.list().map((w) => w.member).sort()).toEqual(["dev1", "dev2"]);
 
-    let saved = JSON.parse(readFileSync(join(home, "baristas.json"), "utf8")) as { team?: { spec: TeamSpec } }[];
+    let saved = readState(home, "baristas.json") as { team?: { spec: TeamSpec } }[];
     expect(saved[0]!.team!.spec.members.map((m) => m.name).sort()).toEqual(["dev1", "dev2"]);
 
     // Stopping dev1 must leave only dev2 in the saved spec.
     expect(sup.personStop(roster, "dev1")).toBe(1);
-    saved = JSON.parse(readFileSync(join(home, "baristas.json"), "utf8")) as { team?: { spec: TeamSpec } }[];
+    saved = readState(home, "baristas.json") as { team?: { spec: TeamSpec } }[];
     expect(saved[0]!.team!.spec.members.map((m) => m.name)).toEqual(["dev2"]);
 
     await sup.shutdown();

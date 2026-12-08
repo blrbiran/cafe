@@ -1,6 +1,4 @@
 import { createHash } from "node:crypto";
-import { closeSync, fsyncSync, openSync, renameSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
 import { canonicalJson, type TeamRecord, type TeamRosterAckRequest, type TeamRosterAckResult } from "@cafe/protocol";
 
 /**
@@ -21,21 +19,6 @@ export function rosterKey(rec: Pick<TeamRecord, "host" | "team" | "channel">): s
 export function teamContentHash(rec: Pick<TeamRecord, "team" | "channel" | "members" | "removed" | "authoritative">): string {
   const members = [...rec.members].sort((a, b) => a.name.localeCompare(b.name)).map((m) => JSON.stringify(m));
   return createHash("sha256").update([rec.team, rec.channel, rec.removed ? "removed" : "live", rec.authoritative ? "auth" : "derived", ...members].join("\n")).digest("hex").slice(0, 16);
-}
-
-/**
- * Write the whole roster file atomically: temp file, fsync the file, rename, then fsync the
- * directory. Without the directory fsync a crash right after the rename can lose the entry on some
- * filesystems, which is exactly the case a durable CAS is supposed to survive.
- */
-export function persistRosterFile(path: string, records: TeamRecord[]): void {
-  const tmp = `${path}.tmp`;
-  writeFileSync(tmp, JSON.stringify(records, null, 2), { mode: 0o600, flush: true });
-  const fileFd = openSync(tmp, "r");
-  try { fsyncSync(fileFd); } finally { closeSync(fileFd); }
-  renameSync(tmp, path);
-  const directoryFd = openSync(dirname(path), "r");
-  try { fsyncSync(directoryFd); } finally { closeSync(directoryFd); }
 }
 
 /** Whether an incoming roster beats the stored one. Identical content or an older revision loses. */

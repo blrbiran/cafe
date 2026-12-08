@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { CafeClient } from "@cafe/protocol/client";
 import { memberLaunchHash } from "@cafe/protocol/cafe-file";
-import { identity, startDaemon, waitFor } from "./helpers.ts";
+import { identity, startDaemon, stateStore, waitFor } from "./helpers.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readCafeFile } from "../packages/protocol/src/cafeFile.ts";
@@ -57,11 +57,11 @@ describe("team path authorization", () => {
     const outside = dir("cafe-path-outside-");
     symlinkSync(join(root, "inside"), join(root, "inside-link"));
     symlinkSync(outside, join(root, "escape"));
-    expect(validateMemberPath(home, root, "worker", "inside-link").insideRoot).toBe(true);
-    expect(() => validateMemberPath(home, root, "worker", "../outside")).toThrow(/grant|outside|escape/i);
-    expect(() => validateMemberPath(home, root, "worker", "escape")).toThrow(/grant|outside|escape/i);
-    expect(() => validateMemberPath(home, root, "worker", "missing")).toThrow(/exist|directory/i);
-    expect(() => validateMemberPath(home, root, "worker", "bad\u0000path")).toThrow(/NUL|path/i);
+    expect(validateMemberPath(stateStore(home), root, "worker", "inside-link").insideRoot).toBe(true);
+    expect(() => validateMemberPath(stateStore(home), root, "worker", "../outside")).toThrow(/grant|outside|escape/i);
+    expect(() => validateMemberPath(stateStore(home), root, "worker", "escape")).toThrow(/grant|outside|escape/i);
+    expect(() => validateMemberPath(stateStore(home), root, "worker", "missing")).toThrow(/exist|directory/i);
+    expect(() => validateMemberPath(stateStore(home), root, "worker", "bad\u0000path")).toThrow(/NUL|path/i);
   });
 
   it("requires an exact local grant and invalidates a recreated target", () => {
@@ -74,20 +74,20 @@ describe("team path authorization", () => {
     symlinkSync(external, targetLink);
     symlinkSync(other, join(root, "other-link"));
     roster(root, "external");
-    expect(() => validateMemberPath(home, root, "worker", "external")).toThrow(/grant/i);
-    const grant = trustMemberPath(home, root, "team", "worker", "external");
-    expect(validateMemberPath(home, root, "worker", "external").realPath).toBe(grant.realPath);
-    expect(() => validateMemberPath(home, root, "other", "external")).toThrow(/grant/i);
-    expect(() => validateMemberPath(home, root, "worker", "other-link")).toThrow(/grant/i);
-    const before = readPathGrants(home);
+    expect(() => validateMemberPath(stateStore(home), root, "worker", "external")).toThrow(/grant/i);
+    const grant = trustMemberPath(stateStore(home), root, "team", "worker", "external");
+    expect(validateMemberPath(stateStore(home), root, "worker", "external").realPath).toBe(grant.realPath);
+    expect(() => validateMemberPath(stateStore(home), root, "other", "external")).toThrow(/grant/i);
+    expect(() => validateMemberPath(stateStore(home), root, "worker", "other-link")).toThrow(/grant/i);
+    const before = readPathGrants(stateStore(home));
     expect(before).toHaveLength(1);
     expect((awaitImportStat(grant.realPath)).ino).toBeGreaterThan(0);
     rmSync(external, { recursive: true });
     mkdirSync(external);
-    expect(() => validateMemberPath(home, root, "worker", "external")).toThrow(/grant|identity|changed/i);
-    const revoked = revokeMemberPath(home, grant.grantId);
+    expect(() => validateMemberPath(stateStore(home), root, "worker", "external")).toThrow(/grant|identity|changed/i);
+    const revoked = revokeMemberPath(stateStore(home), grant.grantId);
     expect(revoked.state).toBe("revoked");
-    expect(readPathGrants(home)[0]?.state).toBe("revoked");
+    expect(readPathGrants(stateStore(home))[0]?.state).toBe("revoked");
   });
 
   it("allows multiple exact grants for one member and revokes by ID after path loss", () => {
@@ -98,13 +98,13 @@ describe("team path authorization", () => {
     symlinkSync(a, join(root, "a"));
     symlinkSync(b, join(root, "b"));
     roster(root, "a");
-    const first = trustMemberPath(home, root, "team", "worker", "a");
+    const first = trustMemberPath(stateStore(home), root, "team", "worker", "a");
     roster(root, "b");
-    const second = trustMemberPath(home, root, "team", "worker", "b");
+    const second = trustMemberPath(stateStore(home), root, "team", "worker", "b");
     expect(first.grantId).not.toBe(second.grantId);
     rmSync(join(root, "a"));
-    revokeMemberPath(home, first.grantId);
-    expect(readPathGrants(home).find((g) => g.grantId === first.grantId)?.state).toBe("revoked");
+    revokeMemberPath(stateStore(home), first.grantId);
+    expect(readPathGrants(stateStore(home)).find((g) => g.grantId === first.grantId)?.state).toBe("revoked");
     expect(readCafeFile(roster(root, "../outside")).team?.members[1]?.dir).toBe("../outside");
   });
 
@@ -116,7 +116,7 @@ describe("team path authorization", () => {
     const path = roster(root, "external", "tui");
     const spec = readCafeFile(path).team!;
     const member = spec.members[1]!;
-    const grant = trustMemberPath(home, root, "team", member.name, "external");
+    const grant = trustMemberPath(stateStore(home), root, "team", member.name, "external");
     const d = await startDaemon("grant-control", { home, mode: "root" });
     const worker = new CafeClient({ daemon: d.addr });
     const workerIdentity = identity(member.name, { team: "team", teamChannel: "team-dev", member: member.name, mode: "tui", cwd: target, memberLaunchHash: memberLaunchHash(root, spec, member) });
@@ -128,7 +128,7 @@ describe("team path authorization", () => {
       const response = await fetch(url, { method: "DELETE", headers: { "x-cafe-operator-key": readFileSync(join(home, "operator.key"), "utf8") } });
       expect(response.status).toBe(200);
       await waitFor(() => !worker.connected);
-      expect(readPathGrants(home)).toContainEqual(expect.objectContaining({ grantId: grant.grantId, state: "revoked" }));
+      expect(readPathGrants(stateStore(home))).toContainEqual(expect.objectContaining({ grantId: grant.grantId, state: "revoked" }));
       await expect(worker.connect(workerIdentity)).rejects.toMatchObject({ code: "team_launch_mismatch" });
     } finally {
       worker.close();

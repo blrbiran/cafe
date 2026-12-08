@@ -1,11 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CafeClient } from "@cafe/protocol/client";
 import { memberLaunchHash, readCafeFile } from "@cafe/protocol/cafe-file";
-import { FAST, barista, identity, startDaemon, waitFor, useCleanup, tempDir } from "./helpers.ts";
+import { FAST, barista, hasState, identity, readState, startDaemon, tempDir, useCleanup, waitFor } from "./helpers.ts";
 import { CafeConfig, Daemon } from "@cafe/daemon";
 
 // v4-11 review: a roster read from an authoritative `.cafe` must replace membership (removing a
@@ -43,7 +43,7 @@ team:
     cleanup.push(old.stop);
     old.daemon.publishRoster(dir, spec);
     await old.stop();
-    expect(existsSync(join(home, "team-write-scopes.json"))).toBe(false);
+    expect(hasState(home, "team-write-scopes.json")).toBe(false);
 
     vi.stubEnv("CAFE_CODEX_BIN", fileURLToPath(new URL("./fixtures/fake-codex.mjs", import.meta.url)));
     cleanup.push(() => { vi.unstubAllEnvs(); });
@@ -174,7 +174,7 @@ team:
     expect(res.status, await res.text()).toBe(200);
     expect(root.daemon.teams().some((t) => t.host === "pcR")).toBe(false);
 
-    const saved = JSON.parse(readFileSync(join(root.home, "teams.json"), "utf8")) as { host: string }[];
+    const saved = readState(root.home, "teams.json") as { host: string }[];
     expect(saved.some((t) => t.host === "pcR")).toBe(false);
   });
 

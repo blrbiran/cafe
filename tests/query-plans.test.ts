@@ -1,4 +1,5 @@
 import { mkdtempSync, rmSync } from "node:fs";
+import type { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -71,7 +72,7 @@ describe("query plans stay index-bounded as a Thread grows (#319 v6 P0)", () => 
          SELECT seq, json FROM events WHERE thread_id = ? AND previous_order_id = ? AND type = 'order.replaced'
        ) ORDER BY seq DESC LIMIT 1`,
       "t", "o1", "t", "o1");
-    expect(text).toContain("events_type_order_seq");
+    expect(text).toContain("events_order_type_seq");
     expect(text).toContain("events_previous");
     expect(text).not.toMatch(/sqlite_autoindex_events_2 \(thread_id=\?\)(?![^|]*(order|type|previous))/);
   });
@@ -90,10 +91,30 @@ describe("query plans stay index-bounded as a Thread grows (#319 v6 P0)", () => 
 
   it("answers the result markers with a point query", () => {
     const store = seeded(200);
-    const text = plan(store, "SELECT seq FROM events WHERE thread_id = ? AND order_id = ? AND final_answer = 1 ORDER BY seq DESC LIMIT 1", "t", "o1");
-    // Round 91: the dedicated partial index (events_final_answer) now answers this; the older
-    // order/type indexes would also be index seeks, so any of the three is acceptable here.
-    expect(text).toMatch(/events_(final_answer|order_seq|type_order_seq)/);
+    // The exact statements of readOrderResultMarkers and SqlOrderFacts.finalReply. Round 96: with one
+    // Order index, `ORDER BY seq` made the planner walk the Thread's (thread_id, seq) index instead.
+    for (const sql of [
+      "SELECT at FROM events WHERE thread_id = ? AND order_id = ? AND final_answer = 1 ORDER BY +seq DESC LIMIT 1",
+      "SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND final_answer = 1 ORDER BY +seq DESC LIMIT 1",
+    ]) {
+      const text = plan(store, sql, "t", "o1");
+      expect(text).toContain("events_final_answer (thread_id=? AND order_id=? AND final_answer=?)");
+    }
+  });
+
+  it("seeks the Order for a creation, a replacement and filtered delivery evidence (review I3)", () => {
+    const store = seeded(200);
+    // The exact statements of SqlOrderFacts.creation / replacementOf / deliveryEvidence(threadId set).
+    const cases: Array<[string, string, unknown[]]> = [
+      ["SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND type IN ('order.created','order.replaced') AND (json_extract(json, '$.event.order.orderId') = ?) ORDER BY +seq DESC LIMIT 1", "events_order_type_seq", ["t", "o1", "o1"]],
+      ["SELECT json FROM events WHERE thread_id = ? AND type = 'order.replaced' AND previous_order_id = ? ORDER BY +seq DESC LIMIT 1", "events_previous", ["t", "o1"]],
+      ["SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND type = 'order.delivered' AND thread_id = ? AND host = ? AND agent_id = ? ORDER BY +seq DESC LIMIT 1", "events_order_type_seq", ["t", "o1", "t", "h", "a"]],
+    ];
+    for (const [sql, index, args] of cases) {
+      const text = plan(store, sql, ...args);
+      expect(text, sql).toContain(index);
+      expect(text, sql).not.toContain("sqlite_autoindex_events_2 (thread_id=?)");
+    }
   });
 
   it("keeps the append transaction's own reads plan-stable", () => {
@@ -101,16 +122,24 @@ describe("query plans stay index-bounded as a Thread grows (#319 v6 P0)", () => 
     // turns every append into a scan of the Thread or of `order_assignments`.
     const store = seeded(50);
     expect(plan(store, "SELECT seq FROM events WHERE thread_id = ? ORDER BY seq DESC LIMIT 1", "t")).toContain("sqlite_autoindex_events_2");
-    expect(plan(store, "SELECT order_id, thread_id, body_hash, ambiguous FROM order_assignments WHERE assignment_id = ?", "as1")).toContain("sqlite_autoindex_order_assignments");
+    expect(plan(store, "SELECT order_id, thread_id, body_hash, ambiguous FROM order_assignments WHERE assignment_id = ?", "as1")).toContain("USING PRIMARY KEY (assignment_id=?)"); // Round 96: WITHOUT ROWID
   });
 });
 
 describe("the derived write and replication paths stay index-bounded (#319 v8 A4/A7)", () => {
-  it("orders replication candidates with an indexed scan, not a temp B-tree sort", () => {
+  it("orders replication candidates through the two partial indexes, sorting only open Threads", () => {
     const store = seeded(50);
-    const text = plan(store, "SELECT thread_id FROM threads ORDER BY terminal ASC, last_activity DESC LIMIT ?", 500);
-    expect(text).toContain("threads_terminal_activity");
-    expect(text).not.toContain("TEMP B-TREE");
+    const db = (store as unknown as { db: DatabaseSync }).db;
+    const sqls: string[] = [];
+    const prepare = db.prepare;
+    db.prepare = ((sql: string) => { sqls.push(sql); return prepare.call(db, sql); }) as typeof db.prepare;
+    try { store.replication.recentThreads(500); } finally { db.prepare = prepare; }
+    const open = plan(store, sqls.find((s) => /terminal = 0/.test(s))!, 500);
+    const closed = plan(store, sqls.find((s) => /terminal = 1/.test(s))!, 500);
+    // Round 96 (#319 v12 A3): the closed half is an indexed scan; the only sort is over open Threads.
+    expect(open).toContain("threads_open_created");
+    expect(closed).toContain("threads_closed_activity");
+    expect(closed).not.toContain("TEMP B-TREE");
   });
 
   it("answers the reader's final-answer lookup from the partial index", () => {

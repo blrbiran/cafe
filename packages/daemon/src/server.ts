@@ -1347,7 +1347,7 @@ async function teamPathGrants({ daemon, req, res, url, path, m }: ApiContext): P
     const roster = readCafeFile(join(root, ".cafe"));
     if (!roster.team) throw new RpcError("bad_request", "the file does not declare a team");
     const target = realpathSync(resolve(root, input.path));
-    return send(res, 200, trustMemberPath(daemon.store.home, root, roster.team.name ?? roster.name, input.member, relative(root, target)));
+    return send(res, 200, trustMemberPath(daemon.store, root, roster.team.name ?? roster.name, input.member, relative(root, target)));
   } catch (err) {
     if (err instanceof RpcError) throw err;
     throw new RpcError("bad_request", (err as Error).message);

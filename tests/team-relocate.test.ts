@@ -9,6 +9,7 @@ import { CafeClient } from "../packages/protocol/src/client.ts";
 import { readPathGrants } from "../packages/daemon/src/team-paths.ts";
 import { Supervisor } from "../packages/daemon/src/supervisor.ts";
 import { runDaemon, type Running } from "../packages/daemon/src/index.ts";
+import { stateStore } from "./helpers.ts";
 
 const roots: string[] = [];
 const FAKE_PI = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "fake-pi.mjs");
@@ -19,7 +20,7 @@ async function startDaemon(host: string, home: string): Promise<Running & { home
   writeFileSync(join(home, "config.yml"), stringify({ host, token: "t0k", port: 0, advertise: "127.0.0.1", mode: "root", security: { mode: "plaintext" } }));
   const running = await runDaemon({ home, timing: FAST, log: () => {}, noSupervisor: true, webDist: join(home, "no-web") });
   const addr = `127.0.0.1:${running.server.port}`;
-  running.daemon.supervisor = new Supervisor({ home, daemonAddr: addr, trustUnverifiedRuntime: true });
+  running.daemon.supervisor = new Supervisor({ home, store: running.daemon.store, daemonAddr: addr, trustUnverifiedRuntime: true });
   return Object.assign(running, { home, addr });
 }
 
@@ -56,7 +57,7 @@ describe("local team relocation", () => {
     const sourceSpec = readCafeFile(join(source, ".cafe")).team!;
     const daemon = await startDaemon("relocate-local", home);
     try {
-      const supervisor = new Supervisor({ home, daemonAddr: `127.0.0.1:${daemon.server.port}`, cliBin: FAKE_PI });
+      const supervisor = new Supervisor({ home, store: daemon.daemon.store, daemonAddr: `127.0.0.1:${daemon.server.port}`, cliBin: FAKE_PI });
       daemon.daemon.supervisor = supervisor;
       daemon.daemon.publishRoster(source, sourceSpec);
       const knownRosterId = "stable-fixture-roster";
@@ -67,7 +68,7 @@ describe("local team relocation", () => {
       const response = await relocate(daemon, source, destination);
       expect(response.status, await response.text()).toBe(200);
       expect(daemon.daemon.store.getKv("rosterRootIds")).toEqual({ [realpathSync(destination)]: knownRosterId });
-      expect(readPathGrants(home).every((grant) => grant.rosterRoot !== source)).toBe(true);
+      expect(readPathGrants(stateStore(home)).every((grant) => grant.rosterRoot !== source)).toBe(true);
       expect(supervisor.staleTuiReservations()).toEqual(expect.arrayContaining([
         expect.objectContaining({ rosterDir: realpathSync(source), member: "worker" }),
       ]));
