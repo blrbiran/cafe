@@ -64,9 +64,19 @@ export class Peer {
     });
   }
 
-  notify(method: string, params: unknown = {}): void {
+  /**
+   * `encodedParams`, when given, is `JSON.stringify(params)` computed once by a caller that sends the
+   * same notification to many peers (#319 v9: one event to N tabs used to be encoded N times). The
+   * frame is byte-identical to the one `write` would build.
+   */
+  notify(method: string, params: unknown = {}, encodedParams?: string): void {
     if (this.isClosed) return;
-    this.write({ method, params });
+    if (encodedParams === undefined) return this.write({ method, params });
+    try {
+      this.socket.send(`{"method":${JSON.stringify(method)},"params":${encodedParams}}`);
+    } catch {
+      this.closed();
+    }
   }
 
   async receive(raw: string): Promise<void> {

@@ -22,6 +22,7 @@ import {
   type OrderState,
 } from "./domain/order-core.ts";
 import { clipThreadSummary, currentFinalReport, reportPreview } from "./domain/thread-view.ts";
+import { publishedJson } from "./wire.ts";
 import { Artifacts, attachmentMetadata } from "./artifacts.ts";
 import { Mirrors } from "./mirrors.ts";
 import { machineChecks, type Check, type DoctorSnapshot, type TlsSnapshot } from "./health.ts";
@@ -519,6 +520,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private agents = new Map<string, Peer>();
   /** Customer subscriptions: threadId → peers wanting thread/event. */
   private subscribers = new Map<string, Set<Peer>>();
+  /** #319 v9: the reverse of `subscribers`, so a closing peer leaves only its own Threads (not a scan of every Thread). */
+  private subscriptionsOf = new WeakMap<Peer, Set<string>>();
   /** Orders originated here. */
   private tracking = new Map<string, Tracking>();
   /** Set for the duration of one reduceOrder call so `assignmentIdOf` can read the shell's map. */
@@ -1452,10 +1455,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (peer.meta.kind === "peer") this.dropLink(peer);
     // Drop the key with its last subscriber, as dropLink() does for threadLinks; otherwise every
     // thread ever subscribed keeps an empty Set for the life of the process (#85).
-    for (const [threadId, subs] of this.subscribers) {
-      subs.delete(peer);
-      if (subs.size === 0) this.subscribers.delete(threadId);
+    for (const threadId of this.subscriptionsOf.get(peer) ?? []) {
+      const subs = this.subscribers.get(threadId);
+      subs?.delete(peer);
+      if (subs?.size === 0) this.subscribers.delete(threadId);
     }
+    this.subscriptionsOf.delete(peer);
     // A Root shutting down does not mark its children's Agents offline: they may keep working over direct links.
     if (peer.meta.kind === "daemon" && peer.meta.host && !this.stopped) {
       const host = peer.meta.host as string;
@@ -1916,6 +1921,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     let s = this.subscribers.get(threadId);
     if (!s) this.subscribers.set(threadId, (s = new Set()));
     s.add(peer);
+    let mine = this.subscriptionsOf.get(peer);
+    if (!mine) this.subscriptionsOf.set(peer, (mine = new Set()));
+    mine.add(threadId);
   }
 
   // -------------------------------------------------------------------------
@@ -6484,19 +6492,25 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (parent?.from.host === this.host) {
       for (const s of this.subscribers.get(parent.threadId) ?? []) subscribers.add(s);
     }
-    for (const s of subscribers) if (s !== opts.from) s.notify(Methods.threadEvent, env);
+    // #319 v9: encode the envelope once for every receiver below (subscribers, children, uplink,
+    // direct links and SSE streams via `envelopeJson`); it used to be encoded once per receiver.
+    const wire = publishedJson(env);
+    for (const s of subscribers) if (s !== opts.from) s.notify(Methods.threadEvent, env, wire);
     // #244: a live push carries the same derived clarification state as a list view, or the card
     // would flicker back to "in progress" until the next snapshot. #319: derive once per publication
     // — the derivation reads the journal, and every connected tab used to pay that read again.
     // With zero tabs the loop was free; keep it free (no derivation, no mirror-mark cleanup).
     const uiMeta = this.uis.size && meta ? this.threadView(meta, "live") : undefined;
-    for (const ui of this.uis) ui.notify(Methods.threadEvent, { env, ...(uiMeta ? { meta: uiMeta } : {}) });
+    if (this.uis.size) {
+      const uiWire = `{"env":${wire}${uiMeta ? `,"meta":${JSON.stringify(uiMeta)}` : ""}}`;
+      for (const ui of this.uis) ui.notify(Methods.threadEvent, { env, ...(uiMeta ? { meta: uiMeta } : {}) }, uiWire);
+    }
     if (this.isRoot) this.fanOutToChildren(env, opts.from, parent?.from.host);
-    else if (this.rootOnline && opts.from !== this.uplink && (!this.uplink!.hostIdentity || env.eventHostId === this.hostId)) this.uplink!.notify(Methods.threadEvent, env);
+    else if (this.rootOnline && opts.from !== this.uplink && (!this.uplink!.hostIdentity || env.eventHostId === this.hostId)) this.uplink!.notify(Methods.threadEvent, env, wire);
     for (const l of this.threadLinks.get(env.threadId) ?? []) {
       if (l === opts.from || l.isClosed || (l.hostIdentity && env.eventHostId !== this.hostId)) continue;
       this.touchLink(l);
-      l.notify(Methods.threadEvent, env);
+      l.notify(Methods.threadEvent, env, wire);
     }
     this.emit("thread", env, meta);
     if (env.event.type === "order.cancelled") this.notifyCancelled(env);
@@ -6687,7 +6701,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     hosts.delete(this.host);
     for (const h of hosts) {
       const child = this.children.get(h);
-      if (child && child !== from) child.notify(Methods.threadEvent, env);
+      if (child && child !== from) child.notify(Methods.threadEvent, env, publishedJson(env));
     }
   }
 
