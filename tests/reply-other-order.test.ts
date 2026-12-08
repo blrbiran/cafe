@@ -1,6 +1,6 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, it } from "vitest";
 import { keepAlive, type OrderHandle } from "@cafe/protocol/client";
-import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { FAST, barista, customer, identity, startDaemon, waitFor } from "./helpers.ts";
 
 // #209: a member holding two Orders could only reach the one its extension considered "current";
 // progress on the other had to go through bash. An authenticated agent may now reply to any Order

@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Peer } from "@cafe/protocol/peer";
 import { TeamSpec } from "@cafe/protocol";
@@ -19,8 +18,6 @@ const spec = (duty: string) => TeamSpec.parse({
     { name: "builder", duty, dir: "." },
   ],
 });
-
-const rosterHash = (roster: Record<string, unknown>) => createHash("sha256").update(JSON.stringify(roster)).digest("hex");
 
 describe("Child durable roster publication state", () => {
   it("persists pending requests, rebases known Root state after reconnect, and blocks unknown Root edits", async () => {

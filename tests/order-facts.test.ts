@@ -38,21 +38,16 @@ const replaced = (previousOrderId: string, orderId: string, extra: Record<string
     decision: { targets: [], mode: "unicast", reason: "explicit", router: "explicit", candidates: [] },
     assignments: [], ...extra,
   });
-const assigned = (orderId: string, assignmentId: string, agentId = "worker", targetHostId = host) =>
-  env(orderId, { type: "order.assigned", assignment: { assignmentId, targetAgentId: agentId, targetHostId, bodyHash: "0".repeat(64) } });
 const delivered = (orderId: string, agentId = "worker", extra: Record<string, unknown> = {}, when?: number) =>
   env(orderId, { type: "order.delivered", agentId, assignmentId: `a-${orderId}`, ...extra }, when);
 const replied = (orderId: string, text: string, final = true, extra: Record<string, unknown> = {}, when?: number) =>
   env(orderId, { type: "order.replied", agentId: "worker", text, final, ...extra }, when);
 const reported = (orderId: string, text: string, extra: Record<string, unknown> = {}) =>
   env(orderId, { type: "order.reported", agentId: "worker", text, ...extra });
-const closed = (orderId: string, status = "done") => env(orderId, { type: "order.closed", status });
 const overridden = (orderId: string, agentId: string, final: boolean, text = "operator") =>
   env(orderId, { type: "order.overridden", targetAgentId: agentId, text, final });
 const childClosed = (parentOrderId: string, childThreadId: string, parentThreadId = threadId) =>
   env(parentOrderId, { type: "subthread.closed", childThreadId, status: "done", summary: "done" }, at + ++seq, { threadId: parentThreadId });
-
-const jsonl = (events: ThreadEnvelope[]): string => events.map((e) => JSON.stringify(e)).join("\n") + "\n";
 
 /**
  * Round 85: there is one implementation now. The table still runs — it is the behaviour spec for

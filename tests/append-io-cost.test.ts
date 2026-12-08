@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
-import { journalIoStats, readJournalFile, resetJournalIoStats } from "../packages/daemon/src/journal-import.ts";
+import { journalIoStats, resetJournalIoStats } from "../packages/daemon/src/journal-import.ts";
 
 /**
  * Round 86 (#319 Phase 2, P2.0): a steady-state append must not read the Thread's history.

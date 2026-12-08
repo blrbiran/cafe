@@ -10,11 +10,9 @@ import { assertDaemonAddress, joinAddresses } from "../../../daemon/src/net/addr
 import { joinText } from "../join-text.ts";
 
 import { api, base, healthy, out } from "../context.ts";
-import { entryHere } from "../context.ts";
 
 /** Round 92 (#319 v9 E2): the `root` commands, registered by main.ts in their original order. */
 export function registerRoot(program: Command): void {
-  const here = entryHere();
 
 const root = program.command("root").description("Root Daemon address");
 root

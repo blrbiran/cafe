@@ -5,11 +5,9 @@ import type { WorkerInfo } from "../../../daemon/src/supervisor.ts";
 import { BRIDGED_AGENTS, runBridge, type AgentKind } from "../bridge/barista.ts";
 
 import { api, awaitBarista, base, ensureDaemon, localDaemon, out, requireTeamSessions, time } from "../context.ts";
-import { entryHere } from "../context.ts";
 
 /** Round 92 (#319 v9 E2): the `barista` commands, registered by main.ts in their original order. */
 export function registerBarista(program: Command): void {
-  const here = entryHere();
 
 const barista = program.command("barista").description("headless Baristas supervised by the daemon (pi, omp, codex, claude)");
 barista

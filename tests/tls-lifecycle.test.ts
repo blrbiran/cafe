@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { X509Certificate } from "node:crypto";
@@ -75,7 +75,7 @@ describe("leaf lifecycle", () => {
     // A child: CA certificate only, no key. Its leaf is near expiry.
     const caNoKey = { cert: ca.cert, key: "", fingerprint256: ca.fingerprint256 };
     const aging = await issueLeaf(ca, ["child", "127.0.0.1", "localhost"], 2);
-    const { readLeaf: reread, writeLeaf } = await import("../packages/daemon/src/tls/store.ts");
+    const { writeLeaf } = await import("../packages/daemon/src/tls/store.ts");
     writeLeaf(home, "child", { cert: aging.cert, key: aging.key });
 
     const fresh = await issueLeaf(ca, ["child", "127.0.0.1", "localhost"], 90);

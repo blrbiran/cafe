@@ -1,6 +1,3 @@
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { leafNeedsRenewal, LEAF_RENEW_BEFORE_MS } from "../packages/daemon/src/tls/store.ts";
 import { fingerprintOf, generateCa, issueLeaf } from "../packages/daemon/src/tls/certs.ts";

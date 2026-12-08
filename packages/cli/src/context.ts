@@ -1,46 +1,19 @@
-import { delegationLine } from "./delegation.ts";
-import { spawn, spawnSync, execFileSync } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
-import { existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
-import { basename, dirname, extname, join, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
-import { Command, CommanderError } from "commander";
-import { afterCancelEventIds, headlessDialogCancellationText, isOrchestratorDuty, waitingText, cancelWaitingLines, memberAccess, onlineVersions, declineStartedNote, orderReplyView, recordedAddresses, renderTeamPlaybook, SUBTHREAD_REPLY_CHARS, subthreadReplyNote, type AgentRecord, type CancelResult, type DaemonRecord, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
-import { PROTOCOL_VERSION } from "@cafe/protocol/version";
-import { CafeSseDecoder } from "@cafe/protocol/sse";
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { onlineVersions, declineStartedNote, orderReplyView, subthreadReplyNote, type AgentRecord, type CancelResult, type DaemonRecord, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 // Round 92 (#319 v9): import the light modules directly. The `@cafe/daemon` barrel loads the whole daemon
 // (≈175 ms of the CLI's 250 ms start in a source run); the three commands that need it import it lazily.
-import { cafeHome, CONFIG_KEYS, configApplyMode, configKeyPath, isConfigKey, configInitialized, homeId, diffConfig, loadConfig, saveConfig, setConfigValue } from "../../daemon/src/config.ts";
-import { defaultExtensionPath } from "../../daemon/src/paths.ts";
-import { formatRoutingStats, type RoutingStats } from "../../daemon/src/routing-stats.ts";
-import type { WorkerInfo } from "../../daemon/src/supervisor.ts";
-import { fingerprintOf, generateHostKeyPair, hostIdFromCertificate, issuedBy, issueLeaf, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, sanList } from "../../daemon/src/tls/certs.ts";
-import { ensureCaAsync, readLeaf, tlsPaths, writeLeaf } from "../../daemon/src/tls/store.ts";
-import { normalizeFingerprint, readTlsConfig } from "../../daemon/src/tls/trust.ts";
-import { discoverTls, enrollHostFromRoot, trustCaForClient, tlsAddressOf } from "../../daemon/src/tls/bootstrap.ts";
+import { cafeHome, CONFIG_KEYS, configApplyMode, configKeyPath, isConfigKey, configInitialized, homeId, loadConfig, setConfigValue } from "../../daemon/src/config.ts";
+import { tlsPaths } from "../../daemon/src/tls/store.ts";
+import { readTlsConfig } from "../../daemon/src/tls/trust.ts";
+import { trustCaForClient } from "../../daemon/src/tls/bootstrap.ts";
 import { daemonHttpUrl } from "@cafe/protocol/urls";
-import { cafeFileIsGitTracked } from "./init.ts";
 import { isLoopbackDaemon, pinnedRootRequest, type DaemonRequest } from "./daemon-http.ts";
 import { follow as followRun } from "./follow.ts";
-import { readCafeFile, tuiAccessNotice, CAFE_FILE_NAME } from "@cafe/protocol/cafe-file";
-import { assertDaemonAddress, joinAddresses, joinCommandsFor } from "../../daemon/src/net/addresses.ts";
-import { formatThreadRow, mirrorText } from "./thread-row.ts";
-import { inviteText, joinText } from "./join-text.ts";
-import { tlsLine } from "./tls-line.ts";
-import { webLine } from "./web-line.ts";
 import { formatApiError } from "./errors.ts";
-import { threadOutcome } from "./team-status.ts";
 import { uploadAttachment as uploadArtifact } from "./artifacts.ts";
-import { PRESETS, presetCommand, serve } from "./serve.ts";
-import { BRIDGED_AGENTS, runBridge, type AgentKind } from "./bridge/barista.ts";
-import type { HostMessage } from "./bridge/session-host.ts";
-import { copyOfSyncedRoot, defaultAccessNotice, discoverTeamRoster, memberAccessNote, rosterDriftBlock, skippedTeamRosterWarning, syncedRosterAt, teamRosterNotFound, type LocalTeamRoster, type SyncedRoster } from "./team-roster.ts";
-import { describePiInstall, extensionFreshness, freshnessAdvice, loadsExtension, memberFreshnessNote, toolProblemNote, extensionPackageDir, installPiExtension, ompExtensionCommand, ompExtensionState, piExtensionState, removePiExtension, summarizeProcessError } from "./extension.ts";
-import { quoteShellArg } from "./shell.ts";
-import { claudeCommandPath, claudeCommandState, commandsStatus, installClaudeCommand, uninstallClaudeCommand } from "./commands.ts";
-import { MARKETPLACE as CLAUDE_MARKETPLACE, PLUGIN as CLAUDE_PLUGIN } from "./claude-plugin.ts";
-import { addConnectorCommands } from "./connector.ts";
 
 /**
  * Round 92 (#319 v9 E2): the entry script and its directory, injected by main.ts before any command

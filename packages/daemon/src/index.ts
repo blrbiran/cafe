@@ -13,11 +13,10 @@ import { advertiseRoot, discoverRoots } from "./discovery.ts";
 import { advertisedAddress } from "./net/addresses.ts";
 import { daemonLog } from "./proc/daemonLog.ts";
 import { ensureLeaf, leafNeedsRenewal, readLeaf, tlsPaths, writeLeaf } from "./tls/store.ts";
-import { bootstrapCa, fetchLeafFromRoot, fetchRootCa, renewHostFromRoot, tlsAddressOf, trustCaForClient } from "./tls/bootstrap.ts";
+import { bootstrapCa, fetchRootCa, renewHostFromRoot, tlsAddressOf, trustCaForClient } from "./tls/bootstrap.ts";
 import { readTlsConfig } from "./tls/trust.ts";
-import { generateCa, hostIdFromCertificate, issuedBy, issueHostLeaf, issueLeaf, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, missingSans } from "./tls/certs.ts";
-import { createHash, createPublicKey } from "node:crypto";
-import { daemonHttpUrl } from "@cafe/protocol/urls";
+import { generateCa, hostIdFromCertificate, issuedBy, issueHostLeaf, issueLeaf, keyFingerprintOf, localAddresses, missingSans } from "./tls/certs.ts";
+import { createPublicKey } from "node:crypto";
 import { acquireWriterLease } from "./writer-lease.ts";
 
 export { Daemon, type DaemonOptions, type Timing } from "./daemon.ts";

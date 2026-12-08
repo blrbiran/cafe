@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,7 +6,6 @@ import { stringify } from "yaml";
 import { writeFileSync } from "node:fs";
 import { runDaemon, type Running } from "@cafe/daemon";
 import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
-import { startEnrolledChild } from "./tls-helpers.ts";
 
 /**
  * Round 89 (#319 v6 P2.2): replication by position, the three links, and the negative controls.
@@ -83,7 +82,7 @@ async function network() {
 
 describe("replication by position (#319 v6 P2.2)", () => {
   it("Root→child: a Thread the Root kept writing while a participant child was away is caught up", async () => {
-    const { root, a, b, worker, homes } = await network();
+    const { root, a, b, homes } = await network();
     // The Thread is created on pc1 and routed to the worker on pc2, so both are participants.
     const c = await customer(a.addr);
     cleanup.push(() => c.close());
@@ -108,7 +107,7 @@ describe("replication by position (#319 v6 P2.2)", () => {
   }, 30_000);
 
   it("child→Root: events written during a Root outage reach the Root with the same positions", async () => {
-    const { root, a, worker } = await network();
+    const { root, a } = await network();
     await root.stop();
     await waitFor(() => !a.daemon.rootOnline, 3000);
     const c = await customer(a.addr);
@@ -133,7 +132,7 @@ describe("replication by position (#319 v6 P2.2)", () => {
   }, 30_000);
 
   it("is idempotent: replaying the same pages does not duplicate events", async () => {
-    const { root, a, worker } = await network();
+    const { root, a } = await network();
     await root.stop();
     await waitFor(() => !a.daemon.rootOnline, 3000);
     const c = await customer(a.addr);
@@ -153,7 +152,7 @@ describe("replication by position (#319 v6 P2.2)", () => {
   }, 30_000);
 
   it("advances a cursor only for events it actually applied (negative control)", async () => {
-    const { root, a, worker } = await network();
+    const { root, a } = await network();
     await root.stop();
     await waitFor(() => !a.daemon.rootOnline, 3000);
     const c = await customer(a.addr);

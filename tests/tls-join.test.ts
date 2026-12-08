@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -76,7 +76,7 @@ describe("joining a TLS network by the Root's main address (#79)", () => {
 
   it("joins the main address of a Root that appeared after an invited enrollment", async () => {
     const mainPort = await freePort();
-    const rootHome = home("late-root");
+    home("late-root");
     const root = await startDaemon("lateroot2", { mode: "root", config: { ...TLS, port: mainPort } });
     cleanup.push(root.stop);
 

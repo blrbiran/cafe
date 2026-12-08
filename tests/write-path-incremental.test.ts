@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { threadParticipants, threadParticipantsFromEvents, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { threadParticipantsFromEvents, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
 
 /**

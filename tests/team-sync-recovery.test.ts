@@ -7,7 +7,6 @@ import { Supervisor } from "../packages/daemon/src/supervisor.ts";
 import { revokeMemberPath, trustMemberPath } from "../packages/daemon/src/team-paths.ts";
 import { probeGroup } from "../packages/daemon/src/proc/processStart.ts";
 import type { TeamSpec } from "@cafe/protocol";
-import { readCafeFile } from "../packages/protocol/src/cafeFile.ts";
 import { waitFor } from "./helpers.ts";
 
 const FAKE_PI = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "fake-pi.mjs");

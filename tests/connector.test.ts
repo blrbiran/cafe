@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createServer as createNetServer } from "node:net";
@@ -10,7 +10,6 @@ import { createMockConnector } from "../packages/connector/src/mock.ts";
 import { barista, identity, startDaemon, waitFor } from "./helpers.ts";
 import { runCafe } from "./cli-runner.ts";
 
-const BIN = resolve(import.meta.dirname, "../packages/cli/bin/cafe.js");
 const cleanups: Array<() => Promise<void> | void> = [];
 
 afterEach(async () => {
@@ -429,7 +428,7 @@ describe("cafe connector CLI", () => {
     const install = await cli(home, ["connector", "install", source]);
     expect(install.status, install.stderr).toBe(0);
     try {
-      const start = await cli(home, ["connector", "start", "loop"], { CAFE_DAEMON: "127.0.0.1:1", CAFE_TOKEN: "t0k", CAFE_CONNECTOR_MAX_RESTARTS: "2", CAFE_CONNECTOR_BACKOFF_MS: "50", CAFE_CONNECTOR_WINDOW_MS: "60000" });
+      await cli(home, ["connector", "start", "loop"], { CAFE_DAEMON: "127.0.0.1:1", CAFE_TOKEN: "t0k", CAFE_CONNECTOR_MAX_RESTARTS: "2", CAFE_CONNECTOR_BACKOFF_MS: "50", CAFE_CONNECTOR_WINDOW_MS: "60000" });
       await waitFor(async () => {
         const s = await cli(home, ["connector", "status", "loop"]);
         return s.stdout.includes("crash loop") || s.stdout.includes("crashed");

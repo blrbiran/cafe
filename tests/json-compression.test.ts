@@ -18,7 +18,6 @@ import { pinnedRootRequest } from "../packages/cli/src/daemon-http.ts";
  */
 
 const cleanups: Array<() => Promise<void> | void> = [];
-const cleanupAll = async () => { while (cleanups.length) await cleanups.pop()!(); };
 
 /** A raw HTTP GET, so the bytes and `content-encoding` are visible (`fetch` would decompress). */
 function raw(addr: string, path: string, headers: Record<string, string> = {}): Promise<{ status: number; headers: Record<string, string>; body: Buffer }> {

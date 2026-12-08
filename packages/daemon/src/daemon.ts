@@ -1,10 +1,10 @@
 import { broadcastDecision, channelFailure, escalationDecision, frontDoorDecision } from "./orders/routing.ts";
 import { EventEmitter } from "node:events";
 import { Agent as HttpsAgent } from "node:https";
-import { createHash, randomBytes, randomUUID, timingSafeEqual, X509Certificate } from "node:crypto";
-import { chmodSync, closeSync, createReadStream, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes, timingSafeEqual, X509Certificate } from "node:crypto";
+import { chmodSync, existsSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { ulid } from "ulid";
 import WebSocket from "ws";
 import { isAssignedOrigin, isRecordedOwner, matchesAcceptedReply } from "./domain/assignment-evidence.ts";
@@ -12,14 +12,12 @@ import { projectOrderResult } from "./domain/order-result.ts";
 import type { OrderFacts } from "./order-facts.ts";
 import { applyThreadState, isContentActivity, newThreadMeta } from "./domain/thread-state.ts";
 import {
-  armFromState,
   finalizeReplay,
   initialOrderState,
   reduceOrder,
   type OrderContext,
   type OrderEffect,
   type OrderInput,
-  type OrderState,
 } from "./domain/order-core.ts";
 import { clipThreadSummary, currentFinalReport, reportPreview } from "./domain/thread-view.ts";
 import { publishedJson } from "./wire.ts";
@@ -30,12 +28,10 @@ import { OrderShell, type ShellTracking } from "./orders/shell.ts";
 import { Replication } from "./replication.ts";
 import { watchLiveness, type LivenessWatch } from "./liveness.ts";
 import {
-  advertisedAddress,
   assertDaemonAddress,
   bareHost,
   hostWithPort,
   joinAddresses,
-  joinCommandsFor,
   lanAddress,
 } from "./net/addresses.ts";
 import { discoverRoots } from "./discovery.ts";
@@ -121,7 +117,6 @@ import { RoutingHints } from "./services/routing-hints.ts";
 import { deltaFor, publicationClass, publishableTo, Registry } from "./registry.ts";
 import { LlmRouter, RulesRouter, piComplete, type Router } from "./router.ts";
 import { Store, type MissingEventAuthority } from "./store.ts";
-import type { StoredArtifact } from "./store/artifacts.ts";
 import type { HostInviteRecord } from "./store/hosts.ts";
 import { allowsEventAfterClose, prepareEventDisposition } from "./event-preparation.ts";
 import { projectFollowupEvent, recoverFollowupBatch } from "./followup-outcome.ts";

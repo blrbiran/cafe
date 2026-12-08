@@ -60,27 +60,6 @@ if (process.env.CAFE_PROBE_OUT) {
 `);
 }
 
-/** A runtime that answers RPC but never writes the probe document. */
-function silentRuntime(dirName: string): string {
-  mkdirSync(join(root, dirName));
-  return fakeRuntime(join(dirName, "pi"), `
-const a = process.argv.slice(2);
-if (a.includes("--version")) { console.log("1.6.0"); process.exit(0); }
-process.stdin.on("data", () => console.log(JSON.stringify({ id: 1, type: "response", command: "get_state", success: true, data: {} })));
-setInterval(() => {}, 1000);
-`);
-}
-
-/** A runtime whose version is outside the tested table. */
-function futureRuntime(dirName: string): string {
-  mkdirSync(join(root, dirName));
-  return fakeRuntime(join(dirName, "pi"), `
-const a = process.argv.slice(2);
-if (a.includes("--version")) { console.log("1.7.0"); process.exit(0); }
-setInterval(() => {}, 1000);
-`);
-}
-
 async function waitForWorker(sup: Supervisor, dir: string, state: "running" | "failed"): Promise<void> {
   for (let i = 0; i < 150; i++) {
     const worker = sup.list().find((w) => w.dir === dir);

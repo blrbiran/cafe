@@ -82,7 +82,7 @@ describe("search", () => {
     const { root, c } = await setup();
     const a = await c.ask({ body: "unrelated original request" });
     await untilClosed(c, a.threadId, a.orderId);
-    const meta = root.daemon.thread(a.threadId)!.meta;
+    expect(root.daemon.thread(a.threadId)).toBeDefined();
     root.daemon.recordEvent({
       eventId: "report-search-test",
       threadId: a.threadId,
