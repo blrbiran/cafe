@@ -164,9 +164,31 @@ INSERT INTO origin_seq_max(thread_id, origin_host, max_seq, applied)
 2. 去掉 `events_totals`/`origin_seq_max` 触发器（−10% 页）要在内存里维护聚合，与「不加内存副本」的规矩冲突；本轮不做。
 3. 一次性启动修复（`backfillFinalReport(s)` 等，约 85 行）：协议 3 是断代，但删除它们意味着从很旧的版本直接升级的 home 不再被修复。默认保留。
 
-## 9. 独立评审
+## 9. 独立评审（2026-12-09，`ecc:architect`，只读对码；2 CRITICAL / 8 IMPORTANT / 9 MINOR，全部采纳，优先于 §2–§3）
 
-（待填）
+| # | 级别 | 发现 | 处置（实现以此为准） |
+| --- | --- | --- | --- |
+| 1 | CRITICAL | D1：拉取从「持有的最大位置」开始，`max_seq` 以下的空洞永远拉不到，新 `lag()` 永远非空 | 拉取从 `MAX(applied, cursor)` 开始；对方已给完且没有更多时，把游标结算到本机最大位置（空洞在这条链路上不可补） |
+| 2 | IMPORTANT | 谁也补不了的空洞会让子 Host 每 2 s 永远忙 | 同上的结算；验收是「收敛后不再服务 `events-since`」 |
+| 3 | MINOR | 触发器只 +1、不向前追；乱序到达要多一次拉取 | 接受（一次拉取即结算） |
+| 4 | MINOR | 迁移顺序：ALTER → DROP → CREATE → 回填 | 照做；`ALTER` 在 `rebuildEventTotalsIfNeeded` 之前；带旧库启动测试，且变异验证 |
+| 5 | CRITICAL | D3 原写法：Root 拉取所有 origin，带 `from: child` 时别的 origin 会 `bad_identity` 中止整个拉取 | `Replication` 按调用传 `from`；TLS 链路只要该子 Host 的 origin，页里夹带的别的 origin 丢弃并记日志、不抛 |
+| 6 | IMPORTANT | 明文没有 `hostIdentity`，「只认本 origin」只是过滤 | **实测更进一步**：明文没有因果暂存，限制 origin 会让「回复先于另一子 Host 写的创建」被丢（`direct-links` 失败）。所以 D3 只用于 TLS 链路；明文保持原样（拉全部 origin、`from` 不变） |
+| 7 | MINOR | D2：旧行的 origin 可能仍是 host 名 | `childForOrigin` 先按名、再按 hostId |
+| 8 | MINOR | 子 Host 拉取的 `fetch` 与 `from` 可能不是同一链路 | 子 Host 只在 uplink 在线时拉，`from` 仍是 uplink |
+| 9 | IMPORTANT | §3.5 破坏「一条线上字符串」 | **§3.5 推迟到 L10**（Host 线格式与客户端视图分开那一轮） |
+| 10 | IMPORTANT | §3.5 有大量服务端读者要正文（搜索、附件、history、resume-results、摘要、follow-up、`matchesAcceptedReply`…） | 同上，推迟 |
+| 11 | IMPORTANT | 「被接受的回复必在前」只在做证据检查处成立 | 同上；D3 先落地 |
+| 12 | IMPORTANT | §3.4 有几处不是协议兼容：`caller-auth-v1`（mcp）、`rosterShared` 也表示「握手过」、「older child」的 catch 是未处理拒绝的唯一兜底、两个夹具门控、`team-sessions` 客户端门（§4 决定） | 删除清单收窄：只删对 `teams`/`channels`/`team-child-view`/`human-clarifications`/`ordered-replication-v1`/`host-auth-v1` 的判断；`rosterShared` 改为在线/握手判断；保留会记日志的 catch；夹具门与 `team-sessions` 不动 |
+| 13 | MINOR | 明文子 Host 检查不是前提（Root 两种模式都拒绝）；协议 3 要求所有 pi/omp TUI 与 Web 标签页重启 | 仍加子 Host 检查（纵深），理由改正；重启写进 handoff |
+| 14 | IMPORTANT | §3.2 `lastActivityAt` 读者；内存里被心跳移动的 meta 会被下一次落盘带走 | 心跳不再移动 `meta.lastActivityAt`；另记内存 `liveActivityAt`，只在视图里合并。重启后长单丢失心跳时间（Discord `newThreadAfterHours`、Web 排序、mirror since）——写进 handoff |
+| 15 | MINOR | §3.3 成立；只在非重复追加时写缓存 | 照做 |
+| 16 | IMPORTANT | §3.7 participants 改键会让每次 meta 写的 `WHERE thread_id = ?` 变全表扫描；`deleteThreads` 不删 participants（泄漏） | participants 改键**推迟**；先修泄漏；`owner_delivery_data` 一半照做并加重启测试 |
+| 17 | MINOR | `forTarget` 依赖 registry；相同时安全 | 加重启测试 |
+| 18 | MINOR | 文中 D4、`buildProgram` 已过时 | 已在 §10 记录 |
+| 19 | MINOR | `./order-wait` 要加进 package exports 与打包；`/result` 的 `declines` 授权 HTTP 与 WS 不同 | 照做；授权规则写进模块注释 |
+
+**另：实测发现的回归风险（评审未提）。** 永不空闲的 `lag()` 恰好是「链路一直在线时丢了**最后一个**推送」的唯一补救：接收方看不到尾部缺失。修 D1 后改为有意的机制：每个重试周期，子 Host 把本周期**触及过**的 Thread（自己写的或收到的，或 Root 提示推送过的）的位置发给 Root；Root 回答它多持有的（子 Host 拉），并拉取子 Host 多持有的自己 origin 的事件；Root 每周期给每个子 Host 发一帧「本周期推给你的 Thread」提示。开销随活动而非历史；重连时仍做一次有界的全量比较。
 
 ## 10. as built 与实测
 
