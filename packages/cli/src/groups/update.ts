@@ -1,0 +1,85 @@
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Command } from "commander";
+import { PROTOCOL_VERSION } from "@cafe/protocol/version";
+import { cafeHome } from "../../../daemon/src/config.ts";
+
+import { base, out } from "../context.ts";
+
+/** Round 92 (#319 v9 E2): the `update` commands, registered by main.ts in their original order. */
+export function registerUpdate(program: Command): void {
+
+const update = program.command("update").description("controlled upgrade and rollback of this machine's cafe (v4-2)");
+update
+  .command("status")
+  .description("current / lastGood / pending release and the running daemon")
+  .action(async () => {
+    const s = await (await import("../update.ts")).updateStatus(cafeHome(), base());
+    const lines = [
+      `current:  ${s.current ?? "(none)"}${s.currentTarget ? ` -> ${s.currentTarget}` : ""}`,
+      `lastGood: ${s.lastGood ?? "(none)"}`,
+      `pending:  ${s.pending ?? "(none)"}`,
+      `running:  ${s.running ? `${s.running.version} (pid ${s.running.pid})${s.running.draining ? " [draining]" : ""}` : "not running"}`,
+      ...(s.log.length ? [`last:     ${s.log.at(-1)!.action} ${s.log.at(-1)!.ok ? "ok" : `failed: ${s.log.at(-1)!.error ?? ""}`}`] : []),
+    ];
+    out(lines.join("\n"), s);
+  });
+update
+  .command("check")
+  .description("running version vs the latest published version")
+  .action(async () => {
+    const c = await (await import("../update.ts")).checkUpdate(base());
+    out(`running: ${c.running ?? "not running"}\nlatest:  ${c.latest ?? "(npm unreachable)"}\n${c.upToDate ? "up to date" : c.latest ? "an update is available: cafe update apply --version " + c.latest : ""}`, c);
+  });
+update
+  .command("apply")
+  .description("stage a release, drain, switch current, start and health-check; rolls back on failure")
+  .option("--file <tgz>", "local release tarball (offline)")
+  .option("--version <version>", "download this version from npm, then apply it")
+  .option("--sha256 <hex>", "expected sha256 of the tarball (optional; warns when absent)")
+  .option("--timeout <s>", "drain timeout in seconds", Number, 30)
+  .action(async (o) => {
+    let file: string | undefined = o.file;
+    let tmp: string | undefined;
+    if (!file && o.version) {
+      tmp = mkdtempSync(join(tmpdir(), "cafe-update-"));
+      execFileSync("npm", ["pack", `@blrbiran/cafe@${o.version}`, "--pack-destination", tmp], { stdio: "pipe" });
+      const tgz = readdirSync(tmp).find((f) => f.endsWith(".tgz"));
+      if (!tgz) throw new Error(`npm pack produced no tarball for ${o.version}`);
+      file = join(tmp, tgz);
+    }
+    if (!file) throw new Error("give --file <tgz> or --version <x>");
+    try {
+      const r = await (await import("../update.ts")).applyUpdate({ home: cafeHome(), base: base(), file, sha256: o.sha256, drainTimeoutMs: Math.max(0, o.timeout) * 1000 });
+      const svc = (await import("../service.ts")).serviceFile({ platform: process.platform, node: process.execPath, bin: "", cafeHome: cafeHome(), path: "" });
+      const serviceNote =
+        r.ok && existsSync(svc.file) && !readFileSync(svc.file, "utf8").includes(join(cafeHome(), "current", "bin", "cafe.js"))
+          ? "\nautostart still points at the old entry; run `cafe daemon install` to point it at current"
+          : "";
+      out(
+        `update ${r.ok ? "ok" : "FAILED"}: ${r.from ?? "?"} → ${r.to}${r.rolledBack ? " (rolled back)" : ""}\nhealth: ${r.health.ok ? r.health.version : r.health.error}${r.warning ? `\n${r.warning}` : ""}${serviceNote}`,
+        r,
+      );
+      if (!r.ok) process.exitCode = 1;
+    } finally {
+      if (tmp) rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+update
+  .command("rollback")
+  .description("switch back to the last-known-good release and restart")
+  .action(async () => {
+    const r = await (await import("../update.ts")).rollbackUpdate({ home: cafeHome(), base: base() });
+    out(`rollback ${r.ok ? "ok" : "FAILED"}: → ${r.to}\nhealth: ${r.health.ok ? r.health.version : r.health.error}`, r);
+    if (!r.ok) process.exitCode = 1;
+  });
+
+program
+  .command("protocol-version")
+  .description("print the wire protocol version (used by the updater's compatibility check)")
+  .action(() => {
+    out(String(PROTOCOL_VERSION), { protocolVersion: PROTOCOL_VERSION });
+  });
+}

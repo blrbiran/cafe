@@ -1,0 +1,579 @@
+import { delegationLine } from "../delegation.ts";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
+import { Command } from "commander";
+import { afterCancelEventIds, waitingText, cancelWaitingLines, recordedAddresses, SUBTHREAD_REPLY_CHARS, type AgentRecord, type DaemonRecord, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { CafeSseDecoder } from "@cafe/protocol/sse";
+import { cafeHome, loadConfig, saveConfig, setConfigValue } from "../../../daemon/src/config.ts";
+import { formatRoutingStats, type RoutingStats } from "../../../daemon/src/routing-stats.ts";
+import { fingerprintOf, generateHostKeyPair, hostIdFromCertificate, issuedBy, keyFingerprintOf, keyFingerprintOfPublicKey, localAddresses, sanList } from "../../../daemon/src/tls/certs.ts";
+import { ensureCaAsync, readLeaf, tlsPaths, writeLeaf } from "../../../daemon/src/tls/store.ts";
+import { normalizeFingerprint } from "../../../daemon/src/tls/trust.ts";
+import { discoverTls, enrollHostFromRoot, tlsAddressOf } from "../../../daemon/src/tls/bootstrap.ts";
+import { assertDaemonAddress } from "../../../daemon/src/net/addresses.ts";
+import { formatThreadRow, mirrorText } from "../thread-row.ts";
+import { formatApiError } from "../errors.ts";
+
+import { AFTER_CANCEL, api, cancelOrder, daemonRequest, describe, ensureDaemon, jsonOut, localOperatorKey, out, time } from "../context.ts";
+import { entryHere } from "../context.ts";
+
+/** Round 92 (#319 v9 E2): the `core` commands, registered by main.ts in their original order. */
+export function registerCore(program: Command): void {
+  const here = entryHere();
+
+const operator = program.command("operator").description("manage this Host's local operator credential");
+operator
+  .command("rotate")
+  .description("replace the local operator key; the previous key stops working immediately")
+  .option("--reset", "recover when the current key is lost; abandons the old operator authority")
+  .option("-y, --yes", "confirm the reset")
+  .action(async (o: { reset?: boolean; yes?: boolean }) => {
+    if (o.reset && !o.yes) throw new Error("--reset abandons the current operator authority; rerun with --yes");
+    await ensureDaemon();
+    const headers: Record<string, string> = { "x-cafe-operator-reset": o.reset ? "1" : "0" };
+    if (!o.reset) headers["x-cafe-operator-key"] = localOperatorKey();
+    await api("/api/operator/rotate", { method: "POST", headers, body: JSON.stringify({}) });
+    out(o.reset ? "operator key reset; the previous key no longer works" : "operator key rotated; the previous key no longer works", { rotated: true, reset: !!o.reset });
+  });
+
+program
+  .command("tail")
+  .description("follow routed / delivered / acked / replied / closed events across the network")
+  .option("--host <host>", "only events originating on this Host")
+  .option("--type <types>", "comma-separated event types, e.g. order.routed,order.replied")
+  .option("--thread <threadId>", "only this Thread")
+  .option("--verbose", "include heartbeats")
+  .action(async (o) => {
+    await ensureDaemon();
+    const agents = new Map((await api<AgentRecord[]>("/api/agents")).map((a) => [a.agentId, a]));
+    const params = new URLSearchParams();
+    if (o.host) params.set("host", o.host);
+    if (o.type) params.set("type", o.type);
+    if (o.thread) params.set("thread", o.thread);
+    if (o.verbose) params.set("verbose", "1");
+    let lastId: string | undefined;
+    for (;;) {
+      const headers: Record<string, string> = {};
+      if (process.env.CAFE_TOKEN) headers.authorization = `Bearer ${process.env.CAFE_TOKEN}`;
+      // Ask the daemon to replay what we missed after a dropped connection.
+      if (lastId) headers["last-event-id"] = lastId;
+      let res: Response;
+      try {
+        res = await daemonRequest(`/api/events?${params}`, { headers });
+      } catch {
+        await new Promise((r) => setTimeout(r, 800));
+        continue;
+      }
+      if (!res.ok || !res.body) {
+        if (res.status === 401) throw new Error(`cannot stream events: ${res.status}`);
+        await new Promise((r) => setTimeout(r, 1000));
+        continue;
+      }
+      const decoder = new CafeSseDecoder();
+      for await (const chunk of res.body as any as AsyncIterable<Uint8Array>) {
+        for (const { id, data, event: named } of decoder.push(chunk)) {
+          if (id !== undefined) lastId = id;
+          // A named frame (`gap`) is a control notice, not a Thread envelope.
+          if (named !== undefined || data === undefined) continue;
+          const env = JSON.parse(data) as ThreadEnvelope;
+          if (jsonOut()) {
+            console.log(JSON.stringify(env));
+            continue;
+          }
+          const line = describe(env, agents);
+          if (line) console.log(`${time(env.at)} ${env.threadId.slice(-6)} ${line}`);
+        }
+      }
+      // The stream ended (daemon restart or network drop): reconnect with the last id.
+      await new Promise((r) => setTimeout(r, 400));
+    }
+  });
+
+program
+  .command("cancel")
+  .description("cancel an active thread you started")
+  .argument("<threadId>")
+  .option("--order <orderId>", "cancel this exact Order")
+  .option("--operator", "cancel as the local operator (requires --order)")
+  .action(async (id: string, flags: { order?: string; operator?: boolean }) => {
+    if (flags.operator && !flags.order) throw new Error("--operator requires --order <orderId>");
+    const result = await cancelOrder(id, flags.order, flags.operator);
+    out(`cancelled ${id}`, result);
+    for (const child of result.cascaded ?? []) console.log(`  cancelled linked task ${child.threadId} (${child.orderId})`);
+    for (const child of result.notInThisDaemon ?? []) console.log(`  linked task ${child.threadId} (${child.orderId}) runs on ${child.host}; cancel it there`);
+    if (result.partial) console.log("  note: this Host could not enumerate every linked task");
+    if (!jsonOut()) for (const line of cancelWaitingLines(result)) console.log(`  ${line}`);
+  });
+
+/** User-added aliases only (legacy names and the stable id are not display candidates). */
+function explicitAliases(aliases: string[] | undefined, hide: Array<string | undefined>): string[] {
+  const blocked = new Set(hide.filter(Boolean) as string[]);
+  return (aliases ?? []).filter((a) => a && !blocked.has(a));
+}
+
+/** `name#n@<host label>`: stable name/ordinal, current Host label (alias-first). */
+function displayAddress(a: AgentRecord, daemons: DaemonRecord[]): string {
+  const d = daemons.find((x) => x.host === a.host);
+  const host = d ? (explicitAliases(d.aliases, [d.host, d.displayName]).at(-1) ?? d.displayName ?? d.host) : a.host;
+  const at = a.address.indexOf("@");
+  const namePart = at >= 0 ? a.address.slice(0, at) : a.name;
+  return `${namePart}@${host}`;
+}
+
+program
+  .command("agents")
+  .description("list registered agents")
+  .action(async () => {
+    await ensureDaemon();
+    const [list, snap] = await Promise.all([api<Array<AgentRecord & { currentThread?: string }>>("/api/agents"), api<{ daemons: DaemonRecord[] }>("/api/snapshot")]);
+    const lines = list
+      .sort((a, b) => a.address.localeCompare(b.address))
+      // #207: show the Thread an agent is on, the same projection the Teams page uses.
+      .map((a) => `${a.status.padEnd(7)} ${a.role.padEnd(8)} ${runsAs(a).padEnd(12)} ${displayAddress(a, snap.daemons).padEnd(28)} ${a.description}${a.scope.length ? ` [${a.scope.join(", ")}]` : ""}${a.currentThread ? `  ▶ ${a.currentThread}` : ""}${a.waitingFor ? `\n        ⏸ ${waitingText(a.address, a.waitingFor)}` : ""}`);
+    out(lines.join("\n") || "(no agents)", list);
+  });
+
+/** Short "what runs it" column for `cafe agents`: the agent kind (pi, omp, codex, claude, command), `·tui` when
+ * someone is using it in a terminal (`·bg` when that session runs in the background with no terminal),
+ * `·ro` / `·rw` for Bridges. Falls back to the mode for agents that do not report a kind. */
+function runsAs(a: Pick<AgentRecord, "mode" | "agent" | "access" | "background">): string {
+  if (!a.agent) return a.mode;
+  return [a.agent, a.mode === "tui" ? (a.background ? "bg" : "tui") : undefined, a.access === "read-only" ? "ro" : a.access === "write" ? "rw" : undefined].filter(Boolean).join("·");
+}
+
+const printThreads = (list: ThreadMeta[], agents: Map<string, AgentRecord>, full = false) =>
+  list.map((t) => {
+    const row = formatThreadRow(t, agents, time);
+    if (!full || !t.repliesFull) return row;
+    // #123: the whole latest answer, indented under its row, so one Pull answers "what was said".
+    const reply = t.replies[0];
+    const withReply = reply ? `${row}\n    ↳ ${agents.get(reply.agentId)?.address ?? reply.agentId}: ${reply.text.replace(/\n/g, "\n      ")}` : row;
+    // #292: the result report is the conclusion; show it apart from the last reply.
+    const report = t.finalReport && t.finalReport.orderId === t.orderId ? t.finalReport : undefined;
+    return report ? `${withReply}\n    ↳ ${report.address ?? agents.get(report.agentId)?.address ?? report.agentId} (result report)${report.afterCancel ? AFTER_CANCEL : ""}: ${report.text.replace(/\n/g, "\n      ")}${report.truncated ? `\n      … ${report.length} chars in all: cafe thread ${t.threadId}` : ""}` : withReply;
+  }).join("\n") || "(no threads)";
+
+program
+  .command("channel")
+  .description("channel-scoped views (v4-11)")
+  .addCommand(
+    new Command("list")
+      .description("list channels with Thread counts and teams")
+      .option("--all", "include channels hidden with `cafe channel hide`")
+      .action(async (o: { all?: boolean }) => {
+        await ensureDaemon();
+        const list = await api<{ name: string; threads: number; teams: { team: string; host: string }[]; conflict?: boolean; hidden?: boolean }[]>(`/api/channels${o.all ? "?all=1" : ""}`);
+        out(
+          list
+            .map(
+              (c) =>
+                `#${c.name.padEnd(24)} ${String(c.threads).padStart(4)} thread(s)${c.teams.length ? `  teams: ${c.teams.map((t) => `${t.team}@${t.host}`).join(", ")}` : ""}${c.conflict ? "  ⚠ more than one team uses this channel; a message without to: is ambiguous" : ""}${c.hidden ? "  (hidden)" : ""}`,
+            )
+            .join("\n") || "(no channels)",
+          list,
+        );
+      }),
+  )
+  // #119: a mistyped channel can be hidden from the lists; nothing is renamed or deleted, and the
+  // channel comes back by itself when it is used again or a team uses it.
+  .addCommand(
+    new Command("hide")
+      .argument("<name>")
+      .description("hide a channel from channel lists (its Threads stay; using it again brings it back)")
+      .action(async (name: string) => {
+        await ensureDaemon();
+        const res = await api<{ name: string; hidden: boolean }>(`/api/channels/${encodeURIComponent(name.replace(/^#/, ""))}/hidden`, { method: "POST", body: JSON.stringify({ hidden: true }) });
+        out(`#${res.name} is hidden from channel lists. Its Threads are kept; new activity or a team using it shows it again. Undo: cafe channel unhide ${res.name}`, res);
+      }),
+  )
+  .addCommand(
+    new Command("unhide")
+      .argument("<name>")
+      .description("show a hidden channel in channel lists again")
+      .action(async (name: string) => {
+        await ensureDaemon();
+        const res = await api<{ name: string; hidden: boolean }>(`/api/channels/${encodeURIComponent(name.replace(/^#/, ""))}/hidden`, { method: "POST", body: JSON.stringify({ hidden: false }) });
+        out(`#${res.name} is listed again.`, res);
+      }),
+  )
+  .addCommand(
+    new Command("threads")
+      .argument("<name>")
+      .option("--after <ms>", "only Threads with activity after this timestamp", Number)
+      .option("--before <ms>", "only Threads with activity before this timestamp", Number)
+      .option("--cursor <cursor>", "continue from the previous page's nextCursor")
+      .option("--limit <n>", "Threads per page", Number, 30)
+      .option("--full", "include each Thread's latest full reply (an observer's digest only previews it)")
+      .action(async (name: string, o) => {
+        await ensureDaemon();
+        const q = new URLSearchParams({ limit: String(o.limit) });
+        if (o.full) q.set("full", "1");
+        if (o.after !== undefined) q.set("after", String(o.after));
+        if (o.before !== undefined) q.set("before", String(o.before));
+        if (o.cursor) q.set("cursor", o.cursor);
+        const res = await api<{ threads: ThreadMeta[]; hasMore: boolean; exists: boolean; nextCursor?: string }>(`/api/channels/${encodeURIComponent(name)}/threads?${q}`);
+        if (!res.exists) return out(`channel #${name}: no Threads and no team uses it`, res);
+        const agents = new Map((await api<AgentRecord[]>("/api/agents")).map((a) => [a.agentId, a]));
+        const more = res.nextCursor ? `\nOlder Threads remain. Keep your filters and add --cursor ${res.nextCursor}.`
+          : res.hasMore ? "\nOlder Threads remain. Use --before to narrow the time range." : "";
+        out(printThreads(res.threads, agents, !!o.full) + more, res);
+      }),
+  );
+
+program
+  .command("stats")
+  .description("how each barista did in the last 7 days (used as a weak routing hint)")
+  .action(async () => {
+    await ensureDaemon();
+    const { learn, hints } = await api<{ learn: boolean; hints: Record<string, RoutingHint> }>("/api/routing/hints");
+    const routing = await api<RoutingStats>("/api/routing/stats");
+    const rows = Object.values(hints).sort((a, b) => b.answered + b.declined - (a.answered + a.declined) || a.identity.localeCompare(b.identity));
+    const lines = rows.map((h) => {
+      const topics = Object.keys(h.declinedTopics).slice(0, 6).join(", ");
+      return `${h.identity.padEnd(28)} answered ${String(h.answered).padStart(3)}  declined ${String(h.declined).padStart(3)}  undelivered ${String(h.failed).padStart(3)}${topics ? `  declined topics: ${topics}` : ""}`;
+    });
+    const footer = learn ? "" : "\n(router.learn is off: routing ignores this history)";
+    out((lines.join("\n") || "(no answers or declines in the last 7 days)") + footer + `\n\n${formatRoutingStats(routing)}`, { learn, hints, routing });
+  });
+
+program
+  .command("search")
+  .description("find past questions and answers containing some text")
+  .argument("<text...>")
+  .option("--limit <n>", "max threads", Number, 20)
+  .action(async (words: string[], o) => {
+    await ensureDaemon();
+    const q = words.join(" ");
+    const found = await api<{ meta: ThreadMeta; hits: { who: string; text: string; at: number }[] }[]>(`/api/search?${new URLSearchParams({ q, limit: String(o.limit) })}`);
+    const lines = found.flatMap((f) => [
+      `${f.meta.threadId}  ${time(f.meta.createdAt)}  ${f.meta.summary.replace(/\s+/g, " ").slice(0, 70)}`,
+      ...f.hits.slice(0, 3).map((h) => `    ${h.who}: ${h.text.replace(/\s+/g, " ")}`),
+    ]);
+    out(lines.join("\n") || `(nothing matches "${q}")`, found);
+  });
+
+program
+  .command("prune")
+  .description("delete finished threads and stats older than N days (shows what would go unless --yes)")
+  .requiredOption("--older-than <days>", "age in days", Number)
+  .option("--yes", "really delete")
+  .action(async (o) => {
+    await ensureDaemon();
+    const r = await api<{ dryRun: boolean; threads: number; bytes: number; agentEvents: number; oldest?: number }>("/api/prune", {
+      method: "POST",
+      body: JSON.stringify({ olderThanDays: o.olderThan, dryRun: !o.yes }),
+    });
+    const what = `${r.threads} finished thread(s) (${(r.bytes / 1024).toFixed(1)} KiB${r.oldest ? `, oldest ${new Date(r.oldest).toLocaleDateString()}` : ""}) and ${r.agentEvents} stat row(s) older than ${o.olderThan} day(s)`;
+    out(r.dryRun ? `would delete ${what}\nrun again with --yes to delete` : `deleted ${what}`, r);
+  });
+
+program
+  .command("threads")
+  .description("list recent threads")
+  .option("--status <status>")
+  .option("--channel <name>", "only this channel")
+  .option("--limit <n>", "", Number, 30)
+  .option("--owned-by <host>", "with --abandon-copies: the Host that owns the open Orders")
+  .option("--abandon-copies", "set aside this Host's copies of <host>'s open Orders that wait on it (dry run unless --yes)")
+  .option("--yes", "with --abandon-copies: apply")
+  .action(async (o) => {
+    await ensureDaemon();
+    if (o.abandonCopies || o.ownedBy) {
+      // v4-20: a retired machine's open Orders stay open here forever; set the copies aside.
+      if (!o.abandonCopies || !o.ownedBy) throw new Error("use --owned-by <host> together with --abandon-copies");
+      const r = await api<{ host: string; threads: string[]; applied: boolean }>("/api/mirrors/abandon", { method: "POST", body: JSON.stringify({ host: o.ownedBy, yes: !!o.yes }) });
+      const head = r.threads.length === 0
+        ? `no copies here wait on ${r.host} (a copy qualifies once its owner has been away for a day, or was removed)`
+        : r.applied
+          ? `set aside ${r.threads.length} cop${r.threads.length === 1 ? "y" : "ies"} of ${r.host}'s open Orders on this Host (nothing was cancelled on ${r.host}; they come back if it reports again)`
+          : `would set aside ${r.threads.length} cop${r.threads.length === 1 ? "y" : "ies"} of ${r.host}'s open Orders (dry run; add --yes)`;
+      return out([head, ...r.threads.map((id) => `  ${id}`)].join("\n"), r);
+    }
+    const q = new URLSearchParams({ limit: String(o.limit), ...(o.status ? { status: o.status } : {}), ...(o.channel ? { channel: o.channel } : {}) });
+    const list = await api<ThreadMeta[]>(`/api/threads?${q}`);
+    const agents = new Map((await api<AgentRecord[]>("/api/agents")).map((a) => [a.agentId, a]));
+    out(printThreads(list, agents), list);
+  });
+
+program
+  .command("inbox")
+  .description("threads started from the CLI and their status")
+  .option("--as <name>", "customer name", "cli")
+  .action(async (o) => {
+    await ensureDaemon();
+    const list = (await api<ThreadMeta[]>("/api/threads?limit=200")).filter((t) => t.from.address.startsWith(`${o.as}@`));
+    const agents = new Map((await api<AgentRecord[]>("/api/agents")).map((a) => [a.agentId, a]));
+    out(printThreads(list, agents), list);
+  });
+
+program
+  .command("thread")
+  .description("show a page of a thread's event log, download an attachment, or delete a finished Thread")
+  .argument("<threadId>")
+  .option("--before <eventId>", "show events older than this event")
+  .option("--limit <n>", "events per page", Number)
+  .option("--download <attachmentId>", "download this attachment")
+  .option("--children", "include linked tasks and a preview of their latest results (open a task for its full text)")
+  .option("--children-cursor <threadId>", "with --children: fetch the next page of linked tasks")
+  .option("--order <orderId>", "show this exact Order's replies and task result")
+  .option("--out <dir>", "download directory", ".")
+  .option("--rm", "delete this finished Thread, or a copy you set aside (and its search index, sessions, artifacts)")
+  .option("--abandon-copy", "set aside this Host's copy of another Host's open Order whose owner has been away (local only; never cancels it there)")
+  .option("--heartbeat", "include old persisted heartbeat events (hidden by default)")
+  .action(async (id: string, o) => {
+    if (o.order && (o.rm || o.download || o.children || o.before || o.limit !== undefined || o.heartbeat)) {
+      throw new Error("--order cannot be combined with --rm, --download, --children, --before, --limit, or --heartbeat");
+    }
+    if (o.abandonCopy) {
+      const r = await api<{ threadId: string; owner: string; at: number }>(`/api/threads/${encodeURIComponent(id)}/abandon-copy`, { method: "POST", body: "{}" });
+      return out(`set aside this copy of ${r.owner}'s Order (thread ${r.threadId}); it no longer counts as in progress here. Nothing was cancelled on ${r.owner}; if it reports again, the copy shows its real state. Delete it with: cafe thread ${r.threadId} --rm`, r);
+    }
+    if (o.rm) {
+      const res = await api<{ threadId: string; bytes: number }>(`/api/threads/${encodeURIComponent(id)}`, { method: "DELETE" });
+      return out(`deleted thread ${res.threadId} (${res.bytes} bytes)`, res);
+    }
+    if (o.download) {
+      const headers: Record<string, string> = {};
+      if (process.env.CAFE_TOKEN) headers.authorization = `Bearer ${process.env.CAFE_TOKEN}`;
+      const res = await daemonRequest(`/api/artifacts/${encodeURIComponent(o.download)}`, { headers });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(`download failed: ${formatApiError(body, res.status)}`);
+      }
+      const bytes = Buffer.from(await res.arrayBuffer());
+      const sha = res.headers.get("x-cafe-sha256");
+      if (sha && createHash("sha256").update(bytes).digest("hex") !== sha) throw new Error("downloaded file failed its sha256 check");
+      const cd = res.headers.get("content-disposition") ?? "";
+      const name = (/filename="([^"]+)"/.exec(cd)?.[1] ?? `${o.download}.bin`).replace(/[/\\]/g, "_");
+      const dir = resolve(o.out);
+      mkdirSync(dir, { recursive: true });
+      const path = join(dir, basename(name));
+      writeFileSync(path, bytes);
+      out(`downloaded ${path} (${bytes.length} bytes${sha ? `, sha256 ${sha}` : ""})`, { path, size: bytes.length, sha256: sha });
+      return;
+    }
+    if (o.order) {
+      const result = await api<{
+        taskStatus?: ThreadMeta["taskStatus"];
+        finalReplyAt?: number;
+        replies?: Array<{ agentId: string; address?: string; eventId?: string; text: string; at: number; final: true; source?: string }>;
+        reports?: Array<{ agentId: string; text: string }>;
+        order?: { from: string; body: string };
+      }>(`/api/threads/${encodeURIComponent(id)}/result?orderId=${encodeURIComponent(o.order)}`);
+      const replies = result.replies ?? [];
+      const reports = result.reports ?? [];
+      const agents = new Map((await api<AgentRecord[]>("/api/agents")).map((agent) => [agent.agentId, agent]));
+      const taskStatus = result.taskStatus ?? null;
+      const lines = [
+        `Order ${o.order}`,
+        // r55 (#291): what was asked, whole, above its answers.
+        ...(result.order ? [`${result.order.from}: ${result.order.body}`] : []),
+        `task status: ${taskStatus ?? "none"}`,
+        ...(result.finalReplyAt !== undefined ? [`final reply: ${new Date(result.finalReplyAt).toISOString()}`] : []),
+        ...replies.flatMap((reply) => ["", `## ${reply.address ?? reply.agentId}${reply.source === "operator" ? " (operator override)" : ""}${reply.eventId ? ` [reply ${reply.eventId}]` : ""}`, reply.text]),
+        ...reports.flatMap((report) => ["", `## ${agents.get(report.agentId)?.address ?? report.agentId} (result report)`, report.text]),
+      ];
+      return out(lines.join("\n"), {
+        threadId: id,
+        orderId: o.order,
+        taskStatus,
+        ...(result.order ? { order: result.order } : {}),
+        ...(result.finalReplyAt !== undefined ? { finalReplyAt: result.finalReplyAt } : {}),
+        replies,
+        reports,
+      });
+    }
+    const query = new URLSearchParams();
+    if (o.before) query.set("before", o.before);
+    if (o.limit !== undefined) query.set("limit", String(o.limit));
+    if (o.heartbeat) query.set("heartbeat", "1");
+    const t = await api<{ meta: ThreadMeta; events: ThreadEnvelope[]; hasMore?: boolean; hiddenHeartbeats?: number; openingBody?: string }>(`/api/threads/${encodeURIComponent(id)}${query.size ? `?${query}` : ""}`);
+    const agents = new Map((await api<AgentRecord[]>("/api/agents")).map((a) => [a.agentId, a]));
+    const recorded = recordedAddresses(t.meta);
+    const att = t.meta.attachments?.map((a) => `📎 ${a.name} (${a.size} bytes, id ${a.id})`) ?? [];
+    // v4-13 (#111): `collect: all` is only useful when the silent member is visible.
+    const targets = t.meta.targetStates?.length
+      ? `targets: ${t.meta.targetStates.map((s) => `${agents.get(s.agentId)?.address ?? recorded.get(s.agentId) ?? s.agentId} ${s.state}`).join(", ")}`
+      : undefined;
+    const childPage = o.children || o.childrenCursor
+      ? await api<ThreadMeta[] | { children: ThreadMeta[]; hasMore?: boolean; nextCursor?: string }>(
+        `/api/threads?parent=${encodeURIComponent(id)}&limit=200&view=1${o.childrenCursor ? `&beforeId=${encodeURIComponent(o.childrenCursor)}` : ""}`,
+      ).catch(() => [] as ThreadMeta[])
+      : undefined;
+    // #134: older daemons return a plain array; a cursor is only offered when the daemon reports one.
+    const childList = Array.isArray(childPage) ? childPage : childPage?.children ?? [];
+    const childCursor = Array.isArray(childPage) ? undefined : childPage?.hasMore ? childPage.nextCursor : undefined;
+    const children = childPage
+      ? childList.filter((child) => child.parentThreadId === id)
+      : undefined;
+    const childView = children ? await api<{ isRoot?: boolean }>("/api/health").catch(() => undefined) : undefined;
+    // #291: the summary is a ~200-char title. When this page holds the first Order, print its whole
+    // body — the person reading a Thread needs the instructions the member actually received.
+    const opening = t.events.find((e) => e.event.type === "order.created" && e.event.order.turn === 1);
+    const openingBody = opening?.event.type === "order.created" ? opening.event.order.body : t.openingBody;
+    const lines = [
+      `${t.meta.from.address}: ${openingBody ?? t.meta.summary}`,
+      ...((t.meta.channel ?? "default") !== "default" ? [`channel: #${t.meta.channel}`] : []),
+      ...(t.meta.mirror ? [`copy: ${mirrorText(t.meta.mirror)}${t.meta.mirror.state === "waiting" ? ` — set it aside: cafe thread ${id} --abandon-copy` : ""}`] : []),
+      ...(targets ? [targets] : []),
+      ...(() => { const line = delegationLine(t.meta); return line ? [line.replace("<id>", id)] : []; })(),
+      ...att,
+      ...((lateIds) => t.events.map((e) => describe(e, agents, lateIds.has(e.eventId), recorded)).filter(Boolean))(afterCancelEventIds(t.events, t.meta.status === "cancelled" && t.meta.closedAt ? { orderId: t.meta.orderId, at: t.meta.closedAt } : undefined)),
+      ...(t.hasMore && t.events.length ? [`Older events remain. Run:\n  cafe thread ${id} --before ${t.events[0]!.eventId}`] : []),
+      ...(t.hiddenHeartbeats ? [`${t.hiddenHeartbeats} older heartbeat events hidden (add --heartbeat to show them).`] : []),
+      ...(children ? ["", "Linked tasks:", ...(childView?.isRoot === false ? ["  This Host's view may omit tasks on other Hosts. Check the Root for the network view."] : []), ...(children.length ? children.flatMap((child) => [
+        child.clarification
+          ? `  ${child.threadId} [${child.turns === 1 ? (child.clarification.state === "expired" ? (child.clarification.expiredReason === "parent_cancelled" ? "withdrawn: the task was cancelled" : "expired: the asker is offline") : "needs your answer") : child.clarification.acknowledged ? "answer received" : child.status === "failed" ? "answer delivery failed" : "answer accepted"}] ${child.from.address}: ${child.clarification.question}`
+          : `  ${child.threadId} [${child.status}] ${child.summary}`,
+        ...(child.clarification && child.turns === 1 && child.clarification.state !== "expired" ? [`    cafe answer ${id} ${child.threadId} '<answer>'`] : []),
+        ...child.replies.map((reply) => `    ${agents.get(reply.agentId)?.address ?? reply.agentId}: ${reply.text}`),
+        // #274: replies in a Thread summary are previews; say where the whole text is.
+        ...(child.replies.some((reply) => reply.text.length >= SUBTHREAD_REPLY_CHARS) ? [`    … preview only — full result: cafe thread ${child.threadId}`] : []),
+      ]) : ["  (none)"]), ...(childCursor ? [`  More linked tasks exist. Run:\n    cafe thread ${id} --children --children-cursor ${childCursor}`] : [])] : []),
+    ];
+    out(lines.join("\n"), children ? { ...t, children } : t);
+  });
+
+program
+  .command("connect")
+  .argument("<host:port>")
+  .description("join another machine's Root: saves mode, root and token")
+  .option("--token <token>", "the Root's token (cafe config get token on the Root)")
+  .option("--ca-fingerprint <sha256>", "the Root's CA fingerprint (`cafe root show` on the Root); pins the trust anchor")
+  .option("--invite <code>", "one-use invitation from `cafe host invite` on the Root")
+  .action(async (addr: string, o: { token?: string; caFingerprint?: string; invite?: string }) => {
+    if (!o.token) throw new Error("--token is required (cafe config get token on the Root)");
+    // #247: Web join commands spell credentials as placeholders. A literal paste must fail before
+    // any write, or the Host records a token that can never authenticate.
+    if (/^<[^>]*>$/.test(o.token.trim()) || /^(TOKEN|CODE)$/i.test(o.token.trim())) {
+      throw new Error("--token still contains the placeholder (TOKEN); run `cafe config get token` on the Root and pass the real value");
+    }
+    const clean = assertDaemonAddress(addr);
+    // #256: a Root must never be made into a child of itself (or of anyone). Checked before any
+    // write so the config cannot drift into "mode: daemon pointing at this machine".
+    const pre = loadConfig(cafeHome());
+    if (pre.mode === "root") {
+      throw new Error("this machine is a Root (config mode: root); cafe connect would demote it to a daemon pointed at another Root. To join another Root, change mode first (cafe config set mode daemon) on a machine that is not the Root.");
+    }
+    // Validate the pin before writing anything: a bad pin must not leave a half-configured Host.
+    let pin: string | undefined;
+    if (o.caFingerprint !== undefined) {
+      pin = normalizeFingerprint(String(o.caFingerprint));
+      if (!/^([0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(pin)) {
+        throw new Error("--ca-fingerprint must be a SHA-256 fingerprint (64 hex digits, e.g. from `cafe root show` on the Root)");
+      }
+    }
+    let enrolledHostId: string | undefined;
+    let enrolledRootId: string | undefined;
+    if (o.invite) {
+      // #247: an invitation is one-use. A machine already enrolled with this Root does not need a
+      // second one: re-pasting the Web template (with an expired or placeholder CODE) reuses its
+      // enrollment. This check is local, so it also works while the Root is briefly unreachable.
+      const home = cafeHome();
+      const config = loadConfig(home);
+      const enrolledRoot = config.security.tls.rootHostId;
+      // #247 review: a supplied pin must agree with the CA this Host already trusts. Writing a
+      // mismatched pin would "succeed" here and then fail every daemon restart (bootstrapCa).
+      if (pin && enrolledRoot) {
+        const localCa = await ensureCaAsync(home, { create: false, ...(config.security.tls.ca ? { caPath: config.security.tls.ca } : {}) });
+        if (localCa && normalizeFingerprint(localCa.fingerprint256) !== normalizeFingerprint(pin)) {
+          throw new Error(`CA fingerprint mismatch: this Host already trusts CA ${localCa.fingerprint256}, but --ca-fingerprint names ${pin}`);
+        }
+      }
+      if (enrolledRoot && config.mode === "daemon" && config.root === clean) {
+        setConfigValue("mode", "daemon");
+        setConfigValue("root", clean);
+        setConfigValue("token", o.token);
+        if (pin) setConfigValue("security.tls.caFingerprint", pin);
+        out(`already enrolled with Root ${enrolledRoot}; saved root ${clean} and the new token; restart required: cafe daemon restart`, { mode: "daemon", root: clean, restartRequired: true, rootHostId: enrolledRoot, ...(pin ? { caFingerprint: pin } : {}) });
+        return;
+      }
+      if (/^<[^>]*>$/.test(o.invite.trim()) || /^(TOKEN|CODE)$/i.test(o.invite.trim())) throw new Error("--invite still contains the placeholder (CODE); run `cafe host invite` on the Root and pass the real code");
+      if (!/^[0-9a-f]{64}$/.test(o.invite)) throw new Error("--invite must be the 64-hex code printed by `cafe host invite`");
+      const discovered = await discoverTls(clean, { timeoutMs: 10_000 });
+      if (!discovered.ca || !discovered.rootHostId) throw new Error(`the Root at ${clean} does not expose TLS Host identity; upgrade and restart the Root first`);
+      const rootCa = discovered.ca;
+      const fingerprint = fingerprintOf(rootCa);
+      if (enrolledRoot && enrolledRoot !== discovered.rootHostId) {
+        throw new Error("this Host is configured for a different Root Host identity");
+      }
+      if (enrolledRoot === discovered.rootHostId) {
+        setConfigValue("mode", "daemon");
+        setConfigValue("root", clean);
+        setConfigValue("token", o.token);
+        if (pin) setConfigValue("security.tls.caFingerprint", pin);
+        out(`already enrolled with Root ${discovered.rootHostId}; saved root ${clean} and the new token; restart required: cafe daemon restart`, { mode: "daemon", root: clean, restartRequired: true, rootHostId: discovered.rootHostId, ...(pin ? { caFingerprint: pin } : {}) });
+        return;
+      }
+      const previousPin = pin ?? (config.mode === "daemon" && config.root ? config.security.tls.caFingerprint : undefined);
+      if (previousPin && fingerprint !== normalizeFingerprint(previousPin)) throw new Error(`CA fingerprint mismatch: expected ${previousPin}, got ${fingerprint}`);
+      if (config.mode === "daemon" && config.root && config.security.tls.rootHostId && config.security.tls.rootHostId !== discovered.rootHostId) {
+        throw new Error("this Host is configured for a different Root Host identity");
+      }
+      const rootTls = await tlsAddressOf(clean, { ca: rootCa });
+      const dir = join(home, "tls");
+      mkdirSync(dir, { recursive: true });
+      // An exact retry must use the same key and SANs, including when the first response was lost.
+      const pending = join(dir, `enroll-${createHash("sha256").update(o.invite).digest("hex")}.json`);
+      const readPending = () => JSON.parse(readFileSync(pending, "utf8")) as {
+        requestId: string; publicKey: string; privateKey: string; sans: string[]; fingerprint: string; rootHostId: string;
+      };
+      if (!existsSync(pending)) {
+        const keys = await generateHostKeyPair();
+        const sans = sanList({ host: config.host, advertise: config.advertise, lan: localAddresses(), extra: config.security.tls.sans });
+        try {
+          writeFileSync(pending, JSON.stringify({ ...keys, sans, requestId: randomBytes(32).toString("hex"), fingerprint, rootHostId: discovered.rootHostId }), { mode: 0o600, flag: "wx", flush: true });
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+        }
+      }
+      const saved = readPending();
+      if (saved.fingerprint !== fingerprint || saved.rootHostId !== discovered.rootHostId) throw new Error("the previous enrollment attempt pinned a different Root");
+      const enrolled = await enrollHostFromRoot(rootTls, rootCa, o.token, {
+        rootHostId: saved.rootHostId, inviteCode: o.invite, requestId: saved.requestId, publicKey: saved.publicKey, sans: saved.sans,
+      });
+      if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(enrolled.host) || !enrolled.cert || !enrolled.hostId ||
+          hostIdFromCertificate(enrolled.cert) !== enrolled.hostId || !issuedBy(rootCa, enrolled.cert) ||
+          keyFingerprintOf(enrolled.cert) !== keyFingerprintOfPublicKey(saved.publicKey)) {
+        throw new Error("the Root returned a certificate without the matching Host identity or public key");
+      }
+      writeLeaf(home, enrolled.host, { cert: enrolled.cert, key: saved.privateKey });
+      const caFile = config.security.tls.ca ?? tlsPaths(home, enrolled.host).caPath;
+      writeFileSync(caFile, rootCa, { mode: 0o644 });
+      config.host = enrolled.host;
+      config.mode = "daemon";
+      config.root = clean;
+      config.token = o.token;
+      config.security.mode = "tls";
+      config.security.tls.caFingerprint = fingerprint;
+      config.security.tls.rootHostId = saved.rootHostId;
+      saveConfig(config, home);
+      pin = fingerprint;
+      enrolledHostId = enrolled.hostId;
+      enrolledRootId = saved.rootHostId;
+    } else {
+      // #256: without an invitation we cannot enrol, so this branch is "an already-enrolled machine
+      // points at a new address/token". Writing mode/root/token for a machine that has no leaf or
+      // rootHostId would leave a config that looks configured but can never connect (no cert, no CA).
+      const home = cafeHome();
+      const config = loadConfig(home);
+      const enrolledRoot = config.security.tls.rootHostId;
+      // A leaf proves a prior enrolment even when an older config predates `rootHostId`.
+      const leaf = enrolledRoot ? readLeaf(home, config.host) : undefined;
+      if (!enrolledRoot || !leaf) {
+        throw new Error("this machine has not joined a Root yet: run `cafe host invite` on the Root, then re-run cafe connect with --invite <code>. Without an invitation there is no certificate to connect with, so nothing was written.");
+      }
+      setConfigValue("mode", "daemon");
+      setConfigValue("root", clean);
+      setConfigValue("token", o.token);
+      if (pin) setConfigValue("security.tls.caFingerprint", pin);
+    }
+    out(
+      enrolledHostId
+        ? `enrolled Host ${enrolledHostId} with Root ${enrolledRootId}; restart required: cafe daemon restart`
+        : `saved root ${clean}${pin ? ` with CA pin ${pin}` : ""}; restart required: cafe daemon restart`,
+      { mode: "daemon", root: clean, restartRequired: true, ...(pin ? { caFingerprint: pin } : {}), ...(enrolledHostId ? { hostId: enrolledHostId, rootHostId: enrolledRootId } : {}) },
+    );
+  });
+}

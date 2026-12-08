@@ -1,0 +1,126 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { Command } from "commander";
+import { cafeHome, homeId, loadConfig, setConfigValue } from "../../../daemon/src/config.ts";
+import { fingerprintOf, localAddresses } from "../../../daemon/src/tls/certs.ts";
+import { readTlsConfig } from "../../../daemon/src/tls/trust.ts";
+import { trustCaForClient } from "../../../daemon/src/tls/bootstrap.ts";
+import { daemonHttpUrl } from "@cafe/protocol/urls";
+import { assertDaemonAddress, joinAddresses } from "../../../daemon/src/net/addresses.ts";
+import { joinText } from "../join-text.ts";
+
+import { api, base, healthy, out } from "../context.ts";
+import { entryHere } from "../context.ts";
+
+/** Round 92 (#319 v9 E2): the `root` commands, registered by main.ts in their original order. */
+export function registerRoot(program: Command): void {
+  const here = entryHere();
+
+const root = program.command("root").description("Root Daemon address");
+root
+  .command("set")
+  .argument("<host:port>")
+  .description("point this daemon at a (moved) Root; updates config.yml and the live connection")
+  .action(async (addr: string) => {
+    // Validate before writing: a bad address used to land in config.yml first and only the live API
+    // (when one was running) refused it, leaving a stopped daemon pointed at an unparsable Root (#76).
+    const clean = assertDaemonAddress(addr);
+    setConfigValue("root", clean);
+    if (await healthy()) await api("/api/root", { method: "POST", body: JSON.stringify({ root: clean }) });
+    out(`root set to ${clean}`, { root: clean });
+  });
+root
+  .command("discover")
+  .description("look for Root Daemons on the local network (mDNS)")
+  .option("--timeout <ms>", "how long to listen", Number, 2000)
+  .action(async (o) => {
+    const { discoverRoots } = await import("../../../daemon/src/discovery.ts");
+    const found = await discoverRoots(o.timeout);
+    out(
+      found.length ? found.map((r) => `${r.host.padEnd(20)} ${r.addr}    cafe root set ${r.addr}`).join("\n") : "(no root found on the local network)",
+      found,
+    );
+  });
+root
+  .command("show")
+  .description("print the Root this Daemon uses and the TLS CA fingerprint to enrol other Hosts")
+  .action(async () => {
+    const c = loadConfig();
+    const tls = readTlsConfig(c);
+    const caPath = tls.ca ?? join(cafeHome(), "tls", "ca.crt");
+    const haveCa = existsSync(caPath);
+    const where = c.mode === "root" ? "this host is the root" : (c.root ?? "(no root configured)");
+    if (!haveCa && tls.mode === "tls" && tls.caFingerprint) {
+      // A child that has not joined yet: the fingerprint it will accept is the one to compare with the
+      // Root's `cafe root show` (doctor's "compare the CA fingerprint", #94).
+      out(`${where}\nsha256:${tls.caFingerprint} (expected; this Host has not joined the network yet, so it has no CA — compare with \`cafe root show\` on the Root)`, {
+        mode: c.mode,
+        root: c.root,
+        security: tls.mode,
+        ca: null,
+        expectedFingerprint: tls.caFingerprint,
+      });
+      return;
+    }
+    if (!haveCa) {
+      out(`${where}\nsha256: (no CA on this Host — TLS is ${tls.mode}${tls.mode === "tls" ? " but the CA is not written yet; start the daemon once" : ""})`, {
+        mode: c.mode,
+        root: c.root,
+        security: tls.mode,
+        ca: null,
+      });
+      return;
+    }
+    const fingerprint = fingerprintOf(readFileSync(caPath, "utf8"));
+    // On the Root: the command another machine runs to join (the token is read here, never printed).
+    // Every candidate address unless `advertise` pins one (#95).
+    let candidates = joinAddresses({ advertise: c.advertise, port: c.port, tlsPort: tls.mode === "tls" ? tls.port : undefined, lan: localAddresses() });
+    if (c.mode === "root" && tls.mode === "tls" && tls.port === 0 && /^http:\/\/(?:127\.0\.0\.1|localhost):\d+$/.test(base())) {
+      try {
+        const signal = AbortSignal.timeout(500);
+        const health = await fetch(`${base()}/api/health`, { signal }).then((response) => response.json());
+        if (health.isRoot && health.homeId === homeId()) {
+          const settings = await fetch(`${base()}/api/settings`, { signal }).then((response) => response.json());
+          if (settings.join?.addresses?.length) candidates = settings.join;
+        }
+      } catch {
+        // If the daemon is not reachable, the configured main address is the discovery endpoint.
+      }
+    }
+    const joinInfo = c.mode === "root" ? joinText({ ...candidates, fingerprint, invitationRequired: tls.mode === "tls" }) : undefined;
+    const howTo = joinInfo ? `\n${joinInfo.text}` : "";
+    out(`${where}\nsha256:${fingerprint}${howTo}`, {
+      mode: c.mode,
+      root: c.root,
+      security: tls.mode,
+      ca: caPath,
+      fingerprint256: fingerprint,
+      ...(joinInfo ? { join: joinInfo.commands[0], joinCommands: joinInfo.commands } : {}),
+    });
+  });
+root
+  .command("test")
+  .description("do a token-authenticated handshake with the configured Root")
+  .action(async () => {
+    const c = loadConfig();
+    if (!c.root) throw new Error("no root configured; use `cafe root discover` or `cafe connect <host:port> --token <token>`");
+    const tls = readTlsConfig(c);
+    try {
+      // A TLS Root is reached over https; the CA is applied so the probe verifies rather than skips.
+      if (tls.mode === "tls" && tls.caFingerprint) {
+        const caPath = tls.ca ?? join(cafeHome(), "tls", "ca.crt");
+        if (existsSync(caPath)) trustCaForClient(readFileSync(caPath, "utf8"));
+      }
+      const res = await fetch(`${daemonHttpUrl(c.root, { tls: tls.mode === "tls" })}/api/health`, {
+        headers: { authorization: `Bearer ${c.token}` },
+        signal: AbortSignal.timeout(2000),
+      });
+      if (res.status === 401) throw new Error("unauthorized: the token differs from the Root's (`cafe config get token` on both hosts)");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const info: any = await res.json();
+      out(`root ${c.root} online (${info.host}${info.isRoot ? ", root" : ""}${info.version ? `, cafe ${info.version}` : ""})`, info);
+    } catch (err) {
+      throw new Error(`root ${c.root}: ${(err as Error).message}`);
+    }
+  });
+}

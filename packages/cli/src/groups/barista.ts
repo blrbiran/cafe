@@ -1,0 +1,137 @@
+import { resolve } from "node:path";
+import { Command } from "commander";
+import { headlessDialogCancellationText } from "@cafe/protocol";
+import type { WorkerInfo } from "../../../daemon/src/supervisor.ts";
+import { BRIDGED_AGENTS, runBridge, type AgentKind } from "../bridge/barista.ts";
+
+import { api, awaitBarista, base, ensureDaemon, localDaemon, out, requireTeamSessions, time } from "../context.ts";
+import { entryHere } from "../context.ts";
+
+/** Round 92 (#319 v9 E2): the `barista` commands, registered by main.ts in their original order. */
+export function registerBarista(program: Command): void {
+  const here = entryHere();
+
+const barista = program.command("barista").description("headless Baristas supervised by the daemon (pi, omp, codex, claude)");
+barista
+  .command("start")
+  .description("start a Barista for a directory and let the daemon supervise it")
+  .option("--dir <dir>", "directory to run in (its .cafe defines identity)", process.cwd())
+  .option("--member <name>", "start this roster member (reads the team .cafe)")
+  .option("--team-dir <dir>", "directory holding the roster .cafe (with --member)")
+  .option("--agent <name>", "pi (default), omp (oh-my-pi), codex (codex app-server) or claude (claude -p)")
+  .option("--write", "allow editing files in --dir (default: read-only)")
+  .option("--model <model>", "codex / claude only: model to use")
+  .option("--tui", "codex only: attach to the Codex TUI session already running in --dir (this command does not open a UI)")
+  .option("--thread <id>", "with --tui: the Codex thread to use (required when --dir has more than one idle session)")
+  .action(async (o) => {
+    const native = BRIDGED_AGENTS.includes(o.agent);
+    if (o.model && !native) throw new Error("--model is for --agent codex or claude");
+    if (o.tui && o.agent !== "codex") throw new Error("--tui is for --agent codex; for Claude Code run `cafe claude install`");
+    if (o.thread && !o.tui) throw new Error("--thread needs --tui");
+    if (o.tui && (o.write || o.model)) throw new Error("--tui uses the session's own model and permissions; drop --write / --model");
+    await ensureDaemon();
+    const dir = resolve(o.dir);
+    // A TUI Barista is only useful next to a running Codex session. Check here, where the person is
+    // looking, instead of only inside the supervised worker whose error nobody sees (#82). A remote
+    // daemon's directory is not on this machine, so only a local daemon is checked here.
+    if (o.tui && localDaemon()) {
+      const engine = new (await import("../bridge/codex-tui.ts")).CodexTuiEngine({ dir, thread: o.thread, access: "read-only" });
+      const probe = await engine.probe();
+      await engine.close().catch(() => {});
+      if (!probe.ok) throw new Error(`cannot start a Codex TUI barista: ${probe.error}\nnext: start codex in ${dir} (or pass --thread <id>) and run this command again`);
+    }
+    // The daemon accepts only cafe's own agents (#65), so the agent name is what it gets — never a
+    // free-form executable path.
+    const spec = {
+      ...(o.agent ? { agent: o.agent } : {}),
+      ...(o.write ? { access: "workspace-write" } : {}),
+      ...(native && o.model ? { model: o.model } : {}),
+      ...(native && o.tui ? { tui: true } : {}),
+      ...(native && o.thread ? { thread: o.thread } : {}),
+      ...(o.member ? { member: o.member } : {}),
+      ...(o.teamDir ? { teamDir: resolve(o.teamDir) } : {}),
+    };
+    if (o.member) await requireTeamSessions();
+    const ws = await api("/api/baristas", { method: "POST", body: JSON.stringify({ dir, ...spec }) });
+    const how = o.tui ? " (answers in the running Codex session)" : native ? (o.write ? " (may edit files)" : " (read-only)") : "";
+    // A member's cwd is the roster entry's dir, not --dir; that check belongs to `cafe team status`.
+    if (o.member) {
+      out(`started ${ws.length} worker(s) in ${dir}${how}`, ws);
+      return;
+    }
+    // "started" must mean it came up: wait for it to register, or report how it failed (#82).
+    const outcome = await awaitBarista(dir);
+    if (outcome.failed) {
+      await api(`/api/baristas?dir=${encodeURIComponent(dir)}`, { method: "DELETE" }).catch(() => {});
+      throw new Error(`the ${o.agent ?? "pi"} Barista in ${dir} could not start:\n${outcome.failed.lastError ?? "it exited at once"}\nlog: ${outcome.failed.log}`);
+    }
+    const ready = outcome.agent ? `; registered as ${outcome.agent}` : "; not registered yet (check `cafe barista list` and `cafe agents`)";
+    const warnings = Array.isArray(ws) ? ws.map((worker: { warning?: string }) => worker.warning).filter(Boolean) as string[] : [];
+    out(`started ${ws.length} ${o.agent ?? "pi"} worker(s) in ${dir}${how}${ready}${warnings.length ? `\nwarning: ${warnings.join("; ")}` : ""}`, ws);
+  });
+barista
+  .command("stop")
+  .description("stop the Baristas supervised for one directory")
+  .option("--dir <dir>", "directory whose Baristas should stop", process.cwd())
+  .action(async (o) => out("stopped", await api(`/api/baristas?dir=${encodeURIComponent(resolve(o.dir))}`, { method: "DELETE" })));
+barista
+  .command("list")
+  .alias("ls")
+  .description("list supervised headless workers (not all agents; see `cafe agents`)")
+  .action(async () => {
+    const ws = await api<WorkerInfo[]>("/api/baristas");
+    if (ws.length) {
+      const line = (w: WorkerInfo) => {
+        // #242: a worker waiting on a transient probe failure says it is retrying, not just "waiting".
+        const state = `${w.state ?? (w.running ? "running" : "waiting")}${w.probeRetries ? ` (probe retry ${w.probeRetries}/${w.probeRetryLimit ?? "?"})` : ""}`;
+        const head = `${state} ${String(w.agent ?? "pi").padEnd(6)} pid=${w.pid ?? "-"} restarts=${w.restarts} ${w.dir}#${w.slot}`;
+        // A failed or restarting worker says why, in its own words, and where the full log is (#82).
+        const why = !w.running && w.lastError ? `\n    ${String(w.lastError).split("\n").join("\n    ")}\n    log: ${w.log}` : "";
+        const observation = w.dialogCancellations;
+        const notice = observation ? `\n    ${headlessDialogCancellationText(w.member ?? `worker #${w.slot}`, observation.count)} (last at ${time(observation.at)})` : "";
+        return head + notice + why;
+      };
+      out(ws.map(line).join("\n"), ws);
+      return;
+    }
+    // A TUI / session-host Agent is registered directly, not supervised: say so instead of a bare (none).
+    const registered = await api<any[]>("/api/agents").then((as) => as.filter((a) => a.role === "barista").length).catch(() => 0);
+    out(`(no supervised workers)${registered ? `\n${registered} registered barista(s) are connected; run \`cafe agents\` to list them` : ""}`, ws);
+  });
+barista
+  .command("run")
+  .description("run a Codex / Claude Code Barista in the foreground (what `barista start --agent codex|claude` supervises)")
+  .requiredOption("--agent <name>", "codex or claude")
+  .option("--dir <dir>", "directory whose .cafe gives the identity (and where the agent works)", process.cwd())
+  .option("--write", "allow editing files in --dir (default: read-only)")
+  .option("--model <model>", "model to use")
+  .option("--tui", "codex only: attach to the Codex TUI session already running in --dir (this command does not open a UI)")
+  .option("--thread <id>", "with --tui: the Codex thread to use (required when --dir has more than one idle session)")
+  .option("--member <name>", "register as this roster member")
+  .option("--team-dir <dir>", "directory holding the roster .cafe (with --member)")
+  .action(async (o) => {
+    if (!BRIDGED_AGENTS.includes(o.agent)) throw new Error(`--agent must be ${BRIDGED_AGENTS.join(" or ")}`);
+    if (!process.env.CAFE_DAEMON) await ensureDaemon();
+    if (o.member) process.env.CAFE_TEAM_MEMBER = o.member;
+    if (o.teamDir) process.env.CAFE_TEAM_DIR = resolve(o.teamDir);
+    const { stop } = await runBridge({
+      agent: o.agent as AgentKind,
+      dir: o.dir,
+      daemon: base().replace(/^https?:\/\//, ""),
+      token: process.env.CAFE_TOKEN,
+      access: o.write ? "workspace-write" : "read-only",
+      model: o.model,
+      tui: !!o.tui,
+      thread: o.thread,
+    });
+    let quitting = false;
+    const quit = async () => {
+      if (quitting) return;
+      quitting = true;
+      await stop();
+      process.exit(0);
+    };
+    process.on("SIGINT", quit);
+    process.on("SIGTERM", quit);
+  });
+}

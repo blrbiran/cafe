@@ -51,6 +51,10 @@ let entry: { main: string; here: string } | undefined;
 export function initEntry(value: { main: string; here: string }): void {
   entry = value;
 }
+/** The entry script's directory (`bin/cafe.js` and `package.json` are found relative to it). */
+export function entryHere(): string {
+  return entryOf().here;
+}
 function entryOf(): { main: string; here: string } {
   if (!entry) throw new Error("cli/context.ts: initEntry() was not called");
   return entry;

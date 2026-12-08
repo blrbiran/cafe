@@ -1,0 +1,221 @@
+import { Command } from "commander";
+import { type ThreadMeta } from "@cafe/protocol";
+
+import { api, ensureDaemon, follow, isLocalDaemon, jsonOut, localOperatorKey, orderOwnerKey, out, requireFeature, uploadAttachment } from "../context.ts";
+
+/** Round 92 (#319 v9 E2): the `orders` commands, registered by main.ts in their original order. */
+export function registerOrders(program: Command): void {
+
+program
+  .command("ask")
+  .description("send an Order and wait for replies")
+  .argument("<body...>", "the question or task")
+  .option("--to <address>", "explicit Address (name, name@host, name#n@host); skips routing")
+  .option("--broadcast", "ask every eligible Barista (skips routing; only when you mean it)")
+  .option("--thread <threadId>", "follow-up in an existing thread (goes to whoever answered there)")
+  .option("--parent <orderId>", "parent Order reference (links work you own when used with --parent-thread)")
+  .option("--parent-thread <threadId>", "link to the Thread holding your original --parent Order")
+  .option("--escalate", "clarification needs the registered Barista runtime's cafe_ask tool")
+  .option("--delegate", "assign linked work: auto-fill --parent/--parent-thread from --parent-thread's current Order (needs --to and --parent-thread)")
+  .option("--channel <name>", "message scope (default: this agent's home channel, else default)")
+  .option("--collect <mode>", "any (first answer wins) or all (wait for every target)", "any")
+  .option("--replace", "with --thread: cancel the thread's still-open question and ask this one instead")
+  .option("--async", "return the thread id immediately")
+  .option("--notice", "send a Notice (no reply expected)")
+  .option("--deadline <ms>", "broadcast collection deadline", Number)
+  .option("--timeout <s>", "stop waiting after this many seconds and cancel the question (0 = no limit); if a member is waiting for your answer, stop without cancelling", Number, 0)
+  .option("--wait-timeout <s>", "stop waiting after this many seconds but leave the question running", Number)
+  .option("--no-wait-report", "return when the answering Agent closes the question, without waiting for delegated work and its result report")
+  .option("--report-wait <s>", "after delegated work has finished, how long to wait for the result report", Number, 120)
+  .option("--as <name>", "customer name shown to others", "cli")
+  .option("--origin <kind>", "human (default) or agent: who actually asked", "human")
+  .option("--via <address>", "with --origin agent: the Agent relaying the request")
+  .option("--attach <file>", "attach a file (repeatable; uploaded before the Order)", (v: string, acc: string[]) => [...acc, v], [] as string[])
+  .action(async (words: string[], o) => {
+    if (o.timeout > 0 && o.waitTimeout !== undefined) throw new Error("choose either --timeout (cancel on timeout) or --wait-timeout (leave the Order running)");
+    if (o.waitTimeout !== undefined && (!Number.isFinite(o.waitTimeout) || o.waitTimeout <= 0 || o.waitTimeout * 1000 > 2_147_483_647)) {
+      throw new Error("--wait-timeout must be a positive number of seconds no greater than 2147483");
+    }
+    if (o.origin !== "human" && o.origin !== "agent") throw new Error("--origin must be human or agent");
+    await ensureDaemon();
+    // v4-13: refuse before the Order exists. A silent downgrade (a team message broadcast, an
+    // escalation routed like a normal ask) is worse than an error (#110, #72).
+    await requireFeature("channels", !!o.channel, `channel #${o.channel} would be ignored`);
+    await requireFeature("collect", o.collect !== "any", "the first answer may close the thread instead of waiting for every target");
+    await requireFeature("escalate", !!o.escalate, "the question would become a normal routed ask instead of a sub-Thread");
+    if (o.to) {
+      const name = String(o.to).replace(/[#@].*$/, "");
+      const host = /@([a-zA-Z0-9_.-]+)$/.exec(String(o.to))?.[1];
+      const [teams, agents] = await Promise.all([
+        api<{ team: string; host: string }[]>("/api/teams").catch(() => []),
+        api<{ name: string; address: string; displayName?: string }[]>("/api/agents").catch(() => []),
+      ]);
+      // An agent name wins over a team name (the daemon's own resolution order), so a v4-12
+      // daemon with a team whose name matches an agent must not reject a valid agent target.
+      const agentHit = agents.some((a) => a.address === o.to || a.name === name || a.displayName === name);
+      const teamHit = !agentHit && teams.some((t) => t.team === name && (!host || t.host === host));
+      await requireFeature("team-sessions", teamHit, `to: ${o.to} would reach every member instead of the orchestrator`);
+    }
+    let replaceOrderId: string | undefined;
+    if (o.replace) {
+      if (!o.thread) throw new Error("--replace requires --thread");
+      await requireFeature("caller-auth-v1", !isLocalDaemon(), "remote replacement requires exact Order authorization");
+      replaceOrderId = (await api<{ meta: ThreadMeta }>(`/api/threads/${encodeURIComponent(o.thread)}`)).meta.orderId;
+    }
+    // #199: --delegate turns this Order into a linked child of the parent Thread's current Order,
+    // so the front door does not have to copy two ULIDs. Never --thread: that is a follow-up in the
+    // same Thread, not a new sub-Thread.
+    let parentOrderId = o.parent as string | undefined;
+    let parentThreadId = o.parentThread as string | undefined;
+    const warnings: string[] = [];
+    // #119: `--channel` names a scope; a brand-new one used to be created silently, so a typo left a
+    // junk channel behind. Say plainly that this creates it unless it already exists.
+    if (o.channel && !o.thread && !o.notice) {
+      // v4-23: `all=1` so a hidden channel (which exists) is not reported as new.
+      const existing = await api<Array<{ name: string }>>("/api/channels?all=1").catch(() => []);
+      if (existing.length && !existing.some((ch) => ch.name === o.channel)) {
+        warnings.push(`channel #${o.channel} does not exist yet; this Order creates it.`);
+      }
+    }
+    if (o.delegate) {
+      if (!o.to) throw new Error("--delegate requires --to <address>");
+      if (o.thread) throw new Error("--delegate creates a new sub-Thread; it cannot be combined with --thread");
+      if (o.broadcast || o.escalate) throw new Error("--delegate cannot be combined with --broadcast or --escalate");
+      if (!parentThreadId) throw new Error("--delegate requires --parent-thread <threadId>");
+      if (!parentOrderId) parentOrderId = (await api<{ meta: ThreadMeta }>(`/api/threads/${encodeURIComponent(parentThreadId)}`)).meta.orderId;
+    } else if (parentOrderId && !parentThreadId) {
+      // #198: a --parent without --parent-thread is provenance-only and links nothing; never silent.
+      warnings.push(`--parent without --parent-thread records provenance only: this Order will not appear as a linked task. Use --delegate, or pass --parent-thread.`);
+    }
+    const attachments = [];
+    for (const file of o.attach as string[]) attachments.push(await uploadAttachment(file));
+    const res = await api("/api/orders", {
+      method: "POST",
+      headers: { "x-cafe-order-owner": orderOwnerKey() },
+      body: JSON.stringify({
+        body: words.join(" "),
+        to: o.to,
+        broadcast: o.broadcast || undefined,
+        threadId: o.thread,
+        ...(parentOrderId ? { parentOrderId } : {}),
+        ...(parentThreadId ? { parentThreadId } : {}),
+        ...(o.escalate ? { escalate: true } : {}),
+        ...(o.channel ? { channel: o.channel } : {}),
+        ...(o.collect !== "any" ? { collect: o.collect } : {}),
+        kind: o.notice ? "notice" : "order",
+        deadlineMs: o.deadline,
+        ...(replaceOrderId ? { replaceOrderId } : {}),
+        as: o.as,
+        origin: o.origin,
+        ...(o.via ? { via: { address: o.via } } : {}),
+        ...(attachments.length ? { attachments } : {}),
+      }),
+    });
+    if (res.decision?.targets?.length === 0) {
+      // An immediate routing failure is not "thread created"; say so and exit non-zero (#39 review).
+      // #278: say everything the person needs on the failure path too (the warnings used to be
+      // printed only on success).
+      throw new Error(`not delivered${res.decision.failure ? ` (${res.decision.failure})` : ""}: ${res.decision.reason}${warnings.map((w) => `\nwarning: ${w}`).join("")}`);
+    }
+    // The capability check above already refused a daemon that cannot honour these fields.
+    if (o.async || o.notice) return out(`thread ${res.threadId} (order ${res.orderId}) → ${res.decision?.mode ?? "?"}: ${res.decision?.reason ?? ""}${warnings.map((w) => `\nwarning: ${w}`).join("")}`, warnings.length ? { ...res, warnings } : res);
+    if (!jsonOut()) console.log(`thread ${res.threadId}`);
+    const status = await follow(res.threadId, {
+      orderId: res.orderId,
+      ...(o.timeout > 0 ? { timeoutMs: o.timeout * 1000 } : {}),
+      ...(o.waitTimeout !== undefined ? { waitTimeoutMs: o.waitTimeout * 1000 } : {}),
+      ...(warnings.length ? { warnings } : {}),
+      waitReport: o.waitReport !== false,
+      reportGraceMs: o.reportWait * 1000,
+    });
+    process.exitCode = status === "done" || status === "working" ? 0 : 1;
+  });
+
+program
+  .command("answer")
+  .description("answer a clarification from the original conversation")
+  .argument("<threadId>")
+  .argument("<clarificationThreadId>")
+  .argument("<text...>")
+  .action(async (parent: string, child: string, words: string[]) => {
+    const children = await api<ThreadMeta[]>(`/api/threads?parent=${encodeURIComponent(parent)}`);
+    const question = children.find((c) => c.threadId === child)?.clarification;
+    if (!question) throw new Error("clarification not found in that conversation");
+    const result = await api<{ orderId: string }>(`/api/threads/${encodeURIComponent(parent)}/clarifications/${encodeURIComponent(child)}/answer`, {
+      method: "POST",
+      headers: { "x-cafe-order-owner": orderOwnerKey() },
+      body: JSON.stringify({ clarificationOrderId: question.orderId, text: words.join(" ") }),
+    });
+    out(`Answer accepted. Check delivery with cafe thread ${parent} --children.`, result);
+  });
+
+program
+  .command("wait")
+  // Round 90 (#319 v7 B6): `ask` exits 0 once the Order was accepted (it may still be working),
+  // `wait` exits 0 only when the Order actually reached a terminal status. That difference is
+  // deliberate; the help text now says so instead of leaving scripts to discover it.
+  .description("follow an Order until it closes (exit 0 only when it reached done/failed/cancelled), and a delegated task until its result report")
+  .argument("<threadId>")
+  .option("--order <orderId>", "a specific Order in the Thread (default: the latest one)")
+  .option("--no-wait-report", "return when the Order closes, without waiting for delegated work and its result report")
+  .option("--report-wait <s>", "after delegated work has finished, how long to wait for the result report", Number, 120)
+  .action(async (id: string, o) => {
+    const status = await follow(id, { orderId: o.order, waitReport: o.waitReport !== false, reportGraceMs: o.reportWait * 1000 });
+    process.exitCode = status === "done" ? 0 : 1;
+  });
+
+program
+  .command("reply")
+  .description("submit an operator override on an open Order, attributed to one of its target Baristas")
+  .argument("<threadId>")
+  .argument("<text...>", "the reply text")
+  .requiredOption("--agent <address>", "the target Barista's address (name@host)")
+  .option("--order <orderId>", "a specific Order in the Thread (default: the open one)")
+  .option("--interim", "send a non-final reply; the Order stays open")
+  .option("--attach <file>", "attach a file (repeatable; uploaded before the reply)", (v: string, acc: string[]) => [...acc, v], [] as string[])
+  .action(async (id: string, words: string[], o) => {
+    await ensureDaemon();
+    const operatorKey = localOperatorKey();
+    const thread = encodeURIComponent(id);
+    const orderId = o.order ?? (await api<{ meta: ThreadMeta }>(`/api/threads/${thread}`)).meta.orderId;
+    if (!orderId) throw new Error("an exact Order ID is required");
+    const attachments = [];
+    for (const file of o.attach as string[]) attachments.push(await uploadAttachment(file));
+    const res = await api(`/api/threads/${thread}/orders/${encodeURIComponent(orderId)}/reply`, {
+      method: "POST",
+      headers: { "x-cafe-operator-key": operatorKey },
+      redirect: "error",
+      body: JSON.stringify({
+        agent: o.agent,
+        orderId,
+        text: words.join(" "),
+        final: !o.interim,
+        ...(attachments.length ? { attachments } : {}),
+      }),
+    });
+    out(`operator override recorded for ${id}${attachments.length ? ` with ${attachments.length} attachment(s)` : ""}`, res);
+  });
+
+program
+  .command("report")
+  .description("write the result of a closed human Order back to its Thread (the counterpart of the front door's final reply)")
+  .argument("<threadId>")
+  .argument("<text...>", "the result text")
+  .option("--order <orderId>", "a specific Order in the Thread (default: the Thread's latest Order)")
+  .option("--as <member>", "label the report with a registered Barista's name; still an operator report, run only on the Order's Host")
+  .action(async (id: string, words: string[], o) => {
+    await ensureDaemon();
+    const thread = encodeURIComponent(id);
+    const orderId = o.order ?? (await api<{ meta: ThreadMeta }>(`/api/threads/${thread}`)).meta.orderId;
+    if (!orderId) throw new Error("an exact Order ID is required");
+    // Owner key by default; --as needs the local operator credential and must run on the Order's Host.
+    const headers: Record<string, string> = o.as ? { "x-cafe-operator-key": localOperatorKey() } : { "x-cafe-order-owner": orderOwnerKey() };
+    const res = await api(`/api/threads/${thread}/orders/${encodeURIComponent(orderId)}/report`, {
+      method: "POST",
+      headers,
+      redirect: "error",
+      body: JSON.stringify({ text: words.join(" "), ...(o.as ? { as: o.as } : {}) }),
+    });
+    out(`result reported for Order ${orderId}${res.reported === false ? " (already recorded)" : ""}`, res);
+  });
+}
