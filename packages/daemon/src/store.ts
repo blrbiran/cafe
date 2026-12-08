@@ -1,9 +1,9 @@
 import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
-import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { DEFAULT_CHANNEL, orderReplyView, threadParticipants, threadParticipantsFromEvents, type AgentRecord, type HostIdentity, type OrderAssignment, type OrderAssignmentReference, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
-import { threadMeta, type SqliteDb } from "./store/core.ts";
+import { cacheStatements, threadMeta, type SqliteDb } from "./store/core.ts";
 import { SearchIndex } from "./store/search.ts";
 import { RecipientInbox } from "./store/inbox.ts";
 import type { RecipientAssignmentReceipt, RecipientAssignmentRecord } from "./store/inbox.ts";
@@ -171,7 +171,7 @@ export class Store {
   constructor(home: string) {
     this.home = home;
     mkdirSync(join(home, "sessions"), { recursive: true });
-    this.db = new DatabaseSync(join(home, "cafe.db"));
+    this.db = cacheStatements(new DatabaseSync(join(home, "cafe.db")));
     this.inbox = new RecipientInbox(this.db, {
       get: <T>(key: string) => this.getKv<T>(key),
       set: (key: string, value: unknown) => this.setKv(key, value),
@@ -613,14 +613,32 @@ export class Store {
   }
 
   /**
+   * Round 92 (#319 v9): the composition root's transaction primitive. Domain modules issue
+   * statements and never `BEGIN` (v8 C); a write that spans several statements runs here so it is
+   * one commit, not one WAL commit per statement. Re-entrant: inside a transaction the caller already
+   * owns, `fn` simply runs in it.
+   */
+  private tx<T>(fn: () => T): T {
+    if (this.db.isTransaction) return fn();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = fn();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /**
    * Round 90 (#319 v7 A2/A3): build the derived totals once per home, then let the triggers keep
    * them exact. The marker is a `kv` key so an empty home (zero rows) is still "built" and
    * `replicationLag()` can distinguish "nothing lags" from "the table was never created".
    */
   private rebuildEventTotalsIfNeeded(): void {
     if (this.getKv<boolean>("eventsTotalsBuilt") === true) return;
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
+    this.tx(() => {
       this.db.exec("DELETE FROM events_totals");
       this.db.exec("DELETE FROM origin_seq_max");
       this.db.exec(`
@@ -634,11 +652,7 @@ export class Store {
           GROUP BY thread_id, origin_host;
       `);
       this.db.prepare("INSERT INTO kv(key,value) VALUES('eventsTotalsBuilt','true') ON CONFLICT(key) DO UPDATE SET value='true'").run();
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+    });
   }
 
   /**
@@ -676,18 +690,13 @@ export class Store {
     const rows = this.db.prepare("SELECT event_id, json FROM events").all() as { event_id: string; json: string }[];
     if (!rows.length) return;
     const update = this.db.prepare(`UPDATE events SET ${EVENT_COLUMN_NAMES.map((n) => `${n} = ?`).join(", ")} WHERE event_id = ?`);
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
+    this.tx(() => {
       for (const row of rows) {
         const env = parseEnvelope(row.json);
         if (!env) continue;
         update.run(...eventColumnValues(eventColumns(env)), row.event_id);
       }
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+    });
   }
 
   putHostIdentity(identity: HostIdentity): void {
@@ -753,8 +762,7 @@ export class Store {
   }
 
   commitHostEnrollment(input: HostEnrollmentInput): HostEnrollmentResult {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
+    return this.tx(() => {
       const invite = this.getHostInvite(input.inviteDigest);
       if (!invite) throw new Error("unknown Host invite");
       const existingRedemption = this.getInviteRedemption(input.inviteDigest);
@@ -763,13 +771,11 @@ export class Store {
       const identity = this.getHostIdentity(invite.hostId);
       if (invite.state === "superseded" || existingRedemption?.state === "superseded") {
         if (!identity || !existingRedemption) throw new Error("credential_superseded");
-        this.db.exec("COMMIT");
         return { identity, redemption: existingRedemption, retry: false };
       }
       if (invite.state === "consumed") {
         if (!sameRequest || !existingRedemption) throw new Error("invite already redeemed by a different request");
         if (!identity || identity.keyFingerprint !== input.publicKeyFingerprint) throw new Error("credential_superseded");
-        this.db.exec("COMMIT");
         return { identity, redemption: existingRedemption, retry: true };
       }
       if (input.now >= invite.expiresAt) throw new Error("Host invite expired");
@@ -838,12 +844,8 @@ export class Store {
           }
         }
       }
-      this.db.exec("COMMIT");
       return { identity: nextIdentity, redemption, retry: false };
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+    });
   }
 
   putInviteRedemption(record: InviteRedemptionRecord): InviteRedemptionRecord {
@@ -919,15 +921,10 @@ export class Store {
 
   /** Reclaim rows only after the owner deadline plus the cross-Host clock-skew allowance. */
   reclaimExpiredRecipientAssignments(now = Date.now()): number {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
+    return this.tx(() => {
       const removed = this.inbox.removeExpired(now - RECIPIENT_ASSIGNMENT_CLOCK_SKEW_MS);
-      this.db.exec("COMMIT");
       return removed;
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+    });
   }
 
   putRecipientAssignment(record: RecipientAssignmentRecord): RecipientAssignmentRecord {
@@ -936,13 +933,11 @@ export class Store {
       if (!isDeepStrictEqual(existing, record)) throw new Error(`recipient assignment conflict: ${record.assignmentId}`);
       return existing;
     }
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
+    return this.tx(() => {
       // Recheck under the write lock so parallel retries cannot exceed the bounded inbox.
       const raced = this.inbox.get(record.assignmentId);
       if (raced) {
         if (!isDeepStrictEqual(raced, record)) throw new Error(`recipient assignment conflict: ${record.assignmentId}`);
-        this.db.exec("COMMIT");
         return raced;
       }
       this.inbox.removeExpired(Date.now() - RECIPIENT_ASSIGNMENT_CLOCK_SKEW_MS);
@@ -951,12 +946,8 @@ export class Store {
       }
       if (this.inbox.count() >= RECIPIENT_ASSIGNMENTS_MAX) throw new Error(`recipient assignment inbox is full (${RECIPIENT_ASSIGNMENTS_MAX})`);
       this.inbox.insert(record);
-      this.db.exec("COMMIT");
       return record;
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+    });
   }
 
   getRecipientAssignment(assignmentId: string): RecipientAssignmentRecord | undefined {
@@ -964,24 +955,18 @@ export class Store {
   }
 
   putRecipientAssignmentReceipt(receipt: RecipientAssignmentReceipt): RecipientAssignmentReceipt {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
+    return this.tx(() => {
       const assignment = this.inbox.get(receipt.assignmentId);
       if (!assignment) throw new Error(`recipient assignment not found: ${receipt.assignmentId}`);
       const existing = this.inbox.getReceipt(receipt.assignmentId);
       if (existing) {
         if (!isDeepStrictEqual(existing, receipt)) throw new Error(`recipient receipt conflict: ${receipt.assignmentId}`);
-        this.db.exec("COMMIT");
         return existing;
       }
       if (assignment.targetAgentId !== receipt.agentId) throw new Error("recipient receipt Agent does not match assignment target Agent");
       this.inbox.insertReceipt(receipt);
-      this.db.exec("COMMIT");
       return receipt;
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+    });
   }
 
   getRecipientAssignmentReceipt(assignmentId: string): RecipientAssignmentReceipt | undefined {
@@ -1071,10 +1056,8 @@ export class Store {
     const origin = env.originHost ?? originHost ?? env.eventHostId ?? env.host;
     // A relayed event keeps the pair it was given; only an event we originate gets a new one.
     const reuseSeq = env.originSeq;
-    const json = JSON.stringify(env);
-    this.db.exec("BEGIN IMMEDIATE");
     let duplicate = false;
-    try {
+    this.tx(() => {
       for (const assignment of assignments) {
         const row = this.db.prepare("SELECT order_id, thread_id, body_hash, ambiguous FROM order_assignments WHERE assignment_id = ?")
           .get(assignment.assignmentId) as { order_id: string; thread_id: string; body_hash: string; ambiguous: number } | undefined;
@@ -1086,7 +1069,8 @@ export class Store {
       const prior = this.db.prepare("SELECT json FROM events WHERE event_id = ?").get(env.eventId) as { json: string } | undefined;
       if (prior) {
         // A same-id replay with the same payload is the retry path; a different payload is a conflict.
-        if (prior.json !== json) throw new Error(`event ID conflict: ${env.eventId}`);
+        // Encoded only here (the rare path): a new event is encoded once, after its origin stamp.
+        if (prior.json !== JSON.stringify(env)) throw new Error(`event ID conflict: ${env.eventId}`);
         duplicate = true;
       } else {
         const seq = this.lastSeq(threadId) + 1;
@@ -1121,11 +1105,7 @@ export class Store {
         // below (or a later one) takes it back off.
         this.adjustExportLag(threadId, 1);
       }
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+    });
     if (duplicate) return 0;
     return this.exportEvents(threadId, file);
   }
@@ -1386,8 +1366,10 @@ export class Store {
     this.importConflicts += page.report.conflicts.length;
     if (page.report.skipped.length) this.logMessage?.(`journal ${threadId}: skipped ${page.report.skipped.length} unreadable line(s)`);
     if (page.report.conflicts.length) this.logMessage?.(`journal ${threadId}: ${page.report.conflicts.length} duplicate id(s) with a different payload`);
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
+    // Round 92: the post-commit work (the torn-tail separator, the watermark read) runs after the
+    // transaction, so a failure there is reported as itself rather than as a ROLLBACK with no
+    // transaction open.
+    const fileLastSeq = this.tx(() => {
       // An id already present keeps its seq so pagination order never shifts; a changed payload is
       // updated in place, because the file is the record the reader is asking about.
       const upsert = this.db.prepare(`INSERT INTO events(event_id, thread_id, order_id, seq, at, host, event_host_id, json, origin_host, origin_seq, ${EVENT_COLUMN_NAMES.join(", ")}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${EVENT_COLUMN_NAMES.map(() => "?").join(", ")}) ON CONFLICT(event_id) DO UPDATE SET json = excluded.json, at = excluded.at, host = excluded.host, event_host_id = excluded.event_host_id, ${EVENT_COLUMN_NAMES.map((n) => `${n} = excluded.${n}`).join(", ")}`);
@@ -1449,14 +1431,11 @@ export class Store {
       this.adjustExportLag(threadId, -Math.max(0, Math.max(existing?.export_seq ?? 0, fileLastSeq) - (existing?.export_seq ?? 0)));
       this.db.prepare("INSERT INTO journal_export(thread_id, file, export_seq, imported_signature, imported_prefix_hash, exported_signature, import_offset, imported_size, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET file = excluded.file, export_seq = MAX(journal_export.export_seq, excluded.export_seq), imported_signature = CASE WHEN excluded.imported_signature <> '' THEN excluded.imported_signature ELSE journal_export.imported_signature END, imported_prefix_hash = excluded.imported_prefix_hash, exported_signature = CASE WHEN excluded.exported_signature <> '' THEN excluded.exported_signature ELSE journal_export.exported_signature END, import_offset = excluded.import_offset, imported_size = excluded.imported_size, updated_at = excluded.updated_at")
         .run(threadId, file, Math.max(existing?.export_seq ?? 0, fileLastSeq), page.complete ? signature : "", prefixHash(file, page.next), page.complete ? signature : "", page.next, size, Date.now());
-      this.db.exec("COMMIT");
-      if (page.report.tornTail) this.exportSeparator(file);
-      const after = this.db.prepare("SELECT export_seq FROM journal_export WHERE thread_id = ?").get(threadId) as { export_seq: number };
-      return { lastSeq: Math.max(lastSeqBefore, fileLastSeq, this.lastSeq(threadId)), existing: after };
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+      return fileLastSeq;
+    });
+    if (page.report.tornTail) this.exportSeparator(file);
+    const after = this.db.prepare("SELECT export_seq FROM journal_export WHERE thread_id = ?").get(threadId) as { export_seq: number };
+    return { lastSeq: Math.max(lastSeqBefore, fileLastSeq, this.lastSeq(threadId)), existing: after };
   }
 
   /**
@@ -1608,15 +1587,13 @@ export class Store {
     // Round 86 (review): the check-then-insert used to run outside any transaction, so two callers
     // (the Connector CLI opens its own Store while the daemon runs) could both pass the count and
     // the id check. One `BEGIN IMMEDIATE` makes the read and the write one step.
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
+    return this.tx(() => {
       const existing = this.db.prepare("SELECT event_json FROM pending_events WHERE event_id = ?").get(env.eventId) as { event_json: string } | undefined;
       if (existing) {
         if (existing.event_json !== eventJson && !isDeepStrictEqual(JSON.parse(existing.event_json), JSON.parse(eventJson))) {
           throw new Error(`pending event id conflict: ${env.eventId}`);
         }
         this.db.prepare("UPDATE pending_events SET missing_authority = ? WHERE event_id = ?").run(JSON.stringify(missing), env.eventId);
-        this.db.exec("COMMIT");
         return;
       }
       const count = (this.db.prepare("SELECT COUNT(*) AS n FROM pending_events").get() as { n: number }).n;
@@ -1624,11 +1601,7 @@ export class Store {
       this.db.prepare(
         "INSERT INTO pending_events(event_id, thread_id, order_id, missing_authority, event_json, at) VALUES (?, ?, ?, ?, ?, ?)",
       ).run(env.eventId, env.threadId, env.orderId, JSON.stringify(missing), eventJson, env.at);
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+    });
   }
 
   /** Pending events are returned oldest-first so dependencies can be applied in journal order. */
@@ -1998,13 +1971,35 @@ export class Store {
 
   /** Upsert one Thread's metadata; returns the serialized bytes (for /api/health counters). */
   putThread(meta: ThreadMeta): number {
+    return this.tx(() => this.writeThreadRow(meta));
+  }
+
+  private writeThreadRow(meta: ThreadMeta): number {
     const json = JSON.stringify(meta);
     // Round 88 (#319 v6 P6.2): keep the per-channel counters current in the same write. The previous
     // row decides whether this is a new Thread, a status change or just an activity bump.
-    const prior = this.db.prepare("SELECT channel, status, last_activity, content_activity FROM threads WHERE thread_id = ?").get(meta.threadId) as { channel: string | null; status: string; last_activity: number | null; content_activity: number | null } | undefined;
-    this.db
-      .prepare("INSERT INTO threads(thread_id, created_at, status, channel, last_activity, content_activity, parent_thread_id, parent_order_id, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET status=excluded.status, channel=excluded.channel, last_activity=excluded.last_activity, content_activity=excluded.content_activity, parent_thread_id=excluded.parent_thread_id, parent_order_id=excluded.parent_order_id, meta=excluded.meta")
-      .run(meta.threadId, meta.createdAt, meta.status, meta.channel ?? "default", meta.lastActivityAt ?? meta.createdAt, meta.contentActivityAt ?? meta.lastActivityAt ?? meta.createdAt, meta.parentThreadId ?? null, meta.parentOrderId ?? null, json);
+    const prior = this.db.prepare("SELECT channel, status, last_activity, content_activity, parent_thread_id, parent_order_id FROM threads WHERE thread_id = ?").get(meta.threadId) as { channel: string | null; status: string; last_activity: number | null; content_activity: number | null; parent_thread_id: string | null; parent_order_id: string | null } | undefined;
+    const columns: Record<string, string | number | null> = {
+      status: meta.status,
+      channel: meta.channel ?? "default",
+      last_activity: meta.lastActivityAt ?? meta.createdAt,
+      content_activity: meta.contentActivityAt ?? meta.lastActivityAt ?? meta.createdAt,
+      parent_thread_id: meta.parentThreadId ?? null,
+      parent_order_id: meta.parentOrderId ?? null,
+    };
+    if (!prior) {
+      this.db
+        .prepare("INSERT INTO threads(thread_id, created_at, status, channel, last_activity, content_activity, parent_thread_id, parent_order_id, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .run(meta.threadId, meta.createdAt, columns.status, columns.channel, columns.last_activity, columns.content_activity, columns.parent_thread_id, columns.parent_order_id, json);
+    } else {
+      // Round 92 (#319 v9): SET only the indexed columns whose value changed. SQLite rewrites every
+      // index that names an assigned column whether or not the value moved, and `threads` carries
+      // eleven secondary indexes: the old upsert assigned all six columns on every activity bump.
+      const changed = Object.keys(columns).filter((name) => (prior as Record<string, unknown>)[name] !== columns[name]);
+      this.db
+        .prepare(`UPDATE threads SET meta = ?${changed.map((name) => `, ${name} = ?`).join("")} WHERE thread_id = ?`)
+        .run(json, ...changed.map((name) => columns[name]!), meta.threadId);
+    }
     this.bumpChannelStats(meta, prior, +1);
     // #255: refresh the participant index alongside the row. A caller may already hold a
     // transaction (saveFollowupProjection), so this is one statement, never a nested BEGIN.
@@ -2126,8 +2121,7 @@ export class Store {
         `SELECT thread_id, meta FROM threads ${after ? "WHERE (created_at, thread_id) > (?, ?)" : ""} ORDER BY created_at, thread_id LIMIT ?`,
       ).all(...(after ? [after.createdAt, after.threadId] : []), pageSize) as { thread_id: string; meta: string }[];
       if (!rows.length) break;
-      this.db.exec("BEGIN IMMEDIATE");
-      try {
+      this.tx(() => {
         for (const row of rows) {
           const meta = threadMeta(row.meta);
           this.writeParticipants(row.thread_id, threadParticipantsFromEvents(readEvents(meta.file)));
@@ -2135,11 +2129,7 @@ export class Store {
         }
         const last = threadMeta(rows[rows.length - 1]!.meta);
         this.setKv("participantsBackfillCursor", { createdAt: last.createdAt, threadId: last.threadId });
-        this.db.exec("COMMIT");
-      } catch (error) {
-        this.db.exec("ROLLBACK");
-        throw error;
-      }
+      });
       if (rows.length < pageSize) break;
     }
     this.setKv("participantsBackfill", "done");
@@ -2220,16 +2210,11 @@ export class Store {
 
   /** Commit the derived Thread fields and matching byte cursor as one SQLite transaction. */
   saveFollowupProjection(meta: ThreadMeta, progress: FollowupProgress): void {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
+    this.tx(() => {
       this.putThread(meta);
       this.db.prepare("INSERT INTO followup_projection_progress(thread_id, offset, complete, state_json) VALUES (?, ?, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET offset=excluded.offset, complete=excluded.complete, state_json=excluded.state_json")
         .run(meta.threadId, progress.offset, progress.complete ? 1 : 0, JSON.stringify(progress.state));
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+    });
   }
 
   /** Newest first. A timestamp-only cursor still excludes the entire boundary timestamp. */
@@ -2249,8 +2234,6 @@ export class Store {
     return rows.map(({ meta }) => threadMeta(meta));
   }
 
-  private threadChildrenQuery?: StatementSync;
-  private orderChildrenQuery?: StatementSync;
 
   /**
    * Clarification/assignment sub-Threads of one Thread, newest first (v4-13, #112).
@@ -2260,7 +2243,7 @@ export class Store {
   listThreadsByParent(parentThreadId: string, limit = 200, beforeId?: string): ThreadMeta[] {
     const n = Number.isInteger(limit) && limit >= 0 ? Math.min(limit, 10_000) : 200;
     const rows = (beforeId === undefined
-      ? (this.threadChildrenQuery ??= this.db.prepare("SELECT meta, created_at, thread_id FROM threads WHERE parent_thread_id = ? ORDER BY created_at DESC, thread_id DESC LIMIT ?"))
+      ? this.db.prepare("SELECT meta, created_at, thread_id FROM threads WHERE parent_thread_id = ? ORDER BY created_at DESC, thread_id DESC LIMIT ?")
         .all(parentThreadId, n)
       : this.db.prepare("SELECT meta, created_at, thread_id FROM threads WHERE parent_thread_id = ? AND (created_at, thread_id) < (?, ?) ORDER BY created_at DESC, thread_id DESC LIMIT ?")
         .all(parentThreadId, this.threadCreatedAt(parentThreadId, beforeId), beforeId, n)) as { meta: string }[];
@@ -2276,7 +2259,7 @@ export class Store {
   /** Children of one exact parent Order, newest first; limit+1 lets callers detect truncation. */
   listThreadsByParentOrder(parentThreadId: string, parentOrderId: string, limit = 10_001): ThreadMeta[] {
     const n = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 10_001) : 10_001;
-    const query = this.orderChildrenQuery ??= this.db.prepare("SELECT meta FROM threads WHERE parent_thread_id = ? AND parent_order_id = ? ORDER BY created_at DESC LIMIT ?");
+    const query = this.db.prepare("SELECT meta FROM threads WHERE parent_thread_id = ? AND parent_order_id = ? ORDER BY created_at DESC LIMIT ?");
     const rows = query.all(parentThreadId, parentOrderId, n) as { meta: string }[];
     return rows.map((r) => threadMeta(r.meta));
   }
@@ -2426,8 +2409,7 @@ export class Store {
 
   /** Build the derived counters from the table once (old home, or after a corrupt counter row). */
   rebuildChannelStats(): void {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
+    this.tx(() => {
       this.db.exec("DELETE FROM channel_stats");
       const rows = this.db.prepare("SELECT COALESCE(channel, 'default') AS channel, status AS status, COUNT(*) AS n FROM threads GROUP BY COALESCE(channel, 'default'), status").all() as {
         channel: string; status: string; n: number;
@@ -2440,11 +2422,7 @@ export class Store {
         channels.add(row.channel);
       }
       for (const channel of channels) this.refreshChannelTimes(channel);
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+    });
   }
 
   /** Terminal outcome counts per channel, so a health view can show a failure rate (#190). */
@@ -2523,8 +2501,7 @@ export class Store {
     // "imported but empty". The file paths are computed here, the removals happen below.
     const doomed: string[] = [];
     const touchedChannels = new Set<string>();
-    this.db.exec("BEGIN");
-    try {
+    this.tx(() => {
       for (const m of metas) {
         const channel = m.channel ?? "default";
         touchedChannels.add(channel);
@@ -2560,11 +2537,7 @@ export class Store {
       }
       // Round 91 (review): one recompute per affected channel, inside the same transaction.
       for (const channel of touchedChannels) this.refreshChannelTimes(channel);
-      this.db.exec("COMMIT");
-    } catch (e) {
-      this.db.exec("ROLLBACK");
-      throw e;
-    }
+    });
     for (const file of doomed) {
       if (!existsSync(file)) continue;
       bytes += statSync(file).size;
@@ -2711,8 +2684,7 @@ export class Store {
     }
     const removed = opts.removed ?? [...existing.keys()].filter((id) => !keep.has(id));
     // A version bump with no row changes (the common status-toggle case) skips the row writes (#34).
-    this.db.exec("BEGIN");
-    try {
+    this.tx(() => {
       if (removed.length) {
         const del = this.db.prepare("DELETE FROM registry WHERE agent_id = ?");
         for (const id of removed) del.run(id);
@@ -2722,11 +2694,7 @@ export class Store {
         for (const c of changed) ins.run(c.agentId, c.json);
       }
       this.db.prepare("INSERT INTO kv(key, value) VALUES ('registryVersion', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(String(version));
-      this.db.exec("COMMIT");
-    } catch (e) {
-      this.db.exec("ROLLBACK");
-      throw e;
-    }
+    });
   }
 
   loadRegistry(): { version: number; records: AgentRecord[] } {

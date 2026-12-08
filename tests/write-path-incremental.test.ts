@@ -136,3 +136,39 @@ describe("the metadata write path is incremental (#319 v8 A2/A3)", () => {
     expect(new Set(threadParticipantsFromEvents(events))).toEqual(new Set(["asker", "a", "asker2", "b"]));
   });
 });
+
+// Round 92 (#319 v9): SQLite rewrites every index that names an assigned column, changed or not, and
+// `threads` has eleven secondary indexes. An activity bump that assigned all six indexed columns cost
+// ~290 µs; assigning only what moved, in one transaction, is ~77 µs (measured, 2,000 Threads).
+describe("a metadata write assigns only what changed, in one commit (#319 v9)", () => {
+  it("updates the activity columns of an activity bump and nothing else indexed", () => {
+    const store = fresh();
+    store.putThread(thread("t1", { parentThreadId: "p", parentOrderId: "po" }));
+    const { statements, restore } = recorded(store);
+    try {
+      store.putThread(thread("t1", { parentThreadId: "p", parentOrderId: "po", lastActivityAt: at + 1_000, contentActivityAt: at + 1_000 }));
+    } finally { restore(); }
+    const update = statements.find((sql) => /^UPDATE threads SET/.test(sql));
+    expect(update).toBe("UPDATE threads SET meta = ?, last_activity = ?, content_activity = ? WHERE thread_id = ?");
+    // Every column still matches a full rewrite of the row.
+    const db = (store as unknown as { db: { prepare(sql: string): { get(...a: unknown[]): unknown } } }).db;
+    expect(db.prepare("SELECT status, channel, last_activity, content_activity, parent_thread_id, parent_order_id FROM threads WHERE thread_id = ?").get("t1"))
+      .toEqual({ status: "working", channel: "default", last_activity: at + 1_000, content_activity: at + 1_000, parent_thread_id: "p", parent_order_id: "po" });
+  });
+
+  it("moves a changed status, channel and parent, and runs as one transaction", () => {
+    const store = fresh();
+    store.putThread(thread("t1"));
+    const db = (store as unknown as { db: { exec(sql: string): void; prepare(sql: string): { get(...a: unknown[]): unknown } } }).db;
+    const exec = db.exec.bind(db);
+    const begins: string[] = [];
+    db.exec = (sql: string) => { if (/^BEGIN/.test(sql)) begins.push(sql); exec(sql); };
+    try {
+      store.putThread(thread("t1", { status: "done", channel: "ops", parentThreadId: "p" }));
+    } finally { db.exec = exec; }
+    expect(begins).toHaveLength(1);
+    expect(db.prepare("SELECT status, channel, parent_thread_id FROM threads WHERE thread_id = ?").get("t1"))
+      .toEqual({ status: "done", channel: "ops", parent_thread_id: "p" });
+    expect(store.channelStats()).toEqual(store.channelStatsFromTable());
+  });
+});
