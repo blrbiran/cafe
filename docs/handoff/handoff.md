@@ -271,9 +271,16 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **语义变化（有意、更严格）：** 追加之后的步骤失败时，事件与其投影一起回滚，不再出现「已提交但调用失败」。以前靠「追加后抛异常」模拟崩溃的 4 个测试改为在提交之后（`consumeRecordedEvent`）模拟；`host-assignment-relay` 的 `complete` 分支现在与 `unwritten` 相同（回滚、换新 id 重试）。崩溃恢复代码不变，仍有用例覆盖。
 - **崩溃窗口：** 内存水位在崩溃中丢失，等同于原有的「文件领先于行」窗口：签名不符 → 幂等重导入 → `export_seq` 提到文件末 seq，不写重复行（`tests/journal-core.test.ts` 覆盖：重开、第二个 Store 同时写、删除后重建、回滚不导出、savepoint 回滚）。
 - **性能 A/B：** `perf-p99 --quick` 交错 4 对（外部负载 10–25，来自其他项目的测试；第 1 对两臂负载差 25 对 14，不计）：负载相近的 3 对吞吐 68.9 → 70.9 单/秒、往返 p50 77.6 → 74.5 ms，在噪声内；**无回退，端到端收益在 quick 规模下不可分辨**。测量窗口剖析：起初 `exec` 占比反而 17 → 21%（新增的 SAVEPOINT/RELEASE 每次 `exec` 都要解析 SQL），把事务控制改走语句缓存（`Store.control`）后，SQLite 控制+写合计 32.0 → 29.3%，窗口样本 613 → 577（约 -6%），单次 A/B 66.7 → 72.7 单/秒。如实：省掉的是提交次数和 CPU，不是并发下的排队主因；下一个杠杆要重新剖析（`get`/`all` 读、`writev` 写帧）。
-- **需要你判断（未做）：** 见文末/聊天：① `/api/settings` 收口的前提不成立（Web 没有 operator 凭据，且 `join-command` 也会给出 token 并签发邀请），三个方案写在 [worker 凭据 spec §7](../superpowers/specs/2026-12-08-worker-credential-design.md)；② 是否仍要退役 `pending_events`。
+- **第二批（同一 session，按用户三项拍板）：**
+  - **拍板：本机 loopback 即同一系统用户边界**（[ADR-0008](../adr/0008-loopback-is-the-same-user-boundary.md)）：Web 照旧显示 token、生成可运行的加入命令；operator 凭据管操作不管读 token；不做 worker 隔离。**拍板：`pending_events` 保留为正式因果缓冲**（[ADR-0009](../adr/0009-pending-events-is-the-causal-buffer.md)），撤销“退役”计划，`causal-reorder` 是它的门禁。
+  - **拍板：先重新剖析再定杠杆。** 全量 `perf-p99` 窗口：事务控制（主要是 COMMIT）占 20%，socket `writev` 自身 14%。WAL 探针：**每个事件写 22.3 页（≈90 KB）**——`events` 与 `threads` 各 13 个索引；单次追加独立事务 12.5 页，5 次追加同一事务共 16.6 页；一次 FTS 索引 7.9 页，20 次同一事务共 12.2 页。结论：COMMIT 的成本是它写的页数，页可以被同一事务内的多次写共享。
+  - **杠杆 a 已做：搜索索引改为批量追赶投影**（[spec](../superpowers/specs/2026-12-08-write-amplification-design.md)，独立评审 2 CRITICAL / 4 IMPORTANT 全采纳）：事件事务不再写 FTS；daemon 的 Store 按 `events.rowid` 水位分批索引（水位与索引行同一事务，崩溃不丢），提交后 100 ms 一批、每次搜索读之前先追平，结果不会陈旧；没有地址解析器的 Store（Connector CLI）从不索引。**交错 A/B 3 对、同负载、方向一致：77.8 → 83.7 单/秒（+7.6%），往返 p50 70.6 → 67.1 ms**（基线是已合并的“每事件一次提交”，所以这是追赶投影单独的收益）。
+  - **冗余索引删除：** `threads_created`、`threads_channel_created` 分别是 `threads_created_id`、`threads_channel_created_id` 同序的严格前缀，删除后每次 `putThread` 少写两个索引；查询计划核对：列表/频道/状态/时间范围查询都直接走长索引，无临时排序。
+  - **杠杆 b 只出设计：分组提交**（[spec](../superpowers/specs/2026-12-08-group-commit-design.md)，独立评审 3 CRITICAL / 3 IMPORTANT 已写入 spec §6：排空时的再入、跟踪输入与发布要拆开、出站闸门放在 `socket.send`/SSE/`send`；先做按宏任务的边界）：一个事件循环轮次内的多个事件共用一次 COMMIT，所有出站帧/HTTP/SSE 在 COMMIT 后放行，COMMIT 失败即退出由 launchd 重启（fail-stop）。
+  - **门禁（第二批后）：** 全量 325 文件 / 1,938 通过 / 2 跳过；typecheck（含 scripts）；`routing:eval` 67/67；`authority-drill` 11/11；`test:release` 19/19。
+- **需要你判断：** 见聊天（分组提交的 fail-stop 是否接受）。
 - **门禁：** 全量 324 文件 / 1,934 通过 / 2 跳过；typecheck（含 scripts）；`routing:eval` 67/67；`authority-drill` 11/11；`test:release` 19/19。
-- **下一轮入口（不需要等人）：** ① teams G3（supervisor 接管）；② 命名（spec 先定 `hostAliases/displayName` 归属）；③ Supervisor 类；④ `order.replaced` 路径也并入单事务（需先把 `finishTracking` 的发布移到提交后）。
+- **下一轮入口：** ① 分组提交（spec 已评审，实现前等你对 fail-stop 的决定）；② `events`/`threads` 索引审计（13+13 个索引，每个都要有对应查询计划才保留，可直接降每事件页数）；③ teams G3（supervisor 接管）；④ 命名（ADR-0007 已定 `displayName/aliases` 归属，剩代码收口）；⑤ Supervisor 类；⑥ `order.replaced` 也并入单事务。
 
 ### Round 92 — #319 v9（启动/读/扇出热点 + 统一出站视图 + store 十个领域 + 路由表 + daemon.ts 四个服务 + cli/supervisor 拆分 + 债务门禁，含两次独立评审）
 
