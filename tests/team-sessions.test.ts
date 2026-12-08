@@ -55,9 +55,10 @@ describe("team sessions (v4-13)", () => {
     const fresh = await c.ask({ body: "fresh channel message", channel: "shop" });
     expect(fresh.decision).toMatchObject({ targets: [orch.rec.agentId], mode: "unicast" });
     // The whole team is woken only when the sender says so.
-    // `collect: "all"`: the follow-up below is ambiguous only if all three answered this turn. With
-    // the default grace (60 ms here) a loaded machine closed the turn on the first answer, which is
-    // the Round 92–95 "routes to: <team>" load flake.
+    // `collect: "all"`: the follow-up below is ambiguous only if all three answered this turn (with
+    // the 60 ms grace a loaded machine may close on the first answer). The Round 92–96 flake itself
+    // was the product's: the last answer closes the turn in its own millisecond and was not counted
+    // as a responder (`turn-responders.test.ts`).
     const all = await c.ask({ body: "stand up", channel: "shop", broadcast: true, collect: "all" });
     expect(new Set(all.decision.targets)).toEqual(new Set([orch.rec.agentId, dev1.rec.agentId, dev2.rec.agentId]));
     await untilClosed(c, all.threadId);

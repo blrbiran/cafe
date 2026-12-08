@@ -11,7 +11,7 @@ import WebSocket from "ws";
 import { isAssignedOrigin, isRecordedOwner, matchesAcceptedReply } from "./domain/assignment-evidence.ts";
 import { projectOrderResult } from "./domain/order-result.ts";
 import type { OrderFacts } from "./order-facts.ts";
-import { applyThreadState, isContentActivity, newThreadMeta } from "./domain/thread-state.ts";
+import { applyThreadState, isContentActivity, newThreadMeta, turnResponders } from "./domain/thread-state.ts";
 import {
   finalizeReplay,
   initialOrderState,
@@ -3565,7 +3565,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     };
     if (!replacing) stageOwner();
     // Capture the preceding turn before creating the new turn resets this metadata.
-    const answeredBefore = prior ? [...new Set(prior.replies.filter((reply) => reply.at < (prior!.closedAt ?? Number.POSITIVE_INFINITY)).map((r) => r.agentId))] : [];
+    const answeredBefore = prior ? turnResponders(prior) : [];
     const priorTargets = prior ? (prior.targetStates?.length ? prior.targetStates.map((s) => s.agentId) : prior.targets) : [];
     const routeNew = () => this.route(order, { isFollowUp: !!prior, responders: answeredBefore, priorTargets }, p.broadcast ?? false);
     let acceptedReplacement: RoutingDecision | undefined;
