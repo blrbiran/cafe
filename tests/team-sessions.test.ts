@@ -579,6 +579,10 @@ describe("team sessions (v4-13)", () => {
     expect(search.find((result) => result.meta.threadId === parent.threadId)?.meta.taskStatus).toBe("working");
     const teams = await (await fetch(`http://${root.addr}/api/teams`)).json() as Array<{ channel: string; openThreads: number }>;
     expect(teams.find((t) => t.channel === "reporting")?.openThreads).toBeGreaterThanOrEqual(1);
+    // `setRoot` alone is not a durable disconnect: the Host fails over to its last working Root
+    // address (v4-10 `rootCandidates`) within one reconnect delay, and under load the child's closure
+    // then arrives over that new uplink. Pin the candidates to the dead address while offline.
+    const offline = disconnect ? vi.spyOn(origin.daemon, "rootCandidates").mockReturnValue(["127.0.0.1:1"]) : undefined;
     if (disconnect) {
       origin.daemon.setRoot("127.0.0.1:1");
       await waitFor(() => !origin.daemon.rootOnline);
@@ -588,7 +592,9 @@ describe("team sessions (v4-13)", () => {
     finish();
     await waitFor(() => root.daemon.thread(child!.threadId)?.meta.status === "done");
     if (disconnect) {
+      expect(origin.daemon.rootOnline).toBe(false);
       expect(origin.daemon.thread(child!.threadId)?.meta.status).toBe("working");
+      offline!.mockRestore();
       origin.daemon.setRoot(root.addr);
       await waitFor(() => origin.daemon.rootOnline);
     } else {
