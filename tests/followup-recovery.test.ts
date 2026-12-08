@@ -327,15 +327,17 @@ describe("restart & reconnect", () => {
     const cancelled = await first.daemon.createOrder({ kind: "order", body: "do not rerun", to: "worker" }, undefined, owner);
     await waitFor(() => first.daemon.thread(cancelled.threadId)?.meta.status === "working");
     const open = structuredClone(first.daemon.thread(cancelled.threadId)!.meta);
-    const append = first.daemon.store.appendEvent.bind(first.daemon.store);
     let recorded: ThreadEnvelope | undefined;
-    const fault = vi.spyOn(first.daemon.store, "appendEvent").mockImplementation((file, env) => {
-      const bytes = append(file, env);
-      if (env.event.type === boundary) {
-        recorded = env;
+    // Round 93 (events/journal core §3.4): the append commits with the rest of its event, so the
+    // interruption is modelled after that commit — before anything consumes the recorded event.
+    const internal = first.daemon as never as { consumeRecordedEvent: (written: { env: ThreadEnvelope }, opts: unknown) => void };
+    const consume = internal.consumeRecordedEvent.bind(first.daemon);
+    const fault = vi.spyOn(internal, "consumeRecordedEvent").mockImplementation((written, opts) => {
+      if (written.env.event.type === boundary) {
+        recorded = written.env;
         throw new Error(`interrupted after ${boundary}`);
       }
-      return bytes;
+      return consume(written, opts);
     });
     try {
       await expect(first.daemon.cancel(cancelled.threadId, cancelled.orderId, { ownerKey: owner }))

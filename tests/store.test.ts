@@ -296,6 +296,8 @@ describe("deleteThreads removes files only after the commit (#319 v7 B4)", () =>
     (store as unknown as { db: unknown }).db = new Proxy(realRun as object, {
       get(target, prop) {
         if (prop === "exec") return failing.exec;
+        // Round 93: transaction control goes through the statement cache.
+        if (prop === "prepare") return (sql: string) => sql === "COMMIT" ? { run: () => { throw new Error("forced commit failure"); } } : realRun.prepare(sql);
         const value = (target as Record<string, unknown>)[prop as string];
         return typeof value === "function" ? value.bind(target) : value;
       },

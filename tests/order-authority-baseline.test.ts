@@ -168,7 +168,10 @@ it.each([false, true])("distinguishes failed JSONL creation from failed post-app
     expect(seenCreation).toBeDefined();
     const { file, env } = seenCreation!;
     const journal = existsSync(file) ? readFileSync(file, "utf8") : "";
-    expect(journal).toBe(appended ? `${JSON.stringify(env)}\n` : "");
+    // Round 93 (events/journal core §3.4): a failure after the append rolls the append back with it,
+    // so both boundaries leave neither a journal line nor an authority row.
+    expect(journal).toBe("");
+    expect(store.findEventById(file, env.eventId)).toBeUndefined();
     expect(store.threads.get(env.threadId)).toBeUndefined();
     expect(published).not.toContain(env.eventId);
   } finally {

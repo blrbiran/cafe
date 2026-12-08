@@ -243,13 +243,15 @@ describe("canonical Order assignments", () => {
     expect(deliver).not.toHaveBeenCalled();
     expect(published).toEqual([]);
     if (mode === "complete") {
-      app.recordEvent(env);
-      expect(readFileSync(file)).toEqual(Buffer.concat([before, Buffer.from(suffix)]));
-      expect(published).toEqual([]);
+      // Round 93 (events/journal core §3.4): the append and everything after it are one transaction,
+      // so a fault after a complete append rolls the event back — nothing reached the file and
+      // nothing was published. It is the "unwritten" case now, and is retried under a fresh id.
+      expect(suffix).toBe("");
+      expect(app.store.findEventById(file, env.eventId)).toBeUndefined();
     }
     internal.dispatch(internal.tracking.get(env.orderId), worker.rec.agentId);
-    // Round 85: the SQLite transaction is the commit point, so the three arms collapse. `complete`
-    // committed before the throw and must not be redispatched; a torn or unterminated file is a
+    // Round 85: the SQLite transaction is the commit point, so the arms collapse. Round 93: `complete`
+    // throws inside the event's one transaction, so it rolled back and is retried like `unwritten`; a torn or unterminated file is a
     // fault injected *around* the store (the event never committed) and is simply retried. Either
     // way exactly one assignment survives, and the dispatcher never sends one it cannot prove.
     {
@@ -261,7 +263,7 @@ describe("canonical Order assignments", () => {
       // import accepts a final line without its terminator — so both are found and keep the original
       // id. "unwritten" and "torn" leave nothing the import can read as an envelope, so those arms
       // are retried under a fresh id.
-      if (mode === "unwritten" || mode === "torn") expect(assignments[0]!.eventId).not.toBe(env.eventId);
+      if (mode === "unwritten" || mode === "torn" || mode === "complete") expect(assignments[0]!.eventId).not.toBe(env.eventId);
       else expect(assignments[0]!.eventId).toBe(env.eventId);
     }
   });
