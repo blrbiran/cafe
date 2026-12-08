@@ -107,7 +107,7 @@ describe("query plans stay index-bounded as a Thread grows (#319 v6 P0)", () => 
     // turns every append into a scan of the Thread or of `order_assignments`.
     const store = seeded(50);
     expect(plan(store, "SELECT seq FROM events WHERE thread_id = ? ORDER BY seq DESC LIMIT 1", "t")).toContain("sqlite_autoindex_events_2");
-    expect(plan(store, "SELECT order_id, thread_id, body_hash, ambiguous FROM order_assignments WHERE assignment_id = ?", "as1")).toContain("sqlite_autoindex_order_assignments");
+    expect(plan(store, "SELECT order_id, thread_id, body_hash, ambiguous FROM order_assignments WHERE assignment_id = ?", "as1")).toContain("USING PRIMARY KEY (assignment_id=?)"); // Round 96: WITHOUT ROWID
   });
 });
 

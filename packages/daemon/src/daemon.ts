@@ -635,6 +635,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.log = opts.log ?? ((m) => console.error(`[cafe ${this.host}] ${m}`));
       // Round 95: the Store's own diagnostics (mirror failures, the one-time journal import).
       this.store.logMessage = (m) => this.log(m);
+      // Round 96 (#319 v12 A4/A5): one-time schema work under the writer lease. A Root keeps no
+      // registry cache; one left by a version that wrote it (or by a time as a child) goes once.
+      this.store.rebuildWithoutRowid();
+      if (this.isRoot) this.store.dropRegistryCache();
       this.store.startJournal();
       this.mirrors = new Mirrors({
         store: this.store,

@@ -57,6 +57,14 @@ const RECIPIENT_ASSIGNMENTS_MAX = 5000;
 /** Wait conservatively past owner time so clock skew cannot erase a live acceptance receipt. */
 const RECIPIENT_ASSIGNMENT_CLOCK_SKEW_MS = 5 * 60_000;
 
+/** Round 96 (#319 v12 A4): small key-addressed tables stored as one B-tree (see `rebuildWithoutRowid`). */
+// Not `kv`, `registry`, `owner_delivery_data`: their values can be whole JSON documents, and a WITHOUT
+// ROWID leaf keeps only ~1 KiB of a row locally (a rowid leaf ~4 KiB), so they would overflow.
+const WITHOUT_ROWID_TABLES = [
+  "events_totals", "origin_seq_max", "thread_participants", "event_assignments", "order_assignments",
+  "channel_stats", "search_indexed", "replication_cursor", "agent_sessions", "search_backfilled_threads",
+] as const;
+
 /**
  * The daemon's one authority (Round 95, #319 v11): every event, Thread row and piece of daemon state
  * lives in `cafe.db`. The per-Thread JSONL files under `sessions/` are a one-way mirror of `events`
@@ -109,8 +117,17 @@ export class Store {
   onGroupFailed?: (error: Error) => void;
   private importConflicts = 0;
   private importedFiles = 0;
-  /** Optional diagnostic sink; the daemon passes its logger. */
-  logMessage?: (message: string) => void;
+  private sink?: (message: string) => void;
+  /** Messages from the constructor (schema rebuilds), held until a sink is set. */
+  private readonly earlyLog: string[] = [];
+  /** Optional diagnostic sink; the daemon passes its logger. Setting it writes the held messages. */
+  get logMessage(): ((message: string) => void) | undefined {
+    return this.sink ?? ((message) => { if (this.earlyLog.length < 100) this.earlyLog.push(message); });
+  }
+  set logMessage(sink: ((message: string) => void) | undefined) {
+    this.sink = sink;
+    if (sink) for (const message of this.earlyLog.splice(0)) sink(message);
+  }
   readonly home: string;
 
   constructor(home: string) {
@@ -260,7 +277,7 @@ export class Store {
         thread_id TEXT NOT NULL,
         agent_id TEXT NOT NULL,
         PRIMARY KEY (thread_id, agent_id)
-      );
+      ) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS thread_participants_agent ON thread_participants(agent_id, thread_id);
       CREATE INDEX IF NOT EXISTS threads_status_created_id ON threads(status, created_at, thread_id);
       -- Round 88 (#319 v6 P6.2): derived per-channel counters, maintained by putThread/deleteThreads.
@@ -274,7 +291,7 @@ export class Store {
         failed INTEGER NOT NULL DEFAULT 0,
         cancelled INTEGER NOT NULL DEFAULT 0,
         open INTEGER NOT NULL DEFAULT 0
-      );
+      ) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS registry (
         agent_id TEXT PRIMARY KEY,
         record TEXT NOT NULL
@@ -300,7 +317,7 @@ export class Store {
         session_id TEXT NOT NULL,
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (kind, cwd, thread_id)
-      );
+      ) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS artifacts (
         id TEXT PRIMARY KEY,
         thread_id TEXT,
@@ -316,8 +333,8 @@ export class Store {
       -- case-insensitive substring match (cafe search is substring, not word, matching); a query
       -- shorter than 3 characters falls back to the JSONL scan.
       CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(event_id UNINDEXED, thread_id UNINDEXED, order_id UNINDEXED, who UNINDEXED, at UNINDEXED, text, tokenize='trigram');
-      CREATE TABLE IF NOT EXISTS search_indexed (event_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS search_backfilled_threads (thread_id TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS search_indexed (event_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS search_backfilled_threads (thread_id TEXT PRIMARY KEY) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS pending_events (
         event_id TEXT PRIMARY KEY,
         thread_id TEXT NOT NULL,
@@ -432,7 +449,7 @@ export class Store {
         order_id TEXT NOT NULL,
         body_hash TEXT NOT NULL,
         PRIMARY KEY(event_id, assignment_id)
-      );
+      ) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS event_assignments_lookup ON event_assignments(thread_id, assignment_id);
       /* Round 86 (#319 Phase 2): replication position. origin_host is the Host that emitted the
          event (never the one relaying it), and origin_seq is that Host's own counter for the
@@ -446,7 +463,7 @@ export class Store {
         seq INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (thread_id, origin_host)
-      );
+      ) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS journal_export (
         thread_id TEXT PRIMARY KEY,
         file TEXT NOT NULL,
@@ -462,7 +479,7 @@ export class Store {
         body_hash TEXT NOT NULL,
         event_id TEXT NOT NULL,
         ambiguous INTEGER NOT NULL DEFAULT 0
-      );
+      ) WITHOUT ROWID;
     `);
     // Round 90 (#319 v7 A2/A3): two derived tables, kept exact by triggers rather than by every
     // write path remembering to update them. `SUM(LENGTH(json))` over a large home was 40 ms and the
@@ -483,13 +500,13 @@ export class Store {
         n INTEGER NOT NULL,
         chars INTEGER NOT NULL,
         creations INTEGER NOT NULL
-      );
+      ) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS origin_seq_max (
         thread_id TEXT NOT NULL,
         origin_host TEXT NOT NULL,
         max_seq INTEGER NOT NULL,
         PRIMARY KEY (thread_id, origin_host)
-      );
+      ) WITHOUT ROWID;
       CREATE TRIGGER IF NOT EXISTS events_totals_ai AFTER INSERT ON events BEGIN
         INSERT INTO events_totals(thread_id,n,chars,creations)
           VALUES (new.thread_id,1,LENGTH(new.json),CASE WHEN new.type IN ('order.created','order.replaced') THEN 1 ELSE 0 END)
@@ -796,6 +813,41 @@ export class Store {
     } catch (error) {
       this.afterCommitFailures++;
       this.logMessage?.(`after-commit action failed: ${(error as Error).message}`);
+    }
+  }
+
+  /**
+   * Round 96 (#319 v12 A4): a TEXT or composite primary key on an ordinary table is two B-trees —
+   * the rowid table and the key's automatic index — so every write to it writes both. These tables
+   * have small rows, are read by their key, and nothing uses their rowid, so they are WITHOUT ROWID
+   * (one B-tree). A home created before that rebuilds each one once, in its own transaction, from
+   * its own stored definition: copy, drop, rename, recreate its indexes. `legacy_alter_table` keeps
+   * the rename from rewriting the `events_totals_*` trigger bodies, which name these tables. A row
+   * whose key is NULL (legal in a rowid table, impossible here) is dropped and counted in the log.
+   * Only the daemon calls this, under its writer lease (review I5): a rebuild of a large table holds
+   * the write lock, and a Connector CLI's Store must never make the daemon wait on it.
+   */
+  rebuildWithoutRowid(): void {
+    for (const table of WITHOUT_ROWID_TABLES) {
+      const row = this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(table) as { sql: string } | undefined;
+      if (!row || /WITHOUT\s+ROWID\s*$/i.test(row.sql)) continue;
+      const keys = (this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string; pk: number }>).filter((c) => c.pk > 0).map((c) => c.name);
+      const indexes = (this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL").all(table) as Array<{ sql: string }>).map((i) => i.sql);
+      const started = Date.now();
+      this.db.exec("PRAGMA legacy_alter_table = ON");
+      try {
+        this.transaction(() => {
+          this.db.exec(`${row.sql.replace(new RegExp(`^CREATE TABLE\\s+"?${table}"?`, "i"), `CREATE TABLE ${table}__rebuild`)} WITHOUT ROWID`);
+          const copied = Number(this.db.prepare(`INSERT INTO ${table}__rebuild SELECT * FROM ${table} WHERE ${keys.map((k) => `${k} IS NOT NULL`).join(" AND ")}`).run().changes);
+          const total = (this.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
+          this.db.exec(`DROP TABLE ${table}`);
+          this.db.exec(`ALTER TABLE ${table}__rebuild RENAME TO ${table}`);
+          for (const sql of indexes) this.db.exec(sql);
+          this.logMessage?.(`store: ${table} rebuilt WITHOUT ROWID (${copied} rows${total > copied ? `, ${total - copied} with a NULL key dropped` : ""}, ${Date.now() - started} ms)`);
+        });
+      } finally {
+        this.db.exec("PRAGMA legacy_alter_table = OFF");
+      }
     }
   }
 
@@ -1717,6 +1769,15 @@ export class Store {
     return bytes;
   }
 
+
+  /** Round 96 (#319 v12 A5): forget the registry cache (a Root's start; no-op when it is empty). */
+  dropRegistryCache(): void {
+    if (!this.db.prepare("SELECT 1 FROM registry LIMIT 1").get() && this.getKv("registryVersion") === undefined) return;
+    this.transaction(() => {
+      this.db.exec("DELETE FROM registry");
+      this.db.prepare("DELETE FROM kv WHERE key = 'registryVersion'").run();
+    });
+  }
 
   /** Round 96 (#319 v12 A5): a child Host's registry snapshot, one transaction (`store/agents.ts`). */
   saveRegistry(version: number, records: AgentRecord[]): void {
