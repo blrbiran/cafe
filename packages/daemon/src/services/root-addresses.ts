@@ -1,0 +1,95 @@
+/** What the Root address book reads from the Daemon, each evaluated when used (#319 v9 rule 6). */
+export interface RootAddressesDeps {
+  kv: { get<T>(key: string): T | undefined; set(key: string, value: unknown): void };
+}
+
+export const DISCOVERY_MIN_MS = 30_000;
+export const DISCOVERY_MAX_MS = 5 * 60_000;
+export const DISCOVERY_MAX_TRIES = 6;
+const MAX_LEARNED = 8;
+
+/**
+ * Round 92 (#319 v9 S6a, spec §4.4): where a child Host looks for its Root. Owns the addresses the
+ * Root reported (`root/moved`, v4-10; kv `rootAddresses`, newest first, at most 8), the last address
+ * that worked (kv `lastRoot`), the reconnect rotation (#104) and the mDNS rediscovery backoff.
+ * Dialling stays in the Daemon: it touches TLS, registration, replication and digest take-over.
+ */
+export class RootAddresses {
+  private readonly deps: RootAddressesDeps;
+  private learned: string[] = [];
+  /** The address the last successful uplink was dialled at. */
+  last?: string;
+  /** Reconnect rotation over the candidates; advanced on every dropped or failed dial. */
+  private dialIndex = 0;
+  private discoveryDelayMs = DISCOVERY_MIN_MS;
+  private discoveryTries = 0;
+  private lastDiscoveryAt = 0;
+
+  constructor(deps: RootAddressesDeps) {
+    this.deps = deps;
+  }
+
+  /** Where the Root was reachable last time, and where it said it could be reached. */
+  load(): void {
+    this.learned = this.deps.kv.get<string[]>("rootAddresses") ?? [];
+    this.last = this.deps.kv.get<string>("lastRoot") ?? undefined;
+  }
+
+  /** The configured address, the last one that worked, then learned ones; deduplicated, in that order. */
+  candidates(configured: string | undefined): string[] {
+    const list = [configured, this.last, ...this.learned].filter((x): x is string => !!x);
+    return [...new Set(list)];
+  }
+
+  /** The candidate the rotation points at; `fallback` when the list is empty. */
+  pick(list: readonly string[], fallback: string): string {
+    return list[this.dialIndex % list.length] ?? fallback;
+  }
+
+  /** Merge reported addresses: only `host:port`, deduplicated, newest first, bounded; kv only on change. */
+  remember(addresses: string[]): void {
+    const clean = addresses.filter((a) => typeof a === "string" && /^[^\s:]+:\d+$|^\[[^\]]+\]:\d+$/.test(a));
+    if (!clean.length) return;
+    const merged = [...new Set([...clean, ...this.learned])].slice(0, MAX_LEARNED);
+    if (merged.join() === this.learned.join()) return;
+    this.learned = merged;
+    this.deps.kv.set("rootAddresses", merged);
+  }
+
+  /**
+   * The uplink at `target` completed its handshake: rotation and discovery backoff start over, and
+   * the address is remembered as a candidate (never written over the person's `root:` setting).
+   */
+  connected(target: string): void {
+    this.dialIndex = 0;
+    this.discoveryDelayMs = DISCOVERY_MIN_MS;
+    this.discoveryTries = 0;
+    this.last = target;
+    this.deps.kv.set("lastRoot", target);
+  }
+
+  /** A dial failed or a working link dropped: rotate. True when it is time to try rediscovery. */
+  failed(candidateCount: number): boolean {
+    this.dialIndex += 1;
+    return this.dialIndex % Math.max(2, candidateCount * 2) === 0;
+  }
+
+  /** A person pointed this Host at a Root: start the rotation from the configured address. */
+  resetRotation(): void {
+    this.dialIndex = 0;
+  }
+
+  /**
+   * The rediscovery budget (v4-10): 30 s → 1 m → 2 m → 4 m → 5 m, then stop — a permanently orphaned
+   * child must not multicast forever. The caller checks stopped/online/config first; this checks the
+   * tries cap, then the rate, and only then spends a try.
+   */
+  mayDiscover(now: number): boolean {
+    if (this.discoveryTries >= DISCOVERY_MAX_TRIES) return false;
+    if (now - this.lastDiscoveryAt < this.discoveryDelayMs) return false;
+    this.lastDiscoveryAt = now;
+    this.discoveryTries += 1;
+    this.discoveryDelayMs = Math.min(DISCOVERY_MAX_MS, this.discoveryDelayMs * 2);
+    return true;
+  }
+}

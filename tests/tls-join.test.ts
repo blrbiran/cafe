@@ -136,7 +136,7 @@ describe("Daemon addresses carry TLS on an enrolled network (#80)", () => {
     expect(link.hostIdentity?.hostId).toBe(e2.hostId);
 
     link.close();
-    (c1.daemon as any).peerUrls.set("achild2", c1.daemon.url());
+    c1.daemon.linkTable.learnUrls([{ host: "achild2", url: c1.daemon.url() }], c1.daemon.host);
     await expect((c1.daemon as any).link("achild2")).rejects.toThrow();
   }, 50_000);
 
@@ -157,9 +157,8 @@ describe("Daemon addresses carry TLS on an enrolled network (#80)", () => {
     cleanup.push(c2.stop);
     await waitFor(() => c1.daemon.rootOnline && c2.daemon.rootOnline, 15_000);
 
-    (c1.daemon as any).peerUrls.set("uchild2", `ws://${c2.addr}`);
-    (c1.daemon as any).links.get("uchild2")?.ws.close();
-    (c1.daemon as any).links.delete("uchild2");
+    c1.daemon.linkTable.learnUrls([{ host: "uchild2", url: `ws://${c2.addr}` }], c1.daemon.host);
+    c1.daemon.linkTable.dropHost("uchild2");
     const link = await (c1.daemon as any).link("uchild2");
     expect(link.hostIdentity?.hostId).toBe(e2.hostId);
   }, 50_000);

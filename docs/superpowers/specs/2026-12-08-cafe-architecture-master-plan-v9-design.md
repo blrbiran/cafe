@@ -1,6 +1,6 @@
 # Cafe 架构演进总纲 v9（Round 92）
 
-日期：2026-12-08。状态：§2 已实现；§4 经独立评审（§9）修订，S1/S2/S3 已实现；S4 按实测重新划分（§4.2），S4a 实为无状态 → 纯函数；S5 按状态逐片拆（S5a roster CAS 服务、S5b 纯解析模块已实现）；S6 留下一轮；E1、E2 已实现（E2 经第二次独立评审，§9.1）。
+日期：2026-12-08。状态：§2 已实现；§4 经独立评审（§9）修订，S1/S2/S3 已实现；S4 按实测重新划分（§4.2），S4a 实为无状态 → 纯函数；S5 按状态逐片拆（S5a roster CAS 服务、S5b 纯解析模块已实现）；S6 按 §4.4 拆出 S6a/S6b 两个服务（已实现，独立评审见 §4.4 末），其余连接表留 Daemon；E1、E2 已实现（E2 经第二次独立评审，§9.1）。
 前篇：[v8 总纲](2026-12-08-cafe-architecture-master-plan-v8-design.md)（§9 评审）、[Round 91 账本](../plans/2026-12-08-round-91-execution.md)。
 
 ## 0. 用户拍板（2026-12-08，第三轮）
@@ -98,6 +98,29 @@
 - **registry 发布**（`broadcastDelta`、`deltaFor`、`publishableTo`、`unregister`）——被 Connections/Teams/Root side 调用，最适合先拆；
 - **主机网络操作**（`testHost`、`reconnectHost`、`setHostAddress`、`forgetHost`、`onHostForgotten`、`peerUrlFor`、`pinnedAddress`、`verifiedAddress`）——与 S6 peers 一起做；
 - **命名**（`renameHost/Agent`、别名增删、冲突检查、`cleanName`）——在 `hostAliases/displayName` 归属定下来之后做（它们目前是 Daemon 全局状态）。S4–S6 在下一轮按同一规则推进。
+
+### 4.4 S6 peers：依赖清单与切片（Round 92 第五批，已独立评审，见本节末）
+
+**实测**（`grep -c "this.<field>"`，daemon.ts @7,806 行）：`uplink` 40、`children` 38、`daemonRecords` 34、`peerUrls` 14、`links` 11、`backfill` 10、`rootHost` 10、`uplinkSocket` 9、`refusedPlaintext` 9、`rootFeatures` 7、`threadLinks` 6、`rootAddressesLearned` 5、`rootDialIndex` 5、`reconnectDelay` 5、`lastRootAddr` 4、`forgotten` 4、`linking` 3、`linkSweep` 3、`tlsEndpoints` 3、`reportedUrls` 3。
+
+**结论**：S6 不是一个服务。`uplink`/`children`/`daemonRecords` 被几乎每个段落读（Orders、Teams、Registry、Health、Replication），按规则 2 不搬——它们是组合根的连接表，留在 Daemon，读者通过闭包拿。能按「状态归属」干净切出的是两块：
+
+- **S6a `services/root-addresses.ts`（`daemon.rootAddresses`）**——子 Host 找 Root 的地址簿：拥有 `rootAddressesLearned`（kv `rootAddresses`，≤8，新的在前）、`lastRootAddr`（kv `lastRoot`）、`rootDialIndex`（#104 轮转）与 mDNS 重新发现的退避（`discoveryDelayMs`/`discoveryTries`/`lastRootDiscoveryAt`）。方法：`load()`、`candidates(configured)`、`pick(list)`、`remember(addrs)`、`connected(target): boolean`（是否换了地址，用于日志）、`failed(n): boolean`（是否该重新发现）、`resetRotation()`、`mayDiscover(now): boolean`。依赖：kv 两个函数。**`Daemon.rootCandidates()` 保留为公开委托**——测试（root-failover、team-sessions）对它打桩，`nextRootTarget` 必须经由它取列表。拨号本身（`connectRoot`/`dialRoot`/握手）留 Daemon：它碰 TLS、注册、复制、摘要接管。
+- **S6b `services/link-table.ts`（`daemon.linkTable`）**——直连（ADR-0004）的状态：`links`（host → {peer, ws, lastUsed}）、`linking`（在途拨号去重）、`threadLinks`（Thread → 参与的 peer 集合）、`peerUrls`（kv `peerUrls`）与空闲清扫计时器。方法：`get/set/delete` 链接、`pending/track` 在途、`touch(peer)`、`join(threadId, peer)`、`drop(peer)`、`peersOf(threadId)`、`sweep(now, idleMs)`、`urlOf/hasUrl/forgetUrl/learnUrls(list): boolean`、`closeAll()`。依赖：kv、`idleMs()`、`log`。**建链（`link()` 里的 WebSocket、TLS 身份校验、`bindLink` 处理器）留 Daemon**：它要 12 个以上 Daemon 成员（`resolveDaemonUrl`、`linkOptions`、`verifyHostHello`、`trustBinding`、`bindHostCertificate`……），超出规则 2 的上限；`learnPeers` 里的 `rootDaemonsOnline` 部分也留 Daemon（它属于 owner 在线视图，不属于直连）。
+
+**不变式（两片都要用例钉住）**：①`rootCandidates` 去重且顺序为 配置 → 上次可用 → 学到的；`remember` 过滤非 `host:port`、去重、截到 8、无变化不写 kv。②`failed` 每 `max(2, 2n)` 次触发一次重新发现，`connected` 清零轮转并重置退避。③`drop(peer)` 从每个 Thread 集合里删掉该 peer，空集合删键；`sweep` 只关 `lastUsed` 超过 `idleMs` 的链接。④`learnUrls` 只在有变化时写 kv；`forgetUrl` 写 kv。⑤行为逐字不变：这是搬移，不改协议、不改时序。
+
+**顺序**：S6a → S6b，每片一笔 commit，全量绿再下一片。S6 的其余部分（`children`/`uplink`/`daemonRecords`、Root 侧握手、`refusedPlaintext`）不在本轮。
+
+**§4.4 独立评审（2026-12-08，Round 92 第五批）：0 CRITICAL / 6 IMPORTANT / 4 MINOR，全部采纳。**
+- I1 链接删除必须是「比较后删除」：`deleteIf(host, peer)`；`touch(peer)` 同样带 `peer ===` 守卫。用例：旧 socket 关闭不得删掉替换它的新链接。
+- I2 `onHostForgotten`：`dropHost(host)`（删并关闭链接，无条件）、`forgetUrl(host): string | undefined`（删到了才写 kv）、`urls()`（供 `releasablePins`）。
+- I3 补读者：`firstOpen()`（`replicationPeer`）；其余读者走 `get/hasUrl/urlOf/peersOf`。
+- I4 动到的测试逐一改到服务上，在 commit 里点名；`rememberRootAddresses` → `daemon.rootAddresses.remember`，`peerUrlFor` 留在 Daemon（被 5 个测试文件当作公开诊断接口，且已有文档说明用途）。
+- I5 发现门控顺序：Daemon 先查 `stopped`/`rootOnline`/`config.discovery`/`CAFE_DISCOVERY`，再调 `mayDiscover(now)`；后者依次查次数上限、速率，最后才改计数。
+- I6 打桩点：`failed(n)` 的 `n` 由 Daemon 传 `this.rootCandidates().length`；`pick(list, fallback)` 保留空列表回落到 `config.root`。
+- M1 日志与 kv 顺序：Daemon 先比较 `last !== target` 并打日志，再调 `connected(target)` 写 kv，顺序不变。M2（握手成功段在 `await` 之后没有再查 `stopped`）是旧问题，记录不在搬移中改。M3 `peerUrls` 载入与清扫计时器只在非 Root 分支；`clearBackgroundTimers` 停计时器；`closeAll()` 留在 `stop()` 的 `finally` 里、`store.close()` 之前。M4 `track(host, promise)` 存并返回带 `.finally` 的同一个 promise。
+- 追加不变式：Root 不载入 `peerUrls`、不起清扫；`stop()` 后无链接 socket；`setRoot` 重置轮转；停用/已停/在线时不增加 `discoveryTries`；空候选回落 `config.root`。
 
 ### 4.3 风险与处置
 

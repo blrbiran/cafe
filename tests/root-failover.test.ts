@@ -36,7 +36,7 @@ describe("Root address failover (#104)", () => {
     cleanup.push(child.stop);
     expect(child.daemon.rootOnline).toBe(false);
 
-    child.daemon.rememberRootAddresses([root.addr]);
+    child.daemon.rootAddresses.remember([root.addr]);
     await waitFor(() => child.daemon.rootOnline, 8000);
     // No person ran `cafe root set`. The working address is remembered as a candidate (`lastRoot`),
     // while the person's configured `root:` is left alone.
@@ -58,7 +58,7 @@ describe("Root address failover (#104)", () => {
     cleanup.push(child.stop);
     await waitFor(() => child.daemon.rootOnline, 8000);
 
-    child.daemon.rememberRootAddresses([root2.addr]);
+    child.daemon.rootAddresses.remember([root2.addr]);
     await root1.stop();
     await waitFor(() => logs.some((l) => l.includes("answers as root 'root2'")), 8000);
     expect(child.daemon.rootOnline).toBe(false);
@@ -72,9 +72,9 @@ describe("Root address failover (#104)", () => {
   it("merges, dedupes and bounds the candidate list", async () => {
     const child = await startDaemon("pc1", { config: { root: "127.0.0.1:1" }, timing: FAST });
     cleanup.push(child.stop);
-    child.daemon.rememberRootAddresses(["10.0.0.1:4777", "10.0.0.1:4777", "10.0.0.2:4777"]);
+    child.daemon.rootAddresses.remember(["10.0.0.1:4777", "10.0.0.1:4777", "10.0.0.2:4777"]);
     expect(child.daemon.rootCandidates().filter((c) => c === "10.0.0.1:4777")).toHaveLength(1);
-    child.daemon.rememberRootAddresses(Array.from({ length: 12 }, (_, i) => `10.1.0.${i}:4777`));
+    child.daemon.rootAddresses.remember(Array.from({ length: 12 }, (_, i) => `10.1.0.${i}:4777`));
     const candidates = child.daemon.rootCandidates();
     expect(new Set(candidates).size).toBe(candidates.length);
     expect(candidates.length).toBeLessThanOrEqual(10);

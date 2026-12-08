@@ -40,6 +40,10 @@
 | 纯 | `orders/relay-proof.ts`（`verifyRelayProof`、`assignmentHash`） | `03f09f3` |
 | 修 | 换 Root 后旧 uplink 仍派发帧；确定性回归用例（`4ff0acb` 的说明误称是 flake 根因） | `4ff0acb` `1722622` |
 | 修 | team-sessions 偶发失败真根因：测试断线被 v4-10 Root 地址回落恢复；断线期间钉住 `rootCandidates`。修前 3/12、5/12，修后 24/24 | `4bd0cec` |
+| S6 spec | v9 §4.4 依赖清单与切片 → 独立评审（0 C / 6 I / 4 M，全部采纳） | `42a7db0` |
+| S6a | `services/root-addresses.ts`（`daemon.rootAddresses`） | `68ad3db` |
+| S6b | `services/link-table.ts`（`daemon.linkTable`）；5 个测试文件改到服务 API | `a88b2fd` |
+| 全量（第五批后） | 319 文件 / 1,918 通过 / 2 跳过；typecheck（含 scripts）；routing:eval 67/67；Web build；authority-drill 11/11；`test:release` 19/19 | — |
 | 全量（第四批后） | 317 文件 / 1,909 通过 / 2 跳过；typecheck（含 scripts）；routing:eval 67/67；Web build；authority-drill 11/11；`test:release` 19/19 | — |
 | 全量（第三批后） | 313 文件 / 1,898 通过 / 2 跳过；typecheck（含 scripts）；routing:eval 67/67；Web check+build；authority-drill 11/11；`test:release` 19/19 | — |
 | 全量（第二批后） | 312 文件 / 1,892 通过 / 2 跳过，零失败、零 unhandled；typecheck 干净；routing:eval 67/67；Web check；authority-drill 11/11；`test:release` 19/19 | — |
@@ -49,7 +53,7 @@
 | 文件 | 本轮前 | 本轮后 |
 | --- | ---: | ---: |
 | `store.ts` | 2,857 | 1,693（另有 10 个领域文件） |
-| `daemon.ts` | 8,568 | 7,806（另有 5 个服务共 837 行、`teams/resolution.ts` 142 行） |
+| `daemon.ts` | 8,568 | 7,728（另有 7 个服务、`teams/resolution.ts` 142 行） |
 | `supervisor.ts` | 2,099 | 1,781（另有 3 个纯模块） |
 | `cli/main.ts` | 3,173 | 124（另有 `context.ts` 与 13 个组文件） |
 | `server.ts` | 1,458 | ≈1,560（路由表语法略长；`api()` 本身 20 行） |

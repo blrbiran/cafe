@@ -292,18 +292,25 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
   - **Teams 下一片：roster 记录持久化**。`services/roster-book.ts`（`daemon.rosterBook`）拥有记录 Map、`teams.json` 与「启动时读到过存档」标记；写只走 `put`（supersede 规则；durable 时先落盘再改内存）、`replace`（CAS 整组提交）、`delete`+`save`。Root 侧 CAS 判定抽成纯函数 `planRosterAck`（`teams/roster-store.ts`，6 个单测：重放 ack、旧 base、目标被占、改名墓碑、游标盖章、越权墓碑），Daemon 只做对端认证、落盘、通知。
   - **S6 的无状态部分**：`net/addresses.ts` 加 `pinnedDialAddress/verifiedDialAddress/endpointKeys/releasablePins`（#75/#92/v4-8 有单测）；`testHost`/`reconnectHost` 里复制粘贴的四段地址表达式合成 `dialAddress()`。`verifyRelay` 不读任何实例状态 → `orders/relay-proof.ts`（含 `assignmentHash`；它会 hash、抛 `RpcError`，按架构门禁不能进 `domain/`）。
   - **文档注释卫生**：拆分留下 17 处孤立的单行 JSDoc 和 16 处脱离声明的多行块（TS 只认紧挨声明的最后一条；其中包括 `Daemon` 类本身的说明、`startServer`、`prune` 的说明）。单行的删除，多行的挂回原声明（2 处对象已不存在，删除）；`tests/doc-comment-hygiene.test.ts` 门禁：注释块结束后紧跟另一个 `/**` 即失败，文件头后要空一行。删无引用的 `HostAgent` 类型。`daemon.ts` 7,976 → 7,806。
+- **第五批（同一 session，用户第四次要求「多做不需判断的」）：S6 peers 的有状态部分。**
+  - 先写依赖清单与切片（v9 §4.4），独立评审 0 CRITICAL / 6 IMPORTANT / 4 MINOR，全部采纳后实现。结论：`uplink`/`children`/`daemonRecords` 几乎被每段读，**不搬**，留作组合根的连接表；能按状态归属切出的是两块。
+  - **S6a `services/root-addresses.ts`（`daemon.rootAddresses`）**：子 Host 找 Root 的地址簿——学到的地址（kv `rootAddresses`）、上次可用地址（kv `lastRoot`）、#104 轮转、mDNS 重新发现的退避。拨号留 Daemon。`Daemon.rootCandidates()` 仍是唯一列表来源（测试打桩靠它）；`rememberRootAddresses` 去掉，调用改 `daemon.rootAddresses.remember`。
+  - **S6b `services/link-table.ts`（`daemon.linkTable`）**：直连（ADR-0004）的状态——打开的链接、在途拨号（每 Host 一个）、每个 Thread 的参与链接、其它 Host 的地址（kv `peerUrls`）、空闲清扫。建链（WebSocket、TLS 身份、处理器）留 Daemon。删除是「比较后删除」，旧 socket 关闭不会删掉替换它的新链接（有用例）。5 个测试文件从私有字段改到服务 API。
+  - `daemon.ts` 7,806 → 7,728。
+  - **记录未改（评审 M2）**：Root 握手成功段在 `await` 之后不再查 `stopped`；`stop()` 恰在握手中途时，Store 写入抛错被已有 `catch` 吸收，后果是一行多余日志和一次轮转，无错误状态。属潜在隐患，未构造出失败用例，没改。
+- **全量（第五批后）：** 319 文件 / 1,918 通过 / 2 跳过，零失败；typecheck（含 scripts）干净；routing:eval、authority-drill、Web build、`test:release` 见执行账本。
 - **全量（第四批后）：** 317 文件 / 1,909 通过 / 2 跳过，零失败；typecheck（含 scripts）干净；routing:eval 67/67；Web build；authority-drill 11/11；`test:release` 19/19。
 - **全量（第三批后）：** 313 文件 / 1,898 通过 / 2 跳过，零失败、零 unhandled；typecheck（含 scripts）干净；routing:eval 67/67；Web check+build；authority-drill 11/11；`test:release` 19/19；源码运行的 `cafe daemon start`（空 CAFE_HOME）正常。
 - **已修（第四批）：** `team-sessions`「disconnect before closure: true」偶发失败——不是超时，是测试的断线会被 Root 地址回落悄悄恢复（见上）。复现法留作范例：`yes >/dev/null` ×6 占满 CPU，同时 12 路并行跑该文件，日志写 scratchpad；插桩 `recordEvent` 记录 `opts.from` 是否为当前 uplink。教训：第一个看起来对的根因（旧 uplink 派发）即使有确定性测试，也不等于就是这个失败的根因——修后必须在同样的负载下复测。
 - **陷阱（新）：** ①语句缓存挂在 `DatabaseSync` 实例的 `prepare` 上，测试的语句录制器替换实例方法仍能看到每次调用；不要改成代理/包装层，否则「稳态 0 次扫描」类门禁会假通过。②调度器在处理器没写响应时回落 404（`/api/baristas` 接受任意方法）。③`startupRepairs` kv：在这个 home 上运行过 Round 92 之前的构建后，要删掉该键让修复重跑。④本环境的 `rm` 是交互式的，脚本里会卡住；用 `mv` 到 scratchpad。⑤改 CLI 命令或注册顺序会让 `tests/fixtures/cli-command-tree.txt` 变化：确认是有意的再用 `npx vitest run tests/cli-command-tree.test.ts -u` 更新。⑥领域对象在 `Store.initialize()` 建表之前构造——DDL（建索引）放在建表处，不要放领域构造函数里。⑦`noUnusedLocals` 已开：拆文件后用 `tsc --noUnusedLocals` 的报错剔除多余 import；脚本也在 typecheck 里，改 Store API 会让它们报错（这是有意的）。⑧本环境的 `cp` 也是交互式别名，脚本里用 `/bin/cp -f`。
 - **必须等人 / 下一轮入口（按顺序）：**
   1. **拍板 b：限定范围 worker token。** 分析：`CAFE_TOKEN` 是 worker 自己连 daemon 的凭据（pi-extension、cafe CLI/MCP 都读它），删不掉；真正的债是它是 daemon 的全权 token 且 LLM 的 shell 能读到。建议：每个 worker 一个只能以该 Barista 身份注册/回复/提问的 token，worker 停即吊销；pi-extension 读到后从 `process.env` 删除。另：非 team worker 也会继承 daemon 进程环境里的 `CAFE_TEAM_*` 等变量（评审 M2）。
-  2. **Teams/peers 继续按状态拆**：roster 持久化已完成（`daemon.rosterBook` + `planRosterAck`）。下一片是 S6 peers 的有状态部分（`children`/`uplink`/`links`/`peerUrls`/`tlsEndpoints`/`daemonRecords`，Core 耦合 40+，先写依赖清单与 spec 送审）；地址规则已是纯函数。再命名（先定 `hostAliases/displayName` 归属）。规则见 v9 §4.1。观察（未改）：`setRoot` 主动换 Root 时不走 `setRootOnline(false)`（旧 socket 的 close 处理因 `uplinkSocket !== ws` 提前返回），摘要接管等副作用不触发——是否应触发需要先看设计意图。
+  2. **按状态继续拆**：roster 持久化（`daemon.rosterBook`）、S6a/S6b（`daemon.rootAddresses`、`daemon.linkTable`）已完成；`uplink`/`children`/`daemonRecords` 按 v9 §4.4 结论留在 Daemon。下一片是命名（先写 spec 定 `hostAliases/displayName` 归属，再送审）。规则见 v9 §4.1。观察（未改）：`setRoot` 主动换 Root 时不走 `setRootOnline(false)`（旧 socket 的 close 处理因 `uplinkSocket !== ws` 提前返回），摘要接管等副作用不触发——是否应触发需要先看设计意图。
   3. **store events/journal 核心**（约 800 行：`appendEvent`/导出/导入/`ensureImported`/各种 read*，v8 提醒的跨域环）——先写 spec 送评审。
   4. **supervisor 类本身**（1,781 行：spawn/guard/日志/team sync）——先写 spec。
   5. 仍等人：`pending_events` 退役（三 Host 因果乱序用例）；teams G2/G3。
 - **Ledger recommendations（外部台账未读未改）:**
-  - #319 → keep open. 记录 v9（第四批另加：修换 Root 后旧 uplink 仍派发帧的缺陷、定位并修掉 team-sessions 负载下偶发失败（测试断线不持久）、roster 持久化成服务、Root CAS 判定纯函数化、主机地址规则纯函数化）：启动 4.3 s → 0.94 s @20k、扇出 12×+、写路径 3.8×、CLI 冷启动 0.25 → 0.16 s、registry 增量按发布类编码一次、统一出站视图（修 full=1 报告截断）、修 loose roster 别名缺陷、store 十个领域与路由表、daemon.ts 四个服务 + 两个纯模块、cli/main.ts 3,173 → 124 行、supervisor 2,099 → 1,781、noUnusedLocals 与 scripts 类型检查门禁（修 5 个早已坏掉的脚本）、两次独立评审共 3 个 CRITICAL 的处置。仍无全仓减半、无生产 p99。
+  - #319 → keep open. 记录 v9（第四批与第五批另加：S6 peers 两个服务（Root 地址簿、直连表），修换 Root 后旧 uplink 仍派发帧的缺陷、定位并修掉 team-sessions 负载下偶发失败（测试断线不持久）、roster 持久化成服务、Root CAS 判定纯函数化、主机地址规则纯函数化）：启动 4.3 s → 0.94 s @20k、扇出 12×+、写路径 3.8×、CLI 冷启动 0.25 → 0.16 s、registry 增量按发布类编码一次、统一出站视图（修 full=1 报告截断）、修 loose roster 别名缺陷、store 十个领域与路由表、daemon.ts 四个服务 + 两个纯模块、cli/main.ts 3,173 → 124 行、supervisor 2,099 → 1,781、noUnusedLocals 与 scripts 类型检查门禁（修 5 个早已坏掉的脚本）、两次独立评审共 3 个 CRITICAL 的处置。仍无全仓减半、无生产 p99。
   - #321/#323/#325/#327–#330 → 无新结案证据。
 
 ### Round 91 — #319 v8 第一批（写路径/复制/传输热点 + 首个领域切片，含独立评审返工）

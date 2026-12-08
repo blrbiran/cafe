@@ -76,7 +76,7 @@ async function network() {
   const worker = await barista(b.addr, identity("worker"));
   cleanup.push(() => worker.client.close());
   await waitFor(() => a.daemon.registry.all().some((r) => r.name === "worker"));
-  await waitFor(() => (a.daemon as unknown as { peerUrls: Map<string, string> }).peerUrls.has("pc2"));
+  await waitFor(() => a.daemon.linkTable.hasUrl("pc2"));
   return { root, a, b, worker, homes };
 }
 
