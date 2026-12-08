@@ -41,38 +41,21 @@ export class AgentRecords {
   }
 
   /**
-   * `full`: replace (startup, registry snapshot). Otherwise the delta path: only rows whose
-   * record changed are rewritten, and a version bump alone costs no row write (#34).
+   * Replace the cached snapshot: rows whose record changed are rewritten, rows of Agents no longer
+   * present are deleted, and the version is stored with them (Round 96: a child Host's periodic
+   * snapshot; the Root keeps no cache).
    */
-  saveRegistry(version: number, records: AgentRecord[] | undefined, opts: { full?: boolean; changed?: AgentRecord[]; removed?: string[] } = {}): void {
-    // Round 88 (#319 v6 P0): a delta carries exactly the rows that changed, so the common case
-    // (one agent's status) writes one row instead of re-reading and re-serializing the whole
-    // registry. `records` is only needed for a full snapshot; when it is omitted the caller has
-    // already told us what changed.
+  saveRegistry(version: number, records: AgentRecord[]): void {
     const existing = new Map<string, string>();
-    if (!opts.changed && !opts.removed) {
-      for (const row of this.db.prepare("SELECT agent_id, record FROM registry").all() as { agent_id: string; record: string }[]) existing.set(row.agent_id, row.record);
+    for (const row of this.db.prepare("SELECT agent_id, record FROM registry").all() as { agent_id: string; record: string }[]) existing.set(row.agent_id, row.record);
+    const upsert = this.db.prepare("INSERT INTO registry(agent_id, record) VALUES (?, ?) ON CONFLICT(agent_id) DO UPDATE SET record=excluded.record");
+    for (const r of records) {
+      const json = JSON.stringify(r);
+      if (existing.get(r.agentId) !== json) upsert.run(r.agentId, json);
+      existing.delete(r.agentId);
     }
-    const keep = new Set((records ?? []).map((r) => r.agentId));
-    const changed: Array<{ agentId: string; json: string }> = [];
-    if (opts.changed) {
-      for (const r of opts.changed) changed.push({ agentId: r.agentId, json: JSON.stringify(r) });
-    } else {
-      for (const r of records ?? []) {
-        const json = JSON.stringify(r);
-        if (opts.full || existing.get(r.agentId) !== json) changed.push({ agentId: r.agentId, json });
-      }
-    }
-    const removed = opts.removed ?? [...existing.keys()].filter((id) => !keep.has(id));
-    // A version bump with no row changes (the common status-toggle case) skips the row writes (#34).
-    if (removed.length) {
-      const del = this.db.prepare("DELETE FROM registry WHERE agent_id = ?");
-      for (const id of removed) del.run(id);
-    }
-    if (changed.length) {
-      const ins = this.db.prepare("INSERT INTO registry(agent_id, record) VALUES (?, ?) ON CONFLICT(agent_id) DO UPDATE SET record=excluded.record");
-      for (const c of changed) ins.run(c.agentId, c.json);
-    }
+    const del = this.db.prepare("DELETE FROM registry WHERE agent_id = ?");
+    for (const id of existing.keys()) del.run(id);
     this.db.prepare("INSERT INTO kv(key, value) VALUES ('registryVersion', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(String(version));
   }
 

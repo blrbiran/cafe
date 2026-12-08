@@ -349,6 +349,9 @@ function effectiveAccessEntry(member: AccessMember, roster: readonly AccessMembe
  * One Daemon per Host. With `config.mode === "root"` it is also the Root Daemon:
  * it owns the authoritative Registry and relays every Order (ADR-0001, ADR-0002).
  */
+/** Round 96 (#319 v12 A5): how often a child Host rewrites its registry cache at most. */
+const REGISTRY_CACHE_MS = 2_000;
+
 export class Daemon extends EventEmitter<DaemonEvents> {
   readonly config: CafeConfig;
   readonly store: Store;
@@ -748,7 +751,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.routerFactory = opts.routerFactory;
       this.registry.on("delta", (d) => {
         this.emit("registry", d);
-        this.store.saveRegistry(this.registry.version, undefined, { changed: d.upsert, removed: d.remove });
+        this.scheduleRegistryCache();
         for (const ui of this.uis) ui.notify(Methods.registryDelta, d);
       });
       // Replica restored from disk; the Root will resync on connect.
@@ -7755,6 +7758,29 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     clearTimeout(this.enrolTimer);
   }
 
+  /**
+   * Round 96 (#319 v12 A5): the registry cache has one reader — a child Host's start, which shows
+   * the Root's Agents from it until the Root resyncs the registry. The Root never writes it, and a
+   * child folds the changes (every Order start and finish changes an Agent's `activeOrders`) into
+   * one snapshot every REGISTRY_CACHE_MS and at stop. Version and records are written together, so
+   * the cache is always a consistent, possibly older, snapshot; older only means a larger resync.
+   */
+  private registryCacheTimer?: ReturnType<typeof setTimeout>;
+  private scheduleRegistryCache(): void {
+    if (this.isRoot || this.registryCacheTimer) return;
+    this.registryCacheTimer = setTimeout(() => this.flushRegistryCache(), REGISTRY_CACHE_MS);
+    this.registryCacheTimer.unref?.();
+  }
+  private flushRegistryCache(): void {
+    clearTimeout(this.registryCacheTimer);
+    this.registryCacheTimer = undefined;
+    try {
+      this.store.saveRegistry(this.registry.version, this.registry.all());
+    } catch (err) {
+      this.log(`registry cache write failed: ${(err as Error).message}`);
+    }
+  }
+
   stop(): void {
     this.stopped = true;
     for (const claim of this.terminalClaims.values()) clearTimeout(claim.timer);
@@ -7769,6 +7795,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // write failure retain the connection or leave scheduled Order work behind.
     try {
       this.flushMetas();
+      if (this.registryCacheTimer) this.flushRegistryCache();
       this.artifacts.stop();
     } finally {
       this.linkTable.closeAll();

@@ -1708,12 +1708,9 @@ export class Store {
   }
 
 
-  /**
-   * Round 92 (#319 v9 C): the registry cache write runs in one transaction the root owns; the delta
-   * logic lives in `store/agents.ts`.
-   */
-  saveRegistry(version: number, records: AgentRecord[] | undefined, opts: { full?: boolean; changed?: AgentRecord[]; removed?: string[] } = {}): void {
-    this.transaction(() => this.agents.saveRegistry(version, records, opts));
+  /** Round 96 (#319 v12 A5): a child Host's registry snapshot, one transaction (`store/agents.ts`). */
+  saveRegistry(version: number, records: AgentRecord[]): void {
+    this.transaction(() => this.agents.saveRegistry(version, records));
   }
 
   getKv<T>(key: string): T | undefined {
