@@ -6927,7 +6927,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     });
     const bindUplink = () => this.bindUplinkHandlers(peer, ws);
     if (!this.tlsContext?.network) bindUplink();
-    ws.on("message", (data) => void peer.receive(data.toString()));
+    // A superseded uplink (`setRoot`, a newer dial) dispatches nothing: `ws` still delivers frames
+    // during the close handshake, and a Host that left a Root must not apply that Root's late events.
+    ws.on("message", (data) => {
+      if (this.uplinkSocket === ws) void peer.receive(data.toString());
+      else peer.closed();
+    });
     ws.on("error", () => {});
     ws.on("close", () => {
       this.dropHostCertificate(peer);
