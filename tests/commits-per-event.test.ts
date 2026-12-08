@@ -83,6 +83,7 @@ describe("SQLite commits per recorded event", () => {
     // outcome rows (11 in all; 27 before).
     expect(counter.eventCommits()).toBe(events);
     for (const sql of counter.bySql.keys()) expect(sql).not.toMatch(/journal_export|followup_projection_progress|search_|INTO events\(/);
-    expect(counter.commits()).toBeLessThanOrEqual(events + 4);
+    // Round 93 second batch: + at most one batched search catch-up per burst (write-amplification spec).
+    expect(counter.commits()).toBeLessThanOrEqual(events + 5);
   });
 });

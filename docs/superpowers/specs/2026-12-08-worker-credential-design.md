@@ -51,3 +51,5 @@ Gating both on the operator credential therefore removes the Web's token display
 1. **A Web operator session**: `cafe web` (new) opens the browser with a one-time ticket derived from the operator key; the daemon exchanges it for an HttpOnly, SameSite=Strict session cookie; token reveal and join-command minting require operator key or session. Keeps #249/#247; a worker can still obtain it by reading the operator key file (the documented same-user boundary). Cost: a small session subsystem and a new command.
 2. **Gate both routes on the operator header only**: the Web shows the mask and tells the person to run `cafe config get token` / `cafe host invite`. Simplest, regresses #249/#247.
 3. **Keep loopback trust, document it**: loopback = the same-user boundary already accepted for the config file; no product change, no isolation gain.
+
+**Decision (user, Round 93):** option 3 — keep loopback trust and document it as the same-user boundary ([ADR-0008](../../adr/0008-loopback-is-the-same-user-boundary.md)). Options 1 and 2 are not built.

@@ -21,6 +21,9 @@ import { AppendFds } from "./journal-append.ts";
 
 /** How much of one journal an ordinary read imports in a single pass. */
 const IMPORT_PAGE_BYTES = 2 * 1024 * 1024;
+/** Round 93: how long new events wait before the search index catches up (one FTS transaction per burst). */
+const SEARCH_CATCH_UP_MS = 100;
+const SEARCH_PAGE = 500;
 import { SqlOrderFacts, type OrderFacts } from "./order-facts.ts";
 import { EVENT_COLUMN_NAMES, eventColumns, eventColumnValues } from "./event-columns.ts";
 
@@ -163,7 +166,6 @@ export class Store {
         parent_order_id TEXT,
         meta TEXT NOT NULL
       );
-      CREATE INDEX IF NOT EXISTS threads_created ON threads(created_at DESC);
       -- #255: which Agents took part in a Thread, so "this agent's conversations" is an indexed join.
       CREATE TABLE IF NOT EXISTS thread_participants (
         thread_id TEXT NOT NULL,
@@ -527,7 +529,12 @@ export class Store {
     this.db.exec("CREATE INDEX IF NOT EXISTS threads_channel_content_activity ON threads(channel, content_activity DESC)");
     this.db.exec("CREATE INDEX IF NOT EXISTS threads_created_id ON threads(created_at DESC, thread_id DESC)");
     this.db.exec("CREATE INDEX IF NOT EXISTS threads_channel_created_id ON threads(channel, created_at DESC, thread_id DESC)");
-    this.db.exec("CREATE INDEX IF NOT EXISTS threads_channel_created ON threads(channel, created_at DESC)");
+    // Round 93 (write amplification): `threads_created` and `threads_channel_created` were strict
+    // prefixes, in the same order, of `threads_created_id` / `threads_channel_created_id`; the planner
+    // uses the longer index for every query the prefix served, and each extra index costs pages on
+    // every `putThread`.
+    this.db.exec("DROP INDEX IF EXISTS threads_created");
+    this.db.exec("DROP INDEX IF EXISTS threads_channel_created");
     this.db.exec("CREATE INDEX IF NOT EXISTS threads_channel_activity ON threads(channel, last_activity DESC)");
     this.db.exec("CREATE INDEX IF NOT EXISTS threads_parent ON threads(parent_thread_id, created_at DESC)");
     this.db.exec("CREATE INDEX IF NOT EXISTS threads_parent_order ON threads(parent_thread_id, parent_order_id, created_at DESC)");
@@ -567,6 +574,9 @@ export class Store {
     // backlog before the first increment lands, or the increments would be applied to zero and the
     // reported lag would be wrong until a restart.
     this.seedExportLag();
+    // Round 93 (write-amplification §2.5): a home first opened by this version starts its search
+    // watermark at the current end; everything after it is indexed by catch-up.
+    this.searchWatermark();
   }
 
   /**
@@ -918,7 +928,10 @@ export class Store {
         this.afterCommit(() => this.adjustExportLag(threadId, 1));
       }
     });
-    if (!duplicate) this.afterCommit(() => this.exportEvents(threadId, file));
+    if (!duplicate) {
+      this.afterCommit(() => this.exportEvents(threadId, file));
+      this.afterCommit(() => this.scheduleSearchCatchUp());
+    }
   }
 
   /** Export every committed row the file does not hold yet. Idempotent; failures are counted. */
@@ -1402,9 +1415,88 @@ export class Store {
 
   /** Round 92 (#319 v9 C): the full-text search index domain (`store.search.*`), opened on first use. */
   get search(): SearchIndex {
-    return (this.searchIndexInstance ??= new SearchIndex(this.db));
+    return (this.searchIndexInstance ??= new SearchIndex(this.db, () => this.indexSearch()));
   }
   private searchIndexInstance?: SearchIndex;
+  /** Resolves an agent id to its display address when the search index catches up (set by the daemon). */
+  searchAddressOf?: (agentId: string) => string;
+  private searchTimer: NodeJS.Timeout | undefined;
+  private searchCatchingUp = false;
+  private closed = false;
+
+  /**
+   * Round 93 (write-amplification spec §2): bring the search index up to `events` by rowid. Index
+   * rows and the `searchRowid` watermark commit together, so a crash loses nothing: the next
+   * catch-up resumes from the watermark. One FTS transaction per page instead of one per event
+   * (measured 7.9 → 0.6 WAL pages per indexed event at 20 per transaction).
+   */
+  indexSearch(maxPages = Number.POSITIVE_INFINITY): boolean {
+    // Review C1: only the daemon's Store (which knows agent addresses) indexes. A Connector CLI Store
+    // would otherwise index backlog with raw agent ids, and `search_indexed` would make that permanent.
+    if (!this.searchAddressOf || this.searchCatchingUp || this.closed) return false;
+    // Review I2: a read with nothing pending must not take the write lock.
+    if (this.eventsEnd() <= this.searchWatermark()) return false;
+    this.searchCatchingUp = true;
+    try {
+      const who = (agentId: string) => this.searchAddressOf!(agentId);
+      for (let page = 0; page < maxPages; page++) {
+        // Review C2: watermark read, page read, index writes and watermark write in one transaction.
+        const more = this.transaction(() => {
+          const from = this.searchWatermark();
+          const rows = this.db.prepare("SELECT rowid AS r, json FROM events WHERE rowid > ? ORDER BY rowid LIMIT ?").all(from, SEARCH_PAGE) as { r: number; json: string }[];
+          for (const row of rows) {
+            const env = parseEnvelope(row.json);
+            if (env) this.search.indexEvent(env, who);
+          }
+          if (rows.length) this.setKv("searchRowid", rows[rows.length - 1]!.r);
+          return rows.length === SEARCH_PAGE;
+        });
+        if (!more) return false;
+      }
+      return true;
+    } finally {
+      this.searchCatchingUp = false;
+    }
+  }
+
+  private eventsEnd(): number {
+    return (this.db.prepare("SELECT COALESCE(MAX(rowid), 0) AS n FROM events").get() as { n: number }).n;
+  }
+
+  /**
+   * The last indexed `events.rowid`. A home first opened by this version starts at its current end
+   * (earlier versions indexed inline; the legacy backfill covers older history). Clamped to the
+   * newest row: SQLite reuses `max(rowid) + 1` after the newest rows are deleted (§2.6).
+   */
+  private searchWatermark(): number {
+    const mark = this.getKv<number>("searchRowid");
+    if (typeof mark === "number") return mark;
+    const end = this.eventsEnd();
+    this.setKv("searchRowid", end);
+    return end;
+  }
+
+  /** Daemon start: clamp a watermark a crash left above the newest row, then catch up in the background. */
+  startSearchCatchUp(): void {
+    const end = this.eventsEnd();
+    if (this.searchWatermark() > end) this.setKv("searchRowid", end);
+    this.scheduleSearchCatchUp();
+  }
+
+  private scheduleSearchCatchUp(): void {
+    if (this.searchTimer || this.closed || !this.searchAddressOf) return;
+    this.searchTimer = setTimeout(() => {
+      this.searchTimer = undefined;
+      try {
+        // Review I3: bounded per tick (a lazily imported Thread can add thousands of rows at once).
+        if (this.indexSearch(2)) this.scheduleSearchCatchUp();
+      } catch (error) {
+        this.logMessage?.(`search index catch-up: ${(error as Error).message}`);
+      }
+    }, SEARCH_CATCH_UP_MS);
+    this.searchTimer.unref();
+  }
+
 
   /**
    * A page of events read from the end: the newest `limit` events, or those strictly before `before`
@@ -1724,6 +1816,10 @@ export class Store {
       }
       // Round 91 (review): one recompute per affected channel, inside the same transaction.
       for (const channel of touchedChannels) this.threads.refreshChannelTimes(channel);
+      // Round 93 (§2.6): SQLite reuses `max(rowid) + 1` after the newest rows go, so the search
+      // watermark may not stay above the newest remaining row or a reused rowid would be skipped.
+      const end = this.eventsEnd();
+      if (this.searchWatermark() > end) this.setKv("searchRowid", end);
     });
     for (const file of doomed) {
       if (!existsSync(file)) continue;
@@ -1794,11 +1890,14 @@ export class Store {
   }
 
   close(): void {
+    // Review I4: no final catch-up (the next open or read does it); no timer may fire on a closed DB.
+    if (this.searchTimer) clearTimeout(this.searchTimer);
     try {
       this.flushWatermarks();
     } catch (error) {
       this.logMessage?.(`journal watermark flush: ${(error as Error).message}`);
     }
+    this.closed = true;
     this.appendFds.closeAll();
     this.db.close();
   }

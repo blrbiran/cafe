@@ -12,9 +12,15 @@ import { threadMeta, type SqliteDb } from "./core.ts";
 export class SearchIndex {
   private readonly upsert?: (env: ThreadEnvelope, hit: { who: string; text: string }) => void;
   private readonly db: SqliteDb;
+  /**
+   * Round 93 (write-amplification spec): the index is a catch-up projection of `events`; every read
+   * brings it current first, so a search never misses an event that committed before it was asked.
+   */
+  private readonly catchUp: () => void;
 
-  constructor(db: SqliteDb) {
+  constructor(db: SqliteDb, catchUp: () => void = () => {}) {
     this.db = db;
+    this.catchUp = catchUp;
     const seen = db.prepare("SELECT 1 FROM search_indexed WHERE event_id = ?");
     const mark = db.prepare("INSERT OR IGNORE INTO search_indexed(event_id, thread_id) VALUES (?, ?)");
     const insert = db.prepare("INSERT INTO search_index(event_id, thread_id, order_id, who, at, text) VALUES (?, ?, ?, ?, ?, ?)");
@@ -43,11 +49,13 @@ export class SearchIndex {
 
   /** Whether the FTS index has an entry for this event (a Thread migrated before indexing). */
   isIndexed(eventId: string): boolean {
+    this.catchUp();
     return !!this.db.prepare("SELECT 1 FROM search_indexed WHERE event_id = ?").get(eventId);
   }
 
   /** Number of indexed events, for diagnostics. */
   countIndexed(): number {
+    this.catchUp();
     return (this.db.prepare("SELECT COUNT(*) AS n FROM search_indexed").get() as { n: number }).n;
   }
 
@@ -73,6 +81,7 @@ export class SearchIndex {
   /** Substring search over the FTS trigram index. A query shorter than 3 chars yields `short: true`. */
   searchIndex(q: string, limit: number, channel?: string): { hits: { eventId: string; threadId: string; orderId: string; who: string; at: number; text: string }[]; short: boolean } {
     if (q.length < 3) return { hits: [], short: true };
+    this.catchUp();
     const phrase = `"${q.replace(/"/g, '""')}"`;
     let rows: { event_id: string; thread_id: string; order_id: string; who: string; at: string; text: string }[];
     try {

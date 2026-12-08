@@ -582,6 +582,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.hostAliases = [...opts.config.aliases];
     this.hostLegacyAliases = [...(opts.config.legacyAliases ?? [])];
     this.store = new Store(opts.home);
+    // Round 93: the search index catches up after commits; it names agents by their current address.
+    this.store.searchAddressOf = (agentId) => this.registry?.get(agentId)?.address ?? agentId;
     this.facts = this.store.orderFacts;
     try {
       this.operatorKeyDigest = loadOperatorDigest(opts.home, this.store, opts.log ?? ((m) => console.error(`[cafe] ${m}`)));
@@ -5802,13 +5804,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // and publication follows in `consumeRecordedEvent`, so a subscriber never sees an uncommitted
     // event. `order.replaced` is excluded: `finishTracking` above may already have published.
     const durable = () => {
-      // Keep `cafe search` current without rescanning JSONL (#34); the index is best-effort, and its
-      // own savepoint keeps a failed index write from committing half of itself with the event.
-      try {
-        this.store.transaction(() => this.store.search.indexEvent(env, (id) => this.registry.get(id)?.address ?? id));
-      } catch (err) {
-        this.log(`search index: ${(err as Error).message}`);
-      }
+      // `cafe search` (#34) is a catch-up projection of `events` now (Round 93, write-amplification
+      // spec): the Store indexes committed events in batches and before every search read.
       // Attachments live on their origin Host. Elsewhere they are metadata only,
       // but the row is needed so the local Web/CLI can proxy the download.
       const carried = env.event.type === "order.created" || env.event.type === "order.replaced"
