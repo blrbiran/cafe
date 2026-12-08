@@ -263,6 +263,65 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 97 — #319 v13：复制空闲 + 丢推送补回 + 拉取鉴权 → 协议 3 → 心跳不写盘 → 客户端共用一个 Order 跟随器（已合并到 main 并推送）
+
+- **状态快照（接手先核对，不要照抄 HEAD）：** 本轮以一个 merge 提交并入 main，之后只有本 handoff 的文档提交；`git rev-list --left-right --count main...origin/main` 应为 `0 0`。分支 `round-97` 保留（内容已在 main，可删）。没有其它工作树（A/B 用的基线工作树在 scratchpad，已移除）。daemon 已用新代码重启：health ok、**协议 3**，迁移标记 `originAppliedBuilt`、`participantsPruned` 都已写入，`origin_seq_max` 46 行，无滞后。重启前停 daemon 后把 `~/.cafe/cafe.db*` 备份到 `~/.cafe/backups/round-97-stopped-<时间>/`。headless 成员 dev、mon、orch、rev 已重新注册；**TUI 会话 cafe#1、issuemd#1、orca#1 不在线：它们还在说协议 2，需要用户各自重启一次会话**（pi/omp/Claude Code）；Web 标签页也要刷新。
+- **阅读顺序：** [v13 总纲](../superpowers/specs/2026-12-09-cafe-architecture-master-plan-v13-design.md)（§1 四路审计与实测，§2 杠杆表，§9 评审处置（优先于 §3），§10 as built 与实测，§4 下一轮）→ [Round 97 账本](../superpowers/plans/2026-12-09-round-97-execution.md)。路线总纲「当前状态」已更新到 Round 97。
+- **用户拍板（本轮）：** 允许协议 3 断代；台账只给建议、由用户转发；做完合并并推送。
+- **新的不变量（改动前必读）：**
+  1. **复制位置**：`origin_seq_max.applied` 是本 Host 对某 `(thread, origin)` 无空洞持有到的位置，由 `events` 插入触发器维护（同一行，不多写页），补上空洞时会**向前追**过已持有的行。`lag()` = `max_seq − MAX(applied, cursor)`。已追平的 Host 必须空闲（`replication-cursor`「goes idle」钉住）。
+  2. **拉取**：从 `MAX(applied, cursor)` 开始；已持有的行（按 `event_id` 主键）只算位置、**不再应用**；对方给完仍补不上的空洞结算到本机最大位置；位置比较双方报「已到达」（行或游标），不是只报行。
+  3. **丢推送补回**：接收方看不到丢失的**最后一个**事件。每个重试周期，子 Host 把本周期触及过的 Thread 的位置发给 Root（`thread/replication-state`），Root 回答它多持有的、并拉取子 Host 多持有的**子 Host 自己 origin**；Root 每周期给每个子 Host 发 `thread/replication-hint`（推给它的 Thread）。重试周期只拉**跨过一个周期仍在**的空洞（`Replication.persistentLag`），重连时全量。以前「`lag()` 永不空闲」意外地承担了这件事，代价随历史增长——不要退回去。
+  4. **拉取鉴权**：TLS 链路上 Root 拉取时带上该子 Host 的 `peer`、只要它自己的 origin（`childPullSource`），页里别的 origin 丢弃。**明文链路不限制**（没有因果暂存，限制会丢事件，`direct-links` 会失败）。
+  5. **拉来的事件**若属于本 Host 正在跟踪的 Order，照常喂给 tracking（`skipTrack: !tracking.has(orderId)`）；以前一律 `skipTrack: true`，owner 经拉取拿到终答时 Order 永不关单。
+  6. **心跳**只续租约：不开事务、不移动存储的 `lastActivityAt`；内存 `liveActivity` 只在出站视图合并。重启后长单显示最后一次有内容的时间，直到下一个心跳。
+  7. **一次编码**：`Store.appendEvent` 存的字符串就是发布用的字符串（`wire.rememberEncoding`），仅新追加时写缓存。
+  8. **协议 3**：删掉了对 `teams`/`channels`/`team-child-view`/`human-clarifications`/`ordered-replication-v1` 的判断与 registry 发布分级；**保留** `host-auth-v1`（TLS 对端不声明即拒绝，`tls-peer-pin`）、夹具门控的两个功能、`caller-auth-v1`、客户端 `team-sessions` 门。子 Host 和直连也检查对端协议号。HTTP `/result` 仍不带 `declines`（`observer-read` 钉住）；WS `order/result` 增加 `taskStatus`、`finalReplyAt`。Thread SSE 每个入库事件带 `id:`（`after=` 续连游标），心跳和合成的替换关闭不带。
+  9. **客户端跟随**：`@cafe/protocol/order-wait` 的 `followOrder`（#258 停止竞争、断流后 `after=` 续连、60 s 无进展放弃、格式错误的帧抛错）与 `awaitingReport`/`workFinished`（唯一的「关了但报告还在路上」规则）。CLI、MCP、Connector 用它；Connector `reconnectForMs: 0`（outbox 恢复负责重试）。Pi 走 WS，重连后对**所有**未结束的等待 `order/resume-results`（按 eventId 去重）。
+  10. **owner payload**：与 Order 相同的指派不存 `owner_delivery_data`，派单时从 Order 重建并以 body hash 校验。`deleteThreads` 同时删 `thread_participants`。
+  11. **`taskReported`**：父 Thread 记录了子任务的 `subthread.closed` 时按事件顺序判断（`closedChildren`/`finalReplyChildren`）；没有时按时间，平局算已汇报。不要再用 `closedAt < finalReplyAt`。
+  12. Round 93–96 的不变量照旧。
+- **结果：**
+  - **写入**（`perf-p99 --pages`，与 main 交错）：写页 64,173 对 68,387（−6%），COMMIT 持平（3,099 对 3,062）。心跳的收益（长单每 30 s 每副本少一次空提交 + 3–8 页）在压测外，压测的回复是瞬时的。
+  - **吞吐/延迟**（交错 3 对，外部负载 57–78，噪声大）：吞吐 main 68.7/38.8/56.1 → 分支 71.5/59.1/61.1 单/秒；往返 p99 384/572/472 → 301/385/419 ms。方向一致更好，**不足以给倍数**。
+  - **测试墙钟**：`cli-command-tree` 22.5 s → 约 1.5 s。
+  - **修复**：
+    - D1 复制重试永不空闲（每 2 s 把所有收过推送的 Thread 拉一遍空页，开销随历史增长）；
+    - D2 TLS 下 Root 的周期拉取找不到子 Host；
+    - D3 Root 拉来的事件未鉴权；
+    - D4 Connector 把待 owner 接受/被覆盖的回复发到 Discord、漏掉 override 与 `final-accepted`；
+    - D5 `cafe ask` 途中 daemon 重启 → 结果 unknown、退出 1；
+    - D6 Pi 重连后普通等待收不到回复；
+    - `taskReported` 同毫秒误判「等待汇报」；
+    - 压测与计页发现的 5 个复制问题（见 v13 §10.1）；
+    - participants 随 Thread 删除（旧 home 启动时一次清理）。
+  - **删除**：registry 发布分级（`publishableTo`/`publicationClass`/`deltaFor` 与其测试）、约 10 处功能门、`teamLocalLogged`、两个重复的 TLS 续期测试文件、三份 `spkiOf`。
+  - **代码量**：对上一轮 main，packages +779/−300，tests +835/−203。本轮重心仍是正确性与性能。
+  - **门禁**：typecheck；全量 333 文件 / 1,981 通过 / 2 跳过；`routing:eval` 67/67；`authority-drill` 11/11；web check+build；`test:release` 19/19；7 个多 Host 文件 × 4 路 × 3 轮：修复后分支 12/12 ×4 轮、main 12/12 ×3 轮（修复前分支 11/12、4/12、8/12）。新增的启动迁移都有「带旧数据的 home 上启动 daemon」测试，且变异验证过。
+- **量过、不做 / 推迟：** §3.5（`final-accepted` 只带引用）推迟到 L10（Host 线格式与客户端视图分开那一轮）；participants 改键推迟（会让每次 meta 写按 thread 的读变全表扫描）；去掉 `events_totals`/`origin_seq_max` 触发器（−10% 页）与「不加内存副本」冲突，不做。
+- **等用户/下一轮：**
+  1. **重启 TUI 会话**：cafe#1、issuemd#1、orca#1（协议 3），并刷新 Web 标签页。
+  2. **严格 assignment relay 与 roster CAS/ack**：生产关闭、只在夹具中打开（约 450 行产品 + 934 行测试），发布还是删除？
+  3. 一次性启动修复（`backfillFinalReport(s)` 等约 85 行）：默认保留，删除意味着从很旧版本直接升级的 home 不再被修。
+  4. 下一轮（v13 §4）：L9 合并 `created+routed+assigned` 为一个创建事件（约 −12% 页、每单少一次提交）；L10 统一复制流（每提交一帧、连接时交换摘要，删 dirty/askAhead/pullLagged，约 −400~500 行）；L11 读移出主线程（负载下 snapshot/列表 p50 约 200 ms 是在排队）。
+  5. Identity/Teams 服务化：重测依赖数 Identity 31、Teams 25，仍不满足 ≤15，不拆；可拆小片：团队路径/隔离/搬迁（12）、团队视图（11）、证据检查（4）。
+  6. 测试整理剩余：共享信封/Meta 夹具（25 个文件手写构造器）、`tests/harness/pair.ts` 去留、9 个按源码正则断言的 Web 测试改成渲染测试。
+- **行为变化（需知悉）：**
+  - 协议 3：所有 Host、pi/omp 会话、Web 标签页要一起升级/重启；README「Upgrading to protocol 3」。
+  - `cafe ask`/`cafe wait`/MCP `cafe_wait` 遇到 daemon 重启会等它回来（最多 60 s 无进展）再继续，而不是报 unknown。
+  - Discord Connector 只发 owner 已接受的终答和 operator override。
+  - 长时间工作的单，重启后到下一个心跳前显示最后一次有内容的时间。
+- **建议技能：** 改复制时先跑 `tests/replication-lost-push.test.ts`（丢推送双向、TLS、D3、旧库迁移、已持有行、拉取喂 tracking）；量写入用 `perf-p99 --pages` 与 main **交错**多跑几次（组提交合并度随负载变，单次数字不可信），并用 `node --import <追踪 preload>` 统计 `advance`/`pullThreads` 调用来源。多 Host 压测脚本写法：7 个文件 × 4 个并发 `node scripts/test.mjs <files>` × 3 轮，分支和 main 同条件交错。
+- **Dogfooding 台账建议（纯文本，便于转给测试者）：**
+  - 新问题（建议登记并标为已修，Round 96 修）：给两个及以上成员广播并等齐回答后，不带 `to:` 追问，本该提示选择回答者，实际只发给先回答的人（最后一个回答与关单同毫秒被漏掉）。证据：`tests/turn-responders.test.ts`；`team-sessions`「routes to: <team>」压测 2/18 失败 → 18/18。复测：广播给两个成员、两人都答完后不带 `to:` 追问，应收到 ambiguous_address 并列出两人。
+  - 备注（Round 96 行为变化）：`~/.cafe` 下的 baristas/teams/team-sync 等状态文件已并入 `cafe.db`，原文件改名 `*.migrated`，手工编辑不再生效。复测：`ls ~/.cafe/*.migrated` 能看到；重启 daemon 后团队成员与 barista 列表不变。
+  - 备注（Round 96 待观察，本轮已修）：委派了子任务的单，前门在子任务结束的同一毫秒作答时显示「等待汇报」——Round 97 改为按事件顺序判断（`tests/task-reported-order.test.ts`）。复测：委派后前门立即作答，任务状态应为「完成」。
+  - 新问题（建议登记并标为已修，Round 97）：Discord Connector 会把尚待 owner 接受或已被 operator 覆盖的回复发到频道，并漏掉 operator 的覆盖答复。证据：`tests/discord-connector.test.ts`「posts the accepted and overridden answers」。复测：TLS 跨 Host 提问并在 Web 上覆盖答复，Discord 只出现被接受的终答与覆盖答复。
+  - 新问题（建议登记并标为已修，Round 97）：`cafe ask` 等待期间 daemon 重启，命令以「unknown」退出 1。证据：`tests/cli-follow.test.ts`「resumes with after=」。复测：`cafe ask` 等待时 `cafe daemon restart`，命令应继续并打印最终回答。
+  - 新问题（建议登记并标为已修，Round 97）：pi/omp 会话在提问后与 daemon 断线重连，普通提问（非 collect all）收不到回答，`wait:true` 一直等到超时。证据：`tests/pi-extension.test.ts`「recovers a plain ask's answer after reconnecting」。复测：提问后重启 daemon，回答应仍送达会话且只出现一次。
+  - 行为变化（建议在台账备注）：协议升级到 3，所有 Host、pi/omp/Claude Code 会话、Web 标签页需升级/重启；旧会话会被拒绝（protocol_mismatch）。
+  - 本轮未处理既有台账条目。
+
 ### Round 96 — #319 v12：逐语句计页 → 写放大 −36% → daemon 状态并入 cafe.db → 追问回答者缺陷（已合并到 main 并推送）
 
 - **状态快照（接手先核对，不要照抄 HEAD）：** 本轮以一个 merge 提交并入 main，之后有一个热修复（`fix(daemon): migrate the state files after the logger exists`）和本 handoff 的文档提交；`git rev-list --left-right --count main...origin/main` 应为 `0 0`。本轮分支 `round-96`、`round-96-hotfix`、上一轮遗留的 3 个 `.claude/worktrees/agent-*`（内容已在 main）以及被否决的 `round-65-event-index`、`round-70-child-facts-experiment` 都已按用户要求删除，提交 id 在 `.git/worktree-backups-2026-12-08/deleted-branches-round96.txt`。现在只有 `main`，没有其它工作树。daemon 已用新代码重启：health ok、协议 2、6 个 agent 在线（orca#1 不在线）；重启前把 `~/.cafe/cafe.db*` 与全部状态文件备份到 `~/.cafe/backups/round-96-<时间>/`。
