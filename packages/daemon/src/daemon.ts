@@ -5833,7 +5833,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // Round 93 (events/journal core §3.4): everything durable below is one transaction — one commit
     // per recorded event instead of ~4. The export reaches the file after COMMIT (Store.afterCommit)
     // and publication follows in `consumeRecordedEvent`, so a subscriber never sees an uncommitted
-    // event. `order.replaced` is excluded: `finishTracking` above may already have published.
+    // event. `order.replaced` appends in its own unit first, because `finishTracking` above publishes
+    // nested events: each published event's savepoint must already be released, or a later rollback
+    // here would leave frames for rows that no longer exist. Its durable part below joins the group.
     const durable = () => {
       // `cafe search` (#34) is a catch-up projection of `events` now (Round 93, write-amplification
       // spec): the Store indexes committed events in batches and before every search read.
@@ -5878,8 +5880,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
     };
     try {
-      if (replacementAppend) durable();
-      else this.store.group(durable);
+      this.store.group(durable);
     } catch (error) {
       // Review C1: nothing may claim the event landed unless it committed. The id remembered before
       // the transaction is forgotten again, so a retry is not dropped as a duplicate; the witness is
