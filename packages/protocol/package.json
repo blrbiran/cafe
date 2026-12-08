@@ -11,7 +11,8 @@
     "./client": "./src/client.ts",
     "./urls": "./src/urls.ts",
     "./version": "./src/version.ts",
-    "./local-daemon": "./src/local-daemon.ts"
+    "./local-daemon": "./src/local-daemon.ts",
+    "./names": "./src/names.ts"
   },
   "dependencies": {
     "yaml": "^2.9.1",
