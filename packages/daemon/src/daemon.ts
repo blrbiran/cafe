@@ -512,6 +512,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private readonly replicationTouched = new Set<string>();
   /** Round 97 (v13 D1): Root — per child host, Threads pushed to it since the last retry tick. */
   private readonly replicationHints = new Map<string, Set<string>>();
+  /**
+   * Round 97 (#319 v13 §3.2): the last heartbeat per Thread, merged into outbound views only. Not a
+   * copy of stored state (heartbeats are never stored); lost on restart, when leases restart too.
+   */
+  private readonly liveActivity = new Map<string, number>();
   /** Thread metadata cache for threads seen here (origin or relay). */
   private metas = new Map<string, ThreadMeta>();
   private uis = new Set<Peer>();
@@ -5887,6 +5892,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (previous) this.finishTracking(previous, "cancelled");
     }
     let meta = this.updateMeta(env);
+    // Round 97 (#319 v13 §3.2): nothing durable to do for a live-only event — no transaction at all
+    // (each heartbeat used to open an empty BEGIN IMMEDIATE/COMMIT).
+    if (disposition === "live-only") return { kind, env, meta, tracking };
     let appended = false;
     // Round 93 (events/journal core §3.4): everything durable below is one transaction — one commit
     // per recorded event instead of ~4. The export reaches the file after COMMIT (Store.afterCommit)
@@ -6207,8 +6215,22 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
   }
 
+  private noteLiveActivity(threadId: string, at: number): void {
+    this.liveActivity.delete(threadId);
+    this.liveActivity.set(threadId, at);
+    if (this.liveActivity.size > 10_000) this.liveActivity.delete(this.liveActivity.keys().next().value!);
+  }
+
   private updateMeta(env: ThreadEnvelope): ThreadMeta | undefined {
     const ev = env.event;
+    // Round 97 (#319 v13 §3.2): a heartbeat renews a lease; it is not state. It moves only the live
+    // activity time views merge in, never the stored row — moving `meta.lastActivityAt` scheduled a
+    // whole-row UPDATE (plus two indexes and channel stats) every 30 s on every copy of a working
+    // Thread, more pages than the rest of a long Order.
+    if (prepareEventDisposition(ev, false) === "live-only") {
+      this.noteLiveActivity(env.threadId, env.at);
+      return this.metaOf(env.threadId);
+    }
     let meta = this.metaOf(env.threadId);
     if (!meta) {
       if (ev.type !== "order.created" && ev.type !== "order.replaced") return undefined;
@@ -7689,6 +7711,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * which is what lets a caller project a stored row exactly once.
    */
   threadView(meta: ThreadMeta, clip: ThreadViewClip): ThreadMeta {
+    const live = this.liveActivity.get(meta.threadId);
+    if (live !== undefined && live > (meta.lastActivityAt ?? 0)) meta = { ...meta, lastActivityAt: live };
     const state = this.withClarificationState(meta);
     if (clip === "live") return state;
     const listed = clipThreadSummary(state);

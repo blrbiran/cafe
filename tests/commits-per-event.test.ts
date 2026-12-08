@@ -106,4 +106,33 @@ describe("SQLite commits per recorded event", () => {
     // Round 93 second batch: + at most one batched search catch-up per burst (write-amplification spec).
     expect(counter.commits()).toBeLessThanOrEqual(events);
   });
+
+  // Round 97 (#319 v13 §3.2): a heartbeat renews a lease. It used to open an empty BEGIN IMMEDIATE /
+  // COMMIT and move the stored activity time (a whole-row UPDATE 150 ms later), every 30 s per copy.
+  it("commits nothing for heartbeats of a working Order", async () => {
+    const d = await startDaemon("cpe-heartbeat");
+    cleanup.push(d.stop);
+    let beat: (() => Promise<void>) | undefined;
+    let finish: (() => Promise<void>) | undefined;
+    const b = await barista(d.addr, identity("worker"), async (h) => {
+      await h.ack();
+      beat = () => h.heartbeat();
+      finish = () => h.reply("done");
+    });
+    cleanup.push(() => b.client.close());
+    const c = await customer(d.addr);
+    cleanup.push(() => c.close());
+    const o = await c.ask({ to: "worker", body: "a long job" });
+    while (!beat) await new Promise((r) => setTimeout(r, 10));
+    await new Promise((r) => setTimeout(r, 400)); // the ack's debounced row write lands first
+    const counter = countCommits((d.daemon.store as unknown as { db: DatabaseSync }).db);
+    for (let i = 0; i < 5; i++) await beat();
+    await new Promise((r) => setTimeout(r, 400)); // past the 150 ms meta flush
+    expect(counter.commits()).toBe(0);
+    // The live view still moves.
+    const live = (d.daemon as unknown as { threadView(m: unknown, c: string): { lastActivityAt?: number } }).threadView(d.daemon.thread(o.threadId)!.meta, "list");
+    expect(live.lastActivityAt).toBeGreaterThan(d.daemon.thread(o.threadId)!.meta.contentActivityAt ?? 0);
+    await finish!();
+    await untilClosed(c, o.threadId, o.orderId);
+  });
 });
