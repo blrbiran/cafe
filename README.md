@@ -24,7 +24,7 @@ cafe is an agent network: a message (an **Order**) from any party is routed to t
 - One **Daemon** per Host, listening on a single port (default 4777) that serves the HTTP API, the `/ws` WebSocket and the web UI.
 - The Daemon where an Order starts makes the **Routing Decision**: an LLM (via the pi SDK) when `router.model` is set, otherwise keyword rules. The Order text passes through unchanged.
 - While the Root is online, every Order is relayed through it (ADR-0001). While it is offline, same-host Orders still deliver and cross-host Orders go directly to the target Daemon (ADR-0004); only when that is unreachable does the Order fail with `root_unreachable`. When the Root returns, conversations from the offline period are backfilled to it.
-- The Registry is replicated from the Root to every Daemon (ADR-0002). Thread contents live in `~/.cafe/sessions/<date>/<threadId>.jsonl`; SQLite keeps only metadata (ADR-0003).
+- The Registry is replicated from the Root to every Daemon (ADR-0002). Events live in SQLite (`cafe.db`, the only authority); `~/.cafe/sessions/<date>/<threadId>.jsonl` is a one-way, near-real-time mirror for reading and grepping — editing it does not change anything (ADR-0003).
 
 ## Quick start
 
@@ -370,7 +370,7 @@ A command only starts a daemon when nothing is listening on the port. If the che
 
 Network page → **Test connection** names the cause (connection refused, host not found, timeout, token, certificate) instead of "fetch failed"; saving an address the hub cannot reach says so, and the other machines keep the last address that worked. A machine whose own link to the hub is up is reported online even when the hub cannot dial its address; the result names that address, which only matters for direct links while the hub is offline. On a TLS network addresses are shown as `wss://…` (a plaintext address remembered from before TLS is not used).
 
-Logs: `~/.cafe/daemon.log` (timestamped, capped at 16 MB with one `daemon.log.1`), `~/.cafe/daemon.stdout.log` (raw startup output), `~/.cafe/logs/barista-*.log`; raw Threads in `~/.cafe/sessions/<date>/<threadId>.jsonl`.
+Logs: `~/.cafe/daemon.log` (timestamped, capped at 16 MB with one `daemon.log.1`), `~/.cafe/daemon.stdout.log` (raw startup output), `~/.cafe/logs/barista-*.log`; a read-only mirror of each Thread in `~/.cafe/sessions/<date>/<threadId>.jsonl`.
 
 ### Addressing and access
 

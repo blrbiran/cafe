@@ -229,17 +229,12 @@ describe("canonical Order assignments", () => {
     } finally {
       spy.mockRestore();
     }
-    const { file, env, before, suffix } = attempt;
+    const { file, env, suffix } = attempt;
     if (env.event.type !== "order.assigned") throw new Error("expected the attempted assignment");
     const id = env.event.assignment.assignmentId;
     expect(app.store.ownerDelivery.get("assignment", id, env.threadId)).toMatchObject({ body: "write the parser" });
-    // Round 85: reading the Thread imports the file, and importing a torn tail terminates it with one
-    // separator LF. Compare the bytes the test wrote as a prefix rather than exact equality.
-    const written = Buffer.concat([before, Buffer.from(suffix)]);
-    const sameOrTerminated = (now: Buffer) =>
-      now.length === written.length || (now.length === written.length + 1 && now[now.length - 1] === 0x0a && now.subarray(0, written.length).equals(written));
-    expect(readFileSync(file).subarray(0, Math.min(readFileSync(file).length, written.length)).length).toBeGreaterThan(0);
-    expect(sameOrTerminated(readFileSync(file))).toBe(true);
+    // Round 95: the file is a one-way mirror and is never read back, so whatever the fault left in it
+    // does not matter to the authority; only what committed does.
     expect(arm).not.toHaveBeenCalled();
     expect(deliver).not.toHaveBeenCalled();
     expect(published).toEqual([]);
@@ -250,8 +245,6 @@ describe("canonical Order assignments", () => {
       expect(suffix).toBe("");
       expect(app.store.findEventById(file, env.eventId)).toBeUndefined();
     }
-    // Round 93 group commit: the file fault lands after the failed call returned, so the read that
-    // used to import it inside the call happens here (reading a Thread imports its file, Round 85).
     app.thread(env.threadId);
     internal.dispatch(internal.tracking.get(env.orderId), worker.rec.agentId);
     // Round 85: the SQLite transaction is the commit point, so the arms collapse. Round 93: `complete`

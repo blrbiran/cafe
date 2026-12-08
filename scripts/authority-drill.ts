@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Round 85 (#319 Phase 1): an isolated drill for the single authority. It only ever builds a scratch
-// home under the OS temp directory. It proves the end-to-end path — commit, export, re-import,
+// home under the OS temp directory. It proves the end-to-end path — commit, mirror, no read-back,
 // recovery — and prints one machine-readable line per check. Raw numbers, not a timing gate.
 //
 //   node scripts/authority-drill.ts
@@ -45,6 +45,7 @@ async function main() {
     push({ eventId: "closed-1", host: "drill", at: Date.now(), threadId, orderId, event: { type: "order.closed", status: "done" } } as unknown as ThreadEnvelope);
 
     check("all six events are readable from events", store.readEventsFromSeq(threadId, 0).length === 6);
+    await store.drainJournal(); // Round 95: the JSONL mirror is asynchronous
     check("the export holds the same six events", readFileSync(file, "utf8").trim().split("\n").length === 6);
     check("the close is found", store.readOrderClose(file, orderId)?.eventId === "closed-1");
     const markers = store.readOrderResultMarkers(file, orderId);
@@ -59,13 +60,14 @@ async function main() {
     push(retryDuplicate);
     check("same-id same-json replay is a no-op", store.readEvents(file).length === before);
 
-    // A line an external writer appended to the export file is picked up on the next read.
+    // Round 95: the file is a one-way mirror; a line an external writer appends never reaches the authority.
     const { appendFileSync } = await import("node:fs");
     const orphan = { eventId: "orphan-1", host: "drill", at: Date.now(), threadId, orderId, event: { type: "order.replied", agentId: "a", text: "orphan", final: false } };
     appendFileSync(file, JSON.stringify(orphan) + "\n");
-    check("an external append is re-imported", store.readEvents(file).some((e) => e.eventId === "orphan-1"));
+    check("an external append is not imported", !store.readEvents(file).some((e) => e.eventId === "orphan-1"));
 
-    // The export watermark is honest: nothing lags after the writes above.
+    // The mirror is honest: nothing lags after the writes above.
+    await store.drainJournal();
     const metrics = store.eventsMetrics();
     check("no export lag after the appends", metrics.exportLagSeq === 0, String(metrics.exportLagSeq));
 

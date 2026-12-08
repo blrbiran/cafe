@@ -39,6 +39,7 @@ describe("health metrics", () => {
     const res = await c.ask({ body: "metrics probe", to: "builder" });
     await untilClosed(c, res.threadId, res.orderId);
 
+    await d.daemon.store.drainJournal(); // Round 95: the JSONL mirror is asynchronous
     const h = await health(d.addr);
     expect(h.metrics).toBeDefined();
     expect(h.metrics.threads).toBeGreaterThanOrEqual(1);
@@ -129,6 +130,7 @@ describe("health metrics name their scope (#86)", () => {
     const c = await customer(d.addr);
     const res = await c.ask({ body: "metrics scope probe", to: "builder" });
     await untilClosed(c, res.threadId, res.orderId);
+    await d.daemon.store.drainJournal(); // Round 95: the JSONL mirror is asynchronous
     const healthNow = (await (await fetch(`http://${d.addr}/api/health`)).json()) as any;
     expect(healthNow.startedAt).toBeGreaterThanOrEqual(before - 1000);
     const first = (await fetch(`http://${d.addr}/api/health`).then((r) => r.json())).metrics;

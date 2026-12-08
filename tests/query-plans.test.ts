@@ -11,7 +11,7 @@ import { Store } from "../packages/daemon/src/store.ts";
  * The roadmap promises constant-cost exact reads and commit latency that does not slope with the
  * Thread's length. A wall-clock assertion would be machine-dependent and flaky, so this test pins
  * the property that actually causes the slope: the SQLite query plan. A plan that scans
- * `events_thread_seq` for a whole Thread is the defect; an index seek is the requirement.
+ * the (thread_id, seq) index for a whole Thread is the defect; an index seek is the requirement.
  *
  * This matters because two real regressions shipped exactly this way:
  *   - `MAX(origin_seq)` did not repeat the partial index's predicate, so every append scanned the
@@ -59,7 +59,7 @@ describe("query plans stay index-bounded as a Thread grows (#319 v6 P0)", () => 
       "SELECT COALESCE(MAX(origin_seq), 0) AS n FROM events WHERE thread_id = ? AND origin_host = ? AND origin_host IS NOT NULL AND origin_seq IS NOT NULL",
       "t", "root");
     expect(text).toContain("events_thread_origin_seq");
-    expect(text).not.toContain("events_thread_seq");
+    expect(text).not.toContain("sqlite_autoindex_events_2");
   });
 
   it("reads the last close through per-column indexes, never a Thread scan", () => {
@@ -73,7 +73,7 @@ describe("query plans stay index-bounded as a Thread grows (#319 v6 P0)", () => 
       "t", "o1", "t", "o1");
     expect(text).toContain("events_type_order_seq");
     expect(text).toContain("events_previous");
-    expect(text).not.toMatch(/events_thread_seq \(thread_id=\?\)(?![^|]*(order|type|previous))/);
+    expect(text).not.toMatch(/sqlite_autoindex_events_2 \(thread_id=\?\)(?![^|]*(order|type|previous))/);
   });
 
   it("reads an Order's own events through per-column indexes", () => {
@@ -100,7 +100,7 @@ describe("query plans stay index-bounded as a Thread grows (#319 v6 P0)", () => 
     // Both the Thread's last seq and each assignment check are covered by an index; a missing one
     // turns every append into a scan of the Thread or of `order_assignments`.
     const store = seeded(50);
-    expect(plan(store, "SELECT seq FROM events WHERE thread_id = ? ORDER BY seq DESC LIMIT 1", "t")).toContain("events_thread_seq");
+    expect(plan(store, "SELECT seq FROM events WHERE thread_id = ? ORDER BY seq DESC LIMIT 1", "t")).toContain("sqlite_autoindex_events_2");
     expect(plan(store, "SELECT order_id, thread_id, body_hash, ambiguous FROM order_assignments WHERE assignment_id = ?", "as1")).toContain("sqlite_autoindex_order_assignments");
   });
 });

@@ -55,7 +55,10 @@ describe("team sessions (v4-13)", () => {
     const fresh = await c.ask({ body: "fresh channel message", channel: "shop" });
     expect(fresh.decision).toMatchObject({ targets: [orch.rec.agentId], mode: "unicast" });
     // The whole team is woken only when the sender says so.
-    const all = await c.ask({ body: "stand up", channel: "shop", broadcast: true });
+    // `collect: "all"`: the follow-up below is ambiguous only if all three answered this turn. With
+    // the default grace (60 ms here) a loaded machine closed the turn on the first answer, which is
+    // the Round 92–95 "routes to: <team>" load flake.
+    const all = await c.ask({ body: "stand up", channel: "shop", broadcast: true, collect: "all" });
     expect(new Set(all.decision.targets)).toEqual(new Set([orch.rec.agentId, dev1.rec.agentId, dev2.rec.agentId]));
     await untilClosed(c, all.threadId);
     const followUp = await c.ask({ body: "can you clarify?", threadId: all.threadId });

@@ -68,6 +68,7 @@ function journal(rows: ThreadEnvelope[], options: { trailingLf?: boolean; malfor
   else if (options.trailingLf === false) { /* keep the final line unterminated */ }
   else text += "\n";
   writeFileSync(file, text);
+  store.importJournal(file);
   return file;
 }
 
