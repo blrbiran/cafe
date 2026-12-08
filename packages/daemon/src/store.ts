@@ -182,7 +182,12 @@ export class Store {
     if (known) return known;
     const row = (this.db.prepare("SELECT json_extract(meta, '$.file') AS file FROM threads WHERE thread_id = ?").get(threadId) as { file: string | null } | undefined)
       ?? (this.db.prepare("SELECT file FROM journal_export WHERE thread_id = ?").get(threadId) as { file: string } | undefined);
-    return row?.file && this.fileThreadId(row.file) === threadId ? row.file : undefined;
+    if (row?.file && this.fileThreadId(row.file) === threadId) return row.file;
+    // Review I6: events can commit before their Thread row (a replacement appends before the row is
+    // written); after a crash in between, the file follows from the first event's day, the same
+    // place `threadFile` puts it. No events: the Thread is gone.
+    const first = this.db.prepare("SELECT at FROM events WHERE thread_id = ? ORDER BY seq LIMIT 1").get(threadId) as { at: number } | undefined;
+    return first ? this.threadFile(threadId, first.at) : undefined;
   }
 
   /** Write the mirror's cursor (inside the transaction being opened, or on close). */

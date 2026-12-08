@@ -109,6 +109,22 @@ describe("JSONL one-way mirror (Round 95)", () => {
     expect(ids(file)).toEqual(["t1-o-created", "t1-o-r1", "t1-o-r2", "t1-o-r3"]);
   });
 
+  it("finds the file of events committed before their Thread row after a crash (review I6)", async () => {
+    const { store, home } = open();
+    store.startJournal();
+    const file = store.threadFile("t1", at);
+    // No putThread and no file write yet: only the events are durable when the process dies.
+    store.appendEvent(file, created());
+    store.appendEvent(file, replied(1));
+    crash(store);
+    expect(existsSync(file)).toBe(false);
+    const reopened = new Store(home);
+    cleanup.push(() => reopened.close());
+    reopened.startJournal();
+    await reopened.drainJournal();
+    expect(ids(file)).toEqual(["t1-o-created", "t1-o-r1"]);
+  });
+
   it("truncates a torn last line and continues after the last complete one", async () => {
     const { store, home } = open();
     const file = store.threadFile("t1", at);
