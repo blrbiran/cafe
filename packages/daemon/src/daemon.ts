@@ -117,7 +117,8 @@ import { type CafeConfig, diffConfig, loadConfig, saveConfig } from "./config.ts
 import { HINT_WINDOW_MS, computeHints, identityOf, orderKeywords } from "./hints.ts";
 import { Registry } from "./registry.ts";
 import { LlmRouter, RulesRouter, piComplete, type Router } from "./router.ts";
-import { Store, type MissingEventAuthority, type StoredArtifact } from "./store.ts";
+import { Store, type MissingEventAuthority } from "./store.ts";
+import type { StoredArtifact } from "./store/artifacts.ts";
 import type { HostInviteRecord } from "./store/hosts.ts";
 import { allowsEventAfterClose, prepareEventDisposition } from "./event-preparation.ts";
 import { projectFollowupEvent, recoverFollowupBatch } from "./followup-outcome.ts";
@@ -6424,8 +6425,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const carried = env.event.type === "order.created" || env.event.type === "order.replaced"
       ? env.event.order.attachments : orderReplyView(env.event)?.attachments;
     for (const a of carried ?? []) {
-      if (!a.host || a.host === this.host || this.store.getArtifact(a.id)) continue;
-      this.store.putArtifact({ id: a.id, threadId: env.threadId, host: a.host, name: a.name, mime: a.mime, size: a.size, sha256: a.sha256, createdAt: env.at });
+      if (!a.host || a.host === this.host || this.store.artifacts.get(a.id)) continue;
+      this.store.artifacts.put({ id: a.id, threadId: env.threadId, host: a.host, name: a.name, mime: a.mime, size: a.size, sha256: a.sha256, createdAt: env.at });
     }
     // The Customer's own daemon pulls reply/order blobs in the background, so a
     // download still works after the origin Host goes offline again.
@@ -7787,7 +7788,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!setAside && meta.from.host !== this.host && !this.isRoot) throw new RpcError("not_owner", "delete the Thread on the Host that created it");
     const bytes = this.store.deleteThreads([meta]);
     this.store.deleteAgentSessions([threadId]);
-    this.store.deleteArtifactsForThread(threadId);
+    this.store.artifacts.deleteForThread(threadId);
     this.store.unindexThread(threadId);
     this.metas.delete(threadId);
     this.mirrors.dropMarks([threadId]);
@@ -7816,7 +7817,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.store.deleteAgentSessions(stale.map((m) => m.threadId));
     for (const m of stale) {
       this.metas.delete(m.threadId);
-      this.store.deleteArtifactsForThread(m.threadId);
+      this.store.artifacts.deleteForThread(m.threadId);
       this.store.unindexThread(m.threadId);
       rmSync(join(this.store.home, "artifacts", m.threadId), { recursive: true, force: true });
     }

@@ -771,7 +771,7 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
       createReadStream(local.path).pipe(res);
       return;
     }
-    const stored = daemon.store.getArtifact(id);
+    const stored = daemon.store.artifacts.get(id);
     if (!stored) throw new RpcError("not_found", `unknown attachment ${id}`);
     if (stored.host === daemon.host) throw new RpcError("not_found", `attachment ${id} is no longer on this host`);
     const base = daemon.artifactOrigin(stored.host);

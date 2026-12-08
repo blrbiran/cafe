@@ -3,7 +3,8 @@ import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, rmdirSync, stat
 import { dirname, join } from "node:path";
 import type { Attachment, Order } from "@cafe/protocol";
 import { RpcError } from "@cafe/protocol/peer";
-import type { Store, StoredArtifact } from "./store.ts";
+import type { Store } from "./store.ts";
+import type { StoredArtifact } from "./store/artifacts.ts";
 
 /**
  * Round 88 (#319 v6 P1.2): attachments, one owner.
@@ -72,7 +73,7 @@ export class Artifacts {
   /** A completed upload, before its Order exists. */
   registerStaged(input: { id: string; name: string; mime: string; size: number; sha256: string; uploader?: Attachment["uploader"] }): Attachment {
     const artifact: Attachment = { id: input.id, name: input.name, mime: input.mime, size: input.size, sha256: input.sha256, host: this.deps.host };
-    this.deps.store.putArtifact({ id: input.id, name: input.name, mime: input.mime, size: input.size, sha256: input.sha256, host: this.deps.host, createdAt: Date.now() });
+    this.deps.store.artifacts.put({ id: input.id, name: input.name, mime: input.mime, size: input.size, sha256: input.sha256, host: this.deps.host, createdAt: Date.now() });
     return input.uploader ? { ...artifact, uploader: input.uploader } : artifact;
   }
 
@@ -87,9 +88,9 @@ export class Artifacts {
   inspect(requested: Attachment[], threadId: string): StoredArtifact[] {
     const limits = this.limits();
     if (requested.length > limits.maxCount) throw new RpcError("too_many_attachments", `at most ${limits.maxCount} attachments per Order`);
-    let total = this.deps.store.artifactsForThread(threadId).reduce((n, a) => n + a.size, 0);
+    let total = this.deps.store.artifacts.forThread(threadId).reduce((n, a) => n + a.size, 0);
     return requested.map((req) => {
-      const stored = this.deps.store.getArtifact(req.id);
+      const stored = this.deps.store.artifacts.get(req.id);
       if (!stored || stored.host !== this.deps.host) throw new RpcError("bad_request", `unknown attachment ${req.id}`);
       if (stored.threadId && stored.threadId !== threadId) throw new RpcError("bad_request", `attachment ${req.id} belongs to another thread`);
       total += stored.size;
@@ -106,14 +107,14 @@ export class Artifacts {
         const to = this.path(stored, threadId);
         mkdirSync(dirname(to), { recursive: true });
         renameSync(this.path(stored), to);
-        this.deps.store.putArtifact({ ...stored, threadId });
+        this.deps.store.artifacts.put({ ...stored, threadId });
       }
     }
   }
 
   /** Local blob for an attachment, if this Host holds it. */
   read(id: string): { artifact: Attachment; path: string } | undefined {
-    const stored = this.deps.store.getArtifact(id);
+    const stored = this.deps.store.artifacts.get(id);
     if (!stored) return undefined;
     const path = this.path(stored, stored.threadId);
     if (!existsSync(path)) return undefined;
@@ -139,7 +140,7 @@ export class Artifacts {
   async pull(a: Attachment, threadId: string): Promise<void> {
     if (this.deps.isStopping()) throw new RpcError("not_ready", "daemon is stopping");
     if (!a.host || a.host === this.deps.host) return;
-    const existing = this.deps.store.getArtifact(a.id);
+    const existing = this.deps.store.artifacts.get(a.id);
     if (existing?.threadId === threadId && existsSync(this.path(existing, threadId))) return;
     const base = this.deps.originOf(a.host);
     if (!base) throw new Error(`origin host ${a.host} is not known to this daemon`);
@@ -157,7 +158,7 @@ export class Artifacts {
     const path = this.path(a, threadId);
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, bytes);
-    this.deps.store.putArtifact({ id: a.id, threadId, host: a.host, name: a.name, mime: a.mime, size: a.size, sha256: a.sha256, createdAt: Date.now() });
+    this.deps.store.artifacts.put({ id: a.id, threadId, host: a.host, name: a.name, mime: a.mime, size: a.size, sha256: a.sha256, createdAt: Date.now() });
   }
 
   // ---- pull-later queue (#186) ---------------------------------------------------------------
@@ -220,7 +221,7 @@ export class Artifacts {
   cleanStaged(maxAgeMs = 24 * 3600_000): number {
     const cutoff = Date.now() - maxAgeMs;
     let bytes = 0;
-    for (const a of this.deps.store.stagedArtifacts(cutoff)) {
+    for (const a of this.deps.store.artifacts.staged(cutoff)) {
       const path = this.path(a);
       if (existsSync(path)) {
         bytes += statSync(path).size;
@@ -228,10 +229,10 @@ export class Artifacts {
       } else {
         // #186: the blob is already gone; drop the dead staged row instead of leaving a phantom
         // upload that `doctor` would report as "record but no file" forever.
-        this.deps.store.deleteArtifact(a.id);
+        this.deps.store.artifacts.delete(a.id);
       }
     }
-    this.deps.store.deleteStagedArtifacts(cutoff);
+    this.deps.store.artifacts.deleteStaged(cutoff);
     return bytes;
   }
 
@@ -241,7 +242,7 @@ export class Artifacts {
    * accident. A blob whose name (`<id>-...`) still matches a live artifact row is never an orphan.
    */
   orphans(): { dir: string; files: string[]; bytes: number } {
-    const live = new Set(this.deps.store.allArtifacts().map((a) => a.id));
+    const live = new Set(this.deps.store.artifacts.all().map((a) => a.id));
     const files: string[] = [];
     let bytes = 0;
     const root = join(this.deps.store.home, "artifacts");
@@ -304,6 +305,6 @@ export class Artifacts {
 
   /** Report blobs whose rows exist but whose files are gone (`doctor` uses this). */
   missingBlobs(): StoredArtifact[] {
-    return this.deps.store.reconcileArtifacts((a) => this.path(a, a.threadId)).missingBlob;
+    return this.deps.store.artifacts.reconcile((a) => this.path(a, a.threadId)).missingBlob;
   }
 }

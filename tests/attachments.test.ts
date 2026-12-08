@@ -94,13 +94,13 @@ describe("attachments", () => {
     const d = await startDaemon("pc1");
     cleanup.push(d.stop);
     const up = await upload(d.addr, "orphan.txt", "never attached");
-    const stored = d.daemon.store.getArtifact(up.attachment.id)!;
+    const stored = d.daemon.store.artifacts.get(up.attachment.id)!;
     expect(stored.threadId).toBeUndefined();
     // Age it past the cleanup window.
-    d.daemon.store.putArtifact({ ...stored, createdAt: Date.now() - 48 * 3600_000 });
+    d.daemon.store.artifacts.put({ ...stored, createdAt: Date.now() - 48 * 3600_000 });
     const freed = d.daemon.artifacts.cleanStaged();
     expect(freed).toBeGreaterThan(0);
-    expect(d.daemon.store.getArtifact(up.attachment.id)).toBeUndefined();
+    expect(d.daemon.store.artifacts.get(up.attachment.id)).toBeUndefined();
     const got = await fetch(`http://${d.addr}/api/artifacts/${up.attachment.id}`);
     expect(got.status).toBe(404);
   });
@@ -124,10 +124,10 @@ describe("attachments", () => {
     // A staged row whose blob was already removed must be dropped, not left as a phantom "record but no file".
     const up = await upload(d.addr, "gone.txt", "x");
     rmSync(d.daemon.artifacts.path({ id: up.attachment.id, name: "gone.txt" }));
-    const stored = d.daemon.store.getArtifact(up.attachment.id)!;
-    d.daemon.store.putArtifact({ ...stored, createdAt: Date.now() - 48 * 3600_000 });
+    const stored = d.daemon.store.artifacts.get(up.attachment.id)!;
+    d.daemon.store.artifacts.put({ ...stored, createdAt: Date.now() - 48 * 3600_000 });
     d.daemon.artifacts.cleanStaged();
-    expect(d.daemon.store.getArtifact(up.attachment.id)).toBeUndefined();
+    expect(d.daemon.store.artifacts.get(up.attachment.id)).toBeUndefined();
   });
 
   // #186 (remaining): gc left the emptied `artifacts/<threadId>/` directories behind, and doctor's
@@ -142,8 +142,8 @@ describe("attachments", () => {
     expect(existsSync(strayDir)).toBe(false);
 
     const up = await upload(d.addr, "kept.txt", "x");
-    const stored = d.daemon.store.getArtifact(up.attachment.id)!;
-    d.daemon.store.putArtifact({ ...stored, threadId: "01LOSTFILETHREAD" });
+    const stored = d.daemon.store.artifacts.get(up.attachment.id)!;
+    d.daemon.store.artifacts.put({ ...stored, threadId: "01LOSTFILETHREAD" });
     const check = d.daemon.doctor().checks.find((c) => c.name === "artifacts");
     expect(check?.detail).toContain("01LOSTFILETHREAD");
     expect(check?.next).not.toContain("--download");

@@ -155,7 +155,7 @@ describe("fixture-gated assignment relay", () => {
       .rejects.toMatchObject({ code: "unsupported_capability" });
     expect(root.daemon.thread(first.threadId)?.meta).toMatchObject({ orderId: first.orderId, status: "working" });
     expect(root.daemon.thread(first.threadId)?.events.some(({ event }) => event.type === "order.replaced")).toBe(false);
-    expect(root.daemon.store.getArtifact(attachment.id)?.threadId).toBeUndefined();
+    expect(root.daemon.store.artifacts.get(attachment.id)?.threadId).toBeUndefined();
     expect(readFileSync(root.daemon.artifacts.path(attachment), "utf8")).toBe("验证附件");
     expect(privateWrites).not.toHaveBeenCalled();
   });
@@ -207,7 +207,7 @@ describe("fixture-gated assignment relay", () => {
     try {
       await waitFor(() => attemptedId !== undefined);
       expect(root.daemon.thread(first.threadId)?.meta.orderId).toBe(first.orderId);
-      const before = root.daemon.store.getArtifact(attachment.id)?.threadId;
+      const before = root.daemon.store.artifacts.get(attachment.id)?.threadId;
       const earlyPrivate = privateWrites.mock.calls.length;
       const earlyOwner = ownerWrites.mock.calls.some(([key]) => key === `cancel-owner:${attemptedId}`);
       if (scenario === "upload claimed") {
@@ -236,13 +236,13 @@ describe("fixture-gated assignment relay", () => {
         expect(replaced?.event).toMatchObject({ previousOrderId: first.orderId, order: { attachments: [attachment] } });
         expect(root.daemon.closingEvent(first.threadId, first.orderId)).toMatchObject({ eventId: `${replaced!.eventId}:previous`, event: { status: "cancelled" } });
         expect(events).toContainEqual(expect.objectContaining({ orderId: next.orderId, event: expect.objectContaining({ type: "order.replied", text: "worker says: new round" }) }));
-        expect(root.daemon.store.getArtifact(attachment.id)?.threadId).toBe(first.threadId);
+        expect(root.daemon.store.artifacts.get(attachment.id)?.threadId).toBe(first.threadId);
         expect(publishedBeforeDelivery).toBe(true);
       } else {
         const code = { "upload claimed": "bad_request", "target moved": "assignment_unavailable", "prior closed": "stale_order", drained: "daemon_draining" }[scenario];
         await expect(pending).rejects.toMatchObject({ code });
         expect(root.daemon.thread(first.threadId)?.meta.orderId).toBe(first.orderId);
-        expect(root.daemon.store.getArtifact(attachment.id)?.threadId).toBe(claimant);
+        expect(root.daemon.store.artifacts.get(attachment.id)?.threadId).toBe(claimant);
         expect(ownerWrites.mock.calls.some(([key]) => key === `cancel-owner:${attemptedId}`)).toBe(false);
       }
     } finally {

@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import { DEFAULT_CHANNEL, orderReplyView, threadParticipants, threadParticipantsFromEvents, type AgentRecord, type HostIdentity, type OrderAssignment, type OrderAssignmentReference, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { cacheStatements, threadMeta, type SqliteDb } from "./store/core.ts";
 import { SearchIndex } from "./store/search.ts";
+import { ArtifactRecords } from "./store/artifacts.ts";
 import { HostDirectory, type HostEnrollmentInput, type HostEnrollmentResult } from "./store/hosts.ts";
 import { RecipientInbox } from "./store/inbox.ts";
 import type { RecipientAssignmentReceipt, RecipientAssignmentRecord } from "./store/inbox.ts";
@@ -41,18 +42,6 @@ export function parseEnvelope(line: Buffer | string): ThreadEnvelope | undefined
   const env = value as ThreadEnvelope;
   if (typeof env.eventId !== "string" || !env.event || typeof env.event !== "object") return undefined;
   return env;
-}
-
-export interface StoredArtifact {
-  id: string;
-  /** Unset while the blob is staged, before its Order (and Thread) exists. */
-  threadId?: string;
-  host: string;
-  name: string;
-  mime: string;
-  size: number;
-  sha256: string;
-  createdAt: number;
 }
 
 export type { RecipientAssignmentReceipt, RecipientAssignmentRecord };
@@ -102,6 +91,8 @@ export class Store {
   private readonly inbox: RecipientInbox;
   /** Round 92 (#319 v9 C): Host identities, invites and their redemptions. */
   readonly hosts: HostDirectory;
+  /** Round 92 (#319 v9 C): attachment blob metadata (the blobs themselves live under `artifacts/`). */
+  readonly artifacts: ArtifactRecords;
   /** Round 84: `sqlite` additionally commits every event into the `events` table and answers reads
    * from it for switched threads. `jsonl` (the default) is today's behavior, byte for byte. */
   /** Threads this Store has already checked against `events` (one key lookup per Thread per process). */
@@ -130,6 +121,7 @@ export class Store {
     mkdirSync(join(home, "sessions"), { recursive: true });
     this.db = cacheStatements(new DatabaseSync(join(home, "cafe.db")));
     this.hosts = new HostDirectory(this.db);
+    this.artifacts = new ArtifactRecords(this.db);
     this.inbox = new RecipientInbox(this.db, {
       get: <T>(key: string) => this.getKv<T>(key),
       set: (key: string, value: unknown) => this.setKv(key, value),
@@ -2345,80 +2337,6 @@ export class Store {
   deleteAgentSessions(threadIds: string[]): void {
     const del = this.db.prepare("DELETE FROM agent_sessions WHERE thread_id = ?");
     for (const id of threadIds) del.run(id);
-  }
-
-  putArtifact(a: StoredArtifact): void {
-    this.db
-      .prepare("INSERT INTO artifacts(id, thread_id, host, name, mime, size, sha256, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET thread_id=excluded.thread_id, host=excluded.host, name=excluded.name, mime=excluded.mime, size=excluded.size, sha256=excluded.sha256, created_at=excluded.created_at")
-      .run(a.id, a.threadId ?? null, a.host, a.name, a.mime, a.size, a.sha256, a.createdAt);
-  }
-
-  getArtifact(id: string): StoredArtifact | undefined {
-    const row = this.db.prepare("SELECT * FROM artifacts WHERE id = ?").get(id) as
-      | { id: string; thread_id: string | null; host: string; name: string; mime: string; size: number; sha256: string; created_at: number }
-      | undefined;
-    return row ? { id: row.id, ...(row.thread_id ? { threadId: row.thread_id } : {}), host: row.host, name: row.name, mime: row.mime, size: row.size, sha256: row.sha256, createdAt: row.created_at } : undefined;
-  }
-
-  artifactsForThread(threadId: string): StoredArtifact[] {
-    const rows = this.db.prepare("SELECT * FROM artifacts WHERE thread_id = ? ORDER BY created_at").all(threadId) as {
-      id: string;
-      thread_id: string | null;
-      host: string;
-      name: string;
-      mime: string;
-      size: number;
-      sha256: string;
-      created_at: number;
-    }[];
-    return rows.map((row) => ({ id: row.id, ...(row.thread_id ? { threadId: row.thread_id } : {}), host: row.host, name: row.name, mime: row.mime, size: row.size, sha256: row.sha256, createdAt: row.created_at }));
-  }
-
-  /** Uploads that never became part of an Order, older than `cutoff` (orphan staging cleanup). */
-  stagedArtifacts(cutoff: number): StoredArtifact[] {
-    const rows = this.db.prepare("SELECT * FROM artifacts WHERE thread_id IS NULL AND created_at < ?").all(cutoff) as {
-      id: string;
-      thread_id: string | null;
-      host: string;
-      name: string;
-      mime: string;
-      size: number;
-      sha256: string;
-      created_at: number;
-    }[];
-    return rows.map((row) => ({ id: row.id, host: row.host, name: row.name, mime: row.mime, size: row.size, sha256: row.sha256, createdAt: row.created_at }));
-  }
-
-  deleteStagedArtifacts(cutoff: number): number {
-    return Number(this.db.prepare("DELETE FROM artifacts WHERE thread_id IS NULL AND created_at < ?").run(cutoff).changes);
-  }
-
-  deleteArtifactsForThread(threadId: string): StoredArtifact[] {
-    const rows = this.artifactsForThread(threadId);
-    this.db.prepare("DELETE FROM artifacts WHERE thread_id = ?").run(threadId);
-    return rows;
-  }
-
-  /**
-   * Every artifact row, for reconciliation (#186): a blob with no row (a deleted Thread or a
-   * restored backup) and a row with no blob are both reported. Never deletes.
-   */
-  allArtifacts(): StoredArtifact[] {
-    const rows = this.db.prepare("SELECT * FROM artifacts ORDER BY created_at").all() as {
-      id: string; thread_id: string | null; host: string; name: string; mime: string; size: number; sha256: string; created_at: number;
-    }[];
-    return rows.map((row) => ({ id: row.id, ...(row.thread_id ? { threadId: row.thread_id } : {}), host: row.host, name: row.name, mime: row.mime, size: row.size, sha256: row.sha256, createdAt: row.created_at }));
-  }
-
-  /** Report rows whose blob is missing. `present` lets a test substitute a fake filesystem. */
-  reconcileArtifacts(pathOf: (a: StoredArtifact) => string, present: (path: string) => boolean = existsSync): { missingBlob: StoredArtifact[] } {
-    const missingBlob = this.allArtifacts().filter((a) => !present(pathOf(a)));
-    return { missingBlob };
-  }
-
-  /** Delete one artifact row by id (#186: a staged blob that is already gone leaves a dead row). */
-  deleteArtifact(id: string): void {
-    this.db.prepare("DELETE FROM artifacts WHERE id = ?").run(id);
   }
 
   countAgentEventsBefore(cutoff: number): number {
