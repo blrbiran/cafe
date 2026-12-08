@@ -3,6 +3,7 @@ import { mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import type { Command } from "commander";
 import { expect, it } from "vitest";
 
 /**
@@ -10,38 +11,50 @@ import { expect, it } from "vitest";
  * `--help`, recursively, in registration order, must stay byte-identical — help lists commands in
  * the order they were registered, and the unknown-command suggestions depend on that order too.
  * Paths that depend on the machine (cwd, home) are replaced by placeholders.
+ *
+ * Round 97: rendered in-process from `buildProgram()` (118 `node bin/cafe.js --help` spawns took
+ * 22 s); one spawn checks that the real entry prints the same root help.
  */
 const run = promisify(execFile);
 const BIN = join(import.meta.dirname, "..", "packages", "cli", "bin", "cafe.js");
 const cwd = realpathSync(mkdtempSync(join(tmpdir(), "cafe-tree-")));
 const home = realpathSync(mkdtempSync(join(tmpdir(), "cafe-tree-home-")));
+const env = { COLUMNS: "160", CAFE_HOME: join(home, ".cafe"), HOME: home, NO_COLOR: "1" };
+const scrub = (text: string) => text.split(cwd).join("<CWD>").split(home).join("<HOME>");
 
-async function help(path: string[]): Promise<string> {
-  const { stdout } = await run(process.execPath, [BIN, ...path, "--help"], {
-    cwd, env: { ...process.env, COLUMNS: "160", CAFE_HOME: join(home, ".cafe"), HOME: home, NO_COLOR: "1" },
-  });
-  return stdout.split(cwd).join("<CWD>").split(home).join("<HOME>");
+async function inProcessTree(): Promise<Command> {
+  // Defaults that name the cwd or home are computed when the program is built.
+  Object.assign(process.env, env);
+  process.chdir(cwd);
+  const src = join(import.meta.dirname, "..", "packages", "cli", "src");
+  (await import("../packages/cli/src/context.ts")).initEntry({ main: join(src, "main.ts"), here: src });
+  const { buildProgram } = await import("../packages/cli/src/program.ts");
+  return buildProgram();
 }
 
-function subcommands(text: string): string[] {
-  const at = text.indexOf("\nCommands:\n");
-  if (at < 0) return [];
-  const names: string[] = [];
-  for (const line of text.slice(at + 11).split("\n")) {
-    const m = /^ {2}([a-z][\w-]*)(?:\|[\w-]+)?\b/.exec(line);
-    if (!m) { if (line.trim() === "" ) break; continue; }
-    if (m[1] !== "help") names.push(m[1]!);
-  }
-  return names;
+function help(cmd: Command): string {
+  let text = "";
+  const capture = (c: Command): void => {
+    c.configureOutput({ writeOut: (s) => { text += s; }, getOutHelpWidth: () => undefined as unknown as number });
+  };
+  capture(cmd);
+  cmd.outputHelp();
+  return scrub(text);
 }
 
 it("keeps every command's help, in registration order (#319 v9 E2)", async () => {
+  const program = await inProcessTree();
   const out: string[] = [];
-  const walk = async (path: string[]) => {
-    const text = await help(path);
-    out.push(`=== cafe ${path.join(" ")}\n${text}`);
-    for (const s of subcommands(text)) await walk([...path, s]);
+  const walk = (cmd: Command, path: string[]) => {
+    out.push(`=== cafe ${path.join(" ")}\n${help(cmd)}`);
+    for (const sub of cmd.commands) if (sub.name() !== "help" && !(sub as unknown as { _hidden?: boolean })._hidden) walk(sub, [...path, sub.name()]);
   };
-  await walk([]);
+  walk(program, []);
   await expect(out.join("\n")).toMatchFileSnapshot("fixtures/cli-command-tree.txt");
-}, 180_000);
+});
+
+it("prints the same root help from the real entry", async () => {
+  const { stdout } = await run(process.execPath, [BIN, "--help"], { cwd, env: { ...process.env, ...env } });
+  const program = await inProcessTree();
+  expect(scrub(stdout)).toBe(help(program));
+});

@@ -26,7 +26,7 @@ const PROCESS_TESTS = [
   "assignment-receipt-recovery", "attachments", "background-session", "bridge", "cli-follow-timeout", "cli-init", "cli",
   "codex-tui", "commands", "config-keys", "connector", "daemon-ownership", "daemon-writer-lease", "doctor", "forget-host-cli",
 "lan-https", "mcp", "runtime-probe", "supervisor", "team-path-cli", "team-worker-permissions", "tls-cli",
-  "tls-multi-address", "update",
+  "tls-multi-address", "update", "v4-30-started", "v4-31-cli",
 ].map((name) => `tests/${name}.test.ts`);
 
 export default defineConfig({
