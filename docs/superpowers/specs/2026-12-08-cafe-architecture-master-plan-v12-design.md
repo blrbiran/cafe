@@ -206,6 +206,32 @@ TEXT/复合主键的行表在 SQLite 里是「rowid 表 + 主键自动索引」�
 - 新增：迁移（好文件 → 表 + `.migrated`；坏文件按 §3.5 各自行为）、合并为一个事务的写在中途抛错时两张表都不变、`durably` 在组里先提交组、在 savepoint 里抛错。
 - 门禁：`team-*`、`supervisor*`、`v4-31-running-roster`、`team-relocate`、`team-sync-recovery`、`team-path-*` 全绿；多 Host 4 路并行与 main 对照；perf-p99 交错 A/B 不退化（§3.3 的缓存）。
 
+### 3.8 第二轮评审（只评 §3，`ecc:architect`，2 CRITICAL / 8 IMPORTANT，全部采纳，优先于 §3.1–§3.7）
+
+| # | 发现 | 处置（实现以此为准） |
+| --- | --- | --- |
+| C1 | §3.3 的缓存只在拥有者自己写时失效，看不到其它写者（同一 home 上第二个 Supervisor、测试辅助直接写表） | 缓存键 = `DaemonState.epoch`（**任何**状态写、以及 `durably` 回滚时 +1）+ `PRAGMA data_version`（其它连接的提交）；两者都没变才用缓存。不再需要「写前丢缓存」 |
+| C2 | 坏文件：team-sync 是读时报错（不是构造时）、grants 只影响外部路径相关操作、漏了 `team-sync.dropped.json`；「不迁移」等于读到空表 | kv `stateFile:<name>` 记 `migrated` 或 `corrupt:<原错误>`；对 corrupt 的状态，**每次读**都抛原来的错误，抛错位置与今天一致；只有 write-scopes 与 relocations 在构造时抛。运行中修好文件要到下次启动才生效（写进 handoff） |
+| I1 | 「事务打开时不用缓存」在热路径上等于没有缓存（组一直开到微任务） | 只在 `durably` 的 `fn` 执行期间（Store 标志）不用缓存；组里不会有未提交的状态行（状态写只走 `durably`，它先提交组） |
+| I2 | RosterBook 的 `delete` 只改内存、事后 `save`；非持久 `put` 失败时内存保留 | `deleteMany(keys)` 一次 `durably`；`put` 持久化失败 → 记日志并返回 undefined（不再通知/广播）——行为变化，测试改写 |
+| I3 | `loaded` 与写权限的「文件存在」标记不精确 | `loaded` 只在 `load()` 时读一次 kv；写权限表的**每次**写都置 `rosterWriteScopesBootstrapped` |
+| I4 | 写权限/搬迁的内存副本被就地修改后再保存 | 不留副本，读走 §3.3 缓存并返回拷贝；每个方法只取一次、构造下一状态、`durably` 写入 |
+| I5 | `markRosterTuiReservationsStale` 与 sync 写之间有副作用 | 不合并；只合并搬迁的「写权限 + 搬迁记录」与 `dropTeamRecords` 的「归档 + specs + sync」（后者顺带修掉今天「归档写了、随后抛错」的半写） |
+| I6 | 进程退出回调里的写可能晚于 Store 关闭 | Supervisor 的写在 Store 关闭后记日志并跳过；事件回调里的写 catch 并记日志 |
+| I7 | 很多测试无 daemon 构造 Supervisor | `store` 可选：不传时 Supervisor 在该 home 自开并在 `stopAll` 后关闭（它是该 home 唯一写者）；与运行中 daemon 同 home 的测试传 `daemon.store` |
+| I8 | 映射表按主键顺序会改变 restore 的先后（写权限先到先得） | 映射表用 rowid 表、`ORDER BY rowid`（upsert 不改 rowid，等于 JSON 对象的插入顺序） |
+| minor | runtime 非法 pid、grants 签名、busy_timeout、after-commit 顺序、直接读文件的测试 | 迁移跳过非法 pid 并记日志；grants 改传 Store；陈述 busy 等待；陈述 `durably` 会同步跑 after-commit 队列；测试改用 `readState/writeState` |
+
+### 3.9 阶段 B as built（`6f75b76` + `20027b4`）
+
+按 §3.8 实现。与 §3.8 的差异与补充：
+- `SupervisorOptions.store` 可选：daemon 传自己的 Store；独立构造（测试、`tests/fixtures/supervise.ts`）时 Supervisor 自开该 home 的 Store、迁移该 home 的状态文件、在 `shutdown` 结束时关闭。与运行中 daemon 共用 home 的测试传 `daemon.store`。
+- `save()`/`saveRuntime()`（快照、常在进程回调里写）失败时记日志不抛（评审 I6）；其余状态写失败照旧抛给调用方。
+- `RosterBook` 只依赖窄接口 `RosterStore`（架构边界测试：服务不得引入 `store.ts`）。
+- 4 路并行多 Host 压测发现一个回归并修复：子 Host 连接后的 `setImmediate` publish 可能在 daemon 停止后读 roster 表（「statement has been finalized」未捕获异常）。修复：publish 在 `stopped` 后返回；Store 关闭后缓存读返回最后读到的值。
+- 测试：`tests/helpers.ts` 的 `readState/writeState/hasState` 以原文件名与 JSON 形状读写表；新增 `daemon-state.test.ts`（列表/映射/顺序、`durably`、缓存失效——变异验证过）、`state-files.test.ts`（迁移与逐文件坏文件行为）。
+- 未做：`proc/atomic.ts` 保留（`runtime-probes.json` 缓存仍用它）。
+
 ## 4. 阶段 C：其余（时间允许，按优先级）
 
 1. `team-sessions`「routes to: <team>」在本轮第一次全量里又失败一次（144 ms，断言失败而非超时）：先复现与定位（`superpowers:systematic-debugging`），是测试竞争就修测试，是产品缺陷就修产品。
@@ -249,6 +275,26 @@ TEXT/复合主键的行表在 SQLite 里是「rowid 表 + 主键自动索引」�
 | 3 | A | 112.1 | 95.5 | 145.6 | 155.5 | 439 |
 
 三对方向一致：吞吐 +8–9%，往返 p50 −6–10%，p99 −6–12%。`--pages`：写页 101,754 → 75,299（−26%），COMMIT 次数 4,428 → 3,025（Root 不再为 registry 单独提交）。
+
+### 10.2 全部做完后（阶段 A + 评审修正 + 阶段 B）交错 A/B（同上形状，3 对；外部负载 13–15，噪声较大）
+
+| 对 | 臂 | 单/秒 | 往返 p50 | 往返 p99 | snapshot p50 | 列表 p50 | RSS MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | main | 98.6 | 107.6 | 194.2 | 161.6 | 167.5 | 452 |
+| 1 | round-96 | 105.5 | 99.0 | 164.8 | 153.8 | 149.9 | 436 |
+| 2 | main | 95.1 | 109.1 | 179.4 | 173.0 | 159.7 | 447 |
+| 2 | round-96 | 105.8 | 98.0 | 182.8 | 163.2 | 151.8 | 426 |
+| 3 | main | 96.0 | 108.3 | 167.0 | 179.3 | 159.0 | 454 |
+| 3 | round-96 | 110.1 | 98.3 | 173.1 | 153.7 | 144.9 | 428 |
+
+吞吐 +7–15%，往返 p50 −8–10%，p99 在噪声内（一降两升），snapshot/列表 p50 −5–11%，RSS −4%。阶段 B 不退化。
+
+`--pages` 最终：写语句 108,675 → 71,137（−35%），COMMIT 4,428 → 2,930（−34%），写页 101,754 → 64,908（−36%），每单写页 212 → 135。剩下的页几乎都是功能本身需要的：事件行与其去重/查询索引（45%）、新 Thread 与关单（38%）。
+
+### 10.3 量过、不做
+
+- WAL 自动检查点阈值 1000 / 4000 / 16000 页：交错 2 轮，差异在 2–3% 噪声内（COMMIT 的成本不在检查点）。
+- UI WebSocket 的帧合并：Round 94 的 `batchedFrames` 已覆盖所有 WS 连接（UI 在内），没有现成杠杆。
 
 ## 附录 A：计划审计的做法
 
