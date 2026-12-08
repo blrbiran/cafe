@@ -6,6 +6,15 @@
 
 Cafe 面向单机和小团队，应该可以长期无人值守运行。历史增长不应拖慢新单；断线、普通重启、缓存或搜索投影落后不应要求人来修；授权、交付、关闭和显示状态各有一处可信实现。维持现有 CLI/MCP/Web/Connector/Barista 的用户功能，而不是承诺旧二进制、旧存储布局或所有内部字段永远可互通。不引入多租户、跨 Host 共识、远程 SQL 集群、物理分片或全量历史内存镜像。
 
+## 当前状态（Round 96，2026-12-09；本节优先于下文的旧描述）
+
+下文写于 Round 77–80，那时 JSONL 仍是权威。此后的实际进展以逐轮总纲为准（v6 → v12，`docs/superpowers/specs/2026-12-0*-cafe-architecture-master-plan-v*-design.md`），要点：
+
+- **一个权威：`cafe.db`。** Round 85 起事件以 SQLite 为权威；Round 95 起 `sessions/*.jsonl` 是单向异步镜像（运行时不读回）；Round 96 起 daemon 自有状态（Supervisor 的 specs/进程组/写权限/搬迁/team sync、team rosters、成员路径授权）也在 `cafe.db`，一种状态一张表，旧文件一次性迁移后保留为 `*.migrated`。不迁的只有配置与密钥（`config.yml`、`operator.key`、TLS）和可丢的缓存（`runtime-probes.json`）。
+- **持久等级：`synchronous=NORMAL`**，用户暂不考虑断电安全（v11 §10.4 实测 FULL −14%）。
+- **写路径**：同一回调一次 COMMIT（分组提交 + 出站闸门 + fail-stop）；跨回调分组实测更慢、不做（v11 §10.2）。写放大按逐语句计页（`perf-p99 --pages`）治理，Round 96 每单写页 −36%（v12 §10）。
+- **协议**：已在 Round 94 断代到协议 2。
+
 ## 已由用户拍板的决定（2026-12-05）
 
 1. **产品定位：C 形态。** 按产品化发布设计版本协商、显式迁移状态、可观测性、资源上限和切换前回退；跨代升级允许**一次停写 + 人工确认**。启用新权威并产生新写入后，不承诺无损回退；零接触自动升级不进第一优先级。
