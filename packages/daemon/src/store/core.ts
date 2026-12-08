@@ -27,7 +27,7 @@ export function threadMeta(raw: string): ThreadMeta {
  *
  * Safe because every use is a complete synchronous `run`/`get`/`all` (no `iterate()` is held open
  * across a second use of the same statement). Bounded: SQL with a variable-length `IN (...)` list
- * yields one text per length, so the oldest entry is evicted past `max`.
+ * yields one text per length, so the least recently used entry is evicted past `max`.
  */
 export function cacheStatements(db: DatabaseSync, max = 512): DatabaseSync {
   const compile = db.prepare.bind(db);
@@ -37,8 +37,12 @@ export function cacheStatements(db: DatabaseSync, max = 512): DatabaseSync {
     if (statement === undefined) {
       statement = compile(sql);
       if (cache.size >= max) cache.delete(cache.keys().next().value!);
-      cache.set(sql, statement);
+    } else {
+      // Least recently used goes first (review M3): re-insert a hit so a burst of variable-length
+      // `IN (...)` texts cannot push the hot statements out.
+      cache.delete(sql);
     }
+    cache.set(sql, statement);
     return statement;
   }) as DatabaseSync["prepare"];
   return db;

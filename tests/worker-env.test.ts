@@ -28,6 +28,13 @@ describe("worker environments (#319 v9 E1)", () => {
     expect(env).toMatchObject({ CAFE_DAEMON: "127.0.0.1:4777", CAFE_TOKEN: "daemon-token", CAFE_HEADLESS: "1", CAFE_GUARD_FD: "3", CAFE_GUARD_GRACE_MS: "5000", CAFE_AGENT_RESUME_FILE: "/cafe/agent-identities/x.json" });
   });
 
+  it("does not leak the person's own CAFE_TOKEN when the daemon has none (review M2)", () => {
+    // `CAFE_TOKEN: undefined` overrides the inherited value and spawn drops it. A tidy-looking
+    // `...(token ? { CAFE_TOKEN: token } : {})` would pass the person's token to the worker instead.
+    const env = workerEnv(workerBaseEnv({ addr: "a", token: undefined, graceMs: 1 }, person), {});
+    expect(env.CAFE_TOKEN).toBeUndefined();
+  });
+
   it("never turns a production worker into a probe, whoever set the switch", () => {
     const base = workerBaseEnv({ addr: "a", token: undefined, graceMs: 1 }, person);
     const env = workerEnv(base, { CAFE_PROBE: "1", CAFE_PROBE_OUT: "/x" });

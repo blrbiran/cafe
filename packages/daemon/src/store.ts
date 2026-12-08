@@ -556,7 +556,8 @@ export class Store {
    * Round 92 (#319 v9): the composition root's transaction primitive. Domain modules issue
    * statements and never `BEGIN` (v8 C); a write that spans several statements runs here so it is
    * one commit, not one WAL commit per statement. Re-entrant: inside a transaction the caller already
-   * owns, `fn` simply runs in it.
+   * owns, `fn` simply runs in it — with no SAVEPOINT, so **a tx body must never catch and swallow an
+   * exception from a nested write** (the inner partial writes would commit with the outer one).
    */
   private tx<T>(fn: () => T): T {
     if (this.db.isTransaction) return fn();

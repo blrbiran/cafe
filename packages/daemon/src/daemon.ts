@@ -285,7 +285,11 @@ export interface Timing {
 /** Round 92 (#319 v9 B1): how much of a Thread an outbound view carries; see `Daemon.threadView`. */
 export type ThreadViewClip = "live" | "list" | "detail" | "full";
 
-/** Round 92: kv record of the one-time startup repairs a home has finished (see `recover()`). */
+/**
+ * Round 92: kv record of the one-time startup repairs a home has finished (see `recover()`). It
+ * assumes no older binary writes rows after the mark is set: after running a build from before
+ * Round 92 on this home, delete this key so the next start repairs again (review M5).
+ */
 const STARTUP_REPAIRS_KEY = "startupRepairs";
 const DISCOVERY_MIN_MS = 30_000;
 const DISCOVERY_MAX_MS = 5 * 60_000;

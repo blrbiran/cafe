@@ -30,7 +30,9 @@
 | B1 | `Daemon.threadView(meta, clip)`，档位 `live / list / detail / full` 必填；列表、搜索、snapshot、子 Thread、详情、`full=1` 频道页、WS 推送全部经它；每行只投影一次 | snapshot 46 → 24 ms（同一种子库） | `list` 档幂等（8 类 meta 用例）；snapshot 与 `/api/threads` 同一行逐字段相等；**修复**：`full=1` 页的报告曾被任务投影重新裁剪到 600 字 |
 | P3 | `publishedJson(env)` 发布时编码一次；`Peer.notify(method, params, encodedParams)` 发字节相同的帧；SSE 复用同一字符串；断开的 peer 只清自己订阅的 Thread（反向索引） | 100+100 接收者：0.89 → **0.07 ms** | `tests/fanout-encode.test.ts`：25+25 接收者只编码信封 1 次，帧逐字节相同 |
 | P4 | 有界语句缓存（挂在共享句柄上，领域模块同享，测试里的语句录制器仍看到每次调用）；`putThread` 一个事务、只 SET 变了的列；`tx(fn)` 是组合根唯一事务原语（可重入），替换 14 处手写 BEGIN/COMMIT/ROLLBACK；`importPage` 的提交后工作移出事务（以前提交后出错会被「无事务可回滚」掩盖）；`appendEvent` 少编码一次 | `putThread` 290 → **77 µs**；`getThread` 7 → 3.6 µs；`lastSeq` 17 → 6.5 µs | `write-path-incremental`：活动时间更新的 UPDATE 语句逐字断言；一次元数据写只有 1 个 BEGIN |
-| C | `store/hosts.ts`、`store/artifacts.ts`、`store/agents.ts`、`store/threads.ts` 四个领域；调用点改成 `store.hosts.* / store.artifacts.* / store.agents.* / store.threads.*`，**不留转发**；Store 只保留事务入口（`putThread`、`commitHostEnrollment`、`saveRegistry`、`saveFollowupProjection`、`rebuildChannelStats`、`backfillParticipants`）与跨域的 `deleteThreads` | `store.ts` 2,857 → **1,891** 行 | `architecture-boundaries`（领域不得 import 组合根/daemon）；全量绿 |
+| C | `store/hosts.ts`、`store/artifacts.ts`、`store/agents.ts`、`store/threads.ts` 四个领域；调用点改成 `store.hosts.* / store.artifacts.* / store.agents.* / store.threads.*`，**不留转发**；这几个领域在 Store 上不再有任何转发；Store 对它们只保留事务入口（`putThread`、`commitHostEnrollment`、`saveRegistry`、`saveFollowupProjection`、`rebuildChannelStats`、`backfillParticipants`）。Store 里仍有 events/journal 核心、pending events、kv 与跨域的 `deleteThreads`（评审 M6 更正） | `store.ts` 2,857 → 1,891 行（第二批后 1,765） | `architecture-boundaries`（领域不得 import 组合根/daemon）；全量绿 |
+| E1 | `proc/worker-env.ts`：`sanitizedEnv(home)`、`workerBaseEnv(...)`、`workerEnv(base, own)` 三个纯函数取代 supervisor 里三处手写 env；行为不变（worker 继承完整开发环境，删除探针开关） | — | `tests/worker-env.test.ts` 钉住键集合与覆盖顺序；`token` 未设置时**不得**漏出用户自己的 `CAFE_TOKEN` |
+| C+ | 第二批领域：`store/replication.ts`（复制位置，从不触发 journal 导入）、`store/principals.ts`（调用方凭据主体）；`parseEnvelope` 与行解码移到 `store/core.ts` | `store.ts` → **1,765** 行 | 同上 |
 | D | `api()` 从 69 个分支的 if 链变成 20 行调度器 + `ROUTES` 表：精确路径走 Map，正则按声明顺序；监督者就绪守卫在调度前；处理器不写响应时仍落到旧的 404；operator 检查收成具名 `requireOperator` | — | `tests/api-routes.test.ts`：期望路由列表**从改前 if 链解析得出**，逐条校验新调度与旧首个匹配相同 |
 
 ### 2.1 刻意没做的（附原因）
@@ -73,21 +75,24 @@
 1. **一个服务 = 一块职责 + 它独占的状态**。状态（Map、计时器、游标）随服务搬走；Daemon 不再持有它的字段。
 2. **依赖是显式的窄接口**（`XxxDeps`），只列服务真正读写的 Daemon 事实（例如 `store`、`registry`、`isRoot()`、`log`）。**不允许**把 `Daemon` 整个传进去，也不允许 `import type { Daemon }`。
 3. **不留转发**：外部调用方（`server.ts`、测试）改成 `daemon.digests.x()`；只有承担组合职责的方法（跨两个以上服务）留在 Daemon。
-4. **await 之后写 Store 必须重查 stopped**：服务拿 `stopped(): boolean` 依赖，规则同 Round 91。
+4. **await 之后写 Store 必须重查 stopped**：服务拿 `stopped(): boolean` 依赖，规则同 Round 91（S1–S3 都是同步的；唯一的异步链是 `backfillSearchIndex` 的 `setTimeout` 链，评审 M1）。
+6. **依赖是调用时求值的闭包**（评审 C1）：`takeDialogCancellations: (ch) => this.supervisor?.takeDialogCancellations?.(ch) ?? []`、`notify: (id, m, p) => this.notifyAgent(id, m, p)`。**禁止** `bind` 与构造时读到的值——`supervisor` 在构造之后才赋值，绑定时捕获会让生产摘要里的对话框取消无声消失。门禁：`tests/headless-dialog-observation.test.ts`。
+7. **服务是 Daemon 上的 public `readonly` 字段**（`daemon.digests` / `daemon.hints`），在 `timing`、`log`、`mirrors` 之后创建；`clearBackgroundTimers()` 用 `this.digests?.stop()`（构造中途抛错时服务可能还没创建，评审 I3）。
+8. **共享状态不搬**：被多个服务或 `metrics()` 读的计数（`hintMs/hintRows`、`searchMs`）由服务提供只读访问器，`metrics()` 读访问器（评审 I1/I2）。
 5. **门禁**：`architecture-boundaries` 新增一条——`packages/daemon/src/services/**` 不得 import `daemon.ts`/`server.ts`；每片搬移后 `daemon.ts` 净减少的行数与新文件行数都记账（**搬移不计减量**，v6 评审口径）；全量绿、零 unhandled。
 
 ### 4.2 切分顺序（低耦合先行）
 
 | 片 | 服务 | 搬走的成员（初稿） | 依赖接口（初稿） | 估计 |
 | --- | --- | --- | --- | ---: |
-| S1 | `services/observer-digest.ts` `ObserverDigests` | `emitDigests`、`digestSince/digestSinceThread/digestWaitingSig/digestSeq/digestTakeoverAt/digestTimer`、`setRootOnline(false)` 时的游标前移 | `store.threads`、`registry`、`isRoot/rootOnline`、`host`、`fullLatestReply`、`supervisor.takeDialogCancellations`、`notify(observer, digest)` | ≈250 行 |
-| S2 | `services/retention.ts` `Retention` | `deleteThread`、`prune`、`schedulePrune`、`backfillSearchIndex`、`backfillThreadParticipants`、`search` | `store`、`metas`（读/删）、`artifacts`、`stopped()`、`log` | ≈235 行 |
-| S3 | `services/routing-hints.ts` `RoutingHints` | `ownHints`、`routingHints`、`routingStats`、`hintsFor`、`pushHints`、hints 计时器与缓存 | `store.agents`、`registry`、`children`、`isRoot` | ≈120 行 |
+| S1 | `services/observer-digest.ts` `ObserverDigests` | `emitDigests`、`digestSince/digestSinceThread/digestWaitingSig/digestSeq/digestTakeoverAt/digestTimer`、构造时的游标加载、`rootLost()`（原 `setRootOnline(false)` 的游标前移，Daemon 仍以 `!this.stopped` 守卫调用，评审 I4）、`digestPreview`/`DIGEST_PREVIEW_CHARS` | （评审 I2 重写）`store`（threads + kv）、`registry`、`role()`（isRoot/rootOnline/host）、`reachable(rec)`（agents/children 合成）、`fullLatestReply`、`takeDialogCancellations`、`notify`、`log` = 8 | ≈260 行 |
+| S2 | （评审 I1 拆分）`services/retention.ts` `Retention`：`search`（返回或记录 `lastSearchMs`）、两个 backfill、prune 计时器、backfill 的 `setTimeout` 链（`stop()` 清理）。`deleteThread`/`prune` 的开放 Order 检查、`metas.delete`、`mirrors.dropMarks`、`hints.invalidate()` **留在 Daemon** | — | `store`、`registry`、`config.retention`、`stopped()`、`log` | ≈180 行 |
+| S3 | `services/routing-hints.ts` `RoutingHints` | `ownHints`、`routingHints`、`hintsFor`、`pushHints`/`pushTo(peer)`、`invalidate()`、`setRootHints()`、`cost()`、`localHints/localHintsAt/hintsDirty/rootHints/pushedHints/hintMs/hintRows`、hints 计时器。`routingStats` 是无状态查询，**不搬**（评审 I2） | `store.agents`、`role()`（isRoot/rootOnline）、`children()`、`learn()`、`stopped()`、`log`、`intervalMs` = 7 | ≈130 行 |
 | S4 | `services/names.ts` `DisplayNames` | Identity 段（显示名、别名、冲突检查、远程改名） | `registry`、`daemonRecords`、`uplink/children`、`store.kv` | ≈485 行 |
 | S5 | `teams/team-service.ts` | Teams 段去掉 S1 后的 roster/CAS/成员解析 | 约 15 个依赖——**先写依赖清单，超过 15 个就再拆** | ≈1,000 行 |
 | S6 | `peers/`（direct links、uplink、root side） | 耦合最高（Core 40+），留到 S1–S5 之后 | — | — |
 
-**本轮只做 S1–S3**（低耦合、状态清晰）。S4–S6 在下一轮按同一规则推进。
+**本轮做 S3 与 S1**（S2 拆分后的 `Retention` 放下一轮：它要先把 Daemon 侧保留的组合逻辑写清楚）。S4–S6 在下一轮按同一规则推进。
 
 ### 4.3 风险与处置
 
@@ -100,7 +105,7 @@
 
 ## 5. E 段：supervisor / cli
 
-- **E1 worker env 一处构造**（拍板 a：继承完整开发环境）：`supervisor.ts` 现在有 3 处 env 组装（构造器 `this.env`、`startWorker` 合并、`sanitizedEnv` 探针）。收成 `proc/worker-env.ts` 的 `workerEnv(base, extra)` 与 `probeEnv(home)` 两个纯函数，**行为不变**（仍是 `...process.env` + cafe 变量；仍删除 `CAFE_PROBE`/`CAFE_PROBE_OUT`）。这是给拍板 b（限定范围 token）留的唯一接缝。门禁：纯函数单测钉住两份 env 的键集合。
+- **E1 已完成**（见 §2）。已知项留给拍板 b：非 team worker 也会继承 daemon 进程自身环境里的 `CAFE_TEAM_*` 等 `CAFE_*` 变量（评审 M2）。
 - **E2 cli 命令组**：`cli/main.ts` 3,173 行、105 个命令。按命令名前缀拆到 `cli/commands/*.ts`，`main.ts` 只留解析与分发。机械但面大，**下一轮**做（需先列出命令 → 文件的映射表并评审）。
 
 ## 6. 明确不做 / 必须等人
@@ -114,6 +119,25 @@
 - **性能**：本轮兑现的是「启动不随历史变坏」（4.3 s → 0.94 s @20k）、「扇出不随接收者数变坏」（12×）、写路径单点 3.8×、点读 2–2.5×。不宣称全仓 100×。
 - **减量**：领域拆分与服务化是**搬移**，不计减量；真实减量来自删掉的重复（14 处事务模板 → 1，4 份行映射 → 1，4 份 operator 检查 → 1，两个手写语句缓存 → 0，`api()` 的 if 链 → 表）。
 
-## 9. 独立评审记录
+## 9. 独立评审记录（2026-12-08，Round 92）
 
-（待评审后填写。）
+评审者：独立子代理（`ecc:architect`，只读），逐条对码。结论：§4 照原文无法落地——S1–S3 的依赖清单不全，S2 与「不留转发」规则冲突，并有一处会无声删掉生产功能的接线方式。全部采纳。
+
+| # | 严重度 | 发现 | 处置 |
+| --- | --- | --- | --- |
+| C1 | CRITICAL | `supervisor` 在构造后才赋值；若 S1 在构造时捕获 `takeDialogCancellations`/`notifyAgent`（`bind` 或读值），生产摘要的 `headlessDialogCancellations` 无声消失，测试的 spy 也看不到调用 | §4.1 规则 6：依赖是调用时求值的闭包，禁止 `bind`；`headless-dialog-observation` 为门禁 |
+| I1 | IMPORTANT | S2 的 `deleteThread`/`prune` 写 Daemon 的 `metas`、调 `mirrors`、读 `tracking`、置 S3 的 `hintsDirty`；`search` 写 `metrics()` 读的 `searchMs` | S2 拆分：组合逻辑留 Daemon，`Retention` 只拿自己的状态；推迟到下一轮 |
+| I2 | IMPORTANT | 三份依赖表不全（S1 还读 `agents/children`、`timing`、`kv`；S3 不读 `registry` 却要 `rootOnline/stopped/learn`、拥有 `rootHints/hintMs/hintRows`） | 表按代码重写，相关读合成一个依赖以守住 ≤8；S3 增加 `invalidate/setRootHints/cost/pushTo`；`routingStats` 不搬 |
+| I3 | IMPORTANT | 构造中途抛错时 `clearBackgroundTimers()` 调服务 `stop()` 可能 TypeError 掩盖真错；游标加载早于 `timing` | 规则 7：可选链 `stop()`；服务在 `timing` 之后创建、计时器在原位置启动 |
+| I4 | IMPORTANT | `setRootOnline(false)` 的游标前移依赖 `!this.stopped`，否则 ws 关闭回调里写已关闭的库 | Daemon 保留守卫，调用 `digests.rootLost()` |
+| I5 | IMPORTANT | E1 已在工作区实现，spec 名称与之不符 | 移入 §2，用真实函数名；已单独提交 |
+| I6 | IMPORTANT | `hints-timer-stop` 写 `daemon.hintsDirty/localHintsAt`，搬走后会无声失效；`digestPreview` 被测试 import | 服务为 public readonly 字段；同一 commit 把这些测试改到 `daemon.hints`；`digestPreview` 随 S1 搬，不从 daemon.ts 再导出 |
+| M1 | MINOR | `backfillSearchIndex` 的 `setTimeout` 链 `stop()` 不跟踪 | 随 `Retention`（下一轮）处理 |
+| M2 | MINOR | `token` 未设置时 `CAFE_TOKEN: undefined` 覆盖继承值，spawn 时丢弃——正确，但无测试钉住；「整洁化」成条件展开会漏出用户 token | 加用例；`CAFE_TEAM_*` 继承记为拍板 b 的已知项 |
+| M3 | MINOR | 语句缓存是 FIFO 不是 LRU，变长 `IN` 文本会挤掉热语句 | 命中时 delete+set（LRU） |
+| M4 | MINOR | `tx()` 嵌套不用 SAVEPOINT：外层 catch 内层异常后继续，会提交内层部分写入 | 写入 `tx` 注释：tx 体内不许 try/catch 吞异常（逐个核对现有 tx 体，没有） |
+| M5 | MINOR | `startupRepairs` 假定不降级运行 | 注释写明：降级后再升级需删除该 kv 键（不支持降级写入） |
+| M6 | MINOR | §2 C 的措辞夸大（Store 仍有大量非事务方法） | 已改 |
+| M7 | MINOR | 调度器「无响应落 404」只被首个匹配用例间接钉住 | `api-routes` 加 `PUT /api/baristas` → 404 用例 |
+
+**评审确认无误**：行数；`threads` 11 个二级索引；只 SET 变化列的 UPDATE 正确且 `threads` 无触发器；语句缓存在现有用法下安全（无 `iterate`/`setReadBigInts` 等有状态修改，被淘汰的语句对持有者仍有效，录制器仍看到每次调用）；`tx` 之外无裸 `BEGIN`；404 回落不影响流式/异步处理器（都在首个 await 前 `writeHead`）；P1 标记只在无错误时写；`digestSince*` 只在 daemon.ts 内读；没有测试 spy S1–S3 方法的 prototype。

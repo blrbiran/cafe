@@ -93,6 +93,19 @@ describe("the API route table (#319 v9 D)", () => {
     expect(apiRouteList()).toEqual(BEFORE);
   });
 
+  it("answers a method a `*` route does not serve with the if-chain's final 404 (review M7)", async () => {
+    const { startDaemon } = await import("./helpers.ts");
+    const d = await startDaemon("routes-404", { mode: "root" });
+    // A present supervisor, so the request gets past "supervisor disabled" to the method checks.
+    (d.daemon as unknown as { supervisor: unknown }).supervisor = { list: () => [], shutdown: async () => {} };
+    try {
+      const res = await fetch(`http://${d.addr}/api/baristas`, { method: "PUT", headers: { "content-type": "application/json" }, body: "{}" });
+      expect(res.status).toBe(404);
+    } finally {
+      await d.stop();
+    }
+  });
+
   it("resolves every route the way the if-chain's first match did", () => {
     for (const entry of BEFORE) {
       const space = entry.indexOf(" ");
