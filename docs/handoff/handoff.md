@@ -263,9 +263,12 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
-### Round 93 — events/journal 核心：每个事件一次提交（#319，spec 经独立评审）
+### Round 93 — #319 写路径：每事件一次提交 → 搜索追赶投影 → 分组提交 + 出站闸门 + fail-stop → 索引审计（四批，均已合并并推送）
 
-- **Resume here.** 先看 [events/journal 核心 spec](../superpowers/specs/2026-12-08-events-journal-core-design.md)（§2 是不变的崩溃顺序契约，§6 是评审逐条采纳）。接手时现查 `git log --oneline -10`、`git status -sb`。
+- **状态快照（接手先核对，不要照抄 HEAD）：** 四批都已合并到本地 main 并推送到 origin/main（用 `git rev-list --left-right --count main...origin/main` 确认为 `0 0`）；最新合并提交的标题是 “merge: Round 93 batch four …”，其后只有 handoff 文档提交。本地仍保留已合并的 `round-93a`…`round-93d` 分支和若干 `.claude/worktrees/agent-*` 旧工作树，未经用户同意不要删除。daemon 已用第四批代码重启（health ok，`/api/metrics` 导出积压 0、`exportFailures` 0）。**没有待用户拍板的事项。**
+- **阅读顺序：** [events/journal 核心 spec](../superpowers/specs/2026-12-08-events-journal-core-design.md)（§2 崩溃顺序契约）→ [写放大 spec](../superpowers/specs/2026-12-08-write-amplification-design.md)（搜索追赶投影，§5 评审与实测）→ [分组提交 spec](../superpowers/specs/2026-12-08-group-commit-design.md)（§7 as built 是现状，§3 是未采用的更激进版本）→ [本轮执行账本](../superpowers/plans/2026-12-08-round-93-execution.md)；ADR-0008/0009 是本轮两项拍板。
+- **新代码的不变量（改动前必读）：** ① 任何带事件 id 的出站字节都必须经过 daemon 的 `outboundGate`（`Peer.send` 是唯一帧出口，HTTP/SSE 由 `server.ts` 的 `gateResponse` 包住），闸门在 COMMIT 之后、提交后回调（JSONL 导出）之前打开——别把开闸挪到导出之后（第三批的负载回退就是这个原因）。② 事务内不得发布：`consumeRecordedEvent` 在“处于事务但不在分组”时抛错。③ 提交后回调（导出、导出积压、搜索调度、Thread 文件删除）都走 `store.afterCommit`，ROLLBACK 时丢弃；调用方不能假设返回时文件已导出。④ 搜索只由带 `searchAddressOf` 的 Store（daemon）按 `searchRowid` 水位追赶；Connector CLI 的 Store 从不索引。⑤ 分组 COMMIT 失败 → `RunOptions.onFatal`（默认退出码 70），测试里注入 `onFatal`。
+- **第一批：** 详见 [events/journal 核心 spec](../superpowers/specs/2026-12-08-events-journal-core-design.md)（§6 是评审逐条采纳）。
 - **做了什么：** `Store.transaction` 嵌套改为 SAVEPOINT（去掉了「tx 体内不得吞嵌套写异常」这条隐患）；`Store.afterCommit` 让导出在最外层 COMMIT 之后执行、ROLLBACK 时丢弃；导出水位不再单独 UPDATE，而是留在内存、由下一个事务顺带写入（关闭时也会写；没有空闲定时器），热路径读穿内存值；`writeRecordedEvent` 的持久部分（追加、搜索索引、附件行、跟进投影、创建/关闭时的 `putThread`）合成一个事务，`order.replaced` 除外（它的 `finishTracking` 可能先发布）。发布仍在提交之后，`consumeRecordedEvent` 在事务内被调用会直接抛错（守卫）。
 - **实测（计数门禁，不计时）：** 一次本地 Order 往返 7 个事件，提交 27 → **11** 次（每事件 3.86 → 1.57；事件路径正好 1 次，其余 4 次是注册表保存和发布阶段的结果行）。`tests/commits-per-event.test.ts` 按语句断言形状。
 - **语义变化（有意、更严格）：** 追加之后的步骤失败时，事件与其投影一起回滚，不再出现「已提交但调用失败」。以前靠「追加后抛异常」模拟崩溃的 4 个测试改为在提交之后（`consumeRecordedEvent`）模拟；`host-assignment-relay` 的 `complete` 分支现在与 `unwritten` 相同（回滚、换新 id 重试）。崩溃恢复代码不变，仍有用例覆盖。
@@ -287,8 +290,9 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
   - **`order.replaced` 的持久部分并入分组：** 替换事件的追加仍独立成单元（`finishTracking` 会发布嵌套事件，被发布事件所在的 savepoint 必须先释放，否则之后回滚会留下指向已不存在行的帧），其后的 meta/投影/`putThread` 在组内执行，不再逐条自动提交。
   - **门禁（第四批后）：** 全量 326 文件 / 1,940 通过（1 次 `team-sessions`「routes to: <team>」在全量负载下失败，单独连跑 5/5 通过、4 路并行压测 4/4 通过，记为已知负载偶发家族）；六个多 Host 测试文件 × 4 路并行 4/4 全绿；`routing:eval` 67/67；`authority-drill` 11/11；`test:release` 19/19。
   - **外部写入者的边界（记录）：** 分组之后本进程只导出已提交的行；若外部写入者在 daemon 已重试之后补上一整行被回滚事件，导入会把它当作第二条分配（导入行为未变，只是该夹具的时序变了；`host-assignment-relay` 的 `no-newline` 分支并入 `complete`）。
-- **门禁：** 全量 324 文件 / 1,934 通过 / 2 跳过；typecheck（含 scripts）；`routing:eval` 67/67；`authority-drill` 11/11；`test:release` 19/19。
+- **门禁（第一批后，历史记录；最新见第四批）：** 全量 324 文件 / 1,934 通过 / 2 跳过；typecheck（含 scripts）；`routing:eval` 67/67；`authority-drill` 11/11；`test:release` 19/19。
 - **下一轮入口：** ① 观察生产 daemon 上分组提交（`fatal: group commit failed` 日志、`/api/metrics` 导出积压）；② `team-sessions` 负载偶发家族（Round 92 起多次出现，先保留失败输出再查）；③ teams G3（supervisor 接管）；④ 命名（ADR-0007 已定 `displayName/aliases` 归属，剩代码收口）；⑤ Supervisor 类；⑥ 重新跑 `perf-p99 --profile` 找下一个杠杆（写页已降到 12.2/事件）。
+- **建议技能：** 排查 ①② 先用 `superpowers:systematic-debugging`（`team-sessions` 失败时先保留完整输出）；新杠杆/新功能按惯例 spec → 独立评审（`superpowers:requesting-code-review`）→ 实现（`superpowers:test-driven-development`），收尾前 `superpowers:verification-before-completion`；性能对比用交错 A/B（基线工作树需自带 `node_modules`，`@cafe/*` 链接指向该工作树的 `packages`）。
 
 ### Round 92 — #319 v9（启动/读/扇出热点 + 统一出站视图 + store 十个领域 + 路由表 + daemon.ts 四个服务 + cli/supervisor 拆分 + 债务门禁，含两次独立评审）
 
