@@ -263,6 +263,40 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 95 — #319 v11：JSONL 单向异步镜像 → 删死表与重复索引 → `team-sessions` 偶发根因（已合并到 main 并推送）
+
+- **状态快照（接手先核对，不要照抄 HEAD）：** `round-95` 以一个 merge 提交并入 main 并推送，其后只有本 handoff 的文档提交；`git rev-list --left-right --count main...origin/main` 应为 `0 0`。`round-95` 与上一轮的 `round-94a/b/c`、B 段工作树都已按用户要求删除，被删分支的提交 id 记在 `.git/worktree-backups-2026-12-08/deleted-branches-round95.txt`。剩下 3 个 `.claude/worktrees/agent-*` 和 `round-65-event-index`、`round-70-child-facts-experiment` **未合并**，没动。daemon 已用新代码重启：health ok、协议 2；重启前把 `~/.cafe/cafe.db*` 备份到 `~/.cafe/backups/round-95-<时间>/`；一次性迁移日志「imported 46 changed legacy file(s), 46 Thread(s) to catch up, 85 ms」；之后逐 Thread 核对 60/60 个文件与数据库逐条一致、`exportLagSeq` 0、失败 0、冲突 0。
+- **阅读顺序：** [v11 总纲](../superpowers/specs/2026-12-08-cafe-architecture-master-plan-v11-design.md)（§0 拍板、§9 独立评审 3 CRITICAL / 12 IMPORTANT 全采纳且优先于 §3–§5、§3.7 as built、§10 实测与决定）→ [Round 95 账本](../superpowers/plans/2026-12-08-round-95-execution.md)。ADR-0003 加了「修订」节；ADR-0008 加了「worker token 不做」节。
+- **用户拍板（本轮）：** 「都按建议」：① JSONL 改为单向、异步镜像，手工改文件不回流；② daemon 状态文件并入 SQLite；③ 跨回调分组提交 + 单一写路径，COMMIT 前的进程启停可接受；④ worker 限定范围 token 不做。②③ 实测后**未做**（见下），需要用户知悉。
+- **新的不变量（改动前必读）：**
+  1. `cafe.db` 是唯一权威。`sessions/*.jsonl` 只由 `journal-mirror.ts` 写，运行时从不读回；`Store.importJournal(file)` 是唯一显式入口（迁移与测试夹具）。测试里写了 JSONL 夹具就要调它；断言文件内容前先 `await store.drainJournal()`。
+  2. 镜像只在连接上**没有开着的事务**时读（否则会读到组里未提交的行），由下一次 COMMIT 的 `mirror.committed()` 唤醒；fd 只在进行中的 I/O 结束后关闭；删除 Thread 的游标下限在删除事务内取。
+  3. 一次性迁移只在 daemon 构造时 `store.startJournal()` 跑（持写者租约）；普通 `new Store()`（connector CLI、测试）从不导入。旧 `journal_export` 列保留不用。
+  4. **停止时不 drain 镜像**：未写的行由下次启动按持久游标 + 文件尾部续写。别在 `runDaemon` 清理里加 `await drainJournal()`（试过：改变停止时序，暴露测试里 undici 复用旧 daemon 的 keep-alive 连接）；也别把关 server 提前到 `daemon.stop()` 之前（daemon 会把断开的 agent 当离线处理，在途 Order 被改状态）。
+  5. Round 93/94 的不变量照旧：出站字节过闸门、闸门在 COMMIT 之后开、事务内不发布、提交后的工作走 `store.afterCommit`、追加路径用 `appendEvent` 返回的 seq。
+- **结果：**
+  - 性能（交错 `perf-p99` 全量，main ↔ P1，3 对，方向一致）：吞吐 79.5/74.5/80.2 → 92.5/97.6/92.8 单/秒；往返 p50 130/139/133 → 114/108/114 ms；p99 242/305/225 → 190/171/198 ms。来源：主线程不再做 JSONL 同步文件 I/O，读路径不再每次 `stat`，追加不再每事件写 `journal_export`。
+  - 删除：6 张自 Round 85 起无人读写的投影表；与 `UNIQUE(thread_id, seq)` 完全重复的 `events_thread_seq` 索引（每次追加白写一份 B 树）；`journal-append.ts`、导出水位/积压/签名/前缀哈希/重导入整套；`export-lag`/`append-fds`/`append-io-cost` 三个测试文件。`threadFile` 改为每个日期目录每进程一次 `mkdirSync`。
+  - 修复：`Store.logMessage` 之前从未接线（导出失败一直无日志）；迁移遇到坏文件（目录、不可读）跳过并记日志，不阻止启动。
+  - **`team-sessions`「routes to: <team>」负载偶发的根因已查清并修复**：测试用 `graceMs: 60`，负载下广播在第一个最终回答后就关闭，后续追问正确地只路由给那一个回答者。改为该次广播 `collect: "all"`。修前分支 4 路并行 3/4 失败，修后 12/12 通过。
+  - 门禁：typecheck（含 scripts）；全量 326 文件 / 1,928 通过 / 2 跳过；`routing:eval` 67/67；`authority-drill` 11/11；web check+build；`test:release` 19/19；六个多 Host 文件 × 4 路并行：修复后分支 12/12。
+- **实测后没做（详见 v11 §10）：**
+  - **P3 跨回调分组提交**：在 P1 上只把提交点改成 `setImmediate`，交错 3 对吞吐全部更低（74/84/82 对 98/89/92）、p50 全部更高。组持有更久 → 闸门扣住出站字节更久，省下的 COMMIT 抵不过排队。
+  - **P2 状态文件并入 SQLite**：它的主要理由是给 P3 扫清前提；P3 不做后现状正确，按评审 I8/I9 正确实现还要写穿透 + savepoint 撤销日志，没有性能收益、技术债大致持平。
+  - **`synchronous=FULL`**：中位吞吐 −14%（−4/−14/−24%），超过 5% 门槛，保持 NORMAL（进程崩溃不丢已提交数据；断电/内核崩溃可能丢最后若干组）。macOS 上 FULL 也不刷盘缓存。
+  - 关闭 WAL 自动检查点：无收益（WAL 变长后读变慢）。
+  - P4（Identity/Teams 服务化）：按 v9 实测 Identity 依赖 33 个 Daemon 成员，超过「≤15」规则，推迟。
+- **等用户拍板（下一轮入口）：**
+  1. `synchronous`：接受 NORMAL 的持久性陈述，还是为断电安全付约 14%（以及是否要 `fullfsync`）。
+  2. P2「一个权威」本身是否仍要做（无性能收益，主要是把 7 个 daemon 状态文件 + `team-path-grants.json` 并入 `cafe.db`）。
+  3. 下一个性能杠杆（剖析：COMMIT 仍占窗口 16.5%）：每次 COMMIT 写的页数，主要是 `threads` 的 10 个索引与每事件的 meta/跟进投影写入；需要先做逐语句计页再定。
+- **仍待用户的事（上一轮遗留）：** 三个 TUI 会话 cafe#1、orca#1、issuemd#1 重启一次 pi/omp（协议 2）；用户说会陆续重启。
+- **建议技能：** 新杠杆先 spec → 独立评审（`superpowers:requesting-code-review`）→ 实现（`superpowers:test-driven-development`）；性能对比用交错 A/B（基线工作树需自己 `npm install`，**不能**软链主仓库的 `node_modules`，否则 `@cafe/*` 指回主仓库的 `packages`）。
+- **Dogfooding 台账建议（纯文本，便于转给测试者）：**
+  - 行为变化（建议在台账备注）：`~/.cafe/sessions/<日期>/<threadId>.jsonl` 现在是数据库的只读镜像，通常落后几十毫秒；手工编辑或追加这些文件不会再改动 cafe 的数据。待测试者复测：发一个 Order 后 `grep` 该 Thread 的 JSONL 能看到全部事件；手工往文件末尾追加一行后，Web/CLI 里看不到这一行。
+  - 新问题（建议登记并标为已修）：daemon 的存储诊断日志（JSONL 导出失败等）以前从未写进 `daemon.log`。证据：`Store.logMessage` 在 `daemon.ts` 里接线，迁移日志已出现在本机 `daemon.log`。
+  - 本轮未处理既有台账条目；`team-sessions` 负载偶发已在测试侧修复（不是产品缺陷）。
+
 ### Round 94 — #319 v10：每事件热点 → 协议 2 断代与删除 → 去重 → 测试脚手架（已合并到 main 并推送）
 
 - **状态快照（接手先核对，不要照抄 HEAD）：** `round-94a`（A 段）→ `round-94c`（C/D 段，已合入 B 段的 `round-94b`）以一个 merge 提交并入 main 并推送；merge 之后只有 handoff 文档提交。用 `git rev-list --left-right --count main...origin/main` 确认为 `0 0`。本地保留 `round-94a/b/c` 三个已合并分支和 B 段子代理的工作树 `.claude/worktrees/agent-acf35924215b9bda3`（上一轮已合并的分支与工作树已按用户要求删除，未提交改动的补丁与被删分支的提交 id 备份在 `.git/worktree-backups-2026-12-08/`）。daemon 已用新代码重启：health ok，`protocolVersion` 2，导出积压 0，无 `fatal: group commit failed`。
