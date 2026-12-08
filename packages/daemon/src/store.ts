@@ -90,7 +90,7 @@ export class Store {
    * the writer lease) ever schedules it; its cursor rides the next transaction (`flushMirrorCursor`).
    */
   readonly mirror: JournalMirror;
-  /** The mirror file each Thread appended in this process maps to (one `journal_export` upsert each). */
+  /** The mirror file of each Thread this process appended to or imported (memory only, Round 96 A6). */
   private readonly mirrorFiles = new Map<string, string>();
   private mirrorCursorDirty = false;
   /** A mirror kick is already queued for the open transaction's COMMIT. */
@@ -149,11 +149,23 @@ export class Store {
         this.db.prepare("SELECT rowid AS r, thread_id AS threadId, seq, json FROM events WHERE rowid > ? ORDER BY rowid LIMIT ?").all(rowid, limit) as unknown as MirrorRow[],
       threadRowsAfter: (threadId: string, seq: number, limit: number) =>
         this.db.prepare("SELECT rowid AS r, thread_id AS threadId, seq, json FROM events WHERE thread_id = ? AND seq > ? ORDER BY seq LIMIT ?").all(threadId, seq, limit) as unknown as MirrorRow[],
-      fileOf: (threadId: string) =>
-        this.mirrorFiles.get(threadId) ?? (this.db.prepare("SELECT file FROM journal_export WHERE thread_id = ?").get(threadId) as { file: string } | undefined)?.file,
+      fileOf: (threadId: string) => this.mirrorFileOf(threadId),
       seqOf: (threadId: string, eventId: string) => this.seqOf(threadId, eventId),
       end: () => this.eventsEnd(),
     };
+  }
+
+  /**
+   * Round 96 (#319 v12 A6): a Thread's mirror file is its row's `meta.file`. Appends only remember it
+   * in memory (no write per Thread per process); a home from before Round 96 may still name a file
+   * only in `journal_export`.
+   */
+  private mirrorFileOf(threadId: string): string | undefined {
+    const known = this.mirrorFiles.get(threadId);
+    if (known) return known;
+    const row = (this.db.prepare("SELECT json_extract(meta, '$.file') AS file FROM threads WHERE thread_id = ?").get(threadId) as { file: string | null } | undefined)
+      ?? (this.db.prepare("SELECT file FROM journal_export WHERE thread_id = ?").get(threadId) as { file: string } | undefined);
+    return row?.file && this.fileThreadId(row.file) === threadId ? row.file : undefined;
   }
 
   /** Write the mirror's cursor (inside the transaction being opened, or on close). */
@@ -199,7 +211,7 @@ export class Store {
           }
         }
         if (this.lastSeq(row.threadId) > (row.exported ?? 0)) {
-          if (this.mirrorFiles.get(row.threadId) !== row.file) this.transaction(() => this.rememberMirrorFile(row.threadId, row.file!));
+          this.mirrorFiles.set(row.threadId, row.file);
           behind.push(row.threadId);
         }
       }
@@ -1050,19 +1062,13 @@ export class Store {
           this.db.prepare("INSERT OR IGNORE INTO event_assignments(event_id, thread_id, assignment_id, order_id, body_hash) VALUES (?, ?, ?, ?, ?)")
             .run(env.eventId, env.threadId, assignment.assignmentId, env.orderId, bodyHash);
         }
-        // Round 95: the mirror finds a Thread's file here; one upsert per Thread per process.
-        if (this.mirrorFiles.get(threadId) !== file) this.rememberMirrorFile(threadId, file);
+        // Round 96 (A6): remembered in memory only. A rolled-back append leaves the same Thread ->
+        // file pair behind, which is still true (the path is the Thread's).
+        if (!this.mirrorFiles.has(threadId)) this.mirrorFiles.set(threadId, file);
       }
     });
     if (!duplicate) this.queueMirrorKick();
     return appendedSeq;
-  }
-
-  /** Record where a Thread's mirror file is; the memory map follows only once the row commits. */
-  private rememberMirrorFile(threadId: string, file: string): void {
-    this.db.prepare("INSERT INTO journal_export(thread_id, file, updated_at) VALUES (?, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET file = excluded.file, updated_at = excluded.updated_at")
-      .run(threadId, file, Date.now());
-    this.afterCommit(() => this.mirrorFiles.set(threadId, file));
   }
 
   /** Once per commit: wake the mirror and the search catch-up for the rows this commit added. */
@@ -1195,7 +1201,7 @@ export class Store {
         }
         imported++;
       }
-      if (imported) this.rememberMirrorFile(threadId, file);
+      if (imported) this.mirrorFiles.set(threadId, file);
       return { imported, conflicts };
     });
   }
@@ -1290,25 +1296,6 @@ export class Store {
     return !!this.db.prepare("SELECT 1 FROM events WHERE thread_id = ? LIMIT 1").get(threadId);
   }
 
-  /**
-   * Whether this Thread's rows can be served as authoritative.
-   *
-   * A file whose `order.created` line could not be parsed yields rows with no creation; every window
-   * read then answers `[]`, recovery skips the Order, and the Thread looks alive but can never close.
-   * That is worse than refusing it: the reader learns the Thread is quarantined instead of believing
-   * an empty answer. A Thread with no file at all (created by an append) is not affected.
-   */
-  threadHealth(threadId: string): { quarantined: false } | { quarantined: true; reason: string } {
-    const row = this.db.prepare("SELECT file FROM journal_export WHERE thread_id = ?").get(threadId) as { file: string } | undefined;
-    if (!row) return { quarantined: false };
-    const orders = this.db.prepare("SELECT DISTINCT order_id FROM events WHERE thread_id = ?").all(threadId) as { order_id: string }[];
-    if (!orders.length) return { quarantined: false };
-    for (const { order_id: orderId } of orders) {
-      const creation = this.db.prepare("SELECT 1 FROM events WHERE thread_id = ? AND order_id = ? AND type IN ('order.created','order.replaced') LIMIT 1").get(threadId, orderId);
-      if (!creation) return { quarantined: true, reason: `Order ${orderId} has no readable creation in this Thread` };
-    }
-    return { quarantined: false };
-  }
 
   /** The last `limit` events, newest page first-complete, oldest first. */
   readEventsTail(file: string, limit: number): ThreadEnvelope[] {
