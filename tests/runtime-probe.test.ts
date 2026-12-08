@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join, sep } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import cafe from "@cafe/pi-extension";
-import { expectedReadonlyTools, probeReadonlyRuntime, readonlyToolArgs } from "../packages/daemon/src/supervisor.ts";
+import { expectedReadonlyTools, probeReadonlyRuntime, readonlyToolArgs } from "../packages/daemon/src/proc/runtime-probe.ts";
 
 // #295: a real runtime on a cold profile (the test home is always new) takes ~12 s before the
 // extension loads (omp 19.4: model discovery). Give it the probe script's own ceiling, the same

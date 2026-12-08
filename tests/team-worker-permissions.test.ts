@@ -3,7 +3,9 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, w
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { defaultProbeScript, probeReadonlyRuntime, readonlyToolArgs, Supervisor } from "../packages/daemon/src/supervisor.ts";
+import { Supervisor } from "../packages/daemon/src/supervisor.ts";
+import { defaultProbeScript } from "../packages/daemon/src/paths.ts";
+import { probeReadonlyRuntime, readonlyToolArgs } from "../packages/daemon/src/proc/runtime-probe.ts";
 
 const root = mkdtempSync(join(tmpdir(), "cafe-runtime-probe-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
