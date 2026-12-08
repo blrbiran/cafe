@@ -165,7 +165,11 @@ export class Replication {
           done.add(originHost);
           continue;
         }
-        this.deps.apply(env, source.from);
+        // Round 97: a pull that fills a hole starts below rows this Host already holds. Those are
+        // positions reached, not events to apply again: the in-memory duplicate set is empty after a
+        // restart, and a held row stored in another Host's encoding would be an "event ID conflict"
+        // that aborts the whole pull (found by the multi-Host stress).
+        if (!store.replication.holds(env.eventId)) this.deps.apply(env, source.from);
         processed++;
         if ((env.originSeq ?? 0) > 0) advanced.set(origin, Math.max(advanced.get(origin) ?? 0, env.originSeq!));
         held.set(origin, Math.max(held.get(origin) ?? 0, env.originSeq ?? 0));

@@ -193,3 +193,30 @@ describe("origin applied positions on an old home (#319 v13 D1 migration)", () =
   });
 });
 
+
+// Round 97 (found by the multi-Host stress): a pull that fills a hole starts below rows this Host
+// already holds. Re-applying such a row — stored here in another Host's encoding — was an "event ID
+// conflict" that aborted the whole pull, so a restarted child never caught up.
+describe("a hole-filling pull skips rows already held", () => {
+  it("fills the hole and reaches the peer's maximum even when a held row is encoded differently", async () => {
+    const home = tempDir(cleanup, "cafe-held-rows-");
+    const store = new Store(home);
+    cleanup.push(() => store.close());
+    const file = store.threadFile("t", 1);
+    const ev = (eventId: string, originSeq: number, text: string): ThreadEnvelope => ({
+      eventId, threadId: "t", orderId: "o", host: "p", at: originSeq, originHost: "p", originSeq,
+      event: { type: "order.replied", agentId: "w", text, final: false },
+    } as ThreadEnvelope);
+    store.appendEvent(file, ev("e1", 1, "one"));
+    store.appendEvent(file, ev("e3", 3, "three, as stored here"));
+    const replication = new Replication({ store, fetch: async () => ({ events: [], done: true }), apply: (env) => { store.appendEvent(file, env); }, log: () => {} });
+    const page = [ev("e2", 2, "two"), ev("e3", 3, "three, as the peer stores it"), ev("e4", 4, "four")];
+    const result = await replication.pullThreads(
+      [{ threadId: "t", origins: [{ originHost: "p", maxSeq: 4 }] }],
+      async ({ seq }) => ({ events: page.filter((e) => e.originSeq! > seq), done: true, origins: [{ originHost: "p", maxSeq: 4 }] }),
+    );
+    expect(result.confirmed).toEqual(["t"]);
+    expect(store.replication.lag()).toEqual([]);
+    expect(store.replication.cursor("t", "p")).toBe(4);
+  });
+});

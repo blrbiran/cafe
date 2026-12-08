@@ -67,6 +67,11 @@ export class ReplicationPositions {
     return (this.db.prepare("SELECT origin_host AS originHost, max_seq AS maxSeq FROM origin_seq_max WHERE thread_id = ? ORDER BY origin_host").all(threadId) as Array<{ originHost: string; maxSeq: number }>);
   }
 
+  /** Round 97: whether this Host already holds an event (a primary-key lookup). */
+  holds(eventId: string): boolean {
+    return this.db.prepare("SELECT 1 FROM events WHERE event_id = ?").get(eventId) !== undefined;
+  }
+
   /** Round 97 (v13 D1): per origin, the position this Host holds without a gap (`origin_seq_max.applied`). */
   appliedOf(threadId: string): Map<string, number> {
     const rows = this.db.prepare("SELECT origin_host AS originHost, applied FROM origin_seq_max WHERE thread_id = ?").all(threadId) as Array<{ originHost: string; applied: number }>;
