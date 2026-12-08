@@ -92,7 +92,12 @@
 | S5 | `teams/team-service.ts` | Teams 段去掉 S1 后的 roster/CAS/成员解析 | 约 15 个依赖——**先写依赖清单，超过 15 个就再拆** | ≈1,000 行 |
 | S6 | `peers/`（direct links、uplink、root side） | 耦合最高（Core 40+），留到 S1–S5 之后 | — | — |
 
-**本轮做 S3 与 S1**（S2 拆分后的 `Retention` 放下一轮：它要先把 Daemon 侧保留的组合逻辑写清楚）。S4–S6 在下一轮按同一规则推进。
+**本轮已做 S3、S1、S2**（S2 按评审 I1 拆：`Retention` 只拿搜索/回填/prune 计时器，删除的组合逻辑留 Daemon，并把 `deleteThread`/`prune` 两份已漂移的删除序列收成 `removeThreads()`）。
+
+**S4 需要重新划分（Round 92 实测）**：「Identity」横幅下 485 行、29 个成员，但引用 Daemon 的 33 种外部成员（`config` 35 次、`hostAliases` 15、`children` 12、`registry` 12、`daemonRecords` 9……），并且**写** `hostAliases`/`displayName` 这些被全 Daemon 读的状态。按规则 2（依赖 ≤15，否则再拆）它不是一个服务，而是三块：
+- **registry 发布**（`broadcastDelta`、`deltaFor`、`publishableTo`、`unregister`）——被 Connections/Teams/Root side 调用，最适合先拆；
+- **主机网络操作**（`testHost`、`reconnectHost`、`setHostAddress`、`forgetHost`、`onHostForgotten`、`peerUrlFor`、`pinnedAddress`、`verifiedAddress`）——与 S6 peers 一起做；
+- **命名**（`renameHost/Agent`、别名增删、冲突检查、`cleanName`）——在 `hostAliases/displayName` 归属定下来之后做（它们目前是 Daemon 全局状态）。S4–S6 在下一轮按同一规则推进。
 
 ### 4.3 风险与处置
 
@@ -107,6 +112,31 @@
 
 - **E1 已完成**（见 §2）。已知项留给拍板 b：非 team worker 也会继承 daemon 进程自身环境里的 `CAFE_TEAM_*` 等 `CAFE_*` 变量（评审 M2）。
 - **E2 cli 命令组**：`cli/main.ts` 3,173 行、105 个命令。按命令名前缀拆到 `cli/commands/*.ts`，`main.ts` 只留解析与分发。机械但面大，**下一轮**做（需先列出命令 → 文件的映射表并评审）。
+
+### 5.1 E2 映射表（Round 92 第二批，待评审）
+
+`cli/main.ts` 3,173 行：第 1–570 行是共享助手与模块级状态（`base/daemonRequest/api/healthy/ensureDaemon/out/describe/follow/...`、`JSON_OUT`、`remoteRequest`、`lastHealthCode/Error`），第 571–652 行建 `program`（`preAction` 里赋值 `JSON_OUT`），之后是按顺序注册的命令组，第 3088 行起是未知命令提示与 `parse`。
+
+| 目标文件 | 来源行 | 内容 |
+| --- | --- | --- |
+| `cli/context.ts` | 46–570 | 共享助手；可变状态只在本模块赋值，对外给 `jsonOut()` / `setJsonOut()` 之类的访问器 |
+| `cli/commands/update.ts` | 653–724 | `update` |
+| `cli/commands/daemon.ts` | 725–1114 | `daemon` |
+| `cli/commands/core.ts` | 1115–1683 | `operator` 组 + 顶层的 ask/thread/... 与它们的助手（`printThreads` 等） |
+| `cli/commands/names.ts` | 1684–1842 | `host`、`agent` |
+| `cli/commands/root.ts` | 1843–1949 | `root` |
+| `cli/commands/config.ts` | 1950–2050 | `config`、`router` |
+| `cli/commands/barista.ts` | 2051–2198 | `barista` 与 roster 定位助手 |
+| `cli/commands/team.ts` | 2199–2766 | `team` |
+| `cli/commands/integrations.ts` | 2767–3000 | `mcp`、`claude`、`extension`、`commands` |
+| `cli/commands/artifacts.ts` | 3001–3087 | `artifacts` |
+| `cli/main.ts` | 571–652 + 3088–3174 | 建 `program`、按原顺序调用各 `register(program)`、未知命令提示、`parse` |
+
+规则与陷阱：
+1. **注册顺序不变**（帮助输出按注册顺序列命令）：main.ts 在原位置依次调用 `register*`。
+2. **`MAIN` 只能在 main.ts 计算**：`daemon start` 用它重新拉起 CLI；发布版是 esbuild 单文件（`scripts/build-release.mjs` 以 main.ts 为入口），源码版是 main.ts。在 context.ts 里用 `import.meta.url` 计算会在源码运行时指向 context.ts。由 main.ts 注入。
+3. **`here`（入口目录）**用于 `../package.json`、`../bin/cafe.js`：context.ts 与 main.ts 同目录、发布版同文件，所以可以在 context.ts 计算；但与 `MAIN` 一起注入更不易出错。
+4. 门禁：typecheck；全量（cli 测试是子进程跑真 CLI）；`npm run test:release`（打包后冒烟，覆盖单文件 bundle 的路径）；`cafe --help` 输出与改前逐字相同（新增一条用例）。
 
 ## 6. 明确不做 / 必须等人
 
