@@ -153,14 +153,14 @@ describe("CA bootstrap", () => {
     });
     cleanup.push(() => { hold.mockRestore(); });
     const reordered = await rootCaller.ask({ body: "check a delayed receipt", to: "cold-recipient" });
-    await waitFor(() => root.daemon.store.listPendingEvents(reordered.threadId).some(({ event }) => event.type === "order.replied"));
+    await waitFor(() => root.daemon.store.pending.list(reordered.threadId).some(({ event }) => event.type === "order.replied"));
     expect(root.daemon.thread(reordered.threadId)?.meta.replies).toEqual([]);
     expect(delayed).toBeDefined();
     hold.mockRestore();
     notify("thread/event", delayed);
     const replayed = await untilClosed(rootCaller, reordered.threadId, reordered.orderId);
     expect(replayed.filter(({ event }) => event.type === "order.replied")).toHaveLength(1);
-    expect(root.daemon.store.listPendingEvents(reordered.threadId)).toEqual([]);
+    expect(root.daemon.store.pending.list(reordered.threadId)).toEqual([]);
 
     const firstTarget = await barista(root.addr, identity("replace-first"), async (h) => { await h.ack(); });
     cleanup.push(() => firstTarget.client.close());

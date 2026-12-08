@@ -50,15 +50,15 @@ describe("Store auth journal indexes", () => {
       final: true,
     });
     store.stagePendingEvent(pending, { kind: "assignment", id: "assignment-1" });
-    expect(store.listPendingEvents("thread-1").map((row) => row.eventId)).toEqual(["late-reply"]);
+    expect(store.pending.list("thread-1").map((row) => row.eventId)).toEqual(["late-reply"]);
 
     // Round 84: the test-only `commitPendingEvents` writer is gone; the real inbound path replays a
     // staged event only after its missing evidence arrives. Pin that the row survives a reopen and
     // that removing it is idempotent — the append-on-replay itself is covered by intake recovery.
     const recovered = new Store(path);
-    expect(recovered.listPendingEvents("thread-1").map((row) => row.eventId)).toEqual(["late-reply"]);
-    recovered.removePendingEvent("late-reply");
-    recovered.removePendingEvent("late-reply");
-    expect(recovered.listPendingEvents("thread-1")).toEqual([]);
+    expect(recovered.pending.list("thread-1").map((row) => row.eventId)).toEqual(["late-reply"]);
+    recovered.pending.remove("late-reply");
+    recovered.pending.remove("late-reply");
+    expect(recovered.pending.list("thread-1")).toEqual([]);
   });
 });

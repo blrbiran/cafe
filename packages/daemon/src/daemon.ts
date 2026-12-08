@@ -4034,9 +4034,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // From here through append there is no await. The legacy staging writes are still not atomic.
       if (staged) this.artifacts.move(staged, threadId);
       stageOwner();
-      if (variants) this.store.putOwnerDeliveryData("variants", order.orderId, order.threadId, variants);
+      if (variants) this.store.ownerDelivery.put("variants", order.orderId, order.threadId, variants);
       for (const { assignment, order: payload } of prepared) {
-        this.store.putOwnerDeliveryData("assignment", assignment.assignmentId, order.threadId, payload);
+        this.store.ownerDelivery.put("assignment", assignment.assignmentId, order.threadId, payload);
       }
       if (peer) this.subscribe(order.threadId, peer);
       const references = prepared.map(({ assignment }) => assignment);
@@ -4087,7 +4087,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     };
     t.armedDeadlineAt = undefined;
     if (!acceptedReplacement) {
-      if (variants) this.store.putOwnerDeliveryData("variants", order.orderId, order.threadId, variants);
+      if (variants) this.store.ownerDelivery.put("variants", order.orderId, order.threadId, variants);
       this.emitEvent(order, { type: "order.routed", decision: publicDecision, deadlineAt });
     }
     if (needsHuman) {
@@ -4720,7 +4720,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** #187: the body this target was delivered — its per-target variant if one was recorded. */
   private textShownTo(order: Order, agentId: string): string {
-    const variants = order.variants ?? this.store.getOwnerDeliveryData<Record<string, string>>("variants", order.orderId, order.threadId);
+    const variants = order.variants ?? this.store.ownerDelivery.get<Record<string, string>>("variants", order.orderId, order.threadId);
     return variants?.[agentId] ?? order.body;
   }
 
@@ -4768,7 +4768,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!rec) return this.orderInput(t, { kind: "command", command: "fail-target", agentId, reason: "unknown agent", emit: true });
     const delivery = t.assignments.get(agentId);
     if (delivery) {
-      const order = this.store.getOwnerDeliveryData<Order>("assignment", delivery.assignment.assignmentId, t.order.threadId);
+      const order = this.store.ownerDelivery.get<Order>("assignment", delivery.assignment.assignmentId, t.order.threadId);
       if (!order || assignmentHash(order, agentId, delivery.assignment.targetHostId) !== delivery.assignment.bodyHash) {
         return this.orderInput(t, { kind: "command", command: "fail-target", agentId, reason: "canonical assignment payload is unavailable", emit: true });
       }
@@ -4828,7 +4828,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const witness: AssignmentAppendWitness = { state: "unwritten" };
     const proof = this.assignmentProof(assignment, t.creation, env);
     try {
-      this.store.putOwnerDeliveryData("assignment", assignment.assignmentId, order.threadId, order);
+      this.store.ownerDelivery.put("assignment", assignment.assignmentId, order.threadId, order);
       const written = this.writeRecordedEvent(env, {}, witness);
       if (written.kind !== "appended") return;
       t.assignments.set(agentId, proof);
@@ -6216,7 +6216,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     let progress: boolean;
     do {
       progress = false;
-      const pending = this.store.listPendingEvents(threadId).sort((a, b) => a.at - b.at ||
+      const pending = this.store.pending.list(threadId).sort((a, b) => a.at - b.at ||
         Number(a.event.type === "order.closed") - Number(b.event.type === "order.closed"));
       for (const env of pending) {
         try {
@@ -6228,7 +6228,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         } catch (err) {
           if (!(err instanceof RpcError)) throw err;
           this.log(`discarded pending event ${env.eventId}: ${err.message}`);
-          this.store.removePendingEvent(env.eventId);
+          this.store.pending.remove(env.eventId);
           continue;
         }
         const meta = this.metas.get(threadId) ?? this.store.threads.get(threadId);
@@ -6236,7 +6236,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           // The sender was authenticated when the envelope entered the pending journal.
           this.recordEvent(env, { skipTrack: opts.skipTrack && !this.tracking.has(env.orderId), replaying: true });
         }
-        this.store.removePendingEvent(env.eventId);
+        this.store.pending.remove(env.eventId);
         progress = true;
       }
     } while (progress);
@@ -6372,7 +6372,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!opts.replaying && (event.type === "order.created" || event.type === "order.replaced" || event.type === "order.assigned" || event.type === "order.delivered" || event.type === "order.replied")) {
       const assignmentId = event.type === "order.assigned" ? event.assignment.assignmentId
         : event.type === "order.delivered" ? event.assignmentId : undefined;
-      const threads = new Set([env.threadId, ...this.store.pendingDependentThreads(env.eventId, env.orderId, assignmentId)]);
+      const threads = new Set([env.threadId, ...this.store.pending.dependentThreads(env.eventId, env.orderId, assignmentId)]);
       for (const threadId of threads) this.replayAssignmentEvents(threadId, opts);
     }
   }
@@ -6734,7 +6734,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           ? { type: "order.routed" as const, decision: this.clarificationAnswerRoute(order.clarificationRecipient) }
           : undefined);
       const routedDeadlineAt = routed?.type === "order.routed" ? routed.deadlineAt : undefined;
-      const variants = this.store.getOwnerDeliveryData<Record<string, string>>("variants", order.orderId, order.threadId);
+      const variants = this.store.ownerDelivery.get<Record<string, string>>("variants", order.orderId, order.threadId);
       const decision = routed?.type === "order.routed" ? (variants ? { ...routed.decision, variants } : routed.decision) : undefined;
       // The journal is folded through the same reducer the live path uses. The initial state carries
       // the route (from the routed event, or a replacement's own decision) so the fold only replays
@@ -6779,7 +6779,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const last = page.at(-1)!;
       cursor = { createdAt: last.createdAt, threadId: last.threadId };
     }
-    const pendingThreads = new Set(this.store.listPendingEvents().map(({ threadId }) => threadId));
+    const pendingThreads = new Set(this.store.pending.list().map(({ threadId }) => threadId));
     for (const threadId of pendingThreads) {
       try {
         this.replayAssignmentEvents(threadId);

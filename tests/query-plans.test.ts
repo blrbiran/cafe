@@ -120,3 +120,12 @@ describe("the derived write and replication paths stay index-bounded (#319 v8 A4
       .toContain("events_final_answer");
   });
 });
+
+describe("staged-event lookups stay index-bounded (#319 v9)", () => {
+  it("finds the staged events an arriving event unblocks through the expression index", () => {
+    const store = seeded(10);
+    const text = plan(store, "SELECT DISTINCT thread_id FROM pending_events WHERE json_extract(missing_authority, '$.id') IN (?, ?, ?)", "e", "o", null);
+    expect(text).toContain("pending_events_missing_id");
+    expect(text).not.toMatch(/SCAN pending_events\b(?! USING)/);
+  });
+});

@@ -60,7 +60,7 @@ describe("authenticated Host event authority", () => {
       expect(() => d.daemon.recordEvent(heartbeat, { from: peer })).not.toThrow();
       expect(() => d.daemon.recordEvent(env, { from: peer })).not.toThrow();
       expect(published).toEqual([]);
-      expect(d.daemon.store.listPendingEvents("thread-auth").map(({ eventId }) => eventId)).toEqual(["forged-reply"]);
+      expect(d.daemon.store.pending.list("thread-auth").map(({ eventId }) => eventId)).toEqual(["forged-reply"]);
       expect(d.daemon.thread("thread-auth")).toBeUndefined();
     } finally {
       await d.stop();

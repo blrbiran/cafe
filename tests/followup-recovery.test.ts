@@ -230,7 +230,7 @@ describe("restart & reconnect", () => {
     if (readyReply) {
       expect(d.daemon.thread(order.threadId)?.meta.status).toBe("done");
       expect(d.daemon.thread(order.threadId)?.meta.replies[0]?.text).toBe("finished before restart");
-      expect(d.daemon.store.listPendingEvents(order.threadId)).toEqual([]);
+      expect(d.daemon.store.pending.list(order.threadId)).toEqual([]);
     } else {
       expect(d.daemon.thread(order.threadId)?.meta.status).toBe("delivering");
     }
