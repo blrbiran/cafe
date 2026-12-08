@@ -118,24 +118,6 @@ export function runAborted(messages: readonly unknown[]): boolean {
   return false;
 }
 
-/** Text of the last assistant message in a run's messages. */
-export function lastAssistantText(messages: readonly unknown[]): string | undefined {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i] as { role?: string; content?: unknown };
-    if (m?.role !== "assistant") continue;
-    if (typeof m.content === "string") return m.content;
-    if (Array.isArray(m.content)) {
-      const text = m.content
-        .filter((c: { type?: string }) => c?.type === "text")
-        .map((c: { text?: string }) => c.text ?? "")
-        .join("")
-        .trim();
-      if (text) return text;
-    }
-  }
-  return undefined;
-}
-
 /** v4-28 (#297): one assistant message's text in an Order run, as the extension recorded it. */
 export interface RunText {
   text: string;

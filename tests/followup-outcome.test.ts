@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
-import type { ThreadEnvelope } from "@cafe/protocol";
-import { projectFollowupOutcomes } from "../packages/daemon/src/followup-outcome.ts";
+import type { ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
+import { applyFollowupEvent, emptyFollowupProjection, outcomeFor } from "../packages/daemon/src/followup-outcome.ts";
+
+/** The production fold (`applyFollowupEvent`) over a fully read Thread, then its outcome rule. */
+function projectFollowupOutcomes(events: ThreadEnvelope[], orderId: string, status: ThreadMeta["status"]) {
+  let state = emptyFollowupProjection();
+  for (const env of events) state = applyFollowupEvent(state, env);
+  const followupOutcome = outcomeFor(state, { orderId, status }, true);
+  return { lastAnswer: state.lastAnswer, ...(followupOutcome ? { followupOutcome } : {}) };
+}
 
 const env = (eventId: string, orderId: string, event: ThreadEnvelope["event"], at = 1): ThreadEnvelope => ({
   eventId, threadId: "thread", orderId, host: "root", at, event,

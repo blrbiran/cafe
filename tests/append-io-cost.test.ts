@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
-import { journalIoStats, resetJournalIoStats } from "../packages/daemon/src/journal-import.ts";
+import { journalIoStats } from "../packages/daemon/src/journal-import.ts";
 
 /**
  * Round 86 (#319 Phase 2, P2.0): a steady-state append must not read the Thread's history.
@@ -52,10 +52,10 @@ describe("append cost does not grow with a Thread's history", () => {
 
     // Steady state: every row is ours, nothing changed underneath us. The export appends one line
     // and records that fact; it must not re-read the file to prove what it just wrote.
-    resetJournalIoStats();
+    const before = { ...journalIoStats };
     for (let i = 301; i <= 400; i++) store.appendEvent(file, reply(i));
-    expect(journalIoStats.prefixHashCalls).toBe(0);
-    expect(journalIoStats.bytesRead).toBe(0);
+    expect(journalIoStats.prefixHashCalls - before.prefixHashCalls).toBe(0);
+    expect(journalIoStats.bytesRead - before.bytesRead).toBe(0);
   });
 
   it("bounds one parse page but still reads a large Thread to completion", () => {
@@ -80,9 +80,9 @@ describe("append cost does not grow with a Thread's history", () => {
     for (let i = 1; i <= 12_000; i++) store.appendExternalLine(file, reply(i));
     store.readEvents(file);
     // A second read of an unchanged file must not re-read it at all.
-    resetJournalIoStats();
+    const before = { ...journalIoStats };
     expect(store.readEvents(file)).toHaveLength(12_001);
-    expect(journalIoStats.bytesRead).toBe(0);
+    expect(journalIoStats.bytesRead - before.bytesRead).toBe(0);
   });
 
   it("still re-imports when an outside writer appends", () => {
@@ -92,10 +92,10 @@ describe("append cost does not grow with a Thread's history", () => {
     store.appendEvent(file, created);
     // Someone else (an older release, a restore) put a line in the file.
     store.appendExternalLine(file, { ...reply(900), eventId: "external-1" });
-    resetJournalIoStats();
+    const before = { ...journalIoStats };
     const events = store.readEvents(file);
     expect(events.map((e) => e.eventId)).toContain("external-1");
-    expect(journalIoStats.bytesRead).toBeGreaterThan(0);
+    expect(journalIoStats.bytesRead - before.bytesRead).toBeGreaterThan(0);
   });
 
   it("still detects an in-place rewrite of the same length", () => {

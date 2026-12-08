@@ -4,11 +4,6 @@
  * rebuild + daemon restart the page can be older than the server without any request failing.
  */
 
-/** The module entry script an index.html loads (`/index-<hash>.js`), if any. */
-export function entryScriptOf(html: string): string | undefined {
-  return /<script\b[^>]*\btype="module"[^>]*\bsrc="([^"]+)"/.exec(html)?.[1];
-}
-
 const pathOf = (src: string) => {
   try {
     return new URL(src, "http://page.invalid").pathname;

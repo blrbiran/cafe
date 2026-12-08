@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { RoutingHint } from "@cafe/protocol";
 import { RulesRouter, TOP_K, splitClauses } from "../packages/daemon/src/router.ts";
-import { computeHints, identityOf, orderKeywords, type OutcomeRow } from "../packages/daemon/src/hints.ts";
+import { hintsFromSummary, identityOf, orderKeywords } from "../packages/daemon/src/hints.ts";
 import { EVAL_CASES, EXTRA_CASES, TEAM_CASES, agentRecords, evalOrder } from "./routing-fixtures.ts";
 
 /**
@@ -13,14 +13,17 @@ import { EVAL_CASES, EXTRA_CASES, TEAM_CASES, agentRecords, evalOrder } from "./
 
 const BARISTAS = agentRecords("h");
 
-/** Mobile declined web-style react hooks questions recently; web answered them. */
-function history(now: number): OutcomeRow[] {
+/**
+ * Mobile declined web-style react hooks questions recently; web answered them. One outcome-summary
+ * row per outcome, each decline weighted by its own time.
+ */
+function history(now: number): Parameters<typeof hintsFromSummary>[0] {
   const mobile = identityOf(BARISTAS[0]!);
   const web = identityOf(BARISTAS[1]!);
   const asked = ["react hooks state bug in the dashboard", "react hooks memo question", "useEffect react hooks cleanup"];
   return asked.flatMap((q, i) => [
-    { identity: mobile, kind: "declined" as const, at: now - (i + 1) * 3600_000, tokens: orderKeywords(q) },
-    { identity: web, kind: "answered" as const, at: now - (i + 1) * 3600_000 + 60_000, tokens: orderKeywords(q) },
+    { identity: mobile, answered: 0, declined: 1, failed: 0, declinedTopics: orderKeywords(q), declinedAt: now - (i + 1) * 3600_000 },
+    { identity: web, answered: 1, declined: 0, failed: 0 },
   ]);
 }
 
@@ -57,7 +60,7 @@ describe("routing eval (rules)", () => {
 
   it("hints never hurt and fix ambiguous cases", async () => {
     const now = Date.now();
-    const byIdentity = computeHints(history(now), now);
+    const byIdentity = hintsFromSummary(history(now), now);
     const hints = new Map(BARISTAS.filter((b) => byIdentity[identityOf(b)]).map((b) => [b.agentId, byIdentity[identityOf(b)]!]));
 
     const before = await run();

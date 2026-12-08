@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { entryScriptOf, pageIsStale } from "../packages/web/src/webBuild.ts";
+import { pageIsStale } from "../packages/web/src/webBuild.ts";
 import { sourceNewerThanBuild } from "../packages/daemon/src/server.ts";
 import { startDaemon } from "./helpers.ts";
 
@@ -26,9 +26,7 @@ describe("web build the page runs vs the build the daemon serves (#266)", () => 
     expect(snap.webStale).toBeUndefined();
   });
 
-  it("reads the entry script from HTML and compares only real builds", () => {
-    expect(entryScriptOf(html("/index-A.js"))).toBe("/index-A.js");
-    expect(entryScriptOf("<html></html>")).toBeUndefined();
+  it("compares only real builds", () => {
     expect(pageIsStale("/index-A.js", "/index-B.js")).toBe(true);
     expect(pageIsStale("/index-A.js", "/index-A.js")).toBe(false);
     // Nothing to compare (dev server, no build on the daemon, older daemon): no banner.
