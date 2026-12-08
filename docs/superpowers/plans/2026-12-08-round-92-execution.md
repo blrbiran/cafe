@@ -21,14 +21,20 @@
 | 评审 MINOR | LRU 语句缓存、`tx` 体不得吞异常、`startupRepairs` 降级说明、`CAFE_TOKEN` 不外漏用例、`PUT /api/baristas` 404 用例 | `78d198c` |
 | S3 | `services/routing-hints.ts`（`daemon.hints`）；`services/` 架构边界门禁 | `305a518` |
 | S1 | `services/observer-digest.ts`（`daemon.digests`）；依赖为调用时闭包（评审 C1） | `c6f51bc` |
-| 全量 | 309 文件 / 1,888 通过 / 2 跳过，零失败、零 unhandled；typecheck 干净；routing:eval 67/67；Web check+build；authority-drill 11/11 | — |
+| S2 | `services/retention.ts`（`daemon.retention`）：搜索、回填（计时器由 `stop()` 清理，评审 M1）、prune 计时器；删除组合留 Daemon，`deleteThread`/`prune` 两份已漂移的删除序列 → `removeThreads()` | `944fffb` |
+| C++ | `store/owner-delivery.ts`、`store/pending.ts`；`pending_events` 依赖查询加表达式索引（每个 created/assigned/delivered/replied 事件都会问） | `3925a6c` |
+| S4 | 实测耦合 33 种外部成员 > 上限 15：不搬，按职责重新划分为 registry 发布 / 主机网络操作 / 命名三块（spec §4.2） | `b0ca982` |
+| CLI 启动 | 不再加载 `@cafe/daemon` 整包；重模块在命令内懒加载；`defaultExtensionPath/defaultCliBin` → 轻量 `paths.ts` | `c1d1033` |
+| E2 | 第二次独立评审（2 CRITICAL，spec §9.1）→ ①全命令树帮助快照 ②就位搬移 ③`cli/context.ts`（`initEntry` 注入入口、`jsonOut` 访问器）④13 个 `cli/groups/*.ts`；`main.ts` 3,173 → 124 行 | `9bbdc67` `8bd9b74` `d44e872` |
+| 全量（第二批后） | 312 文件 / 1,892 通过 / 2 跳过，零失败、零 unhandled；typecheck 干净；routing:eval 67/67；Web check；authority-drill 11/11；`test:release` 19/19 | — |
 
 ## 行数账本（如实：搬移不计减量）
 
 | 文件 | 本轮前 | 本轮后 |
 | --- | ---: | ---: |
-| `store.ts` | 2,857 | 1,765（另有 7 个领域文件） |
-| `daemon.ts` | 8,568 | 8,402（另有 2 个服务共 318 行） |
+| `store.ts` | 2,857 | 1,720（另有 9 个领域文件） |
+| `daemon.ts` | 8,568 | 8,277（另有 3 个服务共 515 行） |
+| `cli/main.ts` | 3,173 | 124（另有 `context.ts` 与 13 个组文件） |
 | `server.ts` | 1,458 | ≈1,560（路由表语法略长；`api()` 本身 20 行） |
 
 真实去重：14 处事务模板 → `tx()`；4 份行映射 → 1；4 份 operator 检查 → `requireOperator`；2 个手写语句缓存 → 0；`api()` 的 69 分支 if 链 → 表；3 处 env 组装 → 3 个纯函数。
@@ -44,6 +50,7 @@
 | `full=1` 频道页（50 行） | 11.3 ms | 7.6 ms |
 | 1 事件 → 100 标签 + 100 订阅者 | 0.89 ms | 0.04–0.05 ms |
 | `putThread` 稳态 @2,000 | ≈290 µs | ≈77 µs |
+| `cafe --version`（源码运行，测试与开发的每次子进程） | 0.25 s | 0.16 s |
 | `getThread` / `lastSeq` 点读 | 7 / 17 µs | 3.6 / 6.5 µs |
 
 ## 非显然的决定

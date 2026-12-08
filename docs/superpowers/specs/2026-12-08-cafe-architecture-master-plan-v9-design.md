@@ -1,6 +1,6 @@
 # Cafe 架构演进总纲 v9（Round 92）
 
-日期：2026-12-08。状态：§2 已实现；§4 经独立评审（§9）修订，S3、S1 已实现，S2/S4–S6 与 E2 留下一轮。
+日期：2026-12-08。状态：§2 已实现；§4 经独立评审（§9）修订，S1/S2/S3 已实现，S4 按实测重新划分（§4.2），S5/S6 留下一轮；E1、E2 已实现（E2 经第二次独立评审，§9.1）。
 前篇：[v8 总纲](2026-12-08-cafe-architecture-master-plan-v8-design.md)（§9 评审）、[Round 91 账本](../plans/2026-12-08-round-91-execution.md)。
 
 ## 0. 用户拍板（2026-12-08，第三轮）
@@ -113,7 +113,7 @@
 - **E1 已完成**（见 §2）。已知项留给拍板 b：非 team worker 也会继承 daemon 进程自身环境里的 `CAFE_TEAM_*` 等 `CAFE_*` 变量（评审 M2）。
 - **E2 cli 命令组**：`cli/main.ts` 3,173 行、105 个命令。按命令名前缀拆到 `cli/commands/*.ts`，`main.ts` 只留解析与分发。机械但面大，**下一轮**做（需先列出命令 → 文件的映射表并评审）。
 
-### 5.1 E2 映射表（Round 92 第二批，待评审）
+### 5.1 E2 映射表（Round 92 第二批；评审后已按 §9.1 的修正映射实现）
 
 `cli/main.ts` 3,173 行：第 1–570 行是共享助手与模块级状态（`base/daemonRequest/api/healthy/ensureDaemon/out/describe/follow/...`、`JSON_OUT`、`remoteRequest`、`lastHealthCode/Error`），第 571–652 行建 `program`（`preAction` 里赋值 `JSON_OUT`），之后是按顺序注册的命令组，第 3088 行起是未知命令提示与 `parse`。
 
@@ -171,3 +171,20 @@
 | M7 | MINOR | 调度器「无响应落 404」只被首个匹配用例间接钉住 | `api-routes` 加 `PUT /api/baristas` → 404 用例 |
 
 **评审确认无误**：行数；`threads` 11 个二级索引；只 SET 变化列的 UPDATE 正确且 `threads` 无触发器；语句缓存在现有用法下安全（无 `iterate`/`setReadBigInts` 等有状态修改，被淘汰的语句对持有者仍有效，录制器仍看到每次调用）；`tx` 之外无裸 `BEGIN`；404 回落不影响流式/异步处理器（都在首个 await 前 `writeHead`）；P1 标记只在无错误时写；`digestSince*` 只在 daemon.ts 内读；没有测试 spy S1–S3 方法的 prototype。
+
+### 9.1 E2 独立评审（2026-12-08，Round 92 第二批）
+
+评审者：独立子代理（`ecc:architect`，只读）。结论：照 §5.1 原映射拆会让每条 `cafe` 命令在注册阶段崩溃。全部采纳，已实现。
+
+| 严重度 | 发现 | 处置 |
+| --- | --- | --- |
+| CRITICAL | `barista run` 注册在 team 段，却挂在 barista 段创建的对象上；按原范围拆出 team.ts 会 ReferenceError，所有命令崩溃 | 先在 main.ts 内把它移到 barista 段末尾（子命令顺序不变），再拆 |
+| CRITICAL | `MAIN` 必须是入口文件：在 context.ts 计算会在源码运行时指向 context.ts，`daemon start` 静默失败；单文件 bundle 测不出 | main.ts 调 `initEntry({ main, here })`，未注入则抛错；验证用源码运行的 `daemon start` |
+| IMPORTANT | `similar/editDistance`、`rootLine` 在 main 保留区却被共享助手/多个命令用；`startTeamMembers`、roster 助手、`lstatSafe` 不在使用者旁 | 先就位搬移（快照不变）再拆 |
+| IMPORTANT | 原范围的命令归属不准（`init/status`、`protocol-version`、`ask..report`、`session-host`、`serve`、`doctor/skill` 等） | 按修正映射：13 个组 |
+| IMPORTANT | 注册顺序除帮助外还影响未知命令建议（`similar` 稳定排序）与 `quiet(program)` | 先建全命令树 `--help` 快照（119 个命令）作为门禁；`register*` 保持同步 |
+| IMPORTANT | `JSON_OUT` 一处写、多处读 | `jsonOut()/setJsonOut()` 访问器 |
+| MINOR | `commands/` 目录会与现有 `commands.ts` 并列 | 目录名用 `groups/` |
+| MINOR | 组文件中的懒加载要保持懒；相对路径要加深一层 | 生成器同时改写静态与动态 import；`tsc --noUnusedLocals` 剔除每个文件的未用导入 |
+
+结果：`cli/main.ts` 3,173 → 124 行；`cafe --version`（源码运行）0.25 → 0.16 s；快照、全量、`test:release`（19 项）、源码运行的 `daemon start` 全过。
