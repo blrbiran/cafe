@@ -391,6 +391,8 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
   // (`Store.ensureImported`), so startup only pays for the Threads recovery actually opens, and a
   // thread added later is imported the moment anything asks about it.
   daemon.finishOrderRecovery();
+  // Round 93: the search index is a catch-up projection; resume it once the registry can name agents.
+  daemon.store.startSearchCatchUp();
   daemon.retention.backfillSearchIndex();
   daemon.retention.backfillParticipants();
   daemon.connectRoot();
