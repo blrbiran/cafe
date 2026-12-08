@@ -43,6 +43,12 @@
 | S6 spec | v9 §4.4 依赖清单与切片 → 独立评审（0 C / 6 I / 4 M，全部采纳） | `42a7db0` |
 | S6a | `services/root-addresses.ts`（`daemon.rootAddresses`） | `68ad3db` |
 | S6b | `services/link-table.ts`（`daemon.linkTable`）；5 个测试文件改到服务 API | `a88b2fd` |
+| P99 | `scripts/perf-p99.ts`（三 Host 端到端 p50/p95/p99；`--profile` 只录测量窗口） | `d78a137` `1bbb71d` |
+| I/O | `journal-append.ts` 追加句柄缓存（微基准 -40%；端到端 A/B 无可测差异，如实记录）；50 次追加 1 次打开门禁 | `d78a137` 及其后的门禁 commit |
+| 拍板 2 | 手动 `setRoot` 走完整断开流程（`uplinkLost()` 共用） | `8efd83e` |
+| 拍板 3 | 三 Host 因果乱序门禁用例（TLS）；G2 成员↔agent 一次索引 + 500 组性质等价测试 | `d1d9df7`、`955eba4` |
+| 拍板 1 | worker 无 token、不继承身份变量；spec 经独立安全评审（卫生非隔离） | `8b03ef0` |
+| 全量（第六批后） | 322 文件 / 1,926 通过 / 2 跳过；typecheck（含 scripts）；`test:release` 19/19 | — |
 | 全量（第五批后） | 319 文件 / 1,918 通过 / 2 跳过；typecheck（含 scripts）；routing:eval 67/67；Web build；authority-drill 11/11；`test:release` 19/19 | — |
 | 全量（第四批后） | 317 文件 / 1,909 通过 / 2 跳过；typecheck（含 scripts）；routing:eval 67/67；Web build；authority-drill 11/11；`test:release` 19/19 | — |
 | 全量（第三批后） | 313 文件 / 1,898 通过 / 2 跳过；typecheck（含 scripts）；routing:eval 67/67；Web check+build；authority-drill 11/11；`test:release` 19/19 | — |
