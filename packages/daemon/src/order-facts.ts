@@ -109,8 +109,9 @@ export class SqlOrderFacts implements OrderFacts {
   finalReply(file: string, orderId: string): ThreadEnvelope | undefined {
     // `final_answer` is the indexed form of `orderReplyView(...)?.final === true`, so this is one row
     // rather than a bounded walk that could drop an old final behind many newer non-final replies.
+    // `+seq` keeps the planner on events_final_answer instead of the Thread's (thread_id, seq) walk.
     return this.newest(file,
-      "SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND final_answer = 1 ORDER BY seq DESC LIMIT 1", orderId);
+      "SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND final_answer = 1 ORDER BY +seq DESC LIMIT 1", orderId);
   }
 
   latestFinalReplyByTime(file: string, orderId: string): ThreadEnvelope | undefined {

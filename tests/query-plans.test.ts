@@ -71,7 +71,7 @@ describe("query plans stay index-bounded as a Thread grows (#319 v6 P0)", () => 
          SELECT seq, json FROM events WHERE thread_id = ? AND previous_order_id = ? AND type = 'order.replaced'
        ) ORDER BY seq DESC LIMIT 1`,
       "t", "o1", "t", "o1");
-    expect(text).toContain("events_type_order_seq");
+    expect(text).toContain("events_order_type_seq");
     expect(text).toContain("events_previous");
     expect(text).not.toMatch(/sqlite_autoindex_events_2 \(thread_id=\?\)(?![^|]*(order|type|previous))/);
   });
@@ -90,10 +90,15 @@ describe("query plans stay index-bounded as a Thread grows (#319 v6 P0)", () => 
 
   it("answers the result markers with a point query", () => {
     const store = seeded(200);
-    const text = plan(store, "SELECT seq FROM events WHERE thread_id = ? AND order_id = ? AND final_answer = 1 ORDER BY seq DESC LIMIT 1", "t", "o1");
-    // Round 91: the dedicated partial index (events_final_answer) now answers this; the older
-    // order/type indexes would also be index seeks, so any of the three is acceptable here.
-    expect(text).toMatch(/events_(final_answer|order_seq|type_order_seq)/);
+    // The exact statements of readOrderResultMarkers and SqlOrderFacts.finalReply. Round 96: with one
+    // Order index, `ORDER BY seq` made the planner walk the Thread's (thread_id, seq) index instead.
+    for (const sql of [
+      "SELECT at FROM events WHERE thread_id = ? AND order_id = ? AND final_answer = 1 ORDER BY +seq DESC LIMIT 1",
+      "SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND final_answer = 1 ORDER BY +seq DESC LIMIT 1",
+    ]) {
+      const text = plan(store, sql, "t", "o1");
+      expect(text).toContain("events_final_answer (thread_id=? AND order_id=? AND final_answer=?)");
+    }
   });
 
   it("keeps the append transaction's own reads plan-stable", () => {

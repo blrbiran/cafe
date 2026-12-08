@@ -423,7 +423,6 @@ export class Store {
         UNIQUE(thread_id, seq)
       );
       -- Round 95: no separate (thread_id, seq) index — UNIQUE(thread_id, seq) already is one.
-      CREATE INDEX IF NOT EXISTS events_order_seq ON events(order_id, seq);
       -- Round 85 (#319 review): the assignments an event claims, multi-valued (a replacement carries
       -- an array). Without this, getOrderAssignment has to JSON-scan every replaced row.
       CREATE TABLE IF NOT EXISTS event_assignments (
@@ -834,11 +833,17 @@ export class Store {
     // A database created before them gets both in one pass; one already up to date pays three
     // `IF NOT EXISTS` no-ops.
     const indexes = () => this.db.exec(`
-      CREATE INDEX IF NOT EXISTS events_type_order_seq ON events(type, order_id, seq);
+      -- Round 96 (#319 v12 A2): one Order index instead of (type, order_id, seq) + (order_id, seq).
+      -- Every "last event of this type in this Order" read is an equality seek on (order_id, type)
+      -- plus seq order; reading an Order's whole history sorts its few rows. The two old indexes
+      -- were 12% of all pages written per COMMIT (perf-p99 --pages).
+      CREATE INDEX IF NOT EXISTS events_order_type_seq ON events(order_id, type, seq);
+      DROP INDEX IF EXISTS events_type_order_seq;
+      DROP INDEX IF EXISTS events_order_seq;
       CREATE INDEX IF NOT EXISTS events_previous ON events(previous_order_id) WHERE previous_order_id IS NOT NULL;
       -- Round 93 (index audit): events_at, events_assignment, events_child and events_text were used by
       -- no query plan (every statement the full suite prepares was EXPLAINed; the readers of those
-      -- columns seek events_type_order_seq or the (thread_id, seq) unique index first). Each cost index pages on
+      -- columns seek the Order index or the (thread_id, seq) unique index first). Each cost index pages on
       -- every append; dropped below for existing homes.
       DROP INDEX IF EXISTS events_at;
       DROP INDEX IF EXISTS events_assignment;
@@ -846,7 +851,7 @@ export class Store {
       DROP INDEX IF EXISTS events_text;
       -- Round 91 (#319 v8 A7): "the last final answer of this Order" is asked by the digest, the
       -- full=1 channel page and the child-close note. Without this index it walked
-      -- events_order_seq for the Order's whole history (0.083 ms at 500 events, measured); the
+      -- the Order's whole history (0.083 ms at 500 events, measured); the
       -- partial index answers it with one seek. at DESC, seq DESC is the order both readers want
       -- (the later-timed answer wins, ties go to the later append), so it is the indexed order.
       CREATE INDEX IF NOT EXISTS events_final_answer ON events(thread_id, order_id, final_answer, at DESC, seq DESC) WHERE final_answer = 1;
@@ -1438,7 +1443,10 @@ export class Store {
   readOrderResultMarkers(file: string, orderId: string): OrderResultMarkers {
     const threadId = this.requireThreadId(file);
     const reported = !!this.db.prepare("SELECT 1 FROM events WHERE thread_id = ? AND order_id = ? AND type = 'order.reported' LIMIT 1").get(threadId, orderId);
-    const final = this.db.prepare("SELECT at FROM events WHERE thread_id = ? AND order_id = ? AND final_answer = 1 ORDER BY seq DESC LIMIT 1").get(threadId, orderId) as { at: number } | undefined;
+    // `+seq` (Round 96): ordering by the bare column let the planner walk the whole Thread on the
+    // (thread_id, seq) index for its order; the partial final-answer index seeks the Order's finals
+    // (one or two rows) and sorts them.
+    const final = this.db.prepare("SELECT at FROM events WHERE thread_id = ? AND order_id = ? AND final_answer = 1 ORDER BY +seq DESC LIMIT 1").get(threadId, orderId) as { at: number } | undefined;
     return { reported, finalReplyAt: final?.at };
   }
 
@@ -1451,7 +1459,7 @@ export class Store {
     // Round 88 (#319 v6 P0): the OR across two different columns made the planner scan
     // the (thread_id, seq) index for the whole Thread (3.1 ms at 10k events — the "exact read" cost the
     // roadmap promises is constant). Asking each half separately lets each use its own index
-    // (`events_type_order_seq`, `events_previous`); the outer sort sees at most two rows.
+    // (`events_order_type_seq`, `events_previous`); the outer sort sees at most two rows.
     const rows = this.db.prepare(
       `SELECT json FROM (
          SELECT seq, json FROM events WHERE thread_id = ? AND order_id = ? AND type = 'order.closed'
