@@ -4,7 +4,6 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 
-export type HostAgent = "pi" | "omp";
 
 export function piSettingsPath(home = homedir()): string {
   return join(home, ".pi/agent/settings.json");

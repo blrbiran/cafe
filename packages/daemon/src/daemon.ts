@@ -33,6 +33,9 @@ import {
   hostWithPort,
   joinAddresses,
   lanAddress,
+  pinnedDialAddress,
+  releasablePins,
+  verifiedDialAddress,
 } from "./net/addresses.ts";
 import { discoverRoots } from "./discovery.ts";
 import { checkServerIdentity, type PeerCertificate } from "node:tls";
@@ -3067,50 +3070,28 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (url === undefined) return;
     this.peerUrls.delete(host);
     this.store.setKv("peerUrls", Object.fromEntries(this.peerUrls));
-    const keyOf = (u: string) => u.replace(/^wss?:\/\//, "").replace(/\/.*$/, "");
-    const keysFor = (u: string) => {
-      const plain = keyOf(u);
-      const tls = this.tlsEndpoints.get(plain);
-      return tls ? [plain, keyOf(tls)] : [plain];
-    };
-    const inUse = new Set<string>([...[...this.peerUrls.values()].flatMap(keysFor), ...(this.config.root ? keysFor(this.config.root) : [])]);
+    const stillUsed = [...this.peerUrls.values(), ...(this.config.root ? [this.config.root] : [])];
     const pins = this.config.security.tls.pins;
-    let changed = false;
-    for (const k of keysFor(url)) {
-      if (k in pins && !inUse.has(k)) {
-        delete pins[k];
-        changed = true;
-      }
-    }
+    const drop = releasablePins(url, stillUsed, this.tlsEndpoints, pins);
+    for (const k of drop) delete pins[k];
+    const changed = drop.length > 0;
     if (changed) saveConfig(this.config, this.store.home);
     this.log(`hub forgot host ${host}; dropped its address${changed ? " and TLS pin" : ""}`);
   }
 
   /** The pinned address if a person set one; also the only child address worth broadcasting. */
   private pinnedAddress(host: string): string | undefined {
-    const pin = this.config.pinnedDaemons[host];
-    if (!pin) return undefined;
-    if (/^wss?:\/\//.test(pin)) return pin;
-    // On a TLS network a pin is a main address: once the Host has told us its TLS port the address is
-    // its `wss://` endpoint; until then it stays a bare `host:port`, which is upgraded when dialled —
-    // never shown or used as `ws://` (#92).
-    if (this.tlsContext?.network) return this.tlsEndpoints.get(pin) ?? pin;
-    return `ws://${pin}`;
+    return pinnedDialAddress(this.config.pinnedDaemons[host], !!this.tlsContext?.network, this.tlsEndpoints);
   }
 
-  /**
-   * A child address has been proven reachable from this Host (pinned, or probed before saving).
-   * A pin counts only once the probe recorded it in `knownDaemons`; until then the last verified
-   * address keeps being shared, so an unreachable pin never breaks the other children's direct links.
-   */
+  /** A child address proven reachable from this Host (see `verifiedDialAddress`). */
   private verifiedAddress(host: string): string | undefined {
-    const pinned = this.pinnedAddress(host);
-    const known = this.config.knownDaemons[host];
-    if (pinned && known === pinned) return pinned;
-    // A plaintext address remembered before this network used TLS is stale: nothing dials it as is, and
-    // handing it out made children (and the Network page) show `ws://<old address>` (#92).
-    if (known && this.tlsContext?.network && known.startsWith("ws://")) return undefined;
-    return known ? known : undefined;
+    return verifiedDialAddress(this.pinnedAddress(host), this.config.knownDaemons[host], !!this.tlsContext?.network);
+  }
+
+  /** Where to dial `host` directly: its pin, its record, the configured Root, then the last known address. */
+  private dialAddress(host: string, rec: DaemonRecord | undefined): string | undefined {
+    return this.pinnedAddress(host) || rec?.url || (host === "root" && this.config.root ? `ws://${this.config.root}` : undefined) || this.config.knownDaemons[host];
   }
 
   /** What another Host actually remembered for `host`, for tests and diagnosis. */
@@ -3127,7 +3108,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   async testHost(host: string): Promise<{ host: string; online: boolean; via?: "direct" | "uplink"; address?: string; latencyMs?: number; version?: string; error?: string; code?: string }> {
     if (host === this.host) return { host, online: true, latencyMs: 0, version: this.version };
     const rec = this.daemons().find((d) => d.host === host);
-    const url = this.pinnedAddress(host) || rec?.url || (host === "root" && this.config.root ? `ws://${this.config.root}` : undefined) || this.config.knownDaemons[host];
+    const url = this.dialAddress(host, rec);
     const viaUplink = (failure: { error?: string; code?: string }, address?: string) => ({
       host,
       online: true,
@@ -3181,7 +3162,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!this.isRoot) throw new RpcError("not_root", "only the Root can reconnect another Host");
     if (this.children.has(host)) return this.testHost(host);
     const rec = this.daemons().find((d) => d.host === host);
-    const url = this.pinnedAddress(host) || rec?.url || (host === "root" && this.config.root ? `ws://${this.config.root}` : undefined) || this.config.knownDaemons[host];
+    const url = this.dialAddress(host, rec);
     if (!url) throw new RpcError("not_found", `no daemon '${host}'`);
     const me = this.mainAddress();
     try {
