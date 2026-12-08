@@ -92,7 +92,7 @@ describe.each(["codex", "claude"] as const)("native %s barista", (agent) => {
   it("resumes the session after the barista restarts (mapping kept by the daemon)", async () => {
     const { ask, bridge, start, root, dir } = await setup(agent);
     const first = await ask("what is x");
-    const sid = root.daemon.store.getAgentSession(agent, dir, first.threadId);
+    const sid = root.daemon.store.agents.getSession(agent, dir, first.threadId);
     expect(sid).toBeTruthy();
     await bridge.stop();
     await start();
@@ -104,12 +104,12 @@ describe.each(["codex", "claude"] as const)("native %s barista", (agent) => {
   it("starts a fresh session with the history when the old one is gone", async () => {
     const { ask, state, root, dir } = await setup(agent);
     const first = await ask("what is x");
-    const old = root.daemon.store.getAgentSession(agent, dir, first.threadId);
+    const old = root.daemon.store.agents.getSession(agent, dir, first.threadId);
     for (const f of readdirSync(state)) rmSync(join(state, f));
     const second = await ask("and y", first.threadId);
     // A fresh prompt: the question comes after "Question:", and the earlier turn travels as history.
     expect(replyOf(second.events)).toBe("turn=1 kind=fresh q=and y");
-    const now = root.daemon.store.getAgentSession(agent, dir, first.threadId);
+    const now = root.daemon.store.agents.getSession(agent, dir, first.threadId);
     expect(now).toBeTruthy();
     expect(now).not.toBe(old);
   });

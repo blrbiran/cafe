@@ -763,7 +763,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         for (const ui of this.uis) ui.notify(Methods.registryDelta, d);
       });
       // Replica restored from disk; the Root will resync on connect.
-      const cached = this.store.loadRegistry();
+      const cached = this.store.agents.loadRegistry();
       if (!this.isRoot && cached.records.length) this.registry.applySnapshot(cached.version, cached.records.filter((r) => r.host !== this.host));
       this.daemonRecords.set(this.host, { host: this.host, hostId: this.hostId, displayName: this.displayName, aliases: this.hostAliases, legacyAliases: this.hostLegacyAliases, url: this.url(), isRoot: this.isRoot, online: true, connectedAt: Date.now(), lastSeenAt: Date.now(), version: this.version, features: [...this.features()] });
       this.schedulePrune();
@@ -1725,12 +1725,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     };
     peer.on(Methods.agentSessionGet, (p: { threadId: string; kind: string }) => {
       const k = sessionKey(p);
-      return { sessionId: this.store.getAgentSession(k.kind, k.cwd, k.threadId) };
+      return { sessionId: this.store.agents.getSession(k.kind, k.cwd, k.threadId) };
     });
     peer.on(Methods.agentSessionSet, (p: { threadId: string; kind: string; sessionId: string }) => {
       const k = sessionKey(p);
       if (typeof p.sessionId !== "string" || !p.sessionId) throw new RpcError("bad_request", "sessionId is required");
-      this.store.setAgentSession(k.kind, k.cwd, k.threadId, p.sessionId);
+      this.store.agents.setSession(k.kind, k.cwd, k.threadId, p.sessionId);
       return {};
     });
     peer.on("order/resume-results", (p: { threadId: string; orderId: string }) => {
@@ -6553,7 +6553,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private recordOutcome(env: ThreadEnvelope, agentId: string, kind: "answered" | "declined" | "failed", noTopic?: boolean): void {
     const rec = this.registry.get(agentId) ?? this.local.get(agentId);
     const order = this.knownOrders.get(env.orderId);
-    this.store.recordAgentEvent(agentId, kind, env.at, env.threadId, {
+    this.store.agents.recordOutcome(agentId, kind, env.at, env.threadId, {
       identity: rec ? identityOf(rec) : undefined,
       ...(env.event.type === "order.final-accepted" ? { resultId: env.event.replyEventId } : {}),
       tokens: order && !noTopic ? orderKeywords(order.body) : undefined,
@@ -6572,7 +6572,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // Grouped in SQL (#68): pulling every row of the last week into JS blocked the event loop for a
     // quarter second on a busy Root, every 30 seconds, whether or not anything had changed.
     const started = performance.now();
-    const rows = this.store.outcomeSummary(now - HINT_WINDOW_MS);
+    const rows = this.store.agents.outcomeSummary(now - HINT_WINDOW_MS);
     this.localHints = hintsFromSummary(rows, now);
     this.hintMs = performance.now() - started;
     this.hintRows = rows.length;
@@ -7787,7 +7787,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     if (!setAside && meta.from.host !== this.host && !this.isRoot) throw new RpcError("not_owner", "delete the Thread on the Host that created it");
     const bytes = this.store.deleteThreads([meta]);
-    this.store.deleteAgentSessions([threadId]);
+    this.store.agents.deleteSessions([threadId]);
     this.store.artifacts.deleteForThread(threadId);
     this.store.unindexThread(threadId);
     this.metas.delete(threadId);
@@ -7811,10 +7811,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           // file already gone
         }
       }
-      return { dryRun, cutoff, threads: stale.length, bytes, agentEvents: this.store.countAgentEventsBefore(cutoff), oldest };
+      return { dryRun, cutoff, threads: stale.length, bytes, agentEvents: this.store.agents.countEventsBefore(cutoff), oldest };
     }
     const bytes = this.store.deleteThreads(stale);
-    this.store.deleteAgentSessions(stale.map((m) => m.threadId));
+    this.store.agents.deleteSessions(stale.map((m) => m.threadId));
     for (const m of stale) {
       this.metas.delete(m.threadId);
       this.store.artifacts.deleteForThread(m.threadId);
@@ -7822,7 +7822,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       rmSync(join(this.store.home, "artifacts", m.threadId), { recursive: true, force: true });
     }
     this.mirrors.dropMarks(stale.map((m) => m.threadId));
-    const agentEvents = this.store.deleteAgentEventsBefore(cutoff);
+    const agentEvents = this.store.agents.deleteEventsBefore(cutoff);
     this.hintsDirty = true;
     this.log(`pruned ${stale.length} thread(s), ${agentEvents} stat row(s) older than ${days} day(s)`);
     return { dryRun, cutoff, threads: stale.length, bytes, agentEvents, oldest };

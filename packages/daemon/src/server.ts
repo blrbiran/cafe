@@ -683,7 +683,7 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
   }
   if (m === "GET" && path === "/api/agents/stats") {
     const since = Number(url.searchParams.get("since") ?? Date.now() - 24 * 3600_000);
-    return send(res, 200, daemon.store.agentStats(since));
+    return send(res, 200, daemon.store.agents.stats(since));
   }
   if (m === "GET" && path === "/api/routing/hints") return send(res, 200, { learn: daemon.config.router.learn, hints: daemon.routingHints() });
   if (m === "GET" && path === "/api/routing/stats") return send(res, 200, daemon.routingStats(parseLimit(url.searchParams.get("limit"), 200)));

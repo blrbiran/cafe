@@ -13,7 +13,7 @@ describe("hints timer after stop (#227)", () => {
     s.localHintsAt = 0;
     await d.stop();
     const push = (d.daemon as unknown as { pushHints: () => void }).pushHints.bind(d.daemon);
-    // Before the fix this reached Store.outcomeSummary() on a closed DB and threw
+    // Before the fix this reached Store.agents.outcomeSummary() on a closed DB and threw
     // "database is not open". A stopped Daemon has nothing to publish.
     expect(() => push()).not.toThrow();
   });

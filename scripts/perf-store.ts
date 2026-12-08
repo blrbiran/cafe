@@ -162,11 +162,11 @@ for (let i = 0; i < HINT_ROWS; i++) hintInsert.run(`a${i % 100}`, i % 5 === 0 ? 
 store["db"].exec("COMMIT");
 let hintRows = 0;
 const hintSummaryMs = ms(() => {
-  hintRows = store.outcomeSummary(now - 7 * 24 * 3600_000).length;
+  hintRows = store.agents.outcomeSummary(now - 7 * 24 * 3600_000).length;
 });
 let hintOldMs = 0;
 const hintOldRowsMs = ms(() => {
-  store.outcomes(now - 7 * 24 * 3600_000);
+  store.agents.outcomes(now - 7 * 24 * 3600_000);
 });
 hintOldMs = hintOldRowsMs;
 

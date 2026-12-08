@@ -17,14 +17,14 @@ describe("routing hint aggregation (#68)", () => {
     dirs.push(d);
     const s = new Store(d);
     const now = Date.now();
-    s.recordAgentEvent("a1", "answered", now - 1000, "t1", { identity: "docs@root", tokens: ["readme"] });
-    s.recordAgentEvent("a1", "answered", now - 2000, "t2", { identity: "docs@root", tokens: ["readme"] });
-    s.recordAgentEvent("a2", "declined", now - 3000, "t3", { identity: "billing@root", tokens: ["refund", "vat"] });
-    s.recordAgentEvent("a2", "failed", now - 4000, "t4", { identity: "billing@root" });
+    s.agents.recordOutcome("a1", "answered", now - 1000, "t1", { identity: "docs@root", tokens: ["readme"] });
+    s.agents.recordOutcome("a1", "answered", now - 2000, "t2", { identity: "docs@root", tokens: ["readme"] });
+    s.agents.recordOutcome("a2", "declined", now - 3000, "t3", { identity: "billing@root", tokens: ["refund", "vat"] });
+    s.agents.recordOutcome("a2", "failed", now - 4000, "t4", { identity: "billing@root" });
     // Outside the window: must not count.
-    s.recordAgentEvent("a1", "answered", now - 9 * 24 * 3600_000, "t5", { identity: "docs@root", tokens: ["old"] });
+    s.agents.recordOutcome("a1", "answered", now - 9 * 24 * 3600_000, "t5", { identity: "docs@root", tokens: ["old"] });
 
-    const rows = s.outcomeSummary(now - 7 * 24 * 3600_000);
+    const rows = s.agents.outcomeSummary(now - 7 * 24 * 3600_000);
     const docs = rows.find((r) => r.identity === "docs@root")!;
     const billing = rows.find((r) => r.identity === "billing@root")!;
     expect(docs).toMatchObject({ answered: 2, declined: 0, failed: 0 });
@@ -38,8 +38,8 @@ describe("routing hint aggregation (#68)", () => {
     dirs.push(d);
     const s = new Store(d);
     const now = Date.now();
-    for (let i = 0; i < 40; i++) s.recordAgentEvent("a1", "declined", now - i * 1000, `t${i}`, { identity: "x@root", tokens: [`topic${i}`] });
-    const [row] = s.outcomeSummary(now - 24 * 3600_000, { declineTopicRows: 5 });
+    for (let i = 0; i < 40; i++) s.agents.recordOutcome("a1", "declined", now - i * 1000, `t${i}`, { identity: "x@root", tokens: [`topic${i}`] });
+    const [row] = s.agents.outcomeSummary(now - 24 * 3600_000, { declineTopicRows: 5 });
     expect(row!.declinedTopics!.length).toBeLessThanOrEqual(5 * 12);
   });
 });
