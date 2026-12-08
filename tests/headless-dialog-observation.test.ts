@@ -33,7 +33,7 @@ const tick = setInterval(() => {
 }, 10);
 }
 `, { mode: 0o755 });
-  const sup = new Supervisor({ home: d.home, daemonAddr: d.addr, token: "t0k", piBin: runtime, trustUnverifiedRuntime: true, graceMs: 100 });
+  const sup = new Supervisor({ home: d.home, daemonAddr: d.addr, piBin: runtime, trustUnverifiedRuntime: true, graceMs: 100 });
   d.daemon.supervisor = sup;
   const team = TeamSpec.parse({ name: "lab", channel: "lab", members: [{ name: "dev", dir: "." }] });
   const daemon = d.daemon as unknown as { notifyAgent(id: string, method: string, params: unknown): void };

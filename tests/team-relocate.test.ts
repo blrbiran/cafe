@@ -19,7 +19,7 @@ async function startDaemon(host: string, home: string): Promise<Running & { home
   writeFileSync(join(home, "config.yml"), stringify({ host, token: "t0k", port: 0, advertise: "127.0.0.1", mode: "root", security: { mode: "plaintext" } }));
   const running = await runDaemon({ home, timing: FAST, log: () => {}, noSupervisor: true, webDist: join(home, "no-web") });
   const addr = `127.0.0.1:${running.server.port}`;
-  running.daemon.supervisor = new Supervisor({ home, daemonAddr: addr, token: "t0k", trustUnverifiedRuntime: true });
+  running.daemon.supervisor = new Supervisor({ home, daemonAddr: addr, trustUnverifiedRuntime: true });
   return Object.assign(running, { home, addr });
 }
 
@@ -56,7 +56,7 @@ describe("local team relocation", () => {
     const sourceSpec = readCafeFile(join(source, ".cafe")).team!;
     const daemon = await startDaemon("relocate-local", home);
     try {
-      const supervisor = new Supervisor({ home, daemonAddr: `127.0.0.1:${daemon.server.port}`, token: "t0k", cliBin: FAKE_PI });
+      const supervisor = new Supervisor({ home, daemonAddr: `127.0.0.1:${daemon.server.port}`, cliBin: FAKE_PI });
       daemon.daemon.supervisor = supervisor;
       daemon.daemon.publishRoster(source, sourceSpec);
       const knownRosterId = "stable-fixture-roster";

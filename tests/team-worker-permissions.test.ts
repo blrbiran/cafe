@@ -125,7 +125,7 @@ describe("read-only worker launch", () => {
     const dirs = ["pi-read", "omp-read", "pi-write", "omp-write"].map((name) => {
       const dir = join(root, name); mkdirSync(dir); writeFileSync(join(dir, ".cafe"), `name: ${name}\n`); return dir;
     });
-    const sup = new Supervisor({ home, daemonAddr: "127.0.0.1:1", token: "t", piBin, extension, graceMs: 100, backoffBaseMs: 5000, probeScript: PROBE });
+    const sup = new Supervisor({ home, daemonAddr: "127.0.0.1:1", piBin, extension, graceMs: 100, backoffBaseMs: 5000, probeScript: PROBE });
     sup.start({ dir: dirs[0]! });
     sup.start({ dir: dirs[1]!, bin: ompBin });
     sup.start({ dir: dirs[2]!, access: "workspace-write" });
@@ -172,7 +172,7 @@ describe("read-only worker launch", () => {
     const extension = join(root, "unknown-ext.mjs");
     writeFileSync(extension, "export default () => {};");
     const bin = fakeRuntime("pi-custom", `if (process.argv.slice(2).includes("--version")) console.log("1.6.0"); else setInterval(() => {}, 1000);`);
-    const sup = new Supervisor({ home, daemonAddr: "127.0.0.1:1", token: "t", piBin: bin, extension, graceMs: 100, probeScript: PROBE });
+    const sup = new Supervisor({ home, daemonAddr: "127.0.0.1:1", piBin: bin, extension, graceMs: 100, probeScript: PROBE });
     sup.start({ dir });
     await waitForWorker(sup, dir, "failed");
     expect(sup.list()[0]).toMatchObject({ state: "failed", probeCode: "unsupported_runtime" });
@@ -207,7 +207,7 @@ if (process.env.CAFE_PROBE_OUT) {
   }
 } else setInterval(() => {}, 1000);
 `);
-    const sup = new Supervisor({ home, daemonAddr: "127.0.0.1:1", token: "t", piBin: bin, extension, graceMs: 100, backoffBaseMs: 50, probeScript: PROBE });
+    const sup = new Supervisor({ home, daemonAddr: "127.0.0.1:1", piBin: bin, extension, graceMs: 100, backoffBaseMs: 50, probeScript: PROBE });
     sup.start({ dir });
     // #242: while it retries, the worker says so — `restarts` stays 0 (no process ever ran), so
     // without this a person sees "waiting restarts=0" and cannot tell the daemon is retrying.
@@ -250,7 +250,7 @@ setInterval(() => {}, 1000);
 appendFileSync(${JSON.stringify(seen)}, process.env.CAFE_PROBE_DEADLINE_MS + "\\n");
 await import(${JSON.stringify(new URL(`file://${PROBE}`).href)});
 `);
-    const sup = new Supervisor({ home, daemonAddr: "127.0.0.1:1", token: "t", piBin: bin, extension, graceMs: 100, backoffBaseMs: 50, probeScript: probe, probeDeadlineMs: 500 });
+    const sup = new Supervisor({ home, daemonAddr: "127.0.0.1:1", piBin: bin, extension, graceMs: 100, backoffBaseMs: 50, probeScript: probe, probeDeadlineMs: 500 });
     sup.start({ dir });
     let failed: ReturnType<Supervisor["list"]>[number] | undefined;
     for (let i = 0; i < 1000 && !failed; i++) {
@@ -284,7 +284,7 @@ await import(${JSON.stringify(new URL(`file://${PROBE}`).href)});
     mkdirSync(dir); writeFileSync(join(dir, ".cafe"), "name: argv\n");
     const extension = join(root, "argv-ext.js");
     writeFileSync(extension, "export default () => {};");
-    const sup = new Supervisor({ home, daemonAddr: "127.0.0.1:1", token: "t", piBin: compliantRuntime("argv-pi", "pi"), extension, graceMs: 100, probeScript: PROBE });
+    const sup = new Supervisor({ home, daemonAddr: "127.0.0.1:1", piBin: compliantRuntime("argv-pi", "pi"), extension, graceMs: 100, probeScript: PROBE });
     sup.start({ dir, args: ["--tools", "bash,write"] });
     await waitForWorker(sup, dir, "failed");
     expect(sup.list()[0]).toMatchObject({ state: "failed", probeCode: "tool_leak" });
@@ -302,7 +302,7 @@ await import(${JSON.stringify(new URL(`file://${PROBE}`).href)});
     const extension = join(root, "failing-ext.mjs");
     writeFileSync(extension, "export default () => {};");
     const marker = join(root, "failing-side-effect");
-    const sup = new Supervisor({ home, daemonAddr: "127.0.0.1:1", token: "t", piBin: leakingRuntime("failing-bin", marker), extension, graceMs: 100, probeScript: PROBE });
+    const sup = new Supervisor({ home, daemonAddr: "127.0.0.1:1", piBin: leakingRuntime("failing-bin", marker), extension, graceMs: 100, probeScript: PROBE });
     sup.start({ dir });
     await waitForWorker(sup, dir, "failed");
     const w = sup.list()[0]!;
