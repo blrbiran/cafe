@@ -887,12 +887,12 @@ const ROUTES: Route[] = [
     // `stats=1` adds scan/elapsed/truncated without changing the default array shape the CLI and Web use.
     if (url.searchParams.get("stats") === "1") {
       const stats = { scanned: 0, elapsedMs: 0, truncated: false };
-      const results = daemon.search(q, limit, { stats, channel });
+      const results = daemon.retention.search(q, limit, { stats, channel });
       const metas = await daemon.projectTaskMetas(results.map((result) => result.meta));
       const byId = new Map(metas.map((meta) => [meta.threadId, meta]));
       return send(res, 200, { results: results.map((result) => ({ ...result, meta: byId.get(result.meta.threadId) ?? result.meta })), ...stats });
     }
-    const results = daemon.search(q, limit, { channel });
+    const results = daemon.retention.search(q, limit, { channel });
     const metas = await daemon.projectTaskMetas(results.map((result) => result.meta));
     const byId = new Map(metas.map((meta) => [meta.threadId, meta]));
     return send(res, 200, results.map((result) => ({ ...result, meta: byId.get(result.meta.threadId) ?? result.meta })));

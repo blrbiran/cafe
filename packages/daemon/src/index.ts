@@ -391,8 +391,8 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
   // (`Store.ensureImported`), so startup only pays for the Threads recovery actually opens, and a
   // thread added later is imported the moment anything asks about it.
   daemon.finishOrderRecovery();
-  daemon.backfillSearchIndex();
-  daemon.backfillThreadParticipants();
+  daemon.retention.backfillSearchIndex();
+  daemon.retention.backfillParticipants();
   daemon.connectRoot();
   void daemon.announceRoot();
   const discovery = config.discovery && process.env.CAFE_DISCOVERY !== "0";

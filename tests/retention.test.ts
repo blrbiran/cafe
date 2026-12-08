@@ -60,7 +60,7 @@ describe("search", () => {
       event: { type: "order.reported", agentId: "echo", text: "amber compass recovered" },
     });
 
-    root.daemon.backfillSearchIndex();
+    root.daemon.retention.backfillSearchIndex();
 
     const fts = await fetch(`http://${root.addr}/api/search?q=compass%20recover`).then((r) => r.json());
     expect(fts.map((x: any) => x.meta.threadId)).toEqual([a.threadId]);

@@ -115,6 +115,7 @@ import { Peer, RpcError } from "@cafe/protocol/peer";
 import { type CafeConfig, diffConfig, loadConfig, saveConfig } from "./config.ts";
 import { identityOf, orderKeywords } from "./hints.ts";
 import { ObserverDigests } from "./services/observer-digest.ts";
+import { Retention } from "./services/retention.ts";
 import { RoutingHints } from "./services/routing-hints.ts";
 import { Registry } from "./registry.ts";
 import { LlmRouter, RulesRouter, piComplete, type Router } from "./router.ts";
@@ -593,8 +594,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** Threads the Root missed while it was offline → when that began (ms; 0 = the whole Thread). */
   private backfill = new Map<string, number>();
   private linkSweep?: ReturnType<typeof setInterval>;
-  private pruneTimer?: ReturnType<typeof setTimeout>;
-  private pruneInterval?: ReturnType<typeof setInterval>;
+  /** Round 92 (#319 v9 S2): search, the search/participant backfills and the daily prune timer. */
+  readonly retention: Retention;
   private stagingTimer?: ReturnType<typeof setInterval>;
   /** Round 92 (#319 v9 S1): the per-channel observer digests and their persisted cursors. */
   readonly digests: ObserverDigests;
@@ -715,6 +716,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         log: (message) => this.log(message),
         intervalMs: () => this.timing.hintsIntervalMs,
       });
+      this.retention = new Retention({
+        store: this.store,
+        meta: (threadId) => this.metas.get(threadId) ?? this.store.threads.get(threadId),
+        addressOf: (agentId) => this.registry.get(agentId)?.address ?? agentId,
+        retentionDays: () => this.config.retention.days,
+        prune: (days) => this.prune(days, false),
+        stopped: () => this.stopped,
+        log: (message) => this.log(message),
+      });
       // Round 89 (#319 v6 P1.5): the shell that owns the Order timers. The daemon supplies the
       // meaning of each effect; the shell owns when a lease is armed and when it is cleared.
       this.orders = new OrderShell<Tracking>({
@@ -768,7 +778,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const cached = this.store.agents.loadRegistry();
       if (!this.isRoot && cached.records.length) this.registry.applySnapshot(cached.version, cached.records.filter((r) => r.host !== this.host));
       this.daemonRecords.set(this.host, { host: this.host, hostId: this.hostId, displayName: this.displayName, aliases: this.hostAliases, legacyAliases: this.hostLegacyAliases, url: this.url(), isRoot: this.isRoot, online: true, connectedAt: Date.now(), lastSeenAt: Date.now(), version: this.version, features: [...this.features()] });
-      this.schedulePrune();
+      this.retention.start();
       this.artifacts.start();
       this.stagingTimer = setInterval(() => {
         try {
@@ -5812,7 +5822,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   recoverySkippedMirrors = 0;
   /** #154: `recover()`'s return value, kept so /api/health can show it without re-running recovery. */
   recoveredOpenOrders = 0;
-  private stats = { events: 0, appendBytes: 0, metaWrites: 0, metaBytes: 0, snapshotMs: 0, searchMs: 0 };
+  private stats = { events: 0, appendBytes: 0, metaWrites: 0, metaBytes: 0, snapshotMs: 0, };
   private loopLagMs = 0;
   /** Cost of the last routing-hint recompute, for /api/health (#68). */
   /** Live SSE/WebSocket clients, maintained by the server (#70). */
@@ -5923,7 +5933,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     metaWrites: number;
     metaBytes: number;
     snapshotMs: number;
-    searchMs: number;
     eventLoopLagMs: number;
     cachedThreads: number;
     cachedOrders: number;
@@ -5956,7 +5965,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       threadsTotal: threads,
       indexedEventsTotal: indexed,
       lastSnapshotMs: this.stats.snapshotMs,
-      lastSearchMs: this.stats.searchMs,
+      lastSearchMs: this.retention.lastSearchMs(),
       threads,
       ...this.stats,
       eventLoopLagMs: this.loopLagMs,
@@ -7619,15 +7628,27 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       throw new RpcError("order_open", "cancel the open Order before deleting the Thread");
     }
     if (!setAside && meta.from.host !== this.host && !this.isRoot) throw new RpcError("not_owner", "delete the Thread on the Host that created it");
-    const bytes = this.store.deleteThreads([meta]);
-    this.store.agents.deleteSessions([threadId]);
-    this.store.artifacts.deleteForThread(threadId);
-    this.store.unindexThread(threadId);
-    this.metas.delete(threadId);
-    this.mirrors.dropMarks([threadId]);
-    rmSync(join(this.store.home, "artifacts", threadId), { recursive: true, force: true });
+    return { threadId, bytes: this.removeThreads([meta]) };
+  }
+
+  /**
+   * Remove these Threads everywhere this Host keeps them: rows and journals, external session
+   * mappings, attachment rows and blobs, the search index, the meta cache and mirror marks; the
+   * hints recompute. One sequence for the by-id delete and the prune (they had drifted copies).
+   */
+  private removeThreads(metas: ThreadMeta[]): number {
+    const bytes = this.store.deleteThreads(metas);
+    const ids = metas.map((m) => m.threadId);
+    this.store.agents.deleteSessions(ids);
+    for (const id of ids) {
+      this.metas.delete(id);
+      this.store.artifacts.deleteForThread(id);
+      this.store.unindexThread(id);
+      rmSync(join(this.store.home, "artifacts", id), { recursive: true, force: true });
+    }
+    this.mirrors.dropMarks(ids);
     this.hints.invalidate();
-    return { threadId, bytes };
+    return bytes;
   }
 
   prune(days: number, dryRun: boolean): { dryRun: boolean; cutoff: number; threads: number; bytes: number; agentEvents: number; oldest?: number } {
@@ -7646,155 +7667,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       return { dryRun, cutoff, threads: stale.length, bytes, agentEvents: this.store.agents.countEventsBefore(cutoff), oldest };
     }
-    const bytes = this.store.deleteThreads(stale);
-    this.store.agents.deleteSessions(stale.map((m) => m.threadId));
-    for (const m of stale) {
-      this.metas.delete(m.threadId);
-      this.store.artifacts.deleteForThread(m.threadId);
-      this.store.unindexThread(m.threadId);
-      rmSync(join(this.store.home, "artifacts", m.threadId), { recursive: true, force: true });
-    }
-    this.mirrors.dropMarks(stale.map((m) => m.threadId));
+    const bytes = this.removeThreads(stale);
     const agentEvents = this.store.agents.deleteEventsBefore(cutoff);
-    this.hints.invalidate();
     this.log(`pruned ${stale.length} thread(s), ${agentEvents} stat row(s) older than ${days} day(s)`);
     return { dryRun, cutoff, threads: stale.length, bytes, agentEvents, oldest };
-  }
-
-  /** Plain substring search over questions and answers, newest threads first. Scans the JSONL files.
- * A scan longer than `budgetMs` returns what it found so far and marks `stats.truncated`. */
-  search(
-    q: string,
-    limit = 20,
-    opts: { budgetMs?: number; stats?: { scanned: number; elapsedMs: number; truncated: boolean }; channel?: string } = {},
-  ): { meta: ThreadMeta; hits: { orderId: string; who: string; text: string; at: number }[] }[] {
-    const started = performance.now();
-    const channel = opts.channel;
-    const fill = (scanned: number, truncated: boolean) => {
-      const elapsedMs = performance.now() - started;
-      this.stats.searchMs = elapsedMs;
-      if (opts.stats) Object.assign(opts.stats, { scanned, elapsedMs, truncated });
-    };
-    if (!Number.isFinite(limit) || limit <= 0) {
-      fill(0, false);
-      return [];
-    }
-    const needle = q.toLowerCase();
-    const budget = opts.budgetMs ?? 1_000;
-    // Fast path: the FTS trigram index answers substring queries without touching the JSONL (#34).
-    // Very short queries (below the trigram minimum) and any index failure fall back to the scan.
-    if (needle.length >= 3) {
-      try {
-        const indexed = this.store.searchIndex(q, limit * 5, channel);
-        if (!indexed.short) {
-          const byThread = new Map<string, { meta: ThreadMeta; hits: { orderId: string; who: string; text: string; at: number }[] }>();
-          const seenEvents = new Set<string>();
-          for (const h of indexed.hits) {
-            const meta = this.metas.get(h.threadId) ?? this.store.threads.get(h.threadId);
-            if (!meta) continue;
-            if (channel && (meta.channel ?? DEFAULT_CHANNEL) !== channel) continue;
-            if (seenEvents.has(h.eventId)) continue;
-            seenEvents.add(h.eventId);
-            const entry = byThread.get(h.threadId) ?? { meta, hits: [] };
-            const i = h.text.toLowerCase().indexOf(needle);
-            const start = Math.max(0, i - 60);
-            entry.hits.push({ orderId: h.orderId, who: h.who, at: h.at, text: i < 0 ? h.text.slice(0, 160) : `${start ? "…" : ""}${h.text.slice(start, i + needle.length + 100)}` });
-            byThread.set(h.threadId, entry);
-          }
-          const out = [...byThread.values()].sort((a, b) => b.meta.createdAt - a.meta.createdAt).slice(0, limit);
-          fill(byThread.size, false);
-          return out;
-        }
-      } catch {
-        // Fall through to the JSONL scan.
-      }
-    }
-    const out: { meta: ThreadMeta; hits: { orderId: string; who: string; text: string; at: number }[] }[] = [];
-    let scanned = 0;
-    for (const meta of this.store.threads.all()) {
-      if (channel && (meta.channel ?? DEFAULT_CHANNEL) !== channel) continue;
-      scanned++;
-      const hits: { orderId: string; who: string; text: string; at: number }[] = [];
-      for (const env of this.store.readEvents(meta.file)) {
-        const ev = env.event;
-        const [who, text] =
-          ev.type === "order.created" ? [ev.order.from.address, ev.order.body] : ev.type === "order.replied" || ev.type === "order.reported" ? [this.registry.get(ev.agentId)?.address ?? ev.agentId, ev.text] : [undefined, undefined];
-        if (!text || !who) continue;
-        const i = text.toLowerCase().indexOf(needle);
-        if (i < 0) continue;
-        const start = Math.max(0, i - 60);
-        hits.push({ orderId: env.orderId, who, at: env.at, text: `${start ? "…" : ""}${text.slice(start, i + needle.length + 100)}` });
-      }
-      if (hits.length) out.push({ meta, hits });
-      if (out.length >= limit) break;
-      if (performance.now() - started > budget) {
-        fill(scanned, true);
-        return out;
-      }
-    }
-    fill(scanned, false);
-    return out;
-  }
-
-  /**
-   * Index Threads that predate search indexing and scan each existing Thread once for result reports.
-   * Runs bounded batches at startup so upgrades converge without blocking the event loop.
-   */
-  /**
-   * #255: fill the participant index for Threads written before it existed. Runs in the background
-   * like the search backfill, is resumable, and uses the journal so every turn's asker counts.
-   */
-  backfillThreadParticipants(): void {
-    try {
-      const { completed, scanned } = this.store.backfillParticipants((file) => this.store.readEvents(file));
-      if (scanned) this.log(`indexed participants for ${scanned} thread(s)${completed ? "" : " (continuing next start)"}`);
-    } catch (err) {
-      this.log(`participant backfill failed: ${(err as Error).message}`);
-    }
-  }
-
-  backfillSearchIndex(): void {
-    const batch = 200;
-    let rounds = 0;
-    const run = () => {
-      let todo: ThreadMeta[];
-      try {
-        todo = this.store.threadsNeedingIndex(batch);
-      } catch {
-        return;
-      }
-      if (!todo.length) return;
-      const started = performance.now();
-      const who = (id: string) => this.registry.get(id)?.address ?? id;
-      for (const m of todo) {
-        try {
-          for (const env of this.store.readEvents(m.file)) this.store.indexEvent(env, who);
-          this.store.markSearchBackfilled(m.threadId);
-        } catch {
-          // An unreadable Thread must not stop the backfill; it remains eligible on the next start.
-        }
-      }
-      this.log(`search index: backfilled ${todo.length} thread(s) in ${Math.round(performance.now() - started)}ms`);
-      if (todo.length === batch && ++rounds < 20) setTimeout(run, 250).unref?.();
-    };
-    run();
-  }
-
-  /** Daily automatic pruning when `retention.days` is set. */
-  private schedulePrune(): void {
-    const days = this.config.retention.days;
-    if (!days) return;
-    const run = () => {
-      try {
-        this.prune(days, false);
-      } catch (err) {
-        this.log(`prune failed: ${(err as Error).message}`);
-      }
-    };
-    this.pruneTimer = setTimeout(run, 60_000);
-    this.pruneInterval = setInterval(run, 24 * 3600_000);
-    this.pruneTimer.unref?.();
-    this.pruneInterval.unref?.();
   }
 
   // -------------------------------------------------------------------------
@@ -8365,8 +8241,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // Optional: a constructor that threw may not have created the service yet (review I3).
     this.hints?.stop();
     clearInterval(this.linkSweep);
-    clearTimeout(this.pruneTimer);
-    clearInterval(this.pruneInterval);
+    this.retention?.stop();
     clearInterval(this.stagingTimer);
     this.digests?.stop();
     clearInterval(this.followupProjectionTimer);
