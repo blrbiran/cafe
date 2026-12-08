@@ -282,9 +282,13 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
   - **做法（比 spec 更保守）：** 发布与跟踪逻辑仍同步执行（内存顺序不变，评审 C1/C2 不再成立），只有出站字节等待：每个 daemon 一道闸门挡住 Peer 帧（`Peer.send` 是唯一出口）、HTTP 响应体与 SSE（`handleRequest` 包住 `res.write/end`）；同一回调内的事件共用一次 COMMIT（`queueMicrotask`）；COMMIT 失败走 `RunOptions.onFatal`（默认退出码 70，由 launchd 重启）；删除 Thread 的文件移到提交后；导出积压按 Thread 重算。
   - **第一版的负载回退及根因（下一个 session 查清并修复）：** 闸门原先在提交后回调（JSONL 导出）全部跑完才打开，一组的第一帧要等组内所有导出——负载下导出排空最多 50 ms、COMMIT 最多 27 ms，触发测试里 300 ms 的确认超时（`replication-cursor` Root→child：pc1 在确认到达前判 Order 失败）。改为 COMMIT 后立刻开闸（导出不是权威）。该用例负载下 1/6 → 6/6；六个多 Host 测试文件 × 4 路并行跑两遍 7/8 全绿（唯一失败是已知的 `team-sessions` 负载偶发，main 同负载 1/4）。
   - **实测：** 顺序往返 7 事件 → 4 次提交（本轮开始 27）；12 个并发 Order 84 事件 → 4 次提交。`perf-p99 --quick` 6 对交错（外部负载 25–44，噪声大）：吞吐 6/6 不低于 main（中位 45 → 66 单/秒），往返 p99 6/6 更低（中位 247 → 162 ms）。门禁：每一帧发出时第二个只读连接能读到帧里的事件；强制 COMMIT 失败时 fail-stop 且无帧外泄；两项都做了变异验证。全量 326 文件 / 1,940 通过；`routing:eval` 67/67；`authority-drill` 11/11；`test:release` 19/19。
+- **第四批（同一 session，无待决事项）：**
+  - **`events` 索引审计：** 临时在语句缓存里记录全量测试实际 prepare 过的全部 SQL（293 条不同语句），在 store 上逐条 `EXPLAIN QUERY PLAN`：`events_at`、`events_assignment`、`events_child`、`events_text` 没有任何计划使用（这些列的读者先命中 `events_type_order_seq` / `events_thread_seq`；代码不跑 ANALYZE，计划只由 schema 决定），已删除并在 `query-plans` 里钉住读者仍走索引查找。`threads` 的索引在上一批去掉两个前缀冗余后都有查询在用。**每事件 WAL 页：本轮开始 22.3 → 现在 12.2**（顺序往返探针，含分组提交）。
+  - **`order.replaced` 的持久部分并入分组：** 替换事件的追加仍独立成单元（`finishTracking` 会发布嵌套事件，被发布事件所在的 savepoint 必须先释放，否则之后回滚会留下指向已不存在行的帧），其后的 meta/投影/`putThread` 在组内执行，不再逐条自动提交。
+  - **门禁（第四批后）：** 全量 326 文件 / 1,940 通过（1 次 `team-sessions`「routes to: <team>」在全量负载下失败，单独连跑 5/5 通过、4 路并行压测 4/4 通过，记为已知负载偶发家族）；六个多 Host 测试文件 × 4 路并行 4/4 全绿；`routing:eval` 67/67；`authority-drill` 11/11；`test:release` 19/19。
   - **外部写入者的边界（记录）：** 分组之后本进程只导出已提交的行；若外部写入者在 daemon 已重试之后补上一整行被回滚事件，导入会把它当作第二条分配（导入行为未变，只是该夹具的时序变了；`host-assignment-relay` 的 `no-newline` 分支并入 `complete`）。
 - **门禁：** 全量 324 文件 / 1,934 通过 / 2 跳过；typecheck（含 scripts）；`routing:eval` 67/67；`authority-drill` 11/11；`test:release` 19/19。
-- **下一轮入口：** ① 观察生产 daemon 上分组提交（`fatal: group commit failed` 日志、`/api/metrics` 导出积压）；② `events`/`threads` 索引审计（13+13 个索引，每个都要有对应查询计划才保留，可直接降每事件页数）；③ teams G3（supervisor 接管）；④ 命名（ADR-0007 已定 `displayName/aliases` 归属，剩代码收口）；⑤ Supervisor 类；⑥ `order.replaced` 也并入单事务。
+- **下一轮入口：** ① 观察生产 daemon 上分组提交（`fatal: group commit failed` 日志、`/api/metrics` 导出积压）；② `team-sessions` 负载偶发家族（Round 92 起多次出现，先保留失败输出再查）；③ teams G3（supervisor 接管）；④ 命名（ADR-0007 已定 `displayName/aliases` 归属，剩代码收口）；⑤ Supervisor 类；⑥ 重新跑 `perf-p99 --profile` 找下一个杠杆（写页已降到 12.2/事件）。
 
 ### Round 92 — #319 v9（启动/读/扇出热点 + 统一出站视图 + store 十个领域 + 路由表 + daemon.ts 四个服务 + cli/supervisor 拆分 + 债务门禁，含两次独立评审）
 
