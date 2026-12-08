@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { Store } from "../packages/daemon/src/store.ts";
 import { migrateStateFiles } from "../packages/daemon/src/state-files.ts";
 import { Supervisor } from "../packages/daemon/src/supervisor.ts";
+import { startDaemon } from "./helpers.ts";
 import { readPathGrants as readTeamPaths } from "../packages/daemon/src/team-paths.ts";
 
 // Round 96 (#319 v12 §3.5/§3.8): the daemon's eight state files move into cafe.db once. A good file
@@ -88,5 +89,20 @@ describe("state file migration", () => {
     await expect(sup.restore(undefined, undefined, () => true)).rejects.toThrow();
     expect(() => readTeamPaths(store)).toThrow(`invalid local path grant file: ${join(h, "team-path-grants.json")}`);
     store.close();
+  });
+
+  it("lets a daemon start on a home that still has the files, and moves them (Round 96 restart regression)", async () => {
+    const h = home();
+    write(h, "teams.json", [{ host: "sf", team: "t", channel: "c", members: [] }]);
+    write(h, "baristas.json", []);
+    const logs: string[] = [];
+    const d = await startDaemon("sf", { home: h, mode: "root", log: (m) => logs.push(m) });
+    try {
+      expect(d.daemon.store.state.map("team_rosters")).toHaveProperty(["sf/t/c"]);
+      expect(existsSync(join(h, "teams.json.migrated"))).toBe(true);
+      expect(logs.some((m) => /moved teams\.json into cafe\.db/.test(m))).toBe(true);
+    } finally {
+      await d.stop();
+    }
   });
 });

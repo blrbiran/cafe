@@ -605,9 +605,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.rosterBook = new RosterBook(this.store, (m) => this.log(m));
       this.linkTable = new LinkTable({ kv: { get: (key) => this.store.getKv(key), set: (key, value) => this.store.setKv(key, value) }, idleMs: () => this.timing.linkIdleMs });
       this.rootAddresses = new RootAddresses({ kv: { get: (key) => this.store.getKv(key), set: (key, value) => this.store.setKv(key, value) } });
-      // Round 96 (#319 v12 §3.5): the state files move into cafe.db once, before anything reads them.
-      migrateStateFiles(this.store, (m) => this.log(m));
-      this.rosterBook.load();
       // Digest cursors survive a restart; otherwise stored activity would be re-emitted (v4-11 review).
       // Every dependency is read when it is used (#319 v9 rule 6): `supervisor` is assigned after this
       // constructor, and a captured value would silently drop headless dialog cancellations.
@@ -637,6 +634,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.log = opts.log ?? ((m) => console.error(`[cafe ${this.host}] ${m}`));
       // Round 95: the Store's own diagnostics (mirror failures, the one-time journal import).
       this.store.logMessage = (m) => this.log(m);
+      // Round 96 (#319 v12 §3.5): the state files move into cafe.db once, before anything reads them
+      // (and after `this.log` exists: the migration reports each file it moves).
+      migrateStateFiles(this.store, (m) => this.log(m));
+      this.rosterBook.load();
       // Round 96 (#319 v12 A4/A5): one-time schema work under the writer lease. A Root keeps no
       // registry cache; one left by a version that wrote it (or by a time as a child) goes once.
       this.store.rebuildWithoutRowid();
