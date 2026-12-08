@@ -62,13 +62,6 @@ export function identityOf(rec: { name: string; host: string }): string {
   return `${rec.name}@${rec.host}`;
 }
 
-export interface OutcomeRow {
-  identity: string;
-  kind: "answered" | "declined" | "failed";
-  at: number;
-  tokens: string[];
-}
-
 /**
  * Build hints from pre-counted outcomes (#68). `Store.agents.outcomeSummary()` does the grouping in SQL, so
  * this only has to weight the recent decline topics; it no longer walks every row of the last week.
@@ -86,23 +79,6 @@ export function hintsFromSummary(
     if (r.declinedAt === undefined || now - r.declinedAt > HINT_WINDOW_MS) continue;
     const w = Math.pow(0.5, Math.max(0, now - r.declinedAt) / HINT_HALF_LIFE_MS);
     for (const t of r.declinedTopics ?? []) h.declinedTopics[t] = (h.declinedTopics[t] ?? 0) + w;
-  }
-  for (const h of Object.values(out)) {
-    const top = Object.entries(h.declinedTopics).sort((a, b) => b[1] - a[1]).slice(0, MAX_TOPICS);
-    h.declinedTopics = Object.fromEntries(top.map(([k, v]) => [k, Math.round(v * 1000) / 1000]));
-  }
-  return out;
-}
-
-export function computeHints(rows: OutcomeRow[], now = Date.now()): Record<string, RoutingHint> {
-  const out: Record<string, RoutingHint> = {};
-  for (const r of rows) {
-    if (now - r.at > HINT_WINDOW_MS) continue;
-    const h = (out[r.identity] ??= { identity: r.identity, answered: 0, declined: 0, failed: 0, declinedTopics: {} });
-    h[r.kind] += 1;
-    if (r.kind !== "declined") continue;
-    const w = Math.pow(0.5, Math.max(0, now - r.at) / HINT_HALF_LIFE_MS);
-    for (const t of r.tokens) h.declinedTopics[t] = (h.declinedTopics[t] ?? 0) + w;
   }
   for (const h of Object.values(out)) {
     const top = Object.entries(h.declinedTopics).sort((a, b) => b[1] - a[1]).slice(0, MAX_TOPICS);

@@ -1,7 +1,7 @@
 import { Command } from "commander";
 import { type ThreadMeta } from "@cafe/protocol";
 
-import { api, ensureDaemon, follow, isLocalDaemon, jsonOut, localOperatorKey, orderOwnerKey, out, requireFeature, uploadAttachment } from "../context.ts";
+import { api, ensureDaemon, follow, isLocalDaemon, jsonOut, localOperatorKey, orderOwnerKey, out, requireFeature, requireProtocol, uploadAttachment } from "../context.ts";
 
 /** Round 92 (#319 v9 E2): the `orders` commands, registered by main.ts in their original order. */
 export function registerOrders(program: Command): void {
@@ -38,24 +38,8 @@ program
     }
     if (o.origin !== "human" && o.origin !== "agent") throw new Error("--origin must be human or agent");
     await ensureDaemon();
-    // v4-13: refuse before the Order exists. A silent downgrade (a team message broadcast, an
-    // escalation routed like a normal ask) is worse than an error (#110, #72).
-    await requireFeature("channels", !!o.channel, `channel #${o.channel} would be ignored`);
-    await requireFeature("collect", o.collect !== "any", "the first answer may close the thread instead of waiting for every target");
-    await requireFeature("escalate", !!o.escalate, "the question would become a normal routed ask instead of a sub-Thread");
-    if (o.to) {
-      const name = String(o.to).replace(/[#@].*$/, "");
-      const host = /@([a-zA-Z0-9_.-]+)$/.exec(String(o.to))?.[1];
-      const [teams, agents] = await Promise.all([
-        api<{ team: string; host: string }[]>("/api/teams").catch(() => []),
-        api<{ name: string; address: string; displayName?: string }[]>("/api/agents").catch(() => []),
-      ]);
-      // An agent name wins over a team name (the daemon's own resolution order), so a v4-12
-      // daemon with a team whose name matches an agent must not reject a valid agent target.
-      const agentHit = agents.some((a) => a.address === o.to || a.name === name || a.displayName === name);
-      const teamHit = !agentHit && teams.some((t) => t.team === name && (!host || t.host === host));
-      await requireFeature("team-sessions", teamHit, `to: ${o.to} would reach every member instead of the orchestrator`);
-    }
+    // Protocol 2 (#319 v10 B1): refuse a daemon on another protocol before the Order exists.
+    await requireProtocol();
     let replaceOrderId: string | undefined;
     if (o.replace) {
       if (!o.thread) throw new Error("--replace requires --thread");

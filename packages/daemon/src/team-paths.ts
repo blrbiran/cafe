@@ -57,19 +57,6 @@ export function canonicalPathOrMissing(path: string): string {
 }
 function requireSeparator(): string { return process.platform === "win32" ? "\\" : "/"; }
 
-export function resolveMemberPath(rosterRoot: string, memberDir: string): ResolvedMemberPath {
-  safeInput(memberDir);
-  const root = canonicalRoot(rosterRoot);
-  let realPath: string;
-  try { realPath = realpathSync(resolve(root, memberDir)); }
-  catch { throw new Error(`member directory does not exist or cannot be resolved: ${memberDir}`); }
-  const stat = statSync(realPath);
-  if (!stat.isDirectory()) throw new Error(`member path is not a directory: ${memberDir}`);
-  const insideRoot = realPath === root || realPath.startsWith(root + requireSeparator());
-  if (!insideRoot) throw new Error(`member path escapes roster root; authorize it with an exact local path grant: ${realPath}`);
-  return { rosterRoot: root, realPath, dev: stat.dev, ino: stat.ino, insideRoot };
-}
-
 function readRaw(home: string): PathGrant[] {
   const path = grantsPath(home);
   if (!existsSync(path)) return [];

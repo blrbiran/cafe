@@ -153,20 +153,18 @@ describe("forget an offline Host (v4-8)", () => {
   }, 30_000);
 });
 
-describe("a child drops the forgotten Host's TLS pins (v4-8 §3.3)", () => {
-  it("removes the pin for the forgotten peer and keeps pins another peer or the Root still uses", async () => {
-    const { root, child } = await network();
+describe("a child drops the forgotten Host's address (v4-8 §3.3)", () => {
+  it("removes the forgotten peers' addresses and ignores its own Root", async () => {
+    const { child } = await network();
     const c = priv(child.daemon);
     child.daemon.linkTable.learnUrls([
       { host: "gone", url: "wss://10.0.0.9:4778" },
       { host: "alive", url: "wss://10.0.0.7:4778" },
       { host: "reused", url: "wss://10.0.0.7:4778" }, // a reused address shared with a live peer
     ], child.daemon.host);
-    child.daemon.config.security.tls.pins = { "10.0.0.9:4778": "sha256:GONE", "10.0.0.7:4778": "sha256:ALIVE", [root.addr]: "sha256:ROOT" };
     c.onHostForgotten({ host: "gone" });
     c.onHostForgotten({ host: "reused" });
     c.onHostForgotten({ host: "root" }); // its own Root: ignored
-    expect(child.daemon.config.security.tls.pins).toEqual({ "10.0.0.7:4778": "sha256:ALIVE", [root.addr]: "sha256:ROOT" });
     expect(child.daemon.linkTable.hasUrl("gone")).toBe(false);
     expect(child.daemon.linkTable.hasUrl("reused")).toBe(false);
     expect(child.daemon.linkTable.hasUrl("alive")).toBe(true);

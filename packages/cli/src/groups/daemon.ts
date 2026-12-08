@@ -96,9 +96,9 @@ daemon
         `this Host has no CA key (only the Root signs certificates) and its daemon is not running; start it (cafe daemon start) — it asks the Root for a leaf naming ${sans.join(", ")}`,
       );
     }
-    // Re-sign the key that is already on disk. A fresh key would change this Host's identity, and a
-    // peer that pinned the old key would then refuse it — fail-closed, with no way back but a manual
-    // `cafe host pin --clear` on every peer.
+    // Re-sign the key that is already on disk. A fresh key would change this Host's identity: the key
+    // fingerprint bound at enrolment would no longer match, and peers would refuse it until the Host
+    // is enrolled again.
     const leaf = await issueLeaf(ca, sans, 90, readLeaf(cafeHome(), cfg.host)?.key);
     writeLeaf(cafeHome(), cfg.host, { cert: leaf.cert, key: leaf.key || readLeaf(cafeHome(), cfg.host)?.key || "" });
     out(`reissued leaf for ${cfg.host} naming ${sans.join(", ")} (fingerprint ${leaf.fingerprint256}); written to ${tlsPaths(cafeHome(), cfg.host).leafCertPath}`, { ...leaf, key: undefined, sans });

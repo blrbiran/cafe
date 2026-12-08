@@ -199,7 +199,15 @@ export async function applyUpdate(opts: ApplyOptions): Promise<ApplyResult> {
       const stagedVersion = runCli(staging, ["--version"], home);
       const stagedProtocol = Number(runCli(staging, ["--protocol-version"], home));
       if (stagedVersion !== to) throw new Error(`bad_package: package.json says ${to}, CLI says ${stagedVersion}`);
-      if (stagedProtocol !== PROTOCOL_VERSION) throw new Error(`protocol_mismatch: the release speaks protocol ${stagedProtocol}, this cafe speaks ${PROTOCOL_VERSION}`);
+      // A protocol change cannot be applied Host by Host in place: a Host on the new protocol refuses
+      // every peer still on the old one. Say exactly how to upgrade instead (#319 v10, review I6).
+      if (stagedProtocol !== PROTOCOL_VERSION) {
+        throw new Error(
+          `protocol_mismatch: the release speaks protocol ${stagedProtocol}, this cafe speaks ${PROTOCOL_VERSION}, so \`cafe update\` will not install it. ` +
+            `Upgrade every Host instead: run npm i -g @blrbiran/cafe@${to} on each Host (the Root first), then cafe daemon restart on each; ` +
+            "Hosts on different protocols cannot talk to each other until all are upgraded (see \"Upgrading to protocol 2\" in the README).",
+        );
+      }
       const releaseDir = join(releasesDir(home), to);
       rmSync(releaseDir, { recursive: true, force: true });
       renameSync(staging, releaseDir);

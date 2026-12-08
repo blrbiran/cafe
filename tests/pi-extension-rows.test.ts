@@ -1,7 +1,14 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { textRows, visibleWidth } from "../packages/pi-extension/src/rows.ts";
+import { charWidth, textRows } from "../packages/pi-extension/src/rows.ts";
+
+/** The test's own oracle: visible columns of a row, ANSI escapes stripped, widths from `charWidth`. */
+function visibleWidth(line: string): number {
+  let w = 0;
+  for (const ch of line.replace(/\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")) w += charWidth(ch.codePointAt(0)!);
+  return w;
+}
 
 // #287: omp 19.4 refuses an extension that imports @earendil-works/pi-tui; the renderers return a
 // plain rows object both runtimes accept. pi-tui rejects a row wider than the viewport, so the
@@ -31,8 +38,9 @@ describe("message rows (#287)", () => {
   });
 
   it("counts escapes as zero width and wide characters as two", () => {
-    expect(visibleWidth("\x1b[31mab\x1b[0m")).toBe(2);
-    expect(visibleWidth("中文")).toBe(4);
-    expect(visibleWidth("☕")).toBe(2);
+    expect(textRows("\x1b[31mab\x1b[0m", 0).render(2)).toHaveLength(1);
+    expect(textRows("中文", 0).render(4)).toHaveLength(1);
+    expect(textRows("中文", 0).render(3)).toHaveLength(2);
+    expect(charWidth("☕".codePointAt(0)!)).toBe(2);
   });
 });

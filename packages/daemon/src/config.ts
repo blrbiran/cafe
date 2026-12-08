@@ -73,7 +73,10 @@ export const CafeConfig = z.object({
           caFingerprint: z.string().optional(),
           /** Stable Root Host ID pinned together with the CA at enrollment. */
           rootHostId: z.string().optional(),
-          /** Per-peer leaf pin, keyed by `host:port`. */
+          /**
+           * Ignored since Round 94 (#319 v10 B2): the per-peer leaf pin was removed. Still accepted so
+           * an older config.yml loads; the per-peer check is the enrolled Host ID + key binding.
+           */
           pins: z.record(z.string(), z.string()).default({}),
           /**
            * Extra names other machines dial this Host by (a VPN address, a DNS name), added to the
@@ -151,7 +154,8 @@ export function cafeHome(): string {
  * schema so CLI and Web describe the same contract.
  */
 export function configApplyMode(key: string): "hot" | "restart-required" {
-  // A pin changes nothing the listener owns: it is checked per connection, so it can change live.
+  // The CA pin changes nothing the listener owns: it is checked per connection, so it can change live.
+  // `security.tls.pins.*` is ignored (#319 v10 B2); changing it needs no restart either.
   if (key === "security.tls.caFingerprint" || key.startsWith("security.tls.pins.")) return "hot";
   return key === "root" || key.startsWith("router.") ? "hot" : "restart-required";
 }

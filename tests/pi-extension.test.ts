@@ -6,7 +6,7 @@ import { keepAlive } from "@cafe/protocol/client";
 import { DIALOG_STEER_TEXT, Methods, TeamSpec } from "@cafe/protocol";
 import { Peer, RpcError } from "@cafe/protocol/peer";
 import type { ThreadEnvelope } from "@cafe/protocol";
-import cafe, { describeThreadEvent, formatHistory, isOrderMessage, lastAssistantText, orderPrompt } from "@cafe/pi-extension";
+import cafe, { describeThreadEvent, formatHistory, isOrderMessage, orderPrompt } from "@cafe/pi-extension";
 import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor, tempDir } from "./helpers.ts";
 
 type Handler = (event: any, ctx: any) => unknown;
@@ -141,11 +141,6 @@ describe("pi extension", () => {
     writeFileSync(join(dir, ".cafe"), "name: widgets\ndescription: owns the widget service\ntags: [widgets]\nconcurrency: 3\n");
     const { root } = await setup();
     expect(root.daemon.registry.all().find((record) => record.name === "widgets")).toMatchObject({ concurrency: 1 });
-  });
-
-  it("extracts the last assistant text", () => {
-    expect(lastAssistantText([assistant("a"), { role: "user", content: "x" }, assistant("b")])).toBe("b");
-    expect(lastAssistantText([{ role: "user", content: "x" }])).toBeUndefined();
   });
 
   it("serves an Order: inject when idle, reply with the turn's final text", async () => {

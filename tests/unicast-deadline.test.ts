@@ -180,13 +180,13 @@ describe("thread_busy gives a way out (#60)", () => {
       code: "thread_busy",
       message: expect.stringContaining(`cafe cancel ${first.threadId}`),
     });
-    await expect(c.ask({ body: "invalid replacement", to: "unknown-address", threadId: first.threadId, replace: true })).rejects.toMatchObject({ code: "replacement_unroutable" });
+    await expect(c.ask({ body: "invalid replacement", to: "unknown-address", threadId: first.threadId, replaceOrderId: first.orderId })).rejects.toMatchObject({ code: "replacement_unroutable" });
     expect(d.daemon.thread(first.threadId)?.meta).toMatchObject({ orderId: first.orderId, status: "working" });
 
     const streamUrl = `http://${d.addr}/api/threads/${first.threadId}/stream?orderId=${first.orderId}`;
     const openStream = await fetch(streamUrl, { signal: AbortSignal.timeout(5000) });
     expect(openStream.ok).toBe(true);
-    const replaced = await c.ask({ body: "replacement", threadId: first.threadId, replace: true });
+    const replaced = await c.ask({ body: "replacement", threadId: first.threadId, replaceOrderId: first.orderId });
     expect(replaced.threadId).toBe(first.threadId);
     expect(replaced.decision).toBeTruthy();
 

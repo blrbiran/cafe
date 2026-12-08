@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { WebSocketServer, WebSocket } from "ws";
-import type { AgentRecord } from "@cafe/protocol";
+import { PROTOCOL_VERSION, type AgentRecord } from "@cafe/protocol";
 import { Peer } from "@cafe/protocol/peer";
 import { CafeClient } from "@cafe/protocol/client";
 import { barista, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
@@ -22,7 +22,7 @@ async function fakeDaemon(opts: FakeOptions = {}): Promise<{ addr: string; regis
     const peer = new Peer(ws);
     ws.on("message", (data) => void peer.receive(data.toString()));
     ws.on("close", () => peer.closed());
-    peer.on("initialize", () => ({ protocolVersion: 1, cafeVersion: "0.1.5", host: "oldbox", ...(opts.features ? { features: opts.features } : {}) }));
+    peer.on("initialize", () => ({ protocolVersion: PROTOCOL_VERSION, cafeVersion: "0.1.5", host: "oldbox", ...(opts.features ? { features: opts.features } : {}) }));
     peer.on("agent/register", (raw: Record<string, unknown>) => {
       state.registers++;
       const { resumeAgentId: _drop, ...identity } = raw as Record<string, unknown>;
@@ -136,7 +136,7 @@ describe("feature advertisement (v4-12)", () => {
     peer.on("root/moved", () => ({}));
     await new Promise<void>((r) => ws.on("open", () => r()));
     cleanup.push(() => ws.terminate());
-    await peer.request("initialize", { protocolVersion: 1, kind: "daemon", token: "t0k", host: "oldbox", url: "ws://oldbox:1" });
+    await peer.request("initialize", { protocolVersion: PROTOCOL_VERSION, kind: "daemon", token: "t0k", host: "oldbox", url: "ws://oldbox:1" });
 
     const obs = new CafeClient({ daemon: d.addr });
     cleanup.push(() => obs.close());

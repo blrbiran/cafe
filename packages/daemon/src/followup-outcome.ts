@@ -111,21 +111,12 @@ export function recoverFollowupBatch(store: Store, options: { limit: number; aft
   return { processed, unavailable, updated, ...(next ? { next } : {}) };
 }
 
-function outcomeFor(state: FollowupProjectionState, meta: ThreadMeta, complete: boolean): ThreadMeta["followupOutcome"] | undefined {
+/** The outcome a fully read Thread shows: the prior answer beside a failed, empty-route follow-up. */
+export function outcomeFor(state: FollowupProjectionState, meta: Pick<ThreadMeta, "orderId" | "status">, complete: boolean): ThreadMeta["followupOutcome"] | undefined {
   const active = state.active;
   return complete && meta.status === "failed" && active?.orderId === meta.orderId && active.closed && active.emptyRoute && state.lastAnswer
     ? { orderId: meta.orderId, answer: state.lastAnswer }
     : undefined;
-}
-
-export function projectFollowupOutcomes(events: ThreadEnvelope[], latestOrderId: string, latestStatus: ThreadMeta["status"]): Pick<FollowupProjectionState, "lastAnswer"> & { followupOutcome?: ThreadMeta["followupOutcome"] } {
-  let state = emptyFollowupProjection();
-  for (const env of events) state = applyFollowupEvent(state, env);
-  const active = state.active;
-  const followupOutcome = latestStatus === "failed" && active?.orderId === latestOrderId && active.closed && active.emptyRoute && state.lastAnswer
-    ? { orderId: latestOrderId, answer: state.lastAnswer }
-    : undefined;
-  return { lastAnswer: state.lastAnswer, ...(followupOutcome ? { followupOutcome } : {}) };
 }
 
 function capPreview(text: string): { text: string; truncated: boolean } {

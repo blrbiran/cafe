@@ -19,8 +19,6 @@ export function FeedPage({ filter, channel, agent }: { filter: Filter; channel: 
   const composer = useStore((s) => s.composer);
   const older = useStore((s) => s.older);
   const search = useStore((s) => s.search);
-  const legacy = useStore((s) => s.legacy);
-  const effectiveChannel = legacy ? "default" : channel;
   const searching = search.q.trim() !== "";
 
   // #255: an Agent's conversations are filtered server-side by the participant index; the Web only
@@ -60,7 +58,7 @@ export function FeedPage({ filter, channel, agent }: { filter: Filter; channel: 
   const advancedCount = (advancedStatus ? 1 : 0) + (agent ? 1 : 0);
   const go = (next: { filter?: Filter; agent?: string | null }) => {
     const nextAgent = next.agent === null ? undefined : next.agent ?? agent;
-    navigate({ page: "feed", filter: next.filter ?? filter, channel: effectiveChannel, ...(nextAgent ? { agent: nextAgent } : {}) });
+    navigate({ page: "feed", filter: next.filter ?? filter, channel: channel, ...(nextAgent ? { agent: nextAgent } : {}) });
   };
   const [filterOpen, setFilterOpen] = useState(false);
   const [sheetOpen, setSheetOpen] = useState(false);
@@ -77,17 +75,12 @@ export function FeedPage({ filter, channel, agent }: { filter: Filter; channel: 
           </button>
         }
       />
-      {composer && <Composer initialTo={composer.to} channel={effectiveChannel} />}
-      {legacy ? (
-        <div className="well text-sm" role="status">
-          {t.legacyChannels}
-        </div>
-      ) : (
+      {composer && <Composer initialTo={composer.to} channel={channel} />}
       <div className="flex flex-col gap-2">
         <div className="relative flex flex-wrap items-center gap-2">
           {/* The channel is chosen in the rail; a phone has no rail, so it gets the same picker here. */}
           <button type="button" className="chip md:hidden" aria-haspopup="dialog" aria-expanded={sheetOpen} onClick={() => setSheetOpen(true)}>
-            #{effectiveChannel} ▾
+            #{channel} ▾
           </button>
           <div role="group" aria-label="filter" className="flex flex-wrap gap-2">
             {segments.map(([k, label]) => (
@@ -153,8 +146,7 @@ export function FeedPage({ filter, channel, agent }: { filter: Filter; channel: 
           </div>
         )}
       </div>
-      )}
-      {sheetOpen && <ChannelManager mode="sheet" current={effectiveChannel} onClose={() => setSheetOpen(false)} />}
+      {sheetOpen && <ChannelManager mode="sheet" current={channel} onClose={() => setSheetOpen(false)} />}
       {searching ? <SearchResults filter={filter} /> : <>
       {agent && <div className="hint">{t.participantWindow(threads.length)}</div>}
       {threads.length === 0 && <Empty>{t.emptyFeed}</Empty>}

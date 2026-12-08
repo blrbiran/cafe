@@ -37,8 +37,6 @@ export interface State {
   pageStale?: { loaded: string; served: string };
   /** Features the serving Daemon advertises (v4-12). */
   features?: string[];
-  /** The Daemon has no channel API: run the legacy view (force `default`, no chips) (v4-12 D9). */
-  legacy: boolean;
   /** The open Thread detail, kept live while open. */
   detail?: ThreadDetail & { loading?: boolean; loadingOlder?: boolean };
   /** Latest update of a linked task while its parent is open, including across channels. */
@@ -99,7 +97,6 @@ let state: State = {
   events: [],
   older: { loading: false, loaded: false, done: false },
   search: { q: "", loading: false },
-  legacy: false,
 };
 
 const listeners = new Set<() => void>();
@@ -127,13 +124,9 @@ function norm(m: ThreadMeta): ThreadMeta {
   return { ...m, turns: m.turns ?? 1, replies: m.replies ?? [], declines: m.declines ?? [] };
 }
 
-function applySnapshot(s: Snapshot, channelsOk: boolean): void {
+function applySnapshot(s: Snapshot): void {
   const previousById = new Map(state.threads.map((thread) => [thread.threadId, thread]));
   const fresh = s.threads.map((thread) => mergeProjectedMeta(previousById.get(thread.threadId), norm(thread), "projected"));
-  // v4-12 D9: an absent feature list is not proof (a v4-11 build may have no list); the channel
-  // endpoint is. Only when both say no does the Web fall back to the legacy view.
-  const channelsSupported = s.features ? s.features.includes("channels") : channelsOk;
-  const legacy = !channelsSupported;
   // A re-snapshot (reconnect) must not drop older threads the user already loaded.
   const ids = new Set(fresh.map((t) => t.threadId));
   const boundary = fresh.at(-1);
@@ -151,8 +144,6 @@ function applySnapshot(s: Snapshot, channelsOk: boolean): void {
     router: s.router,
     registryVersion: s.registryVersion,
     features: s.features,
-    legacy,
-    ...(legacy ? { channel: "default" } : {}),
     agents: Object.fromEntries(s.agents.map((a) => [a.agentId, a])),
     daemons: s.daemons,
     threads: [...fresh, ...kept],
@@ -238,8 +229,6 @@ export function setChannel(channel: string): void {
 
 /** Call once from the shell when the URL's channel differs from the store (direct link/refresh). */
 export function syncChannel(channel: string): void {
-  // A legacy Daemon ignores `?channel`; honoring a deep link would only mislabel the list (v4-12 D9).
-  if (state.legacy && channel !== "default") return;
   if (channel !== state.channel) setChannel(channel);
 }
 
@@ -486,14 +475,14 @@ async function refresh(): Promise<void> {
   const channel = state.channel;
   const seq = ++snapshotSeq;
   try {
-    const [snap, channelProbe, teamProbe] = await Promise.all([
+    const [snap, channels, teamProbe] = await Promise.all([
       api.snapshot(channel),
-      api.channels().then((list) => ({ ok: true, list })).catch(() => ({ ok: false, list: [] as ChannelInfo[] })),
+      api.channels().catch(() => [] as ChannelInfo[]),
       api.teams().then((list) => ({ ok: true, list })).catch(() => ({ ok: false, list: [] as TeamView[] })),
     ]);
     if (seq !== snapshotSeq) return; // a channel switch happened while this request was in flight
-    applySnapshot(snap, channelProbe.ok);
-    set({ channels: channelProbe.list, teams: teamProbe.list });
+    applySnapshot(snap);
+    set({ channels, teams: teamProbe.list });
     const open = state.detail?.meta.threadId;
     if (open) await openThread(open);
   } catch (err) {

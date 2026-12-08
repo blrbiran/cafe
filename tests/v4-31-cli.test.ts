@@ -29,7 +29,7 @@ it("explains that an older daemon cannot preview a sync and never retries the wr
   const server = createServer(async (req, res) => {
     res.setHeader("content-type", "application/json");
     if (req.method === "GET" && req.url === "/api/health") {
-      return res.end(JSON.stringify({ ok: true, host: "older-host", version: "0.2.0", features: ["teams", "team-sessions"] }));
+      return res.end(JSON.stringify({ ok: true, host: "older-host", version: "0.2.0", protocolVersion: 2, features: ["teams", "team-sessions"] }));
     }
     if (req.method === "GET" && req.url === "/api/team-rosters") return res.end("[]");
     if (req.method !== "GET") {
