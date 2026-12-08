@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
-import { projectFollowupEvent, recoverFollowupBatch, type FollowupProjectionState } from "../packages/daemon/src/followup-outcome.ts";
+import { DatabaseSync } from "node:sqlite";
+import { nextFollowupOutcome, redecideFollowupOutcome } from "../packages/daemon/src/followup-outcome.ts";
 import { barista, customer, identity, startDaemon, waitFor } from "./helpers.ts";
 
 function fixture() {
@@ -24,7 +25,9 @@ const history = (threadId: string) => [
   { eventId: `${threadId}-close2`, threadId, orderId: `${threadId}-next`, host: "root", at: 6, event: { type: "order.closed", status: "failed" } },
 ];
 
-describe("follow-up projection recovery", () => {
+// Round 96 (#319 v12 A1): the follow-up outcome is decided from `events` when the current Order
+// closes as failed; the per-event projection, its progress table and its 1 s sweep are gone.
+describe("follow-up outcome", () => {
   it("exposes the historical answer through the HTTP list after an unroutable follow-up", async () => {
     const root = await startDaemon("followup-outcome", { mode: "root" });
     try {
@@ -60,73 +63,54 @@ describe("follow-up projection recovery", () => {
       await root.stop();
     }
   });
-  it("projects a new failed follow-up on its close event without waiting for a sweep", () => {
+  it("decides a new failed follow-up on its close event, and only there", () => {
     const { store } = fixture();
     const file = join(store.home, "sessions", "live.jsonl");
     let current: ThreadMeta = { ...meta("live", file), orderId: "live-first", status: "routing", summaryTurn: 1, turns: 1 };
     store.putThread(current);
+    const decidedAt: string[] = [];
     for (const raw of history("live")) {
       const env = raw as unknown as ThreadEnvelope;
       if (env.event.type === "order.created") {
         current = { ...current, orderId: env.event.order.orderId, status: "routing", turns: env.event.order.turn, summaryTurn: env.event.order.turn, replies: [] };
       } else if (env.event.type === "order.routed") current = { ...current, status: "delivering" };
       else if (env.event.type === "order.closed" && "status" in env.event) current = { ...current, status: env.event.status };
-      // Round 85: progress is a Thread seq, not a byte offset.
-      const before = store.lastSeq(env.threadId);
       store.appendEvent(file, env as never);
-      projectFollowupEvent(store, current, env as never, before, store.lastSeq(env.threadId), () => "worker@root");
+      const next = nextFollowupOutcome(store, current, env, () => "worker@root");
+      if (next) { current = next; decidedAt.push(env.eventId); }
     }
-    expect(store.threads.get("live")).toMatchObject({ orderId: "live-next", status: "failed", replies: [], followupOutcome: { orderId: "live-next", answer: { orderId: "live-first", turn: 1, address: "worker@root", text: "saved answer" } } });
+    expect(decidedAt).toEqual(["live-close2"]);
+    expect(current).toMatchObject({ orderId: "live-next", status: "failed", followupOutcome: { orderId: "live-next", answer: { orderId: "live-first", turn: 1, address: "worker@root", text: "saved answer" } } });
+    // A late routing puts the row back to delivering: the outcome no longer describes it (review I2).
+    const late = { eventId: "live-late", threadId: "live", orderId: "live-next", host: "root", at: 7, event: { type: "order.routed", decision: { targets: ["w"], mode: "unicast", reason: "late", router: "explicit", candidates: [] } } } as unknown as ThreadEnvelope;
+    store.appendEvent(file, late);
+    expect(nextFollowupOutcome(store, { ...current, status: "delivering" }, late)?.followupOutcome).toBeUndefined();
     store.close();
   });
 
-  it("resumes a journal append after restart without rereading committed bytes", () => {
+  it("is decided again for every failed Thread once at the daemon's start, then the progress table goes", () => {
     const { store } = fixture();
-    const file = join(store.home, "sessions", "resume.jsonl");
-    store.putThread(meta("resume", file));
-    for (const env of history("resume").slice(0, 3)) store.appendEvent(file, env as never);
-    expect(recoverFollowupBatch(store, { limit: 1 }).processed).toBe(1);
-    const progress = store.threads.getFollowupProgress<FollowupProjectionState>("resume");
-    expect(progress?.state.lastAnswer).toMatchObject({ orderId: "resume-first", text: "saved answer" });
-    for (const env of history("resume").slice(3)) store.appendEvent(file, env as never);
+    for (const id of ["stalled", "fresh"]) {
+      const file = join(store.home, "sessions", `${id}.jsonl`);
+      store.putThread(meta(id, file));
+      for (const env of history(id)) store.appendEvent(file, env as never);
+    }
     store.close();
-    const restarted = new Store(store.home);
-    expect(recoverFollowupBatch(restarted, { limit: 1 }).processed).toBe(1);
-    expect(restarted.threads.get("resume")?.followupOutcome).toMatchObject({ orderId: "resume-next", answer: { orderId: "resume-first", text: "saved answer" } });
-    expect(recoverFollowupBatch(restarted, { limit: 1 }).updated).toEqual([]);
-    restarted.close();
-  });
-
-  it("resumes an unfinished bounded scan after restarting the Store", () => {
-    const { store } = fixture();
-    const file = join(store.home, "sessions", "bounded-restart.jsonl");
-    store.putThread(meta("bounded-restart", file));
-    for (const env of history("bounded-restart")) store.appendEvent(file, env as never);
-    expect(recoverFollowupBatch(store, { limit: 1, maxEventsPerThread: 2 }).processed).toBe(1);
-    expect(store.threads.getFollowupProgress("bounded-restart")?.complete).toBe(false);
-    store.close();
-    const restarted = new Store(store.home);
-    recoverFollowupBatch(restarted, { limit: 1, maxEventsPerThread: 2 });
-    recoverFollowupBatch(restarted, { limit: 1, maxEventsPerThread: 2 });
-    expect(restarted.threads.get("bounded-restart")?.followupOutcome?.orderId).toBe("bounded-restart-next");
-    restarted.close();
-  });
-
-  it("skips an unavailable journal and still recovers the next thread", () => {
-    const { store } = fixture();
-    store.putThread(meta("missing", join(store.home, "sessions", "missing.jsonl")));
-    const file = join(store.home, "sessions", "available.jsonl");
-    store.putThread(meta("available", file));
-    for (const env of history("available")) store.appendEvent(file, env as never);
-    const batch = recoverFollowupBatch(store, { limit: 2 });
-    expect(batch.processed).toBe(1);
-    expect(batch.unavailable).toEqual(["missing"]);
-    expect(store.threads.get("available")?.followupOutcome?.orderId).toBe("available-next");
-    const missingFile = join(store.home, "sessions", "missing.jsonl");
-    for (const env of history("missing")) store.appendEvent(missingFile, env as never);
-    expect(recoverFollowupBatch(store, { limit: 2 }).unavailable).toEqual([]);
-    expect(store.threads.get("missing")?.followupOutcome?.orderId).toBe("missing-next");
-    store.close();
+    // An older home: the projection of "stalled" claims to be complete but never decided (it stopped
+    // on an offset mismatch, review I1); "fresh" has no progress row at all.
+    const raw = new DatabaseSync(join(store.home, "cafe.db"));
+    raw.exec("CREATE TABLE followup_projection_progress (thread_id TEXT PRIMARY KEY, offset INTEGER NOT NULL, complete INTEGER NOT NULL, state_json TEXT NOT NULL)");
+    raw.exec("INSERT INTO followup_projection_progress VALUES ('stalled', 3, 1, '{}')");
+    raw.close();
+    const reopened = new Store(store.home);
+    const decide = (m: ThreadMeta) => redecideFollowupOutcome(reopened, m, () => "worker@root");
+    expect(reopened.finishFollowupProjection(decide)).toBe(2);
+    for (const id of ["stalled", "fresh"]) expect(reopened.threads.get(id)?.followupOutcome).toMatchObject({ orderId: `${id}-next`, answer: { orderId: `${id}-first`, text: "saved answer" } });
+    expect(reopened.finishFollowupProjection(decide)).toBe(0);
+    reopened.close();
+    const check = new DatabaseSync(join(store.home, "cafe.db"), { readOnly: true });
+    expect(check.prepare("SELECT name FROM sqlite_master WHERE name = 'followup_projection_progress'").get()).toBeUndefined();
+    check.close();
   });
 
   it("reads a bounded page by record count", () => {
@@ -141,25 +125,4 @@ describe("follow-up projection recovery", () => {
     store.close();
   });
 
-  it("removes projection progress when a Thread is pruned", () => {
-    const { store } = fixture();
-    const thread = meta("pruned", join(store.home, "sessions", "pruned.jsonl"));
-    store.putThread(thread);
-    store.threads.saveFollowupProgress(thread.threadId, { offset: 10, complete: false, state: { lastAnswer: { orderId: "old", turn: 1, agentId: "worker", text: "answer", truncated: false } } });
-    store.deleteThreads([thread]);
-    expect(store.threads.getFollowupProgress(thread.threadId)).toBeUndefined();
-    store.close();
-  });
-
-  it("bounds each recovery pass and retains progress with projected metadata", () => {
-    const { store } = fixture();
-    for (const id of ["one", "two", "three"]) {
-      const file = join(store.home, "sessions", `${id}.jsonl`);
-      store.putThread(meta(id, file));
-      for (const env of history(id)) store.appendEvent(file, env as never);
-    }
-    expect(recoverFollowupBatch(store, { limit: 2 }).processed).toBe(2);
-    expect(["one", "two", "three"].filter((id) => store.threads.getFollowupProgress(id) === undefined)).toHaveLength(1);
-    store.close();
-  });
 });

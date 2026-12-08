@@ -7,13 +7,8 @@ import { threadMeta, type SqliteDb } from "./core.ts";
  * the follow-up projection cursor (`followup_projection_progress`). Split out of `Store`.
  *
  * Statements only. Multi-statement writes run inside a transaction the composition root opens
- * (`Store.putThread`, `saveFollowupProjection`, `rebuildChannelStats`, `deleteThreads`).
+ * (`Store.putThread`, `rebuildChannelStats`, `deleteThreads`).
  */
-export interface FollowupProgress {
-  offset: number;
-  complete: boolean;
-  state: unknown;
-}
 
 export class ThreadRows {
   private readonly db: SqliteDb;
@@ -99,7 +94,7 @@ export class ThreadRows {
     }
     this.bumpChannelStats(meta, prior, +1);
     // #255: refresh the participant index alongside the row. A caller may already hold a
-    // transaction (saveFollowupProjection), so this is one statement, never a nested BEGIN.
+    // transaction, so this is one statement, never a nested BEGIN.
     this.writeParticipants(meta.threadId, threadParticipants(meta));
     return Buffer.byteLength(json);
   }
@@ -244,34 +239,13 @@ export class ThreadRows {
     return (this.db.prepare("SELECT COUNT(*) AS n FROM threads").get() as { n: number }).n;
   }
 
-  /** All Threads in stable pages for the bounded journal projection worker. */
-  forFollowupProjection(after: { createdAt: number; threadId: string } | undefined, limit: number, opts: { incompleteOnly?: boolean } = {}): ThreadMeta[] {
-    const n = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 1000) : 100;
-    // Round 88 (#319 v6 P6.2): the repair sweep used to walk every Thread forever, because the
-    // caller restarted its keyset cursor at the end of each pass. A Thread whose projection is
-    // already complete needs no further pass — the live write path keeps it current — so the sweep
-    // asks only for Threads with no progress row or `complete = 0`.
-    const incomplete = opts.incompleteOnly
-      ? "FROM threads t LEFT JOIN followup_projection_progress p ON p.thread_id = t.thread_id WHERE (p.thread_id IS NULL OR p.complete = 0)"
-      : "FROM threads t WHERE 1";
-    const tail = opts.incompleteOnly ? "t.meta, t.created_at, t.thread_id" : "t.meta";
+  /** Threads in one status, oldest first, in (created_at, thread_id) keyset pages (one-time passes). */
+  statusPage(status: string, limit: number, after?: { createdAt: number; threadId: string }): ThreadMeta[] {
     const rows = (after
-      ? this.db.prepare(`SELECT ${tail} ${incomplete} AND (t.created_at > ? OR (t.created_at = ? AND t.thread_id > ?)) ORDER BY t.created_at, t.thread_id LIMIT ?`).all(after.createdAt, after.createdAt, after.threadId, n)
-      : this.db.prepare(`SELECT ${tail} ${incomplete} ORDER BY t.created_at, t.thread_id LIMIT ?`).all(n)) as { meta: string }[];
+      ? this.db.prepare("SELECT meta FROM threads WHERE status = ? AND (created_at, thread_id) > (?, ?) ORDER BY created_at, thread_id LIMIT ?").all(status, after.createdAt, after.threadId, limit)
+      : this.db.prepare("SELECT meta FROM threads WHERE status = ? ORDER BY created_at, thread_id LIMIT ?").all(status, limit)) as { meta: string }[];
     return rows.map((row) => threadMeta(row.meta));
   }
-
-  getFollowupProgress<T = unknown>(threadId: string): (Omit<FollowupProgress, "state"> & { state: T }) | undefined {
-    const row = this.db.prepare("SELECT offset, complete, state_json FROM followup_projection_progress WHERE thread_id = ?").get(threadId) as { offset: number; complete: number; state_json: string } | undefined;
-    return row ? { offset: row.offset, complete: row.complete === 1, state: JSON.parse(row.state_json) as T } : undefined;
-  }
-
-  /** Persist incremental reducer state when the public Thread projection did not change. */
-  saveFollowupProgress(threadId: string, progress: FollowupProgress): void {
-    this.db.prepare("INSERT INTO followup_projection_progress(thread_id, offset, complete, state_json) VALUES (?, ?, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET offset=excluded.offset, complete=excluded.complete, state_json=excluded.state_json")
-      .run(threadId, progress.offset, progress.complete ? 1 : 0, JSON.stringify(progress.state));
-  }
-
 
   /** Newest first. A timestamp-only cursor still excludes the entire boundary timestamp. */
   list(limit = 200, status?: string, before = Number.MAX_SAFE_INTEGER, beforeId?: string): ThreadMeta[] {

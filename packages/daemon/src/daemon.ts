@@ -126,7 +126,7 @@ import { LlmRouter, RulesRouter, piComplete, type Router } from "./router.ts";
 import { Store, type MissingEventAuthority } from "./store.ts";
 import type { HostInviteRecord } from "./store/hosts.ts";
 import { allowsEventAfterClose, prepareEventDisposition } from "./event-preparation.ts";
-import { projectFollowupEvent, recoverFollowupBatch } from "./followup-outcome.ts";
+import { nextFollowupOutcome, redecideFollowupOutcome } from "./followup-outcome.ts";
 import { summarize } from "./summary.ts";
 import { assignmentHash, verifyRelayProof } from "./orders/relay-proof.ts";
 import { describeFetchError } from "./net-errors.ts";
@@ -345,12 +345,13 @@ function effectiveAccessEntry(member: AccessMember, roster: readonly AccessMembe
   return access === "host-managed" ? {} : { access };
 }
 
+/** Round 96 (#319 v12 A5): how often a child Host rewrites its registry cache at most. */
+const REGISTRY_CACHE_MS = 2_000;
+
 /**
  * One Daemon per Host. With `config.mode === "root"` it is also the Root Daemon:
  * it owns the authoritative Registry and relays every Order (ADR-0001, ADR-0002).
  */
-/** Round 96 (#319 v12 A5): how often a child Host rewrites its registry cache at most. */
-const REGISTRY_CACHE_MS = 2_000;
 
 export class Daemon extends EventEmitter<DaemonEvents> {
   readonly config: CafeConfig;
@@ -569,8 +570,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private stagingTimer?: ReturnType<typeof setInterval>;
   /** Round 92 (#319 v9 S1): the per-channel observer digests and their persisted cursors. */
   readonly digests: ObserverDigests;
-  private followupProjectionTimer?: ReturnType<typeof setInterval>;
-  private followupProjectionCursor?: { createdAt: number; threadId: string };
 
   constructor(opts: DaemonOptions) {
     super();
@@ -640,6 +639,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.store.rebuildWithoutRowid();
       if (this.isRoot) this.store.dropRegistryCache();
       this.store.startJournal();
+      const decided = this.store.finishFollowupProjection((meta) => redecideFollowupOutcome(this.store, meta, (agentId) => this.followupAddress(meta, agentId)));
+      if (decided) this.log(`follow-up outcomes decided again from events for ${decided} failed Thread(s)`);
       this.mirrors = new Mirrors({
         store: this.store,
         host: this.host,
@@ -773,17 +774,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }, 24 * 3600_000);
       this.stagingTimer.unref?.();
       this.digests.start(this.timing.digestIntervalMs);
-      this.followupProjectionTimer = setInterval(() => {
-        try {
-          const batch = recoverFollowupBatch(this.store, { limit: 16, after: this.followupProjectionCursor, incompleteOnly: true, addressOf: (agentId) => this.registry.get(agentId)?.address });
-          this.followupProjectionCursor = batch.next;
-          for (const meta of batch.updated) if (this.metas.has(meta.threadId)) this.metas.set(meta.threadId, meta);
-          if (batch.unavailable.length) this.log(`follow-up projection journals unavailable: ${batch.unavailable.join(", ")}`);
-        } catch (err) {
-          this.log(`follow-up projection failed: ${(err as Error).message}`);
-        }
-      }, 1000);
-      this.followupProjectionTimer.unref?.();
       if (this.isRoot) {
         this.hints.start();
       } else {
@@ -5424,12 +5414,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /** The Thread's seq range an append covered: a replay covers nothing, so both ends are the last seq. */
-  private appendRange(file: string, env: ThreadEnvelope): { seqBefore: number; seqAfter: number } {
-    const seq = this.appendEvent(file, env);
-    if (seq !== undefined) return { seqBefore: seq - 1, seqAfter: seq };
-    const last = this.store.lastSeq(env.threadId);
-    return { seqBefore: last, seqAfter: last };
-  }
 
   /** Outbound I/O held while a group commit is open (#319 group commit); released in order after it. */
   private outbox: Array<() => void> = [];
@@ -5448,6 +5432,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         this.log(`outbound send failed: ${(error as Error).message}`);
       }
     }
+  }
+
+  /**
+   * The address shown with a follow-up's earlier answer. An empty-route follow-up usually means that
+   * answerer is gone from the registry, so the Thread's own record of it is the fallback (review I2).
+   */
+  private followupAddress(meta: ThreadMeta, agentId: string): string | undefined {
+    return this.registry.get(agentId)?.address ?? recordedAddresses(meta).get(agentId);
   }
 
   /** Write Thread metadata, keeping the write counters for /api/health. */
@@ -5842,21 +5834,20 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const rememberAfterAppend = event.type === "order.created" || event.type === "order.assigned" || event.type === "order.replaced";
     if (!rememberAfterAppend) this.rememberEvent(env.eventId);
 
-    let replacementAppend: { seqBefore: number; seqAfter: number } | undefined;
+    let replacementAppended = false;
     if (event.type === "order.replaced") {
       if (event.order.threadId !== env.threadId || event.order.orderId !== env.orderId || event.previousOrderId === env.orderId) {
         throw new RpcError("bad_request", "replacement must name the previous and new Orders on one Thread");
       }
       const prior = this.metaOf(env.threadId);
       const file = prior?.file ?? this.store.threadFile(env.threadId, event.order.createdAt);
-      // Round 85: the cursor is the Thread's seq, not a byte offset. The journal is an export now, so
-      // its length is not a stable position; the event sequence is.
-      replacementAppend = this.appendRange(file, env);
+      // Appended before `finishTracking` below, which may append the previous Order's own events.
+      this.appendEvent(file, env);
+      replacementAppended = true;
       const previous = this.tracking.get(event.previousOrderId);
       if (previous) this.finishTracking(previous, "cancelled");
     }
     let meta = this.updateMeta(env);
-    let projectionPersisted = false;
     let appended = false;
     // Round 93 (events/journal core §3.4): everything durable below is one transaction — one commit
     // per recorded event instead of ~4. The export reaches the file after COMMIT (Store.afterCommit)
@@ -5881,22 +5872,18 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (!meta) return;
       // Heartbeats renew leases and remain visible live. Recovery only needs durable acks.
       if (disposition === "persist") {
-        // A replacement's `finishTracking` above may have appended nested events to this Thread after
-        // it, so its range ends at the Thread's last seq now; an ordinary append ends at its own seq.
-        const range = replacementAppend
-          ? { seqBefore: replacementAppend.seqBefore, seqAfter: this.store.lastSeq(env.threadId) }
-          : this.appendRange(meta.file, env);
+        if (!replacementAppended) this.appendEvent(meta.file, env);
         appended = true;
+        // Round 96 (#319 v12 A1): decided on a failed close from `events`, cleared when the row
+        // leaves that failed Order; any other event costs nothing here.
         try {
-          const projected = this.store.transaction(() => projectFollowupEvent(this.store, meta!, env, range.seqBefore, range.seqAfter, (agentId) => this.registry.get(agentId)?.address, (bytes) => { this.stats.metaBytes += bytes; }));
-          if (projected) {
-            meta = projected;
+          const next = nextFollowupOutcome(this.store, meta, env, (agentId) => this.followupAddress(meta!, agentId));
+          if (next) {
+            meta = next;
             this.metas.set(meta.threadId, meta);
-            this.stats.metaWrites++;
-            projectionPersisted = true;
           }
         } catch (err) {
-          this.log(`follow-up projection update failed: ${(err as Error).message}`);
+          this.log(`follow-up outcome update failed: ${(err as Error).message}`);
         }
       }
       // Thread creation and closure are durable immediately; activity updates can wait.
@@ -5904,7 +5891,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         const pending = this.metaFlush.get(meta.threadId);
         if (pending) clearTimeout(pending);
         this.metaFlush.delete(meta.threadId);
-        if (!projectionPersisted) this.writeMeta(meta);
+        this.writeMeta(meta);
       } else {
         this.scheduleMeta(meta);
       }
@@ -7756,7 +7743,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.retention?.stop();
     clearInterval(this.stagingTimer);
     this.digests?.stop();
-    clearInterval(this.followupProjectionTimer);
     clearInterval(this.lagTimer);
     clearInterval(this.leafTimer);
     clearTimeout(this.enrolTimer);

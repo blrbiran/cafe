@@ -13,7 +13,7 @@ import { AgentRecords } from "./store/agents.ts";
 import { ArtifactRecords } from "./store/artifacts.ts";
 import { HostDirectory, type HostEnrollmentInput, type HostEnrollmentResult } from "./store/hosts.ts";
 import { RecipientInbox } from "./store/inbox.ts";
-import { ThreadRows, type FollowupProgress } from "./store/threads.ts";
+import { ThreadRows } from "./store/threads.ts";
 import type { RecipientAssignmentReceipt, RecipientAssignmentRecord } from "./store/inbox.ts";
 import { orderCloseView } from "./event-preparation.ts";
 import { readJournalFile, type JournalPage } from "./journal-import.ts";
@@ -297,12 +297,6 @@ export class Store {
         record TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS followup_projection_progress (
-        thread_id TEXT PRIMARY KEY,
-        offset INTEGER NOT NULL,
-        complete INTEGER NOT NULL,
-        state_json TEXT NOT NULL
-      );
       CREATE TABLE IF NOT EXISTS agent_events (
         agent_id TEXT NOT NULL,
         kind TEXT NOT NULL,
@@ -1672,15 +1666,41 @@ export class Store {
   }
 
   /**
-   * Commit the derived Thread fields and matching byte cursor as one SQLite transaction. Returns the
-   * bytes of the meta row written (for the daemon's write counters).
+   * Round 96 (#319 v12 A1): the events that can change a follow-up outcome, in append order:
+   * creations, routing, closes and final answers (`final_answer` mirrors `orderReplyView`).
    */
-  saveFollowupProjection(meta: ThreadMeta, progress: FollowupProgress): number {
-    return this.transaction(() => {
-      const bytes = this.threads.write(meta);
-      this.threads.saveFollowupProgress(meta.threadId, progress);
-      return bytes;
+  followupEvents(threadId: string): ThreadEnvelope[] {
+    return envelopesOf(this.db.prepare(
+      "SELECT json FROM events WHERE thread_id = ? AND (type IN ('order.created', 'order.replaced', 'order.routed', 'order.closed') OR final_answer = 1) ORDER BY seq",
+    ).all(threadId) as { json: string }[]);
+  }
+
+  /**
+   * Round 96 (#319 v12 A1): the daemon's one-time switch from the per-event follow-up projection.
+   * Every failed Thread is decided again from its events (review I1: a projection that stalled on an
+   * offset mismatch still claimed to be complete), then the progress table goes.
+   */
+  finishFollowupProjection(decide: (meta: ThreadMeta) => ThreadMeta | undefined): number {
+    if (this.getKv<number>("followupAtClose") === 1) return 0;
+    let changed = 0;
+    let after: { createdAt: number; threadId: string } | undefined;
+    for (;;) {
+      const page = this.threads.statusPage("failed", 500, after);
+      if (!page.length) break;
+      this.transaction(() => {
+        for (const meta of page) {
+          const next = decide(meta);
+          if (next) { this.threads.write(next); changed++; }
+        }
+      });
+      const last = page[page.length - 1]!;
+      after = { createdAt: last.createdAt, threadId: last.threadId };
+    }
+    this.transaction(() => {
+      this.db.exec("DROP TABLE IF EXISTS followup_projection_progress");
+      this.setKv("followupAtClose", 1);
     });
+    return changed;
   }
 
   /** Build the derived counters from the table once (old home, or after a corrupt counter row). */
@@ -1692,7 +1712,6 @@ export class Store {
   deleteThreads(metas: ThreadMeta[]): number {
     let bytes = 0;
     const del = this.db.prepare("DELETE FROM threads WHERE thread_id = ?");
-    const delFollowupProgress = this.db.prepare("DELETE FROM followup_projection_progress WHERE thread_id = ?");
     const delOwnerDeliveryData = this.db.prepare("DELETE FROM owner_delivery_data WHERE thread_id = ?");
     // Search index and external session mappings are derived per Thread; drop them here so every
     // caller (prune, by-id delete) leaves no ghost search rows (#166).
@@ -1733,7 +1752,6 @@ export class Store {
         // prune run 1,000 full-channel scans.
         this.threads.bumpChannelStats(m, { channel, status: m.status }, -1, true);
         del.run(m.threadId);
-        delFollowupProgress.run(m.threadId);
         delOwnerDeliveryData.run(m.threadId);
         delIndex.run(m.threadId);
         delIndexed.run(m.threadId);

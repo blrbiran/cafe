@@ -1,5 +1,4 @@
 import { isDeepStrictEqual } from "node:util";
-import { existsSync } from "node:fs";
 import { orderReplyView, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import type { Store } from "./store.ts";
 
@@ -49,66 +48,41 @@ export function applyFollowupEvent(state: FollowupProjectionState, env: ThreadEn
   return state;
 }
 
-export function projectFollowupEvent(store: Store, meta: ThreadMeta, env: ThreadEnvelope, seqBefore: number, seqAfter: number, addressOf?: (agentId: string) => string | undefined, onMetaWrite?: (bytes: number) => void): ThreadMeta | undefined {
-  const progress = store.threads.getFollowupProgress<FollowupProjectionState>(meta.threadId);
-  // Round 85: progress is a Thread sequence number, not a byte offset — the journal is an export now.
-  if ((progress && progress.offset !== seqBefore) || (!progress && seqBefore !== 0)) return undefined;
-  let state = progress?.state ?? emptyFollowupProjection();
-  state = applyFollowupEvent(state, env, addressOf);
-  const { followupOutcome: _stale, ...withoutStaleOutcome } = meta;
-  const outcome = outcomeFor(state, meta, true);
-  const projected = outcome ? { ...withoutStaleOutcome, followupOutcome: outcome } : withoutStaleOutcome;
-  const nextProgress = { offset: seqAfter, complete: true, state };
-  if (isDeepStrictEqual(meta.followupOutcome, outcome)) store.threads.saveFollowupProgress(meta.threadId, nextProgress);
-  else {
-    // Not `onMetaWrite?.(save(...))`: an optional call skips evaluating its arguments, write included.
-    const bytes = store.saveFollowupProjection(projected, nextProgress);
-    onMetaWrite?.(bytes);
-  }
-  return isDeepStrictEqual(meta.followupOutcome, outcome) ? undefined : projected;
+/**
+ * Round 96 (#319 v12 A1): the follow-up outcome is decided when the current Order closes as
+ * failed, from `events` — the only read model — instead of a per-event projection with its own
+ * cursor table. It folds the Thread's events that can change the state (creations, routing, closes
+ * and final answers; `final_answer` is the indexed form of `orderReplyView(...)?.final`) with the
+ * same pure `applyFollowupEvent`. The read walks the Thread's (thread_id, seq) range; it runs on a
+ * failed close only.
+ */
+export function followupOutcomeAtClose(store: Store, meta: ThreadMeta, addressOf?: (agentId: string) => string | undefined): ThreadMeta["followupOutcome"] | undefined {
+  let state = emptyFollowupProjection();
+  for (const env of store.followupEvents(meta.threadId)) state = applyFollowupEvent(state, env, addressOf);
+  return outcomeFor(state, meta, true);
 }
 
-export function recoverFollowupBatch(store: Store, options: { limit: number; after?: { createdAt: number; threadId: string }; maxBytesPerThread?: number; maxEventsPerThread?: number; addressOf?: (agentId: string) => string | undefined; incompleteOnly?: boolean }): { processed: number; unavailable: string[]; updated: ThreadMeta[]; next?: { createdAt: number; threadId: string } } {
-  const threads = store.threads.forFollowupProjection(options.after, options.limit, { incompleteOnly: options.incompleteOnly === true });
-  let processed = 0;
-  const unavailable: string[] = [];
-  const updated: ThreadMeta[] = [];
-  let next: { createdAt: number; threadId: string } | undefined;
-  for (const listed of threads) {
-    next = { createdAt: listed.createdAt, threadId: listed.threadId };
-    const progress = store.threads.getFollowupProgress(listed.threadId);
-    let state = (progress?.state as FollowupProjectionState | undefined) ?? emptyFollowupProjection();
-    let offset = progress?.offset ?? 0;
-    try {
-      // Round 85: a Thread with neither an authority row nor a file cannot be projected; report it the
-      // way a missing journal always was, rather than silently "processing" it as empty.
-      if (!store.hasEvents(listed.threadId) && !existsSync(listed.file)) {
-        unavailable.push(listed.threadId);
-        continue;
-      }
-      // A bounded page per pass: a Thread with a long tail is caught up over several sweeps rather
-      // than in one unbounded read.
-      const page = store.readEventsFromSeq(listed.threadId, offset, options.maxEventsPerThread ?? 500);
-      for (const env of page) state = applyFollowupEvent(state, env, options.addressOf);
-      offset = page.length ? store.seqOf(listed.threadId, page[page.length - 1]!.eventId) ?? offset : offset;
-      const complete = store.lastSeq(listed.threadId) <= offset;
-      const latest = store.threads.get(listed.threadId) ?? listed;
-      const { followupOutcome: _stale, ...withoutStaleOutcome } = latest;
-      const outcome = outcomeFor(state, latest, complete);
-      const projected = outcome ? { ...withoutStaleOutcome, followupOutcome: outcome } : withoutStaleOutcome;
-      const nextProgress = { offset, complete, state };
-      if (!isDeepStrictEqual(latest.followupOutcome, outcome)) {
-        store.saveFollowupProjection(projected, nextProgress);
-        updated.push(projected);
-      } else if (page.length || !progress || offset !== progress.offset || complete !== progress.complete) {
-        store.threads.saveFollowupProgress(latest.threadId, nextProgress);
-      }
-      processed++;
-    } catch {
-      unavailable.push(listed.threadId);
-    }
-  }
-  return { processed, unavailable, updated, ...(next ? { next } : {}) };
+/** The row with the outcome a failed Thread's events give now, or undefined when it is unchanged. */
+export function redecideFollowupOutcome(store: Store, meta: ThreadMeta, addressOf?: (agentId: string) => string | undefined): ThreadMeta | undefined {
+  const outcome = meta.status === "failed" ? followupOutcomeAtClose(store, meta, addressOf) : undefined;
+  if (isDeepStrictEqual(outcome, meta.followupOutcome)) return undefined;
+  const { followupOutcome: _stale, ...rest } = meta;
+  return outcome ? { ...rest, followupOutcome: outcome } : rest;
+}
+
+/**
+ * The Thread row after `env` when its follow-up outcome changes, else undefined. A failed close of
+ * the current Order decides it; any other moment keeps it only while the row still describes that
+ * failed Order (a new Order, a replacement or a status that left `failed` clears it, as the
+ * per-event projection did).
+ */
+export function nextFollowupOutcome(store: Store, meta: ThreadMeta, env: ThreadEnvelope, addressOf?: (agentId: string) => string | undefined): ThreadMeta | undefined {
+  let outcome = meta.followupOutcome;
+  if (env.event.type === "order.closed" && env.orderId === meta.orderId && meta.status === "failed") outcome = followupOutcomeAtClose(store, meta, addressOf);
+  else if (outcome && (meta.status !== "failed" || outcome.orderId !== meta.orderId)) outcome = undefined;
+  if (isDeepStrictEqual(outcome, meta.followupOutcome)) return undefined;
+  const { followupOutcome: _stale, ...rest } = meta;
+  return outcome ? { ...rest, followupOutcome: outcome } : rest;
 }
 
 /** The outcome a fully read Thread shows: the prior answer beside a failed, empty-route follow-up. */
