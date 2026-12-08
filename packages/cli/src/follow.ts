@@ -1,5 +1,5 @@
 import { orderReplyView, type AgentRecord, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
-import { CafeSseDecoder, sseEnvelopes } from "@cafe/protocol/sse";
+import { awaitingReport as sharedAwaitingReport, followOrder, workFinished } from "@cafe/protocol/order-wait";
 
 /**
  * Everything `follow()` touches outside its own logic. The CLI passes the real implementations;
@@ -269,30 +269,39 @@ async function followStream(
   }
   // #119: surface caller-side warnings (e.g. a typo channel being created) in plain text, not only in --json.
   if (!deps.jsonOut && !opts.quiet) for (const w of opts.warnings ?? []) deps.log(`warning: ${w}`);
-  const res = await deps.stream(`/api/threads/${threadId}/stream${opts.orderId ? `?orderId=${opts.orderId}` : ""}`, { signal });
-  if (!res.ok || !res.body) throw new Error(`cannot stream thread ${threadId}: ${res.status}`);
-  const decoder = new CafeSseDecoder();
+  // Round 97 (#319 v13 §3.6, D5): the shared follower — the #258 stop race, and a resume with
+  // `after=<last event id>` when the stream ends before the Order closed (a daemon restart used to
+  // end `cafe ask` as "unknown").
+  const query = (after?: string) => {
+    const params = new URLSearchParams();
+    if (opts.orderId) params.set("orderId", opts.orderId);
+    if (after) params.set("after", after);
+    const q = params.toString();
+    return `/api/threads/${threadId}/stream${q ? `?${q}` : ""}`;
+  };
+  const stop = new AbortController();
+  aborters.push(() => stop.abort());
+  if (signal.aborted) stop.abort();
+  else signal.addEventListener("abort", () => stop.abort(), { once: true });
   let status = "unknown";
   let closedOrder: string | undefined;
   const repliesByOrder = new Map<string, unknown[]>();
-  const reader = (res.body as any as AsyncIterable<Uint8Array>)[Symbol.asyncIterator]();
-  // A stuck `next()` must not block the stop: this resolves the loop the moment the caller stops,
-  // and closes the body so the socket is released even though undici may ignore the signal.
-  const stopReading = new Promise<"stop">((res) => aborters.push(() => res("stop")));
   state.currentOrderId = detail?.meta.orderId;
   const stopWatching = watchClarifications(threadId, opts, deps, state, signal, detail?.meta.orderId);
   try {
-  for (;;) {
-    const step = await Promise.race([
-      reader.next().then((r) => ({ kind: "chunk" as const, r })),
-      stopReading.then(() => ({ kind: "stop" as const })),
-    ]);
-    if (step.kind === "stop") {
-      try { await reader.return?.(); } catch {}
-      break;
-    }
-    if (step.r.done) break;
-    for (const env of sseEnvelopes<ThreadEnvelope>(decoder.push(step.r.value))) {
+    const events = followOrder({
+      // Without --order the server follows the Thread's latest Order; name it, so a resume knows
+      // which close ends the wait (earlier turns' closes are replayed for context).
+      orderId: opts.orderId ?? detail?.meta.orderId,
+      signal: stop.signal,
+      open: async (after, s) => {
+        const res = await deps.stream(query(after), { signal: s });
+        if (!res.ok || !res.body) throw Object.assign(new Error(`cannot stream thread ${threadId}: ${res.status}`), { status: res.status });
+        return res;
+      },
+      onReconnect: (attempt) => { if (attempt === 1 && !deps.jsonOut && !opts.quiet) deps.log(`… lost the stream; reconnecting to thread ${threadId}`); },
+    });
+    for await (const env of events) {
       // Earlier turns are replayed; only report on the Order being followed.
       if (opts.orderId && env.orderId !== opts.orderId) continue;
       const result = orderReplyView(env.event);
@@ -311,7 +320,6 @@ async function followStream(
         if (line) deps.log(line);
       }
     }
-  }
   } finally {
     stopWatching();
   }
@@ -342,10 +350,10 @@ async function followStream(
   // #120: the front door closes its Order once it has delegated; the person's answer is the result
   // report that follows. Keep waiting for it (unless the caller opted out), but never while a
   // linked task needs the person's own answer — that needs them, not a longer wait.
-  const awaitingReport = (s: typeof snap) =>
-    opts.waitReport !== false && status === "done" && !(s.result?.reports.length) &&
-    !s.pending.some((c) => c.clarification && c.turns === 1) &&
-    (s.taskStatus === "working" || s.taskStatus === "awaiting_report" || (s.taskStatus === undefined && s.pending.length > 0));
+  const awaitingReport = (s: typeof snap) => opts.waitReport !== false && sharedAwaitingReport({
+    status, reports: s.result?.reports.length ?? 0, taskStatus: s.taskStatus, pendingChildren: s.pending.length,
+    openClarification: s.pending.some((c) => c.clarification && c.turns === 1),
+  });
   if (awaitingReport(snap)) {
     state.awaitingReport = true;
     if (!deps.jsonOut && !opts.quiet) {
@@ -357,7 +365,7 @@ async function followStream(
     let quietSince: number | undefined;
     while (awaitingReport(snap)) {
       // All linked work done and still no report: wait a bounded grace, then say so plainly.
-      if (snap.pending.length === 0 && snap.taskStatus !== "working") {
+      if (workFinished({ taskStatus: snap.taskStatus, pendingChildren: snap.pending.length })) {
         quietSince ??= Date.now();
         if (Date.now() - quietSince >= (opts.reportGraceMs ?? 120_000)) break;
       } else quietSince = undefined;

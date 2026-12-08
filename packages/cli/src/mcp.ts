@@ -1,10 +1,10 @@
 import { uploadAttachment } from "@cafe/protocol/artifacts";
 import { createInterface } from "node:readline";
 import { randomBytes } from "node:crypto";
-import { cancelWaitingLines, declineStartedNote, orderReplyView, type AgentRecord, type Attachment, type CancelResult, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { cancelWaitingLines, declineStartedNote, orderReplyView, type AgentRecord, type Attachment, type CancelResult, type ThreadMeta } from "@cafe/protocol";
 import { callerCredentialTransport } from "@cafe/protocol/urls";
 import { protocolMismatch } from "@cafe/protocol/version";
-import { CafeSseDecoder, sseEnvelopes } from "@cafe/protocol/sse";
+import { awaitingReport as sharedAwaitingReport, followOrder } from "@cafe/protocol/order-wait";
 import type { DaemonRequest } from "./daemon-http.ts";
 
 /** Below Claude Code's 2-minute auto-background and Codex's 300 s tool timeout (v3-1 Q77). */
@@ -187,22 +187,27 @@ export function runMcp(opts: McpOptions): Promise<void> {
     const deadline = Date.now() + Math.max(0, seconds) * 1000;
     const timer = setTimeout(() => ctrl.abort(), Math.max(0, seconds) * 1000);
     try {
-      const res = await request(`/api/threads/${encodeURIComponent(threadId)}/stream?orderId=${encodeURIComponent(orderId)}`, { headers: headers(), signal: ctrl.signal });
-      if (!res.ok || !res.body) throw new ToolError(`cannot follow thread ${threadId}: ${res.status}`);
-      const decoder = new CafeSseDecoder();
-      for await (const chunk of res.body as any as AsyncIterable<Uint8Array>) {
-        for (const env of sseEnvelopes<ThreadEnvelope>(decoder.push(chunk))) {
-          if (env.orderId !== orderId) continue;
-          const e = env.event;
-          const reply = orderReplyView(e);
-          if (e.type === "order.acked") received = true;
-          else if (reply) replies.push({ from: who(reply.agentId), text: reply.text, final: reply.final, ...(reply.source ? { source: reply.source } : {}) });
-          else if (e.type === "order.declined") notes.push(e.skipped ? `${who(e.agentId)} did not answer before the deadline` : `${who(e.agentId)} declined: ${e.reason}${declineStartedNote(e)}`);
-          else if (e.type === "order.failed") notes.push(`${e.agentId ? who(e.agentId) : "the question"} failed: ${e.reason}`);
-          else if (e.type === "order.cancelled") notes.push(`cancelled by ${e.by}`);
-          else if (e.type === "order.closed") status = e.status;
-        }
-        if (status) break;
+      // Round 97 (#319 v13 §3.6): the shared follower — the #258 stop race (the budget timer stops it
+      // even when undici ignores the abort) and a resume after a daemon restart within the budget.
+      const events = followOrder({
+        orderId,
+        signal: ctrl.signal,
+        open: async (after, signal) => {
+          const res = await request(`/api/threads/${encodeURIComponent(threadId)}/stream?orderId=${encodeURIComponent(orderId)}${after ? `&after=${encodeURIComponent(after)}` : ""}`, { headers: headers(), signal });
+          if (!res.ok || !res.body) throw Object.assign(new ToolError(`cannot follow thread ${threadId}: ${res.status}`), { status: res.status });
+          return res;
+        },
+      });
+      for await (const env of events) {
+        if (env.orderId !== orderId) continue;
+        const e = env.event;
+        const reply = orderReplyView(e);
+        if (e.type === "order.acked") received = true;
+        else if (reply) replies.push({ from: who(reply.agentId), text: reply.text, final: reply.final, ...(reply.source ? { source: reply.source } : {}) });
+        else if (e.type === "order.declined") notes.push(e.skipped ? `${who(e.agentId)} did not answer before the deadline` : `${who(e.agentId)} declined: ${e.reason}${declineStartedNote(e)}`);
+        else if (e.type === "order.failed") notes.push(`${e.agentId ? who(e.agentId) : "the question"} failed: ${e.reason}`);
+        else if (e.type === "order.cancelled") notes.push(`cancelled by ${e.by}`);
+        else if (e.type === "order.closed") status = e.status;
       }
     } catch (err) {
       if (!ctrl.signal.aborted) throw err;
@@ -220,7 +225,9 @@ export function runMcp(opts: McpOptions): Promise<void> {
     // #120: a front door closes its Order once it has delegated; the answer the caller wants is the
     // result report that follows. Wait for it within the same wait budget.
     let result = first;
-    const awaitingReport = () => status === "done" && !result?.reports.length && (result?.taskStatus === "working" || result?.taskStatus === "awaiting_report");
+    // The shared rule (`@cafe/protocol/order-wait`); MCP does not list linked children, so it decides
+    // from the task status alone.
+    const awaitingReport = () => sharedAwaitingReport({ status, reports: result?.reports.length ?? 0, taskStatus: result?.taskStatus, pendingChildren: 0 });
     let finishedAt: number | undefined;
     while (awaitingReport() && Date.now() + REPORT_POLL_MS <= deadline) {
       if (result?.taskStatus === "awaiting_report") {
