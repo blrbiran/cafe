@@ -73,6 +73,10 @@ describe("followOrder", () => {
     await expect(run).resolves.toEqual(["e1"]);
   });
 
+  it("throws on a malformed frame instead of treating it as a lost stream", async () => {
+    await expect(collect(followOrder({ orderId: "O", signal: new AbortController().signal, open: async () => response("data: {malformed\n\n") }))).rejects.toBeInstanceOf(SyntaxError);
+  });
+
   it("skips named notice frames such as a gap", async () => {
     const ids = await collect(followOrder({ orderId: "O", signal: new AbortController().signal, open: async () => response(`event: gap\ndata: {"after":"x"}\n\n${sse([ev("e1", "O", { type: "order.closed", status: "done" })])}`) }));
     expect(ids).toEqual(["e1"]);

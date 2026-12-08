@@ -98,6 +98,8 @@ export async function* followOrder(opts: FollowOrderOptions): AsyncGenerator<Thr
       }
       if (sawClose) return;
     } catch (error) {
+      // A malformed frame is a broken daemon or proxy, not a lost connection: fail loudly.
+      if (error instanceof SyntaxError) throw error;
       if (opts.signal.aborted) return;
       opts.onReconnect?.(attempt, error as Error);
     } finally {
