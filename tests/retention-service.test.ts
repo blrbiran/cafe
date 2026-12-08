@@ -14,12 +14,14 @@ function deps(over: Partial<RetentionDeps> = {}) {
   let stopped = false;
   const d: RetentionDeps = {
     store: {
-      searchIndex: () => ({ hits: [], short: true }),
+      search: {
+        searchIndex: () => ({ hits: [], short: true }),
+        threadsNeedingIndex: (limit) => { calls.needing++; return Array.from({ length: limit }, (_, i) => ({ threadId: `t${i}`, file: "/x" }) as ThreadMeta); },
+        indexEvent: () => {},
+        markSearchBackfilled: () => {},
+      },
       threads: { all: () => [] },
       readEvents: () => [],
-      threadsNeedingIndex: (limit) => { calls.needing++; return Array.from({ length: limit }, (_, i) => ({ threadId: `t${i}`, file: "/x" }) as ThreadMeta); },
-      indexEvent: () => {},
-      markSearchBackfilled: () => {},
       backfillParticipants: () => ({ completed: true, scanned: 0 }),
     },
     meta: () => undefined,

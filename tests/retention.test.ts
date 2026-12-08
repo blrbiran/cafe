@@ -34,7 +34,7 @@ describe("search", () => {
     const { root, c } = await setup();
     const a = await c.ask({ body: "deploying the billing pipeline" });
     await untilClosed(c, a.threadId, a.orderId);
-    expect(root.daemon.store.countIndexed()).toBeGreaterThan(0);
+    expect(root.daemon.store.search.countIndexed()).toBeGreaterThan(0);
     // A substring in the middle of a word (trigram, not word, matching).
     const mid = await fetch(`http://${root.addr}/api/search?q=illin`).then((r) => r.json());
     expect(mid.map((x: any) => x.meta.threadId)).toEqual([a.threadId]);
@@ -75,7 +75,7 @@ describe("search", () => {
     (root.daemon.store as any).db.prepare("UPDATE threads SET created_at = 1 WHERE thread_id = ?").run(older.threadId);
     (root.daemon.store as any).db.prepare("UPDATE threads SET created_at = 2 WHERE thread_id = ?").run(newer.threadId);
 
-    expect(root.daemon.store.threadsNeedingIndex(1).map((meta) => meta.threadId)).toEqual([older.threadId]);
+    expect(root.daemon.store.search.threadsNeedingIndex(1).map((meta) => meta.threadId)).toEqual([older.threadId]);
   });
 
   it("finds result reports through FTS and short-query fallback", async () => {

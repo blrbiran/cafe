@@ -5653,7 +5653,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     lastSearchMs: number;
   } {
     const threads = this.store.threads.count();
-    const indexed = this.store.countIndexed();
+    const indexed = this.store.search.countIndexed();
     return {
       // Scoped names (#86): *SinceStart reset when the daemon restarts (see startedAt in /api/health),
       // *Total are what the database holds, last* time the most recent operation. The unscoped
@@ -6007,7 +6007,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     let projectionPersisted = false;
     // Keep `cafe search` current without rescanning JSONL (#34); the index is best-effort.
     try {
-      this.store.indexEvent(env, (id) => this.registry.get(id)?.address ?? id);
+      this.store.search.indexEvent(env, (id) => this.registry.get(id)?.address ?? id);
     } catch (err) {
       this.log(`search index: ${(err as Error).message}`);
     }
@@ -7342,7 +7342,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     for (const id of ids) {
       this.metas.delete(id);
       this.store.artifacts.deleteForThread(id);
-      this.store.unindexThread(id);
+      this.store.search.unindexThread(id);
       rmSync(join(this.store.home, "artifacts", id), { recursive: true, force: true });
     }
     this.mirrors.dropMarks(ids);

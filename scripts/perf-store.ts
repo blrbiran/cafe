@@ -133,22 +133,22 @@ const stale10kMs = ms(() => {
 // Search: index 2000 threads x 20 events, then run the FTS path the daemon uses for 3+ char queries.
 const who = (id: string) => `${id}#1@root`;
 const indexMs = ms(() => {
-  for (const f of scanFiles) for (const env of store.readEvents(f)) store.indexEvent(env, who);
+  for (const f of scanFiles) for (const env of store.readEvents(f)) store.search.indexEvent(env, who);
 });
-let ftsHits: ReturnType<Store["searchIndex"]>["hits"] = [];
+let ftsHits: ReturnType<Store["search"]["searchIndex"]>["hits"] = [];
 const searchFtsMs = ms(() => {
-  ftsHits = store.searchIndex(needle, 20).hits;
+  ftsHits = store.search.searchIndex(needle, 20).hits;
 });
 const key = ({ eventId, threadId, orderId }: Pick<ThreadEnvelope, "eventId" | "threadId" | "orderId">) => [eventId, threadId, orderId];
 assert.equal(scanned, 40_000);
 assert.deepEqual(scanHits.map(key), [key(match)], "journal scan missed the exact fixture result");
 assert.deepEqual(ftsHits.map(key), [key(match)], "FTS missed the exact fixture result");
 // #67: heartbeats produce no searchable text, so they must not touch the index at all.
-const indexedBeforeHeartbeats = store.countIndexed();
+const indexedBeforeHeartbeats = store.search.countIndexed();
 const heartbeatIndexMs = ms(() => {
-  for (let i = 0; i < 1000; i++) store.indexEvent({ eventId: `hb${i}`, threadId: "s0", orderId: "o", host: "root", at: now, event: { type: "order.heartbeat", agentId: "a" } } as any, who);
+  for (let i = 0; i < 1000; i++) store.search.indexEvent({ eventId: `hb${i}`, threadId: "s0", orderId: "o", host: "root", at: now, event: { type: "order.heartbeat", agentId: "a" } } as any, who);
 });
-const heartbeatIndexRows = store.countIndexed() - indexedBeforeHeartbeats;
+const heartbeatIndexRows = store.search.countIndexed() - indexedBeforeHeartbeats;
 const { n: indexEvents } = store["db"].prepare("SELECT COUNT(*) AS n FROM search_index").get() as { n: number };
 assert.equal(indexEvents, 40_000, "FTS fixture did not index 40,000 distinct events");
 assert.equal(indexedBeforeHeartbeats, indexEvents, "dedupe and FTS row counts disagree");

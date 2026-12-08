@@ -696,6 +696,10 @@ export class Store {
     return this.inbox.get(assignmentId);
   }
 
+  getRecipientAssignmentReceipt(assignmentId: string): RecipientAssignmentReceipt | undefined {
+    return this.inbox.getReceipt(assignmentId);
+  }
+
   putRecipientAssignmentReceipt(receipt: RecipientAssignmentReceipt): RecipientAssignmentReceipt {
     return this.tx(() => {
       const assignment = this.inbox.get(receipt.assignmentId);
@@ -709,10 +713,6 @@ export class Store {
       this.inbox.insertReceipt(receipt);
       return receipt;
     });
-  }
-
-  getRecipientAssignmentReceipt(assignmentId: string): RecipientAssignmentReceipt | undefined {
-    return this.inbox.getReceipt(assignmentId);
   }
 
   /**
@@ -1300,38 +1300,11 @@ export class Store {
   // Store's public surface and every caller stay unchanged.
   // ---------------------------------------------------------------------------
 
-  private get searchDb(): SearchIndex {
+  /** Round 92 (#319 v9 C): the full-text search index domain (`store.search.*`), opened on first use. */
+  get search(): SearchIndex {
     return (this.searchIndexInstance ??= new SearchIndex(this.db));
   }
   private searchIndexInstance?: SearchIndex;
-
-  indexEvent(env: ThreadEnvelope, who: (agentId: string) => string): void {
-    this.searchDb.indexEvent(env, who);
-  }
-
-  isIndexed(eventId: string): boolean {
-    return this.searchDb.isIndexed(eventId);
-  }
-
-  countIndexed(): number {
-    return this.searchDb.countIndexed();
-  }
-
-  unindexThread(threadId: string): void {
-    this.searchDb.unindexThread(threadId);
-  }
-
-  threadsNeedingIndex(limit: number): ThreadMeta[] {
-    return this.searchDb.threadsNeedingIndex(limit);
-  }
-
-  markSearchBackfilled(threadId: string): void {
-    this.searchDb.markSearchBackfilled(threadId);
-  }
-
-  searchIndex(q: string, limit: number, channel?: string): { hits: { eventId: string; threadId: string; orderId: string; who: string; at: number; text: string }[]; short: boolean } {
-    return this.searchDb.searchIndex(q, limit, channel);
-  }
 
   /**
    * A page of events read from the end: the newest `limit` events, or those strictly before `before`
