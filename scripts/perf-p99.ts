@@ -4,7 +4,10 @@
  * never ~/.cafe), a long stored history on the Root, live Web tabs on the Root, Baristas on both
  * children, and Customers on every Host asking concurrently across Hosts.
  *
- *   node scripts/perf-p99.ts [--quick] [--json]
+ *   node scripts/perf-p99.ts [--quick] [--json] [--profile=<file.cpuprofile>]
+ *
+ * `--profile` records a CPU profile of the measured window only (setup, seeding and teardown are
+ * excluded; a whole-process profile is dominated by seeding the history).
  *
  * Reports p50 / p95 / p99 / max for:
  *   - order round trip   ask() → order.closed seen by the asking Customer (cross-Host and local)
@@ -14,6 +17,8 @@
  * Report only, not a test gate: wall-clock gates flake on a busy machine (project rule). The
  * deterministic counters live in tests. Compare runs on the same machine; the JSON form is for that.
  */
+import { writeFileSync } from "node:fs";
+import { Session } from "node:inspector/promises";
 import { join } from "node:path";
 import WebSocket from "ws";
 import { PROTOCOL_VERSION, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
@@ -21,6 +26,7 @@ import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "
 
 const quick = process.argv.includes("--quick");
 const asJson = process.argv.includes("--json");
+const profileOut = process.argv.find((a) => a.startsWith("--profile="))?.slice("--profile=".length);
 const HISTORY = quick ? 2_000 : 10_000;
 const TABS = quick ? 10 : 50;
 const BARISTAS_PER_CHILD = 4;
@@ -117,6 +123,12 @@ try {
     }
   })();
 
+  const session = profileOut ? new Session() : undefined;
+  if (session) {
+    session.connect();
+    await session.post("Profiler.enable");
+    await session.post("Profiler.start");
+  }
   const started = performance.now();
   await Promise.all(customers.map(async (c, ci) => {
     for (let i = 0; i < ORDERS_PER_CUSTOMER; i++) {
@@ -134,6 +146,11 @@ try {
   const wallMs = performance.now() - started;
   running = false;
   await reader;
+  if (session && profileOut) {
+    const { profile } = await session.post("Profiler.stop");
+    writeFileSync(profileOut, JSON.stringify(profile));
+    session.disconnect();
+  }
 
   const report = {
     shape: { history: HISTORY, tabs: TABS, hosts: hosts.length, baristas: names.length, customers: customers.length, orders: customers.length * ORDERS_PER_CUSTOMER },
