@@ -1,0 +1,196 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { Command } from "commander";
+import { type DaemonRecord } from "@cafe/protocol";
+import { cafeHome, loadConfig, saveConfig, setConfigValue } from "../../../daemon/src/config.ts";
+import { fingerprintOf, issueLeaf, localAddresses, sanList } from "../../../daemon/src/tls/certs.ts";
+import { readLeaf, tlsPaths, writeLeaf } from "../../../daemon/src/tls/store.ts";
+import { readTlsConfig } from "../../../daemon/src/tls/trust.ts";
+import { tlsLine } from "../tls-line.ts";
+import { webLine } from "../web-line.ts";
+
+import { api, assertNotForeign, base, cafeVersion, ensureDaemon, healthy, out, ownDaemonRunning, rootLine, versionLines } from "../context.ts";
+import { entryHere } from "../context.ts";
+
+/** Round 92 (#319 v9 E2): the `daemon` commands, registered by main.ts in their original order. */
+export function registerDaemon(program: Command): void {
+  const here = entryHere();
+
+const daemon = program.command("daemon").description("manage the local daemon");
+daemon
+  .command("run")
+  .description("run the daemon in the foreground")
+  .option("--root", "run as the Root Daemon")
+  .option("--port <port>", "listen port", Number)
+  .action(async (o) => {
+    const { runDaemon } = await import("@cafe/daemon");
+    const running = await runDaemon({ mode: o.root ? "root" : undefined, port: o.port, version: cafeVersion() });
+    const stop = async () => {
+      await running.stop();
+      process.exit(0);
+    };
+    process.on("SIGINT", stop);
+    process.on("SIGTERM", stop);
+  });
+daemon
+  .command("start")
+  .description("start the daemon in the background if not running")
+  .option("--root", "run as the Root Daemon (also persisted to config)")
+  .action(async (o) => {
+    // Never report another CAFE_HOME's daemon on this port as "running" (#88).
+    if (!process.env.CAFE_DAEMON) await assertNotForeign(cafeHome());
+    if (o.root) setConfigValue("mode", "root");
+    await ensureDaemon({ root: o.root });
+    const h = await api("/api/health");
+    out(`cafe daemon running on ${base()} (host ${h.host}${h.isRoot ? ", root" : ""}, pid ${h.pid})`, h);
+  });
+daemon
+  .command("stop")
+  .description("stop the background daemon")
+  .action(async () => {
+    if (!(await ownDaemonRunning())) return out("cafe daemon is not running", { running: false });
+    await api("/api/shutdown", { method: "POST" });
+    out("cafe daemon stopping", { stopping: true });
+  });
+daemon
+  .command("restart")
+  .description("stop and start the daemon (config changes marked restart required)")
+  .action(async () => {
+    const cfg = loadConfig();
+    if (await ownDaemonRunning()) {
+      await api("/api/shutdown", { method: "POST" });
+      for (let i = 0; i < 50 && (await healthy()); i++) await new Promise((r) => setTimeout(r, 100));
+    }
+    await ensureDaemon({ root: cfg.mode === "root" });
+    const h = await api("/api/health");
+    out(`cafe daemon restarted on ${base()} (host ${h.host}${h.isRoot ? ", root" : ""}, pid ${h.pid})`, h);
+  });
+daemon
+  .command("renew-cert")
+  .description("reissue this Host's TLS leaf for every address it has (a running daemon swaps it in place)")
+  .option("--san <name>", "also name this address or DNS name (kept in security.tls.sans); repeatable", (v: string, prev: string[]) => [...prev, v], [] as string[])
+  .action(async (o: { san: string[] }) => {
+    const cfg = loadConfig();
+    const tls = readTlsConfig(cfg);
+    if (tls.mode !== "tls") throw new Error("TLS is off (security.mode: plaintext); set security.mode: tls and restart first");
+    // Extra names are remembered, so the next automatic renewal keeps them (#91).
+    const added = o.san.map((s) => s.trim()).filter((s) => s && !cfg.security.tls.sans.includes(s));
+    if (added.length) {
+      cfg.security.tls.sans = [...cfg.security.tls.sans, ...added];
+      saveConfig(cfg, cafeHome());
+    }
+    const sans = sanList({ host: cfg.host, advertise: cfg.advertise, lan: localAddresses(), extra: cfg.security.tls.sans });
+    if (await healthy()) {
+      // The running daemon reissues in place and swaps the leaf for new connections; on a child it
+      // asks the Root for the leaf.
+      const r = await api<{ fingerprint256: string }>("/api/tls/renew", { method: "POST", body: JSON.stringify({ sans, extra: cfg.security.tls.sans }) });
+      out(`reissued leaf for ${cfg.host} naming ${sans.join(", ")} (fingerprint ${r.fingerprint256}); new connections use it, no restart needed`, { ...r, sans });
+      return;
+    }
+    const caPath = tls.ca ?? tlsPaths(cafeHome(), cfg.host).caPath;
+    const caKeyPath = caPath.endsWith(".crt") ? `${caPath.slice(0, -4)}.key` : `${caPath}.key`;
+    if (!existsSync(caPath)) throw new Error(`no CA at ${caPath}; copy the Root's ca.crt here (\`cafe root show\` on the Root prints it) and start the daemon once`);
+    const ca = { cert: readFileSync(caPath, "utf8"), key: existsSync(caKeyPath) ? readFileSync(caKeyPath, "utf8") : "", fingerprint256: fingerprintOf(readFileSync(caPath, "utf8")) };
+    if (!ca.key) {
+      throw new Error(
+        `this Host has no CA key (only the Root signs certificates) and its daemon is not running; start it (cafe daemon start) — it asks the Root for a leaf naming ${sans.join(", ")}`,
+      );
+    }
+    // Re-sign the key that is already on disk. A fresh key would change this Host's identity, and a
+    // peer that pinned the old key would then refuse it — fail-closed, with no way back but a manual
+    // `cafe host pin --clear` on every peer.
+    const leaf = await issueLeaf(ca, sans, 90, readLeaf(cafeHome(), cfg.host)?.key);
+    writeLeaf(cafeHome(), cfg.host, { cert: leaf.cert, key: leaf.key || readLeaf(cafeHome(), cfg.host)?.key || "" });
+    out(`reissued leaf for ${cfg.host} naming ${sans.join(", ")} (fingerprint ${leaf.fingerprint256}); written to ${tlsPaths(cafeHome(), cfg.host).leafCertPath}`, { ...leaf, key: undefined, sans });
+  });
+daemon
+  .command("drain")
+  .description("stop accepting new Orders and wait for open ones (for a controlled update); stays drained until restart")
+  .option("--timeout <s>", "how long to wait for open Orders", Number, 30)
+  .action(async (o) => {
+    await ensureDaemon();
+    const r = await api<{ waitedMs: number; openThreads: number; retryable: string[] }>("/api/drain", {
+      method: "POST",
+      body: JSON.stringify({ timeoutMs: Math.max(0, o.timeout) * 1000 }),
+    });
+    out(
+      `drained in ${r.waitedMs}ms; ${r.openThreads} open thread(s)${r.retryable.length ? `; retryable: ${r.retryable.join(", ")}` : ""}\nnext: cafe daemon restart (or cafe update apply) to accept Orders again`,
+      r,
+    );
+  });
+daemon
+  .command("rename")
+  .argument("<host>")
+  .argument("<name>")
+  .description("Root: change another Daemon's display name (works while it is offline)")
+  .action(async (hostName: string, name: string) => {
+    const rec = await api<DaemonRecord>("/api/hosts/rename", { method: "POST", body: JSON.stringify({ host: hostName, displayName: name }) });
+    out(`renamed ${rec.host} to ${rec.displayName}`, rec);
+  });
+daemon
+  .command("install")
+  .description("start the daemon at login and restart it if it crashes (launchd on macOS, systemd --user on Linux)")
+  .option("--root", "run as the Root Daemon (persisted to config)")
+  .option("--dry-run", "print the service file and commands without installing")
+  .action(async (o) => {
+    // After a controlled update, `current` is the release the service should run;
+    // before any update there is no `current`, so use this CLI's own entry.
+    const currentBin = join(cafeHome(), "current", "bin", "cafe.js");
+    const f = (await import("../service.ts")).serviceFile({
+      platform: process.platform,
+      node: process.execPath,
+      bin: existsSync(currentBin) ? currentBin : join(here, "..", "bin", "cafe.js"),
+      cafeHome: cafeHome(),
+      path: (await import("../service.ts")).servicePath(process.env.PATH),
+    });
+    if (o.dryRun) return out(`# ${f.file}\n${f.content}\n# then: ${f.load.map((c) => c.join(" ")).join(" && ")}`, f);
+    if (o.root) setConfigValue("mode", "root");
+    // A daemon started by hand would hold the lock; hand over to the service.
+    if (await healthy()) {
+      await api("/api/shutdown", { method: "POST" });
+      for (let i = 0; i < 50 && (await healthy()); i++) await new Promise((r) => setTimeout(r, 100));
+    }
+    (await import("../service.ts")).installService(f);
+    for (let i = 0; i < 50 && !(await healthy()); i++) await new Promise((r) => setTimeout(r, 100));
+    out(`installed ${f.file}; daemon ${(await healthy()) ? "running" : "not answering yet, see ~/.cafe/daemon.log"}`, { file: f.file });
+  });
+daemon
+  .command("uninstall")
+  .description("stop starting the daemon at login (also stops it)")
+  .action(async () => {
+    const f = (await import("../service.ts")).serviceFile({ platform: process.platform, node: process.execPath, bin: "", cafeHome: cafeHome(), path: "" });
+    out((await import("../service.ts")).uninstallService(f) ? `removed ${f.file}` : "autostart was not installed", { file: f.file });
+  });
+daemon
+  .command("status")
+  .description("show daemon status")
+  .action(async () => {
+    if (!(await healthy())) return out("cafe daemon is not running", { running: false });
+    const s = await api("/api/snapshot");
+    const h = await api("/api/health");
+    const cfg = await api<{ pending?: { key: string; file: unknown; running: unknown; mode: "hot" | "restart-required" }[] }>("/api/config");
+    const pending = cfg.pending ?? [];
+    const settings = await api<{ web?: { https: string[] } }>("/api/settings").catch(() => ({}) as { web?: { https: string[] } });
+    const fmt = (v: unknown) => (v === undefined ? "(not set)" : typeof v === "string" ? v : JSON.stringify(v));
+    out(
+      [
+        `host:      ${s.host}${s.isRoot ? " (root)" : ""}`,
+        `mode:      ${s.isRoot ? "root" : "daemon"}`,
+        `version:   ${h.version ?? "unknown"}`,
+        `url:       ${base()}`,
+        `web:       ${webLine(base(), settings.web?.https)}`,
+        `advertise: ${loadConfig().advertise ?? "(not set; other machines use any local address)"}`,
+        `root:      ${s.isRoot ? "self" : rootLine(h)}`,
+        `tls:       ${tlsLine(h.tls)}`,
+        `router:    ${h.routerLoading ? "loading (Orders wait for it)" : `${h.router}${h.model ? ` (${h.model})` : ""}`}`,
+        `agents:    ${s.agents.length} (registry v${s.registryVersion})`,
+        `threads:   ${s.threads.length}`,
+        ...(pending.length
+          ? [`pending:   ${pending.map((p) => `${p.key}: ${fmt(p.running)} -> ${fmt(p.file)} (${p.mode})`).join(", ")}; ${pending.some((p) => p.mode === "hot") ? "run `cafe config apply` and/or `cafe daemon restart`" : "run `cafe daemon restart`"}`]
+          : []),
+        ...versionLines(s.daemons),
+      ].join("\n"),
+      { running: true, ...s, threads: s.threads.length, routerModel: h.model, routerError: h.error, pendingConfig: pending },
+    );
+  });
+}

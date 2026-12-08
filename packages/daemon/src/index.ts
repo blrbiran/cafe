@@ -30,7 +30,8 @@ export { Store } from "./store.ts";
 export { routingStats, formatRoutingStats, type RoutingStats } from "./routing-stats.ts";
 export { discoverRoots, type FoundRoot } from "./discovery.ts";
 export { daemonLog, daemonLogPath, type DaemonLogOptions } from "./proc/daemonLog.ts";
-export { defaultProbeScript, Supervisor, defaultCliBin, defaultExtensionPath, type BaristaSpec, type SupervisorOptions, type WorkerInfo } from "./supervisor.ts";
+export { defaultCliBin, defaultExtensionPath } from "./paths.ts";
+export { defaultProbeScript, Supervisor, type BaristaSpec, type SupervisorOptions, type WorkerInfo } from "./supervisor.ts";
 
 function alive(pid: number): boolean {
   try {
@@ -391,8 +392,8 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
   // (`Store.ensureImported`), so startup only pays for the Threads recovery actually opens, and a
   // thread added later is imported the moment anything asks about it.
   daemon.finishOrderRecovery();
-  daemon.backfillSearchIndex();
-  daemon.backfillThreadParticipants();
+  daemon.retention.backfillSearchIndex();
+  daemon.retention.backfillParticipants();
   daemon.connectRoot();
   void daemon.announceRoot();
   const discovery = config.discovery && process.env.CAFE_DISCOVERY !== "0";

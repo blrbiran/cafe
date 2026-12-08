@@ -150,7 +150,7 @@ describe("fixture-gated assignment relay", () => {
     const first = await caller.ask({ body: "hold the original Order", to: "original-worker" });
     await waitFor(() => root.daemon.thread(first.threadId)?.meta.status === "working");
     const attachment = await stagedUpload(root.addr);
-    const privateWrites = vi.spyOn(root.daemon.store, "putOwnerDeliveryData");
+    const privateWrites = vi.spyOn(root.daemon.store.ownerDelivery, "put");
     await expect(caller.ask({ body: "try a replacement", threadId: first.threadId, replaceOrderId: first.orderId, to: "legacy-worker", attachments: [attachment] }))
       .rejects.toMatchObject({ code: "unsupported_capability" });
     expect(root.daemon.thread(first.threadId)?.meta).toMatchObject({ orderId: first.orderId, status: "working" });
@@ -194,7 +194,7 @@ describe("fixture-gated assignment relay", () => {
       }
       return ready;
     });
-    const privateWrites = vi.spyOn(root.daemon.store, "putOwnerDeliveryData");
+    const privateWrites = vi.spyOn(root.daemon.store.ownerDelivery, "put");
     const ownerWrites = vi.spyOn(root.daemon.store, "setKv");
     const deliver = vi.spyOn(internal, "deliver");
     let publishedBeforeDelivery = false;

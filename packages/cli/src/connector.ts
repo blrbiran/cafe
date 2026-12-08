@@ -18,7 +18,8 @@ import {
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Command } from "commander";
-import { cafeHome, loadConfig, Store } from "@cafe/daemon";
+import { cafeHome, loadConfig } from "../../daemon/src/config.ts";
+import { Store } from "../../daemon/src/store.ts";
 
 /** What `cafe connector` understands in `cafe-connector.json` (or package.json `cafe.connector`). */
 export interface ConnectorManifest {

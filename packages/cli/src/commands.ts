@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { defaultExtensionPath } from "@cafe/daemon";
+import { defaultExtensionPath } from "../../daemon/src/paths.ts";
 import { ompExtensionState, piExtensionState } from "./extension.ts";
 
 /** Written into the command file so an uninstall never deletes a person's own command. */

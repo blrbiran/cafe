@@ -1,4 +1,5 @@
 import { sanitizedEnv, workerBaseEnv, workerEnv } from "./proc/worker-env.ts";
+import { defaultCliBin, defaultExtensionPath } from "./paths.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -495,25 +496,6 @@ export function defaultProbeScript(): string | undefined {
   });
 }
 
-export function defaultExtensionPath(): string {
-  if (process.env.CAFE_PI_EXTENSION) return process.env.CAFE_PI_EXTENSION;
-  // Published package: dist/cli.js sits next to dist/pi-extension.js.
-  const bundled = join(here, "pi-extension.js");
-  if (existsSync(bundled)) return bundled;
-  try {
-    return fileURLToPath(import.meta.resolve("@cafe/pi-extension"));
-  } catch {
-    return resolve(here, "../../pi-extension/src/cafe.ts");
-  }
-}
-
-/** The `cafe` entry script: `bin/cafe.js` next to dist/ in the published package, else the workspace CLI package. */
-export function defaultCliBin(): string {
-  if (process.env.CAFE_CLI_BIN) return process.env.CAFE_CLI_BIN;
-  const bundled = resolve(here, "../bin/cafe.js");
-  if (existsSync(bundled)) return bundled;
-  return resolve(here, "../../cli/bin/cafe.js");
-}
 
 /**
  * Keeps headless Baristas alive: one `pi --mode rpc` (or one `cafe barista run --agent codex|claude`) per concurrency slot, restarted with exponential

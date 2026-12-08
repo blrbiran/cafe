@@ -51,7 +51,8 @@ npm workspaces, TypeScript run directly by Node ≥ 22.18 (type stripping, no bu
 | `packages/daemon/src/mirrors.ts` | Round 88: v4-20 copies of another Host's open Order — hostSeen bookkeeping, set-aside marks, the derived `mirrorOf` judgement. Owner-state/forgotten/staleness are injected. |
 | `packages/daemon/src/store.ts` | SQLite: thread metadata, registry cache (upsert instead of delete+insert), `agent_events` (+ `identity`, `tokens`), `agent_sessions`, **`artifacts` (blob metadata; blob paths are derived)**, `kv`. **Round 85: `events` is the single read model** (named fact columns + indexes; `event-columns.ts` is the only mapping) and JSONL is an export after the commit. **Round 86: `events.origin_host`/`origin_seq` + `replication_cursor`** give every event a replication position; JSONL/import are the only code that reads a file. Thread contents are JSONL under `~/.cafe/sessions/<date>/` (ADR-0003) |
 | `packages/daemon/src/store/` | Round 90–92: `Store` (`store.ts`) is the composition root and the only place that opens a transaction (`tx()`); domains issue statements only: `hosts.ts`, `artifacts.ts`, `agents.ts`, `threads.ts` (rows, channel counters, participants, follow-up cursor), `replication.ts`, `principals.ts`, `inbox.ts`, `search.ts`; `core.ts` holds the shared decoders and the bounded statement cache. Callers use `store.<domain>.*` |
-| `packages/daemon/src/services/` | Round 92: Daemon services that own their state, with explicit per-call deps: `routing-hints.ts` (`daemon.hints`), `observer-digest.ts` (`daemon.digests`). May not import daemon/server/store |
+| `packages/daemon/src/services/` | Round 92: Daemon services that own their state, with explicit per-call deps: `routing-hints.ts` (`daemon.hints`), `observer-digest.ts` (`daemon.digests`), `retention.ts` (`daemon.retention`: search, backfills, prune timer). May not import daemon/server/store |
+| `packages/cli/src/main.ts`, `context.ts`, `groups/` | Round 92: `main.ts` (≈120 lines) builds the program and calls `register*` from `groups/*.ts` in the original order (pinned by `tests/cli-command-tree.test.ts`); `context.ts` holds the shared helpers; the entry path is injected with `initEntry` (never compute `MAIN` elsewhere) |
 | `packages/daemon/src/journal-import.ts` | Round 85/86: the only code that reads a `.jsonl`. Strict/tolerant line parsing with bounded pages (`readJournalFile`), `prefixHash`/`statSignature` for "is this file still ours", and `journalIoStats` — the deterministic counters the append-cost gate asserts on. |
 | `packages/daemon/src/events-migration.ts` | Round 84 P2: strict, resumable import of a Thread's JSONL into `events` (a bad/torn/duplicate line keeps it on `jsonl`, reported with line/byte, never silently truncated). `scripts/migrate-events.ts` is the operator entry. Round 85 made ordinary reads import lazily, so this is now only the operator warm-up path. |
 | `packages/daemon/src/tls/` | v4-6 TLS: `certs.ts` (forge CA + RSA leaf, SANs, fingerprint), `trust.ts` (TOFU/pin policy, `readTlsConfig`), `store.ts` (`CAFE_HOME/tls/` paths, `ensureCa/Leaf`, `readLeaf/writeLeaf`), `bootstrap.ts` (`bootstrapCa`, `fetchRootCa`, `fetchLeafFromRoot`, `trustCaForClient`) |
@@ -259,7 +260,7 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
-### Round 92 — #319 v9（启动/读/扇出热点 + 统一出站视图 + store 七个领域 + 路由表 + daemon.ts 首批服务，含独立评审）
+### Round 92 — #319 v9（启动/读/扇出热点 + 统一出站视图 + store 九个领域 + 路由表 + daemon.ts 三个服务 + cli 拆分，含两次独立评审）
 
 - **Resume here.** 先看 [v9 总纲](../superpowers/specs/2026-12-08-cafe-architecture-master-plan-v9-design.md)（§9 是独立评审与逐条采纳，§4 是 `daemon.ts` 切分规则）、[本轮执行账本](../superpowers/plans/2026-12-08-round-92-execution.md)。接手时现查 `git log --oneline -10`、`git status --short --branch` 与 `cafe daemon status`；不要按文档抄 HEAD。
 - **用户拍板（2026-12-08 第三轮）。** 优先级 性能 > 技术债少 > 算法好 > 好维护 > 代码量少；worker **默认继承用户完整开发环境**（拍板 a）；限定范围 worker token **暂不改**（拍板 b，下个 session 讨论）；spec 过独立评审再实现；每阶段一笔 commit；最后 local merge 到 `main` 并 push。
@@ -271,16 +272,22 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
   - `server.ts` 的 `api()` 是 20 行调度器 + `ROUTES` 表；`tests/api-routes.test.ts` 持有从旧 if 链解析出的路由清单。
   - `services/routing-hints.ts`（`daemon.hints`）与 `services/observer-digest.ts`（`daemon.digests`）。**服务依赖必须是调用时求值的闭包**（评审 C1：`supervisor` 在构造后才赋值，捕获它会让生产摘要里的对话框取消无声消失）；`services/` 不得 import daemon/server/store（architecture-boundaries）。
   - `proc/worker-env.ts`：worker env 的唯一构造处，是拍板 b 的接缝。
-- **全量：** 309 文件 / 1,888 通过 / 2 跳过，零失败、零 unhandled；typecheck 干净；routing:eval 67/67；Web check+build；authority-drill 11/11。
-- **陷阱（新）：** ①语句缓存挂在 `DatabaseSync` 实例的 `prepare` 上，测试的语句录制器替换实例方法仍能看到每次调用；不要改成代理/包装层，否则「稳态 0 次扫描」类门禁会假通过。②调度器在处理器没写响应时回落 404（`/api/baristas` 接受任意方法）。③`startupRepairs` kv：在这个 home 上运行过 Round 92 之前的构建后，要删掉该键让修复重跑。④本环境的 `rm` 是交互式的，脚本里会卡住；用 `mv` 到 scratchpad。
+- **第二批（同一 session，用户要求「不需要判断的都做完」）：**
+  - **S2 `daemon.retention`**：搜索、搜索/参与者回填、每日 prune 计时器；回填的批次计时器由 `stop()` 清理，`stop()` 后触发的批次不碰 Store（评审 M1）。删除的组合逻辑留在 Daemon，`deleteThread`/`prune` 两份已漂移的删除序列合成 `removeThreads()`。
+  - **store 再拆两域**：`store.ownerDelivery`、`store.pending`（`pending_events` 单文件化，退役时删一个文件）；**perf**：每个 created/assigned/delivered/replied 事件都会查「它解锁了哪些暂存事件」，原来是对全部暂存行做 `json_extract`，现在走表达式索引。`store.ts` → 1,720 行。
+  - **S4 不搬，重新划分**：「Identity」段实测依赖 33 种外部成员（上限 15），且写全局的 `hostAliases/displayName`。按职责拆成 registry 发布 / 主机网络操作 / 命名三块，见 v9 §4.2。
+  - **CLI 冷启动**：CLI 不再导入 `@cafe/daemon` 整包（源码运行时它占启动的 70%），重模块在命令里懒加载；`defaultExtensionPath/defaultCliBin` 移到轻量 `paths.ts`。`cafe --version`（源码运行）0.25 → 0.16 s——测试里每条 CLI 用例都起子进程，开发时每次敲命令也一样。
+  - **E2 cli 拆分（第二次独立评审，2 CRITICAL，见 v9 §9.1）**：先建 `tests/cli-command-tree.test.ts`（119 个命令的 `--help` 全文快照，注册顺序即帮助与未知命令建议的顺序），再就位搬移，再抽 `cli/context.ts`（`MAIN` 由入口 `initEntry` 注入——在别的模块里算会在源码运行时指错文件，`daemon start` 静默失败），最后拆 13 个 `cli/groups/*.ts`。`cli/main.ts` 3,173 → 124 行。
+- **全量：** 312 文件 / 1,892 通过 / 2 跳过，零失败、零 unhandled；typecheck 干净；routing:eval 67/67；Web check+build；authority-drill 11/11；`test:release` 19/19；源码运行的 `cafe daemon start`（空 CAFE_HOME）正常。
+- **陷阱（新）：** ①语句缓存挂在 `DatabaseSync` 实例的 `prepare` 上，测试的语句录制器替换实例方法仍能看到每次调用；不要改成代理/包装层，否则「稳态 0 次扫描」类门禁会假通过。②调度器在处理器没写响应时回落 404（`/api/baristas` 接受任意方法）。③`startupRepairs` kv：在这个 home 上运行过 Round 92 之前的构建后，要删掉该键让修复重跑。④本环境的 `rm` 是交互式的，脚本里会卡住；用 `mv` 到 scratchpad。⑤改 CLI 命令或注册顺序会让 `tests/fixtures/cli-command-tree.txt` 变化：确认是有意的再用 `npx vitest run tests/cli-command-tree.test.ts -u` 更新。⑥领域对象在 `Store.initialize()` 建表之前构造——DDL（建索引）放在建表处，不要放领域构造函数里。
 - **必须等人 / 下一轮入口（按顺序）：**
   1. **拍板 b：限定范围 worker token。** 分析：`CAFE_TOKEN` 是 worker 自己连 daemon 的凭据（pi-extension、cafe CLI/MCP 都读它），删不掉；真正的债是它是 daemon 的全权 token 且 LLM 的 shell 能读到。建议：每个 worker 一个只能以该 Barista 身份注册/回复/提问的 token，worker 停即吊销；pi-extension 读到后从 `process.env` 删除。另：非 team worker 也会继承 daemon 进程环境里的 `CAFE_TEAM_*` 等变量（评审 M2）。
-  2. **S2 `Retention`**（评审 I1 拆分：`deleteThread`/`prune` 的开放 Order 检查、`metas`、`mirrors`、`hints.invalidate()` 留在 Daemon；`backfillSearchIndex` 的 `setTimeout` 链要被 `stop()` 清理，评审 M1）。
-  3. **S4 显示名/别名、S5 teams 服务（先写依赖清单，>15 个就再拆）、S6 peers**，按 v9 §4.1 规则。
-  4. **store events/journal 核心**与 E2 cli 命令组（先列命令→文件映射表并评审）。
+  2. **S4a registry 发布服务**（`broadcastDelta/deltaFor/publishableTo/unregister`），再 S5 teams（先写依赖清单，>15 个就再拆）、S6 peers（连同主机网络操作），最后命名（先定 `hostAliases/displayName` 归属），都按 v9 §4.1 规则：依赖是调用时闭包，`services/` 不 import daemon/server/store。
+  3. **store events/journal 核心**（v8 提醒的跨域环：`appendEvent`/导出/导入/`ensureImported`）——先写 spec 送评审。
+  4. **supervisor 拆分**（`proc/` spawn/guard/probe/log、`team/write-scope.ts`）——未写 spec。
   5. 仍等人：`pending_events` 退役（三 Host 因果乱序用例）；teams G2/G3。
 - **Ledger recommendations（外部台账未读未改）:**
-  - #319 → keep open. 记录 v9：启动 4.3 s → 0.94 s @20k、扇出 12×+、写路径 3.8×、统一出站视图（修 full=1 报告截断）、store 七个领域与路由表、daemon.ts 首批两个服务、独立评审 1 CRITICAL 的处置。仍无全仓减半、无生产 p99。
+  - #319 → keep open. 记录 v9：启动 4.3 s → 0.94 s @20k、扇出 12×+、写路径 3.8×、CLI 冷启动 0.25 → 0.16 s、统一出站视图（修 full=1 报告截断）、store 九个领域与路由表、daemon.ts 三个服务、cli/main.ts 3,173 → 124 行、两次独立评审共 3 个 CRITICAL 的处置。仍无全仓减半、无生产 p99。
   - #321/#323/#325/#327–#330 → 无新结案证据。
 
 ### Round 91 — #319 v8 第一批（写路径/复制/传输热点 + 首个领域切片，含独立评审返工）

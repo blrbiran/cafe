@@ -5,6 +5,8 @@ import { isDeepStrictEqual } from "node:util";
 import { DEFAULT_CHANNEL, orderReplyView, threadParticipants, threadParticipantsFromEvents, type AgentRecord, type HostIdentity, type OrderAssignment, type OrderAssignmentReference, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { cacheStatements, envelopesOf, parseEnvelope, threadMeta, type SqliteDb } from "./store/core.ts";
 import { CallerPrincipals } from "./store/principals.ts";
+import { OwnerDeliveryData } from "./store/owner-delivery.ts";
+import { PendingEvents, type MissingEventAuthority } from "./store/pending.ts";
 import { ReplicationPositions } from "./store/replication.ts";
 import { SearchIndex } from "./store/search.ts";
 import { AgentRecords } from "./store/agents.ts";
@@ -31,6 +33,7 @@ function assignmentsOf(env: ThreadEnvelope): Array<OrderAssignment | OrderAssign
 }
 
 export type { RecipientAssignmentReceipt, RecipientAssignmentRecord };
+export type { MissingEventAuthority };
 
 
 /** The exact-Order history markers, read together (Round 82). */
@@ -45,12 +48,6 @@ export interface StoredOrderAssignment {
   assignment: OrderAssignment | OrderAssignmentReference;
 }
 
-export interface MissingEventAuthority {
-  kind: "order" | "assignment" | "delivery" | "reply";
-  id: string;
-}
-
-const PENDING_EVENTS_MAX = 5000;
 // Fail closed at capacity; evicting a receipt could let a replay inject accepted work twice.
 const RECIPIENT_ASSIGNMENTS_MAX = 5000;
 /** Wait conservatively past owner time so clock skew cannot erase a live acceptance receipt. */
@@ -79,6 +76,10 @@ export class Store {
   readonly replication: ReplicationPositions;
   /** Round 92 (#319 v9 C): which principal a caller credential (human / connector / operator) maps to. */
   readonly principals: CallerPrincipals;
+  /** Round 92 (#319 v9 C): the owner's private delivery records (assignments, variants). */
+  readonly ownerDelivery: OwnerDeliveryData;
+  /** Round 92 (#319 v9 C): authenticated events waiting for their Order/assignment evidence. */
+  readonly pending: PendingEvents;
   /** Round 84: `sqlite` additionally commits every event into the `events` table and answers reads
    * from it for switched threads. `jsonl` (the default) is today's behavior, byte for byte. */
   /** Threads this Store has already checked against `events` (one key lookup per Thread per process). */
@@ -112,6 +113,8 @@ export class Store {
     this.threads = new ThreadRows(this.db);
     this.replication = new ReplicationPositions(this.db);
     this.principals = new CallerPrincipals(this.db);
+    this.ownerDelivery = new OwnerDeliveryData(this.db);
+    this.pending = new PendingEvents(this.db);
     this.inbox = new RecipientInbox(this.db, {
       get: <T>(key: string) => this.getKv<T>(key),
       set: (key: string, value: unknown) => this.setKv(key, value),
@@ -222,6 +225,9 @@ export class Store {
         at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS pending_events_order_at ON pending_events(order_id, at, event_id);
+      -- Round 92 (#319 v9): every created/assigned/delivered/replied event asks which staged events
+      -- it unblocks; without this expression index that was a json_extract over every staged row.
+      CREATE INDEX IF NOT EXISTS pending_events_missing_id ON pending_events(json_extract(missing_authority, '$.id'));
       CREATE TABLE IF NOT EXISTS host_identities (
         host_id TEXT PRIMARY KEY,
         host TEXT NOT NULL UNIQUE,
@@ -640,27 +646,19 @@ export class Store {
     });
   }
 
+  /**
+   * Persist an authenticated event that is waiting for its Order/assignment evidence. Round 86
+   * (review): the check-then-insert runs in one `BEGIN IMMEDIATE`, since the Connector CLI opens its
+   * own Store while the daemon runs and two callers could both pass the count and the id check.
+   */
+  stagePendingEvent(env: ThreadEnvelope, missing: MissingEventAuthority): void {
+    this.pending.validate(env, missing);
+    this.tx(() => this.pending.stage(env, missing));
+  }
+
   /** Round 92 (#319 v9 C): the enrollment transition runs in one transaction the root owns. */
   commitHostEnrollment(input: HostEnrollmentInput): HostEnrollmentResult {
     return this.tx(() => this.hosts.enroll(input));
-  }
-
-  putOwnerDeliveryData(kind: "assignment" | "variants", id: string, threadId: string, value: unknown): void {
-    const json = JSON.stringify(value);
-    const result = this.db.prepare("INSERT OR IGNORE INTO owner_delivery_data(kind, id, thread_id, value) VALUES (?, ?, ?, ?)")
-      .run(kind, id, threadId, json);
-    if (result.changes) return;
-    const prior = this.db.prepare("SELECT thread_id, value FROM owner_delivery_data WHERE kind = ? AND id = ?")
-      .get(kind, id) as { thread_id: string; value: string };
-    if (prior.thread_id !== threadId || !isDeepStrictEqual(JSON.parse(prior.value), JSON.parse(json))) {
-      throw new Error(`conflicting owner delivery record: ${id}`);
-    }
-  }
-
-  getOwnerDeliveryData<T>(kind: "assignment" | "variants", id: string, threadId: string): T | undefined {
-    const row = this.db.prepare("SELECT value FROM owner_delivery_data WHERE kind = ? AND id = ? AND thread_id = ?")
-      .get(kind, id, threadId) as { value: string } | undefined;
-    return row ? JSON.parse(row.value) as T : undefined;
   }
 
   /** Reclaim rows only after the owner deadline plus the cross-Host clock-skew allowance. */
@@ -1225,50 +1223,6 @@ export class Store {
       total += lag;
     }
     this.exportLagSeq = total;
-  }
-
-  /** Persist an authenticated event that is waiting for its Order/assignment evidence. */
-  stagePendingEvent(env: ThreadEnvelope, missing: MissingEventAuthority): void {
-    if (!env.eventHostId) throw new Error("pending event must have an authenticated eventHostId");
-    if (!missing.id) throw new Error("pending event requires a missing authority id");
-    const eventJson = JSON.stringify(env);
-    // Round 86 (review): the check-then-insert used to run outside any transaction, so two callers
-    // (the Connector CLI opens its own Store while the daemon runs) could both pass the count and
-    // the id check. One `BEGIN IMMEDIATE` makes the read and the write one step.
-    return this.tx(() => {
-      const existing = this.db.prepare("SELECT event_json FROM pending_events WHERE event_id = ?").get(env.eventId) as { event_json: string } | undefined;
-      if (existing) {
-        if (existing.event_json !== eventJson && !isDeepStrictEqual(JSON.parse(existing.event_json), JSON.parse(eventJson))) {
-          throw new Error(`pending event id conflict: ${env.eventId}`);
-        }
-        this.db.prepare("UPDATE pending_events SET missing_authority = ? WHERE event_id = ?").run(JSON.stringify(missing), env.eventId);
-        return;
-      }
-      const count = (this.db.prepare("SELECT COUNT(*) AS n FROM pending_events").get() as { n: number }).n;
-      if (count >= PENDING_EVENTS_MAX) throw new Error(`pending event journal is full (${PENDING_EVENTS_MAX})`);
-      this.db.prepare(
-        "INSERT INTO pending_events(event_id, thread_id, order_id, missing_authority, event_json, at) VALUES (?, ?, ?, ?, ?, ?)",
-      ).run(env.eventId, env.threadId, env.orderId, JSON.stringify(missing), eventJson, env.at);
-    });
-  }
-
-  /** Pending events are returned oldest-first so dependencies can be applied in journal order. */
-  listPendingEvents(threadId?: string): ThreadEnvelope[] {
-    const rows = threadId
-      ? this.db.prepare("SELECT event_json FROM pending_events WHERE thread_id = ? ORDER BY at, event_id").all(threadId) as { event_json: string }[]
-      : this.db.prepare("SELECT event_json FROM pending_events ORDER BY at, event_id").all() as { event_json: string }[];
-    return rows.map((row) => JSON.parse(row.event_json) as ThreadEnvelope);
-  }
-
-  pendingDependentThreads(eventId: string, orderId: string, assignmentId?: string): string[] {
-    const rows = this.db.prepare(`SELECT DISTINCT thread_id FROM pending_events
-      WHERE json_extract(missing_authority, '$.id') IN (?, ?, ?)`)
-      .all(eventId, orderId, assignmentId ?? null) as { thread_id: string }[];
-    return rows.map((row) => row.thread_id);
-  }
-
-  removePendingEvent(eventId: string): void {
-    this.db.prepare("DELETE FROM pending_events WHERE event_id = ?").run(eventId);
   }
 
   /** Every event of a Thread, oldest first. */

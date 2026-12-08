@@ -23,7 +23,7 @@ describe("canonical Order assignments", () => {
     const closed = envelope({ type: "order.closed", status: "failed" }, "closed");
     receiver.daemon.recordEvent(routed, { from: peer });
     receiver.daemon.recordEvent(closed, { from: peer });
-    expect(receiver.daemon.store.listPendingEvents("thread-1").map((env) => env.eventId)).toEqual(expect.arrayContaining(["routed", "closed"]));
+    expect(receiver.daemon.store.pending.list("thread-1").map((env) => env.eventId)).toEqual(expect.arrayContaining(["routed", "closed"]));
     const created = envelope({ type: "order.created", order: {
       orderId: "order-1", threadId: "thread-1", kind: "order", from: { id: "requester", address: "requester", host: "owner" },
       createdAt: 100, body: "check the parser", chain: [], depth: 0, history: [], turn: 1,
@@ -32,7 +32,7 @@ describe("canonical Order assignments", () => {
     const thread = receiver.daemon.thread("thread-1");
     expect(thread?.events.map((event) => event.eventId)).toEqual(["created", "routed", "closed"]);
     expect(thread?.meta.status).toBe("failed");
-    expect(receiver.daemon.store.listPendingEvents("thread-1")).toEqual([]);
+    expect(receiver.daemon.store.pending.list("thread-1")).toEqual([]);
   });
   it.each([undefined, "delivery-1"])("retains an authenticated recipient failure for its exact assignment (%s)", async (assignmentId) => {
     const receiver = await startDaemon("recipient-failure", { mode: "root" });
@@ -231,7 +231,7 @@ describe("canonical Order assignments", () => {
     const { file, env, before, suffix } = attempt;
     if (env.event.type !== "order.assigned") throw new Error("expected the attempted assignment");
     const id = env.event.assignment.assignmentId;
-    expect(app.store.getOwnerDeliveryData("assignment", id, env.threadId)).toMatchObject({ body: "write the parser" });
+    expect(app.store.ownerDelivery.get("assignment", id, env.threadId)).toMatchObject({ body: "write the parser" });
     // Round 85: reading the Thread imports the file, and importing a torn tail terminates it with one
     // separator LF. Compare the bytes the test wrote as a prefix rather than exact equality.
     const written = Buffer.concat([before, Buffer.from(suffix)]);
@@ -280,7 +280,7 @@ describe("canonical Order assignments", () => {
     const preflight = new Promise<Preflight>((resolve) => { release = resolve; });
     vi.spyOn(internal, "assignmentRelayMode").mockReturnValue("strict");
     vi.spyOn(internal, "preflightAssignmentRoute").mockReturnValue(preflight);
-    const writePrivate = vi.spyOn(app.store, "putOwnerDeliveryData");
+    const writePrivate = vi.spyOn(app.store.ownerDelivery, "put");
     const arm = vi.spyOn(internal.orders, "armAck");
     const deliver = vi.spyOn(internal, "deliver").mockImplementation(() => {});
     const ref = await caller.ask({ to: "worker", body: "assignment after preflight" });
@@ -317,7 +317,7 @@ describe("canonical Order assignments", () => {
         app.recordEvent({ ...env, eventId: "recipient-rejected-assignment", eventHostId: assignment.targetHostId, event: {
           type: "order.dispatch-failed", agentId: assignment.targetAgentId, assignmentId: assignment.assignmentId, reason: "fixture recipient refused the dispatch",
         } }, { from: origin });
-        expect(app.store.listPendingEvents(env.threadId).map(({ eventId }) => eventId)).toContain("recipient-rejected-assignment");
+        expect(app.store.pending.list(env.threadId).map(({ eventId }) => eventId)).toContain("recipient-rejected-assignment");
       }
       return append(file, env);
     });
@@ -325,7 +325,7 @@ describe("canonical Order assignments", () => {
     expect(app.thread(ref.threadId)!.events.map(({ event }) => event.type)).toEqual([
       "order.created", "order.routed", "order.assigned", "order.dispatch-failed", "order.failed", "order.closed",
     ]);
-    expect(app.store.listPendingEvents(ref.threadId)).toEqual([]);
+    expect(app.store.pending.list(ref.threadId)).toEqual([]);
     expect(deliver).not.toHaveBeenCalled();
   });
 

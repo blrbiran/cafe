@@ -1,0 +1,1445 @@
+=== cafe 
+Usage: cafe [options] [command]
+
+cafe: route a message to the agent(s) on the network that can answer it
+
+Options:
+  -V, --version                                        output the version number
+  --json                                               machine-readable output
+  -h, --help                                           display help for command
+
+Commands:
+  init [options] [dir]                                 create a .cafe identity file and print the next step
+  status                                               one screen: daemon, version, router, root, traffic, pending config and the next command
+  update                                               controlled upgrade and rollback of this machine's cafe (v4-2)
+  protocol-version                                     print the wire protocol version (used by the updater's compatibility check)
+  daemon                                               manage the local daemon
+  ask [options] <body...>                              send an Order and wait for replies
+  answer <threadId> <clarificationThreadId> <text...>  answer a clarification from the original conversation
+  wait [options] <threadId>                            follow an Order until it closes (exit 0 only when it reached done/failed/cancelled), and a delegated task until its result report
+  reply [options] <threadId> <text...>                 submit an operator override on an open Order, attributed to one of its target Baristas
+  report [options] <threadId> <text...>                write the result of a closed human Order back to its Thread (the counterpart of the front door's final reply)
+  operator                                             manage this Host's local operator credential
+  tail [options]                                       follow routed / delivered / acked / replied / closed events across the network
+  cancel [options] <threadId>                          cancel an active thread you started
+  agents                                               list registered agents
+  channel                                              channel-scoped views (v4-11)
+  stats                                                how each barista did in the last 7 days (used as a weak routing hint)
+  search [options] <text...>                           find past questions and answers containing some text
+  prune [options]                                      delete finished threads and stats older than N days (shows what would go unless --yes)
+  threads [options]                                    list recent threads
+  inbox [options]                                      threads started from the CLI and their status
+  thread [options] <threadId>                          show a page of a thread's event log, download an attachment, or delete a finished Thread
+  connect [options] <host:port>                        join another machine's Root: saves mode, root and token
+  host                                                 this Host's display name and aliases (internal ids and Addresses stay stable)
+  agent                                                display names and aliases for Agents (agentId and Address stay stable)
+  root                                                 Root Daemon address
+  config                                               ~/.cafe/config.yml
+  router                                               LLM routing: pick a model and see what is actually running
+  barista                                              headless Baristas supervised by the daemon (pi, omp, codex, claude)
+  team                                                 agent teams declared in .cafe (v4-11)
+  mcp [options]                                        run cafe as an MCP server on stdio (tools: cafe_agents, cafe_ask, cafe_wait, cafe_cancel)
+  claude                                               the cafe Claude Code plugin: running Claude Code sessions answer questions for their directory's .cafe
+  serve [options]                                      be a Barista by running a command per question (prompt on stdin, answer on stdout)
+  pi-extension-path                                    print the path of the cafe pi extension (for `pi -e` / `omp -e` or the extensions list)
+  extension                                            install the cafe extension so new pi / omp sessions load it automatically
+  commands                                             slash-command entry points for pi / omp / Claude Code / Codex
+  artifacts                                            report and collect attachment blobs no Thread points at (#186)
+  doctor                                               check daemon, identity, extension, skill and root; print the next command
+  skill                                                manage the cafe skill for Claude Code / Codex / pi
+  connector                                            out-of-process Customer connectors (v4-3; Discord first)
+  help [command]                                       display help for command
+
+Quick start:
+  cafe init                                  create a .cafe identity in this directory
+  cafe daemon start --root                   run this machine as the Root daemon
+  cafe extension install                     load the cafe extension in new pi / omp sessions
+  cafe skill install                         register the cafe skill for Claude Code / Codex
+  cafe mcp install                           let Claude Code / Codex ask questions as a Customer
+  cafe barista start --dir <dir>             a pi/omp Barista for that directory
+  cafe config set router.model <provider/model>   optional: LLM routing
+  open http://127.0.0.1:4777/                the web UI
+
+
+=== cafe init
+Usage: cafe init [options] [dir]
+
+create a .cafe identity file and print the next step
+
+Arguments:
+  dir                   directory to initialise (default: the current directory)
+
+Options:
+  --name <name>         agent name (default: the directory name)
+  --description <text>  what this agent owns and can answer
+  --tags <list>         comma-separated tags
+  --scope <list>        comma-separated paths this agent covers
+  --role <role>         barista or customer (default: "barista")
+  --concurrency <n>     headless worker processes (default: "1")
+  -y, --yes             use the defaults without asking
+  --force               replace a standalone identity after saving a backup
+                        (preserves team rosters)
+  --gitignore           add .cafe to this directory's .gitignore
+  -h, --help            display help for command
+
+=== cafe status
+Usage: cafe status [options]
+
+one screen: daemon, version, router, root, traffic, pending config and the next
+command
+
+Options:
+  -h, --help  display help for command
+
+=== cafe update
+Usage: cafe update [options] [command]
+
+controlled upgrade and rollback of this machine's cafe (v4-2)
+
+Options:
+  -h, --help       display help for command
+
+Commands:
+  status           current / lastGood / pending release and the running daemon
+  check            running version vs the latest published version
+  apply [options]  stage a release, drain, switch current, start and
+                   health-check; rolls back on failure
+  rollback         switch back to the last-known-good release and restart
+  help [command]   display help for command
+
+=== cafe update status
+Usage: cafe update status [options]
+
+current / lastGood / pending release and the running daemon
+
+Options:
+  -h, --help  display help for command
+
+=== cafe update check
+Usage: cafe update check [options]
+
+running version vs the latest published version
+
+Options:
+  -h, --help  display help for command
+
+=== cafe update apply
+Usage: cafe update apply [options]
+
+stage a release, drain, switch current, start and health-check; rolls back on
+failure
+
+Options:
+  --file <tgz>         local release tarball (offline)
+  --version <version>  download this version from npm, then apply it
+  --sha256 <hex>       expected sha256 of the tarball (optional; warns when
+                       absent)
+  --timeout <s>        drain timeout in seconds (default: 30)
+  -h, --help           display help for command
+
+=== cafe update rollback
+Usage: cafe update rollback [options]
+
+switch back to the last-known-good release and restart
+
+Options:
+  -h, --help  display help for command
+
+=== cafe protocol-version
+Usage: cafe protocol-version [options]
+
+print the wire protocol version (used by the updater's compatibility check)
+
+Options:
+  -h, --help  display help for command
+
+=== cafe daemon
+Usage: cafe daemon [options] [command]
+
+manage the local daemon
+
+Options:
+  -h, --help            display help for command
+
+Commands:
+  run [options]         run the daemon in the foreground
+  start [options]       start the daemon in the background if not running
+  stop                  stop the background daemon
+  restart               stop and start the daemon (config changes marked restart
+                        required)
+  renew-cert [options]  reissue this Host's TLS leaf for every address it has (a
+                        running daemon swaps it in place)
+  drain [options]       stop accepting new Orders and wait for open ones (for a
+                        controlled update); stays drained until restart
+  rename <host> <name>  Root: change another Daemon's display name (works while
+                        it is offline)
+  install [options]     start the daemon at login and restart it if it crashes
+                        (launchd on macOS, systemd --user on Linux)
+  uninstall             stop starting the daemon at login (also stops it)
+  status                show daemon status
+  help [command]        display help for command
+
+=== cafe daemon run
+Usage: cafe daemon run [options]
+
+run the daemon in the foreground
+
+Options:
+  --root         run as the Root Daemon
+  --port <port>  listen port
+  -h, --help     display help for command
+
+=== cafe daemon start
+Usage: cafe daemon start [options]
+
+start the daemon in the background if not running
+
+Options:
+  --root      run as the Root Daemon (also persisted to config)
+  -h, --help  display help for command
+
+=== cafe daemon stop
+Usage: cafe daemon stop [options]
+
+stop the background daemon
+
+Options:
+  -h, --help  display help for command
+
+=== cafe daemon restart
+Usage: cafe daemon restart [options]
+
+stop and start the daemon (config changes marked restart required)
+
+Options:
+  -h, --help  display help for command
+
+=== cafe daemon renew-cert
+Usage: cafe daemon renew-cert [options]
+
+reissue this Host's TLS leaf for every address it has (a running daemon swaps it
+in place)
+
+Options:
+  --san <name>  also name this address or DNS name (kept in security.tls.sans);
+                repeatable (default: [])
+  -h, --help    display help for command
+
+=== cafe daemon drain
+Usage: cafe daemon drain [options]
+
+stop accepting new Orders and wait for open ones (for a controlled update);
+stays drained until restart
+
+Options:
+  --timeout <s>  how long to wait for open Orders (default: 30)
+  -h, --help     display help for command
+
+=== cafe daemon rename
+Usage: cafe daemon rename [options] <host> <name>
+
+Root: change another Daemon's display name (works while it is offline)
+
+Options:
+  -h, --help  display help for command
+
+=== cafe daemon install
+Usage: cafe daemon install [options]
+
+start the daemon at login and restart it if it crashes (launchd on macOS,
+systemd --user on Linux)
+
+Options:
+  --root      run as the Root Daemon (persisted to config)
+  --dry-run   print the service file and commands without installing
+  -h, --help  display help for command
+
+=== cafe daemon uninstall
+Usage: cafe daemon uninstall [options]
+
+stop starting the daemon at login (also stops it)
+
+Options:
+  -h, --help  display help for command
+
+=== cafe daemon status
+Usage: cafe daemon status [options]
+
+show daemon status
+
+Options:
+  -h, --help  display help for command
+
+=== cafe ask
+Usage: cafe ask [options] <body...>
+
+send an Order and wait for replies
+
+Arguments:
+  body                        the question or task
+
+Options:
+  --to <address>              explicit Address (name, name@host, name#n@host);
+                              skips routing
+  --broadcast                 ask every eligible Barista (skips routing; only
+                              when you mean it)
+  --thread <threadId>         follow-up in an existing thread (goes to whoever
+                              answered there)
+  --parent <orderId>          parent Order reference (links work you own when
+                              used with --parent-thread)
+  --parent-thread <threadId>  link to the Thread holding your original --parent
+                              Order
+  --escalate                  clarification needs the registered Barista
+                              runtime's cafe_ask tool
+  --delegate                  assign linked work: auto-fill
+                              --parent/--parent-thread from --parent-thread's
+                              current Order (needs --to and --parent-thread)
+  --channel <name>            message scope (default: this agent's home channel,
+                              else default)
+  --collect <mode>            any (first answer wins) or all (wait for every
+                              target) (default: "any")
+  --replace                   with --thread: cancel the thread's still-open
+                              question and ask this one instead
+  --async                     return the thread id immediately
+  --notice                    send a Notice (no reply expected)
+  --deadline <ms>             broadcast collection deadline
+  --timeout <s>               stop waiting after this many seconds and cancel
+                              the question (0 = no limit); if a member is
+                              waiting for your answer, stop without cancelling
+                              (default: 0)
+  --wait-timeout <s>          stop waiting after this many seconds but leave the
+                              question running
+  --no-wait-report            return when the answering Agent closes the
+                              question, without waiting for delegated work and
+                              its result report
+  --report-wait <s>           after delegated work has finished, how long to
+                              wait for the result report (default: 120)
+  --as <name>                 customer name shown to others (default: "cli")
+  --origin <kind>             human (default) or agent: who actually asked
+                              (default: "human")
+  --via <address>             with --origin agent: the Agent relaying the
+                              request
+  --attach <file>             attach a file (repeatable; uploaded before the
+                              Order) (default: [])
+  -h, --help                  display help for command
+
+=== cafe answer
+Usage: cafe answer [options] <threadId> <clarificationThreadId> <text...>
+
+answer a clarification from the original conversation
+
+Options:
+  -h, --help  display help for command
+
+=== cafe wait
+Usage: cafe wait [options] <threadId>
+
+follow an Order until it closes (exit 0 only when it reached
+done/failed/cancelled), and a delegated task until its result report
+
+Options:
+  --order <orderId>  a specific Order in the Thread (default: the latest one)
+  --no-wait-report   return when the Order closes, without waiting for delegated
+                     work and its result report
+  --report-wait <s>  after delegated work has finished, how long to wait for the
+                     result report (default: 120)
+  -h, --help         display help for command
+
+=== cafe reply
+Usage: cafe reply [options] <threadId> <text...>
+
+submit an operator override on an open Order, attributed to one of its target
+Baristas
+
+Arguments:
+  threadId
+  text               the reply text
+
+Options:
+  --agent <address>  the target Barista's address (name@host)
+  --order <orderId>  a specific Order in the Thread (default: the open one)
+  --interim          send a non-final reply; the Order stays open
+  --attach <file>    attach a file (repeatable; uploaded before the reply)
+                     (default: [])
+  -h, --help         display help for command
+
+=== cafe report
+Usage: cafe report [options] <threadId> <text...>
+
+write the result of a closed human Order back to its Thread (the counterpart of
+the front door's final reply)
+
+Arguments:
+  threadId
+  text               the result text
+
+Options:
+  --order <orderId>  a specific Order in the Thread (default: the Thread's
+                     latest Order)
+  --as <member>      label the report with a registered Barista's name; still an
+                     operator report, run only on the Order's Host
+  -h, --help         display help for command
+
+=== cafe operator
+Usage: cafe operator [options] [command]
+
+manage this Host's local operator credential
+
+Options:
+  -h, --help        display help for command
+
+Commands:
+  rotate [options]  replace the local operator key; the previous key stops
+                    working immediately
+  help [command]    display help for command
+
+=== cafe operator rotate
+Usage: cafe operator rotate [options]
+
+replace the local operator key; the previous key stops working immediately
+
+Options:
+  --reset     recover when the current key is lost; abandons the old operator
+              authority
+  -y, --yes   confirm the reset
+  -h, --help  display help for command
+
+=== cafe tail
+Usage: cafe tail [options]
+
+follow routed / delivered / acked / replied / closed events across the network
+
+Options:
+  --host <host>        only events originating on this Host
+  --type <types>       comma-separated event types, e.g.
+                       order.routed,order.replied
+  --thread <threadId>  only this Thread
+  --verbose            include heartbeats
+  -h, --help           display help for command
+
+=== cafe cancel
+Usage: cafe cancel [options] <threadId>
+
+cancel an active thread you started
+
+Options:
+  --order <orderId>  cancel this exact Order
+  --operator         cancel as the local operator (requires --order)
+  -h, --help         display help for command
+
+=== cafe agents
+Usage: cafe agents [options]
+
+list registered agents
+
+Options:
+  -h, --help  display help for command
+
+=== cafe channel
+Usage: cafe channel [options] [command]
+
+channel-scoped views (v4-11)
+
+Options:
+  -h, --help                display help for command
+
+Commands:
+  list [options]            list channels with Thread counts and teams
+  hide <name>               hide a channel from channel lists (its Threads stay;
+                            using it again brings it back)
+  unhide <name>             show a hidden channel in channel lists again
+  threads [options] <name>
+  help [command]            display help for command
+
+=== cafe channel list
+Usage: cafe channel list [options]
+
+list channels with Thread counts and teams
+
+Options:
+  --all       include channels hidden with `cafe channel hide`
+  -h, --help  display help for command
+
+=== cafe channel hide
+Usage: cafe channel hide [options] <name>
+
+hide a channel from channel lists (its Threads stay; using it again brings it
+back)
+
+Options:
+  -h, --help  display help for command
+
+=== cafe channel unhide
+Usage: cafe channel unhide [options] <name>
+
+show a hidden channel in channel lists again
+
+Options:
+  -h, --help  display help for command
+
+=== cafe channel threads
+Usage: cafe channel threads [options] <name>
+
+Options:
+  --after <ms>       only Threads with activity after this timestamp
+  --before <ms>      only Threads with activity before this timestamp
+  --cursor <cursor>  continue from the previous page's nextCursor
+  --limit <n>        Threads per page (default: 30)
+  --full             include each Thread's latest full reply (an observer's
+                     digest only previews it)
+  -h, --help         display help for command
+
+=== cafe stats
+Usage: cafe stats [options]
+
+how each barista did in the last 7 days (used as a weak routing hint)
+
+Options:
+  -h, --help  display help for command
+
+=== cafe search
+Usage: cafe search [options] <text...>
+
+find past questions and answers containing some text
+
+Options:
+  --limit <n>  max threads (default: 20)
+  -h, --help   display help for command
+
+=== cafe prune
+Usage: cafe prune [options]
+
+delete finished threads and stats older than N days (shows what would go unless
+--yes)
+
+Options:
+  --older-than <days>  age in days
+  --yes                really delete
+  -h, --help           display help for command
+
+=== cafe threads
+Usage: cafe threads [options]
+
+list recent threads
+
+Options:
+  --status <status>
+  --channel <name>   only this channel
+  --limit <n>        (default: 30)
+  --owned-by <host>  with --abandon-copies: the Host that owns the open Orders
+  --abandon-copies   set aside this Host's copies of <host>'s open Orders that
+                     wait on it (dry run unless --yes)
+  --yes              with --abandon-copies: apply
+  -h, --help         display help for command
+
+=== cafe inbox
+Usage: cafe inbox [options]
+
+threads started from the CLI and their status
+
+Options:
+  --as <name>  customer name (default: "cli")
+  -h, --help   display help for command
+
+=== cafe thread
+Usage: cafe thread [options] <threadId>
+
+show a page of a thread's event log, download an attachment, or delete a
+finished Thread
+
+Options:
+  --before <eventId>            show events older than this event
+  --limit <n>                   events per page
+  --download <attachmentId>     download this attachment
+  --children                    include linked tasks and a preview of their
+                                latest results (open a task for its full text)
+  --children-cursor <threadId>  with --children: fetch the next page of linked
+                                tasks
+  --order <orderId>             show this exact Order's replies and task result
+  --out <dir>                   download directory (default: ".")
+  --rm                          delete this finished Thread, or a copy you set
+                                aside (and its search index, sessions,
+                                artifacts)
+  --abandon-copy                set aside this Host's copy of another Host's
+                                open Order whose owner has been away (local
+                                only; never cancels it there)
+  --heartbeat                   include old persisted heartbeat events (hidden
+                                by default)
+  -h, --help                    display help for command
+
+=== cafe connect
+Usage: cafe connect [options] <host:port>
+
+join another machine's Root: saves mode, root and token
+
+Options:
+  --token <token>            the Root's token (cafe config get token on the
+                             Root)
+  --ca-fingerprint <sha256>  the Root's CA fingerprint (`cafe root show` on the
+                             Root); pins the trust anchor
+  --invite <code>            one-use invitation from `cafe host invite` on the
+                             Root
+  -h, --help                 display help for command
+
+=== cafe host
+Usage: cafe host [options] [command]
+
+this Host's display name and aliases (internal ids and Addresses stay stable)
+
+Options:
+  -h, --help                      display help for command
+
+Commands:
+  rename <name>                   change the name shown in the UI and CLI (hot;
+                                  no restart)
+  invite [options]                Root only: create a one-use invitation for
+                                  another Host (printed once; expires in 30
+                                  minutes)
+  identity                        show this Host's stable Host ID and pinned
+                                  Root Host ID
+  alias <alias>                   add a name that still identifies this Host in
+                                  addresses
+  unalias <alias>                 remove a user-added Host alias (legacy names
+                                  stay routable)
+  address [options] <host> [url]  Root only: set (or with --clear, forget) the
+                                  host:port other Hosts use to reach <host>
+  forget <host>                   Root only: remove an offline machine and its
+                                  agents from the network (conversations are
+                                  kept; it reappears if it connects again)
+  pin [options] [peer]            list the per-peer leaf-key pins another Host
+                                  is held to (host:port); with --clear, forget
+                                  one
+  help [command]                  display help for command
+
+=== cafe host rename
+Usage: cafe host rename [options] <name>
+
+change the name shown in the UI and CLI (hot; no restart)
+
+Options:
+  -h, --help  display help for command
+
+=== cafe host invite
+Usage: cafe host invite [options]
+
+Root only: create a one-use invitation for another Host (printed once; expires
+in 30 minutes)
+
+Options:
+  --name <name>     the joining Host's routing name
+  --replace <host>  re-enroll this offline Host after a key change
+  -h, --help        display help for command
+
+=== cafe host identity
+Usage: cafe host identity [options]
+
+show this Host's stable Host ID and pinned Root Host ID
+
+Options:
+  -h, --help  display help for command
+
+=== cafe host alias
+Usage: cafe host alias [options] <alias>
+
+add a name that still identifies this Host in addresses
+
+Options:
+  -h, --help  display help for command
+
+=== cafe host unalias
+Usage: cafe host unalias [options] <alias>
+
+remove a user-added Host alias (legacy names stay routable)
+
+Options:
+  -h, --help  display help for command
+
+=== cafe host address
+Usage: cafe host address [options] <host> [url]
+
+Root only: set (or with --clear, forget) the host:port other Hosts use to reach
+<host>
+
+Options:
+  --clear     forget the pinned address and go back to what the Host reports
+  -h, --help  display help for command
+
+=== cafe host forget
+Usage: cafe host forget [options] <host>
+
+Root only: remove an offline machine and its agents from the network
+(conversations are kept; it reappears if it connects again)
+
+Options:
+  -h, --help  display help for command
+
+=== cafe host pin
+Usage: cafe host pin [options] [peer]
+
+list the per-peer leaf-key pins another Host is held to (host:port); with
+--clear, forget one
+
+Options:
+  --clear     forget this peer's pin so the next connection pins its current key
+              (TOFU again)
+  -h, --help  display help for command
+
+=== cafe agent
+Usage: cafe agent [options] [command]
+
+display names and aliases for Agents (agentId and Address stay stable)
+
+Options:
+  -h, --help                 display help for command
+
+Commands:
+  rename <address> <name>    change an Agent's display name; the old name keeps
+                             resolving
+  alias <address> <alias>    add another name that resolves to this Agent
+  unalias <address> <alias>  remove a user-added Agent alias (legacy names stay
+                             routable)
+  help [command]             display help for command
+
+=== cafe agent rename
+Usage: cafe agent rename [options] <address> <name>
+
+change an Agent's display name; the old name keeps resolving
+
+Options:
+  -h, --help  display help for command
+
+=== cafe agent alias
+Usage: cafe agent alias [options] <address> <alias>
+
+add another name that resolves to this Agent
+
+Options:
+  -h, --help  display help for command
+
+=== cafe agent unalias
+Usage: cafe agent unalias [options] <address> <alias>
+
+remove a user-added Agent alias (legacy names stay routable)
+
+Options:
+  -h, --help  display help for command
+
+=== cafe root
+Usage: cafe root [options] [command]
+
+Root Daemon address
+
+Options:
+  -h, --help          display help for command
+
+Commands:
+  set <host:port>     point this daemon at a (moved) Root; updates config.yml
+                      and the live connection
+  discover [options]  look for Root Daemons on the local network (mDNS)
+  show                print the Root this Daemon uses and the TLS CA fingerprint
+                      to enrol other Hosts
+  test                do a token-authenticated handshake with the configured
+                      Root
+  help [command]      display help for command
+
+=== cafe root set
+Usage: cafe root set [options] <host:port>
+
+point this daemon at a (moved) Root; updates config.yml and the live connection
+
+Options:
+  -h, --help  display help for command
+
+=== cafe root discover
+Usage: cafe root discover [options]
+
+look for Root Daemons on the local network (mDNS)
+
+Options:
+  --timeout <ms>  how long to listen (default: 2000)
+  -h, --help      display help for command
+
+=== cafe root show
+Usage: cafe root show [options]
+
+print the Root this Daemon uses and the TLS CA fingerprint to enrol other Hosts
+
+Options:
+  -h, --help  display help for command
+
+=== cafe root test
+Usage: cafe root test [options]
+
+do a token-authenticated handshake with the configured Root
+
+Options:
+  -h, --help  display help for command
+
+=== cafe config
+Usage: cafe config [options] [command]
+
+~/.cafe/config.yml
+
+Options:
+  -h, --help           display help for command
+
+Commands:
+  get [options] [key]  print one value (no key: the whole file, token redacted);
+                       an unset value prints (not set)
+  set <key> <value>    set a value (e.g. router.model
+                       anthropic/claude-haiku-4-5) and reload the running daemon
+  diff                 compare config.yml with the running daemon; mark each
+                       change hot or restart-required
+  apply                apply hot changes (router/root) to the running daemon and
+                       list what still needs a restart
+  help [command]       display help for command
+
+=== cafe config get
+Usage: cafe config get [options] [key]
+
+print one value (no key: the whole file, token redacted); an unset value prints
+(not set)
+
+Options:
+  --reveal    with no key: print the whole file, including the token
+  -h, --help  display help for command
+
+=== cafe config set
+Usage: cafe config set [options] <key> <value>
+
+set a value (e.g. router.model anthropic/claude-haiku-4-5) and reload the
+running daemon
+
+Options:
+  -h, --help  display help for command
+
+=== cafe config diff
+Usage: cafe config diff [options]
+
+compare config.yml with the running daemon; mark each change hot or
+restart-required
+
+Options:
+  -h, --help  display help for command
+
+=== cafe config apply
+Usage: cafe config apply [options]
+
+apply hot changes (router/root) to the running daemon and list what still needs
+a restart
+
+Options:
+  -h, --help  display help for command
+
+=== cafe router
+Usage: cafe router [options] [command]
+
+LLM routing: pick a model and see what is actually running
+
+Options:
+  -h, --help       display help for command
+
+Commands:
+  models [search]  list the provider/model ids pi knows (optionally filtered)
+  set <model>      validate and apply a model; a failure leaves the old router
+                   in place
+  status           show the configured router and the one actually running
+  apply            apply the configured router to the running daemon
+  help [command]   display help for command
+
+=== cafe router models
+Usage: cafe router models [options] [search]
+
+list the provider/model ids pi knows (optionally filtered)
+
+Options:
+  -h, --help  display help for command
+
+=== cafe router set
+Usage: cafe router set [options] <model>
+
+validate and apply a model; a failure leaves the old router in place
+
+Options:
+  -h, --help  display help for command
+
+=== cafe router status
+Usage: cafe router status [options]
+
+show the configured router and the one actually running
+
+Options:
+  -h, --help  display help for command
+
+=== cafe router apply
+Usage: cafe router apply [options]
+
+apply the configured router to the running daemon
+
+Options:
+  -h, --help  display help for command
+
+=== cafe barista
+Usage: cafe barista [options] [command]
+
+headless Baristas supervised by the daemon (pi, omp, codex, claude)
+
+Options:
+  -h, --help       display help for command
+
+Commands:
+  start [options]  start a Barista for a directory and let the daemon supervise
+                   it
+  stop [options]   stop the Baristas supervised for one directory
+  list|ls          list supervised headless workers (not all agents; see `cafe
+                   agents`)
+  run [options]    run a Codex / Claude Code Barista in the foreground (what
+                   `barista start --agent codex|claude` supervises)
+  help [command]   display help for command
+
+=== cafe barista start
+Usage: cafe barista start [options]
+
+start a Barista for a directory and let the daemon supervise it
+
+Options:
+  --dir <dir>       directory to run in (its .cafe defines identity) (default:
+                    "<CWD>")
+  --member <name>   start this roster member (reads the team .cafe)
+  --team-dir <dir>  directory holding the roster .cafe (with --member)
+  --agent <name>    pi (default), omp (oh-my-pi), codex (codex app-server) or
+                    claude (claude -p)
+  --write           allow editing files in --dir (default: read-only)
+  --model <model>   codex / claude only: model to use
+  --tui             codex only: attach to the Codex TUI session already running
+                    in --dir (this command does not open a UI)
+  --thread <id>     with --tui: the Codex thread to use (required when --dir has
+                    more than one idle session)
+  -h, --help        display help for command
+
+=== cafe barista stop
+Usage: cafe barista stop [options]
+
+stop the Baristas supervised for one directory
+
+Options:
+  --dir <dir>  directory whose Baristas should stop (default:
+               "<CWD>")
+  -h, --help   display help for command
+
+=== cafe barista list
+Usage: cafe barista list|ls [options]
+
+list supervised headless workers (not all agents; see `cafe agents`)
+
+Options:
+  -h, --help  display help for command
+
+=== cafe barista run
+Usage: cafe barista run [options]
+
+run a Codex / Claude Code Barista in the foreground (what `barista start --agent
+codex|claude` supervises)
+
+Options:
+  --agent <name>    codex or claude
+  --dir <dir>       directory whose .cafe gives the identity (and where the
+                    agent works) (default:
+                    "<CWD>")
+  --write           allow editing files in --dir (default: read-only)
+  --model <model>   model to use
+  --tui             codex only: attach to the Codex TUI session already running
+                    in --dir (this command does not open a UI)
+  --thread <id>     with --tui: the Codex thread to use (required when --dir has
+                    more than one idle session)
+  --member <name>   register as this roster member
+  --team-dir <dir>  directory holding the roster .cafe (with --member)
+  -h, --help        display help for command
+
+=== cafe team
+Usage: cafe team [options] [command]
+
+agent teams declared in .cafe (v4-11)
+
+Options:
+  -h, --help                                        display help for command
+
+Commands:
+  trust-path <rosterDir> <member> <path>            allow this team's member to use its declared external directory on this Host
+  revoke-path <grantId>                             revoke a local team directory grant and stop its managed member
+  release-tui [options] <reservationId>             release a stale directory reservation after closing its terminal
+  paths [options] [rosterDir]                       list this Host's external team directory grants
+  start [options] [members...]
+  status [options] [team]                           show team status by published name or local roster
+  stop [options] [members...]
+  sync [options]                                    apply the .cafe roster and start, restart or stop its headless members
+  relocate [options] <oldRosterDir> <newRosterDir>  move this Host's saved roster owner to another local roster directory
+  context [options] [member]                        print the playbook a team member receives at registration
+  remove [options] <team>                           remove a roster from the network (stop its workers first)
+  prune [options]                                   clear removed-team tombstones that nothing still uses (#264)
+  help [command]                                    display help for command
+
+=== cafe team trust-path
+Usage: cafe team trust-path [options] <rosterDir> <member> <path>
+
+allow this team's member to use its declared external directory on this Host
+
+Options:
+  -h, --help  display help for command
+
+=== cafe team revoke-path
+Usage: cafe team revoke-path [options] <grantId>
+
+revoke a local team directory grant and stop its managed member
+
+Options:
+  -h, --help  display help for command
+
+=== cafe team release-tui
+Usage: cafe team release-tui [options] <reservationId>
+
+release a stale directory reservation after closing its terminal
+
+Options:
+  --closed    confirm the old terminal is closed
+  -h, --help  display help for command
+
+=== cafe team paths
+Usage: cafe team paths [options] [rosterDir]
+
+list this Host's external team directory grants
+
+Options:
+  --stale     list stale terminal directory reservations
+  -h, --help  display help for command
+
+=== cafe team start
+Usage: cafe team start [options] [members...]
+
+Arguments:
+  members           only these roster members
+
+Options:
+  --dir <dir>       directory holding the roster .cafe
+  --team-dir <dir>  same as --dir (explicit roster)
+  --dry-run         print the plan
+  --force           start a headless member even if an unowned same-name agent
+                    is online
+  -h, --help        display help for command
+
+=== cafe team status
+Usage: cafe team status [options] [team]
+
+show team status by published name or local roster
+
+Options:
+  --all                list all published teams
+  --host <host>        select a published team on this Host
+  --channel <channel>  select a published team in this channel
+  --dir <dir>          directory holding the roster .cafe
+  --team-dir <dir>     same as --dir (explicit roster)
+  -h, --help           display help for command
+
+=== cafe team stop
+Usage: cafe team stop [options] [members...]
+
+Options:
+  --dir <dir>       directory holding the roster .cafe (default: found from the
+                    current directory)
+  --team-dir <dir>  same as --dir (explicit roster)
+  -h, --help        display help for command
+
+=== cafe team sync
+Usage: cafe team sync [options]
+
+apply the .cafe roster and start, restart or stop its headless members
+
+Options:
+  --dry-run         show which members would start, restart or stop without
+                    applying the roster
+  --dir <dir>       directory holding the roster .cafe
+  --team-dir <dir>  same as --dir (explicit roster)
+  -h, --help        display help for command
+
+=== cafe team relocate
+Usage: cafe team relocate [options] <oldRosterDir> <newRosterDir>
+
+move this Host's saved roster owner to another local roster directory
+
+Options:
+  --yes       confirm the canonical source and destination
+  -h, --help  display help for command
+
+=== cafe team context
+Usage: cafe team context [options] [member]
+
+print the playbook a team member receives at registration
+
+Arguments:
+  member            roster member (default: CAFE_TEAM_MEMBER)
+
+Options:
+  --dir <dir>       directory holding the roster .cafe (default: found from the
+                    current directory)
+  --team-dir <dir>  same as --dir (explicit roster)
+  -h, --help        display help for command
+
+=== cafe team remove
+Usage: cafe team remove [options] <team>
+
+remove a roster from the network (stop its workers first)
+
+Arguments:
+  team           team name
+
+Options:
+  --host <host>  Host whose roster to remove (default: this Host)
+  -h, --help     display help for command
+
+=== cafe team prune
+Usage: cafe team prune [options]
+
+clear removed-team tombstones that nothing still uses (#264)
+
+Options:
+  --dry-run   list what would be cleared without changing anything
+  -h, --help  display help for command
+
+=== cafe mcp
+Usage: cafe mcp [options] [command]
+
+run cafe as an MCP server on stdio (tools: cafe_agents, cafe_ask, cafe_wait,
+cafe_cancel)
+
+Options:
+  --as <name>        customer name shown to others (default: the MCP client's
+                     name)
+  --operator         enable local cafe_reply operator overrides
+  -h, --help         display help for command
+
+Commands:
+  install [options]  register `cafe mcp` with Claude Code and/or Codex (user
+                     scope)
+
+=== cafe mcp install
+Usage: cafe mcp install [options]
+
+register `cafe mcp` with Claude Code and/or Codex (user scope)
+
+Options:
+  --client <name>  claude, codex or all (default: "all")
+  --dry-run        print the commands without running them
+  -h, --help       display help for command
+
+=== cafe claude
+Usage: cafe claude [options] [command]
+
+the cafe Claude Code plugin: running Claude Code sessions answer questions for
+their directory's .cafe
+
+Options:
+  -h, --help         display help for command
+
+Commands:
+  install [options]  install the cafe plugin into Claude Code (user scope, from
+                     a local marketplace in CAFE_HOME)
+  uninstall          remove the cafe plugin from Claude Code
+  help [command]     display help for command
+
+=== cafe claude install
+Usage: cafe claude install [options]
+
+install the cafe plugin into Claude Code (user scope, from a local marketplace
+in CAFE_HOME)
+
+Options:
+  --dry-run   print what would be written and run
+  -h, --help  display help for command
+
+=== cafe claude uninstall
+Usage: cafe claude uninstall [options]
+
+remove the cafe plugin from Claude Code
+
+Options:
+  -h, --help  display help for command
+
+=== cafe serve
+Usage: cafe serve [options]
+
+be a Barista by running a command per question (prompt on stdin, answer on
+stdout)
+
+Options:
+  --exec <cmd>     shell command; use {prompt_file} to get the prompt as a file
+                   instead of stdin
+  --preset <name>  ready-made command: claude, codex (read-only unless --write)
+  --dir <dir>      directory whose .cafe gives the identity (and where the
+                   command runs) (default:
+                   "<CWD>")
+  --write          with --preset: let the agent edit files in --dir (default:
+                   read-only)
+  --timeout <ms>   kill the command after this long (default: no limit)
+  -h, --help       display help for command
+
+=== cafe pi-extension-path
+Usage: cafe pi-extension-path [options]
+
+print the path of the cafe pi extension (for `pi -e` / `omp -e` or the
+extensions list)
+
+Options:
+  -h, --help  display help for command
+
+=== cafe extension
+Usage: cafe extension [options] [command]
+
+install the cafe extension so new pi / omp sessions load it automatically
+
+Options:
+  -h, --help           display help for command
+
+Commands:
+  install [options]    add the extension to pi's settings and link it with omp
+  status               show whether pi / omp load the cafe extension
+  uninstall [options]  remove the extension from pi's settings and unlink it
+                       from omp
+  help [command]       display help for command
+
+=== cafe extension install
+Usage: cafe extension install [options]
+
+add the extension to pi's settings and link it with omp
+
+Options:
+  --agent <name>  pi, omp or all (default: "all")
+  --dry-run       print what would change without writing
+  --force         reinstall / relink
+  -h, --help      display help for command
+
+=== cafe extension status
+Usage: cafe extension status [options]
+
+show whether pi / omp load the cafe extension
+
+Options:
+  -h, --help  display help for command
+
+=== cafe extension uninstall
+Usage: cafe extension uninstall [options]
+
+remove the extension from pi's settings and unlink it from omp
+
+Options:
+  --agent <name>  pi, omp or all (default: "all")
+  -h, --help      display help for command
+
+=== cafe commands
+Usage: cafe commands [options] [command]
+
+slash-command entry points for pi / omp / Claude Code / Codex
+
+Options:
+  -h, --help           display help for command
+
+Commands:
+  status               show each host's /cafe or $cafe entry point and whether
+                       it is installed
+  install [options]    install the /cafe command for Claude Code
+                       (agents/ask/status/thread, same as pi/omp; replaces the
+                       old /cafe-ask)
+  uninstall [options]  remove the /cafe command file (never a person's own
+                       command)
+  help [command]       display help for command
+
+=== cafe commands status
+Usage: cafe commands status [options]
+
+show each host's /cafe or $cafe entry point and whether it is installed
+
+Options:
+  -h, --help  display help for command
+
+=== cafe commands install
+Usage: cafe commands install [options]
+
+install the /cafe command for Claude Code (agents/ask/status/thread, same as
+pi/omp; replaces the old /cafe-ask)
+
+Options:
+  --agent <agent>  pi | omp | claude | codex
+  --dry-run        print what would change
+  --force          replace a command file cafe does not own
+  -h, --help       display help for command
+
+=== cafe commands uninstall
+Usage: cafe commands uninstall [options]
+
+remove the /cafe command file (never a person's own command)
+
+Options:
+  --agent <agent>  pi | omp | claude | codex
+  -h, --help       display help for command
+
+=== cafe artifacts
+Usage: cafe artifacts [options] [command]
+
+report and collect attachment blobs no Thread points at (#186)
+
+Options:
+  -h, --help      display help for command
+
+Commands:
+  report          list orphan attachment files (read-only)
+  gc [options]    delete orphan attachment files an explicit person asked to
+                  reclaim
+  help [command]  display help for command
+
+=== cafe artifacts report
+Usage: cafe artifacts report [options]
+
+list orphan attachment files (read-only)
+
+Options:
+  -h, --help  display help for command
+
+=== cafe artifacts gc
+Usage: cafe artifacts gc [options]
+
+delete orphan attachment files an explicit person asked to reclaim
+
+Options:
+  --yes       actually delete (without it, only reports)
+  -h, --help  display help for command
+
+=== cafe doctor
+Usage: cafe doctor [options]
+
+check daemon, identity, extension, skill and root; print the next command
+
+Options:
+  -h, --help  display help for command
+
+=== cafe skill
+Usage: cafe skill [options] [command]
+
+manage the cafe skill for Claude Code / Codex / pi
+
+Options:
+  -h, --help         display help for command
+
+Commands:
+  install [options]  symlink it into ~/.claude/skills/cafe and
+                     ~/.agents/skills/cafe
+  help [command]     display help for command
+
+=== cafe skill install
+Usage: cafe skill install [options]
+
+symlink it into ~/.claude/skills/cafe and ~/.agents/skills/cafe
+
+Options:
+  --dry-run   print what would change
+  --force     replace an existing link or directory cafe did not create
+  -h, --help  display help for command
+
+=== cafe connector
+Usage: cafe connector [options] [command]
+
+out-of-process Customer connectors (v4-3; Discord first)
+
+Options:
+  -h, --help                             display help for command
+
+Commands:
+  install [options] <path>               copy a connector into CAFE_HOME/connectors/<name>, validate its manifest and create config
+  list|ls                                installed connectors and whether their process is running
+  status <name>                          running / stopped / crashed, pid, last heartbeat, last error and restart count
+  start <name>                           start the connector detached; logs go to CAFE_HOME/logs/connector-<name>.log
+  stop <name>                            SIGTERM the connector and wait for it to exit
+  restart <name>                         stop and start the connector
+  logs [options] <name>                  print the connector log, or follow it
+  config [options] <name> [key] [value]  show or set a connector config value (secrets are redacted unless --reveal)
+  remove [options] <name>                remove a cafe-installed connector (refuses unknown directories unless --force)
+  help [command]                         display help for command
+
+=== cafe connector install
+Usage: cafe connector install [options] <path>
+
+copy a connector into CAFE_HOME/connectors/<name>, validate its manifest and
+create config
+
+Arguments:
+  path        connector directory (cafe-connector.json, or
+              package.json#cafe.connector)
+
+Options:
+  --force     reinstall over an existing copy
+  -h, --help  display help for command
+
+=== cafe connector list
+Usage: cafe connector list|ls [options]
+
+installed connectors and whether their process is running
+
+Options:
+  -h, --help  display help for command
+
+=== cafe connector status
+Usage: cafe connector status [options] <name>
+
+running / stopped / crashed, pid, last heartbeat, last error and restart count
+
+Options:
+  -h, --help  display help for command
+
+=== cafe connector start
+Usage: cafe connector start [options] <name>
+
+start the connector detached; logs go to CAFE_HOME/logs/connector-<name>.log
+
+Options:
+  -h, --help  display help for command
+
+=== cafe connector stop
+Usage: cafe connector stop [options] <name>
+
+SIGTERM the connector and wait for it to exit
+
+Options:
+  -h, --help  display help for command
+
+=== cafe connector restart
+Usage: cafe connector restart [options] <name>
+
+stop and start the connector
+
+Options:
+  -h, --help  display help for command
+
+=== cafe connector logs
+Usage: cafe connector logs [options] <name>
+
+print the connector log, or follow it
+
+Options:
+  --follow    keep printing appended log lines
+  -h, --help  display help for command
+
+=== cafe connector config
+Usage: cafe connector config [options] <name> [key] [value]
+
+show or set a connector config value (secrets are redacted unless --reveal)
+
+Options:
+  --reveal    show secret values
+  -h, --help  display help for command
+
+=== cafe connector remove
+Usage: cafe connector remove [options] <name>
+
+remove a cafe-installed connector (refuses unknown directories unless --force)
+
+Options:
+  --force     remove even a directory cafe did not install
+  -h, --help  display help for command
