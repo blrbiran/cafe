@@ -10,7 +10,8 @@
     "./cafe-file": "./src/cafeFile.ts",
     "./client": "./src/client.ts",
     "./urls": "./src/urls.ts",
-    "./version": "./src/version.ts"
+    "./version": "./src/version.ts",
+    "./local-daemon": "./src/local-daemon.ts"
   },
   "dependencies": {
     "yaml": "^2.9.1",

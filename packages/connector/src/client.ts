@@ -1,3 +1,4 @@
+import { localDaemonAddr } from "@cafe/protocol/local-daemon";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { callerCredentialTransport } from "@cafe/protocol/urls";
 import { CafeSseDecoder, sseEnvelopes } from "@cafe/protocol/sse";
@@ -56,7 +57,7 @@ export class CafeHttpClient {
   private connectorKey?: string;
 
   constructor(opts: CafeHttpClientOptions = {}) {
-    const daemon = opts.daemon ?? process.env.CAFE_DAEMON ?? "127.0.0.1:4777";
+    const daemon = opts.daemon ?? localDaemonAddr();
     this.base = /^https?:\/\//.test(daemon) ? daemon.replace(/\/+$/, "") : `http://${daemon}`;
     this.token = opts.token ?? process.env.CAFE_TOKEN;
     this.connectorKey = opts.connectorKey ?? process.env.CAFE_CONNECTOR_KEY;

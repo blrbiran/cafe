@@ -1,3 +1,4 @@
+import { localDaemonAddr } from "@cafe/protocol/local-daemon";
 import { spawn } from "node:child_process";
 import { mkdirSync, renameSync, writeFileSync, existsSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
@@ -5,7 +6,7 @@ import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { compactHistoryText, declineStartedNote, DEFAULT_PORT, DIALOG_STEER_TEXT, describeRosterChange, digestThreadLine, headlessDialogCancellationText, orderReplyView, waitingText, type AgentRecord, type Attachment, type ChannelDigest, type Order, type ThreadEnvelope, type WaitingFor } from "@cafe/protocol";
+import { compactHistoryText, declineStartedNote, DIALOG_STEER_TEXT, describeRosterChange, digestThreadLine, headlessDialogCancellationText, orderReplyView, waitingText, type AgentRecord, type Attachment, type ChannelDigest, type Order, type ThreadEnvelope, type WaitingFor } from "@cafe/protocol";
 import { loadAgentIdentity, loadTeamMember, managedAgentResumeStore, readCafeFile } from "@cafe/protocol/cafe-file";
 import { discoverRoster } from "./roster.ts";
 import { objectParams, paramKeys, strictTool, strictToolProblem } from "./params.ts";
@@ -43,7 +44,7 @@ export function noteLine(text: string): string {
 }
 
 export function daemonAddr(): string {
-  return process.env.CAFE_DAEMON ?? `127.0.0.1:${DEFAULT_PORT}`;
+  return localDaemonAddr();
 }
 
 async function healthy(addr: string): Promise<boolean> {
