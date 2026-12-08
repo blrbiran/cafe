@@ -664,6 +664,7 @@ export class Store {
     if (!originCols.has("applied")) this.db.exec("ALTER TABLE origin_seq_max ADD COLUMN applied INTEGER NOT NULL DEFAULT 0");
     this.rebuildEventTotalsIfNeeded();
     this.buildOriginAppliedIfNeeded();
+    this.pruneOrphanParticipantsOnce();
     // Round 93 (write-amplification §2.5): a home first opened by this version starts its search
     // watermark at the current end; everything after it is indexed by catch-up.
     this.searchWatermark();
@@ -904,6 +905,19 @@ export class Store {
         this.db.exec("PRAGMA legacy_alter_table = OFF");
       }
     }
+  }
+
+  /**
+   * Round 97 (#319 v13 review #16): `deleteThreads` did not delete `thread_participants`, so every
+   * pruned or deleted Thread left its agent rows behind. Once per home, drop the rows whose Thread is
+   * gone (a range read of the table and a key lookup per Thread); `deleteThreads` deletes them now.
+   */
+  private pruneOrphanParticipantsOnce(): void {
+    if (this.getKv<boolean>("participantsPruned") === true) return;
+    this.transaction(() => {
+      this.db.exec("DELETE FROM thread_participants WHERE NOT EXISTS (SELECT 1 FROM threads t WHERE t.thread_id = thread_participants.thread_id)");
+      this.db.prepare("INSERT INTO kv(key,value) VALUES('participantsPruned','true') ON CONFLICT(key) DO UPDATE SET value='true'").run();
+    });
   }
 
   /**
@@ -1827,6 +1841,9 @@ export class Store {
     // a recreated Thread look ahead); wipe both here so a recreated Thread starts clean.
     const delEventTotals = this.db.prepare("DELETE FROM events_totals WHERE thread_id = ?");
     const delOriginSeqMax = this.db.prepare("DELETE FROM origin_seq_max WHERE thread_id = ?");
+    // Round 97 (#319 v13 review #16): participants were never deleted, so a pruned Thread kept its
+    // agent rows (and the agent index) forever.
+    const delParticipants = this.db.prepare("DELETE FROM thread_participants WHERE thread_id = ?");
     // One transaction for the row deletes (#34). Round 90 (#319 v7 B4): the files are removed only
     // AFTER the COMMIT. Deleting them inside the transaction meant a failed COMMIT (a constraint or
     // a crash) left rows pointing at a file that was already gone; a retried Thread then looked
@@ -1845,6 +1862,7 @@ export class Store {
         // prune run 1,000 full-channel scans.
         this.threads.bumpChannelStats(m, { channel, status: m.status }, -1, true);
         del.run(m.threadId);
+        delParticipants.run(m.threadId);
         delOwnerDeliveryData.run(m.threadId);
         delIndex.run(m.threadId);
         delIndexed.run(m.threadId);

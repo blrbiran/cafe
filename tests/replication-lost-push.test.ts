@@ -177,3 +177,4 @@ describe("origin applied positions on an old home (#319 v13 D1 migration)", () =
     expect(d.daemon.store.replication.appliedOf("t").get("dense")).toBe(3);
   });
 });
+

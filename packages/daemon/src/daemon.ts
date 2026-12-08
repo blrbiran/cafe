@@ -3625,7 +3625,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       stageOwner();
       if (variants) this.store.ownerDelivery.put("variants", order.orderId, order.threadId, variants);
       for (const { assignment, order: payload } of prepared) {
-        this.store.ownerDelivery.put("assignment", assignment.assignmentId, order.threadId, payload);
+        if (payload !== order) this.store.ownerDelivery.put("assignment", assignment.assignmentId, order.threadId, payload);
       }
       if (peer) this.subscribe(order.threadId, peer);
       const references = prepared.map(({ assignment }) => assignment);
@@ -4346,8 +4346,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!rec) return this.orderInput(t, { kind: "command", command: "fail-target", agentId, reason: "unknown agent", emit: true });
     const delivery = t.assignments.get(agentId);
     if (delivery) {
-      const order = this.store.ownerDelivery.get<Order>("assignment", delivery.assignment.assignmentId, t.order.threadId);
-      if (!order || assignmentHash(order, agentId, delivery.assignment.targetHostId) !== delivery.assignment.bodyHash) {
+      // Round 97 (#319 v13 §3.7): a payload equal to the Order is not stored; rebuild it and let the
+      // body hash decide (a mismatch fails the target, it never misdelivers).
+      const order = this.store.ownerDelivery.get<Order>("assignment", delivery.assignment.assignmentId, t.order.threadId) ?? t.order;
+      if (assignmentHash(order, agentId, delivery.assignment.targetHostId) !== delivery.assignment.bodyHash) {
         return this.orderInput(t, { kind: "command", command: "fail-target", agentId, reason: "canonical assignment payload is unavailable", emit: true });
       }
       if (t.order.kind === "order") this.orderInput(t, { kind: "command", command: "dispatch-verified", agentId });
@@ -4406,7 +4408,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const witness: AssignmentAppendWitness = { state: "unwritten" };
     const proof = this.assignmentProof(assignment, t.creation, env);
     try {
-      this.store.ownerDelivery.put("assignment", assignment.assignmentId, order.threadId, order);
+      // Round 97 (#319 v13 §3.7): only a per-target variant (a split body, a filtered history) is a
+      // private record; the plain Order is rebuilt from its creation event.
+      if (order !== t.order) this.store.ownerDelivery.put("assignment", assignment.assignmentId, order.threadId, order);
       const written = this.writeRecordedEvent(env, {}, witness);
       if (written.kind !== "appended") return;
       t.assignments.set(agentId, proof);
