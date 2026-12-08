@@ -452,6 +452,36 @@ it.each(["early EOF", "close without creation"])("does not confirm Discord deliv
   }
 });
 
+// Round 97 (v13 D4): the Connector posts what every other reader counts as the answer
+// (`orderReplyView`): an owner-accepted final and an operator override, never a reply still awaiting
+// the owner or one an override superseded.
+it("posts the accepted and overridden answers, not the held or superseded ones", async () => {
+  const events = [
+    { type: "order.created", order: {} },
+    { type: "order.replied", agentId: "w", final: true, awaitingOwner: true, text: "held for the owner" },
+    { type: "order.final-accepted", agentId: "w", assignmentId: "a", replyEventId: "r", text: "accepted answer" },
+    { type: "order.replied", agentId: "v", final: true, auditOnly: true, text: "superseded" },
+    { type: "order.overridden", targetAgentId: "v", final: true, text: "operator answer" },
+    { type: "order.closed", status: "done" },
+  ];
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end(events.map((event, i) => `data: ${JSON.stringify({ eventId: `e${i}`, threadId: "thread", orderId: "order", host: "h", at: i, event })}\n\n`).join(""));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const port = (server.address() as { port: number }).port;
+  const ctx = createConnectorContext({ env: { CAFE_DAEMON: `127.0.0.1:${port}`, CAFE_CONNECTOR_STATE: tempDir("cafe-discord-views-") } });
+  const item = ctx.outbox.add({ eventId: "known", channel: "c1", user: "u1", text: "ask", status: "sent", threadId: "thread", orderId: "order" });
+  const platform = fakePlatform();
+  try {
+    await followAndSend(ctx, platform.platform, item);
+    expect(platform.sent.map((m) => m.text)).toEqual(["accepted answer", "operator answer"]);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
 it("retries a message whose attachment preparation stopped it before the Order POST", async () => {
   const d = await daemonWithBarista();
   const stateDir = tempDir("cafe-discord-prep-");

@@ -9,6 +9,7 @@ import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { ConnectorContext, ConnectorMain, ConnectorOptions } from "@cafe/connector/sdk";
 import { defineConnector } from "@cafe/connector/sdk";
+import { orderReplyView } from "@cafe/protocol";
 import type { OutboxItem } from "./state.ts";
 
 export const DISCORD_MAX_CHARS = 2000;
@@ -220,7 +221,10 @@ export async function followAndSend(ctx: ConnectorContext, platform: DiscordPlat
   for await (const e of ctx.cafe.streamThread(item.threadId, { orderId: item.orderId, signal })) {
     if (e.threadId !== item.threadId || e.orderId !== item.orderId) continue;
     if (e.event.type === "order.created" || e.event.type === "order.replaced") opened = true;
-    if (e.event.type === "order.replied" && e.event.final) finals.push(e.event.text);
+    // Round 97 (v13 D4): the same answer view as every other reader — an owner-accepted final and an
+    // operator override count; a reply awaiting the owner or superseded by an override does not.
+    const reply = orderReplyView(e.event);
+    if (reply?.final) finals.push(reply.text);
     if (e.event.type === "order.closed") {
       closed = true;
       break;
