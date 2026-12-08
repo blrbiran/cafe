@@ -1,10 +1,9 @@
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { X509Certificate, createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { startDaemon, waitFor, useCleanup } from "./helpers.ts";
-import { enrollTestChild } from "./tls-helpers.ts";
+import { enrollTestChild, spkiOf } from "./tls-helpers.ts";
 
 /**
  * Renewal keeps the leaf's key on the child path (v4-6 §5 B): a child asking the Root for a leaf.
@@ -16,10 +15,6 @@ import { enrollTestChild } from "./tls-helpers.ts";
 
 const cleanup = useCleanup();
 
-const spkiOf = (pem: string): string =>
-  createHash("sha256")
-    .update(new X509Certificate(pem).publicKey.export({ type: "spki", format: "der" }))
-    .digest("hex");
 
 describe("renewal keeps the leaf key", () => {
   it("a child asking the Root for a fresh leaf keeps its existing key", async () => {

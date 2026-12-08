@@ -1,3 +1,4 @@
+import { X509Certificate, createHash } from "node:crypto";
 import { Agent, request } from "node:https";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -126,4 +127,8 @@ export async function startEnrolledChild(
     home,
     config: { ...(opts.config ?? {}), root: root.addr, security },
   });
+}
+/** SHA-256 of a certificate's public key (SPKI DER): the identity a renewal must keep. */
+export function spkiOf(pem: string): string {
+  return createHash("sha256").update(new X509Certificate(pem).publicKey.export({ type: "spki", format: "der" })).digest("hex");
 }
