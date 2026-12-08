@@ -1,17 +1,14 @@
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { mkdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { Order, ThreadMeta } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
-import { startDaemon, useCleanup } from "./helpers.ts";
+import { startDaemon, useCleanup, tempDir } from "./helpers.ts";
 
 const cleanup = useCleanup();
 
 describe("historical final reply backfill (#240)", () => {
   it("repairs only missing timestamps from each terminal Order journal and reports per-start counts", async () => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-final-reply-backfill-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-final-reply-backfill-");
     const store = new Store(home);
     const host = "backfill";
     const parent = (threadId: string, orderId: string, createdAt: number): ThreadMeta => ({

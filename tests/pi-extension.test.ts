@@ -7,7 +7,7 @@ import { DIALOG_STEER_TEXT, Methods, TeamSpec } from "@cafe/protocol";
 import { Peer, RpcError } from "@cafe/protocol/peer";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import cafe, { describeThreadEvent, formatHistory, isOrderMessage, lastAssistantText, orderPrompt } from "@cafe/pi-extension";
-import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor, tempDir } from "./helpers.ts";
 
 type Handler = (event: any, ctx: any) => unknown;
 
@@ -1055,8 +1055,7 @@ describe("v4-29 a cancelled Order stays cancelled", () => {
 
 describe("pi extension startup failure", () => {
   it("reports a broken .cafe and does not claim the network is reachable", async () => {
-    const bad = mkdtempSync(join(tmpdir(), "cafe-ext-bad-"));
-    cleanup.push(() => rmSync(bad, { recursive: true, force: true }));
+    const bad = tempDir(cleanup, "cafe-ext-bad-");
     writeFileSync(join(bad, ".cafe"), "name: [unclosed\n");
     process.env.CAFE_DAEMON = "127.0.0.1:9"; // never consulted: identity loading fails first
     const pi = fakePi();

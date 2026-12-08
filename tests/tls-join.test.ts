@@ -1,9 +1,8 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:net";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { startDaemon, waitFor, useCleanup } from "./helpers.ts";
+import { startDaemon, waitFor, useCleanup, tempDir } from "./helpers.ts";
 import { enrollTestChild } from "./tls-helpers.ts";
 
 /**
@@ -19,8 +18,7 @@ const TLS = { security: { mode: "tls", tls: { port: 0 } } };
 const FAST_ENROL = { enrolRetryBaseMs: 100, enrolRetryMaxMs: 400 };
 
 function home(tag: string): string {
-  const d = mkdtempSync(join(tmpdir(), `cafe-join-${tag}-`));
-  cleanup.push(() => rmSync(d, { recursive: true, force: true }));
+  const d = tempDir(cleanup, `cafe-join-${tag}-`);
   return d;
 }
 

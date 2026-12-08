@@ -1,15 +1,13 @@
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { expect, it } from "vitest";
-import { startDaemon, useCleanup } from "./helpers.ts";
+import { startDaemon, useCleanup, tempDir } from "./helpers.ts";
 
 const cleanup = useCleanup();
 
 it("grants only the declared external directory and lists the canonical grant", async () => {
-  const fixture = mkdtempSync(join(tmpdir(), "cafe-team-path-cli-"));
-  cleanup.push(() => rmSync(fixture, { recursive: true, force: true }));
+  const fixture = tempDir(cleanup, "cafe-team-path-cli-");
   const roster = join(fixture, "roster");
   const workspace = join(fixture, "workspace");
   const other = join(fixture, "other");

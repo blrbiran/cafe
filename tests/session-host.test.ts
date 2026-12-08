@@ -1,10 +1,9 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { request } from "node:http";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { runSessionHost, type HostMessage } from "../packages/cli/src/bridge/session-host.ts";
-import { customer, declineOf, replyOf, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
+import { customer, declineOf, replyOf, startDaemon, untilClosed, waitFor, useCleanup, tempDir } from "./helpers.ts";
 
 // `cafe session-host` is what the Claude Code mod talks to. Here the test plays the mod: it reads the host's
 // messages and answers over the control socket, as claude-plugin/hooks/register.ts does.
@@ -24,8 +23,7 @@ function post(socket: string, path: string, body: unknown): Promise<any> {
 async function setup(opts: { cafe?: string; injectTimeoutMs?: number } = {}) {
   const root = await startDaemon("root", { mode: "root" });
   cleanup.push(root.stop);
-  const dir = mkdtempSync(join(tmpdir(), "cafe-session-"));
-  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const dir = tempDir(cleanup, "cafe-session-");
   if (opts.cafe !== "") writeFileSync(join(dir, ".cafe"), opts.cafe ?? "name: falcon\ndescription: knows the falcon project\n");
   const msgs: HostMessage[] = [];
   const host = await runSessionHost({ agent: "claude", dir, daemon: root.addr, pid: 4242, injectTimeoutMs: opts.injectTimeoutMs, send: (m) => msgs.push(m), log: () => {} });

@@ -1,11 +1,9 @@
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { Methods, type OrderAssignment, type ThreadEnvelope } from "@cafe/protocol";
 import { Peer, RpcError } from "@cafe/protocol/peer";
 import { Store } from "../packages/daemon/src/store.ts";
-import { barista, customer, identity, startDaemon, useCleanup } from "./helpers.ts";
+import { barista, customer, identity, startDaemon, useCleanup, tempDir } from "./helpers.ts";
 
 const cleanup = useCleanup();
 
@@ -337,8 +335,7 @@ describe("canonical Order assignments", () => {
   });
 
   it("rejects reuse of an assignment ID for a different target payload", () => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-assignment-conflict-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-assignment-conflict-");
     const store = new Store(home);
     const file = store.threadFile("thread-1", 100);
     const assignment: OrderAssignment = {

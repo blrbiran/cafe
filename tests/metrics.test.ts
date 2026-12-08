@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store } from "../packages/daemon/src/store.ts";
-import { barista, customer, identity, startDaemon, untilClosed, useCleanup } from "./helpers.ts";
+import { barista, customer, identity, startDaemon, untilClosed, useCleanup, tempDir } from "./helpers.ts";
 
 const cleanup = useCleanup();
 
@@ -121,11 +121,7 @@ describe("health stays a liveness probe (#319 v7 A1)", () => {
 
 describe("health metrics name their scope (#86)", () => {
   it("separates since-start counters, totals and last timings, and says when the daemon started", async () => {
-    const { mkdtempSync, rmSync } = await import("node:fs");
-    const { tmpdir } = await import("node:os");
-    const { join } = await import("node:path");
-    const home = mkdtempSync(join(tmpdir(), "cafe-m86-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-m86-");
 
     const before = Date.now();
     const d = await startDaemon("pc1", { mode: "root", home });

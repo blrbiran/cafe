@@ -1,11 +1,8 @@
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { X509Certificate } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { generateCa, issueLeaf } from "../packages/daemon/src/tls/certs.ts";
 import { ensureLeaf, writeLeaf } from "../packages/daemon/src/tls/store.ts";
-import { useCleanup } from "./helpers.ts";
+import { useCleanup, tempDir } from "./helpers.ts";
 
 /**
  * `ensureLeaf` reissues when the requested SANs are not covered by the leaf on disk. That check was a
@@ -20,8 +17,7 @@ const sanOf = (pem: string): string => new X509Certificate(pem).subjectAltName ?
 
 describe("leaf SAN coverage is exact", () => {
   it("reissues when 127.0.0.1 is only a prefix of an address already in the leaf", async () => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-tls-san-ip-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-tls-san-ip-");
     const ca = await generateCa();
     const old = await issueLeaf(ca, ["10.0.0.10", "127.0.0.1", "localhost"], 90);
     writeLeaf(home, "desk", { cert: old.cert, key: old.key });
@@ -37,8 +33,7 @@ describe("leaf SAN coverage is exact", () => {
   }, 60_000);
 
   it("reissues when the desired DNS name is only a prefix of one in the leaf", async () => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-tls-san-dns-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-tls-san-dns-");
     const ca = await generateCa();
     const trap = await issueLeaf(ca, ["desk.example", "127.0.0.1", "localhost"], 90);
     writeLeaf(home, "desk", { cert: trap.cert, key: trap.key });

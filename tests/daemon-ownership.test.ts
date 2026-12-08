@@ -2,21 +2,19 @@
 // A decoy HTTP server stands in for "some other daemon on the port"; no real daemon is
 // started here, because /api/shutdown on an in-process daemon would SIGTERM the test worker.
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
-import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { stringify } from "yaml";
 import { homeId } from "../packages/daemon/src/config.ts";
-import { useCleanup } from "./helpers.ts";
+import { useCleanup, tempDir } from "./helpers.ts";
 
 const BIN = resolve(import.meta.dirname, "../packages/cli/bin/cafe.js");
 const cleanup = useCleanup();
 
 function scratch(): string {
-  const d = mkdtempSync(join(tmpdir(), "cafe-own-"));
-  cleanup.push(() => rmSync(d, { recursive: true, force: true }));
+  const d = tempDir(cleanup, "cafe-own-");
   return d;
 }
 

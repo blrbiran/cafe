@@ -1,12 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { stringify } from "yaml";
 import type { ChannelDigest } from "@cafe/protocol";
 import { CafeClient, keepAlive } from "@cafe/protocol/client";
 import { runDaemon } from "@cafe/daemon";
-import { FAST, barista, customer, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
+import { FAST, barista, customer, identity, startDaemon, waitFor, useCleanup, tempDir } from "./helpers.ts";
 
 const cleanup = useCleanup();
 
@@ -191,8 +190,7 @@ describe("observer digests and channel history (v4-11)", () => {
   });
 
   it("does not replay a channel's activity after a restart", async () => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-digest-restart-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-digest-restart-");
     writeFileSync(join(home, "config.yml"), stringify({ host: "solo", token: "t", port: 0, mode: "root", advertise: "127.0.0.1", security: { mode: "plaintext" } }));
     const timing = { ...FAST, graceMs: 60, digestIntervalMs: 100 };
     const opts = { home, timing, log: () => {}, noSupervisor: true, webDist: join(home, "none") };

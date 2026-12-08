@@ -1,12 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCafe } from "./cli-runner.ts";
-import { startDaemon, useCleanup } from "./helpers.ts";
+import { startDaemon, useCleanup, tempDir } from "./helpers.ts";
 import { copyOfSyncedRoot, type SyncedRoster } from "../packages/cli/src/team-roster.ts";
 import { teamRosterChecks } from "../packages/cli/src/doctor.ts";
 
@@ -22,8 +21,7 @@ const monRead = "{ name: mon, duty: monitor, dir: notes, observer: true, access:
 const dev2 = "{ name: dev2, duty: developer, mode: tui, dir: dev2 }";
 
 it("explains that an older daemon cannot preview a sync and never retries the write (#318)", async () => {
-  const home = mkdtempSync(join(tmpdir(), "cafe-sync-preview-"));
-  cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+  const home = tempDir(cleanup, "cafe-sync-preview-");
   writeFileSync(join(home, ".cafe"), roster([orch, monWrite]));
   mkdirSync(join(home, "notes"));
 

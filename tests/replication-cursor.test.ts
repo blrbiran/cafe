@@ -1,11 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stringify } from "yaml";
 import { writeFileSync } from "node:fs";
 import { runDaemon, type Running } from "@cafe/daemon";
-import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
+import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup, tempDir } from "./helpers.ts";
 
 /**
  * Round 89 (#319 v6 P2.2): replication by position, the three links, and the negative controls.
@@ -37,8 +35,7 @@ const samePositions = (a: Positioned, b: Positioned, threadId: string) =>
 
 /** A plaintext Root that can be stopped and restarted on the same home and port. */
 async function restartableRoot() {
-  const home = mkdtempSync(join(tmpdir(), "cafe-repl-root-"));
-  cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+  const home = tempDir(cleanup, "cafe-repl-root-");
   writeFileSync(join(home, "config.yml"), stringify({ host: "root", token: "t0k", port: 0, mode: "root", advertise: "127.0.0.1", security: { mode: "plaintext" } }));
   const opts = { home, timing, log: () => {}, noSupervisor: true, webDist: join(home, "none") };
   let r: Running | undefined = await runDaemon(opts);
@@ -59,8 +56,7 @@ async function network() {
   // scratch home it created itself, so these are caller-supplied and cleaned up here.
   const homes: Record<string, string> = {};
   const home = (host: string) => {
-    const dir = mkdtempSync(join(tmpdir(), `cafe-${host}-`));
-    cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+    const dir = tempDir(cleanup, `cafe-${host}-`);
     writeFileSync(join(dir, "config.yml"), stringify({ host, port: 0, advertise: "127.0.0.1", root: root.addr, token: "t0k", security: { mode: "plaintext" } }));
     homes[host] = dir;
     return dir;

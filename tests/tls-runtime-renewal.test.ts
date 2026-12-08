@@ -1,10 +1,9 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { X509Certificate } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { Agent, get } from "node:https";
-import { startDaemon, useCleanup } from "./helpers.ts";
+import { startDaemon, useCleanup, tempDir } from "./helpers.ts";
 
 /**
  * A Daemon that stays up must renew its own leaf before expiry (v4-6 §5 B). Here the leaf starts
@@ -46,8 +45,7 @@ async function waitForFreshLeaf(port: number, ca: string, undated: string, timeo
 
 describe("a running daemon renews its leaf", () => {
   it("reissues a near-expiry leaf on the timer, on disk and in the handshake", async () => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-tls-running-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-tls-running-");
 
     // Start with a healthy 90-day leaf: `ensureLeaf` does NOT reissue at boot, so only the running
     // timer can renew. Then swap in an expiring leaf while the Daemon is up, as the passage of time

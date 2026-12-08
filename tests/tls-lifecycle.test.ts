@@ -1,11 +1,9 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { readFileSync } from "node:fs";
 import { X509Certificate } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { generateCa, issueLeaf } from "../packages/daemon/src/tls/certs.ts";
 import { ensureLeaf, readLeaf } from "../packages/daemon/src/tls/store.ts";
-import { useCleanup } from "./helpers.ts";
+import { useCleanup, tempDir } from "./helpers.ts";
 
 /**
  * A 90-day leaf with no renewal path expires and leaves a fail-closed fleet that refuses every
@@ -19,8 +17,7 @@ const daysLeft = (pem: string): number => (Date.parse(new X509Certificate(pem).v
 
 describe("leaf lifecycle", () => {
   it("reissues a leaf that is too close to expiry even when its SANs still match", async () => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-tls-lifecycle-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-tls-lifecycle-");
     const ca = await generateCa();
     // Simulate a leaf issued long ago: 3 days of validity left (below any sane renewal margin).
     const aging = await issueLeaf(ca, ["desk", "127.0.0.1", "localhost"], 3);
@@ -37,8 +34,7 @@ describe("leaf lifecycle", () => {
   }, 60_000);
 
   it("keeps a healthy leaf instead of reissuing on every start", async () => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-tls-lifecycle-ok-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-tls-lifecycle-ok-");
     const ca = await generateCa();
     const first = await ensureLeaf(home, "desk", ca, { host: "desk", lan: "127.0.0.1" });
     const again = await ensureLeaf(home, "desk", ca, { host: "desk", lan: "127.0.0.1" });
@@ -49,8 +45,7 @@ describe("leaf lifecycle", () => {
     // A Host that booted on a temporary local CA (its Root was unreachable), then enrolled the real
     // CA, keeps a leaf no peer will accept — fail-closed, and restarting used to change nothing
     // because only the SAN set and the expiry were checked. The leaf must be replaced.
-    const home = mkdtempSync(join(tmpdir(), "cafe-tls-lifecycle-ca-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-tls-lifecycle-ca-");
     const stranger = await generateCa();
     const real = await generateCa();
     const staging = await issueLeaf(stranger, ["desk", "127.0.0.1", "localhost"], 90);
@@ -67,8 +62,7 @@ describe("leaf lifecycle", () => {
   }, 60_000);
 
   it("renews with no CA key by asking the issuer (a child Host)", async () => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-tls-lifecycle-fetch-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-tls-lifecycle-fetch-");
     const ca = await generateCa();
     // A child: CA certificate only, no key. Its leaf is near expiry.
     const caNoKey = { cert: ca.cert, key: "", fingerprint256: ca.fingerprint256 };

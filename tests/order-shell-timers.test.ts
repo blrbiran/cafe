@@ -1,10 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { CafeClient, keepAlive } from "@cafe/protocol/client";
 import type { OrderHandle } from "@cafe/protocol/client";
-import { FAST, customer, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
+import { FAST, customer, identity, startDaemon, waitFor, useCleanup, tempDir } from "./helpers.ts";
 
 /**
  * Round 89 (#319 v6 P1.5): the Order shell owns `Tracking.timers` / `.deadline` / `.grace`.
@@ -84,8 +81,7 @@ describe("Order shell timer ownership (#319 v6 P1.5)", () => {
   }, 30_000);
 
   it("recover() rebuilds the ack lease but never re-arms grace", async () => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-shell-recover-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-shell-recover-");
     const { d, res, close } = await withGrace({ home });
     const t = trackingOf(d, res.orderId)!;
     expect(t.armedGraceAt).toBeGreaterThan(Date.now());
@@ -106,8 +102,7 @@ describe("Order shell timer ownership (#319 v6 P1.5)", () => {
   }, 30_000);
 
   it("a restart after the grace moment does not close the Order from a reconstructed timer", async () => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-shell-grace-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-shell-grace-");
     const { d, res, close } = await withGrace({ home });
     const port = d.server.port;
     close();

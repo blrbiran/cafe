@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { Supervisor } from "@cafe/daemon";
 import { readProcessStart } from "../packages/daemon/src/proc/processStart.ts";
-import { waitFor } from "./helpers.ts";
+import { waitFor, tempDir } from "./helpers.ts";
 
 const FAKE_PI = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "fake-pi.mjs");
 const SUPERVISE = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "supervise.ts");
@@ -188,8 +188,7 @@ describe("supervisor", () => {
 describe("capped worker log", () => {
   it("cuts at the last full line under the cap and writes a marker", async () => {
     const { CappedLineFile, logTruncatedMarker } = await import("../packages/daemon/src/proc/cappedLog.ts");
-    const root = mkdtempSync(join(tmpdir(), "cafe-cap-"));
-    cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+    const root = tempDir(cleanup, "cafe-cap-");
     const path = join(root, "w.log");
     const f = new CappedLineFile(path, 20, logTruncatedMarker);
     f.write(Buffer.from("line one\n"));
@@ -201,8 +200,7 @@ describe("capped worker log", () => {
 
   it("keeps taking output after the cap by rotating, instead of going silent (#125)", async () => {
     const { openWorkerLog } = await import("../packages/daemon/src/proc/cappedLog.ts");
-    const root = mkdtempSync(join(tmpdir(), "cafe-rot-"));
-    cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+    const root = tempDir(cleanup, "cafe-rot-");
     const path = join(root, "w.log");
     const log = openWorkerLog(path, 40);
     log.write(Buffer.from("first line here\n"));

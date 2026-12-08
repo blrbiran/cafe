@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
+import { tempDir } from "./helpers.ts";
 
 /**
  * Round 91 (#319 v8 A8, review): the export backlog counter is exact on every path that moves it.
@@ -92,8 +93,7 @@ describe("the export backlog counter matches the table on every path (#319 v8 A8
   });
 
   it("seeds from an existing home on reopen, so increments are applied to the right base", () => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-exportlag-reopen-"));
-    cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanups, "cafe-exportlag-reopen-");
     const store = new Store(home);
     const file = store.threadFile("t1", at);
     store.putThread({ ...thread("t1", "o1"), file } as never);

@@ -1,5 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
@@ -9,7 +8,7 @@ import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
 import type { Order, ThreadMeta } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
 import { runDaemon } from "@cafe/daemon";
-import { barista, customer, FAST, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
+import { barista, customer, FAST, identity, startDaemon, untilClosed, waitFor, useCleanup, tempDir } from "./helpers.ts";
 
 const cleanup = useCleanup();
 
@@ -99,8 +98,7 @@ describe("restart & reconnect", () => {
   });
 
   it("recovers an in-flight order after the daemon restarts", async () => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-restart-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-restart-");
     writeFileSync(join(home, "config.yml"), stringify({ host: "solo", token: "t", port: 0, mode: "root", advertise: "127.0.0.1", security: { mode: "plaintext" } }));
     const timing = { ...FAST, heartbeatIntervalMs: 1000 };
     const opts = { home, timing, log: () => {}, noSupervisor: true, webDist: join(home, "none") };
@@ -138,8 +136,7 @@ describe("restart & reconnect", () => {
   });
 
   it("re-arms a recovered unicast collect:all deadline", async () => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-restart-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-restart-");
     writeFileSync(join(home, "config.yml"), stringify({ host: "solo", token: "t", port: 0, mode: "root", advertise: "127.0.0.1", security: { mode: "plaintext" } }));
     const timing = { ...FAST, heartbeatIntervalMs: 800 };
     const opts = { home, timing, log: () => {}, noSupervisor: true, webDist: join(home, "none") };
@@ -177,8 +174,7 @@ describe("restart & reconnect", () => {
   });
 
   it("fails a recovered order whose barista never comes back", async () => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-restart-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-restart-");
     writeFileSync(join(home, "config.yml"), stringify({ host: "solo", token: "t", port: 0, mode: "root", advertise: "127.0.0.1", security: { mode: "plaintext" } }));
     const opts = { home, timing: FAST, log: () => {}, noSupervisor: true, webDist: join(home, "none") };
     let d = await runDaemon(opts);
@@ -196,8 +192,7 @@ describe("restart & reconnect", () => {
   });
 
   it.each([false, true])("recovers a committed fallback before delivery and replays ready replies (ready reply: %s)", async (readyReply) => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-fallback-recovery-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-fallback-recovery-");
     const store = new Store(home);
     const order: Order = {
       orderId: "fallback-order", threadId: "fallback-thread", kind: "order",
@@ -234,8 +229,7 @@ describe("restart & reconnect", () => {
   });
 
   it("recovers a committed replacement when the SQLite index still names the old Order", async () => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-replace-recovery-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-replace-recovery-");
     const store = new Store(home);
     const old: Order = {
       orderId: "previous-order", threadId: "replace-thread", kind: "order",
@@ -264,8 +258,7 @@ describe("restart & reconnect", () => {
   });
 
   it("delivers a committed replacement after a restart before dispatch", async () => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-replace-redelivery-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-replace-redelivery-");
     const first = await startDaemon("replace-resume", { home, mode: "root" });
     cleanup.push(first.stop);
     const worker = new CafeClient({ daemon: first.addr, reconnect: true });
@@ -309,8 +302,7 @@ describe("restart & reconnect", () => {
     { boundary: "order.closed", wrongHostClose: false },
     { boundary: "order.cancelled", wrongHostClose: true },
   ] as const)("recovers interrupted cancellation after $boundary (conflicting journal close: $wrongHostClose)", async ({ boundary, wrongHostClose }) => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-cancel-recovery-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-cancel-recovery-");
     const opts = { home, mode: "root" as const, timing: { ...FAST, ackTimeoutMs: 15_000, heartbeatIntervalMs: 10_000 } };
     const first = await startDaemon("cancel-recovery", opts);
     cleanup.push(first.stop);
@@ -403,8 +395,7 @@ describe("restart & reconnect", () => {
   });
 
   it("recovers an open Order older than the first 1,000 Threads", async () => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-recover-many-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-recover-many-");
     writeFileSync(join(home, "config.yml"), stringify({ host: "solo", token: "t", port: 0, mode: "root", advertise: "127.0.0.1", security: { mode: "plaintext" } }));
     const d = await runDaemon({ home, timing: { ...FAST, ackTimeoutMs: 60_000, heartbeatIntervalMs: 10_000, unicastDeadlineMs: 120_000 }, log: () => {}, noSupervisor: true, webDist: join(home, "none") });
     cleanup.push(() => d.stop());
@@ -449,8 +440,7 @@ describe("restart & reconnect", () => {
   // #154: a replicated mirror of another Host's open Order cannot be resumed or cancelled here.
   // That used to look like "nothing to recover"; it is now counted and visible on /api/health.
   it("counts open mirrors owned by another Host instead of silently ignoring them", async () => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-recover-mirror-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-recover-mirror-");
     writeFileSync(join(home, "config.yml"), stringify({ host: "solo", token: "t", port: 0, mode: "root", advertise: "127.0.0.1", security: { mode: "plaintext" } }));
     const d = await runDaemon({ home, timing: FAST, log: () => {}, noSupervisor: true, webDist: join(home, "none") });
     cleanup.push(() => d.stop());

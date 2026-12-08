@@ -1,10 +1,9 @@
 import { join } from "node:path";
-import { tmpdir } from "node:os";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { CafeClient } from "@cafe/protocol/client";
 import { daemonHttpUrl, daemonWsUrl } from "@cafe/protocol/urls";
-import { identity, startDaemon, useCleanup } from "./helpers.ts";
+import { identity, startDaemon, useCleanup, tempDir } from "./helpers.ts";
 
 /**
  * Scheme helpers (v4-6). Every hard-coded `ws://`/`http://` becomes a call so `wss://`/`https://` is
@@ -30,8 +29,7 @@ describe("daemon URL helpers", () => {
 
 describe("CafeClient over TLS", () => {
   it("connects to a TLS daemon with the CA and registers a Barista end to end", async () => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-tls-client-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-tls-client-");
     const d = await startDaemon("tlsclient", { home, mode: "root", config: { security: { mode: "tls", tls: { port: 0 } } } });
     cleanup.push(d.stop);
     const ca = readFileSync(join(home, "tls", "ca.crt"), "utf8");

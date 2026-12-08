@@ -1,11 +1,10 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { X509Certificate, createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { httpsRequest } from "./tls-helpers.ts";
 import { daemonHttpUrl } from "@cafe/protocol/urls";
-import { startDaemon, useCleanup } from "./helpers.ts";
+import { startDaemon, useCleanup, tempDir } from "./helpers.ts";
 
 /**
  * Hot renewal (v4-6 §3.5 / §5 A): a reissued leaf is used by the next connection with no restart,
@@ -23,8 +22,7 @@ const spkiOf = (pem: string): string =>
 
 describe("leaf renewal", () => {
   it("reissues for the same key, keeps the CA, and the next connection presents the new leaf", async () => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-tls-renew-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-tls-renew-");
     const d = await startDaemon("renew", { home, mode: "root", config: { security: { mode: "tls", tls: { port: 0 } } } });
     cleanup.push(d.stop);
     const caPath = join(home, "tls", "ca.crt");

@@ -1,9 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
-import { barista, customer, FAST, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
+import { barista, customer, FAST, identity, startDaemon, untilClosed, waitFor, useCleanup, tempDir } from "./helpers.ts";
 import { startEnrolledChild } from "./tls-helpers.ts";
 
 /**
@@ -46,8 +45,7 @@ const eventIds = (daemon: { store: { readEvents(file: string): ThreadEnvelope[] 
 describe("three-Host causal reorder (pending_events causal buffer, ADR-0009)", () => {
   it("converges when the Root sees an Order's later events before its creation", async () => {
     // Staging applies to events on authenticated Host links, so this is a TLS network.
-    const temp = mkdtempSync(join(tmpdir(), "cafe-causal-"));
-    cleanup.push(() => rmSync(temp, { recursive: true, force: true }));
+    const temp = tempDir(cleanup, "cafe-causal-");
     const root = await startDaemon("cr-root", { mode: "root", home: mkdtempSync(join(temp, "root-")), config: { security: { mode: "tls", tls: { port: 0 } } } });
     cleanup.push(root.stop);
     const timing = { ...FAST, ackTimeoutMs: 1000, unicastDeadlineMs: 15_000, linkConnectTimeoutMs: 2000 };
