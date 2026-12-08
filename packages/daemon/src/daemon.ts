@@ -116,6 +116,7 @@ import { type CafeConfig, diffConfig, loadConfig, saveConfig } from "./config.ts
 import { identityOf, orderKeywords } from "./hints.ts";
 import { ObserverDigests } from "./services/observer-digest.ts";
 import { Retention } from "./services/retention.ts";
+import { RosterCas } from "./services/roster-cas.ts";
 import { RoutingHints } from "./services/routing-hints.ts";
 import { deltaFor, publicationClass, publishableTo, Registry } from "./registry.ts";
 import { LlmRouter, RulesRouter, piComplete, type Router } from "./router.ts";
@@ -212,25 +213,6 @@ export interface DaemonOptions {
   /** Explicit test-fixture override; production config cannot enable the reserved CAS capability. */
   testTeamRosterAckFeature?: boolean;
   log?: (msg: string) => void;
-}
-
-interface RosterCasDesired {
-  roster: TeamRecord;
-  contentHash: string;
-  tombstones: TeamRecord[];
-}
-
-interface RosterCasAcknowledged extends RosterCasDesired {
-  revision: number;
-}
-
-interface TeamRosterCasState {
-  rosterRootId: string;
-  rosterDir: string;
-  status: "publish_pending" | "acknowledged" | "revision_conflict";
-  acknowledged?: RosterCasAcknowledged;
-  desired: RosterCasDesired;
-  pending?: TeamRosterAckRequest;
 }
 
 export interface Timing {
@@ -550,9 +532,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** Rosters survive a daemon restart; the Root replays them on reconnect. */
   private teamsFile: string;
   private loadedTeamRecords = false;
-  /** Child-side durable CAS cursor and exact in-flight request, keyed by stable rosterRootId. */
-  private teamRosterCasStates: Record<string, TeamRosterCasState> = {};
-  private rosterCasSending = new Set<string>();
   private readonly testTeamRosterAckFeature: boolean;
 
   /** Root side: connected child Daemons by host. */
@@ -596,6 +575,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private linkSweep?: ReturnType<typeof setInterval>;
   /** Round 92 (#319 v9 S2): search, the search/participant backfills and the daily prune timer. */
   readonly retention: Retention;
+  /** Round 92 (#319 v9 S5a): child-side roster publication with compare-and-swap. */
+  readonly rosterCas: RosterCas;
   private stagingTimer?: ReturnType<typeof setInterval>;
   /** Round 92 (#319 v9 S1): the per-channel observer digests and their persisted cursors. */
   readonly digests: ObserverDigests;
@@ -619,7 +600,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     try {
       this.operatorKeyDigest = loadOperatorDigest(opts.home, this.store, opts.log ?? ((m) => console.error(`[cafe] ${m}`)));
       this.testTeamRosterAckFeature = opts.testTeamRosterAckFeature === true;
-      this.teamRosterCasStates = this.store.getKv<Record<string, TeamRosterCasState>>("teamRosterCas") ?? {};
       this.hostId = this.store.hosts.getHostIdentityByHost(this.host)?.hostId ?? this.host;
       this.rootHostId = this.isRoot ? this.hostId : this.store.getKv<string>("rootHostId");
       this.rootBindings = new Map((this.store.getKv<HostIdentity[]>("rootHostBindings") ?? []).map((binding) => [binding.hostId, binding]));
@@ -715,6 +695,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         stopped: () => this.stopped,
         log: (message) => this.log(message),
         intervalMs: () => this.timing.hintsIntervalMs,
+      });
+      this.rosterCas = new RosterCas({
+        kv: { get: (key) => this.store.getKv(key), set: (key, value) => this.store.setKv(key, value) },
+        rootSupports: (feature) => this.rootSupports(feature),
+        uplinkIs: (peer) => this.rootOnline && this.uplink === peer,
+        log: (message) => this.log(message),
       });
       this.retention = new Retention({
         store: this.store,
@@ -1962,10 +1948,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Root delivery cannot be called complete until the Root acknowledges a revision/hash CAS. */
   teamPublishPending(rosterDir: string): boolean {
-    if (this.isRoot) return false;
-    const ids = this.store.getKv<Record<string, string>>("rosterRootIds") ?? {};
-    const id = ids[canonicalPathOrMissing(rosterDir)];
-    return !id || this.teamRosterCasStates[id]?.status !== "acknowledged";
+    return !this.isRoot && this.rosterCas.publishPending(rosterDir);
   }
 
   /** The live team view used by /api/teams and the Web. */
@@ -2635,158 +2618,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     supervisor.bootstrapRosterWriteScopes(rosters);
   }
 
-  private persistTeamRosterCas(): void {
-    this.store.setKv("teamRosterCas", this.teamRosterCasStates);
-  }
-
-  private rosterRootIdFor(canonicalDir: string): string {
-    const ids = this.store.getKv<Record<string, string>>("rosterRootIds") ?? {};
-    if (ids[canonicalDir]) return ids[canonicalDir]!;
-    const rosterRootId = randomUUID();
-    this.store.setKv("rosterRootIds", { ...ids, [canonicalDir]: rosterRootId });
-    return rosterRootId;
-  }
-
-  private rosterCasContentHash(roster: TeamRecord): string {
-    const { revision: _revision, contentHash: _hash, rosterOwnerHostId: _owner, rosterCasRevision: _casRevision,
-      rosterCasContentHash: _casHash, rosterCasRequestHash: _requestHash, ...content } = roster;
-    return createHash("sha256").update(canonicalJson(content)).digest("hex");
-  }
-
-  private teamRosterDesiredMatchesAck(state: TeamRosterCasState): boolean {
-    return state.desired.contentHash === state.acknowledged?.contentHash &&
-      canonicalJson(state.desired.tombstones) === canonicalJson(state.acknowledged.tombstones);
-  }
-
-  private rosterCasTombstones(state: TeamRosterCasState, roster: TeamRecord, revision: number): TeamRecord[] {
-    const candidates = [...state.desired.tombstones];
-    if (state.acknowledged && (state.acknowledged.roster.team !== roster.team || state.acknowledged.roster.channel !== roster.channel)) {
-      candidates.push(state.acknowledged.roster);
-    }
-    const unique = new Map(candidates.map((record) => [rosterKey(record), record]));
-    return [...unique.values()].map((record) => ({ ...record, rosterRootId: state.rosterRootId, members: [], revision, removed: true }));
-  }
-
-  private prepareTeamRosterCas(rosterDir: string, roster: TeamRecord, tombstones: TeamRecord[] = []): string {
-    const rosterRootId = this.rosterRootIdFor(rosterDir);
-    const baseRoster: TeamRecord = { ...roster, rosterRootId };
-    const contentHash = this.rosterCasContentHash(baseRoster);
-    const current: TeamRosterCasState = this.teamRosterCasStates[rosterRootId] ?? {
-      rosterRootId,
-      rosterDir,
-      status: "publish_pending",
-      desired: { roster: baseRoster, contentHash, tombstones },
-    };
-    current.rosterDir = rosterDir;
-    current.desired = { roster: baseRoster, contentHash, tombstones };
-    if (!current.pending && this.teamRosterDesiredMatchesAck(current)) {
-      current.status = "acknowledged";
-    } else if (!current.pending) {
-      const revision = (current.acknowledged?.revision ?? 0) + 1;
-      const nextRoster = { ...baseRoster, revision, contentHash };
-      const casTombstones = this.rosterCasTombstones(current, nextRoster, revision);
-      current.pending = {
-        rosterRootId,
-        baseRevision: current.acknowledged?.revision ?? 0,
-        baseContentHash: current.acknowledged?.contentHash ?? null,
-        revision,
-        contentHash,
-        roster: nextRoster,
-        tombstones: casTombstones,
-      };
-      current.status = "publish_pending";
-    } else {
-      current.status = "publish_pending";
-    }
-    this.teamRosterCasStates[rosterRootId] = current;
-    this.persistTeamRosterCas();
-    return rosterRootId;
-  }
-
-  private async syncTeamRosterCas(peer: Peer, rosterRootId: string): Promise<void> {
-    if (this.rosterCasSending.has(rosterRootId) || peer.isClosed || !this.rootSupports("team-roster-ack-v1")) return;
-    this.rosterCasSending.add(rosterRootId);
-    let retryAfter = false;
-    try {
-      for (let pass = 0; pass < 2; pass++) {
-        let state = this.teamRosterCasStates[rosterRootId];
-        if (!state) return;
-        const rootState = await peer.request<TeamRosterStateResult>(Methods.teamRosterState, { rosterRootId });
-        state = this.teamRosterCasStates[rosterRootId]!;
-        const matches = (revision: number, contentHash: string | null) => rootState.revision === revision && rootState.contentHash === contentHash;
-        if (state.pending && matches(state.pending.revision, state.pending.contentHash)) {
-          state.acknowledged = { roster: state.pending.roster, contentHash: state.pending.contentHash, tombstones: state.pending.tombstones, revision: state.pending.revision };
-          state.pending = undefined;
-          state.status = "acknowledged";
-          this.persistTeamRosterCas();
-        } else if (state.acknowledged
-          ? !matches(state.acknowledged.revision, state.acknowledged.contentHash)
-          : !matches(0, null)) {
-          state.status = "revision_conflict";
-          this.persistTeamRosterCas();
-          this.log(`team roster ${rosterRootId} conflicts with Root revision ${rootState.revision}; inspect and resolve before publishing`);
-          return;
-        }
-        if (!state.pending && !this.teamRosterDesiredMatchesAck(state)) {
-          const revision = (state.acknowledged?.revision ?? 0) + 1;
-          const roster = { ...state.desired.roster, revision, contentHash: state.desired.contentHash };
-          const tombstones = this.rosterCasTombstones(state, roster, revision);
-          state.pending = {
-            rosterRootId,
-            baseRevision: state.acknowledged?.revision ?? 0,
-            baseContentHash: state.acknowledged?.contentHash ?? null,
-            revision,
-            contentHash: state.desired.contentHash,
-            roster,
-            tombstones,
-          };
-          state.status = "publish_pending";
-          this.persistTeamRosterCas();
-        }
-        if (!state.pending) return;
-        const pending = state.pending;
-        const result = await peer.request<TeamRosterAckResult>(Methods.teamRosterAck, pending);
-        state = this.teamRosterCasStates[rosterRootId]!;
-        if (result.status === "conflict") {
-          state.status = "revision_conflict";
-          this.persistTeamRosterCas();
-          this.log(`team roster ${rosterRootId} conflicts with Root state (${result.reason}, revision ${result.revision}); inspect and resolve before publishing`);
-          return;
-        }
-        if (result.rosterRootId !== rosterRootId || result.revision !== pending.revision || result.contentHash !== pending.contentHash) {
-          state.status = "revision_conflict";
-          this.persistTeamRosterCas();
-          this.log(`Root acknowledged an unexpected revision for team roster ${rosterRootId}; inspect and resolve before publishing`);
-          return;
-        }
-        state.acknowledged = { roster: pending.roster, contentHash: pending.contentHash, tombstones: pending.tombstones, revision: pending.revision };
-        state.pending = undefined;
-        state.status = "acknowledged";
-        this.persistTeamRosterCas();
-        if (state.desired.contentHash === state.acknowledged.contentHash) return;
-      }
-      const latest = this.teamRosterCasStates[rosterRootId];
-      retryAfter = !!latest && !this.teamRosterDesiredMatchesAck(latest);
-    } catch (error) {
-      const state = this.teamRosterCasStates[rosterRootId];
-      if (state) {
-        state.status = "publish_pending";
-        this.persistTeamRosterCas();
-      }
-      this.log(`team roster ${rosterRootId} publication pending: ${(error as Error).message}`);
-    } finally {
-      this.rosterCasSending.delete(rosterRootId);
-      if (retryAfter && this.rootOnline && this.uplink === peer) {
-        const timer = setTimeout(() => void this.syncTeamRosterCas(peer, rosterRootId), 0);
-        timer.unref?.();
-      }
-    }
-  }
-
-  private syncAllTeamRosterCas(peer: Peer): void {
-    for (const rosterRootId of Object.keys(this.teamRosterCasStates)) void this.syncTeamRosterCas(peer, rosterRootId);
-  }
-
   /** #189: a roster directory that is not there is the caller's mistake, said plainly (not a raw ENOENT). */
   private canonicalRosterDir(rosterDir: string): string {
     try {
@@ -2847,7 +2678,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     let result: Awaited<ReturnType<NonNullable<Daemon["supervisor"]>["relocateTeam"]>>;
     try {
       result = await this.supervisor.relocateTeam({
-        rosterRootId: pending?.rosterRootId ?? this.rosterRootIdFor(source),
+        rosterRootId: pending?.rosterRootId ?? this.rosterCas.rootIdFor(source),
         ownerKey, fromPath: source, toPath: destination, committedHash, targetHash, targetSpec: team,
         quarantineSource: () => this.quarantineTeamRoster(source),
       });
@@ -2882,11 +2713,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const ids = this.store.getKv<Record<string, string>>("rosterRootIds") ?? {};
     const { [relocation.fromPath]: _sourceId, ...otherIds } = ids;
     this.store.setKv("rosterRootIds", { ...otherIds, [relocation.toPath]: relocation.rosterRootId });
-    const casState = this.teamRosterCasStates[relocation.rosterRootId];
-    if (casState) {
-      casState.rosterDir = relocation.toPath;
-      this.persistTeamRosterCas();
-    }
+    this.rosterCas.relocated(relocation.rosterRootId, relocation.toPath);
     this.publishRoster(relocation.toPath, relocation.targetSpec, relocation.id);
     this.supervisor!.completeTeamRelocation(relocation.id);
   }
@@ -2953,8 +2780,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!this.isRoot) {
       const saved = this.teamRecords.get(key);
       if (saved && useRosterCas) {
-        const rosterRootId = this.prepareTeamRosterCas(canonical, saved, renamedRecords);
-        if (this.rootOnline && this.uplink && this.rootSupports("team-roster-ack-v1")) void this.syncTeamRosterCas(this.uplink, rosterRootId);
+        const rosterRootId = this.rosterCas.prepare(canonical, saved, renamedRecords);
+        if (this.rootOnline && this.uplink && this.rootSupports("team-roster-ack-v1")) void this.rosterCas.sync(this.uplink, rosterRootId);
       } else if (saved && this.rootOnline && this.rootSupports("teams")) {
         this.uplink!.notify(Methods.teamUpsert, { team: saved });
       }
@@ -7381,9 +7208,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
             for (const team of this.teamRecords.values()) {
               if (team.host !== this.host || !team.authoritative || team.removed) continue;
               const directory = owners[rosterKey(team)];
-              if (directory) this.prepareTeamRosterCas(directory, team);
+              if (directory) this.rosterCas.prepare(directory, team);
             }
-            this.syncAllTeamRosterCas(peer);
+            this.rosterCas.syncAll(peer);
           } else {
             for (const team of this.teamRecords.values()) if (team.host === this.host) peer.notify(Methods.teamUpsert, { team });
           }
