@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { WebSocket } from "ws";
 import { Methods } from "@cafe/protocol";
-import { startDaemon, waitFor } from "./helpers.ts";
+import { barista, identity, startDaemon, waitFor } from "./helpers.ts";
 
 /**
  * Round 92: `setRoot` closed the old uplink *socket* but left its Peer open, so a frame that arrived
@@ -30,5 +30,30 @@ describe("superseded uplink", () => {
     old.emit("message", Buffer.from(JSON.stringify({ method: Methods.threadEvent, params: env })));
     await new Promise((r) => setImmediate(r));
     expect(record).not.toHaveBeenCalled();
+  });
+
+  // User decision 2026-12-08: a hand switch of the Root is a disconnect like any other. It used to
+  // skip setRootOnline(false) (the old socket's close handler returns early once superseded), so a
+  // Host whose new Root was unreachable still showed the old Root and its remote agents online, and
+  // never took over observer digests.
+  it("runs the full disconnect flow when the Root is switched by hand", async () => {
+    const root = await startDaemon("sw-root", { mode: "root" });
+    cleanup.push(root.stop);
+    const child = await startDaemon("sw-child", { config: { root: root.addr } });
+    cleanup.push(child.stop);
+    const other = await startDaemon("sw-other", { config: { root: root.addr } });
+    cleanup.push(other.stop);
+    const remote = await barista(other.addr, identity("far"));
+    cleanup.push(() => remote.client.close());
+    await waitFor(() => child.daemon.rootOnline && child.daemon.registry.all().some((r) => r.name === "far" && r.status !== "offline"));
+    vi.spyOn(child.daemon, "rootCandidates").mockReturnValue(["127.0.0.1:1"]);
+    const lost = vi.spyOn(child.daemon.digests, "rootLost");
+    child.daemon.setRoot("127.0.0.1:1");
+    expect(child.daemon.rootOnline).toBe(false);
+    expect(child.daemon.daemons().find((d) => d.isRoot)?.online).toBe(false);
+    // ADR-0004: an agent stays reachable only through a direct link to its Host.
+    const far = child.daemon.registry.all().find((r) => r.name === "far")!;
+    expect(far.status === "offline").toBe(!child.daemon.linkTable.hasUrl(far.host));
+    expect(lost).toHaveBeenCalledTimes(1);
   });
 });

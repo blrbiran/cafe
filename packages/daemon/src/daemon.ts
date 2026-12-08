@@ -6860,13 +6860,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.dropHostCertificate(peer);
       peer.closed();
       if (this.uplinkSocket !== ws) return;
-      const wasOnline = this.uplink === peer;
-      this.uplink = undefined;
-      this.hints.setRootHints(undefined);
-      if (wasOnline) {
-        this.setRootOnline(false);
-        this.log("root connection lost");
-      }
+      this.uplinkLost(peer, "root connection lost");
       this.rootFailed();
       this.scheduleReconnect();
     });
@@ -7017,10 +7011,32 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.reconnectDelay = 0;
     this.rootAddresses.resetRotation();
     const old = this.uplinkSocket;
+    const oldPeer = this.uplink;
     this.uplinkSocket = undefined;
     old?.close();
-    this.uplink = undefined;
+    // User decision 2026-12-08: a hand switch is a disconnect like any other. The old socket's close
+    // handler returns early once it is superseded, so the switch runs the same flow itself.
+    if (oldPeer) {
+      this.dropHostCertificate(oldPeer);
+      oldPeer.closed();
+    }
+    this.uplinkLost(oldPeer, `left root ${this.rootConnectedAddr ?? "(previous)"} for ${clean}`);
     this.connectRoot();
+  }
+
+  /**
+   * The current uplink is gone (closed, or replaced by `setRoot`): forget it and its routing hints,
+   * and if it was the online Root run the offline flow — Root record offline, remote agents without
+   * a direct route offline, digest take-over (v4-13).
+   */
+  private uplinkLost(peer: Peer | undefined, why: string): void {
+    const wasOnline = peer !== undefined && this.uplink === peer;
+    this.uplink = undefined;
+    this.hints.setRootHints(undefined);
+    if (wasOnline) {
+      this.setRootOnline(false);
+      this.log(why);
+    }
   }
 
   // -------------------------------------------------------------------------
