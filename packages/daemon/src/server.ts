@@ -539,6 +539,12 @@ interface ApiContext {
 interface Route {
   method: string;
   path: string | RegExp;
+  /**
+   * v10 C6: the route needs the local operator credential; the dispatcher checks it before the
+   * handler runs, with this message. Declared on the route so the set of operator routes can be read
+   * from the table (`tests/api-routes.test.ts`).
+   */
+  operator?: string;
   handler: (c: ApiContext, match: RegExpExecArray) => unknown;
 }
 
@@ -659,11 +665,7 @@ const ROUTES: Route[] = [
       join,
     });
   } },
-  { method: "POST", path: "/api/host/invites", handler: async ({ daemon, req, res }) => {
-    const operatorKey = req.headers["x-cafe-operator-key"];
-    if (!isLoopback(req) || typeof operatorKey !== "string" || !daemon.verifyOperatorCredential(operatorKey)) {
-      return send(res, 403, { error: "operator_required", message: "run `cafe host invite` on this Root using its local operator credential" });
-    }
+  { method: "POST", path: "/api/host/invites", operator: "run `cafe host invite` on this Root using its local operator credential", handler: async ({ daemon, req, res }) => {
     const body = await readJson(req);
     if (body.name !== undefined && typeof body.name !== "string") throw new RpcError("bad_request", "name must be a string");
     if (body.replaceHost !== undefined && typeof body.replaceHost !== "string") throw new RpcError("bad_request", "replaceHost must be a Host slug");
@@ -1049,8 +1051,7 @@ const ROUTES: Route[] = [
       operatorKey: typeof operatorKey === "string" ? operatorKey : undefined,
     }));
   } },
-  { method: "POST", path: /^\/api\/threads\/([^/]+)(?:\/orders\/([^/]+))?\/reply$/, handler: async ({ daemon, req, res }, match) => {
-    requireOperator(daemon, req, "operator replies require the local operator credential on the Order-owning Host");
+  { method: "POST", path: /^\/api\/threads\/([^/]+)(?:\/orders\/([^/]+))?\/reply$/, operator: "operator replies require the local operator credential on the Order-owning Host", handler: async ({ daemon, req, res }, match) => {
     const p = await readJson(req);
     const orderId = match[2] ?? p?.orderId;
     if (typeof orderId !== "string" || !orderId || typeof p?.agent !== "string" || !p.agent || typeof p.text !== "string") throw new RpcError("bad_request", "orderId, agent and text are required");
@@ -1060,8 +1061,7 @@ const ROUTES: Route[] = [
     daemon.kick(match[1]!);
     return send(res, 200, { ok: true });
   } },
-  { method: "POST", path: "/api/team-relocate", handler: async ({ daemon, req, res }) => {
-    requireOperator(daemon, req, "team relocation requires the local operator credential");
+  { method: "POST", path: "/api/team-relocate", operator: "team relocation requires the local operator credential", handler: async ({ daemon, req, res }) => {
     const input = await readJson(req);
     if (typeof input?.oldRosterDir !== "string" || !input.oldRosterDir || typeof input?.newRosterDir !== "string" || !input.newRosterDir) {
       throw new RpcError("bad_request", "oldRosterDir and newRosterDir are required");
@@ -1395,6 +1395,7 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
   const exact = EXACT_ROUTES.get(`${m} ${path}`) ?? EXACT_ROUTES.get(`* ${path}`);
   let match: RegExpExecArray | null = null;
   const route = exact ?? PATTERN_ROUTES.find((r) => (r.method === m || r.method === "*") && (match = (r.path as RegExp).exec(path)) !== null);
+  if (route?.operator) requireOperator(daemon, req, route.operator);
   if (route) await route.handler(c, match ?? ([path] as unknown as RegExpExecArray));
   // A handler that declines a method it does not serve (`/api/baristas` takes `*`) writes nothing; the
   // if-chain then fell through to its final 404, and so does this.
