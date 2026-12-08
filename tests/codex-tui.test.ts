@@ -2,26 +2,22 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, w
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { runBridge } from "../packages/cli/src/bridge/barista.ts";
-import { customer, declineOf, replyOf, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { customer, declineOf, replyOf, startDaemon, untilClosed, waitFor, useCleanup, tempDir } from "./helpers.ts";
 import { runCafe } from "./cli-runner.ts";
 
 // A running Codex session (the TUI) as a Barista: questions go into the session's queue; the test plays the TUI.
 const FAKE = join(dirname(fileURLToPath(import.meta.url)), "fixtures/fake-codex-tui.mjs");
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 type Item = { id: string; clientUserMessageId: string; text: string };
 
 async function setup(opts: { thread?: string; injectTimeoutMs?: number; threads?: (dir: string) => object[]; beforeBridge?: (state: string) => void } = {}) {
   const root = await startDaemon("root", { mode: "root" });
   cleanup.push(root.stop);
-  const tmp = mkdtempSync(join(tmpdir(), "cafe-codex-tui-"));
-  cleanup.push(() => rmSync(tmp, { recursive: true, force: true }));
+  const tmp = tempDir(cleanup, "cafe-codex-tui-");
   const dir = join(tmp, "work");
   const state = join(tmp, "state");
   mkdirSync(dir);
@@ -264,8 +260,7 @@ describe("barista start reports a Barista that cannot start (#82)", () => {
     return runCafe(args, { addr, env });
   }
   function workDir(name: string) {
-    const tmp = mkdtempSync(join(tmpdir(), "cafe-82-"));
-    cleanup.push(() => rmSync(tmp, { recursive: true, force: true }));
+    const tmp = tempDir(cleanup, "cafe-82-");
     const dir = join(tmp, "work");
     const state = join(tmp, "state");
     mkdirSync(dir);

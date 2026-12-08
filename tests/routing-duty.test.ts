@@ -1,10 +1,7 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { FAST, barista, customer, identity, startDaemon } from "./helpers.ts";
+import { describe, expect, it } from "vitest";
+import { FAST, barista, customer, identity, startDaemon, useCleanup } from "./helpers.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 describe("duty as a routing signal (v4-11)", () => {
   it("routes to the duty that names the work, above a shared description token", async () => {

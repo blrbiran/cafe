@@ -1,10 +1,7 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { describe, expect, it } from "vitest";
 import WebSocket from "ws";
 import { PROTOCOL_VERSION } from "@cafe/protocol";
-import { FAST, startDaemon, waitFor } from "./helpers.ts";
+import { FAST, startDaemon, waitFor, useCleanup, tempDir } from "./helpers.ts";
 
 /**
  * Round 89 (#319 v6 P1.4): `doctor()` reads. It also writes — deliberately:
@@ -17,10 +14,7 @@ import { FAST, startDaemon, waitFor } from "./helpers.ts";
  * the read-only views move to `src/health.ts`. These assertions are the control arm: they pass on
  * today's implementation, so moving the code either keeps them green or the move changed behaviour.
  */
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 const TLS = { security: { mode: "tls", tls: { port: 0 } } };
 const AGES = { refusedRecentMs: 300, refusedForgetMs: 900 };
@@ -77,8 +71,7 @@ describe("doctor() write side effects are deliberate and ordered (#319 v6 P1.4)"
     // A `knownDaemons` entry is configuration, not a refusal artifact: forgetting the refusal must
     // not delete the configured address. Reaching the branch through the public API needs a record
     // that exists for another reason, so this pins the `ownRecord` rule directly.
-    const home = mkdtempSync(join(tmpdir(), "cafe-a1-known-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-a1-known-");
     const d = await startDaemon("a1-known", { mode: "root", home, config: { ...TLS, knownDaemons: { "known-host": "ws://127.0.0.1:1" } }, timing: AGES });
     cleanup.push(d.stop);
     type Refusal = { ownRecord?: boolean };

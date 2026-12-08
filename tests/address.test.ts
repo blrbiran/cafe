@@ -1,17 +1,13 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { describe, expect, it } from "vitest";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { stringify } from "yaml";
 import { runDaemon, advertisedAddress } from "@cafe/daemon";
-import { FAST, startDaemon } from "./helpers.ts";
+import { FAST, startDaemon, useCleanup, tempDir } from "./helpers.ts";
 
 // #76: `advertise: 127.0.0.1:4801` used to become `ws://127.0.0.1:4801:4801`, which was then persisted
 // as a child's `root:` and killed that daemon on every start with an uncaught Invalid URL.
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 describe("daemon addresses (#76)", () => {
   it("does not append the port twice when advertise already carries one", async () => {
@@ -46,8 +42,7 @@ describe("daemon addresses (#76)", () => {
   });
 
   it("starts with an unusable persisted root instead of dying", async () => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-badroot-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-badroot-");
     writeFileSync(join(home, "config.yml"), stringify({ host: "pc1", token: "t0k", port: 0, root: "1.2.3.4:4777:4777", security: { mode: "plaintext" } }));
     // An invalid URL used to throw out of a timer callback and exit the process.
     const r = await runDaemon({ home, timing: FAST, log: () => {}, noSupervisor: true, webDist: join(home, "no-web") });

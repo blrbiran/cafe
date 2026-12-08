@@ -1,12 +1,12 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { Peer, RpcError } from "@cafe/protocol/peer";
 import { CafeClient, type OrderHandle } from "@cafe/protocol/client";
 import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
-import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 import { enrollTestChild } from "./tls-helpers.ts";
 
 /**
@@ -15,10 +15,7 @@ import { enrollTestChild } from "./tls-helpers.ts";
  * worker pass for the wrong reason.
  */
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (await cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 describe("a TLS child daemon reaches a TLS Root", () => {
   it.each([false, true])("relays a child question to a Root Barista (assignment fanout interrupted: %s)", async (interrupted) => {

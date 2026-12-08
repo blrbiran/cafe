@@ -1,6 +1,6 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { rootChild, restartableRoot, tmpHome } from "./harness/pair.ts";
-import { identity, barista } from "./helpers.ts";
+import { identity, barista, useCleanup } from "./helpers.ts";
 
 /**
  * Round 91 (#319 v8 F1): the shared pair/restart harness does what the hand-rolled copies do.
@@ -11,8 +11,7 @@ import { identity, barista } from "./helpers.ts";
  * reason that has nothing to do with what it is testing.
  */
 
-const cleanups: Array<() => Promise<void> | void> = [];
-afterEach(async () => { while (cleanups.length) await cleanups.pop()!(); });
+const cleanups = useCleanup();
 
 describe("the shared test harness (#319 v8 F1)", () => {
   it("tmpHome creates a home that is removed on demand", () => {

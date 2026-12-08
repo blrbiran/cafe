@@ -1,9 +1,7 @@
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
+import { tempDir } from "./helpers.ts";
 
 /**
  * Round 86 (#319 Phase 2): replication position.
@@ -22,8 +20,7 @@ const cleanups: Array<() => void> = [];
 afterEach(() => { while (cleanups.length) cleanups.pop()!(); });
 
 function scratch() {
-  const home = mkdtempSync(join(tmpdir(), "cafe-origin-"));
-  cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+  const home = tempDir(cleanups, "cafe-origin-");
   return new Store(home);
 }
 

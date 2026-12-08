@@ -1,7 +1,7 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { WebSocket } from "ws";
 import { Methods } from "@cafe/protocol";
-import { barista, identity, startDaemon, waitFor } from "./helpers.ts";
+import { barista, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
 /**
  * Round 92: `setRoot` closed the old uplink *socket* but left its Peer open, so a frame that arrived
@@ -9,10 +9,7 @@ import { barista, identity, startDaemon, waitFor } from "./helpers.ts";
  * for a child Thread reached a Host that had already left it (the team-sessions "disconnect before
  * closure" flake: expected 'working', got 'done'). A superseded uplink must not dispatch anything.
  */
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 describe("superseded uplink", () => {
   it("drops frames that arrive on the old Root socket after setRoot", async () => {

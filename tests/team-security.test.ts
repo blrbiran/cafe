@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,13 +6,10 @@ import { WebSocket } from "ws";
 import { Peer } from "@cafe/protocol/peer";
 import { CafeClient } from "@cafe/protocol/client";
 import type { Router } from "../packages/daemon/src/router.ts";
-import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 
 // The v4-11 review found four authorization gaps. Each test here fails on the batch as shipped.
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 function firstMessage(addr: string, method: string, params: unknown): Promise<{ code?: string }> {
   return new Promise((resolve, reject) => {
@@ -474,7 +471,7 @@ describe("active Order identity", () => {
     await handles.get(first.orderId).heartbeat();
     await handles.get(first.orderId).decline("late decline");
     expect(d.daemon.thread(first.threadId)!.events.slice(beforeLateNoise)).toEqual([]);
-    const second = await c.ask({ body: "second turn", to: "worker", threadId: first.threadId, replace: true });
+    const second = await c.ask({ body: "second turn", to: "worker", threadId: first.threadId });
     await waitFor(() => handles.has(second.orderId));
     await expect(c.cancel(first.threadId, first.orderId)).rejects.toMatchObject({ code: "stale_order" });
     expect((d.daemon.registry.get(record!.agentId) as any)?.activeOrderId).toBe(second.orderId);
@@ -549,7 +546,7 @@ describe("linked parent authorization", () => {
     const parent = await c.ask({ body: "check release", to: "lead" });
     await untilClosed(c, parent.threadId, parent.orderId);
     await waitFor(() => !!childThreadId && d.daemon.thread(childThreadId)?.meta.status === "working");
-    const rejected = await attacker.client.ask({ body: "replace work", threadId: childThreadId!, replace: true }).catch((e: { code?: string }) => e);
+    const rejected = await attacker.client.ask({ body: "replace work", threadId: childThreadId!, replaceOrderId: d.daemon.thread(childThreadId!)!.meta.orderId }).catch((e: { code?: string }) => e);
     expect((rejected as { code?: string }).code).toBe("not_a_target");
     expect(d.daemon.thread(childThreadId!)?.meta.status).toBe("working");
     release();

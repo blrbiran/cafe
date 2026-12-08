@@ -1,8 +1,7 @@
-import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { FAST, identity, startDaemon, waitFor } from "./helpers.ts";
+import { FAST, identity, startDaemon, waitFor, tempDir } from "./helpers.ts";
 import { startEnrolledChild } from "./tls-helpers.ts";
 import { CafeClient } from "@cafe/protocol/client";
 import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
@@ -19,8 +18,7 @@ afterEach(async () => {
 type Created = { threadId: string; orderId: string; decision: { needsHuman?: boolean } };
 
 it.each(["direct", "retry", "stale", "revived"] as const)("handles a synchronized clarification with Root offline (%s)", async (mode) => {
-  const temp = mkdtempSync(join(tmpdir(), "cafe-clarification-direct-"));
-  cleanup.push(() => rmSync(temp, { recursive: true, force: true }));
+  const temp = tempDir(cleanup, "cafe-clarification-direct-");
   const home = (name: string) => {
     const dir = join(temp, name);
     mkdirSync(dir);

@@ -23,10 +23,6 @@ import { parseEnvelope } from "./store/core.ts";
  * invisible to the health page because it never showed as an import.
  */
 export const journalIoStats = { bytesRead: 0, prefixHashCalls: 0 };
-export function resetJournalIoStats(): void {
-  journalIoStats.bytesRead = 0;
-  journalIoStats.prefixHashCalls = 0;
-}
 
 export interface ImportReport {
   threadId: string;

@@ -1,19 +1,16 @@
-import { chmodSync, mkdtempSync, readFileSync, statSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, readFileSync, statSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { startDaemon } from "./helpers.ts";
+import { describe, expect, it } from "vitest";
+import { startDaemon, useCleanup, tempDir } from "./helpers.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
+const cleanup = useCleanup();
 
 const rotate = (addr: string, headers: Record<string, string>) =>
   fetch(`http://${addr}/api/operator/rotate`, { method: "POST", headers });
 
 describe("operator key recovery (#216)", () => {
   it("tightens a loose operator key instead of refusing to start", async () => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-operator-mode-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-operator-mode-");
     const first = await startDaemon("operator-mode", { home, mode: "root" });
     await first.stop();
     chmodSync(join(home, "operator.key"), 0o644);

@@ -1,8 +1,8 @@
 import { createServer } from "node:https";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { CafeClient } from "@cafe/protocol/client";
 import { generateCa, issueLeaf } from "../packages/daemon/src/tls/certs.ts";
-import { identity } from "./helpers.ts";
+import { identity, useCleanup } from "./helpers.ts";
 
 /**
  * Fail-closed check. It deliberately does not use `startDaemon`: `runDaemon` adds its own CA to the
@@ -10,10 +10,7 @@ import { identity } from "./helpers.ts";
  * reason. Here the server's leaf is signed by CA-A and the client is told to trust CA-B only.
  */
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (await cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 describe("CafeClient refuses an untrusted TLS peer", () => {
   it("rejects a leaf the configured CA did not sign", async () => {

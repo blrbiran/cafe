@@ -1,24 +1,18 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { describe, expect, it } from "vitest";
 import { Store } from "@cafe/daemon";
 import type { ThreadMeta } from "@cafe/protocol";
+import { useCleanup, tempDir } from "./helpers.ts";
 
 // v4-12: channel history and digests page by activity. Before this a reply on an old Thread that
 // fell outside the newest-N-by-creation window was invisible to observers and channel catch-up.
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 const meta = (id: string, createdAt: number, lastActivityAt: number) =>
   ({ threadId: id, createdAt, lastActivityAt, status: "done", channel: "default", orderId: `o-${id}`, turns: 1, targets: [], summary: id }) as unknown as ThreadMeta;
 
 describe("activity-ordered channel threads", () => {
   it("puts a recently active old Thread first and honours the after cursor", () => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-store-activity-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-store-activity-");
     const store = new Store(home);
     cleanup.push(() => store.close());
 
@@ -38,8 +32,7 @@ describe("activity-ordered channel threads", () => {
   });
 
   it("pages backwards by activity with the before cursor", () => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-store-activity-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-store-activity-");
     const store = new Store(home);
     cleanup.push(() => store.close());
     const now = Date.now();

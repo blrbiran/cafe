@@ -11,7 +11,7 @@ import { dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ulid } from "ulid";
 import { WebSocketServer } from "ws";
-import { CreateOrderParams, Methods, rosterDriftSummary, sameJson, TeamSpec, type ThreadEnvelope } from "@cafe/protocol";
+import { CreateOrderParams, Methods, PROTOCOL_VERSION, rosterDriftSummary, sameJson, TeamSpec, type ThreadEnvelope } from "@cafe/protocol";
 import { rosterDrift } from "./team-drift.ts";
 import { loadTeamMember, readCafeFile } from "@cafe/protocol/cafe-file";
 import { RpcError } from "@cafe/protocol/peer";
@@ -539,6 +539,12 @@ interface ApiContext {
 interface Route {
   method: string;
   path: string | RegExp;
+  /**
+   * v10 C6: the route needs the local operator credential; the dispatcher checks it before the
+   * handler runs, with this message. Declared on the route so the set of operator routes can be read
+   * from the table (`tests/api-routes.test.ts`).
+   */
+  operator?: string;
   handler: (c: ApiContext, match: RegExpExecArray) => unknown;
 }
 
@@ -553,7 +559,7 @@ const ROUTES: Route[] = [
     const root = daemon.isRoot
       ? {}
       : { root: daemon.config.root, rootOnline: daemon.rootOnline, rootConnected: daemon.rootConnected, rootLastSeenAt: daemon.rootLastSeen };
-    return send(res, 200, { ok: true, host: daemon.host, hostId: daemon.hostId, rootHostId: daemon.rootHostId, homeId: homeId(daemon.store.home), startedAt: daemon.startedAt, tls: daemon.tlsStatus(), isRoot: daemon.isRoot, pid: process.pid, version: daemon.version, features: [...daemon.features()], ...(daemon.isRoot ? {} : { rootFeatures: daemon.rootFeatureList() }), draining: daemon.isDraining, orderRecovery: daemon.orderRecovery, finalReplyAtBackfilled: daemon.finalReplyAtBackfilled, finalReportBackfilled: daemon.finalReportBackfilled, recoveredOpenOrders: daemon.recoveredOpenOrders, recoverySkippedMirrors: daemon.recoverySkippedMirrors, ...root, ...daemon.routerStatus(), metrics: daemon.metrics() });
+    return send(res, 200, { ok: true, host: daemon.host, hostId: daemon.hostId, rootHostId: daemon.rootHostId, homeId: homeId(daemon.store.home), startedAt: daemon.startedAt, tls: daemon.tlsStatus(), isRoot: daemon.isRoot, pid: process.pid, version: daemon.version, protocolVersion: PROTOCOL_VERSION, features: [...daemon.features()], ...(daemon.isRoot ? {} : { rootFeatures: daemon.rootFeatureList() }), draining: daemon.isDraining, orderRecovery: daemon.orderRecovery, finalReplyAtBackfilled: daemon.finalReplyAtBackfilled, finalReportBackfilled: daemon.finalReportBackfilled, recoveredOpenOrders: daemon.recoveredOpenOrders, recoverySkippedMirrors: daemon.recoverySkippedMirrors, ...root, ...daemon.routerStatus(), metrics: daemon.metrics() });
   } },
   // Round 90 (#319 v7 A1): the expensive counters live on their own route. `eventAuthorityMetrics()`
   // answers whole-table questions (event totals, replication lag); a liveness probe that polls every
@@ -602,17 +608,6 @@ const ROUTES: Route[] = [
     const fp = new (await import("node:crypto")).X509Certificate(current.cert).fingerprint256;
     return send(res, 200, { ok: true, fingerprint256: fp });
   } },
-  { method: "POST", path: "/api/tls/pins", handler: async ({ daemon, req, res }) => {
-    // Clear one peer's leaf-key pin so the next connection pins its current key (a deliberate
-    // reinstall, or a key that was replaced out of band). Pins are a hot setting: nothing the listener
-    // owns changes, so no restart is needed.
-    const { peer, clear } = await readJson(req);
-    if (typeof peer !== "string" || !peer) throw new RpcError("bad_request", "peer is required (host:port)");
-    if (clear !== true) throw new RpcError("bad_request", "only clearing a pin is supported; set clear: true");
-    delete daemon.config.security.tls.pins[peer];
-    saveConfig(daemon.config, daemon.store.home);
-    return send(res, 200, { ok: true, peer, pins: daemon.config.security.tls.pins });
-  } },
   { method: "GET", path: "/api/tls", handler: async ({ daemon, res }) => {
     // The trust anchor a person or a child Host needs to enrol: the CA and its fingerprint. Public
     // on purpose (a CA certificate is not a secret); the private key never appears here.
@@ -659,11 +654,7 @@ const ROUTES: Route[] = [
       join,
     });
   } },
-  { method: "POST", path: "/api/host/invites", handler: async ({ daemon, req, res }) => {
-    const operatorKey = req.headers["x-cafe-operator-key"];
-    if (!isLoopback(req) || typeof operatorKey !== "string" || !daemon.verifyOperatorCredential(operatorKey)) {
-      return send(res, 403, { error: "operator_required", message: "run `cafe host invite` on this Root using its local operator credential" });
-    }
+  { method: "POST", path: "/api/host/invites", operator: "run `cafe host invite` on this Root using its local operator credential", handler: async ({ daemon, req, res }) => {
     const body = await readJson(req);
     if (body.name !== undefined && typeof body.name !== "string") throw new RpcError("bad_request", "name must be a string");
     if (body.replaceHost !== undefined && typeof body.replaceHost !== "string") throw new RpcError("bad_request", "replaceHost must be a Host slug");
@@ -1049,8 +1040,7 @@ const ROUTES: Route[] = [
       operatorKey: typeof operatorKey === "string" ? operatorKey : undefined,
     }));
   } },
-  { method: "POST", path: /^\/api\/threads\/([^/]+)(?:\/orders\/([^/]+))?\/reply$/, handler: async ({ daemon, req, res }, match) => {
-    requireOperator(daemon, req, "operator replies require the local operator credential on the Order-owning Host");
+  { method: "POST", path: /^\/api\/threads\/([^/]+)(?:\/orders\/([^/]+))?\/reply$/, operator: "operator replies require the local operator credential on the Order-owning Host", handler: async ({ daemon, req, res }, match) => {
     const p = await readJson(req);
     const orderId = match[2] ?? p?.orderId;
     if (typeof orderId !== "string" || !orderId || typeof p?.agent !== "string" || !p.agent || typeof p.text !== "string") throw new RpcError("bad_request", "orderId, agent and text are required");
@@ -1060,8 +1050,7 @@ const ROUTES: Route[] = [
     daemon.kick(match[1]!);
     return send(res, 200, { ok: true });
   } },
-  { method: "POST", path: "/api/team-relocate", handler: async ({ daemon, req, res }) => {
-    requireOperator(daemon, req, "team relocation requires the local operator credential");
+  { method: "POST", path: "/api/team-relocate", operator: "team relocation requires the local operator credential", handler: async ({ daemon, req, res }) => {
     const input = await readJson(req);
     if (typeof input?.oldRosterDir !== "string" || !input.oldRosterDir || typeof input?.newRosterDir !== "string" || !input.newRosterDir) {
       throw new RpcError("bad_request", "oldRosterDir and newRosterDir are required");
@@ -1395,6 +1384,7 @@ async function api(daemon: Daemon, req: IncomingMessage, res: ServerResponse, ur
   const exact = EXACT_ROUTES.get(`${m} ${path}`) ?? EXACT_ROUTES.get(`* ${path}`);
   let match: RegExpExecArray | null = null;
   const route = exact ?? PATTERN_ROUTES.find((r) => (r.method === m || r.method === "*") && (match = (r.path as RegExp).exec(path)) !== null);
+  if (route?.operator) requireOperator(daemon, req, route.operator);
   if (route) await route.handler(c, match ?? ([path] as unknown as RegExpExecArray));
   // A handler that declines a method it does not serve (`/api/baristas` takes `*`) writes nothing; the
   // if-chain then fell through to its final 404, and so does this.

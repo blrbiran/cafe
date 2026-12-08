@@ -1,14 +1,11 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { request as httpRequest } from "node:http";
 import { WebSocket } from "ws";
-import { startDaemon } from "./helpers.ts";
+import { startDaemon, useCleanup } from "./helpers.ts";
 
 // Browser-facing protections (#65): a loopback request must not be usable by an arbitrary web page
 // (CSRF) and must not be readable through DNS rebinding. CLI/MCP traffic has no Origin and keeps working.
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 interface RawResponse {
   status: number;

@@ -1,3 +1,4 @@
+import { agentAddress } from "@cafe/protocol/names";
 import { delegationLine } from "../delegation.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -104,20 +105,6 @@ program
     if (!jsonOut()) for (const line of cancelWaitingLines(result)) console.log(`  ${line}`);
   });
 
-/** User-added aliases only (legacy names and the stable id are not display candidates). */
-function explicitAliases(aliases: string[] | undefined, hide: Array<string | undefined>): string[] {
-  const blocked = new Set(hide.filter(Boolean) as string[]);
-  return (aliases ?? []).filter((a) => a && !blocked.has(a));
-}
-
-/** `name#n@<host label>`: stable name/ordinal, current Host label (alias-first). */
-function displayAddress(a: AgentRecord, daemons: DaemonRecord[]): string {
-  const d = daemons.find((x) => x.host === a.host);
-  const host = d ? (explicitAliases(d.aliases, [d.host, d.displayName]).at(-1) ?? d.displayName ?? d.host) : a.host;
-  const at = a.address.indexOf("@");
-  const namePart = at >= 0 ? a.address.slice(0, at) : a.name;
-  return `${namePart}@${host}`;
-}
 
 program
   .command("agents")
@@ -128,7 +115,7 @@ program
     const lines = list
       .sort((a, b) => a.address.localeCompare(b.address))
       // #207: show the Thread an agent is on, the same projection the Teams page uses.
-      .map((a) => `${a.status.padEnd(7)} ${a.role.padEnd(8)} ${runsAs(a).padEnd(12)} ${displayAddress(a, snap.daemons).padEnd(28)} ${a.description}${a.scope.length ? ` [${a.scope.join(", ")}]` : ""}${a.currentThread ? `  ▶ ${a.currentThread}` : ""}${a.waitingFor ? `\n        ⏸ ${waitingText(a.address, a.waitingFor)}` : ""}`);
+      .map((a) => `${a.status.padEnd(7)} ${a.role.padEnd(8)} ${runsAs(a).padEnd(12)} ${agentAddress(a, snap.daemons).padEnd(28)} ${a.description}${a.scope.length ? ` [${a.scope.join(", ")}]` : ""}${a.currentThread ? `  ▶ ${a.currentThread}` : ""}${a.waitingFor ? `\n        ⏸ ${waitingText(a.address, a.waitingFor)}` : ""}`);
     out(lines.join("\n") || "(no agents)", list);
   });
 

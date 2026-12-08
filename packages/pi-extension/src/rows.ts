@@ -17,20 +17,6 @@ export function charWidth(cp: number): number {
   return 1;
 }
 
-/** Visible columns of a line, ignoring ANSI escapes. */
-export function visibleWidth(line: string): number {
-  let w = 0;
-  for (let i = 0; i < line.length;) {
-    ANSI.lastIndex = i;
-    const m = ANSI.exec(line);
-    if (m) { i += m[0].length; continue; }
-    const cp = line.codePointAt(i)!;
-    w += charWidth(cp);
-    i += cp > 0xffff ? 2 : 1;
-  }
-  return w;
-}
-
 /** Break one line into pieces of at most `width` columns; escapes are kept and never split. */
 function wrapLine(line: string, width: number): string[] {
   const out: string[] = [];

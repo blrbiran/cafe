@@ -606,9 +606,6 @@ Commands:
   forget <host>                   Root only: remove an offline machine and its
                                   agents from the network (conversations are
                                   kept; it reappears if it connects again)
-  pin [options] [peer]            list the per-peer leaf-key pins another Host
-                                  is held to (host:port); with --clear, forget
-                                  one
   help [command]                  display help for command
 
 === cafe host rename
@@ -671,17 +668,6 @@ Root only: remove an offline machine and its agents from the network
 (conversations are kept; it reappears if it connects again)
 
 Options:
-  -h, --help  display help for command
-
-=== cafe host pin
-Usage: cafe host pin [options] [peer]
-
-list the per-peer leaf-key pins another Host is held to (host:port); with
---clear, forget one
-
-Options:
-  --clear     forget this peer's pin so the next connection pins its current key
-              (TOFU again)
   -h, --help  display help for command
 
 === cafe agent

@@ -1,20 +1,14 @@
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { startDaemon } from "./helpers.ts";
+import { resolve } from "node:path";
+import { describe, expect, it } from "vitest";
+import { startDaemon, useCleanup, tempDir } from "./helpers.ts";
 
 // v4-8: `cafe host forget <host>` on the Root. Async spawn: the daemon lives in this process (§8 trap).
 const BIN = resolve(import.meta.dirname, "../packages/cli/bin/cafe.js");
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 function cafe(addr: string, ...args: string[]): Promise<{ status: number | null; stdout: string; stderr: string }> {
-  const home = mkdtempSync(join(tmpdir(), "cafe-cli-"));
-  cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+  const home = tempDir(cleanup, "cafe-cli-");
   return new Promise((res) => {
     const p = spawn(process.execPath, [BIN, ...args], { env: { ...process.env, CAFE_HOME: home, CAFE_DAEMON: addr, CAFE_TOKEN: "t0k" } });
     let stdout = "";

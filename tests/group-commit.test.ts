@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DatabaseSync } from "node:sqlite";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Store } from "../packages/daemon/src/store.ts";
 import { Peer } from "@cafe/protocol/peer";
 import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
 
@@ -77,5 +80,26 @@ describe("group commit", () => {
     expect((fatal.mock.calls[0]![0] as Error).message).toBe("forced group commit failure");
     await new Promise((r) => setTimeout(r, 100));
     expect(leaked).toEqual([]);
+  });
+
+  it("is fail-stop when SQLite drops the whole grouped transaction under a savepoint (v10 review I1)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "cafe-gc-lost-"));
+    const store = new Store(dir);
+    cleanup.push(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+    const failed = vi.fn();
+    store.onGroupFailed = failed;
+    const db = (store as unknown as { db: DatabaseSync }).db;
+    expect(() => store.group(() => store.transaction(() => {
+      // What SQLITE_FULL / IOERR do: the whole transaction is gone, not just the savepoint.
+      db.exec("ROLLBACK");
+      throw new Error("disk full");
+    }))).toThrow("disk full");
+    expect(failed).toHaveBeenCalledTimes(1);
+    expect(store.inGroup).toBe(false);
+    // The next write opens its own group instead of riding a transaction the old commit would close.
+    store.group(() => store.setKv("after", 1));
+    expect(store.inGroup).toBe(true);
+    store.commitGroup();
+    expect(store.getKv<number>("after")).toBe(1);
   });
 });

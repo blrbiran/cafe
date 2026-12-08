@@ -1,14 +1,11 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { keepAlive } from "@cafe/protocol/client";
-import { FAST, barista, customer, identity, startDaemon, waitFor } from "./helpers.ts";
+import { FAST, barista, customer, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
 // #130: `activeThreadId` was one field. With two Orders in flight the later one overwrote the
 // earlier, and cancelling the "current" one left the agent busy with no pointer at all. An agent now
 // keeps the set of Orders it is actually working on.
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 const current = async (addr: string, agentId: string): Promise<string[] | undefined> =>
   ((await (await fetch(`http://${addr}/api/agents`)).json()) as Array<{ agentId: string; currentThreads?: string[] }>)

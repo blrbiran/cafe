@@ -1,9 +1,7 @@
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
+import { tempDir } from "./helpers.ts";
 
 /**
  * Round 90 (#319 v7 A2/A3): the derived tables (`events_totals`, `origin_seq_max`) must equal a
@@ -15,8 +13,7 @@ const cleanups: Array<() => void> = [];
 afterEach(() => { while (cleanups.length) cleanups.pop()!(); });
 
 function scratch() {
-  const home = mkdtempSync(join(tmpdir(), "cafe-totals-"));
-  cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+  const home = tempDir(cleanups, "cafe-totals-");
   const store = new Store(home);
   cleanups.push(() => store.close());
   return store;

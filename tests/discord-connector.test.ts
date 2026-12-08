@@ -4,12 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createDiscordConnector, chunkText, filterReason, followAndSend, readConfig, recover, useReason, type DiscordPlatform, type PlatformMessage } from "../packages/connector/src/discord-core.ts";
 import { createConnectorContext } from "../packages/connector/src/sdk.ts";
 import { Outbox } from "../packages/connector/src/state.ts";
 import { createDiscordJsPlatform, downloadDiscordAttachment } from "../packages/connector/src/discordjs.ts";
-import { barista, identity, startDaemon, waitFor } from "./helpers.ts";
+import { barista, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
 it("disables redirects for Discord attachment downloads", async () => {
   const attachment = { id: "a1", name: "notes.txt", url: "https://cdn.discordapp.com/attachments/1/notes.txt", size: 5 };
@@ -22,10 +22,7 @@ it("disables redirects for Discord attachment downloads", async () => {
   expect(new TextDecoder().decode(result.bytes)).toBe("notes");
 });
 
-const cleanups: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanups.length) await cleanups.pop()!();
-});
+const cleanups = useCleanup();
 
 describe("discord.js adapter", () => {
   /**

@@ -1,14 +1,11 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { mkdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { TeamSpec, describeRosterChange, type TeamRosterUpdate } from "@cafe/protocol";
 import { CafeClient } from "@cafe/protocol/client";
-import { identity, startDaemon, waitFor } from "./helpers.ts";
+import { identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 // #189 criterion 4: a member removed or changed by a roster saw no source. The note now names the
 // Host and roster directory that published it.

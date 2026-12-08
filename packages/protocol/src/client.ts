@@ -1,3 +1,4 @@
+import { isLoopbackAddr } from "./urls.ts";
 import * as nodeTls from "node:tls";
 import { daemonWsUrl } from "./urls.ts";
 import {
@@ -76,8 +77,7 @@ function newProof(): string {
 
 /** A local Daemon restarts in seconds (launchd, `cafe daemon start`); do not leave its Agents waiting 30 s. */
 export function defaultReconnectMaxMs(daemon: string): number {
-  const host = daemon.replace(/:\d+$/, "").replace(/^\[|\]$/g, "");
-  return host === "127.0.0.1" || host === "localhost" || host === "::1" ? 5_000 : 30_000;
+  return isLoopbackAddr(daemon) ? 5_000 : 30_000;
 }
 
 export interface OrderHandle {

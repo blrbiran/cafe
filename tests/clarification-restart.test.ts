@@ -1,17 +1,14 @@
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { TeamSpec } from "@cafe/protocol";
-import { barista, identity, startDaemon, waitFor } from "./helpers.ts";
+import { barista, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 import { readFileSync, existsSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 
 // #208: a member that restarts keeps its roster identity but gets a new agentId. The human's answer
 // to its clarification was keyed on the old agentId, so it became a permanent `requester_offline`
 // even though the same member (team/channel/name) was back online.
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 describe("a clarification stays answerable after the asker restarts (#208)", () => {
   it("accepts the answer for the restarted member with the same roster identity", async () => {

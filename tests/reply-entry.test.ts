@@ -1,13 +1,10 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseAttachMarkers } from "../packages/cli/src/artifacts.ts";
-import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 async function upload(addr: string, name: string, body: string) {
   const res = await fetch(`http://${addr}/api/artifacts?name=${encodeURIComponent(name)}&mime=text/plain`, { method: "POST", body });

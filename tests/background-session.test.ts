@@ -1,18 +1,14 @@
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { isBackgroundSession, runSessionHost } from "../packages/cli/src/bridge/session-host.ts";
-import { startDaemon, waitFor } from "./helpers.ts";
+import { startDaemon, waitFor, useCleanup, tempDir } from "./helpers.ts";
 
 // A Claude Code session started in the background (`claude --bg`, no terminal attached) still registers
 // an Agent; on the Agents page it looked like a stale record nobody could find. Mark it.
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 const table: Record<number, { ppid: number; command: string }> = {
   100: { ppid: 50, command: "claude" },
@@ -45,8 +41,7 @@ describe("background Claude Code sessions", () => {
   it("registers the Agent as background so the Agents page can say so", async () => {
     const root = await startDaemon("root", { mode: "root" });
     cleanup.push(root.stop);
-    const dir = mkdtempSync(join(tmpdir(), "cafe-bg-"));
-    cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+    const dir = tempDir(cleanup, "cafe-bg-");
     writeFileSync(join(dir, ".cafe"), "name: bgsession\ndescription: runs in the background\n");
     const host = await runSessionHost({ agent: "claude", dir, daemon: root.addr, pid: 4242, background: true, send: () => {}, log: () => {} });
     cleanup.push(host.stop);

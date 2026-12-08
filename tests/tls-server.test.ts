@@ -1,10 +1,9 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { httpsRequest } from "./tls-helpers.ts";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { generateCa } from "../packages/daemon/src/tls/certs.ts";
-import { startDaemon } from "./helpers.ts";
+import { startDaemon, useCleanup, tempDir } from "./helpers.ts";
 import { once } from "node:events";
 import WebSocket from "ws";
 import { CURRENT_FEATURES, Methods, PROTOCOL_VERSION } from "@cafe/protocol";
@@ -16,15 +15,11 @@ import { Peer } from "@cafe/protocol/peer";
  * must fail — there is no fallback.
  */
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (await cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 /** A Root that generates its own CA and leaf on start, as a real Root does. */
 async function tlsDaemon() {
-  const home = mkdtempSync(join(tmpdir(), "cafe-tls-"));
-  cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+  const home = tempDir(cleanup, "cafe-tls-");
   const d = await startDaemon("tls", { home, mode: "root", config: { security: { mode: "tls", tls: { port: 0 } } } });
   cleanup.push(d.stop);
   const ca = readFileSync(join(home, "tls", "ca.crt"), "utf8");
@@ -106,8 +101,7 @@ describe("TLS listener", () => {
   }, 30_000);
 
   it("fails startup, rather than starting plaintext, when the configured CA fingerprint does not match", async () => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-tls-badpin-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-tls-badpin-");
     const err = await startDaemon("tls", {
       home,
       mode: "root",

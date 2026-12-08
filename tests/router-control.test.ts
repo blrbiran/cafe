@@ -1,13 +1,10 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { AgentRecord, Order, RoutingHint } from "@cafe/protocol";
 import { loadConfig } from "@cafe/daemon";
 import { LlmRouter, RulesRouter } from "../packages/daemon/src/router.ts";
-import { startDaemon } from "./helpers.ts";
+import { startDaemon, useCleanup } from "./helpers.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 const rec = (id: string, name: string): AgentRecord => ({
   name,

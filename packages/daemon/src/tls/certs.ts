@@ -38,8 +38,8 @@ export function publicKeyOf(certPem: string | undefined): string | undefined {
 
 /**
  * The stable identity of a leaf: SHA-256 over its SPKI, in Node's `AA:BB:…` form. A renewal keeps
- * this value; the certificate fingerprint changes. Per-peer pins name this, so rotation is invisible
- * to a peer that already trusts the Host.
+ * this value; the certificate fingerprint changes. The Host binding recorded at enrolment names this,
+ * so rotation is invisible to a peer that already trusts the Host.
  */
 export function keyFingerprintOf(certPem: string): string {
   return spkiFingerprint(new X509Certificate(certPem).publicKey.export({ type: "spki", format: "der" }));
@@ -65,11 +65,6 @@ export function verifyHostRenewal(publicKeyPem: string, hostId: string, nonce: s
   } catch {
     return false;
   }
-}
-
-/** `keyFingerprintOf` from a certificate's DER (`PeerCertificate.raw` in a TLS callback). */
-export function keyFingerprintFromRaw(certDer: Buffer): string {
-  return spkiFingerprint(new X509Certificate(certDer).publicKey.export({ type: "spki", format: "der" }));
 }
 
 function spkiFingerprint(spkiDer: Buffer): string {
@@ -218,9 +213,8 @@ export function issuedBy(caPem: string, leafPem: string): boolean {
  * names require.
  *
  * `key` is the leaf's existing private key (PEM) or public key (SPKI PEM) when a **renewal** must
- * keep its identity: a fresh key would change what the per-peer pin names, and every peer that
- * already pinned this Host would refuse the renewed leaf — fail-closed, so there is no rescue
- * (v4-6 §5 A/B). With no `key`, this is a first issuance and a new key pair is generated.
+ * keep its identity: a fresh key would change the key fingerprint bound at enrolment, and every
+ * peer would refuse the renewed leaf — fail-closed, so only re-enrolment rescues it (v4-6 §5 A/B). With no `key`, this is a first issuance and a new key pair is generated.
  *
  * RSA costs ~23% more handshake CPU than ECDSA P-256 (spec §2), which is paid once per connection
  * and per reconnect; cafe keeps one long-lived WebSocket, so steady-state cost is unchanged.

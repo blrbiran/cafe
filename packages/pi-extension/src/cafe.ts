@@ -1,11 +1,14 @@
+import { isLoopbackAddr } from "@cafe/protocol/urls";
+import { uploadAttachment as uploadFile } from "@cafe/protocol/artifacts";
+import { localDaemonAddr } from "@cafe/protocol/local-daemon";
 import { spawn } from "node:child_process";
-import { mkdirSync, renameSync, writeFileSync, existsSync, readFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { mkdirSync, renameSync, writeFileSync, existsSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { compactHistoryText, declineStartedNote, DEFAULT_PORT, DIALOG_STEER_TEXT, describeRosterChange, digestThreadLine, headlessDialogCancellationText, orderReplyView, waitingText, type AgentRecord, type Attachment, type ChannelDigest, type Order, type ThreadEnvelope, type WaitingFor } from "@cafe/protocol";
+import { compactHistoryText, declineStartedNote, DIALOG_STEER_TEXT, describeRosterChange, digestThreadLine, headlessDialogCancellationText, orderReplyView, waitingText, type AgentRecord, type Attachment, type ChannelDigest, type Order, type ThreadEnvelope, type WaitingFor } from "@cafe/protocol";
 import { loadAgentIdentity, loadTeamMember, managedAgentResumeStore, readCafeFile } from "@cafe/protocol/cafe-file";
 import { discoverRoster } from "./roster.ts";
 import { objectParams, paramKeys, strictTool, strictToolProblem } from "./params.ts";
@@ -43,7 +46,7 @@ export function noteLine(text: string): string {
 }
 
 export function daemonAddr(): string {
-  return process.env.CAFE_DAEMON ?? `127.0.0.1:${DEFAULT_PORT}`;
+  return localDaemonAddr();
 }
 
 async function healthy(addr: string): Promise<boolean> {
@@ -56,17 +59,8 @@ async function healthy(addr: string): Promise<boolean> {
 }
 
 /** Reply attachments are uploaded to the local daemon first, then referenced by metadata (v4-1 phase 2). */
-async function uploadAttachment(path: string): Promise<Attachment> {
-  if (!existsSync(path)) throw new Error(`attachment not found: ${path}`);
-  const name = basename(path);
-  const res = await fetch(`http://${daemonAddr()}/api/artifacts?name=${encodeURIComponent(name)}&mime=application/octet-stream`, {
-    method: "POST",
-    body: readFileSync(path),
-    headers: process.env.CAFE_TOKEN ? { authorization: `Bearer ${process.env.CAFE_TOKEN}` } : {},
-  });
-  const body = (await res.json().catch(() => ({}))) as { attachment?: Attachment; error?: string; message?: string };
-  if (!res.ok || !body.attachment) throw new Error(`upload ${path} failed: ${body.error ?? res.status}: ${body.message ?? ""}`.trim());
-  return body.attachment;
+function uploadAttachment(path: string): Promise<Attachment> {
+  return uploadFile((p, init) => fetch(`http://${daemonAddr()}${p}`, init), path, { token: process.env.CAFE_TOKEN, missing: (f) => `attachment not found: ${f}` });
 }
 
 /** The `cafe` CLI entry: the installed `@cafe/cli`, else the sibling workspace package. */
@@ -88,8 +82,7 @@ function cafeCliPath(): string {
  */
 export async function ensureDaemon(addr = daemonAddr(), timeoutMs = 5000): Promise<boolean> {
   if (await healthy(addr)) return true;
-  const host = addr.split(":")[0];
-  if (host !== "127.0.0.1" && host !== "localhost") return false;
+  if (!isLoopbackAddr(addr)) return false;
   const cli = cafeCliPath();
   // Under oh-my-pi (Bun) process.execPath is the omp binary itself: start the daemon with Node.
   const node = process.versions.bun ? (process.env.CAFE_NODE ?? "node") : process.execPath;
@@ -116,24 +109,6 @@ export function runAborted(messages: readonly unknown[]): boolean {
     if (m?.role === "assistant") return m.stopReason === "aborted";
   }
   return false;
-}
-
-/** Text of the last assistant message in a run's messages. */
-export function lastAssistantText(messages: readonly unknown[]): string | undefined {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i] as { role?: string; content?: unknown };
-    if (m?.role !== "assistant") continue;
-    if (typeof m.content === "string") return m.content;
-    if (Array.isArray(m.content)) {
-      const text = m.content
-        .filter((c: { type?: string }) => c?.type === "text")
-        .map((c: { text?: string }) => c.text ?? "")
-        .join("")
-        .trim();
-      if (text) return text;
-    }
-  }
-  return undefined;
 }
 
 /** v4-28 (#297): one assistant message's text in an Order run, as the extension recorded it. */

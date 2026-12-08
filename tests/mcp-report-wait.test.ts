@@ -1,17 +1,14 @@
 import { PassThrough } from "node:stream";
 import { createInterface } from "node:readline";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { keepAlive } from "@cafe/protocol/client";
 import { runMcp } from "../packages/cli/src/mcp.ts";
-import { barista, identity, startDaemon } from "./helpers.ts";
+import { barista, identity, startDaemon, useCleanup } from "./helpers.ts";
 
 // #120 (round 60): cafe_ask returned "Ask a follow-up" the moment the front door closed its Order
 // after delegating; the result report that followed never reached the caller. It now waits for the
 // report within the same wait budget, and says the work is still running when the budget ends.
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 function mcpClient(base: string, maxWaitS: number) {
   const input = new PassThrough();

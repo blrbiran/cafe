@@ -1,18 +1,16 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCafe } from "./cli-runner.ts";
-import { startDaemon } from "./helpers.ts";
+import { startDaemon, useCleanup, tempDir } from "./helpers.ts";
 import { copyOfSyncedRoot, type SyncedRoster } from "../packages/cli/src/team-roster.ts";
 import { teamRosterChecks } from "../packages/cli/src/doctor.ts";
 
 /** v4-31 (#301/#302): the CLI shows the running team, lists how the file differs, and finds the root. */
-const cleanup: Array<() => unknown> = [];
-afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
+const cleanup = useCleanup();
 
 const run = (cwd: string, home: string, addr: string, ...args: string[]) => runCafe(args, { cwd, addr, env: { CAFE_HOME: home } });
 
@@ -23,8 +21,7 @@ const monRead = "{ name: mon, duty: monitor, dir: notes, observer: true, access:
 const dev2 = "{ name: dev2, duty: developer, mode: tui, dir: dev2 }";
 
 it("explains that an older daemon cannot preview a sync and never retries the write (#318)", async () => {
-  const home = mkdtempSync(join(tmpdir(), "cafe-sync-preview-"));
-  cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+  const home = tempDir(cleanup, "cafe-sync-preview-");
   writeFileSync(join(home, ".cafe"), roster([orch, monWrite]));
   mkdirSync(join(home, "notes"));
 
@@ -32,7 +29,7 @@ it("explains that an older daemon cannot preview a sync and never retries the wr
   const server = createServer(async (req, res) => {
     res.setHeader("content-type", "application/json");
     if (req.method === "GET" && req.url === "/api/health") {
-      return res.end(JSON.stringify({ ok: true, host: "older-host", version: "0.2.0", features: ["teams", "team-sessions"] }));
+      return res.end(JSON.stringify({ ok: true, host: "older-host", version: "0.2.0", protocolVersion: 2, features: ["teams", "team-sessions"] }));
     }
     if (req.method === "GET" && req.url === "/api/team-rosters") return res.end("[]");
     if (req.method !== "GET") {

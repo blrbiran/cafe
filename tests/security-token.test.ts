@@ -1,16 +1,13 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { request as httpRequest } from "node:http";
-import { startDaemon } from "./helpers.ts";
+import { startDaemon, useCleanup } from "./helpers.ts";
 
 /**
  * Remote authentication (v4-6 §3.6): the token comes from `Authorization: Bearer` only. A `?token=`
  * query string puts the secret into logs, shell history and every proxy in between.
  */
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (await cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 function remote(addr: string, path: string, headers: Record<string, string> = {}): Promise<{ status: number; body: string }> {
   const port = Number(addr.split(":")[1]);

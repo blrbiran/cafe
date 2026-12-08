@@ -2,7 +2,7 @@ import { workerBaseEnv, workerEnv } from "./proc/worker-env.ts";
 import { defaultCliBin, defaultExtensionPath } from "./paths.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, type Stats } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadIdentity } from "@cafe/protocol/cafe-file";
@@ -636,13 +636,31 @@ export class Supervisor {
     return this.list().filter((w) => w.dir === dir && !w.member);
   }
 
+  /**
+   * The applied team states. #319 v10 A6 (review I4): parsed and migrated once per file version — the
+   * cache is keyed by the file's stat signature (size, mtime, inode), so a change made by anyone else
+   * is read as before — and every caller gets its own copy, because callers edit the result and
+   * write it back. Read on every Agent registration and team operation (51 call sites).
+   */
   private syncStates(): Record<string, TeamSyncState> {
-    if (!existsSync(this.teamSyncFile)) return {};
-    const states = JSON.parse(readFileSync(this.teamSyncFile, "utf8")) as Record<string, TeamSyncState>;
-    if (!states || typeof states !== "object" || Array.isArray(states)) throw new Error(`invalid team sync state in ${this.teamSyncFile}`);
-    for (const [dir, state] of Object.entries(states)) states[dir] = this.migrateSyncState(state);
-    return states;
+    let stat: Stats;
+    try {
+      stat = statSync(this.teamSyncFile);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+      throw error;
+    }
+    const signature = `${stat.size}:${stat.mtimeMs}:${stat.ino}`;
+    if (this.syncCache?.signature !== signature) {
+      const states = JSON.parse(readFileSync(this.teamSyncFile, "utf8")) as Record<string, TeamSyncState>;
+      if (!states || typeof states !== "object" || Array.isArray(states)) throw new Error(`invalid team sync state in ${this.teamSyncFile}`);
+      for (const [dir, state] of Object.entries(states)) states[dir] = this.migrateSyncState(state);
+      this.syncCache = { signature, states };
+    }
+    return structuredClone(this.syncCache.states);
   }
+
+  private syncCache?: { signature: string; states: Record<string, TeamSyncState> };
 
   /**
    * v4-32 (#311): an old state says only `wanted`, written by eight different paths. Nothing that is
@@ -701,6 +719,9 @@ export class Supervisor {
 
   private writeSyncStates(states: Record<string, TeamSyncState>): void {
     writeAtomic(this.teamSyncFile, JSON.stringify(states, null, 2), true);
+    // The next read re-stats; dropping the cache only after a successful write keeps a failed write
+    // from leaving memory ahead of the file.
+    this.syncCache = undefined;
   }
 
   private registrationChanged(before: TeamSpec, old: TeamMember, after: TeamSpec, next: TeamMember): boolean {

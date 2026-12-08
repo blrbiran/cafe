@@ -1,14 +1,13 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import type { Peer } from "@cafe/protocol/peer";
 import { TeamSpec } from "@cafe/protocol";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startDaemon, waitFor } from "./helpers.ts";
+import { startDaemon, waitFor, useCleanup } from "./helpers.ts";
 import { enrollTestChild } from "./tls-helpers.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
+const cleanup = useCleanup();
 
 const spec = (duty: string) => TeamSpec.parse({
   name: "shop",

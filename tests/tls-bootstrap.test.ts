@@ -2,11 +2,11 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { request as httpsPostRequest } from "node:https";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import type { Peer } from "@cafe/protocol/peer";
 import { fingerprintOf } from "../packages/daemon/src/tls/certs.ts";
-import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup, tempDir } from "./helpers.ts";
 
 /**
  * CA bootstrap in `runDaemon` (v4-6 §3.3):
@@ -17,10 +17,7 @@ import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "
  *   silently enrols on its own when the Root later appears.
  */
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (await cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 /** Redeem an invite over Root TLS and install the child's cert/key before it starts. */
 async function enrollChild(root: { home: string; addr: string; server: { tlsPort?: number } }, rootHostId: string, childHome: string, childHost: string) {
@@ -60,8 +57,7 @@ async function enrollChild(root: { home: string; addr: string; server: { tlsPort
 
 describe("CA bootstrap", () => {
   it("a standalone daemon creates a local CA and still starts", async () => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-ca-standalone-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-ca-standalone-");
     // Opt into TLS: the test helper defaults to plaintext (production defaults to TLS).
     const d = await startDaemon("alone", { home, config: { security: { mode: "tls", tls: { port: 0 } } } });
     cleanup.push(d.stop);
@@ -74,8 +70,7 @@ describe("CA bootstrap", () => {
   // and runtimeConfig() (running = actual fingerprint) reported a permanent "hot change not applied"
   // that `cafe config apply` could never clear.
   it("backfills the CA fingerprint into config.yml for a Root upgraded with an existing CA (#263)", async () => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-ca-backfill-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-ca-backfill-");
     // Start once with TLS so a CA is created and the fingerprint is written.
     const first = await startDaemon("upgraded", { home, mode: "root", config: { security: { mode: "tls", tls: { port: 0 } } } });
     const actual = readFileSync(join(home, "tls", "ca.crt"), "utf8");
@@ -175,8 +170,7 @@ describe("CA bootstrap", () => {
   it("keeps an old child certificate local and gives both re-enrollment steps in Doctor", async () => {
     const root = await startDaemon("legacy-root", { mode: "root", config: { security: { mode: "tls", tls: { port: 0 } } } });
     cleanup.push(root.stop);
-    const childHome = mkdtempSync(join(tmpdir(), "cafe-ca-legacy-child-"));
-    cleanup.push(() => rmSync(childHome, { recursive: true, force: true }));
+    const childHome = tempDir(cleanup, "cafe-ca-legacy-child-");
     const ca = readFileSync(join(root.home, "tls", "ca.crt"), "utf8");
     const leaf = await root.daemon.tlsContext!.issue!(["legacy-child", "127.0.0.1", "localhost"]);
     const { mkdirSync } = await import("node:fs");

@@ -1,14 +1,13 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, expect, it } from "vitest";
+import { expect, it } from "vitest";
 import { TeamSpec } from "@cafe/protocol";
 import { CafeClient } from "@cafe/protocol/client";
 import { teamResumeStore } from "../packages/pi-extension/src/cafe.ts";
-import { customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
+const cleanup = useCleanup();
 
 // #292: the front door's real conclusion is its result report (`order.reported`), but the list and
 // `--json` meta only carried `replies` — the last interim progress. The report has its own field.

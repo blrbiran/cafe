@@ -1,17 +1,13 @@
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { startDaemon } from "./helpers.ts";
+import { describe, expect, it } from "vitest";
+import { startDaemon, useCleanup, tempDir } from "./helpers.ts";
 import { doctorSummary } from "../packages/cli/src/doctor.ts";
 
 const BIN = resolve(import.meta.dirname, "../packages/cli/bin/cafe.js");
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 function doctor(cwd: string, home: string, addr: string, userHome: string, ...args: string[]): Promise<{ status: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
@@ -31,8 +27,7 @@ describe("cafe doctor", () => {
   it("passes the checks it can verify and points at the next command", async () => {
     const root = await startDaemon("root", { mode: "root" });
     cleanup.push(root.stop);
-    const tmp = mkdtempSync(join(tmpdir(), "cafe-doc-"));
-    cleanup.push(() => rmSync(tmp, { recursive: true, force: true }));
+    const tmp = tempDir(cleanup, "cafe-doc-");
     const cwd = join(tmp, "work");
     const home = join(tmp, "cafe-home");
     const userHome = join(tmp, "user-home");
@@ -65,8 +60,7 @@ describe("cafe doctor", () => {
   it("identifies a valid team roster and points to its status command", async () => {
     const root = await startDaemon("root", { mode: "root" });
     cleanup.push(root.stop);
-    const cwd = mkdtempSync(join(tmpdir(), "cafe-team-doc-"));
-    cleanup.push(() => rmSync(cwd, { recursive: true, force: true }));
+    const cwd = tempDir(cleanup, "cafe-team-doc-");
     writeFileSync(join(cwd, ".cafe"), "name: widgets\nteam:\n  members:\n    - { name: lead, duty: orchestrator }\n    - { name: reviewer }\n");
     const nested = join(cwd, "docs");
     mkdirSync(nested);
@@ -80,8 +74,7 @@ describe("cafe doctor", () => {
   it("tells a directory without .cafe to run cafe init", async () => {
     const root = await startDaemon("root", { mode: "root" });
     cleanup.push(root.stop);
-    const tmp = mkdtempSync(join(tmpdir(), "cafe-doc-"));
-    cleanup.push(() => rmSync(tmp, { recursive: true, force: true }));
+    const tmp = tempDir(cleanup, "cafe-doc-");
     const cwd = join(tmp, "work");
     const userHome = join(tmp, "user-home");
     mkdirSync(cwd, { recursive: true });
@@ -91,7 +84,7 @@ describe("cafe doctor", () => {
     expect(r.stdout).toContain("cafe init");
   });
 
-  it("warns when the running daemon does not advertise features (v4-12)", async () => {
+  it("fails with the upgrade steps when the running daemon speaks another protocol (Round 94)", async () => {
     const server = createServer((req, res) => {
       const url = req.url ?? "/";
       res.setHeader("content-type", "application/json");
@@ -103,8 +96,7 @@ describe("cafe doctor", () => {
     cleanup.push(() => new Promise<void>((r) => server.close(() => r())));
     const addr = `127.0.0.1:${(server.address() as { port: number }).port}`;
 
-    const tmp = mkdtempSync(join(tmpdir(), "cafe-doc-"));
-    cleanup.push(() => rmSync(tmp, { recursive: true, force: true }));
+    const tmp = tempDir(cleanup, "cafe-doc-");
     const cwd = join(tmp, "work");
     const home = join(tmp, "cafe-home");
     const userHome = join(tmp, "user-home");
@@ -114,15 +106,15 @@ describe("cafe doctor", () => {
     writeFileSync(join(cwd, ".cafe"), "name: widgets\ndescription: answers widget questions\n");
 
     const r = await doctor(cwd, home, addr, userHome);
-    expect(r.stdout).toContain("does not advertise features");
+    expect(r.stdout).toContain("protocol_mismatch: oldbox (cafe 0.1.5) speaks protocol 1");
+    expect(r.stdout).toContain("npm i -g @blrbiran/cafe@latest");
   });
 
   // #262: the CLI used to forward only tls/tls-links/barista/root from /api/doctor and drop every
   // other check, so a stale Web build or a pending config printed "all checks passed". Every daemon
   // check must appear (de-duplicated by name, the more severe one winning).
   it("forwards every daemon check instead of whitelisting a few (#262)", async () => {
-    const tmp = mkdtempSync(join(tmpdir(), "cafe-doc-"));
-    cleanup.push(() => rmSync(tmp, { recursive: true, force: true }));
+    const tmp = tempDir(cleanup, "cafe-doc-");
     const home = join(tmp, "cafe-home");
     mkdirSync(home, { recursive: true });
     // A daemon that reports what the CLI cannot compute locally: a pending config change and a stale
@@ -130,7 +122,7 @@ describe("cafe doctor", () => {
     const fake = createServer((req, res) => {
       res.setHeader("content-type", "application/json");
       if ((req.url ?? "").startsWith("/api/health")) {
-        return res.end(JSON.stringify({ ok: true, host: "hub", version: "0.2.0", isRoot: true, features: [] }));
+        return res.end(JSON.stringify({ ok: true, host: "hub", version: "0.2.0", protocolVersion: 2, isRoot: true, features: [] }));
       }
       if ((req.url ?? "").startsWith("/api/doctor")) {
         return res.end(JSON.stringify({
@@ -169,8 +161,7 @@ describe("cafe doctor", () => {
   });
 
   it("fails when the daemon cannot be reached", async () => {
-    const tmp = mkdtempSync(join(tmpdir(), "cafe-doc-"));
-    cleanup.push(() => rmSync(tmp, { recursive: true, force: true }));
+    const tmp = tempDir(cleanup, "cafe-doc-");
     const r = await doctor(tmp, join(tmp, "cafe-home"), "127.0.0.1:9", join(tmp, "user-home"));
     expect(r.status).toBe(1);
     expect(r.stdout).toMatch(/daemon[\s\S]*fail/);
@@ -190,8 +181,7 @@ describe("cafe doctor", () => {
     await new Promise<void>((ok) => fake.listen(0, "127.0.0.1", () => ok()));
     cleanup.push(() => new Promise<void>((ok) => fake.close(() => ok())));
     const port = (fake.address() as { port: number }).port;
-    const tmp = mkdtempSync(join(tmpdir(), "cafe-doc-"));
-    cleanup.push(() => rmSync(tmp, { recursive: true, force: true }));
+    const tmp = tempDir(cleanup, "cafe-doc-");
     const home = join(tmp, "cafe-home");
     mkdirSync(home, { recursive: true });
     writeFileSync(join(home, "config.yml"), `port: 0\nroot: 127.0.0.1:${port}\ntoken: t0k\nsecurity:\n  mode: plaintext\n`);
@@ -214,8 +204,7 @@ describe("cafe doctor", () => {
   it("reports a /cafe command file it does not own", async () => {
     const root = await startDaemon("root", { mode: "root" });
     cleanup.push(root.stop);
-    const tmp = mkdtempSync(join(tmpdir(), "cafe-doc-"));
-    cleanup.push(() => rmSync(tmp, { recursive: true, force: true }));
+    const tmp = tempDir(cleanup, "cafe-doc-");
     const cwd = join(tmp, "work");
     const home = join(tmp, "cafe-home");
     const userHome = join(tmp, "user-home");
@@ -237,8 +226,7 @@ describe("cafe doctor", () => {
 // #81A: `cafe doctor` said nothing about TLS, so "connected, but in plaintext" could not be seen.
 describe("cafe doctor reports TLS (#81A)", () => {
   function dirs() {
-    const tmp = mkdtempSync(join(tmpdir(), "cafe-doc-tls-"));
-    cleanup.push(() => rmSync(tmp, { recursive: true, force: true }));
+    const tmp = tempDir(cleanup, "cafe-doc-tls-");
     const cwd = join(tmp, "work");
     const userHome = join(tmp, "user-home");
     mkdirSync(cwd, { recursive: true });
@@ -268,8 +256,7 @@ describe("cafe daemon status shows TLS (#81A)", () => {
   it("prints the TLS port and whether daemon links use wss", async () => {
     const root = await startDaemon("root", { mode: "root", config: { security: { mode: "tls", tls: { port: 0 } } } });
     cleanup.push(root.stop);
-    const tmp = mkdtempSync(join(tmpdir(), "cafe-status-tls-"));
-    cleanup.push(() => rmSync(tmp, { recursive: true, force: true }));
+    const tmp = tempDir(cleanup, "cafe-status-tls-");
     const r = await new Promise<{ stdout: string }>((done) => {
       const p = spawn(process.execPath, [BIN, "daemon", "status"], { env: { ...process.env, CAFE_HOME: tmp, CAFE_DAEMON: root.addr, CAFE_TOKEN: "t0k" } });
       let stdout = "";
@@ -294,8 +281,7 @@ describe("cafe doctor on a TLS machine", () => {
     return { hits, port: (fake.address() as { port: number }).port };
   }
   function tlsHome(rootPort: number) {
-    const tmp = mkdtempSync(join(tmpdir(), "cafe-doc-tls-"));
-    cleanup.push(() => rmSync(tmp, { recursive: true, force: true }));
+    const tmp = tempDir(cleanup, "cafe-doc-tls-");
     const home = join(tmp, "cafe-home");
     mkdirSync(home, { recursive: true });
     writeFileSync(join(home, "config.yml"), `port: 0\nroot: 127.0.0.1:${rootPort}\ntoken: t0k\nsecurity:\n  mode: tls\n`);
@@ -329,8 +315,7 @@ describe("cafe doctor on a TLS machine", () => {
     cleanup.push(child.stop);
     const until = Date.now() + 10_000;
     while (!root.daemon.tlsStatus().refused && Date.now() < until) await new Promise((r) => setTimeout(r, 100));
-    const tmp = mkdtempSync(join(tmpdir(), "cafe-doc-"));
-    cleanup.push(() => rmSync(tmp, { recursive: true, force: true }));
+    const tmp = tempDir(cleanup, "cafe-doc-");
     const userHome = join(tmp, "user-home");
     mkdirSync(userHome, { recursive: true });
     const r = await doctor(tmp, join(tmp, "cafe-home"), root.addr, userHome);

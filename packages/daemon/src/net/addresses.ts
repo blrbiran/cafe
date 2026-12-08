@@ -119,22 +119,3 @@ export function verifiedDialAddress(pinned: string | undefined, known: string | 
   if (known && tlsNetwork && known.startsWith("ws://")) return undefined;
   return known || undefined;
 }
-
-/** The TLS pin keys an address stands for: its `host:port`, plus its learned TLS endpoint's. */
-export function endpointKeys(url: string, tlsEndpoints: ReadonlyMap<string, string>): string[] {
-  const keyOf = (u: string) => u.replace(/^wss?:\/\//, "").replace(/\/.*$/, "");
-  const plain = keyOf(url);
-  const tls = tlsEndpoints.get(plain);
-  return tls ? [plain, keyOf(tls)] : [plain];
-}
-
-/**
- * v4-8: the TLS pins a forgotten Host's address held that may be dropped — those no other peer
- * address (and not the Root) still uses. A reused address must not lose a live peer's pin: clearing
- * it would silently trust that peer's next key.
- */
-export function releasablePins(url: string, stillUsed: Iterable<string>, tlsEndpoints: ReadonlyMap<string, string>, pins: Readonly<Record<string, unknown>>): string[] {
-  const inUse = new Set<string>();
-  for (const u of stillUsed) for (const k of endpointKeys(u, tlsEndpoints)) inUse.add(k);
-  return endpointKeys(url, tlsEndpoints).filter((k) => k in pins && !inUse.has(k));
-}

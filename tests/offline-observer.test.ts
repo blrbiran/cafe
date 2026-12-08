@@ -1,14 +1,11 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { TeamSpec } from "@cafe/protocol";
-import { customer, startDaemon } from "./helpers.ts";
+import { customer, startDaemon, useCleanup } from "./helpers.ts";
 
 // #205/#192 residue: an observer that is listed in the roster but offline was reported as
 // `unknown_team` when addressed by name outside its channel. Explicit addressing already reaches an
 // online observer, so an offline one is "offline", not "unknown".
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 describe("offline roster member outside its channel (#205)", () => {
   it("says no_online_barista for an offline observer named explicitly", async () => {

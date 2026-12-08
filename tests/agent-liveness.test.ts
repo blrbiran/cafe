@@ -1,10 +1,10 @@
 import { WebSocket, WebSocketServer } from "ws";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { CafeClient } from "@cafe/protocol/client";
 import { Peer } from "../packages/protocol/src/peer.ts";
 import { daemonWsUrl } from "../packages/protocol/src/urls.ts";
 import { Methods, PROTOCOL_VERSION } from "../packages/protocol/src/index.ts";
-import { FAST, barista, customer, identity, startDaemon, waitFor } from "./helpers.ts";
+import { FAST, barista, customer, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
 /**
  * #276 (v4-18): a frozen or half-open Agent never sends FIN, so it stayed "online · idle" forever,
@@ -12,10 +12,7 @@ import { FAST, barista, customer, identity, startDaemon, waitFor } from "./helpe
  * pinged; a dead one is closed and the ordinary close path takes it offline. A client whose own side
  * is half-open notices a silent Daemon and reconnects.
  */
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 /** An Agent that registers and then behaves like a frozen process: no pongs, no frames. */
 async function frozenAgent(addr: string, name: string): Promise<{ agentId: string; ws: WebSocket }> {

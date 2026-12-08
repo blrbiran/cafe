@@ -1,13 +1,10 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import type { AgentRecord, Order, RoutingHint } from "@cafe/protocol";
 import { LlmRouter, RulesRouter } from "../packages/daemon/src/router.ts";
-import { HINT_HALF_LIFE_MS, MAX_PENALTY, computeHints, historyPenalty, orderKeywords, tokenize } from "../packages/daemon/src/hints.ts";
-import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { HINT_HALF_LIFE_MS, MAX_PENALTY, hintsFromSummary, historyPenalty, orderKeywords, tokenize } from "../packages/daemon/src/hints.ts";
+import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 function rec(name: string, extra: Partial<AgentRecord> = {}): AgentRecord {
   return {
@@ -45,14 +42,17 @@ describe("hints: tokens and decay", () => {
     expect(orderKeywords("a b c " + "word ".repeat(3) + Array.from({ length: 20 }, (_, i) => `kw${i}`).join(" ")).length).toBeLessThanOrEqual(12);
   });
 
+  // The production input: `Store.agents.outcomeSummary()` rows. Several rows of one identity add up,
+  // and each row's topics are weighted by its own `declinedAt`.
   it("halves a decline's weight every half-life and ignores answers for topics", () => {
     const now = Date.now();
-    const h = computeHints(
+    const h = hintsFromSummary(
       [
-        { identity: "a@h", kind: "declined", at: now, tokens: ["css"] },
-        { identity: "a@h", kind: "declined", at: now - HINT_HALF_LIFE_MS, tokens: ["css", "layout"] },
-        { identity: "a@h", kind: "answered", at: now, tokens: ["sql"] },
-        { identity: "a@h", kind: "declined", at: now - 8 * 24 * 3600_000, tokens: ["old"] },
+        { identity: "a@h", answered: 0, declined: 1, failed: 0, declinedTopics: ["css"], declinedAt: now },
+        { identity: "a@h", answered: 0, declined: 1, failed: 0, declinedTopics: ["css", "layout"], declinedAt: now - HINT_HALF_LIFE_MS },
+        { identity: "a@h", answered: 1, declined: 0, failed: 0 },
+        // Outside the window: its topics no longer count (the SQL window already drops its counts).
+        { identity: "a@h", answered: 0, declined: 0, failed: 0, declinedTopics: ["old"], declinedAt: now - 8 * 24 * 3600_000 },
       ],
       now,
     );

@@ -5,18 +5,15 @@ import { X509Certificate } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:net";
 import WebSocket from "ws";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { CURRENT_FEATURES, Methods, PROTOCOL_VERSION } from "@cafe/protocol";
 import { Peer } from "@cafe/protocol/peer";
-import { startDaemon, waitFor } from "./helpers.ts";
+import { startDaemon, waitFor, useCleanup } from "./helpers.ts";
 import { enrollTestChild } from "./tls-helpers.ts";
 
 /** Authenticated links bind the CA, signed Host ID, and the Root's current key binding. */
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (await cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 function fakeFingerprint(): string {
   return Array.from({ length: 32 }, (_, i) => (i % 2 ? "AA" : "11")).join(":");
@@ -210,31 +207,42 @@ describe("daemon-to-daemon Host identity", () => {
     await waitFor(() => direct.isClosed, 5_000);
   }, 40_000);
 
-  it("clears a legacy address pin without affecting the authenticated Host binding", async () => {
-    const rootHome = mkdtempSync(join(tmpdir(), "cafe-pin-clear-root-"));
-    const childHome = mkdtempSync(join(tmpdir(), "cafe-pin-clear-child-"));
+  // #319 v10 B2: the leaf TOFU pin is gone. An old config.yml that still carries
+  // `security.tls.pins` loads, the entry is ignored, and the link is checked by the CA plus the
+  // enrolled Host ID and key binding. That check still runs Node's SAN verification first: a
+  // custom `checkServerIdentity` replaces the default one, it does not run alongside it.
+  it("ignores a legacy security.tls.pins entry and still verifies the SAN on Daemon links", async () => {
+    const rootHome = mkdtempSync(join(tmpdir(), "cafe-pin-legacy-root-"));
+    const childHome = mkdtempSync(join(tmpdir(), "cafe-pin-legacy-child-"));
     cleanup.push(() => rmSync(rootHome, { recursive: true, force: true }), () => rmSync(childHome, { recursive: true, force: true }));
-    const root = await startDaemon("pinclearroot", { home: rootHome, mode: "root", config: { security: { mode: "tls", tls: { port: 0 } } } });
+    const root = await startDaemon("pinlegacyroot", { home: rootHome, mode: "root", config: { security: { mode: "tls", tls: { port: 0 } } } });
     cleanup.push(root.stop);
     const rootAddr = `127.0.0.1:${root.server.tlsPort}`;
-    const enrolled = await enrollTestChild(root, root.daemon.hostId, childHome, "pinclearchild");
-    const child = await startDaemon("pinclearchild", {
+    const enrolled = await enrollTestChild(root, root.daemon.hostId, childHome, "pinlegacychild");
+    const child = await startDaemon("pinlegacychild", {
       home: childHome,
       config: { root: rootAddr, security: { mode: "tls", tls: { port: 0, caFingerprint: enrolled.caFingerprint, rootHostId: enrolled.rootHostId, pins: { [rootAddr]: fakeFingerprint() } } } },
     });
     cleanup.push(child.stop);
     await waitFor(() => child.daemon.rootOnline, 10_000);
-    expect(child.daemon.config.security.tls.pins[rootAddr]).toBeTruthy();
 
-    const res = await fetch(`http://${child.addr}/api/tls/pins`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ peer: rootAddr, clear: true }),
+    // A CA-signed leaf that does not name the dialled host: the SAN check alone must refuse it.
+    const { generateCa, issueLeaf } = await import("../packages/daemon/src/tls/certs.ts");
+    const ca = await generateCa();
+    const leaf = await issueLeaf(ca, ["somewhere.invalid"], 90);
+    const { createServer: createHttpsServer, get, Agent } = await import("node:https");
+    const server = createHttpsServer({ cert: leaf.cert, key: leaf.key }, (_q, r) => r.end("ok"));
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    cleanup.push(() => new Promise<void>((r) => server.close(() => r())));
+    const port = (server.address() as { port: number }).port;
+    const { checkServerIdentity } = (child.daemon as any).linkOptions(undefined, () => {});
+    const outcome = await new Promise<string>((resolve) => {
+      const req = get({ host: "127.0.0.1", port, path: "/", ca: ca.cert, agent: new Agent({ keepAlive: false }), checkServerIdentity }, (res) => {
+        res.resume();
+        res.on("end", () => resolve("CONNECTED"));
+      });
+      req.on("error", (e) => resolve(`REFUSED ${(e as NodeJS.ErrnoException).code ?? e.message}`));
     });
-    expect(res.status).toBe(200);
-    expect(child.daemon.config.security.tls.pins[rootAddr]).toBeUndefined();
-    // Persisted: the running config and config.yml agree.
-    const saved = (await import("yaml")).parse(readFileSync(join(childHome, "config.yml"), "utf8"));
-    expect(saved.security?.tls?.pins?.[rootAddr]).toBeUndefined();
+    expect(outcome).toMatch(/ALTNAME|ERR_TLS_CERT/);
   }, 40_000);
 });

@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { startDaemon } from "./helpers.ts";
+import { describe, expect, it } from "vitest";
+import { startDaemon, useCleanup } from "./helpers.ts";
 
 // #18 (narrowed): the Web does not edit the token (rotating it drops every child at once). Instead the
 // Root's Settings shows how to add another machine: its address and CA fingerprint.
@@ -8,10 +8,7 @@ import { startDaemon } from "./helpers.ts";
 // or a rebound page, which fails the Host check first — still gets only the mask.
 //
 // Own file: a TLS Daemon adds its CA to the process-wide trust store.
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 const settings = async (addr: string) => {
   const res = await fetch(`http://${addr}/api/settings`);

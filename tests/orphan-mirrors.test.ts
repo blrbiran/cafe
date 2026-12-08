@@ -1,25 +1,18 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { describe, expect, it } from "vitest";
 import { keepAlive } from "@cafe/protocol/client";
 import type { ThreadMeta } from "@cafe/protocol";
-import { FAST, barista, customer, identity, startDaemon, waitFor } from "./helpers.ts";
+import { FAST, barista, customer, identity, startDaemon, waitFor, useCleanup, tempDir } from "./helpers.ts";
 
 // v4-20 (#154 step 2): a Host holds a copy of another Host's open Order. When the owner is gone for
 // good, the copy used to read "in progress" forever and nothing could end it here.
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 const STALE = 400;
 
 async function rootWithChildCopy(rootHome?: string) {
   const root = await startDaemon("mroot", { mode: "root", timing: { ...FAST, mirrorStaleMs: STALE }, ...(rootHome ? { home: rootHome } : {}) });
   cleanup.push(root.stop);
-  const childHome = mkdtempSync(join(tmpdir(), "cafe-mchild-"));
-  cleanup.push(() => rmSync(childHome, { recursive: true, force: true }));
+  const childHome = tempDir(cleanup, "cafe-mchild-");
   const child = await startDaemon("mchild", { home: childHome, config: { root: root.addr } });
   cleanup.push(child.stop);
   await waitFor(() => child.daemon.rootOnline);
@@ -120,8 +113,7 @@ describe("copies of another Host's open Order (v4-20)", () => {
   });
 
   it("does not count a set-aside copy as skipped work after a restart, and a fresh start waits again", async () => {
-    const rootHome = mkdtempSync(join(tmpdir(), "cafe-mroot-"));
-    cleanup.push(() => rmSync(rootHome, { recursive: true, force: true }));
+    const rootHome = tempDir(cleanup, "cafe-mroot-");
     const { root, ask, ownerGone } = await rootWithChildCopy(rootHome);
     const kept = await ask("kept");
     const aside = await ask("aside");

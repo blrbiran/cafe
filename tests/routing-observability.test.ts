@@ -1,12 +1,9 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import type { AgentRecord, Order } from "@cafe/protocol";
 import { RulesRouter } from "../packages/daemon/src/router.ts";
-import { barista, customer, identity, startDaemon, untilClosed } from "./helpers.ts";
+import { barista, customer, identity, startDaemon, untilClosed, useCleanup } from "./helpers.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 const order = (body: string): Order => ({
   orderId: "o1",

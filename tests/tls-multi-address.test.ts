@@ -1,12 +1,11 @@
 import { spawnSync } from "node:child_process";
 import { X509Certificate } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
 import { generateCa, issueLeaf, localAddresses, missingSans, sanList } from "../packages/daemon/src/tls/certs.ts";
-import { startDaemon, waitFor } from "./helpers.ts";
+import { startDaemon, waitFor, useCleanup, tempDir } from "./helpers.ts";
 import { startEnrolledChild } from "./tls-helpers.ts";
 
 // Made-up addresses come from 192.0.2.0/24 (TEST-NET-1, RFC 5737). A real one (a tester's VPN
@@ -18,10 +17,7 @@ import { startEnrolledChild } from "./tls-helpers.ts";
  * VPN failed with "IP address mismatch" while `cafe doctor` said `ok`.
  */
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 const sanOf = (pem: string): string => new X509Certificate(pem).subjectAltName ?? "";
 const TLS = (extra: Record<string, unknown> = {}) => ({ security: { mode: "tls", tls: { port: 0, ...extra } } });
@@ -100,8 +96,7 @@ describe("a running Daemon keeps its leaf in step with its addresses", () => {
 
 describe("cafe daemon renew-cert --san", () => {
   it("records the extra name in security.tls.sans and puts it into the leaf", async () => {
-    const h = mkdtempSync(join(tmpdir(), "cafe-sans-cli-"));
-    cleanup.push(() => rmSync(h, { recursive: true, force: true }));
+    const h = tempDir(cleanup, "cafe-sans-cli-");
     writeFileSync(join(h, "config.yml"), `host: desk\nport: 47831\ntoken: t0k\nmode: root\nsecurity:\n  mode: tls\n  tls:\n    port: 47832\n`);
     const ca = await generateCa();
     mkdirSync(join(h, "tls"), { recursive: true });

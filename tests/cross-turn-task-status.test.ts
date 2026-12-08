@@ -1,13 +1,10 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import type { CafeClient } from "@cafe/protocol/client";
 import type { ThreadMeta } from "@cafe/protocol";
 import { TeamSpec } from "@cafe/protocol";
-import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 /** #219/#220: a follow-up must not erase the delegated work that is still running. */
 describe("cross-turn task status", () => {

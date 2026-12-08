@@ -1,17 +1,14 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { TeamSpec } from "@cafe/protocol";
 import { CafeClient } from "@cafe/protocol/client";
-import { customer, identity, startDaemon } from "./helpers.ts";
+import { customer, identity, startDaemon, useCleanup } from "./helpers.ts";
 
 // #165: the same roster member could register twice on one Host. `to: <duty>` then became
 // permanently `ambiguous_duty`, the error claimed "different Hosts" (it lied), and the Teams page
 // showed only the first. A roster member is one member per Host.
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 describe("one roster member per Host (#165)", () => {
   it("refuses a second live registration of the same member", async () => {

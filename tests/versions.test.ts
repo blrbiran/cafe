@@ -44,4 +44,21 @@ describe("cafe versions across Daemons", () => {
     expect(res.error.message).toContain("vp (cafe 0.3.0)");
     expect(res.error.message).toContain("@blrbiran/cafe@0.3.0");
   });
+
+  // #319 v10 B1: protocol 2 is a flag day; a protocol-1 Host (pre-v10) is refused, not served.
+  it("refuses a protocol-1 peer", async () => {
+    expect(PROTOCOL_VERSION).toBe(2);
+    const root = await startDaemon("v1r", { config: { mode: "root" }, version: "0.3.0" });
+    running.push(root);
+    const res = await rawInitialize(root.addr, { protocolVersion: 1, kind: "daemon", token: "t0k", host: "v1host", url: "ws://x", cafeVersion: "0.2.0" });
+    expect(res.error.code).toBe("protocol_mismatch");
+    expect(res.error.message).toContain("speaks protocol 1");
+  });
+
+  it("reports its protocol version in /api/health for the CLI's one check", async () => {
+    const root = await startDaemon("vh", { config: { mode: "root" } });
+    running.push(root);
+    const health = await (await fetch(`http://${root.addr}/api/health`)).json() as { protocolVersion?: number };
+    expect(health.protocolVersion).toBe(PROTOCOL_VERSION);
+  });
 });

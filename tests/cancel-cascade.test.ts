@@ -1,11 +1,8 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import type { OrderHandle } from "@cafe/protocol/client";
-import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 const cancelledEvents = (daemon: { thread(id: string): { events: Array<{ event: { type: string; reason?: string } }> } | undefined }, threadId: string) =>
   (daemon.thread(threadId)?.events ?? []).filter(({ event }) => event.type === "order.cancelled");

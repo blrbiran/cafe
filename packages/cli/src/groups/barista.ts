@@ -4,7 +4,7 @@ import { headlessDialogCancellationText } from "@cafe/protocol";
 import type { WorkerInfo } from "../../../daemon/src/supervisor.ts";
 import { BRIDGED_AGENTS, runBridge, type AgentKind } from "../bridge/barista.ts";
 
-import { api, awaitBarista, base, ensureDaemon, localDaemon, out, requireTeamSessions, time } from "../context.ts";
+import { api, awaitBarista, base, ensureDaemon, localDaemon, out, requireProtocol, time } from "../context.ts";
 
 /** Round 92 (#319 v9 E2): the `barista` commands, registered by main.ts in their original order. */
 export function registerBarista(program: Command): void {
@@ -49,7 +49,7 @@ barista
       ...(o.member ? { member: o.member } : {}),
       ...(o.teamDir ? { teamDir: resolve(o.teamDir) } : {}),
     };
-    if (o.member) await requireTeamSessions();
+    if (o.member) await requireProtocol();
     const ws = await api("/api/baristas", { method: "POST", body: JSON.stringify({ dir, ...spec }) });
     const how = o.tui ? " (answers in the running Codex session)" : native ? (o.write ? " (may edit files)" : " (read-only)") : "";
     // A member's cwd is the roster entry's dir, not --dir; that check belongs to `cafe team status`.

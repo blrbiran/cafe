@@ -1,14 +1,11 @@
 import { randomBytes } from "node:crypto";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { CafeClient } from "@cafe/protocol/client";
 import type { ThreadMeta } from "@cafe/protocol";
 import { projectTaskStatus } from "@cafe/protocol";
-import { barista, identity, startDaemon, waitFor } from "./helpers.ts";
+import { barista, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 const detail = async (addr: string, threadId: string) => (await (await fetch(`http://${addr}/api/threads/${threadId}`)).json() as { meta: ThreadMeta }).meta;
 

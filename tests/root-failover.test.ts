@@ -1,9 +1,9 @@
 import { createServer } from "node:net";
 import { WebSocket } from "ws";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { Peer } from "../packages/protocol/src/peer.ts";
 import { Methods, PROTOCOL_VERSION } from "../packages/protocol/src/index.ts";
-import { FAST, startDaemon, waitFor } from "./helpers.ts";
+import { FAST, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
 /**
  * #104: `config.root` was the only address a child ever redialled, discovery ran only when it was
@@ -14,10 +14,7 @@ import { FAST, startDaemon, waitFor } from "./helpers.ts";
  * and rotate them; the address that finally works becomes the new `config.root`.
  */
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (await cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 async function closedPort(): Promise<number> {
   const s = createServer();

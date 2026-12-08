@@ -1,14 +1,11 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { LlmRouter, RulesRouter } from "../packages/daemon/src/router.ts";
-import { barista, customer, identity, startDaemon, untilClosed } from "./helpers.ts";
+import { barista, customer, identity, startDaemon, untilClosed, useCleanup } from "./helpers.ts";
 
 // Seen live: loading the LLM router took 26–47 s, and the daemon opened no port until it was done — the
 // Web, the Agents and every CLI command were unreachable meanwhile. The ports open first; an Order that
 // arrives while the router loads waits for it, so routing decisions are unchanged.
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 describe("a slow router load does not hold the daemon closed", () => {
   it("answers health while the router loads, then routes a waiting Order with that router", async () => {

@@ -1,12 +1,9 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { barista, customer, identity, startDaemon, untilClosed } from "./helpers.ts";
+import { describe, expect, it } from "vitest";
+import { barista, customer, identity, startDaemon, untilClosed, useCleanup } from "./helpers.ts";
 import { askerOf } from "../packages/web/src/outcome.ts";
 import { dictFor } from "../packages/web/src/i18n.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 describe("order provenance", () => {
   it("marks a registered Agent's Order as relayed", async () => {

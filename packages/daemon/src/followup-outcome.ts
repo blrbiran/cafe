@@ -49,7 +49,7 @@ export function applyFollowupEvent(state: FollowupProjectionState, env: ThreadEn
   return state;
 }
 
-export function projectFollowupEvent(store: Store, meta: ThreadMeta, env: ThreadEnvelope, seqBefore: number, seqAfter: number, addressOf?: (agentId: string) => string | undefined): ThreadMeta | undefined {
+export function projectFollowupEvent(store: Store, meta: ThreadMeta, env: ThreadEnvelope, seqBefore: number, seqAfter: number, addressOf?: (agentId: string) => string | undefined, onMetaWrite?: (bytes: number) => void): ThreadMeta | undefined {
   const progress = store.threads.getFollowupProgress<FollowupProjectionState>(meta.threadId);
   // Round 85: progress is a Thread sequence number, not a byte offset — the journal is an export now.
   if ((progress && progress.offset !== seqBefore) || (!progress && seqBefore !== 0)) return undefined;
@@ -60,7 +60,11 @@ export function projectFollowupEvent(store: Store, meta: ThreadMeta, env: Thread
   const projected = outcome ? { ...withoutStaleOutcome, followupOutcome: outcome } : withoutStaleOutcome;
   const nextProgress = { offset: seqAfter, complete: true, state };
   if (isDeepStrictEqual(meta.followupOutcome, outcome)) store.threads.saveFollowupProgress(meta.threadId, nextProgress);
-  else store.saveFollowupProjection(projected, nextProgress);
+  else {
+    // Not `onMetaWrite?.(save(...))`: an optional call skips evaluating its arguments, write included.
+    const bytes = store.saveFollowupProjection(projected, nextProgress);
+    onMetaWrite?.(bytes);
+  }
   return isDeepStrictEqual(meta.followupOutcome, outcome) ? undefined : projected;
 }
 
@@ -107,21 +111,12 @@ export function recoverFollowupBatch(store: Store, options: { limit: number; aft
   return { processed, unavailable, updated, ...(next ? { next } : {}) };
 }
 
-function outcomeFor(state: FollowupProjectionState, meta: ThreadMeta, complete: boolean): ThreadMeta["followupOutcome"] | undefined {
+/** The outcome a fully read Thread shows: the prior answer beside a failed, empty-route follow-up. */
+export function outcomeFor(state: FollowupProjectionState, meta: Pick<ThreadMeta, "orderId" | "status">, complete: boolean): ThreadMeta["followupOutcome"] | undefined {
   const active = state.active;
   return complete && meta.status === "failed" && active?.orderId === meta.orderId && active.closed && active.emptyRoute && state.lastAnswer
     ? { orderId: meta.orderId, answer: state.lastAnswer }
     : undefined;
-}
-
-export function projectFollowupOutcomes(events: ThreadEnvelope[], latestOrderId: string, latestStatus: ThreadMeta["status"]): Pick<FollowupProjectionState, "lastAnswer"> & { followupOutcome?: ThreadMeta["followupOutcome"] } {
-  let state = emptyFollowupProjection();
-  for (const env of events) state = applyFollowupEvent(state, env);
-  const active = state.active;
-  const followupOutcome = latestStatus === "failed" && active?.orderId === latestOrderId && active.closed && active.emptyRoute && state.lastAnswer
-    ? { orderId: latestOrderId, answer: state.lastAnswer }
-    : undefined;
-  return { lastAnswer: state.lastAnswer, ...(followupOutcome ? { followupOutcome } : {}) };
 }
 
 function capPreview(text: string): { text: string; truncated: boolean } {

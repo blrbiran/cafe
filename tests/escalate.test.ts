@@ -1,14 +1,8 @@
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { CafeClient, keepAlive } from "@cafe/protocol/client";
-import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup, tempDir } from "./helpers.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 type Delegated = { orderId: string; threadId: string; decision: { mode: string; targets: string[]; reason: string; failure?: string } };
 
@@ -228,8 +222,7 @@ describe("explicit escalation (v4-11)", () => {
   });
 
   it("keeps a pending clarification across a daemon restart and refuses a namesake", async () => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-clarification-restart-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-clarification-restart-");
     const daemon = await startDaemon("clar-restart", { mode: "root", home });
     cleanup.push(daemon.stop);
     const client = new CafeClient({ daemon: daemon.addr });
@@ -276,8 +269,7 @@ describe("explicit escalation (v4-11)", () => {
   });
 
   it("replays an accepted answer after restart using its original Order ID", async () => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-clarification-delivery-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-clarification-delivery-");
     const first = await startDaemon("answer-recovery", { mode: "root", home });
     cleanup.push(first.stop);
     const worker = new CafeClient({ daemon: first.addr, reconnect: true });
@@ -314,8 +306,7 @@ describe("explicit escalation (v4-11)", () => {
   });
 
   it.each([false, true])("recovers a journaled answer when a crash leaves its SQLite metadata behind (transient assignment write failure: %s)", async (failAssignmentWrite) => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-clarification-journal-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-clarification-journal-");
     const first = await startDaemon("answer-journal", { mode: "root", home });
     cleanup.push(first.stop);
     const worker = new CafeClient({ daemon: first.addr, reconnect: true });

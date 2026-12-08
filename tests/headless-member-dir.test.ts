@@ -1,18 +1,15 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { TeamSpec } from "@cafe/protocol";
 import { CafeClient } from "@cafe/protocol/client";
-import { identity, startDaemon } from "./helpers.ts";
+import { identity, startDaemon, useCleanup } from "./helpers.ts";
 
 // #183: the roster `dir` bound TUI members but a headless-declared member could be claimed from any
 // directory. Refusing that would break legitimate manual starts (a worktree, a copy), so the daemon
 // records the mismatch — visible in `cafe agents` / /api/agents — and #165 already stops a second
 // live copy of the same member.
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 describe("headless roster member started outside its directory (#183)", () => {
   it("registers but is marked memberDirMismatch", async () => {

@@ -1,14 +1,11 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { TeamSpec } from "@cafe/protocol";
-import { barista, identity, startDaemon, waitFor } from "./helpers.ts";
+import { barista, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 import { toolProblemCheck } from "../packages/cli/src/doctor.ts";
 
 // #200: a member declares its tool capabilities at registration (process-frozen), and the daemon
 // exposes them on the roster so the playbook and `cafe team status` can say what the member can do.
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 const member = (name: string, duty: string, extra = {}) =>
   identity(name, { team: "lab", teamChannel: "lab", member: name, duty, channels: ["lab"], ...extra });

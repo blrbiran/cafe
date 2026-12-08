@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readCafeFile } from "../packages/protocol/src/cafeFile.ts";
 import { TeamMember } from "../packages/protocol/src/index.ts";
-import { effectiveMemberAccess, readPathGrants, resolveMemberPath, revokeMemberPath, trustMemberPath, validateMemberPath } from "../packages/daemon/src/team-paths.ts";
+import { effectiveMemberAccess, readPathGrants, revokeMemberPath, trustMemberPath, validateMemberPath } from "../packages/daemon/src/team-paths.ts";
 
 const roots: string[] = [];
 afterEach(() => { while (roots.length) rmSync(roots.pop()!, { recursive: true, force: true }); });
@@ -51,16 +51,17 @@ describe("team path authorization", () => {
   });
 
   it("resolves internal paths canonically and rejects unsafe or missing targets", () => {
+    const home = dir("cafe-path-home-");
     const root = dir();
     mkdirSync(join(root, "inside"));
     const outside = dir("cafe-path-outside-");
     symlinkSync(join(root, "inside"), join(root, "inside-link"));
     symlinkSync(outside, join(root, "escape"));
-    expect(resolveMemberPath(root, "inside-link").insideRoot).toBe(true);
-    expect(() => resolveMemberPath(root, "../outside")).toThrow(/grant|outside|escape/i);
-    expect(() => resolveMemberPath(root, "escape")).toThrow(/grant|outside|escape/i);
-    expect(() => resolveMemberPath(root, "missing")).toThrow(/exist|directory/i);
-    expect(() => resolveMemberPath(root, "bad\u0000path")).toThrow(/NUL|path/i);
+    expect(validateMemberPath(home, root, "worker", "inside-link").insideRoot).toBe(true);
+    expect(() => validateMemberPath(home, root, "worker", "../outside")).toThrow(/grant|outside|escape/i);
+    expect(() => validateMemberPath(home, root, "worker", "escape")).toThrow(/grant|outside|escape/i);
+    expect(() => validateMemberPath(home, root, "worker", "missing")).toThrow(/exist|directory/i);
+    expect(() => validateMemberPath(home, root, "worker", "bad\u0000path")).toThrow(/NUL|path/i);
   });
 
   it("requires an exact local grant and invalidates a recreated target", () => {
@@ -73,7 +74,7 @@ describe("team path authorization", () => {
     symlinkSync(external, targetLink);
     symlinkSync(other, join(root, "other-link"));
     roster(root, "external");
-    expect(() => resolveMemberPath(root, "external")).toThrow(/grant/i);
+    expect(() => validateMemberPath(home, root, "worker", "external")).toThrow(/grant/i);
     const grant = trustMemberPath(home, root, "team", "worker", "external");
     expect(validateMemberPath(home, root, "worker", "external").realPath).toBe(grant.realPath);
     expect(() => validateMemberPath(home, root, "other", "external")).toThrow(/grant/i);

@@ -1,18 +1,15 @@
 import { writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { CafeClient } from "@cafe/protocol/client";
 import { memberLaunchHash, readCafeFile } from "@cafe/protocol/cafe-file";
-import { identity, startDaemon } from "./helpers.ts";
+import { identity, startDaemon, useCleanup } from "./helpers.ts";
 
 // #228: after an upgrade every running TUI went offline with one flat `team_launch_mismatch`
 // message that told the person to "open this member's terminal in its committed roster directory".
 // When the directory is already correct, that advice cannot work: the real cause is a terminal
 // running the previous build. The two cases now have different codes and different next steps.
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 describe("outdated terminal is its own error (#228)", () => {
   it("says team_terminal_outdated when the directory is right but the build is old", async () => {

@@ -11,7 +11,7 @@ import { copyOfSyncedRoot, defaultAccessNotice, discoverTeamRoster, memberAccess
 import { extensionFreshness, memberFreshnessNote, toolProblemNote, ompExtensionState, piExtensionState } from "../extension.ts";
 import { quoteShellArg } from "../shell.ts";
 
-import { api, ensureDaemon, jsonOut, localOperatorKey, out, requireTeamSessions, time } from "../context.ts";
+import { api, ensureDaemon, jsonOut, localOperatorKey, out, requireProtocol, time } from "../context.ts";
 
 /** Round 92 (#319 v9 E2): the `team` commands, registered by main.ts in their original order. */
 export function registerTeam(program: Command): void {
@@ -153,7 +153,7 @@ team
   .option("--force", "start a headless member even if an unowned same-name agent is online")
   .action(async (names: string[], o) => {
     await ensureDaemon();
-    await requireTeamSessions();
+    await requireProtocol();
     const { rosterDir, team: spec, ignored } = await locateRoster(o, "change");
     const trackedWarning = trackedRosterWarning(rosterDir);
     if (trackedWarning) console.error(trackedWarning);
@@ -243,7 +243,7 @@ team
       throw new Error("use team status <team> [--host <host>] [--channel <channel>], team status --all, or team status [--dir <dir>]");
     }
     await ensureDaemon();
-    await requireTeamSessions();
+    await requireProtocol();
     const all = await api<any[]>("/api/teams");
     const published = all.filter((t) => t.authoritative);
     const heading = (t: typeof all[number]) =>
@@ -358,7 +358,7 @@ team
   .option("--team-dir <dir>", "same as --dir (explicit roster)")
   .action(async (names: string[], o) => {
     await ensureDaemon();
-    await requireTeamSessions();
+    await requireProtocol();
     const explicit = o.teamDir ?? o.dir;
     const synced = await fetchSyncedRosters();
     let rosterDir: string;
@@ -416,7 +416,7 @@ team
   .option("--team-dir <dir>", "same as --dir (explicit roster)")
   .action(async (o) => {
     if (!o.dryRun) await ensureDaemon();
-    const health = await requireTeamSessions();
+    const health = await requireProtocol();
     const rosterPath = o.teamDir ?? o.dir;
     let rosterDir = resolve(rosterPath ?? process.cwd());
     const safetyOnly = rosterPath === undefined;
@@ -482,7 +482,7 @@ team
     const newSpec = rosterAt(destination).team;
     if (oldSpec.name !== newSpec.name || oldSpec.channel !== newSpec.channel) throw new Error("destination must keep the same saved team name and channel");
     await ensureDaemon();
-    await requireTeamSessions();
+    await requireProtocol();
     const result = await api<{ relocated: boolean; pending: string[]; publishPending: boolean; staleTuiReservations: Array<{ reservationId: string; member: string; path: string }> }>("/api/team-relocate", {
       method: "POST", headers: { "x-cafe-operator-key": localOperatorKey() }, redirect: "error",
       body: JSON.stringify({ oldRosterDir: source, newRosterDir: destination }),
@@ -500,7 +500,7 @@ team
   .option("--team-dir <dir>", "same as --dir (explicit roster)")
   .action(async (memberArg: string | undefined, o) => {
     await ensureDaemon();
-    await requireTeamSessions();
+    await requireProtocol();
     // v4-31: the running team (last sync) is what the member was given; the file only when never synced.
     const located = await locateRoster(o, "read");
     const { rosterDir } = located;
@@ -552,7 +552,7 @@ team
   .option("--host <host>", "Host whose roster to remove (default: this Host)")
   .action(async (name: string, o) => {
     await ensureDaemon();
-    await requireTeamSessions();
+    await requireProtocol();
     const host = o.host ?? (await api<{ host: string }>("/api/health")).host;
     const r = await api<{ removed?: number; stopped?: number; alreadyRemoved?: boolean; releasedPins?: number }>(`/api/teams?team=${encodeURIComponent(name)}&host=${encodeURIComponent(host)}`, { method: "DELETE" });
     // #264: deleting an already deleted team is a success, not an error.
@@ -569,7 +569,7 @@ team
   // printed human lines after the JSON. Read the global jsonOut() setting instead.
   .action(async (o) => {
     await ensureDaemon();
-    await requireTeamSessions();
+    await requireProtocol();
     const r = await api<{ purged: string[]; wouldPurge: string[]; skipped: Array<{ team: string; channel: string; reason: string }> }>("/api/teams/prune", {
       method: "POST",
       headers: { "content-type": "application/json" },

@@ -1,21 +1,16 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
 import { CafeClient, type OrderHandle } from "@cafe/protocol/client";
-import { afterEach, expect, it, vi } from "vitest";
-import { FAST, identity, startDaemon, waitFor } from "./helpers.ts";
+import { expect, it, vi } from "vitest";
+import { FAST, identity, startDaemon, waitFor, useCleanup, tempDir } from "./helpers.ts";
 
-const cleanup: Array<() => void | Promise<void>> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 type Ref = { threadId: string; orderId: string };
 
 it("records distinct receipt, ACK, claim and execution on the JSONL Order path", async () => {
-  const home = mkdtempSync(join(tmpdir(), "cafe-order-baseline-"));
-  cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+  const home = tempDir(cleanup, "cafe-order-baseline-");
   const timing = { ...FAST, ackTimeoutMs: 8000, heartbeatIntervalMs: 15_000, unicastDeadlineMs: 30_000 };
   let daemon = await startDaemon("order-baseline", { home, mode: "root", timing });
   cleanup.push(daemon.stop);

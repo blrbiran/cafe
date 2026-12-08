@@ -1,7 +1,7 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import WebSocket from "ws";
 import { PROTOCOL_VERSION } from "@cafe/protocol";
-import { startDaemon, waitFor } from "./helpers.ts";
+import { startDaemon, waitFor, useCleanup } from "./helpers.ts";
 import { startEnrolledChild } from "./tls-helpers.ts";
 
 /**
@@ -12,10 +12,7 @@ import { startEnrolledChild } from "./tls-helpers.ts";
  *
  * Own file: a TLS Daemon adds its CA to the process-wide trust store.
  */
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 const TLS = { security: { mode: "tls", tls: { port: 0 } } };
 

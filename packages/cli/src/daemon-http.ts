@@ -1,3 +1,4 @@
+import { isLoopbackHost } from "@cafe/protocol/urls";
 import { readFileSync } from "node:fs";
 import { request as httpsRequest } from "node:https";
 import { Readable } from "node:stream";
@@ -11,8 +12,7 @@ import { normalizeFingerprint } from "../../daemon/src/tls/trust.ts";
 export type DaemonRequest = (path: string, init?: RequestInit) => Promise<Response>;
 
 export function isLoopbackDaemon(endpoint: URL): boolean {
-  const hostname = endpoint.hostname;
-  return hostname === "localhost" || hostname === "[::1]" || /^127\.\d+\.\d+\.\d+$/.test(hostname);
+  return isLoopbackHost(endpoint.hostname);
 }
 
 export async function pinnedRootRequest(endpoint: URL, pins: { caPath: string; caFingerprint?: string; rootHostId?: string }): Promise<DaemonRequest> {

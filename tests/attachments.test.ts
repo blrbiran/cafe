@@ -1,14 +1,10 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { describe, expect, it } from "vitest";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup, tempDir } from "./helpers.ts";
 import { runCafe } from "./cli-runner.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 function cli(home: string, addr: string, ...args: string[]): Promise<{ status: number | null; stdout: string; stderr: string }> {
   return runCafe(args, { home, addr });
@@ -244,8 +240,7 @@ describe("attachments", () => {
       received = h.attachments?.[0];
       await h.reply("ok");
     });
-    const dir = mkdtempSync(join(tmpdir(), "cafe-cli-attach-"));
-    cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+    const dir = tempDir(cleanup, "cafe-cli-attach-");
     const file = join(dir, "serial.log");
     writeFileSync(file, "cli attachment");
 

@@ -1,19 +1,14 @@
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, expect, it } from "vitest";
+import { expect, it } from "vitest";
 import type { Order, ThreadMeta } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
-import { startDaemon } from "./helpers.ts";
+import { startDaemon, useCleanup, tempDir } from "./helpers.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
+const cleanup = useCleanup();
 
 // #292 (r78): a Thread closed before `finalReport` existed keeps `reportedOrderId` but no report in
 // its row, and never gets another event. The daemon fills it in once at start from the journal.
 it("fills in the result report of Threads closed before the field existed (#292 r78)", async () => {
-  const home = mkdtempSync(join(tmpdir(), "cafe-final-report-backfill-"));
-  cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+  const home = tempDir(cleanup, "cafe-final-report-backfill-");
   const store = new Store(home);
   const host = "backfill";
   const meta = (threadId: string, status: ThreadMeta["status"], createdAt: number, extra: Partial<ThreadMeta> = {}): ThreadMeta => ({

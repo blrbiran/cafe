@@ -1,20 +1,17 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CafeClient } from "@cafe/protocol/client";
 import { memberLaunchHash, readCafeFile } from "@cafe/protocol/cafe-file";
-import { FAST, barista, identity, startDaemon, waitFor } from "./helpers.ts";
+import { FAST, barista, identity, startDaemon, waitFor, useCleanup, tempDir } from "./helpers.ts";
 import { CafeConfig, Daemon } from "@cafe/daemon";
 
 // v4-11 review: a roster read from an authoritative `.cafe` must replace membership (removing a
 // member has to take effect), a forgotten Host must not keep its teams, and a roster must not be
 // resurrected by a stale revision.
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 const roster = (members: string[]) =>
   ["name: repo", "team:", "  channel: repo-dev", "  members:", "    - name: orch", "      duty: orchestrator", "      dir: ."]
@@ -26,8 +23,7 @@ const member = (name: string, teamDir: string) =>
 
 describe("team roster updates", () => {
   it("migrates a saved nested TUI roster at boot and can sync and start a selected worker", async () => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-tui-migration-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-tui-migration-");
     const dir = join(home, "repo");
     const dev = join(dir, "worktrees/dev");
     mkdirSync(dev, { recursive: true });
@@ -114,8 +110,7 @@ team:
     expect(await make().connect(launch(second))).toMatchObject({ member: "orch", status: "idle" });
   });
   it("migrates a legacy local owner path only when its realpath matches", () => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-owner-migrate-"));
-    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const home = tempDir(cleanup, "cafe-owner-migrate-");
     const daemon = new Daemon({ config: CafeConfig.parse({ host: "owner-migrate", mode: "root", security: { mode: "plaintext" } }), home, log: () => {} });
     cleanup.push(() => daemon.stop());
     const root = join(home, "repo");

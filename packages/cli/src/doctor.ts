@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { loadIdentity, tuiAccessNotice } from "@cafe/protocol/cafe-file";
+import { protocolMismatch } from "@cafe/protocol/version";
 import { CURRENT_FEATURES, missingFeatures, rosterDriftSummary, type RosterDrift } from "@cafe/protocol";
 import { loadConfig } from "../../daemon/src/config.ts";
 import { defaultExtensionPath } from "../../daemon/src/paths.ts";
@@ -51,16 +52,19 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     daemonInfo = await res.json();
     checks.push({ name: "daemon", level: "ok", detail: `${daemonInfo.host}${daemonInfo.isRoot ? " (root)" : ""} at ${opts.base}${daemonInfo.version ? `, cafe ${daemonInfo.version}` : ""}` });
-    // v4-12: a Daemon that does not advertise the current feature set is likely older than this CLI.
-    if (Array.isArray(daemonInfo.features)) {
+    // Round 94 (#319 v10 B1): a Daemon of another protocol cannot work with this CLI at all; say so
+    // and how to upgrade, instead of the softer "does not advertise features" a protocol-1 build got.
+    const mismatch = protocolMismatch(daemonInfo);
+    if (mismatch) {
+      checks.push({ name: "protocol", level: "fail", detail: mismatch, next: "npm i -g @blrbiran/cafe@latest on every Host, then cafe daemon restart" });
+    } else if (Array.isArray(daemonInfo.features)) {
+      // v4-12: a Daemon that does not advertise the current feature set is older than this CLI.
       const missing = missingFeatures(daemonInfo.features, [...CURRENT_FEATURES]);
       checks.push(
         missing.length
           ? { name: "features", level: "warn", detail: `${daemonInfo.host} (cafe ${daemonInfo.version ?? "unknown"}) does not advertise ${missing.join(", ")}`, next: `restart the daemon on ${daemonInfo.host} (cafe daemon restart) after upgrading it` }
           : { name: "features", level: "ok", detail: `${daemonInfo.features.length} feature(s) advertised` },
       );
-    } else {
-      checks.push({ name: "features", level: "warn", detail: `${daemonInfo.host} does not advertise features (older build, or a v4-11 build before this release)`, next: "restart the daemon after upgrading (cafe daemon restart); teammates keep working meanwhile" });
     }
   } catch (err) {
     checks.push({ name: "daemon", level: "fail", detail: `not reachable at ${opts.base}: ${(err as Error).message}`, next: "cafe daemon start" });

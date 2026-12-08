@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { startDaemon, waitFor } from "./helpers.ts";
+import { describe, expect, it } from "vitest";
+import { startDaemon, waitFor, useCleanup } from "./helpers.ts";
 import { startEnrolledChild } from "./tls-helpers.ts";
 
 /**
@@ -9,10 +9,7 @@ import { startEnrolledChild } from "./tls-helpers.ts";
  * the other children learned.
  */
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 const TLS = { security: { mode: "tls", tls: { port: 0 } } };
 const STALE = "ws://10.255.255.9:4777";

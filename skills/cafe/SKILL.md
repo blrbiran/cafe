@@ -133,7 +133,6 @@ cafe host invite                                       # on the Root: create a o
 cafe connect 192.168.1.10:4778 --token <t> --invite <code> --ca-fingerprint <pin>  # on the new Host, then cafe daemon restart
 cafe daemon renew-cert [--san <name>]                 # reissue this Host's TLS leaf for every local address (+ extra names), keeps the key, no restart
                                                       # a TLS hub refuses plaintext Daemon links: `cafe doctor` shows them under tls-links
-cafe host pin                                         # per-peer leaf-key pins; `cafe host pin <host:port> --clear` after a reinstall
 cafe config set router.model anthropic/claude-haiku-4-5  # LLM routing via pi auth; unset = keyword rules
 cafe config diff                                      # config.yml vs the running daemon (hot vs restart-required)
 cafe config apply                                     # apply hot keys; restart for the rest

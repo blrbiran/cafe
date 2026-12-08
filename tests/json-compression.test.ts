@@ -1,10 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { request } from "node:http";
 import { gunzipSync } from "node:zlib";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startDaemon } from "./helpers.ts";
+import { startDaemon, tempDir } from "./helpers.ts";
 import { enrollTestChild } from "./tls-helpers.ts";
 import { pinnedRootRequest } from "../packages/cli/src/daemon-http.ts";
 
@@ -70,8 +68,7 @@ describe("JSON responses compress (#319 v8 A1)", () => {
   it("the pinned Root transport decompresses a gzipped response", async () => {
     const root = await startDaemon("root", { mode: "root", config: { security: { mode: "tls", tls: { port: 0 } } } });
     cleanups.push(root.stop);
-    const childHome = mkdtempSync(join(tmpdir(), "cafe-pinned-"));
-    cleanups.push(() => rmSync(childHome, { recursive: true, force: true }));
+    const childHome = tempDir(cleanups, "cafe-pinned-");
     const enrolled = await enrollTestChild(root, root.daemon.hostId, childHome, "child");
     const request = await pinnedRootRequest(new URL(`https://127.0.0.1:${root.server.tlsPort}`), {
       caPath: join(root.home, "tls", "ca.crt"),

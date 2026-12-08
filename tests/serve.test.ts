@@ -1,14 +1,11 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { PRESETS, presetCommand, serve } from "@cafe/cli/serve";
-import { customer, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { customer, startDaemon, untilClosed, waitFor, useCleanup, tempDir } from "./helpers.ts";
 
-const cleanup: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!();
-});
+const cleanup = useCleanup();
 
 function barDir(cafe: string): string {
   const dir = mkdtempSync(join(tmpdir(), "cafe-serve-"));
@@ -49,8 +46,7 @@ describe("cafe serve --exec", () => {
   });
 
   it("CAFE_ATTACH lines on stdout become reply attachments", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "cafe-attach-"));
-    cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+    const dir = tempDir(cleanup, "cafe-attach-");
     const file = join(dir, "out.txt");
     writeFileSync(file, "attachment body");
     const { c, root } = await setup(`printf 'the answer\\nCAFE_ATTACH: ${file}\\n'`);
