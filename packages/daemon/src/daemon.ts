@@ -126,6 +126,7 @@ import type { HostInviteRecord } from "./store/hosts.ts";
 import { allowsEventAfterClose, prepareEventDisposition } from "./event-preparation.ts";
 import { projectFollowupEvent, recoverFollowupBatch } from "./followup-outcome.ts";
 import { summarize } from "./summary.ts";
+import { assignmentHash, verifyRelayProof } from "./orders/relay-proof.ts";
 import { describeFetchError } from "./net-errors.ts";
 
 /** #275: names a person uses by default (`cafe ask --as` defaults to `cli`; the Web posts as `web`). */
@@ -133,12 +134,6 @@ const PERSON_LABELS = new Set(["cli", "web"]);
 const rosterKey = rosterKeyOf;
 const OwnershipKey = AgentIdentity.shape.resumeAgentId.unwrap().regex(/^[0-9a-f]{64}$/);
 const ownershipDigest = (key: string): string => createHash("sha256").update(key).digest("hex");
-
-function assignmentHash(order: Order, targetAgentId: string, targetHostId: string): string {
-  // Hash the JSON wire shape so omitted optional properties match on reload and at the recipient.
-  const wire = JSON.parse(JSON.stringify({ order, targetAgentId, targetHostId }));
-  return createHash("sha256").update(canonicalJson(wire)).digest("hex");
-}
 
 function loadOperatorDigest(home: string, store: Store, log?: (message: string) => void): string {
   const file = join(home, "operator.key");
@@ -4479,7 +4474,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     peer.on(Methods.assignmentPreflight, (p) => this.answerAssignmentPreflight(peer, p));
     peer.on(Methods.assignmentRelay, async (x: { order: Order; agentId: string; assignment?: unknown }) => {
       if (!peer.hostIdentity || !peer.meta.features?.includes(RESERVED_ASSIGNMENT_FEATURES[0])) throw new RpcError("unsupported_capability", "authenticated peer does not support strict assignment relay");
-      const proof = this.verifyRelay(x.order, x.agentId, x.assignment);
+      const proof = verifyRelayProof(x.order, x.agentId, x.assignment);
       if (proof.assignment.relayMode !== "strict" || !this.assignmentRelayFixture || !this.tlsContext?.network) throw new RpcError("bad_assignment", "strict relay requires a TLS-bound strict assignment");
       const fromRoot = peer === this.uplink && peer.hostIdentity.hostId === this.rootHostId;
       if (!fromRoot && (proof.ownerHostId !== peer.hostIdentity.hostId || x.order.from.host !== peer.meta.host ||
@@ -4644,53 +4639,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return attempt;
   }
 
-  private verifyRelay(order: Order, agentId: string, raw: unknown): OrderAssignmentDelivery {
-    const result = OrderAssignmentDelivery.safeParse(raw);
-    if (!result.success) throw new RpcError("assignment_required", "relay requires a canonical assignment reference");
-    const proof = result.data;
-    const reference = proof.assignment;
-    const creation = proof.creation;
-    const ancestors = proof.predecessors ?? [];
-    if (ancestors.length) {
-      let previousId: string | undefined;
-      const orderIds = new Set([order.orderId]);
-      for (const ancestor of ancestors) {
-        const prior = ancestor.event;
-        if (orderIds.has(ancestor.orderId) || ancestor.threadId !== order.threadId || prior.order.threadId !== order.threadId ||
-            ancestor.host !== creation.host || ancestor.eventHostId !== creation.eventHostId || prior.order.from.host !== creation.host ||
-            ancestor.orderId !== prior.order.orderId || (prior.type === "order.replaced" ? prior.previousOrderId !== previousId : previousId !== undefined)) {
-          throw new RpcError("bad_assignment", "replacement lineage does not match the owning Host or preceding Order");
-        }
-        orderIds.add(ancestor.orderId);
-        previousId = ancestor.orderId;
-      }
-      if (creation.event.type !== "order.replaced" || creation.event.previousOrderId !== previousId) {
-        throw new RpcError("bad_assignment", "replacement lineage does not end at the preceding Order");
-      }
-    }
-    const assigned = proof.assignmentEvent;
-    const assignmentRef = assigned.event.type === "order.assigned"
-      ? assigned.event.assignment
-      : assigned.event.assignments.find((item) => item.assignmentId === reference.assignmentId);
-    if (!assignmentRef || assigned.eventId !== proof.assignmentEventId || assigned.orderId !== order.orderId || assigned.threadId !== order.threadId ||
-        assigned.host !== creation.host || assigned.eventHostId !== creation.eventHostId ||
-        canonicalJson(assignmentRef) !== canonicalJson(reference) ||
-        creation.eventId !== proof.orderCreatedEventId || creation.orderId !== order.orderId || creation.threadId !== order.threadId ||
-        creation.event.order.orderId !== order.orderId || creation.event.order.threadId !== order.threadId ||
-        creation.host !== order.from.host || creation.event.order.from.host !== creation.host ||
-        (creation.eventHostId !== undefined && creation.eventHostId !== proof.ownerHostId) || reference.targetAgentId !== agentId ||
-        reference.bodyHash !== assignmentHash(order, agentId, reference.targetHostId)) {
-      throw new RpcError("bad_assignment", "relayed Order does not match its assignment");
-    }
-    return proof;
-  }
-
   /** Handlers shared by both ends of a direct link. */
   private bindLink(peer: Peer): void {
     peer.on(Methods.assignmentStatus, (p) => this.answerAssignmentStatus(peer, p));
     this.bindAssignmentHostMethods(peer);
     peer.on(Methods.orderRelay, async (x: { order: Order; agentId: string; assignment?: unknown }) => {
-      const proof = this.verifyRelay(x.order, x.agentId, x.assignment);
+      const proof = verifyRelayProof(x.order, x.agentId, x.assignment);
       if (proof.assignment.relayMode === "strict") throw new RpcError("strict_relay_required", "strict assignments cannot use the compatibility relay method");
       if (proof.assignment.targetHostId !== this.assignmentTargetHostId(this.host) ||
           (peer.hostIdentity && (proof.ownerHostId !== peer.hostIdentity.hostId || x.order.from.host !== peer.meta.host))) {
@@ -6569,7 +6523,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     peer.on(Methods.assignmentStatus, (p) => this.answerAssignmentStatus(peer, p));
     this.bindAssignmentHostMethods(peer);
     peer.on(Methods.orderRelay, async (x: { order: Order; agentId: string; assignment?: unknown }) => {
-      const proof = this.verifyRelay(x.order, x.agentId, x.assignment);
+      const proof = verifyRelayProof(x.order, x.agentId, x.assignment);
       if (proof.assignment.relayMode === "strict") throw new RpcError("strict_relay_required", "strict assignments cannot use the compatibility relay method");
       if (peer.hostIdentity && (proof.ownerHostId !== peer.hostIdentity.hostId || x.order.from.host !== host || proof.creation.eventHostId !== peer.hostIdentity.hostId)) {
         throw new RpcError("bad_assignment", "relay owner does not match the authenticated Host");
@@ -7065,7 +7019,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     peer.on(Methods.assignmentStatus, (p) => this.answerAssignmentStatus(peer, p));
     this.bindAssignmentHostMethods(peer);
     peer.on(Methods.orderRelay, async (x: { order: Order; agentId: string; assignment?: unknown }) => {
-      const proof = this.verifyRelay(x.order, x.agentId, x.assignment);
+      const proof = verifyRelayProof(x.order, x.agentId, x.assignment);
       if (proof.assignment.relayMode === "strict") throw new RpcError("strict_relay_required", "strict assignments cannot use the compatibility relay method");
       if (proof.assignment.targetHostId !== this.assignmentTargetHostId(this.host)) {
         throw new RpcError("bad_assignment", "relay targets a different Host");
