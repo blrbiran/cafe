@@ -4,9 +4,10 @@ import type { SqliteDb } from "./core.ts";
 
 /**
  * Round 92 (#319 v9 C): authenticated events that arrived before the Order or assignment they depend
- * on (`pending_events`). Kept as its own domain so the planned retirement (cursor replication makes
- * it redundant once the three-Host causal-order case is proven) deletes one file. Fail-closed at
- * capacity: evicting a receipt could let a replay inject accepted work twice.
+ * on (`pending_events`). This is the causal buffer for live fan-out and direct links (ADR-0009):
+ * cursor replication fills gaps but cannot order events across origins, so this table stays.
+ * `tests/causal-reorder.test.ts` is its gate. Fail-closed at capacity: evicting a receipt could let
+ * a replay inject accepted work twice.
  */
 export interface MissingEventAuthority {
   kind: "order" | "assignment" | "delivery" | "reply";

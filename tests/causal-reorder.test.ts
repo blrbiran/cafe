@@ -7,10 +7,10 @@ import { barista, customer, FAST, identity, startDaemon, untilClosed, waitFor } 
 import { startEnrolledChild } from "./tls-helpers.ts";
 
 /**
- * User decision 2026-12-08: build the three-Host causal-reorder test before retiring
- * `pending_events`. The staging table exists because events of one Thread can cross Hosts out of
- * causal order (an assignment or a reply before the creation it depends on). This pins the end state
- * any replacement must keep: every Host converges on the same finished Thread, with the same events,
+ * User decision 2026-12-08, revised in Round 93 (ADR-0009): `pending_events` is the causal buffer and
+ * stays. The staging table exists because events of one Thread can cross Hosts out of causal order
+ * (an assignment or a reply before the creation it depends on). This pins the end state it, or any
+ * future replacement, must keep: every Host converges on the same finished Thread, with the same events,
  * and nothing left staged.
  */
 const cleanup: Array<() => Promise<void> | void> = [];
@@ -46,7 +46,7 @@ function holdCreation(daemon: unknown, host: string): { held: () => number } {
 const eventIds = (daemon: { store: { readEvents(file: string): ThreadEnvelope[] }; thread(id: string): { meta: { file: string } } | undefined }, threadId: string) =>
   daemon.store.readEvents(daemon.thread(threadId)!.meta.file).map((e) => e.eventId).sort();
 
-describe("three-Host causal reorder (pending_events gate)", () => {
+describe("three-Host causal reorder (pending_events causal buffer, ADR-0009)", () => {
   it("converges when the Root sees an Order's later events before its creation", async () => {
     // Staging applies to events on authenticated Host links, so this is a TLS network.
     const temp = mkdtempSync(join(tmpdir(), "cafe-causal-"));

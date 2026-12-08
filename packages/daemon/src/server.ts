@@ -755,8 +755,8 @@ const ROUTES: Route[] = [
     return send(res, 200, {
       root: daemon.config.root,
       tokenSet: !!token,
-      // #249: on this machine the person can already read the token with `cafe config get token`,
-      // so showing it to the local Web adds convenience, not authority. A request from another
+      // #249 / ADR-0008: a loopback caller is the same system user, who can already read the token
+      // with `cafe config get token`; showing it to the local Web adds convenience, not authority. A request from another
       // device (or a rebound page) still gets only the mask.
       ...(token && loopback ? { token } : {}),
       // The last 4 characters help tell tokens apart; a short token would be shown whole, so mask it all.
