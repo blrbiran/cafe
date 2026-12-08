@@ -60,7 +60,15 @@ const EVENTS_TOTALS_AI = `
           WHERE new.origin_host IS NOT NULL AND new.origin_seq IS NOT NULL
           ON CONFLICT(thread_id,origin_host) DO UPDATE SET
             max_seq=MAX(origin_seq_max.max_seq, new.origin_seq),
-            applied=CASE WHEN new.origin_seq = origin_seq_max.applied + 1 THEN new.origin_seq ELSE origin_seq_max.applied END;
+            applied=CASE
+              WHEN new.origin_seq <> origin_seq_max.applied + 1 THEN origin_seq_max.applied
+              WHEN origin_seq_max.max_seq <= new.origin_seq THEN new.origin_seq
+              -- Filled a gap below rows already held (a relayed creation arrives before its routing):
+              -- chase to the end of the run. Only out-of-order arrivals pay these index probes.
+              ELSE (SELECT MIN(e.origin_seq) FROM events e
+                    WHERE e.thread_id = new.thread_id AND e.origin_host = new.origin_host AND e.origin_seq >= new.origin_seq
+                      AND NOT EXISTS (SELECT 1 FROM events n WHERE n.thread_id = e.thread_id AND n.origin_host = e.origin_host AND n.origin_seq = e.origin_seq + 1))
+            END;
       END;`;
 
 /** The exact-Order history markers, read together (Round 82). */

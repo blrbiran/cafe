@@ -4781,7 +4781,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     });
     // Also catch up every Thread whose stored position is behind the Root: that covers a push lost
     // on a link that stayed up, which the dirty set never saw (it only knows local writes).
-    const lagged = await this.replication.pullLagged(fetched, this.host).catch((err: Error) => {
+    const lagged = await this.replication.pullLagged(fetched, this.host, {}, !full).catch((err: Error) => {
       this.log(`replication catch-up failed: ${err.message}`);
       return { confirmed: [] as string[], events: 0 };
     });
@@ -4839,7 +4839,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Root: catch up from whichever child reports a position we are behind on. */
   private async pullFromChildren(): Promise<void> {
-    const lag = this.store.replication.lag();
+    const lag = this.replication.persistentLag();
     if (!lag.length) return;
     const byChild = new Map<string, { peer: Peer; threadIds: Set<string> }>();
     for (const { threadId, originHost } of lag) {
@@ -6573,6 +6573,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         // Round 97 (v13 D1): the child holds more of its own events than we do (a lost push).
         const own = this.childPullSource(peer).onlyOrigins ?? new Set([host]);
         const held = new Map(mine.map(({ originHost, maxSeq }) => [originHost, maxSeq]));
+        // Positions reached: rows, or consumed and legitimately skipped (the cursor).
+        for (const { originHost, seq } of this.store.replication.cursors(item.threadId)) held.set(originHost, Math.max(held.get(originHost) ?? 0, seq));
         if ([...theirs].some(([origin, seq]) => own.has(origin) && seq > (held.get(origin) ?? 0))) behind.push({ threadId: item.threadId, origins: [...theirs].map(([originHost, maxSeq]) => ({ originHost, maxSeq })) });
       }
       if (behind.length) {

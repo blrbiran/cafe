@@ -101,6 +101,25 @@ describe("replication position", () => {
     expect(store.replication.lag()).toEqual([]);
   });
 
+  it("chases the gap-free position over rows already held when a gap fills (Round 97)", () => {
+    // A target Host gets a relayed creation and assignment before the routing push: positions 1, 3,
+    // then 2. A +1-only rule stopped at 2 and cost one pull per cross-Host Order.
+    const store = scratch();
+    cleanups.push(() => store.close());
+    const file = store.threadFile("t1", 1_700_000_000_000);
+    const at = (eventId: string, originSeq: number) => store.appendEvent(file, { ...replied(originSeq), eventId, originHost: "h1", originSeq });
+    at("p1", 1);
+    at("p3", 3);
+    at("p5", 5);
+    expect(store.replication.appliedOf("t1").get("h1")).toBe(1);
+    at("p2", 2);
+    expect(store.replication.appliedOf("t1").get("h1")).toBe(3);
+    expect(store.replication.lag()).toEqual([{ threadId: "t1", originHost: "h1", behind: 2 }]);
+    at("p4", 4);
+    expect(store.replication.appliedOf("t1").get("h1")).toBe(5);
+    expect(store.replication.lag()).toEqual([]);
+  });
+
   it("numbers positions per Thread, not globally", () => {
     // A position is per (Thread, origin): the first event of every Thread one Host writes sits at
     // position 1. A global unique index on (origin_host, origin_seq) rejects the second Thread —

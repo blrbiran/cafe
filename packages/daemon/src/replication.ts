@@ -95,8 +95,15 @@ export class Replication {
     const store = this.deps.store;
     const ids = only ? [...only] : store.replication.recentThreads(500);
     const origins = store.replication.originsOfMany(ids);
+    // Round 97: report the positions *reached* — rows held or consumed and legitimately skipped (the
+    // cursor) — not only rows. A position this Host skipped otherwise read as "the peer is ahead" on
+    // every exchange and was pulled again and again (found by measuring writes per Order).
     const threads = ids
-      .map((threadId) => ({ threadId, origins: origins.get(threadId) ?? [] }))
+      .map((threadId) => {
+        const reached = new Map((origins.get(threadId) ?? []).map((o) => [o.originHost, o.maxSeq]));
+        for (const { originHost, seq } of store.replication.cursors(threadId)) reached.set(originHost, Math.max(reached.get(originHost) ?? 0, seq));
+        return { threadId, origins: [...reached].map(([originHost, maxSeq]) => ({ originHost, maxSeq })) };
+      })
       .filter((t) => t.origins.length);
     if (!threads.length) return { confirmed: [], events: 0 };
     const { ahead } = await ask({ threads });
@@ -105,10 +112,29 @@ export class Replication {
   }
 
   /** Pull every Thread the store says holds an origin this Host is behind on (drops a lost push). */
-  async pullLagged(fetch: PageFetcher = this.deps.fetch, excludeOrigin?: string, source: PullSource = {}): Promise<{ confirmed: string[]; events: number }> {
-    const threads = [...new Set(this.deps.store.replication.lag().map(({ threadId }) => threadId))];
+  async pullLagged(fetch: PageFetcher = this.deps.fetch, excludeOrigin?: string, source: PullSource = {}, persistentOnly = false): Promise<{ confirmed: string[]; events: number }> {
+    const lag = persistentOnly ? this.persistentLag() : this.deps.store.replication.lag();
+    const threads = [...new Set(lag.map(({ threadId }) => threadId))];
     const origins = this.deps.store.replication.originsOfMany(threads);
     return this.pullThreads(threads.map((threadId) => ({ threadId, origins: origins.get(threadId) ?? [] })), fetch, excludeOrigin, source);
+  }
+
+  /** The lag rows seen on the previous call of `persistentLag`, by `thread|origin`. */
+  private lastLag = new Set<string>();
+
+  /**
+   * Round 97: the lag that was already there on the previous retry tick. Under live traffic most gaps
+   * are transient — a later position arrived a few milliseconds before an earlier one over another
+   * path — and pulling them only to receive them again by push cost a pull, cursor writes and a commit
+   * per gap (measured: ~1 per cross-Host Order). A gap that survives a tick is a real one (a lost
+   * push) and is pulled on the next tick.
+   */
+  persistentLag(): Array<{ threadId: string; originHost: string; behind: number }> {
+    const lag = this.deps.store.replication.lag();
+    const key = (l: { threadId: string; originHost: string }) => `${l.threadId}|${l.originHost}`;
+    const persistent = lag.filter((l) => this.lastLag.has(key(l)));
+    this.lastLag = new Set(lag.map(key));
+    return persistent;
   }
 
   /**
@@ -174,7 +200,8 @@ export class Replication {
         if ((env.originSeq ?? 0) > 0) advanced.set(origin, Math.max(advanced.get(origin) ?? 0, env.originSeq!));
         held.set(origin, Math.max(held.get(origin) ?? 0, env.originSeq ?? 0));
       }
-      for (const [originHost, seq] of advanced) store.replication.advance(threadId, originHost, seq);
+      // One transaction for the page's positions (each advance is two statements).
+      if (advanced.size) store.transaction(() => { for (const [originHost, seq] of advanced) store.replication.advance(threadId, originHost, seq); });
     }
     let complete = true;
     for (const originHost of origins) {
