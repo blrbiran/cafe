@@ -303,8 +303,13 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **全量（第三批后）：** 313 文件 / 1,898 通过 / 2 跳过，零失败、零 unhandled；typecheck（含 scripts）干净；routing:eval 67/67；Web check+build；authority-drill 11/11；`test:release` 19/19；源码运行的 `cafe daemon start`（空 CAFE_HOME）正常。
 - **已修（第四批）：** `team-sessions`「disconnect before closure: true」偶发失败——不是超时，是测试的断线会被 Root 地址回落悄悄恢复（见上）。复现法留作范例：`yes >/dev/null` ×6 占满 CPU，同时 12 路并行跑该文件，日志写 scratchpad；插桩 `recordEvent` 记录 `opts.from` 是否为当前 uplink。教训：第一个看起来对的根因（旧 uplink 派发）即使有确定性测试，也不等于就是这个失败的根因——修后必须在同样的负载下复测。
 - **陷阱（新）：** ①语句缓存挂在 `DatabaseSync` 实例的 `prepare` 上，测试的语句录制器替换实例方法仍能看到每次调用；不要改成代理/包装层，否则「稳态 0 次扫描」类门禁会假通过。②调度器在处理器没写响应时回落 404（`/api/baristas` 接受任意方法）。③`startupRepairs` kv：在这个 home 上运行过 Round 92 之前的构建后，要删掉该键让修复重跑。④本环境的 `rm` 是交互式的，脚本里会卡住；用 `mv` 到 scratchpad。⑤改 CLI 命令或注册顺序会让 `tests/fixtures/cli-command-tree.txt` 变化：确认是有意的再用 `npx vitest run tests/cli-command-tree.test.ts -u` 更新。⑥领域对象在 `Store.initialize()` 建表之前构造——DDL（建索引）放在建表处，不要放领域构造函数里。⑦`noUnusedLocals` 已开：拆文件后用 `tsc --noUnusedLocals` 的报错剔除多余 import；脚本也在 typecheck 里，改 Store API 会让它们报错（这是有意的）。⑧本环境的 `cp` 也是交互式别名，脚本里用 `/bin/cp -f`。
+- **用户拍板（2026-12-08 第五批之后，原则：整体最优、技术债最小、尽量不要人干预）：**
+  1. **拍板 b = 限定范围 token + 环境清理。** 每个 worker 一个只能以该 Barista 身份注册/回复/提问的 token，worker 停即吊销；pi-extension 读到后从 `process.env` 删除；非 team worker 不再继承 daemon 的 `CAFE_TEAM_*`。先写 spec 送独立评审再实现。
+  2. **手动 `setRoot` 走完整的断开流程**（`setRootOnline(false)`：摘要接管、状态广播等），再重连。先从代码与 git 历史确认原意，再用确定性用例修。
+  3. **先建测试再做两件阻塞项**：三 Host 因果乱序用例 → 退役 `pending_events`；teams 等价性用例 → G2/G3。
+  4. **下一轮方向：先测 p99 再重构。** 先做可重复的生产形态负载基准（多 Host、多标签、长历史的 p50/p99）并接入回归门禁，再按数据排序推进 命名 → events/journal 核心 → Supervisor 类（各自先 spec 送审）。
 - **必须等人 / 下一轮入口（按顺序）：**
-  1. **拍板 b：限定范围 worker token。** 分析：`CAFE_TOKEN` 是 worker 自己连 daemon 的凭据（pi-extension、cafe CLI/MCP 都读它），删不掉；真正的债是它是 daemon 的全权 token 且 LLM 的 shell 能读到。建议：每个 worker 一个只能以该 Barista 身份注册/回复/提问的 token，worker 停即吊销；pi-extension 读到后从 `process.env` 删除。另：非 team worker 也会继承 daemon 进程环境里的 `CAFE_TEAM_*` 等变量（评审 M2）。
+  1. **（已拍板，见上）拍板 b：限定范围 worker token。** 分析：`CAFE_TOKEN` 是 worker 自己连 daemon 的凭据（pi-extension、cafe CLI/MCP 都读它），删不掉；真正的债是它是 daemon 的全权 token 且 LLM 的 shell 能读到。建议：每个 worker 一个只能以该 Barista 身份注册/回复/提问的 token，worker 停即吊销；pi-extension 读到后从 `process.env` 删除。另：非 team worker 也会继承 daemon 进程环境里的 `CAFE_TEAM_*` 等变量（评审 M2）。
   2. **按状态继续拆**：roster 持久化（`daemon.rosterBook`）、S6a/S6b（`daemon.rootAddresses`、`daemon.linkTable`）已完成；`uplink`/`children`/`daemonRecords` 按 v9 §4.4 结论留在 Daemon。下一片是命名（先写 spec 定 `hostAliases/displayName` 归属，再送审）。规则见 v9 §4.1。观察（未改）：`setRoot` 主动换 Root 时不走 `setRootOnline(false)`（旧 socket 的 close 处理因 `uplinkSocket !== ws` 提前返回），摘要接管等副作用不触发——是否应触发需要先看设计意图。
   3. **store events/journal 核心**（约 800 行：`appendEvent`/导出/导入/`ensureImported`/各种 read*，v8 提醒的跨域环）——先写 spec 送评审。
   4. **supervisor 类本身**（1,781 行：spawn/guard/日志/team sync）——先写 spec。
