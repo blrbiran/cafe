@@ -136,6 +136,8 @@ export async function runDaemon(opts: RunOptions = {}): Promise<Running> {
     opened.stopping = true;
     const errors: unknown[] = [];
     // Keep the Daemon alive while the Supervisor shuts down; always release ownership last.
+    // Round 95: no JSONL drain here. Rows the mirror has not written yet are written by the next
+    // start (`Store.startJournal`: persisted cursor + file tail check, no duplicate).
     for (const close of [opened.stopDiscovery, () => opened.daemon?.supervisor?.shutdown(),
       () => opened.daemon?.stop(), () => opened.server?.close(), () => opened.log?.close(), releasePid, releaseLease]) {
       try { await close?.(); } catch (error) { errors.push(error); }

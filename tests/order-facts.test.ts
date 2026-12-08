@@ -265,7 +265,10 @@ describe("OrderFacts behaviour (sql)", () => {
       dirs.push(dir);
       const journal = join(dir, `${threadId}.jsonl`);
       writeFileSync(journal, "{not json\n" + JSON.stringify(created("o1")) + "\n" + JSON.stringify(replied("o1", "tail")));
-      const { facts, close } = make(join(dir, "store"));
+      const store = new Store(join(dir, "store"));
+      store.importJournal(journal);
+      const facts = new SqlOrderFacts(store);
+      const close = () => store.close();
       try {
         expect(facts.creation(journal, "o1")?.orderId).toBe("o1");
         expect(facts.finalReply(journal, "o1")?.event).toMatchObject({ text: "tail" });

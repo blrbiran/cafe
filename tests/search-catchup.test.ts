@@ -49,7 +49,7 @@ describe("search index catch-up (Round 93)", () => {
     expect(hits(store, "alpha")).toEqual(["t1-created"]);
     store.appendEvent(file, replied("t1", 1, "alpha reply"));
     // Crash before the timer: no close(), no catch-up.
-    store.appendFds.closeAll();
+    store.mirror.stop();
     (store as unknown as { db: DatabaseSync }).db.close();
     const reopened = daemonStore(dir);
     expect(hits(reopened, "alpha")).toEqual(["t1-created", "t1-r1"]);

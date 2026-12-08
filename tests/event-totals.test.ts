@@ -1,3 +1,4 @@
+import { writeFileSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
@@ -49,7 +50,7 @@ function expectParity(store: Store) {
 }
 
 describe("derived event totals stay exact (#319 v7 A2/A3)", () => {
-  it("matches a full re-scan across append, import rewrite, cursor advance and delete", () => {
+  it("matches a full re-scan across append, import, cursor advance and delete", () => {
     const store = scratch();
     const file = store.threadFile("t1", 1_700_000_000_000);
     store.appendEvent(file, created("t1", "o1"));
@@ -57,11 +58,9 @@ describe("derived event totals stay exact (#319 v7 A2/A3)", () => {
     for (let i = 1; i <= 3; i++) store.appendEvent(file, replied("t1", "o1", i, `中文答案🧪 ${i}`));
     expectParity(store);
 
-    // An import rewrite of the same event id with a different payload (same order/thread/type) is
-    // the case a sum-only implementation would drift on.
-    store.appendExternalLine(file, replied("t1", "o1", 2, "改写后的更长的一段回答内容"));
-    // Reading re-imports the changed line: same event id, new payload — an UPDATE, not an INSERT.
-    store.readEvents(file);
+    // Round 95: an import only adds events the authority does not hold (never rewrites one).
+    writeFileSync(file, `${JSON.stringify(replied("t1", "o1", 9, "导入的一段回答"))}\n`);
+    store.importJournal(file);
     expectParity(store);
 
     store.replication.advance("t1", "h1", 2);

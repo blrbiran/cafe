@@ -1,5 +1,5 @@
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readSync, readdirSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve, sep } from "node:path";
+import { existsSync, mkdirSync, statSync } from "node:fs";
+import { join, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { threadParticipantsFromEvents, type AgentRecord, type OrderAssignment, type OrderAssignmentReference, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
@@ -16,8 +16,8 @@ import { RecipientInbox } from "./store/inbox.ts";
 import { ThreadRows, type FollowupProgress } from "./store/threads.ts";
 import type { RecipientAssignmentReceipt, RecipientAssignmentRecord } from "./store/inbox.ts";
 import { orderCloseView } from "./event-preparation.ts";
-import { fileStatSignature, prefixHash, readJournalFile, statSignature, type JournalPage } from "./journal-import.ts";
-import { AppendFds } from "./journal-append.ts";
+import { readJournalFile, type JournalPage } from "./journal-import.ts";
+import { JournalMirror, type MirrorRow } from "./journal-mirror.ts";
 
 /** How much of one journal an ordinary read imports in a single pass. */
 const IMPORT_PAGE_BYTES = 2 * 1024 * 1024;
@@ -58,8 +58,9 @@ const RECIPIENT_ASSIGNMENTS_MAX = 5000;
 const RECIPIENT_ASSIGNMENT_CLOCK_SKEW_MS = 5 * 60_000;
 
 /**
- * Thread content lives in append-only JSONL files; SQLite keeps only metadata
- * and the Registry cache (ADR-0003).
+ * The daemon's one authority (Round 95, #319 v11): every event, Thread row and piece of daemon state
+ * lives in `cafe.db`. The per-Thread JSONL files under `sessions/` are a one-way mirror of `events`
+ * (`journal-mirror.ts`), written asynchronously and never read back (ADR-0003 as amended).
  */
 export class Store {
   private db: DatabaseSync;
@@ -84,24 +85,16 @@ export class Store {
   readonly ownerDelivery: OwnerDeliveryData;
   /** Round 92 (#319 v9 C): authenticated events waiting for their Order/assignment evidence. */
   readonly pending: PendingEvents;
-  /** Threads this Store has already checked against `events` (one key lookup per Thread per process). */
-  private readonly imported = new Set<string>();
-  /** Per Thread, the file signature this Store last saw its `journal_export` row agree with. */
-  private readonly confirmedSignatures = new Map<string, string>();
-  /** Threads with an export already queued for the open transaction's COMMIT (v10 review I3). */
-  private readonly exportsQueued = new Set<string>();
-  /** Export health, surfaced on `/api/health`. */
-  private exportFailures = 0;
   /**
-   * Round 91 (#319 v8 A8): the exported-but-not-yet-exported seq total, maintained at the three places
-   * that can change it. The read used one indexed `MAX(seq)` subquery per `journal_export` row —
-   * measured 1.06 ms at 2,000 Threads and 4.24 ms at 10,000, i.e. growing with history, which is
-   * exactly what `/api/metrics` is not allowed to do.
+   * Round 95 (#319 v11 §3): the one-way JSONL mirror. Only a Store that appends (the daemon's, under
+   * the writer lease) ever schedules it; its cursor rides the next transaction (`flushMirrorCursor`).
    */
-  private exportLagSeq = 0;
-  /** `journal_export.export_seq` reads already made, so the seed does not repeat every call. */
-  private readonly exportLagRows = new Map<string, number>();
-  private exportLagSeeded = false;
+  readonly mirror: JournalMirror;
+  /** The mirror file each Thread appended in this process maps to (one `journal_export` upsert each). */
+  private readonly mirrorFiles = new Map<string, string>();
+  private mirrorCursorDirty = false;
+  /** A mirror kick is already queued for the open transaction's COMMIT. */
+  private mirrorKickQueued = false;
   private importSkipped = 0;
   /** Open SAVEPOINT depth inside the outermost transaction (names stay unique). */
   private savepoints = 0;
@@ -114,15 +107,8 @@ export class Store {
   onGroupCommitted?: () => void;
   /** The daemon's fail-stop when a group's COMMIT fails. */
   onGroupFailed?: (error: Error) => void;
-  /** Bytes the export wrote since this Store opened (health only; nothing branches on it). */
-  exportedBytes = 0;
-  /**
-   * Round 93 (§3.3): export watermarks written to the file but not yet to `journal_export`. They
-   * describe bytes this process wrote itself, so they are never staler than the row.
-   */
-  private readonly pendingWatermarks = new Map<string, { exportSeq: number; signature: string; size: number }>();
   private importConflicts = 0;
-  private externalAppends = 0;
+  private importedFiles = 0;
   /** Optional diagnostic sink; the daemon passes its logger. */
   logMessage?: (message: string) => void;
   readonly home: string;
@@ -149,6 +135,88 @@ export class Store {
       try { this.db.close(); } catch { /* preserve the schema failure */ }
       throw error;
     }
+    this.mirror = new JournalMirror(this.mirrorSource(), this.getKv<number>("journalMirrorRowid") ?? this.eventsEnd(), {
+      log: (m) => this.logMessage?.(m),
+      onCursor: () => { this.mirrorCursorDirty = true; },
+    });
+  }
+
+  /** What the JSONL mirror reads: short indexed statements, each its own implicit read. */
+  private mirrorSource() {
+    return {
+      busy: () => this.db.isTransaction,
+      rowsAfter: (rowid: number, limit: number) =>
+        this.db.prepare("SELECT rowid AS r, thread_id AS threadId, seq, json FROM events WHERE rowid > ? ORDER BY rowid LIMIT ?").all(rowid, limit) as unknown as MirrorRow[],
+      threadRowsAfter: (threadId: string, seq: number, limit: number) =>
+        this.db.prepare("SELECT rowid AS r, thread_id AS threadId, seq, json FROM events WHERE thread_id = ? AND seq > ? ORDER BY seq LIMIT ?").all(threadId, seq, limit) as unknown as MirrorRow[],
+      fileOf: (threadId: string) =>
+        this.mirrorFiles.get(threadId) ?? (this.db.prepare("SELECT file FROM journal_export WHERE thread_id = ?").get(threadId) as { file: string } | undefined)?.file,
+      seqOf: (threadId: string, eventId: string) => this.seqOf(threadId, eventId),
+      end: () => this.eventsEnd(),
+    };
+  }
+
+  /** Write the mirror's cursor (inside the transaction being opened, or on close). */
+  private flushMirrorCursor(): void {
+    if (!this.mirrorCursorDirty || !this.mirror) return;
+    this.mirrorCursorDirty = false;
+    this.setKv("journalMirrorRowid", this.mirror.cursor);
+  }
+
+  /**
+   * Round 95 (#319 v11 §3.3, review I3–I5/I11): the daemon's start, under the writer lease. A home
+   * last opened by a version that treated the JSONL files as a source imports, once, every Thread
+   * file that changed since that version last imported it (only events the database does not hold),
+   * and every Thread the old export left behind is healed from its file's last line. Afterwards the
+   * files are never read again (`importJournal` stays the one explicit way in). Then the mirror
+   * starts, so a backlog left by a crash is written without waiting for the next append.
+   */
+  startJournal(): void {
+    if (this.getKv<number>("journalMirror") !== 1) {
+      const started = Date.now();
+      const cols = new Set((this.db.prepare("PRAGMA table_info(journal_export)").all() as { name: string }[]).map((c) => c.name));
+      const old = cols.has("imported_signature") && cols.has("export_seq");
+      const rows = this.db.prepare(old
+        ? "SELECT t.thread_id AS threadId, json_extract(t.meta, '$.file') AS file, j.imported_signature AS signature, j.export_seq AS exported FROM threads t LEFT JOIN journal_export j ON j.thread_id = t.thread_id"
+        : "SELECT t.thread_id AS threadId, json_extract(t.meta, '$.file') AS file, NULL AS signature, NULL AS exported FROM threads t",
+      ).all() as Array<{ threadId: string; file: string | null; signature: string | null; exported: number | null }>;
+      let files = 0;
+      const behind: string[] = [];
+      for (const row of rows) {
+        if (!row.file || this.fileThreadId(row.file) !== row.threadId) continue;
+        let signature = "";
+        try {
+          const st = statSync(row.file);
+          if (st.isFile()) signature = `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+        } catch { /* no file: nothing to import */ }
+        if (signature && signature !== row.signature) {
+          // One unreadable historical file must not stop the daemon or the rest of the import.
+          try {
+            this.importJournal(row.file);
+            files++;
+          } catch (error) {
+            this.logMessage?.(`journal import skipped ${row.file}: ${(error as Error).message}`);
+          }
+        }
+        if (this.lastSeq(row.threadId) > (row.exported ?? 0)) {
+          if (this.mirrorFiles.get(row.threadId) !== row.file) this.transaction(() => this.rememberMirrorFile(row.threadId, row.file!));
+          behind.push(row.threadId);
+        }
+      }
+      this.transaction(() => {
+        this.setKv("journalMirrorRowid", this.eventsEnd());
+        this.setKv("journalMirror", 1);
+      });
+      this.mirror.cursor = this.eventsEnd();
+      this.mirror.heal(behind);
+      this.logMessage?.(`journal: one-way mirror enabled (imported ${files} changed legacy file(s), ${behind.length} Thread(s) to catch up, ${Date.now() - started} ms)`);
+    }
+    if (this.mirror.lag > 0) this.mirror.kick(0);
+  }
+
+  /** Resolve once every committed event has reached its JSONL file (tests, shutdown). */
+  drainJournal(): Promise<void> {
+    return this.mirror.drain();
   }
 
   private initialize(): void {
@@ -157,11 +225,10 @@ export class Store {
       -- Round 85 (#319 review): the Connector CLI opens its own Store while the daemon runs. Without a
       -- busy timeout the second writer fails on the first BEGIN IMMEDIATE instead of waiting.
       PRAGMA busy_timeout = 5000;
-      -- Round 90 (#319 v7 A4): production defaults. WAL already preserves consistency after a crash
-      -- at NORMAL; the difference is that a committed transaction may lose its last sync on OS/power
-      -- loss, not that the database can corrupt. Cafe's authority is the JSONL journal (fsynced by
-      -- roster-store's atomic writer and re-importable), so losing the tail of the derived SQLite
-      -- cache is recoverable; paying two fsyncs per Order event is not.
+      -- Round 90 (#319 v7 A4), restated in Round 95 (#319 v11 §3.6): this database is the only
+      -- authority (the JSONL files are an unsynced mirror). With WAL at NORMAL a process crash loses
+      -- nothing committed and nothing can corrupt; an OS crash or power loss may lose the last
+      -- committed groups. See the v11 spec §3.6 for the FULL measurement.
       PRAGMA synchronous = NORMAL;
       -- 64 MiB page cache and a 256 MiB mmap keep the hot index pages resident without growing the
       -- process heap with SQLite's per-page allocations.
@@ -345,8 +412,6 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS events_thread_seq ON events(thread_id, seq);
       CREATE INDEX IF NOT EXISTS events_order_seq ON events(order_id, seq);
-      -- Round 85: the export watermark. One row per Thread that has ever been appended or imported;
-      -- export_seq is the greatest seq already present in the JSONL file.
       -- Round 85 (#319 review): the assignments an event claims, multi-valued (a replacement carries
       -- an array). Without this, getOrderAssignment has to JSON-scan every replaced row.
       CREATE TABLE IF NOT EXISTS event_assignments (
@@ -374,12 +439,6 @@ export class Store {
       CREATE TABLE IF NOT EXISTS journal_export (
         thread_id TEXT PRIMARY KEY,
         file TEXT NOT NULL,
-        export_seq INTEGER NOT NULL DEFAULT 0,
-        imported_signature TEXT NOT NULL DEFAULT '',
-        imported_prefix_hash TEXT NOT NULL DEFAULT '',
-        exported_signature TEXT NOT NULL DEFAULT '',
-        import_offset INTEGER NOT NULL DEFAULT 0,
-        imported_size INTEGER NOT NULL DEFAULT 0,
         updated_at INTEGER NOT NULL
       );
       -- Round 83: one row per assignment id, so the append conflict check is a key lookup. The
@@ -550,10 +609,6 @@ export class Store {
     `);
     this.ensureEventColumns();
     this.rebuildEventTotalsIfNeeded();
-    // Round 91 (#319 v8 A8): a Store opened on an existing home must know its starting export
-    // backlog before the first increment lands, or the increments would be applied to zero and the
-    // reported lag would be wrong until a restart.
-    this.seedExportLag();
     // Round 93 (write-amplification §2.5): a home first opened by this version starts its search
     // watermark at the current end; everything after it is indexed by catch-up.
     this.searchWatermark();
@@ -579,7 +634,7 @@ export class Store {
         return result;
       } catch (error) {
         this.committed.length = queued;
-        this.exportsQueued.clear();
+        this.mirrorKickQueued = false;
         // SQLite may already have rolled the whole transaction back (SQLITE_FULL, IOERR): then
         // there is no savepoint left, and the original error is the one to report.
         if (this.db.isTransaction) {
@@ -597,16 +652,17 @@ export class Store {
     this.control("BEGIN IMMEDIATE");
     let result: T;
     try {
-      this.flushWatermarks();
+      this.flushMirrorCursor();
       result = fn();
       this.control("COMMIT");
     } catch (error) {
       this.committed.length = 0;
-      this.exportsQueued.clear();
+      this.mirrorKickQueued = false;
       this.pending.invalidate();
       if (this.db.isTransaction) this.control("ROLLBACK");
       throw error;
     }
+    this.mirror?.committed();
     this.runAfterCommit();
     return result;
   }
@@ -620,7 +676,7 @@ export class Store {
    */
   private lostWholeTransaction(error: Error): void {
     this.committed.length = 0;
-    this.exportsQueued.clear();
+    this.mirrorKickQueued = false;
     this.pending.invalidate();
     if (!this.grouped) return;
     this.grouped = false;
@@ -659,7 +715,7 @@ export class Store {
       this.grouped = true;
       queueMicrotask(() => this.commitGroup());
       try {
-        this.flushWatermarks();
+        this.flushMirrorCursor();
       } catch (error) {
         // Nothing of the group has run yet; give the lock back and report the write as failed.
         this.grouped = false;
@@ -682,7 +738,7 @@ export class Store {
       this.control("COMMIT");
     } catch (error) {
       this.committed.length = 0;
-      this.exportsQueued.clear();
+      this.mirrorKickQueued = false;
       this.pending.invalidate();
       try {
         if (this.db.isTransaction) this.control("ROLLBACK");
@@ -695,6 +751,7 @@ export class Store {
     // drain made the first frame of a group wait for every export in it (measured up to 50 ms
     // under load, which tripped 300 ms test ack timeouts).
     this.onGroupCommitted?.();
+    this.mirror.committed();
     this.draining = true;
     try {
       this.runAfterCommit();
@@ -878,7 +935,6 @@ export class Store {
    */
   getOrderAssignment(file: string, orderId: string, assignmentId: string): StoredOrderAssignment | undefined {
     const threadId = this.requireThreadId(file);
-    this.ensureImported(file, threadId);
     const rows = this.db.prepare(
       "SELECT e.json FROM event_assignments a JOIN events e ON e.event_id = a.event_id WHERE a.thread_id = ? AND a.assignment_id = ? ORDER BY e.seq",
     ).all(threadId, assignmentId) as { json: string }[];
@@ -941,7 +997,6 @@ export class Store {
    */
   appendEvent(file: string, env: ThreadEnvelope, originHost?: string): number | undefined {
     const threadId = this.requireThreadId(file);
-    this.ensureImported(file, threadId);
     const assignments = assignmentsOf(env);
     const origin = env.originHost ?? originHost ?? env.eventHostId ?? env.host;
     // A relayed event keeps the pair it was given; only an event we originate gets a new one.
@@ -987,101 +1042,29 @@ export class Store {
           this.db.prepare("INSERT OR IGNORE INTO event_assignments(event_id, thread_id, assignment_id, order_id, body_hash) VALUES (?, ?, ?, ?, ?)")
             .run(env.eventId, env.threadId, assignment.assignmentId, env.orderId, bodyHash);
         }
-        // Round 86: a new append only has to make sure a `journal_export` row exists for this file.
-        // It must NOT stamp the file's signature here: this transaction runs before the export, so
-        // the signature describes a file that does not hold this row yet. `exportEvents` writes the
-        // truthful watermark after the append lands (or leaves it unclaimed if it fails).
-        this.db.prepare("INSERT INTO journal_export(thread_id, file, export_seq, updated_at) VALUES (?, ?, 0, ?) ON CONFLICT(thread_id) DO UPDATE SET file = excluded.file, updated_at = excluded.updated_at")
-          .run(threadId, file, Date.now());
-        // Round 91 (#319 v8 A8): this append is one more seq the file does not hold yet; the export
-        // queued below re-derives the Thread's backlog after the COMMIT (Review I2: never for a row a
-        // ROLLBACK takes back), whether it writes the file or fails.
+        // Round 95: the mirror finds a Thread's file here; one upsert per Thread per process.
+        if (this.mirrorFiles.get(threadId) !== file) this.rememberMirrorFile(threadId, file);
       }
     });
-    if (!duplicate && !this.exportsQueued.has(threadId)) {
-      // v10 review I3: one export per Thread per commit, however many of its appends share it (a
-      // group can hold several). A rollback that drops queued actions clears the set, so a later
-      // append queues again; an extra queued export is harmless (it is idempotent).
-      this.exportsQueued.add(threadId);
-      this.afterCommit(() => {
-        this.exportsQueued.delete(threadId);
-        this.exportEvents(threadId, file);
-        this.scheduleSearchCatchUp();
-      });
-    }
+    if (!duplicate) this.queueMirrorKick();
     return appendedSeq;
   }
 
-  /** Export every committed row the file does not hold yet. Idempotent; failures are counted. */
-  private exportEvents(threadId: string, file: string): number {
-    try {
-      // `export_seq` is the last seq known to be in the file. A missing row means this Thread has
-      // never been exported or imported, so nothing can be assumed present. Round 94 (v10 A1): the
-      // rows past it are read in one statement, so their last seq is the Thread's last seq at this
-      // moment — no separate `MAX(seq)` per export (it was 2 of the 5 per recorded event).
-      const exported = this.exportedSeq(threadId);
-      const pending = this.db.prepare("SELECT seq, json FROM events WHERE thread_id = ? AND seq > ? ORDER BY seq").all(threadId, exported) as { seq: number; json: string }[];
-      if (!pending.length) {
-        this.syncExportLag(threadId, 0);
-        return 0;
-      }
-      // Round 92: one cached append handle (see journal-append.ts); a file that is not the size we
-      // left it at gets its torn last line terminated first, as before.
-      const { bytes, stats } = this.appendFds.append(file, pending.map((p) => `${p.json}\n`).join(""));
-      const maxSeq = pending[pending.length - 1]!.seq;
-      // Round 91 (#319 v8 A8): move the lag counter with the watermark. Every row just written is
-      // now in the file, so the backlog for this Thread drops by as many seqs as the watermark rose.
-      this.syncExportLag(threadId, 0);
-      // The bytes just written are ours, so the import cursor moves with them; otherwise every read
-      // would re-import what the export itself appended.
-      //
-      // Round 86: the prefix hash is deliberately left empty here. It exists to prove that bytes we
-      // did *not* write are still the ones we imported; bytes we just appended need no proof, and
-      // hashing the whole file on every append made commit latency grow with history (measured
-      // 0.54 ms at 1k events → 3.72 ms at 9k). An empty hash means "no proof stored", so the first
-      // change we did not make re-imports from the start — the exact case where a full read is owed.
-      //
-      // Round 93 (§3.3): the watermark is kept in memory and written by the next transaction (or the
-      // idle flush, or close). Losing it in a crash leaves the file ahead of the row — the window
-      // import already heals: signature mismatch, idempotent re-import, `export_seq` raised to the
-      // file's last seq, no duplicate line.
-      this.pendingWatermarks.set(threadId, { exportSeq: maxSeq, signature: statSignature(stats), size: stats.size });
-      this.exportedBytes += bytes;
-      return bytes;
-    } catch (error) {
-      this.exportFailures++;
-      this.logMessage?.(`journal export: ${(error as Error).message}`);
-      try {
-        this.syncExportLag(threadId);
-      } catch { /* the export error is the one to report */ }
-      return 0;
-    }
+  /** Record where a Thread's mirror file is; the memory map follows only once the row commits. */
+  private rememberMirrorFile(threadId: string, file: string): void {
+    this.db.prepare("INSERT INTO journal_export(thread_id, file, updated_at) VALUES (?, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET file = excluded.file, updated_at = excluded.updated_at")
+      .run(threadId, file, Date.now());
+    this.afterCommit(() => this.mirrorFiles.set(threadId, file));
   }
 
-  /** The last seq known to be in the Thread's file: the pending watermark, else the row. */
-  private exportedSeq(threadId: string): number {
-    const pending = this.pendingWatermarks.get(threadId);
-    if (pending) return pending.exportSeq;
-    const row = this.db.prepare("SELECT export_seq FROM journal_export WHERE thread_id = ?").get(threadId) as { export_seq: number } | undefined;
-    return row?.export_seq ?? 0;
-  }
-
-  /**
-   * Write every pending watermark (§3.3). Runs inside the outermost transaction when one opens, so a
-   * burst of appends pays no commit of its own for it; otherwise it opens one.
-   * `MAX(export_seq, ?)`: another writer's Store may have imported further meanwhile.
-   */
-  flushWatermarks(): void {
-    if (!this.pendingWatermarks.size) return;
-    if (!this.db.isTransaction) return this.transaction(() => {});
-    // Review I4: a row another writer's import already moved past is left alone, cursor and all.
-    const update = this.db.prepare("UPDATE journal_export SET export_seq = ?, exported_signature = ?, imported_signature = ?, imported_prefix_hash = '', import_offset = ?, imported_size = ?, updated_at = ? WHERE thread_id = ? AND export_seq <= ?");
-    const now = Date.now();
-    const written = [...this.pendingWatermarks];
-    for (const [threadId, w] of written) update.run(w.exportSeq, w.signature, w.signature, w.size, w.size, now, threadId, w.exportSeq);
-    // Review I3: forget an entry only once its row committed, and only if no newer export replaced it.
+  /** Once per commit: wake the mirror and the search catch-up for the rows this commit added. */
+  private queueMirrorKick(): void {
+    if (this.mirrorKickQueued) return;
+    this.mirrorKickQueued = true;
     this.afterCommit(() => {
-      for (const [threadId, w] of written) if (this.pendingWatermarks.get(threadId) === w) this.pendingWatermarks.delete(threadId);
+      this.mirrorKickQueued = false;
+      this.mirror.kick();
+      this.scheduleSearchCatchUp();
     });
   }
 
@@ -1133,206 +1116,80 @@ export class Store {
    * processes a page per pass rather than the whole history); the caller advances `seq` itself.
    */
   readEventsFromSeq(threadId: string, seq: number, limit?: number): ThreadEnvelope[] {
-    // Pick up an external append before answering, so a seq cursor never silently misses a line that
-    // an older writer (or a restore) put in the file.
-    this.syncFromJournal(threadId);
     const sql = `SELECT json FROM events WHERE thread_id = ? AND seq > ? ORDER BY seq${limit ? " LIMIT ?" : ""}`;
     const rows = (limit ? this.db.prepare(sql).all(threadId, seq, limit) : this.db.prepare(sql).all(threadId, seq)) as { json: string }[];
     return envelopesOf(rows);
   }
 
-  /** Re-import the Thread's file if it changed since the last import. */
-  private syncFromJournal(threadId: string): void {
-    const row = this.db.prepare("SELECT file FROM journal_export WHERE thread_id = ?").get(threadId) as { file: string } | undefined;
-    if (row) this.ensureImported(row.file, threadId);
-  }
-
   /**
-   * Round 85: make `events` describe this Thread's file before anything reads or appends.
+   * Round 95 (#319 v11 §3.3): add the events of one JSONL file that the database does not hold yet.
    *
-   * The file is the historical source and `events` is the reader's source, so the first touch of a
-   * Thread imports it. Afterwards, a file whose signature changed (someone appended or replaced it
-   * outside this Store) is re-imported by `event_id`; nothing is ever read from the file to answer a
-   * question.
+   * The database is the authority: a line whose `event_id` is already stored is skipped (a different
+   * payload is counted as a conflict, never written over the row), and a new line gets the Thread's
+   * next seq. Bounded pages keep memory flat; each page is one transaction. Used by the one-time
+   * migration and by fixtures; nothing imports on its own any more.
    */
-  private ensureImported(file: string, threadId = this.requireThreadId(file)): void {
-    // One `stat` per access: the file is the historical source, so a change to it (an append from an
-    // older writer, a restore from backup, a rewrite in a test) must be picked up. Reading only the
-    // first time would answer from a stale copy forever.
-    const signature = fileStatSignature(file);
-    if (!signature) {
-      // No file: nothing to import. An in-memory Thread (created by an append) already has rows.
-      this.imported.add(threadId);
-      return;
-    }
-    // Round 94 (v10 A1): the file is unchanged since this Store last saw its row agree with it, so
-    // the row still agrees: only an import (ours, or another Store's after the file changed) rewrites
-    // `imported_signature`, and an import leaves it equal to the file. Skips one SELECT per access.
-    if (this.confirmedSignatures.get(threadId) === signature) return;
-    // Round 93 (§3.3): a pending watermark describes bytes this process wrote, so it is read through.
-    const pending = this.pendingWatermarks.get(threadId)?.signature;
-    const row = pending !== undefined ? { imported_signature: pending } : this.db.prepare("SELECT imported_signature FROM journal_export WHERE thread_id = ?").get(threadId) as { imported_signature: string } | undefined;
-    if (row && row.imported_signature === signature) {
-      this.imported.add(threadId);
-      this.confirmedSignatures.set(threadId, signature);
-      return;
-    }
-    try {
-      // The import reads and rewrites the row's other columns, which must be current first.
-      this.flushWatermarks();
-      if (row) this.externalAppends++;
-      this.importFile(file, threadId);
-      this.imported.add(threadId);
-    } catch (error) {
-      // Do not mark it: the next access retries, and a broken file must not poison the Thread forever.
-      this.logMessage?.(`journal import failed for ${threadId}: ${(error as Error).message}`);
-    }
-  }
-
-  /**
-   * Import a Thread's file into the authority. Idempotent by `event_id`; one transaction.
-   *
-   * The file is the historical source. After this returns, `events` holds exactly what the file
-   * held (plus anything already committed), and `export_seq` says how far the file is known to be
-   * current — which is the last seq **actually present in the file**, not the Thread's last seq. That
-   * distinction is what stops a failed export from being marked done forever.
-   */
-  private importFile(file: string, threadId: string): void {
-    // Round 86: the page bound is a *memory* bound, not a progress bound. A reader that returned the
-    // first 2 MiB of a 60 MiB Thread would answer a question about history it has not read, so one
-    // import call loops pages to completion. Each page is buffered and committed separately, so peak
-    // memory stays page-sized while the answer is still the whole file.
-    let from = this.importOffsetOf(file, threadId);
-    let lastSeqBefore = this.lastSeq(threadId);
-    let existing = this.db.prepare("SELECT export_seq FROM journal_export WHERE thread_id = ?").get(threadId) as { export_seq: number } | undefined;
+  importJournal(file: string): { imported: number; skipped: number; conflicts: number } {
+    const threadId = this.requireThreadId(file);
+    const total = { imported: 0, skipped: 0, conflicts: 0 };
+    let from = 0;
     for (;;) {
       const page = readJournalFile(file, { from, maxBytes: IMPORT_PAGE_BYTES });
-      const advanced = this.importPage(file, threadId, page, lastSeqBefore, existing);
-      lastSeqBefore = advanced.lastSeq;
-      existing = advanced.existing;
-      if (page.complete || page.next <= from) return;
+      const r = this.importPage(file, threadId, page);
+      total.imported += r.imported;
+      total.skipped += page.report.skipped.length;
+      total.conflicts += page.report.conflicts.length + r.conflicts;
+      if (page.complete || page.next <= from) break;
       from = page.next;
     }
+    this.importedFiles++;
+    this.importSkipped += total.skipped;
+    this.importConflicts += total.conflicts;
+    if (total.skipped) this.logMessage?.(`journal ${threadId}: skipped ${total.skipped} unreadable line(s)`);
+    if (total.conflicts) this.logMessage?.(`journal ${threadId}: ${total.conflicts} line(s) disagree with the stored event; the stored one stands`);
+    return total;
   }
 
-  /** Commit one bounded page of a Thread's journal. Returns the watermarks the next page starts from. */
-  private importPage(file: string, threadId: string, page: JournalPage, lastSeqBefore: number, existing: { export_seq: number } | undefined): { lastSeq: number; existing: { export_seq: number } } {
-    this.importSkipped += page.report.skipped.length;
-    this.importConflicts += page.report.conflicts.length;
-    if (page.report.skipped.length) this.logMessage?.(`journal ${threadId}: skipped ${page.report.skipped.length} unreadable line(s)`);
-    if (page.report.conflicts.length) this.logMessage?.(`journal ${threadId}: ${page.report.conflicts.length} duplicate id(s) with a different payload`);
-    // Round 92: the post-commit work (the torn-tail separator, the watermark read) runs after the
-    // transaction, so a failure there is reported as itself rather than as a ROLLBACK with no
-    // transaction open.
-    const fileLastSeq = this.transaction(() => {
-      // An id already present keeps its seq so pagination order never shifts; a changed payload is
-      // updated in place, because the file is the record the reader is asking about.
-      const upsert = this.db.prepare(`INSERT INTO events(event_id, thread_id, order_id, seq, at, host, event_host_id, json, origin_host, origin_seq, ${EVENT_COLUMN_NAMES.join(", ")}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${EVENT_COLUMN_NAMES.map(() => "?").join(", ")}) ON CONFLICT(event_id) DO UPDATE SET json = excluded.json, at = excluded.at, host = excluded.host, event_host_id = excluded.event_host_id, ${EVENT_COLUMN_NAMES.map((n) => `${n} = excluded.${n}`).join(", ")}`);
-      const seqOf = this.db.prepare("SELECT seq, thread_id FROM events WHERE event_id = ?");
-      const clearAssignments = this.db.prepare("DELETE FROM event_assignments WHERE event_id = ?");
+  /** Commit one bounded page of a legacy journal: new events only. */
+  private importPage(file: string, threadId: string, page: JournalPage): { imported: number; conflicts: number } {
+    return this.transaction(() => {
+      const insert = this.db.prepare(`INSERT INTO events(event_id, thread_id, order_id, seq, at, host, event_host_id, json, origin_host, origin_seq, ${EVENT_COLUMN_NAMES.join(", ")}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${EVENT_COLUMN_NAMES.map(() => "?").join(", ")})`);
+      const stored = this.db.prepare("SELECT thread_id, json FROM events WHERE event_id = ?");
       const addAssignment = this.db.prepare("INSERT OR IGNORE INTO event_assignments(event_id, thread_id, assignment_id, order_id, body_hash) VALUES (?, ?, ?, ?, ?)");
       let next = this.lastSeq(threadId);
-      let fileLastSeq = 0;
-      // Round 86: allocate positions from an in-page counter instead of one `MAX(origin_seq)` scan
-      // per row. The old shape made a first import quadratic in the Thread's length (4k rows took
-      // ~2 s, 12k took ~18 s); the counter starts from one query per origin per page.
+      let imported = 0;
+      let conflicts = 0;
+      // Round 86: positions come from an in-page counter, one query per origin per page (a scan per
+      // row made a first import quadratic in the Thread's length).
       const originCounters = new Map<string, number>();
-      const nextSeqFor = (origin: string): number => {
+      const nextOriginSeq = (origin: string): number => {
         let n = originCounters.get(origin);
-        if (n === undefined) n = pageOriginMax(origin);
-        n += 1;
-        originCounters.set(origin, n);
+        if (n === undefined) n = (this.db.prepare("SELECT COALESCE(MAX(origin_seq), 0) AS n FROM events WHERE thread_id = ? AND origin_host = ? AND origin_host IS NOT NULL AND origin_seq IS NOT NULL").get(threadId, origin) as { n: number }).n;
+        originCounters.set(origin, ++n);
         return n;
       };
-      const pageOriginMax = (origin: string): number => {
-        const row = this.db.prepare("SELECT COALESCE(MAX(origin_seq), 0) AS n FROM events WHERE thread_id = ? AND origin_host = ?").get(threadId, origin) as { n: number };
-        return row.n;
-      };
       for (const env of page.events) {
-        const known = seqOf.get(env.eventId) as { seq: number; thread_id: string } | undefined;
-        if (known && known.thread_id !== threadId) {
-          // One event id belongs to one Thread. Two files claiming it is a data fault; rewriting the
-          // other Thread's row would silently move an event between Threads, so it is reported and
-          // skipped instead.
-          this.importConflicts++;
-          this.logMessage?.(`journal ${threadId}: event ${env.eventId} already belongs to Thread ${known.thread_id}; skipped`);
+        const known = stored.get(env.eventId) as { thread_id: string; json: string } | undefined;
+        if (known) {
+          // One event id belongs to one Thread, and a stored event is never rewritten from a file.
+          if (known.thread_id !== threadId || known.json !== JSON.stringify(env)) conflicts++;
           continue;
         }
-        const seq = known?.seq ?? ++next;
-        // Round 86: the importing Host is not the origin. A line that already carries a pair (a
-        // relayed event, or a JSONL exported after this round) keeps it; a legacy line gets the
-        // emitting Host's next position, so history imported here stays one origin's stream.
+        const seq = ++next;
+        // Round 86: a line that already carries a position keeps it; a legacy line gets the emitting
+        // Host's next one, so history imported here stays one origin's stream.
         const originHost = env.originHost ?? env.eventHostId ?? env.host;
-        const originSeq = env.originSeq ?? nextSeqFor(originHost);
-        upsert.run(env.eventId, threadId, env.orderId, seq, env.at, env.host, env.eventHostId ?? null, JSON.stringify(env), originHost, originSeq, ...eventColumnValues(eventColumns(env)));
-        // The child table is derived from the row that just won, so it is rewritten rather than
-        // ignored: a changed payload may claim a different assignment set.
-        clearAssignments.run(env.eventId);
+        const originSeq = env.originSeq ?? nextOriginSeq(originHost);
+        insert.run(env.eventId, threadId, env.orderId, seq, env.at, env.host, env.eventHostId ?? null, JSON.stringify(env), originHost, originSeq, ...eventColumnValues(eventColumns(env)));
         for (const assignment of assignmentsOf(env)) {
-          addAssignment.run(env.eventId, threadId, assignment.assignmentId, env.orderId, (assignment as { bodyHash?: string }).bodyHash ?? "");
+          const bodyHash = (assignment as { bodyHash?: string }).bodyHash ?? "";
+          addAssignment.run(env.eventId, threadId, assignment.assignmentId, env.orderId, bodyHash);
         }
-        if (seq > fileLastSeq) fileLastSeq = seq;
+        imported++;
       }
-      const signature = fileStatSignature(file);
-      // Import never advances `export_seq` past what the file holds (that is `fileLastSeq`), so a
-      // failed export is never marked done. `import_offset` records how far this page read.
-      //
-      // Round 86: `imported_signature` used to be the *whole* file's signature on every page, which
-      // claimed the rest of the file had been read. It is now set only when this page reached EOF;
-      // a middle page stores its own prefix hash and no end-of-file claim, so the next access resumes
-      // from `import_offset` instead of trusting a signature it has not earned.
-      const size = (() => { try { return statSync(file).size; } catch { return 0; } })();
-      // Round 91 (#319 v8 A8): the watermark may move forward here too, which shrinks the backlog.
-      this.adjustExportLag(threadId, -Math.max(0, Math.max(existing?.export_seq ?? 0, fileLastSeq) - (existing?.export_seq ?? 0)));
-      this.db.prepare("INSERT INTO journal_export(thread_id, file, export_seq, imported_signature, imported_prefix_hash, exported_signature, import_offset, imported_size, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET file = excluded.file, export_seq = MAX(journal_export.export_seq, excluded.export_seq), imported_signature = CASE WHEN excluded.imported_signature <> '' THEN excluded.imported_signature ELSE journal_export.imported_signature END, imported_prefix_hash = excluded.imported_prefix_hash, exported_signature = CASE WHEN excluded.exported_signature <> '' THEN excluded.exported_signature ELSE journal_export.exported_signature END, import_offset = excluded.import_offset, imported_size = excluded.imported_size, updated_at = excluded.updated_at")
-        .run(threadId, file, Math.max(existing?.export_seq ?? 0, fileLastSeq), page.complete ? signature : "", prefixHash(file, page.next), page.complete ? signature : "", page.next, size, Date.now());
-      return fileLastSeq;
+      if (imported) this.rememberMirrorFile(threadId, file);
+      return { imported, conflicts };
     });
-    if (page.report.tornTail) this.exportSeparator(file);
-    const after = this.db.prepare("SELECT export_seq FROM journal_export WHERE thread_id = ?").get(threadId) as { export_seq: number };
-    return { lastSeq: Math.max(lastSeqBefore, fileLastSeq, this.lastSeq(threadId)), existing: after };
-  }
-
-  /**
-   * How far this Thread's file has already been imported, or 0.
-   *
-   * Resuming is only sound when the file merely **grew**: then the bytes before `import_offset` are
-   * the ones already imported (appends are not rewrites). A file that shrank, or whose size did not
-   * change while its signature did, was rewritten in place — the prefix cannot be trusted, so the
-   * import restarts from 0. The restart is correct (import is idempotent by `event_id`) and it is the
-   * only case where it costs a full re-read.
-   */
-  private importOffsetOf(file: string, threadId: string): number {
-    const row = this.db.prepare("SELECT import_offset, imported_size, imported_prefix_hash, file FROM journal_export WHERE thread_id = ?").get(threadId) as { import_offset: number; imported_size: number; imported_prefix_hash: string; file: string } | undefined;
-    if (!row || row.file !== file) return 0;
-    try {
-      // Only a file that grew with its already-imported prefix intact can be resumed. Size alone is
-      // not enough: a rewrite that happens to keep the length (or grows past it after a shorter
-      // rewrite) would leave a different prefix behind the cursor. The prefix hash settles it.
-      const size = statSync(file).size;
-      if (size < row.imported_size) return 0;
-      // Round 86: no stored prefix hash means no proof that the bytes before the cursor are ours
-      // (the export path writes an empty hash on purpose — see `exportEvents`). Resuming would then
-      // skip whatever changed there, so the only sound answer is to re-read from 0.
-      if (!row.imported_prefix_hash) return 0;
-      if (prefixHash(file, row.import_offset) !== row.imported_prefix_hash) return 0;
-      return row.import_offset;
-    } catch {
-      return 0;
-    }
-  }
-
-  /** Terminate a torn final line so the next export starts on a fresh line. */
-  private exportSeparator(file: string): void {
-    try {
-      const stat = statSync(file);
-      if (!stat.size) return;
-      const fd = openSync(file, "r");
-      const tail = Buffer.alloc(1);
-      try {
-        if (readSync(fd, tail, 0, 1, stat.size - 1) === 1 && tail[0] !== 0x0a) appendFileSync(file, "\n");
-      } finally { closeSync(fd); }
-    } catch { /* an unreadable file is left alone; the export path re-checks */ }
   }
 
   /** The thread id a journal path names, or undefined when it names none. */
@@ -1366,77 +1223,31 @@ export class Store {
   /** Round 85 (#319 Phase 1): the authority's own health, for `/api/health`. */
   eventsMetrics(): {
     threads: number; events: number; bytes: number;
-    exportLagSeq: number; exportFailures: number;
-    imported: number; importSkipped: number; importConflicts: number; externalAppends: number;
+    /** Round 95: rows committed but not yet in their JSONL file (the mirror's backlog). */
+    exportLagSeq: number; exportFailures: number; mirrorRetrying: number;
+    imported: number; importSkipped: number; importConflicts: number;
     quarantined: number;
     /** Round 86: replication backlog per (Thread, origin), so a lagging replica is visible. */
     replicationLag: Array<{ threadId: string; originHost: string; behind: number }>;
   } {
     const agg = this.db.prepare("SELECT COALESCE(SUM(n), 0) AS events, COALESCE(SUM(chars), 0) AS bytes, COUNT(*) AS threads FROM events_totals WHERE n > 0").get() as { events: number; bytes: number; threads: number };
-    this.seedExportLag();
     return {
       threads: agg.threads, events: agg.events, bytes: agg.bytes,
-      exportLagSeq: this.exportLagSeq, exportFailures: this.exportFailures,
-      imported: this.imported.size, importSkipped: this.importSkipped, importConflicts: this.importConflicts,
-      externalAppends: this.externalAppends, quarantined: this.quarantinedCount(),
+      exportLagSeq: this.mirror.lag, exportFailures: this.mirror.stats.failures, mirrorRetrying: this.mirror.retrying,
+      imported: this.importedFiles, importSkipped: this.importSkipped, importConflicts: this.importConflicts,
+      quarantined: this.quarantinedCount(),
       replicationLag: this.replication.lag(),
     };
   }
 
-  /**
-   * Round 91 (#319 v8 A8): one Thread's export backlog — `max(seq) - export_seq`, floored at zero.
-   * Only delete needs this, because the counter cannot "un-add" a Thread it is about to forget.
-   */
-  private exportLagForThread(threadId: string): number {
-    this.flushWatermarks();
-    const row = this.db.prepare(
-      `SELECT (SELECT COALESCE(MAX(seq), 0) FROM events WHERE thread_id = ?) - COALESCE((SELECT export_seq FROM journal_export WHERE thread_id = ?), 0) AS n`,
-    ).get(threadId, threadId) as { n: number };
-    return Math.max(0, row.n);
-  }
-
-  /** Set one Thread's backlog to its exact value: `lag` when known, else `MAX(seq) - export_seq`. */
-  private syncExportLag(threadId: string, lag = this.lastSeq(threadId) - this.exportedSeq(threadId)): void {
-    this.seedExportLag();
-    this.adjustExportLag(threadId, Math.max(0, lag) - (this.exportLagRows.get(threadId) ?? 0));
-  }
-
-  /** Fold one Thread's export backlog change into the counter. */
-  private adjustExportLag(threadId: string, delta: number): void {
-    if (!delta) return;
-    this.seedExportLag();
-    const before = this.exportLagRows.get(threadId) ?? 0;
-    const after = Math.max(0, before + delta);
-    this.exportLagRows.set(threadId, after);
-    this.exportLagSeq = Math.max(0, this.exportLagSeq + (after - before));
-  }
-
-  /**
-   * Round 91 (#319 v8 A8): read every watermark once, so a Store opened on an existing home knows
-   * its starting backlog. Called lazily from the counter's readers; the first call pays one scan.
-   */
-  private seedExportLag(): void {
-    if (this.exportLagSeeded) return;
-    this.exportLagSeeded = true;
-    this.flushWatermarks();
-    const rows = this.db.prepare(
-      `SELECT j.thread_id AS threadId,
-              (SELECT COALESCE(MAX(e.seq), 0) FROM events e WHERE e.thread_id = j.thread_id) - j.export_seq AS n
-         FROM journal_export j`,
-    ).all() as Array<{ threadId: string; n: number }>;
-    let total = 0;
-    for (const row of rows) {
-      const lag = Math.max(0, row.n);
-      this.exportLagRows.set(row.threadId, lag);
-      total += lag;
-    }
-    this.exportLagSeq = total;
+  /** Bytes the mirror wrote since this Store opened (health only). */
+  get exportedBytes(): number {
+    return this.mirror.stats.bytes;
   }
 
   /** Every event of a Thread, oldest first. */
   readEvents(file: string): ThreadEnvelope[] {
     const threadId = this.requireThreadId(file);
-    this.ensureImported(file, threadId);
     return this.readEventsFromSeq(threadId, 0);
   }
 
@@ -1444,7 +1255,6 @@ export class Store {
   existingEventIds(file: string, ids: readonly string[]): Set<string> {
     if (!ids.length) return new Set();
     const threadId = this.requireThreadId(file);
-    this.ensureImported(file, threadId);
     const rows = this.db.prepare(
       `SELECT event_id FROM events WHERE thread_id = ? AND event_id IN (${ids.map(() => "?").join(", ")})`,
     ).all(threadId, ...ids) as { event_id: string }[];
@@ -1460,7 +1270,6 @@ export class Store {
    */
   openingOrderBody(file: string): string | undefined {
     const threadId = this.requireThreadId(file);
-    this.ensureImported(file, threadId);
     const row = this.db.prepare(
       "SELECT json FROM events WHERE thread_id = ? AND type = 'order.created' ORDER BY seq ASC LIMIT 1",
     ).get(threadId) as { json: string } | undefined;
@@ -1596,7 +1405,6 @@ export class Store {
   readEventsPage(file: string, limit: number, before?: string, opts: { heartbeats?: boolean } = {}): { events: ThreadEnvelope[]; hasMore: boolean; hiddenHeartbeats: number } {
     if (limit <= 0) return { events: [], hasMore: false, hiddenHeartbeats: 0 };
     const threadId = this.requireThreadId(file);
-    this.ensureImported(file, threadId);
     // The default page keeps heartbeats (legacy Threads need them for lease evidence); a caller that
     // wants them out of the way asks for `heartbeats: false` and gets the count of what was skipped.
     const hide = opts.heartbeats === false;
@@ -1634,7 +1442,6 @@ export class Store {
    */
   readOrderResultMarkers(file: string, orderId: string): OrderResultMarkers {
     const threadId = this.requireThreadId(file);
-    this.ensureImported(file, threadId);
     const reported = !!this.db.prepare("SELECT 1 FROM events WHERE thread_id = ? AND order_id = ? AND type = 'order.reported' LIMIT 1").get(threadId, orderId);
     const final = this.db.prepare("SELECT at FROM events WHERE thread_id = ? AND order_id = ? AND final_answer = 1 ORDER BY seq DESC LIMIT 1").get(threadId, orderId) as { at: number } | undefined;
     return { reported, finalReplyAt: final?.at };
@@ -1646,7 +1453,6 @@ export class Store {
    */
   readOrderClose(file: string, orderId: string): ThreadEnvelope | undefined {
     const threadId = this.requireThreadId(file);
-    this.ensureImported(file, threadId);
     // Round 88 (#319 v6 P0): the OR across two different columns made the planner scan
     // `events_thread_seq` for the whole Thread (3.1 ms at 10k events — the "exact read" cost the
     // roadmap promises is constant). Asking each half separately lets each use its own index
@@ -1669,7 +1475,6 @@ export class Store {
    */
   readOrderEvents(file: string, orderId: string): ThreadEnvelope[] {
     const threadId = this.requireThreadId(file);
-    this.ensureImported(file, threadId);
     // Round 88 (#319 v6 P0): split the OR so each half is an index seek instead of one Thread scan.
     const rows = this.db.prepare(
       `SELECT json FROM (
@@ -1696,7 +1501,6 @@ export class Store {
    */
   readEventsSince(file: string, since: number): ThreadEnvelope[] {
     const threadId = this.requireThreadId(file);
-    this.ensureImported(file, threadId);
     const row = this.db.prepare("SELECT COALESCE(MAX(seq), 0) AS n FROM events WHERE thread_id = ? AND at < ?").get(threadId, since) as { n: number };
     return this.readEventsFromSeq(threadId, row.n);
   }
@@ -1708,7 +1512,6 @@ export class Store {
    */
   readEventsAfter(file: string, after: string, max: number): { events: ThreadEnvelope[]; found: boolean } {
     const threadId = this.requireThreadId(file);
-    this.ensureImported(file, threadId);
     const anchor = this.db.prepare("SELECT seq FROM events WHERE event_id = ? AND thread_id = ?").get(after, threadId) as { seq: number } | undefined;
     if (!anchor) return { events: [], found: false };
     const rows = this.db.prepare("SELECT json FROM events WHERE thread_id = ? AND seq > ? ORDER BY seq LIMIT ?").all(threadId, anchor.seq, max + 1) as { json: string }[];
@@ -1724,7 +1527,6 @@ export class Store {
   readMatchingEvents(file: string, limit: number, matches: (env: ThreadEnvelope) => boolean, types?: readonly string[]): ThreadEnvelope[] {
     if (limit <= 0) return [];
     const threadId = this.requireThreadId(file);
-    this.ensureImported(file, threadId);
     // Round 88 (#319 v6 P0): one bounded page at a time instead of pulling every candidate row into
     // memory. A Thread can hold thousands of non-final replies between two finals; the old SQL
     // returned all of them and stopped decoding only after `limit` matches. Walking newest-first in
@@ -1753,7 +1555,6 @@ export class Store {
   /** One row of a caller's query, as an envelope (for `SqlOrderFacts`). */
   readNewestEvent(file: string, sql: string, ...args: Array<string | number>): ThreadEnvelope | undefined {
     const threadId = this.requireThreadId(file);
-    this.ensureImported(file, threadId);
     const row = this.db.prepare(sql).get(threadId, ...args) as { json: string } | undefined;
     return row ? parseEnvelope(row.json) : undefined;
   }
@@ -1761,7 +1562,6 @@ export class Store {
   /** The newest event matching `match`, newest first; stops at the first hit. */
   findLastEvent(file: string, match: (env: ThreadEnvelope) => boolean): ThreadEnvelope | undefined {
     const threadId = this.requireThreadId(file);
-    this.ensureImported(file, threadId);
     const rows = this.db.prepare("SELECT json FROM events WHERE thread_id = ? ORDER BY seq DESC").all(threadId) as { json: string }[];
     for (const row of rows) {
       const env = parseEnvelope(row.json);
@@ -1773,7 +1573,6 @@ export class Store {
   /** Exact event ID; a primary-key lookup inside this Thread. */
   findEventById(file: string, eventId: string): ThreadEnvelope | undefined {
     const threadId = this.requireThreadId(file);
-    this.ensureImported(file, threadId);
     const row = this.db.prepare("SELECT json FROM events WHERE event_id = ? AND thread_id = ?").get(eventId, threadId) as { json: string } | undefined;
     return row ? parseEnvelope(row.json) : undefined;
   }
@@ -1835,7 +1634,6 @@ export class Store {
   /** Delete thread rows and their JSONL files; empty day directories go too. Returns bytes freed. */
   deleteThreads(metas: ThreadMeta[]): number {
     let bytes = 0;
-    const dirs = new Set<string>();
     const del = this.db.prepare("DELETE FROM threads WHERE thread_id = ?");
     const delFollowupProgress = this.db.prepare("DELETE FROM followup_projection_progress WHERE thread_id = ?");
     const delOwnerDeliveryData = this.db.prepare("DELETE FROM owner_delivery_data WHERE thread_id = ?");
@@ -1864,7 +1662,10 @@ export class Store {
     // AFTER the COMMIT. Deleting them inside the transaction meant a failed COMMIT (a constraint or
     // a crash) left rows pointing at a file that was already gone; a retried Thread then looked
     // "imported but empty". The file paths are computed here, the removals happen below.
-    const doomed: string[] = [];
+    const doomed: Array<[string, string]> = [];
+    // Review I1: the mirror's clamp is the end right after the DELETEs, not after later appends of
+    // the same group (which may already have reused the freed rowids).
+    let clampTo = 0;
     const touchedChannels = new Set<string>();
     this.transaction(() => {
       for (const m of metas) {
@@ -1882,22 +1683,15 @@ export class Store {
         delSessions.run(m.threadId);
         delArtifacts.run(m.threadId);
         delAssignments.run(m.threadId);
-        // Round 91 (#319 v8 A8): the Thread leaves with its watermark, so its slice of the lag leaves
-        // too. Read the slice before the rows go.
-        this.adjustExportLag(m.threadId, -this.exportLagForThread(m.threadId));
         delEvents.run(m.threadId);
         delEventAssignments.run(m.threadId);
         delJournalExport.run(m.threadId);
-        // Review I3: a recreated Thread with the same id must not inherit this process's watermark.
-        this.pendingWatermarks.delete(m.threadId);
         delReplicationCursor.run(m.threadId);
         delEventTotals.run(m.threadId);
         delOriginSeqMax.run(m.threadId);
-        this.imported.delete(m.threadId);
-        this.confirmedSignatures.delete(m.threadId);
         // Never touch files outside this home's sessions/ directory, whatever the metadata says.
         const sessions = resolve(this.home, "sessions") + sep;
-        if (resolve(m.file).startsWith(sessions)) doomed.push(m.file);
+        if (resolve(m.file).startsWith(sessions)) doomed.push([m.threadId, m.file]);
       }
       // Round 91 (review): one recompute per affected channel, inside the same transaction.
       for (const channel of touchedChannels) this.threads.refreshChannelTimes(channel);
@@ -1905,24 +1699,15 @@ export class Store {
       // watermark may not stay above the newest remaining row or a reused rowid would be skipped.
       const end = this.eventsEnd();
       if (this.searchWatermark() > end) this.setKv("searchRowid", end);
+      clampTo = end;
     });
-    for (const file of doomed) if (existsSync(file)) bytes += statSync(file).size;
-    // Round 93 (group commit): the files go only once the rows' deletion has committed — inside an
-    // open group that is the group's COMMIT, not the return of the transaction above.
+    for (const [, file] of doomed) if (existsSync(file)) bytes += statSync(file).size;
+    // Round 95 (#319 v11 §3.1): the mirror removes the files once the rows' deletion has committed,
+    // after any write to them already under way, and rewrites a Thread recreated with the same id.
     this.afterCommit(() => {
-      for (const file of doomed) {
-        if (!existsSync(file)) continue;
-        this.appendFds.drop(file);
-        rmSync(file, { force: true });
-        dirs.add(dirname(file));
-      }
-      for (const d of dirs) {
-        try {
-          if (readdirSync(d).length === 0) rmdirSync(d);
-        } catch {
-          // already gone or not empty
-        }
-      }
+      for (const m of metas) this.mirrorFiles.delete(m.threadId);
+      this.mirror.clampCursor(clampTo);
+      for (const [threadId, file] of doomed) this.mirror.remove(threadId, file);
     });
     return bytes;
   }
@@ -1961,35 +1746,20 @@ export class Store {
   private facts: OrderFacts | undefined;
 
   // ---------------------------------------------------------------------------
-  /** Test surface: write one line into the Thread's JSONL as an outside writer would. */
-  appendExternalLine(file: string, env: ThreadEnvelope): void {
-    mkdirSync(dirname(file), { recursive: true });
-    appendFileSync(file, `${JSON.stringify(env)}\n`);
-  }
-
-  /** Round 92: open append handles for Thread journals (one write per export, no open/close). */
-  readonly appendFds = new AppendFds();
-
-  /** Test surface: rewrite a Thread's file with the same byte length but different content. */
-  rewriteSameLength(file: string, first: ThreadEnvelope, original: ThreadEnvelope, replacement: ThreadEnvelope): void {
-    const before = `${JSON.stringify(first)}\n${JSON.stringify(original)}\n`;
-    const after = `${JSON.stringify(first)}\n${JSON.stringify(replacement)}\n`;
-    if (Buffer.byteLength(before) !== Buffer.byteLength(after)) throw new Error("fixture must keep the length");
-    writeFileSync(file, after);
-  }
-
   close(): void {
+    if (this.closed) return;
     // A group still open at close (a write in the same callback as the stop) commits first.
     this.commitGroup();
     // Review I4: no final catch-up (the next open or read does it); no timer may fire on a closed DB.
     if (this.searchTimer) clearTimeout(this.searchTimer);
+    // Round 95: rows not yet mirrored are written by the next open's mirror (tail check, no duplicate).
+    this.mirror.stop();
     try {
-      this.flushWatermarks();
+      if (this.mirrorCursorDirty) this.transaction(() => {});
     } catch (error) {
-      this.logMessage?.(`journal watermark flush: ${(error as Error).message}`);
+      this.logMessage?.(`journal mirror cursor: ${(error as Error).message}`);
     }
     this.closed = true;
-    this.appendFds.closeAll();
     this.db.close();
   }
 }

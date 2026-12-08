@@ -29,6 +29,7 @@ describe("hidden heartbeat count (#153)", () => {
       ...Array.from({ length: 5 }, (_, i) => line(`HB${i}`, 2 + i, { type: "order.heartbeat", agentId: "A" })),
       line("E2", 20, { type: "order.closed", status: "done" }),
     ].join("\n")}\n`);
+    store.importJournal(file);
 
     const page = store.readEventsPage(file, 3, undefined, { heartbeats: false });
     expect(page.events.some((e) => e.event.type === "order.heartbeat")).toBe(false);
@@ -43,6 +44,7 @@ describe("hidden heartbeat count (#153)", () => {
       ...Array.from({ length: 5 }, (_, i) => line(`HB${i}`, 2 + i, { type: "order.heartbeat", agentId: "A" })),
       line("E2", 20, { type: "order.closed", status: "done" }),
     ].join("\n")}\n`);
+    store.importJournal(file);
 
     const page = store.readEventsPage(file, 20, undefined, { heartbeats: true });
     expect(page.hiddenHeartbeats).toBe(0);

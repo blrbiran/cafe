@@ -6,10 +6,11 @@ import type { ThreadEnvelope } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
 
 /**
- * Round 85: importing is the only way a file becomes readable, so its edges are the edges of the
- * authority. These cover what the old scan tolerated, what it did not, and what the reviewer's
- * findings turned up: a creation that cannot be read, a bounded page, a rewrite that keeps its size,
- * and a prune followed by a recreate under the same Thread id.
+ * Round 85: importing a file is how old history becomes readable. Round 95: it is no longer automatic
+ * (the files are a one-way mirror); `importJournal` is the one explicit way in, used by the one-time
+ * migration and by fixtures. These cover what the old scan tolerated and what it did not: a missing
+ * final newline, an unreadable middle line, a creation that cannot be read, repeat imports, and a
+ * file larger than one bounded page.
  */
 const at = 1_735_689_600_000;
 const host = "h1";
@@ -37,15 +38,17 @@ describe("journal import", () => {
   it("reads a clean file with and without a trailing newline identically", () => {
     const { store, file } = open();
     const text = [created(), replied()].join("\n");
-    writeFileSync(file, `${text}\n`);
-    expect(store.readEvents(file)).toHaveLength(2);
     writeFileSync(file, text);
+    expect(store.importJournal(file).imported).toBe(2);
+    writeFileSync(file, `${text}\n`);
+    expect(store.importJournal(file).imported).toBe(0);
     expect(store.readEvents(file)).toHaveLength(2);
   });
 
   it("skips an unreadable middle line and keeps reading after it", () => {
     const { store, file } = open();
     writeFileSync(file, [created(), "{ not json", "42", replied()].join("\n") + "\n");
+    store.importJournal(file);
     const ids = store.readEvents(file).map((e) => e.eventId);
     expect(ids).toEqual(["created-o1", "reply-o1-r"]);
     expect(store.eventsMetrics().importSkipped).toBeGreaterThanOrEqual(2);
@@ -56,6 +59,7 @@ describe("journal import", () => {
     // The creation is the line that makes every window read meaningful; without it the replies are
     // visible but the Order can never be recovered or closed. A count on /api/health is not enough.
     writeFileSync(file, ["{ not json", replied()].join("\n") + "\n");
+    store.importJournal(file);
     expect(store.readEvents(file).length).toBeGreaterThan(0);
     expect(store.threadHealth("t-import")).toMatchObject({ quarantined: true });
     expect(store.eventsMetrics().quarantined).toBe(1);
@@ -67,51 +71,30 @@ describe("journal import", () => {
     expect(store.threadHealth("t-import")).toEqual({ quarantined: false });
   });
 
-  it("is idempotent across reopens and never duplicates a row", () => {
+  it("is idempotent across imports and reopens and never duplicates a row", () => {
     const { store, file, dir } = open();
     writeFileSync(file, [created(), replied()].join("\n") + "\n");
+    store.importJournal(file);
     expect(store.readEvents(file)).toHaveLength(2);
     store.close();
     const again = new Store(dir);
     try {
+      expect(again.importJournal(file).imported).toBe(0);
       expect(again.readEvents(file)).toHaveLength(2);
       expect(again.eventsMetrics().events).toBe(2);
     } finally { again.close(); }
   });
 
-  it("resumes a long file page by page instead of parsing it all at once", () => {
+  it("imports a long file page by page instead of parsing it all at once", () => {
     const { store, file } = open();
     // ~3 MiB of records: more than one bounded page, so the first read cannot see the tail.
     const big = "x".repeat(64 * 1024);
     const rows = [created()];
     for (let i = 0; i < 48; i++) rows.push(line("o1", `big-${i}`, { type: "order.reported", agentId: "a", text: `${i}-${big}` }));
     writeFileSync(file, rows.join("\n") + "\n");
-    store.readEvents(file);
-    // Reading again catches up; the Thread is complete without any single unbounded parse.
+    // Several bounded pages, one call: the Thread is complete without any single unbounded parse.
+    store.importJournal(file);
     const all = store.readEvents(file);
     expect(all.length).toBe(rows.length);
-  });
-
-  it("re-imports a rewrite that keeps the file's size", () => {
-    const { store, file } = open();
-    const a = JSON.stringify({ ...JSON.parse(created()) }) as string;
-    const b = a.replace('"body":"q"', '"body":"p"');
-    expect(b.length).toBe(a.length);
-    writeFileSync(file, `${a}\n`);
-    store.readEvents(file);
-    writeFileSync(file, `${b}\n`);
-    const reopening = store.readEvents(file)[0]!.event as { order: { body: string } };
-    expect(reopening.order.body).toBe("p");
-  });
-
-  it("a pruned Thread that is recreated exports again", () => {
-    const { store, file } = open();
-    store.appendEvent(file, JSON.parse(created()) as ThreadEnvelope);
-    const meta = { threadId: "t-import", orderId: "o1", kind: "order", from, targets: [], status: "done", summary: "s", createdAt: at, file, turns: 1, replies: [], declines: [] } as never;
-    store.deleteThreads([meta]);
-    rmSync(file, { force: true });
-    store.appendEvent(file, JSON.parse(created()) as ThreadEnvelope);
-    expect(store.lastSeq("t-import")).toBe(1);
-    expect(store.eventsMetrics().exportLagSeq).toBe(0);
   });
 });

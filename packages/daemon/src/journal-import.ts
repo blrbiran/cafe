@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { parseEnvelope } from "./store/core.ts";
@@ -6,7 +5,8 @@ import { parseEnvelope } from "./store/core.ts";
 /**
  * Round 85 (#319 Phase 1): reading a journal file into the `events` authority.
  *
- * This is the only place that reads a `.jsonl`. Everything else asks SQL. The importer is tolerant in
+ * This is the only place that reads a `.jsonl` (Round 95: only for the one-time migration and
+ * `Store.importJournal`; at runtime the files are a one-way mirror). Everything else asks SQL. The importer is tolerant in
  * exactly the way the old readers were — a malformed middle line is skipped, a torn last line is
  * ignored — because a stricter rule would make a crash-damaged Thread unreadable forever, and the
  * point of the rework is that nobody has to intervene.
@@ -14,15 +14,6 @@ import { parseEnvelope } from "./store/core.ts";
  * It is also strict about ids within one file: the same `event_id` with a different payload is
  * reported, and the first row wins. Two rows for one id would let a replay change history.
  */
-
-/**
- * Round 86 (#319 Phase 2, P2.0): the journal IO a call performed.
- *
- * A steady-state append must not read history. That is a claim about bytes, not milliseconds, so it
- * is asserted with counters: a wall-clock ratio on a shared machine is noise, and the old slope was
- * invisible to the health page because it never showed as an import.
- */
-export const journalIoStats = { bytesRead: 0, prefixHashCalls: 0 };
 
 export interface ImportReport {
   threadId: string;
@@ -92,7 +83,6 @@ export function readJournalFile(file: string, opts: { from?: number; maxBytes?: 
     while (pos < size) {
       const count = readSync(fd, chunk, 0, Math.min(chunk.length, size - pos), pos);
       if (!count) break;
-      journalIoStats.bytesRead += count;
       const part = chunk.subarray(0, count);
       let start = 0;
       // Round 86: a 64 KiB chunk holds up to ~130 records of this size, so checking the budget only
@@ -134,29 +124,4 @@ export function readJournalFile(file: string, opts: { from?: number; maxBytes?: 
   }
   report.imported = events.length;
   return { events, report, next, complete: next >= size };
-}
-
-/** The signature of a file's identity and extent; a change means it was replaced or appended to. */
-export function statSignature(stat: { dev: number; ino: number; size: number; mtimeMs: number; ctimeMs: number }): string {
-  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
-}
-
-/** A hash of the first `length` bytes, or "" when the file cannot be read. */
-export function prefixHash(file: string, length: number): string {
-  if (length <= 0) return "";
-  journalIoStats.prefixHashCalls++;
-  try {
-    const buf = Buffer.alloc(length);
-    const fd = openSync(file, "r");
-    try {
-      const count = readSync(fd, buf, 0, length, 0);
-      journalIoStats.bytesRead += count;
-      return createHash("sha256").update(buf.subarray(0, count)).digest("hex");
-    } finally { closeSync(fd); }
-  } catch { return ""; }
-}
-
-/** The signature of the file on disk, or "" when it is absent. */
-export function fileStatSignature(file: string): string {
-  try { return statSignature(statSync(file)); } catch { return ""; }
 }

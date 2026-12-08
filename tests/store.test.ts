@@ -22,6 +22,7 @@ describe("Store", () => {
     const store = new Store(temp());
     const file = store.threadFile("T", 0);
     writeFileSync(file, `${JSON.stringify(env(1))}\n{"eventId":"partial`);
+    store.importJournal(file);
     store.appendEvent(file, env(2));
     expect(store.readEvents(file).map((e) => e.eventId)).toEqual(["E1", "E2"]);
     expect(store.readEventsTail(file, 1).map((e) => e.eventId)).toEqual(["E2"]);
@@ -32,6 +33,7 @@ describe("Store", () => {
     const file = join(home, "sessions", "tail.jsonl");
     const lines = Array.from({ length: 500 }, (_, i) => JSON.stringify(env(i))).join("\n") + "\n";
     writeFileSync(file, lines);
+    store.importJournal(file);
     const tail = store.readEventsTail(file, 12);
     expect(tail).toHaveLength(12);
     expect(tail.at(0)?.eventId).toBe("E488");
@@ -45,6 +47,7 @@ describe("Store", () => {
     // Pad each line so the file spans several 64 KiB read chunks.
     const big = (i: number) => JSON.stringify({ ...env(i), event: { type: "order.heartbeat", agentId: "A", note: "x".repeat(1000) } });
     writeFileSync(file, Array.from({ length: 500 }, (_, i) => big(i)).join("\n") + "\n");
+    store.importJournal(file);
 
     const newest = store.readEventsPage(file, 3);
     expect(newest.events.map((e) => e.eventId)).toEqual(["E497", "E498", "E499"]);
@@ -72,6 +75,7 @@ describe("Store", () => {
       JSON.stringify({ eventId: `E${i}`, threadId: "T", orderId, host: "h", at: i, event: type === "order.created" ? { type, order: { orderId } } : { type, agentId: "A", note: "x".repeat(1000) } });
     const lines = [ev(0, "O1", "order.created"), ...Array.from({ length: 300 }, (_, i) => ev(i + 1, "O1")), ev(301, "O2", "order.created"), ev(302, "O1"), ev(303, "O2")];
     writeFileSync(file, lines.join("\n") + "\n");
+    store.importJournal(file);
     expect(store.readOrderEvents(file, "O2").map((e) => e.eventId)).toEqual(["E301", "E303"]);
     expect(store.readOrderEvents(file, "O1")).toHaveLength(302);
     expect(store.readOrderEvents(file, "nope")).toEqual([]);
@@ -83,6 +87,7 @@ describe("Store", () => {
     const file = join(home, "sessions", "since.jsonl");
     const big = (i: number) => JSON.stringify({ ...env(i), event: { type: "order.heartbeat", agentId: "A", note: "x".repeat(1000) } });
     writeFileSync(file, Array.from({ length: 500 }, (_, i) => big(i)).join("\n") + "\n");
+    store.importJournal(file);
     expect(store.readEventsSince(file, 497).map((e) => e.eventId)).toEqual(["E497", "E498", "E499"]);
     expect(store.readEventsSince(file, 0)).toHaveLength(500);
     expect(store.readEventsSince(file, 1000)).toEqual([]);
@@ -93,14 +98,16 @@ describe("Store", () => {
     const store = new Store(home);
     const file = join(home, "sessions", "last.jsonl");
     writeFileSync(file, Array.from({ length: 50 }, (_, i) => JSON.stringify(env(i))).join("\n") + "\n");
+    store.importJournal(file);
     expect(store.findLastEvent(file, (e) => e.at % 7 === 0)?.eventId).toBe("E49");
     expect(store.findLastEvent(file, (e) => e.at < 3)?.eventId).toBe("E2");
     expect(store.findLastEvent(file, () => false)).toBeUndefined();
   });
 
-  it("reads complete CJK and emoji text at each interior UTF-8 block boundary", () => {
-    const store = new Store(temp());
-    const file = store.threadFile("T", 0);
+  it("imports complete CJK and emoji text at each interior UTF-8 block boundary", () => {
+    // Round 95: each case imports into a fresh Store (an import never rewrites a stored event).
+    let store = new Store(temp());
+    let file = store.threadFile("T", 0);
     const order = { orderId: "O", threadId: "T" };
     const creation = { ...env(0), event: { type: "order.created", order } };
     const reply = (text: string, index = 1): ThreadEnvelope => ({
@@ -117,7 +124,11 @@ describe("Store", () => {
       const text = character + "x".repeat(blocks * blockBytes - (compact.length - split));
       const bytes = encode(text);
       expect(bytes.length - blocks * blockBytes).toBe(split);
+      store.close();
+      store = new Store(temp());
+      file = store.threadFile("T", 0);
       writeFileSync(file, bytes);
+      store.importJournal(file);
 
       const expected = [creation, reply(text), ...newer];
       expect(store.readEventsSince(file, 0)).toEqual(expected);
@@ -276,7 +287,7 @@ describe("readEventsPage heartbeat filter (#153)", () => {
 // The old implementation called rmSync inside the transaction; a rollback then left the row alive
 // but its JSONL gone, and the next read treated the Thread as "imported but empty".
 describe("deleteThreads removes files only after the commit (#319 v7 B4)", () => {
-  it("keeps the file when the delete transaction rolls back", () => {
+  it("keeps the file when the delete transaction rolls back", async () => {
     const home = temp();
     const store = new Store(home);
     const file = store.threadFile("T4", 1_700_000_000_000);
@@ -284,6 +295,7 @@ describe("deleteThreads removes files only after the commit (#319 v7 B4)", () =>
       eventId: "T4-created", threadId: "T4", orderId: "O4", host: "h", at: 1,
       event: { type: "order.created", order: { orderId: "O4", threadId: "T4", kind: "order", from: { id: "cli:1", address: "cli@h", host: "h" }, body: "q", createdAt: 1, chain: [], depth: 0, history: [], turn: 1 } },
     });
+    await store.drainJournal();
     store.putThread({
       threadId: "T4", orderId: "O4", kind: "order", from: { id: "cli:1", address: "cli@h", host: "h" },
       targets: [], status: "done", summary: "q", summaryTurn: 1, createdAt: 1, file, turns: 1, replies: [], declines: [],

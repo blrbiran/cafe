@@ -118,7 +118,7 @@ export function capture(scenario: Scenario): Record<string, unknown> {
   const store = new Store(join(dir, "home"));
   const file = store.threadFile(scenario.threadId, at);
   try {
-    if (scenario.raw) writeFileSync(file, scenario.raw(scenario.events));
+    if (scenario.raw) { writeFileSync(file, scenario.raw(scenario.events)); store.importJournal(file); }
     else for (const e of scenario.events) store.appendEvent(file, e);
     const facts = store.orderFacts;
     const mid = scenario.events[Math.floor(scenario.events.length / 2)]?.eventId ?? "missing";

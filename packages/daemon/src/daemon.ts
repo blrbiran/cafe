@@ -630,6 +630,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.replicationTimer = setInterval(() => void this.retryReplication(), 2_000);
       this.replicationTimer.unref?.();
       this.log = opts.log ?? ((m) => console.error(`[cafe ${this.host}] ${m}`));
+      // Round 95: the Store's own diagnostics (mirror failures, the one-time journal import).
+      this.store.logMessage = (m) => this.log(m);
+      this.store.startJournal();
       this.mirrors = new Mirrors({
         store: this.store,
         host: this.host,
@@ -5519,13 +5522,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Round 90 (#319 v7 A1/A2): the event authority's size and replication state, for GET /api/metrics.
    * Kept out of `metrics()` because it answers whole-table questions. */
-  eventAuthorityMetrics(): {
-    threads: number; events: number; bytes: number;
-    exportLagSeq: number; exportFailures: number;
-    imported: number; importSkipped: number; importConflicts: number; externalAppends: number;
-    quarantined: number;
-    replicationLag: Array<{ threadId: string; originHost: string; behind: number }>;
-  } {
+  eventAuthorityMetrics(): ReturnType<Store["eventsMetrics"]> {
     return this.store.eventsMetrics();
   }
 

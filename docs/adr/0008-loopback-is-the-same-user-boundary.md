@@ -15,3 +15,7 @@ Round 93（2026-12-08，用户拍板）。背景：worker 凭据 spec（[2026-12
 - 真正的隔离只有两条路：worker 以独立系统用户/沙箱运行，或 daemon 不再信任 loopback（每连接凭据）。两者都是产品级改变，需另开 ADR。
 - 同机反向代理会让远程流量看起来像 loopback；部署时不得在 daemon 前放同机反向代理（该风险早于本 ADR）。
 - Barista 专属 token 不做：在 loopback 不查 token 的前提下，它只增加签发/吊销/持久化的债，不增加安全。
+
+## 补充（Round 95，2026-12-08，用户拍板）：限定范围的 worker token 不做
+
+v9 拍板 b 留下的「worker 限定范围 token」正式结案为**不做**。理由：在第 1 条（loopback 即同一系统用户、loopback 上不查 token）成立的前提下，任何本机进程本来就能以任意身份 `initialize`，`config.yml` 也对同一用户可读；给 worker 单独签发、吊销、持久化一种 token 只增加维护面，不增加隔离。worker 环境卫生保持现状：`WORKER_IDENTITY_VARS`（`CAFE_TOKEN`、`CAFE_TEAM_*`、connector 身份等）不从 daemon 环境继承，由 `tests/worker-env.test.ts` 钉住；不改成 `CAFE_*` 前缀白名单（worker 侧调参变量三十多个，白名单本身就是要维护的债）。若将来需要真正的隔离，只有两条路——worker 以独立系统用户/沙箱运行，或 daemon 不再信任 loopback（每连接凭据）——须另开 ADR。

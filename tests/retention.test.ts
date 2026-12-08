@@ -126,12 +126,14 @@ describe("prune", () => {
     (root.daemon.store as any).db.prepare("UPDATE agent_events SET at = ?").run(old);
 
     const post = (body: unknown) => fetch(`http://${root.addr}/api/prune`, { method: "POST", body: JSON.stringify(body) }).then((r) => r.json());
+    await root.daemon.store.drainJournal(); // Round 95: the JSONL mirror is asynchronous
     const dry = await post({ olderThanDays: 30 });
     expect(dry).toMatchObject({ dryRun: true, threads: 1, agentEvents: 1 });
     expect(existsSync(meta.file)).toBe(true);
 
     const real = await post({ olderThanDays: 30, dryRun: false });
     expect(real).toMatchObject({ dryRun: false, threads: 1, agentEvents: 1 });
+    await root.daemon.store.drainJournal(); // the mirror removes the file after the delete commits
     expect(existsSync(meta.file)).toBe(false);
     expect(root.daemon.store.threads.get(a.threadId)).toBeUndefined();
 

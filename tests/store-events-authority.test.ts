@@ -6,8 +6,8 @@ import type { ThreadEnvelope } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
 
 // Round 85: `events` is the only authority and JSONL is its export. These pin the commit path:
-// idempotence, conflict, seq monotonicity, export, re-import of an externally appended line, and
-// thread deletion.
+// idempotence, conflict, seq monotonicity, export, and thread deletion. Round 95: the export is a
+// one-way asynchronous mirror, so file assertions follow `drainJournal()` and a file edit is ignored.
 
 const at = 1_735_689_600_000;
 const threadId = "t-sqlite";
@@ -37,10 +37,11 @@ describe("Store events authority (Round 84 T1)", () => {
     return { dir, store, file: store.threadFile(threadId, at) };
   }
 
-  it("exports every append to the JSONL file", () => {
+  it("exports every append to the JSONL file", async () => {
     const { store, file } = home("double");
     store.appendEvent(file, created());
     store.appendEvent(file, replied("one"));
+    await store.drainJournal();
     const lines = readFileSync(file, "utf8").trim().split("\n");
     expect(lines).toHaveLength(2);
     expect(store.readEvents(file).map((e) => e.eventId)).toEqual(["created-o1", "reply-one"]);
@@ -55,12 +56,14 @@ describe("Store events authority (Round 84 T1)", () => {
     expect(store.readEventsFromSeq(threadId, 1).map((e) => e.eventId)).toEqual(["reply-one", "reply-two"]);
   });
 
-  it("treats the same event id with the same json as a no-op (idempotent replay)", () => {
+  it("treats the same event id with the same json as a no-op (idempotent replay)", async () => {
     const { store, file } = home("idem");
     const env = created();
     store.appendEvent(file, env);
+    await store.drainJournal();
     const before = readFileSync(file, "utf8");
     store.appendEvent(file, env);
+    await store.drainJournal();
     expect(readFileSync(file, "utf8")).toBe(before);
     expect(store.readEvents(file)).toHaveLength(1);
     expect(store.lastSeq(threadId)).toBe(1);
@@ -72,16 +75,12 @@ describe("Store events authority (Round 84 T1)", () => {
     expect(() => store.appendEvent(file, { ...created(), host: "h2" })).toThrow(/event ID conflict/i);
   });
 
-  it("re-imports a line an external writer appended to the file", () => {
+  it("ignores a line an external writer appended to the file (the file is a one-way mirror)", async () => {
     const { store, file } = home("external");
     store.appendEvent(file, created());
-    // An older binary, a restore, or a person with an editor added a line. The file is the historical
-    // record, so the next read picks it up; there is no separate "migration" step.
+    await store.drainJournal();
     writeFileSync(file, readFileSync(file, "utf8") + JSON.stringify(replied("external")) + "\n");
-    expect(store.readEventsFromSeq(threadId, 0).map((e) => e.eventId)).toContain("reply-external");
-    expect(store.eventsMetrics().externalAppends).toBeGreaterThan(0);
-    // A second read is stable (the import cursor moved with the file).
-    expect(store.readEvents(file)).toHaveLength(2);
+    expect(store.readEventsFromSeq(threadId, 0).map((e) => e.eventId)).toEqual(["created-o1"]);
   });
 
   it("drops events when a thread is deleted", () => {
@@ -94,7 +93,7 @@ describe("Store events authority (Round 84 T1)", () => {
     expect(store.lastSeq(threadId)).toBe(0);
   });
 
-  it("a pruned Thread that is recreated starts from seq 1 and exports again", () => {
+  it("a pruned Thread that is recreated starts from seq 1 and exports again", async () => {
     const { store, file } = home("recreate");
     store.appendEvent(file, created());
     const meta = { threadId, orderId: "o1", kind: "order", from: { id: "cli:1", address: "cli@h1", host: "h1" }, targets: [], status: "done", summary: "s", createdAt: at, file, turns: 1, replies: [], declines: [] } as never;
@@ -102,6 +101,7 @@ describe("Store events authority (Round 84 T1)", () => {
     // Same Thread id, a fresh journal: a stale export watermark would silently stop the export.
     store.appendEvent(file, created());
     expect(store.lastSeq(threadId)).toBe(1);
+    await store.drainJournal();
     expect(readFileSync(file, "utf8")).toContain("created-o1");
   });
 });
