@@ -114,7 +114,7 @@ import {
   canonicalJson,
 } from "@cafe/protocol";
 import { closeNames, didYouMean } from "./suggest.ts";
-import { Peer, RpcError } from "@cafe/protocol/peer";
+import { Peer, RpcError, type OutboundGate } from "@cafe/protocol/peer";
 import { type CafeConfig, diffConfig, loadConfig, saveConfig } from "./config.ts";
 import { identityOf, orderKeywords } from "./hints.ts";
 import { ObserverDigests } from "./services/observer-digest.ts";
@@ -190,6 +190,8 @@ function writeOperatorKey(home: string, store: Store, log: (message: string) => 
 }
 
 export interface DaemonOptions {
+  /** Fail-stop when a group commit fails (see RunOptions.onFatal). */
+  onFatal?: (error: Error) => void;
   config: CafeConfig;
   home: string;
   /** cafe release, exchanged in `initialize` (default "dev"). */
@@ -582,6 +584,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.hostAliases = [...opts.config.aliases];
     this.hostLegacyAliases = [...(opts.config.legacyAliases ?? [])];
     this.store = new Store(opts.home);
+    // #319 group commit: frames, SSE lines and HTTP bodies wait for the group that wrote what they
+    // reflect; a failed group COMMIT is fail-stop (nothing held has left the process).
+    this.store.onGroupCommitted = () => this.releaseOutbox();
+    this.store.onGroupFailed = (error) => {
+      this.outbox = [];
+      this.log(`fatal: group commit failed: ${error.message}`);
+      (opts.onFatal ?? ((e: Error) => { console.error(`[cafe] fatal: ${e.message}`); process.exit(70); }))(error);
+    };
     // Round 93: the search index catches up after commits; it names agents by their current address.
     this.store.searchAddressOf = (agentId) => this.registry?.get(agentId)?.address ?? agentId;
     this.facts = this.store.orderFacts;
@@ -1354,6 +1364,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** Attach a freshly accepted socket. `local` = loopback (no token required for UI and Agents). */
   accept(ws: WebSocket, local: boolean, secure = false, certificate?: X509Certificate): void {
     const peer = new Peer(ws);
+    peer.gate = this.outboundGate;
     ws.on("message", (data) => void peer.receive(data.toString()));
     ws.on("close", () => {
       this.dropHostCertificate(peer);
@@ -4596,6 +4607,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const ws = new WebSocket(`${url}/ws`, this.linkOptions(host, (cert) => { certificate = cert; }));
       this.watchLink(ws);
       const peer = new Peer(ws);
+      peer.gate = this.outboundGate;
       peer.meta.kind = "peer";
       peer.meta.host = host;
       const timer = setTimeout(() => {
@@ -5396,6 +5408,25 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.stats.events++;
   }
 
+  /** Outbound I/O held while a group commit is open (#319 group commit); released in order after it. */
+  private outbox: Array<() => void> = [];
+  readonly outboundGate: OutboundGate = {
+    held: () => this.store.inGroup,
+    defer: (send) => { this.outbox.push(send); },
+  };
+
+  private releaseOutbox(): void {
+    const held = this.outbox;
+    this.outbox = [];
+    for (const send of held) {
+      try {
+        send();
+      } catch (error) {
+        this.log(`outbound send failed: ${(error as Error).message}`);
+      }
+    }
+  }
+
   /** Write Thread metadata, keeping the write counters for /api/health. */
   private writeMeta(meta: ThreadMeta): void {
     this.stats.metaBytes += this.store.putThread(meta);
@@ -5848,7 +5879,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     };
     try {
       if (replacementAppend) durable();
-      else this.store.transaction(durable);
+      else this.store.group(durable);
     } catch (error) {
       // Review C1: nothing may claim the event landed unless it committed. The id remembered before
       // the transaction is forgotten again, so a retry is not dropped as a duplicate; the witness is
@@ -5869,7 +5900,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private consumeRecordedEvent({ env, meta, tracking }: WrittenEvent, opts: RecordEventOptions): void {
     // Round 93 (review): publication must follow the commit; a nested publish inside an open
     // transaction is a programming error, not a state to tolerate.
-    if (this.store.inTransaction) throw new Error(`publication inside an open transaction: ${env.eventId}`);
+    // Round 93 group commit: inside the group, publication runs but its bytes wait at the gate.
+    if (this.store.inTransaction && !this.store.inGroup) throw new Error(`publication inside an open transaction: ${env.eventId}`);
     this.publishRecordedEvent(env, meta, opts);
     const event = env.event;
     if (tracking && event.type === "order.replied") this.acceptAgentFinal(tracking, env);
@@ -6796,6 +6828,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // A half-open uplink never fires `close`; the pong watcher is what notices (#99).
     this.watchLink(ws, () => (this.rootLastSeenAt = Date.now()));
     const peer = new Peer(ws);
+    peer.gate = this.outboundGate;
     ws.on("open", async () => {
       try {
         const hello = await peer.request<{ host: string; displayName?: string; aliases?: string[]; cafeVersion?: string; features?: string[]; protocolVersion?: number; hostId?: string; rootHostId?: string; hostBindings?: unknown; isRoot?: boolean }>(Methods.initialize, {

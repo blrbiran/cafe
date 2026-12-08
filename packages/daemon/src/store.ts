@@ -104,6 +104,12 @@ export class Store {
   /** After-commit actions queued by the open transaction, in order (§3.2). */
   private readonly committed: Array<() => void> = [];
   private afterCommitFailures = 0;
+  private grouped = false;
+  private draining = false;
+  /** The daemon opens its outbound gate here, right after the group's COMMIT. */
+  onGroupCommitted?: () => void;
+  /** The daemon's fail-stop when a group's COMMIT fails. */
+  onGroupFailed?: (error: Error) => void;
   /** Bytes the export wrote since this Store opened (health only; nothing branches on it). */
   exportedBytes = 0;
   /**
@@ -639,6 +645,66 @@ export class Store {
     return this.db.isTransaction;
   }
 
+  /** Whether a group commit is open: outbound I/O is held by the daemon's gate until it commits. */
+  get inGroup(): boolean {
+    return this.grouped;
+  }
+
+  /**
+   * #319 group commit (docs/superpowers/specs/2026-12-08-group-commit-design.md): run `fn` as one
+   * savepoint of the current group, opening the group if none is open. The group commits in a
+   * microtask, once the current callback's synchronous work is done, so several recorded events of
+   * one callback share one COMMIT. Writes issued while the after-commit queue drains do not open a
+   * group (review C1): they commit on their own, as before.
+   */
+  group<T>(fn: () => T): T {
+    if (!this.db.isTransaction && !this.draining && !this.closed) {
+      this.control("BEGIN IMMEDIATE");
+      this.grouped = true;
+      queueMicrotask(() => this.commitGroup());
+      try {
+        this.flushWatermarks();
+      } catch (error) {
+        // Nothing of the group has run yet; give the lock back and report the write as failed.
+        this.grouped = false;
+        if (this.db.isTransaction) this.control("ROLLBACK");
+        throw error;
+      }
+    }
+    return this.transaction(fn);
+  }
+
+  /**
+   * Commit the open group. A failed COMMIT is fail-stop (user decision, Round 93): in-memory state of
+   * every event in the group has moved and nothing has left the process, so the daemon exits and
+   * recovery rebuilds from what is durable. No after-commit action runs and the gate is not opened.
+   */
+  commitGroup(): void {
+    if (!this.grouped) return;
+    this.grouped = false;
+    try {
+      this.control("COMMIT");
+    } catch (error) {
+      this.committed.length = 0;
+      try {
+        if (this.db.isTransaction) this.control("ROLLBACK");
+      } catch { /* the original error is the one that matters */ }
+      this.onGroupFailed?.(error as Error);
+      return;
+    }
+    // The gate opens as soon as the COMMIT is done: the contract is "nothing leaves before its
+    // COMMIT", and the JSONL export is not the authority. Releasing only after the after-commit
+    // drain made the first frame of a group wait for every export in it (measured up to 50 ms
+    // under load, which tripped 300 ms test ack timeouts).
+    this.onGroupCommitted?.();
+    this.draining = true;
+    try {
+      this.runAfterCommit();
+    } finally {
+      this.draining = false;
+    }
+  }
+
   /**
    * Run `fn` once the outermost transaction commits (at once when none is open); dropped on
    * ROLLBACK. A failing action is logged and counted: the data it follows has already committed, so
@@ -925,7 +991,9 @@ export class Store {
         // Round 91 (#319 v8 A8): this append is one more seq the file does not hold yet. The export
         // below (or a later one) takes it back off.
         // Review I2: an in-memory counter must not move for a row a ROLLBACK takes back.
-        this.afterCommit(() => this.adjustExportLag(threadId, 1));
+        // Round 93 group commit: several appends of one Thread can share a COMMIT and one export
+        // writes all of them, so the counter is re-derived for the Thread, never moved by a delta.
+        this.afterCommit(() => this.syncExportLag(threadId));
       }
     });
     if (!duplicate) {
@@ -951,8 +1019,7 @@ export class Store {
       const maxSeq = pending[pending.length - 1]!.seq;
       // Round 91 (#319 v8 A8): move the lag counter with the watermark. Every row just written is
       // now in the file, so the backlog for this Thread drops by as many seqs as the watermark rose.
-      const before = exported;
-      this.adjustExportLag(threadId, -Math.max(0, maxSeq - before));
+      this.syncExportLag(threadId, last - maxSeq);
       // The bytes just written are ours, so the import cursor moves with them; otherwise every read
       // would re-import what the export itself appended.
       //
@@ -1306,7 +1373,13 @@ export class Store {
     return Math.max(0, row.n);
   }
 
-  /** Fold one Thread's export backlog change into the counter. Called inside the append/export txn. */
+  /** Set one Thread's backlog to its exact value: `lag` when known, else `MAX(seq) - export_seq`. */
+  private syncExportLag(threadId: string, lag = this.lastSeq(threadId) - this.exportedSeq(threadId)): void {
+    this.seedExportLag();
+    this.adjustExportLag(threadId, Math.max(0, lag) - (this.exportLagRows.get(threadId) ?? 0));
+  }
+
+  /** Fold one Thread's export backlog change into the counter. */
   private adjustExportLag(threadId: string, delta: number): void {
     if (!delta) return;
     this.seedExportLag();
@@ -1821,20 +1894,24 @@ export class Store {
       const end = this.eventsEnd();
       if (this.searchWatermark() > end) this.setKv("searchRowid", end);
     });
-    for (const file of doomed) {
-      if (!existsSync(file)) continue;
-      bytes += statSync(file).size;
-      this.appendFds.drop(file);
-      rmSync(file, { force: true });
-      dirs.add(dirname(file));
-    }
-    for (const d of dirs) {
-      try {
-        if (readdirSync(d).length === 0) rmdirSync(d);
-      } catch {
-        // already gone or not empty
+    for (const file of doomed) if (existsSync(file)) bytes += statSync(file).size;
+    // Round 93 (group commit): the files go only once the rows' deletion has committed — inside an
+    // open group that is the group's COMMIT, not the return of the transaction above.
+    this.afterCommit(() => {
+      for (const file of doomed) {
+        if (!existsSync(file)) continue;
+        this.appendFds.drop(file);
+        rmSync(file, { force: true });
+        dirs.add(dirname(file));
       }
-    }
+      for (const d of dirs) {
+        try {
+          if (readdirSync(d).length === 0) rmdirSync(d);
+        } catch {
+          // already gone or not empty
+        }
+      }
+    });
     return bytes;
   }
 
@@ -1890,6 +1967,8 @@ export class Store {
   }
 
   close(): void {
+    // A group still open at close (a write in the same callback as the stop) commits first.
+    this.commitGroup();
     // Review I4: no final catch-up (the next open or read does it); no timer may fire on a closed DB.
     if (this.searchTimer) clearTimeout(this.searchTimer);
     try {

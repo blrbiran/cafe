@@ -1,4 +1,4 @@
-import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -191,7 +191,11 @@ describe("canonical Order assignments", () => {
     expect(delivered).toBe(true);
   });
 
-  it.each(["unwritten", "complete", "torn", "no-newline"] as const)("reconciles %s assignment append failures without false dispatch", async (mode) => {
+  // Round 93 group commit: the export writes only committed rows, so this daemon can no longer leave a
+  // complete line for an assignment its authority rolled back; the old "no-newline" arm (a parseable
+  // unterminated line of an uncommitted event) is the "complete" arm now. A foreign writer adding such
+  // a line after the retry is imported like any external append (handoff, Round 93).
+  it.each(["unwritten", "complete", "torn"] as const)("reconciles %s assignment append failures without false dispatch", async (mode) => {
     const daemon = await startDaemon("assignment-retry", { mode: "root" });
     cleanup.push(daemon.stop);
     const worker = await barista(daemon.addr, identity("worker"));
@@ -208,19 +212,21 @@ describe("canonical Order assignments", () => {
     let attempt!: { file: string; env: ThreadEnvelope; before: Buffer; suffix: string };
     const spy = vi.spyOn(app.store, "appendEvent").mockImplementation((file, env) => {
       if (env.event.type !== "order.assigned") return append(file, env);
-      // Round 86: `appendEvent` stamps the replication position onto the envelope it is given, so the
-      // exact bytes a real append writes are only knowable *after* the call. Run it, then treat the
-      // written line as the suffix and everything before it as `before`.
-      const pre = readFileSync(file);
+      // Round 93 group commit: the Thread's earlier events reach the journal when their group commits,
+      // after this call. The file-level fault is therefore injected right after that commit (a
+      // microtask queued behind it): the writer died while appending the assignment line.
+      const fault = (suffix: string) => queueMicrotask(() => {
+        attempt = { file, env, before: existsSync(file) ? readFileSync(file) : Buffer.alloc(0), suffix };
+        if (suffix) appendFileSync(file, suffix);
+      });
       if (mode === "complete") {
+        // The row is written, then the call fails inside the event's savepoint: rolled back (Round 93).
         append(file, env);
-        const post = readFileSync(file);
-        attempt = { file, env, before: Buffer.from(post.subarray(0, pre.length)), suffix: post.subarray(pre.length).toString() };
+        fault("");
         throw new Error("assignment append fault");
       }
       const line = JSON.stringify(env);
-      attempt = { file, env, before: pre, suffix: mode === "torn" ? line.slice(0, -3) : mode === "no-newline" ? line : "" };
-      if (attempt.suffix) appendFileSync(file, attempt.suffix);
+      fault(mode === "torn" ? line.slice(0, -3) : "");
       throw new Error("assignment append fault");
     });
     try {
@@ -249,6 +255,9 @@ describe("canonical Order assignments", () => {
       expect(suffix).toBe("");
       expect(app.store.findEventById(file, env.eventId)).toBeUndefined();
     }
+    // Round 93 group commit: the file fault lands after the failed call returned, so the read that
+    // used to import it inside the call happens here (reading a Thread imports its file, Round 85).
+    app.thread(env.threadId);
     internal.dispatch(internal.tracking.get(env.orderId), worker.rec.agentId);
     // Round 85: the SQLite transaction is the commit point, so the arms collapse. Round 93: `complete`
     // throws inside the event's one transaction, so it rolled back and is retried like `unwritten`; a torn or unterminated file is a
@@ -263,8 +272,7 @@ describe("canonical Order assignments", () => {
       // import accepts a final line without its terminator — so both are found and keep the original
       // id. "unwritten" and "torn" leave nothing the import can read as an envelope, so those arms
       // are retried under a fresh id.
-      if (mode === "unwritten" || mode === "torn" || mode === "complete") expect(assignments[0]!.eventId).not.toBe(env.eventId);
-      else expect(assignments[0]!.eventId).toBe(env.eventId);
+      expect(assignments[0]!.eventId).not.toBe(env.eventId);
     }
   });
 

@@ -17,6 +17,12 @@ export class RpcError extends Error {
 
 type Handler = (params: any, peer: Peer) => unknown | Promise<unknown>;
 
+/** Holds outbound frames while `held()`; `defer` queues one send to run, in order, when it opens. */
+export interface OutboundGate {
+  held(): boolean;
+  defer(send: () => void): void;
+}
+
 /**
  * Symmetric request/response/notification endpoint over one socket.
  * Feed inbound text frames to `receive()`; call `closed()` when the socket closes.
@@ -28,6 +34,8 @@ export class Peer {
   private fallback?: (method: string, params: any, peer: Peer) => unknown | Promise<unknown>;
   /** Free-form slot for connection state (kind, agentId, host...). */
   meta: Record<string, any> = {};
+  /** Optional outbound gate (a daemon's group commit); unset on clients. */
+  gate?: OutboundGate;
   #hostIdentity?: Readonly<{ hostId: string; keyFingerprint: string }>;
   get hostIdentity() { return this.#hostIdentity; }
   bindHostIdentity(identity: { hostId: string; keyFingerprint: string }): void {
@@ -72,11 +80,7 @@ export class Peer {
   notify(method: string, params: unknown = {}, encodedParams?: string): void {
     if (this.isClosed) return;
     if (encodedParams === undefined) return this.write({ method, params });
-    try {
-      this.socket.send(`{"method":${JSON.stringify(method)},"params":${encodedParams}}`);
-    } catch {
-      this.closed();
-    }
+    this.send(`{"method":${JSON.stringify(method)},"params":${encodedParams}}`);
   }
 
   async receive(raw: string): Promise<void> {
@@ -136,8 +140,26 @@ export class Peer {
   }
 
   private write(f: Frame): void {
+    this.send(JSON.stringify(f));
+  }
+
+  /**
+   * Every frame leaves through here. A daemon sets `gate` so that nothing reflecting a write leaves
+   * the process before that write's group commits (#319 group commit); frames held by the gate are
+   * sent in order once it opens.
+   */
+  private send(data: string): void {
+    if (this.gate?.held()) {
+      this.gate.defer(() => this.sendNow(data));
+      return;
+    }
+    this.sendNow(data);
+  }
+
+  private sendNow(data: string): void {
+    if (this.isClosed) return;
     try {
-      this.socket.send(JSON.stringify(f));
+      this.socket.send(data);
     } catch {
       this.closed();
     }
