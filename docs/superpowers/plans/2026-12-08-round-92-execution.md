@@ -13,9 +13,25 @@
 | B1 | `threadView(meta, clip)` 唯一出站视图；修 `full=1` 报告被裁剪 | `dd5777f` |
 | P3 | 发布时编码一次，所有接收者共用；peer 反向订阅索引 | `e58088f` |
 | P4 | 语句缓存；`putThread` 一事务 + 只 SET 变了的列；`tx()`；`importPage` 提交后工作移出事务 | `33ef5fb` |
-| C | `store/hosts.ts` / `artifacts.ts` / `agents.ts` / `threads.ts`，调用点改到领域，不留转发 | `98fec18` `…` `60e2a6c` |
+| C | `store/hosts.ts` / `artifacts.ts` / `agents.ts` / `threads.ts`，调用点改到领域，不留转发 | `98fec18` `1f389b2` `acb9cd0` `60e2a6c` |
 | D | `api()` → `ROUTES` 表 + 20 行调度器；`requireOperator` | `b28e231` |
-| spec | v9 总纲草稿 | （见 git log） |
+| spec | v9 总纲草稿 → 独立评审（1 CRITICAL / 6 IMPORTANT / 7 MINOR，全部采纳，见 spec §9） | `87b1e22` `78d198c` |
+| E1 | `proc/worker-env.ts`：三处手写 env → 三个纯函数，行为不变 | `f1739e9` |
+| C+ | `store/replication.ts`、`store/principals.ts`；`parseEnvelope`/行解码移到 `store/core.ts` | `1911895` `163a4ca` |
+| 评审 MINOR | LRU 语句缓存、`tx` 体不得吞异常、`startupRepairs` 降级说明、`CAFE_TOKEN` 不外漏用例、`PUT /api/baristas` 404 用例 | `78d198c` |
+| S3 | `services/routing-hints.ts`（`daemon.hints`）；`services/` 架构边界门禁 | `305a518` |
+| S1 | `services/observer-digest.ts`（`daemon.digests`）；依赖为调用时闭包（评审 C1） | `c6f51bc` |
+| 全量 | 309 文件 / 1,888 通过 / 2 跳过，零失败、零 unhandled；typecheck 干净；routing:eval 67/67；Web check+build；authority-drill 11/11 | — |
+
+## 行数账本（如实：搬移不计减量）
+
+| 文件 | 本轮前 | 本轮后 |
+| --- | ---: | ---: |
+| `store.ts` | 2,857 | 1,765（另有 7 个领域文件） |
+| `daemon.ts` | 8,568 | 8,402（另有 2 个服务共 318 行） |
+| `server.ts` | 1,458 | ≈1,560（路由表语法略长；`api()` 本身 20 行） |
+
+真实去重：14 处事务模板 → `tx()`；4 份行映射 → 1；4 份 operator 检查 → `requireOperator`；2 个手写语句缓存 → 0；`api()` 的 69 分支 if 链 → 表；3 处 env 组装 → 3 个纯函数。
 
 ## 实测（本机 macOS arm64 / Node 24，`scripts/perf-read.ts`，种子 meta ≈10 KB/行）
 
