@@ -273,7 +273,7 @@ describe("team sessions (v4-13)", () => {
     d.daemon.publishRoster(d.home, team("shop", [{ name: "orch", duty: "orchestrator" }]));
     await connect(d.addr, "orch", "orchestrator", "shop");
     const before = d.daemon.teams();
-    const old = (d.daemon as unknown as { teamRecords: Map<string, { revision?: number }> }).teamRecords.values().next().value as { revision?: number };
+    const old = d.daemon.rosterBook.values().next().value!;
     expect(d.daemon.removeTeam("shop")).toBe(1);
     expect(d.daemon.teams()).toHaveLength(0);
     // A delayed update from before the deletion must not resurrect the team.

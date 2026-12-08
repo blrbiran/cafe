@@ -49,7 +49,7 @@ describe("durable Root roster compare-and-swap", () => {
     const readCursor = () => uplink().request("team/rosterState", { rosterRootId: base.rosterRootId });
     expect(await readCursor()).toMatchObject({ revision: 0, contentHash: null });
 
-    const persist = vi.spyOn(root.daemon as any, "persistTeams").mockImplementation(() => { throw new Error("disk full"); });
+    const persist = vi.spyOn(root.daemon.rosterBook, "persist").mockImplementation(() => { throw new Error("disk full"); });
     await expect(uplink().request("team/rosterAck", request)).rejects.toThrow("disk full");
     persist.mockRestore();
     expect(root.daemon.teams().some((team) => team.rosterRootId === base.rosterRootId)).toBe(false);
