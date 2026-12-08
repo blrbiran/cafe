@@ -7386,6 +7386,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       status: closed.status,
       reportedOrderId: markers.reported ? orderId : undefined,
       ...(markers.finalReplyAt !== undefined ? { finalReplyAt: markers.finalReplyAt } : { finalReplyAt: undefined }),
+      closedChildren: markers.closedChildren,
+      finalReplyChildren: markers.finalReplyChildren,
     };
   }
 

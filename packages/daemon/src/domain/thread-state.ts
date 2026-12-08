@@ -1,4 +1,4 @@
-import { MAX_EARLIER_ADDRESSES, orderReplyView, recordedAddresses, type TargetState, type ThreadEnvelope, type ThreadEventBody, type ThreadMeta } from "@cafe/protocol";
+import { MAX_CLOSED_CHILDREN, MAX_EARLIER_ADDRESSES, orderReplyView, recordedAddresses, type TargetState, type ThreadEnvelope, type ThreadEventBody, type ThreadMeta } from "@cafe/protocol";
 import { pushBounded } from "../bounded.ts";
 import { reportPreview } from "./thread-view.ts";
 
@@ -130,6 +130,8 @@ export function applyThreadState(meta: ThreadMeta, env: ThreadEnvelope, addr: (i
       meta.targetStates = [];
       meta.closedAt = undefined;
       meta.finalReplyAt = undefined;
+      meta.closedChildren = undefined;
+      meta.finalReplyChildren = undefined;
       if (ev.type === "order.replaced") {
         meta.mode = ev.decision.mode;
         meta.reason = ev.decision.reason;
@@ -172,7 +174,11 @@ export function applyThreadState(meta: ThreadMeta, env: ThreadEnvelope, addr: (i
       meta.firstReplyAt ??= env.at;
       // #237: remember when this Order last answered (an operator override included: a person
       // closing the loop is also a result). A reply after all child work is a report.
-      if (reply.final) meta.finalReplyAt = env.at;
+      if (reply.final) {
+        meta.finalReplyAt = env.at;
+        // Round 97: which children's closes this answer came after, by event order.
+        meta.finalReplyChildren = [...(meta.closedChildren ?? [])];
+      }
       if (reply.final) {
         // Round 96: a final answer recorded after this turn closed is marked, because the close's
         // millisecond cannot tell it apart (the last answer closes the turn in the same callback).
@@ -194,6 +200,11 @@ export function applyThreadState(meta: ThreadMeta, env: ThreadEnvelope, addr: (i
       meta.status = ev.status;
       meta.closedAt = env.at;
       break;
+    case "subthread.closed": {
+      const list = (meta.closedChildren ??= []);
+      if (!list.includes(ev.childThreadId)) pushBounded(list, ev.childThreadId, MAX_CLOSED_CHILDREN);
+      break;
+    }
     case "order.reported": {
       meta.reportedOrderId = env.orderId;
       // #292: the conclusion itself, not only the fact that one exists. Bounded in the row; the

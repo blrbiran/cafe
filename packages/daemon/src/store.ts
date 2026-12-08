@@ -45,6 +45,9 @@ export type { MissingEventAuthority };
 export interface OrderResultMarkers {
   reported: boolean;
   finalReplyAt: number | undefined;
+  /** Round 97: children whose `subthread.closed` this Order recorded, and those before its last final. */
+  closedChildren: string[] | undefined;
+  finalReplyChildren: string[] | undefined;
 }
 
 export interface StoredOrderAssignment {
@@ -1536,8 +1539,16 @@ export class Store {
     // `+seq` (Round 96): ordering by the bare column let the planner walk the whole Thread on the
     // (thread_id, seq) index for its order; the partial final-answer index seeks the Order's finals
     // (one or two rows) and sorts them.
-    const final = this.db.prepare("SELECT at FROM events WHERE thread_id = ? AND order_id = ? AND final_answer = 1 ORDER BY +seq DESC LIMIT 1").get(threadId, orderId) as { at: number } | undefined;
-    return { reported, finalReplyAt: final?.at };
+    const final = this.db.prepare("SELECT at, seq FROM events WHERE thread_id = ? AND order_id = ? AND final_answer = 1 ORDER BY +seq DESC LIMIT 1").get(threadId, orderId) as { at: number; seq: number } | undefined;
+    // Round 97: the children's closes this Order recorded, by event order (`taskReported`).
+    const closes = this.db.prepare("SELECT child_thread_id AS child, seq FROM events WHERE thread_id = ? AND order_id = ? AND type = 'subthread.closed' ORDER BY +seq").all(threadId, orderId) as { child: string | null; seq: number }[];
+    const ids = (rows: typeof closes) => [...new Set(rows.flatMap((r) => (r.child ? [r.child] : [])))];
+    return {
+      reported,
+      finalReplyAt: final?.at,
+      closedChildren: closes.length ? ids(closes) : undefined,
+      finalReplyChildren: final && closes.length ? ids(closes.filter((r) => r.seq < final.seq)) : undefined,
+    };
   }
 
   /**

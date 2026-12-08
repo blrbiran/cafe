@@ -118,6 +118,18 @@ describe("OrderFacts behaviour (sql)", () => {
       } finally { close(); }
     });
 
+    it("reads which children closed before the last final, by event order (Round 97)", () => {
+      const { file, facts, close } = setup([
+        childClosed("o1", "c1"),
+        replied("o1", "after c1", true, {}, at + 5),
+        childClosed("o1", "c2"),
+      ]);
+      try {
+        expect(facts.resultMarkers(file, "o1")).toMatchObject({ closedChildren: ["c1", "c2"], finalReplyChildren: ["c1"] });
+        expect(facts.resultMarkers(file, "o2")).toMatchObject({ closedChildren: undefined, finalReplyChildren: undefined });
+      } finally { close(); }
+    });
+
     it("keeps a final reply recorded at timestamp zero", () => {
       const { file, facts, close } = setup([replied("o1", "zero", true, {}, 0)]);
       try {

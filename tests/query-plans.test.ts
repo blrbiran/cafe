@@ -96,10 +96,15 @@ describe("query plans stay index-bounded as a Thread grows (#319 v6 P0)", () => 
     for (const sql of [
       "SELECT at FROM events WHERE thread_id = ? AND order_id = ? AND final_answer = 1 ORDER BY +seq DESC LIMIT 1",
       "SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND final_answer = 1 ORDER BY +seq DESC LIMIT 1",
+      "SELECT at, seq FROM events WHERE thread_id = ? AND order_id = ? AND final_answer = 1 ORDER BY +seq DESC LIMIT 1",
     ]) {
       const text = plan(store, sql, "t", "o1");
       expect(text).toContain("events_final_answer (thread_id=? AND order_id=? AND final_answer=?)");
     }
+    // Round 97: the Order's child closes seek the Order and type, not the Thread.
+    const closes = plan(store, "SELECT child_thread_id AS child, seq FROM events WHERE thread_id = ? AND order_id = ? AND type = 'subthread.closed' ORDER BY +seq", "t", "o1");
+    expect(closes).toContain("events_order_type_seq");
+    expect(closes).not.toContain("sqlite_autoindex_events_2 (thread_id=?)");
   });
 
   it("seeks the Order for a creation, a replacement and filtered delivery evidence (review I3)", () => {

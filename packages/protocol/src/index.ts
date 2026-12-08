@@ -1186,6 +1186,13 @@ export const ThreadMeta = z.object({
   }).optional(),
   /** #237: when the latest Order's last final reply was written; a reply after all child work counts as a report. */
   finalReplyAt: z.number().optional(),
+  /**
+   * Round 97: child Thread IDs whose `subthread.closed` this turn recorded, in event order, and the
+   * ones recorded before the latest final reply. They decide "answered after the child work" by
+   * event order, which the millisecond cannot (`taskReported`). Absent on old rows. Bounded.
+   */
+  closedChildren: z.array(z.string()).optional(),
+  finalReplyChildren: z.array(z.string()).optional(),
   /** Derived task lifecycle, kept separate from this Thread's Order status. */
   taskStatus: TaskStatus.optional(),
   /** True when the parent projection could not query all relevant Hosts. */
@@ -1271,15 +1278,25 @@ export function recordedAddresses(meta: Pick<ThreadMeta, "replies" | "declines">
   return out;
 }
 
+/** Round 97: at most this many closed children are remembered per turn. */
+export const MAX_CLOSED_CHILDREN = 64;
+
 /**
  * #237/#120: a front door can report by writing the whole result as its final reply *after* the child
- * work finished. That is timestamp evidence, not guessed content: the work was visible before it
- * answered. An explicit `order.reported` still counts too. A partial child view is never "reported".
+ * work finished. An explicit `order.reported` still counts too. A partial child view is never "reported".
+ * Round 97: when the parent Thread recorded the child's `subthread.closed`, the order of events decides
+ * (the front door often answers in the close's millisecond). Without that record (a child on another
+ * Host, an old row) the time decides, a tie counting as reported.
  */
 function taskReported(parent: ThreadMeta, linked: ThreadMeta[], partial: boolean): boolean {
   if (parent.reportedOrderId === parent.orderId) return true;
   if (partial || parent.finalReplyAt === undefined || linked.length === 0) return false;
-  return linked.every((c) => c.closedAt !== undefined && c.closedAt < parent.finalReplyAt!);
+  return linked.every((c) => {
+    if (c.closedAt === undefined) return false;
+    if (parent.finalReplyChildren?.includes(c.threadId)) return true;
+    if (parent.closedChildren?.includes(c.threadId)) return false;
+    return c.closedAt <= parent.finalReplyAt!;
+  });
 }
 
 /** Derive whole-task status from one parent Order and its authenticated linked children. */
