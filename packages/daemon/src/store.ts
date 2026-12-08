@@ -594,6 +594,12 @@ export class Store {
     const terminalIndex = this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'threads_terminal_activity'").get() as { sql: string } | undefined;
     if (terminalIndex && !/thread_id/.test(terminalIndex.sql)) this.db.exec("DROP INDEX threads_terminal_activity");
     this.db.exec("CREATE INDEX IF NOT EXISTS threads_terminal_activity ON threads(terminal, last_activity DESC, thread_id)");
+    // Round 92 (#319 v9 P1): the startup passes (open-Order recovery, interrupted cancellations, the
+    // one-time finalReplyAt/finalReport repairs) walk Threads in (created_at, thread_id) keyset pages.
+    // `status IN (...) ORDER BY created_at` is three index ranges merged by a temp B-tree sort, so
+    // every 1,000-row page re-sorted every matching row: 4.3 s to start on 20,000 Threads. One
+    // range on the generated `terminal` column keeps each page an index seek.
+    this.db.exec("CREATE INDEX IF NOT EXISTS threads_terminal_created ON threads(terminal, created_at, thread_id)");
     // Round 84: which authority answers a thread's reads. Existing threads (no row in thread_journal
     // yet, or rows written before this column) default to 'jsonl' — today's behavior.
     const journalCols = new Set((this.db.prepare("PRAGMA table_info(thread_journal)").all() as { name: string }[]).map((c) => c.name));
@@ -1960,11 +1966,10 @@ export class Store {
   openThreadsPage(limit: number, after?: { createdAt: number; threadId: string }): ThreadMeta[] {
     const n = Number.isInteger(limit) && limit >= 0 ? Math.min(limit, 10_000) : 1000;
     if (n === 0) return [];
-    const openStatuses = ["routing", "delivering", "working"];
-    const statusParams = openStatuses.map(() => "?").join(", ");
+    // `terminal = 0` is exactly routing/delivering/working (the generated column's definition).
     const rows = (after
-      ? this.db.prepare(`SELECT meta FROM threads WHERE status IN (${statusParams}) AND (created_at > ? OR (created_at = ? AND thread_id > ?)) ORDER BY created_at ASC, thread_id ASC LIMIT ?`).all(...openStatuses, after.createdAt, after.createdAt, after.threadId, n)
-      : this.db.prepare(`SELECT meta FROM threads WHERE status IN (${statusParams}) ORDER BY created_at ASC, thread_id ASC LIMIT ?`).all(...openStatuses, n)) as { meta: string }[];
+      ? this.db.prepare("SELECT meta FROM threads WHERE terminal = 0 AND (created_at, thread_id) > (?, ?) ORDER BY created_at ASC, thread_id ASC LIMIT ?").all(after.createdAt, after.threadId, n)
+      : this.db.prepare("SELECT meta FROM threads WHERE terminal = 0 ORDER BY created_at ASC, thread_id ASC LIMIT ?").all(n)) as { meta: string }[];
     return rows.map((r) => threadMeta(r.meta));
   }
 
@@ -1972,11 +1977,9 @@ export class Store {
   terminalThreadsPage(limit: number, after?: { createdAt: number; threadId: string }): ThreadMeta[] {
     const n = Number.isInteger(limit) && limit >= 0 ? Math.min(limit, 10_000) : 1000;
     if (n === 0) return [];
-    const terminalStatuses = ["done", "failed", "cancelled"];
-    const statusParams = terminalStatuses.map(() => "?").join(", ");
     const rows = (after
-      ? this.db.prepare(`SELECT meta FROM threads WHERE status IN (${statusParams}) AND json_extract(meta, '$.finalReplyAt') IS NULL AND (created_at > ? OR (created_at = ? AND thread_id > ?)) ORDER BY created_at ASC, thread_id ASC LIMIT ?`).all(...terminalStatuses, after.createdAt, after.createdAt, after.threadId, n)
-      : this.db.prepare(`SELECT meta FROM threads WHERE status IN (${statusParams}) AND json_extract(meta, '$.finalReplyAt') IS NULL ORDER BY created_at ASC, thread_id ASC LIMIT ?`).all(...terminalStatuses, n)) as { meta: string }[];
+      ? this.db.prepare("SELECT meta FROM threads WHERE terminal = 1 AND (created_at, thread_id) > (?, ?) AND json_extract(meta, '$.finalReplyAt') IS NULL ORDER BY created_at ASC, thread_id ASC LIMIT ?").all(after.createdAt, after.threadId, n)
+      : this.db.prepare("SELECT meta FROM threads WHERE terminal = 1 AND json_extract(meta, '$.finalReplyAt') IS NULL ORDER BY created_at ASC, thread_id ASC LIMIT ?").all(n)) as { meta: string }[];
     return rows.map((row) => threadMeta(row.meta));
   }
 
@@ -1986,9 +1989,9 @@ export class Store {
    */
   reportedWithoutFinalReportPage(limit: number, after?: { createdAt: number; threadId: string }): ThreadMeta[] {
     const n = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 10_000) : 1000;
-    const where = "status IN ('done', 'failed', 'cancelled') AND json_extract(meta, '$.reportedOrderId') IS NOT NULL AND json_extract(meta, '$.finalReport') IS NULL";
+    const where = "terminal = 1 AND json_extract(meta, '$.reportedOrderId') IS NOT NULL AND json_extract(meta, '$.finalReport') IS NULL";
     const rows = (after
-      ? this.db.prepare(`SELECT meta FROM threads WHERE ${where} AND (created_at > ? OR (created_at = ? AND thread_id > ?)) ORDER BY created_at ASC, thread_id ASC LIMIT ?`).all(after.createdAt, after.createdAt, after.threadId, n)
+      ? this.db.prepare(`SELECT meta FROM threads WHERE terminal = 1 AND (created_at, thread_id) > (?, ?) AND ${where} ORDER BY created_at ASC, thread_id ASC LIMIT ?`).all(after.createdAt, after.threadId, n)
       : this.db.prepare(`SELECT meta FROM threads WHERE ${where} ORDER BY created_at ASC, thread_id ASC LIMIT ?`).all(n)) as { meta: string }[];
     return rows.map((row) => threadMeta(row.meta));
   }

@@ -279,6 +279,11 @@ export interface Timing {
 }
 
 /** Re-discovery of an orphaned child: start often, back off, and give up after a few minutes (#104). */
+/** Round 92 (#319 v9 B1): how much of a Thread an outbound view carries; see `Daemon.threadView`. */
+export type ThreadViewClip = "live" | "list" | "detail" | "full";
+
+/** Round 92: kv record of the one-time startup repairs a home has finished (see `recover()`). */
+const STARTUP_REPAIRS_KEY = "startupRepairs";
 const DISCOVERY_MIN_MS = 30_000;
 const DISCOVERY_MAX_MS = 5 * 60_000;
 const DISCOVERY_MAX_TRIES = 6;
@@ -6927,8 +6932,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         this.log(`pending assignment recovery failed for ${threadId}: ${(err as Error).message}`);
       }
     }
-    this.backfillFinalReplyTimestamps();
-    this.backfillFinalReports();
+    // Round 92 (#319 v9 P1): both repairs are for rows written before the field existed. The live
+    // fold (`applyThreadState`) has set `finalReplyAt` and `finalReport` ever since, so a home whose
+    // pass finished without an error never needs it again — and re-reading every terminal Thread that
+    // simply has no final reply cost each restart a scan of the whole table. A pass that hit an error
+    // (an unreadable journal) is not marked, so it runs again on the next start.
+    const repairs = this.store.getKv<Record<string, boolean>>(STARTUP_REPAIRS_KEY) ?? {};
+    const done = { ...repairs };
+    if (!repairs.finalReplyAt && this.backfillFinalReplyTimestamps()) done.finalReplyAt = true;
+    if (!repairs.finalReport && this.backfillFinalReports()) done.finalReport = true;
+    if (done.finalReplyAt !== repairs.finalReplyAt || done.finalReport !== repairs.finalReport) this.store.setKv(STARTUP_REPAIRS_KEY, done);
     if (this.finalReportBackfilled) this.log(`filled in ${this.finalReportBackfilled} result report(s) for Threads closed before the field existed`);
     if (n) this.log(`recovered ${n} open order(s)`);
     if (this.recoverySkippedMirrors) this.log(`skipped ${this.recoverySkippedMirrors} open order(s) owned by another Host (mirrors cannot be resumed or cancelled here)`);
@@ -6963,8 +6976,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return report ? { ...current, finalReport: report } : undefined;
   }
 
-  /** #292 (r78): fill `finalReport` of Threads closed before the field existed, once per row. */
-  private backfillFinalReports(): void {
+  /** #292 (r78): fill `finalReport` of Threads closed before the field existed, once per row. True when no row failed. */
+  private backfillFinalReports(): boolean {
+    let clean = true;
     let cursor: { createdAt: number; threadId: string } | undefined;
     while (true) {
       const page = this.store.reportedWithoutFinalReportPage(1000, cursor);
@@ -6979,16 +6993,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           if (cached) this.metas.set(reported.threadId, reported);
           this.finalReportBackfilled++;
         } catch (error) {
+          clean = false;
           this.log(`could not backfill the result report for ${current.threadId}: ${(error as Error).message}`);
         }
       }
       const last = page.at(-1)!;
       cursor = { createdAt: last.createdAt, threadId: last.threadId };
     }
+    return clean;
   }
 
-  /** Fill missing latest-turn timestamps from terminal Orders' journals, without appending events. */
-  private backfillFinalReplyTimestamps(): void {
+  /** Fill missing latest-turn timestamps from terminal Orders' journals, without appending events. True when no row failed. */
+  private backfillFinalReplyTimestamps(): boolean {
+    let clean = true;
     let cursor: { createdAt: number; threadId: string } | undefined;
     while (true) {
       const page = this.store.terminalThreadsPage(1000, cursor);
@@ -7001,6 +7018,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         try {
           final = this.facts.finalReply(current.file, current.orderId);
         } catch (error) {
+          clean = false;
           this.log(`could not backfill final reply for ${current.threadId}: ${(error as Error).message}`);
           continue;
         }
@@ -7013,6 +7031,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const last = page.at(-1)!;
       cursor = { createdAt: last.createdAt, threadId: last.threadId };
     }
+    return clean;
   }
 
   // -------------------------------------------------------------------------
