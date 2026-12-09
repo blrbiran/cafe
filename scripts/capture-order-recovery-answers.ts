@@ -21,7 +21,7 @@ import { join } from "node:path";
 import type { ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
 import { CafeConfig } from "../packages/daemon/src/config.ts";
 import { Daemon } from "../packages/daemon/src/daemon.ts";
-import { Store } from "../packages/daemon/src/store.ts";
+import { openStore } from "../tests/harness/store.ts";
 
 // The journal's absolute clock is this run's start. Every captured answer is *relative* to it
 // (`lastProgress`/`deadlineFromCreated`/`hardDeadlineFromCreated`), so the fixture is stable across
@@ -256,7 +256,7 @@ export interface RecoveryAnswer {
 export function capture(): Record<string, RecoveryAnswer> {
   const dir = mkdtempSync(join(tmpdir(), "cafe-recovery-answers-"));
   const home = join(dir, "home");
-  const store = new Store(home);
+  const store = openStore(home);
   // Every scenario shares the fixed clock and the same `o1`/`o2` names; `tracking` is keyed by
   // orderId, so an un-namespaced run would have later recoveries overwrite earlier entries.
   // Prefix Order IDs with the scenario's Thread ID, which is already unique.

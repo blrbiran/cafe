@@ -11,10 +11,11 @@ import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ThreadEnvelope } from "@cafe/protocol";
-import { Store } from "../packages/daemon/src/store.ts";
+import type { Store } from "../packages/daemon/src/store.ts";
+import { openStore } from "../tests/harness/store.ts";
 
 const home = mkdtempSync(join(tmpdir(), "cafe-perf-"));
-const store = new Store(home);
+const store = openStore(home);
 const now = Date.now();
 const ms = (fn: () => void) => {
   const t = performance.now();

@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import type { ThreadMeta } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
 import { useCleanup } from "./helpers.ts";
+import { openStore } from "./harness/store.ts";
 
 /**
  * Round 92 (#319 v9 P1): starting a Daemon on 20,000 Threads took 4.3 s (measured, `scripts/perf-read.ts`).
@@ -37,7 +38,7 @@ const meta = (i: number, status: ThreadMeta["status"], file: string): ThreadMeta
 describe("startup passes stay index-bounded (#319 v9 P1)", () => {
   it("pages open, terminal and reported Threads with an index seek, never a sort", () => {
     const home = mkdtempSync(join(tmpdir(), "cafe-startup-scan-"));
-    const store = new Store(home);
+    const store = openStore(home);
     cleanups.push(() => { store.close(); rmSync(home, { recursive: true, force: true }); });
     const file = store.threadFile("x", 1_000);
     const statuses: ThreadMeta["status"][] = ["working", "done", "routing", "failed", "delivering", "cancelled"];

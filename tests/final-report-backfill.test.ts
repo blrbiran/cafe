@@ -2,9 +2,9 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, it } from "vitest";
 import type { Order, ThreadMeta } from "@cafe/protocol";
-import { Store } from "../packages/daemon/src/store.ts";
 import { useCleanup, tempDir } from "./helpers.ts";
 import { restartableRoot } from "./harness/pair.ts";
+import { openStore } from "./harness/store.ts";
 
 const cleanup = useCleanup();
 
@@ -13,7 +13,7 @@ const cleanup = useCleanup();
 // schema-4 step of the ladder.
 it("fills in the result report of Threads closed before the field existed (#292 r78)", async () => {
   const home = tempDir(cleanup, "cafe-final-report-backfill-");
-  const store = new Store(home);
+  const store = openStore(home);
   const host = "backfill";
   const meta = (threadId: string, status: ThreadMeta["status"], createdAt: number, extra: Partial<ThreadMeta> = {}): ThreadMeta => ({
     threadId, orderId: `order-${threadId}`, kind: "order", from: { id: `cli:${threadId}`, address: `cli@${host}`, host }, origin: "human",

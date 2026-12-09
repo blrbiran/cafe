@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Store } from "../packages/daemon/src/store.ts";
+import { openStore } from "./harness/store.ts";
 
 // #68: `outcomes()` selected every row of the last 7 days and filtered in JS; the Root runs it every
 // 30 s on a table that is never pruned by default (200k rows ≈ 258 ms of blocked event loop).
@@ -15,7 +15,7 @@ describe("routing hint aggregation (#68)", () => {
   it("aggregates counts and recent decline topics in SQL", () => {
     const d = mkdtempSync(join(tmpdir(), "cafe-hints-"));
     dirs.push(d);
-    const s = new Store(d);
+    const s = openStore(d);
     const now = Date.now();
     s.agents.recordOutcome("a1", "answered", now - 1000, "t1", { identity: "docs@root", tokens: ["readme"] });
     s.agents.recordOutcome("a1", "answered", now - 2000, "t2", { identity: "docs@root", tokens: ["readme"] });
@@ -36,7 +36,7 @@ describe("routing hint aggregation (#68)", () => {
   it("returns only the most recent decline topics per identity, bounded", () => {
     const d = mkdtempSync(join(tmpdir(), "cafe-hints-"));
     dirs.push(d);
-    const s = new Store(d);
+    const s = openStore(d);
     const now = Date.now();
     for (let i = 0; i < 40; i++) s.agents.recordOutcome("a1", "declined", now - i * 1000, `t${i}`, { identity: "x@root", tokens: [`topic${i}`] });
     const [row] = s.agents.outcomeSummary(now - 24 * 3600_000, { declineTopicRows: 5 });

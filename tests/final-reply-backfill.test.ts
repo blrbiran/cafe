@@ -3,16 +3,16 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import type { Order, ThreadMeta } from "@cafe/protocol";
-import { Store } from "../packages/daemon/src/store.ts";
 import { useCleanup, tempDir } from "./helpers.ts";
 import { restartableRoot } from "./harness/pair.ts";
+import { openStore } from "./harness/store.ts";
 
 const cleanup = useCleanup();
 
 describe("historical final reply backfill (#240)", () => {
   it("repairs only missing timestamps from each terminal Order journal and reports per-start counts", async () => {
     const home = tempDir(cleanup, "cafe-final-reply-backfill-");
-    const store = new Store(home);
+    const store = openStore(home);
     const host = "backfill";
     const parent = (threadId: string, orderId: string, createdAt: number): ThreadMeta => ({
       threadId, orderId, kind: "order", from: { id: `cli:${threadId}`, address: `cli@${host}`, host }, origin: "human",

@@ -3,8 +3,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { OrderAssignment, ThreadEnvelope } from "@cafe/protocol";
-import { Store, type RecipientAssignmentRecord, type RecipientAssignmentReceipt } from "../packages/daemon/src/store.ts";
+import { type RecipientAssignmentRecord, type RecipientAssignmentReceipt } from "../packages/daemon/src/store.ts";
 import { envelope, order } from "./fixtures/envelopes.ts";
+import { openStore } from "./harness/store.ts";
 
 function home(): string {
   return mkdtempSync(join(tmpdir(), "cafe-assignment-inbox-"));
@@ -39,17 +40,17 @@ const env = (event: ThreadEnvelope["event"], orderId = "order-1", eventId = `eve
 describe("Store recipient assignment inbox", () => {
   it("persists one assignment and its acceptance receipt across Store restart", () => {
     const path = home();
-    const store = new Store(path);
+    const store = openStore(path);
     expect(store.putRecipientAssignment(recipientRecord)).toEqual(recipientRecord);
     expect(store.putRecipientAssignmentReceipt(receipt)).toEqual(receipt);
 
-    const reloaded = new Store(path);
+    const reloaded = openStore(path);
     expect(reloaded.getRecipientAssignment(assignment.assignmentId)).toEqual(recipientRecord);
     expect(reloaded.getRecipientAssignmentReceipt(assignment.assignmentId)).toEqual(receipt);
   });
 
   it("returns the prior assignment and receipt on exact duplicate, but rejects ID reuse with changed data", () => {
-    const store = new Store(home());
+    const store = openStore(home());
     store.putRecipientAssignment(recipientRecord);
     store.putRecipientAssignmentReceipt(receipt);
 
@@ -74,7 +75,7 @@ describe("Store recipient assignment inbox", () => {
   });
 
   it("requires a matching inbox assignment before persisting the target Agent receipt", () => {
-    const store = new Store(home());
+    const store = openStore(home());
     expect(() => store.putRecipientAssignmentReceipt(receipt)).toThrow(/assignment.*not found/i);
 
     store.putRecipientAssignment(recipientRecord);
@@ -82,7 +83,7 @@ describe("Store recipient assignment inbox", () => {
   });
 
   it("reclaims only expired recipient assignments and their receipts", () => {
-    const store = new Store(home());
+    const store = openStore(home());
     const expired: RecipientAssignmentRecord = { ...recipientRecord, assignmentId: "expired", deadlineAt: 99 };
     const live: RecipientAssignmentRecord = { ...recipientRecord, assignmentId: "live", deadlineAt: 101 };
     store.putRecipientAssignment(expired);
@@ -100,18 +101,18 @@ describe("Store recipient assignment inbox", () => {
 
   it("keeps a reclaimed deadline fenced after reopening the inbox", () => {
     const path = home();
-    const store = new Store(path);
+    const store = openStore(path);
     const record = { ...recipientRecord, deadlineAt: Date.now() + 60_000 };
     store.putRecipientAssignment(record);
     store.putRecipientAssignmentReceipt(receipt);
     expect(store.reclaimExpiredRecipientAssignments(record.deadlineAt + 5 * 60_000)).toBe(1);
-    const reloaded = new Store(path);
+    const reloaded = openStore(path);
     expect(() => reloaded.putRecipientAssignment(record)).toThrow(/reclaimed deadline/);
     expect(reloaded.putRecipientAssignment({ ...record, assignmentId: "new", deadlineAt: record.deadlineAt + 1 }).assignmentId).toBe("new");
   });
 
   it("keeps the recipient inbox below its fixed capacity", () => {
-    const store = new Store(home());
+    const store = openStore(home());
     for (let i = 0; i < 4999; i++) {
       store.putRecipientAssignment({
         ...recipientRecord,
@@ -134,7 +135,7 @@ describe("Store recipient assignment inbox", () => {
   });
 
   it("looks up only the exact assignment under its authoritative Order ID", () => {
-    const store = new Store(home());
+    const store = openStore(home());
     const file = store.threadFile("thread-1", 100);
     store.appendEvent(file, env({ type: "order.assigned", assignment }, "order-1", "event-assigned-1"));
     store.appendEvent(file, env({ type: "order.assigned", assignment: { ...assignment, assignmentId: "assignment-2" } }, "order-1", "event-assigned-2"));
@@ -149,7 +150,7 @@ describe("Store recipient assignment inbox", () => {
   });
 
   it("finds assignment IDs nested in a durable replacement event only for the replacement Order", () => {
-    const store = new Store(home());
+    const store = openStore(home());
     const file = store.threadFile("thread-1", 100);
     const replacementOrder = order({
       orderId: "order-new", threadId: "thread-1", from: { id: "requester", address: "requester", host: "owner" }, body: "replacement", createdAt: 100,

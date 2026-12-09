@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
-import { Store } from "../packages/daemon/src/store.ts";
 import { barista, identity, startDaemon, tempDir, useCleanup, waitFor } from "./helpers.ts";
+import { openStore } from "./harness/store.ts";
 
 // Round 96 (#319 v12 A5): only a child Host reads the registry cache (its startup view of the Root's
 // Agents until the Root resyncs), so the Root never writes it and a child writes one snapshot at
@@ -21,7 +21,7 @@ it("keeps the registry cache on a child only, as one consistent snapshot written
 
   await child.stop();
   childStopped = true;
-  const cached = new Store(child.home);
+  const cached = openStore(child.home);
   cleanup.push(() => cached.close());
   const snapshot = cached.agents.loadRegistry();
   expect(snapshot.version).toBe(version);

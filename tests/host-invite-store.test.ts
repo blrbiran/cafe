@@ -3,8 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { HostIdentity } from "@cafe/protocol";
-import { Store } from "../packages/daemon/src/store.ts";
 import type { HostInviteRecord } from "../packages/daemon/src/store/hosts.ts";
+import { openStore } from "./harness/store.ts";
 
 function home(): string {
   return mkdtempSync(join(tmpdir(), "cafe-host-invite-"));
@@ -32,7 +32,7 @@ const redemption = {
 describe("Store Root Host invite redemption", () => {
   it("commits one enrollment and replays the same result after the redemption window", () => {
     const path = home();
-    const store = new Store(path);
+    const store = openStore(path);
     store.hosts.createHostInvite(invite);
 
     const first = store.commitHostEnrollment(redemption);
@@ -40,18 +40,18 @@ describe("Store Root Host invite redemption", () => {
     expect(first.identity).toMatchObject({ hostId, host: "child-host", keyFingerprint: "AA:BB:CC", state: "enrolled" });
     expect(first.redemption.certificate).toBe("HOST CERTIFICATE PEM");
 
-    const reloaded = new Store(path);
+    const reloaded = openStore(path);
     const retry = reloaded.commitHostEnrollment({ ...redemption, now: 500 });
     expect(retry.retry).toBe(true);
     expect(retry.redemption.certificate).toBe("HOST CERTIFICATE PEM");
   });
 
   it("rejects first redemption after expiry and rejects changed request, key, or SAN on replay", () => {
-    const expired = new Store(home());
+    const expired = openStore(home());
     expired.hosts.createHostInvite(invite);
     expect(() => expired.commitHostEnrollment({ ...redemption, now: 201 })).toThrow(/expired/i);
 
-    const store = new Store(home());
+    const store = openStore(home());
     store.hosts.createHostInvite(invite);
     store.commitHostEnrollment(redemption);
     expect(() => store.commitHostEnrollment({ ...redemption, requestId: "different-request" })).toThrow(/already|request/i);
@@ -60,7 +60,7 @@ describe("Store Root Host invite redemption", () => {
   });
 
   it("compare-and-swaps replacement against the old Host binding and requires it offline", () => {
-    const store = new Store(home());
+    const store = openStore(home());
     const oldHost: HostIdentity = { hostId, host: "child-host", keyFingerprint: "OLD:KEY", state: "enrolled", revision: 4 };
     store.hosts.putHostIdentity(oldHost);
     store.hosts.createHostInvite({ ...invite, expectedHostRevision: 4, expectedKeyFingerprint: "OLD:KEY" });
@@ -70,7 +70,7 @@ describe("Store Root Host invite redemption", () => {
     const changed = store.commitHostEnrollment({ ...redemption, publicKeyFingerprint: "NEW:KEY", replacementHostOnline: false });
     expect(changed.identity).toMatchObject({ hostId, keyFingerprint: "NEW:KEY", revision: 5 });
 
-    const stale = new Store(home());
+    const stale = openStore(home());
     stale.hosts.putHostIdentity(oldHost);
     stale.hosts.createHostInvite({ ...invite, expectedHostRevision: 4, expectedKeyFingerprint: "OLD:KEY" });
     stale.hosts.putHostIdentity({ ...oldHost, keyFingerprint: "CHANGED:KEY", revision: 5 });
@@ -78,7 +78,7 @@ describe("Store Root Host invite redemption", () => {
   });
 
   it("keeps a non-secret credential-superseded tombstone after a later rekey", () => {
-    const store = new Store(home());
+    const store = openStore(home());
     store.hosts.createHostInvite(invite);
     store.commitHostEnrollment(redemption);
     store.hosts.markInviteSuperseded(invite.inviteDigest, "01J33333333333333333333333", 2);

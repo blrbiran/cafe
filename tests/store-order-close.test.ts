@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { expect, it } from "vitest";
-import { Store } from "../packages/daemon/src/store.ts";
+import { openStore } from "./harness/store.ts";
 
 const replacement: ThreadEnvelope = {
   eventId: "replacement", threadId: "thread", orderId: "next", host: "owner", eventHostId: "owner-id", at: 10,
@@ -35,7 +35,7 @@ const withoutPosition = ({ originHost: _h, originSeq: _s, ...env }: ThreadEnvelo
 it.each([false, true])("picks the last appended exact close (genuine close last: %s)", (genuineLast) => {
   const home = mkdtempSync(join(tmpdir(), "cafe-store-order-close-"));
   try {
-    const store = new Store(home);
+    const store = openStore(home);
     try {
       const file = store.threadFile("thread", 1);
       const old = close("old", 50);

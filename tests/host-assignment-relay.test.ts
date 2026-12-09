@@ -2,8 +2,8 @@ import { appendFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { eventAssignments, Methods, type OrderAssignment, type ThreadEnvelope } from "@cafe/protocol";
 import { Peer, RpcError } from "@cafe/protocol/peer";
-import { Store } from "../packages/daemon/src/store.ts";
 import { barista, customer, identity, startDaemon, useCleanup, tempDir, waitFor } from "./helpers.ts";
+import { openStore } from "./harness/store.ts";
 
 const cleanup = useCleanup();
 
@@ -246,7 +246,7 @@ describe("canonical Order assignments", () => {
         const origin = new Peer({ send() {}, close() {} });
         origin.meta.host = env.host;
         origin.bindHostIdentity({ hostId: assignment.targetHostId, keyFingerprint: "fixture" });
-        app.recordEvent({ ...env, eventId: "recipient-rejected-assignment", eventHostId: assignment.targetHostId, event: {
+        (app as any).writeRecordedEvent({ ...env, eventId: "recipient-rejected-assignment", eventHostId: assignment.targetHostId, event: {
           type: "order.dispatch-failed", agentId: assignment.targetAgentId, assignmentId: assignment.assignmentId, reason: "fixture recipient refused the dispatch",
         } }, { from: origin });
         expect(app.store.pending.list(env.threadId).map(({ eventId }) => eventId)).toContain("recipient-rejected-assignment");
@@ -263,7 +263,7 @@ describe("canonical Order assignments", () => {
 
   it("rejects reuse of an assignment ID for a different target payload", () => {
     const home = tempDir(cleanup, "cafe-assignment-conflict-");
-    const store = new Store(home);
+    const store = openStore(home);
     const file = store.threadFile("thread-1", 100);
     const assignment: OrderAssignment = {
       assignmentId: "assignment-1",

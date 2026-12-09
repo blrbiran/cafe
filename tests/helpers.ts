@@ -177,7 +177,7 @@ const stateStores = new Map<string, Store>();
 export function stateStore(home: string): Store {
   let store = stateStores.get(home);
   if (!store || store.isClosed) {
-    store = new Store(home);
+    store = new Store(home, { migrate: false });
     stateStores.set(home, store);
   }
   return store;

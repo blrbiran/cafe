@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
-import { Store } from "../packages/daemon/src/store.ts";
+import { openStore } from "./harness/store.ts";
 
 // #153: a legacy Thread with hundreds of persisted heartbeats must not hide its question, and a
 // caller that hides them should learn how many were hidden ("N events, M heartbeats hidden").
@@ -22,7 +22,7 @@ const line = (eventId: string, at: number, event: ThreadEnvelope["event"]): stri
 
 describe("hidden heartbeat count (#153)", () => {
   it("reports how many heartbeats the default page skipped", () => {
-    const store = new Store(temp());
+    const store = openStore(temp());
     const file = join(temp(), "thread.jsonl");
     writeFileSync(file, `${[
       line("E1", 1, { type: "order.created", order: { orderId: "O" } as never }),
@@ -37,7 +37,7 @@ describe("hidden heartbeat count (#153)", () => {
   });
 
   it("counts no hidden heartbeats when they are requested", () => {
-    const store = new Store(temp());
+    const store = openStore(temp());
     const file = join(temp(), "thread.jsonl");
     writeFileSync(file, `${[
       line("E1", 1, { type: "order.created", order: { orderId: "O" } as never }),

@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { DatabaseSync } from "node:sqlite";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
+import { openStore } from "./harness/store.ts";
 
 /**
  * Round 93 (docs/superpowers/specs/2026-12-08-write-amplification-design.md): the search index is a
@@ -15,7 +16,7 @@ const from = { id: "cli:1", address: "cli@h1", host: "h1" };
 const dirs: string[] = [];
 afterEach(() => { while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true }); });
 const home = () => { const d = mkdtempSync(join(tmpdir(), "cafe-search-")); dirs.push(d); return d; };
-const daemonStore = (dir: string) => { const s = new Store(dir); s.searchAddressOf = (id) => `${id}@h1`; return s; };
+const daemonStore = (dir: string) => { const s = openStore(dir); s.searchAddressOf = (id) => `${id}@h1`; return s; };
 
 const created = (t: string, body: string): ThreadEnvelope => ({
   eventId: `${t}-created`, threadId: t, orderId: `${t}-o`, host: "h1", at,
@@ -73,7 +74,7 @@ describe("search index catch-up (Round 93)", () => {
 
   it("does not re-index an existing home on first open, and a Store without an address resolver never indexes", () => {
     const dir = home();
-    const cli = new Store(dir); // e.g. the Connector CLI: no resolver
+    const cli = openStore(dir); // e.g. the Connector CLI: no resolver
     cli.appendEvent(cli.threadFile("t1", at), created("t1", "legacy question"));
     expect(hits(cli, "legacy")).toEqual([]);
     expect(indexedRows(cli)).toBe(0);

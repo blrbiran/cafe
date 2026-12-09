@@ -68,6 +68,7 @@ describe("a recorded event is encoded once, storage and publication together (#3
     const d = await startDaemon("encode-once", { mode: "root" });
     cleanup.push(d.stop);
     const store = d.daemon.store;
+    store.ensureLogOpen();
     const file = store.threadFile("T-ONCE", 1);
     const env = { eventId: "E-ONCE", threadId: "T-ONCE", orderId: "O-ONCE", host: "encode-once", at: 1, event: { type: "order.created", order: { orderId: "O-ONCE", threadId: "T-ONCE", kind: "order", from: { id: "cli:1", address: "cli@encode-once", host: "encode-once" }, body: "q", createdAt: 1, chain: [], depth: 0, history: [], turn: 1 } } } as unknown as ThreadEnvelope;
     const stringify = vi.spyOn(JSON, "stringify");

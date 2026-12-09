@@ -3,8 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
-import { Store } from "../packages/daemon/src/store.ts";
 import { created, envelope, heartbeat, order, replied, threadMeta } from "./fixtures/envelopes.ts";
+import { openStore } from "./harness/store.ts";
 
 const dirs: string[] = [];
 function temp(): string {
@@ -24,7 +24,7 @@ const metaFor = (threadId: string, over: Partial<ThreadMeta> = {}): ThreadMeta =
 
 describe("Store", () => {
   it("keeps the next event readable after a partially written line", () => {
-    const store = new Store(temp());
+    const store = openStore(temp());
     const file = store.threadFile("T", 0);
     writeFileSync(file, `${JSON.stringify(env(1))}\n{"eventId":"partial`);
     store.importJournal(file);
@@ -34,7 +34,7 @@ describe("Store", () => {
   });
   it("reads only the tail of a long event file", () => {
     const home = temp();
-    const store = new Store(home);
+    const store = openStore(home);
     const file = join(home, "sessions", "tail.jsonl");
     const lines = Array.from({ length: 500 }, (_, i) => JSON.stringify(env(i))).join("\n") + "\n";
     writeFileSync(file, lines);
@@ -47,7 +47,7 @@ describe("Store", () => {
 
   it("pages backwards from the end, before an event id, across read chunks", () => {
     const home = temp();
-    const store = new Store(home);
+    const store = openStore(home);
     const file = join(home, "sessions", "page.jsonl");
     // Pad each line so the file spans several 64 KiB read chunks.
     const big = (i: number) => JSON.stringify({ ...env(i), event: { type: "order.heartbeat", agentId: "A", note: "x".repeat(1000) } });
@@ -74,7 +74,7 @@ describe("Store", () => {
   // #31: recovery and backfill read only the part of a Thread they need, from the end.
   it("reads one Order's events from the end, stopping at its order.created", () => {
     const home = temp();
-    const store = new Store(home);
+    const store = openStore(home);
     const file = join(home, "sessions", "order.jsonl");
     const ev = (i: number, orderId: string, type = "order.heartbeat") =>
       JSON.stringify({ eventId: `E${i}`, threadId: "T", orderId, host: "h", at: i, event: type === "order.created" ? { type, order: { orderId } } : { type, agentId: "A", note: "x".repeat(1000) } });
@@ -88,7 +88,7 @@ describe("Store", () => {
 
   it("reads the events at or after a time, from the end, across read chunks", () => {
     const home = temp();
-    const store = new Store(home);
+    const store = openStore(home);
     const file = join(home, "sessions", "since.jsonl");
     const big = (i: number) => JSON.stringify({ ...env(i), event: { type: "order.heartbeat", agentId: "A", note: "x".repeat(1000) } });
     writeFileSync(file, Array.from({ length: 500 }, (_, i) => big(i)).join("\n") + "\n");
@@ -100,7 +100,7 @@ describe("Store", () => {
 
   it("finds the newest matching event from the end", () => {
     const home = temp();
-    const store = new Store(home);
+    const store = openStore(home);
     const file = join(home, "sessions", "last.jsonl");
     writeFileSync(file, Array.from({ length: 50 }, (_, i) => JSON.stringify(env(i))).join("\n") + "\n");
     store.importJournal(file);
@@ -111,7 +111,7 @@ describe("Store", () => {
 
   it("imports complete CJK and emoji text at each interior UTF-8 block boundary", () => {
     // Round 95: each case imports into a fresh Store (an import never rewrites a stored event).
-    let store = new Store(temp());
+    let store = openStore(temp());
     let file = store.threadFile("T", 0);
     const order = { orderId: "O", threadId: "T" };
     const creation = { ...env(0), event: { type: "order.created", order } };
@@ -130,7 +130,7 @@ describe("Store", () => {
       const bytes = encode(text);
       expect(bytes.length - blocks * blockBytes).toBe(split);
       store.close();
-      store = new Store(temp());
+      store = openStore(temp());
       file = store.threadFile("T", 0);
       writeFileSync(file, bytes);
       store.importJournal(file);
@@ -152,7 +152,7 @@ describe("Store", () => {
   });
 
   it("pages open Threads in stable creation-time and id order", () => {
-    const store = new Store(temp());
+    const store = openStore(temp());
     const meta = (threadId: string, createdAt: number) => metaFor(threadId, { status: "working", createdAt });
     for (const item of [meta("b", 10), meta("a", 10), meta("d", 20), meta("c", 20)]) store.putThread(item);
 
@@ -166,7 +166,7 @@ describe("Store", () => {
   });
 
   it("pages terminal Threads in stable creation-time and id order", () => {
-    const store = new Store(temp());
+    const store = openStore(temp());
     const meta = (threadId: string, createdAt: number, status: ThreadMeta["status"]) => metaFor(threadId, { status, createdAt });
     const alreadyBackfilled = { ...meta("e", 30, "done"), finalReplyAt: 5 };
     for (const item of [meta("b", 10, "done"), meta("a", 10, "failed"), meta("d", 20, "cancelled"), meta("c", 20, "working"), alreadyBackfilled]) store.putThread(item);
@@ -180,7 +180,7 @@ describe("Store", () => {
   });
 
   it("queries child Threads for one exact parent Order", () => {
-    const store = new Store(temp());
+    const store = openStore(temp());
     const child = (threadId: string, parentOrderId: string, createdAt: number) =>
       metaFor(threadId, { parentThreadId: "parent", parentOrderId, from: { id: "agent", address: "agent@h", host: "h" }, createdAt });
     for (const meta of [child("old-turn", "old-order", 1), child("current-a", "current-order", 2), child("current-b", "current-order", 3)]) store.putThread(meta);
@@ -189,7 +189,7 @@ describe("Store", () => {
   });
 
   it("returns only unfinished threads for recovery", () => {
-    const store = new Store(temp());
+    const store = openStore(temp());
     const meta = (id: string, status: ThreadMeta["status"]) => metaFor(id, { from: { id: "c", address: "c@h", host: "h" }, status });
     store.putThread(meta("open", "working"));
     store.putThread(meta("routing", "routing"));
@@ -201,7 +201,7 @@ describe("Store", () => {
 
 describe("deleteThreads cascades derived rows (#166)", () => {
   it("removes the search index and session mapping with the Thread", () => {
-    const store = new Store(temp());
+    const store = openStore(temp());
     store.putThread(metaFor("T"));
     store.search.indexEvent(envelope(replied("hello world"), { eventId: "E1", threadId: "T", orderId: "O-T", host: "h", at: 1 }), () => "a@h");
     store.agents.setSession("codex", "/w", "T", "sess-1");
@@ -216,7 +216,7 @@ describe("deleteThreads cascades derived rows (#166)", () => {
 
 describe("readEventsPage heartbeat filter (#153)", () => {
   it("hides persisted heartbeats by default and returns them on request", () => {
-    const store = new Store(temp());
+    const store = openStore(temp());
     const file = store.threadFile("HT", 0);
     const question = { type: "order.created", order: { orderId: "O", threadId: "HT", from: { id: "c", address: "c@h", host: "h" }, to: "", body: "q", turn: 1, origin: "human" } };
     const ev = (i: number, type: "question" | "hb") =>
@@ -239,7 +239,7 @@ describe("readEventsPage heartbeat filter (#153)", () => {
 describe("deleteThreads removes files only after the commit (#319 v7 B4)", () => {
   it("keeps the file when the delete transaction rolls back", async () => {
     const home = temp();
-    const store = new Store(home);
+    const store = openStore(home);
     const file = store.threadFile("T4", 1_700_000_000_000);
     const from = { id: "cli:1", address: "cli@h", host: "h" };
     store.appendEvent(file, envelope(created(order({ orderId: "O4", threadId: "T4", from, body: "q", createdAt: 1 })), { eventId: "T4-created", threadId: "T4", orderId: "O4", host: "h", at: 1 }));

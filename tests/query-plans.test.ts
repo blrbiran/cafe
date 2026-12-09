@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
+import { openStore } from "./harness/store.ts";
 
 /**
  * Round 88 (#319 v6 P0): the read and write paths that "must not grow with a Thread's history".
@@ -28,7 +29,7 @@ const at = 1_700_000_000_000;
 
 function seeded(count: number): Store {
   const home = mkdtempSync(join(tmpdir(), "cafe-qplan-"));
-  const store = new Store(home);
+  const store = openStore(home);
   cleanups.push(() => { store.close(); rmSync(home, { recursive: true, force: true }); });
   const file = store.threadFile("t", at);
   const events: ThreadEnvelope[] = [

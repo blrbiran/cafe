@@ -577,21 +577,27 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.displayName = opts.config.displayName ?? opts.config.host;
     this.hostAliases = [...opts.config.aliases];
     this.hostLegacyAliases = [...(opts.config.legacyAliases ?? [])];
-    this.store = new Store(opts.home);
+    // #319 v16 §3.6: the daemon is the one writer (it runs under the writer lease), so its Store runs
+    // the leased schema steps and is the only one that arms the event log (below).
+    this.store = new Store(opts.home, { migrate: true, host: this.host });
     // #319 group commit: frames, SSE lines and HTTP bodies wait for the group that wrote what they
     // reflect; a failed group COMMIT is fail-stop (nothing held has left the process).
     this.store.onGroupCommitted = () => this.releaseOutbox();
-    this.store.onGroupFailed = (error) => {
+    const fatal = (what: string) => (error: Error) => {
       this.outbox = [];
-      this.log(`fatal: group commit failed: ${error.message}`);
+      this.log(`fatal: ${what}: ${error.message}`);
       (opts.onFatal ?? ((e: Error) => { console.error(`[cafe] fatal: ${e.message}`); process.exit(70); }))(error);
     };
+    this.store.onGroupFailed = fatal("group commit failed");
+    this.store.onFatal = fatal("event log invariant");
     // Round 93: the search index catches up after commits; it names agents by their current address.
     this.store.searchAddressOf = (agentId) => this.registry?.get(agentId)?.address ?? agentId;
     this.facts = this.store.orderFacts;
     try {
       this.operatorKeyDigest = loadOperatorDigest(opts.home, this.store, opts.log ?? ((m) => console.error(`[cafe] ${m}`)));
       this.hostId = this.store.hosts.getHostIdentityByHost(this.host)?.hostId ?? this.host;
+      // #319 v16 §3.1: this Store may now open the event log; the epoch opens with the run's first event.
+      this.store.armLog();
       this.rootHostId = this.isRoot ? this.hostId : this.store.getKv<string>("rootHostId");
       this.rootBindings = new Map((this.store.getKv<HostIdentity[]>("rootHostBindings") ?? []).map((binding) => [binding.hostId, binding]));
       this.rosterBook = new RosterBook(this.store, (m) => this.log(m));
@@ -4393,6 +4399,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const env = this.localEnvelope(t.order, { type: "order.assigned", assignment });
     const witness: AssignmentAppendWitness = { state: "unwritten" };
     const proof = this.assignmentProof(assignment, t.creation, env);
+    // #319 v16 §3.1 (rev.4 M2 #5): before the unit's first write (the variant below), not just
+    // before the event: opening the epoch may commit the group, which must not split this operation.
+    this.store.ensureLogOpen();
     try {
       // Round 97 (#319 v13 §3.7): only a per-target variant (a split body, a filtered history) is a
       // private record; the plain Order is rebuilt from its creation event.
@@ -5741,6 +5750,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Entry point for every event, local or relayed. Idempotent on eventId. */
   recordEvent(env: ThreadEnvelope, opts: RecordEventOptions = {}): void {
+    // #319 v16 §3.1: an entry point that inserts an event opens the log epoch before its unit. A
+    // heartbeat is live-only (never inserted), so a run that only sees heartbeats opens no epoch.
+    if (!this.stopped && env.event?.type !== "order.heartbeat") this.store.ensureLogOpen();
     const result = this.writeRecordedEvent(env, opts);
     if ("env" in result) this.consumeRecordedEvent(result, opts);
   }

@@ -255,7 +255,7 @@ export class Supervisor {
 
   constructor(opts: SupervisorOptions) {
     this.ownsStore = !opts.store;
-    this.store = opts.store ?? new Store(opts.home);
+    this.store = opts.store ?? new Store(opts.home, { migrate: false });
     if (this.ownsStore) migrateStateFiles(this.store, opts.log);
     // Unreadable write scopes or relocation state stop the Supervisor here, as their files did
     // (state-files.ts keeps the file and the error until it is fixed).

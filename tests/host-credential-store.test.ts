@@ -3,9 +3,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { HostIdentity } from "@cafe/protocol";
-import { Store } from "../packages/daemon/src/store.ts";
 import type { CallerPrincipalRecord } from "../packages/daemon/src/store/principals.ts";
 import type { InviteRedemptionRecord } from "../packages/daemon/src/store/hosts.ts";
+import { openStore } from "./harness/store.ts";
 
 function home(): string {
   return mkdtempSync(join(tmpdir(), "cafe-identity-store-"));
@@ -38,10 +38,10 @@ const principal: CallerPrincipalRecord = {
 describe("Store Host and caller identity persistence", () => {
   it("persists stable Host identity mappings across Store instances", () => {
     const path = home();
-    const store = new Store(path);
+    const store = openStore(path);
     store.hosts.putHostIdentity(host);
 
-    const reloaded = new Store(path);
+    const reloaded = openStore(path);
     expect(reloaded.hosts.getHostIdentity(host.hostId)).toEqual(host);
     expect(reloaded.hosts.getHostIdentityByHost("laptop")).toEqual(host);
     expect(reloaded.hosts.getHostIdentityByKeyFingerprint("AA:BB:CC")).toEqual(host);
@@ -49,10 +49,10 @@ describe("Store Host and caller identity persistence", () => {
 
   it("replays an invite redemption for the same key and keeps a certificate-free superseded tombstone", () => {
     const path = home();
-    const store = new Store(path);
+    const store = openStore(path);
     store.hosts.putInviteRedemption(redemption);
 
-    const reloaded = new Store(path);
+    const reloaded = openStore(path);
     expect(reloaded.hosts.getInviteRedemption("invite-digest")).toEqual(redemption);
     reloaded.hosts.markInviteSuperseded("invite-digest", "01J33333333333333333333333", 2);
     expect(reloaded.hosts.getInviteRedemption("invite-digest")).toEqual({
@@ -66,10 +66,10 @@ describe("Store Host and caller identity persistence", () => {
 
   it("maps one credential digest to the same opaque actor principal after restart", () => {
     const path = home();
-    const store = new Store(path);
+    const store = openStore(path);
     expect(store.principals.put(principal)).toBe("principal-1");
 
-    const reloaded = new Store(path);
+    const reloaded = openStore(path);
     expect(reloaded.principals.get("human", "owner-digest")).toBe("principal-1");
     expect(reloaded.principals.put({ ...principal, principalId: "principal-2" })).toBe("principal-1");
   });

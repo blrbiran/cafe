@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import type { Order, ThreadMeta } from "@cafe/protocol";
 import { tempDir, useCleanup } from "./helpers.ts";
 import { SCHEMA_VERSION, Store } from "../packages/daemon/src/store.ts";
+import { openStore } from "./harness/store.ts";
 
 const cleanup = useCleanup();
 
@@ -37,7 +38,7 @@ const version = (home: string): number => {
  */
 const oldHome = (prefix: string, sql = "", more?: (store: Store, meta: ThreadMeta) => void): string => {
   const home = tempDir(cleanup, prefix);
-  const store = new Store(home);
+  const store = openStore(home);
   const from = { id: "cli:t", address: "cli@h", host: "h" };
   const file = store.threadFile("t", 100);
   const meta: ThreadMeta = {
@@ -61,35 +62,35 @@ const oldHome = (prefix: string, sql = "", more?: (store: Store, meta: ThreadMet
 describe("schema ladder (#319 v14 §3.F)", () => {
   it("records the version on a new home and skips every step on the next open", () => {
     const home = tempDir(cleanup, "cafe-ladder-");
-    new Store(home).close();
+    openStore(home).close();
     const db = new DatabaseSync(join(home, "cafe.db"));
     expect((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(SCHEMA_VERSION);
     db.close();
 
     // A step that ran would recreate this index; at the top version nothing runs.
     raw(home, "DROP INDEX threads_created_id");
-    new Store(home).close();
+    openStore(home).close();
     expect(indexExists(home, "threads_created_id")).toBe(false);
   });
 
   it("upgrades a home below the version through its idempotent steps", () => {
     const home = tempDir(cleanup, "cafe-ladder-old-");
-    new Store(home).close();
+    openStore(home).close();
     raw(home, "DROP INDEX threads_created_id; PRAGMA user_version = 0");
-    new Store(home).close();
+    openStore(home).close();
     expect(indexExists(home, "threads_created_id")).toBe(true);
   });
 
   it("refuses a database written by a newer cafe", () => {
     const home = tempDir(cleanup, "cafe-ladder-new-");
-    new Store(home).close();
+    openStore(home).close();
     raw(home, `PRAGMA user_version = ${SCHEMA_VERSION + 1}`);
-    expect(() => new Store(home)).toThrow(/newer than this cafe/);
+    expect(() => openStore(home)).toThrow(/newer than this cafe/);
   });
 
   it("folds the pull cursor into the reached position at version 2 (review #16)", () => {
     const home = tempDir(cleanup, "cafe-ladder-v2-");
-    new Store(home).close();
+    openStore(home).close();
     raw(home, `
       CREATE TABLE replication_cursor (thread_id TEXT NOT NULL, origin_host TEXT NOT NULL, seq INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (thread_id, origin_host)) WITHOUT ROWID;
       INSERT INTO origin_seq_max(thread_id, origin_host, max_seq, applied) VALUES ('t', 'held', 5, 3);
@@ -97,7 +98,7 @@ describe("schema ladder (#319 v14 §3.F)", () => {
       INSERT INTO kv(key, value) VALUES ('teamRosterCas', '{}');
       PRAGMA user_version = 1;
     `);
-    const store = new Store(home);
+    const store = openStore(home);
     try {
       expect(store.replication.reachedOf("t").sort((a, b) => a.originHost.localeCompare(b.originHost))).toEqual([
         { originHost: "held", seq: 5 }, { originHost: "skipped", seq: 7 },
@@ -115,7 +116,7 @@ describe("schema ladder (#319 v14 §3.F)", () => {
 
   it("repairs a version-3 home's rows that predate finalReplyAt/finalReport once, at version 4", () => {
     const home = oldHome("cafe-ladder-v4-");
-    const store = new Store(home);
+    const store = openStore(home);
     try {
       expect(store.upgradeRepairs).toEqual({ finalReplyAt: 1, finalReport: 1, failed: 0 });
       expect(store.threads.get("t")).toMatchObject({ finalReplyAt: 300, finalReport: { orderId: "o", agentId: "agent:a", address: "a@h", text: "the report", at: 400 } });
@@ -127,8 +128,8 @@ describe("schema ladder (#319 v14 §3.F)", () => {
     } finally {
       store.close();
     }
-    expect(version(home)).toBe(4);
-    const again = new Store(home);
+    expect(version(home)).toBe(SCHEMA_VERSION);
+    const again = openStore(home);
     try {
       expect(again.upgradeRepairs).toEqual({ finalReplyAt: 0, finalReport: 0, failed: 0 });
       expect(again.threads.get("t")?.finalReplyAt).toBeUndefined();
@@ -140,7 +141,7 @@ describe("schema ladder (#319 v14 §3.F)", () => {
 
   it("skips a repair the Round 92 kv flag marks finished, and drops the flag", () => {
     const home = oldHome("cafe-ladder-v4-flag-", `INSERT INTO kv(key, value) VALUES ('startupRepairs', '{"finalReplyAt":true,"finalReport":true}');`);
-    const store = new Store(home);
+    const store = openStore(home);
     try {
       expect(store.upgradeRepairs).toEqual({ finalReplyAt: 0, finalReport: 0, failed: 0 });
       expect(store.threads.get("t")?.finalReplyAt).toBeUndefined();
@@ -149,11 +150,11 @@ describe("schema ladder (#319 v14 §3.F)", () => {
     } finally {
       store.close();
     }
-    expect(version(home)).toBe(4);
+    expect(version(home)).toBe(SCHEMA_VERSION);
 
     // A flag that marks only one repair finished: the other one still runs.
     const partial = oldHome("cafe-ladder-v4-partial-", `INSERT INTO kv(key, value) VALUES ('startupRepairs', '{"finalReplyAt":true}');`);
-    const opened = new Store(partial);
+    const opened = openStore(partial);
     try {
       expect(opened.upgradeRepairs).toEqual({ finalReplyAt: 0, finalReport: 1, failed: 0 });
       expect(opened.getKv("startupRepairs")).toBeUndefined();
@@ -167,7 +168,7 @@ describe("schema ladder (#319 v14 §3.F)", () => {
     const home = oldHome("cafe-ladder-v4-skip-", "",
       (store, meta) => store.putThread({ ...meta, threadId: "bad", createdAt: 200, file: `${store.home}/sessions/` }));
     const logged: string[] = [];
-    const store = new Store(home);
+    const store = openStore(home);
     try {
       store.logMessage = (message) => logged.push(message);
       // Both repairs hit the bad row; it is counted and logged once.
@@ -178,7 +179,7 @@ describe("schema ladder (#319 v14 §3.F)", () => {
     } finally {
       store.close();
     }
-    expect(version(home)).toBe(4);
+    expect(version(home)).toBe(SCHEMA_VERSION);
   });
 
   it("fails the open and keeps version 3 when a repair's statement fails", () => {
@@ -187,7 +188,7 @@ describe("schema ladder (#319 v14 §3.F)", () => {
       INSERT INTO kv(key, value) VALUES ('startupRepairs', '{"finalReplyAt":true}');
       CREATE TRIGGER fail_repair BEFORE UPDATE ON threads BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;
     `);
-    expect(() => new Store(home)).toThrow(/simulated write failure/);
+    expect(() => openStore(home)).toThrow(/simulated write failure/);
     expect(version(home)).toBe(3);
     // Rolled back whole: the flag is still there and no row was repaired.
     const db = new DatabaseSync(join(home, "cafe.db"));
@@ -202,7 +203,7 @@ describe("schema ladder (#319 v14 §3.F)", () => {
 
   it("writes a position only when it moves", () => {
     const home = tempDir(cleanup, "cafe-ladder-advance-");
-    const store = new Store(home);
+    const store = openStore(home);
     try {
       store.replication.advance("t", "o", 3);
       const changes = () => (store as unknown as { db: DatabaseSync }).db.prepare("SELECT total_changes() AS n").get() as { n: number };

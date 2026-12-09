@@ -6,8 +6,8 @@ import { describe, expect, it } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { FAST, barista, customer, identity, startDaemon, tempDir, untilClosed, useCleanup, waitFor } from "./helpers.ts";
 import { enrollTestChild } from "./tls-helpers.ts";
-import { Store } from "../packages/daemon/src/store.ts";
 import { Replication } from "../packages/daemon/src/replication.ts";
+import { openStore } from "./harness/store.ts";
 
 /**
  * Round 97 (#319 v13 D1–D3): a push lost on a link that stays up. The receiver cannot see a missing
@@ -134,7 +134,7 @@ describe("a pull applies only the serving Host's own origin when asked to (#319 
   it("drops an event of another origin carried in a page", async () => {
     const home = tempDir(cleanup, "cafe-d3-");
     writeFileSync(join(home, "config.yml"), stringify({ host: "r" }));
-    const store = new Store(home);
+    const store = openStore(home);
     cleanup.push(() => store.close());
     const applied: string[] = [];
     const replication = new Replication({ store, fetch: async () => ({ events: [], done: true }), apply: (env) => { applied.push(env.eventId); }, log: () => {} });
@@ -159,7 +159,7 @@ describe("a pull applies only the serving Host's own origin when asked to (#319 
 describe("origin applied positions on an old home (#319 v13 D1 migration)", () => {
   it("adds the column, replaces the trigger and seeds the gap-free positions when the daemon starts", async () => {
     const home = tempDir(cleanup, "cafe-applied-migration-");
-    const store = new Store(home);
+    const store = openStore(home);
     const file = store.threadFile("t", 1);
     const ev = (eventId: string, originHost: string, originSeq: number, event: ThreadEnvelope["event"]): ThreadEnvelope =>
       ({ eventId, threadId: "t", orderId: "o", host: originHost, at: originSeq, originHost, originSeq, event } as ThreadEnvelope);
@@ -189,6 +189,7 @@ describe("origin applied positions on an old home (#319 v13 D1 migration)", () =
     expect(d.daemon.store.replication.appliedOf("t")).toEqual(new Map([["dense", 2], ["holey", 0]]));
     expect(d.daemon.store.replication.lag()).toEqual([{ threadId: "t", originHost: "holey", behind: 3 }]);
     // The new trigger: a pushed next position advances `applied`.
+    d.daemon.store.ensureLogOpen();
     d.daemon.store.appendEvent(file, ev("r3", "dense", 3, { type: "order.replied", agentId: "w", text: "d", final: false }));
     expect(d.daemon.store.replication.appliedOf("t").get("dense")).toBe(3);
   });
@@ -201,7 +202,7 @@ describe("origin applied positions on an old home (#319 v13 D1 migration)", () =
 describe("a hole-filling pull skips rows already held", () => {
   it("fills the hole and reaches the peer's maximum even when a held row is encoded differently", async () => {
     const home = tempDir(cleanup, "cafe-held-rows-");
-    const store = new Store(home);
+    const store = openStore(home);
     cleanup.push(() => store.close());
     const file = store.threadFile("t", 1);
     const ev = (eventId: string, originSeq: number, text: string): ThreadEnvelope => ({

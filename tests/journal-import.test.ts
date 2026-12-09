@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { Store } from "../packages/daemon/src/store.ts";
+import { openStore } from "./harness/store.ts";
 
 /**
  * Round 85: importing a file is how old history becomes readable. Round 95: it is no longer automatic
@@ -30,7 +30,7 @@ describe("journal import", () => {
   const open = () => {
     const dir = mkdtempSync(join(tmpdir(), "cafe-import-"));
     dirs.push(dir);
-    const store = new Store(dir);
+    const store = openStore(dir);
     return { store, dir, file: store.threadFile("t-import", at) };
   };
 
@@ -69,7 +69,7 @@ describe("journal import", () => {
     store.importJournal(file);
     expect(store.readEvents(file)).toHaveLength(2);
     store.close();
-    const again = new Store(dir);
+    const again = openStore(dir);
     try {
       expect(again.importJournal(file).imported).toBe(0);
       expect(again.readEvents(file)).toHaveLength(2);

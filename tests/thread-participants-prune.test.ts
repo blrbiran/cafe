@@ -1,13 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { startDaemon, tempDir, useCleanup } from "./helpers.ts";
-import { Store } from "../packages/daemon/src/store.ts";
+import { openStore } from "./harness/store.ts";
 
 const cleanup = useCleanup();
 
 describe("participants die with their Thread (#319 v13 review #16)", () => {
   it("deletes them with the Thread, and prunes the rows an older version left when the daemon starts", async () => {
     const home = tempDir(cleanup, "cafe-participants-");
-    const store = new Store(home);
+    const store = openStore(home);
     const db = (store as unknown as { db: { exec(sql: string): void; prepare(sql: string): { all(): unknown[] } } }).db;
     // What an older version left: participant rows of a Thread that was deleted, and the marker unset.
     db.exec("INSERT INTO thread_participants(thread_id, agent_id) VALUES ('gone', 'a1'), ('gone', 'a2')");

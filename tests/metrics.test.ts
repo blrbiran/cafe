@@ -2,9 +2,9 @@ import { describe, expect, it } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Store } from "../packages/daemon/src/store.ts";
 import { barista, customer, identity, startDaemon, untilClosed, useCleanup } from "./helpers.ts";
 import { restartableRoot } from "./harness/pair.ts";
+import { openStore } from "./harness/store.ts";
 
 const cleanup = useCleanup();
 
@@ -60,7 +60,7 @@ describe("health metrics", () => {
   // counters, asserted here directly so the HTTP shape is not the only proof.
   it("reports event-authority counters from a fresh Store", () => {
     const home = mkdtempSync(join(tmpdir(), "cafe-metrics-noindex-"));
-    const store = new Store(home);
+    const store = openStore(home);
     try {
       expect(store.eventsMetrics()).toMatchObject({ threads: 0, events: 0, exportLagSeq: 0, importSkipped: 0 });
     } finally {

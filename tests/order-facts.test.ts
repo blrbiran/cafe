@@ -3,10 +3,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
-import { Store } from "../packages/daemon/src/store.ts";
 import type { OrderFacts } from "../packages/daemon/src/order-facts.ts";
 import { SqlOrderFacts } from "../packages/daemon/src/order-facts.ts";
 import { FIXTURE_AT, FIXTURE_HOST, envelope, order as baseOrder, type EventInput } from "./fixtures/envelopes.ts";
+import { openStore } from "./harness/store.ts";
 
 /**
  * Round 83 S1: one behaviour fixture for every named fact query. Each case is raw journal bytes plus
@@ -52,7 +52,7 @@ const childClosed = (parentOrderId: string, childThreadId: string, parentThreadI
  * every named query — but it points at the SQL implementation rather than comparing two arms.
  */
 const make = (home: string): { facts: OrderFacts; close(): void } => {
-  const store = new Store(home);
+  const store = openStore(home);
   return { facts: new SqlOrderFacts(store), close: () => store.close() };
 };
 
@@ -64,7 +64,7 @@ describe("OrderFacts behaviour (sql)", () => {
     const file = join(dir, `${threadId}.jsonl`);
     // Populate through appendEvent: one Store owns the SQLite authority and the export it writes.
     const { facts, close } = make(join(dir, "store"));
-    const writer = new Store(join(dir, "store"));
+    const writer = openStore(join(dir, "store"));
     for (const e of events) writer.appendEvent(file, e);
     writer.close();
     return { file, facts, close };
@@ -275,7 +275,7 @@ describe("OrderFacts behaviour (sql)", () => {
       dirs.push(dir);
       const journal = join(dir, `${threadId}.jsonl`);
       writeFileSync(journal, "{not json\n" + JSON.stringify(created("o1")) + "\n" + JSON.stringify(replied("o1", "tail")));
-      const store = new Store(join(dir, "store"));
+      const store = openStore(join(dir, "store"));
       store.importJournal(journal);
       const facts = new SqlOrderFacts(store);
       const close = () => store.close();

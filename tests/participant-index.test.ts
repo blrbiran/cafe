@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadMeta } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
 import { startDaemon } from "./helpers.ts";
+import { openStore } from "./harness/store.ts";
 
 // #255: "this agent's conversations" is answered from an index written with the Thread, so it
 // covers history past the loaded window and counts a decline-only participant.
@@ -23,7 +24,7 @@ describe("participant index (#255)", () => {
   it("finds a Thread by asker, target, replier and decline-only participant", () => {
     const home = mkdtempSync(join(tmpdir(), "cafe-participant-"));
     try {
-      const store = new Store(home);
+      const store = openStore(home);
       seed(store, "asked", { from: { id: "alice", address: "a@solo", host: "solo" } });
       seed(store, "declined", { targets: ["carol"], declines: [{ agentId: "carol", address: "c@solo", reason: "no", at: 2 }] });
       seed(store, "replied", { targets: ["dave"], replies: [{ agentId: "dave", address: "d@solo", text: "ok", at: 2 }] });
@@ -59,7 +60,7 @@ describe("participant backfill (#255)", () => {
   it("re-writes nothing on a second run and indexes only real participants", () => {
     const home = mkdtempSync(join(tmpdir(), "cafe-participant-backfill-"));
     try {
-      const store = new Store(home);
+      const store = openStore(home);
       // A journal with two turns: the first was answered by alice, the second only routed to bob.
       const file = store.threadFile("multi", 1000);
       const ev = (event: unknown, orderId = "o1", at = 1) => ({ eventId: `e${Math.random()}`, threadId: "multi", orderId, host: "solo", at, event } as never);

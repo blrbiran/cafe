@@ -3,8 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
-import { Store } from "../packages/daemon/src/store.ts";
 import { envelope as baseEnvelope, type EventInput } from "./fixtures/envelopes.ts";
+import { openStore } from "./harness/store.ts";
 
 function home(): string {
   return mkdtempSync(join(tmpdir(), "cafe-auth-store-"));
@@ -16,7 +16,7 @@ const envelope = (eventId: string, orderId: string, event: EventInput): ThreadEn
 
 describe("Store auth journal indexes", () => {
   it("indexes one replacement event under both the old and new Order IDs", () => {
-    const store = new Store(home());
+    const store = openStore(home());
     const file = store.threadFile("thread-1", 1);
     store.appendEvent(file, envelope("created-old", "order-old", {
       type: "order.created",
@@ -35,7 +35,7 @@ describe("Store auth journal indexes", () => {
 
   it("durably stages an event until its authoritative Order/assignment arrives", () => {
     const path = home();
-    const store = new Store(path);
+    const store = openStore(path);
     const pending = envelope("late-reply", "order-1", {
       type: "order.replied",
       agentId: "agent-1",
@@ -49,7 +49,7 @@ describe("Store auth journal indexes", () => {
     // Round 84: the test-only `commitPendingEvents` writer is gone; the real inbound path replays a
     // staged event only after its missing evidence arrives. Pin that the row survives a reopen and
     // that removing it is idempotent — the append-on-replay itself is covered by intake recovery.
-    const recovered = new Store(path);
+    const recovered = openStore(path);
     expect(recovered.pending.list("thread-1").map((row) => row.eventId)).toEqual(["late-reply"]);
     recovered.pending.remove("late-reply");
     recovered.pending.remove("late-reply");

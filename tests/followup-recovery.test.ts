@@ -6,10 +6,10 @@ import { stringify } from "yaml";
 import { CafeClient, keepAlive } from "@cafe/protocol/client";
 import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
 import type { Order, ThreadMeta } from "@cafe/protocol";
-import { Store } from "../packages/daemon/src/store.ts";
 import { runDaemon } from "@cafe/daemon";
 import { barista, customer, FAST, identity, startDaemon, untilClosed, waitFor, useCleanup, tempDir } from "./helpers.ts";
 import { restartableRoot } from "./harness/pair.ts";
+import { openStore } from "./harness/store.ts";
 
 const cleanup = useCleanup();
 
@@ -32,6 +32,7 @@ describe("follow-ups", () => {
     await untilClosed(c, first.threadId, first.orderId);
     // Legacy logs may have hundreds of events between a question and its final answer.
     const metaBefore = root.daemon.thread(first.threadId)!.meta;
+    root.daemon.store.ensureLogOpen();
     for (let i = 0; i < 220; i++) root.daemon.store.appendEvent(metaBefore.file, {
       eventId: `legacy-heartbeat-${i}`, threadId: first.threadId, orderId: first.orderId,
       host: "root", at: Date.now(), event: { type: "order.heartbeat", agentId: billing.rec.agentId },
@@ -194,7 +195,7 @@ describe("restart & reconnect", () => {
 
   it.each([false, true])("recovers a committed fallback before delivery and replays ready replies (ready reply: %s)", async (readyReply) => {
     const home = tempDir(cleanup, "cafe-fallback-recovery-");
-    const store = new Store(home);
+    const store = openStore(home);
     const order: Order = {
       orderId: "fallback-order", threadId: "fallback-thread", kind: "order",
       from: { id: "cli:seed", address: "cli@fallback", host: "fallback" },
@@ -231,7 +232,7 @@ describe("restart & reconnect", () => {
 
   it("recovers a committed replacement when the SQLite index still names the old Order", async () => {
     const home = tempDir(cleanup, "cafe-replace-recovery-");
-    const store = new Store(home);
+    const store = openStore(home);
     const old: Order = {
       orderId: "previous-order", threadId: "replace-thread", kind: "order",
       from: { id: "cli:seed", address: "cli@replacing", host: "replacing" },
@@ -339,7 +340,7 @@ describe("restart & reconnect", () => {
 
     // Model process death before the SQLite update: normal teardown flushes dirty in-memory rows.
     // Keep the real bytes appended by cancel(), but replace the test DB row with its pre-cancel snapshot.
-    const crashed = new Store(home);
+    const crashed = openStore(home);
     try {
       crashed.putThread(open);
       if (wrongHostClose) {
@@ -400,6 +401,7 @@ describe("restart & reconnect", () => {
     cleanup.push(() => b.close());
 
     const store = d.daemon.store;
+    store.ensureLogOpen();
     const from = { id: "cli:seed", address: "cli@solo", host: "solo" };
     const baseAt = Date.now() - 2000;
     for (let i = 0; i < 1005; i++) {
@@ -441,6 +443,7 @@ describe("restart & reconnect", () => {
     const d = await runDaemon({ home, timing: FAST, log: () => {}, noSupervisor: true, webDist: join(home, "none") });
     cleanup.push(() => d.stop());
     const store = d.daemon.store;
+    store.ensureLogOpen();
     const threadId = "mirror-thread";
     const orderId = "mirror-order";
     const createdAt = Date.now() - 5000;

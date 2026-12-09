@@ -2,11 +2,11 @@ import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { Store } from "../packages/daemon/src/store.ts";
 import { migrateStateFiles } from "../packages/daemon/src/state-files.ts";
 import { Supervisor } from "../packages/daemon/src/supervisor.ts";
 import { startDaemon } from "./helpers.ts";
 import { readPathGrants as readTeamPaths } from "../packages/daemon/src/team-paths.ts";
+import { openStore } from "./harness/store.ts";
 
 // Round 96 (#319 v12 §3.5/§3.8): the daemon's eight state files move into cafe.db once. A good file
 // becomes rows and is kept as `<name>.migrated`; a bad one keeps the behaviour that file had.
@@ -30,7 +30,7 @@ describe("state file migration", () => {
     write(h, "team-relocations.json", { relocatedRoots: { "/from": "/to" } });
     write(h, "teams.json", [{ host: "h", team: "t", channel: "c", members: [] }]);
     write(h, "team-path-grants.json", [{ grantId: "g", rosterRoot: "/r", member: "m", target: "/x" }]);
-    const store = new Store(h);
+    const store = openStore(h);
     const logs: string[] = [];
     migrateStateFiles(store, (m) => logs.push(m));
     expect(store.state.list("barista_specs")).toHaveLength(2);
@@ -55,7 +55,7 @@ describe("state file migration", () => {
   it("starts empty from an unreadable specs, runtime or roster file and keeps it aside", () => {
     const h = home();
     for (const name of ["baristas.json", "baristas.runtime.json", "teams.json"]) write(h, name, "{ not json");
-    const store = new Store(h);
+    const store = openStore(h);
     migrateStateFiles(store);
     expect(store.state.list("barista_specs")).toEqual([]);
     expect(store.getKv("rosterBookLoaded")).toBeUndefined();
@@ -66,7 +66,7 @@ describe("state file migration", () => {
   it("keeps an unreadable safety file in place and fails where reading it failed, until it is fixed", () => {
     const h = home();
     write(h, "team-write-scopes.json", [{ rosterDir: 1 }]);
-    const store = new Store(h);
+    const store = openStore(h);
     migrateStateFiles(store);
     expect(existsSync(join(h, "team-write-scopes.json"))).toBe(true);
     // The Supervisor refuses to start, with the file's own message, as it did.
@@ -82,7 +82,7 @@ describe("state file migration", () => {
     const h = home();
     write(h, "team-sync.json", "[1, 2");
     write(h, "team-path-grants.json", { not: "a list" });
-    const store = new Store(h);
+    const store = openStore(h);
     migrateStateFiles(store);
     const sup = new Supervisor({ home: h, store, daemonAddr: "127.0.0.1:1" });
     expect(sup.syncedRosters()).toEqual([]);

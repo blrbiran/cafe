@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, it } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
-import { Store } from "../packages/daemon/src/store.ts";
+import { openStore } from "./harness/store.ts";
 
 // Round 96 (#319 v12 A4): small key-addressed tables are WITHOUT ROWID (one B-tree per write instead
 // of the rowid table plus the key's automatic index). A home created before that is rebuilt once.
@@ -34,7 +34,7 @@ const schemaOf = (home: string) => {
 it("creates the key-addressed tables WITHOUT ROWID", () => {
   const home = mkdtempSync(join(tmpdir(), "cafe-wr-"));
   homes.push(home);
-  new Store(home).close();
+  openStore(home).close();
   const schema = schemaOf(home);
   expect(Object.keys(schema).sort()).toEqual([...TABLES].sort());
   for (const sql of Object.values(schema)) expect(sql).toMatch(/WITHOUT ROWID$/);
@@ -43,7 +43,7 @@ it("creates the key-addressed tables WITHOUT ROWID", () => {
 it("rebuilds an older home's tables once, keeping rows, indexes and the totals triggers", () => {
   const home = mkdtempSync(join(tmpdir(), "cafe-wr-"));
   homes.push(home);
-  const first = new Store(home);
+  const first = openStore(home);
   const file = first.threadFile("t1", 1_000);
   first.appendEvent(file, created("t1", 1));
   first.setKv("keep", { a: 1 });
@@ -62,7 +62,7 @@ it("rebuilds an older home's tables once, keeping rows, indexes and the totals t
   expect(Object.values(schemaOf(home)).some((sql) => /WITHOUT ROWID$/.test(sql))).toBe(false);
 
   const logs: string[] = [];
-  const store = new Store(home);
+  const store = openStore(home);
   store.logMessage = (m) => logs.push(m);
   // A plain open (a Connector CLI) never rebuilds; the daemon does, under its writer lease.
   expect(Object.values(schemaOf(home)).some((sql) => /WITHOUT ROWID$/.test(sql))).toBe(false);
@@ -82,7 +82,7 @@ it("rebuilds an older home's tables once, keeping rows, indexes and the totals t
     store.close();
   }
   // A second open has nothing left to rebuild.
-  const again = new Store(home);
+  const again = openStore(home);
   const second: string[] = [];
   again.logMessage = (m) => second.push(m);
   again.rebuildWithoutRowid();
