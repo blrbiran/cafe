@@ -265,7 +265,7 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 ### Round 103 — #319 v17：删除原因（手动删除是终局）→ 已接受答案只带引用（协议 6）→ 删 `events_totals`（写页 −6.04%）→ 升级前备份与 schema 感知回滚 → 路由一次 TeamView / `isOpenStatus` → 测试夹具收敛（已合并到 main 并推送）
 
-- **状态快照（接手先核对，不要照抄 HEAD）：** 本轮在分支 `r103` 上分多个提交完成，评审后合并到 main 并推送（用户本轮一次性授权推送）。代码到 **协议 6、schema 8**；本机 daemon 若还在旧代码上，需要 `cafe daemon stop` 后重启，所有 Host、CLI/Connector、TUI 会话（pi/omp/Claude Code）与 Web 标签页都要一起升级或重启。`git log --oneline -1` 会显示 handoff 自身的提交，不要用文档里的 sha 判断代码状态；用 `cafe daemon status` 看 `schema: v8`，用 `git log --oneline --grep "v17"` 找本轮提交。
+- **状态快照（接手先核对，不要照抄 HEAD）：** 本轮在分支 `r103` 上分多个提交完成，评审后合并到 main 并推送（用户本轮一次性授权推送）。代码到 **协议 6、schema 8**；本机 daemon 已用新代码重启到 v8（见下面「本机现场」），**其他 Host、CLI/Connector、TUI 会话（pi/omp/Claude Code）与 Web 标签页都要一起升级或重启**。`git log --oneline -1` 会显示 handoff 自身的提交，不要用文档里的 sha 判断代码状态；用 `cafe daemon status` 看 `schema: v8`，用 `git log --oneline --grep "v17"` 找本轮提交。
 - **用户拍板（本轮）：** ① 产品形态 **C（半自动）**：版本协商、显式迁移状态、可观测性、资源上限、切换前回退按产品化设计；跨代升级允许一次停写 + 人工确认；零接触自动升级不是卖点；② 本轮尽量多做，遇到必须等人的事记录后继续；③ 级联全部完成后再 local merge 到 main，允许本轮推送 origin main。
 - **阅读顺序：** [v17 总纲](../superpowers/specs/2026-12-10-cafe-architecture-master-plan-v17-design.md)（§3 设计、§9.1 评审处置、§10 as built）→ [v16 合订本](../superpowers/specs/2026-12-09-cafe-log-shipping-v16-design.md)（协议 5 的背景）→ 本节。
 - **结果（全部在 main）：**
