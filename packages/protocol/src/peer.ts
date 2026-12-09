@@ -17,6 +17,19 @@ export class RpcError extends Error {
 
 type Handler = (params: any, peer: Peer) => unknown | Promise<unknown>;
 
+/**
+ * #319 v16 §4.4 (rev.2 MINOR 1): how a synchronous handler answers. Call it (once) with the result, or
+ * `raw` with the result already encoded as JSON (a page of stored event rows is not decoded and
+ * encoded again). Later calls do nothing.
+ */
+export interface SyncReply {
+  (result: unknown): void;
+  raw(json: string): void;
+  error(code: string, message: string): void;
+}
+type SyncHandler = (params: any, peer: Peer, reply: SyncReply) => void;
+type SyncCallback = (error: RpcError | undefined, result?: any) => void;
+
 /** Holds outbound frames while `held()`; `defer` queues one send to run, in order, when it opens. */
 export interface OutboundGate {
   held(): boolean;
@@ -31,6 +44,7 @@ export class Peer {
   private nextId = 1;
   private pending = new Map<number | string, { resolve: (v: any) => void; reject: (e: Error) => void; timer?: ReturnType<typeof setTimeout> }>();
   private handlers = new Map<string, Handler>();
+  private syncHandlers = new Map<string, SyncHandler>();
   private fallback?: (method: string, params: any, peer: Peer) => unknown | Promise<unknown>;
   /** Free-form slot for connection state (kind, agentId, host...). */
   meta: Record<string, any> = {};
@@ -54,6 +68,17 @@ export class Peer {
     return this;
   }
 
+  /**
+   * #319 v16 §4.4 (rev.2 MINOR 1): a request handler that answers without an `await` between the
+   * request and its response, so the state it switches (a log sender going live) and the response
+   * happen in one synchronous step — no group-commit microtask can slip a frame in between. The
+   * handler may also keep `reply` and answer later (it then owns that ordering).
+   */
+  handleSync(method: string, handler: SyncHandler): this {
+    this.syncHandlers.set(method, handler);
+    return this;
+  }
+
   onAny(handler: (method: string, params: any, peer: Peer) => unknown | Promise<unknown>): this {
     this.fallback = handler;
     return this;
@@ -70,6 +95,28 @@ export class Peer {
       this.pending.set(id, { resolve, reject, timer });
       this.write({ id, method, params });
     });
+  }
+
+  /**
+   * #319 v16 §4.4: a request whose response is handed to `callback` inside `receive()`, in the order
+   * frames arrive — not in a promise continuation, which would run after later frames of the same
+   * socket message batch. Errors (an error response, `timeout`, `closed`) reach the same callback.
+   */
+  requestSync(method: string, params: unknown, callback: SyncCallback, timeoutMs = 30_000): void {
+    if (this.isClosed) return callback(new RpcError("closed", "connection closed"));
+    const id = this.nextId++;
+    let done = false;
+    const once: SyncCallback = (error, result) => {
+      if (done) return;
+      done = true;
+      callback(error, result);
+    };
+    const timer = timeoutMs > 0 ? setTimeout(() => {
+      this.pending.delete(id);
+      once(new RpcError("timeout", `${method} timed out after ${timeoutMs}ms`));
+    }, timeoutMs) : undefined;
+    this.pending.set(id, { resolve: (result) => once(undefined, result), reject: (error) => once(error as RpcError), timer });
+    this.write({ id, method, params });
   }
 
   /**
@@ -125,6 +172,10 @@ export class Peer {
       else p.resolve(frame.result);
       return;
     }
+    if (isRequest(frame)) {
+      const sync = this.syncHandlers.get(frame.method);
+      if (sync) return this.receiveSync(sync, frame.id, frame.params);
+    }
     const handler = this.handlers.get(frame.method);
     const run = handler ? () => handler(frame.params, this) : this.fallback ? () => this.fallback!(frame.method, frame.params, this) : undefined;
     if (isRequest(frame)) {
@@ -143,6 +194,50 @@ export class Peer {
         // notifications have no reply channel
       }
     }
+  }
+
+  private receiveSync(handler: SyncHandler, id: number | string, params: unknown): void {
+    let answered = false;
+    const reply = ((result: unknown) => {
+      if (answered) return;
+      answered = true;
+      this.respond({ id, result: result ?? null });
+    }) as SyncReply;
+    reply.raw = (json: string) => {
+      if (answered) return;
+      answered = true;
+      if (!this.isClosed) this.send(`{"id":${JSON.stringify(id)},"result":${json}}`);
+    };
+    reply.error = (code: string, message: string) => {
+      if (answered) return;
+      answered = true;
+      this.respond({ id, error: { code, message } });
+    };
+    try {
+      handler(params, this, reply);
+    } catch (err) {
+      const e = err as Error & { code?: string };
+      reply.error(e.code ?? "error", e.message);
+    }
+  }
+
+  /**
+   * #319 v16 §3.2 (rev.3 MINOR 7): queue `data` behind every frame the open group's gate holds, from the
+   * commit hook — which runs after `grouped` is cleared, so `held()` already says no and `send` would
+   * jump the queue. A batch still pending goes first: its items were produced before this frame. Both
+   * are deferred whatever `held()` says; the daemon releases the queue right after.
+   */
+  enqueueAfterCommit(data: string): void {
+    if (this.isClosed) return;
+    const gate = this.gate;
+    if (!gate) return this.send(data);
+    const batch = this.batch;
+    if (batch) {
+      this.batch = undefined;
+      const encoded = `{"method":${JSON.stringify(batch.method)},"params":{"events":[${batch.items.join(",")}]}}`;
+      gate.defer(() => this.sendNow(encoded));
+    }
+    gate.defer(() => this.sendNow(data));
   }
 
   closed(): void {

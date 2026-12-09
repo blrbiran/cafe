@@ -1,5 +1,5 @@
 // Dependency-free constants, so the web UI can import them without pulling in zod.
-export const PROTOCOL_VERSION = 4;
+export const PROTOCOL_VERSION = 5;
 export const DEFAULT_PORT = 4777;
 
 /**
@@ -12,7 +12,7 @@ export type Feature = (typeof FEATURES)[number];
 export const CURRENT_FEATURES: readonly Feature[] = FEATURES.filter((feature) => feature !== "caller-auth-v1");
 
 /**
- * Protocol 2 (#319 v10 B1), protocol 3 (Round 97), protocol 4 (Round 98): the one CLI/MCP↔daemon version check. A daemon older than protocol 2
+ * Protocol 2 (#319 v10 B1), protocol 3 (Round 97), protocol 4 (Round 98), protocol 5 (#319 v16, log shipping): the one CLI/MCP↔daemon version check. A daemon older than protocol 2
  * does not report `protocolVersion` in `/api/health`, which reads as protocol 1. `undefined` means
  * both sides speak the same protocol.
  */
@@ -20,7 +20,7 @@ export function protocolMismatch(h: { host?: string; version?: string; protocolV
   const theirs = typeof h.protocolVersion === "number" ? h.protocolVersion : 1;
   if (theirs === PROTOCOL_VERSION) return undefined;
   return `protocol_mismatch: ${h.host ?? "this daemon"} (cafe ${h.version ?? "unknown"}) speaks protocol ${theirs}, but this cafe speaks protocol ${PROTOCOL_VERSION}. ` +
-    "Install the same cafe release on both sides: run npm i -g @blrbiran/cafe@latest on every Host, then cafe daemon restart (see \"Upgrading to protocol 4\" in the README).";
+    `Install the same cafe release on both sides: run npm i -g @blrbiran/cafe@latest on every Host, then cafe daemon restart (see \"Upgrading to protocol ${PROTOCOL_VERSION}\" in the README).`;
 }
 
 /** Features in `need` that `have` lacks (undefined/absent = none). */

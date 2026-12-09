@@ -982,6 +982,59 @@ export const ThreadEnvelope = z.object({
 });
 export type ThreadEnvelope = z.infer<typeof ThreadEnvelope>;
 
+/**
+ * #319 v16 §4 (protocol 5): log shipping between a child Host and its Root. Each direction of a link
+ * is the sender's `events` table in rowid order; the receiver holds the position (`after`/`upTo` are
+ * sender rowids) and pages from it (`log/page`), then follows commit frames (`log/append`).
+ */
+/** §4.1: which relevance rule the sender applies on a link, seen from the direction of the log. */
+export const LogMode = z.enum(["fromRoot", "fromChildTls", "fromChildPlain"]);
+export type LogMode = z.infer<typeof LogMode>;
+/** §3.1: one opening of the sender's log; compatible iff the sender's `log_epochs[n].run` is `run`. */
+export const LogEpoch = z.object({ n: z.number().int().nonnegative(), run: z.string().min(1) });
+export type LogEpoch = z.infer<typeof LogEpoch>;
+/** §4.3: one event row of the sender's log; origin and position from its columns, not its JSON. */
+export const LogEntry = z.object({
+  pos: z.number().int().positive(),
+  originHost: z.string(),
+  originSeq: z.number().int().positive().nullable(),
+  env: z.unknown(),
+});
+export type LogEntry = { pos: number; originHost: string; originSeq: number | null; env: ThreadEnvelope };
+/** §4.4 (rev.8 I-4): `gen` is the receiver's generation of its position record, echoed back. */
+export const LogPageParams = z.object({
+  mode: LogMode,
+  gen: z.number().int().nonnegative(),
+  id: z.string().min(1).optional(),
+  epoch: LogEpoch.optional(),
+  after: z.number().int().nonnegative(),
+  priorCursor: z.string().optional(),
+  includeOwnOrigin: z.literal(true).optional(),
+});
+export type LogPageParams = z.infer<typeof LogPageParams>;
+/**
+ * §4.4: a page. `epoch` is absent while the sender has never opened one (rev.7 I1); `mismatch` says the
+ * request's identity is not a prefix of this log (the receiver starts again from 0). `upTo` is the last
+ * rowid scanned, also with no entries. `{ error: "mode_mismatch" }` (rev.8 M-11) closes the link.
+ */
+export type LogPageResult =
+  | { gen: number; id: string; epoch?: LogEpoch; mismatch?: true; after: number; upTo: number; entries: LogEntry[]; done: boolean }
+  | { gen: number; error: "mode_mismatch" };
+/**
+ * §4.3: the entries of one commit for a live receiver, applied only when `after` is its position and
+ * the identity is the one it holds; no entries with `catchup: true` sends it back to paging, and no
+ * entries otherwise only moves the position (rev.7 I5).
+ */
+export const LogAppend = z.object({
+  id: z.string().min(1),
+  epoch: LogEpoch,
+  after: z.number().int().nonnegative().optional(),
+  upTo: z.number().int().nonnegative().optional(),
+  entries: z.array(LogEntry).optional(),
+  catchup: z.literal(true).optional(),
+});
+export type LogAppend = { id: string; epoch: LogEpoch; after?: number; upTo?: number; entries?: LogEntry[]; catchup?: true };
+
 export const OrderAssignmentDelivery = z.object({
   assignment: OrderAssignmentReference,
   ownerHostId: z.string().min(1),
@@ -1546,6 +1599,10 @@ export const Methods = {
   threadEvent: "thread/event",
   /** Host ↔ Host (protocol 4, #319 v14 §3.C′): the events one commit publishes to a Host, as one frame `{events}`. */
   threadEvents: "thread/events",
+  /** Host ↔ Host (protocol 5, #319 v16 §4.4): the receiver asks the sender for one page of its log. */
+  logPage: "log/page",
+  /** Host ↔ Host (protocol 5, #319 v16 §4.3): one commit's entries of the sender's log, to a live receiver. */
+  logAppend: "log/append",
   /** Child → Root: batch task-state projection for one visible list page. */
   threadTaskStatuses: "thread/task-statuses",
   registrySnapshot: "registry/snapshot",
