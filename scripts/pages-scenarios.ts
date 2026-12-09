@@ -9,6 +9,8 @@
  *   node scripts/pages-scenarios.ts <dir> --only=a,b      some scenarios
  *   node scripts/pages-scenarios.ts <dir> --plans         EXPLAIN QUERY PLAN of every Thread read,
  *                                                         schema 3 against the split (snapshot 0)
+ *   node scripts/pages-scenarios.ts <dir> --indexes       page counts for the index-pruning candidates
+ *                                                         (docs/superpowers/specs/2026-12-09-cafe-index-pruning.md)
  *
  * Scenarios (see docs/superpowers/specs/2026-12-09-cafe-thread-row-split-design.md):
  *   control      schema 3, `threads` rebuilt by the same copy the migrations use (layout control)
@@ -238,6 +240,25 @@ export const SCENARIOS = [
   { name: "split+replies", setup: REPLIES_SQL + splitSql().replace(stateJson("meta"), `json_remove(${stateJson("meta")}, '$.replies')`), rewrite: (op: TraceOp) => rewriteSplit(op, { replies: true }) },
 ];
 
+// ---- index pruning (Round 100) ---------------------------------------------------------------
+
+const dropIdx = (...names: string[]) => names.map((n) => `DROP INDEX ${n};`).join(" ");
+/** `events_final_answer` folded into the Order index as a trailing column (finals found by a walk of the Order's replies). */
+const FOLD_FINAL = `${dropIdx("events_final_answer", "events_order_type_seq")} CREATE INDEX events_order_type_seq ON events(order_id, type, seq, final_answer);`;
+/** Every secondary index of `threads`/`events` dropped alone, then the combinations the spec weighs. Same statements replayed. */
+export const INDEX_SCENARIOS = [
+  ...["threads_channel_activity", "threads_channel_content_activity", "threads_open_created", "threads_created_id", "threads_channel_created_id",
+    "threads_closed_activity", "threads_children", "threads_children_order", "threads_failed_created", "threads_cancelled_created",
+    "events_order_type_seq", "events_thread_origin_seq", "events_previous", "events_final_answer"].map((n) => ({ name: `drop ${n}`, setup: dropIdx(n) })),
+  { name: "fold final_answer into events_order_type_seq", setup: FOLD_FINAL },
+  { name: "C1+FA' (channel_activity, fold final)", setup: `${dropIdx("threads_channel_activity")} ${FOLD_FINAL}` },
+  { name: "C1+FA (channel_activity, final_answer)", setup: dropIdx("threads_channel_activity", "events_final_answer") },
+  { name: "C1+FA+failed", setup: dropIdx("threads_channel_activity", "events_final_answer", "threads_failed_created") },
+  { name: "C1+C3 (channel_activity, closed_activity)", setup: dropIdx("threads_channel_activity", "threads_closed_activity") },
+  { name: "C1+C2 (channel_activity, channel_created_id)", setup: dropIdx("threads_channel_activity", "threads_channel_created_id") },
+  { name: "C1+C3+FA", setup: dropIdx("threads_channel_activity", "threads_closed_activity", "events_final_answer") },
+];
+
 // ---- read plans ------------------------------------------------------------------------------
 
 const J = "thread_heads h JOIN thread_states s ON s.thread_id = h.thread_id";
@@ -340,6 +361,7 @@ if (import.meta.main) {
   if (process.argv.includes("--plans")) console.log(plans(traces[0]!.snapshot));
   else {
     const only = process.argv.find((a) => a.startsWith("--only="))?.slice("--only=".length).split(",");
-    console.log(compare(traces, SCENARIOS.filter((s) => !only || only.some((o) => s.name.startsWith(o)))));
+    const set: Array<{ name: string; setup: string }> = process.argv.includes("--indexes") ? INDEX_SCENARIOS : SCENARIOS;
+    console.log(compare(traces, set.filter((s) => !only || only.some((o) => s.name.startsWith(o)))));
   }
 }
