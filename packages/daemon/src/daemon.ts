@@ -293,10 +293,10 @@ interface OwnerAssignmentChange {
 }
 
 /**
- * `received`: the event came over a Host link or a pull (#319 v16 §3.4): an event already held is
- * consumed by one key read, a stop is a retryable throw, and what follows the commit only logs.
+ * `received`: the event came over a Host link (#319 v16 §3.4): an event already held is consumed by
+ * one key read, a stop is a retryable throw, and what follows the commit only logs.
+ * `log`: how a log entry is applied (protocol 5; absent for a live push).
  */
-/** `log`: how a log entry is applied (protocol 5; absent for the protocol-4 push and pull). */
 type RecordEventOptions = { skipTrack?: boolean; from?: Peer; replaying?: boolean; received?: boolean; log?: ApplyContext };
 /**
  * Round 85: whether the assignment append committed. The SQLite transaction is the commit point, so

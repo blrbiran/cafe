@@ -982,11 +982,10 @@ export const ThreadEnvelope = z.object({
 });
 export type ThreadEnvelope = z.infer<typeof ThreadEnvelope>;
 
-/**
- * #319 v16 §4 (protocol 5): log shipping between a child Host and its Root. Each direction of a link
- * is the sender's `events` table in rowid order; the receiver holds the position (`after`/`upTo` are
- * sender rowids) and pages from it (`log/page`), then follows commit frames (`log/append`).
- */
+// #319 v16 §4 (protocol 5): log shipping between a child Host and its Root. Each direction of a link
+// is the sender's `events` table in rowid order; the receiver holds the position (`after`/`upTo` are
+// sender rowids) and pages from it (`log/page`), then follows commit frames (`log/append`).
+
 /** §4.1: which relevance rule the sender applies on a link, seen from the direction of the log. */
 export const LogMode = z.enum(["fromRoot", "fromChildTls", "fromChildPlain"]);
 export type LogMode = z.infer<typeof LogMode>;
