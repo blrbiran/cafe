@@ -5054,7 +5054,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.orders.armFromState(t);
   }
 
-  /** Today's clarification branch of the ack timeout: retry delivery, never fail the target. */
   /** A clarification answer whose ack lease ran out: hand it off again now, or when its route appears. */
   private retryClarificationAck(t: Tracking, agentId: string): void {
     this.park(t, agentId);
