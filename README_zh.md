@@ -359,7 +359,12 @@ open http://127.0.0.1:4777/
 ```bash
 npm install
 npm run typecheck
-npm test                     # vitest：多 daemon 端到端测试（假 barista、假 LLM）
+npm run test:changed         # 第 1 层，每次改动后：只跑和 main 合并基点以来的 diff 相关的测试（按 import 图，含未跟踪文件）
+npm test                     # 第 2 层，合并前跑一次：完整 vitest 套件（多 daemon 端到端测试，假 barista、假 LLM）；
+                             #   worker 数随负载调整；与其他重型测试任务排队；失败文件单独重跑最多 2 次，
+                             #   重跑通过的记为不稳定并追加到 tests/.flaky.jsonl
+npm run test:stress          # 第 3 层，diff 涉及复制/存储时：多 Host 测试集在分支和合并基点上交替跑，只报基点没有的失败
+npm run gate:release         # 第 4 层，发布前：完整套件、stress、页面门槛、routing:eval、authority drill、test:release
 npm run build:web            # 构建 web UI → packages/web/dist
 npm run perf:tls             # 同一个临时 daemon 上 TLS 与明文的开销对比（只出报告，不当门槛）
 

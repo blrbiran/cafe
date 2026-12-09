@@ -404,12 +404,24 @@ The source is TypeScript run directly by Node's type stripping — no build step
 ```bash
 npm install
 npm run typecheck
-npm test                     # vitest: multi-daemon end-to-end tests (fake baristas, fake LLM)
-                             #   two groups: "in-process" (half the cores), then "process"
-                             #   (spawns the CLI/pi/TLS tools; 4 workers). `npx vitest run` is the
-                             #   same isolated run (scratch CAFE_HOME, no CAFE_TOKEN). A failed test
-                             #   prints its duration against its budget. CAFE_TEST_TIME_SCALE=2
-                             #   enlarges every test timer on a busy machine.
+npm run test:changed         # Tier 1, after each change: only the tests related to the diff from
+                             #   the merge base with main (import graph; untracked files count)
+npm test -- tests/x.test.ts  # an explicit file list: also a light run
+npm test                     # Tier 2, once before merging: the full vitest suite (multi-daemon
+                             #   end-to-end tests, fake baristas, fake LLM). Two groups: "in-process"
+                             #   (up to half the cores), then "process" (spawns the CLI/pi/TLS tools;
+                             #   up to 4 workers); each gets half the idle cores at the current load
+                             #   (at least 2), printed at the start. A full run waits for any other
+                             #   heavy test job (lock file in the temp dir), then reruns each failing
+                             #   file alone up to 2 times: one that passes is reported as intermittent
+                             #   and appended to tests/.flaky.jsonl; one that keeps failing fails the run.
+                             #   `npx vitest run` is the same isolated run (scratch CAFE_HOME, no
+                             #   CAFE_TOKEN). CAFE_TEST_TIME_SCALE=2 enlarges every test timer.
+npm run test:stress          # Tier 3, when the diff touches replication/storage: the multi-Host test
+                             #   set on the branch and on the merge base, interleaved (--rounds 3);
+                             #   fails only on failures the base does not have (--force to run anyway)
+npm run gate:release         # Tier 4, before a release: full suite, stress, page gate, routing:eval,
+                             #   authority drill, test:release. Docs-only changes need no test run.
 CAFE_TEST_REAL_RUNTIMES=1 npm test -- tests/runtime-probe.test.ts   # also probe the installed pi/omp (test:release does)
 npm run build:web            # build the web UI → packages/web/dist
 npm run perf:tls             # TLS cost vs plaintext on one scratch daemon (report, not a gate)
