@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
 import type { RecordOutcome } from "../packages/daemon/src/record-outcome.ts";
 import type { Store } from "../packages/daemon/src/store.ts";
-import { customer, identity, startDaemon, tempDir, untilClosed, useCleanup } from "./helpers.ts";
+import { customer, identity, startDaemon, tempDir, useCleanup } from "./helpers.ts";
 import { openStore } from "./harness/store.ts";
 
 /**

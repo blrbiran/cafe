@@ -1,6 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { barista, customer, identity, startDaemon, untilClosed, useCleanup, waitFor, FAST } from "./helpers.ts";
 import { startEnrolledChild } from "./tls-helpers.ts";
 
