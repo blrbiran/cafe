@@ -6160,11 +6160,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       meta = newThreadMeta(env, this.store.threadFile(env.threadId, ev.order.createdAt), summarize);
     }
     this.metas.set(env.threadId, meta);
-    meta.lastActivityAt = env.at;
+    // Round 100 (#319): activity only moves forward. A late, older event (a gap fill, a replay) must not
+    // make a recently active Thread look stale to the list order or to retention.
+    meta.lastActivityAt = Math.max(meta.lastActivityAt ?? 0, env.at);
     // #261: a heartbeat (and anything else that only renews a lease) keeps `lastActivityAt` moving so
     // list ordering and card time stay truthful, but it must not count as a content change. The
     // observer digest pages on `contentActivityAt`, so an unchanged working Thread appears once.
-    if (isContentActivity(ev)) meta.contentActivityAt = env.at;
+    if (isContentActivity(ev)) meta.contentActivityAt = Math.max(meta.contentActivityAt ?? 0, env.at);
     this.evictCaches();
     if (ev.type === "order.created" || ev.type === "order.replaced") this.knownOrders.set(ev.order.orderId, ev.order);
     applyThreadState(meta, env, (id) => this.registry.get(id)?.address, summarize);
