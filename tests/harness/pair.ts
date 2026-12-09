@@ -18,8 +18,7 @@ import { startDaemon } from "../helpers.ts";
  * two `startDaemon` calls: `startDaemon` deletes a home it created when it stops, so a second start
  * on that home finds nothing (Round 99's roster-publish-ack failure). The suites that restarted a
  * Root by hand, and the plain one-child pairs, now use these helpers (#319); setups the helpers
- * cannot express (TLS, several children, a supervisor, a restart that wants a fresh port — see
- * `restartableRoot`) still start their daemons directly.
+ * cannot express (TLS, several children, a supervisor) still start their daemons directly.
  *
  * Every helper pushes its own cleanup onto the returned `close`, so a caller never has to remember
  * the order the daemons started in.
@@ -43,15 +42,24 @@ export function tmpHome(prefix = "cafe-test-"): { home: string; remove: () => vo
  * against a socket the Root already closed.
  */
 export async function rootChild(
-  opts: { rootHost?: string; childHost?: string; childConfig?: Record<string, unknown>; rootConfig?: Record<string, unknown> } = {},
+  opts: {
+    rootHost?: string;
+    childHost?: string;
+    childConfig?: Record<string, unknown>;
+    rootConfig?: Record<string, unknown>;
+    /** Both daemons' timers; `startDaemon`'s FAST when omitted. */
+    timing?: RunOptions["timing"];
+  } = {},
 ): Promise<Harness & {
   root: Awaited<ReturnType<typeof startDaemon>>;
   child: Awaited<ReturnType<typeof startDaemon>>;
 }> {
-  const root = await startDaemon(opts.rootHost ?? "root", { mode: "root", ...(opts.rootConfig ? { config: opts.rootConfig } : {}) });
+  const timing = opts.timing ? { timing: opts.timing } : {};
+  const root = await startDaemon(opts.rootHost ?? "root", { mode: "root", ...timing, ...(opts.rootConfig ? { config: opts.rootConfig } : {}) });
   let child: Awaited<ReturnType<typeof startDaemon>> | undefined;
   try {
     child = await startDaemon(opts.childHost ?? "child", {
+      ...timing,
       config: { root: root.addr, ...(opts.childConfig ?? {}) },
     });
   } catch (err) {
@@ -73,10 +81,8 @@ export async function rootChild(
  * A Root that can be stopped and started on the same home and port — the shape the outage suites
  * need. `restart()` returns the new handle; `close()` stops whatever is currently running once.
  *
- * The same address has one cost: a `fetch` to the Root before the restart leaves a keep-alive
- * socket in Node's connection pool, and the first HTTP request or WebSocket handshake after the
- * restart can reuse it and fail with ECONNRESET. A test that talks HTTP to the Root on both sides
- * of the restart and does not need the address to survive should restart on a fresh port instead.
+ * Stopping the Root also drops Node's pooled HTTP connections (`dropPooledConnections`), so a
+ * `fetch` or WebSocket handshake after the restart opens a new socket to the same address.
  */
 export async function restartableRoot(
   opts: { host?: string; home?: string; port?: number; timing?: RunOptions["timing"] } = {},
@@ -96,14 +102,34 @@ export async function restartableRoot(
     home,
     addr: first.addr,
     current: () => running!,
-    stop: async () => { await running?.stop(); running = undefined; },
-    restart: async () => { await running?.stop(); running = undefined; await start(); },
+    stop: async () => { await running?.stop(); running = undefined; dropPooledConnections(); },
+    restart: async () => { await running?.stop(); running = undefined; dropPooledConnections(); await start(); },
     close: async () => {
       await running?.stop();
       running = undefined;
       scratch?.remove();
     },
   };
+}
+
+/**
+ * Replace Node's global HTTP dispatcher with a fresh one and close the old one.
+ *
+ * `fetch` and the global `WebSocket` share undici's global Agent, which keeps idle keep-alive sockets
+ * per origin. The stopped Root closed its end of those sockets, but the client only notices when the
+ * event loop next polls for I/O, and a restart can run without one (the store opens synchronously).
+ * The next request to the same address then goes out on the old socket and fails with ECONNRESET.
+ * The bundled Agent cannot close one origin's sockets, so the whole pool is swapped. The old Agent
+ * closes gracefully: idle sockets now, requests in flight once they finish.
+ */
+function dropPooledConnections(): void {
+  const slot = Symbol.for("undici.globalDispatcher.1"); // where Node's fetch and WebSocket find it
+  type Dispatcher = { constructor: new () => Dispatcher; close(): Promise<void> };
+  const g = globalThis as unknown as Record<symbol, Dispatcher | undefined>;
+  const old = g[slot];
+  if (!old) return;
+  g[slot] = new old.constructor();
+  void old.close().catch(() => {});
 }
 
 /** A port the OS says is free right now, for a daemon that must come back on the same address. */

@@ -4,7 +4,8 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import type { Order, ThreadMeta } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
-import { startDaemon, useCleanup, tempDir } from "./helpers.ts";
+import { useCleanup, tempDir } from "./helpers.ts";
+import { restartableRoot } from "./harness/pair.ts";
 
 const cleanup = useCleanup();
 
@@ -54,8 +55,9 @@ describe("historical final reply backfill (#240)", () => {
     db.exec("PRAGMA user_version = 3");
     db.close();
 
-    const first = await startDaemon(host, { mode: "root", home });
-    cleanup.push(first.stop);
+    const root = await restartableRoot({ host, home });
+    cleanup.push(root.close);
+    const first = root.current();
     const firstHealth = await fetch(`http://${first.addr}/api/health`).then((response) => response.json()) as { finalReplyAtBackfilled?: number };
     expect(firstHealth.finalReplyAtBackfilled).toBe(2);
     expect(first.daemon.store.threads.get(after.threadId)?.finalReplyAt).toBe(400);
@@ -74,9 +76,8 @@ describe("historical final reply backfill (#240)", () => {
     });
     first.daemon.store.putThread(repaired);
 
-    await first.stop();
-    const second = await startDaemon(host, { mode: "root", home });
-    cleanup.push(second.stop);
+    await root.restart();
+    const second = root.current();
     const secondHealth = await fetch(`http://${second.addr}/api/health`).then((response) => response.json()) as { finalReplyAtBackfilled?: number };
     expect(secondHealth.finalReplyAtBackfilled).toBe(0);
   }, 20_000);

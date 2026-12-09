@@ -22,7 +22,7 @@ import {
 } from "./domain/order-core.ts";
 import { clipThreadSummary, currentFinalReport } from "./domain/thread-view.ts";
 import { publishedJson } from "./wire.ts";
-import { Artifacts, attachmentMetadata } from "./artifacts.ts";
+import { Artifacts, attachmentMetadata, attachmentPullAllowanceMs } from "./artifacts.ts";
 import { Mirrors } from "./mirrors.ts";
 import { machineChecks, type Check, type DoctorSnapshot, type TlsSnapshot } from "./health.ts";
 import { OrderShell, type ShellTracking } from "./orders/shell.ts";
@@ -727,6 +727,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         close: (t, status) => this.closeOrder(t, status),
         resumeReplacementDispatch: (t, agentId) => this.resumeReplacementDispatch(t, agentId),
         needsDispatch: (t, agentId) => t.assignments.has(agentId) && !this.wasDelivered(t.order, agentId, this.registry.get(agentId)?.host ?? this.host),
+        // #319: a target on another Host downloads the Order's foreign attachments before its
+        // Barista is told; the lease must not run out during that download. A local target needs
+        // none: `deliverLocal` clears the lease while it pulls and re-arms it once delivered.
+        ackAllowanceMs: (t, agentId) => {
+          const host = this.registry.get(agentId)?.host ?? this.host;
+          return host === this.host ? 0 : attachmentPullAllowanceMs(t.order, host);
+        },
         active: (t) => { this.activeTracking = t; },
       });
       // Round 89 (#319 v6 P2.2): the pull loop. Positions live in the store; this class only orders
@@ -1490,10 +1497,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         const proof = resumeProof ? ownershipDigest(resumeProof) : undefined;
         const priorProof = resumeAgentId ? this.store.getKv<string>(`agent-proof:${resumeAgentId}`) : undefined;
         if (priorProof && priorProof !== proof) throw new RpcError("bad_identity", "agent resume proof does not match");
-        // An agentId is resumable only with a matching stored proof, or — when this Host has never
-        // recorded one (legacy or freshly restarted store) — with a proof the client presents. A bare
-        // claim of an unprotected ID is not enough to inherit its delivery authority.
-        const resumableProof = !!priorProof === true ? priorProof === proof : !!proof;
+        // Round 101 (#319): an agentId is resumable only with the proof this Host stored when it issued
+        // the ID. An ID this Host never issued (another Host's, or a home that was reset) gets a new ID,
+        // so an Agent never moves between Hosts under one ID and a Thread's targets stay on the Host
+        // that assigned them.
+        const resumableProof = !!priorProof && priorProof === proof;
         // The rightful owner (it holds the proof) is reconnecting while its previous socket is still
         // registered — a ping timeout, a busy daemon, a client that reopened. Handing it a new ID cost
         // the Agent its identity (in-flight Orders, results, queued rows). The proof is the owner's
@@ -1558,7 +1566,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         // v4-13: a team member gets its playbook and roster in the registration result. Extra fields
         // are ignored by an old client, and the replicated AgentRecord never carries them.
         const teamContext = this.teamContextFor(record);
-        return teamContext ? { ...record, teamContext } : record;
+        // Round 101 (#319): say why a saved ID was not resumed when it never can be here (this Host did
+        // not issue it), so the client adopts the new ID at once instead of retrying for a minute.
+        const notIssuedHere = !!resumeAgentId && !priorProof && record.agentId !== resumeAgentId;
+        const result = notIssuedHere ? { ...record, resumeRefused: "not_issued_here" as const } : record;
+        return teamContext ? { ...result, teamContext } : result;
       };
       if (!takeover) {
         if (identity.team && identity.teamChannel && identity.mode !== "tui") {
