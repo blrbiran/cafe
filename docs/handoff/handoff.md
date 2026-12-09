@@ -263,6 +263,28 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 99 — #319 v15：L10 完整版两轮评审未收敛（停在 spec）→ Web 渲染测试 → 共享信封夹具 → schema 3（状态索引改为部分索引，写页 −4%）（已合并到本地 main，**未推送**）
+
+- **状态快照（接手先核对，不要照抄 HEAD）：** 本轮以一个 merge 提交并入本地 main，之后只有本 handoff 的文档提交；**本轮没有推送授权**，`main` 领先 `origin/main`（推送等用户决定）。分支 `round-99` 与两个 agent 工作树分支（`worktree-agent-*`，内容已并入）保留，可删。daemon 已用新代码重启：**协议仍是 4**（本轮没有断代，TUI 不必为本轮重启），`PRAGMA user_version` = 3；重启前先停 daemon 再备份 `~/.cafe/cafe.db` 到 `~/.cafe/backups/round-99-stopped-<时间>/`。
+- **用户拍板（本轮）：** ① L10 完整版本轮做、允许协议 5，**前提是 spec 评审收敛**；② 多 Host 压测等负载 < 40 再跑；③ Web 测试加 `@testing-library/react` + `happy-dom`（仅开发依赖）改成渲染测试。
+- **阅读顺序：** [v15 spec](../superpowers/specs/2026-12-09-cafe-log-shipping-v15-design.md)（§2 设计，**§9 与 §9.2 评审处置优先于 §2**）→ 本节。
+- **结果：**
+  1. **L10 完整版停在 spec（按 ①）。** 第一轮独立评审 4 CRITICAL / 10 IMPORTANT / 7 MINOR（实时帧按发布而非按日志组帧会越过未发出的行；明文 Root 失去跨 origin 因果序；发送方断电重用 rowid；引导时间窗丢数据）。处置写入 §9 后同一评审者复审：C4、I2–I6、I8–I10 收敛，但**处置本身又带出 4 个 CRITICAL**（缓存与组帧时机冲突；明文暂存做不到；全量扫描会挤爆暂存表；关停标记在 NORMAL 下不持久），处置已写进 §9.2。没有写任何 L10 代码，协议仍是 4。
+  2. **Web 渲染测试**：9 个按源码正则断言的测试改成 `tests/web-*.test.tsx` 渲染测试（每文件 `// @vitest-environment happy-dom`，共享 `tests/web-dom.tsx`；`vitest.config.ts` 收 `.tsx` 并设 `jsx: automatic`；新 `tsconfig.web-tests.json` 并入 `npm run typecheck`）。66 条通过，9 处变异检查都失败。顺带修了侧栏成员行「链接里嵌链接」的非法 HTML（菜单里的「查看对话」改为按钮）。
+  3. **共享信封夹具**：`tests/fixtures/envelopes.ts`（`order`/`envelope`/`threadMeta`/常用事件体），25 个测试文件改用它，tests 净 −74 行，测试数前后相同。
+  4. **schema 3**：`threads_status_created_id` 在每次状态迁移时移动、占全部写页 4.3%；换成 `threads_failed_created`、`threads_cancelled_created` 两个部分索引（SQLite 只在查询含有索引自身的 WHERE 项时用部分索引，所以是每状态一个、查询里写字面量）；开放状态加 `terminal = 0` 走 `threads_open_created`；`done` 走创建索引。离线回放（480 单录制）：19.93 → 19.13 页/提交（−4.0%）。`tests/query-plans.test.ts` 用不匹配的绑定值看计划（SQLite 可能按绑定值选计划，会掩盖只对某个值成立的写法）。
+  5. **COMMIT 成本的测绘**（同一录制）：`INSERT INTO events` 40% 的帧、`INSERT INTO threads` 30%、`UPDATE threads … meta` 13.5%、`thread_participants` 7.3%、`search_index` 6.8%；threads 表其余索引合计约 15%（两个 channel 活动索引各 3.1%、`threads_open_created` 2.7%、两个创建索引各 2.1%、`threads_closed_activity` 2.0%）。剩下的都是读路径在用的索引，再减要改读模型（例如 Thread 行拆成不可变头 + 小的可变状态行），需要设计。
+- **门禁：** typecheck（三个 tsconfig）；全量 332 文件 / 1,968 条：1 条稳定失败，是 Round 98 新加的 `roster-publish-ack` 测试本身的问题（它在测试辅助函数已删掉的 home 上重启 Root），已改为测试自己持有 home，单独重跑 2/2 通过；其余 1,965 通过、2 跳过（外部负载约 100）；`routing:eval` 67/67；`authority-drill` 11/11；web build。本轮没有改复制与多 Host 路径，所以没跑多 Host 压测（外部负载整轮 80–150）。
+- **等用户/下一轮：**
+  1. **L10 完整版**：先把 v15 §9/§9.2 的处置并进 §2 正文（明文改为子 Host 送全部行、`deleted_threads` 墓碑、启动时 FULL 同步写干净标记与 rowid 跳跃、缓存待加入列表、日志帧排在闸门队尾、行表随 savepoint 截断、`lag()` 部分索引改谓词），再派**第三次**独立评审；0 CRITICAL 才实现，先做存储层并单独评审。仍需协议 5。
+  2. **COMMIT 成本下一步**：Thread 行拆分（不可变头 + 可变状态）的设计与离线页数对比；或把写者移出主线程。
+  3. 旧项照旧：一次性启动修复收进迁移阶梯；`tests/harness/pair.ts` 去留；Identity/Teams 服务化。
+  4. 未迁到共享夹具的测试（各有原因，见 Round 99 提交 `test: shared envelope fixtures` 的说明）：order-wait-contract、journal-mirror、search-catchup、startup-scan、store-activity，以及内联写信封的 discord-connector 等。
+- **行为变化（需知悉）：** 库升到 schema 3 后，Round 98 的 cafe 打开它会被拒绝（「newer than this cafe」）；协议不变。
+- **Dogfooding 台账建议（纯文本）：** Round 98 节里的建议仍待转交（5 条待登记为已修、4 条备注）。本轮新增：
+  - 新问题（建议登记并标为已修，Round 99）：Web 侧栏成员行的「⋯」菜单里，「查看对话」是嵌在成员行链接里的另一个链接（非法 HTML，浏览器可能把点击算到外层）。证据：`tests/web-nav-agent-link.test.tsx`。复测：侧栏点成员行的 ⋯ → 查看对话，应跳到该成员的对话列表，菜单关闭。
+  - 备注（行为变化，Round 99）：数据库升到 schema 3，回退到 Round 98 的 cafe 会拒绝打开 cafe.db。复测：升级后 `cafe daemon status` 正常；`cafe threads --status failed` 与升级前结果相同。
+
 ### Round 98 — #319 v14：删严格 relay 与 roster CAS → 迁移阶梯 → 初次指派随创建/路由事件 → 协议 4（Host 一提交一帧）→ 游标并入 applied（已合并到 main 并推送）
 
 - **状态快照（接手先核对，不要照抄 HEAD）：** 本轮以一个 merge 提交并入 main，之后只有本 handoff 的文档提交；`git rev-list --left-right --count main...origin/main` 应为 `0 0`。分支 `round-98` 保留（内容已在 main，可删）。A/B 用的基线工作树在 scratchpad，已移除；没有其它工作树。daemon 已用新代码重启：health ok、**协议 4**、`PRAGMA user_version` = 2、`replication_cursor` 已删；重启前**先停 daemon** 再把 `~/.cafe/cafe.db` 备份到 `~/.cafe/backups/round-98-stopped-<时间>/`。headless 成员 dev、mon、orch、rev 已重新注册；**TUI 会话 cafe#1、issuemd#1、orca#1 不在线：协议 4 要求每个 pi/omp/Claude Code 会话重启一次**；Web 标签页也要刷新。
