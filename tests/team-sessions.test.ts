@@ -4,6 +4,7 @@ import { TeamSpec } from "@cafe/protocol";
 import { CafeClient, keepAlive } from "@cafe/protocol/client";
 import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
 import { FAST, barista, customer, identity, readState, startDaemon, untilClosed, useCleanup, waitFor } from "./helpers.ts";
+import { rootChild } from "./harness/pair.ts";
 
 // v4-13: a team has one front door. `to: <team>` and a fresh message in the team channel reach
 // the orchestrator, never everyone; `broadcast` is the only way to wake the whole team; a
@@ -664,10 +665,8 @@ describe("team sessions (v4-13)", () => {
   });
 
   it("keeps locally known linked work active when Root has not indexed the child yet", async () => {
-    const root = await startDaemon("unsynced-root", { mode: "root" });
-    cleanup.push(root.stop);
-    const origin = await startDaemon("unsynced-origin", { config: { root: root.addr } });
-    cleanup.push(origin.stop);
+    const { root, child: origin, close } = await rootChild({ rootHost: "unsynced-root", childHost: "unsynced-origin" });
+    cleanup.push(close);
     const lead = await barista(root.addr, identity("lead"));
     cleanup.push(() => lead.client.close());
     const c = await customer(origin.addr);
@@ -745,10 +744,8 @@ describe("team sessions (v4-13)", () => {
   });
 
   it("carries parent context when the dispatched member delegates from another Host", async () => {
-    const root = await startDaemon("ctx-root", { mode: "root" });
-    cleanup.push(root.stop);
-    const child = await startDaemon("ctx-child", { config: { root: root.addr } });
-    cleanup.push(child.stop);
+    const { root, child, close } = await rootChild({ rootHost: "ctx-root", childHost: "ctx-child" });
+    cleanup.push(close);
     await waitFor(() => child.daemon.rootOnline);
     let excerpt: string | undefined;
     const tester = await barista(root.addr, identity("tester"), async (h) => {

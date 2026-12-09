@@ -9,6 +9,7 @@ import type { Order, ThreadMeta } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
 import { runDaemon } from "@cafe/daemon";
 import { barista, customer, FAST, identity, startDaemon, untilClosed, waitFor, useCleanup, tempDir } from "./helpers.ts";
+import { restartableRoot } from "./harness/pair.ts";
 
 const cleanup = useCleanup();
 
@@ -258,9 +259,9 @@ describe("restart & reconnect", () => {
   });
 
   it("delivers a committed replacement after a restart before dispatch", async () => {
-    const home = tempDir(cleanup, "cafe-replace-redelivery-");
-    const first = await startDaemon("replace-resume", { home, mode: "root" });
-    cleanup.push(first.stop);
+    const root = await restartableRoot({ host: "replace-resume" });
+    cleanup.push(root.close);
+    const first = root.current();
     const worker = new CafeClient({ daemon: first.addr, reconnect: true });
     cleanup.push(() => worker.close());
     let received: string | undefined;
@@ -290,9 +291,8 @@ describe("restart & reconnect", () => {
       interruption.mockRestore();
     }
     expect(committed).toBeDefined();
-    await first.stop();
-    const restored = await startDaemon("replace-resume", { home, mode: "root", port: first.server.port });
-    cleanup.push(restored.stop);
+    await root.restart();
+    const restored = root.current();
     await waitFor(() => restored.daemon.thread(previous.threadId)?.meta.status === "done");
     expect(received).toBe(committed?.orderId);
   });
@@ -302,10 +302,10 @@ describe("restart & reconnect", () => {
     { boundary: "order.closed", wrongHostClose: false },
     { boundary: "order.cancelled", wrongHostClose: true },
   ] as const)("recovers interrupted cancellation after $boundary (conflicting journal close: $wrongHostClose)", async ({ boundary, wrongHostClose }) => {
-    const home = tempDir(cleanup, "cafe-cancel-recovery-");
-    const opts = { home, mode: "root" as const, timing: { ...FAST, ackTimeoutMs: 15_000, heartbeatIntervalMs: 10_000 } };
-    const first = await startDaemon("cancel-recovery", opts);
-    cleanup.push(first.stop);
+    const root = await restartableRoot({ host: "cancel-recovery", timing: { ...FAST, ackTimeoutMs: 15_000, heartbeatIntervalMs: 10_000 } });
+    cleanup.push(root.close);
+    const { home } = root;
+    const first = root.current();
     const owner = "a".repeat(64);
     const resumeFile = join(home, "worker-identity.json");
     const resume = managedAgentResumeStore(resumeFile)!;
@@ -335,7 +335,7 @@ describe("restart & reconnect", () => {
       fault.mockRestore();
     }
     expect(recorded).toBeDefined();
-    await first.stop();
+    await root.stop();
 
     // Model process death before the SQLite update: normal teardown flushes dirty in-memory rows.
     // Keep the real bytes appended by cancel(), but replace the test DB row with its pre-cancel snapshot.
@@ -354,15 +354,12 @@ describe("restart & reconnect", () => {
     expect(resume.queue!.list().map(({ order }) => order.orderId)).toEqual([cancelled.orderId]);
 
     if (wrongHostClose) {
-      const startup = startDaemon("cancel-recovery", opts).then(async (unexpected) => {
-        await unexpected.stop();
-        throw new Error("the daemon started with an unrepairable cancellation");
-      });
-      await expect(startup).rejects.toThrow(/could not repair interrupted cancellation/);
+      // A start that succeeds fails this expectation; `close` then stops it.
+      await expect(root.restart()).rejects.toThrow(/could not repair interrupted cancellation/);
       return;
     }
-    const restored = await startDaemon("cancel-recovery", opts);
-    cleanup.push(restored.stop);
+    await root.restart();
+    const restored = root.current();
     const view = restored.daemon.thread(cancelled.threadId)!;
     expect(view.meta.status).toBe("cancelled");
     expect(restored.daemon.recoveredOpenOrders).toBe(0);
@@ -386,9 +383,8 @@ describe("restart & reconnect", () => {
     const next = await restored.daemon.createOrder({ kind: "order", body: "next", to: "worker" }, undefined, owner);
     await waitFor(() => restored.daemon.thread(next.threadId)?.meta.status === "done");
     expect(delivered).toEqual([next.orderId]);
-    await restored.stop();
-    const again = await startDaemon("cancel-recovery", opts);
-    cleanup.push(again.stop);
+    await root.restart();
+    const again = root.current();
     const reread = again.daemon.thread(cancelled.threadId)!;
     expect(reread.meta.closedAt).toBe(closes[0]!.at);
     expect(reread.events).toEqual(view.events);

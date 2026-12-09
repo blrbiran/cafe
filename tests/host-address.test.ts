@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { startDaemon, waitFor, useCleanup } from "./helpers.ts";
+import { rootChild } from "./harness/pair.ts";
 
 // #75: the Root took a child's self-reported address as the only truth, so a Docker/container address
 // could never be corrected from the Root side and was broadcast to every child as the direct-link target.
@@ -32,10 +33,8 @@ describe("host address overrides (#75)", () => {
   });
 
   it("rejects a malformed address and is Root-only", async () => {
-    const root = await startDaemon("root", { mode: "root" });
-    cleanup.push(root.stop);
-    const child = await startDaemon("pc1", { config: { root: root.addr } });
-    cleanup.push(child.stop);
+    const { root, child, close } = await rootChild({ childHost: "pc1" });
+    cleanup.push(close);
     const bad = await post(root.addr, "/api/hosts/address", { host: "pc1", url: "1.2.3.4:4777:4777" });
     expect(bad.status).toBe(400);
     const notRoot = await post(child.addr, "/api/hosts/address", { host: "pc1", url: "1.2.3.4:4777" });
@@ -64,10 +63,8 @@ describe("host address overrides (#75)", () => {
   });
 
   it("restores the learned address when the pin is cleared", async () => {
-    const root = await startDaemon("root", { mode: "root" });
-    cleanup.push(root.stop);
-    const child = await startDaemon("pc1", { config: { root: root.addr } });
-    cleanup.push(child.stop);
+    const { root, child, close } = await rootChild({ childHost: "pc1" });
+    cleanup.push(close);
     await waitFor(() => root.daemon.daemons().some((d) => d.host === "pc1"));
     await waitFor(() => root.daemon.config.knownDaemons.pc1 === `ws://${child.addr}`);
 
@@ -114,10 +111,8 @@ describe("host address diagnostics (#83, #103)", () => {
     const dead = `127.0.0.1:${(s.address() as any).port}`;
     await new Promise((r) => s.close(r));
 
-    const root = await startDaemon("root", { mode: "root" });
-    cleanup.push(root.stop);
-    const child = await startDaemon("pc1", { config: { root: root.addr } });
-    cleanup.push(child.stop);
+    const { root, child, close } = await rootChild({ childHost: "pc1" });
+    cleanup.push(close);
     await waitFor(() => root.daemon.daemons().some((d) => d.host === "pc1"));
 
     const saved = await post(root.addr, "/api/hosts/address", { host: "pc1", url: dead });

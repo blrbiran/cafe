@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { CafeClient, keepAlive } from "@cafe/protocol/client";
 import type { OrderHandle } from "@cafe/protocol/client";
-import { FAST, customer, identity, startDaemon, waitFor, useCleanup, tempDir } from "./helpers.ts";
+import { FAST, customer, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
+import { restartableRoot } from "./harness/pair.ts";
 
 /**
  * Round 89 (#319 v6 P1.5): the Order shell owns `Tracking.timers` / `.deadline` / `.grace`.
@@ -39,10 +40,11 @@ async function oneOrder() {
   return { d, res, close: () => { stopBeat(); b.close(); } };
 }
 
-/** A Root and a broadcast Order where the first answer opens a live grace window. */
-async function withGrace(options: { home?: string; port?: number; timing?: typeof FAST } = {}) {
-  const d = await startDaemon("shell", { mode: "root", timing: { ...FAST, broadcastDeadlineMs: 60_000 }, ...options });
-  cleanup.push(d.stop);
+/** A restartable Root and a broadcast Order where the first answer opens a live grace window. */
+async function withGrace() {
+  const root = await restartableRoot({ host: "shell", timing: { ...FAST, broadcastDeadlineMs: 60_000 } });
+  cleanup.push(root.close);
+  const d = root.current();
   const b = new CafeClient({ daemon: d.addr });
   let handle: OrderHandle | undefined;
   let stopBeat = () => {};
@@ -61,7 +63,7 @@ async function withGrace(options: { home?: string; port?: number; timing?: typeo
   // The first answer is what arms grace; the second target stays pending.
   await handle!.reply("first answer");
   await waitFor(() => trackingOf(d, res.orderId)?.grace !== undefined, 3000);
-  return { d, res, stopBeat, close: () => { stopBeat(); b.close(); b2.close(); } };
+  return { root, d, res, stopBeat, close: () => { stopBeat(); b.close(); b2.close(); } };
 }
 
 describe("Order shell timer ownership (#319 v6 P1.5)", () => {
@@ -81,15 +83,12 @@ describe("Order shell timer ownership (#319 v6 P1.5)", () => {
   }, 30_000);
 
   it("recover() rebuilds the ack lease but never re-arms grace", async () => {
-    const home = tempDir(cleanup, "cafe-shell-recover-");
-    const { d, res, close } = await withGrace({ home });
+    const { root, d, res, close } = await withGrace();
     const t = trackingOf(d, res.orderId)!;
     expect(t.armedGraceAt).toBeGreaterThan(Date.now());
-    const port = d.server.port;
     close();
-    await d.stop();
-    const again = await startDaemon("shell", { mode: "root", home, port, timing: { ...FAST, broadcastDeadlineMs: 60_000 } });
-    cleanup.push(again.stop);
+    await root.restart();
+    const again = root.current();
     const restored = trackingOf(again, res.orderId);
     expect(restored).toBeDefined();
     // Grace is a live transition the journal cannot hold: replay must not arm it.
@@ -102,13 +101,10 @@ describe("Order shell timer ownership (#319 v6 P1.5)", () => {
   }, 30_000);
 
   it("a restart after the grace moment does not close the Order from a reconstructed timer", async () => {
-    const home = tempDir(cleanup, "cafe-shell-grace-");
-    const { d, res, close } = await withGrace({ home });
-    const port = d.server.port;
+    const { root, res, close } = await withGrace();
     close();
-    await d.stop();
-    const again = await startDaemon("shell", { mode: "root", home, port, timing: { ...FAST, broadcastDeadlineMs: 60_000 } });
-    cleanup.push(again.stop);
+    await root.restart();
+    const again = root.current();
     // Well past any grace window a naive re-arm would have kept short.
     await new Promise((r) => setTimeout(r, 400));
     // Not "closed by a timer nobody set live": the unanswered target is still waiting.

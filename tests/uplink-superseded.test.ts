@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { WebSocket } from "ws";
 import { Methods } from "@cafe/protocol";
 import { barista, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
+import { rootChild } from "./harness/pair.ts";
 
 /**
  * Round 92: `setRoot` closed the old uplink *socket* but left its Peer open, so a frame that arrived
@@ -13,10 +14,8 @@ const cleanup = useCleanup();
 
 describe("superseded uplink", () => {
   it("drops frames that arrive on the old Root socket after setRoot", async () => {
-    const root = await startDaemon("sup-root", { mode: "root" });
-    cleanup.push(root.stop);
-    const child = await startDaemon("sup-child", { config: { root: root.addr } });
-    cleanup.push(child.stop);
+    const { child, close } = await rootChild({ rootHost: "sup-root", childHost: "sup-child" });
+    cleanup.push(close);
     await waitFor(() => child.daemon.rootOnline);
     const old = (child.daemon as unknown as { uplinkSocket: WebSocket }).uplinkSocket;
     const record = vi.spyOn(child.daemon as unknown as { recordEvent: (...args: unknown[]) => unknown }, "recordEvent");

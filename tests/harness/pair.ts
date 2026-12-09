@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { RunOptions } from "@cafe/daemon";
 import { startDaemon } from "../helpers.ts";
 
 /**
@@ -11,8 +12,14 @@ import { startDaemon } from "../helpers.ts";
  * The survey found the same two-process choreography in ~151 files and a hand-rolled scratch home in
  * ~126. The point of this module is not to rewrite those files — `startDaemon`'s plaintext default is
  * depended on by 168 of them — but to have one place to reach for when a suite needs the two idioms
- * that recur most: a root+child pair and a restartable Root. New tests should use these; existing
- * ones can migrate when they are touched.
+ * that recur most: a root+child pair and a restartable Root.
+ *
+ * `restartableRoot()` is the way to stop and start a Root on the same home. Do not hand-roll it with
+ * two `startDaemon` calls: `startDaemon` deletes a home it created when it stops, so a second start
+ * on that home finds nothing (Round 99's roster-publish-ack failure). The suites that restarted a
+ * Root by hand, and the plain one-child pairs, now use these helpers (#319); setups the helpers
+ * cannot express (TLS, several children, a supervisor, a restart that wants a fresh port — see
+ * `restartableRoot`) still start their daemons directly.
  *
  * Every helper pushes its own cleanup onto the returned `close`, so a caller never has to remember
  * the order the daemons started in.
@@ -65,9 +72,14 @@ export async function rootChild(
 /**
  * A Root that can be stopped and started on the same home and port — the shape the outage suites
  * need. `restart()` returns the new handle; `close()` stops whatever is currently running once.
+ *
+ * The same address has one cost: a `fetch` to the Root before the restart leaves a keep-alive
+ * socket in Node's connection pool, and the first HTTP request or WebSocket handshake after the
+ * restart can reuse it and fail with ECONNRESET. A test that talks HTTP to the Root on both sides
+ * of the restart and does not need the address to survive should restart on a fresh port instead.
  */
 export async function restartableRoot(
-  opts: { host?: string; home?: string; port?: number } = {},
+  opts: { host?: string; home?: string; port?: number; timing?: RunOptions["timing"] } = {},
 ): Promise<Harness & { home: string; addr: string; current(): Awaited<ReturnType<typeof startDaemon>>; stop(): Promise<void>; restart(): Promise<void> }> {
   const scratch = opts.home === undefined ? tmpHome(`cafe-${opts.host ?? "root"}-`) : undefined;
   const home = opts.home ?? scratch!.home;
@@ -76,7 +88,7 @@ export async function restartableRoot(
   const start = async () => {
     // A restart must come back on the same address; `port: 0` would hand out a new one each time.
     port ??= await freePort();
-    running = await startDaemon(opts.host ?? "root", { mode: "root", home, config: { port } });
+    running = await startDaemon(opts.host ?? "root", { mode: "root", home, config: { port }, ...(opts.timing ? { timing: opts.timing } : {}) });
     return running;
   };
   const first = await start();

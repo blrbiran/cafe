@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { CafeClient } from "@cafe/protocol/client";
 import { memberLaunchHash, readCafeFile } from "@cafe/protocol/cafe-file";
 import { FAST, barista, hasState, identity, readState, startDaemon, tempDir, useCleanup, waitFor } from "./helpers.ts";
+import { rootChild } from "./harness/pair.ts";
 import { CafeConfig, Daemon } from "@cafe/daemon";
 
 // v4-11 review: a roster read from an authoritative `.cafe` must replace membership (removing a
@@ -154,10 +155,8 @@ team:
   });
 
   it("removes a forgotten Host's teams from memory and teams.json", async () => {
-    const root = await startDaemon("hubR", { mode: "root" });
-    cleanup.push(root.stop);
-    const child = await startDaemon("pcR", { config: { root: root.addr } });
-    cleanup.push(child.stop);
+    const { root, child, close } = await rootChild({ rootHost: "hubR", childHost: "pcR" });
+    cleanup.push(close);
     await waitFor(() => child.daemon.rootOnline, 5000);
 
     const dev = await barista(child.addr, identity("dev1", { team: "repo", teamChannel: "repo-dev", member: "dev1", channels: ["repo-dev"] }));

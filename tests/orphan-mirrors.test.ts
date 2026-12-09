@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { keepAlive } from "@cafe/protocol/client";
 import type { ThreadMeta } from "@cafe/protocol";
 import { FAST, barista, customer, identity, startDaemon, waitFor, useCleanup, tempDir } from "./helpers.ts";
+import { rootChild } from "./harness/pair.ts";
 
 // v4-20 (#154 step 2): a Host holds a copy of another Host's open Order. When the owner is gone for
 // good, the copy used to read "in progress" forever and nothing could end it here.
@@ -143,10 +144,8 @@ describe("copies of another Host's open Order (v4-20)", () => {
   });
 
   it("a child without its Root cannot tell, and learns a Customer-only Host from the Root's list", async () => {
-    const root = await startDaemon("croot", { mode: "root" });
-    cleanup.push(root.stop);
-    const child = await startDaemon("cchild", { config: { root: root.addr } });
-    cleanup.push(child.stop);
+    const { root, child, close } = await rootChild({ rootHost: "croot", childHost: "cchild" });
+    cleanup.push(close);
     await waitFor(() => child.daemon.rootOnline);
     const learn = (child.daemon as unknown as { learnPeers: (l: Array<{ host: string; url: string; online?: boolean }>) => void }).learnPeers.bind(child.daemon);
     learn([{ host: "laptop", url: "", online: true }]);
