@@ -29,13 +29,22 @@ const PROCESS_TESTS = [
   "tls-multi-address", "update", "v4-30-started", "v4-31-cli",
 ].map((name) => `tests/${name}.test.ts`);
 
+// T4 (#319): scripts/test.mjs picks each group's worker count from the current load (never above
+// the ceilings below) and passes it here, so the two groups keep their relative sizes. Without it
+// (`npx vitest run`) the ceilings apply.
+const workers = (name: string, ceiling: number | string) => Number(process.env[name]) || ceiling;
+
+// T5 (#319): scripts/test.mjs asks for a JSON report next to the default output, to know which
+// files and tests failed and rerun only those.
+const JSON_OUT = process.env.CAFE_TEST_JSON_OUT;
+
 export default defineConfig({
   // The Web render tests (tests/*.test.tsx) sit under the root tsconfig, which has no `jsx` setting;
   // use React 19's automatic runtime like packages/web does.
   esbuild: { jsx: "automatic" },
   test: {
     // #265: the default output plus one line per failed test with its duration and budget.
-    reporters: ["default", "./scripts/vitest-budget-reporter.ts"],
+    reporters: ["default", "./scripts/vitest-budget-reporter.ts", ...(JSON_OUT ? [["json", { outputFile: JSON_OUT }] as const] : [])],
     testTimeout: Math.round(20_000 * TIME_SCALE),
     // Test daemons must not answer or search mDNS on the real LAN; tests/discovery.test.ts opts back in.
     // The FAST lease is 200 ms × 3 = 600 ms; without this hook a Bridge's default
@@ -58,7 +67,7 @@ export default defineConfig({
           sequence: { groupOrder: 0 },
           // ~130 files run sub-second daemon timers; at one worker per core a busy machine (another
           // session, an IDE build) turned their races into a different red set on every run.
-          maxWorkers: "50%",
+          maxWorkers: workers("CAFE_TEST_MAX_WORKERS_IN_PROCESS", "50%"),
         },
       },
       {
@@ -67,7 +76,7 @@ export default defineConfig({
           name: "process",
           include: PROCESS_TESTS,
           sequence: { groupOrder: 1 },
-          maxWorkers: 4,
+          maxWorkers: workers("CAFE_TEST_MAX_WORKERS_PROCESS", 4),
         },
       },
     ],
