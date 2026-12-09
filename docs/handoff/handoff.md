@@ -263,6 +263,39 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 103 — #319 v17：删除原因（手动删除是终局）→ 已接受答案只带引用（协议 6）→ 删 `events_totals`（写页 −6.04%）→ 升级前备份与 schema 感知回滚 → 路由一次 TeamView / `isOpenStatus` → 测试夹具收敛（已合并到 main 并推送）
+
+- **状态快照（接手先核对，不要照抄 HEAD）：** 本轮在分支 `r103` 上分多个提交完成，评审后合并到 main 并推送（用户本轮一次性授权推送）。代码到 **协议 6、schema 8**；本机 daemon 若还在旧代码上，需要 `cafe daemon stop` 后重启，所有 Host、CLI/Connector、TUI 会话（pi/omp/Claude Code）与 Web 标签页都要一起升级或重启。`git log --oneline -1` 会显示 handoff 自身的提交，不要用文档里的 sha 判断代码状态；用 `cafe daemon status` 看 `schema: v8`，用 `git log --oneline --grep "v17"` 找本轮提交。
+- **用户拍板（本轮）：** ① 产品形态 **C（半自动）**：版本协商、显式迁移状态、可观测性、资源上限、切换前回退按产品化设计；跨代升级允许一次停写 + 人工确认；零接触自动升级不是卖点；② 本轮尽量多做，遇到必须等人的事记录后继续；③ 级联全部完成后再 local merge 到 main，允许本轮推送 origin main。
+- **阅读顺序：** [v17 总纲](../superpowers/specs/2026-12-10-cafe-architecture-master-plan-v17-design.md)（§3 设计、§9.1 评审处置、§10 as built）→ [v16 合订本](../superpowers/specs/2026-12-09-cafe-log-shipping-v16-design.md)（协议 5 的背景）→ 本节。
+- **结果（全部在 main）：**
+  1. **手动删除是终局（schema v7）**：`deleted_threads` 增加 `reason`（`retention`/`manual`）与 `orders`。保留期裁剪仍可修复回完整历史（本地省空间）；手动删除对删除时存在的 Order 的行一律拒绝（与到达时间无关），`log/prior` 修复历史也带不回来，保留期扫描永不裁剪手动墓碑。第二次删除不会覆盖（`manual` 粘性、Order 集合并集）。测试 `tests/log-tombstone-reason.test.ts`（8 条）。
+  2. **已接受答案只带引用（L10b，协议 6）**：`order.final-accepted` 线上与库里只有 `{agentId, assignmentId, replyEventId}`；`Store.hydrate`/`hydrateAll`（每 200 个 id 一条 `IN`）在所有 events 读取入口与被 daemon 写路径交给视图前填充正文与附件；旧行（带 `text`）原样可读。证据检查 `matchesAcceptedReply` 只在决策声明了 `text`/`attachments` 时才逐字比较，所以带附件的答案不再被误拒。测试 `tests/final-accepted-reference.test.ts`（4 条）、`tests/assignment-evidence.test.ts`（4 条）。
+  3. **删除派生表 `events_totals` 及每事件触发器（schema v8）**：确定性写页 **−6.04%**（193.8 → 182.1 pages/Order），只服务 `/api/metrics` 的两个值，改为按需聚合。同批 `listByParticipant` `IN`→`EXISTS`（10k Threads 55.9 → 1.8 ms，`query-plans` 钉住计划）。`gate:pages` 通过。
+  4. **产品化缺口（形态 C）**：`cafe update apply` 在停写、旧 schema 仍在盘时复制 `cafe.db`(+WAL/SHM) 到 `backups/<version>-pre-update/` 并记录；`rollback` 在目标发行版撑不住当前 schema 时拒绝并打印备份路径（新命令 `cafe schema-version`）；`/api/health` 增加 `schema {version, from, target, migrated}`，`cafe daemon status` 打印它；README 增加协议 6/schema 8 手册与如实的回滚步骤。测试 `update` 新增一条，`versions` 断言 `health.schema`。
+  5. **结构**：`explicitDecision` 一次 `TeamView`（原每请求重建最多 7 次）；`isOpenStatus` 收敛 daemon/mirrors/protocol 的 9 处手写谓词。
+  6. **测试夹具**：`direct-links` 改用共享 `restartableRoot`；TLS leaf 读取并入 `tls-helpers` 并删除零引用 `caAgent`；SSE 慢读者突刺 96→8 帧。B2（CLI runner 合并）推迟，理由写在 spec §3.G。
+- **独立评审**（`ecc:architect`，只读对码）：2 CRITICAL、1 IMPORTANT、5 MINOR，全部修复（`77bac62`）。两个 CRITICAL 都属实：① 重建后的 Thread 再删会覆盖手动墓碑，旧历史经 `log/prior` 复活；② 带附件的最终答案在证据检查上被误判 `bad_assignment`，回答在对端消失。处置见 spec §9.1。
+- **门禁：** typecheck；全量 `npm test`（唯一失败是 CLI 命令树快照没有新命令 `schema-version`，已更新）；`routing:eval` 67/67；`gate:pages` **−6.04%**（门槛 +1%）；web check + build；`npm run test:stress` 3 轮（32 文件 × 分支/基线）：**两边都 0 失败**。`test:release` 未跑（本轮没改打包路径，但改了 schema，发布前应补一次）。
+- **等用户/下一轮（需人）：**
+  1. **真实多 Host 现场观察**（Round 102 遗留）：`/api/health` 的 `replication.links` 中 `stalled`、`repairing`、`orphanUnresolved`、`repairExpired` 长期应为 0/空；异常按 v16 spec §11 排查。本机只有一个 Host，读不到。
+  2. **`cafe update` 升级演练**：需要用户在自己的机器上做一次真实停写 + 备份 + 回滚（本轮已把路径与拒绝逻辑写好并单测，但没在真实 Home 上演练）。
+  3. **`test:release`**：本轮没改打包路径，但改了 schema；发布前补一次（`npm run gate:release`），不需要人参与。
+  4. **多 Host 协议 6 升级**：所有 Host 与 TUI/Web 必须一起升级（握手要求协议严格相等）；README 有步骤。
+- **下一轮工作（不需要人）：**
+  1. **relay 只带引用**：直连仍是 live-only、无顺序保证，需要「投递等待证据」设计（与 `pending_events` 同机制）；同时消掉广播 relay 证明的 N² 体积。
+  2. **`daemon.ts` 切片**：先抽查询/视图（`ViewDeps`），再抽投递/等待表；名册切片顺带消掉路由里剩余的 roster 重建；事件入口（COMMIT 所在）最后。
+  3. **运维指标**：磁盘水位、提交延迟直方图、积压年龄、WAL 大小（需要采样器，另立小 spec）。
+  4. 实测数据驱动的 COMMIT 优化：确定性门禁显示 `INSERT INTO events` 42%、`INSERT INTO threads` 20%、`search_index` 14%；下一步先量 Thread 行重写（v17 §3.D 已说明不做提交合并放大）。
+- **行为变化（需知悉）：**
+  - 协议 6 / schema 8：旧 CLI、Connector、TUI 会话都打不开新库，也不会和新 daemon 握手；
+  - 手动删除的对话不再被别的 Host 的活动修复回来（这是本轮的用户决定）；删除之后新建的 Order 照常只显示新内容；
+  - `cafe update rollback` 在库已被迁移后拒绝启动旧版本，并打印备份路径 —— 这正是「回滚不是随时可做」的如实行为。
+- **Dogfooding 台账建议（纯文本）：** Round 98–102 节的建议仍待转交。本轮新增：
+  - 新问题（建议登记并标为已修，Round 103）：删除（Web/CLI）一段对话后，别的 Host 上迟到的回复或报告会把它连同删除前的全部历史修复回来。证据：`tests/log-tombstone-reason.test.ts`「a person's delete refuses a row of an Order that existed then however late it arrives」。复测：删掉一段对话，再让另一台机器上的成员对它追问/回复，删除的内容不应回来；之后新建的 Order 只显示新内容。
+  - 新问题（建议登记并标为已修，Round 103）：成员用带附件的最终回答完成任务时，在别的 Host 上这条回答曾会消失（证据检查误判）。证据：`tests/assignment-evidence.test.ts`「accepts a protocol-6 decision naming an answer that carries attachments」。复测：让成员用 `cafe reply --attach` 回复，所有 Host 都应看到同一条回答与附件。
+  - 行为变化（Round 103）：协议 6 / schema 8，CLI、Connector、TUI 会话要和 daemon 一起升级。复测：升级后 `cafe daemon status` 显示 `schema: v8`，`/api/health` 的 `replication.links` 各计数为 0/空。
+
 ### Round 102 — #319：重启后恢复投递改为「路由就绪即投递」（不再等 30 秒）→ deadline/进程存活检查单一权威 → 测试合并 → v16 第二阶段 spec 收敛到 0 CRITICAL（rev.9）并实现完毕、全部门禁通过；**应用户要求已合并到 main 并推送**（早于 spec §9 第 0 步的多 Host 现场观察）
 
 - **状态快照（接手先核对，不要照抄 HEAD）：** round-102 的内容已以 merge 提交并入 main 并推送（用户授权本轮推送）。v16 第二阶段（分支 `v16-stage2`，24 个提交）**应用户要求（「否则 tester 无法测试」）已并入 main 并推送**，现场观察改为上线后进行。daemon 已用 main 代码重启到**协议 5、schema v6**（重启前已停机备份 `~/.cafe`，见 `~/.cafe/backups/round-102-stopped-*`）：所有 Host、CLI/Connector、TUI 会话（pi/omp/Claude Code）与 Web 标签页都要升级/重启。工作树只剩主检出；agent 工作树都已删除（`v16-stage2` 分支保留）。

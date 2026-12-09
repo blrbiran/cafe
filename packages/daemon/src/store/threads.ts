@@ -189,11 +189,14 @@ export class ThreadRows {
 
 
 
-  /** #255: Threads one Agent took part in (asked, answered or declined), newest first. */
+  /** #255: Threads one Agent took part in (asked, answered or declined), newest first.
+   * #319 v17 §3.C: `EXISTS` instead of `IN (subquery)` — `IN` materialised every Thread the Agent
+   * joined and sorted them (55.9 ms at 10k Threads); `EXISTS` seeks the Threads' creation order and
+   * stops at the page (1.8 ms, same rows: the participant key makes each Thread appear once). */
   listByParticipant(agentId: string, limit = 200, before = Number.MAX_SAFE_INTEGER, beforeId?: string): ThreadMeta[] {
     const n = Number.isInteger(limit) && limit >= 0 ? Math.min(limit, 10_000) : 200;
     const at = Number.isFinite(before) ? before : Number.MAX_SAFE_INTEGER;
-    const filters = ["thread_id IN (SELECT thread_id FROM thread_participants WHERE agent_id = ?)"];
+    const filters = ["EXISTS (SELECT 1 FROM thread_participants p WHERE p.thread_id = threads.thread_id AND p.agent_id = ?)"];
     const params: Array<string | number> = [agentId];
     if (beforeId === undefined) { filters.push("created_at < ?"); params.push(at); }
     else { filters.push("(created_at, thread_id) < (?, ?)"); params.push(at, beforeId); }

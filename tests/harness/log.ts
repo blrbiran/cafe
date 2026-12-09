@@ -99,7 +99,10 @@ export function logApply(store: Store, onApply?: (env: ThreadEnvelope) => void) 
     onApply?.(env);
     if (store.logScan.holds(env.eventId)) return { kind: "consumed" };
     const deletedAt = store.tombstoneAt(env.threadId);
-    const passes = ctx?.history || (ctx?.joinAt !== undefined && deletedAt !== undefined && ctx.joinAt > deletedAt);
+    // #319 v17 §3.A: a person's delete judges every row (a repair's history included); only a
+    // retention tombstone has the "history is not judged" shortcut.
+    const manual = store.tombstoneReason(env.threadId) === "manual";
+    const passes = !manual && (ctx?.history === true || (ctx?.joinAt !== undefined && deletedAt !== undefined && ctx.joinAt > deletedAt));
     if (!passes && store.tombstoned(env)) return { kind: "rejected", code: "tombstoned" };
     const creating = env.event.type === "order.created";
     const exists = store.threads.exists(env.threadId);

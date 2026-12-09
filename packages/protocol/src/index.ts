@@ -836,6 +836,16 @@ export type RoutingHint = z.infer<typeof RoutingHint>;
 export const ThreadStatus = z.enum(["routing", "delivering", "working", "done", "failed", "cancelled"]);
 export type ThreadStatus = z.infer<typeof ThreadStatus>;
 
+/**
+ * #319 v17 §3.F: the one predicate for "this Thread's turn is still in flight". It was written out
+ * as `status === "routing" || status === "delivering" || status === "working"` at nine call sites
+ * (daemon views, cancel/delete guards, mirrors, the child-open counts); one spelling now, so a new
+ * status cannot drift between them.
+ */
+export function isOpenStatus(status: ThreadStatus): boolean {
+  return status === "routing" || status === "delivering" || status === "working";
+}
+
 /** Everything that happens to a Thread is a ThreadEvent; Threads are append-only logs of these. */
 export const OrderAssignment = z.object({
   assignmentId: z.string().min(1),
@@ -876,7 +886,9 @@ export const ThreadEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("order.acked"), agentId: z.string(), assignmentId: z.string().optional() }),
   z.object({ type: z.literal("order.heartbeat"), agentId: z.string(), assignmentId: z.string().optional(), note: z.string().optional() }),
   z.object({ type: z.literal("order.replied"), agentId: z.string(), assignmentId: z.string().optional(), text: z.string(), final: z.boolean(), source: z.enum(["agent", "operator"]).optional(), auditOnly: z.literal(true).optional(), awaitingOwner: z.literal(true).optional(), attachments: z.array(Attachment).optional() }),
-  z.object({ type: z.literal("order.final-accepted"), agentId: z.string(), assignmentId: z.string(), replyEventId: z.string(), text: z.string(), attachments: z.array(Attachment).optional() }),
+  /** #319 v17 §3.B (protocol 6): the answer is the reply the id names; `text`/`attachments` are present
+   * only on rows written before the change and on the hydrated views readers receive. */
+  z.object({ type: z.literal("order.final-accepted"), agentId: z.string(), assignmentId: z.string(), replyEventId: z.string(), text: z.string().optional(), attachments: z.array(Attachment).optional() }),
   /** A result added by an original recipient after the human Order closed. */
   z.object({ type: z.literal("order.reported"), agentId: z.string(), assignmentId: z.string().optional(), text: z.string(), source: z.enum(["agent", "operator"]).optional() }),
   /** `unavailable`: an operational decline (timeout, shutdown), not "this topic is not mine". */
@@ -955,7 +967,9 @@ export function afterCancelEventIds(
 
 export function orderReplyView(event: ThreadEventBody): Extract<ThreadEventBody, { type: "order.replied" }> | undefined {
   if (event.type === "order.replied") return event.auditOnly || event.awaitingOwner ? undefined : event;
-  if (event.type === "order.final-accepted") return { type: "order.replied", agentId: event.agentId, assignmentId: event.assignmentId, final: true, text: event.text, attachments: event.attachments };
+  // #319 v17 §3.B: a stored `order.final-accepted` may name its answer instead of copying it; readers
+  // are handed the hydrated event (`Store.hydrate`), so `text` is present wherever this view is kept.
+  if (event.type === "order.final-accepted") return { type: "order.replied", agentId: event.agentId, assignmentId: event.assignmentId, final: true, text: event.text ?? "", attachments: event.attachments };
   if (event.type !== "order.overridden") return undefined;
   return { type: "order.replied", agentId: event.targetAgentId, text: event.text, final: event.final, source: "operator", attachments: event.attachments };
 }
@@ -1379,7 +1393,7 @@ export function projectTaskStatus(parent: ThreadMeta, children: ThreadMeta[], pa
   const linked = children.filter((child) => child.parentThreadId === parent.threadId && child.parentOrderId === parent.orderId && (!child.clarification || child.turns > 1));
   if (!linked.length) return undefined;
   const terminal = parent.status === "failed" || parent.status === "cancelled";
-  const openChild = linked.some((child) => (!terminal || !child.clarification) && (child.status === "routing" || child.status === "delivering" || child.status === "working"));
+  const openChild = linked.some((child) => (!terminal || !child.clarification) && isOpenStatus(child.status));
   if (openChild) return "working";
   if (terminal && linked.some((child) => child.clarification)) return parent.status === "failed" ? "failed" : "cancelled";
   if (partial) return "unknown";
@@ -1399,7 +1413,7 @@ export function projectTaskStatus(parent: ThreadMeta, children: ThreadMeta[], pa
  */
 export function projectThreadTaskStatus(parent: ThreadMeta, children: ThreadMeta[], partial = false): TaskStatus | undefined {
   const linked = children.filter((child) => child.parentThreadId === parent.threadId && (!child.clarification || child.turns > 1));
-  const open = linked.some((child) => child.status === "routing" || child.status === "delivering" || child.status === "working");
+  const open = linked.some((child) => isOpenStatus(child.status));
   if (open) return "working";
   if (parent.status === "failed" || parent.status === "cancelled") return parent.status;
   if (partial) return "unknown";

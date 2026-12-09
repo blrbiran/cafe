@@ -6,7 +6,11 @@
 
 Cafe 面向单机和小团队，应该可以长期无人值守运行。历史增长不应拖慢新单；断线、普通重启、缓存或搜索投影落后不应要求人来修；授权、交付、关闭和显示状态各有一处可信实现。维持现有 CLI/MCP/Web/Connector/Barista 的用户功能，而不是承诺旧二进制、旧存储布局或所有内部字段永远可互通。不引入多租户、跨 Host 共识、远程 SQL 集群、物理分片或全量历史内存镜像。
 
-## 当前状态（Round 98，2026-12-09；本节优先于下文的旧描述）
+## 当前状态（Round 103，2026-12-10；本节优先于下文的旧描述）
+
+- **最新一轮**：[v17 总纲](../superpowers/specs/2026-12-10-cafe-architecture-master-plan-v17-design.md)（Round 103）。协议 **6**、schema **8**：已接受答案只带引用（`replyEventId`，读侧 `Store.hydrate`）；删除记录原因（`manual` 是终局，`retention` 可修复）；删掉派生表 `events_totals` 与每事件触发器（确定性写页 −6.04%）；`listByParticipant` 由 `IN` 改 `EXISTS`（10k Threads 55.9→1.8 ms）；`cafe update` 升级前备份 + 回滚拒绝 + `/api/health.schema`；路由内一次 `TeamView`、`isOpenStatus` 单一谓词。下一步见 v17 §4：relay 只带引用（需等待证据）、`daemon.ts` 查询/投递切片、运维指标。
+- **v16 第二阶段**（Round 102，协议 5 / schema v6）：Host 间按接收方位置的日志传送；拉补路径删除；恢复投递改为路由就绪即投递。多 Host 现场观察（`replication.links` 的 stalled/repairing/orphanUnresolved/repairExpired 长期为 0）仍是等人事项。
+
 
 下文写于 Round 77–80，那时 JSONL 仍是权威。此后的实际进展以逐轮总纲为准（v6 → v14，`docs/superpowers/specs/2026-12-0*-cafe-architecture-master-plan-v*-design.md`），要点：
 

@@ -31,7 +31,7 @@ import { EVENT_COLUMN_NAMES, eventColumns, eventColumnValues } from "./event-col
 /** How much of one journal an ordinary read imports in a single pass. */
 const IMPORT_PAGE_BYTES = 2 * 1024 * 1024;
 /** The schema ladder's top step (`PRAGMA user_version`); see `initialize`. */
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 8;
 /**
  * #319 v16 §3.6: the last step every process that opens the database runs. Steps above it run only in
  * a Store opened with `migrate: true` — the daemon, under its writer lease.
@@ -52,6 +52,15 @@ const INSERT_EVENT_SQL = `INSERT INTO events(rowid, event_id, thread_id, order_i
 /** Round 93: how long new events wait before the search index catches up (one FTS transaction per burst). */
 const SEARCH_CATCH_UP_MS = 100;
 const SEARCH_PAGE = 500;
+
+/** #319 v17 §3.A: the tombstone row read at `armLog` / after a delete, in memory. */
+function tombstoneOf(row: { deletedAt: number; reason: string; orders: string | null }): Tombstone {
+  let orders: string[] = [];
+  if (row.orders) {
+    try { const parsed = JSON.parse(row.orders); if (Array.isArray(parsed)) orders = parsed.filter((id): id is string => typeof id === "string"); } catch { /* a corrupt marker names no Orders */ }
+  }
+  return { deletedAt: row.deletedAt, reason: row.reason === "manual" ? "manual" : "retention", orders: new Set(orders) };
+}
 
 /** The assignments an envelope claims, by the append conflict check's own rule. */
 function assignmentsOf(env: ThreadEnvelope): Array<OrderAssignment | OrderAssignmentReference> {
@@ -95,6 +104,21 @@ export interface StoreOptions {
   epoch?: { size?: number; limit?: number; margin?: number };
 }
 export type { MissingEventAuthority };
+
+/**
+ * #319 v17 §3.A (schema v7): why a Thread was deleted here, and (for a person's delete) the Orders
+ * that existed at the deletion. A `retention` tombstone is a local space decision — another Host's
+ * later activity may repair the history back. A `manual` one is a person saying "this content is
+ * unwanted": rows of the Orders listed in `orders` are refused however late they arrive, and the
+ * tombstone is never pruned by the retention sweep.
+ */
+export type TombstoneReason = "retention" | "manual";
+export interface Tombstone {
+  deletedAt: number;
+  reason: TombstoneReason;
+  /** Order ids that existed at a manual deletion (`[]` for a retention prune). */
+  orders: ReadonlySet<string>;
+}
 
 
 /**
@@ -161,7 +185,7 @@ const RECIPIENT_ASSIGNMENT_CLOCK_SKEW_MS = 5 * 60_000;
 // Not `kv`, `registry`, `owner_delivery_data`: their values can be whole JSON documents, and a WITHOUT
 // ROWID leaf keeps only ~1 KiB of a row locally (a rowid leaf ~4 KiB), so they would overflow.
 const WITHOUT_ROWID_TABLES = [
-  "events_totals", "thread_participants", "event_assignments", "order_assignments",
+  "thread_participants", "event_assignments", "order_assignments",
   "channel_stats", "search_indexed", "agent_sessions", "search_backfilled_threads",
 ] as const;
 
@@ -272,6 +296,12 @@ export class Store {
   readonly home: string;
   /** Rows the schema-4 step of this open repaired (zero when the home was already at 4); /api/health shows them. */
   readonly upgradeRepairs = { finalReplyAt: 0, finalReport: 0, failed: 0 };
+  /**
+   * #319 v17 §3.E: what this open did to the schema — the version it found, the version it left, and
+   * whether it ran the ladder. `/api/health` reports it so a person can tell a migrated home from a
+   * fresh one; the CLI prints the version. Reads no clock.
+   */
+  readonly schemaRun = { from: 0, to: 0, migrated: false };
 
   /** Whether this Store runs the leased schema steps (and may arm the log). */
   private readonly migrate: boolean;
@@ -287,10 +317,13 @@ export class Store {
   private epochBase = 0;
   private nextRowid = 0;
   /**
-   * #319 v16 §3.5 (rev.5 M-5): the tombstones, `threadId → deleted_at`. A miss (almost every event)
-   * costs no statement; so does an event written after the deletion.
+   * #319 v16 §3.5 (rev.5 M-5): the tombstones, `threadId → { deletedAt, reason, orders }`. A miss
+   * (almost every event) costs no statement; so does an event written after the deletion.
+   * Round 103 (#319 v17 §3.A, schema v7): `reason` tells a retention prune (repairable) from a
+   * person's delete ("this content is unwanted"); `orders` is the set of Orders that existed at a
+   * manual deletion — a row of one of those is refused however late it arrives.
    */
-  private readonly tombstones = new Map<string, number>();
+  private readonly tombstones = new Map<string, Tombstone>();
   /** #319 v16 §4.5 (rev.9 CRIT-B): the repair marks, `threadId → "peer\0mode"` (read at `armLog()`). */
   private readonly repairs = new Map<string, Set<string>>();
   /** The daemon's fail-stop for an invariant the Store cannot continue past (rowid reuse, epochs used up). */
@@ -472,6 +505,8 @@ export class Store {
     const readVersion = () => (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
     const seen = readVersion();
     if (seen > SCHEMA_VERSION) throw new Error(`cafe.db has schema version ${seen}, newer than this cafe (${SCHEMA_VERSION}); install the same or a newer cafe release`);
+    this.schemaRun.from = seen;
+    this.schemaRun.to = seen;
     // #319 v16 §3.6 (rev.3 I3, rev.4 M4): any process brings the database to 4; only the daemon,
     // under its writer lease, runs the steps above it. A database already past 4 opens as it is.
     const target = this.migrate ? SCHEMA_VERSION : SHARED_SCHEMA_VERSION;
@@ -487,7 +522,13 @@ export class Store {
       if (version < 4) this.schemaV4();
       if (this.migrate && version < 5) this.schemaV5();
       if (this.migrate && version < 6) this.schemaV6();
-      if (version < target) this.db.exec(`PRAGMA user_version = ${target}`);
+      if (this.migrate && version < 7) this.schemaV7();
+      if (this.migrate && version < 8) this.schemaV8();
+      if (version < target) {
+        this.db.exec(`PRAGMA user_version = ${target}`);
+        this.schemaRun.to = target;
+        this.schemaRun.migrated = true;
+      }
       this.db.exec("COMMIT");
     } catch (error) {
       if (this.db.isTransaction) this.db.exec("ROLLBACK");
@@ -616,6 +657,38 @@ export class Store {
     for (const { n, hi } of this.db.prepare(`SELECT rowid / ${Math.trunc(this.epochSize)} AS n, MAX(rowid) AS hi FROM events GROUP BY n`).all() as Array<{ n: number; hi: number }>) {
       if (n < newest) fill.run(hi, n, hi);
     }
+  }
+
+  /**
+   * Schema version 7 (#319 v17 §3.A, Round 103). Leased like v5/v6, inside the ladder's transaction.
+   * - `deleted_threads.reason`: why a Thread went — `retention` (the sweep: a local space decision,
+   *   repairable from another Host) or `manual` (a person said the content is unwanted). Rows written
+   *   before this step are `retention`: their semantics were the sweep's (repair back on new activity).
+   * - `deleted_threads.orders`: for a manual delete, the Orders that existed then (JSON array); a row
+   *   of one is refused however late it arrives. NULL for a retention prune.
+   */
+  private schemaV7(): void {
+    const cols = new Set((this.db.prepare("PRAGMA table_info(deleted_threads)").all() as Array<{ name: string }>).map((c) => c.name));
+    if (!cols.has("reason")) this.db.exec("ALTER TABLE deleted_threads ADD COLUMN reason TEXT NOT NULL DEFAULT 'retention'");
+    if (!cols.has("orders")) this.db.exec("ALTER TABLE deleted_threads ADD COLUMN orders TEXT");
+  }
+
+  /**
+   * Schema version 8 (#319 v17 §3.C, Round 103). Leased like v5–v7, inside the ladder's transaction.
+   * `events_totals` and its three triggers go: the trigger was an upsert on every inserted, updated
+   * and deleted event — the deterministic page gate measured 6.0% of all frames — and only two
+   * loopback health values read it. `eventsMetrics` and `quarantinedCount` now aggregate `events`
+   * on demand (a full scan on `/api/metrics`, which nothing polls). The write path loses one
+   * statement per event; nothing else changes.
+   */
+  private schemaV8(): void {
+    this.db.exec(`
+      DROP TRIGGER IF EXISTS events_totals_ai;
+      DROP TRIGGER IF EXISTS events_totals_ad;
+      DROP TRIGGER IF EXISTS events_totals_au;
+      DROP TABLE IF EXISTS events_totals;
+      DELETE FROM kv WHERE key = 'eventsTotalsBuilt';
+    `);
   }
 
   /**
@@ -1347,8 +1420,8 @@ export class Store {
     const last = (this.db.prepare("SELECT COALESCE(MAX(n), 0) AS n FROM log_epochs").get() as { n: number }).n;
     if (last >= this.epochLimit - EPOCH_START_RESERVE) this.renumberLog();
     // rev.4 M4: only the daemon's Store holds the tombstones in memory (one read at arm time).
-    for (const row of this.db.prepare("SELECT thread_id AS threadId, deleted_at AS deletedAt FROM deleted_threads WHERE origin_host = ''").all() as Array<{ threadId: string; deletedAt: number }>) {
-      this.tombstones.set(row.threadId, row.deletedAt);
+    for (const row of this.db.prepare("SELECT thread_id AS threadId, deleted_at AS deletedAt, reason, orders FROM deleted_threads WHERE origin_host = ''").all() as Array<{ threadId: string; deletedAt: number; reason: string; orders: string | null }>) {
+      this.tombstones.set(row.threadId, tombstoneOf(row));
     }
     for (const mark of this.threadRepairs.all()) this.rememberRepair(mark.threadId, mark.peer, mark.mode);
     this.logArmed = true;
@@ -2022,8 +2095,13 @@ export class Store {
    * the Thread. No statement unless the Thread has a tombstone and the event predates it.
    */
   tombstoned(env: ThreadEnvelope): boolean {
-    const deletedAt = this.tombstones.get(env.threadId);
-    if (deletedAt === undefined || env.at > deletedAt) return false;
+    const tomb = this.tombstones.get(env.threadId);
+    if (!tomb) return false;
+    // #319 v17 §3.A: a person's delete is about the Orders that existed then — a row of one is
+    // refused whenever it arrives (clock skew or a late repair cannot bring the content back); a new
+    // Order after the deletion rebuilds the Thread.
+    if (tomb.reason === "manual") return tomb.orders.has(env.orderId);
+    if (env.at > tomb.deletedAt) return false;
     if (typeof env.originSeq !== "number") return true;
     const origin = env.originHost ?? env.eventHostId ?? env.host;
     const snap = this.db.prepare("SELECT max_seq AS n FROM deleted_threads WHERE thread_id = ? AND origin_host = ?").get(env.threadId, origin) as { n: number } | undefined;
@@ -2127,12 +2205,18 @@ export class Store {
 
   /** #319 v16 §3.5: when this Host deleted the Thread (its tombstone's time), if it has a tombstone. */
   tombstoneAt(threadId: string): number | undefined {
-    return this.tombstones.get(threadId);
+    return this.tombstones.get(threadId)?.deletedAt;
   }
 
-  /** #319 v16 §3.5: drop tombstones deleted before `horizon` (the retention sweep). */
+  /** #319 v17 §3.A: the reason a Thread was deleted here, if it has a tombstone. */
+  tombstoneReason(threadId: string): TombstoneReason | undefined {
+    return this.tombstones.get(threadId)?.reason;
+  }
+
+  /** #319 v16 §3.5: drop retention tombstones deleted before `horizon` (the retention sweep). A
+   * person's delete (v17) is never pruned: there is no horizon at which that intent lapses. */
   pruneTombstones(horizon: number): number {
-    const gone = (this.db.prepare("SELECT thread_id AS threadId FROM deleted_threads WHERE origin_host = '' AND deleted_at < ?").all(horizon) as Array<{ threadId: string }>).map((r) => r.threadId);
+    const gone = (this.db.prepare("SELECT thread_id AS threadId FROM deleted_threads WHERE origin_host = '' AND reason = 'retention' AND deleted_at < ?").all(horizon) as Array<{ threadId: string }>).map((r) => r.threadId);
     if (!gone.length) return 0;
     this.transaction(() => {
       const del = this.db.prepare("DELETE FROM deleted_threads WHERE thread_id = ?");
@@ -2149,7 +2233,7 @@ export class Store {
   readEventsFromSeq(threadId: string, seq: number, limit?: number): ThreadEnvelope[] {
     const sql = `SELECT json FROM events WHERE thread_id = ? AND seq > ? ORDER BY seq${limit ? " LIMIT ?" : ""}`;
     const rows = (limit ? this.db.prepare(sql).all(threadId, seq, limit) : this.db.prepare(sql).all(threadId, seq)) as { json: string }[];
-    return envelopesOf(rows);
+    return this.hydrateAll(envelopesOf(rows));
   }
 
   /**
@@ -2241,9 +2325,9 @@ export class Store {
   }
 
   /** Threads whose rows cannot be served authoritatively (a creation line that never imported).
-   * `events_totals.creations` is maintained by the triggers, so this is a one-table count. */
+   * #319 v17 §3.C (schema v8): grouped from `events` on demand (a full scan, loopback health only). */
   quarantinedCount(): number {
-    const row = this.db.prepare("SELECT COUNT(*) AS n FROM events_totals WHERE n > 0 AND creations = 0").get() as { n: number };
+    const row = this.db.prepare("SELECT COUNT(*) AS n FROM (SELECT thread_id, SUM(CASE WHEN type IN ('order.created','order.replaced') THEN 1 ELSE 0 END) AS c FROM events GROUP BY thread_id HAVING c = 0)").get() as { n: number };
     return row.n;
   }
 
@@ -2258,7 +2342,18 @@ export class Store {
     return row ? Object.values(row)[0] : undefined;
   }
 
-  /** Round 85 (#319 Phase 1): the authority's own health, for `/api/health`. */
+  /**
+   * #319 v17 §3.E: what this open found and left — the schema version on disk and whether the
+   * ladder ran. `/api/health` reports it (a migrated home reads differently from a fresh one).
+   */
+  schemaStatus(): { version: number; from: number; migrated: boolean; target: number } {
+    const version = (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
+    return { version, from: this.schemaRun.from, migrated: this.schemaRun.migrated, target: SCHEMA_VERSION };
+  }
+
+  /** Round 85 (#319 Phase 1): the authority's own health, for `/api/metrics`.
+   * #319 v17 §3.C (schema v8): computed from `events` on demand — the derived table and its
+   * per-event trigger are gone. A full scan, on a loopback route nothing polls. */
   eventsMetrics(): {
     threads: number; events: number; bytes: number;
     /** Round 95: rows committed but not yet in their JSONL file (the mirror's backlog). */
@@ -2266,7 +2361,7 @@ export class Store {
     imported: number; importSkipped: number; importConflicts: number;
     quarantined: number;
   } {
-    const agg = this.db.prepare("SELECT COALESCE(SUM(n), 0) AS events, COALESCE(SUM(chars), 0) AS bytes, COUNT(*) AS threads FROM events_totals WHERE n > 0").get() as { events: number; bytes: number; threads: number };
+    const agg = this.db.prepare("SELECT COUNT(*) AS threads, COALESCE(SUM(n), 0) AS events, COALESCE(SUM(chars), 0) AS bytes FROM (SELECT thread_id, COUNT(*) AS n, SUM(LENGTH(json)) AS chars FROM events GROUP BY thread_id)").get() as { events: number; bytes: number; threads: number };
     return {
       threads: agg.threads, events: agg.events, bytes: agg.bytes,
       exportLagSeq: this.mirror.lag, exportFailures: this.mirror.stats.failures, mirrorRetrying: this.mirror.retrying,
@@ -2360,8 +2455,8 @@ export class Store {
           const from = this.searchWatermark();
           const rows = this.db.prepare("SELECT rowid AS r, json FROM events WHERE rowid > ? ORDER BY rowid LIMIT ?").all(from, SEARCH_PAGE) as { r: number; json: string }[];
           for (const row of rows) {
-            const env = parseEnvelope(row.json);
-            if (env) this.search.indexEvent(env, who);
+            const parsed = parseEnvelope(row.json);
+            if (parsed) this.search.indexEvent(this.hydrate(parsed), who);
           }
           if (rows.length) this.setKv("searchRowid", rows[rows.length - 1]!.r);
           return rows.length === SEARCH_PAGE;
@@ -2437,7 +2532,7 @@ export class Store {
     ).all(threadId, upper, limit + 1) as { seq: number; json: string }[];
     const hasMore = rows.length > limit;
     const page = rows.slice(0, limit);
-    const events = envelopesOf(page.map((r) => ({ json: r.json }))).reverse();
+    const events = this.hydrateAll(envelopesOf(page.map((r) => ({ json: r.json })))).reverse();
     let hiddenHeartbeats = 0;
     if (hide) {
       // The rows the page did not show but the stop point did include: between the oldest kept row
@@ -2501,8 +2596,7 @@ export class Store {
    * its predecessor belongs to the window too.
    */
   readOrderEvents(file: string, orderId: string): ThreadEnvelope[] {
-    const threadId = this.requireThreadId(file);
-    // Round 88 (#319 v6 P0): split the OR so each half is an index seek instead of one Thread scan.
+    const threadId = this.requireThreadId(file);    // Round 88 (#319 v6 P0): split the OR so each half is an index seek instead of one Thread scan.
     const rows = this.db.prepare(
       `SELECT json FROM (
          SELECT seq, json FROM events WHERE thread_id = ? AND order_id = ?
@@ -2510,7 +2604,7 @@ export class Store {
          SELECT seq, json FROM events WHERE thread_id = ? AND previous_order_id = ?
        ) ORDER BY seq`,
     ).all(threadId, orderId, threadId, orderId) as { json: string }[];
-    const events = envelopesOf(rows);
+    const events = this.hydrateAll(envelopesOf(rows));
     // The window starts at the last creation of this Order; a malformed journal with more than one
     // keeps the same rule the backward scan used.
     let creation = -1;
@@ -2543,7 +2637,7 @@ export class Store {
     if (!anchor) return { events: [], found: false };
     const rows = this.db.prepare("SELECT json FROM events WHERE thread_id = ? AND seq > ? ORDER BY seq LIMIT ?").all(threadId, anchor.seq, max + 1) as { json: string }[];
     if (rows.length > max) return { events: [], found: false };
-    return { events: envelopesOf(rows), found: true };
+    return { events: this.hydrateAll(envelopesOf(rows)), found: true };
   }
 
   /**
@@ -2570,7 +2664,8 @@ export class Store {
         : this.db.prepare(`${base} AND seq < ? ORDER BY seq DESC LIMIT ?`).all(threadId, ...(types ?? []), cursor, PAGE)) as { seq: number; json: string }[];
       if (!rows.length) break;
       for (const row of rows) {
-        const env = parseEnvelope(row.json);
+        const parsed = parseEnvelope(row.json);
+        const env = parsed ? this.hydrate(parsed) : undefined;
         if (env && matches(env)) events.push(env);
         if (events.length >= limit) return events.reverse();
       }
@@ -2583,7 +2678,8 @@ export class Store {
   readNewestEvent(file: string, sql: string, ...args: Array<string | number>): ThreadEnvelope | undefined {
     const threadId = this.requireThreadId(file);
     const row = this.db.prepare(sql).get(threadId, ...args) as { json: string } | undefined;
-    return row ? parseEnvelope(row.json) : undefined;
+    const env = row ? parseEnvelope(row.json) : undefined;
+    return env ? this.hydrate(env) : undefined;
   }
 
   /** The newest event matching `match`, newest first; stops at the first hit. */
@@ -2591,8 +2687,10 @@ export class Store {
     const threadId = this.requireThreadId(file);
     const rows = this.db.prepare("SELECT json FROM events WHERE thread_id = ? ORDER BY seq DESC").all(threadId) as { json: string }[];
     for (const row of rows) {
-      const env = parseEnvelope(row.json);
-      if (env && match(env)) return env;
+      const parsed = parseEnvelope(row.json);
+      if (!parsed) continue;
+      const env = this.hydrate(parsed);
+      if (match(env)) return env;
     }
     return undefined;
   }
@@ -2604,9 +2702,53 @@ export class Store {
     return row ? parseEnvelope(row.json) : undefined;
   }
 
+  /**
+   * #319 v17 §3.B (protocol 6): fill a stored `order.final-accepted` that names its answer instead of
+   * copying it. One primary-key read per such row (rare), and only when the text is missing, so rows
+   * written before the change cost nothing. An answer that cannot be read (a pruned or refused row)
+   * stays as it is: the event is still a final answer, it just has no text to show.
+   */
+  hydrate(env: ThreadEnvelope): ThreadEnvelope {
+    const event = env.event;
+    if (event?.type !== "order.final-accepted" || typeof event.text === "string") return env;
+    // The reply must be this Order's: a reference to another Order's reply in the same Thread is not
+    // this answer (review MINOR). A row without `orderId` (a legacy fixture) is accepted as is.
+    const row = this.db.prepare("SELECT json FROM events WHERE event_id = ? AND thread_id = ? AND (order_id = ? OR ? IS NULL)").get(event.replyEventId, env.threadId, env.orderId, env.orderId ?? null) as { json: string } | undefined;
+    const reply = row ? parseEnvelope(row.json)?.event : undefined;
+    if (reply?.type !== "order.replied") return env;
+    return { ...env, event: { ...event, text: reply.text, ...(reply.attachments?.length ? { attachments: reply.attachments } : {}) } };
+  }
+
+  /** Hydrate a batch: one `IN` query for every reference that needs it, not one per row. */
+  hydrateAll(envs: ThreadEnvelope[]): ThreadEnvelope[] {
+    const ids = new Set<string>();
+    for (const env of envs) {
+      const event = env.event;
+      if (event?.type === "order.final-accepted" && typeof event.text !== "string") ids.add(event.replyEventId);
+    }
+    if (!ids.size) return envs;
+    const replies = new Map<string, ThreadEnvelope>();
+    const list = [...ids];
+    for (let i = 0; i < list.length; i += 200) {
+      const chunk = list.slice(i, i + 200);
+      const rows = this.db.prepare(`SELECT json FROM events WHERE event_id IN (${chunk.map(() => "?").join(", ")})`).all(...chunk) as Array<{ json: string }>;
+      for (const row of rows) {
+        const env = parseEnvelope(row.json);
+        if (env?.event.type === "order.replied") replies.set(env.eventId, env);
+      }
+    }
+    return envs.map((env) => {
+      const event = env.event;
+      if (event?.type !== "order.final-accepted" || typeof event.text === "string") return env;
+      const reply = replies.get(event.replyEventId);
+      // The reply must be this Order's (see `hydrate`).
+      if (reply?.event.type !== "order.replied" || reply.orderId !== env.orderId) return env;
+      return { ...env, event: { ...event, text: reply.event.text, ...(reply.event.attachments?.length ? { attachments: reply.event.attachments } : {}) } };
+    });
+  }
+
   /** One metadata write, one commit (see `ThreadRows.write`). */
-  putThread(meta: ThreadMeta): number {
-    return this.transaction(() => this.threads.write(meta));
+  putThread(meta: ThreadMeta): number {    return this.transaction(() => this.threads.write(meta));
   }
 
   /** Whether the participant index has been backfilled from the journal for every Thread (#255). */
@@ -2646,9 +2788,10 @@ export class Store {
    * creations, routing, closes and final answers (`final_answer` mirrors `orderReplyView`).
    */
   followupEvents(threadId: string): ThreadEnvelope[] {
-    return envelopesOf(this.db.prepare(
+    // #319 v17 §3.B: a final answer may be a reference to its reply; hydrate before the fold reads text.
+    return this.hydrateAll(envelopesOf(this.db.prepare(
       "SELECT json FROM events WHERE thread_id = ? AND (type IN ('order.created', 'order.replaced', 'order.routed', 'order.closed') OR final_answer = 1) ORDER BY seq",
-    ).all(threadId) as { json: string }[]);
+    ).all(threadId) as { json: string }[]));
   }
 
   /**
@@ -2684,8 +2827,11 @@ export class Store {
     this.transaction(() => this.threads.rebuildChannelStats());
   }
 
-  /** Delete thread rows and their JSONL files; empty day directories go too. Returns bytes freed. */
-  deleteThreads(metas: ThreadMeta[]): number {
+  /** Delete thread rows and their JSONL files; empty day directories go too. Returns bytes freed.
+   * #319 v17 §3.A: `reason` separates the retention sweep (repairable elsewhere) from a person's
+   * delete (schema v7); a manual deletion records the Orders that existed, so late rows of one are
+   * refused instead of repairing the content back. */
+  deleteThreads(metas: ThreadMeta[], reason: TombstoneReason = "retention"): number {
     let bytes = 0;
     const del = this.db.prepare("DELETE FROM threads WHERE thread_id = ?");
     const delOwnerDeliveryData = this.db.prepare("DELETE FROM owner_delivery_data WHERE thread_id = ?");
@@ -2701,18 +2847,18 @@ export class Store {
     const delEvents = this.db.prepare("DELETE FROM events WHERE thread_id = ?");
     const delEventAssignments = this.db.prepare("DELETE FROM event_assignments WHERE thread_id = ?");
     const delJournalExport = this.db.prepare("DELETE FROM journal_export WHERE thread_id = ?");
-    // Round 90 (#319 v7 A2/A3): the derived totals die with their Thread (a recreated Thread starts clean).
-    const delEventTotals = this.db.prepare("DELETE FROM events_totals WHERE thread_id = ?");
+    // #319 v17 §3.C: schema v8 dropped `events_totals`, so a deleted Thread has no derived totals to remove.
     // #319 v16 §3.5 (rev.2 C1): the tombstone records each origin's position at the deletion, taken
     // before the events go; another deletion keeps the higher position and the new time. rev.7 I4:
     // read from `events` (the partial index), not `origin_seq_max` (schema v6 dropped it).
     const deletedAt = Date.now();
-    const snapshot = this.db.prepare(`INSERT INTO deleted_threads(thread_id, origin_host, max_seq, deleted_at)
-      SELECT thread_id, origin_host, MAX(origin_seq), ? FROM events
+    const ordersOf = this.db.prepare("SELECT DISTINCT order_id AS id FROM events WHERE thread_id = ? AND order_id IS NOT NULL");
+    const snapshot = this.db.prepare(`INSERT INTO deleted_threads(thread_id, origin_host, max_seq, deleted_at, reason, orders)
+      SELECT thread_id, origin_host, MAX(origin_seq), ?, 'retention', NULL FROM events
         WHERE thread_id = ? AND origin_host IS NOT NULL AND origin_seq IS NOT NULL GROUP BY origin_host
       ON CONFLICT(thread_id, origin_host) DO UPDATE SET max_seq = MAX(deleted_threads.max_seq, excluded.max_seq), deleted_at = excluded.deleted_at`);
-    const marker = this.db.prepare(`INSERT INTO deleted_threads(thread_id, origin_host, max_seq, deleted_at) VALUES (?, '', 0, ?)
-      ON CONFLICT(thread_id, origin_host) DO UPDATE SET deleted_at = excluded.deleted_at`);
+    const marker = this.db.prepare(`INSERT INTO deleted_threads(thread_id, origin_host, max_seq, deleted_at, reason, orders) VALUES (?, '', 0, ?, ?, ?)
+      ON CONFLICT(thread_id, origin_host) DO UPDATE SET deleted_at = excluded.deleted_at, reason = excluded.reason, orders = excluded.orders`);
     // Round 97 (#319 v13 review #16): participants were never deleted, so a pruned Thread kept its
     // agent rows (and the agent index) forever.
     const delParticipants = this.db.prepare("DELETE FROM thread_participants WHERE thread_id = ?");
@@ -2723,6 +2869,10 @@ export class Store {
     // a crash) left rows pointing at a file that was already gone; a retried Thread then looked
     // "imported but empty". The file paths are computed here, the removals happen below.
     const doomed: Array<[string, string]> = [];
+    // #319 v17 §3.A: the Orders a manual delete names in memory (set inside the transaction, used after COMMIT).
+    const manualOrders = new Map<string, Set<string>>();
+    // The tombstone row this delete is about to replace (a manual one stays manual; its Orders union).
+    const priorMarkerFor = this.db.prepare("SELECT reason, orders FROM deleted_threads WHERE thread_id = ? AND origin_host = ''");
     const touchedChannels = new Set<string>();
     this.transaction(() => {
       for (const m of metas) {
@@ -2743,11 +2893,20 @@ export class Store {
         delArtifacts.run(m.threadId);
         delAssignments.run(m.threadId);
         snapshot.run(deletedAt, m.threadId);
-        marker.run(m.threadId, deletedAt);
+        // #319 v17 §3.A: a person's delete names the Orders that existed, so a row of one is refused
+        // however late it arrives (a retention prune keeps NULL — its repair is legitimate).
+        // Review CRITICAL: a later delete of a rebuilt Thread must not downgrade a manual tombstone
+        // to retention nor forget the Orders deleted before (their ids no longer sit in `events`).
+        // `manual` is sticky and the Order sets are unioned.
+        const prior = priorMarkerFor.get(m.threadId) as { reason: string; orders: string | null } | undefined;
+        const priorOrders = prior?.orders ? (JSON.parse(prior.orders) as string[]) : [];
+        const manual = reason === "manual" || prior?.reason === "manual";
+        const orders = manual ? [...new Set([...priorOrders, m.orderId, ...(ordersOf.all(m.threadId) as Array<{ id: string }>).map((r) => r.id)])] : null;
+        if (orders) manualOrders.set(m.threadId, new Set(orders));
+        marker.run(m.threadId, deletedAt, manual ? "manual" : "retention", orders ? JSON.stringify(orders) : null);
         delEvents.run(m.threadId);
         delEventAssignments.run(m.threadId);
         delJournalExport.run(m.threadId);
-        delEventTotals.run(m.threadId);
         // §4.5 (rev.9): an unfinished repair of the Thread goes with it.
         this.threadRepairs.removeThread(m.threadId);
         // Never touch files outside this home's sessions/ directory, whatever the metadata says.
@@ -2767,7 +2926,11 @@ export class Store {
     this.afterCommit(() => {
       for (const m of metas) {
         this.mirrorFiles.delete(m.threadId);
-        this.tombstones.set(m.threadId, deletedAt);
+        const kept = this.tombstones.get(m.threadId);
+        const orders = manualOrders.get(m.threadId);
+        const wantManual = reason === "manual" || kept?.reason === "manual";
+        const merged = new Set([...(kept?.orders ?? []), ...(orders ?? [])]);
+        this.tombstones.set(m.threadId, { deletedAt, reason: wantManual ? "manual" : "retention", orders: merged });
         this.repairs.delete(m.threadId);
       }
       for (const [threadId, file] of doomed) this.mirror.remove(threadId, file);

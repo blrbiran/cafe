@@ -32,3 +32,17 @@ it("only accepts a final decision matching the exact non-audit source reply", ()
   ];
   for (const candidate of rejected) expect(matchesAcceptedReply(decision, candidate)).toBe(false);
 });
+
+// Review CRITICAL (Round 103): a protocol-6 decision carries no attachments, so the proof must not
+// compare it against an answer that has files (undefined !== [...]). The reference rule applies.
+it("accepts a protocol-6 decision naming an answer that carries attachments", () => {
+  const decision = { ...from, at: 2, eventId: "final", event: { type: "order.final-accepted", agentId: "a", assignmentId: "allocation", replyEventId: "reply" } } as const;
+  const reply = {
+    ...from, at: 1, eventId: "reply",
+    event: { type: "order.replied", agentId: "a", assignmentId: "allocation", text: "answer", final: true, awaitingOwner: true, attachments: [{ id: "f1", name: "out.txt", mime: "text/plain", size: 3, sha256: "0".repeat(64), host: "owner" }] },
+  } as unknown as ThreadEnvelope;
+  expect(matchesAcceptedReply(decision, reply)).toBe(true);
+  // A legacy decision that states different files is still refused.
+  const legacy = { ...decision, event: { ...decision.event, text: "answer", attachments: [{ id: "f2", name: "x", mime: "text/plain", size: 1, sha256: "1".repeat(64), host: "owner" }] } } as const;
+  expect(matchesAcceptedReply(legacy as unknown as ThreadEnvelope, reply)).toBe(false);
+});

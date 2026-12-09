@@ -177,6 +177,8 @@ daemon
         `host:      ${s.host}${s.isRoot ? " (root)" : ""}`,
         `mode:      ${s.isRoot ? "root" : "daemon"}`,
         `version:   ${h.version ?? "unknown"}`,
+        // #319 v17 §3.E: the schema a person's home is on, and whether this start migrated it.
+        ...(h.schema ? [`schema:    v${h.schema.version}${h.schema.migrated ? ` (migrated from v${h.schema.from} on this start)` : ""}`] : []),
         `url:       ${base()}`,
         `web:       ${webLine(base(), settings.web?.https)}`,
         `advertise: ${loadConfig().advertise ?? "(not set; other machines use any local address)"}`,

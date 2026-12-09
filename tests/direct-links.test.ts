@@ -1,46 +1,19 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { stringify } from "yaml";
 import { describe, expect, it } from "vitest";
 import { eventAssignments } from "@cafe/protocol";
-import { runDaemon, type Running } from "@cafe/daemon";
 import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 import { startEnrolledChild } from "./tls-helpers.ts";
+import { restartableRoot } from "./harness/pair.ts";
 
 const cleanup = useCleanup();
 
 const timing = { ...FAST, linkConnectTimeoutMs: 300, linkIdleMs: 60_000 };
 
-/** A Root that can be stopped and started again on the same home and port. */
-async function restartableRoot() {
-  const home = mkdtempSync(join(tmpdir(), "cafe-root-"));
-  writeFileSync(join(home, "config.yml"), stringify({ host: "root", token: "t0k", port: 0, mode: "root", advertise: "127.0.0.1", security: { mode: "plaintext" } }));
-  const opts = { home, timing, log: () => {}, noSupervisor: true, webDist: join(home, "none") };
-  let r: Running | undefined = await runDaemon(opts);
-  const port = r.server.port;
-  const root = {
-    addr: `127.0.0.1:${port}`,
-    get daemon() {
-      return r!.daemon;
-    },
-    async stop() {
-      await r?.stop();
-      r = undefined;
-    },
-    async start() {
-      r = await runDaemon({ ...opts, port });
-    },
-  };
-  cleanup.push(async () => {
-    await root.stop();
-    rmSync(home, { recursive: true, force: true });
-  });
-  return root;
-}
-
 async function network() {
-  const root = await restartableRoot();
+  const root = await restartableRoot({ timing, home: undefined });
+  cleanup.push(root.close);
   const a = await startDaemon("pc1", { config: { root: root.addr }, timing });
   cleanup.push(a.stop);
   const b = await startDaemon("pc2", { config: { root: root.addr }, timing });
@@ -111,12 +84,12 @@ describe("direct links while the Root is offline (ADR-0004)", () => {
     const recipientAssignment = b.daemon.thread(res.threadId)?.events.find(({ event }) => eventAssignments(event).length > 0);
     expect(recipientAssignment?.eventId).toBe(sourceAssignment?.eventId);
 
-    await root.start();
+    await root.restart();
     await waitFor(() => a.daemon.rootOnline, 5000);
     // The owner's close and the recipient's reply travel on different origins and arrive independently;
     // the state the test is about is "the Root holds both", so wait for the reply, not only for done.
-    await waitFor(() => root.daemon.thread(res.threadId)?.meta.status === "done" && (root.daemon.thread(res.threadId)?.meta.replies.length ?? 0) > 0, 5000);
-    const onRoot = root.daemon.thread(res.threadId)!;
+    await waitFor(() => root.current().daemon.thread(res.threadId)?.meta.status === "done" && (root.current().daemon.thread(res.threadId)?.meta.replies.length ?? 0) > 0, 5000);
+    const onRoot = root.current().daemon.thread(res.threadId)!;
     expect(onRoot.meta.replies[0]).toMatchObject({ agentId: worker.rec.agentId });
     // Idempotent on eventId: no duplicate events on the Root's copy.
     const ids = onRoot.events.map((e) => e.eventId);
@@ -124,9 +97,9 @@ describe("direct links while the Root is offline (ADR-0004)", () => {
     // N9, plaintext (#319 v16 §4.2): two children's logs reach the Root in either order — the target's
     // log carries the owner's creation (relayed to it directly) before its own reply, so the Root
     // converges on every event of both, nothing staged.
-    const sorted = (d: { daemon: { thread(id: string): { events: Array<{ eventId: string }> } | undefined } }) => (d.daemon.thread(res.threadId)?.events ?? []).map((e) => e.eventId).sort();
-    await waitFor(() => [a, b].every((d) => sorted(d).every((id) => sorted(root).includes(id))), 5000);
-    expect(root.daemon.store.pending.list(res.threadId)).toEqual([]);
+    const sorted = (d: { thread(id: string): { events: Array<{ eventId: string }> } | undefined }) => (d.thread(res.threadId)?.events ?? []).map((e) => e.eventId).sort();
+    await waitFor(() => [a.daemon, b.daemon].every((d) => sorted(d).every((id) => sorted(root.current().daemon).includes(id))), 5000);
+    expect(root.current().daemon.store.pending.list(res.threadId)).toEqual([]);
   });
 
   // Round 89 (#319 v6 P2.2), protocol 5 (#319 v16 §4.10): the time window is gone, and so is the
@@ -137,7 +110,7 @@ describe("direct links while the Root is offline (ADR-0004)", () => {
     cleanup.push(() => c.close());
     const first = await c.ask({ body: "before the outage", to: "worker" });
     await untilClosed(c, first.threadId, first.orderId);
-    await waitFor(() => root.daemon.thread(first.threadId)?.meta.status === "done", 3000);
+    await waitFor(() => root.current().daemon.thread(first.threadId)?.meta.status === "done", 3000);
 
     await root.stop();
     await waitFor(() => !a.daemon.rootOnline, 3000);
@@ -147,13 +120,13 @@ describe("direct links while the Root is offline (ADR-0004)", () => {
     expect(a.daemon.store.getKv("replicationDirty")).toBeUndefined();
     expect(a.daemon.store.getKv("backfillSince")).toBeUndefined();
 
-    await root.start();
+    await root.restart();
     await waitFor(() => a.daemon.rootOnline, 5000);
-    await waitFor(() => root.daemon.thread(first.threadId)?.meta.turns === 2 && root.daemon.thread(first.threadId)?.meta.status === "done", 5000);
+    await waitFor(() => root.current().daemon.thread(first.threadId)?.meta.turns === 2 && root.current().daemon.thread(first.threadId)?.meta.status === "done", 5000);
     // Event for event: everything the child holds of the Thread is on the Root, once.
-    const held = (d: { daemon: { thread(id: string): { events: Array<{ eventId: string }> } | undefined } }) => (d.daemon.thread(first.threadId)?.events ?? []).map((e) => e.eventId);
-    await waitFor(() => held(a).every((id) => held(root).includes(id)), 5000);
-    const ids = held(root);
+    const held = (d: { thread(id: string): { events: Array<{ eventId: string }> } | undefined }) => (d.thread(first.threadId)?.events ?? []).map((e) => e.eventId);
+    await waitFor(() => held(a.daemon).every((id) => held(root.current().daemon).includes(id)), 5000);
+    const ids = held(root.current().daemon);
     expect(new Set(ids).size).toBe(ids.length);
   });
 

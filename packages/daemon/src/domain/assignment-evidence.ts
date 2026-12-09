@@ -16,12 +16,18 @@ export function isAssignedOrigin(
     record.assignment.targetHostId === event.eventHostId;
 }
 
-/** The caller already selected the newest journal row with the matching replyEventId. */
+/** The caller already selected the newest journal row with the matching replyEventId. #319 v17 §3.B:
+ * the decision may name its answer instead of copying it, so text/attachments are compared only when
+ * the decision carries them (new rows do not; rows written before protocol 6 do). */
 export function matchesAcceptedReply(decision: ThreadEnvelope, source: ThreadEnvelope): boolean {
   const { event } = decision;
   const reply = source.event;
-  return event.type === "order.final-accepted" && source.orderId === decision.orderId && source.threadId === decision.threadId &&
-    reply.type === "order.replied" && reply.final && !!reply.awaitingOwner && !reply.auditOnly &&
-    reply.agentId === event.agentId && reply.assignmentId === event.assignmentId && reply.text === event.text &&
-    canonicalJson(reply.attachments) === canonicalJson(event.attachments);
+  if (event.type !== "order.final-accepted" || source.orderId !== decision.orderId || source.threadId !== decision.threadId) return false;
+  if (reply.type !== "order.replied" || !reply.final || !reply.awaitingOwner || reply.auditOnly) return false;
+  if (reply.agentId !== event.agentId || reply.assignmentId !== event.assignmentId) return false;
+  if (typeof event.text === "string" && reply.text !== event.text) return false;
+  // Review CRITICAL: a protocol-6 decision carries no attachments, so an answer WITH files must not
+  // fail the proof on `undefined !== [...]`. Compare only what the decision states (as with `text`).
+  if (Array.isArray(event.attachments) && canonicalJson(reply.attachments) !== canonicalJson(event.attachments)) return false;
+  return true;
 }

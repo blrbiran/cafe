@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { onlineVersions, PROTOCOL_VERSION } from "@cafe/protocol";
+import { SCHEMA_VERSION } from "@cafe/daemon";
 import { startDaemon, waitFor } from "./helpers.ts";
 
 type D = Awaited<ReturnType<typeof startDaemon>>;
@@ -47,7 +48,7 @@ describe("cafe versions across Daemons", () => {
 
   // #319 v10 B1 / Round 97: each protocol is a flag day; an older Host is refused, not served.
   it("refuses a protocol-1 peer", async () => {
-    expect(PROTOCOL_VERSION).toBe(5);
+    expect(PROTOCOL_VERSION).toBe(6);
     const root = await startDaemon("v1r", { config: { mode: "root" }, version: "0.3.0" });
     running.push(root);
     const res = await rawInitialize(root.addr, { protocolVersion: 1, kind: "daemon", token: "t0k", host: "v1host", url: "ws://x", cafeVersion: "0.2.0" });
@@ -58,7 +59,9 @@ describe("cafe versions across Daemons", () => {
   it("reports its protocol version in /api/health for the CLI's one check", async () => {
     const root = await startDaemon("vh", { config: { mode: "root" } });
     running.push(root);
-    const health = await (await fetch(`http://${root.addr}/api/health`)).json() as { protocolVersion?: number };
+    const health = await (await fetch(`http://${root.addr}/api/health`)).json() as { protocolVersion?: number; schema?: { version: number; target: number } };
     expect(health.protocolVersion).toBe(PROTOCOL_VERSION);
+    // #319 v17 §3.E: a person (and `cafe update rollback`) can read the schema the home is on.
+    expect(health.schema).toEqual({ version: SCHEMA_VERSION, target: SCHEMA_VERSION, from: expect.any(Number), migrated: expect.any(Boolean) });
   });
 });

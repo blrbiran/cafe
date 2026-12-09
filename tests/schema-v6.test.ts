@@ -38,7 +38,7 @@ const query = <T>(home: string, sql: string): T[] => {
 };
 const version = (home: string) => query<{ user_version: number }>(home, "PRAGMA user_version")[0]!.user_version;
 const tables = (home: string) => query<{ name: string }>(home, "SELECT name FROM sqlite_master WHERE type = 'table'").map((t) => t.name);
-const trigger = (home: string) => query<{ sql: string }>(home, "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'events_totals_ai'")[0]!.sql;
+const trigger = (home: string) => query<{ sql: string }>(home, "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'events_totals_ai'")[0]?.sql;
 const his = (home: string) => query<{ n: number; hi: number | null }>(home, "SELECT n, hi FROM log_epochs ORDER BY n");
 
 /**
@@ -72,10 +72,12 @@ describe("schema v6 (#319 v16 §3.7)", () => {
     const store = new Store(home, { migrate: true, host: "root", epoch: EPOCH });
     cleanups.push(() => store.close());
     expect(version(home)).toBe(SCHEMA_VERSION);
-    expect(SCHEMA_VERSION).toBe(6);
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(6);
     expect(tables(home)).toEqual(expect.arrayContaining(["log_received", "thread_repairs", "log_epochs"]));
     expect(tables(home)).not.toContain("origin_seq_max");
-    expect(trigger(home)).not.toMatch(/origin_seq_max/);
+    // #319 v17 §3.C (schema v8): the per-event totals trigger is gone entirely.
+    expect(trigger(home)).toBeUndefined();
+    expect(tables(home)).not.toContain("events_totals");
     expect(query<{ name: string; pk: number; notnull: number }>(home, "PRAGMA table_info(log_received)").map((c) => [c.name, c.pk, c.notnull])).toEqual([
       ["peer", 1, 1], ["log_id", 2, 1], ["mode", 3, 1], ["epoch_n", 0, 0], ["epoch_run", 0, 0], ["pos", 0, 1], ["prior_cursor", 0, 0], ["own_origin", 0, 1],
     ]);
@@ -89,11 +91,10 @@ describe("schema v6 (#319 v16 §3.7)", () => {
     expect(store.getKv("replicationDirty")).toBeUndefined();
     expect(store.getKv("backfill")).toBeUndefined();
 
-    // events_totals is still kept by the trigger; nothing else is written for an origin.
+    // The v5 trigger was dropped with the table (schema v8); an append still reaches `events`.
     store.armLog();
     store.ensureLogOpen();
     store.appendEvent(store.threadFile("T", 1), ev("T", "c", 7));
-    expect(query(home, "SELECT n FROM events_totals WHERE thread_id = 'T'")).toEqual([{ n: 6 }]);
     expect(originsOf(store, "T")).toEqual([{ originHost: "c", maxSeq: 7 }]);
   });
 
@@ -136,7 +137,7 @@ describe("schema v6 (#319 v16 §3.7)", () => {
     const again = new Store(home, { migrate: false });
     expect(again.threads.exists("T")).toBe(true);
     again.close();
-    expect(version(home)).toBe(6);
+    expect(version(home)).toBe(SCHEMA_VERSION);
     expect(tables(home)).not.toContain("origin_seq_max");
   });
 
@@ -152,7 +153,7 @@ describe("schema v6 (#319 v16 §3.7)", () => {
     db.close();
     const store = new Store(home, { migrate: true, epoch: EPOCH });
     cleanups.push(() => store.close());
-    expect(version(home)).toBe(6);
+    expect(version(home)).toBe(SCHEMA_VERSION);
     expect(his(home)).toEqual(before);
     expect(tables(home)).not.toContain("origin_seq_max");
   });

@@ -33,11 +33,6 @@ export function httpsRequest(opts: { host: string; port: number; path: string; c
   });
 }
 
-/** A `node:https` Agent that trusts one CA, for client-side tests. */
-export function caAgent(ca: string): Agent {
-  return new Agent({ ca });
-}
-
 /**
  * Enroll a test child with a one-use invite and install its TLS materials under `childHome`:
  * `tls/ca.crt`, `tls/<host>.crt`, `tls/<host>.key`. Returns the pinned Root ID and CA fingerprint
@@ -130,4 +125,27 @@ export async function startEnrolledChild(
 /** SHA-256 of a certificate's public key (SPKI DER): the identity a renewal must keep. */
 export function spkiOf(pem: string): string {
   return createHash("sha256").update(new X509Certificate(pem).publicKey.export({ type: "spki", format: "der" })).digest("hex");
+}
+
+/**
+ * The leaf a fresh connection sees on `port`, as a PEM. #319 v17 §3.G: this was hand-written in
+ * `tls-runtime-renewal` and `tls-renew` (a fresh, non-keep-alive connection each time: a pooled
+ * socket would show the pre-renewal leaf after the server swapped its context).
+ */
+export function servedLeafPem(port: number, ca: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const req = request({ host: "127.0.0.1", port, path: "/api/health", method: "GET", ca, servername: undefined, agent: new Agent({ keepAlive: false }) }, (res) => {
+      const socket = res.socket as unknown as { getPeerCertificate(): { raw: Buffer } };
+      const raw = socket.getPeerCertificate().raw;
+      res.resume();
+      resolve(`-----BEGIN CERTIFICATE-----\n${raw.toString("base64").match(/.{1,64}/g)!.join("\n")}\n-----END CERTIFICATE-----\n`);
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+/** The served leaf as its SHA-256 fingerprint (a re-serialised PEM never byte-equals the issued one). */
+export async function servedLeafFingerprint(port: number, ca: string): Promise<string> {
+  return new X509Certificate(await servedLeafPem(port, ca)).fingerprint256;
 }

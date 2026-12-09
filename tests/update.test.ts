@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -32,7 +32,7 @@ function freePort(): Promise<number> {
 }
 
 /** A minimal release whose `bin/cafe.js` speaks just enough for the updater. */
-function makeRelease(work: string, version: string, opts: { failStart?: boolean; protocol?: number; name?: string } = {}): string {
+function makeRelease(work: string, version: string, opts: { failStart?: boolean; protocol?: number; name?: string; schema?: number } = {}): string {
   const root = join(work, `rel-${version}`);
   const pkg = join(root, "package");
   mkdirSync(join(pkg, "bin"), { recursive: true });
@@ -50,6 +50,7 @@ const args = process.argv.slice(2);
 const version = ${JSON.stringify(version)};
 if (args[0] === "--version") { console.log(version); process.exit(0); }
 if (args[0] === "--protocol-version") { console.log(${opts.protocol ?? PROTOCOL_VERSION}); process.exit(0); }
+if (args[0] === "schema-version") { console.log(${opts.schema ?? 4}); process.exit(0); }
 if (args[0] === "daemon" && args[1] === "start") {
   ${opts.failStart ? "process.exit(1);" : ""}
   const home = process.env.CAFE_HOME;
@@ -127,6 +128,32 @@ describe("controlled update (#27)", () => {
     expect(r.ok).toBe(true);
     expect(r.to).toBe("0.0.1");
     expect((await updateStatus(home, base)).running?.version).toBe("0.0.1");
+  }, 30_000);
+
+  // #319 v17 §3.E: the daemon is stopped and the old schema is still on disk — copy it before new code
+  // can migrate it, and refuse a rollback whose release cannot open the current schema.
+  it("copies cafe.db before switching releases, and refuses a rollback older than the schema", async () => {
+    const { home, work, base } = await setup();
+    // A database the daemon's real start would have created; the fake release only needs it to exist.
+    writeFileSync(join(home, "cafe.db"), "pre-update bytes\n");
+    writeFileSync(join(home, "cafe.db-wal"), "wal\n");
+    const first = await applyUpdate({ home, base, file: makeRelease(work, "0.0.1", { schema: 4 }), healthTimeoutMs: 8000 });
+    expect(first.ok).toBe(true);
+    expect(first.backup).toBe(join(home, "backups", "0.0.1-pre-update"));
+    expect(readFileSync(join(first.backup!, "cafe.db"), "utf8")).toBe("pre-update bytes\n");
+    expect(readFileSync(join(first.backup!, "cafe.db-wal"), "utf8")).toBe("wal\n");
+    // The "database" now reads as schema 9 while lastGood opens at most 4: rollback is refused with the backup path.
+    const srv = (await import("node:http")).createServer((rep, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true, version: "0.0.1", schema: { version: 9 } }));
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+    const { port } = srv.address() as { port: number };
+    try {
+      await expect(rollbackUpdate({ home, base: `http://127.0.0.1:${port}`, healthTimeoutMs: 2000 })).rejects.toThrow(/older release cannot open it/);
+    } finally {
+      srv.close();
+    }
   }, 30_000);
 
   it("rejects a bad package name, a wrong checksum and a protocol mismatch", async () => {

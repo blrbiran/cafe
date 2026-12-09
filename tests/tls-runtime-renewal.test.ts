@@ -2,8 +2,9 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { X509Certificate } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { Agent, get } from "node:https";
+
 import { startDaemon, useCleanup, tempDir } from "./helpers.ts";
+import { servedLeafPem } from "./tls-helpers.ts";
 
 /**
  * A Daemon that stays up must renew its own leaf before expiry (v4-6 §5 B). Here the leaf starts
@@ -13,17 +14,7 @@ import { startDaemon, useCleanup, tempDir } from "./helpers.ts";
 
 const cleanup = useCleanup();
 
-function leafPem(port: number, ca: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const req = get({ host: "127.0.0.1", port, path: "/api/health", ca, agent: new Agent({ keepAlive: false }) }, (res) => {
-      const socket = res.socket as unknown as { getPeerCertificate(): { raw: Buffer } };
-      const raw = socket.getPeerCertificate().raw;
-      res.resume();
-      resolve(`-----BEGIN CERTIFICATE-----\n${raw.toString("base64").match(/.{1,64}/g)!.join("\n")}\n-----END CERTIFICATE-----\n`);
-    });
-    req.on("error", reject);
-  });
-}
+const leafPem = servedLeafPem;
 
 async function waitForFreshLeaf(port: number, ca: string, undated: string, timeoutMs = 8_000): Promise<string> {
   const start = Date.now();

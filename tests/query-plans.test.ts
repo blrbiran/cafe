@@ -188,4 +188,19 @@ describe("status filters read without a status index that moves on every transit
     expect(plans(store, "working", (s) => s.threads.list(10, "working"))[1]).toContain("threads_open_created");
     expect(store.threads.statusPage("failed", 10)).toEqual([]);
   });
+
+  // #319 v17 §3.C: `IN (subquery)` materialised and sorted every Thread the Agent joined (55.9 ms at
+  // 10k Threads); `EXISTS` seeks the Thread's creation order and stops at the page (1.8 ms).
+  it("lists an Agent's Threads through the creation index with an EXISTS probe, never a temp sort", () => {
+    const store = seeded(10);
+    const db = (store as unknown as { db: DatabaseSync }).db;
+    const sqls: string[] = [];
+    const prepare = db.prepare;
+    db.prepare = ((sql: string) => { sqls.push(sql); return prepare.call(db, sql); }) as typeof db.prepare;
+    try { store.threads.listByParticipant("a", 10); } finally { db.prepare = prepare; }
+    const sql = sqls.find((s) => /FROM threads WHERE/.test(s) && /thread_participants/.test(s))!;
+    const text = plan(store, sql, "a", 10);
+    expect(text).toContain("threads_created_id");
+    expect(text).not.toContain("TEMP B-TREE");
+  });
 });
