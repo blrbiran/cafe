@@ -78,12 +78,6 @@ export class LinkTable {
     if (cur?.peer === peer) cur.lastUsed = Date.now();
   }
 
-  /** Any open link (replication falls back to one while the Root is away). */
-  firstOpen(): Peer | undefined {
-    for (const link of this.links.values()) if (!link.peer.isClosed) return link.peer;
-    return undefined;
-  }
-
   /** Close links unused for `idleMs`. */
   sweep(now: number): void {
     const idle = this.deps.idleMs();

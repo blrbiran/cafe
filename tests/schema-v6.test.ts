@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
 import { SCHEMA_VERSION, Store } from "../packages/daemon/src/store.ts";
 import { startDaemon, tempDir } from "./helpers.ts";
-import { openStore } from "./harness/store.ts";
+import { openStore, originsOf } from "./harness/store.ts";
 import { toSchemaV5 } from "./harness/old-schema.ts";
 
 /**
@@ -94,7 +94,7 @@ describe("schema v6 (#319 v16 §3.7)", () => {
     store.ensureLogOpen();
     store.appendEvent(store.threadFile("T", 1), ev("T", "c", 7));
     expect(query(home, "SELECT n FROM events_totals WHERE thread_id = 'T'")).toEqual([{ n: 6 }]);
-    expect(store.replication.originsOf("T")).toEqual([{ originHost: "c", maxSeq: 7 }]);
+    expect(originsOf(store, "T")).toEqual([{ originHost: "c", maxSeq: 7 }]);
   });
 
   it("the hi backfill never lowers a recorded hi (rows deleted since it was recorded)", () => {

@@ -102,9 +102,7 @@ describe("schema ladder (#319 v14 §3.F)", () => {
     const store = openStore(home);
     try {
       expect(store.getKv("teamRosterCas")).toBeUndefined();
-      // #319 v16 §3.7: no positions survive v6; nothing lags (stage 2 measures lag per link).
-      expect(store.replication.reachedOf("t")).toEqual([]);
-      expect(store.replication.lag()).toEqual([]);
+      // #319 v16 §3.7: no positions survive v6 (stage 2 measures lag per link, §4.9).
     } finally {
       store.close();
     }
@@ -198,24 +196,6 @@ describe("schema ladder (#319 v14 §3.F)", () => {
       expect(JSON.parse(row.meta).finalReport).toBeUndefined();
     } finally {
       db.close();
-    }
-  });
-
-  // v16 step 1 shim, removed in step 5: `advance` is remembered in memory (schema v6 has no table).
-  it("writes a position only when it moves", () => {
-    const home = tempDir(cleanup, "cafe-ladder-advance-");
-    const store = openStore(home);
-    try {
-      store.replication.advance("t", "o", 3);
-      const changes = () => (store as unknown as { db: DatabaseSync }).db.prepare("SELECT total_changes() AS n").get() as { n: number };
-      const before = changes().n;
-      store.replication.advance("t", "o", 2);
-      store.replication.advance("t", "o", 3);
-      expect(changes().n).toBe(before);
-      store.replication.advance("t", "o", 4);
-      expect(store.replication.position("t", "o")).toBe(4);
-    } finally {
-      store.close();
     }
   });
 });

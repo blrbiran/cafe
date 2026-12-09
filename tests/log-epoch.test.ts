@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { InvariantError, Store } from "../packages/daemon/src/store.ts";
 import { tempDir } from "./helpers.ts";
-import { openStore } from "./harness/store.ts";
+import { openStore, originsOf } from "./harness/store.ts";
 import { restartableRoot } from "./harness/pair.ts";
 import { threadMeta } from "./harness/log.ts";
 
@@ -229,7 +229,7 @@ describe("log epochs (#319 v16 §3.1)", () => {
     store.appendEvent(file, replied("t", 2));
     expect(rowids(home)).toEqual([1, 2, 1000]);
     expect(store.readEvents(file).map((e) => e.eventId)).toEqual(["t-o-created", "t-r1", "t-r2"]);
-    expect(store.replication.originsOf("t")).toEqual([{ originHost: "h1", maxSeq: 3 }]);
+    expect(originsOf(store, "t")).toEqual([{ originHost: "h1", maxSeq: 3 }]);
 
     // While running, an epoch number at the limit is fatal: renumbering runs only at start.
     const hot = tempDir(cleanups, "cafe-epoch-hot-");

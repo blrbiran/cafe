@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { eventAssignments, type ThreadEnvelope } from "@cafe/protocol";
+import { eventAssignments } from "@cafe/protocol";
 import { Peer, RpcError } from "@cafe/protocol/peer";
 import { CafeClient, type OrderHandle } from "@cafe/protocol/client";
 import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
@@ -83,17 +83,9 @@ describe("a TLS child daemon reaches a TLS Root", () => {
     const contested = await c.ask({ body: "check competing results", to: "held-worker" });
     await waitFor(() => !!manual && child.daemon.thread(contested.threadId)?.meta.status === "working");
     const uplink = (child.daemon as unknown as { uplink: Peer }).uplink;
-    // Protocol 4: Host pushes are batched items of `thread/events`.
-    const push = uplink.notifyBatched.bind(uplink);
-    const delayed: string[] = [];
-    const delay = vi.spyOn(uplink, "notifyBatched").mockImplementation((method, item) => {
-      const env = JSON.parse(item) as ThreadEnvelope;
-      if (method === "thread/events" && env.orderId === contested.orderId &&
-          (env.event.type === "order.overridden" || env.event.type === "order.closed")) delayed.push(item);
-      else push(method, item);
-    });
-    // Protocol 5 (#319 v16): the same events also travel the log. Hold the log frames from the first
-    // one that carries them, and every frame after it (in order), so the Root sees no gap meanwhile.
+    // Protocol 5 (#319 v16): stored events travel the log only. Hold the log frames from the first one
+    // that carries the override or the close, and every frame after it (in order), so the Root sees no
+    // gap meanwhile.
     const enqueue = uplink.enqueueAfterCommit.bind(uplink);
     const heldFrames: string[] = [];
     const holdLog = vi.spyOn(uplink, "enqueueAfterCommit").mockImplementation((data) => {
@@ -104,12 +96,10 @@ describe("a TLS child daemon reaches a TLS Root", () => {
       child.daemon.replyAs(contested.threadId, { orderId: contested.orderId, agent: held.rec.address, text: "operator result" });
       await manual!.reply("late Agent result");
     } finally {
-      delay.mockRestore();
       holdLog.mockRestore();
     }
     expect(heldFrames.length).toBeGreaterThan(0);
     expect(root.daemon.thread(contested.threadId)?.meta.replies).toEqual([]);
-    for (const item of delayed) push("thread/events", item);
     for (const frame of heldFrames) (uplink as unknown as { sendNow(data: string): void }).sendNow(frame);
     await waitFor(() => root.daemon.thread(contested.threadId)?.meta.status === "done");
     for (const d of [root, child]) {

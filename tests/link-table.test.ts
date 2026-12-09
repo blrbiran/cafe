@@ -41,7 +41,6 @@ describe("LinkTable (#319 v9 S6b)", () => {
     expect(idle.closes.n).toBe(1);
     expect(busy.closes.n).toBe(0);
     expect(t.get("a")).toBeUndefined();
-    expect(t.firstOpen()).toBe(b);
   });
 
   it("writes peerUrls only on change; forgetUrl returns the address and writes once (I2)", () => {

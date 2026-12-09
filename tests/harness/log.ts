@@ -97,7 +97,7 @@ export function memoryLink(): { a: Peer; b: Peer; hold(): void; release(): void;
 export function logApply(store: Store, onApply?: (env: ThreadEnvelope) => void) {
   return (env: ThreadEnvelope, _peer?: unknown, ctx?: ApplyContext): RecordOutcome => {
     onApply?.(env);
-    if (store.replication.holds(env.eventId)) return { kind: "consumed" };
+    if (store.logScan.holds(env.eventId)) return { kind: "consumed" };
     const deletedAt = store.tombstoneAt(env.threadId);
     const passes = ctx?.history || (ctx?.joinAt !== undefined && deletedAt !== undefined && ctx.joinAt > deletedAt);
     if (!passes && store.tombstoned(env)) return { kind: "rejected", code: "tombstoned" };
@@ -117,7 +117,7 @@ export function logApply(store: Store, onApply?: (env: ThreadEnvelope) => void) 
 /** `logApply`'s orphan judgment without writing (the receiver's `wouldOrphan`). */
 export function logWouldOrphan(store: Store) {
   return (env: ThreadEnvelope, ctx: ApplyContext): boolean => {
-    if (store.replication.holds(env.eventId) || ctx.history || ctx.mode === "fromChildTls" || env.event.type === "order.created") return false;
+    if (store.logScan.holds(env.eventId) || ctx.history || ctx.mode === "fromChildTls" || env.event.type === "order.created") return false;
     if (store.tombstoned(env)) return false;
     return !store.threads.exists(env.threadId) || (store.repairMarked(env.threadId) && !ctx.repaired?.has(env.threadId));
   };

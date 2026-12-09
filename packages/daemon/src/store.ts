@@ -8,7 +8,6 @@ import { cacheStatements, envelopesOf, parseEnvelope } from "./store/core.ts";
 import { CallerPrincipals } from "./store/principals.ts";
 import { OwnerDeliveryData } from "./store/owner-delivery.ts";
 import { PendingEvents, type MissingEventAuthority } from "./store/pending.ts";
-import { ReplicationPositions } from "./store/replication.ts";
 import { LogReceived, ThreadRepairs, type LinkMode } from "./store/log-links.ts";
 import { LogScan } from "./store/log-scan.ts";
 import { SearchIndex } from "./store/search.ts";
@@ -186,8 +185,6 @@ export class Store {
    * counters, the participant index, follow-up projection progress.
    */
   readonly threads: ThreadRows;
-  /** Round 92 (#319 v9 C): where each Thread's events stand per origin Host (cursors, origins, lag). */
-  readonly replication: ReplicationPositions;
   /**
    * #319 v16 §3.3: which Hosts take part in each Thread (`thread_hosts`, written by a Root), with its
    * cache. Its entries ride this Store's journal, so a rollback never leaves them cached.
@@ -311,7 +308,6 @@ export class Store {
     this.artifacts = new ArtifactRecords(this.db);
     this.agents = new AgentRecords(this.db);
     this.threads = new ThreadRows(this.db);
-    this.replication = new ReplicationPositions(this.db);
     this.threadHosts = new ThreadHosts(this.db, {
       inTransaction: () => this.db.isTransaction,
       push: (entry) => { this.relevance.push(entry); },
@@ -2256,15 +2252,6 @@ export class Store {
     return this.db.prepare("SELECT type, agent_id, assignment_id, previous_order_id, target_agent_id, child_thread_id, from_host, clarification_recipient, source, text_hash, needs_human, final, final_answer, audit_only, awaiting_owner, protected, status FROM events WHERE event_id = ?").get(eventId) as Record<string, unknown> | undefined;
   }
 
-  /**
-   * #319 v16 §3.3 (rev.6 M-a): whether a Thread already holds an assignment to this Agent. Asked only
-   * when the fan-out reached a Host through the registry alone (a rare path), never per event.
-   */
-  hasAssignmentTo(threadId: string, agentId: string): boolean {
-    const rows = this.db.prepare("SELECT e.json FROM event_assignments a JOIN events e ON e.event_id = a.event_id WHERE a.thread_id = ?").all(threadId) as Array<{ json: string }>;
-    return envelopesOf(rows).some((env) => this.assignmentsIn(env).some((a) => a.targetAgentId === agentId));
-  }
-
   /** Test surface: one PRAGMA's value on this Store's own connection (e.g. `synchronous`). */
   debugPragma(name: string): unknown {
     const row = this.db.prepare(`PRAGMA ${name}`).get() as Record<string, unknown> | undefined;
@@ -2783,7 +2770,6 @@ export class Store {
         this.tombstones.set(m.threadId, deletedAt);
         this.repairs.delete(m.threadId);
       }
-      this.replication.forget(metas.map((m) => m.threadId));
       for (const [threadId, file] of doomed) this.mirror.remove(threadId, file);
     });
     return bytes;

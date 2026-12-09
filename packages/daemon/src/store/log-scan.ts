@@ -129,6 +129,14 @@ export class LogScan {
     return out;
   }
 
+  /**
+   * §3.4 (rev.2 I6, N22): whether this Host holds an event — one primary-key read; a received event it
+   * holds is consumed by it (the entry check of `writeRecordedEvent`).
+   */
+  holds(eventId: string): boolean {
+    return this.db.prepare("SELECT 1 FROM events WHERE event_id = ?").get(eventId) !== undefined;
+  }
+
   /** §4.6 (rev.7 I6, rev.8 M-3): which of these events this Host holds, in fixed-length `IN` lists. */
   held(eventIds: readonly string[]): Set<string> {
     const out = new Set<string>();

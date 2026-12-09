@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
 import { tempDir } from "./helpers.ts";
-import { openStore } from "./harness/store.ts";
+import { openStore, originsOf } from "./harness/store.ts";
 
 /**
  * Round 90 (#319 v7 A2/A3): the derived table `events_totals` must equal a full-table recomputation
@@ -71,7 +71,7 @@ describe("derived event totals stay exact (#319 v7 A2/A3)", () => {
     });
     store.deleteThreads(store.threads.list(10));
     expectParity(store);
-    expect(store.replication.originsOf("t1")).toEqual([]);
+    expect(originsOf(store, "t1")).toEqual([]);
   });
 
   it("does not treat an empty home as 'never built'", () => {

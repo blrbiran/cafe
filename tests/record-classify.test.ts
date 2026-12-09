@@ -5,7 +5,7 @@ import { Peer, RpcError } from "@cafe/protocol/peer";
 import { classifyRecordFailure, Stopped, VALIDATION_CODES } from "../packages/daemon/src/record-outcome.ts";
 import { InvariantError, PendingFull, StorageConflict } from "../packages/daemon/src/store.ts";
 import { barista, customer, identity, startDaemon, tempDir, untilClosed, useCleanup } from "./helpers.ts";
-import { openStore } from "./harness/store.ts";
+import { openStore, originsOf } from "./harness/store.ts";
 
 /**
  * #319 v16 §3.4 (rev.2 I3, rev.3 M2/M8), N27 and N34: every way applying a received event can fail
@@ -106,7 +106,7 @@ describe("classifying a received event (#319 v16 §3.4)", () => {
     const orphan = { eventId: "orphan-1", threadId: "unknown-thread", orderId: "o", host: "child", at: Date.now(), event: { type: "order.acked", agentId: "a" } } as unknown as ThreadEnvelope;
     expect(d.applyReceived(orphan, {}, "child")).toEqual({ kind: "rejected", code: "orphan" });
     expect(d.seen.has("orphan-1")).toBe(false);
-    expect(root.daemon.store.replication.originsOf("unknown-thread")).toEqual([]);
+    expect(originsOf(root.daemon.store, "unknown-thread")).toEqual([]);
   }, 60_000);
 
   it("N34: a failure after the commit (publication) is logged; the event is stored and not retried", async () => {
@@ -126,6 +126,6 @@ describe("classifying a received event (#319 v16 §3.4)", () => {
     } as unknown as ThreadEnvelope;
     expect(d.applyReceived(note, {}, "child")).toEqual({ kind: "stored" });
     expect(root.daemon.replicationHealth().afterCommitFailed).toBe(1);
-    expect(root.daemon.store.replication.holds("late-report")).toBe(true);
+    expect(root.daemon.store.logScan.holds("late-report")).toBe(true);
   }, 60_000);
 });

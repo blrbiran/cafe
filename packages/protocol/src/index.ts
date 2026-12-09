@@ -1642,26 +1642,6 @@ export const Methods = {
   routeDecide: "route/decide",
   /** Root→Daemon: latest routing hints (not versioned; replaces the previous set). */
   hintsUpdate: "hints/update",
-  /**
-   * Round 86 (#319 Phase 2): pull one Thread's events from one origin past a sequence position.
-   * Replaces guessing a time window after a disconnect: the receiver names the position it has
-   * applied, and the sender returns exactly what follows. Capability-gated by `ordered-replication-v1`;
-   * protocol 2 removed the old push (`thread/backfill`).
-   */
-  threadEventsSince: "thread/events-since",
-  /**
-   * Round 89 (#319 v6 P2.2): a child reports the origin positions it holds for the Threads it
-   * cares about; the Root answers with the Threads where it is ahead. This is the Root→child
-   * direction of position replication: without it a child that missed a live push has no way to
-   * learn that the Root has more, because both sides compare against their own rows.
-   */
-  replicationState: "thread/replication-state",
-  /**
-   * Round 97 (#319 v13 D1): Root → child, once per retry tick: the Threads the Root pushed to this child
-   * since the last tick. The child compares their positions with the Root on its next tick (a push
-   * lost on a link that stayed up is otherwise invisible to the receiver: nothing marks the tail).
-   */
-  replicationHint: "thread/replication-hint",
   rootMoved: "root/moved",
   daemonsChanged: "daemons/changed",
   /** v4-11: a daemon publishes a full team roster (revision-guarded) to the Root / children. */
