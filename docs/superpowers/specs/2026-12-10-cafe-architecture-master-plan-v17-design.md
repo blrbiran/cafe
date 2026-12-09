@@ -108,12 +108,12 @@ v16 把墓碑做成「删除位置快照 + 时间门控」，两种删除行为�
 
 审计确认 345 个文件里**没有真正的断言重复**（同输入/同前置/同承诺/同观察），可减的是夹具层：
 
-- B1 重启夹具：`tests/direct-links.test.ts` 里手写的 `restartableRoot` 改用 `harness/pair.ts` 的共享实现；其余 8 个文件的重启块本轮不动（它们各自带不同的配置，迁移风险大于收益，记录在案）。
-- B2 CLI runner：`tests/cli-runner.ts` 增加同步版本，迁移 `cli.test.ts`/`tls-cli`/`config-keys`/`team-path-cli` 的 10 个包装。
-- B3 TLS 夹具：删除零引用的 `caAgent`；`tls-runtime-renewal`/`tls-renew` 的 leaf 读取合并进 `tls-helpers`。
-- B5：`sse-slow-reader-baseline` 的 96×64 KiB 突刺降到 8 帧（断言不变）。
+- B1 重启夹具（已做）：`tests/direct-links.test.ts` 里手写的 `restartableRoot`（24 行）改用 `harness/pair.ts` 的共享实现，调用处改为 `root.current().daemon` / `root.restart()`。其余 8 个文件的重启块本轮**不动**：它们各自带不同的配置（端口、timing、TLS），逐文件迁移的风险大于收益，且 `recovery-delivery`/`held-redelivery` 已是重启投递的守卫；留待做 `daemon.ts` 切片的轮次顺带。
+- B2 CLI runner（**推迟**）：`cli.test.ts` 的 `cafe`/`cafeEnv`/`cafeAsync`/`cafeAsyncIn` 与 `cafe-runner.ts` 的 async 版只在「HOME 与 CAFE_HOME 分开」「阻塞事件循环」两点上有差异；合并需要新的同步版本 + 逐调用点核对 env，本轮时间用于性能与产品化切片，不做。记录在案，不声称已减行。
+- B3 TLS 夹具（已做）：删除零引用的 `caAgent`；`tls-runtime-renewal`/`tls-renew` 的两份 leaf 读取器合并为 `tls-helpers.ts` 的 `servedLeafPem`/`servedLeafFingerprint`（仍用非 keep-alive 连接：池化连接会在服务端换证书后看到旧 leaf）。
+- B5（已做）：`sse-slow-reader-baseline` 的 96×64 KiB 突刺降到 8 帧（断言不变，每轮少约 5.5 MiB）。
 
-每批单独提交，测试数与断言数不变。
+每批单独提交，测试数与断言数不变。B1/B3/B5 合计净减约 50 行、每轮少约 5.5 MiB 的合成负载。
 
 ## 4. 下一轮（本轮不做）
 
