@@ -46,7 +46,14 @@ describe("attachments", () => {
   });
 
   it("proxies a reply attachment from the Barista's host", async () => {
-    const { root, child, close } = await rootChild({ childHost: "pc1" });
+    // #319: the Root arms its ack lease when it relays the Order, so the lease covers the whole
+    // cross-Host trip: pc1 asks the Root for the assignment's status, delivers, and its
+    // `order.acked` replicates back. Both daemons and both clients share this process's event loop
+    // and every hop commits to SQLite, so under load the trip took 130-300+ ms and the bare FAST
+    // lease (300 ms) failed the Order with "no ack" before any reply — about 1 run in 15, alone
+    // or with the whole file. This test is about the reply attachment, not the ack lease, so it
+    // uses a lease that trip fits in, as the other cross-Host suites do.
+    const { root, child, close } = await rootChild({ childHost: "pc1", timing: { ...FAST, ackTimeoutMs: 8000 } });
     cleanup.push(close);
     await waitFor(() => child.daemon.rootOnline);
     await waitFor(() => root.daemon.daemons().some((x) => x.host === "pc1" && x.online));
