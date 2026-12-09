@@ -129,6 +129,8 @@ import { migrateStateFiles } from "./state-files.ts";
 import { summarize } from "./summary.ts";
 import { assignmentHash, verifyRelayProof } from "./orders/relay-proof.ts";
 import { describeFetchError } from "./net-errors.ts";
+import { LogSender } from "./links/sender.ts";
+import { LogReceiver } from "./links/receiver.ts";
 
 /** #275: names a person uses by default (`cafe ask --as` defaults to `cli`; the Web posts as `web`). */
 const PERSON_LABELS = new Set(["cli", "web"]);
@@ -212,6 +214,12 @@ export interface DaemonOptions {
   /** A managed startup has not yet run the local legacy Order recovery pass. */
   recoveringOrders?: boolean;
   log?: (msg: string) => void;
+  /**
+   * #319 v16 stage 2 (step 2 shim, removed in step 4/5): keep the protocol-4 replication — the push of
+   * stored events on Host links and the position pull — next to log shipping (default on). Tests of
+   * log shipping turn it off, so only the log carries stored events between Hosts.
+   */
+  legacyHostReplication?: boolean;
 }
 
 export interface Timing {
@@ -507,6 +515,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private replication!: Replication;
   /** Retries a pull that failed while the peer was not ready yet (a reconnect, then a retry). */
   private replicationTimer?: ReturnType<typeof setInterval>;
+  /** #319 v16 §4: log shipping — this Host's log to each Host link, and each link's log into it. */
+  readonly logSender!: LogSender;
+  readonly logReceiver!: LogReceiver;
+  /** #319 v16 stage 2, step 2 shim (removed in step 4/5): the protocol-4 push and pull still run. */
+  private readonly legacyReplication: boolean;
   private replicationBusy = false;
   /** Round 97 (v13 D1): child — Threads with events recorded (or hinted by the Root) since the last position exchange. */
   private readonly replicationTouched = new Set<string>();
@@ -600,6 +613,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.config = opts.config;
     this.version = opts.version ?? "dev";
     this.isRoot = opts.config.mode === "root";
+    this.legacyReplication = opts.legacyHostReplication ?? true;
     // Round 102: a Root's remote records come only from live child links, never from a cache.
     this.remoteRoutesFresh = this.isRoot;
     this.host = opts.config.host;
@@ -666,6 +680,24 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.log = opts.log ?? ((m) => console.error(`[cafe ${this.host}] ${m}`));
       // Round 95: the Store's own diagnostics (mirror failures, the one-time journal import).
       this.store.logMessage = (m) => this.log(m);
+      // #319 v16 §4: log shipping. The sender frames each commit for its live links from the commit
+      // hook; frames of a standalone transaction (no group, so no gate to open) leave right after it.
+      (this as { logSender: LogSender }).logSender = new LogSender({ store: this.store, selfKeys: () => [this.host, this.hostId], log: (m) => this.log(m) });
+      (this as { logReceiver: LogReceiver }).logReceiver = new LogReceiver({
+        store: this.store,
+        apply: (env, peer) => this.applyReceived(env, { from: peer }, peer.meta.host as string | undefined),
+        classify: (error) => classifyRecordFailure(error, this.isRoot),
+        skipped: (code) => this.countSkipped(code),
+        log: (m) => this.log(m),
+      });
+      this.store.onCommitted = (journal, relevance, grouped) => {
+        this.logSender.onCommitted(journal, relevance);
+        if (!grouped) this.releaseOutbox();
+      };
+      this.store.onCommitHookFailed = (grouped) => {
+        this.logSender.hookFailed();
+        if (!grouped) this.releaseOutbox();
+      };
       // Round 96 (#319 v12 §3.5): the state files move into cafe.db once, before anything reads them
       // (and after `this.log` exists: the migration reports each file it moves).
       migrateStateFiles(this.store, (m) => this.log(m));
@@ -1475,6 +1507,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   private onPeerClosed(peer: Peer): void {
     this.uis.delete(peer);
+    this.detachLog(peer);
     if (peer.meta.kind === "peer") this.linkTable.drop(peer);
     // Drop the key with its last subscriber, as dropLink() does for threadLinks; otherwise every
     // thread ever subscribed keeps an empty Set for the life of the process (#85).
@@ -4680,6 +4713,39 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     });
   }
 
+  /**
+   * #319 v16 §4.3, §4.4: the log-shipping methods of a child↔Root link, on both ends. `log/page` is
+   * answered synchronously (`handleSync`); a link not attached yet (a plaintext child still reading
+   * the Root's hello) holds an early request until it is.
+   */
+  private bindLog(peer: Peer): void {
+    peer.handleSync(Methods.logPage, (params, _peer, reply) => this.logSender.handlePage(peer, params, reply));
+    peer.on(Methods.logAppend, (frame) => this.logReceiver.handleAppend(peer, frame));
+  }
+
+  /**
+   * Root: a child link carries this Root's log to the child (`fromRoot`) and the child's log here
+   * (`fromChildTls` by its hostId, `fromChildPlain` by its name; §4.1).
+   */
+  private attachChildLog(host: string, peer: Peer): void {
+    if (this.stopped || peer.isClosed || this.children.get(host) !== peer) return;
+    const hostId = peer.hostIdentity?.hostId;
+    this.logSender.attach(peer, "fromRoot", [host, hostId ?? host]);
+    this.logReceiver.attach(peer, hostId ?? host, hostId ? "fromChildTls" : "fromChildPlain");
+  }
+
+  /** Child: the uplink carries this Host's log to the Root and the Root's log here (`fromRoot`). */
+  private attachUplinkLog(peer: Peer, rootHost: string): void {
+    const rootId = peer.hostIdentity?.hostId;
+    this.logSender.attach(peer, rootId ? "fromChildTls" : "fromChildPlain", [rootHost, rootId ?? rootHost]);
+    this.logReceiver.attach(peer, rootId ?? rootHost, "fromRoot");
+  }
+
+  private detachLog(peer: Peer): void {
+    this.logSender?.detach(peer);
+    this.logReceiver?.detach(peer);
+  }
+
   private learnPeers(list: { host: string; url: string; online?: boolean }[]): void {
     // v4-20: keep the Root's online view, so a child can tell an offline owner from a Customer-only
     // Host (no Agents) that is online. A Host going offline in the list is the moment it was last seen.
@@ -4706,7 +4772,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** The retry loop's body: only does work when a position is actually behind or a mark is set. */
   private async retryReplication(): Promise<void> {
-    if (this.stopped || this.replicationBusy) return;
+    if (this.stopped || this.replicationBusy || !this.legacyReplication) return;
     if (this.isRoot) this.sendReplicationHints();
     if (!this.isRoot && (!this.rootOnline || !this.uplink)) return;
     const dirty = this.backfill.size > 0;
@@ -4734,7 +4800,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // Round 91: a root handshake resolved after `stop()` used to call into a closed Store
     // (`database is not open`). The uplink closes first, but the handshake callback is a queued
     // microtask; the stop flag is the one guard both paths honour.
-    if (this.stopped) return;
+    if (this.stopped || !this.legacyReplication) return;
     if (this.isRoot) return this.pullFromChildren();
     if (!this.uplink || !this.rootOnline) return;
     // The child's own dirty set (Threads it wrote while the Root was away) plus every Thread it
@@ -4850,7 +4916,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * also announces its dirty ids).
    */
   private async pullFromChild(host: string, peer: Peer): Promise<void> {
-    if (peer.isClosed || this.children.get(host) !== peer) return;
+    if (peer.isClosed || this.children.get(host) !== peer || !this.legacyReplication) return;
     let dirty: Array<{ threadId: string; origins: Array<{ originHost: string; maxSeq: number }> }> = [];
     try {
       dirty = await peer.request<typeof dirty>("thread/replication-dirty", {}, 10_000);
@@ -5903,6 +5969,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * unclassified error, a full pending table toward the Root) throws.
    */
   private applyReceived(env: ThreadEnvelope, opts: RecordEventOptions, peerName?: string): RecordOutcome {
+    // #319 v16 §4.2: the row this event becomes remembers the link it came over (`via`).
+    const receiving = this.store.receiving;
+    if (opts.from && typeof env?.eventId === "string") this.store.receiving = { eventId: env.eventId, via: opts.from };
     try {
       const outcome = this.recordEvent(env, { ...opts, received: true });
       if (outcome.kind === "rejected") this.countSkipped(outcome.code);
@@ -5918,6 +5987,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const key = peerName ?? "?";
       this.replicationStats.stalled.set(key, (this.replicationStats.stalled.get(key) ?? 0) + 1);
       throw error;
+    } finally {
+      this.store.receiving = receiving;
     }
   }
 
@@ -6151,7 +6222,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const uiWire = `{"env":${wire}${uiMeta ? `,"meta":${JSON.stringify(uiMeta)}` : ""}}`;
       for (const ui of this.uis) ui.notify(Methods.threadEvent, { env, ...(uiMeta ? { meta: uiMeta } : {}) }, uiWire);
     }
-    if (this.isRoot) this.fanOutToChildren(env, opts.from, parent?.from.host);
+    // #319 v16 stage 2 (step 2 shim): stored events also travel the log; without the legacy push only
+    // live-only events (heartbeats) use `thread/events` on Host links (step 4 makes that the rule).
+    const hostPush = this.legacyReplication || env.event.type === "order.heartbeat";
+    if (!hostPush) { /* the log carries it */ }
+    else if (this.isRoot) this.fanOutToChildren(env, opts.from, parent?.from.host);
     else if (this.rootOnline && opts.from !== this.uplink && (!this.uplink!.hostIdentity || env.eventHostId === this.hostId)) this.uplink!.notifyBatched(Methods.threadEvents, wire);
     for (const l of this.linkTable.peersOf(env.threadId) ?? []) {
       if (l === opts.from || l.isClosed || (l.hostIdentity && env.eventHostId !== this.hostId)) continue;
@@ -6726,6 +6801,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
     }, (order, agentId, proof) => this.deliver(order, agentId, proof));
     this.onHostEvents(peer, (env) => this.applyReceived(env, { from: peer }, peer.meta.host as string | undefined));
+    this.bindLog(peer);
     peer.on("agent/kick", (x: { agentId: string }) => this.kick(x.agentId));
     peer.on("thread/children", (p: { threadId: string; limit: number; beforeId?: string }) => {
       if (typeof p.threadId !== "string") throw new RpcError("bad_request", "threadId is required");
@@ -6789,6 +6865,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       peer.on("host/ready", () => {
         if (peer.meta.hostReady) return {};
         peer.meta.hostReady = true;
+        // #319 v16 §4.4: TLS logs flow once the link is usable (after `host/ready`).
+        this.attachChildLog(host, peer);
         // Round 89: the child may hold events this Root missed; ask once the link is usable.
         setTimeout(() => void this.pullFromChild(host, peer), 0).unref?.();
         // Updates and the fresh snapshot use the same ordered channel.
@@ -6798,6 +6876,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       });
     } else {
       setImmediate(publish);
+      // #319 v16 §4.4: plaintext logs flow once the hello is done (the child queues an early page).
+      this.attachChildLog(host, peer);
       // Plaintext Hosts have no `host/ready` handshake; pull as soon as the link is up.
       setTimeout(() => void this.pullFromChild(host, peer), 0).unref?.();
     }
@@ -7038,6 +7118,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           if (peer.isClosed || this.uplinkSocket !== ws) throw new RpcError("closed", "Root link was superseded during initialization");
         }
         this.uplink = peer;
+        this.attachUplinkLog(peer, hello.host);
         this.bindAgentMethods(peer); // the Root may relay agent/rename down this connection
         this.rootHost = hello.host;        this.rootVersion = hello.cafeVersion;
         this.rootFeatures = hello.features ?? [];
@@ -7075,6 +7156,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     ws.on("close", () => {
       this.dropHostCertificate(peer);
       peer.closed();
+      this.detachLog(peer);
       if (this.uplinkSocket !== ws) return;
       this.uplinkLost(peer, "root connection lost");
       this.rootFailed();
@@ -7164,6 +7246,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
     }, (order, agentId, proof) => this.deliverLocal(order, agentId, proof));
     this.onHostEvents(peer, (env) => this.applyReceived(env, { from: peer }, peer.meta.host as string | undefined));
+    this.bindLog(peer);
     // Round 89 (#319 v6 P2.2): the Root pulls a Thread's events from this child by position
     // (child→Root), and asks which Threads this child wrote while the link was down.
     peer.on(Methods.threadEventsSince, (x) => this.eventsSincePage(x));
@@ -7241,6 +7324,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * a direct route offline, digest take-over (v4-13).
    */
   private uplinkLost(peer: Peer | undefined, why: string): void {
+    if (peer) this.detachLog(peer);
     const wasOnline = peer !== undefined && this.uplink === peer;
     this.uplink = undefined;
     this.hints.setRootHints(undefined);
@@ -7971,6 +8055,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // A failed recovery may have been caused by a persistent write error. Do not let a second
     // write failure retain the connection or leave scheduled Order work behind.
     try {
+      try {
+        this.logReceiver?.stop();
+      } catch (err) {
+        this.log(`log positions not written at stop: ${(err as Error).message}`);
+      }
       this.flushMetas();
       if (this.registryCacheTimer) this.flushRegistryCache();
       this.artifacts.stop();

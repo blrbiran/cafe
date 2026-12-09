@@ -239,7 +239,7 @@ export class Store {
    */
   onCommitted?: (journal: readonly JournalRow[], relevance: readonly RelevanceEntry[], grouped: boolean) => void;
   /** The commit hook threw (after its COMMIT): the link layer sends every live link back to paging. */
-  onCommitHookFailed?: () => void;
+  onCommitHookFailed?: (grouped: boolean) => void;
   /**
    * #319 v16 §4.2: the event being applied from a Host link, set by the daemon around the apply. The
    * row inserted for exactly this event records the link it came over (`via`); rows the apply writes
@@ -1186,7 +1186,7 @@ export class Store {
       this.logMessage?.(`commit hook failed: ${(error as Error).message}`);
       // §3.2 (N28, stage 2): frames of this commit may be missing; live links page from their position.
       try {
-        this.onCommitHookFailed?.();
+        this.onCommitHookFailed?.(grouped);
       } catch { /* the hook's own failure is already reported */ }
     }
   }

@@ -56,3 +56,34 @@ export function sender(store: Store, self: readonly [string, string], extra: Par
 
 /** The positions of a page's or a frame's entries. */
 export const positions = (x: { entries?: Array<{ pos: number }> }) => (x.entries ?? []).map((e) => e.pos);
+
+/**
+ * Two `Peer`s joined in memory, each frame delivered on the next turn (like a socket). `hold()` keeps
+ * frames toward `b` until `release()`, to put a response in flight while the test acts.
+ */
+export function memoryLink(): { a: Peer; b: Peer; hold(): void; release(): void; toB: () => any[] } {
+  let holding = false;
+  const queued: string[] = [];
+  const seenByB: string[] = [];
+  let a!: Peer;
+  let b!: Peer;
+  const deliver = (to: () => Peer, data: string) => setImmediate(() => void to().receive(data));
+  a = new Peer({ send: (data) => { seenByB.push(data); if (holding) queued.push(data); else deliver(() => b, data); }, close: () => { a.closed(); b.closed(); } });
+  b = new Peer({ send: (data) => deliver(() => a, data), close: () => { a.closed(); b.closed(); } });
+  return {
+    a, b,
+    hold: () => { holding = true; },
+    release: () => { holding = false; for (const data of queued.splice(0)) deliver(() => b, data); },
+    toB: () => seenByB.map((f) => JSON.parse(f)),
+  };
+}
+
+/** Apply a received event straight into a Store (the daemon's apply path without its checks). */
+export function storeApply(store: Store) {
+  return (env: ThreadEnvelope) => {
+    if (store.findEventById(store.threadFile(env.threadId, 1), env.eventId)) return { kind: "consumed" as const };
+    store.ensureLogOpen();
+    store.transaction(() => store.appendEvent(store.threadFile(env.threadId, 1), env));
+    return { kind: "stored" as const };
+  };
+}

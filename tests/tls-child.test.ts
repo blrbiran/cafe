@@ -92,14 +92,25 @@ describe("a TLS child daemon reaches a TLS Root", () => {
           (env.event.type === "order.overridden" || env.event.type === "order.closed")) delayed.push(item);
       else push(method, item);
     });
+    // Protocol 5 (#319 v16): the same events also travel the log. Hold the log frames from the first
+    // one that carries them, and every frame after it (in order), so the Root sees no gap meanwhile.
+    const enqueue = uplink.enqueueAfterCommit.bind(uplink);
+    const heldFrames: string[] = [];
+    const holdLog = vi.spyOn(uplink, "enqueueAfterCommit").mockImplementation((data) => {
+      if (!heldFrames.length && !(data.includes(contested.orderId) && /"type":"order\.(overridden|closed)"/.test(data))) return enqueue(data);
+      heldFrames.push(data);
+    });
     try {
       child.daemon.replyAs(contested.threadId, { orderId: contested.orderId, agent: held.rec.address, text: "operator result" });
       await manual!.reply("late Agent result");
     } finally {
       delay.mockRestore();
+      holdLog.mockRestore();
     }
+    expect(heldFrames.length).toBeGreaterThan(0);
     expect(root.daemon.thread(contested.threadId)?.meta.replies).toEqual([]);
     for (const item of delayed) push("thread/events", item);
+    for (const frame of heldFrames) (uplink as unknown as { sendNow(data: string): void }).sendNow(frame);
     await waitFor(() => root.daemon.thread(contested.threadId)?.meta.status === "done");
     for (const d of [root, child]) {
       expect(d.daemon.thread(contested.threadId)?.meta.replies.map(({ text }) => text)).toEqual(["operator result"]);
