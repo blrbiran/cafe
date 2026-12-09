@@ -2083,6 +2083,20 @@ export class Store {
   }
 
   /**
+   * §4.5 (step-3 review M1): a link that wrote no history of the Thread finished (its sender has none):
+   * only that link's own `(thread, peer, mode)` mark goes, if there is one — another link's repair under
+   * way keeps its mark.
+   */
+  finishOwnRepair(threadId: string, peer: string, mode: LinkMode): void {
+    if (!this.threadRepairs.remove(threadId, peer, mode)) return;
+    this.afterCommit(() => {
+      const marks = this.repairs.get(threadId);
+      marks?.delete(`${peer}\u0000${mode}`);
+      if (marks && !marks.size) this.repairs.delete(threadId);
+    });
+  }
+
+  /**
    * §4.5 (rev.9 CRIT-B): a record's mode changed (a role swap): the peer's marks under the old mode
    * move to the new one, in one write.
    */

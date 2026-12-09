@@ -73,6 +73,9 @@ async function prunedOnChild(root: Store, child: Store, opts: { tombstone: boole
 
 describe("orphans hold the position; their history is fetched first (#319 v16 §4.5, N38)", () => {
   for (const tombstone of [true, false]) {
+    // Deliberate (left to the user as a decision, step-3 review): a row newer than this Host's tombstone
+    // triggers the repair, and the repair's history bypasses the tombstone, so the whole pre-deletion
+    // Thread comes back (§4.5, §11 rev.8 M-9).
     it(`a pruned Thread's new reply brings its whole history back first, the child's own rows too (tombstone: ${tombstone})`, async () => {
       const root = open("root", true);
       const child = open("c1");
@@ -216,6 +219,48 @@ describe("repair marks (#319 v16 §4.5 rev.9 CRIT-B, N46)", () => {
     expect(child.threadRepairs.count()).toBe(0);
   });
 
+  it("a link whose sender has none of the Thread drops only its own mark: another link's repair under way keeps its mark and completes (step-3 review M1)", async () => {
+    const root = open("root", true);
+    const child = open("c1");
+    bigHistory(root, child);
+    const a = connect(root, child);
+    // A is mid-repair: its first piece (the creation) and its mark are in; its answers are held.
+    await waitFor(() => child.threads.exists("T") && child.threadRepairs.count() === 1, 5000);
+    a.l.hold();
+    // B (another peer) sends a row of T and has none of T's history.
+    const b = memoryLink();
+    b.a.handleSync("log/page", (params, _p, reply) => reply({ gen: params.gen, id: "LB", after: params.after, upTo: Math.max(params.after, 1), entries: params.after < 1 ? [{ pos: 1, originHost: "c2", originSeq: null, env: at(replied("T", "c2", "from b"), Date.now() + 2000) }] : [], done: true }));
+    b.a.handleSync("log/prior", (params, _p, reply) => reply({ gen: params.gen, threadId: params.threadId, entries: [], done: true, none: true }));
+    cleanups.push(() => { a.r.detach(b.b); b.a.closed(); });
+    const viaB = a.r.attach(b.b, "b", "fromRoot");
+    await waitFor(() => viaB.state === "live" && texts(child, "T").includes("from b"), 5000);
+    expect(child.repairMarks()).toEqual([{ threadId: "T", peer: "root", mode: "fromRoot" }]);
+    a.l.release();
+    await waitFor(() => texts(child, "T").includes("new") && a.recv.state === "live", 10_000);
+    expect(texts(child, "T").filter((t) => t !== "from b").map((t) => t.split(":")[0])).toEqual(["order.created", "1", "2", "3", "4", "5", "new"]);
+    expect(child.threadRepairs.count()).toBe(0);
+  });
+
+  it("an orphan still there right after its Thread's repair finished goes past as unresolved, not repaired again (step-3 review L2)", async () => {
+    const child = open("c1");
+    const l = memoryLink();
+    l.a.handleSync("log/page", (params, _p, reply) => reply({ gen: params.gen, id: "L", after: params.after, upTo: Math.max(params.after, 1), entries: params.after < 1 ? [{ pos: 1, originHost: "root", originSeq: null, env: replied("T", "root") }] : [], done: true }));
+    const asked: string[] = [];
+    l.a.handleSync("log/prior", (params, _p, reply) => { asked.push(params.threadId); reply({ gen: params.gen, threadId: params.threadId, entries: [], done: true, none: true }); });
+    let unresolved = 0;
+    // An apply that keeps calling T's row an orphan (what a repair cannot fix).
+    const r = new LogReceiver({
+      store: child, apply: () => ({ kind: "orphan" }), wouldOrphan: () => true, unresolvedOrphan: () => { unresolved++; },
+      classify: () => ({ kind: "retry", reason: "x", poison: false }), retryMs: 50,
+    });
+    cleanups.push(() => { r.stop(); l.a.closed(); });
+    const recv = r.attach(l.b, "root", "fromRoot");
+    await waitFor(() => recv.state === "live", 5000);
+    expect(asked).toEqual(["T"]);
+    expect(unresolved).toBe(1);
+    expect(recv.record.pos).toBe(1);
+  });
+
   it("a disconnect after the second piece: the reconnect goes on with the repair before any page", async () => {
     const root = open("root", true);
     const child = open("c1");
@@ -348,9 +393,9 @@ describe("a TLS child receiving from the Root (#319 v16 §4.5 rev.9 CRIT-A, N38)
   it("after the child pruned T, an Agent's reply in T is an orphan — not staged, not refused — and T is repaired", async () => {
     const timing = { ...FAST, linkConnectTimeoutMs: 2000, ackTimeoutMs: 30_000, heartbeatIntervalMs: 2_000 };
     const temp = tempDir(daemons, "cafe-log-orphan-tls-");
-    const root = await startDaemon("oroot", { mode: "root", timing, legacyHostReplication: false, home: mkdtempSync(join(temp, "root-")), config: { security: { mode: "tls", tls: { port: 0 } } } });
+    const root = await startDaemon("oroot", { mode: "root", timing, home: mkdtempSync(join(temp, "root-")), config: { security: { mode: "tls", tls: { port: 0 } } } });
     daemons.push(root.stop);
-    const child = await startEnrolledChild(root, "ochild", { timing, legacyHostReplication: false, home: mkdtempSync(join(temp, "child-")) });
+    const child = await startEnrolledChild(root, "ochild", { timing, home: mkdtempSync(join(temp, "child-")) });
     daemons.push(child.stop);
     await waitFor(() => child.daemon.rootOnline, 10_000);
     let release!: () => void;

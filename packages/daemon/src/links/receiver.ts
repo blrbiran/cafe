@@ -72,6 +72,13 @@ export interface ReceiveLink {
   repaired: Set<string>;
   /** §4.5 (rev.9 m2): where a Thread's history stopped when a round ran out of budget, to go on from. */
   repairCursors: Map<string, string>;
+  /** §4.5 (step-3 review M1): Threads this connection's repair wrote history of (and so its own mark). */
+  wroteHistory: Set<string>;
+  /**
+   * §4.5 (step-3 review L2): Threads this connection finished repairing since its last clean page or
+   * frame; an orphan in one of them right away is unresolved, not repaired again.
+   */
+  recentlyRepaired: Set<string>;
 }
 
 /** §4.5: one round of orphan repair — up to 8 Threads, 4 MiB of history. */
@@ -79,6 +86,8 @@ interface RepairRound {
   queue: Array<{ threadId: string; before: number }>;
   bytes: number;
   startedAt: number;
+  /** Any history came, or any Thread finished, in this round (step-3 review L2: no progress waits 2 s). */
+  progress: boolean;
 }
 
 /** §4.5: what applying a page or frame came to. */
@@ -178,7 +187,10 @@ export class LogReceiver {
     this.detach(peer);
     const fresh = !this.records.has(keyOf(peerKey, mode));
     const record = this.record(peerKey, mode);
-    const link: ReceiveLink = { peer, record, state: "idle", inflight: false, unresolved: new Set(), unresolvedLog: record.logId, repaired: new Set(), repairCursors: new Map() };
+    const link: ReceiveLink = {
+      peer, record, state: "idle", inflight: false, unresolved: new Set(), unresolvedLog: record.logId, repaired: new Set(), repairCursors: new Map(),
+      wroteHistory: new Set(), recentlyRepaired: new Set(),
+    };
     this.links.set(peer, link);
     // §4.5 (rev.9 CRIT-B): a role swap made a record in a new mode: this peer's marks move to it (the
     // next row of each Thread restarts its repair; the new record is at 0, so no resume).
@@ -200,6 +212,9 @@ export class LogReceiver {
     } else this.toPaging(link);
     return link;
   }
+
+  /** §4.5 (rev.9 supplement 3): no repair could start for the cap; logged once per change. */
+  private atCap = false;
 
   /** §4.5: the `gen` and log id a record had when this run wrote a repair mark for it (memory only). */
   private readonly markMemo = new Map<string, { gen: number; logId: string | null }>();
@@ -373,6 +388,7 @@ export class LogReceiver {
     this.persist(record);
     if (applied === "retry") return this.retryLater(link);
     if (applied !== "ok") return this.startRepair(link, applied.orphans);
+    link.recentlyRepaired.clear();
     if (page.done) {
       link.state = "live";
       return;
@@ -400,7 +416,7 @@ export class LogReceiver {
     if (frame.after !== record.pos) return this.toPaging(link);
     const applied = this.applyEntries(link, Array.isArray(frame.entries) ? frame.entries : [], frame.upTo, Array.isArray(frame.prior) ? frame.prior : []);
     this.persist(record);
-    if (applied === "ok") return;
+    if (applied === "ok") return void link.recentlyRepaired.clear();
     link.state = "paging";
     if (applied === "retry") this.retryLater(link);
     else this.startRepair(link, applied.orphans);
@@ -413,16 +429,20 @@ export class LogReceiver {
    */
   private startRepair(link: ReceiveLink, orphans: Array<{ threadId: string; before: number }>): void {
     link.state = "paging";
-    link.repair = { queue: orphans.slice(0, ORPHAN_FETCH), bytes: 0, startedAt: this.now() };
+    link.repair = { queue: orphans.slice(0, ORPHAN_FETCH), bytes: 0, startedAt: this.now(), progress: false };
     this.nextRepair(link);
   }
 
-  /** The round is over (done, out of budget, or failed): page again from the held position. */
+  /**
+   * The round is over (done, out of budget, or failed): page again from the held position — after the
+   * retry delay when it failed or made no progress (step-3 review L2: never a hot loop).
+   */
   private endRepair(link: ReceiveLink, retry: boolean): void {
+    const progress = link.repair?.progress ?? false;
     link.repair = undefined;
     if (!this.current(link)) return;
     link.state = "paging";
-    if (retry) return this.retryLater(link);
+    if (retry || !progress) return this.retryLater(link);
     setImmediate(() => {
       if (this.current(link) && link.state === "paging" && !link.repair) this.request(link);
     });
@@ -436,9 +456,13 @@ export class LogReceiver {
     const { store } = this.deps;
     if (!store.repairMarked(item.threadId) && store.repairCount >= REPAIR_MAX) {
       // rev.9 supplement 3: at the cap no repair starts; the orphan keeps the position (health shows it).
-      this.deps.log?.(`orphan repair of ${item.threadId} from ${link.record.peer} waits: ${REPAIR_MAX} repairs under way`);
+      // Said once when the cap is reached, not on every retry (step-3 review L2).
+      if (!this.atCap) this.deps.log?.(`orphan repair of ${item.threadId} from ${link.record.peer} waits: ${REPAIR_MAX} repairs under way`);
+      this.atCap = true;
       return this.endRepair(link, true);
     }
+    if (this.atCap) this.deps.log?.("orphan repairs start again: below the repair cap");
+    this.atCap = false;
     const record = link.record;
     const cursor = link.repairCursors.get(item.threadId);
     const params = {
@@ -480,6 +504,8 @@ export class LogReceiver {
     if (entries.length) {
       store.group(() => store.markRepair(item.threadId, record.peer, record.mode, this.now()));
       this.markMemo.set(`${item.threadId}\u0000${keyOf(record.peer, record.mode)}`, { gen: record.gen, logId: record.logId });
+      link.wroteHistory.add(item.threadId);
+      round.progress = true;
     }
     for (const entry of entries) {
       if (!entry?.env || typeof entry.env.eventId !== "string" || held.has(entry.env.eventId)) continue;
@@ -492,10 +518,16 @@ export class LogReceiver {
     }
     // rev.9 quick-check CRIT: an empty `done` below position 1 proves nothing, unless the sender says
     // it holds no row of the Thread there (`none`).
-    if (entries.length || item.before > 1 || res.none === true) {
-      store.group(() => store.finishRepair(item.threadId));
+    // Step-3 review M1: only a link that wrote history (and so its own mark) and got to `done` drops
+    // every mark of the Thread (rev.9 final MINOR); one whose sender had nothing drops its own mark
+    // only, so another link's repair under way keeps its mark.
+    const wrote = link.wroteHistory.delete(item.threadId);
+    if (wrote || item.before > 1 || res.none === true) {
+      store.group(() => (wrote ? store.finishRepair(item.threadId) : store.finishOwnRepair(item.threadId, record.peer, record.mode)));
       this.markMemo.delete(`${item.threadId}\u0000${keyOf(record.peer, record.mode)}`);
       link.repaired.add(item.threadId);
+      link.recentlyRepaired.add(item.threadId);
+      round.progress = true;
     }
     link.repairCursors.delete(item.threadId);
     // rev.9 m1: still no Thread after its whole history: a true orphan, passed for this connection.
@@ -589,7 +621,7 @@ export class LogReceiver {
     const ctx = this.ctx(link);
     for (let i = first + 1; i < entries.length && out.size < ORPHAN_FETCH; i++) {
       const env = entries[i]?.env;
-      if (!env || typeof env.eventId !== "string" || held.has(env.eventId) || out.has(env.threadId) || link.unresolved.has(env.threadId)) continue;
+      if (!env || typeof env.eventId !== "string" || held.has(env.eventId) || out.has(env.threadId) || link.unresolved.has(env.threadId) || link.recentlyRepaired.has(env.threadId)) continue;
       if (this.deps.wouldOrphan?.(env, ctx)) out.set(env.threadId, entries[i]!.pos);
     }
     return [...out].map(([threadId, before]) => ({ threadId, before }));
@@ -614,7 +646,9 @@ export class LogReceiver {
       const outcome = this.deps.apply(env, link.peer, ctx);
       this.failures.delete(env.eventId);
       if (outcome.kind !== "orphan") return "done";
-      // rev.9 m1: a Thread its sender could not build either goes past for the rest of the connection.
+      // rev.9 m1: a Thread its sender could not build either goes past for the rest of the connection;
+      // so does one still an orphan right after its repair finished (step-3 review L2: no repair loop).
+      if (link.recentlyRepaired.has(env.threadId)) link.unresolved.add(env.threadId);
       if (!link.unresolved.has(env.threadId)) return "orphan";
       this.deps.skipped?.("orphan");
       this.deps.unresolvedOrphan?.();
