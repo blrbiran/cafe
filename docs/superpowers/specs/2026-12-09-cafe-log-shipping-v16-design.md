@@ -1,4 +1,4 @@
-# cafe 架构演进 v16 rev.4：L10 完整版合订本 —— Host 间按接收方位置的日志传送（协议 5）
+# cafe 架构演进 v16 rev.5：L10 完整版合订本 —— Host 间按接收方位置的日志传送（协议 5）
 
 > 上一版：[v15](2026-12-09-cafe-log-shipping-v15-design.md)。v15 的 §2 是正文，§9（第一次评审）和 §9.2（复审）的处置优先于 §2。本文把这些处置全部并进正文，**没有覆盖正文的评审附录**：本文就是设计本身，v15 只作历史记录。#319 总纲的优先级不变：性能 > 技术债少 > 算法好 > 好维护 > 代码量少。
 >
@@ -12,12 +12,17 @@
 > - 删除后重建的 Thread 不再永远显示滞后（C1）：第一次插入时用墓碑给 `origin_seq_max` 播种；`advance` 的条件改为「Thread 在本机存在」。
 > - 暂存行按本机的暂存时间 `staged_at` 过期，不再按起源时间（I-A）。
 > - 阶段 1 的扇出保留 `meta.from.host` 与 `parentHost`。曾经作为子 Host 运行过的 Host 当上 Root 时，重跑回填（I-B）。
+>
+> **rev.5（Round 101）**：对阶段 1 的 rev.4 增量又做了一次独立评审，结果是 1 个 CRITICAL、5 个 MINOR，另有一个现存代码缺陷。同时并入 Round 101 的一项代码改动：Agent ID 只在签发它的 Host 上恢复（`b2a259b`）。改动处标「**rev.5**」，每条发现由哪一节关闭见 §16。主要变化：
+> - rev.4 的播种只播**本机 origin**（C-1）。远端 origin 不播种：它们的滞后是真实的，由拉补在一个周期内了结。rev.4 把本机的墓碑快照当成远端 origin 的 `applied`，遮住了从 1 重新编号的远端重建者的真实位置，事件会丢。
+> - Agent ID 绑定签发它的 Host，所以阶段 2 不需要处理「换了 Host 的 Agent」，§12 #5 关闭。阶段 1 扇出并集里的 `registry` 查找保留，但理由改了（§3.3）。
+> - `pullThread` 的现存缺陷记入 §1(i)：同一 origin 的缺口超过一页时会反复取同一页。阶段 1 依赖这个修复。
 
 ## 0. 状态与读法
 
-- **本文只有设计，没有代码。** 实现的前提是一次 0 CRITICAL 的独立评审（Round 99 用户拍板）。第三次评审有 2 个 CRITICAL，已在 rev.2 并入（§13）。第四次评审在阶段 1 上是 0 CRITICAL，在阶段 2 上有 2 个 CRITICAL，已在 rev.3 并入（§14）。所以阶段 2 还要再评审一次。rev.4：阶段 1 的 rev.3 增量又做了一次小范围的独立评审，结果是 1 个 CRITICAL，已在 rev.4 并入（§15）。阶段 1 能否开始实现，见 §12 #1。
+- **本文只有设计，没有代码。** 实现的前提是一次 0 CRITICAL 的独立评审（Round 99 用户拍板）。第三次评审有 2 个 CRITICAL，已在 rev.2 并入（§13）。第四次评审在阶段 1 上是 0 CRITICAL，在阶段 2 上有 2 个 CRITICAL，已在 rev.3 并入（§14）。所以阶段 2 还要再评审一次。rev.4：阶段 1 的 rev.3 增量又做了一次小范围的独立评审，结果是 1 个 CRITICAL，已在 rev.4 并入（§15）。rev.5：rev.4 的增量再评审一次，结果仍是 1 个 CRITICAL（播种遮住远端位置），已在 rev.5 并入（§16）。阶段 1 能否开始实现，见 §12 #1。
 - **先做存储层（阶段 1，§9）。** 存储层不改协议，在协议 4 下就能单独上线并单独评审。链路层（阶段 2，协议 5）要等存储层合并以后才开始。
-- 阅读顺序：§2 模型 → §3 存储层 → §4 链路层 → §5 不变量 → §7 前两次评审的追溯 → §13 第三次评审的处置 → §14 第四次评审的处置 → §15 阶段 1 rev.3 增量评审的处置 → §8 备选方案与推荐 → §9 分阶段。
+- 阅读顺序：§2 模型 → §3 存储层 → §4 链路层 → §5 不变量 → §7 前两次评审的追溯 → §13 第三次评审的处置 → §14 第四次评审的处置 → §15 阶段 1 rev.3 增量评审的处置 → §16 阶段 1 rev.4 增量评审的处置 → §8 备选方案与推荐 → §9 分阶段。
 
 ## 1. 现状（main @ Round 100，`92b1b80`，对码）
 
@@ -47,6 +52,7 @@ Host 间复制靠「推送 + 事后比位置 + 拉补」三层叠起来：
   - (f) **删除后的重建今天能工作**（rev.2）：`deleteThreads` 同时删掉 `origin_seq_max`（`store.ts` 约 1984–1987 行），重建的 Thread 从干净状态开始。墓碑设计不能破坏这一点（§3.5）。
   - (g) **断电后 `origin_seq` 重用**（rev.2）：`nextOriginSeq` = 本 Thread 中该 origin 的 `MAX(origin_seq) + 1`（`store.ts` 约 1416–1426 行）。WAL 尾丢失后，已经发出去的序号会再分给新事件，两个方向都会发生。
   - (h) **`lastActivityAt` 会往回走**（rev.3，I7，现存缺陷，**本轮已在代码里修**）：`daemon.ts` 约 6163 行 `meta.lastActivityAt = env.at`，`contentActivityAt` 同样（约 6167 行）。晚到的旧事件会把它们改小，`scheduleMeta`（约 5469 行）150 ms 后把这个值写进 `threads.last_activity`。本轮另一项改动把两者都改成 `max(旧值, env.at)`，不在本设计的范围内；本文把它当作已修复的前提。即使修好，发送方的 `last_activity` 仍然落后于已提交的事件，最多 150 ms（§3.5 S2-C2 的理由之一）。
+  - (i) **`pullThread` 一次调用只读一次起点**（rev.5，现存缺陷，round-101 @ `b2a259b` 对码，**本轮另一项改动正在代码里核实并修**）：`replication.ts` 156 行 `const applied = store.replication.appliedOf(threadId)` 在调用开始时读一次，循环里每一轮都用 174 行 `seq = applied.get(originHost) ?? 0` 作起点。204 行的 `advance` 只写库，不更新这个 Map。所以同一个 origin 的缺口超过一页（`Replication.PAGE` = 500）时，下一轮从同一个 `seq` 再取，拿到的是同一页。已持有的行由 `holds` 跳过，所以不会重复写，但这个 origin 停在第一页，可能一直取下去。阶段 1 **依赖这个修复**：rev.5 让远端 origin 的重建滞后交给拉补了结（§3.5），而一个旧行很多的 Thread，正好是需要拉不止一页的情形。修复本身不在本设计的范围内；本文把它当作前提，与 §1(h) 相同。
 
 ## 2. 模型
 
@@ -110,6 +116,7 @@ Host 间复制靠「推送 + 事后比位置 + 拉补」三层叠起来：
        - rev.4（MINOR 1）：rev.3 从 `1 × EPOCH` 编号又清空 `log_epochs`，下一次开纪元得到 `n = 1`、`base = EPOCH`，正好撞上重建后的第一行，「`MAX(rowid) < base`」的断言让守护进程打不开日志。
        - 有了种子行，下一次开纪元得到 `n₀ + 1`，`base = (n₀ + 1)·EPOCH > N`。通常 `N < 2^32`，种子就是 `n₀ = 0`，下一个纪元是 1。
     3. 镜像和搜索的水位按新编号换算（它们记的是 rowid）。
+    4. **`thread_hosts.since` 全部改为 0**（rev.5，M-1）。`since` 也是 rowid（§3.3），rev.4 漏了它。不按新编号换算：新 `logId` 让每个接收方从 0 引导（§4.8），而 `since = 0` 时「`since ≤ rowid`」对每一行都成立，这个 Thread 的全部相关行都作为条目送出，不需要 `prior`，与回填的行（`since = 0`）相同。换算反而要为每一行查一次新旧 rowid 的对应关系。
   - **什么时候算「将用尽」**（rev.4，MINOR 1）：
     - **启动时**：`MAX(log_epochs.n) ≥ 2^21 − 16` 就做换号重建。
     - **运行中**：`ensureLogOpen()` 算出的 `n ≥ 2^21` 时，抛 `InvariantError` 并 fail-stop，下次启动做换号重建。不在运行中重建：重建要重写整张 `events` 表，而运行中有打开的链路和组。
@@ -180,11 +187,22 @@ CREATE INDEX thread_hosts_host_since ON thread_hosts(host, since);
   - 新增项只在提交钩子第一步并入缓存，回滚随行表丢弃（I7、R1）。
   - **事务内的未命中**（rev.2，I1，N25）：在打开的事务里读到的 `thread_hosts` 包含本事务尚未提交的行，**不得直接填进缓存**。读到的结果作为一个填充项记进行表，提交钩子按顺序应用，回滚时随行表丢弃。事务外的未命中直接填缓存。`deleteThreads` 的缓存清除同样作为失效项记进行表，顺序在它之前的填充之后。
 - **阶段 1 就用上它**：Root 实时扇出（`fanOutToChildren`）改读这个缓存。这一步在协议 4 下就修掉了 v14 §9 #2：Root 重启后、Agent 注册之前也能送达。
-  - rev.3（MINOR 9）：今天的扇出按 `registry` 找每个指派目标**当前**所在的 Host（`daemon.ts` 约 6067–6080 行），所以 Agent 换了 Host 以后，新 Host 仍然收到。`thread_hosts` 只记指派时的 Host，看不到换 Host。阶段 1 选择**扇出取并集**：`thread_hosts` ∪ 按 `registry` 查到的目标当前 Host。并集不多写任何东西，换 Host 的行为与今天相同；`registry` 为空时（Root 刚重启）由 `thread_hosts` 兜底。
-  - rev.4（I-B）：并集里还要保留今天扇出的另外两个来源，`meta.from.host` 和参数 `parentHost`（`daemon.ts` 约 6067–6070 行）。两者都已经在内存里，不多发语句。完整的并集是：**缓存 ∪ 本事务行表里的新增项与填充项 ∪ `registry` 查到的目标当前 Host ∪ `meta.from.host` ∪ `parentHost`**，再去掉本机。
+  - rev.3（MINOR 9）：今天的扇出按 `registry` 找每个指派目标**当前**所在的 Host（`daemon.ts` 约 6073–6081 行），所以 Agent 换了 Host 以后，新 Host 仍然收到。`thread_hosts` 只记指派时的 Host，看不到换 Host。阶段 1 选择**扇出取并集**：`thread_hosts` ∪ 按 `registry` 查到的目标当前 Host。并集不多写任何东西，换 Host 的行为与今天相同；`registry` 为空时（Root 刚重启）由 `thread_hosts` 兜底。
+  - **rev.5：Agent 不再换 Host，`registry` 查找仍留在并集里，理由改了。**
+    - `b2a259b` 之后，`register()` 只在本机存过该 ID 的证明、且请求带来的证明与它相同时才恢复它（`daemon.ts` 约 1491–1497 行 `priorProof`、`resumableProof`）。否则签发一个新 ID，并在结果里带 `resumeRefused: "not_issued_here"`（约 1563–1565 行），客户端立即改用新 ID。所以一个 Agent ID 只在一个 Host 上出现，`registry` 里它的 `host` 就是签发它的 Host。指派的 `targetHostId` 由同一个 Host 算出（`assignmentTargetHostId(rec.host)`，约 4249 行），所以对有指派的目标，`registry` 查到的 Host 与 `thread_hosts` 里的 Host 相同。
+    - 「换 Host」这个理由因此不成立。并且换 Host 在今天也不会让新 Host 去做这个 Thread 的工作：提交指派和 relay 投递都要求 `targetHostId` 等于目标当前的 Host，否则 `fail-target` 或 `relayFailure`（约 4389、4440 行）。
+    - **仍然保留它**，因为 `thread_hosts` 在两种情形下没有这个目标的行，而 `registry` 有：
+      1. **路由之后、指派之前**：`meta.targets` 来自路由决定，`order.routed`（约 3622 行）先于各目标的 `order.assigned`（约 4393 行）提交。这段时间里的事件（至少 `order.routed` 本身），按 `thread_hosts` 送不到目标的 Host；今天按 `registry` 送得到。阶段 1 没有 `prior`，少送的行只能等拉补，比今天差。
+      2. **`thread_hosts` 缺行**：升级前的指派如果没有 `event_assignments` 行、或它的 JSON 里没有 `targetHostId`，回填（§3.3 的第二个来源）就写不出这一行。
+    - 代价：一次内存查找，不发语句。按 `Peer` 去重（见下）以后，它与 `thread_hosts` 指向同一个 Host 时不多送。
+    - 阶段 2 照旧不用 `registry`（§6）。情形 1 由 `prior` 覆盖：`order.assigned` 写 `thread_hosts` 时 `since` 落在帧或页的区间里，加入点之前的行（包括 `order.routed`）随 `prior` 送达（§4.5）。情形 2 由 N21 和迁移测试覆盖，与 `meta.from.host`、`parentHost` 相同（rev.4，I-B）。
+    - 为了让阶段 2 的这个判断有数据可依，阶段 1 加一个内存计数器 `fanout.registry_only`：`registry` 带来、而缓存与行表里都没有的 `Peer`，每次加 1，在 `/api/health` 可见。只有情形 1 应当让它增长。
+  - rev.4（I-B）：并集里还要保留今天扇出的另外两个来源，`meta.from.host` 和参数 `parentHost`（`daemon.ts` 约 6074–6077 行）。两者都已经在内存里，不多发语句。完整的并集是：**缓存 ∪ 本事务行表里的新增项与填充项 ∪ `registry` 查到的目标当前 Host ∪ `meta.from.host` ∪ `parentHost`**，再去掉本机。
     - 原因：`thread_hosts` 的写入规则和回填也覆盖这两个来源（创建者是创建事件的 `origin_host`，父 Order 的 Host 有单独一条规则），但它只覆盖规则写到的地方：规则在某条写路径上漏了一个来源，`thread_hosts` 就少一行，而 rev.3 的扇出会因此比今天少送。保留这两个内存来源，阶段 1 的扇出在任何情形下都不少于今天的扇出。阶段 2 不能用内存来源（§12 #5），所以写入规则的完整性由 N21 和迁移测试覆盖。
   - **按 `Peer` 对象去重**（rev.4，MINOR 5）：`thread_hosts` 存的是 hostId（查不到绑定时才是名字），而 `registry` 的 `host`、`meta.from.host` 和 `this.children` 的键都是名字（`daemon.ts` 约 6082、6359 行）。按字符串去重会让同一个子 Host 以两个键各出现一次、收到两份。所以扇出把每个键解析成 `Peer`：名字查 `this.children`，hostId 查一张随 `children` 一起维护的 `childByHostId` 表（TLS 子 Host 注册时写入、断开时删除）；结果放进 `Set<Peer>`，跳过 `from` 和已关闭的 `Peer`。去掉本机同样按两个键（名字和 hostId）。
-  - 不选「换 Host 时更新 `thread_hosts`」：换 Host 在 Root 上只是内存 `registry` 的变化，没有落盘的事件；在事件事务之外写 `thread_hosts`，`since` 就没有对应的日志位置。阶段 2 不能用 `registry`（帧与页必须由持久数据选出），这个问题留作 §12 #5。
+    - **断开时的删除要有条件**（rev.5，M-2）：只在 `childByHostId.get(id) === peer` 时删，与 `children` 的删除相同（`daemon.ts` 约 1428 行 `this.children.get(host) === peer`）。否则同一子 Host 重连时，新连接先注册、旧连接后关闭，旧连接的关闭路径会把新连接的项删掉，之后按 hostId 解析的扇出找不到这个子 Host。
+    - **`replicationHints` 按 `peer.meta.host` 记**（rev.5，M-3）：今天扇出用遍历的字符串 `h` 作键（约 6088–6090 行），而 `sendReplicationHints` 用这个键查 `this.children.get(host)`（约 6097–6099 行）。改成按 `Peer` 遍历以后，键必须取 `peer.meta.host`（名字），不能取解析前的那个字符串：它可能是 `thread_hosts` 里的 hostId，按它查 `children` 查不到，提示就不再发出，子 Host 下一个周期不会去比这个 Thread。也可以直接按 `Peer` 作键；两种都行，阶段 2 整个删掉提示（§6）。
+  - 不选「换 Host 时更新 `thread_hosts`」：换 Host 在 Root 上只是内存 `registry` 的变化，没有落盘的事件；在事件事务之外写 `thread_hosts`，`since` 就没有对应的日志位置。阶段 2 不能用 `registry`（帧与页必须由持久数据选出），这个问题留作 §12 #5。（rev.5：Agent ID 绑定签发它的 Host 以后，换 Host 不再发生，§12 #5 关闭。）
   - rev.2（I1）：扇出在 `publishRecordedEvent` 里运行，而它在 `store.group` 返回之后、组的 `COMMIT`（微任务）之前，所以它读的必须是「缓存 ∪ 本事务行表里的新增项与填充项」。扇出产生的帧由闸门扣到 `COMMIT` 之后，这一点不变。
 - **回填**：放在 schema v5 这一级里（§3.6），不做成启动时按 kv 判断的一次性修复。这正是 Round 98/99 留下的「一次性修复收进迁移阶梯」。
   - 来源有三个：`origin_seq_max` 的 `(thread_id, origin_host)`；`event_assignments` 关联到的事件，解析 JSON 取 `targetHostId`；有父 Order 的 Thread，取父 Thread 里该 Order 的创建事件的 `eventHostId ?? host`（rev.2，MINOR 6）。
@@ -249,8 +267,9 @@ rev.3（MINOR 2）对上表的修正：
 - **`pending_events` 会过期**（rev.3，I6；rev.4 改，I-A）：rev.2 的暂存表永不驱逐，一个永远等不到证据的暂存行会一直占着 5000 的上限。
   - **按本机的暂存时间过期**（rev.4）。rev.3 按 `at` 过期，而 `at` 是起源 Host 的时间：一个很早的事件（例如引导时从对端分页送来的旧回复）刚暂存几秒，下一次扫描就把它删掉。协议 4 在 `staged` 时已经越过它，丢失是永久的。
   - schema v5 给 `pending_events` 加一列 `staged_at INTEGER`：第一次暂存时取本机 `now`；`stage` 的刷新路径（同一事件再次暂存，只改 `missing_authority`，`store/pending.ts` 约 56 行）不改它。v5 之前就在表里的行，迁移时 `staged_at` 取迁移时刻，等于从升级开始重新计时。
-  - 保留期开启时：保留期扫描删掉 `staged_at < horizon` 的暂存行，也就是本机已经等了一整个保留期的行。起源时间 `at < horizon` 只留在它原来该在的地方：接收方准入时的 `orphan_expired` 规则（§3.5），在暂存**之前**判断，不再用来驱逐已经暂存的行。
-  - 保留期关闭时：删掉 `staged_at` 早于 7 天的暂存行。`Retention.start` 在 `retentionDays` 未设置时直接返回（`services/retention.ts` 约 46–47 行），所以这一步**不能挂在保留期扫描上**：它是一个单独的每日定时器（启动后 60 s 第一次，之后每 24 h，`unref`），只在保留期关闭时启用，只做这一条 `DELETE`。保留期开启时由保留期扫描做，不另开定时器。
+  - **rev.5（M-4）：过期条件统一为 `staged_at < now − min(7 d, retention)`**，保留期关闭时 `retention` 当作无穷大，即 7 天。rev.4 在保留期开启时按 `staged_at < horizon` 删，保留期设成 90 天时，一个等不到证据的暂存行要占 90 天上限，比保留期关闭时（7 天）还久，而 5000 行的上限是所有 Thread 共用的。改为两种配置下都至多 7 天。下面两条只说明由谁执行这条 `DELETE`。
+  - 保留期开启时：保留期扫描执行上面的删除（rev.4 写的是 `staged_at < horizon`，rev.5 改为上式）。起源时间 `at < horizon` 只留在它原来该在的地方：接收方准入时的 `orphan_expired` 规则（§3.5），在暂存**之前**判断，不再用来驱逐已经暂存的行。
+  - 保留期关闭时：删掉 `staged_at` 早于 7 天的暂存行（与上式在 `retention` 为无穷大时相同）。`Retention.start` 在 `retentionDays` 未设置时直接返回（`services/retention.ts` 约 46–47 行），所以这一步**不能挂在保留期扫描上**：它是一个单独的每日定时器（启动后 60 s 第一次，之后每 24 h，`unref`），只在保留期关闭时启用，只做这一条 `DELETE`。保留期开启时由保留期扫描做，不另开定时器。
   - 扫描不加索引：表上限 5000 行，每天一次全表扫描比一个随每次暂存都要维护的索引便宜。
   - 删除之后调用 `pending.invalidate()`，让 `empty` 缓存重新判断（`store/pending.ts` 约 27 行；删除之后表可能空了，而缓存的 `false` 会让之后每个事件多两次查询）。
   - 每删一行计数 `replication.pending_expired`，在 `/api/health` 可见。这些事件的位置早已推进（`staged`），过期就是确定地丢掉，计数让它可见。
@@ -282,24 +301,30 @@ CREATE TABLE deleted_threads (thread_id TEXT NOT NULL, origin_host TEXT NOT NULL
   - **时钟的影响**（§11）：判定比较的是事件起源 Host 的时钟（`env.at`）和本机的删除时间。起源 Host 的时钟慢于本机，并且慢得超过「删除到重建」的间隔时，仍会误拒；快得超过「事件到删除」的间隔时，删除前的旧事件会被放进来，让 Thread 短暂复活，下一次保留期扫描再删掉。
 - **`prior` 不查墓碑**（rev.3，MINOR 6）：`prior`（§4.5）是发送方明确送来的「这个 Thread 加入点之前的历史」。一个 Host 删过某个 Thread，之后又被重新指派进来（重新加入），`prior` 里的行都早于删除，按上面的判定会全部被拒，重新加入的 Host 就拿不到历史。所以 `prior` 里的行跳过墓碑判定，照常存；Thread 因此重建，这正是重新加入要的结果。`entries` 里的行照常判定。
 - **重建后本机的序号从快照之上开始**（rev.2 补充，评审没有提）：`deleteThreads` 删掉了这个 Thread 的 `events`，`nextOriginSeq` 的 `MAX + 1` 会回到 1，而 1 ≤ 快照，重建后本机写的事件会被所有持有墓碑的对端拒绝。所以 `nextOriginSeq`（以及 `importPage` 里的同一逻辑）在 `MAX` 为 0、且这个 Thread 有墓碑时，从 `snapshot[self] + 1` 开始。每个 `(Thread, origin)` 只在第一次追加时多一次主键读。
-- **重建时用墓碑给 `origin_seq_max` 播种**（rev.4，C1）。
+- **重建时用墓碑给 `origin_seq_max` 播种**（rev.4，C1；rev.5 收窄为只播本机 origin，C-1）。
   - 问题：上一条的下限让重建者 R 的第一行是 `origin_seq = k + 1`（`k = snapshot[R]`）。插入触发器只在 `origin_seq = 1` 时把 `applied` 设为 1（`store.ts` 约 59–67 行 `EVENTS_TOTALS_AI`），所以 `origin_seq_max` 变成 `(max_seq = k + 1, applied = 0)`，`lag()` 永远报告它。rev.3 又禁止对墓碑 Thread 调 `advance`，没有任何东西能把 `applied` 推上去。协议 4 下的拉补循环每 2 s 对每个子 Host 重拉一次（`pullLagged`、Root 的 `pullFromChildren`），永远如此，而且在 Root 的主线程上。持有墓碑的对端收到 R 的 `k + 1` 时情况相同；重建以后被判为 `tombstoned` 的删除前旧行也一样，它们的位置没有人越过。
-  - 做法：插入辅助函数在**一个有墓碑的 Thread 的第一次插入**（墓碑集合命中，且本 Thread 的 `lastSeq` 为 0）时，在同一个单元里、插入事件**之前**执行：
+  - 做法：插入辅助函数在**一个有墓碑的 Thread 的第一次插入**（墓碑表命中，且本 Thread 的 `lastSeq` 为 0，即 `store.ts` 约 1341 行算出的 `seq` 是 1）时，在同一个单元里、插入事件**之前**执行。**rev.5（C-1）：只播本机 origin**，`?` 依次是 Thread id、本机名字、本机 hostId（与 §3.6 回填用的是同一对键；hostId 查不到绑定时两个参数都传名字）：
 
     ```sql
     INSERT INTO origin_seq_max(thread_id, origin_host, max_seq, applied)
       SELECT thread_id, origin_host, 0, max_seq FROM deleted_threads
-      WHERE thread_id = ? AND origin_host <> ''
+      WHERE thread_id = ? AND origin_host IN (?, ?)
       ON CONFLICT(thread_id, origin_host) DO UPDATE SET applied = MAX(applied, excluded.applied);
     ```
 
-    之后插入 `k + 1` 走触发器的冲突分支：`k + 1 = applied + 1`，且 `max_seq = 0 ≤ k + 1`，于是 `applied = max_seq = k + 1`，没有滞后。
-  - 快照里其他 origin 的行是 `(max_seq = 0, applied = snapshot)`，`max_seq ≤ applied`，不进 `lag()`。它们之后送来的 `snapshot + 1` 同样接上。删除前的旧行（`originSeq ≤ snapshot`）被拒以后，它们的位置已经在 `applied` 之内，不需要 `advance`。
-  - 持有墓碑的对端走同一个插入辅助函数，用它**自己**的墓碑播种。它的快照与 R 的不同时：
-    - 对端快照 `k′ < k`：`k + 1` 之前有 `(k′, k]` 的洞，`lag()` 报告它。拉补向 R 要 `k′` 之后的行，R 只有 `k + 1` 起的行，拉取结束时 `done`，走 `replication.ts` 约 216 行的「填不上的洞就越过」分支 `advance(max)`。按下面 §4.6 的新条件（Thread 在本机存在），这一步允许执行，滞后在一个周期内消失。
-    - 对端快照 `k′ > k`：只有 R 丢了 WAL 尾、丢掉了自己已经发出的序号时才会这样。这时 R 重建后的 `(k, k′]` 区间里如果有洞，`lag()` 看不到它，拉补也就不会去补。阶段 1 里这些行仍由推送送达，只是丢失时不再有拉补兜底；阶段 2 的日志不靠 `lag()`。接受这个缺口（§11）：它需要一次断电丢尾，再加上同一个 Thread 的删除与重建。
-  - 代价：只在重建时多一条语句；没有墓碑的 Thread 由内存集合挡住，零语句。
-- **常见路径零语句**：守护进程在 `armLog()` 时把墓碑的 Thread id 读进内存集合（rev.4，MINOR 4：不在 `Store` 构造函数里），`deleteThreads` 提交后加入、裁剪后移除。只有集合命中才读 `deleted_threads`。集合大小等于墓碑数（见下）。
+    之后本机插入 `k + 1` 走触发器的冲突分支：`k + 1 = applied + 1`，且 `max_seq = 0 ≤ k + 1`，于是 `applied = max_seq = k + 1`，没有滞后。第一次插入的是远端事件时同样先播，本机之后的第一行照样接上。
+  - **为什么只播本机**（rev.5，C-1）。rev.4 用本机的快照给**每个** origin 播 `applied = snapshot[O]`，这等于断言「O 在这个 Thread 里的 `1..snapshot[O]` 本机都已到达或确定越过」。对远端 origin，这个断言不成立：
+    - 远端重建者 O 可能从 1 重新编号：阶段 1 混跑期间的旧版子 Host 没有序号下限；O 的墓碑先于本机的过期（各 Host 保留期不同）；O 丢了 WAL 尾、连同墓碑一起丢了。前两种在正常运行中就会出现，只有第三种需要一次断电。
+    - O 重建后的 `1..snapshot[O]` 是**新**事件（`at > deleted_at`，§3.5 的时间门控让它们通过）。被播成 `applied = snapshot[O]` 以后，`pullThread` 从 `applied` 开始拉（`replication.ts` 174 行），Root 的比对按 `MAX(max_seq, applied)` 算本机已到达的位置（`daemon.ts` 约 6409–6412 行的 `behind`，`store/replication.ts` 29 行 `reachedOf`；子 Host 的 `askAhead` 同样，`replication.ts` 104 行）。这些新事件的推送一旦丢了，没有任何路径会再去拉它们：**事件丢失**。
+    - 本机 origin 不同：`nextOriginSeq` 的下限（上一条）与这次播种读的是**同一行**墓碑，本机重建后的序号一定从 `snapshot[self] + 1` 开始，`1..snapshot[self]` 不会再出现新事件。两者要么一起在（墓碑在），要么一起不在（墓碑过期或随 WAL 尾丢了，这时下限和播种都不发生，序号从 1 开始，触发器照常维护）。所以只有本机 origin 的播种是真话。
+  - **远端 origin 不播种**（rev.5）：远端 O 重建后的第一行到达本机时，触发器按常规建行。
+    - O 有序号下限（新版本、墓碑还在）：第一行是 `k + 1`，行是 `(max_seq = k + 1, applied = 0)`，`lag()` 报告它。这个滞后是**真实的**：本机确实不知道 O 在 `1..k` 上的情况。拉补从 0 向对端要 O 的行：对端只有 `k + 1` 起的行时，拉取结束，走「填不上的洞就越过」分支 `advance(max)`（`replication.ts` 216 行）；对端还持有删除前的旧行时，旧行在本机被判 `tombstoned`，整页按页路径累计的 `advanced` 推进（204 行）。两处都按 §4.6 的条件「Thread 在本机存在」允许执行，滞后在一个拉补周期内了结。
+    - O 从 1 重新编号：行从 `(1, 1)` 开始，与没有删除过的 Thread 一样；推送丢了，拉补照常从 `applied` 去补。
+    - 对端是否也有墓碑、快照与本机是否相同，都不再影响结果：rev.4 在这里分了「对端快照 `k′ < k`」和「`k′ > k`」两种情形，后一种留下一个 `lag()` 看不到的洞（rev.4 的 §11 条目）。远端不播种以后，远端 origin 的位置只来自真实到达的行和拉补的越过，这个缺口随之消失，§11 的条目删除。
+    - 代价：每个「有墓碑、被远端以序号下限重建」的 `(Thread, 远端 origin)`，在每个持有它的 Host 上多一个拉补周期。对端仍持有很多删除前旧行时，这个周期要拉不止一页，依赖 §1(i) 的修复。rev.4 的播种省下的正是这一个周期，换来的却是可能丢事件，按 #319 的优先级不划算：正确性在性能之前。
+  - 删除前的旧行（`originSeq ≤ snapshot`、`at ≤ deleted_at`）被判 `tombstoned`：本机 origin 的这些位置已在播种的 `applied` 之内；远端 origin 的这些位置由上面的拉补推进。都不需要额外机制。
+  - 代价：只在重建时多一条语句，不多读：「第一次插入」由已经算出的 `seq` 判断。没有墓碑的 Thread 由内存表挡住，零语句。
+- **常见路径零语句**：守护进程在 `armLog()` 时把墓碑读进内存（rev.4，MINOR 4：不在 `Store` 构造函数里），`deleteThreads` 提交后加入、裁剪后移除。rev.5（M-5）：内存里存的是 `threadId → deleted_at`（`origin_host = ''` 那一行），不只是 Thread id。收到的事件 `env.at > deleted_at` 时，按时间门控的第 1 条它一定通过，**不读** `deleted_threads`；只有 `env.at ≤ deleted_at` 才读该 `(Thread, origin)` 的快照行（一次主键读）。重建后的 Thread 上，几乎所有事件都写于删除之后，所以墓碑命中也几乎不发语句。播种同样不读（见上）。每项比 rev.4 多一个整数，表大小等于墓碑数（见下）。
 - **保留期视界**：`horizon = now − retention.days`；保留期关闭时没有视界。
   - Thread 未知、事件 `at < horizon` 的**非创建**事件：`rejected(orphan_expired)`，**不暂存**。这条规则覆盖升级前被裁剪、没有墓碑的 Thread，所以 `pending_events` 不会被引导时的全量扫描挤满（R3 的本体）。
   - 创建事件不受视界限制。一个创建很早、但仍然活跃的 Thread 新加入时必须能建起来。
@@ -468,8 +493,8 @@ log/page { id?, epoch?, after, priorCursor? }          // rev.3：去掉 horizon
   - `SQLITE_BUSY`、I/O、`stopped`、暂时性 `RpcError`、子 → Root 的 `pending_full` **永不**进跳过集合（rev.2，I3）。它们让链路停住重试，由健康告警暴露。
 - 全部条目处理完，位置推进到 `upTo`。被过滤或越过的位置也算推进（§9 #17）。推进与应用在同一个同步步骤里完成。
 - 越过（`rejected`、`consumed`）且带 `originSeq` 的事件调用 `replication.advance`，让 `lag()` 只在真缺口时非零。这种情况少，写入可以忽略。
-  - rev.3（I5）；**rev.4 改**（C1）：**只在 Thread 在本机存在时调用**。`advance`（`store/replication.ts` 43–47 行）对没有 `origin_seq_max` 行的 `(Thread, origin)` 会插一行 `max_seq = 0`。对一个不存在或已删除的 Thread 调用，就凭空造出一行没有 Thread 的位置记录，墓碑删掉的 `origin_seq_max` 也会被它悄悄补回来。`rejected(orphan)`、`rejected(orphan_expired)` 因此不调用它；`rejected(tombstoned)` 在 Thread 未重建时同样不调用。
-    - rev.3 的条件还有「且没有墓碑」。它让重建后的 Thread 永远不能 `advance`，与 §3.5 的序号下限合起来，就是 C1 的永久滞后。rev.4 去掉这一半：重建后的 Thread 在本机存在，它的 `origin_seq_max` 是重建时播种出来的真实位置（§3.5），越过被拒的删除前旧行、或越过填不上的洞，都是正当的推进。「删掉的 `origin_seq_max` 被悄悄补回来」只在 Thread 不存在时才会发生，「Thread 在本机存在」这一条已经挡住它。
+  - rev.3（I5）；**rev.4 改**（C1）：**只在 Thread 在本机存在时调用**。`advance`（`store/replication.ts` 38–42 行；rev.5 更正行号，M-6）对没有 `origin_seq_max` 行的 `(Thread, origin)` 会插一行 `max_seq = 0`。对一个不存在或已删除的 Thread 调用，就凭空造出一行没有 Thread 的位置记录，墓碑删掉的 `origin_seq_max` 也会被它悄悄补回来。`rejected(orphan)`、`rejected(orphan_expired)` 因此不调用它；`rejected(tombstoned)` 在 Thread 未重建时同样不调用。
+    - rev.3 的条件还有「且没有墓碑」。它让重建后的 Thread 永远不能 `advance`，与 §3.5 的序号下限合起来，就是 C1 的永久滞后。rev.4 去掉这一半：重建后的 Thread 在本机存在，它的 `origin_seq_max` 是真实位置（rev.5：本机 origin 来自重建时的播种，远端 origin 来自真实到达的行，§3.5），越过被拒的删除前旧行、或越过填不上的洞，都是正当的推进。rev.5 起远端 origin 的重建滞后正是靠这两处 `advance` 了结（§3.5），所以这个条件是阶段 1 正确性的一部分，不只是清理。「删掉的 `origin_seq_max` 被悄悄补回来」只在 Thread 不存在时才会发生，「Thread 在本机存在」这一条已经挡住它。
     - 阶段 1（协议 4）里有**两处**调用，都加这个条件（rev.4 补上第二处）：
       1. `replication.ts` 约 204 行：一页处理完后，对累计的 `advanced` 逐个 origin 调用。这一页里的事件不论是否应用都会累计；页处理完时 Thread 在本机仍不存在（全是孤儿或被拒的墓碑行），就跳过整页的 `advance`。
       2. `replication.ts` 约 216 行：拉取结束时，对「对端已送完、本机填不上的洞」调用 `advance(max)`。同样只在 Thread 存在时调用。
@@ -538,19 +563,19 @@ log/page { id?, epoch?, after, priorCursor? }          // rev.3：去掉 horizon
 | N21 | 相关性来自持久数据：Root 重启后、Agent 注册前，子 Host 仍收到指派给它的事件 | `log-relevance.test.ts`（阶段 1 下以扇出验证） |
 | N22 | 已持有事件的重送无副作用：`holds` 命中就返回 `consumed`，只发这一条读语句，不写、不改 meta、不发布 | `held-redelivery.test.ts`：重启后（`seen` 为空）重送已持有的旧事件，计语句；`lastActivityAt` 不变 |
 | N23 | 页响应和帧都带日志身份；相容当且仅当 `id` 相同且 `log_epochs[n_R].run == run_R`，由发送方判断；不相容回 `mismatch`，接收方把位置和 `priorCursor` 重置为 0 再请求，不按旧位置丢行（rev.3，S2-C1） | `log-identity.test.ts`：换库；用纪元提交之前的备份恢复发送方（同号不同 `run`）；用更早的备份恢复（纪元号更小）；rev.3：**恢复后重启两次再重连**（纪元号已超过接收方记的值）；运行中按需打开新纪元后帧的纪元变化 → 一次相容的页请求 |
-| N24 | 只有 `armLog()` 过的 Store 能打开日志、插入事件，否则插入抛出 `log_not_open`；只有持写租约的守护进程调用 `armLog()`；纪元在本次运行第一次插入事件的单元之前打开，从不写事件的运行不消耗纪元；纪元号用尽走换号重建（rev.3，I2） | 并入 N2 的 `log-epoch.test.ts`：未 `armLog` 的 Store 插入抛出；Supervisor 自带 Store 不改 `log_epochs`；启动后不写事件就退出 10 次，`log_epochs` 不增长；在事务体内调用 `ensureLogOpen()` 抛出（rev.4：日志已打开时也抛出）；注入小的纪元号上限 → 换号重建、新 `logId`，重建后第一次开纪元成功、`n = n₀ + 1`；`MAX(n)` 在启动余量内 → 启动时重建；运行中 `n` 到上限 → fail-stop；rev.4（MINOR 2）：开纪元失败后连接回到 `synchronous = NORMAL`；`runAfterCommit` 里记录事件后不开第二个纪元；插入辅助函数在 `nextRowid ≥ base + EPOCH` 时抛出；表驱动核对每个插事件的入口在本单元第一个写之前调用 `ensureLogOpen()`（含 `daemon.ts` 约 4394 行的 `ownerDelivery.put`） |
+| N24 | 只有 `armLog()` 过的 Store 能打开日志、插入事件，否则插入抛出 `log_not_open`；只有持写租约的守护进程调用 `armLog()`；纪元在本次运行第一次插入事件的单元之前打开，从不写事件的运行不消耗纪元；纪元号用尽走换号重建（rev.3，I2） | 并入 N2 的 `log-epoch.test.ts`：未 `armLog` 的 Store 插入抛出；Supervisor 自带 Store 不改 `log_epochs`；启动后不写事件就退出 10 次，`log_epochs` 不增长；在事务体内调用 `ensureLogOpen()` 抛出（rev.4：日志已打开时也抛出）；注入小的纪元号上限 → 换号重建、新 `logId`，重建后第一次开纪元成功、`n = n₀ + 1`，rev.5（M-1）：`thread_hosts.since` 全部为 0；`MAX(n)` 在启动余量内 → 启动时重建；运行中 `n` 到上限 → fail-stop；rev.4（MINOR 2）：开纪元失败后连接回到 `synchronous = NORMAL`；`runAfterCommit` 里记录事件后不开第二个纪元；插入辅助函数在 `nextRowid ≥ base + EPOCH` 时抛出；表驱动核对每个插事件的入口在本单元第一个写之前调用 `ensureLogOpen()`（含 `daemon.ts` 约 4394 行的 `ownerDelivery.put`） |
 | N25 | 事务内的相关性缓存未命中不会把未提交的 `thread_hosts` 行留在缓存里；阶段 1 扇出在 `COMMIT` 之前读到本事务的新增项 | `commit-journal.test.ts`：事务内新增后未命中读取再回滚，缓存不含该行；同组内指派后立即扇出 |
 | N26 | 墓碑只拒绝删除时已存在的事件：`env.at ≤ deleted_at` **且**（无 `originSeq`，或快照里没有该 origin，或 `originSeq ≤ 快照`）；更新的事件照常存并重建 Thread；重建后本机的序号从快照之上开始；`prior` 的行不查墓碑（rev.3，I1、MINOR 6） | `log-tombstone.test.ts`：Root 裁剪后的 follow-up 重建 Thread，子 Host 收到；删除前的旧事件被拒；重建后的 Root 事件不被持有墓碑的对端拒绝；rev.3：旧版本子 Host 重建（序号从 1）不被拒；本机墓碑过期后重建不被对端拒；丢 WAL 尾后序号回落不被拒；重新加入的 Host 经 `prior` 收到被删 Thread 的历史 |
 | N27 | 校验失败的 `RpcError` 与确定性的存储冲突都是 `rejected(code)`；缺证据是 `staged`；未分类的 `RpcError` 重试、之后按毒事件越过；`SQLITE_BUSY`、I/O、`stopped`、接线不变量永不按毒事件越过；`closed` 永不是拒绝（rev.3，MINOR 2） | `record-classify.test.ts`：表驱动，枚举 `writeRecordedEvent` 可达的全部抛出点（含 `assignment ID conflict`、`event ID conflict`、`PendingEvents.validate`、`publication inside an open transaction`、`log_not_open`）；TLS 子 Host 的 `subthread.closed` 立即被拒、不停链路 |
 | N28 | 提交钩子抛出时，行表被清空、缓存作废，（阶段 2）每个 `live` 对端转入 `catchup` 并收到 `catchup` 帧；之后不丢不重 | `commit-journal.test.ts`、`log-link.test.ts`：注入钩子异常 |
 | N29 | rev.3（I4）：`origin_seq` 冲突时，列写 NULL、存储的 JSON 里也没有 `originSeq`，在同一条 `INSERT` 里；接收方按条目原样存 `originSeq`（NULL 也照存）；`nextOriginSeq` 只为本机 origin 调用 | `origin-seq-reuse.test.ts`：冲突行的列与 JSON 一致；rev.4（MINOR 3）：冲突后内存信封与缓存编码都没有 `originSeq`，阶段 1 扇出给子 Host 的帧里也没有；经日志转送后接收方存 NULL；收到不带序号的别人起源的事件不分配序号 |
-| N30 | rev.3（I5）；rev.4 改（C1）：`replication.advance` 只对本机存在的 Thread 调用（两处调用点都加，`replication.ts` 约 204、216 行）；拒绝的孤儿事件、以及未重建的墓碑 Thread 的事件不产生 `origin_seq_max` 行；有墓碑的 Thread 第一次插入时用墓碑给 `origin_seq_max` 播种，删除后重建的 Thread 不永久滞后 | `log-tombstone.test.ts`、`causal-reorder.test.ts`：`rejected(orphan)`/`rejected(tombstoned)` 之后 `origin_seq_max` 没有该 Thread 的行；rev.4：R 删除后重建（第一行 `origin_seq = k + 1`），R 上 `lag()` 为空；同样持有墓碑的对端收到重建后的事件后 `lag()` 为空（快照相同时立即为空；对端快照更小时经一次拉补的越过分支为空）；重建后被拒的删除前旧行不留滞后；拉补循环在重建后不再对该 Thread 发请求 |
-| N31 | rev.3（I6）；rev.4 改（I-A）：暂存行按本机的 `staged_at` 过期（保留期开启时 `staged_at < horizon`，关闭时 7 天，由单独的每日定时器做），刷新不改 `staged_at`，`at` 很早的事件刚暂存不被删；删除后 `empty` 缓存失效；每行计数 `replication.pending_expired`；墓碑 Thread 中 `at ≤ deleted_at` 的孤儿是 `rejected(tombstoned)`，不暂存 | `pending-expiry.test.ts`：`at` 早于视界的事件暂存后立即扫描，不删；保留期关闭时定时器在 7 天后删；刷新后 `staged_at` 不变；过期删空后下一次 `list` 返回空且不再查询 |
+| N30 | rev.3（I5）；rev.4 改（C1）：`replication.advance` 只对本机存在的 Thread 调用（两处调用点都加，`replication.ts` 约 204、216 行）；拒绝的孤儿事件、以及未重建的墓碑 Thread 的事件不产生 `origin_seq_max` 行；有墓碑的 Thread 第一次插入时用墓碑给 `origin_seq_max` 播种，删除后重建的 Thread 不永久滞后；rev.5（C-1）：**只播本机 origin**，远端 origin 的位置只来自真实到达的行和拉补的越过，任何远端重建者的新事件都不会被播种遮住 | `log-tombstone.test.ts`、`causal-reorder.test.ts`：`rejected(orphan)`/`rejected(tombstoned)` 之后 `origin_seq_max` 没有该 Thread 的行；rev.4：R 删除后重建（第一行 `origin_seq = k + 1`），R 上 `lag()` 为空；同样持有墓碑的对端收到重建后的事件后，经一个拉补周期 `lag()` 为空（rev.5：远端不播种，不论两端快照是否相同）；重建后被拒的删除前旧行不留滞后；拉补循环在重建后不再对该 Thread 发请求；rev.5：播种后 `origin_seq_max` 只有本机 origin 的行（名字与 hostId 两个键）；**旧版子 Host 从 1 重建**：Root 持有墓碑（快照 `k` ≥ 3），子 Host 从 `origin_seq = 1` 重写这个 Thread，丢掉 `2..k` 中若干条的推送 → Root 拉补补齐，最终持有子 Host 重建后的每一行；同一场景在 Root 的墓碑先于子 Host 过期、子 Host 先于 Root 过期时各跑一次 |
+| N31 | rev.3（I6）；rev.4 改（I-A）：暂存行按本机的 `staged_at` 过期（rev.5：`staged_at < now − min(7 d, retention)`；保留期开启时由保留期扫描做，关闭时由单独的每日定时器做），刷新不改 `staged_at`，`at` 很早的事件刚暂存不被删；删除后 `empty` 缓存失效；每行计数 `replication.pending_expired`；墓碑 Thread 中 `at ≤ deleted_at` 的孤儿是 `rejected(tombstoned)`，不暂存 | `pending-expiry.test.ts`：`at` 早于视界的事件暂存后立即扫描，不删；保留期关闭时定时器在 7 天后删；rev.5：保留期 90 天时暂存行在 7 天后删，保留期 3 天时在 3 天后删；刷新后 `staged_at` 不变；过期删空后下一次 `list` 返回空且不再查询 |
 | N32 | rev.3（I3）：只有持写租约的守护进程把库迁到 v5；非租约 Store 在 v4 库上打开不迁移，照常工作；rev.4（MINOR 4）：非租约 Store 在空库上执行 v1–v4；v5 的回填按本机名字与 hostId 跳过本机 | `schema-v5.test.ts`：v4 库先由 CLI 打开（`user_version` 仍为 4），旧守护进程再写事件，新守护进程迁移后 `thread_hosts` 覆盖这些事件；rev.4：新建的 home 由 connector CLI 先打开，`user_version = 4`、表齐全；回填不含本机的行 |
 | N33 | rev.3（MINOR 5）：`priorCursor` 随位置持久化；每次在 `prior` 送完之前断开，重连后从上次的块之后续传，总能送完 | `log-join.test.ts`：3 MiB 的 `prior`，每送一块就断开 |
 | N34 | rev.3（MINOR 8）：`stored` 之后的发布、`acceptAgentFinal`、依赖重放抛出时只记日志，位置照常推进 | `record-classify.test.ts`：注入发布异常 |
 | N35 | rev.4（I-B）：子 Host 当上 Root 时，回填在它第一次写之前覆盖它作为子 Host 期间写的全部 Thread；模式不变时启动不写 | `schema-v5.test.ts`：守护进程先以子 Host 运行并写事件（`threadHostsComplete` 被删），再以 Root 启动 → 这些 Thread 的参与者都在 `thread_hosts`；Root 连续启动两次，第二次不重跑回填 |
-| N36 | rev.4（I-B、MINOR 5）：阶段 1 的扇出不少于今天：`thread_hosts` ∪ 行表 ∪ `registry` ∪ `meta.from.host` ∪ `parentHost`；按 `Peer` 对象去重，同一子 Host 以名字和 hostId 两个键出现时只收到一份 | `log-relevance.test.ts`（阶段 1 下以扇出验证）：TLS 子 Host 的 `thread_hosts` 行是 hostId、`registry` 里是名字，只收到一帧；`thread_hosts` 缺行时创建者 Host 仍由 `meta.from.host` 收到 |
+| N36 | rev.4（I-B、MINOR 5）：阶段 1 的扇出不少于今天：`thread_hosts` ∪ 行表 ∪ `registry` ∪ `meta.from.host` ∪ `parentHost`；按 `Peer` 对象去重，同一子 Host 以名字和 hostId 两个键出现时只收到一份；rev.5：`registry` 的理由是「路由之后、指派之前」与 `thread_hosts` 缺行，不再是换 Host（M-2、M-3、§3.3）；`childByHostId` 只删属于自己的项；`replicationHints` 的键能在 `children` 里查到 | `log-relevance.test.ts`（阶段 1 下以扇出验证）：TLS 子 Host 的 `thread_hosts` 行是 hostId、`registry` 里是名字，只收到一帧；`thread_hosts` 缺行时创建者 Host 仍由 `meta.from.host` 收到；rev.5：`order.routed` 提交之后、`order.assigned` 之前，目标的子 Host 收到 `order.routed`，`fanout.registry_only` 加 1；有指派以后同一目标不再让它增长；TLS 子 Host 重连（新连接先注册、旧连接后关闭）后按 hostId 扇出仍送到新连接；只经 `thread_hosts` 的 hostId 送达的子 Host 也收到提示帧 |
 
 ## 6. 删除清单
 
@@ -558,7 +583,7 @@ log/page { id?, epoch?, after, priorCursor? }          // rev.3：去掉 horizon
 | --- | --- | --- |
 | `orphanEvents`、`rememberOrphan` 及其在 `writeRecordedEvent` 里的分支（Round 100 `fa529d1`） | 1 | 孤儿不进 `seen`（§3.4） |
 | `deleteThreads` 里的 `clampTo` 钳制 | 1 | 单调 rowid |
-| ~~`fanOutToChildren` 的 `registry` 查找~~ rev.3（MINOR 9）：阶段 1 **保留**，与 `thread_hosts` 取并集（§3.3）；阶段 2 随发布路径不再发落盘事件而退出，换 Host 的处理见 §12 #5 | 2 | `thread_hosts` 缓存 |
+| ~~`fanOutToChildren` 的 `registry` 查找~~ rev.3（MINOR 9）：阶段 1 **保留**，与 `thread_hosts` 取并集（§3.3）；阶段 2 随发布路径不再发落盘事件而退出，换 Host 的处理见 §12 #5。rev.5：Agent ID 绑定签发它的 Host，换 Host 不再发生（§12 #5 关闭）；阶段 1 保留它的理由改为「路由之后、指派之前」与 `thread_hosts` 缺行（§3.3），阶段 2 由 `prior` 覆盖 | 2 | `thread_hosts` 缓存 + `prior` |
 | dirty 集：`backfill`、`markBackfill`（4 处）、`saveBackfill`；kv `replicationDirty`/`backfill`（schema v6 删键）及启动时读取它们的代码 | 2 | 子 → Root 日志从 Root 的位置续传 |
 | `retryReplication`、`flushBackfill`（dirty 遍、`pullLagged` 遍、`askAhead` 遍）、`pullReplication` | 2 | 接收方驱动的分页 |
 | `replication.ts` 整个文件：`Replication`、`pullThreads`、`pullThread`、按时间 k 路归并、`askAhead`、`pullLagged`、`persistentLag`、`PullSource` | 2 | 日志按发送方顺序送达，`prior` 补加入点之前的历史 |
@@ -576,7 +601,7 @@ log/page { id?, epoch?, after, priorCursor? }          // rev.3：去掉 horizon
 **代码量估计**（以实现后的 diff 为准）：
 - 删除：`replication.ts` 229 行，`daemon.ts` 约 280 行，`store/replication.ts` 约 60 行，合计约 570 行。
 - 新增：存储层约 270 行（rev.2 多了墓碑快照、错误分类、`holds` 预检、`openLog`；rev.3 的 `log_epochs`、按需打开、换号重建、暂存过期约再加 60 行；rev.4 的播种、暂存过期定时器、`childByHostId`、回填重跑标志约再加 30 行），链路层约 300 行（身份、`prior` 分块、`handleSync`），合计约 660 行（rev.4）。
-- 净增约 90 行（rev.4；rev.3 估计约 60 行，rev.2 约为零）。按 #319 的优先级，代码量不是这一设计的理由；理由是从三层补丁变成一套机制（§8.3）。
+- 净增约 90 行（rev.4；rev.3 估计约 60 行，rev.2 约为零）。rev.5 的改动在这个估计的误差之内：播种多一个条件，墓碑集合换成带 `deleted_at` 的表，`childByHostId` 的删除加一个比较，加一个计数器。按 #319 的优先级，代码量不是这一设计的理由；理由是从三层补丁变成一套机制（§8.3）。
 
 ## 7. 前两次评审的追溯（v15 → v16）
 
@@ -612,7 +637,7 @@ log/page { id?, epoch?, after, priorCursor? }          // rev.3：去掉 horizon
 
 另外新发现并纳入一个现存缺陷：`seen` 在 `!meta` 丢弃之前就已写入（§3.4，N9）。
 
-第三次评审的处置见 §13，第四次见 §14，阶段 1 rev.3 增量的评审见 §15。
+第三次评审的处置见 §13，第四次见 §14，阶段 1 rev.3 增量的评审见 §15，rev.4 增量的评审见 §16。
 
 ## 8. 备选方案与推荐
 
@@ -668,16 +693,17 @@ log/page { id?, epoch?, after, priorCursor? }          // rev.3：去掉 horizon
 
 **阶段 1：存储层**（协议 4，schema v5）。单独 spec 评审、单独合并、单独上线：
 
-1. 纪元 rowid（§3.1）：`log_epochs`、`armLog()`（只有守护进程在写租约之后调用；rev.4 在这一步读墓碑集合）、按需打开的 `ensureLogOpen()` 及 rev.4 的五条加固、`EPOCH = 2^32`、纪元写满与纪元号用尽的处理（rev.3；rev.4：从 1 重新编号加种子行、启动时余量 16、运行中到上限 fail-stop）；统一的事件插入辅助函数；镜像滞后的纪元修正；删 `clampTo`。
+0. **前提**（rev.5）：`pullThread` 的起点按轮更新（§1(i)），由本轮另一项改动修复并合并。阶段 1 不改 `pullThread` 的这部分，但依赖它。
+1. 纪元 rowid（§3.1）：`log_epochs`、`armLog()`（只有守护进程在写租约之后调用；rev.4 在这一步读墓碑集合）、按需打开的 `ensureLogOpen()` 及 rev.4 的五条加固、`EPOCH = 2^32`、纪元写满与纪元号用尽的处理（rev.3；rev.4：从 1 重新编号加种子行、启动时余量 16、运行中到上限 fail-stop；rev.5：重建时 `thread_hosts.since` 置 0）；统一的事件插入辅助函数；镜像滞后的纪元修正；删 `clampTo`。
 2. 提交行表 + `onCommitted` 钩子（§3.2），异常安全。阶段 1 只用它更新相关性缓存，不组帧；`Peer.enqueueAfterCommit` 不在阶段 1（rev.4，MINOR 6）。
-3. `thread_hosts` + 迁移阶梯回填（三个来源，跳过本机）+ 缓存（事务内未命中经行表填充）；`fanOutToChildren` 改读「缓存 ∪ 行表 ∪ `registry` 查到的目标当前 Host ∪ `meta.from.host` ∪ `parentHost`」，按 `Peer` 对象去重（§3.3；rev.3 保留 `registry`，MINOR 9；rev.4 保留后两个来源与 `childByHostId`，I-B、MINOR 5）；`threadHostsComplete` 标志与 Root 启动时的回填重跑（rev.4，I-B）。
-4. `recordEvent` 的类型化结果、错误分类与抛出点改造（rev.3 的修正表）、把已有的 `holds` 挪到入口作预检、`origin_seq` 冲突存 NULL 且 JSON、内存信封、缓存编码都去掉序号（rev.4）、`nextOriginSeq` 只为本机、孤儿不进 `seen` 并删 `orphanEvents`、按 `staged_at` 的暂存过期与保留期关闭时的单独定时器（rev.4）、提交后失败只记日志；`onHostEvents` 按结果记日志和计数（§3.4）。
-5. 墓碑快照 + 按时间门控的判定（rev.3）+ 重建时的序号下限 + 重建时给 `origin_seq_max` 播种（rev.4，C1）+ 接收方的 `orphan_expired` 规则（§3.5）；拉补路径两处 `advance` 只对本机存在的 Thread（§4.6，rev.4 改）。在协议 4 下，它们同样阻止拉取复活已删除的 Thread，并且不挡删除后的 follow-up，包括新旧版本混跑期间旧版本子 Host 的重建。
+3. `thread_hosts` + 迁移阶梯回填（三个来源，跳过本机）+ 缓存（事务内未命中经行表填充）；`fanOutToChildren` 改读「缓存 ∪ 行表 ∪ `registry` 查到的目标当前 Host ∪ `meta.from.host` ∪ `parentHost`」，按 `Peer` 对象去重（§3.3；rev.3 保留 `registry`，MINOR 9；rev.4 保留后两个来源与 `childByHostId`，I-B、MINOR 5）；`threadHostsComplete` 标志与 Root 启动时的回填重跑（rev.4，I-B）；`childByHostId` 断开时按 `=== peer` 删、`replicationHints` 按 `peer.meta.host` 记、计数器 `fanout.registry_only`（rev.5）。
+4. `recordEvent` 的类型化结果、错误分类与抛出点改造（rev.3 的修正表）、把已有的 `holds` 挪到入口作预检、`origin_seq` 冲突存 NULL 且 JSON、内存信封、缓存编码都去掉序号（rev.4）、`nextOriginSeq` 只为本机、孤儿不进 `seen` 并删 `orphanEvents`、按 `staged_at` 的暂存过期（rev.5：`now − min(7 d, retention)`）与保留期关闭时的单独定时器（rev.4）、提交后失败只记日志；`onHostEvents` 按结果记日志和计数（§3.4）。
+5. 墓碑快照 + 按时间门控的判定（rev.3）+ 重建时的序号下限 + 重建时给 `origin_seq_max` 播种（rev.4，C1；rev.5 只播本机 origin，C-1）+ 内存墓碑带 `deleted_at`、`env.at > deleted_at` 时不读快照（rev.5，M-5）+ 接收方的 `orphan_expired` 规则（§3.5）；拉补路径两处 `advance` 只对本机存在的 Thread（§4.6，rev.4 改）。在协议 4 下，它们同样阻止拉取复活已删除的 Thread，并且不挡删除后的 follow-up，包括新旧版本混跑期间旧版本子 Host 的重建。
 6. schema v5（§3.6），只由持写租约的守护进程迁移（rev.3）；非租约 Store 仍执行 v1–v4，守护进程传本机名字（rev.4）；`pending_events.staged_at`（rev.4）。kv `replicationDirty`/`backfill` 保留。README 写明旧版 CLI 打不开 v5 的库。
 
 阶段 1 的门禁：
 
-- 测试 N1–N3、N9、N13、N14（`orphan_expired` 部分）、N21、N22、N24、N25、N26、N27（分类表与 `subthread.closed`）、N28（行表与缓存部分）；rev.3：N29、N30、N31、N32、N34；rev.4：N35、N36。N4 移到阶段 2（MINOR 6）。
+- 测试 N1–N3、N9、N13、N14（`orphan_expired` 部分）、N21、N22、N24、N25、N26、N27（分类表与 `subthread.closed`）、N28（行表与缓存部分）；rev.3：N29、N30、N31、N32、N34；rev.4：N35、N36。N4 移到阶段 2（MINOR 6）。rev.5：N30 加「旧版子 Host 从 1 重建、推送丢失、Root 最终持有每一行」；§1(i) 的修复自带一个「同一 origin 缺口超过一页」的拉补测试，它是阶段 1 门禁的一部分。
 - schema v4 → v5 迁移：在 v4 库上回填 `thread_hosts`（含父 Order 来源），kv `replicationDirty` 仍在；CLI 先打开不迁移（N32）。
 - `perf-p99 --pages` 480 单，与 main 交错：平均每提交页数不高于基线（Round 99：19.13；实现前按 Round 100 的 main 重测）的 +1%。这个门禁包含 rowid varint 变长和 `thread_hosts` 写入（关闭 v16 §12 #4 的取舍：门禁不放宽）。
 - 全量测试。
@@ -727,30 +753,31 @@ log/page { id?, epoch?, after, priorCursor? }          // rev.3：去掉 horizon
 - **墓碑过期之后**（rev.3 改写）：保留期开启时墓碑随视界裁剪。本机墓碑裁剪以后才重建的 Thread，本机序号从 1 重新开始；对端若保留期更长、仍持有墓碑，按 rev.3 的时间门控，这些事件写于删除之后（`at > deleted_at`），照常存，不再被拒（rev.2 的 §12 #4 因此关闭）。重建后的序号可能与对端仍持有的旧行在 `origin_seq` 上冲突，走 §3.4 的 NULL 序号路径并计数。
 - **墓碑判定依赖起源 Host 的时钟**（rev.3）：`env.at` 由起源 Host 打上，`deleted_at` 是本机时间。起源 Host 慢得超过「删除到重建」的间隔时，重建后的事件仍会被拒；快得超过「事件到删除」的间隔时，删除前的旧事件会被放进来，Thread 短暂复活，下一次保留期扫描再删掉。cafe 今天的其他判断（`noteHostSeen`、保留期）同样信任 Host 时钟，本文不引入时钟同步。
 - **升级前删除、没有墓碑的 Thread**（rev.3 改写）：协议 5 的第一次引导会把它从对端复活一次。按保留期裁剪的，下一次保留期扫描自动再删并写墓碑（§3.5）；手工删除、仍在视界内的，需要再手工删一次。rev.2 用发送方的视界过滤挡前一种，rev.3 删掉了它（S2-C2）。
-- **暂存行过期就丢**（rev.3；rev.4 改为按本机暂存时间）：暂存以后在本机等了一整个保留期（保留期关闭时 7 天）、证据仍没到的事件被删掉并计数 `replication.pending_expired`，它的位置早已推进，不会重送。
+- **暂存行过期就丢**（rev.3；rev.4 改为按本机暂存时间；rev.5 上限 7 天）：暂存以后在本机等了 `min(7 d, 保留期)`、证据仍没到的事件被删掉并计数 `replication.pending_expired`，它的位置早已推进，不会重送。
 - **`origin_seq` 冲突存 NULL 之后的两个罕见后果**（rev.4，MINOR 3）。两者都需要一次断电丢尾、并且丢掉的序号已经发出去，再被重用：
   - **阶段 1 混跑期间的旧版子 Host**：去掉序号的事件推给一个还没升级的 v4 子 Host，它按今天的 `reuseSeq ?? nextOriginSeq(threadId, origin)` 以别人的 origin 给它分一个本机编的序号。之后真正的起源事件带着这个序号到达时，在 `(thread, origin, origin_seq)` 上冲突，旧版本把它当作普通异常，链路按今天的方式停住重试，直到那个子 Host 升级（升级后按 §3.4 存 NULL）。
   - **`order/relay` 的证明不一致**：`recordRelayProof` 用 `canonicalJson` 比较证明里的事件与本机已存的同 id 事件（`daemon.ts` 约 6119–6121 行）。本机存的版本去掉了 `originSeq`，证明里的版本带着它，比较不等，抛 `RpcError("bad_assignment")`，这次 relay 被拒，调用方收到的错误与今天任何证明不一致时相同。不为它在比较里忽略 `originSeq`：那会让只差在序号上的不一致证明也通过，而证明比较的本意是「逐字节相同」。是否需要更宽的比较，等实现后看 `origin_seq_reused` 计数是否真的出现再定。
-- **重建后的滞后有一个看不到的情形**（rev.4，C1）：持有墓碑的对端，快照比重建者的更大（只有重建者丢了 WAL 尾才会这样）时，重建后 `(k, k′]` 区间里的洞不进 `lag()`，阶段 1 不再有拉补兜底（§3.5）。
+- ~~**重建后的滞后有一个看不到的情形**（rev.4，C1）~~ **rev.5 删除**：远端 origin 不再播种（§3.5，C-1），远端的洞都进 `lag()`，由拉补兜底。
 - **`pending_full` 让子 → Root 链路停住**：直到暂存表排空。被暂存事件等的证据来自 Root 自己或别的子 Host 的链路，不来自这条停住的链路，所以会排空；告警 `replication.pending_full` 让人看见。
 - **孤儿事件经多条链路到达**：不再被 `seen` 挡住，每次多一次 meta 查找和一次拒绝计数（§3.4）。
 - Root 离线时不再经直连补拉（§4.10）。
 
 ## 12. 未解决的问题
 
-v16 的 §12 前四条已经关闭：`prior` 分块（§4.5）、`pending_full`（§3.4）、墓碑的保留（§3.5）、页数门禁的取舍（§9，门禁不放宽）。rev.2 的开放点 4（各 Host 保留期不同时的墓碑）在 rev.3 关闭，做法见 §14 I1。剩下：
+v16 的 §12 前四条已经关闭：`prior` 分块（§4.5）、`pending_full`（§3.4）、墓碑的保留（§3.5）、页数门禁的取舍（§9，门禁不放宽）。rev.2 的开放点 4（各 Host 保留期不同时的墓碑）在 rev.3 关闭，做法见 §14 I1。rev.5 关闭 #5（换 Host 的 Agent）。剩下：
 
-1. **评审状态**（rev.3 改写）。
+1. **评审状态**（rev.3 改写；rev.5 更新阶段 1）。
    - 阶段 2：第四次评审有 2 个 CRITICAL，rev.3 已并入，还要一次 0 CRITICAL 的独立评审才能开始实现。
    - 阶段 1：第四次评审是 0 CRITICAL。rev.3 对阶段 1 的增量随后做了一次小范围的独立评审（rev.4），结果是 1 个 CRITICAL（C1，重建后永久滞后）、2 个 IMPORTANT、6 个 MINOR，全部并入（§15）。按 Round 99 的规则，C1 的修复（播种、`advance` 条件）是新机制，需要用户决定：阶段 1 按 rev.4 开始实现、由实现后的代码评审核对 rev.4 的增量；还是先对 rev.4 的增量（§15 列出的各节）再做一次小范围评审，拿到 0 CRITICAL 再开始。倾向前者：rev.4 的改动都是在已评审的机制上收窄或补一条语句，N30、N31、N35、N36 能在实现时直接验证。
+   - **rev.5**：rev.4 的增量随后又做了一次独立评审，结果是 1 个 CRITICAL（C-1，播种遮住远端重建者的位置、事件丢失）和 5 个 MINOR，全部并入（§16）。rev.4 上面那句「倾向前者」因此不再成立：rev.4 的「只补一条语句」本身带出了一个 CRITICAL。rev.5 对 C-1 的修复是**收窄**（播种只留本机一个 origin，远端交回 rev.4 已经评审过的拉补越过路径），没有新机制。仍需用户决定：阶段 1 按 rev.5 开始实现，由实现后的代码评审核对 §16 的增量；还是先对 §16 列出的各节再做一次小范围评审。倾向**再评审一次**，范围只限 §3.5 的播种与墓碑内存表、§3.3 的 rev.5 条目、§3.4 的过期条件、§1(i)：连续两次增量评审都在播种这一处找到 CRITICAL，说明这一处的推理容易漏情形，而它的评审成本很小。
+   - 阶段 1 另有一个**实现前提**：§1(i) 的 `pullThread` 修复先合并（§9 第 0 步）。
 2. **页数门禁仍是估计值**：`thread_hosts` 写入（跳过本机之后）和 rowid varint 变长的实际页数，只能在实现后用 `perf-p99 --pages` 量出来。超出时的退路：把回填之外的 `origin_host` 行改为只在第一次出现时写（缓存已经能做到）。rev.3 已经把 `EPOCH` 缩到 2^32，但它只在前几个纪元给表键省 1 字节，索引条目里的 rowid 仍是 6 字节（§3.1），所以 varint 仍然没有退路；若单独它就超出 +1%，需要用户决定是否接受。
 3. **`holds` 预检的主线程成本**：每个不在 `seen` 里的收到事件多一次主键读。预计可以忽略，但 Root 是主线程瓶颈，需要在多 Host 压测里确认。
 4. ~~各 Host 保留期不同时的墓碑~~ **rev.3 关闭**：选第四次评审给出的做法 (c)，按时间门控的墓碑（§3.5，§14 I1）。
-5. **阶段 2 里换了 Host 的 Agent**（rev.3 新增，来自 MINOR 9）。阶段 1 用「`thread_hosts` ∪ `registry`」保持今天的行为（§3.3）。阶段 2 的帧和页只能由持久数据选出，`registry` 不能进 `relevant`。Agent 换到一个从没参与过这个 Thread 的 Host 以后，在它从新 Host 发出第一个事件（写进 `origin_host`）之前，新 Host 收不到这个 Thread 的日志。可选做法：
-   - (a) 让换 Host 成为一个落盘事件（例如 Root 在 Agent 从新 Host 注册时，为它仍是目标的未关闭 Thread 各记一条落盘的 `agent.relocated` 事件）。这样 `thread_hosts` 在这个事件的事务里写入，`since` 有日志位置，`prior` 送历史。
-   - (b) 接受这个间隔。前提是 Agent 在新 Host 上恢复时会重新拉取自己的 Order 状态；这一点本文没有核实。
-
-   需要在阶段 2 的评审之前由用户定；倾向 (a)。
+5. ~~**阶段 2 里换了 Host 的 Agent**（rev.3 新增，来自 MINOR 9）~~ **rev.5 关闭**：`b2a259b` 让 Agent ID 只在签发它的 Host 上恢复，别的 Host 收到这个 ID 会签发新 ID 并回 `resumeRefused: "not_issued_here"`，客户端立即改用新 ID（§3.3）。所以一个 Agent 不会以同一个 ID 出现在两个 Host 上，一个 Thread 里某个 agentId 的指派目标 Host 永不改变，「新 Host 收不到这个 Thread 的日志」的间隔不存在。不需要 (a) 的 `agent.relocated` 事件，也不需要 (b) 的前提。
+   - 一个 Agent 在另一个 Host 上以新 ID 出现，就是另一个参与者：它要参与某个 Thread，必须经过新的路由和指派，`order.assigned` 写 `thread_hosts`，`prior` 送加入点之前的历史（§4.5）。
+   - 升级前已经被别的 Host 接管的旧 ID（`b2a259b` 之前允许）：接管它的 Host 存了这个 ID 的证明，之后会继续恢复它。这类 ID 在旧 Host 上的旧指派，今天已经因为 `targetHostId` 与目标当前 Host 不等而失败（`daemon.ts` 约 4389、4440 行），新 Host 不需要那些 Thread 的日志。
+   - rev.3 的两个可选做法（(a) 落盘的 `agent.relocated` 事件；(b) 接受间隔）都不再需要，记录见 §14 M9。
 
 ## 13. 第三次评审的处置（rev.2）
 
@@ -809,7 +836,7 @@ v16 的 §12 前四条已经关闭：`prior` 分块（§4.5）、`pending_full`�
 | M6 | MINOR | 重新加入时墓碑会拒绝 `prior` | §3.5、§4.5 `prior` 的行不查墓碑 | N26 |
 | M7 | MINOR | 提交钩子入队日志帧要用的 `Peer` 接口是私有的；与待发 `notifyBatched` 批的顺序没定 | §3.2 新增 `Peer.enqueueAfterCommit`：先把待发批经 `defer` 追加，再追加日志帧，都不看 `held()`；§4.3、§4.11 | N4 |
 | M8 | MINOR | 提交后的失败（发布、`acceptAgentFinal`、依赖重放）若重试，会命中 `holds` → `consumed`，依赖被跳过 | §3.4 只记日志和计数，不重试 | N34 |
-| M9 | MINOR | 阶段 1 扇出改读 `thread_hosts` 会丢掉今天按 `registry` 跟随换 Host 的 Agent（`daemon.ts` 6067–6080） | §3.3 选「扇出取并集，保留 `registry` 查找」；§6 改为阶段 1 不删；阶段 2 的处理留作 §12 #5 | N21、§10 |
+| M9 | MINOR | 阶段 1 扇出改读 `thread_hosts` 会丢掉今天按 `registry` 跟随换 Host 的 Agent（`daemon.ts` 6067–6080） | §3.3 选「扇出取并集，保留 `registry` 查找」；§6 改为阶段 1 不删；阶段 2 的处理留作 §12 #5（rev.5：Agent ID 绑定签发它的 Host，§12 #5 关闭；`registry` 在阶段 1 仍保留，理由改为「路由之后、指派之前」与 `thread_hosts` 缺行，§16 B） | N21、§10 |
 
 **与评审建议不同或有补充的地方**：
 
@@ -829,7 +856,7 @@ v16 的 §12 前四条已经关闭：`prior` 分块（§4.5）、`pending_full`�
 
 | # | 级别 | 发现 | 关闭它的章节 | 不变量 / 测试 |
 | --- | --- | --- | --- | --- |
-| C1 | CRITICAL | 删除后重建的 Thread 永远滞后：序号下限让第一行是 `k + 1`，触发器只在 `origin_seq = 1` 时设 `applied = 1`（`store.ts` 59–67），`lag()` 永远报告 `(k + 1, 0)`；rev.3 又禁止对墓碑 Thread `advance`，协议 4 的拉补循环在 Root 主线程上每 2 s 对每个子 Host 重拉；被判 `tombstoned` 的删除前旧行同样 | §3.5 有墓碑的 Thread 第一次插入时，在同一单元里用 `deleted_threads` 给 `origin_seq_max` 播种（`max_seq = 0, applied = snapshot`，冲突时 `applied` 取较大值）；§4.6 `advance` 的条件改为「Thread 在本机存在」，去掉「且没有墓碑」；两处调用点 `replication.ts` 约 204、216 行都加条件 | N30（重建者与持有墓碑的对端上 `lag()` 都为空） |
+| C1 | CRITICAL（rev.5 收窄，见 §16 C-1） | 删除后重建的 Thread 永远滞后：序号下限让第一行是 `k + 1`，触发器只在 `origin_seq = 1` 时设 `applied = 1`（`store.ts` 59–67），`lag()` 永远报告 `(k + 1, 0)`；rev.3 又禁止对墓碑 Thread `advance`，协议 4 的拉补循环在 Root 主线程上每 2 s 对每个子 Host 重拉；被判 `tombstoned` 的删除前旧行同样 | §3.5 有墓碑的 Thread 第一次插入时，在同一单元里用 `deleted_threads` 给 `origin_seq_max` 播种（`max_seq = 0, applied = snapshot`，冲突时 `applied` 取较大值）；§4.6 `advance` 的条件改为「Thread 在本机存在」，去掉「且没有墓碑」；两处调用点 `replication.ts` 约 204、216 行都加条件 | N30（重建者与持有墓碑的对端上 `lag()` 都为空） |
 | I-A | IMPORTANT | 暂存过期按起源时间 `at`，刚暂存的旧事件几秒后就被删，而协议 4 已经越过它，丢失是永久的 | §3.4 v5 加 `pending_events.staged_at`（本机时间，刷新不改），按它过期；保留期开启时 `staged_at < horizon`，`at < horizon` 只留在准入时的 `orphan_expired`；保留期关闭时的 7 天上限用单独的每日定时器（`Retention.start` 在未设保留期时直接返回，`services/retention.ts` 46–47）；删除后 `pending.invalidate()`；§3.6 | N31 |
 | I-B | IMPORTANT | 阶段 1 扇出丢了 `meta.from.host` 与 `parentHost`；子 Host 当上 Root 时 `thread_hosts` 缺它作为子 Host 期间的 Thread | §3.3 扇出并集保留这两个内存来源；选 kv `threadHostsComplete`：v5 回填设上，子 Host 模式启动时删掉，Root 模式启动时不在就在 `armLog()` 之前重跑回填 | N35、N36 |
 | M1 | MINOR | 换号重建从 `1 × EPOCH` 编号又清空 `log_epochs`，下一个纪元 `n = 1` 撞上重建后的行；没有「将用尽」的处理 | §3.1 从 1 重新编号，`log_epochs` 写一行种子 `n₀ = ⌊N / EPOCH⌋`；启动时 `MAX(n) ≥ 2^21 − 16` 就重建，运行中 `n` 到 2^21 fail-stop | N24 |
@@ -841,8 +868,37 @@ v16 的 §12 前四条已经关闭：`prior` 分块（§4.5）、`pending_full`�
 
 **与评审建议不同或有补充的地方**：
 
-1. **C1：对端快照与重建者不同。** 评审只看了快照相同的情形。对端快照更小时，`(k′, k]` 是一个真实的洞，`lag()` 会报告它；它由拉补的「填不上的洞就越过」分支（`replication.ts` 约 216 行）在一个周期内关掉，这依赖 (b) 的新条件，所以 (c) 两处都要改。对端快照更大只在重建者丢了 WAL 尾时出现，这时重建后区间里的洞看不到，记入 §11，不另加机制。
+1. **C1：对端快照与重建者不同。** 评审只看了快照相同的情形。对端快照更小时，`(k′, k]` 是一个真实的洞，`lag()` 会报告它；它由拉补的「填不上的洞就越过」分支（`replication.ts` 约 216 行）在一个周期内关掉，这依赖 (b) 的新条件，所以 (c) 两处都要改。对端快照更大只在重建者丢了 WAL 尾时出现，这时重建后区间里的洞看不到，记入 §11，不另加机制。（rev.5：这段分析的前提「对端用自己的快照给远端 origin 播种」本身是 C-1 的错误。远端不再播种以后，两种情形都由拉补了结，§11 的条目删除，见 §16。）
 2. **I-A：「保留期开启时，视界规则只留给 `at < horizon`」的读法。** 本文理解为：起源时间与视界的比较只用于准入（`orphan_expired`，暂存之前），不再用于驱逐已暂存的行；已暂存的行一律按 `staged_at` 过期。如果评审的本意是「已暂存、且 `at < horizon` 的行仍按视界删」，那会重新打开 I-A 本身：引导时分页送来的旧事件刚暂存就被删。
 3. **I-B：选标志而不是每个 Host 都写。** 两个做法都正确。每个 Host 都写 `thread_hosts`，会让每个子 Host 在每个 `(Thread, 非本机 Host)` 第一次出现时多一次写，这些行在子 Host 上从不被读；标志的稳态代价是零（启动读一次 kv），只在模式切换后的那次启动重跑一次回填。按 #319「性能优先」选标志。
 4. **M4：hostId 不由守护进程传入。** 评审建议把名字和 hostId 都传给 `Store`。守护进程今天在构造 `Store` 之后才从库里读本机 hostId（`daemon.ts` 约 594 行），构造时还没有它。v5 这一步在自己的事务里用同一个查询解析，结果相同，守护进程的启动顺序不用改。
 5. **M1：余量取 16。** 评审只要求「`MAX(n) ≥ 2^21 − c` 时启动重建」，没有给 `c`。一次运行里除了第一次打开，只有纪元写满（约 50 天一次）才再开纪元，16 个余量够一次连续运行约两年。
+
+## 16. 阶段 1 rev.4 增量评审的处置（rev.5）
+
+结论：1 个 CRITICAL、5 个 MINOR，全部在阶段 1；另有一个现存代码缺陷（§1(i)）。同时并入 Round 101 的 Agent ID 绑定（`b2a259b`，下表 B 行）。
+
+| # | 级别 | 发现 | 关闭它的章节 | 不变量 / 测试 |
+| --- | --- | --- | --- | --- |
+| C-1 | CRITICAL | rev.4 的播种把本机的墓碑快照写成**远端** origin 的 `applied`。远端重建者从 1 重新编号时（阶段 1 混跑期间没有序号下限的旧版子 Host；各 Host 保留期不同、墓碑过期时间不同；WAL 尾丢失），它的真实位置被遮住：`pullThread` 从 `applied` 开始拉（`replication.ts` 174 行），比对按 `MAX(max_seq, applied)` 算已到达的位置（`daemon.ts` 约 6409–6412 行，`store/replication.ts` 29 行）。推送一丢，事件就丢了 | §3.5 播种加 `AND origin_host IN (本机名字, 本机 hostId)`，只播本机 origin：它是唯一一个与 `nextOriginSeq` 下限出自同一行墓碑快照的 origin。远端 origin 不播种，它的滞后是真实的；§4.6 的「Thread 在本机存在」让拉补了结它（`replication.ts` 204 行的页路径、216 行的洞路径）；§11 删去 `k′ > k` 的条目 | N30（加：旧版子 Host 从 1 重建，推送丢失，Root 最终持有每一行；两端墓碑先后过期各一次） |
+| M-1 | MINOR | 换号重建没有重映射 `thread_hosts.since`（它也是 rowid） | §3.1 换号重建第 4 步：`since` 全部置 0。新 `logId` 让每个接收方从 0 引导，`since = 0` 让全部相关行作为条目送出 | N24 |
+| M-2 | MINOR | 断开时无条件删 `childByHostId`，会删掉重连后新连接的项 | §3.3 只在 `childByHostId.get(id) === peer` 时删，与 `children` 相同（`daemon.ts` 约 1428 行） | N36 |
+| M-3 | MINOR | `replicationHints` 若按解析前的 hostId 字符串记，`sendReplicationHints` 用它查 `children` 查不到（`daemon.ts` 约 6088–6099 行） | §3.3 按 `peer.meta.host`（或按 `Peer`）记 | N36 |
+| M-4 | MINOR | 保留期很长时，暂存行要占上限一整个保留期 | §3.4 过期条件改为 `staged_at < now − min(7 d, retention)` | N31 |
+| M-5 | MINOR | 墓碑判定在集合命中时总要读 `deleted_threads`，而重建后几乎所有事件都写于删除之后 | §3.5 内存里存 `threadId → deleted_at`，`env.at > deleted_at` 时不读；播种不读（「第一次插入」由 `store.ts` 约 1341 行已算出的 `seq` 判断） | N26、N30 |
+| M-6 | MINOR | §4.6 引用的 `advance` 行号不对 | §4.6 改为 `store/replication.ts` 38–42 行 | — |
+| 现存缺陷 | 代码 | `pullThread` 的起点 `applied` 每次调用只读一次（`replication.ts` 156、174 行），同一 origin 缺口超过 500 时反复取同一页 | §1(i) 记为现存缺陷，由本轮另一项改动在代码里核实并修复；§9 第 0 步：阶段 1 依赖它 | 那项改动自带的测试，列入阶段 1 门禁 |
+| B | 代码改动（Round 101） | Agent ID 绑定签发它的 Host（`b2a259b`：`register()` 只凭本机存的证明恢复，否则签发新 ID 并回 `resumeRefused: "not_issued_here"`） | §12 #5 关闭，阶段 2 不需要 `agent.relocated`；§3.3 `registry` 查找在阶段 1 保留，理由改为「路由之后、指派之前」与 `thread_hosts` 缺行，加计数器 `fanout.registry_only`；§6、§14 M9 标注 | N36 |
+
+**与评审建议不同或有补充的地方**：
+
+1. **C-1：远端不播种的代价。** 被远端以序号下限重建的每个 `(Thread, 远端 origin)`，在每个持有它的 Host 上多一个拉补周期；对端还持有很多删除前旧行时，这个周期要拉不止一页。rev.4 的播种省下的正是这一个周期，代价是可能丢事件。按 #319 的优先级，这一处正确性在性能之前，而且多出的只是重建时的一次性工作，不在提交路径上。这也是 §1(i) 的修复成为阶段 1 前提的原因。
+2. **C-1：本机的两个键。** 评审写的是 `origin_host IN (self name, self hostId)`。本机 hostId 在 `Store` 构造之后才解析（§3.6，rev.4 M4），插入辅助函数用的是同一个解析结果；查不到绑定时两个参数都传名字。两个键都播：没用上的那个键的行是 `(0, snapshot)`，`max_seq ≤ applied`，不进 `lag()`，之后只可能收到被墓碑拒绝的删除前旧行。
+3. **M-1：置 0 而不是换算。** 换算要为每一行 `thread_hosts` 查新旧 rowid 的对应关系；置 0 在阶段 1 不影响任何读者（扇出不看 `since`），在阶段 2 与回填的行同样语义，而换号重建以后接收方本来就要从 0 全量引导一次。
+4. **M-4：读法。** 本文把 `min(7 d, retention)` 理解为保留期开启时也有 7 天上限，保留期短于 7 天时按保留期。保留期关闭时 `retention` 视为无穷大，结果仍是 7 天，执行者仍是单独的每日定时器（rev.4 的结构不变，只改条件）。
+5. **B：`registry` 查找为什么还留在阶段 1 的并集里。** 绑定以后，对有指派的目标，`registry` 与 `thread_hosts` 指向同一个 Host，按 `Peer` 去重后不多送。但有两种情形 `thread_hosts` 没有这一行、`registry` 有：
+   - (1) 路由之后、指派之前：`order.routed`（`daemon.ts` 约 3622 行）先于各目标的 `order.assigned`（约 4393 行）提交，而 `meta.targets` 在路由时就有了这些目标。
+   - (2) 升级前的指派写不出回填行（没有 `event_assignments` 行，或 JSON 里没有 `targetHostId`）。
+
+   去掉它，阶段 1（没有 `prior`）在 (1) 上比今天少送 `order.routed`，只能等拉补，违反 rev.4 定下的「阶段 1 扇出不少于今天」（N36）。它的代价是一次内存查找。阶段 2 仍按 §6 退出：(1) 由 `prior` 覆盖；(2) 由 N21 和迁移测试覆盖。阶段 1 的计数器 `fanout.registry_only` 用来确认只有 (1) 让它增长；如果 (2) 也让它增长，就说明回填有漏洞，要在阶段 2 之前补上。
+6. **B：升级前已被接管的旧 ID。** `b2a259b` 之前，一个 ID 可以在别的 Host 上凭证明被接管，接管它的 Host 存了证明，之后会继续恢复它。这不会重新带来 §12 #5 的问题：这个 ID 在原 Host 上的旧指派，今天已经因为 `targetHostId` 与目标当前 Host 不等而失败（约 4389、4440 行），新 Host 不需要那些 Thread 的日志。
