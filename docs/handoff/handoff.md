@@ -278,7 +278,11 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 - **门禁（main 部分）：** typecheck；全量 343 文件 / 2,031 条：1 条文档注释卫生（已修）、1 条 `collect-all` 偶发（300 ms 真实 deadline、负载 75，单独重跑与 4 路并行都通过，记入 `tests/.flaky.jsonl`）。
 - **等用户/下一轮：**
   1. **v16 第二阶段的现场观察**（已合并，观察改为上线后做；必须等人）：spec §9 第 0 步要求在运行第一阶段代码的 Root 上、连续 ≥7 天、有真实多 Host 负载（`replication.fanout.registryOnly > 0`）时 `registryAssignedNoRow = 0`。本机只有一个 Host（读到 0/0，不能证明回填没漏）。第二阶段已删掉该计数器，所以观察只能改看第二阶段的按链路健康（`/api/health` 的 `replication.links`：`stalled`、`repairing`、`orphan_unresolved`、`repair_expired` 应长期为 0/空）；发现异常按 spec §11 排查。
-  2. **一个产品行为待确认**：被本 Host 删除（有墓碑）的 Thread，若别的 Host 之后又有新活动（比墓碑新的事件），第二阶段会把整段删除前的历史修复回来（「重新加入」语义）。保留期裁剪的 Thread 这样做是对的；用户手动删除的 Thread 是否也应如此，请定。`log-orphan` 测试中有用例记录了这一行为。
+  2. **手动删除的对话不应被修复回来（agent 建议，待用户确认后下一轮实现）**：用户问「手动删除的话，是不是不应该修复之前的会话内容？」。建议：**区分删除原因**，墓碑记 `reason`（`retention` | `manual`，schema v7 一级迁移，`deleted_threads` 加一列）。
+     - 保留期裁剪（`retention`）：保持现状，别的 Host 有新活动时经 `log/prior` 修复回完整历史（裁剪只是本机省空间，不是不要这段对话）。
+     - 手动删除（`manual`）：① 不发 `log/prior`、`prior` 不绕过墓碑；② 属于删除前就存在的 Order 的行一律 `tombstoned` 拒收并计数；③ 删除之后新建的 Order（`order.created` 晚于删除）照常建 Thread，只带删除后的内容，新工作不丢、不用人干预；④ 手动墓碑不随暂存期过期（每个手动删除一行，量小），否则过期后迟到的旧行又会把对话带回来。
+     - 理由：手动删除表达的是「这段内容我不要了」（隐私、整洁），修复回来等于违背用户操作；裁剪表达的是「本机不必存」，修复是对的。用默认行为区分两种意图，不加开关。手动删除只允许在创建它的 Host（或 Root、已搁置的副本）上做（`deleteThread`），所以「删除后又有新活动」主要是迟到的旧回复/汇报，按②拒收正是用户想要的；若别的 Host 继续发起新 Order，按③只显示新内容。
+     - 现状（未改）：两种删除行为相同，都会修复回完整历史；`log-orphan` 测试中有用例记录这一行为，实现时改为按 `reason` 分两个用例。
   3. **第二阶段的常量**：`N_POS`、每 16 页落盘、`PRIOR_HOOK_BUDGET` 是初值，`perf-p99` 实测 5 ms 一页真实扫描行数后再定。
   4. 下一步（第二阶段之后）：L10b（`final-accepted` 只带引用）与 relay 只带本目标指派；然后按功能切片拆 `daemon.ts`（本轮的等待表就是一个可抽出的投递模块）；写入 COMMIT 成本先做「每单事件数 × 每事件写入」审计再定。
   5. 建议（来自 prompt 库分析，见 Orca 归档文件）：给 cafe 加 `CLAUDE.md` 承载长期规则；本 handoff 已 4000+ 行，建议按 Orca Rule 13 压缩（§5 只留最近 2–3 轮）。
