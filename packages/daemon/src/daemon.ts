@@ -15,6 +15,7 @@ import { applyThreadState, isContentActivity, newThreadMeta, turnResponders } fr
 import {
   finalizeReplay,
   initialOrderState,
+  routeDeadlines,
   reduceOrder,
   type OrderContext,
   type OrderEffect,
@@ -3582,8 +3583,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (replacing.state.status !== "open" || (this.metaOf(threadId))?.orderId !== replacing.order.orderId) {
         throw new RpcError("stale_order", "the previous Order changed while routing the replacement");
       }
-      const defaultMs = order.kind === "notice" || acceptedReplacement.mode !== "unicast" ? this.timing.broadcastDeadlineMs : this.timing.unicastDeadlineMs;
-      replacementDeadlineAt = order.createdAt + (order.deadlineMs ?? defaultMs);
+      replacementDeadlineAt = this.routeDeadlines(order, acceptedReplacement).deadlineAt;
       if (!acceptedReplacement.targets.length || Date.now() >= replacementDeadlineAt) {
         throw new RpcError("replacement_unroutable", acceptedReplacement.reason || "no eligible target for the replacement");
       }
@@ -3846,7 +3846,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     };
     if (!this.isRoot && !this.rootOnline) this.markBackfill(threadId);
     // v14 L9: the answer's route is its requester; the creation carries it and the assignment.
-    const carried = this.carryRoute(order, decision, { deadlineAt: order.createdAt + this.timing.unicastDeadlineMs });
+    const carried = this.carryRoute(order, decision, { deadlineAt: this.routeDeadlines(order, decision).deadlineAt });
     const created = this.localEnvelope(order, { type: "order.created", order, ...carried.fields }, actor);
     try {
       this.recordEvent(created, {});
@@ -3891,7 +3891,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     const tracking: Tracking = {
       order: answer, creation: creation as OrderAssignmentDelivery["creation"], assignments,
-      state: initialOrderState(answer, { decision, targets: [requester.id], deadlineAt: Date.now() + this.timing.unicastDeadlineMs }),
+      state: initialOrderState(answer, { decision, targets: [requester.id], deadlineAt: this.routeDeadlines(answer, decision).deadlineAt }),
       timers: new Map(),
     };
     this.tracking.set(answer.orderId, tracking);
@@ -4336,11 +4336,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /** #181: the default unicast window is idle-based; an explicit deadlineMs is absolute; the hard cap bounds both. */
-  private routeDeadlines(order: Order, decision: RoutingDecision): { deadlineAt: number; hardDeadlineAt: number } {
-    const defaultMs = order.kind === "notice" || decision.mode !== "unicast" ? this.timing.broadcastDeadlineMs : this.timing.unicastDeadlineMs;
-    const idleMs = decision.mode === "unicast" ? (this.timing.deadlineIdleMs ?? defaultMs) : defaultMs;
-    const hardDeadlineAt = order.createdAt + (this.timing.deadlineHardMs ?? Number.POSITIVE_INFINITY);
-    return { deadlineAt: Math.min(order.createdAt + (order.deadlineMs ?? idleMs), hardDeadlineAt), hardDeadlineAt };
+  private routeDeadlines(order: Order, decision: RoutingDecision): { deadlineAt: number; hardDeadlineAt?: number } {
+    return routeDeadlines(order, decision, this.orders.context().timing);
   }
 
   /**

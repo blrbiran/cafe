@@ -124,6 +124,16 @@ function withDeadline(state: OrderState, timing: OrderTiming): OrderState {
   return deadlineAt === next.deadlineAt ? next : { ...next, deadlineAt };
 }
 
+/**
+ * Round 102 (#319): the deadlines an Order starts with once routed — the one rule the creation event,
+ * a replacement, a clarification answer and the live tracking all use (it was hand-copied four times
+ * in the daemon and had drifted: a notice got the hard cap there but not in replay).
+ */
+export function routeDeadlines(order: Order, decision: RoutingDecision, timing: OrderTiming): { deadlineAt: number; hardDeadlineAt?: number } {
+  const state = withDeadline(initialOrderState(order, { decision }), timing);
+  return { deadlineAt: state.deadlineAt!, ...(state.hardDeadlineAt !== undefined ? { hardDeadlineAt: state.hardDeadlineAt } : {}) };
+}
+
 /** `settledStatus` + close, as one transition. */
 function settle(state: OrderState, effects: OrderEffect[]): OrderState {
   if (state.status !== "open") return state;
