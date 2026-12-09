@@ -7,7 +7,7 @@ import { expect, it, vi } from "vitest";
 import { FAST, barista, customer, identity, startDaemon, waitFor } from "./helpers.ts";
 import { startEnrolledChild } from "./tls-helpers.ts";
 
-it.each(["plaintext", "tls"] as const)("observes the legacy one-way close gap on all Host routes (%s)", async (mode) => {
+it.each(["plaintext", "tls"] as const)("a refused close: the log retries it on Host links (protocol 5); a direct link keeps the gap (%s)", async (mode) => {
   const homes = Array.from({ length: 3 }, () => mkdtempSync(join(tmpdir(), "cafe-host-notify-gap-")));
   const cleanup: Array<() => void | Promise<void>> = [];
   const timing = { ...FAST, heartbeatIntervalMs: 15_000 };
@@ -35,7 +35,9 @@ it.each(["plaintext", "tls"] as const)("observes the legacy one-way close gap on
     await waitFor(() => owner.daemon.rootOnline && receiver.daemon.rootOnline && !!owner.daemon.registry.get(worker.rec.agentId), 8000);
     await waitFor(() => !!owner.daemon.store.getKv<Record<string, string>>("peerUrls")?.["gap-receiver"], 8000);
 
-    const assertGap = async (sender: typeof owner, target: typeof owner, direction: string) => {
+    // #319 v16 (protocol 5): a Host link's log retries the refused close from its position, so the gap
+    // heals on the child↔Root routes; a direct link is still live-only and keeps it.
+    const assertGap = async (sender: typeof owner, target: typeof owner, direction: string, healed: boolean) => {
       let blocked: ThreadEnvelope | undefined;
       let receivingHost: string | undefined;
       let expected: string | undefined;
@@ -73,7 +75,8 @@ it.each(["plaintext", "tls"] as const)("observes the legacy one-way close gap on
         await waitFor(() => readExact(target, control.threadId, control.orderId).some((e) => e.event.type === "order.closed"), 8000);
         const affectedEvents = readExact(target, affected.threadId, affected.orderId);
         expect(affectedEvents.some((e) => e.event.type === "order.created")).toBe(true);
-        expect(affectedEvents.some((e) => e.eventId === blocked?.eventId)).toBe(false);
+        if (healed) await waitFor(() => readExact(target, affected.threadId, affected.orderId).some((e) => e.eventId === blocked?.eventId), 8000);
+        else expect(affectedEvents.some((e) => e.eventId === blocked?.eventId)).toBe(false);
       } finally {
         release();
         parked = undefined;
@@ -81,11 +84,11 @@ it.each(["plaintext", "tls"] as const)("observes the legacy one-way close gap on
       }
     };
 
-    await assertGap(owner, root, "child to Root");
-    await assertGap(root, receiver, "Root to child");
+    await assertGap(owner, root, "child to Root", true);
+    await assertGap(root, receiver, "Root to child", true);
     await root.stop();
     await waitFor(() => !owner.daemon.rootOnline && !receiver.daemon.rootOnline, 8000);
-    await assertGap(owner, receiver, "offline direct link");
+    await assertGap(owner, receiver, "offline direct link", false);
   } finally {
     while (cleanup.length) await cleanup.pop()!();
     for (const home of homes) rmSync(home, { recursive: true, force: true });
