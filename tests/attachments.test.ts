@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup, tempDir } from "./helpers.ts";
+import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup, tempDir } from "./helpers.ts";
 import { rootChild } from "./harness/pair.ts";
 import { runCafe } from "./cli-runner.ts";
 
@@ -197,6 +197,41 @@ describe("attachments", () => {
     const got = await fetch(`http://${child.addr}/api/artifacts/${up.attachment.id}`);
     expect(got.status).toBe(200);
     expect(await got.text()).toBe("remote bytes");
+  });
+
+  it("the owner's ack lease waits for the target Host to pull the attachment (#319)", async () => {
+    // The Root arms its ack lease when it relays the Order; pc1 must first download the blob from
+    // the Root and only then hands the Order to its Barista. A pull slower than the bare ack lease
+    // used to fail the Order with "no ack" while the Barista had not even received it yet.
+    const { root, child, close } = await rootChild({ childHost: "pc1" });
+    cleanup.push(close);
+    await waitFor(() => child.daemon.rootOnline);
+    await waitFor(() => root.daemon.daemons().some((x) => x.host === "pc1" && x.online));
+
+    const artifacts = child.daemon.artifacts;
+    const pullAll = artifacts.pullAll.bind(artifacts);
+    artifacts.pullAll = async (order) => {
+      await new Promise((r) => setTimeout(r, FAST.ackTimeoutMs * 3));
+      await pullAll(order);
+    };
+
+    let received: { path?: string; name?: string } | undefined;
+    await barista(child.addr, identity("helper", { description: "reads files" }), async (h) => {
+      await h.ack();
+      received = h.attachments?.[0];
+      await h.reply("got it");
+    });
+    await waitFor(() => root.daemon.registry.all().some((a) => a.name === "helper" && a.status !== "offline"));
+
+    const up = await upload(root.addr, "slow.pcap", "slow bytes");
+    const c = await customer(root.addr);
+    const res = await c.ask({ body: "inspect the capture", attachments: [up.attachment] });
+    const events = await untilClosed(c, res.threadId, res.orderId);
+
+    expect(events.find((e) => e.event.type === "order.failed")).toBeUndefined();
+    expect(events.at(-1)!.event).toMatchObject({ type: "order.closed", status: "done" });
+    expect(received?.name).toBe("slow.pcap");
+    expect(readFileSync(received!.path!, "utf8")).toBe("slow bytes");
   });
 
   it("a follow-up's attachments are added to the Thread's list (the card counts them all)", async () => {

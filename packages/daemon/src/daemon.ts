@@ -22,7 +22,7 @@ import {
 } from "./domain/order-core.ts";
 import { clipThreadSummary, currentFinalReport } from "./domain/thread-view.ts";
 import { publishedJson } from "./wire.ts";
-import { Artifacts, attachmentMetadata } from "./artifacts.ts";
+import { Artifacts, attachmentMetadata, attachmentPullAllowanceMs } from "./artifacts.ts";
 import { Mirrors } from "./mirrors.ts";
 import { machineChecks, type Check, type DoctorSnapshot, type TlsSnapshot } from "./health.ts";
 import { OrderShell, type ShellTracking } from "./orders/shell.ts";
@@ -727,6 +727,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         close: (t, status) => this.closeOrder(t, status),
         resumeReplacementDispatch: (t, agentId) => this.resumeReplacementDispatch(t, agentId),
         needsDispatch: (t, agentId) => t.assignments.has(agentId) && !this.wasDelivered(t.order, agentId, this.registry.get(agentId)?.host ?? this.host),
+        // #319: a target on another Host downloads the Order's foreign attachments before its
+        // Barista is told; the lease must not run out during that download. A local target needs
+        // none: `deliverLocal` clears the lease while it pulls and re-arms it once delivered.
+        ackAllowanceMs: (t, agentId) => {
+          const host = this.registry.get(agentId)?.host ?? this.host;
+          return host === this.host ? 0 : attachmentPullAllowanceMs(t.order, host);
+        },
         active: (t) => { this.activeTracking = t; },
       });
       // Round 89 (#319 v6 P2.2): the pull loop. Positions live in the store; this class only orders
