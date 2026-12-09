@@ -59,6 +59,8 @@ export interface MirrorSource {
   seqOf(threadId: string, eventId: string): number | undefined;
   /** `MAX(rowid)` of `events`. */
   end(): number;
+  /** Rows committed after `rowid` (health only; rowids jump between log epochs, #319 v16 §3.1). */
+  rowsPast(rowid: number): number;
 }
 
 interface Handle { fd: number; threadId: string; /** The last seq the file holds. */ seq: number }
@@ -76,8 +78,6 @@ export class JournalMirror {
   private readonly retry = new Map<string, { attempts: number; at: number }>();
   /** Files whose Thread was deleted; removed at the start of the next run. */
   private readonly removals = new Map<string, string>();
-  /** The lowest clamp seen while a run was under way (review I1): the run may not move past it. */
-  private floor = Number.POSITIVE_INFINITY;
   private timer: NodeJS.Timeout | undefined;
   private running: Promise<void> | undefined;
   private waitingForCommit = false;
@@ -93,9 +93,9 @@ export class JournalMirror {
     this.onCursor = opts.onCursor ?? (() => {});
   }
 
-  /** Rowids committed past the cursor (approximate rows: deleted rowids count too). */
+  /** Rows committed past the cursor (approximate: deleted and rolled-back rowids of the epoch count too). */
   get lag(): number {
-    return Math.max(0, this.source.end() - this.cursor);
+    return this.source.rowsPast(this.cursor);
   }
 
   get retrying(): number {
@@ -126,15 +126,6 @@ export class JournalMirror {
   remove(threadId: string, file: string): void {
     this.removals.set(file, threadId);
     this.kick(0);
-  }
-
-  /** The authority dropped rows past the cursor's reach (SQLite reuses `max(rowid) + 1`). */
-  clampCursor(end: number): void {
-    this.floor = Math.min(this.floor, end);
-    if (this.cursor > end) {
-      this.cursor = end;
-      this.onCursor(end);
-    }
   }
 
   /** Resolve once every committed row (and every pending removal) has reached its file. */
@@ -196,7 +187,6 @@ export class JournalMirror {
   }
 
   private async runOnce(retryNow: boolean): Promise<void> {
-    this.floor = Number.POSITIVE_INFINITY;
     try {
       for (const [file, threadId] of [...this.removals]) {
         this.removals.delete(file);
@@ -219,8 +209,8 @@ export class JournalMirror {
         list.sort((a, b) => a.seq - b.seq);
         await this.writeRows(threadId, list);
       }
-      // A delete during the awaits above may have freed rowids below this batch's end (review I1).
-      this.cursor = Math.min(rows[rows.length - 1]!.r, this.floor);
+      // #319 v16 §3.1: rowids are never reused, so a delete during the awaits frees nothing below the batch.
+      this.cursor = rows[rows.length - 1]!.r;
       this.onCursor(this.cursor);
     } catch (error) {
       // Busy: nothing past the last completed step was claimed; the COMMIT (or the next open) resumes.

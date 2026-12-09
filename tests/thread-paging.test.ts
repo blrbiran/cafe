@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import type { ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
 import { barista, customer, identity, startDaemon, untilClosed, useCleanup } from "./helpers.ts";
+import { openStore } from "./harness/store.ts";
 
 const cleanup = useCleanup();
 
@@ -131,6 +132,7 @@ describe("default thread reads stay bounded (#31)", () => {
     cleanup.push(d.stop);
     const now = Date.now();
     const file = d.daemon.store.threadFile("big", now);
+    d.daemon.store.ensureLogOpen();
     for (let i = 0; i < 800; i++) {
       d.daemon.store.appendEvent(file, {
         eventId: String(i).padStart(26, "0"),
@@ -172,7 +174,7 @@ describe("child Thread paging (#134)", () => {
   it("pages same-millisecond children without skipping any", async () => {
     const home = mkdtempSync(join(tmpdir(), "cafe-child-page-"));
     try {
-      const store = new Store(home);
+      const store = openStore(home);
       for (let i = 0; i < 10; i++) seedChild(store, "parent", `child-${i}`, 1000);
       const seen: string[] = [];
       let cursor: string | undefined;

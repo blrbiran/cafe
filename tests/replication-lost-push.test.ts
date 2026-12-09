@@ -6,8 +6,8 @@ import { describe, expect, it } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { FAST, barista, customer, identity, startDaemon, tempDir, untilClosed, useCleanup, waitFor } from "./helpers.ts";
 import { enrollTestChild } from "./tls-helpers.ts";
-import { Store } from "../packages/daemon/src/store.ts";
 import { Replication } from "../packages/daemon/src/replication.ts";
+import { openStore } from "./harness/store.ts";
 
 /**
  * Round 97 (#319 v13 D1–D3): a push lost on a link that stays up. The receiver cannot see a missing
@@ -134,10 +134,10 @@ describe("a pull applies only the serving Host's own origin when asked to (#319 
   it("drops an event of another origin carried in a page", async () => {
     const home = tempDir(cleanup, "cafe-d3-");
     writeFileSync(join(home, "config.yml"), stringify({ host: "r" }));
-    const store = new Store(home);
+    const store = openStore(home);
     cleanup.push(() => store.close());
     const applied: string[] = [];
-    const replication = new Replication({ store, fetch: async () => ({ events: [], done: true }), apply: (env) => { applied.push(env.eventId); }, log: () => {} });
+    const replication = new Replication({ store, fetch: async () => ({ events: [], done: true }), apply: (env) => { applied.push(env.eventId); return { kind: "stored" }; }, log: () => {} });
     const env = (eventId: string, originHost: string, originSeq: number): ThreadEnvelope => ({
       eventId, threadId: "t", orderId: "o", host: originHost, at: originSeq, originHost, originSeq,
       event: { type: "order.replied", agentId: "w", text: eventId, final: false },
@@ -159,7 +159,7 @@ describe("a pull applies only the serving Host's own origin when asked to (#319 
 describe("origin applied positions on an old home (#319 v13 D1 migration)", () => {
   it("adds the column, replaces the trigger and seeds the gap-free positions when the daemon starts", async () => {
     const home = tempDir(cleanup, "cafe-applied-migration-");
-    const store = new Store(home);
+    const store = openStore(home);
     const file = store.threadFile("t", 1);
     const ev = (eventId: string, originHost: string, originSeq: number, event: ThreadEnvelope["event"]): ThreadEnvelope =>
       ({ eventId, threadId: "t", orderId: "o", host: originHost, at: originSeq, originHost, originSeq, event } as ThreadEnvelope);
@@ -189,6 +189,7 @@ describe("origin applied positions on an old home (#319 v13 D1 migration)", () =
     expect(d.daemon.store.replication.appliedOf("t")).toEqual(new Map([["dense", 2], ["holey", 0]]));
     expect(d.daemon.store.replication.lag()).toEqual([{ threadId: "t", originHost: "holey", behind: 3 }]);
     // The new trigger: a pushed next position advances `applied`.
+    d.daemon.store.ensureLogOpen();
     d.daemon.store.appendEvent(file, ev("r3", "dense", 3, { type: "order.replied", agentId: "w", text: "d", final: false }));
     expect(d.daemon.store.replication.appliedOf("t").get("dense")).toBe(3);
   });
@@ -201,7 +202,7 @@ describe("origin applied positions on an old home (#319 v13 D1 migration)", () =
 describe("a hole-filling pull skips rows already held", () => {
   it("fills the hole and reaches the peer's maximum even when a held row is encoded differently", async () => {
     const home = tempDir(cleanup, "cafe-held-rows-");
-    const store = new Store(home);
+    const store = openStore(home);
     cleanup.push(() => store.close());
     const file = store.threadFile("t", 1);
     const ev = (eventId: string, originSeq: number, text: string): ThreadEnvelope => ({
@@ -210,7 +211,13 @@ describe("a hole-filling pull skips rows already held", () => {
     } as ThreadEnvelope);
     store.appendEvent(file, ev("e1", 1, "one"));
     store.appendEvent(file, ev("e3", 3, "three, as stored here"));
-    const replication = new Replication({ store, fetch: async () => ({ events: [], done: true }), apply: (env) => { store.appendEvent(file, env); }, log: () => {} });
+    // #319 v16 §3.4 (N22): the daemon's apply consumes a held event by one key read before anything
+    // else; this harness's apply does the same.
+    const replication = new Replication({ store, fetch: async () => ({ events: [], done: true }), apply: (env) => {
+      if (store.replication.holds(env.eventId)) return { kind: "consumed" };
+      store.appendEvent(file, env);
+      return { kind: "stored" };
+    }, log: () => {} });
     const page = [ev("e2", 2, "two"), ev("e3", 3, "three, as the peer stores it"), ev("e4", 4, "four")];
     const result = await replication.pullThreads(
       [{ threadId: "t", origins: [{ originHost: "p", maxSeq: 4 }] }],

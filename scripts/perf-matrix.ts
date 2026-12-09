@@ -20,7 +20,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ThreadEnvelope } from "@cafe/protocol";
-import { Store } from "../packages/daemon/src/store.ts";
+import { openStore } from "../tests/harness/store.ts";
 
 const quick = process.argv.includes("--quick");
 const SIZES = quick ? [1_000, 10_000] : [1_000, 10_000, 100_000];
@@ -61,7 +61,7 @@ async function measure(label: string, fn: () => void, samples = SAMPLES): Promis
 const home = mkdtempSync(join(tmpdir(), "cafe-perf-matrix-"));
 const rows: Row[] = [];
 try {
-  const store = new Store(home);
+  const store = openStore(home);
   const now = Date.now();
   const threadId = "t-matrix";
   const file = store.threadFile(threadId, now);
@@ -80,7 +80,7 @@ try {
     // Cold read: a fresh Store handle over the same home pays the import signature check once.
     const cold: number[] = [];
     for (let i = 0; i < Math.min(SAMPLES, 5); i++) {
-      const other = new Store(home);
+      const other = openStore(home);
       try {
         const started = performance.now();
         other.readEventsPage(other.threadFile(threadId, now), 50);
@@ -93,7 +93,7 @@ try {
   }
 
   // List cost at many Threads — the other axis of the matrix.
-  const many = new Store(join(home, "list"));
+  const many = openStore(join(home, "list"));
   const base = now - 1_000_000;
   for (let i = 0; i < (quick ? 2_000 : 20_000); i++) {
     many.putThread({

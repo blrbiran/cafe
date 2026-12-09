@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { Store } from "../packages/daemon/src/store.ts";
+import { openStore } from "./harness/store.ts";
 
 // Round 96 (#319 v12 §3): the daemon's own state lives in cafe.db, one table per kind, and every
 // write to it is committed before the caller goes on to spawn or kill a process (`durably`).
@@ -10,7 +10,7 @@ const homes: string[] = [];
 const open = () => {
   const home = mkdtempSync(join(tmpdir(), "cafe-state-"));
   homes.push(home);
-  return new Store(home);
+  return openStore(home);
 };
 afterEach(() => { for (const h of homes.splice(0)) rmSync(h, { recursive: true, force: true }); });
 
@@ -37,7 +37,7 @@ describe("daemon state tables", () => {
     expect(store.inGroup).toBe(false);
     expect(store.inTransaction).toBe(false);
     store.close();
-    const reopened = new Store(homes[0]!);
+    const reopened = openStore(homes[0]!);
     expect(reopened.getKv("a")).toBe(1);
     expect(reopened.state.get("team_rosters", "k")).toEqual({ v: 1 });
     reopened.close();
@@ -60,7 +60,7 @@ describe("daemon state tables", () => {
 
   it("serves a cached read only while nothing wrote state here or on another connection (review C1)", () => {
     const store = open();
-    const other = new Store(homes[0]!);
+    const other = openStore(homes[0]!);
     let reads = 0;
     const read = () => store.state.cached("team_rosters", () => { reads++; return store.state.map("team_rosters"); });
     expect(read()).toEqual({});

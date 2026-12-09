@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
+import { openStore } from "./harness/store.ts";
 
 // Round 85: `events` is the only authority and JSONL is its export. These pin the commit path:
 // idempotence, conflict, seq monotonicity, export, and thread deletion. Round 95: the export is a
@@ -32,7 +33,7 @@ describe("Store events authority (Round 84 T1)", () => {
 
   function home(name: string): { dir: string; store: Store; file: string } {
     const dir = mkdtempSync(join(tmpdir(), `cafe-events-${name}-`));
-    const store = new Store(join(dir, "home"));
+    const store = openStore(join(dir, "home"));
     cleanups.push(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
     return { dir, store, file: store.threadFile(threadId, at) };
   }

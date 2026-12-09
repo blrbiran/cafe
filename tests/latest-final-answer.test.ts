@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
+import { openStore } from "./harness/store.ts";
 
 /**
  * Round 91 (#319 v8 A6, review): the reader's "latest final answer" is the later-timed one.
@@ -23,7 +24,7 @@ const at = 1_700_000_000_000;
 
 function fresh(): Store {
   const home = mkdtempSync(join(tmpdir(), "cafe-finaltime-"));
-  const store = new Store(home);
+  const store = openStore(home);
   cleanups.push(() => { store.close(); rmSync(home, { recursive: true, force: true }); });
   return store;
 }

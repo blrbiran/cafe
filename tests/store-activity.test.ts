@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { Store } from "@cafe/daemon";
 import type { ThreadMeta } from "@cafe/protocol";
 import { useCleanup, tempDir } from "./helpers.ts";
+import { openStore } from "./harness/store.ts";
 
 // v4-12: channel history and digests page by activity. Before this a reply on an old Thread that
 // fell outside the newest-N-by-creation window was invisible to observers and channel catch-up.
@@ -13,7 +13,7 @@ const meta = (id: string, createdAt: number, lastActivityAt: number) =>
 describe("activity-ordered channel threads", () => {
   it("puts a recently active old Thread first and honours the after cursor", () => {
     const home = tempDir(cleanup, "cafe-store-activity-");
-    const store = new Store(home);
+    const store = openStore(home);
     cleanup.push(() => store.close());
 
     const now = Date.now();
@@ -33,7 +33,7 @@ describe("activity-ordered channel threads", () => {
 
   it("pages backwards by activity with the before cursor", () => {
     const home = tempDir(cleanup, "cafe-store-activity-");
-    const store = new Store(home);
+    const store = openStore(home);
     cleanup.push(() => store.close());
     const now = Date.now();
     for (let i = 0; i < 5; i++) store.putThread(meta(`t${i}`, now, now - i * 10));

@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
 import { FIXTURE_AT, envelope, threadMeta, type EventInput } from "./fixtures/envelopes.ts";
+import { openStore } from "./harness/store.ts";
 
 // Round 84 T3 (S6): startup must not rescan history. A thread whose events were all non-searchable
 // (heartbeat/ack-only) used to be re-selected forever because the old query also asked whether any
@@ -17,7 +18,7 @@ afterEach(() => { while (cleanups.length) cleanups.pop()!(); });
 
 function home() {
   const dir = mkdtempSync(join(tmpdir(), "cafe-startup-"));
-  const store = new Store(join(dir, "home"));
+  const store = openStore(join(dir, "home"));
   cleanups.push(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
   return store;
 }

@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
-import { Store } from "../packages/daemon/src/store.ts";
 import { Replication, type PageFetcher } from "../packages/daemon/src/replication.ts";
 import { tempDir } from "./helpers.ts";
+import { openStore } from "./harness/store.ts";
 
 /**
  * #319: a pull that is behind one origin by more than a page (500 events) must page forward.
@@ -35,8 +35,8 @@ const replied = (i: number): ThreadEnvelope => ({
 
 describe("replication paging (#319)", () => {
   it("pulls a gap of more than one page from one origin in a bounded number of requests", async () => {
-    const sender = new Store(tempDir(cleanups, "cafe-sender-"));
-    const receiver = new Store(tempDir(cleanups, "cafe-receiver-"));
+    const sender = openStore(tempDir(cleanups, "cafe-sender-"));
+    const receiver = openStore(tempDir(cleanups, "cafe-receiver-"));
     cleanups.push(() => sender.close(), () => receiver.close());
 
     const TOTAL = 1200;
@@ -64,7 +64,7 @@ describe("replication paging (#319)", () => {
     const replication = new Replication({
       store: receiver,
       fetch,
-      apply: (env) => receiver.appendEvent(receiverFile, env),
+      apply: (env) => { receiver.appendEvent(receiverFile, env); return { kind: "stored" }; },
       log: (m) => logs.push(m),
     });
 

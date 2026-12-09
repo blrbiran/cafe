@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, statSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -21,16 +22,35 @@ import { reportPreview } from "./domain/thread-view.ts";
 import { rememberEncoding } from "./wire.ts";
 import { readJournalFile, type JournalPage } from "./journal-import.ts";
 import { JournalMirror, type MirrorRow } from "./journal-mirror.ts";
+import { InvariantError, PendingFull, StorageConflict } from "./store/errors.ts";
+import { ThreadHosts, type RelevanceEntry } from "./store/thread-hosts.ts";
+import { SqlOrderFacts, type OrderFacts } from "./order-facts.ts";
+import { EVENT_COLUMN_NAMES, eventColumns, eventColumnValues } from "./event-columns.ts";
 
 /** How much of one journal an ordinary read imports in a single pass. */
 const IMPORT_PAGE_BYTES = 2 * 1024 * 1024;
 /** The schema ladder's top step (`PRAGMA user_version`); see `initialize`. */
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
+/**
+ * #319 v16 §3.6: the last step every process that opens the database runs. Steps above it run only in
+ * a Store opened with `migrate: true` — the daemon, under its writer lease.
+ */
+const SHARED_SCHEMA_VERSION = 4;
+/** #319 v16 §3.1: rowids per log epoch (an epoch's rows are `[n·EPOCH, (n+1)·EPOCH)`). */
+const EPOCH = 2 ** 32;
+/** Epoch numbers stay below this, so every rowid is an exact JS number (`n·EPOCH < 2^53`). */
+const EPOCH_LIMIT = 2 ** 21;
+/** An epoch this close to full opens the next one before the next unit (more than any unit inserts). */
+const EPOCH_MARGIN = 2 ** 20;
+/** At start, a home this close to the last epoch number renumbers its log first (§3.1). */
+const EPOCH_START_RESERVE = 16;
+/** The partial unique index on an origin's positions (`events_thread_origin_seq`) refused a row. */
+const ORIGIN_SEQ_CONFLICT = /UNIQUE constraint failed: events\.thread_id, events\.origin_host, events\.origin_seq/;
+/** The one statement that inserts an event row (§3.1: every insert goes through `insertEventRow`). */
+const INSERT_EVENT_SQL = `INSERT INTO events(rowid, event_id, thread_id, order_id, seq, at, host, event_host_id, json, origin_host, origin_seq, ${EVENT_COLUMN_NAMES.join(", ")}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${EVENT_COLUMN_NAMES.map(() => "?").join(", ")})`;
 /** Round 93: how long new events wait before the search index catches up (one FTS transaction per burst). */
 const SEARCH_CATCH_UP_MS = 100;
 const SEARCH_PAGE = 500;
-import { SqlOrderFacts, type OrderFacts } from "./order-facts.ts";
-import { EVENT_COLUMN_NAMES, eventColumns, eventColumnValues } from "./event-columns.ts";
 
 /** The assignments an envelope claims, by the append conflict check's own rule. */
 function assignmentsOf(env: ThreadEnvelope): Array<OrderAssignment | OrderAssignmentReference> {
@@ -41,6 +61,28 @@ function assignmentsOf(env: ThreadEnvelope): Array<OrderAssignment | OrderAssign
 }
 
 export type { RecipientAssignmentReceipt, RecipientAssignmentRecord };
+export { InvariantError, PendingFull, StorageConflict };
+
+/** #319 v16 §3.2: one event row a transaction inserted (origin from the columns, not the JSON). */
+export interface JournalRow {
+  rowid: number;
+  threadId: string;
+  originHost: string;
+  originSeq: number | null;
+  json: string;
+}
+
+export interface StoreOptions {
+  /**
+   * #319 v16 §3.6: run the schema steps above 4. Only the daemon passes it, after it holds the writer
+   * lease; the CLI, a Connector and the Supervisor open the database as it is (steps 1–4 on a new one).
+   */
+  migrate?: boolean;
+  /** This Host's name (the daemon's), so the steps that must skip this Host can (§3.3). */
+  host?: string;
+  /** Tests only: smaller epochs, a lower epoch-number limit and margin, to reach their edges (§3.1). */
+  epoch?: { size?: number; limit?: number; margin?: number };
+}
 export type { MissingEventAuthority };
 
 
@@ -123,6 +165,11 @@ export class Store {
   readonly threads: ThreadRows;
   /** Round 92 (#319 v9 C): where each Thread's events stand per origin Host (cursors, origins, lag). */
   readonly replication: ReplicationPositions;
+  /**
+   * #319 v16 §3.3: which Hosts take part in each Thread (`thread_hosts`, written by a Root), with its
+   * cache. Its entries ride this Store's journal, so a rollback never leaves them cached.
+   */
+  readonly threadHosts: ThreadHosts;
   /** Round 92 (#319 v9 C): which principal a caller credential (human / connector / operator) maps to. */
   readonly principals: CallerPrincipals;
   /** Round 92 (#319 v9 C): the owner's private delivery records (assignments, variants). */
@@ -146,6 +193,20 @@ export class Store {
   private savepoints = 0;
   /** After-commit actions queued by the open transaction, in order (§3.2). */
   private readonly committed: Array<() => void> = [];
+  /**
+   * #319 v16 §3.2: the open outermost transaction's row journal — the event rows it inserted, in
+   * order — and its relevance-cache entries (`store/thread-hosts.ts`). Both are cut back with
+   * `committed` (one helper, `dropQueued`) and handed to the commit hook once the COMMIT succeeds.
+   */
+  private journal: JournalRow[] = [];
+  private relevance: RelevanceEntry[] = [];
+  /**
+   * #319 v16 §3.2: called after a successful COMMIT with exactly that transaction's event rows,
+   * after the relevance cache has taken its entries and before the gate opens and after-commit
+   * actions run. Stage 1 frames nothing from it (protocol 4); stage 2's link layer will.
+   */
+  onCommitted?: (journal: readonly JournalRow[]) => void;
+  private commitHookFailures = 0;
   private afterCommitFailures = 0;
   private grouped = false;
   private draining = false;
@@ -170,8 +231,33 @@ export class Store {
   /** Rows the schema-4 step of this open repaired (zero when the home was already at 4); /api/health shows them. */
   readonly upgradeRepairs = { finalReplyAt: 0, finalReport: 0, failed: 0 };
 
-  constructor(home: string) {
+  /** Whether this Store runs the leased schema steps (and may arm the log). */
+  private readonly migrate: boolean;
+  /** This Host's name, from the daemon: `thread_hosts` never names it (§3.3). */
+  private readonly selfHost: string | undefined;
+  private readonly epochSize: number;
+  private readonly epochLimit: number;
+  private readonly epochMargin: number;
+  /** #319 v16 §3.1: `armLog()` ran (the daemon's Store, under the writer lease). */
+  private logArmed = false;
+  /** An epoch is open for this run: `nextRowid` is the next rowid an inserted event gets. */
+  private logOpen = false;
+  private epochBase = 0;
+  private nextRowid = 0;
+  /**
+   * #319 v16 §3.5 (rev.5 M-5): the tombstones, `threadId → deleted_at`. A miss (almost every event)
+   * costs no statement; so does an event written after the deletion.
+   */
+  private readonly tombstones = new Map<string, number>();
+  /** The daemon's fail-stop for an invariant the Store cannot continue past (rowid reuse, epochs used up). */
+  onFatal?: (error: Error) => void;
+
+  constructor(home: string, opts: StoreOptions = {}) {
     this.home = home;
+    this.migrate = opts.migrate === true;
+    this.epochSize = opts.epoch?.size ?? EPOCH;
+    this.epochLimit = opts.epoch?.limit ?? EPOCH_LIMIT;
+    this.epochMargin = opts.epoch?.margin ?? EPOCH_MARGIN;
     mkdirSync(join(home, "sessions"), { recursive: true });
     this.db = cacheStatements(new DatabaseSync(join(home, "cafe.db")));
     this.hosts = new HostDirectory(this.db);
@@ -179,6 +265,13 @@ export class Store {
     this.agents = new AgentRecords(this.db);
     this.threads = new ThreadRows(this.db);
     this.replication = new ReplicationPositions(this.db);
+    this.threadHosts = new ThreadHosts(this.db, {
+      inTransaction: () => this.db.isTransaction,
+      push: (entry) => { this.relevance.push(entry); },
+      entries: () => this.relevance,
+    });
+    this.selfHost = opts.host;
+    this.threadHosts.setSelf(opts.host);
     this.principals = new CallerPrincipals(this.db);
     this.ownerDelivery = new OwnerDeliveryData(this.db);
     this.pending = new PendingEvents(this.db);
@@ -210,7 +303,22 @@ export class Store {
       fileOf: (threadId: string) => this.mirrorFileOf(threadId),
       seqOf: (threadId: string, eventId: string) => this.seqOf(threadId, eventId),
       end: () => this.eventsEnd(),
+      rowsPast: (rowid: number) => this.rowsPast(rowid),
     };
+  }
+
+  /**
+   * #319 v16 §3.1 (rev.2 MINOR 4): rows committed after `rowid`. Within the newest row's epoch the
+   * difference of rowids is the count; a cursor left in an older epoch adds the rows between it and
+   * that epoch's base, counted once (health reads only, never on the commit path).
+   */
+  private rowsPast(rowid: number): number {
+    const end = this.eventsEnd();
+    if (end <= rowid) return 0;
+    const base = Math.floor(end / this.epochSize) * this.epochSize;
+    if (rowid >= base - 1) return end - rowid;
+    const older = (this.db.prepare("SELECT COUNT(*) AS n FROM events WHERE rowid > ? AND rowid < ?").get(rowid, base) as { n: number }).n;
+    return end - (base - 1) + older;
   }
 
   /**
@@ -318,7 +426,10 @@ export class Store {
     const readVersion = () => (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
     const seen = readVersion();
     if (seen > SCHEMA_VERSION) throw new Error(`cafe.db has schema version ${seen}, newer than this cafe (${SCHEMA_VERSION}); install the same or a newer cafe release`);
-    if (seen === SCHEMA_VERSION) return;
+    // #319 v16 §3.6 (rev.3 I3, rev.4 M4): any process brings the database to 4; only the daemon,
+    // under its writer lease, runs the steps above it. A database already past 4 opens as it is.
+    const target = this.migrate ? SCHEMA_VERSION : SHARED_SCHEMA_VERSION;
+    if (seen >= target) return;
     // The daemon, the CLI and a Connector may open the database at once: the steps and the version
     // they reach are one transaction, and the version is read again once the write lock is held.
     this.db.exec("BEGIN IMMEDIATE");
@@ -328,7 +439,8 @@ export class Store {
       if (version < 2) this.schemaV2();
       if (version < 3) this.schemaV3();
       if (version < 4) this.schemaV4();
-      if (version < SCHEMA_VERSION) this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+      if (this.migrate && version < 5) this.schemaV5();
+      if (version < target) this.db.exec(`PRAGMA user_version = ${target}`);
       this.db.exec("COMMIT");
     } catch (error) {
       if (this.db.isTransaction) this.db.exec("ROLLBACK");
@@ -391,6 +503,88 @@ export class Store {
     this.db.prepare("DELETE FROM kv WHERE key = 'startupRepairs'").run();
     const { finalReplyAt, finalReport } = this.upgradeRepairs;
     if (finalReplyAt || finalReport) this.logMessage?.(`schema 4: filled in ${finalReplyAt} final-reply time(s) and ${finalReport} result report(s) for Threads closed before the fields existed`);
+  }
+
+  /**
+   * Schema version 5 (#319 v16 §3.6, stage 1 of log shipping; protocol 4 unchanged). Run only by the
+   * daemon under its writer lease (`migrate: true`), inside the ladder's transaction.
+   * - `log_epochs`: one row per opening of this Host's event log (§3.1); empty until the first event
+   *   of the first run. `logId` names this database's log.
+   * The kv keys `replicationDirty`/`backfill` stay: protocol 4 still reads and writes them.
+   */
+  private schemaV5(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS log_epochs (n INTEGER PRIMARY KEY, run TEXT NOT NULL) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS thread_hosts (thread_id TEXT NOT NULL, host TEXT NOT NULL, since INTEGER NOT NULL,
+        PRIMARY KEY (thread_id, host)) WITHOUT ROWID;
+      -- Its (host, since) index is stage 2's (the pages' \`prior\` lookup), created by schema v6:
+      -- nothing reads it in stage 1, and every row would pay its write.
+      -- #319 v16 §3.5: a deleted Thread's positions per origin at deletion, and (origin '') when.
+      CREATE TABLE IF NOT EXISTS deleted_threads (thread_id TEXT NOT NULL, origin_host TEXT NOT NULL,
+        max_seq INTEGER NOT NULL, deleted_at INTEGER NOT NULL,
+        PRIMARY KEY (thread_id, origin_host)) WITHOUT ROWID;
+    `);
+    if (this.getKv<string>("logId") === undefined) this.setKv("logId", randomBytes(16).toString("hex"));
+    this.backfillThreadHosts();
+    // rev.4 I-A: staged events expire by this Host's staging time; rows already staged start now.
+    const pendingCols = new Set((this.db.prepare("PRAGMA table_info(pending_events)").all() as Array<{ name: string }>).map((c) => c.name));
+    if (!pendingCols.has("staged_at")) {
+      this.db.exec("ALTER TABLE pending_events ADD COLUMN staged_at INTEGER");
+      this.db.prepare("UPDATE pending_events SET staged_at = ?").run(Date.now());
+    }
+  }
+
+  /**
+   * #319 v16 §3.3 (rev.2 M6, rev.4 I-B/M4): every Host already relevant to a Thread, from three
+   * sources — the origins it holds, its assignments' target Hosts, and the Host of its parent Order —
+   * keyed by hostId where a binding exists, never this Host, `since = 0`. Idempotent (`INSERT OR
+   * IGNORE`). Run by schema v5 and again by a Root whose home ran as a child since; sets
+   * `threadHostsComplete` in the same transaction.
+   */
+  private backfillThreadHosts(): void {
+    const started = Date.now();
+    const identities = this.db.prepare("SELECT host_id AS hostId, host FROM host_identities").all() as Array<{ hostId: string; host: string }>;
+    const byName = new Map(identities.map((i) => [i.host, i.hostId]));
+    const self = new Set<string>();
+    if (this.selfHost) {
+      self.add(this.selfHost);
+      const own = byName.get(this.selfHost);
+      if (own) self.add(own);
+    }
+    const insert = this.db.prepare("INSERT OR IGNORE INTO thread_hosts(thread_id, host, since) VALUES (?, ?, 0)");
+    let rows = 0;
+    const add = (threadId: string, key: string | null | undefined) => {
+      if (!key) return;
+      const canonical = byName.get(key) ?? key;
+      if (self.has(key) || self.has(canonical)) return;
+      rows += Number(insert.run(threadId, canonical).changes);
+    };
+    for (const r of this.db.prepare("SELECT thread_id AS threadId, origin_host AS host FROM origin_seq_max").all() as Array<{ threadId: string; host: string }>) add(r.threadId, r.host);
+    for (const r of this.db.prepare("SELECT e.thread_id AS threadId, e.json FROM events e WHERE e.event_id IN (SELECT event_id FROM event_assignments)").all() as Array<{ threadId: string; json: string }>) {
+      const env = parseEnvelope(r.json);
+      if (env) for (const a of this.assignmentsIn(env)) add(r.threadId, a.targetHostId);
+    }
+    const parents = this.db.prepare(`SELECT t.thread_id AS threadId, e.json FROM threads t
+      JOIN events e ON e.thread_id = t.parent_thread_id AND e.order_id = t.parent_order_id AND e.type IN ('order.created', 'order.replaced')
+      WHERE t.parent_thread_id IS NOT NULL AND t.parent_order_id IS NOT NULL`).all() as Array<{ threadId: string; json: string }>;
+    for (const r of parents) {
+      const env = parseEnvelope(r.json);
+      if (env) add(r.threadId, env.eventHostId ?? env.host);
+    }
+    this.setKv("threadHostsComplete", true);
+    if (rows) this.logMessage?.(`thread_hosts: backfilled ${rows} row(s) (${Date.now() - started} ms)`);
+  }
+
+  /**
+   * #319 v16 §3.3 (rev.4 I-B): the daemon's start, before `armLog`. A child's events write no
+   * `thread_hosts`, so a child drops `threadHostsComplete` (once); a Root that finds it missing (its
+   * home ran as a child since the last backfill) backfills again before its first write.
+   */
+  prepareThreadHosts(root: boolean): void {
+    const complete = this.getKv<boolean>("threadHostsComplete") === true;
+    if (root && !complete) this.transaction(() => this.backfillThreadHosts());
+    else if (!root && complete) this.transaction(() => this.deleteKv("threadHostsComplete"));
+    this.threadHosts.enabled = root;
   }
 
   /**
@@ -835,15 +1029,14 @@ export class Store {
   transaction<T>(fn: () => T): T {
     if (this.db.isTransaction) {
       const name = `s${++this.savepoints}`;
-      const queued = this.committed.length;
+      const queued = this.queuedMark();
       this.control(`SAVEPOINT ${name}`);
       try {
         const result = fn();
         this.control(`RELEASE ${name}`);
         return result;
       } catch (error) {
-        this.committed.length = queued;
-        this.mirrorKickQueued = false;
+        this.dropQueued(queued);
         // SQLite may already have rolled the whole transaction back (SQLITE_FULL, IOERR): then
         // there is no savepoint left, and the original error is the one to report.
         if (this.db.isTransaction) {
@@ -865,15 +1058,58 @@ export class Store {
       result = fn();
       this.control("COMMIT");
     } catch (error) {
-      this.committed.length = 0;
-      this.mirrorKickQueued = false;
+      this.dropQueued();
       this.pending.invalidate();
       if (this.db.isTransaction) this.control("ROLLBACK");
       throw error;
     }
+    this.runCommitHook();
     this.mirror?.committed();
     this.runAfterCommit();
     return result;
+  }
+
+  /** Where a savepoint starts in the queues a rollback cuts back (after-commit actions, journal). */
+  private queuedMark(): [number, number, number] {
+    return [this.committed.length, this.journal.length, this.relevance.length];
+  }
+
+  /**
+   * #319 v16 §3.2 (R7): the one place a rollback cuts the queued work back — the after-commit actions,
+   * the row journal and the relevance entries together — to a savepoint's mark, or to nothing (a
+   * ROLLBACK, a failed COMMIT, a transaction SQLite rolled back underneath us).
+   */
+  private dropQueued(mark: readonly [number, number, number] = [0, 0, 0]): void {
+    this.committed.length = mark[0];
+    this.journal.length = mark[1];
+    this.relevance.length = mark[2];
+    this.mirrorKickQueued = false;
+  }
+
+  /**
+   * #319 v16 §3.2: right after a successful COMMIT. The relevance cache takes this transaction's
+   * entries first (R1), then the hook sees its rows; the journal is empty afterwards either way. A
+   * hook that throws costs the cache (every Thread is read again), never the committed data.
+   */
+  private runCommitHook(): void {
+    const journal = this.journal;
+    const relevance = this.relevance;
+    if (!journal.length && !relevance.length) return;
+    this.journal = [];
+    this.relevance = [];
+    try {
+      if (relevance.length) this.threadHosts.apply(relevance);
+      if (journal.length) this.onCommitted?.(journal);
+    } catch (error) {
+      this.commitHookFailures++;
+      this.threadHosts.invalidateAll();
+      this.logMessage?.(`commit hook failed: ${(error as Error).message}`);
+    }
+  }
+
+  /** Commit hooks that threw since this Store opened (health). */
+  get commitHookFailed(): number {
+    return this.commitHookFailures;
   }
 
   /**
@@ -884,8 +1120,7 @@ export class Store {
    * fresh transaction that the queued `commitGroup` then commits, releasing frames for lost events.
    */
   private lostWholeTransaction(error: Error): void {
-    this.committed.length = 0;
-    this.mirrorKickQueued = false;
+    this.dropQueued();
     this.pending.invalidate();
     if (!this.grouped) return;
     this.grouped = false;
@@ -946,8 +1181,7 @@ export class Store {
     try {
       this.control("COMMIT");
     } catch (error) {
-      this.committed.length = 0;
-      this.mirrorKickQueued = false;
+      this.dropQueued();
       this.pending.invalidate();
       try {
         if (this.db.isTransaction) this.control("ROLLBACK");
@@ -959,6 +1193,7 @@ export class Store {
     // COMMIT", and the JSONL export is not the authority. Releasing only after the after-commit
     // drain made the first frame of a group wait for every export in it (measured up to 50 ms
     // under load, which tripped 300 ms test ack timeouts).
+    this.runCommitHook();
     this.onGroupCommitted?.();
     this.mirror.committed();
     this.draining = true;
@@ -994,6 +1229,142 @@ export class Store {
     } finally {
       this.state.writing = false;
     }
+  }
+
+  /**
+   * #319 v16 §3.1: allow this Store to open the event log. Only the daemon calls it, after the writer
+   * lease and the Store's construction; it opens no epoch (`ensureLogOpen` does, on demand). A home
+   * whose epoch numbers are nearly used up is renumbered first (rev.4 M1).
+   */
+  armLog(): void {
+    if (!this.migrate) throw new InvariantError("log_not_open", "only the daemon's Store (opened with migrate) arms the event log");
+    if (this.logArmed) return;
+    const last = (this.db.prepare("SELECT COALESCE(MAX(n), 0) AS n FROM log_epochs").get() as { n: number }).n;
+    if (last >= this.epochLimit - EPOCH_START_RESERVE) this.renumberLog();
+    // rev.4 M4: only the daemon's Store holds the tombstones in memory (one read at arm time).
+    for (const row of this.db.prepare("SELECT thread_id AS threadId, deleted_at AS deletedAt FROM deleted_threads WHERE origin_host = ''").all() as Array<{ threadId: string; deletedAt: number }>) {
+      this.tombstones.set(row.threadId, row.deletedAt);
+    }
+    this.logArmed = true;
+  }
+
+  /**
+   * #319 v16 §3.1 (rev.3 I2, rev.4 M2): open this run's log epoch if it is not open (or is nearly
+   * full). Every entry point that inserts events calls it before it opens or joins a unit — before the
+   * unit's first write. Open, it compares a flag and an integer and asserts where it was called.
+   */
+  ensureLogOpen(): void {
+    if (!this.logArmed) throw new InvariantError("log_not_open", "the event log is not armed (only the daemon's Store inserts events)");
+    if (this.db.isTransaction && (!this.grouped || this.savepoints > 0)) {
+      throw new InvariantError("log_open_in_transaction", "ensureLogOpen must run before the unit opens, not inside a transaction body");
+    }
+    if (this.logOpen && this.nextRowid <= this.epochBase + this.epochSize - this.epochMargin) return;
+    if (this.db.isTransaction) {
+      // Between two units of an open group: the epoch's FULL commit cannot share a transaction.
+      if (!this.commitGroup()) throw new Error("the open group failed to commit");
+      // An after-commit action of that group may have recorded an event, opening the epoch already.
+      if (this.logOpen && this.nextRowid <= this.epochBase + this.epochSize - this.epochMargin) return;
+    }
+    this.openEpoch();
+  }
+
+  /**
+   * Open the next epoch: a FULL commit of its `log_epochs` row makes everything before it durable, so
+   * no rowid an earlier opening handed out (even one lost with a WAL tail) is handed out again.
+   */
+  private openEpoch(): void {
+    this.control("PRAGMA synchronous = FULL");
+    try {
+      this.transaction(() => {
+        const n = (this.db.prepare("SELECT COALESCE(MAX(n), 0) + 1 AS n FROM log_epochs").get() as { n: number }).n;
+        if (n >= this.epochLimit) {
+          // Renumbering rewrites `events`; it runs at the next start, never under open links and groups.
+          const error = new InvariantError("epoch_exhausted", `log epoch ${n} is past the limit; restart to renumber the log`);
+          this.onFatal?.(error);
+          throw error;
+        }
+        const base = n * this.epochSize;
+        const end = this.eventsEnd();
+        if (end >= base) throw new InvariantError("epoch_behind", `events reach rowid ${end}, at or past the new epoch's base ${base}`);
+        this.db.prepare("INSERT INTO log_epochs(n, run) VALUES (?, ?)").run(n, randomBytes(8).toString("hex"));
+        this.epochBase = base;
+      });
+    } finally {
+      this.control("PRAGMA synchronous = NORMAL");
+    }
+    this.nextRowid = this.epochBase;
+    this.logOpen = true;
+  }
+
+  /**
+   * #319 v16 §3.1 (rev.3 I2, rev.4 M1, rev.5 M-1): the epoch numbers are nearly used up. In one
+   * transaction, at start (no links, no groups): renumber `events` from 1 in rowid order, restart
+   * `log_epochs` from a seed row past the renumbered rows, give the log a new id, and move the two
+   * rowid watermarks (mirror, search) to the new numbering. Nothing else stores an events rowid.
+   */
+  private renumberLog(): void {
+    const started = Date.now();
+    let mirrorCursor: number | undefined;
+    this.db.exec("PRAGMA legacy_alter_table = ON");
+    try {
+      this.transaction(() => {
+        const count = (rowid: number) => (this.db.prepare("SELECT COUNT(*) AS n FROM events WHERE rowid <= ?").get(rowid) as { n: number }).n;
+        const mirror = this.getKv<number>("journalMirrorRowid");
+        const search = this.getKv<number>("searchRowid");
+        const table = (this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'events'").get() as { sql: string }).sql;
+        const dependents = (this.db.prepare("SELECT sql FROM sqlite_master WHERE type IN ('index', 'trigger') AND tbl_name = 'events' AND sql IS NOT NULL ORDER BY type").all() as Array<{ sql: string }>).map((r) => r.sql);
+        const cols = (this.db.prepare("PRAGMA table_info(events)").all() as Array<{ name: string }>).map((c) => c.name).join(", ");
+        this.db.exec(table.replace(/^CREATE TABLE\s+"?events"?/i, "CREATE TABLE events__renumber"));
+        const rows = Number(this.db.prepare(`INSERT INTO events__renumber(rowid, ${cols}) SELECT ROW_NUMBER() OVER (ORDER BY rowid), ${cols} FROM events ORDER BY rowid`).run().changes);
+        if (typeof mirror === "number") this.setKv("journalMirrorRowid", (mirrorCursor = count(mirror)));
+        if (typeof search === "number") this.setKv("searchRowid", count(search));
+        this.db.exec("DROP TABLE events");
+        this.db.exec("ALTER TABLE events__renumber RENAME TO events");
+        for (const sql of dependents) this.db.exec(sql);
+        this.db.exec("DELETE FROM log_epochs");
+        // rev.5 M-1: `since` is a rowid too. Every receiver starts the new log id from 0, where a
+        // row with `since = 0` is relevant from the start, like a backfilled one.
+        this.db.exec("UPDATE thread_hosts SET since = 0");
+        this.db.prepare("INSERT INTO log_epochs(n, run) VALUES (?, ?)").run(Math.floor(rows / this.epochSize), randomBytes(8).toString("hex"));
+        this.setKv("logId", randomBytes(16).toString("hex"));
+        this.logMessage?.(`store: log epochs nearly used up; renumbered ${rows} event(s) under a new log id (${Date.now() - started} ms)`);
+      });
+    } finally {
+      this.db.exec("PRAGMA legacy_alter_table = OFF");
+    }
+    if (mirrorCursor !== undefined && this.mirror) this.mirror.cursor = mirrorCursor;
+  }
+
+  /**
+   * #319 v16 §3.1: the one place an event row is inserted, at an explicit rowid of the open epoch.
+   * Rowids never go back (a rolled-back insert leaves a harmless hole) and never repeat across runs.
+   */
+  private insertEventRow(env: ThreadEnvelope, threadId: string, seq: number, json: string, originHost: string, originSeq: number | null, assignments: ReadonlyArray<OrderAssignment | OrderAssignmentReference>): number {
+    if (!this.logOpen) throw new InvariantError("log_not_open", "an event was inserted with no log epoch open (call ensureLogOpen before the unit)");
+    const rowid = this.nextRowid;
+    if (rowid >= this.epochBase + this.epochSize) throw new InvariantError("epoch_full", `rowid ${rowid} is past the open epoch`);
+    this.nextRowid = rowid + 1;
+    try {
+      this.db.prepare(INSERT_EVENT_SQL).run(rowid, env.eventId, threadId, env.orderId, seq, env.at, env.host, env.eventHostId ?? null, json, originHost, originSeq, ...eventColumnValues(eventColumns(env)));
+    } catch (error) {
+      // A rowid already taken means the epoch invariant is broken: nothing can be trusted to continue.
+      if (/UNIQUE constraint failed: events\.rowid/.test((error as Error).message)) {
+        const fatal = new InvariantError("rowid_reused", `events rowid ${rowid} is already taken: ${(error as Error).message}`);
+        this.onFatal?.(fatal);
+        throw fatal;
+      }
+      throw error;
+    }
+    this.journal.push({ rowid, threadId, originHost, originSeq, json });
+    // #319 v16 §3.3: on a Root, the Hosts this event makes relevant, in its own transaction: its
+    // origin (a creation's is the creator), its assignments' targets and the parent Order's Host.
+    if (this.threadHosts.enabled) {
+      const hosts: Array<string | undefined> = [originHost];
+      for (const a of assignments) hosts.push(a.targetHostId);
+      hosts.push(this.threadHosts.parentHostOf?.(threadId));
+      this.threadHosts.note(threadId, hosts, rowid);
+    }
+    return rowid;
   }
 
   /** Whether `close()` ran (state writes from late process callbacks then become logged no-ops). */
@@ -1328,14 +1699,14 @@ export class Store {
           .get(assignment.assignmentId) as { order_id: string; thread_id: string; body_hash: string; ambiguous: number } | undefined;
         const bodyHash = (assignment as { bodyHash?: string }).bodyHash ?? "";
         if (row && (row.ambiguous === 1 || row.order_id !== env.orderId || row.thread_id !== env.threadId || row.body_hash !== bodyHash)) {
-          throw new Error(`assignment ID conflict: ${assignment.assignmentId}`);
+          throw new StorageConflict("assignment_conflict", `assignment ID conflict: ${assignment.assignmentId}`);
         }
       }
       const prior = this.db.prepare("SELECT json FROM events WHERE event_id = ?").get(env.eventId) as { json: string } | undefined;
       if (prior) {
         // A same-id replay with the same payload is the retry path; a different payload is a conflict.
         // Encoded only here (the rare path): a new event is encoded once, after its origin stamp.
-        if (prior.json !== JSON.stringify(env)) throw new Error(`event ID conflict: ${env.eventId}`);
+        if (prior.json !== JSON.stringify(env)) throw new StorageConflict("event_conflict", `event ID conflict: ${env.eventId}`);
         duplicate = true;
       } else {
         const seq = this.lastSeq(threadId) + 1;
@@ -1343,12 +1714,26 @@ export class Store {
         // Round 86: a relayed event arrives with its pair and keeps it; one we originate gets the
         // next position under the emitting Host. Either way the envelope is stamped, so the fan-out
         // and the exported JSONL carry the position a replica will apply it at.
-        const originSeq = reuseSeq ?? this.nextOriginSeq(threadId, origin);
+        // #319 v16 §3.4 (rev.3 I4): only this Host numbers its own origin; another Host's event that
+        // came without a position keeps none (NULL), it is never given one numbered here.
+        let originSeq: number | null = reuseSeq ?? (this.numbersOrigin(origin) ? this.nextOriginSeq(threadId, origin) : null);
         env.originHost = origin;
-        env.originSeq = originSeq;
+        if (originSeq === null) delete env.originSeq;
+        else env.originSeq = originSeq;
         storedJson = JSON.stringify(env);
-        this.db.prepare(`INSERT INTO events(event_id, thread_id, order_id, seq, at, host, event_host_id, json, origin_host, origin_seq, ${EVENT_COLUMN_NAMES.join(", ")}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${EVENT_COLUMN_NAMES.map(() => "?").join(", ")})`)
-          .run(env.eventId, threadId, env.orderId, seq, env.at, env.host, env.eventHostId ?? null, storedJson, origin, originSeq, ...eventColumnValues(eventColumns(env)));
+        try {
+          this.insertEventRow(env, threadId, seq, storedJson, origin, originSeq, assignments);
+        } catch (error) {
+          if (originSeq === null || !ORIGIN_SEQ_CONFLICT.test((error as Error).message)) throw error;
+          // §3.4 (rev.2 I5, rev.3 I4, rev.4 M3): another event already holds this position — its
+          // origin reused a position after losing a WAL tail. Keep the event with no position: the
+          // column, the stored JSON, the envelope and its cached encoding all drop it together.
+          originSeq = null;
+          delete env.originSeq;
+          storedJson = JSON.stringify(env);
+          this.insertEventRow(env, threadId, seq, storedJson, origin, null, assignments);
+          this.originSeqReusedCount++;
+        }
         for (const assignment of assignments) {
           // Two lines may legitimately claim one id with different payloads; the journal has always
           // allowed it and `getOrderAssignment` is the place that calls it ambiguous. Only a claim
@@ -1370,6 +1755,20 @@ export class Store {
     if (storedJson !== undefined && !duplicate) rememberEncoding(env, storedJson);
     return appendedSeq;
   }
+
+  /**
+   * Whether this Store numbers `origin`'s events: its own Host only. A Store opened without a Host
+   * (a fixture, a script) numbers every origin, as before #319 v16.
+   */
+  private numbersOrigin(origin: string): boolean {
+    return this.selfHost === undefined || this.threadHosts.isSelf(origin);
+  }
+
+  /** #319 v16 §3.4: events stored without the position their origin reused (`replication.origin_seq_reused`). */
+  get originSeqReused(): number {
+    return this.originSeqReusedCount;
+  }
+  private originSeqReusedCount = 0;
 
   /** Once per commit: wake the mirror and the search catch-up for the rows this commit added. */
   private queueMirrorKick(): void {
@@ -1419,10 +1818,57 @@ export class Store {
     // two extra conditions the planner fell back to scanning every index entry of the Thread, so this
     // read grew linearly with history and dominated append (measured 0.8 ms at 10k events, 4.9 ms at
     // 50k, against 0.013 ms with the predicate). The predicate belongs in the SQL, not only in the DDL.
+    return this.originSeqStart(threadId, originHost) + 1;
+  }
+
+  /**
+   * The last position `originHost` holds in a Thread: its highest row; for an origin with no row in a
+   * Thread this Host deleted, the tombstone's snapshot (#319 v16 §3.5). A Thread rebuilt after its
+   * deletion then numbers this Host's events above every position peers that still hold its
+   * tombstone saw, and — from the same snapshot row (rev.6 M-d) — `origin_seq_max` is seeded so the
+   * rebuilt Thread is not reported as lagging forever (rev.4 C1). Only this Host's own origin is
+   * seeded (rev.5 C-1): a remote origin's position comes only from rows that arrive and pulls.
+   */
+  private originSeqStart(threadId: string, originHost: string): number {
     const row = this.db.prepare(
       "SELECT COALESCE(MAX(origin_seq), 0) AS n FROM events WHERE thread_id = ? AND origin_host = ? AND origin_host IS NOT NULL AND origin_seq IS NOT NULL",
     ).get(threadId, originHost) as { n: number };
-    return row.n + 1;
+    if (row.n > 0 || !this.tombstones.has(threadId)) return row.n;
+    const keys = this.threadHosts.isSelf(originHost) ? this.threadHosts.selfKeys() : [originHost];
+    const marks = `${keys.map(() => "?").join(", ")}`;
+    const floor = (this.db.prepare(`SELECT MAX(max_seq) AS n FROM deleted_threads WHERE thread_id = ? AND origin_host IN (${marks})`).get(threadId, ...keys) as { n: number | null }).n;
+    if (!floor) return 0;
+    this.db.prepare(`INSERT INTO origin_seq_max(thread_id, origin_host, max_seq, applied)
+      SELECT thread_id, origin_host, 0, max_seq FROM deleted_threads WHERE thread_id = ? AND origin_host IN (${marks})
+      ON CONFLICT(thread_id, origin_host) DO UPDATE SET applied = MAX(applied, excluded.applied)`).run(threadId, ...keys);
+    return floor;
+  }
+
+  /**
+   * #319 v16 §3.5 (rev.3 I1, time-gated): whether a Thread's tombstone refuses this event — only an
+   * event written by the deletion (`at ≤ deleted_at`) that its snapshot covers (no position, an origin
+   * the snapshot does not name, or a position at or below it). Anything later is stored and rebuilds
+   * the Thread. No statement unless the Thread has a tombstone and the event predates it.
+   */
+  tombstoned(env: ThreadEnvelope): boolean {
+    const deletedAt = this.tombstones.get(env.threadId);
+    if (deletedAt === undefined || env.at > deletedAt) return false;
+    if (typeof env.originSeq !== "number") return true;
+    const origin = env.originHost ?? env.eventHostId ?? env.host;
+    const snap = this.db.prepare("SELECT max_seq AS n FROM deleted_threads WHERE thread_id = ? AND origin_host = ?").get(env.threadId, origin) as { n: number } | undefined;
+    return !snap || env.originSeq <= snap.n;
+  }
+
+  /** #319 v16 §3.5: drop tombstones deleted before `horizon` (the retention sweep). */
+  pruneTombstones(horizon: number): number {
+    const gone = (this.db.prepare("SELECT thread_id AS threadId FROM deleted_threads WHERE origin_host = '' AND deleted_at < ?").all(horizon) as Array<{ threadId: string }>).map((r) => r.threadId);
+    if (!gone.length) return 0;
+    this.transaction(() => {
+      const del = this.db.prepare("DELETE FROM deleted_threads WHERE thread_id = ?");
+      for (const id of gone) del.run(id);
+      this.afterCommit(() => { for (const id of gone) this.tombstones.delete(id); });
+    });
+    return gone.length;
   }
 
   /**
@@ -1449,6 +1895,8 @@ export class Store {
     let from = 0;
     for (;;) {
       const page = readJournalFile(file, { from, maxBytes: IMPORT_PAGE_BYTES });
+      // #319 v16 §3.1: the import is an entry point that inserts events; each page is its own unit.
+      if (page.events.length) this.ensureLogOpen();
       const r = this.importPage(file, threadId, page);
       total.imported += r.imported;
       total.skipped += page.report.skipped.length;
@@ -1467,7 +1915,6 @@ export class Store {
   /** Commit one bounded page of a legacy journal: new events only. */
   private importPage(file: string, threadId: string, page: JournalPage): { imported: number; conflicts: number } {
     return this.transaction(() => {
-      const insert = this.db.prepare(`INSERT INTO events(event_id, thread_id, order_id, seq, at, host, event_host_id, json, origin_host, origin_seq, ${EVENT_COLUMN_NAMES.join(", ")}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${EVENT_COLUMN_NAMES.map(() => "?").join(", ")})`);
       const stored = this.db.prepare("SELECT thread_id, json FROM events WHERE event_id = ?");
       const addAssignment = this.db.prepare("INSERT OR IGNORE INTO event_assignments(event_id, thread_id, assignment_id, order_id, body_hash) VALUES (?, ?, ?, ?, ?)");
       let next = this.lastSeq(threadId);
@@ -1478,7 +1925,7 @@ export class Store {
       const originCounters = new Map<string, number>();
       const nextOriginSeq = (origin: string): number => {
         let n = originCounters.get(origin);
-        if (n === undefined) n = (this.db.prepare("SELECT COALESCE(MAX(origin_seq), 0) AS n FROM events WHERE thread_id = ? AND origin_host = ? AND origin_host IS NOT NULL AND origin_seq IS NOT NULL").get(threadId, origin) as { n: number }).n;
+        if (n === undefined) n = this.originSeqStart(threadId, origin);
         originCounters.set(origin, ++n);
         return n;
       };
@@ -1494,7 +1941,7 @@ export class Store {
         // Host's next one, so history imported here stays one origin's stream.
         const originHost = env.originHost ?? env.eventHostId ?? env.host;
         const originSeq = env.originSeq ?? nextOriginSeq(originHost);
-        insert.run(env.eventId, threadId, env.orderId, seq, env.at, env.host, env.eventHostId ?? null, JSON.stringify(env), originHost, originSeq, ...eventColumnValues(eventColumns(env)));
+        this.insertEventRow(env, threadId, seq, JSON.stringify(env), originHost, originSeq, assignmentsOf(env));
         for (const assignment of assignmentsOf(env)) {
           const bodyHash = (assignment as { bodyHash?: string }).bodyHash ?? "";
           addAssignment.run(env.eventId, threadId, assignment.assignmentId, env.orderId, bodyHash);
@@ -1532,6 +1979,21 @@ export class Store {
   /** Test surface: one row's extracted columns, to assert the json and the columns agree. */
   debugEventsColumns(eventId: string): Record<string, unknown> | undefined {
     return this.db.prepare("SELECT type, agent_id, assignment_id, previous_order_id, target_agent_id, child_thread_id, from_host, clarification_recipient, source, text_hash, needs_human, final, final_answer, audit_only, awaiting_owner, protected, status FROM events WHERE event_id = ?").get(eventId) as Record<string, unknown> | undefined;
+  }
+
+  /**
+   * #319 v16 §3.3 (rev.6 M-a): whether a Thread already holds an assignment to this Agent. Asked only
+   * when the fan-out reached a Host through the registry alone (a rare path), never per event.
+   */
+  hasAssignmentTo(threadId: string, agentId: string): boolean {
+    const rows = this.db.prepare("SELECT e.json FROM event_assignments a JOIN events e ON e.event_id = a.event_id WHERE a.thread_id = ?").all(threadId) as Array<{ json: string }>;
+    return envelopesOf(rows).some((env) => this.assignmentsIn(env).some((a) => a.targetAgentId === agentId));
+  }
+
+  /** Test surface: one PRAGMA's value on this Store's own connection (e.g. `synchronous`). */
+  debugPragma(name: string): unknown {
+    const row = this.db.prepare(`PRAGMA ${name}`).get() as Record<string, unknown> | undefined;
+    return row ? Object.values(row)[0] : undefined;
   }
 
   /** Round 85 (#319 Phase 1): the authority's own health, for `/api/health`. */
@@ -1985,17 +2447,24 @@ export class Store {
     // a recreated Thread look ahead); wipe both here so a recreated Thread starts clean.
     const delEventTotals = this.db.prepare("DELETE FROM events_totals WHERE thread_id = ?");
     const delOriginSeqMax = this.db.prepare("DELETE FROM origin_seq_max WHERE thread_id = ?");
+    // #319 v16 §3.5 (rev.2 C1): the tombstone records each origin's position at the deletion, taken
+    // before the positions go; another deletion keeps the higher position and the new time.
+    const deletedAt = Date.now();
+    const snapshot = this.db.prepare(`INSERT INTO deleted_threads(thread_id, origin_host, max_seq, deleted_at)
+      SELECT thread_id, origin_host, MAX(max_seq, applied), ? FROM origin_seq_max WHERE thread_id = ?
+      ON CONFLICT(thread_id, origin_host) DO UPDATE SET max_seq = MAX(deleted_threads.max_seq, excluded.max_seq), deleted_at = excluded.deleted_at`);
+    const marker = this.db.prepare(`INSERT INTO deleted_threads(thread_id, origin_host, max_seq, deleted_at) VALUES (?, '', 0, ?)
+      ON CONFLICT(thread_id, origin_host) DO UPDATE SET deleted_at = excluded.deleted_at`);
     // Round 97 (#319 v13 review #16): participants were never deleted, so a pruned Thread kept its
     // agent rows (and the agent index) forever.
     const delParticipants = this.db.prepare("DELETE FROM thread_participants WHERE thread_id = ?");
+    // #319 v16 §3.3: the Thread's relevance rows go with it; the cache forgets it at COMMIT.
+    const delThreadHosts = this.db.prepare("DELETE FROM thread_hosts WHERE thread_id = ?");
     // One transaction for the row deletes (#34). Round 90 (#319 v7 B4): the files are removed only
     // AFTER the COMMIT. Deleting them inside the transaction meant a failed COMMIT (a constraint or
     // a crash) left rows pointing at a file that was already gone; a retried Thread then looked
     // "imported but empty". The file paths are computed here, the removals happen below.
     const doomed: Array<[string, string]> = [];
-    // Review I1: the mirror's clamp is the end right after the DELETEs, not after later appends of
-    // the same group (which may already have reused the freed rowids).
-    let clampTo = 0;
     const touchedChannels = new Set<string>();
     this.transaction(() => {
       for (const m of metas) {
@@ -2007,6 +2476,8 @@ export class Store {
         this.threads.bumpChannelStats(m, { channel, status: m.status }, -1, true);
         del.run(m.threadId);
         delParticipants.run(m.threadId);
+        delThreadHosts.run(m.threadId);
+        this.threadHosts.drop(m.threadId);
         delOwnerDeliveryData.run(m.threadId);
         delIndex.run(m.threadId);
         delIndexed.run(m.threadId);
@@ -2017,6 +2488,8 @@ export class Store {
         delEventAssignments.run(m.threadId);
         delJournalExport.run(m.threadId);
         delEventTotals.run(m.threadId);
+        snapshot.run(deletedAt, m.threadId);
+        marker.run(m.threadId, deletedAt);
         delOriginSeqMax.run(m.threadId);
         // Never touch files outside this home's sessions/ directory, whatever the metadata says.
         const sessions = resolve(this.home, "sessions") + sep;
@@ -2024,18 +2497,16 @@ export class Store {
       }
       // Round 91 (review): one recompute per affected channel, inside the same transaction.
       for (const channel of touchedChannels) this.threads.refreshChannelTimes(channel);
-      // Round 93 (§2.6): SQLite reuses `max(rowid) + 1` after the newest rows go, so the search
-      // watermark may not stay above the newest remaining row or a reused rowid would be skipped.
-      const end = this.eventsEnd();
-      if (this.searchWatermark() > end) this.setKv("searchRowid", end);
-      clampTo = end;
+      // #319 v16 §3.1 (M6): rowids are never reused, so the mirror and search watermarks need no clamp.
     });
     for (const [, file] of doomed) if (existsSync(file)) bytes += statSync(file).size;
     // Round 95 (#319 v11 §3.1): the mirror removes the files once the rows' deletion has committed,
     // after any write to them already under way, and rewrites a Thread recreated with the same id.
     this.afterCommit(() => {
-      for (const m of metas) this.mirrorFiles.delete(m.threadId);
-      this.mirror.clampCursor(clampTo);
+      for (const m of metas) {
+        this.mirrorFiles.delete(m.threadId);
+        this.tombstones.set(m.threadId, deletedAt);
+      }
       for (const [threadId, file] of doomed) this.mirror.remove(threadId, file);
     });
     return bytes;

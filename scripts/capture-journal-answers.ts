@@ -16,7 +16,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ThreadEnvelope } from "@cafe/protocol";
-import { Store } from "../packages/daemon/src/store.ts";
+import { openStore } from "../tests/harness/store.ts";
 
 const at = 1_735_689_600_000;
 const host = "h1";
@@ -115,7 +115,7 @@ export function scenarios(): Scenario[] {
 /** Every answer the rework must preserve, keyed by scenario then method. */
 export function capture(scenario: Scenario): Record<string, unknown> {
   const dir = mkdtempSync(join(tmpdir(), "cafe-answers-"));
-  const store = new Store(join(dir, "home"));
+  const store = openStore(join(dir, "home"));
   const file = store.threadFile(scenario.threadId, at);
   try {
     if (scenario.raw) { writeFileSync(file, scenario.raw(scenario.events)); store.importJournal(file); }

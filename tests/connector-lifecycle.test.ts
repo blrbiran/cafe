@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { installConnector, removeConnector, restartConnector, superviseConnector, startConnector, statusConnector, stopConnector } from "../packages/cli/src/connector.ts";
-import { Store } from "../packages/daemon/src/store.ts";
+import { openStore } from "./harness/store.ts";
 
 // #56: a connector that ends cleanly is finished, not crashed. Manual starts are not crash restarts.
 // #58: a signal-killed helper must be reported by name, not as `null`.
@@ -50,7 +50,7 @@ describe("connector caller credential lifecycle", () => {
     const keyPath = join(home, "connector-data", "fixture", "connector.key");
     const key = readFileSync(keyPath, "utf8");
     const digest = createHash("sha256").update(key).digest("hex");
-    const store = new Store(home);
+    const store = openStore(home);
     try {
       const principalId = store.principals.get("connector", digest);
       expect(principalId).toBeTruthy();

@@ -2,7 +2,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { Store } from "../packages/daemon/src/store.ts";
+import { openStore } from "./harness/store.ts";
 
 // #186: a blob whose database row is gone (a restored backup, a manual DELETE) stayed on disk
 // forever, and an artifacts directory with no rows was invisible. This reconciliation reports both
@@ -11,7 +11,7 @@ const temp = () => mkdtempSync(join(tmpdir(), "cafe-artifacts-"));
 
 describe("orphan artifact reconciliation (#186)", () => {
   it("lists a thread artifact whose blob is missing", () => {
-    const store = new Store(temp());
+    const store = openStore(temp());
     store.putThread({
       threadId: "t1", orderId: "o1", kind: "order", from: { id: "x", address: "x@h", host: "h" },
       targets: [], status: "done", summary: "s", summaryTurn: 1, createdAt: 1, file: "/t1.jsonl",
@@ -23,7 +23,7 @@ describe("orphan artifact reconciliation (#186)", () => {
   });
 
   it("reports no drift when the blob exists", () => {
-    const store = new Store(temp());
+    const store = openStore(temp());
     store.putThread({
       threadId: "t1", orderId: "o1", kind: "order", from: { id: "x", address: "x@h", host: "h" },
       targets: [], status: "done", summary: "s", summaryTurn: 1, createdAt: 1, file: "/t1.jsonl",

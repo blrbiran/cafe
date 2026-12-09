@@ -19,6 +19,11 @@ export interface RetentionDeps {
   retentionDays(): number | undefined;
   /** The Daemon's prune (it owns the open-Order check and the cross-domain removal). */
   prune(days: number): void;
+  /**
+   * #319 v16 §3.4 (rev.4 I-A, rev.5 M-4): drop staged events older (by staging time) than
+   * `min(7 d, retention)`; the Daemon counts them.
+   */
+  expirePending(retentionDays: number | undefined): void;
   stopped(): boolean;
   log(message: string): void;
 }
@@ -41,16 +46,33 @@ export class Retention {
     this.deps = deps;
   }
 
-  /** Daily automatic pruning when `retention.days` is set. */
+  /**
+   * Daily automatic pruning when `retention.days` is set, and the expiry of staged events: with the
+   * prune when retention is on; on its own daily timer when it is off (#319 v16 §3.4, rev.4 I-A).
+   */
   start(): void {
     const days = this.deps.retentionDays();
-    if (!days) return;
+    const expire = () => {
+      try {
+        this.deps.expirePending(days || undefined);
+      } catch (err) {
+        this.deps.log(`pending expiry failed: ${(err as Error).message}`);
+      }
+    };
+    if (!days) {
+      this.pruneTimer = setTimeout(expire, 60_000);
+      this.pruneInterval = setInterval(expire, 24 * 3600_000);
+      this.pruneTimer.unref?.();
+      this.pruneInterval.unref?.();
+      return;
+    }
     const run = () => {
       try {
         this.deps.prune(days);
       } catch (err) {
         this.deps.log(`prune failed: ${(err as Error).message}`);
       }
+      expire();
     };
     this.pruneTimer = setTimeout(run, 60_000);
     this.pruneInterval = setInterval(run, 24 * 3600_000);

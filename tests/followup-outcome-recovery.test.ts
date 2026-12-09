@@ -3,15 +3,15 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ThreadMeta } from "@cafe/protocol";
-import { Store } from "../packages/daemon/src/store.ts";
 import { DatabaseSync } from "node:sqlite";
 import { nextFollowupOutcome, redecideFollowupOutcome } from "../packages/daemon/src/followup-outcome.ts";
 import { closed, created, envelope, order, replied, threadMeta, type EventInput } from "./fixtures/envelopes.ts";
 import { barista, customer, identity, startDaemon, waitFor } from "./helpers.ts";
+import { openStore } from "./harness/store.ts";
 
 function fixture() {
   const home = mkdtempSync(join(tmpdir(), "cafe-followup-isolated-"));
-  return { home, store: new Store(home) };
+  return { home, store: openStore(home) };
 }
 const from = { id: "cli:user", address: "cli@root", host: "root" };
 const meta = (threadId: string, file: string): ThreadMeta =>
@@ -111,7 +111,7 @@ describe("follow-up outcome", () => {
     raw.exec("CREATE TABLE followup_projection_progress (thread_id TEXT PRIMARY KEY, offset INTEGER NOT NULL, complete INTEGER NOT NULL, state_json TEXT NOT NULL)");
     raw.exec("INSERT INTO followup_projection_progress VALUES ('stalled', 3, 1, '{}')");
     raw.close();
-    const reopened = new Store(store.home);
+    const reopened = openStore(store.home);
     const decide = (m: ThreadMeta) => redecideFollowupOutcome(reopened, m, () => "worker@root");
     expect(reopened.finishFollowupProjection(decide)).toBe(2);
     for (const id of ["stalled", "fresh"]) expect(reopened.threads.get(id)?.followupOutcome).toMatchObject({ orderId: `${id}-next`, answer: { orderId: `${id}-first`, text: "saved answer" } });

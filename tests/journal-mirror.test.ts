@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
 import { tempDir, useCleanup } from "./helpers.ts";
+import { openStore } from "./harness/store.ts";
 
 /**
  * Round 95 (#319 v11 §3): SQLite is the only authority and the JSONL files are a one-way, asynchronous
@@ -32,7 +33,7 @@ const meta = (threadId: string, file: string) => ({ threadId, orderId: `${thread
 
 const ids = (file: string) => readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => (JSON.parse(l) as ThreadEnvelope).eventId);
 const open = (home = tempDir(cleanup, "cafe-mirror-")) => {
-  const store = new Store(home);
+  const store = openStore(home);
   cleanup.push(() => store.close());
   return { store, home };
 };
@@ -102,7 +103,7 @@ describe("JSONL one-way mirror (Round 95)", () => {
     // The cursor was never persisted (no later transaction, no close): the next open rescans.
     store.appendEvent(file, replied(2));
     crash(store);
-    const reopened = new Store(home);
+    const reopened = openStore(home);
     cleanup.push(() => reopened.close());
     reopened.appendEvent(file, replied(3));
     await reopened.drainJournal();
@@ -118,7 +119,7 @@ describe("JSONL one-way mirror (Round 95)", () => {
     store.appendEvent(file, replied(1));
     crash(store);
     expect(existsSync(file)).toBe(false);
-    const reopened = new Store(home);
+    const reopened = openStore(home);
     cleanup.push(() => reopened.close());
     reopened.startJournal();
     await reopened.drainJournal();
@@ -133,7 +134,7 @@ describe("JSONL one-way mirror (Round 95)", () => {
     await store.drainJournal();
     store.close();
     appendFileSync(file, '{"eventId":"half'); // a write cut by a power loss
-    const reopened = new Store(home);
+    const reopened = openStore(home);
     cleanup.push(() => reopened.close());
     reopened.appendEvent(file, replied(2));
     await reopened.drainJournal();
@@ -150,7 +151,7 @@ describe("JSONL one-way mirror (Round 95)", () => {
     chmodSync(dir, 0o555);
     // The open handle survives a chmod; a fresh one does not. Drop it by reopening the Store.
     store.close();
-    const again = new Store(join(dir, "..", ".."));
+    const again = openStore(join(dir, "..", ".."));
     cleanup.push(() => again.close());
     again.appendEvent(file, replied(1));
     await again.drainJournal();
@@ -195,7 +196,7 @@ describe("one-time import of a home written before the mirror (Round 95 §3.3)",
   /** A home as the previous version left it: a Thread row, its file, no mirror marker yet. */
   const legacyHome = (lines: ThreadEnvelope[]) => {
     const home = tempDir(cleanup, "cafe-mirror-legacy-");
-    const store = new Store(home);
+    const store = openStore(home);
     const file = store.threadFile("t1", at);
     store.putThread(meta("t1", file));
     store.close();
@@ -212,7 +213,7 @@ describe("one-time import of a home written before the mirror (Round 95 §3.3)",
     expect(store.eventsMetrics().imported).toBe(1);
     appendFileSync(file, `${JSON.stringify(replied(2))}\n`);
     store.close();
-    const again = new Store(home);
+    const again = openStore(home);
     cleanup.push(() => again.close());
     again.startJournal();
     expect(again.readEvents(file)).toHaveLength(2);

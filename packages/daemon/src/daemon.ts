@@ -112,6 +112,7 @@ import {
 } from "@cafe/protocol";
 import { closeNames, didYouMean } from "./suggest.ts";
 import { Peer, RpcError, type OutboundGate } from "@cafe/protocol/peer";
+import { classifyRecordFailure, Stopped, type RecordOutcome } from "./record-outcome.ts";
 import { type CafeConfig, diffConfig, loadConfig, saveConfig } from "./config.ts";
 import { identityOf, orderKeywords } from "./hints.ts";
 import { ObserverDigests } from "./services/observer-digest.ts";
@@ -119,7 +120,7 @@ import { Retention } from "./services/retention.ts";
 import { RoutingHints } from "./services/routing-hints.ts";
 import { Registry } from "./registry.ts";
 import { LlmRouter, RulesRouter, piComplete, type Router } from "./router.ts";
-import { Store, type MissingEventAuthority } from "./store.ts";
+import { InvariantError, Store, type MissingEventAuthority } from "./store.ts";
 import type { HostInviteRecord } from "./store/hosts.ts";
 import { allowsEventAfterClose, prepareEventDisposition } from "./event-preparation.ts";
 import { nextFollowupOutcome, redecideFollowupOutcome } from "./followup-outcome.ts";
@@ -285,7 +286,11 @@ interface OwnerAssignmentChange {
   assignment: OrderAssignmentReference;
 }
 
-type RecordEventOptions = { skipTrack?: boolean; from?: Peer; replaying?: boolean };
+/**
+ * `received`: the event came over a Host link or a pull (#319 v16 §3.4): an event already held is
+ * consumed by one key read, a stop is a retryable throw, and what follows the commit only logs.
+ */
+type RecordEventOptions = { skipTrack?: boolean; from?: Peer; replaying?: boolean; received?: boolean };
 /**
  * Round 85: whether the assignment append committed. The SQLite transaction is the commit point, so
  * there are two outcomes — committed, or thrown before the commit — and no "unknown" state. The
@@ -294,7 +299,7 @@ type RecordEventOptions = { skipTrack?: boolean; from?: Peer; replaying?: boolea
  */
 type AssignmentAppendWitness = { state: "unwritten" | "appended" };
 type WrittenEvent = {
-  kind: "appended" | "live-only" | "unlogged";
+  kind: "stored" | "live-only";
   env: ThreadEnvelope;
   meta: ThreadMeta | undefined;
   tracking: Tracking | undefined;
@@ -531,6 +536,24 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Root side: connected child Daemons by host. */
   private children = new Map<string, Peer>();
+  /**
+   * #319 v16 §3.3 (rev.4 M5): the same child links keyed by hostId (TLS children only), so a
+   * `thread_hosts` key that is a hostId resolves to the link `children` holds under the name.
+   */
+  private childByHostId = new Map<string, Peer>();
+  /** #319 v16 §3.4: the outcomes of received events that are not stored (health; §4.9's names). */
+  private readonly replicationStats = {
+    skipped: new Map<string, number>(),
+    /** Retryable failures per link (protocol 4: the pull retries; nothing holds a position). */
+    stalled: new Map<string, number>(),
+    pendingFull: 0,
+    pendingExpired: 0,
+    afterCommitFailed: 0,
+  };
+  /** #319 v16 §3.3 (rev.5 B, rev.6 M-a): fan-out reaching a child only through the registry (health). */
+  private readonly fanoutStats = { registryOnly: 0, registryAssignedNoRow: 0 };
+  /** The parent Order's Host of each child Thread recorded here (§3.3 I6); bounded. */
+  private parentHosts = new Map<string, string>();
   private daemonRecords = new Map<string, DaemonRecord>();
   /** Child side: uplink to the Root. */
   private uplink?: Peer;
@@ -577,21 +600,32 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.displayName = opts.config.displayName ?? opts.config.host;
     this.hostAliases = [...opts.config.aliases];
     this.hostLegacyAliases = [...(opts.config.legacyAliases ?? [])];
-    this.store = new Store(opts.home);
+    // #319 v16 §3.6: the daemon is the one writer (it runs under the writer lease), so its Store runs
+    // the leased schema steps and is the only one that arms the event log (below).
+    this.store = new Store(opts.home, { migrate: true, host: this.host });
     // #319 group commit: frames, SSE lines and HTTP bodies wait for the group that wrote what they
     // reflect; a failed group COMMIT is fail-stop (nothing held has left the process).
     this.store.onGroupCommitted = () => this.releaseOutbox();
-    this.store.onGroupFailed = (error) => {
+    const fatal = (what: string) => (error: Error) => {
       this.outbox = [];
-      this.log(`fatal: group commit failed: ${error.message}`);
+      this.log(`fatal: ${what}: ${error.message}`);
       (opts.onFatal ?? ((e: Error) => { console.error(`[cafe] fatal: ${e.message}`); process.exit(70); }))(error);
     };
+    this.store.onGroupFailed = fatal("group commit failed");
+    this.store.onFatal = fatal("event log invariant");
     // Round 93: the search index catches up after commits; it names agents by their current address.
     this.store.searchAddressOf = (agentId) => this.registry?.get(agentId)?.address ?? agentId;
     this.facts = this.store.orderFacts;
     try {
       this.operatorKeyDigest = loadOperatorDigest(opts.home, this.store, opts.log ?? ((m) => console.error(`[cafe] ${m}`)));
       this.hostId = this.store.hosts.getHostIdentityByHost(this.host)?.hostId ?? this.host;
+      // #319 v16 §3.3 (rev.4 I-B): a Root's `thread_hosts` must cover every Thread before its first
+      // write (a backfill again if the home ran as a child since); a child stops claiming that.
+      this.store.threadHosts.setSelf(this.host, this.hostId);
+      this.store.threadHosts.parentHostOf = (threadId) => this.parentOrderHost(threadId);
+      this.store.prepareThreadHosts(this.isRoot);
+      // #319 v16 §3.1: this Store may now open the event log; the epoch opens with the run's first event.
+      this.store.armLog();
       this.rootHostId = this.isRoot ? this.hostId : this.store.getKv<string>("rootHostId");
       this.rootBindings = new Map((this.store.getKv<HostIdentity[]>("rootHostBindings") ?? []).map((binding) => [binding.hostId, binding]));
       this.rosterBook = new RosterBook(this.store, (m) => this.log(m));
@@ -696,7 +730,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         meta: (threadId) => this.metaOf(threadId),
         addressOf: (agentId) => this.registry.get(agentId)?.address ?? agentId,
         retentionDays: () => this.config.retention.days,
-        prune: (days) => this.prune(days, false),
+        prune: (days) => {
+          this.prune(days, false);
+          // §3.5: tombstones older than the retention horizon go with the sweep (kept forever when off).
+          this.store.pruneTombstones(Date.now() - days * 24 * 3600_000);
+        },
+        expirePending: (days) => {
+          const removed = this.store.transaction(() => this.store.pending.expire(Date.now(), days));
+          if (!removed) return;
+          this.replicationStats.pendingExpired += removed;
+          this.log(`dropped ${removed} staged event(s) whose evidence never arrived (replication.pending_expired)`);
+        },
         stopped: () => this.stopped,
         log: (message) => this.log(message),
       });
@@ -746,7 +790,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         // does (and as the pending replay does). With `skipTrack: true` a reply that a position pull
         // brought before its live push never reached the owner's tracking, the push was then a
         // duplicate, and the Order never closed (the replication-cursor/direct-links stress flakes).
-        apply: (env, from) => this.recordEvent(env, { from: (from as Peer | undefined) ?? (this.isRoot ? undefined : this.uplink), skipTrack: !this.tracking.has(env.orderId) }),
+        apply: (env, from) => {
+          const link = (from as Peer | undefined) ?? (this.isRoot ? undefined : this.uplink);
+          return this.applyReceived(env, { from: link, skipTrack: !this.tracking.has(env.orderId) }, (link?.meta.host as string | undefined) ?? "pull");
+        },
         fetch: async (args) => {
           const peer = this.replicationPeer();
           if (!peer) throw new Error("no root link to pull from");
@@ -802,6 +849,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (identity.host !== this.host) throw new Error(`Host identity slug ${identity.host} does not match this Daemon (${this.host})`);
     this.store.hosts.putHostIdentity(identity);
     this.hostId = identity.hostId;
+    this.store.threadHosts.setSelf(identity.hostId);
     if (this.isRoot) {
       this.rootHostId = identity.hostId;
       this.store.setKv("rootHostId", identity.hostId);
@@ -1432,6 +1480,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // A Root shutting down does not mark its children's Agents offline: they may keep working over direct links.
     if (peer.meta.kind === "daemon" && peer.meta.host && !this.stopped) {
       const host = peer.meta.host as string;
+      // rev.5 M-2: a reconnect registers the new link before the old one closes; only the link's own
+      // entries go.
+      const hostId = peer.hostIdentity?.hostId;
+      if (hostId && this.childByHostId.get(hostId) === peer) this.childByHostId.delete(hostId);
       if (this.children.get(host) === peer) {
         this.children.delete(host);
         const rec = this.daemonRecords.get(host);
@@ -3003,6 +3055,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (pinged) {
       // A connection that no longer answers: close it, so a machine that is in fact alive reconnects.
       this.children.delete(host);
+      const hostId = pinged.hostIdentity?.hostId;
+      if (hostId && this.childByHostId.get(hostId) === pinged) this.childByHostId.delete(hostId);
       pinged.close();
     }
     this.forgotten.set(host, Date.now());
@@ -4400,12 +4454,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const env = this.localEnvelope(t.order, { type: "order.assigned", assignment });
     const witness: AssignmentAppendWitness = { state: "unwritten" };
     const proof = this.assignmentProof(assignment, t.creation, env);
+    // #319 v16 §3.1 (rev.4 M2 #5): before the unit's first write (the variant below), not just
+    // before the event: opening the epoch may commit the group, which must not split this operation.
+    this.store.ensureLogOpen();
     try {
       // Round 97 (#319 v13 §3.7): only a per-target variant (a split body, a filtered history) is a
       // private record; the plain Order is rebuilt from its creation event.
       if (order !== t.order) this.store.ownerDelivery.put("assignment", assignment.assignmentId, order.threadId, order);
       const written = this.writeRecordedEvent(env, {}, witness);
-      if (written.kind !== "appended") return;
+      if (!("env" in written) || written.kind !== "stored") return;
       t.assignments.set(agentId, proof);
       this.consumeRecordedEvent(written, {});
     } catch (error) {
@@ -4595,7 +4652,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     });
     this.onHostEvents(peer, (env) => {
       this.linkTable.touch(peer);
-      this.recordEvent(env, { from: peer });
+      this.applyReceived(env, { from: peer }, peer.meta.host as string | undefined);
     });
   }
 
@@ -4610,7 +4667,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         try {
           apply(env);
         } catch (err) {
-          this.log(`event ${env?.eventId ?? "?"} from ${peer.meta.host ?? "a Host"} was not applied: ${(err as Error).message}`);
+          // #319 v16 §3.4: only a retryable failure gets here (`applyReceived` counts the rest);
+          // protocol 4 has no link position, so the position pull brings the event again.
+          this.log(`event ${env?.eventId ?? "?"} from ${peer.meta.host ?? "a Host"} was not applied (retried by the pull): ${(err as Error).message}`);
         }
       }
     });
@@ -5259,14 +5318,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Event ids already recorded by this process (the fast idempotence check in `recordEvent`). */
   private seen = new Set<string>();
-  /**
-   * #319: ids in `seen` that were orphans — events for a Thread this Host did not know yet, so
-   * nothing durable happened for them. They stay in `seen` (an echo of the same orphan over another
-   * link is still dropped while the Thread is unknown), but once the Thread exists a redelivery is
-   * applied instead of being dropped as a duplicate: otherwise a reply that arrived before its
-   * creation (a plaintext push, a reconnect replay) was lost for good.
-   */
-  private orphanEvents = new Set<string>();
   /** When this daemon process started (ms); the *SinceStart metrics count from here. */
   readonly startedAt = Date.now();
   /** Historical rows the schema-4 step repaired when this daemon opened its home (`Store.schemaV4`). */
@@ -5550,11 +5601,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (this.seen.size > 50_000) this.seen = new Set([...this.seen].slice(-25_000));
   }
 
-  private rememberOrphan(eventId: string): void {
-    this.orphanEvents.add(eventId);
-    if (this.orphanEvents.size > 10_000) this.orphanEvents = new Set([...this.orphanEvents].slice(-5_000));
-  }
-
   private missingClarificationEvidence(env: ThreadEnvelope, answer: Order): MissingEventAuthority | undefined {
     const proof = answer.parentOwnerAttestation;
     const recipient = answer.clarificationRecipient;
@@ -5747,12 +5793,73 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /** Entry point for every event, local or relayed. Idempotent on eventId. */
-  recordEvent(env: ThreadEnvelope, opts: RecordEventOptions = {}): void {
+  recordEvent(env: ThreadEnvelope, opts: RecordEventOptions = {}): RecordOutcome {
     const result = this.writeRecordedEvent(env, opts);
-    if ("env" in result) this.consumeRecordedEvent(result, opts);
+    if (!("env" in result)) return result;
+    if (!opts.received) this.consumeRecordedEvent(result, opts);
+    else {
+      // §3.4 (rev.3 M8, N34): the event is committed. Publication, the owner's acceptance and the
+      // replay of what waited for it are logged when they fail, never retried by redelivery: a
+      // redelivery is consumed as held and would not run them either.
+      try {
+        this.consumeRecordedEvent(result, opts);
+      } catch (error) {
+        this.replicationStats.afterCommitFailed++;
+        this.log(`event ${env.eventId} is stored; what follows its commit failed: ${(error as Error).message}`);
+      }
+    }
+    return { kind: result.kind === "stored" ? "stored" : "consumed" };
   }
 
-  private writeRecordedEvent(env: ThreadEnvelope, opts: RecordEventOptions, witness?: AssignmentAppendWitness): WrittenEvent | { kind: "skipped" | "staged" } {
+  /**
+   * #319 v16 §3.4: apply one event received over a Host link or a pull and classify the result. A
+   * deterministic refusal (a failed validation, a storage conflict) is an outcome, counted per code;
+   * only a failure a later attempt may get past (storage, a stop, a wiring invariant, an
+   * unclassified error, a full pending table toward the Root) throws.
+   */
+  private applyReceived(env: ThreadEnvelope, opts: RecordEventOptions, peerName?: string): RecordOutcome {
+    try {
+      const outcome = this.recordEvent(env, { ...opts, received: true });
+      if (outcome.kind === "rejected") this.countSkipped(outcome.code);
+      return outcome;
+    } catch (error) {
+      const failure = classifyRecordFailure(error, this.isRoot);
+      if (failure.kind === "rejected") {
+        this.countSkipped(failure.code);
+        this.log(`event ${env?.eventId ?? "?"} from ${peerName ?? "a Host"} rejected (${failure.code}): ${(error as Error).message}`);
+        return failure;
+      }
+      if (failure.reason === "pending_full") this.replicationStats.pendingFull++;
+      const key = peerName ?? "?";
+      this.replicationStats.stalled.set(key, (this.replicationStats.stalled.get(key) ?? 0) + 1);
+      throw error;
+    }
+  }
+
+  private orphanExpired(env: ThreadEnvelope): boolean {
+    const days = this.config.retention.days;
+    if (!days || env.event?.type === "order.created" || env.event?.type === "order.replaced") return false;
+    return env.at < Date.now() - days * 24 * 3600_000 && !this.metaOf(env.threadId);
+  }
+
+  private countSkipped(code: string): void {
+    this.replicationStats.skipped.set(code, (this.replicationStats.skipped.get(code) ?? 0) + 1);
+  }
+
+  /** #319 v16 §3.4/§4.9: the replication counters `/api/health` shows (stage 1: protocol 4). */
+  replicationHealth() {
+    return {
+      skipped: Object.fromEntries(this.replicationStats.skipped),
+      stalled: Object.fromEntries(this.replicationStats.stalled),
+      pendingFull: this.replicationStats.pendingFull,
+      pendingExpired: this.replicationStats.pendingExpired,
+      originSeqReused: this.store.originSeqReused,
+      afterCommitFailed: this.replicationStats.afterCommitFailed,
+      fanout: { ...this.fanoutStats },
+    };
+  }
+
+  private writeRecordedEvent(env: ThreadEnvelope, opts: RecordEventOptions, witness?: AssignmentAppendWitness): WrittenEvent | RecordOutcome {
     if (opts.from?.hostIdentity && !ThreadEnvelope.safeParse(env).success) {
       throw new RpcError("bad_request", "invalid authenticated thread event");
     }
@@ -5761,12 +5868,25 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         throw new RpcError("bad_identity", "event source differs from the authenticated Host");
       }
     }
-    if (this.stopped) return { kind: "skipped" };
-    if (this.seen.has(env.eventId)) {
-      // A remembered orphan is retried once its Thread is known; any other remembered id is done.
-      if (!this.orphanEvents.has(env.eventId) || !this.metaOf(env.threadId)) return { kind: "skipped" };
-      this.orphanEvents.delete(env.eventId);
+    // §3.4 (rev.2): a stop is not a skip for a link — the event was not applied and must come again.
+    if (this.stopped) {
+      if (opts.received) throw new Stopped();
+      return { kind: "consumed" };
     }
+    // `seen` holds only events stored here or already held (N9), so a hit is done.
+    if (this.seen.has(env.eventId)) return { kind: "consumed" };
+    // §3.4 (rev.2 I6, N22): a received event this Host holds already (after a restart `seen` is
+    // empty) is consumed by one key read — no write, no metadata update, no publication.
+    if (opts.received && this.store.replication.holds(env.eventId)) {
+      this.rememberEvent(env.eventId);
+      return { kind: "consumed" };
+    }
+    // §3.5 (rev.3 I1): a tombstone refuses what its deletion covered (written by then, within its
+    // snapshot) before it can be staged, written or rebuild the Thread; anything later is stored.
+    if (this.store.tombstoned(env)) return { kind: "rejected", code: "tombstoned" };
+    // §3.5: with retention on, an event older than the horizon for a Thread unknown here is refused,
+    // never staged (a creation is exempt: a long-lived Thread joined late must still be built).
+    if (this.orphanExpired(env)) return { kind: "rejected", code: "orphan_expired" };
     // v4-20: any event a Host emitted is news from it — but a replayed old event is not fresh news,
     // so the time is the earlier of now and the event's own time (throttled, never moves back).
     this.noteHostSeen(env.host, false, Math.min(Date.now(), env.at));
@@ -5778,7 +5898,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (opts.from?.hostIdentity) {
       const missing = this.missingAssignmentEvidence(env);
       if (missing) {
-        if (event.type === "order.heartbeat") return { kind: "skipped" };
+        if (event.type === "order.heartbeat") return { kind: "consumed" };
         this.store.stagePendingEvent(env, missing);
         return { kind: "staged" };
       }
@@ -5788,15 +5908,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     const closed = this.closingEvent(env.threadId, env.orderId);
     const authenticatedReplay = !!opts.from?.hostIdentity || opts.replaying === true;
-    if (closed && !allowsEventAfterClose(env, closed, authenticatedReplay)) return { kind: "skipped" };
+    if (closed && !allowsEventAfterClose(env, closed, authenticatedReplay)) return { kind: "consumed" };
     const tracking = this.tracking.get(env.orderId);
     const targetAlreadyFailed = !opts.skipTrack && tracking?.state.status === "open" && "agentId" in event &&
       typeof event.agentId === "string" && tracking.state.targets.get(event.agentId) === "failed";
     const disposition = prepareEventDisposition(event, targetAlreadyFailed);
-    if (disposition === "skip") return { kind: "skipped" };
-    let kind: WrittenEvent["kind"] = disposition === "live-only" ? "live-only" : "unlogged";
+    if (disposition === "skip") return { kind: "consumed" };
     const rememberAfterAppend = event.type === "order.created" || event.type === "order.assigned" || event.type === "order.replaced" || event.type === "order.routed";
-    if (!rememberAfterAppend) this.rememberEvent(env.eventId);
 
     let replacementAppended = false;
     if (event.type === "order.replaced") {
@@ -5805,6 +5923,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       const prior = this.metaOf(env.threadId);
       const file = prior?.file ?? this.store.threadFile(env.threadId, event.order.createdAt);
+      // #319 v16 §3.1: the log epoch opens before the unit that inserts the event (and only for an
+      // event that is inserted: a held, refused or live-only one opens nothing).
+      this.store.ensureLogOpen();
       // Appended before `finishTracking` below, which may append the previous Order's own events.
       this.appendEvent(file, env);
       replacementAppended = true;
@@ -5817,14 +5938,23 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const cachedBefore = creating ? this.metas.get(env.threadId) : undefined;
     const restoreMeta = creating ? (cachedBefore ? structuredClone(cachedBefore) : null) : undefined;
     let meta = this.updateMeta(env);
-    // #319: no Thread for it here yet, so nothing below can write it. It stays remembered (echoes are
-    // still dropped) but marked, so a redelivery after the creation lands. Heartbeats only renew a
-    // lease and are never worth a retry.
-    if (!meta && disposition !== "live-only" && !rememberAfterAppend) this.rememberOrphan(env.eventId);
+    if (!meta && disposition !== "live-only") {
+      // #319 v16 §3.4 (rev.2 M9): no Thread for it here yet, so nothing can write it — an orphan
+      // (a reply that arrived before its creation). It is never remembered as seen, so a later
+      // delivery after the creation lands. An authenticated (TLS) one waits for its Order in
+      // `pending_events` (ADR-0009); a plaintext one is refused, to come again in causal order.
+      if (opts.from?.hostIdentity) {
+        this.store.stagePendingEvent(env, { kind: "order", id: env.orderId });
+        return { kind: "staged" };
+      }
+      return { kind: "rejected", code: "orphan" };
+    }
+    // `seen` holds stored (or held) events only; a live-only heartbeat is remembered so an echo of
+    // it is not published twice. Creations, routes and assignments are remembered after their append.
+    if (!rememberAfterAppend) this.rememberEvent(env.eventId);
     // Round 97 (#319 v13 §3.2): nothing durable to do for a live-only event — no transaction at all
     // (each heartbeat used to open an empty BEGIN IMMEDIATE/COMMIT).
-    if (disposition === "live-only") return { kind, env, meta, tracking };
-    let appended = false;
+    if (disposition === "live-only") return { kind: "live-only", env, meta, tracking };
     // Round 93 (events/journal core §3.4): everything durable below is one transaction — one commit
     // per recorded event instead of ~4. The export reaches the file after COMMIT (Store.afterCommit)
     // and publication follows in `consumeRecordedEvent`, so a subscriber never sees an uncommitted
@@ -5849,7 +5979,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // Heartbeats renew leases and remain visible live. Recovery only needs durable acks.
       if (disposition === "persist") {
         if (!replacementAppended) this.appendEvent(meta.file, env);
-        appended = true;
         // Round 96 (#319 v12 A1): decided on a failed close from `events`, cleared when the row
         // leaves that failed Order; any other event costs nothing here.
         try {
@@ -5872,6 +6001,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         this.scheduleMeta(meta);
       }
     };
+    this.store.ensureLogOpen();
     try {
       this.store.group(durable);
     } catch (error) {
@@ -5880,7 +6010,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // set only below, after COMMIT. A throw after the replacement's own commit is told apart by
       // the authority, as before.
       if (!rememberAfterAppend) this.seen.delete(env.eventId);
-      this.orphanEvents.delete(env.eventId);
       const landed = !!meta && !!this.store.findEventById(meta.file, env.eventId);
       if (witness && landed) witness.state = "appended";
       if (restoreMeta !== undefined && !landed) {
@@ -5889,19 +6018,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       throw error;
     }
-    if (appended) {
-      kind = "appended";
-      if (witness) witness.state = "appended";
-      if (rememberAfterAppend) this.rememberEvent(env.eventId);
-    }
-    return { kind, env, meta, tracking };
+    // A Thread that exists and an event to persist: the unit appended it (or threw above).
+    if (witness) witness.state = "appended";
+    if (rememberAfterAppend) this.rememberEvent(env.eventId);
+    return { kind: "stored", env, meta: meta!, tracking };
   }
 
   private consumeRecordedEvent({ env, meta, tracking }: WrittenEvent, opts: RecordEventOptions): void {
     // Round 93 (review): publication must follow the commit; a nested publish inside an open
     // transaction is a programming error, not a state to tolerate.
     // Round 93 group commit: inside the group, publication runs but its bytes wait at the gate.
-    if (this.store.inTransaction && !this.store.inGroup) throw new Error(`publication inside an open transaction: ${env.eventId}`);
+    if (this.store.inTransaction && !this.store.inGroup) throw new InvariantError("publication_in_transaction", `publication inside an open transaction: ${env.eventId}`);
     this.publishRecordedEvent(env, meta, opts);
     const event = env.event;
     if (tracking && event.type === "order.replied") this.acceptAgentFinal(tracking, env);
@@ -6075,28 +6202,68 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return parent;
   }
 
-  /** Root: forward an event to every Host taking part in the Thread, except where it came from. */
+  /**
+   * Root: forward an event to every Host taking part in the Thread, except where it came from.
+   *
+   * #319 v16 §3.3 (rev.3 M9, rev.4 I-B/M5, rev.5 B): the Hosts are the durable `thread_hosts` (cache
+   * and this transaction's journal; the fan-out runs before the group's COMMIT) united with today's
+   * in-memory sources — the targets' current Hosts in the registry, the Thread's creator Host and
+   * the parent Order's Host — so it never sends less than before, and a Root that restarted sends
+   * before any Agent registers. Keys resolve to child links and the links are de-duplicated, so a
+   * child named by its hostId and by its name gets one frame.
+   */
   private fanOutToChildren(env: ThreadEnvelope, from?: Peer, parentHost?: string): void {
     const meta = this.metas.get(env.threadId);
-    const hosts = new Set<string>();
-    if (parentHost) hosts.add(parentHost);
+    const peers = new Set<Peer>();
+    const add = (key: string | undefined): Peer | undefined => {
+      if (!key || key === this.host || key === this.hostId) return undefined;
+      const child = this.children.get(key) ?? this.childByHostId.get(key);
+      if (!child || child === from || child.isClosed) return undefined;
+      peers.add(child);
+      return child;
+    };
+    for (const key of this.store.threadHosts.hostsOf(env.threadId)) add(key);
+    const durable = new Set(peers);
+    add(parentHost);
     if (meta) {
-      hosts.add(meta.from.host);
+      add(meta.from.host);
       for (const id of meta.targets) {
-        const r = this.registry.get(id);
-        if (r) hosts.add(r.host);
+        const child = add(this.registry.get(id)?.host);
+        if (!child || durable.has(child)) continue;
+        // Reached through the registry alone: expected between routing and assignment; a target
+        // already assigned here without a row means a gap in the backfill or the write rules.
+        this.fanoutStats.registryOnly++;
+        if (this.store.hasAssignmentTo(env.threadId, id)) this.fanoutStats.registryAssignedNoRow++;
       }
     }
-    hosts.delete(this.host);
-    for (const h of hosts) {
-      const child = this.children.get(h);
-      if (child && child !== from) {
-        child.notifyBatched(Methods.threadEvents, publishedJson(env));
-        let hinted = this.replicationHints.get(h);
-        if (!hinted) this.replicationHints.set(h, (hinted = new Set()));
-        hinted.add(env.threadId);
-      }
+    if (!peers.size) return;
+    const wire = publishedJson(env);
+    for (const child of peers) {
+      child.notifyBatched(Methods.threadEvents, wire);
+      // rev.5 M-3: hints are keyed by the link's name, the key `sendReplicationHints` looks up.
+      const name = child.meta.host as string;
+      let hinted = this.replicationHints.get(name);
+      if (!hinted) this.replicationHints.set(name, (hinted = new Set()));
+      hinted.add(env.threadId);
     }
+  }
+
+  /**
+   * #319 v16 §3.3 (I6): the Host of a Thread's parent Order (its creation's `eventHostId ?? host`), or
+   * undefined for a top-level Thread. Remembered once found; a parent not held yet is asked again.
+   */
+  private parentOrderHost(threadId: string): string | undefined {
+    const known = this.parentHosts.get(threadId);
+    if (known) return known;
+    const meta = this.metaOf(threadId);
+    if (!meta?.parentThreadId || !meta.parentOrderId) return undefined;
+    const parentMeta = this.metaOf(meta.parentThreadId);
+    const creation = parentMeta && this.facts.creation(parentMeta.file, meta.parentOrderId);
+    const host = creation ? creation.eventHostId ?? creation.host : undefined;
+    if (!host) return undefined;
+    if (this.parentHosts.size >= 4096) this.parentHosts.delete(this.parentHosts.keys().next().value!);
+    this.parentHosts.set(threadId, host);
+    return host;
   }
 
   /** Round 97 (v13 D1): Root, once per retry tick — tell each child which Threads it was pushed. */
@@ -6369,6 +6536,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const prev = this.children.get(host);
     if (prev && prev !== peer) prev.close();
     this.children.set(host, peer);
+    if (peer.hostIdentity) this.childByHostId.set(peer.hostIdentity.hostId, peer);
     this.forgotten.delete(host);
     peer.meta.host = host;
     const now = Date.now();
@@ -6416,6 +6584,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         const held = new Map(mine.map(({ originHost, maxSeq }) => [originHost, maxSeq]));
         // Positions reached: rows, or consumed and legitimately skipped (the cursor).
         for (const { originHost, seq } of this.store.replication.reachedOf(item.threadId)) held.set(originHost, Math.max(held.get(originHost) ?? 0, seq));
+        // rev.6 I-1: a Thread absent here (deleted, tombstoned) whose history a pull already judged.
+        for (const [originHost, seq] of this.replication.absentReached(item.threadId)) held.set(originHost, Math.max(held.get(originHost) ?? 0, seq));
         if ([...theirs].some(([origin, seq]) => own.has(origin) && seq > (held.get(origin) ?? 0))) behind.push({ threadId: item.threadId, origins: [...theirs].map(([originHost, maxSeq]) => ({ originHost, maxSeq })) });
       }
       if (behind.length) {
@@ -6463,7 +6633,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         throw new RpcError("bad_assignment", "relay owner does not match the authenticated Host");
       }
     }, (order, agentId, proof) => this.deliver(order, agentId, proof));
-    this.onHostEvents(peer, (env) => this.recordEvent(env, { from: peer }));
+    this.onHostEvents(peer, (env) => this.applyReceived(env, { from: peer }, peer.meta.host as string | undefined));
     peer.on("agent/kick", (x: { agentId: string }) => this.kick(x.agentId));
     peer.on("thread/children", (p: { threadId: string; limit: number; beforeId?: string }) => {
       if (typeof p.threadId !== "string") throw new RpcError("bad_request", "threadId is required");
@@ -6895,7 +7065,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         throw new RpcError("bad_assignment", "relay targets a different Host");
       }
     }, (order, agentId, proof) => this.deliverLocal(order, agentId, proof));
-    this.onHostEvents(peer, (env) => this.recordEvent(env, { from: peer }));
+    this.onHostEvents(peer, (env) => this.applyReceived(env, { from: peer }, peer.meta.host as string | undefined));
     // Round 89 (#319 v6 P2.2): the Root pulls a Thread's events from this child by position
     // (child→Root), and asks which Threads this child wrote while the link was down.
     peer.on(Methods.threadEventsSince, (x) => this.eventsSincePage(x));

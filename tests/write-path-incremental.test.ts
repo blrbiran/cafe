@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { threadParticipantsFromEvents, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
+import { openStore } from "./harness/store.ts";
 
 /**
  * Round 91 (#319 v8 A2/A3): the write path no longer rescans or rewrites what did not change.
@@ -25,7 +26,7 @@ const at = 1_700_000_000_000;
 
 function fresh(): Store {
   const home = mkdtempSync(join(tmpdir(), "cafe-writepath-"));
-  const store = new Store(home);
+  const store = openStore(home);
   cleanups.push(() => { store.close(); rmSync(home, { recursive: true, force: true }); });
   return store;
 }

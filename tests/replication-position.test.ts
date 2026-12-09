@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
-import { Store } from "../packages/daemon/src/store.ts";
 import { tempDir } from "./helpers.ts";
+import { openStore } from "./harness/store.ts";
 
 /**
  * Round 86 (#319 Phase 2): replication position.
@@ -21,7 +21,7 @@ afterEach(() => { while (cleanups.length) cleanups.pop()!(); });
 
 function scratch() {
   const home = tempDir(cleanups, "cafe-origin-");
-  return new Store(home);
+  return openStore(home);
 }
 
 const created = (threadId = "t1", orderId = "o1", host = "h1"): ThreadEnvelope => ({

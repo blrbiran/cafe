@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
 import { tempDir } from "./helpers.ts";
+import { openStore } from "./harness/store.ts";
 
 /**
  * Round 90 (#319 v7 A2/A3): the derived tables (`events_totals`, `origin_seq_max`) must equal a
@@ -15,7 +16,7 @@ afterEach(() => { while (cleanups.length) cleanups.pop()!(); });
 
 function scratch() {
   const home = tempDir(cleanups, "cafe-totals-");
-  const store = new Store(home);
+  const store = openStore(home);
   cleanups.push(() => store.close());
   return store;
 }

@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
-import { Store } from "../packages/daemon/src/store.ts";
+import { openStore } from "./harness/store.ts";
 
 /**
  * Round 93 (events/journal core, docs/superpowers/specs/2026-12-08-events-journal-core-design.md §4):
@@ -29,7 +29,7 @@ const ids = (file: string) => readFileSync(file, "utf8").split("\n").filter(Bool
 
 describe("events/journal core (Round 93)", () => {
   it("exports only after the outermost transaction commits, and never after a rollback", async () => {
-    const store = new Store(home());
+    const store = openStore(home());
     const file = store.threadFile("t1", at);
     store.transaction(() => {
       store.appendEvent(file, created());
@@ -50,7 +50,7 @@ describe("events/journal core (Round 93)", () => {
   });
 
   it("rolls a failed nested step back to its savepoint and keeps the outer writes", async () => {
-    const store = new Store(home());
+    const store = openStore(home());
     const file = store.threadFile("t1", at);
     let after = 0;
     store.transaction(() => {

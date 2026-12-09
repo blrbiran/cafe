@@ -15,6 +15,7 @@ async function bigThread(n: number) {
   cleanup.push(d.stop);
   const now = Date.now();
   const file = d.daemon.store.threadFile("big", now);
+  d.daemon.store.ensureLogOpen();
   const at = (i: number) => now + i;
   d.daemon.store.appendEvent(file, { eventId: id(0), threadId: "big", orderId: "o1", host: "sa1", at: at(0), event: { type: "order.created", order: { body: "q" } } } as unknown as ThreadEnvelope);
   for (let i = 1; i < n - 1; i++) {

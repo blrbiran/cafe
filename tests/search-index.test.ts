@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store } from "../packages/daemon/src/store.ts";
 import { closed, envelope, heartbeat, replied, type EventInput } from "./fixtures/envelopes.ts";
+import { openStore } from "./harness/store.ts";
 
 // #67: indexEvent wrote a `search_indexed` row for every event, heartbeats included — 2.9–4.6× the
 // cost of the JSONL append itself, for text nobody can search.
@@ -14,7 +15,7 @@ afterEach(() => {
 function store(): Store {
   const d = mkdtempSync(join(tmpdir(), "cafe-idx-"));
   dirs.push(d);
-  return new Store(d);
+  return openStore(d);
 }
 
 const at = Date.now();

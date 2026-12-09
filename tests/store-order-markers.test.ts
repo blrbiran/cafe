@@ -5,6 +5,7 @@ import { orderReplyView, type ThreadEnvelope, type ThreadEventBody } from "@cafe
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Store } from "../packages/daemon/src/store.ts";
 import { FIXTURE_AT, envelope } from "./fixtures/envelopes.ts";
+import { openStore } from "./harness/store.ts";
 
 const at = FIXTURE_AT;
 const threadId = "marker-thread";
@@ -29,7 +30,7 @@ let dir: string;
 let store: Store;
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "cafe-order-markers-"));
-  store = new Store(join(dir, "db"));
+  store = openStore(join(dir, "db"));
 });
 afterEach(() => {
   store.close();

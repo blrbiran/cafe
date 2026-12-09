@@ -1,5 +1,6 @@
 import type { ThreadEnvelope } from "@cafe/protocol";
 import type { Store } from "./store.ts";
+import type { RecordOutcome } from "./record-outcome.ts";
 
 /**
  * Round 89 (#319 v6 P2.2): replication by position, replacing the time-window guess.
@@ -27,9 +28,9 @@ export interface ReplicationDeps {
   /**
    * Apply one received envelope. Idempotent on `eventId`; never renumbers the origin. Round 97 (v13
    * review #5/#8): `from` is the link the page came over, so the receiver applies the same source
-   * checks as for a pushed event.
+   * checks as for a pushed event. #319 v16 §3.4: returns the outcome; throws only a retryable failure.
    */
-  apply(env: ThreadEnvelope, from?: unknown): void;
+  apply(env: ThreadEnvelope, from?: unknown): RecordOutcome;
   log(message: string): void;
 }
 
@@ -47,6 +48,15 @@ interface PullResult {
 export class Replication {
   /** Events per request: a long outage must not become one frame. */
   static readonly PAGE = 500;
+  /** Entries `rejectedWhileAbsent` keeps (rev.6 I-1); dropping one costs one more pull, no event. */
+  static readonly ABSENT_MAX = 10_000;
+  /**
+   * #319 v16 §4.6 (rev.6 I-1): per `thread|origin`, the highest position a pull moved past while the
+   * Thread did not exist here (every event of such a page is rejected or staged). Positions are not
+   * written for an absent Thread, so this is what stops the next pull, and the Root's comparison,
+   * from fetching the same judged history again in this run. Cleared when the Thread exists.
+   */
+  private readonly rejectedWhileAbsent = new Map<string, number>();
 
   readonly deps: ReplicationDeps;
 
@@ -137,6 +147,22 @@ export class Replication {
     return persistent;
   }
 
+  /** rev.6 I-1: the positions pulls moved past for a Thread that is absent here (empty once it exists). */
+  absentReached(threadId: string): Map<string, number> {
+    const out = new Map<string, number>();
+    if (!this.rejectedWhileAbsent.size) return out;
+    for (const [key, seq] of this.rejectedWhileAbsent) {
+      const bar = key.lastIndexOf("|");
+      if (key.slice(0, bar) === threadId) out.set(key.slice(bar + 1), seq);
+    }
+    return out;
+  }
+
+  private forgetAbsent(threadId: string): void {
+    if (!this.rejectedWhileAbsent.size) return;
+    for (const key of [...this.rejectedWhileAbsent.keys()]) if (key.slice(0, key.lastIndexOf("|")) === threadId) this.rejectedWhileAbsent.delete(key);
+  }
+
   /**
    * Pull one Thread, comparing what we hold with what the peer reported.
    *
@@ -154,6 +180,9 @@ export class Replication {
     const store = this.deps.store;
     const held = new Map(store.replication.originsOf(threadId).map(({ originHost, maxSeq }) => [originHost, maxSeq]));
     const applied = store.replication.appliedOf(threadId);
+    // rev.6 I-1: an absent Thread starts past what an earlier pull of this run already judged.
+    if (store.threads.exists(threadId)) this.forgetAbsent(threadId);
+    else for (const [originHost, seq] of this.absentReached(threadId)) if (seq > (applied.get(originHost) ?? 0)) applied.set(originHost, seq);
     const reported = new Map((peerOrigins ?? []).map(({ originHost, maxSeq }) => [originHost, maxSeq]));
     // `excludeOrigin` filters the *held* set only: an origin the peer explicitly reports may be a
     // row we have never seen, even on a Host whose name matches ours in a test topology.
@@ -182,6 +211,9 @@ export class Replication {
       for (const { page, originHost } of pages) if (!page.events.length || page.done) done.add(originHost);
       if (!merged.length) break;
       const advanced = new Map<string, number>();
+      /** rev.6 I-2: per origin, the lowest position refused because the Thread did not exist yet. */
+      const orphanAt = new Map<string, number>();
+      const heldThisPage: Array<[string, number]> = [];
       for (const { env, originHost } of merged) {
         const origin = env.originHost ?? originHost;
         if (source.onlyOrigins && !source.onlyOrigins.has(origin)) {
@@ -192,21 +224,51 @@ export class Replication {
           continue;
         }
         // Round 97: a pull that fills a hole starts below rows this Host already holds. Those are
-        // positions reached, not events to apply again: the in-memory duplicate set is empty after a
-        // restart, and a held row stored in another Host's encoding would be an "event ID conflict"
-        // that aborts the whole pull (found by the multi-Host stress).
-        if (!store.replication.holds(env.eventId)) this.deps.apply(env, source.from);
+        // positions reached, not events to apply again. #319 v16 §3.4 (N22): the apply path itself
+        // consumes a held event with one key read (no write, no publication), before anything else.
+        const outcome = this.deps.apply(env, source.from);
         processed++;
-        if ((env.originSeq ?? 0) > 0) advanced.set(origin, Math.max(advanced.get(origin) ?? 0, env.originSeq!));
-        held.set(origin, Math.max(held.get(origin) ?? 0, env.originSeq ?? 0));
+        const seq = env.originSeq ?? 0;
+        if (seq > 0) advanced.set(origin, Math.max(advanced.get(origin) ?? 0, seq));
+        if (outcome.kind === "rejected" && (outcome.code === "orphan" || outcome.code === "orphan_expired") && seq > 0) {
+          orphanAt.set(origin, Math.min(orphanAt.get(origin) ?? seq, seq));
+        }
+        heldThisPage.push([origin, seq]);
       }
-      // One transaction for the page's positions (each advance is two statements).
-      if (advanced.size) store.transaction(() => { for (const [originHost, seq] of advanced) store.replication.advance(threadId, originHost, seq); });
+      // #319 v16 §4.6 (rev.4 C1): positions are written only for a Thread that exists here — for an
+      // absent one `advance` would invent a position row (and bring back what a tombstone removed).
+      const exists = store.threads.exists(threadId);
+      if (exists) {
+        this.forgetAbsent(threadId);
+        // rev.6 I-2: an orphan of this page ordered before the creation that then built the Thread
+        // is not moved past: its origin stops just below it and is fetched again next round.
+        for (const [originHost, first] of orphanAt) {
+          if ((advanced.get(originHost) ?? 0) >= first) advanced.set(originHost, first - 1);
+          done.delete(originHost);
+        }
+        if (advanced.size) store.transaction(() => { for (const [originHost, seq] of advanced) store.replication.advance(threadId, originHost, seq); });
+      } else {
+        for (const [originHost, seq] of advanced) {
+          const key = `${threadId}|${originHost}`;
+          if (seq <= (this.rejectedWhileAbsent.get(key) ?? 0)) continue;
+          this.rejectedWhileAbsent.delete(key);
+          this.rejectedWhileAbsent.set(key, seq);
+          if (this.rejectedWhileAbsent.size > Replication.ABSENT_MAX) this.rejectedWhileAbsent.delete(this.rejectedWhileAbsent.keys().next().value!);
+        }
+      }
+      for (const [originHost, seq] of heldThisPage) {
+        // An event past its origin's cap was not consumed: it does not count as held (rev.6 I-2).
+        const cap = exists ? orphanAt.get(originHost) : undefined;
+        if (cap !== undefined && seq >= cap) continue;
+        held.set(originHost, Math.max(held.get(originHost) ?? 0, seq));
+      }
       // The next page starts after what this page consumed: without this a gap wider than one page
-      // re-asked for the same first page until the peer reported done, which it never did.
+      // re-asked for the same first page until the peer reported done, which it never did. Always,
+      // even for an absent Thread (rev.6 I-1): only the written position depends on the Thread.
       for (const [originHost, seq] of advanced) if (seq > (applied.get(originHost) ?? 0)) applied.set(originHost, seq);
     }
     let complete = true;
+    const present = store.threads.exists(threadId);
     for (const originHost of origins) {
       const position = store.replication.position(threadId, originHost);
       const reached = Math.max(position, held.get(originHost) ?? 0);
@@ -215,7 +277,7 @@ export class Replication {
       // nothing beyond what we hold. A hole it could not fill is not fillable from this link; settle
       // it so the retry loop goes idle instead of asking again every 2 s.
       const max = held.get(originHost) ?? 0;
-      if (done.has(originHost) && (reported.get(originHost) ?? 0) <= max && position < max) {
+      if (present && done.has(originHost) && (reported.get(originHost) ?? 0) <= max && position < max) {
         store.replication.advance(threadId, originHost, max);
       }
     }

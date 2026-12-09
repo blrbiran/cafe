@@ -3,9 +3,9 @@ import { DatabaseSync } from "node:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Store } from "../packages/daemon/src/store.ts";
 import { Peer } from "@cafe/protocol/peer";
 import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { openStore } from "./harness/store.ts";
 
 /**
  * Round 93 group commit (docs/superpowers/specs/2026-12-08-group-commit-design.md, user decision:
@@ -84,7 +84,7 @@ describe("group commit", () => {
 
   it("is fail-stop when SQLite drops the whole grouped transaction under a savepoint (v10 review I1)", () => {
     const dir = mkdtempSync(join(tmpdir(), "cafe-gc-lost-"));
-    const store = new Store(dir);
+    const store = openStore(dir);
     cleanup.push(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
     const failed = vi.fn();
     store.onGroupFailed = failed;

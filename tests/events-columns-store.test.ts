@@ -4,9 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
-import { Store } from "../packages/daemon/src/store.ts";
 import { eventColumns, eventColumnValues } from "../packages/daemon/src/event-columns.ts";
 import { FIXTURE_AT, FIXTURE_HOST, envelope, order, type EventInput } from "./fixtures/envelopes.ts";
+import { openStore } from "./harness/store.ts";
 
 /**
  * Round 85: the columns are an assertion about the json, so they must never disagree with it. This is
@@ -48,7 +48,7 @@ describe("events columns", () => {
   it("every stored row's columns equal the extractor's answer for its json", () => {
     const dir = mkdtempSync(join(tmpdir(), "cafe-cols-"));
     dirs.push(dir);
-    const store = new Store(dir);
+    const store = openStore(dir);
     const file = store.threadFile(T, at);
     for (const e of stream()) store.appendEvent(file, e);
     const db = new DatabaseSync(join(dir, "cafe.db"), { readOnly: true });
@@ -77,12 +77,12 @@ describe("events columns", () => {
       .run(legacy.eventId, T, "o1", 1, legacy.at, host, null, JSON.stringify(legacy));
     db.close();
 
-    const store = new Store(dir);
+    const store = openStore(dir);
     try {
       const first = store.debugEventsColumns(legacy.eventId);
       expect(first).toMatchObject({ type: "order.replied", agent_id: "w", final: 1 });
       store.close();
-      const again = new Store(dir);
+      const again = openStore(dir);
       try {
         expect(again.debugEventsColumns(legacy.eventId)).toEqual(first);
       } finally { again.close(); }
