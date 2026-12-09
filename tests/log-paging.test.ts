@@ -81,7 +81,9 @@ describe("log/page scan budget and relevance (#319 v16 §4.4, N39)", () => {
     const { store } = rootStore();
     commit(store, created("T", "c1"));
     for (let i = 0; i < 3; i++) commit(store, ...Array.from({ length: 300 }, () => replied("T", "root")));
-    const s = sender(store, ["root", "root"]);
+    // The injected clock stands still: only the entry cap ends the page, on any machine (the real
+    // 5 ms budget made this flaky under load).
+    const s = sender(store, ["root", "root"], { now: () => 0 });
     const { peer } = wire();
     s.attach(peer, "fromRoot", ["c1", "c1"]);
     const first = page(s, peer, { mode: "fromRoot", after: 0 });

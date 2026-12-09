@@ -107,7 +107,8 @@ describe("log identity (#319 v16 §4.4, N23)", () => {
     const child = store("c1");
     const r = receiverFor(child, 600);
     const one = connect(first, r);
-    await waitFor(() => one.recv.state === "live" && held(child, "T").length === 20);
+    // A first round from 0 asks for c1's own rows too: its creation arrives with the Root's 20.
+    await waitFor(() => one.recv.state === "live" && held(child, "T").length === 21);
     const old = one.recv.record.pos;
     r.detach(one.link.b);
     // The Root's database is replaced: a new log id, and rowids from its first epoch's base again.
@@ -115,7 +116,7 @@ describe("log identity (#319 v16 §4.4, N23)", () => {
     commit(second, created("U", "c1"), replied("U", "root", "below the old position"));
     const times: number[] = [];
     const two = connect(second, r, "fromRoot", { onPage: () => times.push(Date.now()) });
-    await waitFor(() => held(child, "U").length === 1, 5000);
+    await waitFor(() => held(child, "U").length === 2, 5000);
     expect(two.recv.record.logId).toBe(second.logIdentity().id);
     expect(two.recv.record.pos).toBeLessThan(old);
     // mismatch, then the retry (≥ the delay later), from 0.
@@ -133,9 +134,11 @@ describe("log identity (#319 v16 §4.4, N23)", () => {
     rec.epoch = { n: root.logIdentity().epoch!.n, run: "a-run-the-restore-lost" };
     rec.pos = 10 * 2 ** 32;
     const { recv } = connect(root, r);
-    await waitFor(() => recv.state === "live" && held(child, "T").length === 1);
+    // The reset's round from 0 asks for c1's own rows too (its creation).
+    await waitFor(() => recv.state === "live" && held(child, "T").length === 2);
     expect(recv.record.epoch).toEqual(root.logIdentity().epoch);
     expect(recv.record.gen).toBe(1);
+    expect(recv.record.ownOrigin).toBe(false);
   });
 });
 
@@ -161,8 +164,8 @@ describe("generations (#319 v16 §4.4 rev.8 I-4, N44)", () => {
     expect(answered.result.gen).toBe(0);
     r.reset(rec, rec.logId, rec.epoch);
     link.release();
-    // The stale answer (gen 0) is dropped; the next request (gen 1, after 0) brings the rows.
-    await waitFor(() => held(child, "T").length === 1 && recv.state === "live");
+    // The stale answer (gen 0) is dropped; the next request (gen 1, after 0) brings the rows, c1's own too.
+    await waitFor(() => held(child, "T").length === 2 && recv.state === "live");
     expect(link.toB().filter((f) => f.result).map((f) => f.result.gen)).toEqual([0, 1]);
   });
 
@@ -174,7 +177,7 @@ describe("generations (#319 v16 §4.4 rev.8 I-4, N44)", () => {
     expect(rec.pos).toBe(99);
     r.reset(rec, "L", null);
     r.stop();
-    expect(child.logReceived.all()).toEqual([{ peer: "root", logId: "L", mode: "fromRoot", epochN: null, epochRun: null, pos: 0, priorCursor: null, ownOrigin: false }]);
+    expect(child.logReceived.all()).toEqual([{ peer: "root", logId: "L", mode: "fromRoot", epochN: null, epochRun: null, pos: 0, priorCursor: null, ownOrigin: true }]);
   });
 });
 
@@ -259,6 +262,8 @@ describe("own-origin recovery (#319 v16 §4.4 rev.7 M10, N41)", () => {
     link.a.handleSync("log/page", (params, _peer, reply) => s.handlePage(link.a, params, reply));
     s.attach(link.a, "fromRoot", ["c1", "c1"]);
     link.hold();
+    // A record past its first round (which asks for own rows by itself).
+    r.record("root", "fromRoot").ownOrigin = false;
     const recv = r.attach(link.b, "root", "fromRoot");
     cleanups.push(() => { r.detach(link.b); link.a.closed(); });
     await waitFor(() => link.toB().length === 1);
@@ -313,7 +318,9 @@ describe("own-origin recovery (#319 v16 §4.4 rev.7 M10, N41)", () => {
     expect(held(c1, "T")).toHaveLength(2);
     childIn = receiverFor(c1, 50);
     c1.onBegin = childIn.beginHook;
-    // Down: Root → c1 (fromRoot). Its record starts at 0 anyway here; arming makes it ask for c1's own rows.
+    // Down: Root → c1 (fromRoot). Its record starts at 0 here, as one that finished its first round
+    // would; arming makes it ask for c1's own rows.
+    childIn.record("root", "fromRoot").ownOrigin = false;
     const down = connect(root, childIn);
     await waitFor(() => down.recv.state === "live");
     expect(held(c1, "T")).toHaveLength(2);

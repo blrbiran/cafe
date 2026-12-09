@@ -215,12 +215,6 @@ export interface DaemonOptions {
   /** A managed startup has not yet run the local legacy Order recovery pass. */
   recoveringOrders?: boolean;
   log?: (msg: string) => void;
-  /**
-   * #319 v16 stage 2 (step 2 shim, removed in step 4/5): keep the protocol-4 replication — the push of
-   * stored events on Host links and the position pull — next to log shipping (default on). Tests of
-   * log shipping turn it off, so only the log carries stored events between Hosts.
-   */
-  legacyHostReplication?: boolean;
 }
 
 export interface Timing {
@@ -520,8 +514,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** #319 v16 §4: log shipping — this Host's log to each Host link, and each link's log into it. */
   readonly logSender!: LogSender;
   readonly logReceiver!: LogReceiver;
-  /** #319 v16 stage 2, step 2 shim (removed in step 4/5): the protocol-4 push and pull still run. */
-  private readonly legacyReplication: boolean;
+  /** #319 v16 stage 2 (step 4): the protocol-4 push and pull no longer run; step 5 deletes them. */
+  private readonly legacyReplication = false;
   private replicationBusy = false;
   /** Round 97 (v13 D1): child — Threads with events recorded (or hinted by the Root) since the last position exchange. */
   private readonly replicationTouched = new Set<string>();
@@ -619,7 +613,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.config = opts.config;
     this.version = opts.version ?? "dev";
     this.isRoot = opts.config.mode === "root";
-    this.legacyReplication = opts.legacyHostReplication ?? true;
     // Round 102: a Root's remote records come only from live child links, never from a cache.
     this.remoteRoutesFresh = this.isRoot;
     this.host = opts.config.host;
@@ -4782,7 +4775,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private markBackfill(threadId: string, force = false): void {
-    if ((!force && this.rootOnline) || this.backfill.has(threadId)) return;
+    if (!this.legacyReplication || (!force && this.rootOnline) || this.backfill.has(threadId)) return;
     this.backfill.set(threadId, Date.now());
     this.saveBackfill();
   }
@@ -6071,13 +6064,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private writeRecordedEvent(env: ThreadEnvelope, opts: RecordEventOptions, witness?: AssignmentAppendWitness): WrittenEvent | RecordOutcome {
+    // #319 v16 §4.6 (rev.7 M1): the order of the checks is safeParse → stopped → seen → holds →
+    // identity → tombstone → horizon → orphan → noteHostSeen → evidence. An event this Host holds
+    // already is consumed before its source is judged: a TLS bootstrap brings back rows the Root holds
+    // under an identity that differs from the link's (N42), which are not `bad_identity`.
     if (opts.from?.hostIdentity && !ThreadEnvelope.safeParse(env).success) {
       throw new RpcError("bad_request", "invalid authenticated thread event");
-    }
-    if (opts.from?.hostIdentity && (this.isRoot || opts.from.meta.kind === "peer")) {
-      if (env.eventHostId !== opts.from.hostIdentity.hostId || env.host !== opts.from.meta.host) {
-        throw new RpcError("bad_identity", "event source differs from the authenticated Host");
-      }
     }
     // §3.4 (rev.2): a stop is not a skip for a link — the event was not applied and must come again.
     if (this.stopped) {
@@ -6093,6 +6085,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (opts.received && this.store.replication.holds(env.eventId)) {
       this.rememberEvent(env.eventId);
       return { kind: "consumed" };
+    }
+    if (opts.from?.hostIdentity && (this.isRoot || opts.from.meta.kind === "peer")) {
+      if (env.eventHostId !== opts.from.hostIdentity.hostId || env.host !== opts.from.meta.host) {
+        throw new RpcError("bad_identity", "event source differs from the authenticated Host");
+      }
     }
     // §3.5 (rev.3 I1): a tombstone refuses what its deletion covered (written by then, within its
     // snapshot) before it can be staged, written or rebuild the Thread; anything later is stored.
@@ -6287,11 +6284,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const uiWire = `{"env":${wire}${uiMeta ? `,"meta":${JSON.stringify(uiMeta)}` : ""}}`;
       for (const ui of this.uis) ui.notify(Methods.threadEvent, { env, ...(uiMeta ? { meta: uiMeta } : {}) }, uiWire);
     }
-    // #319 v16 stage 2 (step 2 shim): stored events also travel the log; without the legacy push only
-    // live-only events (heartbeats) use `thread/events` on Host links (step 4 makes that the rule).
-    const hostPush = this.legacyReplication || env.event.type === "order.heartbeat";
-    if (!hostPush) { /* the log carries it */ }
-    else if (this.isRoot) this.fanOutToChildren(env, opts.from, parent?.from.host);
+    // #319 v16 §3.2: stored events reach other Hosts only through the log (framed by the commit hook);
+    // `thread/events` on a Host link carries live-only events (heartbeats) alone.
+    if (env.event.type !== "order.heartbeat") { /* the log carries it */ }
+    else if (this.isRoot) this.heartbeatToChildren(env, wire, opts.from);
     else if (this.rootOnline && opts.from !== this.uplink && (!this.uplink!.hostIdentity || env.eventHostId === this.hostId)) this.uplink!.notifyBatched(Methods.threadEvents, wire);
     for (const l of this.linkTable.peersOf(env.threadId) ?? []) {
       if (l === opts.from || l.isClosed || (l.hostIdentity && env.eventHostId !== this.hostId)) continue;
@@ -6428,49 +6424,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /**
-   * Root: forward an event to every Host taking part in the Thread, except where it came from.
-   *
-   * #319 v16 §3.3 (rev.3 M9, rev.4 I-B/M5, rev.5 B): the Hosts are the durable `thread_hosts` (cache
-   * and this transaction's journal; the fan-out runs before the group's COMMIT) united with today's
-   * in-memory sources — the targets' current Hosts in the registry, the Thread's creator Host and
-   * the parent Order's Host — so it never sends less than before, and a Root that restarted sends
-   * before any Agent registers. Keys resolve to child links and the links are de-duplicated, so a
-   * child named by its hostId and by its name gets one frame.
+   * #319 v16 §3.2 (rev.7 M4): Root — a heartbeat goes to the children the Thread's `thread_hosts` names
+   * (the cache; one table read on a miss), the same relevance the log uses, so no child gets a Thread's
+   * heartbeats without its rows. Best effort: a heartbeat lost is harmless. Keys resolve to child links
+   * (a name, or a hostId for a TLS child) and the links are de-duplicated.
    */
-  private fanOutToChildren(env: ThreadEnvelope, from?: Peer, parentHost?: string): void {
-    const meta = this.metas.get(env.threadId);
+  private heartbeatToChildren(env: ThreadEnvelope, wire: string, from?: Peer): void {
     const peers = new Set<Peer>();
-    const add = (key: string | undefined): Peer | undefined => {
-      if (!key || key === this.host || key === this.hostId) return undefined;
+    for (const key of this.store.threadHosts.hostsOf(env.threadId)) {
+      if (key === this.host || key === this.hostId) continue;
       const child = this.children.get(key) ?? this.childByHostId.get(key);
-      if (!child || child === from || child.isClosed) return undefined;
-      peers.add(child);
-      return child;
-    };
-    for (const key of this.store.threadHosts.hostsOf(env.threadId)) add(key);
-    const durable = new Set(peers);
-    add(parentHost);
-    if (meta) {
-      add(meta.from.host);
-      for (const id of meta.targets) {
-        const child = add(this.registry.get(id)?.host);
-        if (!child || durable.has(child)) continue;
-        // Reached through the registry alone: expected between routing and assignment; a target
-        // already assigned here without a row means a gap in the backfill or the write rules.
-        this.fanoutStats.registryOnly++;
-        if (this.store.hasAssignmentTo(env.threadId, id)) this.fanoutStats.registryAssignedNoRow++;
-      }
+      if (child && child !== from && !child.isClosed) peers.add(child);
     }
-    if (!peers.size) return;
-    const wire = publishedJson(env);
-    for (const child of peers) {
-      child.notifyBatched(Methods.threadEvents, wire);
-      // rev.5 M-3: hints are keyed by the link's name, the key `sendReplicationHints` looks up.
-      const name = child.meta.host as string;
-      let hinted = this.replicationHints.get(name);
-      if (!hinted) this.replicationHints.set(name, (hinted = new Set()));
-      hinted.add(env.threadId);
-    }
+    for (const child of peers) child.notifyBatched(Methods.threadEvents, wire);
   }
 
   /**

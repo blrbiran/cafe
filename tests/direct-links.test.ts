@@ -130,7 +130,7 @@ describe("direct links while the Root is offline (ADR-0004)", () => {
   // Round 89 (#319 v6 P2.2): the time window is gone. What the Root catches up on is decided by
   // comparing `(thread, origin)` positions, not by a clock, so the assertion is the one the design
   // promises: after the reconnect the two sides hold the same positions, and the dirty mark clears.
-  it("catches up only the Threads written during the outage (#31), by position", async () => {
+  it("catches up what was written during the outage (#31) from the log position, nothing marked or guessed", async () => {
     const { root, a } = await network();
     const c = await customer(a.addr);
     cleanup.push(() => c.close());
@@ -142,20 +142,18 @@ describe("direct links while the Root is offline (ADR-0004)", () => {
     await waitFor(() => !a.daemon.rootOnline, 3000);
     const follow = await c.ask({ body: "during the outage", threadId: first.threadId });
     await untilClosed(c, first.threadId, follow.orderId);
-    // The local commit marks the Thread dirty; no time is recorded, because none is guessed.
-    expect(a.daemon.store.getKv<string[]>("replicationDirty")).toContain(first.threadId);
+    // #319 v16 §4.10: no dirty mark and no time window — the Root reads the child's log from its position.
+    expect(a.daemon.store.getKv("replicationDirty")).toBeUndefined();
     expect(a.daemon.store.getKv("backfillSince")).toBeUndefined();
 
     await root.start();
     await waitFor(() => a.daemon.rootOnline, 5000);
     await waitFor(() => root.daemon.thread(first.threadId)?.meta.turns === 2 && root.daemon.thread(first.threadId)?.meta.status === "done", 5000);
-    // Position-for-position equality, not just "the Root has some events": the completion criterion.
-    const positions = (d: { daemon: { store: { replication: { originsOf(id: string): Array<{ originHost: string; maxSeq: number }> } } } }) =>
-      Object.fromEntries(d.daemon.store.replication.originsOf(first.threadId).map(({ originHost, maxSeq }) => [originHost, maxSeq]));
-    await waitFor(() => JSON.stringify(positions(root)) === JSON.stringify(positions(a)), 5000);
-    const ids = root.daemon.thread(first.threadId)!.events.map((e) => e.eventId);
+    // Event for event: everything the child holds of the Thread is on the Root, once.
+    const held = (d: { daemon: { thread(id: string): { events: Array<{ eventId: string }> } | undefined } }) => (d.daemon.thread(first.threadId)?.events ?? []).map((e) => e.eventId);
+    await waitFor(() => held(a).every((id) => held(root).includes(id)), 5000);
+    const ids = held(root);
     expect(new Set(ids).size).toBe(ids.length);
-    await waitFor(() => (a.daemon.store.getKv<string[]>("replicationDirty") ?? []).length === 0, 3000);
   });
 
   it("supports a follow-up and a cancel over the direct link", async () => {

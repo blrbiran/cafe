@@ -118,8 +118,9 @@ describe("history before a join (#319 v16 §4.5, N11)", () => {
     expect(decodePriorCursor(first.priorCursor)!.threadId).toBe("T");
     const { recv } = connect(root, child);
     await waitFor(() => recv.state === "live", 10_000);
-    expect(texts(child, "T")).toHaveLength(16);
-    expect(texts(child, "U")).toEqual(["order.created"]);
+    // A first round from 0 asks for c1's own rows too: its join row comes with the 16.
+    expect(texts(child, "T")).toHaveLength(17);
+    expect(texts(child, "U")).toEqual(["order.created", "joins U"]);
     expect(recv.record.priorCursor).toBeNull();
   });
 
@@ -169,7 +170,8 @@ describe("history before a join (#319 v16 §4.5, N11)", () => {
       expect(link.recv.record.priorCursor).not.toBeNull();
     }
     await waitFor(() => link.recv.state === "live", 5000);
-    expect(texts(child, "T")).toHaveLength(13);
+    // 13 rows and c1's own join (a first round from 0 asks for own rows too).
+    expect(texts(child, "T")).toHaveLength(14);
     // Progress was monotonic: each connection added at least one row.
     for (let i = 1; i < sent.length; i++) expect(sent[i]!).toBeGreaterThan(sent[i - 1]!);
   });
@@ -203,6 +205,7 @@ describe("a join's history and the receiver's tombstone (#319 v16 §3.5 rev.7 I3
     commit(root, replied("T", "c1", "re-join", later));
     const { recv } = connect(root, child);
     await waitFor(() => recv.state === "live");
-    expect(texts(child, "T")).toEqual(["order.created", "old"]);
+    // The first round from 0 also brings c1's own re-join row back.
+    expect(texts(child, "T")).toEqual(["order.created", "old", "re-join"]);
   });
 });

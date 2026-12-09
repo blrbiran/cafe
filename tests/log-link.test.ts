@@ -13,9 +13,8 @@ import { commit, created, memoryLink, page, replied, sender, storeApply } from "
 
 /**
  * #319 v16 §4.3–§4.6: a log frame leaves only after its COMMIT, behind the group's other frames (N4);
- * a page and the frames after it apply in wire order (N10); and, with the protocol-4 push and pull
- * turned off (`legacyHostReplication: false`), the log alone carries every stored event between a
- * Root and a child — plaintext and TLS, live and after the child was away.
+ * a page and the frames after it apply in wire order (N10); and the log alone carries every stored
+ * event between a Root and a child — plaintext and TLS, live and after the child was away.
  */
 const cleanup = useCleanup();
 const stores: Array<() => void> = [];
@@ -76,8 +75,9 @@ describe("receiver (#319 v16 §4.4, §4.6, N10)", () => {
     r.handleAppend(link.b, link.toB().at(-1).params);
     expect(child.readEvents(child.threadFile("T", 1))).toHaveLength(0);
     link.release();
-    await waitFor(() => recv.state === "live" && child.readEvents(child.threadFile("T", 1)).length === 3);
-    expect(child.readEvents(child.threadFile("T", 1)).map((e) => (e.event as { text?: string }).text)).toEqual(["a", "2", "3"]);
+    // c1's own creation comes too: a first round from 0 asks for this Host's own rows.
+    await waitFor(() => recv.state === "live" && child.readEvents(child.threadFile("T", 1)).length === 4);
+    expect(child.readEvents(child.threadFile("T", 1)).map((e) => (e.event as { text?: string }).text)).toEqual([undefined, "a", "2", "3"]);
     expect(recv.record.pos).toBe(s.link(link.a)!.sentUpTo);
   });
 
@@ -108,8 +108,9 @@ describe("receiver (#319 v16 §4.4, §4.6, N10)", () => {
     s.attach(link.a, "fromRoot", ["c1", "c1"]);
     const recv = r.attach(link.b, "root", "fromRoot");
     await waitFor(() => recv.state === "live", 3000);
-    expect(applied).toEqual(["2", "3", "3"]);
-    expect(child.readEvents(child.threadFile("T", 1))).toHaveLength(3);
+    // c1's own creation first (a first round from 0 asks for own rows too).
+    expect(applied).toEqual([undefined, "2", "3", "3"]);
+    expect(child.readEvents(child.threadFile("T", 1))).toHaveLength(4);
   });
 });
 
@@ -117,16 +118,16 @@ describe("receiver (#319 v16 §4.4, §4.6, N10)", () => {
 async function pair(tls: boolean) {
   const timing = { ...FAST, linkConnectTimeoutMs: 2000 };
   if (!tls) {
-    const root = await startDaemon("lroot", { mode: "root", timing, legacyHostReplication: false });
+    const root = await startDaemon("lroot", { mode: "root", timing });
     cleanup.push(root.stop);
-    const child = await startDaemon("lchild", { timing, legacyHostReplication: false, config: { root: root.addr } });
+    const child = await startDaemon("lchild", { timing, config: { root: root.addr } });
     cleanup.push(child.stop);
     return { root, child };
   }
   const temp = tempDir(cleanup, "cafe-log-tls-");
-  const root = await startDaemon("lroot", { mode: "root", timing, legacyHostReplication: false, home: mkdtempSync(join(temp, "root-")), config: { security: { mode: "tls", tls: { port: 0 } } } });
+  const root = await startDaemon("lroot", { mode: "root", timing, home: mkdtempSync(join(temp, "root-")), config: { security: { mode: "tls", tls: { port: 0 } } } });
   cleanup.push(root.stop);
-  const child = await startEnrolledChild(root, "lchild", { timing, legacyHostReplication: false, home: mkdtempSync(join(temp, "child-")) });
+  const child = await startEnrolledChild(root, "lchild", { timing, home: mkdtempSync(join(temp, "child-")) });
   cleanup.push(child.stop);
   return { root, child };
 }
@@ -173,10 +174,10 @@ describe.each([false, true])("log shipping alone between a Root and a child (tls
 describe("catching up after the child was away (#319 v16 §4.4, §4.7)", () => {
   it("a child that stops and starts again pages from its saved position and gets what the Root wrote meanwhile", async () => {
     const timing = { ...FAST, ackTimeoutMs: 30_000, heartbeatIntervalMs: 2_000 };
-    const root = await startDaemon("croot", { mode: "root", timing, legacyHostReplication: false });
+    const root = await startDaemon("croot", { mode: "root", timing });
     cleanup.push(root.stop);
     const childHome = tempDir(cleanup, "cafe-log-away-");
-    let child = await startDaemon("cchild", { home: childHome, timing, legacyHostReplication: false, config: { root: root.addr } });
+    let child = await startDaemon("cchild", { home: childHome, timing, config: { root: root.addr } });
     cleanup.push(() => child.stop());
     await waitFor(() => child.daemon.rootOnline);
     let release!: () => void;
@@ -193,13 +194,15 @@ describe("catching up after the child was away (#319 v16 §4.4, §4.7)", () => {
     const c = await customer(child.addr);
     const res = await c.ask({ body: "answer later", to: "rw" });
     await waitFor(() => !!handle && root.daemon.thread(res.threadId)?.meta.status === "working", 10_000);
+    // The Root's rows of the Order so far reached the child (its position moved) before it stops.
+    await waitFor(() => (child.daemon.logReceiver.all().find((r) => r.mode === "fromRoot")?.pos ?? 0) > 0, 10_000);
     c.close();
     await child.stop();
     const saved = child.daemon.logReceiver.all().find((r) => r.mode === "fromRoot");
     expect(saved?.pos).toBeGreaterThan(0);
     release();
     await waitFor(() => (root.daemon.thread(res.threadId)?.meta.replies.length ?? 0) > 0, 10_000);
-    child = await startDaemon("cchild", { home: childHome, timing, legacyHostReplication: false, config: { root: root.addr } });
+    child = await startDaemon("cchild", { home: childHome, timing, config: { root: root.addr } });
     // The position came back from disk: the first page asks from it, not from 0.
     const first = child.daemon.logReceiver.all().find((r) => r.mode === "fromRoot");
     expect(first?.pos).toBe(saved!.pos);

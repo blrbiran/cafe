@@ -95,8 +95,6 @@ export interface RunOptions {
   noSupervisor?: boolean;
   /** cafe release reported to other Daemons. */
   version?: string;
-  /** #319 v16 stage 2 (step 2 shim): see `DaemonOptions.legacyHostReplication`. */
-  legacyHostReplication?: boolean;
 }
 
 export interface Running {
@@ -160,7 +158,6 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
     config, home, router: opts.router, routerFactory: opts.routerFactory, timing: opts.timing, log, version: opts.version,
     recoveringOrders: true,
     onFatal: opts.onFatal,
-    legacyHostReplication: opts.legacyHostReplication,
   });
   daemon.setSupervisorBooting(!opts.noSupervisor);
   // Load the router in the background: loading pi's model runtime has taken tens of seconds, and the

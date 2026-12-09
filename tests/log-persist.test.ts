@@ -61,7 +61,8 @@ describe("log position persistence (#319 v16 §4.7)", () => {
     expect(recv.record.dirty).toBe(false);
     // A later change within 2 s of the write does not ride; after 2 s it does.
     commit(root, replied("T", "root", "more"));
-    await waitFor(() => child.readEvents(child.threadFile("T", 1)).length === 2);
+    // c1's own creation came with the first round (from 0, own rows asked for too).
+    await waitFor(() => child.readEvents(child.threadFile("T", 1)).length === 3);
     const pos = recv.record.pos;
     child.transaction(() => child.setKv("unrelated", 2));
     expect(onDisk(child)[0]!.pos).toBeLessThan(pos);

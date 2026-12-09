@@ -23,9 +23,9 @@ describe("role swap (#319 v16 N37)", () => {
   it("a child restarted as the Root receives every row its old Root wrote, also the ones its old position passed", async () => {
     const homeA = tempDir(cleanup, "cafe-swap-a-");
     const homeB = tempDir(cleanup, "cafe-swap-b-");
-    let a = await startDaemon("ra", { mode: "root", home: homeA, timing, legacyHostReplication: false });
+    let a = await startDaemon("ra", { mode: "root", home: homeA, timing });
     cleanup.push(() => a.stop());
-    let b = await startDaemon("rb", { home: homeB, timing, legacyHostReplication: false, config: { root: a.addr } });
+    let b = await startDaemon("rb", { home: homeB, timing, config: { root: a.addr } });
     cleanup.push(() => b.stop());
     await waitFor(() => b.daemon.rootOnline);
     const aw = await barista(a.addr, identity("aw"));
@@ -54,9 +54,9 @@ describe("role swap (#319 v16 N37)", () => {
     await a.stop();
 
     // B is the Root now, and A its child.
-    b = await startDaemon("rb", { mode: "root", home: homeB, timing, legacyHostReplication: false });
+    b = await startDaemon("rb", { mode: "root", home: homeB, timing });
     cleanup.push(() => b.stop());
-    a = await startDaemon("ra", { home: homeA, timing, legacyHostReplication: false, config: { root: b.addr } });
+    a = await startDaemon("ra", { home: homeA, timing, config: { root: b.addr } });
     cleanup.push(() => a.stop());
     for (const id of own) {
       await waitFor(() => ids(b.daemon as never, id).length > 0 && JSON.stringify(ids(b.daemon as never, id)) === JSON.stringify(ids(a.daemon as never, id)), 10_000);
@@ -68,7 +68,7 @@ describe("role swap (#319 v16 N37)", () => {
   }, 60_000);
 
   it("a page asked in the wrong mode closes the link; the reconnect continues in the right one", async () => {
-    const root = await startDaemon("mroot", { mode: "root", timing, legacyHostReplication: false });
+    const root = await startDaemon("mroot", { mode: "root", timing });
     cleanup.push(root.stop);
     // The child's first page claims the wrong rule once (as if it still ran as a Root's sender).
     const request = Peer.prototype.requestSync;
@@ -82,7 +82,7 @@ describe("role swap (#319 v16 N37)", () => {
       return request.call(this, method, params, callback, timeout);
     });
     cleanup.push(() => spy.mockRestore());
-    const child = await startDaemon("mchild", { timing, legacyHostReplication: false, config: { root: root.addr } });
+    const child = await startDaemon("mchild", { timing, config: { root: root.addr } });
     cleanup.push(child.stop);
     await waitFor(() => injected === 1);
     const first = (child.daemon as unknown as { uplink?: Peer }).uplink;

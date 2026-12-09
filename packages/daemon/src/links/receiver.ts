@@ -159,12 +159,15 @@ export class LogReceiver {
     return (this.deps.now ?? Date.now)();
   }
 
-  /** The record of one peer in one mode, made on first use (position 0, §4.8). */
+  /**
+   * The record of one peer in one mode, made on first use (position 0, §4.8). Its first round asks for
+   * this Host's own rows too (see `reset`).
+   */
   record(peer: string, mode: LogMode): LogRecord {
     const key = keyOf(peer, mode);
     let record = this.records.get(key);
     if (!record) {
-      record = { peer, mode, logId: null, epoch: null, pos: 0, priorCursor: null, ownOrigin: false, gen: 0, dirty: false, version: 0, writtenAt: 0, pagesSinceWrite: 0 };
+      record = { peer, mode, logId: null, epoch: null, pos: 0, priorCursor: null, ownOrigin: mode !== "fromChildTls", gen: 0, dirty: false, version: 0, writtenAt: 0, pagesSinceWrite: 0 };
       this.records.set(key, record);
     }
     return record;
@@ -227,14 +230,21 @@ export class LogReceiver {
   }
 
   /**
-   * Move a position back to 0 (a `mismatch`; step 3's own-origin recovery). Memory first, `gen` up,
-   * so a response to a request sent before is dropped (rev.8 I-4), and written like any change.
+   * Move a position back to 0 (a `mismatch`). Memory first, `gen` up, so a response to a request sent
+   * before is dropped (rev.8 I-4), and written like any change.
+   *
+   * Every round from 0 — a reset, a new record (a first connect, a role swap's new mode) — runs to
+   * `done` with `includeOwnOrigin`, like own-origin recovery: the no-echo rule would otherwise keep
+   * back this Host's own rows that lie after the first orphan of a Thread it pruned, which the repair
+   * (`log/prior`, rows before the orphan) does not cover. Held rows are skipped by the batched `holds`.
+   * A TLS child ignores the flag, so `fromChildTls` does not ask.
    */
   reset(record: LogRecord, logId: string | null, epoch: LogEpoch | null): void {
     record.logId = logId;
     record.epoch = epoch;
     record.pos = 0;
     record.priorCursor = null;
+    if (record.mode !== "fromChildTls") record.ownOrigin = true;
     record.gen++;
     this.touch(record);
   }
@@ -358,9 +368,13 @@ export class LogReceiver {
       return this.retryLater(link);
     }
     if (record.logId !== page.id) {
-      // after = 0 (always compatible): this is the log the position now reads.
+      // after = 0 (always compatible): this is the log the position now reads. Another log than the one
+      // read before is a round from 0 like a reset: asked again with this Host's own rows (`reset`).
+      const another = record.logId !== null && !record.ownOrigin && record.mode !== "fromChildTls";
       record.logId = page.id;
+      if (another) record.ownOrigin = true;
       this.touch(record);
+      if (another) return this.request(link);
     }
     if (link.unresolvedLog !== record.logId) {
       // rev.9 m1: what could not be built from one sender log says nothing about another.

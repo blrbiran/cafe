@@ -32,7 +32,7 @@ const texts = (s: Store, threadId: string) => s.readEvents(s.threadFile(threadId
 interface Wired { r: LogReceiver; recv: ReturnType<LogReceiver["attach"]>; l: ReturnType<typeof memoryLink>; calls: Array<{ method: string; params: any }>; unresolved: () => number }
 
 /** `from` ships its log to `into` over one in-memory connection (`fromRoot`: from the Root "root" to "c1"). */
-function connect(from: Store, into: Store, opts: { mode?: LogMode; self?: [string, string]; peer?: [string, string]; peerKey?: string; retryMs?: number; receiver?: LogReceiver } = {}): Wired {
+function connect(from: Store, into: Store, opts: { mode?: LogMode; self?: [string, string]; peer?: [string, string]; peerKey?: string; retryMs?: number; receiver?: LogReceiver; pastFirstRound?: boolean } = {}): Wired {
   const mode = opts.mode ?? "fromRoot";
   const l = memoryLink();
   const s = sender(from, opts.self ?? ["root", "root"]);
@@ -48,6 +48,8 @@ function connect(from: Store, into: Store, opts: { mode?: LogMode; self?: [strin
   into.onBegin = r.beginHook;
   l.b.on("log/append", (frame) => r.handleAppend(l.b, frame));
   s.attach(l.a, mode, opts.peer ?? ["c1", "c1"]);
+  // A record past its first round from 0 (which asks for this Host's own rows too).
+  if (opts.pastFirstRound) r.record(opts.peerKey ?? "root", mode).ownOrigin = false;
   const recv = r.attach(l.b, opts.peerKey ?? "root", mode);
   cleanups.push(() => { r.detach(l.b); l.a.closed(); l.b.closed(); });
   return { r, recv, l, calls, unresolved: () => unresolved };
@@ -90,6 +92,21 @@ describe("orphans hold the position; their history is fetched first (#319 v16 §
       expect(child.threadRepairs.count()).toBe(0);
     });
   }
+
+  it("after a reset of the position, a repaired Thread also gets back this Host's own rows that lie after its first orphan", async () => {
+    const root = open("root", true);
+    const child = open("c1");
+    const w = await prunedOnChild(root, child, { tombstone: false });
+    // The position goes back to 0 (a mismatch, say); the link connects again.
+    w.r.detach(w.l.b);
+    w.r.reset(w.recv.record, w.recv.record.logId, w.recv.record.epoch);
+    const again = connect(root, child, { receiver: w.r });
+    await waitFor(() => again.recv.state === "live" && texts(child, "T").includes("r2"), 5000);
+    // r1 is the first orphan: the repair brings the creation (below it); "mine", c1's own row after it,
+    // comes with the round from 0, which asks for own rows too.
+    expect(texts(child, "T")).toEqual(["order.created", "r1", "mine", "r2"]);
+    expect(again.recv.record.ownOrigin).toBe(false);
+  });
 
   it("rows the tombstone refuses are not orphans: a bootstrap from 0 passes them without asking for history", async () => {
     const root = open("root", true);
@@ -379,7 +396,7 @@ describe("repair marks (#319 v16 §4.5 rev.9 CRIT-B, N46)", () => {
     child.transaction(() => { for (let i = 0; i < REPAIR_MAX; i++) child.markRepair(`M${i}`, "x", "fromRoot"); });
     // c1's own creation, which it no longer has: the Root's row after it is an orphan.
     commit(root, created("T", "c1"), replied("T", "root", "after"));
-    const w = connect(root, child);
+    const w = connect(root, child, { pastFirstRound: true });
     await new Promise((r) => setTimeout(r, 300));
     expect(priors(w)).toHaveLength(0);
     expect(w.recv.state).toBe("paging");
@@ -424,4 +441,74 @@ describe("a TLS child receiving from the Root (#319 v16 §4.5 rev.9 CRIT-A, N38)
     expect(child.daemon.store.pending.list(res.threadId)).toEqual([]);
     expect(child.daemon.replicationHealth().skipped.bad_identity ?? 0).toBe(0);
   }, 40_000);
+});
+
+describe("a Root receiving from a plaintext child (#319 v16 §4.5, N38, fromChildPlain)", () => {
+  it("after the Root pruned T, the child's reply in T is an orphan; the Root fetches T's history from the child, its own creation too", async () => {
+    const timing = { ...FAST, ackTimeoutMs: 30_000, heartbeatIntervalMs: 2_000 };
+    const root = await startDaemon("proot", { mode: "root", timing });
+    daemons.push(root.stop);
+    const child = await startDaemon("pchild", { timing, config: { root: root.addr } });
+    daemons.push(child.stop);
+    await waitFor(() => child.daemon.rootOnline, 10_000);
+    let release!: () => void;
+    const go = new Promise<void>((r) => { release = r; });
+    let handle: OrderHandle | undefined;
+    const cw = await barista(child.addr, identity("cw"), async (h) => {
+      handle = h;
+      await h.ack();
+      await go;
+      await h.reply("written after the Root pruned T");
+    });
+    daemons.push(() => cw.client.close());
+    await waitFor(() => root.daemon.registry.all().some((r) => r.name === "cw"));
+    const c = await customer(root.addr);
+    daemons.push(() => c.close());
+    const res = await c.ask({ body: "question", to: "cw" });
+    await waitFor(() => !!handle && root.daemon.thread(res.threadId)?.meta.status === "working" && !!child.daemon.thread(res.threadId), 10_000);
+    const creation = root.daemon.thread(res.threadId)!.events.find((e) => e.event.type === "order.created")!.eventId;
+    // The Root prunes T while the Order is out.
+    const d = root.daemon as unknown as { metaOf(id: string): unknown; removeThreads(m: unknown[]): number };
+    d.removeThreads([d.metaOf(res.threadId)]);
+    expect(root.daemon.thread(res.threadId)).toBeUndefined();
+    release();
+    await waitFor(() => root.daemon.thread(res.threadId)?.meta.replies.some((r) => r.text === "written after the Root pruned T") === true, 15_000);
+    const ids = root.daemon.store.readEvents(root.daemon.thread(res.threadId)!.meta.file).map((e) => e.eventId);
+    // The Root's own creation came back from the child, first.
+    expect(ids[0]).toBe(creation);
+    const inbound = root.daemon.replicationHealth().links.inbound.find((l) => l.mode === "fromChildPlain");
+    expect(inbound).toMatchObject({ state: "live", stalled: false });
+    expect(root.daemon.store.threadRepairs.count()).toBe(0);
+  }, 40_000);
+});
+
+describe("a crash in the middle of a repair, then a role swap (#319 v16 §4.5 rev.9 CRIT-B, N46)", () => {
+  it("the mark written under the old mode moves to the new one on restart, and the repair completes there", async () => {
+    const big = "c".repeat(600 * 1024);
+    // P: a plaintext child of c1 (the Root) first; T's history is long (several pieces).
+    const p = open("root", true);
+    const home = tempDir(cleanups, "cafe-log-orphan-swap-");
+    let c1 = open("c1", true, home);
+    commit(p, at(created("T", "c1"), 1));
+    for (let i = 1; i <= 5; i++) commit(p, at(replied("T", "root", `${i}:${big}`), 1 + i));
+    c1.putThread(threadMeta(c1, "T", "c1"));
+    c1.appendEvent(c1.threadFile("T", 1), at(created("T", "c1"), 1));
+    c1.deleteThreads([c1.threads.get("T")!]);
+    commit(p, at(replied("T", "root", "new"), Date.now() + 1000));
+    let w = connect(p, c1, { mode: "fromChildPlain", self: ["root", "root"], peer: ["c1", "c1"], peerKey: "root" });
+    await waitFor(() => c1.threads.exists("T") && c1.threadRepairs.count() === 1, 5000);
+    expect(c1.repairMarks()).toEqual([{ threadId: "T", peer: "root", mode: "fromChildPlain" }]);
+    // Crash mid-repair: the connection drops, nothing more is written, the Store opens again.
+    w.r.detach(w.l.b);
+    w.l.a.closed();
+    await new Promise((r) => setTimeout(r, 20));
+    c1.close();
+    c1 = open("c1", false, home);
+    // Roles swap: P is the Root now and c1 reads it `fromRoot`.
+    w = connect(p, c1, { mode: "fromRoot", self: ["root", "root"], peer: ["c1", "c1"], peerKey: "root" });
+    await waitFor(() => texts(c1, "T").includes("new") && w.recv.state === "live", 10_000);
+    expect(texts(c1, "T").map((t) => t.split(":")[0])).toEqual(["order.created", "1", "2", "3", "4", "5", "new"]);
+    expect(c1.threadRepairs.count()).toBe(0);
+    expect(priors(w).every((c) => c.params.mode === "fromRoot")).toBe(true);
+  });
 });
