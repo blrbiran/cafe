@@ -111,8 +111,10 @@ describe("replication by position (#319 v6 P2.2)", () => {
     expect(new Set(ids).size).toBe(ids.length);
     // Page the child's whole log again — a second catch-up must be a no-op, not a duplicate.
     const rootIn = root.current().daemon.logReceiver;
+    // The Root may already hold every row through pc2 (a plaintext child ships other origins' rows
+    // too) while its own paging of pc1 is still in flight: wait for that position, do not assume it.
+    await waitFor(() => (rootIn.all().find((r) => r.peer === "pc1")?.pos ?? 0) > 0, 5000);
     const record = rootIn.all().find((r) => r.peer === "pc1")!;
-    expect(record.pos).toBeGreaterThan(0);
     rootIn.armOwnOrigin();
     await waitFor(() => !record.ownOrigin && record.pos > 0, 5000);
     const after = root.current().daemon.thread(res.threadId)!.events.map(({ eventId }) => eventId);
