@@ -1361,6 +1361,23 @@ export class Store {
     return row?.hi ?? undefined;
   }
 
+  /**
+   * §4.4 (rev.8 I-6): the highest rowid epoch `k` handed out — the open epoch's from memory, a closed
+   * one's as recorded (or, unrecorded, the highest that exists in its range). Undefined: none.
+   */
+  handedOutHi(k: number): number | undefined {
+    if (this.logOpen && Math.floor(this.epochBase / this.epochSize) === k) return this.nextRowid > this.epochBase ? this.nextRowid - 1 : undefined;
+    const recorded = this.epochHi(k);
+    if (recorded !== undefined) return recorded;
+    const row = this.db.prepare("SELECT MAX(rowid) AS hi FROM events WHERE rowid >= ? AND rowid < ?").get(k * this.epochSize, (k + 1) * this.epochSize) as { hi: number | null };
+    return row.hi ?? undefined;
+  }
+
+  /** §4.4 (rev.8 I-6): record what the open epoch handed out so far (a clean stop, a deletion). */
+  private recordOpenEpochHi(): void {
+    if (this.logOpen && this.nextRowid > this.epochBase) this.raiseEpochHi(Math.floor(this.epochBase / this.epochSize), this.nextRowid - 1);
+  }
+
   /** Record that epoch `n` handed out rowid `hi`; never lowers what is recorded (a deletion cannot). */
   raiseEpochHi(n: number, hi: number): void {
     this.db.prepare("UPDATE log_epochs SET hi = ? WHERE n = ? AND (hi IS NULL OR hi < ?)").run(hi, n, hi);
@@ -1412,6 +1429,14 @@ export class Store {
         const base = n * this.epochSize;
         const end = this.eventsEnd();
         if (end >= base) throw new InvariantError("epoch_behind", `events reach rowid ${end}, at or past the new epoch's base ${base}`);
+        // §4.4 (rev.8 I-6, N45): the previous epoch's `hi` — what this run handed out when it switches
+        // epochs while running; otherwise (the last run did not close it) the highest rowid that
+        // survived, which is what a lost WAL tail left. Never lowered.
+        if (n > 1) {
+          if (this.logOpen) this.raiseEpochHi(n - 1, this.nextRowid - 1);
+          else this.db.prepare("UPDATE log_epochs SET hi = (SELECT MAX(rowid) FROM events WHERE rowid >= ? AND rowid < ?) WHERE n = ? AND hi IS NULL")
+            .run((n - 1) * this.epochSize, n * this.epochSize, n - 1);
+        }
         const run = randomBytes(8).toString("hex");
         this.db.prepare("INSERT INTO log_epochs(n, run) VALUES (?, ?)").run(n, run);
         this.epochBase = base;
@@ -2618,6 +2643,9 @@ export class Store {
       }
       // Round 91 (review): one recompute per affected channel, inside the same transaction.
       for (const channel of touchedChannels) this.threads.refreshChannelTimes(channel);
+      // §4.4 (rev.8 I-6, N45): deleting the newest rows must not lower what a later start records as
+      // this epoch's `hi`, or a peer that saw them would look like proof of a lost tail.
+      this.recordOpenEpochHi();
       // #319 v16 §3.1 (M6): rowids are never reused, so the mirror and search watermarks need no clamp.
     });
     for (const [, file] of doomed) if (existsSync(file)) bytes += statSync(file).size;
@@ -2690,6 +2718,12 @@ export class Store {
       if (this.mirrorCursorDirty) this.transaction(() => {});
     } catch (error) {
       this.logMessage?.(`journal mirror cursor: ${(error as Error).message}`);
+    }
+    // §4.4 (rev.8 I-6, N45): a clean stop records what the open epoch handed out.
+    try {
+      if (this.logOpen && this.nextRowid > this.epochBase) this.transaction(() => this.recordOpenEpochHi());
+    } catch (error) {
+      this.logMessage?.(`log epoch hi: ${(error as Error).message}`);
     }
     this.closed = true;
     this.db.close();

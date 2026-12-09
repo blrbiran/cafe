@@ -1,4 +1,4 @@
-import type { LogMode, ThreadEnvelope } from "@cafe/protocol";
+import type { LogMode, ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
 import { Peer, type SyncReply } from "@cafe/protocol/peer";
 import { LogSender, type LogSenderDeps } from "../../packages/daemon/src/links/sender.ts";
 import type { Store } from "../../packages/daemon/src/store.ts";
@@ -23,6 +23,14 @@ export function replied(threadId: string, host: string, text = "a", at = 2): Thr
     eventId: `${threadId}-r${++n}`, threadId, orderId: `${threadId}-o`, host, at,
     event: { type: "order.replied", agentId: "w", text, final: false },
   } as unknown as ThreadEnvelope;
+}
+
+/** A minimal Thread row for `threadId`, created by `host` (so `deleteThreads` and `threads.exists` see it). */
+export function threadMeta(store: Store, threadId: string, host: string): ThreadMeta {
+  return {
+    threadId, orderId: `${threadId}-o`, kind: "order", channel: "default", from: { id: "cli:1", address: `cli@${host}`, host }, targets: [], mode: "unicast",
+    status: "done", summary: "q", summaryTurn: 1, createdAt: 1, file: store.threadFile(threadId, 1), turns: 1, replies: [], declines: [],
+  } as unknown as ThreadMeta;
 }
 
 /** Write events, each `[thread, env]`, in one transaction (one commit). */
