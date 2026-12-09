@@ -19,15 +19,15 @@ import { Replication } from "../packages/daemon/src/replication.ts";
 const cleanup = useCleanup();
 const timing = { ...FAST, linkConnectTimeoutMs: 300, linkIdleMs: 60_000 };
 
-type Notifier = { notify(method: string, params: unknown, wire?: string): void };
-/** Drop the first `thread/event` push of `type` on this link. */
+type Notifier = { notifyBatched(method: string, item: string): void };
+/** Drop the first pushed event of `type` on this link (protocol 4: an item of `thread/events`). */
 function dropFirst(peer: Notifier, type: string): { dropped: () => boolean } {
-  const notify = peer.notify.bind(peer);
+  const push = peer.notifyBatched.bind(peer);
   let done = false;
-  peer.notify = (method, params, wire) => {
-    const env = params as ThreadEnvelope;
-    if (!done && method === "thread/event" && env?.event?.type === type) { done = true; return; }
-    notify(method, params, wire);
+  peer.notifyBatched = (method, item) => {
+    const env = JSON.parse(item) as ThreadEnvelope;
+    if (!done && method === "thread/events" && env?.event?.type === type) { done = true; return; }
+    push(method, item);
   };
   return { dropped: () => done };
 }
@@ -218,6 +218,6 @@ describe("a hole-filling pull skips rows already held", () => {
     );
     expect(result.confirmed).toEqual(["t"]);
     expect(store.replication.lag()).toEqual([]);
-    expect(store.replication.cursor("t", "p")).toBe(4);
+    expect(store.replication.position("t", "p")).toBe(4);
   });
 });

@@ -2,9 +2,9 @@ import type { ThreadEnvelope } from "@cafe/protocol";
 import { envelopesOf, type SqliteDb } from "./core.ts";
 
 /**
- * Round 92 (#319 v9 C): replication positions — how far this Host has applied each origin's events
- * per Thread (`replication_cursor`), which origins a Thread holds (`origin_seq_max`, kept by
- * triggers), and the resulting lag. Reads `events` by `origin_seq` but never triggers a journal
+ * Round 92 (#319 v9 C): replication positions — how far this Host has reached each origin's events
+ * per Thread and which origins a Thread holds (both `origin_seq_max`, kept by triggers and by
+ * `advance`), and the resulting lag. Reads `events` by `origin_seq` but never triggers a journal
  * import: a peer pull answers from what is committed. Statements only.
  */
 export class ReplicationPositions {
@@ -14,23 +14,31 @@ export class ReplicationPositions {
     this.db = db;
   }
 
-  /** How far this Host has applied events from `originHost` in a Thread (0 = nothing yet). */
-  cursor(threadId: string, originHost: string): number {
-    const row = this.db.prepare("SELECT seq FROM replication_cursor WHERE thread_id = ? AND origin_host = ?").get(threadId, originHost) as { seq: number } | undefined;
-    return row?.seq ?? 0;
+  /**
+   * How far this Host has reached in `originHost`'s events of a Thread: held without a gap, or
+   * consumed and legitimately skipped (0 = nothing yet). Round 98 (#319 v14 §3.C′): this is
+   * `origin_seq_max.applied`; the separate pull cursor (`replication_cursor`) is gone.
+   */
+  position(threadId: string, originHost: string): number {
+    const row = this.db.prepare("SELECT applied FROM origin_seq_max WHERE thread_id = ? AND origin_host = ?").get(threadId, originHost) as { applied: number } | undefined;
+    return row?.applied ?? 0;
   }
 
-  /** Every origin this Host has a replication position for in a Thread (pulled, not only held). */
-  cursors(threadId: string): Array<{ originHost: string; seq: number }> {
-    return this.db.prepare("SELECT origin_host AS originHost, seq FROM replication_cursor WHERE thread_id = ?").all(threadId) as Array<{ originHost: string; seq: number }>;
+  /** Per origin, the position reached in a Thread: rows held, or positions consumed and skipped. */
+  reachedOf(threadId: string): Array<{ originHost: string; seq: number }> {
+    return this.db.prepare("SELECT origin_host AS originHost, MAX(max_seq, applied) AS seq FROM origin_seq_max WHERE thread_id = ?").all(threadId) as Array<{ originHost: string; seq: number }>;
   }
 
-  /** Advance a replication cursor. Never moves backwards: a replay applies older rows idempotently. */
+  /**
+   * A pull consumed every position up to `seq` (applied or legitimately skipped). One statement, and
+   * it writes only when the position moves: a pull that brought nothing new (the common case — the
+   * pushes got there first) changes no page. An origin this Host holds no row of gets a row with
+   * `max_seq = 0`, so the skipped positions are remembered.
+   */
   advance(threadId: string, originHost: string, seq: number): void {
-    this.db.prepare("INSERT INTO replication_cursor(thread_id, origin_host, seq, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(thread_id, origin_host) DO UPDATE SET seq = MAX(replication_cursor.seq, excluded.seq), updated_at = excluded.updated_at")
-      .run(threadId, originHost, seq, Date.now());
-    // Round 97 (v13 D1): a pull consumed every position up to `seq` (applied or legitimately skipped).
-    this.db.prepare("UPDATE origin_seq_max SET applied = MAX(applied, ?) WHERE thread_id = ? AND origin_host = ?").run(seq, threadId, originHost);
+    this.db.prepare(`INSERT INTO origin_seq_max(thread_id, origin_host, max_seq, applied) VALUES (?, ?, 0, ?)
+      ON CONFLICT(thread_id, origin_host) DO UPDATE SET applied = excluded.applied WHERE origin_seq_max.applied < excluded.applied`)
+      .run(threadId, originHost, seq);
   }
 
   /**
@@ -110,11 +118,8 @@ export class ReplicationPositions {
    */
   lag(): Array<{ threadId: string; originHost: string; behind: number }> {
     return (this.db.prepare(`
-      SELECT o.thread_id AS threadId, o.origin_host AS originHost,
-             o.max_seq - MAX(o.applied, COALESCE(c.seq, 0)) AS behind
-      FROM origin_seq_max o
-      LEFT JOIN replication_cursor c ON c.thread_id = o.thread_id AND c.origin_host = o.origin_host
-      WHERE o.max_seq > o.applied AND o.max_seq - MAX(o.applied, COALESCE(c.seq, 0)) > 0`)
+      SELECT thread_id AS threadId, origin_host AS originHost, max_seq - applied AS behind
+      FROM origin_seq_max WHERE max_seq > applied`)
       .all() as Array<{ threadId: string; originHost: string; behind: number }>);
   }
 }

@@ -84,13 +84,14 @@ describe("a TLS child daemon reaches a TLS Root", () => {
     const contested = await c.ask({ body: "check competing results", to: "held-worker" });
     await waitFor(() => !!manual && child.daemon.thread(contested.threadId)?.meta.status === "working");
     const uplink = (child.daemon as unknown as { uplink: Peer }).uplink;
-    const notify = uplink.notify.bind(uplink);
-    const delayed: ThreadEnvelope[] = [];
-    const delay = vi.spyOn(uplink, "notify").mockImplementation((method, params) => {
-      const env = params as ThreadEnvelope | undefined;
-      if (method === "thread/event" && env?.orderId === contested.orderId &&
-          (env.event.type === "order.overridden" || env.event.type === "order.closed")) delayed.push(env);
-      else notify(method, params);
+    // Protocol 4: Host pushes are batched items of `thread/events`.
+    const push = uplink.notifyBatched.bind(uplink);
+    const delayed: string[] = [];
+    const delay = vi.spyOn(uplink, "notifyBatched").mockImplementation((method, item) => {
+      const env = JSON.parse(item) as ThreadEnvelope;
+      if (method === "thread/events" && env.orderId === contested.orderId &&
+          (env.event.type === "order.overridden" || env.event.type === "order.closed")) delayed.push(item);
+      else push(method, item);
     });
     try {
       child.daemon.replyAs(contested.threadId, { orderId: contested.orderId, agent: held.rec.address, text: "operator result" });
@@ -99,7 +100,7 @@ describe("a TLS child daemon reaches a TLS Root", () => {
       delay.mockRestore();
     }
     expect(root.daemon.thread(contested.threadId)?.meta.replies).toEqual([]);
-    for (const env of delayed) notify("thread/event", env);
+    for (const item of delayed) push("thread/events", item);
     await waitFor(() => root.daemon.thread(contested.threadId)?.meta.status === "done");
     for (const d of [root, child]) {
       expect(d.daemon.thread(contested.threadId)?.meta.replies.map(({ text }) => text)).toEqual(["operator result"]);

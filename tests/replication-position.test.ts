@@ -88,13 +88,14 @@ describe("replication position", () => {
     const first = store.replication.eventsSince("t1", "h1", 0, 3);
     expect(first.map((e) => e.eventId)).toEqual(["o1-created", "e1", "e2"]);
     store.replication.advance("t1", "h1", 3);
-    const second = store.replication.eventsSince("t1", "h1", store.replication.cursor("t1", "h1"), 3);
+    const second = store.replication.eventsSince("t1", "h1", 3, 3);
     expect(second.map((e) => e.eventId)).toEqual(["e3", "e4", "e5"]);
     store.replication.advance("t1", "h1", 6);
 
     // A stale advance (an older page applied late) must not move the cursor back.
     store.replication.advance("t1", "h1", 2);
-    expect(store.replication.cursor("t1", "h1")).toBe(6);
+    // Round 98 (v14 §3.C′): the position is `applied`, which the nine held rows (creation + 8 replies) already moved to 9.
+    expect(store.replication.position("t1", "h1")).toBe(9);
     expect(store.replication.eventsSince("t1", "h1", 6, 10).map((e) => e.eventId)).toEqual(["e6", "e7", "e8"]);
     // Round 97 (v13 D1): every row is held without a gap (written here), so nothing lags; the
     // cursor alone used to make this Host "3 behind" its own rows.

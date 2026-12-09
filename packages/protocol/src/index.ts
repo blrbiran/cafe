@@ -1544,6 +1544,8 @@ export const Methods = {
   orderCancel: "order/cancel",
   orderRelay: "order/relay",
   threadEvent: "thread/event",
+  /** Host ↔ Host (protocol 4, #319 v14 §3.C′): the events one commit publishes to a Host, as one frame `{events}`. */
+  threadEvents: "thread/events",
   /** Child → Root: batch task-state projection for one visible list page. */
   threadTaskStatuses: "thread/task-statuses",
   registrySnapshot: "registry/snapshot",

@@ -24,7 +24,7 @@ import { JournalMirror, type MirrorRow } from "./journal-mirror.ts";
 /** How much of one journal an ordinary read imports in a single pass. */
 const IMPORT_PAGE_BYTES = 2 * 1024 * 1024;
 /** The schema ladder's top step (`PRAGMA user_version`); see `initialize`. */
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 /** Round 93: how long new events wait before the search index catches up (one FTS transaction per burst). */
 const SEARCH_CATCH_UP_MS = 100;
 const SEARCH_PAGE = 500;
@@ -97,7 +97,7 @@ const RECIPIENT_ASSIGNMENT_CLOCK_SKEW_MS = 5 * 60_000;
 // ROWID leaf keeps only ~1 KiB of a row locally (a rowid leaf ~4 KiB), so they would overflow.
 const WITHOUT_ROWID_TABLES = [
   "events_totals", "origin_seq_max", "thread_participants", "event_assignments", "order_assignments",
-  "channel_stats", "search_indexed", "replication_cursor", "agent_sessions", "search_backfilled_threads",
+  "channel_stats", "search_indexed", "agent_sessions", "search_backfilled_threads",
 ] as const;
 
 /**
@@ -322,12 +322,28 @@ export class Store {
     try {
       const version = readVersion();
       if (version < 1) this.schemaV1();
+      if (version < 2) this.schemaV2();
       if (version < SCHEMA_VERSION) this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       this.db.exec("COMMIT");
     } catch (error) {
       if (this.db.isTransaction) this.db.exec("ROLLBACK");
       throw error;
     }
+  }
+
+  /**
+   * Schema version 2 (Round 98, #319 v14 §3.C′, review #16): the pull cursor folds into
+   * `origin_seq_max.applied` (a position only the cursor knew — every event there was skipped — keeps
+   * a row with `max_seq = 0`), then its table goes; dead kv keys of the removed roster CAS go too.
+   */
+  private schemaV2(): void {
+    this.db.exec(`
+      INSERT INTO origin_seq_max(thread_id, origin_host, max_seq, applied)
+        SELECT thread_id, origin_host, 0, seq FROM replication_cursor WHERE seq > 0
+        ON CONFLICT(thread_id, origin_host) DO UPDATE SET applied = MAX(origin_seq_max.applied, excluded.applied);
+      DROP TABLE IF EXISTS replication_cursor;
+      DELETE FROM kv WHERE key IN ('teamRosterCas', 'rosterRootIds');
+    `);
   }
 
   /** Schema version 1: everything up to Round 97, as idempotent probes (a home of any older release). */
@@ -1862,10 +1878,6 @@ export class Store {
     const delEvents = this.db.prepare("DELETE FROM events WHERE thread_id = ?");
     const delEventAssignments = this.db.prepare("DELETE FROM event_assignments WHERE thread_id = ?");
     const delJournalExport = this.db.prepare("DELETE FROM journal_export WHERE thread_id = ?");
-    // Round 89: a deleted Thread must not leave a replication position behind. A recreated Thread
-    // with the same id (a restored backup) would otherwise resume from a cursor past its own events
-    // and never pull the rows before it.
-    const delReplicationCursor = this.db.prepare("DELETE FROM replication_cursor WHERE thread_id = ?");
     // Round 90 (#319 v7 A2/A3): the derived totals die with their Thread. The events triggers keep
     // events_totals exact, but origin_seq_max has no DELETE trigger (a stale origin row would make
     // a recreated Thread look ahead); wipe both here so a recreated Thread starts clean.
@@ -1902,7 +1914,6 @@ export class Store {
         delEvents.run(m.threadId);
         delEventAssignments.run(m.threadId);
         delJournalExport.run(m.threadId);
-        delReplicationCursor.run(m.threadId);
         delEventTotals.run(m.threadId);
         delOriginSeqMax.run(m.threadId);
         // Never touch files outside this home's sessions/ directory, whatever the metadata says.

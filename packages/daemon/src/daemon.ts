@@ -4564,9 +4564,26 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.markBackfill(order.threadId, true);
       this.deliverLocal(order, agentId, proof);
     });
-    peer.on(Methods.threadEvent, (env: ThreadEnvelope) => {
+    this.onHostEvents(peer, (env) => {
       this.linkTable.touch(peer);
       this.recordEvent(env, { from: peer });
+    });
+  }
+
+  /**
+   * Round 98 (#319 v14 §3.C′): the events a Host link carries — one commit's events to this Host as
+   * one `thread/events` frame, applied in order. One event that throws does not stop the rest (each
+   * was its own frame before).
+   */
+  private onHostEvents(peer: Peer, apply: (env: ThreadEnvelope) => void): void {
+    peer.on(Methods.threadEvents, (x: { events?: ThreadEnvelope[] }) => {
+      for (const env of Array.isArray(x?.events) ? x.events : []) {
+        try {
+          apply(env);
+        } catch (err) {
+          this.log(`event ${env?.eventId ?? "?"} from ${peer.meta.host ?? "a Host"} was not applied: ${(err as Error).message}`);
+        }
+      }
     });
   }
 
@@ -5869,11 +5886,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       for (const ui of this.uis) ui.notify(Methods.threadEvent, { env, ...(uiMeta ? { meta: uiMeta } : {}) }, uiWire);
     }
     if (this.isRoot) this.fanOutToChildren(env, opts.from, parent?.from.host);
-    else if (this.rootOnline && opts.from !== this.uplink && (!this.uplink!.hostIdentity || env.eventHostId === this.hostId)) this.uplink!.notify(Methods.threadEvent, env, wire);
+    else if (this.rootOnline && opts.from !== this.uplink && (!this.uplink!.hostIdentity || env.eventHostId === this.hostId)) this.uplink!.notifyBatched(Methods.threadEvents, wire);
     for (const l of this.linkTable.peersOf(env.threadId) ?? []) {
       if (l === opts.from || l.isClosed || (l.hostIdentity && env.eventHostId !== this.hostId)) continue;
       this.linkTable.touch(l);
-      l.notify(Methods.threadEvent, env, wire);
+      l.notifyBatched(Methods.threadEvents, wire);
     }
     this.emit("thread", env, meta);
     if (env.event.type === "order.cancelled") this.notifyCancelled(env);
@@ -6020,7 +6037,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     for (const h of hosts) {
       const child = this.children.get(h);
       if (child && child !== from) {
-        child.notify(Methods.threadEvent, env, publishedJson(env));
+        child.notifyBatched(Methods.threadEvents, publishedJson(env));
         let hinted = this.replicationHints.get(h);
         if (!hinted) this.replicationHints.set(h, (hinted = new Set()));
         hinted.add(env.threadId);
@@ -6438,7 +6455,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         const own = this.childPullSource(peer).onlyOrigins ?? new Set([host]);
         const held = new Map(mine.map(({ originHost, maxSeq }) => [originHost, maxSeq]));
         // Positions reached: rows, or consumed and legitimately skipped (the cursor).
-        for (const { originHost, seq } of this.store.replication.cursors(item.threadId)) held.set(originHost, Math.max(held.get(originHost) ?? 0, seq));
+        for (const { originHost, seq } of this.store.replication.reachedOf(item.threadId)) held.set(originHost, Math.max(held.get(originHost) ?? 0, seq));
         if ([...theirs].some(([origin, seq]) => own.has(origin) && seq > (held.get(origin) ?? 0))) behind.push({ threadId: item.threadId, origins: [...theirs].map(([originHost, maxSeq]) => ({ originHost, maxSeq })) });
       }
       if (behind.length) {
@@ -6484,7 +6501,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         throw new RpcError("bad_assignment", "relay owner does not match the authenticated Host");
       }
     }, (order, agentId, proof) => this.deliver(order, agentId, proof));
-    peer.on(Methods.threadEvent, (env: ThreadEnvelope) => this.recordEvent(env, { from: peer }));
+    this.onHostEvents(peer, (env) => this.recordEvent(env, { from: peer }));
     peer.on("agent/kick", (x: { agentId: string }) => this.kick(x.agentId));
     peer.on("thread/children", (p: { threadId: string; limit: number; beforeId?: string }) => {
       if (typeof p.threadId !== "string") throw new RpcError("bad_request", "threadId is required");
@@ -6916,7 +6933,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         throw new RpcError("bad_assignment", "relay targets a different Host");
       }
     }, (order, agentId, proof) => this.deliverLocal(order, agentId, proof));
-    peer.on(Methods.threadEvent, (env: ThreadEnvelope) => this.recordEvent(env, { from: peer }));
+    this.onHostEvents(peer, (env) => this.recordEvent(env, { from: peer }));
     // Round 89 (#319 v6 P2.2): the Root pulls a Thread's events from this child by position
     // (child→Root), and asks which Threads this child wrote while the link was down.
     peer.on(Methods.threadEventsSince, (x) => this.eventsSincePage(x));

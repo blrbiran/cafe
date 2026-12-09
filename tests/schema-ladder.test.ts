@@ -48,4 +48,47 @@ describe("schema ladder (#319 v14 §3.F)", () => {
     raw(home, `PRAGMA user_version = ${SCHEMA_VERSION + 1}`);
     expect(() => new Store(home)).toThrow(/newer than this cafe/);
   });
+
+  it("folds the pull cursor into the reached position at version 2 (review #16)", () => {
+    const home = tempDir(cleanup, "cafe-ladder-v2-");
+    new Store(home).close();
+    raw(home, `
+      CREATE TABLE replication_cursor (thread_id TEXT NOT NULL, origin_host TEXT NOT NULL, seq INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (thread_id, origin_host)) WITHOUT ROWID;
+      INSERT INTO origin_seq_max(thread_id, origin_host, max_seq, applied) VALUES ('t', 'held', 5, 3);
+      INSERT INTO replication_cursor VALUES ('t', 'held', 4, 1), ('t', 'skipped', 7, 1);
+      INSERT INTO kv(key, value) VALUES ('teamRosterCas', '{}');
+      PRAGMA user_version = 1;
+    `);
+    const store = new Store(home);
+    try {
+      expect(store.replication.reachedOf("t").sort((a, b) => a.originHost.localeCompare(b.originHost))).toEqual([
+        { originHost: "held", seq: 5 }, { originHost: "skipped", seq: 7 },
+      ]);
+      expect(store.replication.position("t", "held")).toBe(4);
+      expect(store.replication.lag()).toEqual([{ threadId: "t", originHost: "held", behind: 1 }]);
+      expect(store.getKv("teamRosterCas")).toBeUndefined();
+    } finally {
+      store.close();
+    }
+    const db = new DatabaseSync(join(home, "cafe.db"));
+    expect(db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'replication_cursor'").get()).toBeUndefined();
+    db.close();
+  });
+
+  it("writes a position only when it moves", () => {
+    const home = tempDir(cleanup, "cafe-ladder-advance-");
+    const store = new Store(home);
+    try {
+      store.replication.advance("t", "o", 3);
+      const changes = () => (store as unknown as { db: DatabaseSync }).db.prepare("SELECT total_changes() AS n").get() as { n: number };
+      const before = changes().n;
+      store.replication.advance("t", "o", 2);
+      store.replication.advance("t", "o", 3);
+      expect(changes().n).toBe(before);
+      store.replication.advance("t", "o", 4);
+      expect(store.replication.position("t", "o")).toBe(4);
+    } finally {
+      store.close();
+    }
+  });
 });

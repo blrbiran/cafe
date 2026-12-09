@@ -140,12 +140,12 @@ describe("CA bootstrap", () => {
     expect(queuedBeforeDelivery).toEqual(["check the totals"]);
 
     const uplink = (child.daemon as unknown as { uplink: Peer }).uplink;
-    const notify = uplink.notify.bind(uplink);
-    let delayed: ThreadEnvelope | undefined;
-    const hold = vi.spyOn(uplink, "notify").mockImplementation((method, params) => {
-      const env = params as ThreadEnvelope | undefined;
-      if (method === "thread/event" && env?.event.type === "order.delivered") delayed = env;
-      else notify(method, params);
+    // Protocol 4: Host pushes are batched items of `thread/events`.
+    const push = uplink.notifyBatched.bind(uplink);
+    let delayed: string | undefined;
+    const hold = vi.spyOn(uplink, "notifyBatched").mockImplementation((method, item) => {
+      if (method === "thread/events" && (JSON.parse(item) as ThreadEnvelope).event.type === "order.delivered") delayed = item;
+      else push(method, item);
     });
     cleanup.push(() => { hold.mockRestore(); });
     const reordered = await rootCaller.ask({ body: "check a delayed receipt", to: "cold-recipient" });
@@ -153,7 +153,7 @@ describe("CA bootstrap", () => {
     expect(root.daemon.thread(reordered.threadId)?.meta.replies).toEqual([]);
     expect(delayed).toBeDefined();
     hold.mockRestore();
-    notify("thread/event", delayed);
+    push("thread/events", delayed!);
     const replayed = await untilClosed(rootCaller, reordered.threadId, reordered.orderId);
     expect(replayed.filter(({ event }) => event.type === "order.replied")).toHaveLength(1);
     expect(root.daemon.store.pending.list(reordered.threadId)).toEqual([]);
