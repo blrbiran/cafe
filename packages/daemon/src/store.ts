@@ -23,6 +23,7 @@ import { rememberEncoding } from "./wire.ts";
 import { readJournalFile, type JournalPage } from "./journal-import.ts";
 import { JournalMirror, type MirrorRow } from "./journal-mirror.ts";
 import { InvariantError } from "./store/errors.ts";
+import { ThreadHosts, type RelevanceEntry } from "./store/thread-hosts.ts";
 import { SqlOrderFacts, type OrderFacts } from "./order-facts.ts";
 import { EVENT_COLUMN_NAMES, eventColumns, eventColumnValues } from "./event-columns.ts";
 
@@ -59,6 +60,15 @@ function assignmentsOf(env: ThreadEnvelope): Array<OrderAssignment | OrderAssign
 
 export type { RecipientAssignmentReceipt, RecipientAssignmentRecord };
 export { InvariantError };
+
+/** #319 v16 §3.2: one event row a transaction inserted (origin from the columns, not the JSON). */
+export interface JournalRow {
+  rowid: number;
+  threadId: string;
+  originHost: string;
+  originSeq: number | null;
+  json: string;
+}
 
 export interface StoreOptions {
   /**
@@ -153,6 +163,11 @@ export class Store {
   readonly threads: ThreadRows;
   /** Round 92 (#319 v9 C): where each Thread's events stand per origin Host (cursors, origins, lag). */
   readonly replication: ReplicationPositions;
+  /**
+   * #319 v16 §3.3: which Hosts take part in each Thread (`thread_hosts`, written by a Root), with its
+   * cache. Its entries ride this Store's journal, so a rollback never leaves them cached.
+   */
+  readonly threadHosts: ThreadHosts;
   /** Round 92 (#319 v9 C): which principal a caller credential (human / connector / operator) maps to. */
   readonly principals: CallerPrincipals;
   /** Round 92 (#319 v9 C): the owner's private delivery records (assignments, variants). */
@@ -176,6 +191,20 @@ export class Store {
   private savepoints = 0;
   /** After-commit actions queued by the open transaction, in order (§3.2). */
   private readonly committed: Array<() => void> = [];
+  /**
+   * #319 v16 §3.2: the open outermost transaction's row journal — the event rows it inserted, in
+   * order — and its relevance-cache entries (`store/thread-hosts.ts`). Both are cut back with
+   * `committed` (one helper, `dropQueued`) and handed to the commit hook once the COMMIT succeeds.
+   */
+  private journal: JournalRow[] = [];
+  private relevance: RelevanceEntry[] = [];
+  /**
+   * #319 v16 §3.2: called after a successful COMMIT with exactly that transaction's event rows,
+   * after the relevance cache has taken its entries and before the gate opens and after-commit
+   * actions run. Stage 1 frames nothing from it (protocol 4); stage 2's link layer will.
+   */
+  onCommitted?: (journal: readonly JournalRow[]) => void;
+  private commitHookFailures = 0;
   private afterCommitFailures = 0;
   private grouped = false;
   private draining = false;
@@ -227,6 +256,11 @@ export class Store {
     this.agents = new AgentRecords(this.db);
     this.threads = new ThreadRows(this.db);
     this.replication = new ReplicationPositions(this.db);
+    this.threadHosts = new ThreadHosts(this.db, {
+      inTransaction: () => this.db.isTransaction,
+      push: (entry) => { this.relevance.push(entry); },
+      entries: () => this.relevance,
+    });
     this.principals = new CallerPrincipals(this.db);
     this.ownerDelivery = new OwnerDeliveryData(this.db);
     this.pending = new PendingEvents(this.db);
@@ -914,15 +948,14 @@ export class Store {
   transaction<T>(fn: () => T): T {
     if (this.db.isTransaction) {
       const name = `s${++this.savepoints}`;
-      const queued = this.committed.length;
+      const queued = this.queuedMark();
       this.control(`SAVEPOINT ${name}`);
       try {
         const result = fn();
         this.control(`RELEASE ${name}`);
         return result;
       } catch (error) {
-        this.committed.length = queued;
-        this.mirrorKickQueued = false;
+        this.dropQueued(queued);
         // SQLite may already have rolled the whole transaction back (SQLITE_FULL, IOERR): then
         // there is no savepoint left, and the original error is the one to report.
         if (this.db.isTransaction) {
@@ -944,15 +977,58 @@ export class Store {
       result = fn();
       this.control("COMMIT");
     } catch (error) {
-      this.committed.length = 0;
-      this.mirrorKickQueued = false;
+      this.dropQueued();
       this.pending.invalidate();
       if (this.db.isTransaction) this.control("ROLLBACK");
       throw error;
     }
+    this.runCommitHook();
     this.mirror?.committed();
     this.runAfterCommit();
     return result;
+  }
+
+  /** Where a savepoint starts in the queues a rollback cuts back (after-commit actions, journal). */
+  private queuedMark(): [number, number, number] {
+    return [this.committed.length, this.journal.length, this.relevance.length];
+  }
+
+  /**
+   * #319 v16 §3.2 (R7): the one place a rollback cuts the queued work back — the after-commit actions,
+   * the row journal and the relevance entries together — to a savepoint's mark, or to nothing (a
+   * ROLLBACK, a failed COMMIT, a transaction SQLite rolled back underneath us).
+   */
+  private dropQueued(mark: readonly [number, number, number] = [0, 0, 0]): void {
+    this.committed.length = mark[0];
+    this.journal.length = mark[1];
+    this.relevance.length = mark[2];
+    this.mirrorKickQueued = false;
+  }
+
+  /**
+   * #319 v16 §3.2: right after a successful COMMIT. The relevance cache takes this transaction's
+   * entries first (R1), then the hook sees its rows; the journal is empty afterwards either way. A
+   * hook that throws costs the cache (every Thread is read again), never the committed data.
+   */
+  private runCommitHook(): void {
+    const journal = this.journal;
+    const relevance = this.relevance;
+    if (!journal.length && !relevance.length) return;
+    this.journal = [];
+    this.relevance = [];
+    try {
+      if (relevance.length) this.threadHosts.apply(relevance);
+      if (journal.length) this.onCommitted?.(journal);
+    } catch (error) {
+      this.commitHookFailures++;
+      this.threadHosts.invalidateAll();
+      this.logMessage?.(`commit hook failed: ${(error as Error).message}`);
+    }
+  }
+
+  /** Commit hooks that threw since this Store opened (health). */
+  get commitHookFailed(): number {
+    return this.commitHookFailures;
   }
 
   /**
@@ -963,8 +1039,7 @@ export class Store {
    * fresh transaction that the queued `commitGroup` then commits, releasing frames for lost events.
    */
   private lostWholeTransaction(error: Error): void {
-    this.committed.length = 0;
-    this.mirrorKickQueued = false;
+    this.dropQueued();
     this.pending.invalidate();
     if (!this.grouped) return;
     this.grouped = false;
@@ -1025,8 +1100,7 @@ export class Store {
     try {
       this.control("COMMIT");
     } catch (error) {
-      this.committed.length = 0;
-      this.mirrorKickQueued = false;
+      this.dropQueued();
       this.pending.invalidate();
       try {
         if (this.db.isTransaction) this.control("ROLLBACK");
@@ -1038,6 +1112,7 @@ export class Store {
     // COMMIT", and the JSONL export is not the authority. Releasing only after the after-commit
     // drain made the first frame of a group wait for every export in it (measured up to 50 ms
     // under load, which tripped 300 ms test ack timeouts).
+    this.runCommitHook();
     this.onGroupCommitted?.();
     this.mirror.committed();
     this.draining = true;
@@ -1192,6 +1267,7 @@ export class Store {
       }
       throw error;
     }
+    this.journal.push({ rowid, threadId, originHost, originSeq, json });
     return rowid;
   }
 
