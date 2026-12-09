@@ -30,6 +30,9 @@ const PROCESS_TESTS = [
 ].map((name) => `tests/${name}.test.ts`);
 
 export default defineConfig({
+  // The Web render tests (tests/*.test.tsx) sit under the root tsconfig, which has no `jsx` setting;
+  // use React 19's automatic runtime like packages/web does.
+  esbuild: { jsx: "automatic" },
   test: {
     // #265: the default output plus one line per failed test with its duration and budget.
     reporters: ["default", "./scripts/vitest-budget-reporter.ts"],
@@ -49,7 +52,8 @@ export default defineConfig({
         extends: true,
         test: {
           name: "in-process",
-          include: ["tests/**/*.test.ts", "packages/*/test/**/*.test.ts"],
+          // Web render tests are .tsx and pick happy-dom per file (`// @vitest-environment happy-dom`).
+          include: ["tests/**/*.test.ts", "tests/**/*.test.tsx", "packages/*/test/**/*.test.ts"],
           exclude: PROCESS_TESTS,
           sequence: { groupOrder: 0 },
           // ~130 files run sub-second daemon timers; at one worker per core a busy machine (another

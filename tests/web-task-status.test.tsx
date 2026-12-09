@@ -1,9 +1,30 @@
-import { describe, expect, it } from "vitest";
+// @vitest-environment happy-dom
+import { act, cleanup, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ThreadMeta } from "@cafe/protocol";
 import { projectTaskStatus, projectThreadTaskStatus } from "@cafe/protocol";
-import { dictFor } from "../packages/web/src/i18n.ts";
+import { dictFor, setLang } from "../packages/web/src/i18n.ts";
 import { bucketOf, outcome } from "../packages/web/src/outcome.ts";
-import { mergeProjectedMeta } from "../packages/web/src/store.ts";
+import { FeedPage } from "../packages/web/src/pages/Feed.tsx";
+import type { Filter } from "../packages/web/src/route.ts";
+import { mergeProjectedMeta, refreshStore } from "../packages/web/src/store.ts";
+import { snapshot, stubApi } from "./web-dom.tsx";
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+/** The Feed as a person sees it with this one Thread: its card, the card's status pill, and the list it sits in. */
+async function feedCard(meta: ThreadMeta, lang: "zh" | "en", filter: Filter = "all") {
+  setLang(lang);
+  stubApi({ "/api/snapshot": snapshot({ threads: [meta] }), "/api/channels": [], "/api/teams": [] });
+  await act(async () => refreshStore());
+  render(<FeedPage filter={filter} channel="default" />);
+  const card = screen.getByRole("link", { name: new RegExp(`^${meta.summary} — `) });
+  const pill = card.querySelector(".pill") as HTMLElement;
+  return { card, pill, list: card.closest("section")!.querySelector("h2")!.textContent };
+}
 
 const parent = (overrides: Partial<ThreadMeta> = {}): ThreadMeta => ({
   threadId: "parent",
@@ -130,31 +151,37 @@ describe("projectTaskStatus", () => {
     // #237: "needs a report" is not "in progress", so it leaves the active bucket.
     ["awaiting_report", "Work is done; the front door has not reported yet — ask it to report, or close this", "warn", "needs_report"],
     ["unknown", "Task status is incomplete in this view", "warn", "active"],
-  ] as const)("shows parent taskStatus %s on a completed Order", (taskStatus, text, tone, bucket) => {
-    const meta = parent({ taskStatus, pendingChildren: 0 });
+  ] as const)("shows parent taskStatus %s on a completed Order", async (taskStatus, text, tone, bucket) => {
+    const meta = parent({ threadId: `parent-${taskStatus}`, summary: `human task ${taskStatus}`, taskStatus, pendingChildren: 0 });
     const labels = dictFor("en");
     expect(bucketOf(meta)).toBe(bucket);
     expect(outcome(labels, meta, {}, undefined, 10)).toMatchObject({ text, tone });
+    // On the Feed card: the same wording and tone, and "needs a report" is filed under its own
+    // filter instead of In progress.
+    const { pill, list } = await feedCard(meta, "en", bucket === "needs_report" ? "needs_report" : "all");
+    expect(pill.textContent).toBe(text);
+    expect(pill.dataset.tone).toBe(tone);
+    expect(list).toBe(bucket === "active" ? labels.inProgress : labels.recent);
   });
 
-  it.each(["zh", "en"] as const)("uses task labels from the %s dictionary", (lang) => {
+  it.each(["zh", "en"] as const)("uses task labels from the %s dictionary", async (lang) => {
     const labels = dictFor(lang);
-    const working = outcome(labels, parent({ taskStatus: "working" }), {}, undefined, 10);
-    // Children already done, no report yet (#237): the honest "done but unreported" wording.
-    const waiting = outcome(labels, parent({ taskStatus: "awaiting_report", pendingChildren: 0 }), {}, undefined, 10);
-    // Children still running: the older "waiting" wording is still correct.
-    const waitingRunning = outcome(labels, parent({ taskStatus: "awaiting_report", pendingChildren: 2 }), {}, undefined, 10);
-    const unknown = outcome(labels, parent({ taskStatus: "unknown" }), {}, undefined, 10);
-    if (lang === "zh") {
-      expect(working.text).toBe("子任务仍在进行");
-      expect(waiting.text).toBe("子任务已完成，但前门还没汇报；可让前门补报，或直接关闭");
-      expect(waitingRunning.text).toBe("子任务已完成，等待前门汇报");
-      expect(unknown.text).toBe("此视图中的子任务状态不完整");
-    } else {
-      expect(working.text).toBe("Delegated work is still running");
-      expect(waiting.text).toBe("Work is done; the front door has not reported yet — ask it to report, or close this");
-      expect(waitingRunning.text).toBe("Delegated work finished; waiting for the front-door report");
-      expect(unknown.text).toBe("Task status is incomplete in this view");
+    const metas = {
+      working: parent({ threadId: `w-${lang}`, summary: "task working", taskStatus: "working" }),
+      // Children already done, no report yet (#237): the honest "done but unreported" wording.
+      waiting: parent({ threadId: `a-${lang}`, summary: "task waiting", taskStatus: "awaiting_report", pendingChildren: 0 }),
+      // Children still running: the older "waiting" wording is still correct.
+      waitingRunning: parent({ threadId: `r-${lang}`, summary: "task waiting running", taskStatus: "awaiting_report", pendingChildren: 2 }),
+      unknown: parent({ threadId: `u-${lang}`, summary: "task unknown", taskStatus: "unknown" }),
+    };
+    const expected = lang === "zh"
+      ? { working: "子任务仍在进行", waiting: "子任务已完成，但前门还没汇报；可让前门补报，或直接关闭", waitingRunning: "子任务已完成，等待前门汇报", unknown: "此视图中的子任务状态不完整" }
+      : { working: "Delegated work is still running", waiting: "Work is done; the front door has not reported yet — ask it to report, or close this", waitingRunning: "Delegated work finished; waiting for the front-door report", unknown: "Task status is incomplete in this view" };
+    for (const key of Object.keys(metas) as (keyof typeof metas)[]) {
+      expect(outcome(labels, metas[key], {}, undefined, 10).text, key).toBe(expected[key]);
+      const { pill } = await feedCard(metas[key], lang, "all");
+      expect(pill.textContent, key).toBe(expected[key]);
+      cleanup();
     }
   });
 });
