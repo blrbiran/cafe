@@ -5254,6 +5254,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Event ids already recorded by this process (the fast idempotence check in `recordEvent`). */
   private seen = new Set<string>();
+  /**
+   * #319: ids in `seen` that were orphans — events for a Thread this Host did not know yet, so
+   * nothing durable happened for them. They stay in `seen` (an echo of the same orphan over another
+   * link is still dropped while the Thread is unknown), but once the Thread exists a redelivery is
+   * applied instead of being dropped as a duplicate: otherwise a reply that arrived before its
+   * creation (a plaintext push, a reconnect replay) was lost for good.
+   */
+  private orphanEvents = new Set<string>();
   /** When this daemon process started (ms); the *SinceStart metrics count from here. */
   readonly startedAt = Date.now();
   /** Historical finalReplyAt metadata rows repaired during this daemon's startup recovery. */
@@ -5535,6 +5543,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (this.seen.size > 50_000) this.seen = new Set([...this.seen].slice(-25_000));
   }
 
+  private rememberOrphan(eventId: string): void {
+    this.orphanEvents.add(eventId);
+    if (this.orphanEvents.size > 10_000) this.orphanEvents = new Set([...this.orphanEvents].slice(-5_000));
+  }
+
   private missingClarificationEvidence(env: ThreadEnvelope, answer: Order): MissingEventAuthority | undefined {
     const proof = answer.parentOwnerAttestation;
     const recipient = answer.clarificationRecipient;
@@ -5741,7 +5754,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         throw new RpcError("bad_identity", "event source differs from the authenticated Host");
       }
     }
-    if (this.stopped || this.seen.has(env.eventId)) return { kind: "skipped" };
+    if (this.stopped) return { kind: "skipped" };
+    if (this.seen.has(env.eventId)) {
+      // A remembered orphan is retried once its Thread is known; any other remembered id is done.
+      if (!this.orphanEvents.has(env.eventId) || !this.metaOf(env.threadId)) return { kind: "skipped" };
+      this.orphanEvents.delete(env.eventId);
+    }
     // v4-20: any event a Host emitted is news from it — but a replayed old event is not fresh news,
     // so the time is the earlier of now and the event's own time (throttled, never moves back).
     this.noteHostSeen(env.host, false, Math.min(Date.now(), env.at));
@@ -5792,6 +5810,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const cachedBefore = creating ? this.metas.get(env.threadId) : undefined;
     const restoreMeta = creating ? (cachedBefore ? structuredClone(cachedBefore) : null) : undefined;
     let meta = this.updateMeta(env);
+    // #319: no Thread for it here yet, so nothing below can write it. It stays remembered (echoes are
+    // still dropped) but marked, so a redelivery after the creation lands. Heartbeats only renew a
+    // lease and are never worth a retry.
+    if (!meta && disposition !== "live-only" && !rememberAfterAppend) this.rememberOrphan(env.eventId);
     // Round 97 (#319 v13 §3.2): nothing durable to do for a live-only event — no transaction at all
     // (each heartbeat used to open an empty BEGIN IMMEDIATE/COMMIT).
     if (disposition === "live-only") return { kind, env, meta, tracking };
@@ -5851,6 +5873,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // set only below, after COMMIT. A throw after the replacement's own commit is told apart by
       // the authority, as before.
       if (!rememberAfterAppend) this.seen.delete(env.eventId);
+      this.orphanEvents.delete(env.eventId);
       const landed = !!meta && !!this.store.findEventById(meta.file, env.eventId);
       if (witness && landed) witness.state = "appended";
       if (restoreMeta !== undefined && !landed) {
