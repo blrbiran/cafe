@@ -2,9 +2,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { request as httpsPostRequest } from "node:https";
-import { describe, expect, it, vi } from "vitest";
-import { eventAssignments, type ThreadEnvelope } from "@cafe/protocol";
-import type { Peer } from "@cafe/protocol/peer";
+import { describe, expect, it } from "vitest";
+import { eventAssignments } from "@cafe/protocol";
 import { fingerprintOf } from "../packages/daemon/src/tls/certs.ts";
 import { barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup, tempDir } from "./helpers.ts";
 
@@ -139,25 +138,9 @@ describe("CA bootstrap", () => {
     expect(recipientEvents.find(({ event }) => eventAssignments(event).length > 0)?.eventId).toBe(issued?.eventId);
     expect(queuedBeforeDelivery).toEqual(["check the totals"]);
 
-    const uplink = (child.daemon as unknown as { uplink: Peer }).uplink;
-    // Protocol 4: Host pushes are batched items of `thread/events`.
-    const push = uplink.notifyBatched.bind(uplink);
-    let delayed: string | undefined;
-    const hold = vi.spyOn(uplink, "notifyBatched").mockImplementation((method, item) => {
-      if (method === "thread/events" && (JSON.parse(item) as ThreadEnvelope).event.type === "order.delivered") delayed = item;
-      else push(method, item);
-    });
-    cleanup.push(() => { hold.mockRestore(); });
-    const reordered = await rootCaller.ask({ body: "check a delayed receipt", to: "cold-recipient" });
-    await waitFor(() => root.daemon.store.pending.list(reordered.threadId).some(({ event }) => event.type === "order.replied"));
-    expect(root.daemon.thread(reordered.threadId)?.meta.replies).toEqual([]);
-    expect(delayed).toBeDefined();
-    hold.mockRestore();
-    push("thread/events", delayed!);
-    const replayed = await untilClosed(rootCaller, reordered.threadId, reordered.orderId);
-    expect(replayed.filter(({ event }) => event.type === "order.replied")).toHaveLength(1);
-    expect(root.daemon.store.pending.list(reordered.threadId)).toEqual([]);
-
+    // Protocol 5 (#319 v16 §3.2): the child's stored events reach the Root through the log, in the
+    // child's commit order, so a receipt can no longer arrive after its reply (the protocol-4 push
+    // reorder this test held back is gone); cross-Host causal staging is covered in causal-reorder.
     const firstTarget = await barista(root.addr, identity("replace-first"), async (h) => { await h.ack(); });
     cleanup.push(() => firstTarget.client.close());
     const previous = await rootCaller.ask({ body: "old task", to: "replace-first" });

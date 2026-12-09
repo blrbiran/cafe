@@ -33,11 +33,12 @@ const force = argv.includes("--force");
 const ref = flagValue(argv, "--base") ?? "main";
 
 const NAMED = [
-  "replication-lost-push", "replication-cursor", "replication-paging", "orphan-event-redelivery",
+  "replication-lost-push", "replication-cursor", "log-link", "log-orphan", "log-role-swap", "orphan-event-redelivery",
   "host-assignment-relay", "host-event-auth", "direct-links",
 ].map((n) => `tests/${n}.test.ts`);
-const PATTERN = /replication|host-|direct-links|uplink/;
-const TOUCHES = /^packages\/daemon\/src\/(replication|store|peer)|^packages\/protocol\/src\/peer\.ts$/;
+const PATTERN = /replication|^log-|host-|direct-links|uplink/;
+// #319 v16 stage 2: the link layer (`links/`) replaced `replication.ts`.
+const TOUCHES = /^packages\/daemon\/src\/(links|store|peer)|^packages\/protocol\/src\/peer\.ts$/;
 
 const base = compareBase(root, ref);
 const changed = changedFiles(root, base);

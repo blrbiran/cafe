@@ -455,6 +455,17 @@ cafe doctor
 
 Changing the Node version (or moving the repo) invalidates the absolute paths recorded by `cafe daemon install`, `cafe mcp install` and `cafe claude install`; run them again. In a container or behind NAT, set `advertise` to an address the Root can reach. Running pi / omp sessions keep their old extension until the host restarts.
 
+### Upgrading to protocol 5
+
+This release raises the wire protocol from 4 to 5 and moves `cafe.db` to schema 6: Hosts ship their event logs to each other (log shipping). The receiving Host keeps the position it has read up to in each peer's log, pages from it after a disconnect, and then follows each commit as it happens; the protocol-4 push and position pull are gone, and so are their methods and the `ordered-replication-v1` feature flag. A Host on protocol 5 refuses a peer on any other protocol with `protocol_mismatch`, and `cafe update apply` will not install a release on a different protocol, so everything upgrades together, by hand:
+
+1. Install the new release on every Host — the Root and every child — and on every machine that runs the CLI or a Connector: `npm i -g @blrbiran/cafe@<version>` (a source install: the steps above). The CLI and Connectors open `cafe.db` too, and an older cafe refuses a schema-6 database.
+2. Restart the daemon on each Host with `cafe daemon restart`, the Root first. Its first start migrates `cafe.db` to schema 6 (only the daemon migrates). Until every Host is upgraded, Hosts on different protocols do not talk to each other.
+3. Restart every pi / omp (TUI) session and reload every Web tab: their cafe client checks the protocol too.
+4. Check with `cafe daemon status` on the Root that every Host is online on the same version.
+
+On first connect, each link bootstraps once from position 0: the receiver pages through the sender's whole log (in short pages, one at a time) and skips every event it already holds, writing only what it lacks. This is a one-time cost per link; it also happens again when a peer's database is replaced or restored, or when a Host changes role between Root and child. A Thread this Host pruned under the old release may come back once from a peer that still has it; the next retention sweep removes it again. `/api/health` shows each link under `replication.links` (`outbound`: state and `behind`; `inbound`: every peer, offline ones too, with `pos`, `stalled` and any orphan repair under way).
+
 ### Upgrading to protocol 4
 
 This release raises the wire protocol from 3 to 4: Hosts send the events of one commit to each other as one frame, an Order whose route is known when it is created records its route and first assignments in its creation event, and the fixture-only strict assignment relay and roster compare-and-swap are gone. Earlier releases did the same for protocols 2 and 3. A Host on protocol 4 refuses a peer on any other protocol with `protocol_mismatch`, and the CLI and MCP server refuse a daemon on another protocol before they create anything. `cafe update apply` will not install a release on a different protocol, so upgrade by hand:

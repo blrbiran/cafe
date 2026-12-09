@@ -3,13 +3,14 @@ import type { SqliteDb } from "./core.ts";
 /**
  * #319 v16 §3.2/§3.3: a change to the relevance cache, recorded in the open transaction's journal and
  * applied by the commit hook in order (a rollback drops it with the journal).
- * - `add`: a `thread_hosts` row this transaction inserted.
+ * - `add`: a `thread_hosts` row this transaction inserted, with its `since` (stage 2's commit hook
+ *   frames a row of this commit before the join as history, not as an entry; rev.7 I7, rev.8 M-1).
  * - `fill`: keys read inside the transaction (`whole`: the Thread's whole set, from a table read, which
  *   may include this transaction's rows) or another key of a Host already known (an alias).
  * - `drop`: the Thread was deleted.
  */
 export type RelevanceEntry =
-  | { kind: "add"; threadId: string; host: string }
+  | { kind: "add"; threadId: string; host: string; since: number }
   | { kind: "fill"; threadId: string; hosts: readonly string[]; whole: boolean }
   | { kind: "drop"; threadId: string };
 
@@ -34,6 +35,8 @@ export class ThreadHosts {
   private readonly db: SqliteDb;
   private readonly journal: RelevanceJournal;
   private readonly cache = new Map<string, Set<string>>();
+  /** Threads whose Host set is cached (LRU); tests shrink it to evict (N6). */
+  cacheMax = CACHE_MAX;
   /** Whether this Host writes rows (a Root); a child's events never make it read them. */
   enabled = false;
   /** This Host's keys (its name and hostId): never a row. */
@@ -104,7 +107,7 @@ export class ThreadHosts {
         this.journal.push({ kind: "fill", threadId, hosts: [key], whole: false });
       } else {
         this.db.prepare("INSERT OR IGNORE INTO thread_hosts(thread_id, host, since) VALUES (?, ?, ?)").run(threadId, canonical, since);
-        this.journal.push({ kind: "add", threadId, host: canonical });
+        this.journal.push({ kind: "add", threadId, host: canonical, since });
         if (canonical !== key) this.journal.push({ kind: "fill", threadId, hosts: [key], whole: false });
       }
       known = this.hostsOf(threadId);
@@ -144,7 +147,7 @@ export class ThreadHosts {
   private remember(threadId: string, hosts: Set<string>): void {
     this.cache.delete(threadId);
     this.cache.set(threadId, hosts);
-    if (this.cache.size > CACHE_MAX) this.cache.delete(this.cache.keys().next().value!);
+    if (this.cache.size > this.cacheMax) this.cache.delete(this.cache.keys().next().value!);
   }
 
   /** This transaction's entries for one Thread: the keys it added or read, and whether it dropped it. */

@@ -1,3 +1,4 @@
+import type { ThreadEnvelope } from "@cafe/protocol";
 import { Store, type StoreOptions } from "../../packages/daemon/src/store.ts";
 
 /**
@@ -11,4 +12,22 @@ export function openStore(home: string, opts: StoreOptions = {}): Store {
   store.armLog();
   store.ensureLogOpen();
   return store;
+}
+
+type Rows = { db: { prepare(sql: string): { all(...args: unknown[]): unknown[] } } };
+
+/**
+ * #319 v16 stage 2: the origin positions a Store holds for a Thread — per origin, the highest
+ * `origin_seq` among its rows (what protocol 4's `replication.originsOf` read). Test-only: the log
+ * ships by rowid, and nothing in the daemon reads per-origin positions any more.
+ */
+export function originsOf(store: Store, threadId: string): Array<{ originHost: string; maxSeq: number }> {
+  return (store as unknown as Rows).db.prepare(`SELECT origin_host AS originHost, MAX(origin_seq) AS maxSeq FROM events
+    WHERE thread_id = ? AND origin_host IS NOT NULL AND origin_seq IS NOT NULL GROUP BY origin_host ORDER BY origin_host`).all(threadId) as Array<{ originHost: string; maxSeq: number }>;
+}
+
+/** Test-only: a Thread's events from one origin after `seq`, by `origin_seq` (what protocol 4 paged). */
+export function eventsSince(store: Store, threadId: string, originHost: string, seq: number, limit: number): ThreadEnvelope[] {
+  return ((store as unknown as Rows).db.prepare("SELECT json FROM events WHERE thread_id = ? AND origin_host = ? AND origin_seq > ? ORDER BY origin_seq LIMIT ?")
+    .all(threadId, originHost, seq, limit) as Array<{ json: string }>).map((row) => JSON.parse(row.json) as ThreadEnvelope);
 }

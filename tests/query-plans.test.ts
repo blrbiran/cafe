@@ -132,22 +132,7 @@ describe("query plans stay index-bounded as a Thread grows (#319 v6 P0)", () => 
   });
 });
 
-describe("the derived write and replication paths stay index-bounded (#319 v8 A4/A7)", () => {
-  it("orders replication candidates through the two partial indexes, sorting only open Threads", () => {
-    const store = seeded(50);
-    const db = (store as unknown as { db: DatabaseSync }).db;
-    const sqls: string[] = [];
-    const prepare = db.prepare;
-    db.prepare = ((sql: string) => { sqls.push(sql); return prepare.call(db, sql); }) as typeof db.prepare;
-    try { store.replication.recentThreads(500); } finally { db.prepare = prepare; }
-    const open = plan(store, sqls.find((s) => /terminal = 0/.test(s))!, 500);
-    const closed = plan(store, sqls.find((s) => /terminal = 1/.test(s))!, 500);
-    // Round 96 (#319 v12 A3): the closed half is an indexed scan; the only sort is over open Threads.
-    expect(open).toContain("threads_open_created");
-    expect(closed).toContain("threads_closed_activity");
-    expect(closed).not.toContain("TEMP B-TREE");
-  });
-
+describe("the derived write paths stay index-bounded (#319 v8 A4/A7)", () => {
   it("answers the reader's final-answer lookup from the partial index", () => {
     const store = seeded(200);
     // The reader's question (later event time wins) is the index's own order: one covering seek.

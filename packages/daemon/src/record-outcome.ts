@@ -14,7 +14,13 @@ export type RecordOutcome =
   | { kind: "stored" }
   | { kind: "staged" }
   | { kind: "consumed" }
-  | { kind: "rejected"; code: string };
+  | { kind: "rejected"; code: string }
+  /**
+   * §4.5 (rev.8, rev.9 CRIT-A): a log entry on `fromRoot`/`fromChildPlain` in a Thread this Host does
+   * not have (or is repairing): nothing written, not seen; the receiver's position stops before it
+   * and the Thread's history is fetched first (`log/prior`).
+   */
+  | { kind: "orphan" };
 
 /** The daemon is stopping: a link must retry the event later, never count it as applied. */
 export class Stopped extends Error {

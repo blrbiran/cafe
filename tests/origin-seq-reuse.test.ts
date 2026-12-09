@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { publishedJson } from "../packages/daemon/src/wire.ts";
 import { tempDir } from "./helpers.ts";
-import { openStore } from "./harness/store.ts";
+import { openStore, originsOf } from "./harness/store.ts";
 
 /**
  * #319 v16 §3.4 (rev.2 I5, rev.3 I4, rev.4 M3), N29: a Host that lost a WAL tail may hand out an
@@ -48,7 +48,7 @@ describe("a reused origin position (#319 v16 §3.4)", () => {
     expect(JSON.parse(publishedJson(second))).not.toHaveProperty("originSeq");
     expect(store.originSeqReused).toBe(1);
     // The NULL row takes no part in positions.
-    expect(store.replication.originsOf("t")).toEqual([{ originHost: "p", maxSeq: 3 }]);
+    expect(originsOf(store, "t")).toEqual([{ originHost: "p", maxSeq: 3 }]);
   });
 
   it("N29: another Host's event without a position is stored without one; this Host's own get the next", () => {

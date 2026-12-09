@@ -9,7 +9,7 @@ import { openStore } from "./harness/store.ts";
 // Round 96 (#319 v12 A4): small key-addressed tables are WITHOUT ROWID (one B-tree per write instead
 // of the rowid table plus the key's automatic index). A home created before that is rebuilt once.
 const TABLES = [
-  "events_totals", "origin_seq_max", "thread_participants", "event_assignments", "order_assignments",
+  "events_totals", "thread_participants", "event_assignments", "order_assignments",
   "channel_stats", "search_indexed", "agent_sessions", "search_backfilled_threads",
 ];
 const homes: string[] = [];
@@ -74,7 +74,6 @@ it("rebuilds an older home's tables once, keeping rows, indexes and the totals t
     // The triggers on `events` still keep the derived tables exact.
     store.appendEvent(file, created("t1", 2));
     expect(store.eventsMetrics()).toMatchObject({ events: 2, threads: 1 });
-    expect(store.replication.originsOf("t1")).toEqual([{ originHost: "h", maxSeq: 2 }]);
     // Indexes of a rebuilt table are back.
     const db = (store as unknown as { db: DatabaseSync }).db;
     expect(db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'thread_participants_agent'").get()).toBeDefined();

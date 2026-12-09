@@ -5,8 +5,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { InvariantError, Store } from "../packages/daemon/src/store.ts";
 import { tempDir } from "./helpers.ts";
-import { openStore } from "./harness/store.ts";
+import { openStore, originsOf } from "./harness/store.ts";
 import { restartableRoot } from "./harness/pair.ts";
+import { threadMeta } from "./harness/log.ts";
 
 /**
  * #319 v16 §3.1, stage 1 of log shipping: the event log's rowids are monotonic across crashes and
@@ -213,6 +214,9 @@ describe("log epochs (#319 v16 §3.1)", () => {
     expect(rowids(home)).toEqual([1, 2]);
     expect(epochs(home).map((e) => e.n)).toEqual([0]);
     expect(store.getKv<string>("logId")).not.toBe(logId);
+    // #319 v16 §3.7 (rev.8 I-6, M-7): the seed epoch has handed out every renumbered rowid; the old id is retired.
+    expect(store.epochHi(0)).toBe(2);
+    expect(store.getKv<string[]>("retiredLogIds")).toEqual([logId]);
     expect(store.getKv<number>("journalMirrorRowid")).toBe(2);
     expect(store.getKv<number>("searchRowid")).toBe(1);
     // rev.5 M-1: `since` is a rowid too; every receiver starts the new log id from 0.
@@ -225,7 +229,7 @@ describe("log epochs (#319 v16 §3.1)", () => {
     store.appendEvent(file, replied("t", 2));
     expect(rowids(home)).toEqual([1, 2, 1000]);
     expect(store.readEvents(file).map((e) => e.eventId)).toEqual(["t-o-created", "t-r1", "t-r2"]);
-    expect(store.replication.originsOf("t")).toEqual([{ originHost: "h1", maxSeq: 3 }]);
+    expect(originsOf(store, "t")).toEqual([{ originHost: "h1", maxSeq: 3 }]);
 
     // While running, an epoch number at the limit is fatal: renumbering runs only at start.
     const hot = tempDir(cleanups, "cafe-epoch-hot-");
@@ -266,5 +270,81 @@ describe("log epochs (#319 v16 §3.1)", () => {
         else expect(w.index!, `${file} ${site}: ${w[0]} before ensureLogOpen()`).toBeGreaterThan(open);
       }
     }
+  });
+});
+
+/** Replace the home's database with the snapshot (a power loss that kept only what the snapshot has). */
+function powerLoss(home: string, snapshot: string): void {
+  for (const f of ["cafe.db", "cafe.db-wal", "cafe.db-shm"]) rmSync(join(home, f), { force: true });
+  copyFileSync(join(snapshot, "cafe.db"), join(home, "cafe.db"));
+  if (existsSync(join(snapshot, "cafe.db-wal"))) copyFileSync(join(snapshot, "cafe.db-wal"), join(home, "cafe.db-wal"));
+}
+function snapshotOf(home: string): string {
+  const snapshot = tempDir(cleanups, "cafe-epoch-hi-snap-");
+  copyFileSync(join(home, "cafe.db"), join(snapshot, "cafe.db"));
+  if (existsSync(join(home, "cafe.db-wal"))) copyFileSync(join(home, "cafe.db-wal"), join(snapshot, "cafe.db-wal"));
+  return snapshot;
+}
+
+describe("each epoch's highest handed-out rowid (#319 v16 §4.4 rev.8 I-6, N45)", () => {
+  it("a crash after the epoch opened: the next opening records the previous epoch's hi as the highest surviving rowid", () => {
+    const home = tempDir(cleanups, "cafe-epoch-hi-crash-");
+    const store = openStore(home);
+    const file = store.threadFile("t", 1_700_000_000_000);
+    store.appendEvent(file, created("t"));
+    store.appendEvent(file, replied("t", 1));
+    // Two rows survive; two more are lost with the WAL tail.
+    const snapshot = snapshotOf(home);
+    store.appendEvent(file, replied("t", 2));
+    store.appendEvent(file, replied("t", 3));
+    store.close();
+    powerLoss(home, snapshot);
+    const again = openStore(home);
+    cleanups.push(() => again.close());
+    expect(again.epochHi(1)).toBe(EPOCH + 1);
+    expect(again.handedOutHi(1)).toBe(EPOCH + 1);
+    // The open epoch's is in memory.
+    expect(again.handedOutHi(2)).toBeUndefined();
+    again.appendEvent(file, replied("t", 4));
+    expect(again.handedOutHi(2)).toBe(2 * EPOCH);
+  });
+
+  it("a clean stop records the open epoch's hi; deleting the newest rows and crashing does not lower it", () => {
+    const home = tempDir(cleanups, "cafe-epoch-hi-delete-");
+    const store = openStore(home);
+    store.appendEvent(store.threadFile("keep", 1), created("keep"));
+    store.appendEvent(store.threadFile("gone", 1), created("gone"));
+    store.close();
+    const reader = new Store(home);
+    expect(reader.epochHi(1)).toBe(EPOCH + 1);
+    reader.close();
+    const second = openStore(home);
+    second.putThread(threadMeta(second, "gone", "h1"));
+    second.appendEvent(second.threadFile("gone", 1), replied("gone", 1));
+    second.appendEvent(second.threadFile("gone", 1), replied("gone", 2));
+    second.deleteThreads([second.threads.get("gone")!]);
+    // A crash after the deletion: no clean stop records anything more.
+    const snapshot = snapshotOf(home);
+    second.close();
+    powerLoss(home, snapshot);
+    const third = openStore(home);
+    cleanups.push(() => third.close());
+    expect(rowids(home).filter((r) => r >= 2 * EPOCH)).toEqual([]);
+    expect(third.epochHi(2)).toBe(2 * EPOCH + 1);
+    expect(third.epochHi(1)).toBe(EPOCH + 1);
+  });
+
+  it("an epoch switch while running records the full epoch's hi", () => {
+    const home = tempDir(cleanups, "cafe-epoch-hi-switch-");
+    const store = openStore(home, { epoch: { size: 100, margin: 10 } });
+    cleanups.push(() => store.close());
+    const file = store.threadFile("t", 1_700_000_000_000);
+    store.appendEvent(file, created("t"));
+    for (let i = 1; i < 95; i++) {
+      store.ensureLogOpen();
+      store.appendEvent(file, replied("t", i));
+    }
+    expect(store.epochHi(1)).toBe(190);
+    expect(store.handedOutHi(2)).toBe(Math.max(...rowids(home)));
   });
 });

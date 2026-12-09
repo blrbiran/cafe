@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stringify } from "yaml";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { eventAssignments } from "@cafe/protocol";
 import { runDaemon, type Running } from "@cafe/daemon";
 import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
@@ -78,14 +78,10 @@ describe("direct links while the Root is offline (ADR-0004)", () => {
     const result = await c.ask({ body: "replay this result", to: "worker" });
     const ownerEvents = await untilClosed(c, result.threadId, result.orderId);
     expect(ownerEvents.find(({ event }) => event.type === "order.final-accepted")).toMatchObject({ eventHostId: owner.daemon.hostId });
-    const recipientReplay = recipient.daemon as unknown as { flushBackfill(): Promise<void> };
-    const pauseReplay = vi.spyOn(recipientReplay, "flushBackfill").mockResolvedValue(undefined);
-    cleanup.push(() => { pauseReplay.mockRestore(); });
     const restored = await startDaemon("secure-root", { home: rootHome, mode: "root", config: { port: root.server.port, security: { mode: "tls", tls: { port: root.server.tlsPort } } } });
     cleanup.push(restored.stop);
     await waitFor(() => restored.daemon.thread(result.threadId)?.meta.status === "done" && recipient.daemon.rootOnline, 5000);
-    pauseReplay.mockRestore();
-    await recipientReplay.flushBackfill();
+    // #319 v16 §4.10: the recipient's reply reaches the Root through its log once it is back.
     await waitFor(() => restored.daemon.thread(result.threadId)?.meta.replies.some((reply) => reply.agentId === worker.rec.agentId) === true, 5000);
     const thread = restored.daemon.thread(result.threadId)!;
     expect(thread.meta.status).toBe("done");
@@ -122,15 +118,20 @@ describe("direct links while the Root is offline (ADR-0004)", () => {
     await waitFor(() => root.daemon.thread(res.threadId)?.meta.status === "done" && (root.daemon.thread(res.threadId)?.meta.replies.length ?? 0) > 0, 5000);
     const onRoot = root.daemon.thread(res.threadId)!;
     expect(onRoot.meta.replies[0]).toMatchObject({ agentId: worker.rec.agentId });
-    // Backfill is idempotent on eventId: no duplicate events on the Root's copy.
+    // Idempotent on eventId: no duplicate events on the Root's copy.
     const ids = onRoot.events.map((e) => e.eventId);
     expect(new Set(ids).size).toBe(ids.length);
+    // N9, plaintext (#319 v16 §4.2): two children's logs reach the Root in either order — the target's
+    // log carries the owner's creation (relayed to it directly) before its own reply, so the Root
+    // converges on every event of both, nothing staged.
+    const sorted = (d: { daemon: { thread(id: string): { events: Array<{ eventId: string }> } | undefined } }) => (d.daemon.thread(res.threadId)?.events ?? []).map((e) => e.eventId).sort();
+    await waitFor(() => [a, b].every((d) => sorted(d).every((id) => sorted(root).includes(id))), 5000);
+    expect(root.daemon.store.pending.list(res.threadId)).toEqual([]);
   });
 
-  // Round 89 (#319 v6 P2.2): the time window is gone. What the Root catches up on is decided by
-  // comparing `(thread, origin)` positions, not by a clock, so the assertion is the one the design
-  // promises: after the reconnect the two sides hold the same positions, and the dirty mark clears.
-  it("catches up only the Threads written during the outage (#31), by position", async () => {
+  // Round 89 (#319 v6 P2.2), protocol 5 (#319 v16 §4.10): the time window is gone, and so is the
+  // dirty mark: the Root reads the child's log from the position it holds.
+  it("catches up what was written during the outage (#31) from the log position, nothing marked or guessed", async () => {
     const { root, a } = await network();
     const c = await customer(a.addr);
     cleanup.push(() => c.close());
@@ -142,20 +143,18 @@ describe("direct links while the Root is offline (ADR-0004)", () => {
     await waitFor(() => !a.daemon.rootOnline, 3000);
     const follow = await c.ask({ body: "during the outage", threadId: first.threadId });
     await untilClosed(c, first.threadId, follow.orderId);
-    // The local commit marks the Thread dirty; no time is recorded, because none is guessed.
-    expect(a.daemon.store.getKv<string[]>("replicationDirty")).toContain(first.threadId);
+    // #319 v16 §4.10: no dirty mark and no time window — the Root reads the child's log from its position.
+    expect(a.daemon.store.getKv("replicationDirty")).toBeUndefined();
     expect(a.daemon.store.getKv("backfillSince")).toBeUndefined();
 
     await root.start();
     await waitFor(() => a.daemon.rootOnline, 5000);
     await waitFor(() => root.daemon.thread(first.threadId)?.meta.turns === 2 && root.daemon.thread(first.threadId)?.meta.status === "done", 5000);
-    // Position-for-position equality, not just "the Root has some events": the completion criterion.
-    const positions = (d: { daemon: { store: { replication: { originsOf(id: string): Array<{ originHost: string; maxSeq: number }> } } } }) =>
-      Object.fromEntries(d.daemon.store.replication.originsOf(first.threadId).map(({ originHost, maxSeq }) => [originHost, maxSeq]));
-    await waitFor(() => JSON.stringify(positions(root)) === JSON.stringify(positions(a)), 5000);
-    const ids = root.daemon.thread(first.threadId)!.events.map((e) => e.eventId);
+    // Event for event: everything the child holds of the Thread is on the Root, once.
+    const held = (d: { daemon: { thread(id: string): { events: Array<{ eventId: string }> } | undefined } }) => (d.daemon.thread(first.threadId)?.events ?? []).map((e) => e.eventId);
+    await waitFor(() => held(a).every((id) => held(root).includes(id)), 5000);
+    const ids = held(root);
     expect(new Set(ids).size).toBe(ids.length);
-    await waitFor(() => (a.daemon.store.getKv<string[]>("replicationDirty") ?? []).length === 0, 3000);
   });
 
   it("supports a follow-up and a cancel over the direct link", async () => {

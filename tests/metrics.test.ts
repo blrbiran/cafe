@@ -14,7 +14,6 @@ interface Authority {
   exportLagSeq: number; exportFailures: number;
   imported: number; importSkipped: number; importConflicts: number; externalAppends: number;
   quarantined: number;
-  replicationLag: Array<{ threadId: string; originHost: string; behind: number }>;
 }
 
 async function authority(addr: string): Promise<Authority> {
@@ -116,7 +115,8 @@ describe("health stays a liveness probe (#319 v7 A1)", () => {
     // Cheap counters remain on /api/health.
     expect(health.metrics).toHaveProperty("eventsSinceStart");
     const authority = (await (await fetch(`http://${d.addr}/api/metrics`)).json()) as Record<string, unknown>;
-    expect(authority).toHaveProperty("replicationLag");
+    // #319 v16 §4.9: the per-(Thread, origin) lag went with `origin_seq_max` (schema v6).
+    expect(authority).not.toHaveProperty("replicationLag");
     expect(authority).toHaveProperty("quarantined");
   });
 });

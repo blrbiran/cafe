@@ -5,22 +5,15 @@ import { describe, expect, it } from "vitest";
 import { startDaemon, useCleanup } from "./helpers.ts";
 
 /**
- * Round 91 (#319 v8): a daemon stopped while a replication flush is in flight must not touch the
- * closed Store.
+ * Round 91 (#319 v8): a daemon stopped while replication work is in flight must not touch the closed
+ * Store. Protocol 4's hazard was the pull loop's awaits; #319 v16 (protocol 5) has no pull, but a
+ * link's paging and its position writes still run around `stop()` — a page answered or applied after
+ * the Store closed, a position flush timer, a retry. This drives it end to end: a Root and a child
+ * whose links are paging, `stop()` called meanwhile, repeated to hit the window.
  *
- * The bug was reproducible only under concurrency: the replication/direct-link/e2e suites failed
- * with an unhandled `database is not open` in roughly two of three runs before the fix, while every
- * `it()` stayed green. This drives it end to end: a Root with a lagging child pull, `stop()` called
- * during it, repeated enough times to hit the window.
- *
- * It asserts on `unhandledRejection`, which is what the suite printed; a throw inside the flush is
- * swallowed by the flush's own catch, so an assertion on the returned promise would not see it.
- *
- * Honest scope: this does NOT reproduce the race every run. Without the guard it still passed here,
- * because whether `stop()` lands inside the await depends on machine timing; the reliable evidence
- * for the fix was the loop (`replication-cursor` + `direct-links` + `e2e`, 4 of 6 runs failed
- * before, 13 consecutive runs clean after). What this test does buy is a cheap, deterministic guard
- * against the *shape* regressing: a stop during a live replication flush must stay silent.
+ * It asserts on `unhandledRejection` (and nothing thrown into the void), which is what the suites
+ * printed when the shape regressed. Honest scope: whether `stop()` lands inside the window depends on
+ * machine timing; what this buys is a cheap guard against the shape regressing.
  */
 
 const cleanups = useCleanup();
@@ -37,7 +30,7 @@ describe("stopping a daemon mid-replication (#319 v8)", () => {
         cleanups.push(() => rmSync(home, { recursive: true, force: true }));
         const child = await startDaemon("child", { home: mkdtempSync(join(tmpdir(), "cafe-stop-repl-child-")), config: { root: root.addr } });
         cleanups.push(child.stop);
-        // Stop the Root while its 2 s replication retry may be in flight, then stop the child.
+        // Stop the Root while the links may still be paging, then stop the child.
         await new Promise((r) => setTimeout(r, 300));
         await root.stop();
         await child.stop();

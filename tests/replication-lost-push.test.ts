@@ -1,35 +1,40 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { stringify } from "yaml";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { FAST, barista, customer, identity, startDaemon, tempDir, untilClosed, useCleanup, waitFor } from "./helpers.ts";
 import { enrollTestChild } from "./tls-helpers.ts";
-import { Replication } from "../packages/daemon/src/replication.ts";
+import { LogReceiver } from "../packages/daemon/src/links/receiver.ts";
 import { openStore } from "./harness/store.ts";
+import { commit, created, memoryLink, replied, sender, storeApply } from "./harness/log.ts";
 
 /**
- * Round 97 (#319 v13 D1–D3): a push lost on a link that stays up. The receiver cannot see a missing
- * *last* event — nothing after it reveals the gap — so the positions are compared once per retry tick
- * for the Threads that saw activity (a child's own writes, or the Root's hint of what it pushed). The
- * replication lag that never went idle used to cover this by accident, at a cost that grew with
- * history; these tests pin the deliberate mechanism.
+ * #319 v16 §4.6, N8 (rewritten for protocol 5): a log position moves only past an event that came to
+ * an outcome (stored, staged, consumed, rejected). An event whose apply fails retryably holds the
+ * position before it; the link pages from there after the retry delay and the event lands — the
+ * Order closes on every Host. Only the "other" class is skipped, after five failures in a row by
+ * eventId; storage failures never are. (Protocol 4's lost-push recovery — the position exchange and
+ * the Root's hints — is gone with the pull path: a frame is lost only with its connection, and a new
+ * connection pages from the position.)
  */
 const cleanup = useCleanup();
 const timing = { ...FAST, linkConnectTimeoutMs: 300, linkIdleMs: 60_000 };
 
-type Notifier = { notifyBatched(method: string, item: string): void };
-/** Drop the first pushed event of `type` on this link (protocol 4: an item of `thread/events`). */
-function dropFirst(peer: Notifier, type: string): { dropped: () => boolean } {
-  const push = peer.notifyBatched.bind(peer);
+type Recording = { recordEvent(env: ThreadEnvelope, opts?: { received?: boolean }): unknown };
+/** The first received event of `type` on this daemon fails once, retryably (an unclassified error). */
+function failOnce(daemon: unknown, type: string): { failed: () => boolean } {
+  const d = daemon as Recording;
+  const original = d.recordEvent.bind(d);
   let done = false;
-  peer.notifyBatched = (method, item) => {
-    const env = JSON.parse(item) as ThreadEnvelope;
-    if (!done && method === "thread/events" && env?.event?.type === type) { done = true; return; }
-    push(method, item);
-  };
-  return { dropped: () => done };
+  vi.spyOn(d, "recordEvent").mockImplementation((env, opts) => {
+    if (!done && opts?.received && env?.event?.type === type) {
+      done = true;
+      throw new Error(`injected failure applying ${type}`);
+    }
+    return original(env, opts);
+  });
+  return { failed: () => done };
 }
 
 async function plaintextNetwork(t: typeof timing = timing) {
@@ -46,64 +51,81 @@ async function plaintextNetwork(t: typeof timing = timing) {
   return { root, a, b };
 }
 
-describe("a push lost on a live link is recovered (#319 v13 D1)", () => {
-  it("child → Root: the Root gets the owner's close it never received", async () => {
+describe("an event that fails to apply holds the position until it lands (#319 v16 §4.6, N8)", () => {
+  it("child → Root: the Root gets the owner's close after its first apply failed", async () => {
     const { root, a } = await plaintextNetwork();
-    const lost = dropFirst((a.daemon as unknown as { uplink: Notifier }).uplink, "order.closed");
+    const failing = failOnce(root.daemon, "order.closed");
     const c = await customer(a.addr);
     cleanup.push(() => c.close());
-    const res = await c.ask({ body: "lose the close", to: "worker" });
+    const res = await c.ask({ body: "fail the close once", to: "worker" });
     await untilClosed(c, res.threadId, res.orderId);
-    expect(lost.dropped()).toBe(true);
+    await waitFor(() => failing.failed(), 5000);
     await waitFor(() => root.daemon.thread(res.threadId)?.meta.status === "done", 8000);
+    expect(root.daemon.replicationHealth().stalled.pc1).toBeGreaterThan(0);
   }, 30_000);
 
-  it("Root → child: the target Host gets the close the Root relayed and lost", async () => {
-    const { root, a, b } = await plaintextNetwork();
-    const toB = (root.daemon as unknown as { children: Map<string, Notifier> }).children.get("pc2")!;
-    const lost = dropFirst(toB, "order.closed");
+  it("Root → child: the target Host gets the close the Root relayed after its first apply failed", async () => {
+    const { a, b } = await plaintextNetwork();
+    const failing = failOnce(b.daemon, "order.closed");
     const c = await customer(a.addr);
     cleanup.push(() => c.close());
-    const res = await c.ask({ body: "lose the relay", to: "worker" });
+    const res = await c.ask({ body: "fail the relay once", to: "worker" });
     await untilClosed(c, res.threadId, res.orderId);
-    await waitFor(() => lost.dropped(), 3000);
+    await waitFor(() => failing.failed(), 5000);
     await waitFor(() => b.daemon.thread(res.threadId)?.meta.status === "done", 8000);
   }, 30_000);
 
-  // Round 97: a reply that reaches the owner by a position pull (its push was lost or late) must feed
-  // the owner's tracking, or the Order never closes — the stress flake that exposed `skipTrack: true`.
-  it("closes the Order when the owner gets the answer by a pull, not a push", async () => {
-    // Deadlines longer than a retry tick or two: the answer arrives by the next position exchange.
-    const { root, a } = await plaintextNetwork({ ...timing, ackTimeoutMs: 10_000, heartbeatIntervalMs: 3_000 });
-    const toA = (root.daemon as unknown as { children: Map<string, Notifier> }).children.get("pc1")!;
-    const lost = dropFirst(toA, "order.replied");
+  it("closes the Order when the owner's first apply of the answer failed and the retried page brought it", async () => {
+    const { a } = await plaintextNetwork({ ...timing, ackTimeoutMs: 10_000, heartbeatIntervalMs: 3_000 });
+    const failing = failOnce(a.daemon, "order.replied");
     const c = await customer(a.addr);
     cleanup.push(() => c.close());
-    const res = await c.ask({ body: "answer by pull", to: "worker" });
+    const res = await c.ask({ body: "answer on the retry", to: "worker" });
     await untilClosed(c, res.threadId, res.orderId, 10_000);
-    expect(lost.dropped()).toBe(true);
+    expect(failing.failed()).toBe(true);
     expect(a.daemon.thread(res.threadId)?.meta.status).toBe("done");
   }, 30_000);
 
-  it("the Root hints each child, once per tick, which Threads it pushed to it", async () => {
-    const { root, a, b } = await plaintextNetwork();
-    const hinted: string[] = [];
-    const internal = b.daemon as unknown as { replicationTouched: Set<string> };
-    const add = internal.replicationTouched.add.bind(internal.replicationTouched);
-    const c = await customer(a.addr);
-    cleanup.push(() => c.close());
-    const res = await c.ask({ body: "hint me", to: "worker" });
-    await untilClosed(c, res.threadId, res.orderId);
-    // After pc2's own writes were compared, only a hint can put the Thread back on its list.
-    await waitFor(() => !internal.replicationTouched.has(res.threadId), 5000);
-    internal.replicationTouched.add = (id: string) => { hinted.push(id); return add(id); };
-    (root.daemon as unknown as { replicationHints: Map<string, Set<string>> }).replicationHints.set("pc2", new Set([res.threadId]));
-    await waitFor(() => hinted.includes(res.threadId), 5000);
+  it("only the other class is skipped as poison, after five failures in a row; a storage failure holds the link", async () => {
+    const run = async (kind: "other" | "storage") => {
+      const root = openStore(tempDir(cleanup, "cafe-n8-root-"), { host: "root" });
+      root.prepareThreadHosts(true);
+      const child = openStore(tempDir(cleanup, "cafe-n8-child-"), { host: "c1" });
+      cleanup.push(() => root.close(), () => child.close());
+      commit(root, created("T", "c1"), replied("T", "root", "bad"), replied("T", "root", "after"));
+      const apply = storeApply(child);
+      let attempts = 0;
+      const skipped: string[] = [];
+      const link = memoryLink();
+      const s = sender(root, ["root", "root"]);
+      link.a.handleSync("log/page", (params, _p, reply) => s.handlePage(link.a, params, reply));
+      const r = new LogReceiver({
+        store: child, retryMs: 10, skipped: (code) => skipped.push(code),
+        apply: (env) => {
+          if ((env.event as { text?: string }).text === "bad") { attempts++; throw new Error("bad event"); }
+          return apply(env);
+        },
+        classify: () => (kind === "other" ? { kind: "retry", reason: "error", poison: true } : { kind: "retry", reason: "storage", poison: false }),
+      });
+      cleanup.push(() => { r.stop(); link.a.closed(); });
+      s.attach(link.a, "fromRoot", ["c1", "c1"]);
+      const recv = r.attach(link.b, "root", "fromRoot");
+      return { recv, attempts: () => attempts, skipped, child };
+    };
+    const other = await run("other");
+    await waitFor(() => other.recv.state === "live");
+    expect(other.attempts()).toBe(5);
+    expect(other.skipped).toEqual(["poison"]);
+    expect(other.child.readEvents(other.child.threadFile("T", 1)).map((e) => (e.event as { text?: string }).text)).toEqual([undefined, "after"]);
+    const storage = await run("storage");
+    await waitFor(() => storage.attempts() >= 8);
+    expect(storage.recv.state).toBe("paging");
+    expect(storage.skipped).toEqual([]);
   }, 30_000);
 });
 
-describe("TLS: the Root pulls a child's events by its hostId (#319 v13 D2)", () => {
-  it("recovers a lost child push without a reconnect", async () => {
+describe("TLS: a child's event that failed to apply on the Root lands on the retry (#319 v16 §4.6)", () => {
+  it("recovers without a reconnect", async () => {
     const rootHome = mkdtempSync(join(tmpdir(), "cafe-tls-lost-root-"));
     const childHome = mkdtempSync(join(tmpdir(), "cafe-tls-lost-child-"));
     cleanup.push(() => rmSync(rootHome, { recursive: true, force: true }), () => rmSync(childHome, { recursive: true, force: true }));
@@ -119,112 +141,13 @@ describe("TLS: the Root pulls a child's events by its hostId (#319 v13 D2)", () 
     await waitFor(() => child.daemon.rootOnline, 10_000);
     const b = await barista(root.addr, identity("tlsworker"));
     cleanup.push(() => b.client.close());
-    const lost = dropFirst((child.daemon as unknown as { uplink: Notifier }).uplink, "order.closed");
+    const failing = failOnce(root.daemon, "order.closed");
     const c = await customer(child.addr);
     cleanup.push(() => c.close());
-    const res = await c.ask({ body: "lose the close over TLS", to: "tlsworker" });
+    const res = await c.ask({ body: "fail the close over TLS once", to: "tlsworker" });
     await untilClosed(c, res.threadId, res.orderId);
-    expect(lost.dropped()).toBe(true);
+    await waitFor(() => failing.failed(), 5000);
     await waitFor(() => root.daemon.thread(res.threadId)?.meta.status === "done", 8000);
-    await waitFor(() => root.daemon.store.replication.lag().length === 0 && child.daemon.store.replication.lag().length === 0, 8000);
+    await waitFor(() => root.daemon.replicationHealth().links.inbound.every((l) => l.state === "live" && !l.stalled), 8000);
   }, 40_000);
-});
-
-describe("a pull applies only the serving Host's own origin when asked to (#319 v13 D3)", () => {
-  it("drops an event of another origin carried in a page", async () => {
-    const home = tempDir(cleanup, "cafe-d3-");
-    writeFileSync(join(home, "config.yml"), stringify({ host: "r" }));
-    const store = openStore(home);
-    cleanup.push(() => store.close());
-    const applied: string[] = [];
-    const replication = new Replication({ store, fetch: async () => ({ events: [], done: true }), apply: (env) => { applied.push(env.eventId); return { kind: "stored" }; }, log: () => {} });
-    const env = (eventId: string, originHost: string, originSeq: number): ThreadEnvelope => ({
-      eventId, threadId: "t", orderId: "o", host: originHost, at: originSeq, originHost, originSeq,
-      event: { type: "order.replied", agentId: "w", text: eventId, final: false },
-    } as ThreadEnvelope);
-    const page = [env("own-1", "child", 1), env("forged-1", "elsewhere", 1)];
-    await replication.pullThreads(
-      [{ threadId: "t", origins: [{ originHost: "child", maxSeq: 1 }, { originHost: "elsewhere", maxSeq: 1 }] }],
-      async ({ originHost }) => ({ events: originHost === "child" ? page : [], done: true }),
-      undefined,
-      { onlyOrigins: new Set(["child"]) },
-    );
-    expect(applied).toEqual(["own-1"]);
-  });
-});
-
-// Project rule (Round 96): a new startup migration is proven by starting a daemon on a home that
-// holds the old data. Here: `origin_seq_max` without `applied`, the old insert trigger, a dense origin
-// and an origin with a hole below its maximum.
-describe("origin applied positions on an old home (#319 v13 D1 migration)", () => {
-  it("adds the column, replaces the trigger and seeds the gap-free positions when the daemon starts", async () => {
-    const home = tempDir(cleanup, "cafe-applied-migration-");
-    const store = openStore(home);
-    const file = store.threadFile("t", 1);
-    const ev = (eventId: string, originHost: string, originSeq: number, event: ThreadEnvelope["event"]): ThreadEnvelope =>
-      ({ eventId, threadId: "t", orderId: "o", host: originHost, at: originSeq, originHost, originSeq, event } as ThreadEnvelope);
-    store.appendEvent(file, ev("c", "dense", 1, { type: "order.created", order: { orderId: "o", threadId: "t", kind: "order", from: { id: "cli:1", address: "cli@dense", host: "dense" }, body: "q", createdAt: 1, chain: [], depth: 0, history: [], turn: 1 } }));
-    store.appendEvent(file, ev("r2", "dense", 2, { type: "order.replied", agentId: "w", text: "a", final: false }));
-    store.appendEvent(file, ev("h1", "holey", 1, { type: "order.replied", agentId: "w", text: "b", final: false }));
-    store.appendEvent(file, ev("h3", "holey", 3, { type: "order.replied", agentId: "w", text: "c", final: false }));
-    const db = (store as unknown as { db: { exec(sql: string): void } }).db;
-    // Back to the pre-Round-97 shape.
-    db.exec(`
-      DROP TRIGGER events_totals_ai;
-      CREATE TRIGGER events_totals_ai AFTER INSERT ON events BEGIN
-        INSERT INTO events_totals(thread_id,n,chars,creations) VALUES (new.thread_id,1,LENGTH(new.json),0)
-          ON CONFLICT(thread_id) DO UPDATE SET n=n+1, chars=chars+LENGTH(new.json);
-        INSERT INTO origin_seq_max(thread_id,origin_host,max_seq) SELECT new.thread_id, new.origin_host, new.origin_seq
-          WHERE new.origin_host IS NOT NULL AND new.origin_seq IS NOT NULL
-          ON CONFLICT(thread_id,origin_host) DO UPDATE SET max_seq=MAX(origin_seq_max.max_seq, new.origin_seq);
-      END;
-      ALTER TABLE origin_seq_max DROP COLUMN applied;
-      DELETE FROM kv WHERE key = 'originAppliedBuilt';
-      PRAGMA user_version = 0;
-    `);
-    store.close();
-
-    const d = await startDaemon("migrated", { home });
-    cleanup.push(d.stop);
-    expect(d.daemon.store.replication.appliedOf("t")).toEqual(new Map([["dense", 2], ["holey", 0]]));
-    expect(d.daemon.store.replication.lag()).toEqual([{ threadId: "t", originHost: "holey", behind: 3 }]);
-    // The new trigger: a pushed next position advances `applied`.
-    d.daemon.store.ensureLogOpen();
-    d.daemon.store.appendEvent(file, ev("r3", "dense", 3, { type: "order.replied", agentId: "w", text: "d", final: false }));
-    expect(d.daemon.store.replication.appliedOf("t").get("dense")).toBe(3);
-  });
-});
-
-
-// Round 97 (found by the multi-Host stress): a pull that fills a hole starts below rows this Host
-// already holds. Re-applying such a row — stored here in another Host's encoding — was an "event ID
-// conflict" that aborted the whole pull, so a restarted child never caught up.
-describe("a hole-filling pull skips rows already held", () => {
-  it("fills the hole and reaches the peer's maximum even when a held row is encoded differently", async () => {
-    const home = tempDir(cleanup, "cafe-held-rows-");
-    const store = openStore(home);
-    cleanup.push(() => store.close());
-    const file = store.threadFile("t", 1);
-    const ev = (eventId: string, originSeq: number, text: string): ThreadEnvelope => ({
-      eventId, threadId: "t", orderId: "o", host: "p", at: originSeq, originHost: "p", originSeq,
-      event: { type: "order.replied", agentId: "w", text, final: false },
-    } as ThreadEnvelope);
-    store.appendEvent(file, ev("e1", 1, "one"));
-    store.appendEvent(file, ev("e3", 3, "three, as stored here"));
-    // #319 v16 §3.4 (N22): the daemon's apply consumes a held event by one key read before anything
-    // else; this harness's apply does the same.
-    const replication = new Replication({ store, fetch: async () => ({ events: [], done: true }), apply: (env) => {
-      if (store.replication.holds(env.eventId)) return { kind: "consumed" };
-      store.appendEvent(file, env);
-      return { kind: "stored" };
-    }, log: () => {} });
-    const page = [ev("e2", 2, "two"), ev("e3", 3, "three, as the peer stores it"), ev("e4", 4, "four")];
-    const result = await replication.pullThreads(
-      [{ threadId: "t", origins: [{ originHost: "p", maxSeq: 4 }] }],
-      async ({ seq }) => ({ events: page.filter((e) => e.originSeq! > seq), done: true, origins: [{ originHost: "p", maxSeq: 4 }] }),
-    );
-    expect(result.confirmed).toEqual(["t"]);
-    expect(store.replication.lag()).toEqual([]);
-    expect(store.replication.position("t", "p")).toBe(4);
-  });
 });

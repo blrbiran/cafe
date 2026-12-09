@@ -29,6 +29,9 @@ function holdFirst(daemon: unknown, type: string, host: string): { held: () => n
       count++;
       return { kind: "skipped" };
     }
+    // #319 v16 stage 2: a held-back event comes again (a page asked again after a retry); the hold
+    // covers every copy, or the second one would apply the event the test means to hold back.
+    if ([...parked.values()].some((p) => p.env.eventId === env.eventId)) return { kind: "consumed" };
     const result = original(env, opts);
     const waiting = parked.get(env.threadId);
     if (waiting && waiting.env.eventId !== env.eventId) {

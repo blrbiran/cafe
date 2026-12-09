@@ -74,7 +74,8 @@ export class Mirrors {
     return this.hostSeenMap()[host] ?? this.deps.startedAt();
   }
 
-  private seenAt(host: string): number | undefined {
+  /** When this Host last saw `host`, if it ever did (no default). */
+  seenAt(host: string): number | undefined {
     return this.hostSeenMap()[host];
   }
 
