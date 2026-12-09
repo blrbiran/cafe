@@ -180,6 +180,7 @@ describe("origin applied positions on an old home (#319 v13 D1 migration)", () =
       END;
       ALTER TABLE origin_seq_max DROP COLUMN applied;
       DELETE FROM kv WHERE key = 'originAppliedBuilt';
+      PRAGMA user_version = 0;
     `);
     store.close();
 

@@ -23,6 +23,8 @@ import { JournalMirror, type MirrorRow } from "./journal-mirror.ts";
 
 /** How much of one journal an ordinary read imports in a single pass. */
 const IMPORT_PAGE_BYTES = 2 * 1024 * 1024;
+/** The schema ladder's top step (`PRAGMA user_version`); see `initialize`. */
+export const SCHEMA_VERSION = 1;
 /** Round 93: how long new events wait before the search index catches up (one FTS transaction per burst). */
 const SEARCH_CATCH_UP_MS = 100;
 const SEARCH_PAGE = 500;
@@ -306,6 +308,20 @@ export class Store {
       PRAGMA cache_size = -64000;
       PRAGMA mmap_size = 268435456;
       PRAGMA temp_store = MEMORY;
+    `);
+    // Round 98 (#319 v14 §3.F): the schema ladder. A database at SCHEMA_VERSION has every table,
+    // column, index, trigger and one-time rebuild below; opening it runs none of the probes. A
+    // database below it runs the idempotent steps it lacks, then records the version, so an old
+    // home upgrades without anyone touching it. A later schema change adds a step, never edits one.
+    const version = (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
+    if (version >= SCHEMA_VERSION) return;
+    if (version < 1) this.schemaV1();
+    this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+  }
+
+  /** Schema version 1: everything up to Round 97, as idempotent probes (a home of any older release). */
+  private schemaV1(): void {
+    this.db.exec(`
       CREATE TABLE IF NOT EXISTS threads (
         thread_id TEXT PRIMARY KEY,
         created_at INTEGER NOT NULL,
