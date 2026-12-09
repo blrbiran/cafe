@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { X509Certificate } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { enrollTestChild, httpsRequest, spkiOf } from "./tls-helpers.ts";
+import { enrollTestChild, httpsRequest, servedLeafFingerprint, servedLeafPem, spkiOf } from "./tls-helpers.ts";
 import { daemonHttpUrl } from "@cafe/protocol/urls";
 import { startDaemon, useCleanup, tempDir, waitFor } from "./helpers.ts";
 
@@ -74,24 +74,7 @@ describe("leaf renewal", () => {
   }, 40_000);
 });
 
-/** The leaf a fresh connection sees, as its SHA-256 fingerprint. */
-async function leafFingerprint(port: number, ca: string): Promise<string> {
-  return new X509Certificate(await leafPem(port, ca)).fingerprint256;
-}
-
-async function leafPem(port: number, ca: string): Promise<string> {
-  const { get, Agent } = await import("node:https");
-  return new Promise((resolve, reject) => {
-    // A fresh connection every time: a keep-alive agent would reuse the pre-renewal socket and see
-    // the old leaf even though the server already swapped its context.
-    const req = get({ host: "127.0.0.1", port, path: "/api/health", ca, servername: undefined, agent: new Agent({ keepAlive: false }) }, (res) => {
-      const socket = res.socket as unknown as { getPeerCertificate(): { raw: Buffer } };
-      const raw = socket.getPeerCertificate().raw;
-      res.resume();
-      resolve(`-----BEGIN CERTIFICATE-----\n${raw.toString("base64").match(/.{1,64}/g)!.join("\n")}\n-----END CERTIFICATE-----\n`);
-    });
-    req.on("error", reject);
-  });
-}
+const leafFingerprint = servedLeafFingerprint;
+const leafPem = servedLeafPem;
 
 export { httpsRequest };

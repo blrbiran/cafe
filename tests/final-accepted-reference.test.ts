@@ -3,6 +3,8 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { barista, customer, identity, startDaemon, untilClosed, useCleanup, waitFor, FAST } from "./helpers.ts";
 import { startEnrolledChild } from "./tls-helpers.ts";
+import { openStore } from "./harness/store.ts";
+import { tempDir } from "./helpers.ts";
 
 /**
  * #319 v17 §3.B (protocol 6): an `order.final-accepted` names its answer (`replyEventId`) instead of
@@ -83,4 +85,28 @@ describe("the accepted answer is a reference (#319 v17 §3.B)", () => {
     const legacy = { eventId: "x", threadId: "t", orderId: "o", host: "h", at: 1, event: { type: "order.final-accepted", agentId: "a", assignmentId: "s", replyEventId: "r", text: "legacy" } } as never;
     expect(store.hydrate(legacy).event).toEqual({ type: "order.final-accepted", agentId: "a", assignmentId: "s", replyEventId: "r", text: "legacy" });
   }, 60_000);
+});
+
+describe("hydration details (#319 v17 §3.B review)", () => {
+  it("fills text and attachments from the reply, and only from the same Order's reply", () => {
+    const store = openStore(tempDir(cleanup, "cafe-hyd-"), { host: "h" });
+    cleanup.push(() => store.close());
+    {
+      const file = store.threadFile("T", 1);
+      const at = 1_700_000_000_000;
+      store.putThread({ threadId: "T", orderId: "o1", kind: "order", channel: "default", from: { id: "cli:1", address: "cli@h", host: "h" }, targets: [], status: "done", summary: "q", summaryTurn: 1, createdAt: at, file, turns: 1, replies: [], declines: [] } as never);
+      store.appendEvent(file, { eventId: "r1", threadId: "T", orderId: "o1", host: "h", at, event: { type: "order.replied", agentId: "a", assignmentId: "s", text: "with a file", final: true, awaitingOwner: true, attachments: [{ id: "f1", name: "out.txt", mime: "text/plain", size: 3, sha256: "0".repeat(64), host: "h" }] } } as never);
+      store.appendEvent(file, { eventId: "f1acc", threadId: "T", orderId: "o1", host: "h", at, event: { type: "order.final-accepted", agentId: "a", assignmentId: "s", replyEventId: "r1" } } as never);
+      // A reference that names another Order's reply in the same Thread is not hydrated.
+      store.appendEvent(file, { eventId: "f2acc", threadId: "T", orderId: "o2", host: "h", at, event: { type: "order.final-accepted", agentId: "a", assignmentId: "s", replyEventId: "r1" } } as never);
+
+      const events = store.readEvents(file);
+      const ok = events.find((e) => e.eventId === "f1acc")!;
+      expect(ok.event).toMatchObject({ text: "with a file", attachments: [{ id: "f1" }] });
+      const wrongOrder = events.find((e) => e.eventId === "f2acc")!;
+      expect(wrongOrder.event).not.toHaveProperty("text");
+      // The stored row stays a reference; `findEventById` is the evidence path and reads it raw.
+      expect(store.findEventById(file, "f1acc")!.event).not.toHaveProperty("text");
+    }
+  });
 });

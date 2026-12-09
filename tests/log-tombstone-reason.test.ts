@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
 import type { RecordOutcome } from "../packages/daemon/src/record-outcome.ts";
-import type { Store } from "../packages/daemon/src/store.ts";
+import { SCHEMA_VERSION, type Store } from "../packages/daemon/src/store.ts";
 import { customer, identity, startDaemon, tempDir, useCleanup } from "./helpers.ts";
 import { openStore } from "./harness/store.ts";
 
@@ -87,6 +87,26 @@ describe("a deletion's reason (#319 v17 §3.A, schema v7)", () => {
     expect(retention.store.tombstoneAt("T")).toBeUndefined();
   });
 
+  // Review CRITICAL (Round 103): a second delete of a rebuilt Thread used to overwrite the marker —
+  // the original Orders left `events`, so they fell out of the set, and a retention prune even
+  // downgraded `manual` to `retention`. The old Orders' history then came back.
+  it("a second delete of a rebuilt Thread keeps it manual and keeps the Orders deleted before", () => {
+    const { store, deletedAt } = deletedStore("manual");
+    // A new Order rebuilds the Thread.
+    store.putThread(meta(store, "T", HOME_HOST, "T-o2"));
+    store.appendEvent(store.threadFile("T", 1), creation("T", HOME_HOST, deletedAt + 1000, "T-o2"));
+    // A person deletes again — and later the retention sweep prunes the rebuilt Thread.
+    store.deleteThreads([store.threads.get("T")!], "manual");
+    expect(store.tombstoneReason("T")).toBe("manual");
+    expect(store.tombstoned(ev("T", "late-first", "c", deletedAt + 5000, 1, undefined, "T-o"))).toBe(true);
+    store.putThread(meta(store, "T", HOME_HOST, "T-o3"));
+    store.appendEvent(store.threadFile("T", 1), creation("T", HOME_HOST, deletedAt + 2000, "T-o3"));
+    store.deleteThreads([store.threads.get("T")!]); // the retention sweep
+    expect(store.tombstoneReason("T")).toBe("manual");
+    expect(store.tombstoned(ev("T", "late-first-2", "c", deletedAt + 6000, 1, undefined, "T-o"))).toBe(true);
+    expect(store.tombstoned(ev("T", "late-second", "c", deletedAt + 6000, 2, undefined, "T-o2"))).toBe(true);
+  });
+
   it("a person's delete is durable across a restart (the tombstone is read at arm time)", () => {
     const { home, store, deletedAt } = deletedStore("manual");
     const reopened = openStore(home, { host: HOME_HOST });
@@ -117,7 +137,7 @@ describe("a deletion's reason (#319 v17 §3.A, schema v7)", () => {
     expect(tombstoneRows(home).find((r) => r.o === "")).toMatchObject({ reason: "retention", orders: null });
     expect(migrated.tombstoneReason("T")).toBe("retention");
     const version = new DatabaseSync(join(home, "cafe.db"));
-    try { expect(version.prepare("PRAGMA user_version").get()).toEqual({ user_version: 7 }); } finally { version.close(); }
+    try { expect(version.prepare("PRAGMA user_version").get()).toEqual({ user_version: SCHEMA_VERSION }); } finally { version.close(); }
   });
 
   it("a person's delete on the daemon refuses a late row of the deleted Order and rebuilds only on a new Order", async () => {

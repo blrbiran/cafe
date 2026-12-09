@@ -2351,7 +2351,7 @@ export class Store {
     return { version, from: this.schemaRun.from, migrated: this.schemaRun.migrated, target: SCHEMA_VERSION };
   }
 
-  /** Round 85 (#319 Phase 1): the authority's own health, for `/api/health`.
+  /** Round 85 (#319 Phase 1): the authority's own health, for `/api/metrics`.
    * #319 v17 §3.C (schema v8): computed from `events` on demand — the derived table and its
    * per-event trigger are gone. A full scan, on a loopback route nothing polls. */
   eventsMetrics(): {
@@ -2711,15 +2711,40 @@ export class Store {
   hydrate(env: ThreadEnvelope): ThreadEnvelope {
     const event = env.event;
     if (event?.type !== "order.final-accepted" || typeof event.text === "string") return env;
-    const row = this.db.prepare("SELECT json FROM events WHERE event_id = ? AND thread_id = ?").get(event.replyEventId, env.threadId) as { json: string } | undefined;
+    // The reply must be this Order's: a reference to another Order's reply in the same Thread is not
+    // this answer (review MINOR). A row without `orderId` (a legacy fixture) is accepted as is.
+    const row = this.db.prepare("SELECT json FROM events WHERE event_id = ? AND thread_id = ? AND (order_id = ? OR ? IS NULL)").get(event.replyEventId, env.threadId, env.orderId, env.orderId ?? null) as { json: string } | undefined;
     const reply = row ? parseEnvelope(row.json)?.event : undefined;
     if (reply?.type !== "order.replied") return env;
     return { ...env, event: { ...event, text: reply.text, ...(reply.attachments?.length ? { attachments: reply.attachments } : {}) } };
   }
 
-  /** Hydrate a batch with one statement per row that needs it (see `hydrate`). */
+  /** Hydrate a batch: one `IN` query for every reference that needs it, not one per row. */
   hydrateAll(envs: ThreadEnvelope[]): ThreadEnvelope[] {
-    return envs.map((env) => this.hydrate(env));
+    const ids = new Set<string>();
+    for (const env of envs) {
+      const event = env.event;
+      if (event?.type === "order.final-accepted" && typeof event.text !== "string") ids.add(event.replyEventId);
+    }
+    if (!ids.size) return envs;
+    const replies = new Map<string, ThreadEnvelope>();
+    const list = [...ids];
+    for (let i = 0; i < list.length; i += 200) {
+      const chunk = list.slice(i, i + 200);
+      const rows = this.db.prepare(`SELECT json FROM events WHERE event_id IN (${chunk.map(() => "?").join(", ")})`).all(...chunk) as Array<{ json: string }>;
+      for (const row of rows) {
+        const env = parseEnvelope(row.json);
+        if (env?.event.type === "order.replied") replies.set(env.eventId, env);
+      }
+    }
+    return envs.map((env) => {
+      const event = env.event;
+      if (event?.type !== "order.final-accepted" || typeof event.text === "string") return env;
+      const reply = replies.get(event.replyEventId);
+      // The reply must be this Order's (see `hydrate`).
+      if (reply?.event.type !== "order.replied" || reply.orderId !== env.orderId) return env;
+      return { ...env, event: { ...event, text: reply.event.text, ...(reply.event.attachments?.length ? { attachments: reply.event.attachments } : {}) } };
+    });
   }
 
   /** One metadata write, one commit (see `ThreadRows.write`). */
@@ -2763,9 +2788,10 @@ export class Store {
    * creations, routing, closes and final answers (`final_answer` mirrors `orderReplyView`).
    */
   followupEvents(threadId: string): ThreadEnvelope[] {
-    return envelopesOf(this.db.prepare(
+    // #319 v17 §3.B: a final answer may be a reference to its reply; hydrate before the fold reads text.
+    return this.hydrateAll(envelopesOf(this.db.prepare(
       "SELECT json FROM events WHERE thread_id = ? AND (type IN ('order.created', 'order.replaced', 'order.routed', 'order.closed') OR final_answer = 1) ORDER BY seq",
-    ).all(threadId) as { json: string }[]);
+    ).all(threadId) as { json: string }[]));
   }
 
   /**
@@ -2845,6 +2871,8 @@ export class Store {
     const doomed: Array<[string, string]> = [];
     // #319 v17 §3.A: the Orders a manual delete names in memory (set inside the transaction, used after COMMIT).
     const manualOrders = new Map<string, Set<string>>();
+    // The tombstone row this delete is about to replace (a manual one stays manual; its Orders union).
+    const priorMarkerFor = this.db.prepare("SELECT reason, orders FROM deleted_threads WHERE thread_id = ? AND origin_host = ''");
     const touchedChannels = new Set<string>();
     this.transaction(() => {
       for (const m of metas) {
@@ -2867,9 +2895,15 @@ export class Store {
         snapshot.run(deletedAt, m.threadId);
         // #319 v17 §3.A: a person's delete names the Orders that existed, so a row of one is refused
         // however late it arrives (a retention prune keeps NULL — its repair is legitimate).
-        const orders = reason === "manual" ? [...new Set([m.orderId, ...(ordersOf.all(m.threadId) as Array<{ id: string }>).map((r) => r.id)])] : null;
+        // Review CRITICAL: a later delete of a rebuilt Thread must not downgrade a manual tombstone
+        // to retention nor forget the Orders deleted before (their ids no longer sit in `events`).
+        // `manual` is sticky and the Order sets are unioned.
+        const prior = priorMarkerFor.get(m.threadId) as { reason: string; orders: string | null } | undefined;
+        const priorOrders = prior?.orders ? (JSON.parse(prior.orders) as string[]) : [];
+        const manual = reason === "manual" || prior?.reason === "manual";
+        const orders = manual ? [...new Set([...priorOrders, m.orderId, ...(ordersOf.all(m.threadId) as Array<{ id: string }>).map((r) => r.id)])] : null;
         if (orders) manualOrders.set(m.threadId, new Set(orders));
-        marker.run(m.threadId, deletedAt, reason, orders ? JSON.stringify(orders) : null);
+        marker.run(m.threadId, deletedAt, manual ? "manual" : "retention", orders ? JSON.stringify(orders) : null);
         delEvents.run(m.threadId);
         delEventAssignments.run(m.threadId);
         delJournalExport.run(m.threadId);
@@ -2892,7 +2926,11 @@ export class Store {
     this.afterCommit(() => {
       for (const m of metas) {
         this.mirrorFiles.delete(m.threadId);
-        this.tombstones.set(m.threadId, { deletedAt, reason, orders: manualOrders.get(m.threadId) ?? new Set() });
+        const kept = this.tombstones.get(m.threadId);
+        const orders = manualOrders.get(m.threadId);
+        const wantManual = reason === "manual" || kept?.reason === "manual";
+        const merged = new Set([...(kept?.orders ?? []), ...(orders ?? [])]);
+        this.tombstones.set(m.threadId, { deletedAt, reason: wantManual ? "manual" : "retention", orders: merged });
         this.repairs.delete(m.threadId);
       }
       for (const [threadId, file] of doomed) this.mirror.remove(threadId, file);

@@ -26,5 +26,8 @@ export function matchesAcceptedReply(decision: ThreadEnvelope, source: ThreadEnv
   if (reply.type !== "order.replied" || !reply.final || !reply.awaitingOwner || reply.auditOnly) return false;
   if (reply.agentId !== event.agentId || reply.assignmentId !== event.assignmentId) return false;
   if (typeof event.text === "string" && reply.text !== event.text) return false;
-  return canonicalJson(reply.attachments) === canonicalJson(event.attachments);
+  // Review CRITICAL: a protocol-6 decision carries no attachments, so an answer WITH files must not
+  // fail the proof on `undefined !== [...]`. Compare only what the decision states (as with `text`).
+  if (Array.isArray(event.attachments) && canonicalJson(reply.attachments) !== canonicalJson(event.attachments)) return false;
+  return true;
 }
