@@ -2,28 +2,35 @@ import { describe, expect, it } from "vitest";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
+import type { ThreadMeta } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
 import { DatabaseSync } from "node:sqlite";
 import { nextFollowupOutcome, redecideFollowupOutcome } from "../packages/daemon/src/followup-outcome.ts";
+import { closed, created, envelope, order, replied, threadMeta, type EventInput } from "./fixtures/envelopes.ts";
 import { barista, customer, identity, startDaemon, waitFor } from "./helpers.ts";
 
 function fixture() {
   const home = mkdtempSync(join(tmpdir(), "cafe-followup-isolated-"));
   return { home, store: new Store(home) };
 }
-function meta(threadId: string, file: string): ThreadMeta {
-  return { threadId, orderId: `${threadId}-next`, kind: "order", from: { id: "cli:user", address: "cli@root", host: "root" }, targets: [], status: "failed", summary: "question", summaryTurn: 2, createdAt: 1, file, turns: 2, replies: [], declines: [] };
-}
+const from = { id: "cli:user", address: "cli@root", host: "root" };
+const meta = (threadId: string, file: string): ThreadMeta =>
+  threadMeta({ threadId, orderId: `${threadId}-next`, from, status: "failed", summary: "question", summaryTurn: 2, createdAt: 1, file, turns: 2 });
 
-const history = (threadId: string) => [
-  { eventId: `${threadId}-created1`, threadId, orderId: `${threadId}-first`, host: "root", at: 1, event: { type: "order.created", order: { orderId: `${threadId}-first`, threadId, kind: "order", from: { id: "cli:user", address: "cli@root", host: "root" }, body: "first", chain: [], depth: 0, createdAt: 1, turn: 1, history: [] } } },
-  { eventId: `${threadId}-reply`, threadId, orderId: `${threadId}-first`, host: "root", at: 2, event: { type: "order.replied", agentId: "worker", text: "saved answer", final: true } },
-  { eventId: `${threadId}-close1`, threadId, orderId: `${threadId}-first`, host: "root", at: 3, event: { type: "order.closed", status: "done" } },
-  { eventId: `${threadId}-created2`, threadId, orderId: `${threadId}-next`, host: "root", at: 4, event: { type: "order.created", order: { orderId: `${threadId}-next`, threadId, kind: "order", from: { id: "cli:user", address: "cli@root", host: "root" }, body: "follow-up", chain: [], depth: 0, createdAt: 4, turn: 2, history: [] } } },
-  { eventId: `${threadId}-routed2`, threadId, orderId: `${threadId}-next`, host: "root", at: 5, event: { type: "order.routed", decision: { targets: [], mode: "unicast", reason: "no recipient", router: "explicit", candidates: [] } } },
-  { eventId: `${threadId}-close2`, threadId, orderId: `${threadId}-next`, host: "root", at: 6, event: { type: "order.closed", status: "failed" } },
-];
+const history = (threadId: string) => {
+  const env = (id: string, turn: "first" | "next", at: number, event: EventInput) =>
+    envelope(event, { eventId: `${threadId}-${id}`, threadId, orderId: `${threadId}-${turn}`, host: "root", at });
+  const turnOrder = (turn: "first" | "next", body: string, createdAt: number, n: number) =>
+    order({ orderId: `${threadId}-${turn}`, threadId, from, body, createdAt, turn: n });
+  return [
+    env("created1", "first", 1, created(turnOrder("first", "first", 1, 1))),
+    env("reply", "first", 2, replied("saved answer", { agentId: "worker" })),
+    env("close1", "first", 3, closed("done")),
+    env("created2", "next", 4, created(turnOrder("next", "follow-up", 4, 2))),
+    env("routed2", "next", 5, { type: "order.routed", decision: { targets: [], mode: "unicast", reason: "no recipient", router: "explicit", candidates: [] } }),
+    env("close2", "next", 6, closed("failed")),
+  ];
+};
 
 // Round 96 (#319 v12 A1): the follow-up outcome is decided from `events` when the current Order
 // closes as failed; the per-event projection, its progress table and its 1 s sweep are gone.
@@ -69,20 +76,22 @@ describe("follow-up outcome", () => {
     let current: ThreadMeta = { ...meta("live", file), orderId: "live-first", status: "routing", summaryTurn: 1, turns: 1 };
     store.putThread(current);
     const decidedAt: string[] = [];
-    for (const raw of history("live")) {
-      const env = raw as unknown as ThreadEnvelope;
+    for (const env of history("live")) {
       if (env.event.type === "order.created") {
         current = { ...current, orderId: env.event.order.orderId, status: "routing", turns: env.event.order.turn, summaryTurn: env.event.order.turn, replies: [] };
       } else if (env.event.type === "order.routed") current = { ...current, status: "delivering" };
       else if (env.event.type === "order.closed" && "status" in env.event) current = { ...current, status: env.event.status };
-      store.appendEvent(file, env as never);
+      store.appendEvent(file, env);
       const next = nextFollowupOutcome(store, current, env, () => "worker@root");
       if (next) { current = next; decidedAt.push(env.eventId); }
     }
     expect(decidedAt).toEqual(["live-close2"]);
     expect(current).toMatchObject({ orderId: "live-next", status: "failed", followupOutcome: { orderId: "live-next", answer: { orderId: "live-first", turn: 1, address: "worker@root", text: "saved answer" } } });
     // A late routing puts the row back to delivering: the outcome no longer describes it (review I2).
-    const late = { eventId: "live-late", threadId: "live", orderId: "live-next", host: "root", at: 7, event: { type: "order.routed", decision: { targets: ["w"], mode: "unicast", reason: "late", router: "explicit", candidates: [] } } } as unknown as ThreadEnvelope;
+    const late = envelope(
+      { type: "order.routed", decision: { targets: ["w"], mode: "unicast", reason: "late", router: "explicit", candidates: [] } },
+      { eventId: "live-late", threadId: "live", orderId: "live-next", host: "root", at: 7 },
+    );
     store.appendEvent(file, late);
     expect(nextFollowupOutcome(store, { ...current, status: "delivering" }, late)?.followupOutcome).toBeUndefined();
     store.close();
@@ -93,7 +102,7 @@ describe("follow-up outcome", () => {
     for (const id of ["stalled", "fresh"]) {
       const file = join(store.home, "sessions", `${id}.jsonl`);
       store.putThread(meta(id, file));
-      for (const env of history(id)) store.appendEvent(file, env as never);
+      for (const env of history(id)) store.appendEvent(file, env);
     }
     store.close();
     // An older home: the projection of "stalled" claims to be complete but never decided (it stopped

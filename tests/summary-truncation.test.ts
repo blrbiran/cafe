@@ -5,14 +5,12 @@ import { join } from "node:path";
 import { Daemon } from "../packages/daemon/src/daemon.ts";
 import { CafeConfig } from "../packages/daemon/src/config.ts";
 import type { ThreadMeta } from "@cafe/protocol";
+import { threadMeta } from "./fixtures/envelopes.ts";
 
 // #212: a list card shows a reply that the daemon clipped for size, and looked like the full
 // conclusion. The summary view now marks a clipped or omitted reply so the card can say so.
-const meta = (over: Partial<ThreadMeta> = {}): ThreadMeta => ({
-  threadId: "t", orderId: "o", kind: "order", from: { id: "x", address: "x@h", host: "h" },
-  targets: [], status: "done", summary: "s", summaryTurn: 1, createdAt: 1, file: "/x",
-  turns: 1, replies: [], declines: [], ...over,
-});
+const meta = (over: Partial<ThreadMeta> = {}): ThreadMeta =>
+  threadMeta({ threadId: "t", orderId: "o", from: { id: "x", address: "x@h", host: "h" }, summary: "s", createdAt: 1, file: "/x", ...over });
 
 const daemon = (): Daemon => {
   const home = mkdtempSync(join(tmpdir(), "cafe-summary-"));

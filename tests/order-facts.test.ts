@@ -6,6 +6,7 @@ import type { ThreadEnvelope } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
 import type { OrderFacts } from "../packages/daemon/src/order-facts.ts";
 import { SqlOrderFacts } from "../packages/daemon/src/order-facts.ts";
+import { FIXTURE_AT, FIXTURE_HOST, envelope, order as baseOrder, type EventInput } from "./fixtures/envelopes.ts";
 
 /**
  * Round 83 S1: one behaviour fixture for every named fact query. Each case is raw journal bytes plus
@@ -13,23 +14,20 @@ import { SqlOrderFacts } from "../packages/daemon/src/order-facts.ts";
  * runs this same table — that is the control arm for the store track.
  */
 
-const at = 1_735_689_600_000;
+const at = FIXTURE_AT;
 const threadId = "t1";
-const host = "h1";
-const from = { id: "cli:owner", address: "cli@h1", host };
+const host = FIXTURE_HOST;
 
 let seq = 0;
-function env(orderId: string, event: Record<string, unknown>, when?: number, extra: Partial<ThreadEnvelope> = {}): ThreadEnvelope {
+function env(orderId: string, event: EventInput, when?: number, extra: Partial<ThreadEnvelope> = {}): ThreadEnvelope {
   // The id must advance on every call, including one that supplies an explicit timestamp: the
   // authority now rejects two different payloads under one id, which an earlier helper relied on not
   // happening because the journal was append-only.
   seq++;
-  return { eventId: `${String(event.type)}-${orderId}-${seq}`, threadId, orderId, host, at: when ?? at + seq, event, ...extra } as unknown as ThreadEnvelope;
+  return envelope(event, { eventId: `${String(event.type)}-${orderId}-${seq}`, orderId, at: when ?? at + seq, ...extra });
 }
 
-const order = (orderId: string, turn = 1, extra: Record<string, unknown> = {}) => ({
-  orderId, threadId, kind: "order", from, body: `body-${orderId}`, createdAt: at, turn, chain: [], depth: 0, history: [], ...extra,
-});
+const order = (orderId: string, turn = 1, extra: Record<string, unknown> = {}) => baseOrder({ orderId, body: `body-${orderId}`, turn, ...extra });
 const created = (orderId: string, turn = 1, extra: Record<string, unknown> = {}) =>
   env(orderId, { type: "order.created", order: order(orderId, turn, extra) });
 const replaced = (previousOrderId: string, orderId: string, extra: Record<string, unknown> = {}) =>

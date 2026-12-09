@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { CafeClient } from "@cafe/protocol/client";
 import type { ThreadEnvelope } from "@cafe/protocol";
+import { envelope } from "./fixtures/envelopes.ts";
 import { untilClosed } from "./helpers.ts";
 
 /** Minimal client surface `untilClosed` uses, so the race can be replayed without sockets. */
@@ -21,14 +22,8 @@ function fakeClient(seed: ThreadEnvelope[]) {
   };
 }
 
-const env = (orderId: string, eventId: string, event: ThreadEnvelope["event"]): ThreadEnvelope => ({
-  eventId,
-  threadId: "T",
-  orderId,
-  host: "h",
-  at: 1,
-  event,
-});
+const env = (orderId: string, eventId: string, event: ThreadEnvelope["event"]): ThreadEnvelope =>
+  envelope(event, { eventId, threadId: "T", orderId, host: "h", at: 1 });
 
 describe("untilClosed (#6 follow-up race)", () => {
   it("anchors on the requested order instead of an older turn's close", async () => {

@@ -1,19 +1,17 @@
-import type { Order, ThreadEnvelope, ThreadEventBody } from "@cafe/protocol";
+import type { ThreadEnvelope, ThreadEventBody } from "@cafe/protocol";
 import { expect, it } from "vitest";
 import { applyThreadState, newThreadMeta, turnResponders } from "../packages/daemon/src/domain/thread-state.ts";
+import { envelope, order as makeOrder } from "./fixtures/envelopes.ts";
 
 // Round 96: a follow-up goes to the previous turn's final responders. "Before the close" used to be
 // `reply.at < closedAt` in milliseconds, but the last answer of a turn closes it in the same
 // callback, so it nearly always shares the close's millisecond and was dropped: a two-member
 // broadcast's follow-up went to the first answerer only instead of asking which one (the
 // `team-sessions` "routes to: <team>" flake of Rounds 92–96). The order of events decides now.
-const order: Order = {
-  threadId: "t", orderId: "o1", kind: "order", turn: 1, createdAt: 1,
-  from: { id: "cli:owner", host: "h", address: "cli@h" },
-  body: "stand up", chain: [], depth: 0, history: [],
-};
+const order = makeOrder({ threadId: "t", createdAt: 1, from: { id: "cli:owner", host: "h", address: "cli@h" }, body: "stand up" });
 let n = 0;
-const env = (at: number, event: ThreadEventBody, orderId = order.orderId): ThreadEnvelope => ({ at, event, orderId, threadId: "t", host: "h", eventId: `e${++n}` });
+const env = (at: number, event: ThreadEventBody, orderId = order.orderId): ThreadEnvelope =>
+  envelope(event, { eventId: `e${++n}`, threadId: "t", orderId, host: "h", at });
 
 function fold(events: ThreadEnvelope[]) {
   const meta = newThreadMeta(events[0]!, "/x/t.jsonl", (b) => b);

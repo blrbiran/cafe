@@ -2,8 +2,9 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import type { Order, OrderAssignment, ThreadEnvelope } from "@cafe/protocol";
+import type { OrderAssignment, ThreadEnvelope } from "@cafe/protocol";
 import { Store, type RecipientAssignmentRecord, type RecipientAssignmentReceipt } from "../packages/daemon/src/store.ts";
+import { envelope, order } from "./fixtures/envelopes.ts";
 
 function home(): string {
   return mkdtempSync(join(tmpdir(), "cafe-assignment-inbox-"));
@@ -32,17 +33,8 @@ const receipt: RecipientAssignmentReceipt = {
   acceptedAt: 101,
 };
 
-function env(event: ThreadEnvelope["event"], orderId = "order-1", eventId = `event-${event.type}`): ThreadEnvelope {
-  return {
-    eventId,
-    threadId: "thread-1",
-    orderId,
-    host: "owner",
-    eventHostId: "owner-host-id",
-    at: 100,
-    event,
-  };
-}
+const env = (event: ThreadEnvelope["event"], orderId = "order-1", eventId = `event-${event.type}`): ThreadEnvelope =>
+  envelope(event, { eventId, threadId: "thread-1", orderId, host: "owner", eventHostId: "owner-host-id", at: 100 });
 
 describe("Store recipient assignment inbox", () => {
   it("persists one assignment and its acceptance receipt across Store restart", () => {
@@ -159,18 +151,9 @@ describe("Store recipient assignment inbox", () => {
   it("finds assignment IDs nested in a durable replacement event only for the replacement Order", () => {
     const store = new Store(home());
     const file = store.threadFile("thread-1", 100);
-    const replacementOrder: Order = {
-      orderId: "order-new",
-      threadId: "thread-1",
-      kind: "order",
-      from: { id: "requester", address: "requester", host: "owner" },
-      body: "replacement",
-      createdAt: 100,
-      chain: [],
-      depth: 0,
-      turn: 1,
-      history: [],
-    };
+    const replacementOrder = order({
+      orderId: "order-new", threadId: "thread-1", from: { id: "requester", address: "requester", host: "owner" }, body: "replacement", createdAt: 100,
+    });
     const replacement: ThreadEnvelope["event"] = {
       type: "order.replaced",
       previousOrderId: "order-old",

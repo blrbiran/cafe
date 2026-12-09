@@ -6,25 +6,22 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
 import { eventColumns, eventColumnValues } from "../packages/daemon/src/event-columns.ts";
+import { FIXTURE_AT, FIXTURE_HOST, envelope, order, type EventInput } from "./fixtures/envelopes.ts";
 
 /**
  * Round 85: the columns are an assertion about the json, so they must never disagree with it. This is
  * the one test that reads both: every stored row is compared against `eventColumns(parse(json))`.
  */
-const at = 1_735_689_600_000;
-const host = "h1";
-const from = { id: "cli:owner", address: "cli@h1", host };
+const at = FIXTURE_AT;
+const host = FIXTURE_HOST;
 const T = "t-cols";
 
 let n = 0;
-const env = (orderId: string, event: Record<string, unknown>, extra: Partial<ThreadEnvelope> = {}): ThreadEnvelope =>
-  ({ eventId: `e-${orderId}-${++n}`, threadId: T, orderId, host, at: at + n, event, ...extra } as unknown as ThreadEnvelope);
-const order = (orderId: string, extra: Record<string, unknown> = {}) => ({
-  orderId, threadId: T, kind: "order", from, body: "body", createdAt: at, turn: 1, chain: [], depth: 0, history: [], ...extra,
-});
+const env = (orderId: string, event: EventInput): ThreadEnvelope =>
+  envelope(event, { eventId: `e-${orderId}-${++n}`, threadId: T, orderId, at: at + n });
 
 const stream = (): ThreadEnvelope[] => [
-  env("o1", { type: "order.created", order: order("o1", { needsHuman: true, clarificationRecipient: { id: "a", address: "a@h1", host: "h2" } }) }),
+  env("o1", { type: "order.created", order: order({ threadId: T, needsHuman: true, clarificationRecipient: { id: "a", address: "a@h1", host: "h2" } }) }),
   env("o1", { type: "order.routed", decision: { targets: [] } }),
   env("o1", { type: "order.assigned", assignment: { assignmentId: "as1", targetAgentId: "w", targetHostId: host, bodyHash: "0".repeat(64) } }),
   env("o1", { type: "order.delivered", agentId: "w", assignmentId: "as1", protectedIdentity: true }),
@@ -41,7 +38,7 @@ const stream = (): ThreadEnvelope[] => [
   env("o1", { type: "order.cancelled", by: "cli@h1" }),
   env("o1", { type: "subthread.closed", childThreadId: "t2", status: "done", summary: "s" }),
   env("o1", { type: "order.closed", status: "done" }),
-  env("o2", { type: "order.replaced", previousOrderId: "o1", order: order("o2"), decision: { targets: [] }, assignments: [] }),
+  env("o2", { type: "order.replaced", previousOrderId: "o1", order: order({ orderId: "o2", threadId: T }), decision: { targets: [] }, assignments: [] }),
 ];
 
 describe("events columns", () => {

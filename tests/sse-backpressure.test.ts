@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { Daemon } from "../packages/daemon/src/daemon.ts";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { eventStream, stream } from "../packages/daemon/src/server.ts";
+import { envelope as baseEnvelope, replied } from "./fixtures/envelopes.ts";
 
 class FakeResponse extends EventEmitter {
   chunks: string[] = [];
@@ -44,10 +45,7 @@ class FakeDaemon extends EventEmitter {
   closingEvent(): undefined { return undefined; }
 }
 
-const envelope = (i: number, text = "x".repeat(200)): ThreadEnvelope => ({
-  eventId: `e${i}`, host: "h", at: i, threadId: "t1", orderId: "o1",
-  event: { type: "order.replied", agentId: "a", text, final: false },
-}) as unknown as ThreadEnvelope;
+const envelope = (i: number, text = "x".repeat(200)) => baseEnvelope(replied(text, { final: false }), { eventId: `e${i}`, host: "h", at: i });
 
 const cleanupEnv = () => {
   delete process.env.CAFE_SSE_MAX_QUEUE_BYTES;

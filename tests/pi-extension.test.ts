@@ -5,8 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { keepAlive } from "@cafe/protocol/client";
 import { DIALOG_STEER_TEXT, Methods, TeamSpec } from "@cafe/protocol";
 import { Peer, RpcError } from "@cafe/protocol/peer";
-import type { ThreadEnvelope } from "@cafe/protocol";
 import cafe, { describeThreadEvent, formatHistory, isOrderMessage, orderPrompt } from "@cafe/pi-extension";
+import { envelope, type EventInput } from "./fixtures/envelopes.ts";
 import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor, tempDir } from "./helpers.ts";
 
 type Handler = (event: any, ctx: any) => unknown;
@@ -657,11 +657,8 @@ describe("pi extension", () => {
   it("renders the accepted final that a hidden awaitingOwner reply leaves behind (#250)", async () => {
     // Shape taken from a TLS network: `order.replied` is hidden by orderReplyView while it waits
     // for the owner, and the accepted copy under `order.final-accepted` is the only text left.
-    const envelope = (event: Record<string, unknown>, eventId: string): ThreadEnvelope => ({
-      eventId, threadId: "t1", orderId: "o1", host: "h", at: 1, event: event as never,
-    });
-    const raw = envelope({ type: "order.replied", agentId: "dev1", assignmentId: "a1", text: "reverseText implemented in src/index.js", final: true, awaitingOwner: true }, "e1");
-    const accepted = envelope({ type: "order.final-accepted", agentId: "dev1", assignmentId: "a1", replyEventId: "e1", text: "reverseText implemented in src/index.js" }, "e2");
+    const raw = envelope({ type: "order.replied", agentId: "dev1", assignmentId: "a1", text: "reverseText implemented in src/index.js", final: true, awaitingOwner: true }, { eventId: "e1", host: "h", at: 1 });
+    const accepted = envelope({ type: "order.final-accepted", agentId: "dev1", assignmentId: "a1", replyEventId: "e1", text: "reverseText implemented in src/index.js" }, { eventId: "e2", host: "h", at: 1 });
     const addr = (id: string) => (id === "dev1" ? "dev#1@root" : id);
 
     expect(describeThreadEvent(raw, addr)).toBeUndefined();
@@ -673,7 +670,7 @@ describe("pi extension", () => {
   // v4-22 rev.3 (r49 run C): a close with linked work still running tells the asker a report is
   // coming instead of inviting a follow-up.
   it("says a delegated task is still running when the close carries linkedOpen", () => {
-    const env = (event: Record<string, unknown>): ThreadEnvelope => ({ eventId: "e", threadId: "t1", orderId: "o1", host: "h", at: 1, event: event as never });
+    const env = (event: EventInput) => envelope(event, { eventId: "e", host: "h", at: 1 });
     const running = describeThreadEvent(env({ type: "order.closed", status: "done", linkedOpen: 1 }), (id) => id);
     expect(running).toContain("delegated work it started is still running");
     expect(running).toContain("no need to follow up");
