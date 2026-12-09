@@ -68,6 +68,9 @@ export function decodePriorCursor(cursor: string | undefined): { threadId: strin
   return at > 0 && Number.isInteger(seq) && seq >= 0 ? { threadId: cursor.slice(at + 1), seq } : undefined;
 }
 
+/** §4.4: the stale positions remembered as having armed own-origin recovery (oldest dropped first). */
+const ARMED_MAX = 10_000;
+
 /** §4.3 (rev.7 M6): the history a commit hook reads for one peer before it sends the peer to paging. */
 export const PRIOR_HOOK_BUDGET = 64 * 1024;
 
@@ -195,9 +198,15 @@ export class LogSender {
     // reconnect: one recovery per loss.
     const proof = `${link.peerKeys[0]}\u0000${params.id}\u0000${params.after}`;
     if (lost && !this.armedBy.has(proof)) {
-      this.armedBy.add(proof);
       this.deps.log?.(`${link.peer.meta.host ?? "a Host"} has read rows of this log that this Host no longer has (${lost}); asking peers for this Host's own rows`);
-      this.deps.onLostRows?.(lost);
+      try {
+        this.deps.onLostRows?.(lost);
+        // Remembered only once the recovery is armed (step-3 review L3): a failure lets the next request try again.
+        if (this.armedBy.size >= ARMED_MAX) this.armedBy.delete(this.armedBy.values().next().value!);
+        this.armedBy.add(proof);
+      } catch (error) {
+        this.deps.log?.(`own-origin recovery not armed: ${(error as Error).message}`);
+      }
     }
   }
 
@@ -216,8 +225,10 @@ export class LogSender {
     }
     if (!compatible) return params.epoch ? "an epoch this log no longer has" : undefined;
     const store = this.deps.store;
+    // `handedOutHi` falls back to the epoch's highest row; an epoch with none known proves nothing
+    // (step-3 review L3).
     const hi = store.handedOutHi(Math.floor(params.after / store.logEpochSize));
-    return hi === undefined || params.after > hi ? "a position past what its epoch handed out" : undefined;
+    return hi !== undefined && params.after > hi ? "a position past what its epoch handed out" : undefined;
   }
 
   /**
@@ -341,15 +352,23 @@ export class LogSender {
     let bytes = 0;
     let safe = after;
     let reachedCursor = false;
-    let sentJoin: { threadId: string; seq: number; rowid: number } | undefined;
+    // Joins whose history went whole, with what the page held before each (to cut back to it).
+    const sentJoins: Array<{ threadId: string; seq: number; rowid: number; before: number; entries: number; prior: number }> = [];
     for (const item of items) {
       if (!item.join) {
         const body = json.get(item.rowid);
         if (body === undefined) continue;
         const size = Buffer.byteLength(body);
         if ((entries.length || prior.length) && bytes + size > LOG_BYTES) {
-          // A history sent whole for a join this cut stops before is not sent again: point past it.
-          if (sentJoin && sentJoin.rowid > safe) return { entries, prior, upTo: safe, done: false, priorCursor: encodePriorCursor(sentJoin.threadId, sentJoin.seq) };
+          // A history sent whole for a join this cut stops before is not sent again: the page ends
+          // before the first such join, its history kept, with a cursor past it — one cursor is always
+          // enough (step-3 review L1); the entries and histories after that join come with the next page.
+          const first = sentJoins.find((j) => j.rowid > safe);
+          if (first) {
+            entries.length = first.entries;
+            prior.length = first.prior;
+            return { entries, prior, upTo: first.before, done: false, priorCursor: encodePriorCursor(first.threadId, first.seq) };
+          }
           return { entries, prior, upTo: safe, done: false, ...this.keepCursor(cursor, reachedCursor, link, safe) };
         }
         bytes += size;
@@ -372,10 +391,11 @@ export class LogSender {
         rows.push(encodeEntry(row.rowid, row.origin, row.originSeq, row.json));
         lastSeq = row.seq;
       }
+      const held = { entries: entries.length, prior: prior.length + (rows.length ? 1 : 0) };
       if (rows.length) prior.push(encodeBlock(item.threadId, item.joinAt, rows));
       // rev.8 I-6: a cut history ends the page at the last real rowid scanned before the join.
       if (cut) return { entries, prior, upTo: item.before, priorCursor: encodePriorCursor(item.threadId, lastSeq), done: false };
-      if (rows.length) sentJoin = { threadId: item.threadId, seq: lastSeq, rowid: item.rowid };
+      if (rows.length) sentJoins.push({ threadId: item.threadId, seq: lastSeq, rowid: item.rowid, before: item.before, ...held });
     }
     return { entries, prior, upTo, done, ...this.keepCursor(cursor, reachedCursor, link, upTo) };
   }

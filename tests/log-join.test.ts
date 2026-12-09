@@ -123,6 +123,30 @@ describe("history before a join (#319 v16 §4.5, N11)", () => {
     expect(recv.record.priorCursor).toBeNull();
   });
 
+  it("two joins sent whole, then an entry that does not fit: the page ends before the first join, one cursor, no history sent twice (step-3 review L1)", () => {
+    const root = open("root", true);
+    const big = (n: number) => "z".repeat(n * 1024);
+    // Z: c1's Thread, a large Root row the page sends first.
+    commit(root, created("Z", "c1"));
+    commit(root, replied("Z", "root", `z:${big(900)}`));
+    history(root, "A", 1);
+    history(root, "B", 1);
+    commit(root, replied("A", "c1", "joins A"));
+    commit(root, replied("B", "c1", "joins B"));
+    commit(root, replied("A", "root", `a:${big(200)}`));
+    const s = sender(root, ["root", "root"]);
+    const { peer } = wire();
+    s.attach(peer, "fromRoot", ["c1", "c1"]);
+    const first = page(s, peer, { mode: "fromRoot", after: 0 });
+    expect(first.done).toBe(false);
+    expect(first.prior.map((b: { threadId: string }) => b.threadId)).toEqual(["A"]);
+    expect(decodePriorCursor(first.priorCursor)!.threadId).toBe("A");
+    expect(first.entries.map((e: { env: { threadId: string } }) => e.env.threadId)).toEqual(["Z"]);
+    const second = page(s, peer, { mode: "fromRoot", after: first.upTo, id: first.id, epoch: first.epoch, priorCursor: first.priorCursor } as never);
+    // A's history is not sent again; B's comes now.
+    expect((second.prior ?? []).map((b: { threadId: string }) => b.threadId)).toEqual(["B"]);
+  });
+
   it("N33: disconnecting after every piece, the cursor carries on from the last piece and the history completes", async () => {
     const root = open("root", true);
     const child = open("c1");

@@ -211,6 +211,27 @@ describe("own-origin recovery (#319 v16 §4.4 rev.7 M10, N41)", () => {
     expect(reasons).toHaveLength(3);
   });
 
+  it("an epoch with no row known proves nothing; a recovery that failed to arm is tried again (step-3 review L3)", () => {
+    const c1 = store("c1");
+    const { id, epoch } = c1.logIdentity();
+    expect(epoch).toBeDefined();
+    expect(c1.handedOutHi(epoch!.n)).toBeUndefined();
+    const { out, peer, reasons } = watched(c1);
+    page(out, peer, { mode: "fromChildPlain", after: epoch!.n * c1.logEpochSize + 5, id, epoch });
+    expect(reasons).toEqual([]);
+    // The proof is remembered only once its recovery is armed.
+    let fail = true;
+    const tries: string[] = [];
+    const flaky = sender(c1, ["c1", "c1"], { onLostRows: (reason) => { tries.push(reason); if (fail) throw new Error("not now"); } });
+    const w = wire();
+    flaky.attach(w.peer, "fromChildPlain", ["root", "root"]);
+    page(flaky, w.peer, { mode: "fromChildPlain", after: 5, id: "another" });
+    fail = false;
+    page(flaky, w.peer, { mode: "fromChildPlain", after: 5, id: "another" });
+    page(flaky, w.peer, { mode: "fromChildPlain", after: 5, id: "another" });
+    expect(tries).toEqual(["another log id", "another log id"]);
+  });
+
   it("deleting the newest rows does not make a peer that read them look like proof of a loss", () => {
     const c1 = store("c1");
     c1.putThread(threadMeta(c1, "T", "c1"));
