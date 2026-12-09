@@ -5,10 +5,15 @@ import type { Store } from "../store.ts";
 
 /** §4.4, §4.9: a link with work to retry (a failed or refused request) asks again after this long. */
 export const RETRY_MS = 2_000;
-/** §4.7: a position is written at most this often per record (step 3 piggybacks it on the next BEGIN). */
+/** §4.7: a changed position rides the next BEGIN at most this often per record. */
 const WRITE_EVERY_MS = 2_000;
-/** §4.7 (rev.7 M8): …or after this many applied pages, whichever comes first. */
+/**
+ * §4.7 (rev.7 M8, rev.8 I-5): …or after this many applied pages, when it is also written at once if no
+ * transaction comes (an initial value: a crash re-reads at most about this many pages).
+ */
 const WRITE_EVERY_PAGES = 16;
+/** §4.7 (rev.7 M8): a change that found no transaction to ride is written on its own after this long. */
+const IDLE_WRITE_MS = 5_000;
 /** §4.6 (rev.2 I7): an event that fails this many times in a row (of the "other" class) is skipped. */
 const POISON_AFTER = 5;
 const POISON_MAX = 10_000;
@@ -59,6 +64,8 @@ export interface LogReceiverDeps {
   now?: () => number;
   retryMs?: number;
   requestTimeoutMs?: number;
+  /** §4.7: how long a change waits for a transaction to ride before it gets its own (tests shorten it). */
+  idleWriteMs?: number;
 }
 
 const keyOf = (peer: string, mode: LogMode) => `${peer}\u0000${mode}`;
@@ -321,43 +328,74 @@ export class LogReceiver {
   }
 
   /**
-   * §4.7, step 2's simple path (step 3: piggyback on the next BEGIN). A changed record is written at
-   * most every 2 s or 16 pages, as one statement of the open group when there is one (it commits with
-   * the events it covers) or a one-row transaction; `dirty` clears only when that write commits. A
-   * change not written yet is written by a timer, and at `stop()`.
+   * §4.7: the Store's begin hook. Right after the next outermost BEGIN, every changed record last
+   * written ≥ 2 s ago (or 16 pages ago) is written as a statement of that transaction. Safe: at an
+   * outermost BEGIN no transaction is open, so every event the position covers is committed or was
+   * never to be written (rev.7 M8: `dirty` clears only when this transaction commits).
+   */
+  onBegin(force = false): void {
+    const now = this.now();
+    for (const record of this.records.values()) {
+      if (!record.dirty || record.logId === null) continue;
+      if (!force && now - record.writtenAt < WRITE_EVERY_MS && record.pagesSinceWrite < WRITE_EVERY_PAGES) continue;
+      this.write(record);
+    }
+  }
+
+  private write(record: LogRecord): void {
+    const { store } = this.deps;
+    const version = record.version;
+    store.logReceived.put({
+      peer: record.peer, logId: record.logId!, mode: record.mode, epochN: record.epoch?.n ?? null, epochRun: record.epoch?.run ?? null,
+      pos: record.pos, priorCursor: record.priorCursor, ownOrigin: record.ownOrigin,
+    });
+    store.afterCommit(() => {
+      record.writtenAt = this.now();
+      record.pagesSinceWrite = 0;
+      if (record.version === version) record.dirty = false;
+    });
+  }
+
+  /**
+   * §4.7 (rev.7 M8 3.): a change waits for the next BEGIN (`onBegin`). With no transaction to ride —
+   * a bootstrap of held rows, position-only frames — a record 16 pages behind is written at once in a
+   * transaction of its own, and anything still changed 5 s later likewise.
    */
   private persist(record: LogRecord, force = false): void {
     if (!record.dirty || record.logId === null) return;
-    if (!force && this.now() - record.writtenAt < WRITE_EVERY_MS && record.pagesSinceWrite < WRITE_EVERY_PAGES) {
-      this.scheduleFlush();
-      return;
-    }
+    if (force || record.pagesSinceWrite >= WRITE_EVERY_PAGES) return this.flush(force);
+    this.scheduleFlush();
+  }
+
+  /** Write every due record now (every changed one when `force`), riding the open group if there is one. */
+  private flush(force: boolean): void {
     const { store } = this.deps;
     if (store.isClosed) return;
-    const version = record.version;
+    this.flushing = true;
     try {
-      store.transaction(() => store.logReceived.put({
-        peer: record.peer, logId: record.logId!, mode: record.mode, epochN: record.epoch?.n ?? null, epochRun: record.epoch?.run ?? null,
-        pos: record.pos, priorCursor: record.priorCursor, ownOrigin: record.ownOrigin,
-      }));
-      store.afterCommit(() => {
-        record.writtenAt = this.now();
-        record.pagesSinceWrite = 0;
-        if (record.version === version) record.dirty = false;
-        else this.scheduleFlush();
-      });
+      store.transaction(() => this.onBegin(force));
     } catch (error) {
-      this.deps.log?.(`log position of ${record.peer} not written: ${(error as Error).message}`);
+      this.deps.log?.(`log positions not written: ${(error as Error).message}`);
       this.scheduleFlush();
+    } finally {
+      this.flushing = false;
     }
   }
+
+  /** Set while a flush's own write runs: the BEGIN it opens has nothing to add. */
+  private flushing = false;
+
+  /** The Store's begin hook as the daemon installs it. */
+  readonly beginHook = (): void => {
+    if (!this.flushing) this.onBegin();
+  };
 
   private scheduleFlush(): void {
     if (this.flushTimer || this.stopped) return;
     this.flushTimer = setTimeout(() => {
       this.flushTimer = undefined;
-      for (const record of this.records.values()) this.persist(record);
-    }, WRITE_EVERY_MS);
+      if ([...this.records.values()].some((r) => r.dirty && r.logId !== null)) this.flush(true);
+    }, this.deps.idleWriteMs ?? IDLE_WRITE_MS);
     this.flushTimer.unref?.();
   }
 
@@ -368,6 +406,6 @@ export class LogReceiver {
     this.flushTimer = undefined;
     for (const link of this.links.values()) clearTimeout(link.retry);
     this.links.clear();
-    for (const record of this.records.values()) this.persist(record, true);
+    if ([...this.records.values()].some((r) => r.dirty && r.logId !== null)) this.flush(true);
   }
 }

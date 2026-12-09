@@ -690,6 +690,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         skipped: (code) => this.countSkipped(code),
         log: (m) => this.log(m),
       });
+      // §4.7: changed log positions ride the next transaction's BEGIN.
+      this.store.onBegin = this.logReceiver.beginHook;
       this.store.onCommitted = (journal, relevance, grouped) => {
         this.logSender.onCommitted(journal, relevance);
         if (!grouped) this.releaseOutbox();

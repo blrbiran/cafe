@@ -241,6 +241,11 @@ export class Store {
   /** The commit hook threw (after its COMMIT): the link layer sends every live link back to paging. */
   onCommitHookFailed?: (grouped: boolean) => void;
   /**
+   * #319 v16 §4.7: statements that ride the next outermost transaction, run right after its BEGIN in
+   * a savepoint of their own (the log receiver writes its changed positions here).
+   */
+  onBegin?: () => void;
+  /**
    * #319 v16 §4.2: the event being applied from a Host link, set by the daemon around the apply. The
    * row inserted for exactly this event records the link it came over (`via`); rows the apply writes
    * for other events (this Host's own, written in reaction) do not.
@@ -1135,6 +1140,7 @@ export class Store {
     let result: T;
     try {
       this.flushMirrorCursor();
+      this.runBeginHook();
       result = fn();
       this.control("COMMIT");
     } catch (error) {
@@ -1147,6 +1153,21 @@ export class Store {
     this.mirror?.committed();
     this.runAfterCommit();
     return result;
+  }
+
+  /**
+   * #319 v16 §4.7: right after an outermost BEGIN, the writes that ride the next transaction (the log
+   * receiver's positions). Each runs in its own savepoint and a failure is only reported: a write
+   * that rides along never fails the transaction it rides on.
+   */
+  private runBeginHook(): void {
+    const hook = this.onBegin;
+    if (!hook) return;
+    try {
+      this.transaction(hook);
+    } catch (error) {
+      this.logMessage?.(`a write riding the transaction failed: ${(error as Error).message}`);
+    }
   }
 
   /** Where a savepoint starts in the queues a rollback cuts back (after-commit actions, journal). */
@@ -1244,6 +1265,7 @@ export class Store {
       queueMicrotask(() => this.commitGroup());
       try {
         this.flushMirrorCursor();
+        this.runBeginHook();
       } catch (error) {
         // Nothing of the group has run yet; give the lock back and report the write as failed.
         this.grouped = false;
