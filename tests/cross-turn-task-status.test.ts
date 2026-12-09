@@ -2,14 +2,15 @@ import { describe, expect, it } from "vitest";
 import type { CafeClient } from "@cafe/protocol/client";
 import type { ThreadMeta } from "@cafe/protocol";
 import { TeamSpec } from "@cafe/protocol";
-import { barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
+import { FAST, SHORT, barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 
 const cleanup = useCleanup();
 
 /** #219/#220: a follow-up must not erase the delegated work that is still running. */
 describe("cross-turn task status", () => {
   it("keeps an earlier turn's open child visible across a follow-up", async () => {
-    const d = await startDaemon("cross-turn", { mode: "root" });
+    // The lead's first turn ends when its heartbeat lease expires after a non-final reply: a short one.
+    const d = await startDaemon("cross-turn", { mode: "root", timing: { ...FAST, heartbeatIntervalMs: SHORT.heartbeatIntervalMs } });
     cleanup.push(d.stop);
     let releaseDev!: () => void;
     const barrier = new Promise<void>((resolve) => { releaseDev = resolve; });

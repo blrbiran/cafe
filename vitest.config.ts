@@ -38,8 +38,8 @@ export default defineConfig({
     reporters: ["default", "./scripts/vitest-budget-reporter.ts"],
     testTimeout: Math.round(20_000 * TIME_SCALE),
     // Test daemons must not answer or search mDNS on the real LAN; tests/discovery.test.ts opts back in.
-    // The FAST lease is 200 ms × 3 = 600 ms; without this hook a Bridge's default
-    // 30 s keepAlive interval loses any Order that takes longer than the lease (#6).
+    // The shortest test lease (tests/helpers.ts SHORT) is 200 ms × 3 = 600 ms; without this hook a
+    // Bridge's default 30 s keepAlive interval loses any Order that takes longer than the lease (#6).
     // CAFE_TEST_TIME_SCALE (set in scripts/test.mjs on busy machines) enlarges every FAST timer
     // and the heartbeat hook together so sub-second races do not flake under load (#235).
     env: {

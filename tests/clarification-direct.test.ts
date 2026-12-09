@@ -27,7 +27,7 @@ it.each(["direct", "retry", "stale", "revived"] as const)("handles a synchronize
   };
   const root = await startDaemon("clar-hub", { mode: "root", home: home("root"), config: { security: { mode: "tls", tls: { port: 0 } } } });
   cleanup.push(root.stop);
-  const timing = { ...FAST, ackTimeoutMs: 1000, unicastDeadlineMs: 15_000, linkConnectTimeoutMs: 2000 };
+  const timing = { ...FAST, unicastDeadlineMs: 15_000, linkConnectTimeoutMs: 2000 };
   const owner = await startEnrolledChild(root, "clar-owner", { home: home("owner"), timing });
   cleanup.push(owner.stop);
   const remote = await startEnrolledChild(root, "clar-worker", { home: home("worker"), timing });

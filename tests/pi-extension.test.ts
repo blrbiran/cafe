@@ -607,11 +607,9 @@ describe("pi extension", () => {
   });
 
   it("keeps an earlier final reply when another target acks during the coalescing window (#238)", async () => {
-    // #265: bravo deliberately acks late (150 ms) and answers 500 ms later; on a loaded machine that
-    // crossed the FAST ack timeout (300 ms) and broadcast deadline (800 ms), so bravo was cut off
-    // before it could answer. The scenario is the extension's coalescing window, not those timers.
-    // The FAST broadcast deadline (800 ms) also closes the Order under load before bravo's reply.
-    const { pi, root } = await setup(undefined, { ackTimeoutMs: 5000, broadcastDeadlineMs: 5000 });
+    // #265: bravo deliberately acks late (150 ms) and answers 500 ms later; the generous FAST ack
+    // lease and broadcast deadline leave room for that on a loaded machine.
+    const { pi, root } = await setup();
     const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
     const alpha = await barista(root.addr, identity("alpha"), async (h) => {
       await h.ack();

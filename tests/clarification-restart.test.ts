@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { TeamSpec } from "@cafe/protocol";
-import { barista, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
+import { FAST, SHORT, barista, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 import { readFileSync, existsSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 
@@ -62,7 +62,8 @@ describe("a clarification is answerable without protected assignment evidence (#
     // `order.delivered { protectedIdentity: true }` existed (added 2026-11-28). Requiring ONLY
     // protected evidence made that clarification permanently unanswerable. The plain delivery to
     // the same asker still resolves, so the answer goes through.
-    const d = await startDaemon("clarify-noproof", { config: { mode: "root", security: { mode: "tls", tls: { port: 0 } } } });
+    // The parent closes when the member's heartbeat lease expires (it never replies): a short one.
+    const d = await startDaemon("clarify-noproof", { timing: { ...FAST, heartbeatIntervalMs: SHORT.heartbeatIntervalMs }, config: { mode: "root", security: { mode: "tls", tls: { port: 0 } } } });
     cleanup.push(d.stop);
     const spec = TeamSpec.parse({ name: "lab", channel: "lab", members: [{ name: "dev", duty: "developer", dir: ".", mode: "headless" }] });
     d.daemon.publishRoster(d.home, spec);

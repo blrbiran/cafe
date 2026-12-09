@@ -23,16 +23,15 @@ describe("a TLS child daemon reaches a TLS Root", () => {
     const childHome = mkdtempSync(join(tmpdir(), "cafe-tls-child-"));
     cleanup.push(() => rmSync(rootHome, { recursive: true, force: true }), () => rmSync(childHome, { recursive: true, force: true }));
 
-    const root = await startDaemon("tlsroot", { home: rootHome, mode: "root", config: { security: { mode: "tls", tls: { port: 0 } } } });
+    // "check syntax" below can close by its heartbeat lease (the held worker acks and stops beating),
+    // and then this test waits for that lease: a short one, but not SHORT's 600 ms.
+    const timing = { ...FAST, heartbeatIntervalMs: 500 };
+    const root = await startDaemon("tlsroot", { home: rootHome, mode: "root", timing, config: { security: { mode: "tls", tls: { port: 0 } } } });
     cleanup.push(root.stop);
     // Enrollment installs the Root's CA plus this child's identity certificate and pinned Root ID.
     const enrolled = await enrollTestChild(root, root.daemon.hostId, childHome, "tlschild");
-    // r51: the child owns these Orders, so its no-ack timer decides them. The durable receipt below is
-    // a three-hop check (worker → Root → child) with one simulated temporary failure and a retry; at
-    // load 70–80 that did not fit the 300 ms FAST ack window ("no ack", 3 of 36 parallel runs).
-    // Production waits 30 s; give the child a window the receipt can always meet.
     const child = await startDaemon("tlschild", {
-      timing: { ...FAST, ackTimeoutMs: 10_000 },
+      timing,
       home: childHome,
       config: { root: `127.0.0.1:${root.server.tlsPort}`, security: { mode: "tls", tls: { port: 0, caFingerprint: enrolled.caFingerprint, rootHostId: enrolled.rootHostId } } },
     });

@@ -27,11 +27,25 @@ export function tempDir(cleanup: Array<() => unknown>, prefix = "cafe-test-"): s
   return dir;
 }
 
-// #235: sub-second FAST timers time out under load. A single scale lets a busy machine (or CI)
-// enlarge every timer at once instead of chasing individual flakes.
+// #235: a single scale lets an unusually slow box enlarge every timer at once.
 const TIME_SCALE = Math.max(1, Number(process.env.CAFE_TEST_TIME_SCALE) || 1);
 const scaled = (ms: number) => Math.round(ms * TIME_SCALE);
-export const FAST = { ackTimeoutMs: scaled(300), heartbeatIntervalMs: scaled(200), broadcastDeadlineMs: scaled(800), reconnectMinMs: scaled(50), reconnectMaxMs: scaled(200) };
+/**
+ * The test daemons' default timers (#319 T2). The lease and deadline timers are generous: they only
+ * fire when something is broken, and a test that is not about them must not fail because a busy
+ * machine (load 40-100) stretched a cross-Host trip past a sub-second lease. A passing test that
+ * is not about them never waits for them, so a long value costs nothing. The ack lease is 8 s; the
+ * post-ack lease is heartbeat × HEARTBEAT_MISSES = 6 s; a broadcast with a silent target closes
+ * after 8 s.
+ *
+ * A test that waits for one of these timers (no ack, lost, deadline, broadcast expiry, or a
+ * redelivery retried on the ack interval) sets the short value in its own timing, e.g.
+ * `{ ...FAST, ackTimeoutMs: SHORT.ackTimeoutMs }`, with a comment. The reconnect timers stay short:
+ * they only make a reconnect come sooner.
+ */
+export const FAST = { ackTimeoutMs: scaled(8000), heartbeatIntervalMs: scaled(2000), broadcastDeadlineMs: scaled(8000), reconnectMinMs: scaled(50), reconnectMaxMs: scaled(200) };
+/** The old sub-second timers, for the tests that check those timers expire. */
+export const SHORT = { ackTimeoutMs: scaled(300), heartbeatIntervalMs: scaled(200), broadcastDeadlineMs: scaled(800) };
 
 export async function startDaemon(host: string, opts: Partial<RunOptions> & { config?: Record<string, unknown> } = {}): Promise<Running & { home: string; addr: string }> {
   // A caller may supply its own home (e.g. a TLS test that pre-seeds certs); otherwise a scratch
@@ -72,11 +86,12 @@ export async function barista(
   },
 ) {
   const c = new CafeClient({ daemon: addr });
-  // Keep the Order alive while `behave` runs: the daemon arms its 600 ms lease on ack
-  // (FAST.heartbeatIntervalMs × HEARTBEAT_MISSES), so a slow scripted Barista would
-  // otherwise be declared lost before it replies. Heartbeats before ack are ignored.
+  // Keep the Order alive while `behave` runs: the daemon arms its lease on ack (heartbeat ×
+  // HEARTBEAT_MISSES), so a slow scripted Barista would otherwise be declared lost before it
+  // replies. Beat at the SHORT interval so a test daemon on SHORT timers is covered too.
+  // Heartbeats before ack are ignored.
   c.onOrder((h) => {
-    const stopBeat = keepAlive(h, FAST.heartbeatIntervalMs);
+    const stopBeat = keepAlive(h, SHORT.heartbeatIntervalMs);
     void behave(h)
       .catch(() => {})
       .finally(stopBeat);
@@ -139,14 +154,15 @@ export const replyOf = (events: ThreadEnvelope[]): string | undefined =>
 export const declineOf = (events: ThreadEnvelope[]): { reason: string; unavailable?: boolean } | undefined =>
   events.find((e) => e.event.type === "order.declined")?.event as { reason: string; unavailable?: boolean } | undefined;
 
-/** Poll until true. A predicate that throws (a file the writer has not created yet) counts as "not yet". */
-export const WAIT_TIMEOUT_MS = scaled(3000);
-
 /**
- * #235: the same scale that enlarges the FAST daemon timers also widens the test-side waits, so a
- * busy machine fails fewer tests while the daemon is correctly slow. `timeoutMs` is the *base*
- * value (default 3 s) and is scaled unless the caller passed an explicit scale.
+ * Poll until true. A predicate that throws (a file the writer has not created yet) counts as "not yet".
+ * #319 T2: the default is generous (10 s, under the 20 s per-test timeout): a wait that succeeds
+ * returns at once, so the length only costs time when the test is failing anyway. A test that asserts
+ * something does NOT happen within a window passes its own short timeout.
  */
+export const WAIT_TIMEOUT_MS = scaled(10_000);
+
+/** #235: the default wait grows with CAFE_TEST_TIME_SCALE like the FAST timers. */
 export async function waitFor(fn: () => boolean | Promise<boolean>, timeoutMs = WAIT_TIMEOUT_MS): Promise<void> {
   const start = Date.now();
   let last: unknown;

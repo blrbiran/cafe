@@ -4,7 +4,7 @@ import { CafeClient } from "@cafe/protocol/client";
 import { Peer } from "../packages/protocol/src/peer.ts";
 import { daemonWsUrl } from "../packages/protocol/src/urls.ts";
 import { Methods, PROTOCOL_VERSION } from "../packages/protocol/src/index.ts";
-import { FAST, barista, customer, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
+import { FAST, SHORT, barista, customer, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
 /**
  * #276 (v4-18): a frozen or half-open Agent never sends FIN, so it stayed "online · idle" forever,
@@ -41,8 +41,9 @@ describe("agent liveness (#276)", () => {
   });
 
   it("an Order that fails `no ack` probes the target at once and takes it offline", async () => {
-    // A long ping interval: only the no-ack probe can explain the quick offline.
-    const d = await startDaemon("probe276", { mode: "root", timing: { ...FAST, agentPingMs: 60_000, agentProbeMs: 200 } });
+    // A long ping interval: only the no-ack probe can explain the quick offline. The ack lease is
+    // what fails the Order here, so it is the short one.
+    const d = await startDaemon("probe276", { mode: "root", timing: { ...FAST, ackTimeoutMs: SHORT.ackTimeoutMs, agentPingMs: 60_000, agentProbeMs: 200 } });
     cleanup.push(d.stop);
     const frozen = await frozenAgent(d.addr, "frozen");
     const c = await customer(d.addr);

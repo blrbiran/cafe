@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
+import { FAST, SHORT, barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 import type { Router } from "@cafe/daemon";
 import { createConnection, createServer, type AddressInfo, type Socket } from "node:net";
 
@@ -88,7 +88,8 @@ describe("single root", () => {
   });
 
   it("falls back to the next candidate when the target never acks", async () => {
-    const root = await startDaemon("root", { mode: "root" });
+    // Waits for the ack lease to expire: a short one.
+    const root = await startDaemon("root", { mode: "root", timing: { ...FAST, ackTimeoutMs: SHORT.ackTimeoutMs } });
     cleanup.push(root.stop);
     const mute = await barista(root.addr, identity("db", { tags: ["postgres"], description: "postgres schema" }), async () => {});
     const ok = await barista(root.addr, identity("ops", { description: "postgres backups" }));

@@ -11,7 +11,7 @@ const cleanup = useCleanup();
 type Ref = { threadId: string; orderId: string };
 
 it("records distinct receipt, ACK, claim and execution on the JSONL Order path", async () => {
-  const timing = { ...FAST, ackTimeoutMs: 8000, heartbeatIntervalMs: 15_000, unicastDeadlineMs: 30_000 };
+  const timing = { ...FAST, heartbeatIntervalMs: 15_000, unicastDeadlineMs: 30_000 };
   const root = await restartableRoot({ host: "order-baseline", timing });
   cleanup.push(root.close);
   const home = root.home;

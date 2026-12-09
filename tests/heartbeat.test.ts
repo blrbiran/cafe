@@ -1,19 +1,20 @@
 import { describe, expect, it } from "vitest";
 import { CafeClient, keepAlive } from "@cafe/protocol/client";
-import { customer, FAST, identity, startDaemon, untilClosed } from "./helpers.ts";
+import { customer, FAST, SHORT, identity, startDaemon, untilClosed } from "./helpers.ts";
 
 /**
  * #6 regression: a Barista that acks and then works longer than the daemon's
- * lease must survive on the default heartbeat path. The test daemon's lease is
- * FAST.heartbeatIntervalMs × HEARTBEAT_MISSES = 600 ms; without the test hook
+ * lease must survive on the default heartbeat path. This daemon's lease is
+ * SHORT.heartbeatIntervalMs × HEARTBEAT_MISSES = 600 ms; without the test hook
  * (`CAFE_HEARTBEAT_INTERVAL_MS`, set in vitest.config.ts) `keepAlive()` used the
  * production 30 s interval and the Order was failed as "lost (missed heartbeats)".
  */
-const workMs = FAST.heartbeatIntervalMs * 4.5;
+const workMs = SHORT.heartbeatIntervalMs * 4.5;
 
 describe("heartbeat lease", () => {
   it("keeps an acked Order alive when the Bridge uses the default interval", async () => {
-    const root = await startDaemon("root", { mode: "root" });
+    // Tests the heartbeat lease: the short one, so the work outlasts it quickly.
+    const root = await startDaemon("root", { mode: "root", timing: { ...FAST, heartbeatIntervalMs: SHORT.heartbeatIntervalMs } });
     const barista = new CafeClient({ daemon: root.addr });
     barista.onOrder((h) => {
       // Mirrors bridge/barista.ts: no explicit interval, so the default applies.
