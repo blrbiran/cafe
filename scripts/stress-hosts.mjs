@@ -23,7 +23,7 @@ import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { acquireHeavyLock } from "./heavy-lock.mjs";
 import { checkoutBase } from "./base-checkout.mjs";
-import { changedFiles, failuresFromJson, flagValue, git, isolatedTestEnv, mergeBase, pickWorkers } from "./test-support.mjs";
+import { changedFiles, failuresFromJson, flagValue, git, isolatedTestEnv, compareBase, pickWorkers } from "./test-support.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const argv = process.argv.slice(2);
@@ -39,7 +39,7 @@ const NAMED = [
 const PATTERN = /replication|host-|direct-links|uplink/;
 const TOUCHES = /^packages\/daemon\/src\/(replication|store|peer)|^packages\/protocol\/src\/peer\.ts$/;
 
-const base = mergeBase(root, ref);
+const base = compareBase(root, ref);
 const changed = changedFiles(root, base);
 const relevant = changed.filter((f) => TOUCHES.test(f));
 if (!relevant.length && !force) {

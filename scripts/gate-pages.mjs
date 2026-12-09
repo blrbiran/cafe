@@ -12,16 +12,14 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { acquireHeavyLock } from "./heavy-lock.mjs";
 import { checkoutBase } from "./base-checkout.mjs";
-import { changedFiles, flagValue, git, mergeBase } from "./test-support.mjs";
+import { changedFiles, flagValue, git, compareBase } from "./test-support.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const argv = process.argv.slice(2);
 const ref = flagValue(argv, "--base") ?? "main";
 const force = argv.includes("--force");
 const head = git(["rev-parse", "HEAD"], root).trim();
-let base = mergeBase(root, ref);
-// On main itself the merge base is HEAD: compare with the state before the last merge.
-if (base === head) base = git(["rev-parse", "HEAD^1"], root).trim();
+const base = compareBase(root, ref);
 const changed = changedFiles(root, base).filter((f) => f.startsWith("packages/"));
 if (!changed.length && !force) {
   console.log(`gate-pages: skipped: nothing under packages/ changed since ${base.slice(0, 9)}; --force runs it anyway`);

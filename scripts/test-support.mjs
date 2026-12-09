@@ -71,6 +71,13 @@ export function mergeBase(cwd, ref = "main") {
   return git(["merge-base", "HEAD", ref], cwd);
 }
 
+/** The commit an A/B script compares against: the merge base with `ref`, or, on that branch itself
+ *  (merge base = HEAD), the state before the last merge (HEAD^1). */
+export function compareBase(cwd, ref = "main") {
+  const base = mergeBase(cwd, ref);
+  return base === git(["rev-parse", "HEAD"], cwd) ? git(["rev-parse", "HEAD^1"], cwd) : base;
+}
+
 /** Paths changed between `base` and the working tree, plus untracked files, that still exist. */
 export function changedFiles(cwd, base) {
   const diff = git(["diff", "--name-only", base], cwd).split("\n");
