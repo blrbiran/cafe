@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
 import { applyFollowupEvent, emptyFollowupProjection, outcomeFor } from "../packages/daemon/src/followup-outcome.ts";
+import { envelope, order } from "./fixtures/envelopes.ts";
 
 /** The production fold (`applyFollowupEvent`) over a fully read Thread, then its outcome rule. */
 function projectFollowupOutcomes(events: ThreadEnvelope[], orderId: string, status: ThreadMeta["status"]) {
@@ -10,12 +11,11 @@ function projectFollowupOutcomes(events: ThreadEnvelope[], orderId: string, stat
   return { lastAnswer: state.lastAnswer, ...(followupOutcome ? { followupOutcome } : {}) };
 }
 
-const env = (eventId: string, orderId: string, event: ThreadEnvelope["event"], at = 1): ThreadEnvelope => ({
-  eventId, threadId: "thread", orderId, host: "root", at, event,
-} as ThreadEnvelope);
+const env = (eventId: string, orderId: string, event: ThreadEnvelope["event"], at = 1): ThreadEnvelope =>
+  envelope(event, { eventId, threadId: "thread", orderId, host: "root", at });
 const created = (orderId: string, turn: number) => env(`${orderId}-created`, orderId, {
   type: "order.created",
-  order: { orderId, threadId: "thread", kind: "order", from: { id: "cli:user", address: "cli@root", host: "root" }, body: `question ${turn}`, chain: [], depth: 0, createdAt: turn, turn, history: [] },
+  order: order({ orderId, threadId: "thread", from: { id: "cli:user", address: "cli@root", host: "root" }, body: `question ${turn}`, createdAt: turn, turn }),
 });
 const routed = (orderId: string, targets: string[]) => env(`${orderId}-routed`, orderId, {
   type: "order.routed", decision: { targets, mode: "unicast", reason: "no recipient", router: "explicit", candidates: [] },

@@ -4,8 +4,9 @@ import { join } from "node:path";
 import { orderReplyView, type ThreadEnvelope, type ThreadEventBody } from "@cafe/protocol";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Store } from "../packages/daemon/src/store.ts";
+import { FIXTURE_AT, envelope } from "./fixtures/envelopes.ts";
 
-const at = 1_735_689_600_000;
+const at = FIXTURE_AT;
 const threadId = "marker-thread";
 const orderId = "marker-order";
 
@@ -13,7 +14,7 @@ const orderId = "marker-order";
 // prefix — the old file scan answered each file in isolation, the authority cannot.
 let journalPrefix = 0;
 const env = (when: number, event: ThreadEventBody, eventId?: string): ThreadEnvelope =>
-  ({ eventId: eventId ?? `${event.type}-${journalPrefix}-${when}`, threadId: `${threadId}-${journalPrefix}`, orderId, host: "h1", at: when, event });
+  envelope(event, { eventId: eventId ?? `${event.type}-${journalPrefix}-${when}`, threadId: `${threadId}-${journalPrefix}`, orderId, at: when });
 
 const finalReply = (when: number, text = "answer"): ThreadEnvelope =>
   env(when, { type: "order.replied", agentId: "agent", final: true, text });

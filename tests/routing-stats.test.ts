@@ -1,23 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { ThreadMeta } from "@cafe/protocol";
 import { routingStats, formatRoutingStats } from "../packages/daemon/src/routing-stats.ts";
+import { threadMeta } from "./fixtures/envelopes.ts";
 
-const meta = (over: Partial<ThreadMeta>): ThreadMeta => ({
-  threadId: "t",
-  orderId: "o",
-  kind: "order",
-  from: { id: "you", address: "you@here", host: "here" },
-  targets: [],
-  status: "done",
-  summary: "q",
-  summaryTurn: 1,
-  createdAt: 1_000,
-  file: "/tmp/t.jsonl",
-  turns: 1,
-  replies: [],
-  declines: [],
-  ...over,
-});
+const meta = (over: Partial<ThreadMeta>): ThreadMeta =>
+  threadMeta({ threadId: "t", orderId: "o", from: { id: "you", address: "you@here", host: "here" }, createdAt: 1_000, file: "/tmp/t.jsonl", ...over });
 
 describe("routingStats", () => {
   it("summarises modes, fan-out and the time to first reply / close", () => {

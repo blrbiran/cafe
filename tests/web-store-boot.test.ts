@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
+import { envelope as baseEnvelope, heartbeat } from "./fixtures/envelopes.ts";
 
 /**
  * #319 track 2.5 (web half): a healthy start fetches the snapshot once, a WebSocket that never
@@ -16,8 +17,7 @@ const snapshot = (threads: ThreadMeta[]) => ({
   agents: [], daemons: [], threads, features: ["channels"],
 });
 
-const envelope = (eventId: string, at: number): ThreadEnvelope =>
-  ({ eventId, threadId: "t1", orderId: "o-t1", host: "h", at, event: { type: "order.heartbeat", agentId: "a" } } as ThreadEnvelope);
+const envelope = (eventId: string, at: number) => baseEnvelope(heartbeat(), { eventId, orderId: "o-t1", host: "h", at });
 
 class FakeSocket {
   static instances: FakeSocket[] = [];

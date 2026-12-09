@@ -1,19 +1,17 @@
-import type { Order, ThreadEnvelope, ThreadEventBody } from "@cafe/protocol";
+import type { ThreadEnvelope, ThreadEventBody } from "@cafe/protocol";
 import { expect, it, vi } from "vitest";
+import { envelope, order as makeOrder } from "./fixtures/envelopes.ts";
 import { startDaemon } from "./helpers.ts";
 
 it("updates the shared Thread projection in place, keeping lease activity and turn outcomes separate", async () => {
   const d = await startDaemon("kernel-state", { mode: "root" });
   try {
     const { daemon } = d;
-    const order: Order = {
-      threadId: "thread", orderId: "first", kind: "order", turn: 1, createdAt: 1,
-      from: { id: "cli:owner", host: "kernel-state", address: "cli@kernel-state" },
-      body: "first question", chain: [], depth: 0, history: [],
-    };
-    const env = (at: number, event: ThreadEventBody, orderId = order.orderId): ThreadEnvelope => ({
-      at, event, orderId, threadId: order.threadId, host: order.from.host, eventId: `e${at}`,
+    const order = makeOrder({
+      threadId: "thread", orderId: "first", createdAt: 1, from: { id: "cli:owner", host: "kernel-state", address: "cli@kernel-state" }, body: "first question",
     });
+    const env = (at: number, event: ThreadEventBody, orderId = order.orderId): ThreadEnvelope =>
+      envelope(event, { eventId: `e${at}`, threadId: order.threadId, orderId, host: order.from.host, at });
     const update = (e: ThreadEnvelope) => daemon["updateMeta"](e);
     const first = update(env(1, { type: "order.created", order }))!;
     expect(daemon["knownOrders"].get(order.orderId)).toBe(order);

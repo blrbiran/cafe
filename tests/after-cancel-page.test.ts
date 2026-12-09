@@ -1,9 +1,9 @@
 import { expect, it } from "vitest";
-import { afterCancelEventIds, type ThreadEnvelope } from "@cafe/protocol";
+import { afterCancelEventIds, type ThreadEventBody } from "@cafe/protocol";
+import { envelope } from "./fixtures/envelopes.ts";
 
 // r53 (r52 review item 9): a late reply is marked even when its page does not hold the cancel.
-const env = (eventId: string, at: number, event: Record<string, unknown>, orderId = "o1"): ThreadEnvelope =>
-  ({ eventId, threadId: "t", orderId, at, event } as unknown as ThreadEnvelope);
+const env = (eventId: string, at: number, event: ThreadEventBody, orderId = "o1") => envelope(event, { eventId, threadId: "t", orderId, at });
 
 it("marks a reply written after the latest Order's cancel, with or without the cancel on the page", () => {
   const before = env("e1", 10, { type: "order.replied", agentId: "a", text: "working", final: false });

@@ -9,9 +9,9 @@ import {
   type OrderState,
   type OrderTiming,
 } from "../packages/daemon/src/domain/order-core.ts";
+import { envelope, order as baseOrder } from "./fixtures/envelopes.ts";
 
 const at = 1_700_000_000_000;
-const from = { id: "cli:owner", address: "cli@h1", host: "h1" };
 const recipient = { id: "a", address: "a@h1", host: "h1" };
 
 const timing: OrderTiming = {
@@ -24,14 +24,11 @@ const timing: OrderTiming = {
   graceMs: 2_000,
 };
 
-function order(extra: Partial<Order> = {}): Order {
-  return { orderId: "o1", threadId: "t1", kind: "order", from, body: "q", createdAt: at, turn: 1, chain: [], depth: 0, history: [], ...extra } as Order;
-}
+const order = (extra: Partial<Order> = {}): Order => baseOrder({ body: "q", createdAt: at, ...extra });
 
 let seq = 0;
-function env(event: ThreadEventBody, extra: Partial<ThreadEnvelope> = {}): ThreadEnvelope {
-  return { eventId: `e${++seq}`, threadId: "t1", orderId: "o1", host: "h1", at: at + seq, event, ...extra } as ThreadEnvelope;
-}
+const env = (event: ThreadEventBody, extra: Partial<ThreadEnvelope> = {}): ThreadEnvelope =>
+  envelope(event, { eventId: `e${++seq}`, at: at + seq, ...extra });
 
 function context(overrides: Partial<OrderContext> = {}): OrderContext {
   const assignments = overrides.assignmentIdOf;

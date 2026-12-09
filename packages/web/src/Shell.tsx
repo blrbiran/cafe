@@ -192,9 +192,10 @@ function NavAgent({ a, daemons, navChannel }: { a: AgentRecord; daemons: DaemonR
           </button>
           {/* #255/#253: the row itself stays a menu trigger, but a person can now jump to this
               Agent's conversations from it. */}
-          <a className="btn-sm text-left" href={hashFor({ page: "feed", filter: "all", channel: navChannel, agent: a.agentId })} onClick={() => setOpen(false)}>
+          {/* Not an <a>: the row is already the link, and a link inside a link is invalid HTML. */}
+          <button type="button" className="btn-sm text-left" onClick={(e) => { e.preventDefault(); e.stopPropagation(); setOpen(false); location.hash = href.slice(href.indexOf("#") + 1); }}>
             {t.showConversations}
-          </a>
+          </button>
         </div>
       )}
       {err && <div className="absolute right-1 top-full z-20 mt-24 w-48 rounded bg-danger/10 p-1 text-[10px] text-danger">{err}</div>}

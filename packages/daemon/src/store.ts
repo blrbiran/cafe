@@ -24,7 +24,7 @@ import { JournalMirror, type MirrorRow } from "./journal-mirror.ts";
 /** How much of one journal an ordinary read imports in a single pass. */
 const IMPORT_PAGE_BYTES = 2 * 1024 * 1024;
 /** The schema ladder's top step (`PRAGMA user_version`); see `initialize`. */
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 /** Round 93: how long new events wait before the search index catches up (one FTS transaction per burst). */
 const SEARCH_CATCH_UP_MS = 100;
 const SEARCH_PAGE = 500;
@@ -323,6 +323,7 @@ export class Store {
       const version = readVersion();
       if (version < 1) this.schemaV1();
       if (version < 2) this.schemaV2();
+      if (version < 3) this.schemaV3();
       if (version < SCHEMA_VERSION) this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       this.db.exec("COMMIT");
     } catch (error) {
@@ -343,6 +344,22 @@ export class Store {
         ON CONFLICT(thread_id, origin_host) DO UPDATE SET applied = MAX(origin_seq_max.applied, excluded.applied);
       DROP TABLE IF EXISTS replication_cursor;
       DELETE FROM kv WHERE key IN ('teamRosterCas', 'rosterRootIds');
+    `);
+  }
+
+  /**
+   * Schema version 3 (Round 99, #319 v15 §10): `threads_status_created_id` moved on every status
+   * change of every Thread (routing → delivering → working → done) and was 4.3% of all pages written
+   * (480-Order recording). Open Threads are paged by `threads_open_created`, `done` by the creation
+   * index; only the rare terminal statuses keep a status index, and a Thread enters it once.
+   */
+  private schemaV3(): void {
+    this.db.exec(`
+      DROP INDEX IF EXISTS threads_status_created_id;
+      -- One index per status: SQLite uses a partial index only when a query's WHERE contains the
+      -- index's own term, and \`status = 'failed'\` does not imply \`status IN (...)\` to its planner.
+      CREATE INDEX IF NOT EXISTS threads_failed_created ON threads(created_at, thread_id) WHERE status = 'failed';
+      CREATE INDEX IF NOT EXISTS threads_cancelled_created ON threads(created_at, thread_id) WHERE status = 'cancelled';
     `);
   }
 

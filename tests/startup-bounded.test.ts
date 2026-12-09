@@ -2,15 +2,16 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import type { ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
+import type { ThreadEnvelope } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
+import { FIXTURE_AT, envelope, threadMeta, type EventInput } from "./fixtures/envelopes.ts";
 
 // Round 84 T3 (S6): startup must not rescan history. A thread whose events were all non-searchable
 // (heartbeat/ack-only) used to be re-selected forever because the old query also asked whether any
 // search_indexed row existed. Pin that a finished thread drops out of the work list, and that a
 // sqlite thread's order reads scale with the order, not the thread.
 
-const at = 1_735_689_600_000;
+const at = FIXTURE_AT;
 const cleanups: Array<() => void> = [];
 afterEach(() => { while (cleanups.length) cleanups.pop()!(); });
 
@@ -21,16 +22,15 @@ function home() {
   return store;
 }
 
-const env = (threadId: string, i: number, event: Record<string, unknown>, orderId = "o1"): ThreadEnvelope =>
-  ({ eventId: `${threadId}-${i}`, host: "h1", at: at + i, threadId, orderId, event } as unknown as ThreadEnvelope);
+const env = (threadId: string, i: number, event: EventInput, orderId = "o1"): ThreadEnvelope =>
+  envelope(event, { eventId: `${threadId}-${i}`, threadId, orderId, at: at + i });
 
 function seedThread(store: Store, threadId: string, replies: number, heartbeats: number) {
   const file = store.threadFile(threadId, at);
   store.appendEvent(file, env(threadId, 0, { type: "order.created", order: { orderId: "o1", threadId, from: { id: "cli:1", address: "cli@h1", host: "h1" }, body: "q", kind: "order", turn: 1, createdAt: at } }));
   for (let i = 0; i < replies; i++) store.appendEvent(file, env(threadId, 1 + i, { type: "order.replied", agentId: "a", text: `answer ${i}`, final: false }));
   for (let i = 0; i < heartbeats; i++) store.appendEvent(file, env(threadId, 1 + replies + i, { type: "order.heartbeat", agentId: "a", assignmentId: "as1" }));
-  const meta: ThreadMeta = { threadId, orderId: "o1", kind: "order", from: { id: "cli:1", address: "cli@h1", host: "h1" }, targets: ["a"], status: "done", summary: threadId, summaryTurn: 1, createdAt: at, file, turns: 1, replies: [], declines: [] };
-  store.putThread(meta);
+  store.putThread(threadMeta({ threadId, from: { id: "cli:1", address: "cli@h1", host: "h1" }, targets: ["a"], summary: threadId, file }));
   return file;
 }
 
