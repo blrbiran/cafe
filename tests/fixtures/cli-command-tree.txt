@@ -412,7 +412,8 @@ follow routed / delivered / acked / replied / closed events across the network
 Options:
   --host <host>        only events originating on this Host
   --type <types>       comma-separated event types, e.g.
-                       order.routed,order.replied
+                       order.created,order.replied (a route known at creation is
+                       part of order.created)
   --thread <threadId>  only this Thread
   --verbose            include heartbeats
   -h, --help           display help for command

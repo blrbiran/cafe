@@ -40,7 +40,7 @@ program
   .command("tail")
   .description("follow routed / delivered / acked / replied / closed events across the network")
   .option("--host <host>", "only events originating on this Host")
-  .option("--type <types>", "comma-separated event types, e.g. order.routed,order.replied")
+  .option("--type <types>", "comma-separated event types, e.g. order.created,order.replied (a route known at creation is part of order.created)")
   .option("--thread <threadId>", "only this Thread")
   .option("--verbose", "include heartbeats")
   .action(async (o) => {

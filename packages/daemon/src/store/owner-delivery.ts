@@ -25,6 +25,11 @@ export class OwnerDeliveryData {
     }
   }
 
+  /** Drop records written for an Order whose creation then failed to commit (they would never be read). */
+  remove(kind: "assignment" | "variants", id: string, threadId: string): void {
+    this.db.prepare("DELETE FROM owner_delivery_data WHERE kind = ? AND id = ? AND thread_id = ?").run(kind, id, threadId);
+  }
+
   get<T>(kind: "assignment" | "variants", id: string, threadId: string): T | undefined {
     const row = this.db.prepare("SELECT value FROM owner_delivery_data WHERE kind = ? AND id = ? AND thread_id = ?")
       .get(kind, id, threadId) as { value: string } | undefined;

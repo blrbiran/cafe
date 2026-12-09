@@ -1958,8 +1958,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!team || this.isRoot || !this.rootOnline || !peer || peer.isClosed) return;
     const key = rosterKey(team);
     const revision = team.revision ?? 0;
-    const sent: Promise<void> = peer.request(Methods.teamUpsert, { team }, this.timing.ackTimeoutMs)
-      .then(() => { this.rosterAcked.set(key, Math.max(this.rosterAcked.get(key) ?? -1, revision)); })
+    const sent: Promise<void> = peer.request<{ revision?: number }>(Methods.teamUpsert, { team }, this.timing.ackTimeoutMs)
+      .then((answer) => {
+        if ((answer?.revision ?? -1) < revision) return this.log(`roster ${team.team}: the Root holds revision ${answer?.revision ?? "none"}, not ${revision}`);
+        this.rosterAcked.set(key, Math.max(this.rosterAcked.get(key) ?? -1, revision));
+      })
       .catch((err: Error) => this.log(`roster ${team.team} was not acknowledged by the Root (${err.message}); it is sent again on reconnect`))
       .finally(() => { if (this.rosterInFlight.get(key) === sent) this.rosterInFlight.delete(key); });
     this.rosterInFlight.set(key, sent);
@@ -2462,6 +2465,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     if (result.pending.length) return { relocated: false, pending: result.pending, publishPending: false };
     await this.recoverTeamRelocation();
+    await this.rosterPublished(destination);
     return { relocated: true, pending: [], publishPending: this.teamPublishPending(destination) };
   }
 
@@ -3523,6 +3527,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const actor: EventActor | undefined = principal ? { kind: principal.kind, principalId: principal.principalId } : undefined;
     let created: OrderAssignmentDelivery["creation"];
     let known: RoutingDecision | undefined;
+    let carried: ReturnType<Daemon["carryRoute"]> | undefined;
     const assignments = new Map<string, OrderAssignmentDelivery>();
     if (replacing && acceptedReplacement) {
       const { variants, ...decision } = acceptedReplacement;
@@ -3570,7 +3575,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // assignments (one event instead of created + routed + one assigned per target). Otherwise the
       // creation goes first, so the Thread shows "routing" and can be cancelled while the router works.
       known = needsHuman ? HUMAN_ROUTE : explicit ?? this.routeKnown(order, followUpRoute, p.broadcast ?? false);
-      const carried = known ? this.carryRoute(order, known) : undefined;
+      carried = known ? this.carryRoute(order, known) : undefined;
       created = this.localEnvelope(order, { type: "order.created", order, ...carried?.fields }, actor);
       for (const assignment of carried?.references ?? []) assignments.set(assignment.targetAgentId, this.assignmentProof(assignment, created, created));
     }
@@ -3590,6 +3595,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         this.recordEvent(created, {});
       } catch (error) {
         if (this.tracking.get(order.orderId) === t) this.tracking.delete(order.orderId);
+        if (!this.recorded(order.threadId, created.eventId)) carried?.discard();
         throw error;
       }
     }
@@ -3776,7 +3782,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!this.isRoot && !this.rootOnline) this.markBackfill(threadId);
     // v14 L9: the answer's route is its requester; the creation carries it and the assignment.
     const carried = this.carryRoute(order, decision, { deadlineAt: order.createdAt + this.timing.unicastDeadlineMs });
-    const created = this.emitEvent(order, { type: "order.created", order, ...carried.fields }, { actor });
+    const created = this.localEnvelope(order, { type: "order.created", order, ...carried.fields }, actor);
+    try {
+      this.recordEvent(created, {});
+    } catch (error) {
+      if (!this.recorded(threadId, created.eventId)) carried.discard();
+      throw error;
+    }
     const tracking: Tracking = {
       order,
       creation: created,
@@ -4252,6 +4264,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return variants?.[agentId] ?? order.body;
   }
 
+  /** Whether this Host holds the event (its Thread may not exist yet). */
+  private recorded(threadId: string, eventId: string): boolean {
+    const file = this.metaOf(threadId)?.file;
+    return !!file && !!this.store.findEventById(file, eventId);
+  }
+
   /** #181: the default unicast window is idle-based; an explicit deadlineMs is absolute; the hard cap bounds both. */
   private routeDeadlines(order: Order, decision: RoutingDecision): { deadlineAt: number; hardDeadlineAt: number } {
     const defaultMs = order.kind === "notice" || decision.mode !== "unicast" ? this.timing.broadcastDeadlineMs : this.timing.unicastDeadlineMs;
@@ -4266,7 +4284,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * does; the event carries the public decision and references. A target without a Host binding gets
    * no assignment here; `dispatch` then fails it as it always has.
    */
-  private carryRoute(order: Order, decision: RoutingDecision, opts: { assign?: boolean; deadlineAt?: number } = {}): { fields: { decision: RoutingDecision; deadlineAt: number; assignments?: OrderAssignmentReference[] }; references: OrderAssignmentReference[] } {
+  private carryRoute(order: Order, decision: RoutingDecision, opts: { assign?: boolean; deadlineAt?: number } = {}): { fields: { decision: RoutingDecision; deadlineAt: number; assignments?: OrderAssignmentReference[] }; references: OrderAssignmentReference[]; discard(): void } {
     const { variants, ...publicDecision } = decision;
     const deadlineAt = opts.deadlineAt ?? this.routeDeadlines(order, decision).deadlineAt;
     const assign = opts.assign ?? true;
@@ -4279,7 +4297,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (payload !== order) this.store.ownerDelivery.put("assignment", assignment.assignmentId, order.threadId, payload);
       references.push(assignment);
     }
-    return { fields: { decision: publicDecision, deadlineAt, ...(references.length ? { assignments: references } : {}) }, references };
+    // Review (Round 98 #2): if the event that carries this route fails to commit, its private records
+    // would never be read; `discard` drops them.
+    const discard = () => {
+      if (variants) this.store.ownerDelivery.remove("variants", order.orderId, order.threadId);
+      for (const { assignmentId } of references) this.store.ownerDelivery.remove("assignment", assignmentId, order.threadId);
+    };
+    return { fields: { decision: publicDecision, deadlineAt, ...(references.length ? { assignments: references } : {}) }, references, discard };
   }
 
   private prepareAssignment(order: Order, agentId: string, variants: Record<string, string> | undefined, deadlineAt: number): { assignment: OrderAssignmentReference; order: Order } {
@@ -6469,7 +6493,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     });
     peer.on(Methods.teamUpsert, (x: { team: TeamRecord }) => {
       this.storeTeam({ ...x.team, host }, peer);
-      return {};
+      // Round 98 (review #3): answer with the revision the Root now holds; a child counts its roster
+      // as published only when that is at least the one it sent.
+      return { revision: this.rosterBook.get(rosterKey({ ...x.team, host }))?.revision };
     });
     peer.on(Methods.teamRemove, (x: { team?: unknown; host?: unknown }) => {
       if (typeof x?.team !== "string" || !x.team) throw new RpcError("bad_request", "team is required");
@@ -6946,6 +6972,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private setRootOnline(online: boolean): void {
+    // Review (Round 98 #3): an acknowledgement is the Root's, on this connection; a later Root (or the
+    // same one after a restore) is published to again on connect, and only its answer counts.
+    if (!online) this.rosterAcked.clear();
     const rootAddr = this.rootConnectedAddr ?? this.config.root;
     const rec: DaemonRecord = this.daemonRecords.get("__root__") ?? { host: this.rootHost ?? "root", hostId: this.rootHost, aliases: [], legacyAliases: [], url: rootAddr ? `ws://${rootAddr}` : "", isRoot: true, online, lastSeenAt: Date.now() };
     rec.online = online;
