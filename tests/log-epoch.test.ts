@@ -247,9 +247,11 @@ describe("log epochs (#319 v16 §3.1)", () => {
     const store = readFileSync(new URL("../packages/daemon/src/store.ts", import.meta.url), "utf8");
     // [source, the call that inserts, the writes of the same unit that must come after the open]
     const sites: Array<[string, string, string, RegExp]> = [];
-    for (const m of daemon.matchAll(/this\.writeRecordedEvent\(/g)) sites.push(["daemon.ts", daemon, `writeRecordedEvent@${m.index}`, /this\.store\.(ownerDelivery\.put|group|transaction|durably)\(/g]);
+    for (const m of daemon.matchAll(/this\.writeRecordedEvent\(env, \{\}, witness\)/g)) sites.push(["daemon.ts", daemon, `writeRecordedEvent@${m.index}`, /this\.store\.(ownerDelivery\.put|group|transaction|durably)\(/g]);
+    // Inside writeRecordedEvent: the replacement's own append and the event's unit.
+    for (const m of daemon.matchAll(/this\.appendEvent\(file, env\)|this\.store\.group\(durable\)/g)) sites.push(["daemon.ts", daemon, `insert@${m.index}`, /this\.(appendEvent|store\.group)\(/g]);
     for (const m of store.matchAll(/this\.importPage\(/g)) sites.push(["store.ts", store, `importPage@${m.index}`, /this\.(transaction|group)\(/g]);
-    expect(sites.length).toBeGreaterThanOrEqual(3);
+    expect(sites.length).toBeGreaterThanOrEqual(4);
     for (const [file, text, site, writes] of sites) {
       const at = Number(site.split("@")[1]);
       // The method the call is in starts at the previous blank-line-separated declaration.
@@ -257,7 +259,12 @@ describe("log epochs (#319 v16 §3.1)", () => {
       const body = text.slice(start, at);
       const open = body.lastIndexOf("ensureLogOpen()");
       expect(open, `${file} ${site}: no ensureLogOpen() before the insert`).toBeGreaterThanOrEqual(0);
-      for (const w of body.matchAll(writes)) expect(w.index!, `${file} ${site}: ${w[0]} before ensureLogOpen()`).toBeGreaterThan(open);
+      // The unit's first write follows the open: every listed write of the method for an entry point
+      // whose unit spans the method, none between the open and the insert for one inside it.
+      for (const w of body.matchAll(writes)) {
+        if (site.startsWith("insert@")) expect(w.index!, `${file} ${site}: ${w[0]} between ensureLogOpen() and the insert`).toBeLessThan(open);
+        else expect(w.index!, `${file} ${site}: ${w[0]} before ensureLogOpen()`).toBeGreaterThan(open);
+      }
     }
   });
 });

@@ -22,7 +22,7 @@ import { reportPreview } from "./domain/thread-view.ts";
 import { rememberEncoding } from "./wire.ts";
 import { readJournalFile, type JournalPage } from "./journal-import.ts";
 import { JournalMirror, type MirrorRow } from "./journal-mirror.ts";
-import { InvariantError } from "./store/errors.ts";
+import { InvariantError, PendingFull, StorageConflict } from "./store/errors.ts";
 import { ThreadHosts, type RelevanceEntry } from "./store/thread-hosts.ts";
 import { SqlOrderFacts, type OrderFacts } from "./order-facts.ts";
 import { EVENT_COLUMN_NAMES, eventColumns, eventColumnValues } from "./event-columns.ts";
@@ -44,6 +44,8 @@ const EPOCH_LIMIT = 2 ** 21;
 const EPOCH_MARGIN = 2 ** 20;
 /** At start, a home this close to the last epoch number renumbers its log first (§3.1). */
 const EPOCH_START_RESERVE = 16;
+/** The partial unique index on an origin's positions (`events_thread_origin_seq`) refused a row. */
+const ORIGIN_SEQ_CONFLICT = /UNIQUE constraint failed: events\.thread_id, events\.origin_host, events\.origin_seq/;
 /** The one statement that inserts an event row (§3.1: every insert goes through `insertEventRow`). */
 const INSERT_EVENT_SQL = `INSERT INTO events(rowid, event_id, thread_id, order_id, seq, at, host, event_host_id, json, origin_host, origin_seq, ${EVENT_COLUMN_NAMES.join(", ")}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${EVENT_COLUMN_NAMES.map(() => "?").join(", ")})`;
 /** Round 93: how long new events wait before the search index catches up (one FTS transaction per burst). */
@@ -59,7 +61,7 @@ function assignmentsOf(env: ThreadEnvelope): Array<OrderAssignment | OrderAssign
 }
 
 export type { RecipientAssignmentReceipt, RecipientAssignmentRecord };
-export { InvariantError };
+export { InvariantError, PendingFull, StorageConflict };
 
 /** #319 v16 §3.2: one event row a transaction inserted (origin from the columns, not the JSON). */
 export interface JournalRow {
@@ -514,6 +516,12 @@ export class Store {
     `);
     if (this.getKv<string>("logId") === undefined) this.setKv("logId", randomBytes(16).toString("hex"));
     this.backfillThreadHosts();
+    // rev.4 I-A: staged events expire by this Host's staging time; rows already staged start now.
+    const pendingCols = new Set((this.db.prepare("PRAGMA table_info(pending_events)").all() as Array<{ name: string }>).map((c) => c.name));
+    if (!pendingCols.has("staged_at")) {
+      this.db.exec("ALTER TABLE pending_events ADD COLUMN staged_at INTEGER");
+      this.db.prepare("UPDATE pending_events SET staged_at = ?").run(Date.now());
+    }
   }
 
   /**
@@ -1677,14 +1685,14 @@ export class Store {
           .get(assignment.assignmentId) as { order_id: string; thread_id: string; body_hash: string; ambiguous: number } | undefined;
         const bodyHash = (assignment as { bodyHash?: string }).bodyHash ?? "";
         if (row && (row.ambiguous === 1 || row.order_id !== env.orderId || row.thread_id !== env.threadId || row.body_hash !== bodyHash)) {
-          throw new Error(`assignment ID conflict: ${assignment.assignmentId}`);
+          throw new StorageConflict("assignment_conflict", `assignment ID conflict: ${assignment.assignmentId}`);
         }
       }
       const prior = this.db.prepare("SELECT json FROM events WHERE event_id = ?").get(env.eventId) as { json: string } | undefined;
       if (prior) {
         // A same-id replay with the same payload is the retry path; a different payload is a conflict.
         // Encoded only here (the rare path): a new event is encoded once, after its origin stamp.
-        if (prior.json !== JSON.stringify(env)) throw new Error(`event ID conflict: ${env.eventId}`);
+        if (prior.json !== JSON.stringify(env)) throw new StorageConflict("event_conflict", `event ID conflict: ${env.eventId}`);
         duplicate = true;
       } else {
         const seq = this.lastSeq(threadId) + 1;
@@ -1692,11 +1700,26 @@ export class Store {
         // Round 86: a relayed event arrives with its pair and keeps it; one we originate gets the
         // next position under the emitting Host. Either way the envelope is stamped, so the fan-out
         // and the exported JSONL carry the position a replica will apply it at.
-        const originSeq = reuseSeq ?? this.nextOriginSeq(threadId, origin);
+        // #319 v16 §3.4 (rev.3 I4): only this Host numbers its own origin; another Host's event that
+        // came without a position keeps none (NULL), it is never given one numbered here.
+        let originSeq: number | null = reuseSeq ?? (this.numbersOrigin(origin) ? this.nextOriginSeq(threadId, origin) : null);
         env.originHost = origin;
-        env.originSeq = originSeq;
+        if (originSeq === null) delete env.originSeq;
+        else env.originSeq = originSeq;
         storedJson = JSON.stringify(env);
-        this.insertEventRow(env, threadId, seq, storedJson, origin, originSeq, assignments);
+        try {
+          this.insertEventRow(env, threadId, seq, storedJson, origin, originSeq, assignments);
+        } catch (error) {
+          if (originSeq === null || !ORIGIN_SEQ_CONFLICT.test((error as Error).message)) throw error;
+          // §3.4 (rev.2 I5, rev.3 I4, rev.4 M3): another event already holds this position — its
+          // origin reused a position after losing a WAL tail. Keep the event with no position: the
+          // column, the stored JSON, the envelope and its cached encoding all drop it together.
+          originSeq = null;
+          delete env.originSeq;
+          storedJson = JSON.stringify(env);
+          this.insertEventRow(env, threadId, seq, storedJson, origin, null, assignments);
+          this.originSeqReusedCount++;
+        }
         for (const assignment of assignments) {
           // Two lines may legitimately claim one id with different payloads; the journal has always
           // allowed it and `getOrderAssignment` is the place that calls it ambiguous. Only a claim
@@ -1718,6 +1741,20 @@ export class Store {
     if (storedJson !== undefined && !duplicate) rememberEncoding(env, storedJson);
     return appendedSeq;
   }
+
+  /**
+   * Whether this Store numbers `origin`'s events: its own Host only. A Store opened without a Host
+   * (a fixture, a script) numbers every origin, as before #319 v16.
+   */
+  private numbersOrigin(origin: string): boolean {
+    return this.selfHost === undefined || this.threadHosts.isSelf(origin);
+  }
+
+  /** #319 v16 §3.4: events stored without the position their origin reused (`replication.origin_seq_reused`). */
+  get originSeqReused(): number {
+    return this.originSeqReusedCount;
+  }
+  private originSeqReusedCount = 0;
 
   /** Once per commit: wake the mirror and the search catch-up for the rows this commit added. */
   private queueMirrorKick(): void {

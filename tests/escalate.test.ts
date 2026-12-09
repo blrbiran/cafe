@@ -463,7 +463,8 @@ describe("explicit escalation (v4-11)", () => {
     const record = origin.daemon.recordEvent.bind(origin.daemon);
     // Simulate the requester missing the publication while Root retains its real journal.
     const missed = vi.spyOn(origin.daemon, "recordEvent").mockImplementation((env, options) => {
-      if (env.threadId === parent.threadId) record(env, options);
+      if (env.threadId === parent.threadId) return record(env, options);
+      return { kind: "consumed" };
     });
     cleanup.push(() => { missed.mockRestore(); });
     const question = await worker.client.ask({ body: "old syntax too?", escalate: true, parentOrderId: parent.orderId, parentThreadId: parent.threadId });

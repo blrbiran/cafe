@@ -64,7 +64,7 @@ describe("replication paging (#319)", () => {
     const replication = new Replication({
       store: receiver,
       fetch,
-      apply: (env) => receiver.appendEvent(receiverFile, env),
+      apply: (env) => { receiver.appendEvent(receiverFile, env); return { kind: "stored" }; },
       log: (m) => logs.push(m),
     });
 

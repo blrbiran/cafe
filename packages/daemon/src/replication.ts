@@ -1,5 +1,6 @@
 import type { ThreadEnvelope } from "@cafe/protocol";
 import type { Store } from "./store.ts";
+import type { RecordOutcome } from "./record-outcome.ts";
 
 /**
  * Round 89 (#319 v6 P2.2): replication by position, replacing the time-window guess.
@@ -27,9 +28,9 @@ export interface ReplicationDeps {
   /**
    * Apply one received envelope. Idempotent on `eventId`; never renumbers the origin. Round 97 (v13
    * review #5/#8): `from` is the link the page came over, so the receiver applies the same source
-   * checks as for a pushed event.
+   * checks as for a pushed event. #319 v16 §3.4: returns the outcome; throws only a retryable failure.
    */
-  apply(env: ThreadEnvelope, from?: unknown): void;
+  apply(env: ThreadEnvelope, from?: unknown): RecordOutcome;
   log(message: string): void;
 }
 
@@ -192,10 +193,9 @@ export class Replication {
           continue;
         }
         // Round 97: a pull that fills a hole starts below rows this Host already holds. Those are
-        // positions reached, not events to apply again: the in-memory duplicate set is empty after a
-        // restart, and a held row stored in another Host's encoding would be an "event ID conflict"
-        // that aborts the whole pull (found by the multi-Host stress).
-        if (!store.replication.holds(env.eventId)) this.deps.apply(env, source.from);
+        // positions reached, not events to apply again. #319 v16 §3.4 (N22): the apply path itself
+        // consumes a held event with one key read (no write, no publication), before anything else.
+        this.deps.apply(env, source.from);
         processed++;
         if ((env.originSeq ?? 0) > 0) advanced.set(origin, Math.max(advanced.get(origin) ?? 0, env.originSeq!));
         held.set(origin, Math.max(held.get(origin) ?? 0, env.originSeq ?? 0));

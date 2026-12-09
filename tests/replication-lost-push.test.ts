@@ -137,7 +137,7 @@ describe("a pull applies only the serving Host's own origin when asked to (#319 
     const store = openStore(home);
     cleanup.push(() => store.close());
     const applied: string[] = [];
-    const replication = new Replication({ store, fetch: async () => ({ events: [], done: true }), apply: (env) => { applied.push(env.eventId); }, log: () => {} });
+    const replication = new Replication({ store, fetch: async () => ({ events: [], done: true }), apply: (env) => { applied.push(env.eventId); return { kind: "stored" }; }, log: () => {} });
     const env = (eventId: string, originHost: string, originSeq: number): ThreadEnvelope => ({
       eventId, threadId: "t", orderId: "o", host: originHost, at: originSeq, originHost, originSeq,
       event: { type: "order.replied", agentId: "w", text: eventId, final: false },
@@ -211,7 +211,13 @@ describe("a hole-filling pull skips rows already held", () => {
     } as ThreadEnvelope);
     store.appendEvent(file, ev("e1", 1, "one"));
     store.appendEvent(file, ev("e3", 3, "three, as stored here"));
-    const replication = new Replication({ store, fetch: async () => ({ events: [], done: true }), apply: (env) => { store.appendEvent(file, env); }, log: () => {} });
+    // #319 v16 §3.4 (N22): the daemon's apply consumes a held event by one key read before anything
+    // else; this harness's apply does the same.
+    const replication = new Replication({ store, fetch: async () => ({ events: [], done: true }), apply: (env) => {
+      if (store.replication.holds(env.eventId)) return { kind: "consumed" };
+      store.appendEvent(file, env);
+      return { kind: "stored" };
+    }, log: () => {} });
     const page = [ev("e2", 2, "two"), ev("e3", 3, "three, as the peer stores it"), ev("e4", 4, "four")];
     const result = await replication.pullThreads(
       [{ threadId: "t", origins: [{ originHost: "p", maxSeq: 4 }] }],

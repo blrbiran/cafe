@@ -89,7 +89,7 @@ describe("durable fan-out relevance (#319 v16 §3.3)", () => {
     r.fanOutToChildren(probe(ref.threadId, "probe-no-row"));
     expect(sent.mock.calls.filter(([, wire]) => wire.includes("probe-no-row"))).toHaveLength(1);
     // That target is assigned here and has no row: the counter that flags a gap in the rules.
-    expect(pair.root.daemon.fanoutHealth().registryAssignedNoRow).toBeGreaterThan(0);
+    expect(pair.root.daemon.replicationHealth().fanout.registryAssignedNoRow).toBeGreaterThan(0);
   }, 60_000);
 
   it("N36: a target reached through the registry alone counts as registry-only, not as a missing row, until it is assigned", async () => {
@@ -102,11 +102,11 @@ describe("durable fan-out relevance (#319 v16 §3.3)", () => {
     void worker;
     // Routed, not yet assigned: the target's Host is known only to the registry.
     r.metas.set("T-ROUTED", { targets: [agentId], from: { host: "root" } } as never);
-    const before = pair.root.daemon.fanoutHealth();
+    const before = pair.root.daemon.replicationHealth().fanout;
     const sent = vi.spyOn(r.children.get("child")!, "notifyBatched");
     r.fanOutToChildren(probe("T-ROUTED", "probe-routed"));
     expect(sent.mock.calls.filter(([, wire]) => wire.includes("probe-routed"))).toHaveLength(1);
-    const after = pair.root.daemon.fanoutHealth();
+    const after = pair.root.daemon.replicationHealth().fanout;
     expect(after.registryOnly).toBe(before.registryOnly + 1);
     expect(after.registryAssignedNoRow).toBe(before.registryAssignedNoRow);
     r.metas.delete("T-ROUTED");

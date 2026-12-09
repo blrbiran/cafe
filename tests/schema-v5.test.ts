@@ -15,7 +15,9 @@ const cleanups: Array<() => void> = [];
 afterEach(() => { while (cleanups.length) cleanups.pop()!(); });
 
 const env = (threadId: string, host: string, i: number, event: unknown, eventHostId?: string): ThreadEnvelope => ({
-  eventId: `${threadId}-${i}`, threadId, orderId: `${threadId}-o`, host, at: i, event, ...(eventHostId ? { eventHostId } : {}),
+  // Another Host's events arrive with their origin position (this Host numbers only its own).
+  eventId: `${threadId}-${i}`, threadId, orderId: `${threadId}-o`, host, at: i, event, originHost: eventHostId ?? host, originSeq: i,
+  ...(eventHostId ? { eventHostId } : {}),
 } as unknown as ThreadEnvelope);
 const creation = (threadId: string, host: string, eventHostId?: string) => env(threadId, host, 1, {
   type: "order.created", order: { orderId: `${threadId}-o`, threadId, kind: "order", from: { id: "cli:1", address: `cli@${host}`, host }, body: "q", createdAt: 1, chain: [], depth: 0, history: [], turn: 1 },
