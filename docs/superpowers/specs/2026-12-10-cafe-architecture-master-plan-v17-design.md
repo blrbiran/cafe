@@ -76,6 +76,7 @@ v16 把墓碑做成「删除位置快照 + 时间门控」，两种删除行为�
 - 删除表与三个触发器；`eventsMetrics()`/`quarantinedCount()` 改为对 `events` 的按需聚合（全表扫描，只在人工打开的 loopback 路由上）。
 - 写路径每事件少一条语句；`deleteThreads` 少一条 DELETE。
 - 退场条件：若将来有轮询者需要这两个值，加一个增量投影（每 Thread 一行、随删除维护），而不是回到每事件触发器。
+- 已知的小浪费（不改）：schema v1 仍创建 `events_totals` 与触发器，全新 Home 会在同一次打开里先建后由 v8 删除。迁移阶梯的规则是「不改旧级」，一次性的几条 DDL 不值得为它破坏这条规则。
 - 同批：`listByParticipant` 的 `IN (subquery)` 改为 `EXISTS`（10k Threads：55.9 ms → 1.8 ms，计划由排序变成 creation 索引 seek + LIMIT 停止）；`query-plans.test.ts` 新增钉住该计划的用例。
 - 验收：`event-totals`（旧 oracle 保留，改为按需聚合的对账）、`schema-v6`/`schema-ladder`/`without-rowid`/`metrics` 更新；`gate:pages` 通过（−6.04%，门槛 +1%）。
 
