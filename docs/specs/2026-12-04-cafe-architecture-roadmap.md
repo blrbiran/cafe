@@ -6,15 +6,18 @@
 
 Cafe 面向单机和小团队，应该可以长期无人值守运行。历史增长不应拖慢新单；断线、普通重启、缓存或搜索投影落后不应要求人来修；授权、交付、关闭和显示状态各有一处可信实现。维持现有 CLI/MCP/Web/Connector/Barista 的用户功能，而不是承诺旧二进制、旧存储布局或所有内部字段永远可互通。不引入多租户、跨 Host 共识、远程 SQL 集群、物理分片或全量历史内存镜像。
 
-## 当前状态（Round 97，2026-12-09；本节优先于下文的旧描述）
+## 当前状态（Round 98，2026-12-09；本节优先于下文的旧描述）
 
-下文写于 Round 77–80，那时 JSONL 仍是权威。此后的实际进展以逐轮总纲为准（v6 → v13，`docs/superpowers/specs/2026-12-0*-cafe-architecture-master-plan-v*-design.md`），要点：
+下文写于 Round 77–80，那时 JSONL 仍是权威。此后的实际进展以逐轮总纲为准（v6 → v14，`docs/superpowers/specs/2026-12-0*-cafe-architecture-master-plan-v*-design.md`），要点：
 
 - **一个权威：`cafe.db`。** Round 85 起事件以 SQLite 为权威；Round 95 起 `sessions/*.jsonl` 是单向异步镜像（运行时不读回）；Round 96 起 daemon 自有状态（Supervisor 的 specs/进程组/写权限/搬迁/team sync、team rosters、成员路径授权）也在 `cafe.db`，一种状态一张表，旧文件一次性迁移后保留为 `*.migrated`。不迁的只有配置与密钥（`config.yml`、`operator.key`、TLS）和可丢的缓存（`runtime-probes.json`）。
 - **持久等级：`synchronous=NORMAL`**，用户暂不考虑断电安全（v11 §10.4 实测 FULL −14%）。
 - **写路径**：同一回调一次 COMMIT（分组提交 + 出站闸门 + fail-stop）；跨回调分组实测更慢、不做（v11 §10.2）。写放大按逐语句计页（`perf-p99 --pages`）治理，Round 96 每单写页 −36%（v12 §10）。
-- **协议**：Round 94 断代到协议 2；Round 97 断代到协议 3（删掉协议 2+ 必然具备的功能门；Thread SSE 带 `id:` 作为续连游标）。
-- **复制（Round 97，v13 §3.1）**：`origin_seq_max.applied`（无空洞位置，触发器维护并向前追）；已追平的 Host 空闲；链路在线时丢失的推送靠每周期「触及过的 Thread」的位置比较补回；TLS 链路上 Root 的拉取按子 Host 鉴权、只要其自己的 origin。下一步是统一复制流（v13 §4 L10）。
+- **协议**：Round 94 断代到协议 2；Round 97 断代到协议 3（删掉协议 2+ 必然具备的功能门；Thread SSE 带 `id:` 作为续连游标）；Round 98 断代到协议 4（Host 之间一提交一帧 `thread/events`；初次指派随创建/路由事件）。
+- **schema 版本**：Round 98 起用 `PRAGMA user_version` 的迁移阶梯（当前 2）；新的 schema 变化加一级，不改旧级；库版本高于程序时拒绝打开。
+- **只在夹具里打开的功能已删除**（Round 98）：严格 assignment relay、roster CAS/ack。roster 发布是带确认的请求（单写者、revision 只增）。
+- **复制（Round 97，v13 §3.1）**：`origin_seq_max.applied`（无空洞位置，触发器维护并向前追）；已追平的 Host 空闲；链路在线时丢失的推送靠每周期「触及过的 Thread」的位置比较补回；TLS 链路上 Root 的拉取按子 Host 鉴权、只要其自己的 origin。Round 98：拉取游标并入 `applied`（只在前进时写）。下一步是按对端确认的日志传送（v14 §3.C″，评审已列出它必须满足的 11 条）。
+- **读不移出主线程**（v14 §10.2 实测）：读只占主线程约 2%，读延迟是排在 COMMIT 后面；下一个杠杆是 COMMIT 本身。
 
 ## 已由用户拍板的决定（2026-12-05）
 

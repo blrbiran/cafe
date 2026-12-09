@@ -263,6 +263,53 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 98 — #319 v14：删严格 relay 与 roster CAS → 迁移阶梯 → 初次指派随创建/路由事件 → 协议 4（Host 一提交一帧）→ 游标并入 applied（已合并到 main 并推送）
+
+- **状态快照（接手先核对，不要照抄 HEAD）：** 本轮以一个 merge 提交并入 main，之后只有本 handoff 的文档提交；`git rev-list --left-right --count main...origin/main` 应为 `0 0`。分支 `round-98` 保留（内容已在 main，可删）。A/B 用的基线工作树在 scratchpad，已移除；没有其它工作树。daemon 已用新代码重启：health ok、**协议 4**、`PRAGMA user_version` = 2、`replication_cursor` 已删；重启前**先停 daemon** 再把 `~/.cafe/cafe.db` 备份到 `~/.cafe/backups/round-98-stopped-<时间>/`。headless 成员 dev、mon、orch、rev 已重新注册；**TUI 会话 cafe#1、issuemd#1、orca#1 不在线：协议 4 要求每个 pi/omp/Claude Code 会话重启一次**；Web 标签页也要刷新。
+- **阅读顺序：** [v14 总纲](../superpowers/specs/2026-12-09-cafe-architecture-master-plan-v14-design.md)（§1 测绘，§9 评审处置（优先于 §3），§3.C′/§3.C″ L10 的本轮范围与下一轮设计，§10 as built 与实测）→ [Round 98 账本](../superpowers/plans/2026-12-09-round-98-execution.md)。路线总纲「当前状态」已更新到 Round 98。
+- **用户拍板（本轮）：** 严格 relay 与 roster CAS 按建议删除（把唯一有价值的保证并进默认路径）；允许协议 4 断代；spec 独立评审通过后直接实现；做完合并并推送；台账只给建议。
+- **新的不变量（改动前必读）：**
+  1. **路由与初次指派的载体**：同步可知的路由（escalation、follow-up、`to:`、广播、团队前门、`needsHuman`、澄清回答）只写一条带 `decision`/`deadlineAt`/`assignments` 的 `order.created`；要等路由器的先写 `order.created`（保留「路由中」窗口、`thread_busy`、取消），路由后写带 `assignments` 的 `order.routed`。之后的指派仍是 `order.assigned`。读者一律用 `@cafe/protocol` 的 `eventRoute(event)` / `eventAssignments(event)`，不要再各自枚举事件类型；旧日志的三条事件照常可读。
+  2. **创建顺序**：tracking 先建，再写创建事件（reducer 从事件取路由，暂存事件的重放也作用在它上面）；创建写失败要撤销 tracking、恢复内存里的 Thread、`ownerDelivery.remove` 掉为它写的私有记录（`carryRoute().discard`）。
+  3. **恢复**：`armFromState` 只对 `order.replaced` 走 `needsDispatch`；带指派的 created/routed 与旧的 created + assigned 一样走 `armAck`（不要按日志形状改恢复语义）。
+  4. **Host 推送**：`Peer.notifyBatched(Methods.threadEvents, json)`，同一事件循环轮次内的条目合成一帧 `thread/events{events}`；任何其它帧先冲掉批；出站闸门照常拦。接收方 `onHostEvents` 逐个应用，单个失败只记日志。Customer/UI/SSE 帧不变。
+  5. **复制位置**：`origin_seq_max.applied` 是唯一位置（已到达：无空洞持有，或消费后合法跳过；只有跳过的 origin 是 `max_seq = 0` 的行）。`advance` 一条语句、只在前进时写；`position()`/`reachedOf()` 读它。不要再加独立的游标表。
+  6. **schema 阶梯**：`store.ts` 的 `SCHEMA_VERSION`（当前 2）与 `schemaV1/V2`；新变化加一级函数，不改旧级；各级与版本号同一 `BEGIN IMMEDIATE`、拿锁后重读；库版本高于程序时拒绝打开。测试里模拟旧库要 `PRAGMA user_version = 0`（或对应版本）。
+  7. **roster 发布**：子 Host `request(team/upsert)`，Root 回答它持有的 revision；只有 ≥ 发出的 revision 才算已发布；Root 断开时清空确认表；`team sync`/`start`/`relocate` 的回答先有界等待在途发布。
+  8. Round 93–97 的不变量照旧。
+- **结果：**
+  - **写入**（`perf-p99 --pages`，480 单 / 3 Host，与 main 交错 2 对）：写语句 −19%，COMMIT −19%，事件行 −26%，Thread 行 UPDATE −22%，写页 −3% / −7%（剩下的页主要是每事件的索引与 Thread 行）。
+  - **吞吐/延迟**：负载约 35 的一对：吞吐 77.2 对 58.0 单/秒（+33%），往返 p50 125 对 184 ms（−32%）；负载 85–118 的一对噪声过大，不下结论。
+  - **L11 量过、不做**：读只占主线程忙碌时间约 2%；`commitGroup` 37%、SQLite `run`（以 COMMIT 为主）自身 43%。读延迟是排在 COMMIT 后面，worker 消不掉。下一个杠杆是 COMMIT 本身。
+  - **删除**：严格 relay（`assignment/preflight`、`assignment/relay`、`relayMode`、`assignmentRelayFixture`、保留功能名）、roster CAS（`RosterCas`、`team/rosterAck`、`team/rosterState`、`planRosterAck`、`rosterCursor`、`TeamRecord.roster*`、kv `teamRosterCas`/`rosterRootIds`）、`replication_cursor` 表、`rootSupports`、4 个测试文件。
+  - **代码量**（对上一轮 main）：packages +480/−821（净 −341），tests +298/−712（净 −414）。第一次两边都净减少。
+  - **门禁**：typecheck；全量 332 文件 / 约 1,965 条，每次 2–5 条随负载变化的偶发（单独重跑及与 main 同条件交错均通过）；`routing:eval` 67/67；`authority-drill` 11/11；web check + build；`test:release` 19/19。多 Host 压测在外部负载 60–100 下分支 7/12、main 6/12，失败用例和失败方式两边相同；负载 70–80 时单文件交错 5/5 对 5/5。
+  - **评审**：spec 独立评审 4 CRITICAL / 10 IMPORTANT / 4 MINOR 全采纳（L10 因此收窄为 L10-lite）；代码评审 0 CRITICAL / 0 IMPORTANT / 5 MINOR，#1–#4 已修，#5 随下一轮。
+- **等用户/下一轮：**
+  1. **重启 TUI 会话**：cafe#1、issuemd#1、orca#1（协议 4），并刷新 Web 标签页。
+  2. **L10 完整版**（v14 §3.C″）：接收方持有位置并与事件同组提交、单调日志位置（rowid 地板）、持久的 `thread_hosts` 相关性、go-back-N、永久失败越过并计数、live 事件无位置、直连 live-only、首帧带 origins 摘要、空洞跨周期才拉。**先按 §9 #1–#11、#17 写设计、派独立评审再实现**；做完才能删 dirty/askAhead/hint/位置交换，并做 L10b（`final-accepted` 只带引用）与 relay 只带引用（顺带消掉广播 relay 证明的 N² 体积）。
+  3. **COMMIT 成本**：每提交约 20 页；先用 `perf-p99 --pages-save` + `scripts/sql-pages.ts compare` 离线比较 Thread 行（`meta` 整行重写）与事件索引的方案，再考虑把写者整个移出主线程。
+  4. 一次性启动修复（`backfillFinalReport(s)` 等）：可以收进迁移阶梯的一级，按版本跑一次而不是每次启动判断 kv。
+  5. 测试整理：31 个测试文件手写信封构造器 → 一个 `tests/fixtures/envelopes.ts`；`tests/harness/pair.ts` 去留；9 个按源码正则断言的 Web 测试改渲染测试。
+  6. Identity/Teams 服务化：依赖数仍超标，未动。
+- **行为变化（需知悉）：**
+  - 协议 4：所有 Host、pi/omp/Claude Code 会话、Web 标签页要一起升级/重启；README「Upgrading to protocol 4」。
+  - 同步可知路由的 Order 不再有单独的 `order.routed`/`order.assigned`，路由信息在 `order.created` 里。`cafe tail --type order.routed` 看不到这类 Order 的路由，要看 `order.created`（帮助文字已改）。
+  - 子 Host 的 `team sync`/`team start`/`team relocate` 现在在 Root 确认后报告 published；以前在生产上总是报 publication pending。
+  - 库升到 schema 2 后，旧版本 cafe 打开它会被拒绝（「newer than this cafe」）。
+- **建议技能：** 改复制先跑 `tests/replication-lost-push.test.ts`；写入对比用 `perf-p99 --pages` 与 main 交错、全量 480 单（`--quick` 只有 60 单，页数不稳）；判断读/写热点用 `perf-p99 --profile=<file>` 后按函数名算包含时间（本轮的脚本思路见 spec §10.2）；多 Host 压测前看 `uptime`，外部负载 > 60 时结论只能是「两边同样失败」。A/B 基线工作树要自己 `npm install`。
+- **Dogfooding 台账建议（纯文本，便于转给测试者）：**
+  - 新问题（建议登记并标为已修，Round 96 修）：给两个及以上成员广播并等齐回答后，不带 `to:` 追问，本该提示选择回答者，实际只发给先回答的人（最后一个回答与关单同毫秒被漏掉）。证据：`tests/turn-responders.test.ts`；`team-sessions`「routes to: <team>」压测 2/18 失败 → 18/18。复测：广播给两个成员、两人都答完后不带 `to:` 追问，应收到 ambiguous_address 并列出两人。
+  - 新问题（建议登记并标为已修，Round 97）：Discord Connector 会把尚待 owner 接受或已被 operator 覆盖的回复发到频道，并漏掉 operator 的覆盖答复。证据：`tests/discord-connector.test.ts`「posts the accepted and overridden answers」。复测：TLS 跨 Host 提问并在 Web 上覆盖答复，Discord 只出现被接受的终答与覆盖答复。
+  - 新问题（建议登记并标为已修，Round 97）：`cafe ask` 等待期间 daemon 重启，命令以「unknown」退出 1。证据：`tests/cli-follow.test.ts`「resumes with after=」。复测：`cafe ask` 等待时 `cafe daemon restart`，命令应继续并打印最终回答。
+  - 新问题（建议登记并标为已修，Round 97）：pi/omp 会话提问后与 daemon 断线重连，普通提问（非 collect all）收不到回答，`wait:true` 一直等到超时。证据：`tests/pi-extension.test.ts`「recovers a plain ask's answer after reconnecting」。复测：提问后重启 daemon，回答应仍送达会话且只出现一次。
+  - 备注（Round 96 行为变化）：`~/.cafe` 下的 baristas/teams/team-sync 等状态文件已并入 `cafe.db`，原文件改名 `*.migrated`，手工编辑不再生效。复测：`ls ~/.cafe/*.migrated` 能看到；重启 daemon 后团队成员与 barista 列表不变。
+  - 备注（Round 96 待观察，Round 97 已修）：委派了子任务的单，前门在子任务结束的同一毫秒作答时显示「等待汇报」——已改为按事件顺序判断（`tests/task-reported-order.test.ts`）。复测：委派后前门立即作答，任务状态应为「完成」。
+  - 备注（行为变化）：协议已升到 4（Round 97 为 3）。所有 Host、pi/omp/Claude Code 会话、Web 标签页需升级/重启；旧会话会被拒绝（protocol_mismatch）。复测：未重启的旧会话连接时看到 protocol_mismatch 与升级步骤；重启后正常。
+  - 新问题（建议登记并标为已修，Round 98）：子 Host 上 `cafe team sync` / `team start` / `team relocate` 在 Root 在线时也总是报「Root publication pending」。证据：`tests/roster-publish-ack.test.ts`。复测：子 Host 连着 Root 时 `cafe team sync`，输出不再带 publication pending；断开 Root 时带，重连后 Root 的团队列表出现新成员。
+  - 备注（行为变化，Round 98）：路由在创建时就能确定的单（`to:`、追问、广播、团队前门、澄清回答）不再有单独的 routed/assigned 事件，`cafe tail --type order.routed` 看不到它们的路由，改看 `order.created`。复测：`cafe tail --type order.created` 后 `cafe ask --to <成员>`，应看到带路由说明的一行。
+  - 本轮未处理既有台账条目。
+
 ### Round 97 — #319 v13：复制空闲 + 丢推送补回 + 拉取鉴权 → 协议 3 → 心跳不写盘 → 客户端共用一个 Order 跟随器（已合并到 main 并推送）
 
 - **状态快照（接手先核对，不要照抄 HEAD）：** 本轮以一个 merge 提交并入 main，之后只有本 handoff 的文档提交；`git rev-list --left-right --count main...origin/main` 应为 `0 0`。分支 `round-97` 保留（内容已在 main，可删）。没有其它工作树（A/B 用的基线工作树在 scratchpad，已移除）。daemon 已用新代码重启：health ok、**协议 3**，迁移标记 `originAppliedBuilt`、`participantsPruned` 都已写入，`origin_seq_max` 46 行，无滞后。重启前停 daemon 后把 `~/.cafe/cafe.db*` 备份到 `~/.cafe/backups/round-97-stopped-<时间>/`。headless 成员 dev、mon、orch、rev 已重新注册；**TUI 会话 cafe#1、issuemd#1、orca#1 不在线：它们还在说协议 2，需要用户各自重启一次会话**（pi/omp/Claude Code）；Web 标签页也要刷新。
