@@ -109,6 +109,7 @@ import {
   renderTeamPlaybook,
   SUBTHREAD_REPLY_CHARS,
   canonicalJson,
+  isOpenStatus,
 } from "@cafe/protocol";
 import { closeNames, didYouMean } from "./suggest.ts";
 import { Peer, RpcError, type OutboundGate } from "@cafe/protocol/peer";
@@ -2084,7 +2085,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           total: t.members.length,
           authoritative: t.authoritative === true,
           revision: t.revision,
-          openThreads: threads.filter((m) => m.status === "routing" || m.status === "delivering" || m.status === "working").length,
+          openThreads: threads.filter((m) => isOpenStatus(m.status)).length,
           ...(outcome ? { failedThreads: outcome.failed, doneThreads: outcome.done + outcome.cancelled } : {}),
           ...(threads.length ? { lastActivityAt: threads.reduce((max, m) => Math.max(max, m.lastActivityAt ?? m.createdAt), 0) } : {}),
           // Whether this roster reaches the Root; `partial` is about Thread metrics only (v4-12 D8).
@@ -3451,7 +3452,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
             : this.ownsCancellation(open.order, ownerKey);
         if (!ownsOpen || open.order.from.host !== this.host) throw new RpcError("not_order_owner", "only the requester can replace this Order");
         replacing = open;
-      } else if ((prior.status === "routing" || prior.status === "delivering" || prior.status === "working") && !this.closingEvent(prior.threadId, prior.orderId)) {
+      } else if (isOpenStatus(prior.status) && !this.closingEvent(prior.threadId, prior.orderId)) {
         throw new RpcError("thread_busy", `the previous Order may still be open on its originating Host; verify or cancel it there before following up`);
       }
     }
@@ -4169,7 +4170,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // Not an Agent: `to: <team>` (optionally `team@host`) is the team's front door.
     const parsed = order.to ? parseAddress(this.normalizeAddress(order.to)) : undefined;
     if (parsed) {
-      const team = resolveTeamTarget(this.teamView(), parsed.name, parsed.host, order.from);
+      // #319 v17 §3.F: one roster/registry snapshot for this decision. `teamView()` clones every
+      // roster and reads the registry; this block used to rebuild it up to seven times per route.
+      const view = this.teamView();
+      const team = resolveTeamTarget(view, parsed.name, parsed.host, order.from);
       if (team.failure !== "unknown_team") return frontDoorDecision(order.to!, team);
       // #275: a person is never a duty. The asker up the parent chain is the strongest evidence and
       // wins over anything; a name that merely looks like a person (`cli`, a Customer record) is
@@ -4180,18 +4184,18 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const personFailure = (why: string): RoutingDecision => ({ targets: [], mode: "unicast", reason: `${order.to} is a person (${why}), not an Agent; a person cannot receive an Order.${backToPerson}`, router: "explicit", candidates: [], failure: "recipient_is_person" });
       if (this.parentAsker(order, parsed)) return personFailure("the asker of the parent task");
       const person = this.personRecipient(order, parsed);
-      const scope = teamScope(this.teamView(), order).team;
+      const scope = teamScope(view, order).team;
       if (scope && (!parsed.host || parsed.host === scope.host) && scope.members.some((member) => member.name === parsed.name)) {
         return { targets: [], mode: "unicast", reason: `team member ${parsed.name} is not online`, router: "explicit", candidates: [], failure: "no_online_barista" };
       }
       // #205/#192: an offline roster member is still a real member, observers included — explicit
       // addressing already reaches an online observer, so an offline one is offline, not unknown.
-      const rosterMember = this.liveRosters().find((t) =>
+      const rosterMember = view.rosters.find((t) =>
         (!parsed.host || parsed.host === t.host) && t.members.some((m) => m.name === parsed.name));
       if (rosterMember) {
         return { targets: [], mode: "unicast", reason: `team member ${parsed.name} is not online`, router: "explicit", candidates: [], failure: "no_online_barista" };
       }
-      const duty = resolveDuty(this.teamView(), order, parsed.name, parsed.host);
+      const duty = resolveDuty(view, order, parsed.name, parsed.host);
       if (duty.ids.length) {
         // #275: never deliver silently to a duty that shares a person's name.
         if (person) {
@@ -4218,7 +4222,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (duty.failure === "unknown_team") {
         const hint = askerHint();
         if (hint) return hint;
-        return { targets: [], mode: "unicast", reason: `unknown target ${order.to}${didYouMean(parsed.name, recipientNames(this.teamView(), order))}`, router: "explicit", candidates: [], failure: "unknown_team" };
+        return { targets: [], mode: "unicast", reason: `unknown target ${order.to}${didYouMean(parsed.name, recipientNames(view, order))}`, router: "explicit", candidates: [], failure: "unknown_team" };
       }
       if (duty.failure) {
         const names =
@@ -4235,13 +4239,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
               .filter((r) => r.role === "barista" && r.status !== "offline" && (r.duty ?? "").trim().toLowerCase() === parsed.name.trim().toLowerCase())
               .map((r) => r.address).join(", ")}); add it to the roster or address that Agent by name`
           // r48: a misspelled duty names the likely one ("duty revewer (did you mean reviewer?)").
-          : duty.failure === "unknown_duty" ? didYouMean(parsed.name, recipientNames(this.teamView(), order))
+          : duty.failure === "unknown_duty" ? didYouMean(parsed.name, recipientNames(view, order))
           : "";
         // r48: a name no member or duty of the team carries is not "a duty"; say where it was looked for.
         if (duty.failure === "unknown_duty") {
           const hint = askerHint();
           if (hint) return hint;
-          const scope = teamScope(this.teamView(), order).team;
+          const scope = teamScope(view, order).team;
           return { targets: [], mode: "unicast", reason: `no member or duty named ${parsed.name}${scope ? ` in team ${scope.team}` : ""}${why}`, router: "explicit", candidates: [], failure: duty.failure };
         }
         return { targets: [], mode: "unicast", reason: `duty ${parsed.name}${names}${why}`, router: "explicit", candidates: [], failure: duty.failure };
@@ -4249,7 +4253,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // Neither an agent, a team, nor a duty: keep the v4-11 diagnostic, plus a likely name (r48).
       const hint = askerHint();
       if (hint) return hint;
-      return { targets: [], mode: "unicast", reason: `unknown target ${order.to}${didYouMean(parsed.name, recipientNames(this.teamView(), order))}`, router: "explicit", candidates: [], failure: "unknown_team" };
+      return { targets: [], mode: "unicast", reason: `unknown target ${order.to}${didYouMean(parsed.name, recipientNames(view, order))}`, router: "explicit", candidates: [], failure: "unknown_team" };
     }
     return { targets: [], mode: "unicast", reason: `no online barista at ${order.to}`, router: "explicit", candidates: [], failure: "no_online_barista" };
   }
@@ -4865,7 +4869,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // close itself, so the asker is not invited to chase a result that will come as a report.
     const linkedOpen = status === "done"
       ? this.localTaskChildren(t.order.threadId, t.order.orderId, 1_000).filter((c) => !c.clarification &&
-        (c.status === "routing" || c.status === "delivering" || c.status === "working")).length
+        isOpenStatus(c.status)).length
       : 0;
     this.emitEvent(t.order, { type: "order.closed", status, ...(linkedOpen > 0 ? { linkedOpen } : {}) });
     this.noteChildClosed(t, status);
@@ -5038,7 +5042,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const current = this.metaOf(threadId);
     // #154: a mirror of an Order another Host owns is still open — say where, not "no longer open".
     const owner = current?.orderId === orderId && current.from.host !== this.host ? current.from.host : t && t.order.from.host !== this.host ? t.order.from.host : undefined;
-    if (owner && current && (current.status === "routing" || current.status === "delivering" || current.status === "working")) {
+    if (owner && current && isOpenStatus(current.status)) {
       throw new RpcError("owned_elsewhere", `that Order belongs to Host ${owner}; cancel it there (\`cafe cancel ${threadId}\` on ${owner}). If ${owner} is gone for good, this copy stays open until that Host reports back.`);
     }
     if (!t || current?.orderId !== orderId || t.state.status !== "open" || t.order.threadId !== threadId || t.order.from.host !== this.host) {
@@ -7127,7 +7131,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // v4-20: a copy a person set aside may be deleted here, on a Root or a child.
     const setAside = this.mirrors.mirrorOf(meta)?.state === "set_aside";
     // A set-aside copy skips only the status check; an Order this Host still tracks is never deleted.
-    if (this.tracking.get(meta.orderId)?.state.status === "open" || (!setAside && (meta.status === "routing" || meta.status === "delivering" || meta.status === "working"))) {
+    if (this.tracking.get(meta.orderId)?.state.status === "open" || (!setAside && isOpenStatus(meta.status))) {
       throw new RpcError("order_open", "cancel the open Order before deleting the Thread");
     }
     if (!setAside && meta.from.host !== this.host && !this.isRoot) throw new RpcError("not_owner", "delete the Thread on the Host that created it");
@@ -7525,7 +7529,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** Linked children still in an open state (routing/delivering/working), excluding unanswered clarifications. */
   private pendingChildCount(children: ThreadMeta[]): number {
     return children.filter((child) => (!child.clarification || child.turns > 1) &&
-      (child.status === "routing" || child.status === "delivering" || child.status === "working")).length;
+      isOpenStatus(child.status)).length;
   }
 
   /**

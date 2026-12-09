@@ -836,6 +836,16 @@ export type RoutingHint = z.infer<typeof RoutingHint>;
 export const ThreadStatus = z.enum(["routing", "delivering", "working", "done", "failed", "cancelled"]);
 export type ThreadStatus = z.infer<typeof ThreadStatus>;
 
+/**
+ * #319 v17 §3.F: the one predicate for "this Thread's turn is still in flight". It was written out
+ * as `status === "routing" || status === "delivering" || status === "working"` at nine call sites
+ * (daemon views, cancel/delete guards, mirrors, the child-open counts); one spelling now, so a new
+ * status cannot drift between them.
+ */
+export function isOpenStatus(status: ThreadStatus): boolean {
+  return status === "routing" || status === "delivering" || status === "working";
+}
+
 /** Everything that happens to a Thread is a ThreadEvent; Threads are append-only logs of these. */
 export const OrderAssignment = z.object({
   assignmentId: z.string().min(1),
@@ -1383,7 +1393,7 @@ export function projectTaskStatus(parent: ThreadMeta, children: ThreadMeta[], pa
   const linked = children.filter((child) => child.parentThreadId === parent.threadId && child.parentOrderId === parent.orderId && (!child.clarification || child.turns > 1));
   if (!linked.length) return undefined;
   const terminal = parent.status === "failed" || parent.status === "cancelled";
-  const openChild = linked.some((child) => (!terminal || !child.clarification) && (child.status === "routing" || child.status === "delivering" || child.status === "working"));
+  const openChild = linked.some((child) => (!terminal || !child.clarification) && isOpenStatus(child.status));
   if (openChild) return "working";
   if (terminal && linked.some((child) => child.clarification)) return parent.status === "failed" ? "failed" : "cancelled";
   if (partial) return "unknown";
@@ -1403,7 +1413,7 @@ export function projectTaskStatus(parent: ThreadMeta, children: ThreadMeta[], pa
  */
 export function projectThreadTaskStatus(parent: ThreadMeta, children: ThreadMeta[], partial = false): TaskStatus | undefined {
   const linked = children.filter((child) => child.parentThreadId === parent.threadId && (!child.clarification || child.turns > 1));
-  const open = linked.some((child) => child.status === "routing" || child.status === "delivering" || child.status === "working");
+  const open = linked.some((child) => isOpenStatus(child.status));
   if (open) return "working";
   if (parent.status === "failed" || parent.status === "cancelled") return parent.status;
   if (partial) return "unknown";

@@ -1,4 +1,4 @@
-import type { ThreadMeta } from "@cafe/protocol";
+import { isOpenStatus, type ThreadMeta } from "@cafe/protocol";
 import type { Store } from "./store.ts";
 
 /**
@@ -131,7 +131,7 @@ export class Mirrors {
     const owner = this.ownerOf(meta);
     if (!owner || owner === this.deps.host) return undefined;
     const mark = this.marks()[meta.threadId];
-    const open = meta.status === "routing" || meta.status === "delivering" || meta.status === "working";
+    const open = isOpenStatus(meta.status);
     if (!open) {
       // Lazy cleanup: a mark outlives nothing once its copy closed.
       if (mark) this.dropMarks([meta.threadId]);
@@ -180,7 +180,7 @@ export class Mirrors {
     if (!owner || owner === this.deps.host) throw error("owned_here", "this Host owns that Order; cancel it instead (cafe cancel)");
     const mirror = this.mirrorOf(meta);
     if (mirror?.state === "set_aside") return { threadId, owner, at: mirror.setAsideAt! };
-    if (!(meta.status === "routing" || meta.status === "delivering" || meta.status === "working")) throw error("not_open", "that copy is not open");
+    if (!isOpenStatus(meta.status)) throw error("not_open", "that copy is not open");
     const state = this.deps.ownerState(owner);
     if (state === "online") throw error("host_online", `${owner} is online; cancel it there (\`cafe cancel ${threadId}\` on ${owner})`);
     if (state === "unknown") throw error("owner_unknown", `this Host cannot tell whether ${owner} is online while its Root is offline; try again once the Root is back`);
