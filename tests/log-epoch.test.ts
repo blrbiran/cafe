@@ -204,6 +204,7 @@ describe("log epochs (#319 v16 §3.1)", () => {
     first.close();
     const db = new DatabaseSync(join(home, "cafe.db"));
     db.prepare("INSERT INTO log_epochs(n, run) VALUES (19, 'r')").run();
+    db.prepare("INSERT INTO thread_hosts(thread_id, host, since) VALUES ('t', 'c', 1001)").run();
     db.close();
     const store = new Store(home, { migrate: true, ...opts });
     cleanups.push(() => store.close());
@@ -214,6 +215,10 @@ describe("log epochs (#319 v16 §3.1)", () => {
     expect(store.getKv<string>("logId")).not.toBe(logId);
     expect(store.getKv<number>("journalMirrorRowid")).toBe(2);
     expect(store.getKv<number>("searchRowid")).toBe(1);
+    // rev.5 M-1: `since` is a rowid too; every receiver starts the new log id from 0.
+    const check = new DatabaseSync(join(home, "cafe.db"));
+    expect(check.prepare("SELECT since FROM thread_hosts").all()).toEqual([{ since: 0 }]);
+    check.close();
     // The first epoch after the rebuild opens (n = n₀ + 1) and does not collide with the renumbered rows.
     store.ensureLogOpen();
     expect(epochs(home).map((e) => e.n)).toEqual([0, 1]);

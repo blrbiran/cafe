@@ -110,4 +110,43 @@ describe("commit journal (#319 v16 §3.2)", () => {
     store.appendEvent(store.threadFile("b", 1), created("b"));
     expect(seen).toEqual([["b"]]);
   });
+
+  it("N25: a relevance read inside a transaction caches nothing a rollback takes back; a group sees its own rows before COMMIT", async () => {
+    const { store } = hooked();
+    store.threadHosts.enabled = true;
+    store.threadHosts.setSelf("h-self");
+    const at = (host: string, threadId: string, i = 0): ThreadEnvelope => ({ ...created(threadId), eventId: `${threadId}-${host}-${i}`, host, eventHostId: host } as ThreadEnvelope);
+    store.appendEvent(store.threadFile("A", 1), at("c1", "A"));
+    expect([...store.threadHosts.cached("A") ?? []]).toEqual(["c1"]);
+    // Read inside the transaction (a miss sees the uncommitted row), then the whole unit rolls back.
+    expect(() => store.transaction(() => {
+      store.appendEvent(store.threadFile("B", 1), at("c2", "B"));
+      expect([...store.threadHosts.hostsOf("B")]).toEqual(["c2"]);
+      throw new Error("rolled back");
+    })).toThrow("rolled back");
+    expect(store.threadHosts.cached("B")).toBeUndefined();
+    expect([...store.threadHosts.hostsOf("B")]).toEqual([]);
+    // In one group: the fan-out runs after the unit, before the COMMIT, and sees the new row.
+    store.group(() => store.appendEvent(store.threadFile("C", 1), at("c3", "C")));
+    expect(store.inGroup).toBe(true);
+    expect([...store.threadHosts.hostsOf("C")]).toEqual(["c3"]);
+    await Promise.resolve();
+    expect([...store.threadHosts.cached("C") ?? []]).toEqual(["c3"]);
+    // This Host is never a row.
+    store.appendEvent(store.threadFile("D", 1), at("h-self", "D"));
+    expect([...store.threadHosts.hostsOf("D")]).toEqual([]);
+  });
+
+  it("N28: a hook that throws empties the relevance cache; the next read goes to the table", () => {
+    const { store } = hooked();
+    store.threadHosts.enabled = true;
+    store.appendEvent(store.threadFile("A", 1), { ...created("A"), host: "c1" } as ThreadEnvelope);
+    expect(store.threadHosts.cached("A")).toBeDefined();
+    store.onCommitted = () => { throw new Error("hook bug"); };
+    store.appendEvent(store.threadFile("B", 1), { ...created("B"), host: "c2" } as ThreadEnvelope);
+    expect(store.threadHosts.cached("A")).toBeUndefined();
+    expect(store.threadHosts.cached("B")).toBeUndefined();
+    expect([...store.threadHosts.hostsOf("B")]).toEqual(["c2"]);
+  });
 });
+

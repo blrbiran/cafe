@@ -531,6 +531,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Root side: connected child Daemons by host. */
   private children = new Map<string, Peer>();
+  /**
+   * #319 v16 §3.3 (rev.4 M5): the same child links keyed by hostId (TLS children only), so a
+   * `thread_hosts` key that is a hostId resolves to the link `children` holds under the name.
+   */
+  private childByHostId = new Map<string, Peer>();
+  /** #319 v16 §3.3 (rev.5 B, rev.6 M-a): fan-out reaching a child only through the registry (health). */
+  private readonly fanoutStats = { registryOnly: 0, registryAssignedNoRow: 0 };
+  /** The parent Order's Host of each child Thread recorded here (§3.3 I6); bounded. */
+  private parentHosts = new Map<string, string>();
   private daemonRecords = new Map<string, DaemonRecord>();
   /** Child side: uplink to the Root. */
   private uplink?: Peer;
@@ -596,6 +605,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     try {
       this.operatorKeyDigest = loadOperatorDigest(opts.home, this.store, opts.log ?? ((m) => console.error(`[cafe] ${m}`)));
       this.hostId = this.store.hosts.getHostIdentityByHost(this.host)?.hostId ?? this.host;
+      // #319 v16 §3.3 (rev.4 I-B): a Root's `thread_hosts` must cover every Thread before its first
+      // write (a backfill again if the home ran as a child since); a child stops claiming that.
+      this.store.threadHosts.setSelf(this.host, this.hostId);
+      this.store.threadHosts.parentHostOf = (threadId) => this.parentOrderHost(threadId);
+      this.store.prepareThreadHosts(this.isRoot);
       // #319 v16 §3.1: this Store may now open the event log; the epoch opens with the run's first event.
       this.store.armLog();
       this.rootHostId = this.isRoot ? this.hostId : this.store.getKv<string>("rootHostId");
@@ -801,6 +815,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (identity.host !== this.host) throw new Error(`Host identity slug ${identity.host} does not match this Daemon (${this.host})`);
     this.store.hosts.putHostIdentity(identity);
     this.hostId = identity.hostId;
+    this.store.threadHosts.setSelf(identity.hostId);
     if (this.isRoot) {
       this.rootHostId = identity.hostId;
       this.store.setKv("rootHostId", identity.hostId);
@@ -1431,6 +1446,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // A Root shutting down does not mark its children's Agents offline: they may keep working over direct links.
     if (peer.meta.kind === "daemon" && peer.meta.host && !this.stopped) {
       const host = peer.meta.host as string;
+      // rev.5 M-2: a reconnect registers the new link before the old one closes; only the link's own
+      // entries go.
+      const hostId = peer.hostIdentity?.hostId;
+      if (hostId && this.childByHostId.get(hostId) === peer) this.childByHostId.delete(hostId);
       if (this.children.get(host) === peer) {
         this.children.delete(host);
         const rec = this.daemonRecords.get(host);
@@ -3002,6 +3021,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (pinged) {
       // A connection that no longer answers: close it, so a machine that is in fact alive reconnects.
       this.children.delete(host);
+      const hostId = pinged.hostIdentity?.hostId;
+      if (hostId && this.childByHostId.get(hostId) === pinged) this.childByHostId.delete(hostId);
       pinged.close();
     }
     this.forgotten.set(host, Date.now());
@@ -6080,28 +6101,73 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return parent;
   }
 
-  /** Root: forward an event to every Host taking part in the Thread, except where it came from. */
+  /**
+   * Root: forward an event to every Host taking part in the Thread, except where it came from.
+   *
+   * #319 v16 §3.3 (rev.3 M9, rev.4 I-B/M5, rev.5 B): the Hosts are the durable `thread_hosts` (cache
+   * and this transaction's journal; the fan-out runs before the group's COMMIT) united with today's
+   * in-memory sources — the targets' current Hosts in the registry, the Thread's creator Host and
+   * the parent Order's Host — so it never sends less than before, and a Root that restarted sends
+   * before any Agent registers. Keys resolve to child links and the links are de-duplicated, so a
+   * child named by its hostId and by its name gets one frame.
+   */
   private fanOutToChildren(env: ThreadEnvelope, from?: Peer, parentHost?: string): void {
     const meta = this.metas.get(env.threadId);
-    const hosts = new Set<string>();
-    if (parentHost) hosts.add(parentHost);
+    const peers = new Set<Peer>();
+    const add = (key: string | undefined): Peer | undefined => {
+      if (!key || key === this.host || key === this.hostId) return undefined;
+      const child = this.children.get(key) ?? this.childByHostId.get(key);
+      if (!child || child === from || child.isClosed) return undefined;
+      peers.add(child);
+      return child;
+    };
+    for (const key of this.store.threadHosts.hostsOf(env.threadId)) add(key);
+    const durable = new Set(peers);
+    add(parentHost);
     if (meta) {
-      hosts.add(meta.from.host);
+      add(meta.from.host);
       for (const id of meta.targets) {
-        const r = this.registry.get(id);
-        if (r) hosts.add(r.host);
+        const child = add(this.registry.get(id)?.host);
+        if (!child || durable.has(child)) continue;
+        // Reached through the registry alone: expected between routing and assignment; a target
+        // already assigned here without a row means a gap in the backfill or the write rules.
+        this.fanoutStats.registryOnly++;
+        if (this.store.hasAssignmentTo(env.threadId, id)) this.fanoutStats.registryAssignedNoRow++;
       }
     }
-    hosts.delete(this.host);
-    for (const h of hosts) {
-      const child = this.children.get(h);
-      if (child && child !== from) {
-        child.notifyBatched(Methods.threadEvents, publishedJson(env));
-        let hinted = this.replicationHints.get(h);
-        if (!hinted) this.replicationHints.set(h, (hinted = new Set()));
-        hinted.add(env.threadId);
-      }
+    if (!peers.size) return;
+    const wire = publishedJson(env);
+    for (const child of peers) {
+      child.notifyBatched(Methods.threadEvents, wire);
+      // rev.5 M-3: hints are keyed by the link's name, the key `sendReplicationHints` looks up.
+      const name = child.meta.host as string;
+      let hinted = this.replicationHints.get(name);
+      if (!hinted) this.replicationHints.set(name, (hinted = new Set()));
+      hinted.add(env.threadId);
     }
+  }
+
+  /**
+   * #319 v16 §3.3 (I6): the Host of a Thread's parent Order (its creation's `eventHostId ?? host`), or
+   * undefined for a top-level Thread. Remembered once found; a parent not held yet is asked again.
+   */
+  private parentOrderHost(threadId: string): string | undefined {
+    const known = this.parentHosts.get(threadId);
+    if (known) return known;
+    const meta = this.metaOf(threadId);
+    if (!meta?.parentThreadId || !meta.parentOrderId) return undefined;
+    const parentMeta = this.metaOf(meta.parentThreadId);
+    const creation = parentMeta && this.facts.creation(parentMeta.file, meta.parentOrderId);
+    const host = creation ? creation.eventHostId ?? creation.host : undefined;
+    if (!host) return undefined;
+    if (this.parentHosts.size >= 4096) this.parentHosts.delete(this.parentHosts.keys().next().value!);
+    this.parentHosts.set(threadId, host);
+    return host;
+  }
+
+  /** #319 v16 §3.3: the fan-out counters for `/api/health`. */
+  fanoutHealth(): { registryOnly: number; registryAssignedNoRow: number } {
+    return { ...this.fanoutStats };
   }
 
   /** Round 97 (v13 D1): Root, once per retry tick — tell each child which Threads it was pushed. */
@@ -6374,6 +6440,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const prev = this.children.get(host);
     if (prev && prev !== peer) prev.close();
     this.children.set(host, peer);
+    if (peer.hostIdentity) this.childByHostId.set(peer.hostIdentity.hostId, peer);
     this.forgotten.delete(host);
     peer.meta.host = host;
     const now = Date.now();

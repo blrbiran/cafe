@@ -231,6 +231,8 @@ export class Store {
 
   /** Whether this Store runs the leased schema steps (and may arm the log). */
   private readonly migrate: boolean;
+  /** This Host's name, from the daemon: `thread_hosts` never names it (§3.3). */
+  private readonly selfHost: string | undefined;
   private readonly epochSize: number;
   private readonly epochLimit: number;
   private readonly epochMargin: number;
@@ -261,6 +263,8 @@ export class Store {
       push: (entry) => { this.relevance.push(entry); },
       entries: () => this.relevance,
     });
+    this.selfHost = opts.host;
+    this.threadHosts.setSelf(opts.host);
     this.principals = new CallerPrincipals(this.db);
     this.ownerDelivery = new OwnerDeliveryData(this.db);
     this.pending = new PendingEvents(this.db);
@@ -502,8 +506,67 @@ export class Store {
    * The kv keys `replicationDirty`/`backfill` stay: protocol 4 still reads and writes them.
    */
   private schemaV5(): void {
-    this.db.exec("CREATE TABLE IF NOT EXISTS log_epochs (n INTEGER PRIMARY KEY, run TEXT NOT NULL) WITHOUT ROWID");
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS log_epochs (n INTEGER PRIMARY KEY, run TEXT NOT NULL) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS thread_hosts (thread_id TEXT NOT NULL, host TEXT NOT NULL, since INTEGER NOT NULL,
+        PRIMARY KEY (thread_id, host)) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS thread_hosts_host_since ON thread_hosts(host, since);
+    `);
     if (this.getKv<string>("logId") === undefined) this.setKv("logId", randomBytes(16).toString("hex"));
+    this.backfillThreadHosts();
+  }
+
+  /**
+   * #319 v16 §3.3 (rev.2 M6, rev.4 I-B/M4): every Host already relevant to a Thread, from three
+   * sources — the origins it holds, its assignments' target Hosts, and the Host of its parent Order —
+   * keyed by hostId where a binding exists, never this Host, `since = 0`. Idempotent (`INSERT OR
+   * IGNORE`). Run by schema v5 and again by a Root whose home ran as a child since; sets
+   * `threadHostsComplete` in the same transaction.
+   */
+  private backfillThreadHosts(): void {
+    const started = Date.now();
+    const identities = this.db.prepare("SELECT host_id AS hostId, host FROM host_identities").all() as Array<{ hostId: string; host: string }>;
+    const byName = new Map(identities.map((i) => [i.host, i.hostId]));
+    const self = new Set<string>();
+    if (this.selfHost) {
+      self.add(this.selfHost);
+      const own = byName.get(this.selfHost);
+      if (own) self.add(own);
+    }
+    const insert = this.db.prepare("INSERT OR IGNORE INTO thread_hosts(thread_id, host, since) VALUES (?, ?, 0)");
+    let rows = 0;
+    const add = (threadId: string, key: string | null | undefined) => {
+      if (!key) return;
+      const canonical = byName.get(key) ?? key;
+      if (self.has(key) || self.has(canonical)) return;
+      rows += Number(insert.run(threadId, canonical).changes);
+    };
+    for (const r of this.db.prepare("SELECT thread_id AS threadId, origin_host AS host FROM origin_seq_max").all() as Array<{ threadId: string; host: string }>) add(r.threadId, r.host);
+    for (const r of this.db.prepare("SELECT e.thread_id AS threadId, e.json FROM events e WHERE e.event_id IN (SELECT event_id FROM event_assignments)").all() as Array<{ threadId: string; json: string }>) {
+      const env = parseEnvelope(r.json);
+      if (env) for (const a of this.assignmentsIn(env)) add(r.threadId, a.targetHostId);
+    }
+    const parents = this.db.prepare(`SELECT t.thread_id AS threadId, e.json FROM threads t
+      JOIN events e ON e.thread_id = t.parent_thread_id AND e.order_id = t.parent_order_id AND e.type IN ('order.created', 'order.replaced')
+      WHERE t.parent_thread_id IS NOT NULL AND t.parent_order_id IS NOT NULL`).all() as Array<{ threadId: string; json: string }>;
+    for (const r of parents) {
+      const env = parseEnvelope(r.json);
+      if (env) add(r.threadId, env.eventHostId ?? env.host);
+    }
+    this.setKv("threadHostsComplete", true);
+    if (rows) this.logMessage?.(`thread_hosts: backfilled ${rows} row(s) (${Date.now() - started} ms)`);
+  }
+
+  /**
+   * #319 v16 §3.3 (rev.4 I-B): the daemon's start, before `armLog`. A child's events write no
+   * `thread_hosts`, so a child drops `threadHostsComplete` (once); a Root that finds it missing (its
+   * home ran as a child since the last backfill) backfills again before its first write.
+   */
+  prepareThreadHosts(root: boolean): void {
+    const complete = this.getKv<boolean>("threadHostsComplete") === true;
+    if (root && !complete) this.transaction(() => this.backfillThreadHosts());
+    else if (!root && complete) this.transaction(() => this.deleteKv("threadHostsComplete"));
+    this.threadHosts.enabled = root;
   }
 
   /**
@@ -1237,6 +1300,9 @@ export class Store {
         this.db.exec("ALTER TABLE events__renumber RENAME TO events");
         for (const sql of dependents) this.db.exec(sql);
         this.db.exec("DELETE FROM log_epochs");
+        // rev.5 M-1: `since` is a rowid too. Every receiver starts the new log id from 0, where a
+        // row with `since = 0` is relevant from the start, like a backfilled one.
+        this.db.exec("UPDATE thread_hosts SET since = 0");
         this.db.prepare("INSERT INTO log_epochs(n, run) VALUES (?, ?)").run(Math.floor(rows / this.epochSize), randomBytes(8).toString("hex"));
         this.setKv("logId", randomBytes(16).toString("hex"));
         this.logMessage?.(`store: log epochs nearly used up; renumbered ${rows} event(s) under a new log id (${Date.now() - started} ms)`);
@@ -1251,7 +1317,7 @@ export class Store {
    * #319 v16 §3.1: the one place an event row is inserted, at an explicit rowid of the open epoch.
    * Rowids never go back (a rolled-back insert leaves a harmless hole) and never repeat across runs.
    */
-  private insertEventRow(env: ThreadEnvelope, threadId: string, seq: number, json: string, originHost: string, originSeq: number | null): number {
+  private insertEventRow(env: ThreadEnvelope, threadId: string, seq: number, json: string, originHost: string, originSeq: number | null, assignments: ReadonlyArray<OrderAssignment | OrderAssignmentReference>): number {
     if (!this.logOpen) throw new InvariantError("log_not_open", "an event was inserted with no log epoch open (call ensureLogOpen before the unit)");
     const rowid = this.nextRowid;
     if (rowid >= this.epochBase + this.epochSize) throw new InvariantError("epoch_full", `rowid ${rowid} is past the open epoch`);
@@ -1268,6 +1334,14 @@ export class Store {
       throw error;
     }
     this.journal.push({ rowid, threadId, originHost, originSeq, json });
+    // #319 v16 §3.3: on a Root, the Hosts this event makes relevant, in its own transaction: its
+    // origin (a creation's is the creator), its assignments' targets and the parent Order's Host.
+    if (this.threadHosts.enabled) {
+      const hosts: Array<string | undefined> = [originHost];
+      for (const a of assignments) hosts.push(a.targetHostId);
+      hosts.push(this.threadHosts.parentHostOf?.(threadId));
+      this.threadHosts.note(threadId, hosts, rowid);
+    }
     return rowid;
   }
 
@@ -1622,7 +1696,7 @@ export class Store {
         env.originHost = origin;
         env.originSeq = originSeq;
         storedJson = JSON.stringify(env);
-        this.insertEventRow(env, threadId, seq, storedJson, origin, originSeq);
+        this.insertEventRow(env, threadId, seq, storedJson, origin, originSeq, assignments);
         for (const assignment of assignments) {
           // Two lines may legitimately claim one id with different payloads; the journal has always
           // allowed it and `getOrderAssignment` is the place that calls it ambiguous. Only a claim
@@ -1769,7 +1843,7 @@ export class Store {
         // Host's next one, so history imported here stays one origin's stream.
         const originHost = env.originHost ?? env.eventHostId ?? env.host;
         const originSeq = env.originSeq ?? nextOriginSeq(originHost);
-        this.insertEventRow(env, threadId, seq, JSON.stringify(env), originHost, originSeq);
+        this.insertEventRow(env, threadId, seq, JSON.stringify(env), originHost, originSeq, assignmentsOf(env));
         for (const assignment of assignmentsOf(env)) {
           const bodyHash = (assignment as { bodyHash?: string }).bodyHash ?? "";
           addAssignment.run(env.eventId, threadId, assignment.assignmentId, env.orderId, bodyHash);
@@ -1807,6 +1881,15 @@ export class Store {
   /** Test surface: one row's extracted columns, to assert the json and the columns agree. */
   debugEventsColumns(eventId: string): Record<string, unknown> | undefined {
     return this.db.prepare("SELECT type, agent_id, assignment_id, previous_order_id, target_agent_id, child_thread_id, from_host, clarification_recipient, source, text_hash, needs_human, final, final_answer, audit_only, awaiting_owner, protected, status FROM events WHERE event_id = ?").get(eventId) as Record<string, unknown> | undefined;
+  }
+
+  /**
+   * #319 v16 §3.3 (rev.6 M-a): whether a Thread already holds an assignment to this Agent. Asked only
+   * when the fan-out reached a Host through the registry alone (a rare path), never per event.
+   */
+  hasAssignmentTo(threadId: string, agentId: string): boolean {
+    const rows = this.db.prepare("SELECT e.json FROM event_assignments a JOIN events e ON e.event_id = a.event_id WHERE a.thread_id = ?").all(threadId) as Array<{ json: string }>;
+    return envelopesOf(rows).some((env) => this.assignmentsIn(env).some((a) => a.targetAgentId === agentId));
   }
 
   /** Test surface: one PRAGMA's value on this Store's own connection (e.g. `synchronous`). */
@@ -2269,6 +2352,8 @@ export class Store {
     // Round 97 (#319 v13 review #16): participants were never deleted, so a pruned Thread kept its
     // agent rows (and the agent index) forever.
     const delParticipants = this.db.prepare("DELETE FROM thread_participants WHERE thread_id = ?");
+    // #319 v16 §3.3: the Thread's relevance rows go with it; the cache forgets it at COMMIT.
+    const delThreadHosts = this.db.prepare("DELETE FROM thread_hosts WHERE thread_id = ?");
     // One transaction for the row deletes (#34). Round 90 (#319 v7 B4): the files are removed only
     // AFTER the COMMIT. Deleting them inside the transaction meant a failed COMMIT (a constraint or
     // a crash) left rows pointing at a file that was already gone; a retried Thread then looked
@@ -2285,6 +2370,8 @@ export class Store {
         this.threads.bumpChannelStats(m, { channel, status: m.status }, -1, true);
         del.run(m.threadId);
         delParticipants.run(m.threadId);
+        delThreadHosts.run(m.threadId);
+        this.threadHosts.drop(m.threadId);
         delOwnerDeliveryData.run(m.threadId);
         delIndex.run(m.threadId);
         delIndexed.run(m.threadId);
