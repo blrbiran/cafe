@@ -455,6 +455,17 @@ cafe doctor
 
 Changing the Node version (or moving the repo) invalidates the absolute paths recorded by `cafe daemon install`, `cafe mcp install` and `cafe claude install`; run them again. In a container or behind NAT, set `advertise` to an address the Root can reach. Running pi / omp sessions keep their old extension until the host restarts.
 
+### Upgrading to protocol 6
+
+This release raises the wire protocol from 5 to 6 and moves `cafe.db` to schema 7: an accepted final answer (`order.final-accepted`) is recorded and shipped as a reference to the reply it accepts (`replyEventId`) instead of a second copy of its text, and a deleted Thread's tombstone records why it was deleted. A person's delete (Web/CLI `cafe thread <id> --rm`) now refuses late rows of the Orders that existed then, instead of repairing the conversation back; a retention prune still repairs back. A Host on protocol 6 refuses a peer on any other protocol with `protocol_mismatch`, and `cafe update apply` will not install a release on a different protocol, so everything upgrades together, by hand:
+
+1. Install the new release on every Host — the Root and every child — and on every machine that runs the CLI or a Connector: `npm i -g @blrbiran/cafe@<version>` (a source install: the steps above). The CLI and Connectors open `cafe.db` too, and an older cafe refuses a schema-7 database.
+2. Restart the daemon on each Host with `cafe daemon restart`, the Root first. Its first start migrates `cafe.db` to schema 7 (only the daemon migrates), and a Thread deleted before the release is treated as retention-pruned.
+3. Restart every pi / omp (TUI) session and reload every Web tab: their cafe client checks the protocol too.
+4. Check with `cafe daemon status` on the Root that every Host is online on the same version.
+
+An `order.final-accepted` row written before this release keeps its text and reads as it always did; new rows name the reply by id and every reader fills the text in from the reply row (the ordered log guarantees the reply arrived first). Search still indexes the reply itself, not the reference.
+
 ### Upgrading to protocol 5
 
 This release raises the wire protocol from 4 to 5 and moves `cafe.db` to schema 6: Hosts ship their event logs to each other (log shipping). The receiving Host keeps the position it has read up to in each peer's log, pages from it after a disconnect, and then follows each commit as it happens; the protocol-4 push and position pull are gone, and so are their methods and the `ordered-replication-v1` feature flag. A Host on protocol 5 refuses a peer on any other protocol with `protocol_mismatch`, and `cafe update apply` will not install a release on a different protocol, so everything upgrades together, by hand:

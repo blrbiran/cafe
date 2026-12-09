@@ -876,7 +876,9 @@ export const ThreadEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("order.acked"), agentId: z.string(), assignmentId: z.string().optional() }),
   z.object({ type: z.literal("order.heartbeat"), agentId: z.string(), assignmentId: z.string().optional(), note: z.string().optional() }),
   z.object({ type: z.literal("order.replied"), agentId: z.string(), assignmentId: z.string().optional(), text: z.string(), final: z.boolean(), source: z.enum(["agent", "operator"]).optional(), auditOnly: z.literal(true).optional(), awaitingOwner: z.literal(true).optional(), attachments: z.array(Attachment).optional() }),
-  z.object({ type: z.literal("order.final-accepted"), agentId: z.string(), assignmentId: z.string(), replyEventId: z.string(), text: z.string(), attachments: z.array(Attachment).optional() }),
+  /** #319 v17 §3.B (protocol 6): the answer is the reply the id names; `text`/`attachments` are present
+   * only on rows written before the change and on the hydrated views readers receive. */
+  z.object({ type: z.literal("order.final-accepted"), agentId: z.string(), assignmentId: z.string(), replyEventId: z.string(), text: z.string().optional(), attachments: z.array(Attachment).optional() }),
   /** A result added by an original recipient after the human Order closed. */
   z.object({ type: z.literal("order.reported"), agentId: z.string(), assignmentId: z.string().optional(), text: z.string(), source: z.enum(["agent", "operator"]).optional() }),
   /** `unavailable`: an operational decline (timeout, shutdown), not "this topic is not mine". */
@@ -955,7 +957,9 @@ export function afterCancelEventIds(
 
 export function orderReplyView(event: ThreadEventBody): Extract<ThreadEventBody, { type: "order.replied" }> | undefined {
   if (event.type === "order.replied") return event.auditOnly || event.awaitingOwner ? undefined : event;
-  if (event.type === "order.final-accepted") return { type: "order.replied", agentId: event.agentId, assignmentId: event.assignmentId, final: true, text: event.text, attachments: event.attachments };
+  // #319 v17 §3.B: a stored `order.final-accepted` may name its answer instead of copying it; readers
+  // are handed the hydrated event (`Store.hydrate`), so `text` is present wherever this view is kept.
+  if (event.type === "order.final-accepted") return { type: "order.replied", agentId: event.agentId, assignmentId: event.assignmentId, final: true, text: event.text ?? "", attachments: event.attachments };
   if (event.type !== "order.overridden") return undefined;
   return { type: "order.replied", agentId: event.targetAgentId, text: event.text, final: event.final, source: "operator", attachments: event.attachments };
 }

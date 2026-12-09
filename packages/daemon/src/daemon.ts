@@ -5926,6 +5926,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const creating = event.type === "order.created" || event.type === "order.replaced";
     const cachedBefore = creating ? this.metas.get(env.threadId) : undefined;
     const restoreMeta = creating ? (cachedBefore ? structuredClone(cachedBefore) : null) : undefined;
+    // #319 v17 §3.B: the row stores a reference to its answer; every view, the Thread metadata and the
+    // live push read the hydrated event. `raw` is what the log keeps.
+    const raw = env;
+    env = this.store.hydrate(env);
     let meta = this.updateMeta(env);
     if (!meta && disposition !== "live-only") {
       // #319 v16 §3.4 (rev.2 M9): no Thread for it here yet, so nothing can write it — an orphan
@@ -5969,7 +5973,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (!meta) return;
       // Heartbeats renew leases and remain visible live. Recovery only needs durable acks.
       if (disposition === "persist") {
-        if (!replacementAppended) this.appendEvent(meta.file, env);
+        if (!replacementAppended) this.appendEvent(meta.file, raw);
         // Round 96 (#319 v12 A1): decided on a failed close from `events`, cleared when the row
         // leaves that failed Order; any other event costs nothing here.
         try {
@@ -6094,10 +6098,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         t.state.status !== "open" || t.order.from.host !== this.host) return;
     const state = t.state.targets.get(reply.agentId);
     if (!state || state === "done" || this.missingAssignmentEvidence(env)) return;
-    this.emitEvent(t.order, {
-      type: "order.final-accepted", agentId: reply.agentId, assignmentId: reply.assignmentId,
-      replyEventId: env.eventId, text: reply.text, ...(reply.attachments?.length ? { attachments: reply.attachments } : {}),
-    });
+    // #319 v17 §3.B (protocol 6): the accepted answer stays in its own reply row; this event names it.
+    this.emitEvent(t.order, { type: "order.final-accepted", agentId: reply.agentId, assignmentId: reply.assignmentId, replyEventId: env.eventId });
   }
 
   /** `noTopic`: count the outcome but do not tie it to the Order's keywords (operational declines). */

@@ -2202,7 +2202,7 @@ export class Store {
   readEventsFromSeq(threadId: string, seq: number, limit?: number): ThreadEnvelope[] {
     const sql = `SELECT json FROM events WHERE thread_id = ? AND seq > ? ORDER BY seq${limit ? " LIMIT ?" : ""}`;
     const rows = (limit ? this.db.prepare(sql).all(threadId, seq, limit) : this.db.prepare(sql).all(threadId, seq)) as { json: string }[];
-    return envelopesOf(rows);
+    return this.hydrateAll(envelopesOf(rows));
   }
 
   /**
@@ -2413,8 +2413,8 @@ export class Store {
           const from = this.searchWatermark();
           const rows = this.db.prepare("SELECT rowid AS r, json FROM events WHERE rowid > ? ORDER BY rowid LIMIT ?").all(from, SEARCH_PAGE) as { r: number; json: string }[];
           for (const row of rows) {
-            const env = parseEnvelope(row.json);
-            if (env) this.search.indexEvent(env, who);
+            const parsed = parseEnvelope(row.json);
+            if (parsed) this.search.indexEvent(this.hydrate(parsed), who);
           }
           if (rows.length) this.setKv("searchRowid", rows[rows.length - 1]!.r);
           return rows.length === SEARCH_PAGE;
@@ -2490,7 +2490,7 @@ export class Store {
     ).all(threadId, upper, limit + 1) as { seq: number; json: string }[];
     const hasMore = rows.length > limit;
     const page = rows.slice(0, limit);
-    const events = envelopesOf(page.map((r) => ({ json: r.json }))).reverse();
+    const events = this.hydrateAll(envelopesOf(page.map((r) => ({ json: r.json })))).reverse();
     let hiddenHeartbeats = 0;
     if (hide) {
       // The rows the page did not show but the stop point did include: between the oldest kept row
@@ -2554,8 +2554,7 @@ export class Store {
    * its predecessor belongs to the window too.
    */
   readOrderEvents(file: string, orderId: string): ThreadEnvelope[] {
-    const threadId = this.requireThreadId(file);
-    // Round 88 (#319 v6 P0): split the OR so each half is an index seek instead of one Thread scan.
+    const threadId = this.requireThreadId(file);    // Round 88 (#319 v6 P0): split the OR so each half is an index seek instead of one Thread scan.
     const rows = this.db.prepare(
       `SELECT json FROM (
          SELECT seq, json FROM events WHERE thread_id = ? AND order_id = ?
@@ -2563,7 +2562,7 @@ export class Store {
          SELECT seq, json FROM events WHERE thread_id = ? AND previous_order_id = ?
        ) ORDER BY seq`,
     ).all(threadId, orderId, threadId, orderId) as { json: string }[];
-    const events = envelopesOf(rows);
+    const events = this.hydrateAll(envelopesOf(rows));
     // The window starts at the last creation of this Order; a malformed journal with more than one
     // keeps the same rule the backward scan used.
     let creation = -1;
@@ -2596,7 +2595,7 @@ export class Store {
     if (!anchor) return { events: [], found: false };
     const rows = this.db.prepare("SELECT json FROM events WHERE thread_id = ? AND seq > ? ORDER BY seq LIMIT ?").all(threadId, anchor.seq, max + 1) as { json: string }[];
     if (rows.length > max) return { events: [], found: false };
-    return { events: envelopesOf(rows), found: true };
+    return { events: this.hydrateAll(envelopesOf(rows)), found: true };
   }
 
   /**
@@ -2623,7 +2622,8 @@ export class Store {
         : this.db.prepare(`${base} AND seq < ? ORDER BY seq DESC LIMIT ?`).all(threadId, ...(types ?? []), cursor, PAGE)) as { seq: number; json: string }[];
       if (!rows.length) break;
       for (const row of rows) {
-        const env = parseEnvelope(row.json);
+        const parsed = parseEnvelope(row.json);
+        const env = parsed ? this.hydrate(parsed) : undefined;
         if (env && matches(env)) events.push(env);
         if (events.length >= limit) return events.reverse();
       }
@@ -2636,7 +2636,8 @@ export class Store {
   readNewestEvent(file: string, sql: string, ...args: Array<string | number>): ThreadEnvelope | undefined {
     const threadId = this.requireThreadId(file);
     const row = this.db.prepare(sql).get(threadId, ...args) as { json: string } | undefined;
-    return row ? parseEnvelope(row.json) : undefined;
+    const env = row ? parseEnvelope(row.json) : undefined;
+    return env ? this.hydrate(env) : undefined;
   }
 
   /** The newest event matching `match`, newest first; stops at the first hit. */
@@ -2644,8 +2645,10 @@ export class Store {
     const threadId = this.requireThreadId(file);
     const rows = this.db.prepare("SELECT json FROM events WHERE thread_id = ? ORDER BY seq DESC").all(threadId) as { json: string }[];
     for (const row of rows) {
-      const env = parseEnvelope(row.json);
-      if (env && match(env)) return env;
+      const parsed = parseEnvelope(row.json);
+      if (!parsed) continue;
+      const env = this.hydrate(parsed);
+      if (match(env)) return env;
     }
     return undefined;
   }
@@ -2657,9 +2660,28 @@ export class Store {
     return row ? parseEnvelope(row.json) : undefined;
   }
 
+  /**
+   * #319 v17 §3.B (protocol 6): fill a stored `order.final-accepted` that names its answer instead of
+   * copying it. One primary-key read per such row (rare), and only when the text is missing, so rows
+   * written before the change cost nothing. An answer that cannot be read (a pruned or refused row)
+   * stays as it is: the event is still a final answer, it just has no text to show.
+   */
+  hydrate(env: ThreadEnvelope): ThreadEnvelope {
+    const event = env.event;
+    if (event?.type !== "order.final-accepted" || typeof event.text === "string") return env;
+    const row = this.db.prepare("SELECT json FROM events WHERE event_id = ? AND thread_id = ?").get(event.replyEventId, env.threadId) as { json: string } | undefined;
+    const reply = row ? parseEnvelope(row.json)?.event : undefined;
+    if (reply?.type !== "order.replied") return env;
+    return { ...env, event: { ...event, text: reply.text, ...(reply.attachments?.length ? { attachments: reply.attachments } : {}) } };
+  }
+
+  /** Hydrate a batch with one statement per row that needs it (see `hydrate`). */
+  hydrateAll(envs: ThreadEnvelope[]): ThreadEnvelope[] {
+    return envs.map((env) => this.hydrate(env));
+  }
+
   /** One metadata write, one commit (see `ThreadRows.write`). */
-  putThread(meta: ThreadMeta): number {
-    return this.transaction(() => this.threads.write(meta));
+  putThread(meta: ThreadMeta): number {    return this.transaction(() => this.threads.write(meta));
   }
 
   /** Whether the participant index has been backfilled from the journal for every Thread (#255). */
