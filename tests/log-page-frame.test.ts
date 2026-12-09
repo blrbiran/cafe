@@ -185,6 +185,23 @@ describe("page ⊇ frame (#319 v16 N5, N12)", () => {
     expect(reads).toBe(1);
   });
 
+  it("N20: a link not live reports how much of the log its peer has not confirmed (a rowid estimate); live is 0", () => {
+    const store = open("root", true);
+    const s = sender(store, ["root", "root"]);
+    store.onCommitted = (journal, relevance) => s.onCommitted(journal, relevance);
+    const { peer } = wire();
+    s.attach(peer, "fromRoot", ["c1", "c1"]);
+    expect(s.health()).toEqual([{ peer: "c1", mode: "fromRoot", state: "catchup", behind: null }]);
+    commit(store, created("T", "c1"), replied("T", "root"));
+    const first = page(s, peer, { mode: "fromRoot", after: 0 });
+    expect(s.health()[0]).toMatchObject({ state: "live", behind: 0, sentUpTo: first.upTo });
+    // The peer goes away (its next request will start from what it confirmed) while 7 rows are written.
+    s.link(peer)!.state = "catchup";
+    s.link(peer)!.confirmed = first.upTo;
+    for (let i = 0; i < 7; i++) commit(store, replied("U", "root"));
+    expect(s.health()[0]!.behind).toBe(7);
+  });
+
   it("a failed commit hook sends every live link a catchup frame", () => {
     const store = open("root", true);
     const s = sender(store, ["root", "root"]);

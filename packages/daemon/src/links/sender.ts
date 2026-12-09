@@ -120,6 +120,34 @@ export class LogSender {
   }
 
   /**
+   * §4.9 (rev.7 I4, rev.8 M-5): the outbound links — mode, state, what the peer confirmed, and
+   * `behind`: the log the peer has not confirmed, estimated from rowids (0 when live: every committed
+   * relevant row is queued, N6; unknown before its first request).
+   */
+  health(): Array<{ peer: string; mode: LogMode; state: "catchup" | "live"; sentUpTo?: number; confirmed?: number; behind: number | null }> {
+    return this.all().map((link) => ({
+      peer: link.peerKeys[1], mode: link.mode, state: link.state,
+      ...(link.state === "live" ? { sentUpTo: link.sentUpTo } : {}),
+      ...(link.confirmed !== undefined ? { confirmed: link.confirmed } : {}),
+      behind: link.state === "live" ? 0 : link.confirmed === undefined ? null : this.behind(link.confirmed),
+    }));
+  }
+
+  /** Rowids handed out after `after`: the rest of its epoch, then each later epoch's (rollback holes count). */
+  private behind(after: number): number {
+    const store = this.deps.store;
+    const size = store.logEpochSize;
+    const current = store.logIdentity().epoch?.n ?? 0;
+    let k = Math.floor(after / size);
+    let total = Math.max(0, (store.handedOutHi(k) ?? after) - after);
+    for (k++; k <= current; k++) {
+      const hi = store.handedOutHi(k);
+      if (hi !== undefined) total += hi - k * size + 1;
+    }
+    return total;
+  }
+
+  /**
    * `log/page` (§4.4), registered with `Peer.handleSync`. Answers from committed rows only: inside an
    * open transaction it waits a turn (and checks again). The link goes to `catchup` on the request and
    * to `live` in the same synchronous step as the final page's reply, so a frame of a later commit

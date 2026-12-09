@@ -155,6 +155,18 @@ describe.each([false, true])("log shipping alone between a Root and a child (tls
       for (const link of d.daemon.logSender.all()) expect(link.state).toBe("live");
       await waitFor(() => d.daemon.logReceiver.all().every((r) => r.logId !== null && r.pos > 0));
     }
+    // N20 (rev.7 I4): the steady state — every outbound link live and 0 behind, every inbound link live,
+    // not stalled, not repairing; no repair marks.
+    for (const d of [root, child]) {
+      const links = d.daemon.replicationHealth().links;
+      expect(links.outbound.length).toBeGreaterThan(0);
+      for (const out of links.outbound) expect(out).toMatchObject({ state: "live", behind: 0 });
+      for (const inbound of links.inbound) {
+        expect(inbound).toMatchObject({ state: "live", stalled: false });
+        expect(inbound.repairing).toBeUndefined();
+      }
+      expect(links.repairMarks).toBe(0);
+    }
   }, 40_000);
 });
 

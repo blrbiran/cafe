@@ -88,6 +88,8 @@ type Applied = "ok" | "retry" | { orphans: Array<{ threadId: string; before: num
 export const ORPHAN_FETCH = 8;
 /** §4.5 (rev.9 m2): history bytes per repair round. */
 export const REPAIR_ROUND_BYTES = 4 * 1024 * 1024;
+/** §4.5 (rev.9 m2): a repair running longer than this shows the link as stalled. */
+const REPAIR_STALLED_MS = 60_000;
 /** §4.5 (rev.9 CRIT-B): at most this many repair marks; no new repair starts past it. */
 export const REPAIR_MAX = 1024;
 
@@ -500,6 +502,26 @@ export class LogReceiver {
     if (!store.threads.exists(item.threadId)) link.unresolved.add(item.threadId);
     round.queue.shift();
     this.nextRepair(link);
+  }
+
+  /**
+   * §4.9 (rev.8 M-5, rev.9 m2): every incoming record, offline peers too — state, position, whether a
+   * retry holds it (`stalled`; a repair longer than 60 s counts too), the repair under way and whether
+   * an own-origin round runs.
+   */
+  health(): Array<{ peer: string; mode: LogMode; state: "offline" | "idle" | "paging" | "live"; pos: number; stalled: boolean; repairing?: { threads: number; sinceMs: number }; ownOrigin: boolean }> {
+    const online = new Map<LogRecord, ReceiveLink>();
+    for (const link of this.links.values()) online.set(link.record, link);
+    return this.all().map((record) => {
+      const link = online.get(record);
+      const repairing = link && this.repairing(link);
+      return {
+        peer: record.peer, mode: record.mode, state: link?.state ?? "offline", pos: record.pos,
+        stalled: !!link && (!!link.retry || (repairing?.sinceMs ?? 0) > REPAIR_STALLED_MS),
+        ...(repairing ? { repairing } : {}),
+        ownOrigin: record.ownOrigin,
+      };
+    });
   }
 
   /** §4.9 (rev.9 m2): the repair a link is in, if any. */

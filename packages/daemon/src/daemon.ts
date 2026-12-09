@@ -6062,6 +6062,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       pendingExpired: this.replicationStats.pendingExpired,
       orphanUnresolved: this.replicationStats.orphanUnresolved,
       repairExpired: this.replicationStats.repairExpired,
+      // §4.9 (rev.7 I4): per-link log state replaces per-(Thread, origin) lag (step 6 completes it).
+      links: { outbound: this.logSender?.health() ?? [], inbound: this.logReceiver?.health() ?? [], repairMarks: this.store.repairCount },
       originSeqReused: this.store.originSeqReused,
       afterCommitFailed: this.replicationStats.afterCommitFailed,
       fanout: { ...this.fanoutStats },
