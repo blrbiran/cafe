@@ -20,6 +20,21 @@ export function attachmentMetadata({ id, name, mime, size, sha256, host }: Store
   return { id, name, mime, size, sha256, host };
 }
 
+/** How long one origin download may take before `pull` gives up. */
+export const ATTACHMENT_PULL_TIMEOUT_MS = 30_000;
+
+/**
+ * #319: the extra time a target Host may spend downloading an Order's attachments before its
+ * Barista can even see the Order. `pullAll` fetches each foreign blob in turn, each bounded by
+ * `ATTACHMENT_PULL_TIMEOUT_MS`, so this is the bound of that wait. The owner adds it to the ack
+ * lease of a target on another Host; without it, a pull slower than the ack lease failed the Order
+ * with "no ack" before the Barista had received it.
+ */
+export function attachmentPullAllowanceMs(order: Pick<Order, "attachments">, targetHost: string): number {
+  const foreign = (order.attachments ?? []).filter((a) => a.host && a.host !== targetHost).length;
+  return foreign * ATTACHMENT_PULL_TIMEOUT_MS;
+}
+
 export interface AttachmentLimits {
   maxBytes: number;
   threadMaxBytes: number;
@@ -146,7 +161,7 @@ export class Artifacts {
     if (!base) throw new Error(`origin host ${a.host} is not known to this daemon`);
     const res = await fetch(`${base}/api/artifacts/${encodeURIComponent(a.id)}`, {
       headers: this.deps.token ? { authorization: `Bearer ${this.deps.token}` } : {},
-      signal: AbortSignal.timeout(30_000),
+      signal: AbortSignal.timeout(ATTACHMENT_PULL_TIMEOUT_MS),
     });
     if (!res.ok) throw new Error(`origin ${a.host} returned HTTP ${res.status}`);
     const bytes = Buffer.from(await res.arrayBuffer());

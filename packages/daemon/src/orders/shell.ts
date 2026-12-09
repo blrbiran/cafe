@@ -54,6 +54,11 @@ export interface OrderShellDeps<T extends ShellTracking> {
   resumeReplacementDispatch(t: T, agentId: string): void;
   /** A replacement target needs a fresh dispatch before its ack lease is armed. */
   needsDispatch(t: T, agentId: string): boolean;
+  /**
+   * #319: extra ack-lease time for one target, e.g. the attachment download its Host must finish
+   * before the Barista sees the Order. Absent means none.
+   */
+  ackAllowanceMs?(t: T, agentId: string): number;
   /** Set (or clear) the Order the next `assignmentIdOf` call is about. */
   active(t: T | undefined): void;
 }
@@ -147,7 +152,8 @@ export class OrderShell<T extends ShellTracking> {
 
   armAck(t: T, agentId: string): void {
     this.clearTimer(t, agentId);
-    t.timers.set(agentId, setTimeout(() => this.input(t, { kind: "timer", timer: "ack", agentId }), this.deps.timing.ackTimeoutMs));
+    const ms = this.deps.timing.ackTimeoutMs + (this.deps.ackAllowanceMs?.(t, agentId) ?? 0);
+    t.timers.set(agentId, setTimeout(() => this.input(t, { kind: "timer", timer: "ack", agentId }), ms));
   }
 
   armHeartbeat(t: T, agentId: string): void {
