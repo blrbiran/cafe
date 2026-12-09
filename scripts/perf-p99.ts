@@ -13,6 +13,8 @@
  * it afterwards to count the pages each statement and index writes at COMMIT (`sql-pages.ts`). The
  * recording slows the run, so its latency numbers are not comparable with a plain run.
  * `--pages-save=<dir>` keeps the recording instead, for `scripts/pages-scenarios.ts`.
+ * Its pages per COMMIT depend on how live group commit merged events (±2.6% run to run); gates use
+ * the deterministic `scripts/pages-gate.ts` instead.
  *
  * Reports p50 / p95 / p99 / max for:
  *   - order round trip   ask() → order.closed seen by the asking Customer (cross-Host and local)

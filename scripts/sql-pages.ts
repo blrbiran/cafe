@@ -17,7 +17,7 @@
  */
 import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { DatabaseSync, StatementSync } from "node:sqlite";
 import { deserialize, serialize } from "node:v8";
 
@@ -90,14 +90,49 @@ export function loadTraces(dir: string): Trace[] {
   });
 }
 
-type ReplayOpts = { skip?: string; skipPrefixes?: string[]; setup?: string | ((db: DatabaseSync) => void); rewrite?: (op: TraceOp) => TraceOp | TraceOp[] | undefined };
+/**
+ * `batch` (Round 101, `pages-gate.ts`): commit every `batch` recorded top-level transactions as one,
+ * the way group commit merges events, so one recording answers "pages per COMMIT at group size N"
+ * without depending on how a live run happened to group them.
+ */
+type ReplayOpts = { skip?: string; skipPrefixes?: string[]; setup?: string | ((db: DatabaseSync) => void); rewrite?: (op: TraceOp) => TraceOp | TraceOp[] | undefined; batch?: number };
+
+/**
+ * One working copy per snapshot, reused by every replay (Round 101: copying a 40 MB snapshot per
+ * replay was most of an analysis's wall time). A replay only appends to the WAL (no checkpoint), and
+ * `discard` drops the WAL, so the copy is the snapshot again; a copy whose file did change anyway
+ * is made again.
+ */
+const working = new Map<string, { file: string; mtimeMs: number }>();
+process.on("exit", () => {
+  for (const w of working.values()) rmSync(dirname(w.file), { recursive: true, force: true });
+});
+function workingCopy(snapshot: string): string {
+  const w = working.get(snapshot);
+  if (w && statSync(w.file).mtimeMs === w.mtimeMs) return w.file;
+  if (w) rmSync(dirname(w.file), { recursive: true, force: true });
+  const file = join(mkdtempSync(join(tmpdir(), "cafe-pages-")), "r.db");
+  copyFileSync(snapshot, file);
+  working.set(snapshot, { file, mtimeMs: statSync(file).mtimeMs });
+  return file;
+}
+
+/** Close a replay without checkpointing it into the working copy, then drop its WAL. */
+function discard(db: DatabaseSync, file: string): void {
+  // The last connection to close checkpoints the WAL into the file, unless it cannot write: close
+  // the replay's connection while a read-only one is open, then the read-only one.
+  const reader = new DatabaseSync(file, { readOnly: true });
+  db.close();
+  reader.close();
+  rmSync(`${file}-wal`, { force: true });
+  rmSync(`${file}-shm`, { force: true });
+}
 
 function replay(t: Trace, opts: ReplayOpts = {}): Replay {
-  const dir = mkdtempSync(join(tmpdir(), "cafe-pages-"));
-  const file = join(dir, "r.db");
-  copyFileSync(t.snapshot, file);
+  const file = workingCopy(t.snapshot);
+  // No fsync: a replay is thrown away, and synchronous does not change the frames a COMMIT appends.
   const db = new DatabaseSync(file);
-  db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA wal_autocheckpoint = 0; PRAGMA cache_size = -64000; PRAGMA temp_store = MEMORY;");
+  db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = OFF; PRAGMA wal_autocheckpoint = 0; PRAGMA cache_size = -64000; PRAGMA temp_store = MEMORY;");
   if (typeof opts.setup === "string") db.exec(opts.setup);
   else opts.setup?.(db);
   const pageSize = (db.prepare("PRAGMA page_size").get() as { page_size: number }).page_size;
@@ -112,12 +147,26 @@ function replay(t: Trace, opts: ReplayOpts = {}): Replay {
   const statements = new Map<string, StatementSync>();
   const r: Replay = { commits: 0, frames: 0, errors: 0, us: new Map(), count: new Map() };
   let before = walFrames();
+  const batch = Math.max(1, opts.batch ?? 1);
+  let held = 0;
+  const countCommit = () => {
+    r.commits++;
+    const now = walFrames();
+    r.frames += now - before;
+    before = now;
+  };
   const expanded = opts.rewrite ? t.ops.flatMap((op) => opts.rewrite!(op) ?? []) : t.ops;
   for (const op of expanded) {
     const key = template(op.sql);
     if (opts.skip === key) continue;
     if (opts.skipPrefixes?.some((p) => op.sql.replace(/\s+/g, " ").trim().startsWith(p))) continue;
     const control = CONTROL.test(op.sql);
+    if (batch > 1 && control) {
+      // Inside a merged batch the recorded BEGIN finds the batch's transaction open, and every COMMIT
+      // but the batch's last is held back.
+      if (/^\s*BEGIN/i.test(op.sql) && db.isTransaction) continue;
+      if (/^\s*COMMIT/i.test(op.sql) && ++held % batch !== 0) continue;
+    }
     let s = statements.get(op.sql);
     if (!s) {
       try {
@@ -136,69 +185,90 @@ function replay(t: Trace, opts: ReplayOpts = {}): Replay {
       if (control && /^\s*COMMIT/i.test(op.sql) && db.isTransaction) db.exec("ROLLBACK");
     }
     const us = Number(process.hrtime.bigint() - t0) / 1000;
-    if (/^\s*COMMIT/i.test(op.sql)) {
-      r.commits++;
-      const now = walFrames();
-      r.frames += now - before;
-      before = now;
-    }
+    if (/^\s*COMMIT/i.test(op.sql)) countCommit();
     r.us.set(key, (r.us.get(key) ?? 0) + us);
     r.count.set(key, (r.count.get(key) ?? 0) + 1);
   }
+  if (batch > 1 && held % batch !== 0 && db.isTransaction) {
+    db.exec("COMMIT");
+    countCommit();
+  }
   if (db.isTransaction) db.exec("ROLLBACK");
-  db.close();
-  rmSync(dir, { recursive: true, force: true });
+  discard(db, file);
   return r;
 }
 
-/** Replay every trace and print the page breakdown. */
-export function analyze(traces: Trace[], top = 18): string {
-  const lines: string[] = [];
-  const sum = (f: (t: Trace) => number) => traces.reduce((n, t) => n + f(t), 0);
-  const bases = traces.map((t) => replay(t));
+export type Breakdown = {
+  ops: number;
+  commits: number;
+  frames: number;
+  errors: number;
+  /** Write templates by count; `frames` is what leaving the template out saves (same groups). */
+  templates: Array<{ sql: string; count: number; us: number; frames: number; errors: number }>;
+  /** CPU of every template, transaction control included, as recorded. */
+  cpu: Array<{ sql: string; count: number; us: number }>;
+  /** Frames each secondary index adds (drop it, same replay). */
+  indexes: Array<{ name: string; frames: number }>;
+};
+
+/** Replay every trace: totals, then the frames each write template and each index adds. */
+export function breakdown(traces: Trace[], opts: { templates?: number; indexes?: boolean; batch?: number } = {}): Breakdown {
+  const batch = opts.batch;
+  const bases = traces.map((t) => replay(t, { batch }));
   const commits = bases.reduce((n, b) => n + b.commits, 0);
   const frames = bases.reduce((n, b) => n + b.frames, 0);
   const errors = bases.reduce((n, b) => n + b.errors, 0);
-  lines.push(`replay: ${sum((t) => t.ops.length)} ops, ${commits} commits, ${frames} frames (${(frames / Math.max(1, commits)).toFixed(2)} pages/commit), ${errors} replay errors`);
-
   const count = new Map<string, number>();
   const us = new Map<string, number>();
   for (const b of bases) {
     for (const [k, v] of b.count) count.set(k, (count.get(k) ?? 0) + v);
     for (const [k, v] of b.us) us.set(k, (us.get(k) ?? 0) + v);
   }
-  const writes = [...count.keys()].filter((k) => !CONTROL.test(k));
-  lines.push("", "CPU in replay (µs, as recorded):");
-  for (const k of [...us.keys()].sort((a, b) => us.get(b)! - us.get(a)!).slice(0, top)) {
-    lines.push(`  ${String(Math.round(us.get(k)!)).padStart(9)} µs  ${String(count.get(k)).padStart(7)}×  ${(us.get(k)! / count.get(k)!).toFixed(1).padStart(6)} µs/op  ${k}`);
-  }
-  lines.push("", "Frames each template adds (leave it out, same groups):");
-  const marginal: Array<[string, number, number]> = [];
-  for (const k of writes.sort((a, b) => count.get(b)! - count.get(a)!).slice(0, top * 2)) {
+  const writes = [...count.keys()].filter((k) => !CONTROL.test(k)).sort((a, b) => count.get(b)! - count.get(a)!);
+  const templates = writes.slice(0, opts.templates ?? writes.length).map((sql) => {
     let without = 0;
     let errs = 0;
     for (const t of traces) {
-      const r = replay(t, { skip: k });
+      const r = replay(t, { skip: sql, batch });
       without += r.frames;
       errs += r.errors;
     }
-    marginal.push([k, frames - without, errs - errors]);
-  }
-  for (const [k, d, e] of marginal.sort((a, b) => b[1] - a[1])) {
-    lines.push(`  ${String(d).padStart(7)} frames  ${((d / Math.max(1, frames)) * 100).toFixed(1).padStart(5)}%  ${String(count.get(k)).padStart(7)}×${e ? ` (+${e} errors)` : ""}  ${k}`);
-  }
-  // Index cost: drop each secondary index on the snapshot, same replay.
+    return { sql, count: count.get(sql)!, us: us.get(sql)!, frames: frames - without, errors: errs - errors };
+  });
   const probe = new DatabaseSync(traces[0]!.snapshot, { readOnly: true });
-  const indexes = probe.prepare("SELECT name, tbl_name AS tbl FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL ORDER BY tbl_name, name").all() as Array<{ name: string; tbl: string }>;
+  const names = probe.prepare("SELECT name, tbl_name AS tbl FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL ORDER BY tbl_name, name").all() as Array<{ name: string; tbl: string }>;
   probe.close();
-  lines.push("", "Frames each index adds (drop it, same replay):");
-  const idx: Array<[string, number]> = [];
-  for (const { name, tbl } of indexes) {
+  const indexes = opts.indexes === false ? [] : names.map(({ name, tbl }) => {
     let without = 0;
-    for (const t of traces) without += replay(t, { setup: `DROP INDEX IF EXISTS "${name}"` }).frames;
-    idx.push([`${tbl}.${name}`, frames - without]);
+    for (const t of traces) without += replay(t, { setup: `DROP INDEX IF EXISTS "${name}"`, batch }).frames;
+    return { name: `${tbl}.${name}`, frames: frames - without };
+  });
+  return {
+    ops: traces.reduce((n, t) => n + t.ops.length, 0),
+    commits,
+    frames,
+    errors,
+    templates,
+    cpu: [...us.keys()].map((sql) => ({ sql, count: count.get(sql)!, us: us.get(sql)! })).sort((a, b) => b.us - a.us),
+    indexes,
+  };
+}
+
+/** Replay every trace and print the page breakdown. */
+export function analyze(traces: Trace[], top = 18): string {
+  const b = breakdown(traces, { templates: top * 2 });
+  const lines: string[] = [];
+  lines.push(`replay: ${b.ops} ops, ${b.commits} commits, ${b.frames} frames (${(b.frames / Math.max(1, b.commits)).toFixed(2)} pages/commit), ${b.errors} replay errors`);
+  lines.push("", "CPU in replay (µs, as recorded):");
+  for (const c of b.cpu.slice(0, top)) {
+    lines.push(`  ${String(Math.round(c.us)).padStart(9)} µs  ${String(c.count).padStart(7)}×  ${(c.us / c.count).toFixed(1).padStart(6)} µs/op  ${c.sql}`);
   }
-  for (const [k, d] of idx.sort((a, b) => b[1] - a[1])) lines.push(`  ${String(d).padStart(7)} frames  ${((d / Math.max(1, frames)) * 100).toFixed(1).padStart(5)}%  ${k}`);
+  lines.push("", "Frames each template adds (leave it out, same groups):");
+  for (const t of [...b.templates].sort((x, y) => y.frames - x.frames)) {
+    lines.push(`  ${String(t.frames).padStart(7)} frames  ${((t.frames / Math.max(1, b.frames)) * 100).toFixed(1).padStart(5)}%  ${String(t.count).padStart(7)}×${t.errors ? ` (+${t.errors} errors)` : ""}  ${t.sql}`);
+  }
+  lines.push("", "Frames each index adds (drop it, same replay):");
+  for (const i of [...b.indexes].sort((x, y) => y.frames - x.frames)) lines.push(`  ${String(i.frames).padStart(7)} frames  ${((i.frames / Math.max(1, b.frames)) * 100).toFixed(1).padStart(5)}%  ${i.name}`);
   return lines.join("\n");
 }
 
