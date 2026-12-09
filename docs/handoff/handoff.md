@@ -276,6 +276,7 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
   5. **结构**：`explicitDecision` 一次 `TeamView`（原每请求重建最多 7 次）；`isOpenStatus` 收敛 daemon/mirrors/protocol 的 9 处手写谓词。
   6. **测试夹具**：`direct-links` 改用共享 `restartableRoot`；TLS leaf 读取并入 `tls-helpers` 并删除零引用 `caAgent`；SSE 慢读者突刺 96→8 帧。B2（CLI runner 合并）推迟，理由写在 spec §3.G。
 - **独立评审**（`ecc:architect`，只读对码）：2 CRITICAL、1 IMPORTANT、5 MINOR，全部修复（`77bac62`）。两个 CRITICAL 都属实：① 重建后的 Thread 再删会覆盖手动墓碑，旧历史经 `log/prior` 复活；② 带附件的最终答案在证据检查上被误判 `bad_assignment`，回答在对端消失。处置见 spec §9.1。
+- **本机现场（Round 103，已做）：** 停机备份 `~/.cafe/backups/round-103-stopped-20261210-010235/`（`cafe.db` + WAL + SHM），daemon 用新代码启动，`cafe daemon status` 显示 `schema: v8 (migrated from v6 on this start)`；`/api/health` 的 `schema {version:8, from:6, migrated:true}`、`protocolVersion: 6`、`replication.links` 为空（单 Host）；`/api/metrics` 按需聚合正常（60 Threads / 520 events）；快照与旧行的最终回答正常显示。
 - **门禁：** typecheck；全量 `npm test`（唯一失败是 CLI 命令树快照没有新命令 `schema-version`，已更新）；`routing:eval` 67/67；`gate:pages` **−6.04%**（门槛 +1%）；web check + build；`npm run test:stress` 3 轮（32 文件 × 分支/基线）：**两边都 0 失败**。`test:release` 未跑（本轮没改打包路径，但改了 schema，发布前应补一次）。
 - **等用户/下一轮（需人）：**
   1. **真实多 Host 现场观察**（Round 102 遗留）：`/api/health` 的 `replication.links` 中 `stalled`、`repairing`、`orphanUnresolved`、`repairExpired` 长期应为 0/空；异常按 v16 spec §11 排查。本机只有一个 Host，读不到。
