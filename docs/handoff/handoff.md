@@ -263,6 +263,34 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 102 — #319：重启后恢复投递改为「路由就绪即投递」（不再等 30 秒）→ deadline/进程存活检查单一权威 → 测试合并 → v16 第二阶段 spec 收敛到 0 CRITICAL（rev.9）并在独立分支实现完毕、全部门禁通过（**未合并到 main**，等多 Host 现场观察）
+
+- **状态快照（接手先核对，不要照抄 HEAD）：** round-102 的内容已以 merge 提交并入 main 并推送（用户授权本轮推送）。v16 第二阶段在本地分支 `v16-stage2`（基于 round-102，24 个提交），**没有并入 main、没有推送**。daemon 已用 round-102 代码重启：协议仍是 4、schema v5，TUI 不必重启。工作树只剩主检出；agent 工作树都已删除（`v16-stage2` 分支保留）。
+- **用户拍板（本轮）：** ① 恢复投递按「投递是 reducer 状态 + 事件触发」做，不做「30 秒改 0」；② 不值得做的事不做（清单见下，已转测试者）；③ 授权本轮推送 origin main；④ prompt 库分析写到 `~/code/skills/orca/orca_archived_files/prompt-library-review-20261209.md`（给 Orca 的 agent 看）。
+- **阅读顺序：** [恢复投递 spec](../superpowers/specs/2026-12-09-cafe-recovery-delivery-design.md)（rev.3）→ [v16 spec](../superpowers/specs/2026-12-09-cafe-log-shipping-v16-design.md)（rev.9；§19–§21 是第二阶段三轮评审的处置，覆盖正文旧说法）→ [第二阶段计划](../superpowers/plans/2026-12-09-v16-stage2-plan.md) → 本节。
+- **结果（已在 main）：**
+  1. **恢复投递**（spec 两轮评审 → rev.3 0 CRITICAL，代码评审 0 CRITICAL，4 条跟进已修）：`OrderState.sent`（`dispatch-verified` 或日志里本指派的 `order.delivered` 才算送出，按指派匹配、不按 Host）；`armFromState` 返回 `{dispatch, ack, heartbeat}`，只有已送出的目标有 ack 租约；恢复时未送出的目标进等待表 `awaitingRoute`（无计时器），由注册表 delta（`setImmediate`，在注册应答之后）、`remoteRoutesFresh`（Root 恒真；子 Host 在 Root 快照、Root 不可达、无 Root 可拨时置真）、学到直连 URL 唤醒；有 fallback 候选的未送出目标给一次重连窗口后以 "recipient unavailable after restart" 失败换人，没有候选就等到 deadline；升级回答不再每 30 秒轮询；接收 Host 对同一指派不重复交给非 durable Agent。删掉 `resumeReplacementDispatch`、`needsDispatch`、从未赋值的 `uncertainAssignments`。测试 `tests/recovery-delivery.test.ts`（7 条，修前全失败），`escalate`/`followup-recovery` 两个用例去掉了 `SHORT`。
+  2. **客户端既有竞态**：注册应答与 `order/deliver` 在同一次 socket 读里到达时（`ws` 同一 tick 连发两帧，中间不跑微任务），新进程的 durable 客户端还没有 `record`，把 Order 当非 durable，ack 被拒。修法：有队列的客户端在 `record` 未知时按 durable 处理（`client.ts`）。
+  3. **单一权威**：`routeDeadlines`（order-core）取代 4 处手抄的 deadline 计算（已经漂移：notice 的硬上限 live 有、重放没有；替换 Order 忽略 idle 与硬上限）；`processAlive`（`@cafe/protocol/local-daemon`）取代 4 份 `kill(pid,0)`。
+  4. **测试合并**：TLS 续签/SAN 两个文件并入邻居、两个 backfill 文件合并，−50 行、测试数不变；扫描认为重复的另外 3 组核对后不是重复（各测不同路径），保留。
+- **结果（在 `v16-stage2`，未合并）：** v16 第二阶段（协议 5、schema v6）按计划 6 步实现，每步后独立代码评审（0 CRITICAL / 0 HIGH，MEDIUM/LOW 已修）：schema v6（`log_received`、`thread_repairs`、`log_epochs.hi`，删 `origin_seq_max`）；`log/page`、`log/append`、`log/prior`；接收方持有位置、按模式分键、代数 `gen`；孤儿永不越过 + `log/prior` 修复与持久标记；本机起源恢复；发布路径不再发落盘事件；删除拉补路径（`replication.ts` 整个文件等，packages −802 行）；按链路的健康指标；README「Upgrading to protocol 5」。对 main：packages +2344/−891，tests +2992/−706（新增的 `log-*` 测试较多）。
+  - 门禁（全部在该分支上跑）：typecheck；全量 354 文件 / 2,113 条，唯一失败是两处叠放的文档注释，已修；**写页门槛 −5.71%**（每 Order 页数 205.5 → 193.7）；多 Host 压测 3 轮：分支只多出 1 次 `replication-cursor`「idempotent」失败，查明是测试竞态（明文子 Host 也转发别的 origin 的行，Root 先从 pc2 拿到全部事件时对 pc1 的位置可能还是 0），已改为等待位置；`routing:eval` 67/67；`authority-drill` 11/11；web build。`test:release` 有 1 项「read-only probe against the installed pi/omp」失败，main 上同样失败，是本机安装环境问题，不是回归。
+- **门禁（main 部分）：** typecheck；全量 343 文件 / 2,031 条：1 条文档注释卫生（已修）、1 条 `collect-all` 偶发（300 ms 真实 deadline、负载 75，单独重跑与 4 路并行都通过，记入 `tests/.flaky.jsonl`）。
+- **等用户/下一轮：**
+  1. **v16 第二阶段上线**（必须等人）：spec §9 第 0 步要求在运行第一阶段代码的 Root 上、连续 ≥7 天、有真实多 Host 负载（`replication.fanout.registryOnly > 0`）时 `registryAssignedNoRow = 0`。本机只有一个 Host（读到 0/0，不能证明回填没漏）。需要用户在多 Host 环境观察后，决定把 `v16-stage2` 合入 main 并做协议 5 断代（所有 Host、CLI/Connector、TUI 会话、Web 标签页一起升级）。
+  2. **一个产品行为待确认**：被本 Host 删除（有墓碑）的 Thread，若别的 Host 之后又有新活动（比墓碑新的事件），第二阶段会把整段删除前的历史修复回来（「重新加入」语义）。保留期裁剪的 Thread 这样做是对的；用户手动删除的 Thread 是否也应如此，请定。`log-orphan` 测试中有用例记录了这一行为。
+  3. **第二阶段的常量**：`N_POS`、每 16 页落盘、`PRIOR_HOOK_BUDGET` 是初值，`perf-p99` 实测 5 ms 一页真实扫描行数后再定。
+  4. 下一步（第二阶段之后）：L10b（`final-accepted` 只带引用）与 relay 只带本目标指派；然后按功能切片拆 `daemon.ts`（本轮的等待表就是一个可抽出的投递模块）；写入 COMMIT 成本先做「每单事件数 × 每事件写入」审计再定。
+  5. 建议（来自 prompt 库分析，见 Orca 归档文件）：给 cafe 加 `CLAUDE.md` 承载长期规则；本 handoff 已 4000+ 行，建议按 Orca Rule 13 压缩（§5 只留最近 2–3 轮）。
+- **不值得做（用户同意不做，已转测试者）：** 合并 `delivered`/`acked`；Identity/Teams 整体服务化；最后 5 个测试文件迁共享夹具；把「全局 100×」当验收线（改为固定负载矩阵里按热路径定目标）；L11 读移出主线程（实测不做）；Thread 行拆分（+2.9% 页，不做）；索引裁剪（−4.6% < 5%，不做）；#261 频道列表按内容更新排序（保持现状）；`taskReported` 同毫秒误判（Round 97 已修，可关）。
+- **行为变化（需知悉）：**
+  - 重启后，未送出的 Order 在收件人重新注册时立即投递（毫秒级），不再等 30 秒；收件人不回来时：有候选则一个 ack 窗口后换人，没有候选则等到 deadline（以前是 30 秒后「no ack」失败）。
+  - 升级回答在收件人离线期间不再每 30 秒重试，收件人上线即重投。
+- **Dogfooding 台账建议（纯文本）：** Round 98–101 节的建议仍待转交。本轮新增：
+  - 新问题（建议登记并标为已修，Round 102）：daemon 重启后，正在投递中的 Order（含替换后的 Order、已记录的升级回答）要等约 30 秒才重新投递；某些从未送出的 Order 会在 30 秒后以 "no ack" 失败。证据：`tests/recovery-delivery.test.ts`、`tests/followup-recovery.test.ts`「delivers a committed replacement after a restart before dispatch」。复测：给成员派单后立刻 `cafe daemon stop && cafe daemon start`，成员重连后 1 秒内收到。
+  - 新问题（建议登记并标为已修，Round 102）：新启动的 pi/omp 会话（带持久队列）注册后立刻收到的 Order，偶尔 ack 被拒、Order 失败。证据：`tests/recovery-delivery.test.ts`「a fresh durable client … queues and acks the recovered Order on a Root」（修前稳定失败）。复测：重启 daemon 后立刻重开一个持有待办 Order 的 TUI 成员，Order 正常完成。
+  - 建议关闭（已修，Round 97）：`taskReported` 同毫秒把已结束的委派误判为「等待汇报」。证据：`packages/protocol/src/index.ts` 的 `taskReported` 按 `closedChildren`/`finalReplyChildren` 事件顺序判断。
+
 ### Round 101 — #319 v16：第一阶段（存储层，schema v5，协议 4）落地 → Agent ID 绑定签发 Host → 拉取翻页死循环修复 → 附件下载期间的确认计时修复 → 测试基础设施（分级运行、确定性写页门槛、默认时序放宽、重任务锁、按负载定并发、偶发失败记录、压测对比基线）（已合并到 main 并推送）
 
 - **状态快照（接手先核对，不要照抄 HEAD）：** 本轮内容都已合并进 main 并推送，`main...origin/main` 应为 `0 0`；用户授权本轮推送。daemon 已重启到 **schema v5**，`/api/health` 有新的 `replication` 对象（各计数应为 0）。协议仍是 4，TUI 不用重启。有两个 agent 工作树被已结束的进程锁着（`worktree-agent-a07e…`、`worktree-agent-ab45…`），内容已合并，可以删除。
