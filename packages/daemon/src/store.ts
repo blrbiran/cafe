@@ -31,7 +31,7 @@ import { EVENT_COLUMN_NAMES, eventColumns, eventColumnValues } from "./event-col
 /** How much of one journal an ordinary read imports in a single pass. */
 const IMPORT_PAGE_BYTES = 2 * 1024 * 1024;
 /** The schema ladder's top step (`PRAGMA user_version`); see `initialize`. */
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
 /**
  * #319 v16 §3.6: the last step every process that opens the database runs. Steps above it run only in
  * a Store opened with `migrate: true` — the daemon, under its writer lease.
@@ -185,7 +185,7 @@ const RECIPIENT_ASSIGNMENT_CLOCK_SKEW_MS = 5 * 60_000;
 // Not `kv`, `registry`, `owner_delivery_data`: their values can be whole JSON documents, and a WITHOUT
 // ROWID leaf keeps only ~1 KiB of a row locally (a rowid leaf ~4 KiB), so they would overflow.
 const WITHOUT_ROWID_TABLES = [
-  "events_totals", "thread_participants", "event_assignments", "order_assignments",
+  "thread_participants", "event_assignments", "order_assignments",
   "channel_stats", "search_indexed", "agent_sessions", "search_backfilled_threads",
 ] as const;
 
@@ -515,6 +515,7 @@ export class Store {
       if (this.migrate && version < 5) this.schemaV5();
       if (this.migrate && version < 6) this.schemaV6();
       if (this.migrate && version < 7) this.schemaV7();
+      if (this.migrate && version < 8) this.schemaV8();
       if (version < target) this.db.exec(`PRAGMA user_version = ${target}`);
       this.db.exec("COMMIT");
     } catch (error) {
@@ -658,6 +659,24 @@ export class Store {
     const cols = new Set((this.db.prepare("PRAGMA table_info(deleted_threads)").all() as Array<{ name: string }>).map((c) => c.name));
     if (!cols.has("reason")) this.db.exec("ALTER TABLE deleted_threads ADD COLUMN reason TEXT NOT NULL DEFAULT 'retention'");
     if (!cols.has("orders")) this.db.exec("ALTER TABLE deleted_threads ADD COLUMN orders TEXT");
+  }
+
+  /**
+   * Schema version 8 (#319 v17 §3.C, Round 103). Leased like v5–v7, inside the ladder's transaction.
+   * `events_totals` and its three triggers go: the trigger was an upsert on every inserted, updated
+   * and deleted event — the deterministic page gate measured 6.0% of all frames — and only two
+   * loopback health values read it. `eventsMetrics` and `quarantinedCount` now aggregate `events`
+   * on demand (a full scan on `/api/metrics`, which nothing polls). The write path loses one
+   * statement per event; nothing else changes.
+   */
+  private schemaV8(): void {
+    this.db.exec(`
+      DROP TRIGGER IF EXISTS events_totals_ai;
+      DROP TRIGGER IF EXISTS events_totals_ad;
+      DROP TRIGGER IF EXISTS events_totals_au;
+      DROP TABLE IF EXISTS events_totals;
+      DELETE FROM kv WHERE key = 'eventsTotalsBuilt';
+    `);
   }
 
   /**
@@ -2294,9 +2313,9 @@ export class Store {
   }
 
   /** Threads whose rows cannot be served authoritatively (a creation line that never imported).
-   * `events_totals.creations` is maintained by the triggers, so this is a one-table count. */
+   * #319 v17 §3.C (schema v8): grouped from `events` on demand (a full scan, loopback health only). */
   quarantinedCount(): number {
-    const row = this.db.prepare("SELECT COUNT(*) AS n FROM events_totals WHERE n > 0 AND creations = 0").get() as { n: number };
+    const row = this.db.prepare("SELECT COUNT(*) AS n FROM (SELECT thread_id, SUM(CASE WHEN type IN ('order.created','order.replaced') THEN 1 ELSE 0 END) AS c FROM events GROUP BY thread_id HAVING c = 0)").get() as { n: number };
     return row.n;
   }
 
@@ -2311,7 +2330,9 @@ export class Store {
     return row ? Object.values(row)[0] : undefined;
   }
 
-  /** Round 85 (#319 Phase 1): the authority's own health, for `/api/health`. */
+  /** Round 85 (#319 Phase 1): the authority's own health, for `/api/health`.
+   * #319 v17 §3.C (schema v8): computed from `events` on demand — the derived table and its
+   * per-event trigger are gone. A full scan, on a loopback route nothing polls. */
   eventsMetrics(): {
     threads: number; events: number; bytes: number;
     /** Round 95: rows committed but not yet in their JSONL file (the mirror's backlog). */
@@ -2319,7 +2340,7 @@ export class Store {
     imported: number; importSkipped: number; importConflicts: number;
     quarantined: number;
   } {
-    const agg = this.db.prepare("SELECT COALESCE(SUM(n), 0) AS events, COALESCE(SUM(chars), 0) AS bytes, COUNT(*) AS threads FROM events_totals WHERE n > 0").get() as { events: number; bytes: number; threads: number };
+    const agg = this.db.prepare("SELECT COUNT(*) AS threads, COALESCE(SUM(n), 0) AS events, COALESCE(SUM(chars), 0) AS bytes FROM (SELECT thread_id, COUNT(*) AS n, SUM(LENGTH(json)) AS chars FROM events GROUP BY thread_id)").get() as { events: number; bytes: number; threads: number };
     return {
       threads: agg.threads, events: agg.events, bytes: agg.bytes,
       exportLagSeq: this.mirror.lag, exportFailures: this.mirror.stats.failures, mirrorRetrying: this.mirror.retrying,
@@ -2779,8 +2800,7 @@ export class Store {
     const delEvents = this.db.prepare("DELETE FROM events WHERE thread_id = ?");
     const delEventAssignments = this.db.prepare("DELETE FROM event_assignments WHERE thread_id = ?");
     const delJournalExport = this.db.prepare("DELETE FROM journal_export WHERE thread_id = ?");
-    // Round 90 (#319 v7 A2/A3): the derived totals die with their Thread (a recreated Thread starts clean).
-    const delEventTotals = this.db.prepare("DELETE FROM events_totals WHERE thread_id = ?");
+    // #319 v17 §3.C: schema v8 dropped `events_totals`, so a deleted Thread has no derived totals to remove.
     // #319 v16 §3.5 (rev.2 C1): the tombstone records each origin's position at the deletion, taken
     // before the events go; another deletion keeps the higher position and the new time. rev.7 I4:
     // read from `events` (the partial index), not `origin_seq_max` (schema v6 dropped it).
@@ -2832,7 +2852,6 @@ export class Store {
         delEvents.run(m.threadId);
         delEventAssignments.run(m.threadId);
         delJournalExport.run(m.threadId);
-        delEventTotals.run(m.threadId);
         // §4.5 (rev.9): an unfinished repair of the Thread goes with it.
         this.threadRepairs.removeThread(m.threadId);
         // Never touch files outside this home's sessions/ directory, whatever the metadata says.

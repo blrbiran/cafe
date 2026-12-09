@@ -8,8 +8,9 @@ import { openStore } from "./harness/store.ts";
 
 // Round 96 (#319 v12 A4): small key-addressed tables are WITHOUT ROWID (one B-tree per write instead
 // of the rowid table plus the key's automatic index). A home created before that is rebuilt once.
+// #319 v17 §3.C: `events_totals` left with schema v8 (its per-event trigger cost 6% of write pages).
 const TABLES = [
-  "events_totals", "thread_participants", "event_assignments", "order_assignments",
+  "thread_participants", "event_assignments", "order_assignments",
   "channel_stats", "search_indexed", "agent_sessions", "search_backfilled_threads",
 ];
 const homes: string[] = [];

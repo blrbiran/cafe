@@ -6,10 +6,10 @@ import { tempDir } from "./helpers.ts";
 import { openStore, originsOf } from "./harness/store.ts";
 
 /**
- * Round 90 (#319 v7 A2/A3): the derived table `events_totals` must equal a full-table recomputation
- * after every kind of write (#319 v16 §3.7: schema v6 dropped `origin_seq_max`). The triggers in `store.ts` keep them exact;
- * this test is the oracle that catches a trigger that forgets a branch (insert / import rewrite /
- * delete) or the wrong byte semantics.
+ * Round 90 (#319 v7 A2/A3), rewritten for schema v8 (#319 v17 §3.C): `eventsMetrics` is computed from
+ * `events` on demand now that the derived table and its per-event triggers are gone. This test keeps
+ * the old oracle — a direct full-table recomputation — so the on-demand aggregation cannot drift from
+ * the byte semantics (LENGTH counts code points, not UTF-8 bytes) or miss a write path.
  */
 const cleanups: Array<() => void> = [];
 afterEach(() => { while (cleanups.length) cleanups.pop()!(); });
@@ -49,7 +49,7 @@ function expectParity(store: Store) {
   expect(m).not.toHaveProperty("replicationLag");
 }
 
-describe("derived event totals stay exact (#319 v7 A2/A3)", () => {
+describe("event totals answer from events directly (#319 v17 §3.C)", () => {
   it("matches a full re-scan across append, import and delete", () => {
     const store = scratch();
     const file = store.threadFile("t1", 1_700_000_000_000);
