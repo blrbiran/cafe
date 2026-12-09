@@ -97,6 +97,17 @@ describe("schema v6 (#319 v16 §3.7)", () => {
     expect(store.replication.originsOf("T")).toEqual([{ originHost: "c", maxSeq: 7 }]);
   });
 
+  it("the hi backfill never lowers a recorded hi (rows deleted since it was recorded)", () => {
+    const home = v5Home();
+    const db = new DatabaseSync(join(home, "cafe.db"));
+    db.exec("ALTER TABLE log_epochs ADD COLUMN hi INTEGER");
+    db.exec("UPDATE log_epochs SET hi = 2001 WHERE n = 2");
+    db.close();
+    const store = new Store(home, { migrate: true, host: "root", epoch: EPOCH });
+    cleanups.push(() => store.close());
+    expect(his(home)).toEqual([{ n: 1, hi: 1002 }, { n: 2, hi: 2001 }, { n: 3, hi: 3000 }, { n: 4, hi: null }]);
+  });
+
   // Project rule (Round 96): a startup migration is proven by starting a daemon on a home with the old data.
   it("a daemon started on a v5 home migrates it and keeps its Threads", async () => {
     const home = v5Home();

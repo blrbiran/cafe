@@ -612,10 +612,11 @@ export class Store {
     if (!epochCols.has("hi")) this.db.exec("ALTER TABLE log_epochs ADD COLUMN hi INTEGER");
     const newest = (this.db.prepare("SELECT MAX(n) AS n FROM log_epochs").get() as { n: number | null }).n;
     if (newest === null) return;
-    const fill = this.db.prepare("UPDATE log_epochs SET hi = ? WHERE n = ?");
+    // Never lowers a recorded `hi` (rows deleted since would otherwise pull it down, §4.4 case 3).
+    const fill = this.db.prepare("UPDATE log_epochs SET hi = ? WHERE n = ? AND (hi IS NULL OR hi < ?)");
     // The epoch size is inlined: a bound JS number is a REAL to SQLite, and `rowid / 1000.0` does not divide to an integer.
     for (const { n, hi } of this.db.prepare(`SELECT rowid / ${Math.trunc(this.epochSize)} AS n, MAX(rowid) AS hi FROM events GROUP BY n`).all() as Array<{ n: number; hi: number }>) {
-      if (n < newest) fill.run(hi, n);
+      if (n < newest) fill.run(hi, n, hi);
     }
   }
 
