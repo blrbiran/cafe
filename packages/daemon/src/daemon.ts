@@ -114,6 +114,7 @@ import {
 import { closeNames, didYouMean } from "./suggest.ts";
 import { Peer, RpcError, type OutboundGate } from "@cafe/protocol/peer";
 import { classifyRecordFailure, Stopped, type RecordOutcome } from "./record-outcome.ts";
+import { PENDING_MAX_AGE_MS } from "./store/pending.ts";
 import { type CafeConfig, diffConfig, loadConfig, saveConfig } from "./config.ts";
 import { identityOf, orderKeywords } from "./hints.ts";
 import { ObserverDigests } from "./services/observer-digest.ts";
@@ -567,6 +568,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     pendingFull: 0,
     pendingExpired: 0,
     afterCommitFailed: 0,
+    /** §4.5 (rev.9 m1): orphans passed because their sender could not build the Thread either. */
+    orphanUnresolved: 0,
+    /** §4.5 (rev.9 m-b): repair marks dropped after `min(7 d, retention)`. */
+    repairExpired: 0,
   };
   /** #319 v16 §3.3 (rev.5 B, rev.6 M-a): fan-out reaching a child only through the registry (health). */
   private readonly fanoutStats = { registryOnly: 0, registryAssignedNoRow: 0 };
@@ -689,6 +694,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         apply: (env, peer, ctx) => this.applyReceived(env, { from: peer, log: ctx }, peer.meta.host as string | undefined),
         classify: (error) => classifyRecordFailure(error, this.isRoot),
         skipped: (code) => this.countSkipped(code),
+        wouldOrphan: (env, ctx) => this.wouldOrphan(env, ctx),
+        unresolvedOrphan: () => { this.replicationStats.orphanUnresolved++; },
         log: (m) => this.log(m),
       });
       // §4.7: changed log positions ride the next transaction's BEGIN.
@@ -777,6 +784,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           this.store.pruneTombstones(Date.now() - days * 24 * 3600_000);
         },
         expirePending: (days) => {
+          // §4.5 (rev.9 m-b): repair marks expire on the same horizon, by the same hand.
+          const marks = this.store.expireRepairs(Date.now() - Math.min(PENDING_MAX_AGE_MS, days ? days * 24 * 3600_000 : Number.POSITIVE_INFINITY));
+          if (marks) {
+            this.replicationStats.repairExpired += marks;
+            this.log(`dropped ${marks} orphan repair mark(s) that never finished (replication.repair_expired)`);
+          }
           const removed = this.store.transaction(() => this.store.pending.expire(Date.now(), days));
           if (!removed) return;
           this.replicationStats.pendingExpired += removed;
@@ -4723,6 +4736,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    */
   private bindLog(peer: Peer): void {
     peer.handleSync(Methods.logPage, (params, _peer, reply) => this.logSender.handlePage(peer, params, reply));
+    peer.handleSync(Methods.logPrior, (params, _peer, reply) => this.logSender.handlePrior(peer, params, reply));
     peer.on(Methods.logAppend, (frame) => this.logReceiver.handleAppend(peer, frame));
   }
 
@@ -5995,6 +6009,27 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
   }
 
+  /**
+   * §4.5: the orphan judgment of a log entry (rev.9 CRIT-A order: after the tombstone and the horizon).
+   * Only on `fromRoot`/`fromChildPlain`, never for repair history: a non-creation in a Thread this Host
+   * does not have, or one with a repair mark that this connection has not finished itself (m-a).
+   */
+  private isLogOrphan(env: ThreadEnvelope, log: ApplyContext | undefined): boolean {
+    if (!log || log.history || log.mode === "fromChildTls") return false;
+    const type = env.event?.type;
+    if (type === "order.created" || type === "order.replaced") return false;
+    if (!this.metaOf(env.threadId)) return true;
+    return this.store.repairMarked(env.threadId) && !log.repaired?.has(env.threadId);
+  }
+
+  /** §4.5: `isLogOrphan` for an entry not applied yet — the checks before it say it would get that far. */
+  private wouldOrphan(env: ThreadEnvelope, log: ApplyContext): boolean {
+    if (this.seen.has(env.eventId) || this.store.replication.holds(env.eventId)) return false;
+    if (!this.historyPassesTombstone(env, log) && this.store.tombstoned(env)) return false;
+    if (this.orphanExpired(env)) return false;
+    return this.isLogOrphan(env, log);
+  }
+
   /** §3.5 (rev.7 I3), §4.5: whether a log entry is history its receiver's tombstone does not judge. */
   private historyPassesTombstone(env: ThreadEnvelope, log: ApplyContext | undefined): boolean {
     if (!log) return false;
@@ -6021,6 +6056,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       stalled: Object.fromEntries(this.replicationStats.stalled),
       pendingFull: this.replicationStats.pendingFull,
       pendingExpired: this.replicationStats.pendingExpired,
+      orphanUnresolved: this.replicationStats.orphanUnresolved,
+      repairExpired: this.replicationStats.repairExpired,
       originSeqReused: this.store.originSeqReused,
       afterCommitFailed: this.replicationStats.afterCommitFailed,
       fanout: { ...this.fanoutStats },
@@ -6041,8 +6078,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (opts.received) throw new Stopped();
       return { kind: "consumed" };
     }
-    // `seen` holds only events stored here or already held (N9), so a hit is done.
-    if (this.seen.has(env.eventId)) return { kind: "consumed" };
+    // `seen` holds only events stored here or already held (N9), so a hit is done. Not for a log entry:
+    // the receiver's batched `holds` already passed it, and `seen` still names the events of a Thread
+    // deleted since — the very rows an orphan repair or own-origin recovery brings back.
+    if (!opts.log && this.seen.has(env.eventId)) return { kind: "consumed" };
     // §3.4 (rev.2 I6, N22): a received event this Host holds already (after a restart `seen` is
     // empty) is consumed by one key read — no write, no metadata update, no publication.
     if (opts.received && this.store.replication.holds(env.eventId)) {
@@ -6057,6 +6096,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // §3.5: with retention on, an event older than the horizon for a Thread unknown here is refused,
     // never staged (a creation is exempt: a long-lived Thread joined late must still be built).
     if (this.orphanExpired(env)) return { kind: "rejected", code: "orphan_expired" };
+    // §4.5 (rev.8, rev.9 CRIT-A/CRIT-B): on `fromRoot` and `fromChildPlain` a log entry whose Thread is
+    // absent here (or under repair) is an orphan — before `noteHostSeen` and the evidence checks, which
+    // would stage it or refuse it and let the position pass it. Nothing is written or remembered.
+    if (this.isLogOrphan(env, opts.log)) return { kind: "orphan" };
     // v4-20: any event a Host emitted is news from it — but a replayed old event is not fresh news,
     // so the time is the earlier of now and the event's own time (throttled, never moves back).
     this.noteHostSeen(env.host, false, Math.min(Date.now(), env.at));
@@ -6113,7 +6156,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // (a reply that arrived before its creation). It is never remembered as seen, so a later
       // delivery after the creation lands. An authenticated (TLS) one waits for its Order in
       // `pending_events` (ADR-0009); a plaintext one is refused, to come again in causal order.
-      if (opts.from?.hostIdentity) {
+      // §4.5: an orphan repair's history that still has no Thread (its sender lacks the creation) is
+      // refused, never staged: nothing would ever bring the Order it waits for.
+      if (opts.from?.hostIdentity && !opts.log?.history) {
         this.store.stagePendingEvent(env, { kind: "order", id: env.orderId });
         return { kind: "staged" };
       }

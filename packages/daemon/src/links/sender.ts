@@ -1,4 +1,4 @@
-import { LogPageParams, type LogMode } from "@cafe/protocol";
+import { LogPageParams, LogPriorParams, type LogMode } from "@cafe/protocol";
 import type { Peer, SyncReply } from "@cafe/protocol/peer";
 import type { JournalRow, LogIdentity, Store } from "../store.ts";
 import type { RelevanceEntry } from "../store/thread-hosts.ts";
@@ -156,6 +156,51 @@ export class LogSender {
     const prior = page.prior?.length ? `,"prior":[${page.prior.join(",")}]` : "";
     const cursor = page.priorCursor ? `,"priorCursor":${JSON.stringify(page.priorCursor)}` : "";
     reply.raw(`${head},"upTo":${page.upTo},"entries":[${page.entries.join(",")}]${prior}${cursor},"done":${page.done}}`);
+  }
+
+  /**
+   * `log/prior` (§4.5, rev.8), registered with `Peer.handleSync`: a piece of an orphan Thread's history
+   * — every row below `before` in `seq` order, whatever its origin (I-2: the receiver may have pruned
+   * its own). Reads committed rows only and leaves the sending state alone. On `fromRoot` only a Thread
+   * the receiver takes part in is handed out; an empty answer always says `none` (rev.9 final MINOR).
+   */
+  handlePrior(peer: Peer, raw: unknown, reply: SyncReply): void {
+    if (peer.isClosed) return;
+    const link = this.links.get(peer);
+    if (!link) return reply.error("not_ready", "the link is not ready yet");
+    if (this.deps.store.inTransaction) {
+      setImmediate(() => {
+        if (this.links.get(peer) === link) this.handlePrior(peer, raw, reply);
+      });
+      return;
+    }
+    const parsed = LogPriorParams.safeParse(raw);
+    if (!parsed.success) return reply.error("bad_request", "invalid log/prior request");
+    const params = parsed.data;
+    if (params.mode !== link.mode) return reply({ gen: params.gen, error: "mode_mismatch" });
+    const head = `{"gen":${params.gen},"threadId":${JSON.stringify(params.threadId)}`;
+    const none = `${head},"entries":[],"done":true,"none":true}`;
+    if (params.id !== this.deps.store.logIdentity().id) return reply.raw(`${head},"entries":[],"done":false,"mismatch":true}`);
+    // rev.9 I-2: a TLS child's Root cannot take another origin's rows from it; nothing to hand out.
+    if (link.mode === "fromChildTls") return reply.raw(none);
+    if (link.mode === "fromRoot" && this.deps.store.logScan.sinceOf(params.threadId, link.peerKeys) === null) return reply.raw(none);
+    const afterSeq = decodePriorCursor(params.cursor)?.seq ?? 0;
+    const rows: string[] = [];
+    let bytes = 0;
+    let lastSeq = afterSeq;
+    let done = true;
+    for (const row of this.deps.store.logScan.threadRows(params.threadId, params.before, afterSeq)) {
+      const size = Buffer.byteLength(row.json);
+      if (rows.length && bytes + size > LOG_BYTES) {
+        done = false;
+        break;
+      }
+      bytes += size;
+      rows.push(encodeEntry(row.rowid, row.origin, row.originSeq, row.json));
+      lastSeq = row.seq;
+    }
+    if (!rows.length) return reply.raw(none);
+    reply.raw(`${head},"entries":[${rows.join(",")}],"cursor":${JSON.stringify(encodePriorCursor(params.threadId, lastSeq))},"done":${done}}`);
   }
 
   /**

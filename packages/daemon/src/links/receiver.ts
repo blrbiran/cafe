@@ -60,10 +60,36 @@ export interface ReceiveLink {
   readonly peer: Peer;
   readonly record: LogRecord;
   state: "idle" | "paging" | "live";
-  /** A `log/page` is in flight (at most one per link, I9). */
+  /** A `log/page` or `log/prior` is in flight (at most one per link, I9). */
   inflight: boolean;
   retry?: ReturnType<typeof setTimeout>;
+  /** §4.5: an orphan repair round under way (the position waits before the first orphan). */
+  repair?: RepairRound;
+  /** §4.5 (rev.9 m1): Threads whose history could not build them, for this connection and sender log. */
+  unresolved: Set<string>;
+  unresolvedLog: string | null;
+  /** §4.5 (rev.9 m-a): Threads this connection finished repairing (another link's mark no longer holds them). */
+  repaired: Set<string>;
+  /** §4.5 (rev.9 m2): where a Thread's history stopped when a round ran out of budget, to go on from. */
+  repairCursors: Map<string, string>;
 }
+
+/** §4.5: one round of orphan repair — up to 8 Threads, 4 MiB of history. */
+interface RepairRound {
+  queue: Array<{ threadId: string; before: number }>;
+  bytes: number;
+  startedAt: number;
+}
+
+/** §4.5: what applying a page or frame came to. */
+type Applied = "ok" | "retry" | { orphans: Array<{ threadId: string; before: number }> };
+
+/** §4.5: Threads fetched per repair round. */
+export const ORPHAN_FETCH = 8;
+/** §4.5 (rev.9 m2): history bytes per repair round. */
+export const REPAIR_ROUND_BYTES = 4 * 1024 * 1024;
+/** §4.5 (rev.9 CRIT-B): at most this many repair marks; no new repair starts past it. */
+export const REPAIR_MAX = 1024;
 
 export interface LogReceiverDeps {
   store: Store;
@@ -73,6 +99,13 @@ export interface LogReceiverDeps {
   classify(error: unknown): FailureClass;
   /** A skipped poison event, for the health counters. */
   skipped?(code: string): void;
+  /**
+   * §4.5: whether an entry not applied yet would be an orphan (the same judgment `apply` makes, without
+   * writing), to gather a page's orphan Threads after the first one.
+   */
+  wouldOrphan?(env: ThreadEnvelope, ctx: ApplyContext): boolean;
+  /** §4.5: an orphan whose Thread its sender cannot build either went past (`replication.orphan_unresolved`). */
+  unresolvedOrphan?(): void;
   log?: (message: string) => void;
   now?: () => number;
   retryMs?: number;
@@ -141,11 +174,33 @@ export class LogReceiver {
    */
   attach(peer: Peer, peerKey: string, mode: LogMode): ReceiveLink {
     this.detach(peer);
-    const link: ReceiveLink = { peer, record: this.record(peerKey, mode), state: "idle", inflight: false };
+    const fresh = !this.records.has(keyOf(peerKey, mode));
+    const record = this.record(peerKey, mode);
+    const link: ReceiveLink = { peer, record, state: "idle", inflight: false, unresolved: new Set(), unresolvedLog: record.logId, repaired: new Set(), repairCursors: new Map() };
     this.links.set(peer, link);
-    this.toPaging(link);
+    // §4.5 (rev.9 CRIT-B): a role swap made a record in a new mode: this peer's marks move to it (the
+    // next row of each Thread restarts its repair; the new record is at 0, so no resume).
+    if (fresh) {
+      for (const other of ["fromRoot", "fromChildTls", "fromChildPlain"] as const) {
+        if (other !== mode) this.deps.store.rekeyRepairs(peerKey, other, mode);
+      }
+    }
+    // §4.5 (rev.9 supplement 2): a repair this link began and was cut off (a disconnect) goes on at
+    // once — only while its record has not been moved back since the mark was written.
+    const resume = this.deps.store.repairMarks().filter((m) => {
+      if (m.peer !== peerKey || m.mode !== mode || record.pos <= 0) return false;
+      const memo = this.markMemo.get(`${m.threadId}\u0000${keyOf(peerKey, mode)}`);
+      return !!memo && memo.gen === record.gen && memo.logId === record.logId;
+    });
+    if (resume.length) {
+      link.state = "paging";
+      this.startRepair(link, resume.slice(0, ORPHAN_FETCH).map((m) => ({ threadId: m.threadId, before: record.pos + 1 })));
+    } else this.toPaging(link);
     return link;
   }
+
+  /** §4.5: the `gen` and log id a record had when this run wrote a repair mark for it (memory only). */
+  private readonly markMemo = new Map<string, { gen: number; logId: string | null }>();
 
   detach(peer: Peer): void {
     const link = this.links.get(peer);
@@ -202,6 +257,7 @@ export class LogReceiver {
       ...(record.logId !== null && record.pos > 0 ? { id: record.logId } : {}),
       ...(record.logId !== null && record.pos > 0 && record.epoch ? { epoch: record.epoch } : {}),
       ...(record.priorCursor ? { priorCursor: record.priorCursor } : {}),
+      ...(record.ownOrigin ? { includeOwnOrigin: true as const } : {}),
     };
     link.inflight = true;
     link.peer.requestSync("log/page", params, (error, result) => this.onPage(link, params.gen, params.after, error, result), this.deps.requestTimeoutMs ?? 30_000);
@@ -245,20 +301,32 @@ export class LogReceiver {
       record.logId = page.id;
       this.touch(record);
     }
+    if (link.unresolvedLog !== record.logId) {
+      // rev.9 m1: what could not be built from one sender log says nothing about another.
+      link.unresolved.clear();
+      link.unresolvedLog = record.logId;
+    }
     if (!sameEpoch(record.epoch, epoch)) {
       record.epoch = epoch;
       this.touch(record);
     }
     const applied = this.applyEntries(link, page.entries as LogEntry[], page.upTo, Array.isArray(page.prior) ? page.prior : []);
     // §4.5 (rev.3 M5): the cursor of a history cut before its join moves with the position it belongs to.
-    const cursor = applied && typeof page.priorCursor === "string" ? page.priorCursor : applied ? null : record.priorCursor;
+    const cursor = applied === "ok" && typeof page.priorCursor === "string" ? page.priorCursor : applied === "ok" ? null : record.priorCursor;
     if (cursor !== record.priorCursor) {
       record.priorCursor = cursor;
       this.touch(record);
     }
     record.pagesSinceWrite++;
+    if (applied === "ok" && page.done && record.ownOrigin) {
+      // §4.4 (rev.7 M10): the round that asked for this Host's own origin is through; cleared with the
+      // position it reached, in the same write.
+      record.ownOrigin = false;
+      this.touch(record);
+    }
     this.persist(record);
-    if (!applied) return this.retryLater(link);
+    if (applied === "retry") return this.retryLater(link);
+    if (applied !== "ok") return this.startRepair(link, applied.orphans);
     if (page.done) {
       link.state = "live";
       return;
@@ -286,10 +354,113 @@ export class LogReceiver {
     if (frame.after !== record.pos) return this.toPaging(link);
     const applied = this.applyEntries(link, Array.isArray(frame.entries) ? frame.entries : [], frame.upTo, Array.isArray(frame.prior) ? frame.prior : []);
     this.persist(record);
-    if (!applied) {
-      link.state = "paging";
-      this.retryLater(link);
+    if (applied === "ok") return;
+    link.state = "paging";
+    if (applied === "retry") this.retryLater(link);
+    else this.startRepair(link, applied.orphans);
+  }
+
+  /**
+   * §4.5: a repair round. The position waits before the first orphan while each orphan Thread's
+   * history below it is fetched (`log/prior`, every origin) and applied, one Thread after the other;
+   * then the page is asked again from the held position, where those rows are no longer orphans.
+   */
+  private startRepair(link: ReceiveLink, orphans: Array<{ threadId: string; before: number }>): void {
+    link.state = "paging";
+    link.repair = { queue: orphans.slice(0, ORPHAN_FETCH), bytes: 0, startedAt: this.now() };
+    this.nextRepair(link);
+  }
+
+  /** The round is over (done, out of budget, or failed): page again from the held position. */
+  private endRepair(link: ReceiveLink, retry: boolean): void {
+    link.repair = undefined;
+    if (!this.current(link)) return;
+    link.state = "paging";
+    if (retry) return this.retryLater(link);
+    setImmediate(() => {
+      if (this.current(link) && link.state === "paging" && !link.repair) this.request(link);
+    });
+  }
+
+  private nextRepair(link: ReceiveLink): void {
+    const round = link.repair;
+    if (!round || !this.current(link)) return;
+    const item = round.queue[0];
+    if (!item || round.bytes > REPAIR_ROUND_BYTES) return this.endRepair(link, false);
+    const { store } = this.deps;
+    if (!store.repairMarked(item.threadId) && store.repairCount >= REPAIR_MAX) {
+      // rev.9 supplement 3: at the cap no repair starts; the orphan keeps the position (health shows it).
+      this.deps.log?.(`orphan repair of ${item.threadId} from ${link.record.peer} waits: ${REPAIR_MAX} repairs under way`);
+      return this.endRepair(link, true);
     }
+    const record = link.record;
+    const cursor = link.repairCursors.get(item.threadId);
+    const params = {
+      mode: record.mode, gen: record.gen, id: record.logId, ...(record.epoch ? { epoch: record.epoch } : {}),
+      threadId: item.threadId, before: item.before, ...(cursor ? { cursor } : {}),
+    };
+    link.inflight = true;
+    link.peer.requestSync("log/prior", params, (error, result) => this.onPrior(link, params.gen, item, error, result), this.deps.requestTimeoutMs ?? 30_000);
+  }
+
+  private onPrior(link: ReceiveLink, gen: number, item: { threadId: string; before: number }, error: RpcError | undefined, res: any): void {
+    link.inflight = false;
+    if (!this.current(link) || link.repair?.queue[0] !== item) return;
+    const record = link.record;
+    if (error) {
+      this.deps.log?.(`log/prior from ${record.peer} failed: ${error.message}`);
+      return this.endRepair(link, true);
+    }
+    if (res?.error === "mode_mismatch") {
+      this.detach(link.peer);
+      link.peer.close();
+      return;
+    }
+    // rev.8 I-4: an answer for a position that moved since, or about another Thread, is not applied.
+    if (res?.gen !== record.gen || gen !== record.gen || res?.threadId !== item.threadId || !Array.isArray(res?.entries)) return this.endRepair(link, true);
+    // Another log than the position reads: the page will say so (mismatch) and reset it.
+    if (res.mismatch) return this.endRepair(link, false);
+    const round = link.repair!;
+    const { store } = this.deps;
+    const entries = res.entries as LogEntry[];
+    round.bytes += Buffer.byteLength(JSON.stringify(entries));
+    const ids = entries.map((e) => e?.env?.eventId).filter((id): id is string => typeof id === "string");
+    const held = ids.length ? store.logScan.held(ids) : new Set<string>();
+    const ctx = this.ctx(link, { history: true });
+    // One unit (rev.9 CRIT-B): the block's events share the open group with the mark (written with
+    // the first block, so a crash after the creation commits leaves the Thread marked) or, with the
+    // last block, the deletion of every mark of the Thread.
+    // A last block that fails halfway must leave the mark too, so every block with rows writes it.
+    if (entries.length) {
+      store.group(() => store.markRepair(item.threadId, record.peer, record.mode, this.now()));
+      this.markMemo.set(`${item.threadId}\u0000${keyOf(record.peer, record.mode)}`, { gen: record.gen, logId: record.logId });
+    }
+    for (const entry of entries) {
+      if (!entry?.env || typeof entry.env.eventId !== "string" || held.has(entry.env.eventId)) continue;
+      if (this.applyOne(link, entry, ctx) === "retry") return this.endRepair(link, true);
+    }
+    if (!res.done) {
+      if (typeof res.cursor === "string") link.repairCursors.set(item.threadId, res.cursor);
+      if (round.bytes > REPAIR_ROUND_BYTES) return this.endRepair(link, false);
+      return this.nextRepair(link);
+    }
+    // rev.9 quick-check CRIT: an empty `done` below position 1 proves nothing, unless the sender says
+    // it holds no row of the Thread there (`none`).
+    if (entries.length || item.before > 1 || res.none === true) {
+      store.group(() => store.finishRepair(item.threadId));
+      this.markMemo.delete(`${item.threadId}\u0000${keyOf(record.peer, record.mode)}`);
+      link.repaired.add(item.threadId);
+    }
+    link.repairCursors.delete(item.threadId);
+    // rev.9 m1: still no Thread after its whole history: a true orphan, passed for this connection.
+    if (!store.threads.exists(item.threadId)) link.unresolved.add(item.threadId);
+    round.queue.shift();
+    this.nextRepair(link);
+  }
+
+  /** §4.9 (rev.9 m2): the repair a link is in, if any. */
+  repairing(link: ReceiveLink): { threads: number; sinceMs: number } | undefined {
+    return link.repair ? { threads: link.repair.queue.length, sinceMs: this.now() - link.repair.startedAt } : undefined;
   }
 
   /**
@@ -297,36 +468,65 @@ export class LogReceiver {
    * events are found by one batched read and skipped. A retryable failure stops at the entry before
    * it (false); an event of the "other" class failing five times in a row is skipped as poison.
    */
-  private applyEntries(link: ReceiveLink, entries: LogEntry[], upTo: number, prior: readonly LogPriorBlock[] = []): boolean {
+  private applyEntries(link: ReceiveLink, entries: LogEntry[], upTo: number, prior: readonly LogPriorBlock[] = []): Applied {
     const record = link.record;
     const ids: string[] = [];
     for (const block of prior) for (const e of Array.isArray(block?.entries) ? block.entries : []) if (typeof e?.env?.eventId === "string") ids.push(e.env.eventId);
     for (const e of entries) if (typeof e?.env?.eventId === "string") ids.push(e.env.eventId);
     const held = ids.length ? this.deps.store.logScan.held(ids) : new Set<string>();
+    const valid = (entry: LogEntry | undefined): entry is LogEntry => !!entry?.env && typeof entry.env.eventId === "string";
     // §4.5: a join's history first. Its rows lie before the join, mostly below the position, so they
-    // move nothing; any retryable failure leaves the position at `after` and the whole page or frame
-    // comes again (rev.2 I7), the rows already applied then held.
+    // move nothing; any retryable failure — or an orphan, whose Thread is repaired first — leaves the
+    // position at `after` and the whole page or frame comes again (rev.2 I7), the rows applied then held.
     for (const block of prior) {
       if (typeof block?.threadId !== "string" || !Array.isArray(block.entries)) continue;
-      const ctx: ApplyContext = { mode: record.mode, joinAt: typeof block.joinAt === "number" ? block.joinAt : 0 };
+      const ctx = this.ctx(link, { joinAt: typeof block.joinAt === "number" ? block.joinAt : 0 });
       for (const entry of block.entries) {
-        if (!entry?.env || typeof entry.env.eventId !== "string" || held.has(entry.env.eventId)) continue;
-        if (this.applyOne(link, entry, ctx) === "retry") return false;
+        if (!valid(entry) || held.has(entry.env.eventId)) continue;
+        const result = this.applyOne(link, entry, ctx);
+        if (result === "retry") return "retry";
+        if (result === "orphan") return { orphans: [{ threadId: entry.env.threadId, before: entry.pos }] };
       }
     }
-    for (const entry of entries) {
-      const env = entry?.env;
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i]!;
       if (typeof entry?.pos !== "number" || entry.pos <= record.pos) continue;
-      if (!env || typeof env.eventId !== "string" || held.has(env.eventId)) {
+      if (!valid(entry) || held.has(entry.env.eventId)) {
         record.pos = entry.pos;
         continue;
       }
-      if (this.applyOne(link, entry, { mode: record.mode }) === "retry") return false;
+      const result = this.applyOne(link, entry, this.ctx(link));
+      if (result === "retry") return "retry";
+      if (result === "orphan") {
+        // rev.8 (M-8): nothing after the first orphan is applied, not even another Thread's rows, so
+        // the orphan's history lands before them; they come again, held ones skipped.
+        this.touch(record);
+        return { orphans: this.orphansFrom(link, entries, i, held) };
+      }
       record.pos = entry.pos;
     }
     if (upTo > record.pos) record.pos = upTo;
     this.touch(record);
-    return true;
+    return "ok";
+  }
+
+  private ctx(link: ReceiveLink, extra: Partial<ApplyContext> = {}): ApplyContext {
+    return { mode: link.record.mode, repaired: link.repaired, ...extra };
+  }
+
+  /**
+   * §4.5 step 3: the distinct orphan Threads from the first orphan on (at most 8), each with the
+   * position of its first orphan row as `before`.
+   */
+  private orphansFrom(link: ReceiveLink, entries: readonly LogEntry[], first: number, held: ReadonlySet<string>): Array<{ threadId: string; before: number }> {
+    const out = new Map<string, number>([[entries[first]!.env.threadId, entries[first]!.pos]]);
+    const ctx = this.ctx(link);
+    for (let i = first + 1; i < entries.length && out.size < ORPHAN_FETCH; i++) {
+      const env = entries[i]?.env;
+      if (!env || typeof env.eventId !== "string" || held.has(env.eventId) || out.has(env.threadId) || link.unresolved.has(env.threadId)) continue;
+      if (this.deps.wouldOrphan?.(env, ctx)) out.set(env.threadId, entries[i]!.pos);
+    }
+    return [...out].map(([threadId, before]) => ({ threadId, before }));
   }
 
   /**
@@ -334,7 +534,7 @@ export class LogReceiver {
    * retryable failure stops the link before it. An event of the "other" class failing five times in a
    * row is skipped as poison (by eventId, rev.2 I7).
    */
-  private applyOne(link: ReceiveLink, entry: LogEntry, ctx: ApplyContext): "done" | "retry" {
+  private applyOne(link: ReceiveLink, entry: LogEntry, ctx: ApplyContext): "done" | "retry" | "orphan" {
     const record = link.record;
     const env = entry.env;
     if (this.poisoned.has(env.eventId)) {
@@ -345,8 +545,13 @@ export class LogReceiver {
     if (env.originHost === undefined && typeof entry.originHost === "string") env.originHost = entry.originHost;
     if (env.originSeq === undefined && typeof entry.originSeq === "number") env.originSeq = entry.originSeq;
     try {
-      this.deps.apply(env, link.peer, ctx);
+      const outcome = this.deps.apply(env, link.peer, ctx);
       this.failures.delete(env.eventId);
+      if (outcome.kind !== "orphan") return "done";
+      // rev.9 m1: a Thread its sender could not build either goes past for the rest of the connection.
+      if (!link.unresolved.has(env.threadId)) return "orphan";
+      this.deps.skipped?.("orphan");
+      this.deps.unresolvedOrphan?.();
       return "done";
     } catch (error) {
       const failure = this.deps.classify(error);

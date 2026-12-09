@@ -2087,11 +2087,12 @@ export class Store {
    * move to the new one, in one write.
    */
   rekeyRepairs(peer: string, from: LinkMode, to: LinkMode): number {
-    const moving = this.repairMarks().filter((m) => m.peer === peer && m.mode === from);
-    if (!moving.length) return 0;
+    if (!this.repairMarks().some((m) => m.peer === peer && m.mode === from)) return 0;
+    const moving = this.threadRepairs.all().filter((m) => m.peer === peer && m.mode === from);
     this.transaction(() => {
       for (const m of moving) {
-        this.threadRepairs.add(m.threadId, peer, to, Date.now());
+        // The repair keeps its start: moving a mark does not extend its expiry.
+        this.threadRepairs.add(m.threadId, peer, to, m.startedAt);
         this.threadRepairs.remove(m.threadId, peer, from);
       }
     });

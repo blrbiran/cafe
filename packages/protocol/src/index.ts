@@ -1019,6 +1019,27 @@ export const LogPageParams = z.object({
 });
 export type LogPageParams = z.infer<typeof LogPageParams>;
 /**
+ * §4.5 (rev.8): an orphan repair — every row of `threadId` below rowid `before` in the sender's log, in
+ * its `seq` order, after `cursor` (the last `seq` of the previous piece).
+ */
+export const LogPriorParams = z.object({
+  mode: LogMode,
+  gen: z.number().int().nonnegative(),
+  id: z.string().min(1).nullable().optional(),
+  epoch: LogEpoch.optional(),
+  threadId: z.string().min(1),
+  before: z.number().int().nonnegative(),
+  cursor: z.string().optional(),
+});
+export type LogPriorParams = z.infer<typeof LogPriorParams>;
+/**
+ * §4.5: a piece of a Thread's history (≤ 1 MiB, at least one row unless empty). `none` (rev.9 final
+ * MINOR): the sender holds no (more) row of the Thread there; `mismatch`: `id` is not this log.
+ */
+export type LogPriorResult =
+  | { gen: number; threadId: string; entries: LogEntry[]; cursor?: string; done: boolean; none?: true; mismatch?: true }
+  | { gen: number; error: "mode_mismatch" };
+/**
  * §4.4: a page. `epoch` is absent while the sender has never opened one (rev.7 I1); `mismatch` says the
  * request's identity is not a prefix of this log (the receiver starts again from 0). `upTo` is the last
  * rowid scanned, also with no entries. `{ error: "mode_mismatch" }` (rev.8 M-11) closes the link.
@@ -1610,6 +1631,8 @@ export const Methods = {
   logPage: "log/page",
   /** Host ↔ Host (protocol 5, #319 v16 §4.3): one commit's entries of the sender's log, to a live receiver. */
   logAppend: "log/append",
+  /** Host ↔ Host (protocol 5, #319 v16 §4.5): the receiver fetches an orphan Thread's history. */
+  logPrior: "log/prior",
   /** Child → Root: batch task-state projection for one visible list page. */
   threadTaskStatuses: "thread/task-statuses",
   registrySnapshot: "registry/snapshot",

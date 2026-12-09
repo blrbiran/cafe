@@ -114,6 +114,15 @@ export function logApply(store: Store, onApply?: (env: ThreadEnvelope) => void) 
   };
 }
 
+/** `logApply`'s orphan judgment without writing (the receiver's `wouldOrphan`). */
+export function logWouldOrphan(store: Store) {
+  return (env: ThreadEnvelope, ctx: ApplyContext): boolean => {
+    if (store.replication.holds(env.eventId) || ctx.history || ctx.mode === "fromChildTls" || env.event.type === "order.created") return false;
+    if (store.tombstoned(env)) return false;
+    return !store.threads.exists(env.threadId) || (store.repairMarked(env.threadId) && !ctx.repaired?.has(env.threadId));
+  };
+}
+
 /** Apply a received event straight into a Store (the daemon's apply path without its checks). */
 export function storeApply(store: Store) {
   return (env: ThreadEnvelope) => {
