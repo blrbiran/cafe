@@ -197,7 +197,15 @@ describe("catching up after the child was away (#319 v16 §4.4, §4.7)", () => {
     // The Root's rows of the Order so far reached the child (its position moved) before it stops.
     await waitFor(() => (child.daemon.logReceiver.all().find((r) => r.mode === "fromRoot")?.pos ?? 0) > 0, 10_000);
     c.close();
+    const stoppedAt = Date.now();
     await child.stop();
+    // §4.9 (rev.8 M-5): the Root lists the child's inbound record while it is away — offline, with the
+    // time its link was last up, and its position.
+    await waitFor(() => root.daemon.replicationHealth().links.inbound.some((l) => l.peer === "cchild" && l.state === "offline"));
+    const away = root.daemon.replicationHealth().links.inbound.find((l) => l.peer === "cchild")!;
+    expect(away).toMatchObject({ mode: "fromChildPlain", stalled: false });
+    expect(away.pos).toBeGreaterThan(0);
+    expect(away.lastOnlineAt).toBeGreaterThanOrEqual(stoppedAt - 1000);
     const saved = child.daemon.logReceiver.all().find((r) => r.mode === "fromRoot");
     expect(saved?.pos).toBeGreaterThan(0);
     release();

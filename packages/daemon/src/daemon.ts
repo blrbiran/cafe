@@ -545,7 +545,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** #319 v16 §3.4: the outcomes of received events that are not stored (health; §4.9's names). */
   private readonly replicationStats = {
     skipped: new Map<string, number>(),
-    /** Retryable failures per link (protocol 4: the pull retries; nothing holds a position). */
+    /** Retryable failures per link (counted; the link's position holds and it retries, §4.6). */
     stalled: new Map<string, number>(),
     pendingFull: 0,
     pendingExpired: 0,
@@ -5802,7 +5802,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.replicationStats.skipped.set(code, (this.replicationStats.skipped.get(code) ?? 0) + 1);
   }
 
-  /** #319 v16 §3.4/§4.9: the replication counters `/api/health` shows (stage 1: protocol 4). */
+  /**
+   * #319 v16 §3.4, §4.9: replication in `/api/health` — the outcome counters and the per-link log
+   * state: outbound (mode, state, what the peer confirmed, `behind` as a rowid estimate), inbound for
+   * every `log_received` record, offline peers too (`lastOnlineAt`: this run's link, else when this
+   * Host last saw the peer), and the repair marks.
+   */
   replicationHealth() {
     return {
       skipped: Object.fromEntries(this.replicationStats.skipped),
@@ -5811,11 +5816,21 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       pendingExpired: this.replicationStats.pendingExpired,
       orphanUnresolved: this.replicationStats.orphanUnresolved,
       repairExpired: this.replicationStats.repairExpired,
-      // §4.9 (rev.7 I4): per-link log state replaces per-(Thread, origin) lag (step 6 completes it).
-      links: { outbound: this.logSender?.health() ?? [], inbound: this.logReceiver?.health() ?? [], repairMarks: this.store.repairCount },
+      // §4.9 (rev.7 I4): per-link log state replaces per-(Thread, origin) lag.
+      links: {
+        outbound: this.logSender?.health() ?? [],
+        inbound: (this.logReceiver?.health() ?? []).map((link) => (link.state !== "offline" || link.lastOnlineAt !== undefined ? link : { ...link, ...this.peerLastSeen(link.peer) })),
+        repairMarks: this.store.repairCount,
+      },
       originSeqReused: this.store.originSeqReused,
       afterCommitFailed: this.replicationStats.afterCommitFailed,
     };
+  }
+
+  /** §4.9: when this Host last saw a log peer (its key is a hostId on TLS, a name on plaintext). */
+  private peerLastSeen(peer: string): { lastOnlineAt?: number } {
+    const at = this.mirrors.seenAt(this.store.hosts.getHostIdentity(peer)?.host ?? peer);
+    return at === undefined ? {} : { lastOnlineAt: at };
   }
 
   private writeRecordedEvent(env: ThreadEnvelope, opts: RecordEventOptions, witness?: AssignmentAppendWitness): WrittenEvent | RecordOutcome {

@@ -133,3 +133,23 @@ describe("log position persistence (#319 v16 §4.7)", () => {
     r.stop();
   });
 });
+
+describe("inbound links in health (#319 v16 §4.9 rev.8 M-5)", () => {
+  it("lists every record, offline ones too, with the time its link was last up in this run", async () => {
+    const root = open("root", true);
+    commit(root, created("T", "c1"), replied("T", "root"));
+    const child = open("c1");
+    child.transaction(() => child.logReceived.put({ peer: "gone", logId: "G", mode: "fromRoot", epochN: null, epochRun: null, pos: 7, priorCursor: null, ownOrigin: false }));
+    let clock = 5_000;
+    const { r, l, recv } = link(root, child, { now: () => clock });
+    await waitFor(() => recv.state === "live");
+    const byPeer = () => Object.fromEntries(r.health().map((h) => [h.peer, h]));
+    // A record from disk whose peer has not connected in this run: offline, no time known here.
+    expect(byPeer().gone).toEqual({ peer: "gone", mode: "fromRoot", state: "offline", pos: 7, stalled: false, ownOrigin: false });
+    expect(byPeer().root).toMatchObject({ state: "live", stalled: false });
+    expect(byPeer().root).not.toHaveProperty("lastOnlineAt");
+    clock = 9_000;
+    r.detach(l.b);
+    expect(byPeer().root).toMatchObject({ state: "offline", lastOnlineAt: 9_000 });
+  });
+});

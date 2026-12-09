@@ -1625,7 +1625,11 @@ export const Methods = {
   orderCancel: "order/cancel",
   orderRelay: "order/relay",
   threadEvent: "thread/event",
-  /** Host ↔ Host (protocol 4, #319 v14 §3.C′): the events one commit publishes to a Host, as one frame `{events}`. */
+  /**
+   * Host ↔ Host (protocol 4, #319 v14 §3.C′): batched events `{events}`. Protocol 5 (#319 v16 §3.2,
+   * §4.11): live-only events only (heartbeats; a direct link's best-effort push) — stored events
+   * travel the log (`log/append`, `log/page`).
+   */
   threadEvents: "thread/events",
   /** Host ↔ Host (protocol 5, #319 v16 §4.4): the receiver asks the sender for one page of its log. */
   logPage: "log/page",

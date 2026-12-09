@@ -40,6 +40,8 @@ export interface LogRecord {
   version: number;
   writtenAt: number;
   pagesSinceWrite: number;
+  /** §4.9 (rev.8 M-5): when a link of this record was last up (memory only; set on attach and detach). */
+  lastOnlineAt?: number;
 }
 
 /**
@@ -88,6 +90,19 @@ interface RepairRound {
   startedAt: number;
   /** Any history came, or any Thread finished, in this round (step-3 review L2: no progress waits 2 s). */
   progress: boolean;
+}
+
+/** §4.9: one incoming link in `/api/health` (`replication.links.inbound`). */
+export interface LinkHealth {
+  peer: string;
+  mode: LogMode;
+  state: "offline" | "idle" | "paging" | "live";
+  pos: number;
+  stalled: boolean;
+  repairing?: { threads: number; sinceMs: number };
+  ownOrigin: boolean;
+  /** Offline only: when its link was last up (ms). */
+  lastOnlineAt?: number;
 }
 
 /** §4.5: what applying a page or frame came to. */
@@ -190,6 +205,7 @@ export class LogReceiver {
     this.detach(peer);
     const fresh = !this.records.has(keyOf(peerKey, mode));
     const record = this.record(peerKey, mode);
+    record.lastOnlineAt = this.now();
     const link: ReceiveLink = {
       peer, record, state: "idle", inflight: false, unresolved: new Set(), unresolvedLog: record.logId, repaired: new Set(), repairCursors: new Map(),
       wroteHistory: new Set(), recentlyRepaired: new Set(),
@@ -225,6 +241,7 @@ export class LogReceiver {
   detach(peer: Peer): void {
     const link = this.links.get(peer);
     if (!link) return;
+    link.record.lastOnlineAt = this.now();
     clearTimeout(link.retry);
     this.links.delete(peer);
   }
@@ -552,10 +569,11 @@ export class LogReceiver {
 
   /**
    * §4.9 (rev.8 M-5, rev.9 m2): every incoming record, offline peers too — state, position, whether a
-   * retry holds it (`stalled`; a repair longer than 60 s counts too), the repair under way and whether
-   * an own-origin round runs.
+   * retry holds it (`stalled`: a failed or refused request waiting for its retry, or a repair longer
+   * than 60 s), the repair under way and whether an own-origin round runs. An offline record says when
+   * its link was last up in this run (`lastOnlineAt`; the daemon fills in older ones).
    */
-  health(): Array<{ peer: string; mode: LogMode; state: "offline" | "idle" | "paging" | "live"; pos: number; stalled: boolean; repairing?: { threads: number; sinceMs: number }; ownOrigin: boolean }> {
+  health(): Array<LinkHealth> {
     const online = new Map<LogRecord, ReceiveLink>();
     for (const link of this.links.values()) online.set(link.record, link);
     return this.all().map((record) => {
@@ -566,6 +584,7 @@ export class LogReceiver {
         stalled: !!link && (!!link.retry || (repairing?.sinceMs ?? 0) > REPAIR_STALLED_MS),
         ...(repairing ? { repairing } : {}),
         ownOrigin: record.ownOrigin,
+        ...(!link && record.lastOnlineAt !== undefined ? { lastOnlineAt: record.lastOnlineAt } : {}),
       };
     });
   }
