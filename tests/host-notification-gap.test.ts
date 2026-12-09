@@ -10,7 +10,7 @@ import { startEnrolledChild } from "./tls-helpers.ts";
 it.each(["plaintext", "tls"] as const)("observes the legacy one-way close gap on all Host routes (%s)", async (mode) => {
   const homes = Array.from({ length: 3 }, () => mkdtempSync(join(tmpdir(), "cafe-host-notify-gap-")));
   const cleanup: Array<() => void | Promise<void>> = [];
-  const timing = { ...FAST, ackTimeoutMs: 8000, heartbeatIntervalMs: 15_000 };
+  const timing = { ...FAST, heartbeatIntervalMs: 15_000 };
   try {
     const root = await startDaemon("gap-root", { home: homes[0], mode: "root", bind: "127.0.0.1", timing,
       config: { security: mode === "tls" ? { mode, tls: { port: 0 } } : { mode } } });

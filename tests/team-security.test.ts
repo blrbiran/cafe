@@ -6,7 +6,7 @@ import { WebSocket } from "ws";
 import { Peer } from "@cafe/protocol/peer";
 import { CafeClient } from "@cafe/protocol/client";
 import type { Router } from "../packages/daemon/src/router.ts";
-import { barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
+import { FAST, SHORT, barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 import { rootChild } from "./harness/pair.ts";
 
 // The v4-11 review found four authorization gaps. Each test here fails on the batch as shipped.
@@ -318,7 +318,8 @@ describe("late delivered replies", () => {
         return { targets: [byName.get("alpha")!], mode: "unicast" as const, reason: "primary with fallbacks", router: "rules" as const, candidates: [byName.get("beta")!, byName.get("charlie")!] };
       },
     };
-    const d = await startDaemon("late-decline", { mode: "root", router, timing: { ...(await import("./helpers.ts")).FAST, unicastDeadlineMs: 5000 } });
+    // alpha never acks: the ack lease that fails it is the short one.
+    const d = await startDaemon("late-decline", { mode: "root", router, timing: { ...FAST, ackTimeoutMs: SHORT.ackTimeoutMs, unicastDeadlineMs: 5000 } });
     cleanup.push(d.stop);
     const a = new CafeClient({ daemon: d.addr });
     const alphaRecord = await a.connect(alpha);
@@ -347,7 +348,8 @@ describe("late delivered replies", () => {
   });
 
   it("recovers a failed target while another collect-all target keeps the Order open", async () => {
-    const d = await startDaemon("late-reply", { mode: "root", timing: { ...(await import("./helpers.ts")).FAST, broadcastDeadlineMs: 5000 } });
+    // "late" acks and never heartbeats: the lease that fails it is the short one.
+    const d = await startDaemon("late-reply", { mode: "root", timing: { ...FAST, heartbeatIntervalMs: SHORT.heartbeatIntervalMs, broadcastDeadlineMs: 5000 } });
     cleanup.push(d.stop);
     const late = new CafeClient({ daemon: d.addr });
     let lateHandle: any;
@@ -411,7 +413,7 @@ describe("exact HTTP cancellation", () => {
 
 describe("active Order identity", () => {
   it("keeps the old Order open if the replacement cannot be committed", async () => {
-    const d = await startDaemon("atomic-replace", { mode: "root", timing: { ackTimeoutMs: 6000 } });
+    const d = await startDaemon("atomic-replace", { mode: "root" });
     cleanup.push(d.stop);
     const worker = await barista(d.addr, identity("worker"), async (handle) => { await handle.ack(); });
     cleanup.push(() => worker.client.close());
@@ -445,7 +447,7 @@ describe("active Order identity", () => {
   });
 
   it("keeps a late reply from clearing the same Thread's newer Order", async () => {
-    const d = await startDaemon("active-order", { mode: "root", timing: { ...(await import("./helpers.ts")).FAST, ackTimeoutMs: 1000, heartbeatIntervalMs: 1000 } });
+    const d = await startDaemon("active-order", { mode: "root" });
     cleanup.push(d.stop);
     const handles = new Map<string, any>();
     const worker = new CafeClient({ daemon: d.addr });

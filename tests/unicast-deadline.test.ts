@@ -1,6 +1,6 @@
 import type { Router } from "../packages/daemon/src/router.ts";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { customer, identity, barista, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { FAST, SHORT, customer, identity, barista, startDaemon, untilClosed, waitFor } from "./helpers.ts";
 
 // #60: a Barista that acks and keeps heartbeating but never answers used to hold a unicast Order open
 // forever, and `cafe ask` waited on it with no timeout. Ctrl-C left `thread_busy` behind.
@@ -63,7 +63,8 @@ describe("unicast has an upper bound (#60)", () => {
   });
 
   it("fails an acked Order after its target stops heartbeating", async () => {
-    const d = await startDaemon("pc-idle", { timing: { ...(await import("./helpers.ts")).FAST, unicastDeadlineMs: 5000 } });
+    // Waits for the heartbeat lease to expire: a short one.
+    const d = await startDaemon("pc-idle", { timing: { ...FAST, heartbeatIntervalMs: SHORT.heartbeatIntervalMs, unicastDeadlineMs: 5000 } });
     cleanup.push(d.stop);
     const b = new (await import("@cafe/protocol/client")).CafeClient({ daemon: d.addr });
     b.onOrder((h) => void h.ack());
@@ -82,7 +83,8 @@ describe("unicast has an upper bound (#60)", () => {
   // #181: the idle window now measures *no progress*. An Order that is only being kept alive with
   // heartbeat pings, without the target ever acking, still ends — as `deadline_idle`.
   it("closes a unicast Order whose target never acks (deadline_idle)", async () => {
-    const d = await startDaemon("pc1", { timing: { ...(await import("./helpers.ts")).FAST, unicastDeadlineMs: 600 } });
+    // Waits for the ack lease to expire: a short one.
+    const d = await startDaemon("pc1", { timing: { ...FAST, ackTimeoutMs: SHORT.ackTimeoutMs, unicastDeadlineMs: 600 } });
     cleanup.push(d.stop);
     // ack + heartbeat, never a final reply (the scripted helper keeps the lease alive).
     const b = await barista(d.addr, identity("busy"), async (h) => {

@@ -18,7 +18,7 @@ it("keeps the parent task on an escalation made after a daemon restart", async (
   const home = mkdtempSync(join(tmpdir(), "cafe-esc-restart-"));
   const agentHome = mkdtempSync(join(tmpdir(), "cafe-esc-agent-"));
   writeFileSync(join(home, "config.yml"), stringify({ host: "solo", token: "t", port: 0, mode: "root", advertise: "127.0.0.1", security: { mode: "plaintext" } }));
-  const opts = { home, timing: { ...FAST, ackTimeoutMs: 8000, graceMs: 60 }, log: () => {}, noSupervisor: true, webDist: join(home, "none") };
+  const opts = { home, timing: { ...FAST, graceMs: 60 }, log: () => {}, noSupervisor: true, webDist: join(home, "none") };
   const storeFile = join(agentHome, "agent-identities", "dev.json");
   const devIdentity = { name: "dev", role: "barista" as const, mode: "headless" as const, cwd: process.cwd(), description: "", tags: [], scope: [], concurrency: 1 };
   let d = await runDaemon(opts);

@@ -49,7 +49,7 @@ describe("three-Host causal reorder (pending_events causal buffer, ADR-0009)", (
     const temp = tempDir(cleanup, "cafe-causal-");
     const root = await startDaemon("cr-root", { mode: "root", home: mkdtempSync(join(temp, "root-")), config: { security: { mode: "tls", tls: { port: 0 } } } });
     cleanup.push(root.stop);
-    const timing = { ...FAST, ackTimeoutMs: 1000, unicastDeadlineMs: 15_000, linkConnectTimeoutMs: 2000 };
+    const timing = { ...FAST, unicastDeadlineMs: 15_000, linkConnectTimeoutMs: 2000 };
     const owner = await startEnrolledChild(root, "cr-owner", { home: mkdtempSync(join(temp, "owner-")), timing });
     cleanup.push(owner.stop);
     const target = await startEnrolledChild(root, "cr-target", { home: mkdtempSync(join(temp, "target-")), timing });

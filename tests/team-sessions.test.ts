@@ -453,7 +453,7 @@ describe("team sessions (v4-13)", () => {
   });
 
   it.each(["receipt lost", "before acknowledgement"] as const)("resumes a queued assignment after interruption (%s)", async (interruption) => {
-    const d = await startDaemon("receipt-resume", { mode: "root", timing: { ...FAST, ackTimeoutMs: 3000 } });
+    const d = await startDaemon("receipt-resume", { mode: "root" });
     cleanup.push(d.stop);
     const file = join(d.home, "agent-identities", "worker.json");
     const resume = managedAgentResumeStore(file)!;

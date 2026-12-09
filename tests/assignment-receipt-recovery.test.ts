@@ -4,10 +4,10 @@ import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import type { CafeClient } from "@cafe/protocol/client";
 import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
-import { FAST, customer, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { customer, startDaemon, untilClosed, waitFor } from "./helpers.ts";
 
 it("resumes the exact queued assignment after the recipient process exits before receipt confirmation", async () => {
-  const d = await startDaemon("receipt-process", { mode: "root", timing: { ...FAST, ackTimeoutMs: 8000 } });
+  const d = await startDaemon("receipt-process", { mode: "root" });
   const file = join(d.home, "agent-identities", "worker.json");
   const env = { ...process.env, CAFE_HOME: d.home, CAFE_DAEMON: d.addr, CAFE_DISCOVERY: "0" };
   const processes: Array<{ child: ReturnType<typeof fork>; exited: Promise<unknown>; messages: Array<{ kind: string; agentId?: string; orderId?: string; message?: string }> }> = [];

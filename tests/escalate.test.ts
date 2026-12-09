@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { CafeClient, keepAlive } from "@cafe/protocol/client";
-import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
+import { FAST, SHORT, barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 import { restartableRoot, rootChild } from "./harness/pair.ts";
 
 const cleanup = useCleanup();
@@ -304,7 +304,8 @@ describe("explicit escalation (v4-11)", () => {
   });
 
   it.each([false, true])("recovers a journaled answer when a crash leaves its SQLite metadata behind (transient assignment write failure: %s)", async (failAssignmentWrite) => {
-    const root = await restartableRoot({ host: "answer-journal" });
+    // The recovered answer is redelivered after its ack lease expires: a short one.
+    const root = await restartableRoot({ host: "answer-journal", timing: { ...FAST, ackTimeoutMs: SHORT.ackTimeoutMs } });
     cleanup.push(root.close);
     const first = root.current();
     const worker = new CafeClient({ daemon: first.addr, reconnect: true });

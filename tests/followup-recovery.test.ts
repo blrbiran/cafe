@@ -7,7 +7,7 @@ import { CafeClient, keepAlive } from "@cafe/protocol/client";
 import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
 import type { Order, ThreadMeta } from "@cafe/protocol";
 import { runDaemon } from "@cafe/daemon";
-import { barista, customer, FAST, identity, startDaemon, untilClosed, waitFor, useCleanup, tempDir } from "./helpers.ts";
+import { barista, customer, FAST, SHORT, identity, startDaemon, untilClosed, waitFor, useCleanup, tempDir } from "./helpers.ts";
 import { restartableRoot } from "./harness/pair.ts";
 import { openStore } from "./harness/store.ts";
 
@@ -178,7 +178,8 @@ describe("restart & reconnect", () => {
   it("fails a recovered order whose barista never comes back", async () => {
     const home = tempDir(cleanup, "cafe-restart-");
     writeFileSync(join(home, "config.yml"), stringify({ host: "solo", token: "t", port: 0, mode: "root", advertise: "127.0.0.1", security: { mode: "plaintext" } }));
-    const opts = { home, timing: FAST, log: () => {}, noSupervisor: true, webDist: join(home, "none") };
+    // Waits for the recovered Order's lease to expire: the short timers.
+    const opts = { home, timing: { ...FAST, ...SHORT }, log: () => {}, noSupervisor: true, webDist: join(home, "none") };
     let d = await runDaemon(opts);
     const addr = `127.0.0.1:${d.server.port}`;
     const b = new CafeClient({ daemon: addr });
@@ -260,7 +261,8 @@ describe("restart & reconnect", () => {
   });
 
   it("delivers a committed replacement after a restart before dispatch", async () => {
-    const root = await restartableRoot({ host: "replace-resume" });
+    // The recovered replacement's dispatch is retried on the ack interval: a short one.
+    const root = await restartableRoot({ host: "replace-resume", timing: { ...FAST, ackTimeoutMs: SHORT.ackTimeoutMs } });
     cleanup.push(root.close);
     const first = root.current();
     const worker = new CafeClient({ daemon: first.addr, reconnect: true });
