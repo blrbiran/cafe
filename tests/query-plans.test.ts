@@ -178,3 +178,28 @@ describe("index audit (Round 93)", () => {
     ]) expect(plan(sql)).toMatch(/^SEARCH events USING (COVERING )?INDEX/);
   });
 });
+
+describe("status filters read without a status index that moves on every transition (Round 99, schema v3)", () => {
+  function plans(store: Store, status: string, call: (s: Store) => void): string[] {
+    const db = (store as unknown as { db: DatabaseSync }).db;
+    const sqls: string[] = [];
+    const prepare = db.prepare;
+    db.prepare = ((sql: string) => { sqls.push(sql); return prepare.call(db, sql); }) as typeof db.prepare;
+    try { call(store); } finally { db.prepare = prepare; }
+    const sql = sqls.find((s) => /FROM threads WHERE/.test(s) && /status/.test(s))!;
+    // SQLite may plan with the bound values, which could hide a statement that only works for one
+    // value; bind values that match nothing so the plan shows what the SQL text itself allows.
+    const params = Array.from({ length: (sql.match(/\?/g) ?? []).length }, () => `not-${status}`);
+    return [sql, plan(store, sql, ...params)];
+  }
+
+  it("has no full status index, and pages failed/cancelled through the partial one and open statuses through the open index", () => {
+    const store = seeded(10);
+    const db = (store as unknown as { db: DatabaseSync }).db;
+    expect(db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'threads_status_created_id'").get()).toBeUndefined();
+    expect(plans(store, "failed", (s) => s.threads.list(10, "failed"))[1]).toContain("threads_failed_created");
+    expect(plans(store, "cancelled", (s) => s.threads.list(10, "cancelled"))[1]).toContain("threads_cancelled_created");
+    expect(plans(store, "working", (s) => s.threads.list(10, "working"))[1]).toContain("threads_open_created");
+    expect(store.threads.statusPage("failed", 10)).toEqual([]);
+  });
+});

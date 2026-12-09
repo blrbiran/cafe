@@ -241,9 +241,10 @@ export class ThreadRows {
 
   /** Threads in one status, oldest first, in (created_at, thread_id) keyset pages (one-time passes). */
   statusPage(status: string, limit: number, after?: { createdAt: number; threadId: string }): ThreadMeta[] {
+    const where = statusFilter(status);
     const rows = (after
-      ? this.db.prepare("SELECT meta FROM threads WHERE status = ? AND (created_at, thread_id) > (?, ?) ORDER BY created_at, thread_id LIMIT ?").all(status, after.createdAt, after.threadId, limit)
-      : this.db.prepare("SELECT meta FROM threads WHERE status = ? ORDER BY created_at, thread_id LIMIT ?").all(status, limit)) as { meta: string }[];
+      ? this.db.prepare(`SELECT meta FROM threads WHERE ${where.sql} AND (created_at, thread_id) > (?, ?) ORDER BY created_at, thread_id LIMIT ?`).all(...where.params, after.createdAt, after.threadId, limit)
+      : this.db.prepare(`SELECT meta FROM threads WHERE ${where.sql} ORDER BY created_at, thread_id LIMIT ?`).all(...where.params, limit)) as { meta: string }[];
     return rows.map((row) => threadMeta(row.meta));
   }
 
@@ -257,7 +258,7 @@ export class ThreadRows {
     const at = Number.isFinite(before) ? before : Number.MAX_SAFE_INTEGER;
     const filters = [beforeId === undefined ? "created_at < ?" : "(created_at, thread_id) < (?, ?)"];
     const params: Array<string | number> = beforeId === undefined ? [at] : [at, beforeId];
-    if (status) { filters.push("status = ?"); params.push(status); }
+    if (status) { const where = statusFilter(status); filters.push(where.sql); params.push(...where.params); }
     if (channel) { filters.push("channel = ?"); params.push(channel); }
     const rows = this.db.prepare(`SELECT meta FROM threads WHERE ${filters.join(" AND ")} ORDER BY created_at DESC, thread_id DESC LIMIT ?`)
       .all(...params, n) as { meta: string }[];
@@ -502,4 +503,18 @@ export class ThreadRows {
     ).all(...(after ? [after.createdAt, after.threadId] : []), limit) as { meta: string }[];
     return rows.map((row) => threadMeta(row.meta));
   }
+}
+
+/**
+ * Round 99 (schema v3): a status filter the planner can serve without a full status index. A partial
+ * index is used only when the query's WHERE implies the index's, which a bound `?` never does, so the
+ * two rare terminal statuses are written as literals (from this fixed list only); an open status adds
+ * `terminal = 0` for `threads_open_created`; `done` is dense and reads the creation index.
+ */
+const RARE_STATUSES = new Set(["failed", "cancelled"]);
+const OPEN_STATUSES = new Set(["routing", "delivering", "working"]);
+function statusFilter(status: string): { sql: string; params: string[] } {
+  if (RARE_STATUSES.has(status)) return { sql: `status = '${status}'`, params: [] };
+  if (OPEN_STATUSES.has(status)) return { sql: "status = ? AND terminal = 0", params: [status] };
+  return { sql: "status = ?", params: [status] };
 }
