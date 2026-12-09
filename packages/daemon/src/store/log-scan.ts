@@ -15,6 +15,17 @@ export interface ScannedRow {
   threadId: string;
   origin: string;
   originSeq: number | null;
+  /** The row's time: a join's `joinAt` when `since` is this row (§3.5 rev.7 I3). */
+  at: number;
+}
+
+/** One row of a Thread's history (`prior`, `log/prior`). */
+export interface ThreadRow {
+  rowid: number;
+  seq: number;
+  origin: string;
+  originSeq: number | null;
+  json: string;
 }
 
 /** One scanned row of a child's log: the JSON only when the row is relevant (`CASE … THEN json END`). */
@@ -63,8 +74,24 @@ export class LogScan {
 
   /** `fromRoot`: the metadata of every row after `after`, in rowid order (no JSON, rev.9 IMP-1). */
   scanMeta(after: number): IterableIterator<ScannedRow> {
-    return this.db.prepare(`SELECT rowid, thread_id AS threadId, ${ORIGIN} AS origin, origin_seq AS originSeq FROM events WHERE rowid > ? ORDER BY rowid`)
+    return this.db.prepare(`SELECT rowid, thread_id AS threadId, ${ORIGIN} AS origin, origin_seq AS originSeq, at FROM events WHERE rowid > ? ORDER BY rowid`)
       .iterate(after) as unknown as IterableIterator<ScannedRow>;
+  }
+
+  /**
+   * §4.5 (rev.9 m6): a Thread's rows before rowid `before`, in this Host's `seq` order, after `afterSeq`
+   * — a join's history (`prior`, not the joining Host's own origin: `exclude`) or an orphan repair's
+   * (`log/prior`, every origin: no `exclude`). Iterated: the caller stops at its byte budget.
+   */
+  threadRows(threadId: string, before: number, afterSeq: number, exclude?: readonly [string, string]): IterableIterator<ThreadRow> {
+    if (exclude) {
+      return this.db.prepare(`SELECT rowid, seq, ${ORIGIN} AS origin, origin_seq AS originSeq, json FROM events
+        WHERE thread_id = ? AND rowid < ? AND seq > ? AND ${ORIGIN} NOT IN (?, ?) ORDER BY seq`)
+        .iterate(threadId, before, afterSeq, exclude[0], exclude[1]) as unknown as IterableIterator<ThreadRow>;
+    }
+    return this.db.prepare(`SELECT rowid, seq, ${ORIGIN} AS origin, origin_seq AS originSeq, json FROM events
+      WHERE thread_id = ? AND rowid < ? AND seq > ? ORDER BY seq`)
+      .iterate(threadId, before, afterSeq) as unknown as IterableIterator<ThreadRow>;
   }
 
   /** `fromChildTls`: every row after `after`; the JSON of the rows whose origin is `self` (§4.2 rev.7 M1). */

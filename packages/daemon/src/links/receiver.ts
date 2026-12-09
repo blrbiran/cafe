@@ -1,4 +1,4 @@
-import type { LogEntry, LogEpoch, LogMode, ThreadEnvelope } from "@cafe/protocol";
+import type { LogEntry, LogEpoch, LogMode, LogPriorBlock, ThreadEnvelope } from "@cafe/protocol";
 import type { Peer, RpcError } from "@cafe/protocol/peer";
 import type { FailureClass, RecordOutcome } from "../record-outcome.ts";
 import type { Store } from "../store.ts";
@@ -42,6 +42,19 @@ export interface LogRecord {
   pagesSinceWrite: number;
 }
 
+/**
+ * How a log entry is applied (§3.5, §4.5): the link's mode; for a join's history, the joining event's
+ * time (`joinAt`: the receiver's tombstone of the Thread judges the rows only when the join is not
+ * later than the deletion); `history` for an orphan repair's rows (no tombstone, no orphan judgment).
+ */
+export interface ApplyContext {
+  mode: LogMode;
+  joinAt?: number;
+  history?: boolean;
+  /** Threads this connection repaired already: another link's repair mark does not hold them here. */
+  repaired?: ReadonlySet<string>;
+}
+
 /** One direction of a Host link, seen from the receiving side (§4.1): idle → paging → live. */
 export interface ReceiveLink {
   readonly peer: Peer;
@@ -55,7 +68,7 @@ export interface ReceiveLink {
 export interface LogReceiverDeps {
   store: Store;
   /** Apply one received event (`Daemon.applyReceived`): an outcome, or a throw to retry. */
-  apply(env: ThreadEnvelope, peer: Peer): RecordOutcome;
+  apply(env: ThreadEnvelope, peer: Peer, ctx: ApplyContext): RecordOutcome;
   /** Which class a throw from `apply` is (§3.4's table). */
   classify(error: unknown): FailureClass;
   /** A skipped poison event, for the health counters. */
@@ -188,6 +201,7 @@ export class LogReceiver {
       after: record.pos,
       ...(record.logId !== null && record.pos > 0 ? { id: record.logId } : {}),
       ...(record.logId !== null && record.pos > 0 && record.epoch ? { epoch: record.epoch } : {}),
+      ...(record.priorCursor ? { priorCursor: record.priorCursor } : {}),
     };
     link.inflight = true;
     link.peer.requestSync("log/page", params, (error, result) => this.onPage(link, params.gen, params.after, error, result), this.deps.requestTimeoutMs ?? 30_000);
@@ -235,7 +249,13 @@ export class LogReceiver {
       record.epoch = epoch;
       this.touch(record);
     }
-    const applied = this.applyEntries(link, page.entries as LogEntry[], page.upTo);
+    const applied = this.applyEntries(link, page.entries as LogEntry[], page.upTo, Array.isArray(page.prior) ? page.prior : []);
+    // §4.5 (rev.3 M5): the cursor of a history cut before its join moves with the position it belongs to.
+    const cursor = applied && typeof page.priorCursor === "string" ? page.priorCursor : applied ? null : record.priorCursor;
+    if (cursor !== record.priorCursor) {
+      record.priorCursor = cursor;
+      this.touch(record);
+    }
     record.pagesSinceWrite++;
     this.persist(record);
     if (!applied) return this.retryLater(link);
@@ -264,7 +284,7 @@ export class LogReceiver {
     if (typeof frame.upTo !== "number" || typeof frame.after !== "number") return this.toPaging(link);
     if (frame.upTo <= record.pos) return;
     if (frame.after !== record.pos) return this.toPaging(link);
-    const applied = this.applyEntries(link, Array.isArray(frame.entries) ? frame.entries : [], frame.upTo);
+    const applied = this.applyEntries(link, Array.isArray(frame.entries) ? frame.entries : [], frame.upTo, Array.isArray(frame.prior) ? frame.prior : []);
     this.persist(record);
     if (!applied) {
       link.state = "paging";
@@ -277,10 +297,23 @@ export class LogReceiver {
    * events are found by one batched read and skipped. A retryable failure stops at the entry before
    * it (false); an event of the "other" class failing five times in a row is skipped as poison.
    */
-  private applyEntries(link: ReceiveLink, entries: LogEntry[], upTo: number): boolean {
+  private applyEntries(link: ReceiveLink, entries: LogEntry[], upTo: number, prior: readonly LogPriorBlock[] = []): boolean {
     const record = link.record;
-    const ids = entries.map((e) => e?.env?.eventId).filter((id): id is string => typeof id === "string");
+    const ids: string[] = [];
+    for (const block of prior) for (const e of Array.isArray(block?.entries) ? block.entries : []) if (typeof e?.env?.eventId === "string") ids.push(e.env.eventId);
+    for (const e of entries) if (typeof e?.env?.eventId === "string") ids.push(e.env.eventId);
     const held = ids.length ? this.deps.store.logScan.held(ids) : new Set<string>();
+    // §4.5: a join's history first. Its rows lie before the join, mostly below the position, so they
+    // move nothing; any retryable failure leaves the position at `after` and the whole page or frame
+    // comes again (rev.2 I7), the rows already applied then held.
+    for (const block of prior) {
+      if (typeof block?.threadId !== "string" || !Array.isArray(block.entries)) continue;
+      const ctx: ApplyContext = { mode: record.mode, joinAt: typeof block.joinAt === "number" ? block.joinAt : 0 };
+      for (const entry of block.entries) {
+        if (!entry?.env || typeof entry.env.eventId !== "string" || held.has(entry.env.eventId)) continue;
+        if (this.applyOne(link, entry, ctx) === "retry") return false;
+      }
+    }
     for (const entry of entries) {
       const env = entry?.env;
       if (typeof entry?.pos !== "number" || entry.pos <= record.pos) continue;
@@ -288,43 +321,53 @@ export class LogReceiver {
         record.pos = entry.pos;
         continue;
       }
-      if (this.poisoned.has(env.eventId)) {
-        this.deps.skipped?.("poison");
-        record.pos = entry.pos;
-        continue;
-      }
-      // §4.3 (rev.2 MINOR 8): the entry's origin and position are the sender's columns.
-      if (env.originHost === undefined && typeof entry.originHost === "string") env.originHost = entry.originHost;
-      if (env.originSeq === undefined && typeof entry.originSeq === "number") env.originSeq = entry.originSeq;
-      try {
-        this.deps.apply(env, link.peer);
-        this.failures.delete(env.eventId);
-      } catch (error) {
-        const failure = this.deps.classify(error);
-        if (failure.kind === "retry" && failure.poison) {
-          const count = (this.failures.get(env.eventId) ?? 0) + 1;
-          if (count >= POISON_AFTER) {
-            this.failures.delete(env.eventId);
-            if (this.poisoned.size >= POISON_MAX) this.poisoned.clear();
-            this.poisoned.add(env.eventId);
-            this.deps.skipped?.("poison");
-            this.deps.log?.(`event ${env.eventId} from ${record.peer} failed ${count} times; skipped as poison`);
-            record.pos = entry.pos;
-            this.touch(record);
-            continue;
-          }
-          if (this.failures.size >= POISON_MAX) this.failures.clear();
-          this.failures.set(env.eventId, count);
-        }
-        this.touch(record);
-        this.deps.log?.(`event ${env.eventId} from ${record.peer} not applied (${failure.kind === "retry" ? failure.reason : failure.code}); the link retries from it`);
-        return false;
-      }
+      if (this.applyOne(link, entry, { mode: record.mode }) === "retry") return false;
       record.pos = entry.pos;
     }
     if (upTo > record.pos) record.pos = upTo;
     this.touch(record);
     return true;
+  }
+
+  /**
+   * Apply one entry (§4.6): `done` when it came to an outcome or was skipped as poison, `retry` when a
+   * retryable failure stops the link before it. An event of the "other" class failing five times in a
+   * row is skipped as poison (by eventId, rev.2 I7).
+   */
+  private applyOne(link: ReceiveLink, entry: LogEntry, ctx: ApplyContext): "done" | "retry" {
+    const record = link.record;
+    const env = entry.env;
+    if (this.poisoned.has(env.eventId)) {
+      this.deps.skipped?.("poison");
+      return "done";
+    }
+    // §4.3 (rev.2 MINOR 8): the entry's origin and position are the sender's columns.
+    if (env.originHost === undefined && typeof entry.originHost === "string") env.originHost = entry.originHost;
+    if (env.originSeq === undefined && typeof entry.originSeq === "number") env.originSeq = entry.originSeq;
+    try {
+      this.deps.apply(env, link.peer, ctx);
+      this.failures.delete(env.eventId);
+      return "done";
+    } catch (error) {
+      const failure = this.deps.classify(error);
+      if (failure.kind === "retry" && failure.poison) {
+        const count = (this.failures.get(env.eventId) ?? 0) + 1;
+        if (count >= POISON_AFTER) {
+          this.failures.delete(env.eventId);
+          if (this.poisoned.size >= POISON_MAX) this.poisoned.clear();
+          this.poisoned.add(env.eventId);
+          this.deps.skipped?.("poison");
+          this.deps.log?.(`event ${env.eventId} from ${record.peer} failed ${count} times; skipped as poison`);
+          this.touch(record);
+          return "done";
+        }
+        if (this.failures.size >= POISON_MAX) this.failures.clear();
+        this.failures.set(env.eventId, count);
+      }
+      this.touch(record);
+      this.deps.log?.(`event ${env.eventId} from ${record.peer} not applied (${failure.kind === "retry" ? failure.reason : failure.code}); the link retries from it`);
+      return "retry";
+    }
   }
 
   /**

@@ -1001,6 +1001,12 @@ export const LogEntry = z.object({
   env: z.unknown(),
 });
 export type LogEntry = { pos: number; originHost: string; originSeq: number | null; env: ThreadEnvelope };
+/**
+ * §4.5: the history of a Thread that became relevant to the receiver inside the range — its rows before
+ * the join (`since`), in the sender's `seq` order; `joinAt` is the joining event's time, which decides
+ * whether a receiver's tombstone of the Thread judges these rows (§3.5 rev.7 I3).
+ */
+export type LogPriorBlock = { threadId: string; joinAt: number; entries: LogEntry[] };
 /** §4.4 (rev.8 I-4): `gen` is the receiver's generation of its position record, echoed back. */
 export const LogPageParams = z.object({
   mode: LogMode,
@@ -1018,7 +1024,7 @@ export type LogPageParams = z.infer<typeof LogPageParams>;
  * rowid scanned, also with no entries. `{ error: "mode_mismatch" }` (rev.8 M-11) closes the link.
  */
 export type LogPageResult =
-  | { gen: number; id: string; epoch?: LogEpoch; mismatch?: true; after: number; upTo: number; entries: LogEntry[]; done: boolean }
+  | { gen: number; id: string; epoch?: LogEpoch; mismatch?: true; after: number; upTo: number; entries: LogEntry[]; prior?: LogPriorBlock[]; priorCursor?: string; done: boolean }
   | { gen: number; error: "mode_mismatch" };
 /**
  * §4.3: the entries of one commit for a live receiver, applied only when `after` is its position and
@@ -1031,9 +1037,10 @@ export const LogAppend = z.object({
   after: z.number().int().nonnegative().optional(),
   upTo: z.number().int().nonnegative().optional(),
   entries: z.array(LogEntry).optional(),
+  prior: z.array(z.object({ threadId: z.string().min(1), joinAt: z.number(), entries: z.array(LogEntry) })).optional(),
   catchup: z.literal(true).optional(),
 });
-export type LogAppend = { id: string; epoch: LogEpoch; after?: number; upTo?: number; entries?: LogEntry[]; catchup?: true };
+export type LogAppend = { id: string; epoch: LogEpoch; after?: number; upTo?: number; entries?: LogEntry[]; prior?: LogPriorBlock[]; catchup?: true };
 
 export const OrderAssignmentDelivery = z.object({
   assignment: OrderAssignmentReference,

@@ -130,7 +130,7 @@ import { summarize } from "./summary.ts";
 import { assignmentHash, verifyRelayProof } from "./orders/relay-proof.ts";
 import { describeFetchError } from "./net-errors.ts";
 import { LogSender } from "./links/sender.ts";
-import { LogReceiver } from "./links/receiver.ts";
+import { LogReceiver, type ApplyContext } from "./links/receiver.ts";
 
 /** #275: names a person uses by default (`cafe ask --as` defaults to `cli`; the Web posts as `web`). */
 const PERSON_LABELS = new Set(["cli", "web"]);
@@ -302,7 +302,8 @@ interface OwnerAssignmentChange {
  * `received`: the event came over a Host link or a pull (#319 v16 §3.4): an event already held is
  * consumed by one key read, a stop is a retryable throw, and what follows the commit only logs.
  */
-type RecordEventOptions = { skipTrack?: boolean; from?: Peer; replaying?: boolean; received?: boolean };
+/** `log`: how a log entry is applied (protocol 5; absent for the protocol-4 push and pull). */
+type RecordEventOptions = { skipTrack?: boolean; from?: Peer; replaying?: boolean; received?: boolean; log?: ApplyContext };
 /**
  * Round 85: whether the assignment append committed. The SQLite transaction is the commit point, so
  * there are two outcomes — committed, or thrown before the commit — and no "unknown" state. The
@@ -685,7 +686,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       (this as { logSender: LogSender }).logSender = new LogSender({ store: this.store, selfKeys: () => [this.host, this.hostId], log: (m) => this.log(m) });
       (this as { logReceiver: LogReceiver }).logReceiver = new LogReceiver({
         store: this.store,
-        apply: (env, peer) => this.applyReceived(env, { from: peer }, peer.meta.host as string | undefined),
+        apply: (env, peer, ctx) => this.applyReceived(env, { from: peer, log: ctx }, peer.meta.host as string | undefined),
         classify: (error) => classifyRecordFailure(error, this.isRoot),
         skipped: (code) => this.countSkipped(code),
         log: (m) => this.log(m),
@@ -5994,6 +5995,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
   }
 
+  /** §3.5 (rev.7 I3), §4.5: whether a log entry is history its receiver's tombstone does not judge. */
+  private historyPassesTombstone(env: ThreadEnvelope, log: ApplyContext | undefined): boolean {
+    if (!log) return false;
+    if (log.history) return true;
+    if (log.joinAt === undefined) return false;
+    const deletedAt = this.store.tombstoneAt(env.threadId);
+    return deletedAt !== undefined && log.joinAt > deletedAt;
+  }
+
   private orphanExpired(env: ThreadEnvelope): boolean {
     const days = this.config.retention.days;
     if (!days || env.event?.type === "order.created" || env.event?.type === "order.replaced") return false;
@@ -6041,7 +6051,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     // §3.5 (rev.3 I1): a tombstone refuses what its deletion covered (written by then, within its
     // snapshot) before it can be staged, written or rebuild the Thread; anything later is stored.
-    if (this.store.tombstoned(env)) return { kind: "rejected", code: "tombstoned" };
+    // rev.7 I3: a join's history is judged only when the join is not later than the deletion (a
+    // re-join after it gets the history); an orphan repair's history is not judged (rev.8, §4.5).
+    if (!this.historyPassesTombstone(env, opts.log) && this.store.tombstoned(env)) return { kind: "rejected", code: "tombstoned" };
     // §3.5: with retention on, an event older than the horizon for a Thread unknown here is refused,
     // never staged (a creation is exempt: a long-lived Thread joined late must still be built).
     if (this.orphanExpired(env)) return { kind: "rejected", code: "orphan_expired" };

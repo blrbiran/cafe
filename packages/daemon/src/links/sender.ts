@@ -46,12 +46,33 @@ export interface LogSenderDeps {
 /** A page's answer before it is encoded. */
 export interface PageScan {
   entries: string[];
+  /** Encoded `{ threadId, joinAt, entries }` blocks: history of Threads joined in this range (§4.5). */
+  prior?: string[];
+  /** Where a cut `prior` stops, or the request's cursor while its join is still ahead (§4.5). */
+  priorCursor?: string;
   upTo: number;
   done: boolean;
 }
 
+/**
+ * §4.5: a priorCursor — the `seq` of the last history row sent of a Thread whose join is still ahead
+ * of the receiver's position. Opaque to the receiver.
+ */
+export const encodePriorCursor = (threadId: string, seq: number) => `${seq}:${threadId}`;
+export function decodePriorCursor(cursor: string | undefined): { threadId: string; seq: number } | undefined {
+  if (!cursor) return undefined;
+  const at = cursor.indexOf(":");
+  const seq = Number(cursor.slice(0, at));
+  return at > 0 && Number.isInteger(seq) && seq >= 0 ? { threadId: cursor.slice(at + 1), seq } : undefined;
+}
+
+/** §4.3 (rev.7 M6): the history a commit hook reads for one peer before it sends the peer to paging. */
+export const PRIOR_HOOK_BUDGET = 64 * 1024;
+
 const encodeEntry = (pos: number, origin: string, originSeq: number | null, json: string) =>
   `{"pos":${pos},"originHost":${JSON.stringify(origin)},"originSeq":${originSeq ?? "null"},"env":${json}}`;
+const encodeBlock = (threadId: string, joinAt: number, entries: readonly string[]) =>
+  `{"threadId":${JSON.stringify(threadId)},"joinAt":${joinAt},"entries":[${entries.join(",")}]}`;
 
 /**
  * #319 v16 §4.2–§4.4: the sending half of log shipping. A receiver pages through this Host's `events`
@@ -127,12 +148,14 @@ export class LogSender {
     if (!this.compatible(identity, params)) {
       return reply.raw(`${head},"mismatch":true,"upTo":${params.after},"entries":[],"done":false}`);
     }
-    const page = this.scan(link, params.after, params.includeOwnOrigin === true);
+    const page = this.scan(link, params.after, params.includeOwnOrigin === true, params.priorCursor);
     if (page.done) {
       link.state = "live";
       link.sentUpTo = page.upTo;
     }
-    reply.raw(`${head},"upTo":${page.upTo},"entries":[${page.entries.join(",")}],"done":${page.done}}`);
+    const prior = page.prior?.length ? `,"prior":[${page.prior.join(",")}]` : "";
+    const cursor = page.priorCursor ? `,"priorCursor":${JSON.stringify(page.priorCursor)}` : "";
+    reply.raw(`${head},"upTo":${page.upTo},"entries":[${page.entries.join(",")}]${prior}${cursor},"done":${page.done}}`);
   }
 
   /**
@@ -153,8 +176,8 @@ export class LogSender {
    * 500 entries, the time budget, or the end. `upTo` is the last rowid scanned (filtered rows count; no
    * entries still moves the position), or the last entry's when the byte budget cut the page.
    */
-  scan(link: SendLink, after: number, includeOwn: boolean): PageScan {
-    return link.mode === "fromRoot" ? this.scanFromRoot(link, after, includeOwn) : this.scanFromChild(link, after, includeOwn);
+  scan(link: SendLink, after: number, includeOwn: boolean, priorCursor?: string): PageScan {
+    return link.mode === "fromRoot" ? this.scanFromRoot(link, after, includeOwn, priorCursor) : this.scanFromChild(link, after, includeOwn);
   }
 
   private budget(): () => boolean {
@@ -165,22 +188,34 @@ export class LogSender {
     return () => ++rows % every === 0 && now() - started >= PAGE_SCAN_MS;
   }
 
-  private scanFromRoot(link: SendLink, after: number, includeOwn: boolean): PageScan {
+  /**
+   * `fromRoot` (rev.8 I-5, rev.9 IMP-1): scan metadata, deciding relevance by the Thread's `since` for
+   * this peer (probed once per Thread per page); a row whose rowid is that `since` is a join, whose
+   * history (§4.5, `prior`) goes before it. Then read the relevant rows' JSON and the joins' history
+   * under one byte budget: an entry that does not fit cuts the page after the last one that did; a
+   * history that does not fit is sent in part (at least one row) and cuts the page before its join,
+   * with a cursor the next request carries.
+   */
+  private scanFromRoot(link: SendLink, after: number, includeOwn: boolean, priorCursor?: string): PageScan {
     const scan = this.deps.store.logScan;
     const keys = new Set(link.peerKeys);
     // rev.8 I-5: `since` per Thread, for this page only (never the commit path's LRU).
     const since = new Map<string, number | null>();
-    const relevant: Array<{ rowid: number; origin: string; originSeq: number | null }> = [];
+    type Item = { join: false; rowid: number; origin: string; originSeq: number | null } | { join: true; threadId: string; joinAt: number; rowid: number; before: number };
+    const items: Item[] = [];
+    let relevant = 0;
     const spent = this.budget();
     let upTo = after;
     let done = true;
     for (const row of scan.scanMeta(after)) {
+      const previous = upTo;
       upTo = row.rowid;
       let from = since.get(row.threadId);
       if (from === undefined) since.set(row.threadId, (from = scan.sinceOf(row.threadId, link.peerKeys)));
+      if (from === row.rowid) items.push({ join: true, threadId: row.threadId, joinAt: row.at, rowid: row.rowid, before: previous });
       if (from !== null && from <= row.rowid && (includeOwn || !keys.has(row.origin))) {
-        relevant.push(row);
-        if (relevant.length >= PAGE_ENTRIES) {
+        items.push({ join: false, rowid: row.rowid, origin: row.origin, originSeq: row.originSeq });
+        if (++relevant >= PAGE_ENTRIES) {
           done = false;
           break;
         }
@@ -190,18 +225,63 @@ export class LogSender {
         break;
       }
     }
-    const json = scan.jsonOf(relevant.map((r) => r.rowid));
+    // §4.5: a cursor from the previous page names a Thread whose history was cut before its join.
+    const cursor = decodePriorCursor(priorCursor);
+    const json = scan.jsonOf(items.flatMap((item) => (item.join ? [] : [item.rowid])));
     const entries: string[] = [];
+    const prior: string[] = [];
+    const exclude: readonly [string, string] | undefined = includeOwn ? undefined : link.peerKeys;
     let bytes = 0;
-    for (let i = 0; i < relevant.length; i++) {
-      const row = relevant[i]!;
-      const body = json.get(row.rowid);
-      if (body === undefined) continue;
-      if (entries.length && bytes + Buffer.byteLength(body) > LOG_BYTES) return { entries, upTo: relevant[i - 1]!.rowid, done: false };
-      bytes += Buffer.byteLength(body);
-      entries.push(encodeEntry(row.rowid, row.origin, row.originSeq, body));
+    let safe = after;
+    let reachedCursor = false;
+    let sentJoin: { threadId: string; seq: number; rowid: number } | undefined;
+    for (const item of items) {
+      if (!item.join) {
+        const body = json.get(item.rowid);
+        if (body === undefined) continue;
+        const size = Buffer.byteLength(body);
+        if ((entries.length || prior.length) && bytes + size > LOG_BYTES) {
+          // A history sent whole for a join this cut stops before is not sent again: point past it.
+          if (sentJoin && sentJoin.rowid > safe) return { entries, prior, upTo: safe, done: false, priorCursor: encodePriorCursor(sentJoin.threadId, sentJoin.seq) };
+          return { entries, prior, upTo: safe, done: false, ...this.keepCursor(cursor, reachedCursor, link, safe) };
+        }
+        bytes += size;
+        entries.push(encodeEntry(item.rowid, item.origin, item.originSeq, body));
+        safe = item.rowid;
+        continue;
+      }
+      const fromSeq = cursor?.threadId === item.threadId ? cursor.seq : 0;
+      if (cursor?.threadId === item.threadId) reachedCursor = true;
+      const rows: string[] = [];
+      let lastSeq = fromSeq;
+      let cut = false;
+      for (const row of scan.threadRows(item.threadId, item.rowid, fromSeq, exclude)) {
+        const size = Buffer.byteLength(row.json);
+        if (rows.length && bytes + size > LOG_BYTES) {
+          cut = true;
+          break;
+        }
+        bytes += size;
+        rows.push(encodeEntry(row.rowid, row.origin, row.originSeq, row.json));
+        lastSeq = row.seq;
+      }
+      if (rows.length) prior.push(encodeBlock(item.threadId, item.joinAt, rows));
+      // rev.8 I-6: a cut history ends the page at the last real rowid scanned before the join.
+      if (cut) return { entries, prior, upTo: item.before, priorCursor: encodePriorCursor(item.threadId, lastSeq), done: false };
+      if (rows.length) sentJoin = { threadId: item.threadId, seq: lastSeq, rowid: item.rowid };
     }
-    return { entries, upTo, done };
+    return { entries, prior, upTo, done, ...this.keepCursor(cursor, reachedCursor, link, upTo) };
+  }
+
+  /**
+   * §4.5: a request's cursor whose join this page did not reach goes back with the answer, so the
+   * history already sent is not sent again — unless that Thread no longer joins ahead of the position
+   * (deleted, say): then the cursor is dropped.
+   */
+  private keepCursor(cursor: { threadId: string; seq: number } | undefined, reached: boolean, link: SendLink, upTo: number): { priorCursor?: string } {
+    if (!cursor || reached) return {};
+    const since = this.deps.store.logScan.sinceOf(cursor.threadId, link.peerKeys);
+    return since !== null && since > upTo ? { priorCursor: encodePriorCursor(cursor.threadId, cursor.seq) } : {};
   }
 
   private scanFromChild(link: SendLink, after: number, includeOwn: boolean): PageScan {
@@ -287,8 +367,30 @@ export class LogSender {
       chunk.push(encodeEntry(row.rowid, row.originHost, row.originSeq, row.json));
       ends[chunks.length - 1] = row.rowid;
     }
+    // §4.5: a Host this commit made relevant gets the Thread's history before its `since` with the
+    // frame. Read row by row on the main thread, at most 64 KiB per commit and peer (rev.7 M6); past
+    // that the peer pages instead, and the page carries the history in pieces.
+    const prior: string[] = [];
+    if (link.mode === "fromRoot") {
+      const keys = new Set(link.peerKeys);
+      const joins = new Map<string, number>();
+      for (const entry of relevance) {
+        if (entry.kind === "add" && keys.has(entry.host)) joins.set(entry.threadId, Math.min(joins.get(entry.threadId) ?? entry.since, entry.since));
+      }
+      let read = 0;
+      for (const [threadId, since] of joins) {
+        const rows: string[] = [];
+        for (const row of this.deps.store.logScan.threadRows(threadId, since, 0, link.peerKeys)) {
+          read += Buffer.byteLength(row.json);
+          if (read > PRIOR_HOOK_BUDGET) break;
+          rows.push(encodeEntry(row.rowid, row.origin, row.originSeq, row.json));
+        }
+        if (read > PRIOR_HOOK_BUDGET) return this.toCatchup(link);
+        if (rows.length) prior.push(encodeBlock(threadId, journal.find((r) => r.rowid === since)?.at ?? 0, rows));
+      }
+    }
     const epochSize = this.deps.store.logEpochSize;
-    if (!chunks[0]!.length) {
+    if (!chunks[0]!.length && !prior.length) {
       // rev.7 I5: nothing for this peer — only a long stretch (or a new epoch) moves its position.
       if (last - link.sentUpTo <= N_POS && Math.floor(last / epochSize) === Math.floor(link.sentUpTo / epochSize)) return;
       chunks[0] = [];
@@ -297,7 +399,8 @@ export class LogSender {
     const head = `{"method":"log/append","params":{"id":${JSON.stringify(identity.id)},"epoch":${JSON.stringify(identity.epoch)}`;
     for (let i = 0; i < chunks.length; i++) {
       const upTo = ends[i]!;
-      link.peer.enqueueAfterCommit(`${head},"after":${link.sentUpTo},"upTo":${upTo},"entries":[${chunks[i]!.join(",")}]}}`);
+      const history = i === 0 && prior.length ? `,"prior":[${prior.join(",")}]` : "";
+      link.peer.enqueueAfterCommit(`${head},"after":${link.sentUpTo},"upTo":${upTo},"entries":[${chunks[i]!.join(",")}]${history}}}`);
       link.sentUpTo = upTo;
     }
   }

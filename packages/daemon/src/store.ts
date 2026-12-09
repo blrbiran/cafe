@@ -9,7 +9,7 @@ import { CallerPrincipals } from "./store/principals.ts";
 import { OwnerDeliveryData } from "./store/owner-delivery.ts";
 import { PendingEvents, type MissingEventAuthority } from "./store/pending.ts";
 import { ReplicationPositions } from "./store/replication.ts";
-import { LogReceived, ThreadRepairs } from "./store/log-links.ts";
+import { LogReceived, ThreadRepairs, type LinkMode } from "./store/log-links.ts";
 import { LogScan } from "./store/log-scan.ts";
 import { SearchIndex } from "./store/search.ts";
 import { AgentRecords } from "./store/agents.ts";
@@ -294,6 +294,8 @@ export class Store {
    * costs no statement; so does an event written after the deletion.
    */
   private readonly tombstones = new Map<string, number>();
+  /** #319 v16 §4.5 (rev.9 CRIT-B): the repair marks, `threadId → "peer\0mode"` (read at `armLog()`). */
+  private readonly repairs = new Map<string, Set<string>>();
   /** The daemon's fail-stop for an invariant the Store cannot continue past (rowid reuse, epochs used up). */
   onFatal?: (error: Error) => void;
 
@@ -1352,6 +1354,7 @@ export class Store {
     for (const row of this.db.prepare("SELECT thread_id AS threadId, deleted_at AS deletedAt FROM deleted_threads WHERE origin_host = ''").all() as Array<{ threadId: string; deletedAt: number }>) {
       this.tombstones.set(row.threadId, row.deletedAt);
     }
+    for (const mark of this.threadRepairs.all()) this.rememberRepair(mark.threadId, mark.peer, mark.mode);
     this.logArmed = true;
   }
 
@@ -2031,6 +2034,91 @@ export class Store {
     return !snap || env.originSeq <= snap.n;
   }
 
+  private rememberRepair(threadId: string, peer: string, mode: string): void {
+    let marks = this.repairs.get(threadId);
+    if (!marks) this.repairs.set(threadId, (marks = new Set()));
+    marks.add(`${peer}\u0000${mode}`);
+  }
+
+  /** #319 v16 §4.5 (rev.9 CRIT-B): whether any link's repair of the Thread is under way (memory only). */
+  repairMarked(threadId: string): boolean {
+    return this.repairs.has(threadId);
+  }
+
+  /** The repair marks: `[threadId, peer, mode]` (memory only; health, the reconnect's resume). */
+  repairMarks(): Array<{ threadId: string; peer: string; mode: LinkMode }> {
+    const out: Array<{ threadId: string; peer: string; mode: LinkMode }> = [];
+    for (const [threadId, marks] of this.repairs) {
+      for (const key of marks) {
+        const [peer, mode] = key.split("\u0000") as [string, LinkMode];
+        out.push({ threadId, peer, mode });
+      }
+    }
+    return out;
+  }
+
+  /** How many repair marks there are (the 1024 cap, §4.5). */
+  get repairCount(): number {
+    let n = 0;
+    for (const marks of this.repairs.values()) n += marks.size;
+    return n;
+  }
+
+  /**
+   * §4.5: mark a repair of the Thread over `(peer, mode)` started — inside the unit that applies its
+   * first history block; memory follows the COMMIT. An existing mark keeps its start.
+   */
+  markRepair(threadId: string, peer: string, mode: LinkMode, startedAt = Date.now()): void {
+    this.threadRepairs.add(threadId, peer, mode, startedAt);
+    this.afterCommit(() => this.rememberRepair(threadId, peer, mode));
+  }
+
+  /**
+   * §4.5 (rev.9, final MINOR): a repair of the Thread finished on some link — every mark of the Thread
+   * goes, inside the unit of the last block (or a small one of its own); memory follows the COMMIT.
+   */
+  finishRepair(threadId: string): void {
+    this.threadRepairs.removeThread(threadId);
+    this.afterCommit(() => this.repairs.delete(threadId));
+  }
+
+  /**
+   * §4.5 (rev.9 CRIT-B): a record's mode changed (a role swap): the peer's marks under the old mode
+   * move to the new one, in one write.
+   */
+  rekeyRepairs(peer: string, from: LinkMode, to: LinkMode): number {
+    const moving = this.repairMarks().filter((m) => m.peer === peer && m.mode === from);
+    if (!moving.length) return 0;
+    this.transaction(() => {
+      for (const m of moving) {
+        this.threadRepairs.add(m.threadId, peer, to, Date.now());
+        this.threadRepairs.remove(m.threadId, peer, from);
+      }
+    });
+    for (const m of moving) {
+      const marks = this.repairs.get(m.threadId);
+      marks?.delete(`${peer}\u0000${from}`);
+      marks?.add(`${peer}\u0000${to}`);
+    }
+    return moving.length;
+  }
+
+  /** §4.5 (rev.9 m-b): drop marks started before `before`; how many went (`replication.repair_expired`). */
+  expireRepairs(before: number): number {
+    const gone = this.transaction(() => this.threadRepairs.expire(before));
+    for (const m of gone) {
+      const marks = this.repairs.get(m.threadId);
+      marks?.delete(`${m.peer}\u0000${m.mode}`);
+      if (marks && !marks.size) this.repairs.delete(m.threadId);
+    }
+    return gone.length;
+  }
+
+  /** #319 v16 §3.5: when this Host deleted the Thread (its tombstone's time), if it has a tombstone. */
+  tombstoneAt(threadId: string): number | undefined {
+    return this.tombstones.get(threadId);
+  }
+
   /** #319 v16 §3.5: drop tombstones deleted before `horizon` (the retention sweep). */
   pruneTombstones(horizon: number): number {
     const gone = (this.db.prepare("SELECT thread_id AS threadId FROM deleted_threads WHERE origin_host = '' AND deleted_at < ?").all(horizon) as Array<{ threadId: string }>).map((r) => r.threadId);
@@ -2678,6 +2766,7 @@ export class Store {
       for (const m of metas) {
         this.mirrorFiles.delete(m.threadId);
         this.tombstones.set(m.threadId, deletedAt);
+        this.repairs.delete(m.threadId);
       }
       this.replication.forget(metas.map((m) => m.threadId));
       for (const [threadId, file] of doomed) this.mirror.remove(threadId, file);

@@ -1,6 +1,8 @@
 import type { LogMode, ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
 import { Peer, type SyncReply } from "@cafe/protocol/peer";
 import { LogSender, type LogSenderDeps } from "../../packages/daemon/src/links/sender.ts";
+import type { ApplyContext } from "../../packages/daemon/src/links/receiver.ts";
+import type { RecordOutcome } from "../../packages/daemon/src/record-outcome.ts";
 import type { Store } from "../../packages/daemon/src/store.ts";
 
 /**
@@ -83,6 +85,32 @@ export function memoryLink(): { a: Peer; b: Peer; hold(): void; release(): void;
     hold: () => { holding = true; },
     release: () => { holding = false; for (const data of queued.splice(0)) deliver(() => b, data); },
     toB: () => seenByB.map((f) => JSON.parse(f)),
+  };
+}
+
+/**
+ * A daemon-like apply on a bare Store, in `writeRecordedEvent`'s order: held; the tombstone (not for a
+ * join's history joined after the deletion, nor for repair history); the orphan rule on `fromRoot` and
+ * `fromChildPlain` (a non-creation in a Thread absent here, or one with a repair mark this connection
+ * did not finish); then the write (a creation makes the Thread row).
+ */
+export function logApply(store: Store, onApply?: (env: ThreadEnvelope) => void) {
+  return (env: ThreadEnvelope, _peer?: unknown, ctx?: ApplyContext): RecordOutcome => {
+    onApply?.(env);
+    if (store.replication.holds(env.eventId)) return { kind: "consumed" };
+    const deletedAt = store.tombstoneAt(env.threadId);
+    const passes = ctx?.history || (ctx?.joinAt !== undefined && deletedAt !== undefined && ctx.joinAt > deletedAt);
+    if (!passes && store.tombstoned(env)) return { kind: "rejected", code: "tombstoned" };
+    const creating = env.event.type === "order.created";
+    const exists = store.threads.exists(env.threadId);
+    if (!creating && ctx && !ctx.history && ctx.mode !== "fromChildTls" && (!exists || (store.repairMarked(env.threadId) && !ctx.repaired?.has(env.threadId)))) return { kind: "orphan" };
+    if (!creating && !exists) return { kind: "rejected", code: "orphan" };
+    store.ensureLogOpen();
+    store.group(() => {
+      if (creating && !exists) store.putThread(threadMeta(store, env.threadId, env.host));
+      store.appendEvent(store.threadFile(env.threadId, 1), structuredClone(env));
+    });
+    return { kind: "stored" };
   };
 }
 
