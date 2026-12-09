@@ -74,11 +74,12 @@ export class PendingEvents {
     return rows.map((row) => JSON.parse(row.event_json) as ThreadEnvelope);
   }
 
-  dependentThreads(eventId: string, orderId: string, assignmentId?: string): string[] {
-    if (this.isEmpty()) return [];
+  /** Threads holding an event that waits for one of `ids` (an event, an Order or an assignment ID). */
+  dependentThreads(ids: readonly string[]): string[] {
+    if (this.isEmpty() || !ids.length) return [];
     const rows = this.db.prepare(`SELECT DISTINCT thread_id FROM pending_events
-      WHERE json_extract(missing_authority, '$.id') IN (?, ?, ?)`)
-      .all(eventId, orderId, assignmentId ?? null) as { thread_id: string }[];
+      WHERE json_extract(missing_authority, '$.id') IN (SELECT value FROM json_each(?))`)
+      .all(JSON.stringify(ids)) as { thread_id: string }[];
     return rows.map((row) => row.thread_id);
   }
 

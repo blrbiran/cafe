@@ -858,9 +858,19 @@ const JournalAssignment = z.union([OrderAssignmentReference, OrderAssignment]);
 
 export const OrderReplacement = z.object({ type: z.literal("order.replaced"), previousOrderId: z.string(), order: Order, decision: RoutingDecision, assignments: z.array(JournalAssignment), deadlineAt: z.number().int().positive().optional() });
 
+/**
+ * Round 98 (#319 v14 L9): an Order whose route is known when it is created carries the route and
+ * its initial assignments in `order.created` (one event instead of created + routed + one assigned
+ * per target). An Order that waits for the router is created first (the "routing" window) and its
+ * `order.routed` carries the initial assignments. Later assignments (a unicast fallback, a redispatch)
+ * are still `order.assigned`. History written before this keeps its three separate events.
+ */
+export const OrderCreated = z.object({ type: z.literal("order.created"), order: Order, decision: RoutingDecision.optional(), assignments: z.array(JournalAssignment).optional(), deadlineAt: z.number().int().positive().optional() });
+export const OrderRouted = z.object({ type: z.literal("order.routed"), decision: RoutingDecision, assignments: z.array(JournalAssignment).optional(), deadlineAt: z.number().int().positive().optional() });
+
 export const ThreadEvent = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("order.created"), order: Order }),
-  z.object({ type: z.literal("order.routed"), decision: RoutingDecision, deadlineAt: z.number().int().positive().optional() }),
+  OrderCreated,
+  OrderRouted,
   z.object({ type: z.literal("order.assigned"), assignment: JournalAssignment }),
   z.object({ type: z.literal("order.delivered"), agentId: z.string(), assignmentId: z.string().optional(), protectedIdentity: z.literal(true).optional() }),
   z.object({ type: z.literal("order.acked"), agentId: z.string(), assignmentId: z.string().optional() }),
@@ -977,11 +987,33 @@ export const OrderAssignmentDelivery = z.object({
   ownerHostId: z.string().min(1),
   orderCreatedEventId: z.string().min(1),
   assignmentEventId: z.string().min(1),
-  predecessors: z.array(ThreadEnvelope.extend({ event: z.union([z.object({ type: z.literal("order.created"), order: Order }), OrderReplacement]) })).max(64).optional(),
-  creation: ThreadEnvelope.extend({ event: z.union([z.object({ type: z.literal("order.created"), order: Order }), OrderReplacement]) }),
-  assignmentEvent: ThreadEnvelope.extend({ event: z.union([z.object({ type: z.literal("order.assigned"), assignment: OrderAssignmentReference }), OrderReplacement]) }),
+  predecessors: z.array(ThreadEnvelope.extend({ event: z.union([OrderCreated, OrderReplacement]) })).max(64).optional(),
+  creation: ThreadEnvelope.extend({ event: z.union([OrderCreated, OrderReplacement]) }),
+  /** The event that names this assignment: `order.assigned`, or a created/routed/replaced event that carries it (v14 L9). */
+  assignmentEvent: ThreadEnvelope.extend({ event: z.union([z.object({ type: z.literal("order.assigned"), assignment: OrderAssignmentReference }), OrderCreated, OrderRouted, OrderReplacement]) }),
 });
 export type OrderAssignmentDelivery = z.infer<typeof OrderAssignmentDelivery>;
+
+type JournalAssignmentT = z.infer<typeof JournalAssignment>;
+
+/**
+ * Round 98 (#319 v14 L9): the route an event carries, whichever event carries it — `order.routed`,
+ * `order.replaced`, or an `order.created` whose route was known at creation. The one place readers
+ * ask, so a new carrier is added here and nowhere else.
+ */
+export function eventRoute(event: ThreadEventBody): { decision: RoutingDecision; deadlineAt?: number } | undefined {
+  if (event.type === "order.routed" || event.type === "order.replaced" || (event.type === "order.created" && event.decision)) {
+    return { decision: event.decision!, ...(event.deadlineAt !== undefined ? { deadlineAt: event.deadlineAt } : {}) };
+  }
+  return undefined;
+}
+
+/** The assignments an event names (`order.assigned`, or a created/routed/replaced event that carries the initial ones). */
+export function eventAssignments(event: ThreadEventBody): JournalAssignmentT[] {
+  if (event.type === "order.assigned") return [event.assignment];
+  if (event.type === "order.created" || event.type === "order.routed" || event.type === "order.replaced") return event.assignments ?? [];
+  return [];
+}
 
 export const TaskStatus = z.enum(["working", "awaiting_report", "done", "failed", "cancelled", "unknown"]);
 export type TaskStatus = z.infer<typeof TaskStatus>;

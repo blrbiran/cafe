@@ -17,13 +17,14 @@ const cleanup = useCleanup();
 type Recorder = { recordEvent: (env: ThreadEnvelope, opts?: unknown) => unknown };
 
 /** Hold the first `order.created` from `host` until a later event of the same Thread has been recorded. */
-function holdCreation(daemon: unknown, host: string): { held: () => number } {
+/** Park the first `type` event from `host` until another event of the same Thread was recorded. */
+function holdFirst(daemon: unknown, type: string, host: string): { held: () => number } {
   const d = daemon as Recorder;
   const original = d.recordEvent.bind(d);
   const parked = new Map<string, { env: ThreadEnvelope; opts: unknown }>();
   let count = 0;
   d.recordEvent = (env: ThreadEnvelope, opts?: unknown) => {
-    if (env.event.type === "order.created" && env.host === host && !parked.has(env.threadId) && count === 0) {
+    if (env.event.type === type && env.host === host && !parked.has(env.threadId) && count === 0) {
       parked.set(env.threadId, { env, opts });
       count++;
       return { kind: "skipped" };
@@ -43,7 +44,7 @@ const eventIds = (daemon: { store: { readEvents(file: string): ThreadEnvelope[] 
   daemon.store.readEvents(daemon.thread(threadId)!.meta.file).map((e) => e.eventId).sort();
 
 describe("three-Host causal reorder (pending_events causal buffer, ADR-0009)", () => {
-  it("converges when the Root sees an Order's later events before its creation", async () => {
+  it("converges when the Root sees an Order's later events before the delivery they depend on", async () => {
     // Staging applies to events on authenticated Host links, so this is a TLS network.
     const temp = tempDir(cleanup, "cafe-causal-");
     const root = await startDaemon("cr-root", { mode: "root", home: mkdtempSync(join(temp, "root-")), config: { security: { mode: "tls", tls: { port: 0 } } } });
@@ -58,7 +59,9 @@ describe("three-Host causal reorder (pending_events causal buffer, ADR-0009)", (
     cleanup.push(() => b.client.close());
     await waitFor(() => owner.daemon.registry.all().some((r) => r.name === "worker"));
 
-    const hold = holdCreation(root.daemon, "cr-owner");
+    // v14 L9: a creation carries its assignments and the relay carries the creation, so nothing can
+    // overtake it. The target's delivery is what its ACK and reply depend on: hold that instead.
+    const hold = holdFirst(root.daemon, "order.delivered", "cr-target");
     const staged = vi.spyOn(root.daemon.store, "stagePendingEvent");
     const c = await customer(owner.addr);
     cleanup.push(() => c.close());

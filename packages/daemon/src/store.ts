@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, statSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
-import { threadParticipantsFromEvents, type AgentRecord, type OrderAssignment, type OrderAssignmentReference, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { eventAssignments, threadParticipantsFromEvents, type AgentRecord, type OrderAssignment, type OrderAssignmentReference, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { cacheStatements, envelopesOf, parseEnvelope } from "./store/core.ts";
 import { CallerPrincipals } from "./store/principals.ts";
 import { OwnerDeliveryData } from "./store/owner-delivery.ts";
@@ -33,11 +33,10 @@ import { EVENT_COLUMN_NAMES, eventColumns, eventColumnValues } from "./event-col
 
 /** The assignments an envelope claims, by the append conflict check's own rule. */
 function assignmentsOf(env: ThreadEnvelope): Array<OrderAssignment | OrderAssignmentReference> {
-  if (env.event.type === "order.assigned") return [env.event.assignment];
-  if (env.event.type === "order.replaced" && env.event.order.orderId === env.orderId && env.event.order.threadId === env.threadId) {
-    return env.event.assignments ?? [];
-  }
-  return [];
+  const event = env.event;
+  // A creation names assignments only for the Order it creates (v14 L9: `order.created` may carry them).
+  if ((event.type === "order.created" || event.type === "order.replaced") && (event.order.orderId !== env.orderId || event.order.threadId !== env.threadId)) return [];
+  return eventAssignments(event);
 }
 
 export type { RecipientAssignmentReceipt, RecipientAssignmentRecord };
@@ -313,10 +312,22 @@ export class Store {
     // column, index, trigger and one-time rebuild below; opening it runs none of the probes. A
     // database below it runs the idempotent steps it lacks, then records the version, so an old
     // home upgrades without anyone touching it. A later schema change adds a step, never edits one.
-    const version = (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
-    if (version >= SCHEMA_VERSION) return;
-    if (version < 1) this.schemaV1();
-    this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    const readVersion = () => (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
+    const seen = readVersion();
+    if (seen > SCHEMA_VERSION) throw new Error(`cafe.db has schema version ${seen}, newer than this cafe (${SCHEMA_VERSION}); install the same or a newer cafe release`);
+    if (seen === SCHEMA_VERSION) return;
+    // The daemon, the CLI and a Connector may open the database at once: the steps and the version
+    // they reach are one transaction, and the version is read again once the write lock is held.
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const version = readVersion();
+      if (version < 1) this.schemaV1();
+      if (version < SCHEMA_VERSION) this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   /** Schema version 1: everything up to Round 97, as idempotent probes (a home of any older release). */
@@ -1148,13 +1159,8 @@ export class Store {
   /** The assignments a journal envelope can prove, tolerating malformed lines. */
   private assignmentsIn(env: ThreadEnvelope): Array<OrderAssignment | OrderAssignmentReference> {
     try {
-      const event = env.event;
-      if (!event || typeof event !== "object") return [];
-      if (event.type === "order.assigned") return [event.assignment];
-      if (event.type === "order.replaced" && event.order.orderId === env.orderId && event.order.threadId === env.threadId) {
-        return event.assignments ?? [];
-      }
-      return [];
+      if (!env.event || typeof env.event !== "object") return [];
+      return assignmentsOf(env);
     } catch {
       return [];
     }

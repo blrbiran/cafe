@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { FAST, identity, startDaemon, waitFor, tempDir } from "./helpers.ts";
 import { startEnrolledChild } from "./tls-helpers.ts";
+import { eventAssignments } from "@cafe/protocol";
 import { CafeClient } from "@cafe/protocol/client";
 import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
 
@@ -89,7 +90,7 @@ it.each(["direct", "retry", "stale", "revived"] as const)("handles a synchronize
   const append = owner.daemon.store.appendEvent.bind(owner.daemon.store);
   if (mode === "retry") {
     const fault = vi.spyOn(owner.daemon.store, "appendEvent").mockImplementation((file, event) => {
-      if (!failedAssignment && event.threadId === clarification.threadId && event.event.type === "order.assigned") {
+      if (!failedAssignment && event.threadId === clarification.threadId && eventAssignments(event.event).length > 0) {
         failedAssignment = true;
         throw new Error("fixture blocked first answer assignment");
       }

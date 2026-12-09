@@ -41,4 +41,11 @@ describe("schema ladder (#319 v14 §3.F)", () => {
     new Store(home).close();
     expect(indexExists(home, "threads_created_id")).toBe(true);
   });
+
+  it("refuses a database written by a newer cafe", () => {
+    const home = tempDir(cleanup, "cafe-ladder-new-");
+    new Store(home).close();
+    raw(home, `PRAGMA user_version = ${SCHEMA_VERSION + 1}`);
+    expect(() => new Store(home)).toThrow(/newer than this cafe/);
+  });
 });

@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { onlineVersions, declineStartedNote, orderReplyView, subthreadReplyNote, type AgentRecord, type CancelResult, type DaemonRecord, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { onlineVersions, declineStartedNote, orderReplyView, subthreadReplyNote, type AgentRecord, type CancelResult, type DaemonRecord, type RoutingDecision, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 // Round 92 (#319 v9): import the light modules directly. The `@cafe/daemon` barrel loads the whole daemon
 // (≈175 ms of the CLI's 250 ms start in a source run); the three commands that need it import it lazily.
 import { cafeHome, CONFIG_KEYS, configApplyMode, configKeyPath, isConfigKey, configInitialized, homeId, loadConfig, setConfigValue } from "../../daemon/src/config.ts";
@@ -425,6 +425,10 @@ export const time = (ms?: number) => (ms ? new Date(ms).toLocaleTimeString() : "
 /** #294: the heading suffix for a reply that arrived after its task was cancelled. */
 export const AFTER_CANCEL = " (arrived after the task was cancelled; not used)";
 
+function routedLine(decision: RoutingDecision, who: (id?: string) => string): string {
+  return `→ routed (${decision.router}, ${decision.mode}) to ${decision.targets.map(who).join(", ") || "nobody"}: ${decision.reason}`;
+}
+
 export function describe(env: ThreadEnvelope, agents: Map<string, AgentRecord>, afterCancel = false, recorded?: Map<string, string>): string | undefined {
   const late = afterCancel ? AFTER_CANCEL : "";
   // r56: an Agent gone from the registry (e.g. removed from a roster) reads by its recorded address.
@@ -432,7 +436,7 @@ export function describe(env: ThreadEnvelope, agents: Map<string, AgentRecord>, 
   const e = env.event;
   switch (e.type) {
     case "order.routed":
-      return `→ routed (${e.decision.router}, ${e.decision.mode}) to ${e.decision.targets.map(who).join(", ") || "nobody"}: ${e.decision.reason}`;
+      return routedLine(e.decision, who);
     case "order.acked":
       return `… ${who(e.agentId)} received the request`;
     case "order.replied":
@@ -467,8 +471,12 @@ export function describe(env: ThreadEnvelope, agents: Map<string, AgentRecord>, 
       return `✗ cancelled by ${e.by}`;
     case "order.replaced":
       return `\n> replacement from ${e.order.from.address}: ${e.order.body}`;
-    case "order.created":
-      return e.order.turn > 1 ? `\n> follow-up from ${e.order.from.address}: ${e.order.body}` : undefined;
+    case "order.created": {
+      // v14 L9: a route known at creation is described with it.
+      const opening = e.order.turn > 1 ? `\n> follow-up from ${e.order.from.address}: ${e.order.body}` : undefined;
+      if (!e.decision) return opening;
+      return opening ? `${opening}\n${routedLine(e.decision, who)}` : routedLine(e.decision, who);
+    }
     case "order.closed":
       return `— ${e.status}`;
     default:

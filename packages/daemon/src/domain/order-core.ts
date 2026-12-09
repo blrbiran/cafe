@@ -1,4 +1,4 @@
-import { orderReplyView, type Order, type RoutingDecision, type ThreadEnvelope, type ThreadEventBody } from "@cafe/protocol";
+import { eventRoute, orderReplyView, type Order, type RoutingDecision, type ThreadEnvelope, type ThreadEventBody } from "@cafe/protocol";
 import { hasPendingTarget, isPendingTarget, settledStatus } from "./settlement.ts";
 
 /**
@@ -159,14 +159,16 @@ function onEvent(state: OrderState, env: ThreadEnvelope, ctx: OrderContext): { s
     }
   }
   switch (ev.type) {
+    case "order.created":
     case "order.routed": {
-      // Creation emits this after the route is decided; a replay folds it from the journal. The
-      // replacement path never emits it (its decision is carried by `order.replaced`), so this is a
-      // no-op there.
-      if (state.decision) break;
+      // The route arrives in `order.routed`, or in `order.created` when it was known at creation
+      // (v14 L9); a replay folds either from the journal. A replacement seeds its decision from
+      // `order.replaced` before the fold, so the `state.decision` guard makes this a no-op there.
+      const route = eventRoute(ev);
+      if (!route || state.decision) break;
       const targets = new Map(state.targets);
-      for (const id of ev.decision.targets) if (!targets.has(id)) targets.set(id, "pending");
-      return { state: withDeadline({ ...state, decision: ev.decision, targets, candidates: [...ev.decision.candidates] }, ctx.timing), effects };
+      for (const id of route.decision.targets) if (!targets.has(id)) targets.set(id, "pending");
+      return { state: withDeadline({ ...state, decision: route.decision, targets, candidates: [...route.decision.candidates] }, ctx.timing), effects };
     }
     case "order.acked": {
       if (state.targets.get(ev.agentId) !== "pending") break;

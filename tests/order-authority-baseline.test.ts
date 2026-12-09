@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { ThreadEnvelope } from "@cafe/protocol";
+import { eventAssignments, type ThreadEnvelope } from "@cafe/protocol";
 import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
 import { CafeClient, type OrderHandle } from "@cafe/protocol/client";
 import { expect, it, vi } from "vitest";
@@ -46,7 +46,8 @@ it("records distinct receipt, ACK, claim and execution on the JSONL Order path",
     expect(pending[0]!.order.threadId).toBe(ref.threadId);
     const assignmentId = pending[0]!.assignmentId;
     expect(daemon.daemon.store.getRecipientAssignmentReceipt(assignmentId)).toMatchObject({ assignmentId, agentId: workerId });
-    expect(record(ref, "order.assigned")?.event).toMatchObject({ assignment: { assignmentId, targetAgentId: workerId } });
+    // v14 L9: the initial assignment travels in the creation event.
+    expect(journal(ref).flatMap(({ event }) => eventAssignments(event))).toEqual([expect.objectContaining({ assignmentId, targetAgentId: workerId })]);
     expect(record(ref, "order.delivered")?.event).toMatchObject({ agentId: workerId, assignmentId });
     expect(queue.isClaimed(assignmentId)).toBe(false);
     expect(executed.some(({ orderId }) => orderId === ref.orderId)).toBe(false);
@@ -91,7 +92,7 @@ it("records distinct receipt, ACK, claim and execution on the JSONL Order path",
   const resumed = await delivered(first, worker.id, 2);
   expect(resumed.assignmentId).toBe(initial.assignmentId);
   await execute(resumed.handle, resumed.assignmentId);
-  expect(phases(first)).toEqual(["order.created", "order.routed", "order.assigned", "order.delivered", "order.acked", "order.replied", "order.closed"]);
+  expect(phases(first)).toEqual(["order.created", "order.delivered", "order.acked", "order.replied", "order.closed"]);
 
   const follow = await asker.client.ask({ threadId: first.threadId, body: "distinct follow-up" });
   expect(follow.threadId).toBe(first.threadId);

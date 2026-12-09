@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { request as httpsPostRequest } from "node:https";
 import { describe, expect, it, vi } from "vitest";
-import type { ThreadEnvelope } from "@cafe/protocol";
+import { eventAssignments, type ThreadEnvelope } from "@cafe/protocol";
 import type { Peer } from "@cafe/protocol/peer";
 import { fingerprintOf } from "../packages/daemon/src/tls/certs.ts";
 import { barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup, tempDir } from "./helpers.ts";
@@ -120,8 +120,8 @@ describe("CA bootstrap", () => {
 
     const queuedBeforeDelivery: Array<string | undefined> = [];
     const worker = await barista(child.addr, identity("cold-recipient"), async (h) => {
-      const assignment = child.daemon.thread(h.order.threadId)?.events.find(({ event }) => event.type === "order.assigned")?.event;
-      const inbox = assignment?.type === "order.assigned" && child.daemon.store.getRecipientAssignment(assignment.assignment.assignmentId);
+      const assignment = child.daemon.thread(h.order.threadId)?.events.flatMap(({ event }) => eventAssignments(event))[0];
+      const inbox = assignment && child.daemon.store.getRecipientAssignment(assignment.assignmentId);
       queuedBeforeDelivery.push(inbox ? inbox.body : undefined);
       await h.ack();
       await h.reply(`checked: ${h.order.body}`);
@@ -132,10 +132,11 @@ describe("CA bootstrap", () => {
     cleanup.push(() => rootCaller.close());
     const outbound = await rootCaller.ask({ body: "check the totals", to: "cold-recipient" });
     const outboundEvents = await untilClosed(rootCaller, outbound.threadId, outbound.orderId);
-    const issued = outboundEvents.find(({ event }) => event.type === "order.assigned");
+    // v14 L9: the assignment is carried by the creation; the recipient holds that same event.
+    const issued = outboundEvents.find(({ event }) => eventAssignments(event).length > 0);
     expect(issued).toBeDefined();
     const recipientEvents = child.daemon.thread(outbound.threadId)?.events ?? [];
-    expect(recipientEvents.find(({ event }) => event.type === "order.assigned")?.eventId).toBe(issued?.eventId);
+    expect(recipientEvents.find(({ event }) => eventAssignments(event).length > 0)?.eventId).toBe(issued?.eventId);
     expect(queuedBeforeDelivery).toEqual(["check the totals"]);
 
     const uplink = (child.daemon as unknown as { uplink: Peer }).uplink;

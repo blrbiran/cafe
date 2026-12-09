@@ -1,6 +1,6 @@
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { appendFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
-import { Methods, type OrderAssignment, type ThreadEnvelope } from "@cafe/protocol";
+import { eventAssignments, Methods, type OrderAssignment, type ThreadEnvelope } from "@cafe/protocol";
 import { Peer, RpcError } from "@cafe/protocol/peer";
 import { Store } from "../packages/daemon/src/store.ts";
 import { barista, customer, identity, startDaemon, useCleanup, tempDir, waitFor } from "./helpers.ts";
@@ -141,7 +141,7 @@ describe("canonical Order assignments", () => {
 
     let delivered = false;
     let published = false;
-    daemon.daemon.on("thread", ({ event }) => { if (event.type === "order.assigned") published = true; });
+    daemon.daemon.on("thread", ({ event }) => { if (eventAssignments(event).length) published = true; });
     const internal = daemon.daemon as any;
     // Round 89 (#319 v6 P1.5): the ack lease is armed by the Order shell, so the seam this test
     // observes moved from the daemon to `daemon.orders`. The ordering it asserts is unchanged.
@@ -153,30 +153,26 @@ describe("canonical Order assignments", () => {
     vi.spyOn(internal, "deliver").mockImplementation((...args: any[]) => {
       const [order, agentId, proof] = args;
       const events = daemon.daemon.thread(order.threadId)!.events;
+      // v14 L9: a route known at creation (`to:`) is carried by `order.created` with its assignment.
       const created = events.find((env) => env.orderId === order.orderId && env.event.type === "order.created")!;
-      const assigned = events.find((env) => env.orderId === order.orderId && env.event.type === "order.assigned");
-      expect(assigned).toBeDefined();
-      expect(assigned!.event).toMatchObject({
-        type: "order.assigned",
-        assignment: {
-          assignmentId: expect.any(String),
-          targetAgentId: agentId,
-          targetHostId: expect.any(String),
-          bodyHash: expect.stringMatching(/^[a-f0-9]{64}$/),
-        },
+      expect(events.some((env) => env.event.type === "order.routed" || env.event.type === "order.assigned")).toBe(false);
+      const [assignment] = eventAssignments(created.event);
+      expect(assignment).toMatchObject({
+        assignmentId: expect.any(String),
+        targetAgentId: agentId,
+        targetHostId: expect.any(String),
+        bodyHash: expect.stringMatching(/^[a-f0-9]{64}$/),
       });
-      expect(assigned!.event).not.toHaveProperty("assignment.body");
-      expect(assigned!.event).not.toHaveProperty("assignment.history");
-      const routed = events.find((env) => env.orderId === order.orderId && env.event.type === "order.routed");
-      expect((routed?.event as any)?.deadlineAt).toBe(order.createdAt + 60_000);
-      expect((assigned!.event as any).assignment.deadlineAt).toBe(order.createdAt + 60_000);
+      expect(assignment).not.toHaveProperty("body");
+      expect(assignment).not.toHaveProperty("history");
+      expect((created.event as any).deadlineAt).toBe(order.createdAt + 60_000);
+      expect(assignment!.deadlineAt).toBe(order.createdAt + 60_000);
       expect((proof.assignment as any).deadlineAt).toBe(order.createdAt + 60_000);
-      expect(assigned!.eventId).toBe(proof.assignmentEventId);
       expect(proof).toMatchObject({
-        assignment: (assigned!.event as Extract<ThreadEnvelope["event"], { type: "order.assigned" }>).assignment,
+        assignment,
         ownerHostId: expect.any(String),
         orderCreatedEventId: created.eventId,
-        assignmentEventId: assigned!.eventId,
+        assignmentEventId: created.eventId,
       });
       delivered = true;
     });
@@ -190,7 +186,10 @@ describe("canonical Order assignments", () => {
   // complete line for an assignment its authority rolled back; the old "no-newline" arm (a parseable
   // unterminated line of an uncommitted event) is the "complete" arm now. A foreign writer adding such
   // a line after the retry is imported like any external append (handoff, Round 93).
-  it.each(["unwritten", "complete", "torn"] as const)("reconciles %s assignment append failures without false dispatch", async (mode) => {
+  // v14 L9: the initial assignment is written by the creation itself, so a fault while appending it
+  // fails the request as a whole: nothing committed, nothing published or delivered, no tracking left
+  // behind, and a retry creates the Order once. (Later assignments still use `order.assigned`.)
+  it.each(["unwritten", "complete", "torn"] as const)("reconciles %s creation append failures without false dispatch", async (mode) => {
     const daemon = await startDaemon("assignment-retry", { mode: "root" });
     cleanup.push(daemon.stop);
     const worker = await barista(daemon.addr, identity("worker"));
@@ -203,67 +202,32 @@ describe("canonical Order assignments", () => {
     const arm = vi.spyOn(internal.orders, "armAck");
     const deliver = vi.spyOn(internal, "deliver");
     const published: string[] = [];
-    app.on("thread", (env) => { if (env.event.type === "order.assigned") published.push(env.eventId); });
-    let attempt!: { file: string; env: ThreadEnvelope; before: Buffer; suffix: string };
+    app.on("thread", (env) => { published.push(env.eventId); });
+    let attempt!: ThreadEnvelope;
     const spy = vi.spyOn(app.store, "appendEvent").mockImplementation((file, env) => {
-      if (env.event.type !== "order.assigned") return append(file, env);
-      // Round 93 group commit: the Thread's earlier events reach the journal when their group commits,
-      // after this call. The file-level fault is therefore injected right after that commit (a
-      // microtask queued behind it): the writer died while appending the assignment line.
-      const fault = (suffix: string) => queueMicrotask(() => {
-        attempt = { file, env, before: existsSync(file) ? readFileSync(file) : Buffer.alloc(0), suffix };
-        if (suffix) appendFileSync(file, suffix);
-      });
-      if (mode === "complete") {
-        // The row is written, then the call fails inside the event's savepoint: rolled back (Round 93).
-        append(file, env);
-        fault("");
-        throw new Error("assignment append fault");
-      }
-      const line = JSON.stringify(env);
-      fault(mode === "torn" ? line.slice(0, -3) : "");
-      throw new Error("assignment append fault");
+      if (env.event.type !== "order.created") return append(file, env);
+      attempt = env;
+      if (mode === "complete") append(file, env);
+      if (mode === "torn") queueMicrotask(() => appendFileSync(file, JSON.stringify(env).slice(0, -3)));
+      throw new Error("creation append fault");
     });
     try {
-      await expect(caller.ask({ body: "write the parser", to: "worker" })).rejects.toThrow("assignment append fault");
+      await expect(caller.ask({ body: "write the parser", to: "worker" })).rejects.toThrow("creation append fault");
     } finally {
       spy.mockRestore();
     }
-    const { file, env, suffix } = attempt;
-    if (env.event.type !== "order.assigned") throw new Error("expected the attempted assignment");
-    const id = env.event.assignment.assignmentId;
-    // Round 97 (#319 v13 §3.7): a payload equal to the Order is not stored; dispatch rebuilds it from
-    // the Order and checks the body hash.
-    expect(app.store.ownerDelivery.get("assignment", id, env.threadId)).toBeUndefined();
-    // Round 95: the file is a one-way mirror and is never read back, so whatever the fault left in it
-    // does not matter to the authority; only what committed does.
+    expect(eventAssignments(attempt.event)).toHaveLength(1);
+    expect(app.thread(attempt.threadId)?.events ?? []).toEqual([]);
+    expect(internal.tracking.has(attempt.orderId)).toBe(false);
     expect(arm).not.toHaveBeenCalled();
     expect(deliver).not.toHaveBeenCalled();
     expect(published).toEqual([]);
-    if (mode === "complete") {
-      // Round 93 (events/journal core §3.4): the append and everything after it are one transaction,
-      // so a fault after a complete append rolls the event back — nothing reached the file and
-      // nothing was published. It is the "unwritten" case now, and is retried under a fresh id.
-      expect(suffix).toBe("");
-      expect(app.store.findEventById(file, env.eventId)).toBeUndefined();
-    }
-    app.thread(env.threadId);
-    internal.dispatch(internal.tracking.get(env.orderId), worker.rec.agentId);
-    // Round 85: the SQLite transaction is the commit point, so the arms collapse. Round 93: `complete`
-    // throws inside the event's one transaction, so it rolled back and is retried like `unwritten`; a torn or unterminated file is a
-    // fault injected *around* the store (the event never committed) and is simply retried. Either
-    // way exactly one assignment survives, and the dispatcher never sends one it cannot prove.
-    {
-      const assignments = app.thread(env.threadId)!.events.filter(({ event }) => event.type === "order.assigned");
-      expect(assignments).toHaveLength(1);
-      expect(deliver).toHaveBeenCalledOnce();
-      expect(deliver.mock.calls[0]?.[2]).toMatchObject({ assignmentEventId: assignments[0]!.eventId });
-      // Round 85: "complete" and "no-newline" both put a full, parseable line in the file, and the
-      // import accepts a final line without its terminator — so both are found and keep the original
-      // id. "unwritten" and "torn" leave nothing the import can read as an envelope, so those arms
-      // are retried under a fresh id.
-      expect(assignments[0]!.eventId).not.toBe(env.eventId);
-    }
+
+    const retried = await caller.ask({ body: "write the parser", to: "worker" });
+    await waitFor(() => deliver.mock.calls.length === 1);
+    const creations = app.thread(retried.threadId)!.events.filter(({ event }) => event.type === "order.created");
+    expect(creations).toHaveLength(1);
+    expect(deliver.mock.calls[0]?.[2]).toMatchObject({ assignmentEventId: creations[0]!.eventId });
   });
 
   it("does not deliver an assignment rejected during its dependent-event replay", async () => {
@@ -277,8 +241,8 @@ describe("canonical Order assignments", () => {
     const deliver = vi.spyOn(app as any, "deliver");
     const append = app.store.appendEvent.bind(app.store);
     vi.spyOn(app.store, "appendEvent").mockImplementation((file, env) => {
-      if (env.event.type === "order.assigned") {
-        const { assignment } = env.event;
+      const [assignment] = eventAssignments(env.event);
+      if (assignment) {
         const origin = new Peer({ send() {}, close() {} });
         origin.meta.host = env.host;
         origin.bindHostIdentity({ hostId: assignment.targetHostId, keyFingerprint: "fixture" });
@@ -291,7 +255,7 @@ describe("canonical Order assignments", () => {
     });
     const ref = await caller.ask({ to: "worker", body: "assignment with pending failure" });
     expect(app.thread(ref.threadId)!.events.map(({ event }) => event.type)).toEqual([
-      "order.created", "order.routed", "order.assigned", "order.dispatch-failed", "order.failed", "order.closed",
+      "order.created", "order.dispatch-failed", "order.failed", "order.closed",
     ]);
     expect(app.store.pending.list(ref.threadId)).toEqual([]);
     expect(deliver).not.toHaveBeenCalled();

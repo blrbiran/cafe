@@ -95,6 +95,8 @@ import {
   type RoutingHint,
   ThreadEnvelope,
   type ThreadEventBody,
+  eventAssignments,
+  eventRoute,
   recordedAddresses,
   type ThreadMeta,
   TeamRecord,
@@ -131,6 +133,14 @@ const PERSON_LABELS = new Set(["cli", "web"]);
 const rosterKey = rosterKeyOf;
 const OwnershipKey = AgentIdentity.shape.resumeAgentId.unwrap().regex(/^[0-9a-f]{64}$/);
 const ownershipDigest = (key: string): string => createHash("sha256").update(key).digest("hex");
+/** The route of an Order that a person must answer (an escalation back to the human). */
+const HUMAN_ROUTE: RoutingDecision = { targets: [], mode: "unicast", reason: "escalate to the person in the original conversation", router: "explicit", candidates: [], needsHuman: true };
+/** A shared assignment is a public reference: no body, and the reference schema's exact shape. */
+const isPublicReference = (assignment: unknown): boolean =>
+  !(typeof assignment === "object" && assignment !== null && "body" in assignment) && OrderAssignmentReference.safeParse(assignment).success;
+/** A shared route (v14 L9): no private per-target variants, and only public assignment references. */
+const publicRoute = (event: ThreadEventBody): boolean =>
+  !eventRoute(event)?.decision.variants && eventAssignments(event).every(isPublicReference);
 
 function loadOperatorDigest(home: string, store: Store, log?: (message: string) => void): string {
   const file = join(home, "operator.key");
@@ -3487,7 +3497,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // Capture the preceding turn before creating the new turn resets this metadata.
     const answeredBefore = prior ? turnResponders(prior) : [];
     const priorTargets = prior ? (prior.targetStates?.length ? prior.targetStates.map((s) => s.agentId) : prior.targets) : [];
-    const routeNew = () => this.route(order, { isFollowUp: !!prior, responders: answeredBefore, priorTargets }, p.broadcast ?? false);
+    const followUpRoute = { isFollowUp: !!prior, responders: answeredBefore, priorTargets };
+    const routeNew = () => this.route(order, followUpRoute, p.broadcast ?? false);
     let acceptedReplacement: RoutingDecision | undefined;
     let replacementDeadlineAt: number | undefined;
     const assertReplacementCaller = () => {
@@ -3511,6 +3522,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const customerPeer = peer && !peer.meta.party ? peer : undefined;
     const actor: EventActor | undefined = principal ? { kind: principal.kind, principalId: principal.principalId } : undefined;
     let created: OrderAssignmentDelivery["creation"];
+    let known: RoutingDecision | undefined;
     const assignments = new Map<string, OrderAssignmentDelivery>();
     if (replacing && acceptedReplacement) {
       const { variants, ...decision } = acceptedReplacement;
@@ -3554,7 +3566,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
     } else {
       if (peer) this.subscribe(order.threadId, peer);
-      created = this.emitEvent(order, { type: "order.created", order }, { actor });
+      // v14 L9: a route that needs no router is known now; the creation carries it and the initial
+      // assignments (one event instead of created + routed + one assigned per target). Otherwise the
+      // creation goes first, so the Thread shows "routing" and can be cancelled while the router works.
+      known = needsHuman ? HUMAN_ROUTE : explicit ?? this.routeKnown(order, followUpRoute, p.broadcast ?? false);
+      const carried = known ? this.carryRoute(order, known) : undefined;
+      created = this.localEnvelope(order, { type: "order.created", order, ...carried?.fields }, actor);
+      for (const assignment of carried?.references ?? []) assignments.set(assignment.targetAgentId, this.assignmentProof(assignment, created, created));
     }
     const t: Tracking = {
       order,
@@ -3565,35 +3583,40 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       timers: new Map(),
     };
     this.tracking.set(order.orderId, t);
+    if (!replacing) {
+      // v14 L9 (review #13): tracking exists before the creation is written, so the route it carries
+      // and anything a pending event replays on it (an early rejection) reach the Order's state.
+      try {
+        this.recordEvent(created, {});
+      } catch (error) {
+        if (this.tracking.get(order.orderId) === t) this.tracking.delete(order.orderId);
+        throw error;
+      }
+    }
 
-    const decision: RoutingDecision = needsHuman
-      ? { targets: [], mode: "unicast", reason: "escalate to the person in the original conversation", router: "explicit", candidates: [], needsHuman: true }
-      : acceptedReplacement ?? explicit ?? await routeNew();
-    const { variants, ...publicDecision } = decision;
+    const decision: RoutingDecision = acceptedReplacement ?? known ?? await this.routeByRouter(order, p.broadcast ?? false);
+    const { variants: _variants, ...publicDecision } = decision;
     const result = { orderId: order.orderId, threadId: order.threadId, decision: publicDecision };
     if (t.state.status !== "open") return result;
-    const defaultMs = order.kind === "notice" || decision.mode !== "unicast" ? this.timing.broadcastDeadlineMs : this.timing.unicastDeadlineMs;
-    // #181: only the *default* unicast window is idle-based; an explicit deadlineMs is the caller's
-    // absolute bound, and the hard cap still applies to both.
-    const idleMs = decision.mode === "unicast" ? (this.timing.deadlineIdleMs ?? defaultMs) : defaultMs;
-    const hardMs = this.timing.deadlineHardMs;
-    const hardDeadlineAt = order.createdAt + (hardMs ?? Number.POSITIVE_INFINITY);
-    const deadlineAt = Math.min(order.createdAt + (order.deadlineMs ?? idleMs), hardDeadlineAt);
-    // The route (with its private per-target variants) is seeded here; the routed event that goes
-    // on the wire carries only the public decision. A replacement carries its route in its own
-    // creation event and emits no routed event.
+    const { deadlineAt, hardDeadlineAt } = this.routeDeadlines(order, decision);
+    // The route (with its private per-target variants) is seeded here; the event that goes on the
+    // wire carries only the public decision. A replacement, or a creation whose route was known,
+    // carries its route itself; only a route the router decided is a separate `order.routed`.
     t.state = {
       ...t.state,
       decision,
-      candidates: [...decision.candidates],
-      targets: new Map([...decision.targets].map((id) => [id, "pending" as const])),
+      candidates: known ? t.state.candidates : [...decision.candidates],
+      // A route the creation carried was folded into the state when it was recorded (with anything
+      // replayed on it); keep those target phases.
+      targets: known ? t.state.targets : new Map([...decision.targets].map((id) => [id, "pending" as const])),
       hardDeadlineAt,
       deadlineAt,
     };
     t.armedDeadlineAt = undefined;
-    if (!acceptedReplacement) {
-      if (variants) this.store.ownerDelivery.put("variants", order.orderId, order.threadId, variants);
-      this.emitEvent(order, { type: "order.routed", decision: publicDecision, deadlineAt });
+    if (!acceptedReplacement && !known) {
+      const carried = this.carryRoute(order, decision, { assign: Date.now() < deadlineAt });
+      const routed = this.emitEvent(order, { type: "order.routed", ...carried.fields });
+      for (const assignment of carried.references) assignments.set(assignment.targetAgentId, this.assignmentProof(assignment, created, routed));
     }
     if (needsHuman) {
       this.orderInput(t, { kind: "command", command: "finish", status: "done" });
@@ -3751,18 +3774,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       history: [{ from: meta.from.address, agentId: meta.from.id, role: "barista", text: compactHistoryText(meta.clarification.question) }],
     };
     if (!this.isRoot && !this.rootOnline) this.markBackfill(threadId);
-    const created = this.emitEvent(order, { type: "order.created", order }, { actor });
+    // v14 L9: the answer's route is its requester; the creation carries it and the assignment.
+    const carried = this.carryRoute(order, decision, { deadlineAt: order.createdAt + this.timing.unicastDeadlineMs });
+    const created = this.emitEvent(order, { type: "order.created", order, ...carried.fields }, { actor });
     const tracking: Tracking = {
       order,
       creation: created,
-      assignments: new Map(),
-      state: initialOrderState(order, { decision, targets: [requesterId], deadlineAt: order.createdAt + this.timing.unicastDeadlineMs }),
+      assignments: new Map(carried.references.map((assignment) => [assignment.targetAgentId, this.assignmentProof(assignment, created, created)])),
+      state: initialOrderState(order, { decision, targets: [requesterId], deadlineAt: carried.fields.deadlineAt }),
       timers: new Map(),
     };
     this.tracking.set(order.orderId, tracking);
     this.armDeadline(tracking);
     this.armAck(tracking, requesterId);
-    this.emitEvent(order, { type: "order.routed", decision, deadlineAt: tracking.state.deadlineAt });
     this.dispatch(tracking, requesterId);
     return { orderId: order.orderId, threadId, decision };
   }
@@ -3779,9 +3803,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const previous = this.tracking.get(answer.orderId);
     if (previous) this.finishTracking(previous, "failed");
     const assignments = new Map<string, OrderAssignmentDelivery>();
-    for (const env of this.store.readOrderEvents(meta.file, answer.orderId)) {
-      if (env.event.type !== "order.assigned") continue;
-      const reference = OrderAssignmentReference.safeParse(env.event.assignment);
+    for (const env of this.store.readOrderEvents(meta.file, answer.orderId)) for (const recorded of eventAssignments(env.event)) {
+      const reference = OrderAssignmentReference.safeParse(recorded);
       if (!reference.success) continue;
       const assignment = reference.data;
       assignments.set(assignment.targetAgentId, {
@@ -3911,6 +3934,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private async route(order: Order, followUp: { isFollowUp?: boolean; responders?: string[]; priorTargets?: string[] } = {}, broadcast = false): Promise<RoutingDecision> {
+    return this.routeKnown(order, followUp, broadcast) ?? await this.routeByRouter(order, broadcast);
+  }
+
+  /**
+   * Round 98 (#319 v14 L9): every route that needs no router — escalation, a follow-up, `to:`, a
+   * broadcast, a team's front door — decided synchronously, so the creation event can carry it.
+   * `undefined` means the router must decide (`routeByRouter`).
+   */
+  private routeKnown(order: Order, followUp: { isFollowUp?: boolean; responders?: string[]; priorTargets?: string[] } = {}, broadcast = false): RoutingDecision | undefined {
     if (order.escalate) return this.routeEscalation(order, broadcast);
     const candidates = this.eligible(order);
     // #121: a follow-up may go back to the agent that answered it. `eligible()` excludes
@@ -3980,6 +4012,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const owner = owners[0];
       if (owner) return frontDoorDecision(owner.team, teamFrontDoor(this.teamView(), owner, order.from));
     }
+    return undefined;
+  }
+
+  /** The router's decision (the LLM or rules router, or the Root's): the only route that waits. */
+  private async routeByRouter(order: Order, broadcast: boolean): Promise<RoutingDecision> {
+    const candidates = this.eligible(order);
     await this.routerReady();
     if (this.router.name === "rules" && this.config.router.fallback === "root" && !this.isRoot && this.rootOnline) {
       try {
@@ -4212,6 +4250,36 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private textShownTo(order: Order, agentId: string): string {
     const variants = order.variants ?? this.store.ownerDelivery.get<Record<string, string>>("variants", order.orderId, order.threadId);
     return variants?.[agentId] ?? order.body;
+  }
+
+  /** #181: the default unicast window is idle-based; an explicit deadlineMs is absolute; the hard cap bounds both. */
+  private routeDeadlines(order: Order, decision: RoutingDecision): { deadlineAt: number; hardDeadlineAt: number } {
+    const defaultMs = order.kind === "notice" || decision.mode !== "unicast" ? this.timing.broadcastDeadlineMs : this.timing.unicastDeadlineMs;
+    const idleMs = decision.mode === "unicast" ? (this.timing.deadlineIdleMs ?? defaultMs) : defaultMs;
+    const hardDeadlineAt = order.createdAt + (this.timing.deadlineHardMs ?? Number.POSITIVE_INFINITY);
+    return { deadlineAt: Math.min(order.createdAt + (order.deadlineMs ?? idleMs), hardDeadlineAt), hardDeadlineAt };
+  }
+
+  /**
+   * Round 98 (#319 v14 L9): the route and initial assignments one event carries. Private parts (the
+   * per-target variants, a per-target payload) go to `ownerDelivery` first, as the replacement path
+   * does; the event carries the public decision and references. A target without a Host binding gets
+   * no assignment here; `dispatch` then fails it as it always has.
+   */
+  private carryRoute(order: Order, decision: RoutingDecision, opts: { assign?: boolean; deadlineAt?: number } = {}): { fields: { decision: RoutingDecision; deadlineAt: number; assignments?: OrderAssignmentReference[] }; references: OrderAssignmentReference[] } {
+    const { variants, ...publicDecision } = decision;
+    const deadlineAt = opts.deadlineAt ?? this.routeDeadlines(order, decision).deadlineAt;
+    const assign = opts.assign ?? true;
+    if (variants) this.store.ownerDelivery.put("variants", order.orderId, order.threadId, variants);
+    const references: OrderAssignmentReference[] = [];
+    for (const agentId of assign ? decision.targets : []) {
+      const recipient = this.registry.get(agentId);
+      if (!recipient || !this.assignmentTargetHostId(recipient.host)) continue;
+      const { assignment, order: payload } = this.prepareAssignment(order, agentId, variants, deadlineAt);
+      if (payload !== order) this.store.ownerDelivery.put("assignment", assignment.assignmentId, order.threadId, payload);
+      references.push(assignment);
+    }
+    return { fields: { decision: publicDecision, deadlineAt, ...(references.length ? { assignments: references } : {}) }, references };
   }
 
   private prepareAssignment(order: Order, agentId: string, variants: Record<string, string> | undefined, deadlineAt: number): { assignment: OrderAssignmentReference; order: Order } {
@@ -5471,21 +5539,24 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (previous && canonicalJson(previous) !== canonicalJson(env)) {
         throw new RpcError("bad_identity", "Order creation conflicts with the journal");
       }
+      // v14 L9: a creation that carries its route commits only the public decision and references.
+      if (event.type === "order.created" && !publicRoute(event)) {
+        throw new RpcError("bad_assignment", "Order creation must commit a public route and public assignment references");
+      }
       if (event.type === "order.created") {
         if (env.eventHostId && event.order.clarificationRecipient) return this.missingClarificationEvidence(env, event.order);
         if (meta && meta.from.host !== env.host) throw new RpcError("bad_identity", "only the Thread owner Host may start another Order");
         return;
       }
-      if (event.previousOrderId === env.orderId || event.decision.variants ||
-          event.assignments.some((assignment) => "body" in assignment || !OrderAssignmentReference.safeParse(assignment).success)) {
+      if (event.previousOrderId === env.orderId || !publicRoute(event)) {
         throw new RpcError("bad_assignment", "replacement must commit public assignment references for a new Order");
       }
     }
     if (event.type === "order.closed" && !["done", "failed", "cancelled"].includes(event.status)) {
       throw new RpcError("bad_request", "Order closure must use a terminal status");
     }
-    if (event.type === "order.routed" && event.decision.variants) {
-      throw new RpcError("bad_assignment", "shared route cannot contain private routing variants");
+    if (event.type === "order.routed" && !publicRoute(event)) {
+      throw new RpcError("bad_assignment", "shared route cannot contain private routing variants or assignment payloads");
     }
     const ownerSkip = event.type === "order.declined" && event.skipped;
     if (!ownerSkip && event.type !== "order.routed" && event.type !== "order.cancelled" && event.type !== "order.closed" &&
@@ -5500,7 +5571,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (creation.eventHostId && meta && event.type === "order.failed" && event.agentId && env.eventHostId) {
         const refs = this.store.readOrderEvents(meta.file, orderId).flatMap(({ event: entry, eventHostId, host }) => {
           if (eventHostId !== creation.eventHostId || host !== creation.host) return [];
-          return entry.type === "order.assigned" ? [entry.assignment] : entry.type === "order.replaced" ? entry.assignments : [];
+          return eventAssignments(entry);
         });
         const matches = new Set(refs.filter((assignment) => !("body" in assignment) &&
           assignment.targetAgentId === event.agentId && assignment.targetHostId === env.eventHostId &&
@@ -5512,7 +5583,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       throw new RpcError("bad_identity", "only the recorded Order owner Host may emit this transition");
     }
-    if (event.type === "order.assigned" && ("body" in event.assignment || !OrderAssignmentReference.safeParse(event.assignment).success)) {
+    if (event.type === "order.assigned" && !isPublicReference(event.assignment)) {
       throw new RpcError("bad_assignment", "the shared assignment event requires a public reference");
     }
     if (event.type === "order.overridden" && env.actor?.kind !== "operator") {
@@ -5658,7 +5729,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const disposition = prepareEventDisposition(event, targetAlreadyFailed);
     if (disposition === "skip") return { kind: "skipped" };
     let kind: WrittenEvent["kind"] = disposition === "live-only" ? "live-only" : "unlogged";
-    const rememberAfterAppend = event.type === "order.created" || event.type === "order.assigned" || event.type === "order.replaced";
+    const rememberAfterAppend = event.type === "order.created" || event.type === "order.assigned" || event.type === "order.replaced" || event.type === "order.routed";
     if (!rememberAfterAppend) this.rememberEvent(env.eventId);
 
     let replacementAppended = false;
@@ -5674,6 +5745,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const previous = this.tracking.get(event.previousOrderId);
       if (previous) this.finishTracking(previous, "cancelled");
     }
+    // v14 L9: a creation that fails to commit must not leave the cached Thread on its new turn (a
+    // retry would read "already answered"/"busy"); keep what the cache held to put it back.
+    const creating = event.type === "order.created" || event.type === "order.replaced";
+    const cachedBefore = creating ? this.metas.get(env.threadId) : undefined;
+    const restoreMeta = creating ? (cachedBefore ? structuredClone(cachedBefore) : null) : undefined;
     let meta = this.updateMeta(env);
     // Round 97 (#319 v13 §3.2): nothing durable to do for a live-only event — no transaction at all
     // (each heartbeat used to open an empty BEGIN IMMEDIATE/COMMIT).
@@ -5734,7 +5810,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // set only below, after COMMIT. A throw after the replacement's own commit is told apart by
       // the authority, as before.
       if (!rememberAfterAppend) this.seen.delete(env.eventId);
-      if (witness && meta && this.store.findEventById(meta.file, env.eventId)) witness.state = "appended";
+      const landed = !!meta && !!this.store.findEventById(meta.file, env.eventId);
+      if (witness && landed) witness.state = "appended";
+      if (restoreMeta !== undefined && !landed) {
+        if (restoreMeta) this.metas.set(env.threadId, restoreMeta);
+        else this.metas.delete(env.threadId);
+      }
       throw error;
     }
     if (appended) {
@@ -5753,10 +5834,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.publishRecordedEvent(env, meta, opts);
     const event = env.event;
     if (tracking && event.type === "order.replied") this.acceptAgentFinal(tracking, env);
-    if (!opts.replaying && (event.type === "order.created" || event.type === "order.replaced" || event.type === "order.assigned" || event.type === "order.delivered" || event.type === "order.replied")) {
-      const assignmentId = event.type === "order.assigned" ? event.assignment.assignmentId
-        : event.type === "order.delivered" ? event.assignmentId : undefined;
-      const threads = new Set([env.threadId, ...this.store.pending.dependentThreads(env.eventId, env.orderId, assignmentId)]);
+    if (!opts.replaying && (event.type === "order.created" || event.type === "order.replaced" || event.type === "order.routed" || event.type === "order.assigned" || event.type === "order.delivered" || event.type === "order.replied")) {
+      // An event waits for an event, an Order or an assignment; a creation or route may carry several assignments (v14 L9).
+      const ids = [env.eventId, env.orderId, ...eventAssignments(event).map((a) => a.assignmentId), ...(event.type === "order.delivered" && event.assignmentId ? [event.assignmentId] : [])];
+      const threads = new Set([env.threadId, ...this.store.pending.dependentThreads(ids)]);
       for (const threadId of threads) this.replayAssignmentEvents(threadId, opts);
     }
   }
@@ -6123,11 +6204,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       for (const e of events) this.seen.add(e.eventId);
       const assignments = new Map<string, OrderAssignmentDelivery>();
       for (const env of events) {
-        const recorded = env.event.type === "order.assigned"
-          ? [env.event.assignment]
-          : env.event.type === "order.replaced" && env.event.order.orderId === order.orderId && env.event.order.threadId === order.threadId
-            ? env.event.assignments ?? []
-            : [];
+        const ownCreation = !("order" in env.event) || (env.event.order.orderId === order.orderId && env.event.order.threadId === order.threadId);
+        const recorded = env.orderId === order.orderId && ownCreation ? eventAssignments(env.event) : [];
         for (const assignment of recorded) {
           const reference = OrderAssignmentReference.safeParse(assignment);
           if (!reference.success || "body" in assignment || env.host !== this.host || (this.tlsContext?.network && env.eventHostId !== this.hostId)) continue;
@@ -6138,21 +6216,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
             assignmentEventId: env.eventId,
             creation: { ...createdEnv, event: created },
             ...(created.type === "order.replaced" ? { predecessors: this.replacementPredecessors(order.threadId, created.previousOrderId) } : {}),
-            assignmentEvent: env.event.type === "order.replaced"
-              ? { ...env, event: env.event }
-              : { ...env, event: { type: "order.assigned", assignment: reference.data } },
+            assignmentEvent: env.event.type === "order.assigned"
+              ? { ...env, event: { type: "order.assigned", assignment: reference.data } }
+              : { ...env, event: env.event as Extract<ThreadEventBody, { type: "order.created" | "order.routed" | "order.replaced" }> },
           });
         }
       }
-      const savedRoute = events.find((e) => e.event.type === "order.routed")?.event;
-      const routed = savedRoute ?? (created.type === "order.replaced"
-        ? { type: "order.routed" as const, decision: created.decision, deadlineAt: created.deadlineAt }
-        : order.clarificationRecipient
-          ? { type: "order.routed" as const, decision: this.clarificationAnswerRoute(order.clarificationRecipient) }
-          : undefined);
-      const routedDeadlineAt = routed?.type === "order.routed" ? routed.deadlineAt : undefined;
+      // The route: carried by the creation (a replacement, or v14 L9 a route known at creation), else
+      // the routed event; a clarification answer's route is implied by its recipient.
+      const routed = eventRoute(created) ?? events.map((e) => e.event.type === "order.routed" ? eventRoute(e.event) : undefined).find(Boolean) ??
+        (order.clarificationRecipient ? { decision: this.clarificationAnswerRoute(order.clarificationRecipient) } : undefined);
+      const routedDeadlineAt = routed?.deadlineAt;
       const variants = this.store.ownerDelivery.get<Record<string, string>>("variants", order.orderId, order.threadId);
-      const decision = routed?.type === "order.routed" ? (variants ? { ...routed.decision, variants } : routed.decision) : undefined;
+      const decision = routed ? (variants ? { ...routed.decision, variants } : routed.decision) : undefined;
       // The journal is folded through the same reducer the live path uses. The initial state carries
       // the route (from the routed event, or a replacement's own decision) so the fold only replays
       // per-target facts; `finalizeReplay` mints the termini the journal cannot contain.

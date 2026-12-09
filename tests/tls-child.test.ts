@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import type { ThreadEnvelope } from "@cafe/protocol";
+import { eventAssignments, type ThreadEnvelope } from "@cafe/protocol";
 import { Peer, RpcError } from "@cafe/protocol/peer";
 import { CafeClient, type OrderHandle } from "@cafe/protocol/client";
 import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
@@ -43,16 +43,14 @@ describe("a TLS child daemon reaches a TLS Root", () => {
     cleanup.push(() => b.client.close());
     const c = await customer(child.addr);
     cleanup.push(() => c.close());
-    let issued: ThreadEnvelope | undefined;
     const request = { body: "the invoice total is wrong", to: "tlsbilling" };
-    const res = interrupted ? await (async () => {
+    if (interrupted) {
+      // v14 L9: the assignment is written by the creation; a fault there fails the request whole, and
+      // nothing of it reaches the Root. The retry below is the one Order.
       const append = child.daemon.store.appendEvent.bind(child.daemon.store);
       const write = vi.spyOn(child.daemon.store, "appendEvent").mockImplementation((file, env) => {
         const count = append(file, env);
-        if (env.event.type === "order.assigned") {
-          issued = env;
-          throw new Error("simulated interruption after assignment append");
-        }
+        if (eventAssignments(env.event).length) throw new Error("simulated interruption after assignment append");
         return count;
       });
       try {
@@ -60,24 +58,20 @@ describe("a TLS child daemon reaches a TLS Root", () => {
       } finally {
         write.mockRestore();
       }
-      const internal = child.daemon as unknown as { tracking: Map<string, unknown>; dispatch(tracking: unknown, agentId: string): void };
-      const { threadId, orderId } = issued!;
-      internal.dispatch(internal.tracking.get(orderId), b.rec.agentId);
-      return { threadId, orderId };
-    })() : await c.ask(request);
+    }
+    const res = await c.ask(request);
     const events = await untilClosed(c, res.threadId, res.orderId);
     const created = events.find((e) => e.event.type === "order.created");
     const reply = events.find((e) => e.event.type === "order.replied");
-    const assigned = child.daemon.thread(res.threadId)?.events.find(({ event }) => event.type === "order.assigned")?.event;
-    expect(assigned?.type).toBe("order.assigned");
-    if (assigned?.type !== "order.assigned") throw new Error("missing canonical assignment");
+    const assigned = child.daemon.thread(res.threadId)?.events.flatMap(({ event }) => eventAssignments(event))[0];
+    if (!assigned) throw new Error("missing canonical assignment");
     const ack = events.find(({ event }) => event.type === "order.acked");
-    expect(ack?.event).toMatchObject({ assignmentId: assigned.assignment.assignmentId });
-    expect(reply?.event).toMatchObject({ assignmentId: assigned.assignment.assignmentId, awaitingOwner: true });
+    expect(ack?.event).toMatchObject({ assignmentId: assigned.assignmentId });
+    expect(reply?.event).toMatchObject({ assignmentId: assigned.assignmentId, awaitingOwner: true });
     const decision = events.find(({ event }) => event.type === "order.final-accepted");
     expect(decision).toMatchObject({
       eventHostId: child.daemon.hostId,
-      event: { replyEventId: reply?.eventId, assignmentId: assigned.assignment.assignmentId, agentId: b.rec.agentId },
+      event: { replyEventId: reply?.eventId, assignmentId: assigned.assignmentId, agentId: b.rec.agentId },
     });
     expect(created?.eventHostId).toBe(child.daemon.hostId);
     expect(reply).toMatchObject({ eventHostId: root.daemon.hostId, actor: { kind: "agent", principalId: b.rec.agentId }, event: { agentId: b.rec.agentId } });

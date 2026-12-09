@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { canonicalJson, OrderAssignmentDelivery, type Order } from "@cafe/protocol";
+import { canonicalJson, eventAssignments, OrderAssignmentDelivery, type Order } from "@cafe/protocol";
 import { RpcError } from "@cafe/protocol/peer";
 
 /**
@@ -44,9 +44,7 @@ export function verifyRelayProof(order: Order, agentId: string, raw: unknown): O
     }
   }
   const assigned = proof.assignmentEvent;
-  const assignmentRef = assigned.event.type === "order.assigned"
-    ? assigned.event.assignment
-    : assigned.event.assignments.find((item) => item.assignmentId === reference.assignmentId);
+  const assignmentRef = eventAssignments(assigned.event).find((item) => item.assignmentId === reference.assignmentId);
   if (!assignmentRef || assigned.eventId !== proof.assignmentEventId || assigned.orderId !== order.orderId || assigned.threadId !== order.threadId ||
       assigned.host !== creation.host || assigned.eventHostId !== creation.eventHostId ||
       canonicalJson(assignmentRef) !== canonicalJson(reference) ||
