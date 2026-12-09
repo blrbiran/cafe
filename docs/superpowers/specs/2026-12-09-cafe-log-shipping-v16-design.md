@@ -171,8 +171,10 @@ Host 间复制靠「推送 + 事后比位置 + 拉补」三层叠起来：
 ```sql
 CREATE TABLE thread_hosts (thread_id TEXT NOT NULL, host TEXT NOT NULL, since INTEGER NOT NULL,
   PRIMARY KEY (thread_id, host)) WITHOUT ROWID;
-CREATE INDEX thread_hosts_host_since ON thread_hosts(host, since);
+CREATE INDEX thread_hosts_host_since ON thread_hosts(host, since);   -- 阶段 2（schema v6）才建，见下
 ```
+
+- **索引 `thread_hosts_host_since` 属于阶段 2**（阶段 1 实现后改，§18 #15）：它只服务页扫描的 `prior` 查找（§4.4、§4.5），阶段 1 没有任何读者，却让每一行 `thread_hosts` 多写一棵 B 树（480 单录制里约占全部页数的 1%）。所以 schema v5 只建表，索引由 schema v6 建（§3.7），对已有的行一次建好。
 
 - **只由 Root 写**，在让该 Host 变得相关的那个事件的**同一个事务**里，`INSERT OR IGNORE`。`since` = 那个事件在 Root 上的 rowid。
   - **曾经作为子 Host 运行过的 Host 当上 Root**（rev.4，I-B）：它作为子 Host 期间写的事件没有 `thread_hosts` 行，当上 Root 以后扇出和阶段 2 的 `relevant` 会漏掉这些 Thread 的参与者。做法是一个 kv 标志 `threadHostsComplete`：
@@ -364,7 +366,7 @@ CREATE TABLE deleted_threads (thread_id TEXT NOT NULL, origin_host TEXT NOT NULL
 
 在同一个 `BEGIN IMMEDIATE` 里、拿到锁后重读：
 
-- 建表：`thread_hosts` 及其索引，并完成回填（§3.3，三个来源，跳过本机）；kv `threadHostsComplete = true`（rev.4，I-B）。
+- 建表：`thread_hosts`（不建 `thread_hosts_host_since` 索引，它属于 v6，§3.3），并完成回填（§3.3，三个来源，跳过本机）；kv `threadHostsComplete = true`（rev.4，I-B）。
 - `pending_events` 加列 `staged_at INTEGER`，已有的行取迁移时刻（rev.4，I-A，§3.4）。
 - 建表：`deleted_threads`（§3.5 的形状）。
 - 建表：`log_epochs`（§3.1，rev.3，空表）。
@@ -374,6 +376,7 @@ CREATE TABLE deleted_threads (thread_id TEXT NOT NULL, origin_host TEXT NOT NULL
 
 ### 3.7 schema v6（迁移阶梯，阶段 2）
 
+- 建索引：`thread_hosts_host_since ON thread_hosts(host, since)`（从 v5 挪来，阶段 1 没有读者，§3.3、§18 #15）。
 - 建表：`log_received(peer TEXT, log_id TEXT, epoch_n INTEGER, epoch_run TEXT, pos INTEGER, prior_cursor TEXT, PRIMARY KEY(peer, log_id)) WITHOUT ROWID`（rev.2：带纪元，C2；rev.3：`prior_cursor`，MINOR 5，§4.5）。
 - 删 kv `replicationDirty`、`backfill`。读写它们的代码在同一个版本里删掉（§6）。升级时残留的 dirty 集不需要：协议 5 的第一次分页从位置 0 开始（§4.8）。
 - `PRAGMA user_version = 6`。
@@ -713,7 +716,7 @@ log/page { id?, epoch?, after, priorCursor? }          // rev.3：去掉 horizon
 0. **前提**（rev.5；rev.6 改，M-b）：`pullThread` 的起点按轮更新（§1(i)），已由 `7c9fe1e` 修复。**它必须先发布到每一个 Host，任何 Host 才能运行阶段 1**，只合并不够：阶段 1 让远端 origin 的重建滞后交给拉补了结（§3.5），一个还没有这个修复的对端拉一个重建后的 Thread 时，会对 `k + 1..` 的行一直取第一页。所以 `7c9fe1e` 单独先发一个版本，阶段 1 在下一个版本里。
 1. 纪元 rowid（§3.1）：`log_epochs`、`armLog()`（只有守护进程在写租约之后调用；rev.4 在这一步读墓碑集合）、按需打开的 `ensureLogOpen()` 及 rev.4 的五条加固、`EPOCH = 2^32`、纪元写满与纪元号用尽的处理（rev.3；rev.4：从 1 重新编号加种子行、启动时余量 16、运行中到上限 fail-stop；rev.5：重建时 `thread_hosts.since` 置 0）；统一的事件插入辅助函数；镜像滞后的纪元修正；删 `clampTo`。
 2. 提交行表 + `onCommitted` 钩子（§3.2），异常安全。阶段 1 只用它更新相关性缓存，不组帧；`Peer.enqueueAfterCommit` 不在阶段 1（rev.4，MINOR 6）。
-3. `thread_hosts` + 迁移阶梯回填（三个来源，跳过本机）+ 缓存（事务内未命中经行表填充）；`fanOutToChildren` 改读「缓存 ∪ 行表 ∪ `registry` 查到的目标当前 Host ∪ `meta.from.host` ∪ `parentHost`」，按 `Peer` 对象去重（§3.3；rev.3 保留 `registry`，MINOR 9；rev.4 保留后两个来源与 `childByHostId`，I-B、MINOR 5）；`threadHostsComplete` 标志与 Root 启动时的回填重跑（rev.4，I-B）；`childByHostId` 断开时按 `=== peer` 删、`replicationHints` 按 `peer.meta.host` 记、计数器 `fanout.registry_only`（rev.5）与 `fanout.registry_assigned_no_row`（rev.6，M-a）。
+3. `thread_hosts`（只建表；`thread_hosts_host_since` 索引留给阶段 2 的 v6，§18 #15）+ 迁移阶梯回填（三个来源，跳过本机）+ 缓存（事务内未命中经行表填充）；`fanOutToChildren` 改读「缓存 ∪ 行表 ∪ `registry` 查到的目标当前 Host ∪ `meta.from.host` ∪ `parentHost`」，按 `Peer` 对象去重（§3.3；rev.3 保留 `registry`，MINOR 9；rev.4 保留后两个来源与 `childByHostId`，I-B、MINOR 5）；`threadHostsComplete` 标志与 Root 启动时的回填重跑（rev.4，I-B）；`childByHostId` 断开时按 `=== peer` 删、`replicationHints` 按 `peer.meta.host` 记、计数器 `fanout.registry_only`（rev.5）与 `fanout.registry_assigned_no_row`（rev.6，M-a）。
 4. `recordEvent` 的类型化结果、错误分类与抛出点改造（rev.3 的修正表）、把已有的 `holds` 挪到入口作预检、`origin_seq` 冲突存 NULL 且 JSON、内存信封、缓存编码都去掉序号（rev.4）、`nextOriginSeq` 只为本机、孤儿不进 `seen` 并删 `orphanEvents`、按 `staged_at` 的暂存过期（rev.5：`now − min(7 d, retention)`）与保留期关闭时的单独定时器（rev.4）、提交后失败只记日志；`onHostEvents` 按结果记日志和计数（§3.4）。
 5. 墓碑快照 + 按时间门控的判定（rev.3）+ 重建时的序号下限 + 重建时给 `origin_seq_max` 播种（rev.4，C1；rev.5 只播本机 origin，C-1）+ 内存墓碑带 `deleted_at`、`env.at > deleted_at` 时不读快照（rev.5，M-5）+ 接收方的 `orphan_expired` 规则（§3.5）；拉补路径两处 `advance` 只对本机存在的 Thread（§4.6，rev.4 改），内存游标总是推进、`rejectedWhileAbsent` 表、同一页孤儿的封顶（rev.6，I-1、I-2）；播种在 `nextOriginSeq` 里与下限一起做（rev.6，M-d）。在协议 4 下，它们同样阻止拉取复活已删除的 Thread，并且不挡删除后的 follow-up，包括新旧版本混跑期间旧版本子 Host 的重建。
 6. schema v5（§3.6），只由持写租约的守护进程迁移（rev.3）；非租约 Store 仍执行 v1–v4，守护进程传本机名字（rev.4）；`pending_events.staged_at`（rev.4）。kv `replicationDirty`/`backfill` 保留。README 写明旧版 CLI 打不开 v5 的库。
@@ -731,7 +734,7 @@ log/page { id?, epoch?, after, priorCursor? }          // rev.3：去掉 horizon
 2. `prior` 与分块（§4.5）、位置推进与按 eventId 的毒事件（§4.6）、持久化（§4.7）、引导（§4.8）。
 3. 发布路径停止向 Host 链路发落盘事件。
 4. 按 §6 删除阶段 2 的部分，**与 1–3 同一个版本发布、分开提交**：协议 5 已经去掉了那些方法，旧机制留着也没有对端可用。
-5. schema v6（§3.7）：`log_received`（含 `prior_cursor`，rev.3），删 kv `replicationDirty`/`backfill`。
+5. schema v6（§3.7）：`thread_hosts_host_since` 索引（从 v5 挪来）、`log_received`（含 `prior_cursor`，rev.3），删 kv `replicationDirty`/`backfill`。
 6. 指标（§4.9）、README「Upgrading to protocol 5」。
 
 阶段 2 的门禁：
@@ -960,3 +963,4 @@ v16 的 §12 前四条已经关闭：`prior` 分块（§4.5）、`pending_full`�
 12. **`fanout.registry_assigned_no_row` 的数据源**（§17 M-a 留给实现）：`registry_only` 命中时，读这个 Thread 的 `event_assignments` 关联到的事件，看有没有指派给该 Agent。只在这条少见的路径上发语句。
 13. **N30 的多 Host 场景**（旧版子 Host 从 1 重建、墓碑先后过期、同页孤儿、`askAhead` 连碰两次）在 Store + `Replication` 层用夹具验证，守护进程层另有一条「删除后重送全部被拒、不留位置行、`orphan_expired`」的测试；没有用真实的多 Host 守护进程复现每一种过期先后。
 14. **页数门禁**的结果与取舍见交付报告：rowid 进入 2^32 区间后，`events` 的表键与每个索引条目变长（§3.1、§12 #2 已预见），按「每提交页数」与「每操作页数」两种口径分别给出。
+15. **`thread_hosts_host_since` 移到 schema v6**（实现后的跟进）。阶段 1 没有任何查询读这个索引（扇出按 `thread_id` 走主键），而 480 单录制里它约占全部写入页数的 1.0%（604/62,822 帧）。v5 只建表，v6 在阶段 2 建索引（§3.3、§3.7、§9）。

@@ -517,7 +517,8 @@ export class Store {
       CREATE TABLE IF NOT EXISTS log_epochs (n INTEGER PRIMARY KEY, run TEXT NOT NULL) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS thread_hosts (thread_id TEXT NOT NULL, host TEXT NOT NULL, since INTEGER NOT NULL,
         PRIMARY KEY (thread_id, host)) WITHOUT ROWID;
-      CREATE INDEX IF NOT EXISTS thread_hosts_host_since ON thread_hosts(host, since);
+      -- Its (host, since) index is stage 2's (the pages' \`prior\` lookup), created by schema v6:
+      -- nothing reads it in stage 1, and every row would pay its write.
       -- #319 v16 §3.5: a deleted Thread's positions per origin at deletion, and (origin '') when.
       CREATE TABLE IF NOT EXISTS deleted_threads (thread_id TEXT NOT NULL, origin_host TEXT NOT NULL,
         max_seq INTEGER NOT NULL, deleted_at INTEGER NOT NULL,
