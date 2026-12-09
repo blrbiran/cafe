@@ -13,6 +13,7 @@ Commands:
   status                                               one screen: daemon, version, router, root, traffic, pending config and the next command
   update                                               controlled upgrade and rollback of this machine's cafe (v4-2)
   protocol-version                                     print the wire protocol version (used by the updater's compatibility check)
+  schema-version                                       print the highest cafe.db schema this release opens (used by the updater's rollback check)
   daemon                                               manage the local daemon
   ask [options] <body...>                              send an Order and wait for replies
   answer <threadId> <clarificationThreadId> <text...>  answer a clarification from the original conversation
@@ -149,6 +150,15 @@ Options:
 Usage: cafe protocol-version [options]
 
 print the wire protocol version (used by the updater's compatibility check)
+
+Options:
+  -h, --help  display help for command
+
+=== cafe schema-version
+Usage: cafe schema-version [options]
+
+print the highest cafe.db schema this release opens (used by the updater's
+rollback check)
 
 Options:
   -h, --help  display help for command
