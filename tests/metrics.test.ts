@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store } from "../packages/daemon/src/store.ts";
-import { barista, customer, identity, startDaemon, untilClosed, useCleanup, tempDir } from "./helpers.ts";
+import { barista, customer, identity, startDaemon, untilClosed, useCleanup } from "./helpers.ts";
+import { restartableRoot } from "./harness/pair.ts";
 
 const cleanup = useCleanup();
 
@@ -122,10 +123,10 @@ describe("health stays a liveness probe (#319 v7 A1)", () => {
 
 describe("health metrics name their scope (#86)", () => {
   it("separates since-start counters, totals and last timings, and says when the daemon started", async () => {
-    const home = tempDir(cleanup, "cafe-m86-");
-
     const before = Date.now();
-    const d = await startDaemon("pc1", { mode: "root", home });
+    const root = await restartableRoot({ host: "pc1" });
+    cleanup.push(root.close);
+    const d = root.current();
     const b = await barista(d.addr, identity("builder", { description: "builds things" }));
     const c = await customer(d.addr);
     const res = await c.ask({ body: "metrics scope probe", to: "builder" });
@@ -144,10 +145,9 @@ describe("health metrics name their scope (#86)", () => {
     expect(first).toHaveProperty("lastSearchMs");
     c.close();
     b.client.close();
-    await d.stop();
+    await root.restart();
 
-    const again = await startDaemon("pc1", { mode: "root", home });
-    cleanup.push(again.stop);
+    const again = root.current();
     const second = (await fetch(`http://${again.addr}/api/health`).then((r) => r.json())).metrics;
     expect(second.eventsSinceStart).toBe(0);
     expect(second.threadsTotal).toBe(1);

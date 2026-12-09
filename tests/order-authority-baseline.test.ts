@@ -4,16 +4,18 @@ import { eventAssignments, type ThreadEnvelope } from "@cafe/protocol";
 import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
 import { CafeClient, type OrderHandle } from "@cafe/protocol/client";
 import { expect, it, vi } from "vitest";
-import { FAST, identity, startDaemon, waitFor, useCleanup, tempDir } from "./helpers.ts";
+import { FAST, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
+import { restartableRoot } from "./harness/pair.ts";
 
 const cleanup = useCleanup();
 type Ref = { threadId: string; orderId: string };
 
 it("records distinct receipt, ACK, claim and execution on the JSONL Order path", async () => {
-  const home = tempDir(cleanup, "cafe-order-baseline-");
   const timing = { ...FAST, ackTimeoutMs: 8000, heartbeatIntervalMs: 15_000, unicastDeadlineMs: 30_000 };
-  let daemon = await startDaemon("order-baseline", { home, mode: "root", timing });
-  cleanup.push(daemon.stop);
+  const root = await restartableRoot({ host: "order-baseline", timing });
+  cleanup.push(root.close);
+  const home = root.home;
+  let daemon = root.current();
   const workerState = join(home, "worker-resume.json");
   const askerState = join(home, "asker-resume.json");
   const deliveries: OrderHandle[] = [];
@@ -82,9 +84,8 @@ it("records distinct receipt, ACK, claim and execution on the JSONL Order path",
   await ack(initial.handle, initial.assignmentId);
   firstWorker.client.close();
   firstAsker.client.close();
-  await daemon.stop();
-  daemon = await startDaemon("order-baseline", { home, mode: "root", timing });
-  cleanup.push(daemon.stop);
+  await root.restart();
+  daemon = root.current();
   const asker = await durable("asker", askerState);
   const worker = await durable("worker", workerState);
   expect(asker.id).toBe(firstAsker.id);
@@ -118,9 +119,8 @@ it("records distinct receipt, ACK, claim and execution on the JSONL Order path",
 
   worker.client.close();
   asker.client.close();
-  await daemon.stop();
-  daemon = await startDaemon("order-baseline", { home, mode: "root", timing });
-  cleanup.push(daemon.stop);
+  await root.restart();
+  daemon = root.current();
   const reopenedAsker = await durable("asker", askerState);
   const reopenedWorker = await durable("worker", workerState);
   expect(reopenedAsker.id).toBe(firstAsker.id);
