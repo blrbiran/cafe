@@ -168,7 +168,7 @@ export class Store {
   }
   readonly home: string;
   /** Rows the schema-4 step of this open repaired (zero when the home was already at 4); /api/health shows them. */
-  readonly upgradeRepairs = { finalReplyAt: 0, finalReport: 0 };
+  readonly upgradeRepairs = { finalReplyAt: 0, finalReport: 0, failed: 0 };
 
   constructor(home: string) {
     this.home = home;
@@ -372,27 +372,32 @@ export class Store {
    * until a kv flag (`startupRepairs`, Round 92) said the home had finished them. Both fill a field of
    * Threads closed before the live fold (`applyThreadState`) wrote it, from the Thread's own events,
    * and append nothing. They read `events` and write `threads` only, so they run here, inside the
-   * ladder's transaction: a repair that throws rolls back every step and the open fails with the
-   * version unchanged. A repair the flag marks finished does not run again; the flag goes either way.
+   * ladder's transaction: a statement that fails rolls back every step and the open fails with the
+   * version unchanged; a row that cannot be repaired is skipped and counted (`repairRows`). A repair
+   * the flag marks finished does not run again; the flag goes either way.
    */
   private schemaV4(): void {
     const finished = this.getKv<{ finalReplyAt?: boolean; finalReport?: boolean }>("startupRepairs") ?? {};
+    const skipped = new Set<string>();
     if (!finished.finalReplyAt) {
       this.upgradeRepairs.finalReplyAt = this.repairRows((n, after) => this.threads.terminalPage(n, after), (meta) => {
         const final = this.orderFacts.finalReply(meta.file, meta.orderId);
         return final ? { ...meta, finalReplyAt: final.at } : undefined;
-      });
+      }, skipped);
     }
     if (!finished.finalReport) {
-      this.upgradeRepairs.finalReport = this.repairRows((n, after) => this.threads.reportedWithoutFinalReportPage(n, after), (meta) => this.withFinalReport(meta));
+      this.upgradeRepairs.finalReport = this.repairRows((n, after) => this.threads.reportedWithoutFinalReportPage(n, after), (meta) => this.withFinalReport(meta), skipped);
     }
     this.db.prepare("DELETE FROM kv WHERE key = 'startupRepairs'").run();
     const { finalReplyAt, finalReport } = this.upgradeRepairs;
     if (finalReplyAt || finalReport) this.logMessage?.(`schema 4: filled in ${finalReplyAt} final-reply time(s) and ${finalReport} result report(s) for Threads closed before the fields existed`);
   }
 
-  /** One schema-4 repair: page through `page` by (created_at, thread_id) and write each row `fix` returns. */
-  private repairRows(page: (n: number, after?: { createdAt: number; threadId: string }) => ThreadMeta[], fix: (meta: ThreadMeta) => ThreadMeta | undefined): number {
+  /**
+   * One schema-4 repair: page through `page` by (created_at, thread_id) and write each row `fix` returns.
+   * `skipped` holds the Threads either repair already skipped, so each is logged and counted once.
+   */
+  private repairRows(page: (n: number, after?: { createdAt: number; threadId: string }) => ThreadMeta[], fix: (meta: ThreadMeta) => ThreadMeta | undefined, skipped: Set<string>): number {
     let repaired = 0;
     let cursor: { createdAt: number; threadId: string } | undefined;
     for (let rows = page(1000); rows.length; rows = page(1000, cursor)) {
@@ -401,7 +406,16 @@ export class Store {
         try {
           fixed = fix(meta);
         } catch (error) {
-          throw new Error(`cafe.db schema 4: could not repair Thread ${meta.threadId}: ${(error as Error).message}`);
+          // A statement that fails (I/O, a full disk, a constraint) aborts the ladder at the old version.
+          // Anything else is this one row (an undecodable journal path or event): the fields are derived
+          // display data and the row stays as bad either way, so it is skipped and counted, not fatal.
+          if ((error as { code?: unknown }).code === "ERR_SQLITE_ERROR") throw error;
+          if (!skipped.has(meta.threadId)) {
+            skipped.add(meta.threadId);
+            this.upgradeRepairs.failed++;
+            this.logMessage?.(`schema 4: skipped repairing Thread ${meta.threadId}: ${(error as Error).message}`);
+          }
+          continue;
         }
         if (!fixed) continue;
         this.threads.write(fixed);

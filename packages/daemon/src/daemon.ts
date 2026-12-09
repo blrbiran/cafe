@@ -5252,6 +5252,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** Historical rows the schema-4 step repaired when this daemon opened its home (`Store.schemaV4`). */
   get finalReplyAtBackfilled(): number { return this.store.upgradeRepairs.finalReplyAt; }
   get finalReportBackfilled(): number { return this.store.upgradeRepairs.finalReport; }
+  /** Threads that step skipped because their row could not be repaired (each logged once). */
+  get upgradeRepairFailed(): number { return this.store.upgradeRepairs.failed; }
   /** #154: open Threads replicated from another Host that this Daemon cannot resume (owned remotely). */
   recoverySkippedMirrors = 0;
   /** #154: `recover()`'s return value, kept so /api/health can show it without re-running recovery. */

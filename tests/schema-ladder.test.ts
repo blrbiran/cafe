@@ -117,7 +117,7 @@ describe("schema ladder (#319 v14 §3.F)", () => {
     const home = oldHome("cafe-ladder-v4-");
     const store = new Store(home);
     try {
-      expect(store.upgradeRepairs).toEqual({ finalReplyAt: 1, finalReport: 1 });
+      expect(store.upgradeRepairs).toEqual({ finalReplyAt: 1, finalReport: 1, failed: 0 });
       expect(store.threads.get("t")).toMatchObject({ finalReplyAt: 300, finalReport: { orderId: "o", agentId: "agent:a", address: "a@h", text: "the report", at: 400 } });
       // Nothing appended: the step only writes the row.
       expect(store.readEvents(store.threads.get("t")!.file)).toHaveLength(4);
@@ -130,7 +130,7 @@ describe("schema ladder (#319 v14 §3.F)", () => {
     expect(version(home)).toBe(4);
     const again = new Store(home);
     try {
-      expect(again.upgradeRepairs).toEqual({ finalReplyAt: 0, finalReport: 0 });
+      expect(again.upgradeRepairs).toEqual({ finalReplyAt: 0, finalReport: 0, failed: 0 });
       expect(again.threads.get("t")?.finalReplyAt).toBeUndefined();
       expect(again.threads.get("t")?.finalReport).toBeUndefined();
     } finally {
@@ -142,7 +142,7 @@ describe("schema ladder (#319 v14 §3.F)", () => {
     const home = oldHome("cafe-ladder-v4-flag-", `INSERT INTO kv(key, value) VALUES ('startupRepairs', '{"finalReplyAt":true,"finalReport":true}');`);
     const store = new Store(home);
     try {
-      expect(store.upgradeRepairs).toEqual({ finalReplyAt: 0, finalReport: 0 });
+      expect(store.upgradeRepairs).toEqual({ finalReplyAt: 0, finalReport: 0, failed: 0 });
       expect(store.threads.get("t")?.finalReplyAt).toBeUndefined();
       expect(store.threads.get("t")?.finalReport).toBeUndefined();
       expect(store.getKv("startupRepairs")).toBeUndefined();
@@ -155,20 +155,41 @@ describe("schema ladder (#319 v14 §3.F)", () => {
     const partial = oldHome("cafe-ladder-v4-partial-", `INSERT INTO kv(key, value) VALUES ('startupRepairs', '{"finalReplyAt":true}');`);
     const opened = new Store(partial);
     try {
-      expect(opened.upgradeRepairs).toEqual({ finalReplyAt: 0, finalReport: 1 });
+      expect(opened.upgradeRepairs).toEqual({ finalReplyAt: 0, finalReport: 1, failed: 0 });
       expect(opened.getKv("startupRepairs")).toBeUndefined();
     } finally {
       opened.close();
     }
   });
 
-  it("fails the open and keeps version 3 when a repair throws", () => {
+  it("skips a row it cannot repair, repairs the rest and still reaches version 4", () => {
     // A second reported row whose `file` names no Thread: reading its journal throws (`not a journal path`).
-    const home = oldHome("cafe-ladder-v4-fail-", `INSERT INTO kv(key, value) VALUES ('startupRepairs', '{"finalReplyAt":true}');`,
+    const home = oldHome("cafe-ladder-v4-skip-", "",
       (store, meta) => store.putThread({ ...meta, threadId: "bad", createdAt: 200, file: `${store.home}/sessions/` }));
-    expect(() => new Store(home)).toThrow(/schema 4: could not repair Thread bad/);
+    const logged: string[] = [];
+    const store = new Store(home);
+    try {
+      store.logMessage = (message) => logged.push(message);
+      // Both repairs hit the bad row; it is counted and logged once.
+      expect(store.upgradeRepairs).toEqual({ finalReplyAt: 1, finalReport: 1, failed: 1 });
+      expect(logged.filter((m) => m.includes("skipped repairing Thread bad"))).toHaveLength(1);
+      expect(store.threads.get("t")).toMatchObject({ finalReplyAt: 300, finalReport: { text: "the report" } });
+      expect(store.threads.get("bad")?.finalReport).toBeUndefined();
+    } finally {
+      store.close();
+    }
+    expect(version(home)).toBe(4);
+  });
+
+  it("fails the open and keeps version 3 when a repair's statement fails", () => {
+    // The row write fails inside SQLite, as a full disk or an I/O error would.
+    const home = oldHome("cafe-ladder-v4-fail-", `
+      INSERT INTO kv(key, value) VALUES ('startupRepairs', '{"finalReplyAt":true}');
+      CREATE TRIGGER fail_repair BEFORE UPDATE ON threads BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;
+    `);
+    expect(() => new Store(home)).toThrow(/simulated write failure/);
     expect(version(home)).toBe(3);
-    // Rolled back whole: the flag is still there and the good row was not written either.
+    // Rolled back whole: the flag is still there and no row was repaired.
     const db = new DatabaseSync(join(home, "cafe.db"));
     try {
       expect(db.prepare("SELECT value FROM kv WHERE key = 'startupRepairs'").get()).toEqual({ value: '{"finalReplyAt":true}' });
