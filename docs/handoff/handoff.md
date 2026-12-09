@@ -263,9 +263,9 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
-### Round 102 — #319：重启后恢复投递改为「路由就绪即投递」（不再等 30 秒）→ deadline/进程存活检查单一权威 → 测试合并 → v16 第二阶段 spec 收敛到 0 CRITICAL（rev.9）并在独立分支实现完毕、全部门禁通过（**未合并到 main**，等多 Host 现场观察）
+### Round 102 — #319：重启后恢复投递改为「路由就绪即投递」（不再等 30 秒）→ deadline/进程存活检查单一权威 → 测试合并 → v16 第二阶段 spec 收敛到 0 CRITICAL（rev.9）并实现完毕、全部门禁通过；**应用户要求已合并到 main 并推送**（早于 spec §9 第 0 步的多 Host 现场观察）
 
-- **状态快照（接手先核对，不要照抄 HEAD）：** round-102 的内容已以 merge 提交并入 main 并推送（用户授权本轮推送）。v16 第二阶段在本地分支 `v16-stage2`（基于 round-102，24 个提交），**没有并入 main、没有推送**。daemon 已用 round-102 代码重启：协议仍是 4、schema v5，TUI 不必重启。工作树只剩主检出；agent 工作树都已删除（`v16-stage2` 分支保留）。
+- **状态快照（接手先核对，不要照抄 HEAD）：** round-102 的内容已以 merge 提交并入 main 并推送（用户授权本轮推送）。v16 第二阶段（分支 `v16-stage2`，24 个提交）**应用户要求（「否则 tester 无法测试」）已并入 main 并推送**，现场观察改为上线后进行。daemon 已用 main 代码重启到**协议 5、schema v6**（重启前已停机备份 `~/.cafe`，见 `~/.cafe/backups/round-102-stopped-*`）：所有 Host、CLI/Connector、TUI 会话（pi/omp/Claude Code）与 Web 标签页都要升级/重启。工作树只剩主检出；agent 工作树都已删除（`v16-stage2` 分支保留）。
 - **用户拍板（本轮）：** ① 恢复投递按「投递是 reducer 状态 + 事件触发」做，不做「30 秒改 0」；② 不值得做的事不做（清单见下，已转测试者）；③ 授权本轮推送 origin main；④ prompt 库分析写到 `~/code/skills/orca/orca_archived_files/prompt-library-review-20261209.md`（给 Orca 的 agent 看）。
 - **阅读顺序：** [恢复投递 spec](../superpowers/specs/2026-12-09-cafe-recovery-delivery-design.md)（rev.3）→ [v16 spec](../superpowers/specs/2026-12-09-cafe-log-shipping-v16-design.md)（rev.9；§19–§21 是第二阶段三轮评审的处置，覆盖正文旧说法）→ [第二阶段计划](../superpowers/plans/2026-12-09-v16-stage2-plan.md) → 本节。
 - **结果（已在 main）：**
@@ -277,7 +277,7 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
   - 门禁（全部在该分支上跑）：typecheck；全量 354 文件 / 2,113 条，唯一失败是两处叠放的文档注释，已修；**写页门槛 −5.71%**（每 Order 页数 205.5 → 193.7）；多 Host 压测 3 轮：分支只多出 1 次 `replication-cursor`「idempotent」失败，查明是测试竞态（明文子 Host 也转发别的 origin 的行，Root 先从 pc2 拿到全部事件时对 pc1 的位置可能还是 0），已改为等待位置；`routing:eval` 67/67；`authority-drill` 11/11；web build。`test:release` 有 1 项「read-only probe against the installed pi/omp」失败，main 上同样失败，是本机安装环境问题，不是回归。
 - **门禁（main 部分）：** typecheck；全量 343 文件 / 2,031 条：1 条文档注释卫生（已修）、1 条 `collect-all` 偶发（300 ms 真实 deadline、负载 75，单独重跑与 4 路并行都通过，记入 `tests/.flaky.jsonl`）。
 - **等用户/下一轮：**
-  1. **v16 第二阶段上线**（必须等人）：spec §9 第 0 步要求在运行第一阶段代码的 Root 上、连续 ≥7 天、有真实多 Host 负载（`replication.fanout.registryOnly > 0`）时 `registryAssignedNoRow = 0`。本机只有一个 Host（读到 0/0，不能证明回填没漏）。需要用户在多 Host 环境观察后，决定把 `v16-stage2` 合入 main 并做协议 5 断代（所有 Host、CLI/Connector、TUI 会话、Web 标签页一起升级）。
+  1. **v16 第二阶段的现场观察**（已合并，观察改为上线后做；必须等人）：spec §9 第 0 步要求在运行第一阶段代码的 Root 上、连续 ≥7 天、有真实多 Host 负载（`replication.fanout.registryOnly > 0`）时 `registryAssignedNoRow = 0`。本机只有一个 Host（读到 0/0，不能证明回填没漏）。第二阶段已删掉该计数器，所以观察只能改看第二阶段的按链路健康（`/api/health` 的 `replication.links`：`stalled`、`repairing`、`orphan_unresolved`、`repair_expired` 应长期为 0/空）；发现异常按 spec §11 排查。
   2. **一个产品行为待确认**：被本 Host 删除（有墓碑）的 Thread，若别的 Host 之后又有新活动（比墓碑新的事件），第二阶段会把整段删除前的历史修复回来（「重新加入」语义）。保留期裁剪的 Thread 这样做是对的；用户手动删除的 Thread 是否也应如此，请定。`log-orphan` 测试中有用例记录了这一行为。
   3. **第二阶段的常量**：`N_POS`、每 16 页落盘、`PRIOR_HOOK_BUDGET` 是初值，`perf-p99` 实测 5 ms 一页真实扫描行数后再定。
   4. 下一步（第二阶段之后）：L10b（`final-accepted` 只带引用）与 relay 只带本目标指派；然后按功能切片拆 `daemon.ts`（本轮的等待表就是一个可抽出的投递模块）；写入 COMMIT 成本先做「每单事件数 × 每事件写入」审计再定。
