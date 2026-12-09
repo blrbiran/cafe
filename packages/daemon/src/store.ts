@@ -296,6 +296,12 @@ export class Store {
   readonly home: string;
   /** Rows the schema-4 step of this open repaired (zero when the home was already at 4); /api/health shows them. */
   readonly upgradeRepairs = { finalReplyAt: 0, finalReport: 0, failed: 0 };
+  /**
+   * #319 v17 §3.E: what this open did to the schema — the version it found, the version it left, and
+   * whether it ran the ladder. `/api/health` reports it so a person can tell a migrated home from a
+   * fresh one; the CLI prints the version. Reads no clock.
+   */
+  readonly schemaRun = { from: 0, to: 0, migrated: false };
 
   /** Whether this Store runs the leased schema steps (and may arm the log). */
   private readonly migrate: boolean;
@@ -499,6 +505,8 @@ export class Store {
     const readVersion = () => (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
     const seen = readVersion();
     if (seen > SCHEMA_VERSION) throw new Error(`cafe.db has schema version ${seen}, newer than this cafe (${SCHEMA_VERSION}); install the same or a newer cafe release`);
+    this.schemaRun.from = seen;
+    this.schemaRun.to = seen;
     // #319 v16 §3.6 (rev.3 I3, rev.4 M4): any process brings the database to 4; only the daemon,
     // under its writer lease, runs the steps above it. A database already past 4 opens as it is.
     const target = this.migrate ? SCHEMA_VERSION : SHARED_SCHEMA_VERSION;
@@ -516,7 +524,11 @@ export class Store {
       if (this.migrate && version < 6) this.schemaV6();
       if (this.migrate && version < 7) this.schemaV7();
       if (this.migrate && version < 8) this.schemaV8();
-      if (version < target) this.db.exec(`PRAGMA user_version = ${target}`);
+      if (version < target) {
+        this.db.exec(`PRAGMA user_version = ${target}`);
+        this.schemaRun.to = target;
+        this.schemaRun.migrated = true;
+      }
       this.db.exec("COMMIT");
     } catch (error) {
       if (this.db.isTransaction) this.db.exec("ROLLBACK");
@@ -2328,6 +2340,15 @@ export class Store {
   debugPragma(name: string): unknown {
     const row = this.db.prepare(`PRAGMA ${name}`).get() as Record<string, unknown> | undefined;
     return row ? Object.values(row)[0] : undefined;
+  }
+
+  /**
+   * #319 v17 §3.E: what this open found and left — the schema version on disk and whether the
+   * ladder ran. `/api/health` reports it (a migrated home reads differently from a fresh one).
+   */
+  schemaStatus(): { version: number; from: number; migrated: boolean; target: number } {
+    const version = (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
+    return { version, from: this.schemaRun.from, migrated: this.schemaRun.migrated, target: SCHEMA_VERSION };
   }
 
   /** Round 85 (#319 Phase 1): the authority's own health, for `/api/health`.

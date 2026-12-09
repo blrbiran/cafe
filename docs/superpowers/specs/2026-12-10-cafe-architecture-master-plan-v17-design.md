@@ -39,3 +39,112 @@ Git 跟踪的 TS/TSX：
 ## 2. 方法
 
 四路只读测绘（`daemon.ts` 职责、存储与热路径、测试重复、产品化缺口），与代码对码后按「性能 > 技术债 > 算法 > 维护 > 行数」排序。每项改动写清：替代的是哪条规则、退场条件、以及测量的方法。本轮不重开已由用户否决的项（Thread 行拆分、索引裁剪、participants 改键、L11 读 worker、全局 100× 验收）。
+
+**确定性写页门禁**（`node scripts/pages-gate.ts run --orders=120 --breakdown`，Round 103 基线=main `047ece3`）：
+
+- 21,853–23,258 frames、1,987 commits、1,400 events；**193.8 pages/Order**、16.6 pages/event、11.7 pages/commit。
+- 模板：`INSERT INTO events` 42.2%、`INSERT INTO threads` 20.5%、`INSERT INTO search_index` 14.4%、`UPDATE threads SET meta…` 10.4%、`thread_participants` 6.6%、`agent_events` 3.9%、`event_assignments` 3.1%、`channel_stats` 2.6%。
+- `--batch=1,4,8`：193.8 → 138.5（−28.5%）→ 103.2（−46.7%）pages/Order。**提交次数**是主要成本（COMMIT 1.33 ms/次，占 replay CPU 的绝大部分）。
+
+## 3. 设计
+
+### 3.A 删除原因：手动删除是终局，保留期裁剪可修复（schema v7，已实现）
+
+v16 把墓碑做成「删除位置快照 + 时间门控」，两种删除行为相同：别的 Host 有新活动时会把完整历史修复回来。用户问「手动删除的对话是不是不应该修复回来」，结论：**是**。用删除意图区分，不加开关。
+
+- `deleted_threads` 增加 `reason`（`retention` | `manual`）与 `orders`（手动删除时的 Order id 集合，JSON 数组）。
+- **保留期裁剪**：行为不变（本地省空间，不是不要内容）；新活动经 `log/prior` 修复回完整历史。
+- **手动删除**：`Store.tombstoned` 对 `orders` 里的 Order 一律拒绝（与到达时间、时钟无关）；`historyPassesTombstone` 对手动墓碑恒为 false，修复历史也带不回来；`pruneTombstones` 只裁剪 `retention` 行；删除之后新建的 Order 照常建 Thread，只带删除后的内容。
+- 迁移：v6 → v7 的既有行一律 `retention`（它们此前遵守的就是裁剪语义）。
+- 验收：`tests/log-tombstone-reason.test.ts`（7 条：记录、迟到行拒绝、新 Order 重建、裁剪墓碑按期删除、重启后仍生效、v6→v7 迁移、daemon 真实入口）。原有 `log-tombstone` / `log-orphan` / `log-join` 全绿。
+
+### 3.B 已接受答案只带引用（L10b，协议 6，已实现）
+
+`order.final-accepted` 原先整份复制被接受回复的 `text`/`attachments`（TLS 每单每副本约 1.2 KB）。v16 的有序日志提供了 L10b 的前提：同一发送方的行按 rowid 顺序到达，被接受的回复一定先于它落盘。
+
+- **线上与库里**：`{ agentId, assignmentId, replyEventId }`，`text`/`attachments` 变为可选（只有旧行有）。
+- **读侧水合**：`Store.hydrate(env)` 在 `text` 缺失时按 `replyEventId` 主键点查回复行，返回带正文的视图；`hydrateAll` 批量。所有 `events` 读取入口（`readEventsFromSeq`、`readOrderEvents`、分页、`readEventsAfter`、`readMatchingEvents`、`readNewestEvent`、`findLastEvent`、搜索追赶）都经过它。**daemon 写路径**（`writeRecordedEvent`）把水合后的视图交给 `updateMeta`/`consumeRecordedEvent`/live 推送，日志写 `raw`。
+- **客户端**：出站事件已经是水合的，客户端代码不改。
+- **证明匹配**：`matchesAcceptedReply` 在决策不带 `text` 时只比较 agentId/assignmentId（旧行仍逐字比较）。
+- **搜索**：索引回复行本身，引用行不重复索引。
+- 验收：`tests/final-accepted-reference.test.ts`（3 条：本地行无正文但五处读者有正文、跨 Host 复制的引用行在另一侧水合、旧行原样可读）。
+
+### 3.C 删除派生表 `events_totals` 与其触发器（schema v8，已实现）
+
+`events_totals_ai/ad/au` 三个触发器在每次事件插入/更新/删除时 upsert 派生表。确定性门禁实测 **−6.04% pages/Order**（23,258 → 21,853 frames），replay CPU 每 120 单约 28 ms。只服务两个 loopback 健康值（`/api/metrics`、`/api/health.quarantined`），而 `/api/metrics` 没有任何轮询者。
+
+- 删除表与三个触发器；`eventsMetrics()`/`quarantinedCount()` 改为对 `events` 的按需聚合（全表扫描，只在人工打开的 loopback 路由上）。
+- 写路径每事件少一条语句；`deleteThreads` 少一条 DELETE。
+- 退场条件：若将来有轮询者需要这两个值，加一个增量投影（每 Thread 一行、随删除维护），而不是回到每事件触发器。
+- 同批：`listByParticipant` 的 `IN (subquery)` 改为 `EXISTS`（10k Threads：55.9 ms → 1.8 ms，计划由排序变成 creation 索引 seek + LIMIT 停止）；`query-plans.test.ts` 新增钉住该计划的用例。
+- 验收：`event-totals`（旧 oracle 保留，改为按需聚合的对账）、`schema-v6`/`schema-ladder`/`without-rowid`/`metrics` 更新；`gate:pages` 通过（−6.04%，门槛 +1%）。
+
+### 3.D 拒绝的杠杆（实测数据）
+
+- **提交合并放大（`queueMicrotask` → `setImmediate`/2 ms 定时器）**：门禁 `--batch=4` 显示 −28.5% 页，但分组要在任何可长等待之前提交，否则 `BEGIN IMMEDIATE` 会持写锁跨 LLM 路由（最长 10 s），并抹掉「路由中」可见窗口。**不做**；提交次数已由 Round 93 的「同一回调一提交」定形。
+- **Thread 行拆分 / 索引裁剪 / participants 改键**：前两轮已实测否决（+1.8–2.9%、−4.6%、−3.3%），不重开。
+- **读 worker（L11）**：读占主线程 2%，worker 仍需主线程多轮，不做。
+
+### 3.E 产品化（形态 C）缺口与最小补齐
+
+审计（四路之一，对码）结论：协议拒绝、schema 阶梯、`cafe update` 的协议门禁与自动回滚都在；缺的是 **升级前备份、持久迁移状态、健康页的 schema 与迁移字段、迁移感知的 update 校验、运维指标（磁盘/积压年龄/提交延迟）、以及一份如实的 stop-write → backup → migrate → verify → rollback 手册**。
+
+本轮实现：
+
+1. `/api/health` 增加 `schemaVersion`（当前库版本）与 `store.migration`（本次打开是否跑了阶梯步骤、从哪个版本到哪个版本）。
+2. `cafe update apply` 在停写后、切换符号链接前，把 `cafe.db`、`cafe.db-wal`（存在时）复制到 `backups/<timestamp>-pre-update/`，并写 `migration.json`（from/to/backup/时间），失败则中止升级。
+3. `cafe daemon status` 打印 schema 版本；`cafe update rollback` 在目标版本 schema 低于当前库时拒绝，并打印备份路径。
+4. README 增加「Upgrading cafe.db schema」手册：停写、备份、升级、验证、回退（含「已产生新写入后只能向前修复」）。
+
+不在本轮：磁盘水位、提交延迟直方图、积压年龄（需要新的采样器，另立小 spec）。
+
+### 3.F `daemon.ts` 功能切片（本轮只做低风险第一刀）
+
+审计给出八刀：查询/视图（低风险）→ 名册/团队（中）→ Root/子链路（中）→ 投递/等待表（中高）→ Host 身份/入会（中，安全敏感）→ 事件入口（高，COMMIT 所在）→ 恢复（高）→ 创建/路由（最高）。
+
+本轮只做「查询/视图」的前置：把路由里每请求重建 7 次 `TeamView` 的问题收敛为**一次快照**（`routeExplicit` 内复用），并抽出一个 `isOpenStatus` 谓词替换 6 处手写（2087/3454/4868/5041/7125/7522 + mirrors.ts）。移动整块方法留待下一轮，因为查询/视图的依赖面（tracking、metas、mirrors、registry 各一份）需要先定义 `ViewDeps`。
+
+### 3.G 测试夹具收敛（B1–B3）
+
+审计确认 345 个文件里**没有真正的断言重复**（同输入/同前置/同承诺/同观察），可减的是夹具层：
+
+- B1 重启夹具：`tests/direct-links.test.ts` 里手写的 `restartableRoot` 改用 `harness/pair.ts` 的共享实现；其余 8 个文件的重启块本轮不动（它们各自带不同的配置，迁移风险大于收益，记录在案）。
+- B2 CLI runner：`tests/cli-runner.ts` 增加同步版本，迁移 `cli.test.ts`/`tls-cli`/`config-keys`/`team-path-cli` 的 10 个包装。
+- B3 TLS 夹具：删除零引用的 `caAgent`；`tls-runtime-renewal`/`tls-renew` 的 leaf 读取合并进 `tls-helpers`。
+- B5：`sse-slow-reader-baseline` 的 96×64 KiB 突刺降到 8 帧（断言不变）。
+
+每批单独提交，测试数与断言数不变。
+
+## 4. 下一轮（本轮不做）
+
+1. **relay 只带引用**：直连仍是 live-only，没有顺序保证，需要「投递等待证据」设计（与 `pending_events` 同机制）。
+2. `daemon.ts` 查询/视图整块抽取（ViewDeps）与投递/等待表抽取；名册切片同时消掉路由里的 7 次 TeamView 重建。
+3. `order/relay` 证明的 N² 体积（广播时每目标一份）。
+4. 运维指标：磁盘水位、提交延迟、积压年龄、WAL 大小。
+5. 升级手册演练（真实停写 + 备份 + 回退），需要用户在自己的机器上做一次。
+
+## 9. 独立评审（2026-12-10，`ecc:architect`，只读对码）
+
+（评审结果与处置见 §9.1，评审前已按用户「尽量多做」的委托实现了 §3.A–§3.C、§3.F 的一小部分与 §3.G 的一部分；评审针对设计与实现是否一致、是否有 CRITICAL 行为差异。）
+
+### 9.1 处置
+
+（待填）
+
+## 10. as built 与实测
+
+### 10.1 按批次
+
+- **A**（`7c8ae0a`）：§3.A，schema v7。测试 `log-tombstone-reason`（7 条）。
+- **B**（`7b06a4f`）：§3.B，协议 6。测试 `final-accepted-reference`（3 条）。协议断言更新（`versions`、`protocol-auth`）。
+- **C**（`4aa6fc0`）：§3.C，schema v8 + `listByParticipant`。`gate:pages` −6.04%。
+
+### 10.2 实测
+
+- `gate:pages`（120 单，与 main `047ece3` 对照）：193.817 → 182.108 pages/Order（−6.04%），frames 23,258 → 21,853；门槛 +1% 通过。
+- `listByParticipant`：计划由 `USE TEMP B-TREE` 改为 `threads_created_id` seek（`query-plans` 新用例钉住）；10k Threads 实测 55.9 ms → 1.8 ms（测绘子代理，暖库）。
+- 未测：多 Host 现场 p99、`perf-p99` 全矩阵、磁盘/内存占用对比 —— 本轮不做性能倍数声明。
+
+### 10.3 下一轮的入口
+
+见 §4。

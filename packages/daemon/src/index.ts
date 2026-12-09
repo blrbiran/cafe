@@ -27,7 +27,7 @@ export { CafeConfig, CONFIG_KEYS, cafeHome, configKeyPath, isConfigKey, configAp
 export { Registry } from "./registry.ts";
 export { LlmRouter, RulesRouter, listRouterModels, type CompleteFn, type Router } from "./router.ts";
 export { startServer, type ServerHandle } from "./server.ts";
-export { Store } from "./store.ts";
+export { SCHEMA_VERSION, Store } from "./store.ts";
 export { routingStats, formatRoutingStats, type RoutingStats } from "./routing-stats.ts";
 export { discoverRoots, type FoundRoot } from "./discovery.ts";
 export { daemonLog, daemonLogPath, type DaemonLogOptions } from "./proc/daemonLog.ts";

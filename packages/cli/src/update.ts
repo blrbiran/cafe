@@ -1,5 +1,5 @@
 import { spawn, execFileSync } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
@@ -46,6 +46,8 @@ export interface ApplyResult {
   health: HealthResult;
   rolledBack: boolean;
   drained?: { waitedMs: number; openThreads: number; retryable: string[] };
+  /** #319 v17 §3.E: the pre-update database copy, when one was taken. */
+  backup?: string;
   warning?: string;
 }
 
@@ -53,6 +55,33 @@ const releasesDir = (home: string) => join(home, "releases");
 const currentLink = (home: string) => join(home, "current");
 const stateFile = (home: string) => join(home, "update.json");
 const lockFile = (home: string) => join(home, "update.lock");
+
+/** Where the pre-update backup of the database for `to` lives (only when one was taken). */
+export const preUpdateBackup = (home: string, to: string) => join(home, "backups", `${to}-pre-update`);
+
+/**
+ * #319 v17 §3.E: copy `cafe.db`, its WAL and SHM while the daemon is stopped, before new code touches
+ * the schema. A migration that fails, or a person who wants the old content back, then has the exact
+ * bytes this release started from. Returns the directory, or throws when the copy is incomplete —
+ * half a backup is worse than none. A home with no `cafe.db` yet (first start) needs none.
+ */
+export function backUpDatabase(home: string, to: string): string | undefined {
+  const db = join(home, "cafe.db");
+  if (!existsSync(db)) return undefined;
+  const dir = preUpdateBackup(home, to);
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  for (const name of ["cafe.db", "cafe.db-wal", "cafe.db-shm"]) {
+    const from = join(home, name);
+    if (existsSync(from)) copyFileSync(from, join(dir, name));
+  }
+  for (const name of ["cafe.db", "cafe.db-wal", "cafe.db-shm"]) {
+    const from = join(home, name);
+    if (existsSync(from) && statSync(join(dir, name)).size !== statSync(from).size) throw new Error(`backup_incomplete: ${name} was not copied whole to ${dir}`);
+  }
+  writeFileSync(join(dir, "backup.json"), `${JSON.stringify({ at: Date.now(), release: to, home }, null, 2)}\n`);
+  return dir;
+}
 
 export function readUpdateState(home: string): UpdateState {
   try {
@@ -166,8 +195,7 @@ export interface ApplyOptions {
 }
 
 export async function applyUpdate(opts: ApplyOptions): Promise<ApplyResult> {
-  const { home, base, file, sha256, drainTimeoutMs = 30_000, healthTimeoutMs = 30_000 } = opts;
-  mkdirSync(releasesDir(home), { recursive: true });
+  const { home, base, file, sha256, drainTimeoutMs = 30_000, healthTimeoutMs = 30_000 } = opts;  mkdirSync(releasesDir(home), { recursive: true });
   let lock: number;
   try {
     lock = openSync(lockFile(home), "wx");
@@ -235,12 +263,16 @@ export async function applyUpdate(opts: ApplyOptions): Promise<ApplyResult> {
     }
 
     writeUpdateState(home, { ...state, pending: to, updatedAt: Date.now() });
+    // #319 v17 §3.E: the daemon is stopped (the drain above) and the old schema is still on disk: this
+    // is the only moment a complete copy can be taken. Only the daemon migrates, so the copy is the
+    // exact pre-upgrade database.
+    const backup = backUpDatabase(home, to);
     switchCurrent(home, to);
     startRelease(home, to);
     const hr = await waitHealthy(base, to, healthTimeoutMs);
     if (hr.ok) {
       writeUpdateState(home, { current: to, lastGood: to, updatedAt: Date.now(), log: logEntry(state, { at: Date.now(), action: "apply", ok: true, from, to }) });
-      return { ok: true, from, to, switched: true, health: hr, rolledBack: false, drained, warning };
+      return { ok: true, from, to, switched: true, health: hr, rolledBack: false, drained, ...(backup ? { backup } : {}), warning };
     }
 
     // Health check failed: go back to the previous / last-known-good release.
@@ -255,7 +287,8 @@ export async function applyUpdate(opts: ApplyOptions): Promise<ApplyResult> {
         updatedAt: Date.now(),
         log: logEntry(state, { at: Date.now(), action: "apply", ok: false, from, to, error: hr.error }),
       });
-      return { ok: false, from, to, switched: true, health: hr, rolledBack: true, drained, warning: old.ok ? warning : `${warning ?? ""} rollback health: ${old.error}`.trim() };
+      const rollbackWarning = [backup ? `database backup kept at ${backup} (an older release cannot open a migrated database; restore this copy to go back)` : "", old.ok ? "" : `rollback health: ${old.error}`].filter(Boolean).join("; ");
+      return { ok: false, from, to, switched: true, health: hr, rolledBack: true, drained, ...(backup ? { backup } : {}), warning: [warning, rollbackWarning].filter(Boolean).join("; ") || undefined };
     }
     writeUpdateState(home, { ...state, pending: undefined, updatedAt: Date.now(), log: logEntry(state, { at: Date.now(), action: "apply", ok: false, from, to, error: hr.error }) });
     return { ok: false, from, to, switched: true, health: hr, rolledBack: false, drained, warning };
@@ -271,6 +304,17 @@ export async function rollbackUpdate(opts: { home: string; base: string; healthT
   const back = state.lastGood;
   if (!back || !existsSync(join(releasesDir(home), back))) throw new Error("no last-known-good release to roll back to");
   const before = await health(base);
+  // #319 v17 §3.E: a schema a release cannot open is refused up front, with the way back. The code
+  // alone cannot undo a migration; only the pre-update copy can (and only before new writes).
+  const schema = (before as { schema?: { version: number } } | undefined)?.schema?.version;
+  const target = targetSchema(join(releasesDir(home), back));
+  if (schema !== undefined && target !== undefined && target < schema) {
+    const backup = preUpdateBackup(home, back);
+    throw new Error(
+      `schema_too_new: this database is at schema ${schema} and release ${back} opens at most ${target}; an older release cannot open it. ` +
+        `Restore the pre-update copy first${existsSync(join(backup, "cafe.db")) ? ` (${backup})` : " (none was taken — check cafe update status)"}, then run cafe update rollback.`,
+    );
+  }
   if (before) await stopDaemon(base);
   switchCurrent(home, back);
   startRelease(home, back);
@@ -284,8 +328,17 @@ export async function rollbackUpdate(opts: { home: string; base: string; healthT
   return { ok: hr.ok, from: before?.version, to: back, switched: true, health: hr, rolledBack: true };
 }
 
-export async function updateStatus(home: string, base: string) {
-  const state = readUpdateState(home);
+/** The highest schema a staged release's CLI reports (`cafe schema-version`), or undefined. */
+function targetSchema(releaseDir: string): number | undefined {
+  try {
+    const n = Number(runCli(releaseDir, ["schema-version"], releaseDir));
+    return Number.isInteger(n) && n > 0 ? n : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function updateStatus(home: string, base: string) {  const state = readUpdateState(home);
   const h = await health(base);
   return { ...state, currentTarget: currentTarget(home), running: h ? { version: h.version, pid: h.pid, draining: !!h.draining } : undefined };
 }

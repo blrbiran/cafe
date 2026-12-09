@@ -82,4 +82,12 @@ program
   .action(() => {
     out(String(PROTOCOL_VERSION), { protocolVersion: PROTOCOL_VERSION });
   });
+
+program
+  .command("schema-version")
+  .description("print the highest cafe.db schema this release opens (used by the updater's rollback check)")
+  .action(async () => {
+    const { SCHEMA_VERSION } = await import("@cafe/daemon");
+    out(String(SCHEMA_VERSION), { schemaVersion: SCHEMA_VERSION });
+  });
 }
