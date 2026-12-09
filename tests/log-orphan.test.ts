@@ -272,6 +272,62 @@ describe("repair marks (#319 v16 §4.5 rev.9 CRIT-B, N46)", () => {
     expect(child.repairMarked("T")).toBe(true);
   });
 
+  it("a mark left by a cut repair survives the peer's new log id: from 0, T's next row repairs it from the new log", async () => {
+    const child = open("c1");
+    // After a crash mid-repair: T exists with its creation only, marked, the position under another log.
+    child.putThread(threadMeta(child, "T", "c1"));
+    child.appendEvent(child.threadFile("T", 1), at(created("T", "c1"), 1));
+    child.transaction(() => {
+      child.markRepair("T", "root", "fromRoot");
+      child.logReceived.put({ peer: "root", logId: "the-old-log", mode: "fromRoot", epochN: 1, epochRun: "r", pos: 2 ** 32 + 50, priorCursor: null, ownOrigin: false });
+    });
+    const root = open("root", true);
+    commit(root, at(created("T", "c1"), 1), at(replied("T", "root", "r1"), 2), at(replied("T", "c2", "r2"), 3), at(replied("T", "root", "r3"), 4));
+    const w = connect(root, child);
+    await waitFor(() => w.recv.state === "live" && texts(child, "T").length === 4, 5000);
+    expect(texts(child, "T")).toEqual(["order.created", "r1", "r2", "r3"]);
+    expect(w.recv.record.logId).toBe(root.logIdentity().id);
+    expect(priors(w).length).toBeGreaterThan(0);
+    expect(child.repairMarked("T")).toBe(false);
+  });
+
+  it("a history over 4 MiB is fetched over two rounds, the page asked again in between", async () => {
+    const root = open("root", true);
+    const child = open("c1");
+    commit(root, at(created("T", "c1"), 1));
+    for (let i = 1; i <= 8; i++) commit(root, at(replied("T", "root", `${i}:${big}`), 1 + i));
+    // The child held T (its position past it), then pruned it.
+    child.putThread(threadMeta(child, "T", "c1"));
+    for (const e of root.readEvents(root.threadFile("T", 1))) child.appendEvent(child.threadFile("T", 1), e);
+    const w = connect(root, child);
+    await waitFor(() => w.recv.state === "live");
+    child.deleteThreads([child.threads.get("T")!]);
+    commit(root, at(replied("T", "root", "new"), Date.now() + 1000));
+    await waitFor(() => texts(child, "T").includes("new") && w.recv.state === "live", 10_000);
+    expect(texts(child, "T")).toHaveLength(10);
+    // prior… page prior… page: the round stopped at the budget and the next one went on from its cursor.
+    const methods = w.calls.map((c) => c.method);
+    const firstPrior = methods.indexOf("log/prior");
+    const secondRound = methods.indexOf("log/prior", methods.indexOf("log/page", firstPrior));
+    expect(secondRound).toBeGreaterThan(firstPrior);
+    expect(w.calls[secondRound]!.params.cursor).toBeDefined();
+  });
+
+  it("a repair that does not finish shows on the inbound link (`repairing`)", async () => {
+    const child = open("c1");
+    const l = memoryLink();
+    l.a.handleSync("log/page", (params, _p, reply) => reply({ gen: params.gen, id: "L", after: params.after, upTo: params.after + 1, entries: [{ pos: 1, originHost: "root", originSeq: null, env: replied("T", "root") }], done: true }));
+    // The history request is never answered.
+    l.a.handleSync("log/prior", () => {});
+    let clock = 1_000;
+    const r = new LogReceiver({ store: child, apply: logApply(child), wouldOrphan: logWouldOrphan(child), classify: () => ({ kind: "retry", reason: "x", poison: false }), now: () => clock });
+    cleanups.push(() => { r.stop(); l.a.closed(); });
+    r.attach(l.b, "root", "fromRoot");
+    await waitFor(() => r.health()[0]?.repairing !== undefined);
+    clock += 61_000;
+    expect(r.health()[0]).toMatchObject({ state: "paging", stalled: true, repairing: { threads: 1, sinceMs: 61_000 } });
+  });
+
   it(`no new repair starts past ${REPAIR_MAX} marks; the orphan keeps the position`, async () => {
     const root = open("root", true);
     const child = open("c1");
