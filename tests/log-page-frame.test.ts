@@ -159,6 +159,32 @@ describe("page ⊇ frame (#319 v16 N5, N12)", () => {
     expect(s.link(peer)!.state).toBe("catchup");
   });
 
+  it("N6 (rev.8 CRIT-1): a Thread evicted from the relevance cache still gets its Root reply framed, after one table read", () => {
+    const store = open("root", true);
+    store.threadHosts.cacheMax = 4;
+    const s = sender(store, ["root", "root"]);
+    store.onCommitted = (journal, relevance) => s.onCommitted(journal, relevance);
+    const { peer, frames } = wire();
+    s.attach(peer, "fromRoot", ["c1", "c1"]);
+    commit(store, created("T", "c1"));
+    page(s, peer, { mode: "fromRoot", after: 0 });
+    // Five other Threads push T out of the cache.
+    for (let i = 0; i < 5; i++) commit(store, created(`X${i}`, "c2"), replied(`X${i}`, "root"));
+    const db = (store.threadHosts as unknown as { db: { prepare(sql: string): unknown } }).db;
+    const prepare = db.prepare.bind(db);
+    let reads = 0;
+    db.prepare = (sql: string) => {
+      if (sql.startsWith("SELECT host FROM thread_hosts WHERE thread_id")) reads++;
+      return prepare(sql);
+    };
+    commit(store, replied("T", "root", "after eviction"));
+    commit(store, replied("T", "root", "cached again"));
+    db.prepare = prepare;
+    const texts = frames().flatMap((f) => (f.params.entries ?? []).map((e: { env: { event: { text?: string } } }) => e.env.event.text));
+    expect(texts).toEqual(["after eviction", "cached again"]);
+    expect(reads).toBe(1);
+  });
+
   it("a failed commit hook sends every live link a catchup frame", () => {
     const store = open("root", true);
     const s = sender(store, ["root", "root"]);

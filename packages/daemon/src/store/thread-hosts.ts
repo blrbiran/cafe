@@ -35,6 +35,8 @@ export class ThreadHosts {
   private readonly db: SqliteDb;
   private readonly journal: RelevanceJournal;
   private readonly cache = new Map<string, Set<string>>();
+  /** Threads whose Host set is cached (LRU); tests shrink it to evict (N6). */
+  cacheMax = CACHE_MAX;
   /** Whether this Host writes rows (a Root); a child's events never make it read them. */
   enabled = false;
   /** This Host's keys (its name and hostId): never a row. */
@@ -145,7 +147,7 @@ export class ThreadHosts {
   private remember(threadId: string, hosts: Set<string>): void {
     this.cache.delete(threadId);
     this.cache.set(threadId, hosts);
-    if (this.cache.size > CACHE_MAX) this.cache.delete(this.cache.keys().next().value!);
+    if (this.cache.size > this.cacheMax) this.cache.delete(this.cache.keys().next().value!);
   }
 
   /** This transaction's entries for one Thread: the keys it added or read, and whether it dropped it. */
