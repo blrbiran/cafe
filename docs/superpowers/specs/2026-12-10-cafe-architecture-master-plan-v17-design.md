@@ -159,7 +159,8 @@ v16 把墓碑做成「删除位置快照 + 时间门控」，两种删除行为�
 
 - `gate:pages`（120 单，与 main `047ece3` 对照）：193.817 → 182.108 pages/Order（−6.04%），frames 23,258 → 21,853；门槛 +1% 通过。
 - `listByParticipant`：计划由 `USE TEMP B-TREE` 改为 `threads_created_id` seek（`query-plans` 新用例钉住）；10k Threads 实测 55.9 ms → 1.8 ms（测绘子代理，暖库）。
-- 未测：多 Host 现场 p99、`perf-p99` 全矩阵、磁盘/内存占用对比 —— 本轮不做性能倍数声明。
+- **门禁全套**：typecheck；`npm test` 全量（唯一失败是 CLI 命令树快照缺新命令 `schema-version`，已更新快照）；`routing:eval` 67/67；`npm run check --workspace @cafe/web` + `build:web`；`test:stress` 3 轮 × 32 文件 × 2（分支/基线），分支与基线均 0 失败。
+- 未测：多 Host 现场 p99、`perf-p99` 全矩阵、磁盘/内存占用对比、`test:release`（本轮未改打包路径，但改了 schema → 发布前应跑）—— 不做性能倍数声明。
 
 ### 10.3 下一轮的入口
 
