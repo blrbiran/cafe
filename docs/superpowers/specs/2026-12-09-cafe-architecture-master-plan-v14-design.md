@@ -1,6 +1,6 @@
 # Cafe 架构演进总纲 v14（Round 98）
 
-日期：2026-12-09。前篇：[v13](2026-12-09-cafe-architecture-master-plan-v13-design.md)（§4 下一轮、§5 等用户、§10 实测）。状态：草案 → 独立评审（§9）→ 实现（as built 见 §10）。
+日期：2026-12-09。前篇：[v13](2026-12-09-cafe-architecture-master-plan-v13-design.md)（§4 下一轮、§5 等用户、§10 实测）。状态：草案 → 独立评审（§9）→ 实现（as built 与实测见 §10）。
 
 ## 0. 用户拍板（2026-12-09，Round 98）
 
@@ -165,4 +165,31 @@
 
 ## 10. as built 与实测
 
-（待补）
+### 10.1 按批次
+
+- **A**（`e7d7d95` + `447503f` + `767ca7d`）：照 §3.A。另据代码评审：搬迁也先等 Root 回答再报 `publishPending`；Root 的 `team/upsert` 回答它持有的 revision，子 Host 只在 ≥ 自己发出的 revision 时记为已确认；Root 断开时清空确认表。
+- **F**（`b12deba` + `5a3c9a3` 中的护栏）：版本 1 = Round 97 为止的全部探测；版本 2 = 游标并入 `applied`、删 `replication_cursor`、删死 kv。`user_version` 大于本版本时拒绝打开；各级与版本号在同一 `BEGIN IMMEDIATE` 里、拿到写锁后重读版本。
+- **B / L9**（`5a3c9a3`）：照 §3.B 与 §9 #12/#13。与 spec 的差异：
+  - 一个 Order 的初次路由若同步可知（escalation、follow-up、`to:`、广播、团队前门、`needsHuman`、澄清回答），只写一条带 `decision`/`deadlineAt`/`assignments` 的 `order.created`；要等路由器的写 `order.created` + 带 `assignments` 的 `order.routed`。
+  - tracking 先于创建事件建立，创建事件经 reducer 落到状态里（被暂存事件的重放也能作用到它）；创建写失败时撤销 tracking、恢复内存里的 Thread、删掉为它写的私有记录（`ownerDelivery.remove`，代码评审 #2）。
+  - `causal-reorder` 改为暂停目标的 `order.delivered`：创建事件带着指派、relay 又带着创建，不再有能越过创建的事件。
+  - 恢复时 `armFromState` 仍只对 `order.replaced` 走 `needsDispatch`（§9 #13 处置）。
+- **C′ / L10-lite**（`25ab4b3`）：`Peer.notifyBatched` + `thread/events`；接收方 `onHostEvents` 逐个应用、单个失败记日志不影响其余；协议 4；README「Upgrading to protocol 4」。
+- **E / L11**：按 §3.E 先量，**不做**（数据见 10.2）。
+- **D / L10b、L10 完整版**：推迟（§9 #1–#11、#14）。
+
+### 10.2 实测
+
+- **写入**（`perf-p99 --pages`，480 单 / 3 Host，与 main 交错 2 对）：写语句 59,919 / 61,207 对 74,215 / 75,499（−19%）；COMMIT 2,932 / 3,165 对 3,597 / 3,940（−19%）；事件行 5,598 对 7,522（−26%）；Thread 行 UPDATE 1,137 对 1,449（−22%）；写页 63,670 / 65,375 对 65,902 / 70,003（−3% / −7%）。页降得少：剩下的页主要是每事件的索引与 Thread 行，事件 JSON 变大（带指派）抵消了一部分。
+- **吞吐/延迟**：负载约 35 的一对：吞吐 77.2 对 58.0 单/秒（+33%），往返 p50 125 对 184 ms（−32%），p99 493 对 427 ms；负载 85–118 的一对噪声过大（38.6 对 42.6），不下结论。
+- **L11 的数据**（`--profile`，负载约 70）：主线程忙碌时间里，snapshot 与列表的读合计约 2%（`snapshotView` 0.9%、`listThreadsByCreation` 1.1%）；`commitGroup` 包含 37%，SQLite `run`（以 COMMIT 为主）自身 43%，`receive` 20%。读延迟 200–300 ms 是在事件循环里排在 COMMIT 后面，而 worker 仍需主线程若干轮来解析请求、投影和回答，排队消不掉。**结论：不做 L11；下一个杠杆是 COMMIT 本身**（每提交的页、或把写者整个移出主线程）。
+- **多 Host 压测**（7 文件 × 4 路 × 3 轮，与 main 交错，外部负载 60–100）：分支 0/4、3/4、4/4，main 2/4、0/4、4/4；失败的用例与失败方式两边相同（`team-sessions`「projects child work」第 566 行等待超时、`direct-links` 追赶、`replication-lost-push` 两个方向）。负载降到 70–80 时 `team-sessions` 单文件交错 5/5 对 5/5，「late result report」4 路并行 4/4 对 4/4。
+- **门禁**：typecheck；全量 332 文件 / 1,961–1,966 条，每次 2–5 条随负载变化的偶发（单独重跑与 main 同条件均通过）；`routing:eval` 67/67；`authority-drill` 11/11；web check + build；`test:release` 19/19。
+- **代码量**（对 main）：packages +480/−821（净 −341），tests +298/−712（净 −414）。第一次两边都净减少。
+
+### 10.3 下一轮的入口
+
+1. **L10 完整版**（§3.C″，按 §9 #1–#11、#17 重写后先评审）：接收方持有位置、单调日志位置、持久的 `thread_hosts`、go-back-N；做完再删 dirty/askAhead/hint/位置交换，并做 L10b 与 relay 只带引用（也消掉代码评审 #5：广播的 relay 证明随目标数平方增长）。
+2. **COMMIT 成本**：每提交约 20 页；先用 `sql-pages.ts compare` 离线比较 Thread 行（`meta` JSON 整行重写）与事件索引的方案，再考虑写者线程。
+3. 测试夹具：31 个测试文件各自手写信封构造器，可收成一个 `tests/fixtures/envelopes.ts`。
+
