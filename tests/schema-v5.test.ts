@@ -97,4 +97,55 @@ describe("schema v5 (#319 v16 §3.6)", () => {
     store.prepareThreadHosts(true);
     expect(rows(home).filter((r) => r.startsWith("CH:"))).toEqual([]);
   });
+
+  it("N32: a non-leased Store leaves a v4 home at 4; an old daemon's later events are covered when the daemon migrates", () => {
+    const home = v4Home();
+    // The CLI or a Connector opens it first: no migration, everything it uses still works.
+    const cli = new Store(home, { migrate: false });
+    cli.principals.put({ kind: "connector", credentialDigest: "d".repeat(64), principalId: "p-1" });
+    cli.close();
+    const version = () => {
+      const db = new DatabaseSync(join(home, "cafe.db"));
+      try {
+        return (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
+      } finally {
+        db.close();
+      }
+    };
+    expect(version()).toBe(4);
+    // The old daemon (schema 4) keeps writing: a new Thread with another Host's events.
+    const raw = new DatabaseSync(join(home, "cafe.db"));
+    raw.prepare(`INSERT INTO events(event_id, thread_id, order_id, seq, at, host, json, origin_host, origin_seq, type)
+      VALUES ('late-1', 'LATE', 'LATE-o', 1, 5, 'c7', '{}', 'c7', 1, 'order.replied')`).run();
+    raw.close();
+    const daemon = new Store(home, { migrate: true, host: "root" });
+    cleanups.push(() => daemon.close());
+    expect(version()).toBe(5);
+    expect(rows(home)).toContain("LATE:c7:0");
+    expect(daemon.principals.get("connector", "d".repeat(64))).toBe("p-1");
+  });
+
+  it("N32: a new home opened first by the CLI gets every table of schema 4 and stays there", () => {
+    const home = tempDir(cleanups, "cafe-v5-fresh-");
+    const cli = new Store(home, { migrate: false });
+    cli.principals.put({ kind: "connector", credentialDigest: "e".repeat(64), principalId: "p-2" });
+    expect(cli.threads.count()).toBe(0);
+    cli.close();
+    const db = new DatabaseSync(join(home, "cafe.db"));
+    try {
+      expect((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(4);
+      const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((t) => t.name);
+      expect(tables).toEqual(expect.arrayContaining(["events", "threads", "kv", "caller_principals", "pending_events", "origin_seq_max"]));
+      expect(tables).not.toContain("thread_hosts");
+    } finally {
+      db.close();
+    }
+    // A Store of an older release (schema 4) cannot open a migrated home; this one can (4 or 5).
+    const daemon = new Store(home, { migrate: true, host: "root" });
+    daemon.close();
+    const reopened = new Store(home, { migrate: false });
+    expect(reopened.principals.get("connector", "e".repeat(64))).toBe("p-2");
+    reopened.close();
+  });
 });
+

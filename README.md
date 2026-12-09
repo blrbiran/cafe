@@ -454,6 +454,10 @@ This release raises the wire protocol from 3 to 4: Hosts send the events of one 
 
 API callers that still send the old `replace: true` on `POST /api/orders` must send `replaceOrderId` (the exact Order to replace) instead.
 
+### Database schema 5
+
+This release moves `cafe.db` to schema 5 (the storage layer of log shipping; the wire protocol stays 4). Only the daemon migrates, the first time it starts on the new release; the CLI and a Connector open the database as they find it. An older cafe refuses a database a newer daemon migrated ("cafe.db has schema version 5, newer than this cafe"), so after upgrading the daemon, upgrade the CLI and Connectors on the same machine too (a global npm install or `npm link` updates them together). Upgrade every Host before relying on the new release's replication fixes: a Host on an older release still talks to it on protocol 4.
+
 ## oh-my-pi
 
 The same pi extension works in oh-my-pi (omp): `cafe extension install --agent omp`, headless via `cafe barista start --dir <dir> --agent omp`. Differences are handled in [`docs/specs/v2-6-oh-my-pi.md`](docs/specs/v2-6-oh-my-pi.md).

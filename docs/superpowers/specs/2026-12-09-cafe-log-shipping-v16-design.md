@@ -941,3 +941,22 @@ v16 的 §12 前四条已经关闭：`prior` 分块（§4.5）、`pending_full`�
 1. **I-1：记录的不只是 `rejected`。** 页处理完时 Thread 仍不存在，这一页的结果只能是 `rejected` 或（TLS 上的）`staged`，表按页的 `advanced` 记，两者都算。`staged` 的行已在暂存表里，Thread 建起来时由暂存重放，不需要重拉；表项随之清除也无害。另加 1 万项的上限：丢项只多拉一次。
 2. **I-2：`orphan_expired` 一并封顶。** 它与 `orphan` 一样只表示「判决时 Thread 不存在」，同一页里创建把 Thread 建起来以后，重取时它会照常存。另外 201 行的 `held` 也要排除封顶之后的事件，否则拉取结束时 218 行的洞路径按 `held` 仍会越过孤儿。
 3. **M-a：怎样判断「已有指派」。** 评审没有给做法。本文只要求判断限于 `registry_only` 命中的路径（本来就少），用 Root 已有的指派记录，常见路径不多发语句；具体数据源留给实现。
+
+## 18. 阶段 1 实现说明（Implementation notes）
+
+阶段 1 按 rev.6 实现，6 个提交对应 §9 的第 1–6 步。下面记录规范含糊或与代码不符时的选择；原则是保持协议 4 的行为正确。
+
+1. **schema v5 分步加入。** v5 这一级在第 1 步建立（`log_epochs`、`logId`），之后各步把自己的表和列加进同一级（第 3 步 `thread_hosts` 与回填、第 4 步 `pending_events.staged_at`、第 5 步 `deleted_threads`），第 6 步补齐 N32 的测试与 README。v5 在本分支内从未发布，所以这不算「改已有的级」。
+2. **`Store` 的 `migrate` 默认 `false`。** 守护进程传 `migrate: true` 和本机名字；CLI、connector、Supervisor 与测试的 `stateStore` 显式传 `false`。直接插事件的测试和脚本经 `tests/harness/store.ts` 的 `openStore()`（`migrate: true` + `armLog()` + `ensureLogOpen()`）打开。`armLog()` 在 `migrate: false` 的 Store 上抛 `log_not_open`。
+3. **`ensureLogOpen()` 的调用点。** 不在 `recordEvent` 入口调用，而在 `writeRecordedEvent` 里真正插事件的单元之前：`order.replaced` 自己的追加之前、事件的 `store.group(durable)` 之前；另有指派提交处（在私有变体 `ownerDelivery.put` 之前）和 `importJournal` 的每一页之前。这样被 `holds` 消费、被拒、被暂存或 live-only 的事件不开纪元（N22 要求「只发这一条读语句」），从不写事件的运行同样不消耗纪元。表驱动测试按源码核对这些点。
+4. **没有本机身份的 Store 给所有 origin 编号。** `nextOriginSeq` 只为本机 origin 调用（§3.4）。守护进程的 Store 知道本机（名字与 hostId）；没有传 `host` 的 Store（测试夹具、脚本）沿用 v16 之前的行为，给任何 origin 编号。旧日志导入（`importPage`）对没有位置的旧行仍按 origin 编号（这是一次性的旧数据迁移），只是起点改用与 `nextOriginSeq` 相同的 `originSeqStart`（含墓碑下限与播种）。
+5. **`seen` 与心跳。** N9 的「`seen` 只含 stored 或已持有的事件」之外，live-only 的心跳仍进 `seen`：协议 4 下同一心跳经多条链路回声时，靠它避免重复发布。心跳不写库、不影响位置。
+6. **孤儿不再发布。** 今天未知 Thread 的非创建事件虽然不写库，却仍会发布（订阅者、UI）。阶段 1 它是 `rejected(orphan)`（TLS 上 `staged`），不发布；Root 的扇出对未知 Thread 本来也送不到任何子 Host，所以协议 4 的转发不受影响。TLS 上证据检查通过、但 Thread 未知的事件，按 `{ kind: "order", id: env.orderId }` 暂存。
+7. **`Stopped` 与 `holds` 只对「收到的」事件。** Host 链路和拉补调用 `applyReceived`（带 `received` 标志）。只有它们在停机时抛 `Stopped`、先做 `holds` 预检、并把提交后的失败只记日志（N34）；本地事件是新 ULID，不付这次读，停机时照旧按跳过处理。拉补里原来的 `holds` 检查随之删除（挪到入口）。
+8. **`replication.stalled{peer}` 在阶段 1 是计数。** 协议 4 没有链路位置可以「停住」，可重试的失败只记日志、按对端计数，由拉补稍后带回事件。`/api/health` 的 `replication` 对象给出 `skipped{code}`、`stalled{peer}`、`pendingFull`、`pendingExpired`、`originSeqReused`、`afterCommitFailed` 和扇出的两个计数器。
+9. **rowid 冲突与纪元号用尽的 fail-stop** 经新的 `Store.onFatal` 钩子交给守护进程的致命错误处理（与组提交失败相同）。
+10. **行表不带 `via`。** 阶段 1 的钩子不组帧，`via` 没有读者，留到阶段 2 与组帧一起加。行表的事件项是 `{ rowid, threadId, originHost, originSeq, json }`，相关性缓存的项单独存放、与行表用同一个截断辅助函数（`dropQueued`）。
+11. **墓碑在 `seen` 之后判断。** 删除前已经进过 `seen` 的事件再送来时按 `consumed` 丢掉（同样不写库、不复活），重启后 `seen` 为空，才走 `rejected(tombstoned)`。墓碑按保留期裁剪只发生在保留期扫描里，不发生在手工 `cafe prune` 里（保留期关闭时墓碑永久保留）。
+12. **`fanout.registry_assigned_no_row` 的数据源**（§17 M-a 留给实现）：`registry_only` 命中时，读这个 Thread 的 `event_assignments` 关联到的事件，看有没有指派给该 Agent。只在这条少见的路径上发语句。
+13. **N30 的多 Host 场景**（旧版子 Host 从 1 重建、墓碑先后过期、同页孤儿、`askAhead` 连碰两次）在 Store + `Replication` 层用夹具验证，守护进程层另有一条「删除后重送全部被拒、不留位置行、`orphan_expired`」的测试；没有用真实的多 Host 守护进程复现每一种过期先后。
+14. **页数门禁**的结果与取舍见交付报告：rowid 进入 2^32 区间后，`events` 的表键与每个索引条目变长（§3.1、§12 #2 已预见），按「每提交页数」与「每操作页数」两种口径分别给出。
