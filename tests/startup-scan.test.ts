@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { ThreadMeta } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
-import { startDaemon, useCleanup } from "./helpers.ts";
+import { useCleanup } from "./helpers.ts";
 
 /**
  * Round 92 (#319 v9 P1): starting a Daemon on 20,000 Threads took 4.3 s (measured, `scripts/perf-read.ts`).
@@ -12,7 +12,8 @@ import { startDaemon, useCleanup } from "./helpers.ts";
  * a temp B-tree sort of every matching row, and two one-time repairs re-ran on every start.
  *
  * Deterministic gates instead of a timer: the statements the page methods actually prepare are planned
- * here (an index seek, never a sort), and a second start runs neither repair query.
+ * here (an index seek, never a sort). The repairs are the schema-4 ladder step now; that a home runs
+ * them once is `tests/schema-ladder.test.ts`.
  */
 
 const cleanups = useCleanup();
@@ -75,21 +76,5 @@ describe("startup passes stay index-bounded (#319 v9 P1)", () => {
       expect(text, sql).toContain(sql.includes("terminal = 0") ? "threads_open_created" : "threads_created_id");
       expect(text, sql).not.toContain("TEMP B-TREE");
     }
-  });
-
-  it("runs the one-time finalReplyAt/finalReport repairs once per home, not on every start", async () => {
-    const d = await startDaemon("scan", { mode: "root" });
-    cleanups.push(d.stop);
-    // The first start finished both passes without an error and recorded that in the home.
-    expect(d.daemon.store.getKv<Record<string, boolean>>("startupRepairs")).toEqual({ finalReplyAt: true, finalReport: true });
-    // Any later recovery on this home (a restart runs the same `recover()`) skips both queries.
-    const { statements, restore } = recorded(d.daemon.store);
-    try {
-      (d.daemon as unknown as { recover(): number }).recover();
-    } finally {
-      restore();
-    }
-    expect(statements.filter((sql) => /finalReplyAt'\) IS NULL/.test(sql))).toHaveLength(0);
-    expect(statements.filter((sql) => /reportedOrderId'\) IS NOT NULL/.test(sql))).toHaveLength(0);
   });
 });
