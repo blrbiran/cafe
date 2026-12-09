@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
+import { rootChild } from "./harness/pair.ts";
 
 const cleanup = useCleanup();
 
@@ -51,10 +52,8 @@ describe("agent display names", () => {
   });
 
   it("relays a rename from the Root to the owning child Daemon", async () => {
-    const root = await startDaemon("root", { mode: "root" });
-    cleanup.push(root.stop);
-    const child = await startDaemon("pc1", { config: { root: root.addr } });
-    cleanup.push(child.stop);
+    const { root, child, close } = await rootChild({ childHost: "pc1" });
+    cleanup.push(close);
     await waitFor(() => child.daemon.rootOnline);
     const b = await barista(child.addr, identity("pcagent"));
     cleanup.push(() => b.client.close());
@@ -68,10 +67,8 @@ describe("agent display names", () => {
 
 describe("name conflicts", () => {
   it("rejects a Host name that another Host already uses (id, display name, or alias)", async () => {
-    const root = await startDaemon("root", { mode: "root" });
-    cleanup.push(root.stop);
-    const child = await startDaemon("pc1", { config: { root: root.addr } });
-    cleanup.push(child.stop);
+    const { root, close } = await rootChild({ childHost: "pc1" });
+    cleanup.push(close);
     await waitFor(() => root.daemon.daemons().some((d) => d.host === "pc1"));
 
     expect(() => root.daemon.setHostIdentity("pc1")).toThrow(/already used/);
@@ -101,10 +98,8 @@ describe("name conflicts", () => {
   });
 
   it("allows the same Agent display name on different Hosts", async () => {
-    const root = await startDaemon("root", { mode: "root" });
-    cleanup.push(root.stop);
-    const child = await startDaemon("pc1", { config: { root: root.addr } });
-    cleanup.push(child.stop);
+    const { root, child, close } = await rootChild({ childHost: "pc1" });
+    cleanup.push(close);
     await waitFor(() => child.daemon.rootOnline);
     const a = await barista(root.addr, identity("widgets"));
     cleanup.push(() => a.client.close());
@@ -119,10 +114,8 @@ describe("name conflicts", () => {
 
 describe("host diagnostics", () => {
   it("reports latency for a reachable Host and failure for a stopped one", async () => {
-    const root = await startDaemon("root", { mode: "root" });
-    cleanup.push(root.stop);
-    const child = await startDaemon("pc1", { config: { root: root.addr } });
-    cleanup.push(child.stop);
+    const { root, child, close } = await rootChild({ childHost: "pc1" });
+    cleanup.push(close);
     await waitFor(() => root.daemon.daemons().some((d) => d.host === "pc1" && d.online));
 
     const ok = await root.daemon.testHost("pc1");
@@ -138,10 +131,8 @@ describe("host diagnostics", () => {
 
 describe("remote host rename", () => {
   it("updates the Root record and the child's own view", async () => {
-    const root = await startDaemon("root", { mode: "root" });
-    cleanup.push(root.stop);
-    const child = await startDaemon("pc1", { config: { root: root.addr } });
-    cleanup.push(child.stop);
+    const { root, child, close } = await rootChild({ childHost: "pc1" });
+    cleanup.push(close);
     await waitFor(() => child.daemon.rootOnline);
     await waitFor(() => root.daemon.daemons().some((d) => d.host === "pc1"));
 
@@ -154,10 +145,8 @@ describe("remote host rename", () => {
   });
 
   it("adds and removes a remote Host alias from the Root", async () => {
-    const root = await startDaemon("root", { mode: "root" });
-    cleanup.push(root.stop);
-    const child = await startDaemon("pc1", { config: { root: root.addr } });
-    cleanup.push(child.stop);
+    const { root, child, close } = await rootChild({ childHost: "pc1" });
+    cleanup.push(close);
     await waitFor(() => child.daemon.rootOnline);
     await waitFor(() => root.daemon.daemons().some((d) => d.host === "pc1"));
 

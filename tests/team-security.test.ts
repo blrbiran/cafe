@@ -7,6 +7,7 @@ import { Peer } from "@cafe/protocol/peer";
 import { CafeClient } from "@cafe/protocol/client";
 import type { Router } from "../packages/daemon/src/router.ts";
 import { barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
+import { rootChild } from "./harness/pair.ts";
 
 // The v4-11 review found four authorization gaps. Each test here fails on the batch as shipped.
 const cleanup = useCleanup();
@@ -211,10 +212,8 @@ describe("escalation authorization is per Order, not per Thread", () => {
 
 describe("explicit addressing", () => {
   it("prefers the sender's own Host for a bare name shared by two Hosts", async () => {
-    const root = await startDaemon("hub9", { mode: "root" });
-    cleanup.push(root.stop);
-    const leaf = await startDaemon("leaf9", { config: { root: root.addr } });
-    cleanup.push(leaf.stop);
+    const { root, child: leaf, close } = await rootChild({ rootHost: "hub9", childHost: "leaf9" });
+    cleanup.push(close);
 
     let localSeen = 0;
     let remoteSeen = 0;

@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest";
 import { join } from "node:path";
 import { stringify } from "yaml";
 import { writeFileSync } from "node:fs";
-import { runDaemon, type Running } from "@cafe/daemon";
 import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup, tempDir } from "./helpers.ts";
+import { restartableRoot } from "./harness/pair.ts";
 
 /**
  * Round 89 (#319 v6 P2.2): replication by position, the three links, and the negative controls.
@@ -33,25 +33,10 @@ const positions = (d: Positioned, threadId: string) => {
 const samePositions = (a: Positioned, b: Positioned, threadId: string) =>
   JSON.stringify(positions(a, threadId)) === JSON.stringify(positions(b, threadId));
 
-/** A plaintext Root that can be stopped and restarted on the same home and port. */
-async function restartableRoot() {
-  const home = tempDir(cleanup, "cafe-repl-root-");
-  writeFileSync(join(home, "config.yml"), stringify({ host: "root", token: "t0k", port: 0, mode: "root", advertise: "127.0.0.1", security: { mode: "plaintext" } }));
-  const opts = { home, timing, log: () => {}, noSupervisor: true, webDist: join(home, "none") };
-  let r: Running | undefined = await runDaemon(opts);
-  const port = r.server.port;
-  const root = {
-    home,
-    addr: `127.0.0.1:${port}`,
-    get daemon() { return r!.daemon; },
-    async stop() { await r?.stop(); r = undefined; },
-    async start() { r = await runDaemon({ ...opts, port }); },
-  };
-  return root;
-}
-
 async function network() {
-  const root = await restartableRoot();
+  // A plaintext Root that can be stopped and restarted on the same home and port.
+  const root = await restartableRoot({ timing });
+  cleanup.push(root.close);
   // A home per child that outlives the daemon (the restart tests reuse it); `startDaemon` removes a
   // scratch home it created itself, so these are caller-supplied and cleaned up here.
   const homes: Record<string, string> = {};
@@ -81,7 +66,7 @@ describe("replication by position (#319 v6 P2.2)", () => {
     cleanup.push(() => c.close());
     const res = await c.ask({ body: "long job", to: "worker" });
     await untilClosed(c, res.threadId, res.orderId);
-    await waitFor(() => root.daemon.thread(res.threadId)?.meta.status === "done", 3000);
+    await waitFor(() => root.current().daemon.thread(res.threadId)?.meta.status === "done", 3000);
     await waitFor(() => b.daemon.store.replication.originsOf(res.threadId).length === 2, 3000);
 
     // Record what pc2 held before it stopped: a stopped Store cannot be read.
@@ -95,7 +80,7 @@ describe("replication by position (#319 v6 P2.2)", () => {
     const again = await startDaemon("pc2", { home: homes.pc2, config: { root: root.addr }, timing });
     cleanup.push(again.stop);
     await waitFor(() => again.daemon.rootOnline, 5000);
-    await waitFor(() => samePositions(again, root, res.threadId), 8000);
+    await waitFor(() => samePositions(again, root.current(), res.threadId), 8000);
     expect(again.daemon.thread(res.threadId)?.meta.turns).toBe(2);
   }, 30_000);
 
@@ -111,17 +96,17 @@ describe("replication by position (#319 v6 P2.2)", () => {
     expect(a.daemon.store.getKv<string[]>("replicationDirty")).toContain(res.threadId);
     const childPositions = positions(a, res.threadId);
 
-    await root.start();
+    await root.restart();
     await waitFor(() => a.daemon.rootOnline, 5000);
-    await waitFor(() => samePositions(root, a, res.threadId), 8000).catch(() => {
-      throw new Error(`positions differ: child ${JSON.stringify(childPositions)} root ${JSON.stringify(positions(root, res.threadId))}`);
+    await waitFor(() => samePositions(root.current(), a, res.threadId), 8000).catch(() => {
+      throw new Error(`positions differ: child ${JSON.stringify(childPositions)} root ${JSON.stringify(positions(root.current(), res.threadId))}`);
     });
-    expect(positions(root, res.threadId)).toEqual(childPositions);
+    expect(positions(root.current(), res.threadId)).toEqual(childPositions);
     // Something crossed, not just "both empty".
     expect(Object.values(childPositions).reduce((n, v) => n + v, 0)).toBeGreaterThan(0);
     // The mark is cleared only after the gap drained.
     await waitFor(() => !(a.daemon.store.getKv<string[]>("replicationDirty") ?? []).includes(res.threadId), 3000);
-    expect(root.daemon.thread(res.threadId)?.meta.status).toBe("done");
+    expect(root.current().daemon.thread(res.threadId)?.meta.status).toBe("done");
   }, 30_000);
 
   it("is idempotent: replaying the same pages does not duplicate events", async () => {
@@ -132,15 +117,15 @@ describe("replication by position (#319 v6 P2.2)", () => {
     cleanup.push(() => c.close());
     const res = await c.ask({ body: "idempotence", to: "worker" });
     await untilClosed(c, res.threadId, res.orderId);
-    await root.start();
+    await root.restart();
     await waitFor(() => a.daemon.rootOnline, 5000);
-    await waitFor(() => samePositions(root, a, res.threadId), 8000);
-    const ids = root.daemon.thread(res.threadId)!.events.map(({ eventId }) => eventId);
+    await waitFor(() => samePositions(root.current(), a, res.threadId), 8000);
+    const ids = root.current().daemon.thread(res.threadId)!.events.map(({ eventId }) => eventId);
     expect(new Set(ids).size).toBe(ids.length);
     // Pull again explicitly — a second catch-up must be a no-op, not a duplicate.
     await a.daemon.pullReplication();
     await new Promise((r) => setTimeout(r, 200));
-    const after = root.daemon.thread(res.threadId)!.events.map(({ eventId }) => eventId);
+    const after = root.current().daemon.thread(res.threadId)!.events.map(({ eventId }) => eventId);
     expect(after).toEqual(ids);
   }, 30_000);
 
@@ -152,15 +137,15 @@ describe("replication by position (#319 v6 P2.2)", () => {
     cleanup.push(() => c.close());
     const res = await c.ask({ body: "cursor control", to: "worker" });
     await untilClosed(c, res.threadId, res.orderId);
-    await root.start();
+    await root.restart();
     await waitFor(() => a.daemon.rootOnline, 5000);
-    await waitFor(() => samePositions(root, a, res.threadId), 8000);
+    await waitFor(() => samePositions(root.current(), a, res.threadId), 8000);
     // Nothing existed on the Root before the reconnect, so a cursor at the maximum proves it only
     // advanced by what it applied (it cannot skip ahead of rows it does not have).
     // The cursor ends exactly at the highest position applied, never past it.
     const max = a.daemon.store.replication.originsOf(res.threadId).find(({ originHost }) => originHost === "pc1")?.maxSeq ?? 0;
-    expect(root.daemon.store.replication.position(res.threadId, "pc1")).toBe(max);
-    expect(root.daemon.store.replication.lag()).toEqual([]);
+    expect(root.current().daemon.store.replication.position(res.threadId, "pc1")).toBe(max);
+    expect(root.current().daemon.store.replication.lag()).toEqual([]);
   }, 30_000);
 
   // Round 97 (v13 D1): the cursor moved only on a pull, so every Host that wrote or received a pushed
@@ -172,12 +157,12 @@ describe("replication by position (#319 v6 P2.2)", () => {
     cleanup.push(() => c.close());
     const res = await c.ask({ body: "live only", to: "worker" });
     await untilClosed(c, res.threadId, res.orderId);
-    await waitFor(() => [root, a, b].every((d) => d.daemon.thread(res.threadId)?.meta.status === "done"), 3000);
-    await waitFor(() => [root, a, b].every((d) => d.daemon.store.replication.lag().length === 0), 8000).catch(() => {
-      throw new Error(`still lagging: ${JSON.stringify([root, a, b].map((d) => d.daemon.store.replication.lag()))}`);
+    await waitFor(() => [root.current(), a, b].every((d) => d.daemon.thread(res.threadId)?.meta.status === "done"), 3000);
+    await waitFor(() => [root.current(), a, b].every((d) => d.daemon.store.replication.lag().length === 0), 8000).catch(() => {
+      throw new Error(`still lagging: ${JSON.stringify([root.current(), a, b].map((d) => d.daemon.store.replication.lag()))}`);
     });
     let served = 0;
-    for (const d of [root, a, b]) {
+    for (const d of [root.current(), a, b]) {
       const daemon = d.daemon as unknown as { eventsSincePage(x: unknown): unknown };
       const original = daemon.eventsSincePage.bind(daemon);
       daemon.eventsSincePage = (x: unknown) => { served++; return original(x); };

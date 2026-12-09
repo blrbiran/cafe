@@ -1,9 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CafeClient, keepAlive } from "@cafe/protocol/client";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { FAST, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
+import { restartableRoot } from "./harness/pair.ts";
 
 // #181/#156: the deadline was absolute from `order.createdAt`, so a Barista that acked and
 // heartbeated every interval for real work was still failed at the deadline, and the late reply was
@@ -82,8 +80,9 @@ describe("deadline measures progress, not wall clock (#181)", () => {
   // gives a still-acked target one fresh idle window from the restart; its heartbeat lease still
   // catches a dead one.
   it("does not fail a live Order instantly after a daemon restart", async () => {
-    const home = mkdtempSync(join(tmpdir(), "cafe-restart-deadline-"));
-    const d = await startDaemon("restart-deadline", { mode: "root", home, timing: { ...FAST, unicastDeadlineMs: 900 } });
+    const root = await restartableRoot({ host: "restart-deadline", timing: { ...FAST, unicastDeadlineMs: 900 } });
+    cleanup.push(root.close);
+    const d = root.current();
     const b = new CafeClient({ daemon: d.addr });
     let handle: import("@cafe/protocol/client").OrderHandle | undefined;
     let stopBeat = () => {};
@@ -99,14 +98,13 @@ describe("deadline measures progress, not wall clock (#181)", () => {
     cleanup.push(() => c.close());
     const res = await c.ask({ body: "slow but alive", to: "steady" });
     await waitFor(() => d.daemon.thread(res.threadId)?.meta.status === "working", 2000);
-    const port = d.server.port;
     b.close();
     stopBeat();
-    await d.stop();
+    await root.stop();
     // Past the idle window, a plain restart would compute an already-expired deadline.
     await new Promise((r) => setTimeout(r, 1200));
-    const restored = await startDaemon("restart-deadline", { mode: "root", home, port, timing: { ...FAST, unicastDeadlineMs: 900 } });
-    cleanup.push(restored.stop);
+    await root.restart();
+    const restored = root.current();
     const again = new CafeClient({ daemon: restored.addr });
     cleanup.push(() => again.close());
     again.onOrder((h) => { void h.ack(); stopBeat = keepAlive(h, 150); });

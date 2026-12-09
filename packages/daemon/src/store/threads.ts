@@ -25,12 +25,6 @@ export class ThreadRows {
     return rows.map((r) => threadMeta(r.meta));
   }
 
-  /** Unfinished threads (recovery after a restart). Finished ones are never read back. */
-  listOpen(limit = 1000): ThreadMeta[] {
-    const rows = this.db.prepare("SELECT meta FROM threads WHERE status NOT IN ('done','failed','cancelled') ORDER BY created_at DESC LIMIT ?").all(limit) as { meta: string }[];
-    return rows.map((r) => threadMeta(r.meta));
-  }
-
   /** Unfinished threads, in stable creation/id order for keyset recovery pages. */
   openPage(limit: number, after?: { createdAt: number; threadId: string }): ThreadMeta[] {
     const n = Number.isInteger(limit) && limit >= 0 ? Math.min(limit, 10_000) : 1000;

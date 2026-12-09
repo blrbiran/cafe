@@ -1,4 +1,6 @@
 import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import type { Order, ThreadMeta } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
@@ -47,6 +49,10 @@ describe("historical final reply backfill (#240)", () => {
     store.putThread(child("child-before", before.threadId, before.orderId, 1250, 1300));
     const eventCounts = new Map([after, before, none].map((meta) => [meta.threadId, store.readOrderEvents(meta.file, meta.orderId).length]));
     store.close();
+    // These rows predate the field: the home is one from before the schema-4 step that repairs them.
+    const db = new DatabaseSync(join(home, "cafe.db"));
+    db.exec("PRAGMA user_version = 3");
+    db.close();
 
     const first = await startDaemon(host, { mode: "root", home });
     cleanup.push(first.stop);

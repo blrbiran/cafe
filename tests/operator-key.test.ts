@@ -1,7 +1,8 @@
 import { chmodSync, readFileSync, statSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { startDaemon, useCleanup, tempDir } from "./helpers.ts";
+import { startDaemon, useCleanup } from "./helpers.ts";
+import { restartableRoot } from "./harness/pair.ts";
 
 const cleanup = useCleanup();
 
@@ -10,12 +11,12 @@ const rotate = (addr: string, headers: Record<string, string>) =>
 
 describe("operator key recovery (#216)", () => {
   it("tightens a loose operator key instead of refusing to start", async () => {
-    const home = tempDir(cleanup, "cafe-operator-mode-");
-    const first = await startDaemon("operator-mode", { home, mode: "root" });
-    await first.stop();
+    const root = await restartableRoot({ host: "operator-mode" });
+    cleanup.push(root.close);
+    const { home } = root;
+    await root.stop();
     chmodSync(join(home, "operator.key"), 0o644);
-    const second = await startDaemon("operator-mode", { home, mode: "root" });
-    cleanup.push(second.stop);
+    await root.restart();
     expect(statSync(join(home, "operator.key")).mode & 0o777).toBe(0o600);
   });
 

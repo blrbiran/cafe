@@ -17,6 +17,7 @@ import { ThreadRows } from "./store/threads.ts";
 import { DaemonState, stateSchema } from "./store/daemon-state.ts";
 import type { RecipientAssignmentReceipt, RecipientAssignmentRecord } from "./store/inbox.ts";
 import { orderCloseView } from "./event-preparation.ts";
+import { reportPreview } from "./domain/thread-view.ts";
 import { rememberEncoding } from "./wire.ts";
 import { readJournalFile, type JournalPage } from "./journal-import.ts";
 import { JournalMirror, type MirrorRow } from "./journal-mirror.ts";
@@ -24,7 +25,7 @@ import { JournalMirror, type MirrorRow } from "./journal-mirror.ts";
 /** How much of one journal an ordinary read imports in a single pass. */
 const IMPORT_PAGE_BYTES = 2 * 1024 * 1024;
 /** The schema ladder's top step (`PRAGMA user_version`); see `initialize`. */
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 /** Round 93: how long new events wait before the search index catches up (one FTS transaction per burst). */
 const SEARCH_CATCH_UP_MS = 100;
 const SEARCH_PAGE = 500;
@@ -166,6 +167,8 @@ export class Store {
     if (sink) for (const message of this.earlyLog.splice(0)) sink(message);
   }
   readonly home: string;
+  /** Rows the schema-4 step of this open repaired (zero when the home was already at 4); /api/health shows them. */
+  readonly upgradeRepairs = { finalReplyAt: 0, finalReport: 0, failed: 0 };
 
   constructor(home: string) {
     this.home = home;
@@ -324,6 +327,7 @@ export class Store {
       if (version < 1) this.schemaV1();
       if (version < 2) this.schemaV2();
       if (version < 3) this.schemaV3();
+      if (version < 4) this.schemaV4();
       if (version < SCHEMA_VERSION) this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       this.db.exec("COMMIT");
     } catch (error) {
@@ -361,6 +365,87 @@ export class Store {
       CREATE INDEX IF NOT EXISTS threads_failed_created ON threads(created_at, thread_id) WHERE status = 'failed';
       CREATE INDEX IF NOT EXISTS threads_cancelled_created ON threads(created_at, thread_id) WHERE status = 'cancelled';
     `);
+  }
+
+  /**
+   * Schema version 4 (Round 100, #319): the one-time row repairs `Daemon.recover()` used to run at start
+   * until a kv flag (`startupRepairs`, Round 92) said the home had finished them. Both fill a field of
+   * Threads closed before the live fold (`applyThreadState`) wrote it, from the Thread's own events,
+   * and append nothing. They read `events` and write `threads` only, so they run here, inside the
+   * ladder's transaction: a statement that fails rolls back every step and the open fails with the
+   * version unchanged; a row that cannot be repaired is skipped and counted (`repairRows`). A repair
+   * the flag marks finished does not run again; the flag goes either way.
+   */
+  private schemaV4(): void {
+    const finished = this.getKv<{ finalReplyAt?: boolean; finalReport?: boolean }>("startupRepairs") ?? {};
+    const skipped = new Set<string>();
+    if (!finished.finalReplyAt) {
+      this.upgradeRepairs.finalReplyAt = this.repairRows((n, after) => this.threads.terminalPage(n, after), (meta) => {
+        const final = this.orderFacts.finalReply(meta.file, meta.orderId);
+        return final ? { ...meta, finalReplyAt: final.at } : undefined;
+      }, skipped);
+    }
+    if (!finished.finalReport) {
+      this.upgradeRepairs.finalReport = this.repairRows((n, after) => this.threads.reportedWithoutFinalReportPage(n, after), (meta) => this.withFinalReport(meta), skipped);
+    }
+    this.db.prepare("DELETE FROM kv WHERE key = 'startupRepairs'").run();
+    const { finalReplyAt, finalReport } = this.upgradeRepairs;
+    if (finalReplyAt || finalReport) this.logMessage?.(`schema 4: filled in ${finalReplyAt} final-reply time(s) and ${finalReport} result report(s) for Threads closed before the fields existed`);
+  }
+
+  /**
+   * One schema-4 repair: page through `page` by (created_at, thread_id) and write each row `fix` returns.
+   * `skipped` holds the Threads either repair already skipped, so each is logged and counted once.
+   */
+  private repairRows(page: (n: number, after?: { createdAt: number; threadId: string }) => ThreadMeta[], fix: (meta: ThreadMeta) => ThreadMeta | undefined, skipped: Set<string>): number {
+    let repaired = 0;
+    let cursor: { createdAt: number; threadId: string } | undefined;
+    for (let rows = page(1000); rows.length; rows = page(1000, cursor)) {
+      for (const meta of rows) {
+        let fixed: ThreadMeta | undefined;
+        try {
+          fixed = fix(meta);
+        } catch (error) {
+          // A statement that fails (I/O, a full disk, a constraint) aborts the ladder at the old version.
+          // Anything else is this one row (an undecodable journal path or event): the fields are derived
+          // display data and the row stays as bad either way, so it is skipped and counted, not fatal.
+          if ((error as { code?: unknown }).code === "ERR_SQLITE_ERROR") throw error;
+          if (!skipped.has(meta.threadId)) {
+            skipped.add(meta.threadId);
+            this.upgradeRepairs.failed++;
+            this.logMessage?.(`schema 4: skipped repairing Thread ${meta.threadId}: ${(error as Error).message}`);
+          }
+          continue;
+        }
+        if (!fixed) continue;
+        this.threads.write(fixed);
+        repaired++;
+      }
+      const last = rows.at(-1)!;
+      cursor = { createdAt: last.createdAt, threadId: last.threadId };
+    }
+    return repaired;
+  }
+
+  /**
+   * #292 (r78): the `finalReport` a Thread closed before the field existed would carry, replayed from
+   * the reported Order's own events the way `recordEvent` judged them live: `afterCancel` by that
+   * Order's own close, never a later follow-up's.
+   */
+  private withFinalReport(meta: ThreadMeta): ThreadMeta | undefined {
+    if (!meta.reportedOrderId || meta.finalReport) return undefined;
+    let cancelled = false;
+    let report: ThreadMeta["finalReport"];
+    for (const env of this.readOrderEvents(meta.file, meta.reportedOrderId)) {
+      const ev = env.event;
+      if (ev.type === "order.closed") cancelled = ev.status === "cancelled";
+      else if (ev.type === "order.reported") {
+        // The registry cache (a child Host's) first, then the address the Thread recorded for the agent.
+        const cached = this.db.prepare("SELECT json_extract(record, '$.address') AS address FROM registry WHERE agent_id = ?").get(ev.agentId) as { address: string | null } | undefined;
+        report = reportPreview(env, ev, cancelled, cached?.address ?? meta.replies?.find((r) => r.agentId === ev.agentId)?.address);
+      }
+    }
+    return report ? { ...meta, finalReport: report } : undefined;
   }
 
   /** Schema version 1: everything up to Round 97, as idempotent probes (a home of any older release). */

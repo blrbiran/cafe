@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { CafeClient, keepAlive } from "@cafe/protocol/client";
-import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup, tempDir } from "./helpers.ts";
+import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
+import { restartableRoot, rootChild } from "./harness/pair.ts";
 
 const cleanup = useCleanup();
 
@@ -184,10 +185,8 @@ describe("explicit escalation (v4-11)", () => {
   });
 
   it("answers an owner-bound clarification on a remote member's child Thread", async () => {
-    const root = await startDaemon("clar-root", { mode: "root" });
-    cleanup.push(root.stop);
-    const remote = await startDaemon("clar-member", { config: { root: root.addr } });
-    cleanup.push(remote.stop);
+    const { root, child: remote, close } = await rootChild({ rootHost: "clar-root", childHost: "clar-member" });
+    cleanup.push(close);
     const received: Array<{ threadId: string; body: string }> = [];
     const worker = await barista(remote.addr, identity("tester"), async (h) => {
       await h.ack();
@@ -222,9 +221,9 @@ describe("explicit escalation (v4-11)", () => {
   });
 
   it("keeps a pending clarification across a daemon restart and refuses a namesake", async () => {
-    const home = tempDir(cleanup, "cafe-clarification-restart-");
-    const daemon = await startDaemon("clar-restart", { mode: "root", home });
-    cleanup.push(daemon.stop);
+    const root = await restartableRoot({ host: "clar-restart" });
+    cleanup.push(root.close);
+    const daemon = root.current();
     const client = new CafeClient({ daemon: daemon.addr });
     cleanup.push(() => client.close());
     const handled: string[] = [];
@@ -240,9 +239,8 @@ describe("explicit escalation (v4-11)", () => {
     const clarification = await client.ask({ body: "include old syntax?", escalate: true, parentOrderId: parent.orderId, parentThreadId: parent.threadId });
     expect(clarification.decision.needsHuman).toBe(true);
     client.close();
-    await daemon.stop();
-    const restored = await startDaemon("clar-restart", { mode: "root", home, port: daemon.server.port });
-    cleanup.push(restored.stop);
+    await root.restart();
+    const restored = root.current();
     const namesake = await barista(restored.addr, identity("tester"));
     cleanup.push(() => namesake.client.close());
     const input = { clarificationOrderId: clarification.orderId, text: "yes" };
@@ -269,9 +267,9 @@ describe("explicit escalation (v4-11)", () => {
   });
 
   it("replays an accepted answer after restart using its original Order ID", async () => {
-    const home = tempDir(cleanup, "cafe-clarification-delivery-");
-    const first = await startDaemon("answer-recovery", { mode: "root", home });
-    cleanup.push(first.stop);
+    const root = await restartableRoot({ host: "answer-recovery" });
+    cleanup.push(root.close);
+    const first = root.current();
     const worker = new CafeClient({ daemon: first.addr, reconnect: true });
     cleanup.push(() => worker.close());
     let answerHandle: import("@cafe/protocol/client").OrderHandle | undefined;
@@ -290,14 +288,14 @@ describe("explicit escalation (v4-11)", () => {
     const input = { clarificationOrderId: question.orderId, text: "include it" };
     const answer = first.daemon.answerClarification(parent.threadId, question.threadId, input, owner);
     await waitFor(() => answerHandle?.order.orderId === answer.orderId);
-    await first.stop();
+    await root.stop();
     await waitFor(() => !worker.connected);
     const originalAck = answerHandle!.ack().then(
       () => answerHandle!.reply("tests complete"),
       (error: unknown) => error,
     );
-    const restored = await startDaemon("answer-recovery", { mode: "root", home, port: first.server.port });
-    cleanup.push(restored.stop);
+    await root.restart();
+    const restored = root.current();
     expect(await originalAck).toBeUndefined();
     await waitFor(() => restored.daemon.thread(question.threadId)?.meta.clarification?.acknowledged === true);
     expect(answerCount).toBe(1);
@@ -306,9 +304,9 @@ describe("explicit escalation (v4-11)", () => {
   });
 
   it.each([false, true])("recovers a journaled answer when a crash leaves its SQLite metadata behind (transient assignment write failure: %s)", async (failAssignmentWrite) => {
-    const home = tempDir(cleanup, "cafe-clarification-journal-");
-    const first = await startDaemon("answer-journal", { mode: "root", home });
-    cleanup.push(first.stop);
+    const root = await restartableRoot({ host: "answer-journal" });
+    cleanup.push(root.close);
+    const first = root.current();
     const worker = new CafeClient({ daemon: first.addr, reconnect: true });
     cleanup.push(() => worker.close());
     const received: string[] = [];
@@ -328,9 +326,8 @@ describe("explicit escalation (v4-11)", () => {
     expect(() => first.daemon.answerClarification(parent.threadId, question.threadId, input, owner)).toThrow("simulated index interruption");
     write.mockRestore();
     const original = first.daemon.thread(question.threadId)!.meta.orderId;
-    await first.stop();
-    const restored = await startDaemon("answer-journal", { mode: "root", home, port: first.server.port });
-    cleanup.push(restored.stop);
+    await root.restart();
+    const restored = root.current();
     let failures = 0;
     const append = restored.daemon.store.appendEvent.bind(restored.daemon.store);
     const interrupted = vi.spyOn(restored.daemon.store, "appendEvent").mockImplementation((file, env) => {
@@ -455,10 +452,8 @@ describe("explicit escalation (v4-11)", () => {
   });
 
   it("opens and answers a clarification whose live updates the human Host missed", async () => {
-    const root = await startDaemon("catchup-root", { mode: "root" });
-    cleanup.push(root.stop);
-    const origin = await startDaemon("catchup-origin", { config: { root: root.addr } });
-    cleanup.push(origin.stop);
+    const { root, child: origin, close } = await rootChild({ rootHost: "catchup-root", childHost: "catchup-origin" });
+    cleanup.push(close);
     const worker = await barista(root.addr, identity("tester"));
     cleanup.push(() => worker.client.close());
     await waitFor(() => !!origin.daemon.registry.get(worker.rec.agentId));

@@ -1,3 +1,5 @@
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { expect, it } from "vitest";
 import type { Order, ThreadMeta } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
@@ -6,7 +8,8 @@ import { startDaemon, useCleanup, tempDir } from "./helpers.ts";
 const cleanup = useCleanup();
 
 // #292 (r78): a Thread closed before `finalReport` existed keeps `reportedOrderId` but no report in
-// its row, and never gets another event. The daemon fills it in once at start from the journal.
+// its row, and never gets another event. Opening the home fills it in once from the journal, as the
+// schema-4 step of the ladder.
 it("fills in the result report of Threads closed before the field existed (#292 r78)", async () => {
   const home = tempDir(cleanup, "cafe-final-report-backfill-");
   const store = new Store(home);
@@ -53,6 +56,10 @@ it("fills in the result report of Threads closed before the field existed (#292 
   store.appendEvent(follow.file, { eventId: "fb-closed", threadId: "follow", orderId: "order-follow-b", host, at: 540, event: { type: "order.closed", status: "done" } });
   const events = store.readEvents(done.file).length;
   store.close();
+  // These rows predate the field: the home is one from before the schema-4 step that repairs them.
+  const db = new DatabaseSync(join(home, "cafe.db"));
+  db.exec("PRAGMA user_version = 3");
+  db.close();
 
   const d = await startDaemon(host, { mode: "root", home });
   cleanup.push(d.stop);

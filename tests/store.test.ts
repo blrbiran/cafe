@@ -195,7 +195,7 @@ describe("Store", () => {
     store.putThread(meta("routing", "routing"));
     store.putThread(meta("done", "done"));
     store.putThread(meta("failed", "failed"));
-    expect(store.threads.listOpen().map((m) => m.threadId).sort()).toEqual(["open", "routing"]);
+    expect(store.threads.openPage(100).map((m) => m.threadId).sort()).toEqual(["open", "routing"]);
   });
 });
 

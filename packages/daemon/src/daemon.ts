@@ -20,7 +20,7 @@ import {
   type OrderEffect,
   type OrderInput,
 } from "./domain/order-core.ts";
-import { clipThreadSummary, currentFinalReport, reportPreview } from "./domain/thread-view.ts";
+import { clipThreadSummary, currentFinalReport } from "./domain/thread-view.ts";
 import { publishedJson } from "./wire.ts";
 import { Artifacts, attachmentMetadata } from "./artifacts.ts";
 import { Mirrors } from "./mirrors.ts";
@@ -264,13 +264,6 @@ export interface Timing {
 
 /** Round 92 (#319 v9 B1): how much of a Thread an outbound view carries; see `Daemon.threadView`. */
 export type ThreadViewClip = "live" | "list" | "detail" | "full";
-
-/**
- * Round 92: kv record of the one-time startup repairs a home has finished (see `recover()`). It
- * assumes no older binary writes rows after the mark is set: after running a build from before
- * Round 92 on this home, delete this key so the next start repairs again (review M5).
- */
-const STARTUP_REPAIRS_KEY = "startupRepairs";
 
 /** Recompute hints at least this often even without new outcomes, so time decay shows. */
 
@@ -5254,11 +5247,21 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** Event ids already recorded by this process (the fast idempotence check in `recordEvent`). */
   private seen = new Set<string>();
+  /**
+   * #319: ids in `seen` that were orphans — events for a Thread this Host did not know yet, so
+   * nothing durable happened for them. They stay in `seen` (an echo of the same orphan over another
+   * link is still dropped while the Thread is unknown), but once the Thread exists a redelivery is
+   * applied instead of being dropped as a duplicate: otherwise a reply that arrived before its
+   * creation (a plaintext push, a reconnect replay) was lost for good.
+   */
+  private orphanEvents = new Set<string>();
   /** When this daemon process started (ms); the *SinceStart metrics count from here. */
   readonly startedAt = Date.now();
-  /** Historical finalReplyAt metadata rows repaired during this daemon's startup recovery. */
-  finalReplyAtBackfilled = 0;
-  finalReportBackfilled = 0;
+  /** Historical rows the schema-4 step repaired when this daemon opened its home (`Store.schemaV4`). */
+  get finalReplyAtBackfilled(): number { return this.store.upgradeRepairs.finalReplyAt; }
+  get finalReportBackfilled(): number { return this.store.upgradeRepairs.finalReport; }
+  /** Threads that step skipped because their row could not be repaired (each logged once). */
+  get upgradeRepairFailed(): number { return this.store.upgradeRepairs.failed; }
   /** #154: open Threads replicated from another Host that this Daemon cannot resume (owned remotely). */
   recoverySkippedMirrors = 0;
   /** #154: `recover()`'s return value, kept so /api/health can show it without re-running recovery. */
@@ -5535,6 +5538,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (this.seen.size > 50_000) this.seen = new Set([...this.seen].slice(-25_000));
   }
 
+  private rememberOrphan(eventId: string): void {
+    this.orphanEvents.add(eventId);
+    if (this.orphanEvents.size > 10_000) this.orphanEvents = new Set([...this.orphanEvents].slice(-5_000));
+  }
+
   private missingClarificationEvidence(env: ThreadEnvelope, answer: Order): MissingEventAuthority | undefined {
     const proof = answer.parentOwnerAttestation;
     const recipient = answer.clarificationRecipient;
@@ -5741,7 +5749,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         throw new RpcError("bad_identity", "event source differs from the authenticated Host");
       }
     }
-    if (this.stopped || this.seen.has(env.eventId)) return { kind: "skipped" };
+    if (this.stopped) return { kind: "skipped" };
+    if (this.seen.has(env.eventId)) {
+      // A remembered orphan is retried once its Thread is known; any other remembered id is done.
+      if (!this.orphanEvents.has(env.eventId) || !this.metaOf(env.threadId)) return { kind: "skipped" };
+      this.orphanEvents.delete(env.eventId);
+    }
     // v4-20: any event a Host emitted is news from it — but a replayed old event is not fresh news,
     // so the time is the earlier of now and the event's own time (throttled, never moves back).
     this.noteHostSeen(env.host, false, Math.min(Date.now(), env.at));
@@ -5792,6 +5805,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const cachedBefore = creating ? this.metas.get(env.threadId) : undefined;
     const restoreMeta = creating ? (cachedBefore ? structuredClone(cachedBefore) : null) : undefined;
     let meta = this.updateMeta(env);
+    // #319: no Thread for it here yet, so nothing below can write it. It stays remembered (echoes are
+    // still dropped) but marked, so a redelivery after the creation lands. Heartbeats only renew a
+    // lease and are never worth a retry.
+    if (!meta && disposition !== "live-only" && !rememberAfterAppend) this.rememberOrphan(env.eventId);
     // Round 97 (#319 v13 §3.2): nothing durable to do for a live-only event — no transaction at all
     // (each heartbeat used to open an empty BEGIN IMMEDIATE/COMMIT).
     if (disposition === "live-only") return { kind, env, meta, tracking };
@@ -5851,6 +5868,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // set only below, after COMMIT. A throw after the replacement's own commit is told apart by
       // the authority, as before.
       if (!rememberAfterAppend) this.seen.delete(env.eventId);
+      this.orphanEvents.delete(env.eventId);
       const landed = !!meta && !!this.store.findEventById(meta.file, env.eventId);
       if (witness && landed) witness.state = "appended";
       if (restoreMeta !== undefined && !landed) {
@@ -6142,11 +6160,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       meta = newThreadMeta(env, this.store.threadFile(env.threadId, ev.order.createdAt), summarize);
     }
     this.metas.set(env.threadId, meta);
-    meta.lastActivityAt = env.at;
+    // Round 100 (#319): activity only moves forward. A late, older event (a gap fill, a replay) must not
+    // make a recently active Thread look stale to the list order or to retention.
+    meta.lastActivityAt = Math.max(meta.lastActivityAt ?? 0, env.at);
     // #261: a heartbeat (and anything else that only renews a lease) keeps `lastActivityAt` moving so
     // list ordering and card time stay truthful, but it must not count as a content change. The
     // observer digest pages on `contentActivityAt`, so an unchanged working Thread appears once.
-    if (isContentActivity(ev)) meta.contentActivityAt = env.at;
+    if (isContentActivity(ev)) meta.contentActivityAt = Math.max(meta.contentActivityAt ?? 0, env.at);
     this.evictCaches();
     if (ev.type === "order.created" || ev.type === "order.replaced") this.knownOrders.set(ev.order.orderId, ev.order);
     applyThreadState(meta, env, (id) => this.registry.get(id)?.address, summarize);
@@ -6321,106 +6341,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         this.log(`pending assignment recovery failed for ${threadId}: ${(err as Error).message}`);
       }
     }
-    // Round 92 (#319 v9 P1): both repairs are for rows written before the field existed. The live
-    // fold (`applyThreadState`) has set `finalReplyAt` and `finalReport` ever since, so a home whose
-    // pass finished without an error never needs it again — and re-reading every terminal Thread that
-    // simply has no final reply cost each restart a scan of the whole table. A pass that hit an error
-    // (an unreadable journal) is not marked, so it runs again on the next start.
-    const repairs = this.store.getKv<Record<string, boolean>>(STARTUP_REPAIRS_KEY) ?? {};
-    const done = { ...repairs };
-    if (!repairs.finalReplyAt && this.backfillFinalReplyTimestamps()) done.finalReplyAt = true;
-    if (!repairs.finalReport && this.backfillFinalReports()) done.finalReport = true;
-    if (done.finalReplyAt !== repairs.finalReplyAt || done.finalReport !== repairs.finalReport) this.store.setKv(STARTUP_REPAIRS_KEY, done);
-    if (this.finalReportBackfilled) this.log(`filled in ${this.finalReportBackfilled} result report(s) for Threads closed before the field existed`);
     if (n) this.log(`recovered ${n} open order(s)`);
     if (this.recoverySkippedMirrors) this.log(`skipped ${this.recoverySkippedMirrors} open order(s) owned by another Host (mirrors cannot be resumed or cancelled here)`);
     this.recoveredOpenOrders = n;
     return n;
-  }
-
-  /** #292: the row copy of a result report (bounded; the journal keeps the whole text). */
-  private finalReportOf(env: ThreadEnvelope, ev: { agentId: string; text: string }, afterCancel: boolean, address?: string): NonNullable<ThreadMeta["finalReport"]> {
-    return reportPreview(env, ev, afterCancel, this.registry.get(ev.agentId)?.address ?? address);
-  }
-
-  /**
-   * #292 (r78): a Thread closed before `finalReport` existed has `reportedOrderId` but no report in its
-   * row, and it never gets another event. Replay its journal once, the same way `recordEvent` would
-   * have, so the list, `--json` and the Feed show the conclusion. Appends no events.
-   */
-  private backfillFinalReport(current: ThreadMeta): ThreadMeta | undefined {
-    if (!current.reportedOrderId || current.finalReport) return undefined;
-    // Only the reported Order's own events: live, `recordEvent` judged `afterCancel` while that Order
-    // was the current one, i.e. by its own close, never by a later follow-up's.
-    let cancelled = false;
-    let report: ThreadMeta["finalReport"];
-    for (const env of this.store.readOrderEvents(current.file, current.reportedOrderId)) {
-      const ev = env.event;
-      if (ev.type === "order.closed") cancelled = ev.status === "cancelled";
-      else if (ev.type === "order.reported") {
-        const address = current.replies?.find((r) => r.agentId === ev.agentId)?.address;
-        report = this.finalReportOf(env, ev, cancelled, address);
-      }
-    }
-    return report ? { ...current, finalReport: report } : undefined;
-  }
-
-  /** #292 (r78): fill `finalReport` of Threads closed before the field existed, once per row. True when no row failed. */
-  private backfillFinalReports(): boolean {
-    let clean = true;
-    let cursor: { createdAt: number; threadId: string } | undefined;
-    while (true) {
-      const page = this.store.threads.reportedWithoutFinalReportPage(1000, cursor);
-      if (!page.length) break;
-      for (const listed of page) {
-        const cached = this.metas.get(listed.threadId);
-        const current = cached ?? listed;
-        try {
-          const reported = this.backfillFinalReport(current);
-          if (!reported) continue;
-          this.writeMeta(reported);
-          if (cached) this.metas.set(reported.threadId, reported);
-          this.finalReportBackfilled++;
-        } catch (error) {
-          clean = false;
-          this.log(`could not backfill the result report for ${current.threadId}: ${(error as Error).message}`);
-        }
-      }
-      const last = page.at(-1)!;
-      cursor = { createdAt: last.createdAt, threadId: last.threadId };
-    }
-    return clean;
-  }
-
-  /** Fill missing latest-turn timestamps from terminal Orders' journals, without appending events. True when no row failed. */
-  private backfillFinalReplyTimestamps(): boolean {
-    let clean = true;
-    let cursor: { createdAt: number; threadId: string } | undefined;
-    while (true) {
-      const page = this.store.threads.terminalPage(1000, cursor);
-      if (!page.length) break;
-      for (const listed of page) {
-        const cached = this.metas.get(listed.threadId);
-        const current = cached ?? listed;
-        if (current.finalReplyAt !== undefined || current.orderId !== listed.orderId) continue;
-        let final: ThreadEnvelope | undefined;
-        try {
-          final = this.facts.finalReply(current.file, current.orderId);
-        } catch (error) {
-          clean = false;
-          this.log(`could not backfill final reply for ${current.threadId}: ${(error as Error).message}`);
-          continue;
-        }
-        if (!final) continue;
-        const updated = { ...current, finalReplyAt: final.at };
-        this.writeMeta(updated);
-        if (cached) this.metas.set(updated.threadId, updated);
-        this.finalReplyAtBackfilled++;
-      }
-      const last = page.at(-1)!;
-      cursor = { createdAt: last.createdAt, threadId: last.threadId };
-    }
-    return clean;
   }
 
   // -------------------------------------------------------------------------
