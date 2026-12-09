@@ -92,7 +92,7 @@ v16 把墓碑做成「删除位置快照 + 时间门控」，两种删除行为�
 本轮实现：
 
 1. `/api/health` 增加 `schemaVersion`（当前库版本）与 `store.migration`（本次打开是否跑了阶梯步骤、从哪个版本到哪个版本）。
-2. `cafe update apply` 在停写后、切换符号链接前，把 `cafe.db`、`cafe.db-wal`（存在时）复制到 `backups/<timestamp>-pre-update/`，并写 `migration.json`（from/to/backup/时间），失败则中止升级。
+2. `cafe update apply` 在停写后、切换符号链接前，把 `cafe.db`、`cafe.db-wal`、`cafe.db-shm`（存在时）复制到 `backups/<version>-pre-update/`，写 `backup.json`（时间、发行版、Home），逐文件核对大小，不完整则中止升级。
 3. `cafe daemon status` 打印 schema 版本；`cafe update rollback` 在目标版本 schema 低于当前库时拒绝，并打印备份路径。
 4. README 增加「Upgrading cafe.db schema」手册：停写、备份、升级、验证、回退（含「已产生新写入后只能向前修复」）。
 
@@ -102,7 +102,7 @@ v16 把墓碑做成「删除位置快照 + 时间门控」，两种删除行为�
 
 审计给出八刀：查询/视图（低风险）→ 名册/团队（中）→ Root/子链路（中）→ 投递/等待表（中高）→ Host 身份/入会（中，安全敏感）→ 事件入口（高，COMMIT 所在）→ 恢复（高）→ 创建/路由（最高）。
 
-本轮只做「查询/视图」的前置：把路由里每请求重建 7 次 `TeamView` 的问题收敛为**一次快照**（`routeExplicit` 内复用），并抽出一个 `isOpenStatus` 谓词替换 6 处手写（2087/3454/4868/5041/7125/7522 + mirrors.ts）。移动整块方法留待下一轮，因为查询/视图的依赖面（tracking、metas、mirrors、registry 各一份）需要先定义 `ViewDeps`。
+本轮只做「查询/视图」的前置：把 `explicitDecision` 里每请求重建最多 7 次 `TeamView` 的问题收敛为**一次快照**（`const view = this.teamView()`），并抽出 `isOpenStatus` 替换 9 处手写谓词（`daemon.ts` 6、`mirrors.ts` 2、`protocol/src/index.ts` 2 处 same-file 使用）。移动整块方法留待下一轮，因为查询/视图的依赖面（tracking、metas、mirrors、registry 各一份）需要先定义 `ViewDeps`。
 
 ### 3.G 测试夹具收敛（B1–B3）
 
