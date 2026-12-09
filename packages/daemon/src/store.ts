@@ -31,7 +31,7 @@ import { EVENT_COLUMN_NAMES, eventColumns, eventColumnValues } from "./event-col
 /** How much of one journal an ordinary read imports in a single pass. */
 const IMPORT_PAGE_BYTES = 2 * 1024 * 1024;
 /** The schema ladder's top step (`PRAGMA user_version`); see `initialize`. */
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 /**
  * #319 v16 §3.6: the last step every process that opens the database runs. Steps above it run only in
  * a Store opened with `migrate: true` — the daemon, under its writer lease.
@@ -52,6 +52,15 @@ const INSERT_EVENT_SQL = `INSERT INTO events(rowid, event_id, thread_id, order_i
 /** Round 93: how long new events wait before the search index catches up (one FTS transaction per burst). */
 const SEARCH_CATCH_UP_MS = 100;
 const SEARCH_PAGE = 500;
+
+/** #319 v17 §3.A: the tombstone row read at `armLog` / after a delete, in memory. */
+function tombstoneOf(row: { deletedAt: number; reason: string; orders: string | null }): Tombstone {
+  let orders: string[] = [];
+  if (row.orders) {
+    try { const parsed = JSON.parse(row.orders); if (Array.isArray(parsed)) orders = parsed.filter((id): id is string => typeof id === "string"); } catch { /* a corrupt marker names no Orders */ }
+  }
+  return { deletedAt: row.deletedAt, reason: row.reason === "manual" ? "manual" : "retention", orders: new Set(orders) };
+}
 
 /** The assignments an envelope claims, by the append conflict check's own rule. */
 function assignmentsOf(env: ThreadEnvelope): Array<OrderAssignment | OrderAssignmentReference> {
@@ -95,6 +104,21 @@ export interface StoreOptions {
   epoch?: { size?: number; limit?: number; margin?: number };
 }
 export type { MissingEventAuthority };
+
+/**
+ * #319 v17 §3.A (schema v7): why a Thread was deleted here, and (for a person's delete) the Orders
+ * that existed at the deletion. A `retention` tombstone is a local space decision — another Host's
+ * later activity may repair the history back. A `manual` one is a person saying "this content is
+ * unwanted": rows of the Orders listed in `orders` are refused however late they arrive, and the
+ * tombstone is never pruned by the retention sweep.
+ */
+export type TombstoneReason = "retention" | "manual";
+export interface Tombstone {
+  deletedAt: number;
+  reason: TombstoneReason;
+  /** Order ids that existed at a manual deletion (`[]` for a retention prune). */
+  orders: ReadonlySet<string>;
+}
 
 
 /**
@@ -287,10 +311,13 @@ export class Store {
   private epochBase = 0;
   private nextRowid = 0;
   /**
-   * #319 v16 §3.5 (rev.5 M-5): the tombstones, `threadId → deleted_at`. A miss (almost every event)
-   * costs no statement; so does an event written after the deletion.
+   * #319 v16 §3.5 (rev.5 M-5): the tombstones, `threadId → { deletedAt, reason, orders }`. A miss
+   * (almost every event) costs no statement; so does an event written after the deletion.
+   * Round 103 (#319 v17 §3.A, schema v7): `reason` tells a retention prune (repairable) from a
+   * person's delete ("this content is unwanted"); `orders` is the set of Orders that existed at a
+   * manual deletion — a row of one of those is refused however late it arrives.
    */
-  private readonly tombstones = new Map<string, number>();
+  private readonly tombstones = new Map<string, Tombstone>();
   /** #319 v16 §4.5 (rev.9 CRIT-B): the repair marks, `threadId → "peer\0mode"` (read at `armLog()`). */
   private readonly repairs = new Map<string, Set<string>>();
   /** The daemon's fail-stop for an invariant the Store cannot continue past (rowid reuse, epochs used up). */
@@ -487,6 +514,7 @@ export class Store {
       if (version < 4) this.schemaV4();
       if (this.migrate && version < 5) this.schemaV5();
       if (this.migrate && version < 6) this.schemaV6();
+      if (this.migrate && version < 7) this.schemaV7();
       if (version < target) this.db.exec(`PRAGMA user_version = ${target}`);
       this.db.exec("COMMIT");
     } catch (error) {
@@ -616,6 +644,20 @@ export class Store {
     for (const { n, hi } of this.db.prepare(`SELECT rowid / ${Math.trunc(this.epochSize)} AS n, MAX(rowid) AS hi FROM events GROUP BY n`).all() as Array<{ n: number; hi: number }>) {
       if (n < newest) fill.run(hi, n, hi);
     }
+  }
+
+  /**
+   * Schema version 7 (#319 v17 §3.A, Round 103). Leased like v5/v6, inside the ladder's transaction.
+   * - `deleted_threads.reason`: why a Thread went — `retention` (the sweep: a local space decision,
+   *   repairable from another Host) or `manual` (a person said the content is unwanted). Rows written
+   *   before this step are `retention`: their semantics were the sweep's (repair back on new activity).
+   * - `deleted_threads.orders`: for a manual delete, the Orders that existed then (JSON array); a row
+   *   of one is refused however late it arrives. NULL for a retention prune.
+   */
+  private schemaV7(): void {
+    const cols = new Set((this.db.prepare("PRAGMA table_info(deleted_threads)").all() as Array<{ name: string }>).map((c) => c.name));
+    if (!cols.has("reason")) this.db.exec("ALTER TABLE deleted_threads ADD COLUMN reason TEXT NOT NULL DEFAULT 'retention'");
+    if (!cols.has("orders")) this.db.exec("ALTER TABLE deleted_threads ADD COLUMN orders TEXT");
   }
 
   /**
@@ -1347,8 +1389,8 @@ export class Store {
     const last = (this.db.prepare("SELECT COALESCE(MAX(n), 0) AS n FROM log_epochs").get() as { n: number }).n;
     if (last >= this.epochLimit - EPOCH_START_RESERVE) this.renumberLog();
     // rev.4 M4: only the daemon's Store holds the tombstones in memory (one read at arm time).
-    for (const row of this.db.prepare("SELECT thread_id AS threadId, deleted_at AS deletedAt FROM deleted_threads WHERE origin_host = ''").all() as Array<{ threadId: string; deletedAt: number }>) {
-      this.tombstones.set(row.threadId, row.deletedAt);
+    for (const row of this.db.prepare("SELECT thread_id AS threadId, deleted_at AS deletedAt, reason, orders FROM deleted_threads WHERE origin_host = ''").all() as Array<{ threadId: string; deletedAt: number; reason: string; orders: string | null }>) {
+      this.tombstones.set(row.threadId, tombstoneOf(row));
     }
     for (const mark of this.threadRepairs.all()) this.rememberRepair(mark.threadId, mark.peer, mark.mode);
     this.logArmed = true;
@@ -2022,8 +2064,13 @@ export class Store {
    * the Thread. No statement unless the Thread has a tombstone and the event predates it.
    */
   tombstoned(env: ThreadEnvelope): boolean {
-    const deletedAt = this.tombstones.get(env.threadId);
-    if (deletedAt === undefined || env.at > deletedAt) return false;
+    const tomb = this.tombstones.get(env.threadId);
+    if (!tomb) return false;
+    // #319 v17 §3.A: a person's delete is about the Orders that existed then — a row of one is
+    // refused whenever it arrives (clock skew or a late repair cannot bring the content back); a new
+    // Order after the deletion rebuilds the Thread.
+    if (tomb.reason === "manual") return tomb.orders.has(env.orderId);
+    if (env.at > tomb.deletedAt) return false;
     if (typeof env.originSeq !== "number") return true;
     const origin = env.originHost ?? env.eventHostId ?? env.host;
     const snap = this.db.prepare("SELECT max_seq AS n FROM deleted_threads WHERE thread_id = ? AND origin_host = ?").get(env.threadId, origin) as { n: number } | undefined;
@@ -2127,12 +2174,18 @@ export class Store {
 
   /** #319 v16 §3.5: when this Host deleted the Thread (its tombstone's time), if it has a tombstone. */
   tombstoneAt(threadId: string): number | undefined {
-    return this.tombstones.get(threadId);
+    return this.tombstones.get(threadId)?.deletedAt;
   }
 
-  /** #319 v16 §3.5: drop tombstones deleted before `horizon` (the retention sweep). */
+  /** #319 v17 §3.A: the reason a Thread was deleted here, if it has a tombstone. */
+  tombstoneReason(threadId: string): TombstoneReason | undefined {
+    return this.tombstones.get(threadId)?.reason;
+  }
+
+  /** #319 v16 §3.5: drop retention tombstones deleted before `horizon` (the retention sweep). A
+   * person's delete (v17) is never pruned: there is no horizon at which that intent lapses. */
   pruneTombstones(horizon: number): number {
-    const gone = (this.db.prepare("SELECT thread_id AS threadId FROM deleted_threads WHERE origin_host = '' AND deleted_at < ?").all(horizon) as Array<{ threadId: string }>).map((r) => r.threadId);
+    const gone = (this.db.prepare("SELECT thread_id AS threadId FROM deleted_threads WHERE origin_host = '' AND reason = 'retention' AND deleted_at < ?").all(horizon) as Array<{ threadId: string }>).map((r) => r.threadId);
     if (!gone.length) return 0;
     this.transaction(() => {
       const del = this.db.prepare("DELETE FROM deleted_threads WHERE thread_id = ?");
@@ -2684,8 +2737,11 @@ export class Store {
     this.transaction(() => this.threads.rebuildChannelStats());
   }
 
-  /** Delete thread rows and their JSONL files; empty day directories go too. Returns bytes freed. */
-  deleteThreads(metas: ThreadMeta[]): number {
+  /** Delete thread rows and their JSONL files; empty day directories go too. Returns bytes freed.
+   * #319 v17 §3.A: `reason` separates the retention sweep (repairable elsewhere) from a person's
+   * delete (schema v7); a manual deletion records the Orders that existed, so late rows of one are
+   * refused instead of repairing the content back. */
+  deleteThreads(metas: ThreadMeta[], reason: TombstoneReason = "retention"): number {
     let bytes = 0;
     const del = this.db.prepare("DELETE FROM threads WHERE thread_id = ?");
     const delOwnerDeliveryData = this.db.prepare("DELETE FROM owner_delivery_data WHERE thread_id = ?");
@@ -2707,12 +2763,13 @@ export class Store {
     // before the events go; another deletion keeps the higher position and the new time. rev.7 I4:
     // read from `events` (the partial index), not `origin_seq_max` (schema v6 dropped it).
     const deletedAt = Date.now();
-    const snapshot = this.db.prepare(`INSERT INTO deleted_threads(thread_id, origin_host, max_seq, deleted_at)
-      SELECT thread_id, origin_host, MAX(origin_seq), ? FROM events
+    const ordersOf = this.db.prepare("SELECT DISTINCT order_id AS id FROM events WHERE thread_id = ? AND order_id IS NOT NULL");
+    const snapshot = this.db.prepare(`INSERT INTO deleted_threads(thread_id, origin_host, max_seq, deleted_at, reason, orders)
+      SELECT thread_id, origin_host, MAX(origin_seq), ?, 'retention', NULL FROM events
         WHERE thread_id = ? AND origin_host IS NOT NULL AND origin_seq IS NOT NULL GROUP BY origin_host
       ON CONFLICT(thread_id, origin_host) DO UPDATE SET max_seq = MAX(deleted_threads.max_seq, excluded.max_seq), deleted_at = excluded.deleted_at`);
-    const marker = this.db.prepare(`INSERT INTO deleted_threads(thread_id, origin_host, max_seq, deleted_at) VALUES (?, '', 0, ?)
-      ON CONFLICT(thread_id, origin_host) DO UPDATE SET deleted_at = excluded.deleted_at`);
+    const marker = this.db.prepare(`INSERT INTO deleted_threads(thread_id, origin_host, max_seq, deleted_at, reason, orders) VALUES (?, '', 0, ?, ?, ?)
+      ON CONFLICT(thread_id, origin_host) DO UPDATE SET deleted_at = excluded.deleted_at, reason = excluded.reason, orders = excluded.orders`);
     // Round 97 (#319 v13 review #16): participants were never deleted, so a pruned Thread kept its
     // agent rows (and the agent index) forever.
     const delParticipants = this.db.prepare("DELETE FROM thread_participants WHERE thread_id = ?");
@@ -2723,6 +2780,8 @@ export class Store {
     // a crash) left rows pointing at a file that was already gone; a retried Thread then looked
     // "imported but empty". The file paths are computed here, the removals happen below.
     const doomed: Array<[string, string]> = [];
+    // #319 v17 §3.A: the Orders a manual delete names in memory (set inside the transaction, used after COMMIT).
+    const manualOrders = new Map<string, Set<string>>();
     const touchedChannels = new Set<string>();
     this.transaction(() => {
       for (const m of metas) {
@@ -2743,7 +2802,11 @@ export class Store {
         delArtifacts.run(m.threadId);
         delAssignments.run(m.threadId);
         snapshot.run(deletedAt, m.threadId);
-        marker.run(m.threadId, deletedAt);
+        // #319 v17 §3.A: a person's delete names the Orders that existed, so a row of one is refused
+        // however late it arrives (a retention prune keeps NULL — its repair is legitimate).
+        const orders = reason === "manual" ? [...new Set([m.orderId, ...(ordersOf.all(m.threadId) as Array<{ id: string }>).map((r) => r.id)])] : null;
+        if (orders) manualOrders.set(m.threadId, new Set(orders));
+        marker.run(m.threadId, deletedAt, reason, orders ? JSON.stringify(orders) : null);
         delEvents.run(m.threadId);
         delEventAssignments.run(m.threadId);
         delJournalExport.run(m.threadId);
@@ -2767,7 +2830,7 @@ export class Store {
     this.afterCommit(() => {
       for (const m of metas) {
         this.mirrorFiles.delete(m.threadId);
-        this.tombstones.set(m.threadId, deletedAt);
+        this.tombstones.set(m.threadId, { deletedAt, reason, orders: manualOrders.get(m.threadId) ?? new Set() });
         this.repairs.delete(m.threadId);
       }
       for (const [threadId, file] of doomed) this.mirror.remove(threadId, file);

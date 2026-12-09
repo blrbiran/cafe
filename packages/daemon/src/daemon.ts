@@ -5783,8 +5783,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return this.isLogOrphan(env, log);
   }
 
-  /** §3.5 (rev.7 I3), §4.5: whether a log entry is history its receiver's tombstone does not judge. */
+  /** §3.5 (rev.7 I3), §4.5: whether a log entry is history its receiver's tombstone does not judge.
+   * #319 v17 §3.A: never for a person's delete — a repair's `log/prior` must not bring an unwanted
+   * Order back, so every row of a listed Order is judged (and refused) there too. */
   private historyPassesTombstone(env: ThreadEnvelope, log: ApplyContext | undefined): boolean {
+    if (this.store.tombstoneReason(env.threadId) === "manual") return false;
     if (!log) return false;
     if (log.history) return true;
     if (log.joinAt === undefined) return false;
@@ -7126,7 +7129,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       throw new RpcError("order_open", "cancel the open Order before deleting the Thread");
     }
     if (!setAside && meta.from.host !== this.host && !this.isRoot) throw new RpcError("not_owner", "delete the Thread on the Host that created it");
-    return { threadId, bytes: this.removeThreads([meta]) };
+    // #319 v17 §3.A: a person's delete is final — its Orders' late rows are refused, never repaired back.
+    return { threadId, bytes: this.removeThreads([meta], "manual") };
   }
 
   /**
@@ -7134,8 +7138,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * mappings, attachment rows and blobs, the search index, the meta cache and mirror marks; the
    * hints recompute. One sequence for the by-id delete and the prune (they had drifted copies).
    */
-  private removeThreads(metas: ThreadMeta[]): number {
-    const bytes = this.store.deleteThreads(metas);
+  private removeThreads(metas: ThreadMeta[], reason: "manual" | "retention" = "retention"): number {
+    const bytes = this.store.deleteThreads(metas, reason);
     const ids = metas.map((m) => m.threadId);
     this.store.agents.deleteSessions(ids);
     for (const id of ids) {
