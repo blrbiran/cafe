@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import type { Store } from "../packages/daemon/src/store.ts";
+import { Store } from "../packages/daemon/src/store.ts";
 import { tempDir } from "./helpers.ts";
 import { openStore } from "./harness/store.ts";
 import { commit, created, page, positions, replied, sender, wire } from "./harness/log.ts";
@@ -110,6 +110,53 @@ describe("page ⊇ frame (#319 v16 N5, N12)", () => {
     expect(f[1].params.after).toBe(f[0].params.upTo);
     expect(f[0].params.upTo).toBe(f[0].params.entries[1].pos);
     expect(f[1].params.upTo).toBeGreaterThan(f[1].params.entries[0].pos);
+  });
+
+  it("fromRoot: a frame never carries a row back to the link it came over", () => {
+    const store = open("root", true);
+    const s = sender(store, ["root", "root"]);
+    store.onCommitted = (journal, relevance) => s.onCommitted(journal, relevance);
+    const { peer, frames } = wire();
+    s.attach(peer, "fromRoot", ["c1", "c1"]);
+    commit(store, created("T", "c1"), replied("T", "c2"));
+    page(s, peer, { mode: "fromRoot", after: 0 });
+    // c2's reply forwarded by plaintext child c1 (its uplink is this peer), then the Root's own.
+    const forwarded = replied("T", "c2", "forwarded");
+    store.receiving = { eventId: forwarded.eventId, via: peer };
+    commit(store, forwarded, replied("T", "root", "own"));
+    store.receiving = undefined;
+    expect(frames().flatMap((f) => f.params.entries.map((e: { env: { event: { text: string } } }) => e.env.event.text))).toEqual(["own"]);
+  });
+
+  it("budgets bytes, not UTF-16 units: multi-byte text splits a frame at 1 MiB of bytes", () => {
+    const store = open("root", true);
+    const s = sender(store, ["root", "root"]);
+    store.onCommitted = (journal, relevance) => s.onCommitted(journal, relevance);
+    const { peer, frames } = wire();
+    s.attach(peer, "fromRoot", ["c1", "c1"]);
+    commit(store, created("T", "c1"));
+    page(s, peer, { mode: "fromRoot", after: 0 });
+    // 300 Ki characters of three bytes each: ~900 KiB of bytes per row, ~300 Ki units.
+    const wide = "中".repeat(300 * 1024);
+    commit(store, replied("T", "root", wide), replied("T", "root", wide));
+    expect(frames()).toHaveLength(2);
+    // A page cuts at the same byte budget.
+    expect(page(s, peer, { mode: "fromRoot", after: 0 })).toMatchObject({ done: false, entries: [expect.anything()] });
+  });
+
+  it("a frame without an open epoch is not sent: the link goes back to paging", () => {
+    const store = new Store(tempDir(cleanups, "cafe-log-noepoch-"), { migrate: true, host: "root" });
+    cleanups.push(() => store.close());
+    store.armLog();
+    store.prepareThreadHosts(true);
+    const s = sender(store, ["root", "root"]);
+    const { peer, frames } = wire();
+    s.attach(peer, "fromRoot", ["c1", "c1"]);
+    expect(page(s, peer, { mode: "fromRoot", after: 0 }).done).toBe(true);
+    // A hook called with rows while no epoch is open (a wiring fault).
+    s.onCommitted([{ rowid: 1, threadId: "T", originHost: "root", originSeq: 1, json: "{}", at: 1 }], [{ kind: "add", threadId: "T", host: "c1", since: 1 }]);
+    expect(frames().map((f) => f.params.catchup)).toEqual([true]);
+    expect(s.link(peer)!.state).toBe("catchup");
   });
 
   it("a failed commit hook sends every live link a catchup frame", () => {

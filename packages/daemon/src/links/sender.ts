@@ -197,8 +197,8 @@ export class LogSender {
       const row = relevant[i]!;
       const body = json.get(row.rowid);
       if (body === undefined) continue;
-      if (entries.length && bytes + body.length > LOG_BYTES) return { entries, upTo: relevant[i - 1]!.rowid, done: false };
-      bytes += body.length;
+      if (entries.length && bytes + Buffer.byteLength(body) > LOG_BYTES) return { entries, upTo: relevant[i - 1]!.rowid, done: false };
+      bytes += Buffer.byteLength(body);
       entries.push(encodeEntry(row.rowid, row.origin, row.originSeq, body));
     }
     return { entries, upTo, done };
@@ -215,11 +215,11 @@ export class LogSender {
     let done = true;
     for (const row of rows) {
       if (row.json !== null) {
-        if (entries.length && bytes + row.json.length > LOG_BYTES) {
+        if (entries.length && bytes + Buffer.byteLength(row.json) > LOG_BYTES) {
           done = false;
           break;
         }
-        bytes += row.json.length;
+        bytes += Buffer.byteLength(row.json);
         entries.push(encodeEntry(row.rowid, row.origin, row.originSeq, row.json));
       }
       upTo = row.rowid;
@@ -268,6 +268,9 @@ export class LogSender {
   }
 
   private frame(link: SendLink, journal: readonly JournalRow[], relevance: readonly RelevanceEntry[], identity: LogIdentity): void {
+    // §4.3: a frame always names its epoch (events were inserted, so one is open). Without one this is
+    // a wiring fault: the caller sends the link back to paging.
+    if (!identity.epoch) throw new Error("a log frame without an open epoch");
     const last = journal[journal.length - 1]!.rowid;
     const pick = this.selector(link, relevance);
     const chunks: string[][] = [[]];
@@ -276,11 +279,11 @@ export class LogSender {
     for (const row of journal) {
       if (!pick(row)) continue;
       let chunk = chunks[chunks.length - 1]!;
-      if (chunk.length && bytes + row.json.length > LOG_BYTES) {
+      if (chunk.length && bytes + Buffer.byteLength(row.json) > LOG_BYTES) {
         chunks.push((chunk = []));
         bytes = 0;
       }
-      bytes += row.json.length;
+      bytes += Buffer.byteLength(row.json);
       chunk.push(encodeEntry(row.rowid, row.originHost, row.originSeq, row.json));
       ends[chunks.length - 1] = row.rowid;
     }
@@ -327,7 +330,8 @@ export class LogSender {
       return found;
     };
     return (row) => {
-      if (keys.has(row.originHost)) return false;
+      // Not back to the child a row came from (its own upload over a plaintext link, say).
+      if (keys.has(row.originHost) || row.via === link.peer) return false;
       const since = threshold(row.threadId);
       return since !== null && since <= row.rowid;
     };
