@@ -56,6 +56,7 @@ v16 把墓碑做成「删除位置快照 + 时间门控」，两种删除行为�
 - **保留期裁剪**：行为不变（本地省空间，不是不要内容）；新活动经 `log/prior` 修复回完整历史。
 - **手动删除**：`Store.tombstoned` 对 `orders` 里的 Order 一律拒绝（与到达时间、时钟无关）；`historyPassesTombstone` 对手动墓碑恒为 false，修复历史也带不回来；`pruneTombstones` 只裁剪 `retention` 行；删除之后新建的 Order 照常建 Thread，只带删除后的内容。
 - 迁移：v6 → v7 的既有行一律 `retention`（它们此前遵守的就是裁剪语义）。
+- 增长边界：手动墓碑不随保留期裁剪，每个手动删除一行（外加每 origin 一行位置快照）；数量由人的删除次数决定，不是由历史规模。接受这一点，换取「删除永不复活」；若将来需要，可按「删除时年龄」之外的条件（例如所有相关 Order 都早于视界且无对端持有）再议。
 - 验收：`tests/log-tombstone-reason.test.ts`（7 条：记录、迟到行拒绝、新 Order 重建、裁剪墓碑按期删除、重启后仍生效、v6→v7 迁移、daemon 真实入口）。原有 `log-tombstone` / `log-orphan` / `log-join` 全绿。
 
 ### 3.B 已接受答案只带引用（L10b，协议 6，已实现）
