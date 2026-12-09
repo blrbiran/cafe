@@ -22,6 +22,7 @@
     "release:pack": "node scripts/build-release.mjs && node -e \"require('fs').mkdirSync('release-out',{recursive:true})\" && npm pack ./release --pack-destination release-out",
     "test:release": "node scripts/test-release.mjs",
     "gate:release": "node scripts/gate-release.mjs",
+    "gate:pages": "node scripts/gate-pages.mjs",
     "test:claude-plugin": "claude plugin validate claude-plugin && claude plugin test claude-plugin",
     "routing:eval": "node scripts/router-eval.ts",
     "perf:store": "node scripts/perf-store.ts",

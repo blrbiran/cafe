@@ -22,6 +22,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { acquireHeavyLock } from "./heavy-lock.mjs";
+import { checkoutBase } from "./base-checkout.mjs";
 import { changedFiles, failuresFromJson, flagValue, git, isolatedTestEnv, mergeBase, pickWorkers } from "./test-support.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -55,29 +56,7 @@ const testSet = (dir) => {
 await acquireHeavyLock(`stress-hosts ${argv.join(" ")}`.trim());
 
 const started = Date.now();
-const baseDir = join(mkdtempSync(join(tmpdir(), "cafe-stress-")), "base");
-let cleaned = false;
-const cleanup = () => {
-  if (cleaned) return;
-  cleaned = true;
-  try {
-    const nm = join(baseDir, "node_modules");
-    if (existsSync(nm) && lstatSync(nm).isDirectory()) unlinkLinks(nm);
-  } catch {}
-  const removed = spawnSync("git", ["worktree", "remove", "--force", baseDir], { cwd: root, stdio: "ignore" }).status === 0;
-  rmSync(dirname(baseDir), { recursive: true, force: true });
-  if (!removed) spawnSync("git", ["worktree", "prune"], { cwd: root, stdio: "ignore" });
-};
-process.once("exit", cleanup);
-for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
-  process.once(signal, () => {
-    cleanup();
-    process.kill(process.pid, signal);
-  });
-}
-
-git(["worktree", "add", "--detach", baseDir, base], root);
-prepareModules();
+const baseDir = checkoutBase(root, base, { label: "stress-hosts" });
 
 const sides = { branch: { dir: root, files: testSet(root) }, base: { dir: baseDir, files: testSet(baseDir) } };
 const workers = pickWorkers();
@@ -136,39 +115,4 @@ function report() {
 
 function bump(map, key) {
   map.set(key, (map.get(key) ?? 0) + 1);
-}
-
-function prepareModules() {
-  const lockOf = (dir) => (existsSync(join(dir, "package-lock.json")) ? readFileSync(join(dir, "package-lock.json"), "utf8") : "");
-  if (lockOf(root) !== lockOf(baseDir)) {
-    console.log("stress-hosts: package-lock.json differs from the base; npm ci in the base worktree");
-    const r = spawnSync("npm", ["ci", "--no-audit", "--no-fund"], { cwd: baseDir, stdio: "inherit" });
-    if (r.status !== 0) throw new Error("npm ci in the base worktree failed");
-    return;
-  }
-  // Same dependencies: link this tree's installed packages, but resolve @cafe/* to the base's own.
-  const nm = join(baseDir, "node_modules");
-  mkdirSync(nm);
-  for (const entry of readdirSync(join(root, "node_modules"))) {
-    if (entry.startsWith(".") && entry !== ".bin") continue; // caches stay per tree
-    if (entry === "@cafe") continue;
-    symlinkSync(join(root, "node_modules", entry), join(nm, entry));
-  }
-  mkdirSync(join(nm, "@cafe"));
-  for (const pkg of readdirSync(join(baseDir, "packages"))) {
-    if (!existsSync(join(baseDir, "packages", pkg, "package.json"))) continue;
-    const name = JSON.parse(readFileSync(join(baseDir, "packages", pkg, "package.json"), "utf8")).name;
-    if (name?.startsWith("@cafe/")) symlinkSync(join(baseDir, "packages", pkg), join(nm, "@cafe", basename(name)));
-  }
-}
-
-/** Remove the symlinks we made (never their targets), then the directories. */
-function unlinkLinks(dir) {
-  for (const entry of readdirSync(dir)) {
-    const p = join(dir, entry);
-    const st = lstatSync(p);
-    if (st.isSymbolicLink()) unlinkSync(p);
-    else if (st.isDirectory()) unlinkLinks(p);
-  }
-  rmSync(dir, { recursive: true, force: true });
 }
