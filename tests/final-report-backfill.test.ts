@@ -3,7 +3,8 @@ import { DatabaseSync } from "node:sqlite";
 import { expect, it } from "vitest";
 import type { Order, ThreadMeta } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
-import { startDaemon, useCleanup, tempDir } from "./helpers.ts";
+import { useCleanup, tempDir } from "./helpers.ts";
+import { restartableRoot } from "./harness/pair.ts";
 
 const cleanup = useCleanup();
 
@@ -61,8 +62,9 @@ it("fills in the result report of Threads closed before the field existed (#292 
   db.exec("PRAGMA user_version = 3");
   db.close();
 
-  const d = await startDaemon(host, { mode: "root", home });
-  cleanup.push(d.stop);
+  const root = await restartableRoot({ host, home });
+  cleanup.push(root.close);
+  const d = root.current();
   const health = await fetch(`http://${d.addr}/api/health`).then((r) => r.json()) as { finalReportBackfilled?: number };
   expect(health.finalReportBackfilled).toBe(4);
   expect(d.daemon.store.threads.get("follow")?.finalReport).toMatchObject({ orderId: "order-follow-a", text: "late", afterCancel: true });
@@ -77,9 +79,8 @@ it("fills in the result report of Threads closed before the field existed (#292 
   // Nothing appended to the journal.
   expect(d.daemon.store.readEvents(done.file)).toHaveLength(events);
 
-  await d.stop();
-  const again = await startDaemon(host, { mode: "root", home });
-  cleanup.push(again.stop);
+  await root.restart();
+  const again = root.current();
   const second = await fetch(`http://${again.addr}/api/health`).then((r) => r.json()) as { finalReportBackfilled?: number };
   expect(second.finalReportBackfilled).toBe(0);
 }, 20_000);

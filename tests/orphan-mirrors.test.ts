@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { keepAlive } from "@cafe/protocol/client";
 import type { ThreadMeta } from "@cafe/protocol";
 import { FAST, barista, customer, identity, startDaemon, waitFor, useCleanup, tempDir } from "./helpers.ts";
-import { rootChild } from "./harness/pair.ts";
+import { restartableRoot, rootChild } from "./harness/pair.ts";
 
 // v4-20 (#154 step 2): a Host holds a copy of another Host's open Order. When the owner is gone for
 // good, the copy used to read "in progress" forever and nothing could end it here.
@@ -10,9 +10,11 @@ const cleanup = useCleanup();
 
 const STALE = 400;
 
-async function rootWithChildCopy(rootHome?: string) {
-  const root = await startDaemon("mroot", { mode: "root", timing: { ...FAST, mirrorStaleMs: STALE }, ...(rootHome ? { home: rootHome } : {}) });
-  cleanup.push(root.stop);
+async function rootWithChildCopy(opts: { restartable?: boolean } = {}) {
+  const timing = { ...FAST, mirrorStaleMs: STALE };
+  const restartable = opts.restartable ? await restartableRoot({ host: "mroot", timing }) : undefined;
+  const root = restartable ? restartable.current() : await startDaemon("mroot", { mode: "root", timing });
+  cleanup.push(restartable ? restartable.close : root.stop);
   const childHome = tempDir(cleanup, "cafe-mchild-");
   const child = await startDaemon("mchild", { home: childHome, config: { root: root.addr } });
   cleanup.push(child.stop);
@@ -40,7 +42,7 @@ async function rootWithChildCopy(rootHome?: string) {
     await child.stop();
     await waitFor(() => !root.daemon.daemons().find((d) => d.host === "mchild")?.online);
   };
-  return { root, child, childHome, ask, ownerGone };
+  return { root, restartable, child, childHome, ask, ownerGone };
 }
 
 async function http(addr: string, path: string, init: RequestInit = {}) {
@@ -114,16 +116,14 @@ describe("copies of another Host's open Order (v4-20)", () => {
   });
 
   it("does not count a set-aside copy as skipped work after a restart, and a fresh start waits again", async () => {
-    const rootHome = tempDir(cleanup, "cafe-mroot-");
-    const { root, ask, ownerGone } = await rootWithChildCopy(rootHome);
+    const { root, restartable, ask, ownerGone } = await rootWithChildCopy({ restartable: true });
     const kept = await ask("kept");
     const aside = await ask("aside");
     await ownerGone();
     await waitFor(async () => (await metaOf(root.addr, aside.threadId)).mirror?.state === "waiting");
     root.daemon.abandonCopy(aside.threadId);
-    await root.stop();
-    const again = await startDaemon("mroot", { mode: "root", home: rootHome, timing: { ...FAST, mirrorStaleMs: STALE } });
-    cleanup.push(again.stop);
+    await restartable!.restart();
+    const again = restartable!.current();
     expect(again.daemon.recoverySkippedMirrors).toBe(1);
     expect((await metaOf(again.addr, aside.threadId)).mirror?.state).toBe("set_aside");
     // hostSeen survived the restart: the kept copy still waits (no new grace for a Host seen before).
