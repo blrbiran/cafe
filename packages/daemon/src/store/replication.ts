@@ -39,7 +39,11 @@ export class ReplicationPositions {
       WHERE e.thread_id = ? AND e.origin_host = ? AND e.origin_seq > ? AND e.origin_host IS NOT NULL AND e.origin_seq IS NOT NULL
         AND NOT EXISTS (SELECT 1 FROM events n WHERE n.thread_id = e.thread_id AND n.origin_host = e.origin_host AND n.origin_seq = e.origin_seq + 1
           AND n.origin_host IS NOT NULL AND n.origin_seq IS NOT NULL)`).get(threadId, originHost, from) as { n: number | null };
-    return end.n ?? from;
+    const reached = end.n ?? from;
+    // Held rows stay held until the Thread is deleted (`forget`): remember the run's end, so the next
+    // call probes one row past it instead of walking the whole run again.
+    if (reached > from) this.advance(threadId, originHost, reached);
+    return reached;
   }
 
   /**

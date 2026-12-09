@@ -102,6 +102,18 @@ describe("replication position", () => {
     expect(store.replication.lag()).toEqual([]);
   });
 
+  it("remembers a computed run's end, and still extends it when the next row arrives (v16 step 1 shim)", () => {
+    const store = scratch();
+    cleanups.push(() => store.close());
+    const file = store.threadFile("t1", 1_700_000_000_000);
+    store.appendEvent(file, created());
+    for (let i = 1; i <= 3; i++) store.appendEvent(file, replied(i));
+    expect(store.replication.position("t1", "h1")).toBe(4);
+    expect(store.replication.reachedOf("t1")).toEqual([{ originHost: "h1", seq: 4 }]);
+    store.appendEvent(file, replied(4));
+    expect(store.replication.position("t1", "h1")).toBe(5);
+  });
+
   it("chases the gap-free position over rows already held when a gap fills (Round 97)", () => {
     // A target Host gets a relayed creation and assignment before the routing push: positions 1, 3,
     // then 2. A +1-only rule stopped at 2 and cost one pull per cross-Host Order.
