@@ -55,6 +55,10 @@ describe("sidebar Agent row navigates to its conversations (#259)", () => {
     // The menu trigger must not be swallowed by the row's navigation.
     expect(more.getAttribute("aria-expanded")).toBe("true");
     expect(within(row).getByRole("button", { name: t.rename })).toBeTruthy();
-    expect(within(row).getByRole("link", { name: t.showConversations }).getAttribute("href")).toBe("#/?channel=teamlab&agent=A1");
+    // Not a nested <a> (invalid HTML): a button that navigates to the row's own route.
+    expect(within(row).queryByRole("link", { name: t.showConversations })).toBeNull();
+    fireEvent.click(within(row).getByRole("button", { name: t.showConversations }));
+    expect(location.hash).toBe("#/?channel=teamlab&agent=A1");
+    expect(more.getAttribute("aria-expanded")).toBe("false");
   });
 });
