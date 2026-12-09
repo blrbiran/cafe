@@ -261,8 +261,9 @@ describe("restart & reconnect", () => {
   });
 
   it("delivers a committed replacement after a restart before dispatch", async () => {
-    // The recovered replacement's dispatch is retried on the ack interval: a short one.
-    const root = await restartableRoot({ host: "replace-resume", timing: { ...FAST, ackTimeoutMs: SHORT.ackTimeoutMs } });
+    // Round 102 (#319): the recovered replacement is handed off as soon as the worker re-registers,
+    // well inside one (default, 8 s) ack lease — no lease has to expire first.
+    const root = await restartableRoot({ host: "replace-resume", timing: FAST });
     cleanup.push(root.close);
     const first = root.current();
     const worker = new CafeClient({ daemon: first.addr, reconnect: true });
@@ -296,7 +297,7 @@ describe("restart & reconnect", () => {
     expect(committed).toBeDefined();
     await root.restart();
     const restored = root.current();
-    await waitFor(() => restored.daemon.thread(previous.threadId)?.meta.status === "done");
+    await waitFor(() => restored.daemon.thread(previous.threadId)?.meta.status === "done", FAST.ackTimeoutMs / 2);
     expect(received).toBe(committed?.orderId);
   });
 

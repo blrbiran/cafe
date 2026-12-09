@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { processAlive } from "@cafe/protocol/local-daemon";
 import { onlineVersions, declineStartedNote, orderReplyView, subthreadReplyNote, type AgentRecord, type CancelResult, type DaemonRecord, type RoutingDecision, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 // Round 92 (#319 v9): import the light modules directly. The `@cafe/daemon` barrel loads the whole daemon
 // (≈175 ms of the CLI's 250 ms start in a source run); the three commands that need it import it lazily.
@@ -384,14 +385,8 @@ export function lockHolder(home: string): number | undefined {
   }
 }
 
-export function alivePid(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
+/** Kept as the CLI's name for the shared check. */
+export const alivePid = processAlive;
 
 /** The daemon's own `cafe: …` error line written to daemon.stdout.log since byte `from`, if any. */
 export function startupReason(file: string, from: number): string | undefined {

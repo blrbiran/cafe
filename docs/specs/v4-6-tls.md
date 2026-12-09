@@ -289,7 +289,7 @@ thrown-away experiments before any test was written:
    made every pinned peer refuse. `issueLeaf(ca, sans, days, key?)` now re-signs
    the existing key (or an SPKI sent by a child), and `ensureLeaf` / `renew` /
    `POST /api/tls/leaf` all pass it through. `tests/tls-key-continuity.test.ts`,
-   `tests/tls-renewal-keeps-key.test.ts`.
+   `tests/tls-renew.test.ts` (the child case).
 3. **Pins now name the key (SPKI), not the certificate.** Certificate
    fingerprints change on every renewal; the key does not. Old certificate pins
    are still accepted while that leaf is unchanged and are **upgraded in place**

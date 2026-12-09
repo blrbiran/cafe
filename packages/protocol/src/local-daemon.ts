@@ -23,3 +23,18 @@ function configuredPort(env: NodeJS.ProcessEnv): number {
   } catch { /* no config (or an unreadable one): the default port, as the daemon itself would use */ }
   return DEFAULT_PORT;
 }
+
+/**
+ * Round 102 (#319): whether a process on this machine is running. EPERM means it exists under another
+ * user. A non-positive or non-integer pid is never alive (`kill(0)`/`kill(-1)` would signal a group).
+ * The one copy for the daemon, the CLI and the connector status reader (there were four).
+ */
+export function processAlive(pid: unknown): boolean {
+  if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}

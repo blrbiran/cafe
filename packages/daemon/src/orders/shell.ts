@@ -50,10 +50,11 @@ export interface OrderShellDeps<T extends ShellTracking> {
   probe(t: T, agentId: string): void;
   retryAck(t: T, agentId: string): void;
   close(t: T, status: "done" | "failed" | "cancelled"): void;
-  /** A replacement's first delivery: wait for the target to be reachable, then dispatch or ack. */
-  resumeReplacementDispatch(t: T, agentId: string): void;
-  /** A replacement target needs a fresh dispatch before its ack lease is armed. */
-  needsDispatch(t: T, agentId: string): boolean;
+  /**
+   * Round 102 (#319): a recovered target that was never sent waits for its route; the daemon owns the
+   * wait table (it knows the registry and the links) and dispatches when the route appears.
+   */
+  park(t: T, agentId: string): void;
   /**
    * #319: extra ack-lease time for one target, e.g. the attachment download its Host must finish
    * before the Barista sees the Order. Absent means none.
@@ -189,17 +190,8 @@ export class OrderShell<T extends ShellTracking> {
    */
   armFromState(t: T): void {
     const leases = reduceArmFromState(t.state);
-    if (t.creation.event.type === "order.replaced") {
-      for (const agentId of leases.ack) {
-        if (this.deps.needsDispatch(t, agentId)) {
-          this.deps.resumeReplacementDispatch(t, agentId);
-          continue;
-        }
-        this.armAck(t, agentId);
-      }
-    } else {
-      for (const agentId of leases.ack) this.armAck(t, agentId);
-    }
+    for (const agentId of leases.dispatch) this.deps.park(t, agentId);
+    for (const agentId of leases.ack) this.armAck(t, agentId);
     for (const agentId of leases.heartbeat) this.armHeartbeat(t, agentId);
     this.armDeadline(t);
   }

@@ -18,6 +18,7 @@ import {
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Command } from "commander";
+import { processAlive } from "@cafe/protocol/local-daemon";
 import { cafeHome, loadConfig } from "../../daemon/src/config.ts";
 import { Store } from "../../daemon/src/store.ts";
 
@@ -411,14 +412,6 @@ function writeRun(home: string, name: string, state: ConnectorRunState): void {
   writeJson(connectorRunPath(home, name), state);
 }
 
-function processAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
 
 function readLogText(path: string, maxBytes = LOG_TAIL_BYTES): string {
   if (!existsSync(path)) return "";

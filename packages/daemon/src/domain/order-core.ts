@@ -17,6 +17,13 @@ export interface OrderState {
   order: Order;
   decision?: RoutingDecision;
   targets: Map<string, TargetPhase>;
+  /**
+   * Round 102 (#319): pending targets this Host has handed to a route (`dispatch-verified`) or whose
+   * `order.delivered` for the current assignment is in the journal. A pending target outside this set
+   * was never sent: it is dispatched when its route appears, and its ack lease never runs.
+   * In memory only — the recovery fold rebuilds it from `order.delivered`.
+   */
+  sent: ReadonlySet<string>;
   candidates: string[];
   replied: boolean;
   status: "open" | "done" | "failed" | "cancelled";
@@ -54,6 +61,8 @@ export type OrderInput =
   | { kind: "command"; command: "finish"; status: "done" | "failed" | "cancelled" }
   | { kind: "command"; command: "fail-target"; agentId: string; reason: string; emit: boolean }
   | { kind: "command"; command: "ensure-target"; agentId: string }
+  /** Round 102: a hand-off that did not reach the recipient (its peer left mid-way): not sent. */
+  | { kind: "command"; command: "unsent"; agentId: string }
   | { kind: "resume" };
 
 export type OrderEffect =
@@ -78,6 +87,7 @@ export function initialOrderState(order: Order, init: OrderInit = {}): OrderStat
     order,
     ...(init.decision ? { decision: init.decision } : {}),
     targets: new Map([...(init.targets ?? [])].map((id): [string, TargetPhase] => [id, "pending"])),
+    sent: new Set(),
     // The unicast fallback queue is the router's candidate list; live seeding did this separately.
     candidates: [...(init.decision?.candidates ?? [])],
     replied: false,
@@ -114,6 +124,16 @@ function withDeadline(state: OrderState, timing: OrderTiming): OrderState {
   return deadlineAt === next.deadlineAt ? next : { ...next, deadlineAt };
 }
 
+/**
+ * Round 102 (#319): the deadlines an Order starts with once routed — the one rule the creation event,
+ * a replacement, a clarification answer and the live tracking all use (it was hand-copied four times
+ * in the daemon and had drifted: a notice got the hard cap there but not in replay).
+ */
+export function routeDeadlines(order: Order, decision: RoutingDecision, timing: OrderTiming): { deadlineAt: number; hardDeadlineAt?: number } {
+  const state = withDeadline(initialOrderState(order, { decision }), timing);
+  return { deadlineAt: state.deadlineAt!, ...(state.hardDeadlineAt !== undefined ? { hardDeadlineAt: state.hardDeadlineAt } : {}) };
+}
+
 /** `settledStatus` + close, as one transition. */
 function settle(state: OrderState, effects: OrderEffect[]): OrderState {
   if (state.status !== "open") return state;
@@ -121,6 +141,22 @@ function settle(state: OrderState, effects: OrderEffect[]): OrderState {
   if (!outcome) return state;
   effects.push({ kind: "close", status: outcome });
   return { ...state, status: outcome };
+}
+
+function withSent(state: OrderState, agentId: string, sent: boolean): OrderState {
+  if (state.sent.has(agentId) === sent) return state;
+  const next = new Set(state.sent);
+  if (sent) next.add(agentId);
+  else next.delete(agentId);
+  return { ...state, sent: next };
+}
+
+/**
+ * Round 102: a target waiting for its first hand-off may give up after one reconnect window only when
+ * another candidate can take the Order; otherwise failing would just fail the whole Order.
+ */
+export function hasFallback(state: OrderState): boolean {
+  return state.decision?.mode === "unicast" && state.candidates.length > 0 && !state.order.clarificationRecipient;
 }
 
 /** `targetFailed`, including its unicast fallback and settle step. */
@@ -219,6 +255,17 @@ function onEvent(state: OrderState, env: ThreadEnvelope, ctx: OrderContext): { s
       next = settle(next, effects);
       return { state: next, effects };
     }
+    case "order.delivered": {
+      // Round 102: the journal's proof that the current assignment reached its recipient. Matched by
+      // assignment, not by Host: the assignment already binds the target Host, and after a restart
+      // the registry that would name the Host may still be empty.
+      if (state.targets.get(ev.agentId) !== "pending") break;
+      const current = ctx.assignmentIdOf(ev.agentId);
+      if ((ev.assignmentId ?? undefined) !== current) break;
+      // Newly sent (the owner restarted before its own hand-off was verified): the ack lease starts now.
+      if (!state.sent.has(ev.agentId)) effects.push({ kind: "arm-ack", agentId: ev.agentId });
+      return { state: withSent(state, ev.agentId, true), effects };
+    }
     case "order.dispatch-failed": {
       if (state.targets.get(ev.agentId) !== "pending") break;
       if (ctx.assignmentIdOf(ev.agentId) !== ev.assignmentId) break;
@@ -241,9 +288,15 @@ function onTimer(state: OrderState, timer: "ack" | "heartbeat" | "deadline" | "g
   switch (timer) {
     case "ack": {
       if (!agentId) return { state, effects };
+      if (state.targets.get(agentId) !== "pending") return { state, effects };
+      // Round 102: a target never handed off has no lease to miss. The only lease it can hold is the
+      // one reconnect window recovery gives it when a fallback candidate exists (`armFromState`).
+      if (!state.sent.has(agentId)) {
+        return hasFallback(state) ? failTarget(state, agentId, "recipient unavailable after restart", true) : { state, effects };
+      }
       // Clarification answers retry delivery instead of failing: there is a person at the other end
-      // and #208 keeps the roster identity across a restart.
-      if (state.order.clarificationRecipient) return { state, effects: [{ kind: "retry-ack", agentId }] };
+      // and #208 keeps the roster identity across a restart. The retry is a new hand-off: not sent.
+      if (state.order.clarificationRecipient) return { state: withSent(state, agentId, false), effects: [{ kind: "retry-ack", agentId }] };
       effects.push({ kind: "probe", agentId });
       const failed = failTarget(state, agentId, "no ack", true);
       return { state: failed.state, effects: [...effects, ...failed.effects] };
@@ -303,7 +356,8 @@ function onCommand(state: OrderState, input: Extract<OrderInput, { kind: "comman
       // Live `dispatch` set `pending` unconditionally before any I/O; keep that exact write.
       const targets = new Map(state.targets);
       targets.set(input.agentId, "pending");
-      const next = { ...state, targets };
+      // A new hand-off attempt: sent again only once it reaches a route (`dispatch-verified`).
+      const next = withSent({ ...state, targets }, input.agentId, false);
       // A dispatch that begins after the deadline is the deadline, not a delivery (live: `dispatch`
       // calls `finishOnDeadline` synchronously).
       if (next.deadlineAt !== undefined && ctx.now >= next.deadlineAt) {
@@ -314,10 +368,14 @@ function onCommand(state: OrderState, input: Extract<OrderInput, { kind: "comman
     case "dispatch-verified": {
       if (!input.agentId) return { state, effects };
       effects.push({ kind: "arm-ack", agentId: input.agentId });
-      return { state, effects };
+      return { state: withSent(state, input.agentId, true), effects };
     }
     case "fail-target":
       return failTarget(state, input.agentId, input.reason, input.emit);
+    case "unsent":
+      if (state.targets.get(input.agentId) !== "pending") return { state, effects };
+      effects.push({ kind: "clear", agentId: input.agentId });
+      return { state: withSent(state, input.agentId, false), effects };
     case "ensure-target": {
       const targets = new Map(state.targets);
       if (!targets.has(input.agentId)) targets.set(input.agentId, "pending");
@@ -386,13 +444,26 @@ export function finalizeReplay(state: OrderState, ctx: OrderContext): { state: O
   return { state: settled, effects };
 }
 
-/** Targets that should have a live lease armed after a replay. Grace is deliberately excluded. */
-export function armFromState(state: OrderState): { ack: string[]; heartbeat: string[] } {
+/**
+ * What a replayed state still asks for. Grace is deliberately excluded.
+ *
+ * Round 102 (#319): a pending target that was never sent is handed off when its route appears
+ * (`dispatch`), not after an ack lease; it gets a lease too only as the one reconnect window that lets
+ * a fallback candidate take over. A sent target waits for its ack; an acked one for its heartbeat.
+ */
+export function armFromState(state: OrderState): { dispatch: string[]; ack: string[]; heartbeat: string[] } {
+  const dispatch: string[] = [];
   const ack: string[] = [];
   const heartbeat: string[] = [];
+  const fallback = hasFallback(state);
   for (const [agentId, phase] of state.targets) {
-    if (phase === "pending") ack.push(agentId);
-    else if (phase === "acked") heartbeat.push(agentId);
+    if (phase === "pending") {
+      if (state.sent.has(agentId)) ack.push(agentId);
+      else {
+        dispatch.push(agentId);
+        if (fallback) ack.push(agentId);
+      }
+    } else if (phase === "acked") heartbeat.push(agentId);
   }
-  return { ack, heartbeat };
+  return { dispatch, ack, heartbeat };
 }

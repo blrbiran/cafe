@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
 import { generateCa, issueLeaf, localAddresses, missingSans, sanList } from "../packages/daemon/src/tls/certs.ts";
+import { ensureLeaf, writeLeaf } from "../packages/daemon/src/tls/store.ts";
 import { startDaemon, waitFor, useCleanup, tempDir } from "./helpers.ts";
 import { startEnrolledChild } from "./tls-helpers.ts";
 
@@ -41,11 +42,33 @@ describe("every local address is a SAN", () => {
     expect(new Set(sans).size).toBe(sans.length);
   });
 
-  it("names the addresses a leaf does not cover", async () => {
+  it("missingSans names the addresses a leaf does not cover", async () => {
     const ca = await generateCa();
     const leaf = await issueLeaf(ca, ["desk", "192.168.3.132", "127.0.0.1", "localhost"], 90);
     expect(missingSans(leaf.cert, ["desk", "192.168.3.132", "192.0.2.85"])).toEqual(["192.0.2.85"]);
   }, 30_000);
+});
+
+/**
+ * `ensureLeaf` reissues when the requested SANs are not covered by the leaf on disk. That check was a
+ * substring test, so `IP Address:127.0.0.1` "covered" a leaf issued for `127.0.0.10`, and `DNS:desk`
+ * covered `desk.example`. The changed name then kept the old leaf and every connection to the new
+ * name failed closed with `ERR_TLS_CERT_ALTNAME_INVALID`.
+ */
+describe("leaf SAN coverage is exact", () => {
+  it.each([
+    ["an address", ["Desk", "127.0.0.10", "localhost"], "Desk", "IP Address:127.0.0.1"],
+    ["a DNS name", ["desk.example", "127.0.0.1", "localhost"], "desk", "DNS:desk"],
+  ])("reissues when the desired %s is only a prefix of one in the leaf", async (_kind, onDisk, host, wanted) => {
+    const home = tempDir(cleanup, "cafe-tls-san-");
+    const ca = await generateCa();
+    const trap = await issueLeaf(ca, onDisk, 90);
+    writeLeaf(home, "desk", { cert: trap.cert, key: trap.key });
+
+    const next = await ensureLeaf(home, "desk", ca, { host, lan: "127.0.0.1" });
+    expect(next.cert).not.toBe(trap.cert);
+    expect(sanOf(next.cert)).toContain(wanted);
+  }, 60_000);
 });
 
 describe("a running Daemon keeps its leaf in step with its addresses", () => {

@@ -1,6 +1,7 @@
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { ulid } from "ulid";
 import { readCafeFile } from "@cafe/protocol/cafe-file";
+import { processAlive } from "@cafe/protocol/local-daemon";
 import { join } from "node:path";
 import { Daemon, type DaemonOptions } from "./daemon.ts";
 import { cafeHome, loadConfig, saveConfig } from "./config.ts";
@@ -33,14 +34,7 @@ export { daemonLog, daemonLogPath, type DaemonLogOptions } from "./proc/daemonLo
 export { defaultCliBin, defaultExtensionPath, defaultProbeScript } from "./paths.ts";
 export { Supervisor, type BaristaSpec, type SupervisorOptions, type WorkerInfo } from "./supervisor.ts";
 
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
+const alive = processAlive;
 
 /**
  * Single-instance lock: `daemon.lock` created with O_EXCL holding our pid.

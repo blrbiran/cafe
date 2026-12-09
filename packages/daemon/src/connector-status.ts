@@ -2,6 +2,7 @@ import { constants } from "node:fs";
 import { open, readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ConnectorStatusRow } from "@cafe/protocol";
+import { processAlive } from "@cafe/protocol/local-daemon";
 
 const TAIL_BYTES = 64 * 1024;
 const STALE_MS = 75_000;
@@ -10,15 +11,7 @@ const connectionStates = new Set(["connecting", "connected", "disconnected"]);
 type RunState = { status?: string; pid?: number; childPid?: number; startedAt?: number };
 type Heartbeat = { type: string; at: number; pid?: number; ok?: boolean; intervalMs?: number; connection?: "connecting" | "connected" | "disconnected" };
 
-function alive(pid?: number): boolean {
-  if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
+const alive = processAlive;
 
 async function lastHeartbeat(path: string, run: RunState): Promise<Heartbeat | undefined> {
   try {
