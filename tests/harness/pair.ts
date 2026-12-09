@@ -42,15 +42,24 @@ export function tmpHome(prefix = "cafe-test-"): { home: string; remove: () => vo
  * against a socket the Root already closed.
  */
 export async function rootChild(
-  opts: { rootHost?: string; childHost?: string; childConfig?: Record<string, unknown>; rootConfig?: Record<string, unknown> } = {},
+  opts: {
+    rootHost?: string;
+    childHost?: string;
+    childConfig?: Record<string, unknown>;
+    rootConfig?: Record<string, unknown>;
+    /** Both daemons' timers; `startDaemon`'s FAST when omitted. */
+    timing?: RunOptions["timing"];
+  } = {},
 ): Promise<Harness & {
   root: Awaited<ReturnType<typeof startDaemon>>;
   child: Awaited<ReturnType<typeof startDaemon>>;
 }> {
-  const root = await startDaemon(opts.rootHost ?? "root", { mode: "root", ...(opts.rootConfig ? { config: opts.rootConfig } : {}) });
+  const timing = opts.timing ? { timing: opts.timing } : {};
+  const root = await startDaemon(opts.rootHost ?? "root", { mode: "root", ...timing, ...(opts.rootConfig ? { config: opts.rootConfig } : {}) });
   let child: Awaited<ReturnType<typeof startDaemon>> | undefined;
   try {
     child = await startDaemon(opts.childHost ?? "child", {
+      ...timing,
       config: { root: root.addr, ...(opts.childConfig ?? {}) },
     });
   } catch (err) {
