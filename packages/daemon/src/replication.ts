@@ -202,6 +202,9 @@ export class Replication {
       }
       // One transaction for the page's positions (each advance is two statements).
       if (advanced.size) store.transaction(() => { for (const [originHost, seq] of advanced) store.replication.advance(threadId, originHost, seq); });
+      // The next page starts after what this page consumed: without this a gap wider than one page
+      // re-asked for the same first page until the peer reported done, which it never did.
+      for (const [originHost, seq] of advanced) if (seq > (applied.get(originHost) ?? 0)) applied.set(originHost, seq);
     }
     let complete = true;
     for (const originHost of origins) {
