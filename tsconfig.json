@@ -1,4 +1,6 @@
 {
   "extends": "./tsconfig.base.json",
-  "include": ["packages/protocol/src", "packages/daemon/src", "packages/cli/src", "packages/connector/src", "packages/connector/mock", "packages/pi-extension/src", "tests"]
+  "include": ["packages/protocol/src", "packages/daemon/src", "packages/cli/src", "packages/connector/src", "packages/connector/mock", "packages/pi-extension/src", "tests"],
+  // Web render tests (JSX, DOM) are checked with the Web settings: tsconfig.web-tests.json.
+  "exclude": ["tests/**/*.tsx"]
 }

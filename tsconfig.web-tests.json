@@ -1,0 +1,9 @@
+{
+  // The Web render tests (tests/*.tsx, happy-dom) import packages/web components, so they compile
+  // with the Web's settings (JSX, DOM); node types cover the test-side file reads.
+  "extends": "./packages/web/tsconfig.json",
+  "compilerOptions": {
+    "types": ["vite/client", "node"]
+  },
+  "include": ["tests/**/*.tsx"]
+}
