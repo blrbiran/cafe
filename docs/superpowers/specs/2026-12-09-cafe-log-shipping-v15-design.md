@@ -253,3 +253,24 @@ log/page { id?, after }  →  { id, events: [{ pos, env }], upTo, done, joined? 
 | M7 | MINOR | 暂存的持久性没问题（`stagePendingEvent` 是组内 savepoint） | 写进 §2.3。 |
 
 **补充测试**（加入 §5）：发布顺序与 rowid 顺序不同（`order.replaced` 与它触发的取消）并在两帧之间断开；追加后未发布的替换；`rootOnline` 仍为 false 时子 Host 已 `live`；明文跨两个子 Host 的回复先于创建；发送方 WAL 尾丢失（不干净关停 → rowid 跳跃）；协议 5 升级时子 Host 停机期间的写入且子 Host 没有 Root 起源的事件；`done` 页与实时帧同一次冲刷；savepoint 回滚后的 `thread_hosts` 缓存；明文转 TLS 后名字/hostId 混合的 origin；Root 离线时 `joined` 拉取失败；被取代的子 Peer；链路在线时页请求超时；超过 1 MiB 的事件。
+
+## 9.2 复审（同一评审者，只审 §9 的处置；4 个新 CRITICAL / 4 IMPORTANT / 4 MINOR）
+
+C4、I2–I6、I8–I10、M1–M3、M5–M7 已收敛。新的 CRITICAL 都由 §9 的处置本身引起：
+
+| # | 级别 | 发现 | 处置（下一轮第三次评审前写进正文） |
+| --- | --- | --- | --- |
+| R1 | CRITICAL | I7（缓存在 after-commit 才加入）与 C1（提交后、开闸前组帧）冲突：组帧时缓存还没有本次提交的新相关行，指派事件被漏掉而 `upTo` 已越过 | 缓存加入走「本事务待加入」列表，随 `ROLLBACK TO`/回滚丢弃；提交钩子第一步先并入缓存，再组帧 |
+| R2 | CRITICAL | C2 的明文暂存做不到：`PendingEvents.validate` 要求 `eventHostId`；重放时用 TLS 证据规则会丢弃明文 `order.reported` | **改选另一条路**：明文子 Host → Root 仍送全部行（不只本机起源）。子 Host 的日志顺序就是它的因果顺序，回复不会先于它所持有的创建到达；Root 按主键跳过已持有的行。只在明文下多占带宽，TLS 不变。实时帧跳过本次提交里从上行收到的行（内存集合），追赶时照送 |
+| R3 | CRITICAL | C2×C4：全量扫描重送的被裁剪 Thread 会填满 `pending_events`，挤掉 TLS 暂存 | R2 改道后不再暂存未知 Thread；另加 `deleted_threads` 墓碑（`deleteThreads` 写入）：墓碑 Thread 的事件（含创建）一律 `rejected`，防止全量扫描复活已删除的历史。升级前已裁剪的 Thread 没有墓碑：Root 侧按保留期再次裁剪（记入 §4 的已知行为） |
+| R4 | CRITICAL | 干净关停标记与 rowid 跳跃在 NORMAL 下不持久，连续两次断电会重用 rowid | 每次启动、任何对端链路建立之前，在一次 `PRAGMA synchronous=FULL` 的提交里写 `{logClean=0, floor = max(floor, MAX(rowid)) + 2^32（仅在上次不干净时）}`，再切回 NORMAL（FULL 提交使它之前的 WAL 全部持久）；`stop()` 写 `logClean=1` 用 NORMAL 即可。测试连续两次断电 |
+| R5 | IMPORTANT | 独立事务（含 `durably()`）没有提交后钩子 | `commitGroup`（`onGroupCommitted` 之前）与最外层 `transaction()` 都调 `onCommitted(rows)` |
+| R6 | IMPORTANT | 日志帧会越过同组被闸门扣住的帧，顺序是偶然的 | 日志帧追加到 `releaseOutbox` 的队尾，明确为「同组其他帧之后」并写进不变量 |
+| R7 | IMPORTANT | 行表须随 savepoint 回滚截断 | 照 `committed.length = queued` 的做法；回滚、提交失败、`lostWholeTransaction` 清空；加测试 |
+| R8 | IMPORTANT | I4 改宽 `lag()` 谓词后部分索引失效 | 部分索引改为 `WHERE max_seq > applied OR known > applied` |
+| R9 | MINOR | 大提交的实时帧没有字节上限 | 按 1 MiB 拆成 `after`/`upTo` 相接的多帧 |
+| R10 | MINOR | 全量扫描为被过滤的行读 `json` | 先读 `rowid, thread_id, origin_host`，相关的再读 `json` |
+| R11 | MINOR | 把所有 `SQLITE_CONSTRAINT` 当永久会掩盖 rowid 冲突 | rowid 主键冲突是不变量破坏 → fail-stop；只越过唯一索引冲突 |
+| R12 | MINOR | 接收方帧缓存无上限 | 上限 256 帧，溢出即重新分页 |
+
+**本轮结论**：两轮评审各出 4 个 CRITICAL，第二轮的 4 个都来自第一轮的处置。按 §0 的规则（「评审若再出 CRITICAL 而无法收敛，就停在 spec」），**本轮不实现 L10 完整版**。下一轮先把 §9/§9.2 的处置并入 §2 的正文，再派第三次独立评审；0 CRITICAL 才实现。实现时先做存储层（单调 rowid + 持久标记 + 行表钩子 + `thread_hosts`/墓碑），单独评审，再做链路层。
