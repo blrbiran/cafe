@@ -127,17 +127,31 @@ v16 把墓碑做成「删除位置快照 + 时间门控」，两种删除行为�
 
 （评审结果与处置见 §9.1，评审前已按用户「尽量多做」的委托实现了 §3.A–§3.C、§3.F 的一小部分与 §3.G 的一部分；评审针对设计与实现是否一致、是否有 CRITICAL 行为差异。）
 
-### 9.1 处置
+### 9.1 处置（Round 103，`ecc:architect` 只读对码；2 CRITICAL / 1 IMPORTANT / 5 MINOR，全部采纳并已修，`77bac62`）
 
-（待填）
+| # | 级别 | 发现 | 处置 |
+| --- | --- | --- | --- |
+| 1 | CRITICAL | §3.A：**第二次删除会覆盖手动墓碑** —— 重建后的 Thread 再删一次时，`ON CONFLICT` 写入新的 `reason`/`orders`，而旧的 Order id 已不在 `events` 里，于是从集合中消失；保留期裁剪重建的 Thread 还会把 `manual` 降级成 `retention`。旧历史随后经 `log/prior` 复活 | `manual` 变为**粘性**（`reason = manual OR 已有 manual`），`orders` 两集合合并；内存墓碑在 COMMIT 后同样合并。测试 `log-tombstone-reason`「second delete keeps it manual」。 |
+| 2 | CRITICAL | §3.B：**带附件的最终答案在证据检查上被拒** —— 协议 6 的决策不带 `attachments`，`matchesAcceptedReply` 无条件比较，`undefined !== [...]`，于是每个做证据检查的对端都把它当 `bad_assignment` 跳过，回答在那一侧消失 | 只在决策**声明了** `attachments` 时比较（与 `text` 同一规则）。测试 `assignment-evidence`「accepts a protocol-6 decision naming an answer that carries attachments」。 |
+| 3 | IMPORTANT | `followupEvents` 不水合：失败的追问会显示空的上一条回答，并持久化进 `meta.followupOutcome` | `followupEvents` 走 `hydrateAll`。 |
+| 4 | MINOR | `hydrate` 只按 `(event_id, thread_id)` 查，别的 Order 的回复也能被当成这个 Order 的答案 | 加 `order_id` 条件；`hydrateAll` 同判据。测试 `final-accepted-reference`「same Order's reply」。 |
+| 5 | MINOR | `hydrateAll` 是逐行查询，不是「批量」 | 改为每 200 个 id 一条 `IN` 查询。 |
+| 6 | MINOR | 测试 harness `logApply` 不模拟手动墓碑（任何 `history` 都放行），基于它的用例会显示内容复活 | `manual` 时取消 history 捷径，与 daemon 的 `historyPassesTombstone` 一致。 |
+| 7 | MINOR | 文档：`/api/health` 并没有 `quarantined`（只在 `/api/metrics`）；README 写 schema 7（实际 8）；「搜索索引回复本身」说反了 | 三处已改；`store.ts` 的注释改为 `/api/metrics`。 |
+
+评审同时确认：`events_totals` 无其他读者、聚合与原值等价；schema v8 不留悬挂 trigger/kv；协议 6 断代合理（握手要求严格相等，混合网络无法形成）；写路径无新增工作，唯一读回归是逐行水合（已改为批量）。
 
 ## 10. as built 与实测
 
 ### 10.1 按批次
 
-- **A**（`7c8ae0a`）：§3.A，schema v7。测试 `log-tombstone-reason`（7 条）。
-- **B**（`7b06a4f`）：§3.B，协议 6。测试 `final-accepted-reference`（3 条）。协议断言更新（`versions`、`protocol-auth`）。
+- **A**（`7c8ae0a`）：§3.A，schema v7。测试 `log-tombstone-reason`（现 8 条）。
+- **B**（`7b06a4f`）：§3.B，协议 6。测试 `final-accepted-reference`（现 4 条）。协议断言更新（`versions`、`protocol-auth`）。
 - **C**（`4aa6fc0`）：§3.C，schema v8 + `listByParticipant`。`gate:pages` −6.04%。
+- **E**（`5b43eda`、`c268129`）：§3.E，升级前备份、`/api/health.schema`、`cafe daemon status` 的 schema 行、`cafe schema-version`、schema 感知的回滚拒绝、README 手册。测试 `update` 新增「copies cafe.db … refuses a rollback older than the schema」；`versions` 断言 `health.schema`。
+- **F**（`89a37c2`）：§3.F，路由内一次 `TeamView`；`isOpenStatus` 收敛 9 处。
+- **G**（`20db6ed`）：§3.G，删零引用 `caAgent`；SSE 突刺 96→8 帧；leaf 读取并入 `tls-helpers`；`direct-links` 改用共享 `restartableRoot`。
+- **评审修复**（`77bac62`）：§9.1 的 2 CRITICAL + 1 IMPORTANT + 4 MINOR。
 
 ### 10.2 实测
 
