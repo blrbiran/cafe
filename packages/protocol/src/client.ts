@@ -481,7 +481,7 @@ export class CafeClient {
               }
               throw new RpcError("unsupported_capability", this.upgradeHint(`${this.who()} does not support team-sessions; team registration was refused`));
             }
-            const registered = await peer.request<AgentRecord & { teamContext?: TeamContext }>(Methods.agentRegister, {
+            const registered = await peer.request<AgentRecord & { teamContext?: TeamContext; resumeRefused?: "not_issued_here" }>(Methods.agentRegister, {
               ...identity, resumeProof: this.resumeProof,
               ...(process.env.CAFE_HEADLESS === "1" ? { supervisedSession: true } : {}),
               // #222: `registeredAt` moves on every reconnect, so it cannot answer "is this process
@@ -492,7 +492,13 @@ export class CafeClient {
               ...(this.opts.resumeStore?.queue ? { durableAssignments: true } : {}),
             });
             if (this.resumeScope && this.opts.resumeStore) {
-              if (this.resumeState && registered.agentId !== this.resumeState.agentId) throw new RpcError("bad_identity", "daemon did not restore the saved Agent ID");
+              if (this.resumeState && registered.agentId !== this.resumeState.agentId) {
+                // Round 101 (#319): an ID this daemon never issued (another Host's, or a home that was
+                // reset) can never be restored here; adopt the new one now. Any other miss may be a stale
+                // connection still holding the ID, so it is retried as before.
+                if (registered.resumeRefused === "not_issued_here") this.opts.log?.("the saved Agent ID belongs to another Host or an earlier cafe home; registered as a new Agent");
+                else throw new RpcError("bad_identity", "daemon did not restore the saved Agent ID");
+              }
               this.resumeState = { agentId: registered.agentId, proof: this.resumeProof, scope: this.resumeScope };
               this.opts.resumeStore.save(this.resumeState);
             }

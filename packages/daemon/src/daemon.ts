@@ -1490,10 +1490,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         const proof = resumeProof ? ownershipDigest(resumeProof) : undefined;
         const priorProof = resumeAgentId ? this.store.getKv<string>(`agent-proof:${resumeAgentId}`) : undefined;
         if (priorProof && priorProof !== proof) throw new RpcError("bad_identity", "agent resume proof does not match");
-        // An agentId is resumable only with a matching stored proof, or — when this Host has never
-        // recorded one (legacy or freshly restarted store) — with a proof the client presents. A bare
-        // claim of an unprotected ID is not enough to inherit its delivery authority.
-        const resumableProof = !!priorProof === true ? priorProof === proof : !!proof;
+        // Round 101 (#319): an agentId is resumable only with the proof this Host stored when it issued
+        // the ID. An ID this Host never issued (another Host's, or a home that was reset) gets a new ID,
+        // so an Agent never moves between Hosts under one ID and a Thread's targets stay on the Host
+        // that assigned them.
+        const resumableProof = !!priorProof && priorProof === proof;
         // The rightful owner (it holds the proof) is reconnecting while its previous socket is still
         // registered — a ping timeout, a busy daemon, a client that reopened. Handing it a new ID cost
         // the Agent its identity (in-flight Orders, results, queued rows). The proof is the owner's
@@ -1558,7 +1559,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         // v4-13: a team member gets its playbook and roster in the registration result. Extra fields
         // are ignored by an old client, and the replicated AgentRecord never carries them.
         const teamContext = this.teamContextFor(record);
-        return teamContext ? { ...record, teamContext } : record;
+        // Round 101 (#319): say why a saved ID was not resumed when it never can be here (this Host did
+        // not issue it), so the client adopts the new ID at once instead of retrying for a minute.
+        const notIssuedHere = !!resumeAgentId && !priorProof && record.agentId !== resumeAgentId;
+        const result = notIssuedHere ? { ...record, resumeRefused: "not_issued_here" as const } : record;
+        return teamContext ? { ...result, teamContext } : result;
       };
       if (!takeover) {
         if (identity.team && identity.teamChannel && identity.mode !== "tui") {

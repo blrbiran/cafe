@@ -6,26 +6,27 @@ import { TeamSpec } from "@cafe/protocol";
 import { CafeClient, defaultReconnectMaxMs } from "@cafe/protocol/client";
 import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
 import { identity, startDaemon, waitFor } from "./helpers.ts";
+import { restartableRoot } from "./harness/pair.ts";
 
 describe("client reconnect", () => {
   it("keeps retrying while the daemon stays down, then re-registers", async () => {
-    const first = await startDaemon("rc", { config: { mode: "root" } });
-    const port = first.server.port;
-    const c = new CafeClient({ daemon: first.addr, token: "t0k", reconnect: true });
+    // The daemon restarts on its own home (the real restart), so the client resumes its Agent ID.
+    const root = await restartableRoot({ host: "rc" });
+    const c = new CafeClient({ daemon: root.addr, token: "t0k", reconnect: true });
     let connects = 0;
     c.onConnect(() => void connects++);
     const rec = await c.connect(identity("echo"));
-    await first.stop();
+    await root.stop();
     // Long enough for several failed attempts: Node's WebSocket reports a refused
     // connection with `error` only, which used to end the retry chain.
     await new Promise((r) => setTimeout(r, 1800));
-    const second = await startDaemon("rc", { config: { mode: "root", port } });
+    await root.restart();
     try {
       await waitFor(() => connects >= 2, 8000);
       expect(c.record?.agentId).toBe(rec!.agentId);
     } finally {
       c.close();
-      await second.stop();
+      await root.close();
     }
   }, 15000);
 
