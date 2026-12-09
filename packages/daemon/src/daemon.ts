@@ -730,7 +730,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         meta: (threadId) => this.metaOf(threadId),
         addressOf: (agentId) => this.registry.get(agentId)?.address ?? agentId,
         retentionDays: () => this.config.retention.days,
-        prune: (days) => this.prune(days, false),
+        prune: (days) => {
+          this.prune(days, false);
+          // §3.5: tombstones older than the retention horizon go with the sweep (kept forever when off).
+          this.store.pruneTombstones(Date.now() - days * 24 * 3600_000);
+        },
         expirePending: (days) => {
           const removed = this.store.transaction(() => this.store.pending.expire(Date.now(), days));
           if (!removed) return;
@@ -5825,6 +5829,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
   }
 
+  private orphanExpired(env: ThreadEnvelope): boolean {
+    const days = this.config.retention.days;
+    if (!days || env.event?.type === "order.created" || env.event?.type === "order.replaced") return false;
+    return env.at < Date.now() - days * 24 * 3600_000 && !this.metaOf(env.threadId);
+  }
+
   private countSkipped(code: string): void {
     this.replicationStats.skipped.set(code, (this.replicationStats.skipped.get(code) ?? 0) + 1);
   }
@@ -5864,6 +5874,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.rememberEvent(env.eventId);
       return { kind: "consumed" };
     }
+    // §3.5 (rev.3 I1): a tombstone refuses what its deletion covered (written by then, within its
+    // snapshot) before it can be staged, written or rebuild the Thread; anything later is stored.
+    if (this.store.tombstoned(env)) return { kind: "rejected", code: "tombstoned" };
+    // §3.5: with retention on, an event older than the horizon for a Thread unknown here is refused,
+    // never staged (a creation is exempt: a long-lived Thread joined late must still be built).
+    if (this.orphanExpired(env)) return { kind: "rejected", code: "orphan_expired" };
     // v4-20: any event a Host emitted is news from it — but a replayed old event is not fresh news,
     // so the time is the earlier of now and the event's own time (throttled, never moves back).
     this.noteHostSeen(env.host, false, Math.min(Date.now(), env.at));
@@ -6561,6 +6577,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         const held = new Map(mine.map(({ originHost, maxSeq }) => [originHost, maxSeq]));
         // Positions reached: rows, or consumed and legitimately skipped (the cursor).
         for (const { originHost, seq } of this.store.replication.reachedOf(item.threadId)) held.set(originHost, Math.max(held.get(originHost) ?? 0, seq));
+        // rev.6 I-1: a Thread absent here (deleted, tombstoned) whose history a pull already judged.
+        for (const [originHost, seq] of this.replication.absentReached(item.threadId)) held.set(originHost, Math.max(held.get(originHost) ?? 0, seq));
         if ([...theirs].some(([origin, seq]) => own.has(origin) && seq > (held.get(origin) ?? 0))) behind.push({ threadId: item.threadId, origins: [...theirs].map(([originHost, maxSeq]) => ({ originHost, maxSeq })) });
       }
       if (behind.length) {

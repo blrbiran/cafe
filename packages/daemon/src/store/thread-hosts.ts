@@ -54,6 +54,11 @@ export class ThreadHosts {
     return this.self.has(key);
   }
 
+  /** This Host's keys (its name, and its hostId once bound). */
+  selfKeys(): string[] {
+    return [...this.self];
+  }
+
   /**
    * The keys of every Host relevant to a Thread: the cache and this transaction's adds and fills, or
    * one read of the table on a miss. Keys may be names, hostIds or both for one Host.

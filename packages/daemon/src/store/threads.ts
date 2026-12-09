@@ -207,6 +207,11 @@ export class ThreadRows {
     return row ? (threadMeta(row.meta)) : undefined;
   }
 
+  /** #319 v16 §4.6: whether the Thread exists here (one key read, no decode). */
+  exists(threadId: string): boolean {
+    return this.db.prepare("SELECT 1 FROM threads WHERE thread_id = ?").get(threadId) !== undefined;
+  }
+
   /** Check only the stored turn identity, without materializing Thread history summaries in JS. */
   isCurrentOrder(threadId: string, orderId: string): boolean {
     return this.db.prepare("SELECT 1 FROM threads WHERE thread_id = ? AND json_extract(meta, '$.orderId') = ?")

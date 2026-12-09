@@ -244,6 +244,11 @@ export class Store {
   private logOpen = false;
   private epochBase = 0;
   private nextRowid = 0;
+  /**
+   * #319 v16 §3.5 (rev.5 M-5): the tombstones, `threadId → deleted_at`. A miss (almost every event)
+   * costs no statement; so does an event written after the deletion.
+   */
+  private readonly tombstones = new Map<string, number>();
   /** The daemon's fail-stop for an invariant the Store cannot continue past (rowid reuse, epochs used up). */
   onFatal?: (error: Error) => void;
 
@@ -513,6 +518,10 @@ export class Store {
       CREATE TABLE IF NOT EXISTS thread_hosts (thread_id TEXT NOT NULL, host TEXT NOT NULL, since INTEGER NOT NULL,
         PRIMARY KEY (thread_id, host)) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS thread_hosts_host_since ON thread_hosts(host, since);
+      -- #319 v16 §3.5: a deleted Thread's positions per origin at deletion, and (origin '') when.
+      CREATE TABLE IF NOT EXISTS deleted_threads (thread_id TEXT NOT NULL, origin_host TEXT NOT NULL,
+        max_seq INTEGER NOT NULL, deleted_at INTEGER NOT NULL,
+        PRIMARY KEY (thread_id, origin_host)) WITHOUT ROWID;
     `);
     if (this.getKv<string>("logId") === undefined) this.setKv("logId", randomBytes(16).toString("hex"));
     this.backfillThreadHosts();
@@ -1231,6 +1240,10 @@ export class Store {
     if (this.logArmed) return;
     const last = (this.db.prepare("SELECT COALESCE(MAX(n), 0) AS n FROM log_epochs").get() as { n: number }).n;
     if (last >= this.epochLimit - EPOCH_START_RESERVE) this.renumberLog();
+    // rev.4 M4: only the daemon's Store holds the tombstones in memory (one read at arm time).
+    for (const row of this.db.prepare("SELECT thread_id AS threadId, deleted_at AS deletedAt FROM deleted_threads WHERE origin_host = ''").all() as Array<{ threadId: string; deletedAt: number }>) {
+      this.tombstones.set(row.threadId, row.deletedAt);
+    }
     this.logArmed = true;
   }
 
@@ -1804,10 +1817,57 @@ export class Store {
     // two extra conditions the planner fell back to scanning every index entry of the Thread, so this
     // read grew linearly with history and dominated append (measured 0.8 ms at 10k events, 4.9 ms at
     // 50k, against 0.013 ms with the predicate). The predicate belongs in the SQL, not only in the DDL.
+    return this.originSeqStart(threadId, originHost) + 1;
+  }
+
+  /**
+   * The last position `originHost` holds in a Thread: its highest row; for an origin with no row in a
+   * Thread this Host deleted, the tombstone's snapshot (#319 v16 §3.5). A Thread rebuilt after its
+   * deletion then numbers this Host's events above every position peers that still hold its
+   * tombstone saw, and — from the same snapshot row (rev.6 M-d) — `origin_seq_max` is seeded so the
+   * rebuilt Thread is not reported as lagging forever (rev.4 C1). Only this Host's own origin is
+   * seeded (rev.5 C-1): a remote origin's position comes only from rows that arrive and pulls.
+   */
+  private originSeqStart(threadId: string, originHost: string): number {
     const row = this.db.prepare(
       "SELECT COALESCE(MAX(origin_seq), 0) AS n FROM events WHERE thread_id = ? AND origin_host = ? AND origin_host IS NOT NULL AND origin_seq IS NOT NULL",
     ).get(threadId, originHost) as { n: number };
-    return row.n + 1;
+    if (row.n > 0 || !this.tombstones.has(threadId)) return row.n;
+    const keys = this.threadHosts.isSelf(originHost) ? this.threadHosts.selfKeys() : [originHost];
+    const marks = `${keys.map(() => "?").join(", ")}`;
+    const floor = (this.db.prepare(`SELECT MAX(max_seq) AS n FROM deleted_threads WHERE thread_id = ? AND origin_host IN (${marks})`).get(threadId, ...keys) as { n: number | null }).n;
+    if (!floor) return 0;
+    this.db.prepare(`INSERT INTO origin_seq_max(thread_id, origin_host, max_seq, applied)
+      SELECT thread_id, origin_host, 0, max_seq FROM deleted_threads WHERE thread_id = ? AND origin_host IN (${marks})
+      ON CONFLICT(thread_id, origin_host) DO UPDATE SET applied = MAX(applied, excluded.applied)`).run(threadId, ...keys);
+    return floor;
+  }
+
+  /**
+   * #319 v16 §3.5 (rev.3 I1, time-gated): whether a Thread's tombstone refuses this event — only an
+   * event written by the deletion (`at ≤ deleted_at`) that its snapshot covers (no position, an origin
+   * the snapshot does not name, or a position at or below it). Anything later is stored and rebuilds
+   * the Thread. No statement unless the Thread has a tombstone and the event predates it.
+   */
+  tombstoned(env: ThreadEnvelope): boolean {
+    const deletedAt = this.tombstones.get(env.threadId);
+    if (deletedAt === undefined || env.at > deletedAt) return false;
+    if (typeof env.originSeq !== "number") return true;
+    const origin = env.originHost ?? env.eventHostId ?? env.host;
+    const snap = this.db.prepare("SELECT max_seq AS n FROM deleted_threads WHERE thread_id = ? AND origin_host = ?").get(env.threadId, origin) as { n: number } | undefined;
+    return !snap || env.originSeq <= snap.n;
+  }
+
+  /** #319 v16 §3.5: drop tombstones deleted before `horizon` (the retention sweep). */
+  pruneTombstones(horizon: number): number {
+    const gone = (this.db.prepare("SELECT thread_id AS threadId FROM deleted_threads WHERE origin_host = '' AND deleted_at < ?").all(horizon) as Array<{ threadId: string }>).map((r) => r.threadId);
+    if (!gone.length) return 0;
+    this.transaction(() => {
+      const del = this.db.prepare("DELETE FROM deleted_threads WHERE thread_id = ?");
+      for (const id of gone) del.run(id);
+      this.afterCommit(() => { for (const id of gone) this.tombstones.delete(id); });
+    });
+    return gone.length;
   }
 
   /**
@@ -1864,7 +1924,7 @@ export class Store {
       const originCounters = new Map<string, number>();
       const nextOriginSeq = (origin: string): number => {
         let n = originCounters.get(origin);
-        if (n === undefined) n = (this.db.prepare("SELECT COALESCE(MAX(origin_seq), 0) AS n FROM events WHERE thread_id = ? AND origin_host = ? AND origin_host IS NOT NULL AND origin_seq IS NOT NULL").get(threadId, origin) as { n: number }).n;
+        if (n === undefined) n = this.originSeqStart(threadId, origin);
         originCounters.set(origin, ++n);
         return n;
       };
@@ -2386,6 +2446,14 @@ export class Store {
     // a recreated Thread look ahead); wipe both here so a recreated Thread starts clean.
     const delEventTotals = this.db.prepare("DELETE FROM events_totals WHERE thread_id = ?");
     const delOriginSeqMax = this.db.prepare("DELETE FROM origin_seq_max WHERE thread_id = ?");
+    // #319 v16 §3.5 (rev.2 C1): the tombstone records each origin's position at the deletion, taken
+    // before the positions go; another deletion keeps the higher position and the new time.
+    const deletedAt = Date.now();
+    const snapshot = this.db.prepare(`INSERT INTO deleted_threads(thread_id, origin_host, max_seq, deleted_at)
+      SELECT thread_id, origin_host, MAX(max_seq, applied), ? FROM origin_seq_max WHERE thread_id = ?
+      ON CONFLICT(thread_id, origin_host) DO UPDATE SET max_seq = MAX(deleted_threads.max_seq, excluded.max_seq), deleted_at = excluded.deleted_at`);
+    const marker = this.db.prepare(`INSERT INTO deleted_threads(thread_id, origin_host, max_seq, deleted_at) VALUES (?, '', 0, ?)
+      ON CONFLICT(thread_id, origin_host) DO UPDATE SET deleted_at = excluded.deleted_at`);
     // Round 97 (#319 v13 review #16): participants were never deleted, so a pruned Thread kept its
     // agent rows (and the agent index) forever.
     const delParticipants = this.db.prepare("DELETE FROM thread_participants WHERE thread_id = ?");
@@ -2419,6 +2487,8 @@ export class Store {
         delEventAssignments.run(m.threadId);
         delJournalExport.run(m.threadId);
         delEventTotals.run(m.threadId);
+        snapshot.run(deletedAt, m.threadId);
+        marker.run(m.threadId, deletedAt);
         delOriginSeqMax.run(m.threadId);
         // Never touch files outside this home's sessions/ directory, whatever the metadata says.
         const sessions = resolve(this.home, "sessions") + sep;
@@ -2432,7 +2502,10 @@ export class Store {
     // Round 95 (#319 v11 §3.1): the mirror removes the files once the rows' deletion has committed,
     // after any write to them already under way, and rewrites a Thread recreated with the same id.
     this.afterCommit(() => {
-      for (const m of metas) this.mirrorFiles.delete(m.threadId);
+      for (const m of metas) {
+        this.mirrorFiles.delete(m.threadId);
+        this.tombstones.set(m.threadId, deletedAt);
+      }
       for (const [threadId, file] of doomed) this.mirror.remove(threadId, file);
     });
     return bytes;
