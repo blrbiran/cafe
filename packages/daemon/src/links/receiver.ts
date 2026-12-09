@@ -222,6 +222,50 @@ export class LogReceiver {
     this.touch(record);
   }
 
+  /**
+   * §4.4 (rev.7 M10, rev.8 I-4/M-7): this Host lost rows a peer had read — every incoming record pages
+   * again from 0 asking for this Host's own origin too (`includeOwnOrigin`), so the peers send back
+   * what it lost. Memory first (offline peers too), `gen` up so answers in flight are dropped, written
+   * at once in a small transaction of its own. Idempotent: a record already recovering keeps its
+   * progress. `fromChildTls` is left alone (a TLS child ignores the flag).
+   */
+  armOwnOrigin(): number {
+    const armed: LogRecord[] = [];
+    for (const record of this.records.values()) {
+      if (record.mode === "fromChildTls" || record.ownOrigin) continue;
+      record.pos = 0;
+      record.epoch = null;
+      record.priorCursor = null;
+      record.ownOrigin = true;
+      record.gen++;
+      this.touch(record);
+      armed.push(record);
+    }
+    if (!armed.length) return 0;
+    const { store } = this.deps;
+    if (!store.isClosed) {
+      this.flushing = true;
+      try {
+        store.transaction(() => { for (const record of armed) if (record.logId !== null) this.write(record); });
+      } catch (error) {
+        this.deps.log?.(`own-origin recovery not written yet: ${(error as Error).message}`);
+        this.scheduleFlush();
+      } finally {
+        this.flushing = false;
+      }
+    }
+    for (const link of this.links.values()) {
+      if (!armed.includes(link.record) || !this.current(link)) continue;
+      link.state = "paging";
+      if (!link.inflight && !link.repair) {
+        clearTimeout(link.retry);
+        link.retry = undefined;
+        this.request(link);
+      }
+    }
+    return armed.length;
+  }
+
   private touch(record: LogRecord): void {
     record.dirty = true;
     record.version++;

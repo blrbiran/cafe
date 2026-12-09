@@ -1,10 +1,12 @@
+import { copyFileSync, existsSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { LogMode } from "@cafe/protocol";
 import { LogReceiver } from "../packages/daemon/src/links/receiver.ts";
 import { Store } from "../packages/daemon/src/store.ts";
 import { tempDir, waitFor } from "./helpers.ts";
 import { openStore } from "./harness/store.ts";
-import { commit, created, memoryLink, page, replied, sender, storeApply, wire } from "./harness/log.ts";
+import { commit, created, memoryLink, page, replied, sender, storeApply, threadMeta, wire } from "./harness/log.ts";
 
 /**
  * #319 v16 §4.4, N23 and N44: every page and frame names the sender's log (`id`, current epoch or
@@ -173,5 +175,130 @@ describe("generations (#319 v16 §4.4 rev.8 I-4, N44)", () => {
     r.reset(rec, "L", null);
     r.stop();
     expect(child.logReceived.all()).toEqual([{ peer: "root", logId: "L", mode: "fromRoot", epochN: null, epochRun: null, pos: 0, priorCursor: null, ownOrigin: false }]);
+  });
+});
+
+describe("own-origin recovery (#319 v16 §4.4 rev.7 M10, N41)", () => {
+  /** A sender over `s` that records each time a request proves lost rows. */
+  function watched(s: Store) {
+    const reasons: string[] = [];
+    const out = sender(s, ["c1", "c1"], { onLostRows: (reason) => reasons.push(reason) });
+    const { peer } = wire();
+    out.attach(peer, "fromChildPlain", ["root", "root"]);
+    return { out, peer, reasons };
+  }
+
+  it("arms on another log id (not a retired one), an epoch not in the history, or a position past the epoch's hi — once per proof", () => {
+    const c1 = store("c1");
+    commit(c1, created("T", "c1"), replied("T", "c1"), replied("T", "c1"));
+    const { out, peer, reasons } = watched(c1);
+    const { id, epoch } = c1.logIdentity();
+    const hi = c1.handedOutHi(epoch!.n)!;
+    // Nothing: position 0 (a new peer), a position at the hi.
+    page(out, peer, { mode: "fromChildPlain", after: 0, id: "another" });
+    page(out, peer, { mode: "fromChildPlain", after: hi, id, epoch });
+    expect(reasons).toEqual([]);
+    page(out, peer, { mode: "fromChildPlain", after: 5, id: "another" });
+    page(out, peer, { mode: "fromChildPlain", after: hi, id, epoch: { n: epoch!.n, run: "restored" } });
+    page(out, peer, { mode: "fromChildPlain", after: hi + 3, id, epoch });
+    expect(reasons).toEqual(["another log id", "an epoch this log no longer has", "a position past what its epoch handed out"]);
+    // The same stale position again (a reconnect before anything new moved it): no second recovery.
+    page(out, peer, { mode: "fromChildPlain", after: hi + 3, id, epoch });
+    expect(reasons).toHaveLength(3);
+    // A log id this Host retired by renumbering is not a loss.
+    c1.transaction(() => c1.setKv("retiredLogIds", ["old-id"]));
+    page(out, peer, { mode: "fromChildPlain", after: 9, id: "old-id" });
+    expect(reasons).toHaveLength(3);
+  });
+
+  it("deleting the newest rows does not make a peer that read them look like proof of a loss", () => {
+    const c1 = store("c1");
+    c1.putThread(threadMeta(c1, "T", "c1"));
+    commit(c1, created("K", "c1"), created("T", "c1"), replied("T", "c1"));
+    const { out, peer, reasons } = watched(c1);
+    const { id, epoch } = c1.logIdentity();
+    const read = c1.handedOutHi(epoch!.n)!;
+    c1.deleteThreads([c1.threads.get("T")!]);
+    page(out, peer, { mode: "fromChildPlain", after: read, id, epoch });
+    expect(reasons).toEqual([]);
+  });
+
+  it("arming resets every incoming record except fromChildTls, offline ones too, once; an answer in flight is dropped", async () => {
+    const root = store("root", true);
+    commit(root, created("T", "c1"), replied("T", "root"));
+    const child = store("c1");
+    child.transaction(() => {
+      child.logReceived.put({ peer: "offline", logId: "L", mode: "fromRoot", epochN: 1, epochRun: "r", pos: 77, priorCursor: "3:X", ownOrigin: false });
+      child.logReceived.put({ peer: "tls-child", logId: "M", mode: "fromChildTls", epochN: 1, epochRun: "r", pos: 88, priorCursor: null, ownOrigin: false });
+    });
+    const r = receiverFor(child, 50);
+    child.onBegin = r.beginHook;
+    const link = memoryLink();
+    const s = sender(root, ["root", "root"]);
+    link.a.handleSync("log/page", (params, _peer, reply) => s.handlePage(link.a, params, reply));
+    s.attach(link.a, "fromRoot", ["c1", "c1"]);
+    link.hold();
+    const recv = r.attach(link.b, "root", "fromRoot");
+    cleanups.push(() => { r.detach(link.b); link.a.closed(); });
+    await waitFor(() => link.toB().length === 1);
+    expect(r.armOwnOrigin()).toBe(2);
+    // Idempotent while the recovery runs.
+    expect(r.armOwnOrigin()).toBe(0);
+    const disk = Object.fromEntries(child.logReceived.all().map((x) => [x.peer, x]));
+    expect(disk.offline).toMatchObject({ pos: 0, epochN: null, priorCursor: null, ownOrigin: true });
+    expect(disk["tls-child"]).toMatchObject({ pos: 88, ownOrigin: false });
+    link.release();
+    // The stale answer (gen 0) is dropped; the round asks for this Host's own origin too (c1's
+    // creation arrives), then clears the flag with its position.
+    await waitFor(() => recv.state === "live" && held(child, "T").length === 2);
+    expect(link.toB().filter((f) => f.result).map((f) => f.result.gen)).toEqual([0, 1]);
+    expect(recv.record.ownOrigin).toBe(false);
+  });
+
+  it("a child that lost its WAL tail after the Root read it gets those rows back from the Root", async () => {
+    const home = tempDir(cleanups, "cafe-log-id-tail-");
+    let c1 = openStore(home, { host: "c1" });
+    const root = store("root", true);
+    commit(c1, created("T", "c1"), replied("T", "c1", "kept"));
+    const snapshot = tempDir(cleanups, "cafe-log-id-tail-snap-");
+    c1.durably(() => {});
+    copyFileSync(join(home, "cafe.db"), join(snapshot, "cafe.db"));
+    if (existsSync(join(home, "cafe.db-wal"))) copyFileSync(join(home, "cafe.db-wal"), join(snapshot, "cafe.db-wal"));
+    commit(c1, replied("T", "c1", "lost"));
+    // Up: c1 → Root, both directions over their own in-memory links.
+    const rootIn = receiverFor(root, 50);
+    root.onBegin = rootIn.beginHook;
+    const wireUp = (from: Store) => {
+      const l = memoryLink();
+      const s = sender(from, ["c1", "c1"], { onLostRows: () => { childIn?.armOwnOrigin(); } });
+      from.onCommitted = (journal, relevance) => s.onCommitted(journal, relevance);
+      l.a.handleSync("log/page", (params, _p, reply) => s.handlePage(l.a, params, reply));
+      l.b.on("log/append", (frame) => rootIn.handleAppend(l.b, frame));
+      s.attach(l.a, "fromChildPlain", ["root", "root"]);
+      const recv = rootIn.attach(l.b, "c1", "fromChildPlain");
+      cleanups.push(() => { rootIn.detach(l.b); l.a.closed(); });
+      return recv;
+    };
+    let childIn: LogReceiver | undefined;
+    const up = wireUp(c1);
+    await waitFor(() => up.state === "live" && held(root, "T").length === 3);
+    // Power loss on c1: "lost" is gone from its log; the Root holds it.
+    c1.close();
+    for (const f of ["cafe.db", "cafe.db-wal", "cafe.db-shm"]) rmSync(join(home, f), { force: true });
+    copyFileSync(join(snapshot, "cafe.db"), join(home, "cafe.db"));
+    if (existsSync(join(snapshot, "cafe.db-wal"))) copyFileSync(join(snapshot, "cafe.db-wal"), join(home, "cafe.db-wal"));
+    c1 = openStore(home, { host: "c1" });
+    cleanups.push(() => c1.close());
+    expect(held(c1, "T")).toHaveLength(2);
+    childIn = receiverFor(c1, 50);
+    c1.onBegin = childIn.beginHook;
+    // Down: Root → c1 (fromRoot). Its record starts at 0 anyway here; arming makes it ask for c1's own rows.
+    const down = connect(root, childIn);
+    await waitFor(() => down.recv.state === "live");
+    expect(held(c1, "T")).toHaveLength(2);
+    // The Root reconnects up: its position is past what c1's epoch handed out → c1 arms recovery.
+    const again = wireUp(c1);
+    await waitFor(() => held(c1, "T").length === 3 && again.state === "live" && down.recv.state === "live", 5000);
+    expect(down.recv.record.ownOrigin).toBe(false);
   });
 });

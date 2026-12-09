@@ -40,6 +40,8 @@ export interface LogSenderDeps {
   now?: () => number;
   /** Read the clock once per this many rows (default 64; a test reads it every row). */
   clockEvery?: number;
+  /** §4.4 (rev.7 M10): a peer has read rows this log lost — arm own-origin recovery (`LogReceiver.armOwnOrigin`). */
+  onLostRows?: (reason: string) => void;
   log?: (message: string) => void;
 }
 
@@ -86,6 +88,8 @@ export class LogSender {
   private readonly links = new Map<Peer, SendLink>();
   /** Page requests that arrived before their link was attached (a plaintext uplink's hello race). */
   private readonly early = new Map<Peer, Array<() => void>>();
+  /** §4.4: the stale positions that already armed own-origin recovery in this run. */
+  private readonly armedBy = new Set<string>();
 
   constructor(deps: LogSenderDeps) {
     this.deps = deps;
@@ -145,17 +149,47 @@ export class LogSender {
     if (params.mode !== link.mode) return reply({ gen: params.gen, error: "mode_mismatch" });
     const identity = this.deps.store.logIdentity();
     const head = `{"gen":${params.gen},"id":${JSON.stringify(identity.id)}${identity.epoch ? `,"epoch":${JSON.stringify(identity.epoch)}` : ""},"after":${params.after}`;
-    if (!this.compatible(identity, params)) {
-      return reply.raw(`${head},"mismatch":true,"upTo":${params.after},"entries":[],"done":false}`);
+    const compatible = this.compatible(identity, params);
+    const lost = this.lostRows(identity, params, compatible);
+    if (!compatible) reply.raw(`${head},"mismatch":true,"upTo":${params.after},"entries":[],"done":false}`);
+    else {
+      const page = this.scan(link, params.after, params.includeOwnOrigin === true, params.priorCursor);
+      if (page.done) {
+        link.state = "live";
+        link.sentUpTo = page.upTo;
+      }
+      const prior = page.prior?.length ? `,"prior":[${page.prior.join(",")}]` : "";
+      const cursor = page.priorCursor ? `,"priorCursor":${JSON.stringify(page.priorCursor)}` : "";
+      reply.raw(`${head},"upTo":${page.upTo},"entries":[${page.entries.join(",")}]${prior}${cursor},"done":${page.done}}`);
     }
-    const page = this.scan(link, params.after, params.includeOwnOrigin === true, params.priorCursor);
-    if (page.done) {
-      link.state = "live";
-      link.sentUpTo = page.upTo;
+    // §4.4 (rev.7 M10): answered as usual; this Host then asks its peers for its own rows back. A peer
+    // whose position stays stale (nothing new to move it yet) proves it once per run, not on every
+    // reconnect: one recovery per loss.
+    const proof = `${link.peerKeys[0]}\u0000${params.id}\u0000${params.after}`;
+    if (lost && !this.armedBy.has(proof)) {
+      this.armedBy.add(proof);
+      this.deps.log?.(`${link.peer.meta.host ?? "a Host"} has read rows of this log that this Host no longer has (${lost}); asking peers for this Host's own rows`);
+      this.deps.onLostRows?.(lost);
     }
-    const prior = page.prior?.length ? `,"prior":[${page.prior.join(",")}]` : "";
-    const cursor = page.priorCursor ? `,"priorCursor":${JSON.stringify(page.priorCursor)}` : "";
-    reply.raw(`${head},"upTo":${page.upTo},"entries":[${page.entries.join(",")}]${prior}${cursor},"done":${page.done}}`);
+  }
+
+  /**
+   * §4.4 (rev.7 M10, rev.8 I-6/M-7): whether a request proves the peer saw rows this log no longer has.
+   * 1. another log id, not one this Host retired by renumbering (its database was replaced);
+   * 2. this id, but the epoch is not in this log's history (restored from a backup);
+   * 3. this id and epoch, but the position is past the highest rowid its epoch handed out (a lost
+   *    WAL tail, or a backup taken mid-epoch). Position 0 proves nothing.
+   */
+  private lostRows(identity: LogIdentity, params: LogPageParams, compatible: boolean): string | undefined {
+    if (params.after === 0 || params.id === undefined) return undefined;
+    if (params.id !== identity.id) {
+      const retired = this.deps.store.getKv<string[]>("retiredLogIds") ?? [];
+      return retired.includes(params.id) ? undefined : "another log id";
+    }
+    if (!compatible) return params.epoch ? "an epoch this log no longer has" : undefined;
+    const store = this.deps.store;
+    const hi = store.handedOutHi(Math.floor(params.after / store.logEpochSize));
+    return hi === undefined || params.after > hi ? "a position past what its epoch handed out" : undefined;
   }
 
   /**

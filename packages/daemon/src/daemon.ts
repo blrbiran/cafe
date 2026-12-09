@@ -688,7 +688,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.store.logMessage = (m) => this.log(m);
       // #319 v16 §4: log shipping. The sender frames each commit for its live links from the commit
       // hook; frames of a standalone transaction (no group, so no gate to open) leave right after it.
-      (this as { logSender: LogSender }).logSender = new LogSender({ store: this.store, selfKeys: () => [this.host, this.hostId], log: (m) => this.log(m) });
+      (this as { logSender: LogSender }).logSender = new LogSender({
+        store: this.store, selfKeys: () => [this.host, this.hostId], log: (m) => this.log(m),
+        // §4.4 (rev.7 M10): a peer read rows this Host lost — ask every peer for this Host's own rows.
+        onLostRows: () => { this.logReceiver.armOwnOrigin(); },
+      });
       (this as { logReceiver: LogReceiver }).logReceiver = new LogReceiver({
         store: this.store,
         apply: (env, peer, ctx) => this.applyReceived(env, { from: peer, log: ctx }, peer.meta.host as string | undefined),
