@@ -1,16 +1,14 @@
 import { projectTaskStatus, type ThreadEnvelope, type ThreadEventBody, type ThreadMeta } from "@cafe/protocol";
 import { describe, expect, it, vi } from "vitest";
 import { projectOrderResult } from "../packages/daemon/src/domain/order-result.ts";
+import { FIXTURE_AT, envelope, threadMeta } from "./fixtures/envelopes.ts";
 
-const at = 1_735_689_600_000;
-const from = { id: "cli:owner", address: "cli@owner", host: "owner" };
-const base: ThreadMeta = {
-  threadId: "thread", orderId: "order", file: "/journal", createdAt: at, from,
-  kind: "order", status: "done", targets: [], turns: 1, summary: "question", summaryTurn: 1,
-  replies: [], declines: [],
-};
+const at = FIXTURE_AT;
+const base = threadMeta({
+  threadId: "thread", orderId: "order", file: "/journal", from: { id: "cli:owner", address: "cli@owner", host: "owner" }, summary: "question",
+});
 const env = (orderId: string, when: number, event: ThreadEventBody, eventId = `${event.type}-${when}`): ThreadEnvelope =>
-  ({ eventId, threadId: "thread", orderId, host: "owner", at: when, event });
+  envelope(event, { eventId, threadId: "thread", orderId, host: "owner", at: when });
 const args = (events: ThreadEnvelope[], meta: Partial<ThreadMeta> = {}, extra: Partial<Parameters<typeof projectOrderResult>[0]> = {}) => ({
   threadId: "thread", orderId: "order", meta: { ...base, ...meta }, events,
   children: () => [], replyAddress: () => undefined, declineAddress: () => ({}), ...extra,

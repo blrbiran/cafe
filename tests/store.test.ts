@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
+import { created, envelope, heartbeat, order, replied, threadMeta } from "./fixtures/envelopes.ts";
 
 const dirs: string[] = [];
 function temp(): string {
@@ -15,7 +16,11 @@ afterEach(() => {
   while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
 });
 
-const env = (i: number): ThreadEnvelope => ({ eventId: `E${i}`, threadId: "T", orderId: "O", host: "h", at: i, event: { type: "order.heartbeat", agentId: "A" } });
+const env = (i: number): ThreadEnvelope => envelope(heartbeat("A"), { eventId: `E${i}`, threadId: "T", orderId: "O", host: "h", at: i });
+/** A Thread meta keyed by its id, with a per-Thread order id and journal path. */
+const metaFor = (threadId: string, over: Partial<ThreadMeta> = {}): ThreadMeta => threadMeta({
+  threadId, orderId: `O-${threadId}`, from: { id: "customer", address: "customer@h", host: "h" }, summary: threadId, createdAt: 1, file: `/nonexistent/${threadId}.jsonl`, ...over,
+});
 
 describe("Store", () => {
   it("keeps the next event readable after a partially written line", () => {
@@ -148,21 +153,7 @@ describe("Store", () => {
 
   it("pages open Threads in stable creation-time and id order", () => {
     const store = new Store(temp());
-    const meta = (threadId: string, createdAt: number): ThreadMeta => ({
-      threadId,
-      orderId: `O-${threadId}`,
-      kind: "order",
-      from: { id: "customer", address: "customer@h", host: "h" },
-      targets: [],
-      status: "working",
-      summary: threadId,
-      summaryTurn: 1,
-      createdAt,
-      file: `/nonexistent/${threadId}.jsonl`,
-      turns: 1,
-      replies: [],
-      declines: [],
-    });
+    const meta = (threadId: string, createdAt: number) => metaFor(threadId, { status: "working", createdAt });
     for (const item of [meta("b", 10), meta("a", 10), meta("d", 20), meta("c", 20)]) store.putThread(item);
 
     const first = store.threads.openPage(2);
@@ -176,12 +167,7 @@ describe("Store", () => {
 
   it("pages terminal Threads in stable creation-time and id order", () => {
     const store = new Store(temp());
-    const meta = (threadId: string, createdAt: number, status: ThreadMeta["status"]): ThreadMeta => ({
-      threadId, orderId: `O-${threadId}`, kind: "order",
-      from: { id: "customer", address: "customer@h", host: "h" },
-      targets: [], status, summary: threadId, summaryTurn: 1, createdAt,
-      file: `/nonexistent/${threadId}.jsonl`, turns: 1, replies: [], declines: [],
-    });
+    const meta = (threadId: string, createdAt: number, status: ThreadMeta["status"]) => metaFor(threadId, { status, createdAt });
     const alreadyBackfilled = { ...meta("e", 30, "done"), finalReplyAt: 5 };
     for (const item of [meta("b", 10, "done"), meta("a", 10, "failed"), meta("d", 20, "cancelled"), meta("c", 20, "working"), alreadyBackfilled]) store.putThread(item);
     const page = (limit: number, after?: { createdAt: number; threadId: string }) => store.threads.terminalPage(limit, after);
@@ -195,23 +181,8 @@ describe("Store", () => {
 
   it("queries child Threads for one exact parent Order", () => {
     const store = new Store(temp());
-    const child = (threadId: string, parentOrderId: string, createdAt: number): ThreadMeta => ({
-      threadId,
-      orderId: `O-${threadId}`,
-      kind: "order",
-      parentThreadId: "parent",
-      parentOrderId,
-      from: { id: "agent", address: "agent@h", host: "h" },
-      targets: [],
-      status: "done",
-      summary: threadId,
-      summaryTurn: 1,
-      createdAt,
-      file: `/nonexistent/${threadId}.jsonl`,
-      turns: 1,
-      replies: [],
-      declines: [],
-    });
+    const child = (threadId: string, parentOrderId: string, createdAt: number) =>
+      metaFor(threadId, { parentThreadId: "parent", parentOrderId, from: { id: "agent", address: "agent@h", host: "h" }, createdAt });
     for (const meta of [child("old-turn", "old-order", 1), child("current-a", "current-order", 2), child("current-b", "current-order", 3)]) store.putThread(meta);
 
     expect(store.threads.listByParentOrder("parent", "current-order").map((meta) => meta.threadId)).toEqual(["current-b", "current-a"]);
@@ -219,21 +190,7 @@ describe("Store", () => {
 
   it("returns only unfinished threads for recovery", () => {
     const store = new Store(temp());
-    const meta = (id: string, status: ThreadMeta["status"]): ThreadMeta => ({
-      threadId: id,
-      orderId: `O-${id}`,
-      kind: "order",
-      from: { id: "c", address: "c@h", host: "h" },
-      targets: [],
-      status,
-      summary: id,
-      summaryTurn: 1,
-      createdAt: 1,
-      file: `/nonexistent/${id}.jsonl`,
-      turns: 1,
-      replies: [],
-      declines: [],
-    });
+    const meta = (id: string, status: ThreadMeta["status"]) => metaFor(id, { from: { id: "c", address: "c@h", host: "h" }, status });
     store.putThread(meta("open", "working"));
     store.putThread(meta("routing", "routing"));
     store.putThread(meta("done", "done"));
@@ -243,20 +200,14 @@ describe("Store", () => {
 });
 
 describe("deleteThreads cascades derived rows (#166)", () => {
-  const meta = (id: string): ThreadMeta => ({
-    threadId: id, orderId: `O-${id}`, kind: "order",
-    from: { id: "customer", address: "customer@h", host: "h" },
-    targets: [], status: "done", summary: id, summaryTurn: 1, createdAt: 1,
-    file: `/nonexistent/${id}.jsonl`, turns: 1, replies: [], declines: [],
-  });
   it("removes the search index and session mapping with the Thread", () => {
     const store = new Store(temp());
-    store.putThread(meta("T"));
-    store.search.indexEvent({ eventId: "E1", threadId: "T", orderId: "O-T", host: "h", at: 1, event: { type: "order.replied", agentId: "a", text: "hello world", final: true } }, () => "a@h");
+    store.putThread(metaFor("T"));
+    store.search.indexEvent(envelope(replied("hello world"), { eventId: "E1", threadId: "T", orderId: "O-T", host: "h", at: 1 }), () => "a@h");
     store.agents.setSession("codex", "/w", "T", "sess-1");
     expect(store.search.countIndexed()).toBe(1);
     expect(store.agents.getSession("codex", "/w", "T")).toBe("sess-1");
-    store.deleteThreads([meta("T")]);
+    store.deleteThreads([metaFor("T")]);
     expect(store.search.countIndexed()).toBe(0);
     expect(store.agents.getSession("codex", "/w", "T")).toBeUndefined();
     expect(store.threads.get("T")).toBeUndefined();
@@ -267,10 +218,9 @@ describe("readEventsPage heartbeat filter (#153)", () => {
   it("hides persisted heartbeats by default and returns them on request", () => {
     const store = new Store(temp());
     const file = store.threadFile("HT", 0);
-    const ev = (i: number, type: "question" | "hb"): ThreadEnvelope => ({
-      eventId: `E${i}`, threadId: "HT", orderId: "O", host: "h", at: i,
-      event: type === "hb" ? { type: "order.heartbeat", agentId: "A" } : { type: "order.created", order: { orderId: "O", threadId: "HT", from: { id: "c", address: "c@h", host: "h" }, to: "", body: "q", turn: 1, origin: "human" } as never } as never,
-    });
+    const question = { type: "order.created", order: { orderId: "O", threadId: "HT", from: { id: "c", address: "c@h", host: "h" }, to: "", body: "q", turn: 1, origin: "human" } };
+    const ev = (i: number, type: "question" | "hb") =>
+      envelope(type === "hb" ? heartbeat("A") : question, { eventId: `E${i}`, threadId: "HT", orderId: "O", host: "h", at: i });
     // The real question, then many heartbeats crowding it out.
     store.appendEvent(file, ev(1, "question"));
     for (let i = 2; i < 60; i++) store.appendEvent(file, ev(i, "hb"));
@@ -291,15 +241,10 @@ describe("deleteThreads removes files only after the commit (#319 v7 B4)", () =>
     const home = temp();
     const store = new Store(home);
     const file = store.threadFile("T4", 1_700_000_000_000);
-    store.appendEvent(file, {
-      eventId: "T4-created", threadId: "T4", orderId: "O4", host: "h", at: 1,
-      event: { type: "order.created", order: { orderId: "O4", threadId: "T4", kind: "order", from: { id: "cli:1", address: "cli@h", host: "h" }, body: "q", createdAt: 1, chain: [], depth: 0, history: [], turn: 1 } },
-    });
+    const from = { id: "cli:1", address: "cli@h", host: "h" };
+    store.appendEvent(file, envelope(created(order({ orderId: "O4", threadId: "T4", from, body: "q", createdAt: 1 })), { eventId: "T4-created", threadId: "T4", orderId: "O4", host: "h", at: 1 }));
     await store.drainJournal();
-    store.putThread({
-      threadId: "T4", orderId: "O4", kind: "order", from: { id: "cli:1", address: "cli@h", host: "h" },
-      targets: [], status: "done", summary: "q", summaryTurn: 1, createdAt: 1, file, turns: 1, replies: [], declines: [],
-    });
+    store.putThread(threadMeta({ threadId: "T4", orderId: "O4", from, createdAt: 1, file }));
     const db = (store as unknown as { db: { exec: (sql: string) => void } }).db;
     // Force the loop to fail part-way, after some DELETEs but before COMMIT.
     const realRun = (store as unknown as { db: { prepare: (sql: string) => { run: (...a: unknown[]) => unknown } } }).db;

@@ -1,22 +1,12 @@
 import { describe, expect, it } from "vitest";
-import type { AgentRecord, Order } from "@cafe/protocol";
+import type { AgentRecord } from "@cafe/protocol";
 import { RulesRouter } from "../packages/daemon/src/router.ts";
+import { order as makeOrder } from "./fixtures/envelopes.ts";
 import { barista, customer, identity, startDaemon, untilClosed, useCleanup } from "./helpers.ts";
 
 const cleanup = useCleanup();
 
-const order = (body: string): Order => ({
-  orderId: "o1",
-  threadId: "t1",
-  kind: "order",
-  from: { id: "you", address: "you@here", host: "here" },
-  body,
-  chain: [],
-  depth: 0,
-  createdAt: Date.now(),
-  turn: 1,
-  history: [],
-});
+const order = (body: string) => makeOrder({ from: { id: "you", address: "you@here", host: "here" }, body, createdAt: Date.now() });
 
 const agent = (agentId: string, name: string, description: string): AgentRecord => ({
   agentId,

@@ -2,8 +2,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ThreadEnvelope } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
+import { closed, envelope, heartbeat, replied, type EventInput } from "./fixtures/envelopes.ts";
 
 // #67: indexEvent wrote a `search_indexed` row for every event, heartbeats included — 2.9–4.6× the
 // cost of the JSONL append itself, for text nobody can search.
@@ -18,16 +18,15 @@ function store(): Store {
 }
 
 const at = Date.now();
-const env = (id: string, event: ThreadEnvelope["event"]): ThreadEnvelope => ({ eventId: id, threadId: "t1", orderId: "o1", host: "root", at, event } as ThreadEnvelope);
-const heartbeat = (id: string) => env(id, { type: "order.heartbeat", agentId: "a" } as ThreadEnvelope["event"]);
-const reply = (id: string, text: string) => env(id, { type: "order.replied", agentId: "a", text, final: true } as ThreadEnvelope["event"]);
+const env = (id: string, event: EventInput) => envelope(event, { eventId: id, host: "root", at });
+const reply = (id: string, text: string) => env(id, replied(text));
 
 describe("search index skips events with no text (#67)", () => {
   it("does not index heartbeats, acks or closes", () => {
     const s = store();
-    s.search.indexEvent(heartbeat("h1"), (x) => x);
-    s.search.indexEvent(env("a1", { type: "order.acked", agentId: "a" } as ThreadEnvelope["event"]), (x) => x);
-    s.search.indexEvent(env("c1", { type: "order.closed", status: "done" } as ThreadEnvelope["event"]), (x) => x);
+    s.search.indexEvent(env("h1", heartbeat()), (x) => x);
+    s.search.indexEvent(env("a1", { type: "order.acked", agentId: "a" }), (x) => x);
+    s.search.indexEvent(env("c1", closed()), (x) => x);
     expect(s.search.countIndexed()).toBe(0);
     expect(s.search.isIndexed("h1")).toBe(false);
   });
