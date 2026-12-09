@@ -263,6 +263,43 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 101 — #319 v16：第一阶段（存储层，schema v5，协议 4）落地 → Agent ID 绑定签发 Host → 拉取翻页死循环修复 → 附件下载期间的确认计时修复 → 测试基础设施（分级运行、确定性写页门槛、默认时序放宽、重任务锁、按负载定并发、偶发失败记录、压测对比基线）（已合并到 main 并推送）
+
+- **状态快照（接手先核对，不要照抄 HEAD）：** 本轮内容都已合并进 main 并推送，`main...origin/main` 应为 `0 0`；用户授权本轮推送。daemon 已重启到 **schema v5**，`/api/health` 有新的 `replication` 对象（各计数应为 0）。协议仍是 4，TUI 不用重启。有两个 agent 工作树被已结束的进程锁着（`worktree-agent-a07e…`、`worktree-agent-ab45…`），内容已合并，可以删除。
+- **用户拍板（本轮）：** ① L10 第一阶段先快速复核再实现；② Agent 换 Host 不做迁移事件：用户问「这操作人会做吗？」，查代码后结论是没有这个功能，正确做法是把 Agent ID 绑定到签发它的 Host；③ 频道列表排序不改；④ 授权推送；⑤ 测试基础设施方案（见下），并要求考虑资源占用、少跑全量。
+- **阅读顺序：** [测试基础设施方案](../superpowers/specs/2026-12-09-cafe-test-infra-plan.md) → [v16 spec](../superpowers/specs/2026-12-09-cafe-log-shipping-v16-design.md)（rev.6；§18 是实现说明）→ 本节。
+- **测试规矩（以后每轮照做）：**
+  - 开发中：`npm run test:changed`（只跑与 diff 相关的测试）；
+  - 合并进 main 前：`npm test` 一次，只由主会话跑，subagent 不跑全量；失败的文件会自动单独重跑，偶发失败记入 `tests/.flaky.jsonl`；
+  - 动了复制或存储层时：`npm run test:stress`（和基线交错，只报分支多出的失败）与 `npm run gate:pages`（确定性，单次约 5 秒）；
+  - 发布前：`npm run gate:release`。
+  - 重任务自动排队（`scripts/heavy-lock.mjs`），worker 数按负载自动定。
+- **结果：**
+  1. **v16 第一阶段**：spec 又经三次专项评审（rev.4 → rev.6，最后一次 0 CRITICAL），然后按 §9 分 6 步实现：纪元化的 rowid 与 `log_epochs`、提交日志、Root 写 `thread_hosts`（含回填和 `threadHostsComplete`）、类型化的应用结果（`orphanEvents` 删除，孤儿不再进 `seen`）、按时间门控的墓碑与 `rejectedWhileAbsent`、只有 daemon 迁到 v5。
+     - 门槛：确定性写页 **+0.94%**（1% 以内）；`thread_hosts_host_since` 索引第一阶段没人读，已挪到 v6。
+     - 压测：与第一阶段之前的 main 交错 2 轮，没有多出的失败。
+  2. **Agent ID 绑定签发 Host**：只有本 Host 存了 proof 的 ID 才能续用；否则发新 ID，并返回 `resumeRefused: "not_issued_here"`，客户端立即采用新 ID，不再重试一分钟。所以第二阶段不需要 Agent 迁移机制。
+  3. **拉取翻页死循环（既有缺陷）**：同一 origin 落后超过一页（500 条）时，`pullThread` 永远重取第一页。已修，测试 `tests/replication-paging.test.ts`。
+  4. **附件下载期间确认超时（既有产品缺陷）**：Root 的确认计时在目标 Host 下载附件时照样走，大文件或慢链路超过 30 秒就以 "no ack" 失败。现在每个远端附件给 30 秒余量。
+  5. **测试基础设施 T1–T6**：
+     - T1：`scripts/pages-gate.ts`，单进程、计数完全可复现，CPU 2 秒，原来是 47 秒乘十来次；
+     - T2：`FAST` 默认 ack 8 秒、心跳 2 秒，`SHORT` 只给测计时器的测试用；跨 Host 测试在负载 95–158 下 100% 通过（原 98.81%）；撤掉了十几处逐文件放宽；
+     - T3–T6：见上面的测试规矩；
+     - 另外：`restartableRoot` 重启时丢弃旧的连接池（修复同端口 ECONNRESET），最后 5 个重启测试已迁过去。
+- **门禁：** typecheck；全量（新 runner）345 个文件 / 2,020 条全部通过（负载 98，271 秒；本轮只在合并进 main 前跑）；`routing:eval` 67/67；`authority-drill` 11/11；web build；写页门槛与压测见结果 1。
+- **等用户/下一轮：**
+  1. **v16 第二阶段**（协议 5，schema v6）：spec 还需一次 0 CRITICAL 的评审才能动手。第一阶段的 `fanout.registryOnly` / `registryAssignedNoRow` 计数可以用来确认回填有没有漏。
+  2. **重启后的恢复要等 30 秒（T2 查出）：** `resumeReplacementDispatch`（daemon.ts ~4975）和重启后恢复的升级回答，只在确认计时到期才重新投递。建议改成恢复时立即投递；属于产品行为，下一轮实现。
+  3. 旧项：Identity/Teams 服务化。
+- **行为变化（需知悉）：**
+  - schema v5：旧版 cafe（含 CLI、Connector）打不开，需和 daemon 一起升级；
+  - 从未在本 Host 签发过的 Agent ID 不再被接受，会换成新 ID；
+  - 附件较多或较大的跨 Host Order 不再因下载慢而 "no ack"。
+- **Dogfooding 台账建议（纯文本）：** Round 98–100 节的建议仍待转交。本轮新增：
+  - 新问题（建议登记并标为已修，Round 101）：跨 Host 的 Order 附件较大或链路较慢时，Order 以 "no ack" 失败，而对方其实已经收到。证据：`tests/attachments.test.ts` 中 "the owner's ack lease waits for the target Host to pull the attachment"。复测：从另一台机器给成员发带大附件的消息，应正常完成。
+  - 新问题（建议登记并标为已修，Round 101）：一台 Host 长时间离线后，如果某个对话落后超过 500 条事件，补齐会卡死并持续占 CPU。证据：`tests/replication-paging.test.ts`。复测：子 Host 离线期间在同一对话里产生上千条事件，重连后应在几秒内补齐。
+  - 备注（行为变化，Round 101）：schema v5，CLI 和 Connector 要和 daemon 一起升级。复测：升级后 `cafe daemon status` 正常，`/api/health` 的 `replication` 各计数为 0。
+
 ### Round 100 — #319 v16：L10 spec 四次评审（第一阶段仍差 1 个 CRITICAL，已写进 rev.4 处置）→ schema 4（一次性启动修复进迁移阶梯）→ 孤儿事件重投修复 → 活动时间只前进 → 测试改用共享 harness → Thread 行拆分与索引裁剪实测不做（已合并到 main 并推送）
 
 - **状态快照（接手先核对，不要照抄 HEAD）：** 本轮以一个 merge 提交并入 main，之后只有 spec rev.4 与本 handoff 的文档提交；用户授权本轮推送，`git rev-list --left-right --count main...origin/main` 应为 `0 0`。已合并的分支 round-97/98/99/100 与所有 agent 工作树已删除（用户同意「删已合并分支」，以后每轮合并后照此清理）。daemon 已用新代码重启：协议仍是 4（TUI 不必重启），`PRAGMA user_version` = 4，kv `startupRepairs` 已删，`/api/health` 的 `upgradeRepairFailed` = 0；重启前先停 daemon 再备份到 `~/.cafe/backups/round-100-stopped-<时间>/`。
