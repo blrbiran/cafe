@@ -10,7 +10,7 @@ import { Store } from "../packages/daemon/src/store.ts";
 // of the rowid table plus the key's automatic index). A home created before that is rebuilt once.
 const TABLES = [
   "events_totals", "origin_seq_max", "thread_participants", "event_assignments", "order_assignments",
-  "channel_stats", "search_indexed", "replication_cursor", "agent_sessions", "search_backfilled_threads",
+  "channel_stats", "search_indexed", "agent_sessions", "search_backfilled_threads",
 ];
 const homes: string[] = [];
 afterEach(() => { for (const h of homes.splice(0)) rmSync(h, { recursive: true, force: true }); });

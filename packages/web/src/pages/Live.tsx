@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { ThreadEnvelope } from "@cafe/protocol";
+import type { RoutingDecision, ThreadEnvelope } from "@cafe/protocol";
 import { ago, useT, type Dict } from "../i18n.ts";
 import { clock, useNow } from "../format.ts";
 import { navigate } from "../route.ts";
@@ -11,15 +11,18 @@ const FAILED = new Set(["order.failed", "order.declined"]);
 
 function eventText(t: Dict, agents: Record<string, { address: string }>, env: ThreadEnvelope): string {
   const name = (id?: string) => (id ? (agents[id]?.address ?? id.slice(-8)) : t.someone);
+  const routedText = (decision: RoutingDecision): string => {
+    const who = decision.targets.map((id) => name(id)).join(", ") || "—";
+    const how = t.router[decision.router] ?? decision.router;
+    return decision.mode === "broadcast" ? t.eventRoutedAll(who) : t.eventRouted(who, how, decision.reason);
+  };
   const ev = env.event;
   switch (ev.type) {
     case "order.created":
-      return t.eventCreated(ev.order.from.address);
-    case "order.routed": {
-      const who = ev.decision.targets.map((id) => name(id)).join(", ") || "—";
-      const how = t.router[ev.decision.router] ?? ev.decision.router;
-      return ev.decision.mode === "broadcast" ? t.eventRoutedAll(who) : t.eventRouted(who, how, ev.decision.reason);
-    }
+      // v14 L9: a route known at creation arrives with it.
+      return ev.decision ? `${t.eventCreated(ev.order.from.address)} · ${routedText(ev.decision)}` : t.eventCreated(ev.order.from.address);
+    case "order.routed":
+      return routedText(ev.decision);
     case "order.delivered":
       return t.eventDelivered(name(ev.agentId));
     case "order.acked":

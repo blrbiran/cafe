@@ -101,7 +101,7 @@ export class Replication {
     const threads = ids
       .map((threadId) => {
         const reached = new Map((origins.get(threadId) ?? []).map((o) => [o.originHost, o.maxSeq]));
-        for (const { originHost, seq } of store.replication.cursors(threadId)) reached.set(originHost, Math.max(reached.get(originHost) ?? 0, seq));
+        for (const { originHost, seq } of store.replication.reachedOf(threadId)) reached.set(originHost, Math.max(reached.get(originHost) ?? 0, seq));
         return { threadId, origins: [...reached].map(([originHost, maxSeq]) => ({ originHost, maxSeq })) };
       })
       .filter((t) => t.origins.length);
@@ -171,7 +171,7 @@ export class Replication {
         // Round 97 (v13 D1, review #1): start after the position held without a gap, not after the
         // highest row held — a hole below the maximum (a skipped push, an Order joined late) is what
         // this pull exists to fill.
-        const seq = Math.max(store.replication.cursor(threadId, originHost), applied.get(originHost) ?? 0);
+        const seq = applied.get(originHost) ?? 0;
         const page = await fetch({ threadId, originHost, seq, limit: Replication.PAGE });
         for (const report of page.origins ?? []) if (report.maxSeq > (reported.get(report.originHost) ?? 0)) reported.set(report.originHost, report.maxSeq);
         return { originHost, page };
@@ -205,13 +205,14 @@ export class Replication {
     }
     let complete = true;
     for (const originHost of origins) {
-      const reached = Math.max(store.replication.cursor(threadId, originHost), held.get(originHost) ?? 0);
+      const position = store.replication.position(threadId, originHost);
+      const reached = Math.max(position, held.get(originHost) ?? 0);
       if ((reported.get(originHost) ?? 0) > reached) complete = false;
       // Round 97 (v13 D1, review #2): the peer served everything it holds after our position and has
       // nothing beyond what we hold. A hole it could not fill is not fillable from this link; settle
       // it so the retry loop goes idle instead of asking again every 2 s.
       const max = held.get(originHost) ?? 0;
-      if (done.has(originHost) && (reported.get(originHost) ?? 0) <= max && store.replication.cursor(threadId, originHost) < max) {
+      if (done.has(originHost) && (reported.get(originHost) ?? 0) <= max && position < max) {
         store.replication.advance(threadId, originHost, max);
       }
     }

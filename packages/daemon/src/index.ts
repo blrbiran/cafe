@@ -87,10 +87,6 @@ export interface RunOptions {
   webDist?: string;
   router?: DaemonOptions["router"];
   routerFactory?: DaemonOptions["routerFactory"];
-  /** Enable reserved strict relay capabilities only in isolated acceptance fixtures. */
-  assignmentRelayFixture?: boolean;
-  /** Enable the reserved roster CAS handlers in isolated Root fixtures. */
-  rosterAckFixture?: boolean;
   /**
    * Called when a group commit's COMMIT fails (fail-stop, user decision Round 93). Default: log and
    * exit, so launchd/systemd restarts the daemon and recovery rebuilds from durable state. Tests
@@ -105,8 +101,6 @@ export interface RunOptions {
   noSupervisor?: boolean;
   /** cafe release reported to other Daemons. */
   version?: string;
-  /** Tests only: emulate a Root that implements the reserved team roster CAS feature. */
-  testTeamRosterAckFeature?: boolean;
 }
 
 export interface Running {
@@ -168,8 +162,7 @@ async function startOwnedDaemon(home: string, opts: RunOptions, opened: StartupR
   const log = opts.log ?? ((m: string) => logFile!(m));
   const daemon = opened.daemon = new Daemon({
     config, home, router: opts.router, routerFactory: opts.routerFactory, timing: opts.timing, log, version: opts.version,
-    assignmentRelayFixture: opts.assignmentRelayFixture, rosterAckFixture: opts.rosterAckFixture,
-    testTeamRosterAckFeature: opts.testTeamRosterAckFeature, recoveringOrders: true,
+    recoveringOrders: true,
     onFatal: opts.onFatal,
   });
   daemon.setSupervisorBooting(!opts.noSupervisor);

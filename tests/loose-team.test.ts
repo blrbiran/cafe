@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { TeamSpec } from "@cafe/protocol";
+import { eventRoute, TeamSpec } from "@cafe/protocol";
 import { barista, customer, identity, startDaemon, useCleanup } from "./helpers.ts";
 
 // #196: a team started only from TUIs has no authoritative roster. `to: <team>` used to answer
@@ -18,9 +18,8 @@ describe("loose team addressing (#196)", () => {
 
     const res = await c.ask({ body: "hello team", to: "lab" });
     const view = d.daemon.thread(res.threadId)!;
-    const routed = view.events.find((e) => e.event.type === "order.routed")?.event;
-    expect(routed).toMatchObject({ type: "order.routed" });
-    const decision = (routed as unknown as { decision: { failure?: string; reason: string } }).decision;
+    // v14 L9: a front-door route is known at creation, so `order.created` carries it.
+    const decision = view.events.map((e) => eventRoute(e.event)).find(Boolean)!.decision;
     expect(decision.failure).toBe("loose_team");
     expect(decision.reason).toContain("cafe team sync");
   });
@@ -32,7 +31,7 @@ describe("loose team addressing (#196)", () => {
     const c = await customer(d.addr);
     cleanup.push(() => c.close());
     const res = await c.ask({ body: "hello team", to: "lab" });
-    const routed = d.daemon.thread(res.threadId)!.events.find((e) => e.event.type === "order.routed")?.event;
-    expect((routed as unknown as { decision: { failure?: string } }).decision.failure).toBe("no_orchestrator");
+    const route = d.daemon.thread(res.threadId)!.events.map((e) => eventRoute(e.event)).find(Boolean);
+    expect(route?.decision.failure).toBe("no_orchestrator");
   });
 });

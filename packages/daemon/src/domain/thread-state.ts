@@ -1,4 +1,4 @@
-import { MAX_CLOSED_CHILDREN, MAX_EARLIER_ADDRESSES, orderReplyView, recordedAddresses, type TargetState, type ThreadEnvelope, type ThreadEventBody, type ThreadMeta } from "@cafe/protocol";
+import { eventRoute, MAX_CLOSED_CHILDREN, MAX_EARLIER_ADDRESSES, orderReplyView, recordedAddresses, type TargetState, type ThreadEnvelope, type ThreadEventBody, type ThreadMeta } from "@cafe/protocol";
 import { pushBounded } from "../bounded.ts";
 import { reportPreview } from "./thread-view.ts";
 
@@ -132,12 +132,14 @@ export function applyThreadState(meta: ThreadMeta, env: ThreadEnvelope, addr: (i
       meta.finalReplyAt = undefined;
       meta.closedChildren = undefined;
       meta.finalReplyChildren = undefined;
-      if (ev.type === "order.replaced") {
-        meta.mode = ev.decision.mode;
-        meta.reason = ev.decision.reason;
-        meta.router = ev.decision.router;
+      // A replacement, or (v14 L9) a creation whose route was known, carries the route itself.
+      const route = eventRoute(ev);
+      if (route) {
+        meta.mode = route.decision.mode;
+        meta.reason = route.decision.reason;
+        meta.router = route.decision.router;
         meta.status = "delivering";
-        for (const id of ev.decision.targets) {
+        for (const id of route.decision.targets) {
           if (!meta.targets.includes(id)) meta.targets.push(id);
           setTargetState(id, "pending");
         }

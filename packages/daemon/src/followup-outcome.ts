@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { orderReplyView, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { eventRoute, orderReplyView, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import type { Store } from "./store.ts";
 
 export type HistoricalAnswer = NonNullable<ThreadMeta["followupOutcome"]>["answer"];
@@ -22,7 +22,10 @@ export function emptyFollowupProjection(): FollowupProjectionState {
 export function applyFollowupEvent(state: FollowupProjectionState, env: ThreadEnvelope, addressOf?: (agentId: string) => string | undefined): FollowupProjectionState {
   const ev = env.event;
   if (ev.type === "order.created" || ev.type === "order.replaced") {
-    return { ...state, active: { orderId: ev.order.orderId, turn: ev.order.turn, emptyRoute: false, closed: false } };
+    // A creation that carries its route (v14 L9) knows whether it is empty. A replacement is never an
+    // empty route: an unroutable replacement is refused before anything is written.
+    const route = ev.type === "order.created" ? eventRoute(ev) : undefined;
+    return { ...state, active: { orderId: ev.order.orderId, turn: ev.order.turn, emptyRoute: !!route && route.decision.targets.length === 0, closed: false } };
   }
   const active = state.active;
   if (!active || env.orderId !== active.orderId || active.closed) return state;

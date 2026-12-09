@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { request as httpsPostRequest } from "node:https";
 import { describe, expect, it, vi } from "vitest";
-import type { ThreadEnvelope } from "@cafe/protocol";
+import { eventAssignments, type ThreadEnvelope } from "@cafe/protocol";
 import type { Peer } from "@cafe/protocol/peer";
 import { fingerprintOf } from "../packages/daemon/src/tls/certs.ts";
 import { barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup, tempDir } from "./helpers.ts";
@@ -120,8 +120,8 @@ describe("CA bootstrap", () => {
 
     const queuedBeforeDelivery: Array<string | undefined> = [];
     const worker = await barista(child.addr, identity("cold-recipient"), async (h) => {
-      const assignment = child.daemon.thread(h.order.threadId)?.events.find(({ event }) => event.type === "order.assigned")?.event;
-      const inbox = assignment?.type === "order.assigned" && child.daemon.store.getRecipientAssignment(assignment.assignment.assignmentId);
+      const assignment = child.daemon.thread(h.order.threadId)?.events.flatMap(({ event }) => eventAssignments(event))[0];
+      const inbox = assignment && child.daemon.store.getRecipientAssignment(assignment.assignmentId);
       queuedBeforeDelivery.push(inbox ? inbox.body : undefined);
       await h.ack();
       await h.reply(`checked: ${h.order.body}`);
@@ -132,19 +132,20 @@ describe("CA bootstrap", () => {
     cleanup.push(() => rootCaller.close());
     const outbound = await rootCaller.ask({ body: "check the totals", to: "cold-recipient" });
     const outboundEvents = await untilClosed(rootCaller, outbound.threadId, outbound.orderId);
-    const issued = outboundEvents.find(({ event }) => event.type === "order.assigned");
+    // v14 L9: the assignment is carried by the creation; the recipient holds that same event.
+    const issued = outboundEvents.find(({ event }) => eventAssignments(event).length > 0);
     expect(issued).toBeDefined();
     const recipientEvents = child.daemon.thread(outbound.threadId)?.events ?? [];
-    expect(recipientEvents.find(({ event }) => event.type === "order.assigned")?.eventId).toBe(issued?.eventId);
+    expect(recipientEvents.find(({ event }) => eventAssignments(event).length > 0)?.eventId).toBe(issued?.eventId);
     expect(queuedBeforeDelivery).toEqual(["check the totals"]);
 
     const uplink = (child.daemon as unknown as { uplink: Peer }).uplink;
-    const notify = uplink.notify.bind(uplink);
-    let delayed: ThreadEnvelope | undefined;
-    const hold = vi.spyOn(uplink, "notify").mockImplementation((method, params) => {
-      const env = params as ThreadEnvelope | undefined;
-      if (method === "thread/event" && env?.event.type === "order.delivered") delayed = env;
-      else notify(method, params);
+    // Protocol 4: Host pushes are batched items of `thread/events`.
+    const push = uplink.notifyBatched.bind(uplink);
+    let delayed: string | undefined;
+    const hold = vi.spyOn(uplink, "notifyBatched").mockImplementation((method, item) => {
+      if (method === "thread/events" && (JSON.parse(item) as ThreadEnvelope).event.type === "order.delivered") delayed = item;
+      else push(method, item);
     });
     cleanup.push(() => { hold.mockRestore(); });
     const reordered = await rootCaller.ask({ body: "check a delayed receipt", to: "cold-recipient" });
@@ -152,7 +153,7 @@ describe("CA bootstrap", () => {
     expect(root.daemon.thread(reordered.threadId)?.meta.replies).toEqual([]);
     expect(delayed).toBeDefined();
     hold.mockRestore();
-    notify("thread/event", delayed);
+    push("thread/events", delayed!);
     const replayed = await untilClosed(rootCaller, reordered.threadId, reordered.orderId);
     expect(replayed.filter(({ event }) => event.type === "order.replied")).toHaveLength(1);
     expect(root.daemon.store.pending.list(reordered.threadId)).toEqual([]);

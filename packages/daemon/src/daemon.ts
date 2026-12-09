@@ -46,7 +46,7 @@ import { readProcessGroup } from "./proc/processStart.ts";
 import { canonicalPathOrMissing, readPathGrants, revokeMemberPath, validateMemberPath, type PathGrant } from "./team-paths.ts";
 import { rosterDrift } from "./team-drift.ts";
 import { agentsByMember, isTeamMember, liveRosters, recipientNames, resolveDuty, resolveTeamTarget, teamFrontDoor, teamScope, type TeamView } from "./teams/resolution.ts";
-import { planRosterAck, releaseRosterPins, rosterCursor, rosterKey as rosterKeyOf } from "./teams/roster-store.ts";
+import { releaseRosterPins, rosterKey as rosterKeyOf } from "./teams/roster-store.ts";
 import { RosterBook } from "./services/roster-book.ts";
 import { RootAddresses } from "./services/root-addresses.ts";
 import { LinkTable } from "./services/link-table.ts";
@@ -58,7 +58,6 @@ import {
   CreateOrderParams,
   DEFAULT_CHANNEL,
   CURRENT_FEATURES,
-  RESERVED_ASSIGNMENT_FEATURES,
   HEARTBEAT_INTERVAL_MS,
   HEARTBEAT_MISSES,
   InitializeParams,
@@ -96,6 +95,8 @@ import {
   type RoutingHint,
   ThreadEnvelope,
   type ThreadEventBody,
+  eventAssignments,
+  eventRoute,
   recordedAddresses,
   type ThreadMeta,
   TeamRecord,
@@ -105,10 +106,6 @@ import {
   type TeamRosterEntry,
   type TeamRosterUpdate,
   TeamLaunchSpec,
-  TeamRosterAckRequest,
-  type TeamRosterAckResult,
-  TeamRosterStateRequest,
-  type TeamRosterStateResult,
   renderTeamPlaybook,
   SUBTHREAD_REPLY_CHARS,
   canonicalJson,
@@ -119,7 +116,6 @@ import { type CafeConfig, diffConfig, loadConfig, saveConfig } from "./config.ts
 import { identityOf, orderKeywords } from "./hints.ts";
 import { ObserverDigests } from "./services/observer-digest.ts";
 import { Retention } from "./services/retention.ts";
-import { RosterCas } from "./services/roster-cas.ts";
 import { RoutingHints } from "./services/routing-hints.ts";
 import { Registry } from "./registry.ts";
 import { LlmRouter, RulesRouter, piComplete, type Router } from "./router.ts";
@@ -137,6 +133,14 @@ const PERSON_LABELS = new Set(["cli", "web"]);
 const rosterKey = rosterKeyOf;
 const OwnershipKey = AgentIdentity.shape.resumeAgentId.unwrap().regex(/^[0-9a-f]{64}$/);
 const ownershipDigest = (key: string): string => createHash("sha256").update(key).digest("hex");
+/** The route of an Order that a person must answer (an escalation back to the human). */
+const HUMAN_ROUTE: RoutingDecision = { targets: [], mode: "unicast", reason: "escalate to the person in the original conversation", router: "explicit", candidates: [], needsHuman: true };
+/** A shared assignment is a public reference: no body, and the reference schema's exact shape. */
+const isPublicReference = (assignment: unknown): boolean =>
+  !(typeof assignment === "object" && assignment !== null && "body" in assignment) && OrderAssignmentReference.safeParse(assignment).success;
+/** A shared route (v14 L9): no private per-target variants, and only public assignment references. */
+const publicRoute = (event: ThreadEventBody): boolean =>
+  !eventRoute(event)?.decision.variants && eventAssignments(event).every(isPublicReference);
 
 function loadOperatorDigest(home: string, store: Store, log?: (message: string) => void): string {
   const file = join(home, "operator.key");
@@ -201,16 +205,10 @@ export interface DaemonOptions {
   router?: Router;
   /** Build the LLM router for a configured model (tests inject a fake). */
   routerFactory?: (model: string) => Promise<Router>;
-  /** Enable reserved strict relay capabilities only in isolated acceptance fixtures. */
-  assignmentRelayFixture?: boolean;
-  /** Enable the reserved Root roster CAS API in isolated acceptance tests. */
-  rosterAckFixture?: boolean;
   /** Override the timing constants (tests). */
   timing?: Partial<Timing>;
   /** A managed startup has not yet run the local legacy Order recovery pass. */
   recoveringOrders?: boolean;
-  /** Explicit test-fixture override; production config cannot enable the reserved CAS capability. */
-  testTeamRosterAckFeature?: boolean;
   log?: (msg: string) => void;
 }
 
@@ -537,7 +535,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * authoritative and children replicate; rosters survive a restart and the Root replays them.
    */
   readonly rosterBook: RosterBook;
-  private readonly testTeamRosterAckFeature: boolean;
 
   /** Root side: connected child Daemons by host. */
   private children = new Map<string, Peer>();
@@ -557,13 +554,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private rootDisplayName?: string;
   /** Features the connected Root advertises (v4-12); absent/empty = an older Root. */
   private rootFeatures: string[] = [];
-  /** Reserved assignment relay protocol is available only to explicit fixture instances. */
-  private readonly assignmentRelayFixture: boolean;
-  private readonly rosterAckFixture: boolean;
-  /** One log line while a roster cannot be published to an old Root (v4-12 D8). */
 
   /** Round 92 (#319 v9 S3): routing hints — own, the Root's, and the Root's push to children. */
   readonly hints: RoutingHints;
+  /** Child side (Round 98): roster key → the revision the Root acknowledged; and publications in flight. */
+  private readonly rosterAcked = new Map<string, number>();
+  private readonly rosterInFlight = new Map<string, Promise<void>>();
 
   /**
    * Direct links between Daemons, used only while the Root is offline (ADR-0004). Round 92 (#319 v9
@@ -574,8 +570,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private backfill = new Map<string, number>();
   /** Round 92 (#319 v9 S2): search, the search/participant backfills and the daily prune timer. */
   readonly retention: Retention;
-  /** Round 92 (#319 v9 S5a): child-side roster publication with compare-and-swap. */
-  readonly rosterCas: RosterCas;
   private stagingTimer?: ReturnType<typeof setInterval>;
   /** Round 92 (#319 v9 S1): the per-channel observer digests and their persisted cursors. */
   readonly digests: ObserverDigests;
@@ -585,8 +579,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.recoveringOrders = opts.recoveringOrders ?? false;
     this.config = opts.config;
     this.version = opts.version ?? "dev";
-    this.assignmentRelayFixture = opts.assignmentRelayFixture === true;
-    this.rosterAckFixture = opts.rosterAckFixture === true;
     this.isRoot = opts.config.mode === "root";
     this.host = opts.config.host;
     this.displayName = opts.config.displayName ?? opts.config.host;
@@ -606,7 +598,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.facts = this.store.orderFacts;
     try {
       this.operatorKeyDigest = loadOperatorDigest(opts.home, this.store, opts.log ?? ((m) => console.error(`[cafe] ${m}`)));
-      this.testTeamRosterAckFeature = opts.testTeamRosterAckFeature === true;
       this.hostId = this.store.hosts.getHostIdentityByHost(this.host)?.hostId ?? this.host;
       this.rootHostId = this.isRoot ? this.hostId : this.store.getKv<string>("rootHostId");
       this.rootBindings = new Map((this.store.getKv<HostIdentity[]>("rootHostBindings") ?? []).map((binding) => [binding.hostId, binding]));
@@ -706,12 +697,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         stopped: () => this.stopped,
         log: (message) => this.log(message),
         intervalMs: () => this.timing.hintsIntervalMs,
-      });
-      this.rosterCas = new RosterCas({
-        kv: { get: (key) => this.store.getKv(key), set: (key, value) => this.store.setKv(key, value) },
-        rootSupports: (feature) => this.rootSupports(feature),
-        uplinkIs: (peer) => this.rootOnline && this.uplink === peer,
-        log: (message) => this.log(message),
       });
       this.retention = new Retention({
         store: this.store,
@@ -1020,15 +1005,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** What this Daemon can do on the wire (v4-12). An older peer advertises nothing. */
   features(): readonly string[] {
-    const features = [...CURRENT_FEATURES];
-    if (this.testTeamRosterAckFeature) features.push("team-roster-ack-v1");
-    if (this.assignmentRelayFixture) {
-      features.push(RESERVED_ASSIGNMENT_FEATURES[0]);
-      if ([...this.local.values()].some((agent) => agent.durableAssignments === true)) {
-        features.push(RESERVED_ASSIGNMENT_FEATURES[1]);
-      }
-    }
-    return features;
+    return CURRENT_FEATURES;
   }
 
   /** Features the connected Root advertises; the Root itself always supports everything (v4-12). */
@@ -1039,11 +1016,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** Round 97: a Root handshake happened (the Root's feature list arrived); a Root is always "handshaken". */
   private get rootHandshaken(): boolean {
     return this.isRoot || this.rootFeatures.length > 0;
-  }
-
-  /** True when the connected Root advertises every feature in `need` (an absent list = none). */
-  private rootSupports(...need: string[]): boolean {
-    return this.isRoot || need.every((f) => this.rootFeatures.includes(f));
   }
 
   routerStatus(): { router: string; model?: string; error?: string; routerLoading?: true } {
@@ -1956,9 +1928,44 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return this.rosterOwners()[key];
   }
 
-  /** Root delivery cannot be called complete until the Root acknowledges a revision/hash CAS. */
+  /**
+   * Round 98 (#319 v14 A): a child's roster is published when the Root answered its `team/upsert`
+   * for the current revision (the answer leaves the Root after its group committed). One writer per
+   * roster (the Host that owns the directory) and a revision that only grows: no CAS is needed.
+   */
   teamPublishPending(rosterDir: string): boolean {
-    return !this.isRoot && this.rosterCas.publishPending(rosterDir);
+    if (this.isRoot) return false;
+    const keys = this.rosterKeysIn(rosterDir);
+    return !keys.length || keys.some((key) => (this.rosterAcked.get(key) ?? -1) < (this.rosterBook.get(key)?.revision ?? 0));
+  }
+
+  /** Wait (bounded) for this directory's in-flight publications, so a sync can report the Root's answer. */
+  async rosterPublished(rosterDir: string, timeoutMs = this.timing.ackTimeoutMs): Promise<void> {
+    const pending = this.rosterKeysIn(rosterDir).map((key) => this.rosterInFlight.get(key)).filter((p): p is Promise<void> => !!p);
+    if (!pending.length) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([Promise.all(pending), new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); })]);
+    clearTimeout(timer);
+  }
+
+  private rosterKeysIn(rosterDir: string): string[] {
+    const dir = canonicalPathOrMissing(rosterDir);
+    return Object.entries(this.rosterOwners()).filter(([, path]) => canonicalPathOrMissing(path) === dir).map(([key]) => key);
+  }
+
+  /** Child side: send one of this Host's roster records to the Root and remember the revision it acknowledged. */
+  private publishToRoot(team: TeamRecord | undefined, peer = this.uplink): void {
+    if (!team || this.isRoot || !this.rootOnline || !peer || peer.isClosed) return;
+    const key = rosterKey(team);
+    const revision = team.revision ?? 0;
+    const sent: Promise<void> = peer.request<{ revision?: number }>(Methods.teamUpsert, { team }, this.timing.ackTimeoutMs)
+      .then((answer) => {
+        if ((answer?.revision ?? -1) < revision) return this.log(`roster ${team.team}: the Root holds revision ${answer?.revision ?? "none"}, not ${revision}`);
+        this.rosterAcked.set(key, Math.max(this.rosterAcked.get(key) ?? -1, revision));
+      })
+      .catch((err: Error) => this.log(`roster ${team.team} was not acknowledged by the Root (${err.message}); it is sent again on reconnect`))
+      .finally(() => { if (this.rosterInFlight.get(key) === sent) this.rosterInFlight.delete(key); });
+    this.rosterInFlight.set(key, sent);
   }
 
   /**
@@ -2189,54 +2196,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (this.isRoot) for (const child of this.children.values()) if (child !== from) child.notify(Methods.teamUpsert, { team: next });
   }
 
-  private rosterState(peer: Peer, raw: unknown): TeamRosterStateResult {
-    if (!this.isRoot) throw new RpcError("not_root", "this daemon is not the Root");
-    if (peer.meta.kind !== "daemon" || !peer.hostIdentity || !peer.meta.host || peer.isClosed ||
-        !peer.meta.hostReady || this.children.get(peer.meta.host) !== peer) {
-      throw new RpcError("bad_identity", "roster state requires an authenticated Host connection");
-    }
-    const parsed = TeamRosterStateRequest.safeParse(raw);
-    if (!parsed.success) throw new RpcError("bad_request", parsed.error.message);
-    const state = rosterCursor(this.rosterBook.values(), parsed.data.rosterRootId, peer.hostIdentity!.hostId);
-    return { rosterRootId: parsed.data.rosterRootId, revision: state.revision, contentHash: state.contentHash };
-  }
-
-  /** Root-side durable compare-and-swap. The authenticated peer identity, never request data, owns the roster. */
-  private acknowledgeRoster(peer: Peer, raw: unknown): TeamRosterAckResult {
-    if (!this.isRoot) throw new RpcError("not_root", "this daemon is not the Root");
-    if (peer.meta.kind !== "daemon" || !peer.hostIdentity || !peer.meta.host || peer.isClosed ||
-        !peer.meta.hostReady || this.children.get(peer.meta.host) !== peer) {
-      throw new RpcError("bad_identity", "roster acknowledgment requires an authenticated Host connection");
-    }
-    const parsed = TeamRosterAckRequest.safeParse(raw);
-    if (!parsed.success) throw new RpcError("bad_request", parsed.error.message);
-    const request = parsed.data;
-    const host = peer.meta.host as string;
-    if (request.roster.host !== host || request.roster.rosterRootId !== request.rosterRootId ||
-        request.roster.revision !== request.revision || request.roster.contentHash !== request.contentHash) {
-      throw new RpcError("bad_identity", "roster identity, Host, revision, or content hash does not match the authenticated request");
-    }
-    if (request.tombstones.some((record) => record.host !== host || record.rosterRootId !== request.rosterRootId)) {
-      throw new RpcError("bad_identity", "roster tombstones must belong to this authenticated Host and rosterRootId");
-    }
-
-    const plan = planRosterAck(this.rosterBook.view, request, host, peer.hostIdentity.hostId);
-    if (plan.kind === "invalid") throw new RpcError("bad_request", plan.message);
-    if (plan.kind === "answer") return plan.result;
-    const { next, changed } = plan;
-
-    // Persist the complete upsert+tombstone set before mutating memory or returning an acknowledgment.
-    this.rosterBook.replace(next);
-    for (const item of changed) {
-      this.noteChannelConflict(item.next);
-      this.notifyRosterChange(item.previous, item.next);
-      for (const child of this.children.values()) {
-        child.notify(Methods.teamUpsert, { team: item.next });
-      }
-    }
-    return plan.result;
-  }
-
   /** Find the nearest recorded roster owner for implicit sync when the file cannot be read. */
   savedRosterAncestor(start: string): string | undefined {
     const owners = this.rosterOwners();
@@ -2418,10 +2377,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const revision = Math.max(Date.now(), (current?.revision ?? 0) + 1);
     const team: TeamRecord = { team: rec.team, host: rec.host, channel: rec.teamChannel, members: [...members, member], revision, authoritative: false };
     this.storeTeam(team, undefined, { skipAgentId: rec.agentId });
-    if (!this.isRoot && this.rootOnline) {
-      const saved = this.rosterBook.get(key);
-      if (saved) this.uplink!.notify(Methods.teamUpsert, { team: saved });
-    }
+    this.publishToRoot(this.rosterBook.get(key));
   }
 
   /**
@@ -2500,7 +2456,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     let result: Awaited<ReturnType<NonNullable<Daemon["supervisor"]>["relocateTeam"]>>;
     try {
       result = await this.supervisor.relocateTeam({
-        rosterRootId: pending?.rosterRootId ?? this.rosterCas.rootIdFor(source),
+        rosterRootId: pending?.rosterRootId ?? createHash("sha256").update(source).digest("hex"),
         ownerKey, fromPath: source, toPath: destination, committedHash, targetHash, targetSpec: team,
         quarantineSource: () => this.quarantineTeamRoster(source),
       });
@@ -2509,6 +2465,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     if (result.pending.length) return { relocated: false, pending: result.pending, publishPending: false };
     await this.recoverTeamRelocation();
+    await this.rosterPublished(destination);
     return { relocated: true, pending: [], publishPending: this.teamPublishPending(destination) };
   }
 
@@ -2532,10 +2489,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.store.setKv("rosterOwners", { ...owners, [relocation.ownerKey]: relocation.toPath });
     }
     for (const grant of readPathGrants(this.store)) if (grant.rosterRoot === relocation.fromPath && grant.state !== "revoked") revokeMemberPath(this.store, grant.grantId);
-    const ids = this.store.getKv<Record<string, string>>("rosterRootIds") ?? {};
-    const { [relocation.fromPath]: _sourceId, ...otherIds } = ids;
-    this.store.setKv("rosterRootIds", { ...otherIds, [relocation.toPath]: relocation.rosterRootId });
-    this.rosterCas.relocated(relocation.rosterRootId, relocation.toPath);
     this.publishRoster(relocation.toPath, relocation.targetSpec, relocation.id);
     this.supervisor!.completeTeamRelocation(relocation.id);
   }
@@ -2575,20 +2528,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         this.store.setKv("rosterOwners", Object.fromEntries(owners));
       }
     }
-    const useRosterCas = !this.isRoot && this.testTeamRosterAckFeature;
-    const renamedRecords = useRosterCas
-      ? [...owners].filter(([oldKey, directory]) => oldKey !== key && directory === canonical)
-        .map(([oldKey]) => this.rosterBook.get(oldKey)).filter((record): record is TeamRecord => !!record && !record.removed)
-      : [];
     try {
       this.supervisor?.commitRosterWriteScopes(canonical, team);
     } catch (err) {
       throw new RpcError("bad_request", (err as Error).message);
-    }
-    for (const old of renamedRecords) {
-      const oldKey = rosterKey(old);
-      owners.delete(oldKey);
-      this.storeTeam({ ...old, members: [], removed: true, revision: Math.max(Date.now(), (old.revision ?? 0) + 1) });
     }
     owners.set(key, canonical);
     this.store.setKv("rosterOwners", Object.fromEntries(owners));
@@ -2599,15 +2542,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (record.mode !== "tui" || record.team !== team.name || record.teamChannel !== team.channel) continue;
       try { this.checkTuiLaunch(record); } catch { this.agents.get(record.agentId)?.close(); }
     }
-    if (!this.isRoot) {
-      const saved = this.rosterBook.get(key);
-      if (saved && useRosterCas) {
-        const rosterRootId = this.rosterCas.prepare(canonical, saved, renamedRecords);
-        if (this.rootOnline && this.uplink && this.rootSupports("team-roster-ack-v1")) void this.rosterCas.sync(this.uplink, rosterRootId);
-      } else if (saved && this.rootOnline) {
-        this.uplink!.notify(Methods.teamUpsert, { team: saved });
-      }
-    }
+    this.publishToRoot(this.rosterBook.get(key));
     this.log(`roster ${team.name} published from ${rosterDir}`);
   }
 
@@ -2747,10 +2682,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.storeTeam({ ...t, members: [], removed: true, revision: Math.max(Date.now(), (t.revision ?? 0) + 1) }, from, { requireDurable: host === this.host });
       if (this.rosterBook.get(key)?.removed) removed++;
       // A child cannot broadcast to the network; the Root stores the tombstone and re-broadcasts it.
-      if (!this.isRoot && this.rootOnline) {
-        const saved = this.rosterBook.get(key);
-        if (saved) this.uplink!.notify(Methods.teamUpsert, { team: saved });
-      }
+      this.publishToRoot(this.rosterBook.get(key));
     }
     // #195: remove the rosterOwner pins for this team's directories, so remove-then-rebuild in the
     // same directory is possible instead of being refused forever by a stale pin.
@@ -3569,7 +3501,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // Capture the preceding turn before creating the new turn resets this metadata.
     const answeredBefore = prior ? turnResponders(prior) : [];
     const priorTargets = prior ? (prior.targetStates?.length ? prior.targetStates.map((s) => s.agentId) : prior.targets) : [];
-    const routeNew = () => this.route(order, { isFollowUp: !!prior, responders: answeredBefore, priorTargets }, p.broadcast ?? false);
+    const followUpRoute = { isFollowUp: !!prior, responders: answeredBefore, priorTargets };
+    const routeNew = () => this.route(order, followUpRoute, p.broadcast ?? false);
     let acceptedReplacement: RoutingDecision | undefined;
     let replacementDeadlineAt: number | undefined;
     const assertReplacementCaller = () => {
@@ -3593,16 +3526,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const customerPeer = peer && !peer.meta.party ? peer : undefined;
     const actor: EventActor | undefined = principal ? { kind: principal.kind, principalId: principal.principalId } : undefined;
     let created: OrderAssignmentDelivery["creation"];
+    let known: RoutingDecision | undefined;
+    let carried: ReturnType<Daemon["carryRoute"]> | undefined;
     const assignments = new Map<string, OrderAssignmentDelivery>();
     if (replacing && acceptedReplacement) {
       const { variants, ...decision } = acceptedReplacement;
       const prepared = decision.targets.map((agentId) => this.prepareAssignment(order, agentId, variants, replacementDeadlineAt!));
-      for (const { assignment } of prepared) {
-        if (assignment.relayMode === "strict") {
-          await this.preflightAssignmentRoute({ threadId: order.threadId, orderId: order.orderId, assignmentId: assignment.assignmentId,
-            agentId: assignment.targetAgentId, targetHostId: assignment.targetHostId, ownerHostId: this.hostId });
-        }
-      }
       assertReplacementCaller();
       const current = this.tracking.get(replacing.order.orderId);
       const liveTurn = this.metas.get(threadId)?.orderId;
@@ -3642,7 +3571,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
     } else {
       if (peer) this.subscribe(order.threadId, peer);
-      created = this.emitEvent(order, { type: "order.created", order }, { actor });
+      // v14 L9: a route that needs no router is known now; the creation carries it and the initial
+      // assignments (one event instead of created + routed + one assigned per target). Otherwise the
+      // creation goes first, so the Thread shows "routing" and can be cancelled while the router works.
+      known = needsHuman ? HUMAN_ROUTE : explicit ?? this.routeKnown(order, followUpRoute, p.broadcast ?? false);
+      carried = known ? this.carryRoute(order, known) : undefined;
+      created = this.localEnvelope(order, { type: "order.created", order, ...carried?.fields }, actor);
+      for (const assignment of carried?.references ?? []) assignments.set(assignment.targetAgentId, this.assignmentProof(assignment, created, created));
     }
     const t: Tracking = {
       order,
@@ -3653,35 +3588,41 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       timers: new Map(),
     };
     this.tracking.set(order.orderId, t);
+    if (!replacing) {
+      // v14 L9 (review #13): tracking exists before the creation is written, so the route it carries
+      // and anything a pending event replays on it (an early rejection) reach the Order's state.
+      try {
+        this.recordEvent(created, {});
+      } catch (error) {
+        if (this.tracking.get(order.orderId) === t) this.tracking.delete(order.orderId);
+        if (!this.recorded(order.threadId, created.eventId)) carried?.discard();
+        throw error;
+      }
+    }
 
-    const decision: RoutingDecision = needsHuman
-      ? { targets: [], mode: "unicast", reason: "escalate to the person in the original conversation", router: "explicit", candidates: [], needsHuman: true }
-      : acceptedReplacement ?? explicit ?? await routeNew();
-    const { variants, ...publicDecision } = decision;
+    const decision: RoutingDecision = acceptedReplacement ?? known ?? await this.routeByRouter(order, p.broadcast ?? false);
+    const { variants: _variants, ...publicDecision } = decision;
     const result = { orderId: order.orderId, threadId: order.threadId, decision: publicDecision };
     if (t.state.status !== "open") return result;
-    const defaultMs = order.kind === "notice" || decision.mode !== "unicast" ? this.timing.broadcastDeadlineMs : this.timing.unicastDeadlineMs;
-    // #181: only the *default* unicast window is idle-based; an explicit deadlineMs is the caller's
-    // absolute bound, and the hard cap still applies to both.
-    const idleMs = decision.mode === "unicast" ? (this.timing.deadlineIdleMs ?? defaultMs) : defaultMs;
-    const hardMs = this.timing.deadlineHardMs;
-    const hardDeadlineAt = order.createdAt + (hardMs ?? Number.POSITIVE_INFINITY);
-    const deadlineAt = Math.min(order.createdAt + (order.deadlineMs ?? idleMs), hardDeadlineAt);
-    // The route (with its private per-target variants) is seeded here; the routed event that goes
-    // on the wire carries only the public decision. A replacement carries its route in its own
-    // creation event and emits no routed event.
+    const { deadlineAt, hardDeadlineAt } = this.routeDeadlines(order, decision);
+    // The route (with its private per-target variants) is seeded here; the event that goes on the
+    // wire carries only the public decision. A replacement, or a creation whose route was known,
+    // carries its route itself; only a route the router decided is a separate `order.routed`.
     t.state = {
       ...t.state,
       decision,
-      candidates: [...decision.candidates],
-      targets: new Map([...decision.targets].map((id) => [id, "pending" as const])),
+      candidates: known ? t.state.candidates : [...decision.candidates],
+      // A route the creation carried was folded into the state when it was recorded (with anything
+      // replayed on it); keep those target phases.
+      targets: known ? t.state.targets : new Map([...decision.targets].map((id) => [id, "pending" as const])),
       hardDeadlineAt,
       deadlineAt,
     };
     t.armedDeadlineAt = undefined;
-    if (!acceptedReplacement) {
-      if (variants) this.store.ownerDelivery.put("variants", order.orderId, order.threadId, variants);
-      this.emitEvent(order, { type: "order.routed", decision: publicDecision, deadlineAt });
+    if (!acceptedReplacement && !known) {
+      const carried = this.carryRoute(order, decision, { assign: Date.now() < deadlineAt });
+      const routed = this.emitEvent(order, { type: "order.routed", ...carried.fields });
+      for (const assignment of carried.references) assignments.set(assignment.targetAgentId, this.assignmentProof(assignment, created, routed));
     }
     if (needsHuman) {
       this.orderInput(t, { kind: "command", command: "finish", status: "done" });
@@ -3839,18 +3780,25 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       history: [{ from: meta.from.address, agentId: meta.from.id, role: "barista", text: compactHistoryText(meta.clarification.question) }],
     };
     if (!this.isRoot && !this.rootOnline) this.markBackfill(threadId);
-    const created = this.emitEvent(order, { type: "order.created", order }, { actor });
+    // v14 L9: the answer's route is its requester; the creation carries it and the assignment.
+    const carried = this.carryRoute(order, decision, { deadlineAt: order.createdAt + this.timing.unicastDeadlineMs });
+    const created = this.localEnvelope(order, { type: "order.created", order, ...carried.fields }, actor);
+    try {
+      this.recordEvent(created, {});
+    } catch (error) {
+      if (!this.recorded(threadId, created.eventId)) carried.discard();
+      throw error;
+    }
     const tracking: Tracking = {
       order,
       creation: created,
-      assignments: new Map(),
-      state: initialOrderState(order, { decision, targets: [requesterId], deadlineAt: order.createdAt + this.timing.unicastDeadlineMs }),
+      assignments: new Map(carried.references.map((assignment) => [assignment.targetAgentId, this.assignmentProof(assignment, created, created)])),
+      state: initialOrderState(order, { decision, targets: [requesterId], deadlineAt: carried.fields.deadlineAt }),
       timers: new Map(),
     };
     this.tracking.set(order.orderId, tracking);
     this.armDeadline(tracking);
     this.armAck(tracking, requesterId);
-    this.emitEvent(order, { type: "order.routed", decision, deadlineAt: tracking.state.deadlineAt });
     this.dispatch(tracking, requesterId);
     return { orderId: order.orderId, threadId, decision };
   }
@@ -3867,9 +3815,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const previous = this.tracking.get(answer.orderId);
     if (previous) this.finishTracking(previous, "failed");
     const assignments = new Map<string, OrderAssignmentDelivery>();
-    for (const env of this.store.readOrderEvents(meta.file, answer.orderId)) {
-      if (env.event.type !== "order.assigned") continue;
-      const reference = OrderAssignmentReference.safeParse(env.event.assignment);
+    for (const env of this.store.readOrderEvents(meta.file, answer.orderId)) for (const recorded of eventAssignments(env.event)) {
+      const reference = OrderAssignmentReference.safeParse(recorded);
       if (!reference.success) continue;
       const assignment = reference.data;
       assignments.set(assignment.targetAgentId, {
@@ -3999,6 +3946,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private async route(order: Order, followUp: { isFollowUp?: boolean; responders?: string[]; priorTargets?: string[] } = {}, broadcast = false): Promise<RoutingDecision> {
+    return this.routeKnown(order, followUp, broadcast) ?? await this.routeByRouter(order, broadcast);
+  }
+
+  /**
+   * Round 98 (#319 v14 L9): every route that needs no router — escalation, a follow-up, `to:`, a
+   * broadcast, a team's front door — decided synchronously, so the creation event can carry it.
+   * `undefined` means the router must decide (`routeByRouter`).
+   */
+  private routeKnown(order: Order, followUp: { isFollowUp?: boolean; responders?: string[]; priorTargets?: string[] } = {}, broadcast = false): RoutingDecision | undefined {
     if (order.escalate) return this.routeEscalation(order, broadcast);
     const candidates = this.eligible(order);
     // #121: a follow-up may go back to the agent that answered it. `eligible()` excludes
@@ -4068,6 +4024,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const owner = owners[0];
       if (owner) return frontDoorDecision(owner.team, teamFrontDoor(this.teamView(), owner, order.from));
     }
+    return undefined;
+  }
+
+  /** The router's decision (the LLM or rules router, or the Root's): the only route that waits. */
+  private async routeByRouter(order: Order, broadcast: boolean): Promise<RoutingDecision> {
+    const candidates = this.eligible(order);
     await this.routerReady();
     if (this.router.name === "rules" && this.config.router.fallback === "root" && !this.isRoot && this.rootOnline) {
       try {
@@ -4296,14 +4258,52 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return binding?.state === "enrolled" ? binding.hostId : undefined;
   }
 
-  private assignmentRelayMode(_host: string): "compat" | "strict" {
-    return this.assignmentRelayFixture && this.tlsContext?.network ? "strict" : "compat";
-  }
-
   /** #187: the body this target was delivered — its per-target variant if one was recorded. */
   private textShownTo(order: Order, agentId: string): string {
     const variants = order.variants ?? this.store.ownerDelivery.get<Record<string, string>>("variants", order.orderId, order.threadId);
     return variants?.[agentId] ?? order.body;
+  }
+
+  /** Whether this Host holds the event (its Thread may not exist yet). */
+  private recorded(threadId: string, eventId: string): boolean {
+    const file = this.metaOf(threadId)?.file;
+    return !!file && !!this.store.findEventById(file, eventId);
+  }
+
+  /** #181: the default unicast window is idle-based; an explicit deadlineMs is absolute; the hard cap bounds both. */
+  private routeDeadlines(order: Order, decision: RoutingDecision): { deadlineAt: number; hardDeadlineAt: number } {
+    const defaultMs = order.kind === "notice" || decision.mode !== "unicast" ? this.timing.broadcastDeadlineMs : this.timing.unicastDeadlineMs;
+    const idleMs = decision.mode === "unicast" ? (this.timing.deadlineIdleMs ?? defaultMs) : defaultMs;
+    const hardDeadlineAt = order.createdAt + (this.timing.deadlineHardMs ?? Number.POSITIVE_INFINITY);
+    return { deadlineAt: Math.min(order.createdAt + (order.deadlineMs ?? idleMs), hardDeadlineAt), hardDeadlineAt };
+  }
+
+  /**
+   * Round 98 (#319 v14 L9): the route and initial assignments one event carries. Private parts (the
+   * per-target variants, a per-target payload) go to `ownerDelivery` first, as the replacement path
+   * does; the event carries the public decision and references. A target without a Host binding gets
+   * no assignment here; `dispatch` then fails it as it always has.
+   */
+  private carryRoute(order: Order, decision: RoutingDecision, opts: { assign?: boolean; deadlineAt?: number } = {}): { fields: { decision: RoutingDecision; deadlineAt: number; assignments?: OrderAssignmentReference[] }; references: OrderAssignmentReference[]; discard(): void } {
+    const { variants, ...publicDecision } = decision;
+    const deadlineAt = opts.deadlineAt ?? this.routeDeadlines(order, decision).deadlineAt;
+    const assign = opts.assign ?? true;
+    if (variants) this.store.ownerDelivery.put("variants", order.orderId, order.threadId, variants);
+    const references: OrderAssignmentReference[] = [];
+    for (const agentId of assign ? decision.targets : []) {
+      const recipient = this.registry.get(agentId);
+      if (!recipient || !this.assignmentTargetHostId(recipient.host)) continue;
+      const { assignment, order: payload } = this.prepareAssignment(order, agentId, variants, deadlineAt);
+      if (payload !== order) this.store.ownerDelivery.put("assignment", assignment.assignmentId, order.threadId, payload);
+      references.push(assignment);
+    }
+    // Review (Round 98 #2): if the event that carries this route fails to commit, its private records
+    // would never be read; `discard` drops them.
+    const discard = () => {
+      if (variants) this.store.ownerDelivery.remove("variants", order.orderId, order.threadId);
+      for (const { assignmentId } of references) this.store.ownerDelivery.remove("assignment", assignmentId, order.threadId);
+    };
+    return { fields: { decision: publicDecision, deadlineAt, ...(references.length ? { assignments: references } : {}) }, references, discard };
   }
 
   private prepareAssignment(order: Order, agentId: string, variants: Record<string, string> | undefined, deadlineAt: number): { assignment: OrderAssignmentReference; order: Order } {
@@ -4314,7 +4314,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const assignment = {
       assignmentId: ulid(), targetAgentId: agentId, targetHostId,
       bodyHash: assignmentHash(targetOrder, agentId, targetHostId),
-      relayMode: this.assignmentRelayMode(recipient.host),
       deadlineAt,
     };
     return { assignment, order: targetOrder };
@@ -4362,25 +4361,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     const targetHostId = this.assignmentTargetHostId(rec.host);
     if (!targetHostId) return this.orderInput(t, { kind: "command", command: "fail-target", agentId, reason: "no authenticated Host binding for assignment target", emit: true });
-    const change = this.prepareOwnerAssignment(t, agentId, targetHostId, this.assignmentRelayMode(rec.host));
-    const { assignment, order } = change;
-    if (assignment.relayMode === "strict") {
-      void this.preflightAssignmentRoute({ threadId: order.threadId, orderId: order.orderId, assignmentId: assignment.assignmentId,
-        agentId, targetHostId, ownerHostId: this.hostId }).then(() => this.commitAssignment(t, change)).catch((error: Error) => {
-        if (this.pendingAssignmentTarget(t, agentId) && !t.assignments.has(agentId) && !t.uncertainAssignments?.has(agentId)) {
-          this.orderInput(t, { kind: "command", command: "fail-target", agentId, reason: error.message, emit: true });
-        }
-      });
-      return;
-    }
-    this.commitAssignment(t, change);
+    this.commitAssignment(t, this.prepareOwnerAssignment(t, agentId, targetHostId));
   }
 
-  private prepareOwnerAssignment(t: Tracking, agentId: string, targetHostId: string, relayMode: OrderAssignmentReference["relayMode"]): OwnerAssignmentChange {
+  private prepareOwnerAssignment(t: Tracking, agentId: string, targetHostId: string): OwnerAssignmentChange {
     const order = this.forTarget(t.order, agentId, t.state.decision?.variants ?? t.order.variants);
     return { order, creationEventId: t.creation.eventId, assignment: {
       assignmentId: ulid(), targetAgentId: agentId, targetHostId,
-      bodyHash: assignmentHash(order, agentId, targetHostId), relayMode,
+      bodyHash: assignmentHash(order, agentId, targetHostId),
       ...(t.state.deadlineAt ? { deadlineAt: t.state.deadlineAt } : {}),
     } };
   }
@@ -4402,10 +4390,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const rec = this.registry.get(agentId);
     if (!rec || this.assignmentTargetHostId(rec.host) !== assignment.targetHostId) {
       return this.orderInput(t, { kind: "command", command: "fail-target", agentId, reason: "assignment target changed before commit", emit: true });
-    }
-    if (assignment.relayMode === "strict" && (assignment.deadlineAt !== t.state.deadlineAt ||
-        assignmentHash(this.forTarget(t.order, agentId, t.state.decision?.variants ?? t.order.variants), agentId, assignment.targetHostId) !== assignment.bodyHash)) {
-      return this.orderInput(t, { kind: "command", command: "fail-target", agentId, reason: "assignment payload or deadline changed during preflight", emit: true });
     }
 
     const env = this.localEnvelope(t.order, { type: "order.assigned", assignment });
@@ -4449,106 +4433,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return { ...rest, history, body: variants?.[agentId] ?? order.body };
   }
 
-  /** Body-free check used on every strict hop before the private Order payload is sent. */
-  private async preflightAssignmentRoute(p: { threadId: string; orderId: string; assignmentId: string; agentId: string; targetHostId: string; ownerHostId: string }): Promise<{ ready: true; features: string[] }> {
-    if (!this.assignmentRelayFixture || !this.tlsContext?.network) throw new RpcError("unsupported_capability", "strict assignment relay requires the TLS fixture contract");
-    const rec = this.registry.get(p.agentId);
-    if (!rec || this.assignmentTargetHostId(rec.host) !== p.targetHostId) throw new RpcError("assignment_unavailable", "strict assignment target changed");
-    if (rec.host === this.host) {
-      if (!this.agents.has(p.agentId) || this.local.get(p.agentId)?.durableAssignments !== true) {
-        throw new RpcError("unsupported_capability", "the exact target Agent does not support durable assignment receipts");
-      }
-      return { ready: true, features: [RESERVED_ASSIGNMENT_FEATURES[1]] };
-    }
-    const request = { threadId: p.threadId, orderId: p.orderId, assignmentId: p.assignmentId, agentId: p.agentId, targetHostId: p.targetHostId, ownerHostId: p.ownerHostId };
-    if (this.isRoot) {
-      const child = this.children.get(rec.host);
-      if (!child || !child.meta.features?.includes(RESERVED_ASSIGNMENT_FEATURES[0])) throw new RpcError("unsupported_capability", "target Host does not support strict assignment relay");
-      return await child.request(Methods.assignmentPreflight, request, this.timing.ackTimeoutMs);
-    }
-    if (this.rootOnline) {
-      if (!this.rootFeatures.includes(RESERVED_ASSIGNMENT_FEATURES[0]) || !this.uplink) throw new RpcError("unsupported_capability", "Root does not support strict assignment relay");
-      return await this.uplink.request(Methods.assignmentPreflight, request, this.timing.ackTimeoutMs);
-    }
-    const link = await this.link(rec.host);
-    if (!link.meta.features?.includes(RESERVED_ASSIGNMENT_FEATURES[0])) throw new RpcError("unsupported_capability", "direct Host does not support strict assignment relay");
-    return await link.request(Methods.assignmentPreflight, request, this.timing.ackTimeoutMs);
-  }
-
-  private async answerAssignmentPreflight(peer: Peer, p: { threadId: string; orderId: string; assignmentId: string; agentId: string; targetHostId: string; ownerHostId: string }): Promise<{ ready: true; features: string[] }> {
-    if (peer.meta.kind !== "daemon" && peer.meta.kind !== "peer") throw new RpcError("bad_identity", "assignment preflight requires a Host link");
-    if (!peer.meta.features?.includes(RESERVED_ASSIGNMENT_FEATURES[0]) || !peer.hostIdentity || peer.isClosed) {
-      throw new RpcError("unsupported_capability", "authenticated peer does not support strict assignment relay");
-    }
-    const fromRoot = peer === this.uplink && peer.hostIdentity.hostId === this.rootHostId;
-    if ((!fromRoot && p.ownerHostId !== peer.hostIdentity.hostId) || (!this.isRoot && p.targetHostId !== this.hostId)) {
-      throw new RpcError("bad_assignment", "assignment preflight does not match the sending and receiving Hosts");
-    }
-    return this.preflightAssignmentRoute(p);
-  }
-
-  private bindAssignmentHostMethods(peer: Peer): void {
-    peer.on(Methods.assignmentPreflight, (p) => this.answerAssignmentPreflight(peer, p));
-    peer.on(Methods.assignmentRelay, async (x: { order: Order; agentId: string; assignment?: unknown }) => {
-      if (!peer.hostIdentity || !peer.meta.features?.includes(RESERVED_ASSIGNMENT_FEATURES[0])) throw new RpcError("unsupported_capability", "authenticated peer does not support strict assignment relay");
-      const proof = verifyRelayProof(x.order, x.agentId, x.assignment);
-      if (proof.assignment.relayMode !== "strict" || !this.assignmentRelayFixture || !this.tlsContext?.network) throw new RpcError("bad_assignment", "strict relay requires a TLS-bound strict assignment");
-      const fromRoot = peer === this.uplink && peer.hostIdentity.hostId === this.rootHostId;
-      if (!fromRoot && (proof.ownerHostId !== peer.hostIdentity.hostId || x.order.from.host !== peer.meta.host ||
-          proof.creation.eventHostId !== peer.hostIdentity.hostId)) {
-        throw new RpcError("bad_assignment", "strict relay owner does not match the authenticated sending Host");
-      }
-      if (!this.isRoot && proof.assignment.targetHostId !== this.hostId) throw new RpcError("bad_assignment", "strict relay targets a different Host");
-      if (peer.meta.kind === "peer") {
-        this.linkTable.join(x.order.threadId, peer);
-        this.markBackfill(x.order.threadId, true);
-      }
-      await this.recordRelayProof(proof, peer);
-      await this.performStrictTransfer(x.order, x.agentId, proof);
-      return { accepted: true, assignmentId: proof.assignment.assignmentId };
-    });
-  }
-
-  private async performStrictTransfer(order: Order, agentId: string, proof: OrderAssignmentDelivery): Promise<void> {
-    const rec = this.registry.get(agentId);
-    if (!rec || proof.assignment.targetAgentId !== agentId || proof.assignment.targetHostId !== this.assignmentTargetHostId(rec.host)) {
-      throw new RpcError("bad_assignment", "strict assignment target changed");
-    }
-    await this.preflightAssignmentRoute({ threadId: order.threadId, orderId: order.orderId, assignmentId: proof.assignment.assignmentId,
-      agentId, targetHostId: proof.assignment.targetHostId, ownerHostId: proof.ownerHostId });
-    if (rec.host === this.host) {
-      if (!this.agents.has(agentId) || this.local.get(agentId)?.durableAssignments !== true) throw new RpcError("assignment_unavailable", "the exact target Agent changed after preflight");
-      this.deliverLocal(order, agentId, proof);
-      return;
-    }
-    const payload = { order, agentId, assignment: proof };
-    if (this.isRoot) {
-      const child = this.children.get(rec.host);
-      if (!child?.hostIdentity || child.isClosed || !child.meta.hostReady || !child.meta.features?.includes(RESERVED_ASSIGNMENT_FEATURES[0])) {
-        throw new RpcError("unsupported_capability", `daemon ${rec.host} changed after strict preflight`);
-      }
-      await child.request(Methods.assignmentRelay, payload, this.timing.ackTimeoutMs);
-      return;
-    }
-    if (this.rootOnline) {
-      if (!this.uplink) throw new RpcError("assignment_unavailable", "Root disconnected after strict preflight");
-      await this.uplink.request(Methods.assignmentRelay, payload, this.timing.ackTimeoutMs);
-      return;
-    }
-    const link = await this.link(rec.host);
-    if (!link.hostIdentity || !link.meta.features?.includes(RESERVED_ASSIGNMENT_FEATURES[0])) throw new RpcError("unsupported_capability", "direct Host capability changed after strict preflight");
-    this.linkTable.join(order.threadId, link);
-    this.markBackfill(order.threadId, true);
-    await link.request(Methods.assignmentRelay, payload, this.timing.ackTimeoutMs);
-  }
-
-  private deliverStrict(order: Order, agentId: string, proof: OrderAssignmentDelivery): void {
-    void this.performStrictTransfer(order, agentId, proof).catch((error) => {
-      this.log(`strict assignment relay failed for ${order.orderId}: ${(error as Error).message}`);
-      this.relayFailure(order, agentId, (error as Error).message);
-    });
-  }
-
   /** Send an Order towards an Agent: via the Root when it is online (ADR-0001), else locally or directly (ADR-0004). */
   private deliver(order: Order, agentId: string, proof?: OrderAssignmentDelivery): void {
     const rec = this.registry.get(agentId);
@@ -4562,7 +4446,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (targetOrder.clarificationRecipient && (rec.host !== targetOrder.clarificationRecipient.host || agentId !== targetOrder.clarificationRecipient.id)) {
       return this.relayFailure(targetOrder, agentId, "clarification requester unavailable");
     }
-    if (assignment.assignment.relayMode === "strict") return this.deliverStrict(targetOrder, agentId, assignment);
     if (this.isRoot) {
       if (rec.host === this.host) return this.deliverLocal(targetOrder, agentId, assignment);
       const child = this.children.get(rec.host);
@@ -4661,7 +4544,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /**
    * The compatibility `order/relay` method of a Host link (v10 C2: the Root side, the uplink and a
-   * direct link each had a copy). The proof and the strict-mode refusal are common; `accept` is the
+   * direct link each had a copy). The proof check is common; `accept` is the
    * role's own identity check (the Root checks the sending child owns the Order, a child that the
    * assignment targets it, a direct link both) and `deliver` its target.
    */
@@ -4671,10 +4554,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     deliver: (order: Order, agentId: string, proof: OrderAssignmentDelivery) => void,
   ): void {
     peer.on(Methods.assignmentStatus, (p) => this.answerAssignmentStatus(peer, p));
-    this.bindAssignmentHostMethods(peer);
     peer.on(Methods.orderRelay, async (x: { order: Order; agentId: string; assignment?: unknown }) => {
       const proof = verifyRelayProof(x.order, x.agentId, x.assignment);
-      if (proof.assignment.relayMode === "strict") throw new RpcError("strict_relay_required", "strict assignments cannot use the compatibility relay method");
       accept(proof, x.order);
       await this.recordRelayProof(proof, peer);
       deliver(x.order, x.agentId, proof);
@@ -4707,9 +4588,26 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.markBackfill(order.threadId, true);
       this.deliverLocal(order, agentId, proof);
     });
-    peer.on(Methods.threadEvent, (env: ThreadEnvelope) => {
+    this.onHostEvents(peer, (env) => {
       this.linkTable.touch(peer);
       this.recordEvent(env, { from: peer });
+    });
+  }
+
+  /**
+   * Round 98 (#319 v14 §3.C′): the events a Host link carries — one commit's events to this Host as
+   * one `thread/events` frame, applied in order. One event that throws does not stop the rest (each
+   * was its own frame before).
+   */
+  private onHostEvents(peer: Peer, apply: (env: ThreadEnvelope) => void): void {
+    peer.on(Methods.threadEvents, (x: { events?: ThreadEnvelope[] }) => {
+      for (const env of Array.isArray(x?.events) ? x.events : []) {
+        try {
+          apply(env);
+        } catch (err) {
+          this.log(`event ${env?.eventId ?? "?"} from ${peer.meta.host ?? "a Host"} was not applied: ${(err as Error).message}`);
+        }
+      }
     });
   }
 
@@ -4976,7 +4874,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private notifyLocal(order: Order, agentId: string, peer: Peer, assignment: OrderAssignmentDelivery): void {
     if (!this.canDeliverLocal(order, agentId, peer, assignment.assignment.deadlineAt)) return;
     const durable = this.local.get(agentId)?.durableAssignments === true;
-    if (assignment.assignment.relayMode === "strict" && !durable) return;
     if (this.tlsContext?.network || durable) {
       const reference = assignment.assignment;
       const existing = this.store.getRecipientAssignment(reference.assignmentId);
@@ -5683,21 +5580,24 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (previous && canonicalJson(previous) !== canonicalJson(env)) {
         throw new RpcError("bad_identity", "Order creation conflicts with the journal");
       }
+      // v14 L9: a creation that carries its route commits only the public decision and references.
+      if (event.type === "order.created" && !publicRoute(event)) {
+        throw new RpcError("bad_assignment", "Order creation must commit a public route and public assignment references");
+      }
       if (event.type === "order.created") {
         if (env.eventHostId && event.order.clarificationRecipient) return this.missingClarificationEvidence(env, event.order);
         if (meta && meta.from.host !== env.host) throw new RpcError("bad_identity", "only the Thread owner Host may start another Order");
         return;
       }
-      if (event.previousOrderId === env.orderId || event.decision.variants ||
-          event.assignments.some((assignment) => "body" in assignment || !OrderAssignmentReference.safeParse(assignment).success)) {
+      if (event.previousOrderId === env.orderId || !publicRoute(event)) {
         throw new RpcError("bad_assignment", "replacement must commit public assignment references for a new Order");
       }
     }
     if (event.type === "order.closed" && !["done", "failed", "cancelled"].includes(event.status)) {
       throw new RpcError("bad_request", "Order closure must use a terminal status");
     }
-    if (event.type === "order.routed" && event.decision.variants) {
-      throw new RpcError("bad_assignment", "shared route cannot contain private routing variants");
+    if (event.type === "order.routed" && !publicRoute(event)) {
+      throw new RpcError("bad_assignment", "shared route cannot contain private routing variants or assignment payloads");
     }
     const ownerSkip = event.type === "order.declined" && event.skipped;
     if (!ownerSkip && event.type !== "order.routed" && event.type !== "order.cancelled" && event.type !== "order.closed" &&
@@ -5712,7 +5612,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (creation.eventHostId && meta && event.type === "order.failed" && event.agentId && env.eventHostId) {
         const refs = this.store.readOrderEvents(meta.file, orderId).flatMap(({ event: entry, eventHostId, host }) => {
           if (eventHostId !== creation.eventHostId || host !== creation.host) return [];
-          return entry.type === "order.assigned" ? [entry.assignment] : entry.type === "order.replaced" ? entry.assignments : [];
+          return eventAssignments(entry);
         });
         const matches = new Set(refs.filter((assignment) => !("body" in assignment) &&
           assignment.targetAgentId === event.agentId && assignment.targetHostId === env.eventHostId &&
@@ -5724,7 +5624,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       throw new RpcError("bad_identity", "only the recorded Order owner Host may emit this transition");
     }
-    if (event.type === "order.assigned" && ("body" in event.assignment || !OrderAssignmentReference.safeParse(event.assignment).success)) {
+    if (event.type === "order.assigned" && !isPublicReference(event.assignment)) {
       throw new RpcError("bad_assignment", "the shared assignment event requires a public reference");
     }
     if (event.type === "order.overridden" && env.actor?.kind !== "operator") {
@@ -5870,7 +5770,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const disposition = prepareEventDisposition(event, targetAlreadyFailed);
     if (disposition === "skip") return { kind: "skipped" };
     let kind: WrittenEvent["kind"] = disposition === "live-only" ? "live-only" : "unlogged";
-    const rememberAfterAppend = event.type === "order.created" || event.type === "order.assigned" || event.type === "order.replaced";
+    const rememberAfterAppend = event.type === "order.created" || event.type === "order.assigned" || event.type === "order.replaced" || event.type === "order.routed";
     if (!rememberAfterAppend) this.rememberEvent(env.eventId);
 
     let replacementAppended = false;
@@ -5886,6 +5786,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const previous = this.tracking.get(event.previousOrderId);
       if (previous) this.finishTracking(previous, "cancelled");
     }
+    // v14 L9: a creation that fails to commit must not leave the cached Thread on its new turn (a
+    // retry would read "already answered"/"busy"); keep what the cache held to put it back.
+    const creating = event.type === "order.created" || event.type === "order.replaced";
+    const cachedBefore = creating ? this.metas.get(env.threadId) : undefined;
+    const restoreMeta = creating ? (cachedBefore ? structuredClone(cachedBefore) : null) : undefined;
     let meta = this.updateMeta(env);
     // Round 97 (#319 v13 §3.2): nothing durable to do for a live-only event — no transaction at all
     // (each heartbeat used to open an empty BEGIN IMMEDIATE/COMMIT).
@@ -5946,7 +5851,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // set only below, after COMMIT. A throw after the replacement's own commit is told apart by
       // the authority, as before.
       if (!rememberAfterAppend) this.seen.delete(env.eventId);
-      if (witness && meta && this.store.findEventById(meta.file, env.eventId)) witness.state = "appended";
+      const landed = !!meta && !!this.store.findEventById(meta.file, env.eventId);
+      if (witness && landed) witness.state = "appended";
+      if (restoreMeta !== undefined && !landed) {
+        if (restoreMeta) this.metas.set(env.threadId, restoreMeta);
+        else this.metas.delete(env.threadId);
+      }
       throw error;
     }
     if (appended) {
@@ -5965,10 +5875,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.publishRecordedEvent(env, meta, opts);
     const event = env.event;
     if (tracking && event.type === "order.replied") this.acceptAgentFinal(tracking, env);
-    if (!opts.replaying && (event.type === "order.created" || event.type === "order.replaced" || event.type === "order.assigned" || event.type === "order.delivered" || event.type === "order.replied")) {
-      const assignmentId = event.type === "order.assigned" ? event.assignment.assignmentId
-        : event.type === "order.delivered" ? event.assignmentId : undefined;
-      const threads = new Set([env.threadId, ...this.store.pending.dependentThreads(env.eventId, env.orderId, assignmentId)]);
+    if (!opts.replaying && (event.type === "order.created" || event.type === "order.replaced" || event.type === "order.routed" || event.type === "order.assigned" || event.type === "order.delivered" || event.type === "order.replied")) {
+      // An event waits for an event, an Order or an assignment; a creation or route may carry several assignments (v14 L9).
+      const ids = [env.eventId, env.orderId, ...eventAssignments(event).map((a) => a.assignmentId), ...(event.type === "order.delivered" && event.assignmentId ? [event.assignmentId] : [])];
+      const threads = new Set([env.threadId, ...this.store.pending.dependentThreads(ids)]);
       for (const threadId of threads) this.replayAssignmentEvents(threadId, opts);
     }
   }
@@ -6000,11 +5910,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       for (const ui of this.uis) ui.notify(Methods.threadEvent, { env, ...(uiMeta ? { meta: uiMeta } : {}) }, uiWire);
     }
     if (this.isRoot) this.fanOutToChildren(env, opts.from, parent?.from.host);
-    else if (this.rootOnline && opts.from !== this.uplink && (!this.uplink!.hostIdentity || env.eventHostId === this.hostId)) this.uplink!.notify(Methods.threadEvent, env, wire);
+    else if (this.rootOnline && opts.from !== this.uplink && (!this.uplink!.hostIdentity || env.eventHostId === this.hostId)) this.uplink!.notifyBatched(Methods.threadEvents, wire);
     for (const l of this.linkTable.peersOf(env.threadId) ?? []) {
       if (l === opts.from || l.isClosed || (l.hostIdentity && env.eventHostId !== this.hostId)) continue;
       this.linkTable.touch(l);
-      l.notify(Methods.threadEvent, env, wire);
+      l.notifyBatched(Methods.threadEvents, wire);
     }
     this.emit("thread", env, meta);
     if (env.event.type === "order.cancelled") this.notifyCancelled(env);
@@ -6151,7 +6061,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     for (const h of hosts) {
       const child = this.children.get(h);
       if (child && child !== from) {
-        child.notify(Methods.threadEvent, env, publishedJson(env));
+        child.notifyBatched(Methods.threadEvents, publishedJson(env));
         let hinted = this.replicationHints.get(h);
         if (!hinted) this.replicationHints.set(h, (hinted = new Set()));
         hinted.add(env.threadId);
@@ -6335,11 +6245,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       for (const e of events) this.seen.add(e.eventId);
       const assignments = new Map<string, OrderAssignmentDelivery>();
       for (const env of events) {
-        const recorded = env.event.type === "order.assigned"
-          ? [env.event.assignment]
-          : env.event.type === "order.replaced" && env.event.order.orderId === order.orderId && env.event.order.threadId === order.threadId
-            ? env.event.assignments ?? []
-            : [];
+        const ownCreation = !("order" in env.event) || (env.event.order.orderId === order.orderId && env.event.order.threadId === order.threadId);
+        const recorded = env.orderId === order.orderId && ownCreation ? eventAssignments(env.event) : [];
         for (const assignment of recorded) {
           const reference = OrderAssignmentReference.safeParse(assignment);
           if (!reference.success || "body" in assignment || env.host !== this.host || (this.tlsContext?.network && env.eventHostId !== this.hostId)) continue;
@@ -6350,21 +6257,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
             assignmentEventId: env.eventId,
             creation: { ...createdEnv, event: created },
             ...(created.type === "order.replaced" ? { predecessors: this.replacementPredecessors(order.threadId, created.previousOrderId) } : {}),
-            assignmentEvent: env.event.type === "order.replaced"
-              ? { ...env, event: env.event }
-              : { ...env, event: { type: "order.assigned", assignment: reference.data } },
+            assignmentEvent: env.event.type === "order.assigned"
+              ? { ...env, event: { type: "order.assigned", assignment: reference.data } }
+              : { ...env, event: env.event as Extract<ThreadEventBody, { type: "order.created" | "order.routed" | "order.replaced" }> },
           });
         }
       }
-      const savedRoute = events.find((e) => e.event.type === "order.routed")?.event;
-      const routed = savedRoute ?? (created.type === "order.replaced"
-        ? { type: "order.routed" as const, decision: created.decision, deadlineAt: created.deadlineAt }
-        : order.clarificationRecipient
-          ? { type: "order.routed" as const, decision: this.clarificationAnswerRoute(order.clarificationRecipient) }
-          : undefined);
-      const routedDeadlineAt = routed?.type === "order.routed" ? routed.deadlineAt : undefined;
+      // The route: carried by the creation (a replacement, or v14 L9 a route known at creation), else
+      // the routed event; a clarification answer's route is implied by its recipient.
+      const routed = eventRoute(created) ?? events.map((e) => e.event.type === "order.routed" ? eventRoute(e.event) : undefined).find(Boolean) ??
+        (order.clarificationRecipient ? { decision: this.clarificationAnswerRoute(order.clarificationRecipient) } : undefined);
+      const routedDeadlineAt = routed?.deadlineAt;
       const variants = this.store.ownerDelivery.get<Record<string, string>>("variants", order.orderId, order.threadId);
-      const decision = routed?.type === "order.routed" ? (variants ? { ...routed.decision, variants } : routed.decision) : undefined;
+      const decision = routed ? (variants ? { ...routed.decision, variants } : routed.decision) : undefined;
       // The journal is folded through the same reducer the live path uses. The initial state carries
       // the route (from the routed event, or a replacement's own decision) so the fold only replays
       // per-target facts; `finalizeReplay` mints the termini the journal cannot contain.
@@ -6574,7 +6479,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         const own = this.childPullSource(peer).onlyOrigins ?? new Set([host]);
         const held = new Map(mine.map(({ originHost, maxSeq }) => [originHost, maxSeq]));
         // Positions reached: rows, or consumed and legitimately skipped (the cursor).
-        for (const { originHost, seq } of this.store.replication.cursors(item.threadId)) held.set(originHost, Math.max(held.get(originHost) ?? 0, seq));
+        for (const { originHost, seq } of this.store.replication.reachedOf(item.threadId)) held.set(originHost, Math.max(held.get(originHost) ?? 0, seq));
         if ([...theirs].some(([origin, seq]) => own.has(origin) && seq > (held.get(origin) ?? 0))) behind.push({ threadId: item.threadId, origins: [...theirs].map(([originHost, maxSeq]) => ({ originHost, maxSeq })) });
       }
       if (behind.length) {
@@ -6586,23 +6491,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       return { ahead };
     });
-    if (this.rosterAckFixture || this.testTeamRosterAckFeature) {
-      peer.on(Methods.teamRosterState, (x: unknown) => this.rosterState(peer, x));
-      peer.on(Methods.teamRosterAck, (x: unknown) => this.acknowledgeRoster(peer, x));
-    }
     peer.on(Methods.teamUpsert, (x: { team: TeamRecord }) => {
-      const { rosterRootId: _rootId, rosterOwnerHostId: _owner, rosterCasRevision: _casRevision, rosterCasContentHash: _casHash, rosterCasRequestHash: _requestHash, ...legacyTeam } = x.team;
-      const existing = this.rosterBook.get(rosterKey({ ...legacyTeam, host }));
-      if (existing?.rosterRootId) throw new RpcError("conflict", "this roster is managed by durable roster CAS; legacy team/upsert is refused");
-      this.storeTeam({ ...legacyTeam, host }, peer);
-      return {};
+      this.storeTeam({ ...x.team, host }, peer);
+      // Round 98 (review #3): answer with the revision the Root now holds; a child counts its roster
+      // as published only when that is at least the one it sent.
+      return { revision: this.rosterBook.get(rosterKey({ ...x.team, host }))?.revision };
     });
     peer.on(Methods.teamRemove, (x: { team?: unknown; host?: unknown }) => {
       if (typeof x?.team !== "string" || !x.team) throw new RpcError("bad_request", "team is required");
       if (typeof x.host === "string" && x.host && x.host !== host) throw new RpcError("bad_identity", "a Host can remove only its own team rosters");
-      if ([...this.rosterBook.values()].some((record) => record.host === host && record.team === x.team && record.rosterRootId)) {
-        throw new RpcError("conflict", "this roster is managed by durable roster CAS; remove it with a CAS tombstone");
-      }
       this.removeTeam(x.team, host, peer);
       return {};
     });
@@ -6630,7 +6527,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         throw new RpcError("bad_assignment", "relay owner does not match the authenticated Host");
       }
     }, (order, agentId, proof) => this.deliver(order, agentId, proof));
-    peer.on(Methods.threadEvent, (env: ThreadEnvelope) => this.recordEvent(env, { from: peer }));
+    this.onHostEvents(peer, (env) => this.recordEvent(env, { from: peer }));
     peer.on("agent/kick", (x: { agentId: string }) => this.kick(x.agentId));
     peer.on("thread/children", (p: { threadId: string; limit: number; beforeId?: string }) => {
       if (typeof p.threadId !== "string") throw new RpcError("bad_request", "threadId is required");
@@ -6954,17 +6851,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         await peer.request("registry/sync", { records: [...this.local.values()] });
         // A roster learned while the Root was offline was stored but never published. The Root
         // replays its own records on connect; send this Host's rosters the other way too (v4-11 review).
-        if (this.rootSupports("team-roster-ack-v1")) {
-          const owners = this.rosterOwners();
-          for (const team of this.rosterBook.values()) {
-            if (team.host !== this.host || !team.authoritative || team.removed) continue;
-            const directory = owners[rosterKey(team)];
-            if (directory) this.rosterCas.prepare(directory, team);
-          }
-          this.rosterCas.syncAll(peer);
-        } else {
-          for (const team of this.rosterBook.values()) if (team.host === this.host) peer.notify(Methods.teamUpsert, { team });
-        }
+        for (const team of this.rosterBook.values()) if (team.host === this.host) this.publishToRoot(team, peer);
         void this.flushBackfill(true);
         this.log(`connected to root ${target}`);
       } catch (err) {
@@ -7072,7 +6959,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         throw new RpcError("bad_assignment", "relay targets a different Host");
       }
     }, (order, agentId, proof) => this.deliverLocal(order, agentId, proof));
-    peer.on(Methods.threadEvent, (env: ThreadEnvelope) => this.recordEvent(env, { from: peer }));
+    this.onHostEvents(peer, (env) => this.recordEvent(env, { from: peer }));
     // Round 89 (#319 v6 P2.2): the Root pulls a Thread's events from this child by position
     // (child→Root), and asks which Threads this child wrote while the link was down.
     peer.on(Methods.threadEventsSince, (x) => this.eventsSincePage(x));
@@ -7085,6 +6972,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private setRootOnline(online: boolean): void {
+    // Review (Round 98 #3): an acknowledgement is the Root's, on this connection; a later Root (or the
+    // same one after a restore) is published to again on connect, and only its answer counts.
+    if (!online) this.rosterAcked.clear();
     const rootAddr = this.rootConnectedAddr ?? this.config.root;
     const rec: DaemonRecord = this.daemonRecords.get("__root__") ?? { host: this.rootHost ?? "root", hostId: this.rootHost, aliases: [], legacyAliases: [], url: rootAddr ? `ws://${rootAddr}` : "", isRoot: true, online, lastSeenAt: Date.now() };
     rec.online = online;

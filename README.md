@@ -443,9 +443,9 @@ cafe doctor
 
 Changing the Node version (or moving the repo) invalidates the absolute paths recorded by `cafe daemon install`, `cafe mcp install` and `cafe claude install`; run them again. In a container or behind NAT, set `advertise` to an address the Root can reach. Running pi / omp sessions keep their old extension until the host restarts.
 
-### Upgrading to protocol 3
+### Upgrading to protocol 4
 
-This release raises the wire protocol from 2 to 3 and drops the paths that only served older Hosts (protocol 2 did the same for protocol 1). A Host on protocol 3 refuses a peer on any other protocol with `protocol_mismatch`, and the CLI and MCP server refuse a daemon on another protocol before they create anything. `cafe update apply` will not install a release on a different protocol, so upgrade by hand:
+This release raises the wire protocol from 3 to 4: Hosts send the events of one commit to each other as one frame, an Order whose route is known when it is created records its route and first assignments in its creation event, and the fixture-only strict assignment relay and roster compare-and-swap are gone. Earlier releases did the same for protocols 2 and 3. A Host on protocol 4 refuses a peer on any other protocol with `protocol_mismatch`, and the CLI and MCP server refuse a daemon on another protocol before they create anything. `cafe update apply` will not install a release on a different protocol, so upgrade by hand:
 
 1. Install the new release on every Host: `npm i -g @blrbiran/cafe@<version>` (a source install: the steps above).
 2. Restart the daemon on each Host with `cafe daemon restart`, the Root first. Until every Host is upgraded, Hosts on different protocols do not talk to each other.

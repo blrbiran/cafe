@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import type { ThreadEnvelope } from "@cafe/protocol";
+import { eventAssignments, type ThreadEnvelope } from "@cafe/protocol";
 import { Peer, RpcError } from "@cafe/protocol/peer";
 import { CafeClient, type OrderHandle } from "@cafe/protocol/client";
 import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
@@ -43,16 +43,14 @@ describe("a TLS child daemon reaches a TLS Root", () => {
     cleanup.push(() => b.client.close());
     const c = await customer(child.addr);
     cleanup.push(() => c.close());
-    let issued: ThreadEnvelope | undefined;
     const request = { body: "the invoice total is wrong", to: "tlsbilling" };
-    const res = interrupted ? await (async () => {
+    if (interrupted) {
+      // v14 L9: the assignment is written by the creation; a fault there fails the request whole, and
+      // nothing of it reaches the Root. The retry below is the one Order.
       const append = child.daemon.store.appendEvent.bind(child.daemon.store);
       const write = vi.spyOn(child.daemon.store, "appendEvent").mockImplementation((file, env) => {
         const count = append(file, env);
-        if (env.event.type === "order.assigned") {
-          issued = env;
-          throw new Error("simulated interruption after assignment append");
-        }
+        if (eventAssignments(env.event).length) throw new Error("simulated interruption after assignment append");
         return count;
       });
       try {
@@ -60,24 +58,20 @@ describe("a TLS child daemon reaches a TLS Root", () => {
       } finally {
         write.mockRestore();
       }
-      const internal = child.daemon as unknown as { tracking: Map<string, unknown>; dispatch(tracking: unknown, agentId: string): void };
-      const { threadId, orderId } = issued!;
-      internal.dispatch(internal.tracking.get(orderId), b.rec.agentId);
-      return { threadId, orderId };
-    })() : await c.ask(request);
+    }
+    const res = await c.ask(request);
     const events = await untilClosed(c, res.threadId, res.orderId);
     const created = events.find((e) => e.event.type === "order.created");
     const reply = events.find((e) => e.event.type === "order.replied");
-    const assigned = child.daemon.thread(res.threadId)?.events.find(({ event }) => event.type === "order.assigned")?.event;
-    expect(assigned?.type).toBe("order.assigned");
-    if (assigned?.type !== "order.assigned") throw new Error("missing canonical assignment");
+    const assigned = child.daemon.thread(res.threadId)?.events.flatMap(({ event }) => eventAssignments(event))[0];
+    if (!assigned) throw new Error("missing canonical assignment");
     const ack = events.find(({ event }) => event.type === "order.acked");
-    expect(ack?.event).toMatchObject({ assignmentId: assigned.assignment.assignmentId });
-    expect(reply?.event).toMatchObject({ assignmentId: assigned.assignment.assignmentId, awaitingOwner: true });
+    expect(ack?.event).toMatchObject({ assignmentId: assigned.assignmentId });
+    expect(reply?.event).toMatchObject({ assignmentId: assigned.assignmentId, awaitingOwner: true });
     const decision = events.find(({ event }) => event.type === "order.final-accepted");
     expect(decision).toMatchObject({
       eventHostId: child.daemon.hostId,
-      event: { replyEventId: reply?.eventId, assignmentId: assigned.assignment.assignmentId, agentId: b.rec.agentId },
+      event: { replyEventId: reply?.eventId, assignmentId: assigned.assignmentId, agentId: b.rec.agentId },
     });
     expect(created?.eventHostId).toBe(child.daemon.hostId);
     expect(reply).toMatchObject({ eventHostId: root.daemon.hostId, actor: { kind: "agent", principalId: b.rec.agentId }, event: { agentId: b.rec.agentId } });
@@ -90,13 +84,14 @@ describe("a TLS child daemon reaches a TLS Root", () => {
     const contested = await c.ask({ body: "check competing results", to: "held-worker" });
     await waitFor(() => !!manual && child.daemon.thread(contested.threadId)?.meta.status === "working");
     const uplink = (child.daemon as unknown as { uplink: Peer }).uplink;
-    const notify = uplink.notify.bind(uplink);
-    const delayed: ThreadEnvelope[] = [];
-    const delay = vi.spyOn(uplink, "notify").mockImplementation((method, params) => {
-      const env = params as ThreadEnvelope | undefined;
-      if (method === "thread/event" && env?.orderId === contested.orderId &&
-          (env.event.type === "order.overridden" || env.event.type === "order.closed")) delayed.push(env);
-      else notify(method, params);
+    // Protocol 4: Host pushes are batched items of `thread/events`.
+    const push = uplink.notifyBatched.bind(uplink);
+    const delayed: string[] = [];
+    const delay = vi.spyOn(uplink, "notifyBatched").mockImplementation((method, item) => {
+      const env = JSON.parse(item) as ThreadEnvelope;
+      if (method === "thread/events" && env.orderId === contested.orderId &&
+          (env.event.type === "order.overridden" || env.event.type === "order.closed")) delayed.push(item);
+      else push(method, item);
     });
     try {
       child.daemon.replyAs(contested.threadId, { orderId: contested.orderId, agent: held.rec.address, text: "operator result" });
@@ -105,7 +100,7 @@ describe("a TLS child daemon reaches a TLS Root", () => {
       delay.mockRestore();
     }
     expect(root.daemon.thread(contested.threadId)?.meta.replies).toEqual([]);
-    for (const env of delayed) notify("thread/event", env);
+    for (const item of delayed) push("thread/events", item);
     await waitFor(() => root.daemon.thread(contested.threadId)?.meta.status === "done");
     for (const d of [root, child]) {
       expect(d.daemon.thread(contested.threadId)?.meta.replies.map(({ text }) => text)).toEqual(["operator result"]);

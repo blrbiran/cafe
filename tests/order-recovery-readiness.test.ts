@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Daemon, runDaemon, Supervisor, type ServerHandle } from "@cafe/daemon";
-import { Methods } from "@cafe/protocol";
+import { eventAssignments, Methods } from "@cafe/protocol";
 import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
 import { CafeClient, type OrderHandle } from "@cafe/protocol/client";
 import { Peer } from "@cafe/protocol/peer";
@@ -297,9 +297,9 @@ it("defers status for a recovering owner but forwards another Host's status", as
       child.daemon.store.threads.get(remote.threadId)?.status === "working" &&
       !!first.daemon.store.threads.get(remote.threadId));
     const assignmentFor = (owner: Daemon, ids: { threadId: string; orderId: string }) => {
-      const event = owner.thread(ids.threadId)?.events.find(({ event }) => event.type === "order.assigned")?.event;
-      if (event?.type !== "order.assigned") throw new Error("fixture assignment is missing");
-      return { threadId: ids.threadId, orderId: ids.orderId, assignmentId: event.assignment.assignmentId };
+      const assignment = owner.thread(ids.threadId)?.events.flatMap(({ event }) => eventAssignments(event))[0];
+      if (!assignment) throw new Error("fixture assignment is missing");
+      return { threadId: ids.threadId, orderId: ids.orderId, assignmentId: assignment.assignmentId };
     };
     const localStatus = assignmentFor(first.daemon, local);
     const remoteStatus = assignmentFor(child.daemon, remote);

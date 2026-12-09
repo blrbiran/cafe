@@ -23,8 +23,7 @@ describe("Host and caller authorization protocol", () => {
     expect(protocol.CURRENT_FEATURES).toContain("host-auth-v1");
     expect(protocol.FEATURES).toContain("caller-auth-v1");
     expect(protocol.CURRENT_FEATURES).not.toContain("caller-auth-v1");
-    expect(protocol.CURRENT_FEATURES).not.toContain("team-roster-ack-v1");
-    expect(protocol.PROTOCOL_VERSION).toBe(3);
+    expect(protocol.PROTOCOL_VERSION).toBe(4);
   });
 
   it("advertises ordered replication only once its method has a handler (Round 89)", () => {
@@ -33,7 +32,6 @@ describe("Host and caller authorization protocol", () => {
     // added the handler and the pull loop, so the flag is now advertised and the old push path is
     // only a fallback for peers that do not advertise it.
     expect(protocol.FEATURES).toContain("ordered-replication-v1");
-    expect(protocol.UNIMPLEMENTED_FEATURES).not.toContain("ordered-replication-v1");
     expect(protocol.CURRENT_FEATURES).toContain("ordered-replication-v1");
   });
 

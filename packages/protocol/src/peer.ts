@@ -83,6 +83,31 @@ export class Peer {
     this.send(`{"method":${JSON.stringify(method)},"params":${encodedParams}}`);
   }
 
+  /**
+   * Round 98 (#319 v14 §3.C′): an item of a batched notification. Items queued in one turn of the
+   * event loop (one group commit publishes its events synchronously) leave as one frame
+   * `{"method", "params": {"events": [...]}}`. Any other frame to this peer flushes the batch first,
+   * so the order of frames on the link is the order they were produced in.
+   */
+  notifyBatched(method: string, encodedItem: string): void {
+    if (this.isClosed) return;
+    if (this.batch && this.batch.method !== method) this.flushBatch();
+    if (!this.batch) {
+      this.batch = { method, items: [] };
+      queueMicrotask(() => this.flushBatch());
+    }
+    this.batch.items.push(encodedItem);
+  }
+
+  private batch?: { method: string; items: string[] };
+
+  private flushBatch(): void {
+    const batch = this.batch;
+    if (!batch) return;
+    this.batch = undefined;
+    this.transmit(`{"method":${JSON.stringify(batch.method)},"params":{"events":[${batch.items.join(",")}]}}`);
+  }
+
   async receive(raw: string): Promise<void> {
     if (this.isClosed) return;
     let frame: Frame;
@@ -149,6 +174,11 @@ export class Peer {
    * sent in order once it opens.
    */
   private send(data: string): void {
+    this.flushBatch();
+    this.transmit(data);
+  }
+
+  private transmit(data: string): void {
     if (this.gate?.held()) {
       this.gate.defer(() => this.sendNow(data));
       return;

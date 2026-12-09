@@ -1,3 +1,4 @@
+import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
@@ -122,7 +123,7 @@ describe("cafe doctor", () => {
     const fake = createServer((req, res) => {
       res.setHeader("content-type", "application/json");
       if ((req.url ?? "").startsWith("/api/health")) {
-        return res.end(JSON.stringify({ ok: true, host: "hub", version: "0.2.0", protocolVersion: 3, isRoot: true, features: [] }));
+        return res.end(JSON.stringify({ ok: true, host: "hub", version: "0.2.0", protocolVersion: PROTOCOL_VERSION, isRoot: true, features: [] }));
       }
       if ((req.url ?? "").startsWith("/api/doctor")) {
         return res.end(JSON.stringify({

@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stringify } from "yaml";
 import { describe, expect, it, vi } from "vitest";
+import { eventAssignments } from "@cafe/protocol";
 import { runDaemon, type Running } from "@cafe/daemon";
 import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 import { startEnrolledChild } from "./tls-helpers.ts";
@@ -108,9 +109,10 @@ describe("direct links while the Root is offline (ADR-0004)", () => {
     const sourceCreation = events.find(({ event }) => event.type === "order.created");
     const recipientCreation = b.daemon.thread(res.threadId)?.events.find(({ event }) => event.type === "order.created");
     expect(recipientCreation?.eventId).toBe(sourceCreation?.eventId);
-    const sourceAssignment = events.find(({ event }) => event.type === "order.assigned");
+    // v14 L9: the assignment may be carried by the creation or the route; it is the same event on both Hosts.
+    const sourceAssignment = events.find(({ event }) => eventAssignments(event).length > 0);
     expect(sourceAssignment).toBeDefined();
-    const recipientAssignment = b.daemon.thread(res.threadId)?.events.find(({ event }) => event.type === "order.assigned");
+    const recipientAssignment = b.daemon.thread(res.threadId)?.events.find(({ event }) => eventAssignments(event).length > 0);
     expect(recipientAssignment?.eventId).toBe(sourceAssignment?.eventId);
 
     await root.start();

@@ -22,11 +22,11 @@ const timing = { ...FAST, linkConnectTimeoutMs: 300, linkIdleMs: 60_000 };
  * A receiver may legitimately skip an event (close-order rule, staged event) yet must still record
  * that it consumed the position, or it would retry it forever.
  */
-type Positioned = { daemon: { store: { replication: { originsOf(id: string): Array<{ originHost: string; maxSeq: number }>; cursors(id: string): Array<{ originHost: string; seq: number }> } } } };
+type Positioned = { daemon: { store: { replication: { originsOf(id: string): Array<{ originHost: string; maxSeq: number }>; reachedOf(id: string): Array<{ originHost: string; seq: number }> } } } };
 const positions = (d: Positioned, threadId: string) => {
   const reached = new Map<string, number>();
   for (const { originHost, maxSeq } of d.daemon.store.replication.originsOf(threadId)) reached.set(originHost, maxSeq);
-  for (const { originHost, seq } of d.daemon.store.replication.cursors(threadId)) reached.set(originHost, Math.max(reached.get(originHost) ?? 0, seq));
+  for (const { originHost, seq } of d.daemon.store.replication.reachedOf(threadId)) reached.set(originHost, Math.max(reached.get(originHost) ?? 0, seq));
   return Object.fromEntries([...reached].sort(([a], [b]) => a.localeCompare(b)));
 };
 
@@ -159,7 +159,7 @@ describe("replication by position (#319 v6 P2.2)", () => {
     // advanced by what it applied (it cannot skip ahead of rows it does not have).
     // The cursor ends exactly at the highest position applied, never past it.
     const max = a.daemon.store.replication.originsOf(res.threadId).find(({ originHost }) => originHost === "pc1")?.maxSeq ?? 0;
-    expect(root.daemon.store.replication.cursor(res.threadId, "pc1")).toBe(max);
+    expect(root.daemon.store.replication.position(res.threadId, "pc1")).toBe(max);
     expect(root.daemon.store.replication.lag()).toEqual([]);
   }, 30_000);
 

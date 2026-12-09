@@ -11,7 +11,7 @@ describe("participants die with their Thread (#319 v13 review #16)", () => {
     const db = (store as unknown as { db: { exec(sql: string): void; prepare(sql: string): { all(): unknown[] } } }).db;
     // What an older version left: participant rows of a Thread that was deleted, and the marker unset.
     db.exec("INSERT INTO thread_participants(thread_id, agent_id) VALUES ('gone', 'a1'), ('gone', 'a2')");
-    db.exec("DELETE FROM kv WHERE key = 'participantsPruned'");
+    db.exec("DELETE FROM kv WHERE key = 'participantsPruned'; PRAGMA user_version = 0");
     store.close();
     const d = await startDaemon("participants", { home });
     cleanup.push(d.stop);

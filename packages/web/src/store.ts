@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import type { AgentRecord, DaemonRecord, RegistryDelta, ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
+import type { AgentRecord, DaemonRecord, RegistryDelta, RoutingDecision, ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { authState } from "./auth.ts";
 import { channelOfRoute, parseRoute, withChannel } from "./route.ts";
@@ -348,12 +348,16 @@ const taskStatusRefreshes = new Set<string>();
 function foldLive(live: Record<string, LiveTurn>, env: ThreadEnvelope): Record<string, LiveTurn> {
   const ev = env.event;
   const cur = live[env.threadId];
+  const routed = (turn: LiveTurn, d: RoutingDecision): LiveTurn =>
+    ({ ...turn, reason: d.reason, router: d.router, mode: d.mode, targets: d.targets, demoted: d.demoted, llmError: d.llmError });
   if (ev.type === "order.created") {
     if (cur && cur.startedAt > ev.order.createdAt) return live;
-    return { ...live, [env.threadId]: { orderId: ev.order.orderId, startedAt: ev.order.createdAt } };
+    // v14 L9: a route known at creation arrives with the creation.
+    const turn: LiveTurn = { orderId: ev.order.orderId, startedAt: ev.order.createdAt };
+    return { ...live, [env.threadId]: ev.decision ? routed(turn, ev.decision) : turn };
   }
   if (ev.type === "order.routed" && cur && cur.orderId === env.orderId) {
-    return { ...live, [env.threadId]: { ...cur, reason: ev.decision.reason, router: ev.decision.router, mode: ev.decision.mode, targets: ev.decision.targets, demoted: ev.decision.demoted, llmError: ev.decision.llmError } };
+    return { ...live, [env.threadId]: routed(cur, ev.decision) };
   }
   return live;
 }

@@ -343,12 +343,14 @@ describe("explicit escalation (v4-11)", () => {
     cleanup.push(() => { interrupted.mockRestore(); });
     expect(restored.daemon.answerClarification(parent.threadId, question.threadId, input, owner).orderId).toBe(original);
     await waitFor(() => received.length === 1);
-    expect(failures).toBe(failAssignmentWrite ? 1 : 0);
+    // v14 L9: the recorded answer carries its assignment, so resuming it writes no new assignment.
+    expect(failures).toBe(0);
     expect(received).toEqual([original]);
     expect(restored.daemon.thread(question.threadId)?.meta.turns).toBe(2);
   });
 
-  it.each(["order.assigned", "order.routed"] as const)("closes an accepted clarification at its deadline when %s persistence fails and the member goes offline", async (failedEvent) => {
+  // v14 L9: an answer's creation carries its route and assignment; that is the one write that can fail.
+  it.each(["order.created"] as const)("closes an accepted clarification at its deadline when %s persistence fails and the member goes offline", async (failedEvent) => {
     const d = await startDaemon("answer-deadline", { mode: "root", timing: { ...FAST, unicastDeadlineMs: 1000 } });
     cleanup.push(d.stop);
     const worker = await barista(d.addr, identity("tester"));
@@ -375,7 +377,7 @@ describe("explicit escalation (v4-11)", () => {
       orderId === answer.orderId && event.type === "order.closed" && event.status === "failed") ?? false);
   });
 
-  it("does not assign a clarification answer once its deadline elapsed during routing", async () => {
+  it("does not deliver a clarification answer whose deadline elapsed as it was recorded", async () => {
     const d = await startDaemon("answer-expired", { mode: "root", timing: { ...FAST, unicastDeadlineMs: 1000 } });
     cleanup.push(d.stop);
     const worker = await barista(d.addr, identity("tester"));
@@ -390,7 +392,7 @@ describe("explicit escalation (v4-11)", () => {
     const append = d.daemon.store.appendEvent.bind(d.daemon.store);
     const routing = vi.spyOn(d.daemon.store, "appendEvent").mockImplementation((file, env) => {
       const bytes = append(file, env);
-      if (env.threadId === question.threadId && env.event.type === "order.routed") offset = 2000;
+      if (env.threadId === question.threadId && env.event.type === "order.created") offset = 2000;
       return bytes;
     });
     const answer = (() => {
@@ -402,8 +404,8 @@ describe("explicit escalation (v4-11)", () => {
       }
     })();
     const events = d.daemon.thread(question.threadId)!.events.filter(({ orderId }) => orderId === answer.orderId);
-    expect(events.some(({ event }) => event.type === "order.assigned")).toBe(false);
-    expect(events.some(({ event }) => event.type === "order.closed" && event.status === "failed")).toBe(true);
+    expect(events.some(({ event }) => event.type === "order.delivered")).toBe(false);
+    await waitFor(() => d.daemon.thread(question.threadId)!.events.some(({ orderId, event }) => orderId === answer.orderId && event.type === "order.closed" && event.status === "failed"));
   });
 
   it("lets a front door relay the person's scope decision back to the assigned member", async () => {

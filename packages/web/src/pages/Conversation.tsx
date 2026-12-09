@@ -46,6 +46,7 @@ function buildTurns(events: ThreadEnvelope[]): Turn[] {
       case "order.created":
         turn.order = ev.order;
         turn.startedAt = ev.order.createdAt;
+        if (ev.decision) turn.decision = ev.decision;
         break;
       case "order.replaced": {
         const previous = byId.get(ev.previousOrderId);
@@ -693,6 +694,12 @@ function DeliveryLog({ events, meta }: { events: ThreadEnvelope[]; meta: ThreadM
   const name = (id?: string) => (id ? whoName(id, agents, meta) : t.someone);
   const steps: { at: string; text: string; key: string }[] = [];
   let lastBeat: { agentId: string; n: number; idx: number } | undefined;
+  const picked = (decision: RoutingDecision): string => {
+    const who = t.list(decision.targets.map((id) => name(id)));
+    if (decision.targets.length === 0) return t.stepNoTarget;
+    if (decision.mode === "broadcast") return t.stepEveryone(who);
+    return t.stepPicked(who, t.router[decision.router] ?? decision.router);
+  };
 
   for (const env of events) {
     const ev = env.event;
@@ -717,14 +724,17 @@ function DeliveryLog({ events, meta }: { events: ThreadEnvelope[]; meta: ThreadM
             : agents[ev.order.from.id] || ev.order.depth > 0
               ? t.stepReceivedFrom(partyLabel(ev.order.from, agents))
               : t.stepReceived;
+        // v14 L9: a route known at creation is the next step of the same event.
+        if (ev.decision) {
+          steps.push({ at: clockOf(env.at), text, key: env.eventId });
+          text = picked(ev.decision);
+          steps.push({ at: clockOf(env.at), text, key: `${env.eventId}:routed` });
+          continue;
+        }
         break;
-      case "order.routed": {
-        const who = t.list(ev.decision.targets.map((id) => name(id)));
-        if (ev.decision.targets.length === 0) text = t.stepNoTarget;
-        else if (ev.decision.mode === "broadcast") text = t.stepEveryone(who);
-        else text = t.stepPicked(who, t.router[ev.decision.router] ?? ev.decision.router);
+      case "order.routed":
+        text = picked(ev.decision);
         break;
-      }
       case "order.delivered":
         text = t.stepDelivered(name(ev.agentId));
         break;

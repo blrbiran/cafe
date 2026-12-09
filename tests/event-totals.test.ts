@@ -41,14 +41,14 @@ function truth(store: Store) {
   // cursor, if further). Positions are unique per origin, so the prefix is where `origin_seq` still
   // equals its rank. The old oracle (`MAX - cursor`) called a Host holding every row "behind".
   const lag = (db.prepare(`
-    SELECT p.thread_id AS threadId, p.origin_host AS originHost, p.mx - MAX(p.prefix, COALESCE(c.seq, 0)) AS behind
+    SELECT p.thread_id AS threadId, p.origin_host AS originHost, p.mx - MAX(p.prefix, COALESCE(c.applied, 0)) AS behind
     FROM (
       SELECT thread_id, origin_host, MAX(origin_seq) AS mx, MAX(CASE WHEN origin_seq = rn THEN origin_seq ELSE 0 END) AS prefix
       FROM (SELECT thread_id, origin_host, origin_seq, ROW_NUMBER() OVER (PARTITION BY thread_id, origin_host ORDER BY origin_seq) AS rn
             FROM events WHERE origin_host IS NOT NULL AND origin_seq IS NOT NULL)
       GROUP BY thread_id, origin_host
-    ) p LEFT JOIN replication_cursor c ON c.thread_id = p.thread_id AND c.origin_host = p.origin_host
-    WHERE p.mx - MAX(p.prefix, COALESCE(c.seq, 0)) > 0`).all() as Array<{ threadId: string; originHost: string; behind: number }>);
+    ) p LEFT JOIN origin_seq_max c ON c.thread_id = p.thread_id AND c.origin_host = p.origin_host
+    WHERE p.mx - MAX(p.prefix, COALESCE(c.applied, 0)) > 0`).all() as Array<{ threadId: string; originHost: string; behind: number }>);
   return { agg, quarantined, lag };
 }
 
