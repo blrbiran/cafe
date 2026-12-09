@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup, tempDir } from "./helpers.ts";
+import { rootChild } from "./harness/pair.ts";
 import { runCafe } from "./cli-runner.ts";
 
 const cleanup = useCleanup();
@@ -45,10 +46,8 @@ describe("attachments", () => {
   });
 
   it("proxies a reply attachment from the Barista's host", async () => {
-    const root = await startDaemon("root", { mode: "root" });
-    cleanup.push(root.stop);
-    const child = await startDaemon("pc1", { config: { root: root.addr } });
-    cleanup.push(child.stop);
+    const { root, child, close } = await rootChild({ childHost: "pc1" });
+    cleanup.push(close);
     await waitFor(() => child.daemon.rootOnline);
     await waitFor(() => root.daemon.daemons().some((x) => x.host === "pc1" && x.online));
 
@@ -173,10 +172,8 @@ describe("attachments", () => {
   });
 
   it("pulls an attachment from the origin host before the remote Barista starts", async () => {
-    const root = await startDaemon("root", { mode: "root" });
-    cleanup.push(root.stop);
-    const child = await startDaemon("pc1", { config: { root: root.addr } });
-    cleanup.push(child.stop);
+    const { root, child, close } = await rootChild({ childHost: "pc1" });
+    cleanup.push(close);
     await waitFor(() => child.daemon.rootOnline);
     await waitFor(() => root.daemon.daemons().some((x) => x.host === "pc1" && x.online));
 

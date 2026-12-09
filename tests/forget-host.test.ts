@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { parse } from "yaml";
 import { describe, expect, it } from "vitest";
 import { barista, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
+import { rootChild } from "./harness/pair.ts";
 
 // v4-8: remove an offline machine ("forget a Host"). A retired machine stayed on the Root's Network page,
 // in `cafe doctor` and in `knownDaemons` with no way to drop it short of editing config.yml and restarting.
@@ -13,10 +14,8 @@ type AnyDaemon = Record<string, any>;
 const priv = (d: unknown) => d as AnyDaemon;
 
 async function network() {
-  const root = await startDaemon("root", { mode: "root" });
-  cleanup.push(root.stop);
-  const child = await startDaemon("pc1", { config: { root: root.addr } });
-  cleanup.push(child.stop);
+  const { root, child, close } = await rootChild({ childHost: "pc1" });
+  cleanup.push(close);
   await waitFor(() => child.daemon.rootOnline);
   const b = await barista(child.addr, identity("pcagent"));
   cleanup.push(() => b.client.close());

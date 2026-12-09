@@ -1,14 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { startDaemon, waitFor, useCleanup } from "./helpers.ts";
+import { rootChild } from "./harness/pair.ts";
 
 const cleanup = useCleanup();
 
 describe("knownDaemons", () => {
   it("saves a child's address only after the Root can reach it", async () => {
-    const root = await startDaemon("root", { mode: "root" });
-    cleanup.push(root.stop);
-    const child = await startDaemon("pc1", { config: { root: root.addr } });
-    cleanup.push(child.stop);
+    const { root, child, close } = await rootChild({ childHost: "pc1" });
+    cleanup.push(close);
     await waitFor(() => child.daemon.rootOnline);
     await waitFor(() => root.daemon.config.knownDaemons["pc1"] !== undefined);
     expect(root.daemon.config.knownDaemons["pc1"]).toContain("127.0.0.1");
