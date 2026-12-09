@@ -2,9 +2,10 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
-import { Store } from "../packages/daemon/src/store.ts";
+import { SCHEMA_VERSION, Store } from "../packages/daemon/src/store.ts";
 import { tempDir } from "./helpers.ts";
 import { openStore } from "./harness/store.ts";
+import { toSchemaV5 } from "./harness/old-schema.ts";
 
 /**
  * #319 v16 §3.6, stage 1: schema v5. The `thread_hosts` backfill from a v4 home's three sources
@@ -45,6 +46,8 @@ function v4Home(): string {
   store.appendEvent(store.threadFile("T2", 1), creation("T2", "c3"));
   store.setKv("replicationDirty", ["T1"]);
   store.close();
+  // Back to 5 first (origin_seq_max and its trigger half, no v6 tables), then to 4.
+  toSchemaV5(home);
   const raw = new DatabaseSync(join(home, "cafe.db"));
   // A v4 home never had epochs: its rowids are small.
   raw.exec(`UPDATE events SET rowid = rowid - 4294967295; DROP TABLE thread_hosts; DROP TABLE log_epochs; DELETE FROM kv WHERE key IN ('threadHostsComplete', 'logId'); PRAGMA user_version = 4;
@@ -64,13 +67,14 @@ const rows = (home: string) => {
 };
 
 describe("schema v5 (#319 v16 §3.6)", () => {
-  it("backfills thread_hosts on a v4 home from origins, assignment targets and parent Orders, skipping this Host; keeps the dirty set", () => {
+  it("backfills thread_hosts on a v4 home from origins, assignment targets and parent Orders, skipping this Host", () => {
     const home = v4Home();
     const store = new Store(home, { migrate: true, host: "root" });
     cleanups.push(() => store.close());
     expect(rows(home)).toEqual(["P:hid-p:0", "T1:c2:0", "T1:hid-c1:0", "T2:c3:0", "T2:hid-p:0"]);
     expect(store.getKv("threadHostsComplete")).toBe(true);
-    expect(store.getKv("replicationDirty")).toEqual(["T1"]);
+    // v5 kept the protocol-4 dirty set; v6, run in the same open, drops it (§3.7).
+    expect(store.getKv("replicationDirty")).toBeUndefined();
     expect(store.getKv<string>("logId")).toMatch(/^[0-9a-f]{32}$/);
   });
 
@@ -120,7 +124,7 @@ describe("schema v5 (#319 v16 §3.6)", () => {
     raw.close();
     const daemon = new Store(home, { migrate: true, host: "root" });
     cleanups.push(() => daemon.close());
-    expect(version()).toBe(5);
+    expect(version()).toBe(SCHEMA_VERSION);
     expect(rows(home)).toContain("LATE:c7:0");
     expect(daemon.principals.get("connector", "d".repeat(64))).toBe("p-1");
   });
@@ -140,7 +144,7 @@ describe("schema v5 (#319 v16 §3.6)", () => {
     } finally {
       db.close();
     }
-    // A Store of an older release (schema 4) cannot open a migrated home; this one can (4 or 5).
+    // A Store of an older release (schema 4) cannot open a migrated home; this one can (4 to 6).
     const daemon = new Store(home, { migrate: true, host: "root" });
     daemon.close();
     const reopened = new Store(home, { migrate: false });

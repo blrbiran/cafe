@@ -5,6 +5,7 @@ import type { Order, ThreadMeta } from "@cafe/protocol";
 import { tempDir, useCleanup } from "./helpers.ts";
 import { SCHEMA_VERSION, Store } from "../packages/daemon/src/store.ts";
 import { openStore } from "./harness/store.ts";
+import { toSchemaV5 } from "./harness/old-schema.ts";
 
 const cleanup = useCleanup();
 
@@ -88,29 +89,28 @@ describe("schema ladder (#319 v14 §3.F)", () => {
     expect(() => openStore(home)).toThrow(/newer than this cafe/);
   });
 
-  it("folds the pull cursor into the reached position at version 2 (review #16)", () => {
+  it("folds the pull cursor away at version 2 (review #16); version 6 then drops the positions table", () => {
     const home = tempDir(cleanup, "cafe-ladder-v2-");
     openStore(home).close();
-    raw(home, `
+    toSchemaV5(home, `
       CREATE TABLE replication_cursor (thread_id TEXT NOT NULL, origin_host TEXT NOT NULL, seq INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (thread_id, origin_host)) WITHOUT ROWID;
       INSERT INTO origin_seq_max(thread_id, origin_host, max_seq, applied) VALUES ('t', 'held', 5, 3);
       INSERT INTO replication_cursor VALUES ('t', 'held', 4, 1), ('t', 'skipped', 7, 1);
       INSERT INTO kv(key, value) VALUES ('teamRosterCas', '{}');
-      PRAGMA user_version = 1;
     `);
+    raw(home, "PRAGMA user_version = 1");
     const store = openStore(home);
     try {
-      expect(store.replication.reachedOf("t").sort((a, b) => a.originHost.localeCompare(b.originHost))).toEqual([
-        { originHost: "held", seq: 5 }, { originHost: "skipped", seq: 7 },
-      ]);
-      expect(store.replication.position("t", "held")).toBe(4);
-      expect(store.replication.lag()).toEqual([{ threadId: "t", originHost: "held", behind: 1 }]);
       expect(store.getKv("teamRosterCas")).toBeUndefined();
+      // #319 v16 §3.7: no positions survive v6; nothing lags (stage 2 measures lag per link).
+      expect(store.replication.reachedOf("t")).toEqual([]);
+      expect(store.replication.lag()).toEqual([]);
     } finally {
       store.close();
     }
     const db = new DatabaseSync(join(home, "cafe.db"));
     expect(db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'replication_cursor'").get()).toBeUndefined();
+    expect(db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'origin_seq_max'").get()).toBeUndefined();
     db.close();
   });
 
@@ -201,6 +201,7 @@ describe("schema ladder (#319 v14 §3.F)", () => {
     }
   });
 
+  // v16 step 1 shim, removed in step 5: `advance` is remembered in memory (schema v6 has no table).
   it("writes a position only when it moves", () => {
     const home = tempDir(cleanup, "cafe-ladder-advance-");
     const store = openStore(home);

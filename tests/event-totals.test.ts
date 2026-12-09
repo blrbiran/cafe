@@ -6,8 +6,8 @@ import { tempDir } from "./helpers.ts";
 import { openStore } from "./harness/store.ts";
 
 /**
- * Round 90 (#319 v7 A2/A3): the derived tables (`events_totals`, `origin_seq_max`) must equal a
- * full-table recomputation after every kind of write. The triggers in `store.ts` keep them exact;
+ * Round 90 (#319 v7 A2/A3): the derived table `events_totals` must equal a full-table recomputation
+ * after every kind of write (#319 v16 §3.7: schema v6 dropped `origin_seq_max`). The triggers in `store.ts` keep them exact;
  * this test is the oracle that catches a trigger that forgets a branch (insert / import rewrite /
  * delete) or the wrong byte semantics.
  */
@@ -38,19 +38,7 @@ function truth(store: Store) {
   const db = (store as unknown as { db: { prepare: (sql: string) => { get: () => unknown; all: () => unknown[] } } }).db;
   const agg = db.prepare("SELECT COUNT(*) AS events, COALESCE(SUM(LENGTH(json)),0) AS bytes, COUNT(DISTINCT thread_id) AS threads FROM events").get() as { events: number; bytes: number; threads: number };
   const quarantined = (db.prepare("SELECT COUNT(*) AS n FROM (SELECT thread_id FROM events GROUP BY thread_id HAVING SUM(CASE WHEN type IN ('order.created','order.replaced') THEN 1 ELSE 0 END) = 0)").get() as { n: number }).n;
-  // Round 97 (v13 D1): behind = the highest position held minus the gap-free prefix held (or the pull
-  // cursor, if further). Positions are unique per origin, so the prefix is where `origin_seq` still
-  // equals its rank. The old oracle (`MAX - cursor`) called a Host holding every row "behind".
-  const lag = (db.prepare(`
-    SELECT p.thread_id AS threadId, p.origin_host AS originHost, p.mx - MAX(p.prefix, COALESCE(c.applied, 0)) AS behind
-    FROM (
-      SELECT thread_id, origin_host, MAX(origin_seq) AS mx, MAX(CASE WHEN origin_seq = rn THEN origin_seq ELSE 0 END) AS prefix
-      FROM (SELECT thread_id, origin_host, origin_seq, ROW_NUMBER() OVER (PARTITION BY thread_id, origin_host ORDER BY origin_seq) AS rn
-            FROM events WHERE origin_host IS NOT NULL AND origin_seq IS NOT NULL)
-      GROUP BY thread_id, origin_host
-    ) p LEFT JOIN origin_seq_max c ON c.thread_id = p.thread_id AND c.origin_host = p.origin_host
-    WHERE p.mx - MAX(p.prefix, COALESCE(c.applied, 0)) > 0`).all() as Array<{ threadId: string; originHost: string; behind: number }>);
-  return { agg, quarantined, lag };
+  return { agg, quarantined };
 }
 
 function expectParity(store: Store) {
@@ -58,11 +46,11 @@ function expectParity(store: Store) {
   const t = truth(store);
   expect({ events: m.events, bytes: m.bytes, threads: m.threads }).toEqual(t.agg);
   expect(m.quarantined).toBe(t.quarantined);
-  expect(m.replicationLag).toEqual(t.lag);
+  expect(m).not.toHaveProperty("replicationLag");
 }
 
 describe("derived event totals stay exact (#319 v7 A2/A3)", () => {
-  it("matches a full re-scan across append, import, cursor advance and delete", () => {
+  it("matches a full re-scan across append, import and delete", () => {
     const store = scratch();
     const file = store.threadFile("t1", 1_700_000_000_000);
     store.appendEvent(file, created("t1", "o1"));
@@ -75,11 +63,7 @@ describe("derived event totals stay exact (#319 v7 A2/A3)", () => {
     store.importJournal(file);
     expectParity(store);
 
-    store.replication.advance("t1", "h1", 2);
-    expectParity(store);
-
-    // Put a threads row first: deleteThreads removes both the imported events (via the DELETE
-    // trigger) and the derived origin rows (explicitly, since a stale origin would look ahead).
+    // Put a threads row first: deleteThreads removes the events, and the DELETE trigger their totals.
     store.putThread({
       threadId: "t1", orderId: "o1", kind: "order", channel: "default",
       from: { id: "cli:1", address: "cli@h1", host: "h1" }, targets: [], status: "done" as never,
@@ -92,8 +76,6 @@ describe("derived event totals stay exact (#319 v7 A2/A3)", () => {
 
   it("does not treat an empty home as 'never built'", () => {
     const store = scratch();
-    // A fresh store has zero rows but must still answer "nothing lags" (not "table missing").
-    expect(store.replication.lag()).toEqual([]);
     expect(store.eventsMetrics()).toMatchObject({ events: 0, bytes: 0, threads: 0, quarantined: 0 });
   });
 

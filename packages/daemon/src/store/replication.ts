@@ -1,14 +1,24 @@
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { envelopesOf, type SqliteDb } from "./core.ts";
 
+/** v16 step 1 shim, removed in step 5: how many Threads' skipped positions are remembered. */
+const ADVANCED_MAX = 10_000;
+
 /**
  * Round 92 (#319 v9 C): replication positions — how far this Host has reached each origin's events
- * per Thread and which origins a Thread holds (both `origin_seq_max`, kept by triggers and by
- * `advance`), and the resulting lag. Reads `events` by `origin_seq` but never triggers a journal
- * import: a peer pull answers from what is committed. Statements only.
+ * per Thread and which origins a Thread holds, for the protocol-4 pull (`replication.ts`). Reads
+ * `events` by `origin_seq` but never triggers a journal import: a peer pull answers from what is
+ * committed. Statements only.
+ *
+ * #319 v16 §3.7 (schema v6) dropped `origin_seq_max`, the table these positions were kept in. Until
+ * stage 2's step 5 deletes the pull path, they are derived from `events` (the partial index
+ * `events_thread_origin_seq`), and the positions a pull consumed past without a row (`advance`) are
+ * remembered in memory for this run only.
  */
 export class ReplicationPositions {
   private readonly db: SqliteDb;
+  /** v16 step 1 shim, removed in step 5: `threadId → origin → seq` a pull consumed past (`advance`). */
+  private readonly advanced = new Map<string, Map<string, number>>();
 
   constructor(db: SqliteDb) {
     this.db = db;
@@ -16,29 +26,50 @@ export class ReplicationPositions {
 
   /**
    * How far this Host has reached in `originHost`'s events of a Thread: held without a gap, or
-   * consumed and legitimately skipped (0 = nothing yet). Round 98 (#319 v14 §3.C′): this is
-   * `origin_seq_max.applied`; the separate pull cursor (`replication_cursor`) is gone.
+   * consumed and legitimately skipped (0 = nothing yet).
+   * v16 step 1 shim, removed in step 5: from the remembered position (or 0), chase the run of rows
+   * held right after it — what the schema-5 trigger kept in `origin_seq_max.applied`.
    */
   position(threadId: string, originHost: string): number {
-    const row = this.db.prepare("SELECT applied FROM origin_seq_max WHERE thread_id = ? AND origin_host = ?").get(threadId, originHost) as { applied: number } | undefined;
-    return row?.applied ?? 0;
-  }
-
-  /** Per origin, the position reached in a Thread: rows held, or positions consumed and skipped. */
-  reachedOf(threadId: string): Array<{ originHost: string; seq: number }> {
-    return this.db.prepare("SELECT origin_host AS originHost, MAX(max_seq, applied) AS seq FROM origin_seq_max WHERE thread_id = ?").all(threadId) as Array<{ originHost: string; seq: number }>;
+    const from = this.advanced.get(threadId)?.get(originHost) ?? 0;
+    const next = this.db.prepare(`SELECT 1 FROM events WHERE thread_id = ? AND origin_host = ? AND origin_seq = ?
+      AND origin_host IS NOT NULL AND origin_seq IS NOT NULL`).get(threadId, originHost, from + 1);
+    if (!next) return from;
+    const end = this.db.prepare(`SELECT MIN(e.origin_seq) AS n FROM events e
+      WHERE e.thread_id = ? AND e.origin_host = ? AND e.origin_seq > ? AND e.origin_host IS NOT NULL AND e.origin_seq IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM events n WHERE n.thread_id = e.thread_id AND n.origin_host = e.origin_host AND n.origin_seq = e.origin_seq + 1
+          AND n.origin_host IS NOT NULL AND n.origin_seq IS NOT NULL)`).get(threadId, originHost, from) as { n: number | null };
+    return end.n ?? from;
   }
 
   /**
-   * A pull consumed every position up to `seq` (applied or legitimately skipped). One statement, and
-   * it writes only when the position moves: a pull that brought nothing new (the common case — the
-   * pushes got there first) changes no page. An origin this Host holds no row of gets a row with
-   * `max_seq = 0`, so the skipped positions are remembered.
+   * Per origin, the position reached in a Thread: rows held, or positions consumed and skipped.
+   * v16 step 1 shim, removed in step 5: the highest row held, or the remembered position.
+   */
+  reachedOf(threadId: string): Array<{ originHost: string; seq: number }> {
+    const reached = new Map(this.originsOf(threadId).map((o) => [o.originHost, o.maxSeq]));
+    for (const [originHost, seq] of this.advanced.get(threadId) ?? []) reached.set(originHost, Math.max(reached.get(originHost) ?? 0, seq));
+    return [...reached].map(([originHost, seq]) => ({ originHost, seq }));
+  }
+
+  /**
+   * A pull consumed every position up to `seq` (applied or legitimately skipped).
+   * v16 step 1 shim, removed in step 5: remembered in memory for this run (schema v6 has no table for
+   * it); a restart pulls the skipped positions once more and consumes them again.
    */
   advance(threadId: string, originHost: string, seq: number): void {
-    this.db.prepare(`INSERT INTO origin_seq_max(thread_id, origin_host, max_seq, applied) VALUES (?, ?, 0, ?)
-      ON CONFLICT(thread_id, origin_host) DO UPDATE SET applied = excluded.applied WHERE origin_seq_max.applied < excluded.applied`)
-      .run(threadId, originHost, seq);
+    let origins = this.advanced.get(threadId);
+    if ((origins?.get(originHost) ?? 0) >= seq) return;
+    if (!origins) {
+      if (this.advanced.size >= ADVANCED_MAX) this.advanced.delete(this.advanced.keys().next().value!);
+      this.advanced.set(threadId, (origins = new Map()));
+    }
+    origins.set(originHost, seq);
+  }
+
+  /** v16 step 1 shim, removed in step 5: deleted Threads start from nothing (`deleteThreads`, after COMMIT). */
+  forget(threadIds: readonly string[]): void {
+    for (const threadId of threadIds) this.advanced.delete(threadId);
   }
 
   /**
@@ -69,10 +100,14 @@ export class ReplicationPositions {
     return [...open, ...closed];
   }
 
-  /** Every origin this Thread holds events from, so a replica knows what to pull. Derived table so a
-   * 500-Thread `askAhead` does not GROUP BY over each Thread's whole history. */
+  /**
+   * Every origin this Thread holds events from, so a replica knows what to pull.
+   * v16 step 1 shim, removed in step 5: grouped over the Thread's rows in the partial index (schema v6
+   * dropped the derived table).
+   */
   originsOf(threadId: string): Array<{ originHost: string; maxSeq: number }> {
-    return (this.db.prepare("SELECT origin_host AS originHost, max_seq AS maxSeq FROM origin_seq_max WHERE thread_id = ? ORDER BY origin_host").all(threadId) as Array<{ originHost: string; maxSeq: number }>);
+    return (this.db.prepare(`SELECT origin_host AS originHost, MAX(origin_seq) AS maxSeq FROM events
+      WHERE thread_id = ? AND origin_host IS NOT NULL AND origin_seq IS NOT NULL GROUP BY origin_host ORDER BY origin_host`).all(threadId) as Array<{ originHost: string; maxSeq: number }>);
   }
 
   /** Round 97: whether this Host already holds an event (a primary-key lookup). */
@@ -80,10 +115,13 @@ export class ReplicationPositions {
     return this.db.prepare("SELECT 1 FROM events WHERE event_id = ?").get(eventId) !== undefined;
   }
 
-  /** Round 97 (v13 D1): per origin, the position this Host holds without a gap (`origin_seq_max.applied`). */
+  /**
+   * Round 97 (v13 D1): per origin, the position this Host holds without a gap.
+   * v16 step 1 shim, removed in step 5: `position` for every origin held or remembered.
+   */
   appliedOf(threadId: string): Map<string, number> {
-    const rows = this.db.prepare("SELECT origin_host AS originHost, applied FROM origin_seq_max WHERE thread_id = ?").all(threadId) as Array<{ originHost: string; applied: number }>;
-    return new Map(rows.map((r) => [r.originHost, r.applied]));
+    const origins = new Set([...this.originsOf(threadId).map((o) => o.originHost), ...(this.advanced.get(threadId)?.keys() ?? [])]);
+    return new Map([...origins].map((originHost) => [originHost, this.position(threadId, originHost)]));
   }
 
   /**
@@ -98,9 +136,11 @@ export class ReplicationPositions {
     if (!threadIds.length) return out;
     const unique = [...new Set(threadIds)];
     // SQLite's default limit is 32,766 bound parameters; a batch this large is still far below it.
+    // v16 step 1 shim, removed in step 5: grouped over the partial index, as `originsOf`.
     const rows = this.db.prepare(
-      `SELECT thread_id, origin_host AS originHost, max_seq AS maxSeq FROM origin_seq_max
-        WHERE thread_id IN (${unique.map(() => "?").join(", ")}) ORDER BY thread_id, origin_host`,
+      `SELECT thread_id, origin_host AS originHost, MAX(origin_seq) AS maxSeq FROM events
+        WHERE thread_id IN (${unique.map(() => "?").join(", ")}) AND origin_host IS NOT NULL AND origin_seq IS NOT NULL
+        GROUP BY thread_id, origin_host ORDER BY thread_id, origin_host`,
     ).all(...unique) as Array<{ thread_id: string; originHost: string; maxSeq: number }>;
     for (const row of rows) {
       const list = out.get(row.thread_id) ?? [];
@@ -112,14 +152,13 @@ export class ReplicationPositions {
 
   /**
    * The replication lag per origin: positions this Host knows exist (it holds a later one) but has
-   * not applied without a gap. Reads `origin_seq_max` (kept by triggers) instead of grouping over
-   * `events`, so the 2 s retry loop is cheap at any history size. Round 97 (v13 D1): measured against
-   * `applied` (pushed and local rows advance it), not only the pull cursor, so a caught-up Host is idle.
+   * not applied without a gap.
+   * v16 step 1 shim, removed in step 5: always empty. It read `origin_seq_max`, which schema v6
+   * dropped; over `events` it would group the whole table every 2 s. Lost pushes are still found by
+   * the position exchange (`askAhead`); a gap only this Host's own rows reveal waits for stage 2's
+   * paging, which replaces this (§4.9: per-link lag).
    */
   lag(): Array<{ threadId: string; originHost: string; behind: number }> {
-    return (this.db.prepare(`
-      SELECT thread_id AS threadId, origin_host AS originHost, max_seq - applied AS behind
-      FROM origin_seq_max WHERE max_seq > applied`)
-      .all() as Array<{ threadId: string; originHost: string; behind: number }>);
+    return [];
   }
 }

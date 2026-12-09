@@ -97,7 +97,9 @@ describe("tombstones (#319 v16 §3.5)", () => {
     expect(store.tombstoned(ev("T", "rebuilt-1", "c", deletedAt + 10, 1))).toBe(false);
   });
 
-  it("N30: a rebuilt Thread numbers this Host's events above the snapshot and does not lag; remote origins are not seeded", () => {
+  // #319 v16 §3.7 (rev.7 I4): schema v6 dropped `origin_seq_max`, and with it the seeding and the
+  // "does not lag" half of N30; the numbering above the snapshot stays (§3.5).
+  it("N30: a rebuilt Thread numbers this Host's events above the snapshot; a remote event does not move this Host's floor", () => {
     const { store, deletedAt } = deletedStore();
     store.putThread(meta(store, "T", HOME_HOST));
     const file = store.threadFile("T", 1);
@@ -105,14 +107,11 @@ describe("tombstones (#319 v16 §3.5)", () => {
     store.appendEvent(file, ev("T", "c-rebuilt-3", "c", deletedAt + 1, 3));
     const origins = () => Object.fromEntries(store.replication.originsOf("T").map((o) => [o.originHost, o.maxSeq]));
     expect(origins()).toEqual({ c: 3 });
-    // The remote origin's gap below 3 is real until a pull settles it.
-    expect(store.replication.lag()).toEqual([{ threadId: "T", originHost: "c", behind: 3 }]);
-    // This Host's first event after the rebuild is numbered from the snapshot (k = 3) and seeded.
+    // This Host's first event after the rebuild is numbered from the snapshot (k = 3).
     const mine = ev("T", "mine-again", HOME_HOST, deletedAt + 2);
     store.appendEvent(file, mine);
     expect(mine.originSeq).toBe(4);
-    expect(store.replication.lag().filter((l) => l.originHost === HOME_HOST)).toEqual([]);
-    expect(store.replication.position("T", HOME_HOST)).toBe(4);
+    expect(origins()).toEqual({ c: 3, [HOME_HOST]: 4 });
   });
 
   it("N30 (rev.5): an old-version child rebuilt from 1 after the Root deleted T; lost pushes are pulled and the Root ends with every row", async () => {
@@ -123,12 +122,13 @@ describe("tombstones (#319 v16 §3.5)", () => {
     // Pushes: the creation and n4 arrive, n2 and n3 are lost.
     expect(apply(child[0]!)).toEqual({ kind: "stored" });
     expect(apply(child[3]!)).toEqual({ kind: "stored" });
-    expect(store.replication.lag()).toEqual([{ threadId: "T", originHost: "c", behind: 3 }]);
+    // v16 step 1 shim, removed in step 5: `lag()` is empty since schema v6; the pull below is what counts.
+    expect(store.replication.appliedOf("T").get("c")).toBe(1);
     const fetch: PageFetcher = async ({ seq }) => ({ events: child.filter((e) => e.originSeq! > seq), done: true, origins: [{ originHost: "c", maxSeq: 4 }] });
     const replication = new Replication({ store, fetch, apply, log: () => {} });
     await replication.pullThreads([{ threadId: "T", origins: [{ originHost: "c", maxSeq: 4 }] }], fetch, HOME_HOST);
     expect(store.replication.holds("n2") && store.replication.holds("n3")).toBe(true);
-    expect(store.replication.lag()).toEqual([]);
+    expect(store.replication.appliedOf("T").get("c")).toBe(4);
   });
 
   it("N30/I-1: a pull of an absent Thread writes no position, never re-asks the first page, and does not re-fetch in the same run", async () => {

@@ -115,7 +115,7 @@ describe("replication position", () => {
     expect(store.replication.appliedOf("t1").get("h1")).toBe(1);
     at("p2", 2);
     expect(store.replication.appliedOf("t1").get("h1")).toBe(3);
-    expect(store.replication.lag()).toEqual([{ threadId: "t1", originHost: "h1", behind: 2 }]);
+    // v16 step 1 shim, removed in step 5: `lag()` is empty since schema v6 (no `origin_seq_max`).
     at("p4", 4);
     expect(store.replication.appliedOf("t1").get("h1")).toBe(5);
     expect(store.replication.lag()).toEqual([]);

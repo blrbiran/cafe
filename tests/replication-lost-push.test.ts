@@ -1,13 +1,16 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { stringify } from "yaml";
 import { describe, expect, it } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { FAST, barista, customer, identity, startDaemon, tempDir, untilClosed, useCleanup, waitFor } from "./helpers.ts";
 import { enrollTestChild } from "./tls-helpers.ts";
 import { Replication } from "../packages/daemon/src/replication.ts";
+import { SCHEMA_VERSION } from "../packages/daemon/src/store.ts";
 import { openStore } from "./harness/store.ts";
+import { toSchemaV5 } from "./harness/old-schema.ts";
 
 /**
  * Round 97 (#319 v13 D1–D3): a push lost on a link that stays up. The receiver cannot see a missing
@@ -155,9 +158,10 @@ describe("a pull applies only the serving Host's own origin when asked to (#319 
 
 // Project rule (Round 96): a new startup migration is proven by starting a daemon on a home that
 // holds the old data. Here: `origin_seq_max` without `applied`, the old insert trigger, a dense origin
-// and an origin with a hole below its maximum.
+// and an origin with a hole below its maximum. #319 v16 §3.7: the ladder now goes on to schema v6,
+// which drops the table again; the positions are derived from `events` (v16 step 1 shim, removed in step 5).
 describe("origin applied positions on an old home (#319 v13 D1 migration)", () => {
-  it("adds the column, replaces the trigger and seeds the gap-free positions when the daemon starts", async () => {
+  it("runs the Round 97 step and then schema v6 when the daemon starts; positions are the gap-free ones", async () => {
     const home = tempDir(cleanup, "cafe-applied-migration-");
     const store = openStore(home);
     const file = store.threadFile("t", 1);
@@ -167,9 +171,9 @@ describe("origin applied positions on an old home (#319 v13 D1 migration)", () =
     store.appendEvent(file, ev("r2", "dense", 2, { type: "order.replied", agentId: "w", text: "a", final: false }));
     store.appendEvent(file, ev("h1", "holey", 1, { type: "order.replied", agentId: "w", text: "b", final: false }));
     store.appendEvent(file, ev("h3", "holey", 3, { type: "order.replied", agentId: "w", text: "c", final: false }));
-    const db = (store as unknown as { db: { exec(sql: string): void } }).db;
-    // Back to the pre-Round-97 shape.
-    db.exec(`
+    store.close();
+    // Back to schema 5, then to the pre-Round-97 shape.
+    toSchemaV5(home, `
       DROP TRIGGER events_totals_ai;
       CREATE TRIGGER events_totals_ai AFTER INSERT ON events BEGIN
         INSERT INTO events_totals(thread_id,n,chars,creations) VALUES (new.thread_id,1,LENGTH(new.json),0)
@@ -180,15 +184,19 @@ describe("origin applied positions on an old home (#319 v13 D1 migration)", () =
       END;
       ALTER TABLE origin_seq_max DROP COLUMN applied;
       DELETE FROM kv WHERE key = 'originAppliedBuilt';
-      PRAGMA user_version = 0;
     `);
-    store.close();
+    const raw = new DatabaseSync(join(home, "cafe.db"));
+    raw.exec("PRAGMA user_version = 0");
+    raw.close();
 
     const d = await startDaemon("migrated", { home });
     cleanup.push(d.stop);
-    expect(d.daemon.store.replication.appliedOf("t")).toEqual(new Map([["dense", 2], ["holey", 0]]));
-    expect(d.daemon.store.replication.lag()).toEqual([{ threadId: "t", originHost: "holey", behind: 3 }]);
-    // The new trigger: a pushed next position advances `applied`.
+    const check = new DatabaseSync(join(home, "cafe.db"));
+    expect(check.prepare("SELECT 1 FROM sqlite_master WHERE name = 'origin_seq_max'").get()).toBeUndefined();
+    expect((check.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(SCHEMA_VERSION);
+    check.close();
+    expect(d.daemon.store.replication.appliedOf("t")).toEqual(new Map([["dense", 2], ["holey", 1]]));
+    // A pushed next position advances it.
     d.daemon.store.ensureLogOpen();
     d.daemon.store.appendEvent(file, ev("r3", "dense", 3, { type: "order.replied", agentId: "w", text: "d", final: false }));
     expect(d.daemon.store.replication.appliedOf("t").get("dense")).toBe(3);

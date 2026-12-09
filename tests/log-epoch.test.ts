@@ -213,6 +213,9 @@ describe("log epochs (#319 v16 §3.1)", () => {
     expect(rowids(home)).toEqual([1, 2]);
     expect(epochs(home).map((e) => e.n)).toEqual([0]);
     expect(store.getKv<string>("logId")).not.toBe(logId);
+    // #319 v16 §3.7 (rev.8 I-6, M-7): the seed epoch has handed out every renumbered rowid; the old id is retired.
+    expect(store.epochHi(0)).toBe(2);
+    expect(store.getKv<string[]>("retiredLogIds")).toEqual([logId]);
     expect(store.getKv<number>("journalMirrorRowid")).toBe(2);
     expect(store.getKv<number>("searchRowid")).toBe(1);
     // rev.5 M-1: `since` is a rowid too; every receiver starts the new log id from 0.
