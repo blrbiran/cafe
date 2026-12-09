@@ -263,7 +263,32 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
-### Round 99 — #319 v15：L10 完整版两轮评审未收敛（停在 spec）→ Web 渲染测试 → 共享信封夹具 → schema 3（状态索引改为部分索引，写页 −4%）（已合并到本地 main，**未推送**）
+### Round 100 — #319 v16：L10 spec 四次评审（第一阶段仍差 1 个 CRITICAL，已写进 rev.4 处置）→ schema 4（一次性启动修复进迁移阶梯）→ 孤儿事件重投修复 → 活动时间只前进 → 测试改用共享 harness → Thread 行拆分与索引裁剪实测不做（已合并到 main 并推送）
+
+- **状态快照（接手先核对，不要照抄 HEAD）：** 本轮以一个 merge 提交并入 main，之后只有 spec rev.4 与本 handoff 的文档提交；用户授权本轮推送，`git rev-list --left-right --count main...origin/main` 应为 `0 0`。已合并的分支 round-97/98/99/100 与所有 agent 工作树已删除（用户同意「删已合并分支」，以后每轮合并后照此清理）。daemon 已用新代码重启：协议仍是 4（TUI 不必重启），`PRAGMA user_version` = 4，kv `startupRepairs` 已删，`/api/health` 的 `upgradeRepairFailed` = 0；重启前先停 daemon 再备份到 `~/.cafe/backups/round-100-stopped-<时间>/`。
+- **用户拍板（本轮）：** ① 授权本轮推送；② L10 由我按「整体最优」定：并处置 + 再评审，评审同时比较其它复制模型；③ COMMIT 下一步先写设计 + 离线量页；④ 删除已合并分支。
+- **阅读顺序：** [v16 spec](../superpowers/specs/2026-12-09-cafe-log-shipping-v16-design.md)（rev.4；§13–§15 是第三、四次评审与第一阶段增量评审的处置）→ [Thread 行拆分](../superpowers/specs/2026-12-09-cafe-thread-row-split-design.md) → [索引裁剪](../superpowers/specs/2026-12-09-cafe-index-pruning.md) → 本节。
+- **结果：**
+  1. **L10（v16）**：把 v15 §9/§9.2 并进正文并加「备选模型」比较（A 日志传送 / B 按 Thread 版本向量 / C L10-lite 加补丁），推荐 A。评审轨迹：第三次 2 CRITICAL（墓碑误拒删除后的新事件；`log/page` 不带日志身份）→ rev.2；第四次：第一阶段 0、第二阶段 2 CRITICAL（纪元无历史；发送端视界过滤丢行）→ rev.3（`log_epochs` 表、去掉发送端过滤、按时间门控的墓碑、惰性开纪元、EPOCH=2^32、只有持租约的 daemon 迁到 v5、pending 过期）；对 rev.3 的第一阶段增量评审又出 **1 CRITICAL**（删除后重建的 Thread 永远「落后」，协议 4 每 2 秒重拉）→ rev.4 已写处置（用墓碑给 `origin_seq_max` 播种、`advance` 条件改为「Thread 本地存在」）。**没有写任何 L10 代码**；第一阶段 = schema v5、协议 4；第二阶段 = schema v6、协议 5。
+  2. **schema 4**：`finalReplyAt`/`finalReport` 两个一次性修复从 `recover()` 搬进迁移阶梯（`Store.schemaV4`），旧 kv 标记已完成的不再跑、标记随之删除。单行修不了只跳过并计数（`/api/health` 的 `upgradeRepairFailed`），只有 SQL 语句失败才回滚整个阶梯、版本留在 3。daemon.ts −107 行。
+  3. **孤儿事件重投（既有缺陷，v16 作者发现）**：在 Thread 建立前到达的事件被记成「已见」，Thread 建立后重投被当重复丢弃（明文链路必现）。修法：标成孤儿的 id 在 Thread 出现后放行（`orphanEvents`，上限 10k）。这是过渡补丁，v16 第一阶段用「不进 seen」替换。测试 `tests/orphan-event-redelivery.test.ts`。未修：拉取时多 origin 按事件时间排序，时钟偏差可让回复排在创建前，游标越过后不再重投——只有 v16 能根治。
+  4. **活动时间只前进（既有缺陷，第四次评审 I7）**：迟到的旧事件把 `lastActivityAt`/`contentActivityAt` 拉回旧时间，可能让 Thread 被提前清理。改为取最大值。测试 `tests/activity-monotonic.test.ts`（修前在断言处失败）。
+  5. **测试 harness**：`tests/harness/pair.ts` 从「无人使用」变成在同一 home 上重启 Root 的标准做法；25 个测试文件改用 `rootChild()`/`restartableRoot()`，tests 净 −49 行，测试数不变。5 个重启测试没迁：同端口重启后 Node 连接池会复用死连接（ECONNRESET），见 pair.ts 注释。
+  6. **删掉无调用者的 `listOpen`**（全表扫创建索引；恢复走 `openPage`）。
+  7. **COMMIT 写页（不做）**：Thread 行拆分实测 **+2.9%** 页（页数跟 Thread 触碰的 b-tree 数走，不跟行宽；WITHOUT ROWID 大行溢出），列表读约慢 2.3 倍。索引裁剪：不伤热读路径的最佳组合 −4.6%，低于 5% 门槛。唯一较大的一项（合并两个频道活动索引，−2.9%）要把频道列表改按「内容更新时间」排序，属于产品决定，见「等用户」。新脚本 `scripts/pages-scenarios.ts`（`--plans`、`--indexes`），录制在 scratchpad `rec/`（会被清理）。
+- **门禁：** typecheck（三个 tsconfig）；全量 334 文件 / 1,973 条：第一次（负载 ~60）1,970 过、2 跳过；合并 activity 修复后再跑一次，2 条失败（`v4-31-cli`、`replication-cursor` 的 idle 用例），当时负载冲到 80，两个文件单独连跑 3 次全过，判为负载偶发；`routing:eval` 67/67；`authority-drill` 11/11；web build；**多 Host 压测**（负载 ~20）：7 个复制/多 Host 文件 × 4 并发 × 3 轮 = 12/12 通过。注意 zsh 不按空格拆未加引号的变量，压测脚本要用数组 `"${F[@]}"`。
+- **等用户/下一轮：**
+  1. **L10 第一阶段**：rev.4 处置未经独立复核。建议下一轮先派一次只看 §15 改动的快速评审，0 CRITICAL 就实现第一阶段（schema v5，协议 4），并按 +1% 页门槛实测。
+  2. **第二阶段的 Agent 迁移**（rev.3 开放点）：第二阶段的帧和分页用不到 `registry`。倾向加一个持久的 `agent.relocated` 事件；需在第二阶段评审前定。
+  3. **频道列表排序**（产品决定）：改按「最后内容更新」排序可省 2.9% 写页（合并两个索引），但心跳等只续租的活动不再把对话顶到前面（#261 的决定）。默认不改。
+  4. 旧项：Identity/Teams 服务化；5 个同端口重启测试的 ECONNRESET（可让 harness 的 fetch 关 keep-alive）。
+- **行为变化（需知悉）：** 库升到 schema 4 后 Round 99 的 cafe 会拒绝打开；单行修复失败不再阻止启动。活动时间不再因迟到的旧事件回退。
+- **Dogfooding 台账建议（纯文本）：** Round 98、99 节的建议仍待转交。本轮新增：
+  - 新问题（建议登记并标为已修，Round 100）：明文多 Host 下，先于 Thread 创建到达的回复在 Thread 建立后重投会被当成重复丢弃，Root 上永久缺这条回复。证据：`tests/orphan-event-redelivery.test.ts`（修前 5 条事件只到 4 条）。复测：子 Host 与 Root 断开期间完成一单，重连后 Root 上该对话的回复完整。
+  - 新问题（建议登记并标为已修，Round 100）：迟到的旧事件会把对话的「最后活动时间」拉回过去，列表排序跳动，开了保留期时可能被提前清理。证据：`tests/activity-monotonic.test.ts`。复测：重连补齐旧事件后，对话在列表中的位置与时间不倒退。
+  - 备注（行为变化，Round 100）：schema 4；旧版 cafe 打不开升级后的库。复测：升级后 `cafe daemon status` 正常、`/api/health` 中 `upgradeRepairFailed` 为 0。
+
+### Round 99 — #319 v15：L10 完整版两轮评审未收敛（停在 spec）→ Web 渲染测试 → 共享信封夹具 → schema 3（状态索引改为部分索引，写页 −4%）（已合并到 main；Round 100 开头推送）
 
 - **状态快照（接手先核对，不要照抄 HEAD）：** 本轮以一个 merge 提交并入本地 main，之后只有本 handoff 的文档提交；**本轮没有推送授权**，`main` 领先 `origin/main`（推送等用户决定）。分支 `round-99` 与两个 agent 工作树分支（`worktree-agent-*`，内容已并入）保留，可删。daemon 已用新代码重启：**协议仍是 4**（本轮没有断代，TUI 不必为本轮重启），`PRAGMA user_version` = 3；重启前先停 daemon 再备份 `~/.cafe/cafe.db` 到 `~/.cafe/backups/round-99-stopped-<时间>/`。
 - **用户拍板（本轮）：** ① L10 完整版本轮做、允许协议 5，**前提是 spec 评审收敛**；② 多 Host 压测等负载 < 40 再跑；③ Web 测试加 `@testing-library/react` + `happy-dom`（仅开发依赖）改成渲染测试。
