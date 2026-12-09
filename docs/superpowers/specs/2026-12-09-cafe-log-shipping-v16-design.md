@@ -425,8 +425,8 @@ CREATE TABLE deleted_threads (thread_id TEXT NOT NULL, origin_host TEXT NOT NULL
 - **建表 `thread_repairs`**（rev.9，CRIT-B，§4.5）：
 
   ```sql
-  CREATE TABLE thread_repairs (thread_id TEXT PRIMARY KEY, peer TEXT NOT NULL, mode TEXT NOT NULL,
-    started_at INTEGER NOT NULL) WITHOUT ROWID;
+  CREATE TABLE thread_repairs (thread_id TEXT NOT NULL, peer TEXT NOT NULL, mode TEXT NOT NULL,
+    started_at INTEGER NOT NULL, PRIMARY KEY (thread_id, peer, mode)) WITHOUT ROWID;   -- rev.9 快检 m-a：键含 peer、mode
   ```
 
   一行表示「这个 Thread 的孤儿修复开始了、还没完成」。写入、删除与上限见 §4.5；`deleteThreads` 在同一事务里删它（§3.3 的删除一条）。启动时（`armLog()` 时，与墓碑一起）读进内存集合，常见路径零语句。
@@ -642,16 +642,17 @@ log/page { mode, id?, epoch?, after, priorCursor?, includeOwnOrigin?: true }   /
 - **应用历史**：先于被保持的行、逐条按 §3.4 分类；墓碑判定跳过（触发它的孤儿已通过时间门控，或 Thread 没有墓碑）。可重试失败：这一轮作废，位置不动，2 s 后整页重来。
 - **修复标记 `thread_repairs`**（rev.9，CRIT-B）。
   - 问题：rev.8 靠「Thread 不存在」重新识别孤儿。历史的第一块里有创建；它提交以后、其余几块应用之前，这一轮若停下（崩溃、断开、可重试失败、字节预算），Thread 已经存在。重请求时被保持的孤儿行不再是孤儿，照常应用，位置越过它；创建与它之间的历史再也不会被取。
-  - 做法：每个 `log/prior` 响应块在**一个**工作单元（`store.group`）里应用。第一块在同一个单元里 `INSERT OR IGNORE INTO thread_repairs(thread_id, peer, mode, started_at)`；`done: true` 的那一块在同一个单元里 `DELETE` 它（那一块全都已持有、没有别的写时，删除单独成一个小单元）。内存集合在单元提交后更新（after-commit）。
+  - 做法：每个 `log/prior` 响应块在**一个**工作单元（`store.group`）里应用。第一块在同一个单元里 `INSERT OR IGNORE INTO thread_repairs(thread_id, peer, mode, started_at)`（这条链路自己的键）；`done: true` 的那一块在同一个单元里只 `DELETE` **这条链路自己的**标记 `(thread_id, peer, mode)`（那一块全都已持有、没有别的写时，删除单独成一个小单元）。内存集合在单元提交后更新（after-commit）。**任何一个标记**都让这个 Thread 的行按孤儿处理（rev.9 快检 m-a）；例外是本连接已经完成过这个 Thread 的修复（连接内存里的 `repaired` 集合）：这时别的 `(peer, mode)` 的标记不再让本连接停住，否则会每轮重修同一个 Thread。别的标记留给它自己的链路续修或过期。
   - 效果：只要标记在，这个 Thread 的行在 `fromRoot`、`fromChildPlain` 链路上就按孤儿处理（上面的孤儿判断），位置停住、修复再触发；重复的 `log/prior` 从头取时，已应用的行由 `holds` 逐行跳过。崩溃发生在任何两块之间，磁盘上要么没有标记（第一块还没提交，Thread 也不存在），要么有标记（Thread 存在但不完整），两种情况都会重新识别为孤儿。
-  - **对端没有更多历史**：`log/prior` 回 `done: true`（含 `fromRoot` 回空），标记删除。之后 Thread 仍不存在，就是下面的「真正的孤儿」：越过并计数。
+  - **对端没有更多历史**：`log/prior` 回 `done: true`（含 `fromRoot` 回空），标记删除，**但只在 `before > 1`，或发送方明说它在 `before` 之下没有这个 Thread 的行（响应带 `none: true`，发送方确认过 `thread_hosts` 有这一行且查询为空）时才删**（rev.9 快检 CRIT）。`before ≤ 1` 的空响应什么也证明不了（位置 0 之下本来就没有行），标记保留。删除后 Thread 仍不存在，就是下面的「真正的孤儿」：越过并计数。
   - **本机删掉这个 Thread**：`deleteThreads` 在同一事务里删标记（§3.3、§3.7）。
-  - **重连时恢复**：链路建立、进入 `live` 或 `paging` 之后，对内存集合里 `(peer, mode)` 与这条链路相同的标记，主动发一次 `log/prior`（`before` 取当前位置 + 1），不必等这个 Thread 再有新行。崩溃留下的标记因此在下一次连上时了结。
+  - **重连时恢复**：链路建立、进入 `live` 或 `paging` 之后，对与这条链路 `(peer, mode)` 相同的标记，**只在这个位置记录自标记写入以来没有被重置过时**（同一个 `gen` 与 `log_id`，且 `pos > 0`；标记写入时在内存里记下当时的 `gen`、`log_id`）才主动发 `log/prior`（`before` 取 `pos + 1`）。记录被重置过（`mismatch`、对端换 `logId`、角色互换把标记改挂到 `pos = 0` 的新记录）就不主动续修：`before = 1` 会得到空的 `done`、把标记删掉，旧行之后又被墓碑拒绝，Thread 永远残缺（rev.9 快检 CRIT）。这时保留标记，等这个 Thread 的下一行到达时按孤儿触发修复，`before` 取那一行的 `pos`。
   - **重置时改挂，不清除**：标记的 `(peer, mode)` 只决定「重连时由哪条链路主动续修」，不限制谁能修：任何一条 `fromRoot`/`fromChildPlain` 入向链路看到带标记 Thread 的行，都按孤儿处理并发 `log/prior`，并在第一块的单元里把标记改挂到自己。位置被重置时，标记留下，修复照旧经 `log/prior` 完成（它不受不回送规则限制，本机起源、又被本机裁剪的行也会取回）：
     - **`mismatch` 或对端换 `logId`**：标记按 `(peer, mode)` 记，不含 `log_id`，所以不用改；从 0 引导时这个 Thread 的行一到就是孤儿，`log/prior` 发往新日志，`before` 取那一行的 `pos`。
-    - **角色互换**（模式变了，§4.1）：新模式的位置记录建立时，同一个写里 `UPDATE thread_repairs SET mode = ? WHERE peer = ? AND mode = ?`，重连续修发往新模式；对端换成另一台 Host（例如子 Host 改连新的 Root）时，新链路上第一次看到这个 Thread 的行就把标记改挂过去，重连续修此后走新链路。
+    - **角色互换**（模式变了，§4.1）：新模式的位置记录建立时，同一个写里 `INSERT OR IGNORE` 新键 `(thread_id, peer, 新 mode)` 再删旧键，修复由这个 Thread 的下一行触发（新记录 `pos = 0`，不主动续修，见上）；对端换成另一台 Host（例如子 Host 改连新的 Root）时，新链路看到这个 Thread 的行就按孤儿修复并写自己的标记，旧对端的标记留给旧对端续修或按下文过期。
     - **本机起源恢复武装**（§4.4）：同 `mismatch`，标记不动。
-  - **上限**：`thread_repairs` 至多 1024 行。标记只在修复进行中或被中断时存在，正常情况下至多「入向链路数 × 8」行。到达上限时不开始新的修复：孤儿照样停住位置，链路的 `repairing` 健康信号（§4.9）一直亮着，直到已有的修复完成、标记减少。这是一个不应碰到的断言式上限，碰到就说明修复卡住，健康信号让人看见。
+  - **上限**：`thread_repairs` 至多 1024 行。标记只在修复进行中或被中断时存在，正常情况下至多「入向链路数 × 8」行。到达上限时不开始新的修复：孤儿照样停住位置，链路的 `repairing` 健康信号（§4.9）一直亮着，直到已有的修复完成、标记减少。
+  - **过期**（rev.9 快检 m-b）：`started_at < now − min(7 d, retention)` 的标记删除（与暂存行的过期同一个视界、同一个执行者：保留期开启时由保留期扫描做，关闭时由那个每日定时器做，§3.4），每删一行计数 `replication.repair_expired`，在 `/api/health` 可见。这样一个再也不回来的对端留下的标记不会一直占着上限。过期以后，这个 Thread 若之后又有行到达且 Thread 已存在，就不再修复（与「阶段 1 期间已经重建的 Thread」同类，§11）。
 - **真正的孤儿**：历史应用完以后 Thread 在本机仍不存在（发送方那里也没有这个 Thread 的创建，例如发送方的副本本身残缺；或 `fromRoot` 回了空），这一行就是真正补不上的孤儿。接收方把这个 `threadId` 记进内存集合 `unresolved`，重请求时该 Thread 的孤儿按 `rejected(orphan)` 越过，并计数 `replication.orphan_unresolved`。~~只在本轮分页内有效，位置越过它就清掉~~ **rev.9（m1）：`unresolved` 挂在连接（`Peer` 对象）上、按发送方的 `logId` 分开，整条连接期间有效**：位置越过一个孤儿以后，同一 Thread 后面的行也不会再触发一次注定落空的修复。连接断开或发送方 `logId` 变化时丢弃；崩溃或重连只会让每个这样的 Thread 再试一次，有界。
 - **`fromChildTls`（Root 从 TLS 子 Host 收）不做修复**（I-2）：孤儿照今天暂存进 `pending_events`（ADR-0009），位置照常越过，不发 `log/prior`。原因：TLS 子 Host 只送本机起源的行，Root 的身份校验也拒绝它转来的别人起源的行（`daemon.ts` 约 5955–5958 行），所以它给不出 Root 缺的创建。限制记入 §11。
 - **与加入点 `prior` 的关系**：加入点的 `prior`（上文，带 `joinAt`）仍是**快路径**，覆盖正常的加入；孤儿修复是**修复路径**，只在接收方自己缺了 Thread（裁剪后重新加入、墓碑过期、v5 之前的删除）时才走。正常运行里零额外往返：新 Thread 的创建先于它的回复到达。
@@ -793,7 +794,7 @@ log/page { mode, id?, epoch?, after, priorCursor?, includeOwnOrigin?: true }   /
 | N42 | rev.7（M1）：`fromChildTls` 只送 origin 等于本机 hostId 的行；收到的事件先查 `holds` 再做身份校验 | `log-relevance.test.ts`：明文转 TLS 的子 Host，明文时期的名字 origin 行不经 TLS 送出；Root 已持有、身份与当前链路不符的行在引导中是 `consumed`，不计 `bad_identity` |
 | N43 | rev.7（I4、M7）：schema v6 没有 `origin_seq_max` 及其触发器部分；墓碑快照与 Root 的回填重跑改读 `events`，结果与 v5 相同 | `schema-v6.test.ts`：v5 → v6 迁移后表与触发器不在、`events_totals` 照常维护；删除与重建的快照、序号下限与 v5 下相同；子 Host 转 Root 的回填重跑覆盖相同的行 |
 | N44 | rev.8（I-4）：页与 `log/prior` 的响应只在 `gen` 与 `after`（或 `threadId`、`cursor`）都与当前状态相符时才应用；重置（`mismatch`、武装）同时改内存记录并递增 `gen`，包括不在线的对端 | `log-identity.test.ts`：页请求在途时武装 → 迟到的响应被丢弃，位置保持 0；对端不在线时武装，随后一次无关的搭车写 → 磁盘上仍是重置后的值 |
-| N46 | rev.9（CRIT-B）：Thread 有 `thread_repairs` 标记时，它的行在 `fromRoot`、`fromChildPlain` 上按孤儿处理；标记与第一块历史同单元写入、与最后一块同单元删除；对端没有更多历史时删除并计数；`deleteThreads` 删除它；重置时不删除而改挂（角色互换改 `mode`，换对端由新链路接手）；重连后主动续修；至多 1024 行 | `log-orphan.test.ts`：历史三块，**第一块（含创建）提交后崩溃** → 重启后 T 存在但带标记，被保持的孤儿行仍停住，修复重来，最终 T 的历史完整、本机 `seq` 顺序因果；第二块之后断开 → 重连后不等新行就续修完成；修复中本机删掉 T → 标记随之消失；修复中对端换 `logId` → 标记保留，从 0 引导时 T 的行触发修复，最终 T 齐全，**包括本机起源、被本机裁剪过的行**；修复中角色互换 → 标记改挂到新模式、在新模式下修完；4 MiB 预算让大历史分轮取完；`repairing` 在卡住时显示时长 |
+| N46 | rev.9（CRIT-B）：Thread 有 `thread_repairs` 标记时，它的行在 `fromRoot`、`fromChildPlain` 上按孤儿处理；标记与第一块历史同单元写入、与最后一块同单元删除；对端没有更多历史时删除并计数；`deleteThreads` 删除它；重置时不删除而改挂（角色互换改 `mode`，换对端由新链路接手）；重连后主动续修；至多 1024 行 | `log-orphan.test.ts`：历史三块，**第一块（含创建）提交后崩溃** → 重启后 T 存在但带标记，被保持的孤儿行仍停住，修复重来，最终 T 的历史完整、本机 `seq` 顺序因果；第二块之后断开 → 重连后不等新行就续修完成；修复中本机删掉 T → 标记随之消失；修复中对端换 `logId` → 标记保留，从 0 引导时 T 的行触发修复，最终 T 齐全，**包括本机起源、被本机裁剪过的行**；修复中角色互换 → 标记改挂到新模式、在新模式下修完；4 MiB 预算让大历史分轮取完；`repairing` 在卡住时显示时长；rev.9 快检：修复中对端换 `logId`（新记录 `pos = 0`）后重连 → 不主动续修、标记保留，T 的下一行触发修复并补齐；`before = 1` 的空 `done` 不删标记；两条链路各有标记时，一条修完只删自己的、本连接不再因另一条的标记停住；标记超过 `min(7 d, retention)` 过期并计数 `repair_expired` |
 | N45 | rev.8（I-6）：`log_epochs.hi` 记每个纪元发出过的最高 rowid：开下一个纪元时补写（若为空）、干净停机与换纪元时写、`deleteThreads` 时取较大值；rev.9（m5）：v6 迁移为每个已关闭的纪元填好 `hi` | `log-epoch.test.ts`：开纪元后崩溃再开 → 前一纪元的 `hi` 等于幸存的最大 rowid；删除最新行再崩溃 → `hi` 不下降 |
 
 ## 6. 删除清单
@@ -1291,6 +1292,9 @@ v16 的 §12 前四条已经关闭：`prior` 分块（§4.5）、`pending_full`�
 | m4 | MINOR | §11 仍写着情形 3 的误报 | §11 改为 rev.8 起已消除 | — |
 | m5 | MINOR | 已关闭纪元的 `hi` 为 NULL 要退回扫描 | §3.7 v6 迁移一次 `GROUP BY rowid / EPOCH` 填好 | N45 |
 | m6 | MINOR | 加入点 `prior` 的查询没写 `COALESCE` | §4.5 写明查询 | — |
+| 快检 CRIT | CRITICAL | 重连续修用 `before = pos + 1`；重置后记录 `pos = 0`，`before = 1` 得到空 `done`、标记被删，旧行又被墓碑拒，Thread 永远残缺 | §4.5：只在记录自标记写入后未被重置（同 `gen`、同 `log_id`、`pos > 0`）时主动续修，否则等下一行触发、`before` 取那一行；`done` 只在 `before > 1` 或发送方带 `none: true` 时删标记 | N46 |
+| 快检 m-a | MINOR | 标记按 `thread_id` 一个键，多条链路互相覆盖 | §3.7 键改为 `(thread_id, peer, mode)`；任何标记都让行成为孤儿；每次修复只删自己的；本连接修完后不再因别的标记停住 | N46 |
+| 快检 m-b | MINOR | 再也不回来的对端的标记会一直占上限 | §4.5 按 `started_at` 与暂存行同一视界（`now − min(7 d, retention)`）过期，计数 `replication.repair_expired` | N46 |
 
 **补充**：
 
