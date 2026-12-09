@@ -368,7 +368,7 @@ export class Store {
   }
 
   /**
-   * Schema version 4 (Round 99, #319): the one-time row repairs `Daemon.recover()` used to run at start
+   * Schema version 4 (Round 100, #319): the one-time row repairs `Daemon.recover()` used to run at start
    * until a kv flag (`startupRepairs`, Round 92) said the home had finished them. Both fill a field of
    * Threads closed before the live fold (`applyThreadState`) wrote it, from the Thread's own events,
    * and append nothing. They read `events` and write `threads` only, so they run here, inside the
