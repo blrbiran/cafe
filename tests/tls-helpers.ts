@@ -33,11 +33,6 @@ export function httpsRequest(opts: { host: string; port: number; path: string; c
   });
 }
 
-/** A `node:https` Agent that trusts one CA, for client-side tests. */
-export function caAgent(ca: string): Agent {
-  return new Agent({ ca });
-}
-
 /**
  * Enroll a test child with a one-use invite and install its TLS materials under `childHome`:
  * `tls/ca.crt`, `tls/<host>.crt`, `tls/<host>.key`. Returns the pinned Root ID and CA fingerprint

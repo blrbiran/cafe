@@ -43,8 +43,10 @@ it("bounded UI writer stops at the cap and disconnects a real slow socket", asyn
     });
     await attached;
     expect(d.daemon.streamCounts.sse).toBe(1);
+    // #319 v17 §3.G: the writer refuses after a handful of frames, so 8 of them prove the same
+    // thing as 96 did (cap, refusal, gap, disconnect) for ~5.5 MiB less work per run.
     const text = "x".repeat(64 * 1024);
-    const frameCount = 96;
+    const frameCount = 8;
     for (let i = 0; i < frameCount; i++) {
       const env: ThreadEnvelope = {
         eventId: `fixture-${i}`, host: "sse-slow-baseline", at: i, threadId: "thread", orderId: "order",
