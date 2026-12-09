@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import type { Order, ThreadMeta } from "@cafe/protocol";
 import { tempDir, useCleanup } from "./helpers.ts";
 import { SCHEMA_VERSION, Store } from "../packages/daemon/src/store.ts";
 
@@ -18,6 +19,43 @@ const indexExists = (home: string, name: string): boolean => {
 const raw = (home: string, sql: string): void => {
   const db = new DatabaseSync(join(home, "cafe.db"));
   try { db.exec(sql); } finally { db.close(); }
+};
+
+const version = (home: string): number => {
+  const db = new DatabaseSync(join(home, "cafe.db"));
+  try {
+    return (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
+  } finally {
+    db.close();
+  }
+};
+
+/**
+ * A home at version 3 with one closed Thread whose row predates `finalReplyAt` and `finalReport`: its
+ * events hold a final reply and a report, its row neither (`appendEvent` writes no row). `sql` runs
+ * before the version is set back.
+ */
+const oldHome = (prefix: string, sql = "", more?: (store: Store, meta: ThreadMeta) => void): string => {
+  const home = tempDir(cleanup, prefix);
+  const store = new Store(home);
+  const from = { id: "cli:t", address: "cli@h", host: "h" };
+  const file = store.threadFile("t", 100);
+  const meta: ThreadMeta = {
+    threadId: "t", orderId: "o", kind: "order", from, origin: "human", targets: [], status: "done", summary: "t", summaryTurn: 1,
+    createdAt: 100, closedAt: 500, file, turns: 1, replies: [{ agentId: "agent:a", address: "a@h", text: "answer", at: 300 }], declines: [],
+    reportedOrderId: "o",
+  };
+  const order: Order = { orderId: "o", threadId: "t", kind: "order", channel: "default", from, origin: "human", body: "t", chain: [], depth: 0, createdAt: 100, turn: 1, history: [] };
+  const env = { threadId: "t", orderId: "o", host: "h" };
+  store.putThread(meta);
+  store.appendEvent(file, { ...env, eventId: "e1", at: 100, event: { type: "order.created", order } });
+  store.appendEvent(file, { ...env, eventId: "e2", at: 300, event: { type: "order.replied", agentId: "agent:a", text: "answer", final: true } });
+  store.appendEvent(file, { ...env, eventId: "e3", at: 400, event: { type: "order.reported", agentId: "agent:a", text: "the report" } });
+  store.appendEvent(file, { ...env, eventId: "e4", at: 500, event: { type: "order.closed", status: "done" } });
+  more?.(store, meta);
+  store.close();
+  raw(home, `${sql} PRAGMA user_version = 3;`);
+  return home;
 };
 
 describe("schema ladder (#319 v14 §3.F)", () => {
@@ -73,6 +111,72 @@ describe("schema ladder (#319 v14 §3.F)", () => {
     const db = new DatabaseSync(join(home, "cafe.db"));
     expect(db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'replication_cursor'").get()).toBeUndefined();
     db.close();
+  });
+
+  it("repairs a version-3 home's rows that predate finalReplyAt/finalReport once, at version 4", () => {
+    const home = oldHome("cafe-ladder-v4-");
+    const store = new Store(home);
+    try {
+      expect(store.upgradeRepairs).toEqual({ finalReplyAt: 1, finalReport: 1 });
+      expect(store.threads.get("t")).toMatchObject({ finalReplyAt: 300, finalReport: { orderId: "o", agentId: "agent:a", address: "a@h", text: "the report", at: 400 } });
+      // Nothing appended: the step only writes the row.
+      expect(store.readEvents(store.threads.get("t")!.file)).toHaveLength(4);
+      // The row loses both fields again; a home at version 4 runs no step, so nothing refills them.
+      const { finalReplyAt: _at, finalReport: _report, ...bare } = store.threads.get("t")!;
+      store.putThread(bare);
+    } finally {
+      store.close();
+    }
+    expect(version(home)).toBe(4);
+    const again = new Store(home);
+    try {
+      expect(again.upgradeRepairs).toEqual({ finalReplyAt: 0, finalReport: 0 });
+      expect(again.threads.get("t")?.finalReplyAt).toBeUndefined();
+      expect(again.threads.get("t")?.finalReport).toBeUndefined();
+    } finally {
+      again.close();
+    }
+  });
+
+  it("skips a repair the Round 92 kv flag marks finished, and drops the flag", () => {
+    const home = oldHome("cafe-ladder-v4-flag-", `INSERT INTO kv(key, value) VALUES ('startupRepairs', '{"finalReplyAt":true,"finalReport":true}');`);
+    const store = new Store(home);
+    try {
+      expect(store.upgradeRepairs).toEqual({ finalReplyAt: 0, finalReport: 0 });
+      expect(store.threads.get("t")?.finalReplyAt).toBeUndefined();
+      expect(store.threads.get("t")?.finalReport).toBeUndefined();
+      expect(store.getKv("startupRepairs")).toBeUndefined();
+    } finally {
+      store.close();
+    }
+    expect(version(home)).toBe(4);
+
+    // A flag that marks only one repair finished: the other one still runs.
+    const partial = oldHome("cafe-ladder-v4-partial-", `INSERT INTO kv(key, value) VALUES ('startupRepairs', '{"finalReplyAt":true}');`);
+    const opened = new Store(partial);
+    try {
+      expect(opened.upgradeRepairs).toEqual({ finalReplyAt: 0, finalReport: 1 });
+      expect(opened.getKv("startupRepairs")).toBeUndefined();
+    } finally {
+      opened.close();
+    }
+  });
+
+  it("fails the open and keeps version 3 when a repair throws", () => {
+    // A second reported row whose `file` names no Thread: reading its journal throws (`not a journal path`).
+    const home = oldHome("cafe-ladder-v4-fail-", `INSERT INTO kv(key, value) VALUES ('startupRepairs', '{"finalReplyAt":true}');`,
+      (store, meta) => store.putThread({ ...meta, threadId: "bad", createdAt: 200, file: `${store.home}/sessions/` }));
+    expect(() => new Store(home)).toThrow(/schema 4: could not repair Thread bad/);
+    expect(version(home)).toBe(3);
+    // Rolled back whole: the flag is still there and the good row was not written either.
+    const db = new DatabaseSync(join(home, "cafe.db"));
+    try {
+      expect(db.prepare("SELECT value FROM kv WHERE key = 'startupRepairs'").get()).toEqual({ value: '{"finalReplyAt":true}' });
+      const row = db.prepare("SELECT meta FROM threads WHERE thread_id = 't'").get() as { meta: string };
+      expect(JSON.parse(row.meta).finalReport).toBeUndefined();
+    } finally {
+      db.close();
+    }
   });
 
   it("writes a position only when it moves", () => {
