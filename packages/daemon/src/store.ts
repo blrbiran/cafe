@@ -10,6 +10,7 @@ import { OwnerDeliveryData } from "./store/owner-delivery.ts";
 import { PendingEvents, type MissingEventAuthority } from "./store/pending.ts";
 import { ReplicationPositions } from "./store/replication.ts";
 import { LogReceived, ThreadRepairs } from "./store/log-links.ts";
+import { LogScan } from "./store/log-scan.ts";
 import { SearchIndex } from "./store/search.ts";
 import { AgentRecords } from "./store/agents.ts";
 import { ArtifactRecords } from "./store/artifacts.ts";
@@ -71,6 +72,16 @@ export interface JournalRow {
   originHost: string;
   originSeq: number | null;
   json: string;
+  /** The event's own time (`env.at`; the `joinAt` of a frame's `prior`, rev.8 M-2). */
+  at: number;
+  /** #319 v16 §4.2: the Host link this row was received over (absent for a row written here). */
+  via?: object;
+}
+
+/** #319 v16 §3.1, §4.4: the sender's log identity — its id and its current epoch, if it ever opened one. */
+export interface LogIdentity {
+  id: string;
+  epoch?: { n: number; run: string };
 }
 
 export interface StoreOptions {
@@ -186,6 +197,8 @@ export class Store {
   readonly logReceived: LogReceived;
   /** #319 v16 §3.7, §4.5: orphan repairs under way or interrupted. */
   readonly threadRepairs: ThreadRepairs;
+  /** #319 v16 §4.4–§4.6: the log-shipping statements over `events` (page scan, `since`, batched holds). */
+  readonly logScan: LogScan;
   /** Round 92 (#319 v9 C): which principal a caller credential (human / connector / operator) maps to. */
   readonly principals: CallerPrincipals;
   /** Round 92 (#319 v9 C): the owner's private delivery records (assignments, variants). */
@@ -219,9 +232,20 @@ export class Store {
   /**
    * #319 v16 §3.2: called after a successful COMMIT with exactly that transaction's event rows,
    * after the relevance cache has taken its entries and before the gate opens and after-commit
-   * actions run. Stage 1 frames nothing from it (protocol 4); stage 2's link layer will.
+   * actions run. Stage 2's link layer frames `log/append` from it (§4.3): it also gets the
+   * transaction's relevance entries (a Host made relevant in this commit, at its `since`, rev.8 M-1)
+   * and whether this was a group's COMMIT (the daemon releases its outbox itself after a standalone
+   * transaction, which opens no gate).
    */
-  onCommitted?: (journal: readonly JournalRow[]) => void;
+  onCommitted?: (journal: readonly JournalRow[], relevance: readonly RelevanceEntry[], grouped: boolean) => void;
+  /** The commit hook threw (after its COMMIT): the link layer sends every live link back to paging. */
+  onCommitHookFailed?: () => void;
+  /**
+   * #319 v16 §4.2: the event being applied from a Host link, set by the daemon around the apply. The
+   * row inserted for exactly this event records the link it came over (`via`); rows the apply writes
+   * for other events (this Host's own, written in reaction) do not.
+   */
+  receiving?: { eventId: string; via: object };
   private commitHookFailures = 0;
   private afterCommitFailures = 0;
   private grouped = false;
@@ -290,6 +314,7 @@ export class Store {
     this.threadHosts.setSelf(opts.host);
     this.logReceived = new LogReceived(this.db);
     this.threadRepairs = new ThreadRepairs(this.db);
+    this.logScan = new LogScan(this.db);
     this.principals = new CallerPrincipals(this.db);
     this.ownerDelivery = new OwnerDeliveryData(this.db);
     this.pending = new PendingEvents(this.db);
@@ -1118,7 +1143,7 @@ export class Store {
       if (this.db.isTransaction) this.control("ROLLBACK");
       throw error;
     }
-    this.runCommitHook();
+    this.runCommitHook(false);
     this.mirror?.committed();
     this.runAfterCommit();
     return result;
@@ -1146,7 +1171,7 @@ export class Store {
    * entries first (R1), then the hook sees its rows; the journal is empty afterwards either way. A
    * hook that throws costs the cache (every Thread is read again), never the committed data.
    */
-  private runCommitHook(): void {
+  private runCommitHook(grouped: boolean): void {
     const journal = this.journal;
     const relevance = this.relevance;
     if (!journal.length && !relevance.length) return;
@@ -1154,11 +1179,15 @@ export class Store {
     this.relevance = [];
     try {
       if (relevance.length) this.threadHosts.apply(relevance);
-      if (journal.length) this.onCommitted?.(journal);
+      if (journal.length) this.onCommitted?.(journal, relevance, grouped);
     } catch (error) {
       this.commitHookFailures++;
       this.threadHosts.invalidateAll();
       this.logMessage?.(`commit hook failed: ${(error as Error).message}`);
+      // §3.2 (N28, stage 2): frames of this commit may be missing; live links page from their position.
+      try {
+        this.onCommitHookFailed?.();
+      } catch { /* the hook's own failure is already reported */ }
     }
   }
 
@@ -1248,7 +1277,7 @@ export class Store {
     // COMMIT", and the JSONL export is not the authority. Releasing only after the after-commit
     // drain made the first frame of a group wait for every export in it (measured up to 50 ms
     // under load, which tripped 300 ms test ack timeouts).
-    this.runCommitHook();
+    this.runCommitHook(true);
     this.onGroupCommitted?.();
     this.mirror.committed();
     this.draining = true;
@@ -1338,6 +1367,34 @@ export class Store {
   }
 
   /**
+   * #319 v16 §4.4: this log's identity for a page or a frame — the id, and the current epoch (the
+   * highest `log_epochs.n`, this run's once it opened one; none while the home never opened one,
+   * rev.7 I1). Cached: only this Store opens epochs, and only `renumberLog` (at arm time) changes the id.
+   */
+  logIdentity(): LogIdentity {
+    if (!this.identity) {
+      const id = this.getKv<string>("logId");
+      if (id === undefined) throw new InvariantError("log_not_open", "this home has no log id (the daemon's Store creates it)");
+      const top = this.db.prepare("SELECT n, run FROM log_epochs ORDER BY n DESC LIMIT 1").get() as { n: number; run: string } | undefined;
+      this.identity = { id, ...(top ? { epoch: { n: top.n, run: top.run } } : {}) };
+    }
+    return this.identity;
+  }
+
+  /** §4.4 (rev.3 S2-C1): the `run` of epoch `n` in this log's history (one key read), if it has one. */
+  epochRun(n: number): string | undefined {
+    return (this.db.prepare("SELECT run FROM log_epochs WHERE n = ?").get(n) as { run: string } | undefined)?.run;
+  }
+
+  /** Rowids per epoch (`EPOCH`; smaller in tests). */
+  get logEpochSize(): number {
+    return this.epochSize;
+  }
+
+  /** The cached `logIdentity()`; dropped when an epoch opens or the log is renumbered. */
+  private identity?: LogIdentity;
+
+  /**
    * Open the next epoch: a FULL commit of its `log_epochs` row makes everything before it durable, so
    * no rowid an earlier opening handed out (even one lost with a WAL tail) is handed out again.
    */
@@ -1355,8 +1412,10 @@ export class Store {
         const base = n * this.epochSize;
         const end = this.eventsEnd();
         if (end >= base) throw new InvariantError("epoch_behind", `events reach rowid ${end}, at or past the new epoch's base ${base}`);
-        this.db.prepare("INSERT INTO log_epochs(n, run) VALUES (?, ?)").run(n, randomBytes(8).toString("hex"));
+        const run = randomBytes(8).toString("hex");
+        this.db.prepare("INSERT INTO log_epochs(n, run) VALUES (?, ?)").run(n, run);
         this.epochBase = base;
+        this.identity = undefined;
       });
     } finally {
       this.control("PRAGMA synchronous = NORMAL");
@@ -1406,6 +1465,7 @@ export class Store {
       this.db.exec("PRAGMA legacy_alter_table = OFF");
     }
     if (mirrorCursor !== undefined && this.mirror) this.mirror.cursor = mirrorCursor;
+    this.identity = undefined;
   }
 
   /**
@@ -1428,7 +1488,8 @@ export class Store {
       }
       throw error;
     }
-    this.journal.push({ rowid, threadId, originHost, originSeq, json });
+    const receiving = this.receiving;
+    this.journal.push(receiving?.eventId === env.eventId ? { rowid, threadId, originHost, originSeq, json, at: env.at, via: receiving.via } : { rowid, threadId, originHost, originSeq, json, at: env.at });
     // #319 v16 §3.3: on a Root, the Hosts this event makes relevant, in its own transaction: its
     // origin (a creation's is the creator), its assignments' targets and the parent Order's Host.
     if (this.threadHosts.enabled) {

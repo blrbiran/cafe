@@ -1,0 +1,335 @@
+import { LogPageParams, type LogMode } from "@cafe/protocol";
+import type { Peer, SyncReply } from "@cafe/protocol/peer";
+import type { JournalRow, LogIdentity, Store } from "../store.ts";
+import type { RelevanceEntry } from "../store/thread-hosts.ts";
+
+/** §4.4: a page carries at most this many entries. */
+export const PAGE_ENTRIES = 500;
+/** §4.4, §4.3 (R9): a page's entries, and a frame's, stay within this many bytes of JSON. */
+export const LOG_BYTES = 1024 * 1024;
+/** §4.4 (rev.8 I-5): a page scans for at most this long on the sender's main thread. */
+export const PAGE_SCAN_MS = 5;
+/** §4.4: the clock is read once per this many scanned rows. */
+const CLOCK_EVERY = 64;
+/**
+ * §4.3 (rev.7 I5, rev.8 I-5): a live receiver whose position trails the last commit by more than this
+ * many rowids gets a frame with no entries that only moves its position. An initial value, to be
+ * checked against the rows a 5 ms page actually scans (step 6's delivery report).
+ */
+export const N_POS = 1000;
+
+/** One direction of a Host link, seen from the sending side (§4.1): `catchup`, or `live(sentUpTo)`. */
+export interface SendLink {
+  readonly peer: Peer;
+  /** The relevance rule this Host applies on the link. */
+  readonly mode: LogMode;
+  /** The receiving Host's two keys (name and hostId; the name twice when it has no hostId). */
+  readonly peerKeys: readonly [string, string];
+  state: "catchup" | "live";
+  /** The last rowid queued to the peer (`live` only). */
+  sentUpTo: number;
+  /** The `after` of the peer's latest page request: the position it confirmed (§4.9). */
+  confirmed?: number;
+}
+
+export interface LogSenderDeps {
+  store: Store;
+  /** This Host's two keys: its name and its hostId (the name twice before it has one). */
+  selfKeys(): readonly [string, string];
+  /** The page budget's clock (ms); tests inject one that advances per read (§4.4, N39). */
+  now?: () => number;
+  /** Read the clock once per this many rows (default 64; a test reads it every row). */
+  clockEvery?: number;
+  log?: (message: string) => void;
+}
+
+/** A page's answer before it is encoded. */
+export interface PageScan {
+  entries: string[];
+  upTo: number;
+  done: boolean;
+}
+
+const encodeEntry = (pos: number, origin: string, originSeq: number | null, json: string) =>
+  `{"pos":${pos},"originHost":${JSON.stringify(origin)},"originSeq":${originSeq ?? "null"},"env":${json}}`;
+
+/**
+ * #319 v16 §4.2–§4.4: the sending half of log shipping. A receiver pages through this Host's `events`
+ * in rowid order (`log/page`, answered synchronously from committed rows); once a page reaches the
+ * end the link is `live` and every later commit's relevant rows follow as one `log/append` frame,
+ * queued behind the group's other frames (`Peer.enqueueAfterCommit`). Nothing here is durable: the
+ * receiver holds the position, and a new connection starts in `catchup`.
+ */
+export class LogSender {
+  private readonly deps: LogSenderDeps;
+  private readonly links = new Map<Peer, SendLink>();
+  /** Page requests that arrived before their link was attached (a plaintext uplink's hello race). */
+  private readonly early = new Map<Peer, Array<() => void>>();
+
+  constructor(deps: LogSenderDeps) {
+    this.deps = deps;
+  }
+
+  /** Start sending over `peer` (a new connection starts in `catchup`, I10). */
+  attach(peer: Peer, mode: LogMode, peerKeys: readonly [string, string]): SendLink {
+    const link: SendLink = { peer, mode, peerKeys, state: "catchup", sentUpTo: 0 };
+    this.links.set(peer, link);
+    const early = this.early.get(peer);
+    this.early.delete(peer);
+    for (const run of early ?? []) run();
+    return link;
+  }
+
+  detach(peer: Peer): void {
+    this.links.delete(peer);
+    this.early.delete(peer);
+  }
+
+  link(peer: Peer): SendLink | undefined {
+    return this.links.get(peer);
+  }
+
+  /** Every attached link (health, tests). */
+  all(): SendLink[] {
+    return [...this.links.values()];
+  }
+
+  /**
+   * `log/page` (§4.4), registered with `Peer.handleSync`. Answers from committed rows only: inside an
+   * open transaction it waits a turn (and checks again). The link goes to `catchup` on the request and
+   * to `live` in the same synchronous step as the final page's reply, so a frame of a later commit
+   * can only follow that reply on the wire.
+   */
+  handlePage(peer: Peer, raw: unknown, reply: SyncReply): void {
+    if (peer.isClosed) return;
+    const link = this.links.get(peer);
+    if (!link) {
+      const queue = this.early.get(peer) ?? [];
+      if (queue.length >= 4) return reply.error("not_ready", "the link is not ready yet");
+      queue.push(() => this.handlePage(peer, raw, reply));
+      this.early.set(peer, queue);
+      return;
+    }
+    if (this.deps.store.inTransaction) {
+      setImmediate(() => {
+        if (this.links.get(peer) === link) this.handlePage(peer, raw, reply);
+      });
+      return;
+    }
+    const parsed = LogPageParams.safeParse(raw);
+    if (!parsed.success) return reply.error("bad_request", "invalid log/page request");
+    const params = parsed.data;
+    link.state = "catchup";
+    link.confirmed = params.after;
+    if (params.mode !== link.mode) return reply({ gen: params.gen, error: "mode_mismatch" });
+    const identity = this.deps.store.logIdentity();
+    const head = `{"gen":${params.gen},"id":${JSON.stringify(identity.id)}${identity.epoch ? `,"epoch":${JSON.stringify(identity.epoch)}` : ""},"after":${params.after}`;
+    if (!this.compatible(identity, params)) {
+      return reply.raw(`${head},"mismatch":true,"upTo":${params.after},"entries":[],"done":false}`);
+    }
+    const page = this.scan(link, params.after, params.includeOwnOrigin === true);
+    if (page.done) {
+      link.state = "live";
+      link.sentUpTo = page.upTo;
+    }
+    reply.raw(`${head},"upTo":${page.upTo},"entries":[${page.entries.join(",")}],"done":${page.done}}`);
+  }
+
+  /**
+   * §4.4 (rev.3 S2-C1, rev.7 I1): whether the receiver's position is a prefix of this log. Position 0
+   * always is. Otherwise the id must be this log's, and the epoch it saw must still be in this log's
+   * history with the same `run`; a receiver that saw no epoch read only rows from before any epoch
+   * (below the first epoch's base).
+   */
+  compatible(identity: LogIdentity, params: Pick<LogPageParams, "id" | "epoch" | "after">): boolean {
+    if (params.after === 0) return true;
+    if (params.id !== identity.id) return false;
+    if (params.epoch) return this.deps.store.epochRun(params.epoch.n) === params.epoch.run;
+    return params.after < this.deps.store.logEpochSize;
+  }
+
+  /**
+   * §4.4 (rev.7 I5/I7, rev.8 I-1/I-5, rev.9 IMP-1): one page after `after` — one statement, read until
+   * 500 entries, the time budget, or the end. `upTo` is the last rowid scanned (filtered rows count; no
+   * entries still moves the position), or the last entry's when the byte budget cut the page.
+   */
+  scan(link: SendLink, after: number, includeOwn: boolean): PageScan {
+    return link.mode === "fromRoot" ? this.scanFromRoot(link, after, includeOwn) : this.scanFromChild(link, after, includeOwn);
+  }
+
+  private budget(): () => boolean {
+    const now = this.deps.now ?? (() => performance.now());
+    const every = this.deps.clockEvery ?? CLOCK_EVERY;
+    const started = now();
+    let rows = 0;
+    return () => ++rows % every === 0 && now() - started >= PAGE_SCAN_MS;
+  }
+
+  private scanFromRoot(link: SendLink, after: number, includeOwn: boolean): PageScan {
+    const scan = this.deps.store.logScan;
+    const keys = new Set(link.peerKeys);
+    // rev.8 I-5: `since` per Thread, for this page only (never the commit path's LRU).
+    const since = new Map<string, number | null>();
+    const relevant: Array<{ rowid: number; origin: string; originSeq: number | null }> = [];
+    const spent = this.budget();
+    let upTo = after;
+    let done = true;
+    for (const row of scan.scanMeta(after)) {
+      upTo = row.rowid;
+      let from = since.get(row.threadId);
+      if (from === undefined) since.set(row.threadId, (from = scan.sinceOf(row.threadId, link.peerKeys)));
+      if (from !== null && from <= row.rowid && (includeOwn || !keys.has(row.origin))) {
+        relevant.push(row);
+        if (relevant.length >= PAGE_ENTRIES) {
+          done = false;
+          break;
+        }
+      }
+      if (spent()) {
+        done = false;
+        break;
+      }
+    }
+    const json = scan.jsonOf(relevant.map((r) => r.rowid));
+    const entries: string[] = [];
+    let bytes = 0;
+    for (let i = 0; i < relevant.length; i++) {
+      const row = relevant[i]!;
+      const body = json.get(row.rowid);
+      if (body === undefined) continue;
+      if (entries.length && bytes + body.length > LOG_BYTES) return { entries, upTo: relevant[i - 1]!.rowid, done: false };
+      bytes += body.length;
+      entries.push(encodeEntry(row.rowid, row.origin, row.originSeq, body));
+    }
+    return { entries, upTo, done };
+  }
+
+  private scanFromChild(link: SendLink, after: number, includeOwn: boolean): PageScan {
+    const scan = this.deps.store.logScan;
+    // rev.7 M1: a TLS child ships only rows of its own hostId and ignores `includeOwnOrigin` (§4.2).
+    const rows = link.mode === "fromChildTls" ? scan.scanOwnOrigin(after, this.deps.selfKeys()[1]) : scan.scanOtherOrigin(after, link.peerKeys, includeOwn);
+    const entries: string[] = [];
+    const spent = this.budget();
+    let bytes = 0;
+    let upTo = after;
+    let done = true;
+    for (const row of rows) {
+      if (row.json !== null) {
+        if (entries.length && bytes + row.json.length > LOG_BYTES) {
+          done = false;
+          break;
+        }
+        bytes += row.json.length;
+        entries.push(encodeEntry(row.rowid, row.origin, row.originSeq, row.json));
+      }
+      upTo = row.rowid;
+      if (entries.length >= PAGE_ENTRIES || spent()) {
+        done = false;
+        break;
+      }
+    }
+    return { entries, upTo, done };
+  }
+
+  /**
+   * §4.3: the commit hook's part (`Store.onCommitted`, after the relevance cache took this commit's
+   * entries). Every `live` link gets the commit's relevant rows as one frame (split past 1 MiB), or a
+   * position-only frame when it would trail by more than `N_POS`; a link with neither gets nothing and
+   * its position stays. A failure sends the link back to paging (§3.2 N28).
+   */
+  onCommitted(journal: readonly JournalRow[], relevance: readonly RelevanceEntry[]): void {
+    if (!journal.length || !this.links.size) return;
+    let identity: LogIdentity | undefined;
+    for (const link of this.links.values()) {
+      if (link.state !== "live" || link.peer.isClosed) continue;
+      try {
+        identity ??= this.deps.store.logIdentity();
+        this.frame(link, journal, relevance, identity);
+      } catch (error) {
+        this.deps.log?.(`log frame to ${link.peer.meta.host ?? "a Host"} failed, back to paging: ${(error as Error).message}`);
+        this.toCatchup(link);
+      }
+    }
+  }
+
+  /** §3.2 (N28): the commit hook failed — every live link goes back to paging from its position. */
+  hookFailed(): void {
+    for (const link of this.links.values()) if (link.state === "live") this.toCatchup(link);
+  }
+
+  private toCatchup(link: SendLink): void {
+    link.state = "catchup";
+    try {
+      const identity = this.deps.store.logIdentity();
+      link.peer.enqueueAfterCommit(`{"method":"log/append","params":{"id":${JSON.stringify(identity.id)},"epoch":${JSON.stringify(identity.epoch ?? { n: 0, run: "-" })},"catchup":true}}`);
+    } catch {
+      link.peer.close();
+    }
+  }
+
+  private frame(link: SendLink, journal: readonly JournalRow[], relevance: readonly RelevanceEntry[], identity: LogIdentity): void {
+    const last = journal[journal.length - 1]!.rowid;
+    const pick = this.selector(link, relevance);
+    const chunks: string[][] = [[]];
+    const ends: number[] = [];
+    let bytes = 0;
+    for (const row of journal) {
+      if (!pick(row)) continue;
+      let chunk = chunks[chunks.length - 1]!;
+      if (chunk.length && bytes + row.json.length > LOG_BYTES) {
+        chunks.push((chunk = []));
+        bytes = 0;
+      }
+      bytes += row.json.length;
+      chunk.push(encodeEntry(row.rowid, row.originHost, row.originSeq, row.json));
+      ends[chunks.length - 1] = row.rowid;
+    }
+    const epochSize = this.deps.store.logEpochSize;
+    if (!chunks[0]!.length) {
+      // rev.7 I5: nothing for this peer — only a long stretch (or a new epoch) moves its position.
+      if (last - link.sentUpTo <= N_POS && Math.floor(last / epochSize) === Math.floor(link.sentUpTo / epochSize)) return;
+      chunks[0] = [];
+    }
+    ends[chunks.length - 1] = last;
+    const head = `{"method":"log/append","params":{"id":${JSON.stringify(identity.id)},"epoch":${JSON.stringify(identity.epoch)}`;
+    for (let i = 0; i < chunks.length; i++) {
+      const upTo = ends[i]!;
+      link.peer.enqueueAfterCommit(`${head},"after":${link.sentUpTo},"upTo":${upTo},"entries":[${chunks[i]!.join(",")}]}}`);
+      link.sentUpTo = upTo;
+    }
+  }
+
+  /** §4.2: the relevance rule of a link for this commit's rows (the same rule as the page's). */
+  private selector(link: SendLink, relevance: readonly RelevanceEntry[]): (row: JournalRow) => boolean {
+    const keys = new Set(link.peerKeys);
+    if (link.mode === "fromChildTls") {
+      const self = this.deps.selfKeys()[1];
+      return (row) => row.originHost === self;
+    }
+    // A plaintext child also ships rows of other origins it holds (R2), but not the ones the Root sent
+    // it: those the Root holds already (the page cannot tell them apart; `holds` skips them there).
+    if (link.mode === "fromChildPlain") return (row) => !keys.has(row.originHost) && row.via !== link.peer;
+    // fromRoot (rev.8 CRIT-1, M-1): a Host this commit made relevant counts from its `since`; otherwise
+    // the cache (one table read on a miss, now that the COMMIT is done) says whether it already was.
+    const from = new Map<string, number | null>();
+    const threshold = (threadId: string): number | null => {
+      let found = from.get(threadId);
+      if (found !== undefined) return found;
+      found = null;
+      for (const entry of relevance) {
+        if (entry.kind === "add" && entry.threadId === threadId && keys.has(entry.host)) found = found === null ? entry.since : Math.min(found, entry.since);
+      }
+      if (found === null) {
+        const hosts = this.deps.store.threadHosts.hostsOf(threadId);
+        if (hosts.has(link.peerKeys[0]) || hosts.has(link.peerKeys[1])) found = 0;
+      }
+      from.set(threadId, found);
+      return found;
+    };
+    return (row) => {
+      if (keys.has(row.originHost)) return false;
+      const since = threshold(row.threadId);
+      return since !== null && since <= row.rowid;
+    };
+  }
+}

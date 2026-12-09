@@ -1,0 +1,115 @@
+import type { SqliteDb } from "./core.ts";
+
+/**
+ * #319 v16 §4.4 (rev.8 I-1): a row's origin as it was written (`origin = originHost ?? eventHostId ??
+ * host`); rows from before Round 86 have no `origin_host` and must still be shipped.
+ */
+const ORIGIN = "COALESCE(origin_host, event_host_id, host)";
+
+/** §4.6 (rev.8 M-3): `IN (…)` lists come in these lengths only, so the statement cache gains four texts. */
+const IN_CHUNKS = [500, 64, 8, 1] as const;
+
+/** One scanned row of the sender's log (`fromRoot` reads no JSON; §4.4 rev.9 IMP-1). */
+export interface ScannedRow {
+  rowid: number;
+  threadId: string;
+  origin: string;
+  originSeq: number | null;
+}
+
+/** One scanned row of a child's log: the JSON only when the row is relevant (`CASE … THEN json END`). */
+export interface ScannedChildRow {
+  rowid: number;
+  origin: string;
+  originSeq: number | null;
+  json: string | null;
+}
+
+/**
+ * Split `items` into the fixed `IN` lengths (500, then 64, 8, 1 for the rest), in order.
+ * Exported for the tests that count the statement texts.
+ */
+export function inChunks<T>(items: readonly T[]): T[][] {
+  const out: T[][] = [];
+  let at = 0;
+  for (const size of IN_CHUNKS) {
+    while (items.length - at >= size) {
+      out.push(items.slice(at, at + size));
+      at += size;
+    }
+  }
+  return out;
+}
+
+function placeholders(n: number): string {
+  return Array.from({ length: n }, () => "?").join(", ");
+}
+
+/**
+ * #319 v16 §4.4–§4.6: the statements of log shipping over `events` — the sender's page scan (one
+ * statement, iterated), the per-Thread `since` probe, the JSON of relevant rows, and the receiver's
+ * batched `holds`. Reads only; never in a transaction of their own (the handlers run between them).
+ *
+ * The scans return the statement's iterator: the caller reads it to the end or stops it (`return()`)
+ * in the same synchronous step, so the cached statement is never used twice at once
+ * (`store/core.ts`).
+ */
+export class LogScan {
+  private readonly db: SqliteDb;
+
+  constructor(db: SqliteDb) {
+    this.db = db;
+  }
+
+  /** `fromRoot`: the metadata of every row after `after`, in rowid order (no JSON, rev.9 IMP-1). */
+  scanMeta(after: number): IterableIterator<ScannedRow> {
+    return this.db.prepare(`SELECT rowid, thread_id AS threadId, ${ORIGIN} AS origin, origin_seq AS originSeq FROM events WHERE rowid > ? ORDER BY rowid`)
+      .iterate(after) as unknown as IterableIterator<ScannedRow>;
+  }
+
+  /** `fromChildTls`: every row after `after`; the JSON of the rows whose origin is `self` (§4.2 rev.7 M1). */
+  scanOwnOrigin(after: number, self: string): IterableIterator<ScannedChildRow> {
+    return this.db.prepare(`SELECT rowid, ${ORIGIN} AS origin, origin_seq AS originSeq, CASE WHEN ${ORIGIN} = ? THEN json END AS json FROM events WHERE rowid > ? ORDER BY rowid`)
+      .iterate(self, after) as unknown as IterableIterator<ScannedChildRow>;
+  }
+
+  /**
+   * `fromChildPlain`: every row after `after`; the JSON of the rows whose origin is not the Root (its
+   * two keys), or of every row when the Root asked for its own origin too (`includeOwnOrigin`).
+   */
+  scanOtherOrigin(after: number, root: readonly [string, string], includeRoot: boolean): IterableIterator<ScannedChildRow> {
+    if (includeRoot) {
+      return this.db.prepare(`SELECT rowid, ${ORIGIN} AS origin, origin_seq AS originSeq, json FROM events WHERE rowid > ? ORDER BY rowid`)
+        .iterate(after) as unknown as IterableIterator<ScannedChildRow>;
+    }
+    return this.db.prepare(`SELECT rowid, ${ORIGIN} AS origin, origin_seq AS originSeq, CASE WHEN ${ORIGIN} NOT IN (?, ?) THEN json END AS json FROM events WHERE rowid > ? ORDER BY rowid`)
+      .iterate(root[0], root[1], after) as unknown as IterableIterator<ScannedChildRow>;
+  }
+
+  /** §4.4 (rev.8 I-5): the rowid from which a Thread is relevant to a Host (either key), or null. */
+  sinceOf(threadId: string, keys: readonly [string, string]): number | null {
+    return (this.db.prepare("SELECT MIN(since) AS since FROM thread_hosts WHERE thread_id = ? AND host IN (?, ?)").get(threadId, keys[0], keys[1]) as { since: number | null }).since;
+  }
+
+  /** The JSON of these rows, by rowid (fixed-length `IN` lists; rows deleted since are absent). */
+  jsonOf(rowids: readonly number[]): Map<number, string> {
+    const out = new Map<number, string>();
+    for (const chunk of inChunks(rowids)) {
+      for (const row of this.db.prepare(`SELECT rowid, json FROM events WHERE rowid IN (${placeholders(chunk.length)})`).all(...chunk) as Array<{ rowid: number; json: string }>) {
+        out.set(row.rowid, row.json);
+      }
+    }
+    return out;
+  }
+
+  /** §4.6 (rev.7 I6, rev.8 M-3): which of these events this Host holds, in fixed-length `IN` lists. */
+  held(eventIds: readonly string[]): Set<string> {
+    const out = new Set<string>();
+    for (const chunk of inChunks(eventIds)) {
+      for (const row of this.db.prepare(`SELECT event_id AS id FROM events WHERE event_id IN (${placeholders(chunk.length)})`).all(...chunk) as Array<{ id: string }>) {
+        out.add(row.id);
+      }
+    }
+    return out;
+  }
+}
