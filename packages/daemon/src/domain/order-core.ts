@@ -252,6 +252,8 @@ function onEvent(state: OrderState, env: ThreadEnvelope, ctx: OrderContext): { s
       if (state.targets.get(ev.agentId) !== "pending") break;
       const current = ctx.assignmentIdOf(ev.agentId);
       if ((ev.assignmentId ?? undefined) !== current) break;
+      // Newly sent (the owner restarted before its own hand-off was verified): the ack lease starts now.
+      if (!state.sent.has(ev.agentId)) effects.push({ kind: "arm-ack", agentId: ev.agentId });
       return { state: withSent(state, ev.agentId, true), effects };
     }
     case "order.dispatch-failed": {

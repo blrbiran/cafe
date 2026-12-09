@@ -4693,6 +4693,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (d.online || was) this.noteHostSeen(d.host, was === true && !d.online);
     }
     this.linkTable.learnUrls(list, this.host);
+    // Round 102: a learned direct link may be the route a parked target on another Host waits for.
+    if (this.awaitingRoute.size && this.remoteRoutesFresh) this.scheduleWake(undefined);
   }
 
   private markBackfill(threadId: string, force = false): void {
@@ -4939,6 +4941,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (t && t.order.from.host === this.host && t.state.status === "open" && t.state.targets.get(agentId) === "pending") {
         this.orderInput(t, { kind: "command", command: "unsent", agentId });
         this.park(t, agentId);
+        // The Agent may already be back on a new connection; its registration's wake came too early.
+        this.scheduleWake(agentId);
       }
       return;
     }
@@ -5128,10 +5132,18 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     if (!this.routeReady(agentId)) return;
     if (set?.delete(t) && set.size === 0) this.awaitingRoute.delete(agentId);
+    let failed = false;
     try {
       this.dispatch(t, agentId);
     } catch (err) {
+      failed = true;
       this.log(`delivery of ${t.order.orderId} to ${agentId} failed: ${(err as Error).message}`);
+    }
+    // A hand-off that neither reached a route nor settled the target (a throw, or a commit that returned
+    // early) waits again. A throw also gets one retry after a lease, since no event may come to wake it.
+    if (this.tracking.get(t.order.orderId) === t && t.state.status === "open" && t.state.targets.get(agentId) === "pending" && !t.state.sent.has(agentId)) {
+      this.park(t, agentId);
+      if (failed) setTimeout(() => this.scheduleWake(agentId), this.timing.ackTimeoutMs).unref?.();
     }
   }
 
