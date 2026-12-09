@@ -375,7 +375,10 @@ export class CafeClient {
       });
       peer.on(Methods.orderDeliver, ({ order, attachmentPaths, assignmentId }: { order: Order; attachmentPaths?: Record<string, string>; assignmentId?: string }) => {
         const queue = this.opts.resumeStore?.queue;
-        if (queue && assignmentId && this.record?.durableAssignments) {
+        // Round 102 (#319): an Order can arrive in the same socket read as the registration answer, before
+        // `record` is set. A client with a queue asked for durable assignments, and the daemon only sends
+        // to a registered Agent, so until the answer says otherwise the delivery is durable.
+        if (queue && assignmentId && (this.record ? this.record.durableAssignments === true : true)) {
           const item = { order, attachmentPaths, assignmentId };
           queue.put(item);
           return this.acceptQueuedAssignment(peer, item);

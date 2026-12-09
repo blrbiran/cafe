@@ -274,8 +274,11 @@ interface Tracking extends ShellTracking {
   creation: OrderAssignmentDelivery["creation"];
   /** Durable, target-specific assignment records, reused for every transport retry. */
   assignments: Map<string, OrderAssignmentDelivery>;
-  /** A damaged/unreadable append cannot authorize a fresh assignment to this target. */
-  uncertainAssignments?: Set<string>;
+  /**
+   * Round 102 (#319): targets whose journaled assignment recovery could not use (a legacy body form or
+   * another Host's write). They must not be given a second assignment.
+   */
+  skippedAssignments?: Set<string>;
   /** Anonymous protocol customers own their Orders for the lifetime of their connection. */
   customerPeer?: Peer;
 }
@@ -596,6 +599,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.config = opts.config;
     this.version = opts.version ?? "dev";
     this.isRoot = opts.config.mode === "root";
+    // Round 102: a Root's remote records come only from live child links, never from a cache.
+    this.remoteRoutesFresh = this.isRoot;
     this.host = opts.config.host;
     this.displayName = opts.config.displayName ?? opts.config.host;
     this.hostAliases = [...opts.config.aliases];
@@ -769,8 +774,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         },
         retryAck: (t, agentId) => this.retryClarificationAck(t, agentId),
         close: (t, status) => this.closeOrder(t, status),
-        resumeReplacementDispatch: (t, agentId) => this.resumeReplacementDispatch(t, agentId),
-        needsDispatch: (t, agentId) => t.assignments.has(agentId) && !this.wasDelivered(t.order, agentId, this.registry.get(agentId)?.host ?? this.host),
+        park: (t, agentId) => this.park(t, agentId),
         // #319: a target on another Host downloads the Order's foreign attachments before its
         // Barista is told; the lease must not run out during that download. A local target needs
         // none: `deliverLocal` clears the lease while it pulls and re-arms it once delivered.
@@ -805,6 +809,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.hasInjectedRouter = opts.router !== undefined;
       this.routerFactory = opts.routerFactory;
       this.registry.on("delta", (d) => {
+        // Round 102 (#319): a record that is (still) reachable may be the route a parked target waits for.
+        for (const r of d.upsert) if (r.status !== "offline" && this.awaitingRoute.has(r.agentId)) this.scheduleWake(r.agentId);
         this.emit("registry", d);
         this.scheduleRegistryCache();
         for (const ui of this.uis) ui.notify(Methods.registryDelta, d);
@@ -4401,7 +4407,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private dispatch(t: Tracking, agentId: string): void {
-    if (this.stopped || t.state.status !== "open" || t.uncertainAssignments?.has(agentId)) return;
+    if (this.stopped || t.state.status !== "open") return;
     this.orderInput(t, { kind: "command", command: "dispatch-start", agentId });
     if (t.state.status !== "open") return;
     const rec = this.registry.get(agentId);
@@ -4418,6 +4424,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.deliver(order, agentId, delivery);
       return;
     }
+    // Round 102 (spec R6): a journaled assignment recovery could not use is not replaced by a second one.
+    if (t.skippedAssignments?.has(agentId)) return this.orderInput(t, { kind: "command", command: "fail-target", agentId, reason: "canonical assignment payload is unavailable", emit: true });
     const targetHostId = this.assignmentTargetHostId(rec.host);
     if (!targetHostId) return this.orderInput(t, { kind: "command", command: "fail-target", agentId, reason: "no authenticated Host binding for assignment target", emit: true });
     this.commitAssignment(t, this.prepareOwnerAssignment(t, agentId, targetHostId));
@@ -4438,7 +4446,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   private commitAssignment(t: Tracking, { order, assignment, creationEventId }: OwnerAssignmentChange): void {
     const agentId = assignment.targetAgentId;
-    if (!this.pendingAssignmentTarget(t, agentId) || t.assignments.has(agentId) || t.uncertainAssignments?.has(agentId)) return;
+    if (!this.pendingAssignmentTarget(t, agentId) || t.assignments.has(agentId)) return;
     if (t.creation.eventId !== creationEventId || t.order.from.host !== this.host) return;
     const live = this.metas.get(order.threadId);
     if ((live && live.orderId !== order.orderId) || !this.store.threads.isCurrentOrder(order.threadId, order.orderId)) return;
@@ -4889,6 +4897,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (order.clarificationRecipient) return;
       return this.relayFailure(order, agentId, "agent not connected", assignment);
     }
+    // Round 102 (spec R5): a hand-off repeated after the owner restarted (its copy of our `order.delivered`
+    // had not arrived yet) must not start the work twice. A durable client dedupes by assignment itself;
+    // a clarification answer is re-sent on purpose (the client re-acks it).
+    if (!order.clarificationRecipient && this.local.get(agentId)?.durableAssignments !== true) {
+      const file = this.metaOf(order.threadId)?.file;
+      if (file && this.facts.deliveryEvidence(file, { orderId: order.orderId, threadId: order.threadId, agentId, assignmentId: assignment.assignment.assignmentId })) return;
+    }
     const rec = this.local.get(agentId);
     if (rec) {
       // #130: an Agent may hold several Orders; keep the whole set, not just the latest.
@@ -4917,7 +4932,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     // The pull is async: the peer may have disconnected or the Order closed meanwhile. Recording
     // `order.delivered` for a peer that never received it would grant a later connection its authority.
-    if (!this.canDeliverLocal(order, agentId, peer, assignment.assignment.deadlineAt)) return;
+    if (!this.canDeliverLocal(order, agentId, peer, assignment.assignment.deadlineAt)) {
+      // Round 102 (spec R6b): the hand-off never reached the Agent. On the owner Host the target waits
+      // for its route again instead of sitting "sent" with no lease until the deadline.
+      const t = this.tracking.get(order.orderId);
+      if (t && t.order.from.host === this.host && t.state.status === "open" && t.state.targets.get(agentId) === "pending") {
+        this.orderInput(t, { kind: "command", command: "unsent", agentId });
+        this.park(t, agentId);
+      }
+      return;
+    }
     try {
       this.notifyLocal(order, agentId, peer, assignment);
       const tracking = this.tracking.get(order.orderId);
@@ -4970,29 +4994,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     } else {
       this.log(`relay failed for ${order.orderId}: ${reason}`);
     }
-  }
-
-  private resumeReplacementDispatch(t: Tracking, agentId: string): void {
-    this.clearTimer(t, agentId);
-    t.timers.set(agentId, setTimeout(() => {
-      if (this.stopped || t.state.status !== "open" || t.state.targets.get(agentId) !== "pending") return;
-      const recipient = this.registry.get(agentId);
-      const reachable = recipient && recipient.status !== "offline" &&
-        this.hasOrderRecipientRoute(agentId, recipient.host);
-      if (!reachable) {
-        this.resumeReplacementDispatch(t, agentId);
-        return;
-      }
-      if (this.wasDelivered(t.order, agentId, recipient.host)) {
-        this.armAck(t, agentId);
-        return;
-      }
-      try {
-        this.dispatch(t, agentId);
-      } catch (err) {
-        this.log(`replacement retry failed for ${t.order.orderId}: ${(err as Error).message}`);
-      }
-    }, this.timing.ackTimeoutMs));
   }
 
   /**
@@ -5053,25 +5054,98 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /** Today's clarification branch of the ack timeout: retry delivery, never fail the target. */
+  /** A clarification answer whose ack lease ran out: hand it off again now, or when its route appears. */
   private retryClarificationAck(t: Tracking, agentId: string): void {
-    if (t.state.status !== "open" || t.state.targets.get(agentId) !== "pending") return;
+    this.park(t, agentId);
+    this.wakeEntry(t, agentId);
+  }
+
+  // -------------------------------------------------------------------------
+  // Round 102 (#319): targets waiting for a route (docs/superpowers/specs/2026-12-09-cafe-recovery-delivery-design.md)
+  // -------------------------------------------------------------------------
+
+  /** Pending targets never handed off, by Agent ID. Woken by the registry and by fresh remote routes; no timers. */
+  private awaitingRoute = new Map<string, Set<Tracking>>();
+  /**
+   * Whether remote records can be trusted as routes. A Root's are always live (it has no cache); a
+   * child's become trustworthy with the Root's snapshot, or once it knows there is no Root to wait for.
+   */
+  private remoteRoutesFresh = false;
+  private wakeScheduled = new Set<string>();
+
+  private park(t: Tracking, agentId: string): void {
+    if (t.order.from.host !== this.host) return;
+    let set = this.awaitingRoute.get(agentId);
+    if (!set) this.awaitingRoute.set(agentId, (set = new Set()));
+    set.add(t);
+  }
+
+  private unpark(t: Tracking): void {
+    for (const agentId of t.state.targets.keys()) {
+      const set = this.awaitingRoute.get(agentId);
+      if (set?.delete(t) && set.size === 0) this.awaitingRoute.delete(agentId);
+    }
+  }
+
+  /** The route a parked target needs: a reachable record, and for another Host, a registry view that is not a stale cache. */
+  private routeReady(agentId: string): boolean {
     const rec = this.registry.get(agentId);
-    if (!rec || rec.status === "offline" || !this.hasOrderRecipientRoute(agentId, rec.host)) {
-      this.armAck(t, agentId);
+    if (!rec || rec.status === "offline") return false;
+    if (rec.host !== this.host && !this.remoteRoutesFresh) return false;
+    return this.hasOrderRecipientRoute(agentId, rec.host);
+  }
+
+  /**
+   * After the current call stack: a wake caused by a registration must not reach the Agent before the
+   * registration's own answer (a fresh durable client only queues an Order once it knows its record).
+   */
+  private scheduleWake(agentId: string | undefined): void {
+    const key = agentId ?? "*";
+    if (this.wakeScheduled.has(key)) return;
+    this.wakeScheduled.add(key);
+    setImmediate(() => {
+      this.wakeScheduled.delete(key);
+      if (this.stopped || this.recoveringOrders) return;
+      if (agentId === undefined) for (const id of [...this.awaitingRoute.keys()]) this.wake(id);
+      else this.wake(agentId);
+    });
+  }
+
+  private wake(agentId: string): void {
+    const set = this.awaitingRoute.get(agentId);
+    if (!set) return;
+    for (const t of [...set]) this.wakeEntry(t, agentId);
+  }
+
+  /** Hand one parked target off if it is still waiting and its route is there; drop it if it no longer waits. */
+  private wakeEntry(t: Tracking, agentId: string): void {
+    const set = this.awaitingRoute.get(agentId);
+    const waiting = !this.stopped && this.tracking.get(t.order.orderId) === t && t.state.status === "open" &&
+      t.state.targets.get(agentId) === "pending" && !t.state.sent.has(agentId);
+    if (!waiting) {
+      if (set?.delete(t) && set.size === 0) this.awaitingRoute.delete(agentId);
       return;
     }
+    if (!this.routeReady(agentId)) return;
+    if (set?.delete(t) && set.size === 0) this.awaitingRoute.delete(agentId);
     try {
-      // A recovered answer may still need its first durable assignment.
       this.dispatch(t, agentId);
     } catch (err) {
-      this.log(`clarification retry failed for ${t.order.orderId}: ${(err as Error).message}`);
-      if (t.state.status === "open" && t.state.targets.get(agentId) === "pending") this.armAck(t, agentId);
+      this.log(`delivery of ${t.order.orderId} to ${agentId} failed: ${(err as Error).message}`);
     }
+  }
+
+  /** The remote half of the registry became trustworthy: wake every parked target. */
+  private markRemoteRoutesFresh(): void {
+    if (this.remoteRoutesFresh) return;
+    this.remoteRoutesFresh = true;
+    if (this.awaitingRoute.size) this.scheduleWake(undefined);
   }
 
   private finishTracking(t: Tracking, status: "done" | "failed" | "cancelled"): void {
     t.state.status = status;
     this.orders.clearAll(t);
+    this.unpark(t);
     setTimeout(() => this.tracking.delete(t.order.orderId), 60_000).unref?.();
   }
 
@@ -5266,6 +5340,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   finishOrderRecovery(): void {
     this.recoveringOrders = false;
+    // Round 102 (#319): recovery only collected the targets it never sent; hand them off now, after the
+    // staged events were replayed. Remote ones wait for a fresh registry view (`remoteRoutesFresh`).
+    if (this.awaitingRoute.size) this.scheduleWake(undefined);
   }
 
   get isDraining(): boolean {
@@ -6443,12 +6520,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.knownOrders.set(order.orderId, order);
       for (const e of events) this.seen.add(e.eventId);
       const assignments = new Map<string, OrderAssignmentDelivery>();
+      const skippedAssignments = new Set<string>();
       for (const env of events) {
         const ownCreation = !("order" in env.event) || (env.event.order.orderId === order.orderId && env.event.order.threadId === order.threadId);
         const recorded = env.orderId === order.orderId && ownCreation ? eventAssignments(env.event) : [];
         for (const assignment of recorded) {
           const reference = OrderAssignmentReference.safeParse(assignment);
-          if (!reference.success || "body" in assignment || env.host !== this.host || (this.tlsContext?.network && env.eventHostId !== this.hostId)) continue;
+          if (!reference.success || "body" in assignment || env.host !== this.host || (this.tlsContext?.network && env.eventHostId !== this.hostId)) {
+            if (typeof assignment.targetAgentId === "string") skippedAssignments.add(assignment.targetAgentId);
+            continue;
+          }
           assignments.set(assignment.targetAgentId, {
             assignment: reference.data,
             ownerHostId: env.eventHostId ?? this.hostId,
@@ -6476,6 +6557,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         order,
         creation: { ...createdEnv, event: created },
         assignments,
+        ...(skippedAssignments.size ? { skippedAssignments: new Set([...skippedAssignments].filter((id) => !assignments.has(id))) } : {}),
         state: initialOrderState(order, {
           ...(decision ? { decision, targets: [...decision.targets, ...assignments.keys()] } : {}),
           ...(routedDeadlineAt ?? [...assignments.values()].find(({ assignment }) => assignment.deadlineAt !== undefined)?.assignment.deadlineAt
@@ -6521,6 +6603,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
     }
     if (n) this.log(`recovered ${n} open order(s)`);
+    // Called on its own (not from startup, which wakes in `finishOrderRecovery`): hand off what it parked.
+    if (!this.recoveringOrders && this.awaitingRoute.size) this.scheduleWake(undefined);
     if (this.recoverySkippedMirrors) this.log(`skipped ${this.recoverySkippedMirrors} open order(s) owned by another Host (mirrors cannot be resumed or cancelled here)`);
     this.recoveredOpenOrders = n;
     return n;
@@ -6783,13 +6867,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   // -------------------------------------------------------------------------
 
   connectRoot(): void {
-    if (this.isRoot || this.stopped || !this.rootCandidates().length) return;
+    if (this.isRoot || this.stopped) return;
+    // Round 102: no Root to wait for — the registry this Host has is the only one it will get.
+    if (!this.rootCandidates().length) return this.markRemoteRoutesFresh();
     // Fail-closed (v4-6 §10.3, #79): a TLS Host that has not enrolled the network CA does not dial its
     // Root at all — a plaintext uplink is exactly the downgrade TLS exists to prevent. The enrolment
     // retry reconnects once it succeeds.
     if (this.tlsContext && !this.tlsContext.network) {
       if (!this.waitingLogged) this.log(`tls: not connecting to root ${this.config.root} until this Host joins the TLS network (${this.tlsWaiting ?? "enrolling"})`);
       this.waitingLogged = true;
+      this.markRemoteRoutesFresh();
       return;
     }
     const gen = ++this.dialGen;
@@ -6807,6 +6894,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   /** A dial failed or a working address dropped: try the next candidate, and rediscover now and then. */
   private rootFailed(): void {
+    // Round 102: only direct links remain; the cached registry is what this Host will route by.
+    this.markRemoteRoutesFresh();
     if (this.rootAddresses.failed(this.rootCandidates().length)) this.discoverRootOnce();
   }
 
@@ -6995,6 +7084,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     });
     peer.on(Methods.registrySnapshot, (x: { version: number; records: AgentRecord[] }) => {
       const remote = x.records.filter((r) => r.host !== this.host);
+      this.markRemoteRoutesFresh();
       this.registry.applySnapshot(x.version, [...remote, ...this.local.values()]);
     });
     peer.on(Methods.teamUpsert, (x: { team: TeamRecord }) => {

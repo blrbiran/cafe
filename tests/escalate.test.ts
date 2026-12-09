@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { CafeClient, keepAlive } from "@cafe/protocol/client";
-import { FAST, SHORT, barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
+import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 import { restartableRoot, rootChild } from "./harness/pair.ts";
 
 const cleanup = useCleanup();
@@ -304,8 +304,8 @@ describe("explicit escalation (v4-11)", () => {
   });
 
   it.each([false, true])("recovers a journaled answer when a crash leaves its SQLite metadata behind (transient assignment write failure: %s)", async (failAssignmentWrite) => {
-    // The recovered answer is redelivered after its ack lease expires: a short one.
-    const root = await restartableRoot({ host: "answer-journal", timing: { ...FAST, ackTimeoutMs: SHORT.ackTimeoutMs } });
+    // Round 102 (#319): the recovered answer is handed off when the worker re-registers, not after a lease.
+    const root = await restartableRoot({ host: "answer-journal", timing: FAST });
     cleanup.push(root.close);
     const first = root.current();
     const worker = new CafeClient({ daemon: first.addr, reconnect: true });
@@ -340,7 +340,7 @@ describe("explicit escalation (v4-11)", () => {
     });
     cleanup.push(() => { interrupted.mockRestore(); });
     expect(restored.daemon.answerClarification(parent.threadId, question.threadId, input, owner).orderId).toBe(original);
-    await waitFor(() => received.length === 1);
+    await waitFor(() => received.length === 1, FAST.ackTimeoutMs / 2);
     // v14 L9: the recorded answer carries its assignment, so resuming it writes no new assignment.
     expect(failures).toBe(0);
     expect(received).toEqual([original]);

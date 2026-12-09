@@ -148,13 +148,42 @@ describe("OrderCore live transitions (§5.3)", () => {
   });
 
   it("probes and fails a silent target on ack timeout, but retries a clarification", () => {
-    const failed = apply(open(), { kind: "timer", timer: "ack", agentId: "a" });
+    const sent = (state: OrderState) => apply(state, { kind: "command", command: "dispatch-verified", agentId: "a" }).state;
+    const failed = apply(sent(open()), { kind: "timer", timer: "ack", agentId: "a" });
     expect(failed.effects).toContainEqual({ kind: "probe", agentId: "a" });
     expect(failed.state.targets.get("a")).toBe("failed");
-    const clarification = open({ clarificationRecipient: recipient });
-    const retried = apply(clarification, { kind: "timer", timer: "ack", agentId: "a" });
+    const retried = apply(sent(open({ clarificationRecipient: recipient })), { kind: "timer", timer: "ack", agentId: "a" });
     expect(retried.effects).toContainEqual({ kind: "retry-ack", agentId: "a" });
     expect(retried.state.targets.get("a")).toBe("pending");
+    // Round 102: the retry is a new hand-off, so the target is no longer sent (a wake may redeliver it).
+    expect(retried.state.sent.has("a")).toBe(false);
+  });
+
+  it("Round 102: a target never sent has no lease to miss unless a fallback candidate can take over", () => {
+    const unsent = apply(open(), { kind: "timer", timer: "ack", agentId: "a" });
+    expect(unsent.effects).toEqual([]);
+    expect(unsent.state.targets.get("a")).toBe("pending");
+    const withCandidate = open({}, { decision: { targets: ["a"], mode: "unicast", reason: "route", router: "rules", candidates: ["b"] } });
+    const fellBack = apply(withCandidate, { kind: "timer", timer: "ack", agentId: "a" });
+    expect(fellBack.state.targets.get("a")).toBe("failed");
+    expect(fellBack.effects).toContainEqual({ kind: "emit", event: { type: "order.failed", agentId: "a", reason: "recipient unavailable after restart" } });
+    expect(fellBack.effects).toContainEqual({ kind: "dispatch", agentId: "b" });
+  });
+
+  it("Round 102: sent follows the hand-off and the journal's delivery for the current assignment", () => {
+    const ctx = context({ assignmentIdOf: () => "as-2" });
+    const stale = apply(open(), { kind: "event", env: env({ type: "order.delivered", agentId: "a", assignmentId: "as-1" }) }, ctx);
+    expect(stale.state.sent.has("a")).toBe(false);
+    // Any Host: the assignment binds the target Host, the (possibly empty) registry does not.
+    const delivered = apply(open(), { kind: "event", env: env({ type: "order.delivered", agentId: "a", assignmentId: "as-2" }, { host: "elsewhere" }) }, ctx);
+    expect(delivered.state.sent.has("a")).toBe(true);
+    const restarted = apply(delivered.state, { kind: "command", command: "dispatch-start", agentId: "a" }, ctx);
+    expect(restarted.state.sent.has("a")).toBe(false);
+    const verified = apply(restarted.state, { kind: "command", command: "dispatch-verified", agentId: "a" }, ctx);
+    expect(verified.state.sent.has("a")).toBe(true);
+    const lost = apply(verified.state, { kind: "command", command: "unsent", agentId: "a" }, ctx);
+    expect(lost.state.sent.has("a")).toBe(false);
+    expect(lost.effects).toEqual([{ kind: "clear", agentId: "a" }]);
   });
 
   it("fails a target that misses heartbeats", () => {
@@ -231,6 +260,10 @@ describe("OrderCore replay rules", () => {
 
   it("arms leases from the final state and never arms grace", () => {
     const state = { ...open({}, { targets: ["a", "b"] }), graceAt: at + 5_000, targets: new Map([["a", "acked"], ["b", "pending"]]) as OrderState["targets"] };
-    expect(armFromState(state)).toEqual({ ack: ["b"], heartbeat: ["a"] });
+    expect(armFromState(state)).toEqual({ dispatch: ["b"], ack: [], heartbeat: ["a"] });
+    expect(armFromState({ ...state, sent: new Set(["b"]) })).toEqual({ dispatch: [], ack: ["b"], heartbeat: ["a"] });
+    // An unsent target with a fallback candidate also gets the one reconnect window.
+    const fallback = { ...state, candidates: ["c"] };
+    expect(armFromState(fallback)).toEqual({ dispatch: ["b"], ack: ["b"], heartbeat: ["a"] });
   });
 });

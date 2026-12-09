@@ -32,6 +32,9 @@ const INTENDED_CHANGES: Record<string, Record<string, Record<string, unknown>>> 
   // A clarification Order only accepts ack/reply from the recorded recipient Host; the old
   // recovery loop applied the ack from another Host.
   "clarification-foreign-ack": { "t-clarify:o1": { targets: [["a", "pending"]], lastProgress: null } },
+  // Round 102 (#319, recovery-delivery spec R1/R3): a replacement that was never handed off no longer
+  // holds a 30 s polling timer; it waits in the route table and is dispatched when its Agent is back.
+  "replaced-undelivered": { "t-replaced:o2": { timers: [] } },
 };
 
 describe("order recovery answers (Phase 3 control arm)", () => {
