@@ -6,20 +6,10 @@ export const DEFAULT_PORT = 4777;
  * Feature flags a Daemon advertises (v4-11 §7 named the idea; v4-12 adds the wire fields and the
  * mixed-release behaviour). An old peer omits the list; absent means none.
  */
-export const FEATURES = ["teams", "channels", "escalate", "collect", "digests", "team-sessions", "team-child-view", "human-clarifications", "host-auth-v1", "caller-auth-v1", "team-roster-ack-v1", "assignment-relay-v1", "assignment-receipt-v1", "ordered-replication-v1"] as const;
+export const FEATURES = ["teams", "channels", "escalate", "collect", "digests", "team-sessions", "team-child-view", "human-clarifications", "host-auth-v1", "caller-auth-v1", "ordered-replication-v1"] as const;
 export type Feature = (typeof FEATURES)[number];
-/** Reserved for fixture-gated Host relay verification; these are not production promises. */
-export const RESERVED_ASSIGNMENT_FEATURES = ["assignment-relay-v1", "assignment-receipt-v1"] as const;
-/**
- * Recognized wire names that this build must not advertise, because the method behind them has no
- * handler yet. Empty as of Round 89: `ordered-replication-v1` gained its `thread/events-since`
- * handler and the pull loop, so both ends can now rely on positions instead of a time window.
- */
-export const UNIMPLEMENTED_FEATURES = [] as const;
-// Recognize reserved wire names without promising that their enforcement is enabled.
-export const CURRENT_FEATURES: readonly Feature[] = FEATURES.filter((feature) => feature !== "caller-auth-v1" && feature !== "team-roster-ack-v1" &&
-  !RESERVED_ASSIGNMENT_FEATURES.includes(feature as (typeof RESERVED_ASSIGNMENT_FEATURES)[number]) &&
-  !UNIMPLEMENTED_FEATURES.includes(feature as (typeof UNIMPLEMENTED_FEATURES)[number]));
+/** What this build advertises: every feature but `caller-auth-v1`, which only an MCP caller sends. */
+export const CURRENT_FEATURES: readonly Feature[] = FEATURES.filter((feature) => feature !== "caller-auth-v1");
 
 /**
  * Protocol 2 (#319 v10 B1), protocol 3 (Round 97): the one CLI/MCP↔daemon version check. A daemon older than protocol 2

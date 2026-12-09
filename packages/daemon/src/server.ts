@@ -1112,6 +1112,7 @@ const ROUTES: Route[] = [
       });
       if (result.pending.length) throw new RpcError("revocation_pending", `waiting for these workers to stop: ${result.pending.join(", ")}`);
       daemon.publishRoster(rosterDir, team);
+      await daemon.rosterPublished(rosterDir);
       const publishPending = daemon.teamPublishPending(rosterDir);
       return send(res, 200, { published: !publishPending, publishPending, team: team.name, channel: team.channel, ignored, ...result });
     });
@@ -1233,6 +1234,7 @@ const ROUTES: Route[] = [
           }
           daemon.publishRoster(rosterDir, doc.team);
           if (reconciliation) {
+            await daemon.rosterPublished(rosterDir);
             const publishPending = daemon.teamPublishPending(rosterDir);
             return send(res, 200, { published: !publishPending, publishPending, team: doc.team.name, ...reconciliation });
           }

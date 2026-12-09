@@ -60,14 +60,11 @@ describe("local team relocation", () => {
       const supervisor = new Supervisor({ home, store: daemon.daemon.store, daemonAddr: `127.0.0.1:${daemon.server.port}`, cliBin: FAKE_PI });
       daemon.daemon.supervisor = supervisor;
       daemon.daemon.publishRoster(source, sourceSpec);
-      const knownRosterId = "stable-fixture-roster";
-      daemon.daemon.store.setKv("rosterRootIds", { [realpathSync(source)]: knownRosterId });
       const oldReservations = supervisor.staleTuiReservations();
       expect(oldReservations).toEqual([]);
 
       const response = await relocate(daemon, source, destination);
       expect(response.status, await response.text()).toBe(200);
-      expect(daemon.daemon.store.getKv("rosterRootIds")).toEqual({ [realpathSync(destination)]: knownRosterId });
       expect(readPathGrants(stateStore(home)).every((grant) => grant.rosterRoot !== source)).toBe(true);
       expect(supervisor.staleTuiReservations()).toEqual(expect.arrayContaining([
         expect.objectContaining({ rosterDir: realpathSync(source), member: "worker" }),

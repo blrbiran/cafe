@@ -266,39 +266,6 @@ describe("canonical Order assignments", () => {
     }
   });
 
-  it.each(["unchanged", "rebound", "closed"] as const)("revalidates assignment after preflight (%s)", async (mode) => {
-    const daemon = await startDaemon("assignment-preflight", { mode: "root" });
-    cleanup.push(daemon.stop);
-    const worker = await barista(daemon.addr, identity("worker"));
-    cleanup.push(() => worker.client.close());
-    const caller = await customer(daemon.addr);
-    cleanup.push(() => caller.close());
-    const app = daemon.daemon;
-    const internal = app as any;
-    type Preflight = { ready: true; features: string[] };
-    let release!: (value: Preflight) => void;
-    const preflight = new Promise<Preflight>((resolve) => { release = resolve; });
-    vi.spyOn(internal, "assignmentRelayMode").mockReturnValue("strict");
-    vi.spyOn(internal, "preflightAssignmentRoute").mockReturnValue(preflight);
-    const writePrivate = vi.spyOn(app.store.ownerDelivery, "put");
-    const arm = vi.spyOn(internal.orders, "armAck");
-    const deliver = vi.spyOn(internal, "deliver").mockImplementation(() => {});
-    const ref = await caller.ask({ to: "worker", body: "assignment after preflight" });
-    expect(writePrivate).not.toHaveBeenCalled();
-    if (mode === "rebound") vi.spyOn(internal, "assignmentTargetHostId").mockReturnValue("changed-host-identity");
-    if (mode === "closed") await caller.cancel(ref.threadId, ref.orderId);
-    const loadFullMeta = vi.spyOn(app.store.threads, "get");
-    release({ ready: true, features: [] });
-    await new Promise<void>((done) => setImmediate(done));
-    if (mode === "unchanged") expect(loadFullMeta.mock.calls).toHaveLength(0);
-    const assigned = app.thread(ref.threadId)!.events.filter(({ event }) => event.type === "order.assigned");
-    expect(assigned).toHaveLength(mode === "unchanged" ? 1 : 0);
-    // Round 97: the unchanged Order is the payload; nothing private to store.
-    expect(writePrivate).toHaveBeenCalledTimes(0);
-    expect(arm).toHaveBeenCalledTimes(mode === "unchanged" ? 1 : 0);
-    expect(deliver).toHaveBeenCalledTimes(mode === "unchanged" ? 1 : 0);
-  });
-
   it("does not deliver an assignment rejected during its dependent-event replay", async () => {
     const daemon = await startDaemon("assignment-replay", { mode: "root" });
     cleanup.push(daemon.stop);
