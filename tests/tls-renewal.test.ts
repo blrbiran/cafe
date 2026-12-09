@@ -6,8 +6,8 @@ import { spkiOf } from "./tls-helpers.ts";
 
 /**
  * Leaf renewal, the pure part (Round 97: one file for what `tls-renewal-predicate` and
- * `tls-key-continuity` pinned separately). The daemon wiring lives in `tls-renew` (Root path),
- * `tls-renewal-keeps-key` (child path), `tls-runtime-renewal` (the timer) and `tls-lifecycle`.
+ * `tls-key-continuity` pinned separately). The daemon wiring lives in `tls-renew` (Root and child
+ * paths), `tls-runtime-renewal` (the timer) and `tls-lifecycle`.
  *
  * When: renewal must also run while a Daemon stays up — a start-time check alone leaves a process
  * that has been running for months with an expired (fail-closed) leaf.

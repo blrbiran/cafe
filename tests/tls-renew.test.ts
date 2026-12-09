@@ -2,15 +2,16 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { X509Certificate } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { httpsRequest, spkiOf } from "./tls-helpers.ts";
+import { enrollTestChild, httpsRequest, spkiOf } from "./tls-helpers.ts";
 import { daemonHttpUrl } from "@cafe/protocol/urls";
-import { startDaemon, useCleanup, tempDir } from "./helpers.ts";
+import { startDaemon, useCleanup, tempDir, waitFor } from "./helpers.ts";
 
 /**
  * Hot renewal (v4-6 §3.5 / §5 A): a reissued leaf is used by the next connection with no restart,
  * the CA that issued it does not change, and the leaf keeps its key — a renewed certificate that
  * generated a fresh key would make every Host that pinned this leaf refuse it, and TLS fails closed.
  * The observable that survives rotation is the public key; the certificate itself must change.
+ * Both paths: the Root's own `/api/tls/renew` (it holds the CA key) and a child asking the Root.
  */
 
 const cleanup = useCleanup();
@@ -48,6 +49,28 @@ describe("leaf renewal", () => {
     // The private key on disk still matches the new certificate: TLS can terminate with it.
     const key = readFileSync(join(home, "tls", "renew.key"), "utf8");
     expect((await import("node:tls")).createSecureContext({ cert: after, key })).toBeTruthy();
+  }, 40_000);
+
+  // v4-6 §5 B: the child has no CA key, so its renewal is exactly the Root-issued path.
+  it("a child asking the Root for a fresh leaf keeps its existing key", async () => {
+    const rootHome = tempDir(cleanup, "cafe-tls-kidroot-");
+    const childHome = tempDir(cleanup, "cafe-tls-kid-");
+    const root = await startDaemon("kidroot", { home: rootHome, mode: "root", config: { security: { mode: "tls", tls: { port: 0 } } } });
+    cleanup.push(root.stop);
+    const enrolled = await enrollTestChild(root, root.daemon.hostId, childHome, "kid");
+    const child = await startDaemon("kid", {
+      home: childHome,
+      config: { root: `127.0.0.1:${root.server.tlsPort}`, security: { mode: "tls", tls: { port: 0, caFingerprint: enrolled.caFingerprint, rootHostId: enrolled.rootHostId } } },
+    });
+    cleanup.push(child.stop);
+    await waitFor(() => child.daemon.rootOnline, 10_000);
+    const leafPath = join(childHome, "tls", "kid.crt");
+    const before = readFileSync(leafPath, "utf8");
+
+    await child.daemon.tlsContext!.renew!();
+    const after = readFileSync(leafPath, "utf8");
+    expect(after).not.toBe(before);
+    expect(spkiOf(after)).toBe(spkiOf(before));
   }, 40_000);
 });
 
