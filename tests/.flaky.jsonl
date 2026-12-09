@@ -1,0 +1,1 @@
+{"date":"2026-12-09T13:04:37.548Z","file":"tests/collect-all.test.ts","test":"collect all (v4-11) marks a silent target skipped at the deadline, not declined","load":74.7,"error":"AssertionError: expected [ { …(3) }, { …(3) } ] to deeply equal ArrayContaining{…}"}
