@@ -263,12 +263,16 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
-### Round 107 — #319 v20：Round 106 合入，A0 读侧对照与 B 独立规格
+### Round 107 — #319 v20：基线合入、任务视图与写者边界
 
-- **集成。** 本地 `main` 快进到 `e92ee79`，远端 `origin/main` 同样指向该提交。合并前 typecheck、全量 364 文件通过，2,146 项通过、2 项跳过，未触发重跑。Round 106 的 `log-orphan` 偶发超时及单文件重跑另见下方。本轮新证据和规格在 `round-107`，基线仍是协议 7 / schema 12。
-- **A0。** [读写证据](../superpowers/specs/2026-12-10-cafe-v20-a0-evidence.md)和 `scripts/a0-read-matrix.ts` 覆盖精确窗口、替换、接受回复引用、深页、开放与澄清恢复、子单扇出和搜索。真实 Agent 权限和读侧关联回归合计 45 项通过。同一三 Host 轨迹中，待澄清实验索引前后均为 21,917 WAL 帧、1,987 COMMIT；未覆盖澄清密集写入。该索引改善启动小段，暂缓。单父单展示的点查与窗口查询在现有上限下返回相同的 1,002 行、约 327 kB JSON，SQLite CLI 的 VM 计数为 61,148 → 25,046。先保留列表批查，200 父单对照中逐父读需发 200 条 SQL 且返回字节相同。下一项先验证窄字段读取与真实快照，单父单独立评估。生产事务和展示时序均未改变。
-- **B。** [独立规格](../superpowers/specs/2026-12-10-cafe-v20-b-managed-update-design.md)已做两次跨进程设计检查。真实包 `e92ee79` 在隔离 Home 内持有 daemon 租约时，`daemon run` 被拒，Connector 仍提交了 principal。规格收录写者覆盖、按包代际和启动实例的单次授权、SQLite 备份、激活回执与中断接管。现有同用户 Home 的长期隔离仍需单独证明。先在隔离 Home 验证共同写入边界，后做转换与双平台真实包故障矩阵；目前没有产品实现或启用。迁移后不可回退时继续保留现库和备份，停写待恢复。
-- **Dogfooding 台账建议。** #319 继续进行。登记 C1 已合入、A0 已补读写对照、旧 Connector 绕过租约已实包复现。待验收：升级从备份到健康之间的旧写者隔离，迁移后失败的停写与现库保留，高扇出展示的实际快照与权限/恢复等价。Connector 迟到报告、真实第二台 Host 和其他 issue 专项继续延期。
+- **基线。** Round 106 的 A0 写侧证据、C1 宽限期收敛已合入并推送。协议 7 / schema 12。用 `git log --oneline --grep '#319'` 和 `git rev-list --left-right --count main...origin/main` 查当前版本关系。请勿把交接提交当作运行版本。
+- **A0 / A1。** [读写证据](../superpowers/specs/2026-12-10-cafe-v20-a0-evidence.md)和 `scripts/a0-read-matrix.ts` 覆盖精确事件、替换、引用回复、授权回归、开放与澄清恢复、深页、搜索及扇出。[A1](../superpowers/specs/2026-12-10-cafe-v20-a1-task-child-evidence-design.md)单 loose 父单复用原索引与排序，合格 cap 用 `LIMIT`，其他继续原窗口查询；多父单批查询、旧轮 exact、`partial` 语义不变。正式上限下相同 1,002 行、326,553 JSON 字节，CLI VM 61,168 → 24,044。窄 JSON 的常规负载不提速，暂不采用。
+- **写侧取舍。** 同一三 Host 轨迹中待澄清部分索引前后均为 21,917 WAL 帧，且未覆盖澄清密集负载，先不做。频道汇总 TEMP 离线实验少 560 帧（−2.56%），暂不承担启动重建和旧包兼容成本。用户允许几十到一百多毫秒的纯展示滞后，尚未启用。`threads` 恢复、权限、澄清和取消的同步事实不动，没有证据不改 CREATE/CLOSE 时序。未来须跑提交后投影前崩溃、删后重放和旧快照/新 WS 到达次序。
+- **B。** [独立规格](../superpowers/specs/2026-12-10-cafe-v20-b-managed-update-design.md)已检查两轮。基线真实包在隔离 Home 持有 daemon 租约时，`daemon run` 被拒，Connector 仍写入授权记录。按包代际、实例和一次许可交接。生产启用须解决旧同用户入口隔离，并过 macOS/Linux 实包故障矩阵。已迁移且不可回退时停写，保留现库和备份。不要应用上一轮原型 stash。
+- **B1a 已实现。** [写入口规格](../superpowers/specs/2026-12-11-cafe-v20-b1-writer-entry-design.md)经独立检查，生产 Supervisor 借用 daemon 已持租约的 Store，取消第二个业务 SQLite 连接。独立测试入口仍有自己的连接。关联 90 项通过。隔离真实 npm 包连续两次启动均只打开一个业务连接，恢复同一条已保存 Supervisor 记录并干净关闭。B1b Connector 和 updater 共用变更锁尚未实现。先实证旧 `update.lock` 过渡、包探针目标 Home、npm 等子进程是否会跨锁生命期留写，再进入 B2 托管交接。
+- **验证。** 合入前 `npm test`：364 文件、2,148 通过、2 跳过，无重跑。typecheck、A1 关联 59 项、真实 HTTP 快照和详情关联 51 项、提交闸门/恢复/级联取消 28 项通过。正式 `gate:pages` 对照 21,917 → 21,917。三 Host 应力一轮，分支 188/188，基线 187/188；基线 `log-orphan` 的「第二块后断开并续修」5 秒超时，分支同例通过。不是本轮修掉该间歇失败的证据。
+- **待审与未做。** 独立审查另指出 `teamRelocationPending` 单写 KV 不更新 Supervisor 缓存 epoch。该 KV 的读写原来在同一个 Supervisor Store 上，故是既有问题；普通迁移路径的后续状态表写入会失效缓存，暂未证明本轮回归。后续可单独做 KV-only 阶段变化的回归。生产没有切换包或重启服务。本轮合入不等同于部署。
+- **Dogfooding 台账建议。** #319 继续。登记 C1 已合入、A0 证据、A1 单父单提速、B1a 共用连接和 B 旧 Connector 绕过 daemon 租约的实包复现。仍待：升级从备份到健康之间的旧包隔离，迁移后失败停写和保库，未来展示投影的故障等价。Connector 迟到报告、真实第二台 Host 和其他专项按原优先级延期。
 
 ### Round 106 — #319 v20：A0 写路径基线、C1 报告宽限期、B 评审后未合入
 
