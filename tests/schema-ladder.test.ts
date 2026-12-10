@@ -82,8 +82,18 @@ describe("schema ladder (#319 v14 §3.F)", () => {
     expect(indexExists(home, "threads_created_id")).toBe(true);
   });
 
-  it("refuses a database written by a newer cafe", () => {
-    const home = tempDir(cleanup, "cafe-ladder-new-");
+  it("drops the unused threads_closed_activity index at version 9 (#319 v18 §3.B.1)", () => {
+    const home = tempDir(cleanup, "cafe-ladder-v9-");
+    openStore(home).close();
+    expect(indexExists(home, "threads_closed_activity")).toBe(false);
+    // A home written before v9 still carries it (schema v1 creates it); opening drops it once.
+    raw(home, "CREATE INDEX threads_closed_activity ON threads(last_activity DESC, thread_id) WHERE terminal = 1; PRAGMA user_version = 8;");
+    openStore(home).close();
+    expect(indexExists(home, "threads_closed_activity")).toBe(false);
+    expect(version(home)).toBe(SCHEMA_VERSION);
+  });
+
+  it("refuses a database written by a newer cafe", () => {    const home = tempDir(cleanup, "cafe-ladder-new-");
     openStore(home).close();
     raw(home, `PRAGMA user_version = ${SCHEMA_VERSION + 1}`);
     expect(() => openStore(home)).toThrow(/newer than this cafe/);

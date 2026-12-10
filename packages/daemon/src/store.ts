@@ -31,7 +31,7 @@ import { EVENT_COLUMN_NAMES, eventColumns, eventColumnValues } from "./event-col
 /** How much of one journal an ordinary read imports in a single pass. */
 const IMPORT_PAGE_BYTES = 2 * 1024 * 1024;
 /** The schema ladder's top step (`PRAGMA user_version`); see `initialize`. */
-export const SCHEMA_VERSION = 8;
+export const SCHEMA_VERSION = 9;
 /**
  * #319 v16 §3.6: the last step every process that opens the database runs. Steps above it run only in
  * a Store opened with `migrate: true` — the daemon, under its writer lease.
@@ -529,6 +529,7 @@ export class Store {
       if (this.migrate && version < 6) this.schemaV6();
       if (this.migrate && version < 7) this.schemaV7();
       if (this.migrate && version < 8) this.schemaV8();
+      if (this.migrate && version < 9) this.schemaV9();
       if (version < target) {
         this.db.exec(`PRAGMA user_version = ${target}`);
         this.schemaRun.to = target;
@@ -697,8 +698,19 @@ export class Store {
   }
 
   /**
-   * #319 v16 §3.3 (rev.2 M6, rev.4 I-B/M4): every Host already relevant to a Thread, from three
-   * sources — the origins it holds, its assignments' target Hosts, and the Host of its parent Order —
+   * Schema version 9 (#319 v18 §3.B.1, Round 104). Leased like v5–v8.
+   * `threads_closed_activity` is dropped: its only reader was the pull path's `recentThreads`, deleted
+   * with the pull path in Round 102. It was maintained on every close and every activity bump of a
+   * closed Thread — 1.2% of written pages in the deterministic gate. The step is a drop only; a home
+   * created fresh by schema v1–v6 still creates the index and this step removes it (the ladder never
+   * edits an older step).
+   */
+  private schemaV9(): void {
+    this.db.exec("DROP INDEX IF EXISTS threads_closed_activity");
+  }
+
+  /**
+   * #319 v16 §3.3 (rev.2 M6, rev.4 I-B/M4): every Host already relevant to a Thread, from three   * sources — the origins it holds, its assignments' target Hosts, and the Host of its parent Order —
    * keyed by hostId where a binding exists, never this Host, `since = 0`. Idempotent (`INSERT OR
    * IGNORE`). Run by schema v5 and again by a Root whose home ran as a child since; sets
    * `threadHostsComplete` in the same transaction. The origins come from `events` (rev.7 I4: schema
