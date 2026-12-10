@@ -31,7 +31,7 @@ import { EVENT_COLUMN_NAMES, eventColumns, eventColumnValues } from "./event-col
 /** How much of one journal an ordinary read imports in a single pass. */
 const IMPORT_PAGE_BYTES = 2 * 1024 * 1024;
 /** The schema ladder's top step (`PRAGMA user_version`); see `initialize`. */
-export const SCHEMA_VERSION = 10;
+export const SCHEMA_VERSION = 11;
 /**
  * #319 v16 §3.6: the last step every process that opens the database runs. Steps above it run only in
  * a Store opened with `migrate: true` — the daemon, under its writer lease.
@@ -539,6 +539,7 @@ export class Store {
       if (this.migrate && version < 8) this.schemaV8();
       if (this.migrate && version < 9) this.schemaV9();
       if (this.migrate && version < 10) this.schemaV10();
+      if (this.migrate && version < 11) this.schemaV11();
       if (version < target) {
         this.db.exec(`PRAGMA user_version = ${target}`);
         this.schemaRun.to = target;
@@ -731,6 +732,39 @@ export class Store {
     this.db.exec(`CREATE INDEX IF NOT EXISTS events_thread_history ON events(thread_id, seq)
       WHERE type IN ('order.created', 'order.replaced', 'order.final-accepted') OR final_answer = 1
         OR (type = 'order.overridden' AND final = 1)`);
+  }
+
+  /**
+   * Schema version 11 (#319 v18 §3.C, Round 104). The search index becomes **contentless**: the FTS
+   * table keeps the trigram index only, and `search_meta` keeps the rowid → event mapping readers
+   * need to assemble a hit (the text itself is read from the `events` row). The old table duplicated
+   * every searchable text — 14.4% of the deterministic write pages. Because the old and new tables
+   * cannot share rowids, the step resets both backfill markers and the catch-up watermark: existing
+   * Threads are re-indexed by the ordinary bounded backfill, and catch-up starts at the current end
+   * instead of synchronously indexing the whole log on the first search.
+   */
+  private schemaV11(): void {
+    this.db.exec(`
+      DROP TABLE IF EXISTS search_index;
+      CREATE VIRTUAL TABLE search_index USING fts5(text, content='', contentless_delete=1, tokenize='trigram');
+      CREATE TABLE IF NOT EXISTS search_meta(
+        rowid INTEGER PRIMARY KEY,
+        event_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        order_id TEXT NOT NULL,
+        who TEXT NOT NULL,
+        at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS search_meta_thread ON search_meta(thread_id);
+      CREATE INDEX IF NOT EXISTS search_meta_at ON search_meta(at DESC);
+      DELETE FROM search_indexed;
+      DELETE FROM search_backfilled_threads;
+    `);
+    // Catch-up starts at the current end: the old index's positions mean nothing in the new table, and
+    // a watermark of 0 would make the first search synchronously re-index the whole log. The bounded
+    // backfill (`search_backfilled_threads`, cleared above) rebuilds existing Threads in the background.
+    const end = (this.db.prepare("SELECT COALESCE(MAX(rowid), 0) AS n FROM events").get() as { n: number }).n;
+    this.setKv("searchRowid", end);
   }
 
   /**
@@ -2964,7 +2998,8 @@ export class Store {
     const delOwnerDeliveryData = this.db.prepare("DELETE FROM owner_delivery_data WHERE thread_id = ?");
     // Search index and external session mappings are derived per Thread; drop them here so every
     // caller (prune, by-id delete) leaves no ghost search rows (#166).
-    const delIndex = this.db.prepare("DELETE FROM search_index WHERE thread_id = ?");
+    const delIndex = this.db.prepare("DELETE FROM search_index WHERE rowid IN (SELECT rowid FROM search_meta WHERE thread_id = ?)");
+    const delIndexMeta = this.db.prepare("DELETE FROM search_meta WHERE thread_id = ?");
     const delIndexed = this.db.prepare("DELETE FROM search_indexed WHERE thread_id = ?");
     const delSessions = this.db.prepare("DELETE FROM agent_sessions WHERE thread_id = ?");
     const delArtifacts = this.db.prepare("DELETE FROM artifacts WHERE thread_id = ?");
@@ -3015,6 +3050,7 @@ export class Store {
         this.threadHosts.drop(m.threadId);
         delOwnerDeliveryData.run(m.threadId);
         delIndex.run(m.threadId);
+        delIndexMeta.run(m.threadId);
         delIndexed.run(m.threadId);
         delSessions.run(m.threadId);
         delArtifacts.run(m.threadId);

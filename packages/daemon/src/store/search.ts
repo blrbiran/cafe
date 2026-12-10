@@ -5,9 +5,12 @@ import { threadMeta, type SqliteDb } from "./core.ts";
 /**
  * Round 90 (#319 v7 D1): the search index, split out of the `Store` monolith.
  *
- * This is the first domain slice of the store split: it depends only on the database handle and the
- * row→ThreadMeta decoder, never on the journal/importer/counters. `Store` keeps thin same-name
- * methods so no caller or test changes. The FTS schema itself stays in `Store.initialize()`.
+ * Round 104 (#319 v18 §3.C, schema v11): the FTS table is **contentless** (`content=''`,
+ * `contentless_delete=1`). It used to store a second copy of every searchable text (14.4% of the
+ * deterministic write pages); it now stores only the trigram index, keyed by an integer rowid whose
+ * metadata lives in `search_meta`. Readers reassemble the text from the `events` row they already
+ * have, so nothing is stored twice. `search_indexed` remains the per-event "already indexed" mark
+ * and `search_backfilled_threads` the per-Thread backfill marker.
  */
 export class SearchIndex {
   private readonly upsert?: (env: ThreadEnvelope, hit: { who: string; text: string }) => void;
@@ -23,28 +26,56 @@ export class SearchIndex {
     this.catchUp = catchUp;
     const seen = db.prepare("SELECT 1 FROM search_indexed WHERE event_id = ?");
     const mark = db.prepare("INSERT OR IGNORE INTO search_indexed(event_id, thread_id) VALUES (?, ?)");
-    const insert = db.prepare("INSERT INTO search_index(event_id, thread_id, order_id, who, at, text) VALUES (?, ?, ?, ?, ?, ?)");
+    const meta = db.prepare("INSERT INTO search_meta(event_id, thread_id, order_id, who, at) VALUES (?, ?, ?, ?, ?)");
+    const insert = db.prepare("INSERT INTO search_index(rowid, text) VALUES (?, ?)");
     this.upsert = (env, hit) => {
       if (seen.get(env.eventId)) return;
+      const rowid = Number(meta.run(env.eventId, env.threadId, env.orderId, hit.who, env.at).lastInsertRowid);
+      insert.run(rowid, hit.text);
       mark.run(env.eventId, env.threadId);
-      insert.run(env.eventId, env.threadId, env.orderId, hit.who, env.at, hit.text);
     };
   }
 
   /** The searchable text of an event: the question, a Barista reply, or a result report; undefined otherwise. */
-  private searchable(env: ThreadEnvelope, who: (agentId: string) => string): { who: string; text: string } | undefined {
+  static textOf(env: ThreadEnvelope): { who: string; text: string } | undefined {
     const ev = env.event;
     if (ev.type === "order.created" || ev.type === "order.replaced") return { who: ev.order.from.address, text: ev.order.body };
-    if (ev.type === "order.reported") return { who: who(ev.agentId), text: ev.text };
+    if (ev.type === "order.reported") return { who: ev.agentId, text: ev.text };
     const reply = orderReplyView(ev);
-    return reply ? { who: who(reply.agentId), text: reply.text } : undefined;
+    return reply ? { who: reply.agentId, text: reply.text } : undefined;
+  }
+
+  /** The hit's indexed text, rebuilt from the event row (the FTS table keeps no copy). */
+  private textOfStored(json: string): string | undefined {
+    let env: ThreadEnvelope;
+    try {
+      env = JSON.parse(json) as ThreadEnvelope;
+    } catch {
+      return undefined;
+    }
+    const own = SearchIndex.textOf(env);
+    if (own?.text) return own.text;
+    // A protocol-6 accepted decision stores a reference, not the answer: the reply row it names is
+    // the text this row was indexed with (`payload` is hydrated at index time).
+    if (env.event.type === "order.final-accepted" && env.event.replyEventId) {
+      const row = this.db.prepare("SELECT json FROM events WHERE event_id = ?").get(env.event.replyEventId) as { json: string } | undefined;
+      if (!row) return undefined;
+      try {
+        const reply = JSON.parse(row.json) as ThreadEnvelope;
+        // The reply row itself carries the text even when `awaitingOwner` hides it from the view.
+        return reply.event.type === "order.replied" ? reply.event.text : undefined;
+      } catch {
+        return undefined;
+      }
+    }
+    return undefined;
   }
 
   /** Index one event. `who` resolves an agent id to its display address. */
   indexEvent(env: ThreadEnvelope, who: (agentId: string) => string): void {
-    const hit = this.searchable(env, who);
+    const hit = SearchIndex.textOf(env);
     if (!hit?.text) return;
-    this.upsert!(env, hit);
+    this.upsert!(env, { who: who(hit.who), text: hit.text });
   }
 
   /** Whether the FTS index has an entry for this event (a Thread migrated before indexing). */
@@ -59,9 +90,10 @@ export class SearchIndex {
     return (this.db.prepare("SELECT COUNT(*) AS n FROM search_indexed").get() as { n: number }).n;
   }
 
-  /** Drop all index rows for a Thread (prune). */
+  /** Drop all index rows for a Thread (prune). A contentless FTS row is deleted by rowid. */
   unindexThread(threadId: string): void {
-    this.db.prepare("DELETE FROM search_index WHERE thread_id = ?").run(threadId);
+    this.db.prepare("DELETE FROM search_index WHERE rowid IN (SELECT rowid FROM search_meta WHERE thread_id = ?)").run(threadId);
+    this.db.prepare("DELETE FROM search_meta WHERE thread_id = ?").run(threadId);
     this.db.prepare("DELETE FROM search_indexed WHERE thread_id = ?").run(threadId);
   }
 
@@ -83,22 +115,26 @@ export class SearchIndex {
     if (q.length < 3) return { hits: [], short: true };
     this.catchUp();
     const phrase = `"${q.replace(/"/g, '""')}"`;
-    let rows: { event_id: string; thread_id: string; order_id: string; who: string; at: string; text: string }[];
+    const sql = `SELECT sm.event_id, sm.thread_id, sm.order_id, sm.who, sm.at, e.json
+      FROM search_index si
+      JOIN search_meta sm ON sm.rowid = si.rowid
+      JOIN events e ON e.event_id = sm.event_id
+      ${channel ? "JOIN threads t ON t.thread_id = sm.thread_id" : ""}
+      WHERE si.search_index MATCH ?${channel ? " AND t.channel = ?" : ""}
+      ORDER BY sm.at DESC LIMIT ?`;
+    let rows: { event_id: string; thread_id: string; order_id: string; who: string; at: number; json: string }[];
     try {
-      rows = (
-        channel
-          ? this.db
-              .prepare(
-                "SELECT si.event_id, si.thread_id, si.order_id, si.who, si.at, si.text FROM search_index si JOIN threads t ON t.thread_id = si.thread_id WHERE si.search_index MATCH ? AND t.channel = ? ORDER BY si.at DESC LIMIT ?",
-              )
-              .all(phrase, channel, Math.max(1, limit) * 20)
-          : this.db
-              .prepare("SELECT event_id, thread_id, order_id, who, at, text FROM search_index WHERE search_index MATCH ? ORDER BY at DESC LIMIT ?")
-              .all(phrase, Math.max(1, limit) * 20)
-      ) as typeof rows;
+      const n = Math.max(1, limit) * 20;
+      rows = (channel ? this.db.prepare(sql).all(phrase, channel, n) : this.db.prepare(sql).all(phrase, n)) as typeof rows;
     } catch {
       return { hits: [], short: false };
     }
-    return { hits: rows.map((r) => ({ eventId: r.event_id, threadId: r.thread_id, orderId: r.order_id, who: r.who, at: Number(r.at), text: r.text })), short: false };
+    const hits: { eventId: string; threadId: string; orderId: string; who: string; at: number; text: string }[] = [];
+    for (const r of rows) {
+      const text = this.textOfStored(r.json);
+      if (!text) continue;
+      hits.push({ eventId: r.event_id, threadId: r.thread_id, orderId: r.order_id, who: r.who, at: Number(r.at), text });
+    }
+    return { hits, short: false };
   }
 }

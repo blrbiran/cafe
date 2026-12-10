@@ -34,9 +34,14 @@ describe("search index skips events with no text (#67)", () => {
 
   it("still indexes questions and replies, and stays idempotent", () => {
     const s = store();
+    s.searchAddressOf = (x) => x;
+    // The index is a projection of `events`; an indexed row is always also an event row (#319 v18 §3.C).
+    const file = s.threadFile("t1", at);
+    s.appendEvent(file, reply("r1", "the brown fox"));
     s.search.indexEvent(reply("r1", "the brown fox"), (x) => x);
     s.search.indexEvent(reply("r1", "the brown fox"), (x) => x);
     expect(s.search.countIndexed()).toBe(1);
     expect(s.search.searchIndex("brown fox", 10).hits).toHaveLength(1);
+    expect(s.search.searchIndex("brown fox", 10).hits[0]).toMatchObject({ eventId: "r1", threadId: "t1" });
   });
 });
