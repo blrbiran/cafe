@@ -31,7 +31,7 @@ import { EVENT_COLUMN_NAMES, eventColumns, eventColumnValues } from "./event-col
 /** How much of one journal an ordinary read imports in a single pass. */
 const IMPORT_PAGE_BYTES = 2 * 1024 * 1024;
 /** The schema ladder's top step (`PRAGMA user_version`); see `initialize`. */
-export const SCHEMA_VERSION = 9;
+export const SCHEMA_VERSION = 10;
 /**
  * #319 v16 §3.6: the last step every process that opens the database runs. Steps above it run only in
  * a Store opened with `migrate: true` — the daemon, under its writer lease.
@@ -530,6 +530,7 @@ export class Store {
       if (this.migrate && version < 7) this.schemaV7();
       if (this.migrate && version < 8) this.schemaV8();
       if (this.migrate && version < 9) this.schemaV9();
+      if (this.migrate && version < 10) this.schemaV10();
       if (version < target) {
         this.db.exec(`PRAGMA user_version = ${target}`);
         this.schemaRun.to = target;
@@ -707,6 +708,21 @@ export class Store {
    */
   private schemaV9(): void {
     this.db.exec("DROP INDEX IF EXISTS threads_closed_activity");
+  }
+
+  /**
+   * Schema version 10 (#319 v18 §3.B.2, Round 104). One partial index for the prompt history: a
+   * follow-up used to page the Thread newest-first and JSON-decode rows until it had 12 creations and
+   * final answers (30.9 ms on a 5,000-reply Thread). The index holds only the rows history can
+   * return — creations/replacements, the accepted answer, a final reply and a final operator
+   * override — so the read is a seek plus a short scan. Its predicate is written exactly as the
+   * query writes it: SQLite only uses a partial index when the query repeats the predicate. Entries
+   * are written only for those rows (one or two per Order), never for a mid-run reply or heartbeat.
+   */
+  private schemaV10(): void {
+    this.db.exec(`CREATE INDEX IF NOT EXISTS events_thread_history ON events(thread_id, seq)
+      WHERE type IN ('order.created', 'order.replaced', 'order.final-accepted') OR final_answer = 1
+        OR (type = 'order.overridden' AND final = 1)`);
   }
 
   /**
@@ -2669,6 +2685,28 @@ export class Store {
    * SQL narrows the candidates by Thread (and by type when the caller can supply one) and the filter
    * runs in memory. This is the one read whose cost is not constant.
    */
+  /**
+   * #319 v18 §3.B.2: the last `limit` "turn" rows of a Thread — its creations/replacements, the
+   * accepted answers and final operator overrides — oldest first, hydrated. Exactly the rows
+   * `history()` returns as prompt context, answered from three partial indexes (schema v10) instead
+   * of decoding every reply of a long Thread. `readMatchingEvents` above remains the general form for
+   * predicates that cannot be indexed.
+   */
+  readHistoryEvents(file: string, limit: number): ThreadEnvelope[] {
+    if (limit <= 0) return [];
+    const threadId = this.requireThreadId(file);
+    const rows = (this.db.prepare(`SELECT seq, json FROM events WHERE thread_id = ?
+      AND (type IN ('order.created', 'order.replaced', 'order.final-accepted') OR final_answer = 1
+        OR (type = 'order.overridden' AND final = 1))
+      ORDER BY seq DESC LIMIT ?`).all(threadId, limit)) as { seq: number; json: string }[];
+    const events: ThreadEnvelope[] = [];
+    for (const row of rows.reverse()) {
+      const parsed = parseEnvelope(row.json);
+      if (parsed) events.push(this.hydrate(parsed));
+    }
+    return events;
+  }
+
   readMatchingEvents(file: string, limit: number, matches: (env: ThreadEnvelope) => boolean, types?: readonly string[]): ThreadEnvelope[] {
     if (limit <= 0) return [];
     const threadId = this.requireThreadId(file);

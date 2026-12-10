@@ -3984,12 +3984,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** Earlier turns of a Thread, oldest first, bounded for prompt size. */
   private history(meta: ThreadMeta): Order["history"] {
     const out: Order["history"] = [];
-    // A prompt history only ever reads creations and final answers, so the authority narrows the
-    // candidate rows by type instead of decoding the whole Thread (#319 Phase 1 review).
-    const events = this.store.readMatchingEvents(meta.file, 12, ({ event }) =>
-      event.type === "order.created" || event.type === "order.replaced" || orderReplyView(event)?.final === true,
-      ["order.created", "order.replaced", "order.replied", "order.final-accepted", "order.overridden"],
-    );
+    // #319 v18 §3.B.2: the rows history can return come from three partial indexes (schema v10).
+    // Paging the Thread and decoding every reply cost 30.9 ms on a 5,000-reply Thread, on every
+    // follow-up; this is a seek plus a short scan.
+    const events = this.store.readHistoryEvents(meta.file, 12);
     for (const env of events) {
       const ev = env.event;
       if (ev.type === "order.created" || ev.type === "order.replaced") {
