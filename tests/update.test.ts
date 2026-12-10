@@ -49,7 +49,7 @@ import { join } from "node:path";
 const args = process.argv.slice(2);
 const version = ${JSON.stringify(version)};
 if (args[0] === "--version") { console.log(version); process.exit(0); }
-if (args[0] === "--protocol-version") { console.log(${opts.protocol ?? PROTOCOL_VERSION}); process.exit(0); }
+if (args[0] === "protocol-version") { console.log(${opts.protocol ?? PROTOCOL_VERSION}); process.exit(0); }
 if (args[0] === "schema-version") { console.log(${opts.schema ?? 4}); process.exit(0); }
 if (args[0] === "daemon" && args[1] === "start") {
   ${opts.failStart ? "process.exit(1);" : ""}

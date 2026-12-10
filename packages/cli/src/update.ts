@@ -225,7 +225,7 @@ export async function applyUpdate(opts: ApplyOptions): Promise<ApplyResult> {
         if (!existsSync(join(staging, f))) throw new Error(`bad_package: missing ${f}`);
       }
       const stagedVersion = runCli(staging, ["--version"], home);
-      const stagedProtocol = Number(runCli(staging, ["--protocol-version"], home));
+      const stagedProtocol = Number(runCli(staging, ["protocol-version"], home));
       if (stagedVersion !== to) throw new Error(`bad_package: package.json says ${to}, CLI says ${stagedVersion}`);
       // A protocol change cannot be applied Host by Host in place: a Host on the new protocol refuses
       // every peer still on the old one. Say exactly how to upgrade instead (#319 v10, review I6).
