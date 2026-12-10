@@ -117,6 +117,10 @@
 
 **5. 验收**：广播 8 目标时字节数与帧数前后对比（目标帧数应从 8 → 2 个 Host，字节按目标数下降）、`routing:eval` 67/67、`test:stress` 3 轮、`gate:pages` 不升、直连用例（Root 离线）全绿、新 pending 类型的重放收敛测试。
 
+**as built 的两点补充（实测发现，Round 104）：**
+- **relay-ref 会抢在日志帧之前到达**（`notify` 立即写，日志帧走 `notifyBatched` 的微任务）。因此「证明未到」不是少见路径而是常态，必须靠 `pending_relays` + 事件提交后的重放收敛；这也验证了评审要求的新 pending 类型是必需的，而不是可选优化。
+- **发送方身份检查只在 Root 侧做**：Root 从子 Host 收到的帧，发送方必须就是 Order 的属主（`proof.ownerHostId === senderHostId`）；子 Host 从 Root 收到的帧，发送方是 Root 而不是属主，不能套用同一检查（`verifyRelayProof` 仍会用本地创建的 `eventHostId` 校验 owner）。第一版实现漏了这个区分，导致 Root→子的重放被误丢，由 `clarification-direct`/`causal-reorder` 抓到。
+
 **风险声明**：这是本轮唯一需要全网络断代的批次（协议 7，所有 Host 与 TUI/Web 一起升级）。若在实现中发现语义风险高于收益，本批不合并，只在 spec 中保留设计与测量，handoff 记录为下一轮入口。
 
 ## 4. 不做的

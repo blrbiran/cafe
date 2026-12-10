@@ -4689,6 +4689,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.relayRefFlushQueued = false;
       for (const [target, queued] of this.relayRefQueue) {
         if (target.isClosed || !queued.length) continue;
+        // `notify` writes now. `notifyBatched` was tried to keep log frames ahead of this one, but the
+        // batch is held by the commit gate and the frame stalled (e2e/relay-ref timed out). The
+        // receiver's `pending_relays` wait covers the overtake instead — measured as the common path,
+        // not an edge case.
         target.notify(Methods.orderRelayRef, { items: queued });
       }
       this.relayRefQueue.clear();
@@ -4789,8 +4793,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       try {
         const resolved = this.resolveRelayRef(pending);
         if (!resolved) continue;
-        // Keep the link's owner check across the wait: only the Order's owning Host may relay it.
-        if (pending.senderHostId && resolved.proof.ownerHostId !== pending.senderHostId) {
+        // Keep the link's owner check across the wait: on the Root, only the Order's owning Host
+        // may relay it. A child receives its frames from the Root (not the owner), and the Root's
+        // uplink is authenticated; verifyRelayProof still checks the owner against the stored creation.
+        if (this.isRoot && pending.senderHostId && resolved.proof.ownerHostId !== pending.senderHostId) {
           this.store.pendingRelays.remove(pending.assignmentId);
           this.log(`pending relay ${pending.assignmentId} dropped: sender is not the owner`);
           continue;
