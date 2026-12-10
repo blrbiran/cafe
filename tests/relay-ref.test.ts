@@ -58,8 +58,9 @@ describe("relay by reference (protocol 7)", () => {
   it("rejects a malformed frame at the protocol boundary", () => {
     expect(RelayRefFrame.safeParse({ items: [] }).success).toBe(false);
     expect(RelayRefFrame.safeParse({ items: [{ threadId: "t" }] }).success).toBe(false);
-    expect(RelayRefFrame.safeParse({
-      items: [{ threadId: "t", orderId: "o", agentId: "a", assignmentId: "s", targetHostId: "h", orderCreatedEventId: "c", assignmentEventId: "e", ownerHostId: "h" }],
-    }).success).toBe(true);
+    const one = { threadId: "t", orderId: "o", agentId: "a", assignmentId: "s", targetHostId: "h", orderCreatedEventId: "c", assignmentEventId: "e", ownerHostId: "h" };
+    expect(RelayRefFrame.safeParse({ items: [one] }).success).toBe(true);
+    // A frame is one Host's dispatch batch; a peer cannot make the receiver walk an unbounded list.
+    expect(RelayRefFrame.safeParse({ items: Array.from({ length: 1001 }, (_, i) => ({ ...one, assignmentId: `s${i}` })) }).success).toBe(false);
   });
 });

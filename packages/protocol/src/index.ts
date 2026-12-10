@@ -1114,7 +1114,7 @@ export const RelayRefItem = z.object({
 export type RelayRefItem = z.infer<typeof RelayRefItem>;
 
 /** One `order/relay-ref` frame: the items for one receiving Host, in the order they were dispatched. */
-export const RelayRefFrame = z.object({ items: z.array(RelayRefItem).min(1) });
+export const RelayRefFrame = z.object({ items: z.array(RelayRefItem).min(1).max(1000) });
 export type RelayRefFrame = z.infer<typeof RelayRefFrame>;
 
 type JournalAssignmentT = z.infer<typeof JournalAssignment>;
