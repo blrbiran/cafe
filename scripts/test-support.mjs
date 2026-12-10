@@ -23,13 +23,19 @@ export function isolatedTestEnv(base = process.env) {
 /**
  * T4: worker counts from the core count and the 1-minute load. Each vitest project keeps its own
  * ceiling (vitest.config.ts: in-process = half the cores, process = 4) and gets half of the idle
- * cores, at least 2 and never more than its ceiling.
+ * cores, never below a small floor and never above its ceiling.
+ *
+ * #319 v18 §3.E.1: the old floor of 2 collapsed a full run to two workers whenever the machine was
+ * already busy (`idle = cores − load`), making it ~3× slower exactly when the run was competing with
+ * something else. The floor now scales with the machine (a quarter of the cores, at least 2) and is
+ * still capped by the project ceiling; `CAFE_TEST_WORKERS` is the one explicit override.
  */
 export function pickWorkers() {
   const cores = availableParallelism();
   const load = loadavg()[0];
   const idle = Math.max(0, cores - load);
-  const fit = (ceiling) => Math.max(2, Math.min(ceiling, Math.floor(idle / 2)));
+  const override = Number(process.env.CAFE_TEST_WORKERS) || undefined;
+  const fit = (ceiling) => override ?? Math.max(Math.min(ceiling, Math.max(2, Math.ceil(cores / 4))), Math.min(ceiling, Math.floor(idle / 2)));
   const ceilings = { inProcess: Math.max(2, Math.floor(cores / 2)), process: 4 };
   return { cores, load: Math.round(load * 10) / 10, inProcess: fit(ceilings.inProcess), process: fit(ceilings.process), ceilings };
 }
