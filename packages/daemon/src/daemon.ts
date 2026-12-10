@@ -25,6 +25,7 @@ import { clipThreadSummary, currentFinalReport } from "./domain/thread-view.ts";
 import { publishedJson } from "./wire.ts";
 import { Artifacts, attachmentMetadata, attachmentPullAllowanceMs } from "./artifacts.ts";
 import { Mirrors } from "./mirrors.ts";
+import { OpsMetrics } from "./ops-metrics.ts";
 import { machineChecks, type Check, type DoctorSnapshot, type TlsSnapshot } from "./health.ts";
 import { OrderShell, type ShellTracking } from "./orders/shell.ts";
 import { watchLiveness, type LivenessWatch } from "./liveness.ts";
@@ -361,6 +362,8 @@ const REGISTRY_CACHE_MS = 2_000;
 export class Daemon extends EventEmitter<DaemonEvents> {
   readonly config: CafeConfig;
   readonly store: Store;
+  /** #319 v18 §3.A: ops counters (COMMIT latency, memory, disk, backlog, HTTP). */
+  readonly ops: OpsMetrics;
   /** Named journal facts (#319 route B); one seam for the reads that are "last matching line". */
   readonly facts: OrderFacts;
   /** Round 88 (#319 v6 P1.2): attachment blobs, pull-later queue and orphan GC. */
@@ -607,6 +610,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // #319 v16 §3.6: the daemon is the one writer (it runs under the writer lease), so its Store runs
     // the leased schema steps and is the only one that arms the event log (below).
     this.store = new Store(opts.home, { migrate: true, host: this.host });
+    // #319 v18 §3.A: the operational numbers (COMMIT latency, memory, disk, backlog). The Store feeds
+    // the commit histogram; the rest is sampled on read.
+    this.ops = new OpsMetrics(opts.home);
+    this.store.commitTiming = (ms) => this.ops.observeCommit(ms);
     // #319 group commit: frames, SSE lines and HTTP bodies wait for the group that wrote what they
     // reflect; a failed group COMMIT is fail-stop (nothing held has left the process).
     this.store.onGroupCommitted = () => this.releaseOutbox();
@@ -5450,6 +5457,25 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * Kept out of `metrics()` because it answers whole-table questions. */
   eventAuthorityMetrics(): ReturnType<Store["eventsMetrics"]> {
     return this.store.eventsMetrics();
+  }
+
+  /**
+   * #319 v18 §3.A: COMMIT latency, memory, disk and the staged-event backlog. The backlog is one
+   * aggregate over the staged table, so this belongs on the on-demand route like the event totals —
+   * `/api/health` keeps the cheap half (`opsSummary()`).
+   */
+  opsMetrics(): ReturnType<OpsMetrics["snapshot"]> & { backlog: ReturnType<Store["pending"]["backlog"]> } {
+    return { ...this.ops.snapshot(), backlog: this.store.pending.backlog() };
+  }
+
+  /** The cheap ops half `/api/health` can answer on a liveness poll: the last disk sample, memory, backlog count. */
+  opsSummary(): {
+    commit: ReturnType<OpsMetrics["commit"]["snapshot"]>;
+    memory: ReturnType<OpsMetrics["memory"]>;
+    disk: ReturnType<OpsMetrics["diskSample"]>;
+    backlog: ReturnType<Store["pending"]["backlog"]>;
+  } {
+    return { commit: this.ops.commit.snapshot(), memory: this.ops.memory(), disk: this.ops.diskSample(), backlog: this.store.pending.backlog() };
   }
 
   /** Pending metadata writes, coalesced so a burst of events does not rewrite a growing row each time. */

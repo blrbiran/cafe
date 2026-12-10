@@ -104,4 +104,15 @@ export class PendingEvents {
     this.db.prepare("DELETE FROM pending_events WHERE event_id = ?").run(eventId);
     this.empty = undefined;
   }
+
+  /**
+   * #319 v18 §3.A: the backlog's depth and age, for `/api/metrics`. `staged_at` (this Host's own
+   * clock when the event arrived) rather than the event's origin time: the question is how long a
+   * dependency has been missing here. One aggregate over at most `PENDING_EVENTS_MAX` rows.
+   */
+  backlog(): { count: number; oldestStagedAt?: number } {
+    if (this.isEmpty()) return { count: 0 };
+    const row = this.db.prepare("SELECT COUNT(*) AS n, MIN(staged_at) AS oldest FROM pending_events").get() as { n: number; oldest: number | null };
+    return { count: row.n, ...(row.oldest !== null ? { oldestStagedAt: row.oldest } : {}) };
+  }
 }

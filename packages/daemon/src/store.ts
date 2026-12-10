@@ -276,6 +276,11 @@ export class Store {
   private afterCommitFailures = 0;
   private grouped = false;
   private draining = false;
+  /**
+   * #319 v18 §3.A: COMMIT wall time, for the daemon's ops histograms. Time is taken around the
+   * `COMMIT` statement only (the durability point); a failed COMMIT is not sampled.
+   */
+  commitTiming?: (ms: number) => void;
   /** The daemon opens its outbound gate here, right after the group's COMMIT. */
   onGroupCommitted?: () => void;
   /** The daemon's fail-stop when a group's COMMIT fails. */
@@ -1214,7 +1219,7 @@ export class Store {
       this.flushMirrorCursor();
       this.runBeginHook();
       result = fn();
-      this.control("COMMIT");
+      this.timedCommit();
     } catch (error) {
       this.dropQueued();
       this.pending.invalidate();
@@ -1323,6 +1328,13 @@ export class Store {
     return this.grouped;
   }
 
+  /** COMMIT with the ops timing around it (#319 v18 §3.A). A throw is not sampled. */
+  private timedCommit(): void {
+    const started = performance.now();
+    this.control("COMMIT");
+    this.commitTiming?.(performance.now() - started);
+  }
+
   /**
    * #319 group commit (docs/superpowers/specs/2026-12-08-group-commit-design.md): run `fn` as one
    * savepoint of the current group, opening the group if none is open. The group commits in a
@@ -1357,7 +1369,7 @@ export class Store {
     if (!this.grouped) return true;
     this.grouped = false;
     try {
-      this.control("COMMIT");
+      this.timedCommit();
     } catch (error) {
       this.dropQueued();
       this.pending.invalidate();

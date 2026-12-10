@@ -269,6 +269,13 @@ export async function startServer(daemon: Daemon, opts: { port: number; bind?: s
     return behind;
   };
   const wss = new WebSocketServer({ noServer: true });
+  // #319 v18 §3.A: the key an API request's latency is counted under: method + the first path
+  // segment below /api, so `/api/threads/<id>` and `/api/threads` share one bounded bucket and the
+  // histogram can never grow with the URL space.
+  const httpMetricKey = (method: string, path: string): string => {
+    const head = path.split("/")[2];
+    return head ? `${method} /api/${head}` : `${method} /api`;
+  };
   // A short ring of recent events, so an SSE client that reconnects with
   // Last-Event-ID resumes where it stopped instead of losing the gap.
   const recent: ThreadEnvelope[] = [];
@@ -283,6 +290,10 @@ export async function startServer(daemon: Daemon, opts: { port: number; bind?: s
     gateResponse(res, daemon.outboundGate);
     const url = new URL(req.url ?? "/", "http://x");
     const path = url.pathname;
+    // #319 v18 §3.A: one histogram sample per API request, keyed by method + resource root (a bounded
+    // set of keys, never the URL). Static assets are not sampled.
+    const started = performance.now();
+    let timed: string | undefined;
     try {
       // Any Host we do not answer to is a DNS-rebinding attempt (#65). Static files are included:
       // the page itself decides which API calls it makes, so a rebound page must not load at all.
@@ -301,6 +312,7 @@ export async function startServer(daemon: Daemon, opts: { port: number; bind?: s
         if (!publicTls && !isLoopback(req) && tokenOf(req) !== daemon.config.token) {
           return send(res, 401, { error: "unauthorized", message: "token mismatch or wrong Root address; compare `cafe config get token` on both hosts" });
         }
+        timed = httpMetricKey(req.method ?? "GET", path);
         return await api(daemon, req, res, url, webStale, recent, servedEntry, buildBehind);
       }
       // The CA as a file a phone or laptop can install to trust the TLS port's Web UI (v4-9). Public
@@ -358,6 +370,8 @@ export async function startServer(daemon: Daemon, opts: { port: number; bind?: s
       }
       if (e.code === "not_ready") return send(res, 503, { error: e.code, message: e.message });
       send(res, e.code === "not_found" ? 404 : e.code === "host_online" || e.code === "conflict" || e.code === "idempotency_conflict" ? 409 : e.code === "caller_identity_required" ? 401 : e.code === "tls_required" || e.code === "operator_required" ? 403 : 400, { error: e.code ?? "error", message: e.message });
+    } finally {
+      if (timed) daemon.ops.observeHttp(timed, performance.now() - started, res.statusCode >= 400);
     }
   };
 
@@ -559,7 +573,7 @@ const ROUTES: Route[] = [
     const root = daemon.isRoot
       ? {}
       : { root: daemon.config.root, rootOnline: daemon.rootOnline, rootConnected: daemon.rootConnected, rootLastSeenAt: daemon.rootLastSeen };
-    return send(res, 200, { ok: true, host: daemon.host, hostId: daemon.hostId, rootHostId: daemon.rootHostId, homeId: homeId(daemon.store.home), startedAt: daemon.startedAt, tls: daemon.tlsStatus(), isRoot: daemon.isRoot, pid: process.pid, version: daemon.version, protocolVersion: PROTOCOL_VERSION, features: [...daemon.features()], ...(daemon.isRoot ? {} : { rootFeatures: daemon.rootFeatureList() }), draining: daemon.isDraining, orderRecovery: daemon.orderRecovery, finalReplyAtBackfilled: daemon.finalReplyAtBackfilled, finalReportBackfilled: daemon.finalReportBackfilled, upgradeRepairFailed: daemon.upgradeRepairFailed, recoveredOpenOrders: daemon.recoveredOpenOrders, recoverySkippedMirrors: daemon.recoverySkippedMirrors, replication: daemon.replicationHealth(), schema: daemon.store.schemaStatus(), ...root, ...daemon.routerStatus(), metrics: daemon.metrics() });
+    return send(res, 200, { ok: true, host: daemon.host, hostId: daemon.hostId, rootHostId: daemon.rootHostId, homeId: homeId(daemon.store.home), startedAt: daemon.startedAt, tls: daemon.tlsStatus(), isRoot: daemon.isRoot, pid: process.pid, version: daemon.version, protocolVersion: PROTOCOL_VERSION, features: [...daemon.features()], ...(daemon.isRoot ? {} : { rootFeatures: daemon.rootFeatureList() }), draining: daemon.isDraining, orderRecovery: daemon.orderRecovery, finalReplyAtBackfilled: daemon.finalReplyAtBackfilled, finalReportBackfilled: daemon.finalReportBackfilled, upgradeRepairFailed: daemon.upgradeRepairFailed, recoveredOpenOrders: daemon.recoveredOpenOrders, recoverySkippedMirrors: daemon.recoverySkippedMirrors, replication: daemon.replicationHealth(), schema: daemon.store.schemaStatus(), ...root, ...daemon.routerStatus(), metrics: daemon.metrics(), ops: daemon.opsSummary() });
   } },
   // Round 90 (#319 v7 A1): the expensive counters live on their own route. `eventAuthorityMetrics()`
   // answers whole-table questions (event totals, replication lag); a liveness probe that polls every
@@ -567,7 +581,7 @@ const ROUTES: Route[] = [
   // daemon token over the network (a remote `cafe status --json` keeps its numbers).
   { method: "GET", path: "/api/metrics", handler: async ({ daemon, req, res }) => {
     if (!isLoopback(req) && tokenOf(req) !== daemon.config.token) throw new RpcError("unauthorized", "metrics require loopback access or the daemon token");
-    return send(res, 200, daemon.eventAuthorityMetrics());
+    return send(res, 200, { ...daemon.eventAuthorityMetrics(), ops: daemon.opsMetrics() });
   } },
   { method: "GET", path: "/api/router/models", handler: async ({ res, url }) => {
     return send(res, 200, { models: await routerModels(url.searchParams.get("search") ?? undefined) });
