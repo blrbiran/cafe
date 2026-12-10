@@ -89,7 +89,7 @@ describe("unicast has an upper bound (#60)", () => {
     // ack + heartbeat, never a final reply (the scripted helper keeps the lease alive).
     const b = await barista(d.addr, identity("busy"), async (h) => {
       // Acknowledge nothing: heartbeats alone are not progress (#181).
-      await new Promise((r) => setTimeout(r, 5000));
+      await new Promise((r) => setTimeout(r, 800));
       void h;
     });
     cleanup.push(() => b.client.close());
@@ -109,7 +109,7 @@ describe("unicast has an upper bound (#60)", () => {
     cleanup.push(d.stop);
     const b = await barista(d.addr, identity("busy"), async (h) => {
       await h.ack();
-      await new Promise((r) => setTimeout(r, 5000));
+      await new Promise((r) => setTimeout(r, 800));
     });
     cleanup.push(() => b.client.close());
     const c = await customer(d.addr);
@@ -170,7 +170,7 @@ describe("thread_busy gives a way out (#60)", () => {
     cleanup.push(d.stop);
     const b = await barista(d.addr, identity("busy"), async (h) => {
       await h.ack();
-      await new Promise((r) => setTimeout(r, 5000));
+      await new Promise((r) => setTimeout(r, 2000));
     });
     cleanup.push(() => b.client.close());
     const c = await customer(d.addr);

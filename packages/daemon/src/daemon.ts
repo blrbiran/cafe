@@ -4821,6 +4821,43 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
   }
 
+  /**
+   * #319 v18 §3.D: the roster/agent push handlers both Host-link roles bind (team roster upsert and
+   * removal, digests and roster updates addressed to an Agent). They were five near-copies across the
+   * Root's child links and a child's uplink; the only differences are whether the Root stamps its
+   * child's host on the record and answers with the revision, and which Host a removal defaults to.
+   */
+  private bindRosterRelay(peer: Peer, relayHost: string, rootSide: boolean): void {
+    peer.on(Methods.teamUpsert, (x: { team: TeamRecord }) => {
+      if (!rootSide) {
+        this.storeTeam(x.team, peer);
+        return {};
+      }
+      this.storeTeam({ ...x.team, host: relayHost }, peer);
+      // Round 98 (review #3): answer with the revision the Root now holds; a child counts its roster
+      // as published only when that is at least the one it sent.
+      return { revision: this.rosterBook.get(rosterKey({ ...x.team, host: relayHost }))?.revision };
+    });
+    peer.on(Methods.teamRemove, (x: { team?: unknown; host?: unknown }) => {
+      if (typeof x?.team !== "string" || !x.team) throw new RpcError("bad_request", "team is required");
+      if (rootSide) {
+        if (typeof x.host === "string" && x.host && x.host !== relayHost) throw new RpcError("bad_identity", "a Host can remove only its own team rosters");
+        this.removeTeam(x.team, relayHost, peer);
+      } else {
+        this.removeTeam(x.team, typeof x.host === "string" && x.host ? x.host : relayHost, peer);
+      }
+      return {};
+    });
+    peer.on(Methods.channelDigest, (x: { agentId?: string; digest: ChannelDigest }) => {
+      if (x.agentId) this.notifyAgent(x.agentId, Methods.channelDigest, { digest: x.digest });
+      return {};
+    });
+    peer.on(Methods.teamRoster, (x: { agentId?: string; update: TeamRosterUpdate }) => {
+      if (x.agentId) this.notifyAgent(x.agentId, Methods.teamRoster, { update: x.update });
+      return {};
+    });
+  }
+
   /** Handlers shared by both ends of a direct link. */
   private bindLink(peer: Peer): void {
     this.bindOrderRelay(peer, (proof, order) => {
@@ -6738,26 +6775,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     peer.on(Methods.registryUpsert, (x: { records: AgentRecord[] }) => {
       this.broadcastDelta(this.registry.upsert(x.records.map((r) => ({ ...r, host }))));
     });
-    peer.on(Methods.teamUpsert, (x: { team: TeamRecord }) => {
-      this.storeTeam({ ...x.team, host }, peer);
-      // Round 98 (review #3): answer with the revision the Root now holds; a child counts its roster
-      // as published only when that is at least the one it sent.
-      return { revision: this.rosterBook.get(rosterKey({ ...x.team, host }))?.revision };
-    });
-    peer.on(Methods.teamRemove, (x: { team?: unknown; host?: unknown }) => {
-      if (typeof x?.team !== "string" || !x.team) throw new RpcError("bad_request", "team is required");
-      if (typeof x.host === "string" && x.host && x.host !== host) throw new RpcError("bad_identity", "a Host can remove only its own team rosters");
-      this.removeTeam(x.team, host, peer);
-      return {};
-    });
-    peer.on(Methods.channelDigest, (x: { agentId?: string; digest: ChannelDigest }) => {
-      if (x.agentId) this.notifyAgent(x.agentId, Methods.channelDigest, { digest: x.digest });
-      return {};
-    });
-    peer.on(Methods.teamRoster, (x: { agentId?: string; update: TeamRosterUpdate }) => {
-      if (x.agentId) this.notifyAgent(x.agentId, Methods.teamRoster, { update: x.update });
-      return {};
-    });
+    this.bindRosterRelay(peer, host, true);
     peer.on(Methods.registryRemove, (x: { agentIds: string[] }) => {
       const own = x.agentIds.filter((id) => this.registry.get(id)?.host === host);
       this.broadcastDelta(this.registry.remove(own));
@@ -7150,23 +7168,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.markRemoteRoutesFresh();
       this.registry.applySnapshot(x.version, [...remote, ...this.local.values()]);
     });
-    peer.on(Methods.teamUpsert, (x: { team: TeamRecord }) => {
-      this.storeTeam(x.team, peer);
-      return {};
-    });
-    peer.on(Methods.teamRemove, (x: { team?: unknown; host?: unknown }) => {
-      if (typeof x?.team !== "string" || !x.team) throw new RpcError("bad_request", "team is required");
-      this.removeTeam(x.team, typeof x.host === "string" && x.host ? x.host : this.host, peer);
-      return {};
-    });
-    peer.on(Methods.channelDigest, (x: { agentId?: string; digest: ChannelDigest }) => {
-      if (x.agentId) this.agents.get(x.agentId)?.notify(Methods.channelDigest, { digest: x.digest });
-      return {};
-    });
-    peer.on(Methods.teamRoster, (x: { agentId?: string; update: TeamRosterUpdate }) => {
-      if (x.agentId) this.notifyAgent(x.agentId, Methods.teamRoster, { update: x.update });
-      return {};
-    });
+    this.bindRosterRelay(peer, this.host, false);
     peer.on(Methods.daemonsChanged, (list: DaemonRecord[]) => {
       if (this.uplinkSocket !== ws) return;
       // TLS sends this before replying to host/ready. Associate it with this Peer
