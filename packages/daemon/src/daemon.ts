@@ -11,6 +11,7 @@ import WebSocket from "ws";
 import { isAssignedOrigin, isRecordedOwner, matchesAcceptedReply } from "./domain/assignment-evidence.ts";
 import { projectOrderResult } from "./domain/order-result.ts";
 import type { OrderFacts } from "./order-facts.ts";
+import type { SnapshotView, ThreadDetailView } from "@cafe/protocol/views";
 import { applyThreadState, isContentActivity, newThreadMeta, turnResponders } from "./domain/thread-state.ts";
 import {
   finalizeReplay,
@@ -7696,7 +7697,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /** `GET /api/snapshot`: the header plus the 200 newest Threads as list views with task status. */
-  async snapshotView(channel?: string) {
+  async snapshotView(channel?: string): Promise<SnapshotView> {
     const started = performance.now();
     const snap = this.snapshot(channel);
     const threads = await this.projectTaskMetas(snap.threads, "list");
@@ -7734,7 +7735,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return local;
   }
 
-  thread(threadId: string, opts: { limit?: number; before?: string; heartbeats?: boolean } = {}) {
+  thread(threadId: string, opts: { limit?: number; before?: string; heartbeats?: boolean } = {}): ThreadDetailView | undefined {
     const meta = this.metaOf(threadId);
     if (!meta) return undefined;
     // A default page rather than the whole JSONL: the Web UI, SSE replay and `cafe thread` all hit this

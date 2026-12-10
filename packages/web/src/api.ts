@@ -6,83 +6,12 @@ import { authHeaders, authState, bootToken, tokenStore } from "./auth.ts";
 /** AgentRecord as /api/agents returns it: roster members carry `inRoster` (#140). */
 export type AgentView = AgentRecord & { inRoster?: boolean; currentThread?: string; currentThreads?: string[]; memberDirMismatch?: boolean };
 
-export interface Snapshot {
-  host: string;
-  displayName?: string;
-  aliases?: string[];
-  isRoot: boolean;
-  rootOnline: boolean;
-  router: string;
-  registryVersion: number;
-  agents: AgentRecord[];
-  daemons: DaemonRecord[];
-  threads: ThreadMeta[];
-  /** Features the serving Daemon advertises (v4-12); absent = an older build (support unconfirmed). */
-  features?: string[];
-  /** The daemon's in-memory web UI is older than the build on disk; restart it. */
-  webStale?: boolean;
-  /** #266: the entry script of the web build this daemon serves (`/index-<hash>.js`). */
-  webEntry?: string;
-}
-
-export interface ThreadDetail {
-  meta: ThreadMeta;
-  events: ThreadEnvelope[];
-  /** There are older events before the returned page. */
-  hasMore?: boolean;
-  /** Legacy `order.heartbeat` rows the default page skipped (#153). */
-  hiddenHeartbeats?: number;
-  /** #319 v18 §3.B.4: the client dropped newer events to keep the buffer bounded. */
-  truncated?: boolean;
-}
-
-export interface ChannelInfo {
-  name: string;
-  threads: number;
-  lastActivityAt?: number;
-  /** Terminal Threads by outcome, so the channel list can show a failure rate (#190). */
-  failedThreads?: number;
-  doneThreads?: number;
-  teams: { team: string; host: string }[];
-  /** More than one team uses this channel; a message without a target is ambiguous (v4-13). */
-  conflict?: boolean;
-  /** #119: hidden from lists (only in `?all=1`); content activity or a team lists it again. */
-  hidden?: boolean;
-  hiddenAt?: number;
-}
-
-export interface TeamView {
-  team: string;
-  host: string;
-  channel: string;
-  hostOnline?: boolean;
-  online: number;
-  total: number;
-  openThreads: number;
-  /** Terminal Threads by outcome for this team channel (#190). */
-  failedThreads?: number;
-  doneThreads?: number;
-  lastActivityAt?: number;
-  partial?: boolean;
-  /** v4-13: the roster came from `.cafe`; its revision moves on every real change. */
-  authoritative?: boolean;
-  revision?: number;
-  /** v4-31: on the team's own Host, how its .cafe file differs from the running team. */
-  rosterFile?: Omit<import("@cafe/protocol").RosterDrift, "error">;
-  roster: {
-    name: string;
-    duty?: string;
-    mode: string;
-    run?: import("@cafe/protocol").MemberRunState;
-    dir: string;
-    observer?: boolean;
-    address?: string;
-    status?: string;
-    currentThread?: string;
-    /** v4-25: the member is waiting at a dialog in its terminal. */
-    waitingFor?: import("@cafe/protocol").WaitingFor;
-  }[];
-}
+/**
+ * #319 v18 §3.B.6: the HTTP view types live in @cafe/protocol/views so the Daemon's producers and
+ * this consumer share one shape; these names are the historical import surface.
+ */
+import type { SnapshotView as Snapshot, ThreadDetailView as ThreadDetail, ChannelInfoView as ChannelInfo, TeamView, SearchHit } from "@cafe/protocol/views";
+export type { Snapshot, ThreadDetail, ChannelInfo, TeamView, SearchHit };
 
 /**
  * The daemon token on another machine (#97): read once from a `#token=` / `?token=` link or the
@@ -185,13 +114,6 @@ export interface RuntimeConfig {
   retention?: { days?: number };
   discovery?: boolean;
   pending: ConfigDiffRow[];
-}
-
-export interface SearchHit {
-  orderId: string;
-  who: string;
-  text: string;
-  at: number;
 }
 
 export const api = {

@@ -13,6 +13,7 @@
     "./urls": "./src/urls.ts",
     "./version": "./src/version.ts",
     "./status": "./src/status.ts",
+    "./views": "./src/views.ts",
     "./local-daemon": "./src/local-daemon.ts",
     "./names": "./src/names.ts",
     "./artifacts": "./src/artifacts.ts"
