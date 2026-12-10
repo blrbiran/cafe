@@ -263,6 +263,19 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 105 — #319 v19：视图/Root 查询切片、即时 relay 规则、测试拆分、升级演练
+
+- **接手入口。** 用户选定机制收敛为主，先完成小切片，再靠已证实的边界局部拆分。优先级是性能、技术债、算法、可维护性、代码量。代码减半与热点 100× 是探索目标。读 [v19 总纲](../superpowers/specs/2026-12-10-cafe-architecture-master-plan-v19-design.md) 与 [实施计划](../superpowers/plans/2026-12-10-cafe-v19-plan.md)。代码仍是协议 7、schema 12；用 `git log --oneline --grep '#319'` 与 `git rev-list --left-right --count main...origin/main` 查现场。
+- **结构。** `services/thread-views.ts` 承接同步详情读、剪裁和批量任务投影，窄 `ViewDeps` 保留按 Order 的精确证据、只读 RPC 的 deadline 和本地兜底。`catchUpReports` 仍把结果绑定到原 `Peer`。在线通路的两种即时 relay 帧共享同角色判定，直连与暂存重放维持各自边界。三个 Host JSON 路由共享相同的读 body 和参数规则。`/api/metrics.ops.relayBacklog` 给出行数和最早暂存时间，health 轮询保留原负担。
+- **测试。** Pi 扩展 2,120 行的套件拆成基础、会话/对话框、委派及延迟报告四个文件，共用 FakePi 和目录夹具。100 个标题逐条一致，全部通过。本机前后单次是 30.54 s/13.41 s，后者允许 4 个 worker。独立 roster 文件的发布、确认、重启匹配、owner 释放各有行为断言。
+- **三 Host 演练。** 一机三 daemon，在线 Root 中转、离线直连、Root 重连后补齐及恢复中转，3 单全完成。观测到 2 个自然先到的 relay 在日志补齐后重放。最终各链路 `live`，`behind=0`、`stalled={}`，`repairMarks`、`orphanUnresolved`、`repairExpired` 和 relay backlog 均为 0。TLS 与直连另有 `direct-links`、`host-assignment-relay` 等回归。
+- **真实包升级。** `cafe update` 现调用包内 `protocol-version`，并保留上一健康托管版本供回退。用 `9531295` 构建真实协议 6/schema 8，生成 5 条含已完成回复的事件。当前 CLI 拒绝不同协议的真实包。停旧 daemon 验证写者租约释放后，用协议 7 CLI 装协议 7 包，备份逐字节一致、SQLite `quick_check` 为 `ok`、原事件和正文完整、health 报 schema 由 8 到 12。另用复制的停机备份及原安装的 `operator.key` 启动旧版，确认原对话可读。两个协议 7、schema 12 真包走托管 apply，drain 后换 PID，手动回退回到旧包且健康。全程用模拟正文与隔离 home。
+- **性能。** 固定三 Host、10,000 条历史、50 个 Web 订阅和 480 单。反转顺序的四次无 profiler 对照均零失败：基线 114.4–128.3 单/s、Order p99 150.25–193.52 ms；本轮 122.7–128.2 单/s、p99 149.82–153.40 ms。第一次 profiler 的 COMMIT 时间差是主要波动，不能归因于本轮。快照每臂只有 9 次；不作生产 p99 结论。最终写页归因 `events INSERT` 44.7%、`threads INSERT` 18.8%、FTS insert 9.6%；先核对主要索引的实用性和持久写入数，不凭墙钟波动重做 COMMIT 调度。
+- **代码审查收口与升级的下一步。** 终审发现手动回退会漏停机库 schema、同版本重装会覆盖迁移前备份、失败履历能遮住旧状态的上一版本。已补真实 SQLite schema 校验和不覆写备份、仅提示兼容备份、从旧履历跳过失败及同版本记录。自动失败回退仍需用磁盘 schema、目标 home 身份和写者租约证明可启动；重点核对服务管理器可能自动拉起写者、已经迁移但尚未健康，以及两个互斥入口。生产跨协议仍按发布指引协调全部 Host 与客户端。
+- **门禁。** 终审修改后 `npm test`：364 个文件、2,145 过、2 跳过、0 失败；typecheck 通过。复制压力测试分支和基线各 3 轮、每轮 33 文件/188 用例，均 0 失败。确定性写页 182.642 → 182.642 页/单（+0.00%）；routing 67/67，authority drill 11/11。`gate:release` 唯一失败仍是本机已安装 pi/omp 的只读探针未生成 `runtime-probe.json`（ENOENT，Round 104 同项）；其余打包冒烟通过，未发布 npm 包。
+- **下一切片。** 继续核对 CLI/MCP 报告等待的精确时限和取消规则，再定可提取部分。实时和恢复已经共用 Order reducer，直接重拆会重复工作。复制日志、事件依赖、relay 待证据、指派 witness 各有职责；在决定任何合并前先钉住证据、提交和目标语义。部署后的真实第二台 Host 链路、慢链路和长期积压仍需现场观察；同机演练已经自动完成。
+- **Dogfooding 台账建议。** #319 继续进行。登记升级器协议探测和回退目标两处修复，证据是 `tests/update.test.ts` 和真实包演练。回归优先覆盖已托管的同协议升级与回退、两 Host 的 relay backlog 回零。其它 issue 的复测继续排在架构切片之后。
+
 ### Round 104 — #319 v18：运维度量 → 写路径性能批（schema v9–v11）→ 协议 7（Root 中转 relay 只带引用 + 按 Host 批量，schema v12）→ 测试 worker 下限；**已合并 main 并推送**
 
 - **状态快照（接手先核对，不要照抄 HEAD）：** 代码到 **协议 7、schema 12**。用 `cafe daemon status` 看 `schema: v12 (migrated from v8 …)`，用 `git log --oneline --grep "v18"` 找本轮提交；handoff 自身提交会改 HEAD。**所有 Host、CLI/Connector、TUI 会话（pi/omp/Claude Code）与 Web 标签页必须一起升级**：协议严格相等，旧客户端会被 `protocol_mismatch` 拒绝。直连（Root 离线）仍用带正文的 `order/relay`，不受影响。

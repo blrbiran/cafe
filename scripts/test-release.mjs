@@ -103,6 +103,8 @@ const env = { ...process.env, HOME: fakeHome, CAFE_HOME: home, CAFE_DISCOVERY: "
   check("health reports the package version", () => {
     const h = JSON.parse(execFileSync("curl", ["-s", `http://127.0.0.1:${port}/api/health`], { encoding: "utf8" }));
     assert(h.version === pkg.version, `health version ${h.version}`);
+    assert(Number(cafe("protocol-version")) === h.protocolVersion, "packaged updater protocol probe disagrees with health");
+    assert(Number(cafe("schema-version")) === h.schema.version, "packaged updater schema probe disagrees with health");
   });
 
   const baristaDir = join(work, "echo");

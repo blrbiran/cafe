@@ -562,6 +562,14 @@ interface Route {
   handler: (c: ApiContext, match: RegExpExecArray) => unknown;
 }
 
+function hostAction(path: string, run: (daemon: Daemon, host: string) => Promise<unknown>): Route {
+  return { method: "POST", path, handler: async ({ daemon, req, res }) => {
+    const { host } = await readJson(req);
+    if (typeof host !== "string" || !host) throw new RpcError("bad_request", "host required");
+    return send(res, 200, await run(daemon, host));
+  } };
+}
+
 /**
  * Round 92 (#319 v9 D): the route table, in the order the old `api()` if-chain tested them. Exact
  * paths are looked up in a map; patterns are tried in order after them — no exact path is also
@@ -732,21 +740,9 @@ const ROUTES: Route[] = [
     if (url !== null && (typeof url !== "string" || !url.trim())) throw new RpcError("bad_request", "url must be a host:port string or null");
     return send(res, 200, await daemon.setHostAddress(host, url === null ? null : url.trim()));
   } },
-  { method: "POST", path: "/api/hosts/forget", handler: async ({ daemon, req, res }) => {
-    const { host } = await readJson(req);
-    if (typeof host !== "string" || !host) throw new RpcError("bad_request", "host required");
-    return send(res, 200, await daemon.forgetHost(host));
-  } },
-  { method: "POST", path: "/api/hosts/test", handler: async ({ daemon, req, res }) => {
-    const { host } = await readJson(req);
-    if (typeof host !== "string" || !host) throw new RpcError("bad_request", "host required");
-    return send(res, 200, await daemon.testHost(host));
-  } },
-  { method: "POST", path: "/api/hosts/reconnect", handler: async ({ daemon, req, res }) => {
-    const { host } = await readJson(req);
-    if (typeof host !== "string" || !host) throw new RpcError("bad_request", "host required");
-    return send(res, 200, await daemon.reconnectHost(host));
-  } },
+  hostAction("/api/hosts/forget", (daemon, host) => daemon.forgetHost(host)),
+  hostAction("/api/hosts/test", (daemon, host) => daemon.testHost(host)),
+  hostAction("/api/hosts/reconnect", (daemon, host) => daemon.reconnectHost(host)),
   { method: "POST", path: "/api/agents/rename", handler: async ({ daemon, req, res }) => {
     const { address, displayName, alias, removeAlias } = await readJson(req);
     if (typeof address !== "string" || !address) throw new RpcError("bad_request", "address is required");
