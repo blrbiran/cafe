@@ -263,6 +263,43 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 104 — #319 v18：运维度量 → 写路径性能批（schema v9–v11）→ 协议 7（Root 中转 relay 只带引用 + 按 Host 批量，schema v12）→ 测试 worker 下限；**已合并 main 并推送**
+
+- **状态快照（接手先核对，不要照抄 HEAD）：** 代码到 **协议 7、schema 12**。用 `cafe daemon status` 看 `schema: v12 (migrated from v8 …)`，用 `git log --oneline --grep "v18"` 找本轮提交；handoff 自身提交会改 HEAD。**所有 Host、CLI/Connector、TUI 会话（pi/omp/Claude Code）与 Web 标签页必须一起升级**：协议严格相等，旧客户端会被 `protocol_mismatch` 拒绝。直连（Root 离线）仍用带正文的 `order/relay`，不受影响。
+- **用户拍板（本轮）：** ① Root 星型中转继续保留，性能真跟不上再讨论；② 方案 B（度量与热点优先，结构跟着切片走）；③ 协议 7 **本轮就做**；④ 每阶段一笔 commit，全部做完 local merge 到 main 并一次性推送 `origin main`；⑤ 卡住且必须等人的事项记录后继续。
+- **阅读顺序：** [v18 总纲](../superpowers/specs/2026-12-10-cafe-architecture-master-plan-v18-design.md)（§5 评审处置、§6 as built 与实测）→ 本节。
+- **结果（全部在 main）：**
+  1. **运维度量（§3.A）**：`ops-metrics.ts`（COMMIT 延迟直方图、RSS/heap、`statfs` 磁盘与 `cafe.db`/WAL 大小、`pending_events` backlog、按路由的 HTTP 延迟）。`/api/health.ops` 是廉价半份，`/api/metrics.ops` 是全量。测试 `ops-metrics.test.ts`。
+  2. **删无读者索引 `threads_closed_activity`（schema v9）**：`gate:pages` **−1.65%**。
+  3. **`history()` 走单一 partial 索引（schema v10）**：5,000 条回复的 Thread 上 **111.9 ms → 0.29 ms（386×）**。索引谓词覆盖创建/替换/已接受答案/最终答案/最终覆盖，查询逐字重复谓词；等价性由 `history-index.test.ts` 对通用谓词钉住。该提交单独 +2.70% 写页（有意用写页换读），**累积 vs Round 103 为 +0.32%**，在 +1% 门槛内。
+  4. **append seq/origin 位置缓存（§3.B.3）**：两次 `MAX` 查找改为按 Thread/(Thread,origin) 缓存并自增；`dropQueued`、`lostWholeTransaction`、`importPage`、`deleteThreads`、`renumberLog` 全部失效；relay 位置会抬高水位。页数不变，纯 CPU。
+  5. **contentless FTS（schema v11）**：FTS 表不再存第二份正文，`search_meta` 存 rowid→事件映射，命中文本按 event_id join `events` 取；删除走侧表 rowid。`gate:pages` **−0.67%**。v11 重置两个回填标记并把 `searchRowid` 设到当前末尾，旧 Thread 由既有有界 backfill 重建，第一次搜索不会同步索引全量。
+  6. **Web 长对话缓冲上限 2,000（§3.B.4）**：只裁尾部、保留 `loadOlderEvents` 的最旧一端，并显示截断提示。测试 `web-detail-bounded.test.ts`。
+  7. **结构小批（§3.B.5/§3.B.6）**：`isOpenStatus` 迁到无 zod 的 `@cafe/protocol/status`（Web/CLI/pi 共用）；`eventColumns` 的 Set 提升；HTTP 视图类型移到 `@cafe/protocol/views`，daemon 的 `snapshotView()`/`thread()` 用同一类型，字段改名会在 typecheck 报错。
+  8. **协议 7（§3.F）**：Root 中转 relay 改 `order/relay-ref`，**每 Host 一帧**，只带 creation/assignment 的 event id、目标自己的 `body/history`（仅当 `forTarget` 改过）、以及 owner/host 身份；收端从本地日志行重建证明并 `verifyRelayProof`。**直连保留完整正文**（评审 CRITICAL：直连无日志，正文是唯一载体）。证明未到时进 `pending_relays`（schema v12，上限 20k，fail-closed），证明提交后由 `replayPendingRelays` 重放；Root 重放时重新分发，子侧本地投递。测试 `relay-ref.test.ts`（一 Host 一帧、无正文副本、两端都收到）、`pending-relays.test.ts`。
+  9. **测试基础设施（§3.E.1）**：worker 下限从固定 2 改为随核数缩放（负载高时不至于掉到 2 个 worker），仍按项目上限裁剪；`CAFE_TEST_WORKERS` 为唯一覆盖项。
+- **独立评审**（`ecc:architect`，只读对码）：3 CRITICAL、6 IMPORTANT、3 MINOR。三个 CRITICAL 都属实并已处置：① 一律 reference-only 会破坏直连投递；② 每目标 `body/history` 无法从创建事件重算；③ contentless FTS 的 schema 号与 v10 冲突且命中文本需要 `events`。处置见 spec §5.1。
+- **门禁：** typecheck（三个 tsconfig）；`npm test` 全量（__FULL_TESTS__）；`routing:eval` 67/67；`gate:pages` 累积 **+0.32%**（门槛 +1%）；`test:stress`（__STRESS__）；`npm run check --workspace @cafe/web` + `build:web`；`gate:release`（__RELEASE__）。
+- **本机现场（Round 104）：** daemon 已用新代码重启，`cafe daemon status` 显示 `schema: v12 (migrated from v8 …)`；`/api/health.protocolVersion` = 7，`replication.links` 为空（单 Host）；`/api/metrics.ops` 有 COMMIT 延迟/内存/磁盘。**其他 Host 与 TUI/Web 仍待升级**；旧 TUI 会话会被拒绝，重开即可。
+- **等用户/下一轮（需人）：**
+  1. **多 Host 协议 7 升级**：所有 Host 与 TUI/Web 一起升级（握手严格相等）；README 有步骤。
+  2. **多 Host 现场观察**：`/api/health.replication.links` 的 `stalled`、`repairing`、`orphanUnresolved`、`repairExpired` 长期应为 0/空；协议 7 的 relay-ref 在真实多机上的待重放计数也应长期为 0（`/api/metrics.ops` 没直接给，日志里搜 `pending relay`）。
+  3. **`cafe update` 升级演练**：真实停写 + 备份 + 回滚；本轮改了 schema（v8→v12），发布前务必跑一次。
+- **下一轮工作（不需要人，按优先级）：**
+  1. **§3.D 结构切片**：`ViewDeps` 查询/视图整块抽取（V 簇 369 行，先枚举签名）、Root/子 RPC handler 5 对合并、relay 授权判定 3 份收敛、有界 Root RPC + 本地兜底 4 份收敛、`server.ts` 的 `route({schema, handler})`（−150~250 行，风险中高）。
+  2. **§3.E 测试**：拆 `pi-extension.test.ts`（2,120 行/100 用例/11.9 s 硬 sleep）、`unicast-deadline` 15.5 s → ≤4 s、roster 单面文件合并、`useCleanup`/`tempDir` 统一；`findLastEvent` 的测试迁移后删除。
+  3. **COMMIT 热路径**：seq/origin 缓存后重新 `perf-p99 --profile`，看 `INSERT INTO events`/`INSERT INTO threads`/search 的份额；再决定是否值得动提交方式（历史结论：跨回调合并更慢）。
+  4. **relay-ref 的直接链路批量**：直连仍是每目标一帧完整正文；可评估「直连也按 Host 批量」但不做引用（无日志）。
+- **行为变化（需知悉）：**
+  - 协议 7 / schema 12：旧 CLI、Connector、TUI 会话打不开新库，也不会和新 daemon 握手；
+  - 升级后旧 Thread 的搜索由后台回填逐步恢复，期间 `cafe search` 可能只命中新 Thread；
+  - `/api/health` 增加 `ops`（commit/memory/disk/backlog），`/api/metrics` 增加 `ops.http`；
+  - `history()` 读的是同一批行（含协议 6 的已接受答案引用），行为不变、速度快约两个数量级。
+- **Dogfooding 台账建议（纯文本）：** Round 98–103 节的建议仍待转交。本轮新增：
+  - 行为变化（Round 104）：协议 7 / schema 12，所有 Host 与客户端要一起升级。复测：升级后 `cafe daemon status` 显示 `schema: v12`，`/api/health.protocolVersion` 为 7，`/api/metrics.ops` 有数值。
+  - 新问题（建议登记并标为已修，Round 104）：长对话里每次追问都要重新扫 Thread 历史（5,000 条回复约 112 ms），追问越多越慢。证据：`tests/history-index.test.ts`。复测：在很长的对话里连续追问，回复延迟不应随历史线性增长。
+  - 新问题（建议登记并标为已修，Round 104）：Web 打开一个很长的对话后，每个新事件都会重建全部事件 id 集合，页面越开越卡。证据：`tests/web-detail-bounded.test.ts`。复测：打开长对话并持续接收事件，内存与主线程占用应有界。
+
 ### Round 103 — #319 v17：删除原因（手动删除是终局）→ 已接受答案只带引用（协议 6）→ 删 `events_totals`（写页 −6.04%）→ 升级前备份与 schema 感知回滚 → 路由一次 TeamView / `isOpenStatus` → 测试夹具收敛（已合并到 main 并推送）
 
 - **状态快照（接手先核对，不要照抄 HEAD）：** 本轮在分支 `r103` 上分多个提交完成，评审后合并到 main 并推送（用户本轮一次性授权推送）。代码到 **协议 6、schema 8**；本机 daemon 已用新代码重启到 v8（见下面「本机现场」），**其他 Host、CLI/Connector、TUI 会话（pi/omp/Claude Code）与 Web 标签页都要一起升级或重启**。`git log --oneline -1` 会显示 handoff 自身的提交，不要用文档里的 sha 判断代码状态；用 `cafe daemon status` 看 `schema: v8`，用 `git log --oneline --grep "v17"` 找本轮提交。

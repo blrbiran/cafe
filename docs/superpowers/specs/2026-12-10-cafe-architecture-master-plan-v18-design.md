@@ -18,12 +18,12 @@
 
 | 范围 | 行数 |
 | --- | --- |
-| `packages/daemon/src`（含 `daemon.ts` 7,823 / 321 方法 / 108 字段） | 26,362 |
+| `packages/daemon/src`（含 `daemon.ts` 约 7,850 行 / 331 方法 / 108 字段） | 约 26,500 |
 | `packages/cli/src` | 8,898 |
 | `packages/web/src` | 8,183 |
 | `packages/protocol/src` | 3,552 |
 | `packages/pi-extension/src` + `packages/connector/src` | 3,590 |
-| `tests/` | 356 文件 / 2,081 用例 / 43,954 行 |
+| `tests/` | 357 文件 / 约 2,100 用例 / 约 44,100 行 |
 
 ### 1.2 四路只读测绘（Round 104，结论）
 
@@ -78,7 +78,7 @@
 
 退场条件：若 FTS5 不支持 `contentless_delete`（SQLite < 3.43），本批整体回退。本机 SQLite 3.54.1，支持。
 
-### 3.D 结构批次（技术债：同一规则一处权威）
+### 3.D 结构批次（技术债：同一规则一处权威；本轮未做，下一轮入口）
 
 1. **查询/视图切片**：把 `withClarificationState`/`threadView`/`snapshot`/`thread`/`orderResult`/`projectTaskMetas` 等（V 簇，369 行）抽到 `packages/daemon/src/views/`，依赖注入 `ViewDeps`（测绘给出的签名）。`daemon.ts` 保留同名薄方法，调用点不变。这一步同时消掉路由里剩余的 TeamView 重建（v17 §3.F 的后续）。
 2. **Root/子 RPC handler 合并**：`onChildDaemon` 与 `bindUplinkHandlers` 里 5 对近重复（teamUpsert/teamRemove/channelDigest/teamRoster/hostIdentity）收敛为主要求 + 两侧各自的授权差异。
@@ -88,7 +88,7 @@
 
 每项验收：`architecture-boundaries` 扩展（新目录只允许窄依赖）、全量测试、`api-routes` 快照。
 
-### 3.E 测试批次（可维护与墙钟）
+### 3.E 测试批次（可维护与墙钟；本轮只做 §3.E.1，其余下一轮）
 
 1. **负载高时 worker 被压到 2 个的缺陷**：`scripts/test-support.mjs` 的 `idle = cores − load; fit = max(2, idle/2)` 改为有下限的按核数比例（例如 `max(4, ceil(cores/2))`，并保留 `CAFE_TEST_WORKERS` 覆盖）。这是机器负载相关的老问题，不是测试本身。
 2. **拆 `pi-extension.test.ts`**（2,120 行 / 100 用例 / 11.9 s 硬 sleep）：按主题拆 4 个文件，sleep 换 `waitFor`/事件。
