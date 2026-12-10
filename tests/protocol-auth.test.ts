@@ -23,7 +23,7 @@ describe("Host and caller authorization protocol", () => {
     expect(protocol.CURRENT_FEATURES).toContain("host-auth-v1");
     expect(protocol.FEATURES).toContain("caller-auth-v1");
     expect(protocol.CURRENT_FEATURES).not.toContain("caller-auth-v1");
-    expect(protocol.PROTOCOL_VERSION).toBe(6);
+    expect(protocol.PROTOCOL_VERSION).toBe(7);
   });
 
   it("protocol 6 keeps the v16 log-shipping shape: no ordered-replication flag and no pull methods (#319 v16 §4.11)", () => {

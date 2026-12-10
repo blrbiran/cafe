@@ -1,5 +1,5 @@
 // Dependency-free constants, so the web UI can import them without pulling in zod.
-export const PROTOCOL_VERSION = 6;
+export const PROTOCOL_VERSION = 7;
 export const DEFAULT_PORT = 4777;
 
 /**

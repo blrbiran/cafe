@@ -1,0 +1,88 @@
+import type { RelayRefItem } from "@cafe/protocol";
+import type { SqliteDb } from "./core.ts";
+
+/**
+ * #319 v18 §3.F (protocol 7): a relayed target whose creation/assignment rows this Host has not
+ * applied yet. The Root-mediated relay frame names those rows instead of carrying them, so a frame
+ * can arrive before the log page that holds them (a reconnect, a slow link). The target waits here
+ * and is replayed when the event that completes the proof is committed.
+ *
+ * Not a `ThreadEnvelope` table: a relay target is a delivery command, not an event, and its replay
+ * calls `deliver`, not `recordEvent`. Fail-closed at a generous cap like `pending_events`; an
+ * overflow is logged and the target's ack/deadline will surface the failure rather than silently
+ * dropping a proof.
+ */
+export const PENDING_RELAYS_MAX = 20_000;
+
+export interface PendingRelay extends RelayRefItem {
+  stagedAt: number;
+}
+
+export class PendingRelays {
+  private readonly db: SqliteDb;
+  /** Whether the table is known to be empty (round-94 pattern: almost every event pays no query). */
+  private empty: boolean | undefined;
+
+  constructor(db: SqliteDb) {
+    this.db = db;
+  }
+
+  invalidate(): void {
+    this.empty = undefined;
+  }
+
+  isEmpty(): boolean {
+    this.empty ??= !(this.db.prepare("SELECT EXISTS(SELECT 1 FROM pending_relays) AS n").get() as { n: number }).n;
+    return this.empty;
+  }
+
+  /** Stage one item (idempotent by assignment: a resent frame replaces the earlier copy). */
+  stage(item: RelayRefItem, now = Date.now()): boolean {
+    if (this.isEmpty()) this.empty = false;
+    const count = (this.db.prepare("SELECT COUNT(*) AS n FROM pending_relays").get() as { n: number }).n;
+    const existing = this.db.prepare("SELECT 1 FROM pending_relays WHERE assignment_id = ?").get(item.assignmentId);
+    if (!existing && count >= PENDING_RELAYS_MAX) return false;
+    this.db.prepare(`INSERT INTO pending_relays(
+        assignment_id, thread_id, order_id, agent_id, target_host_id, owner_host_id,
+        order_created_event_id, assignment_event_id, deadline_at, body, history, staged_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(assignment_id) DO UPDATE SET
+        thread_id = excluded.thread_id, order_id = excluded.order_id, agent_id = excluded.agent_id,
+        target_host_id = excluded.target_host_id, owner_host_id = excluded.owner_host_id,
+        order_created_event_id = excluded.order_created_event_id, assignment_event_id = excluded.assignment_event_id,
+        deadline_at = excluded.deadline_at, body = excluded.body, history = excluded.history,
+        staged_at = excluded.staged_at`).run(
+      item.assignmentId, item.threadId, item.orderId, item.agentId, item.targetHostId, item.ownerHostId,
+      item.orderCreatedEventId, item.assignmentEventId, item.deadlineAt ?? null, item.body ?? null,
+      item.history ? JSON.stringify(item.history) : null, now,
+    );
+    return true;
+  }
+
+  /** The items that wait for something in this Thread/Order, oldest first. */
+  takeFor(threadId: string, orderId: string): PendingRelay[] {
+    if (this.isEmpty()) return [];
+    const rows = this.db.prepare("SELECT * FROM pending_relays WHERE thread_id = ? AND order_id = ? ORDER BY staged_at, assignment_id").all(threadId, orderId) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      threadId: String(row.thread_id), orderId: String(row.order_id), agentId: String(row.agent_id),
+      assignmentId: String(row.assignment_id), targetHostId: String(row.target_host_id),
+      ownerHostId: String(row.owner_host_id),
+      orderCreatedEventId: String(row.order_created_event_id), assignmentEventId: String(row.assignment_event_id),
+      ...(row.deadline_at !== null ? { deadlineAt: Number(row.deadline_at) } : {}),
+      ...(row.body !== null ? { body: String(row.body) } : {}),
+      ...(row.history !== null ? { history: JSON.parse(String(row.history)) } : {}),
+      stagedAt: Number(row.staged_at),
+    }));
+  }
+
+  remove(assignmentId: string): void {
+    this.db.prepare("DELETE FROM pending_relays WHERE assignment_id = ?").run(assignmentId);
+    this.empty = undefined;
+  }
+
+  /** Everything staged, oldest first (health/log only). */
+  count(): number {
+    if (this.isEmpty()) return 0;
+    return (this.db.prepare("SELECT COUNT(*) AS n FROM pending_relays").get() as { n: number }).n;
+  }
+}

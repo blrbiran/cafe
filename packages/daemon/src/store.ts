@@ -8,6 +8,7 @@ import { cacheStatements, envelopesOf, parseEnvelope } from "./store/core.ts";
 import { CallerPrincipals } from "./store/principals.ts";
 import { OwnerDeliveryData } from "./store/owner-delivery.ts";
 import { PendingEvents, type MissingEventAuthority } from "./store/pending.ts";
+import { PendingRelays } from "./store/pending-relays.ts";
 import { LogReceived, ThreadRepairs, type LinkMode } from "./store/log-links.ts";
 import { LogScan } from "./store/log-scan.ts";
 import { SearchIndex } from "./store/search.ts";
@@ -31,7 +32,7 @@ import { EVENT_COLUMN_NAMES, eventColumns, eventColumnValues } from "./event-col
 /** How much of one journal an ordinary read imports in a single pass. */
 const IMPORT_PAGE_BYTES = 2 * 1024 * 1024;
 /** The schema ladder's top step (`PRAGMA user_version`); see `initialize`. */
-export const SCHEMA_VERSION = 11;
+export const SCHEMA_VERSION = 12;
 /**
  * #319 v16 §3.6: the last step every process that opens the database runs. Steps above it run only in
  * a Store opened with `migrate: true` — the daemon, under its writer lease.
@@ -226,6 +227,8 @@ export class Store {
   readonly ownerDelivery: OwnerDeliveryData;
   /** Round 92 (#319 v9 C): authenticated events waiting for their Order/assignment evidence. */
   readonly pending: PendingEvents;
+  /** #319 v18 §3.F (protocol 7): relayed targets whose creation/assignment rows have not arrived yet. */
+  readonly pendingRelays: PendingRelays;
   /** Round 96 (#319 v12 §3): the daemon's own state (Supervisor, rosters, path grants), one table each. */
   readonly state: DaemonState;
   /**
@@ -367,6 +370,7 @@ export class Store {
     this.principals = new CallerPrincipals(this.db);
     this.ownerDelivery = new OwnerDeliveryData(this.db);
     this.pending = new PendingEvents(this.db);
+    this.pendingRelays = new PendingRelays(this.db);
     this.state = new DaemonState(this.db);
     this.inbox = new RecipientInbox(this.db, {
       get: <T>(key: string) => this.getKv<T>(key),
@@ -540,6 +544,7 @@ export class Store {
       if (this.migrate && version < 9) this.schemaV9();
       if (this.migrate && version < 10) this.schemaV10();
       if (this.migrate && version < 11) this.schemaV11();
+      if (this.migrate && version < 12) this.schemaV12();
       if (version < target) {
         this.db.exec(`PRAGMA user_version = ${target}`);
         this.schemaRun.to = target;
@@ -732,6 +737,31 @@ export class Store {
     this.db.exec(`CREATE INDEX IF NOT EXISTS events_thread_history ON events(thread_id, seq)
       WHERE type IN ('order.created', 'order.replaced', 'order.final-accepted') OR final_answer = 1
         OR (type = 'order.overridden' AND final = 1)`);
+  }
+
+  /**
+   * Schema version 12 (#319 v18 §3.F, protocol 7, Round 104). Relayed targets that arrived before
+   * the creation/assignment rows they name are staged here and replayed when the proof commits.
+   * A relay target is a delivery command, not an event, so it does not share `pending_events`.
+   */
+  private schemaV12(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS pending_relays (
+        assignment_id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        order_id TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        target_host_id TEXT NOT NULL,
+        owner_host_id TEXT NOT NULL,
+        order_created_event_id TEXT NOT NULL,
+        assignment_event_id TEXT NOT NULL,
+        deadline_at INTEGER,
+        body TEXT,
+        history TEXT,
+        staged_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS pending_relays_thread ON pending_relays(thread_id, order_id);
+    `);
   }
 
   /**

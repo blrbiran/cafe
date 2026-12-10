@@ -1089,6 +1089,34 @@ export const OrderAssignmentDelivery = z.object({
 });
 export type OrderAssignmentDelivery = z.infer<typeof OrderAssignmentDelivery>;
 
+/**
+ * #319 v18 §3.F (protocol 7): one relay target for a Root-mediated link, by reference. The receiver
+ * already holds the creation and assignment rows through the v16 log (`log/append`/`log/page`), so
+ * the frame names them and carries only what the log cannot reconstruct: the per-target `body` and
+ * `history` when they differ from the canonical Order. Direct links (Root offline) keep the full
+ * `order/relay` frame — they have no log and the frame is the only carrier.
+ */
+export const RelayRefItem = z.object({
+  threadId: z.string().min(1),
+  orderId: z.string().min(1),
+  agentId: z.string().min(1),
+  assignmentId: z.string().min(1),
+  targetHostId: z.string().min(1),
+  deadlineAt: z.number().int().positive().optional(),
+  orderCreatedEventId: z.string().min(1),
+  assignmentEventId: z.string().min(1),
+  ownerHostId: z.string().min(1),
+  /** The target's own text, only when it differs from the creation's body (v4-7 #39 variants). */
+  body: z.string().optional(),
+  /** The target's filtered history, only when it differs from the creation's. */
+  history: z.array(z.object({ from: z.string(), agentId: z.string().optional(), role: z.enum(["customer", "barista"]), text: z.string() })).optional(),
+});
+export type RelayRefItem = z.infer<typeof RelayRefItem>;
+
+/** One `order/relay-ref` frame: the items for one receiving Host, in the order they were dispatched. */
+export const RelayRefFrame = z.object({ items: z.array(RelayRefItem).min(1) });
+export type RelayRefFrame = z.infer<typeof RelayRefFrame>;
+
 type JournalAssignmentT = z.infer<typeof JournalAssignment>;
 
 /**
@@ -1638,6 +1666,8 @@ export const Methods = {
   orderDecline: "order/decline",
   orderCancel: "order/cancel",
   orderRelay: "order/relay",
+  /** Host ↔ Host (protocol 7, #319 v18 §3.F): Root-mediated relay by reference, batched per Host. */
+  orderRelayRef: "order/relay-ref",
   threadEvent: "thread/event",
   /**
    * Host ↔ Host (protocol 4, #319 v14 §3.C′): batched events `{events}`. Protocol 5 (#319 v16 §3.2,

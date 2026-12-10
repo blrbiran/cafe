@@ -92,6 +92,8 @@ import {
   type Order,
   OrderAssignmentDelivery,
   OrderAssignmentReference,
+  RelayRefFrame,
+  type RelayRefItem,
   type Party,
   type RoutingDecision,
   type RoutingHint,
@@ -509,6 +511,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private tracking = new Map<string, Tracking>();
   /** Set for the duration of one reduceOrder call so `assignmentIdOf` can read the shell's map. */
   private activeTracking?: Tracking;
+  /**
+   * #319 v18 §3.F (protocol 7): Root-mediated relays, batched per receiving Host and flushed in one
+   * microtask (the delivery path itself is synchronous; one frame per Host per callback).
+   */
+  private relayRefQueue = new Map<Peer, RelayRefItem[]>();
+  private relayRefFlushQueued = false;
   /** Round 89 (#319 v6 P1.5): owns every Order timer; `activeTracking` is set for its reducer call. */
   private orders!: OrderShell<Tracking>;
   /** #319 v16 §4: log shipping — this Host's log to each Host link, and each link's log into it. */
@@ -4528,11 +4536,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (rec.host === this.host) return this.deliverLocal(targetOrder, agentId, assignment);
       const child = this.children.get(rec.host);
       if (!child) return this.relayFailure(targetOrder, agentId, `daemon ${rec.host} offline`);
-      child.notify(Methods.orderRelay, { order: targetOrder, agentId, assignment });
+      // #319 v18 §3.F: the child already receives the creation and assignment rows through the log;
+      // the relay names them instead of carrying a second copy.
+      this.queueRelayRef(child, this.relayRefItem(targetOrder, agentId, assignment));
       return;
     }
     if (this.rootOnline) {
-      this.uplink!.notify(Methods.orderRelay, { order: targetOrder, agentId, assignment });
+      // Same on the uplink: the Root ships this Host's log; the relay only names the proof.
+      this.queueRelayRef(this.uplink!, this.relayRefItem(targetOrder, agentId, assignment));
       return;
     }
     if (rec.host === this.host) return this.deliverLocal(targetOrder, agentId, assignment);
@@ -4637,6 +4648,162 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       await this.recordRelayProof(proof, peer);
       deliver(x.order, x.agentId, proof);
     });
+  }
+
+  /**
+   * #319 v18 §3.F (protocol 7): one target per entry, naming the creation/assignment rows instead of
+   * copying them. The per-target `body`/`history` are carried only when `forTarget` changed them —
+   * the one part of the delivery the log cannot reconstruct (a multicast variant, a team-channel
+   * history filter).
+   */
+  private relayRefItem(order: Order, agentId: string, proof: OrderAssignmentDelivery): RelayRefItem {
+    // Compare against what the receiver will rebuild: the creation's own Order. `forTarget` returns a
+    // new object even when it changed nothing (a variants map exists), so identity is the wrong test.
+    const created = proof.creation.event;
+    const canonical = created.type === "order.created" || created.type === "order.replaced" ? created.order : undefined;
+    const bodyChanged = !canonical || order.body !== canonical.body;
+    const historyChanged = !canonical || JSON.stringify(order.history) !== JSON.stringify(canonical.history);
+    return {
+      threadId: order.threadId,
+      orderId: order.orderId,
+      agentId,
+      assignmentId: proof.assignment.assignmentId,
+      targetHostId: proof.assignment.targetHostId,
+      ...(proof.assignment.deadlineAt !== undefined ? { deadlineAt: proof.assignment.deadlineAt } : {}),
+      orderCreatedEventId: proof.orderCreatedEventId,
+      assignmentEventId: proof.assignmentEventId,
+      ownerHostId: proof.ownerHostId,
+      ...(bodyChanged ? { body: order.body } : {}),
+      ...(historyChanged ? { history: order.history } : {}),
+    };
+  }
+
+  /** Queue one relay-ref item for its Host; one frame per Host per microtask. */
+  private queueRelayRef(peer: Peer, item: RelayRefItem): void {
+    const items = this.relayRefQueue.get(peer) ?? [];
+    items.push(item);
+    this.relayRefQueue.set(peer, items);
+    if (this.relayRefFlushQueued) return;
+    this.relayRefFlushQueued = true;
+    queueMicrotask(() => {
+      this.relayRefFlushQueued = false;
+      for (const [target, queued] of this.relayRefQueue) {
+        if (target.isClosed || !queued.length) continue;
+        target.notify(Methods.orderRelayRef, { items: queued });
+      }
+      this.relayRefQueue.clear();
+    });
+  }
+
+  /**
+   * The `order/relay-ref` method of a Root-mediated link (protocol 7). An item whose creation or
+   * assignment row has not applied yet waits in `pending_relays`; the event that completes the proof
+   * replays it (`replayPendingRelays`). A deterministic mismatch drops the item with a log line — the
+   * ack lease turns it into a visible target failure.
+   */
+  private bindOrderRelayRef(
+    peer: Peer,
+    accept: (item: RelayRefItem, proof: OrderAssignmentDelivery, order: Order) => void,
+    deliver: (order: Order, agentId: string, proof: OrderAssignmentDelivery) => void,
+  ): void {
+    peer.on(Methods.orderRelayRef, (raw: unknown) => {
+      const parsed = RelayRefFrame.safeParse(raw);
+      if (!parsed.success) throw new RpcError("bad_request", "invalid relay-ref frame");
+      for (const item of parsed.data.items) {
+        try {
+          const resolved = this.resolveRelayRef(item);
+          if (!resolved) {
+            if (!this.store.pendingRelays.stage(item)) this.log(`relay-ref for ${item.assignmentId} dropped: pending_relays is full`);
+            continue;
+          }
+          accept(item, resolved.proof, resolved.order);
+          deliver(resolved.order, item.agentId, resolved.proof);
+        } catch (error) {
+          this.log(`relay-ref ${item.assignmentId} not delivered: ${(error as Error).message}`);
+        }
+      }
+      return {};
+    });
+  }
+
+  /**
+   * Rebuild a relayed delivery from the local log. Undefined means "not here yet" (staged); a throw
+   * means the local rows contradict the frame. `canonical` strips `variants` exactly as `forTarget`
+   * does, so the body hash recomputes to what the owner signed.
+   */
+  private resolveRelayRef(item: RelayRefItem): { order: Order; proof: OrderAssignmentDelivery } | undefined {
+    const meta = this.metaOf(item.threadId);
+    if (!meta) return undefined;
+    const creation = this.store.findEventById(meta.file, item.orderCreatedEventId);
+    const assignmentEvent = this.store.findEventById(meta.file, item.assignmentEventId);
+    if (!creation || !assignmentEvent) return undefined;
+    const ce = creation.event;
+    if ((ce.type !== "order.created" && ce.type !== "order.replaced") ||
+        ce.order.orderId !== item.orderId || ce.order.threadId !== item.threadId) {
+      throw new RpcError("bad_assignment", "relay-ref creation does not name this Order");
+    }
+    const found = eventAssignments(assignmentEvent.event).find((a) => a.assignmentId === item.assignmentId);
+    if (!found || typeof (found as { bodyHash?: unknown }).bodyHash !== "string") {
+      throw new RpcError("bad_assignment", "relay-ref assignment has no canonical body hash");
+    }
+    const reference = found as OrderAssignmentReference;
+    const { variants: _drop, ...canonical } = ce.order;
+    const order: Order = {
+      ...canonical,
+      ...(item.body !== undefined ? { body: item.body } : {}),
+      ...(item.history !== undefined ? { history: item.history } : {}),
+    };
+    let predecessors: OrderAssignmentDelivery["predecessors"];
+    if (ce.type === "order.replaced") {
+      const lineage: NonNullable<OrderAssignmentDelivery["predecessors"]> = [];
+      let previousId: string | undefined = ce.previousOrderId;
+      while (previousId && lineage.length < 64) {
+        const prior = this.facts.creation(meta.file, previousId);
+        if (!prior || (prior.event.type !== "order.created" && prior.event.type !== "order.replaced")) return undefined;
+        lineage.push(prior as NonNullable<OrderAssignmentDelivery["predecessors"]>[number]);
+        previousId = prior.event.type === "order.replaced" ? prior.event.previousOrderId : undefined;
+      }
+      predecessors = lineage.reverse();
+    }
+    const proof: OrderAssignmentDelivery = {
+      assignment: reference,
+      ownerHostId: item.ownerHostId,
+      orderCreatedEventId: creation.eventId,
+      assignmentEventId: assignmentEvent.eventId,
+      ...(predecessors?.length ? { predecessors } : {}),
+      creation: creation as OrderAssignmentDelivery["creation"],
+      assignmentEvent: assignmentEvent as OrderAssignmentDelivery["assignmentEvent"],
+    };
+    verifyRelayProof(order, item.agentId, proof);
+    return { order, proof };
+  }
+
+  /**
+   * #319 v18 §3.F: after a stored event commits, deliver any relayed target whose proof it completed.
+   * Called from `consumeRecordedEvent`, which runs after the commit. A target whose proof is still
+   * missing stays staged; a deterministic mismatch is dropped and logged.
+   */
+  private replayPendingRelays(threadId: string, orderId: string): void {
+    if (this.store.pendingRelays.isEmpty()) return;
+    for (const pending of this.store.pendingRelays.takeFor(threadId, orderId)) {
+      try {
+        const resolved = this.resolveRelayRef(pending);
+        if (!resolved) continue;
+        this.store.pendingRelays.remove(pending.assignmentId);
+        const ours = pending.targetHostId === this.assignmentTargetHostId(this.host);
+        if (ours) {
+          this.deliverLocal(resolved.order, pending.agentId, resolved.proof);
+        } else if (this.isRoot) {
+          // The Root holds the proof now; re-dispatch to the child that owns the target.
+          this.deliver(resolved.order, pending.agentId, resolved.proof);
+        } else {
+          this.log(`pending relay ${pending.assignmentId} names another Host (${pending.targetHostId})`);
+        }
+      } catch (error) {
+        this.store.pendingRelays.remove(pending.assignmentId);
+        this.log(`pending relay ${pending.assignmentId} dropped: ${(error as Error).message}`);
+      }
+    }
   }
 
   /** Handlers shared by both ends of a direct link. */
@@ -6062,6 +6229,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const threads = new Set([env.threadId, ...this.store.pending.dependentThreads(ids)]);
       for (const threadId of threads) this.replayAssignmentEvents(threadId, opts);
     }
+    // #319 v18 §3.F (protocol 7): a relayed target that waited for this event's row can go now.
+    this.replayPendingRelays(env.threadId, env.orderId);
   }
 
   /** Publish after journal/projection handling (or immediately for a live-only heartbeat). */
@@ -6590,6 +6759,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         throw new RpcError("bad_assignment", "relay owner does not match the authenticated Host");
       }
     }, (order, agentId, proof) => this.deliver(order, agentId, proof));
+    // #319 v18 §3.F (protocol 7): the child's relay by reference — the creation/assignment rows
+    // arrived through the log this link ships; the frame only names them. The Root re-dispatches
+    // (the target may be on the Root itself or on another child), exactly like `order/relay`.
+    this.bindOrderRelayRef(peer, (item, proof, order) => {
+      if (peer.hostIdentity && (proof.ownerHostId !== peer.hostIdentity.hostId || order.from.host !== host || proof.creation.eventHostId !== peer.hostIdentity.hostId)) {
+        throw new RpcError("bad_assignment", "relay-ref owner does not match the authenticated Host");
+      }
+    }, (order, agentId, proof) => this.deliver(order, agentId, proof));
     this.onHostEvents(peer, (env) => this.applyReceived(env, { from: peer }, peer.meta.host as string | undefined));
     this.bindLog(peer);
     peer.on("agent/kick", (x: { agentId: string }) => this.kick(x.agentId));
@@ -7024,6 +7201,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.bindOrderRelay(peer, (proof) => {
       if (proof.assignment.targetHostId !== this.assignmentTargetHostId(this.host)) {
         throw new RpcError("bad_assignment", "relay targets a different Host");
+      }
+    }, (order, agentId, proof) => this.deliverLocal(order, agentId, proof));
+    // #319 v18 §3.F (protocol 7): the Root relays by reference over the uplink it ships the log on.
+    this.bindOrderRelayRef(peer, (item, proof) => {
+      if (proof.assignment.targetHostId !== this.assignmentTargetHostId(this.host)) {
+        throw new RpcError("bad_assignment", "relay-ref targets a different Host");
       }
     }, (order, agentId, proof) => this.deliverLocal(order, agentId, proof));
     this.onHostEvents(peer, (env) => this.applyReceived(env, { from: peer }, peer.meta.host as string | undefined));
