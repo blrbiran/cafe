@@ -4,7 +4,7 @@ import { randomBytes } from "node:crypto";
 import { cancelWaitingLines, declineStartedNote, orderReplyView, type AgentRecord, type Attachment, type CancelResult, type ThreadMeta } from "@cafe/protocol";
 import { callerCredentialTransport } from "@cafe/protocol/urls";
 import { protocolMismatch } from "@cafe/protocol/version";
-import { awaitingReport as sharedAwaitingReport, followOrder } from "@cafe/protocol/order-wait";
+import { awaitingReport as sharedAwaitingReport, followOrder, stepReportGrace } from "@cafe/protocol/order-wait";
 import type { DaemonRequest } from "./daemon-http.ts";
 
 /** Below Claude Code's 2-minute auto-background and Codex's 300 s tool timeout (v3-1 Q77). */
@@ -230,10 +230,9 @@ export function runMcp(opts: McpOptions): Promise<void> {
     const awaitingReport = () => sharedAwaitingReport({ status, reports: result?.reports.length ?? 0, taskStatus: result?.taskStatus, pendingChildren: 0 });
     let finishedAt: number | undefined;
     while (awaitingReport() && Date.now() + REPORT_POLL_MS <= deadline) {
-      if (result?.taskStatus === "awaiting_report") {
-        finishedAt ??= Date.now();
-        if (Date.now() - finishedAt >= REPORT_GRACE_MS) break;
-      } else finishedAt = undefined;
+      const grace = stepReportGrace(finishedAt, result?.taskStatus === "awaiting_report", Date.now(), REPORT_GRACE_MS);
+      finishedAt = grace.since;
+      if (grace.expired) break;
       await new Promise((r) => setTimeout(r, REPORT_POLL_MS));
       result = (await readResult()) ?? result;
     }

@@ -1,5 +1,5 @@
 import { orderReplyView, type AgentRecord, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
-import { awaitingReport as sharedAwaitingReport, followOrder, workFinished } from "@cafe/protocol/order-wait";
+import { awaitingReport as sharedAwaitingReport, followOrder, stepReportGrace, workFinished } from "@cafe/protocol/order-wait";
 
 /**
  * Everything `follow()` touches outside its own logic. The CLI passes the real implementations;
@@ -365,10 +365,9 @@ async function followStream(
     let quietSince: number | undefined;
     while (awaitingReport(snap)) {
       // All linked work done and still no report: wait a bounded grace, then say so plainly.
-      if (workFinished({ taskStatus: snap.taskStatus, pendingChildren: snap.pending.length })) {
-        quietSince ??= Date.now();
-        if (Date.now() - quietSince >= (opts.reportGraceMs ?? 120_000)) break;
-      } else quietSince = undefined;
+      const grace = stepReportGrace(quietSince, workFinished({ taskStatus: snap.taskStatus, pendingChildren: snap.pending.length }), Date.now(), opts.reportGraceMs ?? 120_000);
+      quietSince = grace.since;
+      if (grace.expired) break;
       let timer: ReturnType<typeof setTimeout> | undefined;
       const tick = await Promise.race([
         new Promise<"tick">((res) => { timer = setTimeout(() => res("tick"), opts.reportPollMs ?? 3000); }),

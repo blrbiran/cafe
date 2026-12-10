@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ThreadEnvelope } from "@cafe/protocol";
-import { awaitingReport, followOrder, workFinished } from "@cafe/protocol/order-wait";
+import { awaitingReport, followOrder, stepReportGrace, workFinished } from "@cafe/protocol/order-wait";
 
 /**
  * Round 97 (#319 v13 §3.6): the contract every waiter (CLI, MCP, Connector) now shares. Each entry
@@ -100,5 +100,16 @@ describe("awaitingReport (one rule for every waiter)", () => {
     expect(workFinished({ taskStatus: "awaiting_report", pendingChildren: 0 })).toBe(true);
     expect(workFinished({ taskStatus: "working", pendingChildren: 0 })).toBe(false);
     expect(workFinished({ taskStatus: undefined, pendingChildren: 1 })).toBe(false);
+  });
+
+  it("expires a continuous grace period on its boundary and restarts it after pending work", () => {
+    const first = stepReportGrace(undefined, true, 100, 30);
+    expect(first).toEqual({ since: 100, expired: false });
+    expect(stepReportGrace(first.since, true, 129, 30)).toEqual({ since: 100, expired: false });
+    expect(stepReportGrace(first.since, true, 130, 30)).toEqual({ since: 100, expired: true });
+    const pending = stepReportGrace(first.since, false, 130, 30);
+    expect(pending).toEqual({ since: undefined, expired: false });
+    expect(stepReportGrace(pending.since, true, 131, 30)).toEqual({ since: 131, expired: false });
+    expect(stepReportGrace(undefined, true, 100, 0)).toEqual({ since: 100, expired: true });
   });
 });

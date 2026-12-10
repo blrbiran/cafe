@@ -149,3 +149,12 @@ export function awaitingReport(s: {
 export function workFinished(s: { taskStatus?: TaskStatus; pendingChildren: number }): boolean {
   return s.pendingChildren === 0 && s.taskStatus !== "working";
 }
+
+/** The report grace counts consecutive observations of finished work, not time since close. */
+export function stepReportGrace(
+  since: number | undefined, finished: boolean, now: number, graceMs: number,
+): { since: number | undefined; expired: boolean } {
+  if (!finished) return { since: undefined, expired: false };
+  const started = since ?? now;
+  return { since: started, expired: now - started >= graceMs };
+}
