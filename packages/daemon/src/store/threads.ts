@@ -330,14 +330,17 @@ export class ThreadRows {
       byParent.set(parentId, existing);
     };
     if (loose.length) {
-      // One row per child; the window is bounded by `cap` per parent, best effort — the caller only
-      // needs counts and open/closed, so newest first is the right slice.
-      const rows = this.db.prepare(
-        `SELECT parent_thread_id AS pid, meta FROM (
-           SELECT parent_thread_id, meta, ROW_NUMBER() OVER (PARTITION BY parent_thread_id ORDER BY created_at DESC, thread_id DESC) AS rn
-             FROM threads WHERE parent_thread_id IN (${loose.map(() => "?").join(", ")})
-         ) WHERE rn <= ?`,
-      ).all(...loose, cap) as Array<{ pid: string; meta: string }>;
+      // One loose parent needs no partition. Let the index and LIMIT stop the read at the
+      // cutoff. Keep the window rule for cap values that SQLite LIMIT cannot represent.
+      const rows = (loose.length === 1 && Number.isSafeInteger(cap) && cap >= 0
+        ? this.db.prepare(`SELECT parent_thread_id AS pid, meta FROM threads
+             WHERE parent_thread_id = ? ORDER BY created_at DESC, thread_id DESC LIMIT ?`).all(loose[0]!, cap)
+        : this.db.prepare(
+          `SELECT parent_thread_id AS pid, meta FROM (
+             SELECT parent_thread_id, meta, ROW_NUMBER() OVER (PARTITION BY parent_thread_id ORDER BY created_at DESC, thread_id DESC) AS rn
+               FROM threads WHERE parent_thread_id IN (${loose.map(() => "?").join(", ")})
+           ) WHERE rn <= ?`,
+        ).all(...loose, cap)) as Array<{ pid: string; meta: string }>;
       const grouped = new Map<string, { meta: string }[]>();
       for (const row of rows) {
         const list = grouped.get(row.pid);

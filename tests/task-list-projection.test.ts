@@ -73,6 +73,39 @@ it("keeps each parent's cutoff and exact same-timestamp selection independently"
   const [historical] = await daemon.projectTaskMetas([big]);
   expect(historical).toMatchObject({ orderId: big.orderId, taskStatus: projectTaskStatus(big, legacy) });
   expect(historical).not.toHaveProperty("pendingChildren");
+  const older = row("oldest-live-child", { parentThreadId: big.threadId, parentOrderId: big.orderId, status: "working", createdAt: 0 });
+  daemon.store.putThread(older);
+  expect(daemon.store.threads.listByParentOrder(big.threadId, big.orderId).some((child) => child.threadId === older.threadId)).toBe(false);
+  expect(daemon.store.threads.childrenForParents([{ threadId: big.threadId, orderId: big.orderId }]).get(big.threadId)?.children.at(-1)?.threadId).toBe(older.threadId);
+});
+
+it("bounds a single parent seek without changing the window's selected rows", async () => {
+  const { daemon, stop: close } = await startDaemon("list-root", { mode: "root", bind: "127.0.0.1" });
+  stop.push(close);
+  for (const id of ["b", "c", "a"]) daemon.store.putThread(row(id, { parentThreadId: "p", parentOrderId: "o" }));
+  const parent = { threadId: "p" };
+  const empty = { threadId: "empty" };
+  const prepare = vi.spyOn(daemon.store["db"], "prepare");
+  for (const { cap, ids, partial } of [
+    { cap: 2, ids: ["c", "b"], partial: true },
+    { cap: undefined, ids: ["c", "b", "a"], partial: false },
+    { cap: 0, ids: [], partial: true },
+    { cap: -1, ids: [], partial: true },
+    { cap: 1.5, ids: ["c"], partial: false },
+  ]) {
+    const reference = daemon.store.threads.childrenForParents([parent, empty], { cap }).get("p");
+    prepare.mockClear();
+    const actual = daemon.store.threads.childrenForParents([parent, parent], { cap }).get("p");
+    expect(actual).toEqual(reference);
+    expect(actual?.children.map(({ threadId }) => threadId)).toEqual(ids);
+    expect(actual?.partial).toBe(partial);
+    const queries = prepare.mock.calls.filter(([sql]) => /\bFROM threads\b/i.test(sql));
+    expect(queries).toHaveLength(1);
+    if (cap === undefined || (Number.isSafeInteger(cap) && cap >= 0)) {
+      expect(queries[0]![0]).toMatch(/LIMIT \?/i);
+      expect(queries[0]![0]).not.toMatch(/ROW_NUMBER/i);
+    }
+  }
 });
 
 it("chooses the local Order scope after the Root response but preserves the requested view", async () => {

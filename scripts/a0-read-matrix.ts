@@ -144,19 +144,22 @@ function run(size: number, home: string): void {
     const pending = measure(db, "recovery.clarification", () => store.threads.unansweredClarifications());
     assert.deepEqual(pending.map((row) => row.threadId), ["pending"]);
     assert.equal(measure(db, "children.exact-page", () => store.threads.listByParentOrder("t1", "o1", 16)).length, 16);
-    const batch = measure(db, "children.display-batch", () => store.threads.childrenForParents([{ threadId: "t1" }], { cap: 16 })).get("t1");
+    // A second parent without children makes the window implementation an explicit control arm.
+    const windowParents = [{ threadId: "t1" }, { threadId: "no-children" }];
+    const batch = measure(db, "children.display-batch", () => store.threads.childrenForParents(windowParents, { cap: 16 })).get("t1");
     assert.equal(batch?.children.length, 16);
     assert.equal(batch?.partial, true);
-    // A single-parent display alternative uses the same order and cap as the loose batch.
-    const seek = measure(db, "children.display-seek", () => store.threads.listByParent("t1", 16));
-    assert.deepEqual(seek, batch.children);
+    // The shortcut still uses the same grouping contract as the original window.
+    const seek = measure(db, "children.display-seek", () => store.threads.childrenForParents([{ threadId: "t1" }], { cap: 16 })).get("t1");
+    assert.deepEqual(seek, batch);
     const displayCap = 10_000;
     const fullBatch = measure(db, "children.display-full-batch", () =>
+      store.threads.childrenForParents(windowParents, { cap: displayCap })).get("t1");
+    const fullSeek = measure(db, "children.display-full-seek", () =>
       store.threads.childrenForParents([{ threadId: "t1" }], { cap: displayCap })).get("t1");
-    const fullSeek = measure(db, "children.display-full-seek", () => store.threads.listByParent("t1", displayCap));
     assert.equal(fullBatch?.partial, false);
-    assert.equal(fullSeek.length, 1002);
-    assert.deepEqual(fullSeek, fullBatch.children);
+    assert.equal(fullSeek?.children.length, 1002);
+    assert.deepEqual(fullSeek, fullBatch);
     const expectedHits = [["accepted", answer], ["created", "A0 rare phrase"]];
     const search = () => store.search.searchIndex("rare phrase", 10, "bench").hits
       .map(({ eventId, text }) => [eventId, text]).sort(([a], [b]) => a!.localeCompare(b!));
