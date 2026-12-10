@@ -9,6 +9,7 @@ import {
   readFileSync,
   readSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -21,6 +22,7 @@ import type { Command } from "commander";
 import { processAlive } from "@cafe/protocol/local-daemon";
 import { cafeHome, loadConfig } from "../../daemon/src/config.ts";
 import { Store } from "../../daemon/src/store.ts";
+import { acquireMaintenanceLock, createMaintenanceScratch, maintenancePathInside } from "./maintenance-lock.ts";
 
 /** What `cafe connector` understands in `cafe-connector.json` (or package.json `cafe.connector`). */
 export interface ConnectorManifest {
@@ -355,41 +357,81 @@ export interface InstallResult {
   runtime?: string;
 }
 
-/** Install discord.js next to an installed Discord connector (not a cafe dependency). Best effort: prints a hint on failure. */
-function ensureDiscordRuntime(dir: string, name: string): { installed: boolean; detail: string } {
-  if (name !== "discord") return { installed: false, detail: "" };
-  const nm = join(dir, "node_modules", "discord.js");
-  if (existsSync(nm)) return { installed: true, detail: "discord.js already installed" };
-  if (process.env.CAFE_CONNECTOR_SKIP_RUNTIME === "1") return { installed: false, detail: "skipped installing discord.js (CAFE_CONNECTOR_SKIP_RUNTIME=1)" };
-  // A published connector gets discord.js; a source checkout may already resolve it from the repo root.
+function prepareDiscordRuntime(dir: string, home: string): string {
+  const scratch = dirname(dir);
+  const child = {
+    cwd: dir,
+    env: { ...process.env, TMPDIR: scratch, TMP: scratch, TEMP: scratch, CAFE_HOME: scratch, CAFE_DAEMON: "", CAFE_TOKEN: "" },
+    encoding: "utf8",
+    stdio: "pipe",
+  } as const;
+  const npmOptions = ["--prefix", dir, "--global=false", "--update-notifier=false", "--timing=false"];
+  const scratchCache = join(scratch, "npm-cache");
   try {
-    execFileSync("npm", ["install", "--prefix", dir, "--no-audit", "--no-fund", "--silent", "discord.js"], { cwd: dir, stdio: "pipe", timeout: 120_000 });
-    return { installed: existsSync(nm), detail: existsSync(nm) ? "installed discord.js" : "discord.js install returned without node_modules" };
+    // Even `npm config get` creates the active cache directory. Override it during the probe.
+    // npm lists overridden values from lowest to highest precedence. Unknown output keeps the scratch cache.
+    const config = execFileSync("npm", ["config", "list", "--long", "--json=false", "--color=false", ...npmOptions, "--cache", scratchCache, "--logs-max=0"], { ...child, timeout: 15_000 });
+    const lastCache = [...config.matchAll(/^; cache = ("(?:[^"\\]|\\.)*") ; overridden by cli\r?$/gm)].at(-1)?.[1];
+    const configured: string = lastCache ? JSON.parse(lastCache) : "";
+    const cache = isAbsolute(configured) && !maintenancePathInside(home, configured) ? configured : scratchCache;
+    execFileSync("npm", ["install", ...npmOptions, "--cache", cache, "--logs-dir", join(scratch, "npm-logs"), "--ignore-scripts", "--no-audit", "--no-fund", "--silent", "discord.js"], { ...child, timeout: 120_000 });
+    return existsSync(join(dir, "node_modules", "discord.js")) ? "installed discord.js" : "discord.js install returned without node_modules";
   } catch (err) {
-    return { installed: false, detail: `could not install discord.js (${(err as Error).message.split("\n")[0]}); run: cd ${dir} && npm install discord.js` };
+    return `could not install discord.js (${(err as Error).message.split("\n")[0]})`;
   }
 }
 
 /** Copy a connector into CAFE_HOME/connectors/<name>, validate it and create its default config. */
 export function installConnector(home: string, source: string, opts: { force?: boolean } = {}): InstallResult {
-  const src = resolve(source);
-  if (!existsSync(src)) throw new Error(`connector source not found: ${src}`);
+  const release = acquireMaintenanceLock(home);
+  try {
+    return installConnectorLocked(home, source, opts);
+  } finally {
+    release();
+  }
+}
+
+function installConnectorLocked(home: string, source: string, opts: { force?: boolean }): InstallResult {
+  const requestedSource = resolve(source);
+  if (!existsSync(requestedSource)) throw new Error(`connector source not found: ${requestedSource}`);
+  const src = realpathSync(requestedSource);
   const manifest = readManifest(src);
   if (!existsSync(resolve(src, manifest.entry))) throw new Error(`connector '${manifest.name}': entry ${manifest.entry} does not exist`);
 
   const dest = installedDir(home, manifest.name);
   if (existsSync(dest)) {
     if (!opts.force) throw new Error(`${dest} already exists; use --force to reinstall`);
-    rmSync(dest, { recursive: true, force: true });
+    if (realpathSync(dest) === src) throw new Error("connector source is already the installed directory");
   }
-  mkdirSync(connectorRoot(home), { recursive: true });
-  cpSync(src, dest, { recursive: true, force: true });
+
+  let runtime = "";
+  let prepared = src;
+  let scratch: string | undefined;
+  try {
+    if (manifest.name === "discord") {
+      if (existsSync(join(src, "node_modules", "discord.js"))) {
+        runtime = "discord.js already installed";
+      } else if (process.env.CAFE_CONNECTOR_SKIP_RUNTIME === "1") {
+        runtime = "skipped installing discord.js (CAFE_CONNECTOR_SKIP_RUNTIME=1)";
+      } else {
+        scratch = createMaintenanceScratch(home, "cafe-connector-prepare-");
+        prepared = join(scratch, "connector");
+        cpSync(src, prepared, { recursive: true, force: true });
+        runtime = prepareDiscordRuntime(prepared, home);
+        if (runtime.startsWith("could not install")) runtime += `; run: cd ${dest} && npm install discord.js`;
+      }
+    }
+    if (existsSync(dest)) rmSync(dest, { recursive: true, force: true });
+    mkdirSync(connectorRoot(home), { recursive: true });
+    cpSync(prepared, dest, { recursive: true, force: true, verbatimSymlinks: scratch !== undefined });
+  } finally {
+    if (scratch) rmSync(scratch, { recursive: true, force: true });
+  }
   if (!existsSync(join(dest, manifest.entry))) throw new Error(`connector '${manifest.name}': copied entry ${manifest.entry} is missing`);
   writeMarker(dest, manifest, src);
   ensureConfig(home, manifest);
   mkdirSync(connectorStateDir(home, manifest.name), { recursive: true });
   registerConnectorPrincipal(home, manifest.name);
-  const runtime = ensureDiscordRuntime(dest, manifest.name);
   // npm prunes undeclared symlinks, so link the SDK after installing the runtime.
   linkSdkPackages(dest);
 
@@ -400,7 +442,7 @@ export function installConnector(home: string, source: string, opts: { force?: b
     state: connectorStateDir(home, manifest.name),
     ...(manifest.version ? { version: manifest.version } : {}),
     manifest,
-    ...(runtime.detail ? { runtime: runtime.detail } : {}),
+    ...(runtime ? { runtime } : {}),
   };
 }
 
@@ -879,6 +921,15 @@ export interface RemoveResult {
  * The code directory and cafe-owned config/state go; logs are left for inspection.
  */
 export async function removeConnector(home: string, name: string, opts: { force?: boolean } = {}): Promise<RemoveResult> {
+  const release = acquireMaintenanceLock(home);
+  try {
+    return await removeConnectorLocked(home, name, opts);
+  } finally {
+    release();
+  }
+}
+
+async function removeConnectorLocked(home: string, name: string, opts: { force?: boolean }): Promise<RemoveResult> {
   const dir = installedDir(home, name);
   const data = dataDir(home, name);
   const hasDir = existsSync(dir);

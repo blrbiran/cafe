@@ -1,10 +1,11 @@
 import { spawn, execFileSync } from "node:child_process";
-import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import { createHash } from "node:crypto";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
+import { acquireMaintenanceLock, createMaintenanceScratch } from "./maintenance-lock.ts";
 import { retargetInstalledService } from "./service.ts";
 
 /**
@@ -57,7 +58,6 @@ export interface ApplyResult {
 const releasesDir = (home: string) => join(home, "releases");
 const currentLink = (home: string) => join(home, "current");
 const stateFile = (home: string) => join(home, "update.json");
-const lockFile = (home: string) => join(home, "update.lock");
 
 /** Where the pre-update backup of the database for `to` lives (only when one was taken). */
 export const preUpdateBackup = (home: string, to: string) => join(home, "backups", `${to}-pre-update`);
@@ -120,9 +120,10 @@ async function health(base: string): Promise<{ version?: string; pid?: number; d
   }
 }
 
-function runCli(dir: string, args: string[], home: string): string {
-  return execFileSync(process.execPath, [join(dir, "bin", "cafe.js"), ...args], {
-    env: { ...process.env, CAFE_HOME: home },
+function runCli(dir: string, args: string[], probeHome: string): string {
+  return execFileSync(process.execPath, [resolve(dir, "bin", "cafe.js"), ...args], {
+    cwd: probeHome,
+    env: { ...process.env, TMPDIR: probeHome, TMP: probeHome, TEMP: probeHome, CAFE_HOME: probeHome, CAFE_DAEMON: "", CAFE_TOKEN: "", CAFE_DISCOVERY: "0" },
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
   }).trim();
@@ -205,112 +206,130 @@ export interface ApplyOptions {
 }
 
 export async function applyUpdate(opts: ApplyOptions): Promise<ApplyResult> {
-  const { home, base, file, sha256, drainTimeoutMs = 30_000, healthTimeoutMs = 30_000 } = opts;  mkdirSync(releasesDir(home), { recursive: true });
-  let lock: number;
+  const release = acquireMaintenanceLock(opts.home);
   try {
-    lock = openSync(lockFile(home), "wx");
-  } catch {
-    throw new Error("update_busy: another update is in progress");
-  }
-  const state = readUpdateState(home);
-  try {
-    if (!existsSync(file)) throw new Error(`no such release file: ${file}`);
-    const pkg = JSON.parse(execFileSync("tar", ["-xzOf", file, "package/package.json"], { encoding: "utf8" })) as { name?: string; version?: string };
-    if (pkg.name !== "@blrbiran/cafe") throw new Error(`bad_package: expected @blrbiran/cafe, got ${pkg.name ?? "(none)"}`);
-    const to = pkg.version ?? "";
-    if (!/^\d+\.\d+\.\d+/.test(to)) throw new Error(`bad_version: ${to || "(none)"}`);
-    let warning: string | undefined;
-    if (sha256) {
-      const actual = createHash("sha256").update(readFileSync(file)).digest("hex");
-      if (actual !== sha256.toLowerCase()) throw new Error("checksum_mismatch: the release file does not match --sha256");
-    } else {
-      warning = "no --sha256 given; the release was not checksum-verified";
-    }
-
-    const staging = join(releasesDir(home), `.staging-${randomUUID()}`);
-    mkdirSync(staging, { recursive: true });
-    try {
-      execFileSync("tar", ["-xzf", file, "-C", staging, "--strip-components=1"]);
-      for (const f of ["bin/cafe.js", "dist/cli.js", "web/index.html"]) {
-        if (!existsSync(join(staging, f))) throw new Error(`bad_package: missing ${f}`);
-      }
-      const stagedVersion = runCli(staging, ["--version"], home);
-      const stagedProtocol = Number(runCli(staging, ["protocol-version"], home));
-      if (stagedVersion !== to) throw new Error(`bad_package: package.json says ${to}, CLI says ${stagedVersion}`);
-      // A protocol change cannot be applied Host by Host in place: a Host on the new protocol refuses
-      // every peer still on the old one. Say exactly how to upgrade instead (#319 v10, review I6).
-      if (stagedProtocol !== PROTOCOL_VERSION) {
-        throw new Error(
-          `protocol_mismatch: the release speaks protocol ${stagedProtocol}, this cafe speaks ${PROTOCOL_VERSION}, so \`cafe update\` will not install it. ` +
-            `Upgrade every Host instead: run npm i -g @blrbiran/cafe@${to} on each Host (the Root first), then cafe daemon restart on each; ` +
-            `Hosts on different protocols cannot talk to each other until all are upgraded (see "Upgrading to protocol ${Math.max(stagedProtocol, PROTOCOL_VERSION)}" in the README).`,
-        );
-      }
-      const releaseDir = join(releasesDir(home), to);
-      rmSync(releaseDir, { recursive: true, force: true });
-      renameSync(staging, releaseDir);
-    } catch (err) {
-      rmSync(staging, { recursive: true, force: true });
-      throw err;
-    }
-
-    const before = await health(base);
-    const from = before?.version ?? state.current;
-    let drained: ApplyResult["drained"];
-    if (before) {
-      try {
-        const res = await fetch(`${base}/api/drain`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ timeoutMs: drainTimeoutMs }),
-          signal: AbortSignal.timeout(drainTimeoutMs + 5000),
-        });
-        drained = (await res.json()) as ApplyResult["drained"];
-      } catch {
-        drained = { waitedMs: 0, openThreads: 0, retryable: [] };
-      }
-      await stopDaemon(base);
-    }
-
-    writeUpdateState(home, { ...state, pending: to, updatedAt: Date.now() });
-    // #319 v17 §3.E: the daemon is stopped (the drain above) and the old schema is still on disk: this
-    // is the only moment a complete copy can be taken. Only the daemon migrates, so the copy is the
-    // exact pre-upgrade database.
-    const backup = backUpDatabase(home, to);
-    switchCurrent(home, to);
-    startRelease(home, to);
-    const hr = await waitHealthy(base, to, healthTimeoutMs);
-    if (hr.ok) {
-      const previousGood = state.lastGood === to ? state.previousGood : state.lastGood;
-      writeUpdateState(home, { current: to, lastGood: to, previousGood, updatedAt: Date.now(), log: logEntry(state, { at: Date.now(), action: "apply", ok: true, from, to }) });
-      return { ok: true, from, to, switched: true, health: hr, rolledBack: false, drained, ...(backup ? { backup } : {}), warning };
-    }
-
-    // Health check failed: go back to the previous / last-known-good release.
-    const back = state.current ?? state.lastGood;
-    if (back && existsSync(join(releasesDir(home), back))) {
-      switchCurrent(home, back);
-      startRelease(home, back);
-      const old = await waitHealthy(base, back, healthTimeoutMs);
-      writeUpdateState(home, {
-        current: back,
-        lastGood: state.lastGood ?? back,
-        previousGood: state.previousGood,
-        updatedAt: Date.now(),
-        log: logEntry(state, { at: Date.now(), action: "apply", ok: false, from, to, error: hr.error }),
-      });
-      const rollbackWarning = [backup ? `database backup kept at ${backup} (an older release cannot open a migrated database; restore this copy to go back)` : "", old.ok ? "" : `rollback health: ${old.error}`].filter(Boolean).join("; ");
-      return { ok: false, from, to, switched: true, health: hr, rolledBack: true, drained, ...(backup ? { backup } : {}), warning: [warning, rollbackWarning].filter(Boolean).join("; ") || undefined };
-    }
-    writeUpdateState(home, { ...state, pending: undefined, updatedAt: Date.now(), log: logEntry(state, { at: Date.now(), action: "apply", ok: false, from, to, error: hr.error }) });
-    return { ok: false, from, to, switched: true, health: hr, rolledBack: false, drained, warning };
+    return await applyLocked(opts);
   } finally {
-    closeSync(lock);
-    rmSync(lockFile(home), { force: true });
+    release();
   }
 }
 
-export async function rollbackUpdate(opts: { home: string; base: string; healthTimeoutMs?: number }): Promise<ApplyResult> {
+async function applyLocked(opts: ApplyOptions): Promise<ApplyResult> {
+  const { home, base, file, sha256, drainTimeoutMs = 30_000, healthTimeoutMs = 30_000 } = opts;
+  const state = readUpdateState(home);
+  if (!existsSync(file)) throw new Error(`no such release file: ${file}`);
+  const pkg = JSON.parse(execFileSync("tar", ["-xzOf", file, "package/package.json"], { encoding: "utf8" })) as { name?: string; version?: string };
+  if (pkg.name !== "@blrbiran/cafe") throw new Error(`bad_package: expected @blrbiran/cafe, got ${pkg.name ?? "(none)"}`);
+  const to = pkg.version ?? "";
+  if (!/^\d+\.\d+\.\d+/.test(to)) throw new Error(`bad_version: ${to || "(none)"}`);
+  let warning: string | undefined;
+  if (sha256) {
+    const actual = createHash("sha256").update(readFileSync(file)).digest("hex");
+    if (actual !== sha256.toLowerCase()) throw new Error("checksum_mismatch: the release file does not match --sha256");
+  } else {
+    warning = "no --sha256 given; the release was not checksum-verified";
+  }
+
+  const scratch = createMaintenanceScratch(home, "cafe-release-");
+  try {
+    const unpacked = join(scratch, "package");
+    const probeHome = join(scratch, "probe");
+    mkdirSync(unpacked);
+    mkdirSync(probeHome);
+    execFileSync("tar", ["-xzf", file, "-C", unpacked, "--strip-components=1"]);
+    for (const f of ["bin/cafe.js", "dist/cli.js", "web/index.html"]) {
+      if (!existsSync(join(unpacked, f))) throw new Error(`bad_package: missing ${f}`);
+    }
+    const stagedVersion = runCli(unpacked, ["--version"], probeHome);
+    const stagedProtocol = Number(runCli(unpacked, ["protocol-version"], probeHome));
+    if (stagedVersion !== to) throw new Error(`bad_package: package.json says ${to}, CLI says ${stagedVersion}`);
+    // A protocol change cannot be applied Host by Host in place: a Host on the new protocol refuses
+    // every peer still on the old one. Say exactly how to upgrade instead (#319 v10, review I6).
+    if (stagedProtocol !== PROTOCOL_VERSION) {
+      throw new Error(
+        `protocol_mismatch: the release speaks protocol ${stagedProtocol}, this cafe speaks ${PROTOCOL_VERSION}, so \`cafe update\` will not install it. ` +
+          `Upgrade every Host instead: run npm i -g @blrbiran/cafe@${to} on each Host (the Root first), then cafe daemon restart on each; ` +
+          `Hosts on different protocols cannot talk to each other until all are upgraded (see "Upgrading to protocol ${Math.max(stagedProtocol, PROTOCOL_VERSION)}" in the README).`,
+      );
+    }
+    mkdirSync(releasesDir(home), { recursive: true });
+    const staging = mkdtempSync(join(releasesDir(home), ".staging-"));
+    try {
+      cpSync(unpacked, staging, { recursive: true, verbatimSymlinks: true });
+      const releaseDir = join(releasesDir(home), to);
+      rmSync(releaseDir, { recursive: true, force: true });
+      renameSync(staging, releaseDir);
+    } finally {
+      rmSync(staging, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+
+  const before = await health(base);
+  const from = before?.version ?? state.current;
+  let drained: ApplyResult["drained"];
+  if (before) {
+    try {
+      const res = await fetch(`${base}/api/drain`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ timeoutMs: drainTimeoutMs }),
+        signal: AbortSignal.timeout(drainTimeoutMs + 5000),
+      });
+      drained = (await res.json()) as ApplyResult["drained"];
+    } catch {
+      drained = { waitedMs: 0, openThreads: 0, retryable: [] };
+    }
+    await stopDaemon(base);
+  }
+
+  writeUpdateState(home, { ...state, pending: to, updatedAt: Date.now() });
+  // #319 v17 §3.E: the daemon is stopped (the drain above) and the old schema is still on disk: this
+  // is the only moment a complete copy can be taken. Only the daemon migrates, so the copy is the
+  // exact pre-upgrade database.
+  const backup = backUpDatabase(home, to);
+  switchCurrent(home, to);
+  startRelease(home, to);
+  const hr = await waitHealthy(base, to, healthTimeoutMs);
+  if (hr.ok) {
+    const previousGood = state.lastGood === to ? state.previousGood : state.lastGood;
+    writeUpdateState(home, { current: to, lastGood: to, previousGood, updatedAt: Date.now(), log: logEntry(state, { at: Date.now(), action: "apply", ok: true, from, to }) });
+    return { ok: true, from, to, switched: true, health: hr, rolledBack: false, drained, ...(backup ? { backup } : {}), warning };
+  }
+
+  // Health check failed: go back to the previous / last-known-good release.
+  const back = state.current ?? state.lastGood;
+  if (back && existsSync(join(releasesDir(home), back))) {
+    switchCurrent(home, back);
+    startRelease(home, back);
+    const old = await waitHealthy(base, back, healthTimeoutMs);
+    writeUpdateState(home, {
+      current: back,
+      lastGood: state.lastGood ?? back,
+      previousGood: state.previousGood,
+      updatedAt: Date.now(),
+      log: logEntry(state, { at: Date.now(), action: "apply", ok: false, from, to, error: hr.error }),
+    });
+    const rollbackWarning = [backup ? `database backup kept at ${backup} (an older release cannot open a migrated database; restore this copy to go back)` : "", old.ok ? "" : `rollback health: ${old.error}`].filter(Boolean).join("; ");
+    return { ok: false, from, to, switched: true, health: hr, rolledBack: true, drained, ...(backup ? { backup } : {}), warning: [warning, rollbackWarning].filter(Boolean).join("; ") || undefined };
+  }
+  writeUpdateState(home, { ...state, pending: undefined, updatedAt: Date.now(), log: logEntry(state, { at: Date.now(), action: "apply", ok: false, from, to, error: hr.error }) });
+  return { ok: false, from, to, switched: true, health: hr, rolledBack: false, drained, warning };
+}
+
+type RollbackOptions = { home: string; base: string; healthTimeoutMs?: number };
+
+export async function rollbackUpdate(opts: RollbackOptions): Promise<ApplyResult> {
+  const release = acquireMaintenanceLock(opts.home);
+  try {
+    return await rollbackLocked(opts);
+  } finally {
+    release();
+  }
+}
+
+async function rollbackLocked(opts: RollbackOptions): Promise<ApplyResult> {
   const { home, base, healthTimeoutMs = 30_000 } = opts;
   const state = readUpdateState(home);
   // Older state files did not record the previous healthy release separately. Ignore failed
@@ -326,7 +345,7 @@ export async function rollbackUpdate(opts: { home: string; base: string; healthT
   const before = await health(base);
   // The local database is authoritative, including while the daemon is stopped.
   const schema = diskSchema(join(home, "cafe.db"));
-  const target = targetSchema(join(releasesDir(home), back));
+  const target = targetSchema(home, join(releasesDir(home), back));
   if (schema !== undefined && target === undefined) {
     throw new Error(`schema_unknown: cannot verify that ${back} opens this database (schema ${schema}); no version was switched`);
   }
@@ -373,12 +392,15 @@ function compatibleBackup(home: string, migratedTo: string, target: number): str
 }
 
 /** The highest schema a staged release's CLI reports (`cafe schema-version`), or undefined. */
-function targetSchema(releaseDir: string): number | undefined {
+function targetSchema(home: string, releaseDir: string): number | undefined {
+  const probeHome = createMaintenanceScratch(home, "cafe-schema-");
   try {
-    const n = Number(runCli(releaseDir, ["schema-version"], releaseDir));
+    const n = Number(runCli(releaseDir, ["schema-version"], probeHome));
     return Number.isInteger(n) && n > 0 ? n : undefined;
   } catch {
     return undefined;
+  } finally {
+    rmSync(probeHome, { recursive: true, force: true });
   }
 }
 

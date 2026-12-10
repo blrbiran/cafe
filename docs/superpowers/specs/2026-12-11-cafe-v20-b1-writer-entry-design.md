@@ -10,6 +10,6 @@
 
 验收：生产入口只有一个 Store，并在关闭后可重新启动取得其租约。相关状态迁移、写作用域、事务回滚、Supervisor 启停与正在进行的订单回归。真实发行包在隔离 Home 恢复已保存的 Supervisor 状态，再停止并重启。若调用路径进入未释放的 savepoint 导致现有功能退化，则拆开该边界再实施，不能回避持久化承诺。
 
-## B1b：共用 Home 变更锁（未交付）
+## B1b：共用 Home 变更锁
 
-让新版本 Connector 安装/移除和 apply/rollback 共用进程退出即释放的 Home 变更锁。锁以规范 Home 定位，写权与 daemon 长租约分开，使在线 Connector 管理保持可用。持锁覆盖首次本地变更到最后一次业务写入；不让启动的 daemon 反过来取变更锁，也不让自动回退重入锁。真实包须证明 SIGKILL 后同 inode 可重取、别名 Home 互斥、不同 Home 不相互阻塞。旧 apply 的 `update.lock` 不能忽略或按年龄清理。旧 Connector 和 rollback 不参与新锁。旧包兼容、目标 Home 预检，及 npm 等子进程在持锁者退出后是否仍能写 Home，需独立实包证明。可候选方案是在隔离目录准备依赖，仅由持锁父进程发布。当前 updater 原型仍不复用。B2 的连续停写、同代际交接和迁移失败接管不由 B1b 声称完成。
+[Round 108 首片](2026-12-11-cafe-v20-b1b-b2a-maintenance-lock-design.md)接入新版本 Connector 安装/移除和 apply/rollback，复用 daemon 租约的 SQLite sidecar 锁原语。锁以规范 Home 定位，日常在线 Connector 管理仍可用。包准备在临时目录进行，发布由持锁父进程完成。旧 `update.lock` 保留且报出路径。已知缺口包括旧同用户入口、服务管理器固定 job、detached launcher，以及 B2 的持续停写、启动实例绑定、迁移失败接管。

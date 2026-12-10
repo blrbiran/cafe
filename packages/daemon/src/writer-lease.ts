@@ -5,15 +5,19 @@ import { DatabaseSync } from "node:sqlite";
 // A stable inode for SQLite's OS-held write lock, independent of business transactions.
 // In particular, never remove this file when releasing or recovering the lease.
 export function acquireWriterLease(home: string): (() => void) | undefined {
+  return acquireSidecarLock(home, "daemon-lease.db", "daemon lease");
+}
+
+export function acquireSidecarLock(home: string, name: string, description: string): (() => void) | undefined {
   mkdirSync(home, { recursive: true, mode: 0o700 });
-  const file = join(realpathSync(home), "daemon-lease.db");
+  const file = join(realpathSync(home), name);
   try {
     closeSync(openSync(file, "wx", 0o600));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
   }
   const stat = lstatSync(file);
-  if (!stat.isFile() || stat.nlink !== 1) throw new Error("daemon lease must be a regular, unshared file");
+  if (!stat.isFile() || stat.nlink !== 1) throw new Error(`${description} must be a regular, unshared file`);
   const db = new DatabaseSync(file);
   try {
     db.exec("BEGIN IMMEDIATE");

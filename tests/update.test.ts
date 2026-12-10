@@ -1,8 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { PROTOCOL_VERSION } from "../packages/protocol/src/version.ts";
@@ -33,7 +34,7 @@ function freePort(): Promise<number> {
 }
 
 /** A minimal release whose `bin/cafe.js` speaks just enough for the updater. */
-function makeRelease(work: string, version: string, opts: { failStart?: boolean; protocol?: number; name?: string; schema?: number } = {}): string {
+function makeRelease(work: string, version: string, opts: { failStart?: boolean; protocol?: number; name?: string; schema?: number; probeMarker?: boolean } = {}): string {
   const root = join(work, `rel-${version}`);
   const pkg = join(root, "package");
   mkdirSync(join(pkg, "bin"), { recursive: true });
@@ -45,10 +46,11 @@ function makeRelease(work: string, version: string, opts: { failStart?: boolean;
   writeFileSync(
     join(pkg, "bin", "cafe.js"),
     `import { createServer } from "node:http";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 const args = process.argv.slice(2);
 const version = ${JSON.stringify(version)};
+${opts.probeMarker ? `if (["--version", "protocol-version", "schema-version"].includes(args[0])) writeFileSync(join(process.env.CAFE_HOME, "probe-wrote"), args[0]);` : ""}
 if (args[0] === "--version") { console.log(version); process.exit(0); }
 if (args[0] === "protocol-version") { console.log(${opts.protocol ?? PROTOCOL_VERSION}); process.exit(0); }
 if (args[0] === "schema-version") { console.log(${opts.schema ?? 4}); process.exit(0); }
@@ -99,11 +101,37 @@ function diskSchema(path: string): number {
 
 
 describe("controlled update (#27)", () => {
+  it("serializes foreground apply and rollback before target mutations", async () => {
+    const { home, work, base } = await setup();
+    const file = makeRelease(work, "1.0.0", { protocol: 99 });
+    const lock = new DatabaseSync(join(home, "maintenance-lock.db"));
+    try {
+      lock.exec("BEGIN IMMEDIATE");
+      await expect(applyUpdate({ home, base, file })).rejects.toThrow(/update_busy/);
+      await expect(rollbackUpdate({ home, base })).rejects.toThrow(/update_busy/);
+      expect(existsSync(join(home, "releases"))).toBe(false);
+    } finally {
+      lock.close();
+    }
+  });
+
+  it("preserves legacy lock markers and reports their path for both update commands", async () => {
+    const { home, work, base } = await setup();
+    const file = makeRelease(work, "1.0.0", { protocol: 99 });
+    const path = join(home, "update.lock");
+    writeFileSync(path, "legacy fixture");
+    await expect(applyUpdate({ home, base, file })).rejects.toThrow(path);
+    await expect(rollbackUpdate({ home, base })).rejects.toThrow(path);
+    expect(readFileSync(path, "utf8")).toBe("legacy fixture");
+    expect(existsSync(join(home, "releases"))).toBe(false);
+  });
   it("applies a release, health-checks it, and records lastGood", async () => {
     const { home, work, base } = await setup();
-    const old = makeRelease(work, "0.0.1");
+    const old = makeRelease(work, "0.0.1", { probeMarker: true });
     const first = await applyUpdate({ home, base, file: old, healthTimeoutMs: 8000 });
     expect(first.ok).toBe(true);
+    expect(existsSync(join(home, "probe-wrote"))).toBe(false);
+    expect(existsSync(join(home, "releases", "0.0.1", "probe-wrote"))).toBe(false);
     expect(first.health.version).toBe("0.0.1");
     expect(readUpdateState(home)).toMatchObject({ current: "0.0.1", lastGood: "0.0.1" });
 
@@ -172,7 +200,13 @@ describe("controlled update (#27)", () => {
     setDiskSchema(home, 12);
     await fetch(`${base}/api/shutdown`, { method: "POST" });
     await waitFor(async () => !(await updateStatus(home, base)).running);
-    await expect(rollbackUpdate({ home, base, healthTimeoutMs: 8000 })).rejects.toThrow(/schema 12.*only|schema 12.*at most 8/);
+    const entry = pathToFileURL(join(import.meta.dirname, "../packages/cli/src/update.ts")).href;
+    const failure = execFileSync(process.execPath, ["--input-type=module", "-e", `
+      import { rollbackUpdate } from ${JSON.stringify(entry)};
+      try { await rollbackUpdate({ home: ".", base: process.argv[1] }); }
+      catch (error) { console.log(error.message); }
+    `, base], { cwd: home, encoding: "utf8" });
+    expect(failure).toMatch(/schema 12.*at most 8/);
     expect((await updateStatus(home, base)).currentTarget).toBe(join(home, "releases", "0.0.2"));
     expect(readUpdateState(home)).toMatchObject({ current: "0.0.2", lastGood: "0.0.2", previousGood: "0.0.1" });
   }, 30_000);

@@ -1,6 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { DatabaseSync } from "node:sqlite";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createServer as createNetServer } from "node:net";
 import { delimiter, join, resolve } from "node:path";
@@ -8,7 +10,7 @@ import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 import { createMockConnector } from "../packages/connector/src/mock.ts";
 import { barista, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
-import { runCafe } from "./cli-runner.ts";
+import { CAFE_BIN, runCafe } from "./cli-runner.ts";
 
 const cleanups = useCleanup();
 
@@ -213,16 +215,99 @@ describe("cafe connector CLI", () => {
     return runCafe(args, { home, env: { CAFE_DAEMON: "", CAFE_TOKEN: "", ...extraEnv } });
   }
 
-  it("loads the installed Discord entry and its local runtime after npm installation", async () => {
-    const home = tempDir("cafe-discord-install-");
-    const bin = tempDir("cafe-discord-npm-");
-    // Model npm pruning undeclared workspace symlinks in this isolated install.
+  it("refuses Connector mutations while another process holds the Home lock", async () => {
+    const home = tempDir("cafe-connector-locked-");
+    const db = new DatabaseSync(join(home, "maintenance-lock.db"));
+    try {
+      db.exec("BEGIN IMMEDIATE");
+      const install = await cli(home, ["connector", "install", fixtureConnector("locked")]);
+      expect(install.status).toBe(1);
+      expect(install.stderr).toMatch(/update_busy/);
+      const remove = await cli(home, ["connector", "remove", "locked"]);
+      expect(remove.status).toBe(1);
+      expect(remove.stderr).toMatch(/update_busy/);
+      expect(existsSync(join(home, "connectors"))).toBe(false);
+      expect(existsSync(join(home, "cafe.db"))).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("keeps a surviving npm child out of the target Home when installation is interrupted", async () => {
+    const home = tempDir("cafe-connector-target-");
+    const bin = tempDir("cafe-connector-npm-");
+    const start = join(bin, "started");
+    const resume = join(bin, "resume");
+    const done = join(bin, "done");
     writeFileSync(join(bin, "npm"), [
       `#!${process.execPath}`,
       'const fs = require("node:fs");',
+      'const path = require("node:path");',
+      'if (process.argv[2] === "config") { console.log(`; cache = ${JSON.stringify(path.join(process.env.HOME, ".npm"))} ; overridden by cli`); process.exit(0); }',
+      `fs.writeFileSync(${JSON.stringify(start)}, process.cwd());`,
+      `const timer = setInterval(() => { if (fs.existsSync(${JSON.stringify(resume)})) {`,
+      '  clearInterval(timer);',
+      '  fs.writeFileSync(path.join(process.env.CAFE_HOME, "npm-home-write"), "finished");',
+      '  fs.writeFileSync("npm-prefix-write", "finished");',
+      `  fs.writeFileSync(${JSON.stringify(done)}, "finished");`,
+      '} }, 20);',
+      'setTimeout(() => process.exit(1), 10_000).unref();',
+      '',
+    ].join("\n"), { mode: 0o755 });
+    const source = fixtureConnector("discord");
+    const alias = join(bin, "source-alias");
+    symlinkSync(source, alias, "dir");
+    const parent = spawn(process.execPath, [CAFE_BIN, "connector", "install", alias], {
+      env: { ...process.env, HOME: home, CAFE_HOME: home, TMPDIR: bin, CAFE_CONNECTOR_SKIP_RUNTIME: "0", PATH: `${bin}${delimiter}${process.env.PATH ?? ""}` },
+      stdio: "ignore",
+    });
+    const exit = once(parent, "exit");
+    try {
+      await waitFor(() => existsSync(start), 5_000);
+    } finally {
+      parent.kill("SIGKILL");
+      await exit;
+      writeFileSync(resume, "continue");
+    }
+    await waitFor(() => existsSync(done), 5_000);
+    expect(existsSync(join(home, "connectors"))).toBe(false);
+    expect(existsSync(join(home, "cafe.db"))).toBe(false);
+    expect(existsSync(join(home, "npm-home-write"))).toBe(false);
+    const stage = readFileSync(start, "utf8");
+    expect(realpathSync(stage)).not.toBe(realpathSync(source));
+    expect(existsSync(join(source, "npm-prefix-write"))).toBe(false);
+    expect(readFileSync(join(stage, "npm-prefix-write"), "utf8")).toBe("finished");
+    const retry = await cli(home, ["connector", "install", fixtureConnector("retry")]);
+    expect(retry.status, retry.stderr).toBe(0);
+  });
+
+  it.each(["external", "inside Home"])("loads the installed Discord entry with the npm cache %s", async (cacheLocation) => {
+    const home = tempDir("cafe-discord-install-");
+    const bin = tempDir("cafe-discord-npm-");
+    const source = tempDir("cafe-discord-project-");
+    cpSync(resolve(import.meta.dirname, "../packages/connector/discord"), source, { recursive: true });
+    const cache = realpathSync(cacheLocation === "external" ? bin : home) + "/npm-cache";
+    writeFileSync(join(source, ".npmrc"), `cache=${cache}\n`);
+    const tmpAlias = join(bin, "tmp-alias");
+    symlinkSync(home, tmpAlias, "dir");
+    // Model npm's config response and its pruning of undeclared workspace symlinks.
+    writeFileSync(join(bin, "npm"), [
+      `#!${process.execPath}`,
+      'const fs = require("node:fs");',
+      'const path = require("node:path");',
       'const args = process.argv.slice(2);',
+      'const cache = fs.readFileSync(".npmrc", "utf8").trim().slice("cache=".length);',
+      'if (args[0] === "config") {',
+      '  if (!args.includes("--cache") || args[args.indexOf("--cache") + 1] === cache) process.exit(6);',
+      '  console.log(`; cache = ${JSON.stringify(cache)} ; overridden by cli`); process.exit(0);',
+      '}',
       'const prefix = args.indexOf("--prefix");',
       'if (prefix < 0 || fs.realpathSync(args[prefix + 1]) !== fs.realpathSync(".")) process.exit(2);',
+      'const home = fs.realpathSync(process.env.HOME);',
+      'if (fs.realpathSync(".").startsWith(home + path.sep)) process.exit(3);',
+      'const effective = args.includes("--cache") ? args[args.indexOf("--cache") + 1] : cache;',
+      'if (effective.startsWith(home + path.sep)) process.exit(4);',
+      `if (${JSON.stringify(cacheLocation)} === "external" && effective !== cache) process.exit(5);`,
       'for (const name of ["connector", "protocol"]) {',
       '  const link = `node_modules/@cafe/${name}`;',
       '  if (fs.existsSync(link)) fs.unlinkSync(link);',
@@ -231,9 +316,9 @@ describe("cafe connector CLI", () => {
       'fs.writeFileSync("node_modules/discord.js/index.js", `const { EventEmitter } = require("node:events"); exports.Client = class extends EventEmitter { constructor() { super(); globalThis.testDiscord = this; } isReady() { return true; } async login() {} async destroy() {} }; exports.GatewayIntentBits = {}; exports.Partials = {};`);',
       "",
     ].join("\n"), { mode: 0o755 });
-    const source = resolve(import.meta.dirname, "../packages/connector/discord");
     const result = await cli(home, ["connector", "install", source], {
       CAFE_CONNECTOR_SKIP_RUNTIME: "0",
+      TMPDIR: tmpAlias,
       PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`,
     });
     expect(result.status, result.stderr).toBe(0);
