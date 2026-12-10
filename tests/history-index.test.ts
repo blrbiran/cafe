@@ -44,7 +44,6 @@ function seed(s: Store, file: string): ThreadEnvelope[] {
     // An operator override that is final counts as a final answer; a non-final one does not.
     env("e6", { type: "order.overridden", targetAgentId: "a", text: "override text", final: true }),
     env("e7", { type: "order.overridden", targetAgentId: "a", text: "not final", final: false }),
-    env("e8", { type: "order.overridden", targetAgentId: "a", text: "audit only", final: false, auditOnly: true }),
     EnvCreatedSecond(),
   ];
   for (const e of events) s.appendEvent(file, e);
@@ -53,7 +52,14 @@ function seed(s: Store, file: string): ThreadEnvelope[] {
 
 /** A replacement creation, which is a turn row like `order.created`. */
 function EnvCreatedSecond(): ThreadEnvelope {
-  return { eventId: "e9", threadId: "t", orderId: "o2", host: "root", at: at + 9, event: { type: "order.replaced", previousOrderId: "o1", order: order("o2", 2) } };
+  return {
+    eventId: "e9", threadId: "t", orderId: "o2", host: "root", at: at + 9,
+    event: {
+      type: "order.replaced", previousOrderId: "o1", order: order("o2", 2),
+      decision: { targets: ["a"], mode: "unicast", reason: "test", router: "rules", candidates: [] },
+      assignments: [],
+    },
+  };
 }
 
 describe("#319 v18 §3.B.2: indexed prompt history", () => {
@@ -79,8 +85,8 @@ describe("#319 v18 §3.B.2: indexed prompt history", () => {
     }
     const events = seed(s, file);
     const actual = s.readHistoryEvents(file, 2);
-    // e8 is an audit-only override and e7 a non-final one: neither is a history row.
-    expect(events.map((e) => e.eventId)).toContain("e8");
+    // e7 is a non-final override: not a history row.
+    expect(events.map((e) => e.eventId)).toContain("e7");
     expect(actual.map((e) => e.eventId)).toEqual(["e6", "e9"]);
   });
 

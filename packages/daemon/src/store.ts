@@ -331,6 +331,14 @@ export class Store {
   private readonly tombstones = new Map<string, Tombstone>();
   /** #319 v16 §4.5 (rev.9 CRIT-B): the repair marks, `threadId → "peer\0mode"` (read at `armLog()`). */
   private readonly repairs = new Map<string, Set<string>>();
+  /**
+   * #319 v18 §3.B.3: the next seq a Thread's append will take, and the next origin position, cached
+   * across the two `MAX(...)` seeks every append used to run (14.5 µs of the grouped append). Only
+   * `appendEvent` reads and advances them — `lastSeq` stays a committed-state query for its other
+   * readers. Cleared on every rollback and every path that changes a Thread's rows outside append.
+   */
+  private readonly seqCache = new Map<string, number>();
+  private readonly originSeqCache = new Map<string, number>();
   /** The daemon's fail-stop for an invariant the Store cannot continue past (rowid reuse, epochs used up). */
   onFatal?: (error: Error) => void;
 
@@ -1290,6 +1298,22 @@ export class Store {
     this.journal.length = mark[1];
     this.relevance.length = mark[2];
     this.mirrorKickQueued = false;
+    // #319 v18 §3.B.3: a rollback (or a lost whole transaction) un-does the rows the cached seq
+    // counters were advanced past; recompute from the table next time.
+    this.clearAppendCaches();
+  }
+
+  /** Drop both append caches (#319 v18 §3.B.3): the Thread seq and the per-origin position. */
+  private clearAppendCaches(): void {
+    this.seqCache.clear();
+    this.originSeqCache.clear();
+  }
+
+  /** Forget one Thread's cached append counters (its rows were imported, deleted or rebuilt). */
+  private forgetAppendCache(threadId: string): void {
+    this.seqCache.delete(threadId);
+    const prefix = `${threadId}\u0000`;
+    for (const key of this.originSeqCache.keys()) if (key.startsWith(prefix)) this.originSeqCache.delete(key);
   }
 
   /**
@@ -1593,6 +1617,9 @@ export class Store {
   private renumberLog(): void {
     const started = Date.now();
     let mirrorCursor: number | undefined;
+    // #319 v18 §3.B.3: seq values survive the renumbering, but a rebuilt table is not worth trusting
+    // a cache across; the next append re-reads once.
+    this.clearAppendCaches();
     this.db.exec("PRAGMA legacy_alter_table = ON");
     try {
       this.transaction(() => {
@@ -1650,6 +1677,13 @@ export class Store {
     }
     const receiving = this.receiving;
     this.journal.push(receiving?.eventId === env.eventId ? { rowid, threadId, originHost, originSeq, json, at: env.at, via: receiving.via } : { rowid, threadId, originHost, originSeq, json, at: env.at });
+    // #319 v18 §3.B.3: an event that carries its sender's position (a relay) still raises this
+    // Thread's high-water mark for that origin, or a later locally-numbered event would reuse it.
+    if (originSeq !== null) {
+      const key = `${threadId}\u0000${originHost}`;
+      const known = this.originSeqCache.get(key);
+      if (known === undefined || originSeq > known) this.originSeqCache.set(key, originSeq);
+    }
     // #319 v16 §3.3: on a Root, the Hosts this event makes relevant, in its own transaction: its
     // origin (a creation's is the creator), its assignments' targets and the parent Order's Host.
     if (this.threadHosts.enabled) {
@@ -1998,7 +2032,7 @@ export class Store {
         if (prior.json !== JSON.stringify(env)) throw new StorageConflict("event_conflict", `event ID conflict: ${env.eventId}`);
         duplicate = true;
       } else {
-        const seq = this.lastSeq(threadId) + 1;
+        const seq = this.cachedNextSeq(threadId);
         appendedSeq = seq;
         // Round 86: a relayed event arrives with its pair and keeps it; one we originate gets the
         // next position under the emitting Host. Either way the envelope is stamped, so the fan-out
@@ -2083,6 +2117,23 @@ export class Store {
     return row.n;
   }
 
+  /**
+   * #319 v18 §3.B.3: the next seq `appendEvent` will take, cached across appends. Only append
+   * advances it; every path that changes a Thread's rows outside append (import, delete, renumber)
+   * clears the cache, and so does any rollback (`dropQueued`). The daemon is the sole appender (it
+   * holds the writer lease), so no other process can take the seq this returns.
+   */
+  private cachedNextSeq(threadId: string): number {
+    const cached = this.seqCache.get(threadId);
+    if (cached !== undefined) {
+      this.seqCache.set(threadId, cached + 1);
+      return cached + 1;
+    }
+    const next = this.lastSeq(threadId) + 1;
+    this.seqCache.set(threadId, next);
+    return next;
+  }
+
   /** The seq of one event in a Thread, or undefined when it is not there. */
   seqOf(threadId: string, eventId: string): number | undefined {
     const row = this.db.prepare("SELECT seq FROM events WHERE thread_id = ? AND event_id = ?").get(threadId, eventId) as { seq: number } | undefined;
@@ -2107,7 +2158,18 @@ export class Store {
     // two extra conditions the planner fell back to scanning every index entry of the Thread, so this
     // read grew linearly with history and dominated append (measured 0.8 ms at 10k events, 4.9 ms at
     // 50k, against 0.013 ms with the predicate). The predicate belongs in the SQL, not only in the DDL.
-    return this.originSeqStart(threadId, originHost) + 1;
+    //
+    // #319 v18 §3.B.3: cached per (Thread, origin) and advanced here; only append reads it. A relayed
+    // event carries its sender's position and never advances this Host's counter.
+    const key = `${threadId}\u0000${originHost}`;
+    const cached = this.originSeqCache.get(key);
+    if (cached !== undefined) {
+      this.originSeqCache.set(key, cached + 1);
+      return cached + 1;
+    }
+    const next = this.originSeqStart(threadId, originHost) + 1;
+    this.originSeqCache.set(key, next);
+    return next;
   }
 
   /**
@@ -2344,6 +2406,9 @@ export class Store {
         imported++;
       }
       if (imported) this.mirrorFiles.set(threadId, file);
+      // #319 v18 §3.B.3: the import inserted rows under its own counter; the append cache must not
+      // hand out a seq the table already holds (a rollback clears it in `dropQueued` anyway).
+      if (imported) this.forgetAppendCache(threadId);
       return { imported, conflicts };
     });
   }
@@ -2969,6 +3034,8 @@ export class Store {
         delEvents.run(m.threadId);
         delEventAssignments.run(m.threadId);
         delJournalExport.run(m.threadId);
+        // #319 v18 §3.B.3: the Thread's rows are gone; a recreated Thread starts its seq over.
+        this.forgetAppendCache(m.threadId);
         // §4.5 (rev.9): an unfinished repair of the Thread goes with it.
         this.threadRepairs.removeThread(m.threadId);
         // Never touch files outside this home's sessions/ directory, whatever the metadata says.
