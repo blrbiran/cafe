@@ -1,5 +1,6 @@
 import { spawn, execFileSync } from "node:child_process";
-import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
@@ -70,9 +71,16 @@ export const preUpdateBackup = (home: string, to: string) => join(home, "backups
 export function backUpDatabase(home: string, to: string): string | undefined {
   const db = join(home, "cafe.db");
   if (!existsSync(db)) return undefined;
-  const dir = preUpdateBackup(home, to);
-  rmSync(dir, { recursive: true, force: true });
-  mkdirSync(dir, { recursive: true });
+  const preferred = preUpdateBackup(home, to);
+  mkdirSync(join(home, "backups"), { recursive: true });
+  let dir = preferred;
+  try {
+    mkdirSync(dir, { mode: 0o700 });
+  } catch (error) {
+    // A retry after migration must never destroy the only pre-migration copy.
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    dir = mkdtempSync(`${preferred}-`);
+  }
   for (const name of ["cafe.db", "cafe.db-wal", "cafe.db-shm"]) {
     const from = join(home, name);
     if (existsSync(from)) copyFileSync(from, join(dir, name));
@@ -305,23 +313,28 @@ export async function applyUpdate(opts: ApplyOptions): Promise<ApplyResult> {
 export async function rollbackUpdate(opts: { home: string; base: string; healthTimeoutMs?: number }): Promise<ApplyResult> {
   const { home, base, healthTimeoutMs = 30_000 } = opts;
   const state = readUpdateState(home);
-  // Older state files did not record the previous healthy release separately. Their last
-  // successful apply can name it if that release is still staged.
-  const latest = state.log.at(-1);
-  const legacyPrevious = latest?.action === "apply" && latest.ok && latest.to === state.current && latest.from !== state.current
-    && latest.from && existsSync(join(releasesDir(home), latest.from)) ? latest.from : undefined;
+  // Older state files did not record the previous healthy release separately. Ignore failed
+  // applies and same-version reinstalls, but never cross the previous successful rollback.
+  const lastRollback = state.log.findLastIndex((entry) => entry.action === "rollback" && entry.ok);
+  const earlierApply = state.log.slice(lastRollback + 1).findLast((entry) =>
+    entry.action === "apply" && entry.ok && entry.to === state.current && entry.from !== entry.to);
+  const from = earlierApply?.from;
+  const legacyPrevious = from && /^\d+\.\d+\.\d+[a-zA-Z0-9.+-]*$/.test(from)
+    && existsSync(join(releasesDir(home), from)) ? from : undefined;
   const back = state.previousGood ?? legacyPrevious ?? state.lastGood;
   if (!back || !existsSync(join(releasesDir(home), back))) throw new Error("no last-known-good release to roll back to");
   const before = await health(base);
-  // #319 v17 §3.E: a schema a release cannot open is refused up front, with the way back. The code
-  // alone cannot undo a migration; only the pre-update copy can (and only before new writes).
-  const schema = (before as { schema?: { version: number } } | undefined)?.schema?.version;
+  // The local database is authoritative, including while the daemon is stopped.
+  const schema = diskSchema(join(home, "cafe.db"));
   const target = targetSchema(join(releasesDir(home), back));
+  if (schema !== undefined && target === undefined) {
+    throw new Error(`schema_unknown: cannot verify that ${back} opens this database (schema ${schema}); no version was switched`);
+  }
   if (schema !== undefined && target !== undefined && target < schema) {
-    const backup = preUpdateBackup(home, state.current ?? back);
+    const backup = compatibleBackup(home, state.current ?? back, target);
     throw new Error(
       `schema_too_new: this database is at schema ${schema} and release ${back} opens at most ${target}; an older release cannot open it. ` +
-        `Restore the pre-update copy first${existsSync(join(backup, "cafe.db")) ? ` (${backup})` : " (none was taken — check cafe update status)"}, then run cafe update rollback.`,
+        (backup ? `A compatible pre-update copy is at ${backup}. Review writes made since this backup before restoring it.` : "No compatible pre-update copy was verified; keep the existing database and recover forward."),
     );
   }
   if (before) await stopDaemon(base);
@@ -330,11 +343,33 @@ export async function rollbackUpdate(opts: { home: string; base: string; healthT
   const hr = await waitHealthy(base, back, healthTimeoutMs);
   writeUpdateState(home, {
     current: back,
-    lastGood: back,
+    lastGood: hr.ok ? back : state.lastGood,
     updatedAt: Date.now(),
     log: logEntry(state, { at: Date.now(), action: "rollback", ok: hr.ok, from: before?.version, to: back, error: hr.error }),
   });
-  return { ok: hr.ok, from: before?.version, to: back, switched: true, health: hr, rolledBack: true };
+  return { ok: hr.ok, from: before?.version, to: back, switched: true, health: hr, rolledBack: hr.ok };
+}
+
+function diskSchema(file: string): number | undefined {
+  if (!existsSync(file)) return undefined;
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    return Number(db.prepare("PRAGMA user_version").get()!.user_version);
+  } finally {
+    db.close();
+  }
+}
+
+function compatibleBackup(home: string, migratedTo: string, target: number): string | undefined {
+  const dir = preUpdateBackup(home, migratedTo);
+  if (!existsSync(join(dir, "backup.json"))) return undefined;
+  try {
+    const schema = diskSchema(join(dir, "cafe.db"));
+    return schema !== undefined && schema <= target ? dir : undefined;
+  } catch {
+    // An incomplete or unreadable copy is not a recovery instruction.
+    return undefined;
+  }
 }
 
 /** The highest schema a staged release's CLI reports (`cafe schema-version`), or undefined. */

@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { PROTOCOL_VERSION } from "../packages/protocol/src/version.ts";
 import { applyUpdate, readUpdateState, rollbackUpdate, updateStatus } from "../packages/cli/src/update.ts";
@@ -86,6 +87,17 @@ async function setup() {
   return { home, work, port, base: `http://127.0.0.1:${port}` };
 }
 
+function setDiskSchema(home: string, version: number): void {
+  const db = new DatabaseSync(join(home, "cafe.db"));
+  try { db.exec(`PRAGMA user_version = ${version}`); } finally { db.close(); }
+}
+
+function diskSchema(path: string): number {
+  const db = new DatabaseSync(path, { readOnly: true });
+  try { return Number(db.prepare("PRAGMA user_version").get()?.user_version); } finally { db.close(); }
+}
+
+
 describe("controlled update (#27)", () => {
   it("applies a release, health-checks it, and records lastGood", async () => {
     const { home, work, base } = await setup();
@@ -121,10 +133,15 @@ describe("controlled update (#27)", () => {
     expect(s.log.some((e) => e.action === "apply" && !e.ok)).toBe(true);
   }, 30_000);
 
-  it("rolls back on demand to the previous healthy release", async () => {
+  it.each(["recorded", "legacy"])("rolls back on demand to the previous healthy release (%s state)", async (stateFormat) => {
     const { home, work, base } = await setup();
     await applyUpdate({ home, base, file: makeRelease(work, "0.0.1"), healthTimeoutMs: 8000 });
     await applyUpdate({ home, base, file: makeRelease(work, "0.0.2"), healthTimeoutMs: 8000 });
+    if (stateFormat === "legacy") {
+      const { previousGood: _omit, ...state } = readUpdateState(home);
+      state.log.push({ at: Date.now(), action: "apply", ok: false, from: "0.0.2", to: "0.0.3" });
+      writeFileSync(join(home, "update.json"), JSON.stringify(state));
+    }
     const r = await rollbackUpdate({ home, base, healthTimeoutMs: 8000 });
     expect(r.ok).toBe(true);
     expect(r.from).toBe("0.0.2");
@@ -136,26 +153,42 @@ describe("controlled update (#27)", () => {
   // can migrate it, and refuse a rollback whose release cannot open the current schema.
   it("copies cafe.db before switching releases, and refuses a rollback older than the schema", async () => {
     const { home, work, base } = await setup();
-    // A database the daemon's real start would have created; the fake release only needs it to exist.
-    writeFileSync(join(home, "cafe.db"), "pre-update bytes\n");
-    writeFileSync(join(home, "cafe.db-wal"), "wal\n");
+    // A genuine SQLite header so the offline preflight reads the same fact as daemon startup.
+    setDiskSchema(home, 4);
+    const before = readFileSync(join(home, "cafe.db"));
     const first = await applyUpdate({ home, base, file: makeRelease(work, "0.0.1", { schema: 4 }), healthTimeoutMs: 8000 });
     expect(first.ok).toBe(true);
     expect(first.backup).toBe(join(home, "backups", "0.0.1-pre-update"));
-    expect(readFileSync(join(first.backup!, "cafe.db"), "utf8")).toBe("pre-update bytes\n");
-    expect(readFileSync(join(first.backup!, "cafe.db-wal"), "utf8")).toBe("wal\n");
-    // The "database" now reads as schema 9 while lastGood opens at most 4: rollback is refused with the backup path.
-    const srv = (await import("node:http")).createServer((rep, res) => {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: true, version: "0.0.1", schema: { version: 9 } }));
-    });
-    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
-    const { port } = srv.address() as { port: number };
-    try {
-      await expect(rollbackUpdate({ home, base: `http://127.0.0.1:${port}`, healthTimeoutMs: 2000 })).rejects.toThrow(/older release cannot open it/);
-    } finally {
-      srv.close();
-    }
+    expect(readFileSync(join(first.backup!, "cafe.db"))).toEqual(before);
+    setDiskSchema(home, 9);
+    await expect(rollbackUpdate({ home, base, healthTimeoutMs: 2000 })).rejects.toThrow(/older release cannot open it/);
+  }, 30_000);
+
+  it("refuses to switch an offline migrated home to an older schema", async () => {
+    const { home, work, base } = await setup();
+    await applyUpdate({ home, base, file: makeRelease(work, "0.0.1", { schema: 8 }), healthTimeoutMs: 8000 });
+    setDiskSchema(home, 8);
+    await applyUpdate({ home, base, file: makeRelease(work, "0.0.2", { schema: 12 }), healthTimeoutMs: 8000 });
+    setDiskSchema(home, 12);
+    await fetch(`${base}/api/shutdown`, { method: "POST" });
+    await waitFor(async () => !(await updateStatus(home, base)).running);
+    await expect(rollbackUpdate({ home, base, healthTimeoutMs: 8000 })).rejects.toThrow(/schema 12.*only|schema 12.*at most 8/);
+    expect((await updateStatus(home, base)).currentTarget).toBe(join(home, "releases", "0.0.2"));
+    expect(readUpdateState(home)).toMatchObject({ current: "0.0.2", lastGood: "0.0.2", previousGood: "0.0.1" });
+  }, 30_000);
+
+  it("keeps the pre-migration backup when the target package is reapplied", async () => {
+    const { home, work, base } = await setup();
+    await applyUpdate({ home, base, file: makeRelease(work, "0.0.1", { schema: 8 }), healthTimeoutMs: 8000 });
+    setDiskSchema(home, 8);
+    const next = makeRelease(work, "0.0.2", { schema: 12 });
+    const migration = await applyUpdate({ home, base, file: next, healthTimeoutMs: 8000 });
+    setDiskSchema(home, 12);
+    const repeat = await applyUpdate({ home, base, file: next, healthTimeoutMs: 8000 });
+    expect(repeat.backup).not.toBe(migration.backup);
+    expect(diskSchema(join(migration.backup!, "cafe.db"))).toBe(8);
+    expect(diskSchema(join(repeat.backup!, "cafe.db"))).toBe(12);
+    await expect(rollbackUpdate({ home, base, healthTimeoutMs: 8000 })).rejects.toThrow(migration.backup!);
   }, 30_000);
 
   it("rejects a bad package name, a wrong checksum and a protocol mismatch", async () => {
