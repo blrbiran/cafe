@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -95,6 +95,36 @@ it("releases ownership when config parsing fails", async () => {
   configure(dir);
   const running = await runDaemon(opts);
   await running.stop();
+});
+
+it("restores saved Supervisor state using one business connection per daemon start", async () => {
+  const dir = home();
+  configure(dir);
+  const spec = { dir: join(dir, "absent-worker"), bin: join(dir, "absent-runtime") };
+  writeFileSync(join(dir, "baristas.json"), JSON.stringify([spec]));
+  const businessDb = join(realpathSync(dir), "cafe.db");
+  const connections = new Set<DatabaseSync>();
+  const prepare = DatabaseSync.prototype.prepare;
+  const track = vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(function (this: DatabaseSync, sql) {
+    if (this.location() === businessDb) connections.add(this);
+    return prepare.call(this, sql);
+  });
+  try {
+    for (let i = 0; i < 2; i++) {
+      connections.clear();
+      const running = await runDaemon({ home: dir, port: 0, bind: "127.0.0.1", log: () => {} });
+      try {
+        expect(running.daemon.supervisor?.list().map((worker) => worker.dir)).toEqual([spec.dir]);
+        expect(running.daemon.store.state.list("barista_specs")).toEqual([spec]);
+        expect(connections.size).toBe(1);
+      } finally {
+        await running.stop();
+      }
+      expect(existsSync(join(dir, "daemon.lock"))).toBe(false);
+    }
+  } finally {
+    track.mockRestore();
+  }
 });
 
 it.each(["database", "operator key"] as const)("closes initialized SQLite connections when startup rejects its %s", async (fault) => {
