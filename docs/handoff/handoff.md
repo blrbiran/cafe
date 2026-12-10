@@ -263,6 +263,16 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 106 — #319 v20：A0 写路径基线、C1 报告宽限期、B 评审后未合入
+
+- **接手入口。** 读 [v20 总纲](../superpowers/specs/2026-12-10-cafe-architecture-master-plan-v20-design.md)、[A0 证据](../superpowers/specs/2026-12-10-cafe-v20-a0-evidence.md)、[A0 / C1 实施计划](../superpowers/plans/2026-12-10-cafe-v20-a0-c1.md)。阶段提交留在 `round-106`，本轮未达到完整交付门槛，未合入 `main`、未推送。用 `git status`、`git log --oneline --grep '#319'` 与 `git rev-list --left-right --count main...origin/main` 核对，不以交接提交的 HEAD 当作产品版本。仍是协议 7、schema 12；未重启正式 daemon、未碰生产数据。
+- **用户已定。** 只面向展示的列表/快照能接受新建/关闭后几十到一百多毫秒的声明滞后；精确 Order、详情、权限、澄清、级联取消与恢复不能读滞后状态。升级已迁移、候选未健康，停写，保留当前库、WAL 和旧快照，持久化「待恢复」；禁止自动恢复旧快照或让打不开该 schema 的旧包继续服务。性能 > 技术债少 > 算法好 > 好维护 > 代码量少；100× 和代码减半不设硬门。
+- **A0 证据。** 原产品两轮隔离三 Host 基线 182.667 / 182.642 页/单，均 1,400 事件、1,987 COMMIT、原样重放零错误；第二轮按 Host、按事务内容均对上 21,917 WAL 帧。创建/关闭事务分别 24.25 / 19.29 页/次，留一指标不能叠加或作可节省量。恢复仍依赖同步 open Thread 索引；`?parent=` 还用于澄清与是否取消。未改事务、schema 或读可见性。下一步先补可重复的读侧全矩阵，拿真正等价的候选验证读写工作量和「已提交、投影前崩溃」；没有证据不删索引、不重做 COMMIT。
+- **C1 已提交到分支。** `stepReportGrace` 共用时钟推进、过期和重置，CLI 保留子单/澄清与取消策略，MCP 仍以任务状态和总预算判断。合同测试红→绿，两位独立代码评审无阻断项。一次 poll 只采一次当前时刻；首次观察不会因旧的两次取时跨越极短窗口而立即过期。Connector 报告仍未做，须另设计超时后报告、持久待发进度、崩溃后分块去重和旧 outbox/回退兼容。
+- **B 还缺可实施的独立规格。** 总纲独立评审要求：统一可恢复的维护互斥，实际写入口及旧版能力的停写证明，按包代际/启动实例授权交接，SQLite 一致备份重开对账，同版本保留旧包，健康/恢复判定绑定同一实例。原型先写后评审；试验中的维护标记、候选仅凭版本放行、备份和切换流程不能证明上述条件，升级用例最后一轮仍有 2 个备份断言失败。原型仅留本地 stash（按 `round-106 B exploratory updater: UNSAFE, do not merge` 查），不应用到产品分支。恢复快照不是自动流程；先写 B 的测试矩阵与单独 spec，经独立评审后才开始正式实现。
+- **验证与延期。** 关联 75 项、typecheck 通过；`npm test` 首轮 2,145 过、2 跳过、1 失败：`log-orphan.test.ts` 的「第二块后断开并续修」等 5 s 超时；单文件重跑 23/23，runner 最终 exit 0、真实失败 0、间歇失败 1。诊断日志另留本地 stash，未进提交。未跑真实发行包升级演练、第二台 Host 长期收敛或本机 pi/omp 安装态探针。
+- **Dogfooding 台账建议。** #319 继续进行。登记 CLI/MCP 宽限期合并和 A0 写页证据，但不标记升级回退、展示投影或 Connector 报告完成。下一轮专项验收：真实包迁移失败后停写与旧快照保留、精确读/恢复不受展示滞后影响、迟到报告至少可持久重驱。真实第二台 Host 和其他 issue 的专项复测仍在架构切片之后。
+
 ### Round 105 — #319 v19：视图/Root 查询切片、即时 relay 规则、测试拆分、升级演练
 
 - **接手入口。** 用户选定机制收敛为主，先完成小切片，再靠已证实的边界局部拆分。优先级是性能、技术债、算法、可维护性、代码量。代码减半与热点 100× 是探索目标。读 [v19 总纲](../superpowers/specs/2026-12-10-cafe-architecture-master-plan-v19-design.md) 与 [实施计划](../superpowers/plans/2026-12-10-cafe-v19-plan.md)。代码仍是协议 7、schema 12；用 `git log --oneline --grep '#319'` 与 `git rev-list --left-right --count main...origin/main` 查现场。
