@@ -4713,7 +4713,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         try {
           const resolved = this.resolveRelayRef(item);
           if (!resolved) {
-            if (!this.store.pendingRelays.stage(item)) this.log(`relay-ref for ${item.assignmentId} dropped: pending_relays is full`);
+            if (!this.store.pendingRelays.stage(item, peer.hostIdentity?.hostId)) this.log(`relay-ref for ${item.assignmentId} dropped: pending_relays is full`);
             continue;
           }
           accept(item, resolved.proof, resolved.order);
@@ -4789,6 +4789,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       try {
         const resolved = this.resolveRelayRef(pending);
         if (!resolved) continue;
+        // Keep the link's owner check across the wait: only the Order's owning Host may relay it.
+        if (pending.senderHostId && resolved.proof.ownerHostId !== pending.senderHostId) {
+          this.store.pendingRelays.remove(pending.assignmentId);
+          this.log(`pending relay ${pending.assignmentId} dropped: sender is not the owner`);
+          continue;
+        }
         this.store.pendingRelays.remove(pending.assignmentId);
         const ours = pending.targetHostId === this.assignmentTargetHostId(this.host);
         if (ours) {

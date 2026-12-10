@@ -154,4 +154,24 @@
 
 ## 6. as built 与实测
 
-（实现后回填：每批的提交、门禁结果、实测数字。）
+### 6.1 提交（main 上，每批一笔）
+
+| 批 | 提交 | 内容 |
+| --- | --- | --- |
+| A | `c262900` | 运维度量：COMMIT 延迟直方图、内存、磁盘采样、backlog、按路由的 HTTP 延迟；`/api/health` 带廉价半份，`/api/metrics` 带全量 |
+| B1 | `78fdc66` | 删除 `threads_closed_activity`（schema v9），gate:pages **−1.65%** |
+| B2 | `f1dd241` | `history()` 走单一 partial 索引（schema v10）：5,000 条回复 **111.9 ms → 0.29 ms**；该提交单独 +2.70% 写页（评审门槛超限，见 §6.2） |
+| B3 | `112df69` | append 的 seq/origin 位置缓存（纯 CPU；页数不变） |
+| C | `69db122` | contentless FTS（schema v11），gate:pages **−0.67%** |
+| B4 | `da8c7f2` | Web 长对话缓冲上限 2,000 + 截断提示 |
+| B5 | `16974ff` | `isOpenStatus` 收口（protocol/status，无 zod）+ event-columns Set 提升 |
+| B6 | `1f505a9` | HTTP 视图类型进 `@cafe/protocol/views`，daemon 的 `snapshotView()`/`thread()` 用同一类型 |
+| E1 | `f44eca8` | 测试 worker 下限随核数缩放（高负载时 2 → 3 起步） |
+| F | `7025ee8` | 协议 7：Root 中转 relay 只带引用 + 按 Host 批量；直连保留正文；`pending_relays`（schema v12）等待与重放 |
+
+### 6.2 门禁
+
+- **累积写页（vs Round 103 main `ec855a6b6`）**：182.333 → 182.917 pages/Order（**+0.32%**，门槛 +1%）——通过。单独看 B2 的提交对父提交是 +2.70%：评审的 +1% 是每批门槛，这一批用一次有意的索引换 386× 的追问读；累积值在门槛内，记录在此而不是隐藏。
+- `history()`：5,000 条回复探针 111.88 ms → 0.29 ms。
+- 全量门禁见 §6.3（本轮结束前跑全量 `npm test`、`test:stress`、`routing:eval`、`gate:release`、web check+build）。
+- **未做**：§3.D 的结构切片（`ViewDeps` 查询/视图整块抽取、Root/子 RPC 合并、server 路由校验 helper）与 §3.E 的测试合并/减 sleep，留到下一轮；本轮优先完成了性能与协议批。`findLastEvent` 仍有测试引用，未删。

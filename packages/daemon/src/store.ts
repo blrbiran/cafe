@@ -758,7 +758,8 @@ export class Store {
         deadline_at INTEGER,
         body TEXT,
         history TEXT,
-        staged_at INTEGER NOT NULL
+        staged_at INTEGER NOT NULL,
+        sender_host_id TEXT
       );
       CREATE INDEX IF NOT EXISTS pending_relays_thread ON pending_relays(thread_id, order_id);
     `);
@@ -2810,15 +2811,10 @@ export class Store {
   }
 
   /**
-   * The latest matching events, in chronological order. The predicate is an arbitrary function, so
-   * SQL narrows the candidates by Thread (and by type when the caller can supply one) and the filter
-   * runs in memory. This is the one read whose cost is not constant.
-   */
-  /**
    * #319 v18 §3.B.2: the last `limit` "turn" rows of a Thread — its creations/replacements, the
    * accepted answers and final operator overrides — oldest first, hydrated. Exactly the rows
-   * `history()` returns as prompt context, answered from three partial indexes (schema v10) instead
-   * of decoding every reply of a long Thread. `readMatchingEvents` above remains the general form for
+   * `history()` returns as prompt context, answered from one partial index (schema v10) instead of
+   * decoding every reply of a long Thread. `readMatchingEvents` below remains the general form for
    * predicates that cannot be indexed.
    */
   readHistoryEvents(file: string, limit: number): ThreadEnvelope[] {
@@ -2836,6 +2832,11 @@ export class Store {
     return events;
   }
 
+  /**
+   * The latest matching events, in chronological order. The predicate is an arbitrary function, so
+   * SQL narrows the candidates by Thread (and by type when the caller can supply one) and the filter
+   * runs in memory. This is the one read whose cost is not constant.
+   */
   readMatchingEvents(file: string, limit: number, matches: (env: ThreadEnvelope) => boolean, types?: readonly string[]): ThreadEnvelope[] {
     if (limit <= 0) return [];
     const threadId = this.requireThreadId(file);

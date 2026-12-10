@@ -46,13 +46,13 @@ export function textHash(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
-/** The columns for one envelope. The single source of truth for the mapping. */
 /** #319 v18 §3.B.5: built once; the per-event call used to allocate a Set every time. */
 const AGENT_EVENTS = new Set([
   "order.delivered", "order.acked", "order.heartbeat", "order.replied", "order.final-accepted",
   "order.reported", "order.declined", "order.dispatch-failed", "order.failed",
 ]);
 
+/** The columns for one envelope. The single source of truth for the mapping. */
 export function eventColumns(env: ThreadEnvelope): EventColumns {
   const event = env.event as Record<string, unknown> & { type: string };
   const type = event.type;

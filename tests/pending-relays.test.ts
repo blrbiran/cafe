@@ -29,8 +29,8 @@ describe("pending relay targets (#319 v18 §3.F)", () => {
   it("stages, returns in order, and removes", () => {
     const p = table();
     expect(p.isEmpty()).toBe(true);
-    expect(p.stage(item("s1"), 1000)).toBe(true);
-    expect(p.stage(item("s2", { body: "target text", history: [{ from: "cli@h1", role: "customer", text: "q" }] }), 1001)).toBe(true);
+    expect(p.stage(item("s1"), undefined, 1000)).toBe(true);
+    expect(p.stage(item("s2", { body: "target text", history: [{ from: "cli@h1", role: "customer", text: "q" }] }), undefined, 1001)).toBe(true);
     expect(p.isEmpty()).toBe(false);
     expect(p.count()).toBe(2);
     const taken = p.takeFor("t", "o");
@@ -45,8 +45,8 @@ describe("pending relay targets (#319 v18 §3.F)", () => {
 
   it("replaces a resent item instead of duplicating it", () => {
     const p = table();
-    p.stage(item("s1"), 1000);
-    p.stage(item("s1", { body: "newer" }), 2000);
+    p.stage(item("s1"), undefined, 1000);
+    p.stage(item("s1", { body: "newer" }), undefined, 2000);
     expect(p.count()).toBe(1);
     expect(p.takeFor("t", "o")[0]).toMatchObject({ body: "newer", stagedAt: 2000 });
   });

@@ -16,6 +16,8 @@ export const PENDING_RELAYS_MAX = 20_000;
 
 export interface PendingRelay extends RelayRefItem {
   stagedAt: number;
+  /** The authenticated Host that sent the frame (TLS links); absent on a plaintext link. */
+  senderHostId?: string;
 }
 
 export class PendingRelays {
@@ -37,24 +39,24 @@ export class PendingRelays {
   }
 
   /** Stage one item (idempotent by assignment: a resent frame replaces the earlier copy). */
-  stage(item: RelayRefItem, now = Date.now()): boolean {
+  stage(item: RelayRefItem, senderHostId?: string, now = Date.now()): boolean {
     if (this.isEmpty()) this.empty = false;
     const count = (this.db.prepare("SELECT COUNT(*) AS n FROM pending_relays").get() as { n: number }).n;
     const existing = this.db.prepare("SELECT 1 FROM pending_relays WHERE assignment_id = ?").get(item.assignmentId);
     if (!existing && count >= PENDING_RELAYS_MAX) return false;
     this.db.prepare(`INSERT INTO pending_relays(
         assignment_id, thread_id, order_id, agent_id, target_host_id, owner_host_id,
-        order_created_event_id, assignment_event_id, deadline_at, body, history, staged_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        order_created_event_id, assignment_event_id, deadline_at, body, history, staged_at, sender_host_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(assignment_id) DO UPDATE SET
         thread_id = excluded.thread_id, order_id = excluded.order_id, agent_id = excluded.agent_id,
         target_host_id = excluded.target_host_id, owner_host_id = excluded.owner_host_id,
         order_created_event_id = excluded.order_created_event_id, assignment_event_id = excluded.assignment_event_id,
         deadline_at = excluded.deadline_at, body = excluded.body, history = excluded.history,
-        staged_at = excluded.staged_at`).run(
+        staged_at = excluded.staged_at, sender_host_id = excluded.sender_host_id`).run(
       item.assignmentId, item.threadId, item.orderId, item.agentId, item.targetHostId, item.ownerHostId,
       item.orderCreatedEventId, item.assignmentEventId, item.deadlineAt ?? null, item.body ?? null,
-      item.history ? JSON.stringify(item.history) : null, now,
+      item.history ? JSON.stringify(item.history) : null, now, senderHostId ?? null,
     );
     return true;
   }
@@ -72,6 +74,7 @@ export class PendingRelays {
       ...(row.body !== null ? { body: String(row.body) } : {}),
       ...(row.history !== null ? { history: JSON.parse(String(row.history)) } : {}),
       stagedAt: Number(row.staged_at),
+      ...(row.sender_host_id !== null ? { senderHostId: String(row.sender_host_id) } : {}),
     }));
   }
 

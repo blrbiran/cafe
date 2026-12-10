@@ -455,6 +455,16 @@ cafe doctor
 
 Changing the Node version (or moving the repo) invalidates the absolute paths recorded by `cafe daemon install`, `cafe mcp install` and `cafe claude install`; run them again. In a container or behind NAT, set `advertise` to an address the Root can reach. Running pi / omp sessions keep their old extension until the host restarts.
 
+### Upgrading to protocol 7
+
+This release raises the wire protocol from 6 to 7 and moves `cafe.db` from schema 8 to schema 12. A Root-mediated relay (`order/relay`) now travels as `order/relay-ref`: one frame per receiving Host, naming the creation and assignment rows the receiver already has through the v16 log instead of copying them, with each target's own `body`/`history` only when the router split the question. A target whose proof has not applied yet waits in `pending_relays` and is delivered when the proof commits. Direct links (Root offline) still carry the full Order. Alongside it: the unused `threads_closed_activity` index is dropped; the prompt history reads through one partial index instead of paging the Thread; the append seq/origin counters are cached; the search index is contentless (the FTS table no longer stores a second copy of the text); and `/api/health`/`/api/metrics` carry COMMIT latency, memory, disk and the staged-event backlog.
+
+1. Install the new release on every Host — the Root and every child — and on every machine that runs the CLI or a Connector: `npm i -g @blrbiran/cafe@<version>`.
+2. Back up each Home while its daemon is stopped (`cafe daemon stop`, copy `cafe.db` and its `-wal`/`-shm`). `cafe update apply` does this into `~/.cafe/backups/<version>-pre-update/`.
+3. Restart the daemon on each Host, the Root first. Its first start migrates `cafe.db` to schema 12; existing Threads are re-indexed for search by the ordinary bounded backfill, so search over old Threads may be briefly incomplete after the upgrade.
+4. Restart every pi / omp (TUI) session and reload every Web tab: the protocol is refused unless both sides are 7.
+5. Check `cafe daemon status` on the Root: every Host on the same version, and `schema: v12`.
+
 ### Upgrading to protocol 6
 
 This release raises the wire protocol from 5 to 6 and moves `cafe.db` to schema 8: an accepted final answer (`order.final-accepted`) is recorded and shipped as a reference to the reply it accepts (`replyEventId`) instead of a second copy of its text; a deleted Thread's tombstone records why it was deleted; and the derived `events_totals` table went (its per-event trigger was 6% of the write pages; `/api/metrics` aggregates on demand). A person's delete (Web/CLI `cafe thread <id> --rm`) now refuses late rows of the Orders that existed then, instead of repairing the conversation back; a retention prune still repairs back. A Host on protocol 6 refuses a peer on any other protocol with `protocol_mismatch`, and `cafe update apply` will not install a release on a different protocol, so everything upgrades together, by hand:
