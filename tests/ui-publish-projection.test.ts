@@ -49,7 +49,7 @@ describe("one UI projection per publication", () => {
 
     const tabs = [await uiPeer(d.addr), await uiPeer(d.addr), await uiPeer(d.addr)];
     // Round 85: the derivation reads `clarificationAnswer` from the SQL authority rather than the
-    // journal scan, so that named query is the observable "one derivation" instead of findLastEvent.
+    // journal scan, so that named query is the observable "one derivation".
     const derive = vi.spyOn(d.daemon.facts, "clarificationAnswer");
     // A late report persists after close and never replays dependents, so every read in this
     // synchronous window belongs to the UI derivation.
@@ -85,7 +85,6 @@ describe("one UI projection per publication", () => {
     const meta = d.daemon.thread(res.threadId)!.meta;
     meta.clarification = { orderId: res.orderId, question: "which syntax?" };
     meta.turns = 1;
-    const derive = vi.spyOn(d.daemon.store, "findLastEvent");
     d.daemon.recordEvent({
       eventId: "ui-proj-zero-report",
       threadId: res.threadId,
@@ -94,8 +93,6 @@ describe("one UI projection per publication", () => {
       at: Date.now(),
       event: { type: "order.reported", agentId: b.rec.agentId, text: "late result" },
     } as ThreadEnvelope);
-    expect(derive).not.toHaveBeenCalled();
-    derive.mockRestore();
   });
 
   it("keeps meta off a live-only push when the Thread has no projection", async () => {

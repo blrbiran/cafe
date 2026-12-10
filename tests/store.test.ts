@@ -104,9 +104,9 @@ describe("Store", () => {
     const file = join(home, "sessions", "last.jsonl");
     writeFileSync(file, Array.from({ length: 50 }, (_, i) => JSON.stringify(env(i))).join("\n") + "\n");
     store.importJournal(file);
-    expect(store.findLastEvent(file, (e) => e.at % 7 === 0)?.eventId).toBe("E49");
-    expect(store.findLastEvent(file, (e) => e.at < 3)?.eventId).toBe("E2");
-    expect(store.findLastEvent(file, () => false)).toBeUndefined();
+    expect(store.readMatchingEvents(file, 1, (e) => e.at % 7 === 0)[0]?.eventId).toBe("E49");
+    expect(store.readMatchingEvents(file, 1, (e) => e.at < 3)[0]?.eventId).toBe("E2");
+    expect(store.readMatchingEvents(file, 1, () => false)).toEqual([]);
   });
 
   it("imports complete CJK and emoji text at each interior UTF-8 block boundary", () => {
@@ -139,7 +139,7 @@ describe("Store", () => {
       expect(store.readEventsSince(file, 0)).toEqual(expected);
       expect(store.readEventsPage(file, expected.length).events).toEqual(expected);
       expect(store.readOrderEvents(file, "O")).toEqual(expected);
-      expect(store.findLastEvent(file, (e) => e.eventId === "E1")).toEqual(reply(text));
+      expect(store.readMatchingEvents(file, 1, (e) => e.eventId === "E1")[0]).toEqual(reply(text));
     };
     try {
       for (const character of ["问", "🙂"]) {

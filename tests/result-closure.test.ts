@@ -110,7 +110,7 @@ it("keeps a pre-creation final as metadata evidence, not as a reply", async () =
 });
 
 // Round 82: one exact historical read used to run two independent reverse scans for its markers.
-// Count the work, not the clock: the merged store call replaces both findLastEvent predicates.
+// Count the work, not the clock: the merged store call replaces both former reverse scans.
 it("resolves an exact historical Order with one merged marker read", async () => {
   const d = await startDaemon("exact-markers", { mode: "root" });
   cleanup.push(d.stop);
@@ -125,15 +125,12 @@ it("resolves an exact historical Order with one merged marker read", async () =>
   await waitFor(() => d.daemon.closingEvent(second.threadId, second.orderId)?.event.type === "order.closed");
 
   const daemon = d.daemon as unknown as { taskOrderMeta: (t: string, o: string) => ThreadMeta | undefined };
-  const lastEvent = vi.spyOn(d.daemon.store, "findLastEvent");
   const markers = vi.spyOn(d.daemon.store, "readOrderResultMarkers");
   try {
     expect(daemon.taskOrderMeta(second.threadId, first.orderId)).toMatchObject({ orderId: first.orderId, status: "done", reportedOrderId: undefined });
+    // One merged marker read replaces the two former reverse scans.
     expect(markers).toHaveBeenCalledTimes(1);
-    // The merged read replaces both former findLastEvent predicates at this call site.
-    expect(lastEvent).not.toHaveBeenCalled();
   } finally {
-    lastEvent.mockRestore();
     markers.mockRestore();
   }
 });

@@ -2874,19 +2874,6 @@ export class Store {
     return env ? this.hydrate(env) : undefined;
   }
 
-  /** The newest event matching `match`, newest first; stops at the first hit. */
-  findLastEvent(file: string, match: (env: ThreadEnvelope) => boolean): ThreadEnvelope | undefined {
-    const threadId = this.requireThreadId(file);
-    const rows = this.db.prepare("SELECT json FROM events WHERE thread_id = ? ORDER BY seq DESC").all(threadId) as { json: string }[];
-    for (const row of rows) {
-      const parsed = parseEnvelope(row.json);
-      if (!parsed) continue;
-      const env = this.hydrate(parsed);
-      if (match(env)) return env;
-    }
-    return undefined;
-  }
-
   /** Exact event ID; a primary-key lookup inside this Thread. */
   findEventById(file: string, eventId: string): ThreadEnvelope | undefined {
     const threadId = this.requireThreadId(file);
