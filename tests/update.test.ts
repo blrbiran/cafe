@@ -121,11 +121,13 @@ describe("controlled update (#27)", () => {
     expect(s.log.some((e) => e.action === "apply" && !e.ok)).toBe(true);
   }, 30_000);
 
-  it("rolls back on demand to lastGood", async () => {
+  it("rolls back on demand to the previous healthy release", async () => {
     const { home, work, base } = await setup();
     await applyUpdate({ home, base, file: makeRelease(work, "0.0.1"), healthTimeoutMs: 8000 });
+    await applyUpdate({ home, base, file: makeRelease(work, "0.0.2"), healthTimeoutMs: 8000 });
     const r = await rollbackUpdate({ home, base, healthTimeoutMs: 8000 });
     expect(r.ok).toBe(true);
+    expect(r.from).toBe("0.0.2");
     expect(r.to).toBe("0.0.1");
     expect((await updateStatus(home, base)).running?.version).toBe("0.0.1");
   }, 30_000);

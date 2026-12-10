@@ -27,6 +27,8 @@ export interface UpdateLogEntry {
 export interface UpdateState {
   current?: string;
   lastGood?: string;
+  /** The managed release that was healthy before the current successful apply. */
+  previousGood?: string;
   pending?: string;
   updatedAt: number;
   log: UpdateLogEntry[];
@@ -271,7 +273,8 @@ export async function applyUpdate(opts: ApplyOptions): Promise<ApplyResult> {
     startRelease(home, to);
     const hr = await waitHealthy(base, to, healthTimeoutMs);
     if (hr.ok) {
-      writeUpdateState(home, { current: to, lastGood: to, updatedAt: Date.now(), log: logEntry(state, { at: Date.now(), action: "apply", ok: true, from, to }) });
+      const previousGood = state.lastGood === to ? state.previousGood : state.lastGood;
+      writeUpdateState(home, { current: to, lastGood: to, previousGood, updatedAt: Date.now(), log: logEntry(state, { at: Date.now(), action: "apply", ok: true, from, to }) });
       return { ok: true, from, to, switched: true, health: hr, rolledBack: false, drained, ...(backup ? { backup } : {}), warning };
     }
 
@@ -284,6 +287,7 @@ export async function applyUpdate(opts: ApplyOptions): Promise<ApplyResult> {
       writeUpdateState(home, {
         current: back,
         lastGood: state.lastGood ?? back,
+        previousGood: state.previousGood,
         updatedAt: Date.now(),
         log: logEntry(state, { at: Date.now(), action: "apply", ok: false, from, to, error: hr.error }),
       });
@@ -301,7 +305,12 @@ export async function applyUpdate(opts: ApplyOptions): Promise<ApplyResult> {
 export async function rollbackUpdate(opts: { home: string; base: string; healthTimeoutMs?: number }): Promise<ApplyResult> {
   const { home, base, healthTimeoutMs = 30_000 } = opts;
   const state = readUpdateState(home);
-  const back = state.lastGood;
+  // Older state files did not record the previous healthy release separately. Their last
+  // successful apply can name it if that release is still staged.
+  const latest = state.log.at(-1);
+  const legacyPrevious = latest?.action === "apply" && latest.ok && latest.to === state.current && latest.from !== state.current
+    && latest.from && existsSync(join(releasesDir(home), latest.from)) ? latest.from : undefined;
+  const back = state.previousGood ?? legacyPrevious ?? state.lastGood;
   if (!back || !existsSync(join(releasesDir(home), back))) throw new Error("no last-known-good release to roll back to");
   const before = await health(base);
   // #319 v17 §3.E: a schema a release cannot open is refused up front, with the way back. The code
@@ -309,7 +318,7 @@ export async function rollbackUpdate(opts: { home: string; base: string; healthT
   const schema = (before as { schema?: { version: number } } | undefined)?.schema?.version;
   const target = targetSchema(join(releasesDir(home), back));
   if (schema !== undefined && target !== undefined && target < schema) {
-    const backup = preUpdateBackup(home, back);
+    const backup = preUpdateBackup(home, state.current ?? back);
     throw new Error(
       `schema_too_new: this database is at schema ${schema} and release ${back} opens at most ${target}; an older release cannot open it. ` +
         `Restore the pre-update copy first${existsSync(join(backup, "cafe.db")) ? ` (${backup})` : " (none was taken — check cafe update status)"}, then run cafe update rollback.`,
