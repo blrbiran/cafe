@@ -263,6 +263,17 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 108 — #319 v20：Home 变更互斥、协议契约与升级接管边界
+
+- **接手。** 先读 [v20 总纲 §8](../superpowers/specs/2026-12-10-cafe-architecture-master-plan-v20-design.md#8-round-108-取舍与完成条件)，核对 `git log --oneline --grep '#319'` 和 `git rev-list --left-right --count main...origin/main`。协议 7、schema 12。C1、A0、A1 和 B1a 的原验收见下节。
+- **B1b 首片。** `update apply|rollback` 与 `connector install|remove` 共用每 Home 一个 SQLite sidecar 锁。锁与 daemon 长租约独立，旧 `update.lock` 存在时报路径并保留。目标包准备和版本探针在隔离目录，Discord 自动依赖安装在独立 prefix，持锁父进程才发布。保持发布包和源码入口的正常行为，修复相对 Home 的回退探针问题。[规格](../superpowers/specs/2026-12-11-cafe-v20-b1b-b2a-maintenance-lock-design.md)
+- **B2 评审决定。** 简化 B2a 方案撤回。只读健康响应无法证明选中包代际、接单准入和连续停写。若候选与普通启动共用一个简单停写开关，恢复会被自己的守卫挡住。下一片按父规格做一次启动交接和持久恢复，备份可走模块级 `node:sqlite.backup()`，先过隔离演练，再验旧同用户入口与真实 macOS/Linux job。现有 detached launcher、服务 install/uninstall 的跨 Home job 互斥，以及已迁移但未健康后的保库停写仍待交付。
+- **C2。** `Methods` 收拢精确 Order 与 Host 就绪的七个既有线值，指派收件、连接关闭与超时复用 RPC 错误常量。内部能力判断用已有 `Feature`，外部未知值兼容。Connector 迟到报告按原计划延期。报告投递需要独立的持久进度和逐块去重方案。[规格](../superpowers/specs/2026-12-11-cafe-v20-c2-wire-contract-design.md)
+- **实包验证。** 本轮最终构建的两个同协议包以 0.2.0 → 0.2.1 → 0.2.0 在隔离 Home 完成 apply 和手动 rollback，逐次核对 health、schema 12、订单恢复和 snapshot。另一次故障注入用真实 Connector 安装入口阻塞准备子进程：四入口同 Home 互斥，别名互斥，不同 Home 可同时写。SIGKILL 父进程后子进程继续，只写隔离区，同 inode 可重取，目标 Home 未发布目录或业务库，旧 `update.lock` 原样保留。先前源码关联验证 44 项，配置与缓存修订后相关用例 25 项，最终 typecheck 通过。
+- **门禁。** 最终 `npm test`：365 文件，2,155 通过、2 跳过，无失败或重跑；typecheck 通过。`log-orphan` 仍登记为基线间歇问题。不改生产 Home，不重启生产服务，不发布 npm。未改业务写事务或索引，未重跑写页对照。
+- **取舍。** 精确 Order、详情、权限、澄清、取消和恢复以已提交事实为准。展示列表/快照的短滞后已批准，仍未启用。频道汇总 TEMP、窄 JSON、读 worker、COMMIT 重调、宽行纵拆和纯文件拆分维持搁置。代码减半和热点 100× 继续按具体负载观察。
+- **Dogfooding 台账建议。** #319 保持进行中。登记 C1、A0、A1、B1a 已交付，以及 B1b 四入口互斥和实包验收范围、C2 线值收敛。整体写路径优化、服务 job 互斥、旧入口隔离、B2 迁移后失败停写均未验收。真实第二台 Host 和其它专项仍延期，外部台账保持只读。
+
 ### Round 107 — #319 v20：基线合入、任务视图与写者边界
 
 - **基线。** Round 106 的 A0 写侧证据、C1 宽限期收敛已合入并推送。协议 7 / schema 12。用 `git log --oneline --grep '#319'` 和 `git rev-list --left-right --count main...origin/main` 查当前版本关系。请勿把交接提交当作运行版本。

@@ -20,8 +20,8 @@ Older wire callers still use the same literals. Timeout keeps its liveness behav
 
 ### Task 1: Register and reuse existing wire values
 
-- [ ] Pin the protocol 7 literals in `tests/versions.test.ts` and confirm the new registry entries are presently absent.
-- [ ] Extend `Methods` in `packages/protocol/src/index.ts`. Use the values in `client.ts` and `daemon.ts` without moving handlers or sends.
-- [ ] Add `RpcCodes` to `peer.ts` with `assignmentPending`, `timeout`, and `closed`. Reuse them in the producers, assignment retry, client liveness and replication handling. Keep `RpcError.code` as `string`.
-- [ ] Use `Feature` in the private client negotiation and CLI `requireFeature`; retain public `supports(string)`.
-- [ ] Verify typecheck, exact result and cancel, assignment receipt recovery, TLS enrollment and record classification tests. Request independent review before merge.
+- [x] Pin the protocol 7 literals in `tests/versions.test.ts` and confirm the new registry entries are presently absent.
+- [x] Extend `Methods` in `packages/protocol/src/index.ts`. Use the values in `client.ts` and `daemon.ts` without moving handlers or sends.
+- [x] Add `RpcCodes` to `peer.ts` with `assignmentPending`, `timeout`, and `closed`. Reuse them in the producers, assignment retry, client liveness and replication handling. Keep `RpcError.code` as `string`.
+- [x] Use `Feature` in the private client negotiation and CLI `requireFeature`; retain public `supports(string)`.
+- [x] Verify typecheck, exact result and cancel, assignment receipt recovery, TLS enrollment and record classification tests. Request independent review before merge.
