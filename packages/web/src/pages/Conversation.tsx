@@ -6,6 +6,7 @@ import { useNow } from "../format.ts";
 import { askerOf, cancelledWaitingText, declineKind, declineStep, expiredText, partyLabel, unavailableText, whoAddress, whoName, whyText } from "../outcome.ts";
 import { hashFor } from "../route.ts";
 import { isActive, loadOlderEvents, openThread, refreshStore, useStore } from "../store.ts";
+import { isOpenStatus } from "@cafe/protocol/status";
 import { Disclosure, KindTag, Pill, WaitLine, type Tone } from "../ui/bits.tsx";
 import { Markdown } from "../ui/Markdown.tsx";
 
@@ -282,7 +283,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
             {/* #176: a front-door Order says whether the team actually delegated or finished alone. */}
             {meta.delegationTarget && (
               <div className="mt-1 text-muted">
-                {meta.delegationTarget === "delegated" ? t.delegatedTo(meta.delegatedChildren ?? 0) : (meta.status === "routing" || meta.status === "delivering" || meta.status === "working") ? t.delegatedNoneYet : t.delegatedAlone}
+                {meta.delegationTarget === "delegated" ? t.delegatedTo(meta.delegatedChildren ?? 0) : isOpenStatus(meta.status) ? t.delegatedNoneYet : t.delegatedAlone}
               </div>
             )}
           </div>
