@@ -59,4 +59,13 @@ describe("pending relay targets (#319 v18 §3.F)", () => {
     // A resend of an existing item is still accepted at the cap (it adds no row).
     expect(p.stage(item("s0", { body: "again" }))).toBe(true);
   });
+
+  it("expires a proof that never arrives", () => {
+    const p = table();
+    const now = 10_000 + 7 * 24 * 3600_000 + 1;
+    p.stage(item("old"), undefined, 1_000);
+    p.stage(item("fresh"), undefined, now);
+    expect(p.expire(now)).toBe(1);
+    expect(p.takeFor("t", "o").map((x) => x.assignmentId)).toEqual(["fresh"]);
+  });
 });

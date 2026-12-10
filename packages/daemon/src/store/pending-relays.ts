@@ -83,6 +83,17 @@ export class PendingRelays {
     this.empty = undefined;
   }
 
+  /**
+   * #319 v18 §3.F: drop staged relays that have waited longer than `maxAgeMs` (the same 7-day bound
+   * as `pending_events`). A proof that never arrives must not fill the fail-closed cap forever.
+   */
+  expire(now: number, maxAgeMs = 7 * 24 * 3600_000): number {
+    if (this.isEmpty()) return 0;
+    const removed = Number(this.db.prepare("DELETE FROM pending_relays WHERE staged_at < ?").run(now - maxAgeMs).changes);
+    if (removed) this.empty = undefined;
+    return removed;
+  }
+
   /** Everything staged, oldest first (health/log only). */
   count(): number {
     if (this.isEmpty()) return 0;

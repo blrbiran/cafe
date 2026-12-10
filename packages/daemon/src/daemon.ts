@@ -785,6 +785,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
             this.log(`dropped ${marks} orphan repair mark(s) that never finished (replication.repair_expired)`);
           }
           const removed = this.store.transaction(() => this.store.pending.expire(Date.now(), days));
+          // #319 v18 §3.F: a relayed target whose proof never arrived expires on the same 7-day bound.
+          const staleRelays = this.store.pendingRelays.expire(Date.now());
+          if (staleRelays) this.log(`dropped ${staleRelays} staged relay target(s) whose proof never arrived`);
           if (!removed) return;
           this.replicationStats.pendingExpired += removed;
           this.log(`dropped ${removed} staged event(s) whose evidence never arrived (replication.pending_expired)`);
