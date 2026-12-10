@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isOpenStatus as openStatus } from "./status.ts";
 
 export { CURRENT_FEATURES, DEFAULT_PORT, FEATURES, missingFeatures, onlineVersions, PROTOCOL_VERSION, protocolMismatch, type Feature } from "./version.ts";
 
@@ -843,7 +844,7 @@ export type ThreadStatus = z.infer<typeof ThreadStatus>;
  * status cannot drift between them.
  */
 export function isOpenStatus(status: ThreadStatus): boolean {
-  return status === "routing" || status === "delivering" || status === "working";
+  return openStatus(status);
 }
 
 /** Everything that happens to a Thread is a ThreadEvent; Threads are append-only logs of these. */

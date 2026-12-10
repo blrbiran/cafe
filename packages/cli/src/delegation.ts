@@ -1,4 +1,5 @@
 import type { ThreadMeta } from "@cafe/protocol";
+import { isOpenStatus } from "@cafe/protocol/status";
 
 /**
  * #176: one line for `cafe thread` saying what happened to the work: a front door that delegated
@@ -13,4 +14,4 @@ export function delegationLine(meta: Pick<ThreadMeta, "delegationTarget" | "dele
   return n > 0 ? `sub-tasks: ${n} (cafe thread <id> --children)` : undefined;
 }
 
-const open = (status: ThreadMeta["status"] | undefined) => status === "routing" || status === "delivering" || status === "working";
+const open = (status: ThreadMeta["status"] | undefined) => isOpenStatus(status);

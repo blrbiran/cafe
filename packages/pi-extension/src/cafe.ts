@@ -1,4 +1,5 @@
 import { isLoopbackAddr } from "@cafe/protocol/urls";
+import { isOpenStatus } from "@cafe/protocol/status";
 import { uploadAttachment as uploadFile } from "@cafe/protocol/artifacts";
 import { localDaemonAddr } from "@cafe/protocol/local-daemon";
 import { spawn } from "node:child_process";
@@ -1786,7 +1787,7 @@ export default function cafe(pi: ExtensionAPI) {
       if (c.record?.observer && !(orderId && lastAskedOrder.get(params.threadId) === orderId)) {
         const r = await c.observerRead(params.threadId, params.orderId);
         const lines = [
-          `Thread ${r.threadId}, Order ${r.orderId}: ${r.status}${r.status === "working" || r.status === "routing" || r.status === "delivering" ? " (still running; replies below are not final)" : ""}`,
+          `Thread ${r.threadId}, Order ${r.orderId}: ${r.status}${isOpenStatus(r.status) ? " (still running; replies below are not final)" : ""}`,
           `## ${r.from} asked`,
           r.body + (r.bodyLength ? `\n… ${r.bodyLength} characters in all` : ""),
           ...(r.attachments.length ? [`attachments: ${r.attachments.map((a) => `${a.name} (${a.size} bytes)`).join(", ")}`] : []),

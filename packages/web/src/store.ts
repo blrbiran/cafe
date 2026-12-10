@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from "react";
 import type { AgentRecord, DaemonRecord, RegistryDelta, RoutingDecision, ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
+import { isOpenStatus } from "@cafe/protocol/status";
 import { authState } from "./auth.ts";
 import { channelOfRoute, parseRoute, withChannel } from "./route.ts";
 import { loadedEntryScript, pageIsStale } from "./webBuild.ts";
@@ -740,7 +741,7 @@ export function closeComposer(): void {
 }
 
 export function isActive(status: string): boolean {
-  return status === "routing" || status === "delivering" || status === "working";
+  return isOpenStatus(status);
 }
 
 /** The agent name part of an Address (`billing#1@host` → `billing`). */

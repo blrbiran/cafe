@@ -47,6 +47,12 @@ export function textHash(text: string): string {
 }
 
 /** The columns for one envelope. The single source of truth for the mapping. */
+/** #319 v18 §3.B.5: built once; the per-event call used to allocate a Set every time. */
+const AGENT_EVENTS = new Set([
+  "order.delivered", "order.acked", "order.heartbeat", "order.replied", "order.final-accepted",
+  "order.reported", "order.declined", "order.dispatch-failed", "order.failed",
+]);
+
 export function eventColumns(env: ThreadEnvelope): EventColumns {
   const event = env.event as Record<string, unknown> & { type: string };
   const type = event.type;
@@ -69,10 +75,7 @@ export function eventColumns(env: ThreadEnvelope): EventColumns {
     protected: null,
     status: null,
   };
-  const agentEvents = new Set([
-    "order.delivered", "order.acked", "order.heartbeat", "order.replied", "order.final-accepted",
-    "order.reported", "order.declined", "order.dispatch-failed", "order.failed",
-  ]);
+  const agentEvents = AGENT_EVENTS;
   if (agentEvents.has(type) && typeof event.agentId === "string") base.agentId = event.agentId;
   if (type === "order.assigned") {
     const assignment = event.assignment as { assignmentId?: unknown } | undefined;
