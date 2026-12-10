@@ -76,5 +76,17 @@ describe("#319 v18 §3.A: the daemon exposes the numbers", () => {
     const again = (await (await fetch(`http://${d.addr}/api/metrics`)).json()) as any;
     expect(again.ops.http["GET /api/metrics"].count).toBeGreaterThanOrEqual(1);
     expect(metrics.ops.backlog).toEqual({ count: 0 });
+    expect(metrics.ops.relayBacklog).toEqual({ count: 0 });
+    expect(health.ops).not.toHaveProperty("relayBacklog");
+
+    const item = { threadId: "thread", orderId: "order", agentId: "agent", assignmentId: "assignment", targetHostId: "target", orderCreatedEventId: "creation", assignmentEventId: "assigned", ownerHostId: "owner" };
+    d.daemon.store.pendingRelays.stage(item, undefined, 1000);
+    d.daemon.store.pendingRelays.stage({ ...item, assignmentId: "other" }, undefined, 2000);
+    const staged = (await (await fetch(`http://${d.addr}/api/metrics`)).json()) as any;
+    expect(staged.ops.relayBacklog).toEqual({ count: 2, oldestStagedAt: 1000 });
+    d.daemon.store.pendingRelays.remove(item.assignmentId);
+    d.daemon.store.pendingRelays.remove("other");
+    const replayed = (await (await fetch(`http://${d.addr}/api/metrics`)).json()) as any;
+    expect(replayed.ops.relayBacklog).toEqual({ count: 0 });
   });
 });

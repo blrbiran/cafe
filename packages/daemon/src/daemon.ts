@@ -5705,8 +5705,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    * aggregate over the staged table, so this belongs on the on-demand route like the event totals —
    * `/api/health` keeps the cheap half (`opsSummary()`).
    */
-  opsMetrics(): ReturnType<OpsMetrics["snapshot"]> & { backlog: ReturnType<Store["pending"]["backlog"]> } {
-    return { ...this.ops.snapshot(), backlog: this.store.pending.backlog() };
+  opsMetrics(): ReturnType<OpsMetrics["snapshot"]> & {
+    backlog: ReturnType<Store["pending"]["backlog"]>;
+    relayBacklog: ReturnType<Store["pendingRelays"]["backlog"]>;
+  } {
+    return { ...this.ops.snapshot(), backlog: this.store.pending.backlog(), relayBacklog: this.store.pendingRelays.backlog() };
   }
 
   /** The cheap ops half `/api/health` can answer on a liveness poll: the last disk sample, memory, backlog count. */

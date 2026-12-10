@@ -32,7 +32,7 @@ describe("pending relay targets (#319 v18 §3.F)", () => {
     expect(p.stage(item("s1"), undefined, 1000)).toBe(true);
     expect(p.stage(item("s2", { body: "target text", history: [{ from: "cli@h1", role: "customer", text: "q" }] }), undefined, 1001)).toBe(true);
     expect(p.isEmpty()).toBe(false);
-    expect(p.count()).toBe(2);
+    expect(p.backlog().count).toBe(2);
     const taken = p.takeFor("t", "o");
     expect(taken.map((x) => x.assignmentId)).toEqual(["s1", "s2"]);
     expect(taken[1]).toMatchObject({ body: "target text", stagedAt: 1001 });
@@ -47,14 +47,14 @@ describe("pending relay targets (#319 v18 §3.F)", () => {
     const p = table();
     p.stage(item("s1"), undefined, 1000);
     p.stage(item("s1", { body: "newer" }), undefined, 2000);
-    expect(p.count()).toBe(1);
+    expect(p.backlog().count).toBe(1);
     expect(p.takeFor("t", "o")[0]).toMatchObject({ body: "newer", stagedAt: 2000 });
   });
 
   it("fails closed at the cap", () => {
     const p = table();
     for (let i = 0; i < PENDING_RELAYS_MAX; i++) p.stage(item(`s${i}`));
-    expect(p.count()).toBe(PENDING_RELAYS_MAX);
+    expect(p.backlog().count).toBe(PENDING_RELAYS_MAX);
     expect(p.stage(item("overflow"))).toBe(false);
     // A resend of an existing item is still accepted at the cap (it adds no row).
     expect(p.stage(item("s0", { body: "again" }))).toBe(true);

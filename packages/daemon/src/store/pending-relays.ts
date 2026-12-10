@@ -94,9 +94,10 @@ export class PendingRelays {
     return removed;
   }
 
-  /** Everything staged, oldest first (health/log only). */
-  count(): number {
-    if (this.isEmpty()) return 0;
-    return (this.db.prepare("SELECT COUNT(*) AS n FROM pending_relays").get() as { n: number }).n;
+  /** On-demand depth and the oldest staging timestamp among the queued items. */
+  backlog(): { count: number; oldestStagedAt?: number } {
+    if (this.isEmpty()) return { count: 0 };
+    const row = this.db.prepare("SELECT COUNT(*) AS count, MIN(staged_at) AS oldest FROM pending_relays").get() as { count: number; oldest: number | null };
+    return { count: row.count, ...(row.oldest === null ? {} : { oldestStagedAt: row.oldest }) };
   }
 }
