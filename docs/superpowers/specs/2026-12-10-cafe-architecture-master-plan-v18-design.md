@@ -172,10 +172,23 @@
 | B6 | `1f505a9` | HTTP 视图类型进 `@cafe/protocol/views`，daemon 的 `snapshotView()`/`thread()` 用同一类型 |
 | E1 | `f44eca8` | 测试 worker 下限随核数缩放（高负载时 2 → 3 起步） |
 | F | `7025ee8` | 协议 7：Root 中转 relay 只带引用 + 按 Host 批量；直连保留正文；`pending_relays`（schema v12）等待与重放 |
+| 修复 | `b047c8b` | 重放的属主检查只在 Root 侧；`notifyBatched` 回退为 `notify`（帧卡在提交门） |
+| 修复 | `ee8c724` | 等待中的 relay 目标按 7 天过期 |
+| 修复 | `827a872` | 单帧目标数上限 1000 |
 
 ### 6.2 门禁
 
 - **累积写页（vs Round 103 main `ec855a6b6`）**：182.333 → 182.917 pages/Order（**+0.32%**，门槛 +1%）——通过。单独看 B2 的提交对父提交是 +2.70%：评审的 +1% 是每批门槛，这一批用一次有意的索引换 386× 的追问读；累积值在门槛内，记录在此而不是隐藏。
 - `history()`：5,000 条回复探针 111.88 ms → 0.29 ms。
-- 全量门禁见 §6.3（本轮结束前跑全量 `npm test`、`test:stress`、`routing:eval`、`gate:release`、web check+build）。
+- 全量门禁：见 §6.3。
 - **未做**：§3.D 的结构切片（`ViewDeps` 查询/视图整块抽取、Root/子 RPC 合并、server 路由校验 helper）与 §3.E 的测试合并/减 sleep，留到下一轮；本轮优先完成了性能与协议批。`findLastEvent` 仍有测试引用，未删。
+
+### 6.3 全量门禁（本轮结束前）
+
+- `npm run typecheck`（三个 tsconfig）：通过。
+- `npm test` 全量：**0 real failures**；2 条偶发在单跑通过并记入 `tests/.flaky.jsonl`（`log-orphan` 的 5 s 等待、`pending-relays` 在编辑中运行导致的 `p.expire` 竞态）。
+- `routing:eval`：67/67。
+- `gate:pages`：协议 7 相对 pre-protocol-7 **+0.03%**；累积相对 Round 103 main 见 §6.2。
+- `test:stress --base f44eca8 --force`：3 轮 × 33 文件 × 188 用例；分支与基线各 0 real failure（`log-orphan` 一条在分支上 1/3 偶发、单跑 3/3 通过，低于门槛 2/3；已记入 `.flaky.jsonl`）。
+- `gate:release`：full suite / stress / page gate / routing eval / authority drill 全部 ok；release smoke 仅「read-only probe against the installed pi/omp」失败（本机环境 ENOENT，与 Round 102 记录一致，非本轮回归），其余打包 smoke 全部通过。
+- web `check` + `build`：通过。
