@@ -263,6 +263,13 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 107 — #319 v20：Round 106 合入，A0 读侧对照与 B 独立规格
+
+- **集成。** 本地 `main` 快进到 `e92ee79`，远端 `origin/main` 同样指向该提交。合并前 typecheck、全量 364 文件通过，2,146 项通过、2 项跳过，未触发重跑。Round 106 的 `log-orphan` 偶发超时及单文件重跑另见下方。本轮新证据和规格在 `round-107`，基线仍是协议 7 / schema 12。
+- **A0。** [读写证据](../superpowers/specs/2026-12-10-cafe-v20-a0-evidence.md)和 `scripts/a0-read-matrix.ts` 覆盖精确窗口、替换、接受回复引用、深页、开放与澄清恢复、子单扇出和搜索。真实 Agent 权限和读侧关联回归合计 45 项通过。同一三 Host 轨迹中，待澄清实验索引前后均为 21,917 WAL 帧、1,987 COMMIT；未覆盖澄清密集写入。该索引改善启动小段，暂缓。单父单展示的点查与窗口查询在现有上限下返回相同的 1,002 行、约 327 kB JSON，SQLite CLI 的 VM 计数为 61,148 → 25,046。先保留列表批查，200 父单对照中逐父读需发 200 条 SQL 且返回字节相同。下一项先验证窄字段读取与真实快照，单父单独立评估。生产事务和展示时序均未改变。
+- **B。** [独立规格](../superpowers/specs/2026-12-10-cafe-v20-b-managed-update-design.md)已做两次跨进程设计检查。真实包 `e92ee79` 在隔离 Home 内持有 daemon 租约时，`daemon run` 被拒，Connector 仍提交了 principal。规格收录写者覆盖、按包代际和启动实例的单次授权、SQLite 备份、激活回执与中断接管。现有同用户 Home 的长期隔离仍需单独证明。先在隔离 Home 验证共同写入边界，后做转换与双平台真实包故障矩阵；目前没有产品实现或启用。迁移后不可回退时继续保留现库和备份，停写待恢复。
+- **Dogfooding 台账建议。** #319 继续进行。登记 C1 已合入、A0 已补读写对照、旧 Connector 绕过租约已实包复现。待验收：升级从备份到健康之间的旧写者隔离，迁移后失败的停写与现库保留，高扇出展示的实际快照与权限/恢复等价。Connector 迟到报告、真实第二台 Host 和其他 issue 专项继续延期。
+
 ### Round 106 — #319 v20：A0 写路径基线、C1 报告宽限期、B 评审后未合入
 
 - **接手入口。** 读 [v20 总纲](../superpowers/specs/2026-12-10-cafe-architecture-master-plan-v20-design.md)、[A0 证据](../superpowers/specs/2026-12-10-cafe-v20-a0-evidence.md)、[A0 / C1 实施计划](../superpowers/plans/2026-12-10-cafe-v20-a0-c1.md)。阶段提交留在 `round-106`，本轮未达到完整交付门槛，未合入 `main`、未推送。用 `git status`、`git log --oneline --grep '#319'` 与 `git rev-list --left-right --count main...origin/main` 核对，不以交接提交的 HEAD 当作产品版本。仍是协议 7、schema 12；未重启正式 daemon、未碰生产数据。
