@@ -385,6 +385,18 @@ function appendEvent(env: ThreadEnvelope): void {
 let pendingEvents: ThreadEnvelope[] = [];
 let flushScheduled = false;
 
+/**
+ * #319 v18 §3.B.4: a long conversation used to accumulate every event in memory and rebuild a `Set`
+ * of ids on each live batch — O(history) work per event while the thread stayed open. The buffer is
+ * capped: when the newest events push it past the limit, the *tail* is dropped (the oldest events, and
+ * the ones `loadOlderEvents` walks back through, are kept) and the reader is told it is truncated.
+ */
+export const DETAIL_EVENT_MAX = 2_000;
+
+function boundedDetail(events: ThreadEnvelope[]): ThreadEnvelope[] {
+  return events.length <= DETAIL_EVENT_MAX ? events : events.slice(0, DETAIL_EVENT_MAX);
+}
+
 function appendEvents(batch: ThreadEnvelope[], replay?: { startedAtCursor: string | undefined }): void {
   if (!batch.length) return;
   const uniq = [...new Map(batch.map((e) => [e.eventId, e])).values()];
@@ -412,7 +424,14 @@ function appendEvents(batch: ThreadEnvelope[], replay?: { startedAtCursor: strin
     const known = new Set(s.detail.events.map((e) => e.eventId));
     const add = mine.filter((e) => !known.has(e.eventId));
     if (!add.length) return { live, events, lastEventId };
-    return { live, events, lastEventId, detail: { ...s.detail, events: [...s.detail.events, ...add] } };
+    const merged = boundedDetail([...s.detail.events, ...add]);
+    const dropped = merged.length < s.detail.events.length + add.length;
+    return {
+      live,
+      events,
+      lastEventId,
+      detail: { ...s.detail, events: merged, ...(dropped ? { truncated: true } : {}) },
+    };
   });
 }
 
@@ -669,7 +688,18 @@ export async function loadOlderEvents(): Promise<void> {
       const cur = s.detail;
       if (!cur || cur.meta.threadId !== d.meta.threadId) return {};
       const known = new Set(cur.events.map((e) => e.eventId));
-      return { detail: { ...cur, events: [...page.events.filter((e) => !known.has(e.eventId)), ...cur.events], hasMore: page.hasMore, loadingOlder: false } };
+      const merged = boundedDetail([...page.events.filter((e) => !known.has(e.eventId)), ...cur.events]);
+      const dropped = merged.length < cur.events.length;
+      return {
+        detail: {
+          ...cur,
+          events: merged,
+          hasMore: page.hasMore,
+          loadingOlder: false,
+          // #319 v18 §3.B.4: prepending older events can still push the tail past the cap.
+          ...(dropped ? { truncated: true } : {}),
+        },
+      };
     });
   } catch (err) {
     set({ detail: { ...d, loadingOlder: false }, error: (err as Error).message });

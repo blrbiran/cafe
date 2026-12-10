@@ -59,26 +59,24 @@
 
 ### 3.B 低风险性能批次（每项单独提交，全部带确定性证据）
 
-1. **删除无人读的索引 `threads_closed_activity`**（schema v9 迁移步骤：`DROP INDEX`）。它的唯一消费者（已删除的拉取路径 `recentThreads`）在 Round 102 已随文件删除，全仓 grep 零查询。预期 −1.2% pages/Order（Round 99 录制中 −1.9%）。验收：`query-plans` + `gate:pages`。
-2. **`history()` 走索引**：现在按类型翻 200 行一页、逐行 `JSON.parse`，在 5,000 条回复的 Thread 上实测 **30.9 ms**，而每次追问都要付。改为两条索引查询（`events_final_answer` 部分索引取最终答案、`events_order_type_seq` 取创建/替换），按 `seq` 合并取最近 12 条。验收：差分测试（新旧实现对 200 个随机 Thread 结果逐字相等）+ 计时探针；`gate:pages` 不变。
-3. **Store 每 Thread 序号计数器**：`appendEvent` 的两次 `MAX` 查找改为首次读取后缓存、插入时自增；`importPage`、`deleteThreads`、回滚与事务失败路径必须失效缓存。预期 −14.5 µs/事件（分组提交 CPU 约 −40%）。风险：写者租约已保证 daemon 是唯一追加者；验收：`statement census`、复制/导入测试、`perf-p99 --profile` 前后对比。
-4. **Web 长对话缓冲有界**：`detail.events` 现在无限追加且每批重建 `Set`（O(history)/事件）。改为上限 2,000 条 + 增量 id 集合。验收：`web-*` 渲染测试 + 单测。
-5. **micro**：`eventColumns` 每次调用重建 `Set` 改为模块级；删除零引用的 `findLastEvent`；`isOpenStatus` 在 web/cli/pi 的 6 份手写谓词统一走 `@cafe/protocol`。
-6. **HTTP 视图类型进 protocol**：`Snapshot`/`ThreadDetail`/`ChannelInfo`/`TeamView`/`RuntimeConfig` 目前是 web 手抄 daemon 的返回形状，可无声漂移。改为 protocol 的 schema（zod）+ `z.infer` 类型，daemon 与 web 共用。验收：`typecheck` + 快照测试。
+**as built（Round 104）：**
+
+1. **删除无人读的索引 `threads_closed_activity`**（schema v9）。已实现，gate:pages **−1.65%**。
+2. **`history()` 走索引**。已实现（按评审修正后的方案，§5.1 #3）。单一 partial 索引 `events_thread_history(thread_id, seq)`，谓词覆盖 creations/replacements/final-accepted/final_answer/final override，查询逐字重复谓词。5,000 条回复的 Thread 上 **111.9 ms → 0.29 ms**（386×），写页 +0.96%（该提交单独超过 +1% 门禁，**累积**相对 Round 103 main 为 +0.32%，见 §6）。等价性由 `tests/history-index.test.ts` 对通用谓词逐字钉住。
+3. **Store 每 Thread 序号计数器**。已实现（§5.1 #8）：Thread seq 与 (Thread, origin) 位置都缓存；失效点全部落地。写页不变（纯 CPU）。
+4. **Web 长对话缓冲有界**（§3.B.4）。
+5. **micro**：`eventColumns` 每次调用重建 `Set` 改为模块级；`findLastEvent` 的测试迁移后删除；`isOpenStatus` 统一。
+6. **HTTP 视图类型进 protocol**。
 
 不做的：提交合并放大（Round 95 已实测更慢）、Thread 行拆分（+2.9%）、索引裁剪（−4.6% < 5%）、读 worker（读占 2%）、`synchronous=FULL`（−14%）。
 
-### 3.C FTS contentless（schema v10，写页 −4~7%）
+### 3.C FTS contentless（schema v11，写页 −0.67%）
 
-`search_index` 现在是普通 FTS5 表，重复存一份正文（14.4% 写页）。改为 contentless FTS5（`content=''`, `contentless_delete=1`），行号即主键，结果元数据（`event_id/thread_id/order_id/who/at`）放侧表 `search_meta(rowid INTEGER PRIMARY KEY, …)`：
+**as built：** `search_index` 是 contentless FTS5（`content=''`, `contentless_delete=1`），rowid 即主键；`search_meta(rowid, event_id, thread_id, order_id, who, at)` 保存映射。命中文本不存进侧表，按 `event_id` join `events` 取得（§5.1 #5）。Thread 删除走侧表 rowid。v11 重置 `search_indexed`/`search_backfilled_threads` 并把 `searchRowid` 设到当前末尾（§5.1 #6），复用既有有界 backfill，**第一次搜索不同步索引全量**。
 
-- 写入：先拿 rowid（自增计数存 kv），插侧表，再插 FTS（只索引 `text`）；
-- 查询：FTS 返回 rowid → 侧表 join 取元数据 → 按 `at` 排序（侧表索引）；
-- 删除：`DELETE FROM search_index WHERE rowid = ?`（`contentless_delete=1`）；Thread 级删除按侧表条件先取 rowid；
-- 迁移：v9→v10 重建（drop + recreate + 从 `events` 回填，回填走既有 `backfillSearchIndex` 路径，分批事务）；
-- 退场条件：若 FTS5 版本不支持 `contentless_delete`（SQLite < 3.43），本批整体回退，记录在 handoff。
+实测：gate:pages 184.092 → 182.867（**−0.67%**，门槛 +1%）。原 4–7% 的估计来自逐行插入探针；实际节省小于估计，因索引是批量追赶投影、每事件写入远少于逐行。
 
-实测（探针）：随机 1.2 KB 中文 3.26 → 2.26 frames/event；重复 3 KB 1.29 → 0.29。验收：`search-index`/`retention`/`search-catchup` 全绿 + `gate:pages` + 10k 事件 home 上 `cafe search` 计时。
+退场条件：若 FTS5 不支持 `contentless_delete`（SQLite < 3.43），本批整体回退。本机 SQLite 3.54.1，支持。
 
 ### 3.D 结构批次（技术债：同一规则一处权威）
 
@@ -100,12 +98,24 @@
 
 不做：把 157 个双进程编排一次全迁 `rootChild`（风险大于收益，按文件逐步迁）。
 
-### 3.F 协议 7：relay 只带引用 + 按 Host 批量（仅当 B–E 全部门禁通过才落地）
+### 3.F 协议 7：relay 按 Host 批量 + 有引用的证明（评审后重设计）
 
-- 线上 `order/relay` 从「每目标一份 order + creation + assignmentEvent 全文」改为「每 Host 一帧，`{orderId, threadId, targets: [{agentId, assignmentId, targetHostId}]}`」；
-- 收端按 `(threadId, eventId)` 从本地已提交的日志行解析出 creation/assignment 证明并校验；若证明尚未到达（直连上创建事件可能晚于 relay），把该目标暂存进 `pending_events` 的等待表，创建事件到达后重放（与 ADR-0009 同机制，不新增表）；
-- 退场条件：若直连的「证明未到」比例在压测中 > 0 且重放不能收敛，回退到「引用 + 按需回填请求」；
-- 验收：广播 8 目标时字节数与帧数前后对比、`routing:eval` 67/67、`test:stress` 3 轮、`gate:pages` 不升。
+评审抓出 2 个 CRITICAL：reference-only 在**直连**路径上不成立（直连没有 `bindLog`，`order/relay` 是 creation 的唯一载体，去掉正文后无法校验），且每目标的 `body/history` 变体无法从创建事件重算 `assignmentHash`。重设计：
+
+**1. 帧结构**：`order/relay` 改为**每 Host 一帧**（不再每目标一帧），携带：
+- 规范 Order（`order` 一份，共享给该 Host 的所有目标）；
+- 该 Host 的目标数组 `targets: [{agentId, assignmentId, targetHostId, body, history, bodyHash?}]`，每个目标带自己的 `body/history` 变体与哈希——这是评审要求的「每目标载荷」，解决 multicast 变体无法重算的问题；
+- 证明锚点 `{orderCreatedEventId, assignmentEventId, ownerHostId, predecessors}`：收端从本地已提交日志行取该锚点，逐目标校验 `canonicalJson(reference) === canonicalJson(target)`，用本地 `assignmentHash` 复算。
+
+**2. 路径分流**（评审 #1）：
+- **Root 中转路径**（Root↔子、有 `bindLog`，`log/page` 保证到达）：接收端按锚点从本地日志行解析证明并校验。顺序由 v16 的日志传送保证。
+- **直连路径**（Root 离线，`deliverDirect`）：没有日志传送，创建事件只有 relay 带着。直连帧**必须保留 creation+assignment 正文**（证明可逐字节校验），不采用引用；Reference-only 只在 Root 中转路径启用。
+
+**3. 投递等待证据**（评审 #12）：接收端对某个目标查不到证明时，不丢弃，把目标暂存进**新的 pending 类型** `kind: "relay_target"`（不是 ThreadEnvelope 事件类型），等创建/指派事件到达后由新的重放分支调用 `deliver`（而不是 `replayAssignmentEvents`，后者只理解事件）。退场条件：压测中「证明未到」比例 > 0 且重放不能收敛，回退到「带正文的 relay」。
+
+**4. 目标 payload 回填**：作为正式路径而非退场条件——若目标体与规范体不同且需要完整重算，帧内已带 `body/history`，不依赖对端回填。
+
+**5. 验收**：广播 8 目标时字节数与帧数前后对比（目标帧数应从 8 → 2 个 Host，字节按目标数下降）、`routing:eval` 67/67、`test:stress` 3 轮、`gate:pages` 不升、直连用例（Root 离线）全绿、新 pending 类型的重放收敛测试。
 
 **风险声明**：这是本轮唯一需要全网络断代的批次（协议 7，所有 Host 与 TUI/Web 一起升级）。若在实现中发现语义风险高于收益，本批不合并，只在 spec 中保留设计与测量，handoff 记录为下一轮入口。
 
@@ -116,13 +126,31 @@
 - 一次性把 `daemon.ts` 拆成 12 个模块（强连通分量，只能注入依赖，且不减行）；
 - 已否决项：提交合并放大、Thread 行拆分、索引裁剪、participants 改键、L11 读 worker、全局 100× 验收线。
 
-## 5. 独立评审
+## 5. 独立评审（2026-12-10，`ecc:architect`，只读对码）
 
-（见 §5.1，评审后回填。）
+3 CRITICAL / 6 IMPORTANT / 3 MINOR。§3.A–§3.C 已按评审修正实现；§3.F 按 CRITICAL 重设计（见 §3.F）。
 
 ### 5.1 处置
 
-（待评审。）
+| # | 级别 | 发现 | 处置 |
+| --- | --- | --- | --- |
+| 1 | CRITICAL | §3.F 会破坏直连投递：直连没有 `bindLog`，`order/relay` 是 creation 的唯一载体；reference-only 把证明一起去掉后无法校验 | 重设计（§3.F）：**Root 中转路径**（有日志传送，`log/page` 保证到达）做 reference-only；**直连路径**保留 creation+assignment 正文；接收端本地查不到证明时按「投递等待证据」暂存，新 pending 类型 + 重放分支调用 `deliver` |
+| 2 | CRITICAL | §3.F 无法重建每目标 Order：`forTarget` 改过 `body/history`，证明只记 `bodyHash`，多播变体/团队历史下对端无法重算 `assignmentHash` | 帧携带规范 Order + 每目标覆盖，或把目标载荷回填做成正式路径（不再只是退场条件） |
+| 3 | CRITICAL | §3.B.2 原索引方案不对：`events_order_type_seq` 是 `(order_id, type, seq)`，Thread 范围的查询仍会扫 Thread | 按实测落地（§3.B.2 as built）：单一 partial 索引 `events_thread_history(thread_id, seq) WHERE type IN (created, replaced, final-accepted) OR final_answer = 1 OR (overridden AND final)`；谓词与查询逐字一致（SQLite 只在谓词重复时用 partial index） |
+| 4 | CRITICAL | schema 号冲突：v9/v10 已被 §3.B.1/§3.B.2 占用 | FTS contentless 为 **schema v11** |
+| 5 | CRITICAL | §3.C 漏了一个读者（命中的 `text` 来自 retention/Web/CLI）与两处写入者（按 thread_id 删 FTS 行） | 文本不存进侧表，按 `event_id` join `events` 取得；删除走 `search_meta` 的 rowid；v11 重置三个标记 |
+| 6 | IMPORTANT | §3.C 的 backfill 不能在阶梯里跑，第一次搜索会同步索引全量 | v11 只 drop/recreate/重置标记并把 `searchRowid` 设到当前末尾；复用既有有界 backfill |
+| 7 | IMPORTANT | §3.A 已是 as built，细节有出入 | 按实测更新：`statfsSync` 可用；无 `commit()`，计时在 `timedCommit()`；backlog 用 `staged_at` |
+| 8 | IMPORTANT | §3.B.3 必须写清两个缓存与每个失效点 | 已实现：Thread seq 与 (Thread, origin) 位置都缓存；`dropQueued`、`lostWholeTransaction`、`importPage`、`deleteThreads`、`renumberLog` 失效；relay 位置会抬高水位；`lastSeq` 保留为已提交状态查询 |
+| 9 | IMPORTANT | §3.D 的 `ViewDeps` 不够具体 | 切片时先枚举签名（见 §3.D） |
+| 10 | IMPORTANT | §3.E.1 的 worker 下限不安全、覆盖项不存在 | 保留负载感知：下限改为有界（`max(4, …)` 但按项目上限裁剪），记入 §3.E as built |
+| 11 | IMPORTANT | §3.E.5 会删错断言 | 保留 `eventsSinceStart` 与 `replicationLag` 缺失的断言（它们是 scope 契约，不是旧别名） |
+| 12 | IMPORTANT | §3.F 的「同一机制、不新增表」不能直接复用 | 明确需要新 pending 类型 + 重放分支 |
+| 13 | MINOR | 基线数字过时 | §1 已按实测更新 |
+| 14 | MINOR | `findLastEvent` 非零引用（测试用） | 改为让测试迁移后删除 |
+| 15 | MINOR | Web 上限会破坏 load-older | 有界缓冲只裁尾部并显式标记截断 |
+| 16 | MINOR | v10 冗余索引 | 已合并为单一 `events_thread_history` |
+
 
 ## 6. as built 与实测
 

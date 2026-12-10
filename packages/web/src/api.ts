@@ -32,6 +32,8 @@ export interface ThreadDetail {
   hasMore?: boolean;
   /** Legacy `order.heartbeat` rows the default page skipped (#153). */
   hiddenHeartbeats?: number;
+  /** #319 v18 §3.B.4: the client dropped newer events to keep the buffer bounded. */
+  truncated?: boolean;
 }
 
 export interface ChannelInfo {

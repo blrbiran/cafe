@@ -307,6 +307,9 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
       {!!detail.hiddenHeartbeats && (
         <p className="hint" role="status">{t.heartbeatsHidden(detail.hiddenHeartbeats)}</p>
       )}
+      {!!detail.truncated && (
+        <p className="hint" role="status">{t.detailTruncated}</p>
+      )}
       {detail.hasMore && (
         <div className="flex justify-center">
           <button type="button" className="btn-sm" aria-busy={detail.loadingOlder} disabled={detail.loadingOlder} onClick={() => void loadOlderEvents()}>
