@@ -1654,6 +1654,8 @@ export const Methods = {
   agentRename: "agent/rename",
   /** Child → Root: this Host's display name / aliases changed. */
   hostIdentity: "host/identity",
+  hostReady: "host/ready",
+  hostBindings: "host/bindings",
   orderCreate: "order/create",
   orderDeliver: "order/deliver",
   /** D→A: an Order you were working on was cancelled by its Customer. */
@@ -1665,6 +1667,10 @@ export const Methods = {
   orderReply: "order/reply",
   orderDecline: "order/decline",
   orderCancel: "order/cancel",
+  orderCancelExact: "order/cancel-exact",
+  orderReport: "order/report",
+  orderResult: "order/result",
+  orderResumeResults: "order/resume-results",
   orderRelay: "order/relay",
   /** Host ↔ Host (protocol 7, #319 v18 §3.F): Root-mediated relay by reference, batched per Host. */
   orderRelayRef: "order/relay-ref",
@@ -1684,6 +1690,7 @@ export const Methods = {
   /** Child → Root: batch task-state projection for one visible list page. */
   threadTaskStatuses: "thread/task-statuses",
   registrySnapshot: "registry/snapshot",
+  registrySync: "registry/sync",
   registryDelta: "registry/delta",
   registryUpsert: "registry/upsert",
   registryRemove: "registry/remove",

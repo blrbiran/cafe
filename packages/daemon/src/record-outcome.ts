@@ -1,4 +1,4 @@
-import { RpcError } from "@cafe/protocol/peer";
+import { RpcCodes, RpcError } from "@cafe/protocol/peer";
 import { InvariantError, PendingFull, StorageConflict } from "./store/errors.ts";
 
 /**
@@ -57,7 +57,7 @@ export function classifyRecordFailure(error: unknown, towardRoot: boolean): Fail
   if (error instanceof InvariantError) return { kind: "retry", reason: `invariant:${error.code}`, poison: false };
   if (isStorageFailure(error)) return { kind: "retry", reason: "storage", poison: false };
   // `closed` is a link failure (every in-flight request on a dropped link), not an outcome.
-  if (error instanceof RpcError) return { kind: "retry", reason: `rpc:${error.code}`, poison: error.code !== "closed" };
+  if (error instanceof RpcError) return { kind: "retry", reason: `rpc:${error.code}`, poison: error.code !== RpcCodes.closed };
   return { kind: "retry", reason: "error", poison: true };
 }
 

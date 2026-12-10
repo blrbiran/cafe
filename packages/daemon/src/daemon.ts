@@ -113,7 +113,7 @@ import {
   isOpenStatus,
 } from "@cafe/protocol";
 import { closeNames, didYouMean } from "./suggest.ts";
-import { Peer, RpcError, type OutboundGate } from "@cafe/protocol/peer";
+import { Peer, RpcCodes, RpcError, type OutboundGate } from "@cafe/protocol/peer";
 import { classifyRecordFailure, Stopped, type RecordOutcome } from "./record-outcome.ts";
 import { PENDING_MAX_AGE_MS } from "./store/pending.ts";
 import { type CafeConfig, diffConfig, loadConfig, saveConfig } from "./config.ts";
@@ -993,7 +993,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (id.hostId === result.identity.hostId && id.keyFingerprint !== result.identity.keyFingerprint) link.close();
     }
     const bindings = this.store.hosts.listHostIdentities();
-    for (const child of this.children.values()) if (child.hostIdentity) child.notify("host/bindings", bindings);
+    for (const child of this.children.values()) if (child.hostIdentity) child.notify(Methods.hostBindings, bindings);
     this.emitDaemons();
     return { hostId: result.identity.hostId, host: result.identity.host, cert: result.redemption.certificate!, caFingerprint: this.tlsContext.caFingerprint, retry: result.retry };
   }
@@ -1581,7 +1581,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       const takeover = identity.team && identity.teamChannel ? this.checkTuiLaunch(identity) : undefined;
       const register = () => {
-        if (peer.isClosed || peer.meta.agentId || this.stopped) throw new RpcError("closed", "registration is no longer active");
+        if (peer.isClosed || peer.meta.agentId || this.stopped) throw new RpcError(RpcCodes.closed, "registration is no longer active");
         this.refuseDuplicateMember(identity);
         // #183: a headless member started outside its roster directory is visible, not refused.
         const teamKey = identity.team && identity.teamChannel ? rosterKey({ host: this.host, team: identity.team, channel: identity.teamChannel }) : undefined;
@@ -1678,7 +1678,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       const supervisor = this.supervisor!;
       return supervisor.withRosterOperation(takeover, async () => {
-        if (peer.isClosed || this.stopped || peer.meta.agentId) throw new RpcError("closed", "registration is no longer active");
+        if (peer.isClosed || this.stopped || peer.meta.agentId) throw new RpcError(RpcCodes.closed, "registration is no longer active");
         if (!local || identity.supervisedSession) throw new RpcError("operator_required", "open this member's terminal on its own Host");
         if (this.checkTuiLaunch(identity) !== takeover) throw new RpcError("team_launch_mismatch", "the running roster changed; reopen this member's terminal");
         const name = identity.member ?? identity.name;
@@ -1694,7 +1694,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           (headless && (!headless.pid || !supervised?.pid || await readProcessGroup(headless.pid) !== supervised.pid))) {
           throw new RpcError("member_already_online", `${name} already has a session; close it before opening another terminal`);
         }
-        if (peer.isClosed || this.stopped) throw new RpcError("closed", "registration is no longer active");
+        if (peer.isClosed || this.stopped) throw new RpcError(RpcCodes.closed, "registration is no longer active");
         const claim = { dir: takeover, name, team: identity.team!, channel: identity.teamChannel!, proof };
         clearTimeout(prior?.timer);
         this.terminalClaims.set(key, claim);
@@ -1750,7 +1750,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     peer.on(Methods.orderDecline, (p: { orderId: string; threadId: string; reason: string; unavailable?: boolean; started?: unknown }) =>
       this.agentEvent(peer, p, { type: "order.declined", agentId: peer.meta.agentId, reason: p.reason, ...(p.unavailable ? { unavailable: true, ...(typeof p.started === "boolean" ? { started: p.started } : {}) } : {}) }),
     );
-    peer.on("order/report", async (p: { threadId: string; orderId: string; text: string }) => {
+    peer.on(Methods.orderReport, async (p: { threadId: string; orderId: string; text: string }) => {
       const agentId = peer.meta.agentId as string | undefined;
       if (!agentId || this.agents.get(agentId) !== peer) throw new RpcError("not_registered", "agent/register first");
       if (typeof p.threadId !== "string" || typeof p.orderId !== "string" || typeof p.text !== "string" || !p.text.trim() || p.text.length > 12_000) {
@@ -1778,7 +1778,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     });
     const cancel = (p: { threadId: string; orderId: string }) => this.cancel(p?.threadId, p?.orderId, { peer });
     peer.on(Methods.orderCancel, cancel);
-    peer.on("order/cancel-exact", cancel);
+    peer.on(Methods.orderCancelExact, cancel);
     // Bridged Baristas (Codex / Claude) remember which external session continues a Thread (v3-1 Q79).
     const sessionKey = (p: { threadId?: unknown; kind?: unknown }) => {
       const rec = peer.meta.agentId ? this.local.get(peer.meta.agentId as string) : undefined;
@@ -1799,7 +1799,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.store.agents.setSession(k.kind, k.cwd, k.threadId, p.sessionId);
       return {};
     });
-    peer.on("order/resume-results", (p: { threadId: string; orderId: string }) => {
+    peer.on(Methods.orderResumeResults, (p: { threadId: string; orderId: string }) => {
       const meta = this.metaOf(p.threadId);
       const order = meta ? this.findParentOrder(p.orderId, p.threadId) : undefined;
       if (!meta || !order || order.threadId !== p.threadId || order.from.id !== peer.meta.agentId) {
@@ -1819,7 +1819,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // v4-21: the whole result of an Order this Agent asked, for a member whose context received a
     // clipped copy (read-only members have no shell to run `cafe thread`). Same authorization as
     // resume-results: only the asker.
-    peer.on("order/result", async (p: { threadId: string; orderId: string }) => {
+    peer.on(Methods.orderResult, async (p: { threadId: string; orderId: string }) => {
       const meta = this.metaOf(p.threadId);
       const order = meta && typeof p.orderId === "string" ? this.findParentOrder(p.orderId, p.threadId) : undefined;
       if (!meta || !order || order.threadId !== p.threadId || order.from.id !== peer.meta.agentId) {
@@ -1880,7 +1880,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   private async remoteAssignmentStatus(order: Order, assignmentId: string, deadlineAt?: number): Promise<boolean> {
     const direct = [...(this.linkTable.peersOf(order.threadId) ?? [])].find((peer) => !peer.isClosed && peer.meta.host === order.from.host);
     const route = direct ?? (this.isRoot ? this.children.get(order.from.host) : this.uplink);
-    if (!route || route.isClosed) throw new RpcError("assignment_pending", "waiting for the assignment's owner Host");
+    if (!route || route.isClosed) throw new RpcError(RpcCodes.assignmentPending, "waiting for the assignment's owner Host");
     const result = await route.request<{ active: boolean }>(Methods.assignmentStatus, {
       threadId: order.threadId, orderId: order.orderId, assignmentId, deadlineAt,
       ...(this.isRoot ? { targetHostId: this.assignmentTargetHostId(this.host) } : {}),
@@ -1898,16 +1898,16 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       : peer.hostIdentity?.hostId ?? peer.meta.host;
     if (typeof targetHostId !== "string" || !targetHostId) return { active: false };
     const order = this.findParentOrder(p.orderId, p.threadId);
-    if (!order) throw new RpcError("assignment_pending", "waiting for the Order's assignment evidence");
+    if (!order) throw new RpcError(RpcCodes.assignmentPending, "waiting for the Order's assignment evidence");
     if (order.threadId !== p.threadId) return { active: false };
     if (order.from.host === this.host) {
       // Only this Host's tracking is recovering. A Root can still proxy a different owner.
-      if (this.recoveringOrders) throw new RpcError("assignment_pending", "waiting for the Order owner's recovery");
+      if (this.recoveringOrders) throw new RpcError(RpcCodes.assignmentPending, "waiting for the Order owner's recovery");
       return { active: this.assignmentIsActive(order, p.assignmentId, targetHostId, p.deadlineAt) };
     }
     if (!this.isRoot) return { active: false };
     const owner = this.children.get(order.from.host);
-    if (!owner || owner.isClosed) throw new RpcError("assignment_pending", "waiting for the assignment's owner Host");
+    if (!owner || owner.isClosed) throw new RpcError(RpcCodes.assignmentPending, "waiting for the assignment's owner Host");
     return owner.request(Methods.assignmentStatus, { threadId: p.threadId, orderId: p.orderId, assignmentId: p.assignmentId, targetHostId, deadlineAt: p.deadlineAt }, 1500);
   }
 
@@ -1926,7 +1926,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // inactive receipt would make the SDK forget this exact durable assignment instead of
     // retrying it. A remote-owned Order is decided by its owner Host, not by this restart.
     if (this.recoveringOrders && order.from.host === this.host) {
-      throw new RpcError("assignment_pending", "waiting for local Order recovery");
+      throw new RpcError(RpcCodes.assignmentPending, "waiting for local Order recovery");
     }
     const active = order.from.host === this.host
       ? this.assignmentIsActive(order, p.assignmentId, assignment.targetHostId, assignment.deadlineAt)
@@ -3210,7 +3210,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       return true;
     } catch (err) {
       const code = (err as { code?: string }).code;
-      return code !== "closed" && code !== "timeout";
+      return code !== RpcCodes.closed && code !== RpcCodes.timeout;
     }
   }
 
@@ -4419,7 +4419,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   private replacementPredecessors(threadId: string, previousOrderId: string): NonNullable<OrderAssignmentDelivery["predecessors"]> {
     const meta = this.metaOf(threadId);
-    if (!meta) throw new RpcError("assignment_pending", "replacement lineage is unavailable");
+    if (!meta) throw new RpcError(RpcCodes.assignmentPending, "replacement lineage is unavailable");
     const lineage: NonNullable<OrderAssignmentDelivery["predecessors"]> = [];
     let orderId = previousOrderId;
     while (lineage.length < 64) {
@@ -4431,7 +4431,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (event.type === "order.created") return lineage.reverse();
       orderId = event.previousOrderId;
     }
-    throw new RpcError("assignment_pending", "replacement lineage is incomplete or too long");
+    throw new RpcError(RpcCodes.assignmentPending, "replacement lineage is incomplete or too long");
   }
 
   private assignmentProof(assignment: OrderAssignmentReference, creation: OrderAssignmentDelivery["creation"], assignmentEvent: OrderAssignmentDelivery["assignmentEvent"]): OrderAssignmentDelivery {
@@ -6540,7 +6540,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.recordEvent(event, { from, skipTrack: true });
       const current = this.metaOf(event.threadId);
       if (!current || !this.store.findEventById(current.file, event.eventId)) {
-        throw new RpcError("assignment_pending", "the owner creation and assignment must be journaled before relay");
+        throw new RpcError(RpcCodes.assignmentPending, "the owner creation and assignment must be journaled before relay");
       }
     }
     if (this.closingEvent(creation.threadId, creation.orderId)) {
@@ -6806,7 +6806,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const own = x.agentIds.filter((id) => this.registry.get(id)?.host === host);
       this.broadcastDelta(this.registry.remove(own));
     });
-    peer.on("registry/sync", (x: { records: AgentRecord[] }) => {
+    peer.on(Methods.registrySync, (x: { records: AgentRecord[] }) => {
       // Child reports its full local set after (re)connecting: replace that host's entries.
       const stale = this.registry.all().filter((r) => r.host === host && !x.records.some((n) => n.agentId === r.agentId)).map((r) => r.agentId);
       if (stale.length) this.broadcastDelta(this.registry.remove(stale));
@@ -6882,13 +6882,13 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.hints.push(peer);
     };
     if (peer.hostIdentity) {
-      peer.on("host/ready", () => {
+      peer.on(Methods.hostReady, () => {
         if (peer.meta.hostReady) return {};
         peer.meta.hostReady = true;
         // #319 v16 §4.4: TLS logs flow once the link is usable (after `host/ready`).
         this.attachChildLog(host, peer);
         // Updates and the fresh snapshot use the same ordered channel.
-        peer.notify("host/bindings", this.store.hosts.listHostIdentities());
+        peer.notify(Methods.hostBindings, this.store.hosts.listHostIdentities());
         publish();
         return {};
       });
@@ -7130,8 +7130,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           peer.meta.host = hello.host;
           peer.meta.features = hello.features ?? [];
           bindUplink();
-          await peer.request("host/ready", {}, this.timing.linkConnectTimeoutMs);
-          if (peer.isClosed || this.uplinkSocket !== ws) throw new RpcError("closed", "Root link was superseded during initialization");
+          await peer.request(Methods.hostReady, {}, this.timing.linkConnectTimeoutMs);
+          if (peer.isClosed || this.uplinkSocket !== ws) throw new RpcError(RpcCodes.closed, "Root link was superseded during initialization");
         }
         this.uplink = peer;
         this.attachUplinkLog(peer, hello.host);
@@ -7148,7 +7148,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         // `root:` setting: a hand-set root may be an ssh tunnel that is right even when a probe fails.
         this.rootAddresses.connected(target);
         this.setRootOnline(true);
-        await peer.request("registry/sync", { records: [...this.local.values()] });
+        await peer.request(Methods.registrySync, { records: [...this.local.values()] });
         // A roster learned while the Root was offline was stored but never published. The Root
         // replays its own records on connect; send this Host's rosters the other way too (v4-11 review).
         for (const team of this.rosterBook.values()) if (team.host === this.host) this.publishToRoot(team, peer);
@@ -7180,7 +7180,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private bindUplinkHandlers(peer: Peer, ws: WebSocket): void {
-    peer.on("host/bindings", (bindings: unknown) => {
+    peer.on(Methods.hostBindings, (bindings: unknown) => {
       if (peer.hostIdentity?.hostId === this.rootHostId && this.uplinkSocket === ws) this.installRootBindings(bindings);
     });
     peer.on(Methods.registrySnapshot, (x: { version: number; records: AgentRecord[] }) => {

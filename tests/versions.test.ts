@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { onlineVersions, PROTOCOL_VERSION } from "@cafe/protocol";
+import { Methods, onlineVersions, PROTOCOL_VERSION } from "@cafe/protocol";
 import { SCHEMA_VERSION } from "@cafe/daemon";
 import { startDaemon, waitFor } from "./helpers.ts";
 
@@ -21,6 +21,18 @@ function rawInitialize(addr: string, params: Record<string, unknown>): Promise<a
     ws.addEventListener("error", () => reject(new Error("socket error")));
   });
 }
+
+it("keeps the wire names for exact Order and Host readiness RPCs", () => {
+  expect(Methods).toMatchObject({
+    orderReport: "order/report",
+    orderResult: "order/result",
+    orderResumeResults: "order/resume-results",
+    orderCancelExact: "order/cancel-exact",
+    registrySync: "registry/sync",
+    hostReady: "host/ready",
+    hostBindings: "host/bindings",
+  });
+});
 
 describe("cafe versions across Daemons", () => {
   it("each side learns the other's cafe version", async () => {

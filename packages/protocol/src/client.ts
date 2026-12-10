@@ -8,6 +8,7 @@ import {
   Methods,
   PROTOCOL_VERSION,
   type AgentIdentity,
+  type Feature,
   type AgentRecord,
   type AgentStatus,
   type WaitingFor,
@@ -23,7 +24,9 @@ import {
   isOrchestratorDuty,
   renderTeamPlaybook,
 } from "./index.ts";
-import { Peer, RpcError } from "./peer.ts";
+import { Peer, RpcCodes, RpcError } from "./peer.ts";
+
+const assignmentRetryCodes: ReadonlySet<string> = new Set([RpcCodes.assignmentPending, RpcCodes.timeout, RpcCodes.closed]);
 
 export interface AgentResumeState {
   agentId: string;
@@ -202,7 +205,7 @@ export class CafeClient {
     return `${what}. If that Host already runs a newer cafe, restart it there (cafe daemon restart); otherwise upgrade cafe on it first, then restart.`;
   }
 
-  private warnIgnored(feature: string, effect: string): void {
+  private warnIgnored(feature: Feature, effect: string): void {
     const state = this.supports(feature);
     if (state === true) return;
     const claim = state === false ? "does not support" : "does not advertise";
@@ -443,7 +446,7 @@ export class CafeClient {
         peer.request(Methods.ping, {}, Math.max(1000, Math.min(10_000, quietMs))).then(
           () => { lastInbound = Date.now(); },
           (err: RpcError) => {
-            if (err?.code !== "timeout") { lastInbound = Date.now(); return; }
+            if (err?.code !== RpcCodes.timeout) { lastInbound = Date.now(); return; }
             this.opts.log?.("cafe daemon stopped answering; reconnecting");
             try { ws.close(); } catch { /* already closing */ }
             onGone();
@@ -638,7 +641,7 @@ export class CafeClient {
         try {
           receipt = await peer.request(Methods.orderReceive, { assignmentId, orderId: order.orderId, threadId: order.threadId }, 3000);
         } catch (err) {
-          if (!(err instanceof RpcError) || !["assignment_pending", "timeout", "closed"].includes(err.code)) throw err;
+          if (!(err instanceof RpcError) || !assignmentRetryCodes.has(err.code)) throw err;
           if (peer.isClosed) return;
           await new Promise<void>((resolve) => {
             const timer = setTimeout(resolve, 100);
@@ -774,7 +777,7 @@ export class CafeClient {
     // v4-13: a field the daemon cannot honour is refused BEFORE an Order exists. A silent
     // downgrade (an escalation that becomes a normal ask, a team message that broadcasts) is
     // worse than an error because the sender believes the wrong semantics succeeded.
-    const need = (feature: string, used: boolean, effect: string): void => {
+    const need = (feature: Feature, used: boolean, effect: string): void => {
       if (!used || this.supports(feature) === true) return;
       throw new RpcError("unsupported_capability", this.upgradeHint(`${this.who()} does not support ${feature}; ${effect}`));
     };
@@ -796,12 +799,12 @@ export class CafeClient {
   }
 
   async report(params: { threadId: string; orderId: string; text: string }): Promise<void> {
-    await this.req("order/report", params);
+    await this.req(Methods.orderReport, params);
   }
 
   async resumeOrderResults(threadId: string, orderId: string): Promise<ThreadEnvelope[]> {
     if (!this.peer) throw new Error("not connected to cafe daemon");
-    return this.peer.request("order/resume-results", { threadId, orderId });
+    return this.peer.request(Methods.orderResumeResults, { threadId, orderId });
   }
 
   /** v4-21: the whole result of an Order this Agent asked (replies, result reports, declines). */
@@ -812,7 +815,7 @@ export class CafeClient {
     declines: Array<{ agentId: string; address?: string; reason: string; unavailable?: boolean; started?: boolean }>;
   }> {
     if (!this.peer) throw new Error("not connected to cafe daemon");
-    return this.peer.request("order/result", { threadId, orderId });
+    return this.peer.request(Methods.orderResult, { threadId, orderId });
   }
 
   /** v4-26 rev.3: a roster observer reads a Thread of its own channels (latest Order by default). */
@@ -831,7 +834,7 @@ export class CafeClient {
 
   async cancel(threadId: string, orderId = this.askedOrders.get(threadId)): Promise<CancelResult> {
     if (!orderId) throw new RpcError("bad_request", "give the exact Order ID to cancel");
-    return this.peer!.request("order/cancel-exact", { threadId, orderId });
+    return this.peer!.request(Methods.orderCancelExact, { threadId, orderId });
   }
 
   close(): void {

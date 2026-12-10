@@ -11,7 +11,7 @@ import { tlsPaths } from "../../daemon/src/tls/store.ts";
 import { readTlsConfig } from "../../daemon/src/tls/trust.ts";
 import { trustCaForClient } from "../../daemon/src/tls/bootstrap.ts";
 import { daemonHttpUrl, isLoopbackAddr, isLoopbackHost } from "@cafe/protocol/urls";
-import { protocolMismatch } from "@cafe/protocol/version";
+import { protocolMismatch, type Feature } from "@cafe/protocol/version";
 import { isLoopbackDaemon, pinnedRootRequest, type DaemonRequest } from "./daemon-http.ts";
 import { follow as followRun } from "./follow.ts";
 import { formatApiError } from "./errors.ts";
@@ -175,7 +175,7 @@ export function requireProtocol(): Promise<DaemonHealth> {
 }
 
 /** v4-13: refuse a field the daemon cannot honour before creating an Order (never a silent downgrade). */
-export async function requireFeature(feature: string, used: boolean, effect: string): Promise<void> {
+export async function requireFeature(feature: Feature, used: boolean, effect: string): Promise<void> {
   if (!used) return;
   const h = await api<DaemonHealth>("/api/health");
   if (Array.isArray(h.features) && h.features.includes(feature)) return;

@@ -7,6 +7,13 @@ export interface FrameSocket {
   close(): void;
 }
 
+/** Wire codes that drive shared link and assignment decisions. Other codes remain extensible. */
+export const RpcCodes = {
+  assignmentPending: "assignment_pending",
+  timeout: "timeout",
+  closed: "closed",
+} as const;
+
 export class RpcError extends Error {
   readonly code: string;
   constructor(code: string, message: string) {
@@ -85,12 +92,12 @@ export class Peer {
   }
 
   request<R = any>(method: string, params: unknown = {}, timeoutMs = 30_000): Promise<R> {
-    if (this.isClosed) return Promise.reject(new RpcError("closed", "connection closed"));
+    if (this.isClosed) return Promise.reject(new RpcError(RpcCodes.closed, "connection closed"));
     const id = this.nextId++;
     return new Promise<R>((resolve, reject) => {
       const timer = timeoutMs > 0 ? setTimeout(() => {
         this.pending.delete(id);
-        reject(new RpcError("timeout", `${method} timed out after ${timeoutMs}ms`));
+        reject(new RpcError(RpcCodes.timeout, `${method} timed out after ${timeoutMs}ms`));
       }, timeoutMs) : undefined;
       this.pending.set(id, { resolve, reject, timer });
       this.write({ id, method, params });
@@ -103,7 +110,7 @@ export class Peer {
    * socket message batch. Errors (an error response, `timeout`, `closed`) reach the same callback.
    */
   requestSync(method: string, params: unknown, callback: SyncCallback, timeoutMs = 30_000): void {
-    if (this.isClosed) return callback(new RpcError("closed", "connection closed"));
+    if (this.isClosed) return callback(new RpcError(RpcCodes.closed, "connection closed"));
     const id = this.nextId++;
     let done = false;
     const once: SyncCallback = (error, result) => {
@@ -113,7 +120,7 @@ export class Peer {
     };
     const timer = timeoutMs > 0 ? setTimeout(() => {
       this.pending.delete(id);
-      once(new RpcError("timeout", `${method} timed out after ${timeoutMs}ms`));
+      once(new RpcError(RpcCodes.timeout, `${method} timed out after ${timeoutMs}ms`));
     }, timeoutMs) : undefined;
     this.pending.set(id, { resolve: (result) => once(undefined, result), reject: (error) => once(error as RpcError), timer });
     this.write({ id, method, params });
@@ -245,7 +252,7 @@ export class Peer {
     this.isClosed = true;
     for (const p of this.pending.values()) {
       if (p.timer) clearTimeout(p.timer);
-      p.reject(new RpcError("closed", "connection closed"));
+      p.reject(new RpcError(RpcCodes.closed, "connection closed"));
     }
     this.pending.clear();
   }
