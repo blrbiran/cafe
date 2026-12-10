@@ -78,7 +78,9 @@
 
 退场条件：若 FTS5 不支持 `contentless_delete`（SQLite < 3.43），本批整体回退。本机 SQLite 3.54.1，支持。
 
-### 3.D 结构批次（技术债：同一规则一处权威；本轮未做，下一轮入口）
+### 3.D 结构批次（技术债：同一规则一处权威；本轮部分完成）
+
+**as built（Round 104 续）：** Root/子两侧的 5 对 roster/agent push handler 收敛为 `bindRosterRelay(peer, relayHost, rootSide)`（`81316e1`）；`Conversation.tsx` 最后一处内联 open-status 谓词改走 `@cafe/protocol/status`。**未做、下一轮入口**：`ViewDeps` 查询/视图整块抽取、relay 授权判定 3 份收敛、有界 Root RPC + 本地兜底 4 份收敛、`server.ts` 的 `route({schema, handler})`。
 
 1. **查询/视图切片**：把 `withClarificationState`/`threadView`/`snapshot`/`thread`/`orderResult`/`projectTaskMetas` 等（V 簇，369 行）抽到 `packages/daemon/src/views/`，依赖注入 `ViewDeps`（测绘给出的签名）。`daemon.ts` 保留同名薄方法，调用点不变。这一步同时消掉路由里剩余的 TeamView 重建（v17 §3.F 的后续）。
 2. **Root/子 RPC handler 合并**：`onChildDaemon` 与 `bindUplinkHandlers` 里 5 对近重复（teamUpsert/teamRemove/channelDigest/teamRoster/hostIdentity）收敛为主要求 + 两侧各自的授权差异。
@@ -88,7 +90,9 @@
 
 每项验收：`architecture-boundaries` 扩展（新目录只允许窄依赖）、全量测试、`api-routes` 快照。
 
-### 3.E 测试批次（可维护与墙钟；本轮只做 §3.E.1，其余下一轮）
+### 3.E 测试批次（可维护与墙钟；本轮部分完成）
+
+**as built（Round 104 续）：** §3.E.1 worker 下限（`f44eca8`）；`unicast-deadline` 的三处脚本 sleep 从 5 s 缩到 0.8/2 s，该文件 15.5 s → 2.4 s（`81316e1`）。**未做、下一轮**：拆 `pi-extension.test.ts`、roster 单面文件合并、`useCleanup`/`tempDir` 统一、`findLastEvent` 删除。
 
 1. **负载高时 worker 被压到 2 个的缺陷**：`scripts/test-support.mjs` 的 `idle = cores − load; fit = max(2, idle/2)` 改为有下限的按核数比例（例如 `max(4, ceil(cores/2))`，并保留 `CAFE_TEST_WORKERS` 覆盖）。这是机器负载相关的老问题，不是测试本身。
 2. **拆 `pi-extension.test.ts`**（2,120 行 / 100 用例 / 11.9 s 硬 sleep）：按主题拆 4 个文件，sleep 换 `waitFor`/事件。
@@ -175,6 +179,8 @@
 | 修复 | `b047c8b` | 重放的属主检查只在 Root 侧；`notifyBatched` 回退为 `notify`（帧卡在提交门） |
 | 修复 | `ee8c724` | 等待中的 relay 目标按 7 天过期 |
 | 修复 | `827a872` | 单帧目标数上限 1000 |
+| 续做 | `81316e1` | §3.D 部分：`bindRosterRelay` 收敛 5 对 handler；§3.E 部分：`unicast-deadline` 15.5 s → 2.4 s |
+| 续做 | `6e093f9` | Conversation 最后一处内联 open-status 谓词 |
 
 ### 6.2 门禁
 
