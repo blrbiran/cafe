@@ -22,7 +22,7 @@ import {
   type OrderEffect,
   type OrderInput,
 } from "./domain/order-core.ts";
-import { clipThreadSummary, currentFinalReport } from "./domain/thread-view.ts";
+import { ThreadViews, type TaskParent, type TaskStatusRow, type ThreadPageOptions, type ThreadViewClip } from "./services/thread-views.ts";
 import { publishedJson } from "./wire.ts";
 import { Artifacts, attachmentMetadata, attachmentPullAllowanceMs } from "./artifacts.ts";
 import { Mirrors } from "./mirrors.ts";
@@ -63,7 +63,6 @@ import {
   HEARTBEAT_INTERVAL_MS,
   HEARTBEAT_MISSES,
   InitializeParams,
-  DEFAULT_THREAD_PAGE,
   MAX_ORDER_DEPTH,
   Methods,
   PROTOCOL_VERSION,
@@ -77,8 +76,6 @@ import {
   ChannelName,
   parseAddress,
   orderReplyView,
-  projectTaskStatus,
-  projectThreadTaskStatus,
   type AgentRecord,
   AgentStatus,
   WaitingFor,
@@ -272,7 +269,7 @@ export interface Timing {
 }
 
 /** Round 92 (#319 v9 B1): how much of a Thread an outbound view carries; see `Daemon.threadView`. */
-export type ThreadViewClip = "live" | "list" | "detail" | "full";
+export type { ThreadViewClip } from "./services/thread-views.ts";
 
 /** Recompute hints at least this often even without new outcomes, so time decay shows. */
 
@@ -600,6 +597,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   readonly linkTable: LinkTable;
   /** Round 92 (#319 v9 S2): search, the search/participant backfills and the daily prune timer. */
   readonly retention: Retention;
+  private readonly views: ThreadViews;
   private stagingTimer?: ReturnType<typeof setInterval>;
   /** Round 92 (#319 v9 S1): the per-channel observer digests and their persisted cursors. */
   readonly digests: ObserverDigests;
@@ -766,6 +764,22 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         stopped: () => this.stopped,
         log: (message) => this.log(message),
         intervalMs: () => this.timing.hintsIntervalMs,
+      });
+      this.views = new ThreadViews({
+        host: this.host,
+        isRoot: this.isRoot,
+        rootOnline: () => this.rootOnline,
+        threads: this.store.threads,
+        liveActivity: (id) => this.liveActivity.get(id),
+        cachedMeta: (id) => this.metas.get(id),
+        metaOf: (id) => this.metaOf(id),
+        clarificationState: (meta) => this.clarificationState(meta),
+        mirrorOf: (meta) => this.mirrorOf(meta),
+        fullLatestReply: (meta) => this.fullLatestReply(meta),
+        isFrontDoorOrder: (meta) => this.isFrontDoorOrder(meta),
+        rootTaskStatuses: (parents) => this.rootTaskStatuses(parents),
+        readEventsPage: (file, limit, before, opts) => this.store.readEventsPage(file, limit, before, opts),
+        openingOrderBody: (file) => this.store.openingOrderBody(file),
       });
       this.retention = new Retention({
         store: this.store,
@@ -4710,7 +4724,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
    */
   private bindOrderRelayRef(
     peer: Peer,
-    accept: (item: RelayRefItem, proof: OrderAssignmentDelivery, order: Order) => void,
+    accept: (proof: OrderAssignmentDelivery, order: Order) => void,
     deliver: (order: Order, agentId: string, proof: OrderAssignmentDelivery) => void,
   ): void {
     peer.on(Methods.orderRelayRef, (raw: unknown) => {
@@ -4723,7 +4737,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
             if (!this.store.pendingRelays.stage(item, peer.hostIdentity?.hostId)) this.log(`relay-ref for ${item.assignmentId} dropped: pending_relays is full`);
             continue;
           }
-          accept(item, resolved.proof, resolved.order);
+          accept(resolved.proof, resolved.order);
           deliver(resolved.order, item.agentId, resolved.proof);
         } catch (error) {
           this.log(`relay-ref ${item.assignmentId} not delivered: ${(error as Error).message}`);
@@ -4731,6 +4745,15 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       return {};
     });
+  }
+
+  private bindRootMediatedRelay(
+    peer: Peer,
+    accept: (proof: OrderAssignmentDelivery, order: Order, frame: "relay" | "relay-ref") => void,
+    deliver: (order: Order, agentId: string, proof: OrderAssignmentDelivery) => void,
+  ): void {
+    this.bindOrderRelay(peer, (proof, order) => accept(proof, order, "relay"), deliver);
+    this.bindOrderRelayRef(peer, (proof, order) => accept(proof, order, "relay-ref"), deliver);
   }
 
   /**
@@ -5093,7 +5116,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // v4-22 rev.3: a front door that delegated closes its Order while the work runs; say so on the
     // close itself, so the asker is not invited to chase a result that will come as a report.
     const linkedOpen = status === "done"
-      ? this.localTaskChildren(t.order.threadId, t.order.orderId, 1_000).filter((c) => !c.clarification &&
+      ? this.views.localTaskChildren(t.order.threadId, t.order.orderId, 1_000).filter((c) => !c.clarification &&
         isOpenStatus(c.status)).length
       : 0;
     this.emitEvent(t.order, { type: "order.closed", status, ...(linkedOpen > 0 ? { linkedOpen } : {}) });
@@ -6787,17 +6810,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (x.records.length) this.broadcastDelta(this.registry.upsert(x.records.map((r) => ({ ...r, host }))));
       return {};
     });
-    this.bindOrderRelay(peer, (proof, order) => {
-      if (peer.hostIdentity && (proof.ownerHostId !== peer.hostIdentity.hostId || order.from.host !== host || proof.creation.eventHostId !== peer.hostIdentity.hostId)) {
-        throw new RpcError("bad_assignment", "relay owner does not match the authenticated Host");
-      }
-    }, (order, agentId, proof) => this.deliver(order, agentId, proof));
-    // #319 v18 §3.F (protocol 7): the child's relay by reference — the creation/assignment rows
-    // arrived through the log this link ships; the frame only names them. The Root re-dispatches
-    // (the target may be on the Root itself or on another child), exactly like `order/relay`.
-    this.bindOrderRelayRef(peer, (item, proof, order) => {
-      if (peer.hostIdentity && (proof.ownerHostId !== peer.hostIdentity.hostId || order.from.host !== host || proof.creation.eventHostId !== peer.hostIdentity.hostId)) {
-        throw new RpcError("bad_assignment", "relay-ref owner does not match the authenticated Host");
+    // The Root re-dispatches; only the authenticated owner may send the Order here.
+    this.bindRootMediatedRelay(peer, (proof, order, frame) => {
+      const sender = peer.hostIdentity?.hostId;
+      if (peer.hostIdentity && (proof.ownerHostId !== sender || order.from.host !== host || proof.creation.eventHostId !== sender)) {
+        throw new RpcError("bad_assignment", `${frame} owner does not match the authenticated Host`);
       }
     }, (order, agentId, proof) => this.deliver(order, agentId, proof));
     this.onHostEvents(peer, (env) => this.applyReceived(env, { from: peer }, peer.meta.host as string | undefined));
@@ -7215,15 +7232,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         ws.close();
       }
     });
-    this.bindOrderRelay(peer, (proof) => {
+    this.bindRootMediatedRelay(peer, (proof, _order, frame) => {
       if (proof.assignment.targetHostId !== this.assignmentTargetHostId(this.host)) {
-        throw new RpcError("bad_assignment", "relay targets a different Host");
-      }
-    }, (order, agentId, proof) => this.deliverLocal(order, agentId, proof));
-    // #319 v18 §3.F (protocol 7): the Root relays by reference over the uplink it ships the log on.
-    this.bindOrderRelayRef(peer, (item, proof) => {
-      if (proof.assignment.targetHostId !== this.assignmentTargetHostId(this.host)) {
-        throw new RpcError("bad_assignment", "relay-ref targets a different Host");
+        throw new RpcError("bad_assignment", `${frame} targets a different Host`);
       }
     }, (order, agentId, proof) => this.deliverLocal(order, agentId, proof));
     this.onHostEvents(peer, (env) => this.applyReceived(env, { from: peer }, peer.meta.host as string | undefined));
@@ -7560,18 +7571,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   private localChildren(threadId: string, limit: number, beforeId?: string): ThreadMeta[] {
-    return this.store.threads.listByParent(threadId, limit, beforeId).map((meta) => this.threadView(this.metas.get(meta.threadId) ?? meta, "list"));
-  }
-
-  private localTaskChildren(threadId: string, orderId: string, limit = 10_001): ThreadMeta[] {
-    // `order.created`/`order.closed` are written to SQLite synchronously, so the row carries the
-    // durable lifecycle status; an in-memory meta may still hold an earlier snapshot of it.
-    return this.store.threads.listByParentOrder(threadId, orderId, limit).map((meta) => {
-      const live = this.metas.get(meta.threadId);
-      return this.threadView(live
-        ? { ...meta, lastActivityAt: Math.max(meta.lastActivityAt ?? 0, live.lastActivityAt ?? 0) }
-        : meta, "list");
-    });
+    return this.views.localChildren(threadId, limit, beforeId);
   }
 
   /**
@@ -7592,17 +7592,17 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     });
     if (this.isRoot) return pageOf(localPage, localPartial);
     const parent = this.metaOf(threadId);
-    if (parent?.from.host !== this.host || !this.rootOnline) {
-      return { children: local, partial: true, ...(local.length ? { nextCursor: local[local.length - 1]!.threadId } : {}) };
-    }
+    const partialPage = () => ({ children: local, partial: true, ...(local.length ? { nextCursor: local[local.length - 1]!.threadId } : {}) });
+    if (parent?.from.host !== this.host || !this.rootOnline) return partialPage();
     try {
-      const remote = await this.uplink!.request<ThreadMeta[]>("thread/children", { threadId, limit: pageLimit + 1, ...(beforeId ? { beforeId } : {}) }, 2000);
+      const remote = await this.requestRootView<ThreadMeta[]>("thread/children", { threadId, limit: pageLimit + 1, ...(beforeId ? { beforeId } : {}) }, 2000);
+      if (!remote) return partialPage();
       const byId = new Map(localPage.map((child) => [child.threadId, child]));
       for (const child of remote) if (child.from.host !== this.host || !byId.has(child.threadId)) byId.set(child.threadId, child);
       const all = [...byId.values()].sort((a, b) => b.createdAt - a.createdAt || (a.threadId < b.threadId ? 1 : -1));
       return pageOf(all, localPartial || all.length > pageLimit);
     } catch {
-      return { children: local, partial: true, ...(local.length ? { nextCursor: local[local.length - 1]!.threadId } : {}) };
+      return partialPage();
     }
   }
 
@@ -7654,7 +7654,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const events = this.store.readOrderEvents(meta.file, orderId);
     return projectOrderResult({
       threadId, orderId, meta, events, ...(authorized ? { authorized } : {}),
-      children: () => this.localTaskChildren(threadId, orderId),
+      children: () => this.views.localTaskChildren(threadId, orderId),
       replyAddress: (agentId) => this.registry.get(agentId)?.address,
       declineAddress: (agentId, authorized) => this.declinerAddress(agentId, authorized),
     });
@@ -7667,72 +7667,22 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return display.partial ? { ...projected, childrenPartial: true } : projected;
   }
 
-  /** Stored rows → outbound views (`threadView` at `clip`) carrying the derived task status. */
   async projectTaskMetas(metas: ThreadMeta[], clip: ThreadViewClip = "list"): Promise<ThreadMeta[]> {
-    const parents = this.isRoot ? [] : metas.filter((meta) => meta.from.host === this.host);
-    let remote = new Map<string, { taskStatus?: ThreadMeta["taskStatus"]; pendingChildren?: number; childrenPartial: boolean; reportedOrderId?: string }>();
-    if (!this.isRoot && this.rootOnline && parents.length) {
-      try {
-        const rows = await this.uplink!.request<Array<{ threadId: string; orderId: string; taskStatus?: ThreadMeta["taskStatus"]; pendingChildren?: number; childrenPartial: boolean; reportedOrderId?: string }>>(
-          Methods.threadTaskStatuses,
-          { parents: parents.map(({ threadId, orderId }) => ({ threadId, orderId })) },
-          3000,
-        );
-        remote = new Map(rows.map((row) => [`${row.threadId}:${row.orderId}`, row]));
-      } catch {
-        // A list must remain bounded when the Root cannot answer. Fall back to local evidence below.
-      }
+    return this.views.projectTaskMetas(metas, clip);
+  }
+
+  private rootTaskStatuses(parents: TaskParent[]): Promise<TaskStatusRow[] | undefined> {
+    return this.requestRootView<TaskStatusRow[]>(Methods.threadTaskStatuses, { parents }, 3000);
+  }
+
+  /** Read-only RPCs may fall back to the caller's local view when the Root cannot answer. */
+  private async requestRootView<T>(method: string, params: object, timeoutMs: number): Promise<T | undefined> {
+    if (!this.rootOnline || !this.uplink) return undefined;
+    try {
+      return await this.uplink.request<T>(method, params, timeoutMs);
+    } catch {
+      return undefined;
     }
-    // Read the current turn after the Root RPC: a parent can advance while we wait.
-    const missing = new Set(metas.map(({ threadId }) => threadId).filter((id) => !this.metas.has(id)));
-    const stored = this.store.threads.currentOrderIds([...missing]);
-    const threadScopedOf = (meta: ThreadMeta) => (this.metas.get(meta.threadId)?.orderId ?? stored.get(meta.threadId)) === meta.orderId;
-    // Round 91 (#319 v8 B2): one batched child lookup for the page instead of two queries per row.
-    // The exact-Order form is only used for a Thread whose metadata describes a different (later)
-    // turn, so the two kinds are split exactly as the per-Thread code did.
-    const childParents = metas.map((meta) => ({
-      threadId: meta.threadId,
-      ...(threadScopedOf(meta) ? {} : { orderId: meta.orderId }),
-    }));
-    const childRows = this.store.threads.childrenForParents(childParents, { cap: 10_000 });
-    return metas.map((meta) => {
-      const view = this.threadView(meta, clip);
-      const threadScoped = threadScopedOf(meta);
-      // Only persisted child facts feed the reducers. Rendering a child here adds
-      // reply clipping and clarification journal reads whose output is discarded.
-      const childView = childRows.get(meta.threadId) ?? { children: [], partial: false };
-      const children = childView.children;
-      const partial = threadScoped && childView.partial;
-      const localStatus = threadScoped
-        ? projectThreadTaskStatus(meta, children, partial)
-        : projectTaskStatus(meta, children, false);
-      // #236: the count of linked children still running, from the same evidence as the status.
-      // Only a complete view writes an integer; a partial view leaves it to the Root's answer.
-      const localPending = threadScoped && !partial ? this.pendingChildCount(children) : undefined;
-      // #176: how many linked children this Thread has, from the same complete evidence as the status.
-      // A front door that finished alone shows 0; a delegated Thread shows its children's count.
-      const localDelegated = threadScoped && !partial
-        ? children.filter((c) => !c.clarification || c.turns > 1).length
-        : undefined;
-      // #176: a team-channel Order routed to the front door — did the front door delegate, or finish
-      // alone? Only set from a complete view, and only for a front-door route.
-      const localDelegation = localDelegated === undefined ? undefined
-        : this.isFrontDoorOrder(meta) ? (localDelegated > 0 ? "delegated" as const : "self" as const) : undefined;
-      const projected = remote.get(`${meta.threadId}:${meta.orderId}`);
-      if (projected) {
-        // The Root sees every Host's children, so its answer wins when it has one. Local evidence only
-        // fills a status Root omitted (work created here that has not synced yet) or a view Root
-        // called incomplete.
-        let taskStatus = projected.taskStatus;
-        if (taskStatus === undefined || (projected.childrenPartial === true && localStatus)) taskStatus = localStatus ?? taskStatus;
-        if ((meta.reportedOrderId === meta.orderId || projected.reportedOrderId === meta.orderId) && taskStatus !== "working" && taskStatus !== "unknown") taskStatus = "done";
-        const pendingChildren = projected.childrenPartial === false && projected.pendingChildren !== undefined ? projected.pendingChildren : localPending ?? projected.pendingChildren;
-        return { ...view, ...projected, ...(taskStatus ? { taskStatus } : {}), ...(pendingChildren !== undefined ? { pendingChildren } : {}), ...(localDelegated !== undefined ? { delegatedChildren: localDelegated } : {}), ...(localDelegation ? { delegationTarget: localDelegation } : {}) };
-      }
-      if (localStatus) return { ...view, taskStatus: localStatus, ...(localPending !== undefined ? { pendingChildren: localPending } : {}), ...(localDelegated !== undefined ? { delegatedChildren: localDelegated } : {}), ...(localDelegation ? { delegationTarget: localDelegation } : {}) };
-      if (localDelegated !== undefined) return { ...view, delegatedChildren: localDelegated, ...(localDelegation ? { delegationTarget: localDelegation } : {}) };
-      return view;
-    });
   }
 
   /**
@@ -7749,12 +7699,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (member ? isOrchestratorDuty(member.duty) : isOrchestratorDuty(rec.duty)) return true;
     }
     return (meta.reason ?? "").includes("front door");
-  }
-
-  /** Linked children still in an open state (routing/delivering/working), excluding unanswered clarifications. */
-  private pendingChildCount(children: ThreadMeta[]): number {
-    return children.filter((child) => (!child.clarification || child.turns > 1) &&
-      isOpenStatus(child.status)).length;
   }
 
   /**
@@ -7787,20 +7731,6 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** An answer Order is journaled for this clarification (the durable acceptance record). */
   private answeredClarification(meta: ThreadMeta): boolean {
     return !!this.facts.clarificationAnswer(meta.file);
-  }
-
-  /** #244: a copy of `meta` carrying the derived clarification state, if it has a clarification. */
-  private withClarificationState(meta: ThreadMeta): ThreadMeta {
-    const withState = meta.clarification ? { ...meta, clarification: { ...meta.clarification, ...this.clarificationState(meta) } } : meta;
-    // v4-20: every read path (lists, snapshot, detail, the live UI push) goes through here, so a
-    // copy waiting on an offline owner never flickers back to "in progress".
-    const mirror = this.mirrorOf(meta);
-    if (mirror) return { ...withState, mirror };
-    if (withState.mirror) {
-      const { mirror: _drop, ...rest } = withState;
-      return rest;
-    }
-    return withState;
   }
 
   // ---- v4-20: copies of another Host's open Order (#154 step 2) --------------------------------
@@ -7843,34 +7773,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return this.mirrors.abandonCopies(host, yes, (id) => this.metas.get(id), (id) => this.metaOf(id), (code, message) => new RpcError(code, message));
   }
 
-  /**
-   * Round 92 (#319 v9 B1): the one outbound `ThreadMeta` view. Every list, page, detail, snapshot and
-   * live push goes through here, so the derived state (#244 clarification, v4-20 mirror) and the
-   * clipping rules cannot drift per endpoint again (#123, #244, #292 all did). `clip` is required:
-   *
-   *   - `live`   — the WebSocket push: derived state, nothing clipped (an open conversation must not
-   *                be cut to a 160-char preview).
-   *   - `list`   — lists, search, snapshot, children: replies/declines clipped, the current turn's
-   *                report clipped to 600 chars, an earlier turn's report omitted (#292 r55).
-   *   - `detail` — one Thread: the list view plus the whole stored report (the row keeps 4,000 chars).
-   *   - `full`   — a `full=1` channel page (#123/#292): the latest reply's whole body from the journal
-   *                and the current turn's report unclipped.
-   *
-   * `list` is idempotent (`threadView(threadView(m, "list"), "list")` equals `threadView(m, "list")`),
-   * which is what lets a caller project a stored row exactly once.
-   */
   threadView(meta: ThreadMeta, clip: ThreadViewClip): ThreadMeta {
-    const live = this.liveActivity.get(meta.threadId);
-    if (live !== undefined && live > (meta.lastActivityAt ?? 0)) meta = { ...meta, lastActivityAt: live };
-    const state = this.withClarificationState(meta);
-    if (clip === "live") return state;
-    const listed = clipThreadSummary(state);
-    if (clip === "list") return listed;
-    if (clip === "detail") return meta.finalReport ? { ...listed, finalReport: meta.finalReport } : listed;
-    const latest = this.fullLatestReply(meta);
-    if (!latest?.eventId) return listed;
-    const { repliesTruncated: _clipped, repliesOmitted: _omitted, finalReport: _preview, ...rest } = listed;
-    return { ...rest, replies: [latest.reply], repliesFull: true, ...(currentFinalReport(meta) ? { finalReport: meta.finalReport } : {}) };
+    return this.views.threadView(meta, clip);
   }
 
   snapshot(channel?: string) {
@@ -7922,11 +7826,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const local = this.thread(threadId, opts);
     if (this.isRoot || !this.rootOnline) return local;
     if (!local || (local.meta.parentThreadId && local.meta.from.host !== this.host)) {
-      try {
-        return await this.uplink!.request<ReturnType<Daemon["thread"]>>("thread/linked-detail", { threadId, ...opts }, 2000) ?? local;
-      } catch {
-        return local;
-      }
+      return await this.requestRootView<ThreadDetailView>("thread/linked-detail", { threadId, ...opts }, 2000) ?? local;
     }
     if (local.meta.from.host === this.host && local.meta.from.id?.startsWith("cli:")) {
       await this.catchUpReports(local.meta);
@@ -7935,22 +7835,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return local;
   }
 
-  thread(threadId: string, opts: { limit?: number; before?: string; heartbeats?: boolean } = {}): ThreadDetailView | undefined {
-    const meta = this.metaOf(threadId);
-    if (!meta) return undefined;
-    // A default page rather than the whole JSONL: the Web UI, SSE replay and `cafe thread` all hit this
-    // path, and parsing a long Thread whole blocked the event loop (#31). Callers that truly need
-    // everything page backwards from the end.
-    const limit = opts.limit === undefined ? DEFAULT_THREAD_PAGE : Math.max(1, opts.limit);
-    const page = this.store.readEventsPage(meta.file, limit, opts.before, { heartbeats: opts.heartbeats === true });
-    // #153: tell a viewer how many legacy heartbeat rows the default page skipped, so a long
-    // Thread's hidden history is not silently invisible.
-    // #291: the summary is a short title; a reader needs the first Order's whole body even when this
-    // page starts later. It is the journal's first event, read from the head of the file.
-    // #291: the first Order's whole body. The creation is the Thread's first event, so this is one
-    // indexed row — it used to decode the whole Thread for every detail view past the first page.
-    const openingBody = this.store.openingOrderBody(meta.file);
-    return { meta, ...page, ...(openingBody !== undefined ? { openingBody } : {}) };
+  thread(threadId: string, opts: ThreadPageOptions = {}): ThreadDetailView | undefined {
+    return this.views.thread(threadId, opts);
   }
 
   /**
