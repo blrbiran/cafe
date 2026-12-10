@@ -92,7 +92,7 @@
 
 ### 3.E 测试批次（可维护与墙钟；本轮部分完成）
 
-**as built（Round 104 续）：** §3.E.1 worker 下限（`f44eca8`）；`unicast-deadline` 的三处脚本 sleep 从 5 s 缩到 0.8/2 s，该文件 15.5 s → 2.4 s（`81316e1`）。**未做、下一轮**：拆 `pi-extension.test.ts`、roster 单面文件合并、`useCleanup`/`tempDir` 统一、`findLastEvent` 删除。
+**as built（Round 104 续）：** §3.E.1 worker 下限（`f44eca8`）；`unicast-deadline` 的三处脚本 sleep 从 5 s 缩到 0.8/2 s，该文件 15.5 s → 2.4 s（`81316e1`）。**未做、下一轮**：拆 `pi-extension.test.ts`、roster 单面文件合并、`useCleanup`/`tempDir` 统一。`findLastEvent`（无生产调用者的全 Thread 反向扫描）已删除，其三处测试改用 `readMatchingEvents`。
 
 1. **负载高时 worker 被压到 2 个的缺陷**：`scripts/test-support.mjs` 的 `idle = cores − load; fit = max(2, idle/2)` 改为有下限的按核数比例（例如 `max(4, ceil(cores/2))`，并保留 `CAFE_TEST_WORKERS` 覆盖）。这是机器负载相关的老问题，不是测试本身。
 2. **拆 `pi-extension.test.ts`**（2,120 行 / 100 用例 / 11.9 s 硬 sleep）：按主题拆 4 个文件，sleep 换 `waitFor`/事件。
@@ -181,6 +181,7 @@
 | 修复 | `827a872` | 单帧目标数上限 1000 |
 | 续做 | `81316e1` | §3.D 部分：`bindRosterRelay` 收敛 5 对 handler；§3.E 部分：`unicast-deadline` 15.5 s → 2.4 s |
 | 续做 | `6e093f9` | Conversation 最后一处内联 open-status 谓词 |
+| 续做 | `953b5ba` | §3.E：删除无生产调用者的 `findLastEvent` 全 Thread 扫描 |
 
 ### 6.2 门禁
 

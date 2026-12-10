@@ -288,7 +288,7 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
   3. **`cafe update` 升级演练**：真实停写 + 备份 + 回滚；本轮改了 schema（v8→v12），发布前务必跑一次。
 - **下一轮工作（不需要人，按优先级）：**
   1. **§3.D 结构切片（剩余）**：`ViewDeps` 查询/视图整块抽取（V 簇 369 行，先枚举签名）、relay 授权判定 3 份收敛、有界 Root RPC + 本地兜底 4 份收敛、`server.ts` 的 `route({schema, handler})`（−150~250 行，风险中高）。5 对 roster handler 已在 `81316e1` 收敛。
-  2. **§3.E 测试（剩余）**：拆 `pi-extension.test.ts`（2,120 行/100 用例/11.9 s 硬 sleep）、roster 单面文件合并、`useCleanup`/`tempDir` 统一；`findLastEvent` 的测试迁移后删除。`unicast-deadline` 已缩到 2.4 s。
+  2. **§3.E 测试（剩余）**：拆 `pi-extension.test.ts`（2,120 行/100 用例/11.9 s 硬 sleep）、roster 单面文件合并、`useCleanup`/`tempDir` 统一；`findLastEvent` 已删除（其测试改用 `readMatchingEvents`）。`unicast-deadline` 已缩到 2.4 s。
   3. **COMMIT 热路径**：seq/origin 缓存后重新 `perf-p99 --profile`，看 `INSERT INTO events`/`INSERT INTO threads`/search 的份额；再决定是否值得动提交方式（历史结论：跨回调合并更慢）。
   4. **relay-ref 的直接链路批量**：直连仍是每目标一帧完整正文；可评估「直连也按 Host 批量」但不做引用（无日志）。
 - **行为变化（需知悉）：**
