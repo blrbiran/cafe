@@ -1,7 +1,7 @@
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { lockServiceJob, safeAccountHome, serviceJob, type ServiceJobObservation, type ServiceJobOptions, type ServiceJobRunner } from "./service-job.ts";
 
 /**
  * Autostart: run `cafe daemon run` as a per-user service (launchd on macOS,
@@ -19,11 +19,19 @@ export interface ServiceSpec {
   /** PATH for the service, so headless Baristas can find `pi`, `claude`, `codex`. */
   path: string;
   home?: string;
+  /** Test jobs use a distinct label; production leaves this unset. */
+  label?: string;
 }
 
 export interface ServiceFile {
   file: string;
   content: string;
+  platform: "darwin" | "linux";
+  cafeHome: string;
+  /** The OS account home the unit belongs to. */
+  home: string;
+  /** The job/unit name (not the path). */
+  label: string;
   /** Commands that load the service, in order. */
   load: string[][];
   unload: string[][];
@@ -47,19 +55,21 @@ export function servicePath(envPath: string | undefined, exists: (d: string) => 
 const xml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
 export function serviceFile(spec: ServiceSpec): ServiceFile {
-  const home = spec.home ?? homedir();
+  // The account home from the OS account database, not `$HOME`, is the job's identity.
+  const home = spec.home ?? safeAccountHome();
+  const name = spec.label ?? (spec.platform === "darwin" ? LABEL : "cafe.service");
   // The daemon writes its own timestamped, capped `daemon.log` (#66). These files only catch what
   // escapes the daemon (a crash before the logger opens, a Node-level warning), so they get their
   // own small file instead of appending raw untimed output to the real log.
   const log = join(spec.cafeHome, "daemon.stdout.log");
   if (spec.platform === "darwin") {
-    const file = join(home, "Library", "LaunchAgents", `${LABEL}.plist`);
+    const file = join(home, "Library", "LaunchAgents", `${name}.plist`);
     const uid = process.getuid?.() ?? 501;
     const content = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key><string>${LABEL}</string>
+  <key>Label</key><string>${name}</string>
   <key>ProgramArguments</key>
   <array>
     <string>${xml(spec.node)}</string>
@@ -82,15 +92,14 @@ export function serviceFile(spec: ServiceSpec): ServiceFile {
 </plist>
 `;
     return {
-      file,
-      content,
+      file, content, platform: "darwin", cafeHome: spec.cafeHome, home, label: name,
       load: [["launchctl", "bootstrap", `gui/${uid}`, file]],
-      unload: [["launchctl", "bootout", `gui/${uid}/${LABEL}`]],
-      start: [["launchctl", "kickstart", `gui/${uid}/${LABEL}`]],
+      unload: [["launchctl", "bootout", `gui/${uid}/${name}`]],
+      start: [["launchctl", "kickstart", `gui/${uid}/${name}`]],
     };
   }
   if (spec.platform === "linux") {
-    const file = join(home, ".config", "systemd", "user", "cafe.service");
+    const file = join(home, ".config", "systemd", "user", name);
     const q = (s: string) => `"${s.replace(/(["\\])/g, "\\$1")}"`;
     const content = `[Unit]
 Description=cafe daemon
@@ -109,119 +118,145 @@ StandardError=append:${log}
 WantedBy=default.target
 `;
     return {
-      file,
-      content,
+      file, content, platform: "linux", cafeHome: spec.cafeHome, home, label: name,
       load: [
         ["systemctl", "--user", "daemon-reload"],
-        ["systemctl", "--user", "enable", "--now", "cafe.service"],
+        ["systemctl", "--user", "enable", "--now", name],
       ],
-      unload: [["systemctl", "--user", "disable", "--now", "cafe.service"]],
-      start: [["systemctl", "--user", "start", "cafe.service"]],
+      unload: [["systemctl", "--user", "disable", "--now", name]],
+      start: [["systemctl", "--user", "start", name]],
     };
   }
   throw new Error(`autostart is not supported on ${spec.platform} yet; run \`cafe daemon start\` from your login script`);
 }
 
-function run(cmds: string[][], ignoreErrors = false): void {
-  for (const [cmd, ...args] of cmds) {
-    try {
-      execFileSync(cmd!, args, { stdio: "pipe" });
-    } catch (err) {
-      if (!ignoreErrors) throw new Error(`${[cmd, ...args].join(" ")} failed: ${((err as { stderr?: Buffer }).stderr ?? "").toString().trim() || (err as Error).message}`);
-    }
+const jobFor = (f: Pick<ServiceFile, "platform" | "file" | "home" | "cafeHome" | "label">, opts: ServiceJobOptions = {}) =>
+  serviceJob(f.cafeHome, { ...opts, platform: f.platform, accountHome: opts.accountHome ?? f.home, file: f.file, label: f.label });
+
+export function installService(f: ServiceFile, opts: ServiceJobOptions = {}): void {
+  const job = jobFor(f, opts)!;
+  const { locked, release } = lockServiceJob(job, opts);
+  try {
+    locked.install(f.cafeHome, f);
+  } finally {
+    release();
   }
 }
 
-export function installService(f: ServiceFile): void {
-  mkdirSync(dirname(f.file), { recursive: true });
-  if (existsSync(f.file)) run(f.unload, true);
-  writeFileSync(f.file, f.content);
-  run(f.load);
-}
-
-export function uninstallService(f: ServiceFile): boolean {
-  if (!existsSync(f.file)) return false;
-  run(f.unload, true);
-  rmSync(f.file, { force: true });
-  return true;
+export function uninstallService(f: ServiceFile, opts: ServiceJobOptions = {}): boolean {
+  const job = jobFor(f, opts)!;
+  const { locked, release } = lockServiceJob(job, opts);
+  try {
+    return locked.uninstall(f.cafeHome);
+  } finally {
+    release();
+  }
 }
 
 /**
- * If autostart is installed for this CAFE_HOME, start the daemon through the
- * service manager (so it stays supervised) and return true. Returns false when
- * there is no such service or the service manager refused; callers then spawn.
+ * Start the managed job for this Home. Returns "absent" when the Home has no installed job (the
+ * caller may spawn manually); throws when a job exists but cannot be inspected or started, so a
+ * failed managed start never silently becomes a second, unsupervised daemon.
  */
-export function startInstalledService(cafeHome: string, platform: NodeJS.Platform = process.platform, home?: string, runner = run): boolean {
-  let f: ServiceFile;
+export function startInstalledService(cafeHome: string, platform: NodeJS.Platform = process.platform, home?: string, runner?: ServiceJobRunner): "started" | "absent" {
+  const job = serviceJob(cafeHome, { platform, accountHome: home, runner });
+  if (!job) return "absent";
+  const { locked, release } = lockServiceJob(job, { runner });
   try {
-    f = serviceFile({ platform, node: "", bin: "", cafeHome, path: "", home });
-  } catch {
-    return false;
-  }
-  if (!existsSync(f.file)) return false;
-  const installed = readFileSync(f.file, "utf8");
-  const marker = platform === "darwin" ? `<key>CAFE_HOME</key><string>${xml(cafeHome)}</string>` : `CAFE_HOME=${cafeHome}"`;
-  if (!installed.includes(marker)) return false;
-  try {
-    runner(f.start);
-    return true;
-  } catch {
-    return false;
+    const observation = locked.inspect(cafeHome);
+    if (observation.kind === "absent") return "absent";
+    if (observation.kind === "unknown" && !existsSync(job.file)) return "absent";
+    if (observation.kind !== "owned") throw new Error(`service_job_${observation.kind}: ${observation.detail}`);
+    return locked.start(cafeHome);
+  } finally {
+    release();
   }
 }
 
 /**
  * Point an installed autostart service at `bin` (normally `current/bin/cafe.js`)
- * and restart it. Returns false when no service is installed for this CAFE_HOME.
+ * and restart it. Returns "absent" when no service is installed for this CAFE_HOME.
  * `cafe update apply` needs this: otherwise launchd/systemd restarts the old
  * entry and the health check sees the old version, forcing a rollback (#27).
  */
 export function retargetInstalledService(
   cafeHome: string,
   bin: string,
-  opts: { platform?: NodeJS.Platform; home?: string; node?: string; path?: string; runner?: typeof run } = {},
-): boolean {
+  opts: { platform?: NodeJS.Platform; home?: string; node?: string; path?: string; runner?: ServiceJobRunner } & Pick<ServiceJobOptions, "accountHome" | "lockDir" | "uid"> = {},
+): "retargeted" | "absent" {
   const platform = opts.platform ?? process.platform;
-  // Locate the installed unit first, then reuse its node/PATH when rewriting it:
-  // the updater's own PATH may not be the one headless Baristas need.
-  let probe: ServiceFile;
+  const job = serviceJob(cafeHome, { ...opts, platform, accountHome: opts.accountHome ?? opts.home });
+  if (!job) return "absent";
+  const { locked, release } = lockServiceJob(job, opts);
   try {
-    probe = serviceFile({ platform, node: "", bin: "", cafeHome, path: "", home: opts.home });
-  } catch {
-    return false;
-  }
-  if (!existsSync(probe.file)) return false;
-  const installed = readFileSync(probe.file, "utf8");
-  const marker = platform === "darwin" ? `<key>CAFE_HOME</key><string>${xml(cafeHome)}</string>` : `CAFE_HOME=${cafeHome}"`;
-  if (!installed.includes(marker)) return false;
-  const installedNode =
-    platform === "darwin" ? /<key>ProgramArguments<\/key>\s*<array>\s*<string>([^<]*)<\/string>/.exec(installed)?.[1] : /ExecStart="([^"]*)"/.exec(installed)?.[1];
-  const installedPath = platform === "darwin" ? /<key>PATH<\/key><string>([^<]*)<\/string>/.exec(installed)?.[1] : /Environment="PATH=([^"]*)"/.exec(installed)?.[1];
-  let f: ServiceFile;
-  try {
-    f = serviceFile({
+    const observation = locked.inspect(cafeHome);
+    if (observation.kind === "absent") return "absent";
+    if (observation.kind === "unknown" && !existsSync(job.file)) return "absent";
+    if (observation.kind !== "owned") throw new Error(`service_job_${observation.kind}: ${observation.detail}`);
+    const f = serviceFile({
       platform,
-      node: opts.node ?? installedNode ?? process.execPath,
+      node: opts.node ?? observation.node ?? process.execPath,
       bin,
       cafeHome,
-      path: opts.path ?? installedPath ?? servicePath(process.env.PATH),
-      home: opts.home,
+      path: opts.path ?? observation.path ?? servicePath(process.env.PATH),
+      home: opts.home ?? job.accountHome,
+      label: job.label,
     });
-  } catch {
-    return false;
-  }
-  const runner = opts.runner ?? run;
-  try {
-    if (installed !== f.content) {
-      runner(f.unload, true);
-      writeFileSync(f.file, f.content);
-      runner(f.load);
-    } else {
-      // Already pointed at `current`: a restart is enough to load the new release.
-      runner(f.start);
-    }
-    return true;
-  } catch {
-    return false;
+    return locked.retarget(cafeHome, f);
+  } finally {
+    release();
   }
 }
+
+/**
+ * Install (or reinstall) the managed job while holding the job lock across the ownership check,
+ * any shutdown of the previous instance, and the service write. `verifyRunning` must throw when
+ * the answering daemon belongs to another Home; only then may `setRoot` change config.
+ */
+export async function installManagedService(
+  f: ServiceFile,
+  hooks: { verifyRunning: () => Promise<boolean>; shutdown: () => Promise<void>; waitStopped: () => Promise<void>; setRoot?: () => void },
+  opts: ServiceJobOptions = {},
+): Promise<void> {
+  const job = jobFor(f, opts)!;
+  const { locked, release } = lockServiceJob(job, opts);
+  try {
+    const observation = locked.inspect(f.cafeHome);
+    if (observation.kind === "foreign" || observation.kind === "unknown") throw new Error(`service_job_${observation.kind}: ${observation.detail}`);
+    if (await hooks.verifyRunning()) {
+      await hooks.shutdown();
+      await hooks.waitStopped();
+    }
+    hooks.setRoot?.();
+    locked.install(f.cafeHome, f);
+  } finally {
+    release();
+  }
+}
+
+/** Restart through a managed job when this Home has one; false means the caller may spawn manually. */
+export async function restartManagedService(
+  cafeHome: string,
+  hooks: { verifyRunning: () => Promise<boolean>; shutdown: () => Promise<void>; waitStopped: () => Promise<void> },
+  opts: ServiceJobOptions & { platform?: NodeJS.Platform; home?: string } = {},
+): Promise<boolean> {
+  const job = serviceJob(cafeHome, { ...opts, platform: opts.platform ?? process.platform, accountHome: opts.accountHome ?? opts.home });
+  if (!job) return false;
+  const { locked, release } = lockServiceJob(job, opts);
+  try {
+    const observation = locked.inspect(cafeHome);
+    if (observation.kind === "absent") return false;
+    if (observation.kind === "unknown" && !existsSync(job.file)) return false;
+    if (observation.kind !== "owned") throw new Error(`service_job_${observation.kind}: ${observation.detail}`);
+    if (await hooks.verifyRunning()) {
+      await hooks.shutdown();
+      await hooks.waitStopped();
+    }
+    locked.start(cafeHome);
+    return true;
+  } finally {
+    release();
+  }
+}
+
+export type ServiceJobView = ServiceJobObservation;

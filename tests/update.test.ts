@@ -7,7 +7,16 @@ import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { PROTOCOL_VERSION } from "../packages/protocol/src/version.ts";
-import { applyUpdate, readUpdateState, rollbackUpdate, updateStatus } from "../packages/cli/src/update.ts";
+import { applyUpdate as applyUpdateRaw, readUpdateState, rollbackUpdate as rollbackUpdateRaw, updateStatus } from "../packages/cli/src/update.ts";
+
+/** Keep the service-job lock, label and definition inside the test Home, never the person's real job. */
+const isolatedJob = (home: string) => ({
+  accountHome: home,
+  lockDir: join(home, "service-locks"),
+  label: process.platform === "darwin" ? "dev.cafe.round110-test" : "cafe-round110-test.service",
+});
+const applyUpdate = (opts: Parameters<typeof applyUpdateRaw>[0]) => applyUpdateRaw({ ...opts, serviceJobOptions: isolatedJob(opts.home) });
+const rollbackUpdate = (opts: Parameters<typeof rollbackUpdateRaw>[0]) => rollbackUpdateRaw({ ...opts, serviceJobOptions: isolatedJob(opts.home) });
 import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
 
 const homes: string[] = [];
@@ -203,7 +212,8 @@ describe("controlled update (#27)", () => {
     const entry = pathToFileURL(join(import.meta.dirname, "../packages/cli/src/update.ts")).href;
     const failure = execFileSync(process.execPath, ["--input-type=module", "-e", `
       import { rollbackUpdate } from ${JSON.stringify(entry)};
-      try { await rollbackUpdate({ home: ".", base: process.argv[1] }); }
+      import { join } from "node:path";
+      try { await rollbackUpdate({ home: ".", base: process.argv[1], serviceJobOptions: { accountHome: process.cwd(), lockDir: join(process.cwd(), "service-locks"), label: ${JSON.stringify(process.platform === "darwin" ? "dev.cafe.round110-test" : "cafe-round110-test.service")} } }); }
       catch (error) { console.log(error.message); }
     `, base], { cwd: home, encoding: "utf8" });
     expect(failure).toMatch(/schema 12.*at most 8/);
@@ -259,4 +269,68 @@ describe("daemon drain (#27)", () => {
       await d.stop();
     }
   }, 15_000);
+
+  it("refuses to apply while another Home owns the service job", async () => {
+    const { home, work } = await setup();
+    const label = process.platform === "darwin" ? "dev.cafe.round110-test" : "cafe-round110-test.service";
+    const file = process.platform === "darwin"
+      ? join(home, "Library", "LaunchAgents", `${label}.plist`)
+      : join(home, ".config", "systemd", "user", label);
+    mkdirSync(join(file, ".."), { recursive: true });
+    writeFileSync(file, process.platform === "darwin"
+      ? `<key>CAFE_HOME</key><string>/someone/else</string>`
+      : `[Service]\nEnvironment="CAFE_HOME=/someone/else"\n`);
+    await expect(applyUpdateRaw({
+      home, base: "http://127.0.0.1:1", file: makeRelease(work, "1.0.0"),
+      serviceJobOptions: { accountHome: home, lockDir: join(home, "service-locks"), label },
+    })).rejects.toThrow(/service_job_foreign/);
+    expect(existsSync(join(home, "releases"))).toBe(false);
+  });
+
+  it("treats a managed start failure after the switch as a failed apply, not a manual spawn", async () => {
+    const { home, work } = await setup();
+    const label = process.platform === "darwin" ? "dev.cafe.round110-test" : "cafe-round110-test.service";
+    const file = process.platform === "darwin"
+      ? join(home, "Library", "LaunchAgents", `${label}.plist`)
+      : join(home, ".config", "systemd", "user", label);
+    const oldBin = join(home, "releases", "0.0.1", "bin", "cafe.js");
+    mkdirSync(join(oldBin, ".."), { recursive: true });
+    writeFileSync(oldBin, "// old\n");
+    writeFileSync(join(home, "update.json"), JSON.stringify({ current: "0.0.1", lastGood: "0.0.1", updatedAt: 1, log: [] }));
+    mkdirSync(join(file, ".."), { recursive: true });
+    writeFileSync(file, process.platform === "darwin"
+      ? `<key>ProgramArguments</key><array><string>/opt/node</string><string>${oldBin}</string></array><key>EnvironmentVariables</key><dict><key>CAFE_HOME</key><string>${home}</string></dict><key>PATH</key><string>/usr/bin</string>`
+      : `[Service]\nExecStart="/opt/node" "${oldBin}"\nEnvironment="CAFE_HOME=${home}"\nEnvironment="PATH=/usr/bin"\n`);
+    let loaded = true;
+    const runner = (cmd: string[]) => {
+      if (cmd[0] === "launchctl") {
+        if (cmd[1] === "print" && cmd[2]?.split("/").length === 2) return { ok: true, stdout: "domain", stderr: "" };
+        if (cmd[1] === "print") return loaded
+          ? { ok: true, stdout: `state = not running\nprogram = /opt/node\npath = /usr/bin\nCAFE_HOME => ${home}`, stderr: "" }
+          : { ok: false, stdout: "", stderr: "Could not find service" };
+        if (cmd[1] === "bootout") { loaded = false; return { ok: true, stdout: "", stderr: "" }; }
+        if (cmd[1] === "bootstrap") {
+          if (readFileSync(file, "utf8").includes("9.9.9")) return { ok: false, stdout: "", stderr: "bootstrap failed for the candidate" };
+          loaded = true;
+          return { ok: true, stdout: "", stderr: "" };
+        }
+        return { ok: true, stdout: "", stderr: "" };
+      }
+      if (cmd[0] === "systemctl") {
+        if (cmd.includes("show")) return loaded
+          ? { ok: true, stdout: `LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\nUnitFileState=enabled\nFragmentPath=${file}\nDropInPaths=\nNeedDaemonReload=no\nEnvironment="CAFE_HOME=${home}"\nExecStart={ path=/opt/node ; argv[]=/opt/node ${oldBin} }\n`, stderr: "" }
+          : { ok: true, stdout: "LoadState=not-found\nActiveState=inactive\nMainPID=0\nFragmentPath=\nUnitFileState=\nNeedDaemonReload=no\n", stderr: "" };
+        return { ok: true, stdout: "", stderr: "" };
+      }
+      return { ok: false, stdout: "", stderr: "unexpected" };
+    };
+    const r = await applyUpdateRaw({
+      home, base: "http://127.0.0.1:1", file: makeRelease(work, "9.9.9"), healthTimeoutMs: 1200,
+      serviceJobOptions: { accountHome: home, lockDir: join(home, "service-locks"), label, runner },
+    });
+    expect(r.ok).toBe(false);
+    expect(r.rolledBack).toBe(true);
+    expect(r.health.error).toMatch(/bootstrap failed|no health response/);
+    expect(existsSync(join(home, "releases", "9.9.9"))).toBe(true);
+  });
 });

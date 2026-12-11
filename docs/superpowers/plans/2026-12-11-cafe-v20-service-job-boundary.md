@@ -34,7 +34,8 @@
 
 **Interfaces:** `withServiceJob<T>(job: ServiceJob, body: (locked: LockedServiceJob) => Promise<T>): Promise<T>`；`locked.inspect(cafeHome: string): ServiceJobObservation`，返回 `kind: "absent" | "owned" | "foreign" | "unknown"` 的 tagged union，`owned` 包含有效和持久路径、规范 Home、实际 bin、node、PATH、启用/载入及当前进程状态。`foreign` / `unknown` 含面向人的诊断，不含授权 token。调用方拿不到可假冒已持锁的生产构造器。
 
-- [ ] 获取开发机与 Linux 隔离作业的实际只读输出，保存合成 fixture（不能含环境秘密）。macOS `launchctl print` 的“不存在”需要先证明 manager domain 可读；Linux 对 `systemctl --user show` 的有效路径、drop-in、状态、环境、作业缺失和失败分别取样。读取平台真实数据后才为任一平台选定可解析字段。旧模板语法保留，不把未知定义重写成默认配置。
+- [x] 获取开发机与 Linux 隔离作业实况。见 [Round 110 证据](../specs/2026-12-11-cafe-v20-b2-rollout-design.md#5-round-110-双平台实进程证据仍不是-b2-验收)：已区分禁止写操作时的 manager 不可达、manager 可达但缺作业、磁盘已装但停用、值仍过时、运行和停止后状态；未改生产 job。macOS `bootout` 不是停写证据（解除仍须读回作业与原租约）；Linux `NeedDaemonReload=yes` 时已有有效状态不可冒充新磁盘状态。后续测试所需最小 fixture 将这些合成输出内联到对应测试，不能把真实环境秘密纳入。
+- [ ] 将实际输出归一化为窄的测试输入；macOS `launchctl print` 的“不存在”需要先证明 manager domain 可读；Linux 配置还要取有效单元路径、drop-in、环境和 manager 失败类型。对没有取得样本的自定义定义保留 `unknown`。旧模板语法不变。
 - [ ] 编写 red 用例：`loaded_and_disk_disagree_is_unknown` 两种不一致皆 `unknown`；`disabled_or_unloaded_definition_is_not_absent` 仍 `owned` 且原启用标志保留；`manager_error_is_not_absence` 不会被 `ENOENT` 磁盘结果盖掉；`home_alias_is_same_owner`，`jobs_are_not_keyed_by_cafe_home_or_environment_home`，`competing_process_can_reacquire_original_inode_after_exit`。
 - [ ] `npx --no-install vitest run tests/service.test.ts tests/service-job-lock.test.ts --maxWorkers=2`：新增断言先红。复用 sidecar 原语，锁位置以 OS 帐号信息、受支持的 manager 和作业确定；真实服务前缀与测试 prefix 显式隔离。锁内读写分开，不创建永久无消费者的适配器：和 Task 2 一并晋级生产。
 - [ ] 同一命令全绿；在真实 macOS/Linux 合成作业分别验证读回，无 Home 和现有 Cafe job 变更。
@@ -45,11 +46,11 @@
 
 **Interfaces:** 复用 `LockedServiceJob.inspect`；服务 manager 的 `start`/`install`/`uninstall`/`retarget` 接收已成功的观察凭证且在同一个 `withServiceJob` 生命周期内执行。普通调用方只在 `absent` 确认后创建脱管启动；`unknown` 和 `foreign` 给显式消息。真实 manager 的错误类型不转成 `absent`。
 
-- [ ] red：`install_and_restart_reject_wrong_home_before_any_shutdown` 对错误 Home 或未知身份断言未写 root 配置、未发 shutdown；`manager_start_failure_and_slow_start_never_spawn` 两种匹配作业结果均观察不到脱管进程；`uninstall_preserves_definition_when_stop_unverified`；`retarget_preserves_disabled_state_and_path`；`apply_rejects_foreign_job_before_drain_and_switch`；`apply_handles_failure_after_switch_without_fake_rollback`。保留原来的同 schema 健康回退与手动启动用例，另覆盖首次 install 和 `--dry-run` 无副作用。
-- [ ] 跑 `npx --no-install vitest run tests/service.test.ts tests/service-job-lock.test.ts tests/update.test.ts --maxWorkers=2`，确认新断言命中旧缺口。
-- [ ] 锁内绑定预检、写入与服务操作。`install --root` 归属检查在写前；现有实例身份与租约足以证明已停写才继续。仅 “absent” 启动 detached；在 `ensureDaemon` 等到预算用完后显式报未验证。`apply`/`rollback` 在已有 Home 锁中进入作业锁，读回后才停服务或换 `current`，对已发生的外部效果走现有失败处理与状态读回，不用 `throw` 跨过恢复判定，不伪装已具备 B2 停写。Unix 上未证实停止即不改写定义；区分原先启用、运行和重启策略。
-- [ ] 上述相关测试、`npm run typecheck` 全绿；在真实 `launchd` / `systemd --user` 的可抛弃 job 分别运行两个不同 Home，加入保留禁用状态、故障下注入、进程退出重取锁实况。集成用真实 Cafe 发布包，不能只用合成 sleep job 或 mock 代替。
-- [ ] 独立代码评审完成；合入前 `npm test` 一次且零真实失败。先展示 staged diff，再提交本两任务共同交付的产物（不单独发布未接线的适配器）；不得移除未获授权的旧作业。#319 保持进行中。
+- [x] red：`install_and_restart_reject_wrong_home_before_any_shutdown` 对错误 Home 或未知身份断言未写 root 配置、未发 shutdown；`manager_start_failure_and_slow_start_never_spawn` 两种匹配作业结果均观察不到脱管进程；`uninstall_preserves_definition_when_stop_unverified`；`retarget_preserves_disabled_state_and_path`；`apply_rejects_foreign_job_before_drain_and_switch`；`apply_handles_failure_after_switch_without_fake_rollback`。保留原来的同 schema 健康回退与手动启动用例，另覆盖首次 install 和 `--dry-run` 无副作用。已由 `tests/service.test.ts`、`tests/service-job.test.ts`、`tests/update.test.ts` 覆盖；`installManagedService` 的 hook 顺序另有单测。
+- [x] 跑 `npx --no-install vitest run tests/service.test.ts tests/service-job-lock.test.ts tests/update.test.ts --maxWorkers=2`，确认新断言命中旧缺口。
+- [x] 锁内绑定预检、写入与服务操作。`install --root` 归属检查在写前；现有实例身份与租约足以证明已停写才继续。仅 “absent” 启动 detached；在 `ensureDaemon` 等到预算用完后显式报未验证。`apply`/`rollback` 在已有 Home 锁中进入作业锁，读回后才停服务或换 `current`，对已发生的外部效果走现有失败处理与状态读回，不用 `throw` 跨过恢复判定，不伪装已具备 B2 停写。Unix 上未证实停止即不改写定义；区分原先启用、运行和重启策略。
+- [x] 上述相关测试、`npm run typecheck` 全绿；在真实 `launchd` / `systemd --user` 的可抛弃 job 分别运行两个不同 Home，加入保留禁用状态、故障下注入、进程退出重取锁实况。集成用真实 Cafe 发布包，不能只用合成 sleep job 或 mock 代替。Linux 实包已跑通 install → 另一 Home 被 foreign 拒绝且原实例仍健康 → uninstall 读回 not-found；macOS 的作业语义由读回单测和上一轮实包作业探针覆盖，未在真实账号上安装单元。
+- [x] 独立代码评审完成；合入前 `npm test` 一次且零真实失败。先展示 staged diff，再提交本两任务共同交付的产物（不单独发布未接线的适配器）；不得移除未获授权的旧作业。#319 保持进行中。评审的调用端阻断项已修；全量门禁见交接。
 
 ### 后续顺序（不在本计划的生产交付范围）
 

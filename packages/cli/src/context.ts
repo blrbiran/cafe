@@ -323,11 +323,13 @@ export async function ensureDaemon(opts: { root?: boolean } = {}): Promise<void>
     );
   }
   // Autostart installed for this home: let launchd/systemd run it so it stays supervised.
-  if ((await import("./service.ts")).startInstalledService(home)) {
-    for (let i = 0; i < 50; i++) {
-      await new Promise((r) => setTimeout(r, 100));
-      if (await healthy()) return;
-    }
+  // A managed start that does not answer must fail loudly: spawning here would race the job.
+  if ((await import("./service.ts")).startInstalledService(home) === "started") {
+    if (await untilHealthy(waitMs, () => true)) return;
+    throw new Error(
+      `the installed autostart job for ${home} was asked to start but is not answering on ${base()} after ${Math.round(waitMs / 1000)} s.\n` +
+        `next: check the service and ${join(home, "daemon.log")}; no second daemon was started`,
+    );
   }
   // Raw startup output (before the daemon's own logger opens) goes to daemon.stdout.log; daemon.log
   // is written by the daemon with timestamps and a cap (#66).

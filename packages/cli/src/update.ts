@@ -6,7 +6,8 @@ import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { acquireMaintenanceLock, createMaintenanceScratch } from "./maintenance-lock.ts";
-import { retargetInstalledService } from "./service.ts";
+import { lockServiceJob, serviceJob, type LockedServiceJob, type ServiceJobOptions } from "./service-job.ts";
+import { retargetInstalledService, serviceFile, servicePath } from "./service.ts";
 
 /**
  * Controlled update / rollback (#27, v4-2). The updater runs in the CLI, not in
@@ -151,10 +152,50 @@ function startDaemon(dir: string, home: string): void {
  * Start the release `current` points at. On a service-managed machine the unit is
  * retargeted at `current/bin/cafe.js` first: launchd/systemd would otherwise
  * restart the old entry and the health check would see the old version (#27).
+ * A failed managed start is reported, never replaced by an unsupervised spawn.
  */
-function startRelease(home: string, version: string): void {
-  if (retargetInstalledService(home, join(currentLink(home), "bin", "cafe.js"))) return;
+function startRelease(home: string, version: string, locked?: LockedServiceJob): { ok: boolean; error?: string } {
+  const bin = join(currentLink(home), "bin", "cafe.js");
+  if (locked) {
+    try {
+      const observed = locked.inspect(home);
+      if (observed.kind === "absent" || (observed.kind === "unknown" && !existsSync(locked.job.file))) {
+        startDaemon(join(releasesDir(home), version), home);
+        return { ok: true };
+      }
+      if (observed.kind !== "owned") return { ok: false, error: `service_job_${observed.kind}: ${observed.detail}` };
+      const f = serviceFile({
+        platform: observed.job.platform,
+        node: observed.node ?? process.execPath,
+        bin,
+        cafeHome: home,
+        path: observed.path ?? servicePath(process.env.PATH),
+        home: observed.job.accountHome,
+        label: observed.job.label,
+      });
+      locked.retarget(home, f);
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: (error as Error).message };
+    }
+  }
+  try {
+    if (retargetInstalledService(home, bin) === "retargeted") return { ok: true };
+  } catch (error) {
+    return { ok: false, error: (error as Error).message };
+  }
   startDaemon(join(releasesDir(home), version), home);
+  return { ok: true };
+}
+
+/** Refuse before draining, stopping or switching when the service job belongs to another Home. */
+function assertServiceReleaseAllowed(home: string, locked?: LockedServiceJob): void {
+  if (!locked) return;
+  const observed = locked.inspect(home);
+  if (observed.kind === "foreign") throw new Error(`service_job_foreign: ${observed.detail}; refusing before drain`);
+  if (observed.kind === "unknown" && existsSync(locked.job.file)) {
+    throw new Error(`service_job_unknown: ${observed.detail}; refusing before drain`);
+  }
 }
 
 async function waitHealthy(base: string, version: string, timeoutMs: number): Promise<HealthResult> {
@@ -203,18 +244,24 @@ export interface ApplyOptions {
   sha256?: string;
   drainTimeoutMs?: number;
   healthTimeoutMs?: number;
+  /** Tests isolate the service job; production uses the OS account's real job. */
+  serviceJobOptions?: ServiceJobOptions;
 }
 
 export async function applyUpdate(opts: ApplyOptions): Promise<ApplyResult> {
   const release = acquireMaintenanceLock(opts.home);
+  const job = serviceJob(opts.home, opts.serviceJobOptions);
+  const jobLock = job ? lockServiceJob(job, opts.serviceJobOptions) : undefined;
   try {
-    return await applyLocked(opts);
+    assertServiceReleaseAllowed(opts.home, jobLock?.locked);
+    return await applyLocked(opts, jobLock?.locked);
   } finally {
+    jobLock?.release();
     release();
   }
 }
 
-async function applyLocked(opts: ApplyOptions): Promise<ApplyResult> {
+async function applyLocked(opts: ApplyOptions, jobLock?: LockedServiceJob): Promise<ApplyResult> {
   const { home, base, file, sha256, drainTimeoutMs = 30_000, healthTimeoutMs = 30_000 } = opts;
   const state = readUpdateState(home);
   if (!existsSync(file)) throw new Error(`no such release file: ${file}`);
@@ -290,8 +337,8 @@ async function applyLocked(opts: ApplyOptions): Promise<ApplyResult> {
   // exact pre-upgrade database.
   const backup = backUpDatabase(home, to);
   switchCurrent(home, to);
-  startRelease(home, to);
-  const hr = await waitHealthy(base, to, healthTimeoutMs);
+  const started = startRelease(home, to, jobLock);
+  const hr = started.ok ? await waitHealthy(base, to, healthTimeoutMs) : { ok: false, error: started.error };
   if (hr.ok) {
     const previousGood = state.lastGood === to ? state.previousGood : state.lastGood;
     writeUpdateState(home, { current: to, lastGood: to, previousGood, updatedAt: Date.now(), log: logEntry(state, { at: Date.now(), action: "apply", ok: true, from, to }) });
@@ -302,8 +349,8 @@ async function applyLocked(opts: ApplyOptions): Promise<ApplyResult> {
   const back = state.current ?? state.lastGood;
   if (back && existsSync(join(releasesDir(home), back))) {
     switchCurrent(home, back);
-    startRelease(home, back);
-    const old = await waitHealthy(base, back, healthTimeoutMs);
+    const restarted = startRelease(home, back, jobLock);
+    const old = restarted.ok ? await waitHealthy(base, back, healthTimeoutMs) : { ok: false, error: restarted.error };
     writeUpdateState(home, {
       current: back,
       lastGood: state.lastGood ?? back,
@@ -318,18 +365,22 @@ async function applyLocked(opts: ApplyOptions): Promise<ApplyResult> {
   return { ok: false, from, to, switched: true, health: hr, rolledBack: false, drained, warning };
 }
 
-type RollbackOptions = { home: string; base: string; healthTimeoutMs?: number };
+type RollbackOptions = { home: string; base: string; healthTimeoutMs?: number; serviceJobOptions?: ServiceJobOptions };
 
 export async function rollbackUpdate(opts: RollbackOptions): Promise<ApplyResult> {
   const release = acquireMaintenanceLock(opts.home);
+  const job = serviceJob(opts.home, opts.serviceJobOptions);
+  const jobLock = job ? lockServiceJob(job, opts.serviceJobOptions) : undefined;
   try {
-    return await rollbackLocked(opts);
+    assertServiceReleaseAllowed(opts.home, jobLock?.locked);
+    return await rollbackLocked(opts, jobLock?.locked);
   } finally {
+    jobLock?.release();
     release();
   }
 }
 
-async function rollbackLocked(opts: RollbackOptions): Promise<ApplyResult> {
+async function rollbackLocked(opts: RollbackOptions, jobLock?: LockedServiceJob): Promise<ApplyResult> {
   const { home, base, healthTimeoutMs = 30_000 } = opts;
   const state = readUpdateState(home);
   // Older state files did not record the previous healthy release separately. Ignore failed
@@ -358,8 +409,8 @@ async function rollbackLocked(opts: RollbackOptions): Promise<ApplyResult> {
   }
   if (before) await stopDaemon(base);
   switchCurrent(home, back);
-  startRelease(home, back);
-  const hr = await waitHealthy(base, back, healthTimeoutMs);
+  const started = startRelease(home, back, jobLock);
+  const hr = started.ok ? await waitHealthy(base, back, healthTimeoutMs) : { ok: false, error: started.error };
   writeUpdateState(home, {
     current: back,
     lastGood: hr.ok ? back : state.lastGood,

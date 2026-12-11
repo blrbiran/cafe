@@ -57,11 +57,12 @@ daemon
   .description("stop and start the daemon (config changes marked restart required)")
   .action(async () => {
     const cfg = loadConfig();
-    if (await ownDaemonRunning()) {
-      await api("/api/shutdown", { method: "POST" });
-      for (let i = 0; i < 50 && (await healthy()); i++) await new Promise((r) => setTimeout(r, 100));
-    }
-    await ensureDaemon({ root: cfg.mode === "root" });
+    const managed = await (await import("../service.ts")).restartManagedService(cafeHome(), {
+      verifyRunning: () => ownDaemonRunning(),
+      shutdown: async () => { await api("/api/shutdown", { method: "POST" }); },
+      waitStopped: async () => { for (let i = 0; i < 50 && (await healthy()); i++) await new Promise((r) => setTimeout(r, 100)); },
+    });
+    if (!managed) await ensureDaemon({ root: cfg.mode === "root" });
     const h = await api("/api/health");
     out(`cafe daemon restarted on ${base()} (host ${h.host}${h.isRoot ? ", root" : ""}, pid ${h.pid})`, h);
   });
@@ -144,13 +145,14 @@ daemon
       path: (await import("../service.ts")).servicePath(process.env.PATH),
     });
     if (o.dryRun) return out(`# ${f.file}\n${f.content}\n# then: ${f.load.map((c) => c.join(" ")).join(" && ")}`, f);
-    if (o.root) setConfigValue("mode", "root");
-    // A daemon started by hand would hold the lock; hand over to the service.
-    if (await healthy()) {
-      await api("/api/shutdown", { method: "POST" });
-      for (let i = 0; i < 50 && (await healthy()); i++) await new Promise((r) => setTimeout(r, 100));
-    }
-    (await import("../service.ts")).installService(f);
+    // #319 v20 B2: ownership is checked under the job lock before config or shutdown. A service
+    // job that belongs to another Home, or cannot be read back, stops the command here.
+    await (await import("../service.ts")).installManagedService(f, {
+      verifyRunning: () => assertNotForeign(cafeHome()),
+      shutdown: async () => { await api("/api/shutdown", { method: "POST" }); },
+      waitStopped: async () => { for (let i = 0; i < 50 && (await healthy()); i++) await new Promise((r) => setTimeout(r, 100)); },
+      ...(o.root ? { setRoot: () => setConfigValue("mode", "root") } : {}),
+    });
     for (let i = 0; i < 50 && !(await healthy()); i++) await new Promise((r) => setTimeout(r, 100));
     out(`installed ${f.file}; daemon ${(await healthy()) ? "running" : "not answering yet, see ~/.cafe/daemon.log"}`, { file: f.file });
   });
