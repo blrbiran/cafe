@@ -47,3 +47,24 @@
 - macOS：在本机真实 `gui` domain 以一次性标签启动独立 `/bin/sleep` 作业，`launchctl print` 可见运行状态与 PID；`bootout` 后同一目标明确不存在。第二个一次性作业实证：`plutil` 能从磁盘读回带空格和 XML 转义的 Home；原位改动测试 plist 不改变 manager 内已载入的 Home，必须同时读回持久定义与有效定义。两个作业均已卸载，未触及现有 Cafe 作业，未验证双身份、真实发布包或候选接管。
 - Linux：本机 Docker CLI 的 OrbStack 本地 socket 不存在，未取得 `systemd --user` 实况。不能用 mock 或 macOS 结果代替该平台门禁。
 - 代码基线：service/update/maintenance-lock 相关 19/19、typecheck 通过，与部署证据分开登记。
+
+## 5. Round 110 双平台实进程证据（仍不是 B2 验收）
+
+从已合入的 Round 109 源码在新隔离 checkout 构建并离线 pack `0.2.0`，同一份 tarball 分别在本机 `launchd` 和已有隔离 Linux 实例的 `systemd --user` 下以唯一临时作业运行。真实管理器 PID 与 `/api/health` 一致，health 返回 `homeId`、协议 7、schema 12；`/api/snapshot` 返回本夹具 Host，同一 Home 的第二个实包 `daemon run` 被拒。未使用固定生产作业名，所有测试作业均已卸载/回收。这是包和现有 daemon 租约基线，不证明跨 Home 服务锁、启动许可、真实接单或失败后保库。
+
+- **包与停写证据。** 两个平台停止自己的测试作业后，都能重新取得原 `daemon-lease.db`。对 macOS 上的真实 Cafe 包，`bootout` 退出成功后立即 `print`，原作业仍可能可见。按确切目标进行有界读回，确认 manager 可读且该作业明确不存在，再确认租约。这两个证据不能用一次退出码或固定等待替换。
+- **Linux 缺失与失败。** systemd 255 的实际样本中，manager 可达且无此 unit：`LoadState=not-found`, `ActiveState=inactive`, `MainPID=0`, `FragmentPath=`，`show` 成功。已装但禁用：`LoadState=loaded`, `ActiveState=inactive`, `UnitFileState=disabled`, `FragmentPath` 非空。runtime link 未启动也报 `loaded/inactive`，`UnitFileState=linked-runtime`。直接暂态作业启动后报 `loaded/active/running`、非零 `MainPID` 与 `UnitFileState=transient`。仅改 `DBUS_SESSION_BUS_ADDRESS` 时真实 manager 仍能应答；同时把 `XDG_RUNTIME_DIR` 和 session bus 指向不存在位置后报 `Failed to connect to bus` 并 exit 1。不能用空输出鉴别缺失，也不能假定一个环境变量切换了实际 manager。
+- **Linux 读回两边。** 唯一的 runtime link 启动后，改写该测试 unit 的源定义但不 reload；manager `Environment` 仍包含原合成 Home，`NeedDaemonReload=yes`。macOS 上轮亦观察到加载态与磁盘态分离。生产判定须核对有效配置、持久归属和 manager 身份；未知或不一致不能走脱管分支。fixture runtime link 清理后 `LoadState=not-found`。
+- **SQLite 备份兼容面。** 本机已安装的 Node 22.23.4、24.22.3 都通过模块级 `backup()`：源库仍有未 checkpoint 的 WAL，重开副本 `quick_check=ok`，只包含备份时已提交事实并保持当时 schema。没有测备份完成记录的原子发布或断电恢复。
+
+仍缺不同 OS 运行身份下的旧包权威访问拒绝、代表性 headless runtime 的目录和配置访问、真实包候选交接及迁移失败保库。不要把同 UID 作业样本登记为旧包隔离验收。
+
+## 6. Round 110 候选启动副作用清单（现状审计）
+
+独立只读审计了启动装配与入口。以下定位用于编写 B2 候选实现的红测，不能当现有实现已满足合同。
+
+- **写权先于本地准备。** `packages/daemon/src/index.ts:114–161` 先取租约与 PID 标记，再加载持久配置、日志与 Store。未来一次性许可校验必须落在取租约后、任何配置和 Store 变更前。打开/迁移库、中断取消修复和只基于本地既有事实的确定性恢复可在候选阶段；这些不等同于允许正常业务写入。
+- **别把 `recover()` 当纯函数。** `packages/daemon/src/daemon.ts:6737–6756` 会运行终结效果、收敛接受答案、布置计时并重放 pending 指派；`finishOrderRecovery()` 还会安排唤醒。先分清本地折叠/提交和派发/唤醒；激活后、派发前崩溃仍须能从现库重建，不能复制一份 reducer 或只缓存待办。
+- **HTTP/WS 要有一个激活边界。** `packages/daemon/src/index.ts:327,386` 现在先开监听再恢复；`packages/daemon/src/server.ts:378–431` 依次开放明文、TLS 与 WS 接入，`/api/health` 可在 Order 尚未恢复时应答。不能以其中一个监听成功或 HTTP 200 判定可接单。候选只开放绑定本实例的本地快照和无副作用就绪探测；其余 HTTP 与 WS/RPC（含注册、授权、relay/日志）应在解析后的写入/派发前统一拒绝或推迟。
+- **区分 Supervisor 准备与进程作用。** `packages/daemon/src/index.ts:343–376` 当前在 Order 恢复前 restore；`packages/daemon/src/supervisor.ts:286` 涉及回收和启动 worker。候选可验证/装配本地状态，但 reap、重接与拉起是外部效果，移至激活后且要有重建依据。不能要求模型完成真实调用来证明路由已就绪。
+- **明确计时器与外呼归属。** `packages/daemon/src/daemon.ts:861–880` 在构造期启动保留期、artifact/暂存清理、digest、hints 与链接计时器；延迟一段时间并不等于不会在验证期运行。把破坏性后台清理和网络/派发计时器放在激活边界，保留廉价本地诊断。`packages/daemon/src/tls/bootstrap.ts:60–94` 的初次 CA bootstrap 也可能外呼；区分本地证书读回/准备与远端获取、续签、enrollment，连同 `packages/daemon/src/index.ts:339–342,395–415` 的重试、Root 连线、通告与发现一起验收。

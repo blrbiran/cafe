@@ -263,6 +263,15 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 110 — #319 v20：双平台实包基线与候选启动审计
+
+- **接手。** 先读 [B2 规格 §5–6](../superpowers/specs/2026-12-11-cafe-v20-b2-rollout-design.md#5-round-110-双平台实进程证据仍不是-b2-验收) 与[作业边界计划](../superpowers/plans/2026-12-11-cafe-v20-service-job-boundary.md)。先 `git status` 核对本轮本地文档改动；未提交、未推送。协议 7、schema 12 不变。
+- **本轮证据。** 已有隔离 OrbStack Linux 实例能运行真实 `systemd --user`，不再受 Docker socket 阻塞。同一个新构建的 `0.2.0` tarball 在 `launchd` 和 `systemd --user` 的独立临时作业启动，核对了管理 PID、真实 health/snapshot、同 Home 第二个 daemon 被拒、作业确认停止后原租约可再拿。两个平台均观察到运行态与磁盘配置可不一致。macOS `bootout` 成功时作业仍可见；Linux 区分 `not-found`、已装未启用、配置漂移和 bus 连接失败。所有试验作业已回收，未改生产服务。
+- **备份与候选。** Node 22.23.4、24.22.3 的模块级 SQLite 备份在有未 checkpoint WAL 的合成库上都可只读重开，对账通过。独立只读审计列出构造期 retention、监听/WS、Supervisor、TLS、Order 恢复效果和 Root 外呼；候选闸门不能只用 `recoveringOrders`，探测与对外接单不能混用。
+- **执行顺序。** 作业计划的原生实况采样已取得；先落四状态读回、实际 job 身份锁和 install/uninstall/start/restart/retarget 调用端的整体回归，不等待部署产品范围决定。随后在临时 Home 完成一次性候选交接、激活回执/断线竞态与迁移后停写。实际平台样本和普通租约不能替代跨 Home 互斥、双 OS 身份旧包隔离或迁移故障验收。尚未实现产品代码；本轮不重复跑上轮全量。
+- **需要另定／不做。** 专用运行身份如何兼容既有账号、凭据和工作目录只在准备扩大首版支持时裁决；优先只启用已证隔离的部署，不自动迁现有普通安装。A0 已有权威表，不重复写或无候选复测；继续冻结 COMMIT 重调、读 worker、纵拆、窄 JSON、频道 TEMP 和纯拆文件。短滞后仅展示获准、未上线，写向与精确读不改。
+- **Dogfooding 台账建议。** #319 继续进行，外部台账只读。沿用 C1、A0、A1、B1a、B1b、C2 已交付证据。本轮只新增双平台实包启动/退出基线与源码审计；整体写优化、作业互斥、旧包隔离、B2 和迁移后失败停写均未完成。`log-orphan` 保留基线间歇记录；Connector 迟到报告、真实第二台 Host 和其他专项继续延期。
+
 ### Round 109 — #319 v20：B2 部署边界与实况探针
 
 - **接手。** 先读 [Round 108](#round-108--319-v20home-变更互斥协议契约与升级接管边界)、[v20 §8](../superpowers/specs/2026-12-10-cafe-architecture-master-plan-v20-design.md#8-round-108-取舍与完成条件) 与 [B2 上线边界](../superpowers/specs/2026-12-11-cafe-v20-b2-rollout-design.md)。核对当前分支、工作树和 `git rev-list --left-right --count main...origin/main`；交接不是运行版本。协议 7、schema 12 不变。
