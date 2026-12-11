@@ -3732,7 +3732,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       return result;
     }
     if (decision.targets.length === 0) {
-      this.emitEvent(order, { type: "order.failed", reason: decision.failure ?? "no barista available" });
+      this.emitEvent(order, { type: "order.failed", reason: decision.noOwner ? decision.reason : decision.failure ?? "no barista available" });
       this.orderInput(t, { kind: "command", command: "finish", status: "failed" });
       return result;
     }

@@ -249,6 +249,15 @@ describe("OrderCore replay rules", () => {
     expect(effects).toContainEqual({ kind: "close", status: "failed" });
   });
 
+  it("finalizeReplay keeps a notice with a committed abstention failed (#331)", () => {
+    const unresolved = initialOrderState(order({ kind: "notice" }));
+    const routed = env({ type: "order.routed", decision: { targets: [], noOwner: true, mode: "unicast", router: "llm", candidates: [], reason: "no responsible Barista" } });
+    const { state } = apply(unresolved, { kind: "event", env: routed });
+    const replay = finalizeReplay(state, context());
+    expect(replay.state.status).toBe("failed");
+    expect(replay.effects).toEqual([{ kind: "close", status: "failed" }]);
+  });
+
   it("finalizeReplay settles a fully answered order that lost its close", () => {
     const state = apply(open(), { kind: "event", env: env({ type: "order.replied", agentId: "a", text: "done", final: true }) }).state;
     expect(state.status).toBe("done"); // live semantics settle inside the reducer

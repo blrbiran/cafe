@@ -1,5 +1,6 @@
 import type { AgentRecord, Order, RoutingDecision, RoutingHint } from "@cafe/protocol";
 import { historyPenalty, overlappingDeclines, tokenize } from "./hints.ts";
+import { noOwnerDecision } from "./orders/routing.ts";
 
 export interface RouteInput {
   order: Order;
@@ -251,16 +252,96 @@ class Gate {
 const SYSTEM_PROMPT = `You are the router of "cafe", a network of AI agents.
 Given an Order (a question or task) and a list of Baristas (each with a duty, description, tags and scope), choose who should receive it. Do NOT answer the Order; you only route.
 Respond with ONLY a JSON object:
-{"targets": ["<agentId>", ...], "mode": "unicast" | "multicast" | "broadcast", "reason": "<one sentence>", "candidates": ["<fallback agentId>", ...]}
+{"targets": ["<agentId>", ...], "mode": "unicast" | "multicast" | "abstain", "reason": "<one sentence>", "candidates": ["<fallback agentId>", ...]}
 Policy:
 - Default to unicast: exactly one Barista whose description clearly owns the work.
-- Use multicast only when the Order genuinely contains separable parts and each target handles a different part (at most 3 targets).
-- If no Barista clearly owns it, pick the 2-3 most plausible targets (mode multicast). Never use broadcast just because you are unsure.
-- Use broadcast only when the Order explicitly says to ask everyone.
+- Use multicast for distinct parts (at most 3 targets), or for 2-3 plausible candidates when ownership is uncertain.
+- If none is plausible, return {"mode":"abstain","targets":[]}. Do not include candidates or variants.
+- Do not broadcast; explicit broadcasts are handled before this request.
 - Prefer the candidate whose scope/description is the most specific. An action word (write/update/rotate/deploy the README) can outweigh a domain word (billing).
 - candidates: ordered fallbacks if the unicast target does not acknowledge.
 - variants (optional): ONLY for multicast when each target handles a different part. Give each target the exact clause it owns, copied verbatim, e.g. {"variants": {"<agentId A>": "<clause A>", "<agentId B>": "<clause B>"}}. Never paraphrase or merge clauses; omit variants when the target(s) should see the whole Order.
 - A "history" line is only a weak hint: use it to choose between Baristas that fit about equally well, never to skip a Barista that clearly fits better.`;
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function modelObject(text: string): Record<string, unknown> {
+  const trimmed = text.trim();
+  const enclosed = /^```(?:json)?[^\S\n]*\r?\n([\s\S]*)\r?\n```$/i.exec(trimmed);
+  let value: unknown;
+  try {
+    value = JSON.parse(enclosed?.[1] ?? trimmed);
+  } catch {
+    throw new Error("model returned invalid JSON");
+  }
+  if (!isObject(value)) throw new Error("model did not return a routing object");
+  return value;
+}
+
+/** Use the whole message unless each selected Agent has its own exact, unambiguous part. */
+function exactVariants(body: string, targets: string[], output: unknown): Record<string, string> | undefined {
+  if (targets.length !== 2 || !isObject(output)) return;
+  const clauses = splitClauses(body);
+  if (!clauses || clauses[0] === clauses[1]) return;
+  const unmatched = new Set<string>(clauses);
+  const entries: Array<[string, string]> = [];
+  for (const id of targets) {
+    const part = Object.hasOwn(output, id) ? output[id] : undefined;
+    if (typeof part !== "string" || !unmatched.delete(part)) return;
+    entries.push([id, part]);
+  }
+  return Object.fromEntries(entries);
+}
+
+function modelDecision(text: string, candidates: AgentRecord[], body: string): RoutingDecision {
+  const json = modelObject(text);
+  const declared = json.mode;
+  if (!Array.isArray(json.targets)) throw new Error("model targets must be an array");
+  if (declared === "abstain") {
+    if (json.targets.length || (json.candidates !== undefined && (!Array.isArray(json.candidates) || json.candidates.length)) || json.variants !== undefined) {
+      throw new Error("model abstention cannot claim recipients");
+    }
+    return noOwnerDecision();
+  }
+  if (declared !== "unicast" && declared !== "multicast" && declared !== "broadcast") throw new Error("model returned an unknown routing mode");
+  const valid = new Set(candidates.map((c) => c.agentId));
+  const selected = new Set<string>();
+  for (const id of json.targets) {
+    if (typeof id !== "string" || !valid.has(id)) throw new Error("model named a target outside the candidate set");
+    selected.add(id);
+  }
+  if (selected.size === 0 || (declared === "unicast" && selected.size !== 1)) throw new Error("model returned the wrong number of targets");
+  const ordered = candidates.map((c) => c.agentId).filter((id) => selected.has(id));
+  const targets = ordered.slice(0, TOP_K);
+  const mode = targets.length === 1 ? "unicast" : "multicast";
+  const delivered = new Set(targets);
+  const fallbacks = new Set<string>();
+  if (mode === "unicast" && Array.isArray(json.candidates)) {
+    for (const id of json.candidates) {
+      if (typeof id === "string" && valid.has(id) && !delivered.has(id)) fallbacks.add(id);
+      if (fallbacks.size === TOP_K) break;
+    }
+  }
+  const variants = mode === "multicast" && declared !== "broadcast" && ordered.length === targets.length
+    ? exactVariants(body, targets, json.variants) : undefined;
+  const notes = [typeof json.reason === "string" ? json.reason.trim() : ""];
+  if (declared === "broadcast") notes.push("model broadcast reduced to selected recipients");
+  if (ordered.length > targets.length) notes.push("model fan-out limited");
+  if (mode === "multicast" && json.variants !== undefined && !variants) notes.push("sending the shared Order instead of model-proposed parts");
+  const whyNot = [
+    ...ordered.slice(TOP_K, TOP_K * 2).map((agentId) => ({ agentId, reason: "outside the fan-out limit" })),
+    ...[...fallbacks].map((agentId) => ({ agentId, reason: "the model listed it as a fallback, not a target" })),
+  ];
+  return {
+    targets, mode, router: "llm", candidates: [...fallbacks], fanout: targets.length,
+    reason: notes.filter(Boolean).join("; ") || "model selected recipients",
+    confidence: declared === "broadcast" ? 0.45 : mode === "unicast" ? 0.85 : 0.55,
+    ...(whyNot.length ? { whyNot } : {}),
+    ...(variants ? { variants } : {}),
+  };
+}
 
 /** LLM-backed router. `complete` is injected so tests can use a fake model. */
 export class LlmRouter implements Router {
@@ -316,42 +397,7 @@ export class LlmRouter implements Router {
     try {
       release = await this.gate.acquire(ctrl.signal);
       const text = await Promise.race([this.complete(SYSTEM_PROMPT, prompt, ctrl.signal), timeout]);
-      const json = JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1));
-      const valid = new Set(candidates.map((c) => c.agentId));
-      const raw: string[] = Array.isArray(json.targets) ? json.targets.filter((t: unknown): t is string => typeof t === "string" && valid.has(t)) : [];
-      // The model's mode is a hint, not a contract: an unrequested broadcast is
-      // bounded, targets are de-duplicated, and multicast is capped at TOP_K.
-      const declared = ["unicast", "multicast", "broadcast"].includes(json.mode) ? json.mode : raw.length === 1 ? "unicast" : "multicast";
-      let mode: RoutingDecision["mode"] = declared === "broadcast" ? "multicast" : declared;
-      const ids = raw.length ? raw : candidates.map((c) => c.agentId);
-      const ordered = candidates.map((c) => c.agentId).filter((id) => ids.includes(id));
-      const targets: string[] = mode === "unicast" ? [raw[0] ?? ordered[0]!] : ordered.slice(0, TOP_K);
-      if (!targets.length || !targets[0]) throw new Error("llm returned no valid targets");
-      if (targets.length === 1) mode = "unicast";
-      const decision: RoutingDecision = {
-        targets,
-        mode,
-        reason: String(json.reason ?? ""),
-        router: "llm",
-        candidates: (Array.isArray(json.candidates) ? json.candidates : []).filter((t: string) => valid.has(t) && !targets.includes(t)).slice(0, TOP_K),
-        // Coarse and explainable: unicast from the model is usually reliable; an
-        // unrequested broadcast that got bounded is a weaker call.
-        confidence: mode === "unicast" ? (declared === "broadcast" ? 0.75 : 0.85) : 0.55,
-        fanout: targets.length,
-      };
-      if (decision.candidates.length) {
-        decision.whyNot = decision.candidates.map((agentId) => ({ agentId, reason: "the model listed it as a fallback, not a target" }));
-      }
-      // Per-target sub-questions are optional (v4-7 #39): keep only variants for real, distinct
-      // multicast targets, drop blank text, and never attach variants to a single-target Order.
-      if (mode !== "unicast" && targets.length > 1 && json.variants && typeof json.variants === "object") {
-        const variants: Record<string, string> = {};
-        for (const t of targets) {
-          const text = (json.variants as Record<string, unknown>)[t];
-          if (typeof text === "string" && text.trim()) variants[t] = text;
-        }
-        if (Object.keys(variants).length) decision.variants = variants;
-      }
+      const decision = modelDecision(text, candidates, order.body);
       if (this.cacheEnabled) {
         this.cache.set(cacheKey, decision);
         if (this.cache.size > LlmRouter.CACHE_LIMIT) this.cache.delete(this.cache.keys().next().value!);

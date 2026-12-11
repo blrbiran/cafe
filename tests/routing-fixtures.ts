@@ -32,6 +32,8 @@ export interface EvalCase {
   clear?: boolean;
   /** No clear owner: a bounded fan-out to at most TOP_K Baristas, never everyone. */
   topK?: boolean;
+  /** The model should explicitly abstain; the offline rules still follow the fixture's usual expectation. */
+  llmAbstains?: boolean;
   /** Per-target sub-questions (v4-7 #39): how many variants the decision should carry. */
   variants?: number;
 }
@@ -125,6 +127,8 @@ export const EXTRA_CASES: EvalCase[] = [
   { q: "hydration error on the refund page as well as the invoice total being wrong", expect: ["web", "billing"], mode: "multicast" },
   // Unknown owner should not fan out to everyone.
   { q: "what is the meaning of life", expect: [], mode: "multicast", topK: true },
+  { q: "the invoice total is wrong because of the proration calculation", expect: ["billing"] },
+  { q: "tell me today's weather in the Alps", expect: [], mode: "multicast", topK: true, llmAbstains: true },
   // Same input, repeated: the LLM run should keep the mode and target set stable.
   { q: "react hooks rerender loop", expect: ["web"] },
   { q: "react hooks rerender loop", expect: ["web"] },

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { Order, type RoutingDecision } from "@cafe/protocol";
-import { RulesRouter } from "../packages/daemon/src/router.ts";
+import { LlmRouter, RulesRouter } from "../packages/daemon/src/router.ts";
 import type { Router } from "@cafe/daemon";
 import { agentRecords, evalOrder } from "./routing-fixtures.ts";
 import { barista, customer, FAST, identity, startDaemon, untilClosed, useCleanup } from "./helpers.ts";
@@ -53,26 +53,20 @@ describe("rules router splits only an explicit two-clause question", () => {
 });
 
 describe("delivery uses the per-target text", () => {
-  it("sends each target only its own variant and keeps the other half out of its prompt", async () => {
-    const shared = "the refund page shows a hydration error, and the invoice total is wrong";
-    // The router decision carries the split; the daemon owns delivery, so the injected router
-    // returns a variant map keyed by the *registered* agentIds, captured when the Baristas connect.
+  it.each([true, false])("uses the model's exact split only when complete: %s (#331)", async (complete) => {
+    const left = "the refund page shows a hydration error";
+    const right = "the invoice total is wrong";
+    const shared = `${left}, and ${right}`;
+    // Use the registered ids to drive the real model-output adapter and the real dispatch path.
     const agentIdOf = new Map<string, string>();
-    const router: Router = {
-      name: "rules",
-      decide: async (): Promise<RoutingDecision> => {
-        const web = agentIdOf.get("web")!;
-        const billing = agentIdOf.get("billing")!;
-        return {
-          targets: [web, billing],
-          mode: "multicast",
-          reason: "test split",
-          router: "rules",
-          candidates: [],
-          variants: { [web]: "diagnose hydration on the refund page", [billing]: "the invoice total is wrong" },
-        };
-      },
-    };
+    const router = new LlmRouter(async () => {
+      const web = agentIdOf.get("web")!;
+      const billing = agentIdOf.get("billing")!;
+      return JSON.stringify({
+        targets: [web, billing], mode: "multicast", reason: "test split",
+        variants: { [web]: left, ...(complete ? { [billing]: right } : {}) },
+      });
+    });
     const d = await startDaemon("pv", { mode: "root", router, timing: { ...FAST, graceMs: 80 } });
     cleanup.push(d.stop);
     const seen = new Map<string, string>();
@@ -95,10 +89,8 @@ describe("delivery uses the per-target text", () => {
     const res = await c.ask({ body: shared });
     await untilClosed(c, res.threadId, res.orderId);
 
-    expect(seen.get("web")).toBe("diagnose hydration on the refund page");
-    expect(seen.get("billing")).toBe("the invoice total is wrong");
-    expect(seen.get("web")).not.toContain("invoice total");
-    expect(seen.get("billing")).not.toContain("hydration");
+    expect(seen.get("web")).toBe(complete ? left : shared);
+    expect(seen.get("billing")).toBe(complete ? right : shared);
 
     // The recorded Thread keeps the shared body; variants are delivery-only.
     const thread = await fetch(`http://${d.addr}/api/threads/${res.threadId}`).then((r) => r.json());
@@ -108,8 +100,36 @@ describe("delivery uses the per-target text", () => {
     expect(res.decision.variants).toBeUndefined();
     const routed = thread.events.find((e: { event: { type: string } }) => e.event.type === "order.routed");
     expect(routed.event.decision.variants).toBeUndefined();
-    expect(JSON.stringify(thread.events)).not.toContain("diagnose hydration on the refund page");
+    expect(JSON.stringify(thread.events)).not.toContain('"variants"');
   }, 20_000);
+
+  it.each(["abstain", "contradictory"] as const)("settles a %s negative decision without assigning or delivering (#331)", async (kind) => {
+    let target = "";
+    const router: Router = kind === "abstain"
+      ? new LlmRouter(async () => '{"mode":"abstain","targets":[]}')
+      : { name: "llm", decide: async () => ({ router: "llm", mode: "unicast", reason: "contradictory test result", targets: [target], candidates: [], noOwner: true }) };
+    const d = await startDaemon("abstain", { mode: "root", router });
+    cleanup.push(d.stop);
+    const seen: string[] = [];
+    for (const name of ["web", "billing"]) {
+      const b = await barista(d.addr, identity(name), async (h) => { seen.push(h.order.orderId); await h.ack(); await h.reply("unexpected"); });
+      target = b.rec.agentId;
+      cleanup.push(() => b.client.close());
+    }
+    const c = await customer(d.addr);
+    cleanup.push(() => c.close());
+    const res = await c.ask({ body: "who can tell me the weather?" });
+    const events = (await untilClosed(c, res.threadId, res.orderId)).map(({ event }) => event);
+    expect(res.decision).toMatchObject({ noOwner: true, targets: [] });
+    expect(res.decision.failure).toBeUndefined();
+    const routed = events.find((e) => e.type === "order.routed");
+    expect(routed).toMatchObject({ decision: { noOwner: true, targets: [] } });
+    expect(routed?.decision.failure).toBeUndefined();
+    expect(events).toContainEqual(expect.objectContaining({ type: "order.failed", reason: "no Barista appears responsible for this Order" }));
+    expect(events).toContainEqual(expect.objectContaining({ type: "order.closed", status: "failed" }));
+    expect(events.some((e) => e.type === "order.delivered" || ("assignments" in e && !!e.assignments?.length))).toBe(false);
+    expect(seen).toEqual([]);
+  });
 
   it("falls back to the shared body for a target missing from the map", async () => {
     const shared = "shared question for everyone";

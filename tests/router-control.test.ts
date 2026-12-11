@@ -112,17 +112,68 @@ describe("LlmRouter output policy (#39)", () => {
     expect(complete).toHaveBeenCalledTimes(2);
   });
 
-  it("keeps model-provided variants for two distinct targets, dropping unknown and empty ones", async () => {
-    const complete = async () =>
-      JSON.stringify({
-        targets: ["A", "B"],
-        mode: "multicast",
-        reason: "two halves",
-        variants: { A: "the widget half", B: "the gadget half", Z: "unknown target", C: "   " },
-      });
-    const d = await new LlmRouter(complete, new RulesRouter()).decide(input(three));
+  it("does not reinterpret an explicit abstention as a delivery or fallback (#331)", async () => {
+    const fallback = new RulesRouter();
+    const decide = vi.spyOn(fallback, "decide");
+    const complete = vi.fn(async () => '{"mode":"abstain","targets":[]}');
+    const router = new LlmRouter(complete, fallback);
+    for (let i = 0; i < 2; i++) {
+      const d = await router.decide(input(three));
+      expect(d).toMatchObject({ targets: [], candidates: [], fanout: 0, router: "llm", noOwner: true });
+      expect(d.llmError).toBeUndefined();
+    }
+    expect(decide).not.toHaveBeenCalled();
+    expect(complete).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    '{"mode":"unicast","targets":[]}',
+    '{"mode":"unicast"}',
+    '{"mode":"unicast","targets":"A"}',
+    '{"mode":"unicast","targets":["X-sensitive"]}',
+    '{"mode":"multicast","targets":["A","X-sensitive"]}',
+    '{"mode":"unicast","targets":["A","B"]}',
+    '{"mode":"unspecified","targets":["A"]}',
+    '{"mode":"abstain","targets":["A"]}',
+    '[{"mode":"abstain","targets":[]}]',
+    '{"mode":"abstain","targets":[]} X-sensitive',
+  ])("makes malformed output fall back without echoing the model response: %s (#331)", async (text) => {
+    const d = await new LlmRouter(async () => text).decide(input(three));
+    expect(d.router).toBe("rules");
+    expect(d.targets).toEqual(["A"]);
+    expect(d.llmError).toMatch(/model/);
+    expect(JSON.stringify(d)).not.toContain("X-sensitive");
+    expect(d).not.toHaveProperty("noOwner");
+  });
+
+  it("keeps distinct exact variants for all selected targets and ignores surplus keys", async () => {
+    const complete = async () => JSON.stringify({
+      targets: ["A", "B"], mode: "multicast", reason: "two halves",
+      variants: { A: "check widgets", B: "check gadgets", Z: "unknown target" },
+    });
+    const d = await new LlmRouter(complete).decide({ order: { ...order, body: "check widgets; check gadgets" }, candidates: three });
     expect(d.mode).toBe("multicast");
-    expect(d.variants).toEqual({ A: "the widget half", B: "the gadget half" });
+    expect(d.variants).toEqual({ A: "check widgets", B: "check gadgets" });
+  });
+
+  it.each([
+    { A: "check widgets" },
+    { A: "check widgets", B: "widgets" },
+    { A: "check widgets", B: "added by the model" },
+    { A: "check widgets", B: "check widgets" },
+  ])("omits the whole partition when selected text is not a complete exact split: %j (#331)", async (variants) => {
+    const complete = async () => JSON.stringify({ targets: ["A", "B"], mode: "multicast", variants });
+    const d = await new LlmRouter(complete).decide({ order: { ...order, body: "check widgets; check gadgets" }, candidates: three });
+    expect(d.targets).toEqual(["A", "B"]);
+    expect(d.variants).toBeUndefined();
+    expect(d.llmError).toBeUndefined();
+  });
+
+  it("keeps original instructions when apparently valid parts leave text behind (#331)", async () => {
+    const complete = async () => JSON.stringify({ targets: ["A", "B"], mode: "multicast", variants: { A: "check widgets", B: "check gadgets" } });
+    const d = await new LlmRouter(complete).decide({ order: { ...order, body: "check widgets; check gadgets; do both in staging only" }, candidates: three });
+    expect(d.variants).toBeUndefined();
+    expect(d.targets).toEqual(["A", "B"]);
   });
 
   it("drops variants for a unicast decision: there is nothing to split", async () => {

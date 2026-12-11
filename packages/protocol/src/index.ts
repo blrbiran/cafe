@@ -813,6 +813,8 @@ export const RoutingDecision = z.object({
   fanout: z.number().int().min(0).optional(),
   /** A question was published for the owner of the parent Order. */
   needsHuman: z.literal(true).optional(),
+  /** Automatic routing explicitly abstained despite eligible Agents (#331). */
+  noOwner: z.literal(true).optional(),
   /** Machine-readable failure when targets is empty (v4-11). */
   failure: SubOrderFailure.optional(),
   /**

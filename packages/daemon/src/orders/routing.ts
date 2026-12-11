@@ -26,12 +26,17 @@ export function frontDoorDecision(name: string, result: FrontDoorResult): Routin
   return { targets: result.ids, mode: "unicast", reason, router: "explicit", candidates: [], failure: result.failure };
 }
 
+export function noOwnerDecision(): RoutingDecision {
+  return { targets: [], mode: "unicast", reason: "no Barista appears responsible for this Order", router: "llm", candidates: [], confidence: 0, fanout: 0, noOwner: true };
+}
+
 /**
  * A non-default channel with no eligible member is not "no barista available": name the scope so an
  * agent does not read it as "everyone is offline" (v4-11). `elsewhere` is true when any barista is
  * online outside this channel.
  */
 export function channelFailure(decision: RoutingDecision, channel: string, defaultChannel: string, elsewhere: boolean): RoutingDecision {
+  if (decision.noOwner) return noOwnerDecision();
   if (decision.targets.length || decision.failure) return decision;
   return { ...decision, failure: channel !== defaultChannel || elsewhere ? "no_channel_members" : "no_online_barista" };
 }

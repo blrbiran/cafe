@@ -440,6 +440,11 @@ export function finalizeReplay(state: OrderState, ctx: OrderContext): { state: O
     effects.push({ kind: "close", status: "failed" });
     return { state: { ...state, status: "failed", deadlineAt: undefined, hardDeadlineAt: undefined }, effects };
   }
+  // A committed abstention is already a failed route, even for notices (which normally settle
+  // without a reply). Recovery can lose the diagnostic event, not change the terminal outcome.
+  if (state.decision.noOwner) {
+    return { state: { ...state, status: "failed", deadlineAt: undefined, hardDeadlineAt: undefined }, effects: [{ kind: "close", status: "failed" }] };
+  }
   const settled = settle(state, effects);
   return { state: settled, effects };
 }

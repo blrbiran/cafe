@@ -56,15 +56,16 @@ async function once(): Promise<Attempt[]> {
     const d: RoutingDecision = await router.decide({ order: evalOrder(c.q), candidates: baristas });
     const ms = performance.now() - started;
     const names = d.targets.map((id) => baristas.find((b) => b.agentId === id && b.name)?.name ?? id.replace(/^id-/, ""));
-    const wantMode = c.mode ?? "unicast";
-    const pass = c.topK
-      ? d.mode === "multicast" && d.targets.length >= 1 && d.targets.length <= TOP_K
-      : d.mode === wantMode &&
-        (wantMode === "broadcast" ? names.length === baristas.length : wantMode === "unicast" ? names.length === 1 && names[0] === c.expect[0] : c.expect.every((n) => names.includes(n)));
+    const gotMode = d.noOwner ? "abstain" : d.mode;
+    const wantMode = model && c.llmAbstains ? "abstain" : c.mode ?? "unicast";
+    const pass = wantMode === "abstain" ? d.noOwner === true && names.length === 0
+      : c.topK ? d.mode === "multicast" && d.targets.length >= 1 && d.targets.length <= TOP_K
+        : d.mode === wantMode &&
+          (wantMode === "broadcast" ? names.length === baristas.length : wantMode === "unicast" ? names.length === 1 && names[0] === c.expect[0] : c.expect.every((n) => names.includes(n)));
     // A case that expects per-target variants (v4-7 #39) must also carry that many.
     const variantCount = d.variants ? Object.keys(d.variants).length : 0;
     const variantsOk = c.variants === undefined || variantCount === c.variants;
-    out.push({ q: c.q, expected: c.expect, mode: wantMode, got: names, gotMode: d.mode, pass: pass && variantsOk, fallback: !!d.llmError, ms, variantCount });
+    out.push({ q: c.q, expected: c.expect, mode: wantMode, got: names, gotMode, pass: pass && variantsOk, fallback: !!d.llmError, ms, variantCount });
   }
   return out;
 }
