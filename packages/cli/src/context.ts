@@ -288,10 +288,10 @@ export async function ownDaemonRunning(): Promise<boolean> {
 }
 
 /** True when a daemon answers on this home's port; throws if it belongs to another home. */
-export async function assertNotForeign(home: string): Promise<boolean> {
-  const h = await probeHealth();
+export async function assertNotForeign(home: string, target = base()): Promise<boolean> {
+  const h = await probeHealth(target);
   if (!h) return false;
-  assertHealthIsMine(h, home);
+  assertHealthIsMine(h, home, target);
   return true;
 }
 

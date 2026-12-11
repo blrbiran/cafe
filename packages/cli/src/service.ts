@@ -1,7 +1,8 @@
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { lockServiceJob, safeAccountHome, serviceJob, type ServiceJobObservation, type ServiceJobOptions, type ServiceJobRunner } from "./service-job.ts";
+import { lockServiceJob, observeServiceJob, safeAccountHome, serviceJob, type ServiceJobObservation, type ServiceJobOptions, type ServiceJobRunner } from "./service-job.ts";
+import { CliError } from "./errors.ts";
 
 /**
  * Autostart: run `cafe daemon run` as a per-user service (launchd on macOS,
@@ -187,6 +188,19 @@ export function retargetInstalledService(
   }
 }
 
+function requireInstallable(observation: ServiceJobObservation): void {
+  if (observation.kind !== "foreign" && observation.kind !== "unknown") return;
+  const code = `service_job_${observation.kind}`;
+  throw new CliError(code, `${code}: ${observation.detail}\nnext: check CAFE_HOME and the installed service definition before retrying`);
+}
+
+/** The preview is advisory: read back the job without opening a lock or creating files. */
+export function assertServiceInstallable(f: ServiceFile, opts: ServiceJobOptions = {}): ServiceJobObservation {
+  const observation = observeServiceJob(jobFor(f, opts)!, f.cafeHome, opts.runner);
+  requireInstallable(observation);
+  return observation;
+}
+
 /**
  * Install (or reinstall) the managed job while holding the job lock across the ownership check,
  * any shutdown of the previous instance, and the service write. `verifyRunning` must throw when
@@ -200,8 +214,7 @@ export async function installManagedService(
   const job = jobFor(f, opts)!;
   const { locked, release } = lockServiceJob(job, opts);
   try {
-    const observation = locked.inspect(f.cafeHome);
-    if (observation.kind === "foreign" || observation.kind === "unknown") throw new Error(`service_job_${observation.kind}: ${observation.detail}`);
+    requireInstallable(locked.inspect(f.cafeHome));
     if (await hooks.verifyRunning()) {
       await hooks.shutdown();
       await hooks.waitStopped();

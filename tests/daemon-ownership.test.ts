@@ -38,8 +38,12 @@ async function decoy(health: Record<string, unknown>): Promise<Decoy> {
 }
 
 function cafe(home: string, ...args: string[]): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  return runCafe(home, "", ...args);
+}
+
+function runCafe(home: string, target: string, ...args: string[]): Promise<{ status: number | null; stdout: string; stderr: string }> {
   return new Promise((done) => {
-    const p = spawn(process.execPath, [BIN, ...args], { env: { ...process.env, CAFE_HOME: home, CAFE_DAEMON: "", CAFE_TOKEN: "" } });
+    const p = spawn(process.execPath, [BIN, ...args], { env: { ...process.env, CAFE_HOME: home, CAFE_DAEMON: target, CAFE_TOKEN: "" } });
     let stdout = "";
     let stderr = "";
     p.stdout.on("data", (d) => (stdout += d));
@@ -55,6 +59,20 @@ function initHome(port: number, host = "mine"): string {
 }
 
 describe("daemon stop/restart only touch this CAFE_HOME's daemon (#88)", () => {
+  it.skipIf(process.platform !== "darwin" && process.platform !== "linux")("does not print an install recipe for a Home whose port belongs to another daemon (#386)", async () => {
+    const d = await decoy({ homeId: "0000000000000000" });
+    const home = initHome(d.port);
+    const before = readFileSync(join(home, "config.yml"));
+    const override = await decoy({ homeId: "0000000000000001" });
+    const r = await runCafe(home, `127.0.0.1:${override.port}`, "daemon", "install", "--root", "--dry-run");
+    expect(r.status).toBe(1);
+    expect(r.stderr).toMatch(/another CAFE_HOME/);
+    expect(r.stdout).not.toMatch(/bootstrap|systemctl/);
+    expect(d.hits).toEqual(["GET /api/health"]);
+    expect(override.hits).toEqual([]);
+    expect(readFileSync(join(home, "config.yml"))).toEqual(before);
+  });
+
   it("refuses to stop a daemon that reports another CAFE_HOME", async () => {
     const d = await decoy({ host: "mine", homeId: "0000000000000000" });
     const home = initHome(d.port);

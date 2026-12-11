@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { LABEL, installManagedService, installService, retargetInstalledService, serviceFile, servicePath, startOrRunDaemon, uninstallService } from "../packages/cli/src/service.ts";
+import { LABEL, assertServiceInstallable, installManagedService, installService, retargetInstalledService, serviceFile, servicePath, startOrRunDaemon, uninstallService } from "../packages/cli/src/service.ts";
 import { lockServiceJob, serviceJob } from "../packages/cli/src/service-job.ts";
 import type { ServiceJobRunner, ServiceJobRunnerResult } from "../packages/cli/src/service-job.ts";
 
@@ -165,6 +165,31 @@ describe("autostart service files", () => {
     }, { platform: "darwin", accountHome: home, runner: fake.runner })).rejects.toThrow(/another CAFE_HOME/);
     expect(touched).toBe(0);
     expect(existsSync(file)).toBe(false);
+  });
+
+  it("previews only an absent or owned job without writing a definition or lock (#386)", () => {
+    const home = mkdtempSync(join(tmpdir(), "cafe-svc-"));
+    const f = serviceFile({ ...spec, home, platform: "darwin" });
+    const lockDir = join(home, "job-locks");
+    const absent = fakeLaunchd(f.file, spec.cafeHome);
+    const opts = { accountHome: home, lockDir };
+    expect(() => assertServiceInstallable(f, { ...opts, runner: absent.runner })).not.toThrow();
+    expect(existsSync(f.file)).toBe(false);
+    expect(existsSync(lockDir)).toBe(false);
+
+    mkdirSync(dirname(f.file), { recursive: true });
+    const foreign = serviceFile({ ...spec, cafeHome: "/other/.cafe", home, platform: "darwin" });
+    writeFileSync(f.file, foreign.content);
+    expect(() => assertServiceInstallable(f, { ...opts, runner: absent.runner })).toThrow(/service_job_foreign/);
+    expect(readFileSync(f.file, "utf8")).toBe(foreign.content);
+
+    writeFileSync(f.file, f.content);
+    expect(() => assertServiceInstallable(f, { ...opts, runner: absent.runner })).not.toThrow();
+    const unreadable = (): ServiceJobRunnerResult => ({ ok: false, stdout: "", stderr: "operation not permitted" });
+    expect(() => assertServiceInstallable(f, { ...opts, runner: unreadable })).toThrow(/service_job_unknown/);
+    expect(readFileSync(f.file, "utf8")).toBe(f.content);
+    expect(existsSync(lockDir)).toBe(false);
+    expect(absent.commands.every((command) => command[1] === "print")).toBe(true);
   });
 
   it("decides and spawns under the same service-job lock", () => {

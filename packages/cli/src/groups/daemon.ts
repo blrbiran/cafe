@@ -160,7 +160,14 @@ daemon
       cafeHome: cafeHome(),
       path: (await import("../service.ts")).servicePath(process.env.PATH),
     });
-    if (o.dryRun) return out(`# ${f.file}\n${f.content}\n# then: ${f.load.map((c) => c.join(" ")).join(" && ")}`, f);
+    if (o.dryRun) {
+      await assertNotForeign(f.cafeHome, `http://127.0.0.1:${loadConfig(f.cafeHome).port}`);
+      const observation = (await import("../service.ts")).assertServiceInstallable(f);
+      if (observation.kind === "owned") {
+        return out(`# ${f.file}\n${f.content}\n# existing job: use cafe daemon install to recheck and replace it`, { ...f, load: [] });
+      }
+      return out(`# ${f.file}\n${f.content}\n# then: ${f.load.map((c) => c.join(" ")).join(" && ")}`, f);
+    }
     // #319 v20 B2: ownership is checked under the job lock before config or shutdown. A service
     // job that belongs to another Home, or cannot be read back, stops the command here.
     await (await import("../service.ts")).installManagedService(f, {
