@@ -105,11 +105,68 @@ export function isOmp(): boolean {
 
 /** oh-my-pi's agent_end has no `aborted` flag: the last assistant message says how it stopped. */
 export function runAborted(messages: readonly unknown[]): boolean {
+  return finalAssistantEnding(messages)?.stopReason === "aborted";
+}
+
+/** #347: how the last assistant message of a run stopped, when the runtime exposes it. */
+export interface RunEnding {
+  stopReason: string;
+  errorMessage?: string;
+}
+
+export function finalAssistantEnding(messages: readonly unknown[]): RunEnding | undefined {
   for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i] as { role?: string; stopReason?: string };
-    if (m?.role === "assistant") return m.stopReason === "aborted";
+    const m = messages[i] as { role?: string; stopReason?: string; errorMessage?: string };
+    if (m?.role !== "assistant") continue;
+    return {
+      stopReason: typeof m.stopReason === "string" ? m.stopReason : "stop",
+      ...(typeof m.errorMessage === "string" ? { errorMessage: m.errorMessage } : {}),
+    };
   }
-  return false;
+  return undefined;
+}
+
+/**
+ * #347: the failure a run ended on, as one of these fixed categories. Only allowlisted text reaches
+ * the Thread: regex redaction cannot guarantee a secret-free string, and a provider error body can
+ * carry private paths or payloads. The raw message stays in the runtime's own worker log.
+ */
+export type ModelFailureCategory = "module_load" | "rate_limit" | "auth" | "network" | "unknown";
+
+export function classifyModelFailure(errorMessage: string | undefined): ModelFailureCategory {
+  const s = (errorMessage ?? "").toLowerCase();
+  if (/cannot find module|err_module_not_found|module_not_found|imported from|failed to load|err_dlopen/.test(s)) return "module_load";
+  if (/rate.?limit|\b429\b|too many requests|quota exceeded|resource_exhausted/.test(s)) return "rate_limit";
+  if (/\b401\b|\b403\b|unauthori[sz]ed|forbidden|authentication|invalid api key|incorrect api key|permission denied/.test(s)) return "auth";
+  if (/econnreset|econnrefused|econnaborted|etimedout|enotfound|eai_again|epipe|socket hang up|network|fetch failed|connection reset|getaddrinfo|timed out|timeout/.test(s)) return "network";
+  return "unknown";
+}
+
+const FAILURE_TEXT: Record<ModelFailureCategory, string> = {
+  module_load: "model_error (module load failure)",
+  rate_limit: "model_error (provider rate limit)",
+  auth: "model_error (provider authentication failed)",
+  network: "model_error (network failure reaching the provider)",
+  unknown: "model_error (the model call failed)",
+};
+
+export interface ModelFailure {
+  errorMessage?: string;
+  /** Text produced before the error; `interimStored` is whether it was really posted as an interim. */
+  partial?: { chars: number; interimStored: boolean };
+}
+
+/**
+ * #347: the decline reason for a run that ended with `stopReason: "error"`. It names the failure
+ * kind (so it is not read as the ordinary "no answer produced") using fixed text only, and says
+ * whether an interim reply was actually stored. No raw error substring is copied.
+ */
+export function modelFailureReason(failure: ModelFailure): string {
+  const what = FAILURE_TEXT[classifyModelFailure(failure.errorMessage)];
+  const partial = failure.partial
+    ? ` after a partial answer (${failure.partial.chars} characters, ${failure.partial.interimStored ? "posted as an interim reply" : "not posted as an interim reply"})`
+    : "";
+  return `${what}${partial}; the raw error is in the runtime log`;
 }
 
 /** v4-28 (#297): one assistant message's text in an Order run, as the extension recorded it. */
@@ -134,19 +191,37 @@ export function assistantRunText(message: unknown): RunText | undefined {
 
 /** v4-28: a one-line lead-in to a tool call ("I'll run the tests now.") is not part of the answer. */
 export const NARRATION_CHARS = 160;
-/** v4-28: the asker's model sees a reply clipped to 4 000 chars (first 75 %); keep the final text in view. */
-const EARLIER_TEXT_MAX = 3_000;
-const EARLIER_TEXT_ROOM = 3_600;
+/**
+ * #342: the most text one implicit reply carries. It matches the daemon's 12 000-character report
+ * and clarification-answer bound, so every eligible character of the run is kept in the journal;
+ * consumers keep their smaller previews (`clipForContext`, the Thread list, `cafe_result`). The
+ * final answer is never cut here, even when it alone is longer.
+ */
+export const RUN_REPLY_MAX = 12_000;
+/** Room reserved for the omission note when the earlier text has to be cut. */
+const OMIT_NOTE_ROOM = 160;
+const OMIT_NOTE_SEP = 2;
 
 const isNarration = (t: RunText) => t.withTool && t.text.length < NARRATION_CHARS && !t.text.includes("\n") && !t.text.includes("`");
 
+/** Cut `text` to `room` characters without splitting a surrogate pair. */
+function prefixChars(text: string, room: number): string {
+  const cut = text.slice(0, room);
+  return /[\uD800-\uDBFF]$/.test(cut) ? cut.slice(0, -1) : cut;
+}
+
 /**
- * v4-28 (#297): the reply an Order run ends with when the member did not submit one explicitly. The
- * last text is the final text, kept whole (what `lastText` always was). Earlier texts of the run stay
- * before it — a receipt written next to a tool call used to vanish behind a short closing line —
- * except one-line lead-ins to a tool call, text written for another trigger, and repeats of the final
- * text or of an interim reply. The earlier part is bounded so the asker's clipped view still holds the
- * whole final text, and says when something was left out.
+ * v4-28 (#297) / #342: the reply an Order run ends with when the member did not submit one
+ * explicitly. The last text is the final text, kept whole. Earlier texts of the run stay before it
+ * — a receipt written next to a tool call used to vanish behind a short closing line — except
+ * one-line lead-ins to a tool call, text written for another trigger, and repeats of the final
+ * text or of an interim reply.
+ *
+ * A reply that fits `RUN_REPLY_MAX` is returned unchanged: the journal, `cafe_result` and
+ * `cafe thread` then hold what the member actually wrote. A longer one keeps the head of the
+ * earlier text (never a marker instead of it), the whole final text, and an omission note next to
+ * the cut; the old rule kept the tail and put the marker first, so the opening characters were
+ * unrecoverable after the fact. Consumer previews stay as they were.
  */
 export function composeRunReply(texts: readonly RunText[], interims: readonly string[] = []): string | undefined {
   const last = texts.at(-1);
@@ -155,25 +230,39 @@ export function composeRunReply(texts: readonly RunText[], interims: readonly st
   const repeats = new Set([final, ...interims.map((t) => t.trim())]);
   const earlier = texts.slice(0, -1).filter((t) => !t.foreign && !isNarration(t) && !repeats.has(t.text)).map((t) => t.text);
   if (!earlier.length) return final;
-  const budget = Math.max(0, Math.min(EARLIER_TEXT_MAX, EARLIER_TEXT_ROOM - final.length));
+  const whole = [...earlier, final].join("\n\n");
+  if (whole.length <= RUN_REPLY_MAX) return whole;
+  // The final answer is never cut. If it leaves no room, the earlier part cannot be kept and no
+  // marker is put in its place: a marker at the head would recreate #342's lost opening.
+  const roomForEarlier = RUN_REPLY_MAX - final.length - 2;
+  const keepBudget = roomForEarlier - OMIT_NOTE_ROOM - OMIT_NOTE_SEP;
+  if (roomForEarlier <= 0 || keepBudget <= 0) return final;
   const kept: string[] = [];
+  let keptChars = 0;
   let used = 0;
-  for (let i = earlier.length - 1; i >= 0; i--) {
-    const text = earlier[i]!;
-    const cost = text.length + 2;
-    if (used + cost <= budget) { kept.unshift(text); used += cost; continue; }
-    const room = budget - used - 2;
-    if (room >= 200) { kept.unshift(text.slice(text.length - room)); used += room + 2; }
+  for (const text of earlier) {
+    const sep = kept.length ? 2 : 0;
+    if (used + sep + text.length <= keepBudget) {
+      kept.push(text);
+      used += sep + text.length;
+      keptChars += text.length;
+      continue;
+    }
+    const room = keepBudget - used - sep;
+    if (room > 0) {
+      const head = prefixChars(text, room);
+      if (head) {
+        kept.push(head);
+        keptChars += head.length;
+      }
+    }
     break;
   }
-  const total = earlier.reduce((n, t) => n + t.length, 0);
-  const keptChars = kept.reduce((n, t) => n + t.length, 0);
-  const omitted = total - keptChars;
-  const note = `[… ${omitted} characters written earlier in this run are not included]`;
-  // The marker costs room too: when the final text alone nearly fills the asker's view, say nothing
-  // rather than push the end of the answer out of it.
-  const marker = omitted > 0 && (kept.length || final.length + note.length + 2 <= EARLIER_TEXT_ROOM + 400) ? [note] : [];
-  return [...marker, ...kept, final].join("\n\n");
+  if (!kept.length) return final;
+  const omitted = earlier.reduce((n, t) => n + t.length, 0) - keptChars;
+  if (omitted <= 0) return whole;
+  const note = `[… ${omitted} characters written earlier in this run are not included from this point; the final answer follows]`;
+  return [...kept, note, final].join("\n\n");
 }
 
 /** Compact transcript of the earlier turns of a Thread, oldest first. */
@@ -295,6 +384,8 @@ interface Working {
   ownThreads: Set<string>;
   /** v4-28: texts are being written after another trigger's wake. */
   foreign: boolean;
+  /** #347: how the last assistant message of this run stopped (the runtime's failure evidence). */
+  ending?: RunEnding & { foreign?: boolean };
   finalSubmission?: Promise<void>;
   /** Inject watchdog (cleared once the message is seen). */
   watchdog?: ReturnType<typeof setTimeout>;
@@ -420,6 +511,7 @@ export default function cafe(pi: ExtensionAPI) {
   let client: CafeClient | undefined;
   let ctxRef: ExtensionContext | undefined;
   let role: "barista" | "customer" = "customer";
+  let anonymousCustomer = false;
   /** Why cafe is unavailable in this session (bad .cafe, unreachable daemon); cleared on startup. */
   let startupError: string | undefined;
   /** #284: every cafe tool as registered, for the load-time self-check reported at registration. */
@@ -1038,7 +1130,19 @@ export default function cafe(pi: ExtensionAPI) {
     if (!w) return;
     release(w);
     if (w.declined || await w.finalSubmission?.then(() => true, (error) => !finalReplyWasRejected(error))) return;
-    const text = composeRunReply(w.texts, w.interims);
+    // A foreign wake may end this run, but its failure and text aren't evidence about this Order.
+    const endingError = !aborted && !w.frozen && w.ending?.stopReason === "error" ? w.ending : undefined;
+    const failure = endingError?.foreign ? undefined : endingError;
+    const text = endingError?.foreign ? undefined : composeRunReply(failure ? w.texts.filter((t) => !t.foreign) : w.texts, w.interims);
+    if (text && failure) {
+      // #347: an error after some text is not a completed answer. Keep the text readable as an
+      // interim reply, then decline as unavailable with the runtime's failure evidence; the Order
+      // stays retryable and the partial text is not silently promoted to the final result.
+      // Keep the existing started contract. Missing tool events do not prove a lack of side effects.
+      const interimStored = await persist(() => w.handle.reply(text, false), 3).then(() => true, () => false);
+      await persist(() => w.handle.decline(modelFailureReason({ errorMessage: failure.errorMessage, partial: { chars: text.length, interimStored } }), { unavailable: true, started: true })).catch(() => {});
+      return;
+    }
     const done = finishedOrder(w.handle.order);
     if (!text) {
       // r55 (#293): nobody sits at a headless session, and cafe's own cancel never reaches this line
@@ -1049,7 +1153,9 @@ export default function cafe(pi: ExtensionAPI) {
           : "the run was stopped before an answer was produced (headless session: cafe stops a run that keeps opening dialogs nobody can answer; see the member's log)"
         : w.frozen
           ? "human took over the run before an answer was produced"
-          : "no answer produced";
+          : failure
+            ? modelFailureReason({ errorMessage: failure.errorMessage })
+            : "no answer produced";
       // v4-30: finish() runs at the end of a run that processed this Order: it started.
       await persist(() => w.handle.decline(reason, { unavailable: true, started: true })).catch(() => {});
     } else await persist(() => w.handle.reply(text, true)).then(() => rememberFinished(done), () => {});
@@ -1088,9 +1194,11 @@ export default function cafe(pi: ExtensionAPI) {
     ctxRef = ctx;
     startupError = undefined;
     if (client) return;
+    anonymousCustomer = false;
     try {
-      const { identity } = loadAgentIdentity(ctx.cwd);
+      const { file, identity } = loadAgentIdentity(ctx.cwd);
       role = identity.role;
+      anonymousCustomer = file === undefined;
       const addr = daemonAddr();
       if (!(await ensureDaemon(addr))) {
         startupError = "daemon unreachable";
@@ -1177,7 +1285,8 @@ export default function cafe(pi: ExtensionAPI) {
       });
       c.onCancel(onCancelled);
       c.onConnect((rec) => {
-        setUiStatus(rec ? `☕ ${rec.address}` : "☕ cafe");
+        if (anonymousCustomer) setUiStatus("☕ cafe: customer (no .cafe)");
+        else setUiStatus(rec ? `☕ ${rec.address}` : "☕ cafe");
         void refreshRegistry(c);
         // v4-22: a new connection has no subscriptions; catch up (and re-subscribe) for reports.
         for (const [orderId, entry] of awaitingReports) {
@@ -1250,6 +1359,7 @@ export default function cafe(pi: ExtensionAPI) {
     const c = client;
     client = undefined;
     startupError = undefined;
+    anonymousCustomer = false;
     clearTimeout(observationTimer);
     observationTimer = undefined;
     failedOrders.clear();
@@ -1320,6 +1430,7 @@ export default function cafe(pi: ExtensionAPI) {
       w.texts = [];
       w.interims = [];
       w.foreign = false;
+      w.ending = undefined;
       return;
     }
     if (!w.seen || w.frozen) return;
@@ -1330,6 +1441,10 @@ export default function cafe(pi: ExtensionAPI) {
       if (isTui(ctx ?? ctxRef) && !isDialogSteer(m)) w.frozen = true;
     }
     else if (m.role === "assistant") {
+      // #347: the last assistant message is the run's ending, not only its text. An error here is
+      // the runtime's failure evidence; a later normal message (a retry) replaces it.
+      const ending = finalAssistantEnding([m]);
+      if (ending) w.ending = { ...ending, foreign: w.foreign };
       const t = assistantRunText(m);
       if (t) w.texts.push(w.foreign ? { ...t, foreign: true } : t);
     } else {
@@ -1343,10 +1458,18 @@ export default function cafe(pi: ExtensionAPI) {
     }
   });
 
-  async function onRunEnd(aborted: boolean, ctx: ExtensionContext): Promise<void> {
+  async function onRunEnd(aborted: boolean, ctx: ExtensionContext, messages?: readonly unknown[]): Promise<void> {
     ctxRef = ctx;
     firstOmpContext = false;
-    if (current?.seen) await finish(aborted);
+    if (current?.seen) {
+      // #347: oh-my-pi's agent_end carries the run's messages; use them when message_end did not
+      // record an ending, so the runtime's failure evidence is not lost.
+      if (!current.ending && messages?.length) {
+        const ending = finalAssistantEnding(messages);
+        if (ending) current.ending = { ...ending, foreign: current.foreign };
+      }
+      await finish(aborted);
+    }
     if (queue.length) await drain();
     else if (client && !current && !dialog) {
       void client.setStatus("idle").catch(() => {});
@@ -1376,7 +1499,9 @@ export default function cafe(pi: ExtensionAPI) {
   }
 
   if (!isOmp()) {
-    pi.on("tool_execution_start", async (event) => { runningTools.set(event.toolCallId, event.toolName); });
+    pi.on("tool_execution_start", async (event) => {
+      runningTools.set(event.toolCallId, event.toolName);
+    });
     pi.on("tool_execution_end", async (event) => { runningTools.delete(event.toolCallId); });
     pi.on("ui_prompt_start", async (event, ctx) => {
       ctxRef = ctx;
@@ -1413,7 +1538,7 @@ export default function cafe(pi: ExtensionAPI) {
     // oh-my-pi has no agent_settled: a run is over at the agent_end that will not continue.
     (pi as any).on("agent_end", async (event: { messages?: unknown[]; willContinue?: boolean }, ctx: ExtensionContext) => {
       if (event.willContinue) return;
-      await onRunEnd(runAborted(event.messages ?? []), ctx);
+      await onRunEnd(runAborted(event.messages ?? []), ctx, event.messages ?? []);
     });
   } else {
     pi.on("agent_settled", async (event, ctx) => onRunEnd(event.aborted, ctx));
@@ -1424,7 +1549,9 @@ export default function cafe(pi: ExtensionAPI) {
     const message = isOmp() ? undefined : lateResultNote(event, ctx);
     const rec = client?.record;
     const connectedLine = rec
-      ? `You are connected to the cafe agent network as ${rec.address} (role: ${role}).`
+      ? anonymousCustomer
+        ? "You are connected to the cafe agent network as a customer (ask-only). You cannot receive Orders. This directory has no .cafe."
+        : `You are connected to the cafe agent network as ${rec.address} (role: ${role}).`
       : startupError
         ? `cafe is unavailable in this session: ${startupError}. Do not claim to reach the cafe network; tell the user and suggest fixing .cafe (run \`cafe init\`) or the daemon first.`
         : "You can reach the cafe agent network.";
@@ -1494,14 +1621,19 @@ export default function cafe(pi: ExtensionAPI) {
               break;
             }
             case "status": {
+              const connection = client?.connected
+                ? anonymousCustomer ? "connected as a customer" : `connected as ${client.record?.address ?? "?"}`
+                : `not connected${startupError ? ` (${startupError})` : ""}`;
               const parts = [
                 `role: ${role}`,
+                ...(anonymousCustomer ? ["enrollment: no .cafe (ask-only, cannot receive Orders)"] : []),
                 `daemon: ${daemonAddr()}`,
-                client?.connected ? `connected as ${client.record?.address ?? "?"}` : `not connected${startupError ? ` (${startupError})` : ""}`,
+                connection,
                 `queue: ${queue.length}`,
                 `working on: ${current ? current.handle.order.orderId : "nothing"}`,
               ];
               if (client?.connected) {
+                if (anonymousCustomer) parts.push("The Web Agents page includes this session in its customer count. The cafe agents CLI lists it as a customer.");
                 try {
                   parts.push(`agents: ${(await client.agents()).length}`);
                 } catch {

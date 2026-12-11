@@ -1,4 +1,4 @@
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -211,6 +211,64 @@ describe("pi extension under oh-my-pi", () => {
     await pi.fire("agent_end", { type: "agent_end", messages }, dir);
     const events = await closed;
     expect(events.find((e) => e.event.type === "order.declined")?.event).toMatchObject({ reason: "stopped at the terminal before an answer was produced", unavailable: true, started: true });
+  });
+});
+
+describe("customer enrollment (#368)", () => {
+  it.each(["pi", "omp"])("shows an ask-only customer in %s when no .cafe is found", async (host) => {
+    process.env.CAFE_HOST_AGENT = host;
+    const { pi: receiver, root } = await setup();
+    const cwd = tempDir(cleanup, "cafe-ext-no-identity-");
+    const pi = fakePi();
+    pi.setMode("tui");
+    cafe(pi.api as any);
+    cleanup.push(() => pi.fire("session_shutdown", { type: "session_shutdown", reason: "quit" }, cwd));
+    await pi.fire("session_start", { type: "session_start", reason: "startup" }, cwd);
+    const record = root.daemon.registry.all().find((entry) => entry.cwd === cwd);
+    expect(record).toMatchObject({ role: "customer", agent: host });
+
+    await pi.runCommand("cafe", "ask Can you check the widgets?", cwd);
+    await waitFor(() => orders(receiver).length === 1);
+    expect(orders(receiver)[0]?.message.details.order.body).toBe("Can you check the widgets?");
+
+    expect.soft(pi.statuses.at(-1)).toBe("☕ cafe: customer (no .cafe)");
+    await pi.runCommand("cafe", "status", cwd);
+    const status = pi.notices.at(-1);
+    expect.soft(status).toContain("role: customer");
+    expect.soft(status).toMatch(/no \.cafe.*ask-only.*cannot receive Orders/);
+    expect.soft(status).toContain("The Web Agents page includes this session in its customer count.");
+    expect.soft(status).not.toContain(record!.address);
+
+    const sections: Record<string, string> = {};
+    const prompt = await pi.fire("before_agent_start", host === "omp"
+      ? { type: "before_agent_start", systemPrompt: ["base"] }
+      : { type: "before_agent_start", systemPromptOptions: { sections } }, cwd) as { systemPrompt: string[] } | undefined;
+    const context = host === "omp" ? prompt?.systemPrompt[1] : sections.cafe;
+    expect.soft(context).toMatch(/customer.*ask-only.*cannot receive Orders/);
+    expect.soft(context).toContain(".cafe");
+    expect.soft(context).not.toContain(record!.address);
+  });
+
+  it("keeps the configured customer's address when .cafe is inherited", async () => {
+    const { root } = await setup();
+    const parent = tempDir(cleanup, "cafe-ext-customer-");
+    writeFileSync(join(parent, ".cafe"), "name: shopper\nrole: customer\n");
+    const cwd = join(parent, "nested");
+    mkdirSync(cwd);
+    const pi = fakePi();
+    cafe(pi.api as any);
+    cleanup.push(() => pi.fire("session_shutdown", { type: "session_shutdown", reason: "quit" }, cwd));
+    await pi.fire("session_start", { type: "session_start", reason: "startup" }, cwd);
+    const record = root.daemon.registry.all().find((entry) => entry.cwd === cwd);
+    expect(record).toMatchObject({ address: "shopper#1@root", role: "customer" });
+    expect(pi.statuses.at(-1)).toBe("☕ shopper#1@root");
+    await pi.runCommand("cafe", "status", cwd);
+    expect(pi.notices.at(-1)).toContain("connected as shopper#1@root");
+    expect(pi.notices.at(-1)).not.toContain("no .cafe");
+
+    const sections: Record<string, string> = {};
+    await pi.fire("before_agent_start", { type: "before_agent_start", systemPromptOptions: { sections } }, cwd);
+    expect(sections.cafe).toContain("as shopper#1@root (role: customer)");
   });
 });
 

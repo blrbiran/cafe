@@ -23,6 +23,8 @@ export interface State {
   displayName?: string;
   isRoot: boolean;
   rootOnline: boolean;
+  /** Only an explicit false means local-only. A legacy snapshot without Hub evidence is unknown. */
+  rootExpected?: boolean;
   router: string;
   registryVersion: number;
   agents: Record<string, AgentRecord>;
@@ -125,7 +127,12 @@ function norm(m: ThreadMeta): ThreadMeta {
   return { ...m, turns: m.turns ?? 1, replies: m.replies ?? [], declines: m.declines ?? [] };
 }
 
-function applySnapshot(s: Snapshot): void {
+function applySnapshot(s: Snapshot, newerDaemons: DaemonRecord[] | undefined, newlyExpected: boolean): void {
+  // The refresh can finish after a newer WebSocket frame. Keep that daemon list and its Hub link.
+  const liveRoot = newerDaemons?.find((d) => d.isRoot);
+  const rootOnline = s.isRoot || (liveRoot?.online ?? s.rootOnline);
+  const rootExpected = s.isRoot ? false : newlyExpected || liveRoot || rootOnline ? true
+    : typeof s.rootExpected === "boolean" ? s.rootExpected : s.daemons.some((d) => d.isRoot) || undefined;
   const previousById = new Map(state.threads.map((thread) => [thread.threadId, thread]));
   const fresh = s.threads.map((thread) => mergeProjectedMeta(previousById.get(thread.threadId), norm(thread), "projected"));
   // A re-snapshot (reconnect) must not drop older threads the user already loaded.
@@ -141,12 +148,13 @@ function applySnapshot(s: Snapshot): void {
     host: s.host,
     displayName: s.displayName,
     isRoot: s.isRoot,
-    rootOnline: s.rootOnline,
+    rootOnline,
+    rootExpected,
     router: s.router,
     registryVersion: s.registryVersion,
     features: s.features,
     agents: Object.fromEntries(s.agents.map((a) => [a.agentId, a])),
-    daemons: s.daemons,
+    daemons: newerDaemons ?? s.daemons,
     threads: [...fresh, ...kept],
     older: { ...state.older, cursor, done },
     webStale: s.webStale,
@@ -486,18 +494,26 @@ function onNotification(method: string, params: any): void {
     case "registry/delta":
       applyDelta(params as RegistryDelta);
       break;
+    case "root/expected":
+      rootExpectedSeq++;
+      set({ rootExpected: true });
+      break;
     case "daemons/changed": {
       const daemons = params as DaemonRecord[];
       const root = daemons.find((d) => d.isRoot);
-      set((s) => ({ daemons, rootOnline: s.isRoot || !!root?.online }));
+      set((s) => ({ daemons, rootOnline: s.isRoot || !!root?.online, rootExpected: s.isRoot ? false : root ? true : s.rootExpected }));
       break;
     }
   }
 }
 
+let rootExpectedSeq = 0;
+
 async function refresh(): Promise<void> {
   const channel = state.channel;
   const seq = ++snapshotSeq;
+  const daemonsAtStart = state.daemons;
+  const expectedAtStart = rootExpectedSeq;
   try {
     const [snap, channels, teamProbe] = await Promise.all([
       api.snapshot(channel),
@@ -505,7 +521,7 @@ async function refresh(): Promise<void> {
       api.teams().then((list) => ({ ok: true, list })).catch(() => ({ ok: false, list: [] as TeamView[] })),
     ]);
     if (seq !== snapshotSeq) return; // a channel switch happened while this request was in flight
-    applySnapshot(snap);
+    applySnapshot(snap, state.daemons === daemonsAtStart ? undefined : state.daemons, expectedAtStart !== rootExpectedSeq);
     set({ channels, teams: teamProbe.list });
     const open = state.detail?.meta.threadId;
     if (open) await openThread(open);

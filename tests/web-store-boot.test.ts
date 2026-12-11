@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
+import type { DaemonRecord, ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
+import type { SnapshotView } from "@cafe/protocol/views";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { envelope as baseEnvelope, heartbeat } from "./fixtures/envelopes.ts";
 
@@ -52,6 +53,7 @@ class FakeSocket {
 interface FetchPlan {
   history?: (after: string) => { events: ThreadEnvelope[]; gap: boolean } | Promise<{ events: ThreadEnvelope[]; gap: boolean }>;
   gateSnapshot?: Promise<void>;
+  snapshot?: () => Partial<SnapshotView>;
 }
 
 function mockWorld(plan: FetchPlan = {}) {
@@ -64,7 +66,7 @@ function mockWorld(plan: FetchPlan = {}) {
     let body: unknown = [];
     if (p.startsWith("/api/snapshot")) {
       await plan.gateSnapshot;
-      body = snapshot([meta("t1", 1000)]);
+      body = { ...snapshot([meta("t1", 1000)]), ...plan.snapshot?.() };
     } else if (p.startsWith("/api/events/history")) {
       const after = decodeURIComponent(p.split("after=")[1] ?? "");
       body = plan.history ? await plan.history(after) : { events: [], gap: false };
@@ -84,6 +86,66 @@ afterEach(() => {
   vi.resetModules();
   FakeSocket.instances = [];
   FakeSocket.autoOpen = true;
+});
+
+describe("Hub status (#384)", () => {
+  const offlineHub: DaemonRecord = { host: "hub", aliases: [], legacyAliases: [], url: "ws://hub:4777", isRoot: true, online: false, lastSeenAt: 1000 };
+
+  it("refreshes local-only status after reconnect, even without a Hub record", async () => {
+    let rootExpected = false;
+    mockWorld({ snapshot: () => ({ isRoot: false, rootOnline: false, rootExpected }) });
+    const store = await import("../packages/web/src/store.ts");
+    store.start();
+    await settle();
+    expect(store.getState().rootExpected).toBe(false);
+
+    FakeSocket.instances[0]!.close();
+    rootExpected = true;
+    await vi.advanceTimersByTimeAsync(500);
+    expect(store.getState()).toMatchObject({ connected: true, isRoot: false, rootOnline: false, rootExpected: true });
+  });
+
+  it("uses positive Hub evidence from legacy snapshots, not the absence of it", async () => {
+    let daemons: DaemonRecord[] = [];
+    mockWorld({ snapshot: () => ({ isRoot: false, rootOnline: false, daemons }) });
+    const store = await import("../packages/web/src/store.ts");
+    store.start();
+    await settle();
+    expect(store.getState().rootExpected).toBeUndefined();
+
+    daemons = [offlineHub];
+    FakeSocket.instances[0]!.close();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(store.getState().rootExpected).toBe(true);
+  });
+
+  it("shows a newly configured Hub and tracks connection and loss without a browser reconnect", async () => {
+    mockWorld({ snapshot: () => ({ isRoot: false, rootOnline: false, rootExpected: false }) });
+    const store = await import("../packages/web/src/store.ts");
+    store.start();
+    await settle();
+    const sock = FakeSocket.instances[0]!;
+
+    sock.notify("root/expected", {});
+    expect(store.getState()).toMatchObject({ isRoot: false, rootOnline: false, rootExpected: true });
+    sock.notify("daemons/changed", [{ ...offlineHub, online: true }]);
+    expect(store.getState()).toMatchObject({ rootOnline: true, rootExpected: true });
+    sock.notify("daemons/changed", [offlineHub]);
+    expect(store.getState()).toMatchObject({ rootOnline: false, rootExpected: true });
+  });
+
+  it("does not let an in-flight snapshot overwrite a newer Hub event", async () => {
+    let release!: () => void;
+    const gateSnapshot = new Promise<void>((r) => (release = r));
+    mockWorld({ gateSnapshot, snapshot: () => ({ isRoot: false, rootOnline: false, rootExpected: false }) });
+    const store = await import("../packages/web/src/store.ts");
+    store.start();
+    await settle();
+    FakeSocket.instances[0]!.notify("root/expected", {});
+    release();
+    await settle();
+    expect(store.getState()).toMatchObject({ loaded: true, rootOnline: false, rootExpected: true });
+  });
 });
 
 describe("web boot and reconnect gap (#319)", () => {

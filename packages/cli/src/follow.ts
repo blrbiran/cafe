@@ -229,7 +229,9 @@ export async function follow(threadId: string, opts: FollowOptions, deps: Follow
 
 function stoppedWithQuestion(threadId: string, opts: FollowOptions, deps: FollowDeps, reason: "timeout" | "wait_timeout" | "intr", open: ThreadMeta[]): string {
   const lines = open.map((child) => clarificationLines(threadId, child)).join("\n");
-  const tail = `Nothing was cancelled. Follow it again with \`${waitCommand(threadId, opts)}\`, or cancel it with \`cafe cancel ${threadId}\`.`;
+  const order = opts.orderId ?? open[0]?.parentOrderId;
+  const cancel = `cafe cancel ${threadId}${order ? ` --order ${order}` : ""}`;
+  const tail = `Nothing was cancelled. Follow it again with \`${waitCommand(threadId, opts)}\`, or cancel it with \`${cancel}\`.`;
   if (reason === "timeout") {
     throw new Error(`gave up waiting on thread ${threadId} after ${Math.round((opts.timeoutMs ?? 0) / 1000)}s, but it is waiting for your answer:\n${lines}\n${tail}`);
   }

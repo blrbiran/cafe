@@ -55,3 +55,24 @@ describe("RootAddresses (#319 v9 S6a)", () => {
     expect(r.mayDiscover(now + 10 * DISCOVERY_MIN_MS)).toBe(true);
   });
 });
+
+describe("#381: a dropped live link retries its own address first", () => {
+  it("prefers lastRoot after a drop, then resumes rotation on failure", () => {
+    const { r } = book({ lastRoot: "tunnel:14777", rootAddresses: ["lan1:4777", "lan2:4777", "lan3:4777"] });
+    const list = r.candidates("lan1:4777");
+    expect(list).toEqual(["lan1:4777", "tunnel:14777", "lan2:4777", "lan3:4777"]);
+    // Without a drop the rotation starts at the configured address.
+    expect(r.pick(list, "x:1")).toBe("lan1:4777");
+    // A live link at the tunnel address drops: the next dial goes back to it, not to index 1.
+    r.connected("tunnel:14777");
+    r.dropped();
+    expect(r.pick(list, "x:1")).toBe("tunnel:14777");
+    // That dial fails: the same address is not dialled twice in a row, and rotation continues.
+    r.failed(list.length);
+    expect(r.pick(list, "x:1")).not.toBe("tunnel:14777");
+    expect(r.pick(list, "x:1")).toBe("lan2:4777");
+    // The moved Root is still reachable through the learned set.
+    r.failed(list.length);
+    expect(["lan1:4777", "lan3:4777"]).toContain(r.pick(list, "x:1"));
+  });
+});

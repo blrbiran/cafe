@@ -13,6 +13,19 @@ export class WorkerLogFilter {
   private carry = "";
   /** A frame this long is not the runtime's own line framing; stop buffering and pass it through. */
   static readonly MAX_CARRY = 1_048_576;
+  /**
+   * #362: headless workers inherited global pi extensions that repaint their UI on every tick
+   * (`setStatus`/`setWidget`), and those frames were 77–99% of the log bytes, pushing the real
+   * transcript out of the 16 MiB single rotation. They carry nothing a headless run can act on.
+   * Keep one bounded sample per method per window. Key churn cannot grow the table or bypass the limit.
+   */
+  static readonly UI_WINDOW_MS = 60_000;
+  private readonly now: () => number;
+  private ui = new Map<string, { at: number; suppressed: number }>();
+
+  constructor(now: () => number = Date.now) {
+    this.now = now;
+  }
 
   write(chunk: Buffer | string): string {
     const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
@@ -43,7 +56,8 @@ export class WorkerLogFilter {
     let out = "";
     for (const line of block.split("\n")) {
       if (!line) continue;
-      out += `${this.filterLine(line)}\n`;
+      const kept = this.filterLine(line);
+      if (kept) out += `${kept}\n`;
     }
     return out;
   }
@@ -79,6 +93,28 @@ export class WorkerLogFilter {
         ...(typeof f.name === "string" ? { name: f.name } : {}),
       });
     }
+    if (f.type === "extension_ui_request") {
+      const ui = f as { method?: unknown; widgetKey?: unknown; statusKey?: unknown; titleKey?: unknown };
+      const key = typeof ui.widgetKey === "string" ? ui.widgetKey : typeof ui.statusKey === "string" ? ui.statusKey : typeof ui.titleKey === "string" ? ui.titleKey : undefined;
+      // Only the repaint methods: dialogs, `notify` and unknown frames keep their exact text.
+      if (typeof ui.method === "string" && UI_REPAINT.has(ui.method)) {
+        const at = this.now();
+        const seen = this.ui.get(ui.method);
+        if (seen && at - seen.at < WorkerLogFilter.UI_WINDOW_MS) {
+          seen.suppressed++;
+          return "";
+        }
+        // The count is for the whole method, not any one key. Keep just the first key as a sample.
+        const summary = seen?.suppressed
+          ? `${JSON.stringify({ type: "extension_ui_request", method: ui.method, suppressedInWindow: seen.suppressed })}\n`
+          : "";
+        this.ui.set(ui.method, { at, suppressed: 0 });
+        return summary + JSON.stringify({ type: "extension_ui_request", method: ui.method, ...(key ? { key: key.slice(0, 120) } : {}) });
+      }
+    }
     return line;
   }
 }
+
+/** #362: UI-only repaint methods a headless worker never displays; see `rpc-ui.ts` FIRE_AND_FORGET. */
+const UI_REPAINT = new Set(["setStatus", "setWidget", "setTitle", "set_editor_text"]);

@@ -90,23 +90,24 @@ cafe daemon restart                # 已有；升级 apply 内部复用它
 ~/.cafe/releases/<version>/        解包目录（只读）
 ~/.cafe/current -> releases/<v>    daemon 启动时用 current 里的代码
 ~/.cafe/update.json                { current, lastGood, pending, updatedAt, log: [...] }
-~/.cafe/update.lock                并发升级锁
+~/.cafe/maintenance-lock.db       同 Home 的维护互斥锁
+~/.cafe/update.lock                遗留标记，仅在旧版留下时存在
 ```
 
-- `current` 是符号链接；daemon 的 autostart 服务执行 `node <current>/dist/cli.js daemon start`，因此切换链接即切换版本。
+- `current` 是符号链接。使用托管发行版时，autostart 服务通过 `current/bin/cafe.js daemon run` 启动。
 - 升级器每次只写临时目录，成功后 `rename` 成 `releases/<version>`，再原子替换 `current`。
 - `lastGood` 只在健康检查通过后更新。
 
 ### 3. apply 流程
 
-1. 取锁；如果已有升级进行中，`update_busy`。
+1. 同 Home 的 `update apply`、`update rollback`、`connector install`、`connector remove` 共用 `maintenance-lock.db`，冲突时返回 `update_busy`。发现遗留 `update.lock` 则返回 `legacy_update_lock`，确认所有维护进程已退出后再移除该标记。
 2. 校验包：`package.json` 的 `name === "@blrbiran/cafe"`、版本合法、协议版本兼容、文件清单包含 `dist/cli.js` 和 `web/index.html`；有 checksum 时校验。
-3. 解包到 `releases/.staging-<ulid>/`，校验后 rename 到 `releases/<version>/`。
+3. 在 Home 外的临时目录准备包并完成版本与协议探针，由持锁进程发布到 `releases/<version>/`。Discord Connector 依赖也在独立的临时安装目录准备。
 4. `cafe daemon drain --timeout 30`：停止接受新 Order，等待 origin 侧未完成的 Thread 关闭；超时的 Order 记录为可重试并返回列表。
 5. 记录 `pending`，停止 daemon（launchd/systemd 不会在手动 stop 后自动拉起）。
 6. 原子切换 `current`；启动 daemon；轮询 `/api/health`（带版本）最多 30s。
 7. 健康检查通过：`lastGood = 新版本`，清 `pending`，输出 `ok: true`。
-8. 失败：切回旧链接，重启，确认旧版本健康；输出 `rolledBack: true` 和日志路径。升级期间不删除旧 release。
+8. 失败：先验证目标 Home、写者已停止以及旧版可打开当前磁盘 schema，再尝试恢复旧 release。回退二进制不会撤销迁移，升级期间不删除旧 release。v21 B2 的持租约交接不属于本流程。
 
 ### 4. drain 的语义
 
@@ -130,7 +131,7 @@ cafe daemon restart                # 已有；升级 apply 内部复用它
 
 ### 7. 与 autostart 的关系
 
-- `cafe daemon install` 生成的服务指向 `~/.cafe/current/dist/cli.js`，而不是某个具体 release 路径。
+- `cafe daemon install` 在 `current` 存在时让服务指向 `current/bin/cafe.js`。
 - 已安装的旧服务可能指向旧路径：`cafe update apply` 检测到后提示重新运行 `cafe daemon install`，或自动更新 plist/unit 中的路径。
 - 不使用 autostart 的机器（前台 `cafe daemon start`）升级后由 apply 自己拉起。
 
@@ -140,7 +141,7 @@ cafe daemon restart                # 已有；升级 apply 内部复用它
 - 升级前有未完成 Order：drain 等待；超时的 thread 出现在 `retryable`，不是静默消失。
 - 故意让新版本启动失败：自动切回 lastGood，旧版本恢复服务，`update status` 能看到失败原因。
 - checksum 错误、协议不兼容、并发升级、包名不对分别有明确错误，且不留下半安装状态。
-- `cafe update rollback` 在任意时刻能回到 lastGood。
+- `cafe update rollback` 只在目标发行版兼容当前磁盘 schema 时回退。
 - 升级失败后旧 release 和日志仍在。
 - `cafe daemon install` 生成的服务指向 `current`；升级后无需手动改服务文件。
 
@@ -155,8 +156,8 @@ cafe daemon restart                # 已有；升级 apply 内部复用它
 实现状态（2026-11-21）：**MVP 已实现**。
 
 - `cafe update status|check|apply|rollback`、`cafe daemon drain`、`cafe protocol-version`。
-- `apply --file <tgz>`（`--version <x>` 先 `npm pack` 再走同一路径）：取锁 → 校验包名/版本/文件清单 → 可选 `--sha256`（缺省警告）→ 解包到 `releases/.staging-*` → 用包内 CLI 核对 `--version` 与 `--protocol-version` → rename 到 `releases/<version>` → drain + stop → 原子切换 `current` 符号链接 → 启动 → 轮询 `/api/health`（版本必须等于目标）+ `/api/snapshot` → 成功记 `lastGood`，失败切回旧 release 并重启。
-- 状态在 `CAFE_HOME/update.json`（current/lastGood/pending/log），并发锁 `update.lock`；`GET /api/update` 与 Settings 的“升级与回滚”区块只读展示。
+- `apply --file <tgz>` 与 `--version <x>` 使用上面的维护流程。回退前按磁盘 schema 核对旧版兼容性。
+- `CAFE_HOME/update.json` 保存 `current`、`lastGood`、`pending` 与履历。`GET /api/update` 与 Settings 的「升级与回滚」区块只读展示。
 - `cafe daemon install` 在 `current` 存在时让服务指向 `current/bin/cafe.js`；`apply` 成功后若已安装服务仍指向旧入口会提示重跑 `cafe daemon install`。
 - 测试：`tests/update.test.ts` 用假 release（其 `bin/cafe.js` 只实现 updater 需要的命令）覆盖成功升级、健康检查失败自动回滚、手动回滚、包名/checksum/协议校验，以及 drain 拒绝新 Order 并报告 retryable。
 - 仍未做：全网广播/canary/分批编排、签名、Web 触发升级（按 Q4 只做 CLI）、升级期间 Barista 侧 Order 的跨 daemon 重试协调。

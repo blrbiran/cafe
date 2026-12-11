@@ -57,8 +57,7 @@ describe("worker log filter (#125)", () => {
   });
 
   it("does not grow a frame it cannot parse and preserves a trailing partial line on flush", () => {
-    const filter = new WorkerLogFilter();
-    filter.write(Buffer.from("{not json but a whole line}\n"));
+    const filter = new WorkerLogFilter();    filter.write(Buffer.from("{not json but a whole line}\n"));
     filter.write(Buffer.from("tail without newline"));
     expect(String(filter.flush())).toBe("tail without newline");
   });
@@ -68,5 +67,43 @@ describe("worker log filter (#125)", () => {
     const huge = "x".repeat(WorkerLogFilter.MAX_CARRY + 1);
     expect(String(filter.write(Buffer.from(huge)))).toBe(huge);
     expect(String(filter.flush())).toBe("");
+  });
+});
+describe("UI repaint frames are throttled (#362)", () => {
+  it("keeps one sample per method per window and counts the rest", () => {
+    let now = 1_000;
+    const filter = new WorkerLogFilter(() => now);
+    let out = "";
+    for (let i = 0; i < 100; i++) {
+      now += 100; // 100 frames over 10 s, inside one 60 s window
+      out += String(filter.write(Buffer.from(frame({ type: "extension_ui_request", id: `u${i}`, method: "setWidget", widgetKey: "background-tasks" }))));
+    }
+    const kept = out.trim().split("\n").filter(Boolean);
+    expect(kept).toHaveLength(1);
+    expect(JSON.parse(kept[0]!)).toMatchObject({ type: "extension_ui_request", method: "setWidget", key: "background-tasks" });
+    // The next window carries the count of what was dropped, so the flood is still a number.
+    now += 61_000;
+    const next = String(filter.write(Buffer.from(frame({ type: "extension_ui_request", id: "v", method: "setWidget", widgetKey: "background-tasks" }))));
+    const lines = next.trim().split("\n");
+    expect(lines).toHaveLength(2);
+    expect(JSON.parse(lines[0]!)).toMatchObject({ method: "setWidget", suppressedInWindow: 99 });
+  });
+
+  it("keeps blocking dialogs, notify and unknown frames verbatim", () => {
+    const filter = new WorkerLogFilter(() => 1_000);
+    for (const value of [
+      { type: "extension_ui_request", id: "d", method: "select", title: "Pick A or B" },
+      { type: "extension_ui_request", id: "n", method: "notify", message: "sixty-five" },
+      { type: "extension_ui_request", id: "x", method: "someFutureThing", payload: 1 },
+    ]) {
+      expect(String(filter.write(Buffer.from(frame(value))))).toBe(frame(value));
+    }
+  });
+
+  it("bounds log volume even when a runtime invents many repaint keys", () => {
+    const filter = new WorkerLogFilter(() => 1_000);
+    let kept = "";
+    for (let i = 0; i < 500; i++) kept += filter.write(frame({ type: "extension_ui_request", id: `k${i}`, method: "setStatus", statusKey: `key${i}` }));
+    expect(kept.trim().split("\n")).toHaveLength(1);
   });
 });

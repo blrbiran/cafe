@@ -16,6 +16,8 @@ export interface SnapshotView {
   aliases?: string[];
   isRoot: boolean;
   rootOnline: boolean;
+  /** This non-Root has a configured, enrolled or previously connected Root. Absent on older builds. */
+  rootExpected?: boolean;
   router: string;
   registryVersion: number;
   agents: AgentRecord[];

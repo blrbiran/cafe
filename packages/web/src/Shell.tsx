@@ -234,6 +234,7 @@ export function Shell({
   const pageStale = useStore((s) => s.pageStale);
   const isRoot = useStore((s) => s.isRoot);
   const rootOnline = useStore((s) => s.rootOnline);
+  const rootExpected = useStore((s) => s.rootExpected);
   const connected = useStore((s) => s.connected);
   const agents = useStore((s) => s.agents);
   const threads = useStore((s) => s.threads);
@@ -309,8 +310,14 @@ export function Shell({
     { page: "live", label: t.navLive, count: 0, route: { page: "live" } },
   ];
   const current = route.page === "thread" ? "feed" : route.page;
-  const liveText = !connected ? t.reconnecting : isRoot ? t.liveIsHub : rootOnline ? t.liveHubOnline : t.liveHubOffline;
-  const liveTone = !connected ? "danger" : isRoot || rootOnline ? "ok" : "warn";
+  const hubUnreachable = !isRoot && !rootOnline && rootExpected === true;
+  const liveText = !connected ? t.reconnecting
+    : isRoot ? t.live
+    : rootOnline ? t.liveHubOnline
+    : hubUnreachable ? t.liveHubOffline
+    : rootExpected === false ? t.liveLocalOnly
+    : t.live;
+  const liveTone = !connected ? "danger" : hubUnreachable ? "warn" : "ok";
 
   return (
     <div
@@ -337,7 +344,7 @@ export function Shell({
                 </Pill>
               )}
             </div>
-            <div className="flex items-center gap-1.5 text-xs text-muted">
+            <div role="status" className="flex items-center gap-1.5 text-xs text-muted">
               <Dot tone={liveTone} />
               {liveText}
             </div>

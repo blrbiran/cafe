@@ -17,6 +17,7 @@ export function NetworkPage() {
   const router = useStore((s) => s.router);
   const version = useStore((s) => s.registryVersion);
   const rootOnline = useStore((s) => s.rootOnline);
+  const rootExpected = useStore((s) => s.rootExpected);
   const agents = useStore((s) => s.agents);
   const threads = useStore((s) => s.threads);
   const [debug, setDebug] = useState(false);
@@ -98,8 +99,8 @@ export function NetworkPage() {
   return (
     <>
       <PageHeader title={t.networkTitle} sub={t.networkSub} />
-      <div className="well px-4 py-3 text-sm leading-relaxed text-fg">{t.networkExplain}</div>
-      {!isRoot && !rootOnline && (
+      <div className="well px-4 py-3 text-sm leading-relaxed text-fg">{!isRoot && !rootOnline && rootExpected === false ? t.networkLocalOnly : t.networkExplain}</div>
+      {!isRoot && !rootOnline && rootExpected === true && (
         <div role="status" className="well text-sm" data-tone="warn">
           {t.hubOfflineWarn}
         </div>
@@ -110,7 +111,7 @@ export function NetworkPage() {
           <span>{t.versionsDifferBody(versionList, target ?? "latest")}</span>
         </div>
       )}
-      {!isRoot && <div className="hint">{t.childView}</div>}
+      {!isRoot && rootOnline && <div className="hint">{t.childView}</div>}
       {removed && (
         <div role="status" className="text-sm text-ok">
           {removed}

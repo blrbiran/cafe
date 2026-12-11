@@ -19,8 +19,10 @@ export class RootAddresses {
   private learned: string[] = [];
   /** The address the last successful uplink was dialled at. */
   last?: string;
-  /** Reconnect rotation over the candidates; advanced on every dropped or failed dial. */
+  /** Reconnect rotation over the candidates, advanced on failed dials. */
   private dialIndex = 0;
+  /** After a live link drops, start this rotation at the address that carried it. */
+  private preferLast = false;
   private discoveryDelayMs = DISCOVERY_MIN_MS;
   private discoveryTries = 0;
   private lastDiscoveryAt = 0;
@@ -43,7 +45,8 @@ export class RootAddresses {
 
   /** The candidate the rotation points at; `fallback` when the list is empty. */
   pick(list: readonly string[], fallback: string): string {
-    return list[this.dialIndex % list.length] ?? fallback;
+    const start = this.preferLast && this.last ? Math.max(0, list.indexOf(this.last)) : 0;
+    return list[(start + this.dialIndex) % list.length] ?? fallback;
   }
 
   /** Merge reported addresses: only `host:port`, deduplicated, newest first, bounded; kv only on change. */
@@ -56,19 +59,31 @@ export class RootAddresses {
     this.deps.kv.set("rootAddresses", merged);
   }
 
-  /**
-   * The uplink at `target` completed its handshake: rotation and discovery backoff start over, and
-   * the address is remembered as a candidate (never written over the person's `root:` setting).
-   */
-  connected(target: string): void {
-    this.dialIndex = 0;
-    this.discoveryDelayMs = DISCOVERY_MIN_MS;
-    this.discoveryTries = 0;
+  /** Keep the authenticated address without declaring the new link stable enough to reset retry policy. */
+  rememberReachable(target: string): void {
+    if (this.last === target) return;
     this.last = target;
     this.deps.kv.set("lastRoot", target);
   }
 
-  /** A dial failed or a working link dropped: rotate. True when it is time to try rediscovery. */
+  /** A link that completed initialization can reset rotation and discovery backoff. */
+  connected(target: string): void {
+    this.resetRotation();
+    this.discoveryDelayMs = DISCOVERY_MIN_MS;
+    this.discoveryTries = 0;
+    this.rememberReachable(target);
+  }
+
+  /**
+   * #381: an uplink that was live dropped. Its address is the best evidence available, so the next
+   * dial goes there first; if that dial fails, `failed()` resumes the normal rotation.
+   */
+  dropped(): void {
+    this.preferLast = true;
+    this.dialIndex = 0;
+  }
+
+  /** Advance after a failed dial. True when it is time to try rediscovery. */
   failed(candidateCount: number): boolean {
     this.dialIndex += 1;
     return this.dialIndex % Math.max(2, candidateCount * 2) === 0;
@@ -77,6 +92,7 @@ export class RootAddresses {
   /** A person pointed this Host at a Root: start the rotation from the configured address. */
   resetRotation(): void {
     this.dialIndex = 0;
+    this.preferLast = false;
   }
 
   /**

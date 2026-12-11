@@ -3001,7 +3001,22 @@ export class Store {
     return changed;
   }
 
-  /** Build the derived counters from the table once (old home, or after a corrupt counter row). */
+  /**
+   * #351: the per-channel counters are derived, but nothing ever built them for a home that predates
+   * the table: the first Thread written to any channel switched reads off the full-table fallback and
+   * every other channel's history vanished from `team status` and `/api/channels`. One idempotent
+   * rebuild, recorded by a kv mark, then the live bumps keep it exact.
+   */
+  prepareChannelStats(): void {
+    if (this.getKv<boolean>("channelStatsBuilt") === true) return;
+    this.transaction(() => {
+      if (this.getKv<boolean>("channelStatsBuilt") === true) return;
+      this.threads.rebuildChannelStats();
+      this.setKv("channelStatsBuilt", true);
+    });
+  }
+
+  /** Rebuild the derived counters from the table. */
   rebuildChannelStats(): void {
     this.transaction(() => this.threads.rebuildChannelStats());
   }

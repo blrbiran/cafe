@@ -1698,6 +1698,8 @@ export const Methods = {
   /** Root→Daemon: latest routing hints (not versioned; replaces the previous set). */
   hintsUpdate: "hints/update",
   rootMoved: "root/moved",
+  /** Daemon → Web: a previously local-only daemon now has a Root address. */
+  rootExpected: "root/expected",
   daemonsChanged: "daemons/changed",
   /** v4-11: a daemon publishes a full team roster (revision-guarded) to the Root / children. */
   teamUpsert: "team/upsert",

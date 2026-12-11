@@ -642,6 +642,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.store.threadHosts.setSelf(this.host, this.hostId);
       this.store.threadHosts.parentHostOf = (threadId) => this.parentOrderHost(threadId);
       this.store.prepareThreadHosts(this.isRoot);
+      // #351: before the first Thread write, so no channel is left with a zero-based counter row.
+      this.store.prepareChannelStats();
       // #319 v16 §3.1: this Store may now open the event log; the epoch opens with the run's first event.
       this.store.armLog();
       this.rootHostId = this.isRoot ? this.hostId : this.store.getKv<string>("rootHostId");
@@ -7094,6 +7096,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.watchLink(ws, () => (this.rootLastSeenAt = Date.now()));
     const peer = new Peer(batchedFrames(ws));
     peer.gate = this.outboundGate;
+    let registrySynced = false;
     ws.on("open", async () => {
       try {
         const hello = await peer.request<{ host: string; displayName?: string; aliases?: string[]; cafeVersion?: string; features?: string[]; protocolVersion?: number; hostId?: string; rootHostId?: string; hostBindings?: unknown; isRoot?: boolean }>(Methods.initialize, {
@@ -7140,22 +7143,23 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         this.rootFeatures = hello.features ?? [];
         this.rootDisplayName = hello.displayName;
         this.store.setKv("rootHost", hello.host);
-        this.reconnectDelay = 0;
         this.rootConnectedAddr = target;
         this.rootLastSeenAt = Date.now();
         if (this.rootAddresses.last !== target) this.log(`root reachable at ${target}`);
-        // The address that worked is remembered as a candidate, not written over the person's
-        // `root:` setting: a hand-set root may be an ssh tunnel that is right even when a probe fails.
-        this.rootAddresses.connected(target);
+        this.rootAddresses.rememberReachable(target);
         this.setRootOnline(true);
         await peer.request(Methods.registrySync, { records: [...this.local.values()] });
+        if (this.uplinkSocket !== ws || peer.isClosed) return;
+        registrySynced = true;
+        this.reconnectDelay = 0;
+        // Only a completed handshake earns the first reconnect attempt at this address.
+        this.rootAddresses.connected(target);
         // A roster learned while the Root was offline was stored but never published. The Root
         // replays its own records on connect; send this Host's rosters the other way too (v4-11 review).
         for (const team of this.rosterBook.values()) if (team.host === this.host) this.publishToRoot(team, peer);
         this.log(`connected to root ${target}`);
       } catch (err) {
         this.log(`root handshake failed: ${(err as Error).message}`);
-        this.rootFailed();
         ws.close();
       }
     });
@@ -7173,8 +7177,14 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       peer.closed();
       this.detachLog(peer);
       if (this.uplinkSocket !== ws) return;
+      const wasLive = registrySynced && this.uplink === peer;
       this.uplinkLost(peer, "root connection lost");
-      this.rootFailed();
+      if (wasLive) {
+        this.markRemoteRoutesFresh();
+        this.rootAddresses.dropped();
+      } else {
+        this.rootFailed();
+      }
       this.scheduleReconnect();
     });
   }
@@ -7283,12 +7293,19 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.reconnectTimer = setTimeout(() => this.connectRoot(), this.reconnectDelay);
   }
 
+  /** Configuration or a previously verified uplink; discovery candidates alone aren't evidence. */
+  private expectsRoot(): boolean {
+    return !this.isRoot && !!(this.config.root || this.rootAddresses.last || this.rootHostId);
+  }
+
   /** Change the Root address at runtime (CLI `cafe root set`, or Root dial-back). Persists to config.yml. */
   setRoot(addr: string): void {
     if (this.isRoot) throw new RpcError("is_root", "this daemon is the root");
     const clean = assertDaemonAddress(addr);
+    const alreadyExpected = this.expectsRoot();
     this.config.root = clean;
     saveConfig(this.config, this.store.home);
+    if (!alreadyExpected) for (const ui of this.uis) ui.notify(Methods.rootExpected, {});
     this.reconnectDelay = 0;
     this.rootAddresses.resetRotation();
     const old = this.uplinkSocket;
@@ -7807,9 +7824,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   async snapshotView(channel?: string): Promise<SnapshotView> {
     const started = performance.now();
     const snap = this.snapshot(channel);
+    const rootExpected = this.expectsRoot();
     const threads = await this.projectTaskMetas(snap.threads, "list");
     this.stats.snapshotMs = performance.now() - started;
-    return { ...snap, threads };
+    return { ...snap, rootExpected, threads };
   }
 
   private async catchUpReports(meta: ThreadMeta, orderId?: string): Promise<void> {

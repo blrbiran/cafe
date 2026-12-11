@@ -97,3 +97,30 @@ describe("channel counters stay equal to the table (#319 v6 P6.2)", () => {
     expectCountersMatch(store, "fallback");
   });
 });
+
+describe("#351: a home that predates the counters is backfilled once", () => {
+  it("builds every channel from the table and keeps it exact under later writes", () => {
+    const { store } = fresh();
+    // Pre-table home: Threads exist, `channel_stats` was never built (and reads would fall back).
+    for (let i = 0; i < 5; i++) store.putThread(thread(`old-a${i}`, { channel: "a", status: i < 3 ? "done" : "working" }));
+    for (let i = 0; i < 3; i++) store.putThread(thread(`old-b${i}`, { channel: "b", status: i === 0 ? "failed" : "done" }));
+    // Some counters can exist already, which used to suppress the fallback for every channel.
+    (store as unknown as { db: { exec(sql: string): void } }).db.exec("DELETE FROM channel_stats WHERE channel = 'b'");
+
+    store.prepareChannelStats();
+    expectCountersMatch(store, "after the startup backfill");
+    const rows = new Map(store.threads.channelStats().map((r) => [r.channel, r.threads]));
+    expect(rows.get("a")).toBe(5);
+    expect(rows.get("b")).toBe(3);
+
+    // A new Thread in "a" must not disturb "b" (the reported symptom: b's history went to zero).
+    store.putThread(thread("new-a", { channel: "a" }));
+    expectCountersMatch(store, "after a new Thread in a");
+    expect(new Map(store.threads.channelStats().map((r) => [r.channel, r.threads])).get("b")).toBe(3);
+
+    // Idempotent: a second run changes nothing.
+    const before = store.threads.channelStats();
+    store.prepareChannelStats();
+    expect(store.threads.channelStats()).toEqual(before);
+  });
+});

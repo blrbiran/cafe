@@ -56,14 +56,16 @@ export class LatencyHistogram {
     return this.total;
   }
 
-  /** The bucket upper bound at the given quantile (the last bound means "above the top bucket"). */
+  /** The bucket upper bound at the given quantile, never above the observed maximum (#379). */
   percentile(q: number): number {
     if (!this.total) return 0;
     const target = Math.ceil(this.total * q);
     let seen = 0;
     for (let i = 0; i < this.counts.length; i++) {
       seen += this.counts[i]!;
-      if (seen >= target) return i === this.bounds.length ? this.max : this.bounds[i]!;
+      // A finite histogram's quantile is an estimate from the bucket; reporting the bucket edge above
+      // the real maximum made `p99 > max` (0.25 vs 0.027 ms). Clamping keeps `p50 ≤ p95 ≤ p99 ≤ max`.
+      if (seen >= target) return Math.min(i === this.bounds.length ? this.max : this.bounds[i]!, this.max);
     }
     return this.max;
   }

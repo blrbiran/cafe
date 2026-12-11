@@ -40,6 +40,8 @@ open http://127.0.0.1:4777/       # web UI
 
 `cafe --help` carries the same quick start. Install the same version on every machine: incompatible protocol versions are refused, and compatible-but-different versions are flagged by `cafe daemon status` and the Network page.
 
+On a fresh install, use `cafe daemon start` without `--root` if you're just working with local agents. The Web UI shows **Live · this machine only** when there is no configured or previously connected hub. LAN discovery still runs by default; this doesn't make the local daemon a hub. **Hub unreachable** means the daemon expects a hub but isn't connected to it. `cafe init` sets up an agent's identity in the current directory, not the daemon's network role.
+
 ## Identity: `.cafe`
 
 `.cafe` is a YAML file giving agents started in that directory a name, description and role. `cafe init` writes a commented minimal file:
@@ -336,7 +338,7 @@ retention:
 
 On the same LAN, a Daemon without `root` finds the Root over mDNS (auto-connects only when exactly one is found); `cafe root discover` lists them manually. The token still has to be set by hand. `cafe daemon install` makes the Daemon start at login and restart on crash (macOS launchd / Linux systemd --user); `cafe daemon uninstall` removes it. See [`docs/specs/v2-3-discovery-autostart.md`](docs/specs/v2-3-discovery-autostart.md).
 
-**Controlled update / rollback**: `cafe update apply --file <release.tgz>` (or `--version <x>` to download from npm) stages the release under `~/.cafe/releases/<version>`, drains open Orders (`cafe daemon drain`), stops the daemon, atomically switches the `current` symlink, starts the new code and health-checks it. If the new release fails its health check, the updater attempts to restart the previous release; switching binaries does not undo a database migration. `cafe update status` / `check` / `rollback` report and control this; `--sha256` verifies the tarball (optional, warns when absent). Upgrades are CLI-only by design — an Order or the Web UI cannot trigger one. See [`docs/specs/v4-2-update-rollback.md`](docs/specs/v4-2-update-rollback.md).
+**Controlled update / rollback**: `cafe update apply --file <release.tgz>` (or `--version <x>` to download from npm) stages the release under `~/.cafe/releases/<version>`, drains open Orders (`cafe daemon drain`), stops the daemon, atomically switches the `current` symlink, starts the new code and health-checks it. If the new release fails its health check, the updater attempts to restart the previous release; switching binaries does not undo a database migration. `cafe update status` / `check` / `rollback` report and control this; `--sha256` verifies the tarball (optional, warns when absent). Upgrades are CLI-only by design — an Order or the Web UI cannot trigger one. `update apply`, `update rollback`, `connector install` and `connector remove` share `maintenance-lock.db` for the same Cafe Home. A legacy `update.lock` causes `legacy_update_lock`. Confirm all maintenance processes have exited before removing that marker. See [`docs/specs/v4-2-update-rollback.md`](docs/specs/v4-2-update-rollback.md).
 
 Routing is driven mainly by each Barista's description; `router.learn` is only auxiliary: Baristas that recently declined similar questions are ranked lower, but never excluded and never outrank a better description match. `cafe stats` shows each Barista's answered/declined counts and frequent decline topics over the last 7 days. See [`docs/specs/v2-1-routing-hints.md`](docs/specs/v2-1-routing-hints.md).
 

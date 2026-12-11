@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CONTEXT_BUDGET, assistantRunText, clipForContext, composeRunReply, type RunText } from "@cafe/pi-extension";
+import { CONTEXT_BUDGET, RUN_REPLY_MAX, assistantRunText, classifyModelFailure, clipForContext, composeRunReply, finalAssistantEnding, modelFailureReason, type RunText } from "@cafe/pi-extension";
 
 // v4-28 (#297): a pi/omp member's reply used to be only the run's last assistant text, so a receipt
 // written next to a tool call vanished behind a short closing line.
@@ -32,27 +32,48 @@ describe("composeRunReply (v4-28)", () => {
     expect(composeRunReply([t("Halfway: parser fixed.\nNext: tests."), t("Done.")], ["Halfway: parser fixed.\nNext: tests."])).toBe("Done.");
   });
 
-  it("bounds the earlier part so the asker's clipped view still holds the whole final text", () => {
-    const earlier = Array.from({ length: 6 }, (_, i) => t(`step ${i}\n${"e".repeat(900)}`));
+  // #342: a reply that fits the journal's transport bound is stored whole. The old rule kept only
+  // the tail of the earlier text and put the omission marker first, so the first characters the
+  // member wrote were gone from every reader (journal, cafe_result, cafe thread).
+  it("keeps every eligible character when the whole reply fits the journal bound", () => {
+    const earlier = Array.from({ length: 11 }, (_, i) => t(`step ${i}: ${"e".repeat(900)}`));
+    const final = `FINAL ${"f".repeat(500)} END`;
+    const reply = composeRunReply([...earlier, t(final)])!;
+    expect(reply).toBe([...earlier.map((x) => x.text), final].join("\n\n"));
+    expect(reply.startsWith("step 0:")).toBe(true);
+    expect(reply.endsWith(final)).toBe(true);
+    expect(reply).not.toContain("not included");
+  });
+
+  it("keeps the head of a long receipt and the whole final answer inside the bound", () => {
+    const earlier = Array.from({ length: 20 }, (_, i) => t(`step ${i}\n${"e".repeat(900)}`));
     const final = `FINAL ${"f".repeat(1500)} END`;
     const reply = composeRunReply([...earlier, t(final)])!;
-    expect(reply.startsWith("[… ")).toBe(true);
-    expect(reply).toMatch(/characters written earlier in this run are not included/);
+    const marker = reply.indexOf("[…");
+    // The member's first character is still the reply's first character: the marker follows the
+    // kept part, it does not replace the head.
+    expect(reply.startsWith("step 0\n")).toBe(true);
+    expect(marker).toBeGreaterThan(0);
+    expect(reply.indexOf("step 1")).toBeGreaterThan(0);
+    expect(reply.indexOf("step 1")).toBeLessThan(marker);
+    expect(reply).toMatch(/characters written earlier in this run are not included from this point; the final answer follows/);
+    expect(reply.slice(marker + "[…".length)).toMatch(/^\s*\d+ characters/);
     expect(reply.endsWith(final)).toBe(true);
-    expect(reply).toContain("step 5");
-    expect(clipForContext(reply, CONTEXT_BUDGET.answer)).toContain(final);
+    expect(reply.length).toBeLessThanOrEqual(RUN_REPLY_MAX);
+    // The journal keeps the whole text; consumers still keep their smaller preview bound.
+    expect(clipForContext(reply, CONTEXT_BUDGET.answer)).toContain("more characters");
   });
 
-  it("keeps only a marker and the final text when the final text fills the budget", () => {
+  it("keeps a final answer longer than the bound whole and drops only the earlier text", () => {
+    const final = `FINAL ${"f".repeat(RUN_REPLY_MAX)} END`;
+    expect(composeRunReply([t("evidence line one\nline two"), t(final)])).toBe(final);
+  });
+
+  it("does not add a marker to a short reply even when the final text is long", () => {
     const final = "F".repeat(3700);
-    expect(composeRunReply([t("evidence line one\nline two"), t(final)])).toBe(`[… ${"evidence line one\nline two".length} characters written earlier in this run are not included]\n\n${final}`);
-  });
-});
-
-describe("composeRunReply marker (v4-28 review)", () => {
-  it("says nothing about left-out text when the marker would push the final text out of view", () => {
-    const final = "F".repeat(3_950);
-    expect(composeRunReply([t("evidence\nmore"), t(final)])).toBe(final);
+    expect(composeRunReply([t("evidence line one\nline two"), t(final)])).toBe(`evidence line one\nline two\n\n${final}`);
+    const almost = "F".repeat(3_950);
+    expect(composeRunReply([t("evidence\nmore"), t(almost)])).toBe(`evidence\nmore\n\n${almost}`);
   });
 });
 
@@ -63,5 +84,45 @@ describe("assistantRunText (v4-28)", () => {
     expect(assistantRunText({ role: "assistant", content: [{ type: "toolCall", name: "bash" }] })).toBeUndefined();
     expect(assistantRunText({ role: "user", content: "x" })).toBeUndefined();
     expect(assistantRunText({ role: "assistant", content: "plain" })).toEqual({ text: "plain", withTool: false });
+  });
+});
+
+// #347: the run's last assistant message says how it stopped. The decline carries a fixed
+// allowlisted category only; raw provider text stays in the worker log.
+describe("run failure evidence (#347)", () => {
+  it("reads the last assistant message's ending, and a later message replaces an earlier error", () => {
+    expect(finalAssistantEnding([
+      { role: "assistant", content: [], stopReason: "error", errorMessage: "boom" },
+      { role: "assistant", content: [], stopReason: "stop" },
+    ])).toEqual({ stopReason: "stop" });
+    expect(finalAssistantEnding([{ role: "user", content: "x" }, { role: "assistant", content: [], stopReason: "error", errorMessage: "boom" }]))
+      .toEqual({ stopReason: "error", errorMessage: "boom" });
+    expect(finalAssistantEnding([])).toBeUndefined();
+  });
+
+  it("classifies the failure into fixed categories", () => {
+    expect(classifyModelFailure("Cannot find module '/opt/pi/chunk.js'")).toBe("module_load");
+    expect(classifyModelFailure("429 Too Many Requests: rate limit exceeded")).toBe("rate_limit");
+    expect(classifyModelFailure("401 Unauthorized: invalid api key")).toBe("auth");
+    expect(classifyModelFailure("read ECONNRESET")).toBe("network");
+    expect(classifyModelFailure("something odd happened")).toBe("unknown");
+    expect(classifyModelFailure(undefined)).toBe("unknown");
+  });
+
+  it("emits fixed text only, never raw substrings, secrets or private paths", () => {
+    const raw = "Cannot find module '/Users/private/repo/pkg/chunk.js' (api_key=sk-live-abcdefgh12345678)";
+    const reason = modelFailureReason({ errorMessage: raw });
+    expect(reason).toBe("model_error (module load failure); the raw error is in the runtime log");
+    expect(reason).not.toContain("Cannot find module");
+    expect(reason).not.toContain("/Users/private");
+    expect(reason).not.toContain("sk-live");
+    expect(reason.length).toBeLessThan(200);
+  });
+
+  it("says whether a partial answer was actually posted as an interim reply", () => {
+    expect(modelFailureReason({ errorMessage: "read ECONNRESET", partial: { chars: 42, interimStored: true } }))
+      .toBe("model_error (network failure reaching the provider) after a partial answer (42 characters, posted as an interim reply); the raw error is in the runtime log");
+    expect(modelFailureReason({ errorMessage: "read ECONNRESET", partial: { chars: 42, interimStored: false } }))
+      .toContain("not posted as an interim reply");
   });
 });

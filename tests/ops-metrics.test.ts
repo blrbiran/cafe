@@ -22,6 +22,23 @@ describe("#319 v18 §3.A: latency histogram", () => {
     expect(s.mean).toBeCloseTo((0.5 + 0.75 + 1.5 + 3 + 5 + 100) / 6, 2);
   });
 
+  it("never reports a quantile above the observed maximum (#379)", () => {
+    // One sample inside the first bucket used to report the bucket edge (0.25 ms) as p99.
+    const h = new LatencyHistogram();
+    h.observe(0.027);
+    expect(h.snapshot()).toMatchObject({ p50: 0.027, p95: 0.027, p99: 0.027, max: 0.027 });
+    // Property: 0 ≤ p50 ≤ p95 ≤ p99 ≤ max for every shape, including every sample in one bucket.
+    for (const values of [[0.01], [0.01, 0.02], [1, 1, 1, 1], [0.4, 0.4, 0.4, 0.4], [0.001, 1000], [5, 5, 5, 5000], [1.5, 3.2, 0.4, 9.9]]) {
+      const x = new LatencyHistogram();
+      for (const v of values) x.observe(v);
+      const s = x.snapshot();
+      expect(s.p50, JSON.stringify(values)).toBeLessThanOrEqual(s.p95);
+      expect(s.p95, JSON.stringify(values)).toBeLessThanOrEqual(s.p99);
+      expect(s.p99, JSON.stringify(values)).toBeLessThanOrEqual(s.max);
+      expect(s.p50, JSON.stringify(values)).toBeGreaterThanOrEqual(0);
+    }
+  });
+
   it("ignores non-finite and negative observations", () => {
     const h = new LatencyHistogram();
     h.observe(Number.NaN);
