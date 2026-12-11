@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { lockServiceJob, definitionMissing, safeAccountHome, serviceJob, type ServiceJobObservation, type ServiceJobOptions, type ServiceJobRunner } from "./service-job.ts";
+import { lockServiceJob, safeAccountHome, serviceJob, type ServiceJobObservation, type ServiceJobOptions, type ServiceJobRunner } from "./service-job.ts";
 
 /**
  * Autostart: run `cafe daemon run` as a per-user service (launchd on macOS,
@@ -154,27 +154,6 @@ export function uninstallService(f: ServiceFile, opts: ServiceJobOptions = {}): 
 }
 
 /**
- * Start the managed job for this Home. An absent job or one proven to belong to a different
- * Home leaves this Home free to start manually. A manager error does not prove either case.
- */
-export function startInstalledService(cafeHome: string, platform: NodeJS.Platform = process.platform, home?: string, runner?: ServiceJobRunner): "started" | "absent" | "foreign" {
-  const job = serviceJob(cafeHome, { platform, accountHome: home, runner });
-  if (!job) return "absent";
-  const { locked, release } = lockServiceJob(job, { runner });
-  try {
-    const observation = locked.inspect(cafeHome);
-    if (observation.kind === "absent" || observation.kind === "foreign") return observation.kind;
-    // A manager error without any definition file cannot name a managed job; the daemon lease
-    // still arbitrates a manual start. Errors with a file present stay fail-closed.
-    if (observation.kind === "unknown" && definitionMissing(job.file)) return "absent";
-    if (observation.kind !== "owned") throw new Error(`service_job_${observation.kind}: ${observation.detail}`);
-    return locked.start(cafeHome);
-  } finally {
-    release();
-  }
-}
-
-/**
  * Point an installed autostart service at `bin` (normally `current/bin/cafe.js`)
  * and restart it. Returns "absent" when no service is installed for this CAFE_HOME.
  * `cafe update apply` needs this: otherwise launchd/systemd restarts the old
@@ -234,6 +213,37 @@ export async function installManagedService(
   }
 }
 
+function allowsStandalone(observation: ServiceJobObservation): boolean {
+  return observation.kind === "absent" || observation.kind === "foreign" ||
+    (observation.kind === "unknown" && observation.standaloneLinux === true);
+}
+
+/**
+ * Decide and launch under one job lock: a cooperating installer cannot slip between "no managed
+ * job" and the manual spawn. Only the launch decision is covered, not the health wait.
+ */
+export function startOrRunDaemon<T>(
+  cafeHome: string,
+  opts: ServiceJobOptions & { platform?: NodeJS.Platform; home?: string } = {},
+  spawnManual: () => T,
+): { kind: "managed" } | { kind: "manual"; started: T } {
+  const platform = opts.platform ?? process.platform;
+  const job = serviceJob(cafeHome, { ...opts, platform, accountHome: opts.accountHome ?? opts.home });
+  if (!job) return { kind: "manual", started: spawnManual() };
+  const { locked, release } = lockServiceJob(job, opts);
+  try {
+    const observation = locked.inspect(cafeHome);
+    if (observation.kind === "owned") {
+      locked.start(cafeHome);
+      return { kind: "managed" };
+    }
+    if (!allowsStandalone(observation)) throw new Error(`service_job_${observation.kind}: ${observation.detail}`);
+    return { kind: "manual", started: spawnManual() };
+  } finally {
+    release();
+  }
+}
+
 /** Restart through a managed job when this Home has one; false means the caller may spawn manually. */
 export async function restartManagedService(
   cafeHome: string,
@@ -245,8 +255,7 @@ export async function restartManagedService(
   const { locked, release } = lockServiceJob(job, opts);
   try {
     const observation = locked.inspect(cafeHome);
-    if (observation.kind === "absent" || observation.kind === "foreign") return false;
-    if (observation.kind === "unknown" && definitionMissing(job.file)) return false;
+    if (allowsStandalone(observation)) return false;
     if (observation.kind !== "owned") throw new Error(`service_job_${observation.kind}: ${observation.detail}`);
     if (await hooks.verifyRunning()) {
       await hooks.shutdown();

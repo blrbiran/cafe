@@ -119,6 +119,28 @@ describe("service job observation", () => {
     expect(observeServiceJob(j, HOME, runner).kind).toBe("unknown");
   });
 
+  it.each([
+    { description: "the generated argument vector", bin: "/x/cafe install/cafe.js", loadedBin: "/x/cafe install/cafe.js", diskTail: [], loadedTail: [], expected: "owned" },
+    { description: "a different executable argument", bin: "/x/cafe.js", loadedBin: "/other/cafe.js", diskTail: [], loadedTail: [], expected: "unknown" },
+    { description: "an extra loaded flag", bin: "/x/cafe.js", loadedBin: "/x/cafe.js", diskTail: [], loadedTail: ["--root"], expected: "unknown" },
+    { description: "an extra flag in the plist", bin: "/x/cafe.js", loadedBin: "/x/cafe.js", diskTail: ["--root"], loadedTail: [], expected: "unknown" },
+    { description: "an extra empty argument", bin: "/x/cafe.js", loadedBin: "/x/cafe.js", diskTail: [], loadedTail: [""], expected: "unknown" },
+    { description: "trailing whitespace inside the command argument", bin: "/x/cafe.js", loadedBin: "/x/cafe.js", diskTail: [], loadedTail: [], run: "run ", expected: "unknown" },
+  ])("checks the complete launchd argument vector: $description", ({ bin, loadedBin, diskTail, loadedTail, run, expected }) => {
+    const d = dir();
+    const file = join(d, "dev.cafe.daemon.plist");
+    const node = "/opt/node";
+    const declared = [node, bin, "daemon", "run", ...diskTail].map((arg) => `<string>${arg}</string>`).join("");
+    const effective = [node, loadedBin, "daemon", run ?? "run", ...loadedTail].map((arg) => `\t\t${arg}`).join("\n");
+    writeFileSync(file, `<key>ProgramArguments</key><array>${declared}</array><key>CAFE_HOME</key><string>${HOME}</string>`);
+    const j = job("darwin", { file, accountHome: d });
+    const runner = runnerOf({
+      "launchctl print gui/501": { ok: true, stdout: "domain" },
+      "launchctl print gui/501/dev.cafe.daemon": { ok: true, stdout: `state = not running\nprogram = ${node}\n\targuments = {\n${effective}\n\t}\npath = ${file}\nCAFE_HOME => ${HOME}` },
+    });
+    expect(observeServiceJob(j, HOME, runner).kind).toBe(expected);
+  });
+
   it("linux reports an unreloaded definition as unknown", () => {
     const d = dir();
     const file = join(d, "cafe.service");

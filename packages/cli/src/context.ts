@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { processAlive } from "@cafe/protocol/local-daemon";
 import { onlineVersions, declineStartedNote, orderReplyView, subthreadReplyNote, type AgentRecord, type CancelResult, type DaemonRecord, type RoutingDecision, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
@@ -322,28 +322,35 @@ export async function ensureDaemon(opts: { root?: boolean } = {}): Promise<void>
         `next: wait a moment and run \`cafe daemon status\`; see ${join(home, "daemon.log")}`,
     );
   }
-  // Autostart installed for this home: let launchd/systemd run it so it stays supervised.
-  // A managed start that does not answer must fail loudly: spawning here would race the job.
-  if ((await import("./service.ts")).startInstalledService(home) === "started") {
+  // The job check and the manual spawn share one lock: an installer cannot take the job between them.
+  const decision = (await import("./service.ts")).startOrRunDaemon(home, {}, () => {
+    // Raw startup output (before the daemon's own logger opens) goes to daemon.stdout.log; daemon.log
+    // is written by the daemon with timestamps and a cap (#66).
+    const stdoutLog = join(home, "daemon.stdout.log");
+    const out = openSync(stdoutLog, "a");
+    try {
+      const from = fstatSync(out).size;
+      const args = ["--no-warnings", entryOf().main, "daemon", "run", ...(opts.root ? ["--root"] : [])];
+      const child = spawn(process.execPath, args, { detached: true, stdio: ["ignore", out, out], env: process.env });
+      let exited = false;
+      child.once("exit", () => (exited = true));
+      child.unref();
+      return { child, stdoutLog, from, exited: () => exited };
+    } finally {
+      closeSync(out);
+    }
+  });
+  if (decision.kind === "managed") {
     if (await untilHealthy(waitMs, () => true)) return;
     throw new Error(
       `the installed autostart job for ${home} was asked to start but is not answering on ${base()} after ${Math.round(waitMs / 1000)} s.\n` +
         `next: check the service and ${join(home, "daemon.log")}; no second daemon was started`,
     );
   }
-  // Raw startup output (before the daemon's own logger opens) goes to daemon.stdout.log; daemon.log
-  // is written by the daemon with timestamps and a cap (#66).
-  const stdoutLog = join(home, "daemon.stdout.log");
-  const out = openSync(stdoutLog, "a");
-  const from = fstatSync(out).size;
-  const args = ["--no-warnings", entryOf().main, "daemon", "run", ...(opts.root ? ["--root"] : [])];
-  const child = spawn(process.execPath, args, { detached: true, stdio: ["ignore", out, out], env: process.env });
-  let exited = false;
-  child.once("exit", () => (exited = true));
-  child.unref();
+  const { child, stdoutLog, from, exited } = decision.started;
   // Wait while the daemon is alive: a slow start is not a failed one.
-  if (await untilHealthy(waitMs, () => !exited, child.pid)) return;
-  if (!exited) {
+  if (await untilHealthy(waitMs, () => !exited(), child.pid)) return;
+  if (!exited()) {
     throw new Error(
       `the cafe daemon (pid ${child.pid}) is still starting after ${Math.round(waitMs / 1000)} s and not answering on ${base()}.\n` +
         `next: run \`cafe daemon status\` in a moment; see ${join(home, "daemon.log")}`,

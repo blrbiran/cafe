@@ -70,7 +70,10 @@ export function safeAccountHome(): string {
 
 export const defaultRunner: ServiceJobRunner = (cmd) => {
   try {
-    const stdout = execFileSync(cmd[0]!, cmd.slice(1), { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 5000 });
+    const stdout = execFileSync(cmd[0]!, cmd.slice(1), {
+      encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 5000,
+      env: { ...process.env, LC_ALL: "C" },
+    });
     return { ok: true, stdout, stderr: "" };
   } catch (error) {
     const e = error as { stdout?: Buffer | string; stderr?: Buffer | string; message?: string };
@@ -82,13 +85,13 @@ export type ServiceJobObservation =
   | { kind: "absent"; job: ServiceJobIdentity; detail: string }
   | { kind: "owned"; job: ServiceJobIdentity; home: string; detail: string; enabled: boolean; active: boolean; mainPid?: number; node?: string; path?: string; bin?: string }
   | { kind: "foreign"; job: ServiceJobIdentity; home?: string; detail: string }
-  | { kind: "unknown"; job: ServiceJobIdentity; detail: string };
+  | { kind: "unknown"; job: ServiceJobIdentity; detail: string; standaloneLinux?: true };
 
-type Disk = { kind: "missing" } | { kind: "ok"; home?: string; node?: string; path?: string; bin?: string; raw: string } | { kind: "unreadable"; detail: string };
+type Disk = { kind: "missing" } | { kind: "ok"; home?: string; node?: string; path?: string; bin?: string; argv?: string[]; raw: string } | { kind: "unreadable"; detail: string };
 type Manager =
   | { kind: "failed"; detail: string }
   | { kind: "absent" }
-  | { kind: "loaded"; home?: string; node?: string; path?: string; bin?: string; source?: string; active: boolean; enabled: boolean; mainPid?: number; drift: boolean };
+  | { kind: "loaded"; home?: string; node?: string; path?: string; bin?: string; source?: string; argv?: string[]; active: boolean; enabled: boolean; mainPid?: number; drift: boolean };
 
 const xmlUnescape = (s: string) => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, "\"").replace(/&apos;/g, "'").replace(/&amp;/g, "&");
 
@@ -129,6 +132,7 @@ function readDisk(job: ServiceJobIdentity): Disk {
       home: home === undefined ? undefined : xmlUnescape(home),
       node: strings[0],
       bin: strings[1],
+      argv: strings,
       path: xmlUnescape(/<key>PATH<\/key>\s*<string>([\s\S]*?)<\/string>/.exec(raw)?.[1] ?? "") || undefined,
     };
   }
@@ -146,6 +150,16 @@ function readDisk(job: ServiceJobIdentity): Disk {
   return { kind: "ok", raw, home, path, node: tokens[0], bin: tokens[1] };
 }
 
+function launchdArguments(text: string): string[] | undefined {
+  const block = /^(\t*)arguments = \{\n([\s\S]*?)^\1\}$/m.exec(text);
+  if (!block?.[2]) return undefined;
+  const prefix = `${block[1]}\t`;
+  const lines = block[2].slice(0, -1).split("\n");
+  // Remove exactly the structural tab prefix; empty arguments and trailing spaces are data.
+  if (!lines.every((line) => line.startsWith(prefix))) return undefined;
+  return lines.map((line) => line.slice(prefix.length));
+}
+
 function readManager(job: ServiceJobIdentity, runner: ServiceJobRunner): Manager {
   if (job.platform === "darwin") {
     const domain = runner(["launchctl", "print", job.domain]);
@@ -161,6 +175,7 @@ function readManager(job: ServiceJobIdentity, runner: ServiceJobRunner): Manager
       home: /^\s*CAFE_HOME => (.*)$/m.exec(text)?.[1]?.trim(),
       node: /^\s*program = (.*)$/m.exec(text)?.[1]?.trim(),
       source: /^\s*path = (.*)$/m.exec(text)?.[1]?.trim(),
+      argv: launchdArguments(text),
       active: /^\s*state = running/m.test(text) && !!pid,
       enabled: !/^\s*disabled = true/m.test(text),
       mainPid: pid && pid > 0 ? pid : undefined,
@@ -216,6 +231,19 @@ const canonical = (p: string) => {
 
 const sameHome = (a: string, b: string) => canonical(a) === canonical(b);
 
+// A Linux CLI in a shell without a user-systemd session can still run a standalone daemon.
+// This is not "job absent" and must never authorize install, unload, retarget or update.
+function noLinuxUserBus(job: ServiceJobIdentity, detail: string): boolean {
+  const absentBus = /^Failed to connect to (?:bus|user scope bus via local transport): (?:No such file or directory|No medium found|\$DBUS_SESSION_BUS_ADDRESS and \$XDG_RUNTIME_DIR not defined)\b/;
+  if (job.platform !== "linux" || !absentBus.test(detail)) return false;
+  const runtime = `/run/user/${job.uid}`;
+  const envRuntime = process.env.XDG_RUNTIME_DIR;
+  const envBus = process.env.DBUS_SESSION_BUS_ADDRESS;
+  if (envRuntime && envRuntime !== runtime) return false;
+  if (envBus && envBus !== `unix:path=${runtime}/bus`) return false;
+  return [join(runtime, "systemd", "private"), join(runtime, "bus")].every(definitionMissing);
+}
+
 /**
  * Read the persistent definition and the manager's effective definition. A missing unit is
  * absent only when the manager is readable and says so; a definition file without the manager,
@@ -225,7 +253,12 @@ export function observeServiceJob(job: ServiceJobIdentity, cafeHome: string, run
   const disk = readDisk(job);
   const manager = readManager(job, runner);
   if (disk.kind === "unreadable") return { kind: "unknown", job, detail: `the definition file is unreadable: ${disk.detail}` };
-  if (manager.kind === "failed") return { kind: "unknown", job, detail: `the service manager is not readable: ${manager.detail}` };
+  if (manager.kind === "failed") {
+    return {
+      kind: "unknown", job, detail: `the service manager is not readable: ${manager.detail}`,
+      ...(disk.kind === "missing" && noLinuxUserBus(job, manager.detail) ? { standaloneLinux: true } : {}),
+    };
+  }
 
   if (manager.kind === "absent") {
     if (disk.kind === "missing") return { kind: "absent", job, detail: "no definition file and the manager reports no job" };
@@ -243,6 +276,19 @@ export function observeServiceJob(job: ServiceJobIdentity, cafeHome: string, run
   }
   if (manager.bin && disk.bin && manager.bin !== disk.bin) return { kind: "unknown", job, detail: "the loaded ExecStart differs from the definition file" };
   if (manager.node && disk.node && manager.node !== disk.node) return { kind: "unknown", job, detail: "the loaded program differs from the definition file" };
+  if (job.platform === "darwin") {
+    const loaded = manager.argv;
+    const declared = disk.argv;
+    if (!manager.source || !manager.node || !loaded) {
+      return { kind: "unknown", job, detail: "the loaded launchd source, program or arguments are not readable" };
+    }
+    if (!declared || loaded.length !== declared.length || !loaded.every((arg, i) => arg === declared[i])) {
+      return { kind: "unknown", job, detail: "the loaded arguments differ from the definition file" };
+    }
+    if (loaded.length !== 4 || !loaded[0] || !loaded[1] || loaded[2] !== "daemon" || loaded[3] !== "run") {
+      return { kind: "unknown", job, detail: "the loaded arguments are not the supported `cafe daemon run` definition" };
+    }
+  }
   if (!disk.home || !manager.home) return { kind: "unknown", job, detail: "the loaded or on-disk definition does not name a CAFE_HOME" };
   if (!sameHome(disk.home, manager.home)) return { kind: "unknown", job, detail: `the definition on disk names ${disk.home} but the manager runs ${manager.home}` };
   if (!sameHome(disk.home, cafeHome)) return { kind: "foreign", job, home: disk.home, detail: `the job belongs to ${disk.home}` };

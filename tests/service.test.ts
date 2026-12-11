@@ -1,9 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { LABEL, installManagedService, installService, retargetInstalledService, serviceFile, servicePath, startInstalledService, uninstallService } from "../packages/cli/src/service.ts";
-import type { ServiceJobRunnerResult } from "../packages/cli/src/service-job.ts";
+import { LABEL, installManagedService, installService, retargetInstalledService, serviceFile, servicePath, startOrRunDaemon, uninstallService } from "../packages/cli/src/service.ts";
+import { lockServiceJob, serviceJob } from "../packages/cli/src/service-job.ts";
+import type { ServiceJobRunner, ServiceJobRunnerResult } from "../packages/cli/src/service-job.ts";
 
 const spec = { node: "/opt/node/bin/node", bin: "/repo/packages/cli/bin/cafe.js", cafeHome: "/u/.cafe", path: "/opt/node/bin:/usr/bin", home: "/u" };
 
@@ -11,7 +12,7 @@ const ok = (stdout = ""): ServiceJobRunnerResult => ({ ok: true, stdout, stderr:
 const missing = (): ServiceJobRunnerResult => ({ ok: false, stdout: "", stderr: "Could not find service" });
 
 /** A stateful launchd double: the file is real, the loaded definition is what the test says. */
-function fakeLaunchd(file: string, home: string, initial?: { home: string; node: string; path: string; active?: boolean }) {
+function fakeLaunchd(file: string, home: string, initial?: { home: string; node: string; path: string; bin?: string; active?: boolean }) {
   let loaded = initial;
   const commands: string[][] = [];
   const target = `gui/${process.getuid?.() ?? 501}/${LABEL}`;
@@ -20,14 +21,18 @@ function fakeLaunchd(file: string, home: string, initial?: { home: string; node:
     if (cmd[0] !== "launchctl") return { ok: false, stdout: "", stderr: "unexpected command" };
     if (cmd[1] === "print" && cmd[2] === `gui/${process.getuid?.() ?? 501}`) return ok("domain");
     if (cmd[1] === "print" && cmd[2] === target) {
-      return loaded ? ok(`${loaded.active ? "state = running\npid = 4242" : "state = not running"}\nprogram = ${loaded.node}\npath = ${file}\nCAFE_HOME => ${loaded.home}`) : missing();
+      if (!loaded) return missing();
+      const bin = loaded.bin ?? spec.bin;
+      return ok(`${loaded.active ? "state = running\npid = 4242" : "state = not running"}\nprogram = ${loaded.node}\narguments = {\n\t${loaded.node}\n\t${bin}\n\tdaemon\n\trun\n}\npath = ${file}\nCAFE_HOME => ${loaded.home}`);
     }
     if (cmd[1] === "bootout") { loaded = undefined; return ok(); }
     if (cmd[1] === "bootstrap") {
       const content = readFileSync(file, "utf8");
+      const args = [...(/<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(content)?.[1] ?? "").matchAll(/<string>([\s\S]*?)<\/string>/g)].map((m) => m[1]!);
       loaded = {
         home: /<key>CAFE_HOME<\/key>\s*<string>([\s\S]*?)<\/string>/.exec(content)![1]!,
-        node: /<key>ProgramArguments<\/key>\s*<array>\s*<string>([\s\S]*?)<\/string>/.exec(content)![1]!,
+        node: args[0]!,
+        bin: args[1]!,
         path: /<key>PATH<\/key>\s*<string>([\s\S]*?)<\/string>/.exec(content)![1]!,
       };
       return ok();
@@ -70,21 +75,22 @@ describe("autostart service files", () => {
   it("starts the daemon through the service only when it is installed for this CAFE_HOME", () => {
     const home = mkdtempSync(join(tmpdir(), "cafe-svc-"));
     const file = join(home, "Library", "LaunchAgents", `${LABEL}.plist`);
-    const fake = fakeLaunchd(file, "/u/.cafe");
-    expect(startInstalledService("/u/.cafe", "darwin", home, fake.runner)).toBe("absent");
+    let manualStarts = 0;
+    const start = (runner: ServiceJobRunner) =>
+      startOrRunDaemon("/u/.cafe", { platform: "darwin", accountHome: home, runner }, () => { manualStarts++; });
+    expect(start(fakeLaunchd(file, "/u/.cafe").runner).kind).toBe("manual");
 
     const f = serviceFile({ ...spec, home, platform: "darwin" });
     mkdirSync(dirname(file), { recursive: true });
     writeFileSync(file, f.content);
-    fake.loaded();
     const loaded = fakeLaunchd(file, "/u/.cafe", { home: "/u/.cafe", node: spec.node, path: spec.path });
-    expect(startInstalledService("/u/.cafe", "darwin", home, loaded.runner)).toBe("started");
+    expect(start(loaded.runner).kind).toBe("managed");
     expect(loaded.commands.map((c) => c[1]).filter((name) => name !== "print")).toEqual(["kickstart"]);
 
     // A job for another Home is never started; the observation is foreign.
     const foreign = fakeLaunchd(file, "/other/.cafe", { home: "/other/.cafe", node: spec.node, path: spec.path });
     writeFileSync(file, serviceFile({ ...spec, cafeHome: "/other/.cafe", home, platform: "darwin" }).content);
-    expect(startInstalledService("/u/.cafe", "darwin", home, foreign.runner)).toBe("foreign");
+    expect(start(foreign.runner).kind).toBe("manual");
     expect(foreign.commands.every((cmd) => cmd[1] === "print")).toBe(true);
 
     // A matching job that refuses to start is an error, not a silent fallback.
@@ -93,7 +99,8 @@ describe("autostart service files", () => {
     const refuse = (cmd: string[]): ServiceJobRunnerResult => cmd[1] === "kickstart"
       ? { ok: false, stdout: "", stderr: "not loaded" }
       : failing.runner(cmd);
-    expect(() => startInstalledService("/u/.cafe", "darwin", home, refuse)).toThrow(/kickstart/);
+    expect(() => start(refuse)).toThrow(/kickstart/);
+    expect(manualStarts).toBe(2);
   });
 
   it("refuses other platforms with a hint", () => {
@@ -158,6 +165,78 @@ describe("autostart service files", () => {
     }, { platform: "darwin", accountHome: home, runner: fake.runner })).rejects.toThrow(/another CAFE_HOME/);
     expect(touched).toBe(0);
     expect(existsSync(file)).toBe(false);
+  });
+
+  it("decides and spawns under the same service-job lock", () => {
+    const home = mkdtempSync(join(tmpdir(), "cafe-svc-"));
+    const file = join(home, "Library", "LaunchAgents", `${LABEL}.plist`);
+    const opts = { platform: "darwin" as const, accountHome: home, label: LABEL };
+    const fake = fakeLaunchd(file, "/u/.cafe");
+    const job = serviceJob("/u/.cafe", { ...opts, file })!;
+    let spawns = 0;
+    const spawn = () => {
+      // The critical section must extend through the actual launch callback, not just inspect().
+      expect(() => lockServiceJob(job, opts).release()).toThrow(/service_job_busy/);
+      spawns++;
+      return "manual-child";
+    };
+    const launchOptions = { ...opts, runner: (command: string[]) => {
+      expect(() => lockServiceJob(job, opts).release()).toThrow(/service_job_busy/);
+      return fake.runner(command);
+    } };
+    expect(startOrRunDaemon("/u/.cafe", launchOptions, spawn)).toEqual({ kind: "manual", started: "manual-child" });
+    expect(spawns).toBe(1);
+
+    const observations = fake.commands.length;
+    expect(observations).toBeGreaterThan(0);
+    const held = lockServiceJob(job, opts);
+    try {
+      expect(() => startOrRunDaemon("/u/.cafe", launchOptions, spawn)).toThrow(/service_job_busy/);
+    } finally {
+      held.release();
+    }
+    expect(fake.commands.length).toBe(observations);
+    expect(spawns).toBe(1);
+
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, serviceFile({ ...spec, home, platform: "darwin" }).content);
+    const loaded = fakeLaunchd(file, "/u/.cafe", { home: "/u/.cafe", node: spec.node, path: spec.path });
+    expect(startOrRunDaemon("/u/.cafe", { ...opts, runner: loaded.runner }, spawn)).toEqual({ kind: "managed" });
+    expect(spawns).toBe(1);
+  });
+
+  it("never launches manually when the manager still has a job but its file is missing", () => {
+    const home = mkdtempSync(join(tmpdir(), "cafe-svc-"));
+    const file = join(home, "Library", "LaunchAgents", `${LABEL}.plist`);
+    const loaded = fakeLaunchd(file, "/u/.cafe", { home: "/u/.cafe", node: spec.node, path: spec.path });
+    let spawns = 0;
+    expect(() => startOrRunDaemon("/u/.cafe", { platform: "darwin", accountHome: home, runner: loaded.runner }, () => { spawns++; })).toThrow(/service_job_unknown/);
+    expect(spawns).toBe(0);
+  });
+
+  it.each([
+    "Failed to connect to bus: No medium found",
+    "Failed to connect to user scope bus via local transport: $DBUS_SESSION_BUS_ADDRESS and $XDG_RUNTIME_DIR not defined (try using --machine=…)",
+    "Failed to connect to user scope bus via local transport: No such file or directory",
+  ])("preserves standalone startup for a standard session without a bus: %s", (stderr) => {
+    const accountHome = mkdtempSync(join(tmpdir(), "cafe-svc-"));
+    const opts = { platform: "linux" as const, accountHome, uid: 2_147_483_646 };
+    const job = serviceJob("/u/.cafe", opts)!;
+    const disconnected = () => ({ ok: false, stdout: "", stderr });
+    const launch = () => startOrRunDaemon("/u/.cafe", { ...opts, runner: disconnected }, () => "child");
+    vi.stubEnv("XDG_RUNTIME_DIR", undefined);
+    vi.stubEnv("DBUS_SESSION_BUS_ADDRESS", undefined);
+    try {
+      expect(launch()).toEqual({ kind: "manual", started: "child" });
+      vi.stubEnv("XDG_RUNTIME_DIR", join(accountHome, "unverified-session"));
+      expect(launch).toThrow(/service_job_unknown/);
+      vi.stubEnv("XDG_RUNTIME_DIR", undefined);
+      mkdirSync(dirname(job.file), { recursive: true });
+      writeFileSync(job.file, '[Service]\nEnvironment="CAFE_HOME=/u/.cafe"\n');
+      expect(launch).toThrow(/service_job_unknown/);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("installs and uninstalls through the job lock, keeping the definition when the stop is unverified", () => {

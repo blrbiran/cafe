@@ -263,6 +263,15 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 112 — #319 v20：启动临界区、macOS 完整参数读回
+
+- **接手。** `round-112-start-boundary` 留有本轮代码、测试和文档的工作树改动，未新提交、未合入、未推送。先查 `git status --short --branch` 和 `git log --oneline main..HEAD`。本轮开始时本地 `main` 与本机 `origin/main` 已包含 Round 111 基线；不要复用上一轮的领先计数。协议 7、schema 12 不变。
+- **已实现。** `startOrRunDaemon` 统一普通启动路径，在同一作业锁内读回并执行托管启动或同步调用脱管 spawn；测试在 manager 查询和 spawn 两处都尝试争用同一锁，持锁竞争时不发查询也不 spawn。释放锁后才等健康；从 spawn 到新进程领写者租约的交接不属于此证明。已加载但定义文件缺失直接拒绝脱管；Linux 仅对明确缺无标准用户会话、默认 socket 和定义均不存在的情况保留手动兼容，不给安装、卸载、retarget 或升级授权。
+- **读取与实况。** macOS 只接受支持的 `node + cafe.js + daemon run` 完整向量，与磁盘 `ProgramArguments` 逐一比较；保留空参数、空格，不把结构缩进当数据。实际 `launchd` 下用唯一临时标签运行真实 Cafe 源码入口：含空格 Home、作业 PID 与 health 一致、参数漂移拒绝且零脱管回落、卸载读回缺失且租约可重取；未碰固定生产作业。在隔离 Linux 原生 manager，读回从明确缺失转为输运不可达时拒绝手动回落。合成回归覆盖 systemd 旧版及 257 的缺会话诊断；没有在原生 257 跑实包。
+- **验证。** 独立评审的参数空白、systemd 257、锁测试假阳性均已处置。最终 typecheck、关联 54 项通过；`npm test` 367 文件，2,184 通过、2 跳过、exit 0；`git diff --check` 通过。原生探针与模拟测试不算 B2 故障演练。
+- **下一片。** Linux 有效 `ExecStart` 尚依赖文本拆词。已用唯一暂态 unit 验证 `busctl --user --json=short` 的 D-Bus `ExecStart` 可保留带空格与空参数；先把结构化读取、旧系统支持和不可验证分支做成同一适配器，别继续补正则。然后在确认退出、持有原写者租约和目标实例匹配的基础上做 B2：一次许可、同实例就绪、回执/断线与迁移后保库。旧包隔离和真实接单仍待独立验收。不自动迁普通同 UID 安装；若要求首版必须覆盖这类安装，另定身份迁移和工作目录、凭据、自启动兼容范围。
+- **Dogfooding 台账建议。** #319 保持进行中，外部台账只读。沿用 C1、A0、A1、B1a、B1b、C2 原验收。新增 macOS 完整参数归属与启动检查至 spawn 互斥的证据，不标整体作业互斥、B2 或写路径优化完成。列表/快照短滞后仍未上线；`log-orphan`、Connector 迟到报告、真实第二台 Host 和低收益细抠继续延期。
+
 ### Round 111 — #319 v20：服务作业边界接线（已本地合入，未推送）
 
 - **接手和 Git。** 本地 `main` 已包含 Round 110 证据、作业接线和评审修复；分支 `round-111-b2-jobs` 保留同内容。用 `git log --oneline main..origin/main` 与 `git status` 核对本地/远端差异，不要写死 hash。本轮未推送、未发布、未启用；协议 7、schema 12 不变。先读[作业边界计划](../superpowers/plans/2026-12-11-cafe-v20-service-job-boundary.md)和本节的未验收项。
