@@ -23,7 +23,7 @@ delete process.env.CAFE_TOKEN;
 // their own group, after the in-process group and with fewer workers, so a full run is
 // reproducible at the default concurrency. A new test that spawns a process belongs here.
 const PROCESS_TESTS = [
-  "assignment-receipt-recovery", "attachments", "background-session", "bridge", "cli-follow-timeout", "cli-init", "cli",
+  "assignment-receipt-recovery", "attachments", "b2-record-publication", "background-session", "bridge", "cli-follow-timeout", "cli-init", "cli",
   "codex-tui", "commands", "config-keys", "connector", "daemon-ownership", "daemon-writer-lease", "doctor", "forget-host-cli",
 "lan-https", "maintenance-lock", "mcp", "runtime-probe", "service-job-lock", "supervisor", "team-path-cli", "team-worker-permissions", "tls-cli",
   "tls-multi-address", "update", "v4-30-started", "v4-31-cli",
