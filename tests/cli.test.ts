@@ -1503,8 +1503,17 @@ describe("cafe daemon start right after a stop", () => {
     cleanup.push(() => void spawnSync(process.execPath, [BIN, "daemon", "stop"], { env: { ...process.env, CAFE_HOME: h, CAFE_DAEMON: "", CAFE_TOKEN: "" } }));
     expect(r.stderr).toBe("");
     expect(r.code).toBe(0);
-    const health = await fetch(`http://127.0.0.1:${port}/api/health`);
+    const health = await fetch(`http://127.0.0.1:${port}/api/health`, { headers: { connection: "close" } });
     expect(health.status).toBe(200);
+    const previous = await health.json() as { pid: number; homeId: string };
+    const restarted = spawnSync(process.execPath, [BIN, "daemon", "restart"], {
+      env: { ...process.env, CAFE_HOME: h, CAFE_DAEMON: "", CAFE_TOKEN: "" }, encoding: "utf8", timeout: 8000,
+    });
+    expect(restarted.stderr).toBe("");
+    expect(restarted.status).toBe(0);
+    const fresh = await (await fetch(`http://127.0.0.1:${port}/api/health`, { headers: { connection: "close" } })).json() as typeof previous;
+    expect(fresh.homeId).toBe(previous.homeId);
+    expect(fresh.pid).not.toBe(previous.pid);
   }, 30_000);
 });
 

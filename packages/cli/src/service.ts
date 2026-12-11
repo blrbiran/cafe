@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { lockServiceJob, safeAccountHome, serviceJob, type ServiceJobObservation, type ServiceJobOptions, type ServiceJobRunner } from "./service-job.ts";
+import { lockServiceJob, definitionMissing, safeAccountHome, serviceJob, type ServiceJobObservation, type ServiceJobOptions, type ServiceJobRunner } from "./service-job.ts";
 
 /**
  * Autostart: run `cafe daemon run` as a per-user service (launchd on macOS,
@@ -154,18 +154,19 @@ export function uninstallService(f: ServiceFile, opts: ServiceJobOptions = {}): 
 }
 
 /**
- * Start the managed job for this Home. Returns "absent" when the Home has no installed job (the
- * caller may spawn manually); throws when a job exists but cannot be inspected or started, so a
- * failed managed start never silently becomes a second, unsupervised daemon.
+ * Start the managed job for this Home. An absent job or one proven to belong to a different
+ * Home leaves this Home free to start manually. A manager error does not prove either case.
  */
-export function startInstalledService(cafeHome: string, platform: NodeJS.Platform = process.platform, home?: string, runner?: ServiceJobRunner): "started" | "absent" {
+export function startInstalledService(cafeHome: string, platform: NodeJS.Platform = process.platform, home?: string, runner?: ServiceJobRunner): "started" | "absent" | "foreign" {
   const job = serviceJob(cafeHome, { platform, accountHome: home, runner });
   if (!job) return "absent";
   const { locked, release } = lockServiceJob(job, { runner });
   try {
     const observation = locked.inspect(cafeHome);
-    if (observation.kind === "absent") return "absent";
-    if (observation.kind === "unknown" && !existsSync(job.file)) return "absent";
+    if (observation.kind === "absent" || observation.kind === "foreign") return observation.kind;
+    // A manager error without any definition file cannot name a managed job; the daemon lease
+    // still arbitrates a manual start. Errors with a file present stay fail-closed.
+    if (observation.kind === "unknown" && definitionMissing(job.file)) return "absent";
     if (observation.kind !== "owned") throw new Error(`service_job_${observation.kind}: ${observation.detail}`);
     return locked.start(cafeHome);
   } finally {
@@ -191,7 +192,6 @@ export function retargetInstalledService(
   try {
     const observation = locked.inspect(cafeHome);
     if (observation.kind === "absent") return "absent";
-    if (observation.kind === "unknown" && !existsSync(job.file)) return "absent";
     if (observation.kind !== "owned") throw new Error(`service_job_${observation.kind}: ${observation.detail}`);
     const f = serviceFile({
       platform,
@@ -245,8 +245,8 @@ export async function restartManagedService(
   const { locked, release } = lockServiceJob(job, opts);
   try {
     const observation = locked.inspect(cafeHome);
-    if (observation.kind === "absent") return false;
-    if (observation.kind === "unknown" && !existsSync(job.file)) return false;
+    if (observation.kind === "absent" || observation.kind === "foreign") return false;
+    if (observation.kind === "unknown" && definitionMissing(job.file)) return false;
     if (observation.kind !== "owned") throw new Error(`service_job_${observation.kind}: ${observation.detail}`);
     if (await hooks.verifyRunning()) {
       await hooks.shutdown();

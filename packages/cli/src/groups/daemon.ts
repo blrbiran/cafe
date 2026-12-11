@@ -9,7 +9,7 @@ import { readTlsConfig } from "../../../daemon/src/tls/trust.ts";
 import { tlsLine } from "../tls-line.ts";
 import { webLine } from "../web-line.ts";
 
-import { api, assertNotForeign, base, cafeVersion, ensureDaemon, healthy, out, ownDaemonRunning, rootLine, versionLines } from "../context.ts";
+import { api, assertNotForeign, base, cafeVersion, ensureDaemon, healthy, out, ownDaemonRunning, rootLine, untilHealthy, versionLines } from "../context.ts";
 import { entryHere } from "../context.ts";
 
 /** Round 92 (#319 v9 E2): the `daemon` commands, registered by main.ts in their original order. */
@@ -57,12 +57,28 @@ daemon
   .description("stop and start the daemon (config changes marked restart required)")
   .action(async () => {
     const cfg = loadConfig();
+    const shutdown = async () => { await api("/api/shutdown", { method: "POST" }); };
+    const waitStopped = async () => {
+      for (let i = 0; i < 50; i++) {
+        if (!(await healthy())) break;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      if (await healthy()) throw new Error(`daemon at ${base()} did not stop; no replacement was started`);
+      await (await import("../maintenance-lock.ts")).waitDaemonLeaseFree(cafeHome());
+    };
     const managed = await (await import("../service.ts")).restartManagedService(cafeHome(), {
-      verifyRunning: () => ownDaemonRunning(),
-      shutdown: async () => { await api("/api/shutdown", { method: "POST" }); },
-      waitStopped: async () => { for (let i = 0; i < 50 && (await healthy()); i++) await new Promise((r) => setTimeout(r, 100)); },
+      verifyRunning: () => assertNotForeign(cafeHome()), shutdown, waitStopped,
     });
-    if (!managed) await ensureDaemon({ root: cfg.mode === "root" });
+    if (managed) {
+      const waitMs = Number(process.env.CAFE_DAEMON_START_WAIT_MS) || 60_000;
+      if (!(await untilHealthy(waitMs, () => true))) throw new Error(`the restarted autostart job is not answering on ${base()}`);
+    } else {
+      if (await ownDaemonRunning()) {
+        await shutdown();
+        await waitStopped();
+      }
+      await ensureDaemon({ root: cfg.mode === "root" });
+    }
     const h = await api("/api/health");
     out(`cafe daemon restarted on ${base()} (host ${h.host}${h.isRoot ? ", root" : ""}, pid ${h.pid})`, h);
   });
@@ -150,7 +166,10 @@ daemon
     await (await import("../service.ts")).installManagedService(f, {
       verifyRunning: () => assertNotForeign(cafeHome()),
       shutdown: async () => { await api("/api/shutdown", { method: "POST" }); },
-      waitStopped: async () => { for (let i = 0; i < 50 && (await healthy()); i++) await new Promise((r) => setTimeout(r, 100)); },
+      waitStopped: async () => {
+        for (let i = 0; i < 50 && (await healthy()); i++) await new Promise((r) => setTimeout(r, 100));
+        await (await import("../maintenance-lock.ts")).waitDaemonLeaseFree(cafeHome());
+      },
       ...(o.root ? { setRoot: () => setConfigValue("mode", "root") } : {}),
     });
     for (let i = 0; i < 50 && !(await healthy()); i++) await new Promise((r) => setTimeout(r, 100));

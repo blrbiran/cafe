@@ -5,7 +5,8 @@ import { randomUUID } from "node:crypto";
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
-import { acquireMaintenanceLock, createMaintenanceScratch } from "./maintenance-lock.ts";
+import { homeId } from "../../daemon/src/config.ts";
+import { acquireMaintenanceLock, createMaintenanceScratch, waitDaemonLeaseFree } from "./maintenance-lock.ts";
 import { lockServiceJob, serviceJob, type LockedServiceJob, type ServiceJobOptions } from "./service-job.ts";
 import { retargetInstalledService, serviceFile, servicePath } from "./service.ts";
 
@@ -111,13 +112,26 @@ function logEntry(state: UpdateState, e: UpdateLogEntry): UpdateLogEntry[] {
   return [...state.log, e].slice(-50);
 }
 
-async function health(base: string): Promise<{ version?: string; pid?: number; draining?: boolean } | undefined> {
+async function health(base: string, expectedHomeId?: string): Promise<{ version?: string; pid?: number; draining?: boolean; homeId?: string } | undefined> {
   try {
     const res = await fetch(`${base}/api/health`, { signal: AbortSignal.timeout(2000) });
     if (!res.ok) return undefined;
-    return (await res.json()) as { version?: string; pid?: number; draining?: boolean };
+    const body = (await res.json()) as { version?: string; pid?: number; draining?: boolean; homeId?: string };
+    if (expectedHomeId && body.homeId !== expectedHomeId) return undefined;
+    return body;
   } catch {
     return undefined;
+  }
+}
+
+/**
+ * A daemon answering on this Home's port must be this Home's. Without this, an update would
+ * drain and shut down another Home's daemon and then start a second writer on its port.
+ */
+async function assertDaemonOwnership(base: string, home: string): Promise<void> {
+  const observed = await health(base);
+  if (observed && observed.homeId !== homeId(home)) {
+    throw new Error(`daemon_foreign: the daemon on ${base} belongs to another CAFE_HOME; refusing to drain or switch`);
   }
 }
 
@@ -140,7 +154,9 @@ async function stopDaemon(base: string): Promise<void> {
 }
 
 function startDaemon(dir: string, home: string): void {
-  const child = spawn(process.execPath, [join(dir, "bin", "cafe.js"), "daemon", "start"], {
+  // The updater already owns the service-job lock. `daemon start` makes its own
+  // service decision and would try to acquire that lock a second time.
+  const child = spawn(process.execPath, [join(dir, "bin", "cafe.js"), "daemon", "run"], {
     env: { ...process.env, CAFE_HOME: home },
     detached: true,
     stdio: "ignore",
@@ -154,12 +170,12 @@ function startDaemon(dir: string, home: string): void {
  * restart the old entry and the health check would see the old version (#27).
  * A failed managed start is reported, never replaced by an unsupervised spawn.
  */
-function startRelease(home: string, version: string, locked?: LockedServiceJob): { ok: boolean; error?: string } {
+function startRelease(home: string, version: string, locked?: LockedServiceJob, ensureRunning = false): { ok: boolean; error?: string } {
   const bin = join(currentLink(home), "bin", "cafe.js");
   if (locked) {
     try {
       const observed = locked.inspect(home);
-      if (observed.kind === "absent" || (observed.kind === "unknown" && !existsSync(locked.job.file))) {
+      if (observed.kind === "absent") {
         startDaemon(join(releasesDir(home), version), home);
         return { ok: true };
       }
@@ -174,6 +190,12 @@ function startRelease(home: string, version: string, locked?: LockedServiceJob):
         label: observed.job.label,
       });
       locked.retarget(home, f);
+      // A unit that was running before the stop may be disabled (started by hand). Retarget
+      // preserves enablement, so start it explicitly without enabling it.
+      if (ensureRunning) {
+        const after = locked.inspect(home);
+        if (after.kind === "owned" && !after.active) locked.start(home);
+      }
       return { ok: true };
     } catch (error) {
       return { ok: false, error: (error as Error).message };
@@ -188,21 +210,27 @@ function startRelease(home: string, version: string, locked?: LockedServiceJob):
   return { ok: true };
 }
 
+function serviceWasActive(locked: LockedServiceJob | undefined, home: string): boolean {
+  if (!locked) return false;
+  const observed = locked.inspect(home);
+  return observed.kind === "owned" && observed.active;
+}
+
 /** Refuse before draining, stopping or switching when the service job belongs to another Home. */
 function assertServiceReleaseAllowed(home: string, locked?: LockedServiceJob): void {
   if (!locked) return;
   const observed = locked.inspect(home);
   if (observed.kind === "foreign") throw new Error(`service_job_foreign: ${observed.detail}; refusing before drain`);
-  if (observed.kind === "unknown" && existsSync(locked.job.file)) {
+  if (observed.kind === "unknown") {
     throw new Error(`service_job_unknown: ${observed.detail}; refusing before drain`);
   }
 }
 
-async function waitHealthy(base: string, version: string, timeoutMs: number): Promise<HealthResult> {
+async function waitHealthy(base: string, version: string, timeoutMs: number, expectedHomeId?: string): Promise<HealthResult> {
   const start = Date.now();
   let last = "no health response";
   while (Date.now() - start < timeoutMs) {
-    const h = await health(base);
+    const h = await health(base, expectedHomeId);
     if (h) {
       if (h.version !== version) last = `health reports ${h.version ?? "unknown"}, expected ${version}`;
       else {
@@ -251,17 +279,19 @@ export interface ApplyOptions {
 export async function applyUpdate(opts: ApplyOptions): Promise<ApplyResult> {
   const release = acquireMaintenanceLock(opts.home);
   const job = serviceJob(opts.home, opts.serviceJobOptions);
-  const jobLock = job ? lockServiceJob(job, opts.serviceJobOptions) : undefined;
+  let jobLock: ReturnType<typeof lockServiceJob> | undefined;
   try {
+    jobLock = job ? lockServiceJob(job, opts.serviceJobOptions) : undefined;
     assertServiceReleaseAllowed(opts.home, jobLock?.locked);
-    return await applyLocked(opts, jobLock?.locked);
+    await assertDaemonOwnership(opts.base, opts.home);
+    return await applyLocked(opts, jobLock?.locked, serviceWasActive(jobLock?.locked, opts.home));
   } finally {
     jobLock?.release();
     release();
   }
 }
 
-async function applyLocked(opts: ApplyOptions, jobLock?: LockedServiceJob): Promise<ApplyResult> {
+async function applyLocked(opts: ApplyOptions, jobLock?: LockedServiceJob, ensureRunning = false): Promise<ApplyResult> {
   const { home, base, file, sha256, drainTimeoutMs = 30_000, healthTimeoutMs = 30_000 } = opts;
   const state = readUpdateState(home);
   if (!existsSync(file)) throw new Error(`no such release file: ${file}`);
@@ -313,7 +343,7 @@ async function applyLocked(opts: ApplyOptions, jobLock?: LockedServiceJob): Prom
     rmSync(scratch, { recursive: true, force: true });
   }
 
-  const before = await health(base);
+  const before = await health(base, homeId(home));
   const from = before?.version ?? state.current;
   let drained: ApplyResult["drained"];
   if (before) {
@@ -330,6 +360,9 @@ async function applyLocked(opts: ApplyOptions, jobLock?: LockedServiceJob): Prom
     }
     await stopDaemon(base);
   }
+  // HTTP silence is not stop proof: the old writer must also have released the Home lease
+  // before the database is copied or `current` changes.
+  await waitDaemonLeaseFree(home);
 
   writeUpdateState(home, { ...state, pending: to, updatedAt: Date.now() });
   // #319 v17 §3.E: the daemon is stopped (the drain above) and the old schema is still on disk: this
@@ -337,8 +370,8 @@ async function applyLocked(opts: ApplyOptions, jobLock?: LockedServiceJob): Prom
   // exact pre-upgrade database.
   const backup = backUpDatabase(home, to);
   switchCurrent(home, to);
-  const started = startRelease(home, to, jobLock);
-  const hr = started.ok ? await waitHealthy(base, to, healthTimeoutMs) : { ok: false, error: started.error };
+  const started = startRelease(home, to, jobLock, ensureRunning);
+  const hr = started.ok ? await waitHealthy(base, to, healthTimeoutMs, homeId(home)) : { ok: false, error: started.error };
   if (hr.ok) {
     const previousGood = state.lastGood === to ? state.previousGood : state.lastGood;
     writeUpdateState(home, { current: to, lastGood: to, previousGood, updatedAt: Date.now(), log: logEntry(state, { at: Date.now(), action: "apply", ok: true, from, to }) });
@@ -349,8 +382,8 @@ async function applyLocked(opts: ApplyOptions, jobLock?: LockedServiceJob): Prom
   const back = state.current ?? state.lastGood;
   if (back && existsSync(join(releasesDir(home), back))) {
     switchCurrent(home, back);
-    const restarted = startRelease(home, back, jobLock);
-    const old = restarted.ok ? await waitHealthy(base, back, healthTimeoutMs) : { ok: false, error: restarted.error };
+    const restarted = startRelease(home, back, jobLock, ensureRunning);
+    const old = restarted.ok ? await waitHealthy(base, back, healthTimeoutMs, homeId(home)) : { ok: false, error: restarted.error };
     writeUpdateState(home, {
       current: back,
       lastGood: state.lastGood ?? back,
@@ -359,7 +392,7 @@ async function applyLocked(opts: ApplyOptions, jobLock?: LockedServiceJob): Prom
       log: logEntry(state, { at: Date.now(), action: "apply", ok: false, from, to, error: hr.error }),
     });
     const rollbackWarning = [backup ? `database backup kept at ${backup} (an older release cannot open a migrated database; restore this copy to go back)` : "", old.ok ? "" : `rollback health: ${old.error}`].filter(Boolean).join("; ");
-    return { ok: false, from, to, switched: true, health: hr, rolledBack: true, drained, ...(backup ? { backup } : {}), warning: [warning, rollbackWarning].filter(Boolean).join("; ") || undefined };
+    return { ok: false, from, to, switched: true, health: hr, rolledBack: old.ok, drained, ...(backup ? { backup } : {}), warning: [warning, rollbackWarning].filter(Boolean).join("; ") || undefined };
   }
   writeUpdateState(home, { ...state, pending: undefined, updatedAt: Date.now(), log: logEntry(state, { at: Date.now(), action: "apply", ok: false, from, to, error: hr.error }) });
   return { ok: false, from, to, switched: true, health: hr, rolledBack: false, drained, warning };
@@ -370,17 +403,19 @@ type RollbackOptions = { home: string; base: string; healthTimeoutMs?: number; s
 export async function rollbackUpdate(opts: RollbackOptions): Promise<ApplyResult> {
   const release = acquireMaintenanceLock(opts.home);
   const job = serviceJob(opts.home, opts.serviceJobOptions);
-  const jobLock = job ? lockServiceJob(job, opts.serviceJobOptions) : undefined;
+  let jobLock: ReturnType<typeof lockServiceJob> | undefined;
   try {
+    jobLock = job ? lockServiceJob(job, opts.serviceJobOptions) : undefined;
     assertServiceReleaseAllowed(opts.home, jobLock?.locked);
-    return await rollbackLocked(opts, jobLock?.locked);
+    await assertDaemonOwnership(opts.base, opts.home);
+    return await rollbackLocked(opts, jobLock?.locked, serviceWasActive(jobLock?.locked, opts.home));
   } finally {
     jobLock?.release();
     release();
   }
 }
 
-async function rollbackLocked(opts: RollbackOptions, jobLock?: LockedServiceJob): Promise<ApplyResult> {
+async function rollbackLocked(opts: RollbackOptions, jobLock?: LockedServiceJob, ensureRunning = false): Promise<ApplyResult> {
   const { home, base, healthTimeoutMs = 30_000 } = opts;
   const state = readUpdateState(home);
   // Older state files did not record the previous healthy release separately. Ignore failed
@@ -393,7 +428,7 @@ async function rollbackLocked(opts: RollbackOptions, jobLock?: LockedServiceJob)
     && existsSync(join(releasesDir(home), from)) ? from : undefined;
   const back = state.previousGood ?? legacyPrevious ?? state.lastGood;
   if (!back || !existsSync(join(releasesDir(home), back))) throw new Error("no last-known-good release to roll back to");
-  const before = await health(base);
+  const before = await health(base, homeId(home));
   // The local database is authoritative, including while the daemon is stopped.
   const schema = diskSchema(join(home, "cafe.db"));
   const target = targetSchema(home, join(releasesDir(home), back));
@@ -408,9 +443,10 @@ async function rollbackLocked(opts: RollbackOptions, jobLock?: LockedServiceJob)
     );
   }
   if (before) await stopDaemon(base);
+  await waitDaemonLeaseFree(home);
   switchCurrent(home, back);
-  const started = startRelease(home, back, jobLock);
-  const hr = started.ok ? await waitHealthy(base, back, healthTimeoutMs) : { ok: false, error: started.error };
+  const started = startRelease(home, back, jobLock, ensureRunning);
+  const hr = started.ok ? await waitHealthy(base, back, healthTimeoutMs, homeId(home)) : { ok: false, error: started.error };
   writeUpdateState(home, {
     current: back,
     lastGood: hr.ok ? back : state.lastGood,

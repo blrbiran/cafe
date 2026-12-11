@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { statSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { serviceJob, withServiceJob } from "../packages/cli/src/service-job.ts";
@@ -28,14 +29,21 @@ it("two Homes that share one service job serialize on the same lock", async () =
   const exit = once(child, "exit");
   let output = "";
   child.stdout.on("data", (data) => { output += data; });
+  const lockFile = join(accountHome, "Library", "Application Support", "cafe", "service-jobs", "darwin-501-dev.cafe.daemon.db");
   try {
     await waitFor(() => output.includes("held"), 5_000);
-    // The second Home uses the same job, so it must wait on the same lock.
-    expect(() => withServiceJob(other, () => undefined)).toThrow(/service_job_busy/);
-    // A different job is a different lock.
-    withServiceJob(linux, () => undefined);
+    const before = statSync(lockFile).ino;
+    await expect(withServiceJob(other, async () => undefined)).rejects.toThrow(/service_job_busy/);
+    await withServiceJob(linux, async () => undefined);
+    child.kill("SIGKILL");
+    await exit;
+    await withServiceJob(other, async () => {
+      expect(statSync(lockFile).ino).toBe(before);
+      await Promise.resolve();
+      await expect(withServiceJob(job, async () => undefined)).rejects.toThrow(/service_job_busy/);
+    });
   } finally {
-    child.kill("SIGTERM");
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     await exit;
   }
 });

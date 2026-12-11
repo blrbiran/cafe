@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { acquireSidecarLock } from "../../daemon/src/writer-lease.ts";
@@ -88,12 +88,32 @@ type Disk = { kind: "missing" } | { kind: "ok"; home?: string; node?: string; pa
 type Manager =
   | { kind: "failed"; detail: string }
   | { kind: "absent" }
-  | { kind: "loaded"; home?: string; node?: string; path?: string; bin?: string; active: boolean; enabled: boolean; mainPid?: number; drift: boolean };
+  | { kind: "loaded"; home?: string; node?: string; path?: string; bin?: string; source?: string; active: boolean; enabled: boolean; mainPid?: number; drift: boolean };
 
 const xmlUnescape = (s: string) => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, "\"").replace(/&apos;/g, "'").replace(/&amp;/g, "&");
 
+/** systemd and the generated unit may quote a whole assignment; a value may contain spaces. */
+function parseEnvironment(text: string): Array<[string, string]> {
+  const entries: Array<[string, string]> = [];
+  for (const part of text.replace(/^"(.*)"$/s, "$1").split(/(?=\b[A-Za-z_][A-Za-z0-9_]*=)/)) {
+    const at = part.indexOf("=");
+    if (at <= 0) continue;
+    const key = part.slice(0, at).trim();
+    let value = part.slice(at + 1).trim();
+    value = value.replace(/^"/, "").replace(/"$/, "");
+    value = value.replace(/\\x([0-9a-fA-F]{2})/g, (_, hex) => String.fromCharCode(Number.parseInt(hex, 16))).replace(/\\(["\\])/g, "$1");
+    entries.push([key, value]);
+  }
+  return entries;
+}
+
 function readDisk(job: ServiceJobIdentity): Disk {
-  if (!existsSync(job.file)) return { kind: "missing" };
+  try {
+    if (!lstatSync(job.file).isFile()) return { kind: "unreadable", detail: "not a regular file" };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { kind: "missing" };
+    return { kind: "unreadable", detail: (error as Error).message };
+  }
   let raw: string;
   try {
     raw = readFileSync(job.file, "utf8");
@@ -116,9 +136,7 @@ function readDisk(job: ServiceJobIdentity): Disk {
   let home: string | undefined;
   let path: string | undefined;
   for (const match of raw.matchAll(declared)) {
-    for (const entry of (match[1] ?? match[2] ?? "").split(/\s+/)) {
-      const [key, ...rest] = entry.split("=");
-      const value = rest.join("=").replace(/\\x([0-9a-fA-F]{2})/g, (_, hex) => String.fromCharCode(Number.parseInt(hex, 16))).replace(/\\(["\\])/g, "$1");
+    for (const [key, value] of parseEnvironment(match[1] ?? match[2] ?? "")) {
       if (key === "CAFE_HOME") home = value;
       if (key === "PATH") path = value;
     }
@@ -142,7 +160,7 @@ function readManager(job: ServiceJobIdentity, runner: ServiceJobRunner): Manager
       kind: "loaded",
       home: /^\s*CAFE_HOME => (.*)$/m.exec(text)?.[1]?.trim(),
       node: /^\s*program = (.*)$/m.exec(text)?.[1]?.trim(),
-      path: /^\s*path = (.*)$/m.exec(text)?.[1]?.trim(),
+      source: /^\s*path = (.*)$/m.exec(text)?.[1]?.trim(),
       active: /^\s*state = running/m.test(text) && !!pid,
       enabled: !/^\s*disabled = true/m.test(text),
       mainPid: pid && pid > 0 ? pid : undefined,
@@ -162,25 +180,29 @@ function readManager(job: ServiceJobIdentity, runner: ServiceJobRunner): Manager
   if (load !== "loaded") return { kind: "failed", detail: `LoadState=${load ?? "(missing)"}` };
   let home: string | undefined;
   let path: string | undefined;
-  for (const match of (values.get("Environment") ?? "").matchAll(/"([^"]*)"|(\S+)/g)) {
-    const [key, ...rest] = (match[1] ?? match[2] ?? "").split("=");
-    const value = rest.join("=").replace(/\\x([0-9a-fA-F]{2})/g, (_, hex) => String.fromCharCode(Number.parseInt(hex, 16)));
+  for (const [key, value] of parseEnvironment(values.get("Environment") ?? "")) {
     if (key === "CAFE_HOME") home = value;
     if (key === "PATH") path = value;
   }
   const exec = /path=([^ ;]+).*?argv\[\]=([^;]+)/.exec(values.get("ExecStart") ?? "");
   const argv = exec ? exec[2]!.trim().split(/\s+/) : [];
+  if (argv.length && (argv[2] !== "daemon" || argv[3] !== "run")) {
+    return { kind: "failed", detail: "ExecStart is not `cafe daemon run`" };
+  }
   const mainPid = Number(values.get("MainPID") ?? 0);
+  const activeState = values.get("ActiveState") ?? "";
   return {
     kind: "loaded",
     home,
     path,
     node: argv[0],
     bin: argv[1],
-    active: values.get("ActiveState") === "active" && mainPid > 0,
+    source: values.get("FragmentPath") || undefined,
+    // `deactivating` still owns a writer; only a unit with no process is stopped.
+    active: mainPid > 0 || ["active", "activating", "reloading", "deactivating"].includes(activeState),
     enabled: /^enabled/.test(values.get("UnitFileState") ?? ""),
     mainPid: mainPid > 0 ? mainPid : undefined,
-    drift: values.get("NeedDaemonReload") === "yes",
+    drift: values.get("NeedDaemonReload") === "yes" || !!values.get("DropInPaths"),
   };
 }
 
@@ -212,12 +234,15 @@ export function observeServiceJob(job: ServiceJobIdentity, cafeHome: string, run
     return { kind: "owned", job, home: disk.home, detail: "installed but not loaded", enabled: false, active: false, node: disk.node, path: disk.path, bin: disk.bin };
   }
 
-  if (manager.drift) return { kind: "unknown", job, detail: "the manager has not reloaded the definition on disk" };
-  if (disk.kind === "missing") {
-    if (!manager.home) return { kind: "unknown", job, detail: "a loaded job has no readable CAFE_HOME" };
-    if (!sameHome(manager.home, cafeHome)) return { kind: "foreign", job, home: manager.home, detail: `the loaded job belongs to ${manager.home}` };
-    return { kind: "owned", job, home: manager.home, detail: "loaded without a persistent definition", enabled: manager.enabled, active: manager.active, mainPid: manager.mainPid, node: manager.node, path: manager.path, bin: manager.bin };
+  if (manager.drift) return { kind: "unknown", job, detail: "the manager has not reloaded the definition on disk or has drop-ins" };
+  if (manager.source && canonical(manager.source) !== canonical(job.file)) {
+    return { kind: "unknown", job, detail: `the manager loaded ${manager.source}, not ${job.file}` };
   }
+  if (disk.kind === "missing") {
+    return { kind: "unknown", job, detail: "a loaded job has no persistent definition file" };
+  }
+  if (manager.bin && disk.bin && manager.bin !== disk.bin) return { kind: "unknown", job, detail: "the loaded ExecStart differs from the definition file" };
+  if (manager.node && disk.node && manager.node !== disk.node) return { kind: "unknown", job, detail: "the loaded program differs from the definition file" };
   if (!disk.home || !manager.home) return { kind: "unknown", job, detail: "the loaded or on-disk definition does not name a CAFE_HOME" };
   if (!sameHome(disk.home, manager.home)) return { kind: "unknown", job, detail: `the definition on disk names ${disk.home} but the manager runs ${manager.home}` };
   if (!sameHome(disk.home, cafeHome)) return { kind: "foreign", job, home: disk.home, detail: `the job belongs to ${disk.home}` };
@@ -226,6 +251,15 @@ export function observeServiceJob(job: ServiceJobIdentity, cafeHome: string, run
     enabled: manager.enabled, active: manager.active, mainPid: manager.mainPid,
     node: manager.node ?? disk.node, path: manager.path ?? disk.path, bin: manager.bin ?? disk.bin,
   };
+}
+
+export function definitionMissing(file: string): boolean {
+  try {
+    lstatSync(file);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT";
+  }
 }
 
 export interface LockedServiceJob {
@@ -265,6 +299,15 @@ export function lockServiceJob(job: ServiceJobIdentity, opts: ServiceJobOptions 
     }
     return check();
   };
+  const unloadLaunchd = () => {
+    const current = readManager(job, runner);
+    if (current.kind === "absent") return;
+    if (current.kind === "failed") throw new Error(`service_stop_unverified: ${current.detail}`);
+    run(["launchctl", "bootout", `${job.domain}/${job.label}`]);
+    if (!waitFor(() => readManager(job, runner).kind === "absent")) {
+      throw new Error(`service_stop_unverified: ${job.label} is still visible; ${job.file} was kept`);
+    }
+  };
   const restart = (active: boolean, enabled: boolean) => {
     if (job.platform === "darwin") run(["launchctl", "kickstart", `${job.domain}/${job.label}`]);
     else if (active) run(["systemctl", "--user", "restart", job.label]);
@@ -278,7 +321,7 @@ export function lockServiceJob(job: ServiceJobIdentity, opts: ServiceJobOptions 
       const before = requireOwned(cafeHome);
       mkdirSync(dirname(job.file), { recursive: true });
       if (job.platform === "darwin") {
-        if (existsSync(job.file)) run(["launchctl", "bootout", `${job.domain}/${job.label}`], true);
+        if (before) unloadLaunchd();
         writeFileSync(job.file, definition.content);
         run(["launchctl", "bootstrap", job.domain, job.file]);
         return;
@@ -297,14 +340,7 @@ export function lockServiceJob(job: ServiceJobIdentity, opts: ServiceJobOptions 
       const before = requireOwned(cafeHome);
       if (!before) return false;
       if (job.platform === "darwin") {
-        run(["launchctl", "bootout", `${job.domain}/${job.label}`], true);
-        const stopped = (): boolean => {
-          const observation = observeServiceJob(job, cafeHome, runner);
-          return observation.kind === "absent" || (observation.kind === "owned" && !observation.active);
-        };
-        if (!waitFor(stopped)) {
-          throw new Error(`service_stop_unverified: ${job.label} is still visible; ${job.file} was kept`);
-        }
+        unloadLaunchd();
       } else {
         run(["systemctl", "--user", "disable", "--now", job.label], true);
         if (!waitFor(() => {
@@ -338,7 +374,7 @@ export function lockServiceJob(job: ServiceJobIdentity, opts: ServiceJobOptions 
         return "retargeted";
       }
       if (job.platform === "darwin") {
-        run(["launchctl", "bootout", `${job.domain}/${job.label}`], true);
+        unloadLaunchd();
         writeFileSync(job.file, definition.content);
         run(["launchctl", "bootstrap", job.domain, job.file]);
       } else {
@@ -352,10 +388,10 @@ export function lockServiceJob(job: ServiceJobIdentity, opts: ServiceJobOptions 
   return { locked, release };
 }
 
-export function withServiceJob<T>(job: ServiceJobIdentity, body: (locked: LockedServiceJob) => T, opts: ServiceJobOptions = {}): T {
+export async function withServiceJob<T>(job: ServiceJobIdentity, body: (locked: LockedServiceJob) => T | Promise<T>, opts: ServiceJobOptions = {}): Promise<T> {
   const { locked, release } = lockServiceJob(job, opts);
   try {
-    return body(locked);
+    return await body(locked);
   } finally {
     release();
   }

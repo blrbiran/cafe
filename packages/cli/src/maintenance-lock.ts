@@ -36,3 +36,25 @@ export function acquireMaintenanceLock(home: string): () => void {
     throw error;
   }
 }
+
+/** True while no process holds the daemon writer lease for this Home. */
+export function daemonLeaseFree(home: string): boolean {
+  const release = acquireSidecarLock(home, "daemon-lease.db", "daemon lease");
+  if (!release) return false;
+  release();
+  return true;
+}
+
+/**
+ * Wait until the stopped daemon has released its writer lease. HTTP silence is not stop proof:
+ * a starting or wedged daemon can hold the lease without answering. Callers must not back up,
+ * switch `current`, or install over a Home while a writer is still active.
+ */
+export async function waitDaemonLeaseFree(home: string, timeoutMs = 10_000): Promise<void> {
+  const end = Date.now() + timeoutMs;
+  while (Date.now() < end) {
+    if (daemonLeaseFree(home)) return;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  if (!daemonLeaseFree(home)) throw new Error(`writer_still_active: a daemon still holds the writer lease for ${home}`);
+}

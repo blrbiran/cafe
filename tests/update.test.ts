@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
+import { createServer as createHttpServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -8,16 +9,23 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { PROTOCOL_VERSION } from "../packages/protocol/src/version.ts";
 import { applyUpdate as applyUpdateRaw, readUpdateState, rollbackUpdate as rollbackUpdateRaw, updateStatus } from "../packages/cli/src/update.ts";
+import { acquireMaintenanceLock } from "../packages/cli/src/maintenance-lock.ts";
+import { lockServiceJob, serviceJob, type ServiceJobRunner } from "../packages/cli/src/service-job.ts";
+import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
 
-/** Keep the service-job lock, label and definition inside the test Home, never the person's real job. */
+// Updater tests launch the candidate process, but never query the operator's service manager.
+const absentJob: ServiceJobRunner = (cmd) => cmd[1] === "print" && cmd[2]?.split("/").length === 2
+  ? { ok: true, stdout: "domain", stderr: "" }
+  : { ok: false, stdout: "", stderr: cmd[1] === "print" ? "Could not find service" : "unexpected command" };
 const isolatedJob = (home: string) => ({
+  platform: "darwin" as const,
   accountHome: home,
   lockDir: join(home, "service-locks"),
-  label: process.platform === "darwin" ? "dev.cafe.round110-test" : "cafe-round110-test.service",
+  label: "dev.cafe.round111-test",
+  runner: absentJob,
 });
 const applyUpdate = (opts: Parameters<typeof applyUpdateRaw>[0]) => applyUpdateRaw({ ...opts, serviceJobOptions: isolatedJob(opts.home) });
 const rollbackUpdate = (opts: Parameters<typeof rollbackUpdateRaw>[0]) => rollbackUpdateRaw({ ...opts, serviceJobOptions: isolatedJob(opts.home) });
-import { barista, customer, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
 
 const homes: string[] = [];
 const ports: number[] = [];
@@ -55,7 +63,8 @@ function makeRelease(work: string, version: string, opts: { failStart?: boolean;
   writeFileSync(
     join(pkg, "bin", "cafe.js"),
     `import { createServer } from "node:http";
-import { readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 const args = process.argv.slice(2);
 const version = ${JSON.stringify(version)};
@@ -63,14 +72,15 @@ ${opts.probeMarker ? `if (["--version", "protocol-version", "schema-version"].in
 if (args[0] === "--version") { console.log(version); process.exit(0); }
 if (args[0] === "protocol-version") { console.log(${opts.protocol ?? PROTOCOL_VERSION}); process.exit(0); }
 if (args[0] === "schema-version") { console.log(${opts.schema ?? 4}); process.exit(0); }
-if (args[0] === "daemon" && args[1] === "start") {
+if (args[0] === "daemon" && args[1] === "run") {
   ${opts.failStart ? "process.exit(1);" : ""}
   const home = process.env.CAFE_HOME;
+  const homeId = createHash("sha256").update(realpathSync(home)).digest("hex").slice(0, 16);
   const cfg = readFileSync(join(home, "config.yml"), "utf8");
   const port = Number(/port:\\s*(\\d+)/.exec(cfg)?.[1] ?? 4777);
   const send = (res, code, obj) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(obj)); };
   const server = createServer((req, res) => {
-    if (req.url === "/api/health") return send(res, 200, { ok: true, host: "t", isRoot: true, pid: process.pid, version, draining: false });
+    if (req.url === "/api/health") return send(res, 200, { ok: true, host: "t", homeId, isRoot: true, pid: process.pid, version, draining: false });
     if (req.url === "/api/snapshot") return send(res, 200, { host: "t", isRoot: true, registryVersion: 0, threads: [], agents: [], daemons: [] });
     if (req.method === "POST" && req.url === "/api/shutdown") { send(res, 200, { ok: true }); setTimeout(() => process.exit(0), 20); return; }
     if (req.method === "POST" && req.url === "/api/drain") return send(res, 200, { waitedMs: 0, openThreads: 0, retryable: [] });
@@ -213,7 +223,9 @@ describe("controlled update (#27)", () => {
     const failure = execFileSync(process.execPath, ["--input-type=module", "-e", `
       import { rollbackUpdate } from ${JSON.stringify(entry)};
       import { join } from "node:path";
-      try { await rollbackUpdate({ home: ".", base: process.argv[1], serviceJobOptions: { accountHome: process.cwd(), lockDir: join(process.cwd(), "service-locks"), label: ${JSON.stringify(process.platform === "darwin" ? "dev.cafe.round110-test" : "cafe-round110-test.service")} } }); }
+      try { await rollbackUpdate({ home: ".", base: process.argv[1], serviceJobOptions: {
+        platform: "darwin", accountHome: process.cwd(), lockDir: join(process.cwd(), "service-locks"), label: "dev.cafe.round111-test", runner: (${absentJob.toString()})
+      } }); }
       catch (error) { console.log(error.message); }
     `, base], { cwd: home, encoding: "utf8" });
     expect(failure).toMatch(/schema 12.*at most 8/);
@@ -270,67 +282,89 @@ describe("daemon drain (#27)", () => {
     }
   }, 15_000);
 
-  it("refuses to apply while another Home owns the service job", async () => {
+  it("releases the Home maintenance lock when the service job is already busy", async () => {
     const { home, work } = await setup();
     const label = process.platform === "darwin" ? "dev.cafe.round110-test" : "cafe-round110-test.service";
-    const file = process.platform === "darwin"
-      ? join(home, "Library", "LaunchAgents", `${label}.plist`)
-      : join(home, ".config", "systemd", "user", label);
+    const opts = { accountHome: home, lockDir: join(home, "service-locks"), label };
+    const job = serviceJob(home, opts)!;
+    const held = lockServiceJob(job, opts);
+    try {
+      await expect(applyUpdateRaw({ home, base: "http://127.0.0.1:1", file: makeRelease(work, "1.0.0"), serviceJobOptions: opts })).rejects.toThrow(/service_job_busy/);
+      // The Home maintenance lock must not be left behind by the failed job-lock acquisition.
+      acquireMaintenanceLock(home)();
+    } finally {
+      held.release();
+    }
+  });
+
+  it("refuses to update a port answered by another Home's daemon", async () => {
+    const { home, work, base, port } = await setup();
+    const server = createHttpServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true, host: "other", homeId: "another-home", version: "9.9.9" }));
+    });
+    await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
+    try {
+      await expect(applyUpdate({ home, base, file: makeRelease(work, "1.0.0") })).rejects.toThrow(/daemon_foreign/);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+    expect(existsSync(join(home, "releases"))).toBe(false);
+  });
+
+  it("refuses to apply while another Home owns the service job", async () => {
+    const { home, work, base } = await setup();
+    const opts = isolatedJob(home);
+    const file = join(home, "Library", "LaunchAgents", `${opts.label}.plist`);
     mkdirSync(join(file, ".."), { recursive: true });
-    writeFileSync(file, process.platform === "darwin"
-      ? `<key>CAFE_HOME</key><string>/someone/else</string>`
-      : `[Service]\nEnvironment="CAFE_HOME=/someone/else"\n`);
+    writeFileSync(file, `<key>CAFE_HOME</key><string>/someone/else</string>`);
     await expect(applyUpdateRaw({
-      home, base: "http://127.0.0.1:1", file: makeRelease(work, "1.0.0"),
-      serviceJobOptions: { accountHome: home, lockDir: join(home, "service-locks"), label },
+      home, base, file: makeRelease(work, "1.0.0"), serviceJobOptions: opts,
     })).rejects.toThrow(/service_job_foreign/);
     expect(existsSync(join(home, "releases"))).toBe(false);
   });
 
-  it("treats a managed start failure after the switch as a failed apply, not a manual spawn", async () => {
-    const { home, work } = await setup();
-    const label = process.platform === "darwin" ? "dev.cafe.round110-test" : "cafe-round110-test.service";
-    const file = process.platform === "darwin"
-      ? join(home, "Library", "LaunchAgents", `${label}.plist`)
-      : join(home, ".config", "systemd", "user", label);
+  it("requires affirmative job absence before applying without an installed definition", async () => {
+    const { home, work, base } = await setup();
+    await expect(applyUpdateRaw({
+      home, base, file: makeRelease(work, "1.0.0"),
+      serviceJobOptions: {
+        ...isolatedJob(home),
+        runner: () => ({ ok: false, stdout: "", stderr: "manager unavailable" }),
+      },
+    })).rejects.toThrow(/service_job_unknown/);
+    expect(existsSync(join(home, "releases"))).toBe(false);
+  });
+
+  it("reports rollback failure when neither the managed candidate nor the old service starts", async () => {
+    const { home, work, base } = await setup();
+    const label = "dev.cafe.round111-test";
+    const file = join(home, "Library", "LaunchAgents", `${label}.plist`);
     const oldBin = join(home, "releases", "0.0.1", "bin", "cafe.js");
     mkdirSync(join(oldBin, ".."), { recursive: true });
     writeFileSync(oldBin, "// old\n");
     writeFileSync(join(home, "update.json"), JSON.stringify({ current: "0.0.1", lastGood: "0.0.1", updatedAt: 1, log: [] }));
     mkdirSync(join(file, ".."), { recursive: true });
-    writeFileSync(file, process.platform === "darwin"
-      ? `<key>ProgramArguments</key><array><string>/opt/node</string><string>${oldBin}</string></array><key>EnvironmentVariables</key><dict><key>CAFE_HOME</key><string>${home}</string></dict><key>PATH</key><string>/usr/bin</string>`
-      : `[Service]\nExecStart="/opt/node" "${oldBin}"\nEnvironment="CAFE_HOME=${home}"\nEnvironment="PATH=/usr/bin"\n`);
-    let loaded = true;
+    writeFileSync(file, `<key>ProgramArguments</key><array><string>/opt/node</string><string>${oldBin}</string></array><key>EnvironmentVariables</key><dict><key>CAFE_HOME</key><string>${home}</string></dict><key>PATH</key><string>/usr/bin</string>`);
+    let starts = 0;
     const runner = (cmd: string[]) => {
-      if (cmd[0] === "launchctl") {
-        if (cmd[1] === "print" && cmd[2]?.split("/").length === 2) return { ok: true, stdout: "domain", stderr: "" };
-        if (cmd[1] === "print") return loaded
-          ? { ok: true, stdout: `state = not running\nprogram = /opt/node\npath = /usr/bin\nCAFE_HOME => ${home}`, stderr: "" }
-          : { ok: false, stdout: "", stderr: "Could not find service" };
-        if (cmd[1] === "bootout") { loaded = false; return { ok: true, stdout: "", stderr: "" }; }
-        if (cmd[1] === "bootstrap") {
-          if (readFileSync(file, "utf8").includes("9.9.9")) return { ok: false, stdout: "", stderr: "bootstrap failed for the candidate" };
-          loaded = true;
-          return { ok: true, stdout: "", stderr: "" };
-        }
-        return { ok: true, stdout: "", stderr: "" };
+      if (cmd[1] === "print" && cmd[2]?.split("/").length === 2) return { ok: true, stdout: "domain", stderr: "" };
+      if (cmd[1] === "print") return { ok: false, stdout: "", stderr: "Could not find service" };
+      if (cmd[1] === "bootout") return { ok: true, stdout: "", stderr: "" };
+      if (cmd[1] === "bootstrap" || cmd[1] === "kickstart") {
+        starts++;
+        return { ok: false, stdout: "", stderr: "test manager refused start" };
       }
-      if (cmd[0] === "systemctl") {
-        if (cmd.includes("show")) return loaded
-          ? { ok: true, stdout: `LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\nUnitFileState=enabled\nFragmentPath=${file}\nDropInPaths=\nNeedDaemonReload=no\nEnvironment="CAFE_HOME=${home}"\nExecStart={ path=/opt/node ; argv[]=/opt/node ${oldBin} }\n`, stderr: "" }
-          : { ok: true, stdout: "LoadState=not-found\nActiveState=inactive\nMainPID=0\nFragmentPath=\nUnitFileState=\nNeedDaemonReload=no\n", stderr: "" };
-        return { ok: true, stdout: "", stderr: "" };
-      }
-      return { ok: false, stdout: "", stderr: "unexpected" };
+      return { ok: false, stdout: "", stderr: "unexpected command" };
     };
     const r = await applyUpdateRaw({
-      home, base: "http://127.0.0.1:1", file: makeRelease(work, "9.9.9"), healthTimeoutMs: 1200,
-      serviceJobOptions: { accountHome: home, lockDir: join(home, "service-locks"), label, runner },
+      home, base, file: makeRelease(work, "9.9.9"), healthTimeoutMs: 1200,
+      serviceJobOptions: { platform: "darwin", accountHome: home, lockDir: join(home, "service-locks"), label, runner },
     });
+    expect(starts).toBe(2);
     expect(r.ok).toBe(false);
-    expect(r.rolledBack).toBe(true);
-    expect(r.health.error).toMatch(/bootstrap failed|no health response/);
-    expect(existsSync(join(home, "releases", "9.9.9"))).toBe(true);
+    expect(r.health.error).toMatch(/test manager refused start/);
+    expect(r.warning).toMatch(/rollback health:.*test manager refused start/);
+    expect(r.rolledBack).toBe(false);
   });
 });

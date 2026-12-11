@@ -20,7 +20,7 @@ function fakeLaunchd(file: string, home: string, initial?: { home: string; node:
     if (cmd[0] !== "launchctl") return { ok: false, stdout: "", stderr: "unexpected command" };
     if (cmd[1] === "print" && cmd[2] === `gui/${process.getuid?.() ?? 501}`) return ok("domain");
     if (cmd[1] === "print" && cmd[2] === target) {
-      return loaded ? ok(`${loaded.active ? "state = running\npid = 4242" : "state = not running"}\nprogram = ${loaded.node}\npath = ${loaded.path}\nCAFE_HOME => ${loaded.home}`) : missing();
+      return loaded ? ok(`${loaded.active ? "state = running\npid = 4242" : "state = not running"}\nprogram = ${loaded.node}\npath = ${file}\nCAFE_HOME => ${loaded.home}`) : missing();
     }
     if (cmd[1] === "bootout") { loaded = undefined; return ok(); }
     if (cmd[1] === "bootstrap") {
@@ -84,7 +84,8 @@ describe("autostart service files", () => {
     // A job for another Home is never started; the observation is foreign.
     const foreign = fakeLaunchd(file, "/other/.cafe", { home: "/other/.cafe", node: spec.node, path: spec.path });
     writeFileSync(file, serviceFile({ ...spec, cafeHome: "/other/.cafe", home, platform: "darwin" }).content);
-    expect(() => startInstalledService("/u/.cafe", "darwin", home, foreign.runner)).toThrow(/service_job_foreign/);
+    expect(startInstalledService("/u/.cafe", "darwin", home, foreign.runner)).toBe("foreign");
+    expect(foreign.commands.every((cmd) => cmd[1] === "print")).toBe(true);
 
     // A matching job that refuses to start is an error, not a silent fallback.
     const failing = fakeLaunchd(file, "/u/.cafe", { home: "/u/.cafe", node: spec.node, path: spec.path });
@@ -172,7 +173,7 @@ describe("autostart service files", () => {
 
     // A manager that never drops the job must not lose its definition.
     writeFileSync(file, f.content);
-    const stuck = fakeLaunchd(file, "/u/.cafe", { home: "/u/.cafe", node: spec.node, path: spec.path, active: true });
+    const stuck = fakeLaunchd(file, "/u/.cafe", { home: "/u/.cafe", node: spec.node, path: spec.path });
     const unverifiable = (cmd: string[]): ServiceJobRunnerResult => cmd[1] === "bootout" ? ok() : stuck.runner(cmd);
     expect(() => uninstallService(f, { platform: "darwin", accountHome: home, runner: unverifiable })).toThrow(/service_stop_unverified/);
     expect(existsSync(file)).toBe(true);

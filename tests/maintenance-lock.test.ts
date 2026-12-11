@@ -3,7 +3,8 @@ import { once } from "node:events";
 import { statSync, symlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { expect, it } from "vitest";
-import { acquireMaintenanceLock } from "../packages/cli/src/maintenance-lock.ts";
+import { acquireMaintenanceLock, daemonLeaseFree, waitDaemonLeaseFree } from "../packages/cli/src/maintenance-lock.ts";
+import { acquireSidecarLock } from "../packages/daemon/src/writer-lease.ts";
 import { tempDir, useCleanup, waitFor } from "./helpers.ts";
 
 const cleanup = useCleanup();
@@ -37,4 +38,18 @@ it("serializes aliases across processes and reuses the same lock inode after SIG
   }
   acquireMaintenanceLock(home)();
   expect(statSync(file).ino).toBe(inode);
+});
+
+it("does not treat a Home as stopped while its daemon writer lease is held", async () => {
+  const home = tempDir(cleanup);
+  const lease = acquireSidecarLock(home, "daemon-lease.db", "daemon lease");
+  expect(lease).toBeDefined();
+  try {
+    expect(daemonLeaseFree(home)).toBe(false);
+    await expect(waitDaemonLeaseFree(home, 150)).rejects.toThrow(/writer_still_active/);
+  } finally {
+    lease!();
+  }
+  await waitDaemonLeaseFree(home, 500);
+  expect(daemonLeaseFree(home)).toBe(true);
 });

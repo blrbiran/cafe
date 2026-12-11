@@ -90,10 +90,33 @@ describe("service job observation", () => {
     const props = " --no-pager -p LoadState -p ActiveState -p SubState -p MainPID -p UnitFileState -p FragmentPath -p DropInPaths -p NeedDaemonReload -p Environment -p ExecStart";
     const absent = runnerOf({ [`${base}${props}`]: { ok: true, stdout: "LoadState=not-found\nActiveState=inactive\nMainPID=0\nFragmentPath=\nUnitFileState=\nNeedDaemonReload=no\nEnvironment=\n" } });
     expect(observeServiceJob(j, HOME, absent).kind).toBe("absent");
-    const disabled = runnerOf({ [`${base}${props}`]: { ok: true, stdout: `LoadState=loaded\nActiveState=inactive\nMainPID=0\nUnitFileState=disabled\nFragmentPath=${file}\nDropInPaths=\nNeedDaemonReload=no\nEnvironment="CAFE_HOME=${HOME}"\nExecStart={ path=/opt/node ; argv[]=/opt/node /x/cafe.js daemon run }\n` } });
+    const disabled = (() => {
+      writeFileSync(file, `[Service]\nExecStart="/opt/node" "/x/cafe.js" daemon run\nEnvironment="CAFE_HOME=${HOME}"\nEnvironment="PATH=/opt/node/bin:/usr/bin"\n`);
+      return runnerOf({ [`${base}${props}`]: { ok: true, stdout: `LoadState=loaded\nActiveState=inactive\nMainPID=0\nUnitFileState=disabled\nFragmentPath=${file}\nDropInPaths=\nNeedDaemonReload=no\nEnvironment="CAFE_HOME=${HOME}"\nExecStart={ path=/opt/node ; argv[]=/opt/node /x/cafe.js daemon run }\n` } });
+    })();
     expect(observeServiceJob(j, HOME, disabled)).toMatchObject({ kind: "owned", active: false, enabled: false });
     const failed = runnerOf({ [`${base}${props}`]: { ok: false, stdout: "", stderr: "Failed to connect to bus" } });
     expect(observeServiceJob(j, HOME, failed).kind).toBe("unknown");
+  });
+
+  it("round-trips a Home with spaces through the generated unit", () => {
+    const d = dir();
+    const file = join(d, "cafe.service");
+    const home = "/tmp/cafe fixture & probe";
+    writeFileSync(file, `[Service]\nExecStart="/opt/node" "/x/cafe.js" daemon run\nEnvironment="CAFE_HOME=${home}"\n`);
+    const j = job("linux", { file, accountHome: d });
+    const command = `systemctl --user show ${j.label} --no-pager -p LoadState -p ActiveState -p SubState -p MainPID -p UnitFileState -p FragmentPath -p DropInPaths -p NeedDaemonReload -p Environment -p ExecStart`;
+    const runner = runnerOf({ [command]: { ok: true, stdout: "LoadState=not-found\nActiveState=inactive\nMainPID=0\nFragmentPath=\nUnitFileState=\nNeedDaemonReload=no\nEnvironment=\n" } });
+    expect(observeServiceJob(j, home, runner)).toMatchObject({ kind: "owned", home });
+  });
+
+  it("a loaded job without its persistent definition is unknown, not owned", () => {
+    const d = dir();
+    const file = join(d, "cafe.service");
+    const j = job("linux", { file, accountHome: d });
+    const command = `systemctl --user show ${j.label} --no-pager -p LoadState -p ActiveState -p SubState -p MainPID -p UnitFileState -p FragmentPath -p DropInPaths -p NeedDaemonReload -p Environment -p ExecStart`;
+    const runner = runnerOf({ [command]: { ok: true, stdout: `LoadState=loaded\nActiveState=inactive\nMainPID=0\nUnitFileState=disabled\nFragmentPath=${file}\nDropInPaths=\nNeedDaemonReload=no\nEnvironment="CAFE_HOME=${HOME}"\nExecStart={ path=/opt/node ; argv[]=/opt/node /x/cafe.js daemon run }\n` } });
+    expect(observeServiceJob(j, HOME, runner).kind).toBe("unknown");
   });
 
   it("linux reports an unreloaded definition as unknown", () => {
