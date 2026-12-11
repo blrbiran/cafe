@@ -18,11 +18,13 @@ function scratch(): string {
   return d;
 }
 
-type Decoy = { port: number; hits: string[] };
+type Decoy = { port: number; hits: string[]; authHeaders: Array<string | undefined> };
 async function decoy(health: Record<string, unknown>): Promise<Decoy> {
   const hits: string[] = [];
+  const authHeaders: Array<string | undefined> = [];
   const server: Server = createServer((req, res) => {
     hits.push(`${req.method} ${req.url}`);
+    authHeaders.push(req.headers.authorization);
     res.writeHead(200, { "content-type": "application/json" });
     const url = req.url ?? "";
     const body = url === "/api/health" ? { ok: true, isRoot: true, pid: 4242, version: "0.0.0", ...health }
@@ -34,16 +36,16 @@ async function decoy(health: Record<string, unknown>): Promise<Decoy> {
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   cleanup.push(() => new Promise((r) => server.close(r)));
-  return { port: (server.address() as any).port, hits };
+  return { port: (server.address() as any).port, hits, authHeaders };
 }
 
 function cafe(home: string, ...args: string[]): Promise<{ status: number | null; stdout: string; stderr: string }> {
-  return runCafe(home, "", ...args);
+  return runCafe(home, { target: "" }, ...args);
 }
 
-function runCafe(home: string, target: string, ...args: string[]): Promise<{ status: number | null; stdout: string; stderr: string }> {
+function runCafe(home: string, { target, token = "" }: { target: string; token?: string }, ...args: string[]): Promise<{ status: number | null; stdout: string; stderr: string }> {
   return new Promise((done) => {
-    const p = spawn(process.execPath, [BIN, ...args], { env: { ...process.env, CAFE_HOME: home, CAFE_DAEMON: target, CAFE_TOKEN: "" } });
+    const p = spawn(process.execPath, [BIN, ...args], { env: { ...process.env, CAFE_HOME: home, CAFE_DAEMON: target, CAFE_TOKEN: token } });
     let stdout = "";
     let stderr = "";
     p.stdout.on("data", (d) => (stdout += d));
@@ -64,11 +66,12 @@ describe("daemon stop/restart only touch this CAFE_HOME's daemon (#88)", () => {
     const home = initHome(d.port);
     const before = readFileSync(join(home, "config.yml"));
     const override = await decoy({ homeId: "0000000000000001" });
-    const r = await runCafe(home, `127.0.0.1:${override.port}`, "daemon", "install", "--root", "--dry-run");
+    const r = await runCafe(home, { target: `127.0.0.1:${override.port}`, token: "not-a-real-test-token" }, "daemon", "install", "--root", "--dry-run");
     expect(r.status).toBe(1);
     expect(r.stderr).toMatch(/another CAFE_HOME/);
     expect(r.stdout).not.toMatch(/bootstrap|systemctl/);
     expect(d.hits).toEqual(["GET /api/health"]);
+    expect(d.authHeaders).toEqual([undefined]);
     expect(override.hits).toEqual([]);
     expect(readFileSync(join(home, "config.yml"))).toEqual(before);
   });

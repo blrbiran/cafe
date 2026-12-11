@@ -161,7 +161,7 @@ daemon
       path: (await import("../service.ts")).servicePath(process.env.PATH),
     });
     if (o.dryRun) {
-      await assertNotForeign(f.cafeHome, `http://127.0.0.1:${loadConfig(f.cafeHome).port}`);
+      await assertNotForeign(f.cafeHome, "local-preview");
       const observation = (await import("../service.ts")).assertServiceInstallable(f);
       if (observation.kind === "owned") {
         return out(`# ${f.file}\n${f.content}\n# existing job: use cafe daemon install to recheck and replace it`, { ...f, load: [] });

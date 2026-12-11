@@ -6,7 +6,7 @@ An install preview must not advertise commands for a job the installer would ref
 
 ## Preview
 
-Share the same readback classification as install. Refuse foreign or unknown jobs; refuse a foreign daemon on the configured local port, ignoring a `CAFE_DAEMON` override for the preview. Preview does not acquire a sidecar lock or create a Home, definition, or config; it describes what may be done now and never substitutes for the real check under lock. A fresh install keeps its recipe; an existing job shows its proposed definition but no first-install commands, since these could enable a disabled job. Give coded outcomes and a next step on refusal.
+Share the same readback classification as install. Refuse foreign or unknown jobs; refuse a foreign daemon responding on the configured local port, ignoring a `CAFE_DAEMON` override and not forwarding the shell's `CAFE_TOKEN` for the preview. Preview does not acquire a sidecar lock or create a Home, definition, or config; it describes what may be done now and never substitutes for the real check under lock. A fresh install keeps its recipe; an existing job shows its proposed definition but no first-install commands, since these could enable a disabled job. Give coded outcomes and a next step on refusal.
 
 ## Failure boundaries
 

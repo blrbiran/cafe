@@ -200,9 +200,8 @@ export const LOCAL_HEALTH_TIMEOUT_MS = 2000;
 
 type HomeHealth = { host?: string; homeId?: string; pid?: number };
 
-async function probeHealth(target = base()): Promise<HomeHealth | undefined> {
+async function probeHealth(target = base(), token = process.env.CAFE_TOKEN): Promise<HomeHealth | undefined> {
   try {
-    const token = process.env.CAFE_TOKEN;
     const r = await fetch(`${target}/api/health`, {
       signal: AbortSignal.timeout(LOCAL_HEALTH_TIMEOUT_MS),
       redirect: "error",
@@ -288,8 +287,11 @@ export async function ownDaemonRunning(): Promise<boolean> {
 }
 
 /** True when a daemon answers on this home's port; throws if it belongs to another home. */
-export async function assertNotForeign(home: string, target = base()): Promise<boolean> {
-  const h = await probeHealth(target);
+export async function assertNotForeign(home: string, scope: "current-target" | "local-preview" = "current-target"): Promise<boolean> {
+  const preview = scope === "local-preview";
+  const target = preview ? daemonHttpUrl(`127.0.0.1:${loadConfig(home).port}`) : base();
+  // The preview checks the local listener, not the target a shell token may authorize.
+  const h = await probeHealth(target, preview ? "" : process.env.CAFE_TOKEN);
   if (!h) return false;
   assertHealthIsMine(h, home, target);
   return true;
