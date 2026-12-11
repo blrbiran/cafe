@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { Command, CommanderError } from "commander";
 // The `cafe` entry: builds the command tree (./program.ts), checks the first positional, and parses.
 import { initEntry, similar } from "./context.ts";
+import { CliError } from "./errors.ts";
 import { buildProgram } from "./program.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -16,11 +17,14 @@ const program = buildProgram();
 const WANTS_JSON = process.argv.slice(2).includes("--json");
 
 /** Under --json every failure is one JSON object on stdout (#87); otherwise text on stderr. */
-function fail(error: string, message: string, extra: { suggestions?: string[]; hint?: string } = {}): never {
+function fail(error: string, message: string, extra: { suggestions?: string[]; hint?: string; issues?: unknown } = {}): never {
   if (WANTS_JSON) {
-    console.log(JSON.stringify({ error, message, ...(extra.suggestions ? { suggestions: extra.suggestions } : {}) }));
+    console.log(JSON.stringify({ error, message, ...(extra.issues !== undefined ? { issues: extra.issues } : {}), ...(extra.suggestions ? { suggestions: extra.suggestions } : {}) }));
   } else {
-    console.error(`cafe: ${message}${extra.hint ? `\n${extra.hint}` : ""}`);
+    // A classified failure keeps its code as a prefix ("not_found: …"), the daemon-style shape the
+    // CLI has always printed; a generic one prints the message alone.
+    const line = error !== "failed" && !message.startsWith(`${error}: `) ? `${error}: ${message}` : message;
+    console.error(`cafe: ${line}${extra.hint ? `\n${extra.hint}` : ""}`);
   }
   process.exit(1);
 }
@@ -63,5 +67,6 @@ program.parseAsync(argv, { from: "user" }).catch((err) => {
     const suggestions = [...raw.matchAll(/Did you mean (?:one of )?([^?]+)\?/g)].flatMap((m) => m[1].split(",").map((x) => x.trim()));
     fail(err.code === "commander.unknownCommand" ? "unknown_command" : err.code.replace(/^commander\./, ""), message, suggestions.length ? { suggestions } : {});
   }
+  if (err instanceof CliError) fail(err.code, err.message, { issues: err.issues });
   fail("failed", (err as Error).message);
 });

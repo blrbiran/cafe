@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { loadIdentity, tuiAccessNotice } from "@cafe/protocol/cafe-file";
 import { protocolMismatch } from "@cafe/protocol/version";
 import { CURRENT_FEATURES, missingFeatures, rosterDriftSummary, type RosterDrift } from "@cafe/protocol";
-import { loadConfig } from "../../daemon/src/config.ts";
+import { homeId, loadConfig } from "../../daemon/src/config.ts";
 import { defaultExtensionPath } from "../../daemon/src/paths.ts";
 import { describePiInstall, extensionFreshness, freshnessAdvice, loadsExtension, ompExtensionState, piExtensionState, toolProblemNote, type PiExtensionState } from "./extension.ts";
 import { claudeCommandState } from "./commands.ts";
@@ -40,6 +40,8 @@ export interface DoctorOptions {
   userHome?: string;
   source?: string;
   fetchImpl?: typeof fetch;
+  /** The Home the daemon at `base` must belong to. Unset for an explicit CAFE_DAEMON target (#382). */
+  verifyHome?: string;
 }
 
 export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; checks: DoctorCheck[] }> {
@@ -51,6 +53,17 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
     const res = await get(`${opts.base}/api/health`, { signal: AbortSignal.timeout(1500), headers });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     daemonInfo = await res.json();
+    // #382: doctor talks to the daemon with its own fetch, so it needs the same ownership answer:
+    // a daemon that belongs to another CAFE_HOME (or cannot say which) must not supply the rest.
+    if (opts.verifyHome && daemonInfo?.homeId !== homeId(opts.verifyHome)) {
+      checks.push({
+        name: "daemon",
+        level: "fail",
+        detail: `the daemon at ${opts.base} belongs to another CAFE_HOME, not ${opts.verifyHome}`,
+        next: `check CAFE_HOME and the port in ${opts.verifyHome}/config.yml`,
+      });
+      return { ok: false, checks };
+    }
     checks.push({ name: "daemon", level: "ok", detail: `${daemonInfo.host}${daemonInfo.isRoot ? " (root)" : ""} at ${opts.base}${daemonInfo.version ? `, cafe ${daemonInfo.version}` : ""}` });
     // Round 94 (#319 v10 B1): a Daemon of another protocol cannot work with this CLI at all; say so
     // and how to upgrade, instead of the softer "does not advertise features" a protocol-1 build got.

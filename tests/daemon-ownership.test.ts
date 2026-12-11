@@ -2,7 +2,7 @@
 // A decoy HTTP server stands in for "some other daemon on the port"; no real daemon is
 // started here, because /api/shutdown on an in-process daemon would SIGTERM the test worker.
 import { spawn } from "node:child_process";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -24,7 +24,13 @@ async function decoy(health: Record<string, unknown>): Promise<Decoy> {
   const server: Server = createServer((req, res) => {
     hits.push(`${req.method} ${req.url}`);
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify(req.url === "/api/health" ? { ok: true, isRoot: true, pid: 4242, version: "0.0.0", ...health } : { ok: true }));
+    const url = req.url ?? "";
+    const body = url === "/api/health" ? { ok: true, isRoot: true, pid: 4242, version: "0.0.0", ...health }
+      : url === "/api/snapshot" ? { threads: [], agents: [], daemons: [], webStale: false }
+      : url === "/api/config" ? { pending: [] }
+      : url === "/api/agents" ? []
+      : { ok: true };
+    res.end(JSON.stringify(body));
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   cleanup.push(() => new Promise((r) => server.close(r)));
@@ -75,7 +81,9 @@ describe("daemon stop/restart only touch this CAFE_HOME's daemon (#88)", () => {
     expect(d.hits).toContain("POST /api/shutdown");
   });
 
-  it("falls back to the host name for an older daemon without homeId", async () => {
+  it("refuses an older daemon that cannot report its CAFE_HOME (fail closed, #382)", async () => {
+    // A daemon that reports no homeId cannot prove which Home it serves. The host name is not proof:
+    // two Homes on one machine share it, so a same-host answer used to be accepted and must not be.
     const other = await decoy({ host: "someone-else" });
     const r1 = await cafe(initHome(other.port), "daemon", "stop");
     expect(r1.status).toBe(1);
@@ -83,8 +91,9 @@ describe("daemon stop/restart only touch this CAFE_HOME's daemon (#88)", () => {
 
     const same = await decoy({ host: "mine" });
     const r2 = await cafe(initHome(same.port), "daemon", "stop");
-    expect(r2.status).toBe(0);
-    expect(same.hits).toContain("POST /api/shutdown");
+    expect(r2.status).toBe(1);
+    expect(r2.stderr).toMatch(/another CAFE_HOME/);
+    expect(same.hits).not.toContain("POST /api/shutdown");
   });
 
   it("refuses on an uninitialized CAFE_HOME without creating config.yml", async () => {
@@ -108,6 +117,88 @@ describe("daemon stop/restart only touch this CAFE_HOME's daemon (#88)", () => {
     const r = await cafe(home, "config", "get", "port");
     expect(r.status).toBe(0);
     expect(existsSync(join(home, "config.yml"))).toBe(false);
+  });
+});
+
+// #382/#387: ownership is decided once, at the CLI's request boundary, so every command (including
+// the write paths that never called `ensureDaemon()`) inherits it. These cases use a decoy as "some
+// other Home's daemon on the port" and assert nothing was sent to it.
+describe("every CLI request is gated on ownership (#382/#387)", () => {
+  it("status and daemon status refuse an uninitialized home instead of reporting a foreign daemon", async () => {
+    const d = await decoy({ host: "mine", homeId: "0000000000000000", draining: false });
+    const home = scratch();
+    for (const args of [["status"], ["daemon", "status"]]) {
+      const r = await cafe(home, ...args);
+      expect(r.status, args.join(" ")).toBe(1);
+      expect(r.stderr).toMatch(/not initialized/);
+      expect(r.stdout).not.toMatch(/recent thread/);
+    }
+    // Only /api/health probes are allowed through; no snapshot or config read happened.
+    expect(d.hits.every((h) => h.endsWith("/api/health"))).toBe(true);
+    expect(existsSync(join(home, "config.yml"))).toBe(false);
+  });
+
+  it("daemon drain does not reach another Home's daemon", async () => {
+    const d = await decoy({ host: "mine", homeId: "0000000000000000", draining: false });
+    const r = await cafe(initHome(d.port), "daemon", "drain", "--timeout", "0");
+    expect(r.status).toBe(1);
+    expect(r.stderr).toMatch(/another CAFE_HOME/);
+    expect(d.hits).not.toContain("POST /api/drain");
+  });
+
+  it("thread --rm and --abandon-copy do not reach another Home's daemon", async () => {
+    const d = await decoy({ host: "mine", homeId: "0000000000000000" });
+    for (const flag of ["--rm", "--abandon-copy"]) {
+      const r = await cafe(scratch(), "thread", "01ZZZZZZZZZZZZZZZZZZZZZZZZZ", flag);
+      expect(r.status, flag).toBe(1);
+      expect(r.stderr).toMatch(/not initialized/);
+    }
+    expect(d.hits).not.toContain("GET /api/threads/01ZZZZZZZZZZZZZZZZZZZZZZZZZ");
+  });
+
+  it("config set does not write or reload a home pointed at another daemon", async () => {
+    const d = await decoy({ host: "mine", homeId: "0000000000000000" });
+    const home = initHome(d.port);
+    const before = readFileSync(join(home, "config.yml"), "utf8");
+    const r = await cafe(home, "config", "set", "port", "4799");
+    expect(r.status).toBe(1);
+    expect(r.stderr).toMatch(/another CAFE_HOME/);
+    expect(readFileSync(join(home, "config.yml"), "utf8")).toBe(before);
+    expect(d.hits).not.toContain("POST /api/reload");
+  });
+
+  it("--json carries a machine-readable code (#383)", async () => {
+    const home = scratch();
+    const r = await cafe(home, "--json", "status");
+    expect(r.status).toBe(1);
+    expect(JSON.parse(r.stdout)).toMatchObject({ error: "not_initialized" });
+  });
+
+  it("doctor does not report another Home's daemon as this home's", async () => {
+    const d = await decoy({ host: "mine", homeId: "0000000000000000" });
+    const home = scratch();
+    const r = await new Promise<{ status: number | null; stdout: string; stderr: string }>((done) => {
+      const p = spawn(process.execPath, [BIN, "doctor"], { cwd: home, env: { ...process.env, CAFE_HOME: home, CAFE_DAEMON: "", CAFE_TOKEN: "" } });
+      let stdout = ""; let stderr = "";
+      p.stdout.on("data", (x) => (stdout += x));
+      p.stderr.on("data", (x) => (stderr += x));
+      p.on("close", (status) => done({ status, stdout, stderr }));
+    });
+    expect(r.status).toBe(1);
+    expect(r.stdout).toMatch(/belongs to another CAFE_HOME/);
+  });
+
+  it("an explicit CAFE_DAEMON is still obeyed", async () => {
+    const d = await decoy({ host: "mine", homeId: "0000000000000000" });
+    const r = await new Promise<{ status: number | null; stdout: string; stderr: string }>((done) => {
+      const p = spawn(process.execPath, [BIN, "status"], { env: { ...process.env, CAFE_HOME: scratch(), CAFE_DAEMON: `http://127.0.0.1:${d.port}`, CAFE_TOKEN: "" } });
+      let stdout = ""; let stderr = "";
+      p.stdout.on("data", (x) => (stdout += x));
+      p.stderr.on("data", (x) => (stderr += x));
+      p.on("close", (status) => done({ status, stdout, stderr }));
+    });
+    expect(r.status).toBe(0);
+    expect(d.hits).toContain("GET /api/snapshot");
   });
 });
 

@@ -4,7 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { Command } from "commander";
 import { cafeHome, loadConfig } from "../../../daemon/src/config.ts";
 
-import { api, base, ensureDaemon, out } from "../context.ts";
+import { api, base, ensureDaemon, isLocalDaemon, out } from "../context.ts";
 import { entryHere } from "../context.ts";
 
 /** Round 92 (#319 v9 E2): the `maintenance` commands, registered by main.ts in their original order. */
@@ -41,7 +41,9 @@ program
   .command("doctor")
   .description("check daemon, identity, extension, skill and root; print the next command")
   .action(async () => {
-    const res = await (await import("../doctor.ts")).runDoctor({ base: base(), home: cafeHome(), cwd: process.cwd(), token: process.env.CAFE_TOKEN ?? loadConfig().token });
+    // #382: only an implicit target has to prove it is this Home's daemon; CAFE_DAEMON is a choice.
+    const verifyHome = process.env.CAFE_DAEMON || !isLocalDaemon() ? undefined : cafeHome();
+    const res = await (await import("../doctor.ts")).runDoctor({ base: base(), home: cafeHome(), verifyHome, cwd: process.cwd(), token: process.env.CAFE_TOKEN ?? loadConfig().token });
     const lines = res.checks.map((c) => `${c.level.padEnd(4)} ${c.name.padEnd(9)} ${c.detail}${c.next ? `\n     next: ${c.next}` : ""}`);
     lines.push((await import("../doctor.ts")).doctorSummary(res.checks));
     out(lines.join("\n"), { ok: res.ok, checks: res.checks });

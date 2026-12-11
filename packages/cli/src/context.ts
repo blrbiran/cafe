@@ -14,7 +14,7 @@ import { daemonHttpUrl, isLoopbackAddr, isLoopbackHost } from "@cafe/protocol/ur
 import { protocolMismatch, type Feature } from "@cafe/protocol/version";
 import { isLoopbackDaemon, pinnedRootRequest, type DaemonRequest } from "./daemon-http.ts";
 import { follow as followRun } from "./follow.ts";
-import { formatApiError } from "./errors.ts";
+import { CliError } from "./errors.ts";
 import { uploadAttachment as uploadArtifact } from "./artifacts.ts";
 
 /**
@@ -55,6 +55,12 @@ export function base(): string {
 
 let remoteRequest: Promise<DaemonRequest> | undefined;
 export async function daemonRequest(path: string, init: RequestInit = {}): Promise<Response> {
+  // #382/#387: one gate for every request the CLI makes to a local daemon. Ownership used to be
+  // checked at a handful of call sites; there were 33 `ensureDaemon()` and 23 `healthy()` sites, so
+  // every audit found the next missing one. A local request now proves the answering daemon belongs
+  // to this CAFE_HOME before it is sent. `/api/health` is the probe itself and stays open, and an
+  // explicit CAFE_DAEMON says the caller chose the target.
+  if (path !== "/api/health") await assertOwnDaemon();
   const endpoint = new URL(base());
   if (isLoopbackDaemon(endpoint)) return fetch(`${endpoint.origin}${path}`, { ...init, redirect: "error" });
   if (!remoteRequest) {
@@ -77,8 +83,15 @@ export async function api<T = any>(path: string, init: RequestInit = {}): Promis
   if (process.env.CAFE_TOKEN) headers.set("authorization", `Bearer ${process.env.CAFE_TOKEN}`);
   new Headers(init.headers).forEach((value, key) => headers.set(key, value));
   const res = await daemonRequest(path, { ...init, headers });
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(formatApiError(body, res.status));
+  const body = await res.json().catch(() => ({} as { error?: unknown; message?: unknown }));
+  if (!res.ok) {
+    // #383: keep the daemon's code in its own field so `--json` consumers can branch on it.
+    const code = String((body as any)?.error ?? res.status);
+    const message = String((body as any)?.message ?? "");
+    const withoutPrefix = message.startsWith(`${code}: `) ? message.slice(code.length + 2) : message;
+    const issues = Array.isArray((body as any)?.issues) ? (body as any).issues : undefined;
+    throw new CliError(code, withoutPrefix || code, issues);
+  }
   return body as T;
 }
 
@@ -184,6 +197,63 @@ export async function requireFeature(feature: Feature, used: boolean, effect: st
 
 export const LOCAL_HEALTH_TIMEOUT_MS = 2000;
 
+async function probeHealth(): Promise<{ host?: string; homeId?: string; pid?: number } | undefined> {
+  try {
+    const r = await fetch(`${base()}/api/health`, { signal: AbortSignal.timeout(LOCAL_HEALTH_TIMEOUT_MS) });
+    if (!r.ok) return undefined;
+    return (await r.json()) as { host?: string; homeId?: string; pid?: number };
+  } catch {
+    return undefined;
+  }
+}
+
+function notInitialized(home: string): Error {
+  return new CliError("not_initialized", `this CAFE_HOME (${home}) is not initialized: there is no config.yml.\nnext: run \`cafe daemon start\` to create one here, or check CAFE_HOME`);
+}
+
+/** #382: a daemon with no `homeId` cannot prove which Home it serves, so it is not "ours". */
+function assertHealthIsMine(h: { host?: string; homeId?: string; pid?: number }, home: string): void {
+  if (h.homeId === homeId(home)) return;
+  throw new CliError(
+    "foreign_daemon",
+    `the daemon on ${base()} (host ${h.host ?? "?"}, pid ${h.pid ?? "?"}) belongs to another CAFE_HOME, not ${home}; refusing to touch it.\n` +
+      `next: check CAFE_HOME and the port in ${join(home, "config.yml")}`,
+  );
+}
+
+type Gate = { home: string; base: string; at: number };
+let gate: Gate | undefined;
+let gateProbe: Promise<Gate> | undefined;
+const GATE_TTL_MS = 2000;
+
+/**
+ * #382/#387: every CLI request to a local daemon proves the daemon belongs to this CAFE_HOME first.
+ * The ownership check used to live at a handful of call sites (33 `ensureDaemon()` and 23
+ * `healthy()` sites), so each audit found another way around it and the write paths bypassed it
+ * entirely. One gate at the request boundary cannot be forgotten by a new command. An explicit
+ * CAFE_DAEMON is the caller's own choice of target and is not second-guessed.
+ */
+export async function assertOwnDaemon(): Promise<void> {
+  if (process.env.CAFE_DAEMON || !isLocalDaemon()) return;
+  const home = cafeHome();
+  if (!configInitialized(home)) throw notInitialized(home);
+  const now = Date.now();
+  if (gate && gate.home === home && gate.base === base() && now - gate.at < GATE_TTL_MS) return;
+  // One probe at a time: a list command makes many requests and they must not each pay for it.
+  gateProbe ??= (async () => {
+    const h = await probeHealth();
+    if (!h) {
+      throw new CliError(
+        "daemon_unreachable",
+        `cannot reach the cafe daemon at ${base()}; it is not answering.\nnext: cafe daemon start  (or check 'cafe daemon status')`,
+      );
+    }
+    assertHealthIsMine(h, home);
+    return { home, base: base(), at: Date.now() };
+  })().finally(() => { gateProbe = undefined; });
+  gate = await gateProbe;
+}
+
 export async function healthy(): Promise<boolean> {
   try {
     const token = process.env.CAFE_TOKEN;
@@ -214,29 +284,15 @@ export async function healthy(): Promise<boolean> {
 export async function ownDaemonRunning(): Promise<boolean> {
   if (process.env.CAFE_DAEMON) return healthy();
   const home = cafeHome();
-  if (!configInitialized(home)) {
-    throw new Error(`this CAFE_HOME (${home}) is not initialized: there is no config.yml, so it has no daemon to stop.\nnext: check CAFE_HOME, or run \`cafe daemon start\` to create one`);
-  }
+  if (!configInitialized(home)) throw notInitialized(home);
   return assertNotForeign(home);
 }
 
 /** True when a daemon answers on this home's port; throws if it belongs to another home. */
 export async function assertNotForeign(home: string): Promise<boolean> {
-  let h: { host?: string; homeId?: string; pid?: number };
-  try {
-    const r = await fetch(`${base()}/api/health`, { signal: AbortSignal.timeout(LOCAL_HEALTH_TIMEOUT_MS) });
-    if (!r.ok) return false;
-    h = await r.json();
-  } catch {
-    return false;
-  }
-  const mine = h.homeId ? h.homeId === homeId(home) : h.host === loadConfig().host;
-  if (!mine) {
-    throw new Error(
-      `the daemon on ${base()} (host ${h.host ?? "?"}, pid ${h.pid ?? "?"}) belongs to another CAFE_HOME, not ${home}; refusing to touch it.\n` +
-        `next: check CAFE_HOME and the port in ${join(home, "config.yml")}`,
-    );
-  }
+  const h = await probeHealth();
+  if (!h) return false;
+  assertHealthIsMine(h, home);
   return true;
 }
 
@@ -278,6 +334,9 @@ export function assertConfigKey(key: string): void {
 
 export async function setAndApply(key: string, value: string): Promise<{ human: string; data: any }> {
   assertConfigKey(key);
+  // #387: a write must not land in a home whose port answers for another home. An empty home with
+  // nothing listening is still initializable here (that is how `config set` creates one).
+  if (!process.env.CAFE_DAEMON) await assertNotForeign(cafeHome());
   const before = loadConfig() as Record<string, any>;
   const old = configKeyPath(key).reduce((o, k) => o?.[k], before);
   setConfigValue(key, value);
@@ -297,7 +356,12 @@ export async function setAndApply(key: string, value: string): Promise<{ human: 
 
 /** Start the local daemon in the background if it is not running (lock in the daemon prevents duplicates). */
 export async function ensureDaemon(opts: { root?: boolean } = {}): Promise<void> {
-  if (await healthy()) return;
+  if (await healthy()) {
+    // #382: a daemon that answers on this home's port is only "ours" once it proves it. An empty
+    // home that finds a foreign daemon here must not adopt it (or register agents into it).
+    await assertOwnDaemon();
+    return;
+  }
   if (process.env.CAFE_DAEMON) throw new Error(`cafe daemon at ${process.env.CAFE_DAEMON} is not reachable${lastHealthError ? ` (${lastHealthError})` : ""}`);
   // Only "nothing is listening" means there is no daemon to talk to. Anything else (a sandbox that
   // blocks loopback, a reset, a timeout) means one may well be running: starting a second one would
