@@ -10,6 +10,7 @@ import { threadOutcome } from "../team-status.ts";
 import { copyOfSyncedRoot, defaultAccessNotice, discoverTeamRoster, memberAccessNote, rosterDriftBlock, skippedTeamRosterWarning, syncedRosterAt, teamRosterNotFound, type LocalTeamRoster, type SyncedRoster } from "../team-roster.ts";
 import { extensionFreshness, memberFreshnessNote, toolProblemNote, ompExtensionState, piExtensionState } from "../extension.ts";
 import { quoteShellArg } from "../shell.ts";
+import { CliError } from "../errors.ts";
 
 import { api, ensureDaemon, jsonOut, localOperatorKey, out, requireProtocol, time } from "../context.ts";
 
@@ -431,7 +432,7 @@ team
           method: "POST", body: JSON.stringify({ dir: rosterDir, members: spec.members.map((member) => member.name), sync: true, dryRun: true }),
         }).catch((error: unknown) => {
           // Older daemons reject unknown fields before applying the roster. Never retry without dryRun.
-          if (error instanceof Error && /^bad_request: unknown field\(s\): dryRun;/.test(error.message)) {
+          if (error instanceof CliError && error.code === "bad_request" && /^unknown field\(s\): dryRun;/.test(error.message)) {
             throw new Error(`${health.host} does not support team sync previews yet. Upgrade cafe on that Host and restart its daemon (cafe daemon restart).`);
           }
           throw error;

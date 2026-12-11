@@ -16,6 +16,7 @@ import { isLoopbackDaemon, pinnedRootRequest, type DaemonRequest } from "./daemo
 import { follow as followRun } from "./follow.ts";
 import { CliError } from "./errors.ts";
 import { uploadAttachment as uploadArtifact } from "./artifacts.ts";
+import { orderCloseNote } from "./order-close-note.ts";
 
 /**
  * Round 92 (#319 v9 E2): the entry script and its directory, injected by main.ts before any command
@@ -60,8 +61,8 @@ export async function daemonRequest(path: string, init: RequestInit = {}): Promi
   // every audit found the next missing one. A local request now proves the answering daemon belongs
   // to this CAFE_HOME before it is sent. `/api/health` is the probe itself and stays open, and an
   // explicit CAFE_DAEMON says the caller chose the target.
-  if (path !== "/api/health") await assertOwnDaemon();
   const endpoint = new URL(base());
+  if (path !== "/api/health") await assertOwnDaemon(endpoint.origin);
   if (isLoopbackDaemon(endpoint)) return fetch(`${endpoint.origin}${path}`, { ...init, redirect: "error" });
   if (!remoteRequest) {
     const config = loadConfig();
@@ -197,11 +198,18 @@ export async function requireFeature(feature: Feature, used: boolean, effect: st
 
 export const LOCAL_HEALTH_TIMEOUT_MS = 2000;
 
-async function probeHealth(): Promise<{ host?: string; homeId?: string; pid?: number } | undefined> {
+type HomeHealth = { host?: string; homeId?: string; pid?: number };
+
+async function probeHealth(target = base()): Promise<HomeHealth | undefined> {
   try {
-    const r = await fetch(`${base()}/api/health`, { signal: AbortSignal.timeout(LOCAL_HEALTH_TIMEOUT_MS) });
+    const token = process.env.CAFE_TOKEN;
+    const r = await fetch(`${target}/api/health`, {
+      signal: AbortSignal.timeout(LOCAL_HEALTH_TIMEOUT_MS),
+      redirect: "error",
+      ...(token ? { headers: { authorization: `Bearer ${token}` } } : {}),
+    });
     if (!r.ok) return undefined;
-    return (await r.json()) as { host?: string; homeId?: string; pid?: number };
+    return (await r.json() ?? {}) as HomeHealth;
   } catch {
     return undefined;
   }
@@ -212,46 +220,31 @@ function notInitialized(home: string): Error {
 }
 
 /** #382: a daemon with no `homeId` cannot prove which Home it serves, so it is not "ours". */
-function assertHealthIsMine(h: { host?: string; homeId?: string; pid?: number }, home: string): void {
+export function assertHealthIsMine(h: HomeHealth, home: string, target = base()): void {
   if (h.homeId === homeId(home)) return;
   throw new CliError(
     "foreign_daemon",
-    `the daemon on ${base()} (host ${h.host ?? "?"}, pid ${h.pid ?? "?"}) belongs to another CAFE_HOME, not ${home}; refusing to touch it.\n` +
+    `the daemon on ${target} (host ${h.host ?? "?"}, pid ${h.pid ?? "?"}) belongs to another CAFE_HOME, not ${home}; refusing to touch it.\n` +
       `next: check CAFE_HOME and the port in ${join(home, "config.yml")}`,
   );
 }
 
-type Gate = { home: string; base: string; at: number };
-let gate: Gate | undefined;
-let gateProbe: Promise<Gate> | undefined;
-const GATE_TTL_MS = 2000;
+const ownershipChecks = new Map<string, Promise<void>>();
 
-/**
- * #382/#387: every CLI request to a local daemon proves the daemon belongs to this CAFE_HOME first.
- * The ownership check used to live at a handful of call sites (33 `ensureDaemon()` and 23
- * `healthy()` sites), so each audit found another way around it and the write paths bypassed it
- * entirely. One gate at the request boundary cannot be forgotten by a new command. An explicit
- * CAFE_DAEMON is the caller's own choice of target and is not second-guessed.
- */
-export async function assertOwnDaemon(): Promise<void> {
-  if (process.env.CAFE_DAEMON || !isLocalDaemon()) return;
+/** Share a probe across simultaneous requests to the same endpoint and Home. */
+async function assertOwnDaemon(target: string): Promise<void> {
+  if (process.env.CAFE_DAEMON) return;
   const home = cafeHome();
   if (!configInitialized(home)) throw notInitialized(home);
-  const now = Date.now();
-  if (gate && gate.home === home && gate.base === base() && now - gate.at < GATE_TTL_MS) return;
-  // One probe at a time: a list command makes many requests and they must not each pay for it.
-  gateProbe ??= (async () => {
-    const h = await probeHealth();
-    if (!h) {
-      throw new CliError(
-        "daemon_unreachable",
-        `cannot reach the cafe daemon at ${base()}; it is not answering.\nnext: cafe daemon start  (or check 'cafe daemon status')`,
-      );
-    }
-    assertHealthIsMine(h, home);
-    return { home, base: base(), at: Date.now() };
-  })().finally(() => { gateProbe = undefined; });
-  gate = await gateProbe;
+  const key = JSON.stringify([home, target]);
+  const checking = ownershipChecks.get(key);
+  if (checking) return checking;
+  const check = probeHealth(target).then((h) => {
+    if (!h) throw new CliError("daemon_unreachable", `cannot reach the cafe daemon at ${target}.\nnext: check 'cafe daemon status'`);
+    assertHealthIsMine(h, home, target);
+  }).finally(() => { ownershipChecks.delete(key); });
+  ownershipChecks.set(key, check);
+  return check;
 }
 
 export async function healthy(): Promise<boolean> {
@@ -265,8 +258,14 @@ export async function healthy(): Promise<boolean> {
     });
     lastHealthCode = r.ok ? undefined : `HTTP_${r.status}`;
     lastHealthError = r.ok ? undefined : `HTTP ${r.status}`;
+    if (r.ok && !process.env.CAFE_DAEMON) {
+      const home = cafeHome();
+      if (!configInitialized(home)) throw notInitialized(home);
+      assertHealthIsMine(await r.json() ?? {}, home);
+    }
     return r.ok;
   } catch (err) {
+    if (err instanceof CliError) throw err;
     lastHealthError = err instanceof Error ? err.message : String(err);
     const c = (err as any)?.cause;
     lastHealthCode = (err as any)?.name === "TimeoutError" ? "ETIMEDOUT" : (c?.code ?? c?.errors?.[0]?.code ?? (err as any)?.code ?? "UNKNOWN");
@@ -334,9 +333,9 @@ export function assertConfigKey(key: string): void {
 
 export async function setAndApply(key: string, value: string): Promise<{ human: string; data: any }> {
   assertConfigKey(key);
-  // #387: a write must not land in a home whose port answers for another home. An empty home with
-  // nothing listening is still initializable here (that is how `config set` creates one).
-  if (!process.env.CAFE_DAEMON) await assertNotForeign(cafeHome());
+  // A port change is strictly local and is how the operator recovers from a port collision.
+  // Other settings must not write to a Home already shown to be pointing at a foreign daemon.
+  if (key !== "port" && !process.env.CAFE_DAEMON) await assertNotForeign(cafeHome());
   const before = loadConfig() as Record<string, any>;
   const old = configKeyPath(key).reduce((o, k) => o?.[k], before);
   setConfigValue(key, value);
@@ -356,12 +355,7 @@ export async function setAndApply(key: string, value: string): Promise<{ human: 
 
 /** Start the local daemon in the background if it is not running (lock in the daemon prevents duplicates). */
 export async function ensureDaemon(opts: { root?: boolean } = {}): Promise<void> {
-  if (await healthy()) {
-    // #382: a daemon that answers on this home's port is only "ours" once it proves it. An empty
-    // home that finds a foreign daemon here must not adopt it (or register agents into it).
-    await assertOwnDaemon();
-    return;
-  }
+  if (await healthy()) return;
   if (process.env.CAFE_DAEMON) throw new Error(`cafe daemon at ${process.env.CAFE_DAEMON} is not reachable${lastHealthError ? ` (${lastHealthError})` : ""}`);
   // Only "nothing is listening" means there is no daemon to talk to. Anything else (a sandbox that
   // blocks loopback, a reset, a timeout) means one may well be running: starting a second one would
@@ -545,8 +539,12 @@ export function describe(env: ThreadEnvelope, agents: Map<string, AgentRecord>, 
       if (!e.decision) return opening;
       return opening ? `${opening}\n${routedLine(e.decision, who)}` : routedLine(e.decision, who);
     }
-    case "order.closed":
-      return `— ${e.status}`;
+    case "order.closed": {
+      // #336: the terminal status stays exactly as it was; a close-time count is appended as
+      // historical evidence only, never as a claim about the linked tasks now.
+      const note = orderCloseNote(e.linkedOpen);
+      return note ? `— ${e.status} (${note})` : `— ${e.status}`;
+    }
     default:
       return undefined;
   }

@@ -2,7 +2,7 @@ import { Command } from "commander";
 import { CAFE_FILE_NAME } from "@cafe/protocol/cafe-file";
 import { tlsLine } from "../tls-line.ts";
 
-import { api, base, healthy, out, rootLine } from "../context.ts";
+import { api, base, ownDaemonRunning, out, rootLine } from "../context.ts";
 
 /** Round 92 (#319 v9 E2): the `setup` commands, registered by main.ts in their original order. */
 export function registerSetup(program: Command): void {
@@ -32,7 +32,7 @@ program
   .command("status")
   .description("one screen: daemon, version, router, root, traffic, pending config and the next command")
   .action(async () => {
-    if (!(await healthy())) {
+    if (!(await ownDaemonRunning())) {
       out(`cafe daemon is not running\nnext: cafe daemon start`, { running: false, base: base() });
       process.exitCode = 1;
       return;

@@ -186,7 +186,7 @@ daemon
   .command("status")
   .description("show daemon status")
   .action(async () => {
-    if (!(await healthy())) return out("cafe daemon is not running", { running: false });
+    if (!(await ownDaemonRunning())) return out("cafe daemon is not running", { running: false });
     const s = await api("/api/snapshot");
     const h = await api("/api/health");
     const cfg = await api<{ pending?: { key: string; file: unknown; running: unknown; mode: "hot" | "restart-required" }[] }>("/api/config");

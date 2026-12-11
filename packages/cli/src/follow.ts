@@ -1,5 +1,6 @@
 import { orderReplyView, type AgentRecord, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { awaitingReport as sharedAwaitingReport, followOrder, stepReportGrace, workFinished } from "@cafe/protocol/order-wait";
+import { orderCloseNote } from "./order-close-note.ts";
 
 /**
  * Everything `follow()` touches outside its own logic. The CLI passes the real implementations;
@@ -71,6 +72,14 @@ interface FollowState {
 /** #294: one clarification as the person sees it: who asks, what, and the command that answers it. */
 function clarificationLines(threadId: string, child: ThreadMeta): string {
   return `? ${child.from.address} needs your answer: ${child.clarification!.question}\n  cafe answer ${threadId} ${child.threadId} '<answer>'`;
+}
+
+/**
+ * #336: the command that resumes this wait. When the caller named an exact Order, keep the advice
+ * on that Order: a later turn in the same Thread must not silently replace it.
+ */
+function waitCommand(threadId: string, opts: FollowOptions): string {
+  return `cafe wait ${threadId}${opts.orderId ? ` --order ${opts.orderId}` : ""}`;
 }
 
 /** #294: a clarification of the followed Order that the person can still answer. */
@@ -196,10 +205,10 @@ export async function follow(threadId: string, opts: FollowOptions, deps: Follow
     if (state.awaitingReport || state.closedStatus) {
       const what = state.awaitingReport ? "the result report" : "the final result";
       if (reason === "timeout") {
-        throw new Error(`gave up waiting for ${what} of thread ${threadId} after ${Math.round((opts.timeoutMs ?? 0) / 1000)}s; nothing was cancelled${state.awaitingReport ? " — the delegated work continues" : ""}: cafe wait ${threadId}`);
+        throw new Error(`gave up waiting for ${what} of thread ${threadId} after ${Math.round((opts.timeoutMs ?? 0) / 1000)}s; nothing was cancelled${state.awaitingReport ? " — the delegated work continues" : ""}: ${waitCommand(threadId, opts)}`);
       }
       if (deps.jsonOut) deps.log(JSON.stringify({ threadId, status: "working", orderStatus: state.closedStatus ?? "done", ...(state.awaitingReport ? { taskStatus: "awaiting_report" } : {}) }, null, 2));
-      else deps.logError(`\nstopped waiting for ${what}; nothing was cancelled${state.awaitingReport ? " and the delegated work continues" : ""}. Get it later with \`cafe wait ${threadId}\``);
+      else deps.logError(`\nstopped waiting for ${what}; nothing was cancelled${state.awaitingReport ? " and the delegated work continues" : ""}. Get it later with \`${waitCommand(threadId, opts)}\``);
       return state.closedStatus && !state.awaitingReport ? state.closedStatus : "working";
     }
     // #294: a member is waiting for the person's answer. Cancelling now would throw that question
@@ -220,7 +229,7 @@ export async function follow(threadId: string, opts: FollowOptions, deps: Follow
 
 function stoppedWithQuestion(threadId: string, opts: FollowOptions, deps: FollowDeps, reason: "timeout" | "wait_timeout" | "intr", open: ThreadMeta[]): string {
   const lines = open.map((child) => clarificationLines(threadId, child)).join("\n");
-  const tail = `Nothing was cancelled. Follow it again with \`cafe wait ${threadId}\`, or cancel it with \`cafe cancel ${threadId}\`.`;
+  const tail = `Nothing was cancelled. Follow it again with \`${waitCommand(threadId, opts)}\`, or cancel it with \`cafe cancel ${threadId}\`.`;
   if (reason === "timeout") {
     throw new Error(`gave up waiting on thread ${threadId} after ${Math.round((opts.timeoutMs ?? 0) / 1000)}s, but it is waiting for your answer:\n${lines}\n${tail}`);
   }
@@ -285,6 +294,10 @@ async function followStream(
   else signal.addEventListener("abort", () => stop.abort(), { once: true });
   let status = "unknown";
   let closedOrder: string | undefined;
+  /** #336: the followed close's historical count; an earlier turn's close never sets it. */
+  let closeLinkedOpen: number | undefined;
+  // The Order whose close ends this follow: explicit --order, else the Thread's latest name.
+  const targetOrderId = opts.orderId ?? detail?.meta.orderId;
   const repliesByOrder = new Map<string, unknown[]>();
   state.currentOrderId = detail?.meta.orderId;
   const stopWatching = watchClarifications(threadId, opts, deps, state, signal, detail?.meta.orderId);
@@ -314,6 +327,9 @@ async function followStream(
       if (env.event.type === "order.closed") {
         status = env.event.status;
         closedOrder = env.orderId;
+        // #336: the count is evidence only for the Order this wait follows. Earlier turns are
+        // replayed for context; their close counts must not annotate this Order's result.
+        closeLinkedOpen = !targetOrderId || env.orderId === targetOrderId ? env.event.linkedOpen : undefined;
       }
       if (!deps.jsonOut && !opts.quiet && env.event.type !== "order.closed") {
         const line = deps.describe(env, agents);
@@ -395,9 +411,16 @@ async function followStream(
   if (deps.jsonOut) deps.log(JSON.stringify({ threadId, status: displayedStatus, ...(displayedStatus !== status ? { orderStatus: status } : {}), replies, ...(reports.length ? { reports } : {}), ...(pending.length ? { pending } : {}), ...(taskStatus ? { taskStatus } : {}), ...(opts.warnings?.length ? { warnings: opts.warnings } : {}) }, null, 2));
   else if (!opts.quiet) {
     for (const report of reports) deps.log(`\n## ${report.from} (result report)\n${report.text}\n`);
-    if (taskStatus === "awaiting_report") deps.log(`… delegated work finished; no result report yet — the front door may still send one: cafe wait ${threadId}`);
+    // #336: the terminal status is unchanged; a positive close-time count is appended as historical
+    // evidence. It never becomes "still running" or a promise that a result will arrive.
+    const closeNote = orderCloseNote(closeLinkedOpen);
+    const statusLine = status !== "unknown" ? `— ${status}${closeNote ? ` (${closeNote})` : ""}` : undefined;
+    if (taskStatus === "awaiting_report") deps.log(`… delegated work finished; no result report yet — the front door may still send one: ${waitCommand(threadId, opts)}`);
     else if (taskStatus === "unknown") deps.log(`? linked task status is unknown while a Host is unavailable`);
-    else if (!pending.length && status !== "unknown") deps.log(`— ${status}`);
+    else if (statusLine && !pending.length) deps.log(statusLine);
+    // The current snapshot may now show the linked tasks running: that is today's state, while the
+    // note stays a fact about the close. Show both rather than letting either replace the other.
+    if (statusLine && closeNote && (pending.length > 0 || taskStatus === "awaiting_report")) deps.log(statusLine);
     for (const child of pending) {
       // r55: repeat a question printed earlier too; the closing lines are what the person reads last.
       if (child.clarification && child.turns === 1) { if (!state.answeredHere?.has(child.threadId)) deps.log(clarificationLines(threadId, child)); }

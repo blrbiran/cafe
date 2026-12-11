@@ -11,6 +11,7 @@ import { dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ulid } from "ulid";
 import { WebSocketServer } from "ws";
+import type { ZodIssue } from "zod";
 import { CreateOrderParams, Methods, PROTOCOL_VERSION, rosterDriftSummary, sameJson, TeamSpec, type ThreadEnvelope } from "@cafe/protocol";
 import { rosterDrift } from "./team-drift.ts";
 import { loadTeamMember, readCafeFile } from "@cafe/protocol/cafe-file";
@@ -38,6 +39,28 @@ async function routerModels(search?: string): Promise<string[]> {
 
 /** Barista kinds `cafe barista start --agent` accepts; anything else (a raw `bin`) is refused (#65). */
 const AGENT_NAMES = ["pi", "omp", "codex", "claude"] as const;
+
+/** Keep validation text on one line and within the response budget. */
+function inlineValidationText(value: string, max: number): string {
+  const text = value.replace(/[\s\u0000-\u001f\u007f]+/g, " ").trim();
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+/** #383: expose schema paths and constraints without serializing Zod's raw issue data. */
+function invalidOrderBody(errors: readonly ZodIssue[]) {
+  const issues = errors.slice(0, 8).map((issue) => ({
+    path: inlineValidationText(issue.path.join(".") || "(root)", 80),
+    code: issue.code,
+    // Zod's default enum message includes the rejected input. The schema's options suffice.
+    message: inlineValidationText(issue.code === "invalid_enum_value"
+      ? `Expected ${issue.options.map((option) => `'${option}'`).join(" | ")}`
+      : issue.message, 200),
+  }));
+  const more = errors.length - issues.length;
+  const suffix = more > 0 ? `; and ${more} more issue${more === 1 ? "" : "s"}` : "";
+  const line = issues.map(({ path, message }) => `${path}: ${message}`).join("; ");
+  return { error: "bad_request", message: `${inlineValidationText(line, 512 - suffix.length)}${suffix}`, issues };
+}
 
 /**
  * The UI is a local app: nothing loads from elsewhere, styles are Tailwind classes plus a few inline
@@ -993,7 +1016,7 @@ const ROUTES: Route[] = [
       throw new RpcError("tls_required", "caller credentials require loopback HTTP or Root-CA-verified TLS");
     }
     const parsed = CreateOrderParams.safeParse(await readJson(req));
-    if (!parsed.success) throw new RpcError("bad_request", parsed.error.message);
+    if (!parsed.success) return send(res, 400, invalidOrderBody(parsed.error.issues));
     const ownerKey = req.headers["x-cafe-order-owner"];
     const connectorKey = req.headers["x-cafe-connector-key"];
     if (typeof ownerKey !== "string" && typeof connectorKey !== "string") {

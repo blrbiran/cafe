@@ -124,8 +124,7 @@ describe("daemon stop/restart only touch this CAFE_HOME's daemon (#88)", () => {
 // the write paths that never called `ensureDaemon()`) inherits it. These cases use a decoy as "some
 // other Home's daemon on the port" and assert nothing was sent to it.
 describe("every CLI request is gated on ownership (#382/#387)", () => {
-  it("status and daemon status refuse an uninitialized home instead of reporting a foreign daemon", async () => {
-    const d = await decoy({ host: "mine", homeId: "0000000000000000", draining: false });
+  it("status and daemon status refuse an uninitialized home", async () => {
     const home = scratch();
     for (const args of [["status"], ["daemon", "status"]]) {
       const r = await cafe(home, ...args);
@@ -133,9 +132,18 @@ describe("every CLI request is gated on ownership (#382/#387)", () => {
       expect(r.stderr).toMatch(/not initialized/);
       expect(r.stdout).not.toMatch(/recent thread/);
     }
-    // Only /api/health probes are allowed through; no snapshot or config read happened.
-    expect(d.hits.every((h) => h.endsWith("/api/health"))).toBe(true);
     expect(existsSync(join(home, "config.yml"))).toBe(false);
+  });
+
+  it("status and daemon status do not report a foreign daemon", async () => {
+    const d = await decoy({ host: "mine", homeId: "0000000000000000" });
+    const home = initHome(d.port);
+    for (const args of [["status"], ["daemon", "status"]]) {
+      const r = await cafe(home, ...args);
+      expect(r.status, args.join(" ")).toBe(1);
+      expect(r.stderr).toMatch(/another CAFE_HOME/);
+    }
+    expect(d.hits).toEqual(["GET /api/health", "GET /api/health"]);
   });
 
   it("daemon drain does not reach another Home's daemon", async () => {
@@ -149,22 +157,34 @@ describe("every CLI request is gated on ownership (#382/#387)", () => {
   it("thread --rm and --abandon-copy do not reach another Home's daemon", async () => {
     const d = await decoy({ host: "mine", homeId: "0000000000000000" });
     for (const flag of ["--rm", "--abandon-copy"]) {
-      const r = await cafe(scratch(), "thread", "01ZZZZZZZZZZZZZZZZZZZZZZZZZ", flag);
+      const r = await cafe(initHome(d.port), "thread", "01ZZZZZZZZZZZZZZZZZZZZZZZZZ", flag);
       expect(r.status, flag).toBe(1);
-      expect(r.stderr).toMatch(/not initialized/);
+      expect(r.stderr).toMatch(/another CAFE_HOME/);
     }
-    expect(d.hits).not.toContain("GET /api/threads/01ZZZZZZZZZZZZZZZZZZZZZZZZZ");
+    expect(d.hits.length).toBeGreaterThan(0);
+    expect(d.hits.every((hit) => hit === "GET /api/health")).toBe(true);
   });
 
   it("config set does not write or reload a home pointed at another daemon", async () => {
     const d = await decoy({ host: "mine", homeId: "0000000000000000" });
     const home = initHome(d.port);
     const before = readFileSync(join(home, "config.yml"), "utf8");
-    const r = await cafe(home, "config", "set", "port", "4799");
+    const r = await cafe(home, "config", "set", "router.model", "test/example");
     expect(r.status).toBe(1);
     expect(r.stderr).toMatch(/another CAFE_HOME/);
     expect(readFileSync(join(home, "config.yml"), "utf8")).toBe(before);
     expect(d.hits).not.toContain("POST /api/reload");
+  });
+
+  it("can save a replacement port without contacting the old port's daemon", async () => {
+    const d = await decoy({ host: "mine", homeId: "0000000000000000" });
+    const home = initHome(d.port);
+    const replacement = d.port === 4799 ? 4800 : 4799;
+    const r = await cafe(home, "config", "set", "port", String(replacement));
+    expect(r.status).toBe(0);
+    expect(r.stdout).toMatch(/restart required/);
+    expect(readFileSync(join(home, "config.yml"), "utf8")).toContain(`port: ${replacement}`);
+    expect(d.hits).toEqual([]);
   });
 
   it("--json carries a machine-readable code (#383)", async () => {
@@ -176,7 +196,7 @@ describe("every CLI request is gated on ownership (#382/#387)", () => {
 
   it("doctor does not report another Home's daemon as this home's", async () => {
     const d = await decoy({ host: "mine", homeId: "0000000000000000" });
-    const home = scratch();
+    const home = initHome(d.port);
     const r = await new Promise<{ status: number | null; stdout: string; stderr: string }>((done) => {
       const p = spawn(process.execPath, [BIN, "doctor"], { cwd: home, env: { ...process.env, CAFE_HOME: home, CAFE_DAEMON: "", CAFE_TOKEN: "" } });
       let stdout = ""; let stderr = "";
