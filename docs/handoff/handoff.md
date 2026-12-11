@@ -264,6 +264,17 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 115 — Dogfooding：安装预检、路由弃权与子单关闭摘要
+
+- **接手。** 先查 `git status --short --branch`、`git log --oneline` 和 `git rev-list --left-right --count main...origin/main`。协议 7、schema 12 不变。源码提交不是运行版本；没有动生产 Home、运行 daemon、npm 或外部台账。
+- **#386 登记预览切片，保持开放。** `daemon install --dry-run` 复用真实安装的作业归属分类，无凭据地检查 Home 的本机端口，不探测 `CAFE_DAEMON` 覆盖目标，不转发 `CAFE_TOKEN`，不创建定义、配置或作业锁。拒绝 `foreign`/`unknown` 作业，以及成功回答 health 但 `homeId` 外来或缺失的 daemon；没有取得健康回执不等于证明该端口空闲，仍查作业。已有作业不再展示首次启用命令。隔离 fake manager、双端口 decoy 和 update 回归给出证据。原先失败后只回写 `mode` 的试验未合入；本轮不宣称配置、服务定义或运行态恢复。下一步按[独立评审后的恢复规格](../specs/cafe-service-install-recovery.md)先钉住真实停机、待启动与连续租约，再持证补偿普通 launchd/systemd 安装；与 #319 B2 独立计证。
+- **#331 可安排复测。** 有候选时，模型显式 `abstain` 是零目标、零分配、零派送；畸形输出走明确记录的规则回退，不是偷偷选首个候选。复测两类 JSON、正常分片、显式目标、前门与通知中断恢复。只有完整的机械两分句可作为模型变体发送，否则送共享正文。协议 7 旧 Edge 仍零投递但可能保留旧不可用分类；新 Edge 应显示准确原因。未跑付费模型。#333 的负载信号、#334 的排队/缓存及 #332 的 collect 策略未改。[规格](../specs/cafe-router-abstention.md)
+- **#388/#389 登记行为与提示词切片。** 摘要从已有索引取精确 parent Order 的关闭事件，能核实子单来源才显示；结构化旧答引用保留，文本不把它重引成新证据。测试两个子单跨独立 tick、父单新答、无父回复的卡片及查询计划。不是事件逐条交付，同毫秒游标、旧客户端与跨 Host 缺证据的界限见[规格](../specs/cafe-observer-digest-child-closure.md)。#389 只改提示词：编排者不把未核实的差异当事实，成员回执标注版本、快照时间和未核验项。未新增模型回合或强制跑全量；用真实团队同 brief 复测，不当作模型遵循已验收。
+- **#376 保持 P0 开放。** [恢复前置证据规格](../specs/cafe-legacy-order-mutation-readiness.md)已独立评审。下一步需操作者提供并授权两份闭库、已 checkpoint 的独立副本，以及能连回历史创建者/所有者的同期证据。现有对账工具不证明同 ID 内容一致、不认证发出者，须记 source snapshot、peer 和 log identity；转交摘要去除本机路径。不改业务库、live ingest 或复制游标，不把仅有计数或空 `skipped` 当修复。
+- **后续优先级。** #335 先给不可恢复原因和安全再授权/释放出口；#341 先证实 runtime 会话与 Host/权威 roster 的绑定边界，不猜 cwd。#304/#332 按已有结果规格另审 exact 跨 Host、显式 collect、延期/报告的取消和重启合同；#344 待 Pi/OMP 独立策略。#364 可复用一致备份原语，别把停机复制当在线备份。#319 不新增 B2 实包、迁移失败保库或隔离证据，接续 Round 113。冻结的低收益性能、去重与测试压缩不重开。
+- **验证。** 最终源码 `npm test -- --maxWorkers=2`：374 个文件、2,305 通过、2 跳过、exit 0。typecheck、Web 类型检查、离线路由 69/69、`git diff --check` 通过。复审新增父卡水位/缺子单证据回归与假令牌探针；未跑付费模型、发布门禁、真实多机或原生安装故障验收。Node 显式启用环境代理时的回环直连未验证，也不把健康探针的无响应当作空闲证明。
+- **台账转交。** #382/#387 只登记 CLI 归属保护；空 Home 配置创建是 README 现有显式行为，不能把没有跨 Home 写等同于零 health 请求/零落盘，端口自救保留。#351/#379/#383/#385 可复测；#356/#374 只登记测试取证；#336/#342/#347/#362/#368/#381/#384 按 Round 114 保留运行版本、实机显示、真实多 Host 与长跑判据。`issuemd check` 为 0 errors、184×W278（本地台账缺配套归档），不要改状态、重建或清空归档标记；由台账维护者恢复权威副本。
+
 ### Round 114 — Dogfooding：Home 归属、恢复证据与用户可见状态
 
 - **接手。** 先查 `git status --short --branch` 与 `git log --oneline`，对照本节和 Round 113。协议 7、schema 12。外部 dogfooding 台账保持只读；本节提供复测与更新建议。不要把已合并的源码当作生产运行版本。
