@@ -65,7 +65,8 @@ npm workspaces, TypeScript run directly by Node ≥ 22.18 (type stripping, no bu
 | `packages/cli/src/main.ts` | The `cafe` command. New: `init`, `doctor`, `extension install|status|uninstall`, `router models|set|status|apply`, `host rename|alias`, `agent rename|alias`, `daemon rename|restart`, `connect`, `root test`, `tail`, **`config diff|apply`**, **`commands status|install|uninstall`**, **`ask --attach`, `thread --download`**; help has a Quick start; unknown commands fail even with `--help` |
 | `packages/cli/src/commands.ts` | Slash-command entry points: `cafe commands status` (pi/omp extension, Claude plugin + `/cafe-ask`, Codex `$cafe`), installs `~/.claude/commands/cafe-ask.md` with a marker, refuses to overwrite a person's file unless `--force`, uninstall only removes its own file |
 | `packages/cli/src/init.ts`, `doctor.ts`, `extension.ts`, `errors.ts` | Guided `.cafe` creation; health checks; pi/omp extension install/status; daemon API error formatting |
-| `packages/cli/src/service.ts` | launchd plist / systemd unit generation and (un)install; `servicePath()` drops temp and per-terminal shim dirs (cmux) from the service PATH; `startInstalledService()` |
+| `packages/cli/src/service.ts` | launchd plist / systemd unit generation and (un)install; `servicePath()` drops transient PATH entries; `startOrRunDaemon` holds the job lock through the start decision and spawn. |
+| `packages/cli/src/service-job.ts` | OS job lock and four-state readback. Linux `ExecStart` and `Environment` use typed D-Bus properties. Unknown jobs refuse managed mutation and detached startup, with the established no-user-bus exception. |
 | `scripts/perf-tls.ts` | `npm run perf:tls`: TLS vs plaintext round trip / new connection on one scratch Root (report, not a gate; #61) |
 | `scripts/build-release.mjs` | esbuild → `release/` (publishable package `@blrbiran/cafe`), see `docs/specs/v2-7-publishing.md` |
 | `scripts/test-release.mjs` | `npm run test:release`: pack, install into a temp prefix, smoke-test the installed `cafe` (no model; includes `cafe mcp` and a supervised Codex Barista on the fake app-server). Run before every publish |
@@ -262,6 +263,16 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 ## 5. Waiting on the user (start the next session here)
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
+
+### Round 113 — #319 v21：Linux 作业读回与 B2 实施边界
+
+- **接手。** 读 [v21 收口总纲](../superpowers/specs/2026-12-11-cafe-architecture-master-plan-v21-design.md)、[B2 实施规格](../superpowers/specs/2026-12-11-cafe-v21-b2-implementation-design.md) 和 [控制记录试验计划](../superpowers/plans/2026-12-11-cafe-v21-b2-control-record.md)。用 `git status --short --branch` 和 `git log --oneline --grep '#319'` 核对现场。协议 7、schema 12。
+- **部署范围。** B2 首版只覆盖有实证的隔离部署。既有同 UID 安装沿用受监督维护。Linux 与 macOS 的双平台验收仍用于 #319 总体验收。展示短滞后、Connector 迟到报告、零散去重、压缩测试、按文件大小拆分和低收益写侧优化暂缓。
+- **Linux 读回。** `systemctl show` 负责有效状态、单元 ID 和来源；如系标准本地用户 manager、确切单元，`busctl --user --json=short` 读取类型化 `ExecStart` 和 `Environment`。老 busctl 明确不识别选项时尝试完整类型文本。有歧义的路径展开、未识别的定义、缺失状态及漂移拒绝；现有无会话的脱管例外还需相应的 `systemctl` 诊断及磁盘证据。systemd 255 原生临时文件作业运行真实 Cafe 源码 daemon，验证作业 PID 与 health 一致、协议 7/schema 12，带空格路径和 Home 读回精确、实际 JSON 与类型文本一致，空参数漂移拒绝、清理后明确不存在。旧版 busctl 选项错误使用合成夹具，未宣称老发行版实机验收。
+- **B2 实施与试验。** 独立评审要求同时验证实际监听和同 boot 快照、写者确证退出与连续持租约、Home 外登记锚点、管理 loopback 隔离、已知 job 的待启动与状态证据，以及可信包的能力声明。补进规格，并新增测试专用跨进程试验。在 rename 前、rename 后目录同步前及同步后 ACK 前分别中止子进程，验证持有时第二个写者被拒、退出后可重取租约、接手者读回完整记录。该试验不证明断电持久性和真实包交接。
+- **升级试验未晋级。** `round-113-b2-experiment` 是未发布的本地探索，含 CLI 恢复标记与 PID 检查。直接 `daemon run` 与自动拉起可绕过该 CLI 层，独立快照也没有同 boot 证明，不将这两条写入交付或验收证据。下一片先落实受控登记锚点、认证管理入口、不可变包代际和持租约 SQLite 备份，再联接一次许可、真实候选、激活回执与断线接管。需要取得双 UID 真实旧包及两个原生 manager 的故障验收。
+- **验证。** 最终 `npm test` 368 文件，首跑 2,205 通过、2 跳过、1 间歇：`cli.test.ts` 的观察者描述（#296）在临时目录清理报 `ENOTEMPTY`，单文件重跑 78/78；runner exit 0，0 真实失败。typecheck 通过。原生 Linux 另外确认无持久定义的暂态作业判 `unknown`。这些检查不属于真实包 B2 验收。
+- **Dogfooding 台账建议。** #319 保持进行中，外部台账只读。新增证据是 Linux 结构化读回和 B2 控制记录的隔离断点试验。B2 一次候选许可、同实例端到端就绪、激活、迁移失败保库及旧包权限隔离仍待实包验收。`log-orphan`、Connector 迟到报告、真实第二台 Host 与低收益写侧优化继续延期。
 
 ### Round 112 — #319 v20：启动临界区、macOS 完整参数读回
 

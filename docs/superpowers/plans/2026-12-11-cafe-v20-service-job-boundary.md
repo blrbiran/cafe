@@ -57,7 +57,7 @@
 - [x] 普通启动统一由 `startOrRunDaemon` 决策，作业锁覆盖读回、托管启动或调用同步 spawn。测试分别在读回和 spawn 时取得竞争锁应报忙；外部已持锁时不发 manager 查询。健康等待和 spawn 至子进程领租约的交接分别验收，不扩大本片承诺。
 - [x] macOS 用实际 `launchctl print` 的结构缩进读全量 `arguments`，保留空值、首尾空格。支持的四参数向量要与 plist 全等；真实临时 Cafe 作业验证匹配、定义漂移拒绝与卸载后租约重取，不改固定作业。已加载但缺定义，不得退回手动启动。
 - [x] Linux 旧版与 systemd 257 的明确无用户 bus 兼容只通向普通脱管启动，需要标准会话、两个默认 socket 及定义均缺失，不把不可读改叫 `absent`；在隔离 Linux 实证非标准输运不可达不会 spawn。最终 `npm test` 367 文件、2,184 通过、2 跳过。
-- [ ] Linux 有效 `ExecStart` 不再从显示文本推导 argv。真实暂态 unit 已验证 `busctl --user --json=short` 读出的 `ExecStart` 精确保留空参数与空格；下一片独立核对最低支持版本、同一个 unit 的结构化读回及失败契约。不要静默退回有歧义的文本拆词。
+- [x] Round 113 通过 D-Bus 结构化读取 Linux 有效 `ExecStart` 和 `Environment`，歧义判不可验证。原生 systemd 255 临时文件作业通过精确读回及空参数漂移拒绝。旧版选项错误用合成夹具，旧发行版实机未验。见 [v21 §4](../specs/2026-12-11-cafe-architecture-master-plan-v21-design.md#4-linux-结构化读回设计)。
 
 ### 后续顺序（不在本计划的生产交付范围）
 
