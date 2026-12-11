@@ -46,11 +46,11 @@
 
 **Interfaces:** 复用 `LockedServiceJob.inspect`；服务 manager 的 `start`/`install`/`uninstall`/`retarget` 接收已成功的观察凭证且在同一个 `withServiceJob` 生命周期内执行。普通调用方只在 `absent` 确认后创建脱管启动；`unknown` 和 `foreign` 给显式消息。真实 manager 的错误类型不转成 `absent`。
 
-- [x] red：`install_and_restart_reject_wrong_home_before_any_shutdown` 对错误 Home 或未知身份断言未写 root 配置、未发 shutdown；`manager_start_failure_and_slow_start_never_spawn` 两种匹配作业结果均观察不到脱管进程；`uninstall_preserves_definition_when_stop_unverified`；`retarget_preserves_disabled_state_and_path`；`apply_rejects_foreign_job_before_drain_and_switch`；`apply_handles_failure_after_switch_without_fake_rollback`。保留原来的同 schema 健康回退与手动启动用例，另覆盖首次 install 和 `--dry-run` 无副作用。已由 `tests/service.test.ts`、`tests/service-job.test.ts`、`tests/update.test.ts` 覆盖；`installManagedService` 的 hook 顺序另有单测。
-- [x] 跑 `npx --no-install vitest run tests/service.test.ts tests/service-job-lock.test.ts tests/update.test.ts --maxWorkers=2`，确认新断言命中旧缺口。
-- [x] 锁内绑定预检、写入与服务操作。`install --root` 归属检查在写前；现有实例身份与租约足以证明已停写才继续。仅 “absent” 启动 detached；在 `ensureDaemon` 等到预算用完后显式报未验证。`apply`/`rollback` 在已有 Home 锁中进入作业锁，读回后才停服务或换 `current`，对已发生的外部效果走现有失败处理与状态读回，不用 `throw` 跨过恢复判定，不伪装已具备 B2 停写。Unix 上未证实停止即不改写定义；区分原先启用、运行和重启策略。
-- [x] 上述相关测试、`npm run typecheck` 全绿；在真实 `launchd` / `systemd --user` 的可抛弃 job 分别运行两个不同 Home，加入保留禁用状态、故障下注入、进程退出重取锁实况。集成用真实 Cafe 发布包，不能只用合成 sleep job 或 mock 代替。Linux 实包已跑通 install → 另一 Home 被 foreign 拒绝且原实例仍健康 → uninstall 读回 not-found；macOS 的作业语义由读回单测和上一轮实包作业探针覆盖，未在真实账号上安装单元。
-- [x] 独立代码评审完成；合入前 `npm test` 一次且零真实失败。先展示 staged diff，再提交本两任务共同交付的产物（不单独发布未接线的适配器）；不得移除未获授权的旧作业。#319 保持进行中。评审的调用端阻断项已修；全量门禁见交接。
+- [x] red→green：`install_and_restart_reject_wrong_home_before_any_shutdown`、`manager_start_failure_and_slow_start_never_spawn`、`uninstall_preserves_definition_when_stop_unverified`、`retarget_preserves_disabled_state_and_path`、`apply_rejects_foreign_job_before_drain_and_switch`、`apply_handles_failure_after_switch_without_fake_rollback`。同 schema 健康回退、手动启动、首次 install 与 `--dry-run` 保留。另新增：确认属于其他 Home 的作业不阻止本 Home 手动启动；重启验证 PID 更换；端口上的 daemon homeId 必须属于本 Home；manager 不可读且无定义文件时才允许手动。
+- [x] 观察新增断言红→绿并跑 `npx --no-install vitest run tests/service.test.ts tests/service-job.test.ts tests/service-job-lock.test.ts tests/update.test.ts tests/maintenance-lock.test.ts --maxWorkers=2`：36 项通过；CLI 两项回归与 ownership 8 项另过。
+- [x] 锁内绑定预检、写入与服务操作。`install --root` 归属检查在写前；停写后要求 daemon 写者租约释放才写配置、备份或换 `current`；`ensureDaemon` 托管启动无健康响应时显式报错而不 spawn；`apply`/`rollback` 在 Home 锁内进入作业锁，健康与目标绑定本 Home。未证实停止即不改写定义；Linux 停机中按运行处理；原先禁用但运行中的 unit 更新后显式启动而不启用。仍存普通启动检查到 spawn 的锁隙。
+- [x] 真实平台：隔离 Linux 最终实包通过 install → 另一 Home 被 foreign 拒绝且原实例健康 → uninstall 读回 not-found，以及无托管作业的首次 apply（候选 `daemon run`，协议 7/schema 12）。macOS 仅读回单测与上轮临时作业探针，未在真实账号安装单元；未核对 macOS 参数列表。
+- [x] 合入前在最终工作树跑全量且零真实失败：367 文件、2,173 通过、2 跳过、0 真实失败、0 间歇，exit 0。独立评审的 High 项已逐条处置；剩余 macOS 参数、启动锁隙与完整 B2 仍在本计划之外。代码本地合入、未推送；在剩余边界验收前不把作业互斥或 B2 标为完成。
 
 ### 后续顺序（不在本计划的生产交付范围）
 

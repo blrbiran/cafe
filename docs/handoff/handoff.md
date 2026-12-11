@@ -263,6 +263,16 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 111 — #319 v20：服务作业边界接线（已本地合入，未推送）
+
+- **接手和 Git。** 本地 `main` 已包含 Round 110 证据、作业接线和评审修复；分支 `round-111-b2-jobs` 保留同内容。用 `git log --oneline main..origin/main` 与 `git status` 核对本地/远端差异，不要写死 hash。本轮未推送、未发布、未启用；协议 7、schema 12 不变。先读[作业边界计划](../superpowers/plans/2026-12-11-cafe-v20-service-job-boundary.md)和本节的未验收项。
+- **已实现。** 每 OS 作业一把进程退出即释放的锁，两个 Home 共用同一作业时串行。读回结合磁盘定义与 manager 有效定义：区分缺失、归属本 Home、属于其他 Home、不可验证；核对 Home、加载来源路径、Linux `FragmentPath`/drop-in/`ExecStart`、macOS `path`/`program`。install、uninstall、start、restart、retarget、apply、rollback 接入；普通启动在明确缺失或确认属于其他 Home 时才走手动，manager 错误不冒充缺失。托管启动失败不再脱管回落；手动 restart 等 PID 更换；回退目标未启动时不报已回退。
+- **停写与目标绑定。** install/update 在停写后还要求 daemon 写者租约释放，才写配置、备份或换 `current`；HTTP 静默不算停写。更新在 drain/stop/切换前核对端口上的 daemon `homeId` 属于本 Home，并把健康等待绑定同一 Home。原先禁用的 Linux unit 若在更新前正在运行，更新后显式启动但不改启用状态。卸载在 manager 仍持有作业时保留定义文件。
+- **实包证据。** 最终代码在隔离 Linux 上：Home A 安装后 manager 为 loaded/active/enabled 且 FragmentPath 指向本 Home；Home B 安装被 foreign 拒绝、A 仍健康；A 卸载后文件删除且 `LoadState=not-found`；无托管作业的隔离 Home 完成首次 apply，候选以 `daemon run` 启动（不再由子进程 `daemon start` 重拿 updater 持有的作业锁），health 为协议 7 / schema 12。macOS 只做了读回单测和上一轮的临时作业探针，没有在真实账号上安装或卸载单元。
+- **验证。** 本工作树相关 36 项（service/job/lease/update）、CLI 两项回归、ownership 8 项通过，typecheck 通过。最终全量 `npm test`：367 文件、2,173 通过、2 跳过、0 真实失败、0 间歇，exit 0。修复过程中发现并修掉两个真实回归：确认属于另一 Home 的作业不应阻止本 Home 手动启动；重启后必须验证 PID 更换。
+- **剩余阻断／未验收。** macOS 尚未核对已载入的命令参数（只核对 program、来源 plist 与 Home）。普通启动的作业检查与脱管 spawn 之间仍有锁隙。完整 B2 候选许可、同实例就绪、激活回执竞态、迁移后停写保库均未实现；旧同用户包隔离未验证。基于这些，不宣称作业互斥整体完成，也不宣称写路径或 B2 完成；代码已本地合入，但未推送、未启用。
+- **Dogfooding 台账建议。** #319 继续进行。登记本轮为服务作业互斥的分支实现与隔离 Linux 实包证据，不标「跨 Home 作业互斥」整体完成，也不标 B2。C1、A0、A1、B1a、B1b、C2 原验收不变；展示短滞后未上线，`log-orphan` 仍为基线间歇，Connector 迟到报告、真实第二台 Host 与低收益写侧细抠继续延期。
+
 ### Round 110 — #319 v20：双平台实包基线与候选启动审计
 
 - **接手。** 先读 [B2 规格 §5–6](../superpowers/specs/2026-12-11-cafe-v20-b2-rollout-design.md#5-round-110-双平台实进程证据仍不是-b2-验收) 与[作业边界计划](../superpowers/plans/2026-12-11-cafe-v20-service-job-boundary.md)。先 `git status` 核对本轮本地文档改动；未提交、未推送。协议 7、schema 12 不变。
