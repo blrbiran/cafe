@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { TeamSpec } from "@cafe/protocol";
 import { FAST, SHORT, barista, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
@@ -9,6 +10,37 @@ import { randomBytes } from "node:crypto";
 // to its clarification was keyed on the old agentId, so it became a permanent `requester_offline`
 // even though the same member (team/channel/name) was back online.
 const cleanup = useCleanup();
+
+function seedLegacyDelivery(d: Awaited<ReturnType<typeof startDaemon>>, parent: { threadId: string; orderId: string }, agentId: string, keepAssignment: boolean): void {
+  const store = d.daemon.store;
+  const file = d.daemon.thread(parent.threadId)!.meta.file;
+  const deliveries = () => store.readOrderEvents(file, parent.orderId).filter(({ event }) => event.type === "order.delivered" && event.agentId === agentId);
+  const current = deliveries();
+  expect(current).toHaveLength(1);
+  const { eventId, event } = current[0]!;
+  expect(event).toMatchObject({ protectedIdentity: true, assignmentId: expect.any(String) });
+
+  // Change the exact delivery in the scratch database, including its projected query columns.
+  const db = new DatabaseSync(join(d.home, "cafe.db"));
+  try {
+    const assignmentPath = keepAssignment ? "" : ", '$.event.assignmentId'";
+    const assignmentColumn = keepAssignment ? "" : ", assignment_id = NULL";
+    const { changes } = db.prepare(`
+      UPDATE events
+      SET json = json_remove(json, '$.event.protectedIdentity'${assignmentPath}), protected = NULL${assignmentColumn}
+      WHERE event_id = ?
+    `).run(eventId);
+    expect(changes).toBe(1);
+  } finally {
+    db.close();
+  }
+
+  const legacy = deliveries()[0]!;
+  expect(legacy.event).toEqual(keepAssignment ? { type: "order.delivered", agentId, assignmentId: expect.any(String) } : { type: "order.delivered", agentId });
+  expect(store.debugEventsColumns(eventId)).toMatchObject({
+    protected: null, assignment_id: keepAssignment ? expect.any(String) : null,
+  });
+}
 
 describe("a clarification stays answerable after the asker restarts (#208)", () => {
   it("accepts the answer for the restarted member with the same roster identity", async () => {
@@ -87,13 +119,8 @@ describe("a clarification is answerable without protected assignment evidence (#
     await waitFor(async () => (await children()).some((c) => c.clarification), 6000);
     const clarification = (await children()).find((c) => c.clarification)!;
     expect(clarification.clarification!.state).toBe("awaiting");
-    // The observed case: rewrite the parent Thread the way a 2026-11-27 journal looks — the
-    // delivery exists but predates `protectedIdentity`.
-    const detail = (await (await fetch(`http://${d.addr}/api/threads/${parent.threadId}`)).json()) as { meta: { file: string } };
-    const raw = readFileSync(detail.meta.file, "utf8");
-    const legacy = raw.replaceAll(',"protectedIdentity":true', "");
-    expect(legacy).not.toBe(readFileSync(detail.meta.file, "utf8"));
-    writeFileSync(detail.meta.file, legacy);
+    // This delivery predates `protectedIdentity` but still carries its assignment ID.
+    seedLegacyDelivery(d, parent, member.rec.agentId, true);
     // The observed case: the parent Order is already closed by the time the person answers.
     await waitFor(async () => {
       const t = (await (await fetch(`http://${d.addr}/api/threads/${parent.threadId}`)).json()) as { meta: { status: string } };
@@ -173,20 +200,8 @@ describe("a clarification is answerable without protected assignment evidence (#
     const children = async () => (await (await fetch(`http://${d.addr}/api/threads?parent=${parent.threadId}`)).json()) as Child[];
     await waitFor(async () => (await children()).some((c) => c.clarification), 6000);
     const clarification = (await children()).find((c) => c.clarification)!;
-    // Rewrite the parent journal the way a pre-2026-11-28 journal looks: no assignmentId, no
-    // protectedIdentity on the delivery to the asker.
-    const detail = (await (await fetch(`http://${d.addr}/api/threads/${parent.threadId}`)).json()) as { meta: { file: string } };
-    const raw = readFileSync(detail.meta.file, "utf8");
-    // Strip the fields line by line (a plain string replace can leave a trailing comma and break JSON).
-    const legacy = raw.split("\n").map((line) => {
-      if (!line.trim()) return line;
-      try {
-        const row = JSON.parse(line) as { event?: { assignmentId?: string; protectedIdentity?: boolean } };
-        if (row.event) { delete row.event.assignmentId; delete row.event.protectedIdentity; }
-        return JSON.stringify(row);
-      } catch { return line; }
-    }).join("\n");
-    writeFileSync(detail.meta.file, legacy);
+    // This older delivery has neither protected identity nor an assignment ID.
+    seedLegacyDelivery(d, parent, member.rec.agentId, false);
     await waitFor(async () => (await children()).find((c) => c.clarification)?.clarification?.state === "awaiting", 4000);
 
     const answer = await fetch(`http://${d.addr}/api/threads/${parent.threadId}/clarifications/${clarification.threadId}/answer`, {

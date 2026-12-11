@@ -30,16 +30,31 @@ function open(host: string, root = false, home = tempDir(cleanups, `cafe-log-orp
 const texts = (s: Store, threadId: string) => s.readEvents(s.threadFile(threadId, 1)).map((e) => (e.event as { text?: string; type: string }).text ?? e.event.type);
 
 interface Wired { r: LogReceiver; recv: ReturnType<LogReceiver["attach"]>; l: ReturnType<typeof memoryLink>; calls: Array<{ method: string; params: any }>; unresolved: () => number }
+interface ConnectOptions {
+  mode?: LogMode;
+  self?: [string, string];
+  peer?: [string, string];
+  peerKey?: string;
+  retryMs?: number;
+  receiver?: LogReceiver;
+  pastFirstRound?: boolean;
+  beforePrior?: (link: Wired["l"], requestNumber: number) => void;
+}
 
 /** `from` ships its log to `into` over one in-memory connection (`fromRoot`: from the Root "root" to "c1"). */
-function connect(from: Store, into: Store, opts: { mode?: LogMode; self?: [string, string]; peer?: [string, string]; peerKey?: string; retryMs?: number; receiver?: LogReceiver; pastFirstRound?: boolean } = {}): Wired {
+function connect(from: Store, into: Store, opts: ConnectOptions = {}): Wired {
   const mode = opts.mode ?? "fromRoot";
   const l = memoryLink();
   const s = sender(from, opts.self ?? ["root", "root"]);
   from.onCommitted = (journal, relevance) => s.onCommitted(journal, relevance);
   const calls: Wired["calls"] = [];
   l.a.handleSync("log/page", (params, _peer, reply) => { calls.push({ method: "log/page", params }); s.handlePage(l.a, params, reply); });
-  l.a.handleSync("log/prior", (params, _peer, reply) => { calls.push({ method: "log/prior", params }); s.handlePrior(l.a, params, reply); });
+  let priorRequests = 0;
+  l.a.handleSync("log/prior", (params, _peer, reply) => {
+    calls.push({ method: "log/prior", params });
+    opts.beforePrior?.(l, ++priorRequests);
+    s.handlePrior(l.a, params, reply);
+  });
   let unresolved = 0;
   const r = opts.receiver ?? new LogReceiver({
     store: into, apply: logApply(into), wouldOrphan: logWouldOrphan(into), unresolvedOrphan: () => { unresolved++; },
@@ -55,8 +70,28 @@ function connect(from: Store, into: Store, opts: { mode?: LogMode; self?: [strin
   return { r, recv, l, calls, unresolved: () => unresolved };
 }
 
+async function connectDuringRepair(from: Store, into: Store, pieces: number, opts: ConnectOptions = {}): Promise<Wired> {
+  const paused = await new Promise<Wired>((resolve) => {
+    const w = connect(from, into, {
+      ...opts,
+      beforePrior(link, requestNumber) {
+        // The next request crosses the in-memory transport after the previous piece commits.
+        // Hold its reply before the sender can deliver it and advance the repair again.
+        if (requestNumber === pieces + 1) {
+          link.hold();
+          resolve(w);
+        }
+      },
+    });
+  });
+  // A later Store.close() must not be what commits the paused repair's history and mark.
+  expect(into.inTransaction).toBe(false);
+  return paused;
+}
+
 const priors = (w: Wired) => w.calls.filter((c) => c.method === "log/prior");
 const at = (env: ThreadEnvelope, time: number) => ({ ...env, at: time }) as ThreadEnvelope;
+const historyPieces = (s: Store) => texts(s, "T").map((t) => t.split(":")[0]);
 
 /**
  * T on the Root: c1's creation and reply, the Root's replies; the child held it all (its position past
@@ -220,13 +255,12 @@ describe("repair marks (#319 v16 §4.5 rev.9 CRIT-B, N46)", () => {
     const home = tempDir(cleanups, "cafe-log-orphan-crash-");
     let child = open("c1", false, home);
     bigHistory(root, child);
-    let w = connect(root, child);
-    // Cut the connection as soon as the first piece is in (T exists, marked).
-    await waitFor(() => child.threads.exists("T") && child.threadRepairs.count() === 1, 5000);
+    let w = await connectDuringRepair(root, child, 1);
+    expect(historyPieces(child)).toEqual(["order.created", "1"]);
+    expect(child.repairMarked("T")).toBe(true);
     w.r.detach(w.l.b);
-    w.l.a.closed();
+    w.l.a.close();
     // "Crash": nothing more is written; the Store is opened again.
-    await new Promise((r) => setTimeout(r, 20));
     child.close();
     child = open("c1", false, home);
     expect(child.repairMarked("T")).toBe(true);
@@ -240,10 +274,9 @@ describe("repair marks (#319 v16 §4.5 rev.9 CRIT-B, N46)", () => {
     const root = open("root", true);
     const child = open("c1");
     bigHistory(root, child);
-    const a = connect(root, child);
-    // A is mid-repair: its first piece (the creation) and its mark are in; its answers are held.
-    await waitFor(() => child.threads.exists("T") && child.threadRepairs.count() === 1, 5000);
-    a.l.hold();
+    const a = await connectDuringRepair(root, child, 1);
+    expect(historyPieces(child)).toEqual(["order.created", "1"]);
+    expect(child.repairMarks()).toEqual([{ threadId: "T", peer: "root", mode: "fromRoot" }]);
     // B (another peer) sends a row of T and has none of T's history.
     const b = memoryLink();
     b.a.handleSync("log/page", (params, _p, reply) => reply({ gen: params.gen, id: "LB", after: params.after, upTo: Math.max(params.after, 1), entries: params.after < 1 ? [{ pos: 1, originHost: "c2", originSeq: null, env: at(replied("T", "c2", "from b"), Date.now() + 2000) }] : [], done: true }));
@@ -282,10 +315,11 @@ describe("repair marks (#319 v16 §4.5 rev.9 CRIT-B, N46)", () => {
     const root = open("root", true);
     const child = open("c1");
     bigHistory(root, child);
-    const w = connect(root, child);
-    await waitFor(() => priors(w).length >= 2 && child.threadRepairs.count() === 1, 5000);
+    const w = await connectDuringRepair(root, child, 2);
+    expect(historyPieces(child)).toEqual(["order.created", "1", "2"]);
+    expect(child.repairMarked("T")).toBe(true);
     w.r.detach(w.l.b);
-    w.l.a.closed();
+    w.l.a.close();
     const again = connect(root, child, { receiver: w.r });
     await waitFor(() => texts(child, "T").includes("new") && again.recv.state === "live", 10_000);
     expect(again.calls[0]!.method).toBe("log/prior");
@@ -495,20 +529,22 @@ describe("a crash in the middle of a repair, then a role swap (#319 v16 §4.5 re
     c1.appendEvent(c1.threadFile("T", 1), at(created("T", "c1"), 1));
     c1.deleteThreads([c1.threads.get("T")!]);
     commit(p, at(replied("T", "root", "new"), Date.now() + 1000));
-    let w = connect(p, c1, { mode: "fromChildPlain", self: ["root", "root"], peer: ["c1", "c1"], peerKey: "root" });
-    await waitFor(() => c1.threads.exists("T") && c1.threadRepairs.count() === 1, 5000);
+    const w = await connectDuringRepair(p, c1, 1, { mode: "fromChildPlain", self: ["root", "root"], peer: ["c1", "c1"], peerKey: "root" });
+    expect(historyPieces(c1)).toEqual(["order.created", "1"]);
     expect(c1.repairMarks()).toEqual([{ threadId: "T", peer: "root", mode: "fromChildPlain" }]);
     // Crash mid-repair: the connection drops, nothing more is written, the Store opens again.
     w.r.detach(w.l.b);
-    w.l.a.closed();
-    await new Promise((r) => setTimeout(r, 20));
+    w.l.a.close();
     c1.close();
     c1 = open("c1", false, home);
+    expect(c1.repairMarks()).toEqual([{ threadId: "T", peer: "root", mode: "fromChildPlain" }]);
     // Roles swap: P is the Root now and c1 reads it `fromRoot`.
-    w = connect(p, c1, { mode: "fromRoot", self: ["root", "root"], peer: ["c1", "c1"], peerKey: "root" });
-    await waitFor(() => texts(c1, "T").includes("new") && w.recv.state === "live", 10_000);
-    expect(texts(c1, "T").map((t) => t.split(":")[0])).toEqual(["order.created", "1", "2", "3", "4", "5", "new"]);
+    const again = connect(p, c1, { mode: "fromRoot", self: ["root", "root"], peer: ["c1", "c1"], peerKey: "root" });
+    expect(c1.repairMarks()).toEqual([{ threadId: "T", peer: "root", mode: "fromRoot" }]);
+    await waitFor(() => texts(c1, "T").includes("new") && again.recv.state === "live", 10_000);
+    expect(historyPieces(c1)).toEqual(["order.created", "1", "2", "3", "4", "5", "new"]);
     expect(c1.threadRepairs.count()).toBe(0);
-    expect(priors(w).every((c) => c.params.mode === "fromRoot")).toBe(true);
+    expect(priors(again).length).toBeGreaterThan(0);
+    expect(priors(again).every((c) => c.params.mode === "fromRoot")).toBe(true);
   });
 });
