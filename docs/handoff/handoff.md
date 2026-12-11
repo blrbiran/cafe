@@ -263,6 +263,15 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 109 — #319 v20：B2 部署边界与实况探针
+
+- **接手。** 先读 [Round 108](#round-108--319-v20home-变更互斥协议契约与升级接管边界)、[v20 §8](../superpowers/specs/2026-12-10-cafe-architecture-master-plan-v20-design.md#8-round-108-取舍与完成条件) 与 [B2 上线边界](../superpowers/specs/2026-12-11-cafe-v20-b2-rollout-design.md)。核对当前分支、工作树和 `git rev-list --left-right --count main...origin/main`；交接不是运行版本。协议 7、schema 12 不变。
+- **设计取舍。** 保留现有 `launchd` label/`systemd --user` unit，按实际作业身份互斥，同一作业不随 Home 分锁。新版合作服务入口与遗留入口的 OS 权限隔离分别验收。先做受控部署证据和可独立验证的作业边界，不因隔离目录、短期 SQLite 锁或活端口宣布连续停写。候选必须按一次启动许可和同实例就绪交接；不发布简化 B2a。
+- **本轮探针。** Node 24.22.3 的模块级 `node:sqlite.backup()` 在合成 WAL 源库生成可只读重开的备份，`quick_check=ok`；保留备份时 schema/已提交行，不含之后的源库写入。macOS 的唯一临时 `launchd` 作业验证了 bootstrap、运行态 PID 和 bootout 后读回不存在；未触及实际 Cafe 作业。Linux 本地 Docker 端点无 socket；未取得真实 `systemd --user` 或双 OS 主体的实包证据。
+- **验证与待验收。** service/update/maintenance-lock 19/19，typecheck 通过。全量 `npm test` 首轮 365 文件，2,153 通过、2 跳过、2 失败；`v4-31-cli`（临时目录清理 `ENOTEMPTY`）与 `clarification-restart`（重启后的旧澄清断言）均在单独重跑时通过，runner 最终 exit 0、真实失败 0、间歇 2。此次没有 `log-orphan` 失败，不是修复证据。部署身份隔离、跨 Home 作业互斥、完整 B2 和迁移后失败停写仍未验收。现有生产 Home、服务、库和包未改。
+- **下一片。** 作业独立评审发现 install 预先写配置及跨 Home 误关停、普通启动超时后脱管回落、切换后 retarget 失败和 Linux 启用状态等调用方问题。另一次独立核对确认候选闸门、回执置换与目录同步间的中断、手动候选激活前后不同存活契约都需实包证据。已补进规格；按[作业边界计划](../superpowers/plans/2026-12-11-cafe-v20-service-job-boundary.md)先取得 Linux 真实有效定义样本，再成套收敛调用端。没有产品实现，不将半接线的作业锁或代际启动守卫进产品。
+- **Dogfooding 台账建议。** #319 保持进行中，外部台账不改。已交付证据仍按 Round 108：C1、A0、A1、B1a、B1b 四入口、C2；整体写路径优化不标完成。列表/快照短滞后获准但未上线；详情、精确 Order、权限、澄清、取消和恢复继续读已提交事实。`log-orphan` 保留基线间歇记录，Connector 迟到报告、真实第二台 Host 和其他专项继续延期。
+
 ### Round 108 — #319 v20：Home 变更互斥、协议契约与升级接管边界
 
 - **接手。** 先读 [v20 总纲 §8](../superpowers/specs/2026-12-10-cafe-architecture-master-plan-v20-design.md#8-round-108-取舍与完成条件)，核对 `git log --oneline --grep '#319'` 和 `git rev-list --left-right --count main...origin/main`。协议 7、schema 12。C1、A0、A1 和 B1a 的原验收见下节。
