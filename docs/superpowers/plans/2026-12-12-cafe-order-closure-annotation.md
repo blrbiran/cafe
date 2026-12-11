@@ -22,7 +22,7 @@ A previous turn's close cannot leak into a later turn. The closure snapshot is a
 
 **Files:** `packages/cli/src/context.ts`, `packages/cli/src/follow.ts`, optional small helper `packages/cli/src/order-close-note.ts`, `tests/cli-follow.test.ts` or a focused new test. Read before touching `groups/core.ts`; this slice does not expand daemon result fields.
 
-- [ ] Add a test with a committed close carrying `linkedOpen: 2`; output contains a historical qualifier and the same terminal status. Add a prior-turn close and matching-report case.
-- [ ] Run the focused tests and see the missing annotation fail.
-- [ ] Implement annotation only for matching closes with positive counts. Use an exact follow-up selector in new follow advice when one is given.
-- [ ] Run focused CLI follow/ownership/render tests. Review the diff before grouping the commit.
+- [x] Add `tests/cli-order-close-annotation.test.ts` for a close with `linkedOpen: 2`, a prior turn and a matching report.
+- [x] Run the focused test before the helper exists; verify the missing annotation is detected.
+- [x] Implement annotation for matching closes with positive counts. Preserve the exact Order in follow and cancellation advice.
+- [x] Verify the CLI follow, ownership and rendering tests; review the diff before the commit.

@@ -25,7 +25,7 @@ Use SQLite read-only and explicit closed snapshots. Preserve case-sensitive exac
 
 **Files:** Create `scripts/legacy-history-evidence.ts` and `tests/legacy-history-evidence.test.ts`. Export `compareLegacyHistory(sourceFile, receiverFile, threadId, orderId, peer)` and accept those five arguments from the script entry. Use `events`, `deleted_threads`, `log_received` and `kv` when relevant, with parameterized queries. Name missing IDs and source positions using stable order, bounded by an explicit exact-Order row count limit. Report an unavailable cursor when it cannot be associated unambiguously. Compare creation payload via `canonicalJson` on the `event` body only, while reporting `host` mismatch and host-ID evidence separately as uncertainty rather than accepting it. Decline to classify duplicates of competing creations as a trusted match. Use the existing repo tests for Node script conventions.
 
-- [ ] Write synthetic tests for remaining IDs below a cursor, divergent creation, differing Thread, tombstone, and byte-identical reruns. Assert neither file changes.
-- [ ] Observe the tests fail before implementation.
-- [ ] Implement script and validated CLI arguments. Document the input snapshots and output limitations in the command help.
-- [ ] Run `npx --no-install vitest run tests/legacy-history-evidence.test.ts --maxWorkers=1` and `npm run typecheck`.
+- [x] Exercise missing IDs below a cursor, divergent creation, a differing Thread, tombstone, and byte-identical reruns on synthetic snapshots. Assert neither file changes.
+- [x] Observe the wrong classification of arbitrary differing IDs before requiring the actual `<orderId>:created` shape.
+- [x] Implement the script, validate arguments and document input/output limitations in `--help`.
+- [x] Run `npx --no-install vitest run tests/legacy-history-evidence.test.ts --maxWorkers=1` and `npm run typecheck`. The apply stage remains out of scope.
