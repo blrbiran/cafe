@@ -265,21 +265,21 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 ### Round 112 — #319 v20：启动临界区、macOS 完整参数读回
 
-- **接手。** `round-112-start-boundary` 留有本轮代码、测试和文档的工作树改动，未新提交、未合入、未推送。先查 `git status --short --branch` 和 `git log --oneline main..HEAD`。本轮开始时本地 `main` 与本机 `origin/main` 已包含 Round 111 基线；不要复用上一轮的领先计数。协议 7、schema 12 不变。
+- **接手。** 本轮代码、测试与文档已合入本地 `main` 并推送 `origin main`，分支 `round-112-start-boundary` 保留同内容。先查 `git status --short --branch` 和 `git log --oneline --grep '#319'` 核对现场，不写死 hash。协议 7、schema 12 不变。建议下一片先用 `superpowers:brainstorming` 收敛 Linux 结构化读回方案，实现用 `superpowers:test-driven-development`，收尾用 `superpowers:verification-before-completion`；台账改动只走 `issuemd`。
 - **已实现。** `startOrRunDaemon` 统一普通启动路径，在同一作业锁内读回并执行托管启动或同步调用脱管 spawn；测试在 manager 查询和 spawn 两处都尝试争用同一锁，持锁竞争时不发查询也不 spawn。释放锁后才等健康；从 spawn 到新进程领写者租约的交接不属于此证明。已加载但定义文件缺失直接拒绝脱管；Linux 仅对明确缺无标准用户会话、默认 socket 和定义均不存在的情况保留手动兼容，不给安装、卸载、retarget 或升级授权。
 - **读取与实况。** macOS 只接受支持的 `node + cafe.js + daemon run` 完整向量，与磁盘 `ProgramArguments` 逐一比较；保留空参数、空格，不把结构缩进当数据。实际 `launchd` 下用唯一临时标签运行真实 Cafe 源码入口：含空格 Home、作业 PID 与 health 一致、参数漂移拒绝且零脱管回落、卸载读回缺失且租约可重取；未碰固定生产作业。在隔离 Linux 原生 manager，读回从明确缺失转为输运不可达时拒绝手动回落。合成回归覆盖 systemd 旧版及 257 的缺会话诊断；没有在原生 257 跑实包。
 - **验证。** 独立评审的参数空白、systemd 257、锁测试假阳性均已处置。最终 typecheck、关联 54 项通过；`npm test` 367 文件，2,184 通过、2 跳过、exit 0；`git diff --check` 通过。原生探针与模拟测试不算 B2 故障演练。
 - **下一片。** Linux 有效 `ExecStart` 尚依赖文本拆词。已用唯一暂态 unit 验证 `busctl --user --json=short` 的 D-Bus `ExecStart` 可保留带空格与空参数；先把结构化读取、旧系统支持和不可验证分支做成同一适配器，别继续补正则。然后在确认退出、持有原写者租约和目标实例匹配的基础上做 B2：一次许可、同实例就绪、回执/断线与迁移后保库。旧包隔离和真实接单仍待独立验收。不自动迁普通同 UID 安装；若要求首版必须覆盖这类安装，另定身份迁移和工作目录、凭据、自启动兼容范围。
 - **Dogfooding 台账建议。** #319 保持进行中，外部台账只读。沿用 C1、A0、A1、B1a、B1b、C2 原验收。新增 macOS 完整参数归属与启动检查至 spawn 互斥的证据，不标整体作业互斥、B2 或写路径优化完成。列表/快照短滞后仍未上线；`log-orphan`、Connector 迟到报告、真实第二台 Host 和低收益细抠继续延期。
 
-### Round 111 — #319 v20：服务作业边界接线（已本地合入，未推送）
+### Round 111 — #319 v20：服务作业边界接线（已随 Round 112 一起推送）
 
-- **接手和 Git。** 本地 `main` 已包含 Round 110 证据、作业接线和评审修复；分支 `round-111-b2-jobs` 保留同内容。用 `git log --oneline main..origin/main` 与 `git status` 核对本地/远端差异，不要写死 hash。本轮未推送、未发布、未启用；协议 7、schema 12 不变。先读[作业边界计划](../superpowers/plans/2026-12-11-cafe-v20-service-job-boundary.md)和本节的未验收项。
+- **接手和 Git。** 本地 `main` 已包含 Round 110 证据、作业接线和评审修复；分支 `round-111-b2-jobs` 保留同内容。用 `git log --oneline main..origin/main` 与 `git status` 核对本地/远端差异，不要写死 hash。代码已推送，但未发布、未启用；协议 7、schema 12 不变。先读[作业边界计划](../superpowers/plans/2026-12-11-cafe-v20-service-job-boundary.md)和本节的未验收项。
 - **已实现。** 每 OS 作业一把进程退出即释放的锁，两个 Home 共用同一作业时串行。读回结合磁盘定义与 manager 有效定义：区分缺失、归属本 Home、属于其他 Home、不可验证；核对 Home、加载来源路径、Linux `FragmentPath`/drop-in/`ExecStart`、macOS `path`/`program`。install、uninstall、start、restart、retarget、apply、rollback 接入；普通启动在明确缺失或确认属于其他 Home 时才走手动，manager 错误不冒充缺失。托管启动失败不再脱管回落；手动 restart 等 PID 更换；回退目标未启动时不报已回退。
 - **停写与目标绑定。** install/update 在停写后还要求 daemon 写者租约释放，才写配置、备份或换 `current`；HTTP 静默不算停写。更新在 drain/stop/切换前核对端口上的 daemon `homeId` 属于本 Home，并把健康等待绑定同一 Home。原先禁用的 Linux unit 若在更新前正在运行，更新后显式启动但不改启用状态。卸载在 manager 仍持有作业时保留定义文件。
 - **实包证据。** 最终代码在隔离 Linux 上：Home A 安装后 manager 为 loaded/active/enabled 且 FragmentPath 指向本 Home；Home B 安装被 foreign 拒绝、A 仍健康；A 卸载后文件删除且 `LoadState=not-found`；无托管作业的隔离 Home 完成首次 apply，候选以 `daemon run` 启动（不再由子进程 `daemon start` 重拿 updater 持有的作业锁），health 为协议 7 / schema 12。macOS 只做了读回单测和上一轮的临时作业探针，没有在真实账号上安装或卸载单元。
 - **验证。** 本工作树相关 36 项（service/job/lease/update）、CLI 两项回归、ownership 8 项通过，typecheck 通过。最终全量 `npm test`：367 文件、2,173 通过、2 跳过、0 真实失败、0 间歇，exit 0。修复过程中发现并修掉两个真实回归：确认属于另一 Home 的作业不应阻止本 Home 手动启动；重启后必须验证 PID 更换。
-- **剩余阻断／未验收。** macOS 尚未核对已载入的命令参数（只核对 program、来源 plist 与 Home）。普通启动的作业检查与脱管 spawn 之间仍有锁隙。完整 B2 候选许可、同实例就绪、激活回执竞态、迁移后停写保库均未实现；旧同用户包隔离未验证。基于这些，不宣称作业互斥整体完成，也不宣称写路径或 B2 完成；代码已本地合入，但未推送、未启用。
+- **剩余阻断／未验收。** macOS 完整参数核对与普通启动的锁隙已在 Round 112 处置；仍缺 Linux 结构化 `ExecStart`。完整 B2 候选许可、同实例就绪、激活回执竞态、迁移后停写保库均未实现；旧同用户包隔离未验证。基于这些，不宣称作业互斥整体完成，也不宣称写路径或 B2 完成；代码已推送，但未发布、未启用。
 - **Dogfooding 台账建议。** #319 继续进行。登记本轮为服务作业互斥的分支实现与隔离 Linux 实包证据，不标「跨 Home 作业互斥」整体完成，也不标 B2。C1、A0、A1、B1a、B1b、C2 原验收不变；展示短滞后未上线，`log-orphan` 仍为基线间歇，Connector 迟到报告、真实第二台 Host 与低收益写侧细抠继续延期。
 
 ### Round 110 — #319 v20：双平台实包基线与候选启动审计
