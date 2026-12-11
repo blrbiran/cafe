@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { acquireSidecarLock } from "../../daemon/src/writer-lease.ts";
 
 /**
@@ -95,19 +95,142 @@ type Manager =
 
 const xmlUnescape = (s: string) => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, "\"").replace(/&apos;/g, "'").replace(/&amp;/g, "&");
 
-/** systemd and the generated unit may quote a whole assignment; a value may contain spaces. */
-function parseEnvironment(text: string): Array<[string, string]> {
-  const entries: Array<[string, string]> = [];
-  for (const part of text.replace(/^"(.*)"$/s, "$1").split(/(?=\b[A-Za-z_][A-Za-z0-9_]*=)/)) {
-    const at = part.indexOf("=");
-    if (at <= 0) continue;
-    const key = part.slice(0, at).trim();
-    let value = part.slice(at + 1).trim();
-    value = value.replace(/^"/, "").replace(/"$/, "");
-    value = value.replace(/\\x([0-9a-fA-F]{2})/g, (_, hex) => String.fromCharCode(Number.parseInt(hex, 16))).replace(/\\(["\\])/g, "$1");
-    entries.push([key, value]);
+/** Tokenize the supported quoted strings without losing empty arguments or literal escapes. */
+function readWords(text: string): string[] | undefined {
+  const words: string[] = [];
+  const token = /[ \t]*(?:"((?:[^"\\]|\\.)*)"|([^\s"'\\]+))(?=[ \t]|$)/y;
+  text = text.trim();
+  while (token.lastIndex < text.length) {
+    const match = token.exec(text);
+    if (!match) return undefined;
+    let valid = true;
+    const value = match[1]?.replace(/\\(x[\da-fA-F]{2}|.)/g, (_, escape: string) => {
+      if (escape === '"' || escape === "\\") return escape;
+      if (escape === "s") return " ";
+      if (/^x[0-7][\da-fA-F]$/.test(escape)) return String.fromCharCode(Number.parseInt(escape.slice(1), 16));
+      valid = false;
+      return "";
+    }) ?? match[2]!;
+    if (!valid || /[\x00-\x1f\x7f�]/.test(value)) return undefined;
+    words.push(value);
   }
-  return entries;
+  return words;
+}
+
+function readEnvironment(entries: string[]): { home?: string; path?: string } {
+  let home: string | undefined;
+  let path: string | undefined;
+  for (const value of entries) {
+    if (value.startsWith("CAFE_HOME=")) home = value.slice("CAFE_HOME=".length);
+    if (value.startsWith("PATH=")) path = value.slice("PATH=".length);
+  }
+  return { home, path };
+}
+
+const assignment = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const linuxServiceKeys = new Set(["Type", "ExecStart", "Environment", "Restart", "RestartSec", "StandardOutput", "StandardError"]);
+
+function supportedDaemonArgv(argv: string[] | undefined): argv is string[] {
+  return !!argv && argv.length === 4 && !!argv[0] && !!argv[1] && argv[2] === "daemon" && argv[3] === "run";
+}
+
+/** Read only the single-service grammar Cafe writes. Do not infer ownership from another section. */
+function readLinuxDisk(raw: string): { home: string; path?: string; argv: string[] } | undefined {
+  let section: string | undefined;
+  let argv: string[] | undefined;
+  let entries: string[] = [];
+  for (const rawLine of raw.split("\n")) {
+    const line = rawLine.trim();
+    if (!line || /^[#;]/.test(line)) continue;
+    if (line.endsWith("\\")) return undefined;
+    if (/^\[[^\]]+\]$/.test(line)) {
+      section = line;
+      continue;
+    }
+    if (section !== "[Service]") continue;
+    const equals = line.indexOf("=");
+    const key = line.slice(0, equals).trim();
+    if (equals < 0 || !linuxServiceKeys.has(key)) return undefined;
+    if (key === "ExecStart" || key === "Environment") {
+      const words = readWords(line.slice(equals + 1));
+      if (!words) return undefined;
+      if (key === "ExecStart") {
+        if (argv) return undefined;
+        argv = words;
+      } else if (!words.length) entries = [];
+      else if (!words.every((word) => assignment.test(word))) return undefined;
+      else entries.push(...words);
+    }
+  }
+  const { home, path } = readEnvironment(entries);
+  // ExecStart exposes the pre-expansion vector. The literal-path grammar cannot verify specifiers
+  // or launch-time environment substitutions, even when the manager and disk strings agree.
+  if (!home || !isAbsolute(home) || !supportedDaemonArgv(argv) || !argv.slice(0, 2).every(isAbsolute)) return undefined;
+  if ([...argv, home, path ?? ""].some((value) => /[$%]/.test(value))) return undefined;
+  return { home, path, argv };
+}
+
+/**
+ * The systemd unit name as a D-Bus object path. Every byte that is not ASCII alphanumeric is
+ * escaped as `_xx` (lowercase hex), as is a leading digit; `cafe.service` becomes `cafe_2eservice`.
+ */
+export function unitObjectPath(label: string): string {
+  const escaped = [...Buffer.from(label, "utf8")]
+    .map((byte, i) => (i === 0 ? /[A-Za-z]/ : /[A-Za-z0-9]/).test(String.fromCharCode(byte))
+      ? String.fromCharCode(byte) : `_${byte.toString(16).padStart(2, "0")}`)
+    .join("");
+  return `/org/freedesktop/systemd1/unit/${escaped}`;
+}
+
+const execStartType = "a(sasbttttuii)";
+type EffectiveLinux = { node: string; argv: string[]; environment: string[] };
+
+/** Legacy busctl prints typed, counted values, with eight status fields after argv. */
+function parseBusctlText(lines: string[]): EffectiveLinux | undefined {
+  const exec = readWords(lines[0]!);
+  const env = readWords(lines[1]!);
+  if (!exec || !env || exec[0] !== execStartType || exec[1] !== "1" || env[0] !== "as") return undefined;
+  if (!/^\d+$/.test(exec[3] ?? "") || !/^\d+$/.test(env[1] ?? "")) return undefined;
+  const end = 4 + Number(exec[3]);
+  if (end + 8 !== exec.length || 2 + Number(env[1]) !== env.length) return undefined;
+  if (exec[end] !== "false" || !exec.slice(end + 1, end + 6).every((word) => /^\d+$/.test(word)) ||
+      !exec.slice(end + 6).every((word) => /^-?\d+$/.test(word))) return undefined;
+  const environment = env.slice(2);
+  if (!environment.every((word) => assignment.test(word))) return undefined;
+  return { node: exec[2]!, argv: exec.slice(4, end), environment };
+}
+
+const strings = (value: unknown): value is string[] =>
+  Array.isArray(value) && value.every((item) => typeof item === "string" && !item.includes("�"));
+
+function parseBusctlJson(lines: string[]): EffectiveLinux | undefined {
+  try {
+    const [exec, env] = lines.map((line) => JSON.parse(line));
+    if (exec?.type !== execStartType || !Array.isArray(exec.data) || exec.data.length !== 1) return undefined;
+    const record = exec.data[0];
+    if (!Array.isArray(record) || record.length !== 10 || typeof record[0] !== "string" || !strings(record[1]) || record[2] !== false) return undefined;
+    if (!record.slice(3).every((field, i) => Number.isInteger(field) && (i >= 5 || field >= 0))) return undefined;
+    const environment: unknown = env?.data;
+    if (env?.type !== "as" || !strings(environment) || !environment.every((word) => assignment.test(word))) return undefined;
+    return { node: record[0], argv: record[1], environment };
+  } catch {
+    return undefined;
+  }
+}
+
+function readLinuxEffective(job: ServiceJobIdentity, runner: ServiceJobRunner): EffectiveLinux | { detail: string } {
+  const args = ["get-property", "org.freedesktop.systemd1", unitObjectPath(job.label), "org.freedesktop.systemd1.Service", "ExecStart", "Environment"];
+  const json = runner(["busctl", "--user", "--json=short", ...args]);
+  // An unsupported option is a local parser error. A bus or service error is never a fallback.
+  const legacy = !json.ok && /^(?:busctl: )?(?:unrecognized option ['‘]--json=short['’]|Unknown option --json(?: \(see --help\))?)$/.test(json.stderr.trim());
+  const result = legacy ? runner(["busctl", "--user", ...args]) : json;
+  if (!result.ok) return { detail: result.stderr || "busctl get-property failed" };
+  const lines = result.stdout.trim().split("\n");
+  const effective = lines.length === 2 ? (legacy ? parseBusctlText(lines) : parseBusctlJson(lines)) : undefined;
+  if (!effective?.argv.length || effective.node !== effective.argv[0]) {
+    return { detail: "the effective ExecStart and Environment are not verifiable" };
+  }
+  return effective;
 }
 
 function readDisk(job: ServiceJobIdentity): Disk {
@@ -136,18 +259,9 @@ function readDisk(job: ServiceJobIdentity): Disk {
       path: xmlUnescape(/<key>PATH<\/key>\s*<string>([\s\S]*?)<\/string>/.exec(raw)?.[1] ?? "") || undefined,
     };
   }
-  const declared = /^Environment=(?:"([^"]*)"|(.+))$/gm;
-  let home: string | undefined;
-  let path: string | undefined;
-  for (const match of raw.matchAll(declared)) {
-    for (const [key, value] of parseEnvironment(match[1] ?? match[2] ?? "")) {
-      if (key === "CAFE_HOME") home = value;
-      if (key === "PATH") path = value;
-    }
-  }
-  const exec = /^ExecStart=(.+)$/m.exec(raw)?.[1]?.trim();
-  const tokens = exec ? [...exec.matchAll(/"([^"]*)"|(\S+)/g)].map((m) => m[1] ?? m[2]!) : [];
-  return { kind: "ok", raw, home, path, node: tokens[0], bin: tokens[1] };
+  const definition = readLinuxDisk(raw);
+  if (!definition) return { kind: "unreadable", detail: "the Linux unit is not a supported literal Cafe service definition" };
+  return { kind: "ok", raw, ...definition, node: definition.argv[0], bin: definition.argv[1] };
 }
 
 function launchdArguments(text: string): string[] | undefined {
@@ -182,42 +296,49 @@ function readManager(job: ServiceJobIdentity, runner: ServiceJobRunner): Manager
       drift: false,
     };
   }
-  const props = ["LoadState", "ActiveState", "SubState", "MainPID", "UnitFileState", "FragmentPath", "DropInPaths", "NeedDaemonReload", "Environment", "ExecStart"];
+  if (!standardLinuxBus(job)) return { kind: "failed", detail: "the user service manager address is not the standard local address" };
+  const props = ["Id", "LoadState", "ActiveState", "MainPID", "UnitFileState", "FragmentPath", "DropInPaths", "NeedDaemonReload"];
   const shown = runner(["systemctl", "--user", "show", job.label, "--no-pager", ...props.flatMap((p) => ["-p", p])]);
   if (!shown.ok) return { kind: "failed", detail: shown.stderr || "systemctl --user show failed" };
   const values = new Map<string, string>();
-  for (const line of shown.stdout.split("\n")) {
+  for (const line of shown.stdout.trimEnd().split("\n")) {
     const at = line.indexOf("=");
-    if (at > 0) values.set(line.slice(0, at), line.slice(at + 1));
+    const key = line.slice(0, at);
+    if (at < 1 || values.has(key)) return { kind: "failed", detail: "malformed systemd unit state" };
+    values.set(key, line.slice(at + 1));
   }
-  const load = values.get("LoadState");
-  if (load === "not-found") return { kind: "absent" };
-  if (load !== "loaded") return { kind: "failed", detail: `LoadState=${load ?? "(missing)"}` };
-  let home: string | undefined;
-  let path: string | undefined;
-  for (const [key, value] of parseEnvironment(values.get("Environment") ?? "")) {
-    if (key === "CAFE_HOME") home = value;
-    if (key === "PATH") path = value;
-  }
-  const exec = /path=([^ ;]+).*?argv\[\]=([^;]+)/.exec(values.get("ExecStart") ?? "");
-  const argv = exec ? exec[2]!.trim().split(/\s+/) : [];
-  if (argv.length && (argv[2] !== "daemon" || argv[3] !== "run")) {
-    return { kind: "failed", detail: "ExecStart is not `cafe daemon run`" };
-  }
-  const mainPid = Number(values.get("MainPID") ?? 0);
   const activeState = values.get("ActiveState") ?? "";
+  const pid = values.get("MainPID") ?? "";
+  const reload = values.get("NeedDaemonReload");
+  const mainPid = Number(pid);
+  if (!props.every((key) => values.has(key)) || !/^\d+$/.test(pid) || mainPid > 0xffffffff ||
+      !["active", "reloading", "inactive", "failed", "activating", "deactivating", "maintenance", "refreshing"].includes(activeState) ||
+      (reload !== "yes" && reload !== "no")) {
+    return { kind: "failed", detail: "the systemd unit state is incomplete" };
+  }
+  if (values.get("Id") !== job.label) return { kind: "failed", detail: "systemd loaded an alias or a different unit" };
+  const load = values.get("LoadState");
+  if (load === "not-found" && activeState === "inactive" && mainPid === 0 && !values.get("FragmentPath") && !values.get("DropInPaths") && reload === "no") {
+    return { kind: "absent" };
+  }
+  if (load !== "loaded") return { kind: "failed", detail: `LoadState=${load ?? "(missing)"}` };
+  const effective = readLinuxEffective(job, runner);
+  if ("detail" in effective) return { kind: "failed", detail: `the effective definition is not readable: ${effective.detail}` };
+  const { home, path } = readEnvironment(effective.environment);
+  if (!home || !isAbsolute(home) || /[$%]/.test(home)) return { kind: "failed", detail: "the effective Home is not an absolute literal path" };
   return {
     kind: "loaded",
     home,
     path,
-    node: argv[0],
-    bin: argv[1],
+    node: effective.node,
+    bin: effective.argv[1],
     source: values.get("FragmentPath") || undefined,
+    argv: effective.argv,
     // `deactivating` still owns a writer; only a unit with no process is stopped.
-    active: mainPid > 0 || ["active", "activating", "reloading", "deactivating"].includes(activeState),
+    active: mainPid > 0 || !["inactive", "failed"].includes(activeState),
     enabled: /^enabled/.test(values.get("UnitFileState") ?? ""),
     mainPid: mainPid > 0 ? mainPid : undefined,
-    drift: values.get("NeedDaemonReload") === "yes" || !!values.get("DropInPaths"),
+    drift: values.get("NeedDaemonReload") !== "no" || !!values.get("DropInPaths"),
   };
 }
 
@@ -231,16 +352,18 @@ const canonical = (p: string) => {
 
 const sameHome = (a: string, b: string) => canonical(a) === canonical(b);
 
-// A Linux CLI in a shell without a user-systemd session can still run a standalone daemon.
-// This is not "job absent" and must never authorize install, unload, retarget or update.
-function noLinuxUserBus(job: ServiceJobIdentity, detail: string): boolean {
-  const absentBus = /^Failed to connect to (?:bus|user scope bus via local transport): (?:No such file or directory|No medium found|\$DBUS_SESSION_BUS_ADDRESS and \$XDG_RUNTIME_DIR not defined)\b/;
-  if (job.platform !== "linux" || !absentBus.test(detail)) return false;
+function standardLinuxBus(job: ServiceJobIdentity): boolean {
   const runtime = `/run/user/${job.uid}`;
   const envRuntime = process.env.XDG_RUNTIME_DIR;
   const envBus = process.env.DBUS_SESSION_BUS_ADDRESS;
-  if (envRuntime && envRuntime !== runtime) return false;
-  if (envBus && envBus !== `unix:path=${runtime}/bus`) return false;
+  return (!envRuntime || envRuntime === runtime) && (!envBus || envBus === `unix:path=${runtime}/bus`);
+}
+
+// The standalone exception belongs only to a systemctl failure without a standard user bus.
+function noLinuxUserBus(job: ServiceJobIdentity, detail: string): boolean {
+  const absentBus = /^Failed to connect to (?:bus|user scope bus via local transport): (?:No such file or directory|No medium found|\$DBUS_SESSION_BUS_ADDRESS and \$XDG_RUNTIME_DIR not defined)\b/;
+  if (job.platform !== "linux" || !absentBus.test(detail) || !standardLinuxBus(job)) return false;
+  const runtime = `/run/user/${job.uid}`;
   return [join(runtime, "systemd", "private"), join(runtime, "bus")].every(definitionMissing);
 }
 
@@ -274,24 +397,28 @@ export function observeServiceJob(job: ServiceJobIdentity, cafeHome: string, run
   if (disk.kind === "missing") {
     return { kind: "unknown", job, detail: "a loaded job has no persistent definition file" };
   }
-  if (manager.bin && disk.bin && manager.bin !== disk.bin) return { kind: "unknown", job, detail: "the loaded ExecStart differs from the definition file" };
-  if (manager.node && disk.node && manager.node !== disk.node) return { kind: "unknown", job, detail: "the loaded program differs from the definition file" };
-  if (job.platform === "darwin") {
-    const loaded = manager.argv;
-    const declared = disk.argv;
-    if (!manager.source || !manager.node || !loaded) {
-      return { kind: "unknown", job, detail: "the loaded launchd source, program or arguments are not readable" };
-    }
-    if (!declared || loaded.length !== declared.length || !loaded.every((arg, i) => arg === declared[i])) {
-      return { kind: "unknown", job, detail: "the loaded arguments differ from the definition file" };
-    }
-    if (loaded.length !== 4 || !loaded[0] || !loaded[1] || loaded[2] !== "daemon" || loaded[3] !== "run") {
-      return { kind: "unknown", job, detail: "the loaded arguments are not the supported `cafe daemon run` definition" };
-    }
-  }
+  // The manager must have loaded this exact file (launchd `path`, systemd `FragmentPath`). A
+  // transient or runtime unit with no source is not the definition we manage.
+  if (!manager.source) return { kind: "unknown", job, detail: "the loaded job's source is not readable" };
+  // Ownership comes first: a job that belongs to another Home is foreign even when its arguments
+  // have drifted, so it never blocks this Home's manual start.
   if (!disk.home || !manager.home) return { kind: "unknown", job, detail: "the loaded or on-disk definition does not name a CAFE_HOME" };
   if (!sameHome(disk.home, manager.home)) return { kind: "unknown", job, detail: `the definition on disk names ${disk.home} but the manager runs ${manager.home}` };
   if (!sameHome(disk.home, cafeHome)) return { kind: "foreign", job, home: disk.home, detail: `the job belongs to ${disk.home}` };
+  // Both platforms compare the complete argument vector: the same node, the same cafe entry and
+  // exactly `daemon run`. A display-text split cannot be trusted, so an unreadable vector refuses.
+  const loaded = manager.argv;
+  const declared = disk.argv;
+  if (!loaded || !declared) {
+    return { kind: "unknown", job, detail: "the loaded or on-disk argument vector is not readable" };
+  }
+  if (loaded.length !== declared.length || !loaded.every((arg, i) => arg === declared[i])) {
+    return { kind: "unknown", job, detail: "the loaded arguments differ from the definition file" };
+  }
+  if (!supportedDaemonArgv(loaded) || manager.node !== loaded[0]) {
+    return { kind: "unknown", job, detail: "the loaded arguments are not the supported `cafe daemon run` definition" };
+  }
+  if (job.platform === "linux" && manager.path !== disk.path) return { kind: "unknown", job, detail: "the loaded PATH differs from the definition file" };
   return {
     kind: "owned", job, home: disk.home, detail: "the definition and the manager agree",
     enabled: manager.enabled, active: manager.active, mainPid: manager.mainPid,
