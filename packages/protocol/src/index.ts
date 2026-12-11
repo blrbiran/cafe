@@ -333,7 +333,7 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       "- Report to whoever asked you (a person or an Agent) with a normal reply. Say what was done, where (branch and commit when code changed), and what is still open; merging stays with the person unless they asked for it.",
       "- When you assign a review, name the branch and the commit to review.",
       // r55 (#285): a member's "not verified on a clean tree" must reach the person, not become "tests pass".
-      "- When a member says its tests were not verified on a clean tree (or any other caveat about its evidence), keep that caveat in your report in its words.",
+      "- When a member says its tests were not verified on a clean tree (or any other caveat about its evidence), keep that caveat in your report in its words. Do not present a reported discrepancy as fact until its sources are checked.",
       // v4-24 (#282): a read-only member has no shell; the roster line marks it.
       "- Assign anything that needs a command (tests, a build, a checkout, a commit) to a member that can run commands; members marked (read-only) cannot.",
       // v4-22 (r48): a wake turn has no active Order; its plain text was lost.
@@ -389,6 +389,7 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       readOnly
         ? "- Do the work in this Order, then reply to it. Keep the reply to the point: what you found, where, what is blocked."
         : "- Do the work in this Order, then reply to it. Keep the reply to the point: what changed, where, what is blocked.",
+      "- In evidence you cite, name the revision for file:line references, timestamp live counts, and label anything you could not verify.",
       // v4-28 (#297): on pi/omp the run's closing text is the reply; a short "done" alone hid the
       // evidence. codex/claude members reply with cafe_reply themselves, so the line is not theirs.
       ...(confined ? [] : ["- End your run with the complete answer, including the evidence; a short closing line alone loses it."]),
@@ -1490,6 +1491,12 @@ export const ChannelDigest = z.object({
       declined: z.number().int().default(0),
       closedAt: z.number().optional(),
       parentThreadId: z.string().optional(),
+      /** A newly observed child closure on this exact parent Order (#388). */
+      lastChildClosed: z.object({
+        childThreadId: z.string(), childOrderId: z.string(), status: z.enum(["done", "failed", "cancelled"]), eventId: z.string(), at: z.number(),
+      }).optional(),
+      /** The structured reply is useful context but should not be re-quoted as new activity. */
+      lastReplyIsContext: z.literal(true).optional(),
       /** #123: the latest reply, so an observer can tell a real answer from a silent close. */
       lastReplier: z.string().optional(),
       lastReplierAddress: z.string().optional(),
@@ -1531,9 +1538,12 @@ export type ChannelDigest = z.infer<typeof ChannelDigest>;
 
 /** Render the same evidence references in each observer runtime. */
 export function digestThreadLine(thread: ChannelDigest["threads"][number], readCommand: string, address?: string): string {
-  const source = `thread ${thread.threadId}${thread.orderId ? `; order ${thread.orderId}` : ""}${thread.lastReplyEventId ? `; reply ${thread.lastReplyEventId}` : ""}`;
-  const line = `- ${thread.status} ${thread.summary.slice(0, 120)} (${thread.replies} replies, ${thread.declined} declined)${thread.closedAt ? " closed" : ""} [${source}]`;
-  if (!thread.lastReplier) return line;
+  const showReply = !thread.lastReplyIsContext;
+  const source = `thread ${thread.threadId}${thread.orderId ? `; order ${thread.orderId}` : ""}${showReply && thread.lastReplyEventId ? `; reply ${thread.lastReplyEventId}` : ""}`;
+  const child = thread.lastChildClosed;
+  const change = child ? `\n    child ${child.childThreadId} (order ${child.childOrderId}): ${child.status}` : "";
+  const line = `- ${thread.status} ${thread.summary.slice(0, 120)} (${thread.replies} replies, ${thread.declined} declined)${thread.closedAt ? " closed" : ""} [${source}]${change}`;
+  if (!showReply || !thread.lastReplier) return line;
   const who = thread.lastReplierAddress ?? address ?? thread.lastReplier;
   const author = thread.lastReplySource === "operator" ? `operator override for ${who}` : `last from ${who}`;
   const time = thread.lastReplyAt ? ` at ${new Date(thread.lastReplyAt).toISOString()}` : "";

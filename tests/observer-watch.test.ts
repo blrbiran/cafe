@@ -40,6 +40,15 @@ describe("playbooks (v4-26)", () => {
     expect(play(roster[0], { roster: roster.slice(0, 2) })).not.toMatch(/Observers \(/);
   });
 
+  it("keeps review briefs and replies explicit about verified evidence (#389)", () => {
+    const brief = play(roster[0]);
+    expect(brief).toContain("Do not present a reported discrepancy as fact until its sources are checked");
+    const member = play(roster[1]);
+    expect(member).toContain("name the revision for file:line references");
+    expect(member).toContain("timestamp live counts");
+    expect(member).toContain("label anything you could not verify");
+  });
+
   it("a read-only observer forwards a record; a write observer is told whether its dir is a boundary", () => {
     expect(play(roster[2])).toMatch(/you cannot write files: send the orchestrator the exact entry/);
     // v4-26 rev.3: it reads a Thread itself with cafe_result before asking the orchestrator.
@@ -59,6 +68,14 @@ describe("observer evidence labels", () => {
 
   it("discloses that a short legacy digest can only point to the current Order", () => {
     expect(digestThreadLine(entry, "cafe thread thread-1")).toContain("reads the current Order; a follow-up may have replaced the Order shown");
+  });
+
+  it("describes a child closing even when there is no parent reply (#388)", () => {
+    const line = digestThreadLine({ ...entry, replies: 0, lastReplier: undefined, lastReplyText: undefined,
+      lastChildClosed: { childThreadId: "child-1", childOrderId: "order-2", eventId: "closed-1", status: "cancelled", at: 1 },
+    }, "read parent");
+    expect(line).toContain("child child-1 (order order-2): cancelled");
+    expect(line).not.toContain("last from");
   });
 
   it("attributes an overridden result to the operator and cites its envelope", () => {

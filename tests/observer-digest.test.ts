@@ -2,10 +2,11 @@ import { describe, expect, it } from "vitest";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { stringify } from "yaml";
-import type { ChannelDigest } from "@cafe/protocol";
+import { digestThreadLine, type AgentRecord, type ChannelDigest, type ThreadMeta } from "@cafe/protocol";
+import { ObserverDigests } from "../packages/daemon/src/services/observer-digest.ts";
 import { CafeClient, keepAlive } from "@cafe/protocol/client";
 import { runDaemon } from "@cafe/daemon";
-import { FAST, barista, customer, identity, startDaemon, waitFor, useCleanup, tempDir } from "./helpers.ts";
+import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup, tempDir } from "./helpers.ts";
 
 const cleanup = useCleanup();
 
@@ -79,6 +80,102 @@ describe("observer digests and channel history (v4-11)", () => {
     const res = await c.ask({ body: "real", to: "answerer", channel: "team" });
     await waitFor(() => digests.some((x) => x.threads.some((t) => t.threadId === res.threadId)), 8000);
   }, 30_000);
+
+  it("identifies separate child closes without repeating a parent's old answer (#388)", async () => {
+    const d = await startDaemon("ob-children", { mode: "root", timing: { ...FAST, digestIntervalMs: 60_000 } });
+    cleanup.push(d.stop);
+    const digests: ChannelDigest[] = [];
+    const observer = await barista(d.addr, identity("watch", { observer: true }));
+    observer.client.onDigest((digest) => digests.push(digest));
+    cleanup.push(() => observer.client.close());
+    const releases = new Map<string, () => void>();
+    const children: Array<{ threadId: string; orderId: string }> = [];
+    for (const name of ["worker-a", "worker-b"]) {
+      const worker = await barista(d.addr, identity(name), async (h) => {
+        await h.ack();
+        const beat = keepAlive(h, FAST.heartbeatIntervalMs);
+        await new Promise<void>((resolve) => releases.set(name, resolve));
+        beat();
+        await h.reply(`result from ${name}`).catch(() => {});
+      });
+      cleanup.push(() => { releases.get(name)?.(); worker.client.close(); });
+    }
+    let lead: Awaited<ReturnType<typeof barista>>;
+    lead = await barista(d.addr, identity("lead"), async (h) => {
+      await h.ack();
+      if (h.order.body === "start child work") {
+        for (const name of ["worker-a", "worker-b"]) children.push(await lead.client.ask({
+          body: `assigned to ${name}`, to: name, parentThreadId: h.order.threadId, parentOrderId: h.order.orderId,
+        }));
+        await h.reply("old parent answer");
+      } else await h.reply("fresh parent answer");
+    });
+    cleanup.push(() => lead.client.close());
+    const c = await customer(d.addr);
+    cleanup.push(() => c.close());
+    const parent = await c.ask({ body: "start child work", to: "lead" });
+    const initial = (await untilClosed(c, parent.threadId, parent.orderId)).findLast((e) => e.event.type === "order.replied")!;
+    const cardOnNextTick = async () => {
+      const before = digests.length;
+      d.daemon.digests.emit();
+      await waitFor(() => digests.length > before);
+      return digests.at(-1)!.threads.find((t) => t.threadId === parent.threadId)!;
+    };
+    expect((await cardOnNextTick()).lastReplyEventId).toBe(initial.eventId);
+    await waitFor(() => releases.size === 2);
+    for (const [i, name] of ["worker-a", "worker-b"].entries()) {
+      const child = children[i]!;
+      const then = Date.now();
+      await waitFor(() => Date.now() > then);
+      releases.get(name)!();
+      await waitFor(() => d.daemon.store.threads.get(parent.threadId)?.closedChildren?.includes(child.threadId) === true);
+      const card = await cardOnNextTick();
+      expect(card).toMatchObject({ lastReplyEventId: initial.eventId, lastReplyIsContext: true, lastChildClosed: { childThreadId: child.threadId, childOrderId: child.orderId, status: "done" } });
+      const line = digestThreadLine(card, "read parent");
+      expect(line).toContain(`child ${child.threadId}`);
+      expect(line).not.toContain("old parent answer");
+      expect(line).not.toContain(initial.eventId);
+    }
+
+    const resumed = await c.ask({ body: "summarize the children", threadId: parent.threadId });
+    await untilClosed(c, resumed.threadId, resumed.orderId);
+    const fresh = await cardOnNextTick();
+    expect(fresh).toMatchObject({ orderId: resumed.orderId, lastReplyText: "fresh parent answer" });
+    expect(fresh).not.toHaveProperty("lastChildClosed");
+    expect(digestThreadLine(fresh, "read parent")).toContain("fresh parent answer");
+  });
+
+  it.each([true, false])("consumes close evidence only through the parent card watermark (exact child proof: %s)", (proved) => {
+    const published: ChannelDigest[] = [];
+    const member = { agentId: "watch", status: "idle", observer: true, channels: ["team"], host: "root" } as AgentRecord;
+    const meta = { threadId: "parent", orderId: "parent-order", channel: "team", contentActivityAt: 10, closedAt: 10,
+      from: { id: "human", address: "cli@root", host: "root" }, targets: [], status: "done", summary: "parent", replies: [], declines: [] } as unknown as ThreadMeta;
+    const child = { childThreadId: "child", childOrderId: "child-order", status: "done", eventId: "child-close", at: 30 } as const;
+    const kv = new Map<string, unknown>();
+    const publisher = new ObserverDigests({
+      changedIn: (_channel, after) => meta.contentActivityAt! > after.at ? [meta] : [],
+      kv: { get: <T,>(key: string) => kv.get(key) as T | undefined, set: (key, value) => { kv.set(key, value); } },
+      registry: () => ({ all: () => [member], get: () => member }),
+      role: () => ({ isRoot: true, rootOnline: false, host: "root" }),
+      connected: () => true,
+      latestReply: () => ({ eventId: "old-reply", reply: { agentId: "worker", text: "old answer", at: 10 } }),
+      latestChildClose: () => ({ at: child.at, ...(proved ? { evidence: child } : {}) }),
+      takeDialogCancellations: () => [],
+      notify: (_agent, digest) => published.push(digest),
+      log: () => {},
+    });
+    publisher.emit();
+    expect(published[0]!.threads[0]!.lastChildClosed).toBeUndefined();
+    meta.contentActivityAt = 30;
+    publisher.emit();
+    const card = published[1]!.threads[0]!;
+    expect(card.lastChildClosed).toEqual(proved ? child : undefined);
+    expect(card.lastReplyEventId).toBe("old-reply");
+    expect(card.lastReplyIsContext).toBe(true);
+    expect(digestThreadLine(card, "read parent")).not.toContain("old answer");
+    publisher.emit();
+    expect(published).toHaveLength(2);
+  });
 
   it("covers non-failure overflow on the next interval instead of dropping it (#132)", async () => {
     const d = await startDaemon("ob-cursor", { mode: "root", timing: { ...FAST, graceMs: 60, digestIntervalMs: 60_000 } });

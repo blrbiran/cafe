@@ -118,7 +118,7 @@ import { classifyRecordFailure, Stopped, type RecordOutcome } from "./record-out
 import { PENDING_MAX_AGE_MS } from "./store/pending.ts";
 import { type CafeConfig, diffConfig, loadConfig, saveConfig } from "./config.ts";
 import { identityOf, orderKeywords } from "./hints.ts";
-import { ObserverDigests } from "./services/observer-digest.ts";
+import { ObserverDigests, type DigestChildClose } from "./services/observer-digest.ts";
 import { Retention } from "./services/retention.ts";
 import { RoutingHints } from "./services/routing-hints.ts";
 import { Registry } from "./registry.ts";
@@ -664,6 +664,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           return !!peer && !peer.isClosed;
         },
         latestReply: (meta) => this.fullLatestReply(meta),
+        latestChildClose: (meta) => this.digestChildClose(meta),
         takeDialogCancellations: (channel) => this.supervisor?.takeDialogCancellations?.(channel) ?? [],
         notify: (agentId, digest) => this.notifyAgent(agentId, Methods.channelDigest, { digest }),
         log: (message) => this.log(message),
@@ -2229,6 +2230,24 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       // A replica without the journal falls back to the meta's copy.
     }
     return { reply: cached };
+  }
+
+  private digestChildClose(meta: ThreadMeta): DigestChildClose | undefined {
+    if (!meta.orderId || !meta.closedChildren?.length) return;
+    const closed = this.facts.latestChildClose(meta.file, meta.orderId, meta.contentActivityAt ?? meta.lastActivityAt ?? 0);
+    if (!closed || closed.threadId !== meta.threadId || closed.orderId !== meta.orderId || closed.event.type !== "subthread.closed") return;
+    const { childThreadId, childOrderId, status } = closed.event;
+    if (!meta.closedChildren.includes(childThreadId)) return;
+    const activity = { at: closed.at };
+    const child = childOrderId ? this.store.threads.get(childThreadId) : undefined;
+    if (!child || !childOrderId) return activity;
+    const creation = this.facts.creation(child.file, childOrderId);
+    if (!creation || creation.threadId !== childThreadId || creation.orderId !== childOrderId ||
+        (creation.event.type !== "order.created" && creation.event.type !== "order.replaced")) return activity;
+    const order = creation.event.order;
+    if (order.threadId !== childThreadId || order.orderId !== childOrderId ||
+        order.parentThreadId !== meta.threadId || order.parentOrderId !== meta.orderId) return activity;
+    return { ...activity, evidence: { childThreadId, childOrderId, status, eventId: closed.eventId, at: closed.at } };
   }
 
   /** Send a notification to an Agent wherever it is registered (v4-11 digests). */

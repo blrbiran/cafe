@@ -10,6 +10,12 @@ export function digestPreview(text: string): string {
   return `${head} … ${tail}`;
 }
 
+/** A parent-side closure can be known even when its exact child is no longer readable. */
+export interface DigestChildClose {
+  at: number;
+  evidence?: ChannelDigest["threads"][number]["lastChildClosed"];
+}
+
 /** What the digest service reads from the Daemon, each evaluated when used (#319 v9 rule 6). */
 export interface ObserverDigestsDeps {
   /** A channel's Threads whose content changed after the `(at, threadId)` cursor, oldest first. */
@@ -21,6 +27,8 @@ export interface ObserverDigestsDeps {
   connected(observer: AgentRecord): boolean;
   /** The latest reply's whole body (from the journal), with its event id when known. */
   latestReply(meta: ThreadMeta): { reply: ThreadMeta["replies"][number]; eventId?: string } | undefined;
+  /** Latest committed closure whose child's exact creation confirms both parent IDs. */
+  latestChildClose(meta: ThreadMeta): DigestChildClose | undefined;
   /** Headless dialogs the supervisor answered as cancelled since the last digest of this channel. */
   takeDialogCancellations(channel: string): NonNullable<ChannelDigest["headlessDialogCancellations"]>;
   notify(observerAgentId: string, digest: ChannelDigest): void;
@@ -103,11 +111,13 @@ export class ObserverDigests {
       // A child that just took over starts from the takeover moment instead of replaying what the
       // Root already covered. Its existing cursors are moved forward in setRootOnline(false).
       const since = this.since.get(channel) ?? this.takeoverAt ?? 0;
+      const sinceThreadId = this.sinceThread.get(channel) ?? "";
+      const ahead = (at: number, parentId: string) => at > since || (at === since && parentId > sinceThreadId);
       // #261: content activity, not raw activity — a heartbeat must not re-open a Thread.
       // #132: oldest first after the composite cursor (at, threadId): the 20 oldest changes are
       // shown, the cursor advances exactly past them, and everything newer (ties at the same
       // millisecond and a backlog beyond this 200-row page included) follows on the next interval.
-      const changed = this.deps.changedIn(channel, { at: since, threadId: this.sinceThread.get(channel) ?? "" }, 200);
+      const changed = this.deps.changedIn(channel, { at: since, threadId: sinceThreadId }, 200);
       // v4-25: who is waiting at a dialog, read from the Registry now. It is not Thread content and
       // never moves the cursor (#261); a change in it alone is worth one digest, a steady state is not.
       const waiting = this.deps.registry().all()
@@ -143,17 +153,24 @@ export class ObserverDigests {
           ...(() => {
             // v4-26 (#289): the meta keeps only 600 chars of a reply; read the whole one from the
             // journal, and keep both ends — the tail is where errors and verdicts usually are.
+            const closure = this.deps.latestChildClose(m);
+            // Consume only what this batch's stored parent card can acknowledge. The journal may
+            // already contain a newer closure while the parent projection is still being saved.
+            const newClosure = closure && closure.at <= (m.contentActivityAt ?? m.lastActivityAt ?? 0) && ahead(closure.at, m.threadId) ? closure : undefined;
+            const change = newClosure?.evidence ? { lastChildClosed: newClosure.evidence } : {};
             const latest = this.deps.latestReply(m);
-            if (!latest) return {};
+            if (!latest) return change;
             const { reply, eventId } = latest;
             const clipped = reply.text.length > DIGEST_PREVIEW_CHARS;
             return {
+              ...change,
+              ...(newClosure && !ahead(reply.at, m.threadId) ? { lastReplyIsContext: true as const } : {}),
               lastReplier: reply.agentId,
               lastReplierAddress: reply.address ?? this.deps.registry().get(reply.agentId)?.address,
               lastReplyAt: reply.at,
               lastReplyText: clipped ? digestPreview(reply.text) : reply.text,
               ...(eventId ? { lastReplyEventId: eventId } : {}),
-              ...(reply.source ? { lastReplySource: reply.source } : {}),
+              ...(reply.source === "operator" ? { lastReplySource: "operator" as const } : {}),
               ...(clipped || !eventId ? { lastReplyTruncated: true } : {}),
               ...(clipped && eventId ? { lastReplyLength: reply.text.length } : {}),
             };

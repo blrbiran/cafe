@@ -2,7 +2,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { SqlOrderFacts } from "../packages/daemon/src/order-facts.ts";
 import type { ThreadEnvelope } from "@cafe/protocol";
 import { Store } from "../packages/daemon/src/store.ts";
 import { openStore } from "./harness/store.ts";
@@ -106,6 +107,23 @@ describe("query plans stay index-bounded as a Thread grows (#319 v6 P0)", () => 
     const closes = plan(store, "SELECT child_thread_id AS child, seq FROM events WHERE thread_id = ? AND order_id = ? AND type = 'subthread.closed' ORDER BY +seq", "t", "o1");
     expect(closes).toContain("events_order_type_seq");
     expect(closes).not.toContain("sqlite_autoindex_events_2 (thread_id=?)");
+  });
+
+  it("seeks the exact parent Order's latest child closure without sorting (#388)", () => {
+    const store = seeded(200);
+    const file = store.threadFile("t", at);
+    store.appendEvent(file, { eventId: "child-e", threadId: "t", orderId: "o1", host: "root", at, event: { type: "subthread.closed", childThreadId: "c", status: "done", summary: "child" } });
+    const read = vi.spyOn(store, "readNewestEvent");
+    try {
+      expect(new SqlOrderFacts(store).latestChildClose(file, "o1", at)?.eventId).toBe("child-e");
+      expect(new SqlOrderFacts(store).latestChildClose(file, "o1", at - 1)).toBeUndefined();
+      const [, sql, ...params] = read.mock.calls[0]!;
+      const text = plan(store, sql, "t", ...params);
+      expect(text).toContain("events_order_type_seq (order_id=? AND type=?)");
+      expect(text).not.toContain("TEMP B-TREE");
+    } finally {
+      read.mockRestore();
+    }
   });
 
   it("seeks the Order for a creation, a replacement and filtered delivery evidence (review I3)", () => {

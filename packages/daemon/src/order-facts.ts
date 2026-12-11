@@ -61,6 +61,8 @@ export interface OrderFacts {
   overridden(file: string, orderId: string, agentId: string): ThreadEnvelope | undefined;
   /** The parent-side close recorded for a child Thread (`subthread.closed.childThreadId`). */
   childClosed(file: string, childThreadId: string): ThreadEnvelope | undefined;
+  /** The latest appended child closure for this exact parent Order. */
+  latestChildClose(file: string, orderId: string, throughAt: number): ThreadEnvelope | undefined;
 }
 
 /** Every field is optional except the Order; a supplied field must match exactly. */
@@ -182,5 +184,10 @@ export class SqlOrderFacts implements OrderFacts {
   childClosed(file: string, childThreadId: string): ThreadEnvelope | undefined {
     return this.newest(file,
       "SELECT json FROM events WHERE thread_id = ? AND type = 'subthread.closed' AND child_thread_id = ? ORDER BY seq DESC LIMIT 1", childThreadId);
+  }
+
+  latestChildClose(file: string, orderId: string, throughAt: number): ThreadEnvelope | undefined {
+    return this.newest(file,
+      "SELECT json FROM events INDEXED BY events_order_type_seq WHERE thread_id = ? AND order_id = ? AND type = 'subthread.closed' AND at <= ? ORDER BY seq DESC LIMIT 1", orderId, throughAt);
   }
 }
