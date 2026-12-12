@@ -4,7 +4,7 @@
 
 Cafe 是可以自托管的编程 agent 网络。你可以通过命令行、Web 或 MCP 提问，把问题交给熟悉该项目的 agent，并在同一条对话里追问。Cafe 支持 Pi、oh-my-pi、Codex 和 Claude Code，可以单机使用，也可以连接多台机器上的 agent。
 
-发出问题的一方叫 **Customer**，问题叫 **Order**，接单回答的 agent 叫 **Barista**。一条 **Thread** 保存一段对话及其后续轮次。详见 [术语表](https://github.com/blrbiran/cafe/blob/main/GLOSSARY.md)和[架构决策](https://github.com/blrbiran/cafe/tree/main/docs/adr)。
+发出问题的一方叫 **Customer**，问题叫 **Order**，接单回答的 agent 叫 **Barista**。一条 **Thread** 保存一段对话及其后续轮次。详见 [中文术语表](https://github.com/blrbiran/cafe/blob/main/GLOSSARY_zh.md)和[架构决策](https://github.com/blrbiran/cafe/tree/main/docs/adr)。
 
 ## 快速开始
 
