@@ -1,7 +1,8 @@
 import { Command } from "commander";
-import { cafeHome, configInitialized, configKeyPath, diffConfig, loadConfig } from "../../../daemon/src/config.ts";
+import { cafeHome, configKeyPath, diffConfig, loadConfig, readConfigForDisplay } from "../../../daemon/src/config.ts";
 
 import { api, assertConfigKey, healthy, notInitialized, out, setAndApply } from "../context.ts";
+import { CliError } from "../errors.ts";
 
 /** Round 92 (#319 v9 E2): the `config` commands, registered by main.ts in their original order. */
 export function registerConfig(program: Command): void {
@@ -13,20 +14,20 @@ config
   .option("--reveal", "with no key: print the whole file, including the token")
   .description("print one value (no key: the whole file, token redacted); an unset value prints (not set)")
   .action((key: string | undefined, o: { reveal?: boolean }) => {
-    // #390: a read-only command must not create a config, and it must not print defaults that only
-    // exist in this process. An uninitialized home has no token yet — `loadConfig()` would mint a
-    // new random one per run, which is not the token the daemon will later persist.
     if (key) assertConfigKey(key);
     const home = cafeHome();
-    if (!configInitialized(home)) throw notInitialized(home);
-    const c = loadConfig(home) as Record<string, any>;
+    const c = readConfigForDisplay(home);
+    if (!c) throw notInitialized(home);
+    if (key === "token" && c.token === undefined) {
+      throw new CliError("token_not_configured", "this CAFE_HOME has no token in config.yml.\nnext: set a stable token with `cafe config set token <token>` and restart the daemon if it is running");
+    }
     if (!key) {
       // The token is a full-access credential: showing the whole config must not leak it by default.
       const shown = o.reveal ? c : { ...c, ...(typeof c.token === "string" ? { token: "<redacted; `cafe config get token` or --reveal to show>" } : {}) };
       out(JSON.stringify(shown, null, 2), shown);
       return;
     }
-    const v = configKeyPath(key).reduce((o, k) => o?.[k], c);
+    const v = configKeyPath(key).reduce<unknown>((value, k) => (value as Record<string, unknown> | undefined)?.[k], c);
     if (v === undefined) {
       out("(not set)", null);
       return;

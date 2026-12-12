@@ -69,6 +69,20 @@ describe("config keys reach every leaf (#94)", () => {
   });
 });
 
+it("does not expose a generated token for an existing config without a stored token (#390)", () => {
+  const h = home();
+  const file = join(h, "config.yml");
+  const original = "port: 47841\n";
+  writeFileSync(file, original);
+  const token = cafe(h, "--json", "config", "get", "token");
+  expect(token.status).toBe(1);
+  expect(JSON.parse(token.stdout).error).toBe("token_not_configured");
+  const config = cafe(h, "--json", "config", "get", "--reveal");
+  expect(config.status).toBe(0);
+  expect(JSON.parse(config.stdout)).not.toHaveProperty("token");
+  expect(readFileSync(file, "utf8")).toBe(original);
+});
+
 describe("cafe root show before this Host has the network CA (#94)", () => {
   it("prints the fingerprint it expects, so doctor's 'compare the CA fingerprint' can be done", () => {
     const h = home();

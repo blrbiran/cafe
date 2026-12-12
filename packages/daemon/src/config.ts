@@ -246,6 +246,18 @@ export function loadConfig(home = cafeHome(), opts: { persist?: boolean } = {}):
   return cfg;
 }
 
+const DisplayConfig = CafeConfig.partial({ token: true });
+
+/** A config inspection may show operational defaults, but never invent an enrollment credential. */
+export function readConfigForDisplay(home: string): z.infer<typeof DisplayConfig> | undefined {
+  let text: string;
+  try { text = readFileSync(configPath(home), "utf8"); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  return DisplayConfig.parse(parse(text) ?? {});
+}
+
 export function saveConfig(cfg: CafeConfig, home = cafeHome()): void {
   mkdirSync(home, { recursive: true });
   const path = configPath(home);
