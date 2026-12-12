@@ -215,9 +215,8 @@ targets）；都不在线时报 `responders_offline`，不再退回 rules/LLM �
 - `escalate`：Barista 可以就“正在处理的那张单”向它的上级追问。这会创建同一
   channel 下、带 `parentThreadId` 的子 Thread，绝不退回路由或隐式广播。
   `cafe ask --escalate --parent <orderId> --parent-thread <threadId>`。
-- `collect: any`（多播默认）：收到第一个最终答复后短暂等待，只跳过那些始终没有
-  确认收下工作的 target。`collect: all`：`cafe ask --collect all` 会让多播 Thread
-  等到所有 target 交活或到 deadline；始终没有答复的 target 记为 skipped，不算婉拒。
+- `collect: all`：`cafe ask --collect all` 会让多播 Thread 等到所有 target
+  交活或到 deadline；沉默的 target 记为 skipped，不算婉拒。
 - **observer**（`observer: true`）永远不会被路由选中。它每个周期收一条
   channel 摘要（不是每条消息），也可以主动发新单。observer 请放在 Root 或
   team 所在的机器；Root 离线时子机的摘要有 `partial` 标记。

@@ -333,10 +333,7 @@ function onTimer(state: OrderState, timer: "ack" | "heartbeat" | "deadline" | "g
     case "grace": {
       const targets = new Map(state.targets);
       for (const [id, phase] of targets) {
-        // #332: only a target with no receipt is silent. An acknowledged target is still working:
-        // skipping it here dropped its final answer from a synchronous asker while the work went on.
-        // It stays outstanding until it answers, declines, fails or the deadline fails it.
-        if (phase !== "pending") continue;
+        if (!isPendingTarget(phase)) continue;
         effects.push({ kind: "clear", agentId: id });
         targets.set(id, "done");
         // Reuses the decline event so the skip is auditable, but marks it `skipped`: the Thread

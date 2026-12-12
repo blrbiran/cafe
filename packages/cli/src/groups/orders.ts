@@ -18,7 +18,7 @@ program
   .option("--escalate", "clarification needs the registered Barista runtime's cafe_ask tool")
   .option("--delegate", "assign linked work: auto-fill --parent/--parent-thread from --parent-thread's current Order (needs --to and --parent-thread)")
   .option("--channel <name>", "message scope (default: this agent's home channel, else default)")
-  .option("--collect <mode>", "any (first answer wins; targets that have not accepted the work are skipped) or all (wait for every target)", "any")
+  .option("--collect <mode>", "any (first answer wins) or all (wait for every target)", "any")
   .option("--replace", "with --thread: cancel the thread's still-open question and ask this one instead")
   .option("--async", "return the thread id immediately")
   .option("--notice", "send a Notice (no reply expected)")

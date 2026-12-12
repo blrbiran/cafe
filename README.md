@@ -244,11 +244,9 @@ not a turn. `cafe team stop` only stops workers; the roster stays.
   clarifying question. It creates a linked sub-Thread in the same channel and
   never falls back to routing or an implicit broadcast. `cafe ask --escalate
   --parent <orderId> --parent-thread <threadId>`.
-- `collect: any` (the default for a multicast) closes shortly after the first
-final answer; only targets that never confirmed receipt of the work are
-skipped. `collect: all`: `cafe ask --collect all` keeps a multicast Thread
-open until every target answers or the deadline; targets that never answered
-are skipped, not counted as declines.
+- `collect: all`: `cafe ask --collect all` keeps a multicast Thread open until
+  every target answers or the deadline; silent targets are skipped, not
+  counted as declines.
 - An **observer** (`observer: true`) is never routed to. It receives one
   channel digest per interval (not one message per Order) and can send fresh
   Orders. Run an observer on the Root or on the team's own Host; a child's
