@@ -384,6 +384,8 @@ interface Working {
   ownThreads: Set<string>;
   /** v4-28: texts are being written after another trigger's wake. */
   foreign: boolean;
+  /** A tool began during this Order's own run. */
+  sawToolWork?: boolean;
   /** #347: how the last assistant message of this run stopped (the runtime's failure evidence). */
   ending?: RunEnding & { foreign?: boolean };
   finalSubmission?: Promise<void>;
@@ -1158,8 +1160,9 @@ export default function cafe(pi: ExtensionAPI) {
           : failure
             ? modelFailureReason({ errorMessage: failure.errorMessage })
             : "no answer produced";
-      // v4-30: finish() runs at the end of a run that processed this Order: it started.
-      await persist(() => w.handle.decline(reason, { unavailable: true, started: true })).catch(() => {});
+      // An error with no visible work cannot prove that hooks or the runtime made no changes.
+      const started = failure && !w.sawToolWork ? {} : { started: true };
+      await persist(() => w.handle.decline(reason, { unavailable: true, ...started })).catch(() => {});
     } else await persist(() => w.handle.reply(text, true)).then(() => rememberFinished(done), () => {});
   }
 
@@ -1491,6 +1494,10 @@ export default function cafe(pi: ExtensionAPI) {
     }
   }
 
+  function noteToolWork(): void {
+    if (current?.seen && !current.foreign && !current.frozen) current.sawToolWork = true;
+  }
+
   function openDialog(kind: WaitingFor["kind"], rawTitle?: string): void {
     const w = current?.seen ? current : undefined;
     const title = rawTitle?.replace(/\s+/g, " ").trim().slice(0, 120);
@@ -1515,6 +1522,7 @@ export default function cafe(pi: ExtensionAPI) {
   if (!isOmp()) {
     pi.on("tool_execution_start", async (event) => {
       runningTools.set(event.toolCallId, event.toolName);
+      noteToolWork();
     });
     pi.on("tool_execution_end", async (event) => { runningTools.delete(event.toolCallId); });
     pi.on("ui_prompt_start", async (event, ctx) => {
@@ -1531,6 +1539,7 @@ export default function cafe(pi: ExtensionAPI) {
   } else {
     // omp has no prompt events. Its built-in ask is the sole tool that establishes waiting here.
     pi.on("tool_execution_start", async (event, ctx) => {
+      noteToolWork();
       if (!isTui(ctx) || event.toolName !== "ask") return;
       ctxRef = ctx;
       ompAskCallId = event.toolCallId;

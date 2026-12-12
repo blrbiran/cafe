@@ -35,7 +35,8 @@ describe("pi extension run failure evidence (#347)", () => {
     ]);
     const events = await closed;
     const declined = events.find((e) => e.event.type === "order.declined")?.event as { reason: string; unavailable?: boolean; started?: boolean } | undefined;
-    expect(declined).toMatchObject({ unavailable: true, started: true });
+    expect(declined).toMatchObject({ unavailable: true });
+    expect(declined).not.toHaveProperty("started");
     expect(declined?.reason).toBe("model_error (module load failure); the raw error is in the runtime log");
     expect(declined?.reason).not.toContain("Cannot find module");
     expect(declined?.reason).not.toContain("/Users/private");
