@@ -31,8 +31,15 @@ import { EVENT_COLUMN_NAMES, eventColumns, eventColumnValues } from "./event-col
 
 /** How much of one journal an ordinary read imports in a single pass. */
 const IMPORT_PAGE_BYTES = 2 * 1024 * 1024;
-/** The schema ladder's top step (`PRAGMA user_version`); see `initialize`. */
-export const SCHEMA_VERSION = 12;
+/** The highest schema this release can open (`PRAGMA user_version` ceiling); see `initialize`. */
+export const SCHEMA_VERSION = 13;
+/**
+ * #332: the ladder target for a normal daemon open. A Home that never committed a local-collection
+ * policy stays at 12 and remains openable by releases that cannot read 13. A Home that committed
+ * one is raised to `SCHEMA_VERSION` inside the committing transaction (level 13 is a fence with no
+ * DDL). Future storage work must use 14 and migrate from both 12 and 13.
+ */
+export const OPEN_SCHEMA_VERSION = 12;
 /**
  * #319 v16 §3.6: the last step every process that opens the database runs. Steps above it run only in
  * a Store opened with `migrate: true` — the daemon, under its writer lease.
@@ -69,6 +76,16 @@ function assignmentsOf(env: ThreadEnvelope): Array<OrderAssignment | OrderAssign
   // A creation names assignments only for the Order it creates (v14 L9: `order.created` may carry them).
   if ((event.type === "order.created" || event.type === "order.replaced") && (event.order.orderId !== env.orderId || event.order.threadId !== env.threadId)) return [];
   return eventAssignments(event);
+}
+
+/**
+ * #332: the event bodies that can carry a committed local-collection policy. Only these commit the
+ * schema fence; a bystander key on another event type is not a policy the daemon ever honored.
+ */
+function carriesCollectionPolicy(event: ThreadEnvelope["event"]): boolean {
+  if (event.type !== "order.created" && event.type !== "order.routed" && event.type !== "order.replaced") return false;
+  const policy = (event as { collectionPolicy?: unknown }).collectionPolicy;
+  return typeof policy === "object" && policy !== null && (policy as { version?: unknown }).version === "local-collection-v1";
 }
 
 export type { RecipientAssignmentReceipt, RecipientAssignmentRecord };
@@ -526,13 +543,16 @@ export class Store {
     this.schemaRun.to = seen;
     // #319 v16 §3.6 (rev.3 I3, rev.4 M4): any process brings the database to 4; only the daemon,
     // under its writer lease, runs the steps above it. A database already past 4 opens as it is.
-    const target = this.migrate ? SCHEMA_VERSION : SHARED_SCHEMA_VERSION;
+    // #332: the daemon's ladder target is OPEN_SCHEMA_VERSION (12), not the readable ceiling (13):
+    // level 13 is a fence written only by a committing policy event, never by a plain open.
+    const target = this.migrate ? OPEN_SCHEMA_VERSION : SHARED_SCHEMA_VERSION;
     if (seen >= target) return;
     // The daemon, the CLI and a Connector may open the database at once: the steps and the version
     // they reach are one transaction, and the version is read again once the write lock is held.
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const version = readVersion();
+      if (version > SCHEMA_VERSION) throw new Error(`cafe.db has schema version ${version}, newer than this cafe (${SCHEMA_VERSION}); install the same or a newer cafe release`);
       if (version < 1) this.schemaV1();
       if (version < 2) this.schemaV2();
       if (version < 3) this.schemaV3();
@@ -1742,6 +1762,13 @@ export class Store {
     }
     const receiving = this.receiving;
     this.journal.push(receiving?.eventId === env.eventId ? { rowid, threadId, originHost, originSeq, json, at: env.at, via: receiving.via } : { rowid, threadId, originHost, originSeq, json, at: env.at });
+    // #332: the collection fence rides the same transaction as the row that commits the policy, so
+    // an older release (ceiling 12) refuses this Home from then on. It is read out of SQLite rather
+    // than a memory flag, so a savepoint/transaction rollback reverts both together; only a rare
+    // policy carrier pays the read. A malformed marker does not fence (the consumers reject it too).
+    if (carriesCollectionPolicy(env.event) && (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version < SCHEMA_VERSION) {
+      this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    }
     // #319 v18 §3.B.3: an event that carries its sender's position (a relay) still raises this
     // Thread's high-water mark for that origin, or a later locally-numbered event would reuse it.
     if (originSeq !== null) {
@@ -2518,7 +2545,9 @@ export class Store {
    */
   schemaStatus(): { version: number; from: number; migrated: boolean; target: number } {
     const version = (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
-    return { version, from: this.schemaRun.from, migrated: this.schemaRun.migrated, target: SCHEMA_VERSION };
+    // #332: `version` is what is on disk (12 or the 13 fence); `target` is the ladder a normal open
+    // of this Store would reach (12 for the daemon, 4 for a shared open).
+    return { version, from: this.schemaRun.from, migrated: this.schemaRun.migrated, target: this.migrate ? OPEN_SCHEMA_VERSION : SHARED_SCHEMA_VERSION };
   }
 
   /** Round 85 (#319 Phase 1): the authority's own health, for `/api/metrics`.

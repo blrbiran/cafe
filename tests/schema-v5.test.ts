@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
-import { SCHEMA_VERSION, Store } from "../packages/daemon/src/store.ts";
+import { OPEN_SCHEMA_VERSION, Store } from "../packages/daemon/src/store.ts";
 import { tempDir } from "./helpers.ts";
 import { openStore } from "./harness/store.ts";
 import { toSchemaV5 } from "./harness/old-schema.ts";
@@ -124,7 +124,7 @@ describe("schema v5 (#319 v16 §3.6)", () => {
     raw.close();
     const daemon = new Store(home, { migrate: true, host: "root" });
     cleanups.push(() => daemon.close());
-    expect(version()).toBe(SCHEMA_VERSION);
+    expect(version()).toBe(OPEN_SCHEMA_VERSION);
     expect(rows(home)).toContain("LATE:c7:0");
     expect(daemon.principals.get("connector", "d".repeat(64))).toBe("p-1");
   });

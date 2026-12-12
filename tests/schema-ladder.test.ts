@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { Order, ThreadMeta } from "@cafe/protocol";
 import { tempDir, useCleanup } from "./helpers.ts";
-import { SCHEMA_VERSION, Store } from "../packages/daemon/src/store.ts";
+import { OPEN_SCHEMA_VERSION, SCHEMA_VERSION, Store } from "../packages/daemon/src/store.ts";
 import { openStore } from "./harness/store.ts";
 import { toSchemaV5 } from "./harness/old-schema.ts";
 
@@ -65,7 +65,7 @@ describe("schema ladder (#319 v14 §3.F)", () => {
     const home = tempDir(cleanup, "cafe-ladder-");
     openStore(home).close();
     const db = new DatabaseSync(join(home, "cafe.db"));
-    expect((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(SCHEMA_VERSION);
+    expect((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(OPEN_SCHEMA_VERSION);
     db.close();
 
     // A step that ran would recreate this index; at the top version nothing runs.
@@ -90,7 +90,7 @@ describe("schema ladder (#319 v14 §3.F)", () => {
     raw(home, "CREATE INDEX threads_closed_activity ON threads(last_activity DESC, thread_id) WHERE terminal = 1; PRAGMA user_version = 8;");
     openStore(home).close();
     expect(indexExists(home, "threads_closed_activity")).toBe(false);
-    expect(version(home)).toBe(SCHEMA_VERSION);
+    expect(version(home)).toBe(OPEN_SCHEMA_VERSION);
   });
 
   it("refuses a database written by a newer cafe", () => {    const home = tempDir(cleanup, "cafe-ladder-new-");
@@ -136,7 +136,7 @@ describe("schema ladder (#319 v14 §3.F)", () => {
     } finally {
       store.close();
     }
-    expect(version(home)).toBe(SCHEMA_VERSION);
+    expect(version(home)).toBe(OPEN_SCHEMA_VERSION);
     const again = openStore(home);
     try {
       expect(again.upgradeRepairs).toEqual({ finalReplyAt: 0, finalReport: 0, failed: 0 });
@@ -158,7 +158,7 @@ describe("schema ladder (#319 v14 §3.F)", () => {
     } finally {
       store.close();
     }
-    expect(version(home)).toBe(SCHEMA_VERSION);
+    expect(version(home)).toBe(OPEN_SCHEMA_VERSION);
 
     // A flag that marks only one repair finished: the other one still runs.
     const partial = oldHome("cafe-ladder-v4-partial-", `INSERT INTO kv(key, value) VALUES ('startupRepairs', '{"finalReplyAt":true}');`);
@@ -187,7 +187,7 @@ describe("schema ladder (#319 v14 §3.F)", () => {
     } finally {
       store.close();
     }
-    expect(version(home)).toBe(SCHEMA_VERSION);
+    expect(version(home)).toBe(OPEN_SCHEMA_VERSION);
   });
 
   it("fails the open and keeps version 3 when a repair's statement fails", () => {

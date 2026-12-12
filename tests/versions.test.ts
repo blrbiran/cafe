@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { Methods, onlineVersions, PROTOCOL_VERSION } from "@cafe/protocol";
-import { SCHEMA_VERSION } from "@cafe/daemon";
+import { OPEN_SCHEMA_VERSION } from "@cafe/daemon";
 import { startDaemon, waitFor } from "./helpers.ts";
 
 type D = Awaited<ReturnType<typeof startDaemon>>;
@@ -74,6 +74,6 @@ describe("cafe versions across Daemons", () => {
     const health = await (await fetch(`http://${root.addr}/api/health`)).json() as { protocolVersion?: number; schema?: { version: number; target: number } };
     expect(health.protocolVersion).toBe(PROTOCOL_VERSION);
     // #319 v17 §3.E: a person (and `cafe update rollback`) can read the schema the home is on.
-    expect(health.schema).toEqual({ version: SCHEMA_VERSION, target: SCHEMA_VERSION, from: expect.any(Number), migrated: expect.any(Boolean) });
+    expect(health.schema).toEqual({ version: OPEN_SCHEMA_VERSION, target: OPEN_SCHEMA_VERSION, from: expect.any(Number), migrated: expect.any(Boolean) });
   });
 });

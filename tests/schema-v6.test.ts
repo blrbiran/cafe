@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadEnvelope, ThreadMeta } from "@cafe/protocol";
-import { SCHEMA_VERSION, Store } from "../packages/daemon/src/store.ts";
+import { OPEN_SCHEMA_VERSION, SCHEMA_VERSION, Store } from "../packages/daemon/src/store.ts";
 import { startDaemon, tempDir } from "./helpers.ts";
 import { openStore, originsOf } from "./harness/store.ts";
 import { toSchemaV5 } from "./harness/old-schema.ts";
@@ -71,7 +71,7 @@ describe("schema v6 (#319 v16 §3.7)", () => {
     expect(trigger(home)).toMatch(/origin_seq_max/);
     const store = new Store(home, { migrate: true, host: "root", epoch: EPOCH });
     cleanups.push(() => store.close());
-    expect(version(home)).toBe(SCHEMA_VERSION);
+    expect(version(home)).toBe(OPEN_SCHEMA_VERSION);
     expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(6);
     expect(tables(home)).toEqual(expect.arrayContaining(["log_received", "thread_repairs", "log_epochs"]));
     expect(tables(home)).not.toContain("origin_seq_max");
@@ -114,7 +114,7 @@ describe("schema v6 (#319 v16 §3.7)", () => {
     const home = v5Home();
     const d = await startDaemon("root", { home });
     try {
-      expect(version(home)).toBe(SCHEMA_VERSION);
+      expect(version(home)).toBe(OPEN_SCHEMA_VERSION);
       expect(tables(home)).not.toContain("origin_seq_max");
       expect(d.daemon.store.threads.exists("T")).toBe(true);
       expect(d.daemon.store.getKv("replicationDirty")).toBeUndefined();
@@ -137,7 +137,7 @@ describe("schema v6 (#319 v16 §3.7)", () => {
     const again = new Store(home, { migrate: false });
     expect(again.threads.exists("T")).toBe(true);
     again.close();
-    expect(version(home)).toBe(SCHEMA_VERSION);
+    expect(version(home)).toBe(OPEN_SCHEMA_VERSION);
     expect(tables(home)).not.toContain("origin_seq_max");
   });
 
@@ -153,7 +153,7 @@ describe("schema v6 (#319 v16 §3.7)", () => {
     db.close();
     const store = new Store(home, { migrate: true, epoch: EPOCH });
     cleanups.push(() => store.close());
-    expect(version(home)).toBe(SCHEMA_VERSION);
+    expect(version(home)).toBe(OPEN_SCHEMA_VERSION);
     expect(his(home)).toEqual(before);
     expect(tables(home)).not.toContain("origin_seq_max");
   });
