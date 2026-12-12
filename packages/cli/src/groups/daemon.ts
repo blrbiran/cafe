@@ -83,6 +83,15 @@ daemon
     out(`cafe daemon restarted on ${base()} (host ${h.host}${h.isRoot ? ", root" : ""}, pid ${h.pid})`, h);
   });
 daemon
+  .command("backup")
+  .requiredOption("--to <file>", "new output file; an existing file is never replaced")
+  .description("back up the local Cafe database without stopping the daemon")
+  .action(async ({ to }: { to: string }) => {
+    const { backupDatabase } = await import("../database-backup.ts");
+    const result = await backupDatabase(cafeHome(), to);
+    out(`backed up local database (schema ${result.schemaVersion}) to ${result.file}`, result);
+  });
+daemon
   .command("renew-cert")
   .description("reissue this Host's TLS leaf for every address it has (a running daemon swaps it in place)")
   .option("--san <name>", "also name this address or DNS name (kept in security.tls.sans); repeatable", (v: string, prev: string[]) => [...prev, v], [] as string[])

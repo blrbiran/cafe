@@ -177,6 +177,8 @@ Commands:
   stop                  stop the background daemon
   restart               stop and start the daemon (config changes marked restart
                         required)
+  backup [options]      back up the local Cafe database without stopping the
+                        daemon
   renew-cert [options]  reissue this Host's TLS leaf for every address it has (a
                         running daemon swaps it in place)
   drain [options]       stop accepting new Orders and wait for open ones (for a
@@ -223,6 +225,15 @@ stop and start the daemon (config changes marked restart required)
 
 Options:
   -h, --help  display help for command
+
+=== cafe daemon backup
+Usage: cafe daemon backup [options]
+
+back up the local Cafe database without stopping the daemon
+
+Options:
+  --to <file>  new output file; an existing file is never replaced
+  -h, --help   display help for command
 
 === cafe daemon renew-cert
 Usage: cafe daemon renew-cert [options]
