@@ -1,6 +1,5 @@
-import { execFile } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
-import { promisify } from "node:util";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { runCafe } from "./cli-runner.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -85,12 +84,25 @@ describe("explicit result-pending marker (#304)", () => {
     const { threadId, orderId } = await c.ask({ body: "ship it", channel: "lab" });
     await untilClosed(c, threadId, orderId);
     const fromAgent = (text: string) => dev.report({ threadId, orderId, text });
-    const fromOperator = (text: string) => d.daemon.reportAsOwner(threadId, orderId, text, { operator: true, asMember: "dev" });
+    const fromOperator = async (text: string) => {
+      const response = await fetch(`http://${d.addr}/api/threads/${threadId}/orders/${orderId}/report`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-cafe-operator-key": readFileSync(join(d.home, "operator.key"), "utf8") },
+        body: JSON.stringify({ text, as: "dev" }),
+      });
+      const body = await response.json() as { error?: string; message?: string };
+      if (!response.ok) throw Object.assign(new Error(body.message), { code: body.error });
+    };
     const [submit, other] = first === "operator" ? [fromOperator, fromAgent] : [fromAgent, fromOperator];
-    await submit("released");
-    await other("released");
-    await expect(other("another result")).rejects.toMatchObject({ code: "report_conflict" });
-    expect((await d.daemon.orderResult(threadId, orderId))?.reports.map(({ text }) => text)).toEqual(["released"]);
+    const text = `released ${String.fromCharCode(0xd800)}`;
+    const reports = async () => (await d.daemon.orderResult(threadId, orderId))?.reports.map(({ text }) => text);
+    await submit(text);
+    expect(await reports()).toEqual([text]);
+    await other(text);
+    await expect(other(`released ${String.fromCharCode(0xd801)}`)).rejects.toMatchObject({ code: "report_conflict" });
+    d.daemon.registry.remove([dev.record!.agentId]);
+    await expect(fromOperator(text)).resolves.toBeUndefined();
+    expect(await reports()).toEqual([text]);
   });
 
   it("rejects an interim in a closed Order and exposes its pending result in the CLI", async () => {
@@ -103,12 +115,11 @@ describe("explicit result-pending marker (#304)", () => {
     await dev.connect(me);
     const { threadId, orderId } = await c.ask({ body: "run the job", channel: "lab" });
     await untilClosed(c, threadId, orderId);
-    const cli = (...args: string[]) => promisify(execFile)(process.execPath, ["packages/cli/bin/cafe.js", ...args], {
-      env: { ...process.env, CAFE_HOME: d.home, CAFE_DAEMON: `http://${d.addr}` },
-    });
-    const { stdout } = await cli("thread", threadId);
+    const cli = (...args: string[]) => runCafe(args, { addr: d.addr, home: d.home });
+    const { status, stdout } = await cli("thread", threadId);
+    expect(status).toBe(0);
     expect(stdout).toContain(`cafe wait ${threadId} --order ${orderId}`);
-    expect(stdout.trimEnd().endsWith("— done")).toBe(false);
+    expect(stdout.split("\n")).not.toContain("— done");
     const exact = JSON.parse((await cli("--json", "thread", threadId, "--order", orderId)).stdout);
     expect(exact).toMatchObject({ taskStatus: "awaiting_report", resultPending: true });
     await expect(dev.replyToOrder(threadId, orderId, "lost interim")).rejects.toMatchObject({ code: "order_closed" });

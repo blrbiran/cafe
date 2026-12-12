@@ -416,6 +416,11 @@ program
     // #336: current Thread task status can include work delegated in earlier turns. An ordinary
     // failed or cancelled Order may also get a matching task status from the projection.
     const repeatsOrderStatus = delegatedChildren === 0 && taskStatus === status && (status === "failed" || status === "cancelled");
+    const lateIds = afterCancelEventIds(t.events, status === "cancelled" && t.meta.closedAt ? { orderId, at: t.meta.closedAt } : undefined);
+    const history = t.events.map((event) => {
+      const line = describe(event, agents, lateIds.has(event.eventId), recorded);
+      return line && pending && event.orderId === orderId && event.event.type === "order.closed" ? `${line} — result pending` : line;
+    }).filter(Boolean);
     const lines = [
       `${t.meta.from.address}: ${openingBody ?? t.meta.summary}`,
       ...((t.meta.channel ?? "default") !== "default" ? [`channel: #${t.meta.channel}`] : []),
@@ -424,7 +429,7 @@ program
       ...(delegation ? [delegation.replace("<id>", id)] : []),
       ...(taskStatus && !repeatsOrderStatus ? [`task status: ${taskStatus}`] : []),
       ...att,
-      ...((lateIds) => t.events.map((e) => describe(e, agents, lateIds.has(e.eventId), recorded)).filter(Boolean))(afterCancelEventIds(t.events, t.meta.status === "cancelled" && t.meta.closedAt ? { orderId: t.meta.orderId, at: t.meta.closedAt } : undefined)),
+      ...history,
       ...(t.hasMore && t.events.length ? [`Older events remain. Run:\n  cafe thread ${id} --before ${t.events[0]!.eventId}`] : []),
       ...(t.hiddenHeartbeats ? [`${t.hiddenHeartbeats} older heartbeat events hidden (add --heartbeat to show them).`] : []),
       ...(children ? ["", "Linked tasks:", ...(childView?.isRoot === false ? ["  This Host's view may omit tasks on other Hosts. Check the Root for the network view."] : []), ...(children.length ? children.flatMap((child) => [

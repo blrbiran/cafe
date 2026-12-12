@@ -7550,7 +7550,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!first || (first.event.type === "order.reported" && first.event.text === text)) return first;
     // A predecessor could have committed several reports. Preserve retries of those facts.
     const duplicate = this.facts.reportExists(file, order.orderId, text);
-    if (duplicate) return duplicate;
+    if (duplicate?.event.type === "order.reported" && duplicate.event.text === text) return duplicate;
+    if (duplicate) {
+      // Legacy aliases are the rare collision case; the hash is not exact text evidence.
+      const exact = this.store.readOrderEvents(file, order.orderId).find(({ event }) => event.type === "order.reported" && event.text === text);
+      if (exact) return exact;
+    }
     throw new RpcError("report_conflict", "a different result is already recorded for this Order; use a follow-up to correct it");
   }
 
@@ -7569,25 +7574,29 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const humanOwner = auth.ownerKey !== undefined && this.ownsHumanOrder(order, auth.ownerKey);
     if (!humanOwner && (!auth.operator || order.from.host !== this.host)) throw new RpcError("not_owner", "report with the Order owner's key, or as the local operator on the Order's Host");
     if (!this.closingEvent(threadId, orderId)) throw new RpcError("order_open", "reply to the open Order instead");
-    // --as labels the operator report with a registered Barista's address; it stays an operator report.
+    const meta = this.metaOf(threadId)!;
+    const duplicate = this.existingResultReport(order, meta.file, text, { source: "operator" });
+    if (duplicate) {
+      if (!this.isRoot) this.deliverReportToRoot(threadId, duplicate);
+      return { reported: false, threadId, orderId };
+    }
+    // --as labels a new operator report; a retry does not depend on that member remaining in the registry.
     let targetAgentId: string | undefined;
     if (auth.asMember) {
       const rec = this.registry.all().find((r) => r.address === auth.asMember || r.agentId === auth.asMember || r.name === auth.asMember);
       if (!rec) throw new RpcError("unknown_target", `no registered Barista matches ${auth.asMember}`);
       targetAgentId = rec.agentId;
     }
-    const meta = this.metaOf(threadId)!;
     const actor: EventActor = humanOwner ? { kind: "human", principalId: "owner" } : { kind: "operator", principalId: "operator" };
-    const duplicate = this.existingResultReport(order, meta.file, text, { source: "operator" });
-    const report: ThreadEnvelope = duplicate ?? {
+    const report: ThreadEnvelope = {
       eventId: ulid(), threadId, orderId, host: this.host, at: Date.now(),
       ...(this.tlsContext?.network ? { eventHostId: this.hostId } : {}),
       actor,
       event: { type: "order.reported", agentId: targetAgentId ?? "operator", source: "operator", text },
     };
-    if (!duplicate) this.recordEvent(report);
+    this.recordEvent(report);
     if (!this.isRoot) this.deliverReportToRoot(threadId, report);
-    return { reported: !duplicate, threadId, orderId };
+    return { reported: true, threadId, orderId };
   }
 
   /** Delete exactly one finished Thread and everything derived from it (#166). Refuses an open

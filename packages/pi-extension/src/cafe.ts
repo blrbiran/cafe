@@ -2011,7 +2011,8 @@ export default function cafe(pi: ExtensionAPI) {
       }
       // Both original IDs select an explicit report, even while a different Order is active.
       if (params.reportOrderId !== undefined || (params.reportThreadId !== undefined && !params.finalResult)) {
-        if (!params.reportThreadId || !params.reportOrderId || params.threadId !== undefined || params.orderId !== undefined) {
+        if (!params.reportThreadId || !params.reportOrderId || params.threadId !== undefined || params.orderId !== undefined ||
+            params.attachments !== undefined || params.resultPending !== undefined) {
           throw new Error("A result report requires both original identifiers and text only.");
         }
         return reportResult(params.reportThreadId, params.reportOrderId, params);
