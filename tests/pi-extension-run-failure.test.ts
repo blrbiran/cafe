@@ -44,6 +44,16 @@ describe("pi extension run failure evidence (#347)", () => {
     expect(events.some((e) => e.event.type === "order.replied")).toBe(false);
   });
 
+  it("does not claim a raw error was logged when the runtime supplied none", async () => {
+    process.env.CAFE_HOST_AGENT = "pi";
+    const { pi, c } = await setup();
+    const order = await c.ask({ body: "do the thing", to: "widgets@root" });
+    await waitFor(() => orders(pi).length === 1);
+    const closed = untilClosed(c, order.threadId, order.orderId);
+    await endRun(pi, "pi", [asCustom(orders(pi)[0]!), errorAssistant()]);
+    expect((await closed).find((e) => e.event.type === "order.declined")?.event).toMatchObject({ reason: "model_error (the model call failed)" });
+  });
+
   it.each(["pi", "omp"] as const)("reports a started run when a tool ran before the error (%s)", async (host) => {
     process.env.CAFE_HOST_AGENT = host;
     const { pi, c } = await setup();

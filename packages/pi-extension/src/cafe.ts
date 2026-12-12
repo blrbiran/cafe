@@ -166,7 +166,7 @@ export function modelFailureReason(failure: ModelFailure): string {
   const partial = failure.partial
     ? ` after a partial answer (${failure.partial.chars} characters, ${failure.partial.interimStored ? "posted as an interim reply" : "not posted as an interim reply"})`
     : "";
-  return `${what}${partial}; the raw error is in the runtime log`;
+  return `${what}${partial}${failure.errorMessage?.trim() ? "; the raw error is in the runtime log" : ""}`;
 }
 
 /** v4-28 (#297): one assistant message's text in an Order run, as the extension recorded it. */
