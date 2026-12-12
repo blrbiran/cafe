@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, statSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
-import { eventAssignments, eventRoute, threadParticipantsFromEvents, type AgentRecord, type OrderAssignment, type OrderAssignmentReference, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { eventAssignments, eventRoute, orderReplyView, threadParticipantsFromEvents, type AgentRecord, type OrderAssignment, type OrderAssignmentReference, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { cacheStatements, envelopesOf, parseEnvelope } from "./store/core.ts";
 import { CallerPrincipals } from "./store/principals.ts";
 import { OwnerDeliveryData } from "./store/owner-delivery.ts";
@@ -173,6 +173,8 @@ export interface OrderResultMarkers {
   /** Round 97: children whose `subthread.closed` this Order recorded, and those before its last final. */
   closedChildren: string[] | undefined;
   finalReplyChildren: string[] | undefined;
+  /** Round 120 (#304): the exact Order's latest final reply declared that no result exists yet. */
+  resultPending?: true;
 }
 
 export interface StoredOrderAssignment {
@@ -2745,12 +2747,17 @@ export class Store {
     // (thread_id, seq) index for its order; the partial final-answer index seeks the Order's finals
     // (one or two rows) and sorts them.
     const final = this.db.prepare("SELECT at, seq FROM events WHERE thread_id = ? AND order_id = ? AND final_answer = 1 ORDER BY +seq DESC LIMIT 1").get(threadId, orderId) as { at: number; seq: number } | undefined;
+    // A defer is accepted only as the first final response. An ordinary late reply cannot clear it.
+    const first = !reported && final && this.db.prepare("SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND final_answer = 1 ORDER BY +seq LIMIT 1").get(threadId, orderId) as { json: string } | undefined;
+    const firstEnv = first ? parseEnvelope(first.json) : undefined;
+    const resultPending = firstEnv ? orderReplyView(this.hydrate(firstEnv).event)?.resultPending === true : false;
     // Round 97: the children's closes this Order recorded, by event order (`taskReported`).
     const closes = this.db.prepare("SELECT child_thread_id AS child, seq FROM events WHERE thread_id = ? AND order_id = ? AND type = 'subthread.closed' ORDER BY +seq").all(threadId, orderId) as { child: string | null; seq: number }[];
     const ids = (rows: typeof closes) => [...new Set(rows.flatMap((r) => (r.child ? [r.child] : [])))];
     return {
       reported,
       finalReplyAt: final?.at,
+      ...(resultPending ? { resultPending: true as const } : {}),
       closedChildren: closes.length ? ids(closes) : undefined,
       finalReplyChildren: final && closes.length ? ids(closes.filter((r) => r.seq < final.seq)) : undefined,
     };
@@ -2912,7 +2919,7 @@ export class Store {
     const row = this.db.prepare("SELECT json FROM events WHERE event_id = ? AND thread_id = ? AND (order_id = ? OR ? IS NULL)").get(event.replyEventId, env.threadId, env.orderId, env.orderId ?? null) as { json: string } | undefined;
     const reply = row ? parseEnvelope(row.json)?.event : undefined;
     if (reply?.type !== "order.replied") return env;
-    return { ...env, event: { ...event, text: reply.text, ...(reply.attachments?.length ? { attachments: reply.attachments } : {}) } };
+    return { ...env, event: { ...event, text: reply.text, ...(reply.attachments?.length ? { attachments: reply.attachments } : {}), ...(reply.resultPending ? { resultPending: true } : {}) } };
   }
 
   /** Hydrate a batch: one `IN` query for every reference that needs it, not one per row. */
@@ -2939,7 +2946,7 @@ export class Store {
       const reply = replies.get(event.replyEventId);
       // The reply must be this Order's (see `hydrate`).
       if (reply?.event.type !== "order.replied" || reply.orderId !== env.orderId) return env;
-      return { ...env, event: { ...event, text: reply.event.text, ...(reply.event.attachments?.length ? { attachments: reply.event.attachments } : {}) } };
+      return { ...env, event: { ...event, text: reply.event.text, ...(reply.event.attachments?.length ? { attachments: reply.event.attachments } : {}), ...(reply.event.resultPending ? { resultPending: true } : {}) } };
     });
   }
 

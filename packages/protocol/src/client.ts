@@ -802,6 +802,17 @@ export class CafeClient {
     await this.req(Methods.orderReport, params);
   }
 
+  /**
+   * Round 120 (#304): declare that this accepted Order has no result yet; the Order closes done but
+   * its result reads as pending until `report()` delivers it. Requires `explicit-defer-v1`.
+   */
+  async defer(params: { threadId: string; orderId: string; text: string }): Promise<void> {
+    if (!this.features?.includes("explicit-defer-v1")) {
+      throw new RpcError("defer_unsupported", "this daemon does not support marking a result as pending");
+    }
+    await this.req(Methods.orderDefer, params);
+  }
+
   async resumeOrderResults(threadId: string, orderId: string): Promise<ThreadEnvelope[]> {
     if (!this.peer) throw new Error("not connected to cafe daemon");
     return this.peer.request(Methods.orderResumeResults, { threadId, orderId });
@@ -809,7 +820,7 @@ export class CafeClient {
 
   /** v4-21: the whole result of an Order this Agent asked (replies, result reports, declines). */
   async orderResult(threadId: string, orderId: string): Promise<{
-    threadId: string; orderId: string; status: string; taskStatus?: string; finalReplyAt?: number;
+    threadId: string; orderId: string; status: string; taskStatus?: string; finalReplyAt?: number; resultPending?: true;
     /** Linked tasks known to the closing Host at this Order's close, not their current status. */
     linkedOpen?: number;
     replies: Array<{ agentId: string; address?: string; eventId?: string; text: string; at: number }>;

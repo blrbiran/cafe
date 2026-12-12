@@ -35,19 +35,19 @@ describe("rules routing decisions (#39)", () => {
     expect(BARISTAS.find((b) => b.agentId === d.targets[0])?.name).toBe("billing");
   });
 
-  it("declares no owner when nobody shares anything, and never asks everyone (#333)", async () => {
-    const d = await decide("what is the meaning of life");
-    expect(d.noOwner).toBe(true);
-    expect(d.failure).toBe("no_owner");
-    expect(d.targets).toEqual([]);
+  it("routes a greeting with a positive match", async () => {
+    const hello = { ...BARISTAS[0]!, name: "hello" };
+    const d = await new RulesRouter().decide({ order: evalOrder("Hello!"), candidates: [hello] });
+    expect(d.targets).toEqual([hello.agentId]);
+    expect(d.noOwner).toBeUndefined();
   });
 
-  it("still fans out to at most TOP_K when the overlap is weak but real (#39)", async () => {
-    // `react hooks` shares tokens with several Baristas: a real question, not a no-owner answer.
-    const d = await decide("which react hooks should we use for data fetching");
+  it.each(["what is the meaning of life", "库连不上了", "发版流程卡住了", "Hi, diagnose foobars", "工具库无法加载"])("keeps bounded fallback for %s", async (body) => {
+    const d = await decide(body);
     expect(d.noOwner).toBeUndefined();
-    expect(d.targets.length).toBeGreaterThanOrEqual(1);
-    expect(d.targets.length).toBeLessThanOrEqual(TOP_K);
+    expect(d.mode).toBe("multicast");
+    expect(d.targets).toEqual(["id-mobile", "id-billing", "id-db"]);
+    expect(d.targets).toHaveLength(TOP_K);
   });
 
   it("broadcasts only when the customer asks everyone", async () => {
@@ -84,6 +84,36 @@ describe("rules routing decisions (#39)", () => {
     expect(d.mode).toBe("multicast");
     const names = d.targets.map((id) => BARISTAS.find((b) => b.agentId === id)?.name);
     expect(names).toEqual(expect.arrayContaining(["web", "billing"]));
+  });
+
+  it("keeps a comparison with CJK conjunctions in one delivery", async () => {
+    const d = await decide("对比退款失败以及部署超时");
+    expect(d.mode).toBe("unicast");
+    expect(d.variants).toBeUndefined();
+  });
+
+  it("uses legacy activity only when the current activity list is absent", async () => {
+    const billing = BARISTAS.find((b) => b.name === "billing")!;
+    const legacy = { ...billing, agentId: "legacy", activeThreadId: "t" };
+    const available = { ...billing, agentId: "available", activeThreadId: "t", activeOrders: [] };
+    const d = await new RulesRouter().decide({ order: evalOrder("invoice"), candidates: [legacy, available] });
+    expect(d.targets).toEqual(["available"]);
+    expect(d.whyNot).toEqual([{ agentId: "legacy", reason: "at its order limit" }]);
+  });
+
+  it("credits availability ahead of decline history and explains an equal match honestly", async () => {
+    const billing = BARISTAS.find((b) => b.name === "billing")!;
+    const waiting = { ...billing, agentId: "waiting", waitingFor: { kind: "select" as const, since: 1 } };
+    const idle = { ...billing, agentId: "idle" };
+    const tied = { ...idle, agentId: "tied" };
+    const hints = new Map([[waiting.agentId, { identity: "billing@h", answered: 0, declined: 1, failed: 0, declinedTopics: { invoice: 1 } }]]);
+    const d = await new RulesRouter().decide({ order: evalOrder("invoice"), candidates: [waiting, idle, tied], hints });
+    expect(d.targets).toEqual(["idle"]);
+    expect(d.demoted).toBeUndefined();
+    expect(d.whyNot).toEqual([
+      { agentId: "tied", reason: "equal rank; candidate order broke the tie" },
+      { agentId: "waiting", reason: "waiting for input" },
+    ]);
   });
 
   it("prefers an available member among equals and never overrides a better owner (#333)", async () => {

@@ -10,9 +10,8 @@
  * case that fell back to rules is counted as a fallback (not a silent pass).
  */
 import { writeFileSync } from "node:fs";
-import { LlmRouter, RulesRouter, TOP_K, piComplete, type Router } from "../packages/daemon/src/router.ts";
-import type { RoutingDecision } from "@cafe/protocol";
-import { EVAL_CASES, EXTRA_CASES, TEAM_CASES, agentRecords, evalOrder } from "../tests/routing-fixtures.ts";
+import { LlmRouter, RulesRouter, piComplete, type Router } from "../packages/daemon/src/router.ts";
+import { EVAL_CASES, EXTRA_CASES, TEAM_CASES, agentRecords, evalOrder, routingOutcome } from "../tests/routing-fixtures.ts";
 
 const args = process.argv.slice(2);
 const flag = (name: string): string | undefined => {
@@ -34,18 +33,11 @@ const baristas = agentRecords("eval");
 const blockedTeamCases = TEAM_CASES.filter((c) => c.blocked);
 const cases = [...EVAL_CASES, ...EXTRA_CASES, ...TEAM_CASES.filter((c) => !c.blocked)];
 
-interface Attempt {
+type Attempt = ReturnType<typeof routingOutcome> & {
   q: string;
-  expected: string[];
-  mode: string;
-  got: string[];
-  gotMode: string;
-  pass: boolean;
   fallback: boolean;
   ms: number;
-  /** How many per-target variants the decision carried (v4-7 #39). */
-  variantCount: number;
-}
+};
 
 const router: Router = model ? new LlmRouter(await piComplete(model), new RulesRouter(), { timeoutMs, concurrency, cache: false }) : new RulesRouter();
 
@@ -53,23 +45,9 @@ async function once(): Promise<Attempt[]> {
   const out: Attempt[] = [];
   for (const c of cases) {
     const started = performance.now();
-    const d: RoutingDecision = await router.decide({ order: evalOrder(c.q), candidates: baristas });
+    const decision = await router.decide({ order: evalOrder(c.q), candidates: baristas });
     const ms = performance.now() - started;
-    const names = d.targets.map((id) => baristas.find((b) => b.agentId === id && b.name)?.name ?? id.replace(/^id-/, ""));
-    const gotMode = d.noOwner ? "abstain" : d.mode;
-    const wantMode = c.noOwner ? "abstain" : model && c.llmAbstains ? "abstain" : c.mode ?? "unicast";
-    const sameSet = (a: string[], b: string[]) => a.slice().sort().join(",") === b.slice().sort().join(",");
-    let pass: boolean;
-    if (wantMode === "abstain") pass = d.noOwner === true && names.length === 0;
-    else if (c.topK) pass = d.mode === "multicast" && d.targets.length >= 1 && d.targets.length <= TOP_K;
-    else if (d.mode !== wantMode) pass = false;
-    else if (wantMode === "broadcast") pass = names.length === baristas.length;
-    else if (wantMode === "unicast") pass = names.length === 1 && names[0] === c.expect[0];
-    else pass = sameSet(names, c.expect);
-    // A case that expects per-target variants (v4-7 #39) must also carry that many.
-    const variantCount = d.variants ? Object.keys(d.variants).length : 0;
-    const variantsOk = c.variants === undefined || variantCount === c.variants;
-    out.push({ q: c.q, expected: c.expect, mode: wantMode, got: names, gotMode, pass: pass && variantsOk, fallback: !!d.llmError, ms, variantCount });
+    out.push({ q: c.q, ...routingOutcome(c, decision, !!model), fallback: !!decision.llmError, ms });
   }
   return out;
 }
@@ -78,11 +56,10 @@ const runs: Attempt[][] = [];
 for (let i = 0; i < repeat; i++) runs.push(await once());
 const all = runs.flat();
 
-// Same input, different delivery is a routing bug even when each run "passes":
-// report mode/target variance across repeats (#39).
+// Include delivery text in stability checks, even when mode and recipients stay the same.
 const variants = new Map<string, Set<string>>();
 for (const a of all) {
-  const key = `${a.gotMode}:${[...a.got].sort().join(",")}`;
+  const key = JSON.stringify(a.actual);
   const seen = variants.get(a.q) ?? new Set<string>();
   seen.add(key);
   variants.set(a.q, seen);
@@ -108,7 +85,7 @@ const report = {
   unstable,
   misses: all
     .filter((a) => !a.pass)
-    .map((a) => ({ q: a.q, expected: `${a.mode}: ${a.expected.join(", ")}`, got: `${a.gotMode}: ${a.got.join(", ")}` })),
+    .map(({ q, expected, actual }) => ({ q, expected, got: actual })),
 };
 
 if (json) {
@@ -124,7 +101,7 @@ if (json) {
     console.log(`unstable across ${repeat} repeats: ${unstable.length} case(s)`);
     for (const u of unstable) console.log(`  varies: "${u.q}" → ${u.runs.join(" / ")}`);
   }
-  for (const m of report.misses) console.log(`  miss: "${m.q}" → ${m.got} (expected ${m.expected})`);
+  for (const m of report.misses) console.log(`  miss: "${m.q}" → ${JSON.stringify(m.got)} (expected ${JSON.stringify(m.expected)})`);
   if (outFile) {
     writeFileSync(outFile, `${JSON.stringify(report, null, 2)}\n`);
     console.log(`wrote ${outFile}`);

@@ -100,7 +100,9 @@ describe("delivery uses the per-target text", () => {
     expect(res.decision.variants).toBeUndefined();
     const routed = thread.events.find((e: { event: { type: string } }) => e.event.type === "order.routed");
     expect(routed.event.decision.variants).toBeUndefined();
-    expect(JSON.stringify(thread.events)).not.toContain('"variants"');
+    expect(res.decision.downgradeReason).toBe(complete ? undefined : "variants");
+    expect(routed.event.decision.downgradeReason).toBe(complete ? undefined : "variants");
+    expect(JSON.stringify(thread.events)).not.toContain('"variants":');
   }, 20_000);
 
   it.each(["abstain", "contradictory"] as const)("settles a %s negative decision without assigning or delivering (#331)", async (kind) => {

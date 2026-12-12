@@ -6,9 +6,13 @@ export const DEFAULT_PORT = 4777;
  * Feature flags a Daemon advertises (v4-11 §7 named the idea; v4-12 adds the wire fields and the
  * mixed-release behaviour). An old peer omits the list; absent means none.
  */
-export const FEATURES = ["teams", "channels", "escalate", "collect", "digests", "team-sessions", "team-child-view", "human-clarifications", "host-auth-v1", "caller-auth-v1", "local-collection-v1"] as const;
+export const FEATURES = ["teams", "channels", "escalate", "collect", "digests", "team-sessions", "team-child-view", "human-clarifications", "host-auth-v1", "caller-auth-v1", "local-collection-v1", "explicit-defer-v1"] as const;
 export type Feature = (typeof FEATURES)[number];
-/** Daemon capabilities shipped in this build. Local collection awaits the installed-package gate. */
+/**
+ * Daemon capabilities shipped in this build. Local collection awaits the installed-package gate.
+ * `explicit-defer-v1` uses a separate Agent method. The client checks the advertised feature
+ * before calling it, and journal readers can handle the result marker as an optional field.
+ */
 export const CURRENT_FEATURES: readonly Feature[] = FEATURES.filter((feature) => feature !== "caller-auth-v1" && feature !== "local-collection-v1");
 
 /**

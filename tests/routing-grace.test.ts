@@ -191,31 +191,6 @@ describe("fan-out wait policy (#39)", () => {
     expect(result).toMatchObject({ status: "done", replies: [{ text: "fast result" }, { text: "slow result" }] });
   });
 
-  it("keeps the legacy skip for an acknowledged target without the negotiated policy (#332 fence)", async () => {
-    // The policy path waits for an acknowledged target; that must not leak into an Order without a
-    // committed policy. This pins the fence: legacy behaviour is unchanged.
-    const d = await startDaemon("legacy-grace", { mode: "root", timing: { ...FAST, graceMs: 60 } });
-    cleanup.push(d.stop);
-    let fastHandle: OrderHandle | undefined;
-    let slowHandle: OrderHandle | undefined;
-    const fast = await barista(d.addr, identity("legacy-fast"), async (h) => { fastHandle = h; });
-    cleanup.push(() => fast.client.close());
-    const slow = await barista(d.addr, identity("legacy-slow"), async (h) => { slowHandle = h; });
-    cleanup.push(() => slow.client.close());
-    const c = await customer(d.addr);
-    cleanup.push(() => c.close());
-    const order = await c.ask({ body: "legacy fan-out", broadcast: true });
-    await waitFor(() => !!fastHandle && !!slowHandle);
-    // The slow target acknowledges and then works past grace: legacy still marks it skipped.
-    await slowHandle!.ack();
-    await fastHandle!.reply("first");
-    await delay(3 * 60);
-    const file = d.daemon.thread(order.threadId)!.meta.file;
-    expect(d.daemon.store.readOrderEvents(file, order.orderId)).toEqual(expect.arrayContaining([
-      expect.objectContaining({ event: expect.objectContaining({ type: "order.declined", skipped: true }) }),
-    ]));
-  });
-
   it("streams both accepted replies through the blocking CLI, including one after grace", async () => {
     const graceMs = 40;
     const d = await startDaemon("collection-cli", { mode: "root", config: { security: { mode: "tls", tls: { port: 0 } } },

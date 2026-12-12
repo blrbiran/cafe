@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { AgentRecord, Order, RoutingDecision, RoutingHint } from "@cafe/protocol";
-import { historyPenalty, overlappingDeclines, tokenize, topicHanzi } from "./hints.ts";
+import { historyPenalty, overlappingDeclines, tokenize } from "./hints.ts";
 import { noOwnerDecision } from "./orders/routing.ts";
 
 export interface RouteInput {
@@ -46,36 +46,26 @@ const INTENT_GROUPS: ReadonlyArray<{ test: RegExp; words: readonly string[] }> =
 /** Longer tokens are more specific: `elasticsearch` should beat a generic `index` hit. */
 const specific = (t: string) => (t.length >= 8 ? 2 : 0);
 
-/**
- * Round 120 (#333): whether this Barista can start work now. A member waiting at a terminal
- * dialog, or already at its concurrency limit, is still eligible — ownership decides first — but it
- * must not beat an equally good idle member. `busy` alone is not enough: busy covers "doing work"
- * and "blocked at a dialog" alike.
- */
-export function isAvailable(c: Pick<AgentRecord, "waitingFor" | "activeOrders" | "concurrency">): boolean {
-  if (c.waitingFor) return false;
-  return (c.activeOrders?.length ?? 0) < Math.max(1, c.concurrency);
-}
-
-/** A short, model-readable availability label; the same predicate the rules tie-break uses. */
-export function availabilityLabel(c: Pick<AgentRecord, "waitingFor" | "activeOrders" | "concurrency">): string {
+/** Availability breaks ownership ties. Only report load and the presence of a dialog. */
+function availabilityLabel(c: AgentRecord): string {
   if (c.waitingFor) return "waiting";
-  const active = c.activeOrders?.length ?? 0;
-  return isAvailable(c) ? "yes" : `${active}/${Math.max(1, c.concurrency)} orders`;
+  const active = c.activeOrders?.length ?? (c.activeThreadId ? 1 : 0);
+  const capacity = Math.max(1, c.concurrency);
+  return active < capacity ? "yes" : `${active}/${capacity} orders`;
 }
 
-// A rough guard for English conjunctions, not a general language parser. A second matching
-// noun phrase ("compare billing and search latency") is not an independent request or symptom.
-const describesTask = /^(?:please\s+)?(?:add|check|correct|debug|document|explain|fix|implement|investigate|remove|review|rotate|test|update|verify)\b|\b(?:is|are|was|were|being|has|have|fails?|shows?|returns?)\b|\berror\s+(?:in|on)\b/i;
 
-/**
- * Round 120 (#333): the one test for "this clause is a task someone could own". The rules path uses
- * it to decide whether a two-clause question may fan out; the model path uses the same function to
- * decide whether private parts may be sent. A comparison ("compare billing, and search latency") is
- * a single task and must not become two private halves on either path.
- */
-export function describesTaskClause(text: string): boolean {
-  return describesTask.test(text);
+// Require a task or symptom on each side of an English conjunction. Retain the mechanical
+// CJK forms and reject explicit comparison cues even when both sides contain task words.
+const describesTask = /^(?:please\s+)?(?:add|check|correct|debug|document|explain|fix|implement|investigate|remove|review|rotate|test|update|verify)\b|\b(?:is|are|was|were|being|has|have|fails?|shows?|returns?)\b|\berror\s+(?:in|on)\b/i;
+const comparison = /^(?:please\s+)?(?:compare|comparing)\b|\bdifferences?\s+between\b|^(?:(?:请|請|帮我|幫我)\s*)?(?:比较|比較|对比|對比)/i;
+const cjkText = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const cjkBoundary = /[；;]|以及|并且|同时|还有/;
+
+function independentClauses(body: string, parts: string[]): boolean {
+  if (parts.length !== 2 || comparison.test(body)) return false;
+  const hasCjkBoundary = cjkBoundary.test(body);
+  return parts.every((part) => describesTask.test(part) || (hasCjkBoundary && cjkText.test(part)));
 }
 
 /**
@@ -84,13 +74,13 @@ export function describesTaskClause(text: string): boolean {
  * rewrites the customer's words, only splits on a conjunction that separates two whole clauses.
  */
 export function splitClauses(body: string): [string, string] | undefined {
-  // English: ", and " / ", also " / " and also " (never a bare "and", which joins within a clause).
-  const en = body.match(/^(.{3,}?)(?:,\s*(?:and|also)\s+|\s+and\s+also\s+)(.{3,})$/i);
-  if (en) return [en[1]!.trim(), en[2]!.trim()];
-  // CJK punctuation or 以及 between two clauses.
-  const cjk = body.match(/^(.{2,}?)\s*(?:[；;]|以及)\s*(.{2,})$/);
-  if (cjk) return [cjk[1]!.trim(), cjk[2]!.trim()];
-  return undefined;
+  // Never use bare "and" here. Multiple boundaries describe more than two parts.
+  const parts = body.split(/(,\s*(?:and|also)\s+|\s+and\s+also\s+|[；;]|以及)/i);
+  if (parts.length !== 3) return;
+  const left = parts[0]!.trim();
+  const right = parts[2]!.trim();
+  const minLength = cjkBoundary.test(parts[1]!) ? 2 : 3;
+  if ([left, right].every((part) => part.length >= minLength && /^.*$/.test(part))) return [left, right];
 }
 
 /**
@@ -107,12 +97,8 @@ export class RulesRouter implements Router {
   readonly name = "rules" as const;
 
   /** Keyword score of one candidate against one text; shared by whole-body and per-clause scoring. */
-  private score(c: AgentRecord, body: Set<string>, raw: string): { score: number; weak: number; topicChars: number } {
+  private score(c: AgentRecord, body: Set<string>, raw: string): { score: number; weak: number } {
     const text = tokenize(`${c.name} ${c.duty ?? ""} ${c.tags.join(" ")} ${c.description} ${c.scope.join(" ")}`);
-    const hanzi = topicHanzi(`${c.name} ${c.duty ?? ""} ${c.tags.join(" ")} ${c.description} ${c.scope.join(" ")}`);
-    const asked = topicHanzi(raw);
-    let topicChars = 0;
-    for (const ch of asked) if (hanzi.has(ch)) topicChars++;
     let score = 0;
     if (mentions(body, c.name)) score += 5;
     // A duty is a responsibility label ("tester", "writer"): stronger than a generic token,
@@ -121,13 +107,16 @@ export class RulesRouter implements Router {
     for (const t of c.tags) {
       if (mentions(body, t)) score += 3 + specific(t);
     }
-    for (const t of text) if (body.has(t)) score += 1 + specific(t);
+    let weak = 0;
+    for (const t of text) {
+      if (!body.has(t)) continue;
+      score += 1 + specific(t);
+      weak++;
+    }
     for (const group of INTENT_GROUPS) {
       if (group.test.test(raw) && group.words.some((w) => text.has(w))) score += 10;
     }
-    // Weak signal for the top-k fallback: how many body tokens this Barista mentions at all.
-    const weak = [...body].filter((t) => text.has(t)).length;
-    return { score, weak, topicChars };
+    return { score, weak };
   }
 
   async decide({ order, candidates, hints, broadcast }: RouteInput): Promise<RoutingDecision> {
@@ -136,14 +125,13 @@ export class RulesRouter implements Router {
     const body = tokenize(order.body);
     const scored = candidates
       .map((c) => {
-        const { score, weak, topicChars } = this.score(c, body, order.body);
+        const { score, weak } = this.score(c, body, order.body);
         const penalty = historyPenalty(hints?.get(c.agentId), body);
-        const tiebreak = (c.status === "idle" ? 0.5 : 0) - penalty;
-        return { c, score, weak, topicChars, penalty, tiebreak, available: isAvailable(c) };
+        const idleBonus = c.status === "idle" ? 0.5 : 0;
+        const availability = availabilityLabel(c);
+        return { c, score, weak, penalty, idleBonus, tiebreak: idleBonus - penalty, availability };
       })
-      // Round 120 (#333): availability is a tie-break only, like history. A strictly better
-      // description match still wins, so ownership is never overridden by load.
-      .sort((a, b) => b.score - a.score || b.weak - a.weak || Number(b.available) - Number(a.available) || b.tiebreak - a.tiebreak);
+      .sort((a, b) => b.score - a.score || b.weak - a.weak || Number(b.availability === "yes") - Number(a.availability === "yes") || b.tiebreak - a.tiebreak);
     const matched = scored.filter((s) => s.score >= 1);
     const best = matched[0];
     if (best) {
@@ -152,8 +140,7 @@ export class RulesRouter implements Router {
       if (matched.length >= 2) {
         const parts = splitClauses(order.body);
         const clauses = parts ?? order.body.split(/\b(?:and(?:\s+also)?|also|plus|as well as)\b|并且|同时|还有/i).map((part) => part.trim());
-        const cjkBoundary = /[；;]|以及|并且|同时|还有/.test(order.body);
-        const owners = (cjkBoundary || clauses.every((part) => describesTaskClause(part))) ? this.clauseOwners(clauses, candidates) : undefined;
+        const owners = independentClauses(order.body, clauses) ? this.clauseOwners(clauses, candidates) : undefined;
         if (owners) {
           const targets = owners.map((c) => c.agentId);
           const otherMatches = matched.filter((s) => !targets.includes(s.c.agentId));
@@ -170,17 +157,25 @@ export class RulesRouter implements Router {
           };
         }
       }
-      // Only Baristas that tied with the target on the description were actually moved by history.
-      const demoted = matched.filter((s) => s !== best && s.score === best.score && s.penalty > best.penalty);
+      const runnersUp = matched.slice(1);
+      const demoted = runnersUp.filter((s) => s.score === best.score && s.weak === best.weak &&
+        (s.availability === "yes") === (best.availability === "yes") &&
+        s.idleBonus >= best.idleBonus && s.penalty > best.penalty);
       const history = demoted.length
         ? `; history: ${demoted.map((s) => `${s.c.address} declined similar orders`).join(", ")}`
         : "";
-      const runnerUp = matched[1];
+      const runnerUp = runnersUp[0];
       const closeCall = runnerUp !== undefined && runnerUp.score >= best.score * 0.6;
-      const whyNot = matched
-        .filter((s) => s !== best)
-        .slice(0, 3)
-        .map((s) => ({ agentId: s.c.agentId, reason: demoted.includes(s) ? "recently declined similar orders" : `description score ${s.score} < ${best.score}` }));
+      const whyNot = runnersUp.slice(0, TOP_K).map((s) => {
+        let reason = "equal rank; candidate order broke the tie";
+        if (s.score < best.score) reason = `description score ${s.score} < ${best.score}`;
+        else if (s.weak < best.weak) reason = "fewer matching keywords";
+        else if (best.availability === "yes" && s.availability !== "yes") {
+          reason = s.availability === "waiting" ? "waiting for input" : "at its order limit";
+        } else if (demoted.includes(s)) reason = "recently declined similar orders";
+        else if (s.tiebreak < best.tiebreak) reason = "another equally matched Barista was idle";
+        return { agentId: s.c.agentId, reason };
+      });
       return {
         targets: [best.c.agentId],
         mode: "unicast",
@@ -193,27 +188,18 @@ export class RulesRouter implements Router {
         ...(demoted.length ? { demoted: demoted.map((s) => s.c.agentId) } : {}),
       };
     }
-    // Bounded fan-out: the caller chose top-k over asking nobody and over
-    // broadcasting to the whole network.
-    const top = scored.slice(0, Math.min(TOP_K, scored.length));
-    const leftOut = scored.slice(top.length, top.length + 3);
-    // Round 120 (#333): a body that shares no token, stem or content character with any candidate is
-    // not a borderline question, it is one nobody owns. Say so instead of silently asking three.
-    // The hanzi test keeps a CJK abbreviation (`库连不上了` vs the tag `数据库`) a live question even
-    // when its bigrams miss: that is a tokenizer gap, not a no-owner answer.
-    const anyOverlap = scored.some((s) => s.score > 0 || s.weak > 0 || s.topicChars > 0);
-    if (!anyOverlap) {
-      return { ...noOwnerDecision("no_owner"), router: "rules", reason: "no Barista shares a keyword with this Order" };
-    }
+    // Sparse descriptions can give real requests a zero score. The fallback remains bounded.
+    const top = scored.slice(0, TOP_K);
+    const leftOut = scored.slice(top.length, top.length + TOP_K);
     return {
       targets: top.map((s) => s.c.agentId),
       mode: top.length > 1 ? "multicast" : "unicast",
-      reason: `no keyword match; asking the ${top.length} most available Baristas`,
+      reason: `no keyword match; asking ${top.length} Barista${top.length === 1 ? "" : "s"} by availability and recent history`,
       router: "rules",
       candidates: scored.slice(top.length).map((s) => s.c.agentId),
       confidence: 0.3,
       fanout: top.length,
-      ...(leftOut.length ? { whyNot: leftOut.map((s) => ({ agentId: s.c.agentId, reason: "not in the top 3 by keyword overlap" })) } : {}),
+      ...(leftOut.length ? { whyNot: leftOut.map((s) => ({ agentId: s.c.agentId, reason: "outside the bounded fallback" })) } : {}),
     };
   }
 
@@ -316,10 +302,7 @@ function modelObject(text: string): Record<string, unknown> {
 function exactVariants(body: string, targets: string[], output: unknown): Record<string, string> | undefined {
   if (targets.length !== 2 || !isObject(output)) return;
   const clauses = splitClauses(body);
-  if (!clauses || clauses[0] === clauses[1]) return;
-  // Round 120 (#333): the same guard the rules path applies to keep a comparison together. Private
-  // halves are only safe when each clause is an independent task.
-  if (!clauses.every(describesTaskClause)) return;
+  if (!clauses || clauses[0] === clauses[1] || !independentClauses(body, clauses)) return;
   const unmatched = new Set<string>(clauses);
   const entries: Array<[string, string]> = [];
   for (const id of targets) {
@@ -364,13 +347,14 @@ function modelDecision(text: string, candidates: AgentRecord[], body: string): R
   const notes = [typeof json.reason === "string" ? json.reason.trim() : ""];
   // Round 120 (#331): which kind of cut-down happened, as a structured fact (one value, the most
   // consequential). `reason` still explains it in prose.
+  const rejectedVariants = json.variants !== undefined && !variants;
   const downgradeReason: RoutingDecision["downgradeReason"] =
     declared === "broadcast" ? "broadcast"
       : ordered.length > targets.length ? "fanout"
-        : mode === "multicast" && json.variants !== undefined && !variants ? "variants" : undefined;
+        : rejectedVariants ? "variants" : undefined;
   if (declared === "broadcast") notes.push("model broadcast reduced to selected recipients");
   if (ordered.length > targets.length) notes.push("model fan-out limited");
-  if (mode === "multicast" && json.variants !== undefined && !variants) notes.push("sending the shared Order instead of model-proposed parts");
+  if (rejectedVariants) notes.push("sending the original Order instead of model-proposed parts");
   const whyNot = [
     ...ordered.slice(TOP_K, TOP_K * 2).map((agentId) => ({ agentId, reason: "outside the fan-out limit" })),
     ...[...fallbacks].map((agentId) => ({ agentId, reason: "the model listed it as a fallback, not a target" })),

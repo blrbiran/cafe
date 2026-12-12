@@ -331,17 +331,13 @@ export function describeThreadEvent(env: ThreadEnvelope, addr: (id: string) => s
   const ev = env.event;
   switch (ev.type) {
     case "order.replied":
-    case "order.overridden": {
+    case "order.overridden":
+    case "order.final-accepted": {
       const reply = orderReplyView(ev);
       if (!reply) return undefined;
       const speaker = reply.source === "operator" ? `an operator override for ${addr(reply.agentId)}` : addr(reply.agentId);
-      return `☕ ${reply.final ? "Reply" : "Interim reply"} from ${speaker} (threadId ${env.threadId}):\n\n${reply.text}`;
-    }
-    case "order.final-accepted": {
-      // #250: the accepted copy carries the text of a reply that `order.replied` hides while it
-      // waits for the owner. Without it a delegating agent only hears "Order closed: done".
-      const reply = orderReplyView(ev);
-      return reply ? `☕ Reply from ${addr(reply.agentId)} (threadId ${env.threadId}):\n\n${reply.text}` : undefined;
+      const label = reply.resultPending ? "Result pending" : reply.final ? "Reply" : "Interim reply";
+      return `☕ ${label} from ${speaker} (threadId ${env.threadId}):\n\n${reply.text}`;
     }
     case "order.declined":
       return `☕ ${addr(ev.agentId)} declined (threadId ${env.threadId}): ${ev.reason}${declineStartedNote(ev)}`;
@@ -363,7 +359,8 @@ export function describeThreadEvent(env: ThreadEnvelope, addr: (id: string) => s
 
 function finalReplyWasRejected(error: unknown): boolean {
   const code = (error as { code?: string } | undefined)?.code;
-  return code === "not_registered" || code === "not_a_target" || code === "not_found" || code === "bad_assignment" || code === "bad_request";
+  return code === "not_registered" || code === "not_a_target" || code === "not_found" || code === "bad_assignment" || code === "bad_request" ||
+    code === "defer_unsupported" || code === "defer_conflict" || code === "order_closed" || code === "not_ready" || code === "unknown_method";
 }
 
 interface Working {
@@ -389,6 +386,7 @@ interface Working {
   /** #347: how the last assistant message of this run stopped (the runtime's failure evidence). */
   ending?: RunEnding & { foreign?: boolean };
   finalSubmission?: Promise<void>;
+  unconfirmedDefer?: string;
   /** Inject watchdog (cleared once the message is seen). */
   watchdog?: ReturnType<typeof setTimeout>;
   /** v4-22: when this Order became the active one (the ambiguity guard compares delegation wakes). */
@@ -1848,6 +1846,7 @@ export default function cafe(pi: ExtensionAPI) {
       const replies: string[] = [];
       let sawFinal = false;
       let settled = false;
+      let pendingResult = false;
       let threadId = "";
       let orderId = "";
       const delegated = params.delegate && parentThreadId && parentOrderId ? { parentThreadId, parentOrderId } : undefined;
@@ -1872,7 +1871,10 @@ export default function cafe(pi: ExtensionAPI) {
           const line = env.event.type === "order.closed" ? undefined : describeThreadEvent(env, addrOf);
           // v4-21: a tool result stays in context too; each reply and the whole result are bounded.
           if (line) replies.push(clipForContext(line, CONTEXT_BUDGET.waitReply, resultPointer(env.threadId, env.orderId)));
-          if (orderReplyView(env.event)?.final === true) sawFinal = true;
+          const reply = orderReplyView(env.event);
+          if (reply?.resultPending) pendingResult = true;
+          else if (reply?.final) sawFinal = true;
+          if (env.event.type === "order.reported") pendingResult = false;
           if (env.event.type === "order.closed") {
             settled = true;
             clearTimeout(limit);
@@ -1923,6 +1925,11 @@ export default function cafe(pi: ExtensionAPI) {
           ].join("\n\n"),
         );
       }
+      if (pendingResult && status === "done") {
+        const pointer = resultPointer(threadId, orderId);
+        const details = clipForContext(replies.join("\n\n"), CONTEXT_BUDGET.waitTotal, pointer);
+        return text([...warnings, `Order ${orderId} (threadId ${threadId}) closed with no result yet. A report can follow. ${pointer}`, details].join("\n\n"));
+      }
       return text(
         [
           ...warnings,
@@ -1962,7 +1969,7 @@ export default function cafe(pi: ExtensionAPI) {
       if (!orderId) throw new Error(`pass orderId: this session has no Order on record for thread ${params.threadId}`);
       const r = await c.orderResult(params.threadId, orderId);
       const lines = [
-        `Order ${r.orderId} (threadId ${r.threadId}): ${r.status}`,
+        `Order ${r.orderId} (threadId ${r.threadId}): ${r.resultPending ? "closed with no result yet" : r.status}`,
         ...r.replies.flatMap((x) => ["", `## ${x.address ?? x.agentId}${x.eventId ? ` [reply ${x.eventId}]` : ""}`, x.text]),
         ...r.reports.flatMap((x) => ["", `## ${addrOf(x.agentId)} (result report)`, x.text]),
         ...r.declines.flatMap((x) => ["", `## ${x.address ?? x.agentId} declined`, `${x.reason}${declineStartedNote(x)}`]),
@@ -1985,10 +1992,11 @@ export default function cafe(pi: ExtensionAPI) {
   pi.registerTool(strictCafeTool({
     name: "cafe_reply",
     label: "cafe reply",
-    description: "Send interim progress for the active Cafe Order. Use finalResult to submit the active Order's final result (a person or an Agent asked it). Provide both reportThreadId and reportOrderId to report to whoever asked after their Order closed.",
+    description: "Send interim progress for the active Cafe Order. Use finalResult to submit the active Order's final result (a person or an Agent asked it). Provide both reportThreadId and reportOrderId to report to whoever asked after their Order closed. Set resultPending when this run has no result yet and you will send one with a report.",
     parameters: objectParams({
       text: Type.String(),
       finalResult: Type.Optional(Type.Boolean({ description: "Submit the final result for the Order this Agent is handling now (always that Order; or, after a delegated task finished, report it to whoever asked)." })),
+      resultPending: Type.Optional(Type.Boolean({ description: "With finalResult: mark this Order's result pending. Only when you can send a later report with both original identifiers." })),
       reportThreadId: Type.Optional(Type.String({ description: "Original Thread for a result report." })),
       reportOrderId: Type.Optional(Type.String({ description: "Original Order for a result report." })),
       // #209: interim progress on another Order this agent holds, not only the active one.
@@ -1997,8 +2005,14 @@ export default function cafe(pi: ExtensionAPI) {
       attachments: Type.Optional(Type.Array(Type.String(), { description: "Local file paths to upload and attach to this interim reply." })),
     }),
     async execute(_id, params) {
+      if (params.resultPending && (!params.finalResult || params.reportThreadId !== undefined || params.reportOrderId !== undefined)) {
+        throw new Error("Marking a result pending requires finalResult for the active Order.");
+      }
       if (params.finalResult) {
         const w = current;
+        if (params.resultPending && (!w?.seen || w.frozen || w.declined)) {
+          throw new Error("Marking a result pending requires an active Cafe Order.");
+        }
         // #120/#197 rev.4: after a delegated child's close wake there is no active Order (the parent
         // already closed and `current` is clear). Report through the idempotent explicit path instead
         // of failing — but only when the binding matches the child that actually woke us (staleness
@@ -2035,14 +2049,19 @@ export default function cafe(pi: ExtensionAPI) {
           if (named) throw cancelledError(named);
           throw new Error(`A final result always answers the Order you are handling now (thread ${threadId}, order ${orderId}); call cafe_reply({ finalResult: true, text }) without threadId, or end your turn with the answer. To report to an earlier Order that already closed, use reportThreadId and reportOrderId.`);
         }
-        if (w.finalSubmission) throw new Error("The final reply was already submitted or is in progress.");
+        if (w.finalSubmission && !(params.resultPending && w.unconfirmedDefer === params.text)) {
+          throw new Error("The final reply was already submitted or is in progress.");
+        }
         // v4-22: an Agent asked. Its final reply IS the answer; no report (one wake for the asker).
         const agentAsked = !from.id.startsWith("cli:") || origin === "agent";
         if (params.reportThreadId !== undefined || params.reportOrderId !== undefined || params.attachments?.length || !params.text.trim() || params.text.length > 12_000) {
           throw new Error("A final result uses the active Order's identifiers and requires text only, up to 12000 characters.");
         }
         const c = requireClient();
-        w.finalSubmission = w.handle.reply(params.text, true);
+        delete w.unconfirmedDefer;
+        w.finalSubmission = params.resultPending
+          ? c.defer({ threadId, orderId, text: params.text })
+          : w.handle.reply(params.text, true);
         try {
           await w.finalSubmission;
           rememberFinished(finishedOrder(w.handle.order));
@@ -2051,8 +2070,13 @@ export default function cafe(pi: ExtensionAPI) {
             delete w.finalSubmission;
             throw error;
           }
+          if (params.resultPending) {
+            w.unconfirmedDefer = params.text;
+            return text(`Cafe could not confirm that the result was marked pending. Retry once with the same text, or check Thread ${threadId} for Order ${orderId}.`);
+          }
           return text(`Cafe could not confirm the final reply. Check Thread ${threadId} for Order ${orderId} before retrying. If the reply landed, complete the report with cafe_reply using reportThreadId=${threadId}, reportOrderId=${orderId}, and the same text.`);
         }
+        if (params.resultPending) return text(`Result marked pending. When ready, report with reportThreadId=${threadId} and reportOrderId=${orderId}.`);
         if (agentAsked) return text("Final reply sent to the Agent that asked.");
         try {
           for (let attempt = 0; ; attempt++) {

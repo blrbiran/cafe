@@ -229,7 +229,7 @@ export function ConversationPage({ threadId, drawer = false, onClose }: { thread
   const { meta } = detail;
   const taskStatus = meta.taskStatus;
   const taskLabel = taskStatus === "working" ? t.taskWorking
-    : taskStatus === "awaiting_report" ? t.taskAwaitingReport
+    : taskStatus === "awaiting_report" ? (meta.resultPending ? t.taskResultPending : t.taskAwaitingReport)
     : taskStatus === "unknown" ? t.taskStatusUnknown
     : undefined;
   const taskStatusText = taskLabel ? `${t.taskStatusPrefix}${taskLabel}` : undefined;

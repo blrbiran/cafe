@@ -1,4 +1,4 @@
-import { orderReplyView, type AgentRecord, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { orderReplyView, type AgentRecord, type RoutingDecision, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { awaitingReport as sharedAwaitingReport, followOrder, stepReportGrace, workFinished } from "@cafe/protocol/order-wait";
 import { orderCloseNote } from "./order-close-note.ts";
 
@@ -36,6 +36,7 @@ export interface FollowOptions {
   timeoutMs?: number;
   waitTimeoutMs?: number;
   warnings?: string[];
+  decision?: Pick<RoutingDecision, "downgraded" | "downgradeReason">;
   /**
    * #120: after the front door closes its Order, keep waiting while its delegated work runs and
    * until the result report arrives (default true). Stopping this wait never cancels anything.
@@ -352,7 +353,7 @@ async function followStream(
     // #294: a withdrawn or expired clarification is not waiting for anyone; never offer its `cafe answer`.
     const pending = linked.filter((c) => (c.clarification ? c.turns === 1 && c.clarification.state !== "expired" : ["routing", "delivering", "working"].includes(c.status)));
     const result = closed && selectedOrder
-      ? await deps.api<{ taskStatus?: ThreadMeta["taskStatus"]; reports: { agentId: string; text: string }[] }>(
+      ? await deps.api<{ taskStatus?: ThreadMeta["taskStatus"]; reports: { agentId: string; text: string }[]; resultPending?: true }>(
         `/api/threads/${encodeURIComponent(threadId)}/result?orderId=${encodeURIComponent(selectedOrder)}`,
       ).catch(() => undefined)
       : undefined;
@@ -375,7 +376,9 @@ async function followStream(
   if (awaitingReport(snap)) {
     state.awaitingReport = true;
     if (!deps.jsonOut && !opts.quiet) {
-      deps.log(`… the front door delegated this work; waiting for its result report (Ctrl-C stops waiting, the work continues)`);
+      deps.log(snap.result?.resultPending
+        ? "… no result yet; waiting for a later report (Ctrl-C stops waiting)"
+        : `… the front door delegated this work; waiting for its result report (Ctrl-C stops waiting, the work continues)`);
       for (const child of snap.pending) deps.log(`  … linked task running: ${child.summary} (${child.threadId})`);
     }
     const reported = new Set(snap.linked.filter((c) => !snap.pending.includes(c)).map((c) => c.threadId));
@@ -410,14 +413,25 @@ async function followStream(
   const displayedStatus = taskStatus === "working" || taskStatus === "awaiting_report" || taskStatus === "unknown"
     ? taskStatus
     : pending.length ? "working" : status;
-  if (deps.jsonOut) deps.log(JSON.stringify({ threadId, status: displayedStatus, ...(displayedStatus !== status ? { orderStatus: status } : {}), replies, ...(reports.length ? { reports } : {}), ...(pending.length ? { pending } : {}), ...(taskStatus ? { taskStatus } : {}), ...(opts.warnings?.length ? { warnings: opts.warnings } : {}) }, null, 2));
+  if (deps.jsonOut) deps.log(JSON.stringify({
+    threadId, status: displayedStatus, ...(displayedStatus !== status ? { orderStatus: status } : {}),
+    ...(opts.decision ? { decision: opts.decision } : {}), replies, ...(reports.length ? { reports } : {}),
+    ...(pending.length ? { pending } : {}), ...(taskStatus ? { taskStatus } : {}),
+    ...(result?.resultPending ? { resultPending: true } : {}), ...(opts.warnings?.length ? { warnings: opts.warnings } : {}),
+  }, null, 2));
   else if (!opts.quiet) {
     for (const report of reports) deps.log(`\n## ${report.from} (result report)\n${report.text}\n`);
     // #336: the terminal status is unchanged; a positive close-time count is appended as historical
     // evidence. It never becomes "still running" or a promise that a result will arrive.
     const closeNote = orderCloseNote(closeLinkedOpen);
     const statusLine = status !== "unknown" ? `— ${status}${closeNote ? ` (${closeNote})` : ""}` : undefined;
-    if (taskStatus === "awaiting_report") deps.log(`… delegated work finished; no result report yet — the front door may still send one: ${waitCommand(threadId, opts)}`);
+    if (taskStatus === "awaiting_report") {
+      // Round 120 (#304): an explicit "no result yet" is different from "the front door delegated";
+      // say which one it is instead of a bare `— done`.
+      deps.log(result?.resultPending
+        ? `… the answer says this run has no result yet; the sender can report it later: ${waitCommand(threadId, { orderId: selectedOrder })}`
+        : `… delegated work finished; no result report yet — the front door may still send one: ${waitCommand(threadId, opts)}`);
+    }
     else if (taskStatus === "unknown") deps.log(`? linked task status is unknown while a Host is unavailable`);
     else if (statusLine && !pending.length) deps.log(statusLine);
     // The current snapshot may now show the linked tasks running: that is today's state, while the

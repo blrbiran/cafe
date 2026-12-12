@@ -1,4 +1,4 @@
-import type { AgentRecord, Order } from "@cafe/protocol";
+import type { AgentRecord, Order, RoutingDecision } from "@cafe/protocol";
 
 /**
  * Shared routing-eval fixtures: a fixed Barista set and labelled Orders.
@@ -30,18 +30,27 @@ export interface EvalCase {
   mode?: "unicast" | "multicast" | "broadcast";
   /** Clear by description alone; history must not move it. */
   clear?: boolean;
-  /** No clear owner: a bounded fan-out to at most TOP_K Baristas, never everyone. */
-  topK?: boolean;
   /** The model should explicitly abstain; the offline rules still follow the fixture's usual expectation. */
   llmAbstains?: boolean;
-  /**
-   * Round 120 (#333): the rules path is expected to declare that nobody owns the question (no
-   * token/stem/content-character overlap with any candidate) instead of fanning out.
-   */
-  noOwner?: boolean;
-  /** Per-target sub-questions (v4-7 #39): how many variants the decision should carry. */
-  variants?: number;
+  /** Exact text by Barista name. Unlisted recipients must get the original body. */
+  variantText?: Record<string, string>;
 }
+
+export function routingOutcome(c: EvalCase, decision: RoutingDecision, model = false) {
+  const abstain = model && c.llmAbstains;
+  const expected = {
+    mode: abstain ? "abstain" : c.mode ?? "unicast",
+    deliveries: (abstain ? [] : [...c.expect].sort()).map((name) => [`id-${name}`, c.variantText?.[name] ?? c.q]),
+  };
+  const actual = {
+    mode: decision.noOwner ? "abstain" : decision.mode,
+    deliveries: [...decision.targets].sort().map((id) => [id, decision.variants?.[id] ?? c.q]),
+  };
+  return { expected, actual, pass: JSON.stringify(actual) === JSON.stringify(expected) };
+}
+
+// The baseline roster order puts mobile, billing and db first among idle, zero-signal candidates.
+const fallback = ["mobile", "billing", "db"];
 
 export const EVAL_CASES: EvalCase[] = [
   { q: "the invoice total is wrong after a refund", expect: ["billing"], clear: true },
@@ -102,18 +111,13 @@ export const EVAL_CASES: EvalCase[] = [
   { q: "react hooks rerender loop", expect: ["web"] },
   { q: "custom react hooks for forms", expect: ["web"] },
   { q: "which react hooks should we use for data fetching", expect: ["web"] },
-  // nothing fits: the rules path now says nobody owns it (Round 120 #333).
-  { q: "what is the meaning of life", expect: [], mode: "multicast", topK: true, noOwner: true },
-  { q: "帮我随便看看", expect: [], mode: "multicast", topK: true, noOwner: true },
-  { q: "hello", expect: [], mode: "multicast", topK: true, noOwner: true },
+  // Unfamiliar requests use bounded fallback.
+  { q: "what is the meaning of life", expect: fallback, mode: "multicast" },
+  { q: "帮我随便看看", expect: fallback, mode: "multicast" },
+  { q: "hello", expect: fallback, mode: "multicast" },
 ];
 
-/**
- * Cases added for #39 (routing precision). The rules router is not expected to
- * pass all of them yet; `npm run routing:eval` records the misses so a prompt /
- * post-processing change can be measured. Deliberately not asserted in
- * `tests/routing-eval.test.ts`.
- */
+/** Additional offline cases for overlapping duties, morphology and per-target delivery (#39). */
 export const EXTRA_CASES: EvalCase[] = [
   // Overlapping responsibilities: the task's action (docs) should outrank the domain word (billing).
   { q: "Please update the README for the billing service", expect: ["docs"] },
@@ -127,20 +131,29 @@ export const EXTRA_CASES: EvalCase[] = [
   // Multicast: a question that genuinely spans two owners, with a sub-task each.
   { q: "the refund page shows a hydration error and the invoice total is wrong", expect: ["web", "billing"], mode: "multicast" },
   // Per-target sub-questions (v4-7 #39): a clean two-clause split gives each owner its own half.
-  { q: "the refund page shows a hydration error, and the invoice total is wrong", expect: ["web", "billing"], mode: "multicast", variants: 2 },
+  {
+    q: "the refund page shows a hydration error, and the invoice total is wrong",
+    expect: ["web", "billing"], mode: "multicast",
+    variantText: { web: "the refund page shows a hydration error", billing: "the invoice total is wrong" },
+  },
+  {
+    q: "退款失败；部署超时",
+    expect: ["billing", "infra"], mode: "multicast",
+    variantText: { billing: "退款失败", infra: "部署超时" },
+  },
   // Ambiguous: separable enough to multicast, but no mechanical two-clause split → shared body.
   { q: "hydration error on the refund page as well as the invoice total being wrong", expect: ["web", "billing"], mode: "multicast" },
-  // Unknown owner: the rules path declares no owner instead of fanning out (#333).
-  { q: "what is the meaning of life", expect: [], mode: "multicast", topK: true, noOwner: true },
+  // The model can abstain semantically. Offline rules use the same bounded fallback as other unfamiliar requests.
+  { q: "what is the meaning of life", expect: fallback, mode: "multicast" },
   { q: "the invoice total is wrong because of the proration calculation", expect: ["billing"] },
   { q: "the invoice total is wrong because of proration, it started after the CSS hydration change", expect: ["billing"], clear: true },
-  { q: "tell me today's weather in the Alps", expect: [], mode: "multicast", topK: true, llmAbstains: true, noOwner: true },
+  { q: "tell me today's weather in the Alps", expect: fallback, mode: "multicast", llmAbstains: true },
   // Same input, repeated: the LLM run should keep the mode and target set stable.
   { q: "react hooks rerender loop", expect: ["web"] },
   { q: "react hooks rerender loop", expect: ["web"] },
-  // Round 120 (#333): CJK shorthand the bigrams miss now resolves through a tiny alias table.
-  { q: "库连不上了", expect: ["db"], clear: true },
-  { q: "发版流程卡住了", expect: ["infra"], clear: true },
+  // CJK shorthand with no matching bigrams follows the same bounded delivery as unfamiliar English.
+  { q: "库连不上了", expect: fallback, mode: "multicast" },
+  { q: "发版流程卡住了", expect: fallback, mode: "multicast" },
   // A comparison is one task, and must stay one shared body.
   { q: "compare billing and search latency", expect: ["search"] },
 ];

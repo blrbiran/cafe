@@ -782,8 +782,6 @@ export const SubOrderFailure = z.enum([
   "ambiguous_duty",
   /** v4-13: no member has that duty. */
   "unknown_duty",
-  /** Round 120 (#333): the rules router found no candidate with any token overlap at all. */
-  "no_owner",
   /** v4-13: two teams own one channel, so its default recipient is not unique. */
   "ambiguous_channel",
   "self_delivery",
@@ -915,10 +913,26 @@ export const ThreadEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("order.delivered"), agentId: z.string(), assignmentId: z.string().optional(), protectedIdentity: z.literal(true).optional() }),
   z.object({ type: z.literal("order.acked"), agentId: z.string(), assignmentId: z.string().optional() }),
   z.object({ type: z.literal("order.heartbeat"), agentId: z.string(), assignmentId: z.string().optional(), note: z.string().optional() }),
-  z.object({ type: z.literal("order.replied"), agentId: z.string(), assignmentId: z.string().optional(), text: z.string(), final: z.boolean(), source: z.enum(["agent", "operator"]).optional(), auditOnly: z.literal(true).optional(), awaitingOwner: z.literal(true).optional(), attachments: z.array(Attachment).optional() }),
+  z.object({
+    type: z.literal("order.replied"),
+    agentId: z.string(),
+    assignmentId: z.string().optional(),
+    text: z.string(),
+    final: z.boolean(),
+    source: z.enum(["agent", "operator"]).optional(),
+    auditOnly: z.literal(true).optional(),
+    awaitingOwner: z.literal(true).optional(),
+    /**
+     * Round 120 (#304): the producer declares that this run has no result yet and a report will
+     * follow. It never reopens the Order; it only stops the close from reading as a finished result.
+     * Explicit only — never inferred from the text.
+     */
+    resultPending: z.literal(true).optional(),
+    attachments: z.array(Attachment).optional(),
+  }),
   /** #319 v17 §3.B (protocol 6): the answer is the reply the id names; `text`/`attachments` are present
    * only on rows written before the change and on the hydrated views readers receive. */
-  z.object({ type: z.literal("order.final-accepted"), agentId: z.string(), assignmentId: z.string(), replyEventId: z.string(), text: z.string().optional(), attachments: z.array(Attachment).optional() }),
+  z.object({ type: z.literal("order.final-accepted"), agentId: z.string(), assignmentId: z.string(), replyEventId: z.string(), text: z.string().optional(), attachments: z.array(Attachment).optional(), resultPending: z.literal(true).optional() }),
   /** A result added by an original recipient after the human Order closed. */
   z.object({ type: z.literal("order.reported"), agentId: z.string(), assignmentId: z.string().optional(), text: z.string(), source: z.enum(["agent", "operator"]).optional() }),
   /** `unavailable`: an operational decline (timeout, shutdown), not "this topic is not mine". */
@@ -999,7 +1013,7 @@ export function orderReplyView(event: ThreadEventBody): Extract<ThreadEventBody,
   if (event.type === "order.replied") return event.auditOnly || event.awaitingOwner ? undefined : event;
   // #319 v17 §3.B: a stored `order.final-accepted` may name its answer instead of copying it; readers
   // are handed the hydrated event (`Store.hydrate`), so `text` is present wherever this view is kept.
-  if (event.type === "order.final-accepted") return { type: "order.replied", agentId: event.agentId, assignmentId: event.assignmentId, final: true, text: event.text ?? "", attachments: event.attachments };
+  if (event.type === "order.final-accepted") return { type: "order.replied", agentId: event.agentId, assignmentId: event.assignmentId, final: true, text: event.text ?? "", attachments: event.attachments, ...(event.resultPending ? { resultPending: true as const } : {}) };
   if (event.type !== "order.overridden") return undefined;
   return { type: "order.replied", agentId: event.targetAgentId, text: event.text, final: event.final, source: "operator", attachments: event.attachments };
 }
@@ -1277,6 +1291,11 @@ export const ThreadMeta = z.object({
   router: z.enum(["explicit", "followup", "llm", "rules"]).optional(),
   /** Round 120 (#331): the delivered decision was cut down from what the model asked for. */
   routingDowngraded: z.literal(true).optional(),
+  /**
+   * Round 120 (#304): the latest final reply declared that its result is still to come
+   * (`resultPending` on `order.replied`). A matching `order.reported` clears it.
+   */
+  resultPending: z.literal(true).optional(),
   lastActivityAt: z.number().optional(),
   /**
    * #261: when the Thread's *content* last changed (created, delivered, acked, replied, declined,
@@ -1444,7 +1463,7 @@ export const MAX_CLOSED_CHILDREN = 64;
  */
 function taskReported(parent: ThreadMeta, linked: ThreadMeta[], partial: boolean): boolean {
   if (parent.reportedOrderId === parent.orderId) return true;
-  if (partial || parent.finalReplyAt === undefined || linked.length === 0) return false;
+  if (parent.resultPending || partial || parent.finalReplyAt === undefined || linked.length === 0) return false;
   return linked.every((c) => {
     if (c.closedAt === undefined) return false;
     if (parent.finalReplyChildren?.includes(c.threadId)) return true;
@@ -1456,7 +1475,7 @@ function taskReported(parent: ThreadMeta, linked: ThreadMeta[], partial: boolean
 /** Derive whole-task status from one parent Order and its authenticated linked children. */
 export function projectTaskStatus(parent: ThreadMeta, children: ThreadMeta[], partial = false): TaskStatus | undefined {
   const linked = children.filter((child) => child.parentThreadId === parent.threadId && child.parentOrderId === parent.orderId && (!child.clarification || child.turns > 1));
-  if (!linked.length) return undefined;
+  if (!linked.length) return parent.resultPending && parent.status === "done" ? "awaiting_report" : undefined;
   const terminal = parent.status === "failed" || parent.status === "cancelled";
   const openChild = linked.some((child) => (!terminal || !child.clarification) && isOpenStatus(child.status));
   if (openChild) return "working";
@@ -1465,6 +1484,9 @@ export function projectTaskStatus(parent: ThreadMeta, children: ThreadMeta[], pa
   if (parent.status === "failed" || parent.status === "cancelled") return parent.status;
   if (parent.status !== "done") return "working";
   if (taskReported(parent, linked, partial)) return "done";
+  // Round 120 (#304): the producer itself said this run has no result yet. That is an explicit
+  // declaration, never inferred from wording, and it reads as waiting rather than finished.
+  if (parent.resultPending) return "awaiting_report";
   // v4-22 rev.3 (r49): any asker waits for the report, a person or an Agent. Human-only made sense
   // while a report could only reach a person; since v4-22 it reaches an Agent too.
   const agentCreatedWork = linked.some((child) => child.origin === "agent" || !child.from.id.startsWith("cli:"));
@@ -1482,13 +1504,15 @@ export function projectThreadTaskStatus(parent: ThreadMeta, children: ThreadMeta
   if (open) return "working";
   if (parent.status === "failed" || parent.status === "cancelled") return parent.status;
   if (partial) return "unknown";
-  if (!linked.length) return undefined;
+  if (!linked.length) return parent.resultPending && parent.status === "done" ? "awaiting_report" : undefined;
   if (parent.status !== "done") return "working";
   // `finalReplyAt` belongs to the LATEST turn, so the timestamp rule only considers that turn's
   // children. A completed follow-up with no child work of its own closes the Thread projection;
   // an unanswered follow-up keeps the earlier unreported work visible.
   const latestTurn = linked.filter((child) => child.parentOrderId === parent.orderId);
   if (taskReported(parent, latestTurn, partial)) return "done";
+  // Round 120 (#304): the producer declared that this run has no result yet.
+  if (parent.resultPending) return "awaiting_report";
   // v4-22 rev.3: the same for any asker (see projectTaskStatus).
   const isAgentCreatedWork = (child: ThreadMeta) => child.origin === "agent" || !child.from.id.startsWith("cli:");
   const latestAgentCreatedWork = latestTurn.some(isAgentCreatedWork);
@@ -1713,6 +1737,9 @@ export const Methods = {
   assignmentStatus: "order/assignment-status",
   orderHeartbeat: "order/heartbeat",
   orderReply: "order/reply",
+  /** Round 120: declare that an accepted Order has no result yet. Separate from reply so an older
+   * daemon refuses the method instead of silently closing it as a finished answer. */
+  orderDefer: "order/defer",
   orderDecline: "order/decline",
   orderCancel: "order/cancel",
   orderCancelExact: "order/cancel-exact",

@@ -116,6 +116,7 @@ export function applyThreadState(meta: ThreadMeta, env: ThreadEnvelope, addr: (i
       meta.provenanceVerified = ev.order.provenanceVerified;
       meta.reason = undefined;
       meta.router = undefined;
+      meta.routingDowngraded = undefined;
       meta.status = "routing";
       // r57: keep the names of this turn's parties before the per-turn lists reset.
       if (!firstTurn) {
@@ -130,6 +131,7 @@ export function applyThreadState(meta: ThreadMeta, env: ThreadEnvelope, addr: (i
       meta.targetStates = [];
       meta.closedAt = undefined;
       meta.finalReplyAt = undefined;
+      meta.resultPending = undefined;
       meta.closedChildren = undefined;
       meta.finalReplyChildren = undefined;
       // A replacement, or (v14 L9) a creation whose route was known, carries the route itself.
@@ -184,6 +186,10 @@ export function applyThreadState(meta: ThreadMeta, env: ThreadEnvelope, addr: (i
         meta.finalReplyAt = env.at;
         // Round 97: which children's closes this answer came after, by event order.
         meta.finalReplyChildren = [...(meta.closedChildren ?? [])];
+        // Round 120 (#304): the producer's explicit "no result yet" rides the latest turn only.
+        if (reply.resultPending && meta.reportedOrderId !== env.orderId && meta.status !== "cancelled" && meta.status !== "failed") {
+          meta.resultPending = true;
+        }
       }
       if (reply.final) {
         // Round 96: a final answer recorded after this turn closed is marked, because the close's
@@ -205,6 +211,7 @@ export function applyThreadState(meta: ThreadMeta, env: ThreadEnvelope, addr: (i
     case "order.closed":
       meta.status = ev.status;
       meta.closedAt = env.at;
+      if (ev.status !== "done") meta.resultPending = undefined;
       break;
     case "subthread.closed": {
       const list = (meta.closedChildren ??= []);
@@ -213,6 +220,8 @@ export function applyThreadState(meta: ThreadMeta, env: ThreadEnvelope, addr: (i
     }
     case "order.reported": {
       meta.reportedOrderId = env.orderId;
+      // Round 120 (#304): the promised report arrived; the result is no longer pending.
+      if (env.orderId === meta.orderId) meta.resultPending = undefined;
       // #292: the conclusion itself, not only the fact that one exists. Bounded in the row; the
       // whole text stays in the journal (`cafe thread`, `--order`).
       meta.finalReport = reportPreview(env, ev, meta.status === "cancelled", addr(ev.agentId));

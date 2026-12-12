@@ -153,6 +153,35 @@ describe("pi extension", () => {
     expect(await root.daemon.orderResult(res.threadId, res.orderId)).toMatchObject({ reports: [{ text: "Billing checked." }] });
   });
 
+  it("keeps an explicitly deferred human result pending until the member reports (#304)", async () => {
+    const { pi, root } = await setup();
+    const { threadId, orderId } = await root.daemon.createOrder({ kind: "order", body: "check billing", to: "widgets" }, undefined, "e".repeat(64));
+    await waitFor(() => orders(pi).length === 1);
+    await pi.fire("agent_start", { type: "agent_start" }, dir);
+    await pi.fire("message_end", { type: "message_end", message: asCustom(orders(pi).at(-1)!) }, dir);
+    const reply = pi.tools.get("cafe_reply");
+    const params = { text: "Waiting for the bill to post.", finalResult: true, resultPending: true };
+    const request = Peer.prototype.request;
+    const lostReceipt = vi.spyOn(Peer.prototype, "request").mockImplementation(async function (this: Peer, method, payload, timeoutMs) {
+      const response = await request.call(this, method, payload, timeoutMs);
+      if (method === Methods.orderDefer) throw new RpcError("closed", "connection closed after commit");
+      return response;
+    });
+    try {
+      const uncertain = await reply.execute("defer", params);
+      expect(uncertain.content[0].text).toContain("could not confirm");
+    } finally {
+      lostReceipt.mockRestore();
+    }
+    const pending = await reply.execute("defer-retry", params);
+    expect(pending.content[0].text).toContain("Result marked pending");
+    await pi.fire("agent_settled", { type: "agent_settled", aborted: false }, dir);
+    expect(await root.daemon.orderResult(threadId, orderId)).toMatchObject({ status: "done", taskStatus: "awaiting_report", reports: [] });
+    await reply.execute("report", { text: "The bill posted.", reportThreadId: threadId, reportOrderId: orderId });
+    expect(await root.daemon.orderResult(threadId, orderId)).toMatchObject({ reports: [{ text: "The bill posted." }] });
+    expect(await root.daemon.orderResult(threadId, orderId)).not.toHaveProperty("resultPending");
+  });
+
   it("does not submit a second final reply after the first receipt is lost", async () => {
     const { pi, root } = await setup();
     const res = await root.daemon.createOrder({ kind: "order", body: "check billing", to: "widgets" }, undefined, "e".repeat(64));

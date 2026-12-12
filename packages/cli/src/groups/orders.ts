@@ -2,19 +2,7 @@ import { Command } from "commander";
 import type { CollectionPolicy, RoutingDecision, ThreadMeta } from "@cafe/protocol";
 
 import { api, ensureDaemon, follow, isLocalDaemon, jsonOut, localOperatorKey, orderOwnerKey, out, requireFeature, requireProtocol, uploadAttachment } from "../context.ts";
-import { discoverTeamRoster } from "../team-roster.ts";
-
-/**
- * Round 120 (#333): where a retry can go, decided by the caller's own context. A directory inside a
- * team roster retries in that team's channel; anything else lists the channels and lets the person
- * choose. The daemon deliberately makes no recommendation (it cannot know the asker's team).
- */
-export function retryHint(alternatives: string[] | undefined, cwd = process.cwd()): string | undefined {
-  if (!alternatives?.length) return undefined;
-  const own = discoverTeamRoster(cwd).team?.channel;
-  if (own && alternatives.includes(own)) return `run \`cafe ask --channel ${own}\` (your team's channel)`;
-  return `choose one with \`cafe ask --channel <name>\`: ${alternatives.map((name) => `#${name}`).join(", ")}`;
-}
+import { CliError } from "../errors.ts";
 
 /** Round 92 (#319 v9 E2): the `orders` commands, registered by main.ts in their original order. */
 export function registerOrders(program: Command): void {
@@ -115,10 +103,11 @@ program
       // An immediate routing failure is not "thread created"; say so and exit non-zero (#39 review).
       // #278: say everything the person needs on the failure path too (the warnings used to be
       // printed only on success).
-      // Round 120 (#333): the daemon names the channels but not a recommendation. Use this
-      // directory's own roster when it owns one of them, so a retry stays inside the asker's team.
-      const next = retryHint(res.decision.alternatives);
-      throw new Error(`not delivered${res.decision.failure ? ` (${res.decision.failure})` : ""}: ${res.decision.reason}${next ? `\nnext: ${next}` : ""}${warnings.map((w) => `\nwarning: ${w}`).join("")}`);
+      const { alternatives, failure, noOwner, reason } = res.decision;
+      const next = alternatives?.length ? `\nnext: choose a channel with \`cafe ask${o.broadcast ? " --broadcast" : ""} --channel <name>\`` : "";
+      throw new CliError(failure ?? (noOwner ? "no_owner" : "failed"),
+        `not delivered: ${reason}${next}${warnings.map((w) => `\nwarning: ${w}`).join("")}`,
+        alternatives === undefined ? undefined : { alternatives });
     }
     // The capability check above already refused a daemon that cannot honour these fields.
     if (o.async || o.notice) return out(`thread ${res.threadId} (order ${res.orderId}) → ${res.decision?.mode ?? "?"}: ${res.decision?.reason ?? ""}${warnings.map((w) => `\nwarning: ${w}`).join("")}`, warnings.length ? { ...res, warnings } : res);
@@ -128,6 +117,7 @@ program
     if (!jsonOut()) console.log(`thread ${res.threadId}`);
     const status = await follow(res.threadId, {
       orderId: res.orderId,
+      ...(res.decision?.downgraded ? { decision: { downgraded: res.decision.downgraded, downgradeReason: res.decision.downgradeReason } } : {}),
       ...(o.timeout > 0 ? { timeoutMs: o.timeout * 1000 } : {}),
       ...(o.waitTimeout !== undefined ? { waitTimeoutMs: o.waitTimeout * 1000 } : {}),
       ...(warnings.length ? { warnings } : {}),

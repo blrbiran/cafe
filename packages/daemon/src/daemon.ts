@@ -1756,6 +1756,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     peer.on(Methods.orderReply, (p: { orderId: string; threadId: string; text: string; final?: boolean; attachments?: Attachment[] }) =>
       this.agentEvent(peer, p, { type: "order.replied", agentId: peer.meta.agentId, text: p.text, final: p.final ?? true, ...(p.attachments?.length ? { attachments: p.attachments } : {}) }),
     );
+    peer.on(Methods.orderDefer, (p: { orderId: string; threadId: string; text: string }) => this.deferAgentResult(peer, p));
     peer.on(Methods.orderDecline, (p: { orderId: string; threadId: string; reason: string; unavailable?: boolean; started?: unknown }) =>
       this.agentEvent(peer, p, { type: "order.declined", agentId: peer.meta.agentId, reason: p.reason, ...(p.unavailable ? { unavailable: true, ...(typeof p.started === "boolean" ? { started: p.started } : {}) } : {}) }),
     );
@@ -1837,7 +1838,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const evidence = await this.readOrderResult(p.threadId, p.orderId, meta);
       if (!evidence?.result.order) throw new RpcError("not_found", "no matching Order this agent asked");
       const { result, declines } = evidence;
-      return { threadId: p.threadId, orderId: p.orderId, status: result.status, taskStatus: result.taskStatus, finalReplyAt: result.finalReplyAt, replies: result.replies, reports: result.reports, declines };
+      return { threadId: p.threadId, orderId: p.orderId, status: result.status, taskStatus: result.taskStatus, finalReplyAt: result.finalReplyAt, ...(result.resultPending ? { resultPending: true } : {}), replies: result.replies, reports: result.reports, declines };
     });
     // v4-26 rev.3: a roster observer reads a Thread of its own roster channels. Identity fields are
     // client-supplied, so only a loopback connection plus this Host's authoritative roster authorize.
@@ -1968,6 +1969,47 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       this.recordAgentDelivery(order, agentId, p.assignmentId);
     }
     return { active: true };
+  }
+
+  /** A same-Host producer can close its accepted Order while leaving the result pending. */
+  private deferAgentResult(peer: Peer, p: { orderId: string; threadId: string; text: string }): {} {
+    const agentId = peer.meta.agentId as string | undefined;
+    if (!agentId || this.agents.get(agentId) !== peer) throw new RpcError("not_registered", "agent/register first");
+    if (typeof p?.orderId !== "string" || !p.orderId || typeof p.threadId !== "string" || !p.threadId ||
+        typeof p.text !== "string" || !p.text.trim() || p.text.length > 12_000) {
+      throw new RpcError("bad_request", "threadId, orderId and text (up to 12000 characters) are required");
+    }
+    const meta = this.metaOf(p.threadId);
+    const order = meta && this.findParentOrder(p.orderId, p.threadId);
+    if (!meta || order?.threadId !== p.threadId) throw new RpcError("not_found", "no matching Order on this Thread");
+    if (order.from.host !== this.host) throw new RpcError("defer_unsupported", "only the Order's own Host can mark a result pending");
+    const delivery = this.findDelivery(order, agentId, this.host, true);
+    if (!delivery) throw new RpcError("not_a_target", "only the original protected recipient can mark a result pending");
+
+    const tracking = this.tracking.get(order.orderId);
+    if (!tracking || tracking.state.status !== "open") {
+      const prior = this.store.readOrderEvents(meta.file, order.orderId).some(({ event }) => {
+        const reply = orderReplyView(event);
+        if (!reply?.resultPending || reply.agentId !== agentId) return false;
+        if (reply.text !== p.text) throw new RpcError("defer_conflict", "the Order already has a different pending declaration");
+        return true;
+      });
+      if (prior) return {};
+      throw new RpcError("order_closed", "that Order is no longer open");
+    }
+    if (this.recoveringOrders) throw new RpcError("not_ready", "the daemon is recovering Orders; retry shortly");
+    if (tracking.state.deadlineAt !== undefined && Date.now() >= tracking.state.deadlineAt) {
+      throw new RpcError("order_closed", "that Order's deadline has passed");
+    }
+    if (meta.orderId !== order.orderId || tracking.order.threadId !== p.threadId || order.kind !== "order" ||
+        order.clarificationRecipient || order.needsHuman || order.parentOrderId || order.parentThreadId ||
+        tracking.state.decision?.mode !== "unicast" ||
+        tracking.state.targets.size !== 1 || tracking.state.targets.get(agentId) !== "acked") {
+      throw new RpcError("defer_unsupported", "marking a result pending requires a current, acknowledged single-recipient Order outside a delegation or clarification");
+    }
+    return this.agentEvent(peer, { ...p, assignmentId: delivery.assignmentId }, {
+      type: "order.replied", agentId, text: p.text, final: true, resultPending: true,
+    });
   }
 
   private agentEvent(peer: Peer, p: { orderId: string; threadId: string; assignmentId?: string }, event: ThreadEventBody): {} {
@@ -5989,7 +6031,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       throw new RpcError("bad_assignment", "shared route cannot contain private routing variants or assignment payloads");
     }
     const ownerSkip = event.type === "order.declined" && event.skipped;
-    if (!ownerSkip && event.type !== "order.routed" && event.type !== "order.cancelled" && event.type !== "order.closed" &&
+    const deferred = event.type === "order.replied" && event.resultPending === true;
+    if (deferred && !event.final) throw new RpcError("bad_request", "a pending declaration requires a final reply");
+    if (!ownerSkip && !deferred && event.type !== "order.routed" && event.type !== "order.cancelled" && event.type !== "order.closed" &&
         event.type !== "order.failed" && event.type !== "order.assigned" && event.type !== "order.replaced" &&
         event.type !== "order.overridden" && event.type !== "order.final-accepted") return;
     const orderId = event.type === "order.replaced" ? event.previousOrderId : env.orderId;
@@ -6342,6 +6386,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     // live push read the hydrated event. `raw` is what the log keeps.
     const raw = env;
     env = this.store.hydrate(env);
+    const beforeReport = env.event.type === "order.reported" ? this.metaOf(env.threadId) : undefined;
+    const resolvesPending = beforeReport?.orderId === env.orderId && beforeReport.resultPending === true;
+    const commitsPending = orderReplyView(env.event)?.resultPending === true;
     let meta = this.updateMeta(env);
     if (!meta && disposition !== "live-only") {
       // #319 v16 §3.4 (rev.2 M9): no Thread for it here yet, so nothing can write it — an orphan
@@ -6398,8 +6445,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
           this.log(`follow-up outcome update failed: ${(err as Error).message}`);
         }
       }
-      // Thread creation and closure are durable immediately; activity updates can wait.
-      if (env.event.type === "order.created" || env.event.type === "order.closed" || env.event.type === "order.replaced") {
+      // Persist an explicit pending transition in the same transaction as its reply or report.
+      if (commitsPending || resolvesPending || env.event.type === "order.created" || env.event.type === "order.closed" || env.event.type === "order.replaced") {
         const pending = this.metaFlush.get(meta.threadId);
         if (pending) clearTimeout(pending);
         this.metaFlush.delete(meta.threadId);
@@ -7798,6 +7845,8 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       status: closed.status,
       reportedOrderId: markers.reported ? orderId : undefined,
       ...(markers.finalReplyAt !== undefined ? { finalReplyAt: markers.finalReplyAt } : { finalReplyAt: undefined }),
+      // Round 120 (#304): an explicit "no result yet" stays true until a report arrives.
+      ...(markers.resultPending && !markers.reported ? { resultPending: true as const } : { resultPending: undefined }),
       closedChildren: markers.closedChildren,
       finalReplyChildren: markers.finalReplyChildren,
     };

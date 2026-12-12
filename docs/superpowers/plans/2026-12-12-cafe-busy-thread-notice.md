@@ -1,5 +1,7 @@
 # Cafe busy Thread notice implementation plan
 
+> Historical draft. The Round 120 design review restored idle Notice Order behavior and moved the candidate storage boundary to schema 14. Revise this plan against the updated spec, including the busy/idle race and replication-gap cases, before implementing.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal** — Let the original requester append an exact, durable notice and offer it to an eligible active run without creating a turn.

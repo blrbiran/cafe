@@ -215,7 +215,7 @@ export function runMcp(opts: McpOptions): Promise<void> {
       clearTimeout(timer);
       ctrl.abort();
     }
-    const readResult = () => api<{ taskStatus?: ThreadMeta["taskStatus"]; reports: { agentId: string; text: string }[] }>(
+    const readResult = () => api<{ taskStatus?: ThreadMeta["taskStatus"]; reports: { agentId: string; text: string }[]; resultPending?: true }>(
       `/api/threads/${encodeURIComponent(threadId)}/result?orderId=${encodeURIComponent(orderId)}`,
     ).catch(() => undefined);
     const [first, thread] = await Promise.all([
@@ -244,6 +244,9 @@ export function runMcp(opts: McpOptions): Promise<void> {
     for (const r of result?.reports ?? []) lines.push("", `## ${who(r.agentId)} (result report)`, r.text);
     if (notes.length) lines.push("", ...notes);
     if (!status) lines.push("", `Not answered yet. Call cafe_wait with threadId "${threadId}" to keep waiting, or cafe_cancel to give up.`);
+    else if (result?.resultPending) {
+      lines.push("", `The member has no result yet and can report it later. Call cafe_wait with threadId "${threadId}" and orderId "${orderId}" to check.`);
+    }
     else if (awaitingReport()) {
       lines.push("", result!.taskStatus === "awaiting_report"
         // v4-22 rev.3: the delegated work is finished; only the front door's report is missing.

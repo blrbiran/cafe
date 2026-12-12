@@ -24,8 +24,8 @@ export function frontDoorDecision(name: string, result: FrontDoorResult): Routin
   return { targets: result.ids, mode: "unicast", reason, router: "explicit", candidates: [], failure: result.failure };
 }
 
-export function noOwnerDecision(failure?: "no_owner"): RoutingDecision {
-  return { targets: [], mode: "unicast", reason: "no Barista appears responsible for this Order", router: "llm", candidates: [], confidence: 0, fanout: 0, noOwner: true, ...(failure ? { failure } : {}) };
+export function noOwnerDecision(): RoutingDecision {
+  return { targets: [], mode: "unicast", reason: "no Barista appears responsible for this Order", router: "llm", candidates: [], confidence: 0, fanout: 0, noOwner: true };
 }
 
 export function emptyRouterDecision(): RoutingDecision {
@@ -34,13 +34,11 @@ export function emptyRouterDecision(): RoutingDecision {
 
 /**
  * A scoped miss keeps its failure code and names the channels where a retry can reach someone.
- * Round 120 (#333): the daemon reports the facts only. It cannot know which team the asker belongs
- * to, so it never names a recommended channel — a dogfood case recommended another team's front
- * door. The caller (CLI) applies its own roster context.
+ * The daemon reports reachable channels so the caller can choose a retry scope.
  */
 export function channelFailure(decision: RoutingDecision, channel: string, defaultChannel: string, elsewhere: boolean, alternatives: string[]): RoutingDecision {
-  // Keep whatever the router said (including a no-owner failure code); never rewrite it here.
-  if (decision.noOwner) return decision;
+  // Abstention with eligible recipients is distinct from an empty channel.
+  if (decision.noOwner) return decision.targets.length ? { ...noOwnerDecision(), router: decision.router } : decision;
   if (decision.targets.length || decision.failure) return decision;
   const bounded = [...alternatives].sort((a, b) => a.localeCompare(b)).slice(0, 5);
   const reason = bounded.length

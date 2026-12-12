@@ -327,8 +327,7 @@ function ThreadCardImpl({ meta, filter }: { meta: ThreadMeta; filter: Filter }) 
       : meta.taskStatus === "working"
       ? { tone: "info" as Tone, text: t.taskWorking }
       : meta.taskStatus === "awaiting_report"
-        // #237: "needs a report" is not "in progress"; when nothing is running, say so.
-        ? { tone: "warn" as Tone, text: meta.pendingChildren === 0 || meta.pendingChildren === undefined ? t.taskAwaitingReportDone : t.taskAwaitingReport }
+        ? outcome(t, meta, agents, undefined, now)
         : meta.taskStatus === "unknown"
           ? { tone: "warn" as Tone, text: t.taskStatusUnknown }
           : bucket === "active"

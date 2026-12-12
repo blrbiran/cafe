@@ -28,14 +28,16 @@ export function projectOrderResult(args: OrderResultProjectionArgs) {
     const reply = orderReplyView(event);
     if (!reply?.final) return [];
     const address = args.replyAddress(reply.agentId);
-    return [{ agentId: reply.agentId, ...(address ? { address } : {}), eventId, text: reply.text, at, final: true as const, ...(reply.source ? { source: reply.source } : {}) }];
+    return [{ agentId: reply.agentId, ...(address ? { address } : {}), eventId, text: reply.text, at, final: true as const, ...(reply.source ? { source: reply.source } : {}), ...(reply.resultPending ? { resultPending: true as const } : {}) }];
   });
   const reports = events.flatMap(({ event }) =>
     event.type === "order.reported" ? [{ agentId: event.agentId, text: event.text }] : [],
   );
   // The last final in append order, not the greatest timestamp; `at` 0 is a real value.
   const finalReplyAt = replies.at(-1)?.at ?? meta.finalReplyAt;
-  const taskStatus = projectTaskStatus({ ...meta, finalReplyAt, ...childClosesByOrder(events, meta) }, args.children(), false);
+  // A late reply cannot take the place of the producer's explicit report.
+  const resultPending = meta.status === "done" && reports.length === 0 && replies.some((reply) => reply.resultPending);
+  const taskStatus = projectTaskStatus({ ...meta, finalReplyAt, ...(reports.length ? { reportedOrderId: orderId } : {}), resultPending: resultPending ? true : undefined, ...childClosesByOrder(events, meta) }, args.children(), false);
   // r55 (#291): who asked and what, from the same read (the HTTP view prints it; agent RPCs ignore it).
   const created = events.find(({ event }) => (event.type === "order.created" || event.type === "order.replaced") &&
     event.order.threadId === threadId && event.order.orderId === orderId)?.event;
@@ -44,7 +46,7 @@ export function projectOrderResult(args: OrderResultProjectionArgs) {
   // #336: keep the exact Order's recorded close separate from current task progress.
   const close = events.findLast((env) => env.threadId === threadId && env.orderId === orderId && env.event.type === "order.closed");
   const linkedOpen = close?.event.type === "order.closed" ? close.event.linkedOpen : undefined;
-  const result = { status: meta.status, taskStatus, finalReplyAt, replies, reports, ...(linkedOpen !== undefined ? { linkedOpen } : {}), ...(order ? { order } : {}) };
+  const result = { status: meta.status, taskStatus, finalReplyAt, replies, reports, ...(resultPending ? { resultPending: true as const } : {}), ...(linkedOpen !== undefined ? { linkedOpen } : {}), ...(order ? { order } : {}) };
   const declines = authorized
     ? events.flatMap(({ event }) =>
       event.type === "order.declined" ? [{ agentId: event.agentId, ...args.declineAddress(event.agentId, authorized), reason: event.reason, ...(event.unavailable ? { unavailable: true as const, ...(typeof event.started === "boolean" ? { started: event.started } : {}) } : {}) }] : [])

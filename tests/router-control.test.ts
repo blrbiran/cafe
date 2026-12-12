@@ -85,6 +85,16 @@ describe("LlmRouter output policy (#39)", () => {
     expect(d).toMatchObject({ downgraded: true, downgradeReason: "broadcast" });
   });
 
+  it("records the fan-out limit ahead of rejected parts and names the dropped target", async () => {
+    const complete = async () => JSON.stringify({
+      targets: ["D", "B", "A", "C"], mode: "multicast", variants: { A: "check widgets", B: "check gadgets" },
+    });
+    const d = await new LlmRouter(complete).decide(input(three));
+    expect(d).toMatchObject({ targets: ["A", "B", "C"], downgraded: true, downgradeReason: "fanout" });
+    expect(d.whyNot).toEqual([{ agentId: "D", reason: "outside the fan-out limit" }]);
+    expect(d.variants).toBeUndefined();
+  });
+
   it("honours an explicit broadcast without calling the model", async () => {
     const complete = vi.fn(async () => "{}");
     const d = await new LlmRouter(complete, new RulesRouter()).decide({ ...input(three), broadcast: true });
@@ -178,10 +188,18 @@ describe("LlmRouter output policy (#39)", () => {
     expect(d.targets).toEqual(["A", "B"]);
   });
 
+  it("keeps the shared text when a proposed part bundles two of three mechanical clauses", async () => {
+    const variants = { A: "check widgets", B: "check gadgets; update the docs" };
+    const complete = async () => JSON.stringify({ targets: ["A", "B"], mode: "multicast", variants });
+    const d = await new LlmRouter(complete).decide({ order: { ...order, body: `${variants.A}; ${variants.B}` }, candidates: three });
+    expect(d).toMatchObject({ targets: ["A", "B"], downgraded: true, downgradeReason: "variants" });
+    expect(d.variants).toBeUndefined();
+  });
+
   it("drops variants for a unicast decision: there is nothing to split", async () => {
     const complete = async () => JSON.stringify({ targets: ["A"], mode: "unicast", reason: "one owner", variants: { A: "half", B: "other half" } });
     const d = await new LlmRouter(complete, new RulesRouter()).decide(input(three));
-    expect(d.mode).toBe("unicast");
+    expect(d).toMatchObject({ mode: "unicast", downgraded: true, downgradeReason: "variants" });
     expect(d.variants).toBeUndefined();
   });
 
@@ -191,15 +209,45 @@ describe("LlmRouter output policy (#39)", () => {
     expect(d.variants).toBeUndefined();
   });
 
-  it("refuses to split a comparison even when the model proposes exact halves (#333)", async () => {
-    // "compare X, and Y" is one task; the rules path keeps it together, so the model path must too.
+  it.each([
+    ["compare billing", ", and ", "search latency"],
+    ["compare why widgets fail", ", and ", "why gadgets are slow"],
+    ["对比退款失败", "以及", "部署超时"],
+  ])("refuses private parts of a comparison starting with %s (#333)", async (first, separator, second) => {
     const complete = async () => JSON.stringify({
-      targets: ["A", "B"], mode: "multicast", reason: "two parts",
-      variants: { A: "compare billing", B: "search latency" },
+      targets: ["A", "B"], mode: "multicast", variants: { A: first, B: second },
     });
-    const d = await new LlmRouter(complete).decide({ order: { ...order, body: "compare billing, and search latency" }, candidates: three });
-    expect(d.targets).toEqual(["A", "B"]);
+    const d = await new LlmRouter(complete).decide({ order: { ...order, body: first + separator + second }, candidates: three });
+    expect(d).toMatchObject({ targets: ["A", "B"], downgraded: true, downgradeReason: "variants" });
     expect(d.variants).toBeUndefined();
+  });
+
+  it.each([
+    ["页面崩了", "；", "发票也不对"],
+    ["页面崩了", "以及", "发票也不对"],
+    ["页面崩了", "；", "check the invoices"],
+    ["the invoice total is wrong", ", and ", "the CSS comparison chart is broken"],
+  ])("keeps independent verbatim parts: %s%s%s", async (first, separator, second) => {
+    const variants = { A: first, B: second };
+    const complete = async () => JSON.stringify({ targets: ["A", "B"], mode: "multicast", variants });
+    const d = await new LlmRouter(complete).decide({ order: { ...order, body: first + separator + second }, candidates: three });
+    expect(d.variants).toEqual(variants);
+    expect(d.downgraded).toBeUndefined();
+  });
+
+  it("falls back to bounded delivery for an unfamiliar request if the model fails", async () => {
+    const d = await new LlmRouter(async () => "invalid JSON").decide({ order: { ...order, body: "库连不上了" }, candidates: three });
+    expect(d).toMatchObject({ router: "rules", targets: ["A", "B", "C"], llmError: expect.any(String) });
+  });
+
+  it("refreshes the model prompt when legacy activity reaches capacity", async () => {
+    const complete = vi.fn(async (_system: string, _prompt: string) => '{"mode":"unicast","targets":["A"]}');
+    const router = new LlmRouter(complete);
+    await router.decide(input(three));
+    await router.decide(input([{ ...three[0]!, activeThreadId: "legacy-thread" }, ...three.slice(1)]));
+    expect(complete).toHaveBeenCalledTimes(2);
+    expect(complete.mock.calls[1]?.[1]).toContain("available: 1/1 orders");
+    expect(complete.mock.calls[1]?.[1]).not.toContain("legacy-thread");
   });
 });
 

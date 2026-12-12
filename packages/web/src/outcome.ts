@@ -142,6 +142,7 @@ export function outcome(t: Dict, meta: ThreadMeta, agents: Record<string, AgentR
   if (meta.clarification && meta.turns === 1) return { tone: "warn", text: t.needsHuman };
   if (meta.taskStatus === "working") return { tone: "info", text: t.taskWorking };
   if (meta.taskStatus === "awaiting_report") {
+    if (meta.resultPending) return { tone: "warn", text: t.taskResultPending };
     // #237: say what is (and is not) still going on, so "needs a report" does not read as "running".
     const done = meta.pendingChildren === 0 || meta.pendingChildren === undefined;
     return { tone: "warn", text: done ? t.taskAwaitingReportDone : t.taskAwaitingReport };

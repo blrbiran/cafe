@@ -1,186 +1,29 @@
-# Cafe routing admission and explicit defer (Round 120)
+# Cafe routing and result admission
 
-Addresses #333 (routing accountability), #331 (model-output admission) and the explicit-defer
-half of #304. #332's negation gate is a release-boundary question, not a routing question; this
-spec only extracts the receipt predicate it depends on and records the gate, it does not lift it.
+Round 120. Covers routing accountability (#333), model decision diagnostics (#331), the existing receipt boundary (#332), and explicit pending results (#304).
 
-Baseline: `main` at the Round 119 handoff commit. Protocol 7, schema 12, `local-collection-v1`
-not advertised.
+## Architecture
 
-## Problem
+The route names intended recipients. The assignment, delivery and receipt events describe what happened. The owner reducer settles an Order from committed assignment facts. Keep these boundaries and reuse the existing exact-Order report path. A new receipt table would duplicate journal facts and require a migration. A prompt-only change could not establish delivery or result semantics.
 
-Four user-visible failures share one root: the delivery decision and the delivery receipt are
-not the same fact, and each consumer invents its own.
+## Routing
 
-1. **A retry hint can send a question to another team.** `channelFailure()` lists every reachable
-   channel on the Host, sorted alphabetically, and writes `Retry with --channel <first>` into the
-   daemon's `reason`. In the teamlab dogfood, `#peer-loop` (another team) sorted first and became
-   the recommendation.
-2. **Availability is not a routing input.** `eligible()` filters role/status/observer/channel/roster,
-   and `RulesRouter` tie-breaks on `status === "idle"`. A member that is `busy` only because it is
-   blocked at a terminal dialog is indistinguishable from a member doing work; a member already at
-   its concurrency limit is indistinguishable from an idle one. `waitingFor` and `activeOrders` are
-   already on `AgentRecord` and already travel with every `agent/status`.
-3. **A model can privately split a comparison question.** The rules path refuses to split when a
-   clause is not an independent task (`describesTask`). The model path (`exactVariants`) only checks
-   that the two variants are verbatim halves of a mechanical split — so `compare billing, and search
-   latency` can be split into two private halves. Both paths must share the same conservative guard.
-4. **A run that has no result yet looks finished.** A member can end a turn with "I'll report when it
-   finishes" and the Order closes `done` with no machine-readable sign that a result is still
-   expected. The late-report channel exists and is authenticated (#208/#348), but the close-time
-   state does not say "pending".
+On a fresh scope miss the daemon returns reachable alternatives and neutral text. A CLI recommendation, where it has verified team context, may only point to the matching channel. Otherwise the person chooses. Scope, explicit addresses, the front door, follow-ups and linked work retain their routing contracts.
 
-A fifth item is an observability gap rather than a routing defect: `routingStats()` cannot express
-`rewriteRate`/`fallbackRate`/`skipRate`/`noOwnerRate`, so a routing change cannot be judged from
-production data. It is included because it is cheap once decisions persist what they already carry.
+Use existing availability signals to order candidates with equal descriptions, ahead of the existing idle and decline tie-break. Do not send dialog titles to the model. Share the conservative task-clause and mechanical partition checks across rule and model paths. When a model proposes inadmissible parts, retain original text. Test exact target sets and delivered text in the offline eval. A zero keyword score cannot distinguish unfamiliar work from a request with no owner. Keep bounded fallback for real or uncertain requests, including Chinese abbreviations. Even a short greeting can be a deliberate connectivity test. Do not add a failure enum value under protocol 7 because predecessor Host validators would reject the entire event.
 
-## Non-goals
+Model abstention and malformed-output fallback retain their current contracts. Add optional structured downgrade evidence for model broadcast, capped fan-out or an invalid partition, in that priority when several apply. Keep `whyNot` bounded. Count downgrades from the current route already projected into recent Thread rows. Per-rate denominators, automatic paid runs and UI redesign are separate work.
 
-- No protocol bump, no schema change, no new event type. Every wire addition is an optional field
-  on an existing object, gated by a feature or simply ignored by an older reader.
-- No automatic deferral inferred from reply wording. A member must ask for it.
-- No change to `collect: all`, to explicit addressing, to follow-up routing, or to the team front
-  door.
-- No lifting of the `local-collection-v1` hold, no #392 implementation, no #376 data repair.
+## Collection
 
-## A1. Routing accountability (#333)
+The negotiated policy already folds a committed receipt into `acked`, including heartbeat-first at admission. The grace reducer skips only `pending` under this policy. The legacy path may also skip `acked`. No receipt set or extra writes. Keep the feature advertisement off pending the existing installed-package matrix, including managed fallback, mixed replicas and restoring the owner backup.
 
-**A1.1 The daemon reports facts; the caller chooses the retry.**
+## Explicit pending result
 
-`channelFailure()` keeps a neutral sentence ("Eligible recipients are available in #a, #b") and
-adds `alternatives: string[]` to `RoutingDecision` (optional, additive). The daemon no longer names
-a recommended channel: it does not know which team the asker belongs to, and `order.created.from`
-does not carry one.
+Reuse the protected assignment, journal append and report authorization. A separate Agent RPC `order/defer` prevents an old daemon from silently treating the declaration as a final result. A new client also checks its negotiated capability before sending. Only a protected recipient of a live exact Order, on that Order's owner Host, can declare that the result is pending. Limit the first slice to unicast with one current target, outside a linked child or clarification. A linked child's close is already a wake signal to its parent, so giving that path a pending result requires separate wake and completion semantics. Use the existing close event and report workflow. The declaration must carry nonblank bounded text and no attachments. Same-content retry returns success from the committed declaration, even after close or a later turn. Changed content conflicts. A first declaration after cancellation, expiry, replacement or ordinary close is refused.
 
-The CLI decides the recommendation locally. It already resolves the nearest roster for `cafe team`
-commands; when that roster owns one of the alternatives and that channel is the retry target, the
-CLI says so. Otherwise it prints the list and `--channel <name>` without picking. `--json` carries
-`decision.alternatives` unchanged. Web and agent callers render the neutral sentence only.
+Persist the declaration on the accepted final reply, using the existing final-accepted reference on TLS. A pending reply is the producer's explicit status, distinct from an actual result. Exact readers derive pending from that Order's accepted replies and report facts. The latest Thread row caches the same folded fact and clears it on a new turn. A matching report resolves pending, even when its text equals the declaration. A late ordinary answer must not erase pending. Waiters use their existing bounded report wait, and display that a report may still arrive. No inferred prose, new scheduling obligation, post-close cancel, or expanded authority. Pi/OMP must skip its immediate human report when submitting a declaration and expose later reporting via the exact IDs. Older read-only views can omit the marker. Cross-Host authorship stays refused until owner admission is negotiated there.
 
-**A1.2 Availability reorders ties, it never overrides ownership.**
+## Verification
 
-`RulesRouter.score()` gains a third sort key after `(score, weak)`: `availabilityRank`, where a
-candidate that is `waitingFor` a dialog, or whose `activeOrders.length >= concurrency`, ranks after
-an equally-scored candidate that is neither. It is a tie-break only, like `historyPenalty`: a
-strictly better description score still wins, and explicit addressing/follow-up/team front door are
-untouched. `historyPenalty` keeps its position between the two so the existing decline test keeps
-passing.
-
-The LLM prompt gains one line per candidate (`available: yes|waiting|<n>/<concurrency> orders`) and
-one policy sentence ("prefer an available candidate when two fit equally well"). Because the cache
-key is the rendered prompt, any change to availability invalidates that decision by construction.
-
-**A1.3 One split guard for both paths.**
-
-`describeTaskClause(text)` (the existing `describesTask` regex, exported) becomes the shared guard.
-`exactVariants()` returns undefined unless both clauses pass it. The rules path keeps using it to
-decide fan-out; the model path uses it only to decide whether private parts may be sent (the shared
-body is still delivered when it fails, with `whyNot` noting it).
-
-**A1.4 Eval scores exactness, not inclusion.**
-
-`router-eval` scoring for multicast changes from "expected ⊆ got" to "got set === expected set", and
-a case may declare `variantText` to assert what each target receives. Fixtures gain: the comparison
-question that must stay unicast, a two-clause question that must split with exact halves, a CJK
-abbreviation pair (`库连不上了` → db; `发版流程卡住了` → infra) and a no-owner sample that must not
-fan out to three. `--max-unstable` is wired to the existing exit-code gate in CI documentation only;
-no paid model runs here.
-
-**A1.5 No-owner is a first-class outcome for the rules path too.**
-
-When the rules router has no positive match it currently fan-outs to top-k with confidence 0.3. It
-keeps doing that for *plausible* questions, but a body with no token overlap at all (every score 0)
-returns `noOwner` with a new failure code `no_owner`, so `cafe ask` says "no Barista owns this;
-retry with --to or --broadcast" instead of silently asking three. Any positive `weak` overlap keeps
-today's top-k. This is deliberately narrower than "abstain whenever unsure": the dogfood showed
-that Chinese abbreviations are valid questions with no keyword hit, and dropping them would lose
-real work. The narrower rule only fires when the question shares no token with any candidate.
-
-## A2. Model-output admission (#331)
-
-- `RoutingDecision.downgraded?: true` plus `downgradeReason?: "broadcast" | "fanout" | "variants"`
-  when the daemon delivers less than the model asked for. `reason` keeps the human sentence; the
-  struct is what `--json`, Web and `routing-stats` read. Set for a reduced broadcast, a TOP_K cut,
-  and a rejected variant partition.
-- `whyNot` is extended to name every dropped target with a stable reason (`outside the fan-out
-  limit`, `the model listed it as a fallback`, `model-proposed part is not an independent task`).
-  It is bounded (already `TOP_K * 2`); no new truncation.
-- Malformed/abstain handling is unchanged (already implemented and tested, r127).
-
-## A3. Receipt predicate (#332, no capability change)
-
-`domain/settlement.ts` gains one exported predicate:
-
-```ts
-/** A target with no committed receipt (never acked, never heartbeated) is silent. */
-export function silenceOnly(targets: ReadonlyMap<string, Target>, receipts: ReadonlySet<string>): boolean
-```
-
-`onTimer("grace")` uses it for both paths: with a committed `collectionPolicy` a target is skipped
-only if it is silent; without one it keeps the legacy "skip every pending target" behaviour. This
-makes the difference between the two shipments one named boolean instead of an inline condition.
-The gate (`CURRENT_FEATURES` excludes `local-collection-v1`) is unchanged; the release matrix is
-recorded in the spec's Acceptance section as still pending.
-
-Included tests: the existing `routing-grace` suite plus one unit test that a legacy Order still
-skips an acked target (proving the fence is not silently widened).
-
-## A4. Explicit defer (#304, narrow)
-
-**Wire.** `order.replied` gains `resultPending?: true` and an optional short `pendingReason`
-(≤ 200 chars, control characters stripped). It is an optional field on an existing event: an older
-reader ignores it, and an older daemon never accepts it because the extension only offers `defer`
-when `/api/health.features` includes `explicit-defer-v1`.
-
-**Behaviour.** `cafe_reply({ finalResult: true, resultPending: true, text })`:
-- closes the Order as `done` exactly as today (settlement unchanged);
-- records the marker; the Thread projection (`projectTaskStatus`) reports `awaiting_report` instead
-  of `done` for that exact Order, and `cafe thread`/`cafe ask` say "no result yet — the report path
-  is ..." instead of only `— done`;
-- the existing authenticated late report (`reportThreadId`/`reportOrderId`) clears it, with no new
-  authorization;
-- an explicit defer is a *declaration by the producer*, never inferred from text.
-
-**Guards.** The marker is accepted only from the delivered recipient of that exact Order before or
-at close; it is idempotent per Order (a second marker with different text conflicts); cancelling the
-Order clears it to `cancelled`; a resumed/restarted daemon reads it from the journal, not memory.
-
-**Out of scope.** Automatic wake of the asker on a late report is already the report path; durable
-"will produce a result later" scheduling is not added.
-
-## Approaches considered
-
-| Approach | Trade-off | Decision |
-| --- | --- | --- |
-| New `OrderReceipt` aggregate table + new event types for defer | cleanest model, needs schema + protocol bump and a migration gate, blocks this round on #332/#392 coordination | rejected |
-| Optional fields on existing events + one shared predicate | no version bump, older readers ignore, fence stays where it is; the projection still has two code paths | **chosen** |
-| CLI-side prompt engineering only (tell the model to be careful) | no structural guarantee, unverifiable in eval | rejected |
-
-## Acceptance
-
-1. **A1.1** `channelFailure` returns `alternatives` and no "Retry with" sentence; a teamlab caller
-   in a roster gets that roster's channel recommended; a caller outside any roster gets a neutral
-   list (`tests/channel-routing.test.ts`).
-2. **A1.2** same name/description, one `waitingFor` and one idle → idle chosen; a strictly worse
-   description still loses to a busy better match (`tests/routing-rules.test.ts`).
-3. **A1.3** `compare billing, and search latency` delivered as one shared body (no variants) on both
-   the rules and the scripted-model path (`tests/router-control.test.ts`).
-4. **A1.4** `npm run routing:eval` exits 0 with exact-set scoring; `--max-unstable 0` documented in
-   CI; no paid model in `npm test`.
-5. **A1.5** zero-overlap body → `noOwner`/`no_owner` and no delivery; a body with any weak overlap
-   keeps top-k (`tests/routing-rules.test.ts`).
-6. **A2** reduced broadcast/fanout/variant sets `downgraded` + `whyNot`; `--json` exposes it;
-   `routing-stats` counts it (`tests/router-control.test.ts`, `tests/routing-observability.test.ts`).
-7. **A3** `silenceOnly` is the single grace predicate; a legacy Order still skips an acked target
-   (fence not widened) (`tests/routing-grace.test.ts`).
-8. **A4** defer closes `done` but the exact result says `awaiting_report`; a late report flips it to
-   `done`; a second defer with different text conflicts; an old daemon (no feature) is never sent
-   the field (`tests/order-report-lifecycle.test.ts`, `tests/pi-extension.test.ts`).
-9. Regression: full `npm test -- --maxWorkers=2`, typecheck, web check/build, `routing:eval`.
-
-## Release gates still open (unchanged)
-
-- #332: installed old/new package refusal of a fenced Home, managed automatic fallback with and
-  without a committed policy, mixed-version passive replication, owner pre-upgrade backup restore.
-- #392: protocol/schema plan after schema 13 is taken by the #332 fence.
-- #376: authorized closed-copy evidence.
+Exercise unfamiliar requests and short connectivity checks, CJK and comparison splits, tie ranking, alternatives with more than one team, and exact-set/per-recipient evaluation. Exercise downgrade carry on the route and reset on a new turn. Check legacy versus negotiated grace and ordinary schema 12. For explicit pending, test durable retries, differing text, cancellation, another turn, authorized report, writer restart, and the Pi tool path. Independently review the final branch before merge. #392 has a separate design review. #376 remains evidence-only.

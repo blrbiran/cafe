@@ -1,9 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { TeamSpec } from "@cafe/protocol";
 import { runCafe } from "./cli-runner.ts";
-import { retryHint } from "../packages/cli/src/groups/orders.ts";
 import { FAST, barista, customer, identity, startDaemon, tempDir, waitFor, useCleanup } from "./helpers.ts";
 
 const cleanup = useCleanup();
@@ -88,22 +87,29 @@ describe("channel routing (v4-11)", () => {
     d.daemon.publishRoster(d.home, TeamSpec.parse({ name: "blocked", channel: "blocked", members: [{ name: "absent", duty: "orchestrator" }, { name: "worker" }] }));
     const lead = await barista(d.addr, identity("lead", { team: "lab", teamChannel: "lab", member: "lead", channels: ["lab"] }));
     const worker = await barista(d.addr, identity("worker", { team: "blocked", teamChannel: "blocked", member: "worker", channels: ["blocked"] }));
+    const peer = await barista(d.addr, identity("peer", { channels: ["peer-loop"] }));
     const hidden = await barista(d.addr, identity("hidden", { channels: ["hidden"] }));
     const watcher = await barista(d.addr, identity("watcher", { channels: ["observer-only"], observer: true }));
-    for (const b of [lead, worker, hidden, watcher]) cleanup.push(() => b.client.close());
+    for (const b of [lead, worker, peer, hidden, watcher]) cleanup.push(() => b.client.close());
     d.daemon.setChannelHidden("hidden", true);
     const c = await customer(d.addr);
     cleanup.push(() => c.close());
 
-    const failed = await runCafe(["ask", "anyone here?"], { addr: d.addr, home: d.home });
+    const dir = tempDir(cleanup, "cafe-roster-");
+    writeFileSync(join(dir, ".cafe"), "name: unrelated\nteam:\n  channel: lab\n  members:\n    - name: other\n      duty: orchestrator\n");
+    const cliOpts = { addr: d.addr, home: d.home, cwd: dir };
+    const failed = await runCafe(["ask", "anyone here?"], cliOpts);
     expect(failed.status).toBe(1);
     expect(failed.stderr).toContain("no_channel_members");
     expect(failed.stderr).toContain("#default");
-    expect(failed.stderr).toContain("#lab");
-    // Round 120 (#333): the daemon does not choose a channel; outside a roster the CLI lists them.
-    expect(failed.stderr).not.toContain("Retry with");
+    expect(failed.stderr).toContain("#lab, #peer-loop");
+    expect(failed.stderr.match(/#(?:lab|peer-loop)\b/g)).toHaveLength(2);
     expect(failed.stderr).toContain("cafe ask --channel <name>");
-    expect(failed.stderr).not.toMatch(/#(?:blocked|hidden|observer-only)\b/);
+    expect(failed.stderr).not.toMatch(/--channel (?:lab|peer-loop)|#(?:blocked|hidden|observer-only)\b/);
+    const json = await runCafe(["--json", "ask", "anyone here?"], cliOpts);
+    expect(json.status).toBe(1);
+    expect(json.stderr).toBe("");
+    expect(JSON.parse(json.stdout)).toMatchObject({ error: "no_channel_members", issues: { alternatives: ["lab", "peer-loop"] } });
     const retry = await c.ask({ body: "anyone here?", channel: "lab" });
     expect(retry.decision.targets).toEqual([lead.rec.agentId]);
   });
@@ -135,17 +141,4 @@ describe("channel routing (v4-11)", () => {
     expect(res.decision).toMatchObject({ targets: [], failure: "no_online_barista" });
   });
 
-  it("leaves the retry choice to the caller's roster context (#333)", () => {
-    // Outside a roster: list the channels, recommend none.
-    const outside = retryHint(["peer-loop", "teamlab"], "/");
-    expect(outside).toContain("#peer-loop, #teamlab");
-    expect(outside ?? "").not.toContain("cafe ask --channel peer-loop");
-    // Inside a roster that owns one of them: that channel, never another team's.
-    const dir = tempDir(cleanup, "cafe-roster-");
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, ".cafe"), "name: lab\nteam:\n  channel: teamlab\n  members:\n    - name: lead\n      duty: orchestrator\n");
-    expect(retryHint(["peer-loop", "teamlab"], dir)).toContain("cafe ask --channel teamlab");
-    // No alternatives at all: nothing to suggest.
-    expect(retryHint(undefined, dir)).toBeUndefined();
-  });
 });
