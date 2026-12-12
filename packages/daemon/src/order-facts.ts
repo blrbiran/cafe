@@ -53,10 +53,6 @@ export interface OrderFacts {
    * An identical `order.reported` already in the journal, judged by text and, when given, agent and
    * source. The operator report path matches on text+source only (its predicate never looked at the
    * author), so `agentId` is optional rather than defaulted.
-   *
-   * #348: for an Agent report it also answers "the accepted final answer of this Order by this agent
-   * with the same text" — the extension reports the final text right after submitting it, and a
-   * second copy added nothing. An operator report keeps matching reports only.
    */
   reportExists(file: string, orderId: string, text: string, opts?: { agentId?: string; source?: "operator" }): ThreadEnvelope | undefined;
   /** The last human-clarification question Order (`order.created` with `needsHuman`). */
@@ -171,12 +167,7 @@ export class SqlOrderFacts implements OrderFacts {
     const args: Array<string | number> = [orderId, textHash(text)];
     if (opts.agentId !== undefined) { where.push("agent_id = ?"); args.push(opts.agentId); }
     if (opts.source !== undefined) { where.push("source = ?"); args.push(opts.source); }
-    const reported = this.newest(file, `SELECT json FROM events WHERE thread_id = ? AND ${where.join(" AND ")} ORDER BY +seq DESC LIMIT 1`, ...args);
-    if (reported || opts.agentId === undefined || opts.source !== undefined) return reported;
-    // #348: the same text already accepted as this agent's final answer is not a new result.
-    return this.newest(file,
-      "SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND type IN ('order.replied','order.final-accepted') AND final_answer = 1 AND agent_id = ? AND text_hash = ? ORDER BY +seq DESC LIMIT 1",
-      orderId, opts.agentId, textHash(text));
+    return this.newest(file, `SELECT json FROM events WHERE thread_id = ? AND ${where.join(" AND ")} ORDER BY +seq DESC LIMIT 1`, ...args);
   }
 
   clarificationQuestion(file: string, orderId: string): ThreadEnvelope | undefined {
