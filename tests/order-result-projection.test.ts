@@ -76,6 +76,19 @@ describe("projectOrderResult", () => {
     expect(projectOrderResult(args([env("order", at, { type: "order.reported", agentId: "w", text: "x" })])).result).not.toHaveProperty("order");
   });
 
+  it("carries only the exact Order's close-time linkedOpen", () => {
+    const events = [
+      env("order", at, { type: "order.closed", status: "done", linkedOpen: 1 }),
+      // A wider read must not let a later turn's close annotate this Order.
+      env("later", at + 1, { type: "order.closed", status: "done", linkedOpen: 4 }),
+    ];
+    expect(projectOrderResult(args(events)).result.linkedOpen).toBe(1);
+    expect(projectOrderResult(args([env("order", at, { type: "order.closed", status: "done" })])).result)
+      .not.toHaveProperty("linkedOpen");
+    expect(projectOrderResult(args([env("order", at, { type: "order.replied", agentId: "w", final: true, text: "done" })])).result)
+      .not.toHaveProperty("linkedOpen");
+  });
+
   it("derives taskStatus from the children callback, exactly as the Thread reducer would", () => {
     const child: ThreadMeta = { ...base, threadId: "child", orderId: "c1", parentThreadId: "thread", parentOrderId: "order", status: "done", origin: "agent" };
     const children = vi.fn(() => [child]);

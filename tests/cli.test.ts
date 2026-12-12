@@ -481,13 +481,70 @@ describe("thread child results", () => {
     expect(conflict.stderr).toContain("--order cannot be combined");
   }, 25_000);
 
+  it("shows the exact Order's close count and the Thread's current task status (#336)", async () => {
+    const d = await startDaemon("cli-thread-close-count", { mode: "root", config: { discovery: false } });
+    cleanup.push(d.stop);
+    let releaseWorker!: () => void;
+    const workerBarrier = new Promise<void>((resolve) => { releaseWorker = resolve; });
+    const worker = await barista(d.addr, identity("worker"), async (h) => {
+      await h.ack();
+      await workerBarrier;
+      await h.reply("worker done");
+    });
+    cleanup.push(() => worker.client.close(), releaseWorker);
+    const lead = await barista(d.addr, identity("lead"), async (h) => {
+      if (h.order.turn === 1) {
+        await lead.client.ask({ body: "Run the long checks", to: "worker", parentThreadId: h.order.threadId, parentOrderId: h.order.orderId, deadlineMs: 30_000 });
+        await h.reply("delegated to the worker");
+      } else {
+        await h.reply("second turn answer");
+      }
+    });
+    cleanup.push(() => lead.client.close());
+
+    const first = await d.daemon.createOrder({ kind: "order", body: "First question", to: "lead" });
+    await waitFor(() => d.daemon.thread(first.threadId)?.meta.status === "done");
+    const second = await d.daemon.createOrder({ kind: "order", body: "Follow-up", threadId: first.threadId, to: "lead" });
+    await waitFor(() => {
+      const meta = d.daemon.thread(second.threadId)?.meta;
+      return meta?.orderId === second.orderId && meta.status === "done";
+    });
+
+    const query = (...flags: string[]) => cafeAsync(d.home, d.addr, "thread", first.threadId, ...flags);
+    const exact = await cafeAsync(d.home, d.addr, "--json", "thread", first.threadId, "--order", first.orderId);
+    expect(exact.status, exact.stderr).toBe(0);
+    expect(JSON.parse(exact.stdout)).toMatchObject({ linkedOpen: 1, taskStatus: "working" });
+    expect(exact.stdout).not.toContain("second turn answer");
+
+    const latestOrder = await cafeAsync(d.home, d.addr, "--json", "thread", first.threadId, "--order", second.orderId);
+    expect(latestOrder.status, latestOrder.stderr).toBe(0);
+    expect(JSON.parse(latestOrder.stdout)).toMatchObject({ taskStatus: null, replies: [{ text: "second turn answer" }] });
+    expect(JSON.parse(latestOrder.stdout)).not.toHaveProperty("linkedOpen");
+
+    const defaultView = await query();
+    expect(defaultView.status, defaultView.stderr).toBe(0);
+    expect(defaultView.stdout).toContain("task status: working");
+    expect(defaultView.stdout).toContain("second turn answer");
+
+    releaseWorker();
+    await waitFor(() => d.daemon.thread(first.threadId)?.events.some(({ event }) => event.type === "subthread.closed") === true);
+    const plain = await query("--order", first.orderId);
+    expect(plain.status, plain.stderr).toBe(0);
+    expect(plain.stdout).toContain("task status: awaiting_report");
+    expect(plain.stdout).toContain("1 linked task was open here when this Order closed");
+    expect(plain.stdout).not.toContain("second turn answer");
+  }, 25_000);
+
   it("accepts the documented thread show command and pages truncated history", async () => {
     const d = await startDaemon("cli-history", { mode: "root" });
     cleanup.push(d.stop);
     const order = await d.daemon.createOrder({ kind: "order", body: "Original question" });
+    await waitFor(() => d.daemon.thread(order.threadId)?.meta.status === "failed");
     const latest = await cafeAsync(d.home, d.addr, "thread", "show", order.threadId, "--limit", "1");
     expect(latest.status, latest.stderr).toBe(0);
     expect(latest.stdout).toContain("Original question");
+    expect(latest.stdout).toContain("— failed");
+    expect(latest.stdout).not.toContain("task status:");
     const cursor = /--before (\S+)/.exec(latest.stdout)?.[1];
     expect(cursor).toBeTruthy();
     const older = await cafeAsync(d.home, d.addr, "--json", "thread", order.threadId, "--before", cursor!, "--limit", "10");

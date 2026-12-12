@@ -15,6 +15,7 @@ import { discoverTls, enrollHostFromRoot, tlsAddressOf } from "../../../daemon/s
 import { assertDaemonAddress } from "../../../daemon/src/net/addresses.ts";
 import { formatThreadRow, mirrorText } from "../thread-row.ts";
 import { formatApiError } from "../errors.ts";
+import { orderCloseNote } from "../order-close-note.ts";
 
 import { AFTER_CANCEL, api, cancelOrder, daemonRequest, describe, ensureDaemon, jsonOut, localOperatorKey, out, time } from "../context.ts";
 
@@ -341,6 +342,7 @@ program
     if (o.order) {
       const result = await api<{
         taskStatus?: ThreadMeta["taskStatus"];
+        linkedOpen?: number;
         finalReplyAt?: number;
         replies?: Array<{ agentId: string; address?: string; eventId?: string; text: string; at: number; final: true; source?: string }>;
         reports?: Array<{ agentId: string; text: string }>;
@@ -350,11 +352,14 @@ program
       const reports = result.reports ?? [];
       const agents = new Map((await api<AgentRecord[]>("/api/agents")).map((agent) => [agent.agentId, agent]));
       const taskStatus = result.taskStatus ?? null;
+      // #336: a close-time count is historical evidence about this Order, not today's progress.
+      const closeNote = orderCloseNote(result.linkedOpen);
       const lines = [
         `Order ${o.order}`,
         // r55 (#291): what was asked, whole, above its answers.
         ...(result.order ? [`${result.order.from}: ${result.order.body}`] : []),
         `task status: ${taskStatus ?? "none"}`,
+        ...(closeNote ? [closeNote] : []),
         ...(result.finalReplyAt !== undefined ? [`final reply: ${new Date(result.finalReplyAt).toISOString()}`] : []),
         ...replies.flatMap((reply) => ["", `## ${reply.address ?? reply.agentId}${reply.source === "operator" ? " (operator override)" : ""}${reply.eventId ? ` [reply ${reply.eventId}]` : ""}`, reply.text]),
         ...reports.flatMap((report) => ["", `## ${agents.get(report.agentId)?.address ?? report.agentId} (result report)`, report.text]),
@@ -363,6 +368,7 @@ program
         threadId: id,
         orderId: o.order,
         taskStatus,
+        ...(result.linkedOpen !== undefined ? { linkedOpen: result.linkedOpen } : {}),
         ...(result.order ? { order: result.order } : {}),
         ...(result.finalReplyAt !== undefined ? { finalReplyAt: result.finalReplyAt } : {}),
         replies,
@@ -397,12 +403,17 @@ program
     // body — the person reading a Thread needs the instructions the member actually received.
     const opening = t.events.find((e) => e.event.type === "order.created" && e.event.order.turn === 1);
     const openingBody = opening?.event.type === "order.created" ? opening.event.order.body : t.openingBody;
+    const { taskStatus, delegatedChildren, status } = t.meta;
+    // #336: current Thread task status can include work delegated in earlier turns. An ordinary
+    // failed or cancelled Order may also get a matching task status from the projection.
+    const repeatsOrderStatus = delegatedChildren === 0 && taskStatus === status && (status === "failed" || status === "cancelled");
     const lines = [
       `${t.meta.from.address}: ${openingBody ?? t.meta.summary}`,
       ...((t.meta.channel ?? "default") !== "default" ? [`channel: #${t.meta.channel}`] : []),
       ...(t.meta.mirror ? [`copy: ${mirrorText(t.meta.mirror)}${t.meta.mirror.state === "waiting" ? ` — set it aside: cafe thread ${id} --abandon-copy` : ""}`] : []),
       ...(targets ? [targets] : []),
       ...(() => { const line = delegationLine(t.meta); return line ? [line.replace("<id>", id)] : []; })(),
+      ...(taskStatus && !repeatsOrderStatus ? [`task status: ${taskStatus}`] : []),
       ...att,
       ...((lateIds) => t.events.map((e) => describe(e, agents, lateIds.has(e.eventId), recorded)).filter(Boolean))(afterCancelEventIds(t.events, t.meta.status === "cancelled" && t.meta.closedAt ? { orderId: t.meta.orderId, at: t.meta.closedAt } : undefined)),
       ...(t.hasMore && t.events.length ? [`Older events remain. Run:\n  cafe thread ${id} --before ${t.events[0]!.eventId}`] : []),

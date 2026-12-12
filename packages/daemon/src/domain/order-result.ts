@@ -41,7 +41,10 @@ export function projectOrderResult(args: OrderResultProjectionArgs) {
     event.order.threadId === threadId && event.order.orderId === orderId)?.event;
   const order = created?.type === "order.created" || created?.type === "order.replaced"
     ? { from: created.order.from.address, body: created.order.body } : undefined;
-  const result = { status: meta.status, taskStatus, finalReplyAt, replies, reports, ...(order ? { order } : {}) };
+  // #336: keep the exact Order's recorded close separate from current task progress.
+  const close = events.findLast((env) => env.threadId === threadId && env.orderId === orderId && env.event.type === "order.closed");
+  const linkedOpen = close?.event.type === "order.closed" ? close.event.linkedOpen : undefined;
+  const result = { status: meta.status, taskStatus, finalReplyAt, replies, reports, ...(linkedOpen !== undefined ? { linkedOpen } : {}), ...(order ? { order } : {}) };
   const declines = authorized
     ? events.flatMap(({ event }) =>
       event.type === "order.declined" ? [{ agentId: event.agentId, ...args.declineAddress(event.agentId, authorized), reason: event.reason, ...(event.unavailable ? { unavailable: true as const, ...(typeof event.started === "boolean" ? { started: event.started } : {}) } : {}) }] : [])
