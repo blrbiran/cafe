@@ -490,7 +490,8 @@ async function persist(fn: () => Promise<void>, tries = 30, delayMs = 1000): Pro
     try {
       return await fn();
     } catch (err) {
-      if (i >= tries - 1) throw err;
+      const code = (err as { code?: string })?.code;
+      if (code === "order_closed" || code === "order_inactive" || i >= tries - 1) throw err;
       await new Promise((r) => setTimeout(r, delayMs));
     }
   }
@@ -2008,6 +2009,13 @@ export default function cafe(pi: ExtensionAPI) {
       if (params.resultPending && (!params.finalResult || params.reportThreadId !== undefined || params.reportOrderId !== undefined)) {
         throw new Error("Marking a result pending requires finalResult for the active Order.");
       }
+      // Both original IDs select an explicit report, even while a different Order is active.
+      if (params.reportOrderId !== undefined || (params.reportThreadId !== undefined && !params.finalResult)) {
+        if (!params.reportThreadId || !params.reportOrderId || params.threadId !== undefined || params.orderId !== undefined) {
+          throw new Error("A result report requires both original identifiers and text only.");
+        }
+        return reportResult(params.reportThreadId, params.reportOrderId, params);
+      }
       if (params.finalResult) {
         const w = current;
         if (params.resultPending && (!w?.seen || w.frozen || w.declined)) {
@@ -2018,9 +2026,6 @@ export default function cafe(pi: ExtensionAPI) {
         // of failing — but only when the binding matches the child that actually woke us (staleness
         // guard), so a report never lands on the wrong Thread.
         if (!w?.seen || w.frozen || w.declined) {
-          // #304: an exact pair always names the original delivery, never a delegation's parent.
-          if (params.reportThreadId && params.reportOrderId) return reportResult(params.reportThreadId, params.reportOrderId, params);
-          if (params.reportOrderId !== undefined) throw new Error("A result report requires both original identifiers and text only.");
           // #260: with no exact pair, preserve the legacy child selector or the latest child wake.
           const target = delegationFor(params.reportThreadId ?? lastDelegationWake ?? "");
           // v4-29: a delegation whose parent Order was cancelled after it started owes nothing.
@@ -2092,10 +2097,6 @@ export default function cafe(pi: ExtensionAPI) {
           const pending = (error as { code?: string }).code === "report_pending";
           return text(`Final reply submitted. ${pending ? "The report is saved locally and waiting to sync." : `Could not confirm the report: ${(error as Error).message}`} To retry the report, use cafe_reply with reportThreadId=${threadId}, reportOrderId=${orderId}, and the same text.`);
         }
-      }
-      if (params.reportThreadId !== undefined || params.reportOrderId !== undefined) {
-        if (!params.reportThreadId || !params.reportOrderId) throw new Error("A result report requires both original identifiers and text only.");
-        return reportResult(params.reportThreadId, params.reportOrderId, params);
       }
       // #209: an explicit (threadId, orderId) targets another Order this agent holds.
       if (params.threadId || params.orderId) {

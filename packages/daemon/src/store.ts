@@ -2748,9 +2748,7 @@ export class Store {
     // (one or two rows) and sorts them.
     const final = this.db.prepare("SELECT at, seq FROM events WHERE thread_id = ? AND order_id = ? AND final_answer = 1 ORDER BY +seq DESC LIMIT 1").get(threadId, orderId) as { at: number; seq: number } | undefined;
     // A defer is accepted only as the first final response. An ordinary late reply cannot clear it.
-    const first = !reported && final && this.db.prepare("SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND final_answer = 1 ORDER BY +seq LIMIT 1").get(threadId, orderId) as { json: string } | undefined;
-    const firstEnv = first ? parseEnvelope(first.json) : undefined;
-    const resultPending = firstEnv ? orderReplyView(this.hydrate(firstEnv).event)?.resultPending === true : false;
+    const resultPending = !reported && final && this.orderWasDeferred(file, orderId);
     // Round 97: the children's closes this Order recorded, by event order (`taskReported`).
     const closes = this.db.prepare("SELECT child_thread_id AS child, seq FROM events WHERE thread_id = ? AND order_id = ? AND type = 'subthread.closed' ORDER BY +seq").all(threadId, orderId) as { child: string | null; seq: number }[];
     const ids = (rows: typeof closes) => [...new Set(rows.flatMap((r) => (r.child ? [r.child] : [])))];
@@ -2761,6 +2759,13 @@ export class Store {
       closedChildren: closes.length ? ids(closes) : undefined,
       finalReplyChildren: final && closes.length ? ids(closes.filter((r) => r.seq < final.seq)) : undefined,
     };
+  }
+
+  /** The accepted deferral remains discoverable even after a report or a later turn. */
+  orderWasDeferred(file: string, orderId: string): boolean {
+    const first = this.readNewestEvent(file,
+      "SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND final_answer = 1 ORDER BY +seq LIMIT 1", orderId);
+    return !!first && orderReplyView(first.event)?.resultPending === true;
   }
 
   /**

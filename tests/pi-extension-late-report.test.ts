@@ -35,7 +35,7 @@ describe("a result that arrives after the Order closed (#304)", () => {
     await pi.fire("agent_start", { type: "agent_start" }, dir);
     await pi.fire("message_end", { type: "message_end", message: asCustom(orders(pi).at(-1)!) }, dir);
     const report = (source: typeof a, text: string) => pi.tools.get("cafe_reply").execute("late-result", {
-      reportThreadId: source.threadId, reportOrderId: source.orderId, text,
+      finalResult: true, reportThreadId: source.threadId, reportOrderId: source.orderId, text,
     });
     for (const ids of [{ reportThreadId: "", reportOrderId: "" }, { reportOrderId: "" }, { reportThreadId: "" }]) {
       await expect(pi.tools.get("cafe_reply").execute("empty-selector", { ...ids, text: "not an interim" }))

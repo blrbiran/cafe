@@ -55,6 +55,8 @@ export interface OrderFacts {
    * author), so `agentId` is optional rather than defaulted.
    */
   reportExists(file: string, orderId: string, text: string, opts?: { agentId?: string; source?: "operator" }): ThreadEnvelope | undefined;
+  /** The first committed report of an exact Order, irrespective of its author. */
+  firstReport(file: string, orderId: string): ThreadEnvelope | undefined;
   /** The last human-clarification question Order (`order.created` with `needsHuman`). */
   clarificationQuestion(file: string, orderId: string): ThreadEnvelope | undefined;
   /** The last `order.overridden` that marks `final` for this agent. */
@@ -168,6 +170,10 @@ export class SqlOrderFacts implements OrderFacts {
     if (opts.agentId !== undefined) { where.push("agent_id = ?"); args.push(opts.agentId); }
     if (opts.source !== undefined) { where.push("source = ?"); args.push(opts.source); }
     return this.newest(file, `SELECT json FROM events WHERE thread_id = ? AND ${where.join(" AND ")} ORDER BY +seq DESC LIMIT 1`, ...args);
+  }
+
+  firstReport(file: string, orderId: string): ThreadEnvelope | undefined {
+    return this.newest(file, "SELECT json FROM events WHERE thread_id = ? AND order_id = ? AND type = 'order.reported' ORDER BY +seq LIMIT 1", orderId);
   }
 
   clarificationQuestion(file: string, orderId: string): ThreadEnvelope | undefined {

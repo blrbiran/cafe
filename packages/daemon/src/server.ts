@@ -1030,6 +1030,7 @@ const ROUTES: Route[] = [
     const body = await readJson(req);
     const ownerKey = req.headers["x-cafe-order-owner"];
     const operatorKey = req.headers["x-cafe-operator-key"];
+    if (operatorKey !== undefined) requireOperator(daemon, req, "operator reports require the local operator credential on the Order's Host");
     return send(res, 200, await daemon.reportAsOwner(match[1]!, match[2]!, String(body?.text ?? ""), {
       ownerKey: typeof ownerKey === "string" ? ownerKey : undefined,
       operator: typeof operatorKey === "string",

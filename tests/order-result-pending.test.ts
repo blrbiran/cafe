@@ -1,4 +1,6 @@
+import { execFile } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
+import { promisify } from "node:util";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -70,6 +72,47 @@ describe("explicit result-pending marker (#304)", () => {
     expect(done.taskStatus).toBeUndefined();
     // The persisted Thread row agrees: the promised report cleared the marker.
     expect(d.daemon.thread(order.threadId)?.meta.resultPending).toBeUndefined();
+  });
+
+  it.each(["operator", "recipient"] as const)("commits one deferred result when the %s reports first", async (first) => {
+    const { d, dev, c, me } = await setup("deferred-report");
+    dev.onOrder(async (h) => {
+      await h.ack();
+      h.markDispatched?.();
+      await dev.defer({ threadId: h.order.threadId, orderId: h.order.orderId, text: "waiting for release" });
+    });
+    await dev.connect(me);
+    const { threadId, orderId } = await c.ask({ body: "ship it", channel: "lab" });
+    await untilClosed(c, threadId, orderId);
+    const fromAgent = (text: string) => dev.report({ threadId, orderId, text });
+    const fromOperator = (text: string) => d.daemon.reportAsOwner(threadId, orderId, text, { operator: true, asMember: "dev" });
+    const [submit, other] = first === "operator" ? [fromOperator, fromAgent] : [fromAgent, fromOperator];
+    await submit("released");
+    await other("released");
+    await expect(other("another result")).rejects.toMatchObject({ code: "report_conflict" });
+    expect((await d.daemon.orderResult(threadId, orderId))?.reports.map(({ text }) => text)).toEqual(["released"]);
+  });
+
+  it("rejects an interim in a closed Order and exposes its pending result in the CLI", async () => {
+    const { d, dev, c, me } = await setup("pending-cli");
+    dev.onOrder(async (h) => {
+      await h.ack();
+      h.markDispatched?.();
+      await dev.defer({ threadId: h.order.threadId, orderId: h.order.orderId, text: "no result yet" });
+    });
+    await dev.connect(me);
+    const { threadId, orderId } = await c.ask({ body: "run the job", channel: "lab" });
+    await untilClosed(c, threadId, orderId);
+    const cli = (...args: string[]) => promisify(execFile)(process.execPath, ["packages/cli/bin/cafe.js", ...args], {
+      env: { ...process.env, CAFE_HOME: d.home, CAFE_DAEMON: `http://${d.addr}` },
+    });
+    const { stdout } = await cli("thread", threadId);
+    expect(stdout).toContain(`cafe wait ${threadId} --order ${orderId}`);
+    expect(stdout.trimEnd().endsWith("— done")).toBe(false);
+    const exact = JSON.parse((await cli("--json", "thread", threadId, "--order", orderId)).stdout);
+    expect(exact).toMatchObject({ taskStatus: "awaiting_report", resultPending: true });
+    await expect(dev.replyToOrder(threadId, orderId, "lost interim")).rejects.toMatchObject({ code: "order_closed" });
+    expect(d.daemon.thread(threadId)?.events.some(({ event }) => event.type === "order.replied" && event.text === "lost interim")).toBe(false);
   });
 
   it("does not infer pending from the reply text", async () => {

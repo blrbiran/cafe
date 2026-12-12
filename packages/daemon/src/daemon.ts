@@ -1775,7 +1775,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
       if (!this.closingEvent(p.threadId, p.orderId)) throw new RpcError("order_open", "reply to the open Order instead");
       const meta = this.metaOf(order.threadId)!;
-      const duplicate = this.facts.reportExists(meta.file, order.orderId, p.text, { agentId });
+      const duplicate = this.existingResultReport(order, meta.file, p.text, { agentId });
       const report: ThreadEnvelope = duplicate ?? {
         eventId: ulid(), threadId: order.threadId, orderId: order.orderId, host: this.host, at: Date.now(),
         ...(this.tlsContext?.network ? { eventHostId: this.hostId } : {}),
@@ -2028,6 +2028,9 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
 
     const tracking = this.tracking.get(order.orderId);
+    const closed = tracking ? tracking.state.status !== "open" : !!this.closingEvent(p.threadId, p.orderId);
+    const interim = event.type === "order.replied" && !event.final;
+    if (closed && interim) throw new RpcError("order_closed", "that Order is closed; interim progress was not recorded");
     const needsHistoricalFence = this.recoveringOrders || (event.type === "order.replied" && event.final);
     const policy = order.from.host === this.host && (tracking
       ? tracking.state.collectionPolicy
@@ -2035,6 +2038,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (policy) {
       if (this.recoveringOrders) throw new RpcError("not_ready", "the daemon is recovering Orders; retry shortly");
       if (!tracking || !this.collectionCanReceive(tracking, agentId, delivery.assignmentId)) {
+        if (interim) throw new RpcError("order_inactive", "the delivery is no longer active; interim progress was not recorded");
         if ((event.type === "order.replied" && event.final) || event.type === "order.declined") {
           this.clearActiveOrder(agentId, p.threadId, p.orderId);
         }
@@ -2044,9 +2048,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (event.type === "order.acked" && phase === "acked") return {};
       if (event.type === "order.heartbeat" && phase === "pending") event = { type: "order.acked", agentId };
     }
-    const closed = tracking ? tracking.state.status !== "open" : !!this.closingEvent(p.threadId, p.orderId);
     if (closed && !(event.type === "order.replied" && event.final)) return {};
-    if (tracking?.state.targets.get(agentId) === "failed" && !(event.type === "order.replied" && event.final)) return {};
+    if (tracking?.state.targets.get(agentId) === "failed" && !(event.type === "order.replied" && event.final)) {
+      if (interim) throw new RpcError("order_inactive", "the delivery is no longer active; interim progress was not recorded");
+      return {};
+    }
     if (tracking && !tracking.state.targets.has(agentId)) this.orderInput(tracking, { kind: "command", command: "ensure-target", agentId });
 
     let accepted = event;
@@ -7536,6 +7542,18 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   // Retention and search (docs/specs/v2-5-retention-search.md)
   // -------------------------------------------------------------------------
 
+  /** Both report writers consult the same committed facts before appending. No await in between. */
+  private existingResultReport(order: Order, file: string, text: string, author: { agentId: string } | { source: "operator" }): ThreadEnvelope | undefined {
+    if (!this.store.orderWasDeferred(file, order.orderId)) return this.facts.reportExists(file, order.orderId, text, author);
+    if (order.from.host !== this.host) throw new RpcError("not_owner", "report the deferred result on the Order's Host");
+    const first = this.facts.firstReport(file, order.orderId);
+    if (!first || (first.event.type === "order.reported" && first.event.text === text)) return first;
+    // A predecessor could have committed several reports. Preserve retries of those facts.
+    const duplicate = this.facts.reportExists(file, order.orderId, text);
+    if (duplicate) return duplicate;
+    throw new RpcError("report_conflict", "a different result is already recorded for this Order; use a follow-up to correct it");
+  }
+
   /**
    * A human owner (or the local operator) writes the final result back to a closed human Order (#197).
    * This is the CLI/MCP/HTTP counterpart of the extension's `cafe_reply(reportThreadId, reportOrderId)`.
@@ -7549,7 +7567,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     if (!order || order.threadId !== threadId) throw new RpcError("not_found", `no Order ${orderId} in thread ${threadId}`);
     if (!order.from.id.startsWith("cli:")) throw new RpcError("not_owner", "only a human Order can receive a result report");
     const humanOwner = auth.ownerKey !== undefined && this.ownsHumanOrder(order, auth.ownerKey);
-    if (!humanOwner && !auth.operator) throw new RpcError("not_owner", "report with the Order owner's key, or as the local operator");
+    if (!humanOwner && (!auth.operator || order.from.host !== this.host)) throw new RpcError("not_owner", "report with the Order owner's key, or as the local operator on the Order's Host");
     if (!this.closingEvent(threadId, orderId)) throw new RpcError("order_open", "reply to the open Order instead");
     // --as labels the operator report with a registered Barista's address; it stays an operator report.
     let targetAgentId: string | undefined;
@@ -7560,7 +7578,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     const meta = this.metaOf(threadId)!;
     const actor: EventActor = humanOwner ? { kind: "human", principalId: "owner" } : { kind: "operator", principalId: "operator" };
-    const duplicate = this.facts.reportExists(meta.file, orderId, text, { source: "operator" });
+    const duplicate = this.existingResultReport(order, meta.file, text, { source: "operator" });
     const report: ThreadEnvelope = duplicate ?? {
       eventId: ulid(), threadId, orderId, host: this.host, at: Date.now(),
       ...(this.tlsContext?.network ? { eventHostId: this.hostId } : {}),

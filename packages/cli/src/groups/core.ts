@@ -19,6 +19,10 @@ import { orderCloseNote } from "../order-close-note.ts";
 
 import { AFTER_CANCEL, api, cancelOrder, daemonRequest, describe, ensureDaemon, jsonOut, localOperatorKey, out, time } from "../context.ts";
 
+function pendingResultNote(threadId: string, orderId: string): string {
+  return `… no result yet for Order ${orderId}; the member can report it later\nnext: cafe wait ${threadId} --order ${orderId}`;
+}
+
 /** Round 92 (#319 v9 E2): the `core` commands, registered by main.ts in their original order. */
 export function registerCore(program: Command): void {
 
@@ -342,6 +346,7 @@ program
     if (o.order) {
       const result = await api<{
         taskStatus?: ThreadMeta["taskStatus"];
+        resultPending?: true;
         linkedOpen?: number;
         finalReplyAt?: number;
         replies?: Array<{ agentId: string; address?: string; eventId?: string; text: string; at: number; final: true; source?: string }>;
@@ -363,11 +368,13 @@ program
         ...(result.finalReplyAt !== undefined ? [`final reply: ${new Date(result.finalReplyAt).toISOString()}`] : []),
         ...replies.flatMap((reply) => ["", `## ${reply.address ?? reply.agentId}${reply.source === "operator" ? " (operator override)" : ""}${reply.eventId ? ` [reply ${reply.eventId}]` : ""}`, reply.text]),
         ...reports.flatMap((report) => ["", `## ${agents.get(report.agentId)?.address ?? report.agentId} (result report)`, report.text]),
+        ...(result.resultPending ? [pendingResultNote(id, o.order)] : []),
       ];
       return out(lines.join("\n"), {
         threadId: id,
         orderId: o.order,
         taskStatus,
+        ...(result.resultPending ? { resultPending: true } : {}),
         ...(result.linkedOpen !== undefined ? { linkedOpen: result.linkedOpen } : {}),
         ...(result.order ? { order: result.order } : {}),
         ...(result.finalReplyAt !== undefined ? { finalReplyAt: result.finalReplyAt } : {}),
@@ -403,7 +410,9 @@ program
     // body — the person reading a Thread needs the instructions the member actually received.
     const opening = t.events.find((e) => e.event.type === "order.created" && e.event.order.turn === 1);
     const openingBody = opening?.event.type === "order.created" ? opening.event.order.body : t.openingBody;
-    const { taskStatus, delegatedChildren, status } = t.meta;
+    const { taskStatus, delegatedChildren, status, resultPending, orderId } = t.meta;
+    const pending = status === "done" && resultPending && t.meta.reportedOrderId !== orderId;
+    const delegation = pending && t.meta.delegationTarget === "self" ? undefined : delegationLine(t.meta);
     // #336: current Thread task status can include work delegated in earlier turns. An ordinary
     // failed or cancelled Order may also get a matching task status from the projection.
     const repeatsOrderStatus = delegatedChildren === 0 && taskStatus === status && (status === "failed" || status === "cancelled");
@@ -412,7 +421,7 @@ program
       ...((t.meta.channel ?? "default") !== "default" ? [`channel: #${t.meta.channel}`] : []),
       ...(t.meta.mirror ? [`copy: ${mirrorText(t.meta.mirror)}${t.meta.mirror.state === "waiting" ? ` — set it aside: cafe thread ${id} --abandon-copy` : ""}`] : []),
       ...(targets ? [targets] : []),
-      ...(() => { const line = delegationLine(t.meta); return line ? [line.replace("<id>", id)] : []; })(),
+      ...(delegation ? [delegation.replace("<id>", id)] : []),
       ...(taskStatus && !repeatsOrderStatus ? [`task status: ${taskStatus}`] : []),
       ...att,
       ...((lateIds) => t.events.map((e) => describe(e, agents, lateIds.has(e.eventId), recorded)).filter(Boolean))(afterCancelEventIds(t.events, t.meta.status === "cancelled" && t.meta.closedAt ? { orderId: t.meta.orderId, at: t.meta.closedAt } : undefined)),
@@ -427,6 +436,7 @@ program
         // #274: replies in a Thread summary are previews; say where the whole text is.
         ...(child.replies.some((reply) => reply.text.length >= SUBTHREAD_REPLY_CHARS) ? [`    … preview only — full result: cafe thread ${child.threadId}`] : []),
       ]) : ["  (none)"]), ...(childCursor ? [`  More linked tasks exist. Run:\n    cafe thread ${id} --children --children-cursor ${childCursor}`] : [])] : []),
+      ...(pending ? [pendingResultNote(id, orderId)] : []),
     ];
     out(lines.join("\n"), children ? { ...t, children } : t);
   });
