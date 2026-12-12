@@ -312,7 +312,7 @@ export function Shell({
   const current = route.page === "thread" ? "feed" : route.page;
   const hubUnreachable = !isRoot && !rootOnline && rootExpected === true;
   const liveText = !connected ? t.reconnecting
-    : isRoot ? t.live
+    : isRoot ? t.liveLocalHub
     : rootOnline ? t.liveHubOnline
     : hubUnreachable ? t.liveHubOffline
     : rootExpected === false ? t.liveLocalOnly

@@ -72,6 +72,6 @@ it("distinguishes this machine, an unreachable Hub and unknown status in the sid
 
   role = { isRoot: true, rootOnline: true, rootExpected: false };
   await act(refreshStore);
-  expect(rail.getByRole("status").textContent).toBe("Live");
+  expect(rail.getByText("Live · this machine is the hub")).toBeTruthy();
   expect(rail.getByText("Hub")).toBeTruthy();
 });

@@ -83,6 +83,41 @@ describe("Daemon addresses on a TLS network (#92)", () => {
   }, 40_000);
 });
 
+// #365: an SSH tunnel can forward only the Root's TLS listener to an unrelated local port. Typing that
+// tunnel endpoint must resolve to its own TLS port, so `cafe connect <host:port>` enrols without a
+// separate plaintext mapping or a `wss://` scheme.
+describe("a forwarded TLS-only endpoint (#365)", () => {
+  it("discovers the TLS listener behind a port-forwarded host:port", async () => {
+    const d = await startDaemon("tls-forwarded", { config: { security: { mode: "tls", tls: { port: 0 } } } });
+    cleanup.push(d.stop);
+    const { createServer, connect } = await import("node:net");
+    const sockets = new Set<import("node:net").Socket>();
+    const forwarder = createServer((client) => {
+      const upstream = connect(d.server.tlsPort!, "127.0.0.1");
+      for (const socket of [client, upstream]) {
+        sockets.add(socket);
+        socket.once("close", () => sockets.delete(socket));
+      }
+      client.on("error", () => upstream.destroy());
+      upstream.on("error", () => client.destroy());
+      client.pipe(upstream).pipe(client);
+    });
+    await new Promise<void>((r) => forwarder.listen(0, "127.0.0.1", r));
+    const mapped = (forwarder.address() as { port: number }).port;
+    cleanup.push(async () => {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((r) => forwarder.close(() => r()));
+    });
+    expect(mapped).not.toBe(d.server.tlsPort);
+
+    const { discoverTls, tlsAddressOf } = await import("../packages/daemon/src/tls/bootstrap.ts");
+    const found = await discoverTls(`127.0.0.1:${mapped}`);
+    expect(found.tlsPort).toBe(mapped);
+    expect(found.ca).toBeTruthy();
+    expect(await tlsAddressOf(`127.0.0.1:${mapped}`)).toBe(`127.0.0.1:${mapped}`);
+  }, 30_000);
+});
+
 // #98: a container that publishes only its TLS port answers nothing on the plain port. Discovery used
 // to give up on ECONNREFUSED and never try the default TLS port.
 describe("TLS port discovery (#98)", () => {

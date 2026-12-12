@@ -10,6 +10,19 @@
     "verbatimModuleSyntax": true,
     "erasableSyntaxOnly": true,
     "skipLibCheck": true,
-    "types": ["node"]
+    "types": ["node"],
+    // #380: one module identity for each workspace source, whichever path (real or symlinked) the
+    // checkout is opened through. Keep this list in step with each package's `exports`.
+    "paths": {
+      "@cafe/protocol": ["./packages/protocol/src/index.ts"],
+      "@cafe/protocol/cafe-file": ["./packages/protocol/src/cafeFile.ts"],
+      "@cafe/protocol/*": ["./packages/protocol/src/*"],
+      "@cafe/daemon": ["./packages/daemon/src/index.ts"],
+      "@cafe/cli": ["./packages/cli/src/main.ts"],
+      "@cafe/cli/serve": ["./packages/cli/src/serve.ts"],
+      "@cafe/connector": ["./packages/connector/src/index.ts"],
+      "@cafe/connector/*": ["./packages/connector/src/*"],
+      "@cafe/pi-extension": ["./packages/pi-extension/src/cafe.ts"]
+    }
   }
 }

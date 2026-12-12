@@ -59,8 +59,9 @@ the command). The daemon does not, and must not guess ("provenance is recorded, 
      outcome and the Conversation turn): any `true` → "做到一半停了 · X 中途停下，重发前先看看它改了什么";
      all `false` → "没开始 · X 没开始做，什么都没改；可以重发或换个人"; otherwise today's text.
    - Text for people and models (`declineStartedNote`): ` (not started: nothing was changed; send it
-     again or to someone else)` / ` (stopped after it started: check what it changed before sending
-     again)` after the reason — CLI `cafe thread`/follow, MCP, the pi/omp asker's reply and delegated
+     again or to someone else)` / ` (it had started before it stopped: review the thread before
+     sending it again)` after the reason. "Started" is the runtime's own report, not evidence that a
+     tool ran or that anything changed — CLI `cafe thread`/follow, MCP, the pi/omp asker's reply and delegated
      wake, `cafe_result`. `order/result` and `observer/read` carry `unavailable`/`started` per decline.
 5. No change to routing history (operational declines already do not count), to `taskStatus`, or to the
    closing of the Thread.

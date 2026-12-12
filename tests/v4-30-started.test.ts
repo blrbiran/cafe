@@ -91,12 +91,12 @@ describe("v4-30 started on an operational decline", () => {
       p.on("close", (status) => done({ status, stdout, stderr }));
     });
     expect(out.status, out.stderr).toBe(0);
-    expect(out.stdout).toContain("declined: the run was stopped before an answer was produced (stopped after it started: check what it changed before sending again)");
+    expect(out.stdout).toContain("declined: the run was stopped before an answer was produced (it had started before it stopped: review the thread before sending it again)");
   }, 30_000);
 
   it("the note reads the same for people and models", () => {
     expect(declineStartedNote({ unavailable: true, started: false })).toContain("nothing was changed");
-    expect(declineStartedNote({ unavailable: true, started: true })).toContain("check what it changed");
+    expect(declineStartedNote({ unavailable: true, started: true })).toContain("review the thread");
     expect(declineStartedNote({ unavailable: true })).toBe("");
     expect(declineStartedNote({ started: true })).toBe("");
   });

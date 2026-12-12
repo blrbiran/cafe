@@ -1377,7 +1377,7 @@ export function rosterDriftSummary(drift: RosterDrift): string {
 export function declineStartedNote(d: { unavailable?: boolean; started?: boolean }): string {
   if (!d.unavailable) return "";
   if (d.started === false) return " (not started: nothing was changed; send it again or to someone else)";
-  if (d.started === true) return " (stopped after it started: check what it changed before sending again)";
+  if (d.started === true) return " (it had started before it stopped: review the thread before sending it again)";
   return "";
 }
 

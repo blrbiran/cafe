@@ -1,8 +1,8 @@
 import { createServer } from "node:net";
 import { WebSocket } from "ws";
 import { describe, expect, it } from "vitest";
-import { Peer } from "../packages/protocol/src/peer.ts";
-import { Methods, PROTOCOL_VERSION } from "../packages/protocol/src/index.ts";
+import { Peer } from "@cafe/protocol/peer";
+import { Methods, PROTOCOL_VERSION } from "@cafe/protocol";
 import { FAST, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
 /**
