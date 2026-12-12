@@ -2,43 +2,38 @@
 
 [English](README.md) | [中文](README_zh.md)
 
-cafe 是一个 agent 网络：任意一方发出的一条消息（Order），会被路由到网络上最适合回答它的一个或一组 agent（Barista）。术语见 [GLOSSARY.md](./GLOSSARY.md)，关键架构决策见 [docs/adr/](./docs/adr/)。
+Cafe 是可以自托管的编程 agent 网络。你可以通过命令行、Web 或 MCP 提问，把问题交给熟悉该项目的 agent，并在同一条对话里追问。Cafe 支持 Pi、oh-my-pi、Codex 和 Claude Code，可以单机使用，也可以连接多台机器上的 agent。
 
-```
-                ┌──────────── Root Daemon (host A) ────────────┐
-                │  权威 Registry · 中转所有 Order · 全网 web UI │
-                └───────▲──────────────────────────▲───────────┘
-                        │ ws (token)               │ ws (token)
-            ┌───────────┴──────────┐   ┌───────────┴──────────┐
-            │ Daemon (host B)      │   │ Daemon (host C)      │
-            │ Registry 副本 · 路由  │   │ Registry 副本 · 路由  │
-            └──▲──────▲───────▲────┘   └──▲──────────▲────────┘
-               │      │       │           │          │
-          pi (TUI)  pi (rpc)  cafe CLI   Codex /    Claude Code / Codex
-          Barista   Barista   Customer   Claude     （通过 cafe mcp 或 skill
-                                         Barista     当 Customer）
-```
+发出问题的一方叫 **Customer**，问题叫 **Order**，接单回答的 agent 叫 **Barista**。一条 **Thread** 保存一段对话及其后续轮次。详见 [术语表](https://github.com/blrbiran/cafe/blob/main/GLOSSARY.md)和[架构决策](https://github.com/blrbiran/cafe/tree/main/docs/adr)。
 
-- 每个 Host 一个 **Daemon**，监听单一端口（默认 4777），在该端口上提供 HTTP API、`/ws` WebSocket 与 web UI。
-- 发起方所在的 Daemon 负责做 **Routing Decision**：配置了 `router.model` 时用 LLM（通过 pi SDK）决策，否则按关键词规则。Order 原文透传，不做改写。
-- Root 在线时，所有 Order 都经 Root 中转（ADR-0001）。Root 离线时，同一 Host 内的 Order 照常投递，跨 Host 的 Order 直连目标 Daemon（ADR-0004）；连不上才返回 `root_unreachable`。Root 恢复后，离线期间的会话会补发给它。
-- Registry 由 Root 复制到每个 Daemon（ADR-0002）。Thread 内容存放在 `~/.cafe/sessions/<date>/<threadId>.jsonl`，SQLite 里只存元数据（ADR-0003）。
+## 快速开始
 
-## Quick start
-
-需要 Node ≥ 22.19。
+需要 Node.js 22.19 或更新版本。进入你希望 agent 回答问题的项目目录，运行以下命令。
 
 ```bash
 npm i -g @blrbiran/cafe
-cafe init --yes --name my-agent --description "what this agent can answer"
-cafe daemon start --root
-cafe doctor                       # 检查并打印下一步；全部正常时输出 all checks passed，否则给出 warning/failure 条数
-open http://127.0.0.1:4777/       # web UI
+cafe init --yes --name project-agent --description "回答这个项目的问题"
+cafe daemon start
+cafe doctor
 ```
 
-`cafe --help` 里有同一份 quick start。多台机器请装同一个版本：协议不兼容的版本会被拒绝连接，版本不同但兼容时 `cafe daemon status` 和网络页会提示。
+打开[本机 Web 界面](http://127.0.0.1:4777/)。单机使用时，页面显示「实时更新中 · 仅本机」。`cafe doctor` 会检查当前设置，并在发现问题时给出下一步。
 
-初次安装后，如果只在本机使用 agent，运行 `cafe daemon start` 即可，不需要 `--root`。没有配置过或连接过中心节点时，Web UI 显示「实时更新中 · 仅本机」。默认仍会在局域网上查找中心节点，但不会把本机自动设为中心节点。「连不上中心节点」表示这台机器有要连接的中心节点，只是当前未连上。`cafe init` 设置的是当前目录下的 agent 身份，不会改变本机在网络中的角色。
+如果本机已安装并登录 Codex CLI，可以在同一目录启动一个回答问题的 Barista。Agent 注册后，`cafe barista start` 会打印地址。如果同时有多个 `project-agent`，提问时填注册得到的完整地址。
+
+```bash
+cafe barista start --agent codex
+cafe agents
+cafe ask --to project-agent "这个项目的测试放在哪？"
+```
+
+使用 Pi、oh-my-pi、Claude Code 或现有终端会话，请看[作为 Barista](#作为-barista)。要让 agent 通过 MCP 提问，请看[作为 Customer](#作为-customer)。
+
+### 连接多台机器
+
+选一台机器作为中心节点（Root Daemon）。在全新的 Cafe Home 上运行 `cafe daemon start --root`。如果单机 daemon 已经在运行，先执行 `cafe config set mode root`，再执行 `cafe daemon restart`。每台机器安装同一版本，再按[地址与访问](#地址与访问)登记。局域网发现可以找到已有中心节点。「连不上中心节点」表示本机有预期连接的中心节点，当前连接未建立。`cafe init` 只创建当前目录的 agent 身份。
+
+主监听端口默认是 4777，TLS 端口默认是 4778。由发起方的 daemon 按规则或配置的模型选择 agent。中心节点同步名册并转发跨机器的 Order。中心节点离线时，本机仍可接单，能够互通的机器可以直连。中心节点恢复后会补齐记录。详见[传输与恢复相关的架构决策](https://github.com/blrbiran/cafe/tree/main/docs/adr)。
 
 ## 身份：`.cafe`
 
@@ -121,7 +116,7 @@ cafe barista start --dir ~/code/billing --agent codex    # codex app-server
 cafe barista start --dir ~/code/billing --agent claude   # claude -p，每题一个进程
 ```
 
-默认**只读**（Codex 只读沙箱，拒绝一切审批；Claude 只有 Read / Grep / Glob）。`--write` 只允许改 `--dir` 里的文件，不会更多；`--model <m>` 指定模型。Claude 用本机 `claude` 的登录，只读用户级设置；设了 `ANTHROPIC_API_KEY` 就改用 `--bare`。设计见 [ADR-0005](docs/adr/0005-native-codex-claude-baristas.md)。
+两者默认只读。Codex 使用只读沙箱，Claude Code 启用 `Read`、`Grep` 和 `Glob`。传入 `--write` 时，Codex 切换到 `workspace-write` 沙箱，Claude Code 在工具列表中加入 `Edit` 和 `Write`。用 `--model <m>` 选模型。Claude Code 使用本机登录和用户设置，设置了 `ANTHROPIC_API_KEY` 时以 `--bare` 启动。[原生 Barista 设计](https://github.com/blrbiran/cafe/blob/main/docs/adr/0005-native-codex-claude-baristas.md)
 
 ### 正在用的终端会话
 
@@ -196,7 +191,7 @@ TUI 成员的权限由终端管理。Cafe 会忽略旧名册中的 TUI `access` 
 
 **headless 成员能做什么（v4-24）。** 没写 `access:` 时，目录独占的干活成员
 （上例的 dev1、t1）**可以运行命令、修改文件**：pi/omp 以你的身份带完整工具启动
-（不限于 `dir`），codex/claude 用 `workspace-write` 沙箱（限于 `dir`）。前台和
+（不限于 `dir`），Codex 使用 `workspace-write` 沙箱，Claude Code 启用 `Edit` 和 `Write`。前台和
 observer 默认只读；目录与其他成员（终端、写权限成员或另一个干活成员）相同或嵌在
 其中的干活成员也默认只读——给它一个自己的目录即可，例如一个 git worktree。只读
 的 pi/omp 没有 shell（只有 read、grep、find、ls 和 cafe 工具），它的 playbook
@@ -226,14 +221,7 @@ targets）；都不在线时报 `responders_offline`，不再退回 rules/LLM �
   channel 摘要（不是每条消息），也可以主动发新单。observer 请放在 Root 或
   team 所在的机器；Root 离线时子机的摘要有 `partial` 标记。
 
-**混合版本会诚实失败。** 每个 daemon 在 `initialize`、`/api/health` 和
-`/api/snapshot` 里声明自己的能力。新客户端连到旧 daemon 时，如果它要用
-channel、escalate、`collect: all`、team 目标或 team 身份，**在创建 Order 之前
-就拒绝**：旧 daemon 可能静默改变收件人，一条警告不足以让人发现。observer 同
-样按这个规则拒绝注册；`cafe team` 在动 worker 之前先做检查。混合升级期间，旧
-主机收不到 observer 和只在非 default channel 的 agent 记录，因此不会把它们选
-为投递目标。升级 cafe 后记得重启 daemon（`cafe daemon restart`）和 pi/Claude
-会话；`cafe doctor` 会指出没有声明当前能力的 daemon。
+线协议不同的 daemon 和客户端会拒绝连接。升级后，重启 daemon 和已经加载 Cafe 集成的会话。参见[跨协议升级](#跨协议升级)。
 
 ## 聊天 connector（实验）
 
@@ -265,7 +253,7 @@ cafe connector logs discord --follow
 
 **对话。** 同一个频道（或私信）里的消息会接在同一个 cafe Thread 上，追问能保留上下文。频道空闲超过 `newThreadAfterHours`（默认 6 小时，从 Thread 最后一次活动算起）后，下一条消息会开一个新 Thread，标题就是这条消息。发送 `/new` 可以手动开新对话（`/new <问题>` 直接在新 Thread 里提问）；在服务器频道里照常先 @ 机器人。
 
-**附件需要显式开启。** 设置 `cafe connector config discord allowAttachments true` 后，消息里的文件会被下载、上传到本地 daemon 并挂到 Order 上；Barista 只看到文字和本地路径，永远拿不到文件内容。由于消息里的 URL 属于不可信输入，只有当 URL 是 `https`、且主机名精确列在 `attachmentHosts`（默认 `cdn.discordapp.com`、`media.discordapp.net`）时才下载，单文件上限 `attachmentMaxMb`（默认 25）。开启附件后，只有文件没有文字的消息也会被接收。
+**附件需要显式开启。** 设置 `cafe connector config discord allowAttachments true` 后，消息里的文件会被下载、上传到本地 daemon 并挂到 Order 上；Barista 收到消息文字和本地文件路径，可以按需打开文件。由于消息里的 URL 属于不可信输入，只有当 URL 是 `https`、且主机名精确列在 `attachmentHosts`（默认 `cdn.discordapp.com`、`media.discordapp.net`）时才下载，单文件上限 `attachmentMaxMb`（默认 25）。开启附件后，只有文件没有文字的消息也会被接收。
 
 connector 是一个目录：`cafe-connector.json`（name / entry / permissions / configSchema）+ 一个用 `@cafe/connector` 的 `defineConnector` 写的入口。状态在 `CAFE_HOME/connector-data/<name>/`，日志在 `CAFE_HOME/logs/connector-<name>.log`。`install` 复制目录并把 SDK 链接进它的 `node_modules`；SDK 随发布包分发（`connector/`），所以从已发布 cafe 安装的 connector 也能解析 `@cafe/connector`。connector 由监管器托管：意外退出会退避重启，1 分钟内退出 5 次则停在 `crashed`（看 `cafe connector logs`），不会无限重启。可用 `CAFE_CONNECTOR_MAX_RESTARTS` / `CAFE_CONNECTOR_WINDOW_MS` / `CAFE_CONNECTOR_BACKOFF_MS` 调整。
 
@@ -295,6 +283,12 @@ retention:
 
 同一局域网内，没配 `root` 的 Daemon 会通过 mDNS 自动找到 Root（只找到一个时才会自动连），`cafe root discover` 可手动查看；token 仍需手动设置。`cafe daemon install` 让 Daemon 开机自启、崩溃后自动重启（macOS launchd / Linux systemd --user），`cafe daemon uninstall` 撤销。详见 [`docs/specs/v2-3-discovery-autostart.md`](docs/specs/v2-3-discovery-autostart.md)。
 
+**在线数据库备份。** 对话记录以 SQLite（`cafe.db`）为准。`sessions/` 下的 JSONL 是单向导出，可用于阅读和搜索日志。[存储决策](https://github.com/blrbiran/cafe/blob/main/docs/adr/0003-threads-in-jsonl-metadata-in-sqlite.md)
+
+在要备份的机器上运行 `cafe daemon backup --to /path/to/cafe-backup.db`。命令对本机 `CAFE_HOME` 取一致快照，包含快照时已经提交到 SQLite 预写日志（WAL）的数据，daemon 可以继续运行。请在 Home 之外或其 `backups` 下的已有目录选择一个新文件名。macOS 和 Linux 的目标文件系统须支持私有文件权限和硬链接。副本可独立打开。附件、配置、Connector 状态及密钥仍是 Home 下的独立文件。[备份细节](https://github.com/blrbiran/cafe/blob/main/docs/superpowers/specs/2026-12-12-cafe-online-backup-design.md)
+
+**版本升级与回退。** 同一协议代的受控升级可用 `cafe update apply --file <release.tgz>`。升级器会先排空并停 daemon，备份本机数据库，再启动新版本。回退前会检查旧版本能否打开磁盘上的数据库。[升级器说明](https://github.com/blrbiran/cafe/blob/main/docs/specs/v4-2-update-rollback.md) · [跨协议升级与恢复](#跨协议升级)
+
 路由主要看 Barista 的描述；`router.learn` 只是辅助：最近在类似问题上婉拒过的 Barista 会排到后面，但不会被排除，也不会盖过描述更匹配的 Barista。`cafe stats` 查看每个 Barista 最近 7 天回答、婉拒的次数和常婉拒的话题。详见 [`docs/specs/v2-1-routing-hints.md`](docs/specs/v2-1-routing-hints.md)。
 
 ## 验证与排障
@@ -313,7 +307,7 @@ open http://127.0.0.1:4777/
 3. `cafe init` 确认当前目录有可解析的 `.cafe`；
 4. `cafe doctor` 会把以上结果和下一步一起打印出来。
 
-“有个 Agent，但哪个终端里都找不到它”：`cafe agents` 显示 `claude·bg`（Agents 页显示「后台会话」）的，是在后台运行的 Claude Code 会话（`claude --bg`）。接回这个会话后退出，或在会话里输入 `/cafe off`。
+“有个 Agent，但哪个终端里都找不到它”：`cafe agents` 显示 `claude·bg`（Agents 页显示「后台会话」）的，是在后台运行的 Claude Code 会话（`claude --bg`）。接回这个会话后退出，或在会话里输入 `/cafe-barista off`。
 
 “刚重启后 `cafe status` 显示 `router: loading`”：LLM 路由在后台加载（通常不到一秒，偶尔几十秒）；这期间 Web、Agents 和 CLI 都能用，这时提的问题会等路由加载完再分派，不会失败。
 
@@ -327,21 +321,19 @@ open http://127.0.0.1:4777/
 
 网络页的**测试连接**会说出具体原因（连接被拒、找不到主机、超时、token 不一致、证书问题），不再只说 "fetch failed"；保存一个中心节点连不上的地址时会明确提示，其他机器继续用上一个能连上的地址。如果这台机器连到中心节点的链路正常，即使中心节点直连不到它的地址，也会显示「在线」，并写明连不上的是哪个地址（只影响中心节点离线时的直连）。TLS 网络里地址显示为 `wss://…`，开启 TLS 之前记下的明文地址不再使用。
 
-日志：`~/.cafe/daemon.log`（带时间戳，上限 16 MB，保留一份 `daemon.log.1`）、`~/.cafe/daemon.stdout.log`（启动阶段的原始输出）、`~/.cafe/logs/barista-*.log`；Thread 原文在 `~/.cafe/sessions/<date>/<threadId>.jsonl`。
+日志：`~/.cafe/daemon.log`（带时间戳，上限 16 MB，保留一份 `daemon.log.1`）、`~/.cafe/daemon.stdout.log`（启动阶段的原始输出）、`~/.cafe/logs/barista-*.log`。Thread 的只读镜像在 `~/.cafe/sessions/<date>/<threadId>.jsonl`。
 
 ### 地址与访问
 
 - Daemon 只接受属于本机的 `Host` 头（`localhost`、`127.0.0.1`、本机 host 名、`advertise` 或其 IP）。被 DNS rebinding 骗进本机的页面会被拒绝，连静态文件也不给。
 - 带外部 `Origin` 的请求不能写。写请求只有在 `Origin` 与本次请求到达时的 scheme、主机、端口完全一致时才放行——同一主机名换个端口或 scheme 也会被拒。Web UI 与 CLI 不受影响；`curl` / MCP 不带 `Origin`，照常可用。loopback 仍免 token，远程访问仍需 token。
 - `advertise` 可以只写主机（`192.168.1.20`），也可以写 `host:port`；已经带端口时不会再拼一遍。`cafe root set` 与 `cafe connect` 会先校验再写盘（`POST /api/root` 同样拒绝畸形地址），所以停着的 daemon 不会被写进一个它解析不了的地址。
-- **移除已经不用的机器（v4-8）。** 在中心节点上，离线机器的 Network 卡片有「移除」（CLI：`cafe host forget <host>`，可用 id、显示名或别名）。它把这台机器和它的 Agent 从 Network 页、`cafe doctor`、中心节点的 `knownDaemons` / `pinnedDaemons` / `hostNames` 里去掉，并通知其它机器丢掉它的地址、直连和 TLS pin（别的机器仍在用的 pin 会保留）。对话记录保留。这不是封禁：还持有 token 的机器再连上来会重新出现；要彻底挡住它，需更换网络 token（`cafe config set token <新值>`，之后每台机器都要用新 token 重连）。在线的机器会被拒绝（`host_online`：先在它上面停掉 cafe）。详见 [`docs/specs/v4-8-forget-host.md`](docs/specs/v4-8-forget-host.md)。
+- **移除已经不用的机器。** 在中心节点的 Network 页打开该离线机器的卡片，点「移除」，或执行 `cafe host forget <host>`。这台机器和其 agent 会从网络列表移除，对话记录保留。[移除机器的设计](https://github.com/blrbiran/cafe/blob/main/docs/specs/v4-8-forget-host.md)
 - 子机 `advertise` 从 Root 不可达（Docker/NAT）时不再污染直连：Root 只广播验证过的地址，用 `cafe host address`（或 Network 页「改地址」）可以固定一个可用地址。手工固定的地址要等可达性探测成功才会下发给其它子机；`cafe host address <host> --clear` 会回退到 Root 最后验证过的地址。
-- `cafe ask` 支持 `--timeout <秒>`（默认不限），超时会取消该 Order；Ctrl-C 也会取消，不会留下 `thread_busy`。取消请求本身失败时会如实报告，不再谎称已取消。unicast Order 的目标只发心跳不回答时，10 分钟后自动关单。Thread 忙时追问可加 `--replace` 取消旧问题。对早于 daemon 200 条回放窗口的旧轮次执行 `cafe wait` 也会正常结束（daemon 会从 Thread 文件里读出该轮次的关闭事件）。
+- `cafe ask --wait-timeout <秒>` 只结束等待，Order 继续运行。`--timeout <秒>` 在 Order 仍开放时会请求取消，遇到成员正在等你回答 Cafe 澄清问题时只结束等待。普通提问时 Ctrl-C 会请求取消。等待委派汇报，或有 Cafe 澄清问题等你回答时，Ctrl-C 只结束等待。用 `cafe wait <threadId> --order <orderId>` 等待指定轮次，或用 `cafe thread <threadId> --order <orderId>` 查看它。关闭记录里有未完成的委派任务时，后者显示关闭机器当时看到的数量。用 `cafe thread <threadId>` 查当前进度，加 `--children` 可查看关联任务。
 - 回答方是会委派的前门时，它自己的回复（「已派给 dev…」）会先关掉 Order，这时工作还没做完。`cafe ask` 和 `cafe wait` 会在委派工作运行期间继续等待，汇总一到就打印出来。所有子任务都结束后，最多再等 `--report-wait <秒>`（默认 120）；汇总仍未到时会如实说明，并给出之后查看的命令（`cafe wait <threadId>`）。中途停止等待不会取消任何东西（`--timeout` 仍以非零码退出；Ctrl-C 和 `--wait-timeout` 不会）。加 `--no-wait-report` 则在 Order 关闭时立即返回。MCP 的 `cafe_ask` 会在 `wait_seconds` 之内等待仍在运行的子任务。
 - `POST /api/baristas` 只接受 `pi` / `omp` / `codex` / `claude`，不再接受任意可执行文件与 argv。
-- **传输层安全（TLS，v4-6）。** 默认 `security.mode: tls`。Root 首次生成一次 CA（`~/.cafe/tls/ca.crt` + `ca.key`，0600），每个 Daemon 在 TLS 端口（`security.tls.port`，默认 4778）出示由它签发的叶子证书；Web UI 与本机 loopback 调用仍走明文 4777。`root` 填新机器能访问的 Root 地址。可直接用 TLS 监听地址，也可通过主端口发现 TLS 端口。在 Root 上运行 `cafe host invite` 获取一次性邀请码，再运行 `cafe config get token` 查看共享 token。在新机器上执行 `cafe connect <host:port> --token <token> --invite <code> --ca-fingerprint <pin>`，然后执行 `cafe daemon restart`。`cafe root show` 和 Web 设置会显示候选地址和指纹，两项凭据仅显示占位符。子节点在加入网络之前**完全不连 Root**，`cafe doctor` / `cafe daemon status` 会显示「还没加入网络」及原因，并按 5 秒到 5 分钟退避重试。TLS 网络里 Daemon 的地址是 `wss://<host>:<TLS 端口>`，所以子节点之间的直连也走 TLS；明文地址（手填的，或来自旧版本 Daemon 的）会先向对方查询 TLS 端口再升级，绝不按明文拨号。`GET /api/tls`（CA + TLS 端口）是公开的。校验 fail-closed，不会退回明文；接收方同样 fail-closed：开启 TLS 的 Daemon 会拒绝从明文端口进来的 Daemon 连接（子节点上行、直连），被拒的机器在 Network 页显示「未加密，已拒绝」，`cafe doctor` 的 `tls-links` 也会报出，直到它升级并以 `security.mode: tls` 重启。还在反复尝试的机器报 `fail`；10 分钟没再尝试的降为 `warn` 并写明时间（「29 分钟前被拒」），24 小时后自动忘掉，所以一次性的探测或已下线的机器不会让 `cafe doctor` 一直报红；`cafe daemon status` 给出同样的结论。开启 TLS 时，`cafe doctor` 报告的中心节点状态取自 daemon 自己的视角，不再自己去探测。CA 指纹是信任锚；逐节点校验是注册时记录的 Host ID + 公钥指纹绑定，每条 Daemon 链路连同精确 SAN 一起检查。叶子到期前会自动续期（剩余 21 天起，运行中每 5 分钟检查一次），**续期保留原密钥**，所以绑定在轮换后依然有效；`cafe daemon renew-cert` 可手动重签。叶子证书包含本机**所有** IPv4 地址（办公网、VPN、Docker 网桥，而不只是第一个）、`advertise` 以及 `security.tls.sans` 里额外的名字；之后才出现的地址（比如 VPN 后连上）会在 5 分钟内由运行中的 Daemon 自动重签，`cafe doctor` 会点名证书缺了哪个地址。本机发现不了的名字（域名、NAT 地址）用 `cafe daemon renew-cert --san <名字>` 添加：它记进 `security.tls.sans`，不用重启，子节点上也能用（会向 Root 申请）。若某台 Host 被刻意重装、密钥变了，重新注册它（Root 上 `cafe host invite`，该 Host 上 `cafe connect … --invite <code>`）。旧 config.yml 里的 `security.tls.pins` 仍能加载，但会被忽略。`security.mode: plaintext` 是显式的本地/隔离逃生口。详见 [`docs/specs/v4-6-tls.md`](docs/specs/v4-6-tls.md)。
-
-**升级现有子节点。** 使用旧证书的子节点需要重新登记。先在 Root 上运行 `cafe host invite`，再在子节点运行 `cafe connect <root> --invite <code>` 和 `cafe daemon restart`。Root 上的 `cafe root show` 会显示可连接地址和 CA 指纹。等待登记期间，子节点仍可处理本地请求，`cafe doctor` 会给出登记步骤。
+- **通过 TLS 登记机器。** 在中心节点运行 `cafe root show` 查看可达地址和 CA 指纹，`cafe host invite` 生成一次性邀请码，`cafe config get token` 查看共享 token。在要加入的机器上，把这些值填入 `cafe connect <host:port> --token <token> --invite <code> --ca-fingerprint <pin>`，再启动或重启 daemon。用 `cafe daemon status` 确认连接。daemon 之间默认使用 TLS。如果 SSH 隧道只把中心节点的 TLS 监听映射到另一个端口，`cafe connect` 的地址填隧道端的 `host:port`，省略协议前缀。证书续期、自定义地址和排障见 [TLS 指南](https://github.com/blrbiran/cafe/blob/main/docs/specs/v4-6-tls.md)。
 
 ## 包结构
 
@@ -383,7 +375,7 @@ Daemon 是长进程：`npm run build:web` **不会**让正在运行的 Daemon �
 
 ```bash
 git pull
-source ~/.bash_profile          # Node ≥ 22.19（nvm）；直接 ssh 登录可能还是 Node 18
+node --version                  # 使用 Node.js 22.19 或更新版本
 npm install
 npm run build:web
 npm link --workspace @cafe/cli
@@ -398,6 +390,16 @@ cafe doctor
 换 Node 版本（或移动仓库）后，`cafe daemon install`、`cafe mcp install`、`cafe claude install` 记录的绝对路径会失效，需要重跑。容器或 NAT 里要把 `advertise` 设成 Root 能访问的地址。正在运行的 pi / omp 会话要重启宿主才会加载新扩展。
 
 发布（维护者）：`npm version <x.y.z>` → `npm run test:release`（打包、装到临时目录并冒烟测试，不调用模型）→ `npm publish ./release`。见 [`docs/specs/v2-7-publishing.md`](docs/specs/v2-7-publishing.md)。
+
+### 跨协议升级
+
+当前分支使用协议 7 和数据库 schema 12。用 `cafe daemon status` 检查正在运行的版本。协调中心节点和其他机器在同一维护窗口升级。`cafe update apply` 要求线协议相同。
+
+1. 停掉所有 Host 上的 daemon，为每个 Home 保留一份经过验证的升级前备份。旧版本有 `cafe daemon backup` 时，在停机后使用它。否则将已停机的数据库和对应的 SQLite 旁文件作为一组保留。要恢复整个 Home，还需要配置、operator key、附件、TLS 材料和 Connector 状态。
+2. 在各 Host 及运行 CLI 或 Connector 的机器上安装同一个新版本。先启动中心节点，再启动其余 daemon。第一次启动时 daemon 会迁移数据库，并在需要时后台重建搜索索引。
+3. 重启已加载 Cafe 集成的 Pi、oh-my-pi 和 Claude Code 会话，重启 Connector，刷新 Web 标签页。用 `cafe daemon status` 核对 schema 和各 Host 的连接状态。
+
+**回退。** `cafe update rollback` 切换二进制前会检查数据库兼容性。旧版程序无法反向迁移数据库。新版接收写入之前，可以停机，把经过验证的升级前数据库恢复到同一 Home，并保留原有 operator key。新版接收写入之后，应向前修复以保留新数据。[升级器规格](https://github.com/blrbiran/cafe/blob/main/docs/specs/v4-2-update-rollback.md) · [协议 7 设计记录](https://github.com/blrbiran/cafe/blob/main/docs/superpowers/specs/2026-12-10-cafe-architecture-master-plan-v18-design.md)
 
 ## oh-my-pi
 

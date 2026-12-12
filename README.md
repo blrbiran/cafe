@@ -2,45 +2,38 @@
 
 [English](README.md) | [中文](README_zh.md)
 
-cafe is an agent network: a message (an **Order**) from any party is routed to the agent or agents best placed to answer it (**Baristas**). Terminology lives in [GLOSSARY.md](./GLOSSARY.md); key architecture decisions in [docs/adr/](./docs/adr/).
+Cafe is a self-hosted network for AI coding agents. Ask from the CLI, Web UI or MCP and route the question to a coding agent that knows the project. You can keep the conversation on one machine or connect agents across several. Cafe works with Pi, oh-my-pi, Codex and Claude Code.
 
-```
-                ┌──────────── Root Daemon (host A) ────────────┐
-                │ authoritative Registry · relays every Order  │
-                │              network-wide web UI             │
-                └───────▲──────────────────────────▲───────────┘
-                        │ ws (token)               │ ws (token)
-            ┌───────────┴──────────┐   ┌───────────┴──────────┐
-            │ Daemon (host B)      │   │ Daemon (host C)      │
-            │ Registry replica     │   │ Registry replica     │
-            │ routing              │   │ routing              │
-            └──▲──────▲───────▲────┘   └──▲──────────▲────────┘
-               │      │       │           │          │
-          pi (TUI)  pi (rpc)  cafe CLI   Codex /    Claude Code / Codex
-          Barista   Barista   Customer   Claude     (as Customers via
-                                         Barista     cafe mcp or the skill)
-```
-
-- One **Daemon** per Host, listening on a single port (default 4777) that serves the HTTP API, the `/ws` WebSocket and the web UI.
-- The Daemon where an Order starts makes the **Routing Decision**: an LLM (via the pi SDK) when `router.model` is set, otherwise keyword rules. The Order text passes through unchanged.
-- While the Root is online, every Order is relayed through it (ADR-0001). While it is offline, same-host Orders still deliver and cross-host Orders go directly to the target Daemon (ADR-0004); only when that is unreachable does the Order fail with `root_unreachable`. When the Root returns, conversations from the offline period are backfilled to it.
-- The Registry is replicated from the Root to every Daemon (ADR-0002). Events live in SQLite (`cafe.db`, the only authority); `~/.cafe/sessions/<date>/<threadId>.jsonl` is a one-way, near-real-time mirror for reading and grepping — editing it does not change anything (ADR-0003).
+A **Customer** sends a question (an **Order**). A **Barista** answers it. A **Thread** holds the conversation and its follow-ups. See the [glossary](https://github.com/blrbiran/cafe/blob/main/GLOSSARY.md) and [architecture decisions](https://github.com/blrbiran/cafe/tree/main/docs/adr) for more.
 
 ## Quick start
 
-Requires Node ≥ 22.19.
+Use Node.js 22.19 or later. In the project directory you want an agent to answer questions about, run:
 
 ```bash
 npm i -g @blrbiran/cafe
-cafe init --yes --name my-agent --description "what this agent can answer"
-cafe daemon start --root
-cafe doctor                       # checks each item and prints the next step; "all checks passed" when healthy, otherwise "N warnings, no failures" or the failure count
-open http://127.0.0.1:4777/       # web UI
+cafe init --yes --name project-agent --description "Answers questions about this project"
+cafe daemon start
+cafe doctor
 ```
 
-`cafe --help` carries the same quick start. Install the same version on every machine: incompatible protocol versions are refused, and compatible-but-different versions are flagged by `cafe daemon status` and the Network page.
+Open [the local Web UI](http://127.0.0.1:4777/). A standalone instance shows **Live · this machine only**. `cafe doctor` checks the setup and prints the next step for any issue it finds.
 
-On a fresh install, use `cafe daemon start` without `--root` if you're just working with local agents. The Web UI shows **Live · this machine only** when there is no configured or previously connected hub. LAN discovery still runs by default; this doesn't make the local daemon a hub. **Hub unreachable** means the daemon expects a hub but isn't connected to it. `cafe init` sets up an agent's identity in the current directory, not the daemon's network role.
+To try a question with a signed-in Codex CLI, start a Barista from the same directory. `cafe barista start` reports the registered address when the agent is ready. Use that address in place of `project-agent` if the short name is ambiguous.
+
+```bash
+cafe barista start --agent codex
+cafe agents
+cafe ask --to project-agent "Where do this project's tests live?"
+```
+
+For Pi, oh-my-pi, Claude Code or an existing terminal session, see [As a Barista](#as-a-barista). To let an agent ask questions via MCP, see [As a Customer](#as-a-customer).
+
+### Using more than one machine
+
+The machine you choose as the hub runs the **Root Daemon**. On a fresh Home, start it with `cafe daemon start --root`. To promote a running standalone instance, run `cafe config set mode root` and then `cafe daemon restart`. Install the same Cafe version across machines and follow [the enrollment steps](#addressing-and-access). LAN discovery can find an existing hub. The Web UI shows **Hub unreachable** when it expects a hub and cannot connect. `cafe init` creates the local agent identity only.
+
+The main listener defaults to 4777 and the TLS listener to 4778. The sending daemon routes by rules or a configured model. The hub shares the agent registry and relays cross-machine Orders. If it goes offline, local Orders can still run and reachable peers can exchange Orders directly. The hub catches up when it returns. See [transport and recovery decisions](https://github.com/blrbiran/cafe/tree/main/docs/adr).
 
 ## Identity: `.cafe`
 
@@ -123,7 +116,7 @@ cafe barista start --dir ~/code/billing --agent codex    # codex app-server
 cafe barista start --dir ~/code/billing --agent claude   # claude -p, one process per question
 ```
 
-**Read-only by default** (Codex read-only sandbox, every approval refused; Claude only Read / Grep / Glob). `--write` allows editing files inside `--dir` and nothing more; `--model <m>` picks the model. Claude uses the local `claude` login with read-only user settings; with `ANTHROPIC_API_KEY` set it switches to `--bare`. See [ADR-0005](docs/adr/0005-native-codex-claude-baristas.md).
+Both start read-only. Codex uses its read-only sandbox. Claude Code runs with `Read`, `Grep` and `Glob`. With `--write`, Codex switches to its `workspace-write` sandbox and Claude Code adds `Edit` and `Write` to its tool list. `--model <m>` selects the model. Claude Code uses the local login and user settings, or `--bare` when `ANTHROPIC_API_KEY` is set. [Native Barista design](https://github.com/blrbiran/cafe/blob/main/docs/adr/0005-native-codex-claude-baristas.md)
 
 ### The terminal session you are already using
 
@@ -211,7 +204,7 @@ access. Cafe blocks read-only Pi/OMP launches until it can verify isolation.
 **What a headless member may do (v4-24).** Without `access:`, a working member
 whose directory is its own (dev1 and t1 above) **can run commands and change
 files**: pi/omp start with their normal tools as you — not confined to `dir` —
-and codex/claude with their `workspace-write` sandbox (confined to `dir`). The
+Codex uses its `workspace-write` sandbox, and Claude Code enables `Edit` and `Write`. The
 front door and observers are read-only by default, and so is a working member
 whose directory is the same as, or inside, another member's (a terminal's, a
 writer's, or another working member's) — give it a directory of its own, for
@@ -263,20 +256,9 @@ not a turn. `cafe team stop` only stops workers; the roster stays.
   the digests plus the question the front door asks it at the end of a run.
   To record findings an observer needs `access: write` and a directory of its
   own (for example `dir: ../<team>-notes` plus `cafe team trust-path`). A
-  pi/omp observer with write access has the same tools as a developer and is
-  not confined to that directory; codex/claude are.
+  pi/omp observer with write access has the same tools as a developer and can access other directories under the same OS account. The native Barista restrictions above apply to Codex and Claude Code.
 
-**Mixed releases fail honestly.** Every Daemon advertises its feature set on
-`initialize`, `/api/health` and `/api/snapshot`. A newer client talking to an
-older Daemon **refuses before creating an Order** when it asks for a channel,
-`escalate`, `collect: all`, a team target or team identity; a warning is not
-enough when the old side would silently change who receives the message.
-Registering as an observer is refused on the same rule, and `cafe team`
-preflights before touching a worker. During a mixed rollout an old Host is not
-given observer or channel-only records, so it cannot route to them. After
-upgrading cafe, restart the daemon (`cafe daemon restart`) and the pi/Claude
-session; `cafe doctor` reports a daemon that does not advertise the current
-features.
+Hosts and clients with different wire protocols refuse to connect. When upgrading, restart the daemon and any sessions that have the Cafe integration loaded. See [Upgrading across protocol versions](#upgrading-across-protocol-versions).
 
 ## Chat connectors (experimental)
 
@@ -308,7 +290,7 @@ In a guild the bot answers only messages that mention it (`requireMention`, defa
 
 **Conversations.** Messages in one channel (or DM) continue the same cafe Thread, so a follow-up keeps its context. Once the channel has been quiet for `newThreadAfterHours` (default 6, measured from the Thread's last activity), the next message starts a new Thread titled by that message. Send `/new` to start one by hand (`/new <question>` asks the question in a new Thread at once); in a guild, mention the bot first as usual.
 
-**Attachments are opt-in.** With `cafe connector config discord allowAttachments true`, a message's files are downloaded, uploaded to the local daemon and attached to the Order; the Barista gets the text and a local path, never the file contents. Because a message URL is attacker-controlled, a download happens only when the URL is `https` and its host is exactly in `attachmentHosts` (`cdn.discordapp.com` and `media.discordapp.net` by default), and only up to `attachmentMaxMb` (default 25). A message that is only a file is accepted when attachments are enabled.
+**Attachments are opt-in.** With `cafe connector config discord allowAttachments true`, a message's files are downloaded, uploaded to the local daemon and attached to the Order; the Barista receives the message text and a local path it can open when needed. Because a message URL is attacker-controlled, a download happens only when the URL is `https` and its host is exactly in `attachmentHosts` (`cdn.discordapp.com` and `media.discordapp.net` by default), and only up to `attachmentMaxMb` (default 25). A message that is only a file is accepted when attachments are enabled.
 
 A connector is a directory with `cafe-connector.json` (name, entry, permissions, configSchema) and an entry that uses `@cafe/connector`'s `defineConnector`. State lives in `CAFE_HOME/connector-data/<name>/`; logs in `CAFE_HOME/logs/connector-<name>.log`. `install` copies the directory and links the SDK into its `node_modules`; the SDK ships with the package (`connector/`), so a connector installed from a published cafe resolves `@cafe/connector` too. A connector runs under a supervisor: if it exits unexpectedly it is restarted with backoff, and after 5 exits within a minute it is left `crashed` (check `cafe connector logs`) instead of looping forever. Tune with `CAFE_CONNECTOR_MAX_RESTARTS` / `CAFE_CONNECTOR_WINDOW_MS` / `CAFE_CONNECTOR_BACKOFF_MS`.
 
@@ -338,7 +320,9 @@ retention:
 
 On the same LAN, a Daemon without `root` finds the Root over mDNS (auto-connects only when exactly one is found); `cafe root discover` lists them manually. The token still has to be set by hand. `cafe daemon install` makes the Daemon start at login and restart on crash (macOS launchd / Linux systemd --user); `cafe daemon uninstall` removes it. See [`docs/specs/v2-3-discovery-autostart.md`](docs/specs/v2-3-discovery-autostart.md).
 
-**Online database backup**: Run `cafe daemon backup --to /path/to/cafe-backup.db` on the machine whose data you want to save. It reads the local `CAFE_HOME`, even if `CAFE_DAEMON` points elsewhere, and works whether the local daemon is running or stopped. Unlike copying a live `cafe.db`, it includes commits in the SQLite WAL. Choose a new file in an existing directory outside `CAFE_HOME` or under its `backups` directory. On macOS and Linux, the destination must support private file permissions and hard links; the command never replaces an existing file. The output is a standalone database, not a full Home backup: copy attachment files, config and TLS state separately if you will need them to restore the Home.
+**Online database backup.** SQLite (`cafe.db`) holds the authoritative conversation history. The files under `sessions/` are one-way JSONL exports for reading and grepping. [Storage decision](https://github.com/blrbiran/cafe/blob/main/docs/adr/0003-threads-in-jsonl-metadata-in-sqlite.md)
+
+Run `cafe daemon backup --to /path/to/cafe-backup.db` on the machine whose database you want to save. It takes a consistent snapshot of the local `CAFE_HOME`, including commits in the SQLite write-ahead log (WAL) at the snapshot point. The daemon can stay running. Choose a new file in an existing directory outside `CAFE_HOME` or under its `backups` directory. On macOS and Linux, the filesystem must support private file permissions and hard links. The backup opens on its own. Attachments, configuration, Connector state and keys are separate Home files. [Backup details](https://github.com/blrbiran/cafe/blob/main/docs/superpowers/specs/2026-12-12-cafe-online-backup-design.md)
 
 **Controlled update / rollback**: `cafe update apply --file <release.tgz>` (or `--version <x>` to download from npm) stages the release under `~/.cafe/releases/<version>`, drains open Orders (`cafe daemon drain`), stops the daemon, atomically switches the `current` symlink, starts the new code and health-checks it. If the new release fails its health check, the updater attempts to restart the previous release; switching binaries does not undo a database migration. `cafe update status` / `check` / `rollback` report and control this; `--sha256` verifies the tarball (optional, warns when absent). Upgrades are CLI-only by design — an Order or the Web UI cannot trigger one. `update apply`, `update rollback`, `connector install` and `connector remove` share `maintenance-lock.db` for the same Cafe Home. A legacy `update.lock` causes `legacy_update_lock`. Confirm all maintenance processes have exited before removing that marker. See [`docs/specs/v4-2-update-rollback.md`](docs/specs/v4-2-update-rollback.md).
 
@@ -360,7 +344,7 @@ open http://127.0.0.1:4777/
 3. `cafe init` confirms the current directory has a parseable `.cafe`;
 4. `cafe doctor` prints all of the above plus the next step.
 
-"An Agent I cannot find in any terminal": `cafe agents` shows `claude·bg` (the Agents page: "Background session") for a Claude Code session running in the background (`claude --bg`). Attach to it and exit, or type `/cafe off` in it.
+"An Agent I cannot find in any terminal": `cafe agents` shows `claude·bg` (the Agents page: "Background session") for a Claude Code session running in the background (`claude --bg`). Attach to it and exit, or type `/cafe-barista off` in it.
 
 "Right after a restart `cafe status` shows `router: loading`": the LLM router loads in the background (usually under a second, sometimes tens of seconds); the Web UI, the Agents and the CLI work meanwhile, and a question asked during that time waits for the router instead of failing.
 
@@ -381,14 +365,12 @@ Logs: `~/.cafe/daemon.log` (timestamped, capped at 16 MB with one `daemon.log.1`
 - The daemon answers only to a `Host` header that belongs to this machine (`localhost`, `127.0.0.1`, its own host name, `advertise` or one of its IPs). A page that reached it through DNS rebinding is refused, including its static files.
 - A request that carries a foreign `Origin` cannot write. A write is accepted only when the `Origin` names exactly the scheme, host and port the request arrived on — a different port or scheme on a trusted hostname is refused too. The Web UI and CLI keep working; `curl`/MCP send no `Origin` and are unaffected. Loopback still needs no token; remote access still does.
 - `advertise` may be a bare host (`192.168.1.20`) or `host:port`. A port already in it is not doubled. `cafe root set` and `cafe connect` validate the address before writing it (and `POST /api/root` refuses a malformed one), so a stopped daemon is never pointed at an address it cannot parse.
-- **Removing a machine that is gone (v4-8).** On the hub, an offline machine's Network card has **Remove** (CLI: `cafe host forget <host>`, by id, display name or alias). It drops the machine and its agents from the Network page, `cafe doctor`, the hub's `knownDaemons` / `pinnedDaemons` / `hostNames`, and tells the other machines to drop its address, direct link and TLS pin (a pin another machine still uses is kept). Conversations are kept. It is not a ban: a machine that still has the token reappears when it connects again; to keep one out, change the network token (`cafe config set token <new>`, then every machine reconnects with it). A machine that is connected is refused (`host_online`: stop cafe on it first). See [`docs/specs/v4-8-forget-host.md`](docs/specs/v4-8-forget-host.md).
+- **Remove a retired machine.** On the hub, use **Remove** on the offline machine's Network card or run `cafe host forget <host>`. This removes the machine and its agents from the network view. Conversation history stays. [Host removal design](https://github.com/blrbiran/cafe/blob/main/docs/specs/v4-8-forget-host.md)
 - A child whose `advertise` is unreachable from the Root (Docker/NAT) no longer poisons direct links: the Root only broadcasts addresses it has verified, and `cafe host address` (or Network → Edit address) pins a working one. A pinned address is broadcast only once a reachability probe succeeds; `cafe host address <host> --clear` falls back to the address the Root last verified.
-- `cafe ask` gives up after `--timeout <seconds>` (default: no limit) and cancels the Order, and Ctrl-C cancels it too, so a stuck follow-up does not leave `thread_busy` behind. If that cancel request fails, the CLI says so instead of claiming the question was cancelled. A unicast Order whose Barista only heartbeats closes after 10 minutes. A follow-up on a busy Thread can pass `--replace` to cancel the old question. `cafe wait` on a turn older than the daemon's 200-event replay page still finishes, because the daemon reads that turn's close from the Thread file.
+- `cafe ask --wait-timeout <seconds>` returns control and leaves the Order running. `--timeout <seconds>` also requests cancellation while the Order is open, except when a member is waiting for your answer. On an ordinary question Ctrl-C requests cancellation. While waiting for a delegated result report or for your answer to a Cafe clarification, Ctrl-C stops the wait and leaves the work running. Use `cafe wait <threadId> --order <orderId>` to wait for a specific turn, or `cafe thread <threadId> --order <orderId>` to inspect it. When the close records open linked tasks, that view shows the count observed by the closing Host. Use `cafe thread <threadId>` for current progress, or add `--children` to see the linked tasks.
 - When the answering Agent is a front door that delegates, its own answer ("delegated to dev…") closes the Order before the work is done. `cafe ask` and `cafe wait` keep waiting while the delegated work runs and print the result report when it comes. Once every linked task has finished they wait up to `--report-wait <seconds>` (default 120) for the report, then say it has not arrived and how to get it later (`cafe wait <threadId>`). Stopping this wait cancels nothing (`--timeout` still exits non-zero; Ctrl-C and `--wait-timeout` do not). `--no-wait-report` returns as soon as the Order closes. An MCP `cafe_ask` waits for running linked work within its `wait_seconds`.
 - `POST /api/baristas` only starts `pi`, `omp`, `codex` or `claude`; it no longer accepts an arbitrary executable or argv.
-- **Transport security (TLS, v4-6).** `security.mode: tls` is the default. A Root generates a CA once (`~/.cafe/tls/ca.crt` + `ca.key`, 0600) and each Daemon presents a leaf signed by it on a TLS port (`security.tls.port`, default 4778); the Web UI and loopback calls stay on plaintext 4777. Use a reachable Root address: the TLS listener directly, or the main listener for TLS discovery. On the Root, run `cafe host invite` for a fresh one-use code and `cafe config get token` for the shared token. On the new Host, run `cafe connect <host:port> --token <token> --invite <code> --ca-fingerprint <pin>`, then `cafe daemon restart`. `cafe root show` and the Web Settings drawer give the address candidates and pin with placeholders for both credentials. Until a child has joined the network it does **not** connect to the Root at all — `cafe doctor` / `cafe daemon status` show "not on the network yet" with the reason, and it retries (5 s up to 5 min). Daemon addresses on a TLS network are `wss://<host>:<tls port>`, so direct links between children are TLS too; a plaintext address (a hand-set one, or one from an older Daemon) is upgraded by asking that Host for its TLS port, never dialled in plaintext. `GET /api/tls` (CA + TLS port) is public. Verification is fail-closed — there is no plaintext fallback — and the accepting side is fail-closed too: a TLS Daemon refuses a Daemon link (a child's uplink, a direct link) that arrives on its plaintext port; the refused Host shows as "Refused: not encrypted" on the Network page and in `cafe doctor` (`tls-links`) until it is upgraded and restarted with `security.mode: tls`. A Host still trying is a `fail`; one that has not tried for 10 minutes is a `warn` with the time ("refused 29m ago"), and it is forgotten after 24 hours, so a one-off probe or a retired machine does not keep `cafe doctor` red; `cafe daemon status` says the same. With TLS on, `cafe doctor` reports the hub from the daemon's view instead of probing it itself. The CA fingerprint is the trust anchor; the per-peer check is the Host ID + key fingerprint binding recorded at enrolment, verified on every Daemon link together with the exact SAN. A leaf is renewed automatically before expiry (inside 21 days, checked every 5 minutes while running) and a renewal keeps the leaf's key, so the binding survives rotation; `cafe daemon renew-cert` reissues on demand. The leaf names every IPv4 address of the machine (office LAN, VPN, Docker bridge — not just the first), its `advertise` and any extra names in `security.tls.sans`; when an address appears later (a VPN comes up) the running Daemon reissues within 5 minutes, and `cafe doctor` names any address the leaf is missing. Add a name nobody can discover locally (a DNS name, a NAT address) with `cafe daemon renew-cert --san <name>`, which keeps it in `security.tls.sans` and works without a restart, on a child too (it asks the Root). If a Host was deliberately reinstalled and its key changed, enrol it again (`cafe host invite` on the Root, then `cafe connect … --invite <code>` on that Host). An older config.yml may still carry `security.tls.pins`; it loads and the entry is ignored. `security.mode: plaintext` is an explicit local/isolation escape hatch. See [`docs/specs/v4-6-tls.md`](docs/specs/v4-6-tls.md).
-
-**Upgrading an existing child Host.** Older Host certificates need explicit re-enrollment. Run `cafe host invite` on the Root, then `cafe connect <root> --invite <code>` and `cafe daemon restart` on the child. Use `cafe root show` on the Root to find its reachable address and CA fingerprint. The child can still serve local requests while waiting for enrollment. `cafe doctor` shows the steps.
+- **Enroll a machine over TLS.** On the hub, run `cafe root show` for the reachable address and CA fingerprint, `cafe host invite` for the one-use code, and `cafe config get token` for the shared token. On the joining machine, run `cafe connect <host:port> --token <token> --invite <code> --ca-fingerprint <pin>` with those values and start or restart its daemon. Confirm the connection with `cafe daemon status`. TLS is the default for daemon links. If an SSH tunnel forwards only the hub’s TLS listener to a different port, use the tunnel’s `host:port` (without a scheme) as the address in `cafe connect`. See the [TLS guide](https://github.com/blrbiran/cafe/blob/main/docs/specs/v4-6-tls.md) for certificate renewal, custom addresses and troubleshooting.
 
 ## Package layout
 
@@ -445,7 +427,7 @@ The Daemon is a long-running process: `npm run build:web` does **not** switch a 
 
 ```bash
 git pull
-source ~/.bash_profile          # Node ≥ 22.19 (nvm); a bare ssh login may still be Node 18
+node --version                  # use Node.js 22.19 or later
 npm install
 npm run build:web
 npm link --workspace @cafe/cli
@@ -459,59 +441,15 @@ cafe doctor
 
 Changing the Node version (or moving the repo) invalidates the absolute paths recorded by `cafe daemon install`, `cafe mcp install` and `cafe claude install`; run them again. In a container or behind NAT, set `advertise` to an address the Root can reach. Running pi / omp sessions keep their old extension until the host restarts.
 
-### Upgrading to protocol 7
+### Upgrading across protocol versions
 
-This release raises the wire protocol from 6 to 7 and moves `cafe.db` from schema 8 to schema 12. A Root-mediated relay (`order/relay`) now travels as `order/relay-ref`: one frame per receiving Host, naming the creation and assignment rows the receiver already has through the v16 log instead of copying them, with each target's own `body`/`history` only when the router split the question. A target whose proof has not applied yet waits in `pending_relays` and is delivered when the proof commits. Direct links (Root offline) still carry the full Order. Alongside it: the unused `threads_closed_activity` index is dropped; the prompt history reads through one partial index instead of paging the Thread; the append seq/origin counters are cached; the search index is contentless (the FTS table no longer stores a second copy of the text); and `/api/health`/`/api/metrics` carry COMMIT latency, memory, disk and the staged-event backlog.
+This branch uses protocol 7 and database schema 12. Check your running daemon with `cafe daemon status`. Plan a maintenance window for the hub and its peers. `cafe update apply` requires a matching wire protocol.
 
-1. Install the new release on every Host — the Root and every child — and on every machine that runs the CLI or a Connector: `npm i -g @blrbiran/cafe@<version>`.
-2. Back up each Home while its daemon is stopped (`cafe daemon stop`, copy `cafe.db` and its `-wal`/`-shm`). `cafe update apply` does this into `~/.cafe/backups/<version>-pre-update/`.
-3. Restart the daemon on each Host, the Root first. Its first start migrates `cafe.db` to schema 12; existing Threads are re-indexed for search by the ordinary bounded backfill, so search over old Threads may be briefly incomplete after the upgrade.
-4. Restart every pi / omp (TUI) session and reload every Web tab: the protocol is refused unless both sides are 7.
-5. Check `cafe daemon status` on the Root: every Host on the same version, and `schema: v12`.
+1. Stop the daemons on every Host, including the hub, and retain a verified pre-upgrade database backup for each Home. If the outgoing build provides `cafe daemon backup`, run it after stopping the daemon. Otherwise, preserve the stopped database and any matching SQLite sidecar files as one set. Keep the Home's configuration, operator key, attachments, TLS material and Connector state if you need to recover the full installation.
+2. Install the same new Cafe version on every Host and on machines that run the CLI or a Connector. Start the hub first, then its peers. The daemon migrates the database on first start and rebuilds the search index in the background when needed.
+3. Restart the Pi, oh-my-pi and Claude Code sessions using Cafe, restart Connectors, and reload Web tabs. Check `cafe daemon status` for the expected schema and connected Hosts.
 
-### Upgrading to protocol 6
-
-This release raises the wire protocol from 5 to 6 and moves `cafe.db` to schema 8: an accepted final answer (`order.final-accepted`) is recorded and shipped as a reference to the reply it accepts (`replyEventId`) instead of a second copy of its text; a deleted Thread's tombstone records why it was deleted; and the derived `events_totals` table went (its per-event trigger was 6% of the write pages; `/api/metrics` aggregates on demand). A person's delete (Web/CLI `cafe thread <id> --rm`) now refuses late rows of the Orders that existed then, instead of repairing the conversation back; a retention prune still repairs back. A Host on protocol 6 refuses a peer on any other protocol with `protocol_mismatch`, and `cafe update apply` will not install a release on a different protocol, so everything upgrades together, by hand:
-
-1. Install the new release on every Host — the Root and every child — and on every machine that runs the CLI or a Connector: `npm i -g @blrbiran/cafe@<version>` (a source install: the steps above). The CLI and Connectors open `cafe.db` too, and an older cafe refuses a schema-8 database.
-2. Back up each Home while its daemon is stopped: `cafe daemon stop`, then copy `cafe.db` (and `cafe.db-wal`, when present) somewhere outside `~/.cafe`. `cafe update apply` does this itself into `~/.cafe/backups/<version>-pre-update/`; a manual install does not.
-3. Restart the daemon on each Host with `cafe daemon restart`, the Root first. Its first start migrates `cafe.db` to schema 8 (only the daemon migrates); `cafe daemon status` prints the schema and whether this start migrated it, and a Thread deleted before the release is treated as retention-pruned.
-4. Restart every pi / omp (TUI) session and reload every Web tab: their cafe client checks the protocol too.
-5. Check with `cafe daemon status` on the Root that every Host is online on the same version.
-
-An `order.final-accepted` row written before this release keeps its text and reads as it always did; new rows name the reply by id and every reader fills the text in from the reply row (the ordered log guarantees the reply arrived first). Search still indexes the reply itself, not the reference.
-
-### Rolling back a schema upgrade
-
-On a managed install, `cafe update rollback` selects the previous healthy release when one is available. It checks the database schema even if the daemon is stopped and refuses to switch to a release that cannot open it. Reapplying the same release writes a separate backup rather than replacing the original one; `cafe update apply --json` reports the backup it just made.
-
-There is no reverse migration. Before the new release accepts any writes, an operator can stop the daemon, restore a verified compatible `cafe.db` and its matching WAL/SHM files (when present) into the same Home, then start the older release. Preserve that installation's `operator.key`; copying the database alone into a new Home does not restore its operator authority. Restoring a snapshot loses writes made after it was taken. Once the new release has accepted writes, use a forward fix rather than restoring the older database.
-
-### Upgrading to protocol 5
-
-This release raises the wire protocol from 4 to 5 and moves `cafe.db` to schema 6: Hosts ship their event logs to each other (log shipping). The receiving Host keeps the position it has read up to in each peer's log, pages from it after a disconnect, and then follows each commit as it happens; the protocol-4 push and position pull are gone, and so are their methods and the `ordered-replication-v1` feature flag. A Host on protocol 5 refuses a peer on any other protocol with `protocol_mismatch`, and `cafe update apply` will not install a release on a different protocol, so everything upgrades together, by hand:
-
-1. Install the new release on every Host — the Root and every child — and on every machine that runs the CLI or a Connector: `npm i -g @blrbiran/cafe@<version>` (a source install: the steps above). The CLI and Connectors open `cafe.db` too, and an older cafe refuses a schema-6 database.
-2. Restart the daemon on each Host with `cafe daemon restart`, the Root first. Its first start migrates `cafe.db` to schema 6 (only the daemon migrates). Until every Host is upgraded, Hosts on different protocols do not talk to each other.
-3. Restart every pi / omp (TUI) session and reload every Web tab: their cafe client checks the protocol too.
-4. Check with `cafe daemon status` on the Root that every Host is online on the same version.
-
-On first connect, each link bootstraps once from position 0: the receiver pages through the sender's whole log (in short pages, one at a time) and skips every event it already holds, writing only what it lacks. This is a one-time cost per link; it also happens again when a peer's database is replaced or restored, or when a Host changes role between Root and child. A Thread this Host pruned under the old release may come back once from a peer that still has it; the next retention sweep removes it again. `/api/health` shows each link under `replication.links` (`outbound`: state and `behind`; `inbound`: every peer, offline ones too, with `pos`, `stalled` and any orphan repair under way).
-
-### Upgrading to protocol 4
-
-This release raises the wire protocol from 3 to 4: Hosts send the events of one commit to each other as one frame, an Order whose route is known when it is created records its route and first assignments in its creation event, and the fixture-only strict assignment relay and roster compare-and-swap are gone. Earlier releases did the same for protocols 2 and 3. A Host on protocol 4 refuses a peer on any other protocol with `protocol_mismatch`, and the CLI and MCP server refuse a daemon on another protocol before they create anything. `cafe update apply` will not install a release on a different protocol, so upgrade by hand:
-
-1. Install the new release on every Host: `npm i -g @blrbiran/cafe@<version>` (a source install: the steps above).
-2. Restart the daemon on each Host with `cafe daemon restart`, the Root first. Until every Host is upgraded, Hosts on different protocols do not talk to each other.
-3. Check with `cafe daemon status` on the Root that every Host is online on the same version.
-4. Restart every pi / omp session and reload every Web tab: their cafe client checks the protocol too.
-
-API callers that still send the old `replace: true` on `POST /api/orders` must send `replaceOrderId` (the exact Order to replace) instead.
-
-### Database schema 5
-
-This release moves `cafe.db` to schema 5 (the storage layer of log shipping; the wire protocol stays 4). Only the daemon migrates, the first time it starts on the new release; the CLI and a Connector open the database as they find it. An older cafe refuses a database a newer daemon migrated ("cafe.db has schema version 5, newer than this cafe"), so after upgrading the daemon, upgrade the CLI and Connectors on the same machine too (a global npm install or `npm link` updates them together). Upgrade every Host before relying on the new release's replication fixes: a Host on an older release still talks to it on protocol 4.
+**Rollback.** `cafe update rollback` checks database compatibility before switching binaries. A downgrade does not reverse a database migration. Before the new release accepts any writes, you can stop it and restore its verified pre-upgrade database into the same Home with the original operator key. Once it accepts writes, use a forward fix to preserve them. See the [updater specification](https://github.com/blrbiran/cafe/blob/main/docs/specs/v4-2-update-rollback.md) and the design records for [protocol 5](https://github.com/blrbiran/cafe/blob/main/docs/superpowers/specs/2026-12-09-cafe-log-shipping-v16-design.md), [protocol 6](https://github.com/blrbiran/cafe/blob/main/docs/superpowers/specs/2026-12-10-cafe-architecture-master-plan-v17-design.md) and [protocol 7](https://github.com/blrbiran/cafe/blob/main/docs/superpowers/specs/2026-12-10-cafe-architecture-master-plan-v18-design.md).
 
 ## oh-my-pi
 
