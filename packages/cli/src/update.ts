@@ -388,7 +388,7 @@ async function applyLocked(opts: ApplyOptions, jobLock?: LockedServiceJob, ensur
       await waitDaemonLeaseFree(home);
       const lease = acquireDaemonLease(home);
       try {
-        assertReleaseCanOpen(home, join(releasesDir(home), back), to);
+        assertReleaseCanOpen(home, join(releasesDir(home), back), back, to);
         switchCurrent(home, back);
       } finally {
         lease();
@@ -453,7 +453,7 @@ async function rollbackLocked(opts: RollbackOptions, jobLock?: LockedServiceJob,
   // commit a policy event (raising the schema to 13) after a stale read said 12.
   const lease = acquireDaemonLease(home);
   try {
-    assertReleaseCanOpen(home, join(releasesDir(home), back), back);
+    assertReleaseCanOpen(home, join(releasesDir(home), back), back, state.current ?? back);
     switchCurrent(home, back);
   } finally {
     lease();
@@ -485,16 +485,16 @@ function diskSchema(file: string): number | undefined {
  * quiescent (lease held): a schema read that races a policy commit would let an old release start on
  * a Home that then becomes 13.
  */
-function assertReleaseCanOpen(home: string, releaseDir: string, current: string | undefined): { schema?: number; target?: number } {
+function assertReleaseCanOpen(home: string, releaseDir: string, release: string, migratedTo: string): { schema?: number; target?: number } {
   const schema = diskSchema(join(home, "cafe.db"));
   const target = targetSchema(home, releaseDir);
   if (schema !== undefined && target === undefined) {
-    throw new Error(`schema_unknown: cannot verify that ${current ?? "the target release"} opens this database (schema ${schema}); no version was switched`);
+    throw new Error(`schema_unknown: cannot verify that ${release} opens this database (schema ${schema}); no version was switched`);
   }
   if (schema !== undefined && target !== undefined && target < schema) {
-    const backup = compatibleBackup(home, current ?? "", target);
+    const backup = compatibleBackup(home, migratedTo, target);
     throw new Error(
-      `schema_too_new: this database is at schema ${schema} and release ${current ?? "the target"} opens at most ${target}; an older release cannot open it. ` +
+      `schema_too_new: this database is at schema ${schema} and release ${release} opens at most ${target}; an older release cannot open it. ` +
         (backup ? `A compatible pre-update copy is at ${backup}. Review writes made since this backup before restoring it.` : "No compatible pre-update copy was verified; keep the existing database and recover forward."),
     );
   }
