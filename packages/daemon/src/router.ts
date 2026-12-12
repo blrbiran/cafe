@@ -69,6 +69,16 @@ export function availabilityLabel(c: Pick<AgentRecord, "waitingFor" | "activeOrd
 const describesTask = /^(?:please\s+)?(?:add|check|correct|debug|document|explain|fix|implement|investigate|remove|review|rotate|test|update|verify)\b|\b(?:is|are|was|were|being|has|have|fails?|shows?|returns?)\b|\berror\s+(?:in|on)\b/i;
 
 /**
+ * Round 120 (#333): the one test for "this clause is a task someone could own". The rules path uses
+ * it to decide whether a two-clause question may fan out; the model path uses the same function to
+ * decide whether private parts may be sent. A comparison ("compare billing, and search latency") is
+ * a single task and must not become two private halves on either path.
+ */
+export function describesTaskClause(text: string): boolean {
+  return describesTask.test(text);
+}
+
+/**
  * An explicit two-clause question (v4-7 #39). Returns the two clause texts verbatim, or undefined
  * when the split is not mechanical and safe to explain. Deliberately narrow: the rules router never
  * rewrites the customer's words, only splits on a conjunction that separates two whole clauses.
@@ -139,7 +149,7 @@ export class RulesRouter implements Router {
         const parts = splitClauses(order.body);
         const clauses = parts ?? order.body.split(/\b(?:and(?:\s+also)?|also|plus|as well as)\b|并且|同时|还有/i).map((part) => part.trim());
         const cjkBoundary = /[；;]|以及|并且|同时|还有/.test(order.body);
-        const owners = (cjkBoundary || clauses.every((part) => describesTask.test(part))) ? this.clauseOwners(clauses, candidates) : undefined;
+        const owners = (cjkBoundary || clauses.every((part) => describesTaskClause(part))) ? this.clauseOwners(clauses, candidates) : undefined;
         if (owners) {
           const targets = owners.map((c) => c.agentId);
           const otherMatches = matched.filter((s) => !targets.includes(s.c.agentId));
@@ -295,6 +305,9 @@ function exactVariants(body: string, targets: string[], output: unknown): Record
   if (targets.length !== 2 || !isObject(output)) return;
   const clauses = splitClauses(body);
   if (!clauses || clauses[0] === clauses[1]) return;
+  // Round 120 (#333): the same guard the rules path applies to keep a comparison together. Private
+  // halves are only safe when each clause is an independent task.
+  if (!clauses.every(describesTaskClause)) return;
   const unmatched = new Set<string>(clauses);
   const entries: Array<[string, string]> = [];
   for (const id of targets) {

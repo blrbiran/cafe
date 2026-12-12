@@ -188,6 +188,17 @@ describe("LlmRouter output policy (#39)", () => {
     const d = await new LlmRouter(complete, new RulesRouter()).decide(input(three));
     expect(d.variants).toBeUndefined();
   });
+
+  it("refuses to split a comparison even when the model proposes exact halves (#333)", async () => {
+    // "compare X, and Y" is one task; the rules path keeps it together, so the model path must too.
+    const complete = async () => JSON.stringify({
+      targets: ["A", "B"], mode: "multicast", reason: "two parts",
+      variants: { A: "compare billing", B: "search latency" },
+    });
+    const d = await new LlmRouter(complete).decide({ order: { ...order, body: "compare billing, and search latency" }, candidates: three });
+    expect(d.targets).toEqual(["A", "B"]);
+    expect(d.variants).toBeUndefined();
+  });
 });
 
 describe("initRouter", () => {
