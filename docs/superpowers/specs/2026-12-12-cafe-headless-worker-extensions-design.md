@@ -1,21 +1,239 @@
-# Headless write-worker extension boundary
+# Headless worker extension boundary (#344 / #362)
 
-#344 / #362. Design direction reviewed; production launch policy not enabled. Protocol 7, business schema 12. Read-only workers and native Codex/Claude launch are out of scope.
+Status: draft, 2026-12-12. A spike is required before implementation. This document defines evidence rules for a narrow first slice; it does not authorize a plan, a new default, or new policy knobs. Protocol 7, business schema 12.
 
 ## What the reports show
 
-A Pi write worker receives `-e cafe`, then discovers global, project-local and built-in extensions. The dogfood measurements found 374–455 MB of physical footprint and an extension surface larger than expected. Disabling all discovery also removes real capabilities, which is why the operator previously ruled out a blanket switch. Skills are a separate resource. The log issue is independently reproducible: repaint frames can dominate rotation and push out useful diagnostics.
+A Pi write worker is launched as `pi --mode rpc --no-session -e <cafe extension>`. The write branch in `packages/daemon/src/supervisor.ts` (`runtimeArgs()`) passes only the explicit Cafe extension; the read-only branch uses `readonlyToolArgs()` from `packages/daemon/src/proc/runtime-probe.ts`. The write worker therefore discovers the operator's global, project-local, and built-in extensions. The dogfooding measurements found 374–455 MB of physical footprint, activity from extensions the roster never named, and an 80-skill package notification. The read-only path already uses `--tools … --no-extensions` (plus `--no-mcp` on Pi); the write path inherits everything.
 
-## Proposed direction
+This is not only a memory problem. A roster member with a narrow duty was given subagent spawning, web access, background tasks, a programmable tool runtime, session backfill, and UI widgets. The log issue in #362 is separate: repaint frames can dominate rotation and push out useful diagnostics. Log throttling protects explicitly enabled extensions too; it is not evidence of extension isolation.
 
-Make the headless extension set deterministic and locally declared. Compared with continuing to inherit the interactive setup (even if logs are filtered), this limits accidental capability and memory changes. Compared with a Cafe-maintained allowlist, a single authoritative local declaration avoids two sources of truth. Keep the current defaults until that declaration and a viable base capability set have been tested. Log throttling protects explicitly enabled extensions too; it is not evidence of extension isolation.
+The measured 18-extension set is one operator's local setup on one machine. It is evidence of the problem, not a product default, an allowlist, or a support matrix. Conversely, inherited mode is not a security sandbox: Pi/OMP extensions run with the user's permissions.
 
-## Independent review disposition
+## Product contract and first slice
 
-- **Runtime contract.** Pi supports `--no-mcp`; OMP does not. `--no-extensions` suppresses project-local and built-in discovery as well as global extensions, and affects custom commands in OMP. Verify Pi and OMP separately using no-model canaries for expected and unexpected extensions, built-ins, skills and tools. Do not infer loaded code from an absence of log frames.
-- **Authority and shape.** Only an authorized local configuration can name executable extension code. Do not add paths to replicated `TeamMember` or `/api/baristas`; read-only, TUI, native and remote starts do not get a new way to choose extensions. The local launch shape must preserve one authoritative source and reject conflicting legacy args. Resolve declared paths with explicit scope and validate the complete launch before stopping a healthy worker.
-- **Lifecycle.** Preserve old launch hashes absent declarations or version them with compatible upgrade/rollback. A changed declaration must take effect at the existing sync/restart boundary. File contents can change at the same path, so do not claim freshness merely because the hash of the names matches. Local status must report the applied set without propagating local paths off Host.
+The first slice is deliberately narrow:
 
-## Next acceptance step
+1. **Cafe-only launch on an exact tested runtime.** A headless worker starts with the Cafe extension and the runtime's required tool/skill surface, and with the operator's ambient extensions excluded. This is the only capability change the first slice may make. It is not a claim of full runtime determinism.
+2. **No new policy knobs.** No general extension declaration, no per-roster extension override, no MCP policy switch, and no skill allowlist is introduced before the capability inventory warrants it. A failed capability is reported; it is not solved by adding another knob.
+3. **Inherited stays the default.** Existing workers keep their current behavior until the Cafe-only slice and both runtime matrices have evidence. A default change is separate and reversible.
+4. **Only local authority.** Replicated rosters, remote Hosts, read-only starts, TUI starts, and native launches do not gain a new way to choose executable code.
+5. **Applied plan is pinned.** A retry or restore uses the plan that was applied, even if settings or declaration files changed. An explicit sync replaces it.
+6. **Deterministic is not sandbox.** The slice reduces accidental capability and variance; it does not confine a malicious local operator or a runtime that loads ambient executable features.
 
-Inventory the required Pi and OMP base capabilities on representative local configurations and agree which extension set the default must preserve. Then write the launch preflight and compatibility plan, test settings/argv precedence including inherited workers, and only then enable a new default. No one-off extension option or wire field is committed by this draft.
+Non-goals:
+
+- do not change the read-only probe's tool allowlist;
+- do not add extension paths or preference fields to replicated `TeamMember`, `/api/baristas`, or other wire messages;
+- do not change the existing `cafe extension install` settings migration;
+- do not claim network, filesystem, or process isolation;
+- do not use unverified runtime flags, and do not treat behavior observed in one version or SDK as a contract for another.
+
+## Evidence classes
+
+The design distinguishes three evidence classes. A row may advance only on the class the claim requires.
+
+| Class | Meaning | May support |
+|---|---|---|
+| `observed` | Source or documentation present in this workspace for a specific version. | A hypothesis and a test case, not a product promise. |
+| `tested-runtime` | A no-model canary run against the exact runtime version and production launch shape that Cafe will use. | The first slice and a default-change decision for that exact runtime. |
+| `cross-version` | Behavior reproduced on every runtime major Cafe supports. | A cross-version contract. It is not inferred from one SDK or one CLI version. |
+
+The workspace currently contains Pi 1.5.2 documentation and OMP 18.17.0 source. Cafe's read-only table names Pi 1.7 and OMP 19.4 as tested majors (`READONLY_RUNTIMES` in `runtime-probe.ts`). That mismatch is the reason `observed` cannot stand in for `tested-runtime`.
+
+## Observed runtime surface
+
+The table records what was observed and what it may be used for. It is not a flag commitment.
+
+| Runtime | Surface | Observed behavior | Evidence class | First-slice use |
+|---|---|---|---|---|
+| Pi | `-e`, `--extension <path>` | Loads an extension file/directory or a built-in name such as `builtin:mcp`; repeatable. | 1.5.2 docs | Always use for Cafe; verify exact runtime. |
+| Pi | `-ne`, `--no-extensions` | Disables discovered, configured, and built-in extensions; explicit `-e` paths still load. | 1.5.2 docs | Candidate Cafe-only switch; verify exact runtime. |
+| Pi | `--no-mcp` | Disables built-in MCP support for the run; does not affect an extension that replaces built-in MCP. | 1.5.2 docs | Candidate MCP control; verify exact runtime. |
+| Pi | `--skill <path>`, `-ns`/`--no-skills` | Explicit skills still load under `--no-skills`; discovered/configured skills are disabled. | 1.5.2 docs | Only if the inventory proves a required skill; verify exact runtime. |
+| Pi | Package resolver | Configured packages are installed at startup; `-e npm:<source>` is checked/installed at start and cached, independent of `--no-extensions`. A startup install failure warns and continues. | 1.5.2 docs | A network/install canary must run with the exact launch shape; `--no-extensions` alone is not proof of no install. |
+| Pi | Tools | `defaultTools` comes from user/project settings; plain `--tools` names replace the selection, `+name`/`-name` modify it, and `--no-tools` overrides it. Extension flags do not pin the tool surface. | 1.5.2 docs | Record the resolved tool policy in the applied plan; test settings variants. |
+| Pi | Built-in extensions | Can be restored explicitly with `-e builtin:<name>`. | 1.5.2 docs | Only if the inventory proves the capability is required. |
+| OMP | `-e`, `--extension <path>` | Loads an extension file; repeatable. Explicit roots remain authorized under `--no-extensions`; a package root may contribute `skills/`, `hooks/`, `tools/`, `commands/`, `rules/`, `prompts/`, and `.mcp.json` sub-trees. | 18.17.0 source | Always use for Cafe; verify exact runtime. |
+| OMP | `--no-extensions` | Explicit-only discovery: ambient configured extensions, installed plugins, and disk config are skipped; explicit `-e` roots still load and may expose package sub-capabilities. | 18.17.0 source | Candidate Cafe-only switch; verify 19.4 CLI. |
+| OMP | `--no-skills` | Disables skills discovery and loading by setting the session skills list to empty. | 18.17.0 source | Candidate; explicit/package skill behavior and 19.4 CLI are unverified. |
+| OMP | `--no-mcp` | **Not observed.** | none | Do not use. MCP is a residual capability until a verified control exists. |
+| OMP | `--skill` | **Not observed.** | none | Do not invent an equivalent or assume Pi semantics. |
+| OMP | SDK plugin roots / MCP | 18.17 SDK paths preload plugin roots and MCP independently of the CLI; this is not proof that the 19.4 CLI behaves the same way. | 18.17.0 SDK source | Test the exact CLI; do not cite SDK behavior as CLI evidence. |
+| OMP | `--trusted-extension` | 18.17 source shows an exact module-path allowlist that disables extension discovery; it requires an absolute file and is not a directory/package mechanism. | 18.17.0 source | Considered, not relied on. Exact-runtime tests decide whether it is useful at all. |
+
+Consequences:
+
+- "No extension log frames" is not proof that code did not load. Use a canary side effect or a verified introspection surface.
+- Pi `--no-extensions` still loads explicit `-e`; OMP behaves similarly for explicit roots. An explicit extension or package root can add far more than its entry file.
+- OMP `--no-extensions` does not imply Pi's `--no-mcp`. A configured MCP server may still connect. Do not claim OMP MCP isolation.
+- Pi package resolution and tool selection are settings-sensitive. Disabling extensions does not disable package installation, built-in tools selected by settings, or an ambient executable feature.
+- OMP 18.17 SDK behavior is not OMP 19.4 CLI evidence. The spike must run the exact runtime version.
+
+## What deterministic cannot mean
+
+Cafe can control the arguments it passes and the explicit paths it names. It cannot, from that alone, claim the whole runtime is deterministic. The following remain ambient unless the exact runtime test proves otherwise:
+
+- the executable and its resolver: PATH selection, launcher/wrapper logic, package cache, self-update, and package installation;
+- settings that affect tools (`defaultTools`, project overlays), built-in extension selection, context files, rules, prompt templates, and themes;
+- MCP servers configured outside the launch flags;
+- skills discovered from ambient user/project locations when discovery is not disabled;
+- an explicitly declared package root's sibling capabilities;
+- network access performed by the runtime or by an extension that is loaded intentionally.
+
+The product claim for the first slice is therefore: "the operator's ambient extensions are excluded on the tested runtime; the Cafe extension and the required surface are preserved." It is not "the worker is deterministic" in the abstract.
+
+## Pi package resolution and installation
+
+Pi can install or reconcile packages at startup from `settings.packages`, and a `-e npm:<source>` argument is checked/installed at start with a cache under the Pi agent directory. This can happen before extension discovery is disabled, because it is package resolution, not extension discovery. `--no-extensions` is not an install/network switch.
+
+The spike must therefore use a no-network/no-install canary that matches the production launch:
+
+- same executable, argv, cwd, environment, agent directory, and package cache location as the worker;
+- an isolated agent directory and project, never the operator's real settings;
+- network blocked (for example `PI_OFFLINE=1` plus a namespace/network guard) and a sentinel package manager/npm shim that records any attempted install;
+- a canary package source that would be observable if resolved or installed;
+- a canary `-e` local file that proves the explicit Cafe path loads without an install;
+- a row fails if the runtime attempts a network fetch, install, update, or cache reconciliation that the production launch would perform.
+
+If the exact runtime cannot start the Cafe-only plan without an install/network step, that is a finding. Do not hide it by pre-warming a cache in the canary or by changing the tested launch shape.
+
+## OMP preload and exact-runtime testing
+
+OMP 18.17 source shows SDK preloading of plugin roots, extension discovery providers, and MCP management. It also shows `--trusted-extension` as an exact module allowlist. Neither observation is proof for the 19.4 CLI that Cafe actually supports:
+
+- SDK preloading may differ from CLI startup order;
+- plugin roots and MCP may be wired independently of extension discovery;
+- `--no-extensions` may not govern package sub-capabilities or MCP;
+- `--trusted-extension` may have different semantics or may not exist.
+
+The spike runs OMP 19.4 with the Cafe-only argv and records the exact CLI behavior. Until then, OMP rows are `observed` only. `--trusted-extension` is a hypothesis to test, not a selected candidate and not a reason to skip the exact-runtime matrix.
+
+## Applied plan, retry, restore, and drain
+
+The first slice stores one applied launch plan per worker/member, locally:
+
+```text
+runtime: exact executable path, reported version, binary hash
+argv: the exact post-binary argument list
+cafe: resolved Cafe extension path and content hash
+tools: the resolved tool policy, including settings that affected it
+skills/mcp: the applied mode and any explicit paths
+evidence: the observed runtime/extension evidence class and timestamp
+```
+
+Rules:
+
+- **Pin on retry and restore.** A crash retry or daemon restore uses the stored applied plan, even if settings, package manifests, or declaration files were edited in the meantime. It does not re-resolve current files and call the result authorized. Local status shows that an edit is pending; only an explicit `team sync` validates and replaces the plan.
+- **Hold across drain.** When a worker is stopped for a changed plan, the old plan and its authorization stay held until the process group is confirmed exited. The new plan is validated and rechecked immediately before start/commit, not only before the stop.
+- **Scratch preflight proves only what it observed.** A preflight in a temporary Home/project proves the scratch runtime, argv, and canary result. It does not prove the production package cache, settings, mount, network, or launcher wrapper. Production evidence requires the exact production launch shape; scratch evidence is labeled as such.
+- **No silent re-resolution.** A missing/edited declared path, a changed package, or a changed settings file does not silently change a running worker. It is a pending sync event with a diagnostic.
+
+This pinning is separate from the directory-identity design in [the stable directory identity spec](2026-12-12-cafe-stable-directory-identity-design.md); both require holding applied evidence through process exit.
+
+## Test matrix
+
+Every row is run separately on Pi and OMP, against the exact runtime major Cafe supports, in a temporary Home and project, with no real model, no external service, and no mutation of the operator's real settings or live daemon. A Pi result does not generalize to OMP. An 18.17/source observation does not satisfy a 19.4 CLI row.
+
+Observation rules:
+
+- a canary extension writes a unique marker when its module loads; this proves code loading, not a log line;
+- tool/command/skill/MCP presence is checked through a verified local introspection surface, never inferred from the absence of frames;
+- a row with no trustworthy observation surface is `unverified` and cannot support a default change;
+- the network/install canary uses the production launch shape and a sentinel package manager, as described above.
+
+| Case | Pi setup | OMP setup | Cafe-only first slice | Inherited reference |
+|---|---|---|---|---|
+| Empty agent/project configuration | only Cafe `-e` | only Cafe `-e` | Cafe loaded; no ambient extension | Same |
+| Global ambient extension | canary in the global extension root | canary in configured/global root | canary absent | canary present |
+| Project-local extension | canary in `.pi/extensions` | canary in project config/root | canary absent (project trusted in both runs) | canary present |
+| Configured/settings extension | canary in settings `extensions` | canary in configured `extensions` | canary absent | canary present |
+| Installed package/plugin | package-provided canary | installed plugin/package canary | canary absent | canary present |
+| Package resolver install/network | configured package + sentinel npm/network guard | installed/plugin source + guard | no install/fetch in the exact launch shape; failure is a finding | record whether inherited installs |
+| Explicit `-e` package | `-e npm:<canary>` | `-e` package root | not used in first slice; if used, test exact resolution | record |
+| Built-in extension | observable built-in; `-e builtin:<name>` | inspect exact CLI | absent unless inventory requires it | present |
+| Cafe-only explicit extension | `-e <cafe>` | `-e <cafe>` | cafe canary present; required tools still load | cafe present |
+| Ambient skill | canary `SKILL.md` in a discovered root | canary skill in a discovered root | absent if the exact runtime supports disabling discovery | present |
+| Explicit/declared skill | `--skill <canary>` + `--no-skills` | no verified explicit-skill flag; test package/configured skill | Pi: canary present; OMP: unverified | record |
+| MCP server | local mock + `--no-mcp` | local mock; no verified switch | Pi: no connection; OMP: residual recorded, not claimed isolated | Pi: connection; OMP: connection |
+| OMP package sub-capabilities | n/a | package root with `skills/`, `commands/`, `.mcp.json` | exact CLI test; ambient package absent; declared package bounded | record |
+| OMP custom command/hook | n/a | canary from ambient and declared package | ambient absent; declared behavior tested | ambient present |
+| Pi prompt template | canary + `--no-prompt-templates` | no verified equivalent | absent if used | present |
+| Tools from settings | `defaultTools` variants and project overlay | exact settings variants | the applied tool policy is recorded; not assumed stable | record |
+| OMP `--trusted-extension` | n/a | exact CLI with an absolute module | considered only; not relied on | n/a |
+| Legacy conflicting args | caller supplies extension args | caller supplies extension args | refused before stopping a healthy worker | refused or current behavior recorded |
+| Missing/invalid path | nonexistent or wrong type | nonexistent or wrong type | healthy worker not stopped; clear error | n/a |
+| Retry with edited settings | edit settings after apply | edit config after apply | pinned plan reused; pending edit reported | current behavior |
+| Restore after edited files | daemon restart | daemon restart | pinned plan reused; no silent re-resolution | current behavior |
+| Change during drain | edit/replace during stop | edit/replace during stop | new plan rechecked before commit; no stale start | n/a |
+| Runtime version/major | supported major | supported major | exact version recorded; unknown version fails closed | current behavior |
+| Scratch vs production | scratch preflight | scratch preflight | label the evidence; scratch does not prove production | n/a |
+| Migration/rollback | old state, no new plan | old state, no new plan | no mass restart from plan/version introduction; inherited preserved | inherited |
+
+The matrix records the applied argv, resolved paths, hashes, and the observation surface per row. Memory measurements and UI events are #344's symptom evidence; they are not isolation proof.
+
+## Required capabilities and preservation
+
+The inventory is a decision input, not a claim that the operator's setup is required.
+
+| Capability | Why it may be required | Pi evidence needed | OMP evidence needed | First-slice rule |
+|---|---|---|---|---|
+| Cafe extension | Registration, Orders, results, team tools | exact-runtime canary | exact-runtime canary | Must preserve |
+| Runtime built-in tools | Read/write/search a workspace | resolved tool policy on exact runtime | resolved tool policy on exact runtime | Preserve the tools the roster duty needs; do not use `--no-tools` |
+| Built-in extensions | An explicitly required runtime feature | test the exact built-in | test the exact CLI | Only if inventory proves it |
+| MCP | External tools/resources | `--no-mcp` exact test; mock server | no verified switch; test residual | Pi may disable; OMP records residual, not isolation |
+| Skills | Domain instructions the product relies on | explicit `--skill` + `--no-skills` exact test | `--no-skills` exact test; explicit/package unverified | Preserve only a verified required set; never treat global skills as defaults |
+| Prompt templates, rules, context files | Operator workflow or repository rules | separate flags and test | verify before use | Separate capability, not bundled into extensions |
+| Operator's global extensions | One machine's local setup | canary absent in Cafe-only | canary absent in Cafe-only | Not loaded; not a product default |
+| Package resolver/cache | Runtime startup behavior | no-install/network canary | exact CLI guard | Record and gate; not assumed fixed by `--no-extensions` |
+
+If the inventory shows that Cafe-only excludes a capability the product requires, the first slice stops and reports the gap. It does not add a declaration knob to work around it. The 18 measured extensions are not a baseline, and none is assumed required.
+
+## Migration and rollout
+
+1. **Spike only.** Record exact-runtime behavior, the applied-plan shape, and the capability inventory. Do not change the default or add a knob.
+2. **Cafe-only opt-in.** Enable Cafe-only launch for isolated deployments/tests. Run the full Pi and OMP matrix, including package resolver/no-network canaries, settings-dependent tools, MCP residual, retry/restore with edits, and drain recheck. Keep inherited available.
+3. **Default decision.** Change the default only after the inventory and both exact-runtime matrices pass, and only for the runtime whose matrix is complete. Preserve required tools and the verified skill set. If OMP cannot exclude a required-ambient capability, leave OMP inherited and document why.
+4. **Upgrade/rollback.** Version the applied plan and launch hash. An older record or absent plan keeps the old behavior. A rollback to inherited must not rewrite saved rosters. Never stop a healthy worker merely because the plan format was introduced. Old readers must fail closed on a plan version they do not understand rather than silently re-resolve.
+
+Default changes are reversible. A failed matrix row blocks the default change; it is not a reason to add a hidden switch that keeps the old problem.
+
+## Local reporting
+
+`cafe doctor` and `cafe team status` expose, for the local Host only:
+
+- the runtime and exact version, and the evidence class of the applied plan;
+- the applied extension/package names and a digest, not absolute local paths in replicated or Web views;
+- the applied tool policy, skill mode, and MCP mode, or `unknown` where the runtime has no verified control;
+- whether the plan is pinned, whether a settings/declaration edit is pending the next sync, and whether a change was held across drain;
+- a clear statement when the set is inherited, Cafe-only, or unknown.
+
+Runtime-freshness observations (executable, package root, Pi chunk directory) remain separate. They answer "did the installed runtime change under a running worker", not "which extensions did the worker choose".
+
+## Acceptance gates and open questions
+
+Acceptance requires:
+
+- exact-runtime Pi and OMP matrices, each row with a verdict, the observation surface, and the evidence class;
+- a capability inventory for required tools, built-ins, skills, and MCP on representative local configurations;
+- proof that ambient, project, configured, and package-provided extensions do not load in Cafe-only mode on the exact runtime;
+- proof that the Cafe extension, required tools, and required skills still load;
+- a no-network/no-install canary using the production launch shape, with a sentinel package manager and no operator settings;
+- recorded package-resolver and settings-dependent tool behavior; no full determinism claim;
+- pinned plan behavior on retry and restore with edited files, and held/rechecked behavior across drain;
+- OMP MCP residual either eliminated by a verified control or explicitly documented as inherited;
+- a versioned plan/hash and a tested upgrade/rollback path, including old-reader fail-closed behavior;
+- no real model, no external calls, and no live-state mutation in the evidence run;
+- a clear statement that Cafe-only is not a sandbox.
+
+Still open, to be resolved with evidence rather than assumption:
+
+- the exact required capability set for Pi and OMP;
+- whether Pi's exact tested major behaves like the observed package/tool documentation;
+- whether OMP 19.4 CLI matches the 18.17 source observations for `--no-extensions`, `--no-skills`, package sub-capabilities, and MCP;
+- whether OMP has any supported per-run MCP control that does not mutate configuration;
+- whether `--trusted-extension` is usable on the exact OMP runtime (considered, not relied on);
+- whether the first slice can be Cafe-only for both runtimes or only for one;
+- whether any later declaration knob is warranted by a concrete required capability.
+
+This draft commits no flag beyond the observed table, no wire field, no new default, and no policy knob. The next step is the spike: exact-runtime canaries, the package/network guard, the capability inventory, and the applied-plan behavior. Not a production launch change.

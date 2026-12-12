@@ -285,7 +285,7 @@ retention:
 
 **在线数据库备份。** 对话记录以 SQLite（`cafe.db`）为准。`sessions/` 下的 JSONL 是单向导出，可用于阅读和搜索日志。[存储决策](https://github.com/blrbiran/cafe/blob/main/docs/adr/0003-threads-in-jsonl-metadata-in-sqlite.md)
 
-在要备份的机器上运行 `cafe daemon backup --to /path/to/cafe-backup.db`。命令对本机 `CAFE_HOME` 取一致快照，包含快照时已经提交到 SQLite 预写日志（WAL）的数据，daemon 可以继续运行。请在 Home 之外或其 `backups` 下的已有目录选择一个新文件名。macOS 和 Linux 的目标文件系统须支持私有文件权限和硬链接。副本可独立打开。附件、配置、Connector 状态及密钥仍是 Home 下的独立文件。[备份细节](https://github.com/blrbiran/cafe/blob/main/docs/superpowers/specs/2026-12-12-cafe-online-backup-design.md)
+在要备份的机器上运行 `cafe daemon backup --to /path/to/cafe-backup.db`。命令对本机 `cafe.db` 取一致快照，包含快照时已经提交到 SQLite 预写日志（WAL）的数据，daemon 可以继续运行。不要只复制运行中的 `cafe.db`：副本可能正常打开，却缺少最近写入的数据。请在 Home 之外或其 `backups` 下的已有目录选择一个新文件名。macOS 和 Linux 的目标文件系统须支持私有文件权限和硬链接。副本可独立打开。附件、配置、Connector 状态及密钥仍是 Home 下的独立文件。[备份细节](https://github.com/blrbiran/cafe/blob/main/docs/superpowers/specs/2026-12-12-cafe-online-backup-design.md)
 
 **版本升级与回退。** 同一协议代的受控升级可用 `cafe update apply --file <release.tgz>`。升级器会先排空并停 daemon，备份本机数据库，再启动新版本。回退前会检查旧版本能否打开磁盘上的数据库。[升级器说明](https://github.com/blrbiran/cafe/blob/main/docs/specs/v4-2-update-rollback.md) · [跨协议升级与恢复](#跨协议升级)
 
