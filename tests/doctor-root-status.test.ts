@@ -43,6 +43,19 @@ it("health exposes the same Hub expectation before and after a verified uplink i
   expect(await health()).toMatchObject({ isRoot: false, rootOnline: false, rootExpected: true });
 });
 
+it("Web Settings health does not warn before this daemon expects a Hub", async () => {
+  const daemon = await startDaemon("doctor-root-expected", { config: { discovery: false } });
+  cleanup.push(daemon.stop);
+  const root = async () => {
+    const response = await fetch(`http://${daemon.addr}/api/doctor`);
+    expect(response.status).toBe(200);
+    return (await response.json()).checks.find((check: { name: string }) => check.name === "root");
+  };
+  expect(await root()).toEqual({ name: "root", level: "ok", detail: "this machine only; local agents can talk without a hub" });
+  daemon.daemon.rootAddresses.connected("remembered:4777");
+  expect(await root()).toMatchObject({ level: "warn", detail: expect.stringContaining("hub unreachable") });
+});
+
 describe("doctor Hub status (#384)", () => {
   it("is neutral for a verified standalone daemon and offers an optional hub setup", async () => {
     const check = await rootCheck({ expected: false });

@@ -7576,6 +7576,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       knownMachines: known.length,
       router: { configured: this.config.router.model, loading: this.routerLoading !== undefined, runningName: this.router.name, runningModel: this.routerModel, lastError: this.lastRouterError },
       rootOnline: this.rootOnline,
+      rootExpected: this.expectsRoot(),
       configuredRoot: this.config.root,
       pending: this.runtimeConfig().pending,
       webStale,

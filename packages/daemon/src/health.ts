@@ -50,6 +50,7 @@ export interface DoctorSnapshot {
     lastError?: string;
   };
   rootOnline: boolean;
+  rootExpected: boolean;
   configuredRoot?: string;
   /** `runtimeConfig().pending`: saved-but-not-applied config keys and how each applies. */
   pending: Array<{ key: string; mode: "restart-required" | "hot" | string }>;
@@ -132,7 +133,8 @@ export function machineChecks(snap: DoctorSnapshot): Check[] {
 
   if (snap.isRoot) checks.push({ name: "root", level: "ok", detail: "this machine is the hub" });
   else if (snap.rootOnline) checks.push({ name: "root", level: "ok", detail: `hub ${snap.configuredRoot ?? "discovered"} online` });
-  else checks.push({ name: "root", level: "warn", detail: "hub offline; cross-machine orders use direct links", next: "cafe root test" });
+  else if (!snap.rootExpected) checks.push({ name: "root", level: "ok", detail: "this machine only; local agents can talk without a hub" });
+  else checks.push({ name: "root", level: "warn", detail: "hub unreachable; cross-machine orders use direct links", ...(snap.configuredRoot ? { next: "cafe root test" } : {}) });
 
   const restart = snap.pending.filter((p) => p.mode === "restart-required");
   const hot = snap.pending.filter((p) => p.mode === "hot");

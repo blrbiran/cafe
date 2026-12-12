@@ -12,7 +12,7 @@ const tls = (over: Partial<TlsSnapshot> = {}): TlsSnapshot => ({ mode: "tls", po
 
 const snap = (over: Partial<DoctorSnapshot> = {}): DoctorSnapshot => ({
   host: "root", isRoot: true, knownMachines: 1,
-  router: { loading: false, runningName: "rules" }, rootOnline: true,
+  router: { loading: false, runningName: "rules" }, rootOnline: true, rootExpected: false,
   pending: [], webStale: false, webBuildBehind: false, waitingCopies: [], artifacts: { missing: [], orphanFiles: 0, orphanBytes: 0 },
   tls: tls(), legacyHosts: [], refusals: [], failedBaristas: [], offlineMachines: [], refusedForgetMs: 24 * 3_600_000, now: 1_800_000_000_000,
   ...over,
