@@ -287,14 +287,14 @@ export async function ownDaemonRunning(): Promise<boolean> {
 }
 
 /** True when a daemon answers on this home's port; throws if it belongs to another home. */
-export async function assertNotForeign(home: string, scope: "current-target" | "local-preview" = "current-target", localPort?: number): Promise<boolean> {
+export async function assertNotForeign(home: string, scope: "current-target" | "local-preview" = "current-target", localPort?: number, expectedPid?: number): Promise<boolean> {
   const preview = scope === "local-preview";
   const target = preview ? daemonHttpUrl(`127.0.0.1:${localPort ?? loadConfig(home).port}`) : base();
   // The preview checks the local listener, not the target a shell token may authorize.
   const h = await probeHealth(target, preview ? "" : process.env.CAFE_TOKEN);
   if (!h) return false;
   assertHealthIsMine(h, home, target);
-  return true;
+  return expectedPid === undefined || expectedPid === h.pid;
 }
 
 /** The daemon is on this machine (its directories are ours), not a remote CAFE_DAEMON. */

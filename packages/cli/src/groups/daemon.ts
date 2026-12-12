@@ -181,7 +181,7 @@ daemon
     // job that belongs to another Home, or cannot be read back, stops the command here.
     const localPort = loadConfig(f.cafeHome).port;
     const localBase = `http://127.0.0.1:${localPort}`;
-    const runningHere = () => assertNotForeign(f.cafeHome, "local-preview", localPort);
+    const runningHere = (expectedPid?: number) => assertNotForeign(f.cafeHome, "local-preview", localPort, expectedPid);
     await (await import("../service.ts")).installManagedService(f, {
       verifyRunning: runningHere,
       shutdown: async () => {

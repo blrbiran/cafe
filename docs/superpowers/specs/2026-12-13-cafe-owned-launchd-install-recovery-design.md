@@ -1,0 +1,23 @@
+# Owned launchd install recovery (#386)
+
+Extend the existing install compensation to an installed macOS definition when a replacement bootstrap fails and launchd confirms the candidate is absent. Apply the same recovery to an installed but unloaded definition. This is the first old-job case of the [install recovery contract](../../specs/cafe-service-install-recovery.md). A known previous service should not be lost when trying to install a new one.
+
+## Evidence and writes
+
+- Hold the existing per-label lock for the entire operation. Before requesting shutdown, observe the job and capture the previously installed definition as an exact file image. Record whether launchd had it loaded and whether it was running. An installed but unloaded file is distinct from an absent definition and from a loaded job with no PID. Reject foreign and unreadable jobs and preserve the existing Home endpoint check.
+- A loaded job is not the same as an enabled job. Re-read the manager and exact old file at the unload boundary, before changing the Home. Stop the verified local listener if it answers, and unload the verified owned job before writing Root mode. A failure to unload an old job never writes new config or definition. If its manager state can be proved unchanged after a failed stop, check or resume it as originally running; an uncertain state needs recovery. Do not claim a previously idle loaded job was recreated when bootstrapping it would start it.
+- Take the configured role pre-image under the writer lease. With launchd affirmatively absent, write the replacement atomically as an unshared regular file with the old file mode (or 0644 for a fresh definition). Keep the candidate identity, mode, and bytes from its staged file. Release the writer lease to bootstrap. Recheck absence and the exact candidate immediately before doing so.
+- If no candidate is loaded, recover under the writer lease. Verify exact config and definition images before changing either. Restore config first, then prior definition bytes and mode (a new inode is expected), or remove only a verified fresh candidate. If the candidate write never happened, preserve the original definition without rewriting it. If a candidate is loaded, its state is ambiguous, or an input file changed, do not stop or replace it; report `service_install_recovery_required` and keep the primary error.
+- Keep the job lock and release the writer lease before restoring activation. Recheck absence and the restored image before starting a previously active job. Verify launchd ownership, active PID and the expected Home's matching health PID with a bounded wait. On uncertainty report the component that was not restored. An unloaded definition stays unloaded, a previously loaded idle job may need manual start, and a displaced standalone process is explicitly left stopped.
+
+## Incomplete recovery
+
+If compensation cannot finish, save any displaced original images in a new private directory under the verified Home, with 0600 files and an original-mode manifest. Print the directory only, never contents. A competing config edit is retained and blocks activation of the restored job. The check covers observed edits; it is not a lock against arbitrary editors. A process killed before it can report or retain snapshots remains outside this contract.
+
+## Alternatives and release
+
+Restoring only `mode` leaves the previous launchd job down and may race a writer. Moving the Home check or activating the new mode after bootstrap starts the wrong configuration. Reuse the existing locks, Home checks, and platform manager readback for compensation. Avoid a second service controller or an unverified fallback across managers. Recovery after the installer process is killed, systemd partial enable, candidate already loaded, and the #332 automatic managed rollback matrix all need separate evidence. No deployment-wide guarantees follow from this slice.
+
+## Acceptance
+
+Use real temporary config and definition files with a deterministic manager runner. Cover an actively loaded old definition, an installed unloaded old definition, failure before writing the candidate, changed config or definition, candidate partially loaded, and failure to restore or start the old job. Verify old bytes, mode, manager state, health, primary error and explicit degraded outcome. Keep successful replacement and preview behavior. Repeat the supported failure path with a unique native launchd label and disposable Home if the user manager is available. Apply the same restriction to the verification, so no real service is replaced as part of the probe.

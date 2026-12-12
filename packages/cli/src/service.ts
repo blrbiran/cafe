@@ -1,7 +1,8 @@
-import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { lockServiceJob, observeServiceJob, safeAccountHome, serviceJob, type ServiceJobObservation, type ServiceJobOptions, type ServiceJobRunner } from "./service-job.ts";
+import { lockServiceJob, observeServiceJob, safeAccountHome, serviceJob, type LockedServiceJob, type ServiceJobObservation, type ServiceJobOptions, type ServiceJobRunner } from "./service-job.ts";
+import { assertFileImage, readFileImage, replaceFileImage, type FileImage } from "../../daemon/src/proc/file-image.ts";
 import { CliError } from "./errors.ts";
 import { configPath, loadConfig, replaceConfigBytes, saveConfig } from "../../daemon/src/config.ts";
 import { acquireDaemonLease } from "./maintenance-lock.ts";
@@ -203,94 +204,176 @@ export function assertServiceInstallable(f: ServiceFile, opts: ServiceJobOptions
   return observation;
 }
 
-function installConfigImage(path: string): ConfigImage {
-  let fd: number;
+type InstallHooks = { verifyRunning: (expectedPid?: number) => Promise<boolean>; shutdown: () => Promise<void>; waitStopped: () => Promise<void>; root?: boolean };
+
+function setInstallRoot(home: string, prior: FileImage | undefined): FileImage | undefined {
+  const config = loadConfig(home);
+  return config.mode === "root" ? undefined : saveConfig({ ...config, mode: "root" }, home, () => assertFileImage(configPath(home), prior));
+}
+
+type ConfigChange = { prior: FileImage | undefined; written?: FileImage };
+
+/** Compare both files before modifying either; never restore a definition over the new role. */
+function restoreUnloadedInstall(locked: LockedServiceJob, home: string, prior: FileImage | undefined, candidate: FileImage | undefined, config: ConfigChange | undefined) {
+  const release = acquireDaemonLease(home);
   try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
-  }
-  try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.nlink !== 1) throw new Error("config.yml must be a regular, unshared file");
-    return { bytes: readFileSync(fd), mode: stat.mode & 0o777, dev: stat.dev, ino: stat.ino };
+    const path = configPath(home);
+    const current = candidate ?? prior;
+    const unloaded = () => locked.requireUnloadedLaunchd(current);
+    unloaded();
+    if (config) assertFileImage(path, config.written ?? config.prior);
+    let restoredConfig = config?.prior;
+    if (config?.written) {
+      const check = () => { unloaded(); assertFileImage(path, config.written); };
+      if (config.prior) restoredConfig = replaceConfigBytes(home, config.prior.bytes, config.prior.mode, check);
+      else { check(); rmSync(path); }
+    }
+    const checkConfig = () => { if (config) assertFileImage(path, restoredConfig); };
+    const check = () => { unloaded(); checkConfig(); };
+    let definition = prior;
+    if (candidate) {
+      if (prior) definition = replaceFileImage(locked.job.file, prior.bytes, prior.mode, check);
+      else { check(); rmSync(locked.job.file); }
+    }
+    return { definition, checkConfig };
   } finally {
-    closeSync(fd);
+    release();
   }
 }
 
-type ConfigImage = { bytes: Buffer; mode: number; dev: number; ino: number } | undefined;
-
-function assertInstallConfig(path: string, expected: ConfigImage): void {
-  const current = installConfigImage(path);
-  if (!current && !expected) return;
-  if (!current || !expected || current.ino !== expected.ino || current.dev !== expected.dev ||
-      current.mode !== expected.mode || !current.bytes.equals(expected.bytes)) {
-    throw new Error("config.yml changed during installation; its current contents were kept");
-  }
-}
-
-function restoreInstallConfig(home: string, path: string, prior: ConfigImage, written: NonNullable<ConfigImage>): void {
-  const unchanged = () => assertInstallConfig(path, written);
-  if (prior) {
-    replaceConfigBytes(home, prior.bytes, prior.mode, unchanged);
-  } else {
-    unchanged();
-    rmSync(path);
-  }
-}
-
-/** Install under the job lock. A proven unloaded first launch can be rolled back without stopping a job. */
-export async function installManagedService(
-  f: ServiceFile,
-  hooks: { verifyRunning: () => Promise<boolean>; shutdown: () => Promise<void>; waitStopped: () => Promise<void>; root?: boolean },
-  opts: ServiceJobOptions = {},
-): Promise<void> {
-  const job = jobFor(f, opts)!;
-  const { locked, release } = lockServiceJob(job, opts);
+/** Retain displaced originals privately if the checked restoration cannot complete. */
+function retainInstallPreimages(home: string, definition: FileImage | undefined, config: FileImage | undefined): string {
+  if (!definition && !config) return "";
   try {
-    const initialJob = locked.inspect(f.cafeHome);
-    requireInstallable(initialJob);
-    const wasRunning = await hooks.verifyRunning();
+    const dir = mkdtempSync(join(home, "install-recovery-"));
+    const modes: Record<string, number> = {};
+    for (const [name, image] of [["service.plist", definition], ["config.yml", config]] as const) {
+      if (!image) continue;
+      writeFileSync(join(dir, name), image.bytes, { flag: "wx", mode: 0o600 });
+      modes[name] = image.mode;
+    }
+    writeFileSync(join(dir, "modes.json"), JSON.stringify(modes), { flag: "wx", mode: 0o600 });
+    return `\nPrevious files saved privately in ${dir}.`;
+  } catch {
+    return "\nCould not retain a complete private copy of the previous files.";
+  }
+}
+
+async function verifyRestoredJob(locked: LockedServiceJob, home: string, hooks: InstallHooks): Promise<void> {
+  const deadline = Date.now() + 5000;
+  do {
+    const state = locked.inspect(home);
+    if (state.kind !== "owned" || !state.loaded) throw new Error("the previous job was not loaded after restoration");
+    if (state.active && state.mainPid && await hooks.verifyRunning(state.mainPid)) return;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  } while (Date.now() < deadline);
+  throw new Error("the previous job did not confirm its Health PID after restoration");
+}
+
+async function installLaunchd(f: ServiceFile, locked: LockedServiceJob, initial: ServiceJobObservation, hooks: InstallHooks): Promise<void> {
+  const prior = readFileImage(f.file);
+  if (Boolean(prior) !== (initial.kind === "owned")) throw new Error("the service definition changed before installation");
+  const home = f.cafeHome;
+  const path = configPath(home);
+  const preflightConfig = hooks.root ? readFileImage(path) : undefined;
+  const wasRunning = await hooks.verifyRunning();
+  // The job can begin serving during the Health read; refresh before classifying it as standalone.
+  const observed = locked.inspect(home);
+  requireInstallable(observed);
+  assertFileImage(f.file, prior);
+  const old = observed.kind === "owned" ? observed : undefined;
+  if (wasRunning && old?.active) {
+    if (!old.mainPid || !(await hooks.verifyRunning(old.mainPid))) throw new Error("the listening daemon could not be bound to the installed job");
+    const current = locked.inspect(home);
+    if (current.kind !== "owned" || !current.active || current.mainPid !== old.mainPid) throw new Error("the installed job changed during the listener check");
+    assertFileImage(f.file, prior);
+  }
+  let stopped = false;
+  let config: ConfigChange | undefined;
+  let candidate: FileImage | undefined;
+  const checkCandidateConfig = () => { if (config) assertFileImage(path, config.written ?? config.prior); };
+  try {
     if (wasRunning) {
       await hooks.shutdown();
       await hooks.waitStopped();
+      stopped = true;
     }
-    const path = configPath(f.cafeHome);
-    let prior: ConfigImage;
-    let written: ConfigImage;
+    // Unload before changing the role, so a still-loaded old job cannot inherit candidate config.
+    locked.unloadLaunchdForInstall(home, prior);
+    const release = acquireDaemonLease(home);
+    try {
+      locked.requireUnloadedLaunchd(prior);
+      if (hooks.root) {
+        assertFileImage(path, preflightConfig);
+        config = { prior: preflightConfig, written: setInstallRoot(home, preflightConfig) };
+      }
+      candidate = replaceFileImage(f.file, Buffer.from(f.content), prior?.mode ?? 0o644, () => {
+        locked.requireUnloadedLaunchd(prior);
+        checkCandidateConfig();
+      });
+    } finally {
+      release();
+    }
+    locked.bootstrapUnloadedLaunchd(candidate, checkCandidateConfig);
+  } catch (error) {
+    const primary = (error as Error).message;
+    let outcome: string;
+    try {
+      const stillLoaded = !candidate && !config && old?.loaded ? locked.inspect(home) : undefined;
+      if (stillLoaded?.kind === "owned" && stillLoaded.loaded) {
+        assertFileImage(f.file, prior);
+        if (!old?.active && stillLoaded.active) throw new Error("the previously idle job is now running");
+        if (old?.active) {
+          if (!stillLoaded.active) locked.start(home);
+          await verifyRestoredJob(locked, home, hooks);
+        }
+        outcome = "The previous definition and job were kept.";
+      } else {
+        const { definition, checkConfig } = restoreUnloadedInstall(locked, home, prior, candidate, config);
+        if (old?.active && definition) {
+          try {
+            locked.bootstrapUnloadedLaunchd(definition, checkConfig);
+            await verifyRestoredJob(locked, home, hooks);
+            assertFileImage(f.file, definition);
+            checkConfig();
+          } catch (err) {
+            throw new Error(`previous definition and config restored; could not verify the restarted job: ${(err as Error).message}`);
+          }
+          outcome = "The previous definition and config were restored; the job is running.";
+        } else if (old?.loaded) {
+          throw new Error("previous definition and config restored; the previously loaded idle job was left unloaded to avoid starting it");
+        } else {
+          outcome = prior ? "The previous definition and config were restored; the job remains unloaded." : "The failed installation was removed.";
+        }
+      }
+    } catch (recoveryError) {
+      const backup = retainInstallPreimages(home, candidate ? prior : undefined, config?.written ? config.prior : undefined);
+      throw new CliError("service_install_recovery_required", `${primary}\nRecovery incomplete: ${(recoveryError as Error).message}${backup}\nnext: check the job and config before retrying`);
+    }
+    const next = stopped && !old?.active ? `\nnext: the previous standalone daemon was stopped; run cafe daemon ${prior ? "run" : "start"} to start it again` : "";
+    throw new CliError("service_install_failed", `${primary}\n${outcome}${next}`);
+  }
+}
+
+/** Install under the job lock and check ownership before stopping a process or changing files. */
+export async function installManagedService(f: ServiceFile, hooks: InstallHooks, opts: ServiceJobOptions = {}): Promise<void> {
+  const job = jobFor(f, opts)!;
+  const { locked, release } = lockServiceJob(job, opts);
+  try {
+    const initial = locked.inspect(f.cafeHome);
+    requireInstallable(initial);
+    if (f.platform === "darwin") return await installLaunchd(f, locked, initial, hooks);
+    if (await hooks.verifyRunning()) {
+      await hooks.shutdown();
+      await hooks.waitStopped();
+    }
     const writer = acquireDaemonLease(f.cafeHome);
     try {
-      if (hooks.root) {
-        prior = installConfigImage(path);
-        const config = loadConfig(f.cafeHome);
-        if (config.mode !== "root") {
-          written = saveConfig({ ...config, mode: "root" }, f.cafeHome, () => assertInstallConfig(path, prior));
-        }
-      }
+      if (hooks.root) setInstallRoot(f.cafeHome, readFileImage(configPath(f.cafeHome)));
     } finally {
-      writer(); // The native manager must be able to start the new writer.
+      writer();
     }
-    try {
-      locked.install(f.cafeHome, f);
-    } catch (error) {
-      const primary = (error as Error).message;
-      if (initialJob.kind !== "absent" || f.platform !== "darwin") throw error;
-      try {
-        const stopped = acquireDaemonLease(f.cafeHome);
-        try {
-          locked.removeUnloadedLaunchdCandidate(f);
-          if (written) restoreInstallConfig(f.cafeHome, path, prior, written);
-        } finally {
-          stopped();
-        }
-      } catch (recoveryError) {
-        throw new CliError("service_install_recovery_required", `${primary}\nRecovery incomplete: ${(recoveryError as Error).message}\nnext: check the job and config before retrying`);
-      }
-      const next = wasRunning ? "\nnext: the previous daemon was stopped; run cafe daemon start to start it again" : "";
-      throw new CliError("service_install_failed", `${primary}\nThe failed installation was removed.${next}`);
-    }
+    locked.install(f.cafeHome, f);
   } finally {
     release();
   }

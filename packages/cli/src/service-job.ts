@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { assertFileImage, type FileImage } from "../../daemon/src/proc/file-image.ts";
 import { acquireSidecarLock } from "../../daemon/src/writer-lease.ts";
 
 /**
@@ -83,7 +84,7 @@ export const defaultRunner: ServiceJobRunner = (cmd) => {
 
 export type ServiceJobObservation =
   | { kind: "absent"; job: ServiceJobIdentity; detail: string }
-  | { kind: "owned"; job: ServiceJobIdentity; home: string; detail: string; enabled: boolean; active: boolean; mainPid?: number; node?: string; path?: string; bin?: string }
+  | { kind: "owned"; job: ServiceJobIdentity; home: string; detail: string; loaded: boolean; enabled: boolean; active: boolean; mainPid?: number; node?: string; path?: string; bin?: string }
   | { kind: "foreign"; job: ServiceJobIdentity; home?: string; detail: string }
   | { kind: "unknown"; job: ServiceJobIdentity; detail: string; standaloneLinux?: true };
 
@@ -387,7 +388,7 @@ export function observeServiceJob(job: ServiceJobIdentity, cafeHome: string, run
     if (disk.kind === "missing") return { kind: "absent", job, detail: "no definition file and the manager reports no job" };
     if (!disk.home) return { kind: "unknown", job, detail: "the definition file does not name a CAFE_HOME" };
     if (!sameHome(disk.home, cafeHome)) return { kind: "foreign", job, home: disk.home, detail: `the installed job belongs to ${disk.home}` };
-    return { kind: "owned", job, home: disk.home, detail: "installed but not loaded", enabled: false, active: false, node: disk.node, path: disk.path, bin: disk.bin };
+    return { kind: "owned", job, home: disk.home, detail: "installed but not loaded", loaded: false, enabled: false, active: false, node: disk.node, path: disk.path, bin: disk.bin };
   }
 
   if (manager.drift) return { kind: "unknown", job, detail: "the manager has not reloaded the definition on disk or has drop-ins" };
@@ -420,7 +421,7 @@ export function observeServiceJob(job: ServiceJobIdentity, cafeHome: string, run
   }
   if (job.platform === "linux" && manager.path !== disk.path) return { kind: "unknown", job, detail: "the loaded PATH differs from the definition file" };
   return {
-    kind: "owned", job, home: disk.home, detail: "the definition and the manager agree",
+    kind: "owned", job, home: disk.home, detail: "the definition and the manager agree", loaded: true,
     enabled: manager.enabled, active: manager.active, mainPid: manager.mainPid,
     node: manager.node ?? disk.node, path: manager.path ?? disk.path, bin: manager.bin ?? disk.bin,
   };
@@ -439,7 +440,9 @@ export interface LockedServiceJob {
   readonly job: ServiceJobIdentity;
   inspect(cafeHome: string): ServiceJobObservation;
   install(cafeHome: string, definition: { file: string; content: string }): void;
-  removeUnloadedLaunchdCandidate(definition: { file: string; content: string }): void;
+  unloadLaunchdForInstall(cafeHome: string, expected: FileImage | undefined): void;
+  requireUnloadedLaunchd(expected: FileImage | undefined): void;
+  bootstrapUnloadedLaunchd(expected: FileImage, beforeBootstrap?: () => void): void;
   uninstall(cafeHome: string): boolean;
   start(cafeHome: string): "started" | "absent";
   retarget(cafeHome: string, definition: { file: string; content: string }): "retargeted" | "absent";
@@ -482,6 +485,12 @@ export function lockServiceJob(job: ServiceJobIdentity, opts: ServiceJobOptions 
       throw new Error(`service_stop_unverified: ${job.label} is still visible; ${job.file} was kept`);
     }
   };
+  const requireUnloadedLaunchd = (expected: FileImage | undefined) => {
+    if (job.platform !== "darwin" || readManager(job, runner).kind !== "absent") {
+      throw new Error("cannot prove the launchd job is unloaded");
+    }
+    assertFileImage(job.file, expected);
+  };
   const restart = (active: boolean, enabled: boolean) => {
     if (job.platform === "darwin") run(["launchctl", "kickstart", `${job.domain}/${job.label}`]);
     else if (active) run(["systemctl", "--user", "restart", job.label]);
@@ -510,14 +519,18 @@ export function lockServiceJob(job: ServiceJobIdentity, opts: ServiceJobOptions 
       }
       run(["systemctl", "--user", "enable", "--now", job.label]);
     },
-    removeUnloadedLaunchdCandidate(definition) {
-      if (job.platform !== "darwin" || definition.file !== job.file || readManager(job, runner).kind !== "absent") {
-        throw new Error("cannot prove the candidate job is unloaded");
-      }
-      const disk = readDisk(job);
-      if (disk.kind === "missing") return;
-      if (disk.kind !== "ok" || disk.raw !== definition.content) throw new Error("the candidate definition changed during installation");
-      rmSync(job.file);
+    unloadLaunchdForInstall(cafeHome, expected) {
+      if (job.platform !== "darwin") throw new Error("expected a launchd job");
+      const before = requireOwned(cafeHome);
+      assertFileImage(job.file, expected);
+      if (before?.loaded) unloadLaunchd();
+      requireUnloadedLaunchd(expected);
+    },
+    requireUnloadedLaunchd,
+    bootstrapUnloadedLaunchd(expected, beforeBootstrap) {
+      requireUnloadedLaunchd(expected);
+      beforeBootstrap?.();
+      run(["launchctl", "bootstrap", job.domain, job.file]);
     },
     uninstall(cafeHome) {
       const before = requireOwned(cafeHome);

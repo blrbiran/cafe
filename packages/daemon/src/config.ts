@@ -1,7 +1,8 @@
-import { closeSync, fchmodSync, fstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { readFileSync, realpathSync, existsSync } from "node:fs";
+import { replaceFileImage } from "./proc/file-image.ts";
 import { hostname, homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { parse, stringify } from "yaml";
 import { z } from "zod";
 import { DEFAULT_PORT } from "@cafe/protocol";
@@ -259,25 +260,7 @@ export function readConfigForDisplay(home: string): z.infer<typeof DisplayConfig
 }
 
 export function replaceConfigBytes(home: string, bytes: Buffer, mode: number, beforeReplace?: () => void) {
-  mkdirSync(home, { recursive: true });
-  const path = configPath(home);
-  const tmp = `${path}.tmp-${randomUUID()}`;
-  const fd = openSync(tmp, "wx", 0o600);
-  try {
-    let stat;
-    try {
-      writeFileSync(fd, bytes);
-      fchmodSync(fd, mode);
-      stat = fstatSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-    beforeReplace?.();
-    renameSync(tmp, path);
-    return { bytes, mode, dev: stat.dev, ino: stat.ino };
-  } finally {
-    rmSync(tmp, { force: true });
-  }
+  return replaceFileImage(configPath(home), bytes, mode, beforeReplace);
 }
 
 export function saveConfig(cfg: CafeConfig, home = cafeHome(), beforeReplace?: () => void) {
