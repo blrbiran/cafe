@@ -264,6 +264,18 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 120 — 路由判据、显式延期与 Notice 评审
+
+- **接手。** 先核对工作树、`main...origin/main` 和运行端版本。外部台账只读，实查 21 条开放、0 个结构错误、203 条 W278。维护者补配套归档并保留指针。源码协议 7，普通启动仍到 schema 12，可读上限 13。[规格](../superpowers/specs/2026-12-13-cafe-routing-admission-design.md) · [计划](../superpowers/plans/2026-12-13-cafe-routing-admission.md)
+- **#333 建议登记可复测切片，保持开放。** 空频道列出可达备选，CLI 不按字母序指定别队。相同文字匹配下使用等待和容量，保留明确职责、团队前门和显式地址。未知任务、独立问候和中文缩写继续走有界兜底。移除试验性的失败枚举和全局汉字别名，保护混版复制和主题分词。离线评测核对精确收件人和逐人正文。中文语义命中、评估真实模型和统计率分母仍待独立证据。
+- **#331 建议登记结构化降级，保留真实模型复测。** 模型广播、截断目标、拒绝分片会记录原因，比较题不会被私拆，完整中文机械分片有回归。统计只数近期 Thread 的当前轮降级。弃权保持零投递，畸形输出明确走已有回退。全量率指标和真实模型得分仍缺。
+- **#332 保持部分解决。** 比较了现有 negotiated 与 legacy ACK 行为。现有 reducer 和 receipt 已够用，移除了重复谓词和覆盖用例，不引入第二份记录。继续关闭 `local-collection-v1` 广告。原生托管自动回退、混版被动复制、升级前 owner 备份恢复按 Round 119 持续。
+- **#304 建议先登记同 Host 显式延期。** Pi/OMP 在一个仍开放、已确认、有受保护投递凭证的单目标 Order 上，通过 `cafe_reply({finalResult: true, resultPending: true, text})` 显式声明。Owner 复用现有终答和报告路径，旧 daemon 用能力检查拒绝。结果状态与关单状态分开，匹配终答和报告时同事务落最新轮投影。同内容重试不增事件，异文冲突，取消先提交则拒绝。测试覆盖 TLS 接纳引用、回复回执丢失、重启、后续轮隔离。成员用原始 ID 补报。跨 Host 发起、作为子任务延期、自动调度和关单后撤销仍待设计。
+- **#392 只评审设计。** 忙时追加到预检挑中的 exact open Order，闲时沿用 Notice Order。两条路径的提交点都重新核对预检时的 Order，重试保持原分支。候选协议 8/schema 14，需覆盖 12 和 13 的同步升级、旧包拒写和复制缺口恢复，再重写实施计划。[评审后的规格](../superpowers/specs/2026-12-12-cafe-busy-thread-notice-design.md)
+- **续做顺序。** #386 旧 loaded 作业失败的联合恢复、#341 真实旧会话、#293/#347/#344 的现场取证、#335 物理重启与目录替换、#365/#381 SSH 双 Host、#376 授权闭库副本按 Round 119。#319 没有新增 B2 证据。#329/#378 和 #348 保留现有取舍，#350 先测前门的真实占用。不要把合成测试当现场验收。
+
+- **验证与运行。** 首轮全量发现独立问候被误拒、旧结果形状多出 `resultPending: false`。已保留问候的有界路由并恢复旧结果形状。最终 `CAFE_TEST_RERUN=0 npm test -- --maxWorkers=2` 为 380 个文件、2,430 通过、2 跳过。严格离线路由 148/148、零不稳定，typecheck、Web 检查与构建、`git diff --check` 通过。离线实包冒烟运行了已安装 Pi/OMP 的只读探针，Discord 外部运行时跳过。实包探针未重跑延期业务流程，使用 Pi 扩展与明文/TLS 集成测试验证。重启本机 daemon 后核对进程、协议 7、schema 12、`explicit-defer-v1` 已广告、`local-collection-v1` 仍关闭，Web 文件逐字节与构建一致。未调用付费模型或发布 npm。
+
 ### Round 119 — 同机收集写入边界、运行时复测与路由
 
 - **接手。** 先核对工作树、远端跟踪引用与运行端。外部台账只读，实查 21 条开放、0 个结构错误、202 条 W278。由维护者补配套归档并保留指针。源码协议 7，daemon 启动迁移目标 12、可读上限 13。运行版本另查 `/api/health`。
