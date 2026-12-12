@@ -1,4 +1,9 @@
+import { execFile } from "node:child_process";
+import { resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
+import { orderReplyView } from "@cafe/protocol";
 import { keepAlive } from "@cafe/protocol/client";
 import { FAST, barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 
@@ -34,6 +39,67 @@ describe("fan-out wait policy (#39)", () => {
     const skipped = events.filter((e) => e.event.type === "order.declined" && e.event.unavailable);
     expect(skipped.map((e) => (e.event as { agentId: string }).agentId)).toContain(silent.rec.agentId);
     expect(skipped.map((e) => (e.event as { reason?: string }).reason)).toEqual(["skipped: another Barista answered first"]);
+  });
+
+  it.each([
+    { mode: "omitted", flags: [], collect: undefined, answers: ["quick"] },
+    { mode: "any", flags: ["--collect", "any"], collect: "any", answers: ["quick"] },
+    { mode: "all", flags: ["--collect", "all"], collect: "all", answers: ["quick", "slow"] },
+  ])("preserves CLI collect intent ($mode) with legacy settlement", async ({ flags, collect, answers }) => {
+    const graceMs = 60;
+    const d = await startDaemon("collect-ingress", { mode: "root", timing: { ...FAST, graceMs } });
+    cleanup.push(d.stop);
+    let acknowledgeSlow!: () => void;
+    let releaseSlow!: () => void;
+    const slowAck = new Promise<void>((resolve) => { acknowledgeSlow = resolve; });
+    const held = new Promise<void>((resolve) => { releaseSlow = resolve; });
+    const fast = await barista(d.addr, identity("fast"), async (h) => {
+      await h.ack();
+      await slowAck;
+      await h.reply("quick");
+    });
+    cleanup.push(() => fast.client.close());
+    const slow = await barista(d.addr, identity("slow"), async (h) => {
+      await h.ack();
+      acknowledgeSlow();
+      await held;
+      if (collect === "all") await h.reply("slow");
+    });
+    cleanup.push(() => slow.client.close());
+    cleanup.push(() => {
+      acknowledgeSlow();
+      releaseSlow();
+    });
+    const { stdout } = await promisify(execFile)(process.execPath, [
+      resolve(import.meta.dirname, "../packages/cli/bin/cafe.js"),
+      "--json", "ask", "--async", "--broadcast", ...flags, "collect test",
+    ], { env: { ...process.env, CAFE_HOME: d.home, CAFE_DAEMON: d.addr, CAFE_TOKEN: "t0k" } });
+    const { threadId, orderId } = JSON.parse(stdout) as { threadId: string; orderId: string };
+    const file = d.daemon.thread(threadId)!.meta.file;
+    const readEvents = () => d.daemon.store.readOrderEvents(file, orderId);
+    const created = readEvents().find(({ event }) => event.type === "order.created")?.event;
+    if (created?.type !== "order.created") throw new Error("missing Order creation");
+    expect(Object.hasOwn(created.order, "collect")).toBe(collect !== undefined);
+    expect(created.order.collect).toBe(collect);
+
+    if (collect === "all") {
+      await waitFor(() => readEvents().some(({ event }) => orderReplyView(event)?.text === "quick"));
+      await delay(3 * graceMs);
+      expect(readEvents().some(({ event }) => event.type === "order.closed")).toBe(false);
+      releaseSlow();
+    }
+    await waitFor(() => !!d.daemon.closingEvent(threadId, orderId));
+    const events = readEvents();
+    const closeAt = events.findIndex(({ event }) => event.type === "order.closed");
+    expect(events[closeAt]?.event).toEqual(expect.objectContaining({ type: "order.closed", status: "done" }));
+    const beforeClose = events.slice(0, closeAt);
+    expect(beforeClose.flatMap(({ event }) => {
+      const reply = orderReplyView(event);
+      return reply?.final ? [reply.text] : [];
+    })).toEqual(answers);
+    expect(beforeClose.flatMap(({ event }) => event.type === "order.declined" && event.skipped ? [event.reason] : [])).toEqual(
+      collect === "all" ? [] : ["skipped: another Barista answered first"],
+    );
   });
 
   // #101: the skip is audit-worthy, but booking it as a *decline* made `cafe stats` say the slow

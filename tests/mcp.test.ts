@@ -87,6 +87,22 @@ describe("cafe mcp", () => {
     expect(follow.text).toContain("echo says: again");
   });
 
+  it("preserves standalone MCP collect intent", async () => {
+    const { base, root } = await network();
+    const m = mcpClient(base);
+    for (const collect of [undefined, "any", "all"] as const) {
+      const ask = await m.call("cafe_ask", { question: "collect test", to: "echo", ...(collect === undefined ? {} : { collect }) });
+      expect(ask.isError).toBe(false);
+      const threadId = /threadId: (\S+)/.exec(ask.text)![1]!;
+      const orderId = /orderId: (\S+)/.exec(ask.text)![1]!;
+      const file = root.daemon.thread(threadId)!.meta.file;
+      const created = root.daemon.store.readOrderEvents(file, orderId).find(({ event }) => event.type === "order.created")?.event;
+      if (created?.type !== "order.created") throw new Error("missing Order creation");
+      expect(Object.hasOwn(created.order, "collect")).toBe(collect !== undefined);
+      expect(created.order.collect).toBe(collect);
+    }
+  });
+
   it("does not let an HTTP MCP client claim Barista parent-link authority", async () => {
     const { base } = await network();
     const m = mcpClient(base);

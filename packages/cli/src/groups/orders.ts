@@ -31,7 +31,7 @@ program
   .option("--origin <kind>", "human (default) or agent: who actually asked", "human")
   .option("--via <address>", "with --origin agent: the Agent relaying the request")
   .option("--attach <file>", "attach a file (repeatable; uploaded before the Order)", (v: string, acc: string[]) => [...acc, v], [] as string[])
-  .action(async (words: string[], o) => {
+  .action(async (words: string[], o, command: Command) => {
     if (o.timeout > 0 && o.waitTimeout !== undefined) throw new Error("choose either --timeout (cancel on timeout) or --wait-timeout (leave the Order running)");
     if (o.waitTimeout !== undefined && (!Number.isFinite(o.waitTimeout) || o.waitTimeout <= 0 || o.waitTimeout * 1000 > 2_147_483_647)) {
       throw new Error("--wait-timeout must be a positive number of seconds no greater than 2147483");
@@ -85,7 +85,7 @@ program
         ...(parentThreadId ? { parentThreadId } : {}),
         ...(o.escalate ? { escalate: true } : {}),
         ...(o.channel ? { channel: o.channel } : {}),
-        ...(o.collect !== "any" ? { collect: o.collect } : {}),
+        collect: command.getOptionValueSource("collect") === "cli" ? o.collect : undefined,
         kind: o.notice ? "notice" : "order",
         deadlineMs: o.deadline,
         ...(replaceOrderId ? { replaceOrderId } : {}),

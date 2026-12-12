@@ -86,6 +86,28 @@ describe("HTTP caller identity and idempotency", () => {
     expect(await conflict.json()).toMatchObject({ error: "idempotency_conflict" });
   });
 
+  it.each([
+    { first: {}, changed: { collect: "any" } },
+    { first: { collect: "any" }, changed: {} },
+  ])("keeps omitted and explicit any distinct for keyed HTTP retries ($first)", async ({ first, changed }) => {
+    const d = await startDaemon("collect-idempotency");
+    cleanups.push(d.stop);
+    const post = (options: { collect?: string }) => fetch(`http://${d.addr}/api/orders`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-cafe-order-owner": "c".repeat(64) },
+      body: JSON.stringify({ body: "collect test", idempotencyKey: "same-key", ...options }),
+    });
+    const original = await post(first);
+    expect(original.status).toBe(200);
+    const created = await original.json();
+    const conflict = await post(changed);
+    expect(conflict.status).toBe(409);
+    expect(await conflict.json()).toMatchObject({ error: "idempotency_conflict" });
+    const retry = await post(first);
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toEqual(created);
+  });
+
   it("records asserted provenance separately from the authenticated human principal", async () => {
     const d = await startDaemon("caller-provenance");
     cleanups.push(d.stop);

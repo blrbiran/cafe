@@ -298,7 +298,7 @@ export function runMcp(opts: McpOptions): Promise<void> {
             ...(str(args.parent_thread_id, "parent_thread_id") ? { parentThreadId: str(args.parent_thread_id, "parent_thread_id") } : {}),
             ...(args.escalate === true ? { escalate: true } : {}),
             ...(channel ? { channel } : {}),
-            ...(args.collect === "all" ? { collect: "all" as const } : {}),
+            collect: args.collect === "any" || args.collect === "all" ? args.collect : undefined,
             as: customer ?? "mcp",
             origin: "agent",
             ...(process.env.CAFE_VIA ? { via: { address: process.env.CAFE_VIA } } : {}),
