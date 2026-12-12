@@ -133,10 +133,13 @@ describe("daemon stop/restart only touch this CAFE_HOME's daemon (#88)", () => {
     expect(r.stderr).toMatch(/another CAFE_HOME/);
   });
 
-  it("a read-only command does not create config.yml", async () => {
+  it("a read-only command refuses an uninitialized home without creating config.yml (#390)", async () => {
     const home = scratch();
     const r = await cafe(home, "config", "get", "port");
-    expect(r.status).toBe(0);
+    // It could answer 0 with in-process defaults, but then a token read here would not be the one
+    // the daemon persists; refusing keeps "is this home initialized?" answerable.
+    expect(r.status).toBe(1);
+    expect(r.stderr).toMatch(/not initialized/);
     expect(existsSync(join(home, "config.yml"))).toBe(false);
   });
 });

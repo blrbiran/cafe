@@ -1137,6 +1137,29 @@ describe("config get", () => {
     expect(r.stderr).toContain("unknown config key 'nope'");
   });
 
+  // #390: without a config.yml, `loadConfig()` generates a fresh random token every run. Printing it
+  // looked like a usable enrollment credential while the daemon would later persist a different one.
+  it("refuses an uninitialized home instead of printing a one-off random token", () => {
+    const h = home();
+    const first = cafe(h, "config", "get", "token");
+    const second = cafe(h, "config", "get", "token");
+    for (const r of [first, second]) {
+      expect(r.status).toBe(1);
+      expect(r.stdout.trim()).toBe("");
+      expect(r.stderr).toContain("not_initialized");
+      expect(r.stderr).toContain("next: run `cafe daemon start`");
+    }
+    expect(existsSync(join(h, "config.yml"))).toBe(false);
+  });
+
+  it("refuses the whole-file view on an uninitialized home", () => {
+    const h = home();
+    const r = cafe(h, "config", "get");
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("not_initialized");
+    expect(r.stdout).not.toMatch(/[0-9a-f]{32}/);
+  });
+
   it("still prints a set value", () => {
     const h = home();
     writeFileSync(join(h, "config.yml"), "port: 47821\n");

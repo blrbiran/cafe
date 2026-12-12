@@ -214,7 +214,7 @@ async function probeHealth(target = base(), token = process.env.CAFE_TOKEN): Pro
   }
 }
 
-function notInitialized(home: string): Error {
+export function notInitialized(home: string): Error {
   return new CliError("not_initialized", `this CAFE_HOME (${home}) is not initialized: there is no config.yml.\nnext: run \`cafe daemon start\` to create one here, or check CAFE_HOME`);
 }
 

@@ -1,7 +1,7 @@
 import { Command } from "commander";
-import { configKeyPath, diffConfig, loadConfig } from "../../../daemon/src/config.ts";
+import { cafeHome, configInitialized, configKeyPath, diffConfig, loadConfig } from "../../../daemon/src/config.ts";
 
-import { api, assertConfigKey, healthy, out, setAndApply } from "../context.ts";
+import { api, assertConfigKey, healthy, notInitialized, out, setAndApply } from "../context.ts";
 
 /** Round 92 (#319 v9 E2): the `config` commands, registered by main.ts in their original order. */
 export function registerConfig(program: Command): void {
@@ -13,6 +13,11 @@ config
   .option("--reveal", "with no key: print the whole file, including the token")
   .description("print one value (no key: the whole file, token redacted); an unset value prints (not set)")
   .action((key: string | undefined, o: { reveal?: boolean }) => {
+    // #390: a read-only command must not create a config, and it must not print defaults that only
+    // exist in this process. An uninitialized home has no token yet — `loadConfig()` would mint a
+    // new random one per run, which is not the token the daemon will later persist.
+    const home = cafeHome();
+    if (!configInitialized(home)) throw notInitialized(home);
     const c = loadConfig() as Record<string, any>;
     if (!key) {
       // The token is a full-access credential: showing the whole config must not leak it by default.
