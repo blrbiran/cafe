@@ -79,7 +79,7 @@ describe("rules routing decisions (#39)", () => {
 
   it("prefers an available member among equals and never overrides a better owner (#333)", async () => {
     const billing = BARISTAS.find((b) => b.name === "billing")!;
-    const waiting = { ...billing, agentId: "waiting", address: "waiting@h", status: "busy" as const, waitingFor: { kind: "dialog" as const, since: 1 } };
+    const waiting = { ...billing, agentId: "waiting", address: "waiting@h", status: "busy" as const, waitingFor: { kind: "select" as const, since: 1 } };
     const idle = { ...billing, agentId: "idle", address: "idle@h", status: "idle" as const };
     const tie = await new RulesRouter().decide({ order: evalOrder("the invoice total is wrong"), candidates: [waiting, idle] });
     expect(tie.targets).toEqual(["idle"]);
@@ -92,7 +92,7 @@ describe("rules routing decisions (#39)", () => {
     const web = BARISTAS.find((b) => b.name === "web")!;
     const strong = { ...billing, tags: [...billing.tags], description: "invoices and refunds and VAT" };
     const weak = { ...web, agentId: "weak", address: "weak@h", tags: ["css"], description: "css only", waitingFor: undefined };
-    const owned = await new RulesRouter().decide({ order: evalOrder("the invoice refund is wrong"), candidates: [{ ...strong, waitingFor: { kind: "dialog" as const, since: 1 } }, weak] });
+    const owned = await new RulesRouter().decide({ order: evalOrder("the invoice refund is wrong"), candidates: [{ ...strong, waitingFor: { kind: "select" as const, since: 1 } }, weak] });
     expect(owned.targets).toEqual([strong.agentId]);
   });
 });

@@ -39,6 +39,15 @@ describe("routingStats", () => {
     expect(s.avgCloseMs).toBeUndefined();
   });
 
+  it("counts decisions the model asked for more than it got (#331)", () => {
+    const s = routingStats([
+      meta({ threadId: "a", mode: "multicast", targets: ["x", "y"], routingDowngraded: true }),
+      meta({ threadId: "b", mode: "unicast", targets: ["x"] }),
+    ]);
+    expect(s.downgraded).toBe(1);
+    expect(formatRoutingStats(s)).toContain("1 downgraded");
+  });
+
   it("formats one line for cafe stats", () => {
     const line = formatRoutingStats(
       routingStats([meta({ threadId: "a", mode: "unicast", targets: ["x"], firstReplyAt: 2_000, closedAt: 3_500 }), meta({ threadId: "b", mode: "multicast", targets: ["x", "y"] })]),

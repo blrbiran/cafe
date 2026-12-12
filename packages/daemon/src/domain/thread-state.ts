@@ -138,6 +138,8 @@ export function applyThreadState(meta: ThreadMeta, env: ThreadEnvelope, addr: (i
         meta.mode = route.decision.mode;
         meta.reason = route.decision.reason;
         meta.router = route.decision.router;
+        if (route.decision.downgraded) meta.routingDowngraded = true;
+        else meta.routingDowngraded = undefined;
         meta.status = "delivering";
         for (const id of route.decision.targets) {
           if (!meta.targets.includes(id)) meta.targets.push(id);
@@ -154,6 +156,8 @@ export function applyThreadState(meta: ThreadMeta, env: ThreadEnvelope, addr: (i
       meta.mode = ev.decision.mode;
       meta.reason = ev.decision.reason;
       meta.router = ev.decision.router;
+      if (ev.decision.downgraded) meta.routingDowngraded = true;
+      else meta.routingDowngraded = undefined;
       for (const id of ev.decision.targets) if (!meta.targets.includes(id)) meta.targets.push(id);
       for (const id of ev.decision.targets) setTargetState(id, "pending");
       meta.status = "delivering";

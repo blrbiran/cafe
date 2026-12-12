@@ -137,8 +137,9 @@ describe("channel routing (v4-11)", () => {
 
   it("leaves the retry choice to the caller's roster context (#333)", () => {
     // Outside a roster: list the channels, recommend none.
-    expect(retryHint(["peer-loop", "teamlab"], "/").toString()).toContain("#peer-loop, #teamlab");
-    expect(retryHint(["peer-loop", "teamlab"], "/")).not.toContain("cafe ask --channel peer-loop");
+    const outside = retryHint(["peer-loop", "teamlab"], "/");
+    expect(outside).toContain("#peer-loop, #teamlab");
+    expect(outside ?? "").not.toContain("cafe ask --channel peer-loop");
     // Inside a roster that owns one of them: that channel, never another team's.
     const dir = tempDir(cleanup, "cafe-roster-");
     mkdirSync(dir, { recursive: true });

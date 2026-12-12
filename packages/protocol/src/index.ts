@@ -825,6 +825,13 @@ export const RoutingDecision = z.object({
   needsHuman: z.literal(true).optional(),
   /** Automatic routing explicitly abstained despite eligible Agents (#331). */
   noOwner: z.literal(true).optional(),
+  /**
+   * Round 120 (#331/#333): the model asked for more than it got (a broadcast reduced to recipients,
+   * a fan-out cut to TOP_K, or a private part rejected). `reason` keeps the human sentence; this is
+   * the auditable fact, so `--json`, the Web and the stats do not have to parse prose.
+   */
+  downgraded: z.literal(true).optional(),
+  downgradeReason: z.enum(["broadcast", "fanout", "variants"]).optional(),
   /** Machine-readable failure when targets is empty (v4-11). */
   failure: SubOrderFailure.optional(),
   /**
@@ -1268,6 +1275,8 @@ export const ThreadMeta = z.object({
   /** Routing Decision of the latest Order. */
   reason: z.string().optional(),
   router: z.enum(["explicit", "followup", "llm", "rules"]).optional(),
+  /** Round 120 (#331): the delivered decision was cut down from what the model asked for. */
+  routingDowngraded: z.literal(true).optional(),
   lastActivityAt: z.number().optional(),
   /**
    * #261: when the Thread's *content* last changed (created, delivered, acked, replied, declined,

@@ -350,6 +350,12 @@ function modelDecision(text: string, candidates: AgentRecord[], body: string): R
   const variants = mode === "multicast" && declared !== "broadcast" && ordered.length === targets.length
     ? exactVariants(body, targets, json.variants) : undefined;
   const notes = [typeof json.reason === "string" ? json.reason.trim() : ""];
+  // Round 120 (#331): which kind of cut-down happened, as a structured fact (one value, the most
+  // consequential). `reason` still explains it in prose.
+  const downgradeReason: RoutingDecision["downgradeReason"] =
+    declared === "broadcast" ? "broadcast"
+      : ordered.length > targets.length ? "fanout"
+        : mode === "multicast" && json.variants !== undefined && !variants ? "variants" : undefined;
   if (declared === "broadcast") notes.push("model broadcast reduced to selected recipients");
   if (ordered.length > targets.length) notes.push("model fan-out limited");
   if (mode === "multicast" && json.variants !== undefined && !variants) notes.push("sending the shared Order instead of model-proposed parts");
@@ -361,6 +367,7 @@ function modelDecision(text: string, candidates: AgentRecord[], body: string): R
     targets, mode, router: "llm", candidates: [...fallbacks], fanout: targets.length,
     reason: notes.filter(Boolean).join("; ") || "model selected recipients",
     confidence: declared === "broadcast" ? 0.45 : mode === "unicast" ? 0.85 : 0.55,
+    ...(downgradeReason ? { downgraded: true as const, downgradeReason } : {}),
     ...(whyNot.length ? { whyNot } : {}),
     ...(variants ? { variants } : {}),
   };

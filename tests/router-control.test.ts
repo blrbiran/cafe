@@ -81,6 +81,8 @@ describe("LlmRouter output policy (#39)", () => {
     const d = await new LlmRouter(complete, new RulesRouter()).decide(input(three));
     expect(d.mode).toBe("multicast");
     expect(d.targets).toEqual(["A", "B", "C"]); // TOP_K, in candidate order
+    // Round 120 (#331): the cut is a structured fact, not only prose.
+    expect(d).toMatchObject({ downgraded: true, downgradeReason: "broadcast" });
   });
 
   it("honours an explicit broadcast without calling the model", async () => {

@@ -18,6 +18,8 @@ export interface RoutingStats {
   failedThreads: number;
   /** Threads that finished as done or cancelled. */
   doneThreads: number;
+  /** Round 120 (#331): recent turns whose delivered route was cut down from what the model asked for. */
+  downgraded: number;
 }
 
 const CLOSED = new Set(["done", "failed", "cancelled"]);
@@ -32,6 +34,7 @@ export function routingStats(threads: ThreadMeta[]): RoutingStats {
   let failedThreads = 0;
   let doneThreads = 0;
   let fanout = 0;
+  let downgraded = 0;
   let firstTotal = 0;
   let firstN = 0;
   let closeTotal = 0;
@@ -42,6 +45,7 @@ export function routingStats(threads: ThreadMeta[]): RoutingStats {
     else if (m.mode === "broadcast") broadcast++;
     else unknownMode++;
     fanout += m.targets.length;
+    if (m.routingDowngraded) downgraded++;
     if (!CLOSED.has(m.status)) open++;
     else if (m.status === "failed") failedThreads++;
     else doneThreads++;
@@ -64,6 +68,7 @@ export function routingStats(threads: ThreadMeta[]): RoutingStats {
     failedThreads,
     doneThreads,
     avgFanout: threads.length ? oneDecimal(fanout / threads.length) : 0,
+    downgraded,
     ...(firstN ? { avgFirstReplyMs: Math.round(firstTotal / firstN) } : {}),
     ...(closeN ? { avgCloseMs: Math.round(closeTotal / closeN) } : {}),
   };
@@ -77,6 +82,7 @@ export function formatRoutingStats(s: RoutingStats): string {
   const parts = [`unicast ${s.unicast}`, `multicast ${s.multicast}`, `broadcast ${s.broadcast}`];
   if (s.unknownMode) parts.push(`older ${s.unknownMode}`);
   parts.push(`avg fanout ${s.avgFanout}`);
+  if (s.downgraded) parts.push(`${s.downgraded} downgraded`);
   if (s.avgFirstReplyMs !== undefined) parts.push(`first reply ${seconds(s.avgFirstReplyMs)}`);
   if (s.avgCloseMs !== undefined) parts.push(`close ${seconds(s.avgCloseMs)}`);
   if (s.open) parts.push(`${s.open} open`);
