@@ -50,6 +50,32 @@ Enable the first behavior release on the owner for new shared-body fan-out whose
 
 The owner is authoritative for the accepted set. A replica can hold close before all acceptance evidence or miss the close during restart. Its exact read can show locally verified answers and status, with completeness unknown when evidence is missing. Check the originating Host to recover the full accepted set. The first slice adds no replica-wide completeness claim, live result forwarding, new result delivery queue, or expansion of #304. It uses the existing accepted-final, exact-read and resume infrastructure, adding a focused proof where those paths provide the product guarantee.
 
+## As built (Round 117)
+
+The independent review of release step 2 found that its full contract (a versioned request marker, an
+owner-side admission fence before every result projection, committed cutoff/deadline replay, and a
+restart reconstruction order) cannot be landed safely in one slice: it touches final acceptance,
+replay and dispatch together, and `agentEvent`/`allowEventAfterClose` currently admit ordinary
+finals for a closed or failed target. Those parts remain unimplemented and gated below.
+
+What did land is the semantic core that #332 reports as a defect, with no new wire field:
+
+- At grace expiry only targets still `pending` (no committed receipt: never acked) are skipped and
+  marked `skipped`. An `acked` target stays outstanding until its final, decline, failure, or the
+  deadline, where the existing timeout outcome applies. Every running runtime (Pi, OMP, Codex,
+  Claude, `serve`) acks on receipt, so "silent" now means "did not take the work".
+- Since no policy field was added, `any`/omitted multicast, broadcast and shared-body follow-ups all
+  use the receipt contract; explicit `all` is unchanged. A unicast Order is unchanged.
+- Coverage: `tests/routing-grace.test.ts` (receipt-only skip, the #332 reproduction with three grace
+  intervals, deadline failure of an acknowledged target, all three CLI `collect` encodings).
+
+Still gated (independent review, in order): a versioned caller/daemon capability so older peers can
+opt into a new policy; owner-side cutoff and deadline committed in the route policy and replayed
+before dispatch; a terminal admission fence that stops a late or duplicate final from entering any
+result projection; cross-Host receipt evidence and mixed-version relay; and automatic `all` for
+validated splits. Until those exist, the acceptance bullets below that ask for restart/replay and
+installed multi-Host matrices stay open.
+
 ## Acceptance
 
 - Reproduce #332 with an acknowledged slow target answering after at least three grace intervals. Both finals arrive before close via ordinary CLI and exact read. Separate fixtures cover a truly silent target closing after grace, heartbeat-first receipt, missed heartbeat, suspended queue, explicit `all` and deadline, and all terminals arriving before grace.
