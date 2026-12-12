@@ -53,6 +53,13 @@ describe("rules routing decisions (#39)", () => {
     expect(d.targets.map((id) => BARISTAS.find((b) => b.agentId === id)?.name)).toEqual(["billing"]);
   });
 
+  it.each(["and", ", and"])("keeps a comparison together across %s", async (separator) => {
+    const d = await decide(`Compare Billing ${separator} Search latency`);
+    expect(d.mode).toBe("unicast");
+    expect(d.targets).toHaveLength(1);
+    expect(d.variants).toBeUndefined();
+  });
+
   it("selects only the owners of independently matched clauses, even with a third strong match", async () => {
     const web = BARISTAS.find((barista) => barista.name === "web")!;
     const billing = BARISTAS.find((barista) => barista.name === "billing")!;

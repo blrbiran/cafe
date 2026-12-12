@@ -46,6 +46,10 @@ const INTENT_GROUPS: ReadonlyArray<{ test: RegExp; words: readonly string[] }> =
 /** Longer tokens are more specific: `elasticsearch` should beat a generic `index` hit. */
 const specific = (t: string) => (t.length >= 8 ? 2 : 0);
 
+// A rough guard for English conjunctions, not a general language parser. A second matching
+// noun phrase ("compare billing and search latency") is not an independent request or symptom.
+const describesTask = /^(?:please\s+)?(?:add|check|correct|debug|document|explain|fix|implement|investigate|remove|review|rotate|test|update|verify)\b|\b(?:is|are|was|were|being|has|have|fails?|shows?|returns?)\b|\berror\s+(?:in|on)\b/i;
+
 /**
  * An explicit two-clause question (v4-7 #39). Returns the two clause texts verbatim, or undefined
  * when the split is not mechanical and safe to explain. Deliberately narrow: the rules router never
@@ -114,7 +118,8 @@ export class RulesRouter implements Router {
       if (matched.length >= 2) {
         const parts = splitClauses(order.body);
         const clauses = parts ?? order.body.split(/\b(?:and(?:\s+also)?|also|plus|as well as)\b|并且|同时|还有/i).map((part) => part.trim());
-        const owners = this.clauseOwners(clauses, candidates);
+        const cjkBoundary = /[；;]|以及|并且|同时|还有/.test(order.body);
+        const owners = (cjkBoundary || clauses.every((part) => describesTask.test(part))) ? this.clauseOwners(clauses, candidates) : undefined;
         if (owners) {
           const targets = owners.map((c) => c.agentId);
           const otherMatches = matched.filter((s) => !targets.includes(s.c.agentId));
