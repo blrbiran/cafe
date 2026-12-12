@@ -453,7 +453,7 @@ async function rollbackLocked(opts: RollbackOptions, jobLock?: LockedServiceJob,
   // commit a policy event (raising the schema to 13) after a stale read said 12.
   const lease = acquireDaemonLease(home);
   try {
-    assertReleaseCanOpen(home, join(releasesDir(home), back), state.current ?? back);
+    assertReleaseCanOpen(home, join(releasesDir(home), back), back);
     switchCurrent(home, back);
   } finally {
     lease();
