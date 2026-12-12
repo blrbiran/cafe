@@ -136,7 +136,7 @@ cafe daemon renew-cert [--san <name>]                 # reissue this Host's TLS 
 cafe config set router.model anthropic/claude-haiku-4-5  # LLM routing via pi auth; unset = keyword rules
 cafe config diff                                      # config.yml vs the running daemon (hot vs restart-required)
 cafe config apply                                     # apply hot keys; restart for the rest
-cafe daemon start --root                              # make this machine the Root
+cafe daemon start --root                              # optional: make this machine the hub (omit for a single machine)
 cafe host rename mac-mini-2                           # this Host's display name (hot)
 cafe host alias old-mac-mini                          # user alias (shown first); cafe host unalias removes it
 cafe agent rename billing@mac-mini billing-owner      # Agent display name; Address stays stable

@@ -34,8 +34,9 @@ export function buildProgram(): Command {
     `
 Quick start:
   cafe init                                  create a .cafe identity in this directory
-  cafe daemon start                          start the local daemon (this machine only)
-  cafe daemon start --root                   optional: run this machine as the hub
+  cafe daemon start                          start the daemon (standalone on a fresh install)
+  cafe daemon start --root                   optional: use a stopped daemon as the hub
+  cafe config set mode root                  to promote a running daemon, then run cafe daemon restart
   cafe extension install                     load the cafe extension in new pi / omp sessions
   cafe skill install                         register the cafe skill for Claude Code / Codex
   cafe mcp install                           let Claude Code / Codex ask questions as a Customer

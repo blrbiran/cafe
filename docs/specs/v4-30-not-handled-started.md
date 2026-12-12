@@ -54,9 +54,9 @@ the command). The daemon does not, and must not guess ("provenance is recorded, 
      "not started"; the plugin aborts a still-queued prompt right after `turn.start`, so this is rare.
 4. Display (only when `unavailable`):
    - Web, per decline (reply area kind label `declineKind`, step line `declineStep`): "没开始 / Not
-     started", "做到一半停了 / Stopped partway", absent → "没能处理 / Not handled".
+     started", "开始后停止 / Stopped after starting", absent → "没能处理 / Not handled".
    - Web outcome line when every decline is unavailable (`unavailableText`, used by both the Feed
-     outcome and the Conversation turn): any `true` → "做到一半停了 · X 中途停下，重发前先看看它改了什么";
+     outcome and the Conversation turn): any `true` → "开始后停止 · X 中途停下，重发前先看这条对话的记录";
      all `false` → "没开始 · X 没开始做，什么都没改；可以重发或换个人"; otherwise today's text.
    - Text for people and models (`declineStartedNote`): ` (not started: nothing was changed; send it
      again or to someone else)` / ` (it had started before it stopped: review the thread before
