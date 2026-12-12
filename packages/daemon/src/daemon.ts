@@ -113,7 +113,7 @@ import {
   isOpenStatus,
 } from "@cafe/protocol";
 import { closeNames, didYouMean } from "./suggest.ts";
-import { Peer, RpcCodes, RpcError, type OutboundGate } from "@cafe/protocol/peer";
+import { invalidInput, Peer, RpcCodes, RpcError, type OutboundGate } from "@cafe/protocol/peer";
 import { classifyRecordFailure, Stopped, type RecordOutcome } from "./record-outcome.ts";
 import { PENDING_MAX_AGE_MS } from "./store/pending.ts";
 import { type CafeConfig, diffConfig, loadConfig, saveConfig } from "./config.ts";
@@ -1739,7 +1739,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     });
     peer.on(Methods.orderCreate, (raw) => {
       const parsed = CreateOrderParams.safeParse(raw);
-      if (!parsed.success) throw new RpcError("bad_request", parsed.error.message);
+      if (!parsed.success) throw invalidInput(parsed.error.issues);
       return this.createOrder(parsed.data, peer);
     });
     peer.on(Methods.orderReceive, (p: { orderId: string; threadId: string; assignmentId: string }) => this.acceptRecipientAssignment(peer, p));
@@ -2599,7 +2599,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       throw new RpcError("conflict", "destination roster changed while relocation was pending");
     }
     const destinationTeam = TeamLaunchSpec.safeParse(relocation.targetSpec);
-    if (!destinationTeam.success) throw new RpcError("bad_request", destinationTeam.error.message);
+    if (!destinationTeam.success) throw invalidInput(destinationTeam.error.issues);
     for (const member of destinationTeam.data.members) validateMemberPath(this.store, relocation.toPath, member.name, member.dir);
     if (Object.entries(owners).some(([key, path]) => key !== relocation.ownerKey && canonicalPathOrMissing(path) === relocation.toPath)) {
       throw new RpcError("conflict", "destination acquired a different roster owner during relocation");
@@ -2616,7 +2616,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
   publishRoster(rosterDir: string, team: TeamSpec, relocationId?: string): void {
     const parsed = TeamLaunchSpec.safeParse(team);
-    if (!parsed.success) throw new RpcError("bad_request", parsed.error.message);
+    if (!parsed.success) throw invalidInput(parsed.error.issues);
     team = parsed.data;
     if (!team.name || !team.channel) return;
     const key = rosterKey({ host: this.host, team: team.name, channel: team.channel });

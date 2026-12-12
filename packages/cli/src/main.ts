@@ -2,6 +2,7 @@
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Command, CommanderError } from "commander";
+import { CafeFileValidationError } from "@cafe/protocol/cafe-file";
 // The `cafe` entry: builds the command tree (./program.ts), checks the first positional, and parses.
 import { initEntry, similar } from "./context.ts";
 import { CliError, formatApiError } from "./errors.ts";
@@ -63,6 +64,9 @@ program.parseAsync(argv, { from: "user" }).catch((err) => {
     const message = raw.split("\n")[0];
     const suggestions = [...raw.matchAll(/Did you mean (?:one of )?([^?]+)\?/g)].flatMap((m) => m[1].split(",").map((x) => x.trim()));
     fail(err.code === "commander.unknownCommand" ? "unknown_command" : err.code.replace(/^commander\./, ""), message, suggestions.length ? { suggestions } : {});
+  }
+  if (err instanceof CafeFileValidationError) {
+    fail("bad_request", WANTS_JSON ? err.validation.message : err.message, { issues: err.validation.issues });
   }
   if (err instanceof CliError) {
     const message = WANTS_JSON ? err.message : formatApiError({ error: err.code, message: err.message }, 0);

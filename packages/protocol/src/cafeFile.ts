@@ -4,6 +4,16 @@ import type { AgentAssignment, AgentResumeState, AgentResumeStore } from "./clie
 import { dirname, join, resolve } from "node:path";
 import { parse } from "yaml";
 import { CafeDocument, TeamLaunchSpec, isRosterRoot, type AgentIdentity, type CafeFile, type TeamMember, type TeamSpec } from "./index.ts";
+import { validationFailure } from "./validation-failure.ts";
+
+/** Retain the local repair hint without putting it in structured validation replies. */
+export class CafeFileValidationError extends Error {
+  readonly validation: ReturnType<typeof validationFailure>;
+  constructor(message: string, validation: ReturnType<typeof validationFailure>) {
+    super(message);
+    this.validation = validation;
+  }
+}
 
 export const CAFE_FILE_NAME = ".cafe";
 
@@ -122,8 +132,8 @@ export function parseCafeFile(source: string, path: string, options?: CafeFileRe
   }
   const parsed = CafeDocument.safeParse(raw);
   if (!parsed.success) {
-    const issues = parsed.error.issues.map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`).join("; ");
-    throw new Error(`invalid .cafe at ${path}: ${issues}\n${MINIMAL}`);
+    const validation = validationFailure(parsed.error.issues);
+    throw new CafeFileValidationError(`invalid .cafe at ${path}: ${validation.message}\n${MINIMAL}`, validation);
   }
   const ignored = validateTeam(parsed.data, path);
   for (const member of ignored) options?.onIgnoredTuiAccess?.(member);

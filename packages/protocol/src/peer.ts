@@ -1,5 +1,7 @@
+import type { ZodIssue } from "zod";
 import type { Frame, Response } from "./index.ts";
 import { isNotification, isRequest, isResponse } from "./index.ts";
+import { validationFailure } from "./validation-failure.ts";
 
 /** Minimal socket surface shared by `ws` (Node) and browser WebSocket adapters. */
 export interface FrameSocket {
@@ -16,10 +18,18 @@ export const RpcCodes = {
 
 export class RpcError extends Error {
   readonly code: string;
-  constructor(code: string, message: string) {
+  /** #391: structured validation detail, carried on the wire when the error frame has it. */
+  readonly issues?: unknown;
+  constructor(code: string, message: string, issues?: unknown) {
     super(message);
     this.code = code;
+    if (issues !== undefined) this.issues = issues;
   }
+}
+
+export function invalidInput(errors: readonly ZodIssue[]): RpcError {
+  const { message, issues } = validationFailure(errors);
+  return new RpcError("bad_request", message, issues);
 }
 
 type Handler = (params: any, peer: Peer) => unknown | Promise<unknown>;
@@ -32,7 +42,7 @@ type Handler = (params: any, peer: Peer) => unknown | Promise<unknown>;
 export interface SyncReply {
   (result: unknown): void;
   raw(json: string): void;
-  error(code: string, message: string): void;
+  error(code: string, message: string, issues?: unknown): void;
 }
 type SyncHandler = (params: any, peer: Peer, reply: SyncReply) => void;
 type SyncCallback = (error: RpcError | undefined, result?: any) => void;
@@ -175,7 +185,7 @@ export class Peer {
       if (!p) return;
       this.pending.delete(frame.id);
       if (p.timer) clearTimeout(p.timer);
-      if ("error" in frame) p.reject(new RpcError(frame.error.code, frame.error.message));
+      if ("error" in frame) p.reject(new RpcError(frame.error.code, frame.error.message, frame.error.issues));
       else p.resolve(frame.result);
       return;
     }
@@ -192,7 +202,8 @@ export class Peer {
         this.respond({ id: frame.id, result: result ?? null });
       } catch (err) {
         const e = err as Error & { code?: string };
-        this.respond({ id: frame.id, error: { code: e.code ?? "error", message: e.message } });
+        const issues = e instanceof RpcError ? e.issues : undefined;
+        this.respond({ id: frame.id, error: { code: e.code ?? "error", message: e.message, ...(issues !== undefined ? { issues } : {}) } });
       }
     } else if (isNotification(frame) && run) {
       try {
@@ -215,16 +226,16 @@ export class Peer {
       answered = true;
       if (!this.isClosed) this.send(`{"id":${JSON.stringify(id)},"result":${json}}`);
     };
-    reply.error = (code: string, message: string) => {
+    reply.error = (code: string, message: string, issues?: unknown) => {
       if (answered) return;
       answered = true;
-      this.respond({ id, error: { code, message } });
+      this.respond({ id, error: { code, message, ...(issues !== undefined ? { issues } : {}) } });
     };
     try {
       handler(params, this, reply);
     } catch (err) {
       const e = err as Error & { code?: string };
-      reply.error(e.code ?? "error", e.message);
+      reply.error(e.code ?? "error", e.message, e instanceof RpcError ? e.issues : undefined);
     }
   }
 

@@ -1,5 +1,8 @@
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { startDaemon, useCleanup } from "./helpers.ts";
+import { runCafe } from "./cli-runner.ts";
+import { startDaemon, tempDir, useCleanup } from "./helpers.ts";
 
 const cleanup = useCleanup();
 
@@ -103,4 +106,78 @@ describe("POST /api/orders validation errors are one line with bounded issues (#
     expect(res.status).toBe(400);
     expect(await res.json()).toEqual({ error: "bad_request", message: "hidden (true or false) required" });
   });
+});
+
+// #391: the same shape reached the agent/peer RPC entry points as Zod's raw multi-line JSON.
+async function rpcAfterInitialize(addr: string, method: string, params: unknown): Promise<{ error?: { code: string; message: string; issues?: unknown } }> {
+  const { WebSocket } = await import("ws");
+  const { Peer } = await import("@cafe/protocol/peer");
+  const { PROTOCOL_VERSION } = await import("@cafe/protocol");
+  const ws = new WebSocket(`ws://${addr}/ws`);
+  const peer = new Peer(ws);
+  ws.on("message", (data: unknown) => void peer.receive(String(data)));
+  ws.on("close", () => peer.closed());
+  await new Promise<void>((resolve, reject) => {
+    ws.once("open", () => resolve());
+    ws.once("error", reject);
+  });
+  try {
+    await peer.request("initialize", { protocolVersion: PROTOCOL_VERSION, kind: "agent", token: "t0k", name: "probe", host: "probe-host" }, 3000);
+    await peer.request(method, params, 3000);
+    return {};
+  } catch (err) {
+    return { error: err as { code: string; message: string; issues?: unknown } };
+  } finally {
+    ws.terminate();
+  }
+}
+
+describe("agent RPC validation errors are one line with issues (#391)", () => {
+  it("order/create folds the enum issue into one line and keeps issues[] on the wire", async () => {
+    const d = await startDaemon("rpc-validation-order", { mode: "root", bind: "127.0.0.1" });
+    cleanup.push(d.stop);
+
+    const { error } = await rpcAfterInitialize(d.addr, "order/create", { body: "x", collect: "bogus" });
+    expect(error?.code).toBe("bad_request");
+    expect(error?.message).toBe("collect: Expected 'any' | 'all'");
+    expect(error?.message).not.toContain("\n");
+    expect(error?.issues).toEqual([{ path: "collect", code: "invalid_enum_value", message: "Expected 'any' | 'all'" }]);
+    expect(await (await fetch(`http://${d.addr}/api/threads`)).json()).toEqual([]);
+  });
+
+  it("publishRoster reports a malformed TeamLaunchSpec as one line with issues[]", async () => {
+    const d = await startDaemon("rpc-validation-team", { mode: "root", bind: "127.0.0.1" });
+    cleanup.push(d.stop);
+
+    // publishRoster() is the daemon-side entry the roster paths share; a bad spec must not echo raw Zod JSON.
+    let thrown: { code?: string; message?: string; issues?: unknown } | undefined;
+    try {
+      d.daemon.publishRoster("/tmp/nope", { name: "t", channel: "bad space", members: "nope" } as never);
+    } catch (err) {
+      thrown = err as { code?: string; message?: string; issues?: unknown };
+    }
+    expect(thrown?.code).toBe("bad_request");
+    expect(thrown?.message ?? "").not.toContain("\n");
+    expect(thrown?.message ?? "").toMatch(/channel/);
+    expect(Array.isArray(thrown?.issues)).toBe(true);
+  });
+});
+
+it.each([true, false])("team start reports Zod paths for an invalid roster (explicit directory: %s)", async (explicit) => {
+  const home = tempDir(cleanup);
+  const d = await startDaemon("cli-validation-team", { mode: "root", bind: "127.0.0.1", home });
+  cleanup.push(d.stop);
+  writeFileSync(join(home, ".cafe"), "name: example\nteam:\n  name: example\n  members: invalid\n");
+  const result = await runCafe(["--json", "team", "start", ...(explicit ? ["--dir", home] : [])], {
+    cwd: home, home, addr: d.addr,
+  });
+  expect(result.status).toBe(1);
+  const body = JSON.parse(result.stdout);
+  expect(body).toMatchObject({
+    error: "bad_request",
+    message: expect.stringContaining("team.members"),
+    issues: [expect.objectContaining({ path: "team.members", code: "invalid_type" })],
+  });
+  expect(body.message).not.toMatch(/[\r\n]/);
+  expect(body.message.length).toBeLessThanOrEqual(512);
 });

@@ -1562,7 +1562,8 @@ export type Request<M extends string = string, P = unknown> = { id: number | str
 export type Notification<M extends string = string, P = unknown> = { method: M; params: P };
 export type Response<R = unknown> =
   | { id: number | string; result: R }
-  | { id: number | string; error: { code: string; message: string } };
+  /** #391: `issues` optionally carries structured validation detail (ignored by older readers). */
+  | { id: number | string; error: { code: string; message: string; issues?: unknown } };
 export type Frame = Request | Notification | Response;
 
 /** `peer`: another Daemon connecting directly while the Root is offline (ADR-0004). */

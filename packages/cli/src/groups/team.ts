@@ -28,7 +28,7 @@ const rosterAt = (dir: string, teamDir?: string) => {
 };
 const rosterAtFromCwd = (dir: string) => {
   const found = discoverTeamRoster(dir);
-  if (!found.rosterDir || !found.team) throw teamRosterNotFound(dir, found.skipped);
+  if (!found.rosterDir || !found.team) throw teamRosterNotFound(dir, found.skipped, found.validationError);
   const warning = skippedTeamRosterWarning(found.rosterDir, found.skipped);
   if (warning) console.error(warning);
   return { rosterDir: found.rosterDir, team: found.team, ignored: found.ignored };
