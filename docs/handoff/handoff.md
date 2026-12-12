@@ -264,6 +264,16 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 118 — Dogfooding：同机收集、路由排障与恢复边界
+
+- **接手。** 查分支同步和运行版本，不把源码 HEAD 等同于已部署版本。本轮台账只读；最后一次复读为 23 条开放、0 errors、201×W278。配套归档仍缺，由维护者恢复并保留指针。源码协议 7 / schema 12。
+- **#332 保持部分解决，生产未启用。** 隔离测试开启能力时，同机共享正文的显式 `any` 等已确认接收者到已记录的 deadline；未确认者在宽限期结束后跳过。已测 CLI 两份终答、TLS heartbeat-first、重启后的部分跳过与待回放裁决。生产 daemon 不广告也不接纳该标记，旧行为保持不变。独立评审发现，排空也挡不住旧二进制对已关闭 Order 补入被拒的迟到终答。按[计划的发布门槛](../superpowers/plans/2026-12-12-cafe-local-collection.md)设计旧写者拒绝与安全回退，再用已安装新旧实包验收。跨 Host、自动分片、MCP/Pi/OMP 自动协商仍待。
+- **#333/#334。** #333 只登记空频道的提示和职责歧义复测。不会自动跨频道投递，不对有归属的追问或子单建议换频道。#334 给排队和模型各自有界的预算；缓存键包含有效提示词、候选与正文，不把尚未进入路由的 `waitingFor` 算作已接入。默认预算总和最多 20 秒（不计调度和降级本身）。未跑付费模型。
+- **#347/#348/#293。** #347 早期崩溃缺运行证据时保留 `started` 未知，不暗示可安全重发；仍须在隔离安装目录做真实包替换、opaque launcher 和长跑复测。#348 按正文去重的实验证明会吞掉独立的报告事实，已撤回；保留同文显式补交与同类重试幂等回归。#293 现有取消回执已区分可恢复和仍需去终端关闭弹窗，不重复改文案；真实 Pi/OMP 复测和提问者可见的 headless 诊断仍开。
+- **#335/#341/#344。** #335 [稳定目录身份](../superpowers/specs/2026-12-12-cafe-stable-directory-identity-design.md)、#344 [后台运行时能力边界](../superpowers/specs/2026-12-12-cafe-headless-worker-extensions-design.md) 是独立评审后修订的设计草案，不改默认。先为 #335 取物理重启及同路径替换的身份样本，再决定自动恢复；#344 先用确切 Pi/OMP 可执行文件验证工具、扩展和安装副作用。#341 继续用真实旧会话验证显式成员续接，不从目录猜成员。
+- **复测与暂缓。** #364 台账已按单库备份关闭；双语 README 提醒不要热拷贝主库，doctor 不猜用户拷贝是否过期。#365 TLS-only 本地端口映射已观察到登记与重启上线，和 #381 一起保留真实 SSH/双 Host 重启验证。#380/#384/#390/#391/#336/#388 沿用已关闭范围，#389 只登记提示词。#331 按已有切片复测。#304 持久延期、#392 协调升级与旧包回滚、#386 原生安装失败恢复继续开放。#376 仍缺授权闭库快照和同期所有者证据，不动业务库或复制游标；#319 无新增 B2 证据。暂不追代码/测试行数、按正文去重或低收益写放大微调。
+- **验证。** 最终全量 `npm test -- --maxWorkers=2`：378 文件、2,382 通过、2 跳过，无重试或失败。之前的一次全量撞到 #334 回归已加但修复尚未载入的窗口，不记为产品 flaky。Typecheck、Web 类型检查、离线路由 69/69、`git diff --check` 通过。Claude 插件模拟测试 6/6，验证器仍有两条测试计时器类型警告和缺图标警告。未运行发行包门禁、付费模型、现网 daemon 重启、物理重启或真实双 Host 验收，也未发布 npm。
+
 ### Round 117 — Dogfooding：团队恢复诊断、启动说明与双语术语
 
 - **接手。** 先查 `git status --short --branch`、`git log --oneline -8`、`git rev-list --left-right --count main...origin/main`，再单独核对运行 daemon。源码仍为协议 7、schema 12。外部台账保持只读，本轮实查 25 条开放、0 errors、199×W278。由维护者恢复缺失归档，保留存档指针。
