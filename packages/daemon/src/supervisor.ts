@@ -167,6 +167,35 @@ const GUARD = join(here, "proc", "guard.mjs");
 const EXIT_DRAIN_MS = 1000;
 const EXIT_NOT_FOUND = 127;
 type RosterWriteScope = { rosterDir: string; member: string; scope: WriteScope; tui?: { reservationId: string; stale: boolean } };
+
+/** An observed change permits explicit release. It never moves or drops the reservation by itself. */
+type TuiReleaseReason = "retired" | "directory_identity_changed" | "directory_missing";
+function tuiReservationReleaseReason(entry: RosterWriteScope): TuiReleaseReason | undefined {
+  if (!entry.tui) return;
+  if (entry.tui.stale) return "retired";
+  try {
+    const path = realpathSync(entry.scope.path);
+    const { dev, ino } = statSync(path, { bigint: true });
+    if (path !== entry.scope.path || `${dev}:${ino}` !== entry.scope.ancestors[0]) return "directory_identity_changed";
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return "directory_missing";
+    // An unreadable directory is not evidence of a change.
+  }
+}
+
+function reservationRecovery(entry: RosterWriteScope): string | undefined {
+  const reason = tuiReservationReleaseReason(entry);
+  if (!reason) return;
+  const detail = reason === "retired" ? "the reservation is stale"
+    : reason === "directory_missing" ? "the reserved directory is missing" : "the reserved directory identity changed";
+  return `terminal reservation for ${entry.member} in ${entry.scope.path} (${detail}); next: close its old terminal, then run cafe team release-tui ${entry.tui!.reservationId} --closed`;
+}
+
+function sameWriteDirectory(before: WriteScope, after: WriteScope): boolean {
+  return before.path === after.path && before.ancestors[0] === after.ancestors[0];
+}
+
 interface TeamSyncIntent {
   rosterRootId: string;
   fromPath: string;
@@ -237,6 +266,7 @@ function agentKind(bin: string): "pi" | "omp" | undefined {
  */
 export class Supervisor {
   private workers: Worker[] = [];
+  private readonly skippedTeamRestores = new Map<string, Set<string>>();
   private readonly store: Store;
   private readonly ownsStore: boolean;
   private readonly logDir: string;
@@ -291,6 +321,7 @@ export class Supervisor {
     skipRemoved?: (team: TeamSpec, interrupted?: boolean) => boolean,
   ): Promise<{ reaped: number; skipped: string[]; notes: string[] }> {
     const result = { ...(await this.reapStale()), notes: [] as string[] };
+    this.skippedTeamRestores.clear();
     for (const [rosterDir, state] of Object.entries(this.syncStates())) {
       const { spec } = state;
       if (!spec.name || !skipRemoved?.(spec, !!state.intent)) continue;
@@ -389,28 +420,33 @@ export class Supervisor {
       const desired = new Set(this.desiredMembers(state, dir));
       const wanted = state.spec.members.filter((member) => desired.has(member.name));
       if (!wanted.length) continue;
+      const skipRoster = (reason: string) => {
+        this.skippedTeamRestores.set(dir, desired);
+        result.skipped.push(`${dir}: ${reason}`);
+      };
       if (!existsSync(dir)) {
-        result.skipped.push(`${dir}: team directory no longer exists`);
+        skipRoster("team directory no longer exists; next: restore the directory or use cafe team relocate if it moved");
         continue;
       }
+      let note: string | undefined;
       try {
-        const note = validateRestore?.(dir, state.spec);
-        if (note) result.notes.push(note);
+        note = validateRestore?.(dir, state.spec);
+        this.commitRosterWriteScopes(dir, state.spec, { preserveCommittedWriterIdentity: true });
       } catch (error) {
-        result.skipped.push(`${dir}: ${String((error as Error).message)}`);
-        continue;
-      }
-      try {
-        this.commitRosterWriteScopes(dir, state.spec);
-      } catch (error) {
-        result.skipped.push(`${dir}: ${String((error as Error).message)}`);
+        skipRoster((error as Error).message);
         continue;
       }
       // One by one (review r57): a member that cannot start does not keep the others down.
+      const skipped = new Set<string>();
       for (const member of wanted) {
         try { this.startTeam(dir, { ...state.spec, members: [member] }, false, state.spec.members); }
-        catch (error) { result.skipped.push(`${dir}#${member.name}: ${String((error as Error).message)}`); }
+        catch (error) {
+          skipped.add(member.name);
+          result.skipped.push(`${dir}#${member.name}: ${(error as Error).message}`);
+        }
       }
+      if (skipped.size) this.skippedTeamRestores.set(dir, skipped);
+      else if (note) result.notes.push(note);
     }
     return result;
   }
@@ -433,7 +469,8 @@ export class Supervisor {
           const run: MemberRunState = this.terminalHolds.get(dir)?.has(name) ? "terminal"
             : state.stopped?.includes(name) ? "stopped"
             : state.held?.includes(name) ? "held"
-            : worker?.failed ? "failed" : worker?.child?.pid ? "running" : "starting";
+            : worker ? (worker.failed ? "failed" : worker.child?.pid ? "running" : "starting")
+            : this.skippedTeamRestores.get(dir)?.has(name) ? "failed" : "starting";
           return [name, run];
         })),
       }));
@@ -463,6 +500,7 @@ export class Supervisor {
       if (remaining.length !== saved.length) this.store.state.replaceList("barista_specs", remaining);
       this.store.state.replaceMap("team_sync", states);
     });
+    for (const dir of directories) this.skippedTeamRestores.delete(dir);
     return [...directories];
   }
 
@@ -522,12 +560,13 @@ export class Supervisor {
   }
 
   /** Keep all configured managed write scopes, including members omitted from a partial start. */
-  commitRosterWriteScopes(rosterDir: string, team: TeamSpec): void {
-    const next = this.prepareRosterWriteScopes(rosterDir, team, this.rosterWriteScopes);
+  commitRosterWriteScopes(rosterDir: string, team: TeamSpec, options?: { preserveCommittedWriterIdentity?: boolean }): void {
+    const next = this.prepareRosterWriteScopes(rosterDir, team, this.rosterWriteScopes, options);
     this.saveRosterWriteScopes(next);
   }
 
-  private prepareRosterWriteScopes(rosterDir: string, team: TeamSpec, current: RosterWriteScope[], stopping?: ReadonlySet<string>): RosterWriteScope[] {
+  private prepareRosterWriteScopes(rosterDir: string, team: TeamSpec, current: RosterWriteScope[],
+    { stopping, preserveCommittedWriterIdentity }: { stopping?: ReadonlySet<string>; preserveCommittedWriterIdentity?: boolean } = {}): RosterWriteScope[] {
     const root = realpathSync(rosterDir);
     const otherRosters = current.filter((entry) => entry.rosterDir !== root || entry.tui?.stale);
     const scopes: RosterWriteScope[] = [];
@@ -542,14 +581,25 @@ export class Supervisor {
     for (const member of team.members) {
       if (member.mode !== "tui" && effectiveMemberAccess(member, team.members) !== "write") continue;
       const scope = captureWriteScope(validateMemberPath(this.store, root, member.name, member.dir).realPath);
+      // A start or ordinary restore cannot refresh a committed writer's directory like a sync can.
+      if (preserveCommittedWriterIdentity && member.mode !== "tui") {
+        const committed = current.find((entry) => !entry.tui && entry.rosterDir === rosterDir && entry.member === member.name);
+        if (committed && !sameWriteDirectory(committed.scope, scope)) {
+          throw new Error(`${member.name}'s write directory changed since the roster was committed: ${scope.path}; next: verify the directory, then run cafe team sync from the roster directory`);
+        }
+      }
       const prior = member.mode === "tui" ? current.find((entry) => entry.rosterDir === root && entry.member === member.name &&
-        entry.tui && !entry.tui.stale && entry.scope.path === scope.path && entry.scope.ancestors[0] === scope.ancestors[0])?.tui : undefined;
+        entry.tui && !entry.tui.stale && sameWriteDirectory(entry.scope, scope))?.tui : undefined;
       const tui = member.mode === "tui" ? prior ?? { reservationId: randomUUID(), stale: false } : undefined;
       const candidate = { rosterDir: root, member: member.name, scope, ...(tui ? { tui } : {}) };
-      const conflict = otherRosters.find((entry) => writeScopesOverlap(entry.scope, scope) &&
-        !(prior && entry.rosterDir === root && entry.tui?.stale)) ??
-        scopes.find((entry) => writeScopesOverlap(entry.scope, scope) && !allowedTuiNesting(entry, candidate));
-      if (conflict) throw new Error(`${member.name} would overlap a ${conflict.tui ? "terminal directory" : "write scope"} reserved by ${conflict.member} in ${conflict.scope.path}${overlapFix(member, team.name)}`);
+      const reserved = otherRosters.find((entry) => writeScopesOverlap(entry.scope, scope) &&
+        !(prior && entry.rosterDir === root && entry.tui?.stale));
+      const conflict = reserved ?? scopes.find((entry) => writeScopesOverlap(entry.scope, scope) && !allowedTuiNesting(entry, candidate));
+      if (conflict) {
+        const recovery = reserved && reservationRecovery(reserved);
+        throw new Error(recovery ? `${member.name} would overlap the ${recovery}`
+          : `${member.name} would overlap a ${conflict.tui ? "terminal directory" : "write scope"} reserved by ${conflict.member} in ${conflict.scope.path}${overlapFix(member, team.name)}`);
+      }
       const retiring = this.reservedWriter(scope);
       if (retiring) throw new Error(`${member.name} would overlap a write-enabled worker still stopping in ${retiring.path}`);
       const active = this.workers.find((worker) => !(worker.rosterDir === root && (worker.member === member.name || stopping?.has(worker.member!))) &&
@@ -558,24 +608,30 @@ export class Supervisor {
       if (prior) retainedTerminals.add(prior.reservationId);
       scopes.push(candidate);
     }
-    const stale = current.flatMap((entry) => {
-      if (entry.rosterDir !== root || !entry.tui || entry.tui.stale) return [];
-      if (scopes.some((scope) => scope.tui?.reservationId === entry.tui!.reservationId)) return [];
-      return [{ ...entry, tui: { ...entry.tui, stale: true } }];
-    });
+    const retiringTerminals = current.filter((entry) => entry.rosterDir === root && entry.tui && !entry.tui.stale &&
+      !retainedTerminals.has(entry.tui.reservationId));
     // Removing a terminal preserves its reservation. An unchanged TUI scope can
     // keep an overlap that was already committed, so the removal itself can succeed.
-    for (const entry of stale) {
+    for (const entry of retiringTerminals) {
       const conflict = scopes.find((scope) => !(scope.tui && retainedTerminals.has(scope.tui.reservationId)) &&
         writeScopesOverlap(scope.scope, entry.scope));
-      if (conflict) throw new Error(`${conflict.member} overlaps a terminal reserved by ${entry.member} in ${entry.scope.path}`);
+      if (conflict) {
+        const recovery = reservationRecovery(entry);
+        throw new Error(recovery ? `${conflict.member} would overlap the ${recovery}`
+          : `${conflict.member} overlaps a terminal reserved by ${entry.member} in ${entry.scope.path}`);
+      }
     }
-    return [...otherRosters, ...scopes, ...stale];
+    return [...otherRosters, ...scopes, ...retiringTerminals.map((entry) => ({ ...entry, tui: { ...entry.tui!, stale: true } }))];
   }
 
-  staleTuiReservations(): Array<{ reservationId: string; rosterDir: string; member: string; path: string }> {
-    return this.rosterWriteScopes.flatMap(({ rosterDir, member, scope, tui }) =>
-      tui?.stale ? [{ reservationId: tui.reservationId, rosterDir, member, path: scope.path }] : []);
+  staleTuiReservations(): Array<{ reservationId: string; rosterDir: string; member: string; path: string; reason?: Exclude<TuiReleaseReason, "retired"> }> {
+    return this.rosterWriteScopes.flatMap((entry) => {
+      const reason = tuiReservationReleaseReason(entry);
+      if (!reason) return [];
+      const { tui, rosterDir, member, scope } = entry;
+      return [{ reservationId: tui!.reservationId, rosterDir, member, path: scope.path,
+        ...(reason !== "retired" ? { reason } : {}) }];
+    });
   }
 
   markRosterTuiReservationsStale(rosterDir: string): string[] {
@@ -593,8 +649,9 @@ export class Supervisor {
   }
 
   releaseTuiReservation(reservationId: string): boolean {
-    const next = this.rosterWriteScopes.filter((entry) => !(entry.tui?.stale && entry.tui.reservationId === reservationId));
-    if (next.length === this.rosterWriteScopes.length) return false;
+    const current = this.rosterWriteScopes;
+    const next = current.filter((entry) => !(entry.tui?.reservationId === reservationId && tuiReservationReleaseReason(entry)));
+    if (next.length === current.length) return false;
     this.saveRosterWriteScopes(next);
     return true;
   }
@@ -814,7 +871,7 @@ export class Supervisor {
     for (const [index, member] of writes.entries()) {
       const target = writeScopes.get(member.name)!;
       const committed = this.rosterWriteScopes.find((entry) => entry.rosterDir === dir && entry.member === member.name);
-      if (committed && (committed.scope.path !== target.path || committed.scope.ancestors[0] !== target.ancestors[0])) {
+      if (committed && !sameWriteDirectory(committed.scope, target)) {
         throw new Error(`${member.name}'s write directory changed since the roster was committed. Run cafe team sync.`);
       }
       const reserved = this.rosterWriteScopes.find((entry) => !(entry.rosterDir === dir && entry.member === member.name) && writeScopesOverlap(target, entry.scope));
@@ -836,8 +893,10 @@ export class Supervisor {
       const own = team.members.find((m) => m.name === w.member) ?? w.spec.team?.spec.members.find((m) => m.name === w.member);
       w.spec = { ...w.spec, team: { rosterDir: dir, spec: { ...team, members: own ? [own] : [] }, ...(roster ? { roster } : {}) } };
     }
+    const skipped = this.skippedTeamRestores.get(dir);
     for (const member of team.members) {
       if (member.mode === "tui") continue;
+      skipped?.delete(member.name);
       const already = this.workers.find((w) => w.rosterDir === dir && w.member === member.name && !w.failed);
       if (already) continue;
       this.workers = this.workers.filter((w) => !(w.rosterDir === dir && w.member === member.name));
@@ -868,6 +927,7 @@ export class Supervisor {
       this.workers.push(w);
       this.launch(w);
     }
+    if (skipped?.size === 0) this.skippedTeamRestores.delete(dir);
     if (persist) this.save();
     return this.list().filter((w) => w.rosterDir === dir);
   }
@@ -921,7 +981,7 @@ export class Supervisor {
     if (this.relocationFenceBlocks(dir)) throw new Error(`team directory ${dir} is fenced by a roster relocation`);
     const paths = new Map(spec.members.map((member) => [member.name, validateMemberPath(this.store, dir, member.name, member.dir).realPath]));
     const plan = this.teamSyncChanges(dir, spec, this.syncStates()[dir], paths);
-    this.prepareRosterWriteScopes(dir, spec, this.rosterWriteScopes, new Set([...plan.stopped, ...plan.restarted]));
+    this.prepareRosterWriteScopes(dir, spec, this.rosterWriteScopes, { stopping: new Set([...plan.stopped, ...plan.restarted]) });
     return plan;
   }
 
@@ -1042,7 +1102,7 @@ export class Supervisor {
     const current = this.syncStates()[dir] ?? prior;
     const changes = this.teamSyncChanges(dir, team, current, resolved);
     const ordinaryStopNames = new Set([...changes.stopped, ...changes.restarted]);
-    this.prepareRosterWriteScopes(dir, team, this.rosterWriteScopes, ordinaryStopNames);
+    this.prepareRosterWriteScopes(dir, team, this.rosterWriteScopes, { stopping: ordinaryStopNames });
     const stopped = new Set([...safetyStopped, ...ordinaryStopNames]);
     const restartNames = new Set([...changes.restarted, ...safetyStopped]);
     let pending: string[] = [];

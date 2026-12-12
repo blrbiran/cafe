@@ -116,8 +116,19 @@ export function validateMemberPath(store: PathGrantStore, rosterRoot: string, me
   if (!stat.isDirectory()) throw new Error(`member path is not a directory: ${memberDir}`);
   const insideRoot = realPath === root || realPath.startsWith(root + requireSeparator());
   if (!insideRoot) {
-    const granted = readRaw(store).some((g) => g.state === "active" && g.rosterRoot === root && g.member === member && g.target === realPath && g.dev === stat.dev && g.ino === stat.ino && grantState(g) === "active");
-    if (!granted) throw new Error(`external member path requires an exact local grant for ${member}: ${realPath}`);
+    const matching = readRaw(store).filter((g) => g.rosterRoot === root && g.member === member && g.target === realPath);
+    const granted = matching.some((g) => g.state === "active" && g.dev === stat.dev && g.ino === stat.ino && grantState(g) === "active");
+    if (!granted) {
+      const stale = matching.findLast((g) => g.state === "active" || g.state === "stale");
+      const args = [root, member, realPath].map((arg) => `'${arg.replaceAll("'", "'\"'\"'")}'`).join(" ");
+      const next = `next: if .cafe still declares this directory, verify it and run cafe team trust-path -- ${args}; otherwise review the roster change before running cafe team sync`;
+      if (stale) {
+        const reason = stale.dev !== stat.dev ? "filesystem device changed"
+          : stale.ino !== stat.ino ? "directory inode changed" : "directory identity could not be verified";
+        throw new Error(`stale local grant for ${member} at ${realPath} (${reason}); ${next}`);
+      }
+      throw new Error(`external member path requires an exact local grant for ${member}: ${realPath}; ${next}`);
+    }
   }
   return { rosterRoot: root, realPath, dev: stat.dev, ino: stat.ino, insideRoot };
 }

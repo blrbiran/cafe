@@ -1,12 +1,12 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { Supervisor } from "@cafe/daemon";
 import type { TeamSpec } from "@cafe/protocol";
-import { effectiveMemberAccess, trustMemberPath } from "../packages/daemon/src/team-paths.ts";
-import { readState, stateStore, waitFor } from "./helpers.ts";
+import { effectiveMemberAccess, readPathGrants, trustMemberPath } from "../packages/daemon/src/team-paths.ts";
+import { readState, stateStore, waitFor, writeState } from "./helpers.ts";
 
 const FAKE_PI = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "fake-pi.mjs");
 chmodSync(FAKE_PI, 0o755);
@@ -304,6 +304,97 @@ describe("supervisor teams (v4-11)", () => {
     expect(restored.releaseTuiReservation(stale!.reservationId)).toBe(true);
     expect(restored.start({ dir: original, access: "workspace-write" })).toHaveLength(1);
     expect(() => restored.start({ dir: replacement, access: "workspace-write" })).toThrow(/reserved by human/);
+  });
+
+  it("keeps a device-mismatched terminal reservation blocking until explicitly released (#335)", async () => {
+    const { home, roster } = setup();
+    const headless = { ...team.members[0]!, access: "read-only" as const };
+    const spec = { ...team, members: [team.members[3]!, headless] };
+    const sup = supervisor(home);
+    sup.commitRosterWriteScopes(roster, spec);
+    const scopes = readState(home, "team-write-scopes.json") as Array<{
+      scope: { ancestors: string[] }; tui: { reservationId: string; stale: boolean };
+    }>;
+    const [entry] = scopes;
+    const { reservationId } = entry!.tui;
+    expect(sup.releaseTuiReservation(reservationId)).toBe(false);
+    const [dev, ino] = entry!.scope.ancestors[0]!.split(":");
+    entry!.scope.ancestors[0] = `${BigInt(dev!) + 1n}:${ino}`;
+    writeState(home, "team-write-scopes.json", scopes);
+    await sup.shutdown();
+
+    const restarted = supervisor(home);
+    expect(() => restarted.planTeamSync(roster, spec)).toThrow(`cafe team release-tui ${reservationId} --closed`);
+    expect(() => restarted.commitRosterWriteScopes(roster, spec)).toThrow(/terminal reservation.*directory identity changed/);
+    expect(restarted.staleTuiReservations()).toMatchObject([{ reservationId, member: "human", reason: "directory_identity_changed" }]);
+    expect(readState(home, "team-write-scopes.json")).toEqual(scopes);
+    expect(restarted.releaseTuiReservation("unrelated")).toBe(false);
+    expect(restarted.releaseTuiReservation(reservationId)).toBe(true);
+    restarted.commitRosterWriteScopes(roster, spec);
+    expect(restarted.startTeam(roster, { ...spec, members: [headless] }, true, spec.members).map((worker) => worker.member)).toEqual([headless.name]);
+    expect(restarted.staleTuiReservations()).toEqual([]);
+  });
+
+  it.each([false, true])("offers release for a moved terminal directory (old path kept as symlink: %s)", (alias) => {
+    const { home, roster } = setup();
+    const sup = supervisor(home);
+    mkdirSync(join(roster, "old"));
+    const terminal = (dir: string) => ({ ...team, members: [{ ...team.members[3]!, dir }] });
+    sup.commitRosterWriteScopes(roster, terminal("old"));
+    renameSync(join(roster, "old"), join(roster, "moved"));
+    if (alias) symlinkSync(join(roster, "moved"), join(roster, "old"));
+    expect(() => sup.commitRosterWriteScopes(roster, terminal("moved"))).toThrow(/overlap/);
+    const [reserved] = sup.staleTuiReservations();
+    expect(reserved).toMatchObject({ member: "human", reason: alias ? "directory_identity_changed" : "directory_missing" });
+    expect(sup.releaseTuiReservation(reserved!.reservationId)).toBe(true);
+    sup.commitRosterWriteScopes(roster, terminal("moved"));
+  });
+
+  it("does not restore a committed writer into a replacement directory without an explicit sync", async () => {
+    const { home, roster } = setup();
+    const cwd = join(roster, "writer");
+    mkdirSync(cwd);
+    const member = { ...team.members[0]!, dir: "writer", access: "write" as const };
+    const spec = { ...team, members: [member] };
+    const sup = supervisor(home);
+    sup.commitRosterWriteScopes(roster, spec);
+    sup.startTeam(roster, spec);
+    await sup.shutdown();
+    const original = readState(home, "team-write-scopes.json");
+    renameSync(cwd, join(roster, "old-writer"));
+    mkdirSync(cwd);
+
+    const restarted = supervisor(home);
+    const { skipped } = await restarted.restore();
+    expect(restarted.list()).toEqual([]);
+    expect(restarted.syncedRosters()[0]?.run[member.name]).toBe("failed");
+    expect(skipped).toEqual([expect.stringMatching(/write directory changed.*cafe team sync/)]);
+    expect(readState(home, "team-write-scopes.json")).toEqual(original);
+    expect((await restarted.syncTeam(roster, spec)).started).toEqual([member.name]);
+  });
+
+  it("reports a skipped roster restore as failed until its members can start (#335)", async () => {
+    const { home, roster } = setup();
+    const member = { ...team.members[2]!, access: "write" as const };
+    const spec = { ...team, members: [member] };
+    const store = stateStore(home);
+    trustMemberPath(store, roster, "repo", member.name, member.dir);
+    const sup = supervisor(home);
+    sup.commitRosterWriteScopes(roster, spec);
+    sup.startTeam(roster, spec);
+    await sup.shutdown();
+
+    const grants = readPathGrants(store).map((grant) => ({ ...grant, dev: grant.dev + 1 }));
+    store.durably(() => store.state.replaceList("team_path_grants", grants));
+    const restarted = supervisor(home);
+    const { skipped } = await restarted.restore();
+    expect(restarted.list()).toEqual([]);
+    expect(restarted.syncedRosters()[0]?.run).toEqual({ [member.name]: "failed" });
+    expect(skipped).toEqual([expect.stringMatching(/stale local grant.*cafe team trust-path/)]);
+
+    trustMemberPath(store, roster, "repo", member.name, member.dir);
+    restarted.startTeam(roster, spec);
+    expect(restarted.syncedRosters()[0]?.run[member.name]).not.toBe("failed");
   });
 
   it("stops removed and narrowed workers during sync without starting new members", async () => {

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -283,6 +283,33 @@ describe("v4-31 daemon API and team start", () => {
     }
     expect(ok.status, await ok.clone().text()).toBe(200);
     await waitFor(() => running(sup).includes("dev2"));
+  });
+
+  it.each([{ members: ["dev2"] }, { member: "dev2" }])("team start with %j leaves a replaced write directory for explicit sync (#335)", async (selection) => {
+    const fx = fixture();
+    const d = await startDaemon("v431-replaced-directory", { mode: "root" });
+    cleanup.push(d.stop);
+    const team = fx.write(five);
+    const sup = fx.make();
+    d.daemon.supervisor = sup;
+    d.daemon.publishRoster(fx.roster, team);
+    const original = readState(fx.home, "team-write-scopes.json");
+    const cwd = join(fx.roster, "dev2");
+    renameSync(cwd, join(fx.roster, "old-dev2"));
+    mkdirSync(cwd);
+
+    const post = (body: object) => fetch(`http://${d.addr}/api/baristas`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ dir: fx.roster, ...body }) });
+    const refused = await post(selection);
+    expect(refused.status).toBe(400);
+    expect(await refused.text()).toMatch(/dev2's write directory changed.*cafe team sync/);
+    expect(sup.list()).toEqual([]);
+    expect(readState(fx.home, "team-write-scopes.json")).toEqual(original);
+
+    const synced = await post({ members: ["dev2"], sync: true });
+    expect(synced.status, await synced.clone().text()).toBe(200);
+    const started = await post(selection);
+    expect(started.status, await started.clone().text()).toBe(200);
+    expect(running(sup)).toContain("dev2");
   });
 
   // Review r57: the first one-member start recorded only that member, so the next start read as drift.

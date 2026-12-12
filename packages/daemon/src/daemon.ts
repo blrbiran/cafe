@@ -2614,7 +2614,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     this.supervisor!.completeTeamRelocation(relocation.id);
   }
 
-  publishRoster(rosterDir: string, team: TeamSpec, relocationId?: string): void {
+  publishRoster(rosterDir: string, team: TeamSpec, relocationId?: string, options?: { preserveCommittedWriterIdentity?: boolean }): void {
     const parsed = TeamLaunchSpec.safeParse(team);
     if (!parsed.success) throw invalidInput(parsed.error.issues);
     team = parsed.data;
@@ -2650,7 +2650,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       }
     }
     try {
-      this.supervisor?.commitRosterWriteScopes(canonical, team);
+      this.supervisor?.commitRosterWriteScopes(canonical, team, options);
     } catch (err) {
       throw new RpcError("bad_request", (err as Error).message);
     }

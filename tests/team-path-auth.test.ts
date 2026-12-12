@@ -90,6 +90,29 @@ describe("team path authorization", () => {
     expect(readPathGrants(stateStore(home))[0]?.state).toBe("revoked");
   });
 
+  it("keeps a grant with a changed device ID stale until the directory is explicitly trusted again (#335)", () => {
+    const store = stateStore(dir("cafe-grant-home-"));
+    const root = dir();
+    const external = dir("cafe-grant-target-");
+    symlinkSync(external, join(root, "external"));
+    roster(root, "external");
+    expect(() => validateMemberPath(store, root, "worker", "external")).toThrow(/requires an exact local grant/);
+
+    const first = trustMemberPath(store, root, "team", "worker", "external");
+    const [original] = readPathGrants(store);
+    store.durably(() => store.state.replaceList("team_path_grants", [{ ...original!, dev: original!.dev + 1 }]));
+    expect(readPathGrants(store)).toMatchObject([{ grantId: first.grantId, state: "stale" }]);
+    expect(() => validateMemberPath(store, root, "worker", "external"))
+      .toThrow(/stale local grant.*filesystem device changed.*next:.*cafe team trust-path/);
+
+    const next = trustMemberPath(store, root, "team", "worker", "external");
+    expect(next.grantId).not.toBe(first.grantId);
+    expect(validateMemberPath(store, root, "worker", "external").realPath).toBe(next.realPath);
+    expect(readPathGrants(store)).toMatchObject([
+      { grantId: first.grantId, state: "stale" }, { grantId: next.grantId, state: "active" },
+    ]);
+  });
+
   it("allows multiple exact grants for one member and revokes by ID after path loss", () => {
     const home = dir("cafe-grants-home-");
     const root = dir("cafe-grants-root-");

@@ -1244,7 +1244,7 @@ const ROUTES: Route[] = [
             const held = sup.heldMembers(rosterDir).filter((name) => names.includes(name));
             if (held.length) throw new RpcError("conflict", `${held.join(", ")} held after a safety stop; run cafe team sync --dir ${rosterDir} first`);
           }
-          daemon.publishRoster(rosterDir, doc.team);
+          daemon.publishRoster(rosterDir, doc.team, undefined, { preserveCommittedWriterIdentity: !reconciliation });
           if (reconciliation) {
             await daemon.rosterPublished(rosterDir);
             const publishPending = daemon.teamPublishPending(rosterDir);
@@ -1270,7 +1270,7 @@ const ROUTES: Route[] = [
           if (!sup) throw new RpcError("unavailable", "barista supervisor disabled");
           refuseStartInDrift(rosterDir);
           if (sup.heldMembers(rosterDir).includes(member)) throw new RpcError("conflict", `${member} is held after a safety stop; run \`cafe team sync --dir ${rosterDir}\` first`);
-          daemon.publishRoster(rosterDir, loaded.team);
+          daemon.publishRoster(rosterDir, loaded.team, undefined, { preserveCommittedWriterIdentity: true });
           const one = { ...loaded.team, members: loaded.team.members.filter((m) => m.name === member) };
           return send(res, 200, sup.startTeam(rosterDir, one, true, loaded.team.members));
         });
