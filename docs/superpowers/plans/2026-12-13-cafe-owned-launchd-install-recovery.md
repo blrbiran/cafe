@@ -25,7 +25,7 @@
 
 ### Task 1. Compensate the owned launchd replacement
 
-- [ ] Add failing cases to `tests/service.test.ts` using its manager double, including active old replacement and inactive file, a changed config that must preserve the candidate, failed unload before config mutation, and rejected restoration. Expect `service_install_failed` only on verified recovery, otherwise `service_install_recovery_required`.
-- [ ] Extract `readFileImage` and `replaceFileImage` into `packages/daemon/src/proc/file-image.ts` and reuse the writer in `config.ts`. Introduce `loaded` in `ServiceJobObservation` and lock-scoped launchd unload/absence/bootstrap checks in `packages/cli/src/service-job.ts`.
-- [ ] Wire the install sequence and recovery into `packages/cli/src/service.ts`, and add a PID check to the existing `assertNotForeign` path for `groups/daemon.ts`. Keep Linux path unchanged. Validate and restore config first, under the lease, then verify the recovered manager and daemon after releasing the lease.
-- [ ] Run service/service-job, managed-update and CLI verification. Try native failure in a unique job label and scratch Home; never use the real service label. Review, report gaps and commit.
+- [x] Add failing cases to `tests/service.test.ts` using its manager double, including active old replacement and inactive file, a changed config that must preserve the candidate, failed unload before config mutation, and rejected restoration. Expect `service_install_failed` only on verified recovery, otherwise `service_install_recovery_required`.
+- [x] Extract `readFileImage` and `replaceFileImage` into `packages/daemon/src/proc/file-image.ts` and reuse the writer in `config.ts`. Introduce `loaded` in `ServiceJobObservation` and lock-scoped launchd unload/absence/bootstrap checks in `packages/cli/src/service-job.ts`.
+- [x] Wire the install sequence and recovery into `packages/cli/src/service.ts`, and add a PID check to the existing `assertNotForeign` path for `groups/daemon.ts`. Keep Linux path unchanged. Validate and restore config first, under the lease, then verify the recovered manager and daemon after releasing the lease.
+- [x] Run service/service-job, managed-update and CLI verification. Try native failure in a unique job label and scratch Home; never use the real service label. Review, report gaps and commit.

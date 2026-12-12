@@ -264,6 +264,18 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 121 — 延期结果收口、原生作业恢复、运行时实测
+
+- **接手。** 先核对 `main...origin/main`、工作树和 `/api/health`；不从提交号推断部署状态。外部台账只读，当前检查 21 条开放、0 个结构错误、205 条 W278；由维护者补归档并保留指针。源码协议仍为 7，普通 schema 12（可读至 13）。
+- **#304 建议复测后结掉同 Host 显式延期子范围。** Thread 详情与精确 Order 显示「还没结果」及原 ID 的 `cafe wait`，精确 JSON 保留标志。已知关单的 interim 明确拒绝，不再回报未落盘的成功；带齐原双 ID 可在处理另一单时补报。显式延期只接纳首份有效结果，成员与有权限的操作员共享同文重试/异文冲突规则。试验覆盖两种到达顺序、操作员 HTTP 回执后回读、成员移出注册表后重试、历史精确结果、明文/TLS 和普通委派回归。跨 Host 声明、子单延期、自动补偿及 Connector 晚报仍不在此范围。[规格](../superpowers/specs/2026-12-13-cafe-pending-result-delivery-design.md) · [计划](../superpowers/plans/2026-12-13-cafe-pending-result-delivery.md)
+- **#386 仍部分解决，登记旧 launchd 作业。** 隔离原生 launchd 拒绝候选后，已运行的旧 daemon 以新 PID 恢复并与本机健康 PID 一致；原来未加载的保持未加载。两例配置和定义的字节、权限逐一核对。归属不明、已加载候选或配置竞争时不盲改，保留私有旧文件副本。`--dry-run` 归属预检已有，规范首装输出不是漏检。仍待 systemd 部分启用、原生半成功、进程被杀后的恢复；本轮证据不是 #332 托管自动回退或 #319 B2。[规格](../superpowers/specs/2026-12-13-cafe-owned-launchd-install-recovery-design.md) · [计划](../superpowers/plans/2026-12-13-cafe-owned-launchd-install-recovery.md)
+- **#341 继续部分解决。** 隔离实装 Pi 1.7.0 / OMP 19.4.1 的 PTY/RPC 续接保留已落盘的会话 ID 和路径；空新会话报告的路径可能还没文件，fork 换 ID 和路径但复制元数据。已评审本地私有绑定方案。先解决会话切换时的重连、拒绝时不改恢复凭证、校验 Home/Host/成员和旧凭证迁移；未修改产品注册或用户会话。[设计与证据](../superpowers/specs/2026-12-13-cafe-tui-session-identity-design.md)
+- **#344 登记实装取证，不翻默认。** 两运行时显式加载 Cafe、排除 settings 配置的 canary 扩展，保留工具和 skills；均以回环模型执行写入。OMP 仍启动并调用已配置 MCP；Pi 仍受 settings 和包解析影响。完整项目/包来源及重试恢复矩阵未验。#293 普通提问者诊断、#347 老进程首次加载另一个 provider 保留，未新增行为。[矩阵](../superpowers/specs/2026-12-12-cafe-headless-worker-extensions-design.md)
+- **#331/#333 保持开放。** 两个等匹配成员交换等待状态，实际 daemon 两次都选可用者并收到其答复，保留端到端回归。统计建议：`fallbackRate` 的分母为进入模型路径的决策（含队列超时），`rewriteRate/noOwnerRate` 的分母为有效模型决策（含命中模型缓存，排除显式地址和唯一候选跳过），`skipRate` 用已经结算且有证据的多目标收件人计数。实际字段、来源与历史覆盖需另评审，不从 reason 文字推断，不把样本不足报作 0%。真实模型抽样需授权。未知任务仍有界兜底。
+- **未做与门槛。** #376 P0 等授权闭库副本和同期所有者证据；#332 仍关闭广告，等原生托管自动回退、混版被动复制和原所有者备份恢复。#392 只保留协议 8/schema 14 候选设计。#335 物理重启/目录替换及 #365/#381 真实 SSH 双 Host 未跑。#319 B2、#321/#327 粒度压缩、#329/#350/#353/#378 和 #348 正文去重按原取舍，不为删行数或新增开关重开。
+
+- **验证与运行。** 两条服务审查发现先加失败用例，再修复停止前最终管理器归属校验和加载旧作业时的配置校验。首轮全量 1 条 `.cafe` 缺失用例只在临时目录清理时 `ENOTEMPTY`；去掉该用例与断言无关的后台 worker，相关定向 69/69。最终 `CAFE_TEST_RERUN=0 npm test -- --maxWorkers=2`：380 个文件，2,444 通过、2 跳过、退出 0。Typecheck、Web 检查与构建、严格规则路由 148/148 且零不稳定、`git diff --check` 均通过。离线实包冒烟通过，Discord 外部运行时按离线跳过；另用实包 CLI/daemon 验证延期详情、续单隔离、补报同文幂等和异文冲突。最终服务守卫后重跑隔离原生旧作业恢复。确认本机无打开 Order 后重启源码运行的 daemon，PID 已变，协议 7/schema 12，显式延期有广告、同机收集无广告。确认 CSS/JS/图标字节一致，HTML 仅有预期的图标指纹改写。无付费模型、无 npm 发布。
+
 ### Round 120 — 路由判据、显式延期与 Notice 评审
 
 - **接手。** 先核对工作树、`main...origin/main` 和运行端版本。外部台账只读，实查 21 条开放、0 个结构错误、203 条 W278。维护者补配套归档并保留指针。源码协议 7，普通启动仍到 schema 12，可读上限 13。[规格](../superpowers/specs/2026-12-13-cafe-routing-admission-design.md) · [计划](../superpowers/plans/2026-12-13-cafe-routing-admission.md)
