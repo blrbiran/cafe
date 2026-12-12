@@ -476,10 +476,14 @@ export function lockServiceJob(job: ServiceJobIdentity, opts: ServiceJobOptions 
     }
     return check();
   };
-  const unloadLaunchd = () => {
-    const current = readManager(job, runner);
-    if (current.kind === "absent") return;
-    if (current.kind === "failed") throw new Error(`service_stop_unverified: ${current.detail}`);
+  const unloadLaunchd = (verifyLoaded?: () => boolean) => {
+    if (verifyLoaded) {
+      if (!verifyLoaded()) return;
+    } else {
+      const current = readManager(job, runner);
+      if (current.kind === "absent") return;
+      if (current.kind === "failed") throw new Error(`service_stop_unverified: ${current.detail}`);
+    }
     run(["launchctl", "bootout", `${job.domain}/${job.label}`]);
     if (!waitFor(() => readManager(job, runner).kind === "absent")) {
       throw new Error(`service_stop_unverified: ${job.label} is still visible; ${job.file} was kept`);
@@ -523,7 +527,11 @@ export function lockServiceJob(job: ServiceJobIdentity, opts: ServiceJobOptions 
       if (job.platform !== "darwin") throw new Error("expected a launchd job");
       const before = requireOwned(cafeHome);
       assertFileImage(job.file, expected);
-      if (before?.loaded) unloadLaunchd();
+      if (before?.loaded) unloadLaunchd(() => {
+        const verified = requireOwned(cafeHome);
+        assertFileImage(job.file, expected);
+        return verified?.loaded === true;
+      });
       requireUnloadedLaunchd(expected);
     },
     requireUnloadedLaunchd,

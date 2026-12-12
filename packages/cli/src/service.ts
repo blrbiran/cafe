@@ -324,8 +324,14 @@ async function installLaunchd(f: ServiceFile, locked: LockedServiceJob, initial:
         assertFileImage(f.file, prior);
         if (!old?.active && stillLoaded.active) throw new Error("the previously idle job is now running");
         if (old?.active) {
+          const check = () => {
+            assertFileImage(f.file, prior);
+            if (hooks.root) assertFileImage(path, preflightConfig);
+          };
+          check();
           if (!stillLoaded.active) locked.start(home);
           await verifyRestoredJob(locked, home, hooks);
+          check();
         }
         outcome = "The previous definition and job were kept.";
       } else {
