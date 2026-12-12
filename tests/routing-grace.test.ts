@@ -10,8 +10,9 @@ import { FAST, barista, customer, identity, startDaemon, tempDir, untilClosed, w
 
 const cleanup = useCleanup();
 
+// The feature is advertised since #332; this keeps every policy test independent of the list.
 function enableCollection(daemon: { features(): readonly string[] }) {
-  vi.spyOn(daemon, "features").mockReturnValue([...daemon.features(), "local-collection-v1"]);
+  if (!daemon.features().includes("local-collection-v1")) vi.spyOn(daemon, "features").mockReturnValue([...daemon.features(), "local-collection-v1"]);
 }
 
 describe("fan-out wait policy (#39)", () => {
@@ -47,15 +48,16 @@ describe("fan-out wait policy (#39)", () => {
   });
 
   it.each([
-    { mode: "omitted", flags: [], collect: undefined, answers: ["quick"] },
-    { mode: "any", flags: ["--collect", "any"], collect: "any", answers: ["quick"] },
-    { mode: "all", flags: ["--collect", "all"], collect: "all", answers: ["quick", "slow"] },
-  ])("preserves CLI collect intent ($mode) with legacy settlement", async ({ flags, collect, answers }) => {
+    { mode: "omitted", body: {}, collect: undefined, answers: ["quick"] },
+    { mode: "any", body: { collect: "any" }, collect: "any", answers: ["quick"] },
+    { mode: "all", body: { collect: "all" }, collect: "all", answers: ["quick", "slow"] },
+  ])("legacy request without the marker keeps legacy settlement ($mode)", async ({ body, collect, answers }) => {
     const graceMs = 60;
     const d = await startDaemon("collect-ingress", { mode: "root", timing: { ...FAST, graceMs } });
     cleanup.push(d.stop);
-    // Production remains on the legacy contract until rollback/old-writer fencing is available.
-    expect(d.daemon.features()).not.toContain("local-collection-v1");
+    // #332: the capability is advertised, but a request without the marker keeps legacy settlement
+    // (an older CLI or MCP client). Drive the HTTP entry directly, as such a client would.
+    expect(d.daemon.features()).toContain("local-collection-v1");
     let acknowledgeSlow!: () => void;
     let releaseSlow!: () => void;
     const slowAck = new Promise<void>((resolve) => { acknowledgeSlow = resolve; });
@@ -77,11 +79,13 @@ describe("fan-out wait policy (#39)", () => {
       acknowledgeSlow();
       releaseSlow();
     });
-    const { stdout } = await promisify(execFile)(process.execPath, [
-      resolve(import.meta.dirname, "../packages/cli/bin/cafe.js"),
-      "--json", "ask", "--async", "--broadcast", ...flags, "collect test",
-    ], { env: { ...process.env, CAFE_HOME: d.home, CAFE_DAEMON: d.addr, CAFE_TOKEN: "t0k" } });
-    const { threadId, orderId } = JSON.parse(stdout) as { threadId: string; orderId: string };
+    const res = await fetch(`http://${d.addr}/api/orders`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-cafe-order-owner": "e".repeat(64) },
+      body: JSON.stringify({ body: "collect test", broadcast: true, ...body }),
+    });
+    expect(res.status).toBe(200);
+    const { threadId, orderId } = await res.json() as { threadId: string; orderId: string };
     const file = d.daemon.thread(threadId)!.meta.file;
     const readEvents = () => d.daemon.store.readOrderEvents(file, orderId);
     const created = readEvents().find(({ event }) => event.type === "order.created")?.event;
@@ -107,6 +111,40 @@ describe("fan-out wait policy (#39)", () => {
     expect(beforeClose.flatMap(({ event }) => event.type === "order.declined" && event.skipped ? [event.reason] : [])).toEqual(
       collect === "all" ? [] : ["skipped: another Barista answered first"],
     );
+  });
+
+  it("lets the CLI negotiate the policy for an explicit --collect any", async () => {
+    const d = await startDaemon("collect-cli-negotiates", { mode: "root", timing: { ...FAST, graceMs: 60 } });
+    cleanup.push(d.stop);
+    const fasthandle: OrderHandle[] = [];
+    const slowhandle: OrderHandle[] = [];
+    const fast = await barista(d.addr, identity("fast"), async (h) => { fasthandle.push(h); });
+    cleanup.push(() => fast.client.close());
+    const slow = await barista(d.addr, identity("slow"), async (h) => { slowhandle.push(h); });
+    cleanup.push(() => slow.client.close());
+    const { stdout } = await promisify(execFile)(process.execPath, [
+      resolve(import.meta.dirname, "../packages/cli/bin/cafe.js"),
+      "--json", "ask", "--async", "--broadcast", "--collect", "any", "collect test",
+    ], { env: { ...process.env, CAFE_HOME: d.home, CAFE_DAEMON: d.addr, CAFE_TOKEN: "t0k" } });
+    const { threadId, orderId } = JSON.parse(stdout) as { threadId: string; orderId: string };
+    const file = d.daemon.thread(threadId)!.meta.file;
+    const created = d.daemon.store.readOrderEvents(file, orderId).find(({ event }) => event.type === "order.created")?.event;
+    expect(created).toMatchObject({ type: "order.created", collectionPolicy: { version: "local-collection-v1", graceMs: 60 } });
+    // Both targets acknowledged; the first answer must keep the Order open for the acknowledged one.
+    await waitFor(() => fasthandle.length === 1 && slowhandle.length === 1);
+    await fasthandle[0]!.ack();
+    await slowhandle[0]!.ack();
+    await fasthandle[0]!.reply("quick");
+    await delay(3 * 60);
+    expect(d.daemon.closingEvent(threadId, orderId)).toBeUndefined();
+    await slowhandle[0]!.reply("slow");
+    await waitFor(() => !!d.daemon.closingEvent(threadId, orderId));
+    const finals = d.daemon.store.readOrderEvents(file, orderId)
+      .flatMap(({ event }) => { const reply = orderReplyView(event); return reply?.final ? [reply.text] : []; });
+    expect(finals).toEqual(["quick", "slow"]);
+    // #332: committing the policy fenced the Home to schema 13 in the same transaction.
+    const health = await (await fetch(`http://${d.addr}/api/health`)).json() as { schema?: { version: number; target: number } };
+    expect(health.schema).toMatchObject({ version: 13, target: 12 });
   });
 
   it("commits a negotiated shared-body policy and keeps an acknowledged target past grace", async () => {

@@ -247,6 +247,11 @@ not a turn. `cafe team stop` only stops workers; the roster stays.
 - `collect: all`: `cafe ask --collect all` keeps a multicast Thread open until
   every target answers or the deadline; silent targets are skipped, not
   counted as declines.
+- `collect: any` with a current daemon: an explicit `--collect any` lets an
+  acknowledged member hold the Order until its deadline instead of being marked
+  skipped once someone else answers first. Using this on a Home raises its
+  database schema to 13, so older Cafe releases can no longer open that Home
+  (a Home that never uses it stays at 12 and remains reversible).
 - An **observer** (`observer: true`) is never routed to. It receives one
   channel digest per interval (not one message per Order) and can send fresh
   Orders. Run an observer on the Root or on the team's own Host; a child's
@@ -443,13 +448,13 @@ Changing the Node version (or moving the repo) invalidates the absolute paths re
 
 ### Upgrading across protocol versions
 
-This branch uses protocol 7 and database schema 12. Check your running daemon with `cafe daemon status`. Plan a maintenance window for the hub and its peers. `cafe update apply` requires a matching wire protocol.
+This branch uses protocol 7. A daemon opens the database at schema 12; a Home that commits a `local-collection` policy is raised to the schema 13 fence (see below). Check your running daemon with `cafe daemon status`. Plan a maintenance window for the hub and its peers. `cafe update apply` requires a matching wire protocol.
 
 1. Stop the daemons on every Host, including the hub, and retain a verified pre-upgrade database backup for each Home. If the outgoing build provides `cafe daemon backup`, run it after stopping the daemon. Otherwise, preserve the stopped database and any matching SQLite sidecar files as one set. Keep the Home's configuration, operator key, attachments, TLS material and Connector state if you need to recover the full installation.
 2. Install the same new Cafe version on every Host and on machines that run the CLI or a Connector. Start the hub first, then its peers. The daemon migrates the database on first start and rebuilds the search index in the background when needed.
 3. Restart the Pi, oh-my-pi and Claude Code sessions using Cafe, restart Connectors, and reload Web tabs. Check `cafe daemon status` for the expected schema and connected Hosts.
 
-**Rollback.** `cafe update rollback` checks database compatibility before switching binaries. A downgrade does not reverse a database migration. Before the new release accepts any writes, you can stop it and restore its verified pre-upgrade database into the same Home with the original operator key. Once it accepts writes, use a forward fix to preserve them. See the [updater specification](https://github.com/blrbiran/cafe/blob/main/docs/specs/v4-2-update-rollback.md) and the design records for [protocol 5](https://github.com/blrbiran/cafe/blob/main/docs/superpowers/specs/2026-12-09-cafe-log-shipping-v16-design.md), [protocol 6](https://github.com/blrbiran/cafe/blob/main/docs/superpowers/specs/2026-12-10-cafe-architecture-master-plan-v17-design.md) and [protocol 7](https://github.com/blrbiran/cafe/blob/main/docs/superpowers/specs/2026-12-10-cafe-architecture-master-plan-v18-design.md).
+**Rollback.** `cafe update rollback` checks database compatibility before switching binaries. A downgrade does not reverse a database migration. Before the new release accepts any writes, you can stop it and restore its verified pre-upgrade database into the same Home with the original operator key. Once it accepts writes, use a forward fix to preserve them. A Home that committed a local-collection policy is at schema 13; an older release refuses to open it, and the updater refuses that downgrade instead of starting a release that cannot run. See the [updater specification](https://github.com/blrbiran/cafe/blob/main/docs/specs/v4-2-update-rollback.md) and the design records for [protocol 5](https://github.com/blrbiran/cafe/blob/main/docs/superpowers/specs/2026-12-09-cafe-log-shipping-v16-design.md), [protocol 6](https://github.com/blrbiran/cafe/blob/main/docs/superpowers/specs/2026-12-10-cafe-architecture-master-plan-v17-design.md) and [protocol 7](https://github.com/blrbiran/cafe/blob/main/docs/superpowers/specs/2026-12-10-cafe-architecture-master-plan-v18-design.md).
 
 ## oh-my-pi
 

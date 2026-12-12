@@ -217,6 +217,10 @@ targets）；都不在线时报 `responders_offline`，不再退回 rules/LLM �
   `cafe ask --escalate --parent <orderId> --parent-thread <threadId>`。
 - `collect: all`：`cafe ask --collect all` 会让多播 Thread 等到所有 target
   交活或到 deadline；沉默的 target 记为 skipped，不算婉拒。
+- `collect: any`（新 daemon）：显式 `--collect any` 下，已确认接单的成员可以一直
+  持有订单到 deadline，而不是在别人先回答后被记为 skipped。在一个 Home 上使用
+  该能力会把数据库 schema 升到 13，旧版 Cafe 之后不能再打开该 Home（从未使用
+  它的 Home 仍停在 12，可以回退）。
 - **observer**（`observer: true`）永远不会被路由选中。它每个周期收一条
   channel 摘要（不是每条消息），也可以主动发新单。observer 请放在 Root 或
   team 所在的机器；Root 离线时子机的摘要有 `partial` 标记。
@@ -393,13 +397,13 @@ cafe doctor
 
 ### 跨协议升级
 
-当前分支使用协议 7 和数据库 schema 12。用 `cafe daemon status` 检查正在运行的版本。协调中心节点和其他机器在同一维护窗口升级。`cafe update apply` 要求线协议相同。
+当前分支使用协议 7。daemon 打开数据库时停在 schema 12；提交过 `local-collection` 策略的 Home 会升到 schema 13 的护栏（见下）。用 `cafe daemon status` 检查正在运行的版本。协调中心节点和其他机器在同一维护窗口升级。`cafe update apply` 要求线协议相同。
 
 1. 停掉所有 Host 上的 daemon，为每个 Home 保留一份经过验证的升级前备份。旧版本有 `cafe daemon backup` 时，在停机后使用它。否则将已停机的数据库和对应的 SQLite 旁文件作为一组保留。要恢复整个 Home，还需要配置、operator key、附件、TLS 材料和 Connector 状态。
 2. 在各 Host 及运行 CLI 或 Connector 的机器上安装同一个新版本。先启动中心节点，再启动其余 daemon。第一次启动时 daemon 会迁移数据库，并在需要时后台重建搜索索引。
 3. 重启已加载 Cafe 集成的 Pi、oh-my-pi 和 Claude Code 会话，重启 Connector，刷新 Web 标签页。用 `cafe daemon status` 核对 schema 和各 Host 的连接状态。
 
-**回退。** `cafe update rollback` 切换二进制前会检查数据库兼容性。旧版程序无法反向迁移数据库。新版接收写入之前，可以停机，把经过验证的升级前数据库恢复到同一 Home，并保留原有 operator key。新版接收写入之后，应向前修复以保留新数据。[升级器规格](https://github.com/blrbiran/cafe/blob/main/docs/specs/v4-2-update-rollback.md) · [协议 7 设计记录](https://github.com/blrbiran/cafe/blob/main/docs/superpowers/specs/2026-12-10-cafe-architecture-master-plan-v18-design.md)
+**回退。** `cafe update rollback` 切换二进制前会检查数据库兼容性。旧版程序无法反向迁移数据库。新版接收写入之前，可以停机，把经过验证的升级前数据库恢复到同一 Home，并保留原有 operator key。新版接收写入之后，应向前修复以保留新数据。提交过 local-collection 策略的 Home 处于 schema 13，旧版会拒绝打开；升级器会拒绝这种降级，而不会启动一个无法运行的版本。[升级器规格](https://github.com/blrbiran/cafe/blob/main/docs/specs/v4-2-update-rollback.md) · [协议 7 设计记录](https://github.com/blrbiran/cafe/blob/main/docs/superpowers/specs/2026-12-10-cafe-architecture-master-plan-v18-design.md)
 
 ## oh-my-pi
 
