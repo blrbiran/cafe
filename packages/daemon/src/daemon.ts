@@ -7587,6 +7587,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       hostAuth,
       refusals: refused,
       failedBaristas: (this.supervisor?.list() ?? []).filter((w) => w.state === "failed").map((w) => ({ dir: w.dir, slot: w.slot, agent: w.agent, lastError: w.lastError, log: w.log })),
+      runtimeChanges: this.supervisor?.runtimeChanges(),
       logBytes,
       offlineMachines: offline,
       refusedForgetMs: this.timing.refusedForgetMs,

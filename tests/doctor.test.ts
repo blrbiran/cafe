@@ -1,10 +1,10 @@
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { describe, expect, it } from "vitest";
-import { startDaemon, useCleanup, tempDir } from "./helpers.ts";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { delimiter, join, resolve } from "node:path";
+import { describe, expect, it, vi } from "vitest";
+import { startDaemon, useCleanup, tempDir, waitFor } from "./helpers.ts";
 import { doctorSummary } from "../packages/cli/src/doctor.ts";
 
 const BIN = resolve(import.meta.dirname, "../packages/cli/bin/cafe.js");
@@ -216,6 +216,90 @@ describe("cafe doctor", () => {
     expect(r.stdout).toContain("not managed by cafe");
     expect(r.stdout).toContain("cafe commands install --agent claude --force");
     expect(readFileSync(own, "utf8")).toBe("my command");
+  });
+});
+
+describe("headless runtime freshness (#347)", () => {
+  const script = '#!/bin/sh\nprintf "runtime-ready\\n"\nwhile IFS= read -r line; do :; done\n';
+
+  async function runningRuntime(cwd: string, agent: string, ...runtimePaths: string[]) {
+    writeFileSync(join(cwd, ".cafe"), "name: runtime-test\n");
+    cleanup.push(() => vi.unstubAllEnvs());
+    vi.stubEnv("PATH", [...runtimePaths, "/usr/bin", "/bin"].join(delimiter));
+    const d = await startDaemon("runtime-doctor", { mode: "root", noSupervisor: false });
+    cleanup.push(d.stop);
+    vi.stubEnv("PATH", "");
+    const sup = d.daemon.supervisor!;
+    const [worker] = sup.start({ dir: cwd, bin: agent, access: "workspace-write" });
+    await waitFor(() => existsSync(worker!.log) && readFileSync(worker!.log, "utf8").includes("runtime-ready"));
+    const userHome = tempDir(cleanup, "cafe-doc-user-");
+    const checks = async () => {
+      const result = await doctor(cwd, d.home, d.addr, userHome, "--json");
+      expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+      return (JSON.parse(result.stdout) as { checks: import("../packages/cli/src/doctor.ts").DoctorCheck[] }).checks;
+    };
+    return { checks, worker, sup };
+  }
+
+  it("does not assume which launcher ran when two PATH candidates appear runnable", async () => {
+    const cwd = tempDir(cleanup, "cafe-doc-runtime-");
+    const first = join(cwd, "first", "pi");
+    mkdirSync(join(cwd, "first"));
+    mkdirSync(join(cwd, "second"));
+    // On Linux the guard's PATH lookup can skip this executable when its interpreter is missing.
+    writeFileSync(first, process.platform === "linux" ? `#!${join(cwd, "missing-interpreter")}\n` : script, { mode: 0o755 });
+    writeFileSync(join(cwd, "second", "pi"), script, { mode: 0o755 });
+    const { checks } = await runningRuntime(cwd, "pi", "first", "second");
+    writeFileSync(`${first}.new`, script, { mode: 0o755 });
+    renameSync(`${first}.new`, first);
+    expect((await checks()).find((c) => c.name === "runtime freshness")).toBeUndefined();
+  });
+
+  it.each([
+    { agent: "pi", pkg: "@earendil-works/pi-coding-agent", entry: "dist/bundle/cli.js", chunks: "dist/bundle/chunks", wrapper: false },
+    { agent: "omp", pkg: "@oh-my-pi/pi-coding-agent", entry: "dist/cli.js", chunks: undefined, wrapper: false },
+    { agent: "omp", pkg: "@oh-my-pi/pi-coding-agent", entry: "dist/cli.js", chunks: undefined, wrapper: true },
+  ])("warns on $agent runtime changes (wrapper: $wrapper) without restarting", async ({ agent, pkg, entry, chunks, wrapper }) => {
+    const cwd = tempDir(cleanup, "cafe-doc-runtime-");
+    const pkgDir = join(cwd, "node_modules", pkg);
+    const runtimePath = join(pkgDir, wrapper ? "omp" : entry);
+    const runtimeBin = join(cwd, "runtime-bin");
+    mkdirSync(resolve(runtimePath, ".."), { recursive: true });
+    mkdirSync(runtimeBin);
+    writeFileSync(runtimePath, script, { mode: 0o755 });
+    const manifest = join(pkgDir, "package.json");
+    const writeManifest = (version: string) => writeFileSync(manifest, JSON.stringify({ name: pkg, version, bin: { [agent]: entry } }));
+    writeManifest("1.0.0");
+    symlinkSync(runtimePath, join(runtimeBin, agent));
+    if (chunks) {
+      mkdirSync(join(pkgDir, chunks));
+      writeFileSync(join(pkgDir, chunks, "chunk-old.js"), "old\n");
+    }
+    // The daemon uses a relative PATH entry, resolved in the worker's cwd, not the CLI's PATH.
+    const { checks, worker, sup } = await runningRuntime(cwd, agent, "runtime-bin");
+    expect((await checks()).find((c) => c.name === "runtime freshness")).toBeUndefined();
+
+    // A new non-runtime file can change the package root's timestamps without changing its code.
+    writeFileSync(join(pkgDir, "unrelated.txt"), "local note\n");
+    expect((await checks()).find((c) => c.name === "runtime freshness")).toBeUndefined();
+    if (wrapper) {
+      // This manifest does not name the launched executable, even though the package name matches.
+      writeManifest("2.0.0");
+      expect((await checks()).find((c) => c.name === "runtime freshness")).toBeUndefined();
+    }
+    if (chunks) {
+      renameSync(join(pkgDir, chunks, "chunk-old.js"), join(pkgDir, chunks, "chunk-new.js"));
+    } else {
+      // Simulate atomic replacement while preserving the exact version and executable contents.
+      writeFileSync(`${runtimePath}.new`, script, { mode: 0o755 });
+      renameSync(`${runtimePath}.new`, runtimePath);
+    }
+    const changed = (await checks()).filter((c) => c.name === "runtime freshness");
+    expect(changed).toEqual([expect.objectContaining({
+      level: "warn", detail: expect.stringMatching(new RegExp(`${agent} ${wrapper || !chunks ? "executable" : "package"}.*changed.*may`)), next: expect.stringContaining("cafe daemon restart"),
+    })]);
+    expect(changed[0]?.detail).not.toContain(pkgDir);
+    expect(sup.list()[0]).toMatchObject({ pid: worker!.pid, restarts: 0, running: true });
   });
 });
 

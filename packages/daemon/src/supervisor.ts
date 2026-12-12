@@ -17,6 +17,7 @@ import { probeGroup, readProcessStart, signalGroup } from "./proc/processStart.t
 import { sleep, killVerifiedGroup, waitGone } from "./proc/process-group.ts";
 import { type WriteScope, captureWriteScope, overlapFix, writeScopesOverlap } from "./teams/write-scope.ts";
 import { type ProbeCode, readonlyToolArgs, type ProbeResult, probeReadonlyRuntime } from "./proc/runtime-probe.ts";
+import { observeRuntimeLaunch, runtimeChange, type RuntimeChange, type RuntimeLaunch } from "./proc/runtime-freshness.ts";
 
 export interface BaristaSpec {
   /** Directory the headless pi runs in (its `.cafe` decides identity). */
@@ -58,6 +59,7 @@ export interface Worker {
   startedAt?: string;
   restarts: number;
   launchedAt?: number;
+  runtimeLaunch?: RuntimeLaunch;
   timer?: ReturnType<typeof setTimeout>;
   pendingProbe?: Promise<void>;
   stopping: boolean;
@@ -1397,6 +1399,14 @@ export class Supervisor {
     return ws.length;
   }
 
+  /** On-demand diagnostics only; executable and package paths stay inside this Host. */
+  runtimeChanges(): RuntimeChange[] {
+    return this.workers.flatMap((w) => {
+      if (w.stopping || !w.child?.pid || w.child.exitCode !== null || w.child.signalCode !== null || !w.runtimeLaunch) return [];
+      return runtimeChange(w.runtimeLaunch) ?? [];
+    });
+  }
+
   list(): WorkerInfo[] {
     return this.workers.map((w) => ({
       dir: w.spec.dir,
@@ -1583,6 +1593,8 @@ export class Supervisor {
       } : {}),
       CAFE_AGENT_RESUME_FILE: join(this.home, "agent-identities", `${scope}.json`),
     });
+    const runtime = w.spec.agent ? undefined : agentKind(bin);
+    w.runtimeLaunch = runtime ? observeRuntimeLaunch(runtime, bin, workDir, env.PATH) : undefined;
     // fd 3 is the guard's parent-death pipe: we keep our end open and never write to it.
     const child = spawn(process.execPath, args, { cwd: workDir, env, stdio: ["pipe", "pipe", "pipe", "pipe"], detached: true });
     w.child = child;
@@ -1672,6 +1684,7 @@ export class Supervisor {
         log?.close();
       }, EXIT_DRAIN_MS + 100).unref?.();
       w.child = undefined;
+      delete w.runtimeLaunch;
       delete w.dialogCancellations;
       w.startedAt = undefined;
       this.saveRuntime();

@@ -13,6 +13,8 @@
  * at the call site and keeps the cleanup ordering in the one place that owns it.
  */
 
+import type { RuntimeChange } from "./proc/runtime-freshness.ts";
+
 export type Check = { name: string; level: "ok" | "warn" | "fail"; detail: string; next?: string };
 
 export interface TlsSnapshot {
@@ -66,6 +68,7 @@ export interface DoctorSnapshot {
   hostAuth?: { level: "warn" | "ok"; detail: string; next?: string };
   refusals: Array<{ host: string; version?: string; at: number; recent: boolean }>;
   failedBaristas: Array<{ dir: string; slot: number; agent: string; lastError?: string; log: string }>;
+  runtimeChanges?: RuntimeChange[];
   logBytes?: number;
   offlineMachines: Array<{ displayName?: string; host: string }>;
   refusedForgetMs: number;
@@ -212,6 +215,20 @@ export function machineChecks(snap: DoctorSnapshot): Check[] {
   // #82: a supervised Barista that gave up says why, instead of only failing in its own log.
   for (const w of snap.failedBaristas) {
     checks.push({ name: "barista", level: "fail", detail: `${w.dir}#${w.slot} (${w.agent}) gave up: ${w.lastError?.split("\n")[0] ?? "it kept exiting"} — log: ${w.log}`, next: `cafe barista start --dir ${w.dir}${w.agent !== "pi" ? ` --agent ${w.agent}` : ""}` });
+  }
+
+  if (snap.runtimeChanges?.length) {
+    const counts = new Map<string, number>();
+    for (const { agent, changed } of snap.runtimeChanges) {
+      const label = `${agent} ${changed}`;
+      counts.set(label, (counts.get(label) ?? 0) + 1);
+    }
+    const changes = [...counts].map(([label, n]) => `${label} on disk changed since ${n} headless worker${n === 1 ? "" : "s"} launched`).join("; ");
+    checks.push({
+      name: "runtime freshness", level: "warn",
+      detail: `${changes}; these workers may still be using older runtime files`,
+      next: "on the daemon's Host, confirm the runtime installation is complete, then run cafe daemon restart when no Orders are in progress",
+    });
   }
 
   // #66: the log is capped, but a person should still hear about a file that keeps hitting the cap.
