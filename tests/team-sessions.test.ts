@@ -5,6 +5,7 @@ import { CafeClient, keepAlive } from "@cafe/protocol/client";
 import { managedAgentResumeStore } from "@cafe/protocol/cafe-file";
 import { FAST, barista, customer, identity, readState, startDaemon, untilClosed, useCleanup, waitFor } from "./helpers.ts";
 import { rootChild } from "./harness/pair.ts";
+import { runCafe } from "./cli-runner.ts";
 
 // v4-13: a team has one front door. `to: <team>` and a fresh message in the team channel reach
 // the orchestrator, never everyone; `broadcast` is the only way to wake the whole team; a
@@ -303,6 +304,15 @@ describe("team sessions (v4-13)", () => {
     expect(all.decision).toMatchObject({ targets: [], failure: "ambiguous_channel" });
     const channels = (await (await fetch(`http://${d.addr}/api/channels`)).json()) as Array<{ name: string; conflict?: boolean }>;
     expect(channels.find((c2) => c2.name === "shared")?.conflict).toBe(true);
+
+    d.daemon.publishRoster(d.home, TeamSpec.parse({ name: "b", channel: "shared", members: [{ name: "bo", duty: "orchestrator" }, { name: "b1", duty: "developer" }] }));
+    const b1 = await connect(d.addr, "b1", "developer", "shared", "b");
+    const ambiguous = await runCafe(["ask", "implement it", "--to", "developer"], { addr: d.addr, home: d.home });
+    expect(ambiguous.status).toBe(1);
+    expect(ambiguous.stderr).toContain("ambiguous_duty");
+    expect(ambiguous.stderr).toContain(a1.rec.address);
+    expect(ambiguous.stderr).toContain(b1.rec.address);
+    expect(ambiguous.stderr).not.toContain("unknown_team");
   });
 
   it("does not treat a loose sender as belonging to another team on a shared channel", async () => {

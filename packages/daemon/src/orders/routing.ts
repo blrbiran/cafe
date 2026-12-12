@@ -8,8 +8,6 @@ import type { RoutingDecision } from "@cafe/protocol";
  * rosters, the router or a clock, so they can be unit-tested without a Daemon. `route()` keeps the
  * lookup order and only calls into them once its facts are in hand.
  *
- * Failure codes and reason strings are byte-for-byte the ones the Daemon emitted before the move;
- * `routing:eval` (67/67) and `routing-rules`/`escalate` are the control arms.
  */
 
 export interface FrontDoorResult {
@@ -30,27 +28,27 @@ export function noOwnerDecision(): RoutingDecision {
   return { targets: [], mode: "unicast", reason: "no Barista appears responsible for this Order", router: "llm", candidates: [], confidence: 0, fanout: 0, noOwner: true };
 }
 
-/**
- * A non-default channel with no eligible member is not "no barista available": name the scope so an
- * agent does not read it as "everyone is offline" (v4-11). `elsewhere` is true when any barista is
- * online outside this channel.
- */
-export function channelFailure(decision: RoutingDecision, channel: string, defaultChannel: string, elsewhere: boolean): RoutingDecision {
+export function emptyRouterDecision(): RoutingDecision {
+  return { targets: [], mode: "broadcast", reason: "no eligible baristas", router: "rules", candidates: [], confidence: 0, fanout: 0 };
+}
+
+/** A scoped miss keeps its failure code and names the channels where a retry can reach someone. */
+export function channelFailure(decision: RoutingDecision, channel: string, defaultChannel: string, elsewhere: boolean, alternatives: string[]): RoutingDecision {
   if (decision.noOwner) return noOwnerDecision();
   if (decision.targets.length || decision.failure) return decision;
-  return { ...decision, failure: channel !== defaultChannel || elsewhere ? "no_channel_members" : "no_online_barista" };
+  const reason = alternatives.length
+    ? `No eligible recipients in #${channel}. Eligible recipients are available in ${alternatives.map((name) => `#${name}`).join(", ")}. Retry with --channel ${alternatives[0]}`
+    : decision.reason;
+  return { ...decision, reason, failure: channel !== defaultChannel || elsewhere ? "no_channel_members" : "no_online_barista" };
 }
 
 /** An explicit broadcast: to the whole team when the channel is scoped, else to everyone eligible. */
 export function broadcastDecision(
   targets: string[],
-  opts: { ambiguousChannel: boolean; channel: string; team?: { team: string }; defaultChannel: string; elsewhere: boolean },
+  opts: { ambiguousChannel: boolean; channel: string; team?: { team: string } },
 ): RoutingDecision {
   if (opts.ambiguousChannel) return { targets: [], mode: "broadcast", reason: `channel #${opts.channel} is shared; select a team before broadcasting`, router: "explicit", candidates: [], failure: "ambiguous_channel" };
-  return channelFailure(
-    { targets, mode: "broadcast", reason: opts.team ? `explicit broadcast to team ${opts.team.team}` : "customer asked everyone", router: "explicit", candidates: [] },
-    opts.channel, opts.defaultChannel, opts.elsewhere,
-  );
+  return { targets, mode: "broadcast", reason: opts.team ? `explicit broadcast to team ${opts.team.team}` : "customer asked everyone", router: "explicit", candidates: [] };
 }
 
 /**

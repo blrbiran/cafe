@@ -1,5 +1,5 @@
 import { batchedFrames } from "./net/batched-socket.ts";
-import { broadcastDecision, channelFailure, escalationDecision, frontDoorDecision } from "./orders/routing.ts";
+import { broadcastDecision, channelFailure, emptyRouterDecision, escalationDecision, frontDoorDecision } from "./orders/routing.ts";
 import { EventEmitter } from "node:events";
 import { Agent as HttpsAgent } from "node:https";
 import { createHash, randomBytes, timingSafeEqual, X509Certificate } from "node:crypto";
@@ -3985,13 +3985,12 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return host === this.host ? this.agents.has(agentId) : this.hasOrderRoute(host);
   }
 
-  private eligible(order: Order): AgentRecord[] {
+  private eligible(order: Order, channel: string | null = order.channel ?? DEFAULT_CHANNEL): AgentRecord[] {
     const excluded = new Set([order.from.id, ...order.chain]);
-    const channel = order.channel ?? DEFAULT_CHANNEL;
     return this.registry
       .all()
       .filter((r) => r.role === "barista" && r.status !== "offline" && !excluded.has(r.agentId))
-      .filter((r) => !r.observer && channelsOf(r).includes(channel))
+      .filter((r) => !r.observer && (channel === null || channelsOf(r).includes(channel)))
       .filter((r) => this.inTeamRoster(r))
       .filter((r) => this.hasOrderRoute(r.host));
   }
@@ -4149,6 +4148,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   /** The router's decision (the LLM or rules router, or the Root's): the only route that waits. */
   private async routeByRouter(order: Order, broadcast: boolean): Promise<RoutingDecision> {
     const candidates = this.eligible(order);
+    if (!candidates.length) return this.channelFailure(order, emptyRouterDecision(), { broadcast });
     await this.routerReady();
     if (this.router.name === "rules" && this.config.router.fallback === "root" && !this.isRoot && this.rootOnline) {
       try {
@@ -4164,16 +4164,52 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     const { team, ambiguous } = teamScope(this.teamView(), order);
     const targets = (team ? candidates.filter((r) => isTeamMember(r, team)) : candidates).map((r) => r.agentId);
     const channel = order.channel ?? DEFAULT_CHANNEL;
-    return broadcastDecision(targets, { ambiguousChannel: !!ambiguous, channel, team, defaultChannel: DEFAULT_CHANNEL, elsewhere: this.channelMembersElsewhere(channel) });
+    const decision = broadcastDecision(targets, { ambiguousChannel: !!ambiguous, channel, team });
+    return this.channelFailure(order, decision, { broadcast: true });
   }
 
-  /**
-   * A non-default channel with no eligible member is not "no barista available": name the scope so
-   * an agent does not read it as "everyone is offline" (v4-11).
-   */
-  private channelFailure(order: Order, decision: RoutingDecision): RoutingDecision {
+  private channelFailure(order: Order, decision: RoutingDecision, emptyPool?: { broadcast: boolean }): RoutingDecision {
     const channel = order.channel ?? DEFAULT_CHANNEL;
-    return channelFailure(decision, channel, DEFAULT_CHANNEL, this.channelMembersElsewhere(channel));
+    if (!decision.noOwner && (decision.targets.length || decision.failure)) return decision;
+    const freshScope = order.turn === 1 && !order.parentOrderId && !order.parentThreadId;
+    const alternatives = emptyPool && freshScope ? this.alternativeChannels(order, channel, emptyPool.broadcast) : [];
+    return channelFailure(decision, channel, DEFAULT_CHANNEL, this.channelMembersElsewhere(channel), alternatives);
+  }
+
+  private alternativeChannels(order: Order, channel: string, broadcast: boolean): string[] {
+    const byChannel = new Map<string, AgentRecord[]>();
+    for (const candidate of this.eligible(order, null)) {
+      for (const name of channelsOf(candidate)) {
+        if (name === channel) continue;
+        const members = byChannel.get(name) ?? [];
+        members.push(candidate);
+        byChannel.set(name, members);
+      }
+    }
+    if (!byChannel.size) return [];
+
+    const view = this.teamView();
+    const hiddenMarks = this.store.getKv<Record<string, number>>("hiddenChannels") ?? {};
+    // Match the channel list: a team's channel or new content overrides a hide mark.
+    const markedHidden = (name: string) => Object.hasOwn(hiddenMarks, name) && !view.rosters.some((r) => r.channel === name);
+    const contentActivity = [...byChannel.keys()].some(markedHidden)
+      ? new Map(this.store.threads.channelStats().map((s) => [s.channel, s.contentActivityAt]))
+      : undefined;
+
+    return [...byChannel].filter(([name, members]) => {
+      if (markedHidden(name) && (contentActivity?.get(name) ?? 0) <= hiddenMarks[name]!) return false;
+      if (broadcast) {
+        const { team, ambiguous } = teamScope(view, { ...order, channel: name });
+        return !ambiguous && (!team || members.some((r) => isTeamMember(r, team)));
+      }
+      if (name === DEFAULT_CHANNEL) return true;
+      // The retry will go through the channel's front door when a team owns it.
+      const owners = view.rosters.filter((r) => r.channel === name);
+      if (!owners.length) return true;
+      if (owners.length !== 1) return false;
+      const [target] = teamFrontDoor(view, owners[0]!, order.from).ids;
+      return members.some((r) => r.agentId === target);
+    }).map(([name]) => name).sort((a, b) => a.localeCompare(b)).slice(0, 5);
   }
 
   /** Any online barista outside `channel`? The scope names "no_channel_members" when one exists. */

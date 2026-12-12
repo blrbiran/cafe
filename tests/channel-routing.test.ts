@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { TeamSpec } from "@cafe/protocol";
+import { runCafe } from "./cli-runner.ts";
 import { FAST, barista, customer, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
 
 const cleanup = useCleanup();
@@ -67,6 +69,54 @@ describe("channel routing (v4-11)", () => {
     cleanup.push(() => member.client.close());
     const res = await c.ask({ body: "anyone here?", channel: "empty" });
     expect(res.decision).toMatchObject({ targets: [], failure: "no_channel_members" });
+    expect(res.decision.reason).toContain("#empty");
+    expect(res.decision.reason).toContain("--channel default");
+    const broadcast = await c.ask({ body: "anyone here?", channel: "empty", broadcast: true });
+    expect(broadcast.decision).toMatchObject({ targets: [], failure: "no_channel_members", mode: "broadcast" });
+    expect(broadcast.decision.reason).toContain("--channel default");
+  });
+
+  it("suggests only visible channels where a fresh question can reach someone", async () => {
+    const d = await startDaemon("ch-alternatives", { mode: "root" });
+    cleanup.push(d.stop);
+    d.daemon.publishRoster(d.home, TeamSpec.parse({ name: "lab", channel: "lab", members: [{ name: "lead", duty: "orchestrator" }] }));
+    d.daemon.publishRoster(d.home, TeamSpec.parse({ name: "blocked", channel: "blocked", members: [{ name: "absent", duty: "orchestrator" }, { name: "worker" }] }));
+    const lead = await barista(d.addr, identity("lead", { team: "lab", teamChannel: "lab", member: "lead", channels: ["lab"] }));
+    const worker = await barista(d.addr, identity("worker", { team: "blocked", teamChannel: "blocked", member: "worker", channels: ["blocked"] }));
+    const hidden = await barista(d.addr, identity("hidden", { channels: ["hidden"] }));
+    const watcher = await barista(d.addr, identity("watcher", { channels: ["observer-only"], observer: true }));
+    for (const b of [lead, worker, hidden, watcher]) cleanup.push(() => b.client.close());
+    d.daemon.setChannelHidden("hidden", true);
+    const c = await customer(d.addr);
+    cleanup.push(() => c.close());
+
+    const failed = await runCafe(["ask", "anyone here?"], { addr: d.addr, home: d.home });
+    expect(failed.status).toBe(1);
+    expect(failed.stderr).toContain("no_channel_members");
+    expect(failed.stderr).toContain("#default");
+    expect(failed.stderr).toContain("#lab");
+    expect(failed.stderr).toContain("--channel lab");
+    expect(failed.stderr).not.toMatch(/#(?:blocked|hidden|observer-only)\b/);
+    const retry = await c.ask({ body: "anyone here?", channel: "lab" });
+    expect(retry.decision.targets).toEqual([lead.rec.agentId]);
+  });
+
+  it("does not suggest a channel change for an existing conversation", async () => {
+    const d = await startDaemon("ch-existing-scope", { mode: "root" });
+    cleanup.push(d.stop);
+    const alternate = await barista(d.addr, identity("elsewhere", { channels: ["other"] }));
+    cleanup.push(() => alternate.client.close());
+    const scoped = await barista(d.addr, identity("scoped", { channels: ["here"] }));
+    cleanup.push(() => scoped.client.close());
+    const c = await customer(d.addr);
+    cleanup.push(() => c.close());
+    const first = await c.ask({ body: "first question", channel: "here" });
+    await waitFor(() => !!d.daemon.closingEvent(first.threadId, first.orderId));
+    scoped.client.close();
+    await waitFor(() => !d.daemon.registry.get(scoped.rec.agentId) || d.daemon.registry.get(scoped.rec.agentId)?.status === "offline");
+    const follow = await c.ask({ body: "private follow-up", threadId: first.threadId, broadcast: true });
+    expect(follow.decision).toMatchObject({ targets: [], failure: "no_channel_members" });
+    expect(follow.decision.reason).not.toContain("--channel other");
   });
 
   it("calls an entirely empty network no_online_barista", async () => {
