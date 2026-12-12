@@ -138,6 +138,37 @@ describe("cafe init", () => {
     expect(git("check-ignore", ".cafe").status).toBe(0);
   });
 
+  it("offers the hub as an optional next step, not a first-run requirement (#384)", () => {
+    const dir = temp();
+    const r = cafe(dir, "init", "--yes");
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain("Optional for a multi-machine setup.");
+    expect(r.stdout).toContain("run `cafe daemon start --root` if the daemon is stopped");
+    expect(r.stdout).toContain("If it is running, run `cafe config set mode root` followed by `cafe daemon restart`");
+    expect(existsSync(join(dir, ".home"))).toBe(false);
+  });
+
+  it("explains how to apply saved hub mode if the daemon is still standalone (#384)", () => {
+    const dir = temp();
+    const cafeHome = join(dir, ".home");
+    mkdirSync(cafeHome);
+    writeFileSync(join(cafeHome, "config.yml"), "mode: root\n");
+    const result = cafe(dir, "init", "--yes");
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain("If `cafe daemon status` still shows `mode: daemon`, run `cafe daemon restart`");
+    expect(result.stdout).not.toContain("cafe daemon start --root");
+  });
+
+  it.each(["mode: daemon\nroot: hub:4777\n", "security:\n  tls:\n    rootHostId: hub\n"])("omits hub setup advice for a Home joined to another hub (%j)", (config) => {
+    const dir = temp();
+    const cafeHome = join(dir, ".home");
+    mkdirSync(cafeHome);
+    writeFileSync(join(cafeHome, "config.yml"), config);
+    const result = cafe(dir, "init", "--yes");
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).not.toContain("cafe daemon start --root");
+  });
+
   it("rejects an invalid name before writing", () => {
     const dir = temp();
     const r = cafe(dir, "init", "--yes", "--name", "bad name!");

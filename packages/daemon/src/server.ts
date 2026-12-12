@@ -579,9 +579,10 @@ function hostAction(path: string, run: (daemon: Daemon, host: string) => Promise
  */
 const ROUTES: Route[] = [
   { method: "GET", path: "/api/health", handler: async ({ daemon, res }) => {
-    const root = daemon.isRoot
-      ? {}
-      : { root: daemon.config.root, rootOnline: daemon.rootOnline, rootConnected: daemon.rootConnected, rootLastSeenAt: daemon.rootLastSeen };
+    const root = {
+      rootExpected: daemon.expectsRoot(),
+      ...(daemon.isRoot ? {} : { root: daemon.config.root, rootOnline: daemon.rootOnline, rootConnected: daemon.rootConnected, rootLastSeenAt: daemon.rootLastSeen }),
+    };
     return send(res, 200, { ok: true, host: daemon.host, hostId: daemon.hostId, rootHostId: daemon.rootHostId, homeId: homeId(daemon.store.home), startedAt: daemon.startedAt, tls: daemon.tlsStatus(), isRoot: daemon.isRoot, pid: process.pid, version: daemon.version, protocolVersion: PROTOCOL_VERSION, features: [...daemon.features()], ...(daemon.isRoot ? {} : { rootFeatures: daemon.rootFeatureList() }), draining: daemon.isDraining, orderRecovery: daemon.orderRecovery, finalReplyAtBackfilled: daemon.finalReplyAtBackfilled, finalReportBackfilled: daemon.finalReportBackfilled, upgradeRepairFailed: daemon.upgradeRepairFailed, recoveredOpenOrders: daemon.recoveredOpenOrders, recoverySkippedMirrors: daemon.recoverySkippedMirrors, replication: daemon.replicationHealth(), schema: daemon.store.schemaStatus(), ...root, ...daemon.routerStatus(), metrics: daemon.metrics(), ops: daemon.opsSummary() });
   } },
   // Round 90 (#319 v7 A1): the expensive counters live on their own route. `eventAuthorityMetrics()`

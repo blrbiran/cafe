@@ -7313,7 +7313,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
   }
 
   /** Configuration or a previously verified uplink; discovery candidates alone aren't evidence. */
-  private expectsRoot(): boolean {
+  expectsRoot(): boolean {
     return !this.isRoot && !!(this.config.root || this.rootAddresses.last || this.rootHostId);
   }
 

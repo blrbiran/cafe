@@ -6,6 +6,7 @@ import { createInterface } from "node:readline/promises";
 import { CafeFile } from "@cafe/protocol";
 import { CAFE_FILE_NAME } from "@cafe/protocol/cafe-file";
 import { parseCafeFile, readCafeFile } from "@cafe/protocol/cafe-file";
+import { loadConfig } from "../../daemon/src/config.ts";
 import { quoteShellArg } from "./shell.ts";
 
 export interface InitOptions {
@@ -43,6 +44,24 @@ function list(value: string | undefined): string[] {
 
 function yamlString(value: string): string {
   return JSON.stringify(value);
+}
+
+// #384: start --root sets the mode but returns early when a daemon is already running.
+export const HUB_OPTION_ADVICE = "Optional for a multi-machine setup. To make this machine the hub (Root), run `cafe daemon start --root` if the daemon is stopped. If it is running, run `cafe config set mode root` followed by `cafe daemon restart`.";
+
+function initHubAdvice(): string | undefined {
+  if (process.env.CAFE_DAEMON) return undefined;
+  try {
+    const config = loadConfig();
+    if (config.root || config.security.tls.rootHostId) return undefined;
+    if (config.mode === "root") {
+      return "If `cafe daemon status` still shows `mode: daemon`, run `cafe daemon restart` to apply the saved hub mode.";
+    }
+    return HUB_OPTION_ADVICE;
+  } catch {
+    // Creating a project identity does not require a readable daemon configuration.
+    return undefined;
+  }
 }
 
 function sameIdentityFile(current: Stats, original: Stats): boolean {
@@ -207,6 +226,8 @@ concurrency: ${id.concurrency}
     id.role === "barista"
       ? [`cafe barista start --dir ${dir}`, `pi -e "$(cafe pi-extension-path)"`, `cafe daemon status`]
       : [`cafe mcp install`, `cafe ask "your first question"`, `cafe daemon status`];
+  const hubAdvice = initHubAdvice();
+  if (hubAdvice) next.push(hubAdvice);
   if (gitTracked) {
     next.push(gitignoreFile
       ? `committed .cafe is still tracked; run \`git rm --cached ${CAFE_FILE_NAME}\` to stop branch merges rewriting this roster`

@@ -169,37 +169,32 @@ describe("cafe doctor", () => {
   });
 
   it("uses the saved config token when CAFE_TOKEN is unset (#52)", async () => {
-    const local = await startDaemon("child");
-    cleanup.push(local.stop);
-    // A fake Root that only answers with the saved token; the real root check would 401 without it.
     const fake = createServer((req, res) => {
-      if (req.headers.authorization === "Bearer t0k") {
-        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ host: "root", isRoot: true, version: "0.1.3" }));
-      } else {
-        res.writeHead(401, { "content-type": "application/json" }).end("{}");
-      }
+      if (req.url !== "/api/health") return res.writeHead(404).end();
+      if (req.headers.authorization !== "Bearer t0k") return res.writeHead(401).end();
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ host: "token-checked", isRoot: true, protocolVersion: PROTOCOL_VERSION }));
     });
     await new Promise<void>((ok) => fake.listen(0, "127.0.0.1", () => ok()));
     cleanup.push(() => new Promise<void>((ok) => fake.close(() => ok())));
-    const port = (fake.address() as { port: number }).port;
+    const addr = `127.0.0.1:${(fake.address() as { port: number }).port}`;
     const tmp = tempDir(cleanup, "cafe-doc-");
     const home = join(tmp, "cafe-home");
     mkdirSync(home, { recursive: true });
-    writeFileSync(join(home, "config.yml"), `port: 0\nroot: 127.0.0.1:${port}\ntoken: t0k\nsecurity:\n  mode: plaintext\n`);
+    writeFileSync(join(home, "config.yml"), "token: t0k\n");
     const userHome = join(tmp, "user-home");
     mkdirSync(userHome, { recursive: true });
 
     const r = await new Promise<{ status: number | null; stdout: string }>((done) => {
       const p = spawn(process.execPath, [BIN, "doctor"], {
         cwd: tmp,
-        env: { ...process.env, HOME: userHome, CAFE_HOME: home, CAFE_DAEMON: local.addr },
+        env: { ...process.env, HOME: userHome, CAFE_HOME: home, CAFE_DAEMON: addr, CAFE_TOKEN: undefined },
       });
       let stdout = "";
       p.stdout.on("data", (d) => (stdout += d));
       p.on("close", (status) => done({ status, stdout }));
     });
     expect(r.status, r.stdout).toBe(0);
-    expect(r.stdout).toMatch(/ok\s+root\s+127\.0\.0\.1/);
+    expect(r.stdout).toMatch(/ok\s+daemon\s+token-checked/);
   });
 
   it("reports a /cafe command file it does not own", async () => {
@@ -292,13 +287,20 @@ describe("cafe doctor on a TLS machine", () => {
   }
 
   it("reports the hub from the daemon's view and never sends the token to the Root in plaintext", async () => {
-    const local = await startDaemon("child");
-    cleanup.push(local.stop);
     const root = await fakeRoot();
     const { tmp, home, userHome } = tlsHome(root.port);
-    const r = await doctor(tmp, home, local.addr, userHome);
+    const local = createServer((req, res) => {
+      const body = req.url === "/api/health"
+        ? { host: "child", protocolVersion: PROTOCOL_VERSION, isRoot: false, rootOnline: false, rootExpected: true }
+        : [];
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body));
+    });
+    await new Promise<void>((ok) => local.listen(0, "127.0.0.1", () => ok()));
+    cleanup.push(() => new Promise<void>((ok) => local.close(() => ok())));
+    const addr = `127.0.0.1:${(local.address() as { port: number }).port}`;
+    const r = await doctor(tmp, home, addr, userHome);
     expect(root.hits).toEqual([]);
-    expect(r.stdout).toMatch(/root\s+hub offline/);
+    expect(r.stdout).toMatch(/warn\s+root\s+hub unreachable/);
   });
 
   it("says it cannot check the hub while the daemon is down, still without dialling it", async () => {

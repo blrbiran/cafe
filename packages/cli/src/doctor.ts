@@ -4,11 +4,13 @@ import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { loadIdentity, tuiAccessNotice } from "@cafe/protocol/cafe-file";
 import { protocolMismatch } from "@cafe/protocol/version";
+import { isLoopbackAddr } from "@cafe/protocol/urls";
 import { CURRENT_FEATURES, missingFeatures, rosterDriftSummary, type RosterDrift } from "@cafe/protocol";
 import { homeId, loadConfig } from "../../daemon/src/config.ts";
 import { defaultExtensionPath } from "../../daemon/src/paths.ts";
 import { describePiInstall, extensionFreshness, freshnessAdvice, loadsExtension, ompExtensionState, piExtensionState, toolProblemNote, type PiExtensionState } from "./extension.ts";
 import { claudeCommandState } from "./commands.ts";
+import { HUB_OPTION_ADVICE } from "./init.ts";
 import { quoteShellArg } from "./shell.ts";
 import { copyOfSyncedRoot, discoverTeamRoster, type SyncedRoster } from "./team-roster.ts";
 
@@ -199,16 +201,32 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
     );
   }
 
-  let rootFromDaemon = false;
-  if (cfg.mode === "root") {
-    checks.push({ name: "root", level: "ok", detail: "this daemon is the Root" });
+  if (daemonInfo) {
+    const verifiedLocal = !!opts.verifyHome && isLoopbackAddr(opts.base);
+    // #384: use the same explicit expectation as the Web. The absence of a configured address
+    // cannot tell a standalone daemon from one that has lost a previously discovered hub.
+    const hub = daemonInfo.root ?? daemonInfo.rootConnected;
+    if (daemonInfo.isRoot === true) {
+      checks.push({ name: "root", level: "ok", detail: "this machine is the hub" });
+    } else if (daemonInfo.rootOnline === true) {
+      checks.push({ name: "root", level: "ok", detail: `hub ${hub ?? "discovered"} online` });
+    } else if (daemonInfo.rootExpected === false) {
+      const next = verifiedLocal && !cfg.root && !cfg.security.tls.rootHostId
+        ? cfg.mode === "root" ? "run `cafe daemon restart` to apply the saved hub mode" : HUB_OPTION_ADVICE
+        : undefined;
+      checks.push({ name: "root", level: "ok", detail: "this machine only; local agents can talk without a hub", ...(next ? { next } : {}) });
+    } else if (daemonInfo.rootExpected === true || (daemonInfo.rootOnline === false && (hub || daemonInfo.rootHostId))) {
+      checks.push({ name: "root", level: "warn", detail: `hub unreachable${hub ? ` (${hub})` : ""}; local agents can still talk`, ...(verifiedLocal && cfg.root ? { next: "cafe root test" } : {}) });
+    } else {
+      checks.push({ name: "root", level: "warn", detail: "hub status unknown; this daemon does not report whether it expects a hub" });
+    }
+  } else if (cfg.mode === "root") {
+    checks.push({ name: "root", level: "ok", detail: "configured as the hub; daemon not running" });
   } else if (!cfg.root) {
-    checks.push({ name: "root", level: "warn", detail: "no root configured; mDNS discovery may find one on the LAN", next: "cafe root set <host:port>" });
+    checks.push({ name: "root", level: "warn", detail: "hub status unknown while the daemon is not reachable" });
   } else if (cfg.security.mode !== "plaintext") {
-    // TLS invariant (v4-6 §10.3): the CLI never dials the Root in plaintext with the token. The daemon
-    // holds the encrypted uplink, so its own view of the hub is reported below (from /api/doctor).
-    if (!daemonInfo) checks.push({ name: "root", level: "warn", detail: `${cfg.root}: cannot check the hub while the daemon is not running (it holds the encrypted link)`, next: "cafe daemon start" });
-    else rootFromDaemon = true;
+    // TLS invariant (v4-6 §10.3): the CLI never dials the Root in plaintext with the token.
+    checks.push({ name: "root", level: "warn", detail: `${cfg.root}: cannot check the hub while the daemon is not running (it holds the encrypted link)`, next: "cafe daemon start" });
   } else {
     try {
       const res = await get(`http://${cfg.root}/api/health`, { signal: AbortSignal.timeout(1500), headers });
@@ -239,26 +257,14 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
       const res = await get(`${opts.base}/api/doctor`, { signal: AbortSignal.timeout(1500), headers });
       if (res.ok) {
         const remote = ((await res.json()) as { checks?: DoctorCheck[] }).checks ?? [];
-        // #262: forward EVERY daemon check, not a whitelist. Dropping `web`/`config`/`host-auth` made
-        // doctor print "all checks passed" while a stale Web build or pending config was reported on
-        // the same machine. When a name exists on both sides, keep the more severe one: the daemon
-        // sees live state (pending config, a stale Web build) that the CLI cannot.
-        // A local `fail` is a fact only this machine can establish (the hub did not answer from here),
-        // so the daemon's `warn` must not soften it. Otherwise the daemon's view wins whenever it is
-        // more severe: it sees pending config and a stale Web build that the CLI cannot.
+        // #262: forward daemon checks, not a whitelist. Keep the more severe one when a name
+        // exists on both sides: the daemon can see pending config and stale Web builds.
         const severity = { ok: 0, warn: 1, fail: 2 } as const;
         const at = new Map(checks.map((c, i) => [c.name, i]));
         for (const c of remote) {
-          // `root` is only the daemon's business when this CLI could not check the hub itself (TLS:
-          // the daemon holds the encrypted link). Otherwise the local answer is the one that matters.
-          if (c.name === "root") {
-            if (rootFromDaemon) {
-              checks.push(c);
-              at.set(c.name, checks.length - 1);
-              rootFromDaemon = false;
-            }
-            continue;
-          }
+          // Older daemon doctors report "hub offline" even when the daemon is standalone.
+          // The live health check above is the source for this one line.
+          if (c.name === "root") continue;
           const i = at.get(c.name);
           if (i === undefined) {
             checks.push(c);
@@ -273,7 +279,6 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
       // An older daemon without /api/doctor: nothing more to add.
     }
   }
-  if (rootFromDaemon) checks.push({ name: "root", level: "warn", detail: `${cfg.root}: this daemon does not report the hub's state (older cafe)`, next: "cafe daemon status" });
 
   return { ok: checks.every((c) => c.level !== "fail"), checks };
 }
