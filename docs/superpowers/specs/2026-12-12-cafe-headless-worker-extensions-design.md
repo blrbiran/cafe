@@ -236,4 +236,12 @@ Still open, to be resolved with evidence rather than assumption:
 - whether the first slice can be Cafe-only for both runtimes or only for one;
 - whether any later declaration knob is warranted by a concrete required capability.
 
-This draft commits no flag beyond the observed table, no wire field, no new default, and no policy knob. The next step is the spike: exact-runtime canaries, the package/network guard, the capability inventory, and the applied-plan behavior. Not a production launch change.
+## Installed runtime spike (Round 121)
+
+Darwin Pi 1.7.0 and OMP 19.4.1, scratch Home and project, loopback-only fake model. `--mode rpc --no-session -e <Cafe> --no-extensions` excluded the settings-configured extension's marker and command (both present in the inherited control). Cafe tools and commands registered; real scratch write calls succeeded. Both kept the profile skill visible and in the model prompt; `--no-skills` removed it, and Pi's explicit `--skill` restored it.
+
+Pi's configured stdio MCP canary did not run in the explicit-only or `--no-mcp` arms. Settings still controlled a built-in tool; offline resolution still invoked the sentinel `npm root -g`, with no observed install. OMP's cold profile still started and invoked its configured stdio MCP canary under `--no-extensions`. OMP has no verified `--no-mcp` flag. OMP needed a valid loopback-only model configuration even to reach its startup event.
+
+This is a configured-extension, tool, skill and MCP observation, not a complete production matrix. Do not flip the default or extrapolate to project/package discovery, resolver side effects, production launcher profiles or pinned-plan recovery. No paid model or user settings were used.
+
+This draft commits no flag beyond the observed table, no wire field, no new default, and no policy knob. The next step is to complete the exact-runtime spike, the package/network guard, the capability inventory, and the applied-plan behavior. Not a production launch change.

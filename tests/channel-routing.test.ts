@@ -3,7 +3,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { TeamSpec } from "@cafe/protocol";
 import { runCafe } from "./cli-runner.ts";
-import { FAST, barista, customer, identity, startDaemon, tempDir, waitFor, useCleanup } from "./helpers.ts";
+import { FAST, barista, customer, identity, startDaemon, tempDir, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 
 const cleanup = useCleanup();
 
@@ -54,6 +54,25 @@ describe("channel routing (v4-11)", () => {
     cleanup.push(() => c.close());
     const first = await c.ask({ body: "in team", to: "teamA", channel: "team" });
     await expect(c.ask({ body: "wrong channel", threadId: first.threadId, channel: "default" })).rejects.toMatchObject({ code: "channel_mismatch" });
+  });
+
+  it("routes equally matched work to whichever member is not waiting for input (#333)", async () => {
+    const d = await startDaemon("ch-availability", { mode: "root" });
+    cleanup.push(d.stop);
+    const c = await customer(d.addr);
+    cleanup.push(() => c.close());
+    const peers = await Promise.all(["alpha", "beta"].map((name) => barista(d.addr, identity(name, { description: "billing ledger reconciliation" }))));
+    for (const b of peers) cleanup.push(() => b.client.close());
+    for (const [i, waiting] of peers.entries()) {
+      const available = peers[1 - i]!;
+      await waiting.client.setWaitingFor({ kind: "select", since: Date.now() });
+      const order = await c.ask({ body: "billing ledger reconciliation" });
+      expect(order.decision.targets).toEqual([available.rec.agentId]);
+      expect(order.decision.whyNot).toContainEqual({ agentId: waiting.rec.agentId, reason: "waiting for input" });
+      const events = await untilClosed(c, order.threadId, order.orderId);
+      expect(events).toContainEqual(expect.objectContaining({ event: expect.objectContaining({ type: "order.replied", agentId: available.rec.agentId }) }));
+      await waiting.client.setWaitingFor(undefined);
+    }
   });
 
   it("names an empty channel instead of a generic no-barista failure", async () => {
