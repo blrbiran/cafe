@@ -381,10 +381,11 @@ async function applyLocked(opts: ApplyOptions, jobLock?: LockedServiceJob, ensur
   // Health check failed: go back to the previous / last-known-good release.
   const back = state.current ?? state.lastGood;
   if (back && existsSync(join(releasesDir(home), back))) {
-    // #332: the candidate is already stopped (or never started), so the writer is quiescent here.
-    // Refuse a downgrade the old release cannot open instead of switching `current` back and finding
-    // out at its startup: that would leave the Home on a release that cannot run.
     try {
+      // Reject a known incompatible fallback without stopping a potentially usable daemon. An
+      // answering candidate can fail only the snapshot check and still hold the writer lease.
+      assertReleaseCanOpen(home, join(releasesDir(home), back), back, to);
+      if (await health(base, homeId(home))) await stopDaemon(base);
       await waitDaemonLeaseFree(home);
       const lease = acquireDaemonLease(home);
       try {
@@ -396,7 +397,7 @@ async function applyLocked(opts: ApplyOptions, jobLock?: LockedServiceJob, ensur
     } catch (error) {
       const refusal = (error as Error).message;
       writeUpdateState(home, { current: to, lastGood: state.lastGood, previousGood: state.previousGood, updatedAt: Date.now(), log: logEntry(state, { at: Date.now(), action: "apply", ok: false, from, to, error: hr.error }) });
-      const message = [warning, refusal, `the candidate ${to} is still the current release; repair forward or restore the verified backup`].filter(Boolean).join("; ");
+      const message = [warning, refusal, `the candidate ${to} is still the current release; check the daemon status and recover forward if needed`].filter(Boolean).join("; ");
       return { ok: false, from, to, switched: true, health: hr, rolledBack: false, drained, ...(backup ? { backup } : {}), warning: message };
     }
     const restarted = startRelease(home, back, jobLock, ensureRunning);
@@ -443,8 +444,14 @@ async function rollbackLocked(opts: RollbackOptions, jobLock?: LockedServiceJob,
   const from = earlierApply?.from;
   const legacyPrevious = from && /^\d+\.\d+\.\d+[a-zA-Z0-9.+-]*$/.test(from)
     && existsSync(join(releasesDir(home), from)) ? from : undefined;
-  const back = state.previousGood ?? legacyPrevious ?? state.lastGood;
-  if (!back || !existsSync(join(releasesDir(home), back))) throw new Error("no last-known-good release to roll back to");
+  // After a refused fallback, current names the failed candidate while lastGood is still the
+  // release the user needs. previousGood is only meaningful relative to lastGood.
+  const back = state.current && state.lastGood && state.current !== state.lastGood
+    ? state.lastGood : state.previousGood ?? legacyPrevious ?? state.lastGood;
+  const releaseDir = back && join(releasesDir(home), back);
+  if (!back || !releaseDir || !existsSync(releaseDir)) throw new Error("no last-known-good release to roll back to");
+  const migratedTo = state.current ?? back;
+  assertReleaseCanOpen(home, releaseDir, back, migratedTo);
   const before = await health(base, homeId(home));
   // The local database is authoritative, including while the daemon is stopped.
   if (before) await stopDaemon(base);
@@ -453,7 +460,7 @@ async function rollbackLocked(opts: RollbackOptions, jobLock?: LockedServiceJob,
   // commit a policy event (raising the schema to 13) after a stale read said 12.
   const lease = acquireDaemonLease(home);
   try {
-    assertReleaseCanOpen(home, join(releasesDir(home), back), back, state.current ?? back);
+    assertReleaseCanOpen(home, releaseDir, back, migratedTo);
     switchCurrent(home, back);
   } finally {
     lease();

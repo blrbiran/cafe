@@ -94,6 +94,10 @@ describe("local collection schema fence (#332)", () => {
         threadId: "t", orderId: "o", host: "h", eventId: "e-bad", at: 210,
         event: { type: "order.created", order, decision, collectionPolicy: { version: "local-collection-v2", graceMs: 40 } } as never,
       });
+      store.appendEvent(file, {
+        threadId: "t", orderId: "o", host: "h", eventId: "e-negative", at: 220,
+        event: { type: "order.created", order, decision, deadlineAt: 300, collectionPolicy: { version: "local-collection-v1", graceMs: -1 } },
+      });
     } finally {
       store.close();
     }

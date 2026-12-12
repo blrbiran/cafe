@@ -1139,11 +1139,12 @@ type JournalAssignmentT = z.infer<typeof JournalAssignment>;
  * ask, so a new carrier is added here and nowhere else.
  */
 export function eventRoute(event: ThreadEventBody): { decision: RoutingDecision; deadlineAt?: number; collectionPolicy?: CollectionPolicy } | undefined {
-  if (event.type === "order.routed" || event.type === "order.replaced" || (event.type === "order.created" && event.decision)) {
+  if ((event.type === "order.routed" || event.type === "order.replaced" || event.type === "order.created") && event.decision) {
+    const policy = event.collectionPolicy && CollectionPolicy.safeParse(event.collectionPolicy);
     return {
-      decision: event.decision!,
+      decision: event.decision,
       ...(event.deadlineAt !== undefined ? { deadlineAt: event.deadlineAt } : {}),
-      ...(event.collectionPolicy ? { collectionPolicy: event.collectionPolicy } : {}),
+      ...(policy?.success ? { collectionPolicy: policy.data } : {}),
     };
   }
   return undefined;

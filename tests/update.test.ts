@@ -51,7 +51,7 @@ function freePort(): Promise<number> {
 }
 
 /** A minimal release whose `bin/cafe.js` speaks just enough for the updater. */
-function makeRelease(work: string, version: string, opts: { failStart?: boolean; protocol?: number; name?: string; schema?: number; probeMarker?: boolean } = {}): string {
+function makeRelease(work: string, version: string, opts: { failStart?: boolean; failSnapshot?: boolean; bumpOnStart?: number; protocol?: number; name?: string; schema?: number; probeMarker?: boolean } = {}): string {
   const root = join(work, `rel-${version}`);
   const pkg = join(root, "package");
   mkdirSync(join(pkg, "bin"), { recursive: true });
@@ -66,6 +66,7 @@ function makeRelease(work: string, version: string, opts: { failStart?: boolean;
 import { createHash } from "node:crypto";
 import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 const args = process.argv.slice(2);
 const version = ${JSON.stringify(version)};
 ${opts.probeMarker ? `if (["--version", "protocol-version", "schema-version"].includes(args[0])) writeFileSync(join(process.env.CAFE_HOME, "probe-wrote"), args[0]);` : ""}
@@ -73,15 +74,20 @@ if (args[0] === "--version") { console.log(version); process.exit(0); }
 if (args[0] === "protocol-version") { console.log(${opts.protocol ?? PROTOCOL_VERSION}); process.exit(0); }
 if (args[0] === "schema-version") { console.log(${opts.schema ?? 4}); process.exit(0); }
 if (args[0] === "daemon" && args[1] === "run") {
-  ${opts.failStart ? "process.exit(1);" : ""}
   const home = process.env.CAFE_HOME;
+  if (${opts.bumpOnStart !== undefined}) {
+    const db = new DatabaseSync(join(home, "cafe.db"));
+    db.exec("PRAGMA user_version = ${opts.bumpOnStart ?? 0}");
+    db.close();
+  }
+  ${opts.failStart ? "process.exit(1);" : ""}
   const homeId = createHash("sha256").update(realpathSync(home)).digest("hex").slice(0, 16);
   const cfg = readFileSync(join(home, "config.yml"), "utf8");
   const port = Number(/port:\\s*(\\d+)/.exec(cfg)?.[1] ?? 4777);
   const send = (res, code, obj) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(obj)); };
   const server = createServer((req, res) => {
     if (req.url === "/api/health") return send(res, 200, { ok: true, host: "t", homeId, isRoot: true, pid: process.pid, version, draining: false });
-    if (req.url === "/api/snapshot") return send(res, 200, { host: "t", isRoot: true, registryVersion: 0, threads: [], agents: [], daemons: [] });
+    if (req.url === "/api/snapshot") return send(res, ${opts.failSnapshot ? 503 : 200}, { host: "t", isRoot: true, registryVersion: 0, threads: [], agents: [], daemons: [] });
     if (req.method === "POST" && req.url === "/api/shutdown") { send(res, 200, { ok: true }); setTimeout(() => process.exit(0), 20); return; }
     if (req.method === "POST" && req.url === "/api/drain") return send(res, 200, { waitedMs: 0, openThreads: 0, retryable: [] });
     send(res, 404, { error: "not_found" });
@@ -209,6 +215,7 @@ describe("controlled update (#27)", () => {
     expect(readFileSync(join(first.backup!, "cafe.db"))).toEqual(before);
     setDiskSchema(home, 9);
     await expect(rollbackUpdate({ home, base, healthTimeoutMs: 2000 })).rejects.toThrow(/older release cannot open it/);
+    expect((await updateStatus(home, base)).running?.version).toBe("0.0.1");
   }, 30_000);
 
   it("refuses to switch an offline migrated home to an older schema", async () => {
@@ -251,8 +258,8 @@ describe("controlled update (#27)", () => {
     const { home, work, base } = await setup();
     await applyUpdate({ home, base, file: makeRelease(work, "0.0.1", { schema: 12 }), healthTimeoutMs: 8000 });
     // The candidate commits a local-collection policy (schema 13) and then fails its health check.
-    const candidate = makeRelease(work, "0.0.2", { schema: 13, failStart: true });
-    setDiskSchema(home, 13);
+    setDiskSchema(home, 12);
+    const candidate = makeRelease(work, "0.0.2", { schema: 13, bumpOnStart: 13, failStart: true });
     const r = await applyUpdate({ home, base, file: candidate, healthTimeoutMs: 2500 });
     expect(r.ok).toBe(false);
     expect(r.rolledBack).toBe(false);
@@ -264,10 +271,12 @@ describe("controlled update (#27)", () => {
     expect(r.backup).toBe(join(home, "backups", "0.0.2-pre-update"));
   }, 30_000);
 
-  it("still falls back automatically when the database was not migrated", async () => {
+  it("falls back to the last healthy release when a live candidate fails the snapshot check", async () => {
     const { home, work, base } = await setup();
     await applyUpdate({ home, base, file: makeRelease(work, "0.0.1", { schema: 12 }), healthTimeoutMs: 8000 });
-    const r = await applyUpdate({ home, base, file: makeRelease(work, "0.0.2", { schema: 13, failStart: true }), healthTimeoutMs: 2500 });
+    setDiskSchema(home, 12);
+    const r = await applyUpdate({ home, base, file: makeRelease(work, "0.0.2", { schema: 13, failSnapshot: true }), healthTimeoutMs: 2500 });
+    expect(r.health.error).toMatch(/snapshot returned HTTP 503/);
     expect(r.rolledBack).toBe(true);
     expect(readUpdateState(home).current).toBe("0.0.1");
     expect((await updateStatus(home, base)).running?.version).toBe("0.0.1");

@@ -21,7 +21,7 @@ guarantee the fence needs, and it holds without a configuration, protocol or fea
 | --- | --- | --- |
 | `SCHEMA_VERSION` | 13 | Highest schema this release can open. `cafe schema-version`, the updater's target probe and the "newer than this cafe" refusal all use it. |
 | `OPEN_SCHEMA_VERSION` | 12 | Ladder target for a normal daemon open. A Home that never used the policy stays at 12 and remains openable by older releases. |
-| On-disk `user_version` | 12 or 13 | 12 = no policy event committed. 13 = a qualified policy event was committed on this Home. |
+| On-disk `user_version` | 12 or 13 | The daemon opens at 12. The new writer raises it to 13 when it inserts a qualified policy event. An old passive replica can have the marker while still at 12. |
 
 `SHARED_SCHEMA_VERSION` (4) stays the target for `migrate:false` opens (Connector, CLI, fixtures).
 A 13 database opened by a `migrate:false` Store is readable because the ceiling check passes; it runs
@@ -40,10 +40,11 @@ it). Raise `user_version` to exactly 13 inside the same SQLite transaction, imme
 qualifying row is inserted and only when the current version is below 13. Covering
 `insertEventRow` closes the import path (`importPage`), which does not go through `appendEvent`.
 
-A qualified policy event is one of `order.created`, `order.routed`, `order.replaced` whose parsed
-body carries a valid `collectionPolicy` (`version === "local-collection-v1"`, a positive integer
-`graceMs`, and, for the route carriers, a non-empty decision). Testing only for the presence of a
-key is not enough; a malformed marker is not admitted by the consumers either.
+A qualified policy event has a route (`order.created`, `order.routed`, `order.replaced`) and a
+valid `CollectionPolicy` marker, including a nonnegative integer `graceMs`. The Store and
+policy consumers use the same `eventRoute()` interpretation. Event ingress remains responsible
+for whether the sender can insert the row. Authenticated and plaintext mixed-version admission
+must be verified before enabling the capability.
 
 Rules that keep the fence honest:
 
@@ -70,12 +71,11 @@ event**. Consequences, stated honestly:
 
 - A passive replica (a child that receives the marker from an owner) also bumps when the new
   release applies it, because `appendEvent` is its insertion path.
-- A Home that stored the marker under an older release, or that imported a legacy JSONL carrying
-  one, stays at 12. It never ran the policy, so reopening it with that old release does not lose a
-  semantic it ever honored. If an operator later makes such a copy a writable owner, the first
-  qualified policy event committed by the new release fences it then. There is no historical
-  backfill: a 12 snapshot of a passive replica is not a protected owner backup, and the release
-  notes say so.
+- A passive replica at schema 12 that already stored the marker under a predecessor only has a
+  copy of the policy row. Stable duplicate replay does not fence that database. First-release
+  backup and restore are limited to an owner snapshot, preserving the schema and operator key.
+  Promoting an old peer's snapshot to an owner is outside the release contract. Such a copy is
+  not a protected owner backup.
 - The first release still limits delivery to explicit, negotiated `any` on a standalone daemon or
   the Root, with ≥2 exact locally bound assignments, shared body and no Root relay. The fence
   protects a Home; it does not widen the delivery scope. Cross-Host delivery stays under the
@@ -124,13 +124,11 @@ says so.
 
 ## Enabling the feature
 
-- Add `local-collection-v1` to `FEATURES`.
-- CLI help and README (English and 中文) state: an acknowledged target may hold an explicit
-  `collect: any` Order until its deadline; using it raises this Home's database schema to 13 so
-  older releases cannot open it; back up before upgrading. Edge, remote, private-variant, unicast
-  and unnegotiated requests keep their existing behavior.
-- The caller trusts the policy actually returned in the creation response; it never resubmits
-  automatically.
+The marker is defined in `FEATURES`, but excluded from the production capability list until the
+installed-package matrix passes. Focused tests enable advertisement on their isolated daemon.
+Before enabling it by default, update the CLI help and README (English and 中文) to explain the
+same-Host scope, waiting until the deadline, and the first-use schema boundary. The caller trusts
+the policy actually returned in the creation response and never resubmits automatically.
 
 ## Acceptance
 

@@ -161,10 +161,42 @@ describe("autostart service files", () => {
       verifyRunning: async () => { throw new Error("the daemon belongs to another CAFE_HOME"); },
       shutdown: async () => { touched++; },
       waitStopped: async () => { touched++; },
-      setRoot: () => { touched++; },
+      root: true,
     }, { platform: "darwin", accountHome: home, runner: fake.runner })).rejects.toThrow(/another CAFE_HOME/);
     expect(touched).toBe(0);
     expect(existsSync(file)).toBe(false);
+  });
+
+  it.each(["unchanged", "edited", "loaded"])("handles a fresh bootstrap failure with %s state", async (state) => {
+    const home = mkdtempSync(join(tmpdir(), "cafe-svc-recover-"));
+    const f = serviceFile({ ...spec, home, cafeHome: home, platform: "darwin" });
+    const cfg = join(home, "config.yml");
+    const prior = "# keep the operator's comment\nmode: daemon\n";
+    writeFileSync(cfg, prior, { mode: 0o640 });
+    const fake = fakeLaunchd(f.file, home);
+    const runner: ServiceJobRunner = (cmd) => {
+      if (cmd[1] !== "bootstrap") return fake.runner(cmd);
+      expect(readFileSync(cfg, "utf8")).toContain("mode: root");
+      if (state === "edited") writeFileSync(cfg, "mode: root\nport: 49677\n");
+      if (state === "loaded") fake.runner(cmd);
+      return { ok: false, stdout: "", stderr: "bootstrap refused" };
+    };
+    await expect(installManagedService(f, {
+      verifyRunning: async () => false,
+      shutdown: async () => { throw new Error("unexpected shutdown"); },
+      waitStopped: async () => {},
+      root: true,
+    }, { runner })).rejects.toMatchObject({
+      code: state === "unchanged" ? "service_install_failed" : "service_install_recovery_required",
+      message: expect.stringContaining("bootstrap refused"),
+    });
+    const current = readFileSync(cfg, "utf8");
+    if (state === "unchanged") {
+      expect(current).toBe(prior);
+    } else {
+      expect(current).toContain(state === "edited" ? "port: 49677" : "mode: root");
+    }
+    expect(existsSync(f.file)).toBe(state === "loaded");
   });
 
   it("previews only an absent or owned job without writing a definition or lock (#386)", () => {

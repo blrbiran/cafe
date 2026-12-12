@@ -44,6 +44,24 @@ describe("journal import", () => {
     expect(store.readEvents(file)).toHaveLength(2);
   });
 
+  it("fences the Home when a policy carrier enters through journal import", () => {
+    const { store, file } = open();
+    try {
+      const route = line("o1", "e-policy", {
+        type: "order.routed", deadlineAt: at + 1000,
+        decision: { targets: ["a", "b"], candidates: [], router: "rules", mode: "multicast", reason: "fixture" },
+        collectionPolicy: { version: "local-collection-v1", graceMs: 40 },
+      });
+      writeFileSync(file, `${created()}\n${route}\n`);
+      expect(store.schemaStatus().version).toBe(12);
+      expect(store.importJournal(file).imported).toBe(2);
+      expect(store.schemaStatus().version).toBe(13);
+      expect(store.importJournal(file).imported).toBe(0);
+    } finally {
+      store.close();
+    }
+  });
+
   it("skips an unreadable middle line and keeps reading after it", () => {
     const { store, file } = open();
     writeFileSync(file, [created(), "{ not json", "42", replied()].join("\n") + "\n");

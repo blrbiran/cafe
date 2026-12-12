@@ -247,11 +247,6 @@ not a turn. `cafe team stop` only stops workers; the roster stays.
 - `collect: all`: `cafe ask --collect all` keeps a multicast Thread open until
   every target answers or the deadline; silent targets are skipped, not
   counted as declines.
-- `collect: any` with a current daemon: an explicit `--collect any` lets an
-  acknowledged member hold the Order until its deadline instead of being marked
-  skipped once someone else answers first. Using this on a Home raises its
-  database schema to 13, so older Cafe releases can no longer open that Home
-  (a Home that never uses it stays at 12 and remains reversible).
 - An **observer** (`observer: true`) is never routed to. It receives one
   channel digest per interval (not one message per Order) and can send fresh
   Orders. Run an observer on the Root or on the team's own Host; a child's

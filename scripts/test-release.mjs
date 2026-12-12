@@ -104,7 +104,8 @@ const env = { ...process.env, HOME: fakeHome, CAFE_HOME: home, CAFE_DISCOVERY: "
     const h = JSON.parse(execFileSync("curl", ["-s", `http://127.0.0.1:${port}/api/health`], { encoding: "utf8" }));
     assert(h.version === pkg.version, `health version ${h.version}`);
     assert(Number(cafe("protocol-version")) === h.protocolVersion, "packaged updater protocol probe disagrees with health");
-    assert(Number(cafe("schema-version")) === h.schema.version, "packaged updater schema probe disagrees with health");
+    const ceiling = Number(cafe("schema-version"));
+    assert(h.schema.version === h.schema.target && ceiling >= h.schema.version, "packaged schema ceiling and startup version disagree with health");
   });
 
   const baristaDir = join(work, "echo");
@@ -242,8 +243,8 @@ const env = { ...process.env, HOME: fakeHome, CAFE_HOME: home, CAFE_DISCOVERY: "
   check("read-only probe against the installed pi/omp", () => {
     const report = join(home, "runtime-probe.json");
     try {
-      execFileSync(process.execPath, [join(root, "scripts/test.mjs"), "tests/runtime-probe.test.ts", "--reporter=json", `--outputFile=${report}`], {
-        cwd: root, env: { ...process.env, CAFE_TEST_REAL_RUNTIMES: "1" }, stdio: "pipe",
+      execFileSync(process.execPath, [join(root, "scripts/test.mjs"), "tests/runtime-probe.test.ts"], {
+        cwd: root, env: { ...process.env, CAFE_TEST_REAL_RUNTIMES: "1", CAFE_TEST_REPORT_FILE: report }, stdio: "pipe",
       });
     } catch (err) {
       throw new Error(`runtime probe tests failed: ${String(err.stdout ?? "").slice(-2000)}${String(err.stderr ?? "").slice(-2000)}`);

@@ -217,10 +217,6 @@ targets）；都不在线时报 `responders_offline`，不再退回 rules/LLM �
   `cafe ask --escalate --parent <orderId> --parent-thread <threadId>`。
 - `collect: all`：`cafe ask --collect all` 会让多播 Thread 等到所有 target
   交活或到 deadline；沉默的 target 记为 skipped，不算婉拒。
-- `collect: any`（新 daemon）：显式 `--collect any` 下，已确认接单的成员可以一直
-  持有订单到 deadline，而不是在别人先回答后被记为 skipped。在一个 Home 上使用
-  该能力会把数据库 schema 升到 13，旧版 Cafe 之后不能再打开该 Home（从未使用
-  它的 Home 仍停在 12，可以回退）。
 - **observer**（`observer: true`）永远不会被路由选中。它每个周期收一条
   channel 摘要（不是每条消息），也可以主动发新单。observer 请放在 Root 或
   team 所在的机器；Root 离线时子机的摘要有 `partial` 标记。

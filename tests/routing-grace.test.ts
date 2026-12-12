@@ -10,9 +10,8 @@ import { FAST, barista, customer, identity, startDaemon, tempDir, untilClosed, w
 
 const cleanup = useCleanup();
 
-// The feature is advertised since #332; this keeps every policy test independent of the list.
 function enableCollection(daemon: { features(): readonly string[] }) {
-  if (!daemon.features().includes("local-collection-v1")) vi.spyOn(daemon, "features").mockReturnValue([...daemon.features(), "local-collection-v1"]);
+  vi.spyOn(daemon, "features").mockReturnValue([...daemon.features(), "local-collection-v1"]);
 }
 
 describe("fan-out wait policy (#39)", () => {
@@ -55,9 +54,8 @@ describe("fan-out wait policy (#39)", () => {
     const graceMs = 60;
     const d = await startDaemon("collect-ingress", { mode: "root", timing: { ...FAST, graceMs } });
     cleanup.push(d.stop);
-    // #332: the capability is advertised, but a request without the marker keeps legacy settlement
-    // (an older CLI or MCP client). Drive the HTTP entry directly, as such a client would.
-    expect(d.daemon.features()).toContain("local-collection-v1");
+    // #332 stays behind the installed-package release gate.
+    expect(d.daemon.features()).not.toContain("local-collection-v1");
     let acknowledgeSlow!: () => void;
     let releaseSlow!: () => void;
     const slowAck = new Promise<void>((resolve) => { acknowledgeSlow = resolve; });
@@ -116,6 +114,7 @@ describe("fan-out wait policy (#39)", () => {
   it("lets the CLI negotiate the policy for an explicit --collect any", async () => {
     const d = await startDaemon("collect-cli-negotiates", { mode: "root", timing: { ...FAST, graceMs: 60 } });
     cleanup.push(d.stop);
+    enableCollection(d.daemon);
     const fasthandle: OrderHandle[] = [];
     const slowhandle: OrderHandle[] = [];
     const fast = await barista(d.addr, identity("fast"), async (h) => { fasthandle.push(h); });

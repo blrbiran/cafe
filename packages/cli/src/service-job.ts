@@ -439,6 +439,7 @@ export interface LockedServiceJob {
   readonly job: ServiceJobIdentity;
   inspect(cafeHome: string): ServiceJobObservation;
   install(cafeHome: string, definition: { file: string; content: string }): void;
+  removeUnloadedLaunchdCandidate(definition: { file: string; content: string }): void;
   uninstall(cafeHome: string): boolean;
   start(cafeHome: string): "started" | "absent";
   retarget(cafeHome: string, definition: { file: string; content: string }): "retargeted" | "absent";
@@ -508,6 +509,15 @@ export function lockServiceJob(job: ServiceJobIdentity, opts: ServiceJobOptions 
         return;
       }
       run(["systemctl", "--user", "enable", "--now", job.label]);
+    },
+    removeUnloadedLaunchdCandidate(definition) {
+      if (job.platform !== "darwin" || definition.file !== job.file || readManager(job, runner).kind !== "absent") {
+        throw new Error("cannot prove the candidate job is unloaded");
+      }
+      const disk = readDisk(job);
+      if (disk.kind === "missing") return;
+      if (disk.kind !== "ok" || disk.raw !== definition.content) throw new Error("the candidate definition changed during installation");
+      rmSync(job.file);
     },
     uninstall(cafeHome) {
       const before = requireOwned(cafeHome);

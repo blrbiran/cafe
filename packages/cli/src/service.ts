@@ -1,8 +1,10 @@
-import { existsSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { lockServiceJob, observeServiceJob, safeAccountHome, serviceJob, type ServiceJobObservation, type ServiceJobOptions, type ServiceJobRunner } from "./service-job.ts";
 import { CliError } from "./errors.ts";
+import { configPath, loadConfig, replaceConfigBytes, saveConfig } from "../../daemon/src/config.ts";
+import { acquireDaemonLease } from "./maintenance-lock.ts";
 
 /**
  * Autostart: run `cafe daemon run` as a per-user service (launchd on macOS,
@@ -201,26 +203,94 @@ export function assertServiceInstallable(f: ServiceFile, opts: ServiceJobOptions
   return observation;
 }
 
-/**
- * Install (or reinstall) the managed job while holding the job lock across the ownership check,
- * any shutdown of the previous instance, and the service write. `verifyRunning` must throw when
- * the answering daemon belongs to another Home; only then may `setRoot` change config.
- */
+function installConfigImage(path: string): ConfigImage {
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1) throw new Error("config.yml must be a regular, unshared file");
+    return { bytes: readFileSync(fd), mode: stat.mode & 0o777, dev: stat.dev, ino: stat.ino };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+type ConfigImage = { bytes: Buffer; mode: number; dev: number; ino: number } | undefined;
+
+function assertInstallConfig(path: string, expected: ConfigImage): void {
+  const current = installConfigImage(path);
+  if (!current && !expected) return;
+  if (!current || !expected || current.ino !== expected.ino || current.dev !== expected.dev ||
+      current.mode !== expected.mode || !current.bytes.equals(expected.bytes)) {
+    throw new Error("config.yml changed during installation; its current contents were kept");
+  }
+}
+
+function restoreInstallConfig(home: string, path: string, prior: ConfigImage, written: NonNullable<ConfigImage>): void {
+  const unchanged = () => assertInstallConfig(path, written);
+  if (prior) {
+    replaceConfigBytes(home, prior.bytes, prior.mode, unchanged);
+  } else {
+    unchanged();
+    rmSync(path);
+  }
+}
+
+/** Install under the job lock. A proven unloaded first launch can be rolled back without stopping a job. */
 export async function installManagedService(
   f: ServiceFile,
-  hooks: { verifyRunning: () => Promise<boolean>; shutdown: () => Promise<void>; waitStopped: () => Promise<void>; setRoot?: () => void },
+  hooks: { verifyRunning: () => Promise<boolean>; shutdown: () => Promise<void>; waitStopped: () => Promise<void>; root?: boolean },
   opts: ServiceJobOptions = {},
 ): Promise<void> {
   const job = jobFor(f, opts)!;
   const { locked, release } = lockServiceJob(job, opts);
   try {
-    requireInstallable(locked.inspect(f.cafeHome));
-    if (await hooks.verifyRunning()) {
+    const initialJob = locked.inspect(f.cafeHome);
+    requireInstallable(initialJob);
+    const wasRunning = await hooks.verifyRunning();
+    if (wasRunning) {
       await hooks.shutdown();
       await hooks.waitStopped();
     }
-    hooks.setRoot?.();
-    locked.install(f.cafeHome, f);
+    const path = configPath(f.cafeHome);
+    let prior: ConfigImage;
+    let written: ConfigImage;
+    const writer = acquireDaemonLease(f.cafeHome);
+    try {
+      if (hooks.root) {
+        prior = installConfigImage(path);
+        const config = loadConfig(f.cafeHome);
+        if (config.mode !== "root") {
+          written = saveConfig({ ...config, mode: "root" }, f.cafeHome, () => assertInstallConfig(path, prior));
+        }
+      }
+    } finally {
+      writer(); // The native manager must be able to start the new writer.
+    }
+    try {
+      locked.install(f.cafeHome, f);
+    } catch (error) {
+      const primary = (error as Error).message;
+      if (initialJob.kind !== "absent" || f.platform !== "darwin") throw error;
+      try {
+        const stopped = acquireDaemonLease(f.cafeHome);
+        try {
+          locked.removeUnloadedLaunchdCandidate(f);
+          if (written) restoreInstallConfig(f.cafeHome, path, prior, written);
+        } finally {
+          stopped();
+        }
+      } catch (recoveryError) {
+        throw new CliError("service_install_recovery_required", `${primary}\nRecovery incomplete: ${(recoveryError as Error).message}\nnext: check the job and config before retrying`);
+      }
+      const next = wasRunning ? "\nnext: the previous daemon was stopped; run cafe daemon start to start it again" : "";
+      throw new CliError("service_install_failed", `${primary}\nThe failed installation was removed.${next}`);
+    }
   } finally {
     release();
   }

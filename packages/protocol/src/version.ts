@@ -8,8 +8,8 @@ export const DEFAULT_PORT = 4777;
  */
 export const FEATURES = ["teams", "channels", "escalate", "collect", "digests", "team-sessions", "team-child-view", "human-clarifications", "host-auth-v1", "caller-auth-v1", "local-collection-v1"] as const;
 export type Feature = (typeof FEATURES)[number];
-/** What this build advertises: every feature but `caller-auth-v1`, which only an MCP caller sends. */
-export const CURRENT_FEATURES: readonly Feature[] = FEATURES.filter((feature) => feature !== "caller-auth-v1");
+/** Daemon capabilities shipped in this build. Local collection awaits the installed-package gate. */
+export const CURRENT_FEATURES: readonly Feature[] = FEATURES.filter((feature) => feature !== "caller-auth-v1" && feature !== "local-collection-v1");
 
 /**
  * Protocol 2 (#319 v10 B1), protocol 3 (Round 97), protocol 4 (Round 98), protocol 5 (#319 v16, log shipping): the one CLI/MCP↔daemon version check. A daemon older than protocol 2

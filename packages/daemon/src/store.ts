@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, statSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
-import { eventAssignments, threadParticipantsFromEvents, type AgentRecord, type OrderAssignment, type OrderAssignmentReference, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { eventAssignments, eventRoute, threadParticipantsFromEvents, type AgentRecord, type OrderAssignment, type OrderAssignmentReference, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { cacheStatements, envelopesOf, parseEnvelope } from "./store/core.ts";
 import { CallerPrincipals } from "./store/principals.ts";
 import { OwnerDeliveryData } from "./store/owner-delivery.ts";
@@ -31,14 +31,11 @@ import { EVENT_COLUMN_NAMES, eventColumns, eventColumnValues } from "./event-col
 
 /** How much of one journal an ordinary read imports in a single pass. */
 const IMPORT_PAGE_BYTES = 2 * 1024 * 1024;
-/** The highest schema this release can open (`PRAGMA user_version` ceiling); see `initialize`. */
-export const SCHEMA_VERSION = 13;
-/**
- * #332: the ladder target for a normal daemon open. A Home that never committed a local-collection
- * policy stays at 12 and remains openable by releases that cannot read 13. A Home that committed
- * one is raised to `SCHEMA_VERSION` inside the committing transaction (level 13 is a fence with no
- * DDL). Future storage work must use 14 and migrate from both 12 and 13.
- */
+/** The minimum schema for a Home containing a committed local-collection policy. */
+const LOCAL_COLLECTION_SCHEMA = 13;
+/** The highest schema this release can open (`PRAGMA user_version` ceiling). */
+export const SCHEMA_VERSION = LOCAL_COLLECTION_SCHEMA;
+/** The schema reached by daemon startup before any local-collection policy commits. */
 export const OPEN_SCHEMA_VERSION = 12;
 /**
  * #319 v16 §3.6: the last step every process that opens the database runs. Steps above it run only in
@@ -76,16 +73,6 @@ function assignmentsOf(env: ThreadEnvelope): Array<OrderAssignment | OrderAssign
   // A creation names assignments only for the Order it creates (v14 L9: `order.created` may carry them).
   if ((event.type === "order.created" || event.type === "order.replaced") && (event.order.orderId !== env.orderId || event.order.threadId !== env.threadId)) return [];
   return eventAssignments(event);
-}
-
-/**
- * #332: the event bodies that can carry a committed local-collection policy. Only these commit the
- * schema fence; a bystander key on another event type is not a policy the daemon ever honored.
- */
-function carriesCollectionPolicy(event: ThreadEnvelope["event"]): boolean {
-  if (event.type !== "order.created" && event.type !== "order.routed" && event.type !== "order.replaced") return false;
-  const policy = (event as { collectionPolicy?: unknown }).collectionPolicy;
-  return typeof policy === "object" && policy !== null && (policy as { version?: unknown }).version === "local-collection-v1";
 }
 
 export type { RecipientAssignmentReceipt, RecipientAssignmentRecord };
@@ -1766,8 +1753,9 @@ export class Store {
     // an older release (ceiling 12) refuses this Home from then on. It is read out of SQLite rather
     // than a memory flag, so a savepoint/transaction rollback reverts both together; only a rare
     // policy carrier pays the read. A malformed marker does not fence (the consumers reject it too).
-    if (carriesCollectionPolicy(env.event) && (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version < SCHEMA_VERSION) {
-      this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    if ("collectionPolicy" in env.event && eventRoute(env.event)?.collectionPolicy &&
+        (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version < LOCAL_COLLECTION_SCHEMA) {
+      this.db.exec(`PRAGMA user_version = ${LOCAL_COLLECTION_SCHEMA}`);
     }
     // #319 v18 §3.B.3: an event that carries its sender's position (a relay) still raises this
     // Thread's high-water mark for that origin, or a later locally-numbered event would reuse it.

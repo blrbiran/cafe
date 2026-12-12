@@ -65,7 +65,7 @@ const rerunMode = process.env.CAFE_TEST_RERUN;
 const rerunFailures = rerunMode === "1" || (rerunMode !== "0" && fullSuite);
 
 const { env, scratch } = isolatedTestEnv();
-const jsonOut = join(scratch, "vitest-report.json");
+const jsonOut = process.env.CAFE_TEST_REPORT_FILE || join(scratch, "vitest-report.json");
 env.CAFE_TEST_JSON_OUT = jsonOut;
 
 const callerWorkers = args.some((a) => a === "--maxWorkers" || a.startsWith("--maxWorkers="));

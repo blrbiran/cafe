@@ -179,17 +179,23 @@ daemon
     }
     // #319 v20 B2: ownership is checked under the job lock before config or shutdown. A service
     // job that belongs to another Home, or cannot be read back, stops the command here.
+    const localPort = loadConfig(f.cafeHome).port;
+    const localBase = `http://127.0.0.1:${localPort}`;
+    const runningHere = () => assertNotForeign(f.cafeHome, "local-preview", localPort);
     await (await import("../service.ts")).installManagedService(f, {
-      verifyRunning: () => assertNotForeign(cafeHome()),
-      shutdown: async () => { await api("/api/shutdown", { method: "POST" }); },
-      waitStopped: async () => {
-        for (let i = 0; i < 50 && (await healthy()); i++) await new Promise((r) => setTimeout(r, 100));
-        await (await import("../maintenance-lock.ts")).waitDaemonLeaseFree(cafeHome());
+      verifyRunning: runningHere,
+      shutdown: async () => {
+        const response = await fetch(`${localBase}/api/shutdown`, { method: "POST", redirect: "error", signal: AbortSignal.timeout(3000) });
+        if (!response.ok) throw new Error(`could not stop the local daemon: HTTP ${response.status}`);
       },
-      ...(o.root ? { setRoot: () => setConfigValue("mode", "root") } : {}),
+      waitStopped: async () => {
+        for (let i = 0; i < 50 && (await runningHere()); i++) await new Promise((r) => setTimeout(r, 100));
+        await (await import("../maintenance-lock.ts")).waitDaemonLeaseFree(f.cafeHome);
+      },
+      root: o.root,
     });
-    for (let i = 0; i < 50 && !(await healthy()); i++) await new Promise((r) => setTimeout(r, 100));
-    out(`installed ${f.file}; daemon ${(await healthy()) ? "running" : "not answering yet, see ~/.cafe/daemon.log"}`, { file: f.file });
+    for (let i = 0; i < 50 && !(await runningHere()); i++) await new Promise((r) => setTimeout(r, 100));
+    out(`installed ${f.file}; daemon ${(await runningHere()) ? "running" : "not answering yet, see ~/.cafe/daemon.log"}`, { file: f.file });
   });
 daemon
   .command("uninstall")
