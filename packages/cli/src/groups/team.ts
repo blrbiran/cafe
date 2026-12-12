@@ -1,6 +1,6 @@
 import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join, resolve, sep } from "node:path";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { Command } from "commander";
 import { isOrchestratorDuty, waitingText, memberAccess, renderTeamPlaybook, type AgentRecord } from "@cafe/protocol";
 import { defaultExtensionPath } from "../../../daemon/src/paths.ts";
@@ -17,6 +17,12 @@ import { api, ensureDaemon, jsonOut, localOperatorKey, out, requireProtocol, tim
 /** Round 92 (#319 v9 E2): the `team` commands, registered by main.ts in their original order. */
 export function registerTeam(program: Command): void {
 
+
+/** #341: is `path` the roster directory or below it? Symlinks are not resolved: both sides are cwd strings. */
+const insideDir = (root: string, path: string): boolean => {
+  const rel = relative(resolve(root), resolve(path));
+  return rel === "" || (!rel.startsWith(`..${sep}`) && rel !== ".." && !isAbsolute(rel));
+};
 
 const rosterAt = (dir: string, teamDir?: string) => {
   const rosterDir = resolve(teamDir ?? dir);
@@ -339,14 +345,27 @@ team
     };
     const lines = rows.map((r: any) => `${r.status.padEnd(8)} ${r.member.padEnd(16)} ${r.duty.padEnd(14)} ${r.mode.padEnd(8)} ${r.address}${r.mode === "tui" ? (r.accessIgnored ? " (access in .cafe not enforced: this terminal's own permissions apply)" : " (permissions managed by terminal)") : ""}${r.accessNote ?? ""}${memberRunNotes[r.run as keyof typeof memberRunNotes] ? ` (${memberRunNotes[r.run as keyof typeof memberRunNotes]})` : ""}${r.observer ? " (observer)" : ""}${r.currentThread ? `  thread ${r.currentThread}` : ""}${r.status !== "offline" ? started(r) : ""}${staleNote(r)}${r.status !== "offline" && r.toolProblem ? ` [${toolProblemNote(r.toolProblem)}]` : ""}${r.waitingFor ? `\n         ⏸ ${waitingText(r.member, r.waitingFor)}` : ""}${r.description ? `\n         description: ${r.description.length > 300 ? `${r.description.slice(0, 299)}… (whole text: cafe team context ${r.member}${explicitDir ? ` --dir ${quoteShellArg(resolve(explicitDir))}` : ""})` : r.description}` : ""}`);
     const drift = running && running.file.state !== "matches" ? running.file : undefined;
+    // #341: a session resumed in this roster's directory without a member identity used to register
+    // under the roster's document name (`teamlab#1`) and look healthy while receiving no team Orders.
+    // Name those sessions instead of leaving `0/5` to be blamed on a worker still starting.
+    const unaffiliated = statusRosterDir
+      ? (await api<AgentRecord[]>("/api/agents").catch(() => []))
+        .filter((agent) => !agent.team && agent.status !== "offline" && !!agent.cwd && insideDir(statusRosterDir!, agent.cwd))
+      : [];
+    const unaffiliatedBlock = unaffiliated.length
+      ? [`Agents in this roster's directory are not team members and receive no team Orders:`,
+        ...unaffiliated.map((agent) => `  ${agent.address} (${agent.cwd})`),
+        `  next: in each session run /cafe-team <name> and restart it; or start it with CAFE_TEAM_MEMBER=<name> CAFE_TEAM_DIR=${quoteShellArg(statusRosterDir!)}`]
+      : [];
     out(
       [
         heading(t),
         ...(drift ? rosterDriftBlock(statusRosterDir!, drift) : []),
+        ...unaffiliatedBlock,
         ...lines,
       ].join("\n"),
       // v4-24: a local roster's members carry their effective access in JSON too.
-      localMembers ? { ...t, ...(running ? { rosterDrift: running.file } : {}), roster: t.roster.map((m: any) => {
+      localMembers ? { ...t, ...(running ? { rosterDrift: running.file } : {}), ...(unaffiliated.length ? { unaffiliated } : {}), roster: t.roster.map((m: any) => {
         const { accessNote: _note, ...fields } = m.mode !== "tui" && m.run !== "terminal" ? accessFields(m.name) as { access?: string; accessNote?: string } : {};
         return { ...m, ...fields };
       }) } : t,

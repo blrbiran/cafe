@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import type { AgentAssignment, AgentResumeState, AgentResumeStore } from "./client.ts";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { parse } from "yaml";
 import { CafeDocument, TeamLaunchSpec, isRosterRoot, type AgentIdentity, type CafeFile, type TeamMember, type TeamSpec } from "./index.ts";
 import { validationFailure } from "./validation-failure.ts";
@@ -235,7 +235,19 @@ export function memberLaunchHash(rosterDir: string, team: TeamSpec, member: Team
  * `teamDir`/`CAFE_TEAM_DIR`) wins over the top-level `.cafe` identity; its roster is authoritative
  * even when the member's own directory has no `.cafe` (v4-11).
  */
-export function loadAgentIdentity(cwd: string): { file?: string; cafe: CafeDocument; team?: TeamSpec; member?: TeamMember; identity: Omit<AgentIdentity, "mode" | "cwd"> } {
+export function loadAgentIdentity(cwd: string): {
+  file?: string;
+  cafe: CafeDocument;
+  team?: TeamSpec;
+  member?: TeamMember;
+  /**
+   * #341: the `.cafe` found from `cwd` declares a team, but no member was selected. A caller that
+   * registers a Barista must not silently use the roster's document name: that produced
+   * `teamlab#1`-style Agents that are neither customers nor members.
+   */
+  roster?: { team: string; teamDir: string; members: string[] };
+  identity: Omit<AgentIdentity, "mode" | "cwd">;
+} {
   const memberName = process.env.CAFE_TEAM_MEMBER;
   const teamDir = process.env.CAFE_TEAM_DIR;
   if (memberName) {
@@ -272,9 +284,15 @@ export function loadAgentIdentity(cwd: string): { file?: string; cafe: CafeDocum
   }
   const file = findCafeFile(cwd);
   const cafe = file ? readCafeFile(file) : CafeDocument.parse({ name: (resolve(cwd).split(/[\\/]/).filter(Boolean).pop() ?? "anon").replace(/[^a-zA-Z0-9_.-]/g, "-") || "anon", role: "customer" });
+  // #341: only the identity file itself makes a roster binding: a directory with its own (non-team)
+  // `.cafe` keeps that identity even when a roster exists above it, such as a member's worktree.
+  const roster = file && cafe.team
+    ? { team: cafe.team.name ?? basename(dirname(file)), teamDir: dirname(file), members: cafe.team.members.map((member) => member.name) }
+    : undefined;
   return {
     file,
     cafe,
+    ...(roster ? { roster } : {}),
     identity: { name: cafe.name, description: cafe.description, tags: cafe.tags, scope: cafe.scope, role: cafe.role, concurrency: cafe.concurrency },
   };
 }

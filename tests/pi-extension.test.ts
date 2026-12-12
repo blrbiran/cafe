@@ -5,11 +5,29 @@ import { DIALOG_STEER_TEXT, Methods, TeamSpec } from "@cafe/protocol";
 import { Peer, RpcError } from "@cafe/protocol/peer";
 import cafe, { describeThreadEvent, formatHistory, isOrderMessage, orderPrompt } from "@cafe/pi-extension";
 import { envelope, type EventInput } from "./fixtures/envelopes.ts";
-import { barista, identity, untilClosed, waitFor } from "./helpers.ts";
+import { barista, identity, startDaemon, untilClosed, waitFor } from "./helpers.ts";
 import { asCustom, assistant, fakePi, orders, usePiExtensionFixture, user } from "./harness/pi-extension.ts";
 
 let dir: string;
 const { cleanup, setup, run, runTurn } = usePiExtensionFixture((cwd) => { dir = cwd; });
+
+it("refuses to register a resumed session under a roster's document name (#341)", async () => {
+  writeFileSync(join(dir, ".cafe"), "name: teamlab\nteam:\n  members:\n    - { name: orch, duty: orchestrator }\n    - { name: dev, duty: developer }\n");
+  const root = await startDaemon("root", { mode: "root" });
+  cleanup.push(root.stop);
+  process.env.CAFE_DAEMON = root.addr;
+  const pi = fakePi();
+  cafe(pi.api as any);
+  await pi.fire("session_start", { type: "session_start", reason: "startup" }, dir);
+  expect(pi.notices.at(-1)).toContain("declares team teamlab");
+  expect(pi.notices.at(-1)).toContain("/cafe-team <name>");
+  expect(pi.notices.at(-1)).toContain("CAFE_TEAM_MEMBER");
+  expect(pi.statuses.at(-1)).toContain("not registered");
+  // Nothing borrowed the roster's name: no teamlab#N Barista, and no member was invented.
+  expect(root.daemon.registry.all().filter((r) => r.host === "root")).toHaveLength(0);
+  await expect(pi.tools.get("cafe_ask").execute("ask", { body: "hi" }))
+    .rejects.toThrow(/declares team teamlab.*\/cafe-team <name>/);
+});
 
 it("shows a shell startup hint when the team roster directory is missing", async () => {
   delete process.env.CAFE_TEAM_DIR;

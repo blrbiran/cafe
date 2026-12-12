@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -91,6 +91,21 @@ describe(".cafe team roster (v4-11)", () => {
       delete process.env.CAFE_TEAM_MEMBER;
       delete process.env.CAFE_TEAM_DIR;
     }
+  });
+
+  it("flags a roster .cafe that has no member selected (#341) but keeps a member's own .cafe", () => {
+    const dir = scratch({ ".cafe": roster() });
+    const loaded = loadAgentIdentity(dir);
+    expect(loaded.roster).toMatchObject({ team: "myproj", teamDir: dir, members: ["orch", "dev1", "watch"] });
+    expect(loaded.identity.name).toBe("myproj");
+
+    // A directory with its own non-team .cafe keeps that identity even under a roster.
+    const own = join(dir, "worktrees", "dev2");
+    mkdirSync(own, { recursive: true });
+    writeFileSync(join(own, ".cafe"), "name: dev2\nrole: barista\n");
+    const independent = loadAgentIdentity(own);
+    expect(independent.roster).toBeUndefined();
+    expect(independent.identity.name).toBe("dev2");
   });
 
   it("names the roster when a member is unknown", () => {

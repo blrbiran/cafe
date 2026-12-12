@@ -514,6 +514,8 @@ export default function cafe(pi: ExtensionAPI) {
   let anonymousCustomer = false;
   /** Why cafe is unavailable in this session (bad .cafe, unreachable daemon); cleared on startup. */
   let startupError: string | undefined;
+  /** A next step that belongs to the specific startup failure (never the generic "cafe init" hint). */
+  let startupNext: string | undefined;
   /** #284: every cafe tool as registered, for the load-time self-check reported at registration. */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- each tool has its own params type
   const cafeTools: any[] = [];
@@ -1193,10 +1195,22 @@ export default function cafe(pi: ExtensionAPI) {
     }
     ctxRef = ctx;
     startupError = undefined;
+    startupNext = undefined;
     if (client) return;
     anonymousCustomer = false;
     try {
-      const { file, identity } = loadAgentIdentity(ctx.cwd);
+      const { file, identity, roster } = loadAgentIdentity(ctx.cwd);
+      if (roster) {
+        // #341: `omp --resume` loses the launch env (`CAFE_TEAM_MEMBER`/`CAFE_TEAM_DIR`). Registering
+        // the roster's document name made a Barista that belongs to no team slot while every health
+        // check stayed green. Refuse, and say exactly how to choose a member.
+        const members = roster.members.join(", ");
+        startupError = `this .cafe declares team ${roster.team}, but this session has no member identity, so it did not register as a Barista`;
+        startupNext = `Next: run /cafe-team <name> (members: ${members}) and restart the session, or start it with CAFE_TEAM_MEMBER=<name> CAFE_TEAM_DIR=${JSON.stringify(roster.teamDir)}.`;
+        setUiStatus(`☕ cafe: not registered — team ${roster.team} needs a member (run /cafe-team)`);
+        try { ctx.ui.notify(`cafe: ${startupError}. ${startupNext}`, "warning"); } catch { /* headless */ }
+        return;
+      }
       role = identity.role;
       anonymousCustomer = file === undefined;
       const addr = daemonAddr();
@@ -1706,7 +1720,7 @@ export default function cafe(pi: ExtensionAPI) {
     if (!client?.connected) {
       throw new Error(
         startupError
-          ? `cafe is not connected: ${startupError}. Next: run \`cafe init\` in this directory (or check ~/.cafe/config.yml), then restart pi.`
+          ? `cafe is not connected: ${startupError}${startupNext ? ` ${startupNext}` : ". Next: run `cafe init` in this directory (or check ~/.cafe/config.yml), then restart pi."}`
           : "not connected to the cafe daemon",
       );
     }
