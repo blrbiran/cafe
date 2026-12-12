@@ -264,6 +264,18 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 119 — 同机收集写入边界、运行时复测与路由
+
+- **接手。** 先核对工作树、远端跟踪引用与运行端。外部台账只读，实查 21 条开放、0 个结构错误、202 条 W278。由维护者补配套归档并保留指针。源码协议 7，daemon 启动迁移目标 12、可读上限 13。运行版本另查 `/api/health`。
+- **#332 保持部分解决，能力未开放。** schema 13 是首次提交有效策略事件的惰性写入边界。`insertEventRow` 同时覆盖 append 和 JSONL 导入，版本和事件同事务，普通启动停在 12。显式和自动回退共用 schema 预检，停止写者之后持租约确认并切换。隔离新包曾经协商出同机双目标策略并收到两份终答，Home 从 12 到 13。独立工作树构建的前驱源码包启动 12，`daemon run` 打开 13 时 rc=1，前后 8 条事件的内容摘要一致。旧包在包含原 operator key 的隔离 12 Home 副本上启动；在线单库备份另证可独立读出 13 和全部 8 条事件。显式回退仅通过注入隔离作业的更新器验证，实际探测目标是旧包。可拒写的前驱包证据不能替代原生托管自动回退、混合版本被动复制和原 owner 备份恢复验收。保留广告关闭，不拿旧副本快照当 owner 备份。[规格](../superpowers/specs/2026-12-12-cafe-lazy-schema-fence-design.md)
+- **#293 继续部分解决。** 已安装 Pi 1.7.0 与 OMP 19.4.1 在隔离 Home、回环脚本模型下重跑 headless 弹窗。各自第一次弹窗由 supervisor 回取消，CLI 和 observer 同见计数 1 与相同时间，原 PID 和成员完成下一单。真实 TUI 复测中，OMP 零按键后接下一单；Pi 在旧弹窗仍开时拒绝新单且未 ACK，按一次 Escape 后原成员答复下一单。两端分别只用了两次回环模型调用。第三方 Pi 弹窗、普通提问者可见的诊断与跨 Host 传播仍未验。[归因边界](../specs/v4-37-headless-dialog-observation.md)
+- **#347 继续部分解决。** 复制 Pi 1.7.0 安装包与 launcher 到隔离目录，回环模型可答。已加载的 chunk 在同一进程中移走仍能作答，重启 worker 后首次 import 则报 `model_error (module load failure)`，原始错误留在本机日志，恢复文件后同一成员再答。opaque 包装器不能据此推断内层安装的新鲜度。长跑和“已启动、未加载的另一个 provider”替换仍待。隔离实验中的 `extension install --agent pi` 实际把操作账户的 Pi 扩展入口由 `index.ts` 换成 `cafe.ts`，之后测试一律传 `-e` 或在隔离配置中启动。该账户配置复原待操作者授权。
+- **#386 只登记新补偿切片。** fresh launchd bootstrap 失败且确认未加载时，持写者租约复查并移除本次定义，按实际写入的文件身份和字节恢复配置。已加载、文件改写或归属不可证时报告需恢复。已停止的独立进程给显式启动出口。现有 fake manager、真实临时文件覆盖失败场景。原生半成功矩阵、旧 loaded 作业恢复及 systemd partial enable 仍待，不能当成 B2 证据。[规格](../superpowers/specs/2026-12-12-cafe-install-transaction-design.md)
+- **#333 建议登记规则与提示修复，主条保持开放。** 普通逗号不再触发多播，有可识别分句时分别比对候选，两部分有不同的唯一匹配才扩大投递；比较句不会仅凭两个名字误拆。严格分句仍逐字私投，bare `and` 等具备两项工作证据的控制用例保留原正文。歧义职责列出实际频道和可用地址，零投递。零关键词命中保留有界候选，避免中文缩写等有效请求丢单。待单独收集负载排序、指标分母和付费模型证据。#331 维持复测，#334 维持已修。[路由规格](../superpowers/specs/2026-12-12-cafe-rules-routing-precision-design.md)
+- **其余裁定。** #341 等真实旧会话，#335/#344 仍按评审后设计取样，#365/#381 合并做真实 SSH 双 Host 重启，#364 保持单库结项。#392 后续按「忙时追加到精确 Order、闲时保留现有 Notice Order」重新评审，特别验证状态切换不能隐式创建或替换。#304 保持开放，持久延期须显式表达，不从终答措辞推断。#348 维持延后、不按正文去重。#376 等授权闭库副本和同期所有者证据，业务库与游标保持不动。#319 无新增 B2 证据。#321/#327 围绕持久性与测量可信度，低收益重写与代码行数暂缓。
+
+- **验证。** 最终产品提交 `npm test -- --maxWorkers=2` 禁用失败重试：379 文件、2,402 通过、2 跳过，exit 0。Typecheck、Web 类型检查和构建、离线路由 70/70、`git diff --check` 通过。`npm_config_offline=true npm run test:release` 安装候选实包，含真实 Pi/OMP 只读探针，exit 0；Discord 只验打包入口，离线跳过外部依赖。早期失败分别是 CLI 帮助快照、Buffer 类型和发行探针 JSON 报告路径冲突，已修并复验。未运行付费模型、原生托管降级矩阵、写页门禁或额外多 Host 压测；未重启运行中的本机 daemon，未发布 npm。
+
 ### Round 118 — Dogfooding：同机收集、路由排障与恢复边界
 
 - **接手。** 查分支同步和运行版本，不把源码 HEAD 等同于已部署版本。本轮台账只读；最后一次复读为 23 条开放、0 errors、201×W278。配套归档仍缺，由维护者恢复并保留指针。源码协议 7 / schema 12。
