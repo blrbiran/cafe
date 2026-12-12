@@ -264,6 +264,16 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 117 — Dogfooding：团队恢复诊断、启动说明与双语术语
+
+- **接手。** 先查 `git status --short --branch`、`git log --oneline -8`、`git rev-list --left-right --count main...origin/main`，再单独核对运行 daemon。源码仍为协议 7、schema 12。外部台账保持只读，本轮实查 25 条开放、0 errors、199×W278。由维护者恢复缺失归档，保留存档指针。
+- **#335 部分解决。** 普通启动继续保留已提交的写目录身份。被跳过的恢复在本机 `team status` 和 `doctor` 中显示受影响成员和安全下一步。回环 `/api/team-rosters` 仅投影内存中的结构化原因，已重启或已撤下成员的故障提示随状态清理。未知故障仍指向本机日志，复制和 Web 团队端点没有增加原始异常。隔离 daemon 重启实换写目录，确认授权不刷新、成员不启动，核对后显式 `team sync` 才恢复并清告警。[实施计划](../superpowers/plans/2026-12-12-cafe-team-restore-diagnostics.md) 物理重启、稳定目录身份、launch hash 与原生组合故障仍未验收。
+- **#341 部分解决。** Pi/OMP 的 Barista 会话使用团队 `.cafe` 却没有成员身份时，不再注册为名册名加序号。`/cafe-team <name>` 给出包含身份、名册目录和工作目录的启动命令。当前目录与成员目录相同才加 `--resume`，否则提示在成员目录开新会话。显式 Customer 保持可用。本机状态只提示与同一实际名册文件相符的旧 Pi/OMP Barista。未实现自动推断成员，需用真实 Pi/OMP 旧会话复测，并继续验证会话与 Host、名册和成员之间的长期绑定。
+- **#332/#304/#392 保持开放。** 独立评审要求先完成版本协商、固定 deadline/cutoff、owner 终答准入和中断恢复，再上线保护已 ack 慢成员的结算。短期尝试把新结算应用于旧调用方，已用后续提交撤回。最终树保留 Round 116 的 CLI/MCP `collect` 入口语义，grace 行为未变。[收窄的同 Host CLI 规格](../superpowers/specs/2026-12-12-cafe-multicast-collection-design.md#first-release-and-cross-host-boundary)和[实施计划](../superpowers/plans/2026-12-12-cafe-local-collection.md)已记录。#304 的显式补交继续可用。#392 先定协调升级、旧包拒绝和安全回滚，再触及协议 8/schema 13。
+- **可转交复测。** #384 本机 Root 顶栏明示角色，单机提示保持中性，CLI 快速入门把 Root 设为可选；验证真实三种 Hub 状态。#347 文案只说处理已经开始、重发前查看对话。实际原地包替换、opaque launcher 和运行时长跑仍保留。#365 临时 TCP 隧道把 TLS 端口映射到不同端口，裸 `host:port` 实测完成登记和上线，另有自动化端口发现回归。真实 SSH 及同时配置独立 HTTP/TLS 地址仍按需验。#380 从符号链接运行 `npm run typecheck` 时把三个 tsconfig 的项目路径统一至真实目录，编译仍走包公开导出。#390/#391/#336/#331/#388 沿用已有切片复测。#364 推荐按单库在线备份结项，完整 Home 和 B2 的证据另计。#389 只登记提示词。
+- **验证与运行。** 最终 `npm test -- --maxWorkers=2`：376 文件，2,358 通过、2 跳过，exit 0。上一轮全量的唯一失败是 CLI 快速入门文案的快照，已对齐并全量复跑。真实路径与符号链接路径的 typecheck、Web 检查与构建、离线路由 69/69、README/术语表的 56 个仓库内链接、`git diff --check` 均通过。在同一临时 Home 验证了单机、本机 Hub、预期 Hub 不可达三种快照及新 Web 入口。重启本机服务时第一次启动返回后进程退出；确认监听和旧进程消失后再次正常启动，重复读取健康状态为 0.2.0、协议 7、schema 12、`webStale: false`。未手工修改业务库、复制游标、租约文件或系统作业定义。未跑实包发布门禁、付费模型或真实多 Host 长跑，未发布 npm。
+- **升级与外部依赖。** #376 仍为 P0，缺授权闭库快照及同期所有者凭证，按 Round 115 取证规格继续。#386 预览切片可复测，失败后配置、作业及运行状态联合恢复仍待做。#319 无新增 B2 证据。#344 先分别核实 Pi/OMP 所需扩展和工具。#329/#348/#350/#353/#378 继续后排，#321/#327 继续围绕持久性、门槛与可信测试。文档覆盖 Cafe 英文、中文 README 和对应术语表，其他仓库要等明确路径。
+
 ### Round 116 — Dogfooding：在线备份、精确结果与安全恢复提示
 
 - **接手。** 先查 `git status --short --branch`、`git log --oneline`、`git rev-list --left-right --count main...origin/main`。源码协议 7、schema 12；提交不是生产运行版本。未部署、未重启生产 daemon、未发布 npm。外部台账只读，`issuemd check` 为 0 errors、198×W278；配套归档由维护者恢复，不清指针、不重建。

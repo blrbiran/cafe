@@ -10,8 +10,9 @@
 
 ## Steps
 
-- [ ] Extend the existing replacement-directory and stale-grant fixtures in `tests/supervisor-team.test.ts`. Assert the structured code, affected names and blocker, no worker or write-authority change, and that a successful explicit retry clears the diagnostic. Include a missing roster directory and unchanged behavior for hand-stopped members.
-- [ ] Use `TeamRestoreBlock` (cause plus optional blocking member) in errors from existing path and reservation checks. In `Supervisor.restore`, capture that code before logging the original exception. Make `syncedRosters` project `restoreFailures` only for affected desired members still blocked. Expose it via the existing loopback-only handler.
-- [ ] Use one CLI renderer for doctor and team status. Offer `paths --stale`, a roster inspection plus explicit `sync`, or the existing grant-listing and trust workflow as appropriate. Include the diagnostic in `--json`. Exercise a fresh daemon over a replaced directory, verify the status and doctor output and no new information in `/api/teams`.
+- [x] Extend the replacement-directory, stale-grant and changed terminal-device fixtures in `tests/supervisor-team.test.ts`. Assert the structured code, affected names and blocker, no worker or write-authority change, and that a successful explicit retry clears the diagnostic.
+- [x] Use `TeamPathError` (cause plus blocking member) in errors from existing path and reservation checks. In `Supervisor.restore`, capture that code before logging the original exception. Make `syncedRosters` project `TeamRestoreFailure[]` only for affected desired members whose last restore was skipped. Expose it via the existing loopback-only handler.
+- [x] Use one CLI renderer for doctor and team status. Offer `paths --stale`, a roster inspection plus explicit `sync`, or the existing grant-listing and trust workflow as appropriate. Include the diagnostic in `--json`. Exercise a fresh daemon over a replaced directory, verify the status and doctor output and no new information in `/api/teams`.
+- [ ] Retest a wholly missing roster and the combined physical reboot cases, including a deliberately stopped member in the affected roster.
 
 A real machine restart, stable filesystem identity, changed launch hashes, interrupted roster operations, and automatic session identity remain separate acceptance work.
