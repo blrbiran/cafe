@@ -32,14 +32,25 @@ export function emptyRouterDecision(): RoutingDecision {
   return { targets: [], mode: "broadcast", reason: "no eligible baristas", router: "rules", candidates: [], confidence: 0, fanout: 0 };
 }
 
-/** A scoped miss keeps its failure code and names the channels where a retry can reach someone. */
+/**
+ * A scoped miss keeps its failure code and names the channels where a retry can reach someone.
+ * Round 120 (#333): the daemon reports the facts only. It cannot know which team the asker belongs
+ * to, so it never names a recommended channel — a dogfood case recommended another team's front
+ * door. The caller (CLI) applies its own roster context.
+ */
 export function channelFailure(decision: RoutingDecision, channel: string, defaultChannel: string, elsewhere: boolean, alternatives: string[]): RoutingDecision {
   if (decision.noOwner) return noOwnerDecision();
   if (decision.targets.length || decision.failure) return decision;
-  const reason = alternatives.length
-    ? `No eligible recipients in #${channel}. Eligible recipients are available in ${alternatives.map((name) => `#${name}`).join(", ")}. Retry with --channel ${alternatives[0]}`
+  const bounded = [...alternatives].sort((a, b) => a.localeCompare(b)).slice(0, 5);
+  const reason = bounded.length
+    ? `No eligible recipients in #${channel}. Eligible recipients are available in ${bounded.map((name) => `#${name}`).join(", ")}.`
     : decision.reason;
-  return { ...decision, reason, failure: channel !== defaultChannel || elsewhere ? "no_channel_members" : "no_online_barista" };
+  return {
+    ...decision,
+    reason,
+    ...(bounded.length ? { alternatives: bounded } : {}),
+    failure: channel !== defaultChannel || elsewhere ? "no_channel_members" : "no_online_barista",
+  };
 }
 
 /** An explicit broadcast: to the whole team when the channel is scoped, else to everyone eligible. */

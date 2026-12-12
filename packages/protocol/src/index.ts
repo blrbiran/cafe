@@ -782,6 +782,8 @@ export const SubOrderFailure = z.enum([
   "ambiguous_duty",
   /** v4-13: no member has that duty. */
   "unknown_duty",
+  /** Round 120 (#333): the rules router found no candidate with any token overlap at all. */
+  "no_owner",
   /** v4-13: two teams own one channel, so its default recipient is not unique. */
   "ambiguous_channel",
   "self_delivery",
@@ -825,6 +827,12 @@ export const RoutingDecision = z.object({
   noOwner: z.literal(true).optional(),
   /** Machine-readable failure when targets is empty (v4-11). */
   failure: SubOrderFailure.optional(),
+  /**
+   * Round 120 (#333): channels where a fresh question could reach someone, when this scope has no
+   * recipient. The daemon reports facts only — it does not know which team the asker belongs to, so
+   * the caller chooses a retry target.
+   */
+  alternatives: z.array(z.string()).optional(),
   /**
    * Per-target question text for a multicast Order (v4-7 #39). Delivery-only: `dispatch()` sends
    * target `t` the text `variants[t]`, falling back to the Order's `body`.

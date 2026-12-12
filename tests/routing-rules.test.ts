@@ -76,4 +76,23 @@ describe("rules routing decisions (#39)", () => {
     const names = d.targets.map((id) => BARISTAS.find((b) => b.agentId === id)?.name);
     expect(names).toEqual(expect.arrayContaining(["web", "billing"]));
   });
+
+  it("prefers an available member among equals and never overrides a better owner (#333)", async () => {
+    const billing = BARISTAS.find((b) => b.name === "billing")!;
+    const waiting = { ...billing, agentId: "waiting", address: "waiting@h", status: "busy" as const, waitingFor: { kind: "dialog" as const, since: 1 } };
+    const idle = { ...billing, agentId: "idle", address: "idle@h", status: "idle" as const };
+    const tie = await new RulesRouter().decide({ order: evalOrder("the invoice total is wrong"), candidates: [waiting, idle] });
+    expect(tie.targets).toEqual(["idle"]);
+
+    const saturated = { ...billing, agentId: "saturated", address: "saturated@h", activeOrders: [{ threadId: "t", orderId: "o" }], concurrency: 1 };
+    const tie2 = await new RulesRouter().decide({ order: evalOrder("the invoice total is wrong"), candidates: [saturated, idle] });
+    expect(tie2.targets).toEqual(["idle"]);
+
+    // A clearly better owner still wins while it is waiting: availability is a tie-break only.
+    const web = BARISTAS.find((b) => b.name === "web")!;
+    const strong = { ...billing, tags: [...billing.tags], description: "invoices and refunds and VAT" };
+    const weak = { ...web, agentId: "weak", address: "weak@h", tags: ["css"], description: "css only", waitingFor: undefined };
+    const owned = await new RulesRouter().decide({ order: evalOrder("the invoice refund is wrong"), candidates: [{ ...strong, waitingFor: { kind: "dialog" as const, since: 1 } }, weak] });
+    expect(owned.targets).toEqual([strong.agentId]);
+  });
 });

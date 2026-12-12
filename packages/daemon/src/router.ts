@@ -46,6 +46,24 @@ const INTENT_GROUPS: ReadonlyArray<{ test: RegExp; words: readonly string[] }> =
 /** Longer tokens are more specific: `elasticsearch` should beat a generic `index` hit. */
 const specific = (t: string) => (t.length >= 8 ? 2 : 0);
 
+/**
+ * Round 120 (#333): whether this Barista can start work now. A member waiting at a terminal
+ * dialog, or already at its concurrency limit, is still eligible — ownership decides first — but it
+ * must not beat an equally good idle member. `busy` alone is not enough: busy covers "doing work"
+ * and "blocked at a dialog" alike.
+ */
+export function isAvailable(c: Pick<AgentRecord, "waitingFor" | "activeOrders" | "concurrency">): boolean {
+  if (c.waitingFor) return false;
+  return (c.activeOrders?.length ?? 0) < Math.max(1, c.concurrency);
+}
+
+/** A short, model-readable availability label; the same predicate the rules tie-break uses. */
+export function availabilityLabel(c: Pick<AgentRecord, "waitingFor" | "activeOrders" | "concurrency">): string {
+  if (c.waitingFor) return "waiting";
+  const active = c.activeOrders?.length ?? 0;
+  return isAvailable(c) ? "yes" : `${active}/${Math.max(1, c.concurrency)} orders`;
+}
+
 // A rough guard for English conjunctions, not a general language parser. A second matching
 // noun phrase ("compare billing and search latency") is not an independent request or symptom.
 const describesTask = /^(?:please\s+)?(?:add|check|correct|debug|document|explain|fix|implement|investigate|remove|review|rotate|test|update|verify)\b|\b(?:is|are|was|were|being|has|have|fails?|shows?|returns?)\b|\berror\s+(?:in|on)\b/i;
@@ -107,9 +125,11 @@ export class RulesRouter implements Router {
         const { score, weak } = this.score(c, body, order.body);
         const penalty = historyPenalty(hints?.get(c.agentId), body);
         const tiebreak = (c.status === "idle" ? 0.5 : 0) - penalty;
-        return { c, score, weak, penalty, tiebreak };
+        return { c, score, weak, penalty, tiebreak, available: isAvailable(c) };
       })
-      .sort((a, b) => b.score - a.score || b.weak - a.weak || b.tiebreak - a.tiebreak);
+      // Round 120 (#333): availability is a tie-break only, like history. A strictly better
+      // description match still wins, so ownership is never overridden by load.
+      .sort((a, b) => b.score - a.score || b.weak - a.weak || Number(b.available) - Number(a.available) || b.tiebreak - a.tiebreak);
     const matched = scored.filter((s) => s.score >= 1);
     const best = matched[0];
     if (best) {
@@ -245,6 +265,7 @@ Respond with ONLY a JSON object:
 Policy:
 - Default to unicast: exactly one Barista whose description clearly owns the work.
 - Use multicast for distinct parts (at most 3 targets), or for 2-3 plausible candidates when ownership is uncertain.
+- When two Baristas fit about equally well, prefer one whose "available" is yes. Availability never overrides a clearly better owner.
 - If none is plausible, return {"mode":"abstain","targets":[]}. Do not include candidates or variants.
 - Do not broadcast; explicit broadcasts are handled before this request.
 - Prefer the candidate whose scope/description is the most specific. An action word (write/update/rotate/deploy the README) can outweigh a domain word (billing).
@@ -376,7 +397,7 @@ export class LlmRouter implements Router {
       .map((c) => {
         const declined = overlappingDeclines(hints?.get(c.agentId), body).slice(0, 5);
         const history = declined.length ? `\n  history (weak hint): recently declined orders about ${declined.join(", ")}` : "";
-        return `- agentId: ${c.agentId}\n  address: ${c.address}\n  status: ${c.status}\n  duty: ${c.duty ?? ""}\n  tags: ${c.tags.join(", ")}\n  scope: ${c.scope.join(", ")}\n  description: ${c.description}${history}`;
+        return `- agentId: ${c.agentId}\n  address: ${c.address}\n  status: ${c.status}\n  available: ${availabilityLabel(c)}\n  duty: ${c.duty ?? ""}\n  tags: ${c.tags.join(", ")}\n  scope: ${c.scope.join(", ")}\n  description: ${c.description}${history}`;
       })
       .join("\n");
     return `Order from ${order.from.address}:\n"""\n${order.body}\n"""\n\nBaristas:\n${list}`;

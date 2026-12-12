@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { TeamSpec } from "@cafe/protocol";
 import { runCafe } from "./cli-runner.ts";
-import { FAST, barista, customer, identity, startDaemon, waitFor, useCleanup } from "./helpers.ts";
+import { retryHint } from "../packages/cli/src/groups/orders.ts";
+import { FAST, barista, customer, identity, startDaemon, tempDir, waitFor, useCleanup } from "./helpers.ts";
 
 const cleanup = useCleanup();
 
@@ -70,10 +73,12 @@ describe("channel routing (v4-11)", () => {
     const res = await c.ask({ body: "anyone here?", channel: "empty" });
     expect(res.decision).toMatchObject({ targets: [], failure: "no_channel_members" });
     expect(res.decision.reason).toContain("#empty");
-    expect(res.decision.reason).toContain("--channel default");
+    // Round 120 (#333): name the reachable channels; the caller picks the retry, not the daemon.
+    expect(res.decision.alternatives).toEqual(["default"]);
+    expect(res.decision.reason).not.toContain("Retry with");
     const broadcast = await c.ask({ body: "anyone here?", channel: "empty", broadcast: true });
     expect(broadcast.decision).toMatchObject({ targets: [], failure: "no_channel_members", mode: "broadcast" });
-    expect(broadcast.decision.reason).toContain("--channel default");
+    expect(broadcast.decision.alternatives).toEqual(["default"]);
   });
 
   it("suggests only visible channels where a fresh question can reach someone", async () => {
@@ -95,7 +100,9 @@ describe("channel routing (v4-11)", () => {
     expect(failed.stderr).toContain("no_channel_members");
     expect(failed.stderr).toContain("#default");
     expect(failed.stderr).toContain("#lab");
-    expect(failed.stderr).toContain("--channel lab");
+    // Round 120 (#333): the daemon does not choose a channel; outside a roster the CLI lists them.
+    expect(failed.stderr).not.toContain("Retry with");
+    expect(failed.stderr).toContain("cafe ask --channel <name>");
     expect(failed.stderr).not.toMatch(/#(?:blocked|hidden|observer-only)\b/);
     const retry = await c.ask({ body: "anyone here?", channel: "lab" });
     expect(retry.decision.targets).toEqual([lead.rec.agentId]);
@@ -126,5 +133,18 @@ describe("channel routing (v4-11)", () => {
     cleanup.push(() => c.close());
     const res = await c.ask({ body: "anyone?" });
     expect(res.decision).toMatchObject({ targets: [], failure: "no_online_barista" });
+  });
+
+  it("leaves the retry choice to the caller's roster context (#333)", () => {
+    // Outside a roster: list the channels, recommend none.
+    expect(retryHint(["peer-loop", "teamlab"], "/").toString()).toContain("#peer-loop, #teamlab");
+    expect(retryHint(["peer-loop", "teamlab"], "/")).not.toContain("cafe ask --channel peer-loop");
+    // Inside a roster that owns one of them: that channel, never another team's.
+    const dir = tempDir(cleanup, "cafe-roster-");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, ".cafe"), "name: lab\nteam:\n  channel: teamlab\n  members:\n    - name: lead\n      duty: orchestrator\n");
+    expect(retryHint(["peer-loop", "teamlab"], dir)).toContain("cafe ask --channel teamlab");
+    // No alternatives at all: nothing to suggest.
+    expect(retryHint(undefined, dir)).toBeUndefined();
   });
 });
