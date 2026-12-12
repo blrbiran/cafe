@@ -11,7 +11,7 @@
     "node": ">=22.19"
   },
   "scripts": {
-    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.scripts.json && tsc -p tsconfig.web-tests.json",
+    "typecheck": "node scripts/typecheck.mjs",
     "test": "node scripts/test.mjs",
     "test:changed": "node scripts/test-changed.mjs",
     "test:stress": "node scripts/stress-hosts.mjs",
