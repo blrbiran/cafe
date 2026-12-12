@@ -16,16 +16,16 @@ config
     // #390: a read-only command must not create a config, and it must not print defaults that only
     // exist in this process. An uninitialized home has no token yet — `loadConfig()` would mint a
     // new random one per run, which is not the token the daemon will later persist.
+    if (key) assertConfigKey(key);
     const home = cafeHome();
     if (!configInitialized(home)) throw notInitialized(home);
-    const c = loadConfig() as Record<string, any>;
+    const c = loadConfig(home) as Record<string, any>;
     if (!key) {
       // The token is a full-access credential: showing the whole config must not leak it by default.
       const shown = o.reveal ? c : { ...c, ...(typeof c.token === "string" ? { token: "<redacted; `cafe config get token` or --reveal to show>" } : {}) };
       out(JSON.stringify(shown, null, 2), shown);
       return;
     }
-    assertConfigKey(key);
     const v = configKeyPath(key).reduce((o, k) => o?.[k], c);
     if (v === undefined) {
       out("(not set)", null);
