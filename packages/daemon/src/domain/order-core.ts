@@ -1,4 +1,4 @@
-import { eventRoute, orderReplyView, type Order, type RoutingDecision, type ThreadEnvelope, type ThreadEventBody } from "@cafe/protocol";
+import { eventRoute, orderReplyView, type CollectionPolicy, type Order, type RoutingDecision, type ThreadEnvelope, type ThreadEventBody } from "@cafe/protocol";
 import { hasPendingTarget, isPendingTarget, settledStatus } from "./settlement.ts";
 
 /**
@@ -31,6 +31,8 @@ export interface OrderState {
   hardDeadlineAt?: number;
   deadlineAt?: number;
   graceAt?: number;
+  collectionGraceHandled?: true;
+  collectionPolicy?: CollectionPolicy;
 }
 
 export interface OrderTiming {
@@ -80,6 +82,7 @@ export interface OrderInit {
   targets?: Iterable<string>;
   deadlineAt?: number;
   hardDeadlineAt?: number;
+  collectionPolicy?: CollectionPolicy;
 }
 
 export function initialOrderState(order: Order, init: OrderInit = {}): OrderState {
@@ -94,6 +97,7 @@ export function initialOrderState(order: Order, init: OrderInit = {}): OrderStat
     status: "open",
     ...(init.deadlineAt !== undefined ? { deadlineAt: init.deadlineAt } : {}),
     ...(init.hardDeadlineAt !== undefined ? { hardDeadlineAt: init.hardDeadlineAt } : {}),
+    ...(init.collectionPolicy ? { collectionPolicy: init.collectionPolicy } : {}),
   };
   return state;
 }
@@ -115,6 +119,7 @@ function deadlineFor(state: OrderState, timing: OrderTiming): number | undefined
 }
 
 function withDeadline(state: OrderState, timing: OrderTiming): OrderState {
+  if (state.collectionPolicy) return state; // The owner committed the fan-out deadline with the route.
   // A notice is bounded by its own broadcast window; `armDeadline` never applied the hard cap to it.
   const hardDeadlineAt = state.order.kind === "notice"
     ? state.hardDeadlineAt
@@ -204,7 +209,9 @@ function onEvent(state: OrderState, env: ThreadEnvelope, ctx: OrderContext): { s
       if (!route || state.decision) break;
       const targets = new Map(state.targets);
       for (const id of route.decision.targets) if (!targets.has(id)) targets.set(id, "pending");
-      return { state: withDeadline({ ...state, decision: route.decision, targets, candidates: [...route.decision.candidates] }, ctx.timing), effects };
+      return { state: withDeadline({ ...state, decision: route.decision, targets, candidates: [...route.decision.candidates],
+        ...(route.collectionPolicy && route.deadlineAt !== undefined ? { collectionPolicy: route.collectionPolicy, deadlineAt: route.deadlineAt } : {}),
+      }, ctx.timing), effects };
     }
     case "order.acked": {
       if (state.targets.get(ev.agentId) !== "pending") break;
@@ -233,7 +240,7 @@ function onEvent(state: OrderState, env: ThreadEnvelope, ctx: OrderContext): { s
       // In a fan-out one good answer is enough: give the others a short grace window instead of
       // holding the Thread to the deadline. `collect: all` deliberately has no grace.
       if (next.decision?.mode !== "unicast" && next.graceAt === undefined && hasPendingTarget(next.targets.values()) && next.order.collect !== "all") {
-        next = { ...next, graceAt: env.at + ctx.timing.graceMs };
+        next = { ...next, graceAt: env.at + (next.collectionPolicy?.graceMs ?? ctx.timing.graceMs) };
       }
       next = settle(next, effects);
       return { state: next, effects };
@@ -282,6 +289,20 @@ function onEvent(state: OrderState, env: ThreadEnvelope, ctx: OrderContext): { s
   return { state, effects };
 }
 
+/** The next grace timer; retain the original boundary even after the timer has run. */
+export function collectionGraceAt(state: OrderState): number | undefined {
+  return state.collectionGraceHandled ? undefined : state.graceAt;
+}
+
+/** Owner time decides whether either committed window has elapsed. Deadline wins a tie. */
+export function dueCollectionCutoff(state: OrderState, now: number): "grace" | "deadline" | undefined {
+  if (!state.collectionPolicy || state.status !== "open" || state.deadlineAt === undefined) return undefined;
+  const grace = collectionGraceAt(state);
+  if (grace !== undefined && grace < state.deadlineAt && grace <= now) return "grace";
+  if (state.deadlineAt <= now) return "deadline";
+  return undefined;
+}
+
 function onTimer(state: OrderState, timer: "ack" | "heartbeat" | "deadline" | "grace", agentId: string | undefined, ctx: OrderContext): { state: OrderState; effects: OrderEffect[] } {
   const effects: OrderEffect[] = [];
   if (state.status !== "open") return { state, effects };
@@ -312,11 +333,12 @@ function onTimer(state: OrderState, timer: "ack" | "heartbeat" | "deadline" | "g
       }
       const all = state.order.collect === "all";
       // #181: say which bound fired — no progress (`deadline_idle`) or past the hard cap.
-      const reason = state.hardDeadlineAt !== undefined && ctx.now >= state.hardDeadlineAt
-        ? "deadline_hard"
-        : state.order.deadlineMs !== undefined
-          ? "deadline"
-          : "deadline_idle";
+      const reason = state.collectionPolicy ? "deadline"
+        : state.hardDeadlineAt !== undefined && ctx.now >= state.hardDeadlineAt
+          ? "deadline_hard"
+          : state.order.deadlineMs !== undefined
+            ? "deadline"
+            : "deadline_idle";
       const targets = new Map(state.targets);
       for (const [id, phase] of targets) {
         if (!isPendingTarget(phase)) continue;
@@ -333,14 +355,15 @@ function onTimer(state: OrderState, timer: "ack" | "heartbeat" | "deadline" | "g
     case "grace": {
       const targets = new Map(state.targets);
       for (const [id, phase] of targets) {
-        if (!isPendingTarget(phase)) continue;
+        if (state.collectionPolicy ? phase !== "pending" : !isPendingTarget(phase)) continue;
         effects.push({ kind: "clear", agentId: id });
         targets.set(id, "done");
-        // Reuses the decline event so the skip is auditable, but marks it `skipped`: the Thread
-        // closed first, so this is neither a refusal on the topic nor a decline in the books (#101).
-        effects.push({ kind: "emit", event: { type: "order.declined", agentId: id, reason: "skipped: another Barista answered first", unavailable: true, skipped: true } });
+        const reason = state.collectionPolicy ? "skipped: no receipt before the collection window ended" : "skipped: another Barista answered first";
+        effects.push({ kind: "emit", event: { type: "order.declined", agentId: id, reason, unavailable: true, skipped: true } });
       }
-      let next: OrderState = { ...state, graceAt: undefined, targets };
+      let next: OrderState = state.collectionPolicy
+        ? { ...state, collectionGraceHandled: true, targets }
+        : { ...state, graceAt: undefined, targets };
       next = settle(next, effects);
       return { state: next, effects };
     }

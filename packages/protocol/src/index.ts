@@ -877,7 +877,11 @@ export const OrderAssignmentReference = OrderAssignment.pick({ assignmentId: tru
 export type OrderAssignmentReference = z.infer<typeof OrderAssignmentReference>;
 const JournalAssignment = z.union([OrderAssignmentReference, OrderAssignment]);
 
-export const OrderReplacement = z.object({ type: z.literal("order.replaced"), previousOrderId: z.string(), order: Order, decision: RoutingDecision, assignments: z.array(JournalAssignment), deadlineAt: z.number().int().positive().optional() });
+const CollectionPolicy = z.object({ version: z.literal("local-collection-v1"), graceMs: z.number().int().nonnegative() });
+export type CollectionPolicy = z.infer<typeof CollectionPolicy>;
+const collectionPolicy = CollectionPolicy.optional();
+
+export const OrderReplacement = z.object({ type: z.literal("order.replaced"), previousOrderId: z.string(), order: Order, decision: RoutingDecision, assignments: z.array(JournalAssignment), deadlineAt: z.number().int().positive().optional(), collectionPolicy });
 
 /**
  * Round 98 (#319 v14 L9): an Order whose route is known when it is created carries the route and
@@ -886,8 +890,8 @@ export const OrderReplacement = z.object({ type: z.literal("order.replaced"), pr
  * `order.routed` carries the initial assignments. Later assignments (a unicast fallback, a redispatch)
  * are still `order.assigned`. History written before this keeps its three separate events.
  */
-export const OrderCreated = z.object({ type: z.literal("order.created"), order: Order, decision: RoutingDecision.optional(), assignments: z.array(JournalAssignment).optional(), deadlineAt: z.number().int().positive().optional() });
-export const OrderRouted = z.object({ type: z.literal("order.routed"), decision: RoutingDecision, assignments: z.array(JournalAssignment).optional(), deadlineAt: z.number().int().positive().optional() });
+export const OrderCreated = z.object({ type: z.literal("order.created"), order: Order, decision: RoutingDecision.optional(), assignments: z.array(JournalAssignment).optional(), deadlineAt: z.number().int().positive().optional(), collectionPolicy });
+export const OrderRouted = z.object({ type: z.literal("order.routed"), decision: RoutingDecision, assignments: z.array(JournalAssignment).optional(), deadlineAt: z.number().int().positive().optional(), collectionPolicy });
 
 export const ThreadEvent = z.discriminatedUnion("type", [
   OrderCreated,
@@ -1134,9 +1138,13 @@ type JournalAssignmentT = z.infer<typeof JournalAssignment>;
  * `order.replaced`, or an `order.created` whose route was known at creation. The one place readers
  * ask, so a new carrier is added here and nowhere else.
  */
-export function eventRoute(event: ThreadEventBody): { decision: RoutingDecision; deadlineAt?: number } | undefined {
+export function eventRoute(event: ThreadEventBody): { decision: RoutingDecision; deadlineAt?: number; collectionPolicy?: CollectionPolicy } | undefined {
   if (event.type === "order.routed" || event.type === "order.replaced" || (event.type === "order.created" && event.decision)) {
-    return { decision: event.decision!, ...(event.deadlineAt !== undefined ? { deadlineAt: event.deadlineAt } : {}) };
+    return {
+      decision: event.decision!,
+      ...(event.deadlineAt !== undefined ? { deadlineAt: event.deadlineAt } : {}),
+      ...(event.collectionPolicy ? { collectionPolicy: event.collectionPolicy } : {}),
+    };
   }
   return undefined;
 }
@@ -1609,6 +1617,8 @@ export const CreateOrderParams = z.object({
   channel: ChannelName.optional(),
   /** any (default): first final answer wins; all: wait for every target or the deadline. */
   collect: z.enum(["any", "all"]).optional(),
+  /** Explicit opt-in to an owner-negotiated collection contract. Never part of delivery content. */
+  collection: z.literal("local-collection-v1").optional(),
   to: z.string().optional(),
   parentOrderId: z.string().optional(),
   /** The Thread holding the parent Order (v4-11); used when it is no longer in the daemon's memory. */

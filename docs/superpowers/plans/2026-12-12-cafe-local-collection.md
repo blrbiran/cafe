@@ -10,6 +10,8 @@
 
 **Spec** [Multicast result collection](../specs/2026-12-12-cafe-multicast-collection-design.md). Round 116 ingress is complete. The Round 117 experiment applied the policy to legacy Orders, so it was reverted. The independent review narrowed the release to CLI, local shared-body delivery on Root or standalone, and owner-proven eligibility.
 
+**Release hold (Round 118).** The implementation is exercised by isolated tests that enable the capability on their daemon instance. The shipping daemon neither advertises nor honors the request marker. A protocol-7 predecessor accepts post-close plaintext finals that the new owner would refuse, even if all policy Orders have drained. Before advertising, review an old-writer refusal that applies to any Home that committed the policy and prove it with installed binaries, including managed update, automatic fallback, explicit rollback, manual start and immutable backup recovery. A schema boundary that old daemons already refuse is a candidate; an updater-only flag does not protect manual starts. Do not reuse the unrelated #392 schema candidate without a release decision.
+
 ## Global constraints
 
 - Keep legacy `any`, omission and `all` unchanged when no policy was committed. Preserve the `collect` field and request marker presence under an idempotency key.

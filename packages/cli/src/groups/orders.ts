@@ -1,5 +1,5 @@
 import { Command } from "commander";
-import { type ThreadMeta } from "@cafe/protocol";
+import type { CollectionPolicy, RoutingDecision, ThreadMeta } from "@cafe/protocol";
 
 import { api, ensureDaemon, follow, isLocalDaemon, jsonOut, localOperatorKey, orderOwnerKey, out, requireFeature, requireProtocol, uploadAttachment } from "../context.ts";
 
@@ -39,7 +39,9 @@ program
     if (o.origin !== "human" && o.origin !== "agent") throw new Error("--origin must be human or agent");
     await ensureDaemon();
     // Protocol 2 (#319 v10 B1): refuse a daemon on another protocol before the Order exists.
-    await requireProtocol();
+    const health = await requireProtocol();
+    const collect = command.getOptionValueSource("collect") === "cli" ? o.collect : undefined;
+    const localCollection = collect === "any" && health.features?.includes("local-collection-v1");
     let replaceOrderId: string | undefined;
     if (o.replace) {
       if (!o.thread) throw new Error("--replace requires --thread");
@@ -73,7 +75,7 @@ program
     }
     const attachments = [];
     for (const file of o.attach as string[]) attachments.push(await uploadAttachment(file));
-    const res = await api("/api/orders", {
+    const res = await api<{ threadId: string; orderId: string; decision?: RoutingDecision; collectionPolicy?: CollectionPolicy; deadlineAt?: number }>("/api/orders", {
       method: "POST",
       headers: { "x-cafe-order-owner": orderOwnerKey() },
       body: JSON.stringify({
@@ -85,7 +87,8 @@ program
         ...(parentThreadId ? { parentThreadId } : {}),
         ...(o.escalate ? { escalate: true } : {}),
         ...(o.channel ? { channel: o.channel } : {}),
-        collect: command.getOptionValueSource("collect") === "cli" ? o.collect : undefined,
+        collect,
+        ...(localCollection ? { collection: "local-collection-v1" } : {}),
         kind: o.notice ? "notice" : "order",
         deadlineMs: o.deadline,
         ...(replaceOrderId ? { replaceOrderId } : {}),
@@ -103,6 +106,9 @@ program
     }
     // The capability check above already refused a daemon that cannot honour these fields.
     if (o.async || o.notice) return out(`thread ${res.threadId} (order ${res.orderId}) → ${res.decision?.mode ?? "?"}: ${res.decision?.reason ?? ""}${warnings.map((w) => `\nwarning: ${w}`).join("")}`, warnings.length ? { ...res, warnings } : res);
+    if (res.collectionPolicy?.version === "local-collection-v1") {
+      warnings.push("After the first answer, Cafe may keep waiting for members who acknowledged the question, until the deadline.");
+    }
     if (!jsonOut()) console.log(`thread ${res.threadId}`);
     const status = await follow(res.threadId, {
       orderId: res.orderId,
