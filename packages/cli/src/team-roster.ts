@@ -1,8 +1,9 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { isOrchestratorDuty, memberAccess, rosterDriftLines, type AccessMember, type RosterDrift, type TeamSpec } from "@cafe/protocol";
+import { isOrchestratorDuty, memberAccess, rosterDriftLines, type AccessMember, type RosterDrift, type TeamRestoreFailure, type TeamSpec } from "@cafe/protocol";
 import { CAFE_FILE_NAME, CafeFileValidationError, readCafeFile } from "@cafe/protocol/cafe-file";
+import { quoteShellArg } from "./shell.ts";
 
 export type LocalTeamRoster = NonNullable<ReturnType<typeof readCafeFile>["team"]>;
 
@@ -164,7 +165,26 @@ export interface SyncedRoster {
   desired?: string[];
   stopped?: string[];
   held?: string[];
+  restoreFailures?: TeamRestoreFailure[];
   file: RosterDrift;
+}
+
+/** Use trusted recovery instructions rather than copying a runtime exception into the CLI. */
+export function teamRestoreNotes(roster: SyncedRoster): Array<{ detail: string; next: string }> {
+  const dir = quoteShellArg(roster.rosterDir);
+  return (roster.restoreFailures ?? []).map(({ code, blocker, members }) => {
+    const target = blocker ? ` for ${blocker}` : "";
+    const [reason, next] = (() => {
+      switch (code) {
+        case "directory_unavailable": return [`a directory${target} is unavailable`, "restore the original directory, or use cafe team relocate if the roster moved"];
+        case "directory_changed": return [`a committed write directory${target} changed`, `verify the current directory and roster, then run cafe team sync --dir ${dir}`];
+        case "path_grant": return [`an external directory grant${target} is missing or stale`, `run cafe team paths ${dir}, then verify the declared directory before running cafe team trust-path`];
+        case "terminal_reservation": return [`an old terminal reservation${target} blocked a directory`, `check cafe team paths --stale. If the reservation is still listed, confirm its terminal is closed before running cafe team release-tui <id> --closed. Then retry with cafe team start --dir ${dir}`];
+        default: return ["startup checks failed", "check the local Cafe daemon log for the cause"];
+      }
+    })();
+    return { detail: `${roster.team ?? roster.rosterDir}: could not restore ${members.join(", ")} because ${reason}`, next };
+  });
 }
 
 const real = (path: string) => { try { return realpathSync(path); } catch { return resolve(path); } };

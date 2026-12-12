@@ -145,6 +145,13 @@ export type TeamSpec = z.infer<typeof TeamSpec>;
 /** How this Host is running a headless roster member. */
 export type MemberRunState = "running" | "starting" | "stopped" | "held" | "terminal" | "failed";
 
+/** A saved team could not restore these members. Only the local roster view carries this. */
+export interface TeamRestoreFailure {
+  code: "directory_unavailable" | "directory_changed" | "path_grant" | "terminal_reservation" | "see_log";
+  blocker?: string;
+  members: string[];
+}
+
 export const TeamAgent = z.enum(["pi", "omp", "codex", "claude"]);
 const TeamBin = z.enum(["pi", "omp"]);
 

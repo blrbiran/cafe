@@ -1,13 +1,13 @@
 import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, join, resolve, sep } from "node:path";
 import { Command } from "commander";
 import { isOrchestratorDuty, waitingText, memberAccess, renderTeamPlaybook, type AgentRecord } from "@cafe/protocol";
 import { defaultExtensionPath } from "../../../daemon/src/paths.ts";
 import { cafeFileIsGitTracked } from "../init.ts";
-import { readCafeFile, tuiAccessNotice } from "@cafe/protocol/cafe-file";
+import { findCafeFile, readCafeFile, tuiAccessNotice } from "@cafe/protocol/cafe-file";
 import { threadOutcome } from "../team-status.ts";
-import { copyOfSyncedRoot, defaultAccessNotice, discoverTeamRoster, memberAccessNote, rosterDriftBlock, skippedTeamRosterWarning, syncedRosterAt, teamRosterNotFound, type LocalTeamRoster, type SyncedRoster } from "../team-roster.ts";
+import { copyOfSyncedRoot, defaultAccessNotice, discoverTeamRoster, memberAccessNote, rosterDriftBlock, skippedTeamRosterWarning, syncedRosterAt, teamRestoreNotes, teamRosterNotFound, type LocalTeamRoster, type SyncedRoster } from "../team-roster.ts";
 import { extensionFreshness, memberFreshnessNote, toolProblemNote, ompExtensionState, piExtensionState } from "../extension.ts";
 import { quoteShellArg } from "../shell.ts";
 import { CliError } from "../errors.ts";
@@ -18,11 +18,25 @@ import { api, ensureDaemon, jsonOut, localOperatorKey, out, requireProtocol, tim
 export function registerTeam(program: Command): void {
 
 
-/** #341: is `path` the roster directory or below it? Symlinks are not resolved: both sides are cwd strings. */
-const insideDir = (root: string, path: string): boolean => {
-  const rel = relative(resolve(root), resolve(path));
-  return rel === "" || (!rel.startsWith(`..${sep}`) && rel !== ".." && !isAbsolute(rel));
-};
+async function unboundRosterAgents(rosterDir: string, host: string): Promise<Array<{ address: string; cwd: string }>> {
+  let file: string;
+  let name: string;
+  try {
+    file = realpathSync(join(rosterDir, ".cafe"));
+    const roster = readCafeFile(file);
+    if (!roster.team) return [];
+    name = roster.name;
+  } catch { return []; }
+  const agents = await api<AgentRecord[]>("/api/agents").catch(() => []);
+  return agents.flatMap((agent) => {
+    if (agent.host !== host || agent.role !== "barista" || agent.team || agent.status === "offline" ||
+        (agent.agent !== "pi" && agent.agent !== "omp") || agent.name !== name || !agent.cwd) return [];
+    try {
+      const identityFile = findCafeFile(agent.cwd);
+      return identityFile && realpathSync(identityFile) === file ? [{ address: agent.address, cwd: agent.cwd }] : [];
+    } catch { return []; }
+  });
+}
 
 const rosterAt = (dir: string, teamDir?: string) => {
   const rosterDir = resolve(teamDir ?? dir);
@@ -267,6 +281,7 @@ team
     let localTeamAgent: string | undefined;
     let running: SyncedRoster | undefined;
     let statusRosterDir: string | undefined;
+    const localHost = (await api<{ host: string }>("/api/health")).host;
     if (name) {
       const matches = published.filter((entry) => entry.team === name && (!o.host || entry.host === o.host) && (!o.channel || entry.channel === o.channel));
       if (!matches.length) {
@@ -279,7 +294,6 @@ team
       }
       t = matches[0];
       // v4-31 (#301): a team that runs on this Host says how its file differs here too.
-      const localHost = (await api<{ host: string }>("/api/health").catch(() => ({ host: "" }))).host;
       if (t.host === localHost) {
         running = (await fetchSyncedRosters()).find((r) => r.team === t.team && r.channel === t.channel);
         statusRosterDir = running?.rosterDir;
@@ -296,10 +310,15 @@ team
       localTeamAgent = running ? running.agent : spec.agent;
       const name = running?.team ?? spec.name;
       const channel = running?.channel ?? spec.channel;
-      const local = (await api<{ host: string }>("/api/health")).host;
       const matchingRoster = all.filter((entry) => entry.team === name && entry.channel === channel);
-      t = matchingRoster.find((entry) => entry.host === local) ?? matchingRoster[0];
-      if (!t) return out(`team ${name}: no roster published yet (run cafe team sync or cafe team start)`, null);
+      t = matchingRoster.find((entry) => entry.host === localHost) ?? matchingRoster[0];
+      if (!t) {
+        const notes = running ? teamRestoreNotes(running) : [];
+        return out([
+          `team ${name}: no roster published yet${notes.length ? "" : " (run cafe team sync or cafe team start)"}`,
+          ...notes.map((note) => `${note.detail}\n  next: ${note.next}`),
+        ].join("\n"), notes.length ? { team: name, restoreFailures: running?.restoreFailures } : null);
+      }
     }
     const accessFields = (memberName: string) => {
       const local = localMembers!.find((entry) => entry.name === memberName);
@@ -348,27 +367,33 @@ team
     // #341: a session resumed in this roster's directory without a member identity used to register
     // under the roster's document name (`teamlab#1`) and look healthy while receiving no team Orders.
     // Name those sessions instead of leaving `0/5` to be blamed on a worker still starting.
-    const unaffiliated = statusRosterDir
-      ? (await api<AgentRecord[]>("/api/agents").catch(() => []))
-        .filter((agent) => !agent.team && agent.status !== "offline" && !!agent.cwd && insideDir(statusRosterDir!, agent.cwd))
+    const unaffiliated = statusRosterDir && t.host === localHost
+      ? await unboundRosterAgents(statusRosterDir, localHost)
       : [];
     const unaffiliatedBlock = unaffiliated.length
-      ? [`Agents in this roster's directory are not team members and receive no team Orders:`,
+      ? ["Pi or oh-my-pi sessions using this roster's name are not team members and receive no team Orders:",
         ...unaffiliated.map((agent) => `  ${agent.address} (${agent.cwd})`),
-        `  next: in each session run /cafe-team <name> and restart it; or start it with CAFE_TEAM_MEMBER=<name> CAFE_TEAM_DIR=${quoteShellArg(statusRosterDir!)}`]
+        "  next: use /cafe-team <name> in the session to get a launch command with member identity"]
       : [];
+    const localRestore = t.host === localHost ? running : undefined;
+    const restoreNotes = localRestore ? teamRestoreNotes(localRestore) : [];
+    const diagnostics = {
+      ...(unaffiliated.length ? { unaffiliated } : {}),
+      ...(localRestore?.restoreFailures?.length ? { restoreFailures: localRestore.restoreFailures } : {}),
+    };
     out(
       [
         heading(t),
         ...(drift ? rosterDriftBlock(statusRosterDir!, drift) : []),
         ...unaffiliatedBlock,
+        ...restoreNotes.map((note) => `${note.detail}\n  next: ${note.next}`),
         ...lines,
       ].join("\n"),
       // v4-24: a local roster's members carry their effective access in JSON too.
-      localMembers ? { ...t, ...(running ? { rosterDrift: running.file } : {}), ...(unaffiliated.length ? { unaffiliated } : {}), roster: t.roster.map((m: any) => {
+      localMembers ? { ...t, ...(running ? { rosterDrift: running.file } : {}), ...diagnostics, roster: t.roster.map((m: any) => {
         const { accessNote: _note, ...fields } = m.mode !== "tui" && m.run !== "terminal" ? accessFields(m.name) as { access?: string; accessNote?: string } : {};
         return { ...m, ...fields };
-      }) } : t,
+      }) } : { ...t, ...diagnostics },
     );
   });
 team

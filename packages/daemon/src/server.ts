@@ -1141,6 +1141,7 @@ const ROUTES: Route[] = [
     return send(res, 200, (sup.syncedRosters?.() ?? []).map((r) => ({
       rosterDir: r.rosterDir, team: r.spec.name, channel: r.spec.channel, members: r.spec.members, ...(r.spec.agent ? { agent: r.spec.agent } : {}),
       desired: r.desired, stopped: r.stopped, held: r.held, run: r.run, file: rosterDrift(r.rosterDir, r.spec),
+      ...(r.restoreFailures ? { restoreFailures: r.restoreFailures } : {}),
     })));
   } },
   { method: "DELETE", path: "/api/teams", handler: async ({ daemon, res, url }) => {

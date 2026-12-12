@@ -2,7 +2,7 @@ import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { runCafe } from "./cli-runner.ts";
@@ -157,6 +157,44 @@ describe("v4-31 a running team whose .cafe file is gone", () => {
     expect(status.stdout).not.toContain("team outer");
   }, 60_000);
 });
+
+it("explains a blocked writer after an isolated daemon restart (#335)", async () => {
+  const home = tempDir(cleanup, "cafe-restore-help-");
+  const team = join(realpathSync(home), "team");
+  const writer = join(team, "writer");
+  mkdirSync(writer, { recursive: true });
+  mkdirSync(join(team, "front"));
+  writeFileSync(join(team, ".cafe"), roster([
+    "{ name: orch, duty: orchestrator, mode: tui, dir: front }",
+    "{ name: writer, duty: developer, access: write, dir: writer }",
+  ]));
+  const base = { home, mode: "root" as const, noSupervisor: false };
+  const before = await startDaemon("restore-help", base);
+  cleanup.push(before.stop);
+  const synced = await run(team, home, before.addr, "team", "sync", "--dir", team);
+  expect(synced.status, synced.stderr).toBe(0);
+  await before.stop();
+  renameSync(writer, join(team, "old-writer"));
+  mkdirSync(writer);
+
+  const after = await startDaemon("restore-help", base);
+  cleanup.push(after.stop);
+  const status = await run(team, home, after.addr, "team", "status", "--dir", team);
+  expect(status.status, status.stderr).toBe(0);
+  expect(status.stdout).toContain("could not restore writer because a committed write directory for writer changed");
+  expect(status.stdout).toContain("verify the current directory and roster, then run cafe team sync");
+  const json = await run(team, home, after.addr, "--json", "team", "status", "lab");
+  expect(JSON.parse(json.stdout).restoreFailures).toEqual([{ code: "directory_changed", blocker: "writer", members: ["writer"] }]);
+  const doctor = await run(team, home, after.addr, "--json", "doctor");
+  expect(JSON.parse(doctor.stdout).checks).toContainEqual(expect.objectContaining({ name: "team restore", level: "warn" }));
+  expect(await (await fetch(`http://${after.addr}/api/teams`)).json()).not.toEqual(expect.arrayContaining([expect.objectContaining({ restoreFailures: expect.anything() })]));
+  expect(after.daemon.supervisor?.list()).toEqual([]);
+
+  const apply = await run(team, home, after.addr, "team", "sync", "--dir", team);
+  expect(apply.status, apply.stderr).toBe(0);
+  const recovered = await run(team, home, after.addr, "--json", "team", "status", "lab");
+  expect(JSON.parse(recovered.stdout)).not.toHaveProperty("restoreFailures");
+}, 60_000);
 
 describe("v4-31 helpers", () => {
   const synced = (rosterDir: string, team = "lab"): SyncedRoster => ({ rosterDir, team, channel: "lab", members: [], desired: [], file: { state: "matches", onlyInFile: [], onlyRunning: [], changed: [] } });

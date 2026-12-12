@@ -6,10 +6,10 @@ import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadIdentity } from "@cafe/protocol/cafe-file";
-import { sameJson, TeamLaunchSpec, type HeadlessDialogCancellation, type MemberRunState, type TeamMember, type TeamSpec } from "@cafe/protocol";
+import { sameJson, TeamLaunchSpec, type HeadlessDialogCancellation, type MemberRunState, type TeamMember, type TeamRestoreFailure, type TeamSpec } from "@cafe/protocol";
 import { Store } from "./store.ts";
 import { migrateStateFiles } from "./state-files.ts";
-import { canonicalPathOrMissing, declaredMemberAccess, effectiveMemberAccess, validateMemberPath } from "./team-paths.ts";
+import { TeamPathError, canonicalPathOrMissing, declaredMemberAccess, effectiveMemberAccess, validateMemberPath } from "./team-paths.ts";
 import { openWorkerLog, type RotatingLog } from "./proc/cappedLog.ts";
 import { WorkerLogFilter } from "./proc/logFilter.ts";
 import { RpcDialogCanceller } from "./rpc-ui.ts";
@@ -184,6 +184,10 @@ function tuiReservationReleaseReason(entry: RosterWriteScope): TuiReleaseReason 
   }
 }
 
+function restoreBlock(error: unknown): Omit<TeamRestoreFailure, "members"> {
+  return error instanceof TeamPathError ? { code: error.code, blocker: error.member } : { code: "see_log" };
+}
+
 function reservationRecovery(entry: RosterWriteScope): string | undefined {
   const reason = tuiReservationReleaseReason(entry);
   if (!reason) return;
@@ -266,7 +270,7 @@ function agentKind(bin: string): "pi" | "omp" | undefined {
  */
 export class Supervisor {
   private workers: Worker[] = [];
-  private readonly skippedTeamRestores = new Map<string, Set<string>>();
+  private readonly skippedTeamRestores = new Map<string, Map<string, Omit<TeamRestoreFailure, "members">>>();
   private readonly store: Store;
   private readonly ownsStore: boolean;
   private readonly logDir: string;
@@ -420,12 +424,12 @@ export class Supervisor {
       const desired = new Set(this.desiredMembers(state, dir));
       const wanted = state.spec.members.filter((member) => desired.has(member.name));
       if (!wanted.length) continue;
-      const skipRoster = (reason: string) => {
-        this.skippedTeamRestores.set(dir, desired);
+      const skipRoster = (reason: string, block: Omit<TeamRestoreFailure, "members">) => {
+        this.skippedTeamRestores.set(dir, new Map(wanted.map((member) => [member.name, block])));
         result.skipped.push(`${dir}: ${reason}`);
       };
       if (!existsSync(dir)) {
-        skipRoster("team directory no longer exists; next: restore the directory or use cafe team relocate if it moved");
+        skipRoster("team directory no longer exists; next: restore the directory or use cafe team relocate if it moved", { code: "directory_unavailable" });
         continue;
       }
       let note: string | undefined;
@@ -433,15 +437,15 @@ export class Supervisor {
         note = validateRestore?.(dir, state.spec);
         this.commitRosterWriteScopes(dir, state.spec, { preserveCommittedWriterIdentity: true });
       } catch (error) {
-        skipRoster((error as Error).message);
+        skipRoster((error as Error).message, restoreBlock(error));
         continue;
       }
       // One by one (review r57): a member that cannot start does not keep the others down.
-      const skipped = new Set<string>();
+      const skipped = new Map<string, Omit<TeamRestoreFailure, "members">>();
       for (const member of wanted) {
         try { this.startTeam(dir, { ...state.spec, members: [member] }, false, state.spec.members); }
         catch (error) {
-          skipped.add(member.name);
+          skipped.set(member.name, restoreBlock(error));
           result.skipped.push(`${dir}#${member.name}: ${(error as Error).message}`);
         }
       }
@@ -452,28 +456,42 @@ export class Supervisor {
   }
 
   /** v4-31/v4-32: this Host's synced rosters, for drift reports and discovery. */
-  syncedRosters(): Array<{ rosterDir: string; spec: TeamSpec; desired: string[]; stopped: string[]; held: string[]; terminal: string[]; run: Record<string, MemberRunState> }> {
+  syncedRosters(): Array<{ rosterDir: string; spec: TeamSpec; desired: string[]; stopped: string[]; held: string[]; terminal: string[]; run: Record<string, MemberRunState>; restoreFailures?: TeamRestoreFailure[] }> {
     let states: Record<string, TeamSyncState>;
     try { states = this.syncStates(); } catch { return []; }
     return Object.entries(states)
       .filter(([dir]) => !this.isRelocatedRoot(dir))
-      .map(([dir, state]) => ({
-        rosterDir: dir, spec: state.spec,
-        desired: this.desiredMembers(state, dir),
-        stopped: (state.stopped ?? []).filter((name) => state.spec.members.some((m) => m.name === name)),
-        held: (state.held ?? []).filter((name) => state.spec.members.some((m) => m.name === name)),
-        terminal: this.terminalHeld(dir),
-        run: Object.fromEntries(state.spec.members.filter((member) => member.mode !== "tui").map((member) => {
-          const name = member.name;
-          const worker = this.workers.find((entry) => entry.rosterDir === dir && entry.member === name);
-          const run: MemberRunState = this.terminalHolds.get(dir)?.has(name) ? "terminal"
-            : state.stopped?.includes(name) ? "stopped"
-            : state.held?.includes(name) ? "held"
-            : worker ? (worker.failed ? "failed" : worker.child?.pid ? "running" : "starting")
-            : this.skippedTeamRestores.get(dir)?.has(name) ? "failed" : "starting";
-          return [name, run];
-        })),
-      }));
+      .map(([dir, state]) => {
+        const desired = this.desiredMembers(state, dir);
+        const skipped = this.skippedTeamRestores.get(dir);
+        const byReason = new Map<Omit<TeamRestoreFailure, "members">, string[]>();
+        for (const member of desired) {
+          const reason = skipped?.get(member);
+          if (!reason) continue;
+          const members = byReason.get(reason);
+          if (members) members.push(member);
+          else byReason.set(reason, [member]);
+        }
+        const restoreFailures = Array.from(byReason, ([reason, members]) => ({ ...reason, members }));
+        return {
+          rosterDir: dir, spec: state.spec,
+          desired,
+          ...(restoreFailures.length ? { restoreFailures } : {}),
+          stopped: (state.stopped ?? []).filter((name) => state.spec.members.some((m) => m.name === name)),
+          held: (state.held ?? []).filter((name) => state.spec.members.some((m) => m.name === name)),
+          terminal: this.terminalHeld(dir),
+          run: Object.fromEntries(state.spec.members.filter((member) => member.mode !== "tui").map((member) => {
+            const name = member.name;
+            const worker = this.workers.find((entry) => entry.rosterDir === dir && entry.member === name);
+            const run: MemberRunState = this.terminalHolds.get(dir)?.has(name) ? "terminal"
+              : state.stopped?.includes(name) ? "stopped"
+              : state.held?.includes(name) ? "held"
+              : worker ? (worker.failed ? "failed" : worker.child?.pid ? "running" : "starting")
+              : skipped?.has(name) ? "failed" : "starting";
+            return [name, run];
+          })),
+        };
+      });
   }
 
   /** v4-31: the synced spec of one roster directory (realpath), if any. */
@@ -585,7 +603,7 @@ export class Supervisor {
       if (preserveCommittedWriterIdentity && member.mode !== "tui") {
         const committed = current.find((entry) => !entry.tui && entry.rosterDir === rosterDir && entry.member === member.name);
         if (committed && !sameWriteDirectory(committed.scope, scope)) {
-          throw new Error(`${member.name}'s write directory changed since the roster was committed: ${scope.path}; next: verify the directory, then run cafe team sync from the roster directory`);
+          throw new TeamPathError("directory_changed", member.name, `${member.name}'s write directory changed since the roster was committed: ${scope.path}; next: verify the directory, then run cafe team sync from the roster directory`);
         }
       }
       const prior = member.mode === "tui" ? current.find((entry) => entry.rosterDir === root && entry.member === member.name &&
@@ -597,8 +615,8 @@ export class Supervisor {
       const conflict = reserved ?? scopes.find((entry) => writeScopesOverlap(entry.scope, scope) && !allowedTuiNesting(entry, candidate));
       if (conflict) {
         const recovery = reserved && reservationRecovery(reserved);
-        throw new Error(recovery ? `${member.name} would overlap the ${recovery}`
-          : `${member.name} would overlap a ${conflict.tui ? "terminal directory" : "write scope"} reserved by ${conflict.member} in ${conflict.scope.path}${overlapFix(member, team.name)}`);
+        if (recovery) throw new TeamPathError("terminal_reservation", conflict.member, `${member.name} would overlap the ${recovery}`);
+        throw new Error(`${member.name} would overlap a ${conflict.tui ? "terminal directory" : "write scope"} reserved by ${conflict.member} in ${conflict.scope.path}${overlapFix(member, team.name)}`);
       }
       const retiring = this.reservedWriter(scope);
       if (retiring) throw new Error(`${member.name} would overlap a write-enabled worker still stopping in ${retiring.path}`);
@@ -617,8 +635,8 @@ export class Supervisor {
         writeScopesOverlap(scope.scope, entry.scope));
       if (conflict) {
         const recovery = reservationRecovery(entry);
-        throw new Error(recovery ? `${conflict.member} would overlap the ${recovery}`
-          : `${conflict.member} overlaps a terminal reserved by ${entry.member} in ${entry.scope.path}`);
+        if (recovery) throw new TeamPathError("terminal_reservation", entry.member, `${conflict.member} would overlap the ${recovery}`);
+        throw new Error(`${conflict.member} overlaps a terminal reserved by ${entry.member} in ${entry.scope.path}`);
       }
     }
     return [...otherRosters, ...scopes, ...retiringTerminals.map((entry) => ({ ...entry, tui: { ...entry.tui!, stale: true } }))];

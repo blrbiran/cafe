@@ -2,8 +2,19 @@ import { randomUUID } from "node:crypto";
 import type { DaemonState } from "./store/daemon-state.ts";
 import { realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { memberAccess, sameJson, type AccessMember } from "@cafe/protocol";
+import { memberAccess, sameJson, type AccessMember, type TeamRestoreFailure } from "@cafe/protocol";
 import { readCafeFile } from "@cafe/protocol/cafe-file";
+
+export class TeamPathError extends Error {
+  readonly code: TeamRestoreFailure["code"];
+  readonly member: string;
+
+  constructor(code: TeamRestoreFailure["code"], member: string, message: string) {
+    super(message);
+    this.code = code;
+    this.member = member;
+  }
+}
 
 export type PathGrantState = "active" | "stale" | "revoked" | "revoked-pending";
 export interface PathGrant {
@@ -111,9 +122,9 @@ export function validateMemberPath(store: PathGrantStore, rosterRoot: string, me
   const root = canonicalRoot(rosterRoot);
   let realPath: string;
   try { realPath = realpathSync(resolve(root, memberDir)); }
-  catch { throw new Error(`member directory does not exist or cannot be resolved: ${memberDir}`); }
+  catch { throw new TeamPathError("directory_unavailable", member, `member directory does not exist or cannot be resolved: ${memberDir}`); }
   const stat = statSync(realPath);
-  if (!stat.isDirectory()) throw new Error(`member path is not a directory: ${memberDir}`);
+  if (!stat.isDirectory()) throw new TeamPathError("directory_unavailable", member, `member path is not a directory: ${memberDir}`);
   const insideRoot = realPath === root || realPath.startsWith(root + requireSeparator());
   if (!insideRoot) {
     const matching = readRaw(store).filter((g) => g.rosterRoot === root && g.member === member && g.target === realPath);
@@ -125,9 +136,9 @@ export function validateMemberPath(store: PathGrantStore, rosterRoot: string, me
       if (stale) {
         const reason = stale.dev !== stat.dev ? "filesystem device changed"
           : stale.ino !== stat.ino ? "directory inode changed" : "directory identity could not be verified";
-        throw new Error(`stale local grant for ${member} at ${realPath} (${reason}); ${next}`);
+        throw new TeamPathError("path_grant", member, `stale local grant for ${member} at ${realPath} (${reason}); ${next}`);
       }
-      throw new Error(`external member path requires an exact local grant for ${member}: ${realPath}; ${next}`);
+      throw new TeamPathError("path_grant", member, `external member path requires an exact local grant for ${member}: ${realPath}; ${next}`);
     }
   }
   return { rosterRoot: root, realPath, dev: stat.dev, ino: stat.ino, insideRoot };

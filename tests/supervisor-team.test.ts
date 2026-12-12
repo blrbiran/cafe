@@ -312,6 +312,7 @@ describe("supervisor teams (v4-11)", () => {
     const spec = { ...team, members: [team.members[3]!, headless] };
     const sup = supervisor(home);
     sup.commitRosterWriteScopes(roster, spec);
+    sup.startTeam(roster, { ...spec, members: [headless] }, true, spec.members);
     const scopes = readState(home, "team-write-scopes.json") as Array<{
       scope: { ancestors: string[] }; tui: { reservationId: string; stale: boolean };
     }>;
@@ -324,6 +325,10 @@ describe("supervisor teams (v4-11)", () => {
     await sup.shutdown();
 
     const restarted = supervisor(home);
+    await restarted.restore();
+    expect(restarted.syncedRosters()[0]).toMatchObject({
+      restoreFailures: [{ code: "terminal_reservation", blocker: "human", members: [headless.name] }],
+    });
     expect(() => restarted.planTeamSync(roster, spec)).toThrow(`cafe team release-tui ${reservationId} --closed`);
     expect(() => restarted.commitRosterWriteScopes(roster, spec)).toThrow(/terminal reservation.*directory identity changed/);
     expect(restarted.staleTuiReservations()).toMatchObject([{ reservationId, member: "human", reason: "directory_identity_changed" }]);
@@ -369,8 +374,12 @@ describe("supervisor teams (v4-11)", () => {
     expect(restarted.list()).toEqual([]);
     expect(restarted.syncedRosters()[0]?.run[member.name]).toBe("failed");
     expect(skipped).toEqual([expect.stringMatching(/write directory changed.*cafe team sync/)]);
+    expect(restarted.syncedRosters()[0]).toMatchObject({
+      restoreFailures: [{ code: "directory_changed", blocker: member.name, members: [member.name] }],
+    });
     expect(readState(home, "team-write-scopes.json")).toEqual(original);
     expect((await restarted.syncTeam(roster, spec)).started).toEqual([member.name]);
+    expect(restarted.syncedRosters()[0]).not.toHaveProperty("restoreFailures");
   });
 
   it("reports a skipped roster restore as failed until its members can start (#335)", async () => {
@@ -391,10 +400,14 @@ describe("supervisor teams (v4-11)", () => {
     expect(restarted.list()).toEqual([]);
     expect(restarted.syncedRosters()[0]?.run).toEqual({ [member.name]: "failed" });
     expect(skipped).toEqual([expect.stringMatching(/stale local grant.*cafe team trust-path/)]);
+    expect(restarted.syncedRosters()[0]).toMatchObject({
+      restoreFailures: [{ code: "path_grant", blocker: member.name, members: [member.name] }],
+    });
 
     trustMemberPath(store, roster, "repo", member.name, member.dir);
     restarted.startTeam(roster, spec);
     expect(restarted.syncedRosters()[0]?.run[member.name]).not.toBe("failed");
+    expect(restarted.syncedRosters()[0]).not.toHaveProperty("restoreFailures");
   });
 
   it("stops removed and narrowed workers during sync without starting new members", async () => {

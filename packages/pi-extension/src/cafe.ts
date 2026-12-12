@@ -3,8 +3,8 @@ import { isOpenStatus } from "@cafe/protocol/status";
 import { uploadAttachment as uploadFile } from "@cafe/protocol/artifacts";
 import { localDaemonAddr } from "@cafe/protocol/local-daemon";
 import { spawn } from "node:child_process";
-import { mkdirSync, renameSync, writeFileSync, existsSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { mkdirSync, realpathSync, renameSync, writeFileSync, existsSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -1200,13 +1200,13 @@ export default function cafe(pi: ExtensionAPI) {
     anonymousCustomer = false;
     try {
       const { file, identity, roster } = loadAgentIdentity(ctx.cwd);
-      if (roster) {
+      if (roster && identity.role === "barista") {
         // #341: `omp --resume` loses the launch env (`CAFE_TEAM_MEMBER`/`CAFE_TEAM_DIR`). Registering
         // the roster's document name made a Barista that belongs to no team slot while every health
         // check stayed green. Refuse, and say exactly how to choose a member.
         const members = roster.members.join(", ");
         startupError = `this .cafe declares team ${roster.team}, but this session has no member identity, so it did not register as a Barista`;
-        startupNext = `Next: run /cafe-team <name> (members: ${members}) and restart the session, or start it with CAFE_TEAM_MEMBER=<name> CAFE_TEAM_DIR=${JSON.stringify(roster.teamDir)}.`;
+        startupNext = `Next: run /cafe-team <name> (members: ${members}) to get a launch command with CAFE_TEAM_MEMBER and CAFE_TEAM_DIR.`;
         setUiStatus(`☕ cafe: not registered — team ${roster.team} needs a member (run /cafe-team)`);
         try { ctx.ui.notify(`cafe: ${startupError}. ${startupNext}`, "warning"); } catch { /* headless */ }
         return;
@@ -1567,7 +1567,7 @@ export default function cafe(pi: ExtensionAPI) {
         ? "You are connected to the cafe agent network as a customer (ask-only). You cannot receive Orders. This directory has no .cafe."
         : `You are connected to the cafe agent network as ${rec.address} (role: ${role}).`
       : startupError
-        ? `cafe is unavailable in this session: ${startupError}. Do not claim to reach the cafe network; tell the user and suggest fixing .cafe (run \`cafe init\`) or the daemon first.`
+        ? `cafe is unavailable in this session: ${startupError}. Do not claim to reach the cafe network. ${startupNext ?? "Tell the user to check the .cafe file or the daemon."}`
         : "You can reach the cafe agent network.";
     const lines = [connectedLine];
     if (!startupError) {
@@ -1701,7 +1701,14 @@ export default function cafe(pi: ExtensionAPI) {
           }
           const loaded = loadTeamMember(teamDir, name);
           process.env.CAFE_TEAM_MEMBER = name;
-          ctx.ui.notify(`will register as ${name} (${loaded.member.duty ?? "member"}) on the next session start. A TUI cannot isolate context, so exit and restart the session for the role to take effect.`);
+          const quote = (value: string) => `'${value.replaceAll("'", "'\"'\"'")}'`;
+          const rosterDir = dirname(loaded.file);
+          const cwd = resolve(rosterDir, loaded.member.dir);
+          let canResume = false;
+          try { canResume = realpathSync(cwd) === realpathSync(ctx.cwd); } catch { /* no matching working directory */ }
+          const launch = `cd ${quote(cwd)} && CAFE_TEAM_MEMBER=${quote(name)} CAFE_TEAM_DIR=${quote(rosterDir)} ${isOmp() ? "omp" : "pi"}${canResume ? " --resume" : ""}`;
+          const next = canResume ? "Close this session, then run:" : "This member uses a different working directory. Start a new session there:";
+          ctx.ui.notify(`${name} (${loaded.member.duty ?? "member"}): ${next}\n${launch}`);
         } catch (err) {
           ctx.ui.notify((err as Error).message, "error");
         }

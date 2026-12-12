@@ -1,4 +1,4 @@
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { DIALOG_STEER_TEXT, Methods, TeamSpec } from "@cafe/protocol";
@@ -11,12 +11,15 @@ import { asCustom, assistant, fakePi, orders, usePiExtensionFixture, user } from
 let dir: string;
 const { cleanup, setup, run, runTurn } = usePiExtensionFixture((cwd) => { dir = cwd; });
 
-it("refuses to register a resumed session under a roster's document name (#341)", async () => {
-  writeFileSync(join(dir, ".cafe"), "name: teamlab\nteam:\n  members:\n    - { name: orch, duty: orchestrator }\n    - { name: dev, duty: developer }\n");
+it.each(["tui", "rpc"])("refuses to register under a roster's document name without a member in %s mode (#341)", async (mode) => {
+  mkdirSync(join(dir, "dev$work"));
+  writeFileSync(join(dir, ".cafe"), "name: teamlab\nteam:\n  members:\n    - { name: orch, duty: orchestrator }\n    - { name: dev, duty: developer, dir: 'dev$work' }\n");
   const root = await startDaemon("root", { mode: "root" });
   cleanup.push(root.stop);
   process.env.CAFE_DAEMON = root.addr;
+  process.env.CAFE_HOST_AGENT = "omp";
   const pi = fakePi();
+  pi.setMode(mode);
   cafe(pi.api as any);
   await pi.fire("session_start", { type: "session_start", reason: "startup" }, dir);
   expect(pi.notices.at(-1)).toContain("declares team teamlab");
@@ -27,6 +30,24 @@ it("refuses to register a resumed session under a roster's document name (#341)"
   expect(root.daemon.registry.all().filter((r) => r.host === "root")).toHaveLength(0);
   await expect(pi.tools.get("cafe_ask").execute("ask", { body: "hi" }))
     .rejects.toThrow(/declares team teamlab.*\/cafe-team <name>/);
+  await pi.runCommand("cafe-team", "orch", dir);
+  expect(pi.notices.at(-1)).toContain(`CAFE_TEAM_MEMBER='orch' CAFE_TEAM_DIR='${dir}' omp --resume`);
+  await pi.runCommand("cafe-team", "dev", dir);
+  expect(pi.notices.at(-1)).toContain(`cd '${join(dir, "dev$work")}' && CAFE_TEAM_MEMBER='dev'`);
+  expect(pi.notices.at(-1)).not.toContain("--resume");
+});
+
+it("lets an explicit Customer in a roster directory keep asking (#341)", async () => {
+  writeFileSync(join(dir, ".cafe"), "name: widgets\nrole: customer\nteam:\n  members:\n    - { name: orch, duty: orchestrator }\n");
+  const root = await startDaemon("root", { mode: "root" });
+  cleanup.push(root.stop);
+  process.env.CAFE_DAEMON = root.addr;
+  const pi = fakePi();
+  pi.setMode("tui");
+  cafe(pi.api as any);
+  await pi.fire("session_start", { type: "session_start", reason: "startup" }, dir);
+  cleanup.push(() => pi.fire("session_shutdown", { type: "session_shutdown", reason: "quit" }, dir));
+  expect(root.daemon.registry.all()).toContainEqual(expect.objectContaining({ name: "widgets", role: "customer" }));
 });
 
 it("shows a shell startup hint when the team roster directory is missing", async () => {

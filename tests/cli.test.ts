@@ -115,7 +115,7 @@ describe("team setup guidance", () => {
     const sync = await cafeAsync(d.home, d.addr, "team", "sync", "--dir", roster);
     expect(sync.status, sync.stderr).toBe(0);
     // A resumed terminal that borrowed the roster's document name, exactly the #341 registration.
-    const plain = await barista(d.addr, identity("lab", { cwd: worktree }));
+    const plain = await barista(d.addr, identity("lab", { cwd: worktree, mode: "tui", agent: "omp" }));
     cleanup.push(() => plain.client.close());
     const status = await cafeAsync(d.home, d.addr, "team", "status", "--dir", roster);
     expect(status.status, status.stderr).toBe(0);
@@ -123,7 +123,9 @@ describe("team setup guidance", () => {
     expect(status.stdout).toContain(worktree);
     expect(status.stdout).toContain("/cafe-team <name>");
     const json = await cafeAsync(d.home, d.addr, "--json", "team", "status", "--dir", roster);
-    expect(JSON.parse(json.stdout).unaffiliated).toHaveLength(1);
+    expect(JSON.parse(json.stdout).unaffiliated).toEqual([{ address: plain.rec.address, cwd: worktree }]);
+    const named = await cafeAsync(d.home, d.addr, "--json", "team", "status", "lab");
+    expect(JSON.parse(named.stdout).unaffiliated).toEqual([{ address: plain.rec.address, cwd: worktree }]);
   });
 
   // v4-24 (#282): the person is told who can run commands, at sync and per member in status.

@@ -179,8 +179,8 @@ Git 仓库中的 team `.cafe` 是运行时名册。把它加入 `.gitignore`，�
 未显式传 `--dir/--team-dir` 时，`team status/start/sync` 会从当前目录向上找最近的可读 team 名册，并报告跳过的坏副本及行列号；显式目录仍严格使用指定路径。`cafe doctor` 会提示它回退到的父目录名册。
 
 TUI 成员用 `CAFE_TEAM_MEMBER=<名字> CAFE_TEAM_DIR=<名册目录>` 启动会话来注册；
-pi/omp 里 `/cafe-team <名字>` 会列出名册并把选择记到下个会话（TUI 无法隔离
-context，所以重启会话才真正生效）。Codex TUI 用 `cafe barista run --agent codex
+pi/omp 里 `/cafe-team` 可以查看名册。续接时如果 Cafe 提示缺少成员身份，运行
+`/cafe-team <名字>` 取得启动命令，再从 shell 运行它来续接。Codex TUI 用 `cafe barista run --agent codex
 --tui --dir <目录> --member <名字> --team-dir <目录>`。
 TUI 成员的权限由终端管理。Cafe 会忽略旧名册中的 TUI `access` 设置，
 并在 `cafe doctor` 和 `cafe team sync` 中指出哪些成员可以移除该字段。

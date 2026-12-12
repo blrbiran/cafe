@@ -12,7 +12,7 @@ import { describePiInstall, extensionFreshness, freshnessAdvice, loadsExtension,
 import { claudeCommandState } from "./commands.ts";
 import { HUB_OPTION_ADVICE } from "./init.ts";
 import { quoteShellArg } from "./shell.ts";
-import { copyOfSyncedRoot, discoverTeamRoster, type SyncedRoster } from "./team-roster.ts";
+import { copyOfSyncedRoot, discoverTeamRoster, teamRestoreNotes, type SyncedRoster } from "./team-roster.ts";
 
 /**
  * #106: cafe dials the Root directly and ignores the system proxy (node fetch and ws do not read
@@ -159,6 +159,7 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
     // v4-31 (#301): a running team whose .cafe file differs (often a git checkout) is said here, not
     // discovered at the next restart.
     checks.push(...teamRosterChecks(rosters));
+    checks.push(...rosters.flatMap((roster) => teamRestoreNotes(roster).map((note) => ({ name: "team restore", level: "warn" as const, ...note }))));
   }
 
   // Native Barista runtimes (optional unless you use --agent codex / claude).
