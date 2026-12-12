@@ -17,3 +17,13 @@ export function settledStatus(kind: OrderKind, targets: ReadonlyMap<string, Targ
   if (kind === "notice") return targets.size ? "done" : undefined;
   return replied ? "done" : "failed";
 }
+
+/**
+ * Round 120 (#332): the one test for "this target never showed any sign of life". A target that
+ * acked (or heartbeated, which only an acked target can) is no longer `pending`; a grace window
+ * under the negotiated policy must not cut it off. Naming it here keeps the policy path and the
+ * legacy path one boolean apart instead of one inline condition apart.
+ */
+export function isSilent(target: Target): boolean {
+  return target === "pending";
+}

@@ -1,5 +1,5 @@
 import { eventRoute, orderReplyView, type CollectionPolicy, type Order, type RoutingDecision, type ThreadEnvelope, type ThreadEventBody } from "@cafe/protocol";
-import { hasPendingTarget, isPendingTarget, settledStatus } from "./settlement.ts";
+import { hasPendingTarget, isPendingTarget, isSilent, settledStatus } from "./settlement.ts";
 
 /**
  * Phase 3 (#319): the one delivery state machine. Before this file the same transition existed in
@@ -355,7 +355,9 @@ function onTimer(state: OrderState, timer: "ack" | "heartbeat" | "deadline" | "g
     case "grace": {
       const targets = new Map(state.targets);
       for (const [id, phase] of targets) {
-        if (state.collectionPolicy ? phase !== "pending" : !isPendingTarget(phase)) continue;
+        // Round 120 (#332): under the negotiated policy only a silent target is skipped; a target
+        // that acked keeps waiting for its final answer. Without the policy the legacy rule stands.
+        if (state.collectionPolicy ? !isSilent(phase) : !isPendingTarget(phase)) continue;
         effects.push({ kind: "clear", agentId: id });
         targets.set(id, "done");
         const reason = state.collectionPolicy ? "skipped: no receipt before the collection window ended" : "skipped: another Barista answered first";
