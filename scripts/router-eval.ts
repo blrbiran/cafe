@@ -57,11 +57,15 @@ async function once(): Promise<Attempt[]> {
     const ms = performance.now() - started;
     const names = d.targets.map((id) => baristas.find((b) => b.agentId === id && b.name)?.name ?? id.replace(/^id-/, ""));
     const gotMode = d.noOwner ? "abstain" : d.mode;
-    const wantMode = model && c.llmAbstains ? "abstain" : c.mode ?? "unicast";
-    const pass = wantMode === "abstain" ? d.noOwner === true && names.length === 0
-      : c.topK ? d.mode === "multicast" && d.targets.length >= 1 && d.targets.length <= TOP_K
-        : d.mode === wantMode &&
-          (wantMode === "broadcast" ? names.length === baristas.length : wantMode === "unicast" ? names.length === 1 && names[0] === c.expect[0] : c.expect.every((n) => names.includes(n)));
+    const wantMode = c.noOwner ? "abstain" : model && c.llmAbstains ? "abstain" : c.mode ?? "unicast";
+    const sameSet = (a: string[], b: string[]) => a.slice().sort().join(",") === b.slice().sort().join(",");
+    let pass: boolean;
+    if (wantMode === "abstain") pass = d.noOwner === true && names.length === 0;
+    else if (c.topK) pass = d.mode === "multicast" && d.targets.length >= 1 && d.targets.length <= TOP_K;
+    else if (d.mode !== wantMode) pass = false;
+    else if (wantMode === "broadcast") pass = names.length === baristas.length;
+    else if (wantMode === "unicast") pass = names.length === 1 && names[0] === c.expect[0];
+    else pass = sameSet(names, c.expect);
     // A case that expects per-target variants (v4-7 #39) must also carry that many.
     const variantCount = d.variants ? Object.keys(d.variants).length : 0;
     const variantsOk = c.variants === undefined || variantCount === c.variants;

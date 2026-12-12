@@ -24,8 +24,8 @@ export function frontDoorDecision(name: string, result: FrontDoorResult): Routin
   return { targets: result.ids, mode: "unicast", reason, router: "explicit", candidates: [], failure: result.failure };
 }
 
-export function noOwnerDecision(): RoutingDecision {
-  return { targets: [], mode: "unicast", reason: "no Barista appears responsible for this Order", router: "llm", candidates: [], confidence: 0, fanout: 0, noOwner: true };
+export function noOwnerDecision(failure?: "no_owner"): RoutingDecision {
+  return { targets: [], mode: "unicast", reason: "no Barista appears responsible for this Order", router: "llm", candidates: [], confidence: 0, fanout: 0, noOwner: true, ...(failure ? { failure } : {}) };
 }
 
 export function emptyRouterDecision(): RoutingDecision {
@@ -39,7 +39,8 @@ export function emptyRouterDecision(): RoutingDecision {
  * door. The caller (CLI) applies its own roster context.
  */
 export function channelFailure(decision: RoutingDecision, channel: string, defaultChannel: string, elsewhere: boolean, alternatives: string[]): RoutingDecision {
-  if (decision.noOwner) return noOwnerDecision();
+  // Keep whatever the router said (including a no-owner failure code); never rewrite it here.
+  if (decision.noOwner) return decision;
   if (decision.targets.length || decision.failure) return decision;
   const bounded = [...alternatives].sort((a, b) => a.localeCompare(b)).slice(0, 5);
   const reason = bounded.length

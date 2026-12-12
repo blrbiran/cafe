@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { AgentRecord, Order, RoutingDecision, RoutingHint } from "@cafe/protocol";
-import { historyPenalty, overlappingDeclines, tokenize } from "./hints.ts";
+import { historyPenalty, overlappingDeclines, tokenize, topicHanzi } from "./hints.ts";
 import { noOwnerDecision } from "./orders/routing.ts";
 
 export interface RouteInput {
@@ -107,8 +107,12 @@ export class RulesRouter implements Router {
   readonly name = "rules" as const;
 
   /** Keyword score of one candidate against one text; shared by whole-body and per-clause scoring. */
-  private score(c: AgentRecord, body: Set<string>, raw: string): { score: number; weak: number } {
+  private score(c: AgentRecord, body: Set<string>, raw: string): { score: number; weak: number; topicChars: number } {
     const text = tokenize(`${c.name} ${c.duty ?? ""} ${c.tags.join(" ")} ${c.description} ${c.scope.join(" ")}`);
+    const hanzi = topicHanzi(`${c.name} ${c.duty ?? ""} ${c.tags.join(" ")} ${c.description} ${c.scope.join(" ")}`);
+    const asked = topicHanzi(raw);
+    let topicChars = 0;
+    for (const ch of asked) if (hanzi.has(ch)) topicChars++;
     let score = 0;
     if (mentions(body, c.name)) score += 5;
     // A duty is a responsibility label ("tester", "writer"): stronger than a generic token,
@@ -123,7 +127,7 @@ export class RulesRouter implements Router {
     }
     // Weak signal for the top-k fallback: how many body tokens this Barista mentions at all.
     const weak = [...body].filter((t) => text.has(t)).length;
-    return { score, weak };
+    return { score, weak, topicChars };
   }
 
   async decide({ order, candidates, hints, broadcast }: RouteInput): Promise<RoutingDecision> {
@@ -132,10 +136,10 @@ export class RulesRouter implements Router {
     const body = tokenize(order.body);
     const scored = candidates
       .map((c) => {
-        const { score, weak } = this.score(c, body, order.body);
+        const { score, weak, topicChars } = this.score(c, body, order.body);
         const penalty = historyPenalty(hints?.get(c.agentId), body);
         const tiebreak = (c.status === "idle" ? 0.5 : 0) - penalty;
-        return { c, score, weak, penalty, tiebreak, available: isAvailable(c) };
+        return { c, score, weak, topicChars, penalty, tiebreak, available: isAvailable(c) };
       })
       // Round 120 (#333): availability is a tie-break only, like history. A strictly better
       // description match still wins, so ownership is never overridden by load.
@@ -193,6 +197,14 @@ export class RulesRouter implements Router {
     // broadcasting to the whole network.
     const top = scored.slice(0, Math.min(TOP_K, scored.length));
     const leftOut = scored.slice(top.length, top.length + 3);
+    // Round 120 (#333): a body that shares no token, stem or content character with any candidate is
+    // not a borderline question, it is one nobody owns. Say so instead of silently asking three.
+    // The hanzi test keeps a CJK abbreviation (`库连不上了` vs the tag `数据库`) a live question even
+    // when its bigrams miss: that is a tokenizer gap, not a no-owner answer.
+    const anyOverlap = scored.some((s) => s.score > 0 || s.weak > 0 || s.topicChars > 0);
+    if (!anyOverlap) {
+      return { ...noOwnerDecision("no_owner"), router: "rules", reason: "no Barista shares a keyword with this Order" };
+    }
     return {
       targets: top.map((s) => s.c.agentId),
       mode: top.length > 1 ? "multicast" : "unicast",

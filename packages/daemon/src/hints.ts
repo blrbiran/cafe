@@ -32,11 +32,24 @@ function stem(w: string): string {
 }
 
 /**
+ * Round 120 (#333): a deliberately tiny alias table for CJK shorthand the bigram tokenizer cannot
+ * reach. `库连不上了` has no bigram in common with `数据库`; `发版` is the ops word for a release.
+ * Each entry only *adds* canonical tokens, so it can never remove a match. Keep it short and
+ * explicit: this is not a general lexicon.
+ */
+const CJK_ALIASES: ReadonlyArray<readonly [RegExp, readonly string[]]> = [
+  [/库(?!存)/, ["数据", "据库"]],
+  [/发版/, ["releas", "deploy", "部署"]],
+  [/上线|上生产/, ["deploy", "releas"]],
+];
+
+/**
  * Lower-cased word tokens (length > 1). CJK text has no spaces, so CJK runs are
  * split into overlapping bigrams; other scripts split on non-word characters.
  */
 export function tokenize(s: string): Set<string> {
   const out = new Set<string>();
+  for (const [pattern, added] of CJK_ALIASES) if (pattern.test(s)) for (const token of added) out.add(token);
   for (const w of s.toLowerCase().match(WORD) ?? []) {
     if (!CJK.test(w)) {
       const t = stem(w);
@@ -57,8 +70,19 @@ export function orderKeywords(body: string): string[] {
   return [...tokenize(body)].sort((a, b) => b.length - a.length).slice(0, MAX_ORDER_TOKENS);
 }
 
-/** `name@host`: an Agent's identity across restarts (its Address without `#n`). */
-export function identityOf(rec: { name: string; host: string }): string {
+/**
+ * Round 120 (#333): CJK characters that carry topic, used as a coarser weak signal than bigrams.
+ * Bigrams miss `库连不上了` (库连/连不/…) against the tag `数据库` (数据/据库), but the hanzi `库`
+ * is shared. This is only a "did anyone share any character" test for deciding whether a question
+ * has an owner at all — never a score.
+ */
+const CJK_STOP = new Set([..."的了是我你他她它们在有和与就都也很不没吗呢吧啊呀么这那个一上下来去说要想会能可以把被让给对从到为以及请帮我".split("")]);
+
+export function topicHanzi(s: string): Set<string> {
+  return new Set([...(s.match(CJK_RUN) ?? []).join("")].filter((ch) => !CJK_STOP.has(ch)));
+}
+
+/** `name@host`: an Agent's identity across restarts (its Address without `#n`). */export function identityOf(rec: { name: string; host: string }): string {
   return `${rec.name}@${rec.host}`;
 }
 

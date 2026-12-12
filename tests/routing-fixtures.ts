@@ -34,6 +34,11 @@ export interface EvalCase {
   topK?: boolean;
   /** The model should explicitly abstain; the offline rules still follow the fixture's usual expectation. */
   llmAbstains?: boolean;
+  /**
+   * Round 120 (#333): the rules path is expected to declare that nobody owns the question (no
+   * token/stem/content-character overlap with any candidate) instead of fanning out.
+   */
+  noOwner?: boolean;
   /** Per-target sub-questions (v4-7 #39): how many variants the decision should carry. */
   variants?: number;
 }
@@ -97,10 +102,10 @@ export const EVAL_CASES: EvalCase[] = [
   { q: "react hooks rerender loop", expect: ["web"] },
   { q: "custom react hooks for forms", expect: ["web"] },
   { q: "which react hooks should we use for data fetching", expect: ["web"] },
-  // nothing fits: a bounded top-k fan-out, not everyone
-  { q: "what is the meaning of life", expect: [], mode: "multicast", topK: true },
-  { q: "帮我随便看看", expect: [], mode: "multicast", topK: true },
-  { q: "hello", expect: [], mode: "multicast", topK: true },
+  // nothing fits: the rules path now says nobody owns it (Round 120 #333).
+  { q: "what is the meaning of life", expect: [], mode: "multicast", topK: true, noOwner: true },
+  { q: "帮我随便看看", expect: [], mode: "multicast", topK: true, noOwner: true },
+  { q: "hello", expect: [], mode: "multicast", topK: true, noOwner: true },
 ];
 
 /**
@@ -125,14 +130,19 @@ export const EXTRA_CASES: EvalCase[] = [
   { q: "the refund page shows a hydration error, and the invoice total is wrong", expect: ["web", "billing"], mode: "multicast", variants: 2 },
   // Ambiguous: separable enough to multicast, but no mechanical two-clause split → shared body.
   { q: "hydration error on the refund page as well as the invoice total being wrong", expect: ["web", "billing"], mode: "multicast" },
-  // Unknown owner should not fan out to everyone.
-  { q: "what is the meaning of life", expect: [], mode: "multicast", topK: true },
+  // Unknown owner: the rules path declares no owner instead of fanning out (#333).
+  { q: "what is the meaning of life", expect: [], mode: "multicast", topK: true, noOwner: true },
   { q: "the invoice total is wrong because of the proration calculation", expect: ["billing"] },
   { q: "the invoice total is wrong because of proration, it started after the CSS hydration change", expect: ["billing"], clear: true },
-  { q: "tell me today's weather in the Alps", expect: [], mode: "multicast", topK: true, llmAbstains: true },
+  { q: "tell me today's weather in the Alps", expect: [], mode: "multicast", topK: true, llmAbstains: true, noOwner: true },
   // Same input, repeated: the LLM run should keep the mode and target set stable.
   { q: "react hooks rerender loop", expect: ["web"] },
   { q: "react hooks rerender loop", expect: ["web"] },
+  // Round 120 (#333): CJK shorthand the bigrams miss now resolves through a tiny alias table.
+  { q: "库连不上了", expect: ["db"], clear: true },
+  { q: "发版流程卡住了", expect: ["infra"], clear: true },
+  // A comparison is one task, and must stay one shared body.
+  { q: "compare billing and search latency", expect: ["search"] },
 ];
 
 /**

@@ -35,10 +35,19 @@ describe("rules routing decisions (#39)", () => {
     expect(BARISTAS.find((b) => b.agentId === d.targets[0])?.name).toBe("billing");
   });
 
-  it("fans out to at most TOP_K when nobody matches, never to everyone", async () => {
+  it("declares no owner when nobody shares anything, and never asks everyone (#333)", async () => {
     const d = await decide("what is the meaning of life");
-    expect(d.mode).toBe("multicast");
-    expect(d.targets.length).toBe(TOP_K);
+    expect(d.noOwner).toBe(true);
+    expect(d.failure).toBe("no_owner");
+    expect(d.targets).toEqual([]);
+  });
+
+  it("still fans out to at most TOP_K when the overlap is weak but real (#39)", async () => {
+    // `react hooks` shares tokens with several Baristas: a real question, not a no-owner answer.
+    const d = await decide("which react hooks should we use for data fetching");
+    expect(d.noOwner).toBeUndefined();
+    expect(d.targets.length).toBeGreaterThanOrEqual(1);
+    expect(d.targets.length).toBeLessThanOrEqual(TOP_K);
   });
 
   it("broadcasts only when the customer asks everyone", async () => {

@@ -29,17 +29,19 @@ function history(now: number): Parameters<typeof hintsFromSummary>[0] {
 
 async function run(hints?: Map<string, RoutingHint>) {
   const router = new RulesRouter();
-  const out: { body: string; expected: string[]; mode: string; got: string; count: number; clear: boolean; topK: boolean }[] = [];
+  const out: { body: string; expected: string[]; mode: string; got: string; count: number; clear: boolean; topK: boolean; noOwner: boolean }[] = [];
   for (const c of EVAL_CASES) {
     const d = await router.decide({ order: evalOrder(c.q), candidates: BARISTAS, hints });
-    const got = d.mode === "unicast" ? BARISTAS.find((b) => b.agentId === d.targets[0])!.name : d.mode;
-    out.push({ body: c.q, expected: c.expect, mode: c.mode ?? "unicast", got, count: d.targets.length, clear: !!c.clear, topK: !!c.topK });
+    const got = d.mode === "unicast" ? (BARISTAS.find((b) => b.agentId === d.targets[0])?.name ?? "") : d.mode;
+    out.push({ body: c.q, expected: c.expect, mode: c.mode ?? "unicast", got, count: d.targets.length, clear: !!c.clear, topK: !!c.topK, noOwner: !!d.noOwner });
   }
   return out;
 }
 
-const pass = (r: { mode: string; got: string; expected: string[]; count: number; topK: boolean }) =>
-  r.topK ? r.got === "multicast" && r.count >= 1 && r.count <= TOP_K : r.mode === "broadcast" ? r.got === "broadcast" : r.got === r.expected[0];
+const pass = (r: { mode: string; got: string; expected: string[]; count: number; topK: boolean; noOwner: boolean }) =>
+  r.noOwner ? r.count === 0
+    : r.topK ? r.got === "multicast" && r.count >= 1 && r.count <= TOP_K
+      : r.mode === "broadcast" ? r.got === "broadcast" : r.got === r.expected[0];
 const acc = (rs: Awaited<ReturnType<typeof run>>) => rs.filter(pass).length;
 
 describe("routing eval (rules)", () => {
@@ -66,7 +68,7 @@ describe("routing eval (rules)", () => {
     const before = await run();
     const after = await run(hints);
     console.log(`routing eval: ${acc(before)}/${EVAL_CASES.length} without hints → ${acc(after)}/${EVAL_CASES.length} with hints`);
-    for (const r of after) if (r.got !== r.expected[0] && r.mode !== "broadcast") console.log(`  miss: "${r.body}" → ${r.got} (expected ${r.expected[0]})`);
+    for (const r of after) if (!pass(r) && r.mode !== "broadcast") console.log(`  miss: "${r.body}" → ${r.got || "no owner"} (expected ${r.expected[0] ?? "no owner"})`);
 
     for (let i = 0; i < EVAL_CASES.length; i++) {
       if (!before[i]!.clear) continue;
