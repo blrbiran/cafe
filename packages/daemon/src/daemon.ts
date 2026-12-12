@@ -4363,14 +4363,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
         return { targets: [], mode: "unicast", reason: `unknown target ${order.to}${didYouMean(parsed.name, recipientNames(view, order))}`, router: "explicit", candidates: [], failure: "unknown_team" };
       }
       if (duty.failure) {
-        const names =
-          duty.failure === "ambiguous_duty"
-            ? `: ${this.registry
-                .all()
-                .filter((r) => (r.duty ?? "").trim().toLowerCase() === parsed.name.trim().toLowerCase())
-                .map((r) => r.address)
-                .join(", ")}`
-            : "";
+        const names = duty.choices?.length ? `: ${duty.choices.join(", ")}; choose a recipient explicitly` : "";
         // #192: say why nobody answered, so "duty developer" alone is not mistaken for "unknown target".
         const why = duty.failure === "no_online_barista" ? `: nobody holding ${parsed.name} is online`
           : duty.failure === "not_in_roster" ? `: ${parsed.name} is held by an Agent outside this roster (${this.registry.all()

@@ -128,6 +128,7 @@ export const EXTRA_CASES: EvalCase[] = [
   // Unknown owner should not fan out to everyone.
   { q: "what is the meaning of life", expect: [], mode: "multicast", topK: true },
   { q: "the invoice total is wrong because of the proration calculation", expect: ["billing"] },
+  { q: "the invoice total is wrong because of proration, it started after the CSS hydration change", expect: ["billing"], clear: true },
   { q: "tell me today's weather in the Alps", expect: [], mode: "multicast", topK: true, llmAbstains: true },
   // Same input, repeated: the LLM run should keep the mode and target set stable.
   { q: "react hooks rerender loop", expect: ["web"] },

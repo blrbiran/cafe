@@ -315,6 +315,20 @@ describe("team sessions (v4-13)", () => {
     expect(ambiguous.stderr).not.toContain("unknown_team");
   });
 
+  it("names the channels that own an ambiguous duty without sending an Order", async () => {
+    const d = await startDaemon("duty-channels", { mode: "root" });
+    cleanup.push(d.stop);
+    d.daemon.publishRoster(d.home, team("shop", [{ name: "orch", duty: "orchestrator" }, { name: "shopdev", duty: "developer" }]));
+    d.daemon.publishRoster(d.home, team("lab", [{ name: "lead", duty: "orchestrator" }, { name: "labdev", duty: "developer" }]));
+    const shop = await connect(d.addr, "shopdev", "developer", "shop");
+    const lab = await connect(d.addr, "labdev", "developer", "lab");
+    const c = await customer(d.addr);
+    cleanup.push(() => c.close());
+    const { decision } = await c.ask({ body: "implement it", to: "developer" });
+    expect(decision).toMatchObject({ targets: [], failure: "ambiguous_channel" });
+    for (const choice of ["#shop", "#lab", shop.rec.address, lab.rec.address]) expect(decision.reason).toContain(choice);
+  });
+
   it("does not treat a loose sender as belonging to another team on a shared channel", async () => {
     const d = await startDaemon("ts-loose", { mode: "root" });
     cleanup.push(d.stop);

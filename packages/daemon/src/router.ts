@@ -109,41 +109,27 @@ export class RulesRouter implements Router {
     const matched = scored.filter((s) => s.score >= 1);
     const best = matched[0];
     if (best) {
-      // A genuinely separable question: two strong owners and a conjunction. Each
-      // gets the same text (rules cannot split it), and the daemon's grace window
-      // closes the Thread after the first final answer (#39).
-      const separable = /\b(and|also|plus|as well as)\b|[,，;；]|并且|同时|还有/.test(order.body);
-      const strong = matched.filter((s) => s.score >= 3);
-      if (separable && strong.length >= 2 && strong[1]!.score >= strong[0]!.score * 0.6) {
-        const top = strong.slice(0, TOP_K);
-        const leftOut = matched.filter((s) => !top.includes(s)).slice(0, 3);
-        // A clean two-clause split gives each owner only its own half (v4-7 #39). The clause text is
-        // passed through verbatim; the rules router never rewrites the customer's words.
-        const variants = this.clauseVariants(order.body, top.map((s) => s.c));
-        const chosen = variants ? top.filter((s) => variants[s.c.agentId] !== undefined) : top;
-        if (variants && chosen.length === 2) {
+      // A punctuation mark alone can introduce context about one task. Score each clause
+      // independently before widening delivery. Only the stricter split can carry private parts.
+      if (matched.length >= 2) {
+        const parts = splitClauses(order.body);
+        const clauses = parts ?? order.body.split(/\b(?:and(?:\s+also)?|also|plus|as well as)\b|并且|同时|还有/i).map((part) => part.trim());
+        const owners = this.clauseOwners(clauses, candidates);
+        if (owners) {
+          const targets = owners.map((c) => c.agentId);
+          const otherMatches = matched.filter((s) => !targets.includes(s.c.agentId));
           return {
-            targets: chosen.map((s) => s.c.agentId),
+            targets,
             mode: "multicast",
-            reason: `two-clause split: ${chosen.map((s) => `${s.c.address} gets its own half`).join(", ")}`,
+            reason: parts ? `two-clause split: ${owners.map((c) => `${c.address} gets its own half`).join(", ")}`
+              : `separable parts with owners ${owners.map((c) => c.address).join(", ")}`,
             router: "rules",
-            candidates: leftOut.map((s) => s.c.agentId),
-            confidence: 0.65,
-            fanout: chosen.length,
-            variants,
-            ...(leftOut.length ? { whyNot: leftOut.map((s) => ({ agentId: s.c.agentId, reason: `lower description score (${s.score}) than the chosen targets` })) } : {}),
+            candidates: otherMatches.slice(0, TOP_K).map((s) => s.c.agentId),
+            confidence: parts ? 0.65 : 0.6,
+            fanout: targets.length,
+            ...(parts ? { variants: { [targets[0]!]: parts[0], [targets[1]!]: parts[1] } } : {}),
           };
         }
-        return {
-          targets: top.map((s) => s.c.agentId),
-          mode: top.length > 1 ? "multicast" : "unicast",
-          reason: `separable parts, likely ${top.map((s) => s.c.address).join(", ")}`,
-          router: "rules",
-          candidates: leftOut.map((s) => s.c.agentId),
-          confidence: 0.6,
-          fanout: top.length,
-          ...(leftOut.length ? { whyNot: leftOut.map((s) => ({ agentId: s.c.agentId, reason: `lower description score (${s.score}) than the chosen targets` })) } : {}),
-        };
       }
       // Only Baristas that tied with the target on the description were actually moved by history.
       const demoted = matched.filter((s) => s !== best && s.score === best.score && s.penalty > best.penalty);
@@ -184,30 +170,27 @@ export class RulesRouter implements Router {
     };
   }
 
-  /**
-   * Assign each of two verbatim clauses to its own best owner among `owners`. Returns undefined
-   * unless the split is unambiguous: exactly two owners, each clause clearly matching a different
-   * one. The clause text is not rewritten.
-   */
-  private clauseVariants(body: string, owners: AgentRecord[]): Record<string, string> | undefined {
-    const parts = splitClauses(body);
-    if (!parts || owners.length !== 2) return undefined;
-    const bestOwner = (clause: string): { id: string; score: number } | undefined => {
+  /** Each clause must have a unique best match, and those matches must be different. */
+  private clauseOwners(parts: string[], candidates: AgentRecord[]): [AgentRecord, AgentRecord] | undefined {
+    if (parts.length !== 2 || !parts[0] || !parts[1] || parts[0] === parts[1]) return;
+    const bestOwner = (clause: string): AgentRecord | undefined => {
       const tokens = tokenize(clause);
-      let winner: { id: string; score: number } | undefined;
-      for (const c of owners) {
-        const { score } = this.score(c, tokens, clause);
-        if (!winner || score > winner.score) winner = { id: c.agentId, score };
+      let bestScore = 0;
+      let owner: AgentRecord | undefined;
+      for (const candidate of candidates) {
+        const { score } = this.score(candidate, tokens, clause);
+        if (score > bestScore) {
+          bestScore = score;
+          owner = candidate;
+        } else if (score === bestScore) {
+          owner = undefined;
+        }
       }
-      return winner && winner.score > 0 ? winner : undefined;
+      return owner;
     };
-    const [a, b] = parts;
-    const ownerA = bestOwner(a);
-    const ownerB = bestOwner(b);
-    if (!ownerA || !ownerB) return undefined;
-    // Both clauses must point at different owners; otherwise there is nothing to split.
-    if (ownerA.id === ownerB.id) return undefined;
-    return { [ownerA.id]: a, [ownerB.id]: b };
+    const first = bestOwner(parts[0]);
+    const second = bestOwner(parts[1]);
+    if (first && second && first.agentId !== second.agentId) return [first, second];
   }
 }
 

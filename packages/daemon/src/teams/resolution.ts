@@ -102,19 +102,30 @@ export function recipientNames(view: TeamView, order: Order): string[] {
 }
 
 /** A duty is a roster label in the current team scope. */
-export function resolveDuty(view: TeamView, order: Order, duty: string, host?: string): { ids: string[]; failure: "ambiguous_channel" | "ambiguous_duty" | "unknown_duty" | "unknown_team" | "no_online_barista" | "not_in_roster" } | { ids: string[]; failure?: undefined } {
+export function resolveDuty(view: TeamView, order: Order, duty: string, host?: string): { ids: string[]; failure: "ambiguous_channel" | "ambiguous_duty" | "unknown_duty" | "unknown_team" | "no_online_barista" | "not_in_roster"; choices?: string[] } | { ids: string[]; failure?: undefined } {
   const want = duty.trim().toLowerCase();
+  const matchesDuty = (member: { duty?: string }) => member.duty?.trim().toLowerCase() === want;
+  const holdingTeams = (channel?: string) => view.rosters.filter((team) => team.authoritative &&
+    (!channel || team.channel === channel) && team.members.some(matchesDuty));
+  const describeHolders = (teams: TeamRecord[]) => teams.map((team) => {
+    const addresses = view.agents.filter((agent) => agent.status !== "offline" && agent.role === "barista" && view.hasOrderRoute(agent.host) &&
+      isTeamMember(agent, team, true) && team.members.some((member) => matchesDuty(member) && member.name === (agent.member ?? agent.name)))
+      .map((agent) => agent.address);
+    return `${team.team} in #${team.channel}${addresses.length ? ` (${addresses.join(", ")})` : ""}`;
+  });
   const { team, ambiguous } = teamScope(view, order);
-  if (ambiguous) return { ids: [], failure: "ambiguous_channel" };
+  if (ambiguous) return { ids: [], failure: "ambiguous_channel", choices: describeHolders(holdingTeams(order.channel)) };
   // #117: a duty is resolvable even when the Order carries no channel (the default channel). Prefer
   // the current scope; otherwise look across live rosters — a duty held by exactly one roster
   // resolves there. A name held by no roster at all, with no scope to place it in, is not a duty:
   // keep the honest `unknown_team` rather than claiming a duty name we cannot find.
   let target = team;
   if (!target) {
-    const holders = view.rosters.filter((t) => t.authoritative && t.members.some((m) => m.duty?.trim().toLowerCase() === want));
-    if (holders.length > 1 && new Set(holders.map((t) => t.channel)).size > 1) return { ids: [], failure: "ambiguous_channel" };
-    if (holders.length > 1) return { ids: [], failure: "ambiguous_duty" };
+    const holders = holdingTeams();
+    if (holders.length > 1) {
+      const failure = new Set(holders.map((t) => t.channel)).size > 1 ? "ambiguous_channel" : "ambiguous_duty";
+      return { ids: [], failure, choices: describeHolders(holders) };
+    }
     target = holders[0];
   }
   if (!target) return { ids: [], failure: "unknown_team" };
@@ -129,7 +140,7 @@ export function resolveDuty(view: TeamView, order: Order, duty: string, host?: s
   // unlike routing-eligible candidates.
   const candidates = view.agents.filter((r) =>
     isTeamMember(r, target!, true) && names.has(r.member ?? r.name) && r.role === "barista" && r.status !== "offline");
-  if (candidates.length > 1) return { ids: [], failure: "ambiguous_duty" };
+  if (candidates.length > 1) return { ids: [], failure: "ambiguous_duty", choices: candidates.map((agent) => agent.address) };
   if (candidates.length === 1) return { ids: [candidates[0]!.agentId] };
   if (!names.size) return { ids: [], failure: "unknown_duty" };
   // #189: the duty exists in the roster but no in-roster member is online. If an out-of-roster

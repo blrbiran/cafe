@@ -47,6 +47,22 @@ describe("rules routing decisions (#39)", () => {
     expect(d.targets).toHaveLength(BARISTAS.length);
   });
 
+  it("keeps the billing question with its owner when a comma introduces background", async () => {
+    const d = await decide("the invoice total is wrong because of proration, it started after the CSS hydration change");
+    expect(d.mode).toBe("unicast");
+    expect(d.targets.map((id) => BARISTAS.find((b) => b.agentId === id)?.name)).toEqual(["billing"]);
+  });
+
+  it("selects only the owners of independently matched clauses, even with a third strong match", async () => {
+    const web = BARISTAS.find((barista) => barista.name === "web")!;
+    const billing = BARISTAS.find((barista) => barista.name === "billing")!;
+    const overlap = { ...web, agentId: "overlap", name: "overlap", address: "overlap@h", description: "hydration invoice", tags: ["hydration", "invoice"] };
+    const parts = ["fix the CSS hydration error", "correct the invoice proration"];
+    const d = await new RulesRouter().decide({ order: evalOrder(parts.join(", and ")), candidates: [overlap, billing, web] });
+    expect(d.targets).toHaveLength(2);
+    expect(d.variants).toEqual({ [web.agentId]: parts[0], [billing.agentId]: parts[1] });
+  });
+
   it("multicasts a question with two separable owners", async () => {
     const d = await decide("the refund page shows a hydration error and the invoice total is wrong");
     expect(d.mode).toBe("multicast");
