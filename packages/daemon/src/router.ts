@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { AgentRecord, Order, RoutingDecision, RoutingHint } from "@cafe/protocol";
 import { historyPenalty, overlappingDeclines, tokenize } from "./hints.ts";
 import { noOwnerDecision } from "./orders/routing.ts";
@@ -234,7 +235,7 @@ class Gate {
       const onAbort = () => {
         const i = this.waiters.indexOf(wake);
         if (i >= 0) this.waiters.splice(i, 1);
-        reject(new Error("llm timeout while waiting for a slot"));
+        reject(new Error("llm queue timeout while waiting for a slot"));
       };
       this.waiters.push(wake);
       signal?.addEventListener("abort", onAbort, { once: true });
@@ -349,18 +350,48 @@ export class LlmRouter implements Router {
   private complete: CompleteFn;
   private fallback: Router;
   private timeoutMs: number;
+  private queueTimeoutMs: number;
   private gate: Gate;
-  /** Same question + same candidate set should get the same decision, not a re-roll of the dice. */
+  /** Same question + same effective prompt should get the same decision, not a re-roll of the dice. */
   private cache = new Map<string, RoutingDecision>();
   private cacheEnabled: boolean;
   private static CACHE_LIMIT = 200;
 
-  constructor(complete: CompleteFn, fallback: Router = new RulesRouter(), opts: { timeoutMs?: number; concurrency?: number; cache?: boolean } = {}) {
+  constructor(
+    complete: CompleteFn,
+    fallback: Router = new RulesRouter(),
+    opts: { timeoutMs?: number; queueTimeoutMs?: number; concurrency?: number; cache?: boolean } = {},
+  ) {
     this.complete = complete;
     this.fallback = fallback;
     this.timeoutMs = opts.timeoutMs ?? 10_000;
+    // Waiting for a slot is its own bounded phase. Default it to the model budget, so a queued
+    // Order never waits forever; the worst case is queueTimeoutMs + timeoutMs. A single shared
+    // budget would let queue time consume the model's budget and fail an Order that was admitted
+    // on time. The trade-off is a larger total bound (2x the old timeout in the worst case) in
+    // exchange for every admitted call getting the full model budget.
+    this.queueTimeoutMs = opts.queueTimeoutMs ?? this.timeoutMs;
     this.gate = new Gate(opts.concurrency ?? 2);
     this.cacheEnabled = opts.cache ?? true;
+  }
+
+  /**
+   * Build the prompt and its cache key from the same inputs, in the same order. Hashing the
+   * prompt means the key covers every effective input the model saw: the Order body and sender,
+   * all candidate fields, and the weak history lines derived from `hints`. A hand-maintained
+   * field list can silently omit one of these (the old key missed hints, address and scope).
+   * Candidate order stays in the key because the prompt lists candidates in that order.
+   */
+  private modelPrompt(order: Order, candidates: AgentRecord[], hints?: Map<string, RoutingHint>): string {
+    const body = tokenize(order.body);
+    const list = candidates
+      .map((c) => {
+        const declined = overlappingDeclines(hints?.get(c.agentId), body).slice(0, 5);
+        const history = declined.length ? `\n  history (weak hint): recently declined orders about ${declined.join(", ")}` : "";
+        return `- agentId: ${c.agentId}\n  address: ${c.address}\n  status: ${c.status}\n  duty: ${c.duty ?? ""}\n  tags: ${c.tags.join(", ")}\n  scope: ${c.scope.join(", ")}\n  description: ${c.description}${history}`;
+      })
+      .join("\n");
+    return `Order from ${order.from.address}:\n"""\n${order.body}\n"""\n\nBaristas:\n${list}`;
   }
 
   async decide(input: RouteInput): Promise<RoutingDecision> {
@@ -373,42 +404,55 @@ export class LlmRouter implements Router {
     if (candidates.length === 1) {
       return { targets: [candidates[0]!.agentId], mode: "unicast", reason: "only eligible barista (no model call)", router: "llm", candidates: [], confidence: 1, fanout: 1 };
     }
-    const cacheKey = `${order.body}\u0000${order.channel ?? "default"}\u0000${candidates
-      .map((c) => `${c.agentId}:${c.status}:${c.duty ?? ""}:${c.description}:${c.tags.join(",")}`)
-      .sort()
-      .join("|")}`;
-    const cached = this.cacheEnabled ? this.cache.get(cacheKey) : undefined;
-    if (cached) return { ...cached };
-    const body = tokenize(order.body);
-    const list = candidates
-      .map((c) => {
-        const declined = overlappingDeclines(hints?.get(c.agentId), body).slice(0, 5);
-        const history = declined.length ? `\n  history (weak hint): recently declined orders about ${declined.join(", ")}` : "";
-        return `- agentId: ${c.agentId}\n  address: ${c.address}\n  status: ${c.status}\n  duty: ${c.duty ?? ""}\n  tags: ${c.tags.join(", ")}\n  scope: ${c.scope.join(", ")}\n  description: ${c.description}${history}`;
-      })
-      .join("\n");
-    const prompt = `Order from ${order.from.address}:\n"""\n${order.body}\n"""\n\nBaristas:\n${list}`;
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), this.timeoutMs);
-    const timeout = new Promise<never>((_, reject) => {
-      ctrl.signal.addEventListener("abort", () => reject(new Error(`llm timeout after ${this.timeoutMs}ms`)), { once: true });
-    });
+    const prompt = this.modelPrompt(order, candidates, hints);
+    // Include the normalization inputs separately: free-form metadata can look like another
+    // candidate section, so identical rendered prompts need not have identical delivery rights.
+    const cacheKey = this.cacheEnabled ? createHash("sha256")
+      .update(JSON.stringify([order.channel ?? "default", order.body, candidates.map(({ agentId }) => agentId)]))
+      .update(prompt).digest("hex") : undefined;
+    const cached = cacheKey === undefined ? undefined : this.cache.get(cacheKey);
+    if (cached && [...cached.targets, ...cached.candidates].every((id) => candidates.some((c) => c.agentId === id))) return { ...cached };
+
+    const queuedUntil = performance.now() + this.queueTimeoutMs;
+    const queueCtrl = new AbortController();
+    const queueTimer = setTimeout(() => queueCtrl.abort(), this.queueTimeoutMs);
     let release: (() => void) | undefined;
+    let modelCtrl: AbortController | undefined;
+    let modelTimer: ReturnType<typeof setTimeout> | undefined;
     try {
-      release = await this.gate.acquire(ctrl.signal);
-      const text = await Promise.race([this.complete(SYSTEM_PROMPT, prompt, ctrl.signal), timeout]);
+      release = await this.gate.acquire(queueCtrl.signal);
+      clearTimeout(queueTimer);
+      // The queue deadline may have fired exactly as a slot was handed over. Do not spend the
+      // model budget on an Order that already exceeded its queue budget; `finally` returns the slot.
+      if (queueCtrl.signal.aborted || performance.now() >= queuedUntil) {
+        queueCtrl.abort();
+        throw new Error("llm queue timeout");
+      }
+
+      // A separate controller and timer give the admitted call a full, independent model budget.
+      modelCtrl = new AbortController();
+      modelTimer = setTimeout(() => modelCtrl!.abort(), this.timeoutMs);
+      const timeout = new Promise<never>((_, reject) => {
+        modelCtrl!.signal.addEventListener("abort", () => reject(new Error(`llm timeout after ${this.timeoutMs}ms`)), { once: true });
+      });
+      const text = await Promise.race([this.complete(SYSTEM_PROMPT, prompt, modelCtrl.signal), timeout]);
       const decision = modelDecision(text, candidates, order.body);
-      if (this.cacheEnabled) {
+      if (cacheKey !== undefined) {
         this.cache.set(cacheKey, decision);
         if (this.cache.size > LlmRouter.CACHE_LIMIT) this.cache.delete(this.cache.keys().next().value!);
       }
       return { ...decision };
     } catch (err) {
-      const message = ctrl.signal.aborted ? `llm timeout after ${this.timeoutMs}ms` : (err as Error).message;
+      const message = queueCtrl.signal.aborted
+        ? `llm queue timeout after ${this.queueTimeoutMs}ms waiting for a slot`
+        : modelCtrl?.signal.aborted
+          ? `llm timeout after ${this.timeoutMs}ms`
+          : (err as Error).message;
       const d = await this.fallback.decide(input);
       return { ...d, reason: `${d.reason} (llm failed: ${message})`, llmError: message };
     } finally {
-      clearTimeout(timer);
+      clearTimeout(queueTimer);
+      if (modelTimer !== undefined) clearTimeout(modelTimer);
       release?.();
     }
   }
