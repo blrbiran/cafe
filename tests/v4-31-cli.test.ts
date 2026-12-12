@@ -147,7 +147,11 @@ describe("v4-31 a running team whose .cafe file is gone", () => {
     const team = join(outer, "lab");
     for (const sub of ["", "notes"]) mkdirSync(join(team, sub), { recursive: true });
     writeFileSync(join(outer, ".cafe"), ["name: outer", "team:", "  channel: outer", "  members:", "    - { name: boss, duty: orchestrator, dir: . }", ""].join("\n"));
-    writeFileSync(join(team, ".cafe"), roster([orch, monWrite]));
+    // Only the applied roster matters here; no background runtime needs to write to the scratch Home.
+    writeFileSync(join(team, ".cafe"), roster([
+      "{ name: orch, duty: orchestrator, mode: tui, dir: . }",
+      "{ name: mon, duty: monitor, mode: tui, dir: notes, observer: true }",
+    ]));
     expect((await run(team, d.home, d.addr, "team", "sync", "--dir", team)).status).toBe(0);
     rmSync(join(team, ".cafe"));
     const status = await run(team, d.home, d.addr, "team", "status");
