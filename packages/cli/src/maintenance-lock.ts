@@ -46,6 +46,17 @@ export function daemonLeaseFree(home: string): boolean {
 }
 
 /**
+ * Hold the daemon writer lease for this Home. `waitDaemonLeaseFree` only proves the lease was free at
+ * one instant; an update or install that must decide and act while no daemon can write (the schema
+ * preflight, the `current` switch) holds it across both.
+ */
+export function acquireDaemonLease(home: string): () => void {
+  const release = acquireSidecarLock(home, "daemon-lease.db", "daemon lease");
+  if (!release) throw new Error(`writer_still_active: a daemon still holds the writer lease for ${home}`);
+  return release;
+}
+
+/**
  * Wait until the stopped daemon has released its writer lease. HTTP silence is not stop proof:
  * a starting or wedged daemon can hold the lease without answering. Callers must not back up,
  * switch `current`, or install over a Home while a writer is still active.

@@ -247,6 +247,32 @@ describe("controlled update (#27)", () => {
     await expect(rollbackUpdate({ home, base, healthTimeoutMs: 8000 })).rejects.toThrow(migration.backup!);
   }, 30_000);
 
+  it("refuses an automatic fallback the old release cannot open, instead of leaving an unstartable Home", async () => {
+    const { home, work, base } = await setup();
+    await applyUpdate({ home, base, file: makeRelease(work, "0.0.1", { schema: 12 }), healthTimeoutMs: 8000 });
+    // The candidate commits a local-collection policy (schema 13) and then fails its health check.
+    const candidate = makeRelease(work, "0.0.2", { schema: 13, failStart: true });
+    setDiskSchema(home, 13);
+    const r = await applyUpdate({ home, base, file: candidate, healthTimeoutMs: 2500 });
+    expect(r.ok).toBe(false);
+    expect(r.rolledBack).toBe(false);
+    expect(r.warning).toMatch(/schema_too_new:.*schema 13.*at most 12/);
+    // The candidate stays current; the old release is never switched in.
+    expect(readUpdateState(home).current).toBe("0.0.2");
+    expect(readUpdateState(home).pending).toBeUndefined();
+    expect((await updateStatus(home, base)).currentTarget).toBe(join(home, "releases", "0.0.2"));
+    expect(r.backup).toBe(join(home, "backups", "0.0.2-pre-update"));
+  }, 30_000);
+
+  it("still falls back automatically when the database was not migrated", async () => {
+    const { home, work, base } = await setup();
+    await applyUpdate({ home, base, file: makeRelease(work, "0.0.1", { schema: 12 }), healthTimeoutMs: 8000 });
+    const r = await applyUpdate({ home, base, file: makeRelease(work, "0.0.2", { schema: 13, failStart: true }), healthTimeoutMs: 2500 });
+    expect(r.rolledBack).toBe(true);
+    expect(readUpdateState(home).current).toBe("0.0.1");
+    expect((await updateStatus(home, base)).running?.version).toBe("0.0.1");
+  }, 30_000);
+
   it("rejects a bad package name, a wrong checksum and a protocol mismatch", async () => {
     const { home, work, base } = await setup();
     await expect(applyUpdate({ home, base, file: makeRelease(work, "1.0.0", { name: "evil" }) })).rejects.toThrow(/bad_package/);

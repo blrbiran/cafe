@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import { PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { homeId } from "../../daemon/src/config.ts";
-import { acquireMaintenanceLock, createMaintenanceScratch, waitDaemonLeaseFree } from "./maintenance-lock.ts";
+import { acquireDaemonLease, acquireMaintenanceLock, createMaintenanceScratch, waitDaemonLeaseFree } from "./maintenance-lock.ts";
 import { lockServiceJob, serviceJob, type LockedServiceJob, type ServiceJobOptions } from "./service-job.ts";
 import { retargetInstalledService, serviceFile, servicePath } from "./service.ts";
 
@@ -381,7 +381,24 @@ async function applyLocked(opts: ApplyOptions, jobLock?: LockedServiceJob, ensur
   // Health check failed: go back to the previous / last-known-good release.
   const back = state.current ?? state.lastGood;
   if (back && existsSync(join(releasesDir(home), back))) {
-    switchCurrent(home, back);
+    // #332: the candidate is already stopped (or never started), so the writer is quiescent here.
+    // Refuse a downgrade the old release cannot open instead of switching `current` back and finding
+    // out at its startup: that would leave the Home on a release that cannot run.
+    try {
+      await waitDaemonLeaseFree(home);
+      const lease = acquireDaemonLease(home);
+      try {
+        assertReleaseCanOpen(home, join(releasesDir(home), back), to);
+        switchCurrent(home, back);
+      } finally {
+        lease();
+      }
+    } catch (error) {
+      const refusal = (error as Error).message;
+      writeUpdateState(home, { current: to, lastGood: state.lastGood, previousGood: state.previousGood, updatedAt: Date.now(), log: logEntry(state, { at: Date.now(), action: "apply", ok: false, from, to, error: hr.error }) });
+      const message = [warning, refusal, `the candidate ${to} is still the current release; repair forward or restore the verified backup`].filter(Boolean).join("; ");
+      return { ok: false, from, to, switched: true, health: hr, rolledBack: false, drained, ...(backup ? { backup } : {}), warning: message };
+    }
     const restarted = startRelease(home, back, jobLock, ensureRunning);
     const old = restarted.ok ? await waitHealthy(base, back, healthTimeoutMs, homeId(home)) : { ok: false, error: restarted.error };
     writeUpdateState(home, {
@@ -430,21 +447,17 @@ async function rollbackLocked(opts: RollbackOptions, jobLock?: LockedServiceJob,
   if (!back || !existsSync(join(releasesDir(home), back))) throw new Error("no last-known-good release to roll back to");
   const before = await health(base, homeId(home));
   // The local database is authoritative, including while the daemon is stopped.
-  const schema = diskSchema(join(home, "cafe.db"));
-  const target = targetSchema(home, join(releasesDir(home), back));
-  if (schema !== undefined && target === undefined) {
-    throw new Error(`schema_unknown: cannot verify that ${back} opens this database (schema ${schema}); no version was switched`);
-  }
-  if (schema !== undefined && target !== undefined && target < schema) {
-    const backup = compatibleBackup(home, state.current ?? back, target);
-    throw new Error(
-      `schema_too_new: this database is at schema ${schema} and release ${back} opens at most ${target}; an older release cannot open it. ` +
-        (backup ? `A compatible pre-update copy is at ${backup}. Review writes made since this backup before restoring it.` : "No compatible pre-update copy was verified; keep the existing database and recover forward."),
-    );
-  }
   if (before) await stopDaemon(base);
   await waitDaemonLeaseFree(home);
-  switchCurrent(home, back);
+  // Hold the lease across the schema decision and the switch: a daemon that starts in between could
+  // commit a policy event (raising the schema to 13) after a stale read said 12.
+  const lease = acquireDaemonLease(home);
+  try {
+    assertReleaseCanOpen(home, join(releasesDir(home), back), state.current ?? back);
+    switchCurrent(home, back);
+  } finally {
+    lease();
+  }
   const started = startRelease(home, back, jobLock, ensureRunning);
   const hr = started.ok ? await waitHealthy(base, back, healthTimeoutMs, homeId(home)) : { ok: false, error: started.error };
   writeUpdateState(home, {
@@ -464,6 +477,28 @@ function diskSchema(file: string): number | undefined {
   } finally {
     db.close();
   }
+}
+
+/**
+ * #332: can `releaseDir` open this Home's database right now? Shared by the explicit rollback and the
+ * automatic fallback so both refuse an incompatible downgrade the same way. Call it with the writer
+ * quiescent (lease held): a schema read that races a policy commit would let an old release start on
+ * a Home that then becomes 13.
+ */
+function assertReleaseCanOpen(home: string, releaseDir: string, current: string | undefined): { schema?: number; target?: number } {
+  const schema = diskSchema(join(home, "cafe.db"));
+  const target = targetSchema(home, releaseDir);
+  if (schema !== undefined && target === undefined) {
+    throw new Error(`schema_unknown: cannot verify that ${current ?? "the target release"} opens this database (schema ${schema}); no version was switched`);
+  }
+  if (schema !== undefined && target !== undefined && target < schema) {
+    const backup = compatibleBackup(home, current ?? "", target);
+    throw new Error(
+      `schema_too_new: this database is at schema ${schema} and release ${current ?? "the target"} opens at most ${target}; an older release cannot open it. ` +
+        (backup ? `A compatible pre-update copy is at ${backup}. Review writes made since this backup before restoring it.` : "No compatible pre-update copy was verified; keep the existing database and recover forward."),
+    );
+  }
+  return { schema, target };
 }
 
 function compatibleBackup(home: string, migratedTo: string, target: number): string | undefined {
