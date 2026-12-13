@@ -1,6 +1,6 @@
 # v4-35 Observer evidence and coverage
 
-Round 60 design for #300 and #289. An observer should receive evidence for the work it reviews and the requester should be able to see what that review covered.
+Round 60 design for #300 and #289. An observer should receive evidence for the work it reviews and the requester should be able to see what that review covered. The mandatory end question described in the historical coverage section was superseded by the [observer close-out default](../superpowers/specs/2026-12-13-cafe-order-waits-and-observer-close-design.md). Direct review and its evidence requirements still apply.
 
 ## Exact evidence in a digest (#300)
 

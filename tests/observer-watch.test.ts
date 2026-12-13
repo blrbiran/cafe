@@ -34,10 +34,20 @@ describe("playbooks (v4-26)", () => {
     expect(text).toMatch(/time span they cover/);
   });
 
-  it("the orchestrator asks each observer at the end, only when there is one, and never claims a silent watch", () => {
+  it("keeps supplemental observer review out of the default result path (#350)", () => {
     const text = play(roster[0]);
-    expect(text).toMatch(/Observers \(mon\).*ask each observer with to:.*the observer did not answer/);
-    expect(play(roster[0], { roster: roster.slice(0, 2) })).not.toMatch(/Observers \(/);
+    expect(text).toMatch(/Observers \(mon\).*Report verified work when it is ready/);
+    expect(text).not.toMatch(/ask each observer|before your final report/);
+    expect(text).toContain("a fresh question directly to the observer");
+    expect(text).toContain("without waiting or delegating");
+    expect(text).toContain("original Thread and Order IDs");
+    expect(text).toContain("review Thread and Order IDs as pending");
+    expect(text).toContain("Attribute completed reviews to the observer");
+    expect(text).toContain("coverage gaps and operator-override attribution");
+    expect(text).toContain("silence does not establish coverage or findings");
+    expect(text).toContain("A timeout, decline or empty close supplies no approval");
+    expect(text).toContain("say what is incomplete");
+    expect(play(roster[0], { roster: roster.slice(0, 2) })).not.toMatch(/Observers \(|supplemental review/);
   });
 
   it("keeps review briefs and replies explicit about verified evidence (#389)", () => {
@@ -62,8 +72,7 @@ describe("playbooks (v4-26)", () => {
     }
     // A read-only observer still forwards entries — in one batch when asked, not one message each.
     expect(play({ ...roster[2], access: "read-only" })).toMatch(/in your review reply, not one Order per entry/);
-    // The orchestrator still asks at the end, so silent recording is reviewable.
-    expect(play(roster[0])).toMatch(/ask each observer with to:.*quote the answer/);
+    expect(play({ ...roster[2], access: "write" })).toContain("When asked for a review, return one summary");
   });
 
   it("a read-only observer forwards a record; a write observer is told whether its dir is a boundary", () => {

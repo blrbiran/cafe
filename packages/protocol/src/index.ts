@@ -348,10 +348,14 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       // r48: told by the monitor that a person's request had failed, the front door resent it on its
       // own (twice): duplicate work nobody asked for, and with a writer it could duplicate a commit.
       "- A failed request you did not receive is the asker's: do not resend or redo it. Reply with what failed and how the asker can retry; act only if the asker asks you to.",
-      // v4-26 (#289): an observer follows digests and is not woken by ordinary activity; a "watch" is
-      // only as good as the question asked at the end. Never claim a watch nobody answered for.
+      // #350: routine observer work must not keep the requester's result behind a busy session.
       ...(observers.length
-        ? [`- Observers (${observers.join(", ")}) follow the channel through digests; they are not woken by ordinary work. In any run where you assigned work to a member, ask each observer with to: "<observer>" what anomalies it saw, after your members replied and before your final report, and quote the answer. If an observer does not answer, say "the observer did not answer"; never say it watched or found nothing unless it answered that question.`]
+        ? [
+          `- Observers (${observers.join(", ")}) follow channel digests. Report verified work when it is ready. An acknowledgement or silence does not establish coverage or findings.`,
+          "- For a requested supplemental review or a specific unresolved discrepancy, send a fresh question directly to the observer without waiting or delegating. Include the original Thread and Order IDs. Use cafe_ask with wait: false in Pi/OMP, or cafe ask --async --to <observer> with shell access. Give the returned review Thread and Order IDs as pending if no review has arrived.",
+          "- Attribute completed reviews to the observer and exact review IDs. Keep source Thread, Order and reply IDs where available, coverage gaps and operator-override attribution.",
+          "- If review or approval is required to complete the request, keep it as a dependency. A timeout, decline or empty close supplies no approval. Use the existing protected result-pending path when supported, or say what is incomplete.",
+        ]
         : []),
     );
   } else if (self.observer) {
@@ -373,7 +377,7 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
       // full Order at the front door (r137 recorded six, each a 20–60 s model turn) and the front
       // door's explanatory reply came back as new evidence. Recording and notifying are separate:
       // write the ledger as you find things, and wake the front door only when it has to act.
-      "- Do not send an Order for each entry you record. The orchestrator asks what you saw at the end of a run; reply with one summary and the relevant references.",
+      "- Do not send an Order for each entry you record. When asked for a review, return one summary with your evidence references and coverage limits.",
       `- Send a separate Order to the orchestrator (to: \"${orchestrator}\") only for something it must act on now, for example an unattended blocker or an ongoing wrong delivery. Combine related urgent findings; keep routine ones for the review. Do not take over the fix.`,
       "- An acknowledgement or explanation is not a new anomaly by itself. Do not notify again about the same finding; record independently verified new facts as needed.",
       // #128 (owner decision 2026-12-01): a write-access observer records what it found itself; the
@@ -820,7 +824,7 @@ export const RoutingDecision = z.object({
   llmError: z.string().optional(),
   /** A coarse, explainable confidence: 1 = explicit/only owner, below 0.5 = a guess. */
   confidence: z.number().min(0).max(1).optional(),
-  /** Why plausible Baristas were not chosen (bounded to a few entries). */
+  /** Why candidates were excluded. Model fan-out accounts for every omitted selected candidate. */
   whyNot: z.array(z.object({ agentId: z.string(), reason: z.string() })).optional(),
   /** How many Baristas received this Order (targets.length). */
   fanout: z.number().int().min(0).optional(),

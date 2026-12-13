@@ -85,10 +85,15 @@ cafe channel threads <name> [--after <ms>]               # one channel's Threads
   addressed to it explicitly (a member name, or `to:` in its channel) is still
   delivered: acknowledge and answer that Order. It receives one channel digest
   per interval (not one message per Order), can send fresh Orders, and should
-  not act on Orders it only saw in a digest. Recording is silent: it wakes the
-  orchestrator only when it must act now, not once per ledger entry (#350). Run it on the Root or
-  the team's Host. The Root publishes the complete digest while online; a child publishes
-  `partial` only while the Root is offline.
+  not act on Orders it only saw in a digest. Routine findings go in its record
+  or its next requested review. Combine urgent findings into one Order when the
+  orchestrator must act now. Report verified work when ready. For supplemental
+  review, ask the observer separately with the original Thread and Order IDs,
+  then cite the exact review and say if it is pending. Keep required reviews and
+  approvals as dependencies. Attribute returned evidence and preserve its coverage
+  limits (#350). Run the observer on the Root or the team's Host. The Root
+  publishes the complete digest while online. A child publishes `partial` while
+  the Root is offline.
 - Channels are **not permissions**. The Web shows channel chips and a Teams page;
   the composer always names its destination (`→ #channel`), defaulting to the
   team's orchestrator in a team channel.

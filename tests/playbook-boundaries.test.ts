@@ -25,7 +25,7 @@ describe("playbook boundaries (#127, #128)", () => {
     expect(writer).toMatch(/do not edit code/i);
     const reader = play(roster[2]!);
     expect(reader).not.toMatch(/issue ledger/);
-    expect(reader).toMatch(/reply with one summary and the relevant references/);
+    expect(reader).toMatch(/When asked for a review, return one summary with your evidence references and coverage limits/);
   });
 
   // #176: "unless it is small" could not be decided by the model nor checked by a person.

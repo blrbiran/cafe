@@ -1,6 +1,6 @@
 # v4-26: what an observer's "watch" means, and how it records (r52, #289 and #290)
 
-Status: **rev.4**. The default reporting change for #350 is in §6; it does not change the watch or digest transport.
+Status: **rev.5**. [Order waits and observer close-out](../superpowers/specs/2026-12-13-cafe-order-waits-and-observer-close-design.md) supersedes the mandatory end-question default below. Directly requested observer review, explicit blocking waits, the watch and digest transport, and silent recording are still available.
 
 rev.2 shipped in r52 after an independent review (the blocker: a
 reply is clipped to 600 characters when it is written to the meta, so the preview must come from the
