@@ -114,10 +114,11 @@ not a turn. `cafe team stop` only stops workers; the roster stays.
   Orders. Run an observer on the Root or on the team's own Host; a child's
   digest is marked `partial` while the Root is down. Digests are only shown:
   an observer is woken for a failed Order, for a member waiting at a dialog
-  in its terminal, and for an Order addressed to it. A "watch" is therefore
-  the digests plus the question the front door asks it at the end of a run.
-  Summarize routine findings in that review. Send a separate Order only when
-  the front door needs to act now, not for each ledger entry.
+  in its terminal, and for an Order addressed to it. A watch shows what the
+  observer has seen through digests. Keep routine findings for a requested
+  review. The front door can deliver verified work while supplemental review
+  is pending. A required review or approval stays part of the work. Send a
+  separate alert when the front door needs to act now.
   To record findings an observer needs `access: write` and a directory of its
   own (for example `dir: ../<team>-notes` plus `cafe team trust-path`). A
   pi/omp observer with write access has the same tools as a developer and can access other directories under the same OS account. The [native Barista restrictions](agents.md#codex--claude-code-supervised-by-cafe) apply to Codex and Claude Code.

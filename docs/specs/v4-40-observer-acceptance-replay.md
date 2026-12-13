@@ -1,6 +1,8 @@
 # Repeatable observer acceptance replay
 
-Round 64 verification tooling for #289 (honest manual end review) and #300 (evidence attribution). No change to product behavior, observer authority, review coverage or scope. The existing R61 local script verified OMP delivery but scripted the worker, observer decisions, and direct quotation by an in-process front door. It did not exercise the front door tool round trip or test independent model decisions.
+Round 64 verification tooling for #289 (honest manual end review) and #300 (evidence attribution). The replay script was retired in #319 v10 B3. The commands below describe that historical checkout. Current default close-out and retest criteria are in [Order waits and observer close-out](../superpowers/specs/2026-12-13-cafe-order-waits-and-observer-close-design.md).
+
+The existing R61 local script verified OMP delivery but scripted the worker, observer decisions, and direct quotation by an in-process front door. It did not exercise the front door tool round trip or test independent model decisions.
 
 ## Approaches
 
