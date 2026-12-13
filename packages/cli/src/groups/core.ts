@@ -6,7 +6,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { Command } from "commander";
-import { afterCancelEventIds, waitingText, cancelWaitingLines, isOpenStatus, recordedAddresses, SUBTHREAD_REPLY_CHARS, type AgentRecord, type DaemonRecord, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { afterCancelEventIds, waitingText, cancelWaitingLines, isOpenStatus, recordedAddresses, SUBTHREAD_REPLY_CHARS, type AgentRecord, type DaemonRecord, type OrderFailurePreview, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { CafeSseDecoder } from "@cafe/protocol/sse";
 import { cafeHome, loadConfig, saveConfig, setConfigValue } from "../../../daemon/src/config.ts";
 import { formatRoutingStats, type RoutingStats } from "../../../daemon/src/routing-stats.ts";
@@ -19,7 +19,6 @@ import { formatThreadRow, mirrorText } from "../thread-row.ts";
 import { formatApiError } from "../errors.ts";
 import { orderCloseNote } from "../order-close-note.ts";
 
-import type { OrderFailurePreview } from "@cafe/protocol/views";
 import { failureGapNote } from "../order-failures.ts";
 import { AFTER_CANCEL, api, cancelOrder, daemonRequest, describe, ensureDaemon, jsonOut, localOperatorKey, out, time } from "../context.ts";
 

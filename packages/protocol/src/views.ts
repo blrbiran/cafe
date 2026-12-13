@@ -9,14 +9,6 @@ import type { AgentRecord, DaemonRecord, ThreadEnvelope, ThreadMeta } from "./in
  * Types only, deliberately: the Web imports no zod (the bundle-size trap recorded in the handoff).
  */
 
-/** Bounded failure evidence from the HTTP exact Order result, not a peer event schema. */
-export type OrderFailureEvent = Extract<ThreadEnvelope["event"], { type: "order.failed" | "order.declined" }>;
-export type OrderFailureEvidence = OrderFailureEvent & Pick<ThreadEnvelope, "eventId" | "at">;
-export interface OrderFailurePreview {
-  failures?: OrderFailureEvidence[];
-  failuresPartial?: true;
-}
-
 /** `/api/snapshot` (and every list payload built from it). */
 export interface SnapshotView {
   host: string;

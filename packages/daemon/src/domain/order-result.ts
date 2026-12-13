@@ -1,5 +1,4 @@
-import { linkedChildOutcome, orderReplyView, projectTaskStatus, type ChildFact, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
-import type { OrderFailureEvidence, OrderFailurePreview } from "@cafe/protocol/views";
+import { linkedChildOutcome, orderReplyView, projectTaskStatus, type ChildFact, type OrderFailureEvidence, type OrderFailurePreview, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 
 const FAILURE_LIMIT = 32;
 const FAILURE_REASON_LIMIT = 1024;
@@ -103,7 +102,9 @@ export function projectOrderResult(args: OrderResultProjectionArgs) {
   // #336: keep the exact Order's recorded close separate from current task progress.
   const close = events.findLast((env) => env.threadId === threadId && env.orderId === orderId && env.event.type === "order.closed");
   const linkedOpen = close?.event.type === "order.closed" ? close.event.linkedOpen : undefined;
-  const result = { status: meta.status, taskStatus, finalReplyAt, replies, reports, ...failurePreview(events, threadId, orderId), ...(facts.children.length ? { children: facts.children } : {}), ...(childrenPartial ? { childrenPartial: true as const } : {}), ...(resultPending ? { resultPending: true as const } : {}), ...(linkedOpen !== undefined ? { linkedOpen } : {}), ...(order ? { order } : {}) };
+  // WS readers already project their own authorized declines; only HTTP readers need this preview.
+  const failure = authorized ? undefined : failurePreview(events, threadId, orderId);
+  const result = { status: meta.status, taskStatus, finalReplyAt, replies, reports, ...failure, ...(facts.children.length ? { children: facts.children } : {}), ...(childrenPartial ? { childrenPartial: true as const } : {}), ...(resultPending ? { resultPending: true as const } : {}), ...(linkedOpen !== undefined ? { linkedOpen } : {}), ...(order ? { order } : {}) };
   const declines = authorized
     ? events.flatMap(({ event }) =>
       event.type === "order.declined" ? [{ agentId: event.agentId, ...args.declineAddress(event.agentId, authorized), reason: event.reason, ...(event.unavailable ? { unavailable: true as const, ...(typeof event.started === "boolean" ? { started: event.started } : {}) } : {}) }] : [])

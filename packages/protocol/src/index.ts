@@ -1063,6 +1063,14 @@ export const ThreadEnvelope = z.object({
 });
 export type ThreadEnvelope = z.infer<typeof ThreadEnvelope>;
 
+/** Bounded failure evidence from the HTTP exact Order result, not a peer event schema. */
+export type OrderFailureEvent = Extract<ThreadEnvelope["event"], { type: "order.failed" | "order.declined" }>;
+export type OrderFailureEvidence = OrderFailureEvent & Pick<ThreadEnvelope, "eventId" | "at">;
+export interface OrderFailurePreview {
+  failures?: OrderFailureEvidence[];
+  failuresPartial?: true;
+}
+
 // #319 v16 §4 (protocol 5): log shipping between a child Host and its Root. Each direction of a link
 // is the sender's `events` table in rowid order; the receiver holds the position (`after`/`upTo` are
 // sender rowids) and pages from it (`log/page`), then follows commit frames (`log/append`).

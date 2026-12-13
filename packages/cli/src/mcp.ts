@@ -2,12 +2,11 @@ import { uploadAttachment } from "@cafe/protocol/artifacts";
 import type { OrderResultReply } from "@cafe/protocol/client";
 import { createInterface } from "node:readline";
 import { randomBytes } from "node:crypto";
-import { cancelWaitingLines, orderReplyView, type AgentRecord, type Attachment, type CancelResult, type ThreadMeta } from "@cafe/protocol";
+import { cancelWaitingLines, orderReplyView, type AgentRecord, type Attachment, type CancelResult, type OrderFailurePreview, type ThreadMeta } from "@cafe/protocol";
 import { callerCredentialTransport } from "@cafe/protocol/urls";
 import { protocolMismatch } from "@cafe/protocol/version";
 import { awaitingReport as sharedAwaitingReport, followOrder, linkedTaskEvidenceLines, stepReportGrace, type LinkedTaskEvidence } from "@cafe/protocol/order-wait";
 import type { DaemonRequest } from "./daemon-http.ts";
-import type { OrderFailurePreview } from "@cafe/protocol/views";
 import { failureGapNote, failureNote, unseenFailures } from "./order-failures.ts";
 
 /** Below Claude Code's 2-minute auto-background and Codex's 300 s tool timeout (v3-1 Q77). */

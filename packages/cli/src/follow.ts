@@ -1,7 +1,6 @@
-import { orderReplyView, type AgentRecord, type RoutingDecision, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { orderReplyView, type AgentRecord, type OrderFailurePreview, type RoutingDecision, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { awaitingReport as sharedAwaitingReport, followOrder, linkedTaskEvidenceLines, stepReportGrace, workFinished, type LinkedTaskEvidence } from "@cafe/protocol/order-wait";
 import { orderCloseNote } from "./order-close-note.ts";
-import type { OrderFailurePreview } from "@cafe/protocol/views";
 import { failureGapNote, unseenFailures } from "./order-failures.ts";
 
 /**

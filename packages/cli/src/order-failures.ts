@@ -1,5 +1,4 @@
-import { declineStartedNote } from "@cafe/protocol";
-import type { OrderFailureEvent, OrderFailureEvidence } from "@cafe/protocol/views";
+import { declineStartedNote, type OrderFailureEvent, type OrderFailureEvidence } from "@cafe/protocol";
 
 /** One rendering for recorded failures; event IDs, not reason text, identify repeated facts. */
 export function failureNote(event: OrderFailureEvent, address: (agentId?: string) => string): string {

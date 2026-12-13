@@ -54,9 +54,10 @@ describe("projectOrderResult", () => {
       env("order", at + 1, { type: "order.declined", agentId: "unknown", reason: "no idea", unavailable: true }),
       env("order", at + 2, { type: "order.declined", agentId: "topic", reason: "not mine" }),
     ];
-    const { declines } = projectOrderResult(args(events, {}, {
+    const { declines, result } = projectOrderResult(args(events, {}, {
       authorized: base, declineAddress: (agentId) => (agentId === "topic" ? {} : { address: `${agentId}@host` }),
     }));
+    expect(result).not.toHaveProperty("failures");
     expect(declines).toEqual([
       { agentId: "stopped", address: "stopped@host", reason: "busy", unavailable: true, started: false },
       { agentId: "unknown", address: "unknown@host", reason: "no idea", unavailable: true },
