@@ -264,6 +264,33 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 127 — 托管安装恢复、原单失败取证与路由单投
+
+**接手。** 外部台账只读：20 条开放（11 未决、9 部分解决）、0 个结构错误、201 条 W278、1 条 W201。#393 已关；缺归档由维护者处理。协议 7，正常启动 schema 12，`explicit-defer-v1` 仍公布，`local-collection-v1` 仍关闭。接手时分别查工作树、远端跟踪分支和运行端，不照抄旧 PID。
+
+**本轮交付。** Linux 和 launchd 的托管安装共用文件映像、写者租约和恢复编排，保留各自管理器的语义。Linux 安装读取 `Job`、PID 与精确启用状态，分开 reload、enable、start；只在能证明候选未启动的边界补偿。观察到候选活动后，即使它已退出，也保留候选与私有旧映像，不擅自倒回配置与数据。恢复活跃旧作业以管理器、Health 相同 PID 为准。[独立评审后的规格](../superpowers/specs/2026-12-14-cafe-managed-install-recovery-design.md) · [计划](../superpowers/plans/2026-12-14-cafe-managed-install-recovery.md)。
+
+CLI `thread --order`、`wait --order` 和 MCP `cafe_wait` 能在旧轮超出 SSE 页后回读原单失败。按事件 ID 去重，最多预览 32 条、每条原因限 1024 个 UTF-16 代码单元并提示截断。复用既有精确事件读取，不改 HTTP 读取范围和 Agent/Observer WS 权限。`doctor` 与 `team status` 共用旧失绑定会话匹配；`doctor` 仅解释已验证本机 Home 的路径，不从显式回环隧道推断归属；Pi/OMP 状态补续接提示。规则零匹配低置信度只试投一人，未匹配者不再成为自动备选。LLM 单候选仍不调用模型，理由如实注明；复审发现新增决定字段在旧版 Zod 直连时会被裁掉并可能冲突，未写入 wire。明确弃权、显式地址、真实多职责和广播语义不变。忙 Thread 的 Notice 不发送，引导查看原双 ID，不建议取消。
+
+**原生证据。** 同一对可信回环包、独立 launchd 标签做前后对照：旧作业约 286 ms 时开始升级，`kickstart` 在 5,003 ms 超时并回退；按现有 10 秒节流加常规 5 秒预算后，约 276 ms 发起、调用 10,015 ms 成功，新版 Health/管理器 PID 相同，无回退。只改 `kickstart` 的预算与空 stderr 的报错，不改候选健康检查或 schema 栅栏。两个标签均已卸载。现有 OrbStack systemd 255 只读确认 `Job=` 和 `is-enabled` 的 `not-found`，未操作其作业。Pi 1.7.0 隔离副本三张受管 Order 同一 PID：OpenAI 预热成功，移走冷 Anthropic Messages chunk 后原单失败且无新增回环请求，`started` 缺省，原始异常留私有日志；复原原字节后下一单真正终答并落盘。运行时探针以 Round 126 基线确认；Round 127 新增读侧由自身回归验证。
+
+**验证与运行。** 首轮全量仅旧 E2E 的零匹配扇出预期失败；第二轮仅失败证据类型的架构导入边界失败，保留检查并从协议根入口导入类型。最终 `CAFE_TEST_RERUN=0 npm test -- --maxWorkers=2`：387 文件、2,506 通过、2 跳过、0 失败，271.35 s（不计锁等待）。定向复审 151/151、架构与精确读 33/33、typecheck、Web check/build、严格离线路由 148/148、离线实包冒烟通过。Vite 仍有大 chunk 提示，Discord 外部 runtime 按离线跳过。确认本机无开放 Order 或忙成员后重启自有源码 daemon；PID 已变化，回读 0.2.0、协议 7/schema 12、恢复完成、能力广告符合预期，两项 Web 构建资源逐字节一致。未重启 TUI 或系统，未调用付费模型，未发布 npm 或推 tag。
+
+**可转交的台账建议。**
+
+```text
+#386｜保持部分解决。dry-run 已做监听和作业归属预检。Linux 定向覆盖 reload/enable 失败、有启动迹象时不回滚、既有 running disabled、enabled-runtime、并发改档、queued 无 PID 与恢复 PID 换代；原生 launchd 即时升级超时的前后对照通过。独立 systemd manager 的故障矩阵与安装进程中断后的恢复待验。
+#347｜登记实装 Pi 受管冷加载失败、同 PID 下一单成功，以及 CLI/MCP 原轮失败证据。长期运行与 opaque wrapper 尚未验，收窄为部分解决。
+#341｜登记 doctor 和 Pi/OMP 状态诊断，保持部分解决。自动续接还需同连接 Home/Host、拒绝不清换原凭证、不创建或抢占身份的实装证明。
+#331/#333｜登记零关键词命中一次低置信度试投、模型明确弃权零投递。区分确实无人负责与描述不足；建议改正要求 rules 零投递的判据。真实模型抽样、可信统计分母及四项线上比例未做。
+#350｜建议按已证产品切片收窄后结项：两轮真实团队零例行收尾、真实拒绝如实交付、实装 Pi 的三态确定性工具路径。真实模型空答或超时遵循另作授权抽样；不改普通串行队列。
+#392｜保持开放。本轮只给忙 Thread 上未送达的 Notice 提供查看原单的下一步。正式功能仍待持久复制缺口、协调升级与回退评审。
+#376｜唯一 P0。等两份授权备份、精确双 ID、接收端 peer、采样时间及同期所有者证据。仅用既有工具对账副本，不改业务库或接收游标。
+#332/#335/#365/#381｜保留各自环境和发布门槛。collection 能力不公布；APFS 跨物理重启与同路径替换、真实 SSH 双 Host TLS-only 和丢线首拨未复跑。
+#293/#344｜分别等可信弹窗执行标识、两个运行时可固定复用已解析资源；不猜归属、不翻默认。
+#319/#321/#327/#329/#353/#378｜保持已证隔离边界与同机测量；文件行数、低收益写页、非瓶颈轮询和 Codex 自动接入暂不投入。#348 沿用原单业务幂等规则。
+```
+
 ### Round 126 — 原生回退、审批失败与 MCP 原轮次取证
 
 **接手。** 外部台账只读。`issuemd check` 为 20 条开放（11 未决、9 部分解决）、0 个结构错误、201 条 W278、1 条 W201（#293 正文过长）。缺失归档由维护者处理。r141 已关闭 #393，新版 observer 按原双 ID 撤回 r140 的缺汇报误判。源码协议 7，普通启动 schema 12，`explicit-defer-v1` 已公布，`local-collection-v1` 保持关闭。README 按用户要求本轮略过。
