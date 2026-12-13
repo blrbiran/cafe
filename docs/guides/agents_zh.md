@@ -76,7 +76,7 @@ cafe barista start --dir ~/code/billing --agent claude   # claude -p，每题一
 ```bash
 cafe claude install            # 装 cafe 的 Claude Code 插件（--dry-run 先看）
                                # 之后在有 .cafe 的目录里开的 Claude Code 会话自动接问题
-                               # 会话里：/cafe 看地址，/cafe-barista off 暂停，on 恢复
+                               # 会话里：/cafe-barista 看地址、暂停或恢复
                                # （旧插件的暂停/恢复占用 /cafe；重跑 `cafe claude install` 即可切换）
 cafe barista start --dir ~/code/billing --agent codex --tui   # 接入该目录里的 Codex 会话
                                                              # （只有一个是直接用它并报出 id；多个要 --thread <id>）

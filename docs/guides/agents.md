@@ -76,7 +76,7 @@ Both start read-only. Codex uses its read-only sandbox. Claude Code runs with `R
 ```bash
 cafe claude install            # install cafe's Claude Code plugin (--dry-run first)
                                # Claude Code sessions opened in a dir with .cafe then answer questions
-                               # in the session: /cafe shows the address, /cafe-barista off pauses, on resumes
+                               # in the session: /cafe-barista shows the address and pauses/resumes
                                # (older plugin installs used /cafe for pause/resume; rerun `cafe claude install`)
 cafe barista start --dir ~/code/billing --agent codex --tui   # attach to the Codex session in that dir
                                                              # (one session: used and named; several: pass --thread <id>)

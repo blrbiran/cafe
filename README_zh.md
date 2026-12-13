@@ -6,6 +6,12 @@
 
 Cafe 把你已经在用的编程 agent 连起来。你可以从终端、浏览器或 [MCP 客户端](docs/guides/agents_zh.md#作为-customer)提问，在同一条对话里继续追问。既可以只在一台机器上用，也能连接不同仓库、不同机器上的 agent。支持 Pi、oh-my-pi、Codex 和 Claude Code。
 
+## 从你的情况开始
+
+- **已经装好，只想提问。** 运行 `cafe agents`，复制一个在线 Barista 的完整地址，执行 `cafe ask --to <地址> "这个项目的测试放在哪？"`。宿主已接 MCP 时，用 `cafe_agents` 找到收件人，再用 `cafe_ask`。提问端不需要 `.cafe`、不需要 `cafe init`，也不需要从当前仓库启动 worker。
+- **第一次在本机试跑，让本机先能回答。** 按下面的[快速开始](#快速开始)启动一个只读 agent 并向它提问，一次走完整个回路。
+- **要改 Cafe 本身。** 从 [CONTRIBUTING_zh.md](CONTRIBUTING_zh.md) 进入。`npm run cafe -- --help` 运行的是当前 checkout；直接敲 `cafe` 可能落到旧的全局安装。
+
 ## 快速开始
 
 这个例子需要 **Node.js 22.19 或更新版本**，以及**已登录的 Codex CLI**。进入一个你想提问、还没有 `.cafe` 文件的仓库。这里启动的 agent 默认只读。
@@ -17,7 +23,7 @@ cafe daemon start
 cafe barista start --agent codex
 ```
 
-看到 `registered as` 再提问。如果显示 `not registered yet`，用 `cafe agents` 确认 agent 上线后再试。
+看到 `registered as` 再提问，它打印的就是收件地址。如果显示 `not registered yet`，用 `cafe agents` 确认 agent 上线后再试。
 
 ```bash
 cafe ask --to project-agent "这个项目的测试放在哪？"
@@ -41,7 +47,7 @@ cafe ask --to project-agent "这个项目的测试放在哪？"
 - [聊天平台接入](docs/guides/connectors_zh.md)（实验）：Discord 和本地测试。
 - [运维与排障](docs/guides/operations_zh.md)：配置、排障、备份、升级和回退。
 
-快速开始使用 npm 发布包；指南以链接指向的源码版本为准。如果实际行为不同，运行 `cafe --version`，再查看[已安装版本的发布文档](https://github.com/blrbiran/cafe/releases)。
+快速开始使用 npm 发布包；指南以链接指向的源码版本为准。如果实际行为不同，用 `cafe --version` 查看 CLI 版本、用 `cafe status` 查看运行中的 daemon 版本，再查看[已安装版本的发布文档](https://github.com/blrbiran/cafe/releases)。
 
 ## 参与贡献
 
