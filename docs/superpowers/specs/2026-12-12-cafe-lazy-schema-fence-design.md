@@ -163,6 +163,10 @@ Installed-binary evidence (separate, required before lifting the hold):
   predecessor start.
 - If any step cannot be run offline, record the gap; the hold stays until it is run.
 
+## Source-version recovery probe
+
+Run `node scripts/check-collection-recovery.ts <trusted schema-12 source checkout>` with dependencies installed in both checkouts. In private scratch Homes with loopback-only listeners, the candidate collects two answers and commits schema 13. A predecessor made relevant by a later turn replays the exact earlier policy and both replies at schema 12. The predecessor also opens a verified pre-policy database backup in a separate scratch Home. It accepts a report using the original Order owner's credential, rejects another credential, and has no record of the later Order. This covers the source-daemon comparison and restore path. Installed binaries under the native manager, including automatic fallback, remain a separate gate.
+
 ## Non-goals
 
 - No protocol bump, no new table, no per-Order fence.

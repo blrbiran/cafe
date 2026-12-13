@@ -245,3 +245,7 @@ Pi's configured stdio MCP canary did not run in the explicit-only or `--no-mcp` 
 This is a configured-extension, tool, skill and MCP observation, not a complete production matrix. Do not flip the default or extrapolate to project/package discovery, resolver side effects, production launcher profiles or pinned-plan recovery. No paid model or user settings were used.
 
 This draft commits no flag beyond the observed table, no wire field, no new default, and no policy knob. The next step is to complete the exact-runtime spike, the package/network guard, the capability inventory, and the applied-plan behavior. Not a production launch change.
+
+### Round 125 — Inherited profile changes across identical launches
+
+The Pi 1.7.0 and OMP 19.4.1 CLI probes used private profiles, no model, the packaged Cafe extension, and the extension's tool inventory hook. Adding a local canary to the profile between otherwise identical launches changed Pi's registered tools from 15 to 16 and OMP's from 28 to 29. The explicit-only control omitted the canary and exposed 13 tools in Pi and 28 in OMP. These are tool registrations in those profiles. They do not measure memory or enumerate every capability. Keep inherited behavior for existing write workers. To reproduce a launch on retry, first prove the runtime can reuse the same resolved profile and resources. An argv hash cannot make that promise.
