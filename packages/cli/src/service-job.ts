@@ -69,16 +69,22 @@ export function safeAccountHome(): string {
   }
 }
 
+export const LAUNCHD_THROTTLE_SECONDS = 10;
+const MANAGER_QUERY_TIMEOUT_MS = 5_000;
+
 export const defaultRunner: ServiceJobRunner = (cmd) => {
+  // launchctl can wait for the remaining ThrottleInterval of a recently stopped job.
+  // Give that bounded wait time to finish instead of declaring the release failed halfway through.
+  const timeout = MANAGER_QUERY_TIMEOUT_MS + (cmd[0] === "launchctl" && cmd[1] === "kickstart" ? LAUNCHD_THROTTLE_SECONDS * 1000 : 0);
   try {
     const stdout = execFileSync(cmd[0]!, cmd.slice(1), {
-      encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 5000,
+      encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout,
       env: { ...process.env, LC_ALL: "C" },
     });
     return { ok: true, stdout, stderr: "" };
   } catch (error) {
     const e = error as { stdout?: Buffer | string; stderr?: Buffer | string; message?: string };
-    return { ok: false, stdout: String(e.stdout ?? ""), stderr: String(e.stderr ?? e.message ?? "") };
+    return { ok: false, stdout: String(e.stdout ?? ""), stderr: String(e.stderr ?? "").trim() || e.message || "" };
   }
 };
 
@@ -92,7 +98,7 @@ type Disk = { kind: "missing" } | { kind: "ok"; home?: string; node?: string; pa
 type Manager =
   | { kind: "failed"; detail: string }
   | { kind: "absent" }
-  | { kind: "loaded"; home?: string; node?: string; path?: string; bin?: string; source?: string; argv?: string[]; active: boolean; enabled: boolean; mainPid?: number; drift: boolean };
+  | { kind: "loaded"; home?: string; node?: string; path?: string; bin?: string; source?: string; argv?: string[]; active: boolean; enabled: boolean; mainPid?: number; drift: boolean; linux?: { fileState: string; running: boolean; queued: boolean; dropIns: boolean } };
 
 const xmlUnescape = (s: string) => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, "\"").replace(/&apos;/g, "'").replace(/&amp;/g, "&");
 
@@ -275,7 +281,7 @@ function launchdArguments(text: string): string[] | undefined {
   return lines.map((line) => line.slice(prefix.length));
 }
 
-function readManager(job: ServiceJobIdentity, runner: ServiceJobRunner): Manager {
+function readManager(job: ServiceJobIdentity, runner: ServiceJobRunner, forInstall = false): Manager {
   if (job.platform === "darwin") {
     const domain = runner(["launchctl", "print", job.domain]);
     if (!domain.ok) return { kind: "failed", detail: domain.stderr || "the launchd domain is not readable" };
@@ -298,7 +304,7 @@ function readManager(job: ServiceJobIdentity, runner: ServiceJobRunner): Manager
     };
   }
   if (!standardLinuxBus(job)) return { kind: "failed", detail: "the user service manager address is not the standard local address" };
-  const props = ["Id", "LoadState", "ActiveState", "MainPID", "UnitFileState", "FragmentPath", "DropInPaths", "NeedDaemonReload"];
+  const props = ["Id", "LoadState", "ActiveState", "MainPID", "UnitFileState", "FragmentPath", "DropInPaths", "NeedDaemonReload", ...(forInstall ? ["Job"] : [])];
   const shown = runner(["systemctl", "--user", "show", job.label, "--no-pager", ...props.flatMap((p) => ["-p", p])]);
   if (!shown.ok) return { kind: "failed", detail: shown.stderr || "systemctl --user show failed" };
   const values = new Map<string, string>();
@@ -319,8 +325,9 @@ function readManager(job: ServiceJobIdentity, runner: ServiceJobRunner): Manager
   }
   if (values.get("Id") !== job.label) return { kind: "failed", detail: "systemd loaded an alias or a different unit" };
   const load = values.get("LoadState");
+  const queued = forInstall && values.get("Job") !== "";
   if (load === "not-found" && activeState === "inactive" && mainPid === 0 && !values.get("FragmentPath") && !values.get("DropInPaths") && reload === "no") {
-    return { kind: "absent" };
+    return queued ? { kind: "failed", detail: "systemd reports a queued job for a missing unit" } : { kind: "absent" };
   }
   if (load !== "loaded") return { kind: "failed", detail: `LoadState=${load ?? "(missing)"}` };
   const effective = readLinuxEffective(job, runner);
@@ -339,7 +346,9 @@ function readManager(job: ServiceJobIdentity, runner: ServiceJobRunner): Manager
     active: mainPid > 0 || !["inactive", "failed"].includes(activeState),
     enabled: /^enabled/.test(values.get("UnitFileState") ?? ""),
     mainPid: mainPid > 0 ? mainPid : undefined,
-    drift: values.get("NeedDaemonReload") !== "no" || !!values.get("DropInPaths"),
+    drift: reload !== "no" || !!values.get("DropInPaths"),
+    ...(forInstall ? { linux: { fileState: values.get("UnitFileState")!, running: activeState === "active" && mainPid > 0,
+      queued, dropIns: !!values.get("DropInPaths") } } : {}),
   };
 }
 
@@ -436,8 +445,46 @@ export function definitionMissing(file: string): boolean {
   }
 }
 
+type LinuxEnablement = "enabled" | "enabled-runtime" | "disabled" | "not-found";
+export type LinuxInstallState = { loaded: boolean; enablement: LinuxEnablement; quiescent: boolean; runningPid?: number };
+
+function linuxInstallState(job: ServiceJobIdentity, runner: ServiceJobRunner, home: string, expected: FileImage | undefined, transition?: { prior?: FileImage }): LinuxInstallState {
+  assertFileImage(job.file, expected);
+  const manager = readManager(job, runner, true);
+  if (manager.kind === "failed") throw new Error(`cannot verify the systemd install: ${manager.detail}`);
+  if (manager.kind === "absent") {
+    // A not-found load state does not prove there are no enablement links.
+    const result = runner(["systemctl", "--user", "is-enabled", job.label]);
+    const value = result.stdout.trim();
+    if (result.ok || result.stderr.trim() || (value !== "not-found" && value !== "disabled")) {
+      throw new Error("cannot verify enablement of the unloaded systemd unit");
+    }
+    if (!expected && value !== "not-found") throw new Error("systemd still sees a definition for the missing unit");
+    return { loaded: false, enablement: value, quiescent: true };
+  }
+  const state = manager.linux!;
+  if (!expected || !manager.source || canonical(manager.source) !== canonical(job.file) || state.dropIns || (manager.drift && !transition)) {
+    throw new Error("cannot verify the systemd fragment and its effective definition");
+  }
+  const matches = (image?: FileImage) => {
+    const disk = image && readLinuxDisk(image.bytes.toString("utf8"));
+    return !!disk && sameHome(disk.home, home) && !!manager.home && sameHome(manager.home, disk.home) &&
+      manager.path === disk.path && manager.node === disk.argv[0] && manager.argv?.length === disk.argv.length &&
+      disk.argv.every((arg, i) => arg === manager.argv![i]);
+  };
+  if (!matches(expected) && !(manager.drift && matches(transition?.prior))) throw new Error("systemd does not refer to the expected install image");
+  const enablement = state.fileState;
+  if (enablement !== "enabled" && enablement !== "enabled-runtime" && enablement !== "disabled") {
+    throw new Error(`cannot preserve systemd enablement (${enablement || "unknown"})`);
+  }
+  return { loaded: true, enablement, quiescent: !manager.active && !state.queued,
+    ...(state.running && !state.queued ? { runningPid: manager.mainPid } : {}) };
+}
+
 export interface LockedServiceJob {
   readonly job: ServiceJobIdentity;
+  inspectLinuxInstall(home: string, expected: FileImage | undefined, transition?: { prior?: FileImage }): LinuxInstallState;
+  linuxInstallCommand(op: "daemon-reload" | "start" | "stop" | "enable" | "disable"): void;
   inspect(cafeHome: string): ServiceJobObservation;
   install(cafeHome: string, definition: { file: string; content: string }): void;
   unloadLaunchdForInstall(cafeHome: string, expected: FileImage | undefined): void;
@@ -502,6 +549,14 @@ export function lockServiceJob(job: ServiceJobIdentity, opts: ServiceJobOptions 
   };
   const locked: LockedServiceJob = {
     job,
+    inspectLinuxInstall(home, expected, transition) {
+      if (job.platform !== "linux") throw new Error("expected a systemd install");
+      return linuxInstallState(job, runner, home, expected, transition);
+    },
+    linuxInstallCommand(op) {
+      if (job.platform !== "linux") throw new Error("expected a systemd install");
+      run(["systemctl", "--user", op, ...(op === "daemon-reload" ? [] : [job.label])]);
+    },
     inspect: (cafeHome) => observeServiceJob(job, cafeHome, runner),
     install(cafeHome, definition) {
       if (definition.file !== job.file) throw new Error(`service_job_mismatch: ${definition.file} is not ${job.file}`);

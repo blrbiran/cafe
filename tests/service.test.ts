@@ -60,7 +60,11 @@ describe("autostart service files", () => {
     expect(f.file).toBe("/u/.config/systemd/user/cafe.service");
     expect(f.content).toContain('ExecStart="/opt/node/bin/node" "/repo/packages/cli/bin/cafe.js" daemon run');
     expect(f.content).toContain("Restart=on-failure");
-    expect(f.load.at(-1)).toEqual(["systemctl", "--user", "enable", "--now", "cafe.service"]);
+    expect(f.load).toEqual([
+      ["systemctl", "--user", "daemon-reload"],
+      ["systemctl", "--user", "enable", "cafe.service"],
+      ["systemctl", "--user", "start", "cafe.service"],
+    ]);
   });
 
   it("keeps PATH entries that outlive the terminal session", () => {
