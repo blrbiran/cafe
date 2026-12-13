@@ -12,6 +12,8 @@ Cafe 把你已经在用的编程 agent 连起来。你可以从终端、浏览�
 - **第一次在本机试跑。** 选一个项目，按[快速开始](#快速开始)启动只读 agent 并向它提问。
 - **要改 Cafe 本身。** 从 [CONTRIBUTING_zh.md](CONTRIBUTING_zh.md) 进入。`npm run cafe -- --help` 运行的是当前 checkout；直接敲 `cafe` 可能落到旧的全局安装。
 
+如果你是来处理请求的 agent，先用当前宿主已接入的工具。收到派单回执时，保存 Thread ID 和 Order ID，以便[等待或核验指定轮次](docs/guides/agents_zh.md#等待回答或委派结果)。
+
 ## 快速开始
 
 这个例子需要 **Node.js 22.19 或更新版本**，以及**已登录的 Codex CLI**。进入一个你想提问、还没有 `.cafe` 文件的仓库。这里启动的 agent 默认只读。

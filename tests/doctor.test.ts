@@ -108,7 +108,7 @@ describe("cafe doctor", () => {
 
     const r = await doctor(cwd, home, addr, userHome);
     expect(r.stdout).toContain("protocol_mismatch: oldbox (cafe 0.1.5) speaks protocol 1");
-    expect(r.stdout).toContain("npm i -g @blrbiran/cafe@latest");
+    expect(r.stdout).toContain("docs/guides/operations.md#upgrading-across-protocol-versions");
   });
 
   // #262: the CLI used to forward only tls/tls-links/barista/root from /api/doctor and drop every

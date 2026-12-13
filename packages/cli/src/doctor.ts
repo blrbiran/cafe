@@ -71,7 +71,7 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
     // and how to upgrade, instead of the softer "does not advertise features" a protocol-1 build got.
     const mismatch = protocolMismatch(daemonInfo);
     if (mismatch) {
-      checks.push({ name: "protocol", level: "fail", detail: mismatch, next: "npm i -g @blrbiran/cafe@latest on every Host, then cafe daemon restart" });
+      checks.push({ name: "protocol", level: "fail", detail: mismatch, next: "check the CLI and daemon versions, then plan a coordinated upgrade" });
     } else if (Array.isArray(daemonInfo.features)) {
       // v4-12: a Daemon that does not advertise the current feature set is older than this CLI.
       const missing = missingFeatures(daemonInfo.features, [...CURRENT_FEATURES]);

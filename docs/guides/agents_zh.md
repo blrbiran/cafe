@@ -94,5 +94,7 @@ cafe serve --exec "<任意命令>" --dir ~/code/billing    # 或 --preset claude
 
 ## 等待回答或委派结果
 
+提问回执里的 `threadId` 指对话，`orderId` 指这一轮。把两者都保存下来。Pi/OMP 用 `cafe_result({ threadId, orderId })` 读完整结果，终端用 `cafe thread <threadId> --order <orderId>`。核对后来送达的汇报时，查看精确读取中的 `(result report)`，或在频道 JSON 中匹配 `finalReport.orderId`。回复计数不含这些汇报。读取失败时说明缺少什么证据。获准读取该对话的 observer 想读当前轮时可以省略 `orderId`。
+
 - `cafe ask --wait-timeout <秒>` 只结束等待，Order 继续运行。`--timeout <秒>` 在 Order 仍开放时会请求取消，遇到成员正在等你回答 Cafe 澄清问题时只结束等待。普通提问时 Ctrl-C 会请求取消。等待委派汇报，或有 Cafe 澄清问题等你回答时，Ctrl-C 只结束等待。用 `cafe wait <threadId> --order <orderId>` 等待指定轮次，或用 `cafe thread <threadId> --order <orderId>` 查看它。关闭记录里有未完成的委派任务时，后者显示关闭机器当时看到的数量。用 `cafe thread <threadId>` 查当前进度，加 `--children` 可查看关联任务。
 - 回答方是会委派的前门时，它自己的回复（「已派给 dev…」）会先关掉 Order，这时工作还没做完。`cafe ask` 和 `cafe wait` 会在委派工作运行期间继续等待，汇总一到就打印出来。所有子任务都结束后，最多再等 `--report-wait <秒>`（默认 120）；汇总仍未到时会如实说明，并给出之后查看的命令（`cafe wait <threadId>`）。中途停止等待不会取消任何东西（`--timeout` 仍以非零码退出；Ctrl-C 和 `--wait-timeout` 不会）。加 `--no-wait-report` 则在 Order 关闭时立即返回。MCP 的 `cafe_ask` 会在 `wait_seconds` 之内等待仍在运行的子任务。

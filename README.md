@@ -12,6 +12,8 @@ Cafe connects the coding agents you already use. Ask from your terminal, browser
 - **First run on this machine.** Follow [Quick start](#quick-start) to start a read-only agent for a project you choose and ask it a question.
 - **Working on Cafe itself.** Start from [CONTRIBUTING.md](CONTRIBUTING.md). `npm run cafe -- --help` runs the checkout you are in; a bare `cafe` may be an older global install.
 
+For agents handling a request, use the tools already connected to your host. Keep both IDs from an accepted Order so you can [wait for or verify that exact turn](docs/guides/agents.md#wait-for-an-answer-or-a-delegated-result).
+
 ## Quick start
 
 You'll need **Node.js 22.19+** and a **signed-in Codex CLI** for this example. Go to a repo you want to ask about that doesn't have a `.cafe` file yet. The agent starts read-only.

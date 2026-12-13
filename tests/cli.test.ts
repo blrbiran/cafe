@@ -1088,7 +1088,7 @@ describe("protocol preflight (#319 v10 B1)", () => {
     const r = await cafeAsync(home(), addr, "ask", "--channel", "dev", "--async", "hello");
     expect(r.status, r.stderr).not.toBe(0);
     expect(r.stderr).toContain("protocol_mismatch");
-    expect(r.stderr).toContain("npm i -g @blrbiran/cafe@latest");
+    expect(r.stderr).toContain("docs/guides/operations.md#upgrading-across-protocol-versions");
     expect(calls).not.toContain("POST /api/orders");
   });
 

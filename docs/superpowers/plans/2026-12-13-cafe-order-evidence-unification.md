@@ -8,7 +8,7 @@
 
 **Tech Stack:** TypeScript (Node 22 type stripping), vitest, npm workspaces.
 
-**Spec:** `docs/superpowers/specs/2026-12-13-cafe-order-evidence-unification-design.md` (rev.3)
+**Spec:** `docs/superpowers/specs/2026-12-13-cafe-order-evidence-unification-design.md` (rev.4)
 
 ## Global Constraints
 
@@ -49,12 +49,12 @@
 
 **Files:**
 - Modify: `packages/daemon/src/daemon.ts` (observer/read, order/result), `packages/daemon/src/server.ts` (result route), `packages/cli/src/groups/core.ts` (message only)
-- Test: `tests/observer-read.test.ts` (new cases), `tests/order-result-errors.test.ts`
+- Test: `tests/observer-read.test.ts` (new cases), `tests/exact-read-errors.test.ts`
 
-- [ ] Step 1: failing tests: authorized observer `{threadId, orderId: threadId}` → `order_not_in_thread` naming latest ID; wrong existing ID from another Thread unreadable; unknown Thread hidden; HTTP 400 + `latestOrderId`; RPC asker gets hint, other callers keep `not_found`.
+- [ ] Step 1: failing tests: authorized observer `{threadId, orderId: threadId}` → `order_not_in_thread` naming latest ID; wrong existing ID from another Thread unreadable; unknown Thread hidden; HTTP 400 + `latestOrderId`; asker-only RPC retains `not_found`.
 - [ ] Step 2: run; expect old generic message.
-- [ ] Step 3: implement. Observer: auth first, then classify. RPC order/result: on miss, hint only for current/requested asker. HTTP: local token path returns 400 + latestOrderId.
-- [ ] Step 4: pass; run `tests/observer-read.test.ts tests/order-result-errors.test.ts`.
+- [ ] Step 3: implement. Observer: auth first, then classify. RPC order/result: preserve existing access and not_found. HTTP: local token path returns 400 + latestOrderId.
+- [ ] Step 4: pass; run `tests/observer-read.test.ts tests/exact-read-errors.test.ts`.
 - [ ] Step 5: commit.
 
 ### Task 3: Waiting bound (E3)
@@ -63,9 +63,9 @@
 - Modify: `packages/daemon/src/domain/order-core.ts` (`OrderContext.isWaitingForInput?`, heartbeat/ack progress), `packages/daemon/src/orders/shell.ts` (pass through), `packages/daemon/src/daemon.ts` (wire from registry; reason in deadline branch)
 - Test: `tests/waiting-deadline.test.ts`
 
-- [ ] Step 1: failing tests with a short `deadlineIdleMs`: bound waiting target heartbeats, reaches idle deadline, fails `waiting for input in its terminal`; unicast falls back; waiting on another Order unaffected; heartbeats still prevent `lost (missed heartbeats)`; replay folds the journaled failure identically.
+- [ ] Step 1: failing tests with a short `deadlineIdleMs`: bound waiting target heartbeats, reaches idle deadline, fails `waiting for input in its terminal`; unicast closes at its existing idle deadline; waiting on another Order unaffected; heartbeats still prevent `lost (missed heartbeats)`; replay folds the journaled failure identically.
 - [ ] Step 2: run; expect no failure.
-- [ ] Step 3: implement: a waiting target's heartbeat does not advance `lastProgressAt`; deadline branch uses the waiting reason for that target; wire `isWaitingForInput` from `registry.get(id)?.waitingFor` matching order+thread and status not offline. Replay context has no such hook.
+- [ ] Step 3: implement: a waiting target's heartbeat does not advance `lastProgressAt`; deadline branch uses the waiting reason for that target; wire `isWaitingForInput` from the current local Agent session and its exact active assignment. Replay context has no such hook.
 - [ ] Step 4: pass; run `tests/waiting-deadline.test.ts tests/waiting-for-input.test.ts tests/routing-grace.test.ts tests/heartbeat.test.ts`.
 - [ ] Step 5: commit.
 
@@ -108,3 +108,9 @@
 - [ ] Full gate: typecheck, full suite, `routing:eval`, web check/build, `test:release`.
 - [ ] Update `docs/handoff/handoff.md` (Round 125) with evidence, what remains for people.
 - [ ] Merge to `main` locally, resolve conflicts, push.
+
+## Implementation rulings
+
+- The existing whole-Order deadline is terminal. Pausing renewal reuses it and preserves explicit/hard cutoffs and collection. No new fallback, timer or state is recorded.
+- The observer's correction uses the readable Thread only. Foreign and unknown Order IDs are equivalent, and the asker-only RPC retains the original response.
+- The child preview names the child's own Order, keeps attention items first and has no authority to determine approval. Web keeps using its existing child request.

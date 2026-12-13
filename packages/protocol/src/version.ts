@@ -2,6 +2,8 @@
 export const PROTOCOL_VERSION = 7;
 export const DEFAULT_PORT = 4777;
 
+export const PROTOCOL_UPGRADE_GUIDE = "docs/guides/operations.md#upgrading-across-protocol-versions";
+
 /**
  * Feature flags a Daemon advertises (v4-11 §7 named the idea; v4-12 adds the wire fields and the
  * mixed-release behaviour). An old peer omits the list; absent means none.
@@ -24,7 +26,7 @@ export function protocolMismatch(h: { host?: string; version?: string; protocolV
   const theirs = typeof h.protocolVersion === "number" ? h.protocolVersion : 1;
   if (theirs === PROTOCOL_VERSION) return undefined;
   return `protocol_mismatch: ${h.host ?? "this daemon"} (cafe ${h.version ?? "unknown"}) speaks protocol ${theirs}, but this cafe speaks protocol ${PROTOCOL_VERSION}. ` +
-    `Install the same cafe release on both sides: run npm i -g @blrbiran/cafe@latest on every Host, then cafe daemon restart (see \"Upgrading to protocol ${PROTOCOL_VERSION}\" in the README).`;
+    `Choose one compatible Cafe release for all Hosts and coordinate the upgrade before restarting. See ${PROTOCOL_UPGRADE_GUIDE} in that release.`;
 }
 
 /** Features in `need` that `have` lacks (undefined/absent = none). */

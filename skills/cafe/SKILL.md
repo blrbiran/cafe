@@ -36,11 +36,11 @@ cafe ask --notice "deploy finished"          # one-way notice, no reply expected
 
 - Write the Order so it stands alone. The Barista has none of your context, so include file paths, error text and what you have already tried.
 - When you ask **on the user's behalf**, pass `--origin agent` so the Thread shows it was relayed, and `--via <your address>` if you are a registered Barista (`cafe agents` lists you). The web UI and MCP mark this automatically; the CLI defaults to `human`.
-- Routing is decided by the daemon: unicast to one owner, multicast to a few, or broadcast when unclear. The first lines of the output say who it went to and why.
+- Routing is decided by the daemon: unicast to one owner, multicast to a few, or broadcast when explicitly requested. The first lines of the output say who it went to and why.
 - A Barista may **decline** if the Order is not theirs. When every target declines or fails, the thread closes as `failed` and the command exits with code 1. Rephrase the Order, or pick a Barista from `cafe agents` and use `--to`.
-- Long tasks are fine, but not unbounded: heartbeats prove the Barista is alive, not that it will answer. A unicast Order closes after 10 minutes without a final reply, and `cafe ask --timeout <seconds>` (or Ctrl-C) cancels it earlier, so a stuck follow-up never leaves `thread_busy` behind. `cafe cancel <threadId>` stops waiting; `cafe ask --thread <id> --replace "..."` asks again immediately.
+- `--wait-timeout <seconds>` ends your wait and leaves the Order running. `--timeout <seconds>` and Ctrl-C request cancellation while an ordinary question is open. When a Cafe clarification needs your answer, or you are waiting for a delegated result report after close, they only stop your wait. Use `cafe cancel <threadId>` to request cancellation explicitly. Check the original Order before replacing or retrying it.
 - `cafe thread <id>` now returns the newest 200 events; older pages come with `?before=`.
-- Long answers reach an agent's context clipped (start + end, with a pointer). In pi/omp read the whole text with `cafe_result({ threadId, orderId })`; in a shell, `cafe thread <id> --order <orderId>`.
+- Save both IDs from the ask. To check an answer or later result report for that turn, use `cafe_result({ threadId, orderId })` in Pi/OMP or `cafe thread <threadId> --order <orderId>` in a shell. An authorized observer can omit `orderId` to read the current turn. A reply count omits result reports. Cite the `(result report)` or the matching `finalReport.orderId`, and say when an exact read fails.
 
 ## Teams and channels (v4-11; one front door since v4-13)
 

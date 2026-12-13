@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
-import { PROTOCOL_VERSION } from "@cafe/protocol/version";
+import { PROTOCOL_UPGRADE_GUIDE, PROTOCOL_VERSION } from "@cafe/protocol/version";
 import { homeId } from "../../daemon/src/config.ts";
 import { acquireDaemonLease, acquireMaintenanceLock, createMaintenanceScratch, waitDaemonLeaseFree } from "./maintenance-lock.ts";
 import { lockServiceJob, serviceJob, type LockedServiceJob, type ServiceJobOptions } from "./service-job.ts";
@@ -325,8 +325,7 @@ async function applyLocked(opts: ApplyOptions, jobLock?: LockedServiceJob, ensur
     if (stagedProtocol !== PROTOCOL_VERSION) {
       throw new Error(
         `protocol_mismatch: the release speaks protocol ${stagedProtocol}, this cafe speaks ${PROTOCOL_VERSION}, so \`cafe update\` will not install it. ` +
-          `Upgrade every Host instead: run npm i -g @blrbiran/cafe@${to} on each Host (the Root first), then cafe daemon restart on each; ` +
-          `Hosts on different protocols cannot talk to each other until all are upgraded (see "Upgrading to protocol ${Math.max(stagedProtocol, PROTOCOL_VERSION)}" in the README).`,
+          `Follow the coordinated upgrade guide before restarting any Host. See ${PROTOCOL_UPGRADE_GUIDE} in the chosen release.`,
       );
     }
     mkdirSync(releasesDir(home), { recursive: true });
