@@ -160,10 +160,7 @@ program
 
 program
   .command("wait")
-  // Round 90 (#319 v7 B6): `ask` exits 0 once the Order was accepted (it may still be working),
-  // `wait` exits 0 only when the Order actually reached a terminal status. That difference is
-  // deliberate; the help text now says so instead of leaving scripts to discover it.
-  .description("follow an Order until it closes (exit 0 only when it reached done/failed/cancelled), and a delegated task until its result report")
+  .description("follow an Order and wait for its report when applicable (exit 0 for an Order closed as done, even if a report is pending)")
   .argument("<threadId>")
   .option("--order <orderId>", "a specific Order in the Thread (default: the latest one)")
   .option("--no-wait-report", "return when the Order closes, without waiting for delegated work and its result report")

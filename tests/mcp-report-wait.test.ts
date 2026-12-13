@@ -124,7 +124,11 @@ describe("cafe_ask waits for a delegated task's report (#120)", () => {
     const call = mcpClient(`http://${d.addr}`, 2);
     const r = await call("cafe_ask", { question: "build the feature", to: "lead", wait_seconds: 2 });
     expect(r.text, r.text).toMatch(/delegated and is still running/);
-    expect(r.text).toMatch(/cafe_wait/);
+    const threadId = /^threadId: (\S+)$/m.exec(r.text)?.[1];
+    const orderId = /^orderId: (\S+)$/m.exec(r.text)?.[1];
+    expect(threadId).toBeTruthy();
+    expect(orderId).toBeTruthy();
+    expect(r.text).toContain(`cafe_wait with threadId "${threadId}" and orderId "${orderId}"`);
     expect(r.text).not.toMatch(/Ask a follow-up/);
   });
 });

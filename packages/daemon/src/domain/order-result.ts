@@ -71,8 +71,13 @@ export function projectOrderResult(args: OrderResultProjectionArgs) {
   // r55 (#291): who asked and what, from the same read (the HTTP view prints it; agent RPCs ignore it).
   const created = events.find(({ event }) => (event.type === "order.created" || event.type === "order.replaced") &&
     event.order.threadId === threadId && event.order.orderId === orderId)?.event;
-  const order = created?.type === "order.created" || created?.type === "order.replaced"
-    ? { from: created.order.from.address, body: created.order.body } : undefined;
+  const creation = created?.type === "order.created" || created?.type === "order.replaced" ? created.order : undefined;
+  const order = creation ? {
+    from: creation.from.address,
+    body: creation.body,
+    ...(creation.origin === "agent" && creation.provenanceVerified !== true
+      ? { unverifiedRelay: creation.via?.address ?? creation.from.address } : {}),
+  } : undefined;
   // #336: keep the exact Order's recorded close separate from current task progress.
   const close = events.findLast((env) => env.threadId === threadId && env.orderId === orderId && env.event.type === "order.closed");
   const linkedOpen = close?.event.type === "order.closed" ? close.event.linkedOpen : undefined;

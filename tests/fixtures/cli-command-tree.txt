@@ -17,7 +17,7 @@ Commands:
   daemon                                               manage the local daemon
   ask [options] <body...>                              send an Order and wait for replies
   answer <threadId> <clarificationThreadId> <text...>  answer a clarification from the original conversation
-  wait [options] <threadId>                            follow an Order until it closes (exit 0 only when it reached done/failed/cancelled), and a delegated task until its result report
+  wait [options] <threadId>                            follow an Order and wait for its report when applicable (exit 0 for an Order closed as done, even if a report is pending)
   reply [options] <threadId> <text...>                 submit an operator override on an open Order, attributed to one of its target Baristas
   report [options] <threadId> <text...>                write the result of a closed human Order back to its Thread (the counterpart of the front door's final reply)
   operator                                             manage this Host's local operator credential
@@ -357,8 +357,8 @@ Options:
 === cafe wait
 Usage: cafe wait [options] <threadId>
 
-follow an Order until it closes (exit 0 only when it reached
-done/failed/cancelled), and a delegated task until its result report
+follow an Order and wait for its report when applicable (exit 0 for an Order
+closed as done, even if a report is pending)
 
 Options:
   --order <orderId>  a specific Order in the Thread (default: the latest one)

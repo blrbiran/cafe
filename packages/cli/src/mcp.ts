@@ -1,4 +1,5 @@
 import { uploadAttachment } from "@cafe/protocol/artifacts";
+import type { OrderResultReply } from "@cafe/protocol/client";
 import { createInterface } from "node:readline";
 import { randomBytes } from "node:crypto";
 import { cancelWaitingLines, declineStartedNote, orderReplyView, type AgentRecord, type Attachment, type CancelResult, type ThreadMeta } from "@cafe/protocol";
@@ -43,7 +44,7 @@ const TOOLS = [
     name: "cafe_ask",
     description:
       "Ask the cafe agent network a question. cafe routes it to the agent best placed to answer (or to `to`). " +
-      `Waits up to wait_seconds (max ${MAX_WAIT_S}) for the answer; if it is not ready, returns the threadId — call cafe_wait with it. ` +
+      `Waits up to wait_seconds (max ${MAX_WAIT_S}) for the answer. Returns threadId and orderId; pass both to cafe_wait for the same question. ` +
       "Pass threadId to ask a follow-up in an earlier conversation (it goes to whoever answered there).",
     inputSchema: {
       type: "object",
@@ -66,7 +67,7 @@ const TOOLS = [
   },
   {
     name: "cafe_wait",
-    description: "Keep waiting for the answer to a question asked with cafe_ask (by threadId). Returns the answer, or says it is still being worked on.",
+    description: "Keep waiting for a question asked with cafe_ask. Use its returned threadId and orderId to follow the same question.",
     inputSchema: {
       type: "object",
       properties: {
@@ -179,10 +180,12 @@ export function runMcp(opts: McpOptions): Promise<void> {
   const waitOrder = async (threadId: string, orderId: string, seconds: number) => {
     const agents = new Map((await api<AgentRecord[]>("/api/agents")).map((a) => [a.agentId, a.address]));
     const who = (id?: string) => (id ? (agents.get(id) ?? id) : "?");
-    const replies: { from: string; text: string; final: boolean; source?: "agent" | "operator" }[] = [];
+    const replies: { eventId?: string; from: string; text: string; final: boolean; source?: string }[] = [];
     const notes: string[] = [];
     let status: string | undefined;
     let received = false;
+    let sawCreation = false;
+    let unverifiedRelay: string | undefined;
     const ctrl = new AbortController();
     const deadline = Date.now() + Math.max(0, seconds) * 1000;
     const timer = setTimeout(() => ctrl.abort(), Math.max(0, seconds) * 1000);
@@ -202,8 +205,14 @@ export function runMcp(opts: McpOptions): Promise<void> {
         if (env.orderId !== orderId) continue;
         const e = env.event;
         const reply = orderReplyView(e);
-        if (e.type === "order.acked") received = true;
-        else if (reply) replies.push({ from: who(reply.agentId), text: reply.text, final: reply.final, ...(reply.source ? { source: reply.source } : {}) });
+        if (e.type === "order.created" || e.type === "order.replaced") {
+          sawCreation = true;
+          const { order } = e;
+          if (order.origin === "agent" && order.provenanceVerified !== true) {
+            unverifiedRelay = order.via?.address ?? order.from.address;
+          }
+        } else if (e.type === "order.acked") received = true;
+        else if (reply) replies.push({ eventId: env.eventId, from: who(reply.agentId), text: reply.text, final: reply.final, ...(reply.source ? { source: reply.source } : {}) });
         else if (e.type === "order.declined") notes.push(e.skipped ? `${who(e.agentId)} did not answer before the deadline` : `${who(e.agentId)} declined: ${e.reason}${declineStartedNote(e)}`);
         else if (e.type === "order.failed") notes.push(`${e.agentId ? who(e.agentId) : "the question"} failed: ${e.reason}`);
         else if (e.type === "order.cancelled") notes.push(`cancelled by ${e.by}`);
@@ -215,16 +224,19 @@ export function runMcp(opts: McpOptions): Promise<void> {
       clearTimeout(timer);
       ctrl.abort();
     }
-    const readResult = () => api<{ taskStatus?: ThreadMeta["taskStatus"]; reports: { agentId: string; text: string }[]; resultPending?: true } & LinkedTaskEvidence>(
+    const readResult = () => api<{
+      taskStatus?: ThreadMeta["taskStatus"];
+      reports: { agentId: string; text: string }[];
+      replies?: OrderResultReply[];
+      order?: { unverifiedRelay?: string };
+      resultPending?: true;
+    } & LinkedTaskEvidence>(
       `/api/threads/${encodeURIComponent(threadId)}/result?orderId=${encodeURIComponent(orderId)}`,
     ).catch(() => undefined);
-    const [first, thread] = await Promise.all([
-      status ? readResult() : Promise.resolve(undefined),
-      api<{ meta: ThreadMeta }>(`/api/threads/${encodeURIComponent(threadId)}`).catch(() => undefined),
-    ]);
     // #120: a front door closes its Order once it has delegated; the answer the caller wants is the
     // result report that follows. Wait for it within the same wait budget.
-    let result = first;
+    const exact = status || !sawCreation ? await readResult() : undefined;
+    let result = status ? exact : undefined;
     // The shared rule (`@cafe/protocol/order-wait`); MCP does not list linked children, so it decides
     // from the task status alone.
     const awaitingReport = () => sharedAwaitingReport({ status, reports: result?.reports.length ?? 0, taskStatus: result?.taskStatus, pendingChildren: 0 });
@@ -236,23 +248,31 @@ export function runMcp(opts: McpOptions): Promise<void> {
       await new Promise((r) => setTimeout(r, REPORT_POLL_MS));
       result = (await readResult()) ?? result;
     }
-    const lines = [`threadId: ${threadId}`, `orderId: ${orderId}`, `status: ${status ?? (received ? "received" : "still working")}`];
-    if (thread?.meta.origin === "agent" && thread.meta.provenanceVerified !== true) {
-      lines.push(`claimed relay (unverified): ${thread.meta.via?.address ?? thread.meta.from.address}`);
+    // Exact close can be replayed without its old replies when the Thread's SSE page is full.
+    const streamedReplyIds = new Set(replies.map((r) => r.eventId));
+    const streamedFinal = replies.some((reply) => reply.final);
+    for (const r of result?.replies ?? []) {
+      if (r.eventId ? streamedReplyIds.has(r.eventId) : streamedFinal) continue;
+      replies.push({ from: r.address ?? who(r.agentId), text: r.text, final: true, source: r.source });
     }
+    unverifiedRelay ??= exact?.order?.unverifiedRelay;
+    const lines = [`threadId: ${threadId}`, `orderId: ${orderId}`, `status: ${status ?? (received ? "received" : "still working")}`];
+    if (unverifiedRelay) lines.push(`claimed relay (unverified): ${unverifiedRelay}`);
     for (const r of replies) lines.push("", `## ${r.source === "operator" ? `operator override for ${r.from}` : r.from}${r.final ? "" : " (progress)"}`, r.text);
     for (const r of result?.reports ?? []) lines.push("", `## ${who(r.agentId)} (result report)`, r.text);
     notes.push(...linkedTaskEvidenceLines(result));
     if (notes.length) lines.push("", ...notes);
-    if (!status) lines.push("", `Not answered yet. Call cafe_wait with threadId "${threadId}" to keep waiting, or cafe_cancel to give up.`);
+    const waitInstruction = `Call cafe_wait with threadId "${threadId}" and orderId "${orderId}"`;
+    if (!status) lines.push("", `Not answered yet. ${waitInstruction} to keep waiting, or cafe_cancel with the same IDs to give up.`);
     else if (result?.resultPending) {
-      lines.push("", `The member has no result yet and can report it later. Call cafe_wait with threadId "${threadId}" and orderId "${orderId}" to check.`);
+      lines.push("", `The member has no result yet and can report it later. ${waitInstruction} to check.`);
     }
     else if (awaitingReport()) {
-      lines.push("", result!.taskStatus === "awaiting_report"
-        // v4-22 rev.3: the delegated work is finished; only the front door's report is missing.
-        ? `The delegated work finished, but its result report is not in yet. Call cafe_wait with threadId "${threadId}" to get it.`
-        : `The work was delegated and is still running; its result report is not in yet. Call cafe_wait with threadId "${threadId}" to get it.`);
+      // v4-22 rev.3: the delegated work is finished; only the front door's report is missing.
+      const progress = result?.taskStatus === "awaiting_report"
+        ? "The delegated work finished, but its result report is not in yet."
+        : "The work was delegated and is still running; its result report is not in yet.";
+      lines.push("", `${progress} ${waitInstruction} to get it.`);
     }
     else if (status === "done") lines.push("", `Ask a follow-up with cafe_ask and threadId "${threadId}".`);
     return { text: lines.join("\n"), isError: !!status && status !== "done" };

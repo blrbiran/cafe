@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { keepAlive } from "@cafe/protocol/client";
+import { randomUUID } from "node:crypto";
 import { runMcp } from "../packages/cli/src/mcp.ts";
 import { barista, customer, identity, startDaemon, untilClosed, waitFor, useCleanup } from "./helpers.ts";
 
@@ -148,17 +149,36 @@ describe("cafe mcp", () => {
     expect(result.text).toContain("verified original owner client");
   });
 
-  it("returns early with the threadId when the answer is slow; cafe_wait picks it up", async () => {
-    const { base } = await network();
+  it("returns an exact cafe_wait call when the answer is slow", async () => {
+    const { base, root } = await network();
     const m = mcpClient(base);
     await m.request("initialize", { protocolVersion: "2025-06-18", clientInfo: { name: "codex", version: "1" }, capabilities: {} });
     const ask = await m.call("cafe_ask", { question: "think", to: "slow", wait_seconds: 0.2 });
     expect(ask.text).toContain("status: received");
-    expect(ask.text).toContain("Call cafe_wait");
-    const threadId = /threadId: (\S+)/.exec(ask.text)![1]!;
-    const wait = await m.call("cafe_wait", { threadId });
+    const threadId = /^threadId: (\S+)$/m.exec(ask.text)![1]!;
+    const orderId = /^orderId: (\S+)$/m.exec(ask.text)![1]!;
+    expect(ask.text).toContain(`cafe_wait with threadId "${threadId}" and orderId "${orderId}"`);
+    expect(ask.text).toContain("cafe_cancel with the same IDs");
+    const wait = await m.call("cafe_wait", { threadId, orderId });
     expect(wait.text).toContain("status: done");
     expect(wait.text).toContain("slow answer to think");
+
+    const next = mcpClient(base);
+    await next.request("initialize", { clientInfo: { name: "another-client" } });
+    const followUp = await next.call("cafe_ask", { question: "next turn", threadId, to: "echo" });
+    expect(followUp.text).toContain("claimed relay (unverified): another-client@root");
+    const latest = root.daemon.thread(threadId)!.meta;
+    for (let i = 0; i < 205; i++) {
+      root.daemon.store.appendEvent(latest.file, {
+        eventId: randomUUID(), threadId, orderId: latest.orderId, host: "root", at: Date.now(),
+        event: { type: "order.replied", agentId: "fixture", text: "newer turn history", final: false },
+      });
+    }
+    expect(root.daemon.thread(threadId)!.events.some((event) => event.orderId === orderId)).toBe(false);
+    const original = await m.call("cafe_wait", { threadId, orderId });
+    expect(original.text).toContain("slow answer to think");
+    expect(original.text).toContain("claimed relay (unverified): codex@root");
+    expect(original.text).not.toContain("another-client@root");
   });
 
   it("shows an existing result report when waiting on a closed Order", async () => {
