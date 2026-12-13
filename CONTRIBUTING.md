@@ -4,7 +4,7 @@
 
 ## Development
 
-Use Node.js 22.19+ and npm. The CLI source runs via Node’s type stripping; the browser UI has a separate build.
+Use Node.js 22.19+ and npm. Install the dependencies, then run `npm run cafe -- --help` to check the CLI in this checkout. The browser UI has a separate build.
 
 ```bash
 npm install

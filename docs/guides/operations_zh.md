@@ -44,6 +44,8 @@ retention:
 
 ## 验证与排障
 
+用 `cafe --version` 核对 PATH 上的 CLI 版本，用 `cafe status` 核对当前 Home 对应的运行端版本。涉及版本差异时查看相应的发布文档。
+
 ```bash
 cafe doctor               # daemon、身份、extension、skill、router、root 逐项检查，并给下一条命令
 cafe daemon status

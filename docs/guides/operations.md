@@ -44,6 +44,8 @@ Routing is driven mainly by each Barista's description; `router.learn` is only a
 
 ## Verify and troubleshoot
 
+Use `cafe --version` to identify the CLI on your PATH. Use `cafe status` to identify the running daemon for your Home. Check the matching release when following version-specific instructions.
+
 ```bash
 cafe doctor               # checks daemon, identity, extension, skill, router, root; prints the next command
 cafe daemon status

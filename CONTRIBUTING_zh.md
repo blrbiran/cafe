@@ -4,7 +4,7 @@
 
 ## 开发
 
-需要 Node.js 22.19 或更新版本与 npm。CLI 源码通过 Node 的 type stripping 运行，Web 界面需单独构建。
+需要 Node.js 22.19 或更新版本与 npm。装好依赖后，运行 `npm run cafe -- --help` 确认当前 checkout 的 CLI 可用。Web 界面需单独构建。
 
 ```bash
 npm install

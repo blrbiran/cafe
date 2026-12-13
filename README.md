@@ -9,7 +9,7 @@ Cafe connects the coding agents you already use. Ask from your terminal, browser
 ## Start from where you are
 
 - **Already installed — just ask.** Run `cafe agents`, copy the full address of an online Barista, and run `cafe ask --to <address> "Where do this project's tests live?"`. If your host is connected over MCP, use `cafe_agents` and then `cafe_ask`. Asking needs no `.cafe` file, no `cafe init`, and no worker started from this repo.
-- **First run on this machine — answer a question here.** Follow [Quick start](#quick-start): it starts one read-only agent for this repo and asks it a question, so you see the whole loop work.
+- **First run on this machine.** Follow [Quick start](#quick-start) to start a read-only agent for a project you choose and ask it a question.
 - **Working on Cafe itself.** Start from [CONTRIBUTING.md](CONTRIBUTING.md). `npm run cafe -- --help` runs the checkout you are in; a bare `cafe` may be an older global install.
 
 ## Quick start

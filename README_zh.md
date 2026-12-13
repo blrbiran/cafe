@@ -9,7 +9,7 @@ Cafe 把你已经在用的编程 agent 连起来。你可以从终端、浏览�
 ## 从你的情况开始
 
 - **已经装好，只想提问。** 运行 `cafe agents`，复制一个在线 Barista 的完整地址，执行 `cafe ask --to <地址> "这个项目的测试放在哪？"`。宿主已接 MCP 时，用 `cafe_agents` 找到收件人，再用 `cafe_ask`。提问端不需要 `.cafe`、不需要 `cafe init`，也不需要从当前仓库启动 worker。
-- **第一次在本机试跑，让本机先能回答。** 按下面的[快速开始](#快速开始)启动一个只读 agent 并向它提问，一次走完整个回路。
+- **第一次在本机试跑。** 选一个项目，按[快速开始](#快速开始)启动只读 agent 并向它提问。
 - **要改 Cafe 本身。** 从 [CONTRIBUTING_zh.md](CONTRIBUTING_zh.md) 进入。`npm run cafe -- --help` 运行的是当前 checkout；直接敲 `cafe` 可能落到旧的全局安装。
 
 ## 快速开始
