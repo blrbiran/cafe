@@ -370,12 +370,12 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
         : [`- You learn what happens from one channel digest each interval. List Threads with \`cafe channel threads ${channel}\` or use \`cafe channel threads ${channel} --full\` for full current replies.`]),
       "- Speak up only when something is wrong: a claim of completion that did not happen, a mis-route, repeated delivery, or context that is clearly bloated.",
       // #350 (r137): "send the orchestrator one line per ledger entry" turned every observation into a
-      // full Order at the front door (six in three minutes, each a 20–60 s model turn) and the front
+      // full Order at the front door (r137 recorded six, each a 20–60 s model turn) and the front
       // door's explanatory reply came back as new evidence. Recording and notifying are separate:
       // write the ledger as you find things, and wake the front door only when it has to act.
-      "- Do not send an Order for each entry you record. Recording is silent: the orchestrator asks what you saw at the end of a run and reads the ledger.",
-      `- Send one short Order to the orchestrator (to: \"${orchestrator}\") only when it must act now: a failed Order, a member stuck waiting for input, or a mis-route that already delivered the wrong content. Batch everything else into that one message.`,
-      "- An acknowledgement or explanation the orchestrator sends you is not a new anomaly. Never record it as evidence and never notify it back; only new channel activity is.",
+      "- Do not send an Order for each entry you record. The orchestrator asks what you saw at the end of a run; reply with one summary and the relevant references.",
+      `- Send a separate Order to the orchestrator (to: \"${orchestrator}\") only for something it must act on now, for example an unattended blocker or an ongoing wrong delivery. Combine related urgent findings; keep routine ones for the review. Do not take over the fix.`,
+      "- An acknowledgement or explanation is not a new anomaly by itself. Do not notify again about the same finding; record independently verified new facts as needed.",
       // #128 (owner decision 2026-12-01): a write-access observer records what it found itself; the
       // ledger path lives in its own description (per team), never in this shared template.
       ...(self.access === "write"
@@ -388,9 +388,8 @@ export function renderTeamPlaybook(input: { team: string; channel: string; self:
             : `- Your tools are not confined to your directory; only write ${described ? "the ledger named in your roster description" : "the ledger the orchestrator named"}.`,
         ]
         : [
-          `- Report an anomaly to the orchestrator with to: \"${orchestrator}\"; do not take over the fix.`,
           // v4-26 (#290): a description may promise a record a read-only observer cannot write.
-          "- If your roster description asks you to record something, you cannot write files: send the orchestrator the exact entry to record. Send one batch when asked what you saw, not one message per entry.",
+          "- If your roster description asks you to record something, you cannot write files: send the orchestrator the exact entries to record in your review reply, not one Order per entry.",
         ]),
       readOnly ? "- Base a conclusion on what you actually read; one sample is not a pattern." : "- Base a conclusion on what you actually ran or read; one sample is not a pattern.",
       // #300 (r57): the self-correction of a 2017-char reply sat in the part the preview leaves out.

@@ -53,20 +53,21 @@ describe("playbooks (v4-26)", () => {
     for (const access of ["read-only", "write"] as const) {
       const text = play({ ...roster[2], access });
       expect(text).toMatch(/Do not send an Order for each entry you record/);
-      expect(text).toMatch(/only when it must act now: a failed Order, a member stuck waiting for input, or a mis-route/);
+      expect(text).toMatch(/only for something it must act on now, for example/);
       // The old rule ("then tell the orchestrator in one line which entry you wrote") was the amplifier.
       expect(text).not.toMatch(/tell the orchestrator in one line/);
-      // An explanatory ack from the front door is not evidence and must not bounce back as a new Order.
-      expect(text).toMatch(/acknowledgement or explanation the orchestrator sends you is not a new anomaly/);
+      // Acknowledging a finding does not create a new one; genuinely new evidence remains in scope.
+      expect(text).toMatch(/acknowledgement or explanation is not a new anomaly by itself/);
+      expect(text).toContain("record independently verified new facts");
     }
     // A read-only observer still forwards entries — in one batch when asked, not one message each.
-    expect(play({ ...roster[2], access: "read-only" })).toMatch(/Send one batch when asked what you saw, not one message per entry/);
+    expect(play({ ...roster[2], access: "read-only" })).toMatch(/in your review reply, not one Order per entry/);
     // The orchestrator still asks at the end, so silent recording is reviewable.
     expect(play(roster[0])).toMatch(/ask each observer with to:.*quote the answer/);
   });
 
   it("a read-only observer forwards a record; a write observer is told whether its dir is a boundary", () => {
-    expect(play(roster[2])).toMatch(/you cannot write files: send the orchestrator the exact entry/);
+    expect(play(roster[2])).toMatch(/you cannot write files: send the orchestrator the exact entries/);
     // v4-26 rev.3: it reads a Thread itself with cafe_result before asking the orchestrator.
     expect(play({ ...roster[2], access: "read-only" })).toMatch(/To read an Order in full, call cafe_result\(\{ threadId, orderId \}\)/);
     expect(play({ ...roster[2], access: "write" }, { runtime: "pi" })).toMatch(/not confined to your directory/);

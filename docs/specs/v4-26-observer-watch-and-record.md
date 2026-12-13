@@ -192,27 +192,28 @@ window or the 6 h hard limit. Offline observers are already refused at routing.
 
 ## 6. rev.4 — #350: recording is silent (#350, 2026-12-13)
 
-r137 (ledger `issue-20261119.md`, `3d2549b`) recorded six ordinary Orders in three minutes, each a
-front-door model turn of 20–60 s, every one carrying "ledger line N written". The front door's
+r137 (ledger `issue-20261119.md`, `3d2549b`) recorded six ordinary Orders over the run, each a
+front-door model turn of 20–60 s. Five related sends concerned individual ledger entries. The front door's
 explanatory reply became "evidence" for the next entry, so the observer notified again. The old
 observer line "Then tell the orchestrator in one line which entry you wrote" was the amplifier; it is
 the default every team receives.
 
 - The observer playbook says recording is silent, and the front door is woken only when it must act
-  now (a failed Order, a member waiting for input, a mis-route that already delivered the wrong
-  content), batched into one message.
-- "An acknowledgement or explanation the orchestrator sends you is not a new anomaly. Never record it
-  as evidence and never notify it back." This cuts the r137 ping-pong loop.
+  now, for example an unattended blocker or an ongoing wrong delivery. Related urgent findings are
+  batched; routine findings stay for the review.
+- An acknowledgement or explanation does not create another finding by itself. Do not notify again
+  about the same finding; independently verified new facts still belong in the record.
 - A read-only observer still forwards entries — one batch when asked what it saw, never one message per
   entry.
 - The orchestrator's end question is unchanged: silent recording is reviewable because the front door
-  asks before its final report.
+  asks before its final report when it assigned work. A solo run does not add an automatic review
+  turn; a read-only observer can also report routine findings in its next explicitly requested review.
 - Not in this slice: a non-waking notice channel, digest wake budgets, and `#392`'s busy-Thread append.
   Those need one protocol/schema boundary shared with `#392`, not a second ad-hoc channel.
 
 Acceptance (extended §5):
 
 8. For both observer access modes the playbook carries the silent-recording rule and the "act now"
-   list, and carries no "tell the orchestrator in one line" sentence (`tests/observer-watch.test.ts`).
+   criterion, and carries no "tell the orchestrator in one line" sentence (`tests/observer-watch.test.ts`).
 9. Dogfooding: the same team shape as r137 records N entries in one run; the front door takes one
    end-review turn, not N. A model-following check, recorded in the ledger — not a unit test.
