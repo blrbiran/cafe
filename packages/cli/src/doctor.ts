@@ -160,7 +160,8 @@ export async function runDoctor(opts: DoctorOptions): Promise<{ ok: boolean; che
     // or report; never let it pass as an ordinary idle member.
     const tools = toolProblemCheck(registry);
     if (tools) checks.push(tools);
-    if (registry.length && isLoopbackAddr(opts.base)) {
+    // A loopback URL can be an explicit SSH forward; only interpret local paths for a verified Home.
+    if (registry.length && opts.verifyHome && isLoopbackAddr(opts.base)) {
       const dirs = rosters.map((roster) => roster.rosterDir);
       if (identityRosterDir) dirs.push(identityRosterDir);
       const unbound = unboundRosterMatcher(dirs, daemonInfo.host)?.(registry);

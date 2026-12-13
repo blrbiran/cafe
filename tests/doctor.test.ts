@@ -6,6 +6,7 @@ import { delimiter, join, resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { identity, startDaemon, useCleanup, tempDir, waitFor } from "./helpers.ts";
 import { doctorSummary, runDoctor } from "../packages/cli/src/doctor.ts";
+import { homeId } from "../packages/daemon/src/config.ts";
 
 const BIN = resolve(import.meta.dirname, "../packages/cli/bin/cafe.js");
 const cleanup = useCleanup();
@@ -75,6 +76,7 @@ describe("cafe doctor", () => {
   it.each([
     { base: "http://127.0.0.1:4777", synced: true, local: true },
     { base: "http://127.0.0.1:4777", synced: false, local: true },
+    { base: "http://127.0.0.1:14777", synced: true, local: false },
     { base: "https://remote.invalid:4777", synced: true, local: false },
   ])("diagnoses legacy unbound sessions at $base (synced: $synced) (#341)", async ({ base, synced, local }) => {
     const home = tempDir(cleanup, "cafe-doc-unbound-");
@@ -94,7 +96,7 @@ describe("cafe doctor", () => {
       aliases: [], legacyAliases: [],
     };
     const responses: Record<string, unknown> = {
-      "/api/health": { host: "test-box", isRoot: true, protocolVersion: PROTOCOL_VERSION },
+      "/api/health": { host: "test-box", homeId: homeId(home), isRoot: true, protocolVersion: PROTOCOL_VERSION },
       "/api/team-rosters": synced ? [{ rosterDir: alias, team: "lab", channel: "lab", members: [], file: { state: "matches" } }] : [],
       "/api/agents": [
         entry,
@@ -112,7 +114,7 @@ describe("cafe doctor", () => {
     vi.stubEnv("PATH", "");
     cleanup.push(() => vi.unstubAllEnvs());
 
-    const result = await runDoctor({ base, home, userHome: home, cwd: synced ? home : roster, fetchImpl });
+    const result = await runDoctor({ base, home, userHome: home, verifyHome: local ? home : undefined, cwd: synced ? home : roster, fetchImpl });
 
     expect(result.ok).toBe(true);
     expect(fetchImpl.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
