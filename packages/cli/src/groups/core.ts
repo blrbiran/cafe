@@ -4,7 +4,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { Command } from "commander";
-import { afterCancelEventIds, waitingText, cancelWaitingLines, recordedAddresses, SUBTHREAD_REPLY_CHARS, type AgentRecord, type DaemonRecord, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import { afterCancelEventIds, waitingText, cancelWaitingLines, isOpenStatus, recordedAddresses, SUBTHREAD_REPLY_CHARS, type AgentRecord, type DaemonRecord, type RoutingHint, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { CafeSseDecoder } from "@cafe/protocol/sse";
 import { cafeHome, loadConfig, saveConfig, setConfigValue } from "../../../daemon/src/config.ts";
 import { formatRoutingStats, type RoutingStats } from "../../../daemon/src/routing-stats.ts";
@@ -21,6 +21,19 @@ import { AFTER_CANCEL, api, cancelOrder, daemonRequest, describe, ensureDaemon, 
 
 function pendingResultNote(threadId: string, orderId: string): string {
   return `… no result yet for Order ${orderId}; the member can report it later\nnext: cafe wait ${threadId} --order ${orderId}`;
+}
+
+function orderWaitingLines(agents: Iterable<AgentRecord>, threadId: string, orderId: string, status: ThreadMeta["status"] | undefined): string[] {
+  if (!status || !isOpenStatus(status)) return [];
+  const lines: string[] = [];
+  for (const agent of agents) {
+    const waiting = agent.waitingFor;
+    if (agent.status !== "busy" || waiting?.threadId !== threadId || waiting.orderId !== orderId) continue;
+    const active = agent.activeOrders?.some((order) => order.threadId === threadId && order.orderId === orderId)
+      ?? (agent.activeThreadId === threadId && agent.activeOrderId === orderId);
+    if (active) lines.push(`Last reported: ${waitingText(agent.address, { since: waiting.since })}`);
+  }
+  return lines;
 }
 
 /** Round 92 (#319 v9 E2): the `core` commands, registered by main.ts in their original order. */
@@ -345,6 +358,7 @@ program
     }
     if (o.order) {
       const result = await api<{
+        status?: ThreadMeta["status"];
         taskStatus?: ThreadMeta["taskStatus"];
         resultPending?: true;
         linkedOpen?: number;
@@ -364,6 +378,7 @@ program
         // r55 (#291): what was asked, whole, above its answers.
         ...(result.order ? [`${result.order.from}: ${result.order.body}`] : []),
         `task status: ${taskStatus ?? "none"}`,
+        ...orderWaitingLines(agents.values(), id, o.order, result.status),
         ...(closeNote ? [closeNote] : []),
         ...(result.finalReplyAt !== undefined ? [`final reply: ${new Date(result.finalReplyAt).toISOString()}`] : []),
         ...replies.flatMap((reply) => ["", `## ${reply.address ?? reply.agentId}${reply.source === "operator" ? " (operator override)" : ""}${reply.eventId ? ` [reply ${reply.eventId}]` : ""}`, reply.text]),
@@ -428,6 +443,7 @@ program
       ...(targets ? [targets] : []),
       ...(delegation ? [delegation.replace("<id>", id)] : []),
       ...(taskStatus && !repeatsOrderStatus ? [`task status: ${taskStatus}`] : []),
+      ...orderWaitingLines(agents.values(), id, orderId, status),
       ...att,
       ...history,
       ...(t.hasMore && t.events.length ? [`Older events remain. Run:\n  cafe thread ${id} --before ${t.events[0]!.eventId}`] : []),

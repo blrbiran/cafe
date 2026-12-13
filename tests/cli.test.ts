@@ -906,6 +906,60 @@ describe("daemon API errors", () => {
   });
 });
 
+describe("cafe thread last-reported terminal wait (#293)", () => {
+  it("uses the current and exact Order IDs without presenting registry evidence as live", async () => {
+    const http = await import("node:http");
+    const active = { threadId: "t1", orderId: "o2" };
+    const busy = {
+      status: "busy", activeOrders: [active], activeThreadId: "t1", activeOrderId: "o2",
+      waitingFor: { ...active, kind: "select", since: 10, title: "private question" },
+    };
+    const agents = [
+      { ...busy, agentId: "omp", address: "omp#1@stub" },
+      { ...busy, agentId: "remote", host: "remote", address: "pi#1@remote" },
+      { ...busy, agentId: "legacy", address: "legacy#1@stub", activeOrders: undefined },
+      { ...busy, agentId: "empty", address: "empty#1@stub", activeOrders: [] },
+      { ...busy, agentId: "other", address: "other#1@stub", activeOrders: [{ threadId: "t1", orderId: "o1" }] },
+      { ...busy, agentId: "offline", address: "offline#1@stub", status: "offline" },
+      { ...busy, agentId: "untied", address: "untied#1@stub", waitingFor: { kind: "select", since: 11 } },
+      { ...busy, agentId: "closed", address: "closed#1@stub", activeOrders: [{ threadId: "t1", orderId: "o1" }], waitingFor: { ...busy.waitingFor, orderId: "o1" } },
+    ];
+    const meta = { ...active, status: "working", from: { address: "caller" }, summary: "ask", replies: [], declines: [] };
+    const server = http.createServer((req, res) => {
+      const url = req.url;
+      if (url === "/api/agents") return res.end(JSON.stringify(agents));
+      if (url === "/api/threads/t1") return res.end(JSON.stringify({ meta, events: [] }));
+      if (url === "/api/threads/t1/result?orderId=o2") return res.end(JSON.stringify({ status: "working" }));
+      if (url === "/api/threads/t1/result?orderId=o1") return res.end(JSON.stringify({ status: "done" }));
+      if (url === "/api/threads/t1/result?orderId=old-api") return res.end("{}");
+      res.writeHead(404).end("{}");
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    cleanup.push(() => new Promise<void>((r) => server.close(() => r())));
+    const addr = `127.0.0.1:${(server.address() as { port: number }).port}`;
+    const h = home();
+    for (const options of [[], ["--order", "o2"]]) {
+      const result = await cafeAsync(h, addr, "thread", "t1", ...options);
+      expect(result.status, result.stderr).toBe(0);
+      const waits = result.stdout.split("\n").filter((line) => line.includes("is waiting for an answer"));
+      expect(waits.map((line) => line.split(" (since")[0])).toEqual([
+        "Last reported: omp#1@stub is waiting for an answer in its terminal",
+        "Last reported: pi#1@remote is waiting for an answer in its terminal",
+        "Last reported: legacy#1@stub is waiting for an answer in its terminal",
+      ]);
+      expect(result.stdout).not.toContain("private question");
+    }
+    for (const orderId of ["o1", "old-api"]) {
+      const result = await cafeAsync(h, addr, "thread", "t1", "--order", orderId);
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).not.toContain("Last reported:");
+    }
+    const json = await cafeAsync(h, addr, "--json", "thread", "t1", "--order", "o2");
+    expect(json.status, json.stderr).toBe(0);
+    expect(JSON.parse(json.stdout)).toEqual({ ...active, taskStatus: null, replies: [], reports: [] });
+  });
+});
+
 describe("cafe wait cancellation is honest (#60)", () => {
   /** A daemon stub: health answers, the stream hangs once, the cancel call fails its way. */
   async function stubDaemon(cancelFails: boolean, cancelResponse: object = {}) {
