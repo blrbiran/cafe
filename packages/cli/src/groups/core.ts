@@ -19,6 +19,8 @@ import { formatThreadRow, mirrorText } from "../thread-row.ts";
 import { formatApiError } from "../errors.ts";
 import { orderCloseNote } from "../order-close-note.ts";
 
+import type { OrderFailurePreview } from "@cafe/protocol/views";
+import { failureGapNote } from "../order-failures.ts";
 import { AFTER_CANCEL, api, cancelOrder, daemonRequest, describe, ensureDaemon, jsonOut, localOperatorKey, out, time } from "../context.ts";
 
 function pendingResultNote(threadId: string, orderId: string): string {
@@ -368,13 +370,14 @@ program
         replies?: Array<{ agentId: string; address?: string; eventId?: string; text: string; at: number; final: true; source?: string }>;
         reports?: Array<{ agentId: string; text: string }>;
         order?: { from: string; body: string };
-      } & LinkedTaskEvidence>(`/api/threads/${encodeURIComponent(id)}/result?orderId=${encodeURIComponent(o.order)}`);
+      } & LinkedTaskEvidence & OrderFailurePreview>(`/api/threads/${encodeURIComponent(id)}/result?orderId=${encodeURIComponent(o.order)}`);
       const replies = result.replies ?? [];
       const reports = result.reports ?? [];
       const agents = new Map((await api<AgentRecord[]>("/api/agents")).map((agent) => [agent.agentId, agent]));
       const taskStatus = result.taskStatus ?? null;
       // #336: a close-time count is historical evidence about this Order, not today's progress.
       const closeNote = orderCloseNote(result.linkedOpen);
+      const failureNote = failureGapNote(result.failuresPartial);
       const lines = [
         `Order ${o.order}`,
         // r55 (#291): what was asked, whole, above its answers.
@@ -383,6 +386,8 @@ program
         ...orderWaitingLines(agents.values(), id, o.order, result.status),
         ...(closeNote ? [closeNote] : []),
         ...linkedTaskEvidenceLines(result),
+        ...(result.failures ?? []).map((event) => describe({ event }, agents)),
+        ...(failureNote ? [failureNote] : []),
         ...(result.finalReplyAt !== undefined ? [`final reply: ${new Date(result.finalReplyAt).toISOString()}`] : []),
         ...replies.flatMap((reply) => ["", `## ${reply.address ?? reply.agentId}${reply.source === "operator" ? " (operator override)" : ""}${reply.eventId ? ` [reply ${reply.eventId}]` : ""}`, reply.text]),
         ...reports.flatMap((report) => ["", `## ${agents.get(report.agentId)?.address ?? report.agentId} (result report)`, report.text]),
@@ -398,6 +403,8 @@ program
         ...(result.children ? { children: result.children } : {}),
         ...(result.childrenPartial ? { childrenPartial: true } : {}),
         ...(result.finalReplyAt !== undefined ? { finalReplyAt: result.finalReplyAt } : {}),
+        ...(result.failures?.length ? { failures: result.failures } : {}),
+        ...(result.failuresPartial ? { failuresPartial: true } : {}),
         replies,
         reports,
       });

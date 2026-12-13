@@ -4,7 +4,9 @@ import { createInterface } from "node:readline";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { DEFAULT_THREAD_PAGE } from "@cafe/protocol";
+import { runCafe } from "./cli-runner.ts";
 import { keepAlive } from "@cafe/protocol/client";
 import { randomUUID } from "node:crypto";
 import { runMcp } from "../packages/cli/src/mcp.ts";
@@ -179,6 +181,86 @@ describe("cafe mcp", () => {
     expect(original.text).toContain("slow answer to think");
     expect(original.text).toContain("claimed relay (unverified): codex@root");
     expect(original.text).not.toContain("another-client@root");
+  });
+
+  it("reads failures from the selected Order after two failed turns (#347)", async () => {
+    const { base, root } = await network();
+    const moduleFailure = "model_error (module load failure); the raw error is in the runtime log";
+    const laterFailure = "model_error (network failure reaching the provider)";
+    const worker = await barista(root.addr, identity("worker"), async (h) => {
+      await h.ack();
+      await h.decline(h.order.turn === 1 ? moduleFailure : laterFailure, {
+        unavailable: true, ...(h.order.turn === 2 ? { started: true } : {}),
+      });
+    });
+    cleanup.push(() => worker.client.close());
+    const m = mcpClient(base);
+    const first = await m.call("cafe_ask", { question: "first turn", to: "worker" });
+    expect(first.isError).toBe(true);
+    const threadId = /^threadId: (\S+)$/m.exec(first.text)![1]!;
+    const orderId = /^orderId: (\S+)$/m.exec(first.text)![1]!;
+    const file = root.daemon.thread(threadId)!.meta.file;
+    const decline = root.daemon.store.readOrderEvents(file, orderId).find(({ event }) => event.type === "order.declined")!;
+    const { originHost: _host, originSeq: _seq, ...original } = decline;
+    const repeatedId = randomUUID();
+    root.daemon.store.appendEvent(file, { ...original, eventId: repeatedId });
+    const occurrences = (text: string) => text.split(moduleFailure).length - 1;
+    expect.soft(occurrences(first.text)).toBe(1);
+    // The bounded stream stops at the close and has only the first of these same-text events.
+    const recent = await m.call("cafe_wait", { threadId, orderId });
+    expect.soft(occurrences(recent.text)).toBe(2);
+
+    const second = await m.call("cafe_ask", { question: "second turn", threadId, to: "worker" });
+    expect(second.isError).toBe(true);
+    const secondId = /^orderId: (\S+)$/m.exec(second.text)![1]!;
+    root.daemon.store.group(() => {
+      for (let i = 0; i < DEFAULT_THREAD_PAGE; i++) {
+        root.daemon.store.appendEvent(file, {
+          eventId: randomUUID(), threadId, orderId: secondId, host: "root", at: Date.now(),
+          event: { type: "order.replied", agentId: worker.rec.agentId, text: "later turn history", final: false },
+        });
+      }
+    });
+    const page = root.daemon.thread(threadId)!.events;
+    expect(page).toHaveLength(DEFAULT_THREAD_PAGE);
+    expect(page.every(({ orderId, event }) => orderId === secondId && event.type === "order.replied")).toBe(true);
+
+    const read = vi.spyOn(root.daemon.store, "readOrderEvents");
+    const old = await m.call("cafe_wait", { threadId, orderId });
+    expect(old.isError).toBe(true);
+    expect.soft(occurrences(old.text)).toBe(2);
+    expect(old.text).not.toContain(laterFailure);
+    expect(old.text).not.toMatch(/not started|it had started/);
+    expect(read).toHaveBeenCalledExactlyOnceWith(file, orderId);
+    read.mockRestore();
+
+    const latest = await m.call("cafe_wait", { threadId, orderId: secondId });
+    expect(latest.isError).toBe(true);
+    expect(latest.text).toContain(`${laterFailure} (it had started before it stopped: review the thread before sending it again)`);
+    expect(latest.text).not.toContain(moduleFailure);
+
+    const opts = { home: root.home, addr: root.addr };
+    const [plain, json, waited, waitedJson] = await Promise.all([
+      runCafe(["thread", threadId, "--order", orderId], opts),
+      runCafe(["--json", "thread", threadId, "--order", orderId], opts),
+      runCafe(["wait", threadId, "--order", orderId], opts),
+      runCafe(["--json", "wait", threadId, "--order", orderId], opts),
+    ]);
+    expect(waited.status, waited.stderr).toBe(1);
+    expect.soft(occurrences(waited.stdout)).toBe(2);
+    expect(waited.stdout).not.toContain(laterFailure);
+    expect(waitedJson.status, waitedJson.stderr).toBe(1);
+    expect.soft(JSON.parse(waitedJson.stdout).failures).toEqual(JSON.parse(json.stdout).failures);
+    expect(plain.status, plain.stderr).toBe(0);
+    expect.soft(occurrences(plain.stdout)).toBe(2);
+    expect(plain.stdout).not.toContain(laterFailure);
+    expect(plain.stdout).not.toMatch(/not started|it had started/);
+    expect(json.status, json.stderr).toBe(0);
+    const result = JSON.parse(json.stdout);
+    expect(result).toMatchObject({ threadId, orderId, order: { body: "first turn" }, replies: [], reports: [] });
+    expect.soft(result.failures).toEqual([decline.eventId, repeatedId].map((eventId) => ({
+      type: "order.declined", agentId: worker.rec.agentId, reason: moduleFailure, unavailable: true, at: decline.at, eventId,
+    })));
   });
 
   it("shows an existing result report when waiting on a closed Order", async () => {

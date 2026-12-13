@@ -1,6 +1,8 @@
 import { orderReplyView, type AgentRecord, type RoutingDecision, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
 import { awaitingReport as sharedAwaitingReport, followOrder, linkedTaskEvidenceLines, stepReportGrace, workFinished, type LinkedTaskEvidence } from "@cafe/protocol/order-wait";
 import { orderCloseNote } from "./order-close-note.ts";
+import type { OrderFailurePreview } from "@cafe/protocol/views";
+import { failureGapNote, unseenFailures } from "./order-failures.ts";
 
 /**
  * Everything `follow()` touches outside its own logic. The CLI passes the real implementations;
@@ -12,7 +14,7 @@ export interface FollowDeps {
   /** The raw streaming request (SSE). It must NOT add `redirect: "error"` (#258). */
   stream(path: string, init: RequestInit): Promise<Response>;
   /** Rendering of one Thread event for a person; undefined when the event is not shown. */
-  describe(env: ThreadEnvelope, agents: Map<string, AgentRecord>): string | undefined;
+  describe(env: Pick<ThreadEnvelope, "event">, agents: Map<string, AgentRecord>): string | undefined;
   jsonOut: boolean;
   log(line: string): void;
   logError(line: string): void;
@@ -302,6 +304,7 @@ async function followStream(
   // The Order whose close ends this follow: explicit --order, else the Thread's latest name.
   const targetOrderId = opts.orderId ?? detail?.meta.orderId;
   const repliesByOrder = new Map<string, unknown[]>();
+  const seenFailures = new Set<string>();
   state.currentOrderId = detail?.meta.orderId;
   const stopWatching = watchClarifications(threadId, opts, deps, state, signal, detail?.meta.orderId);
   try {
@@ -336,7 +339,10 @@ async function followStream(
       }
       if (!deps.jsonOut && !opts.quiet && env.event.type !== "order.closed") {
         const line = deps.describe(env, agents);
-        if (line) deps.log(line);
+        if (line) {
+          deps.log(line);
+          if (env.event.type === "order.failed" || env.event.type === "order.declined") seenFailures.add(env.eventId);
+        }
       }
     }
   } finally {
@@ -353,7 +359,7 @@ async function followStream(
     // #294: a withdrawn or expired clarification is not waiting for anyone; never offer its `cafe answer`.
     const pending = linked.filter((c) => (c.clarification ? c.turns === 1 && c.clarification.state !== "expired" : ["routing", "delivering", "working"].includes(c.status)));
     const result = closed && selectedOrder
-      ? await deps.api<{ taskStatus?: ThreadMeta["taskStatus"]; reports: { agentId: string; text: string }[]; resultPending?: true } & LinkedTaskEvidence>(
+      ? await deps.api<{ taskStatus?: ThreadMeta["taskStatus"]; reports: { agentId: string; text: string }[]; resultPending?: true } & LinkedTaskEvidence & OrderFailurePreview>(
         `/api/threads/${encodeURIComponent(threadId)}/result?orderId=${encodeURIComponent(selectedOrder)}`,
       ).catch(() => undefined)
       : undefined;
@@ -418,9 +424,16 @@ async function followStream(
     ...(opts.decision ? { decision: opts.decision } : {}), replies, ...(reports.length ? { reports } : {}),
     ...(pending.length ? { pending } : {}), ...(taskStatus ? { taskStatus } : {}),
     ...(result?.children ? { children: result.children } : {}), ...(result?.childrenPartial ? { childrenPartial: true } : {}),
+    ...(result?.failures ? { failures: result.failures } : {}), ...(result?.failuresPartial ? { failuresPartial: true } : {}),
     ...(result?.resultPending ? { resultPending: true } : {}), ...(opts.warnings?.length ? { warnings: opts.warnings } : {}),
   }, null, 2));
   else if (!opts.quiet) {
+    for (const failure of unseenFailures(result?.failures, seenFailures)) {
+      const line = deps.describe({ event: failure }, agents);
+      if (line) deps.log(line);
+    }
+    const partial = failureGapNote(result?.failuresPartial);
+    if (partial) deps.log(partial);
     for (const report of reports) deps.log(`\n## ${report.from} (result report)\n${report.text}\n`);
     for (const line of linkedTaskEvidenceLines(result)) deps.log(line);
     // #336: the terminal status is unchanged; a positive close-time count is appended as historical

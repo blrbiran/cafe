@@ -76,6 +76,34 @@ describe("projectOrderResult", () => {
     expect(projectOrderResult(args([env("order", at, { type: "order.reported", agentId: "w", text: "x" })])).result).not.toHaveProperty("order");
   });
 
+  it("retains exact failures and declines as distinct journal facts (#347)", () => {
+    const failure = { type: "order.failed", reason: "deadline" } as const;
+    const decline = { type: "order.declined", agentId: "w", reason: "model_error (module load failure)", unavailable: true } as const;
+    const events = [
+      env("order", at, decline, "decline-1"),
+      env("order", at + 1, { ...decline, started: false }, "decline-2"),
+      env("order", at + 2, failure, "fail-1"),
+      env("order", at + 3, { ...decline, skipped: true }, "skip"),
+      env("later", at + 4, failure, "fail-other"),
+    ];
+    const { result } = projectOrderResult(args(events));
+    expect(result).toHaveProperty("failures", [
+      { ...decline, at, eventId: "decline-1" },
+      { ...decline, started: false, at: at + 1, eventId: "decline-2" },
+      { ...failure, at: at + 2, eventId: "fail-1" },
+    ]);
+  });
+
+  it("bounds the exact failure preview, keeps newest event IDs, and says what was omitted", () => {
+    const events = Array.from({ length: 40 }, (_, i) => env("order", at + i,
+      { type: "order.failed", reason: i === 39 ? "x".repeat(5000) : "timeout" }, `failure-${i}`));
+    const { result } = projectOrderResult(args(events));
+    expect(result).toHaveProperty("failuresPartial", true);
+    expect(result.failures).toHaveLength(32);
+    expect(result.failures?.[0]?.eventId).toBe("failure-8");
+    expect(result.failures?.at(-1)).toMatchObject({ eventId: "failure-39", reason: `${"x".repeat(1024)}…` });
+  });
+
   it("carries only the exact Order's close-time linkedOpen", () => {
     const events = [
       env("order", at, { type: "order.closed", status: "done", linkedOpen: 1 }),
@@ -87,6 +115,11 @@ describe("projectOrderResult", () => {
       .not.toHaveProperty("linkedOpen");
     expect(projectOrderResult(args([env("order", at, { type: "order.replied", agentId: "w", final: true, text: "done" })])).result)
       .not.toHaveProperty("linkedOpen");
+  });
+
+  it("omits failures when the exact window recorded none (#347)", () => {
+    expect(projectOrderResult(args([env("order", at, { type: "order.replied", agentId: "w", final: true, text: "done" })])).result)
+      .not.toHaveProperty("failures");
   });
 
   it("derives taskStatus from the children callback, exactly as the Thread reducer would", () => {

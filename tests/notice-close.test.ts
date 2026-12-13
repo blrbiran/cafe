@@ -1,6 +1,30 @@
 import { randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { barista, identity, startDaemon, waitFor } from "./helpers.js";
+import { barista, customer, identity, startDaemon, waitFor } from "./helpers.js";
+
+it("points busy Notice senders to the exact running Order without replacing it (#392)", async () => {
+  const d = await startDaemon("notice-busy", { mode: "root" });
+  try {
+    const worker = await barista(d.addr, identity("worker"), (handle) => handle.ack());
+    const asker = await customer(d.addr);
+    try {
+      const first = await asker.ask({ body: "keep working", to: "worker" });
+      const followUp = { body: "heads up", threadId: first.threadId };
+      await expect(asker.ask({ ...followUp, kind: "notice" })).rejects.toMatchObject({
+        code: "thread_busy",
+        message: expect.stringContaining(`cafe thread ${first.threadId} --order ${first.orderId}`),
+      });
+      await expect(asker.ask(followUp)).rejects.toMatchObject({ code: "thread_busy", message: expect.stringContaining("cafe cancel") });
+      expect(d.daemon.thread(first.threadId)?.meta.orderId).toBe(first.orderId);
+      expect(d.daemon.closingEvent(first.threadId, first.orderId)).toBeUndefined();
+    } finally {
+      asker.close();
+      worker.client.close();
+    }
+  } finally {
+    await d.stop();
+  }
+});
 
 // #159: a notice with a fast answer used to idle until the (long) broadcast deadline.
 // Once every target is terminal it should close immediately.

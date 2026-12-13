@@ -2,11 +2,13 @@ import { uploadAttachment } from "@cafe/protocol/artifacts";
 import type { OrderResultReply } from "@cafe/protocol/client";
 import { createInterface } from "node:readline";
 import { randomBytes } from "node:crypto";
-import { cancelWaitingLines, declineStartedNote, orderReplyView, type AgentRecord, type Attachment, type CancelResult, type ThreadMeta } from "@cafe/protocol";
+import { cancelWaitingLines, orderReplyView, type AgentRecord, type Attachment, type CancelResult, type ThreadMeta } from "@cafe/protocol";
 import { callerCredentialTransport } from "@cafe/protocol/urls";
 import { protocolMismatch } from "@cafe/protocol/version";
 import { awaitingReport as sharedAwaitingReport, followOrder, linkedTaskEvidenceLines, stepReportGrace, type LinkedTaskEvidence } from "@cafe/protocol/order-wait";
 import type { DaemonRequest } from "./daemon-http.ts";
+import type { OrderFailurePreview } from "@cafe/protocol/views";
+import { failureGapNote, failureNote, unseenFailures } from "./order-failures.ts";
 
 /** Below Claude Code's 2-minute auto-background and Codex's 300 s tool timeout (v3-1 Q77). */
 export const MAX_WAIT_S = 100;
@@ -182,6 +184,7 @@ export function runMcp(opts: McpOptions): Promise<void> {
     const who = (id?: string) => (id ? (agents.get(id) ?? id) : "?");
     const replies: { eventId?: string; from: string; text: string; final: boolean; source?: string }[] = [];
     const notes: string[] = [];
+    const streamedFailureIds = new Set<string>();
     let status: string | undefined;
     let received = false;
     let sawCreation = false;
@@ -213,9 +216,10 @@ export function runMcp(opts: McpOptions): Promise<void> {
           }
         } else if (e.type === "order.acked") received = true;
         else if (reply) replies.push({ eventId: env.eventId, from: who(reply.agentId), text: reply.text, final: reply.final, ...(reply.source ? { source: reply.source } : {}) });
-        else if (e.type === "order.declined") notes.push(e.skipped ? `${who(e.agentId)} did not answer before the deadline` : `${who(e.agentId)} declined: ${e.reason}${declineStartedNote(e)}`);
-        else if (e.type === "order.failed") notes.push(`${e.agentId ? who(e.agentId) : "the question"} failed: ${e.reason}`);
-        else if (e.type === "order.cancelled") notes.push(`cancelled by ${e.by}`);
+        else if (e.type === "order.declined" || e.type === "order.failed") {
+          notes.push(failureNote(e, who));
+          streamedFailureIds.add(env.eventId);
+        } else if (e.type === "order.cancelled") notes.push(`cancelled by ${e.by}`);
         else if (e.type === "order.closed") status = e.status;
       }
     } catch (err) {
@@ -230,7 +234,7 @@ export function runMcp(opts: McpOptions): Promise<void> {
       replies?: OrderResultReply[];
       order?: { unverifiedRelay?: string };
       resultPending?: true;
-    } & LinkedTaskEvidence>(
+    } & LinkedTaskEvidence & OrderFailurePreview>(
       `/api/threads/${encodeURIComponent(threadId)}/result?orderId=${encodeURIComponent(orderId)}`,
     ).catch(() => undefined);
     // #120: a front door closes its Order once it has delegated; the answer the caller wants is the
@@ -260,6 +264,9 @@ export function runMcp(opts: McpOptions): Promise<void> {
     if (unverifiedRelay) lines.push(`claimed relay (unverified): ${unverifiedRelay}`);
     for (const r of replies) lines.push("", `## ${r.source === "operator" ? `operator override for ${r.from}` : r.from}${r.final ? "" : " (progress)"}`, r.text);
     for (const r of result?.reports ?? []) lines.push("", `## ${who(r.agentId)} (result report)`, r.text);
+    for (const failure of unseenFailures(result?.failures, streamedFailureIds)) notes.push(failureNote(failure, who));
+    const partial = failureGapNote(result?.failuresPartial);
+    if (partial) notes.push(partial);
     notes.push(...linkedTaskEvidenceLines(result));
     if (notes.length) lines.push("", ...notes);
     const waitInstruction = `Call cafe_wait with threadId "${threadId}" and orderId "${orderId}"`;

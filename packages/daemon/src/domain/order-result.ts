@@ -1,4 +1,26 @@
 import { linkedChildOutcome, orderReplyView, projectTaskStatus, type ChildFact, type ThreadEnvelope, type ThreadMeta } from "@cafe/protocol";
+import type { OrderFailureEvidence, OrderFailurePreview } from "@cafe/protocol/views";
+
+const FAILURE_LIMIT = 32;
+const FAILURE_REASON_LIMIT = 1024;
+
+function failurePreview(events: readonly ThreadEnvelope[], threadId: string, orderId: string): OrderFailurePreview {
+  const failures: OrderFailureEvidence[] = [];
+  let partial = false;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const { threadId: t, orderId: o, event, eventId, at } = events[i]!;
+    if (t !== threadId || o !== orderId || (event.type !== "order.failed" && (event.type !== "order.declined" || event.skipped))) continue;
+    if (failures.length === FAILURE_LIMIT) { partial = true; break; }
+    const clipped = event.reason.length > FAILURE_REASON_LIMIT;
+    partial ||= clipped;
+    const evidence = { eventId, at, reason: clipped ? `${event.reason.slice(0, FAILURE_REASON_LIMIT).replace(/[\uD800-\uDBFF]$/, "")}…` : event.reason,
+      ...(event.unavailable ? { unavailable: true as const } : {}) };
+    if (event.type === "order.failed") failures.push({ ...evidence, type: event.type, ...(event.agentId !== undefined ? { agentId: event.agentId } : {}) });
+    else failures.push({ ...evidence, type: event.type, agentId: event.agentId,
+      ...(event.unavailable && typeof event.started === "boolean" ? { started: event.started } : {}) });
+  }
+  return failures.length ? { failures: failures.reverse(), ...(partial ? { failuresPartial: true as const } : {}) } : {};
+}
 
 /** The linked children of exactly this Order, in the reader's existing selection and order. */
 export interface OrderResultProjectionArgs {
@@ -81,7 +103,7 @@ export function projectOrderResult(args: OrderResultProjectionArgs) {
   // #336: keep the exact Order's recorded close separate from current task progress.
   const close = events.findLast((env) => env.threadId === threadId && env.orderId === orderId && env.event.type === "order.closed");
   const linkedOpen = close?.event.type === "order.closed" ? close.event.linkedOpen : undefined;
-  const result = { status: meta.status, taskStatus, finalReplyAt, replies, reports, ...(facts.children.length ? { children: facts.children } : {}), ...(childrenPartial ? { childrenPartial: true as const } : {}), ...(resultPending ? { resultPending: true as const } : {}), ...(linkedOpen !== undefined ? { linkedOpen } : {}), ...(order ? { order } : {}) };
+  const result = { status: meta.status, taskStatus, finalReplyAt, replies, reports, ...failurePreview(events, threadId, orderId), ...(facts.children.length ? { children: facts.children } : {}), ...(childrenPartial ? { childrenPartial: true as const } : {}), ...(resultPending ? { resultPending: true as const } : {}), ...(linkedOpen !== undefined ? { linkedOpen } : {}), ...(order ? { order } : {}) };
   const declines = authorized
     ? events.flatMap(({ event }) =>
       event.type === "order.declined" ? [{ agentId: event.agentId, ...args.declineAddress(event.agentId, authorized), reason: event.reason, ...(event.unavailable ? { unavailable: true as const, ...(typeof event.started === "boolean" ? { started: event.started } : {}) } : {}) }] : [])

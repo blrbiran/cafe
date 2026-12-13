@@ -3606,6 +3606,11 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       const tracked = this.tracking.get(prior.orderId);
       const open = tracked?.state.status === "open" && tracked.order.threadId === prior.threadId ? tracked : undefined;
       if (p.replaceOrderId && !open) throw new RpcError("stale_order", "the Order selected for replacement is no longer open");
+      const openElsewhere = !open && isOpenStatus(prior.status) && !this.closingEvent(prior.threadId, prior.orderId);
+      if (p.kind === "notice" && !p.replaceOrderId && (open || openElsewhere)) {
+        const state = open ? "is still open" : "may still be open on its originating Host";
+        throw new RpcError("thread_busy", `the Notice was not sent because the previous question ${state}; check \`cafe thread ${prior.threadId} --order ${prior.orderId}\` and retry after it closes`);
+      }
       if (open && !p.replaceOrderId) {
         throw new RpcError("thread_busy", `the previous question in this thread is still open; wait or run \`cafe cancel ${prior.threadId}\``);
       }
@@ -3617,7 +3622,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
             : this.ownsCancellation(open.order, ownerKey);
         if (!ownsOpen || open.order.from.host !== this.host) throw new RpcError("not_order_owner", "only the requester can replace this Order");
         replacing = open;
-      } else if (isOpenStatus(prior.status) && !this.closingEvent(prior.threadId, prior.orderId)) {
+      } else if (openElsewhere) {
         throw new RpcError("thread_busy", `the previous Order may still be open on its originating Host; verify or cancel it there before following up`);
       }
     }
