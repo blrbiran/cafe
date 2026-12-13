@@ -51,9 +51,9 @@ describe("routing eval (rules)", () => {
     for (const [i, row] of after.entries()) {
       const { q, clear } = row.fixture;
       if (clear) expect(row.actual, q).toEqual(before[i]!.actual);
-      // Mobile's decline of a question containing "the" moves it behind docs for this zero-match order.
+      // Mobile's decline of a question containing "the" moves billing ahead for this zero-match order.
       const expected = q === "what is the meaning of life"
-        ? { mode: "multicast", deliveries: ["id-billing", "id-db", "id-docs"].map((id) => [id, q]) }
+        ? { mode: "unicast", deliveries: [["id-billing", q]] }
         : row.expected;
       expect(row.actual, q).toEqual(expected);
     }

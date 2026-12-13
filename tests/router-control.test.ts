@@ -45,7 +45,8 @@ describe("LlmRouter", () => {
     const complete = vi.fn(async () => "{}");
     const d = await new LlmRouter(complete, new RulesRouter()).decide(input([rec("A", "widgets")]));
     expect(complete).not.toHaveBeenCalled();
-    expect(d).toMatchObject({ mode: "unicast", targets: ["A"], router: "llm" });
+    expect(d).toMatchObject({ mode: "unicast", targets: ["A"], router: "llm", reason: expect.stringContaining("no model call") });
+    expect(d.confidence).toBeLessThan(0.5);
   });
 
   it("falls back to rules when the model does not answer before the timeout", async () => {
@@ -244,9 +245,9 @@ describe("LlmRouter output policy (#39)", () => {
     expect(d.downgraded).toBeUndefined();
   });
 
-  it("falls back to bounded delivery for an unfamiliar request if the model fails", async () => {
+  it("tries one member for an unfamiliar request if the model fails", async () => {
     const d = await new LlmRouter(async () => "invalid JSON").decide({ order: { ...order, body: "库连不上了" }, candidates: three });
-    expect(d).toMatchObject({ router: "rules", targets: ["A", "B", "C"], llmError: expect.any(String) });
+    expect(d).toMatchObject({ router: "rules", targets: ["A"], candidates: [], llmError: expect.stringMatching(/invalid JSON/) });
   });
 
   it("refreshes the model prompt when legacy activity reaches capacity", async () => {

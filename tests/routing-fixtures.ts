@@ -49,8 +49,8 @@ export function routingOutcome(c: EvalCase, decision: RoutingDecision, model = f
   return { expected, actual, pass: JSON.stringify(actual) === JSON.stringify(expected) };
 }
 
-// The baseline roster order puts mobile, billing and db first among idle, zero-signal candidates.
-const fallback = ["mobile", "billing", "db"];
+// The first available fixture receives unmatched requests once.
+const fallback = ["mobile"];
 
 export const EVAL_CASES: EvalCase[] = [
   { q: "the invoice total is wrong after a refund", expect: ["billing"], clear: true },
@@ -112,9 +112,9 @@ export const EVAL_CASES: EvalCase[] = [
   { q: "custom react hooks for forms", expect: ["web"] },
   { q: "which react hooks should we use for data fetching", expect: ["web"] },
   // Unfamiliar requests use bounded fallback.
-  { q: "what is the meaning of life", expect: fallback, mode: "multicast" },
-  { q: "帮我随便看看", expect: fallback, mode: "multicast" },
-  { q: "hello", expect: fallback, mode: "multicast" },
+  { q: "what is the meaning of life", expect: fallback },
+  { q: "帮我随便看看", expect: fallback },
+  { q: "hello", expect: fallback },
 ];
 
 /** Additional offline cases for overlapping duties, morphology and per-target delivery (#39). */
@@ -144,16 +144,16 @@ export const EXTRA_CASES: EvalCase[] = [
   // Ambiguous: separable enough to multicast, but no mechanical two-clause split → shared body.
   { q: "hydration error on the refund page as well as the invoice total being wrong", expect: ["web", "billing"], mode: "multicast" },
   // The model can abstain semantically. Offline rules use the same bounded fallback as other unfamiliar requests.
-  { q: "what is the meaning of life", expect: fallback, mode: "multicast" },
+  { q: "what is the meaning of life", expect: fallback },
   { q: "the invoice total is wrong because of the proration calculation", expect: ["billing"] },
   { q: "the invoice total is wrong because of proration, it started after the CSS hydration change", expect: ["billing"], clear: true },
-  { q: "tell me today's weather in the Alps", expect: fallback, mode: "multicast", llmAbstains: true },
+  { q: "tell me today's weather in the Alps", expect: fallback, llmAbstains: true },
   // Same input, repeated: the LLM run should keep the mode and target set stable.
   { q: "react hooks rerender loop", expect: ["web"] },
   { q: "react hooks rerender loop", expect: ["web"] },
   // CJK shorthand with no matching bigrams follows the same bounded delivery as unfamiliar English.
-  { q: "库连不上了", expect: fallback, mode: "multicast" },
-  { q: "发版流程卡住了", expect: fallback, mode: "multicast" },
+  { q: "库连不上了", expect: fallback },
+  { q: "发版流程卡住了", expect: fallback },
   // A comparison is one task, and must stay one shared body.
   { q: "compare billing and search latency", expect: ["search"] },
 ];

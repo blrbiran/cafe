@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { RulesRouter, TOP_K } from "../packages/daemon/src/router.ts";
+import { RulesRouter } from "../packages/daemon/src/router.ts";
 import { tokenize } from "../packages/daemon/src/hints.ts";
 import { agentRecords, evalOrder } from "./routing-fixtures.ts";
 
@@ -42,12 +42,24 @@ describe("rules routing decisions (#39)", () => {
     expect(d.noOwner).toBeUndefined();
   });
 
-  it.each(["what is the meaning of life", "库连不上了", "发版流程卡住了", "Hi, diagnose foobars", "工具库无法加载"])("keeps bounded fallback for %s", async (body) => {
+  it.each(["what is the meaning of life", "库连不上了", "发版流程卡住了", "Hi, diagnose foobars", "工具库无法加载"])("makes one best-effort delivery for %s", async (body) => {
     const d = await decide(body);
     expect(d.noOwner).toBeUndefined();
-    expect(d.mode).toBe("multicast");
-    expect(d.targets).toEqual(["id-mobile", "id-billing", "id-db"]);
-    expect(d.targets).toHaveLength(TOP_K);
+    expect(d.mode).toBe("unicast");
+    expect(d.targets).toEqual(["id-mobile"]);
+    expect(d.candidates).toEqual([]);
+    expect(d.confidence).toBeLessThan(0.5);
+  });
+
+  it("tries the available member when terse descriptions give no ownership signal", async () => {
+    const records = BARISTAS.slice(0, 2).map((record) => ({ ...record, description: "maintains this project", tags: [] }));
+    const [first, second] = records;
+    const waiting = { ...first!, status: "busy" as const, activeOrders: [{ threadId: "t", orderId: "o" }], concurrency: 1 };
+    const available = { ...second!, status: "idle" as const, activeOrders: [] };
+    const order = evalOrder("Do the usual check");
+    const router = new RulesRouter();
+    await expect(router.decide({ order, candidates: [waiting, available] })).resolves.toMatchObject({ targets: [available.agentId], candidates: [] });
+    await expect(router.decide({ order, candidates: [waiting] })).resolves.toMatchObject({ targets: [waiting.agentId], candidates: [] });
   });
 
   it("broadcasts only when the customer asks everyone", async () => {

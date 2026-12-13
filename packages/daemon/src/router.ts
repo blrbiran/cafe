@@ -90,9 +90,8 @@ export function splitClauses(body: string): [string, string] | undefined {
  *
  * Ranking is (description score, then idle bonus minus history penalty). The
  * penalty is < 1, so history only reorders Baristas that tie on the description.
- * With no strong match, the top-k candidates are asked together (bounded
- * fan-out) instead of broadcasting to everyone; an explicit broadcast still
- * reaches all of them (#39).
+ * With no match, ask one member by availability and history. Only a supported
+ * multi-owner route or an explicit broadcast widens delivery.
  */
 export class RulesRouter implements Router {
   readonly name = "rules" as const;
@@ -189,18 +188,16 @@ export class RulesRouter implements Router {
         ...(demoted.length ? { demoted: demoted.map((s) => s.c.agentId) } : {}),
       };
     }
-    // Sparse descriptions can give real requests a zero score. The fallback remains bounded.
-    const top = scored.slice(0, TOP_K);
-    const leftOut = scored.slice(top.length, top.length + TOP_K);
+    // A sparse description can miss a real request. With no ownership evidence, try only once.
+    const first = scored[0]!;
     return {
-      targets: top.map((s) => s.c.agentId),
-      mode: top.length > 1 ? "multicast" : "unicast",
-      reason: `no keyword match; asking ${top.length} Barista${top.length === 1 ? "" : "s"} by availability and recent history`,
+      targets: [first.c.agentId],
+      mode: "unicast",
+      reason: `no keyword match; asking ${first.c.address} as a best effort based on availability and recent history`,
       router: "rules",
-      candidates: scored.slice(top.length).map((s) => s.c.agentId),
+      candidates: [],
       confidence: 0.3,
-      fanout: top.length,
-      ...(leftOut.length ? { whyNot: leftOut.map((s) => ({ agentId: s.c.agentId, reason: "outside the bounded fallback" })) } : {}),
+      fanout: 1,
     };
   }
 
@@ -430,7 +427,10 @@ export class LlmRouter implements Router {
     }
     if (candidates.length === 0) return this.fallback.decide(input);
     if (candidates.length === 1) {
-      return { targets: [candidates[0]!.agentId], mode: "unicast", reason: "only eligible barista (no model call)", router: "llm", candidates: [], confidence: 1, fanout: 1 };
+      return {
+        targets: [candidates[0]!.agentId], mode: "unicast", reason: "only eligible barista (no model call)",
+        router: "llm", candidates: [], confidence: 0.3, fanout: 1,
+      };
     }
     const prompt = this.modelPrompt(order, candidates, hints);
     // Include the normalization inputs separately: free-form metadata can look like another
