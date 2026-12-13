@@ -161,3 +161,62 @@ describe("channel routing (v4-11)", () => {
   });
 
 });
+describe("channel suggestions follow the caller's own team (#333)", () => {
+  it("lists the caller's roster channel first, not alphabetically", async () => {
+    const d = await startDaemon("ch-prefer", { mode: "root" });
+    cleanup.push(d.stop);
+    const dir = tempDir(cleanup, "cafe-prefer-");
+    const copy = tempDir(cleanup, "cafe-prefer-copy-");
+    const roster = "name: lab\nteam:\n  channel: lab\n  members:\n    - name: lead\n      duty: orchestrator\n";
+    for (const path of [dir, copy]) writeFileSync(join(path, ".cafe"), roster);
+    d.daemon.publishRoster(dir, TeamSpec.parse({ name: "lab", channel: "lab", members: [{ name: "lead", duty: "orchestrator" }, { name: "worker" }] }));
+    const lead = await barista(d.addr, identity("lead", { team: "lab", teamChannel: "lab", member: "lead", channels: ["lab"] }));
+    const worker = await barista(d.addr, identity("worker", { team: "lab", teamChannel: "lab", member: "worker", channels: ["lab"] }));
+    const other = ["aaa", "aab", "aac", "aad", "aae", "aaf"];
+    const peer = await barista(d.addr, identity("peer", { channels: other }));
+    for (const b of [lead, worker, peer]) cleanup.push(() => b.client.close());
+    const ask = async (cwd: string, ...args: string[]) => {
+      const res = await runCafe(["--json", "ask", ...args, "anyone here?"], { addr: d.addr, home: d.home, cwd });
+      expect(res.status).toBe(1);
+      const failure = JSON.parse(res.stdout);
+      expect(failure).toMatchObject({ error: "no_channel_members", message: expect.stringContaining("#default") });
+      return failure.issues.alternatives;
+    };
+    expect(await ask(dir, "--channel", "default")).toEqual(["lab", ...other.slice(0, 4)]);
+    expect(await ask(dir, "--broadcast")).toEqual(["lab", ...other.slice(0, 4)]);
+    const list = await fetch(`http://${d.addr}/api/threads`).then((res) => res.json()) as Array<{ threadId: string }>;
+    expect(list).toHaveLength(2);
+    for (const { threadId } of list) {
+      const events = d.daemon.thread(threadId)!.events;
+      const route = events.flatMap(({ event }) => event.type === "order.created" || event.type === "order.routed" ? [event.decision] : [])
+        .find((decision) => decision?.alternatives);
+      expect(route?.alternatives).toEqual(other.slice(0, 5));
+      expect(route?.targets).toEqual([]);
+    }
+    // An explicit endpoint can still ask, but a different Home does not receive our local hint.
+    const foreignHome = await runCafe(["--json", "ask", "anyone here?"], { addr: d.addr, home: copy, cwd: dir });
+    expect(foreignHome.status).toBe(1);
+    expect(JSON.parse(foreignHome.stdout).issues.alternatives).toEqual(other.slice(0, 5));
+    // An identical .cafe elsewhere is not the authoritative local directory.
+    expect(await ask(copy)).toEqual(other.slice(0, 5));
+    // The original directory with a different team on disk does not advertise the saved team either.
+    writeFileSync(join(dir, ".cafe"), roster.replace("name: lab", "name: new-lab"));
+    expect(await ask(dir)).toEqual(other.slice(0, 5));
+    writeFileSync(join(dir, ".cafe"), roster);
+    lead.client.close();
+    await waitFor(() => (d.daemon.registry.get(lead.rec.agentId)?.status ?? "offline") === "offline");
+    expect(await ask(dir)).toEqual(other.slice(0, 5));
+  });
+
+  it("stays neutral without roster context", async () => {
+    const cleanup = useCleanup();
+    const d = await startDaemon("ch-neutral", { mode: "root" });
+    cleanup.push(d.stop);
+    const peer = await barista(d.addr, identity("peer", { channels: ["aaa-peer"] }));
+    cleanup.push(() => peer.client.close());
+    const c = await customer(d.addr);
+    cleanup.push(() => c.close());
+    const res = await c.ask({ body: "anyone here?" });
+    expect(res.decision.alternatives).toEqual(["aaa-peer"]);
+  });
+});

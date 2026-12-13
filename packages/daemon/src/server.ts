@@ -1004,11 +1004,13 @@ const ROUTES: Route[] = [
     if (typeof ownerKey === "string" && typeof connectorKey === "string") {
       throw new RpcError("bad_request", "send only one caller capability");
     }
+    const hint = req.headers["x-cafe-roster-hint"];
     return send(res, 200, await daemon.createOrder(
       parsed.data,
       undefined,
       typeof ownerKey === "string" ? ownerKey : undefined,
       typeof connectorKey === "string" ? { kind: "connector", credential: connectorKey } : undefined,
+      isLoopback(req) && typeof ownerKey === "string" && typeof hint === "string" && /^[0-9a-f]{64}$/.test(hint) ? hint : undefined,
     ));
   } },
   { method: "POST", path: /^\/api\/threads\/([^/]+)\/clarifications\/([^/]+)\/answer$/, handler: async ({ daemon, req, res }, match) => {

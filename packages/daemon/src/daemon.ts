@@ -1,5 +1,5 @@
 import { batchedFrames } from "./net/batched-socket.ts";
-import { broadcastDecision, channelFailure, emptyRouterDecision, escalationDecision, frontDoorDecision } from "./orders/routing.ts";
+import { broadcastDecision, channelFailure, emptyRouterDecision, escalationDecision, frontDoorDecision, withChannelAlternatives } from "./orders/routing.ts";
 import { EventEmitter } from "node:events";
 import { Agent as HttpsAgent } from "node:https";
 import { createHash, randomBytes, timingSafeEqual, X509Certificate } from "node:crypto";
@@ -52,7 +52,7 @@ import { releaseRosterPins, rosterKey as rosterKeyOf } from "./teams/roster-stor
 import { RosterBook } from "./services/roster-book.ts";
 import { RootAddresses } from "./services/root-addresses.ts";
 import { LinkTable } from "./services/link-table.ts";
-import { memberLaunchHash } from "@cafe/protocol/cafe-file";
+import { memberLaunchHash, rosterSuggestionKey } from "@cafe/protocol/cafe-file";
 import {
   ACK_TIMEOUT_MS,
   AgentIdentity,
@@ -3423,6 +3423,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     peer?: Peer,
     ownerKey?: string,
     caller?: { kind: "human" | "connector"; credential: string },
+    localRosterHint?: string,
   ): Promise<CreatedOrder> {
     if (this.recoveringOrders) throw new RpcError("not_ready", "the daemon is recovering Orders; retry shortly");
     const principal = this.resolveCallerPrincipal(peer, ownerKey, caller);
@@ -3430,7 +3431,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       throw new RpcError("caller_identity_required", "the supplied caller credential is invalid or is not provisioned on this Host");
     }
     const key = p.idempotencyKey;
-    if (!key) return this.createOrderInner(p, peer, ownerKey, principal);
+    if (!key) return this.createOrderInner(p, peer, ownerKey, principal, localRosterHint);
     if (!principal) throw new RpcError("caller_identity_required", "an authenticated caller is required for idempotency");
     const now = Date.now();
     this.pruneIdempotent(now);
@@ -3445,6 +3446,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
     const entry: IdempotentOrder = { at: now, expiresAt: now + IDEMPOTENCY_WINDOW_MS, requestHash };
     this.idempotentOrders.set(scopedKey, entry);
+    // Idempotent responses are shared across requests. Never cache a request-local display hint.
     entry.pending = this.createOrderInner(p, peer, ownerKey, principal);
     try {
       const result = await entry.pending;
@@ -3492,7 +3494,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     }
   }
 
-  private async createOrderInner(p: CreateOrderParams, peer?: Peer, ownerKey?: string, principal?: CallerPrincipal): Promise<CreatedOrder> {
+  private async createOrderInner(p: CreateOrderParams, peer?: Peer, ownerKey?: string, principal?: CallerPrincipal, localRosterHint?: string): Promise<CreatedOrder> {
     if (this.draining) throw new RpcError("daemon_draining", "the daemon is draining for an update; retry after it restarts");
     // #149: `as` is a label, not an identity: `#` and `@` are what make an Agent address
     // (`name#n@host`), so a label can never be shaped like one (`orch#1` → `orch_1`).
@@ -3817,7 +3819,10 @@ export class Daemon extends EventEmitter<DaemonEvents> {
 
     const decision: RoutingDecision = acceptedReplacement ?? known ?? await this.routeByRouter(order, p.broadcast ?? false);
     const { variants: _variants, ...publicDecision } = decision;
-    const result = { orderId: order.orderId, threadId: order.threadId, decision: publicDecision };
+    const decisionForCaller = localRosterHint && principal?.kind === "human" && publicDecision.alternatives?.length
+      ? this.preferLocalAlternative(order, publicDecision, !!p.broadcast, localRosterHint)
+      : publicDecision;
+    const result = { orderId: order.orderId, threadId: order.threadId, decision: decisionForCaller };
     if (t.state.status !== "open") return result;
     const { deadlineAt, hardDeadlineAt } = this.routeDeadlines(order, decision);
     const delayedRoute = !acceptedReplacement && !known
@@ -4274,7 +4279,7 @@ export class Daemon extends EventEmitter<DaemonEvents> {
     return channelFailure(decision, channel, DEFAULT_CHANNEL, this.channelMembersElsewhere(channel), alternatives);
   }
 
-  private alternativeChannels(order: Order, channel: string, broadcast: boolean): string[] {
+  private alternativeChannels(order: Order, channel: string, broadcast: boolean, preferred?: string): string[] {
     const byChannel = new Map<string, AgentRecord[]>();
     for (const candidate of this.eligible(order, null)) {
       for (const name of channelsOf(candidate)) {
@@ -4307,7 +4312,22 @@ export class Daemon extends EventEmitter<DaemonEvents> {
       if (owners.length !== 1) return false;
       const [target] = teamFrontDoor(view, owners[0]!, order.from).ids;
       return members.some((r) => r.agentId === target);
-    }).map(([name]) => name).sort((a, b) => a.localeCompare(b)).slice(0, 5);
+    }).map(([name]) => name).sort((a, b) => Number(b === preferred) - Number(a === preferred) || a.localeCompare(b));
+  }
+
+  /** Only the immediate HTTP response is personalized, never the journal or the route itself. */
+  private preferLocalAlternative(order: Order, decision: RoutingDecision, broadcast: boolean, hint: string): RoutingDecision {
+    const view = this.teamView();
+    const owners = this.rosterOwners();
+    const own = view.rosters.find((team) => {
+      if (team.host !== this.host || !team.authoritative) return false;
+      const dir = owners[rosterKey(team)];
+      return dir !== undefined && rosterSuggestionKey(dir, team.team, team.channel) === hint;
+    });
+    if (!own || !teamFrontDoor(view, own, order.from).ids.length) return decision;
+    const channel = order.channel ?? DEFAULT_CHANNEL;
+    const ordered = this.alternativeChannels(order, channel, broadcast, own.channel);
+    return ordered[0] === own.channel ? withChannelAlternatives(decision, channel, ordered) : decision;
   }
 
   /** Any online barista outside `channel`? The scope names "no_channel_members" when one exists. */

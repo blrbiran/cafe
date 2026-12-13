@@ -156,7 +156,7 @@ export function localOperatorKey(): string {
 let lastHealthCode: string | undefined;
 let lastHealthError: string | undefined;
 
-export type DaemonHealth = { host: string; version?: string; protocolVersion?: number; features?: string[] };
+export type DaemonHealth = { host: string; homeId?: string; version?: string; protocolVersion?: number; features?: string[] };
 
 /**
  * A mixed-release note (v4-12). `undefined` means the feature is advertised. When the list is

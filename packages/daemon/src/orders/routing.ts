@@ -40,15 +40,18 @@ export function channelFailure(decision: RoutingDecision, channel: string, defau
   // Abstention with eligible recipients is distinct from an empty channel.
   if (decision.noOwner) return decision.targets.length ? { ...noOwnerDecision(), router: decision.router } : decision;
   if (decision.targets.length || decision.failure) return decision;
-  const bounded = [...alternatives].sort((a, b) => a.localeCompare(b)).slice(0, 5);
-  const reason = bounded.length
-    ? `No eligible recipients in #${channel}. Eligible recipients are available in ${bounded.map((name) => `#${name}`).join(", ")}.`
-    : decision.reason;
+  return withChannelAlternatives({ ...decision,
+    failure: channel !== defaultChannel || elsewhere ? "no_channel_members" : "no_online_barista",
+  }, channel, alternatives);
+}
+
+export function withChannelAlternatives(decision: RoutingDecision, channel: string, ordered: string[]): RoutingDecision {
+  const alternatives = ordered.slice(0, 5);
+  if (!alternatives.length) return decision;
   return {
     ...decision,
-    reason,
-    ...(bounded.length ? { alternatives: bounded } : {}),
-    failure: channel !== defaultChannel || elsewhere ? "no_channel_members" : "no_online_barista",
+    reason: `No eligible recipients in #${channel}. Eligible recipients are available in ${alternatives.map((name) => `#${name}`).join(", ")}.`,
+    alternatives,
   };
 }
 

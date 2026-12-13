@@ -1,8 +1,11 @@
 import { Command } from "commander";
 import type { CollectionPolicy, RoutingDecision, ThreadMeta } from "@cafe/protocol";
+import { rosterSuggestionKey } from "@cafe/protocol/cafe-file";
 
 import { api, ensureDaemon, follow, isLocalDaemon, jsonOut, localOperatorKey, orderOwnerKey, out, requireFeature, requireProtocol, uploadAttachment } from "../context.ts";
 import { CliError } from "../errors.ts";
+import { cafeHome, homeId } from "../../../daemon/src/config.ts";
+import { discoverTeamRoster } from "../team-roster.ts";
 
 /** Round 92 (#319 v9 E2): the `orders` commands, registered by main.ts in their original order. */
 export function registerOrders(program: Command): void {
@@ -76,9 +79,19 @@ program
     }
     const attachments = [];
     for (const file of o.attach as string[]) attachments.push(await uploadAttachment(file));
+    const headers: Record<string, string> = { "x-cafe-order-owner": orderOwnerKey() };
+    // The hint is diagnostic only. Never send a local directory, or a hint about a different Home.
+    if (!o.to && !o.thread && !parentOrderId && !o.escalate && !o.notice && isLocalDaemon() && health.homeId === homeId(cafeHome())) {
+      try {
+        const { team, rosterDir } = discoverTeamRoster(process.cwd());
+        const hint = rosterDir && team?.name && team.channel ? rosterSuggestionKey(rosterDir, team.name, team.channel) : undefined;
+        if (hint) headers["x-cafe-roster-hint"] = hint;
+      } catch { /* An unreadable roster must not prevent asking. */ }
+    }
     const res = await api<{ threadId: string; orderId: string; decision?: RoutingDecision; collectionPolicy?: CollectionPolicy; deadlineAt?: number }>("/api/orders", {
       method: "POST",
-      headers: { "x-cafe-order-owner": orderOwnerKey() },
+      headers,
+      redirect: "error",
       body: JSON.stringify({
         body: words.join(" "),
         to: o.to,

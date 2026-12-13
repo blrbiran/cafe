@@ -219,6 +219,15 @@ function memberFromDocument(file: string, cafe: CafeDocument, memberName: string
   return { file, cafe, team: cafe.team, member };
 }
 
+/** Opaque, advisory identity for a local retry suggestion. Never a credential. */
+export function rosterSuggestionKey(dir: string, team: string, channel: string): string | undefined {
+  try {
+    return createHash("sha256").update(JSON.stringify([realpathSync(dir), team, channel])).digest("hex");
+  } catch {
+    return undefined;
+  }
+}
+
 /** Captures launch-critical roster settings for the lifetime of a TUI session. */
 export function memberLaunchHash(rosterDir: string, team: TeamSpec, member: TeamMember, memberDir?: string): string {
   const root = realpathSync(rosterDir);
