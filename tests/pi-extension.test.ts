@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { DIALOG_STEER_TEXT, Methods, TeamSpec } from "@cafe/protocol";
@@ -528,6 +528,26 @@ describe("pi extension", () => {
     expect((wake.message.details as { tier?: string }).tier).toBe("answer");
     const full = await pi.tools.get("cafe_result").execute("v421r", { threadId });
     expect(full.content[0].text).toContain(long);
+  });
+
+  it("attributes an operator override in the asker's exact review read", async () => {
+    const { pi, root } = await setup();
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => { release = resolve; });
+    const reviewer = await barista(root.addr, identity("reviewer"), async (h) => { await h.ack(); await hold; });
+    cleanup.push(() => { release(); reviewer.client.close(); });
+    const sent = await pi.tools.get("cafe_ask").execute("review", { body: "review the release", to: "reviewer" });
+    const [, orderId, threadId] = /Order (\S+) sent \(threadId ([^)]+)\)/.exec(sent.content[0].text)!;
+    await waitFor(() => root.daemon.thread(threadId!)?.meta.status === "working");
+    const reply = await fetch(`http://${root.addr}/api/threads/${threadId}/orders/${orderId}/reply`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-cafe-operator-key": readFileSync(join(root.home, "operator.key"), "utf8") },
+      body: JSON.stringify({ agent: reviewer.rec.address, text: "reviewed by the operator" }),
+    });
+    expect(reply.status).toBe(200);
+    const result = await pi.tools.get("cafe_result").execute("read-review", { threadId, orderId });
+    expect(result.content[0].text).toContain(`## ${reviewer.rec.address} (operator override) [reply `);
+    expect(result.content[0].text).toContain("reviewed by the operator");
   });
 
   it("keeps a short answer whole, and turns an interim-only batch into one-line notes", async () => {

@@ -28,6 +28,15 @@ import { Peer, RpcCodes, RpcError } from "./peer.ts";
 
 const assignmentRetryCodes: ReadonlySet<string> = new Set([RpcCodes.assignmentPending, RpcCodes.timeout, RpcCodes.closed]);
 
+export interface OrderResultReply {
+  agentId: string;
+  address?: string;
+  eventId?: string;
+  text: string;
+  at: number;
+  source?: string;
+}
+
 export interface AgentResumeState {
   agentId: string;
   proof: string;
@@ -843,7 +852,7 @@ export class CafeClient {
     threadId: string; orderId: string; status: string; taskStatus?: string; finalReplyAt?: number; resultPending?: true;
     /** Linked tasks known to the closing Host at this Order's close, not their current status. */
     linkedOpen?: number;
-    replies: Array<{ agentId: string; address?: string; eventId?: string; text: string; at: number }>;
+    replies: OrderResultReply[];
     reports: Array<{ agentId: string; text: string }>;
     declines: Array<{ agentId: string; address?: string; reason: string; unavailable?: boolean; started?: boolean }>;
   }> {
@@ -855,7 +864,7 @@ export class CafeClient {
   async observerRead(threadId: string, orderId?: string): Promise<{
     threadId: string; orderId: string; summary: string; status: string; from: string;
     body: string; bodyLength?: number; attachments: Array<{ name: string; size: number }>;
-    replies: Array<{ agentId: string; address?: string; eventId?: string; text: string; at: number; source?: string }>;
+    replies: OrderResultReply[];
     reports: Array<{ agentId: string; text: string }>;
     declines: Array<{ agentId: string; address?: string; reason: string; unavailable?: boolean; started?: boolean }>;
   }> {
