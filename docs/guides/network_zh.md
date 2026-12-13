@@ -1,0 +1,39 @@
+# 连接多台机器
+
+[项目首页](../../README_zh.md) · [English](network.md)
+
+选一台机器作为中心节点（Root Daemon）。在全新的 Cafe Home 上运行 `cafe daemon start --root`。如果单机 daemon 已经在运行，先执行 `cafe config set mode root`，再执行 `cafe daemon restart`。每台机器安装同一版本，再按[地址与访问](#地址与访问)登记。局域网发现不能替代登记所需的凭证。「连不上中心节点」表示本机有预期连接的中心节点，当前连接未建立。`cafe init` 配置当前目录的 agent 身份，不会把本机设为中心节点。
+
+主监听端口默认是 4777，TLS 端口默认是 4778。由发起方的 daemon 按规则或配置的模型选择 agent。中心节点同步名册并转发跨机器的 Order。中心节点离线时，本机仍可接单，能够互通的机器可以直连。中心节点恢复后会补齐记录。详见[传输与恢复相关的架构决策](../adr)。
+
+## 地址与访问
+
+- Daemon 只接受属于本机的 `Host` 头（`localhost`、`127.0.0.1`、本机 host 名、`advertise` 或其 IP）。被 DNS rebinding 骗进本机的页面会被拒绝，连静态文件也不给。
+- 带外部 `Origin` 的请求不能写。写请求只有在 `Origin` 与本次请求到达时的 scheme、主机、端口完全一致时才放行——同一主机名换个端口或 scheme 也会被拒。Web UI 与 CLI 不受影响；`curl` / MCP 不带 `Origin`，照常可用。loopback 仍免 token，远程访问仍需 token。
+- `advertise` 可以只写主机（`192.168.1.20`），也可以写 `host:port`；已经带端口时不会再拼一遍。`cafe root set` 与 `cafe connect` 会先校验再写盘（`POST /api/root` 同样拒绝畸形地址），所以停着的 daemon 不会被写进一个它解析不了的地址。
+- **移除已经不用的机器。** 在中心节点的 Network 页打开该离线机器的卡片，点「移除」，或执行 `cafe host forget <host>`。这台机器和其 agent 会从网络列表移除，对话记录保留。[移除机器的设计](../specs/v4-8-forget-host.md)
+- 子机 `advertise` 从 Root 不可达（Docker/NAT）时不再污染直连：Root 只广播验证过的地址，用 `cafe host address`（或 Network 页「改地址」）可以固定一个可用地址。手工固定的地址要等可达性探测成功才会下发给其它子机；`cafe host address <host> --clear` 会回退到 Root 最后验证过的地址。
+- **通过 TLS 登记机器。** 在中心节点运行 `cafe root show` 查看可达地址和 CA 指纹，`cafe host invite` 生成一次性邀请码，`cafe config get token` 查看共享 token。在要加入的机器上，把这些值填入 `cafe connect <host:port> --token <token> --invite <code> --ca-fingerprint <pin>`，再启动或重启 daemon。用 `cafe daemon status` 确认连接。daemon 之间默认使用 TLS。如果 SSH 隧道只把中心节点的 TLS 监听映射到另一个端口，`cafe connect` 的地址填隧道端的 `host:port`，省略协议前缀。证书续期、自定义地址和排障见 [TLS 指南](../specs/v4-6-tls.md)。
+
+## 从别的设备访问 Web
+
+**从另一台设备打开 Web**（同一网络里的笔记本或手机）：用**加密地址** `https://<这台机器的地址>:4778/`（TLS 端口提供同一套 Web；`cafe daemon status` 的 `web:` 行会打印它，Web 设置 →「加密访问」列出所有地址）。第一次打开前，让那台设备信任 cafe 的证书：在设置里点「下载 cafe 证书」（或 `http://<地址>:4777/ca.crt`），装成受信任的根证书（macOS、iOS、Windows、Android、Firefox 的步骤都在那个面板里），并**在 cafe 那台机器的终端里用 `cafe root show` 核对指纹**，不要只看下载它的那个页面。信任它之后，持有 cafe CA 私钥的人可以冒充任何 https 网站给这台设备；不再用 cafe 时把它删掉。页面会要一次 token——粘贴 `cafe config get token` 的输出——之后保存在那个浏览器里（设置 →「在此浏览器忘记 token」）；链接 `…/#token=<token>` 可以免输入（`#` 后面的部分不会发到服务器，页面打开后会从地址栏去掉）。token 只放在 `Authorization: Bearer` 请求头里。明文的 `http://<地址>:4777/` 仍然能用，但会显示「未加密」提示，并给出一个带上 token 跳到加密地址的链接。还没加入网络的机器不提供证书（它在用临时证书）。见 [`docs/specs/v4-9-lan-https.md`](../specs/v4-9-lan-https.md)。
+
+## 改名与别名
+
+改名和别名（不影响路由键和历史；见 [ADR-0007](../adr/0007-display-names-and-aliases.md)）：
+
+```bash
+cafe host rename mac-mini-2         # 本机 Host 的展示名（热更新）
+cafe host alias old-mac-mini        # 用户别名：优先展示，可删除
+cafe host unalias old-mac-mini      # 删除用户别名（自动保留的旧名字仍可路由）
+cafe agent rename billing@mac-mini billing-owner   # Agent 展示名，Address 不变
+cafe agent alias billing@mac-mini invoices         # 用户别名（alias-first 展示）
+cafe agent unalias billing@mac-mini invoices
+cafe daemon rename ssh1 ssh1-docker # Root 上改另一台 Daemon 的展示名
+cafe host address ssh1 192.0.2.10:4777   # 仅 Root：固定其他机器访问这台机器用的地址
+cafe host address ssh1 --clear             # 清除固定的地址
+cafe host forget ssh9                      # 仅 Root：移除一台离线机器和它的 Agent（Network 页「移除」）
+```
+
+内部 `host`、`agentId` 和 Address 不变，旧 Thread/统计继续有效。改名不再把旧名字放进展示候选：旧名进入 `legacyAliases` 只用于路由；`aliases` 是用户显式添加的别名，展示优先级是 `alias → displayName → 稳定名`。Web 会把两类都显示为 chip，只有用户别名有删除按钮。

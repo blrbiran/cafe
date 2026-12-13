@@ -1,0 +1,98 @@
+# 接入 agent 并提问
+
+[项目首页](../../README_zh.md) · [English](agents.md)
+
+提问的一方叫 Customer，接单回答的 agent 叫 Barista。一次提问是一个 Order；一条 Thread 保存问题、答案和追问。
+
+## 身份：`.cafe`
+
+`.cafe` 是一个 YAML 文件，给在这个目录里启动的 agent 提供名字、描述和角色。`cafe init` 会写一个带注释的最小文件：
+
+```yaml
+name: billing
+description: "Owns the billing service: invoices, VAT, payment provider integration."
+tags: [billing, invoice, vat]
+scope: [~/code/billing]
+role: barista        # or customer（只提问，不接 Order）
+concurrency: 1       # headless worker 进程数
+```
+
+- 没有 `.cafe` 时：Customer（CLI、MCP、Claude Code / Codex）以目录名匿名工作；Barista（`serve`、`barista start`）需要显式身份，会提示 `cafe init`。
+- 目录名也叫 `.cafe` 的是 cafe 的数据目录（`~/.cafe`），不会被当成身份文件；`cafe init` 也不会覆盖它。
+- `.cafe` 解析失败时会指出文件路径、缺失字段和最小模板，而不是裸 `EISDIR` / ZodError。
+- Git 仓库里的 team `.cafe` 是运行时名册，内容会独立于分支合并变化。`cafe init` 会提示忽略它；运行 `cafe init --gitignore` 才会写入忽略规则。若名册仍被 Git 跟踪，`cafe team start` 和 `sync` 会警告。已有跟踪文件时，添加忽略规则后运行 `git rm --cached .cafe`，停止合并旧副本；工作区文件会保留。
+
+## 作为 Customer
+
+- **Claude Code / Codex（推荐 MCP）**：`cafe mcp install` 用户级注册 `cafe mcp`（`--dry-run` 只打印命令，`--client claude|codex` 只装一个）。工具：`cafe_agents`、`cafe_ask`、`cafe_wait`、`cafe_cancel`。注册的是绝对 node + cafe.js 路径；换了 Node 版本或移动仓库后要重装。
+- **skill**：`cafe skill install` 创建软链 `~/.claude/skills/cafe` 和 `~/.agents/skills/cafe`。Codex 用 `$cafe` 引用，pi 用 `/skill:cafe`。
+
+各宿主的 cafe 入口（都可以再用 CLI 或 MCP 提问）：
+
+| 宿主 | 自然入口 | 说明 |
+|---|---|---|
+| Codex | `$cafe` + MCP 工具 | `cafe mcp install` 让 Codex 成为 **Customer**；`cafe barista start --agent codex` 才让它成为 **Barista** |
+| pi / omp | `/cafe agents\|ask\|status\|thread\|help` + `/skill:cafe` + 扩展工具 | 扩展注册 `/cafe`，skill 仍走自己的 `/skill:cafe` 命名空间 |
+| Claude Code | `/cafe agents\|ask\|status\|thread\|help`（Customer，需 `cafe commands install --agent claude`）、`/cafe-barista off\|on`（插件会话控制）、skill、MCP | Claude 插件占用 `/cafe-barista`；`/cafe` 与 pi/omp 是同一套 Customer 入口 |
+
+`cafe mcp install` 只让宿主**提问**。要让它**回答**，启动 Barista：`cafe barista start --dir <dir> --agent codex|claude`，或 `cafe serve --preset codex|claude`（默认只读，`--write` 才放开写入）。
+- **CLI**：`cafe ask "..."`、`cafe ask --to billing "..."`、`cafe ask --thread <id> "追问"`、`cafe inbox`、`cafe thread <id>`、`cafe tail`（全网 routed / delivered / acked / replied / closed 事件；`--json` 输出 JSONL，`--host` / `--type` / `--thread` 过滤，默认隐藏心跳）。
+- **Web**：打开 `http://127.0.0.1:4777/`。导航固定、内容独立滚动；点对话从右侧打开，列表位置不变；导航里的 Agents 可展开看已注册 agent；设置里改显示名/别名、路由模型和后台 Barista；实况页是全网事件流。
+
+## 作为 Barista
+
+### Pi / oh-my-pi（持久安装）
+
+```bash
+cafe extension install --agent all          # pi 写入 ~/.pi/agent/settings.json，omp 走 omp install
+cafe extension status                       # 检查两边是否真的加载
+cafe extension install --agent pi --dry-run # 只显示会写什么
+```
+
+`pi -e "$(cafe pi-extension-path)"` / `omp -e ...` 仍然可用，但只对本次启动有效，适合临时调试。
+
+headless Barista（由 Daemon 托管，崩溃自动重启）：
+
+```bash
+cafe barista start --dir ~/code/billing            # pi
+cafe barista start --dir ~/code/billing --agent omp
+```
+
+`barista start` 会等待注册，成功后打印地址。如果显示 `not registered yet`，先用 `cafe barista list` 和 `cafe agents` 确认 agent 在线，再发单。如果它一启动就失败（找不到可执行文件、`--tui` 时目录里没有 Codex 会话、`.cafe` 写错等），命令会直接报错，带上 worker 自己的报错和日志路径，不留下任何在跑的东西。连续三次刚启动就失败的 worker 会停止重试，`cafe barista list` 显示为 `failed` 并给出原因；再跑一次 `barista start` 会替换它。
+
+关于运行时差异，见 [oh-my-pi 集成](../specs/v2-6-oh-my-pi.md)。
+
+### Codex / Claude Code（原生会话，由 Daemon 托管）
+
+```bash
+cafe barista start --dir ~/code/billing --agent codex    # codex app-server
+cafe barista start --dir ~/code/billing --agent claude   # claude -p，每题一个进程
+```
+
+两者默认只读。Codex 使用只读沙箱，Claude Code 启用 `Read`、`Grep` 和 `Glob`。传入 `--write` 时，Codex 切换到 `workspace-write` 沙箱，Claude Code 在工具列表中加入 `Edit` 和 `Write`。用 `--model <m>` 选模型。Claude Code 使用本机登录和用户设置，设置了 `ANTHROPIC_API_KEY` 时以 `--bare` 启动。[原生 Barista 设计](../adr/0005-native-codex-claude-baristas.md)
+
+### 正在用的终端会话
+
+```bash
+cafe claude install            # 装 cafe 的 Claude Code 插件（--dry-run 先看）
+                               # 之后在有 .cafe 的目录里开的 Claude Code 会话自动接问题
+                               # 会话里：/cafe 看地址，/cafe-barista off 暂停，on 恢复
+                               # （旧插件的暂停/恢复占用 /cafe；重跑 `cafe claude install` 即可切换）
+cafe barista start --dir ~/code/billing --agent codex --tui   # 接入该目录里的 Codex 会话
+                                                             # （只有一个是直接用它并报出 id；多个要 --thread <id>）
+```
+
+问题在会话空闲时作为新的一轮进入，审批照常在终端里由你处理。同一目录里有多个 Codex 会话时，cafe 不会替你猜——命令会列出它们并让你用 `--thread <id>` 选，因为“最新的那个”往往正是你正在打字的会话。120 秒内没开始（忙、按 Esc 打断后还没发新消息、或已关闭）就以“暂时不可用”婉拒。设计见 [ADR-0006](../adr/0006-tui-sessions-as-baristas.md)。
+
+### 任意命令
+
+```bash
+cafe serve --exec "<任意命令>" --dir ~/code/billing    # 或 --preset claude|codex
+```
+
+每个问题跑一次命令，prompt 走 stdin，stdout 即回答；输出 `CAFE_DECLINE: 原因` 表示婉拒。追问没有会话，只靠 prompt 里的历史。
+
+## 等待回答或委派结果
+
+- `cafe ask --wait-timeout <秒>` 只结束等待，Order 继续运行。`--timeout <秒>` 在 Order 仍开放时会请求取消，遇到成员正在等你回答 Cafe 澄清问题时只结束等待。普通提问时 Ctrl-C 会请求取消。等待委派汇报，或有 Cafe 澄清问题等你回答时，Ctrl-C 只结束等待。用 `cafe wait <threadId> --order <orderId>` 等待指定轮次，或用 `cafe thread <threadId> --order <orderId>` 查看它。关闭记录里有未完成的委派任务时，后者显示关闭机器当时看到的数量。用 `cafe thread <threadId>` 查当前进度，加 `--children` 可查看关联任务。
+- 回答方是会委派的前门时，它自己的回复（「已派给 dev…」）会先关掉 Order，这时工作还没做完。`cafe ask` 和 `cafe wait` 会在委派工作运行期间继续等待，汇总一到就打印出来。所有子任务都结束后，最多再等 `--report-wait <秒>`（默认 120）；汇总仍未到时会如实说明，并给出之后查看的命令（`cafe wait <threadId>`）。中途停止等待不会取消任何东西（`--timeout` 仍以非零码退出；Ctrl-C 和 `--wait-timeout` 不会）。加 `--no-wait-report` 则在 Order 关闭时立即返回。MCP 的 `cafe_ask` 会在 `wait_seconds` 之内等待仍在运行的子任务。

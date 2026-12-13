@@ -24,6 +24,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const out = join(root, "release");
 const rootPkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
 const NAME = process.env.CAFE_PACKAGE_NAME ?? "@blrbiran/cafe";
+const repository = "https://github.com/blrbiran/cafe";
 
 if (!process.argv.includes("--skip-web")) execFileSync("npm", ["run", "build:web"], { cwd: root, stdio: "inherit" });
 if (!existsSync(join(root, "packages/web/dist/index.html"))) throw new Error("packages/web/dist is missing; run npm run build:web");
@@ -109,8 +110,18 @@ writeFileSync(
 cpSync(join(root, "packages/web/dist"), join(out, "web"), { recursive: true });
 cpSync(join(root, "skills/cafe"), join(out, "skills/cafe"), { recursive: true });
 for (const part of [".claude-plugin/plugin.json", "hooks"]) cpSync(join(root, "claude-plugin", part), join(out, "claude-plugin", part), { recursive: true });
-cpSync(join(root, "README.md"), join(out, "README.md"));
-if (existsSync(join(root, "README_zh.md"))) cpSync(join(root, "README_zh.md"), join(out, "README_zh.md"));
+// The source READMEs work on any branch or tag. npm renders them outside the Git tree,
+// so resolve repository links to the matching release tag without bundling the guides.
+const docsRef = `v${encodeURIComponent(rootPkg.version)}`;
+for (const file of ["README.md", "README_zh.md"]) {
+  const source = join(root, file);
+  if (!existsSync(source)) continue;
+  const text = readFileSync(source, "utf8").replace(/\]\((?![#/])(?:\.\/)?([^():\s]+)\)/g, (_link, target) => {
+    const tree = target.split("#", 1)[0].endsWith("/") ? "tree" : "blob";
+    return `](${repository}/${tree}/${docsRef}/${target})`;
+  });
+  writeFileSync(join(out, file), text);
+}
 if (existsSync(join(root, "LICENSE"))) cpSync(join(root, "LICENSE"), join(out, "LICENSE"));
 
 mkdirSync(join(out, "bin"));
@@ -142,7 +153,7 @@ const pkg = {
   // Model-based routing (router.model) only; rules routing works without it.
   optionalDependencies: { "@earendil-works/pi-coding-agent": `^${piVersion}` },
   pi: { extensions: ["./dist/pi-extension.js"] },
-  repository: { type: "git", url: "git+https://github.com/blrbiran/cafe.git" },
+  repository: { type: "git", url: `git+${repository}.git` },
   ...(rootPkg.license ? { license: rootPkg.license } : {}),
   keywords: ["agents", "pi", "claude-code", "codex", "multi-agent", "routing"],
   publishConfig: { access: "public" },

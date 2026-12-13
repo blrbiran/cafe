@@ -1,0 +1,89 @@
+# 团队与频道
+
+[项目首页](../../README_zh.md) · [English](teams.md)
+
+一份 `.cafe` 可以声明一个 team。**必须有且只有一个 orchestrator**：它是团队
+唯一的前台。每个成员是一个独立进程，有自己的职责、目录和 channel；
+`cafe team start` 只补齐缺的 headless 成员，不碰你自己开的会话。cafe 不创建
+worktree、不碰分支合入——把成员指向你准备好的目录即可。
+
+```yaml
+name: myproj
+description: 这个仓库是做什么的
+team:
+  channel: myproj-dev        # 可省：默认由 team 名生成
+  members:
+    - { name: orch,  duty: orchestrator, mode: headless, dir: . }
+    - { name: arch,  duty: architect,    mode: tui,      dir: ../myproj-arch }
+    - { name: dev1,  duty: developer,    mode: headless, dir: ../myproj-dev1 }
+    - { name: t1,    duty: tester,       mode: headless, dir: ../myproj-t1 }
+    - { name: watch, duty: monitor, observer: true, channels: [myproj-dev, default], mode: tui }
+```
+
+```bash
+cafe team start            # 补齐缺的 headless 成员（默认是 headless pi）
+cafe team start dev1       # 只补一个（仍然发布完整名册）
+cafe team sync --dry-run   # 预览哪些托管成员会启动、重启或停止
+cafe team sync             # 应用 .cafe，按名册启动、重启或停止托管成员
+cafe team status           # 查看本地名册、在线成员、当前 Thread 和版本
+cafe team status <team>    # 在任意目录按名称查已发布的团队
+cafe team status --all     # 列出已发布的团队，包括没有成员在线的团队
+cafe team context <成员>   # 打印成员注册时收到的 playbook
+cafe team stop             # 停掉被托管的成员；你的 TUI 会话不受影响
+cafe team remove <team>    # 停掉托管成员并删除名册；请先关闭仍打开的团队终端
+```
+
+`cafe team sync` 会在本机应用名册：符合条件的新成员或重新加入的 headless 成员会启动，之前由人用 `team stop` 停掉的成员保持停止。应用前用 `--dry-run` 查看变化；预览不改运行中的名册或进程。重启 Daemon 会恢复上次已应用的名册。
+
+Git 仓库中的 team `.cafe` 是运行时名册。把它加入 `.gitignore`，避免合并分支时恢复旧名册；`cafe init` 会提示命令，文件仍被跟踪时 `team start/sync` 也会警告。
+
+未显式传 `--dir/--team-dir` 时，`team status/start/sync` 会从当前目录向上找最近的可读 team 名册，并报告跳过的坏副本及行列号；显式目录仍严格使用指定路径。`cafe doctor` 会提示它回退到的父目录名册。
+
+TUI 成员用 `CAFE_TEAM_MEMBER=<名字> CAFE_TEAM_DIR=<名册目录>` 启动会话来注册；
+pi/omp 里 `/cafe-team` 可以查看名册。续接时如果 Cafe 提示缺少成员身份，运行
+`/cafe-team <名字>` 取得启动命令，再从 shell 运行它来续接。Codex TUI 用 `cafe barista run --agent codex
+--tui --dir <目录> --member <名字> --team-dir <目录>`。
+TUI 成员的权限由终端管理。Cafe 会忽略旧名册中的 TUI `access` 设置，
+并在 `cafe doctor` 和 `cafe team sync` 中指出哪些成员可以移除该字段。
+扩展加载时会自检 cafe 工具能否在当前运行时（pi/omp）接收自己的参数；不能时
+`cafe team status` 会在该成员后标出 "cafe tools unusable on this runtime"，`cafe doctor`
+给出 `tools` 警告和下一步，不会把它显示成正常空闲的成员。
+托管的 headless 成员仍按配置限制权限。Pi/OMP 的只读启动须先通过隔离验证。
+
+**headless 成员能做什么。** 没写 `access:` 时，目录独占的干活成员
+（上例的 dev1、t1）**可以运行命令、修改文件**：pi/omp 以你的身份带完整工具启动
+（不限于 `dir`），Codex 使用 `workspace-write` 沙箱，Claude Code 启用 `Edit` 和 `Write`。前台和
+observer 默认只读；目录与其他成员（终端、写权限成员或另一个干活成员）相同或嵌在
+其中的干活成员也默认只读——给它一个自己的目录即可，例如一个 git worktree。只读
+的 pi/omp 没有 shell（只有 read、grep、find、ls 和 cafe 工具），它的 playbook
+会如实说明，不会要求它跑测试。显式的 `access: read-only` / `access: write` 总是
+优先。`cafe team start/sync` 会列出谁拿到了哪种默认值，`cafe team status` 逐个成员显示。
+
+**channel 是消息范围，不是权限边界。** Feed 顶部有 channel 切换，composer 会
+显示 `→ #channel`；`cafe ask --channel <名字>` 可以发到别处。成员自己发起的新
+问题默认落在它的 home channel（它列出的第一个）。
+
+**团队只有一个前台。** `to: <team>` 只发给 orchestrator，不再组播；在 team
+channel 里不带 `to:` 的新消息也一样。`to: <成员>` 指派一个人，`to: <duty>`
+找该职责唯一的在线成员（多人时 `ambiguous_duty` 并列出名字）。要叫醒全队必须
+显式 `broadcast: true`，且团队广播只发给该团队。多个团队共用同一频道、
+无法确定归属时，需要明确指定目标。追问只发给上一轮最终回复的人（没有则发给上一轮的
+targets）；若上一轮有多个收件人可接续，请明确指定收件人。都不在线时报 `responders_offline`，不再退回 rules/LLM 路由。
+
+成员注册时会在返回值里收到一份 **team playbook**（自己的职责、名册、怎么派单/
+汇报/追问）。`.cafe` 名册变化时，在线成员会收到一条简短的 `team/roster` 注记
+——不是 Order，也不会触发一个 turn。`cafe team stop` 只停 worker，名册保留。
+
+- `escalate`：Barista 可以就“正在处理的那张单”向当前 Order 的发单方追问。这会创建同一
+  channel 下、带 `parentThreadId` 的子 Thread，绝不退回路由或隐式广播。
+  Pi/OMP 成员在处理当前单时可调用 `cafe_ask({ body, escalate: true })`。
+- `collect: all`：`cafe ask --collect all` 会让多播 Thread 等到所有 target
+  交活或到 deadline；沉默的 target 记为 skipped，不算婉拒。
+- **observer**（`observer: true`）不参与自动路由，但可以回答明确发给它的单。它每个周期收一条
+  channel 摘要（不是每条消息），也可以主动发新单。observer 请放在 Root 或
+  team 所在的机器；Root 离线时子机的摘要有 `partial` 标记。普通摘要不启动
+  模型回合；失败、等待输入和显式点名可唤醒 observer。例行发现留到收尾时一次
+  汇总，只有前门现在必须采取行动才单独发单。要写台账，需给 observer 独立
+  目录和 `access: write`；Pi/OMP 写权限不受 `dir` 限制。
+
+线协议不同的 daemon 和客户端会拒绝连接。升级后，重启 daemon 和已经加载 Cafe 集成的会话。参见[跨协议升级](operations_zh.md#跨协议升级)。

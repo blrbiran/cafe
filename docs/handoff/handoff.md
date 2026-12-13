@@ -264,6 +264,13 @@ Real checks done so far: Network-page version banner checked in a browser (Root 
 
 **Dogfooding issue handoff.** At the end of each session, include recommendations for the external dogfooding ledger in this handoff and in the user-facing summary. For each issue, give its ID, the suggested status or revised acceptance criteria, and the evidence from the current code, tests, or reproduction. Name any acceptance checks still pending. Format retest recommendations as a plain-text list that is easy to copy. Avoid Markdown tables for these recommendations in both the handoff and the user-facing summary. The user forwards these recommendations to the tester, who can verify them and update the ledger. Treat the external ledger as read-only unless the user separately requests an edit.
 
+### Round 123 — 双语 GitHub 首页与发布包链接
+
+- **接手。** 双语 README 改为 GitHub 项目入口，不套长文写作流程。首屏讲「问熟悉仓库的 agent」，两种语言用同一套单机首问命令。进阶材料迁入 `docs/guides/` 的五组双语指南；开发、测试与发布说明迁入根目录 `CONTRIBUTING*.md`。旧 README 的命令、权限边界和运维提醒按主题保留。
+- **发布边界。** npm `latest` 实查为 `0.1.5`；使用官方 tarball、校验完整性后，在隔离 Home 用无模型 Codex fixture 跑通 `init`、启动、注册、首问与 Web。源码包仍为 `0.2.0`。GitHub README 用相对链接；`scripts/build-release.mjs` 把打包版本的仓库链接改到同版本 `v<version>` tag，不把指南打入 tarball。维护者发布前须推送对应 tag 并核对链接；本轮未推 tag、未发布 npm。
+- **验证。** 英中首问命令结构一致，90 条仓库内链接与锚点以及 6 个 YAML 示例通过校验。独立复核后把注册就绪判据放到提问之前，并对齐了英中共享频道、升级备份和锁提示。旧实包先在新增的 tag URL 断言处失败；更新包的离线冒烟通过，包括双语 tag URL、同一个首问回执、实装 Pi/OMP 只读探针，Discord 运行时离线跳过。仓库运行代码未变，本轮不重跑全量、不部署 daemon、不调用真实模型。
+- **台账建议。** 这一轮不改任何 issue 状态；沿用 Round 122 的 retest 建议。`issuemd` 复核 20 条开放、0 个结构错误、200 条 W278；归档由维护者补。README 的新版 Codex 真模型答案与 npm 对外发布是独立步骤，勿把无模型往返或本地包构建当成已发布。
+
 ### Round 122 — Observer 流程、频道建议、终端生命周期与验收取证
 
 - **接手。** 先核对 `main...origin/main`、工作树和实际 `/api/health`。外部台账只读；`issuemd` 复核 20 条开放（11 未决、9 部分解决）、0 个结构错误、200 条 W278，本地缺配套归档，由维护者复原。#304 已按同 Host 显式延期关闭；不外推到跨 Host、子单或自动调度。

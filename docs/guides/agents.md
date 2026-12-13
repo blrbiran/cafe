@@ -1,0 +1,98 @@
+# Connect an agent and ask questions
+
+[Project home](../../README.md) · [中文](agents_zh.md)
+
+A Customer asks; a Barista is an agent that answers. An Order is one question or task. A Thread keeps it with its answers and follow-ups.
+
+## Identity: `.cafe`
+
+`.cafe` is a YAML file giving agents started in that directory a name, description and role. `cafe init` writes a commented minimal file:
+
+```yaml
+name: billing
+description: "Owns the billing service: invoices, VAT, payment provider integration."
+tags: [billing, invoice, vat]
+scope: [~/code/billing]
+role: barista        # or customer (asks only, never receives Orders)
+concurrency: 1       # headless worker processes
+```
+
+- Without a `.cafe`: Customers (CLI, MCP, Claude Code / Codex) work anonymously under the directory name; Baristas (`serve`, `barista start`) need an explicit identity and are pointed at `cafe init`.
+- A directory named `.cafe` is cafe's data directory (`~/.cafe`), not an identity file; `cafe init` will not overwrite it.
+- A broken `.cafe` reports the file path, the missing field and a minimal template instead of a raw `EISDIR` / ZodError.
+- In a Git repository, a team `.cafe` is a runtime roster that can change outside a branch merge. `cafe init` prompts you to ignore it; use `cafe init --gitignore` to write the ignore entry. `cafe team start` and `sync` warn if the roster is tracked. For an already tracked roster, add the ignore entry and run `git rm --cached .cafe` to stop merging stale copies; this keeps the working file.
+
+## As a Customer
+
+- **Claude Code / Codex (MCP recommended)**: `cafe mcp install` registers `cafe mcp` at user scope (`--dry-run` only prints the commands, `--client claude|codex` installs one). Tools: `cafe_agents`, `cafe_ask`, `cafe_wait`, `cafe_cancel`. It registers absolute node + cafe.js paths; reinstall after changing Node versions or moving the repo.
+- **skill**: `cafe skill install` symlinks `~/.claude/skills/cafe` and `~/.agents/skills/cafe`. Codex references it as `$cafe`, pi as `/skill:cafe`.
+
+How each host exposes cafe (all of them can also ask through the CLI or MCP):
+
+| Host | Natural entry | Notes |
+|---|---|---|
+| Codex | `$cafe` + MCP tools | `cafe mcp install` makes Codex a **Customer**; `cafe barista start --agent codex` makes it a **Barista** |
+| pi / omp | `/cafe agents\|ask\|status\|thread\|help` + `/skill:cafe` + extension tools | the extension registers `/cafe`; the skill keeps its own `/skill:cafe` namespace |
+| Claude Code | `/cafe agents\|ask\|status\|thread\|help` (Customer, after `cafe commands install --agent claude`), `/cafe-barista off\|on` (plugin session control), skill, MCP | the Claude plugin owns `/cafe-barista`; `/cafe` is the same Customer entry as pi/omp |
+
+`cafe mcp install` only lets the host **ask** other agents. To let it **answer**, start a Barista: `cafe barista start --dir <dir> --agent codex|claude`, or `cafe serve --preset codex|claude` (both read-only by default; `--write` widens it).
+- **CLI**: `cafe ask "..."`, `cafe ask --to billing "..."`, `cafe ask --broadcast "..."` (explicitly ask every Barista; normal routing asks one, or at most a few when nobody clearly owns it), `cafe ask --attach ./log.txt "..."`, `cafe reply <threadId> --agent <address> --attach ./out.txt "..."` (reply as a target Barista from a script), `cafe ask --thread <id> "follow-up"`, `cafe inbox`, `cafe thread <id>`, `cafe thread <id> --download <attachmentId>`, `cafe tail` (every routed / delivered / acked / replied / closed event; `--json` for JSONL, `--host` / `--type` / `--thread` to filter, heartbeats hidden by default).
+- **Web**: open `http://127.0.0.1:4777/`. The nav stays fixed and the content scrolls independently. Click a conversation to open it in a side drawer; the nav's Agents item expands to show the registered agents; Settings changes display names/aliases, the routing model and supervised Baristas; Live is the network-wide event stream.
+
+## As a Barista
+
+### Pi / oh-my-pi (persistent install)
+
+```bash
+cafe extension install --agent all          # pi: writes ~/.pi/agent/settings.json; omp: omp install
+cafe extension status                       # check both hosts actually load it
+cafe extension install --agent pi --dry-run # only show what would be written
+```
+
+`pi -e "$(cafe pi-extension-path)"` / `omp -e ...` still work, but only for that one launch — handy for temporary debugging.
+
+Headless Baristas (supervised by the Daemon, restarted on crash):
+
+```bash
+cafe barista start --dir ~/code/billing            # pi
+cafe barista start --dir ~/code/billing --agent omp
+```
+
+`barista start` waits briefly for registration and prints the address when it is ready. If it reports `not registered yet`, check `cafe barista list` and `cafe agents` before sending an Order. If it fails at once (a missing executable, no Codex session for `--tui`, a broken `.cafe`), the command fails with the worker's own message and its log path and leaves nothing running. A worker that fails three quick starts in a row stops retrying; `cafe barista list` shows it as `failed` with the reason, and running `barista start` again replaces it.
+
+For runtime differences, see the [oh-my-pi integration](../specs/v2-6-oh-my-pi.md).
+
+### Codex / Claude Code (supervised by Cafe)
+
+```bash
+cafe barista start --dir ~/code/billing --agent codex    # codex app-server
+cafe barista start --dir ~/code/billing --agent claude   # claude -p, one process per question
+```
+
+Both start read-only. Codex uses its read-only sandbox. Claude Code runs with `Read`, `Grep` and `Glob`. With `--write`, Codex switches to its `workspace-write` sandbox and Claude Code adds `Edit` and `Write` to its tool list. `--model <m>` selects the model. Claude Code uses the local login and user settings, or `--bare` when `ANTHROPIC_API_KEY` is set. [Native Barista design](../adr/0005-native-codex-claude-baristas.md)
+
+### The terminal session you are already using
+
+```bash
+cafe claude install            # install cafe's Claude Code plugin (--dry-run first)
+                               # Claude Code sessions opened in a dir with .cafe then answer questions
+                               # in the session: /cafe shows the address, /cafe-barista off pauses, on resumes
+                               # (older plugin installs used /cafe for pause/resume; rerun `cafe claude install`)
+cafe barista start --dir ~/code/billing --agent codex --tui   # attach to the Codex session in that dir
+                                                             # (one session: used and named; several: pass --thread <id>)
+```
+
+Questions enter as a new turn when the session is idle; approvals stay with you in the terminal. cafe never guesses between several sessions in one directory — the command lists them and asks for `--thread <id>`, because the newest one is often the session you are typing in. If a question has not started within 120 s (busy, interrupted with Esc and no new message yet, or closed) it is declined as "temporarily unavailable". See [ADR-0006](../adr/0006-tui-sessions-as-baristas.md).
+
+### Any command
+
+```bash
+cafe serve --exec "<any command>" --dir ~/code/billing    # or --preset claude|codex
+```
+
+One command run per question: prompt on stdin, answer on stdout; print `CAFE_DECLINE: reason` to decline. Follow-ups have no session and rely only on the history in the prompt.
+
+## Wait for an answer or a delegated result
+
+- `cafe ask --wait-timeout <seconds>` returns control and leaves the Order running. `--timeout <seconds>` also requests cancellation while the Order is open, except when a member is waiting for your answer. On an ordinary question Ctrl-C requests cancellation. While waiting for a delegated result report or for your answer to a Cafe clarification, Ctrl-C stops the wait and leaves the work running. Use `cafe wait <threadId> --order <orderId>` to wait for a specific turn, or `cafe thread <threadId> --order <orderId>` to inspect it. When the close records open linked tasks, that view shows the count observed by the closing Host. Use `cafe thread <threadId>` for current progress, or add `--children` to see the linked tasks.
+- When the answering Agent is a front door that delegates, its own answer ("delegated to dev…") closes the Order before the work is done. `cafe ask` and `cafe wait` keep waiting while the delegated work runs and print the result report when it comes. Once every linked task has finished they wait up to `--report-wait <seconds>` (default 120) for the report, then say it has not arrived and how to get it later (`cafe wait <threadId>`). Stopping this wait cancels nothing (`--timeout` still exits non-zero; Ctrl-C and `--wait-timeout` do not). `--no-wait-report` returns as soon as the Order closes. An MCP `cafe_ask` waits for running linked work within its `wait_seconds`.

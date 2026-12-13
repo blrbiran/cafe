@@ -69,6 +69,22 @@ try {
     return `${files.length} files`;
   });
 
+  check("packed READMEs link to their own release tag", () => {
+    const base = "https://github.com/blrbiran/cafe";
+    for (const [file, alt, suffix] of [["README.md", "README_zh.md", ""], ["README_zh.md", "README.md", "_zh"]]) {
+      const text = execFileSync("tar", ["xOzf", tgz, `package/${file}`], { encoding: "utf8" });
+      for (const path of [alt, `CONTRIBUTING${suffix}.md`, `GLOSSARY${suffix}.md`, "LICENSE",
+        ...["agents", "teams", "network", "connectors", "operations"].map((guide) => `docs/guides/${guide}${suffix}.md`)]) {
+        assert(text.includes(`${base}/blob/v${pkg.version}/${path})`), `${file} does not link to tagged ${path}`);
+      }
+      const mcpAnchor = suffix ? "作为-customer" : "as-a-customer";
+      assert(text.includes(`${base}/blob/v${pkg.version}/docs/guides/agents${suffix}.md#${mcpAnchor})`), `${file} lost its MCP section anchor`);
+      assert(text.includes(`${base}/tree/v${pkg.version}/docs/adr/)`), `${file} does not link to tagged architecture decisions`);
+      const relative = [...text.matchAll(/\]\(([^)]+)\)/g)].map((match) => match[1]).filter((href) => !/^(?:https?:\/\/|#)/.test(href));
+      assert(!relative.length, `${file} has unresolved relative links: ${relative.join(", ")}`);
+    }
+  });
+
   const prefix = join(work, "prefix");
   execFileSync("npm", ["i", "-g", "--prefix", prefix, ...(withOptional ? [] : ["--omit=optional"]), tgz], { stdio: "pipe" });
   const cafeBin = join(prefix, "bin", "cafe");
@@ -82,9 +98,10 @@ try {
   mkdirSync(codexState);
   // The fake `codex app-server` from the tests: exercises the native Codex Barista without a model.
   // Keep pi's own config out of the real home: a developer machine may already
-// have the repo extension installed, which would load twice (tool conflicts).
-const env = { ...process.env, HOME: fakeHome, CAFE_HOME: home, CAFE_DISCOVERY: "0", CAFE_CODEX_BIN: join(root, "tests/fixtures/fake-codex.mjs"), FAKE_CODEX_STATE: codexState };
-  const cafe = (...a) => execFileSync(cafeBin, a, { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  // have the repo extension installed, which would load twice (tool conflicts).
+  const env = { ...process.env, HOME: fakeHome, CAFE_HOME: home, CAFE_DISCOVERY: "0", CAFE_CODEX_BIN: join(root, "tests/fixtures/fake-codex.mjs"), FAKE_CODEX_STATE: codexState };
+  const cafeIn = (cwd, ...a) => execFileSync(cafeBin, a, { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  const cafe = (...a) => cafeIn(root, ...a);
 
   check("cafe --version", () => {
     const v = cafe("--version");
@@ -195,17 +212,13 @@ const env = { ...process.env, HOME: fakeHome, CAFE_HOME: home, CAFE_DISCOVERY: "
 
   const codexDir = join(work, "codexdir");
   mkdirSync(codexDir);
-  writeFileSync(join(codexDir, ".cafe"), "name: cx\ndescription: native codex barista for the release test\nrole: barista\n");
-  cafe("barista", "start", "--dir", codexDir, "--agent", "codex");
-  let cxUp = false;
-  for (let i = 0; i < 100 && !cxUp; i++) {
-    await sleep(200);
-    cxUp = cafe("agents").includes("cx#");
-  }
-  check("native codex barista (fake app-server) is supervised and answers", () => {
-    assert(cxUp, "cx did not register");
-    const outText = cafe("ask", "--to", "cx", "release smoke");
-    assert(outText.includes("turn=1 kind=fresh q=release smoke"), outText.slice(-200));
+  check("README first question round-trips on the scratch daemon with a model-free Codex fixture", () => {
+    cafeIn(codexDir, "init", "--yes", "--name", "project-agent", "--description", "Answers questions about this project");
+    const launch = cafeIn(codexDir, "barista", "start", "--agent", "codex");
+    assert(launch.includes("registered as project-agent#"), launch);
+    const question = "Where do this project's tests live?";
+    const outText = cafeIn(codexDir, "ask", "--to", "project-agent", question);
+    assert(outText.includes(`turn=1 kind=fresh q=${question}`), outText.slice(-200));
   });
 
   let piAvailable = false;
