@@ -95,6 +95,15 @@ describe("LlmRouter output policy (#39)", () => {
     expect(d.variants).toBeUndefined();
   });
 
+  it("names every target dropped by the fan-out limit, not only the first three (#331)", async () => {
+    const nine = Array.from({ length: 9 }, (_, i) => rec(String.fromCharCode(65 + i), `topic${i}`));
+    const complete = async () => JSON.stringify({ targets: nine.map((c) => c.agentId), mode: "multicast" });
+    const d = await new LlmRouter(complete).decide(input(nine));
+    expect(d.targets).toEqual(["A", "B", "C"]);
+    expect(d.whyNot?.map((w) => w.agentId)).toEqual(["D", "E", "F", "G", "H", "I"]);
+    expect(d.whyNot?.every((w) => w.reason === "outside the fan-out limit")).toBe(true);
+  });
+
   it("honours an explicit broadcast without calling the model", async () => {
     const complete = vi.fn(async () => "{}");
     const d = await new LlmRouter(complete, new RulesRouter()).decide({ ...input(three), broadcast: true });

@@ -355,8 +355,10 @@ function modelDecision(text: string, candidates: AgentRecord[], body: string): R
   if (declared === "broadcast") notes.push("model broadcast reduced to selected recipients");
   if (ordered.length > targets.length) notes.push("model fan-out limited");
   if (rejectedVariants) notes.push("sending the original Order instead of model-proposed parts");
+  // #331: explain every target the model asked for and did not get, not only the first
+  // TOP_K of them. A 9 -> 3 cut used to list 3 of the 6 dropped Agent IDs.
   const whyNot = [
-    ...ordered.slice(TOP_K, TOP_K * 2).map((agentId) => ({ agentId, reason: "outside the fan-out limit" })),
+    ...ordered.slice(TOP_K).map((agentId) => ({ agentId, reason: "outside the fan-out limit" })),
     ...[...fallbacks].map((agentId) => ({ agentId, reason: "the model listed it as a fallback, not a target" })),
   ];
   return {
